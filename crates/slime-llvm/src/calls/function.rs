@@ -172,7 +172,7 @@ pub(crate) fn emit_function(
         em.cloned_loop_blocks.extend(plan.blocks.iter().copied());
     }
     for l in &f.locals {
-        let lty = storage_type(m, &l.ty, em.view_widths[l.id.index()]);
+        let lty = shaped_storage_type(m, &l.ty, em.view_shapes[l.id.index()].as_ref());
         if lty != "{}" {
             let _ = writeln!(em.out, "  %l{} = alloca {}", l.id.0, lty);
         }
@@ -195,7 +195,7 @@ pub(crate) fn emit_function(
                 let _ = writeln!(em.out, "  store ptr %slice{i}, ptr %l{i}");
             } else if abi::indirect(m, &local.ty, options).is_some() {
                 if is_large_copy_type(m, &local.ty, options.target)
-                    && em.place_width(&Place::local(local.id)).is_none()
+                    && em.place_narrow_shape(&Place::local(local.id)).is_none()
                 {
                     em.emit_copy_type(&format!("%l{i}"), &format!("%p{i}"), &local.ty, None, false);
                 } else {

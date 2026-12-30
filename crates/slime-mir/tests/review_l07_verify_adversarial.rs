@@ -65,6 +65,7 @@ fn build_rvalue_module(params: Vec<Type>, ret_ty: Type, rvalue: Rvalue) -> Modul
         gpu_stage: None,
         needs: Default::default(),
         narrow_views: Default::default(),
+        narrow_local_shapes: Default::default(),
         call_cleanup: Default::default(),
         trap_cleanup: Default::default(),
         gpu_io: vec![],

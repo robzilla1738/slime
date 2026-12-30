@@ -1,4 +1,5 @@
 use super::*;
+use crate::NarrowShape;
 
 #[derive(Clone, Debug, PartialEq, Hash)]
 pub struct GlobalDef {
@@ -412,6 +413,9 @@ pub struct Function {
     /// drop glue across several blocks. Task joins are observable boundaries.
     pub trap_cleanup: std::collections::BTreeMap<BlockId, BlockId>,
     pub narrow_views: std::collections::BTreeMap<LocalId, u32>,
+    /// Recursive narrow storage shapes for locals/params containing tuples or
+    /// arrays of tuples with narrow integer arrays.
+    pub narrow_local_shapes: std::collections::BTreeMap<LocalId, NarrowShape>,
     pub locals: Vec<LocalDecl>,
     pub ret_ty: Type,
     pub blocks: Vec<BasicBlock>,
@@ -1022,6 +1026,7 @@ impl Function {
             carried_transfer: Vec::new(),
             lexical_scopes: Vec::new(),
             narrow_views: Default::default(),
+            narrow_local_shapes: Default::default(),
             call_cleanup: Default::default(),
             trap_cleanup: Default::default(),
             locals: Vec::new(),
@@ -1055,6 +1060,75 @@ impl Function {
         });
         self.param_count += 1;
         id
+    }
+
+    pub fn local_narrow_shape(&self, id: LocalId) -> Option<NarrowShape> {
+        self.narrow_local_shapes
+            .get(&id)
+            .cloned()
+            .or_else(|| self.narrow_views.get(&id).copied().map(NarrowShape::Bits))
+    }
+
+    pub fn place_narrow_shape(&self, module: &Module, place: &Place) -> Option<NarrowShape> {
+        self.project_narrow_shape(module, place, self.local_narrow_shape(place.local))
+    }
+
+    pub fn project_narrow_shape(
+        &self,
+        module: &Module,
+        place: &Place,
+        mut shape: Option<NarrowShape>,
+    ) -> Option<NarrowShape> {
+        let mut ty = self.locals[place.local.index()].ty.clone();
+        let mut downcast: Option<u32> = None;
+        for proj in &place.projections {
+            match proj {
+                Projection::Deref => {
+                    let Type::Ref { inner, .. } = ty else { return None };
+                    ty = *inner;
+                    downcast = None;
+                }
+                Projection::Field(idx) => {
+                    let i = *idx as usize;
+                    match ty {
+                        Type::Struct(sid) => {
+                            shape = module.field_narrow_shape(sid, i);
+                            ty = module.structs.get(sid.index())?.fields.get(i)?.ty.clone();
+                        }
+                        Type::Tuple(elems) => {
+                            shape = shape.and_then(|s| s.field_shape(i));
+                            ty = elems.get(i)?.clone();
+                        }
+                        Type::Enum(eid) => {
+                            let variant = downcast?;
+                            shape = None;
+                            ty = module
+                                .enums
+                                .get(eid.index())?
+                                .variants
+                                .get(variant as usize)?
+                                .payload
+                                .get(i)?
+                                .clone();
+                        }
+                        _ => return None,
+                    }
+                    downcast = None;
+                }
+                Projection::Index(_) => match ty {
+                    Type::Array(elem, _) | Type::Slice { elem, .. } => {
+                        shape = shape.and_then(|s| s.elem_shape(&elem));
+                        ty = *elem;
+                    }
+                    _ => return None,
+                },
+                Projection::Downcast(variant) => {
+                    shape = None;
+                    downcast = Some(*variant);
+                }
+            }
+        }
+        shape
     }
 
     pub fn add_local(&mut self, name: impl Into<String>, ty: Type, mutable: bool, span: Span) -> LocalId {

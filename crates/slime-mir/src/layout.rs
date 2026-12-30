@@ -4,8 +4,8 @@ use crate::ir::{Function, Module, Operand, Place, Rvalue, Statement, Terminator}
 use crate::layout_facts::FieldUsageSummary;
 use crate::span::Span;
 use crate::types::{
-    ElemTypeId, FieldLayout, LayoutRule, SoaColumnLayout, StructId, StructLayout, TableSoaLayout,
-    Type,
+    ElemTypeId, FieldLayout, LayoutRule, NarrowShape, SoaColumnLayout, StructId, StructLayout,
+    TableSoaLayout, Type,
 };
 
 fn checked_align_up(offset: u32, align: u32) -> Option<u32> {
@@ -379,6 +379,41 @@ const STABLE_SLOT_BYTES: u32 = 12; // { gen: u32, dense_idx: u32, flags: u32 }
 const STABLE_FREELIST_BYTES_PER_SLOT: u32 = 4;
 const STABLE_D2S_BYTES_PER_ROW: u32 = 4;
 
+fn shaped_size_align(
+    module: &Module,
+    ty: &Type,
+    rule: LayoutRule,
+    shape: Option<&NarrowShape>,
+) -> Option<(u32, u32)> {
+    match (shape, ty) {
+        (Some(NarrowShape::Bits(bits)), Type::Array(elem, n))
+            if elem.is_int_or_int_array() && bits % 8 == 0 && *bits > 0 =>
+        {
+            let (es, ea) = shaped_size_align(module, elem, rule, shape)?;
+            Some((n.checked_mul(checked_align_up(es, ea)?)?, ea))
+        }
+        (Some(NarrowShape::Array(inner)), Type::Array(elem, n)) => {
+            let (es, ea) = shaped_size_align(module, elem, rule, Some(inner))?;
+            Some((n.checked_mul(checked_align_up(es, ea)?)?, ea))
+        }
+        (Some(NarrowShape::Tuple(fields)), Type::Tuple(elems)) => {
+            let mut off = 0u32;
+            let mut max_a = 1u32;
+            for (i, e) in elems.iter().enumerate() {
+                let (s, a) = shaped_size_align(module, e, rule, fields.get(i).and_then(Option::as_ref))?;
+                off = checked_align_up(off, a)?.checked_add(s)?;
+                max_a = max_a.max(a);
+            }
+            Some((checked_align_up(off, max_a)?, max_a))
+        }
+        (Some(NarrowShape::Bits(bits)), ty) if ty.is_int() && bits % 8 == 0 && *bits > 0 => {
+            let b = bits / 8;
+            Some((b, b))
+        }
+        _ => type_size_align(module, ty, rule),
+    }
+}
+
 fn layout_field_size_align(
     module: &Module,
     elem_ty: &Type,
@@ -386,35 +421,46 @@ fn layout_field_size_align(
     field_ty: &Type,
     rule: LayoutRule,
 ) -> Option<(u32, u32, Option<u32>)> {
-    let width = if rule == LayoutRule::Abi {
-        if let Type::Struct(sid) = elem_ty {
-            module.narrow_fields.get(&(*sid, field_idx)).copied()
-        } else {
-            None
+    let shape = if rule == LayoutRule::Abi {
+        match elem_ty {
+            Type::Struct(sid) => module.field_narrow_shape(*sid, field_idx),
+            _ => None,
         }
     } else {
         None
     };
-    match (width, field_ty) {
-        (Some(bits), Type::Array(_, n)) if bits % 8 == 0 && bits > 0 => {
-            let b = bits / 8;
-            Some((n.checked_mul(b)?, b, Some(bits)))
-        }
-        (Some(bits), ty) if ty.is_int() && bits % 8 == 0 && bits > 0 => {
-            let b = bits / 8;
-            Some((b, b, Some(bits)))
-        }
-        _ => {
-            let (s, a) = type_size_align(module, field_ty, rule)?;
-            Some((s, a, None))
-        }
-    }
+    let (s, a) = shaped_size_align(module, field_ty, rule, shape.as_ref())?;
+    let bits = shape.as_ref().and_then(NarrowShape::as_bits).filter(|_| field_ty.is_int_or_int_array());
+    Some((s, a, bits))
 }
 
 fn fnv_update(hash: &mut u64, bytes: &[u8]) {
     for &b in bytes {
         *hash ^= u64::from(b);
         *hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+}
+
+fn hash_narrow_shape(shape: &NarrowShape, h: &mut u64) {
+    match shape {
+        NarrowShape::Bits(bits) => {
+            fnv_update(h, &[1]);
+            fnv_update(h, &bits.to_le_bytes());
+        }
+        NarrowShape::Array(inner) => {
+            fnv_update(h, &[2]);
+            hash_narrow_shape(inner, h);
+        }
+        NarrowShape::Tuple(fields) => {
+            fnv_update(h, &[3]);
+            fnv_update(h, &(fields.len() as u32).to_le_bytes());
+            for field in fields {
+                match field {
+                    Some(inner) => hash_narrow_shape(inner, h),
+                    None => fnv_update(h, &[0]),
+                }
+            }
+        }
     }
 }
 
@@ -443,7 +489,11 @@ fn hash_type(module: &Module, ty: &Type, h: &mut u64, visited: &mut BTreeSet<(u8
                     for (fi, f) in def.fields.iter().enumerate() {
                         fnv_update(h, f.name.as_bytes());
                         fnv_update(h, &[0xff]);
-                        fnv_update(h, &module.narrow_fields.get(&(*sid, fi)).copied().unwrap_or(0).to_le_bytes());
+                        if let Some(shape) = module.field_narrow_shape(*sid, fi) {
+                            hash_narrow_shape(&shape, h);
+                        } else {
+                            fnv_update(h, &[0]);
+                        }
                         hash_type(module, &f.ty, h, visited);
                     }
                 }

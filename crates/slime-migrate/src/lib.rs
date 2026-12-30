@@ -4,6 +4,7 @@ pub mod comments;
 mod emit;
 pub mod emit_expr;
 mod emit_item;
+pub mod index;
 pub mod json;
 pub mod keywords;
 pub mod lifetimes;
@@ -13,11 +14,12 @@ pub mod types;
 pub mod verify;
 
 use crate::emit::{Emitter, FnRecord};
+use crate::index::CrateIndex;
 use crate::keywords::{sanitize_pkg_name, MigrateDiag};
 use crate::macros::MacroTable;
 use crate::safety::SafetyObligation;
 use crate::verify::{check_with_slime, SlimeCheckOutcome};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -304,14 +306,29 @@ pub fn translate_source(
     opts: &MigrateOptions,
 ) -> Result<TranslatedModule, MigrateError> {
     let mut macros = MacroTable::default();
-    translate_source_with_macros(source, source_path, opts, &mut macros, false)
+    translate_source_with_context(
+        source,
+        source_path,
+        opts,
+        &mut macros,
+        "",
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+        &[],
+        false,
+    )
 }
 
-fn translate_source_with_macros(
+#[allow(clippy::too_many_arguments)]
+fn translate_source_with_context(
     source: &str,
     source_path: &str,
     opts: &MigrateOptions,
     macros: &mut MacroTable,
+    module_path: &str,
+    crate_use_rewrites: &BTreeMap<String, String>,
+    skip_root_items: &BTreeSet<usize>,
+    extra_root_reexports: &[String],
     in_test_file: bool,
 ) -> Result<TranslatedModule, MigrateError> {
     let mut file = syn::parse_file(source).map_err(|e| MigrateError::Parse {
@@ -319,20 +336,54 @@ fn translate_source_with_macros(
         message: e.to_string(),
     })?;
 
-    let mut macros_expanded = 0usize;
-    let file_macros = if opts.expand_macros {
+    let macros_expanded = if opts.expand_macros {
         let scoped = macros.for_file(&file);
-        macros_expanded = scoped.expand_file_items(&mut file);
-        let _ = scoped;
-        macros_expanded
+        scoped.expand_file_items(&mut file)
     } else {
         0
     };
-    let _ = file_macros;
 
+    emit_parsed_file(
+        source,
+        source_path,
+        &file,
+        macros_expanded,
+        None,
+        module_path,
+        crate_use_rewrites,
+        skip_root_items,
+        extra_root_reexports,
+        in_test_file,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_parsed_file(
+    source: &str,
+    source_path: &str,
+    file: &syn::File,
+    macros_expanded: usize,
+    shared_index: Option<&CrateIndex>,
+    module_path: &str,
+    crate_use_rewrites: &BTreeMap<String, String>,
+    skip_root_items: &BTreeSet<usize>,
+    extra_root_reexports: &[String],
+    in_test_file: bool,
+) -> Result<TranslatedModule, MigrateError> {
     let mut emitter = Emitter::new(source, in_test_file);
     emitter.macros_expanded = macros_expanded;
-    emitter.emit_file(&file);
+    emitter.index = match shared_index {
+        Some(idx) => idx.clone(),
+        None => CrateIndex::from_file(file),
+    };
+    emitter.module_path = module_path.to_owned();
+    emitter.crate_use_rewrites = crate_use_rewrites.clone();
+    emitter.skip_root_items = skip_root_items.clone();
+    if !skip_root_items.is_empty() {
+        emitter.extra_root_mod = true;
+        emitter.extra_root_reexports = extra_root_reexports.to_vec();
+    }
+    emitter.emit_file(file);
 
     let comments_total = emitter.comments.total();
     let comments_emitted = emitter.comments.emitted();
@@ -356,6 +407,17 @@ pub fn translate_crate(
     out_dir: &Path,
     opts: &MigrateOptions,
 ) -> Result<CrateReport, MigrateError> {
+    let mut visited = BTreeSet::new();
+    translate_crate_inner(crate_dir, out_dir, opts, &mut visited, 0)
+}
+
+fn translate_crate_inner(
+    crate_dir: &Path,
+    out_dir: &Path,
+    opts: &MigrateOptions,
+    visited: &mut BTreeSet<PathBuf>,
+    depth: usize,
+) -> Result<CrateReport, MigrateError> {
     let manifest_path = crate_dir.join("Cargo.toml");
     if !manifest_path.is_file() {
         return Err(MigrateError::InvalidInput(format!(
@@ -363,6 +425,25 @@ pub fn translate_crate(
             crate_dir.display()
         )));
     }
+    let canon_self = fs::canonicalize(crate_dir).ok();
+    if let Some(ref c) = canon_self {
+        visited.insert(c.clone());
+    }
+    let res = translate_crate_with_active(crate_dir, out_dir, opts, visited, depth);
+    if let Some(c) = canon_self {
+        visited.remove(&c);
+    }
+    res
+}
+
+fn translate_crate_with_active(
+    crate_dir: &Path,
+    out_dir: &Path,
+    opts: &MigrateOptions,
+    visited: &mut BTreeSet<PathBuf>,
+    depth: usize,
+) -> Result<CrateReport, MigrateError> {
+    let manifest_path = crate_dir.join("Cargo.toml");
     let manifest = fs::read_to_string(&manifest_path)?;
     let (pkg_name, version, license) = parse_cargo_metadata(&manifest, crate_dir);
     let final_name = opts
@@ -392,10 +473,11 @@ pub fn translate_crate(
     }
     rs_files.sort();
 
-    // Pass 1: collect only `#[macro_export] macro_rules!` across files so private same-name
-    // macros in sibling modules never overwrite each other.
+    // Pass 1: collect `#[macro_export]` macros, crate-wide type/struct index, and parsed ASTs.
     let mut macros = MacroTable::default();
-    let mut cached_sources = Vec::with_capacity(rs_files.len());
+    let mut crate_index = CrateIndex::default();
+    let mut cached_sources: Vec<(String, String, Result<syn::File, String>)> =
+        Vec::with_capacity(rs_files.len());
     for path in &rs_files {
         let rel = path
             .strip_prefix(crate_dir)
@@ -403,20 +485,45 @@ pub fn translate_crate(
             .to_string_lossy()
             .replace('\\', "/");
         let src = fs::read_to_string(path)?;
-        if opts.expand_macros {
-            if let Ok(parsed) = syn::parse_file(&src) {
-                macros.collect_exported_from_file(&parsed);
+        let parsed = syn::parse_file(&src).map_err(|e| e.to_string());
+        if let Ok(ref pf) = parsed {
+            if opts.expand_macros {
+                macros.collect_exported_from_file(pf);
+            }
+            crate_index.collect_file(pf);
+        }
+        cached_sources.push((rel, src, parsed));
+    }
+
+    // Pass 1b: expand macros once per parsed AST so `plan_cycle_breaks` and `lib.slime` share exact item indices.
+    let mut expanded_files: Vec<(String, String, Option<syn::File>, usize)> =
+        Vec::with_capacity(cached_sources.len());
+    for (rel, src, parsed) in cached_sources {
+        match parsed {
+            Ok(mut pf) => {
+                let expanded = if opts.expand_macros {
+                    macros.for_file(&pf).expand_file_items(&mut pf)
+                } else {
+                    0
+                };
+                crate_index.collect_file(&pf);
+                expanded_files.push((rel, src, Some(pf), expanded));
+            }
+            Err(_) => {
+                expanded_files.push((rel, src, None, 0));
             }
         }
-        cached_sources.push((rel, src));
     }
+
+    // Break `crate -> submod -> crate` cycles via direct re-export forwarding and root-item extraction.
+    let cycle_plan = plan_cycle_breaks(&expanded_files, &crate_index, &final_name);
 
     fs::create_dir_all(out_dir)?;
     let mut report = CrateReport {
         name: pkg_name,
         version,
         license,
-        files_total: cached_sources.len(),
+        files_total: expanded_files.len(),
         parse_errors: 0,
         rust_loc: 0,
         slime_loc: 0,
@@ -434,55 +541,134 @@ pub fn translate_crate(
         rust_check_ok,
     };
 
-    for (rel, src) in &cached_sources {
+    for (rel, src, parsed, macros_expanded) in &expanded_files {
         report.rust_loc += src.lines().count();
+        let Some(pf) = parsed.as_ref() else {
+            report.parse_errors += 1;
+            continue;
+        };
         let is_test_file = rel.starts_with("tests/");
-        match translate_source_with_macros(src, rel, opts, &mut macros, is_test_file) {
-            Ok(module) => {
-                report.slime_loc += module.slime_source.lines().count();
-                report.macros_expanded += module.macros_expanded;
-                report.comments_emitted += module.comments_emitted;
-                report.comments_total += module.comments_total;
-                report.uses_trusted |= module.uses_trusted;
-                report.obligations_count += module.obligations.len();
-                for f in &module.functions {
-                    if f.is_test {
-                        report.test_fns_total += 1;
-                        if f.clean {
-                            report.test_fns_clean += 1;
-                        }
-                    } else {
-                        report.prod_fns_total += 1;
-                        if f.clean {
-                            report.prod_fns_clean += 1;
-                        }
-                    }
+        let is_lib_rs = rel == "src/lib.rs";
+        let mod_path = module_path_for_rel(&final_name, rel);
+        let skip_set = if is_lib_rs {
+            &cycle_plan.skip_lib_items
+        } else {
+            &cycle_plan.empty_skip
+        };
+        let extra_reexports = if is_lib_rs {
+            cycle_plan.extracted_names.as_slice()
+        } else {
+            &[]
+        };
+        let Ok(module) = emit_parsed_file(
+            src,
+            rel,
+            pf,
+            *macros_expanded,
+            Some(&crate_index),
+            &mod_path,
+            &cycle_plan.rewrites,
+            skip_set,
+            extra_reexports,
+            is_test_file,
+        ) else {
+            report.parse_errors += 1;
+            continue;
+        };
+        report.slime_loc += module.slime_source.lines().count();
+        report.macros_expanded += module.macros_expanded;
+        report.comments_emitted += module.comments_emitted;
+        report.comments_total += module.comments_total;
+        report.uses_trusted |= module.uses_trusted;
+        report.obligations_count += module.obligations.len();
+        for f in &module.functions {
+            if f.is_test {
+                report.test_fns_total += 1;
+                if f.clean {
+                    report.test_fns_clean += 1;
                 }
-                for d in &module.diagnostics {
-                    *report.diag_counts.entry(d.code.clone()).or_insert(0) += 1;
+            } else {
+                report.prod_fns_total += 1;
+                if f.clean {
+                    report.prod_fns_clean += 1;
                 }
-                let out_rel = rel.strip_suffix(".rs").unwrap_or(rel);
-                let segs: Vec<&str> = out_rel.split('/').collect();
-                let last_idx = segs.len().saturating_sub(1);
-                let escaped_rel: Vec<String> = segs
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, seg)| {
-                        if idx == 0 || (idx == last_idx && seg == "mod") {
-                            seg.to_owned()
-                        } else {
-                            crate::keywords::escape_ident(seg)
-                        }
-                    })
-                    .collect();
-                let out_path = out_dir.join(format!("{}.slime", escaped_rel.join("/")));
-                if let Some(parent) = out_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(&out_path, &module.slime_source)?;
             }
-            Err(_) => {
-                report.parse_errors += 1;
+        }
+        for d in &module.diagnostics {
+            *report.diag_counts.entry(d.code.clone()).or_insert(0) += 1;
+        }
+        let out_rel = rel.strip_suffix(".rs").unwrap_or(rel);
+        let segs: Vec<&str> = out_rel.split('/').collect();
+        let last_idx = segs.len().saturating_sub(1);
+        let escaped_rel: Vec<String> = segs
+            .into_iter()
+            .enumerate()
+            .map(|(idx, seg)| {
+                if idx == 0 || (idx == last_idx && seg == "mod") {
+                    seg.to_owned()
+                } else {
+                    crate::keywords::escape_ident(seg)
+                }
+            })
+            .collect();
+        let out_path = out_dir.join(format!("{}.slime", escaped_rel.join("/")));
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&out_path, &module.slime_source)?;
+    }
+
+    if let Some(root_mod) = cycle_plan.extracted_module {
+        let root_path = out_dir.join("src/_crate_root.slime");
+        fs::write(&root_path, &root_mod.slime_source)?;
+        report.slime_loc += root_mod.slime_source.lines().count();
+        report.comments_emitted =
+            (report.comments_emitted + root_mod.comments_emitted).min(report.comments_total);
+        report.uses_trusted |= root_mod.uses_trusted;
+        report.obligations_count += root_mod.obligations.len();
+        for f in &root_mod.functions {
+            if f.is_test {
+                report.test_fns_total += 1;
+                if f.clean {
+                    report.test_fns_clean += 1;
+                }
+            } else {
+                report.prod_fns_total += 1;
+                if f.clean {
+                    report.prod_fns_clean += 1;
+                }
+            }
+        }
+        for d in &root_mod.diagnostics {
+            *report.diag_counts.entry(d.code.clone()).or_insert(0) += 1;
+        }
+    }
+
+    // Recursively translate local Cargo `[dependencies]` path crates (bounded depth, cycle-safe)
+    // so `slime.toml` wires real `[dependencies]` instead of emitting `E0202`.
+    let mut slime_deps = Vec::new();
+    if opts.emit_slime_toml && depth < 3 {
+        let local_deps = parse_local_path_deps(&manifest, crate_dir);
+        for (dep_name, dep_dir) in local_deps {
+            let Ok(canon) = fs::canonicalize(&dep_dir) else {
+                continue;
+            };
+            if visited.contains(&canon) {
+                continue;
+            }
+            let dep_pkg = sanitize_pkg_name(&dep_name);
+            let dep_out = out_dir.join("deps").join(&dep_pkg);
+            let dep_opts = MigrateOptions {
+                check_rust: false,
+                translate_tests: false,
+                expand_macros: opts.expand_macros,
+                emit_slime_toml: true,
+                package_name: Some(dep_pkg.clone()),
+                verify_with_slime: None,
+                run_slime_tests: false,
+            };
+            if translate_crate_inner(&dep_dir, &dep_out, &dep_opts, visited, depth + 1).is_ok() {
+                slime_deps.push((dep_pkg.clone(), format!("deps/{dep_pkg}")));
             }
         }
     }
@@ -500,8 +686,17 @@ pub fn translate_crate(
         } else {
             ""
         };
+        let deps_section = if slime_deps.is_empty() {
+            String::new()
+        } else {
+            let mut s = String::from("\n[dependencies]\n");
+            for (k, v) in &slime_deps {
+                s.push_str(&format!("{k} = {{ path = \"{v}\" }}\n"));
+            }
+            s
+        };
         let toml = format!(
-            "[package]\nname = \"{final_name}\"\nversion = \"{}\"\nedition = \"0.5\"\n{trusted_line}\n{target_section}",
+            "[package]\nname = \"{final_name}\"\nversion = \"{}\"\nedition = \"0.5\"\n{trusted_line}\n{target_section}{deps_section}",
             report.version
         );
         fs::write(out_dir.join("slime.toml"), toml)?;
@@ -514,6 +709,275 @@ pub fn translate_crate(
 
     fs::write(out_dir.join("migration_report.json"), report.to_json())?;
     Ok(report)
+}
+
+struct CyclePlan {
+    rewrites: BTreeMap<String, String>,
+    skip_lib_items: BTreeSet<usize>,
+    empty_skip: BTreeSet<usize>,
+    extracted_names: Vec<String>,
+    extracted_module: Option<ExtractedRoot>,
+}
+
+struct ExtractedRoot {
+    slime_source: String,
+    functions: Vec<FnRecord>,
+    diagnostics: Vec<MigrateDiag>,
+    comments_emitted: usize,
+    uses_trusted: bool,
+    obligations: Vec<SafetyObligation>,
+}
+
+fn plan_cycle_breaks(
+    files: &[(String, String, Option<syn::File>, usize)],
+    crate_index: &CrateIndex,
+    pkg_name: &str,
+) -> CyclePlan {
+    let mut plan = CyclePlan {
+        rewrites: BTreeMap::new(),
+        skip_lib_items: BTreeSet::new(),
+        empty_skip: BTreeSet::new(),
+        extracted_names: Vec::new(),
+        extracted_module: None,
+    };
+    let Some((_, lib_src, Some(lib_file), _)) = files.iter().find(|(rel, _, _, _)| rel == "src/lib.rs") else {
+        return plan;
+    };
+
+    // 1. Collect all `use crate::<Name>` items referenced from non-`lib.rs` files.
+    let mut needed_from_root = BTreeSet::new();
+    for (rel, _, parsed, _) in files {
+        if rel == "src/lib.rs" {
+            continue;
+        }
+        if let Some(pf) = parsed {
+            collect_crate_root_refs(&pf.items, &mut needed_from_root);
+        }
+    }
+    if needed_from_root.is_empty() {
+        return plan;
+    }
+
+    // 2. Collect `pub use submod::{Item, ...};` re-exports in `src/lib.rs` for direct forwarding.
+    let mut reexports = BTreeMap::new();
+    for item in &lib_file.items {
+        if let syn::Item::Use(iu) = item {
+            if matches!(iu.vis, syn::Visibility::Public(_)) {
+                collect_reexport_targets(&iu.tree, Vec::new(), &mut reexports);
+            }
+        }
+    }
+    for name in &needed_from_root {
+        if let Some(target) = reexports.get(name) {
+            plan.rewrites.insert(name.clone(), format!("crate.{target}"));
+        }
+    }
+
+    // 3. Collect root-defined items (`struct`, `enum`, `type`, `const`) imported by submodules
+    //    (along with their inherent/trait impl blocks) and extract into `src/_crate_root.slime`.
+    let mut extracted_names_set = BTreeSet::new();
+    let mut root_item_names = BTreeSet::new();
+    for (idx, item) in lib_file.items.iter().enumerate() {
+        let name = match item {
+            syn::Item::Struct(s) => Some(s.ident.to_string()),
+            syn::Item::Enum(e) => Some(e.ident.to_string()),
+            syn::Item::Type(t) => Some(t.ident.to_string()),
+            syn::Item::Const(c) => Some(c.ident.to_string()),
+            _ => None,
+        };
+        if let Some(raw_nm) = name {
+            let nm = crate::keywords::escape_ident(&raw_nm);
+            if needed_from_root.contains(&nm) && !plan.rewrites.contains_key(&nm) {
+                plan.skip_lib_items.insert(idx);
+                extracted_names_set.insert(raw_nm);
+                root_item_names.insert(nm);
+            }
+        }
+    }
+    if !extracted_names_set.is_empty() {
+        let mut impl_indices = Vec::new();
+        for (idx, item) in lib_file.items.iter().enumerate() {
+            if let syn::Item::Impl(imp) = item {
+                if let syn::Type::Path(tp) = imp.self_ty.as_ref() {
+                    if tp.qself.is_none() && tp.path.segments.len() == 1 {
+                        let seg = &tp.path.segments[0];
+                        if extracted_names_set.contains(&seg.ident.to_string()) {
+                            impl_indices.push(idx);
+                        }
+                    }
+                }
+            }
+        }
+        for idx in impl_indices {
+            plan.skip_lib_items.insert(idx);
+        }
+        let mut em = Emitter::new(lib_src, false);
+        em.index = crate_index.clone();
+        em.module_path = format!("{pkg_name}::_crate_root");
+        em.only_items = Some(plan.skip_lib_items.clone());
+        em.out.push_str("//! Items extracted from crate root to break `crate -> mod -> crate` import cycles.\n\n");
+        em.emit_file(lib_file);
+        for nm in &root_item_names {
+            plan.rewrites.insert(nm.clone(), format!("crate._crate_root.{nm}"));
+        }
+        let emitted_comments = em.comments.emitted();
+        plan.extracted_names = root_item_names.into_iter().collect();
+        plan.extracted_module = Some(ExtractedRoot {
+            slime_source: em.out,
+            functions: em.fn_records,
+            diagnostics: em.diagnostics,
+            comments_emitted: emitted_comments,
+            uses_trusted: em.uses_trusted,
+            obligations: em.obligations,
+        });
+    }
+
+    plan
+}
+
+fn collect_crate_root_refs(items: &[syn::Item], out: &mut BTreeSet<String>) {
+    for item in items {
+        match item {
+            syn::Item::Use(iu) => collect_crate_use_tree(&iu.tree, out),
+            syn::Item::Mod(im) => {
+                if let Some((_, sub)) = &im.content {
+                    collect_crate_root_refs(sub, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_crate_use_tree(tree: &syn::UseTree, out: &mut BTreeSet<String>) {
+    if let syn::UseTree::Path(p) = tree {
+        if p.ident == "crate" {
+            match p.tree.as_ref() {
+                syn::UseTree::Name(n) => {
+                    out.insert(crate::keywords::escape_path_seg(&n.ident.to_string()));
+                }
+                syn::UseTree::Rename(r) => {
+                    out.insert(crate::keywords::escape_path_seg(&r.ident.to_string()));
+                }
+                syn::UseTree::Group(g) => {
+                    for it in &g.items {
+                        match it {
+                            syn::UseTree::Name(n) => {
+                                out.insert(crate::keywords::escape_path_seg(&n.ident.to_string()));
+                            }
+                            syn::UseTree::Rename(r) => {
+                                out.insert(crate::keywords::escape_path_seg(&r.ident.to_string()));
+                            }
+                            syn::UseTree::Path(sub) => {
+                                out.insert(crate::keywords::escape_path_seg(&sub.ident.to_string()));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn collect_reexport_targets(
+    tree: &syn::UseTree,
+    mut prefix: Vec<String>,
+    out: &mut BTreeMap<String, String>,
+) {
+    match tree {
+        syn::UseTree::Path(p) => {
+            let seg = crate::keywords::escape_path_seg(&p.ident.to_string());
+            if seg != "self" && seg != "crate" {
+                prefix.push(seg);
+            }
+            collect_reexport_targets(&p.tree, prefix, out);
+        }
+        syn::UseTree::Name(n) => {
+            let name = crate::keywords::escape_path_seg(&n.ident.to_string());
+            if name != "self" && !prefix.is_empty() {
+                let mut full = prefix;
+                full.push(name.clone());
+                out.entry(name).or_insert_with(|| full.join("."));
+            }
+        }
+        syn::UseTree::Rename(r) => {
+            let src = crate::keywords::escape_path_seg(&r.ident.to_string());
+            let dst = crate::keywords::escape_ident(&r.rename.to_string());
+            if dst != "_" && !prefix.is_empty() {
+                let mut full = prefix;
+                full.push(src);
+                out.entry(dst).or_insert_with(|| full.join("."));
+            }
+        }
+        syn::UseTree::Group(g) => {
+            for item in &g.items {
+                collect_reexport_targets(item, prefix.clone(), out);
+            }
+        }
+        syn::UseTree::Glob(_) => {}
+    }
+}
+
+fn module_path_for_rel(pkg_name: &str, rel: &str) -> String {
+    let trimmed = rel
+        .strip_prefix("src/")
+        .unwrap_or(rel)
+        .strip_suffix(".rs")
+        .unwrap_or(rel);
+    if trimmed == "lib" || trimmed == "main" {
+        return pkg_name.to_owned();
+    }
+    let clean = trimmed.strip_suffix("/mod").unwrap_or(trimmed);
+    format!("{pkg_name}::{}", clean.replace('/', "::"))
+}
+
+fn parse_local_path_deps(manifest: &str, crate_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut deps = Vec::new();
+    let mut section = String::new();
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].trim().to_owned();
+            continue;
+        }
+        if section == "dependencies" {
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let name = k.trim();
+                let val = v.trim();
+                if let Some(inner) = val.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                    for entry in inner.split(',') {
+                        if let Some((ek, ev)) = entry.split_once('=') {
+                            if ek.trim() == "path" {
+                                if let Some(rel_p) = extract_toml_str(ev.trim()) {
+                                    let full = crate_dir.join(rel_p);
+                                    if full.join("Cargo.toml").is_file() {
+                                        deps.push((name.to_owned(), full));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(name) = section.strip_prefix("dependencies.") {
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == "path" {
+                    if let Some(rel_p) = extract_toml_str(v.trim()) {
+                        let full = crate_dir.join(rel_p);
+                        if full.join("Cargo.toml").is_file() {
+                            deps.push((name.trim().to_owned(), full));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    deps
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
