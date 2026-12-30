@@ -573,6 +573,45 @@ fn walk_stmts(
                 walk_expr(module, fid, func, e, loop_trip, mult, acc, visited, local_types, depth);
             }
             GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
+            GpuStmt::Atomic { target, value, compare, .. } => {
+                walk_expr(module, fid, func, value, loop_trip, mult, acc, visited, local_types, depth);
+                if let Some(c) = compare {
+                    walk_expr(module, fid, func, c, loop_trip, mult, acc, visited, local_types, depth);
+                }
+                for proj in &target.projections {
+                    if let GpuPlaceProj::Index(idx) = proj {
+                        walk_expr(module, fid, func, idx, loop_trip, mult, acc, visited, local_types, depth);
+                    }
+                }
+                acc.mem_write_bytes = acc.mem_write_bytes.saturating_add(4u64.saturating_mul(mult));
+            }
+            GpuStmt::TextureStore { coord, value, .. } => {
+                walk_expr(module, fid, func, coord, loop_trip, mult, acc, visited, local_types, depth);
+                walk_expr(module, fid, func, value, loop_trip, mult, acc, visited, local_types, depth);
+                acc.texture_ops = acc.texture_ops.saturating_add(mult);
+                acc.mem_write_bytes = acc.mem_write_bytes.saturating_add(16u64.saturating_mul(mult));
+            }
+            GpuStmt::SubgroupBallot { predicate, .. } => {
+                if let Some(p) = predicate {
+                    walk_expr(module, fid, func, p, loop_trip, mult, acc, visited, local_types, depth);
+                }
+                acc.arith_ops = acc.arith_ops.saturating_add(mult);
+            }
+            GpuStmt::SubgroupCollective { value, .. } => {
+                walk_expr(module, fid, func, value, loop_trip, mult, acc, visited, local_types, depth);
+                acc.arith_ops = acc.arith_ops.saturating_add(5u64.saturating_mul(mult));
+            }
+            GpuStmt::SubgroupShuffle { value, lane_or_mask, .. } => {
+                walk_expr(module, fid, func, value, loop_trip, mult, acc, visited, local_types, depth);
+                if let Some(l) = lane_or_mask {
+                    walk_expr(module, fid, func, l, loop_trip, mult, acc, visited, local_types, depth);
+                }
+                acc.arith_ops = acc.arith_ops.saturating_add(mult);
+            }
+            GpuStmt::MatrixUnitMulAdd { m, n, k, .. } => {
+                let ops = u64::from(*m).saturating_mul(u64::from(*n)).saturating_mul(u64::from(*k)).saturating_mul(2);
+                acc.arith_ops = acc.arith_ops.saturating_add(ops.saturating_mul(mult));
+            }
         }
     }
 }
@@ -807,7 +846,7 @@ fn type_scalar_bytes(module: &GpuModule, ty: &GpuType) -> u32 {
 fn type_scalar_slots(module: &GpuModule, ty: &GpuType) -> u32 {
     match ty {
         GpuType::Unit | GpuType::Texture(_) | GpuType::Sampler { .. } => 0,
-        GpuType::Scalar(_) => 1,
+        GpuType::Scalar(_) | GpuType::Atomic(_) => 1,
         GpuType::Vector { size, .. } => size.count(),
         GpuType::Matrix { cols, rows } => cols.count().saturating_mul(rows.count()),
         GpuType::Array { elem, len } => type_scalar_slots(module, elem).saturating_mul(*len),
