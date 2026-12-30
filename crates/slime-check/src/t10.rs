@@ -506,11 +506,12 @@ pub(super) fn resolve_from_impl(
         if matches!(param_ty, Ty::Error) || !tctx.unify(&param_ty, src_ty) {
             continue;
         }
-        if let Some(ret_ty) = from_fn.ret.as_ref() {
-            let resolved_ret = subst_ty(&resolve_hir_type(hir, ret_ty), &fresh_args);
-            if matches!(resolved_ret, Ty::Error) || !tctx.unify(&resolved_ret, dst_ty) {
-                continue;
-            }
+        let resolved_ret = match from_fn.ret.as_ref() {
+            Some(ret_ty) => subst_ty(&resolve_hir_type(hir, ret_ty), &fresh_args),
+            None => Ty::Unit,
+        };
+        if matches!(resolved_ret, Ty::Error) || !tctx.unify(&resolved_ret, dst_ty) {
+            continue;
         }
         let concrete_args: Vec<Ty> = fresh_args.iter().map(|a| tctx.zonk(a, true)).collect();
         if concrete_args

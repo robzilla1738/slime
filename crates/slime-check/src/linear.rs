@@ -89,7 +89,7 @@ struct LinearChecker<'a, 'b> {
             }
         }
     }
-    let _ = lc.check_block(body, &mut flow, UseMode::Consume);
+    let _ = lc.check_block_inner(body, &mut flow, UseMode::Consume, true);
     if flow.reachable {
         lc.assert_all_consumed(&flow, body.span, "function exits");
     }
@@ -287,7 +287,61 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
         }
     }
 
+    fn finish_return_expr(&mut self, val: Option<&'b HirExpr>, at: Span, flow: &mut Flow, reason: &str) {
+        let outcome = val
+            .and_then(classify_return_expr)
+            .unwrap_or(if self.ret_is_fallible { ReturnOutcome::Both } else { ReturnOutcome::Ok });
+        if matches!(outcome, ReturnOutcome::Ok | ReturnOutcome::Both) {
+            let mut ok_flow = flow.clone();
+            self.run_cleanups(&mut ok_flow, false, None);
+            self.assert_all_consumed(&ok_flow, at, reason);
+        }
+        if matches!(outcome, ReturnOutcome::Err | ReturnOutcome::Both) {
+            let mut err_flow = flow.clone();
+            self.run_cleanups(&mut err_flow, true, None);
+            self.assert_all_consumed(&err_flow, at, reason);
+        }
+        flow.reachable = false;
+    }
+
+    fn check_tail_expr(&mut self, expr: &'b HirExpr, flow: &mut Flow, mode: UseMode) -> bool {
+        match &expr.kind {
+            HirExprKind::Block(b) => self.check_block_inner(b, flow, mode, true),
+            HirExprKind::Provide { providers, body } => {
+                for p in providers {
+                    self.check_discard(p, flow, "provider expression discards a `@linear` value");
+                }
+                self.check_block_inner(body, flow, mode, true)
+            }
+            HirExprKind::If { cond, then_branch, else_branch: Some(eb) } => {
+                if self.check_expr(cond, flow, UseMode::Discard) {
+                    self.err_unconsumed("`if` condition discards a `@linear` value", cond.span, "consume the `@linear` value before evaluating the condition");
+                }
+                if flow.reachable {
+                    let mut then_flow = flow.clone();
+                    let _ = self.check_block_inner(then_branch, &mut then_flow, mode, true);
+                    let mut else_flow = flow.clone();
+                    let _ = self.check_tail_expr(eb, &mut else_flow, mode);
+                    flow.reachable = false;
+                }
+                false
+            }
+            HirExprKind::Match { scrutinee, arms } => self.check_match(scrutinee, arms, flow, mode, true),
+            _ => {
+                let _ = self.check_expr(expr, flow, mode);
+                if flow.reachable {
+                    self.finish_return_expr(Some(expr), expr.span, flow, "function exits");
+                }
+                false
+            }
+        }
+    }
+
     fn check_block(&mut self, block: &'b HirBlock, flow: &mut Flow, mode: UseMode) -> bool {
+        self.check_block_inner(block, flow, mode, false)
+    }
+
+    fn check_block_inner(&mut self, block: &'b HirBlock, flow: &mut Flow, mode: UseMode, is_fn_tail: bool) -> bool {
         let mut scope_locals = Vec::new();
         self.cleanup_scopes.push(CleanupScope {
             loop_depth: self.loops.len(),
@@ -317,7 +371,11 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
         }
         let produced = if flow.reachable {
             if let Some(ref tail) = block.tail {
-                self.check_expr(tail, flow, mode)
+                if is_fn_tail {
+                    self.check_tail_expr(tail, flow, mode)
+                } else {
+                    self.check_expr(tail, flow, mode)
+                }
             } else {
                 false
             }
@@ -330,7 +388,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                 if !item.is_err {
                     self.check_cleanup_body(item.body, flow);
                 } else if !item.ran {
-                    let mut err_flow = flow.clone();
+                    let mut err_flow = Flow::new();
                     self.check_cleanup_body(item.body, &mut err_flow);
                 }
             }
@@ -354,6 +412,58 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
             }
         }
         produced
+    }
+
+    fn check_match(&mut self, scrutinee: &'b HirExpr, arms: &'b [slime_hir::HirMatchArm], flow: &mut Flow, mode: UseMode, is_fn_tail: bool) -> bool {
+        let sc_ty = self.expr_ty(scrutinee.id);
+        let _ = self.check_expr(scrutinee, flow, UseMode::Consume);
+        let base_flow = flow.clone();
+        let mut joined = base_flow.clone();
+        joined.reachable = false;
+        let mut any_produced = false;
+        let mut prior_unguarded: Vec<&HirPattern> = Vec::new();
+        for arm in arms {
+            let mut arm_flow = base_flow.clone();
+            let mut arm_locals = Vec::new();
+            collect_pat_locals(&arm.pattern, &mut arm_locals);
+            if let Some(rem_ty) = crate::exhaust::arm_discards_linear(self.hir, &sc_ty, &arm.pattern, &prior_unguarded, self.pointer_width, &|t| self.lower_ty(t)) {
+                self.err_unconsumed(format!("wildcard pattern `_` discards `@linear` value of type `{rem_ty}`"), arm.pattern.span, "bind the value and consume it explicitly");
+            }
+            self.bind_pattern(&arm.pattern, &sc_ty, &mut arm_flow, true);
+            let arm_lin_set: HashSet<LocalId> = arm_locals.into_iter().filter(|l| self.is_local_linear(*l)).collect();
+            if let Some(ref g) = arm.guard {
+                let pre_guard = arm_flow.clone();
+                if self.check_expr(g, &mut arm_flow, UseMode::Discard) {
+                    self.err_unconsumed("`match` guard discards a `@linear` value", g.span, "consume the value inside the arm body instead of the guard");
+                }
+                if arm_flow.reachable {
+                    let changed: Vec<(LocalId, Span)> = pre_guard.states.iter().filter_map(|(&lid, &pre_st)| match (pre_st, arm_flow.state(lid)) {
+                        (ValState::Live(s), ValState::Consumed | ValState::MaybeLive(_)) | (ValState::MaybeLive(s), ValState::Consumed) => Some((lid, s)),
+                        _ => None,
+                    }).collect();
+                    for (lid, live_span) in changed {
+                        self.err_local_unconsumed(lid, live_span, g.span, "consumed inside a `match` guard (guard may evaluate to `false`)");
+                    }
+                }
+            }
+            if arm_flow.reachable {
+                let p = if is_fn_tail {
+                    self.check_tail_expr(&arm.body, &mut arm_flow, mode)
+                } else {
+                    self.check_expr(&arm.body, &mut arm_flow, mode)
+                };
+                if arm_flow.reachable {
+                    self.assert_locals_consumed(&arm_flow, &arm_lin_set, arm.body.span, "`match` arm exits");
+                    any_produced |= p;
+                }
+                joined.join_from(&arm_flow);
+            }
+            if arm.guard.is_none() {
+                prior_unguarded.push(&arm.pattern);
+            }
+        }
+        *flow = joined;
+        any_produced
     }
 
     fn check_stmt(&mut self, stmt: &'b HirStmt, flow: &mut Flow) {
@@ -670,33 +780,42 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                     }
                 }
                 if self.is_local_linear(*lid) {
+                    let cleanup_done = flow.cleanup_consumed.contains(lid);
                     match mode {
                         UseMode::Consume | UseMode::Discard => {
                             if self.borrowed_linear_params.contains(lid) {
-                                self.err_unconsumed(
-                                    "cannot consume or move out of a borrowed `@linear` parameter",
-                                    expr.span,
-                                    "mark the parameter `take` to transfer ownership",
-                                );
+                                self.err_unconsumed("cannot consume or move out of a borrowed `@linear` parameter", expr.span, "mark the parameter `take` to transfer ownership");
                             }
-                            if self.in_cleanup && flow.state(*lid) == ValState::Consumed {
-                                let name = self
-                                    .hir
-                                    .local(*lid)
-                                    .map(|l| l.name.as_str())
-                                    .unwrap_or("value");
+                            let double_use = if self.in_cleanup {
+                                matches!(flow.states.get(lid).copied(), Some(ValState::Consumed | ValState::MaybeLive(_)))
+                            } else {
+                                cleanup_done
+                            };
+                            if double_use {
+                                let name = self.hir.local(*lid).map(|l| l.name.as_str()).unwrap_or("value");
                                 self.diagnostics.push(
-                                    Diagnostic::error(format!(
-                                        "`@linear` value `{name}` already consumed before `defer`/`errdefer` runs"
-                                    ))
-                                    .with_code("E0407")
-                                    .with_primary(expr.span, "value already consumed on this exit path"),
+                                    Diagnostic::error(format!("`@linear` value `{name}` already consumed by or before `defer`/`errdefer`"))
+                                        .with_code("E0407")
+                                        .with_primary(expr.span, "value already consumed on this exit path"),
                                 );
                             }
                             flow.set(*lid, ValState::Consumed);
+                            if self.in_cleanup {
+                                flow.cleanup_consumed.insert(*lid);
+                            }
                             true
                         }
-                        UseMode::Borrow => false,
+                        UseMode::Borrow => {
+                            if !self.in_cleanup && cleanup_done {
+                                let name = self.hir.local(*lid).map(|l| l.name.as_str()).unwrap_or("value");
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!("`@linear` value `{name}` already consumed by `defer`/`errdefer`"))
+                                        .with_code("E0407")
+                                        .with_primary(expr.span, "value already consumed on this exit path"),
+                                );
+                            }
+                            false
+                        }
                     }
                 } else {
                     false
@@ -869,25 +988,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                     let _ = self.check_expr(v, flow, UseMode::Consume);
                 }
                 self.check_pending_temps("`return` exits the function");
-                let outcome = val
-                    .as_deref()
-                    .and_then(classify_return_expr)
-                    .unwrap_or(if self.ret_is_fallible {
-                        ReturnOutcome::Both
-                    } else {
-                        ReturnOutcome::Ok
-                    });
-                if matches!(outcome, ReturnOutcome::Ok | ReturnOutcome::Both) {
-                    let mut ok_flow = flow.clone();
-                    self.run_cleanups(&mut ok_flow, false, None);
-                    self.assert_all_consumed(&ok_flow, expr.span, "`return` exits the function");
-                }
-                if matches!(outcome, ReturnOutcome::Err | ReturnOutcome::Both) {
-                    let mut err_flow = flow.clone();
-                    self.run_cleanups(&mut err_flow, true, None);
-                    self.assert_all_consumed(&err_flow, expr.span, "`return` exits the function");
-                }
-                flow.reachable = false;
+                self.finish_return_expr(val.as_deref(), expr.span, flow, "`return` exits the function");
                 false
             }
             HirExprKind::Break(val) => {
@@ -977,89 +1078,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                     then_prod || else_prod
                 }
             }
-            HirExprKind::Match { scrutinee, arms } => {
-                let sc_ty = self.expr_ty(scrutinee.id);
-                let _ = self.check_expr(scrutinee, flow, UseMode::Consume);
-                let base_flow = flow.clone();
-                let mut joined = base_flow.clone();
-                joined.reachable = false;
-                let mut any_produced = false;
-                let mut prior_unguarded: Vec<&HirPattern> = Vec::new();
-                for arm in arms {
-                    let mut arm_flow = base_flow.clone();
-                    let mut arm_locals = Vec::new();
-                    collect_pat_locals(&arm.pattern, &mut arm_locals);
-                    if let Some(rem_ty) = crate::exhaust::arm_discards_linear(
-                        self.hir,
-                        &sc_ty,
-                        &arm.pattern,
-                        &prior_unguarded,
-                        self.pointer_width,
-                        &|t| self.lower_ty(t),
-                    ) {
-                        self.err_unconsumed(
-                            format!(
-                                "wildcard pattern `_` discards `@linear` value of type `{rem_ty}`"
-                            ),
-                            arm.pattern.span,
-                            "bind the value and consume it explicitly",
-                        );
-                    }
-                    self.bind_pattern(&arm.pattern, &sc_ty, &mut arm_flow, true);
-                    let arm_lin_set: HashSet<LocalId> = arm_locals
-                        .into_iter()
-                        .filter(|l| self.is_local_linear(*l))
-                        .collect();
-                    if let Some(ref g) = arm.guard {
-                        let pre_guard = arm_flow.clone();
-                        if self.check_expr(g, &mut arm_flow, UseMode::Discard) {
-                            self.err_unconsumed(
-                                "`match` guard discards a `@linear` value",
-                                g.span,
-                                "consume the value inside the arm body instead of the guard",
-                            );
-                        }
-                        if arm_flow.reachable {
-                            // A failing guard falls through to the next arm, so it must not consume any linear binding.
-                            let changed: Vec<(LocalId, Span)> = pre_guard
-                                .states
-                                .iter()
-                                .filter_map(|(&lid, &pre_st)| match (pre_st, arm_flow.state(lid)) {
-                                    (ValState::Live(s), ValState::Consumed | ValState::MaybeLive(_))
-                                    | (ValState::MaybeLive(s), ValState::Consumed) => Some((lid, s)),
-                                    _ => None,
-                                })
-                                .collect();
-                            for (lid, live_span) in changed {
-                                self.err_local_unconsumed(
-                                    lid,
-                                    live_span,
-                                    g.span,
-                                    "consumed inside a `match` guard (guard may evaluate to `false`)",
-                                );
-                            }
-                        }
-                    }
-                    if arm_flow.reachable {
-                        let p = self.check_expr(&arm.body, &mut arm_flow, mode);
-                        if arm_flow.reachable {
-                            self.assert_locals_consumed(
-                                &arm_flow,
-                                &arm_lin_set,
-                                arm.body.span,
-                                "`match` arm exits",
-                            );
-                            any_produced |= p;
-                        }
-                        joined.join_from(&arm_flow);
-                    }
-                    if arm.guard.is_none() {
-                        prior_unguarded.push(&arm.pattern);
-                    }
-                }
-                *flow = joined;
-                any_produced
-            }
+            HirExprKind::Match { scrutinee, arms } => self.check_match(scrutinee, arms, flow, mode, false),
             HirExprKind::Loop(body) => {
                 let entry_locals: HashSet<LocalId> = flow.states.keys().copied().collect();
                 let mut loop_entry = flow.clone();
@@ -1096,10 +1115,8 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                     for cs in &frame.continue_states {
                         changed |= loop_entry.join_from(cs);
                     }
-                    let mut exit_flow = Flow {
-                        states: HashMap::new(),
-                        reachable: false,
-                    };
+                    let mut exit_flow = Flow::new();
+                    exit_flow.reachable = false;
                     for bs in frame.break_states {
                         exit_flow.join_from(&bs);
                     }

@@ -487,7 +487,11 @@ impl<'a> Matrix<'a, '_> {
         depth: usize,
     ) -> Option<String> {
         if depth > 32 {
-            return None;
+            return arm_row
+                .iter()
+                .zip(tys)
+                .find(|(cell, t)| !matches!(cell, ArmCell::Capture) && t.is_linear(self.hir))
+                .map(|(_, t)| t.display(self.hir));
         }
         // Expand `Or` and `@` subpatterns in arm columns first.
         for (i, cell) in arm_row.iter().enumerate() {

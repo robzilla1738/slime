@@ -343,4 +343,117 @@ fn g() -> Result<i32, ErrB> {{ let x = f_a()?; Ok(x) }}"
         ),
         "E0313",
     );
+    assert_err_code(
+        "from_implicit_unit_return_rejected",
+        "trait From { fn from(e: ErrA) }
+@copy struct ErrA { code: i32 }
+@copy struct ErrB { code: i32 }
+impl From for ErrB { fn from(e: ErrA) { let _ = e.code } }
+fn step() -> Result<i32, ErrA> { Err(ErrA { code: 1 }) }
+fn top() -> Result<i32, ErrB> { let v = step()?; Ok(v) }",
+        "E0313",
+    );
+}
+
+#[test]
+fn l05_round2_review_regressions() {
+    assert_ok(
+        "errdefer_with_if_tail_expr",
+        &format!(
+            "{PRELUDE}
+fn f(flag: bool) -> Result<i64, i32> {{
+    let tx = make_tx(1)
+    errdefer {{ let _ = tx.rollback() }}
+    if flag {{ Err(1) }} else {{ let _ = tx.commit_or_zero(); Ok(2) }}
+}}"
+        ),
+    );
+    assert_ok(
+        "errdefer_with_match_tail_expr",
+        &format!(
+            "{PRELUDE}
+fn f(flag: bool) -> Result<i64, i32> {{
+    let tx = make_tx(1)
+    errdefer {{ let _ = tx.rollback() }}
+    match flag {{
+        true => Err(1),
+        false => {{ let _ = tx.commit_or_zero(); Ok(2) }},
+    }}
+}}"
+        ),
+    );
+    assert_err_code(
+        "defer_maybe_live_double_consume",
+        &format!(
+            "{PRELUDE}
+fn f(cond: bool) -> i64 {{
+    let tx = make_tx(1)
+    defer {{ let _ = tx.rollback() }}
+    if cond {{ let _ = tx.commit_or_zero() }}
+    0
+}}"
+        ),
+        "E0407",
+    );
+    assert_err_code(
+        "outer_consume_after_inner_block_defer",
+        &format!(
+            "{PRELUDE}
+fn f() -> i64 {{
+    let tx = make_tx(1)
+    {{
+        defer {{ let _ = tx.rollback() }}
+        let _ = tx.peek_id()
+    }}
+    tx.commit_or_zero()
+}}"
+        ),
+        "E0407",
+    );
+    assert_err_code(
+        "outer_borrow_after_inner_block_defer",
+        &format!(
+            "{PRELUDE}
+fn f() -> i64 {{
+    let tx = make_tx(1)
+    {{
+        defer {{ let _ = tx.rollback() }}
+        let _ = tx.peek_id()
+    }}
+    tx.peek_id()
+}}"
+        ),
+        "E0407",
+    );
+    assert_err_code(
+        "errdefer_tail_dynamic_result_still_rejects",
+        &format!(
+            "{PRELUDE}
+fn f(ok: bool) -> Result<i64, i32> {{
+    let tx = make_tx(1)
+    errdefer {{ let _ = tx.rollback() }}
+    fallible(ok)
+}}"
+        ),
+        "E_LINEAR_UNCONSUMED",
+    );
+    // 34-deep wrapper matching wildcard must conservatively report E_LINEAR_UNCONSUMED instead of leaking MIR verify.
+    let mut ty = "Tx".to_owned();
+    let mut pat_open = String::new();
+    let mut pat_close = String::new();
+    for _ in 0..34 {
+        ty = format!("W<{ty}>");
+        pat_open.push_str("W { v: ");
+        pat_close.push_str(" }");
+    }
+    let deep = format!(
+        "{PRELUDE}
+struct W<T> {{ pub v: T }}
+fn f(take x: {ty}) -> i64 {{
+    match x {{
+        {pat_open}_{pat_close} => 0,
+    }}
+}}"
+    );
+    assert_err_code("deep_nested_linear_wildcard_depth_cap", &deep, "E_LINEAR_UNCONSUMED");
 }

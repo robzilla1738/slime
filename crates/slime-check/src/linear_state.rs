@@ -28,6 +28,7 @@ impl ValState {
 #[derive(Clone, Debug)]
 pub(crate) struct Flow {
     pub(crate) states: HashMap<LocalId, ValState>,
+    pub(crate) cleanup_consumed: HashSet<LocalId>,
     pub(crate) reachable: bool,
 }
 
@@ -35,6 +36,7 @@ impl Flow {
     pub(crate) fn new() -> Self {
         Self {
             states: HashMap::new(),
+            cleanup_consumed: HashSet::new(),
             reachable: true,
         }
     }
@@ -44,6 +46,9 @@ impl Flow {
     }
 
     pub(crate) fn set(&mut self, lid: LocalId, st: ValState) {
+        if matches!(st, ValState::Live(_)) {
+            self.cleanup_consumed.remove(&lid);
+        }
         self.states.insert(lid, st);
     }
 
@@ -72,6 +77,9 @@ impl Flow {
                 self.states.insert(k, j);
                 changed = true;
             }
+        }
+        for &lid in &other.cleanup_consumed {
+            changed |= self.cleanup_consumed.insert(lid);
         }
         changed
     }
