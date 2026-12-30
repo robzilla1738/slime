@@ -106,22 +106,89 @@ impl Checker<'_> {
         if let Ty::BuiltinHandle(hk) = resolved {
             return self.check_builtin_handle_method(base, hk, method, args, call_span);
         }
-        if let Ty::Box(ref inner) = resolved {
-            if method == "get" && args.is_empty() {
-                if inner.is_copy(self.hir) {
-                    return inner.as_ref().clone();
+        let (smart_inner, smart_is_ro) = match &resolved {
+            Ty::View(t) => (t.as_ref(), true),
+            Ty::MutView(t) => (t.as_ref(), false),
+            other => (other, false),
+        };
+        if let Ty::Box(ref inner) = smart_inner {
+            match method {
+                "get" if args.is_empty() => {
+                    if inner.is_copy(self.hir) {
+                        return inner.as_ref().clone();
+                    }
+                    return Ty::View(inner.clone());
                 }
-                return Ty::View(inner.clone());
+                "get_mut" if args.is_empty() && !smart_is_ro => {
+                    self.check_receiver_mut_exclusivity(base, args, call_span);
+                    if let Some(root) = self.place_root_local(base) {
+                        self.invalidate_place_views(root, base, None, call_span);
+                    }
+                    return Ty::MutView(inner.clone());
+                }
+                "replace" if args.len() == 1 && !smart_is_ro => {
+                    self.check_receiver_mut_exclusivity(base, args, call_span);
+                    let vt = self.check_expr(&args[0].value, Some(inner));
+                    let _ = self.tctx.unify_coerce(&vt, inner);
+                    self.mark_moved_if_non_copy(&args[0].value, &self.tctx.zonk(&vt, true));
+                    if let Some(root) = self.place_root_local(base) {
+                        self.invalidate_place_views(root, base, None, call_span);
+                    }
+                    return self.tctx.zonk(inner, true);
+                }
+                "set" if args.len() == 1 && !smart_is_ro => {
+                    self.check_receiver_mut_exclusivity(base, args, call_span);
+                    let vt = self.check_expr(&args[0].value, Some(inner));
+                    let _ = self.tctx.unify_coerce(&vt, inner);
+                    self.mark_moved_if_non_copy(&args[0].value, &self.tctx.zonk(&vt, true));
+                    if let Some(root) = self.place_root_local(base) {
+                        self.invalidate_place_views(root, base, None, call_span);
+                    }
+                    return Ty::Unit;
+                }
+                "into_inner" if args.is_empty() && !smart_is_ro => {
+                    self.check_receiver_mut_exclusivity(base, args, call_span);
+                    self.mark_moved_if_non_copy(base, &resolved);
+                    return self.tctx.zonk(inner, true);
+                }
+                _ => {}
             }
         }
-        if let Ty::Shared(ref inner) = resolved {
+        if let Ty::Shared(ref inner) = smart_inner {
             match method {
                 "clone" if args.is_empty() => {
-                    self.reject_t10_in_restricted_fn(&resolved, call_span);
-                    return resolved.clone();
+                    let out = smart_inner.clone();
+                    self.reject_t10_in_restricted_fn(&out, call_span);
+                    return out;
                 }
-                "get" if args.is_empty() => return inner.as_ref().clone(),
+                "downgrade" if args.is_empty() => {
+                    let out = Ty::Weak(inner.clone());
+                    self.reject_t10_in_restricted_fn(&out, call_span);
+                    return out;
+                }
+                "get" if args.is_empty() => {
+                    if inner.is_copy(self.hir) {
+                        return inner.as_ref().clone();
+                    }
+                    return Ty::View(inner.clone());
+                }
                 "ref_count" if args.is_empty() => return Ty::Int(IntTy::U64),
+                _ => {}
+            }
+        }
+        if let Ty::Weak(ref inner) = smart_inner {
+            match method {
+                "clone" if args.is_empty() => {
+                    let out = smart_inner.clone();
+                    self.reject_t10_in_restricted_fn(&out, call_span);
+                    return out;
+                }
+                "upgrade" if args.is_empty() => {
+                    let out = Ty::Option(Box::new(Ty::Shared(inner.clone())));
+                    self.reject_t10_in_restricted_fn(&out, call_span);
+                    return out;
+                }
+                "strong_count" | "weak_count" if args.is_empty() => return Ty::Int(IntTy::U64),
                 _ => {}
             }
         }

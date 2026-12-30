@@ -255,6 +255,22 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "{}:", ok);
                 Ok(tv)
             }
+            Rvalue::HandleParts(op) => {
+                let (h, _) = self.eval_operand(op)?;
+                let t0 = self.next_tmp();
+                let t1 = self.next_tmp();
+                let t2 = self.next_tmp();
+                let a0 = self.next_tmp();
+                let a1 = self.next_tmp();
+                let a2 = self.next_tmp();
+                let _ = writeln!(self.out, "  {t0} = extractvalue %slime.Handle {h}, 0");
+                let _ = writeln!(self.out, "  {t1} = extractvalue %slime.Handle {h}, 1");
+                let _ = writeln!(self.out, "  {t2} = extractvalue %slime.Handle {h}, 2");
+                let _ = writeln!(self.out, "  {a0} = insertvalue {{ i32, i32, i32 }} undef, i32 {t0}, 0");
+                let _ = writeln!(self.out, "  {a1} = insertvalue {{ i32, i32, i32 }} {a0}, i32 {t1}, 1");
+                let _ = writeln!(self.out, "  {a2} = insertvalue {{ i32, i32, i32 }} {a1}, i32 {t2}, 2");
+                Ok(a2)
+            }
             Rvalue::StaticBytes(bytes) => {
                 let next = self.literals.len();
                 let id = self.literals.entry(bytes.clone()).or_insert(next);
@@ -374,11 +390,18 @@ impl<'a> FnEmitter<'a> {
             Rvalue::TableNew { table_id, capacity } => {
                 let td = &self.m.tables[table_id.index()];
                 let (cap, _) = self.eval_operand(capacity)?;
+                let tid_arg = if self.m.table_types[td.elem_type.index()].buffer.is_none() {
+                    let tid = self.next_tmp();
+                    let _ = writeln!(self.out, "  {tid} = call i32 @__slime_alloc_table_id()");
+                    tid
+                } else {
+                    table_id.0.to_string()
+                };
                 let t = self.next_tmp();
                 let _ = writeln!(
                     self.out,
                     "  {} = call %slime.Table @__slime_tbl{}_new(i32 {}, i32 {})",
-                    t, td.elem_type.0, table_id.0, cap
+                    t, td.elem_type.0, tid_arg, cap
                 );
                 Ok(t)
             }
@@ -860,11 +883,18 @@ impl<'a> FnEmitter<'a> {
                 let (cptr, Type::Columns(etid)) = self.emit_place_ptr(columns)? else {
                     return Err(CodegenError::new("ColumnsIntoTable expects Columns"));
                 };
+                let tid_arg = if self.m.table_types[etid.index()].buffer.is_none() {
+                    let tid = self.next_tmp();
+                    let _ = writeln!(self.out, "  {tid} = call i32 @__slime_alloc_table_id()");
+                    tid
+                } else {
+                    table_id.0.to_string()
+                };
                 let res = self.next_tmp();
                 let _ = writeln!(
                     self.out,
-                    "  {res} = call %slime.Table @__slime_col{}_into_tbl(ptr {cptr}, i32 {})",
-                    etid.0, table_id.0
+                    "  {res} = call %slime.Table @__slime_col{}_into_tbl(ptr {cptr}, i32 {tid_arg})",
+                    etid.0
                 );
                 Ok(res)
             }

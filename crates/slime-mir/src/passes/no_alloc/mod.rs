@@ -192,6 +192,12 @@ pub fn allocation_paths(module: &Module, root: &Function) -> Vec<AllocationPath>
             Some(MirIntrinsic::SharedGet { .. }) => Some("SharedGet"),
             Some(MirIntrinsic::SharedRefCount { .. }) => Some("SharedRefCount"),
             Some(MirIntrinsic::SharedDrop { .. }) => Some("SharedDrop"),
+            Some(MirIntrinsic::WeakDowngrade { .. }) => Some("WeakDowngrade"),
+            Some(MirIntrinsic::WeakClone { .. }) => Some("WeakClone"),
+            Some(MirIntrinsic::WeakUpgrade { .. }) => Some("WeakUpgrade"),
+            Some(MirIntrinsic::WeakStrongCount { .. }) => Some("WeakStrongCount"),
+            Some(MirIntrinsic::WeakWeakCount { .. }) => Some("WeakWeakCount"),
+            Some(MirIntrinsic::WeakDrop { .. }) => Some("WeakDrop"),
             Some(MirIntrinsic::FatPtrMake { owned: true, .. }) => Some("BoxDynNew"),
             Some(MirIntrinsic::AtomicU64New) | Some(MirIntrinsic::AtomicBoolNew) => {
                 Some("AtomicNew")

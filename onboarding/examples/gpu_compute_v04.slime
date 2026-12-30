@@ -1,0 +1,23 @@
+//! v0.4 explicit compute shader with workgroup shared memory and barrier uniformity.
+//! Inspect real Naga output: var<workgroup> / workgroupBarrier() (WGSL),
+//! threadgroup (MSL), and groupshared (HLSL).
+
+@gpu(compute)
+@workgroup_size(64)
+fn tiled_scale(
+    @builtin(local_invocation_id) lid: vec3u,
+    @builtin(global_invocation_id) gid: vec3u,
+    @storage(read) input: gpu_buf<f32>,
+    @storage(read_write) output: gpu_columns<f32>,
+) {
+    @workgroup_var var tile: [f32; 64]
+    let li = lid.x
+    let gi = gid.x
+    tile[li] = input[gi]
+    Gpu.workgroup_barrier()
+    output[gi] = tile[li] * 2.0f32
+}
+
+pub fn main() -> f32 {
+    21.0 * 2.0
+}

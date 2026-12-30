@@ -840,25 +840,96 @@ impl<'a> MirLowerCtx<'a> {
                         bc.cur_block = join_bb;
                         return self.read_place_op(&bc.func, Place::local(out));
                     }
-                    "remove" => {
+                    "remove" | "swap_remove" => {
+                        let elem = self.module.table_types[etid.index()].elem_ty.clone();
                         let h = self.lower_expr(bc, &args[0].value);
-                        bc.emit(Statement::TableRemove {
-                            table: place,
-                            handle: h,
-                            dst: None,
+                        let eid = self.ensure_option_enum(elem.clone());
+                        let out = bc.new_temp(Type::Enum(eid), span);
+                        let has = bc.new_temp(Type::Bool, span);
+                        bc.emit(Statement::Assign {
+                            place: Place::local(has),
+                            rvalue: Rvalue::TableContains {
+                                table: place.clone(),
+                                handle: h.clone(),
+                            },
                             span,
                         });
-                        return Operand::Const(ConstValue::Unit);
+                        let some_bb = bc.func.add_block();
+                        let none_bb = bc.func.add_block();
+                        let join_bb = bc.func.add_block();
+                        bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+                            cond: Operand::Copy(Place::local(has)),
+                            then_block: some_bb,
+                            else_block: none_bb,
+                            span,
+                        });
+                        bc.cur_block = some_bb;
+                        let val_tmp = bc.new_temp(elem, span);
+                        bc.emit(Statement::TableTake {
+                            table: place,
+                            handle: h,
+                            swap: method == "swap_remove",
+                            dst: Place::local(val_tmp),
+                            span,
+                        });
+                        let val_op = self.read_place_op(&bc.func, Place::local(val_tmp));
+                        bc.emit(Statement::Assign {
+                            place: Place::local(out),
+                            rvalue: Rvalue::Aggregate {
+                                kind: AggregateKind::Enum {
+                                    enum_id: eid,
+                                    variant: 1,
+                                },
+                                operands: vec![val_op],
+                            },
+                            span,
+                        });
+                        bc.func.block_mut(some_bb).set_term(Terminator::Goto(join_bb));
+                        bc.cur_block = none_bb;
+                        bc.emit(Statement::Assign {
+                            place: Place::local(out),
+                            rvalue: Rvalue::Aggregate {
+                                kind: AggregateKind::Enum {
+                                    enum_id: eid,
+                                    variant: 0,
+                                },
+                                operands: Vec::new(),
+                            },
+                            span,
+                        });
+                        bc.func.block_mut(none_bb).set_term(Terminator::Goto(join_bb));
+                        bc.cur_block = join_bb;
+                        return self.read_place_op(&bc.func, Place::local(out));
                     }
-                    "swap_remove" => {
+                    "set" if args.len() == 2 => {
                         let h = self.lower_expr(bc, &args[0].value);
-                        bc.emit(Statement::TableSwapRemove {
-                            table: place,
-                            handle: h,
-                            dst: None,
+                        let val = self.lower_expr(bc, &args[1].value);
+                        let has = bc.value(
+                            Type::Bool,
+                            Rvalue::TableContains {
+                                table: place.clone(),
+                                handle: h.clone(),
+                            },
+                            span,
+                        );
+                        let set_bb = bc.func.add_block();
+                        let join_bb = bc.func.add_block();
+                        bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+                            cond: has.clone(),
+                            then_block: set_bb,
+                            else_block: join_bb,
                             span,
                         });
-                        return Operand::Const(ConstValue::Unit);
+                        bc.cur_block = set_bb;
+                        bc.emit(Statement::TableSet {
+                            table: place,
+                            handle: h,
+                            value: val,
+                            span,
+                        });
+                        bc.func.block_mut(set_bb).set_term(Terminator::Goto(join_bb));
+                        bc.cur_block = join_bb;
+                        return has;
                     }
                     "retain_mut" => {
                         let resolved = match args.first().map(|a| &a.value.kind) {
@@ -926,6 +997,107 @@ impl<'a> MirLowerCtx<'a> {
                             });
                         }
                         return Operand::Const(ConstValue::Unit);
+                    }
+                    "pair_mut" if args.len() == 3 => {
+                        let ha = self.lower_expr(bc, &args[0].value);
+                        let hb = self.lower_expr(bc, &args[1].value);
+                        let resolved = match &args[2].value.kind {
+                            HirExprKind::Closure { params, body, .. } => {
+                                let elem = self.module.table_types[etid.index()].elem_ty.clone();
+                                let r = Type::Ref {
+                                    mutable: true,
+                                    inner: Box::new(elem),
+                                };
+                                Some(self.synthesize_table_callback(
+                                    bc,
+                                    "pair_mut_cb",
+                                    vec![r.clone(), r],
+                                    params,
+                                    Type::Unit,
+                                    body,
+                                    span,
+                                ))
+                            }
+                            HirExprKind::Path { res: Resolution::Local(id), .. } => {
+                                bc.callbacks.get(id).cloned()
+                            }
+                            _ => None,
+                        };
+                        let eid = self.ensure_option_enum(Type::Unit);
+                        let out = bc.new_temp(Type::Enum(eid), span);
+                        let has_a = bc.value(
+                            Type::Bool,
+                            Rvalue::TableContains {
+                                table: place.clone(),
+                                handle: ha.clone(),
+                            },
+                            span,
+                        );
+                        let has_b = bc.value(
+                            Type::Bool,
+                            Rvalue::TableContains {
+                                table: place.clone(),
+                                handle: hb.clone(),
+                            },
+                            span,
+                        );
+                        let both = bc.value(
+                            Type::Bool,
+                            Rvalue::BinaryOp {
+                                op: BinOp::And,
+                                lhs: has_a,
+                                rhs: has_b,
+                            },
+                            span,
+                        );
+                        let some_bb = bc.func.add_block();
+                        let none_bb = bc.func.add_block();
+                        let join_bb = bc.func.add_block();
+                        bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+                            cond: both,
+                            then_block: some_bb,
+                            else_block: none_bb,
+                            span,
+                        });
+                        bc.cur_block = some_bb;
+                        if let Some((cb_id, extra_args)) = resolved {
+                            let extra_args = self.reborrow_callback_extras(bc, extra_args, span);
+                            bc.emit(Statement::TablePairMut {
+                                table: place,
+                                handle_a: ha,
+                                handle_b: hb,
+                                callback: cb_id,
+                                extra_args,
+                                span,
+                            });
+                        }
+                        bc.emit(Statement::Assign {
+                            place: Place::local(out),
+                            rvalue: Rvalue::Aggregate {
+                                kind: AggregateKind::Enum {
+                                    enum_id: eid,
+                                    variant: 1,
+                                },
+                                operands: vec![Operand::Const(ConstValue::Unit)],
+                            },
+                            span,
+                        });
+                        bc.func.block_mut(some_bb).set_term(Terminator::Goto(join_bb));
+                        bc.cur_block = none_bb;
+                        bc.emit(Statement::Assign {
+                            place: Place::local(out),
+                            rvalue: Rvalue::Aggregate {
+                                kind: AggregateKind::Enum {
+                                    enum_id: eid,
+                                    variant: 0,
+                                },
+                                operands: Vec::new(),
+                            },
+                            span,
+                        });
+                        bc.func.block_mut(none_bb).set_term(Terminator::Goto(join_bb));
+                        bc.cur_block = join_bb;
+                        return self.read_place_op(&bc.func, Place::local(out));
                     }
                     "into_columns" => {
                         let tmp = bc.new_temp(Type::Columns(etid), span);

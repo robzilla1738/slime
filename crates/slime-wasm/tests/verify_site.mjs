@@ -503,6 +503,23 @@ try {
   const exclHidden = await evalJs(cdp, `document.getElementById("btn-excl-toggle").hidden`);
   assert.equal(exclHidden, true, "Break E0404 must be hidden for shared #code= snippets");
 
+  // Y01: Inline shared Explain E0404 drawer and offline phone-width Book pages (390px)
+  await cdp.send("Page.navigate", { url: playgroundUrl });
+  await waitFor(cdp, `document.getElementById("btn-export") && document.querySelector('#example-select option[value="starter_app"]')`, 10000, "shared starters and Export button");
+  await evalJs(cdp, `document.getElementById("example-select").value = "ownership"; document.getElementById("example-select").dispatchEvent(new Event("change"));`);
+  await waitFor(cdp, `!document.getElementById("btn-excl-toggle").hidden`, 5000, "ownership Break E0404 button");
+  await evalJs(cdp, `document.getElementById("btn-excl-toggle").click()`);
+  await waitFor(cdp, `document.querySelector("#panel-diagnostics .diag-explain-summary")?.textContent?.includes("Explain E0404")`, 10000, "inline Explain E0404 drawer");
+  if (existsSync(join(siteDir, "book/index.html"))) {
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+    for (const page of ["index.html", "01-first-project.html", "02-ownership-and-borrowing.html", "from-rust.html", "from-blood.html", "reference.html"]) {
+      await cdp.send("Page.navigate", { url: `${baseUrl}book/${page}` });
+      await waitFor(cdp, `document.querySelector("main h1")?.textContent?.length > 0`, 5000, `book/${page}`);
+      const overflow = await evalJs(cdp, `document.documentElement.scrollWidth - window.innerWidth`);
+      assert.ok(overflow <= 1, `book/${page} overflows at 390px: ${overflow}px`);
+    }
+  }
+
   }
   assert.deepEqual(failedRequests, [], `Failed HTTP requests: ${JSON.stringify(failedRequests)}`);
   assert.deepEqual(pageErrors, [], `Page errors: ${JSON.stringify(pageErrors)}`);

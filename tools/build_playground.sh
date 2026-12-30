@@ -2,7 +2,9 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm/bin:$PATH"
+for d in /opt/homebrew/opt/rustup/bin /opt/homebrew/opt/llvm/bin; do
+  [ -d "$d" ] && export PATH="$d:$PATH"
+done
 
 SITE_DIR="${1:-site}"
 PLAYGROUND_HTML="${2:-index.html}"
@@ -12,7 +14,14 @@ mkdir -p "$ENGINE_DIR" "$DEMOS_DIR"
 
 if [ "$(cd "$SITE_DIR" && pwd)" != "$(pwd)/site" ]; then
   cp site/index.html "$SITE_DIR/$PLAYGROUND_HTML"
-  cp site/style.css site/playground.mjs site/engine.mjs site/examples.mjs site/demo_runners.mjs "$SITE_DIR/"
+  cp site/style.css site/playground.mjs site/engine.mjs site/examples.mjs site/demo_runners.mjs site/zip.mjs "$SITE_DIR/"
+fi
+if [ -d onboarding ]; then
+  rm -rf "$SITE_DIR/onboarding"
+  cp -R onboarding "$SITE_DIR/onboarding"
+fi
+if [ -d docs/book ]; then
+  node tools/build_book.mjs "$SITE_DIR/book"
 fi
 
 echo "==> Building crates/slime-wasm (wasm32-unknown-unknown, release)"

@@ -1,0 +1,186 @@
+// L03 Raised Bar 1: Balanced AVL tree (zero trusted code, pool-backed checked IDs).
+
+@copy
+struct AvlNode {
+    key: i32,
+    height: i32,
+    left: i32,
+    right: i32,
+    alive: bool,
+}
+
+struct AvlTree {
+    nodes: Vec<AvlNode>,
+    free: Vec<i32>,
+    root: i32,
+}
+
+impl AvlTree {
+    fn new(cap: usize) -> AvlTree {
+        AvlTree {
+            nodes: Vec.with_capacity(cap),
+            free: Vec.new(),
+            root: -1,
+        }
+    }
+
+    fn alloc(mut self, key: i32) -> i32 {
+        let node = AvlNode { key, height: 1, left: -1, right: -1, alive: true }
+        match self.free.pop() {
+            Some(idx) => {
+                self.nodes[idx.to_usize()] = node
+                idx
+            }
+            None => {
+                let idx = self.nodes.len().to_i32()
+                self.nodes.push(node)
+                idx
+            }
+        }
+    }
+
+    fn height(self, id: i32) -> i32 {
+        if id < 0 { 0 } else { self.nodes[id.to_usize()].height }
+    }
+
+    fn update_height(mut self, id: i32) {
+        let l = self.nodes[id.to_usize()].left
+        let r = self.nodes[id.to_usize()].right
+        let hl = self.height(l)
+        let hr = self.height(r)
+        self.nodes[id.to_usize()].height = 1 + (if hl > hr { hl } else { hr })
+    }
+
+    fn balance_factor(self, id: i32) -> i32 {
+        if id < 0 { 0 } else {
+            self.height(self.nodes[id.to_usize()].left) - self.height(self.nodes[id.to_usize()].right)
+        }
+    }
+
+    fn rot_right(mut self, y: i32) -> i32 {
+        let x = self.nodes[y.to_usize()].left
+        let t2 = self.nodes[x.to_usize()].right
+        self.nodes[x.to_usize()].right = y
+        self.nodes[y.to_usize()].left = t2
+        self.update_height(y)
+        self.update_height(x)
+        x
+    }
+
+    fn rot_left(mut self, x: i32) -> i32 {
+        let y = self.nodes[x.to_usize()].right
+        let t2 = self.nodes[y.to_usize()].left
+        self.nodes[y.to_usize()].left = x
+        self.nodes[x.to_usize()].right = t2
+        self.update_height(x)
+        self.update_height(y)
+        y
+    }
+
+    fn rebalance(mut self, id: i32) -> i32 {
+        self.update_height(id)
+        let bf = self.balance_factor(id)
+        if bf > 1 {
+            let l = self.nodes[id.to_usize()].left
+            if self.balance_factor(l) < 0 {
+                let nl = self.rot_left(l)
+                self.nodes[id.to_usize()].left = nl
+            }
+            return self.rot_right(id)
+        }
+        if bf < -1 {
+            let r = self.nodes[id.to_usize()].right
+            if self.balance_factor(r) > 0 {
+                let nr = self.rot_right(r)
+                self.nodes[id.to_usize()].right = nr
+            }
+            return self.rot_left(id)
+        }
+        id
+    }
+
+    fn insert(mut self, key: i32) {
+        let mut path: Vec<i32> = Vec.with_capacity(64usize)
+        let mut cur = self.root
+        if cur < 0 {
+            self.root = self.alloc(key)
+            return
+        }
+        while cur >= 0 {
+            path.push(cur)
+            let ck = self.nodes[cur.to_usize()].key
+            if key < ck {
+                let l = self.nodes[cur.to_usize()].left
+                if l < 0 {
+                    let n = self.alloc(key)
+                    self.nodes[cur.to_usize()].left = n
+                    break
+                }
+                cur = l
+            } else if key > ck {
+                let r = self.nodes[cur.to_usize()].right
+                if r < 0 {
+                    let n = self.alloc(key)
+                    self.nodes[cur.to_usize()].right = n
+                    break
+                }
+                cur = r
+            } else {
+                return
+            }
+        }
+        let mut child = -1
+        let mut prev = -1
+        while let Some(id) = path.pop() {
+            if prev >= 0 {
+                if self.nodes[id.to_usize()].left == prev {
+                    self.nodes[id.to_usize()].left = child
+                } else {
+                    self.nodes[id.to_usize()].right = child
+                }
+            }
+            prev = id
+            child = self.rebalance(id)
+        }
+        self.root = child
+    }
+
+    fn contains(self, key: i32) -> bool {
+        let mut cur = self.root
+        while cur >= 0 {
+            let ck = self.nodes[cur.to_usize()].key
+            if key == ck {
+                return true
+            }
+            cur = if key < ck {
+                self.nodes[cur.to_usize()].left
+            } else {
+                self.nodes[cur.to_usize()].right
+            }
+        }
+        false
+    }
+}
+
+pub fn main() {
+    let mut tree = AvlTree.new(50000usize)
+    let mut x = 123456789u32
+    let mut i = 0
+    while i < 50000 {
+        x = x ^ (x << 13u32)
+        x = x ^ (x >> 17u32)
+        x = x ^ (x << 5u32)
+        tree.insert((x % 100000u32).to_i32())
+        i += 1
+    }
+    let mut hits = 0
+    let mut j = 0
+    while j < 50000 {
+        if tree.contains(j * 2) {
+            hits += 1
+        }
+        j += 1
+    }
+    println(tree.height(tree.root))
+    println(hits)
+}

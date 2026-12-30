@@ -1,0 +1,41 @@
+//! Zero-copy parsing: `view struct` holds borrowed `str` slices
+//! backed by `Owned<Pair>`, validated with zero 'a lifetime annotations.
+
+view struct Pair {
+    key: str,
+    val: str,
+}
+
+fn split_pair(src: str) -> Pair {
+    let n = src.len()
+    let mut sep = 0usize
+    while sep < n {
+        if src[sep] == 58u8 {
+            return Pair { key: src[0usize..sep], val: src[(sep + 1usize)..n] }
+        }
+        sep += 1usize
+    }
+    Pair { key: src, val: "" }
+}
+
+fn parse_pair(take raw: String) -> Owned<Pair> {
+    Owned.parse(raw, |src| split_pair(src))
+}
+
+fn summarize(doc: view Owned<Pair>) -> i32 {
+    let v = doc.view()
+    let raw = doc.raw_str()
+    let sp = raw.span_of(v.key)
+    let re = raw.slice(sp)
+    println("key={re}, val={v.val}")
+    (v.key.len() * 10usize + v.val.len()).to_i32()
+}
+
+pub fn main() -> i32 {
+    let doc = parse_pair(String.from("host:localhost"))
+    summarize(doc)
+}
+
+test "Owned.parse preserves zero-copy slices" {
+    assert main() == 49
+}

@@ -152,6 +152,8 @@ pub enum BuiltinSym {
     FmtError,
     /// `Shared<T>` (atomic refcounted acyclic handle).
     Shared,
+    /// `Weak<T>` (non-owning weak handle paired with `Shared<T>`).
+    Weak,
     /// `Box<dyn Trait>` (owned heap trait object).
     Box,
     /// `dyn Trait` (borrowed fat-pointer trait object).
@@ -470,6 +472,7 @@ impl BuiltinSym {
             "Owned" => Self::Owned,
             "FmtError" => Self::FmtError,
             "Shared" => Self::Shared,
+            "Weak" => Self::Weak,
             "Box" => Self::Box,
             "Fn" => Self::ClosureFn,
             "FnMut" => Self::ClosureFnMut,

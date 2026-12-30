@@ -1,0 +1,49 @@
+//! v0.4 @linear forces every live handle to be consumed via `take self`
+//! on every control-flow path. Click "Break E_LINEAR_UNCONSUMED" to drop a Tx early.
+
+@linear
+pub struct Tx {
+    pub id: i32,
+    pub active: bool,
+}
+
+impl Tx {
+    pub fn begin(id: i32) -> Tx {
+        Tx { id, active: true }
+    }
+
+    pub fn commit(take self) -> Result<i32, i32> {
+        let Tx { id, active } = self
+        if active { Ok(id) } else { Err(-1) }
+    }
+
+    pub fn rollback(take self) -> i32 {
+        let Tx { id, active: _ } = self
+        id
+    }
+}
+
+fn finish_tx(id: i32, ok: bool) -> Result<i32, i32> {
+    let tx = Tx.begin(id)
+    if ok {
+        tx.commit()
+    } else {
+        let _ = tx.rollback()
+        Err(-2)
+    }
+}
+
+pub fn main() -> i32 {
+    match finish_tx(42, true) {
+        Ok(v) => v,
+        Err(e) => e,
+    }
+}
+
+test "linear tx consumes on both branches" {
+    assert main() == 42
+    match finish_tx(9, false) {
+        Ok(_) => { assert false },
+        Err(code) => { assert code == -2 },
+    }
+}

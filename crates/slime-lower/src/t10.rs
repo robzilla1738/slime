@@ -24,6 +24,12 @@ pub(super) enum SharedOp {
     Get,
     RefCount,
     Drop,
+    WeakDowngrade,
+    WeakClone,
+    WeakUpgrade,
+    WeakStrongCount,
+    WeakWeakCount,
+    WeakDrop,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -35,6 +41,7 @@ pub(super) enum SlotKey {
 #[derive(Default)]
 pub(super) struct T10State {
     shared_structs: HashMap<Type, StructId>,
+    weak_structs: HashMap<Type, StructId>,
     shared_stubs: HashMap<(StructId, SharedOp), FuncId>,
     pub(super) fat_structs: HashMap<(DefId, bool), StructId>,
     closure_structs: HashMap<(Vec<Type>, Type), StructId>,
@@ -190,9 +197,45 @@ impl<'a> MirLowerCtx<'a> {
         sid
     }
 
+    pub(super) fn ensure_weak_struct(&mut self, inner_ty: Type) -> StructId {
+        if let Some(&sid) = self.t10.weak_structs.get(&inner_ty) {
+            return sid;
+        }
+        let idx = self.t10.weak_structs.len();
+        let sid = self.module.add_struct(StructDef {
+            id: StructId(0),
+            name: format!("__Weak_{idx}"),
+            fields: vec![FieldDef {
+                name: "ptr".into(),
+                ty: Type::U64,
+                span: MirSpan::new(0, 0, 0),
+                default_value: None,
+            }],
+            is_copy: false,
+            is_world: false,
+            span: MirSpan::new(0, 0, 0),
+        });
+        self.module.shared_structs.insert(sid, inner_ty.clone());
+        self.t10.weak_structs.insert(inner_ty, sid);
+        sid
+    }
+
     pub(super) fn ensure_shared_stub(&mut self, inner_ty: &Type, op: SharedOp) -> FuncId {
         let sid = self.ensure_shared_struct(inner_ty.clone());
-        if let Some(&fid) = self.t10.shared_stubs.get(&(sid, op)) {
+        let is_weak = matches!(
+            op,
+            SharedOp::WeakClone
+                | SharedOp::WeakUpgrade
+                | SharedOp::WeakStrongCount
+                | SharedOp::WeakWeakCount
+                | SharedOp::WeakDrop
+        );
+        let key_sid = if is_weak {
+            self.ensure_weak_struct(inner_ty.clone())
+        } else {
+            sid
+        };
+        if let Some(&fid) = self.t10.shared_stubs.get(&(key_sid, op)) {
             return fid;
         }
         let s_ty = Type::Struct(sid);
@@ -214,7 +257,15 @@ impl<'a> MirLowerCtx<'a> {
                 self.module.add_function(f)
             }
             SharedOp::Get => {
-                let mut f = Function::new(format!("__shared_get_{}", sid.0), inner_ty.clone(), sp);
+                let ret_ty = if self.module.is_type_copy(inner_ty) {
+                    inner_ty.clone()
+                } else {
+                    Type::Ref {
+                        mutable: false,
+                        inner: Box::new(inner_ty.clone()),
+                    }
+                };
+                let mut f = Function::new(format!("__shared_get_{}", sid.0), ret_ty, sp);
                 f.add_param("s", s_ty, false, sp);
                 f.intrinsic = Some(MirIntrinsic::SharedGet {
                     inner_ty: inner_ty.clone(),
@@ -239,8 +290,54 @@ impl<'a> MirLowerCtx<'a> {
                 });
                 self.module.add_function(f)
             }
+            SharedOp::WeakDowngrade => {
+                let wid = self.ensure_weak_struct(inner_ty.clone());
+                let w_ty = Type::Struct(wid);
+                let mut f = Function::new(format!("__weak_downgrade_{}", wid.0), w_ty, sp);
+                f.add_param("s", s_ty, false, sp);
+                f.intrinsic = Some(MirIntrinsic::WeakDowngrade {
+                    shared_struct: sid,
+                    weak_struct: wid,
+                });
+                self.module.add_function(f)
+            }
+            SharedOp::WeakClone => {
+                let w_ty = Type::Struct(key_sid);
+                let mut f = Function::new(format!("__weak_clone_{}", key_sid.0), w_ty.clone(), sp);
+                f.add_param("w", w_ty, false, sp);
+                f.intrinsic = Some(MirIntrinsic::WeakClone { weak_struct: key_sid });
+                self.module.add_function(f)
+            }
+            SharedOp::WeakUpgrade => {
+                let w_ty = Type::Struct(key_sid);
+                let mut f = Function::new(format!("__weak_upgrade_{}", key_sid.0), Type::U64, sp);
+                f.add_param("w", w_ty, false, sp);
+                f.intrinsic = Some(MirIntrinsic::WeakUpgrade { weak_struct: key_sid });
+                self.module.add_function(f)
+            }
+            SharedOp::WeakStrongCount => {
+                let w_ty = Type::Struct(key_sid);
+                let mut f = Function::new(format!("__weak_strong_rc_{}", key_sid.0), Type::U64, sp);
+                f.add_param("w", w_ty, false, sp);
+                f.intrinsic = Some(MirIntrinsic::WeakStrongCount { weak_struct: key_sid });
+                self.module.add_function(f)
+            }
+            SharedOp::WeakWeakCount => {
+                let w_ty = Type::Struct(key_sid);
+                let mut f = Function::new(format!("__weak_weak_rc_{}", key_sid.0), Type::U64, sp);
+                f.add_param("w", w_ty, false, sp);
+                f.intrinsic = Some(MirIntrinsic::WeakWeakCount { weak_struct: key_sid });
+                self.module.add_function(f)
+            }
+            SharedOp::WeakDrop => {
+                let w_ty = Type::Struct(key_sid);
+                let mut f = Function::new(format!("__weak_drop_{}", key_sid.0), Type::Unit, sp);
+                f.add_param("w", w_ty, false, sp);
+                f.intrinsic = Some(MirIntrinsic::WeakDrop { weak_struct: key_sid });
+                self.module.add_function(f)
+            }
         };
-        self.t10.shared_stubs.insert((sid, op), fid);
+        self.t10.shared_stubs.insert((key_sid, op), fid);
         fid
     }
 
@@ -458,7 +555,12 @@ impl<'a> MirLowerCtx<'a> {
         match ty {
             Type::Struct(sid) if self.module.shared_structs.contains_key(sid) => {
                 let inner_ty = self.module.shared_structs[sid].clone();
-                let stub = self.ensure_shared_stub(&inner_ty, SharedOp::Drop);
+                let op = if self.module.structs[sid.index()].name.starts_with("__Weak_") {
+                    SharedOp::WeakDrop
+                } else {
+                    SharedOp::Drop
+                };
+                let stub = self.ensure_shared_stub(&inner_ty, op);
                 let carrier = self.copy_carrier(bc, &place, *sid, span);
                 let next_bb = bc.func.add_block();
                 bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
@@ -573,7 +675,30 @@ impl<'a> MirLowerCtx<'a> {
                 );
                 bc.fork(cond, body, done, span);
                 bc.cur_block = body;
-                self.emit_t10_drop_place(bc, Place::local(view).index(i_ml), &elem_ty, span);
+                if let Some(df) = self.ensure_t10_drop_fn(&elem_ty) {
+                    let ref_ty = Type::Ref {
+                        mutable: false,
+                        inner: Box::new(elem_ty.clone()),
+                    };
+                    let rtmp = bc.new_temp(ref_ty, span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(rtmp),
+                        rvalue: Rvalue::Borrow {
+                            mutable: false,
+                            place: Place::local(view).index(i_ml),
+                        },
+                        span,
+                    });
+                    let call_next = bc.func.add_block();
+                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+                        callee: Operand::FuncRef(df),
+                        args: vec![Operand::Move(Place::local(rtmp))],
+                        dst: None,
+                        next: call_next,
+                        span,
+                    });
+                    bc.cur_block = call_next;
+                }
                 let next = bc.value(
                     Type::U32,
                     Rvalue::BinaryOp {
@@ -961,6 +1086,14 @@ impl<'a> MirLowerCtx<'a> {
                 }
             }
         }
+        let base_chk = match base_chk {
+            Ty::View(inner) | Ty::MutView(inner)
+                if matches!(inner.as_ref(), Ty::Box(_) | Ty::Shared(_) | Ty::Weak(_)) =>
+            {
+                *inner
+            }
+            other => other,
+        };
         match (&base_chk, method) {
             (Ty::TypeRef(inner), "new") if matches!(inner.as_ref(), Ty::Shared(_)) && args.len() == 1 => {
                 let val_op = self.lower_expr(bc, &args[0].value);
@@ -1015,8 +1148,8 @@ impl<'a> MirLowerCtx<'a> {
                 };
                 Some(self.lower_dyn_coerce(bc, &args[0].value, trait_id, true, span))
             }
-            (Ty::Box(inner_chk), "get") if args.is_empty() => {
-                let mutable = false;
+            (Ty::Box(inner_chk), "get" | "get_mut") if args.is_empty() => {
+                let mutable = method == "get_mut";
                 let box_place = self.materialize_place(bc, base, mutable, span);
                 let view = self.buffer_view(bc, box_place, mutable, span);
                 let idx0 = bc.new_temp(Type::U32, span);
@@ -1027,22 +1160,108 @@ impl<'a> MirLowerCtx<'a> {
                 });
                 let elem_place = Place::local(view).index(idx0);
                 let inner_ty = self.lower_checked_ty(inner_chk);
-                if self.module.is_type_copy(&inner_ty) {
+                if !mutable && self.module.is_type_copy(&inner_ty) {
                     Some(self.read_place_op(&bc.func, elem_place))
                 } else {
                     let ref_ty = Type::Ref {
-                        mutable: false,
+                        mutable,
                         inner: Box::new(inner_ty),
                     };
-                    Some(bc.value(ref_ty, Rvalue::Borrow { mutable: false, place: elem_place }, span))
+                    let rtmp = bc.new_temp(ref_ty, span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(rtmp),
+                        rvalue: Rvalue::Borrow { mutable, place: elem_place },
+                        span,
+                    });
+                    Some(Operand::Move(Place::local(rtmp)))
                 }
             }
-            (Ty::Shared(inner_chk), "clone" | "get" | "ref_count") if args.is_empty() => {
+            (Ty::Box(inner_chk), "replace" | "set") if args.len() == 1 => {
+                let box_place = self.materialize_place(bc, base, true, span);
+                let view = self.buffer_view(bc, box_place, true, span);
+                let idx0 = bc.new_temp(Type::U32, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(idx0),
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+                    span,
+                });
+                let elem_place = Place::local(view).index(idx0);
+                let inner_ty = self.lower_checked_ty(inner_chk);
+                let val = self.lower_expr(bc, &args[0].value);
+                mark_moved_expr(bc, &args[0].value);
+                let swap_tmp = bc.new_temp(inner_ty, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(swap_tmp),
+                    rvalue: Rvalue::Use(val),
+                    span,
+                });
+                bc.emit(Statement::Swap {
+                    a: elem_place,
+                    b: Place::local(swap_tmp),
+                    span,
+                });
+                if method == "replace" {
+                    Some(Operand::Move(Place::local(swap_tmp)))
+                } else {
+                    bc.emit(Statement::Drop {
+                        place: Place::local(swap_tmp),
+                        span,
+                    });
+                    Some(Operand::Const(ConstValue::Unit))
+                }
+            }
+            (Ty::Box(inner_chk), "into_inner") if args.is_empty() => {
+                let raw_place = self.materialize_place(bc, base, true, span);
+                let box_ty = self.place_ty(&bc.func, &raw_place);
+                let owned_tmp = bc.new_temp(box_ty, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(owned_tmp),
+                    rvalue: Rvalue::Use(Operand::Move(raw_place)),
+                    span,
+                });
+                let box_place = Place::local(owned_tmp);
+                mark_moved_expr(bc, base);
+                let inner_ty = self.lower_checked_ty(inner_chk);
+                let (_, tid) = self.buffer_for_elem(inner_ty.clone());
+                let idx0 = Operand::Const(ConstValue::U32(0));
+                let handle = bc.value(
+                    Type::Handle(tid),
+                    Rvalue::TableHandleAt {
+                        table: box_place.clone(),
+                        dense_index: idx0,
+                    },
+                    span,
+                );
+                let out = bc.new_temp(inner_ty, span);
+                bc.emit(Statement::TableTake {
+                    table: box_place,
+                    handle,
+                    swap: true,
+                    dst: Place::local(out),
+                    span,
+                });
+                Some(Operand::Move(Place::local(out)))
+            }
+            (Ty::Shared(inner_chk), "clone" | "get" | "ref_count" | "downgrade") if args.is_empty() => {
                 let inner_ty = self.lower_checked_ty(inner_chk);
                 let sid = self.ensure_shared_struct(inner_ty.clone());
                 let (op, ret_ty) = match method {
                     "clone" => (SharedOp::Clone, Type::Struct(sid)),
-                    "get" => (SharedOp::Get, inner_ty.clone()),
+                    "get" => {
+                        let rty = if self.module.is_type_copy(&inner_ty) {
+                            inner_ty.clone()
+                        } else {
+                            Type::Ref {
+                                mutable: false,
+                                inner: Box::new(inner_ty.clone()),
+                            }
+                        };
+                        (SharedOp::Get, rty)
+                    }
+                    "downgrade" => {
+                        let wid = self.ensure_weak_struct(inner_ty.clone());
+                        (SharedOp::WeakDowngrade, Type::Struct(wid))
+                    }
                     _ => (SharedOp::RefCount, Type::U64),
                 };
                 let stub = self.ensure_shared_stub(&inner_ty, op);
@@ -1062,6 +1281,94 @@ impl<'a> MirLowerCtx<'a> {
                     dst.map(|d| self.read_place_op(&bc.func, Place::local(d)))
                         .unwrap_or(Operand::Const(ConstValue::Unit)),
                 )
+            }
+            (Ty::Weak(inner_chk), "clone" | "strong_count" | "weak_count" | "upgrade") if args.is_empty() => {
+                let inner_ty = self.lower_checked_ty(inner_chk);
+                let sid = self.ensure_shared_struct(inner_ty.clone());
+                let wid = self.ensure_weak_struct(inner_ty.clone());
+                let recv_place = self.materialize_place(bc, base, false, span);
+                let recv = self.copy_carrier(bc, &recv_place, wid, span);
+                if method == "upgrade" {
+                    let stub = self.ensure_shared_stub(&inner_ty, SharedOp::WeakUpgrade);
+                    let handle_tmp = bc.new_temp(Type::U64, span);
+                    let call_next = bc.func.add_block();
+                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+                        callee: Operand::FuncRef(stub),
+                        args: vec![recv],
+                        dst: Some(Place::local(handle_tmp)),
+                        next: call_next,
+                        span,
+                    });
+                    bc.cur_block = call_next;
+                    let eid = self.ensure_option_enum(Type::Struct(sid));
+                    let out = bc.new_temp(Type::Enum(eid), span);
+                    let alive = bc.value(
+                        Type::Bool,
+                        Rvalue::BinaryOp {
+                            op: BinOp::Ne,
+                            lhs: Operand::copy_local(handle_tmp),
+                            rhs: Operand::Const(ConstValue::U64(0)),
+                        },
+                        span,
+                    );
+                    let some_bb = bc.func.add_block();
+                    let none_bb = bc.func.add_block();
+                    let join_bb = bc.func.add_block();
+                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+                        cond: alive,
+                        then_block: some_bb,
+                        else_block: none_bb,
+                        span,
+                    });
+                    bc.cur_block = some_bb;
+                    let sh_tmp = bc.new_temp(Type::Struct(sid), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(sh_tmp),
+                        rvalue: Rvalue::Aggregate {
+                            kind: AggregateKind::Struct(sid),
+                            operands: vec![Operand::copy_local(handle_tmp)],
+                        },
+                        span,
+                    });
+                    bc.emit(Statement::Assign {
+                        place: Place::local(out),
+                        rvalue: Rvalue::Aggregate {
+                            kind: AggregateKind::Enum { enum_id: eid, variant: 1 },
+                            operands: vec![Operand::Move(Place::local(sh_tmp))],
+                        },
+                        span,
+                    });
+                    bc.func.block_mut(some_bb).set_term(Terminator::Goto(join_bb));
+                    bc.cur_block = none_bb;
+                    bc.emit(Statement::Assign {
+                        place: Place::local(out),
+                        rvalue: Rvalue::Aggregate {
+                            kind: AggregateKind::Enum { enum_id: eid, variant: 0 },
+                            operands: Vec::new(),
+                        },
+                        span,
+                    });
+                    bc.func.block_mut(none_bb).set_term(Terminator::Goto(join_bb));
+                    bc.cur_block = join_bb;
+                    return Some(Operand::Move(Place::local(out)));
+                }
+                let (op, ret_ty) = match method {
+                    "clone" => (SharedOp::WeakClone, Type::Struct(wid)),
+                    "strong_count" => (SharedOp::WeakStrongCount, Type::U64),
+                    _ => (SharedOp::WeakWeakCount, Type::U64),
+                };
+                let stub = self.ensure_shared_stub(&inner_ty, op);
+                let dst = bc.new_temp(ret_ty, span);
+                let next_bb = bc.func.add_block();
+                bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+                    callee: Operand::FuncRef(stub),
+                    args: vec![recv],
+                    dst: Some(Place::local(dst)),
+                    next: next_bb,
+                    span,
+                });
+                bc.cur_block = next_bb;
+                Some(self.read_place_op(&bc.func, Place::local(dst)))
             }
             (Ty::DynTrait(tid) | Ty::BoxDyn(tid), _) => {
                 let owned = matches!(base_chk, Ty::BoxDyn(_));

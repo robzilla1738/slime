@@ -1033,3 +1033,45 @@ tbody tr.is-selected {
 .rewind-changed {
   background: rgba(184, 243, 93, 0.14);
 }
+
+/* Shared explain drawer inside Diagnostics cards */
+.diag-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.diag-explain {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+}
+
+.diag-explain-summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--blue);
+}
+
+.diag-explain-fix {
+  margin: 8px 0;
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.diag-explain-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 480px) {
+  .toolbar-group {
+    flex-wrap: wrap;
+  }
+  .footer-links {
+    flex-wrap: wrap;
+  }
+}

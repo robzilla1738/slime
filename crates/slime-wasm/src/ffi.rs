@@ -163,3 +163,19 @@ pub extern "C" fn slime_wasm_prove_edit(ptr: *const u8, len: usize) -> i32 {
     store_result(json);
     i32::from(ok)
 }
+
+#[no_mangle]
+pub extern "C" fn slime_wasm_explain(ptr: *const u8, len: usize) -> i32 {
+    let query = unsafe { read_utf8(ptr, len) };
+    let (ok, json) = engine::explain_json(query);
+    store_result(json);
+    i32::from(ok)
+}
+
+#[no_mangle]
+pub extern "C" fn slime_wasm_export_project(ptr: *const u8, len: usize) -> i32 {
+    let req = unsafe { read_utf8(ptr, len) };
+    let (ok, json) = crate::export::export_project_json(req);
+    store_result(json);
+    i32::from(ok)
+}

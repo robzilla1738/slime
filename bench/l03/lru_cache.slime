@@ -1,0 +1,119 @@
+// L03 Raised Bar 3: O(1) LRU cache on doubly-linked pool + Map (zero trusted code).
+
+@copy
+struct LruEntry {
+    key: i32,
+    val: i32,
+    prev: i32,
+    next: i32,
+}
+
+struct LruCache {
+    cap: usize,
+    entries: Vec<LruEntry>,
+    index: Map<i32, i32>,
+    head: i32,
+    tail: i32,
+}
+
+impl LruCache {
+    fn new(cap: usize) -> LruCache {
+        LruCache {
+            cap,
+            entries: Vec.with_capacity(cap),
+            index: Map.with_capacity(cap * 2usize),
+            head: -1,
+            tail: -1,
+        }
+    }
+
+    fn detach(mut self, id: i32) {
+        let p = self.entries[id.to_usize()].prev
+        let n = self.entries[id.to_usize()].next
+        if p >= 0 {
+            self.entries[p.to_usize()].next = n
+        } else {
+            self.head = n
+        }
+        if n >= 0 {
+            self.entries[n.to_usize()].prev = p
+        } else {
+            self.tail = p
+        }
+        self.entries[id.to_usize()].prev = -1
+        self.entries[id.to_usize()].next = -1
+    }
+
+    fn push_front(mut self, id: i32) {
+        self.entries[id.to_usize()].prev = -1
+        self.entries[id.to_usize()].next = self.head
+        if self.head >= 0 {
+            self.entries[self.head.to_usize()].prev = id
+        } else {
+            self.tail = id
+        }
+        self.head = id
+    }
+
+    fn get(mut self, key: i32) -> i32 {
+        match self.index.get(key) {
+            Some(id) => {
+                if id != self.head {
+                    self.detach(id)
+                    self.push_front(id)
+                }
+                self.entries[id.to_usize()].val
+            }
+            None => -1,
+        }
+    }
+
+    fn put(mut self, key: i32, val: i32) {
+        match self.index.get(key) {
+            Some(id) => {
+                self.entries[id.to_usize()].val = val
+                if id != self.head {
+                    self.detach(id)
+                    self.push_front(id)
+                }
+                return
+            }
+            None => {}
+        }
+        if self.entries.len() < self.cap {
+            let id = self.entries.len().to_i32()
+            self.entries.push(LruEntry { key, val, prev: -1, next: -1 })
+            self.push_front(id)
+            self.index.insert(key, id)
+        } else {
+            let victim = self.tail
+            let old_key = self.entries[victim.to_usize()].key
+            let _ = self.index.remove(old_key)
+            self.detach(victim)
+            self.entries[victim.to_usize()].key = key
+            self.entries[victim.to_usize()].val = val
+            self.push_front(victim)
+            self.index.insert(key, victim)
+        }
+    }
+}
+
+pub fn main() {
+    let mut cache = LruCache.new(1024usize)
+    let mut x = 2463534242u32
+    let mut sum = 0i64
+    let mut i = 0
+    while i < 200000 {
+        x = x ^ (x << 13u32)
+        x = x ^ (x >> 17u32)
+        x = x ^ (x << 5u32)
+        let k = (x % 2048u32).to_i32()
+        if i % 3 == 0 {
+            cache.put(k, i)
+        } else {
+            sum += cache.get(k).to_i64()
+        }
+        i += 1
+    }
+    println(sum)
+}

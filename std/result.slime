@@ -1,4 +1,48 @@
-//! Built-in inherent methods for `Result<T, E>`.
+//! Built-in inherent methods for `Result<T, E>`, plus zero-allocation error context and trace wrappers.
+
+/// Wraps an error value with context while keeping the single `source` chain intact.
+pub struct WithContext<E, C> {
+    pub source: E,
+    pub context: C,
+}
+
+impl<E, C> WithContext<E, C> {
+    @no_alloc
+    pub fn wrap(take source: E, take context: C) -> WithContext<E, C> {
+        WithContext { source, context }
+    }
+}
+
+/// Fixed-capacity `@no_alloc` error path trace preserving one root `cause` and up to 8 steps.
+pub struct ErrorTrace<E, C> {
+    pub cause: E,
+    pub steps: [Option<C>; 8],
+    pub depth: u32,
+    pub truncated: bool,
+}
+
+impl<E, C> ErrorTrace<E, C> {
+    @no_alloc
+    pub fn new(take cause: E, take step: C) -> ErrorTrace<E, C> {
+        ErrorTrace {
+            cause,
+            steps: [Some(step), None, None, None, None, None, None, None],
+            depth: 1u32,
+            truncated: false,
+        }
+    }
+
+    @no_alloc
+    pub fn push_step(take self, take step: C) -> ErrorTrace<E, C> {
+        let ErrorTrace { cause, mut steps, depth, truncated } = self
+        if depth < 8u32 {
+            steps[depth] = Some(step)
+            ErrorTrace { cause, steps, depth: depth + 1u32, truncated }
+        } else {
+            ErrorTrace { cause, steps, depth, truncated: true }
+        }
+    }
+}
 
 impl<T, E> Result<T, E> {
     @no_alloc
@@ -48,6 +92,22 @@ impl<T, E> Result<T, E> {
             Err(e) => Some(e),
         }
     }
+
+    @no_alloc
+    pub fn context<C>(take self, take ctx: C) -> Result<T, WithContext<E, C>> {
+        match self {
+            Ok(v) => Ok(v),
+            Err(e) => Err(WithContext { source: e, context: ctx }),
+        }
+    }
+
+    @no_alloc
+    pub fn trace<C>(take self, take step: C) -> Result<T, ErrorTrace<E, C>> {
+        match self {
+            Ok(v) => Ok(v),
+            Err(e) => Err(ErrorTrace.new(take e, take step)),
+        }
+    }
 }
 
 test "result std combinators" {
@@ -61,4 +121,27 @@ test "result std combinators" {
     assert bad.and_then(|x| Ok(x)).err() == Some(5)
     assert good.unwrap_or_else(|e| e + 100) == 12
     assert bad.unwrap_or_else(|e| e + 100) == 105
+    match good.context(1) {
+        Ok(v) => { assert v == 12 },
+        Err(_) => { assert false },
+    }
+    match bad.context(42) {
+        Ok(_) => { assert false },
+        Err(c) => {
+            assert c.source == 5
+            assert c.context == 42
+        },
+    }
+    match bad.trace(10) {
+        Ok(_) => { assert false },
+        Err(t) => {
+            let t2 = t.push_step(20)
+            assert t2.cause == 5
+            assert t2.depth == 2u32
+            assert !t2.truncated
+            assert t2.steps[0] == Some(10)
+            assert t2.steps[1] == Some(20)
+            assert t2.steps[2] == None
+        },
+    }
 }

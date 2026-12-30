@@ -104,6 +104,9 @@ if (( stage_clap )); then
 fi
 cp skills/slime/SKILL.md "$data/skills/slime/"
 cp contracts/v007_ops.toml "$data/contracts/"
+if [[ -d onboarding ]]; then
+  cp -R onboarding "$data/onboarding"
+fi
 
 if (( stage_examples )); then
   # The installed example and slime new use the same explicit file list.

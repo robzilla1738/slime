@@ -155,6 +155,38 @@ pub(crate) struct Releases {
     pub(crate) heap_ids: Vec<u64>,
 }
 
+pub(crate) fn dismantle_value(root: Value) {
+    match root {
+        Value::Table(_)
+        | Value::Columns(_)
+        | Value::Struct { .. }
+        | Value::Enum { .. }
+        | Value::Tuple(_)
+        | Value::Array(_) => {}
+        _ => return,
+    }
+    let mut stack = vec![root];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Table(TableInstance { columns, .. })
+            | Value::Columns(ColumnsInstance { columns, .. }) => {
+                for column in columns {
+                    if let ColumnData::Generic(values) = column {
+                        stack.extend(values);
+                    }
+                }
+            }
+            Value::Struct { fields, .. }
+            | Value::Enum { payload: fields, .. }
+            | Value::Tuple(fields)
+            | Value::Array(fields) => {
+                stack.extend(fields);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Releases {
     pub(crate) fn discarded(columns: &[ColumnData], keep: &[bool]) -> Self {
         let mut releases = Self::default();
@@ -163,46 +195,119 @@ impl Releases {
     }
 
     pub(crate) fn visit_columns(&mut self, columns: &[ColumnData], keep: &[bool]) {
-        // Physical columns are separate, but ownership follows logical rows.
-        // Skip primitive-only tables without scanning any rows.
-        let mut fields = columns.iter().filter_map(|column| match column {
-            ColumnData::Generic(values) => Some(values),
-            _ => None,
-        });
-        let Some(first) = fields.next() else { return };
-        for (index, value) in first.iter().enumerate() {
-            if keep.get(index).copied().unwrap_or(false) {
-                continue;
-            }
-            self.visit(value);
-            for field in fields.clone() {
-                self.visit(&field[index]);
+        enum Item<'a> {
+            Val(&'a Value),
+            Collection(Option<CollectionId>),
+        }
+        let mut stack: Vec<Item<'_>> = Vec::new();
+        Self::push_columns(columns, keep, &mut |v| stack.push(Item::Val(v)));
+        while let Some(item) = stack.pop() {
+            match item {
+                Item::Collection(collection_id) => {
+                    self.collections += 1;
+                    if let Some(id) = collection_id {
+                        if self.ids.len() < MAX_COLLECTIONS {
+                            self.ids.push(id);
+                        }
+                    }
+                }
+                Item::Val(value) => match value {
+                    Value::Table(TableInstance { columns, collection_id, .. })
+                    | Value::Columns(ColumnsInstance { columns, collection_id, .. }) => {
+                        stack.push(Item::Collection(*collection_id));
+                        Self::push_columns(columns, &[], &mut |v| stack.push(Item::Val(v)));
+                    }
+                    Value::Ref(RefTarget::Heap { alloc_id, .. }) => self.heap_ids.push(*alloc_id),
+                    Value::Struct { fields, .. }
+                    | Value::Enum { payload: fields, .. }
+                    | Value::Tuple(fields)
+                    | Value::Array(fields) => {
+                        for field in fields.iter().rev() {
+                            stack.push(Item::Val(field));
+                        }
+                    }
+                    _ => {}
+                },
             }
         }
     }
 
-    pub(crate) fn visit(&mut self, value: &Value) {
-        match value {
-            Value::Table(TableInstance { columns, collection_id, .. })
-            | Value::Columns(ColumnsInstance { columns, collection_id, .. }) => {
-                self.visit_columns(columns, &[]);
-                self.collections += 1;
-                if let Some(id) = collection_id {
-                    if self.ids.len() < MAX_COLLECTIONS {
-                        self.ids.push(*id);
+    fn push_columns<'a>(
+        columns: &'a [ColumnData],
+        keep: &[bool],
+        push: &mut impl FnMut(&'a Value),
+    ) {
+        // Physical columns are separate, but ownership follows logical rows.
+        // Skip primitive-only tables without scanning any rows.
+        let fields: Vec<&Vec<Value>> = columns
+            .iter()
+            .filter_map(|column| match column {
+                ColumnData::Generic(values) => Some(values),
+                _ => None,
+            })
+            .collect();
+        let Some(first) = fields.first() else { return };
+        for index in (0..first.len()).rev() {
+            if keep.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            for col in fields.iter().rev() {
+                push(&col[index]);
+            }
+        }
+    }
+
+    /// Iteratively records and dismantles `root` so deep recursive structures
+    /// neither overflow `Releases` traversal nor Rust's recursive `Drop`.
+    pub(crate) fn consume(&mut self, root: Value) {
+        enum Item {
+            Val(Value),
+            Collection(Option<CollectionId>),
+        }
+        let mut stack = vec![Item::Val(root)];
+        while let Some(item) = stack.pop() {
+            match item {
+                Item::Collection(collection_id) => {
+                    self.collections += 1;
+                    if let Some(id) = collection_id {
+                        if self.ids.len() < MAX_COLLECTIONS {
+                            self.ids.push(id);
+                        }
                     }
                 }
+                Item::Val(value) => match value {
+                    Value::Table(TableInstance { columns, collection_id, .. })
+                    | Value::Columns(ColumnsInstance { columns, collection_id, .. }) => {
+                        stack.push(Item::Collection(collection_id));
+                        let mut generic: Vec<Vec<Value>> = columns
+                            .into_iter()
+                            .filter_map(|column| match column {
+                                ColumnData::Generic(values) => Some(values),
+                                _ => None,
+                            })
+                            .collect();
+                        if !generic.is_empty() {
+                            while !generic[0].is_empty() {
+                                for col in generic.iter_mut().rev() {
+                                    if let Some(v) = col.pop() {
+                                        stack.push(Item::Val(v));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Value::Ref(RefTarget::Heap { alloc_id, .. }) => self.heap_ids.push(alloc_id),
+                    Value::Struct { fields, .. }
+                    | Value::Enum { payload: fields, .. }
+                    | Value::Tuple(fields)
+                    | Value::Array(fields) => {
+                        for field in fields.into_iter().rev() {
+                            stack.push(Item::Val(field));
+                        }
+                    }
+                    _ => {}
+                },
             }
-            Value::Ref(RefTarget::Heap { alloc_id, .. }) => self.heap_ids.push(*alloc_id),
-            Value::Struct { fields, .. }
-            | Value::Enum { payload: fields, .. }
-            | Value::Tuple(fields)
-            | Value::Array(fields) => {
-                for field in fields {
-                    self.visit(field);
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -297,6 +402,8 @@ pub(crate) struct VmTaskScope {
 }
 
 /// Deterministic MIR Reference Oracle interpreter.
+pub(crate) type SharedCell = (Arc<AtomicU64>, Arc<AtomicU64>, Option<Value>);
+
 pub struct Vm<'m> {
     pub module: &'m Module,
     // The public module reference can be replaced. Only reuse preflight for
@@ -317,7 +424,8 @@ pub struct Vm<'m> {
     pub(crate) next_temp_id: u64,
     pub(crate) heap_cells: HashMap<u64, Value>,
     pub(crate) next_heap_id: u64,
-    pub(crate) shared_cells: HashMap<u64, (Arc<AtomicU64>, Value)>,
+    pub(crate) next_arena_id: u32,
+    pub(crate) shared_cells: HashMap<u64, SharedCell>,
     pub(crate) next_shared_id: u64,
     pub(crate) borrowed_fat_refs: HashMap<u64, RefTarget>,
     pub(crate) next_fat_ref_id: u64,
@@ -371,6 +479,7 @@ impl<'m> Vm<'m> {
             next_temp_id: 1,
             heap_cells: HashMap::new(),
             next_heap_id: 1,
+            next_arena_id: 1,
             shared_cells: HashMap::new(),
             next_shared_id: 1,
             borrowed_fat_refs: HashMap::new(),
@@ -466,12 +575,13 @@ impl<'m> Vm<'m> {
         intr: MirIntrinsic,
         args: Vec<Value>,
         site: (Option<&Place>, BlockId, Span),
+        ret_is_ref: bool,
         caps: &mut dyn CapabilityProvider,
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) -> Result<Result<Value, ParkRequest>, VmError> {
         let (dst, next, span) = site;
         match intr {
-            intr @ (MirIntrinsic::ExternCall { .. } | MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } | MirIntrinsic::FatPtrMake { .. } | MirIntrinsic::SharedClone { .. } | MirIntrinsic::SharedDrop { .. } | MirIntrinsic::SharedGet { .. } | MirIntrinsic::SharedNew { .. } | MirIntrinsic::SharedRefCount { .. }) => self.exec_calls_intrinsic(intr, args, span, caps, tracer).map(Ok),
+            intr @ (MirIntrinsic::ExternCall { .. } | MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } | MirIntrinsic::FatPtrMake { .. } | MirIntrinsic::SharedClone { .. } | MirIntrinsic::SharedDrop { .. } | MirIntrinsic::SharedGet { .. } | MirIntrinsic::SharedNew { .. } | MirIntrinsic::SharedRefCount { .. } | MirIntrinsic::WeakClone { .. } | MirIntrinsic::WeakDowngrade { .. } | MirIntrinsic::WeakDrop { .. } | MirIntrinsic::WeakStrongCount { .. } | MirIntrinsic::WeakUpgrade { .. } | MirIntrinsic::WeakWeakCount { .. }) => self.exec_calls_intrinsic(intr, args, ret_is_ref, span, caps, tracer).map(Ok),
             intr @ (MirIntrinsic::AtomicBoolDrop | MirIntrinsic::AtomicBoolLoad | MirIntrinsic::AtomicBoolNew | MirIntrinsic::AtomicBoolStore | MirIntrinsic::AtomicBoolSwap | MirIntrinsic::AtomicU64CompareExchange | MirIntrinsic::AtomicU64Drop | MirIntrinsic::AtomicU64FetchAdd | MirIntrinsic::AtomicU64Load | MirIntrinsic::AtomicU64New | MirIntrinsic::AtomicU64Store | MirIntrinsic::ChanClose | MirIntrinsic::ChanDrop | MirIntrinsic::ChanNew { .. } | MirIntrinsic::ChanNewRendezvous { .. } | MirIntrinsic::ChanRecv { .. } | MirIntrinsic::ChanRecvState { .. } | MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSend { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::ChanTryRecv { .. } | MirIntrinsic::ChanTrySendOwned { .. } | MirIntrinsic::LockAcquire | MirIntrinsic::LockDrop | MirIntrinsic::LockNew { .. } | MirIntrinsic::LockRelease | MirIntrinsic::LockWith { .. } | MirIntrinsic::NetWait { .. } | MirIntrinsic::ParForReduce { .. } | MirIntrinsic::TaskScopeJoin | MirIntrinsic::TaskScopeNew | MirIntrinsic::TaskScopeRun { .. } | MirIntrinsic::TaskScopeSetLimit | MirIntrinsic::TaskSpawn { .. }) => self.exec_conc_intrinsic(intr, args, dst, next, span, caps, tracer),
             intr @ (MirIntrinsic::FAcosF32 | MirIntrinsic::FAcosF64 | MirIntrinsic::FAsinF32 | MirIntrinsic::FAsinF64) => self.exec_numeric_intrinsic(intr, args, span, caps, tracer).map(Ok),
         }
@@ -753,7 +863,7 @@ impl<'m> Vm<'m> {
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) -> Result<Option<ParkRequest>, VmError> {
         match stmt {
-            stmt @ (Statement::ColumnsClear { .. } | Statement::ColumnsPop { .. } | Statement::ColumnsPush { .. } | Statement::ColumnsRemove { .. } | Statement::ColumnsReserve { .. } | Statement::ColumnsRetainMut { .. } | Statement::ColumnsSetAt { .. } | Statement::ColumnsSwapRemove { .. } | Statement::ColumnsWithAt { .. } | Statement::TableForEachPairMut { .. } | Statement::TablePairMut { .. } | Statement::TableRemove { .. } | Statement::TableReserve { .. } | Statement::TableRetainMut { .. } | Statement::TableSet { .. } | Statement::TableSetAt { .. } | Statement::TableSwapRemove { .. }) => { self.exec_collection_stmt(frame_idx, stmt, caps, tracer)?; return Ok(None); }
+            stmt @ (Statement::ColumnsClear { .. } | Statement::ColumnsPop { .. } | Statement::ColumnsPush { .. } | Statement::ColumnsRemove { .. } | Statement::ColumnsReserve { .. } | Statement::ColumnsRetainMut { .. } | Statement::ColumnsSetAt { .. } | Statement::ColumnsSwapRemove { .. } | Statement::ColumnsWithAt { .. } | Statement::TableForEachPairMut { .. } | Statement::TablePairMut { .. } | Statement::TableRemove { .. } | Statement::TableReserve { .. } | Statement::TableRetainMut { .. } | Statement::TableSet { .. } | Statement::TableSetAt { .. } | Statement::TableSwapRemove { .. } | Statement::TableTake { .. }) => { self.exec_collection_stmt(frame_idx, stmt, caps, tracer)?; return Ok(None); }
             stmt @ Statement::CapabilityCall { .. } => { return self.exec_capability_call_stmt(frame_idx, stmt, caps, tracer); }
             stmt @ Statement::Print { .. } => { self.exec_print_stmt(frame_idx, stmt, tracer)?; return Ok(None); }
             Statement::Assign {
@@ -795,7 +905,8 @@ impl<'m> Vm<'m> {
                         new_value: val,
                     });
                 } else {
-                    *g = val;
+                    let prev = std::mem::replace(g, val);
+                    dismantle_value(prev);
                 }
             }
             Statement::Swap { a, b, span } => {
@@ -809,10 +920,10 @@ impl<'m> Vm<'m> {
                     if let Some(val) = self.frames[frame_idx].locals[place.local.index()].take() {
                         self.drop_value(val);
                     }
-                } else if let Ok(val) = self.read_place(frame_idx, place, *span) {
-                    let mut no_trace = None;
-                    let _ = self.write_place(frame_idx, place, Value::Unit, *span, &mut no_trace);
-                    self.drop_value(val);
+                } else if let Ok(rt) = self.make_ref_target(frame_idx, place, *span) {
+                    if let Ok(val) = self.take_target_value(&rt, *span, "dropping uninitialized value") {
+                        self.drop_value(val);
+                    }
                 }
             }
             Statement::StorageLive { local, .. } => {
@@ -976,7 +1087,8 @@ impl<'m> Vm<'m> {
                     return Ok(StepOutcome::Continue);
                 }
                 if let Some(intr) = callee_fn.intrinsic.clone() {
-                    match self.exec_mir_intrinsic(intr, eval_args, (dst.as_ref(), *next, *span), caps, tracer)? {
+                    let ret_is_ref = matches!(callee_fn.ret_ty, Type::Ref { .. });
+                    match self.exec_mir_intrinsic(intr, eval_args, (dst.as_ref(), *next, *span), ret_is_ref, caps, tracer)? {
                         Ok(ret) => {
                             if let Some(ref d) = dst {
                                 self.write_place(frame_idx, d, ret, *span, tracer)?;
@@ -993,17 +1105,23 @@ impl<'m> Vm<'m> {
             }
             Terminator::Return { value, span } => {
                 let ret = self.eval_operand(frame_idx, value, *span)?;
-                let popped = self
+                let mut popped = self
                     .frames
                     .pop()
                     .ok_or_else(|| VmError::Runtime("return with empty call stack".into()))?;
-                if !popped.is_boundary {
+                for slot in popped.locals.iter_mut() {
+                    if let Some(val) = slot.take() {
+                        dismantle_value(val);
+                    }
+                }
+                if !popped.is_boundary && !self.has_lock_guard_at(self.frames.len()) {
                     if let Some(caller_idx) = self.frames.len().checked_sub(1) {
                         if let Some(ref d) = popped.dst {
-                            self.write_place(caller_idx, d, ret.clone(), *span, tracer)?;
+                            self.write_place(caller_idx, d, ret, *span, tracer)?;
                         }
                         self.frames[caller_idx].block = popped.ret_block;
                         self.frames[caller_idx].stmt_idx = 0;
+                        return Ok(StepOutcome::Continue);
                     }
                 }
                 Ok(StepOutcome::Returned(ret))
@@ -1110,10 +1228,21 @@ impl<'m> Vm<'m> {
                 })
             }
             Rvalue::EnumTag(place) => {
-                let v = self.read_place(frame_idx, place, span)?;
-                match v {
-                    Value::Enum { variant, .. } => Ok(Value::U32(variant)),
+                let rt = self.make_ref_target(frame_idx, place, span)?;
+                self.inspect_target(&rt, span, |root, path| match crate::patterns::step_ref(root, path, span)? {
+                    Value::Enum { variant, .. } => Ok(Value::U32(*variant)),
                     _ => Err(VmError::Runtime("EnumTag on non-enum".into())),
+                })
+            }
+            Rvalue::HandleParts(op) => {
+                let v = self.eval_operand(frame_idx, op, span)?;
+                match v {
+                    Value::Handle(h) => Ok(Value::Tuple(vec![
+                        Value::U32(h.table_id),
+                        Value::U32(h.slot),
+                        Value::U32(h.gen),
+                    ])),
+                    _ => Err(VmError::Runtime("HandleParts on non-handle".into())),
                 }
             }
             Rvalue::StaticBytes(bytes) => Ok(Value::Slice {

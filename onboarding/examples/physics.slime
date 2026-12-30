@@ -1,0 +1,58 @@
+//! SoA table<Particle> with refinement bounds and @no_alloc retain_mut compaction.
+
+@copy
+pub struct Particle {
+    pub pos: vec2,
+    pub vel: vec2,
+    pub life: f32 where self >= 0.0,
+}
+
+@copy
+pub struct SimSummary {
+    pub alive: u32,
+    pub positions: [vec2; 8],
+}
+
+@no_alloc
+fn step_particles(mut particles: table<Particle>, dt: f32) {
+    particles.retain_mut(|mut p| {
+        p.vel.y -= 0.45 * dt
+        p.pos += p.vel * dt
+        if p.life <= dt {
+            false
+        } else {
+            p.life -= dt
+            true
+        }
+    })
+}
+
+pub fn simulate_particles() -> SimSummary {
+    let mut particles = table.<Particle>.with_capacity(8)
+    let _ = particles.try_insert(Particle { pos: vec2(-0.7, -0.2), vel: vec2(0.8, 0.9), life: 1.0 })
+    let _ = particles.try_insert(Particle { pos: vec2(-0.4, 0.1), vel: vec2(0.5, 0.6), life: 0.9 })
+    let _ = particles.try_insert(Particle { pos: vec2(-0.1, 0.0), vel: vec2(0.2, 0.8), life: 0.1 })
+    let _ = particles.try_insert(Particle { pos: vec2(0.1, -0.1), vel: vec2(-0.2, 0.7), life: 0.8 })
+    let _ = particles.try_insert(Particle { pos: vec2(0.3, 0.2), vel: vec2(-0.4, 0.5), life: 0.05 })
+    let _ = particles.try_insert(Particle { pos: vec2(0.6, -0.3), vel: vec2(-0.6, 1.0), life: 1.2 })
+
+    let dt = 0.08
+    for _step in 0i32..6i32 {
+        step_particles(mut particles, dt)
+    }
+
+    let mut out: [vec2; 8] = [vec2(0.0, 0.0); 8]
+    let mut i = 0usize
+    for _, p in particles {
+        if i < 8usize {
+            out[i] = p.pos
+            i += 1usize
+        }
+    }
+    SimSummary { alive: particles.len().to_u32(), positions: out }
+}
+
+test "dead particles compact out cleanly" {
+    let s = simulate_particles()
+    assert s.alive == 4u32
+}

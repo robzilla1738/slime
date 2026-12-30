@@ -45,6 +45,7 @@ impl<'m> Vm<'m> {
                     | RefTarget::TableRow { row_steps: steps, .. }
                     | RefTarget::Temp { steps, .. }
                     | RefTarget::Heap { steps, .. }
+                    | RefTarget::Shared { steps, .. }
                     | RefTarget::ColumnSlice { steps, .. } => steps.extend_from_slice(&tail[..pos]),
                 }
                 pt
@@ -97,6 +98,7 @@ impl<'m> Vm<'m> {
             | RefTarget::TableRow { row_steps: steps, .. }
             | RefTarget::Temp { steps, .. }
             | RefTarget::Heap { steps, .. }
+            | RefTarget::Shared { steps, .. }
             | RefTarget::ColumnSlice { steps, .. } => steps.extend(tail),
         }
         Ok(target)
@@ -173,6 +175,16 @@ impl<'m> Vm<'m> {
                 })?;
                 inspect(root, steps)
             }
+            RefTarget::Shared { handle, steps } => {
+                let Some((_, _, Some(root))) = self.shared_cells.get(handle) else {
+                    return Err(VmError::Trap {
+                        code: TrapCode::StaleHandle,
+                        message: "Shared<T> deref on dropped handle".into(),
+                        span,
+                    });
+                };
+                inspect(root, steps)
+            }
             RefTarget::TableRow {
                 owner,
                 slot,
@@ -184,8 +196,27 @@ impl<'m> Vm<'m> {
                         return Err(VmError::Runtime("expected table".into()));
                     };
                     let dense = live_slot_dense_idx(tbl, slot, span)?;
+                    if tbl.struct_id.is_none() && tbl.columns.len() == 1 {
+                        if let ColumnData::Generic(vals) = &tbl.columns[0] {
+                            return inspect(&vals[dense], row_steps);
+                        }
+                    } else if tbl.struct_id.is_some() {
+                        if let Some((RefStep::Field(f), rest)) = row_steps.split_first() {
+                            if let Some(col) = tbl.columns.get(*f as usize) {
+                                if let ColumnData::Generic(vals) = col {
+                                    return inspect(&vals[dense], rest);
+                                }
+                                let elem = col.get(dense);
+                                let res = inspect(&elem, rest);
+                                dismantle_value(elem);
+                                return res;
+                            }
+                        }
+                    }
                     let row = tbl.read_row(dense);
-                    inspect(&row, row_steps)
+                    let res = inspect(&row, row_steps);
+                    dismantle_value(row);
+                    res
                 })
             }
             RefTarget::ColumnSlice { owner, col_idx, steps } => {
@@ -201,8 +232,13 @@ impl<'m> Vm<'m> {
                     if row_idx >= cols.len as usize {
                         return Err(trap(TrapCode::OutOfBounds, "column index out of bounds", span));
                     }
+                    if let ColumnData::Generic(vals) = &cols.columns[col_idx] {
+                        return inspect(&vals[row_idx], rest);
+                    }
                     let elem = cols.columns[col_idx].get(row_idx);
-                    inspect(&elem, rest)
+                    let res = inspect(&elem, rest);
+                    dismantle_value(elem);
+                    res
                 })
             }
         }
@@ -251,6 +287,9 @@ impl<'m> Vm<'m> {
                     span,
                 })?;
                 mutate(root, steps)
+            }
+            RefTarget::Shared { .. } => {
+                Err(VmError::Runtime("cannot mutate through Shared<T> view".into()))
             }
             RefTarget::TableRow { owner, slot, row_steps } => {
                 let slot = *slot;
@@ -326,26 +365,26 @@ impl<'m> Vm<'m> {
             };
             hook.wants_write(temporary, &val)
         });
+        let traced_new = trace.then(|| val.clone());
         let old = if trace {
             self.read_ref_target(&rt, span).ok()
         } else {
             None
         };
-        match &rt {
+        let replaced = match &rt {
             RefTarget::Local { frame, local, steps } if steps.is_empty() => {
-                self.frames[*frame].locals[*local as usize] = Some(val.clone());
+                self.frames[*frame].locals[*local as usize].replace(val)
             }
-            _ => {
-                let write_val = val.clone();
-                self.mutate_target(&rt, span, |root, steps| {
-                    if steps.is_empty() {
-                        *root = write_val;
-                        Ok(())
-                    } else {
-                        step_write(root, steps, write_val, span)
-                    }
-                })?;
-            }
+            _ => self.mutate_target(&rt, span, |root, steps| {
+                if steps.is_empty() {
+                    Ok(Some(std::mem::replace(root, val)))
+                } else {
+                    step_replace(root, steps, val, span).map(Some)
+                }
+            })?,
+        };
+        if let Some(prev) = replaced {
+            dismantle_value(prev);
         }
         if let Some(hook) = tracer.as_deref_mut().filter(|_| trace) {
             let target = match &rt {
@@ -387,7 +426,7 @@ impl<'m> Vm<'m> {
                 local_name,
                 field_path,
                 old_value: old,
-                new_value: val,
+                new_value: traced_new.unwrap_or(Value::Unit),
             });
         }
         Ok(())
@@ -460,10 +499,8 @@ impl<'m> Vm<'m> {
                         .ok_or_else(|| VmError::Runtime("reading uninitialized/moved local".into()))?;
                     Ok(val)
                 } else {
-                    let val = self.read_place(frame_idx, p, span)?;
-                    let mut no_trace = None;
-                    self.write_place(frame_idx, p, Value::Unit, span, &mut no_trace)?;
-                    Ok(val)
+                    let rt = self.make_ref_target(frame_idx, p, span)?;
+                    self.take_target_value(&rt, span, "reading uninitialized/moved local")
                 }
             }
         }
@@ -639,7 +676,7 @@ pub(crate) fn step_mut<'a>(
     }
     Ok(cur)
 }
-pub(crate) fn step_write(cur: &mut Value, steps: &[RefStep], val: Value, span: Span) -> Result<(), VmError> {
+pub(crate) fn step_replace(cur: &mut Value, steps: &[RefStep], val: Value, span: Span) -> Result<Value, VmError> {
     if !steps.is_empty() {
         let last = steps[steps.len() - 1];
         if let RefStep::Field(i) = last {
@@ -647,43 +684,43 @@ pub(crate) fn step_write(cur: &mut Value, steps: &[RefStep], val: Value, span: S
             match parent {
                 Value::Vec2(v) => {
                     let f = as_f32(&val, span)?;
-                    *v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
+                    let slot = v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
                         code: TrapCode::OutOfBounds,
                         message: "vec2 OOB".into(),
                         span,
-                    })? = f;
-                    return Ok(());
+                    })?;
+                    return Ok(Value::F32(std::mem::replace(slot, f)));
                 }
                 Value::Vec3(v) => {
                     let f = as_f32(&val, span)?;
-                    *v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
+                    let slot = v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
                         code: TrapCode::OutOfBounds,
                         message: "vec3 OOB".into(),
                         span,
-                    })? = f;
-                    return Ok(());
+                    })?;
+                    return Ok(Value::F32(std::mem::replace(slot, f)));
                 }
                 Value::Vec4(v) => {
                     let f = as_f32(&val, span)?;
-                    *v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
+                    let slot = v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
                         code: TrapCode::OutOfBounds,
                         message: "vec4 OOB".into(),
                         span,
-                    })? = f;
-                    return Ok(());
+                    })?;
+                    return Ok(Value::F32(std::mem::replace(slot, f)));
                 }
                 Value::Mat4(v) => {
                     let f = as_f32(&val, span)?;
-                    *v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
+                    let slot = v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
                         code: TrapCode::OutOfBounds,
                         message: "mat4 OOB".into(),
                         span,
-                    })? = f;
-                    return Ok(());
+                    })?;
+                    return Ok(Value::F32(std::mem::replace(slot, f)));
                 }
                 _ => {
-                    *step_mut(parent, &[last], span)? = val;
-                    return Ok(());
+                    let slot = step_mut(parent, &[last], span)?;
+                    return Ok(std::mem::replace(slot, val));
                 }
             }
         }
@@ -692,47 +729,47 @@ pub(crate) fn step_write(cur: &mut Value, steps: &[RefStep], val: Value, span: S
             match parent {
                 Value::Vec2(v) => {
                     let f = as_f32(&val, span)?;
-                    *v.get_mut(i).ok_or_else(|| VmError::Trap {
+                    let slot = v.get_mut(i).ok_or_else(|| VmError::Trap {
                         code: TrapCode::OutOfBounds,
                         message: "vec2 OOB".into(),
                         span,
-                    })? = f;
-                    return Ok(());
+                    })?;
+                    return Ok(Value::F32(std::mem::replace(slot, f)));
                 }
                 Value::Vec3(v) => {
                     let f = as_f32(&val, span)?;
-                    *v.get_mut(i).ok_or_else(|| VmError::Trap {
+                    let slot = v.get_mut(i).ok_or_else(|| VmError::Trap {
                         code: TrapCode::OutOfBounds,
                         message: "vec3 OOB".into(),
                         span,
-                    })? = f;
-                    return Ok(());
+                    })?;
+                    return Ok(Value::F32(std::mem::replace(slot, f)));
                 }
                 Value::Vec4(v) => {
                     let f = as_f32(&val, span)?;
-                    *v.get_mut(i).ok_or_else(|| VmError::Trap {
+                    let slot = v.get_mut(i).ok_or_else(|| VmError::Trap {
                         code: TrapCode::OutOfBounds,
                         message: "vec4 OOB".into(),
                         span,
-                    })? = f;
-                    return Ok(());
+                    })?;
+                    return Ok(Value::F32(std::mem::replace(slot, f)));
                 }
                 Value::Mat4(v) => {
                     let f = as_f32(&val, span)?;
-                    *v.get_mut(i).ok_or_else(|| VmError::Trap {
+                    let slot = v.get_mut(i).ok_or_else(|| VmError::Trap {
                         code: TrapCode::OutOfBounds,
                         message: "mat4 OOB".into(),
                         span,
-                    })? = f;
-                    return Ok(());
+                    })?;
+                    return Ok(Value::F32(std::mem::replace(slot, f)));
                 }
                 _ => {
-                    *step_mut(parent, &[last], span)? = val;
-                    return Ok(());
+                    let slot = step_mut(parent, &[last], span)?;
+                    return Ok(std::mem::replace(slot, val));
                 }
             }
         }
     }
-    *step_mut(cur, steps, span)? = val;
-    Ok(())
+    let slot = step_mut(cur, steps, span)?;
+    Ok(std::mem::replace(slot, val))
 }

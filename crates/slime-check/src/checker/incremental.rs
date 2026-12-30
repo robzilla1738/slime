@@ -838,6 +838,7 @@ pub(crate) fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> 
         Ty::MapEntry(key, value) => Ty::MapEntry(map(key)?, map(value)?),
         Ty::Owned(inner) => Ty::Owned(map(inner)?),
         Ty::Shared(inner) => Ty::Shared(map(inner)?),
+        Ty::Weak(inner) => Ty::Weak(map(inner)?),
         Ty::Box(inner) => Ty::Box(map(inner)?),
         Ty::Ptr(inner) => Ty::Ptr(map(inner)?),
         Ty::MutPtr(inner) => Ty::MutPtr(map(inner)?),

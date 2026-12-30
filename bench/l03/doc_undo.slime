@@ -1,0 +1,158 @@
+// L03 Raised Bar 2: Document tree with undo/redo log (zero trusted code).
+
+@copy
+struct DocNode {
+    gen: u32,
+    parent: i32,
+    first_child: i32,
+    next_sibling: i32,
+    text_hash: u32,
+    style: i32,
+    alive: bool,
+}
+
+@copy
+struct DocHandle {
+    idx: u32,
+    gen: u32,
+}
+
+@copy
+struct UndoEntry {
+    target: DocHandle,
+    old_style: i32,
+    new_style: i32,
+    old_hash: u32,
+    new_hash: u32,
+}
+
+struct Document {
+    nodes: Vec<DocNode>,
+    undo: Vec<UndoEntry>,
+    redo: Vec<UndoEntry>,
+}
+
+impl Document {
+    fn new(cap: usize) -> Document {
+        let mut nodes: Vec<DocNode> = Vec.with_capacity(cap)
+        nodes.push(DocNode {
+            gen: 1u32,
+            parent: -1,
+            first_child: -1,
+            next_sibling: -1,
+            text_hash: 0u32,
+            style: 0,
+            alive: true,
+        })
+        Document {
+            nodes,
+            undo: Vec.with_capacity(cap),
+            redo: Vec.with_capacity(cap),
+        }
+    }
+
+    fn add_child(mut self, parent: DocHandle, style: i32, text_hash: u32) -> DocHandle {
+        let pid = parent.idx.to_usize()
+        assert self.nodes[pid].alive && self.nodes[pid].gen == parent.gen
+        let idx = self.nodes.len().to_u32()
+        let prev = self.nodes[pid].first_child
+        self.nodes.push(DocNode {
+            gen: 1u32,
+            parent: parent.idx.to_i32(),
+            first_child: -1,
+            next_sibling: prev,
+            text_hash,
+            style,
+            alive: true,
+        })
+        self.nodes[pid].first_child = idx.to_i32()
+        DocHandle { idx, gen: 1u32 }
+    }
+
+    fn edit_in_place(mut self, target: DocHandle, new_style: i32, new_hash: u32) {
+        let i = target.idx.to_usize()
+        assert self.nodes[i].alive && self.nodes[i].gen == target.gen
+        let old_style = self.nodes[i].style
+        let old_hash = self.nodes[i].text_hash
+        self.nodes[i].style = new_style
+        self.nodes[i].text_hash = new_hash
+        self.undo.push(UndoEntry { target, old_style, new_style, old_hash, new_hash })
+        self.redo.clear()
+    }
+
+    fn undo_one(mut self) -> bool {
+        match self.undo.pop() {
+            Some(e) => {
+                let i = e.target.idx.to_usize()
+                if self.nodes[i].alive && self.nodes[i].gen == e.target.gen {
+                    self.nodes[i].style = e.old_style
+                    self.nodes[i].text_hash = e.old_hash
+                    self.redo.push(e)
+                    return true
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn redo_one(mut self) -> bool {
+        match self.redo.pop() {
+            Some(e) => {
+                let i = e.target.idx.to_usize()
+                if self.nodes[i].alive && self.nodes[i].gen == e.target.gen {
+                    self.nodes[i].style = e.new_style
+                    self.nodes[i].text_hash = e.new_hash
+                    self.undo.push(e)
+                    return true
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn checksum(self) -> u64 {
+        let mut sum = 0u64
+        for n in self.nodes {
+            if n.alive {
+                sum = sum.wrapping_add(n.style.wrapping_to_u64()).wrapping_add(n.text_hash.to_u64())
+            }
+        }
+        sum
+    }
+}
+
+pub fn main() {
+    let mut doc = Document.new(4096usize)
+    let root = DocHandle { idx: 0u32, gen: 1u32 }
+    let mut handles: Vec<DocHandle> = Vec.with_capacity(2048usize)
+    let mut i = 0
+    while i < 2048 {
+        let parent = if i < 16 { root } else { handles[(i - 16).to_usize() % 16usize] }
+        handles.push(doc.add_child(parent, i, i.wrapping_to_u32().wrapping_mul(2654435761u32)))
+        i += 1
+    }
+    let mut step = 0
+    while step < 50000 {
+        let h = handles[(step * 13).to_usize() % handles.len()]
+        doc.edit_in_place(h, step, step.wrapping_to_u32() ^ 0x9e3779b9u32)
+        if step % 5 == 0 {
+            let _ = doc.undo_one()
+        }
+        if step % 11 == 0 {
+            let _ = doc.redo_one()
+        }
+        step += 1
+    }
+    let mut undone = 0
+    while undone < 500 {
+        if doc.undo_one() {
+            undone += 1
+        } else {
+            break
+        }
+    }
+    println(doc.checksum())
+    println(undone)
+}

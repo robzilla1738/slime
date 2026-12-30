@@ -178,6 +178,32 @@ pub(crate) fn verify_stmt(
                 }
             }
         }
+        Statement::TableTake {
+            table,
+            handle,
+            dst,
+            span,
+            ..
+        } => {
+            if let Err(m) = check_table_place(module, func, table, true) {
+                diags.push(err("E_TABLE_OP", m, *span));
+                return;
+            }
+            check_table_handle(module, func, table, handle, *span, diags);
+            let elem_ty = match place_type(module, func, table) {
+                Ok((Type::Table(tid), _)) => module.table_types[tid.index()].elem_ty.clone(),
+                _ => return,
+            };
+            match place_type(module, func, dst) {
+                Ok((t, _)) if t == elem_ty => {}
+                Ok((t, _)) => diags.push(err(
+                    "E_TYPE_MISMATCH",
+                    format!("TableTake dst expects {:?}, got {:?}", elem_ty, t),
+                    *span,
+                )),
+                Err(m) => diags.push(err("E_BAD_PLACE", m, *span)),
+            }
+        }
         Statement::TableRetainMut {
             table,
             callback,

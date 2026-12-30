@@ -67,10 +67,12 @@ function main() {
   assert.ok(existsSync(resolve(EXT_DIR, pkg.contributes.grammars[0].path)));
   assert.equal(tm.scopeName, "source.slime");
 
-  for (const file of [pkg.main, "src/compare.js", "src/review.js"]) {
+  for (const file of [pkg.main, "src/compare.js", "src/review.js", "src/onboarding.js"]) {
     execFileSync(process.execPath, ["--check", resolve(EXT_DIR, file)], { stdio: "inherit" });
   }
-  assert.ok(pkg.contributes.commands.some(c => c.command === "slime.reviewChange"));
+  for (const cmd of ["slime.reviewChange", "slime.newProject", "slime.openExample", "slime.explainError"]) {
+    assert.ok(pkg.contributes.commands.some(c => c.command === cmd), `missing command ${cmd}`);
+  }
 
   // Compile every regex in language-configuration.json.
   for (const [name, pat] of [
