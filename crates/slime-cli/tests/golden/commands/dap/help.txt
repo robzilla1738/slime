@@ -1,1 +1,1 @@
-slime dap [<file.slimerun>]                          Run Content-Length stdio DAP server
+slime dap [<file.slimerun>] [--live <file|pkg> [--fn F] [--arg T:V]... [--capture|--no-capture] [--gpu-kernel ENTRY] [--workgroups X,Y,Z] [--dwarf PATH] [--optimized]]  Run Content-Length stdio DAP server
