@@ -38,6 +38,8 @@ npm run check -- http://localhost:8787     # in a second terminal, 7 checks
 Open http://localhost:8787 and look at every page on a wide window and a narrow one. Signing in
 won't work here: it needs the real address. If something is off, fix it before going on.
 
+Wrangler may suggest installing another tool called `cf`. This doesn't need it.
+
 ## 1. Find the right Cloudflare account
 
 1. `npx wrangler whoami`. If it isn't signed in: **Owner** runs `npx wrangler login` and approves it
@@ -64,7 +66,7 @@ npx wrangler r2 bucket create slime-games
 - If they exist already, use them only if they were made for this site. `npx wrangler d1 list` and
   `npx wrangler r2 bucket list` show what's there.
 - Put the `database_id` that the first command prints into `wrangler.jsonc`, in place of `FILL_IN`. It isn't a secret,
-  so commit it. If wrangler offers to change the file itself, say no: the entry is already there.
+  so commit it on this branch. After that, `npm run db:local` has to run again for a local copy. If wrangler offers to change the file itself, say no: the entry is already there.
 - **Owner:** if the second command says R2 isn't turned on, they turn it on in the Cloudflare
   dashboard under R2. Cloudflare asks for a payment method there, even for free use.
 
