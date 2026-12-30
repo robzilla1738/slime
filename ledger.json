@@ -656,6 +656,18 @@
     "crates/slime-mir/tests/v02_proved_passes.rs",
     "docs/v0.1.0/evidence/orders/V02"
    ]
+  },
+  "W07": {
+   "agent": "w07-builder",
+   "branch": "v0.1.0/work/W07-update-a-running-program",
+   "since": "2026-12-30T20:48:27Z",
+   "until": "2026-12-31T08:48:27Z",
+   "writes": [
+    "Cargo.lock",
+    "Cargo.toml",
+    "crates/slime-live",
+    "docs/v0.1.0/evidence/orders/W07"
+   ]
   }
  },
  "held": {},
