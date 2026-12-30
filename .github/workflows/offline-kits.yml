@@ -2,6 +2,7 @@ name: Offline kits
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - '.github/workflows/offline-kits.yml'
       - 'tools/dist/**'
@@ -17,6 +18,7 @@ concurrency:
 
 jobs:
   linux:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -44,6 +46,7 @@ jobs:
             slime-qualification bash tools/dist/check-kits.sh
 
   macos:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-latest
     timeout-minutes: 90
     steps:

@@ -5,18 +5,25 @@ on:
   push:
     branches: ['v0.1.0/integration', 'v0.1.0/next', 'claude/project-thread-e4uoym']
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'docs/v0.1.0/**'
+      - '!docs/v0.1.0/evidence/**'
+      - 'AGENTS.md'
+      - '.github/workflows/v010-plan.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: plan-${{ github.ref }}
-  cancel-in-progress: true
+  group: plan-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   plan:
     name: Plan, no nerfs and claims
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

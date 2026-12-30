@@ -4,6 +4,13 @@ on:
     branches: ['v0.1.0/integration']
   pull_request:
     branches: ['v0.1.0/integration']
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '**'
+      - '!**.md'
+      - '!docs/v0.1.0/evidence/**'
+      - 'docs/v0.1.0/evidence/orders/R18/**'
+      - '!docs/v0.1.0/evidence/orders/R18/**.md'
   workflow_dispatch:
 
 permissions:
@@ -15,6 +22,7 @@ concurrency:
 
 jobs:
   compare:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
