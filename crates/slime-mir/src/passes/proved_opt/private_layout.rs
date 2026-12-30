@@ -112,8 +112,25 @@ fn external_structs(module: &Module) -> BTreeSet<StructId> {
     for &(sid, _) in module.narrow_fields.keys() {
         blocked.insert(sid);
     }
+    for &(sid, _) in module.narrow_field_shapes.keys() {
+        blocked.insert(sid);
+    }
+    for s in &module.structs {
+        if s.is_world {
+            blocked.insert(s.id);
+        }
+    }
     for sid in module.user_drops.struct_drops.keys() {
         blocked.insert(*sid);
+    }
+    for eid in module.user_drops.enum_drops.keys() {
+        if let Some(ed) = module.enums.get(eid.index()) {
+            for v in &ed.variants {
+                for p in &v.payload {
+                    mark_reachable_structs(module, p, &mut blocked);
+                }
+            }
+        }
     }
     // Protect structs transitively owned by any struct with a user drop or narrow field.
     let initial: Vec<StructId> = blocked.iter().copied().collect();
@@ -124,9 +141,17 @@ fn external_structs(module: &Module) -> BTreeSet<StructId> {
             }
         }
     }
-    // Protect structs referenced by any vtable method signature or function signature
-    // reachable through `vtables`.
+    // Protect structs referenced by any vtable concrete type, drop fn, or method signature.
     for vt in &module.vtables {
+        mark_reachable_structs(module, &vt.concrete_ty, &mut blocked);
+        if let Some(df) = vt.drop_fn {
+            if let Some(mf) = module.functions.get(df.index()) {
+                mark_reachable_structs(module, &mf.ret_ty, &mut blocked);
+                for p in mf.param_locals() {
+                    mark_reachable_structs(module, &p.ty, &mut blocked);
+                }
+            }
+        }
         for mid in &vt.methods {
             if let Some(mf) = module.functions.get(mid.index()) {
                 mark_reachable_structs(module, &mf.ret_ty, &mut blocked);

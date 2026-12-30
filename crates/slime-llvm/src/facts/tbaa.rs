@@ -215,9 +215,13 @@ impl Tbaa {
     }
 
     pub(crate) fn alias_suffix_for_place(&self, place: &slime_mir::Place) -> String {
-        if !place.projections.iter().any(|pr| {
-            matches!(pr, slime_mir::Projection::Deref | slime_mir::Projection::Index(_))
-        }) {
+        // Only tag direct single-level dereferences through the parameter (`*p`, `(*p).f`,
+        // `(*p)[i]`). Nested dereferences such as `*((*out).r)` may target another parameter.
+        if !matches!(place.projections.first(), Some(slime_mir::Projection::Deref))
+            || place.projections[1..]
+                .iter()
+                .any(|pr| matches!(pr, slime_mir::Projection::Deref))
+        {
             return String::new();
         }
         self.active_alias_scopes

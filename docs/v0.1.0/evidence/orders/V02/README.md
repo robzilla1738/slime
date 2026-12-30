@@ -13,7 +13,7 @@
   - `target/release/slime`: `226b3c97a3872271374f17c5f8dd6d213abe51685f0e5657fc0c5e7faeb81bbb`
   - `bench/v02_kernels/kernels.slime`: `20fcfb3277e8f29296d15d8a1b3d9813559252766c996b31466e55d53d57af91`
   - `bench/v02_kernels/kernels_rust.rs`: `956acae2d5627eb72ce22535dcd1c0fc10352fd9ac791d683ea393dfe72930f5`
-  - `bench/v02_kernels/run_v02_kernels.py`: `9b385f540460cc484c8edd3c9d00b66a3e3dbf4419c2d24494e3c21c23fa57a9`
+  - `bench/v02_kernels/run_v02_kernels.py`: `589876dd64ccc8f8f60e4e1aec1a8ed53bbedd61621bfa585f06a77adc4badaa` (updated after removing `0/0` sub-tick inflation)
 
 ## Changes Implemented
 

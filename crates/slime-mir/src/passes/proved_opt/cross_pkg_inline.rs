@@ -11,7 +11,7 @@
 //! - Allows non-escaping `&T`/`&mut T` ref parameters when the callee neither
 //!   returns nor stores nor borrows out a reference.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ir::{
     BasicBlock, Function, LocalDecl, Module, Operand, Place, Projection, Rvalue, Statement,
@@ -60,6 +60,38 @@ fn is_acyclic(f: &Function) -> bool {
     true
 }
 
+fn type_contains_borrow(module: &Module, ty: &Type, seen: &mut HashSet<u32>) -> bool {
+    if ty.is_scoped_borrow() {
+        return true;
+    }
+    match ty {
+        Type::Ref { .. } | Type::Slice { .. } => true,
+        Type::Array(elem, _) => type_contains_borrow(module, elem, seen),
+        Type::Tuple(elems) => elems.iter().any(|e| type_contains_borrow(module, e, seen)),
+        Type::Struct(sid) => {
+            if !seen.insert(sid.0) {
+                return false;
+            }
+            module
+                .structs
+                .get(sid.index())
+                .is_some_and(|s| s.fields.iter().any(|fd| type_contains_borrow(module, &fd.ty, seen)))
+        }
+        Type::Enum(eid) => {
+            let key = eid.0.wrapping_add(0x8000_0000);
+            if !seen.insert(key) {
+                return false;
+            }
+            module.enums.get(eid.index()).is_some_and(|e| {
+                e.variants
+                    .iter()
+                    .any(|v| v.payload.iter().any(|p| type_contains_borrow(module, p, seen)))
+            })
+        }
+        _ => false,
+    }
+}
+
 fn is_inlineable(module: &Module, caller: &Function, callee: &Function, cfg: &ProvedOptConfig) -> bool {
     if callee.id == caller.id
         || callee.intrinsic.is_some()
@@ -79,7 +111,7 @@ fn is_inlineable(module: &Module, caller: &Function, callee: &Function, cfg: &Pr
         || callee.blocks.is_empty()
         || callee.blocks.len() > cfg.max_inline_blocks
         || func_stmt_count(callee) > cfg.max_inline_stmts
-        || callee.ret_ty.is_scoped_borrow()
+        || type_contains_borrow(module, &callee.ret_ty, &mut HashSet::new())
         || !is_acyclic(callee)
     {
         return false;
@@ -110,9 +142,17 @@ fn is_inlineable(module: &Module, caller: &Function, callee: &Function, cfg: &Pr
         for s in &bb.stmts {
             match s {
                 Statement::Assign { place, rvalue, .. } => {
-                    // Reject writing/storing a ref into another ref local or non-local memory.
+                    // Reject writing/storing a ref into another ref local, non-local memory, or aggregate.
                     if matches!(rvalue, Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) if p.is_plain_local() && matches!(callee.locals[p.local.index()].ty, Type::Ref { .. })) {
                         return false;
+                    }
+                    if let Rvalue::Aggregate { operands, .. } = rvalue {
+                        if operands.iter().any(|op| {
+                            matches!(op, Operand::Copy(p) | Operand::Move(p)
+                                if matches!(callee.locals.get(p.local.index()).map(|l| &l.ty), Some(Type::Ref { .. })))
+                        }) {
+                            return false;
+                        }
                     }
                     if matches!(
                         rvalue,

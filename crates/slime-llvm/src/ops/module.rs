@@ -650,7 +650,7 @@ pub(crate) fn emit_module_inner(
     conc::emit_task_decls(&mut out, m, options.target);
     let workers = task_failure::Workers::emit(&mut out, m, options, &addr_taken_fns);
     conc::emit_conc_helpers(&mut out, m, options, &workers);
-    let module_facts = crate::facts::proved::analyze_module(m, options.target);
+    let module_facts = crate::facts::proved::analyze_module(m, options.target, &explicit_roots);
     let feat_attr = resolved_cpu.llvm_features_attr();
     let uwtable = if options.target == Target::Native && triple.contains("windows") {
         " uwtable(sync)"

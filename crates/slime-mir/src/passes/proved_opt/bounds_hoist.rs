@@ -461,6 +461,7 @@ fn eliminate_intervals_and_induction(f: &mut Function, stats: &mut BoundsHoistSt
     let mut in_envs: Vec<Option<Vec<Option<Range>>>> = vec![None; nblocks];
     let mut in_rels: Vec<Option<Vec<RelFact>>> = vec![None; nblocks];
     let mut visits = vec![0usize; nblocks];
+    let mut saturated = vec![false; nblocks];
     let mut queue = VecDeque::new();
 
     let entry_env = bounds.clone();
@@ -472,6 +473,19 @@ fn eliminate_intervals_and_induction(f: &mut Function, stats: &mut BoundsHoistSt
         let bi = bid.index();
         visits[bi] += 1;
         if visits[bi] > 16 {
+            if !saturated[bi] {
+                saturated[bi] = true;
+                in_envs[bi] = Some(bounds.clone());
+                in_rels[bi] = Some(Vec::new());
+                for s in f.blocks[bi].terminator.successors() {
+                    let si = s.index();
+                    if si < nblocks && !saturated[si] {
+                        in_envs[si] = Some(bounds.clone());
+                        in_rels[si] = Some(Vec::new());
+                        queue.push_back(s);
+                    }
+                }
+            }
             continue;
         }
         let Some(mut env) = in_envs[bi].clone() else {
@@ -727,9 +741,20 @@ fn hoist_header_asserts(f: &mut Function, stats: &mut BoundsHoistStats) -> bool 
             preds.entry(s).or_default().push(bb.id);
         }
     }
+    let mut reachable = vec![false; f.blocks.len()];
+    let mut rwork = vec![f.entry_block];
+    while let Some(b) = rwork.pop() {
+        if b.index() < f.blocks.len() && !reachable[b.index()] {
+            reachable[b.index()] = true;
+            rwork.extend(f.blocks[b.index()].terminator.successors());
+        }
+    }
     let mut changed = false;
     for hi in 0..f.blocks.len() {
         let header = f.blocks[hi].id;
+        if header == f.entry_block || !reachable[hi] {
+            continue;
+        }
         let Some(hpreds) = preds.get(&header) else {
             continue;
         };
@@ -743,7 +768,10 @@ fn hoist_header_asserts(f: &mut Function, stats: &mut BoundsHoistStats) -> bool 
         } else {
             continue;
         };
-        if !matches!(f.blocks[pre.index()].terminator, Terminator::Goto(t) if t == header) {
+        if !reachable[pre.index()]
+            || !reachable[latch.index()]
+            || !matches!(f.blocks[pre.index()].terminator, Terminator::Goto(t) if t == header)
+        {
             continue;
         }
         // Reject if loop blocks aren't strictly bounded to [hi..=latch.index()] or
@@ -1099,6 +1127,7 @@ fn version_counting_loops(f: &mut Function, stats: &mut BoundsHoistStats) -> boo
         let mut other_checked_add = false;
         let mut writes_per_local: HashMap<LocalId, usize> = HashMap::new();
         let mut checked_add_locs: BTreeSet<(BlockId, usize)> = BTreeSet::new();
+        let mut tmp_locals: BTreeSet<LocalId> = BTreeSet::new();
 
         for &bid in &topo {
             let stmts = &f.blocks[bid.index()].stmts;
@@ -1138,9 +1167,25 @@ fn version_counting_loops(f: &mut Function, stats: &mut BoundsHoistStats) -> boo
                 if let Some((op_si, dst_l, lhs_l, op, rhs, consumed_next)) =
                     match_assign_binop(stmts, si)
                 {
-                    if consumed_next && !stmt_is_pure_loop_dag(f, &stmts[si + 1], &masked_shifts) {
-                        body_ok = false;
-                        break;
+                    if consumed_next {
+                        if !stmt_is_pure_loop_dag(f, &stmts[si + 1], &masked_shifts) {
+                            body_ok = false;
+                            break;
+                        }
+                        if let Statement::Assign { place: op_place, .. } = &stmts[op_si] {
+                            let tmp_l = op_place.local;
+                            if tmp_l == lim_l {
+                                lim_written = true;
+                            }
+                            if tmp_l == idx_l {
+                                idx_write_count += 1;
+                                body_ok = false;
+                                break;
+                            }
+                            *writes_per_local.entry(tmp_l).or_insert(0) += 1;
+                            tmp_locals.insert(tmp_l);
+                            masked_shifts.remove(&tmp_l);
+                        }
                     }
                     if op == BinOp::BitAnd {
                         if let Operand::Const(c) = rhs {
@@ -1251,7 +1296,10 @@ fn version_counting_loops(f: &mut Function, stats: &mut BoundsHoistStats) -> boo
         // at most `cand.step` (provable without needing path-sensitive sums).
         let acc_updates: Vec<AccCandidate> = candidates
             .into_iter()
-            .filter(|c| writes_per_local.get(&c.local).copied() == Some(1))
+            .filter(|c| {
+                writes_per_local.get(&c.local).copied() == Some(1)
+                    && !tmp_locals.contains(&c.local)
+            })
             .collect();
         if acc_updates.is_empty() || acc_updates.len() != checked_add_locs.len() {
             continue;

@@ -333,6 +333,37 @@ fn op_may_trap_or_read_arg(f: &Function, op: &Operand) -> (bool, bool) {
     }
 }
 
+fn type_contains_borrow(m: &Module, ty: &Type, seen: &mut HashSet<u32>) -> bool {
+    if ty.is_scoped_borrow() {
+        return true;
+    }
+    match ty {
+        Type::Ref { .. } | Type::Slice { .. } => true,
+        Type::Array(elem, _) => type_contains_borrow(m, elem, seen),
+        Type::Tuple(elems) => elems.iter().any(|e| type_contains_borrow(m, e, seen)),
+        Type::Struct(sid) => {
+            if !seen.insert(sid.0) {
+                return false;
+            }
+            m.structs
+                .get(sid.index())
+                .is_some_and(|s| s.fields.iter().any(|fd| type_contains_borrow(m, &fd.ty, seen)))
+        }
+        Type::Enum(eid) => {
+            let key = eid.0.wrapping_add(0x8000_0000);
+            if !seen.insert(key) {
+                return false;
+            }
+            m.enums.get(eid.index()).is_some_and(|e| {
+                e.variants
+                    .iter()
+                    .any(|v| v.payload.iter().any(|p| type_contains_borrow(m, p, seen)))
+            })
+        }
+        _ => false,
+    }
+}
+
 fn scan_direct(f: &Function, callees_out: &mut Vec<FuncId>) -> DirectSummary {
     if f.extern_c.is_some() || f.intrinsic.is_some() || f.gpu_stage.is_some() || f.blocks.is_empty() {
         return DirectSummary {
@@ -454,6 +485,9 @@ fn scan_direct(f: &Function, callees_out: &mut Vec<FuncId>) -> DirectSummary {
                     s.has_opaque_effect = true;
                     s.has_sync = true;
                     s.has_trap = true;
+                    if matches!(stmt, Statement::CapabilityCall { .. }) {
+                        s.has_extern_or_indirect = true;
+                    }
                 }
                 Statement::Drop { .. }
                 | Statement::TableReserve { .. }
@@ -556,9 +590,18 @@ fn compute_escaped_params(m: &Module, f: &Function) -> HashSet<LocalId> {
                             escaped.extend(param_ids.iter().copied());
                         }
                     }
-                    Rvalue::Borrow { place: src, .. } => {
+                    Rvalue::Borrow { place: src, .. }
+                    | Rvalue::Subslice { place: src, .. } => {
                         if param_ids.contains(&src.local) {
                             escaped.insert(src.local);
+                        }
+                    }
+                    Rvalue::SliceOffset { base, sub } => {
+                        if param_ids.contains(&base.local) {
+                            escaped.insert(base.local);
+                        }
+                        if param_ids.contains(&sub.local) {
+                            escaped.insert(sub.local);
                         }
                     }
                     Rvalue::Aggregate { operands, .. } => {
@@ -608,12 +651,12 @@ fn compute_escaped_params(m: &Module, f: &Function) -> HashSet<LocalId> {
                     }
                 } else {
                     // Reject aliasing proof if the same ref param is passed twice to one call
-                    // or passed to a callee returning a reference (could alias caller return).
+                    // or passed to a callee returning any type containing a borrow (could alias caller return).
                     let callee_ret_ref = match callee {
                         Operand::FuncRef(cid) => m
                             .functions
                             .get(cid.index())
-                            .is_some_and(|cf| cf.ret_ty.is_scoped_borrow()),
+                            .is_some_and(|cf| type_contains_borrow(m, &cf.ret_ty, &mut HashSet::new())),
                         _ => true,
                     };
                     let mut seen_ref = HashSet::new();
@@ -821,7 +864,15 @@ fn const_int_bits(c: &ConstValue) -> Option<(i128, u32)> {
 }
 
 /// Computes proved facts for every function in `module`.
-pub(crate) fn analyze_module(m: &Module, target: Target) -> ModuleFacts {
+///
+/// `extra_exports` lists non-`pub` functions exported externally (such as
+/// `wasm_exports`, `export_aliases`, compute batches, or app adapter roots)
+/// so internal `range(...)` facts are never emitted on externally callable entries.
+pub(crate) fn analyze_module(
+    m: &Module,
+    target: Target,
+    extra_exports: &[FuncId],
+) -> ModuleFacts {
     let contracts = infer_mir_contracts(m);
     let n = m.functions.len();
     let mut direct = Vec::with_capacity(n);
@@ -832,8 +883,38 @@ pub(crate) fn analyze_module(m: &Module, target: Target) -> ModuleFacts {
         callee_lists.push(cs);
     }
 
-    // Transitive closure over direct calls (detects recursion conservatively).
+    // Detect all direct recursion, mutual recursion, and callers of any recursive SCC.
+    let mut reaches: Vec<HashSet<usize>> = (0..n)
+        .map(|i| {
+            callee_lists[i]
+                .iter()
+                .map(|c| c.index())
+                .filter(|&ci| ci < n)
+                .collect()
+        })
+        .collect();
+    let mut r_changed = true;
+    while r_changed {
+        r_changed = false;
+        let snap = reaches.clone();
+        for i in 0..n {
+            for &j in &snap[i] {
+                for &k in &snap[j] {
+                    if reaches[i].insert(k) {
+                        r_changed = true;
+                    }
+                }
+            }
+        }
+    }
     let mut recursive = vec![false; n];
+    for i in 0..n {
+        if reaches[i].contains(&i) || reaches[i].iter().any(|&j| reaches[j].contains(&j)) {
+            recursive[i] = true;
+        }
+    }
+
+    // Transitive closure over direct calls for effect/trap summaries.
     let mut closure = direct.clone();
     let mut changed = true;
     let mut iters = 0usize;
@@ -845,10 +926,6 @@ pub(crate) fn analyze_module(m: &Module, target: Target) -> ModuleFacts {
             for &cid in &callee_lists[i] {
                 let ci = cid.index();
                 if ci == i {
-                    if !recursive[i] {
-                        recursive[i] = true;
-                        changed = true;
-                    }
                     continue;
                 }
                 let Some(cs) = snap.get(ci) else {
@@ -973,7 +1050,16 @@ pub(crate) fn analyze_module(m: &Module, target: Target) -> ModuleFacts {
         }
     }
 
-    let entries: BTreeSet<FuncId> = m.entry_points.iter().copied().collect();
+    let mut entries: BTreeSet<FuncId> = m.entry_points.iter().copied().collect();
+    entries.extend(extra_exports.iter().copied());
+    for vt in &m.vtables {
+        addr_taken.extend(vt.methods.iter().copied());
+        if let Some(df) = vt.drop_fn {
+            addr_taken.insert(df);
+        }
+    }
+    addr_taken.extend(m.user_drops.struct_drops.values().copied());
+    addr_taken.extend(m.user_drops.enum_drops.values().copied());
     let mut fns = HashMap::with_capacity(n);
     let mut common_attrs: Option<Vec<&'static str>> = None;
 
@@ -1017,7 +1103,9 @@ pub(crate) fn analyze_module(m: &Module, target: Target) -> ModuleFacts {
             && f.name != "main"
             && !entries.contains(&f.id)
             && !addr_taken.contains(&f.id)
-            && f.extern_c.is_none();
+            && f.extern_c.is_none()
+            && f.gpu_stage.is_none()
+            && f.intrinsic.is_none();
 
         let mut params = Vec::with_capacity(f.param_count);
         let mut alias_params = Vec::new();
