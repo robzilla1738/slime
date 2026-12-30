@@ -13,6 +13,7 @@ pub mod mini_json;
 pub mod multicore;
 pub mod native_lifecycle;
 pub mod policy;
+pub mod privacy;
 pub mod prop;
 pub mod provider;
 pub mod releases;
