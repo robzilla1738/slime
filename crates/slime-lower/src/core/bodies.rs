@@ -401,6 +401,9 @@ impl<'a> MirLowerCtx<'a> {
         let prev_in_std = std::mem::replace(&mut self.in_std_fn, hfn.from_std);
         self.comptime_fuel_used = 0;
         let mut func = self.module.functions[fid.index()].clone();
+        func.is_real_time = hfn.attrs.is_real_time;
+        func.is_may_park = hfn.attrs.is_may_park;
+        func.is_worker_blocking = hfn.attrs.is_worker_blocking;
         fixed_clock::reserve_callback_slot(&self.module, &mut func);
         let entry = func.add_block();
         func.entry_block = entry;

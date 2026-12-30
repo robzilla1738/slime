@@ -8,7 +8,7 @@
 //! - `IoMode::Memory` uses `MemFs`, `LoopbackNet`, `FixedClock`, and `:memory:` SQLite.
 //! - `IoMode::Recorded` replays a captured JSONL/TSV transcript offline (zero live I/O).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 
@@ -34,6 +34,7 @@ pub(crate) enum IoMode {
     Os,
     Memory,
     Recorded,
+    Failing,
 }
 
 /// Explicit narrow runtime grants (all denied when omitted).
@@ -82,6 +83,112 @@ pub(crate) struct RecordedCapCall {
     pub ok: bool,
 }
 
+/// Deterministic offline state for built-in `Input` (`Input.Scripted`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScriptedInput {
+    pub(crate) pressed: BTreeSet<u64>,
+    pub(crate) held: BTreeSet<u64>,
+    pub(crate) released: BTreeSet<u64>,
+}
+
+impl ScriptedInput {
+    fn key_id(args: &[Value]) -> u64 {
+        match args.first() {
+            Some(Value::U64(n)) => *n,
+            Some(Value::U32(n)) => u64::from(*n),
+            Some(Value::I32(n)) => *n as u64,
+            Some(Value::I64(n)) => *n as u64,
+            Some(Value::Enum { variant, .. }) => u64::from(*variant),
+            _ => 0,
+        }
+    }
+
+    fn call(&self, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+        let key = Self::key_id(args);
+        match method {
+            "pressed" => Ok(Value::Bool(self.pressed.contains(&key))),
+            "held" => Ok(Value::Bool(self.held.contains(&key))),
+            "released" => Ok(Value::Bool(self.released.contains(&key))),
+            _ => Err(TrapCode::MissingCapability),
+        }
+    }
+}
+
+/// Deterministic offline state for built-in `Window` (`Window.Virtual`).
+#[derive(Clone, Debug)]
+pub(crate) struct VirtualWindow {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) open: bool,
+}
+
+impl Default for VirtualWindow {
+    fn default() -> Self {
+        Self {
+            width: 800,
+            height: 600,
+            open: true,
+        }
+    }
+}
+
+impl VirtualWindow {
+    fn call(&mut self, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+        match method {
+            "open" => {
+                if let (Some(Value::U32(w)), Some(Value::U32(h))) = (args.first(), args.get(1)) {
+                    self.width = *w;
+                    self.height = *h;
+                }
+                self.open = true;
+                Ok(Value::Unit)
+            }
+            "close" => {
+                self.open = false;
+                Ok(Value::Unit)
+            }
+            "width" => Ok(Value::U32(self.width)),
+            "height" => Ok(Value::U32(self.height)),
+            "is_open" => Ok(Value::Bool(self.open)),
+            "size" => Ok(Value::Tuple(vec![Value::U32(self.width), Value::U32(self.height)])),
+            _ => Err(TrapCode::MissingCapability),
+        }
+    }
+}
+
+/// Deterministic offline state for built-in `Audio` (`Audio.Capture`).
+#[derive(Clone, Debug)]
+pub(crate) struct CaptureAudio {
+    pub(crate) sample_rate: u32,
+    pub(crate) samples: VecDeque<f32>,
+}
+
+impl Default for CaptureAudio {
+    fn default() -> Self {
+        Self {
+            sample_rate: 48_000,
+            samples: VecDeque::new(),
+        }
+    }
+}
+
+impl CaptureAudio {
+    fn call(&mut self, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+        match method {
+            "sample_rate" => Ok(Value::U32(self.sample_rate)),
+            "next_sample" => Ok(Value::F32(self.samples.pop_front().unwrap_or(0.0))),
+            "push_sample" => {
+                if let Some(Value::F32(s)) = args.first() {
+                    self.samples.push_back(*s);
+                }
+                Ok(Value::Unit)
+            }
+            "buffered" => Ok(Value::U64(self.samples.len() as u64)),
+            _ => Err(TrapCode::MissingCapability),
+        }
+    }
+}
+
 /// Deterministic zero-syscall provider state.
 pub(crate) struct MemoryCaps {
     fs: MemFs,
@@ -94,6 +201,9 @@ pub(crate) struct MemoryCaps {
     db: DbRpcClient,
     http: HttpCaps,
     desktop: HeadlessDesktop,
+    input: ScriptedInput,
+    window: VirtualWindow,
+    audio: CaptureAudio,
     trace: Vec<RecordedCapCall>,
     io_log: Option<Vec<String>>,
 }
@@ -505,6 +615,9 @@ pub(crate) struct OsProviders {
     http: HttpCaps,
     net_tls: Option<NetTlsRpcClient>,
     desktop: HeadlessDesktop,
+    input: ScriptedInput,
+    window: VirtualWindow,
+    audio: CaptureAudio,
     // Keep the actual provider that refused the operation. Fs and Net share
     // an IoError code, and the return value alone cannot distinguish them.
     denied: std::collections::BTreeSet<(u32, &'static str)>,
@@ -522,9 +635,16 @@ pub(crate) enum HostCapabilities {
     Memory(Box<MemoryCaps>),
     /// Offline recorded transcript replay (zero live I/O).
     Recorded(Box<RecordedCaps>),
+    /// Deterministic failing provider returning clean errors with zero OS I/O.
+    Failing {
+        trace: Vec<RecordedCapCall>,
+    },
     /// Default `slime test` sandbox: allows ONLY `Console` at runtime.
     TestSandbox {
         console: CaptureConsole,
+        input: ScriptedInput,
+        window: VirtualWindow,
+        audio: CaptureAudio,
         trace: Vec<RecordedCapCall>,
     },
 }
@@ -545,6 +665,9 @@ impl HostCapabilities {
                 http: HttpCaps::default(),
                 net_tls: None,
                 desktop: HeadlessDesktop::new(false),
+                input: ScriptedInput::default(),
+                window: VirtualWindow::default(),
+                audio: CaptureAudio::default(),
                 denied: Default::default(),
             }),
             trace: Vec::new(),
@@ -586,6 +709,9 @@ impl HostCapabilities {
                         http: HttpCaps::default(),
                         net_tls,
                         desktop: HeadlessDesktop::new(desktop_ok),
+                        input: ScriptedInput::default(),
+                        window: VirtualWindow::default(),
+                        audio: CaptureAudio::default(),
                         denied: Default::default(),
                     }),
                     trace: Vec::new(),
@@ -622,6 +748,9 @@ impl HostCapabilities {
                     db,
                     http: HttpCaps::default(),
                     desktop: HeadlessDesktop::new(true),
+                    input: ScriptedInput::default(),
+                    window: VirtualWindow::default(),
+                    audio: CaptureAudio::default(),
                     trace: Vec::new(),
                     io_log,
                 })))
@@ -640,6 +769,7 @@ impl HostCapabilities {
                     trace: Vec::new(),
                 })))
             }
+            IoMode::Failing => Ok(Self::failing()),
         }
     }
 
@@ -675,15 +805,26 @@ impl HostCapabilities {
             db: DbRpcClient::with_grant(":memory:".to_owned()),
             http: HttpCaps::default(),
             desktop: HeadlessDesktop::new(true),
+            input: ScriptedInput::default(),
+            window: VirtualWindow::default(),
+            audio: CaptureAudio::default(),
             trace: Vec::new(),
             io_log: None,
         }))
+    }
+
+    /// Constructs a deterministic failing provider returning clean errors with zero OS I/O.
+    pub(crate) fn failing() -> Self {
+        Self::Failing { trace: Vec::new() }
     }
 
     /// Constructs the default `slime test` sandbox allowing only `Console`.
     pub(crate) fn test_sandbox() -> Self {
         Self::TestSandbox {
             console: CaptureConsole::new(),
+            input: ScriptedInput::default(),
+            window: VirtualWindow::default(),
+            audio: CaptureAudio::default(),
             trace: Vec::new(),
         }
     }
@@ -704,7 +845,7 @@ impl HostCapabilities {
     /// Returns recorded capability calls emitted so far.
     pub(crate) fn recorded_calls(&self) -> &[RecordedCapCall] {
         match self {
-            Self::RealOs { trace, .. } | Self::TestSandbox { trace, .. } => trace,
+            Self::RealOs { trace, .. } | Self::TestSandbox { trace, .. } | Self::Failing { trace } => trace,
             Self::Memory(m) => &m.trace,
             Self::Recorded(r) => &r.trace,
         }
@@ -734,16 +875,64 @@ impl HostCapabilities {
             Self::TestSandbox { trace, .. } => {
                 trace.push(RecordedCapCall { cap: cap.to_owned(), method: method.to_owned(), ok: res.is_ok() });
             }
+            Self::Failing { trace } => {
+                trace.push(RecordedCapCall { cap: cap.to_owned(), method: method.to_owned(), ok: res.is_ok() });
+            }
         }
     }
 }
 
 impl CapabilityProvider for HostCapabilities {
     fn call(&mut self, cap: &str, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+        if cap == "RecordCap" {
+            let Some((real_cap, real_method)) = method.split_once('.') else {
+                return Err(TrapCode::MissingCapability);
+            };
+            let val = args.first().unwrap_or(&Value::Unit);
+            match self {
+                Self::RealOs { trace, io_log, .. } => {
+                    trace.push(RecordedCapCall {
+                        cap: real_cap.to_owned(),
+                        method: real_method.to_owned(),
+                        ok: true,
+                    });
+                    if let Some(log) = io_log.as_mut() {
+                        if let Some(line) = encode_io_entry(real_cap, real_method, val) {
+                            log.push(line);
+                        }
+                    }
+                }
+                Self::Memory(m) => {
+                    m.trace.push(RecordedCapCall {
+                        cap: real_cap.to_owned(),
+                        method: real_method.to_owned(),
+                        ok: true,
+                    });
+                    if let Some(log) = m.io_log.as_mut() {
+                        if let Some(line) = encode_io_entry(real_cap, real_method, val) {
+                            log.push(line);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return Ok(Value::Unit);
+        }
         let res = match self {
-            Self::TestSandbox { console, .. } => match cap {
+            Self::Failing { .. } => match cap {
+                "Fs" | "Net" | "Http" | "Tls" | "Desktop" => {
+                    Ok(res_err(IoErrorKind::PermissionDenied))
+                }
+                "Db" => Ok(db_res_err(18)),
+                "Stdio" => Ok(res_err(IoErrorKind::Io)),
+                _ => Err(TrapCode::MissingCapability),
+            },
+            Self::TestSandbox { console, input, window, audio, .. } => match cap {
                 "Console" => call_console_mem(console, method, args),
                 "Stdio" => call_stdio(method, args, false),
+                "Input" => input.call(method, args),
+                "Window" => window.call(method, args),
+                "Audio" => audio.call(method, args),
                 _ => Err(TrapCode::MissingCapability),
             },
             Self::Recorded(r) => match cap {
@@ -770,7 +959,7 @@ impl CapabilityProvider for HostCapabilities {
                 },
             },
             Self::RealOs { providers, io_log, .. } => {
-                let OsProviders { fs, net, clock, rng, env, args: os_args, db, http, net_tls, desktop, .. } = providers.as_mut();
+                let OsProviders { fs, net, clock, rng, env, args: os_args, db, http, net_tls, desktop, input, window, audio, .. } = providers.as_mut();
                 match cap {
                     "Fs" => call_fs_handle(fs, method, args),
                     "Desktop" => desktop.call(method, args),
@@ -795,6 +984,9 @@ impl CapabilityProvider for HostCapabilities {
                     "Console" => call_console_os(method, args),
                     "Stdio" => call_stdio(method, args, true),
                     "Process" => call_process_os(method, args),
+                    "Input" => input.call(method, args),
+                    "Window" => window.call(method, args),
+                    "Audio" => audio.call(method, args),
                     _ => Err(TrapCode::MissingCapability),
                 }
             }
@@ -818,6 +1010,9 @@ impl CapabilityProvider for HostCapabilities {
                 "Console" => call_console_mem(&mut m.console, method, args),
                 "Stdio" => call_stdio(method, args, false),
                 "Process" => call_process_mem(&m.args, &m.env, method, args),
+                "Input" => m.input.call(method, args),
+                "Window" => m.window.call(method, args),
+                "Audio" => m.audio.call(method, args),
                 _ => Err(TrapCode::MissingCapability),
             },
         };
@@ -927,7 +1122,7 @@ impl CapabilityProvider for HostCapabilities {
         match self {
             Self::RealOs { providers, .. } => Some(providers.clock.now_ns()),
             Self::Memory(m) => Some(m.clock.now_ns()),
-            Self::Recorded(_) | Self::TestSandbox { .. } => None,
+            Self::Recorded(_) | Self::TestSandbox { .. } | Self::Failing { .. } => None,
         }
     }
 
@@ -2186,6 +2381,140 @@ fn from_hex(s: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+fn encode_generic_value(v: &Value) -> Option<String> {
+    match v {
+        Value::Unit => Some("u".to_owned()),
+        Value::Bool(b) => Some(format!("b{b}")),
+        Value::I32(n) => Some(format!("i{n}")),
+        Value::I64(n) => Some(format!("I{n}")),
+        Value::U32(n) => Some(format!("w{n}")),
+        Value::U64(n) => Some(format!("W{n}")),
+        Value::F32(f) => Some(format!("f{}", f.to_bits())),
+        Value::F64(f) => Some(format!("F{}", f.to_bits())),
+        Value::Tuple(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(to_hex(encode_generic_value(item)?.as_bytes()));
+            }
+            Some(format!("T{}", parts.join(",")))
+        }
+        Value::Array(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(to_hex(encode_generic_value(item)?.as_bytes()));
+            }
+            Some(format!("A{}", parts.join(",")))
+        }
+        Value::Struct { id, fields } => {
+            let mut parts = Vec::with_capacity(fields.len());
+            for field in fields {
+                parts.push(to_hex(encode_generic_value(field)?.as_bytes()));
+            }
+            Some(format!("R{}:{}", id.0, parts.join(",")))
+        }
+        Value::Enum {
+            id,
+            variant,
+            payload,
+        } => {
+            let mut parts = Vec::with_capacity(payload.len());
+            for item in payload {
+                parts.push(to_hex(encode_generic_value(item)?.as_bytes()));
+            }
+            Some(format!("N{}:{variant}:{}", id.0, parts.join(",")))
+        }
+        _ => None,
+    }
+}
+
+fn decode_generic_value(raw: &str) -> Result<Value, String> {
+    if raw == "u" {
+        return Ok(Value::Unit);
+    }
+    if let Some(s) = raw.strip_prefix('b') {
+        return Ok(Value::Bool(s.parse().map_err(|e| format!("{e}"))?));
+    }
+    if let Some(s) = raw.strip_prefix('i') {
+        return Ok(Value::I32(s.parse().map_err(|e| format!("{e}"))?));
+    }
+    if let Some(s) = raw.strip_prefix('I') {
+        return Ok(Value::I64(s.parse().map_err(|e| format!("{e}"))?));
+    }
+    if let Some(s) = raw.strip_prefix('w') {
+        return Ok(Value::U32(s.parse().map_err(|e| format!("{e}"))?));
+    }
+    if let Some(s) = raw.strip_prefix('W') {
+        return Ok(Value::U64(s.parse().map_err(|e| format!("{e}"))?));
+    }
+    if let Some(s) = raw.strip_prefix('f') {
+        return Ok(Value::F32(f32::from_bits(s.parse().map_err(|e| format!("{e}"))?)));
+    }
+    if let Some(s) = raw.strip_prefix('F') {
+        return Ok(Value::F64(f64::from_bits(s.parse().map_err(|e| format!("{e}"))?)));
+    }
+    if let Some(rest) = raw.strip_prefix('T') {
+        let mut out = Vec::new();
+        if !rest.is_empty() {
+            for h in rest.split(',') {
+                let s = String::from_utf8(from_hex(h)?).map_err(|e| format!("{e}"))?;
+                out.push(decode_generic_value(&s)?);
+            }
+        }
+        return Ok(Value::Tuple(out));
+    }
+    if let Some(rest) = raw.strip_prefix('A') {
+        let mut out = Vec::new();
+        if !rest.is_empty() {
+            for h in rest.split(',') {
+                let s = String::from_utf8(from_hex(h)?).map_err(|e| format!("{e}"))?;
+                out.push(decode_generic_value(&s)?);
+            }
+        }
+        return Ok(Value::Array(out));
+    }
+    if let Some(rest) = raw.strip_prefix('R') {
+        let (id_s, fields_s) = rest
+            .split_once(':')
+            .ok_or_else(|| format!("invalid struct replay value: {raw}"))?;
+        let id = slime_mir::StructId(id_s.parse().map_err(|e| format!("{e}"))?);
+        let mut fields = Vec::new();
+        if !fields_s.is_empty() {
+            for h in fields_s.split(',') {
+                let s = String::from_utf8(from_hex(h)?).map_err(|e| format!("{e}"))?;
+                fields.push(decode_generic_value(&s)?);
+            }
+        }
+        return Ok(Value::Struct { id, fields });
+    }
+    if let Some(rest) = raw.strip_prefix('N') {
+        let mut iter = rest.splitn(3, ':');
+        let id_s = iter
+            .next()
+            .ok_or_else(|| format!("invalid enum replay value: {raw}"))?;
+        let var_s = iter
+            .next()
+            .ok_or_else(|| format!("invalid enum replay value: {raw}"))?;
+        let payload_s = iter
+            .next()
+            .ok_or_else(|| format!("invalid enum replay value: {raw}"))?;
+        let id = slime_mir::EnumId(id_s.parse().map_err(|e| format!("{e}"))?);
+        let variant: u32 = var_s.parse().map_err(|e| format!("{e}"))?;
+        let mut payload = Vec::new();
+        if !payload_s.is_empty() {
+            for h in payload_s.split(',') {
+                let s = String::from_utf8(from_hex(h)?).map_err(|e| format!("{e}"))?;
+                payload.push(decode_generic_value(&s)?);
+            }
+        }
+        return Ok(Value::Enum {
+            id,
+            variant,
+            payload,
+        });
+    }
+    Err(format!("unknown generic replay tag: {raw}"))
+}
+
 fn encode_io_entry(cap: &str, method: &str, v: &Value) -> Option<String> {
     if cap == "Console" {
         return None;
@@ -2194,13 +2523,32 @@ fn encode_io_entry(cap: &str, method: &str, v: &Value) -> Option<String> {
         Value::Unit => "SU".to_owned(),
         Value::U64(n) => format!("S6:{n}"),
         Value::U32(n) => format!("S3:{n}"),
+        Value::I32(n) => format!("S3I:{n}"),
         Value::I64(n) => format!("SI:{n}"),
         Value::F32(f) => format!("SF:{}", f.to_bits()),
         Value::F64(f) => format!("SD:{}", f.to_bits()),
         Value::Bool(b) => format!("SB:{b}"),
+        Value::Tuple(t) if t.len() == 2 => match (&t[0], &t[1]) {
+            (Value::U32(a), Value::U32(b)) => format!("ST2:{a},{b}"),
+            _ => format!("SG:{}", encode_generic_value(v)?),
+        },
+        Value::Array(items) => {
+            let bytes: Option<Vec<u8>> = items
+                .iter()
+                .map(|i| match i {
+                    Value::U32(b) => u8::try_from(*b).ok(),
+                    _ => None,
+                })
+                .collect();
+            match bytes {
+                Some(raw) => format!("SBV:{}", to_hex(&raw)),
+                None => format!("SG:{}", encode_generic_value(v)?),
+            }
+        }
+        Value::Tuple(_) | Value::Struct { .. } => format!("SG:{}", encode_generic_value(v)?),
         Value::Enum { variant: 1, payload, .. } => match payload.first() {
             Some(Value::U32(c)) => format!("ER:{c}"),
-            _ => return None,
+            _ => format!("SG:{}", encode_generic_value(v)?),
         },
         Value::Enum { variant: 0, payload, .. } => match payload.first() {
             Some(Value::Unit) => "EU".to_owned(),
@@ -2210,11 +2558,17 @@ fn encode_io_entry(cap: &str, method: &str, v: &Value) -> Option<String> {
             Some(Value::I64(n)) => format!("EI:{n}"),
             Some(Value::F64(f)) => format!("ED:{}", f.to_bits()),
             Some(Value::Array(items)) => {
-                let bytes: Vec<u8> = items.iter().filter_map(|i| match i {
-                    Value::U32(b) => Some(*b as u8),
-                    _ => None,
-                }).collect();
-                format!("EB:{}", to_hex(&bytes))
+                let bytes: Option<Vec<u8>> = items
+                    .iter()
+                    .map(|i| match i {
+                        Value::U32(b) => u8::try_from(*b).ok(),
+                        _ => None,
+                    })
+                    .collect();
+                match bytes {
+                    Some(raw) => format!("EB:{}", to_hex(&raw)),
+                    None => format!("SG:{}", encode_generic_value(v)?),
+                }
             }
             Some(Value::Tuple(t)) if t.len() == 2 => match (&t[0], &t[1]) {
                 (Value::U32(ip), Value::U32(port)) => format!("EA:{ip},{port}"),
@@ -2222,20 +2576,31 @@ fn encode_io_entry(cap: &str, method: &str, v: &Value) -> Option<String> {
                     if let (Value::U32(ip), Value::U32(port)) = (&a[0], &a[1]) {
                         format!("ET:{s},{ip},{port}")
                     } else {
-                        return None;
+                        format!("SG:{}", encode_generic_value(v)?)
                     }
                 }
-                _ => return None,
+                _ => format!("SG:{}", encode_generic_value(v)?),
             },
             Some(Value::Tuple(t)) if t.len() == 4 => {
                 let mut parts = Vec::with_capacity(4);
+                let mut all_u64 = true;
                 for x in t {
-                    if let Value::U64(n) = x { parts.push(n.to_string()); } else { return None; }
+                    if let Value::U64(n) = x {
+                        parts.push(n.to_string());
+                    } else {
+                        all_u64 = false;
+                        break;
+                    }
                 }
-                format!("EM:{}", parts.join(","))
+                if all_u64 {
+                    format!("EM:{}", parts.join(","))
+                } else {
+                    format!("SG:{}", encode_generic_value(v)?)
+                }
             }
-            _ => return None,
+            _ => format!("SG:{}", encode_generic_value(v)?),
         },
+        Value::Enum { .. } => format!("SG:{}", encode_generic_value(v)?),
         _ => return None,
     };
     Some(format!("{cap}\t{method}\t{body}"))
@@ -2258,8 +2623,23 @@ fn parse_io_transcript(text: &str) -> Result<VecDeque<(String, String, Value)>, 
             res_ok(Value::Unit)
         } else if let Some(s) = raw.strip_prefix("S6:") {
             Value::U64(s.parse().map_err(|e| format!("{e}"))?)
+        } else if let Some(s) = raw.strip_prefix("S3I:") {
+            Value::I32(s.parse().map_err(|e| format!("{e}"))?)
         } else if let Some(s) = raw.strip_prefix("S3:") {
             Value::U32(s.parse().map_err(|e| format!("{e}"))?)
+        } else if let Some(s) = raw.strip_prefix("ST2:") {
+            let nums: Vec<u32> = s
+                .split(',')
+                .map(|n| n.parse().map_err(|e| format!("{e}")))
+                .collect::<Result<_, _>>()?;
+            if nums.len() != 2 {
+                return Err(format!("invalid ST2 on line {}", idx + 1));
+            }
+            Value::Tuple(vec![Value::U32(nums[0]), Value::U32(nums[1])])
+        } else if let Some(s) = raw.strip_prefix("SBV:") {
+            bytes_to_val(&from_hex(s)?)
+        } else if let Some(s) = raw.strip_prefix("SG:") {
+            decode_generic_value(s)?
         } else if let Some(s) = raw.strip_prefix("SI:") {
             Value::I64(s.parse().map_err(|e| format!("{e}"))?)
         } else if let Some(s) = raw.strip_prefix("SF:") {
@@ -2486,6 +2866,82 @@ mod tests {
             ..RunIoConfig::default()
         };
         assert!(HostCapabilities::from_config(&mem_file).is_err());
+    }
+
+    #[test]
+    fn failing_provider_and_input_window_audio_record_replay() {
+        let mut fail = HostCapabilities::failing();
+        assert_eq!(
+            fail.call("Fs", "open", &[]),
+            Ok(res_err(IoErrorKind::PermissionDenied))
+        );
+        assert_eq!(
+            fail.call("Net", "tcp_listen", &[]),
+            Ok(res_err(IoErrorKind::PermissionDenied))
+        );
+        assert_eq!(fail.call("Db", "open", &[]), Ok(db_res_err(18)));
+        assert_eq!(fail.call("Input", "held", &[Value::U32(1)]), Err(TrapCode::MissingCapability));
+        assert_eq!(fail.call("CustomCap", "op", &[]), Err(TrapCode::MissingCapability));
+
+        let mut mem = HostCapabilities::memory(1, 1_700_000_000_000, 1_000_000);
+        if let HostCapabilities::Memory(m) = &mut mem {
+            m.input.held.insert(7);
+            m.io_log = Some(Vec::new());
+        }
+        assert_eq!(mem.call("Input", "held", &[Value::U32(7)]), Ok(Value::Bool(true)));
+        assert_eq!(mem.call("Input", "pressed", &[Value::U32(7)]), Ok(Value::Bool(false)));
+        assert_eq!(mem.call("Window", "open", &[Value::U32(1280), Value::U32(720)]), Ok(Value::Unit));
+        assert_eq!(mem.call("Window", "size", &[]), Ok(Value::Tuple(vec![Value::U32(1280), Value::U32(720)])));
+        assert_eq!(mem.call("Audio", "push_sample", &[Value::F32(0.25)]), Ok(Value::Unit));
+        assert_eq!(mem.call("Audio", "next_sample", &[]), Ok(Value::F32(0.25)));
+
+        let transcript = match &mem {
+            HostCapabilities::Memory(m) => m.io_log.as_ref().expect("log").join("\n"),
+            _ => unreachable!(),
+        };
+        let mut entries = parse_io_transcript(&transcript).expect("parse transcript");
+        // Also prove user-declared capability return values (scalars, bytes, tuples,
+        // non-byte arrays, structs, enums, and Ok/Err wrapping them) round-trip cleanly.
+        let custom_line = encode_io_entry("UserKv", "get_i32", &Value::I32(-42)).expect("i32");
+        let bytes_line = encode_io_entry("UserKv", "get_bytes", &bytes_to_val(b"slime")).expect("bytes");
+        let tuple_val = Value::Tuple(vec![Value::I64(-99), Value::Bool(true)]);
+        let tuple_line = encode_io_entry("UserKv", "get_pair", &tuple_val).expect("tuple");
+        let arr_val = Value::Array(vec![Value::I32(1000), Value::I32(-2)]);
+        let arr_line = encode_io_entry("UserKv", "get_nums", &arr_val).expect("arr");
+        let struct_val = Value::Struct {
+            id: slime_mir::StructId(7),
+            fields: vec![Value::U32(42), tuple_val.clone()],
+        };
+        let struct_line = encode_io_entry("UserKv", "get_rec", &struct_val).expect("struct");
+        let enum_val = Value::Enum {
+            id: slime_mir::EnumId(3),
+            variant: 2,
+            payload: vec![struct_val.clone()],
+        };
+        let enum_line = encode_io_entry("UserKv", "get_enum", &enum_val).expect("enum");
+        entries.extend(
+            parse_io_transcript(&format!(
+                "{custom_line}\n{bytes_line}\n{tuple_line}\n{arr_line}\n{struct_line}\n{enum_line}"
+            ))
+            .expect("parse custom"),
+        );
+        let mut rec = HostCapabilities::Recorded(Box::new(RecordedCaps {
+            entries,
+            console: CaptureConsole::new(),
+            trace: Vec::new(),
+        }));
+        assert_eq!(rec.call("Input", "held", &[Value::U32(7)]), Ok(Value::Bool(true)));
+        assert_eq!(rec.call("Input", "pressed", &[Value::U32(7)]), Ok(Value::Bool(false)));
+        assert_eq!(rec.call("Window", "open", &[]), Ok(Value::Unit));
+        assert_eq!(rec.call("Window", "size", &[]), Ok(Value::Tuple(vec![Value::U32(1280), Value::U32(720)])));
+        assert_eq!(rec.call("Audio", "push_sample", &[]), Ok(Value::Unit));
+        assert_eq!(rec.call("Audio", "next_sample", &[]), Ok(Value::F32(0.25)));
+        assert_eq!(rec.call("UserKv", "get_i32", &[]), Ok(Value::I32(-42)));
+        assert_eq!(rec.call("UserKv", "get_bytes", &[]), Ok(bytes_to_val(b"slime")));
+        assert_eq!(rec.call("UserKv", "get_pair", &[]), Ok(tuple_val));
+        assert_eq!(rec.call("UserKv", "get_nums", &[]), Ok(arr_val));
+        assert_eq!(rec.call("UserKv", "get_rec", &[]), Ok(struct_val));
+        assert_eq!(rec.call("UserKv", "get_enum", &[]), Ok(enum_val));
     }
 
     #[test]

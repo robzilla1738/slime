@@ -263,7 +263,7 @@ pub fn check_no_alloc(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
     let mut diags = Vec::new();
 
     for root in &module.functions {
-        if !root.is_no_alloc && root.gpu_stage.is_none() {
+        if !root.is_no_alloc && !root.is_real_time && root.gpu_stage.is_none() {
             continue;
         }
         let attr = if root.gpu_stage.is_some() {
@@ -314,6 +314,12 @@ pub fn check_no_alloc(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
         Err(diags)
     }
 }
+
+pub mod suspension;
+pub use suspension::{
+    check_may_park_roots, check_real_time_roots, classify_function_execution, suspension_paths,
+    ExecutionClass, SuspensionPath,
+};
 
 #[cfg(test)]
 mod tests;

@@ -135,6 +135,9 @@ impl<'a> MirLowerCtx<'a> {
         let mut func = Function::new(name, ret_ty.clone(), span);
         func.needs = self.function_needs(hfn);
         func.is_no_alloc = hfn.attrs.is_no_alloc;
+        func.is_real_time = hfn.attrs.is_real_time;
+        func.is_may_park = hfn.attrs.is_may_park;
+        func.is_worker_blocking = hfn.attrs.is_worker_blocking;
         let loans = slime_check::infer_fn_return_loans(self.hir, hfn);
         func.return_loan_shared_mask = loans.shared_mask;
         func.return_loan_mut_mask = loans.mut_mask;

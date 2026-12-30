@@ -216,11 +216,9 @@ test "no ambient clock" {
 
     // 4. Contextual `with { Cap: provider }` and `with { Cap: dyn provider }`.
     let with_src = r#"
-@copy
-struct FakeClock { t: f64 }
 fn need_clock() -> f64 uses { Clock } { 1.0f64 }
 pub fn run_with() -> f64 {
-    let fc = FakeClock { t: 42.0f64 }
+    let fc = Clock.Fixed(0.016f32)
     let a = with { Clock: fc } { need_clock() }
     let b = with { Clock: dyn fc } { need_clock() }
     a + b

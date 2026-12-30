@@ -2679,20 +2679,20 @@ runtime_active = true
 [builtin_caps.Input]
 provider_ctors = ["Scripted"]
 provider_values = []
-runtime_active = false
+runtime_active = true
 
 [builtin_caps.Window]
 provider_ctors = ["Virtual"]
 provider_values = []
-runtime_active = false
+runtime_active = true
 
 [builtin_caps.Audio]
 provider_ctors = []
 provider_values = ["Capture"]
-runtime_active = false
+runtime_active = true
 
 [builtin_caps.Fs]
-provider_ctors = ["Memory"]
+provider_ctors = ["Memory", "rooted", "read_only", "narrow"]
 provider_values = ["Memory"]
 runtime_active = true
 
@@ -7440,6 +7440,132 @@ returns = "Bool"
 example = "fn check_in() uses { Input } { let _ = Input.released(.Space) }"
 targets = ["gpu"]
 doc = "Returns true on the frame a key was released."
+
+[[builtins]]
+receiver = "Window"
+method = "open"
+kind = "cap"
+cap = "Window"
+signature = "Window.open(width: u32, height: u32)"
+params = ["u32", "u32"]
+min_args = 2
+max_args = 2
+returns = "Unit"
+example = "fn setup() uses { Window } { Window.open(800u32, 600u32) }"
+targets = ["vm"]
+doc = "Opens or resizes the virtual window."
+
+[[builtins]]
+receiver = "Window"
+method = "close"
+kind = "cap"
+cap = "Window"
+signature = "Window.close()"
+params = []
+min_args = 0
+max_args = 0
+returns = "Unit"
+example = "fn shutdown() uses { Window } { Window.close() }"
+targets = ["vm"]
+doc = "Closes the virtual window."
+
+[[builtins]]
+receiver = "Window"
+method = "width"
+kind = "cap"
+cap = "Window"
+signature = "Window.width() -> u32"
+params = []
+min_args = 0
+max_args = 0
+returns = "U32"
+example = "fn w() -> u32 uses { Window } { Window.width() }"
+targets = ["vm"]
+doc = "Returns the active virtual window width in pixels."
+
+[[builtins]]
+receiver = "Window"
+method = "height"
+kind = "cap"
+cap = "Window"
+signature = "Window.height() -> u32"
+params = []
+min_args = 0
+max_args = 0
+returns = "U32"
+example = "fn h() -> u32 uses { Window } { Window.height() }"
+targets = ["vm"]
+doc = "Returns the active virtual window height in pixels."
+
+[[builtins]]
+receiver = "Window"
+method = "is_open"
+kind = "cap"
+cap = "Window"
+signature = "Window.is_open() -> bool"
+params = []
+min_args = 0
+max_args = 0
+returns = "Bool"
+example = "fn alive() -> bool uses { Window } { Window.is_open() }"
+targets = ["vm"]
+doc = "Returns true while the virtual window is open."
+
+[[builtins]]
+receiver = "Audio"
+method = "sample_rate"
+kind = "cap"
+cap = "Audio"
+signature = "Audio.sample_rate() -> u32"
+params = []
+min_args = 0
+max_args = 0
+returns = "U32"
+example = "fn sr() -> u32 uses { Audio } { Audio.sample_rate() }"
+targets = ["vm"]
+doc = "Returns the audio capture sample rate in Hz."
+
+[[builtins]]
+receiver = "Audio"
+method = "next_sample"
+kind = "cap"
+cap = "Audio"
+signature = "Audio.next_sample() -> f32"
+params = []
+min_args = 0
+max_args = 0
+returns = "F32"
+example = "fn s() -> f32 uses { Audio } { Audio.next_sample() }"
+targets = ["vm"]
+doc = "Pops the next captured audio sample (or 0.0 when empty)."
+
+[[builtins]]
+receiver = "Audio"
+method = "push_sample"
+kind = "cap"
+cap = "Audio"
+signature = "Audio.push_sample(sample: f32)"
+params = ["f32"]
+min_args = 1
+max_args = 1
+returns = "Unit"
+example = "fn push() uses { Audio } { Audio.push_sample(0.25f32) }"
+targets = ["vm"]
+doc = "Queues one deterministic audio capture sample."
+
+[[builtins]]
+receiver = "Audio"
+method = "buffered"
+kind = "cap"
+cap = "Audio"
+signature = "Audio.buffered() -> u64"
+params = []
+min_args = 0
+max_args = 0
+returns = "U64"
+example = "fn n() -> u64 uses { Audio } { Audio.buffered() }"
+targets = ["vm"]
+doc = "Returns the number of queued audio capture samples."
 
 # --- Free math and I/O built-ins ---
 

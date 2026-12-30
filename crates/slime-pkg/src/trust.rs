@@ -98,6 +98,16 @@ pub(crate) fn record_items_stats(pkg: &mut ResolvedPackage, items: &[Item]) {
     let record_fn = |pkg: &mut ResolvedPackage, item: &Item| {
         if let ItemKind::Fn(f) = &item.kind {
             if let Some(needs) = &f.needs {
+                let generic_names: BTreeSet<&str> = f
+                    .generics
+                    .iter()
+                    .filter_map(|g| match g {
+                        slime_syntax::ast::GenericParam::Type { name, .. } => {
+                            Some(name.name.as_str())
+                        }
+                        slime_syntax::ast::GenericParam::Const { .. } => None,
+                    })
+                    .collect();
                 for cap in &needs.capabilities {
                     let cap_name = cap
                         .segments
@@ -105,6 +115,9 @@ pub(crate) fn record_items_stats(pkg: &mut ResolvedPackage, items: &[Item]) {
                         .map(|s| s.ident.name.as_str())
                         .collect::<Vec<_>>()
                         .join(".");
+                    if cap.segments.len() == 1 && generic_names.contains(cap_name.as_str()) {
+                        continue;
+                    }
                     pkg.direct_capabilities.insert(cap_name);
                 }
             }
@@ -155,9 +168,16 @@ pub fn verify_package_permissions(graph: &PackageGraph, hir: Option<&HirModule>)
             if let HirItem::Fn(def_id) | HirItem::ExternFn(def_id) = item {
                 if let Some(f) = hir.fns.get(def_id) {
                     if let Some(owner) = owner_for_symbol(graph, &f.name) {
+                        let generic_names: BTreeSet<&str> = f
+                            .generics
+                            .iter()
+                            .map(|g| g.name.as_str())
+                            .collect();
                         let entry = pkg_direct_caps.entry(owner).or_default();
                         for cap in &f.needs {
-                            entry.insert(cap.clone());
+                            if !generic_names.contains(cap.as_str()) {
+                                entry.insert(cap.clone());
+                            }
                         }
                     }
                 }
