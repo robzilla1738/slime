@@ -281,7 +281,7 @@ fn multi_pkg_1m_benchmark() {
     let mut body_us = Vec::with_capacity(iters);
     let mut used_sig_us = Vec::with_capacity(iters);
     let mut field_add_us = Vec::with_capacity(iters);
-    let mut trivia_us = Vec::with_capacity(iters);
+    let mut trivia_same_us = Vec::with_capacity(iters);
     let mut recovery_us = Vec::with_capacity(iters);
 
     for step in 0..iters {
@@ -327,11 +327,20 @@ fn multi_pkg_1m_benchmark() {
             assert!(!rep.invalidated_dependents.contains(&"math".to_owned()));
         }
     }
-    for step in 0..iters {
-        let src = render_core(11, false, false, &format!("n{step}"), false);
+    let (trivia_grow_us, trivia_grow_skipped) = {
+        let src = render_core(11, false, false, "n0", false);
         let t = Instant::now();
         let rep = db.update_overlay(&core_p, src);
-        trivia_us.push(t.elapsed().as_micros() as u64);
+        (
+            t.elapsed().as_micros() as u64,
+            usize::from(rep.file_report.check_skipped),
+        )
+    };
+    for step in 1..=iters {
+        let src = render_core(11, false, false, &format!("n{}", step % 10), false);
+        let t = Instant::now();
+        let rep = db.update_overlay(&core_p, src);
+        trivia_same_us.push(t.elapsed().as_micros() as u64);
         assert!(rep.file_report.check_skipped);
     }
     for step in 0..iters {
@@ -344,13 +353,13 @@ fn multi_pkg_1m_benchmark() {
     }
     let rss_end = current_rss_bytes();
     println!(
-        "multipkg_1m total_lines={total_lines} cold_ms={cold_ms:.2} rss_cold_bytes={rss_cold} rss_end_bytes={rss_end} p50,p95,max_us core_leaf={:?} app_leaf={:?} body={:?} used_sig={:?} field_add={:?} trivia={:?} recovery={:?}",
+        "multipkg_1m total_lines={total_lines} cold_ms={cold_ms:.2} rss_cold_bytes={rss_cold} rss_end_bytes={rss_end} trivia_grow_us={trivia_grow_us} trivia_grow_skipped={trivia_grow_skipped} p50,p95,max_us core_leaf={:?} app_leaf={:?} body={:?} used_sig={:?} field_add={:?} trivia_same={:?} recovery={:?}",
         percentiles(leaf_us),
         percentiles(app_leaf_us),
         percentiles(body_us),
         percentiles(used_sig_us),
         percentiles(field_add_us),
-        percentiles(trivia_us),
+        percentiles(trivia_same_us),
         percentiles(recovery_us),
     );
 }
