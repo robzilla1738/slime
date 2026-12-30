@@ -603,6 +603,40 @@
     "runtime/slime-rt-store/slime_cap_db.c",
     "runtime/slime-rt-store/slime_store.c"
    ]
+  },
+  "T07": {
+   "agent": "t07-builder",
+   "branch": "v0.1.0/work/T07-debug-a-running-system-at-source-level",
+   "since": "2026-12-30T17:01:57Z",
+   "until": "2026-12-31T05:01:57Z",
+   "writes": [
+    "Cargo.lock",
+    "crates/slime-cli/src/commands/dap/mod.rs",
+    "crates/slime-cli/src/debugging.rs",
+    "crates/slime-cli/src/dev_host.rs",
+    "crates/slime-cli/src/live_debug.rs",
+    "crates/slime-cli/src/main.rs",
+    "crates/slime-cli/src/v05_cli.rs",
+    "crates/slime-cli/tests/golden/commands/dap/help.txt",
+    "crates/slime-cli/tests/golden/help.txt",
+    "crates/slime-cli/tests/t07_live_debugger.rs",
+    "crates/slime-debug/Cargo.toml",
+    "crates/slime-debug/src/dap.rs",
+    "crates/slime-debug/src/hot_swap.rs",
+    "crates/slime-debug/src/json.rs",
+    "crates/slime-debug/src/lib.rs",
+    "crates/slime-debug/src/live_dap.rs",
+    "crates/slime-debug/src/opt_visibility.rs",
+    "crates/slime-debug/src/values.rs",
+    "crates/slime-debug/tests/t07_debugger.rs",
+    "crates/slime-llvm/src/debug.rs",
+    "crates/slime-vm/src/debugger.rs",
+    "crates/slime-vm/src/gpu/debugger.rs",
+    "crates/slime-vm/src/gpu/exec.rs",
+    "crates/slime-vm/src/gpu/mod.rs",
+    "crates/slime-vm/src/lib.rs",
+    "docs/v0.1.0/evidence/orders/T07"
+   ]
   }
  },
  "held": {},
