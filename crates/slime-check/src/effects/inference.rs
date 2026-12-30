@@ -11,7 +11,7 @@ use slime_hir::{
 };
 
 /// Computes the transitive capability set inferred for every function in `hir`.
-pub(super) fn infer_private_uses(hir: &HirModule) -> HashMap<DefId, BTreeSet<String>> {
+pub(crate) fn infer_private_uses(hir: &HirModule) -> HashMap<DefId, BTreeSet<String>> {
     let mut caps = HashMap::new();
     let mut callers: HashMap<DefId, Vec<_>> = HashMap::new();
     let mut pending = Vec::new();
@@ -41,7 +41,7 @@ pub(super) fn infer_private_uses(hir: &HirModule) -> HashMap<DefId, BTreeSet<Str
     caps
 }
 
-impl super::CheckResult {
+impl crate::checker::CheckResult {
     /// Identify inferred contracts that changed before reusing caller type tables.
     /// Stable bindings without old or new effects need only inspect the edited bodies.
     pub fn changed_capability_contracts(
@@ -328,7 +328,7 @@ impl<'a> Scan<'a> {
 }
 
 /// Extracts `(cap_name, provider_expr)` from a contextual `with { Cap: expr }` / `Cap: dyn expr` entry.
-pub(super) fn parse_cap_binding(expr: &HirExpr) -> Option<(&str, &HirExpr)> {
+pub(crate) fn parse_cap_binding(expr: &HirExpr) -> Option<(&str, &HirExpr)> {
     if let HirExprKind::Call { callee, args, .. } = &expr.kind {
         if args.len() == 1 {
             if let Some(lbl) = args[0].label.as_deref() {
@@ -347,7 +347,7 @@ pub(super) fn parse_cap_binding(expr: &HirExpr) -> Option<(&str, &HirExpr)> {
 
 /// Explain one shortest path using the same calls and scoped providers as
 /// inference. Only diagnostics pay for the walk. Visit recursive helpers once.
-pub(super) fn requirement_path(hir: &HirModule, start: DefId, cap: &str) -> Option<String> {
+pub(crate) fn requirement_path(hir: &HirModule, start: DefId, cap: &str) -> Option<String> {
     use std::collections::VecDeque;
     let mut parents = HashMap::from([(start, None)]);
     let mut pending = VecDeque::from([start]);
@@ -375,7 +375,7 @@ pub(super) fn requirement_path(hir: &HirModule, start: DefId, cap: &str) -> Opti
 }
 
 /// Builds a machine-applicable `E0315` diagnostic suggesting inserting `uses { Cap }` on a `pub fn`.
-pub(super) fn missing_pub_cap_diagnostic(f: &HirFn, cap: &str, call_span: Span) -> Diagnostic {
+pub(crate) fn missing_pub_cap_diagnostic(f: &HirFn, cap: &str, call_span: Span) -> Diagnostic {
     let mut diag = Diagnostic::error(format!(
         "public function `{}` requires explicit `uses {{ {cap} }}` at package boundary",
         f.name
