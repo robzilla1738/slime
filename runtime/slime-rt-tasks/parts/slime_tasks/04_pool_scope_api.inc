@@ -63,6 +63,7 @@ slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, v
     atomic_init(&pool->shutdown_flag, 0);
     atomic_init(&pool->ready_gen_atomic, 0);
     atomic_init(&pool->earliest_timer_atomic, UINT64_MAX);
+    atomic_init(&pool->timer_scan_active, 0);
     atomic_init(&pool->waiting_workers_atomic, 0);
     atomic_init(&pool->ready_count, 0);
     atomic_init(&pool->running_count, 0);
@@ -279,7 +280,7 @@ size_t slime_task_pool_approx_bytes(slime_task_pool_t *pool) {
         for (st_task_entry_t *e = pool->slots[i]; e; e = e->slot_next) {
             bytes += sizeof(st_task_entry_t) + e->frame.byte_len;
             /* Running callbacks can grow their cleanup list without pool->mu. */
-            if (e->status != ST_RUNNING) {
+            if (atomic_load_explicit(&e->status, memory_order_acquire) != ST_RUNNING) {
                 bytes += (size_t)e->frame.on_cancel_cap * sizeof(slime_cancel_entry_t);
             }
         }
@@ -415,14 +416,16 @@ bool slime_task_scope_set_running_limit(slime_task_scope_t *scope, size_t limit)
 }
 
 bool slime_task_pool_set_stack_size(slime_task_pool_t *pool, size_t stack_bytes) {
-    if (!pool) return false;
+    if (!pool || stack_bytes == 0u) return false;
 #if ST_HAS_FIBERS
     size_t aligned;
 #if defined(_WIN32)
-    aligned = stack_bytes ? ((stack_bytes + 4095u) & ~(size_t)4095u) : (256u * 1024u);
+    if (stack_bytes > SIZE_MAX - 8191u) return false;
+    aligned = (stack_bytes + 4095u) & ~(size_t)4095u;
     if (aligned < 65536u) aligned = 65536u;
 #else
     aligned = st_align_stack_size(stack_bytes);
+    if (aligned == 0u) return false;
 #endif
     st_mutex_lock(&pool->mu);
     bool ok = (pool->slots_len == 0u);
@@ -510,7 +513,7 @@ static slime_task_id_t task_scope_spawn_internal(
     e->frame.call_site = call_site ? call_site : "";
     atomic_init(&e->frame.cancelled, 0);
     e->scope = scope;
-    e->status = ST_READY;
+    atomic_init(&e->status, ST_READY);
     e->wait_idx = UINT32_MAX;
     e->use_fiber = use_fiber;
     e->step = step;

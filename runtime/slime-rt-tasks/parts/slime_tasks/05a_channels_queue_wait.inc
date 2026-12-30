@@ -246,7 +246,7 @@ struct slime_chan_t {
 
 static void chan_set_earliest_locked(slime_chan_t *c, uint64_t dl) {
     c->earliest_deadline_ns = dl;
-    atomic_store_explicit(&c->earliest_deadline_atomic, dl, memory_order_release);
+    atomic_store_explicit(&c->earliest_deadline_atomic, dl, memory_order_seq_cst);
 }
 
 static void chan_notify_locked(slime_chan_t *c) {
@@ -289,15 +289,15 @@ static ST_NOINLINE void chan_note_deadline_locked(slime_chan_t *c, uint64_t dead
     if (!pool || pool->deterministic) {
         return;
     }
-    if (deadline_ns >= atomic_load_explicit(&pool->earliest_timer_atomic, memory_order_relaxed)) {
-        return;
-    }
+    size_t scan_active = atomic_load_explicit(&pool->timer_scan_active, memory_order_seq_cst);
+    uint64_t cur = atomic_load_explicit(&pool->earliest_timer_atomic, memory_order_seq_cst);
+    if (scan_active == 0u && deadline_ns >= cur) return;
     bool notify_io = false;
     st_mutex_lock(&pool->mu);
+    pool->timer_epoch++;
     if (deadline_ns < pool->earliest_timer_ns) {
         pool->earliest_timer_ns = deadline_ns;
         atomic_store_explicit(&pool->earliest_timer_atomic, deadline_ns, memory_order_release);
-        pool->timer_epoch++;
         pool_notify_locked(pool, 1);
         notify_io = true;
     }
@@ -413,6 +413,7 @@ void slime_task_pool_fire_expired_timers(slime_task_pool_t *pool, uint64_t now_n
     slime_chan_t *batch[64];
     uint64_t scan_min = UINT64_MAX;
     st_mutex_lock(&pool->mu);
+    atomic_fetch_add_explicit(&pool->timer_scan_active, 1, memory_order_seq_cst);
     uint64_t start_epoch = pool->timer_epoch;
     uint64_t last_id = pool->next_sync_id;
     slime_chan_t *cursor = pool->first_chan;
@@ -420,7 +421,7 @@ void slime_task_pool_fire_expired_timers(slime_task_pool_t *pool, uint64_t now_n
         size_t count = 0;
         while (cursor && cursor->id <= last_id && count < 64) {
             if (!cursor->destroying) {
-                uint64_t ch_dl = atomic_load_explicit(&cursor->earliest_deadline_atomic, memory_order_relaxed);
+                uint64_t ch_dl = atomic_load_explicit(&cursor->earliest_deadline_atomic, memory_order_seq_cst);
                 if (ch_dl > now_ns) {
                     if (ch_dl < scan_min) scan_min = ch_dl;
                     cursor = cursor->next_chan;
@@ -455,7 +456,8 @@ void slime_task_pool_fire_expired_timers(slime_task_pool_t *pool, uint64_t now_n
     } else if (scan_min < pool->earliest_timer_ns) {
         pool->earliest_timer_ns = scan_min;
     }
-    atomic_store_explicit(&pool->earliest_timer_atomic, pool->earliest_timer_ns, memory_order_release);
+    atomic_store_explicit(&pool->earliest_timer_atomic, pool->earliest_timer_ns, memory_order_seq_cst);
+    atomic_fetch_sub_explicit(&pool->timer_scan_active, 1, memory_order_seq_cst);
     st_mutex_unlock(&pool->mu);
 }
 

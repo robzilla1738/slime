@@ -197,7 +197,7 @@ typedef struct st_fiber_t st_fiber_t;
 typedef struct st_task_entry_t {
     slime_task_id_t id;
     slime_task_scope_t *scope;
-    st_task_status_t status;
+    _Atomic uint32_t status;
     uint8_t woken;
     uint8_t wg_color;
     bool use_fiber;
@@ -301,6 +301,7 @@ struct slime_task_pool_t {
     _Atomic uint8_t shutdown_flag;
     _Atomic uint64_t ready_gen_atomic;
     _Atomic uint64_t earliest_timer_atomic;
+    _Atomic size_t timer_scan_active;
     _Atomic size_t waiting_workers_atomic;
     _Atomic size_t ready_count;
     _Atomic size_t running_count;
@@ -868,10 +869,10 @@ static size_t st_fiber_resident_bytes(const st_fiber_t *f) {
 static size_t st_align_stack_size(size_t requested) {
     long ps = sysconf(_SC_PAGESIZE);
     size_t page = (ps > 0) ? (size_t)ps : 4096u;
+    if (requested == 0u || requested > SIZE_MAX - (2u * page - 1u)) return 0u;
     size_t min_sz = page * 4u;
     if (min_sz < 65536u) min_sz = 65536u;
-    size_t sz = requested ? requested : (256u * 1024u);
-    if (sz < min_sz) sz = min_sz;
+    size_t sz = requested < min_sz ? min_sz : requested;
     return (sz + page - 1u) & ~(page - 1u);
 }
 
@@ -1391,13 +1392,14 @@ typedef struct st_wakes_t {
     st_task_entry_t *last;
 } st_wakes_t;
 
-static void stage_wake_locked(st_wakes_t *wakes, slime_task_pool_t *pool, slime_task_id_t tid) {
+static ST_NOINLINE void stage_wake_locked(st_wakes_t *wakes, slime_task_pool_t *pool, slime_task_id_t tid) {
     st_task_entry_t *e = slot_get_locked(pool, tid);
     if (!e) return;
-    if (e->status == ST_RUNNING) {
+    uint32_t st = atomic_load_explicit(&e->status, memory_order_acquire);
+    if (st == ST_RUNNING) {
         e->woken = 1;
-    } else if (e->status == ST_PARKED) {
-        e->status = ST_READY;
+    } else if (st == ST_PARKED) {
+        atomic_store_explicit(&e->status, ST_READY, memory_order_release);
         e->woken = 0;
         pool->parked_count--;
         atomic_fetch_add_explicit(&pool->ready_count, 1, memory_order_relaxed);
@@ -1637,7 +1639,7 @@ static void cancel_scope_tasks(slime_task_pool_t *pool, slime_task_scope_t *scop
     st_cond_broadcast(&pool->join_cv);
     for (st_task_entry_t *e = scope->first_task; e; e = e->scope_next) {
         e->frame.cancelled = 1;
-        if (e->status == ST_PARKED) stage_wake_locked(&wakes, pool, e->id);
+        if (atomic_load_explicit(&e->status, memory_order_acquire) == ST_PARKED) stage_wake_locked(&wakes, pool, e->id);
     }
     publish_wakes_locked(&wakes, pool);
     st_mutex_unlock(&pool->mu);
@@ -1731,7 +1733,7 @@ static bool acquire_running_locked(st_task_entry_t *e) {
         scope->running++;
         return true;
     }
-    e->status = ST_WAIT_RUN;
+    atomic_store_explicit(&e->status, ST_WAIT_RUN, memory_order_release);
     atomic_fetch_sub_explicit(&scope->pool->ready_count, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&scope->pool->waiting_permit_count, 1, memory_order_relaxed);
     e->ready_next = NULL;
@@ -1751,7 +1753,7 @@ static void release_running_locked(slime_task_scope_t *scope) {
     scope->permit_head = next->ready_next;
     if (!scope->permit_head) scope->permit_tail = NULL;
     next->ready_next = NULL;
-    next->status = ST_READY;
+    atomic_store_explicit(&next->status, ST_READY, memory_order_release);
     next->permit_reserved = true;
     atomic_fetch_sub_explicit(&scope->pool->waiting_permit_count, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&scope->pool->ready_count, 1, memory_order_relaxed);
@@ -1768,7 +1770,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
 
     st_mutex_lock(&pool->mu);
     e = slot_get_locked(pool, tid);
-    if (!e || e->status != ST_READY) {
+    if (!e || atomic_load_explicit(&e->status, memory_order_acquire) != ST_READY) {
         st_mutex_unlock(&pool->mu);
         return false;
     }
@@ -1776,7 +1778,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         st_mutex_unlock(&pool->mu);
         return true;
     }
-    e->status = ST_RUNNING;
+    atomic_store_explicit(&e->status, ST_RUNNING, memory_order_release);
     e->woken = 0;
     e->last_worker = widx;
     atomic_fetch_sub_explicit(&pool->ready_count, 1, memory_order_relaxed);
@@ -1884,10 +1886,10 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         if (scope->max_running) {
             st_mutex_lock(&pool->mu);
             release_running_locked(scope);
-            e->status = ST_READY;
+            atomic_store_explicit(&e->status, ST_READY, memory_order_release);
             st_mutex_unlock(&pool->mu);
         } else {
-            e->status = ST_READY;
+            atomic_store_explicit(&e->status, ST_READY, memory_order_release);
         }
         queue_push(&pool->queues[widx], e);
         atomic_fetch_add_explicit(&pool->ready_gen_atomic, 1, memory_order_seq_cst);
@@ -1905,11 +1907,11 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
          * can still need to park until cancelled children finish unwinding. */
         if ((!cancelled && e->frame.cancelled) || e->woken) {
             e->woken = 0;
-            e->status = ST_READY;
+            atomic_store_explicit(&e->status, ST_READY, memory_order_release);
             atomic_fetch_add_explicit(&pool->ready_count, 1, memory_order_relaxed);
             requeue = true;
         } else {
-            e->status = ST_PARKED;
+            atomic_store_explicit(&e->status, ST_PARKED, memory_order_release);
             pool->parked_count++;
             if (scope->closed_world && pool->parked_count == pool->slots_len)
                 st_cond_broadcast(&pool->join_cv);
@@ -2143,6 +2145,7 @@ slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, v
     atomic_init(&pool->shutdown_flag, 0);
     atomic_init(&pool->ready_gen_atomic, 0);
     atomic_init(&pool->earliest_timer_atomic, UINT64_MAX);
+    atomic_init(&pool->timer_scan_active, 0);
     atomic_init(&pool->waiting_workers_atomic, 0);
     atomic_init(&pool->ready_count, 0);
     atomic_init(&pool->running_count, 0);
@@ -2359,7 +2362,7 @@ size_t slime_task_pool_approx_bytes(slime_task_pool_t *pool) {
         for (st_task_entry_t *e = pool->slots[i]; e; e = e->slot_next) {
             bytes += sizeof(st_task_entry_t) + e->frame.byte_len;
             /* Running callbacks can grow their cleanup list without pool->mu. */
-            if (e->status != ST_RUNNING) {
+            if (atomic_load_explicit(&e->status, memory_order_acquire) != ST_RUNNING) {
                 bytes += (size_t)e->frame.on_cancel_cap * sizeof(slime_cancel_entry_t);
             }
         }
@@ -2495,14 +2498,16 @@ bool slime_task_scope_set_running_limit(slime_task_scope_t *scope, size_t limit)
 }
 
 bool slime_task_pool_set_stack_size(slime_task_pool_t *pool, size_t stack_bytes) {
-    if (!pool) return false;
+    if (!pool || stack_bytes == 0u) return false;
 #if ST_HAS_FIBERS
     size_t aligned;
 #if defined(_WIN32)
-    aligned = stack_bytes ? ((stack_bytes + 4095u) & ~(size_t)4095u) : (256u * 1024u);
+    if (stack_bytes > SIZE_MAX - 8191u) return false;
+    aligned = (stack_bytes + 4095u) & ~(size_t)4095u;
     if (aligned < 65536u) aligned = 65536u;
 #else
     aligned = st_align_stack_size(stack_bytes);
+    if (aligned == 0u) return false;
 #endif
     st_mutex_lock(&pool->mu);
     bool ok = (pool->slots_len == 0u);
@@ -2590,7 +2595,7 @@ static slime_task_id_t task_scope_spawn_internal(
     e->frame.call_site = call_site ? call_site : "";
     atomic_init(&e->frame.cancelled, 0);
     e->scope = scope;
-    e->status = ST_READY;
+    atomic_init(&e->status, ST_READY);
     e->wait_idx = UINT32_MAX;
     e->use_fiber = use_fiber;
     e->step = step;
@@ -2993,7 +2998,7 @@ struct slime_chan_t {
 
 static void chan_set_earliest_locked(slime_chan_t *c, uint64_t dl) {
     c->earliest_deadline_ns = dl;
-    atomic_store_explicit(&c->earliest_deadline_atomic, dl, memory_order_release);
+    atomic_store_explicit(&c->earliest_deadline_atomic, dl, memory_order_seq_cst);
 }
 
 static void chan_notify_locked(slime_chan_t *c) {
@@ -3036,15 +3041,15 @@ static ST_NOINLINE void chan_note_deadline_locked(slime_chan_t *c, uint64_t dead
     if (!pool || pool->deterministic) {
         return;
     }
-    if (deadline_ns >= atomic_load_explicit(&pool->earliest_timer_atomic, memory_order_relaxed)) {
-        return;
-    }
+    size_t scan_active = atomic_load_explicit(&pool->timer_scan_active, memory_order_seq_cst);
+    uint64_t cur = atomic_load_explicit(&pool->earliest_timer_atomic, memory_order_seq_cst);
+    if (scan_active == 0u && deadline_ns >= cur) return;
     bool notify_io = false;
     st_mutex_lock(&pool->mu);
+    pool->timer_epoch++;
     if (deadline_ns < pool->earliest_timer_ns) {
         pool->earliest_timer_ns = deadline_ns;
         atomic_store_explicit(&pool->earliest_timer_atomic, deadline_ns, memory_order_release);
-        pool->timer_epoch++;
         pool_notify_locked(pool, 1);
         notify_io = true;
     }
@@ -3160,6 +3165,7 @@ void slime_task_pool_fire_expired_timers(slime_task_pool_t *pool, uint64_t now_n
     slime_chan_t *batch[64];
     uint64_t scan_min = UINT64_MAX;
     st_mutex_lock(&pool->mu);
+    atomic_fetch_add_explicit(&pool->timer_scan_active, 1, memory_order_seq_cst);
     uint64_t start_epoch = pool->timer_epoch;
     uint64_t last_id = pool->next_sync_id;
     slime_chan_t *cursor = pool->first_chan;
@@ -3167,7 +3173,7 @@ void slime_task_pool_fire_expired_timers(slime_task_pool_t *pool, uint64_t now_n
         size_t count = 0;
         while (cursor && cursor->id <= last_id && count < 64) {
             if (!cursor->destroying) {
-                uint64_t ch_dl = atomic_load_explicit(&cursor->earliest_deadline_atomic, memory_order_relaxed);
+                uint64_t ch_dl = atomic_load_explicit(&cursor->earliest_deadline_atomic, memory_order_seq_cst);
                 if (ch_dl > now_ns) {
                     if (ch_dl < scan_min) scan_min = ch_dl;
                     cursor = cursor->next_chan;
@@ -3202,7 +3208,8 @@ void slime_task_pool_fire_expired_timers(slime_task_pool_t *pool, uint64_t now_n
     } else if (scan_min < pool->earliest_timer_ns) {
         pool->earliest_timer_ns = scan_min;
     }
-    atomic_store_explicit(&pool->earliest_timer_atomic, pool->earliest_timer_ns, memory_order_release);
+    atomic_store_explicit(&pool->earliest_timer_atomic, pool->earliest_timer_ns, memory_order_seq_cst);
+    atomic_fetch_sub_explicit(&pool->timer_scan_active, 1, memory_order_seq_cst);
     st_mutex_unlock(&pool->mu);
 }
 
@@ -8635,7 +8642,7 @@ void slime_task_pool_get_stats(slime_task_pool_t *pool, slime_task_pool_stats_t 
     st_mutex_lock(&pool->mu);
     for (size_t i = 0; i < pool->slots_cap; i++) {
         for (st_task_entry_t *e = pool->slots[i]; e; e = e->slot_next) {
-            if (e->fiber && e->status != ST_RUNNING) {
+            if (e->fiber && atomic_load_explicit(&e->status, memory_order_acquire) != ST_RUNNING) {
                 stack_committed += st_fiber_resident_bytes(e->fiber);
             }
         }

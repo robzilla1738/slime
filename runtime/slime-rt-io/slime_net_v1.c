@@ -2129,9 +2129,42 @@ slime_io_err_t slime_net_v1_wait(
      * waiters fall through to the stateless poll(2) path below without touching
      * shared reactor_*, slot_*, cur_*, wait_prio, or s/l->watched_* fields. */
     if (atomic_exchange_explicit(&net->reactor_busy, 1u, memory_order_acq_rel) == 0u) {
+    slime_io_err_t reactor_err = SLIME_IO_OK;
+    int rfd = -1;
     pthread_mutex_lock(&net->mu);
     pthread_mutex_lock(&net->reactor_mu);
     if (ensure_reactor_locked(net) != 0) {
+        reactor_err = SLIME_IO_ERR_IO;
+    } else if (lslot && (!lslot->used || lslot->exhausted || lslot->gen != slime_handle_gen(listener))) {
+        reactor_err = SLIME_IO_ERR_STALE_HANDLE;
+    } else {
+        rfd = net->reactor_fd;
+        int want_chan_fd = chan_active ? chan_wfd : -1;
+        const void *want_chan_ptr = chan_active ? chan->chan : NULL;
+        if (net->reactor_chan_fd != want_chan_fd || net->reactor_chan_ptr != want_chan_ptr) {
+            if (net->reactor_chan_fd >= 0 && net->reactor_chan_fd != want_chan_fd) {
+                reactor_detach_fd_locked(net, net->reactor_chan_fd, SLIME_EV_READ);
+            }
+            if (want_chan_fd >= 0) {
+                reactor_watch_fd_locked(net, want_chan_fd, 0, SLIME_EV_READ, SLIME_NET_TAG_CHAN);
+            }
+            net->reactor_chan_fd = want_chan_fd;
+            net->reactor_chan_ptr = want_chan_ptr;
+        }
+        uint64_t want_listener = lslot ? listener : 0;
+        if (net->reactor_listener_handle != want_listener) {
+            reactor_detach_fd_locked(net, net->reactor_listener_fd, SLIME_EV_READ);
+            if (lslot) reactor_watch_fd_locked(net, lfd, 0, SLIME_EV_READ, SLIME_NET_TAG_LISTENER);
+            net->reactor_listener_handle = want_listener;
+            net->reactor_listener_fd = lfd;
+        }
+        size_t cur_stream_cap = atomic_load_explicit(&net->streams.cap, memory_order_acquire);
+        if (cur_stream_cap > net->reactor_slot_cap
+            && ensure_reactor_slot_arrays_locked(net, cur_stream_cap) != 0) {
+            reactor_err = SLIME_IO_ERR_IO;
+        }
+    }
+    if (reactor_err != SLIME_IO_OK) {
         pthread_mutex_unlock(&net->reactor_mu);
         pthread_mutex_unlock(&net->mu);
         if (chan_active) chan->wake_disarm(chan->chan);
@@ -2139,44 +2172,7 @@ slime_io_err_t slime_net_v1_wait(
         if (held != stack_held) free(held);
         slot_release(net, lslot, 1);
         atomic_store_explicit(&net->reactor_busy, 0u, memory_order_release);
-        return SLIME_IO_ERR_IO;
-    }
-    int rfd = net->reactor_fd;
-
-    int want_chan_fd = chan_active ? chan_wfd : -1;
-    const void *want_chan_ptr = chan_active ? chan->chan : NULL;
-    if (net->reactor_chan_fd != want_chan_fd || net->reactor_chan_ptr != want_chan_ptr) {
-        if (net->reactor_chan_fd >= 0 && net->reactor_chan_fd != want_chan_fd) {
-            reactor_detach_fd_locked(net, net->reactor_chan_fd, SLIME_EV_READ);
-        }
-        if (want_chan_fd >= 0) {
-            reactor_watch_fd_locked(net, want_chan_fd, 0, SLIME_EV_READ, SLIME_NET_TAG_CHAN);
-        }
-        net->reactor_chan_fd = want_chan_fd;
-        net->reactor_chan_ptr = want_chan_ptr;
-    }
-
-    if (lslot && (!lslot->used || lslot->exhausted || lslot->gen != slime_handle_gen(listener))) {
-        pthread_mutex_unlock(&net->reactor_mu);
-        pthread_mutex_unlock(&net->mu);
-        if (chan_active) chan->wake_disarm(chan->chan);
-        for (size_t i = 0; i < held_n; i++) slot_release(net, held[i], 0);
-        if (held != stack_held) free(held);
-        slot_release(net, lslot, 1);
-        atomic_store_explicit(&net->reactor_busy, 0u, memory_order_release);
-        return SLIME_IO_ERR_STALE_HANDLE;
-    }
-    uint64_t want_listener = lslot ? listener : 0;
-    if (net->reactor_listener_handle != want_listener) {
-        reactor_detach_fd_locked(net, net->reactor_listener_fd, SLIME_EV_READ);
-        if (lslot) reactor_watch_fd_locked(net, lfd, 0, SLIME_EV_READ, SLIME_NET_TAG_LISTENER);
-        net->reactor_listener_handle = want_listener;
-        net->reactor_listener_fd = lfd;
-    }
-
-    size_t cur_stream_cap = atomic_load_explicit(&net->streams.cap, memory_order_acquire);
-    if (cur_stream_cap > net->reactor_slot_cap) {
-        (void)ensure_reactor_slot_arrays_locked(net, cur_stream_cap);
+        return reactor_err;
     }
     uint64_t wait_gen = ++net->cur_wait_gen;
     if (wait_gen == 0) {

@@ -143,3 +143,46 @@ git diff --check
   - Pre-existing Linux `runtime/slime-rt-io/test_slime_io.c:184` timer assertion reproduced identically on untouched `f2bd76e6` baseline.
   - Windows MSVC build/test execution was not run in this session (Windows `st_fiber_t::stack_bytes` resize accounting fix is in source).
   - Rows `A01, A02, A03, A05, A07, A08, A09, A19, A22` are cross-order / downstream endurance campaigns (full W5, 7,200 s soak, ownership/conformance corpora, Blood peer comparisons) owned by their respective work orders.
+
+## Round 2 Fixes (Addressing All 6 Returned Defects + Advisory)
+
+1. **Lost timer wakeup in C runtime (`01_platform_threads_types.inc`, `04_pool_scope_api.inc`, `05a_channels_queue_wait.inc`):**
+   - Added `_Atomic size_t timer_scan_active` to `slime_task_pool_t`, updated `chan_set_earliest_locked` and `fire_expired_timers` to use `memory_order_seq_cst`, incremented `timer_scan_active` across the scan (decremented only after storing `earliest_timer_atomic`), and changed `chan_note_deadline_locked` to read `timer_scan_active` strictly **before** `earliest_timer_atomic` (eliminating a torn pre-scan/post-scan pair caught by a 25,000-iteration white-box stress test) and bump `pool->timer_epoch` under `pool->mu` whenever a scan is active or the deadline is earlier.
+2. **TSan data races on `e->status` (`01_platform_threads_types.inc`, `03_scheduler_workgroups.inc`, `04_pool_scope_api.inc`, `07_timers_io_poll.inc`):**
+   - Changed `st_task_entry_t::status` to `_Atomic uint32_t` with `memory_order_acquire`/`memory_order_release` across all reads/writes (preserving the lock-free `SLIME_POLL_YIELDED` fast path when `!scope->max_running`).
+   - Marked `stage_wake_locked` `ST_NOINLINE`, shrinking `slime_tasks.o` by `1,800 B` vs Round 1.
+3. **`slime_task_pool_set_stack_size` zero/overflow (`02_fibers.inc`, `04_pool_scope_api.inc`):**
+   - Rejects `stack_bytes == 0` and sizes exceeding `SIZE_MAX - (2*page - 1)` (POSIX) / `SIZE_MAX - 8191` (Windows), returning `false` without altering `fiber_stack_bytes`.
+4. **Rust `PoolStats::ready` / `runnable` underflow (`crates/slime-tasks/src/scheduler.rs`):**
+   - Moved `ready_count.fetch_add(1, Ordering::Relaxed)` inside the queue mutex in both `push_ready` and `push_yielded` so a thief can never decrement before increment.
+5. **Rust priority starvation (`crates/slime-tasks/src/scheduler.rs`):**
+   - Extracted shared `WorkerQueues::lane_order` and `note_pop` used by both `pop_fair` and `pop_seeded`, advancing `fair_burst` on both `High` and `Normal` so neither `Normal` nor `Seeded` mode starves `Low`.
+6. **Rust `rng_state` contention (`crates/slime-tasks/src/scheduler.rs`):**
+   - Added immutable `seeded: bool` on `PoolShared` so `WorkStealing` and `Deterministic` never lock `rng_state`.
+7. **Advisory (`06_wait_reactor.inc`):**
+   - Checked the return value of `ensure_reactor_slot_arrays_locked` and consolidated reactor error cleanup (`SLIME_IO_ERR_IO` / `SLIME_IO_ERR_STALE_HANDLE`).
+8. **Ratchet & regressions:**
+   - Updated full-runtime C ratchet in `runtime/contracts/check_contracts.py` and `crates/slime-mir/src/trusted/mod.rs` to exact `45,081` lines (`slime-rt-c` untouched at `4,126 / 8,000`).
+   - Added regressions in `runtime/slime-rt-tasks/tests/s04_scale_suite.c` (`test_set_stack_size_rejects_zero_and_overflow`, `test_concurrent_yield_status_and_stats`, `test_concurrent_timer_registration_no_lost_wakeup`) and `crates/slime-tasks/tests/s04_scale_and_fairness.rs` (`normal_priority_does_not_starve_low`, `seeded_mode_high_priority_does_not_starve_low`, `concurrent_ready_count_never_underflows`).
+
+### Round 2 Verification Commands & Results
+
+```bash
+python3 runtime/tools/amalgamate.py --write
+python3 runtime/tools/amalgamate.py --check
+python3 runtime/contracts/check_contracts.py --trusted-only
+cargo test --locked -p slime-tasks --release
+cargo test --locked -p slime-mir --test c01_trusted_inventory
+cargo clippy --locked --workspace --all-targets -- -D warnings
+bash tools/check_docs_codeblocks.sh
+python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+git diff --check
+```
+
+- **macOS ARM64 (`clang -std=c11 -Wall -Wextra -Werror`):** `s04_proof_first`, `s04_scale_suite` (7/7), `s04_stream_scaling` (`opened=4400 capacity=8192`, `ret0_ms=82 ret1_ms=27..29`), `s03_cancel_blk_waiters`, `test_slime_tasks_{queue,fiber_cache,lifetime}`, `s04_concurrency_scorecard --max-tasks 100000 --fibers 256` (`5.95 ns` raw switch, `226.5 B/task`, `256 B` plateau), white-box timer-race stress (`25,000` iterations, Cases A+B), TSan (zero warnings), ASan+UBSan (zero warnings), `slime-tasks --release` (all suites incl. `s04_scale_and_fairness` 7/7, `500k` parked, `t12_tcp_echo_bench`), `c01_trusted_inventory` (5/5): **ALL PASS**.
+- **Linux x86-64 (`boat.dev --from slime-v010-base`, `clang 23.1.8`, sandbox deleted):** `s04_proof_first`, `s04_scale_suite` (7/7), `s04_stream_scaling` (`opened=4400 capacity=8192`, `ret0_ms=80 ret1_ms=20`), `s03_cancel_blk_waiters`, `test_slime_tasks_{queue,fiber_cache,lifetime}`, `s04_concurrency_scorecard --max-tasks 100000 --fibers 256` (`2.54 ns` raw switch, `226.5 B/task`, `256 B` plateau), white-box timer-race stress (`10,000` iterations, Cases A+B), ASan+LSan+UBSan (`detect_leaks=1`, zero leaks/UB/ASan errors), TSan (zero races): **ALL PASS**.
+- **Linux x86-64 `.o` text size (`clang -std=c11 -O2 -c`):**
+  - `slime_tasks.o`: `71,964 B` (base `f2bd76e6`) -> `77,660 B` (Round 1) -> `75,860 B` (Round 2, `-1,800 B` vs Round 1).
+  - `slime_net_v1.o`: `32,718 B` (base `f2bd76e6`) -> `34,406 B` (Round 1) -> `34,686 B` (Round 2, `+280 B` vs Round 1).
+  - Combined `tasks + net`: `112,066 B` (Round 1) -> `110,546 B` (Round 2, **`-1,520 B` smaller than Round 1**).
+- Note: `05a_channels_queue_wait.inc` ordering fix (`scan_active` read strictly before `earliest_timer_atomic`) was verified via 25,000 macOS + 10,000 Linux white-box iterations; `ci_perf_guard.py` was not re-run in Round 2 because combined `slime_tasks.o + slime_net_v1.o` text shrank by `1,520 B` relative to Round 1 (`order_service` was `+1.925%` in Round 1).

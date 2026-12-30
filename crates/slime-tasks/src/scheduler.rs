@@ -98,20 +98,27 @@ impl WorkerQueues {
         self.lanes[task.priority.index()].push_back(task);
     }
 
-    fn pop_fair(&mut self) -> Option<ReadyTask> {
+    fn lane_order(&self) -> [TaskPriority; TaskPriority::COUNT] {
         // Every FAIR_PRIORITY_BURST higher-priority steps, check lower lanes first so Low never starves.
-        let order = if self.fair_burst >= FAIR_PRIORITY_BURST {
+        if self.fair_burst >= FAIR_PRIORITY_BURST {
             [TaskPriority::Low, TaskPriority::Normal, TaskPriority::High]
         } else {
             [TaskPriority::High, TaskPriority::Normal, TaskPriority::Low]
-        };
-        for prio in order {
+        }
+    }
+
+    fn note_pop(&mut self, prio: TaskPriority) {
+        if prio == TaskPriority::Low || self.fair_burst >= FAIR_PRIORITY_BURST {
+            self.fair_burst = 0;
+        } else {
+            self.fair_burst = self.fair_burst.saturating_add(1);
+        }
+    }
+
+    fn pop_fair(&mut self) -> Option<ReadyTask> {
+        for prio in self.lane_order() {
             if let Some(t) = self.lanes[prio.index()].pop_front() {
-                if prio == TaskPriority::High {
-                    self.fair_burst = self.fair_burst.saturating_add(1);
-                } else {
-                    self.fair_burst = 0;
-                }
+                self.note_pop(prio);
                 return Some(t);
             }
         }
@@ -129,8 +136,13 @@ impl WorkerQueues {
     }
 
     fn pop_seeded(&mut self, rng: &mut u64) -> Option<ReadyTask> {
-        // Pick reproducibly among ready tasks in the highest non-empty lane (with fairness burst).
-        let lane = self.lanes.iter_mut().find(|l| !l.is_empty())?;
+        // Pick reproducibly among ready tasks in the chosen lane while enforcing fairness burst.
+        let prio = self
+            .lane_order()
+            .into_iter()
+            .find(|&p| !self.lanes[p.index()].is_empty())?;
+        self.note_pop(prio);
+        let lane = &mut self.lanes[prio.index()];
         let n = lane.len();
         if n == 1 {
             return lane.pop_front();
@@ -200,6 +212,7 @@ struct PoolShared {
     live_count: AtomicUsize,
     frame_bytes_live: AtomicUsize,
     total_switches: AtomicU64,
+    seeded: bool,
     rng_state: Mutex<Option<u64>>,
     notify_gen: AtomicU64,
     waiters: AtomicUsize,
@@ -221,9 +234,9 @@ impl PoolShared {
         {
             let mut q = self.queues[idx].lock().unwrap_or_else(|e| e.into_inner());
             q.push_back(task);
+            self.ready_count.fetch_add(1, Ordering::Relaxed);
             self.queue_lens[idx].store(q.total_len(), Ordering::Release);
         }
-        self.ready_count.fetch_add(1, Ordering::Relaxed);
         self.wake_all();
     }
 
@@ -233,11 +246,11 @@ impl PoolShared {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             q.push_back(task);
+            self.ready_count.fetch_add(1, Ordering::Relaxed);
             let len = q.total_len();
             self.queue_lens[worker_idx].store(len, Ordering::Release);
             len
         };
-        self.ready_count.fetch_add(1, Ordering::Relaxed);
         // Current worker loops right back to pop locally; only bounce notify_gen
         // when extra work is stealable and another worker is parked.
         if qlen > 1 && self.idle_workers.load(Ordering::SeqCst) > 0 {
@@ -361,9 +374,13 @@ impl PoolShared {
         let mut local = self.queues[worker_idx]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let task = if let Ok(mut rng) = self.rng_state.lock() {
-            if let Some(ref mut state) = *rng {
-                local.pop_seeded(state)
+        let task = if self.seeded {
+            if let Ok(mut rng) = self.rng_state.lock() {
+                if let Some(ref mut state) = *rng {
+                    local.pop_seeded(state)
+                } else {
+                    local.pop_fair()
+                }
             } else {
                 local.pop_fair()
             }
@@ -683,6 +700,7 @@ impl TaskPool {
             live_count: AtomicUsize::new(0),
             frame_bytes_live: AtomicUsize::new(0),
             total_switches: AtomicU64::new(0),
+            seeded: rng_seed.is_some(),
             rng_state: Mutex::new(rng_seed),
             notify_gen: AtomicU64::new(0),
             waiters: AtomicUsize::new(0),

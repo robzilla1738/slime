@@ -542,10 +542,10 @@ static size_t st_fiber_resident_bytes(const st_fiber_t *f) {
 static size_t st_align_stack_size(size_t requested) {
     long ps = sysconf(_SC_PAGESIZE);
     size_t page = (ps > 0) ? (size_t)ps : 4096u;
+    if (requested == 0u || requested > SIZE_MAX - (2u * page - 1u)) return 0u;
     size_t min_sz = page * 4u;
     if (min_sz < 65536u) min_sz = 65536u;
-    size_t sz = requested ? requested : (256u * 1024u);
-    if (sz < min_sz) sz = min_sz;
+    size_t sz = requested < min_sz ? min_sz : requested;
     return (sz + page - 1u) & ~(page - 1u);
 }
 

@@ -2952,7 +2952,7 @@ void slime_task_pool_get_stats(slime_task_pool_t *pool, slime_task_pool_stats_t 
     st_mutex_lock(&pool->mu);
     for (size_t i = 0; i < pool->slots_cap; i++) {
         for (st_task_entry_t *e = pool->slots[i]; e; e = e->slot_next) {
-            if (e->fiber && e->status != ST_RUNNING) {
+            if (e->fiber && atomic_load_explicit(&e->status, memory_order_acquire) != ST_RUNNING) {
                 stack_committed += st_fiber_resident_bytes(e->fiber);
             }
         }

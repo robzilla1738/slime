@@ -150,3 +150,104 @@ fn five_hundred_thousand_parked_tasks_under_1gb() {
     scope.join_all().expect("join");
     assert_eq!(pool.stats().live, 0);
 }
+
+#[test]
+fn normal_priority_does_not_starve_low() {
+    let pool = TaskPool::new(ScheduleMode::Deterministic, None);
+    let mut scope = pool.scope();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let low_log = Arc::clone(&log);
+    scope.spawn_with_priority(
+        0,
+        TaskPriority::Low,
+        |_| {},
+        Box::new(move |_| {
+            low_log.lock().expect("log").push("low");
+            TaskPoll::Completed
+        }),
+    );
+    for _ in 0..40 {
+        let n_log = Arc::clone(&log);
+        scope.spawn_with_priority(
+            0,
+            TaskPriority::Normal,
+            |_| {},
+            Box::new(move |_| {
+                n_log.lock().expect("log").push("normal");
+                TaskPoll::Completed
+            }),
+        );
+    }
+    scope.join_all().expect("join");
+    let order = log.lock().expect("log").clone();
+    let low_pos = order.iter().position(|&k| k == "low").expect("low ran");
+    assert!(low_pos > 0 && low_pos <= 16, "low starved by normal at pos {low_pos}");
+}
+
+#[test]
+fn seeded_mode_high_priority_does_not_starve_low() {
+    let pool = TaskPool::new(ScheduleMode::Seeded { seed: 42 }, None);
+    let mut scope = pool.scope();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let low_log = Arc::clone(&log);
+    scope.spawn_with_priority(
+        0,
+        TaskPriority::Low,
+        |_| {},
+        Box::new(move |_| {
+            low_log.lock().expect("log").push("low");
+            TaskPoll::Completed
+        }),
+    );
+    for _ in 0..40 {
+        let hi_log = Arc::clone(&log);
+        scope.spawn_with_priority(
+            0,
+            TaskPriority::High,
+            |_| {},
+            Box::new(move |_| {
+                hi_log.lock().expect("log").push("high");
+                TaskPoll::Completed
+            }),
+        );
+    }
+    scope.join_all().expect("join");
+    let order = log.lock().expect("log").clone();
+    let low_pos = order.iter().position(|&k| k == "low").expect("low ran");
+    assert!(low_pos > 0 && low_pos <= 16, "low starved in seeded mode at pos {low_pos}");
+}
+
+#[test]
+fn concurrent_ready_count_never_underflows() {
+    let pool = TaskPool::new(ScheduleMode::WorkStealing { threads: 4 }, None);
+    let mut scope = pool.scope();
+    for _ in 0..200 {
+        scope.spawn(
+            0,
+            |_| {},
+            Box::new(|f| {
+                if f.state_tag < 64 {
+                    f.state_tag += 1;
+                    TaskPoll::Yielded
+                } else {
+                    TaskPoll::Completed
+                }
+            }),
+        );
+        let st = pool.stats();
+        assert!(st.ready <= 1024, "ready underflowed/corrupted: {st:?}");
+        assert!(st.runnable <= 1024, "runnable underflowed/corrupted: {st:?}");
+    }
+    for _ in 0..500 {
+        let st = pool.stats();
+        assert!(st.ready <= 1024, "ready underflowed/corrupted: {st:?}");
+        assert!(st.runnable <= 1024, "runnable underflowed/corrupted: {st:?}");
+        if st.live == 0 {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    scope.join_all().expect("join");
+    let done = pool.stats();
+    assert_eq!((done.ready, done.running, done.parked, done.live), (0, 0, 0, 0));
+}

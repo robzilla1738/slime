@@ -350,13 +350,14 @@ typedef struct st_wakes_t {
     st_task_entry_t *last;
 } st_wakes_t;
 
-static void stage_wake_locked(st_wakes_t *wakes, slime_task_pool_t *pool, slime_task_id_t tid) {
+static ST_NOINLINE void stage_wake_locked(st_wakes_t *wakes, slime_task_pool_t *pool, slime_task_id_t tid) {
     st_task_entry_t *e = slot_get_locked(pool, tid);
     if (!e) return;
-    if (e->status == ST_RUNNING) {
+    uint32_t st = atomic_load_explicit(&e->status, memory_order_acquire);
+    if (st == ST_RUNNING) {
         e->woken = 1;
-    } else if (e->status == ST_PARKED) {
-        e->status = ST_READY;
+    } else if (st == ST_PARKED) {
+        atomic_store_explicit(&e->status, ST_READY, memory_order_release);
         e->woken = 0;
         pool->parked_count--;
         atomic_fetch_add_explicit(&pool->ready_count, 1, memory_order_relaxed);
@@ -596,7 +597,7 @@ static void cancel_scope_tasks(slime_task_pool_t *pool, slime_task_scope_t *scop
     st_cond_broadcast(&pool->join_cv);
     for (st_task_entry_t *e = scope->first_task; e; e = e->scope_next) {
         e->frame.cancelled = 1;
-        if (e->status == ST_PARKED) stage_wake_locked(&wakes, pool, e->id);
+        if (atomic_load_explicit(&e->status, memory_order_acquire) == ST_PARKED) stage_wake_locked(&wakes, pool, e->id);
     }
     publish_wakes_locked(&wakes, pool);
     st_mutex_unlock(&pool->mu);
@@ -690,7 +691,7 @@ static bool acquire_running_locked(st_task_entry_t *e) {
         scope->running++;
         return true;
     }
-    e->status = ST_WAIT_RUN;
+    atomic_store_explicit(&e->status, ST_WAIT_RUN, memory_order_release);
     atomic_fetch_sub_explicit(&scope->pool->ready_count, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&scope->pool->waiting_permit_count, 1, memory_order_relaxed);
     e->ready_next = NULL;
@@ -710,7 +711,7 @@ static void release_running_locked(slime_task_scope_t *scope) {
     scope->permit_head = next->ready_next;
     if (!scope->permit_head) scope->permit_tail = NULL;
     next->ready_next = NULL;
-    next->status = ST_READY;
+    atomic_store_explicit(&next->status, ST_READY, memory_order_release);
     next->permit_reserved = true;
     atomic_fetch_sub_explicit(&scope->pool->waiting_permit_count, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&scope->pool->ready_count, 1, memory_order_relaxed);
@@ -727,7 +728,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
 
     st_mutex_lock(&pool->mu);
     e = slot_get_locked(pool, tid);
-    if (!e || e->status != ST_READY) {
+    if (!e || atomic_load_explicit(&e->status, memory_order_acquire) != ST_READY) {
         st_mutex_unlock(&pool->mu);
         return false;
     }
@@ -735,7 +736,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         st_mutex_unlock(&pool->mu);
         return true;
     }
-    e->status = ST_RUNNING;
+    atomic_store_explicit(&e->status, ST_RUNNING, memory_order_release);
     e->woken = 0;
     e->last_worker = widx;
     atomic_fetch_sub_explicit(&pool->ready_count, 1, memory_order_relaxed);
@@ -843,10 +844,10 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         if (scope->max_running) {
             st_mutex_lock(&pool->mu);
             release_running_locked(scope);
-            e->status = ST_READY;
+            atomic_store_explicit(&e->status, ST_READY, memory_order_release);
             st_mutex_unlock(&pool->mu);
         } else {
-            e->status = ST_READY;
+            atomic_store_explicit(&e->status, ST_READY, memory_order_release);
         }
         queue_push(&pool->queues[widx], e);
         atomic_fetch_add_explicit(&pool->ready_gen_atomic, 1, memory_order_seq_cst);
@@ -864,11 +865,11 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
          * can still need to park until cancelled children finish unwinding. */
         if ((!cancelled && e->frame.cancelled) || e->woken) {
             e->woken = 0;
-            e->status = ST_READY;
+            atomic_store_explicit(&e->status, ST_READY, memory_order_release);
             atomic_fetch_add_explicit(&pool->ready_count, 1, memory_order_relaxed);
             requeue = true;
         } else {
-            e->status = ST_PARKED;
+            atomic_store_explicit(&e->status, ST_PARKED, memory_order_release);
             pool->parked_count++;
             if (scope->closed_world && pool->parked_count == pool->slots_len)
                 st_cond_broadcast(&pool->join_cv);

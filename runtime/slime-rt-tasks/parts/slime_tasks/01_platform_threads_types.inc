@@ -193,7 +193,7 @@ typedef struct st_fiber_t st_fiber_t;
 typedef struct st_task_entry_t {
     slime_task_id_t id;
     slime_task_scope_t *scope;
-    st_task_status_t status;
+    _Atomic uint32_t status;
     uint8_t woken;
     uint8_t wg_color;
     bool use_fiber;
@@ -297,6 +297,7 @@ struct slime_task_pool_t {
     _Atomic uint8_t shutdown_flag;
     _Atomic uint64_t ready_gen_atomic;
     _Atomic uint64_t earliest_timer_atomic;
+    _Atomic size_t timer_scan_active;
     _Atomic size_t waiting_workers_atomic;
     _Atomic size_t ready_count;
     _Atomic size_t running_count;
