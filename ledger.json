@@ -250,9 +250,10 @@
    "agent": "larch",
    "branch": "v0.1.0/work/H14-split-the-c-runtimes-and-set-their-edge",
    "since": "2026-12-30T02:09:53Z",
-   "until": "2026-12-30T14:09:53Z",
+   "until": "2026-12-30T15:03:44Z",
    "writes": [
     ".github/workflows/ci.yml",
+    "crates/slime-db/src/db.rs",
     "tools/ci.sh"
    ]
   },
