@@ -286,16 +286,22 @@ pub(crate) enum JsonValue {
     Null,
 }
 
+/// Maximum allowed nesting depth for JSON arrays and objects in package/registry metadata.
+pub(crate) const MAX_JSON_DEPTH: usize = 64;
+
 pub(crate) fn parse_json_value(input: &str) -> Result<JsonValue, String> {
     let mut cur = input.trim();
-    let value = parse_json_inner(&mut cur)?;
+    let value = parse_json_inner(&mut cur, 0)?;
     if !cur.trim().is_empty() {
         return Err("trailing characters in JSON".to_owned());
     }
     Ok(value)
 }
 
-fn parse_json_inner(s: &mut &str) -> Result<JsonValue, String> {
+fn parse_json_inner(s: &mut &str, depth: usize) -> Result<JsonValue, String> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(format!("JSON nesting depth exceeds limit ({MAX_JSON_DEPTH})"));
+    }
     *s = s.trim_start();
     let first = s
         .as_bytes()
@@ -313,7 +319,7 @@ fn parse_json_inner(s: &mut &str) -> Result<JsonValue, String> {
                     *s = rest;
                     return Ok(JsonValue::Array(items));
                 }
-                items.push(parse_json_inner(s)?);
+                items.push(parse_json_inner(s, depth + 1)?);
                 *s = s.trim_start();
                 if let Some(rest) = s.strip_prefix(',') {
                     *s = rest;
@@ -343,7 +349,7 @@ fn parse_json_inner(s: &mut &str) -> Result<JsonValue, String> {
                     return Err("expected `:` in JSON object".to_owned());
                 };
                 *s = after_colon;
-                let val = parse_json_inner(s)?;
+                let val = parse_json_inner(s, depth + 1)?;
                 map.insert(key, val);
                 *s = s.trim_start();
                 if let Some(rest) = s.strip_prefix(',') {

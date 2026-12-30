@@ -235,7 +235,8 @@ fn load_trusted_inventory() -> Result<Vec<slime_mir::trusted::TrustedPrimitive>,
 
 fn audit_trusted_target(path: &str) -> Result<slime_mir::trusted::TrustedAuditReport, String> {
     let inventory = load_trusted_inventory()?;
-    let attach_counts = |report: slime_mir::trusted::TrustedAuditReport| {
+    let attach_counts = |report: slime_mir::trusted::TrustedAuditReport, declass: Vec<String>| {
+        let report = report.with_declassifications(declass);
         if let Some(root) = find_repo_root_for_audit(Path::new(path)) {
             report.with_line_counts(slime_mir::trusted::count_runtime_c_lines(&root))
         } else {
@@ -257,9 +258,23 @@ fn audit_trusted_target(path: &str) -> Result<slime_mir::trusted::TrustedAuditRe
             &mut sources,
         ) {
             Ok(pkg) => {
-                return Ok(attach_counts(slime_mir::trusted::audit_mir_module(
-                    path, &pkg.mir, &inventory,
-                )?));
+                let mut declass = Vec::new();
+                for name in &pkg.graph.topo_order {
+                    if let Some(rp) = pkg.graph.packages.get(name) {
+                        for (file_path, src) in rp.source_snapshot() {
+                            let label = file_path
+                                .strip_prefix(&rp.root)
+                                .unwrap_or(file_path)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            scan_declassifications_in_source(&format!("{}/{label}", rp.name), src, &mut declass);
+                        }
+                    }
+                }
+                return Ok(attach_counts(
+                    slime_mir::trusted::audit_mir_module(path, &pkg.mir, &inventory)?,
+                    declass,
+                ));
             }
             Err(diags) => {
                 let err_summary = diags
@@ -267,6 +282,21 @@ fn audit_trusted_target(path: &str) -> Result<slime_mir::trusted::TrustedAuditRe
                     .map(|d| d.message.clone())
                     .unwrap_or_else(|| "package failed to compile".to_owned());
                 let (report, _) = audit_target_with_links(path)?;
+                let mut declass = Vec::new();
+                if let Ok(graph) = resolve_package_graph(&pkg_dir, TargetKind::Native) {
+                    for name in &graph.topo_order {
+                        if let Some(rp) = graph.packages.get(name) {
+                            for (file_path, src) in rp.source_snapshot() {
+                                let label = file_path
+                                    .strip_prefix(&rp.root)
+                                    .unwrap_or(file_path)
+                                    .to_string_lossy()
+                                    .replace('\\', "/");
+                                scan_declassifications_in_source(&format!("{}/{label}", rp.name), src, &mut declass);
+                            }
+                        }
+                    }
+                }
                 let mut sym_reasons = std::collections::BTreeMap::new();
                 let mut unregistered = BTreeSet::new();
                 for pkg in &report.trusted_packages {
@@ -294,16 +324,20 @@ fn audit_trusted_target(path: &str) -> Result<slime_mir::trusted::TrustedAuditRe
                         unregistered,
                     )?
                     .with_warning(err_summary),
+                    declass,
                 ));
             }
         }
     }
 
     let src = read_source(path)?;
+    let mut declass = Vec::new();
+    scan_declassifications_in_source(path, &src, &mut declass);
     match compile_verified_mir(path, &src) {
-        Ok(mir) => Ok(attach_counts(slime_mir::trusted::audit_mir_module(
-            path, &mir, &inventory,
-        )?)),
+        Ok(mir) => Ok(attach_counts(
+            slime_mir::trusted::audit_mir_module(path, &mir, &inventory)?,
+            declass,
+        )),
         Err(err) => {
             let err_summary = err.lines().next().unwrap_or("source failed to compile").to_owned();
             let mut syms = Vec::new();
@@ -334,7 +368,118 @@ fn audit_trusted_target(path: &str) -> Result<slime_mir::trusted::TrustedAuditRe
                     unregistered,
                 )?
                 .with_warning(err_summary),
+                declass,
             ))
+        }
+    }
+}
+
+/// Scans Slime source outside comments and string/char literals for explicit
+/// `Secret.declassify_*` and `.expose_secret` boundaries (D05/C06 audit trail).
+fn scan_declassifications_in_source(label: &str, src: &str, out: &mut Vec<String>) {
+    const MARKERS: &[&str] = &[
+        "Secret.declassify_ct_bit",
+        "Secret.declassify_ciphertext",
+        ".expose_secret",
+    ];
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut block_depth = 0usize;
+    let mut in_line_comment = false;
+    let mut in_str = false;
+    let mut in_chr = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        if b == b'\n' {
+            line += 1;
+            in_line_comment = false;
+            i += 1;
+            continue;
+        }
+        if in_line_comment {
+            i += 1;
+            continue;
+        }
+        if block_depth > 0 {
+            if b == b'/' && next == Some(b'*') {
+                block_depth += 1;
+                i += 2;
+            } else if b == b'*' && next == Some(b'/') {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_str {
+            if b == b'\\' && next.is_some() {
+                if next == Some(b'\n') {
+                    line += 1;
+                }
+                i += 2;
+            } else {
+                if b == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if in_chr {
+            if b == b'\\' && next.is_some() {
+                i += 2;
+            } else {
+                if b == b'\'' {
+                    in_chr = false;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && next == Some(b'/') {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && next == Some(b'*') {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_chr = true;
+            i += 1;
+            continue;
+        }
+        let rest = &src[i..];
+        let mut matched = false;
+        for marker in MARKERS {
+            if rest.starts_with(marker) {
+                let prev_ok = if marker.starts_with('.') {
+                    true
+                } else {
+                    i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+                };
+                let after = bytes.get(i + marker.len()).copied();
+                let next_ok = !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_');
+                if prev_ok && next_ok {
+                    out.push(format!("{label}:{line} {marker}"));
+                    i += marker.len();
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            i += 1;
         }
     }
 }

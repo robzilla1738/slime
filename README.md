@@ -156,6 +156,10 @@ Draft release kits (Linux x86-64 and macOS ARM64) and `SHA256SUMS` are built and
 
 Slime generates the [homepage](site/home.slime) and [examples](site/examples.slime). Install the Rust WebAssembly target with `rustup target add wasm32-unknown-unknown`, then run `bash tools/build_site.sh`. Serve it with `python3 -m http.server 4173 --bind 127.0.0.1 --directory dist/site` and open [localhost:4173](http://127.0.0.1:4173/).
 
+## Security
+
+Read [SECURITY.md](SECURITY.md) for Slime's supported versions, private vulnerability reporting status, scope rules, and what each safety promise covers ([docs/security/](docs/security/)). Check a toolchain or `slime.lock` against an advisory feed offline with `slime upgrade --advisories docs/security/advisories/index.json --check`.
+
 ## License
 
 Dual-licensed under [MIT OR Apache-2.0](LICENSE).
