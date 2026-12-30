@@ -897,6 +897,16 @@
    "evidence": "docs/v0.1.0/evidence/orders/Y01/README.md",
    "open": "people: at least 20 first time developers",
    "reviewer": "y01-reviewer"
+  },
+  "Z01": {
+   "at": "2026-12-30T16:11:08Z",
+   "author": "z01-builder",
+   "commit": "f2e20845f0a85a2dbb3afcfdcbdf1de258cfee70",
+   "evidence": "docs/v0.1.0/evidence/orders/Z01/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Proof bar (90% unedited fns, all translated tests pass, speed <= 5%) not yet met: SLIME-26 (1,298 files) has 1,218/1,298 (93.84%) zero E01xx, 5,432/9,665 (56.20%) honest M-clean prod fns, 22,420/22,453 (99.85%) comments, 0/26 whole-pkg slime check/tests; OPEN-100 (1,253 files) has 1,081/1,253 (86.27%) zero E01xx, 10,372/17,553 (59.09%) honest M-clean prod fns, 8,434 macros expanded, 84,930/87,139 (97.46%) comments, 0/100 whole-pkg slime check/tests; slime-syntax (53 files) has 241/329 (73.25%) M-clean, 984/984 comments, 3 resolve/name diags (2x E0202, 1x E0212); 3-kernel native parity matches outputs 6/6, meeting <= 5% on fib_iter (-15.78% macOS, -2.20% Linux) and macOS wrap_mix (+0.31%), missing on Linux wrap_mix (+10.43%) and checked collatz (+33.30% macOS, +75.69% Linux). For owner decision.",
+   "reviewer": "z01-reviewer",
+   "second": "z01-second-reviewer"
   }
  },
  "review": {
@@ -910,21 +920,6 @@
    "writes": [
     "docs/v0.1.0/evidence/orders/D09/README.md",
     "packages/media"
-   ]
-  },
-  "Z01": {
-   "agent": "z01-builder",
-   "branch": "v0.1.0/work/Z01-turn-rust-code-into-slime-code",
-   "commit": "f957b73b05a0e57c7e2d9954af98d02100ee6db4",
-   "evidence": "docs/v0.1.0/evidence/orders/Z01/README.md",
-   "returned": "Round 2 (67163fb3) resolved all 14 Round 1 items and differential parity passes (diff_real outputs_match=true, -34.15%), but new Round 2 blind adversarial tests caught 6 reproducible defects: (1) emit_expr.rs:492-502 & emit_item.rs:42-55 pending_obligations leaks from const K = unsafe { 42 } into the next unrelated function pure_fn; (2) emit_expr.rs:106-114 & :492-502 if unsafe { flag } { let a = 1; a } drains the condition's pending_obligations inside the then branch instead of above if; (3) emit_expr.rs:550-566 Expr::Closure fails to push type_scope/bind closure params (|x: u32| !x under outer x: bool emits logical !x, clean=true); (4) emit_expr.rs:395-420 Expr::Match fails to push type_scope/shadow pattern bindings (Some(x) => !x under outer x: u32 emits bitwise ~x on bool, clean=true); (5) emit_expr.rs:1272 is_widening_cast_safe marks bool->i32 (and other ints) safe via .to_i32(), which fails Slime with E0310 (no method named to_i32 found for type bool; help: did you mean to_u32?); (6) emit_item.rs:155-189 #[cfg(unix)] pub mod silently drops cfg attribute with zero M_CFG_ATTR (apply non_test_cfg_attr uniformly to mod/const/static/type/impl/trait). Minor: verify.rs count_json_diagnostics counts stale-lockfile warning on check_ok=true.",
-   "since": "2026-12-30T14:59:51Z",
-   "submitted": "2026-12-30T16:00:01Z",
-   "writes": [
-    "Cargo.lock",
-    "Cargo.toml",
-    "crates/slime-migrate",
-    "docs/v0.1.0/evidence/orders/Z01"
    ]
   }
  }
