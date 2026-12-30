@@ -310,20 +310,25 @@
    "agent": "l01-builder",
    "branch": "v0.1.0/work/L01-publish-one-semantic-contract-per-functi",
    "since": "2026-12-30T06:00:40Z",
-   "until": "2026-12-30T18:00:40Z",
+   "until": "2026-12-30T18:16:32Z",
    "writes": [
     "Cargo.lock",
     "crates/slime-check/Cargo.toml",
     "crates/slime-check/src/checker.rs",
     "crates/slime-check/src/lib.rs",
     "crates/slime-check/src/output.rs",
+    "crates/slime-cli/src/native_reuse.rs",
+    "crates/slime-llvm/src/runtime/table_retain.rs",
+    "crates/slime-lower/src/core/types.rs",
     "crates/slime-lower/src/functions.rs",
+    "crates/slime-lower/src/mir_lower.rs",
     "crates/slime-mir/src/lib.rs",
     "crates/slime-mir/src/ops/function.rs",
     "crates/slime-mir/src/ops/module.rs",
     "crates/slime-mir/src/semantics.rs",
     "crates/slime-pkg/src/compile.rs",
-    "crates/slime-pkg/src/iface.rs"
+    "crates/slime-pkg/src/iface.rs",
+    "crates/slime-pkg/src/linked_source.rs"
    ]
   },
   "S01": {
