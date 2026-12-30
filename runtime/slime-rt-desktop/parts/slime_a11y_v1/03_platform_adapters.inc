@@ -1,3 +1,4 @@
+
 slime_io_err_t slime_a11y_set_window_title(slime_a11y_v1_t *a11y, const char *title_utf8) {
     if (!a11y) return SLIME_IO_ERR_INVALID_INPUT;
     size_t len = title_utf8 ? strlen(title_utf8) : 0u;

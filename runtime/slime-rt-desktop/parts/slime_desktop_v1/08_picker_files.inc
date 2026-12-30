@@ -1,3 +1,4 @@
+
 /* ---------- Scoped Single-File Picker ---------- */
 
 static void file_slot_reset(file_slot_t *f) {
@@ -471,4 +472,3 @@ slime_io_err_t slime_desktop_test_grant_path(
     return SLIME_IO_OK;
 }
 #endif
-

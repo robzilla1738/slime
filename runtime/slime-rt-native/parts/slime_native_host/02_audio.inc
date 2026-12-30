@@ -1,3 +1,4 @@
+
 int slime_audio_init(SlimeAudio *audio, uint32_t sample_rate, uint16_t channels, size_t cap_frames) {
     if (!audio || sample_rate == 0 || channels == 0 || cap_frames == 0) {
         return -1;
@@ -185,4 +186,3 @@ int slime_audio_write_wav(const SlimeAudio *audio, const char *path) {
 }
 
 /* --- FrameBuffer --- */
-

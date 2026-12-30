@@ -1,3 +1,4 @@
+
 /* Bounded & zero-capacity rendezvous MPMC channel */
 typedef struct st_chan_sender_t {
     slime_task_id_t task_id;
@@ -970,4 +971,3 @@ int slime_chan_poll_recv_wait(
 int slime_chan_poll_recv(slime_chan_t *chan, slime_task_id_t task_id, void *out_item) {
     return slime_chan_poll_recv_wait_seq(chan, task_id, false, 0, 0, false, out_item, NULL);
 }
-

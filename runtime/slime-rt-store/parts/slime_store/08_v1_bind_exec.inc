@@ -1,3 +1,4 @@
+
 static void handle_release_locked(slime_store_handle_t h) {
     uint32_t slot = handle_slot(h);
     if (slot > 0u && slot < g_slot_cap && g_slots[slot].in_flight > 0u) {
@@ -251,4 +252,3 @@ int slime_store_v1_stmt_exec(slime_store_handle_t stmt_h, uint64_t deadline_ns, 
     release_stmt_and_conn(stmt_h, conn_h, conn);
     return rc;
 }
-

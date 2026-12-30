@@ -1,3 +1,4 @@
+
 static void start_heap_window_locked(rec_conn_t *c) {
 #ifdef SLIME_RECORD_HEAP
     pthread_mutex_lock(&s_heap_mu);

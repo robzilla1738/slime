@@ -1,3 +1,4 @@
+
 /* ---------- Stage B: Drawing, Images, Clips, Shaped Text & Capture ---------- */
 
 slime_io_err_t slime_desktop_clear(slime_desktop_v1_t *ctx, uint64_t win, slime_rgba_t c) {
@@ -460,4 +461,3 @@ slime_io_err_t slime_desktop_capture_rgba(
     memcpy(dst, w->fb, need);
     return SLIME_IO_OK;
 }
-

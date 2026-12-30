@@ -1,3 +1,4 @@
+
 /* ---------- Window Lifecycle & Events ---------- */
 
 slime_io_err_t slime_desktop_open(
@@ -312,4 +313,3 @@ slime_io_err_t slime_desktop_text_input_stop(slime_desktop_v1_t *ctx, uint64_t w
 #endif
     return SLIME_IO_OK;
 }
-

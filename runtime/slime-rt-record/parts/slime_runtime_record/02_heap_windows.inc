@@ -397,4 +397,3 @@ void slime_runtime_record_free(const void *ptr) {
      * before libc free() can hand this address to another thread. */
     rec_enqueue(REC_OP_FREE, 0u, 0u, p, 0u, NULL, NULL, 0u, NULL, 0u);
 }
-

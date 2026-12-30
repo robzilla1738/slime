@@ -1,3 +1,4 @@
+
 slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, void *hook_ctx) {
     slime_task_pool_t *pool = (slime_task_pool_t *)calloc(1, sizeof(slime_task_pool_t));
     if (!pool) {
@@ -489,4 +490,3 @@ slime_scope_status_t slime_task_scope_join_all(
     if (has_trap) return SLIME_SCOPE_TRAPPED;
     return deadlocked ? SLIME_SCOPE_DEADLOCK : SLIME_SCOPE_OK;
 }
-

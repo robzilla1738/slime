@@ -1,3 +1,4 @@
+
 static size_t slime_align_up(size_t value, size_t align) {
     if (align <= 1) {
         return value;
@@ -76,4 +77,3 @@ void slime_assert(int32_t cond, const char *msg, const char *file, uint32_t line
         slime_panic(SLIME_TRAP_ASSERT, msg ? msg : "assertion failed", file, line);
     }
 }
-

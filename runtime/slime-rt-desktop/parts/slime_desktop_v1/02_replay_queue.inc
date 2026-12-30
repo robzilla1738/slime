@@ -1,3 +1,4 @@
+
 /* ---------- Recording & Replay Queue ---------- */
 
 static int rec_append(slime_desktop_v1_t *ctx, const uint8_t *data, size_t n) {
@@ -46,4 +47,3 @@ static int queue_pop(slime_desktop_v1_t *ctx, slime_desktop_event_t *out) {
     ctx->q_len--;
     return 1;
 }
-

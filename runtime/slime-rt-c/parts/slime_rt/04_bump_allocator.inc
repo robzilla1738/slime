@@ -1,3 +1,4 @@
+
 void slime_bump_init(SlimeBump *bump, void *backing, size_t cap) {
     if (!bump) {
         slime_trap(SLIME_TRAP_PANIC);

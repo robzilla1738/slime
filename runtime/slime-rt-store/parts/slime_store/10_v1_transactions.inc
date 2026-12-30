@@ -1,3 +1,4 @@
+
 /* Finalizes any statements attached to `tx_h` while `conn->mu` is held. */
 static int finalize_tx_stmts_locked(v1_conn_t *conn, slime_store_handle_t tx_h) {
     int first_err = SLIME_DB_OK;
@@ -344,4 +345,3 @@ int slime_store_v1_rollback(slime_store_handle_t tx_h) {
     handle_release(conn_h);
     return rrc != SLIME_DB_OK ? rrc : fin_err;
 }
-

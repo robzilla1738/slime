@@ -1,3 +1,4 @@
+
 /* ============================================================================
  * Versioned v0.0.7 storage runtime (`slime_store_v1_*`)
  * ============================================================================ */
@@ -445,4 +446,3 @@ static void handle_finish_close(slime_store_handle_t h) {
     }
     pthread_mutex_unlock(&g_handles_mu);
 }
-

@@ -1,3 +1,4 @@
+
 /* Reserve for the previous successful snapshot size up front, up to 16 KiB.
  * Keep no snapshot bytes. If the hint cannot be satisfied, incremental
  * growth still gets a chance. A size hint must never trigger truncation. */
@@ -919,4 +920,3 @@ int slime_store_v1_test_set_slot_gen(slime_store_handle_t handle, uint32_t next_
 #define apply_non_commit_fault(c, op) (SLIME_DB_OK)
 #define fire_barrier(c, tx, stage) ((void)0)
 #endif
-

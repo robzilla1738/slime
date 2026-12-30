@@ -1,3 +1,4 @@
+
 /* ============================================================================
  * Connection, Statement, ResultSet, and Transaction operations
  * ============================================================================ */
@@ -646,4 +647,3 @@ int slime_store_v1_prepare(slime_store_handle_t conn_h, const char *sql, slime_s
     handle_release(conn_h);
     return SLIME_DB_OK;
 }
-

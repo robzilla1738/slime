@@ -1,3 +1,4 @@
+
 void slime_set_trap_table_json(const char *json) {
 #ifndef SLIME_FREESTANDING
     if (g_trap_json_owned && g_trap_json) {
@@ -137,4 +138,3 @@ SLIME_NORETURN void slime_trap_site(int32_t code, uint32_t site_id, uint64_t val
 #endif
 #endif
 }
-

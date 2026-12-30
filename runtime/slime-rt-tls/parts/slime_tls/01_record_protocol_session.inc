@@ -691,4 +691,3 @@ int slime_tls_openssl_loopback_https_test(void) {
     return SLIME_TLS_ERR_UNSUPPORTED;
 #endif
 }
-

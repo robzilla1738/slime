@@ -1,3 +1,4 @@
+
 /* ---------- Pure C11 software rasterizer (Headless/Replay & fallback) ---------- */
 
 static int ensure_fb(win_slot_t *w) {
@@ -103,4 +104,3 @@ static void sw_fill_tri(win_slot_t *w, float x0, float y0, float x1, float y1, f
         }
     }
 }
-

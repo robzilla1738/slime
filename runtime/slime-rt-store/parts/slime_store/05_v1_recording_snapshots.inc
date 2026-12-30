@@ -1,3 +1,4 @@
+
 #ifdef SLIME_STORE_RECORDING
 static void release_scan(record_scan_t *scan) {
     sqlite3_finalize(scan->stmt);
@@ -281,4 +282,3 @@ static int slime_authorizer_cb(
     }
     return SQLITE_OK;
 }
-

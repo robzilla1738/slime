@@ -253,4 +253,3 @@ bool slime_wal_frame_verify(const uint8_t *buf, size_t len, uint64_t *out_seq, s
     if (out_consumed) *out_consumed = body_end + 4u;
     return true;
 }
-

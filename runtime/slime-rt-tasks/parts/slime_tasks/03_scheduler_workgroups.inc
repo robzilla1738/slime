@@ -1,3 +1,4 @@
+
 typedef struct st_worker_arg_t {
     slime_task_pool_t *pool;
     size_t idx;
@@ -959,4 +960,3 @@ static st_thread_ret_t ST_THREAD_CALL worker_main(void *arg) {
     }
     return (st_thread_ret_t)0;
 }
-

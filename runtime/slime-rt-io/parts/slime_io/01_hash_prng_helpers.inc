@@ -131,4 +131,3 @@ static int cmp_str_ptr(const void *a, const void *b) {
     const char *sb = *(const char *const *)b;
     return strcmp(sa, sb);
 }
-

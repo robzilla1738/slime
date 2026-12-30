@@ -1,3 +1,4 @@
+
 static bool query_inject_sqlite(v1_conn_t *conn) {
 #ifdef SLIME_STORE_FAULT_INJECT
     if (test_fault_serial(&g_test_sqlite_serial, &g_test_sqlite_fail_at)) {
@@ -522,4 +523,3 @@ int slime_store_v1_rows_free(slime_store_handle_t rows_h) {
     rows_free_inner((v1_rows_t *)p);
     return SLIME_DB_OK;
 }
-

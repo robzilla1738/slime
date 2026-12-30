@@ -326,4 +326,3 @@ static int split_grant_host_port(
     *out_any_port = 0;
     return parse_port_strict(port_ptr, port_len, 0, out_port);
 }
-

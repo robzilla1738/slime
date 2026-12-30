@@ -591,4 +591,3 @@ static void ensure_focus_forwarder(const char *class_name) {
 #else /* !SLIME_HAS_ACCESSKIT */
 static void push_platform_update(slime_a11y_v1_t *a11y) { (void)a11y; }
 #endif /* SLIME_HAS_ACCESSKIT */
-

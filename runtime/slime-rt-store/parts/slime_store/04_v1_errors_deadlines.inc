@@ -1,3 +1,4 @@
+
 /* ============================================================================
  * Error mapping, UTF-8 validation, deadlines, and recorder/fault helpers
  * ============================================================================ */
@@ -205,4 +206,3 @@ static bool sql_tail_is_empty(const char *tail) {
     }
     return true;
 }
-

@@ -6,6 +6,8 @@ compiler is the ordered concatenation of its service parts stored beneath
 ``runtime/<service>/parts/<unit>/``.  Keeping the top-level file as an
 amalgamation preserves the existing single-file staging paths in the compiler
 while making every service concern independently readable and reviewable.
+Every part ends with one newline; a blank boundary line from the original unit
+is carried at the start of the following part.
 """
 from __future__ import annotations
 

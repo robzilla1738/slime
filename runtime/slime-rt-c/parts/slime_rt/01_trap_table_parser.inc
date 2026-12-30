@@ -461,4 +461,3 @@ static void format_trap_detail_c(
     }
 }
 #endif
-

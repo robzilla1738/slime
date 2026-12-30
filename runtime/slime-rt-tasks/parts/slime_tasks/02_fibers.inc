@@ -1,3 +1,4 @@
+
 #if !defined(_WIN32) && (defined(__aarch64__) || defined(__x86_64__)) && (defined(__APPLE__) || defined(__linux__))
     st_mutex_t io_mu;
     bool io_started;
@@ -357,4 +358,3 @@ static void st_fiber_yield(st_fiber_t *f) {
 #endif
 }
 #endif
-

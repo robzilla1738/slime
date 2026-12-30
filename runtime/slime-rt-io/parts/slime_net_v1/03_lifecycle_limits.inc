@@ -1,3 +1,4 @@
+
 slime_io_err_t slime_net_v1_create_denied(slime_net_v1_t **out_net) {
     if (!out_net) return SLIME_IO_ERR_INVALID_INPUT;
     slime_net_v1_t *n = (slime_net_v1_t *)calloc(1, sizeof(*n));
@@ -149,4 +150,3 @@ int slime_net_v1_internal_stream_fd(slime_net_v1_t *net, uint64_t stream) {
     pthread_mutex_unlock(&s->mu);
     return fd;
 }
-

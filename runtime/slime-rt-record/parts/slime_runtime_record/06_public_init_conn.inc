@@ -1,3 +1,4 @@
+
 void slime_runtime_record_note_exit(int code) {
     if (code != 0) atomic_store_explicit(&s_rec_failed, 1, memory_order_relaxed);
 }
@@ -721,4 +722,3 @@ static void build_request_payload(
     json_char(mem, '}');
     *private_target_out = priv;
 }
-

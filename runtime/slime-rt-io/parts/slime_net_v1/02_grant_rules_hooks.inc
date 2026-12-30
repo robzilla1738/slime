@@ -1,3 +1,4 @@
+
 static int set_nonblock(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) return -1;
@@ -433,4 +434,3 @@ static int wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revent
         return 0;
     }
 }
-

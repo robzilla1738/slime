@@ -1,3 +1,4 @@
+
 /* Explicit worker setting for compiled native programs and service trials.
  * Positive decimal values choose a real threaded pool (including 1); zero or
  * malformed values keep CPU detection. Deterministic embedding stays the

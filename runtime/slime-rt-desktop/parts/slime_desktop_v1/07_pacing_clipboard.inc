@@ -1,3 +1,4 @@
+
 /* ---------- Frame Pacing ---------- */
 
 slime_io_err_t slime_desktop_begin_frame(
@@ -94,4 +95,3 @@ slime_io_err_t slime_desktop_clipboard_set(
     ctx->clipboard_len = text_len;
     return SLIME_IO_OK;
 }
-

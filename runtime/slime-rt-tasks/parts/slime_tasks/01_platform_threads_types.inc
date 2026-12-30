@@ -303,4 +303,3 @@ struct slime_task_pool_t {
 
     slime_chan_t *first_chan;
     slime_chan_t *last_chan;
-

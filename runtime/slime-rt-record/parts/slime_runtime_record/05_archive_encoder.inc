@@ -1,3 +1,4 @@
+
 /* Count and publish under one directory lock shared by native writers.
  * Never evict existing evidence. No state file or cleanup job is needed. */
 static int archive_name(const char *name) {
@@ -655,4 +656,3 @@ static void on_exit_flush(void) {
 static void register_atexit_once(void) {
     atexit(on_exit_flush);
 }
-

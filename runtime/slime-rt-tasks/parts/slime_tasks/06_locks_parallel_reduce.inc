@@ -1,3 +1,4 @@
+
 /* Fair FIFO ticket lock */
 typedef struct st_lock_waiter_t {
     slime_task_id_t task_id;
@@ -390,4 +391,3 @@ static size_t st_detect_hw_threads(void) {
     return n > 0 ? (size_t)n : 1u;
 #endif
 }
-

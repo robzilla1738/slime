@@ -1,3 +1,4 @@
+
 /* ---------- SDL3 / SDL3_ttf helpers ---------- */
 
 #if defined(SLIME_HAS_SDL3_TTF)
@@ -345,4 +346,3 @@ static void sdl_fill_rect(win_slot_t *w, float x, float y, float rw, float rh, f
     }
 }
 #endif
-

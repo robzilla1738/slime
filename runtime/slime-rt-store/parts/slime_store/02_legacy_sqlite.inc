@@ -1,3 +1,4 @@
+
 /* ============================================================================
  * Legacy pointer-based SQLite3 wrapper (v0.0.6 compatible)
  * ============================================================================ */
@@ -153,4 +154,3 @@ int slime_sqlite_finalize(slime_sqlite_stmt_t *stmt) {
     free(stmt);
     return rc == SQLITE_OK ? SLIME_SQL_OK : SLIME_SQL_ERR;
 }
-

@@ -409,4 +409,3 @@ static void push_frame_locked(uint16_t kind, const json_buf *frame) {
     s_frames_len++;
     s_rec_bytes += frame_bytes;
 }
-

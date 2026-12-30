@@ -374,4 +374,3 @@ static size_t test_hook_write_chunk(void) {
     return v > 0 ? (size_t)v : 0u;
 }
 #endif
-

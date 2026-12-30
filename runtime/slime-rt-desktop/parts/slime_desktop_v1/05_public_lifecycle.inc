@@ -1,3 +1,4 @@
+
 /* ---------- Public API: Lifecycle ---------- */
 
 slime_io_err_t slime_desktop_create_denied(slime_desktop_v1_t **out_ctx) {
@@ -254,4 +255,3 @@ slime_io_err_t slime_desktop_replay_last_saved(
     *out_len = ctx->replay_save_len;
     return SLIME_IO_OK;
 }
-

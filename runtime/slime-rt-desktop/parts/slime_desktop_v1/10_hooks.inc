@@ -1,3 +1,4 @@
+
 /* ---------- Stage D & F Hooks ---------- */
 
 #if defined(__APPLE__) && defined(SLIME_HAS_MACOS_MENU)

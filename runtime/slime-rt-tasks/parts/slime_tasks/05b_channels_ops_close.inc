@@ -1,3 +1,4 @@
+
 int slime_chan_try_send_owned(slime_chan_t *chan, const void *item, void *out_rejected) {
     if (!chan || !item) {
         return -1;
@@ -1038,4 +1039,3 @@ void slime_chan_wake_disarm(slime_chan_t *chan) {
     if (chan->wake_waiters) chan->wake_waiters--;
     st_mutex_unlock(&chan->mu);
 }
-

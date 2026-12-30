@@ -1,3 +1,4 @@
+
 int slime_fb_init(SlimeFrameBuffer *fb, uint32_t width, uint32_t height) {
     if (!fb || width == 0 || height == 0) {
         return -1;
@@ -367,4 +368,3 @@ int slime_fb_write_ppm(const SlimeFrameBuffer *fb, const char *path) {
 }
 
 /* --- Zero-dependency valid PNG writer (stored DEFLATE + CRC-32 + Adler-32) --- */
-

@@ -1,3 +1,4 @@
+
 slime_io_err_t slime_a11y_create(slime_a11y_v1_t **out_a11y) {
     if (!out_a11y) return SLIME_IO_ERR_INVALID_INPUT;
     *out_a11y = NULL;
@@ -239,4 +240,3 @@ fail:
     a11y_unlock(a11y);
     return SLIME_IO_ERR_INVALID_INPUT;
 }
-
