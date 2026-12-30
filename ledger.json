@@ -463,7 +463,7 @@
    "agent": "s02-builder",
    "branch": "v0.1.0/work/S02-bring-parked-waits-to-the-vm",
    "since": "2026-12-30T06:46:29Z",
-   "until": "2026-12-30T18:52:11Z",
+   "until": "2026-12-30T19:02:54Z",
    "writes": [
     "bench/v008/conformance/channels.py",
     "bench/v008/conformance/channels_audit.py",
@@ -473,6 +473,7 @@
     "crates/slime-cli/src/commands/test/mod.rs",
     "crates/slime-cli/tests/contracts_v007_sync.rs",
     "crates/slime-tasks/src/frame.rs",
+    "crates/slime-tasks/src/lib.rs",
     "crates/slime-tasks/src/scheduler.rs",
     "crates/slime-vm/src/calls/invoke.rs",
     "crates/slime-vm/src/calls/statements.rs",
