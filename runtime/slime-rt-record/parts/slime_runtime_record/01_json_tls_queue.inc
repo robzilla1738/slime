@@ -119,6 +119,8 @@ static void json_uint(json_buf *b, uint64_t x) {
 }
 
 static void json_int(json_buf *b, int64_t x) { if (x < 0) json_char(b, '-'); json_uint(b, x < 0 ? 0u - (uint64_t)x : (uint64_t)x); }
+static void json_kv_u(json_buf *b, const char *k, uint64_t v) { json_text(b, k); json_uint(b, v); }
+static void json_kv_i(json_buf *b, const char *k, int64_t v) { json_text(b, k); json_int(b, v); }
 static void json_format(json_buf *b, const char *format, ...) __attribute__((format(printf, 2, 3)));
 
 static void json_format(json_buf *b, const char *format, ...) {
@@ -514,3 +516,21 @@ static int s_compress_content = 1;
 static uint64_t s_ring_ev_seen = 0u;
 static char s_out_path[1024];
 static char s_incomplete_reason[128];
+
+static void mark_incomplete_locked(const char *reason, int force) {
+    if (s_rec_complete || !s_incomplete_reason[0] || force)
+        snprintf(s_incomplete_reason, sizeof(s_incomplete_reason), "%s", reason);
+    s_rec_complete = 0;
+}
+
+static inline void add_drops(uint64_t ev, uint64_t by) {
+    if (ev) atomic_fetch_add_explicit(&s_rec_dropped_events, ev, memory_order_relaxed);
+    if (by) atomic_fetch_add_explicit(&s_rec_dropped_bytes, by, memory_order_relaxed);
+}
+
+static void saturate_frames_locked(const char *reason) {
+    atomic_store_explicit(&s_frame_full, 1, memory_order_release);
+    atomic_store_explicit(&slime_record_events_active, 0, memory_order_release);
+    atomic_store_explicit(&slime_record_heap_active, 0, memory_order_release);
+    mark_incomplete_locked(reason, 1);
+}

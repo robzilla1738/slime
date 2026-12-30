@@ -269,3 +269,314 @@ test "fault schedule and replay digest match across identical runs" {
     d2.record_u64(2u32, 99u64)
     assert d1.hash == d2.hash && d1.count == 2u64
 }
+
+// ---------------------------------------------------------------------------
+// Whole-system deterministic world simulation helpers (W05)
+// ---------------------------------------------------------------------------
+
+/// Per-node virtual monotonic and wall clock supporting drift, NTP jumps, and pauses.
+@copy
+pub struct SimTime {
+    pub mono_ns: u64,
+    pub wall_ns: i64,
+    pub drift_ppm: i64,
+    pub paused: bool,
+}
+
+impl SimTime {
+    @no_alloc
+    pub fn new(start_wall_ns: i64, drift_ppm: i64) -> SimTime {
+        let clamped = if drift_ppm > 50000i64 {
+            50000i64
+        } else if drift_ppm < -50000i64 {
+            -50000i64
+        } else {
+            drift_ppm
+        }
+        SimTime {
+            mono_ns: 0u64,
+            wall_ns: start_wall_ns,
+            drift_ppm: clamped,
+            paused: false,
+        }
+    }
+
+    @no_alloc
+    pub fn advance_ns(mut self, real_delta_ns: u64) -> u64 {
+        if self.paused {
+            return self.mono_ns
+        }
+        let scale = 1000000i64 + self.drift_ppm
+        let scaled = (real_delta_ns.to_i64().saturating_mul(scale)) / 1000000i64
+        let delta_u64 = if scaled < 0i64 { 0u64 } else { scaled.to_u64() }
+        self.mono_ns = self.mono_ns.saturating_add(delta_u64)
+        self.wall_ns = self.wall_ns.saturating_add(scaled)
+        self.mono_ns
+    }
+
+    @no_alloc
+    pub fn jump_wall_ns(mut self, delta_ns: i64) -> i64 {
+        self.wall_ns = self.wall_ns.saturating_add(delta_ns)
+        self.wall_ns
+    }
+
+    @no_alloc
+    pub fn set_paused(mut self, paused: bool) {
+        self.paused = paused
+    }
+
+    @no_alloc
+    pub fn deadline_after_ns(self, delay_ns: u64) -> u64 {
+        self.mono_ns.saturating_add(delay_ns)
+    }
+}
+
+/// Complete fault vocabulary shared by multi-service deterministic world simulations.
+@copy
+pub enum WorldFaultKind {
+    None,
+    NetDrop,
+    NetDelayNs(u64),
+    NetDuplicate,
+    NetCorruptByte,
+    NetPartition(u32),
+    NetHeal(u32),
+    NetReset,
+    DiskEnospc,
+    DiskEio,
+    DiskBitRot,
+    DiskTornWrite,
+    DiskStallNs(u64),
+    ClockJumpMs(i64),
+    NodePauseNs(u64),
+    NodeCrash,
+    NodeRestart,
+}
+
+@copy
+pub struct WorldFaultEvent {
+    pub at_ns: u64,
+    pub node_id: u32,
+    pub kind: WorldFaultKind,
+}
+
+/// Fixed-capacity deterministic world fault schedule ordered by `(at_ns, insertion)`.
+@copy
+pub struct WorldFaultSchedule16 {
+    pub events: [WorldFaultEvent; 16],
+    pub len: u32,
+}
+
+impl WorldFaultSchedule16 {
+    @no_alloc
+    pub fn new() -> WorldFaultSchedule16 {
+        let empty = WorldFaultEvent { at_ns: 0u64, node_id: 0u32, kind: .None }
+        WorldFaultSchedule16 { events: [empty; 16], len: 0u32 }
+    }
+
+    @no_alloc
+    pub fn try_add(mut self, at_ns: u64, node_id: u32, kind: WorldFaultKind) -> bool {
+        if self.len >= 16u32 {
+            return false
+        }
+        let mut i = self.len
+        self.events[i] = WorldFaultEvent { at_ns, node_id, kind }
+        self.len = self.len + 1u32
+        while i > 0u32 && self.events[i].at_ns < self.events[i - 1u32].at_ns {
+            let tmp = self.events[i - 1u32]
+            self.events[i - 1u32] = self.events[i]
+            self.events[i] = tmp
+            i = i - 1u32
+        }
+        true
+    }
+
+    @no_alloc
+    pub fn count_due(self, now_ns: u64) -> u32 {
+        let mut n = 0u32
+        let mut i = 0u32
+        while i < self.len {
+            if self.events[i].at_ns <= now_ns {
+                n = n + 1u32
+            }
+            i = i + 1u32
+        }
+        n
+    }
+
+    @no_alloc
+    pub fn first_for_node(self, node_id: u32) -> WorldFaultKind {
+        let mut i = 0u32
+        while i < self.len {
+            if self.events[i].node_id == node_id {
+                return self.events[i].kind
+            }
+            i = i + 1u32
+        }
+        .None
+    }
+}
+
+/// Deterministic FNV-1a 32-bit checksum helper over a `u64` word stream.
+@no_alloc
+pub fn sim_fnv1a_step(hash: u64, word: u64) -> u64 {
+    (hash ^ word).wrapping_mul(0x00000100000001b3u64)
+}
+
+/// Checksummed simulated network frame header for multi-node RPC simulation.
+@copy
+pub struct SimNetHeader {
+    pub from_node: u32,
+    pub to_node: u32,
+    pub seq: u64,
+    pub term: u64,
+    pub payload_len: u32,
+    pub checksum: u32,
+}
+
+impl SimNetHeader {
+    @no_alloc
+    pub fn compute_checksum(from_node: u32, to_node: u32, seq: u64, term: u64, payload_len: u32, payload_hash: u64) -> u32 {
+        let mut h = 0xcbf29ce484222325u64
+        h = sim_fnv1a_step(h, from_node.to_u64())
+        h = sim_fnv1a_step(h, to_node.to_u64())
+        h = sim_fnv1a_step(h, seq)
+        h = sim_fnv1a_step(h, term)
+        h = sim_fnv1a_step(h, payload_len.to_u64())
+        h = sim_fnv1a_step(h, payload_hash)
+        (((h >> 32u32) ^ h) & 0xffffffffu64).to_u32()
+    }
+
+    @no_alloc
+    pub fn sealed(from_node: u32, to_node: u32, seq: u64, term: u64, payload_len: u32, payload_hash: u64) -> SimNetHeader {
+        let checksum = SimNetHeader.compute_checksum(from_node, to_node, seq, term, payload_len, payload_hash)
+        SimNetHeader { from_node, to_node, seq, term, payload_len, checksum }
+    }
+
+    @no_alloc
+    pub fn verify(self, payload_hash: u64) -> bool {
+        let want = SimNetHeader.compute_checksum(
+            self.from_node,
+            self.to_node,
+            self.seq,
+            self.term,
+            self.payload_len,
+            payload_hash,
+        )
+        self.checksum == want
+    }
+}
+
+/// Checksummed simulated WAL frame header for crash-safe durability checks.
+@copy
+pub struct SimWalFrameHeader {
+    pub term: u64,
+    pub index: u64,
+    pub payload_len: u32,
+    pub checksum: u32,
+}
+
+impl SimWalFrameHeader {
+    @no_alloc
+    pub fn compute_checksum(term: u64, index: u64, payload_len: u32, payload_hash: u64) -> u32 {
+        let mut h = 0xcbf29ce484222325u64
+        h = sim_fnv1a_step(h, term)
+        h = sim_fnv1a_step(h, index)
+        h = sim_fnv1a_step(h, payload_len.to_u64())
+        h = sim_fnv1a_step(h, payload_hash)
+        (((h >> 32u32) ^ h) & 0xffffffffu64).to_u32()
+    }
+
+    @no_alloc
+    pub fn sealed(term: u64, index: u64, payload_len: u32, payload_hash: u64) -> SimWalFrameHeader {
+        let checksum = SimWalFrameHeader.compute_checksum(term, index, payload_len, payload_hash)
+        SimWalFrameHeader { term, index, payload_len, checksum }
+    }
+
+    @no_alloc
+    pub fn verify(self, payload_hash: u64) -> bool {
+        let want = SimWalFrameHeader.compute_checksum(
+            self.term,
+            self.index,
+            self.payload_len,
+            payload_hash,
+        )
+        self.checksum == want
+    }
+}
+
+/// Summary counters exposed by deterministic world simulations.
+@copy
+pub struct WorldMetrics {
+    pub ticks: u64,
+    pub virtual_ns: u64,
+    pub packets_sent: u64,
+    pub packets_delivered: u64,
+    pub packets_dropped: u64,
+    pub packets_corrupted: u64,
+    pub disk_writes: u64,
+    pub disk_syncs: u64,
+    pub disk_faults: u64,
+    pub crashes: u64,
+    pub restarts: u64,
+}
+
+impl WorldMetrics {
+    @no_alloc
+    pub fn new() -> WorldMetrics {
+        WorldMetrics {
+            ticks: 0u64,
+            virtual_ns: 0u64,
+            packets_sent: 0u64,
+            packets_delivered: 0u64,
+            packets_dropped: 0u64,
+            packets_corrupted: 0u64,
+            disk_writes: 0u64,
+            disk_syncs: 0u64,
+            disk_faults: 0u64,
+            crashes: 0u64,
+            restarts: 0u64,
+        }
+    }
+}
+
+test "sim time supports drift, backward wall jump, and pause" {
+    let mut t = SimTime.new(1000000i64, 10000i64)
+    assert t.advance_ns(1000000u64) == 1010000u64
+    assert t.wall_ns == 2010000i64
+    assert t.jump_wall_ns(-5000000i64) == -2990000i64
+    t.set_paused(true)
+    assert t.advance_ns(500000u64) == 1010000u64
+    assert t.wall_ns == -2990000i64
+    t.set_paused(false)
+    assert t.deadline_after_ns(90000u64) == 1100000u64
+}
+
+test "world fault schedule sorts by virtual timestamp" {
+    let mut fs = WorldFaultSchedule16.new()
+    assert fs.try_add(500u64, 2u32, .DiskBitRot)
+    assert fs.try_add(100u64, 1u32, .NetPartition(0u32))
+    assert fs.try_add(300u64, 1u32, .ClockJumpMs(-250i64))
+    assert fs.count_due(300u64) == 2u32
+    assert fs.count_due(500u64) == 3u32
+    match fs.first_for_node(1u32) {
+        .NetPartition(peer) => { assert peer == 0u32 },
+        _ => { assert false },
+    }
+    match fs.first_for_node(2u32) {
+        .DiskBitRot => { assert true },
+        _ => { assert false },
+    }
+}
+
+test "net and wal headers detect byte tampering" {
+    let net = SimNetHeader.sealed(0u32, 2u32, 7u64, 3u64, 64u32, 0x12345678u64)
+    assert net.verify(0x12345678u64)
+    assert !net.verify(0x12345679u64)
+
+    let wal = SimWalFrameHeader.sealed(4u64, 12u64, 128u32, 0xabcdef01u64)
+    assert wal.verify(0xabcdef01u64)
+    assert !wal.verify(0xabcdef00u64)
+    let m = WorldMetrics.new()
+    assert m.ticks == 0u64 && m.crashes == 0u64
+}
