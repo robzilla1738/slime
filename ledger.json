@@ -508,26 +508,6 @@
     "tools/compute-runtime"
    ]
   },
-  "G05": {
-   "agent": "g05-builder",
-   "branch": "v0.1.0/work/G05-make-device-buffers-obey-ownership",
-   "since": "2026-12-30T11:58:56Z",
-   "until": "2026-12-31T00:07:13Z",
-   "writes": [
-    "crates/slime-check/src/gpu_exclusivity.rs",
-    "crates/slime-check/tests/g05_gpu_exclusivity.rs",
-    "crates/slime-diagnostics/src/explain.rs",
-    "crates/slime-gpu/src/error.rs",
-    "crates/slime-gpu/src/exclusivity.rs",
-    "crates/slime-gpu/src/lib.rs",
-    "crates/slime-gpu/src/resources",
-    "crates/slime-gpu/src/resources.rs",
-    "crates/slime-gpu/tests/g05_buffer_ownership.rs",
-    "crates/slime-gpu/tests/g05_metal_lifecycle.rs",
-    "docs/spec/03-gpu-and-shaders.md",
-    "docs/v0.1.0/evidence/orders/G05"
-   ]
-  },
   "L08": {
    "agent": "l08-builder",
    "branch": "v0.1.0/work/L08-make-compile-time-code-predictable",
@@ -728,5 +708,28 @@
    "reviewer": "y01-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "G05": {
+   "agent": "g05-builder",
+   "branch": "v0.1.0/work/G05-make-device-buffers-obey-ownership",
+   "commit": "aa4ffddfd7e8785d28f83a2ec7ebf0c674b759ef",
+   "evidence": "docs/v0.1.0/evidence/orders/G05/README.md",
+   "since": "2026-12-30T11:58:56Z",
+   "submitted": "2026-12-30T12:17:50Z",
+   "writes": [
+    "crates/slime-check/src/gpu_exclusivity.rs",
+    "crates/slime-check/tests/g05_gpu_exclusivity.rs",
+    "crates/slime-diagnostics/src/explain.rs",
+    "crates/slime-gpu/src/error.rs",
+    "crates/slime-gpu/src/exclusivity.rs",
+    "crates/slime-gpu/src/lib.rs",
+    "crates/slime-gpu/src/resources",
+    "crates/slime-gpu/src/resources.rs",
+    "crates/slime-gpu/tests/g05_buffer_ownership.rs",
+    "crates/slime-gpu/tests/g05_metal_lifecycle.rs",
+    "docs/spec/03-gpu-and-shaders.md",
+    "docs/v0.1.0/evidence/orders/G05"
+   ]
+  }
+ }
 }
