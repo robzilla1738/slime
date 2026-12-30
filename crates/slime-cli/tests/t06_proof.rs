@@ -199,10 +199,11 @@ fn mcp_slime_query_and_stale_slime_fix() {
     let f = file.to_str().expect("utf8");
     let off = orig.find("leaf()").expect("call");
 
+    let f_json = slime_lsp::json::JsonValue::String(f.to_owned()).to_json_string();
     let reqs = format!(
-        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"slime_query\",\"arguments\":{{\"path\":\"{f}\",\"kind\":\"diagnostics-grouped\"}}}}}}\n\
-{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"slime_query\",\"arguments\":{{\"path\":\"{f}\",\"kind\":\"capability-paths\",\"offset\":{off}}}}}}}\n\
-{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"slime_fix\",\"arguments\":{{\"path\":\"{f}\",\"expect_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}}}}}\n"
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"slime_query\",\"arguments\":{{\"path\":{f_json},\"kind\":\"diagnostics-grouped\"}}}}}}\n\
+{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"slime_query\",\"arguments\":{{\"path\":{f_json},\"kind\":\"capability-paths\",\"offset\":{off}}}}}}}\n\
+{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"slime_fix\",\"arguments\":{{\"path\":{f_json},\"expect_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}}}}}\n"
     );
     let mut child = Command::new(slime_bin())
         .arg("mcp")

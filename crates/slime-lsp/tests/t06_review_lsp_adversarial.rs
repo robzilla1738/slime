@@ -26,17 +26,21 @@ fn temp_dir(prefix: &str) -> PathBuf {
     dir
 }
 
+fn json_str(value: &str) -> String {
+    JsonValue::String(value.to_owned()).to_json_string()
+}
+
 fn file_uri(path: &std::path::Path) -> String {
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    format!("file://{}", canon.to_string_lossy())
+    slime_lsp::server::path_to_file_uri(&canon)
 }
 
 fn init_server(root: Option<&std::path::Path>) -> LspServer {
     let mut srv = LspServer::new();
     let msg = match root {
         Some(dir) => format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{}"}}}}"#,
-            file_uri(dir)
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":{}}}}}"#,
+            json_str(&file_uri(dir))
         ),
         None => r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_owned(),
     };
@@ -57,24 +61,27 @@ fn req(srv: &mut LspServer, id: u64, method: &str, params_json: &str) -> JsonVal
 }
 
 fn did_open(srv: &mut LspServer, uri: &str, version: i32, text: &str) -> Vec<JsonValue> {
-    let escaped = JsonValue::String(text.to_owned()).to_json_string();
+    let uri_json = json_str(uri);
+    let escaped = json_str(text);
     let raw = format!(
-        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"slime","version":{version},"text":{escaped}}}}}}}"#
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{uri_json},"languageId":"slime","version":{version},"text":{escaped}}}}}}}"#
     );
     srv.handle_raw(&raw).0
 }
 
 fn did_change_full(srv: &mut LspServer, uri: &str, version: i32, text: &str) -> Vec<JsonValue> {
-    let escaped = JsonValue::String(text.to_owned()).to_json_string();
+    let uri_json = json_str(uri);
+    let escaped = json_str(text);
     let raw = format!(
-        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{uri}","version":{version}}},"contentChanges":[{{"text":{escaped}}}]}}}}"#
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":{uri_json},"version":{version}}},"contentChanges":[{{"text":{escaped}}}]}}}}"#
     );
     srv.handle_raw(&raw).0
 }
 
 fn did_close(srv: &mut LspServer, uri: &str) -> Vec<JsonValue> {
+    let uri_json = json_str(uri);
     let raw = format!(
-        r#"{{"jsonrpc":"2.0","method":"textDocument/didClose","params":{{"textDocument":{{"uri":"{uri}"}}}}}}"#
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didClose","params":{{"textDocument":{{"uri":{uri_json}}}}}}}"#
     );
     srv.handle_raw(&raw).0
 }
@@ -95,7 +102,7 @@ fn utf16_pos_oracle(text: &str, byte_offset: usize) -> (usize, usize) {
 
 fn pos_params(uri: &str, text: &str, byte_offset: usize) -> String {
     let (l, c) = utf16_pos_oracle(text, byte_offset);
-    format!(r#"{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":{l},"character":{c}}}}}"#)
+    format!(r#"{{"textDocument":{{"uri":{}}},"position":{{"line":{l},"character":{c}}}}}"#, json_str(uri))
 }
 
 #[test]
@@ -320,7 +327,7 @@ fn cross_pkg_rename_must_not_corrupt_unrelated_struct_field_literal() {
         &mut srv,
         10,
         "textDocument/rename",
-        &format!(r#"{{"textDocument":{{"uri":"{lib_uri}"}},"position":{{"line":{line},"character":{ch}}},"newName":"bump"}}"#),
+        &format!(r#"{{"textDocument":{{"uri":{}}},"position":{{"line":{line},"character":{ch}}},"newName":"bump"}}"#, json_str(&lib_uri)),
     );
     assert!(res.get("error").is_none(), "rename failed: {res:?}");
     let lib_edits = res
@@ -503,7 +510,7 @@ fn cross_pkg_did_change_did_close_and_workspace_symbol_stay_consistent() {
     assert!(reverted_diags.is_empty(), "expected app diagnostics cleared after lib didClose: {reverted_diags:?}");
 
     // Ensure slime/diagnosticsGrouped matches valid JSON shape cleanly.
-    let grp = req(&mut srv, 2, "slime/diagnosticsGrouped", &format!(r#"{{"textDocument":{{"uri":"{app_uri}"}}}}"#));
+    let grp = req(&mut srv, 2, "slime/diagnosticsGrouped", &format!(r#"{{"textDocument":{{"uri":{}}}}}"#, json_str(&app_uri)));
     let grp_json = grp.get("result").expect("grouped result");
     assert_eq!(grp_json.get("schema_version").and_then(JsonValue::as_u64), Some(2));
     assert_eq!(grp_json.get("ok").and_then(as_bool), Some(true));

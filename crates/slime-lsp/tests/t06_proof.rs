@@ -36,7 +36,7 @@ fn init(server: &mut LspServer, root_uri: Option<&str>) -> JsonValue {
 }
 
 fn file_uri(path: &std::path::Path) -> String {
-    format!("file://{}", path.display())
+    slime_lsp::server::path_to_file_uri(path)
 }
 
 #[test]

@@ -1588,7 +1588,8 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn path_to_file_uri(path: &Path) -> String {
+/// Percent-encodes a filesystem path as a `file://` URI.
+pub fn path_to_file_uri(path: &Path) -> String {
     let s = path.to_string_lossy();
     let mut out = String::from("file://");
     for &b in s.as_bytes() {
@@ -1725,5 +1726,46 @@ pub fn unified_query_json(
                 .build())
         }
         _ => Err(format!("unknown slime query `{kind}`")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::parse_json;
+
+    #[test]
+    fn windows_paths_with_escapes_round_trip_through_initialize() {
+        let win_path = "C:\\work\\runner\r\n\t\x01\\u0041\\\"quote\"\\\\slime\\a.slime";
+        let uri_encoded = path_to_file_uri(Path::new(win_path));
+        let raw_uri = format!("file://{win_path}");
+
+        for (label, params) in [
+            ("encoded rootUri", obj([("rootUri", JsonValue::String(uri_encoded))])),
+            ("raw rootUri", obj([("rootUri", JsonValue::String(raw_uri))])),
+            ("rootPath", obj([("rootPath", JsonValue::String(win_path.to_owned()))])),
+        ] {
+            let init_msg = obj([
+                ("jsonrpc", JsonValue::String("2.0".to_owned())),
+                ("id", JsonValue::Number(1.0)),
+                ("method", JsonValue::String("initialize".to_owned())),
+                ("params", params),
+            ])
+            .to_json_string();
+
+            let parsed = parse_json(&init_msg).unwrap_or_else(|e| panic!("{label} parse failed: {e}"));
+            let extracted = extract_workspace_root(parsed.get("params"));
+            assert_eq!(extracted.as_deref(), Some(Path::new(win_path)), "{label} root mismatch");
+
+            let mut server = LspServer::new();
+            let (resps, exit) = server.handle_raw(&init_msg);
+            assert!(!exit, "{label} exited unexpectedly");
+            assert_eq!(resps.len(), 1, "{label} response count");
+            assert!(
+                resps[0].get("result").is_some(),
+                "{label} initialize returned error: {:?}",
+                resps[0]
+            );
+        }
     }
 }
