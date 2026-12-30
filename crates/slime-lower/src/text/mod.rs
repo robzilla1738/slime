@@ -706,7 +706,8 @@ impl MirLowerCtx<'_> {
                     IntTy::I8 | IntTy::U8 => 8,
                     IntTy::I16 | IntTy::U16 => 16,
                     IntTy::I32 | IntTy::U32 => 32,
-                    IntTy::I64 | IntTy::U64 | IntTy::I128 | IntTy::U128 => 64,
+                    IntTy::I64 | IntTy::U64 => 64,
+                    IntTy::I128 | IntTy::U128 => unreachable!("i128/u128 handled above"),
                     IntTy::Isize | IntTy::Usize => {
                         if self.check.pointer_width == PointerWidth::W64 { 64 } else { 32 }
                     }

@@ -163,6 +163,26 @@ fn elide_proven_intervals(f: &mut Function) -> bool {
     queue.push_back(f.entry_block);
 
     let mut preds_cmp: Vec<Option<(LocalId, BinOp, Operand)>> = vec![None; nlocals];
+    let invalidate_local =
+        |li: usize,
+         bounds: &[Option<Range>],
+         env: &mut [Option<Range>],
+         preds: &mut [Option<(LocalId, BinOp, Operand)>]| {
+            if bounds[li].is_some() {
+                env[li] = bounds[li];
+            }
+            preds[li] = None;
+            let lid = LocalId(li as u32);
+            for slot in preds.iter_mut() {
+                let uses_lid = matches!(
+                    slot,
+                    Some((xl, _, rhs)) if *xl == lid || is_plain_copy_or_move(rhs) == Some(lid)
+                );
+                if uses_lid {
+                    *slot = None;
+                }
+            }
+        };
     while let Some(bid) = queue.pop_front() {
         let Some(mut env) = in_envs[bid.index()].clone() else {
             continue;
@@ -171,36 +191,138 @@ fn elide_proven_intervals(f: &mut Function) -> bool {
         preds_cmp.fill(None);
         let bb = &f.blocks[bid.index()];
         for stmt in &bb.stmts {
-            let Statement::Assign { place, rvalue, .. } = stmt else {
-                continue;
-            };
-            if !place.is_plain_local() {
-                continue;
-            }
-            let li = place.local.index();
-            if borrowed[li] {
-                env[li] = bounds[li];
-                continue;
-            }
-            let Some(b) = bounds[li] else {
-                if let Rvalue::BinaryOp { op, lhs, rhs } = rvalue {
-                    if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
-                        if let Some(xl) = is_plain_copy_or_move(lhs) {
-                            preds_cmp[li] = Some((xl, *op, rhs.clone()));
+            match stmt {
+                Statement::Assign { place, rvalue, .. } => {
+                    if !place.is_plain_local() {
+                        invalidate_local(place.local.index(), &bounds, &mut env, &mut preds_cmp);
+                        continue;
+                    }
+                    let li = place.local.index();
+                    // Clear any stale predicate for `li` and any predicate referencing `li`
+                    // before recording a fresh comparison on this assignment.
+                    let saved_cmp = if bounds[li].is_none() && !borrowed[li] {
+                        if let Rvalue::BinaryOp { op, lhs, rhs } = rvalue {
+                            if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                                is_plain_copy_or_move(lhs)
+                                    .filter(|xl| {
+                                        xl.index() != li
+                                            && !borrowed[xl.index()]
+                                            && is_plain_copy_or_move(rhs).is_none_or(|rl| {
+                                                rl.index() != li && !borrowed[rl.index()]
+                                            })
+                                    })
+                                    .map(|xl| (xl, *op, rhs.clone()))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if borrowed[li] {
+                        invalidate_local(li, &bounds, &mut env, &mut preds_cmp);
+                        continue;
+                    }
+                    let Some(b) = bounds[li] else {
+                        invalidate_local(li, &bounds, &mut env, &mut preds_cmp);
+                        preds_cmp[li] = saved_cmp;
+                        continue;
+                    };
+                    let next = match rvalue {
+                        Rvalue::Use(op) => op_range(&env, op).map(|r| r.intersect(b)).unwrap_or(b),
+                        Rvalue::BinaryOp { op, lhs, rhs } => {
+                            match (op_range(&env, lhs), op_range(&env, rhs)) {
+                                (Some(lr), Some(rr)) => eval_binop_range(*op, lr, rr, b).unwrap_or(b),
+                                _ => b,
+                            }
+                        }
+                        _ => b,
+                    };
+                    invalidate_local(li, &bounds, &mut env, &mut preds_cmp);
+                    env[li] = Some(next);
+                }
+                Statement::Swap { a, b, .. } => {
+                    invalidate_local(a.local.index(), &bounds, &mut env, &mut preds_cmp);
+                    invalidate_local(b.local.index(), &bounds, &mut env, &mut preds_cmp);
+                }
+                Statement::TableRemove { table, dst, .. }
+                | Statement::TableSwapRemove { table, dst, .. } => {
+                    invalidate_local(table.local.index(), &bounds, &mut env, &mut preds_cmp);
+                    if let Some(d) = dst {
+                        invalidate_local(d.local.index(), &bounds, &mut env, &mut preds_cmp);
+                    }
+                }
+                Statement::ColumnsPop { columns, dst, .. }
+                | Statement::ColumnsRemove { columns, dst, .. }
+                | Statement::ColumnsSwapRemove { columns, dst, .. } => {
+                    invalidate_local(columns.local.index(), &bounds, &mut env, &mut preds_cmp);
+                    if let Some(d) = dst {
+                        invalidate_local(d.local.index(), &bounds, &mut env, &mut preds_cmp);
+                    }
+                }
+                Statement::ColumnsWithAt { columns, dst, .. } => {
+                    invalidate_local(columns.local.index(), &bounds, &mut env, &mut preds_cmp);
+                    if let Some(d) = dst {
+                        invalidate_local(d.local.index(), &bounds, &mut env, &mut preds_cmp);
+                    }
+                    for (i, &is_b) in borrowed.iter().enumerate() {
+                        if is_b {
+                            invalidate_local(i, &bounds, &mut env, &mut preds_cmp);
                         }
                     }
                 }
-                continue;
-            };
-            let next = match rvalue {
-                Rvalue::Use(op) => op_range(&env, op).map(|r| r.intersect(b)).unwrap_or(b),
-                Rvalue::BinaryOp { op, lhs, rhs } => match (op_range(&env, lhs), op_range(&env, rhs)) {
-                    (Some(lr), Some(rr)) => eval_binop_range(*op, lr, rr, b).unwrap_or(b),
-                    _ => b,
-                },
-                _ => b,
-            };
-            env[li] = Some(next);
+                Statement::TableRetainMut { table, .. }
+                | Statement::TablePairMut { table, .. }
+                | Statement::TableForEachPairMut { table, .. } => {
+                    invalidate_local(table.local.index(), &bounds, &mut env, &mut preds_cmp);
+                    for (i, &is_b) in borrowed.iter().enumerate() {
+                        if is_b {
+                            invalidate_local(i, &bounds, &mut env, &mut preds_cmp);
+                        }
+                    }
+                }
+                Statement::ColumnsRetainMut { columns, .. } => {
+                    invalidate_local(columns.local.index(), &bounds, &mut env, &mut preds_cmp);
+                    for (i, &is_b) in borrowed.iter().enumerate() {
+                        if is_b {
+                            invalidate_local(i, &bounds, &mut env, &mut preds_cmp);
+                        }
+                    }
+                }
+                Statement::TableReserve { table, .. }
+                | Statement::TableSet { table, .. }
+                | Statement::TableSetAt { table, .. } => {
+                    invalidate_local(table.local.index(), &bounds, &mut env, &mut preds_cmp);
+                }
+                Statement::ColumnsReserve { columns, .. }
+                | Statement::ColumnsClear { columns, .. }
+                | Statement::ColumnsPush { columns, .. }
+                | Statement::ColumnsSetAt { columns, .. } => {
+                    invalidate_local(columns.local.index(), &bounds, &mut env, &mut preds_cmp);
+                }
+                Statement::CapabilityCall { dst, .. } => {
+                    if let Some(d) = dst {
+                        invalidate_local(d.local.index(), &bounds, &mut env, &mut preds_cmp);
+                    }
+                    for (i, &is_b) in borrowed.iter().enumerate() {
+                        if is_b {
+                            invalidate_local(i, &bounds, &mut env, &mut preds_cmp);
+                        }
+                    }
+                }
+                Statement::Drop { place, .. } => {
+                    invalidate_local(place.local.index(), &bounds, &mut env, &mut preds_cmp);
+                }
+                Statement::StorageLive { local, .. } | Statement::StorageDead { local, .. } => {
+                    invalidate_local(local.index(), &bounds, &mut env, &mut preds_cmp);
+                }
+                Statement::WriteGlobal { .. }
+                | Statement::Print { .. }
+                | Statement::Assert { .. }
+                | Statement::Nop { .. } => {}
+            }
         }
 
         let mut push_edge = |target: BlockId, edge_env: Vec<Option<Range>>| {
@@ -277,8 +399,14 @@ fn elide_proven_intervals(f: &mut Function) -> bool {
                 }
                 push_edge(*otherwise, env);
             }
-            Terminator::Call { next, .. } => {
+            Terminator::Call { dst, next, .. } => {
                 let mut cenv = env;
+                if let Some(d) = dst {
+                    let di = d.local.index();
+                    if bounds[di].is_some() {
+                        cenv[di] = bounds[di];
+                    }
+                }
                 for i in 0..nlocals {
                     if bounds[i].is_some() && borrowed[i] {
                         cenv[i] = bounds[i];
@@ -297,67 +425,153 @@ fn elide_proven_intervals(f: &mut Function) -> bool {
             continue;
         };
         let bb = &mut f.blocks[bid];
+        let reset_local = |li: usize, env: &mut [Option<Range>]| {
+            if bounds[li].is_some() {
+                env[li] = bounds[li];
+            }
+        };
         for stmt in &mut bb.stmts {
-            let Statement::Assign { place, rvalue, .. } = stmt else {
-                continue;
-            };
-            if !place.is_plain_local() {
-                continue;
-            }
-            let li = place.local.index();
-            let Some(b) = bounds[li] else {
-                continue;
-            };
-            if borrowed[li] {
-                env[li] = Some(b);
-                continue;
-            }
-            let next = match rvalue {
-                Rvalue::Use(op) => op_range(&env, op).map(|r| r.intersect(b)).unwrap_or(b),
-                Rvalue::BinaryOp { op, lhs, rhs } => {
-                    if let (Some(lr), Some(rr)) = (op_range(&env, lhs), op_range(&env, rhs)) {
-                        let exact_opt = match *op {
-                            BinOp::CheckedAdd => Some(Range {
-                                lo: lr.lo.checked_add(rr.lo).unwrap_or(i128::MIN),
-                                hi: lr.hi.checked_add(rr.hi).unwrap_or(i128::MAX),
-                            }),
-                            BinOp::CheckedSub => Some(Range {
-                                lo: lr.lo.checked_sub(rr.hi).unwrap_or(i128::MIN),
-                                hi: lr.hi.checked_sub(rr.lo).unwrap_or(i128::MAX),
-                            }),
-                            BinOp::CheckedMul => match (
-                                lr.lo.checked_mul(rr.lo),
-                                lr.lo.checked_mul(rr.hi),
-                                lr.hi.checked_mul(rr.lo),
-                                lr.hi.checked_mul(rr.hi),
-                            ) {
-                                (Some(p0), Some(p1), Some(p2), Some(p3)) => Some(Range {
-                                    lo: p0.min(p1).min(p2).min(p3),
-                                    hi: p0.max(p1).max(p2).max(p3),
-                                }),
-                                _ => None,
-                            },
-                            _ => None,
-                        };
-                        if let Some(exact) = exact_opt {
-                            if exact.fits_in(b) {
-                                *op = match *op {
-                                    BinOp::CheckedAdd => BinOp::WrapAdd,
-                                    BinOp::CheckedSub => BinOp::WrapSub,
-                                    BinOp::CheckedMul => BinOp::WrapMul,
-                                    other => other,
+            match stmt {
+                Statement::Assign { place, rvalue, .. } => {
+                    if !place.is_plain_local() {
+                        reset_local(place.local.index(), &mut env);
+                        continue;
+                    }
+                    let li = place.local.index();
+                    let Some(b) = bounds[li] else {
+                        continue;
+                    };
+                    if borrowed[li] {
+                        env[li] = Some(b);
+                        continue;
+                    }
+                    let next = match rvalue {
+                        Rvalue::Use(op) => op_range(&env, op).map(|r| r.intersect(b)).unwrap_or(b),
+                        Rvalue::BinaryOp { op, lhs, rhs } => {
+                            if let (Some(lr), Some(rr)) = (op_range(&env, lhs), op_range(&env, rhs)) {
+                                let exact_opt = match *op {
+                                    BinOp::CheckedAdd => Some(Range {
+                                        lo: lr.lo.checked_add(rr.lo).unwrap_or(i128::MIN),
+                                        hi: lr.hi.checked_add(rr.hi).unwrap_or(i128::MAX),
+                                    }),
+                                    BinOp::CheckedSub => Some(Range {
+                                        lo: lr.lo.checked_sub(rr.hi).unwrap_or(i128::MIN),
+                                        hi: lr.hi.checked_sub(rr.lo).unwrap_or(i128::MAX),
+                                    }),
+                                    BinOp::CheckedMul => match (
+                                        lr.lo.checked_mul(rr.lo),
+                                        lr.lo.checked_mul(rr.hi),
+                                        lr.hi.checked_mul(rr.lo),
+                                        lr.hi.checked_mul(rr.hi),
+                                    ) {
+                                        (Some(p0), Some(p1), Some(p2), Some(p3)) => Some(Range {
+                                            lo: p0.min(p1).min(p2).min(p3),
+                                            hi: p0.max(p1).max(p2).max(p3),
+                                        }),
+                                        _ => None,
+                                    },
+                                    _ => None,
                                 };
-                                changed = true;
+                                if let Some(exact) = exact_opt {
+                                    if exact.fits_in(b) {
+                                        *op = match *op {
+                                            BinOp::CheckedAdd => BinOp::WrapAdd,
+                                            BinOp::CheckedSub => BinOp::WrapSub,
+                                            BinOp::CheckedMul => BinOp::WrapMul,
+                                            other => other,
+                                        };
+                                        changed = true;
+                                    }
+                                }
+                                eval_binop_range(*op, lr, rr, b).unwrap_or(b)
+                            } else {
+                                b
                             }
                         }
-                        eval_binop_range(*op, lr, rr, b).unwrap_or(b)
-                    } else {
-                        b
+                        _ => b,
+                    };
+                    env[li] = Some(next);
+                }
+                Statement::Swap { a, b, .. } => {
+                    reset_local(a.local.index(), &mut env);
+                    reset_local(b.local.index(), &mut env);
+                }
+                Statement::TableRemove { table, dst, .. }
+                | Statement::TableSwapRemove { table, dst, .. } => {
+                    reset_local(table.local.index(), &mut env);
+                    if let Some(d) = dst {
+                        reset_local(d.local.index(), &mut env);
                     }
                 }
-                _ => b,
-            };
-            env[li] = Some(next);
+                Statement::ColumnsPop { columns, dst, .. }
+                | Statement::ColumnsRemove { columns, dst, .. }
+                | Statement::ColumnsSwapRemove { columns, dst, .. } => {
+                    reset_local(columns.local.index(), &mut env);
+                    if let Some(d) = dst {
+                        reset_local(d.local.index(), &mut env);
+                    }
+                }
+                Statement::ColumnsWithAt { columns, dst, .. } => {
+                    reset_local(columns.local.index(), &mut env);
+                    if let Some(d) = dst {
+                        reset_local(d.local.index(), &mut env);
+                    }
+                    for (i, &is_b) in borrowed.iter().enumerate() {
+                        if is_b {
+                            reset_local(i, &mut env);
+                        }
+                    }
+                }
+                Statement::TableRetainMut { table, .. }
+                | Statement::TablePairMut { table, .. }
+                | Statement::TableForEachPairMut { table, .. } => {
+                    reset_local(table.local.index(), &mut env);
+                    for (i, &is_b) in borrowed.iter().enumerate() {
+                        if is_b {
+                            reset_local(i, &mut env);
+                        }
+                    }
+                }
+                Statement::ColumnsRetainMut { columns, .. } => {
+                    reset_local(columns.local.index(), &mut env);
+                    for (i, &is_b) in borrowed.iter().enumerate() {
+                        if is_b {
+                            reset_local(i, &mut env);
+                        }
+                    }
+                }
+                Statement::TableReserve { table, .. }
+                | Statement::TableSet { table, .. }
+                | Statement::TableSetAt { table, .. } => {
+                    reset_local(table.local.index(), &mut env);
+                }
+                Statement::ColumnsReserve { columns, .. }
+                | Statement::ColumnsClear { columns, .. }
+                | Statement::ColumnsPush { columns, .. }
+                | Statement::ColumnsSetAt { columns, .. } => {
+                    reset_local(columns.local.index(), &mut env);
+                }
+                Statement::CapabilityCall { dst, .. } => {
+                    if let Some(d) = dst {
+                        reset_local(d.local.index(), &mut env);
+                    }
+                    for (i, &is_b) in borrowed.iter().enumerate() {
+                        if is_b {
+                            reset_local(i, &mut env);
+                        }
+                    }
+                }
+                Statement::Drop { place, .. } => {
+                    reset_local(place.local.index(), &mut env);
+                }
+                Statement::StorageLive { local, .. } | Statement::StorageDead { local, .. } => {
+                    reset_local(local.index(), &mut env);
+                }
+                Statement::WriteGlobal { .. }
+                | Statement::Print { .. }
+                | Statement::Assert { .. }
+                | Statement::Nop { .. } => {}
+            }
         }
     }
     changed
@@ -503,16 +717,28 @@ fn try_guard_counting_loop(f: &mut Function) -> bool {
             continue;
         };
 
-        // Ensure no borrowed locals among anything written in the loop.
+        // Ensure no borrowed locals among anything written in the loop, and track
+        // every written local (including temporaries) so loop-written temps are
+        // never treated as loop-invariant or silently overwritten mid-body.
         let mut written_in_body = BTreeSet::new();
+        let mut all_written_in_body = BTreeSet::new();
+        let mut temp_write_counts: HashMap<LocalId, usize> = HashMap::new();
         for s in &f.blocks[body_id.index()].stmts {
             if let Some(l) = stmt_written_local(s) {
-                if !f.locals[l.index()].is_temporary {
+                all_written_in_body.insert(l);
+                if f.locals[l.index()].is_temporary {
+                    if matches!(s, Statement::Assign { .. }) {
+                        *temp_write_counts.entry(l).or_insert(0) += 1;
+                    }
+                } else {
                     written_in_body.insert(l);
                 }
             }
         }
-        if written_in_body.len() != 2 || !written_in_body.contains(&idx_var) {
+        if written_in_body.len() != 2
+            || !written_in_body.contains(&idx_var)
+            || temp_write_counts.values().any(|&c| c > 1)
+        {
             continue;
         }
         let Some(&acc_var) = written_in_body.iter().find(|&&l| l != idx_var) else {
@@ -545,14 +771,15 @@ fn try_guard_counting_loop(f: &mut Function) -> bool {
         //   tmp = acc + bounded                          -> records accumulator update (or base for + inv)
         //   tmp = (acc + bounded) + inv_local            -> left-associative accumulator update
         //   tmp = i + 1                                  -> records index increment
-        let mut sym_bound: HashMap<LocalId, DeltaBound> = HashMap::new();
-        let mut acc_plus_base: HashMap<LocalId, i128> = HashMap::new();
-        let mut acc_delta: Option<DeltaBound> = None;
+        let mut sym_bound: HashMap<LocalId, (DeltaBound, Vec<usize>)> = HashMap::new();
+        let mut acc_plus_base: HashMap<LocalId, (i128, Vec<usize>)> = HashMap::new();
+        let mut acc_delta_by_local: HashMap<LocalId, (DeltaBound, Vec<usize>)> = HashMap::new();
+        let mut acc_delta: Option<(DeltaBound, Vec<usize>)> = None;
+        let mut idx_inc_stmt: Option<usize> = None;
         let mut acc_updates = 0usize;
         let mut idx_updates = 0usize;
         let mut idx_inc_ok = false;
         let mut safe_to_rewrite = true;
-        let mut fast_stmts_indices: Vec<usize> = Vec::new();
         let mut inv_guard: Option<(i128, LocalId)> = None;
 
         for (si, stmt) in f.blocks[body_id.index()].stmts.iter().enumerate() {
@@ -574,24 +801,42 @@ fn try_guard_counting_loop(f: &mut Function) -> bool {
                     }
                     if dst == acc_var {
                         acc_updates += 1;
-                        if acc_delta.is_some() {
-                            continue;
+                        if let Some(src) = is_plain_copy_or_move(op) {
+                            if let Some(entry) = acc_delta_by_local.get(&src) {
+                                acc_delta = Some(match &entry.0 {
+                                    DeltaBound::Const(c) => (DeltaBound::Const(*c), entry.1.clone()),
+                                    DeltaBound::ConstPlusInvariant { base, inv } => (
+                                        DeltaBound::ConstPlusInvariant { base: *base, inv: *inv },
+                                        entry.1.clone(),
+                                    ),
+                                });
+                                continue;
+                            }
                         }
                         safe_to_rewrite = false;
                         break;
                     }
                     if let Some(src) = is_plain_copy_or_move(op) {
                         if let Some(base) = acc_plus_base.get(&src) {
-                            acc_plus_base.insert(dst, *base);
+                            acc_plus_base.insert(dst, base.clone());
                         }
-                        if let Some(b) = sym_bound.get(&src) {
+                        if let Some(entry) = acc_delta_by_local.get(&src) {
+                            let cloned = match &entry.0 {
+                                DeltaBound::Const(c) => DeltaBound::Const(*c),
+                                DeltaBound::ConstPlusInvariant { base, inv } => {
+                                    DeltaBound::ConstPlusInvariant { base: *base, inv: *inv }
+                                }
+                            };
+                            acc_delta_by_local.insert(dst, (cloned, entry.1.clone()));
+                        }
+                        if let Some((b, stmts)) = sym_bound.get(&src) {
                             let cloned = match b {
                                 DeltaBound::Const(c) => DeltaBound::Const(*c),
                                 DeltaBound::ConstPlusInvariant { base, inv } => {
                                     DeltaBound::ConstPlusInvariant { base: *base, inv: *inv }
                                 }
                             };
-                            sym_bound.insert(dst, cloned);
+                            sym_bound.insert(dst, (cloned, stmts.clone()));
                         }
                     }
                 }
@@ -600,7 +845,7 @@ fn try_guard_counting_loop(f: &mut Function) -> bool {
                         if let Operand::Const(c) = rhs {
                             if let Some((m, _)) = const_i128(c) {
                                 if m >= 0 {
-                                    sym_bound.insert(dst, DeltaBound::Const(m));
+                                    sym_bound.insert(dst, (DeltaBound::Const(m), Vec::new()));
                                     continue;
                                 }
                             }
@@ -614,7 +859,7 @@ fn try_guard_counting_loop(f: &mut Function) -> bool {
                         if let Operand::Const(c) = rhs {
                             if let Some((d, _)) = const_i128(c) {
                                 if d > 0 {
-                                    sym_bound.insert(dst, DeltaBound::Const(d - 1));
+                                    sym_bound.insert(dst, (DeltaBound::Const(d - 1), Vec::new()));
                                     continue;
                                 }
                             }
@@ -633,58 +878,66 @@ fn try_guard_counting_loop(f: &mut Function) -> bool {
                             idx_updates += 1;
                         }
                         if is_checked {
-                            fast_stmts_indices.push(si);
+                            idx_inc_stmt = Some(si);
                         }
                         continue;
                     }
                     if ll == Some(acc_var) {
                         if let Some(src) = rl {
-                            if let Some(b) = sym_bound.get(&src) {
+                            if let Some((b, bstmts)) = sym_bound.get(&src) {
+                                let mut chain = bstmts.clone();
+                                if is_checked {
+                                    chain.push(si);
+                                }
                                 let cloned = match b {
                                     DeltaBound::Const(c) => {
-                                        acc_plus_base.insert(dst, *c);
+                                        acc_plus_base.insert(dst, (*c, chain.clone()));
                                         DeltaBound::Const(*c)
                                     }
                                     DeltaBound::ConstPlusInvariant { base, inv } => {
                                         DeltaBound::ConstPlusInvariant { base: *base, inv: *inv }
                                     }
                                 };
-                                acc_delta = Some(cloned);
                                 if dst == acc_var {
                                     acc_updates += 1;
-                                }
-                                if is_checked {
-                                    fast_stmts_indices.push(si);
+                                    acc_delta = Some((cloned, chain));
+                                } else {
+                                    acc_delta_by_local.insert(dst, (cloned, chain));
                                 }
                                 continue;
                             }
                         }
                     }
                     if let (Some(src), Some(inv)) = (ll, rl) {
-                        if !written_in_body.contains(&inv) && f.locals[inv.index()].ty == ty {
-                            if let Some(&base) = acc_plus_base.get(&src) {
-                                if inv_guard.is_none() || inv_guard == Some((base, inv)) {
-                                    inv_guard = Some((base, inv));
-                                    acc_delta = Some(DeltaBound::ConstPlusInvariant { base, inv });
+                        if !all_written_in_body.contains(&inv) && f.locals[inv.index()].ty == ty {
+                            if let Some((base, bstmts)) = acc_plus_base.get(&src) {
+                                if inv_guard.is_none() || inv_guard == Some((*base, inv)) {
+                                    inv_guard = Some((*base, inv));
+                                    let mut chain = bstmts.clone();
+                                    if is_checked {
+                                        chain.push(si);
+                                    }
+                                    let d = DeltaBound::ConstPlusInvariant { base: *base, inv };
                                     if dst == acc_var {
                                         acc_updates += 1;
-                                    }
-                                    if is_checked {
-                                        fast_stmts_indices.push(si);
+                                        acc_delta = Some((d, chain));
+                                    } else {
+                                        acc_delta_by_local.insert(dst, (d, chain));
                                     }
                                     continue;
                                 }
                             }
-                            if let Some(DeltaBound::Const(base)) = sym_bound.get(&src) {
+                            if let Some((DeltaBound::Const(base), bstmts)) = sym_bound.get(&src) {
                                 if inv_guard.is_none() || inv_guard == Some((*base, inv)) {
                                     inv_guard = Some((*base, inv));
+                                    let mut chain = bstmts.clone();
+                                    if is_checked {
+                                        chain.push(si);
+                                    }
                                     sym_bound.insert(
                                         dst,
-                                        DeltaBound::ConstPlusInvariant { base: *base, inv },
+                                        (DeltaBound::ConstPlusInvariant { base: *base, inv }, chain),
                                     );
-                                    if is_checked {
-                                        fast_stmts_indices.push(si);
-                                    }
                                     continue;
                                 }
                             }
@@ -700,7 +953,19 @@ fn try_guard_counting_loop(f: &mut Function) -> bool {
             }
         }
 
+        let Some((delta, mut fast_stmts_indices)) = acc_delta else {
+            continue;
+        };
+        if let Some(si) = idx_inc_stmt {
+            fast_stmts_indices.push(si);
+        }
+        // Reject dead/unrelated checked adds rather than risk rewriting an unguarded one.
+        let all_checked_adds_in_chain = f.blocks[body_id.index()].stmts.iter().enumerate().all(|(si, s)| {
+            !matches!(s, Statement::Assign { rvalue: Rvalue::BinaryOp { op: BinOp::CheckedAdd, .. }, .. })
+                || fast_stmts_indices.contains(&si)
+        });
         if !safe_to_rewrite
+            || !all_checked_adds_in_chain
             || !idx_inc_ok
             || idx_updates != 1
             || acc_updates != 1
@@ -708,9 +973,6 @@ fn try_guard_counting_loop(f: &mut Function) -> bool {
         {
             continue;
         }
-        let Some(delta) = acc_delta else {
-            continue;
-        };
         let headroom = bounds.hi - acc_init;
         if headroom <= 0 {
             continue;

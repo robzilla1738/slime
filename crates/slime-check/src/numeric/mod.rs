@@ -356,7 +356,7 @@ impl Checker<'_> {
                     self.type_mismatch(span, &count, &r);
                 }
                 match l {
-                    Ty::Int(_) | Ty::Wrapping(_) | Ty::Never | Ty::Error => l,
+                    Ty::Int(_) | Ty::Wrapping(_) | Ty::Saturating(_) | Ty::Never | Ty::Error => l,
                     Ty::Infer(v) if matches!(v.kind, InferKind::Int | InferKind::General) => l,
                     _ => {
                         self.diagnostics.push(

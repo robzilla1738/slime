@@ -1025,3 +1025,165 @@ assert.equal(e.lit_bswap(), 0x78563412);
     assert!(out.status.success(), "wasm erg: {}", String::from_utf8_lossy(&out.stderr));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn l07_round2_overflow_elide_and_strict_canon_nan_regressions() {
+    let src = r#"
+fn id_i32(v: i32) -> i32 { v }
+pub fn stale_pred(x: i32, flag: bool) -> i32 {
+    let mut c = x < 10
+    c = flag
+    if c { x + 1 } else { 0 }
+}
+pub fn swap_overwrite(x: i32) -> i32 {
+    let mut a = 0
+    let mut b = x
+    if a < 10 {
+        swap(mut a, mut b)
+        return a + 1
+    }
+    0
+}
+pub fn call_overwrite(x: i32) -> i32 {
+    let mut a = 0
+    if a < 10 {
+        a = id_i32(x)
+        return a + 1
+    }
+    0
+}
+pub fn loop_dead_wider_add(n: i32, step: i32) -> i32 {
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let _dead = acc + (i & 255) + step
+        acc = acc + (i & 1)
+        i = i + 1
+    }
+    acc
+}
+pub fn f64_add_b(a: u64, b: u64) -> u64 { (f64.from_bits(a) + f64.from_bits(b)).to_bits() }
+pub fn f64_sub_b(a: u64, b: u64) -> u64 { (f64.from_bits(a) - f64.from_bits(b)).to_bits() }
+pub fn f64_mul_b(a: u64, b: u64) -> u64 { (f64.from_bits(a) * f64.from_bits(b)).to_bits() }
+pub fn f64_div_b(a: u64, b: u64) -> u64 { (f64.from_bits(a) / f64.from_bits(b)).to_bits() }
+pub fn f64_floor_b(a: u64) -> u64 { f64.from_bits(a).floor().to_bits() }
+pub fn f64_ceil_b(a: u64) -> u64 { f64.from_bits(a).ceil().to_bits() }
+pub fn f32_add_b(a: u32, b: u32) -> u32 { (f32.from_bits(a) + f32.from_bits(b)).to_bits() }
+pub fn f32_floor_b(a: u32) -> u32 { f32.from_bits(a).floor().to_bits() }
+pub fn f32_ceil_b(a: u32) -> u32 { f32.from_bits(a).ceil().to_bits() }
+"#;
+    let mut m = compile_to_mir("l07_r2_ovf_nan", src).expect("lower");
+    verify_all(&mut m).expect("verify");
+    let mut vm = Vm::new(&m);
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("jit");
+
+    let cases = [
+        ("stale_pred", vec![Value::I32(i32::MAX), Value::Bool(true)]),
+        ("swap_overwrite", vec![Value::I32(i32::MAX)]),
+        ("call_overwrite", vec![Value::I32(i32::MAX)]),
+        ("loop_dead_wider_add", vec![Value::I32(10), Value::I32(2147483640)]),
+    ];
+    for (name, args) in &cases {
+        assert!(
+            matches!(vm.call_by_name(name, args.clone()), Err(VmError::Trap { code: TrapCode::IntegerOverflow, .. })),
+            "vm {name}"
+        );
+        assert!(
+            matches!(jit.call_by_name(name, args.clone()), Err(CraneliftError::Trap { code: TrapCode::IntegerOverflow, .. })),
+            "jit {name}"
+        );
+    }
+
+    let neg_nan64 = 0xfff8_0000_0000_1234u64;
+    let one64 = 1.0f64.to_bits();
+    let canon64 = 0x7ff8_0000_0000_0000u64;
+    let neg_nan32 = 0xffc0_1234u32;
+    let one32 = 1.0f32.to_bits();
+    let canon32 = 0x7fc0_0000u32;
+    for name in ["f64_add_b", "f64_sub_b", "f64_mul_b", "f64_div_b"] {
+        assert_eq!(vm.call_by_name(name, vec![Value::U64(neg_nan64), Value::U64(one64)]).expect("vm"), Value::U64(canon64), "vm {name}");
+        assert_eq!(jit.call_by_name(name, vec![Value::U64(neg_nan64), Value::U64(one64)]).expect("jit"), Value::U64(canon64), "jit {name}");
+    }
+    for name in ["f64_floor_b", "f64_ceil_b"] {
+        assert_eq!(vm.call_by_name(name, vec![Value::U64(neg_nan64)]).expect("vm"), Value::U64(canon64), "vm {name}");
+        assert_eq!(jit.call_by_name(name, vec![Value::U64(neg_nan64)]).expect("jit"), Value::U64(canon64), "jit {name}");
+    }
+    assert_eq!(vm.call_by_name("f32_add_b", vec![Value::U32(neg_nan32), Value::U32(one32)]).expect("vm"), Value::U32(canon32));
+    assert_eq!(jit.call_by_name("f32_add_b", vec![Value::U32(neg_nan32), Value::U32(one32)]).expect("jit"), Value::U32(canon32));
+    for name in ["f32_floor_b", "f32_ceil_b"] {
+        assert_eq!(vm.call_by_name(name, vec![Value::U32(neg_nan32)]).expect("vm"), Value::U32(canon32), "vm {name}");
+        assert_eq!(jit.call_by_name(name, vec![Value::U32(neg_nan32)]).expect("jit"), Value::U32(canon32), "jit {name}");
+    }
+
+    let dir = std::env::temp_dir().join(format!("l07-r2-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("scratch");
+    let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
+    let ir = emit_module(&m, &opts).expect("native ir");
+    for (idx, call) in [
+        "stale_pred(INT32_MAX, 1)",
+        "swap_overwrite(INT32_MAX)",
+        "call_overwrite(INT32_MAX)",
+        "loop_dead_wider_add(10, 2147483640)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let h = format!(
+            "#include <stdint.h>\n#include <stdio.h>\n\
+             extern int32_t stale_pred(int32_t, uint8_t), swap_overwrite(int32_t), call_overwrite(int32_t), loop_dead_wider_add(int32_t, int32_t);\n\
+             int main(void) {{ printf(\"WRAPPED=%d\\n\", {call}); return 0; }}\n"
+        );
+        let bin = compile_native(&ir.llvm_ir, &dir.join(format!("trap_{idx}")), &opts, Some(&h)).expect("link");
+        let out = Command::new(&bin.path).output().expect("run");
+        assert!(!out.status.success(), "native O3 {call} must trap, got stdout={}", String::from_utf8_lossy(&out.stdout));
+    }
+    let nan_h = r#"
+#include <stdint.h>
+extern uint64_t f64_add_b(uint64_t,uint64_t), f64_sub_b(uint64_t,uint64_t), f64_mul_b(uint64_t,uint64_t), f64_div_b(uint64_t,uint64_t);
+extern uint64_t f64_floor_b(uint64_t), f64_ceil_b(uint64_t);
+extern uint32_t f32_add_b(uint32_t,uint32_t), f32_floor_b(uint32_t), f32_ceil_b(uint32_t);
+int main(void) {
+    uint64_t n64 = 0xfff8000000001234ull, o64 = 0x3ff0000000000000ull, c64 = 0x7ff8000000000000ull;
+    uint32_t n32 = 0xffc01234u, o32 = 0x3f800000u, c32 = 0x7fc00000u;
+    if (f64_add_b(n64, o64) != c64 || f64_sub_b(n64, o64) != c64) return 1;
+    if (f64_mul_b(n64, o64) != c64 || f64_div_b(n64, o64) != c64) return 2;
+    if (f64_floor_b(n64) != c64 || f64_ceil_b(n64) != c64) return 3;
+    if (f32_add_b(n32, o32) != c32 || f32_floor_b(n32) != c32 || f32_ceil_b(n32) != c32) return 4;
+    return 0;
+}
+"#;
+    let nbin = compile_native(&ir.llvm_ir, &dir.join("nan"), &opts, Some(nan_h)).expect("link nan");
+    assert!(Command::new(&nbin.path).status().expect("run nan").success());
+
+    let wasm_js = r#"
+const assert = require('node:assert/strict');
+const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+assert.deepEqual(WebAssembly.Module.imports(m), []);
+const e = new WebAssembly.Instance(m).exports;
+const n64 = 0xfff8000000001234n, o64 = 0x3ff0000000000000n, c64 = 0x7ff8000000000000n;
+const n32 = 0xffc01234 | 0, o32 = 0x3f800000 | 0;
+for (const fn of ['f64_add_b', 'f64_sub_b', 'f64_mul_b', 'f64_div_b']) {
+    assert.equal(BigInt.asUintN(64, e[fn](n64, o64)), c64, fn);
+}
+assert.equal(BigInt.asUintN(64, e.f64_floor_b(n64)), c64);
+assert.equal(BigInt.asUintN(64, e.f64_ceil_b(n64)), c64);
+assert.equal(e.f32_add_b(n32, o32) >>> 0, 0x7fc00000);
+assert.equal(e.f32_floor_b(n32) >>> 0, 0x7fc00000);
+assert.equal(e.f32_ceil_b(n32) >>> 0, 0x7fc00000);
+"#;
+    let wopts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::Oz,
+        wasm_exports: [
+            "f64_add_b", "f64_sub_b", "f64_mul_b", "f64_div_b",
+            "f64_floor_b", "f64_ceil_b", "f32_add_b", "f32_floor_b", "f32_ceil_b",
+        ].map(String::from).to_vec(),
+        ..Default::default()
+    };
+    let wir = emit_module(&m, &wopts).expect("wasm ir");
+    let wasm = compile_wasm(&wir.llvm_ir, &dir.join("r2_nan.wasm"), &wopts).expect("wasm link");
+    let out = Command::new("node").arg("-e").arg(wasm_js).arg(&wasm.path).output().expect("node");
+    assert!(out.status.success(), "wasm r2 nan: {}", String::from_utf8_lossy(&out.stderr));
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -239,6 +239,8 @@ pub fn sneg_i8(a: i8) -> i8 { (-Saturating.new(a)).value() }
 pub fn sadd_u8(a: u8, b: u8) -> u8 { (Saturating.new(a) + Saturating.new(b)).value() }
 pub fn ssub_u8(a: u8, b: u8) -> u8 { (Saturating.new(a) - Saturating.new(b)).value() }
 pub fn sneg_u8(a: u8) -> u8 { (-Saturating.new(a)).value() }
+pub fn sshl_u8(a: u8, k: u32) -> u8 { (Saturating.new(a) << k).value() }
+pub fn sshr_u8(a: u8, k: u32) -> u8 { (Saturating.new(a) >> k).value() }
 pub fn w_compound() -> i32 {
     let mut x: Wrapping<i32> = Wrapping.new(2147483647);
     x += Wrapping.new(1);
@@ -274,6 +276,10 @@ pub fn w128_wrap_check() -> bool {
     assert_eq!(vm.call_by_name("sneg_i8", vec![Value::I32(-128)]).expect("vm"), Value::I32(127));
     assert_eq!(vm.call_by_name("sneg_u8", vec![Value::U32(5)]).expect("vm"), Value::U32(0));
     assert_eq!(vm.call_by_name("wshl_u8", vec![Value::U32(1), Value::U32(8)]).expect("vm"), Value::U32(1));
+    assert_eq!(vm.call_by_name("sshl_u8", vec![Value::U32(1), Value::U32(8)]).expect("vm"), Value::U32(1));
+    assert_eq!(vm.call_by_name("sshr_u8", vec![Value::U32(8), Value::U32(1)]).expect("vm"), Value::U32(4));
+    assert_eq!(jit.call_by_name("sshl_u8", vec![Value::U32(1), Value::U32(8)]).expect("jit"), Value::U32(1));
+    assert_eq!(jit.call_by_name("sshr_u8", vec![Value::U32(8), Value::U32(1)]).expect("jit"), Value::U32(4));
 
     let dir = std::env::temp_dir().join(format!("l07-ws-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -410,12 +416,14 @@ pub fn decimal_suite() -> bool {
         && half_25_hi.round_to(0u32, 0u32).unwrap() == Decimal.from_i64(3i64)
         && r_even.to_string() == "64.92";
     let ok_div = Decimal.from_i64(1i64).checked_div(Decimal.from_i64(3i64), 6u32, 0u32).unwrap().to_string() == "0.333333"
-        && Decimal.from_i64(1i64).checked_div(Decimal.from_i64(0i64), 2u32, 0u32).is_none();
+        && Decimal.from_i64(1i64).checked_div(Decimal.from_i64(0i64), 2u32, 0u32).is_none()
+        && Decimal.from_str("136112946768375385385349842972707284583").unwrap().checked_div(Decimal.from_i64(4i64), 2u32, 0u32).is_none();
+    let ok_norm_add = Decimal.from_str("100000000000000000000000000000000000000").unwrap().checked_add(Decimal.from_scaled(0i128, 1u32).unwrap()).is_some();
     let ok_rej = Decimal.from_str("").is_none()
         && Decimal.from_str("abc").is_none()
         && Decimal.from_str("1.2.3").is_none()
         && Decimal.from_scaled(1i128, 39u32).is_none();
-    exact_add && eq_scales && ok_round && ok_div && ok_rej
+    exact_add && eq_scales && ok_round && ok_div && ok_norm_add && ok_rej
 }
 
 pub fn decimal_overflow_trap() -> Decimal {
@@ -498,6 +506,20 @@ int main(void) {
     let bin = compile_native(&ir.llvm_ir, &dir.join("wide"), &opts, Some(harness)).expect("link");
     assert!(Command::new(&bin.path).status().expect("run").success());
 
+    for (fn_name, ret_ty) in [
+        ("i128_overflow_trap", "void"),
+        ("i128_div0_trap", "void"),
+        ("decimal_overflow_trap", "void"),
+        ("bigint_div0_trap", "int64_t"),
+    ] {
+        let th = format!(
+            "#include <stdint.h>\nextern {ret_ty} {fn_name}(void);\nint main(void) {{ {fn_name}(); return 0; }}\n"
+        );
+        let tbin = compile_native(&ir.llvm_ir, &dir.join(format!("t_{fn_name}")), &opts, Some(&th)).expect("link trap");
+        let tout = Command::new(&tbin.path).output().expect("run trap");
+        assert!(!tout.status.success(), "native O3 {fn_name} must trap");
+    }
+
     let wasm_js = r#"
 const assert = require('node:assert/strict');
 const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
@@ -506,11 +528,17 @@ const e = new WebAssembly.Instance(m).exports;
 assert.equal(e.i128_suite(), 1);
 assert.equal(e.decimal_suite(), 1);
 assert.equal(e.bigint_suite(), 1);
+for (const fn of ['i128_overflow_trap', 'i128_div0_trap', 'decimal_overflow_trap', 'bigint_div0_trap']) {
+    assert.throws(() => e[fn](), WebAssembly.RuntimeError, fn);
+}
 "#;
     let wopts = CodegenOptions {
         target: Target::Wasm32,
         opt_level: OptLevel::Oz,
-        wasm_exports: ["i128_suite", "decimal_suite", "bigint_suite"].map(String::from).to_vec(),
+        wasm_exports: [
+            "i128_suite", "decimal_suite", "bigint_suite",
+            "i128_overflow_trap", "i128_div0_trap", "decimal_overflow_trap", "bigint_div0_trap",
+        ].map(String::from).to_vec(),
         ..Default::default()
     };
     let wir = emit_module(&m, &wopts).expect("wasm ir");

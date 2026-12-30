@@ -30,6 +30,18 @@ freestanding `wasm32` (`Oz`, 0 imports), including the full L07 Raised Bar:
 - Host: `Darwin 27.3.0 arm64` (macOS `27.3.1`)
 - Toolchain: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, `Homebrew clang version 23.1.8`, `node v26.15.1`, `Python 3.15.3`
 
+## Round 2 Fixes Addressing `@l07-reviewer` (#308)
+
+1. **`overflow_elide.rs` soundness (all 4 adversarial traps now trap at `OptLevel::O3`):**
+   - Invalidates `preds_cmp[li]` and any predicate referencing `li` on every local write (including `Bool` overwrites and non-plain/projected writes).
+   - Handles every `Statement` variant exhaustively (`Swap`, `Table*`, `Columns*`, `CapabilityCall`, `Drop`, `StorageLive`/`StorageDead`) and resets `Terminator::Call { dst }` in both analysis and rewrite passes.
+   - In `try_guard_counting_loop`, tracks `all_written_in_body` (including temporaries), rejects reused temporaries written more than once, records only the exact statement chain feeding the single winning `acc_var` update (plus `idx_inc_stmt`), and rejects loops with any `CheckedAdd` outside that chain.
+2. **`Decimal::checked_div` overflow latch (`crates/slime-lower/src/numeric/decimal.rs`):** branches directly to `u_ovf` (exiting the loop with `ovf_flag = true`) when `q10 + d_acc` overflows instead of overwriting `ovf_flag`.
+3. **`Saturating<T>` shifts (`crates/slime-check/src/numeric/mod.rs`):** allows `Ty::Saturating(_)` alongside `Ty::Wrapping(_)` on `<<` / `>>`.
+4. **Strict-mode canonical quiet NaNs (`slime-vm`, `slime-cranelift`, `slime-llvm`):** canonicalizes scalar `FAdd`/`FSub`/`FMul`/`FDiv`/`FFloor`/`FCeil` outputs in strict mode (`!is_fast_math` in LLVM) across VM, Cranelift JIT, native LLVM `O3`, and freestanding Wasm32 `Oz`.
+5. **`Decimal::checked_add` `normalize()` retry (`crates/slime-lower/src/numeric/decimal.rs`):** retries `dec_try_add_sub` after normalizing both operands on overflow, matching `slime-math`.
+6. **Non-blocking notes addressed:** removed dead `IntTy::I128 | IntTy::U128 => 64` arm in `crates/slime-lower/src/text/mod.rs:709`; added Z3 `wrap_mul(a, b) / a == b` check-formula proofs across `32`/`64`/`128` bits (`102/102` `unsat`); added isolated native `O3` subprocess and Wasm32 `Oz` `WebAssembly.RuntimeError` trap assertions for `i128_overflow_trap`, `i128_div0_trap`, `decimal_overflow_trap`, and `bigint_div0_trap`.
+
 ## Before / After Failing-First Proof
 
 - Baseline failing tests committed in `f8e7393b` before Phase 1 fixes:
@@ -44,7 +56,7 @@ freestanding `wasm32` (`Oz`, 0 imports), including the full L07 Raised Bar:
 python3 docs/v0.1.0/evidence/orders/L07/verify_numerics_z3.py
 ```
 
-- Observed: `96/96` theorems `PROVED ... (unsat)`, ending with `ALL Z3 PROOFS UNSAT (PASSED)` (checked/wrapping/saturating/shift/rotate/cast roundtrips across 8, 16, 32, 64, and 128 bits, plus truncating div/rem identity and uniqueness).
+- Observed: `102/102` theorems `PROVED ... (unsat)`, ending with `ALL Z3 PROOFS UNSAT (PASSED)` (checked/wrapping/saturating/shift/rotate/cast roundtrips across 8, 16, 32, 64, and 128 bits, `wrap_mul(a, b) / a == b` overflow-check equivalence across 32/64/128 bits, plus truncating div/rem identity and uniqueness).
 
 MPFR 4.2.2 1024-bit sweeps (standalone C harnesses linked against `crates/slime-llvm/src/wasm_math/cr`):
 
@@ -70,18 +82,18 @@ cargo test --locked -p slime-math --test l07_raised_bar_math half_rust_c_native_
 cargo test --locked -p slime-lower --test l07_numerics_model l07_bench_checked_vs_unchecked_kernels -- --ignored --nocapture
 ```
 
-Native LLVM `O3`, `n = 20_000_000`, 5 interleaved runs (`2a1ae6f3`):
+Native LLVM `O3`, `n = 20_000_000`, 5 interleaved runs (Round 2):
 
 | Run | `sum_checked` | `sum_unchecked` | Delta | `xor_checked` | `xor_unchecked` | Delta |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 7.800 ms | 7.817 ms | -0.22% | 1.742 ms | 1.742 ms | 0.00% |
-| 1 | 7.830 ms | 7.876 ms | -0.58% | 1.774 ms | 1.773 ms | +0.06% |
-| 2 | 7.998 ms | 8.218 ms | -2.68% | 1.839 ms | 1.839 ms | -0.00% |
-| 3 | 8.255 ms | 8.192 ms | +0.77% | 1.752 ms | 1.751 ms | +0.06% |
-| 4 | 7.846 ms | 8.056 ms | -2.61% | 1.771 ms | 1.771 ms | 0.00% |
+| 0 | 8.321 ms | 7.846 ms | +6.05% | 1.752 ms | 1.818 ms | -3.63% |
+| 1 | 7.962 ms | 7.894 ms | +0.86% | 1.760 ms | 1.760 ms | -0.00% |
+| 2 | 7.871 ms | 7.858 ms | +0.17% | 1.743 ms | 1.742 ms | +0.06% |
+| 3 | 7.818 ms | 7.812 ms | +0.08% | 1.748 ms | 1.750 ms | -0.11% |
+| 4 | 7.821 ms | 7.795 ms | +0.33% | 1.769 ms | 1.748 ms | +1.20% |
 
-- Median deltas: **`-0.58%`** (`sum_checked`) and **`0.00%`** (`xor_checked`), well within the Raised Bar `<= 3%` limit.
-- Trap preservation verified by `l07_overflow_elide_preserves_traps_on_overflow_and_negative_inputs` across overflowing and negative inputs.
+- Median deltas: **`+0.33%`** (`sum_checked`) and **`0.00%`** (`xor_checked`), well within the Raised Bar `<= 3%` limit.
+- Trap preservation verified by `l07_overflow_elide_preserves_traps_on_overflow_and_negative_inputs` and `l07_round2_overflow_elide_and_strict_canon_nan_regressions` (`stale_pred`, `swap_overwrite`, `call_overwrite`, `loop_dead_wider_add`).
 
 ## Verification Commands & Results
 
@@ -98,7 +110,7 @@ git diff --check origin/v0.1.0/integration..HEAD
 ```
 
 - `slime-math`: `correctness` 4/4, `l07_mpfr_regressions` 2/2, `l07_raised_bar_math` 5/5.
-- `slime-lower`: `float_contract` 1/1, `gpu_lanes` 8/8, `integer_contract` 3/3, `integer_conversions` 2/2, `l07_numerics_model` 7/7 (+1 ignored benchmark run explicitly above), `l07_raised_bar` 3/3 (all 65,536 `f16`/`bf16` bits, all 65,536 `i8`/`u8` `Wrapping`/`Saturating` pairs, `i128`/`u128`/`Decimal`/`BigInt` parity + traps on VM, Cranelift JIT, native LLVM `O3`, and freestanding Wasm32 `Oz` with 0 imports), `math_parity` 2/2, `numeric` 2/2, `vector_math` 4/4, `word_fuzz` 7/7, `wrapping_fold` 1/1.
+- `slime-lower`: `float_contract` 1/1, `gpu_lanes` 8/8, `integer_contract` 3/3, `integer_conversions` 2/2, `l07_numerics_model` 8/8 (+1 ignored benchmark run explicitly above), `l07_raised_bar` 3/3 (all 65,536 `f16`/`bf16` bits, all 65,536 `i8`/`u8` `Wrapping`/`Saturating` pairs + `Saturating<u8>` shifts, `i128`/`u128`/`Decimal`/`BigInt` parity + `Decimal` div-overflow & add-normalize regressions + all 4 traps on VM, Cranelift JIT, isolated native LLVM `O3` subprocesses, and freestanding Wasm32 `Oz` `WebAssembly.RuntimeError` with 0 imports), `math_parity` 2/2, `numeric` 2/2, `vector_math` 4/4, `word_fuzz` 7/7, `wrapping_fold` 1/1.
 - `slime-check`: all unit and integration suites green including `h08_module_layout` (`ty.rs` = 1,491 lines).
 - `slime-cranelift --test differential`: 15/15 passed.
 - `slime-llvm --test differential`: 15/15 passed.
@@ -126,4 +138,4 @@ python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 
 - Verified on macOS ARM64 (`Darwin 27.3.0`); Linux x86-64, Windows x86-64, Linux ARM64, macOS x86-64, and physical GPU (Metal/Vulkan/D3D12/WebGPU) matrix runs remain for the cross-platform/device scorecard campaigns (`A01`–`A04`, `A14`, `A17`, `A32`).
 - Checked-vs-unchecked timing delta is measured on the two `l07_bench_checked_vs_unchecked_kernels` loops (`sum_checked`, `xor_checked`); the full 60-kernel Rust comparison (`A33`) and 100k-program language conformance fuzz campaign (`A03`) remain open for later scorecard orders.
-- Standalone `Decimal` and `BigInt` LLVM IR/Wasm32 trap tests currently prove traps on VM and Cranelift JIT (`i128_overflow_trap`, `i128_div0_trap`, `decimal_overflow_trap`, `bigint_div0_trap`) while native LLVM `O3` and Wasm32 `Oz` execute the full non-trapping suites (traps terminate the host process unless forked/isolated).
+- Direct `i128`/`u128` -> `f16`/`bf16` conversion is not yet lowered (`half_float.rs:581` / `wide128_methods.rs` — narrow through `i64`/`u64` or add wide-to-f64 helper in a follow-up).

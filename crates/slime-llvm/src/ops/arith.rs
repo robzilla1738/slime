@@ -256,25 +256,16 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = {} {} {}, {}", out, insn, lty, l, sh_amt);
                 out
             }
-            BinOp::FAdd => {
+            BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv => {
+                let insn = match op {
+                    BinOp::FAdd => "fadd",
+                    BinOp::FSub => "fsub",
+                    BinOp::FMul => "fmul",
+                    _ => "fdiv",
+                };
                 let ff = self.fp_flags();
-                let _ = writeln!(self.out, "  {} = fadd{} {} {}, {}", out, ff, lty, l, r);
-                out
-            }
-            BinOp::FSub => {
-                let ff = self.fp_flags();
-                let _ = writeln!(self.out, "  {} = fsub{} {} {}, {}", out, ff, lty, l, r);
-                out
-            }
-            BinOp::FMul => {
-                let ff = self.fp_flags();
-                let _ = writeln!(self.out, "  {} = fmul{} {} {}, {}", out, ff, lty, l, r);
-                out
-            }
-            BinOp::FDiv => {
-                let ff = self.fp_flags();
-                let _ = writeln!(self.out, "  {} = fdiv{} {} {}, {}", out, ff, lty, l, r);
-                out
+                let _ = writeln!(self.out, "  {out} = {insn}{ff} {lty} {l}, {r}");
+                if self.f.is_fast_math { out } else { self.emit_canon_nan(&lty, *lt == Type::F32, &out) }
             }
             BinOp::FAtan2 => {
                 let ff = self.fp_flags();
@@ -608,7 +599,7 @@ impl<'a> FnEmitter<'a> {
                 };
                 let width = if *t == Type::F32 { "f32" } else { "f64" };
                 let _ = writeln!(self.out, "  {out} = call {lty} @llvm.{name}.{width}({lty} {v})");
-                if op == UnOp::FSqrt {
+                if op == UnOp::FSqrt || (!self.f.is_fast_math && matches!(op, UnOp::FFloor | UnOp::FCeil)) {
                     self.emit_canon_nan(&lty, *t == Type::F32, &out)
                 } else {
                     out

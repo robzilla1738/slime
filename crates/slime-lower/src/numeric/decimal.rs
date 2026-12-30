@@ -313,7 +313,7 @@ impl MirLowerCtx<'_> {
         )
     }
 
-    pub(crate) fn dec_add_sub(&mut self, bc: &mut BodyCtx, a: Operand, b: Operand, is_sub: bool, span: MirSpan) -> Operand {
+    fn dec_try_add_sub(&mut self, bc: &mut BodyCtx, a: Operand, b: Operand, is_sub: bool, span: MirSpan) -> Operand {
         let sid = self.ensure_wide128_struct();
         let did = self.ensure_decimal_struct();
         let eid = self.ensure_option_enum(Type::Struct(did));
@@ -371,6 +371,26 @@ impl MirLowerCtx<'_> {
                         opt_some(bc, eid, dec, span)
                     },
                 )
+            },
+        )
+    }
+
+    pub(crate) fn dec_add_sub(&mut self, bc: &mut BodyCtx, a: Operand, b: Operand, is_sub: bool, span: MirSpan) -> Operand {
+        let did = self.ensure_decimal_struct();
+        let eid = self.ensure_option_enum(Type::Struct(did));
+        let first = self.dec_try_add_sub(bc, a.clone(), b.clone(), is_sub, span);
+        let first_loc = bc.value_local(first, Type::Enum(eid), span);
+        let tag = bc.value(Type::U32, Rvalue::EnumTag(Place::local(first_loc)), span);
+        let ok = binary(bc, Type::Bool, BinOp::Eq, tag, word(1), span);
+        bc.select_operand(
+            Type::Enum(eid),
+            ok,
+            span,
+            |_| Operand::Copy(Place::local(first_loc)),
+            |bc| {
+                let na = self.dec_normalize(bc, a.clone(), span);
+                let nb = self.dec_normalize(bc, b.clone(), span);
+                self.dec_try_add_sub(bc, na, nb, is_sub, span)
             },
         )
     }
@@ -522,7 +542,9 @@ impl MirLowerCtx<'_> {
                 bc.jumps(mh);
                 bc.cur_block = m_done;
                 let (nq, qov2) = self.w128_checked_arith(bc, "add", q10, Operand::copy_local(d_acc), false, span);
-                bc.emit(Statement::Assign { place: Place::local(ovf_flag), rvalue: Rvalue::Use(qov2), span });
+                let u_add_ok = bc.func.add_block();
+                bc.fork(qov2, u_ovf, u_add_ok, span);
+                bc.cur_block = u_add_ok;
                 bc.emit(Statement::Assign { place: Place::local(q), rvalue: Rvalue::Use(nq), span });
                 bc.emit(Statement::Assign { place: Place::local(r), rvalue: Rvalue::Use(Operand::copy_local(r_acc)), span });
                 let nst = binary(bc, Type::U32, BinOp::CheckedSub, Operand::copy_local(steps), word(1), span);

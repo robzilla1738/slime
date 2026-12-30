@@ -60,6 +60,30 @@ def verify_width(bits: int) -> None:
             f"i{bits}_checked_mul_min_neg1_ovf",
             z3.And(ai == s_min, bi == -1, z3.Not(ovf_math)),
         )
+        # Prove the `wrap_mul(a, b) / a == b` check formula used by `w128_checked_arith`
+        # over two's-complement modulo 2^bits arithmetic (signed: excluding a == 0,
+        # b == 0, (a, b) == (MIN, -1), (b, a) == (MIN, -1)).
+        modulus = 1 << bits
+        half = 1 << (bits - 1)
+        s_wrap = ((ai * bi) + half) % modulus - half
+        s_q = z3.Int(f"sq_{bits}")
+        s_r = z3.Int(f"sr_{bits}")
+        s_trunc = z3.And(
+            ai != 0,
+            s_wrap == ai * s_q + s_r,
+            z3.If(ai > 0, z3.And(s_r > -ai, s_r < ai), z3.And(s_r > ai, s_r < -ai)),
+            z3.Or(s_r == 0, z3.And(s_wrap > 0, s_r > 0), z3.And(s_wrap < 0, s_r < 0)),
+        )
+        s_guard = z3.And(
+            ai != 0,
+            bi != 0,
+            z3.Not(z3.And(ai == s_min, bi == -1)),
+            z3.Not(z3.And(bi == s_min, ai == -1)),
+        )
+        prove_unsat(
+            f"i{bits}_checked_mul_div_check_formula",
+            z3.And(in_range, s_guard, s_trunc, (s_q != bi) != ovf_math),
+        )
 
     # Signed div/rem overflow iff a == MIN && b == -1 (excluding b == 0).
     sdiv_ovf = z3.And(b != 0, z3.Not(z3.BVSDivNoOverflow(a, b)))
@@ -107,6 +131,13 @@ def verify_width(bits: int) -> None:
         u_in = z3.And(ua_i >= 0, ua_i <= u_max, ub_i >= 0, ub_i <= u_max)
         prove_unsat(f"u{bits}_checked_mul_zero_safe", z3.And(u_in, ub_i == 0, ua_i * ub_i > u_max))
         prove_unsat(f"u{bits}_checked_mul_one_safe", z3.And(u_in, ub_i == 1, ua_i * ub_i > u_max))
+        u_mod = 1 << bits
+        u_wrap = (ua_i * ub_i) % u_mod
+        u_q = u_wrap / ua_i
+        prove_unsat(
+            f"u{bits}_checked_mul_div_check_formula",
+            z3.And(u_in, ua_i != 0, ub_i != 0, (u_q != ub_i) != (ua_i * ub_i > u_max)),
+        )
 
     uadd_sat_impl = z3.If(z3.Not(z3.BVAddNoOverflow(a, b, False)), z3.BitVecVal(u_max, bits), a + b)
     prove_unsat(
