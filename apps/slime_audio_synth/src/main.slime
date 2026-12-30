@@ -1,0 +1,360 @@
+//! Reusable-graph `@realtime` 8-voice polyphonic stereo synthesizer cartridge.
+//!
+//! Shares one Slime DSP core (`audio_graph` + `audio_biquad`) across CLAP 1.2,
+//! browser `AudioWorklet`, and standalone native C11 hosts.
+
+use audio_biquad.Adsr
+use audio_graph.CompiledGraph
+use audio_graph.ERR_NONE
+use audio_graph.GraphEdgeDesc
+use audio_graph.GraphNodeDesc
+use audio_graph.GraphState
+use audio_graph.NODE_BIQUAD_LP
+use audio_graph.NODE_CROSSFADE
+use audio_graph.NODE_DELAY
+use audio_graph.NODE_GAIN
+use audio_graph.NODE_OSC
+use audio_graph.NODE_OUTPUT_L
+use audio_graph.NODE_OUTPUT_R
+use audio_graph.NODE_SATURATOR
+use audio_graph.NO_PARAM
+use audio_graph.clamp_f32
+use audio_graph.compile_graph
+use audio_graph.empty_graph_desc
+use audio_graph.init_graph_state
+use audio_graph.is_finite_f32
+use audio_graph.step_graph_frame_at_sr
+
+pub const TWO_PI: f32 = 6.283185307179586f32
+
+@copy
+pub struct DspCmd {
+    pub kind: u32,
+    pub channel: u32,
+    pub key: u32,
+    pub velocity: f32,
+}
+
+@copy
+pub struct DspParams {
+    pub cutoff: f32,
+    pub resonance: f32,
+    pub drive: f32,
+    pub delay_ms: f32,
+    pub delay_mix: f32,
+    pub gain: f32,
+    pub waveform: u32,
+    pub pan: f32,
+}
+
+@copy
+pub struct Voice {
+    pub phase: f32,
+    pub freq: f32,
+    pub amp: f32,
+    pub gate: u32,
+    pub key: u32,
+    pub env: Adsr,
+}
+
+@copy
+pub struct DspState {
+    pub graph: CompiledGraph,
+    pub graph_state: GraphState,
+    pub voices: [Voice; 8],
+    pub active_voices: u32,
+    pub sample_rate: f32,
+}
+
+@realtime
+fn build_synth_graph(sample_rate: f32) -> CompiledGraph {
+    let mut g = empty_graph_desc()
+    g.node_count = 9u32
+    g.nodes[0usize] = GraphNodeDesc { kind: NODE_OSC, param_slot: NO_PARAM, aux_param_slot: NO_PARAM, value: 0.0f32, aux: 0.0f32 }
+    g.nodes[1usize] = GraphNodeDesc { kind: NODE_BIQUAD_LP, param_slot: 0u32, aux_param_slot: 1u32, value: 0.98f32, aux: 0.707f32 }
+    g.nodes[2usize] = GraphNodeDesc { kind: NODE_SATURATOR, param_slot: 2u32, aux_param_slot: NO_PARAM, value: 1.0f32, aux: 0.0f32 }
+    g.nodes[3usize] = GraphNodeDesc { kind: NODE_DELAY, param_slot: 3u32, aux_param_slot: NO_PARAM, value: 0.0f32, aux: 0.35f32 }
+    g.nodes[4usize] = GraphNodeDesc { kind: NODE_CROSSFADE, param_slot: 4u32, aux_param_slot: NO_PARAM, value: 0.0f32, aux: 0.0f32 }
+    g.nodes[5usize] = GraphNodeDesc { kind: NODE_GAIN, param_slot: 5u32, aux_param_slot: NO_PARAM, value: 0.72f32, aux: 0.0f32 }
+    g.nodes[6usize] = GraphNodeDesc { kind: NODE_GAIN, param_slot: 6u32, aux_param_slot: NO_PARAM, value: 0.72f32, aux: 0.0f32 }
+    g.nodes[7usize] = GraphNodeDesc { kind: NODE_OUTPUT_L, param_slot: NO_PARAM, aux_param_slot: NO_PARAM, value: 0.0f32, aux: 0.0f32 }
+    g.nodes[8usize] = GraphNodeDesc { kind: NODE_OUTPUT_R, param_slot: NO_PARAM, aux_param_slot: NO_PARAM, value: 0.0f32, aux: 0.0f32 }
+
+    g.edge_count = 9u32
+    g.edges[0usize] = GraphEdgeDesc { from_node: 0u32, to_node: 1u32, to_port: 0u32 }
+    g.edges[1usize] = GraphEdgeDesc { from_node: 1u32, to_node: 2u32, to_port: 0u32 }
+    g.edges[2usize] = GraphEdgeDesc { from_node: 2u32, to_node: 3u32, to_port: 0u32 }
+    g.edges[3usize] = GraphEdgeDesc { from_node: 2u32, to_node: 4u32, to_port: 0u32 }
+    g.edges[4usize] = GraphEdgeDesc { from_node: 3u32, to_node: 4u32, to_port: 1u32 }
+    g.edges[5usize] = GraphEdgeDesc { from_node: 4u32, to_node: 5u32, to_port: 0u32 }
+    g.edges[6usize] = GraphEdgeDesc { from_node: 4u32, to_node: 6u32, to_port: 0u32 }
+    g.edges[7usize] = GraphEdgeDesc { from_node: 5u32, to_node: 7u32, to_port: 0u32 }
+    g.edges[8usize] = GraphEdgeDesc { from_node: 6u32, to_node: 8u32, to_port: 0u32 }
+    compile_graph(g, sample_rate)
+}
+
+@realtime
+fn midi_note_to_hz(key: u32) -> f32 {
+    440.0f32 * pow(2.0f32, (key.to_f32() - 69.0f32) / 12.0f32)
+}
+
+@realtime
+fn osc_sample(waveform: u32, phase: f32) -> f32 {
+    if waveform == 0u32 {
+        sin(phase * TWO_PI)
+    } else if waveform == 1u32 {
+        phase * 2.0f32 - 1.0f32
+    } else if waveform == 2u32 {
+        if phase < 0.5f32 { phase * 4.0f32 - 1.0f32 } else { 3.0f32 - phase * 4.0f32 }
+    } else {
+        if phase < 0.5f32 { 1.0f32 } else { -1.0f32 }
+    }
+}
+
+@realtime
+fn idle_voice(sr: f32) -> Voice {
+    Voice {
+        phase: 0.0f32,
+        freq: 440.0f32,
+        amp: 0.0f32,
+        gate: 0u32,
+        key: 0u32,
+        env: Adsr {
+            stage: 0u32,
+            level: 0.0f32,
+            attack_rate: 1.0f32 / (0.005f32 * sr),
+            decay_rate: 0.25f32 / (0.08f32 * sr),
+            sustain: 0.75f32,
+            release_rate: 0.75f32 / (0.12f32 * sr),
+        },
+    }
+}
+
+@realtime
+@export("dsp_default_params")
+pub fn dsp_default_params() -> DspParams {
+    DspParams {
+        cutoff: 0.96f32,
+        resonance: 0.707f32,
+        drive: 1.0f32,
+        delay_ms: 0.0f32,
+        delay_mix: 0.0f32,
+        gain: 0.72f32,
+        waveform: 0u32,
+        pan: 0.5f32,
+    }
+}
+
+@realtime
+@export("dsp_min_params")
+pub fn dsp_min_params() -> DspParams {
+    DspParams {
+        cutoff: 0.04f32,
+        resonance: 0.1f32,
+        drive: 0.5f32,
+        delay_ms: 0.0f32,
+        delay_mix: 0.0f32,
+        gain: 0.0f32,
+        waveform: 0u32,
+        pan: 0.0f32,
+    }
+}
+
+@realtime
+@export("dsp_max_params")
+pub fn dsp_max_params() -> DspParams {
+    DspParams {
+        cutoff: 0.99f32,
+        resonance: 6.0f32,
+        drive: 3.0f32,
+        delay_ms: 10.0f32,
+        delay_mix: 1.0f32,
+        gain: 1.0f32,
+        waveform: 3u32,
+        pan: 1.0f32,
+    }
+}
+
+@realtime
+@export("dsp_init")
+pub fn dsp_init(sample_rate: f32) -> DspState {
+    let sr = if sample_rate >= 8000.0f32 && sample_rate <= 192000.0f32 {
+        sample_rate
+    } else {
+        48000.0f32
+    }
+    let v = idle_voice(sr)
+    DspState {
+        graph: build_synth_graph(sr),
+        graph_state: init_graph_state(sr),
+        voices: [v; 8],
+        active_voices: 0u32,
+        sample_rate: sr,
+    }
+}
+
+@realtime
+@export("dsp_event")
+pub fn dsp_event(mut state: DspState, cmd: DspCmd, sample_rate: f32) {
+    let sr = if sample_rate >= 8000.0f32 && sample_rate <= 192000.0f32 {
+        sample_rate
+    } else {
+        48000.0f32
+    }
+    if cmd.kind == 0u32 {
+        if cmd.key > 127u32 || !is_finite_f32(cmd.velocity) {
+            return
+        }
+        let vel = clamp_f32(cmd.velocity, 0.0f32, 1.0f32)
+        if !(vel > 0.0f32) {
+            return
+        }
+        let mut slot = 0usize
+        let mut found = false
+        for i in 0usize..8usize {
+            if !found && state.voices[i].gate != 0u32 && state.voices[i].key == cmd.key {
+                slot = i
+                found = true
+            }
+        }
+        if !found {
+            for i in 0usize..8usize {
+                if !found && state.voices[i].env.stage == 0u32 {
+                    slot = i
+                    found = true
+                }
+            }
+        }
+        if !found {
+            let mut min_env = state.voices[0usize].env.level
+            for i in 1usize..8usize {
+                if state.voices[i].env.level < min_env {
+                    min_env = state.voices[i].env.level
+                    slot = i
+                }
+            }
+        }
+        state.voices[slot].freq = clamp_f32(midi_note_to_hz(cmd.key), 20.0f32, sr * 0.44f32)
+        state.voices[slot].amp = vel
+        state.voices[slot].gate = 1u32
+        state.voices[slot].key = cmd.key
+        state.voices[slot].env.stage = 1u32
+        state.voices[slot].env.attack_rate = 1.0f32 / (0.005f32 * sr)
+        state.voices[slot].env.decay_rate = 0.25f32 / (0.08f32 * sr)
+        state.voices[slot].env.sustain = 0.75f32
+        state.voices[slot].env.release_rate = 0.75f32 / (0.12f32 * sr)
+    } else if cmd.kind == 1u32 {
+        for i in 0usize..8usize {
+            if state.voices[i].gate != 0u32 && (cmd.key == 0xFFFFFFFFu32 || state.voices[i].key == cmd.key) {
+                state.voices[i].gate = 0u32
+                state.voices[i].env.stage = 4u32
+            }
+        }
+    } else if cmd.kind == 3u32 {
+        let v = idle_voice(sr)
+        state.voices = [v; 8]
+        state.graph_state = init_graph_state(sr)
+        state.active_voices = 0u32
+    }
+}
+
+@realtime
+@export("dsp_process")
+pub fn dsp_process(
+    mut state: DspState,
+    params: DspParams,
+    sample_rate: f32,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    let sr = if sample_rate >= 8000.0f32 && sample_rate <= 192000.0f32 {
+        sample_rate
+    } else if state.sample_rate >= 8000.0f32 && state.sample_rate <= 192000.0f32 {
+        state.sample_rate
+    } else {
+        48000.0f32
+    }
+    let dt = 1.0f32 / sr
+    let gain = clamp_f32(params.gain, 0.0f32, 1.0f32)
+    let pan = clamp_f32(params.pan, 0.0f32, 1.0f32)
+    let gparams = [
+        clamp_f32(params.cutoff, 0.04f32, 0.99f32),
+        clamp_f32(params.resonance, 0.1f32, 6.0f32),
+        clamp_f32(params.drive, 0.5f32, 3.0f32),
+        clamp_f32(params.delay_ms, 0.0f32, 10.0f32),
+        clamp_f32(params.delay_mix, 0.0f32, 1.0f32),
+        gain * (1.0f32 - pan) * 1.4142135f32,
+        gain * pan * 1.4142135f32,
+        0.0f32,
+    ]
+    let frames = if left.len() < right.len() { left.len() } else { right.len() }
+    let mut active = 0u32
+    for i in 0usize..frames {
+        let mut mix = 0.0f32
+        active = 0u32
+        for v in 0usize..8usize {
+            let env = state.voices[v].env.step()
+            if env > 0.00001f32 {
+                active = active + 1u32
+                mix = mix + osc_sample(params.waveform, state.voices[v].phase) * state.voices[v].amp * env
+                let next_p = state.voices[v].phase + state.voices[v].freq * dt
+                state.voices[v].phase = if next_p >= 1.0f32 { next_p - 1.0f32 } else { next_p }
+            }
+        }
+        step_graph_frame_at_sr(state.graph, mut state.graph_state, gparams, sr, 0.0f32, 0.0f32, mix * 0.25f32)
+        left[i] = state.graph_state.out_l
+        right[i] = state.graph_state.out_r
+    }
+    state.active_voices = active
+}
+
+test "synth graph compiles, stays silent when idle, and renders 440 Hz tone" {
+    let mut st = dsp_init(48000.0f32)
+    assert st.graph.error_code == ERR_NONE
+    let params = dsp_default_params()
+    let mut l = [0.0f32; 128]
+    let mut r = [0.0f32; 128]
+    dsp_process(mut st, params, 48000.0f32, mut l, mut r)
+    for i in 0usize..128usize {
+        assert l[i] == 0.0f32 && r[i] == 0.0f32
+    }
+
+    dsp_event(mut st, DspCmd { kind: 0u32, channel: 0u32, key: 69u32, velocity: 1.0f32 }, 48000.0f32)
+    dsp_process(mut st, params, 48000.0f32, mut l, mut r)
+    let mut peak = 0.0f32
+    for i in 0usize..128usize {
+        assert abs(l[i] - r[i]) < 1e-6f32
+        let a = abs(l[i])
+        if a > peak { peak = a }
+    }
+    assert peak > 0.05f32 && peak <= 1.0f32
+}
+
+test "synth rejects non-finite velocity and honors live sample rate" {
+    let mut st = dsp_init(48000.0f32)
+    let nan = 0.0f32 / 0.0f32
+    let inf = 1.0f32 / 0.0f32
+    dsp_event(mut st, DspCmd { kind: 0u32, channel: 0u32, key: 69u32, velocity: nan }, 48000.0f32)
+    dsp_event(mut st, DspCmd { kind: 0u32, channel: 0u32, key: 69u32, velocity: inf }, 48000.0f32)
+    let mut l = [0.0f32; 128]
+    let mut r = [0.0f32; 128]
+    dsp_process(mut st, dsp_default_params(), 48000.0f32, mut l, mut r)
+    assert l[0usize] == 0.0f32 && r[0usize] == 0.0f32
+
+    let mut st2 = dsp_init(48000.0f32)
+    let mut p = dsp_default_params()
+    p.cutoff = 0.96f32
+    p.delay_ms = 2.0f32
+    p.delay_mix = 1.0f32
+    dsp_event(mut st2, DspCmd { kind: 0u32, channel: 0u32, key: 69u32, velocity: 1.0f32 }, 96000.0f32)
+    let mut wet_l = [0.0f32; 256]
+    let mut wet_r = [0.0f32; 256]
+    dsp_process(mut st2, p, 96000.0f32, mut wet_l, mut wet_r)
+    let mut first_wet = 0usize
+    for i in 0usize..256usize {
+        if first_wet == 0usize && abs(wet_l[i]) > 1e-4f32 {
+            first_wet = i
+        }
+    }
+    assert first_wet >= 188usize && first_wet <= 200usize
+}

@@ -1,0 +1,240 @@
+//! Reusable-graph `@realtime` stereo audio effect cartridge.
+//!
+//! Signal chain compiled off-callback in `dsp_init`:
+//! `IN_L/R -> BIQUAD_LP -> SATURATOR -> DELAY -> CROSSFADE(dry/wet) -> GAIN -> OUT_L/R`.
+
+use audio_graph.CompiledGraph
+use audio_graph.ERR_NONE
+use audio_graph.GraphEdgeDesc
+use audio_graph.GraphNodeDesc
+use audio_graph.GraphState
+use audio_graph.NODE_BIQUAD_LP
+use audio_graph.NODE_CROSSFADE
+use audio_graph.NODE_DELAY
+use audio_graph.NODE_GAIN
+use audio_graph.NODE_INPUT_L
+use audio_graph.NODE_INPUT_R
+use audio_graph.NODE_OUTPUT_L
+use audio_graph.NODE_OUTPUT_R
+use audio_graph.NODE_SATURATOR
+use audio_graph.NO_PARAM
+use audio_graph.clamp_f32
+use audio_graph.compile_graph
+use audio_graph.empty_graph_desc
+use audio_graph.init_graph_state
+use audio_graph.is_finite_f32
+use audio_graph.step_graph_frame_at_sr
+
+@copy
+pub struct DspParams {
+    pub cutoff: f32,
+    pub resonance: f32,
+    pub drive: f32,
+    pub delay_ms: f32,
+    pub delay_mix: f32,
+    pub gain: f32,
+}
+
+@copy
+pub struct DspState {
+    pub graph: CompiledGraph,
+    pub graph_state: GraphState,
+    pub sample_rate: f32,
+}
+
+@realtime
+fn build_fx_graph(sample_rate: f32) -> CompiledGraph {
+    let mut g = empty_graph_desc()
+    g.node_count = 14u32
+    // Left channel: 0=IN_L, 1=LP_L, 2=SAT_L, 3=DELAY_L, 4=MIX_L, 5=GAIN_L, 6=OUT_L
+    g.nodes[0usize] = GraphNodeDesc { kind: NODE_INPUT_L, param_slot: NO_PARAM, aux_param_slot: NO_PARAM, value: 0.0f32, aux: 0.0f32 }
+    g.nodes[1usize] = GraphNodeDesc { kind: NODE_BIQUAD_LP, param_slot: 0u32, aux_param_slot: 1u32, value: 0.90f32, aux: 0.707f32 }
+    g.nodes[2usize] = GraphNodeDesc { kind: NODE_SATURATOR, param_slot: 2u32, aux_param_slot: NO_PARAM, value: 1.0f32, aux: 0.0f32 }
+    g.nodes[3usize] = GraphNodeDesc { kind: NODE_DELAY, param_slot: 3u32, aux_param_slot: NO_PARAM, value: 2.0f32, aux: 0.35f32 }
+    g.nodes[4usize] = GraphNodeDesc { kind: NODE_CROSSFADE, param_slot: 4u32, aux_param_slot: NO_PARAM, value: 0.25f32, aux: 0.0f32 }
+    g.nodes[5usize] = GraphNodeDesc { kind: NODE_GAIN, param_slot: 5u32, aux_param_slot: NO_PARAM, value: 1.0f32, aux: 0.0f32 }
+    g.nodes[6usize] = GraphNodeDesc { kind: NODE_OUTPUT_L, param_slot: NO_PARAM, aux_param_slot: NO_PARAM, value: 0.0f32, aux: 0.0f32 }
+    // Right channel: 7=IN_R, 8=LP_R, 9=SAT_R, 10=DELAY_R, 11=MIX_R, 12=GAIN_R, 13=OUT_R
+    g.nodes[7usize] = GraphNodeDesc { kind: NODE_INPUT_R, param_slot: NO_PARAM, aux_param_slot: NO_PARAM, value: 0.0f32, aux: 0.0f32 }
+    g.nodes[8usize] = GraphNodeDesc { kind: NODE_BIQUAD_LP, param_slot: 0u32, aux_param_slot: 1u32, value: 0.90f32, aux: 0.707f32 }
+    g.nodes[9usize] = GraphNodeDesc { kind: NODE_SATURATOR, param_slot: 2u32, aux_param_slot: NO_PARAM, value: 1.0f32, aux: 0.0f32 }
+    g.nodes[10usize] = GraphNodeDesc { kind: NODE_DELAY, param_slot: 3u32, aux_param_slot: NO_PARAM, value: 2.0f32, aux: 0.35f32 }
+    g.nodes[11usize] = GraphNodeDesc { kind: NODE_CROSSFADE, param_slot: 4u32, aux_param_slot: NO_PARAM, value: 0.25f32, aux: 0.0f32 }
+    g.nodes[12usize] = GraphNodeDesc { kind: NODE_GAIN, param_slot: 5u32, aux_param_slot: NO_PARAM, value: 1.0f32, aux: 0.0f32 }
+    g.nodes[13usize] = GraphNodeDesc { kind: NODE_OUTPUT_R, param_slot: NO_PARAM, aux_param_slot: NO_PARAM, value: 0.0f32, aux: 0.0f32 }
+
+    g.edge_count = 14u32
+    g.edges[0usize] = GraphEdgeDesc { from_node: 0u32, to_node: 1u32, to_port: 0u32 }
+    g.edges[1usize] = GraphEdgeDesc { from_node: 1u32, to_node: 2u32, to_port: 0u32 }
+    g.edges[2usize] = GraphEdgeDesc { from_node: 2u32, to_node: 3u32, to_port: 0u32 }
+    g.edges[3usize] = GraphEdgeDesc { from_node: 2u32, to_node: 4u32, to_port: 0u32 }
+    g.edges[4usize] = GraphEdgeDesc { from_node: 3u32, to_node: 4u32, to_port: 1u32 }
+    g.edges[5usize] = GraphEdgeDesc { from_node: 4u32, to_node: 5u32, to_port: 0u32 }
+    g.edges[6usize] = GraphEdgeDesc { from_node: 5u32, to_node: 6u32, to_port: 0u32 }
+    g.edges[7usize] = GraphEdgeDesc { from_node: 7u32, to_node: 8u32, to_port: 0u32 }
+    g.edges[8usize] = GraphEdgeDesc { from_node: 8u32, to_node: 9u32, to_port: 0u32 }
+    g.edges[9usize] = GraphEdgeDesc { from_node: 9u32, to_node: 10u32, to_port: 0u32 }
+    g.edges[10usize] = GraphEdgeDesc { from_node: 9u32, to_node: 11u32, to_port: 0u32 }
+    g.edges[11usize] = GraphEdgeDesc { from_node: 10u32, to_node: 11u32, to_port: 1u32 }
+    g.edges[12usize] = GraphEdgeDesc { from_node: 11u32, to_node: 12u32, to_port: 0u32 }
+    g.edges[13usize] = GraphEdgeDesc { from_node: 12u32, to_node: 13u32, to_port: 0u32 }
+    compile_graph(g, sample_rate)
+}
+
+@realtime
+@export("dsp_default_params")
+pub fn dsp_default_params() -> DspParams {
+    DspParams {
+        cutoff: 0.90f32,
+        resonance: 0.707f32,
+        drive: 1.0f32,
+        delay_ms: 2.0f32,
+        delay_mix: 0.25f32,
+        gain: 1.0f32,
+    }
+}
+
+@realtime
+@export("dsp_min_params")
+pub fn dsp_min_params() -> DspParams {
+    DspParams {
+        cutoff: 0.04f32,
+        resonance: 0.1f32,
+        drive: 0.5f32,
+        delay_ms: 0.0f32,
+        delay_mix: 0.0f32,
+        gain: 0.0f32,
+    }
+}
+
+@realtime
+@export("dsp_max_params")
+pub fn dsp_max_params() -> DspParams {
+    DspParams {
+        cutoff: 0.99f32,
+        resonance: 6.0f32,
+        drive: 3.0f32,
+        delay_ms: 10.0f32,
+        delay_mix: 1.0f32,
+        gain: 1.0f32,
+    }
+}
+
+@realtime
+@export("dsp_init")
+pub fn dsp_init(sample_rate: f32) -> DspState {
+    let sr = if sample_rate >= 8000.0f32 && sample_rate <= 192000.0f32 {
+        sample_rate
+    } else {
+        48000.0f32
+    }
+    DspState {
+        graph: build_fx_graph(sr),
+        graph_state: init_graph_state(sr),
+        sample_rate: sr,
+    }
+}
+
+@realtime
+@export("dsp_process")
+pub fn dsp_process(
+    mut state: DspState,
+    params: DspParams,
+    sample_rate: f32,
+    in_left: [f32],
+    in_right: [f32],
+    mut out_left: [f32],
+    mut out_right: [f32],
+) {
+    let sr = if sample_rate >= 8000.0f32 && sample_rate <= 192000.0f32 {
+        sample_rate
+    } else if state.sample_rate >= 8000.0f32 && state.sample_rate <= 192000.0f32 {
+        state.sample_rate
+    } else {
+        48000.0f32
+    }
+    let gparams = [
+        clamp_f32(params.cutoff, 0.04f32, 0.99f32),
+        clamp_f32(params.resonance, 0.1f32, 6.0f32),
+        clamp_f32(params.drive, 0.5f32, 3.0f32),
+        clamp_f32(params.delay_ms, 0.0f32, 10.0f32),
+        clamp_f32(params.delay_mix, 0.0f32, 1.0f32),
+        clamp_f32(params.gain, 0.0f32, 1.0f32),
+        0.0f32,
+        0.0f32,
+    ]
+    let n_in = if in_left.len() < in_right.len() { in_left.len() } else { in_right.len() }
+    let n_out = if out_left.len() < out_right.len() { out_left.len() } else { out_right.len() }
+    let frames = if n_in < n_out { n_in } else { n_out }
+    for i in 0usize..frames {
+        step_graph_frame_at_sr(state.graph, mut state.graph_state, gparams, sr, in_left[i], in_right[i], 0.0f32)
+        out_left[i] = state.graph_state.out_l
+        out_right[i] = state.graph_state.out_r
+    }
+}
+
+test "stereo effect preserves silence and produces bounded impulse echo" {
+    let mut st = dsp_init(48000.0f32)
+    assert st.graph.error_code == ERR_NONE
+    let params = dsp_default_params()
+    let zero = [0.0f32; 128]
+    let mut out_l = [0.0f32; 128]
+    let mut out_r = [0.0f32; 128]
+    dsp_process(mut st, params, 48000.0f32, zero, zero, mut out_l, mut out_r)
+    for i in 0usize..128usize {
+        assert out_l[i] == 0.0f32 && out_r[i] == 0.0f32
+    }
+
+    let mut imp_l = [0.0f32; 128]
+    let mut imp_r = [0.0f32; 128]
+    imp_l[0usize] = 1.0f32
+    imp_r[0usize] = 0.5f32
+    dsp_process(mut st, params, 48000.0f32, imp_l, imp_r, mut out_l, mut out_r)
+    assert abs(out_l[0usize]) > 0.1f32
+    assert abs(out_r[0usize]) > 0.05f32
+    let mut echo_l = 0.0f32
+    for i in 90usize..108usize {
+        let a = abs(out_l[i])
+        if a > echo_l { echo_l = a }
+    }
+    assert echo_l > 0.05f32
+}
+
+test "effect recovers from NaN/Inf and honors live 96 kHz sample rate and 10 ms delay" {
+    let mut st = dsp_init(48000.0f32)
+    let nan = 0.0f32 / 0.0f32
+    let inf = 1.0f32 / 0.0f32
+    let mut bad_l = [0.0f32; 128]
+    bad_l[0usize] = nan
+    bad_l[1usize] = inf
+    let zero = [0.0f32; 128]
+    let mut out_l = [0.0f32; 128]
+    let mut out_r = [0.0f32; 128]
+    let mut p = dsp_default_params()
+    p.delay_mix = 0.0f32
+    dsp_process(mut st, p, 48000.0f32, bad_l, zero, mut out_l, mut out_r)
+    for _ in 0usize..3usize {
+        dsp_process(mut st, p, 48000.0f32, zero, zero, mut out_l, mut out_r)
+    }
+    assert is_finite_f32(out_l[127usize]) && abs(out_l[127usize]) < 1e-6f32
+
+    let mut st96 = dsp_init(48000.0f32)
+    p.cutoff = 0.95f32
+    p.delay_ms = 10.0f32
+    p.delay_mix = 1.0f32
+    let mut imp = [0.0f32; 1024]
+    imp[0usize] = 1.0f32
+    let z1k = [0.0f32; 1024]
+    let mut ol = [0.0f32; 1024]
+    let mut or_ = [0.0f32; 1024]
+    dsp_process(mut st96, p, 96000.0f32, imp, z1k, mut ol, mut or_)
+    let mut idx = 0usize
+    let mut peak = 0.0f32
+    for i in 900usize..1024usize {
+        if abs(ol[i]) > peak {
+            peak = abs(ol[i])
+            idx = i
+        }
+    }
+    assert peak > 0.1f32 && idx >= 956usize && idx <= 964usize
+}

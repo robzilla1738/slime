@@ -219,9 +219,11 @@ export async function createSlimeWorkletNode(audioContext, workletUrl, wasmSourc
     capacity: options.capacity ?? 256,
     strideBytes: options.strideBytes ?? 16,
   });
+  const numberOfInputs = options.numberOfInputs ?? 0;
   const node = new AudioWorkletNode(audioContext, options.processorName, {
-    numberOfInputs: 0,
+    numberOfInputs,
     numberOfOutputs: 1,
+    ...(numberOfInputs > 0 ? { channelCount: 2, channelCountMode: "explicit" } : {}),
     outputChannelCount: [2],
     processorOptions: {
       wasmModule,

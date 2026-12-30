@@ -70,8 +70,11 @@ fn emit_processor_mjs(
     let cmd_words = cmd_stride / 4;
 
     let params_mode = passing(&contract.process_fn, 1);
-    let left_mode = passing(&contract.process_fn, 3);
-    let right_mode = passing(&contract.process_fn, 4);
+    let out_start = if contract.has_inputs { 5 } else { 3 };
+    let in_left_mode = contract.has_inputs.then(|| passing(&contract.process_fn, 3));
+    let in_right_mode = contract.has_inputs.then(|| passing(&contract.process_fn, 4));
+    let left_mode = passing(&contract.process_fn, out_start);
+    let right_mode = passing(&contract.process_fn, out_start + 1);
 
     let process_params_args = build_struct_args(
         export,
@@ -79,6 +82,21 @@ fn emit_processor_mjs(
         "this._paramsPtr",
         params_mode,
     );
+    let in_args = if contract.has_inputs {
+        let il = if in_left_mode == Some(Passing::Value) {
+            "this._inLeftPtr, frames"
+        } else {
+            "this._inLeftDescPtr"
+        };
+        let ir = if in_right_mode == Some(Passing::Value) {
+            "this._inRightPtr, frames"
+        } else {
+            "this._inRightDescPtr"
+        };
+        format!("{il}, {ir}, ")
+    } else {
+        String::new()
+    };
     let left_arg = if left_mode == Passing::Value {
         "this._leftPtr, frames".to_owned()
     } else {
@@ -149,6 +167,7 @@ fn emit_processor_mjs(
     let _ = writeln!(out, "// Self-contained zero-allocation AudioWorkletProcessor.");
     let _ = writeln!(out);
     let _ = writeln!(out, "export const PROCESSOR_NAME = \"{processor_name}\";");
+    let _ = writeln!(out, "export const HAS_AUDIO_INPUTS = {};", contract.has_inputs);
     let _ = writeln!(out, "export const SPSC_HEADER_BYTES = {SPSC_HEADER_BYTES};");
     let _ = writeln!(out, "export const SPSC_MAGIC = 0x534C5247;");
     let _ = writeln!(out, "export const SPSC_VERSION = 1;");
@@ -272,6 +291,12 @@ fn emit_processor_mjs(
     let _ = writeln!(out, "    this._rightDescPtr = cur; cur += 16;");
     let _ = writeln!(out, "    this._leftPtr = cur; cur += _align16(this._maxFrames * 4);");
     let _ = writeln!(out, "    this._rightPtr = cur; cur += _align16(this._maxFrames * 4);");
+    if contract.has_inputs {
+        let _ = writeln!(out, "    this._inLeftDescPtr = cur; cur += 16;");
+        let _ = writeln!(out, "    this._inRightDescPtr = cur; cur += 16;");
+        let _ = writeln!(out, "    this._inLeftPtr = cur; cur += _align16(this._maxFrames * 4);");
+        let _ = writeln!(out, "    this._inRightPtr = cur; cur += _align16(this._maxFrames * 4);");
+    }
     let _ = writeln!(out, "    const needBytes = _align16(cur);");
     let _ = writeln!(out, "    if (needBytes > mem.buffer.byteLength) {{");
     let _ = writeln!(out, "      mem.grow(Math.ceil((needBytes - mem.buffer.byteLength) / 65536));");
@@ -297,6 +322,18 @@ fn emit_processor_mjs(
     let _ = writeln!(out, "    this._u32[this._rightDescPtrIdx] = this._rightPtr;");
     let _ = writeln!(out, "    this._u32[this._leftDescLenIdx] = 0;");
     let _ = writeln!(out, "    this._u32[this._rightDescLenIdx] = 0;");
+    if contract.has_inputs {
+        let _ = writeln!(out, "    this._inLeftBaseIdx = this._inLeftPtr >>> 2;");
+        let _ = writeln!(out, "    this._inRightBaseIdx = this._inRightPtr >>> 2;");
+        let _ = writeln!(out, "    this._inLeftDescPtrIdx = this._inLeftDescPtr >>> 2;");
+        let _ = writeln!(out, "    this._inLeftDescLenIdx = (this._inLeftDescPtr + 4) >>> 2;");
+        let _ = writeln!(out, "    this._inRightDescPtrIdx = this._inRightDescPtr >>> 2;");
+        let _ = writeln!(out, "    this._inRightDescLenIdx = (this._inRightDescPtr + 4) >>> 2;");
+        let _ = writeln!(out, "    this._u32[this._inLeftDescPtrIdx] = this._inLeftPtr;");
+        let _ = writeln!(out, "    this._u32[this._inRightDescPtrIdx] = this._inRightPtr;");
+        let _ = writeln!(out, "    this._u32[this._inLeftDescLenIdx] = 0;");
+        let _ = writeln!(out, "    this._u32[this._inRightDescLenIdx] = 0;");
+    }
     let _ = writeln!(out, "    this._u8.fill(0, this._paramsPtr, this._paramsPtr + PARAMS_BYTES * 3);");
     out.push_str(&init_defaults_code);
     let _ = writeln!(out, "{init_state_code}");
@@ -311,7 +348,8 @@ fn emit_processor_mjs(
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "  }}");
     let _ = writeln!(out);
-    let _ = writeln!(out, "  process(_inputs, outputs, _parameters) {{");
+    let inputs_param = if contract.has_inputs { "inputs" } else { "_inputs" };
+    let _ = writeln!(out, "  process({inputs_param}, outputs, _parameters) {{");
     let _ = writeln!(out, "    if (this._faultCode !== 0) return false;");
     let _ = writeln!(out, "    const outBus = outputs && outputs.length > 0 ? outputs[0] : null;");
     let _ = writeln!(out, "    if (!outBus || outBus.length === 0) return true;");
@@ -363,11 +401,31 @@ fn emit_processor_mjs(
     let _ = writeln!(out, "    if (frames !== this._lastFrames) {{");
     let _ = writeln!(out, "      this._u32[this._leftDescLenIdx] = frames;");
     let _ = writeln!(out, "      this._u32[this._rightDescLenIdx] = frames;");
+    if contract.has_inputs {
+        let _ = writeln!(out, "      this._u32[this._inLeftDescLenIdx] = frames;");
+        let _ = writeln!(out, "      this._u32[this._inRightDescLenIdx] = frames;");
+    }
     let _ = writeln!(out, "      this._lastFrames = frames;");
     let _ = writeln!(out, "    }}");
+    if contract.has_inputs {
+        let _ = writeln!(out, "    const inBus = inputs && inputs.length > 0 ? inputs[0] : null;");
+        let _ = writeln!(out, "    const inL = inBus && inBus.length > 0 ? inBus[0] : null;");
+        let _ = writeln!(out, "    const inR = inBus && inBus.length > 1 ? inBus[1] : inL;");
+        let _ = writeln!(out, "    if ((inL !== null && inL !== undefined && !(inL instanceof Float32Array)) || (inR !== null && inR !== undefined && !(inR instanceof Float32Array))) {{");
+        let _ = writeln!(out, "      this._faultCode = 10; if (ctrl) Atomics.store(ctrl, CTRL_FAULT, 10); return false;");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "    const ilBase = this._inLeftBaseIdx;");
+        let _ = writeln!(out, "    const irBase = this._inRightBaseIdx;");
+        let _ = writeln!(out, "    const lenL = inL ? (inL.length < frames ? inL.length : frames) : 0;");
+        let _ = writeln!(out, "    const lenR = inR ? (inR.length < frames ? inR.length : frames) : 0;");
+        let _ = writeln!(out, "    for (let i = 0; i < lenL; i++) this._f32[ilBase + i] = inL[i];");
+        let _ = writeln!(out, "    for (let i = lenL; i < frames; i++) this._f32[ilBase + i] = 0;");
+        let _ = writeln!(out, "    for (let i = 0; i < lenR; i++) this._f32[irBase + i] = inR[i];");
+        let _ = writeln!(out, "    for (let i = lenR; i < frames; i++) this._f32[irBase + i] = 0;");
+    }
     let _ = writeln!(out, "    if (this._trapCell >= 0) this._u32[this._trapCell >>> 2] = 0;");
     let _ = writeln!(out, "    try {{");
-    let _ = writeln!(out, "      this._fnProcess(this._statePtr, {process_params_args}, this._sr, {left_arg}, {right_arg});");
+    let _ = writeln!(out, "      this._fnProcess(this._statePtr, {process_params_args}, this._sr, {in_args}{left_arg}, {right_arg});");
     let _ = writeln!(out, "    }} catch (_err) {{");
     let _ = writeln!(out, "      const tc = this._trapCell >= 0 ? (this._u32[this._trapCell >>> 2] >>> 0) : 0;");
     let _ = writeln!(out, "      this._faultCode = tc !== 0 ? tc : (this._faultCode !== 0 ? this._faultCode : 5);");
@@ -452,7 +510,8 @@ fn read_param_expr(base: &str, p: &crate::audio_abi::AudioParamSpec) -> String {
 
 fn detect_cmd_field_offsets(contract: &AudioContract) -> (Option<usize>, Option<usize>, Option<usize>) {
     let Some(ref cmd) = contract.cmd else {
-        return (None, None, None);
+        // Effects without `dsp_event` still receive canonical 16-byte `SET_PARAM` ring commands.
+        return (Some(0), Some(8), Some(12));
     };
     let find = |name: &str, want: AudioParamKind| {
         cmd.fields
@@ -516,6 +575,7 @@ fn emit_worklet_dts(contract: &AudioContract) -> String {
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "export declare const PROCESSOR_NAME: string;");
+    let _ = writeln!(out, "export declare const HAS_AUDIO_INPUTS: {};", contract.has_inputs);
     let _ = writeln!(out, "export declare const SPSC_HEADER_BYTES: {SPSC_HEADER_BYTES};");
     let _ = writeln!(out, "export declare const SPSC_MAGIC: 0x534C5247;");
     let _ = writeln!(out, "export declare const SPSC_VERSION: 1;");

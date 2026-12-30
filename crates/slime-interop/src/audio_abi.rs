@@ -131,8 +131,10 @@ pub struct AudioContract {
     pub state: AudioStructLayout,
     /// Layout of the DSP parameters struct (`dsp_process` param 1).
     pub params_struct: AudioStructLayout,
-    /// Optional layout of the event command struct (`dsp_event` param 1).
+    /// Layout of the event command struct (`dsp_event` param 1).
     pub cmd: Option<AudioStructLayout>,
+    /// True when `dsp_process` takes stereo immutable input slices (`in_left`, `in_right`) before outputs.
+    pub has_inputs: bool,
     /// All `@copy` struct layouts in the export module with exact byte offsets.
     pub structs: Vec<AudioStructLayout>,
     /// Automatable parameters extracted from `params_struct`.
@@ -269,12 +271,15 @@ pub fn extract_audio_contract(
             "audio cartridge requires `@no_alloc @export(\"dsp_process\") pub fn process(mut state: State, params: Params, sample_rate: f32, mut left: [f32], mut right: [f32])`".to_owned(),
         )
     })?;
-    if process.params.len() != 5 {
-        return Err(AudioAbiError::Contract(format!(
-            "`dsp_process` must take 5 parameters (mut state, params, sample_rate, mut left, mut right), found {}",
-            process.params.len()
-        )));
-    }
+    let has_inputs = match process.params.len() {
+        5 => false,
+        7 => true,
+        n => {
+            return Err(AudioAbiError::Contract(format!(
+                "`dsp_process` must take 5 parameters (synth: mut state, params, sample_rate, mut left, mut right) or 7 parameters (effect: mut state, params, sample_rate, in_left, in_right, mut out_left, mut out_right), found {n}"
+            )));
+        }
+    };
     let state_id = match process.params[0].ty {
         AbiType::Struct(id) => id,
         _ => {
@@ -296,7 +301,20 @@ pub fn extract_audio_contract(
             "`dsp_process` param 2 (`sample_rate`) must be `f32`".to_owned(),
         ));
     }
-    for (idx, label) in [(3, "left"), (4, "right")] {
+    if has_inputs {
+        for (idx, label) in [(3, "in_left"), (4, "in_right")] {
+            match &process.params[idx].ty {
+                AbiType::Slice { elem, mutable: false } if **elem == AbiType::F32 => {}
+                _ => {
+                    return Err(AudioAbiError::Contract(format!(
+                        "`dsp_process` param {idx} (`{label}`) must be immutable `[f32]`"
+                    )));
+                }
+            }
+        }
+    }
+    let out_start = if has_inputs { 5 } else { 3 };
+    for (idx, label) in [(out_start, "left"), (out_start + 1, "right")] {
         match &process.params[idx].ty {
             AbiType::Slice { elem, mutable: true } if **elem == AbiType::F32 => {}
             _ => {
@@ -395,6 +413,7 @@ pub fn extract_audio_contract(
         state,
         params_struct,
         cmd,
+        has_inputs,
         structs,
         params,
         has_init: init.is_some(),
@@ -564,6 +583,9 @@ pub fn emit_audio_manifest_json(
         json_escape(&contract.module_name),
         json_escape(target_name),
     );
+    if contract.has_inputs {
+        out.push_str(",\"audio_inputs\":true");
+    }
     if let Some(id) = plugin_id {
         let _ = write!(out, ",\"plugin_id\":\"{}\"", json_escape(id));
     }

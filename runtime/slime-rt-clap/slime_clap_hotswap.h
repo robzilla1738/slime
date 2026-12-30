@@ -32,6 +32,8 @@ typedef struct slime_dsp_vtable {
                   uint32_t key,
                   float velocity,
                   float sample_rate);
+    void (*process_fx)(void *state_bytes, const void *params_bytes, float sample_rate,
+                       const float *in_left, const float *in_right, float *left, float *right, size_t frames);
 } slime_dsp_vtable_t;
 
 typedef struct slime_clap_ext_hotswap {
