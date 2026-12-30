@@ -23,6 +23,10 @@ env:
   PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
   SLIME_SOURCE_CAMPAIGN: >-
     ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/release/') || (startsWith(github.ref, 'refs/heads/v') && endsWith(github.ref, '/integration')) || startsWith(github.event.head_commit.message, 'release: ')))) && 'full' || 'smoke' }}
+  # Avoid 100+ GiB of DWARF/PDB and incremental caches across 700+ test binaries on fresh CI runners.
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
 
 concurrency:
   # Cancel superseded PR and non-main/non-release branch runs; keep main,
