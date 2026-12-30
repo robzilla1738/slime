@@ -615,6 +615,18 @@
     "runtime/slime-rt-tasks/slime_tasks.c"
    ]
   },
+  "W01": {
+   "agent": "w01-builder",
+   "branch": "v0.1.0/work/W01-replay-programs-that-use-every-core",
+   "since": "2026-12-30T18:50:53Z",
+   "until": "2026-12-31T06:50:53Z",
+   "writes": [
+    "crates/slime-replay/src/lib.rs",
+    "crates/slime-replay/src/multicore",
+    "crates/slime-replay/tests/w01_multicore_replay.rs",
+    "docs/v0.1.0/evidence/orders/W01"
+   ]
+  },
   "W05": {
    "agent": "w05-builder",
    "branch": "v0.1.0/work/W05-test-a-whole-system-in-one-process",
