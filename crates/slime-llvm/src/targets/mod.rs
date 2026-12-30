@@ -1320,6 +1320,8 @@ pub fn canonical_arch_os_env(triple: &str) -> (&'static str, &'static str, &'sta
         "apple"
     } else if triple.contains("elf") {
         "elf"
+    } else if triple.contains("-unknown") {
+        "unknown"
     } else {
         ""
     };

@@ -220,7 +220,14 @@ pub(crate) fn reject_ambient_leaks(
         ));
     }
     let json = provenance.to_canonical_json();
-    let defaults = ["/Users/", "/home/", "/tmp/", "C:\\Users\\", "/var/folders/"];
+    let defaults = [
+        "/Users/",
+        "/home/",
+        "/tmp/",
+        "C:\\Users\\",
+        "C:\\\\Users\\\\",
+        "/var/folders/",
+    ];
     for tok in defaults.iter().chain(forbidden_tokens.iter()) {
         if !tok.is_empty() && json.contains(tok) {
             return Err(format!("provenance leaks ambient detail `{tok}`"));

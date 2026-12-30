@@ -930,7 +930,9 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 stem.clone()
             });
 
-            let mut cmd = ProcessCommand::new("clang");
+                    let mut cmd = ProcessCommand::new("clang");
+            cmd.envs(slime_llvm::targets::sanitize_env_for_repro())
+                .args(slime_llvm::targets::repro_c_flags(&out_dir, req.debug));
             if req.debug { cmd.arg("-g"); }
             if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
                 cmd.arg(flag);
@@ -1204,6 +1206,8 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 fs::write(&ll, &ir_final)
                     .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
                 let mut cmd = ProcessCommand::new("clang");
+                cmd.envs(slime_llvm::targets::sanitize_env_for_repro())
+                    .args(slime_llvm::targets::repro_c_flags(&out_dir, req.debug));
                 if is_cross_target {
                     cmd.args(["-target", &opts.native_triple]);
                 }
@@ -1645,10 +1649,10 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
             }
             "--target-triple" => {
                 let value = next_arg(args, &mut i, "--target-triple")?;
-                if value.is_empty()
-                    || !value.contains('-')
-                    || !value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-                {
+                let valid_syntax = !value.is_empty()
+                    && value.contains('-')
+                    && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+                if slime_llvm::lookup_target(&value).is_none() && !valid_syntax {
                     return Err(format!("invalid target triple `{value}`"));
                 }
                 target_triple = Some(value);
@@ -1739,13 +1743,12 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
         if target != BuildTarget::Native {
             return Err("--target-triple requires --target native".into());
         }
-        if window && slime_llvm::driver::is_cross_triple(triple) {
+        let desc = slime_llvm::resolve_target(triple).map_err(|e| e.message)?;
+        if window && slime_llvm::driver::is_cross_triple(desc.triple) {
             return Err("--window requires the host target triple".into());
         }
-        target_cpu.validate_for_triple(triple).map_err(|e| e.message)?;
-        if let Some(desc) = slime_llvm::lookup_target(triple) {
-            slime_llvm::resolve_target(desc.triple).map_err(|e| e.message)?;
-        }
+        target_cpu.validate_for_triple(desc.triple).map_err(|e| e.message)?;
+        target_triple = Some(desc.triple.to_owned());
     }
     if native_map && target == BuildTarget::WindowsX86_64Msvc
         && !matches!(target_cpu, slime_llvm::TargetCpu::Generic | slime_llvm::TargetCpu::X86_64V3)

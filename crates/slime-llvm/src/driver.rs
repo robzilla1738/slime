@@ -1162,7 +1162,7 @@ pub fn compile_native_with_link_mode(
                 if record_enabled {
                     cmd.args(["-Wl,-u,_slime_record_cap", "-Wl,-u,_slime_ckpt_snapshot"]);
                 }
-                // `repro_link_flags` already emits `-Wl,-S -Wl,-no_uuid` when !debug.
+                // `repro_link_flags` already emits `-Wl,-S` when !debug (keeping LC_UUID for dyld).
                 if target_desc.is_none() && !debug {
                     cmd.arg("-Wl,-S");
                 }
@@ -1222,15 +1222,21 @@ pub fn strip_native_binary(path: &Path, triple: &str) -> Result<(), CodegenError
     }
     let is_apple = triple.contains("apple") || (triple.is_empty() && cfg!(target_os = "macos"));
     let tool = if is_cross_triple(triple) {
-        let (arch, os) = triple_arch_os(triple);
-        match (arch, os) {
-            ("aarch64", "linux") if command_exists("aarch64-linux-gnu-strip") => "aarch64-linux-gnu-strip",
-            ("aarch64", "linux") if command_exists("aarch64-linux-musl-strip") => "aarch64-linux-musl-strip",
-            ("x86_64", "linux") if command_exists("x86_64-linux-gnu-strip") => "x86_64-linux-gnu-strip",
-            ("x86_64", "linux") if command_exists("x86_64-linux-musl-strip") => "x86_64-linux-musl-strip",
-            ("riscv64", "linux") if command_exists("riscv64-linux-gnu-strip") => "riscv64-linux-gnu-strip",
-            ("riscv32", "linux") if command_exists("riscv32-linux-gnu-strip") => "riscv32-linux-gnu-strip",
-            ("arm32", "linux") if command_exists("arm-linux-gnueabihf-strip") => "arm-linux-gnueabihf-strip",
+        let (arch, os, env) = crate::targets::canonical_arch_os_env(triple);
+        match (arch, os, env) {
+            ("aarch64", "linux", "musl") if command_exists("aarch64-linux-musl-strip") => "aarch64-linux-musl-strip",
+            ("aarch64", "linux", _) if command_exists("aarch64-linux-gnu-strip") => "aarch64-linux-gnu-strip",
+            ("aarch64", "linux", _) if command_exists("aarch64-linux-musl-strip") => "aarch64-linux-musl-strip",
+            ("x86_64", "linux", "musl") if command_exists("x86_64-linux-musl-strip") => "x86_64-linux-musl-strip",
+            ("x86_64", "linux", _) if command_exists("x86_64-linux-gnu-strip") => "x86_64-linux-gnu-strip",
+            ("x86_64", "linux", _) if command_exists("x86_64-linux-musl-strip") => "x86_64-linux-musl-strip",
+            ("riscv64", "linux", "musl") if command_exists("riscv64-linux-musl-strip") => "riscv64-linux-musl-strip",
+            ("riscv64", "linux", _) if command_exists("riscv64-linux-gnu-strip") => "riscv64-linux-gnu-strip",
+            ("riscv64", "linux", _) if command_exists("riscv64-linux-musl-strip") => "riscv64-linux-musl-strip",
+            ("riscv32", "linux", _) if command_exists("riscv32-linux-gnu-strip") => "riscv32-linux-gnu-strip",
+            ("arm32", "linux", "musl") if command_exists("arm-linux-musleabihf-strip") => "arm-linux-musleabihf-strip",
+            ("arm32", "linux", _) if command_exists("arm-linux-gnueabihf-strip") => "arm-linux-gnueabihf-strip",
+            ("arm32", "linux", _) if command_exists("arm-linux-musleabihf-strip") => "arm-linux-musleabihf-strip",
             _ if command_exists("llvm-strip") => "llvm-strip",
             _ => return Ok(()),
         }

@@ -237,4 +237,12 @@ fn repro_flags_env_manifest_and_leak_scanner_are_deterministic() {
         canonical_arch_os_env("arm64-apple-darwin")
     );
     assert_eq!(lookup_target("aarch64-apple-ios").expect("ios").os, Os::Ios);
+    for d in TARGETS {
+        assert_eq!(
+            canonical_arch_os_env(d.triple).2,
+            d.env.as_str(),
+            "canonical_arch_os_env env drift on {}",
+            d.triple
+        );
+    }
 }

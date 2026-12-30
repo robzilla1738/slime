@@ -24,7 +24,9 @@
 4. **Reproducible provenance & declared build graph (`crates/slime-cli/src/native_output/{provenance,build_graph}.rs`):**
    - Writes leak-checked `.slime-native/<stem>.provenance.json` on every `slime build` (inside `.slime-native/`, zero extra shipped files or `B05` sidecar impact, zero `golden/commands/build/json.txt` changes).
    - Separates `signing_variance` from `unsigned_payload`.
-   - Validates optional `slime.graph.json` (additive-only features, cycle detection, normalized relative POSIX paths, registered enabled targets, host-independent BLAKE3 cache keys and `graph_digest`).
+   - Validates optional `slime.graph.json` (non-empty `nodes`, additive-only features case-insensitively, cycle detection, normalized relative POSIX paths, registered enabled targets + `validate_link_mode`, canonical deduplicated triples, and host-independent **SHA-256** cache keys matching `tools/dist/build_graph.py` byte-for-byte).
+   - Note: `graph_digest` currently seeds `env!("CARGO_PKG_VERSION")` (`"0.0.10"`) rather than a git/binary content fingerprint.
+   - Note: `crates/slime-llvm/src/facts/target.rs:298` (`canonical_datalayout`, owned by `V02`) still returns `None` for `aarch64-pc-windows-msvc`, `freebsd`, `android`, `riscv32`, `armv7`, `thumb`, and `wasm64` until wired from `targets::lookup_target`.
    - Note: `crates/slime-cli/src/native_reuse.rs` still hashes `current_dir()` and `env::vars_os()` as a local-shell safety guard for `slime build --reuse`; left unchanged to preserve `B02` reuse soundness tests and tracked for Q09.
 5. **Offline distribution tooling (`tools/dist/`):**
    - `tools/dist/target_descriptors.py` (single-source-of-truth emitter/validator, `check-repro` leak scanner, `signing-variance` recorder).
@@ -38,7 +40,8 @@
 2. **`aarch64-pc-windows-msvc` datalayout drift:** caught by Clang 23 cross-check; aligned `DL_AARCH64_COFF` to `e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32`.
 3. **RISC-V canonical triple mismatch with Clang 23:** switched canonical triples to `riscv64-unknown-linux-{gnu,musl}` and `riscv32-unknown-{linux-gnu,none-elf}` (keeping `riscv64gc-*` / `riscv32imac-*` as aliases). Result: `27/27` non-planned triples match Clang 23.
 4. **Cross `--lib` math object triple bug (`commands/build/mod.rs:829`):** passed `None` instead of `is_cross_target.then_some(opts.native_triple.as_str())`.
-5. **Absolute checkout path leak inside release trap messages & C static libraries:** `commands/build/mod.rs` passed raw host `sources` into `trap_sources`, embedding `trap IntegerOverflow (1): /tmp/.../c_only.slime:1:37` inside `.o`/`.a` and non-constant release executables, plus omitted `repro_c_flags` on C library `clang_cmd`. Fixed via `sanitize_trap_sources` + `repro_c_flags` + `sanitize_env_for_repro`.
+5. **Absolute host path leak inside release trap messages & C static libraries:** `commands/build/mod.rs` passed raw host `sources` into `trap_sources`, embedding `trap IntegerOverflow (1): /tmp/.../c_only.slime:1:37` inside `.o`/`.a` and non-constant release executables, plus omitted `repro_c_flags` on C library `clang_cmd`. Fixed via `sanitize_trap_sources` + `repro_c_flags` + `sanitize_env_for_repro`.
+6. **Round 2 review fixes (`#1437`):** resolved Xtensa aliases (`esp32`, `xtensa-esp32`, `esp32s3`, `xtensa-esp32s3`) and unregistered triples (`P08_UNKNOWN_TARGET`) before `validate_for_triple`; fixed `canonical_arch_os_env` returning `"unknown"` for `wasm32-unknown-unknown`/`wasm64-unknown-unknown`; enforced `validate_link_mode` on `slime.graph.json` in both Rust & Python; unified Rust/Python `build_graph` on SHA-256 + non-empty `nodes` + case-insensitive non-additive check + canonical deduplicated triples; caught JSON-escaped `C:\\Users\\` leaks in `provenance.rs` & `target_descriptors.py`; forwarded `clang.get_envs()` in `runtime_objects.rs`; applied `sanitize_env_for_repro()` in `native_output.rs::archive()` and `commands/build/mod.rs` (`cli_main`/`window`); made `strip_native_binary` respect `musl` env; cleaned stale `-Wl,-no_uuid` comment in `driver.rs`.
 
 ## Verification Commands & Observed Results
 

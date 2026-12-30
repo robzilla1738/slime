@@ -231,16 +231,28 @@ def validate_manifest(manifest: dict) -> list[str]:
         caps = t.get("capabilities", {})
         if len(caps) != 13:
             errors.append(f"{tid}: expected 13 capability flags, got {len(caps)}")
-    raw_text = json.dumps(manifest)
-    for tok in DEFAULT_FORBIDDEN_LEAKS:
-        if tok in raw_text:
-            errors.append(f"manifest leaks ambient path token: {tok}")
+    for text in _iter_strings(manifest):
+        for tok in DEFAULT_FORBIDDEN_LEAKS:
+            if tok in text:
+                errors.append(f"manifest leaks ambient path token: {tok}")
     return errors
 
 
 def _sha256_file(path: pathlib.Path) -> tuple[int, str]:
     data = path.read_bytes()
     return len(data), hashlib.sha256(data).hexdigest()
+
+
+def _iter_strings(value: object):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from _iter_strings(item)
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield str(k)
+            yield from _iter_strings(v)
 
 
 def check_repro(path_a: pathlib.Path, path_b: pathlib.Path, forbid: list[str]) -> dict:

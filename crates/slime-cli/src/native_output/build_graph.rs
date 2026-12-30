@@ -2,8 +2,9 @@
 //! multi-target recipes, foreign libraries, tests, and packaging with a shared
 //! host-independent content-addressed cache key.
 
-use slime_llvm::targets::{resolve_target, LinkMode};
+use slime_llvm::targets::{resolve_target, validate_link_mode, LinkMode};
 use slime_lsp::json::{parse_json, JsonValue};
+use slime_pkg::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -174,6 +175,9 @@ impl WorkspaceGraph {
                 }
             }
         }
+        if self.nodes.is_empty() {
+            return Err("build graph nodes cannot be empty".to_owned());
+        }
         for (id, node) in &self.nodes {
             if id != &node.id {
                 return Err(format!("node key `{id}` does not match id `{}`", node.id));
@@ -208,7 +212,10 @@ impl WorkspaceGraph {
                 return Err(format!("node `{id}` must declare at least one target"));
             }
             for triple in &node.targets {
-                resolve_target(triple).map_err(|e| format!("node `{id}`: {}", e.message))?;
+                let desc =
+                    resolve_target(triple).map_err(|e| format!("node `{id}`: {}", e.message))?;
+                validate_link_mode(desc, node.link_mode)
+                    .map_err(|e| format!("node `{id}`: {}", e.message))?;
             }
         }
         self.topo_sort()
@@ -277,57 +284,62 @@ impl WorkspaceGraph {
             .get(node_id)
             .ok_or_else(|| format!("missing node `{node_id}`"))?;
         let desc = resolve_target(target_spec).map_err(|e| e.message)?;
-        let mut h = blake3::Hasher::new();
-        let feed = |hasher: &mut blake3::Hasher, tag: &str, val: &str| {
-            hasher.update(&(tag.len() as u64).to_le_bytes());
-            hasher.update(tag.as_bytes());
-            hasher.update(&(val.len() as u64).to_le_bytes());
-            hasher.update(val.as_bytes());
+        let mut buf = Vec::new();
+        let feed = |out: &mut Vec<u8>, tag: &str, val: &str| {
+            out.extend_from_slice(&(tag.len() as u64).to_le_bytes());
+            out.extend_from_slice(tag.as_bytes());
+            out.extend_from_slice(&(val.len() as u64).to_le_bytes());
+            out.extend_from_slice(val.as_bytes());
         };
-        feed(&mut h, "schema", "slime-build-graph-v1");
-        feed(&mut h, "workspace", &self.workspace_name);
-        feed(&mut h, "compiler", compiler_digest);
-        feed(&mut h, "node", &node.id);
-        feed(&mut h, "kind", node.kind.as_str());
-        feed(&mut h, "rel_path", &node.rel_path);
-        feed(&mut h, "input_sha256", &node.input_sha256);
-        feed(&mut h, "profile", &node.profile);
-        feed(&mut h, "link_mode", node.link_mode.as_str());
-        feed(&mut h, "target_triple", desc.triple);
-        feed(&mut h, "data_layout", desc.data_layout);
-        feed(&mut h, "usize_rule", desc.usize_rule.rule_id);
-        feed(&mut h, "runtime_id", desc.runtime_id);
-        feed(&mut h, "cpu_min", desc.cpu_feature_min);
+        feed(&mut buf, "schema", "slime-build-graph-v1");
+        feed(&mut buf, "workspace", &self.workspace_name);
+        feed(&mut buf, "compiler", compiler_digest);
+        feed(&mut buf, "node", &node.id);
+        feed(&mut buf, "kind", node.kind.as_str());
+        feed(&mut buf, "rel_path", &node.rel_path);
+        feed(&mut buf, "input_sha256", &node.input_sha256);
+        feed(&mut buf, "profile", &node.profile);
+        feed(&mut buf, "link_mode", node.link_mode.as_str());
+        feed(&mut buf, "target_triple", desc.triple);
+        feed(&mut buf, "data_layout", desc.data_layout);
+        feed(&mut buf, "usize_rule", desc.usize_rule.rule_id);
+        feed(&mut buf, "runtime_id", desc.runtime_id);
+        feed(&mut buf, "cpu_min", desc.cpu_feature_min);
         for feat in self.expand_features(&node.enabled_features)? {
-            feed(&mut h, "feat", &feat);
+            feed(&mut buf, "feat", &feat);
         }
         for dep in &node.deps {
             let dep_key =
-                self.cache_key_inner(dep.as_str(), target_spec, compiler_digest, memo, visiting)?;
-            feed(&mut h, "dep", &dep_key);
+                self.cache_key_inner(dep.as_str(), desc.triple, compiler_digest, memo, visiting)?;
+            feed(&mut buf, "dep", &dep_key);
         }
         visiting.remove(node_id);
-        let key = h.finalize().to_hex().to_string();
+        let key = sha256_hex(&buf);
         memo.insert(node_id, key.clone());
         Ok(key)
     }
 
     pub(crate) fn graph_digest(&self, compiler_digest: &str) -> Result<String, String> {
         let order = self.validate()?;
-        let mut h = blake3::Hasher::new();
+        let mut buf = Vec::new();
         for id in order {
             let node = &self.nodes[&id];
+            let mut canonical_triples = BTreeSet::new();
             for target in &node.targets {
-                let key = self.cache_key(&id, target, compiler_digest)?;
-                h.update(id.as_bytes());
-                h.update(b":");
-                h.update(target.as_bytes());
-                h.update(b"=");
-                h.update(key.as_bytes());
-                h.update(b"\n");
+                let desc = resolve_target(target).map_err(|e| e.message)?;
+                canonical_triples.insert(desc.triple);
+            }
+            for triple in canonical_triples {
+                let key = self.cache_key(&id, triple, compiler_digest)?;
+                buf.extend_from_slice(id.as_bytes());
+                buf.push(b':');
+                buf.extend_from_slice(triple.as_bytes());
+                buf.push(b'=');
+                buf.extend_from_slice(key.as_bytes());
+                buf.push(b'\n');
             }
         }
-        Ok(h.finalize().to_hex().to_string())
+        Ok(sha256_hex(&buf))
     }
 
     fn topo_sort(&self) -> Result<Vec<String>, String> {
@@ -437,7 +449,7 @@ mod tests {
   }},
   "nodes": [
     {{"id": "c-codec", "kind": "foreign_lib", "rel_path": "vendor/codec", "input_sha256": "{d}", "deps": [], "enabled_features": [], "targets": ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"], "link_mode": "static", "profile": "release"}},
-    {{"id": "app", "kind": "package", "rel_path": "apps/demo", "input_sha256": "{d}", "deps": ["c-codec"], "enabled_features": ["net"], "targets": ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"], "link_mode": "dynamic", "profile": "release"}},
+    {{"id": "app", "kind": "package", "rel_path": "apps/demo", "input_sha256": "{d}", "deps": ["c-codec"], "enabled_features": ["net"], "targets": ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"], "link_mode": "static", "profile": "release"}},
     {{"id": "app-test", "kind": "test", "rel_path": "apps/demo/tests", "input_sha256": "{d}", "deps": ["app"], "enabled_features": ["no-std"], "targets": ["x86_64-unknown-linux-gnu"], "link_mode": "dynamic", "profile": "dev"}},
     {{"id": "app-bundle", "kind": "bundle", "rel_path": "dist/demo", "input_sha256": "{d}", "deps": ["app", "app-test"], "enabled_features": [], "targets": ["wasm32-unknown-unknown"], "link_mode": "static", "profile": "release"}}
   ]
@@ -523,5 +535,41 @@ mod tests {
             .validate()
             .expect_err("planned target must fail")
             .contains("P08_PLANNED_TARGET"));
+
+        let mut empty_nodes = WorkspaceGraph::from_json(&sample_graph_json()).expect("parse");
+        empty_nodes.nodes.clear();
+        assert!(empty_nodes
+            .validate()
+            .expect_err("empty nodes must fail")
+            .contains("cannot be empty"));
+
+        let mut bad_link = WorkspaceGraph::from_json(&sample_graph_json()).expect("parse");
+        let app = bad_link.nodes.get_mut("app").expect("app");
+        app.targets = ["arm64-apple-darwin".to_owned()].into_iter().collect();
+        app.link_mode = LinkMode::Static;
+        assert!(bad_link
+            .validate()
+            .expect_err("macos static exe must fail")
+            .contains("P08_STATIC_LINK_UNSUPPORTED"));
+
+        let mut bad_wasm_dyn = WorkspaceGraph::from_json(&sample_graph_json()).expect("parse");
+        let app = bad_wasm_dyn.nodes.get_mut("app").expect("app");
+        app.targets = ["wasm32-unknown-unknown".to_owned()].into_iter().collect();
+        app.link_mode = LinkMode::Dynamic;
+        assert!(bad_wasm_dyn
+            .validate()
+            .expect_err("wasm dynamic exe must fail")
+            .contains("P08_DYNAMIC_LINK_UNSUPPORTED"));
+
+        let mut alias_a = WorkspaceGraph::from_json(&sample_graph_json()).expect("parse");
+        alias_a.nodes.get_mut("app").expect("app").targets =
+            ["web".to_owned()].into_iter().collect();
+        let mut alias_b = WorkspaceGraph::from_json(&sample_graph_json()).expect("parse");
+        alias_b.nodes.get_mut("app").expect("app").targets =
+            ["wasm32-unknown-unknown".to_owned()].into_iter().collect();
+        assert_eq!(
+            alias_a.graph_digest("0.0.10").expect("alias a"),
+            alias_b.graph_digest("0.0.10").expect("alias b")
+        );
     }
 }

@@ -39,6 +39,11 @@ class P08DistTests(unittest.TestCase):
         self.assertTrue(any("xtensa must stay tier=planned" in e for e in errs))
         self.assertTrue(any("expected W32 usize rule" in e for e in errs))
 
+        leaked_win = json.loads(json.dumps(self.manifest))
+        leaked_win["targets"][0]["sdk_hint"] = r"C:\Users\alice\sdk"
+        win_errs = target_descriptors.validate_manifest(leaked_win)
+        self.assertTrue(any("C:\\Users\\" in e for e in win_errs))
+
     def test_repro_check_and_signing_variance_separation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
@@ -99,7 +104,7 @@ class P08DistTests(unittest.TestCase):
                     "deps": ["libfoo"],
                     "enabled_features": ["http"],
                     "targets": ["linux-x86_64-gnu", "wasm32-browser"],
-                    "link_mode": "dynamic",
+                    "link_mode": "static",
                     "profile": "release",
                 },
             ],
@@ -112,6 +117,32 @@ class P08DistTests(unittest.TestCase):
         bad_feat["features"]["no-default-features"] = {"enables": []}
         with self.assertRaisesRegex(ValueError, "additive-only"):
             build_graph.validate_graph(bad_feat, index)
+
+        bad_case_feat = json.loads(json.dumps(graph))
+        bad_case_feat["features"]["Disable-tls"] = {"enables": []}
+        with self.assertRaisesRegex(ValueError, "additive-only"):
+            build_graph.validate_graph(bad_case_feat, index)
+
+        bad_mac_static = json.loads(json.dumps(graph))
+        bad_mac_static["nodes"][1]["targets"] = ["arm64-apple-darwin"]
+        bad_mac_static["nodes"][1]["link_mode"] = "static"
+        with self.assertRaisesRegex(ValueError, "P08_STATIC_LINK_UNSUPPORTED"):
+            build_graph.validate_graph(bad_mac_static, index)
+
+        bad_thumb_dyn = json.loads(json.dumps(graph))
+        bad_thumb_dyn["nodes"][1]["targets"] = ["thumbv7em-none-eabihf"]
+        bad_thumb_dyn["nodes"][1]["link_mode"] = "dynamic"
+        with self.assertRaisesRegex(ValueError, "P08_DYNAMIC_LINK_UNSUPPORTED"):
+            build_graph.validate_graph(bad_thumb_dyn, index)
+
+        alias_a = json.loads(json.dumps(graph))
+        alias_a["nodes"][1]["targets"] = ["web"]
+        alias_b = json.loads(json.dumps(graph))
+        alias_b["nodes"][1]["targets"] = ["wasm32-unknown-unknown"]
+        self.assertEqual(
+            build_graph.compute_graph_digest(alias_a, index, "c-v1"),
+            build_graph.compute_graph_digest(alias_b, index, "c-v1"),
+        )
 
         bad_cycle = json.loads(json.dumps(graph))
         bad_cycle["nodes"][0]["deps"] = ["svc"]

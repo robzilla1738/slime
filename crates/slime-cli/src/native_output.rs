@@ -35,7 +35,7 @@ pub(crate) fn archive(
         ("ar", "rcs")
     };
     std::process::Command::new(tool)
-        .env("ZERO_AR_DATE", "1")
+        .envs(slime_llvm::targets::sanitize_env_for_repro())
         .arg(mode)
         .arg(output)
         .arg(object)

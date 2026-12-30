@@ -14,7 +14,7 @@ def _is_non_additive(tok: str) -> bool:
     low = tok.lower()
     return (
         not tok
-        or tok.startswith(("!", "-", "disable", "without-", "without_", "remove-", "remove_"))
+        or low.startswith(("!", "-", "disable", "without-", "without_", "remove-", "remove_"))
         or low in {"no-default-features", "no_default_features"}
         or "conflict" in low
     )
@@ -105,6 +105,11 @@ def validate_graph(graph: dict, targets_index: dict[str, dict]) -> list[str]:
                 raise ValueError(f"node '{nid}' unknown target '{spec}'")
             if desc["tier"] == "planned":
                 raise ValueError(f"node '{nid}' planned target '{spec}' ({desc['backend_plan_doc']})")
+            mode = node["link_mode"]
+            if mode == "static" and not desc.get("supports_static_exe", False):
+                raise ValueError(f"node '{nid}' [P08_STATIC_LINK_UNSUPPORTED] target '{desc['triple']}'")
+            if mode == "dynamic" and not desc.get("supports_dynamic_exe", False):
+                raise ValueError(f"node '{nid}' [P08_DYNAMIC_LINK_UNSUPPORTED] target '{desc['triple']}'")
         nodes[nid] = node
 
     for nid, node in nodes.items():
@@ -189,9 +194,10 @@ def compute_graph_digest(graph: dict, targets_index: dict[str, dict], compiler_d
     h = hashlib.sha256()
     memo: dict[tuple[str, str], str] = {}
     for nid in order:
-        for target_spec in sorted(nodes[nid]["targets"]):
-            key = compute_node_key(graph, targets_index, nid, target_spec, compiler_digest, memo)
-            h.update(f"{nid}:{target_spec}={key}\n".encode("utf-8"))
+        canonical_triples = sorted({targets_index[t]["triple"] for t in nodes[nid]["targets"]})
+        for triple in canonical_triples:
+            key = compute_node_key(graph, targets_index, nid, triple, compiler_digest, memo)
+            h.update(f"{nid}:{triple}={key}\n".encode("utf-8"))
     return h.hexdigest()
 
 
