@@ -333,24 +333,205 @@ fn parse_error_kind(code: &str) -> GpuErrorKind {
     }
 }
 
-fn extract_str(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\":\"");
-    let start = json.find(&needle)? + needle.len();
-    let rest = &json[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+enum JsonVal {
+    Str(String),
+    Num(u64),
+    Arr(Vec<JsonVal>),
+    Obj(std::collections::BTreeMap<String, JsonVal>),
+    Other,
+}
+
+struct JsonCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_str(&mut self) -> Result<String, ()> {
+        if self.peek() != Some(b'"') {
+            return Err(());
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                return Ok(out);
+            }
+            if b == b'\\' {
+                let esc = *self.bytes.get(self.pos).ok_or(())?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        if self.pos + 4 > self.bytes.len() {
+                            return Err(());
+                        }
+                        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                            .map_err(|_| ())?;
+                        self.pos += 4;
+                        let cp = u32::from_str_radix(hex, 16).map_err(|_| ())?;
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                        }
+                    }
+                    _ => return Err(()),
+                }
+            } else {
+                let start = self.pos - 1;
+                let rest = std::str::from_utf8(&self.bytes[start..]).map_err(|_| ())?;
+                let ch = rest.chars().next().ok_or(())?;
+                out.push(ch);
+                self.pos = start + ch.len_utf8();
+            }
+        }
+        Err(())
+    }
+
+    fn parse_num(&mut self) -> Result<JsonVal, ()> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'.' | b'e' | b'E')) {
+            while self.pos < self.bytes.len() {
+                match self.bytes[self.pos] {
+                    b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-' => self.pos += 1,
+                    _ => break,
+                }
+            }
+            return Ok(JsonVal::Other);
+        }
+        let tok = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| ())?;
+        Ok(tok.parse::<u64>().map_or(JsonVal::Other, JsonVal::Num))
+    }
+
+    fn parse_val(&mut self) -> Result<JsonVal, ()> {
+        match self.peek().ok_or(())? {
+            b'"' => self.parse_str().map(JsonVal::Str),
+            b'[' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(JsonVal::Arr(items));
+                }
+                loop {
+                    items.push(self.parse_val()?);
+                    match self.peek().ok_or(())? {
+                        b',' => self.pos += 1,
+                        b']' => {
+                            self.pos += 1;
+                            return Ok(JsonVal::Arr(items));
+                        }
+                        _ => return Err(()),
+                    }
+                }
+            }
+            b'{' => {
+                self.pos += 1;
+                let mut map = std::collections::BTreeMap::new();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(JsonVal::Obj(map));
+                }
+                loop {
+                    let key = self.parse_str()?;
+                    if self.peek() != Some(b':') {
+                        return Err(());
+                    }
+                    self.pos += 1;
+                    let val = self.parse_val()?;
+                    map.insert(key, val);
+                    match self.peek().ok_or(())? {
+                        b',' => self.pos += 1,
+                        b'}' => {
+                            self.pos += 1;
+                            return Ok(JsonVal::Obj(map));
+                        }
+                        _ => return Err(()),
+                    }
+                }
+            }
+            b't' if self.bytes[self.pos..].starts_with(b"true") => {
+                self.pos += 4;
+                Ok(JsonVal::Other)
+            }
+            b'f' if self.bytes[self.pos..].starts_with(b"false") => {
+                self.pos += 5;
+                Ok(JsonVal::Other)
+            }
+            b'n' if self.bytes[self.pos..].starts_with(b"null") => {
+                self.pos += 4;
+                Ok(JsonVal::Other)
+            }
+            b'-' | b'0'..=b'9' => self.parse_num(),
+            _ => Err(()),
+        }
+    }
 }
 
 fn extract_u64(json: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\":");
-    let start = json.find(&needle)? + needle.len();
-    let rest = json[start..].trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
+    let mut cur = JsonCursor {
+        bytes: json.as_bytes(),
+        pos: 0,
+    };
+    let JsonVal::Obj(map) = cur.parse_val().ok()? else {
+        return None;
+    };
+    match map.get(key) {
+        Some(JsonVal::Num(n)) => Some(*n),
+        _ => None,
+    }
 }
 
 fn parse_probe_json(json: &str) -> Result<GpuDeviceInfo, GpuError> {
-    let backend = match extract_str(json, "backend").as_deref() {
+    let mut cur = JsonCursor {
+        bytes: json.as_bytes(),
+        pos: 0,
+    };
+    let root = cur
+        .parse_val()
+        .ok()
+        .filter(|_| cur.peek().is_none())
+        .and_then(|v| match v {
+            JsonVal::Obj(map) => Some(map),
+            _ => None,
+        })
+        .ok_or_else(|| GpuError::new(GpuErrorKind::QueueFault, format!("invalid PROBE JSON: {json}")))?;
+
+    let get_str = |key: &str| match root.get(key) {
+        Some(JsonVal::Str(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    let get_u64 = |key: &str| match root.get(key) {
+        Some(JsonVal::Num(n)) => Some(*n),
+        _ => None,
+    };
+
+    let backend = match get_str("backend") {
         Some("metal") => GpuBackendKind::Metal,
         Some("vulkan") => GpuBackendKind::Vulkan,
         Some("d3d12") => GpuBackendKind::D3D12,
@@ -359,7 +540,7 @@ fn parse_probe_json(json: &str) -> Result<GpuDeviceInfo, GpuError> {
         Some("ptx") => GpuBackendKind::Ptx,
         _ => return Err(GpuError::new(GpuErrorKind::QueueFault, format!("invalid PROBE backend: {json}"))),
     };
-    let device_class = match extract_str(json, "device_class").as_deref() {
+    let device_class = match get_str("device_class") {
         Some("INTEGRATED_GPU") => GpuDeviceClass::IntegratedGpu,
         Some("DISCRETE_GPU") => GpuDeviceClass::DiscreteGpu,
         Some("VIRTUAL_GPU") => GpuDeviceClass::VirtualGpu,
@@ -367,34 +548,40 @@ fn parse_probe_json(json: &str) -> Result<GpuDeviceInfo, GpuError> {
         _ => GpuDeviceClass::Unknown,
     };
     let mut features = GpuFeatureFlags::NONE;
-    for &(flag, name) in GpuFeatureFlags::ALL {
-        if json.contains(&format!("\"{name}\"")) {
-            features = features.union(flag);
+    if let Some(JsonVal::Arr(items)) = root.get("features") {
+        for item in items {
+            if let JsonVal::Str(name) = item {
+                for &(flag, known) in GpuFeatureFlags::ALL {
+                    if name == known {
+                        features = features.union(flag);
+                    }
+                }
+            }
         }
     }
     let shader = BackendLimits {
-        max_workgroup_size_x: extract_u64(json, "max_workgroup_x").unwrap_or(256) as u32,
-        max_workgroup_size_y: extract_u64(json, "max_workgroup_y").unwrap_or(256) as u32,
-        max_workgroup_size_z: extract_u64(json, "max_workgroup_z").unwrap_or(64) as u32,
-        max_workgroup_storage_bytes: extract_u64(json, "max_workgroup_storage_bytes").unwrap_or(16_384) as u32,
+        max_workgroup_size_x: get_u64("max_workgroup_x").unwrap_or(256) as u32,
+        max_workgroup_size_y: get_u64("max_workgroup_y").unwrap_or(256) as u32,
+        max_workgroup_size_z: get_u64("max_workgroup_z").unwrap_or(64) as u32,
+        max_workgroup_storage_bytes: get_u64("max_workgroup_storage_bytes").unwrap_or(16_384) as u32,
         ..BackendLimits::default()
     };
     let limits = GpuDeviceLimits {
         shader,
-        max_buffer_bytes: extract_u64(json, "max_buffer_bytes").unwrap_or(256 * 1024 * 1024),
-        max_storage_binding_bytes: extract_u64(json, "max_buffer_bytes").unwrap_or(128 * 1024 * 1024),
+        max_buffer_bytes: get_u64("max_buffer_bytes").unwrap_or(256 * 1024 * 1024),
+        max_storage_binding_bytes: get_u64("max_buffer_bytes").unwrap_or(128 * 1024 * 1024),
         max_dispatch_workgroups_per_dim: 65_535,
-        subgroup_size: extract_u64(json, "subgroup_size").unwrap_or(0) as u32,
-        max_queues: extract_u64(json, "max_queues").unwrap_or(1) as u32,
+        subgroup_size: get_u64("subgroup_size").unwrap_or(0) as u32,
+        max_queues: get_u64("max_queues").unwrap_or(1) as u32,
     };
     Ok(GpuDeviceInfo {
         backend,
-        device_name: extract_str(json, "device_name").unwrap_or_default(),
-        vendor: extract_str(json, "vendor").unwrap_or_default(),
-        vendor_id: extract_u64(json, "vendor_id").unwrap_or(0) as u32,
-        device_id: extract_u64(json, "device_id").unwrap_or(0) as u32,
-        architecture: extract_str(json, "architecture").unwrap_or_default(),
-        driver_version: extract_str(json, "driver_version").unwrap_or_default(),
+        device_name: get_str("device_name").unwrap_or_default().to_string(),
+        vendor: get_str("vendor").unwrap_or_default().to_string(),
+        vendor_id: get_u64("vendor_id").unwrap_or(0) as u32,
+        device_id: get_u64("device_id").unwrap_or(0) as u32,
+        architecture: get_str("architecture").unwrap_or_default().to_string(),
+        driver_version: get_str("driver_version").unwrap_or_default().to_string(),
         device_class,
         limits,
         features,

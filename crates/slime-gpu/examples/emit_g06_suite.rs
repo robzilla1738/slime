@@ -790,8 +790,24 @@ fn indirect_args_writer() -> GpuModule {
         body: vec![GpuStmt::If {
             cond: bin(
                 GpuBinaryOp::And,
-                bin(GpuBinaryOp::Eq, swizzle_x(GpuExpr::Param(0)), u32_lit(0)),
-                bin(GpuBinaryOp::Eq, swizzle_x(GpuExpr::Param(1)), u32_lit(0)),
+                bin(
+                    GpuBinaryOp::And,
+                    bin(GpuBinaryOp::Eq, swizzle_x(GpuExpr::Param(0)), u32_lit(0)),
+                    bin(GpuBinaryOp::Eq, swizzle_x(GpuExpr::Param(1)), u32_lit(0)),
+                ),
+                bin(
+                    GpuBinaryOp::And,
+                    bin(
+                        GpuBinaryOp::Eq,
+                        GpuExpr::Swizzle { base: Box::new(GpuExpr::Param(1)), components: vec![1] },
+                        u32_lit(0),
+                    ),
+                    bin(
+                        GpuBinaryOp::Eq,
+                        GpuExpr::Swizzle { base: Box::new(GpuExpr::Param(1)), components: vec![2] },
+                        u32_lit(0),
+                    ),
+                ),
             ),
             then_body: vec![
                 st(args, u32_lit(0), GpuExpr::Field { base: Box::new(GpuExpr::Global(cfg)), index: 0 }),
@@ -999,8 +1015,24 @@ fn matrix_unit_matmul() -> GpuModule {
         body: vec![GpuStmt::If {
             cond: bin(
                 GpuBinaryOp::And,
-                bin(GpuBinaryOp::Eq, swizzle_x(GpuExpr::Param(0)), u32_lit(0)),
-                bin(GpuBinaryOp::Eq, swizzle_x(GpuExpr::Param(1)), u32_lit(0)),
+                bin(
+                    GpuBinaryOp::And,
+                    bin(GpuBinaryOp::Eq, swizzle_x(GpuExpr::Param(0)), u32_lit(0)),
+                    bin(GpuBinaryOp::Eq, swizzle_x(GpuExpr::Param(1)), u32_lit(0)),
+                ),
+                bin(
+                    GpuBinaryOp::And,
+                    bin(
+                        GpuBinaryOp::Eq,
+                        GpuExpr::Swizzle { base: Box::new(GpuExpr::Param(1)), components: vec![1] },
+                        u32_lit(0),
+                    ),
+                    bin(
+                        GpuBinaryOp::Eq,
+                        GpuExpr::Swizzle { base: Box::new(GpuExpr::Param(1)), components: vec![2] },
+                        u32_lit(0),
+                    ),
+                ),
             ),
             then_body: vec![GpuStmt::MatrixUnitMulAdd {
                 dst: GpuPlace::global(mat_d),
@@ -1841,9 +1873,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut bundle = compile_gpu_module(&module, &limits, &opts)?;
         let ptx = if !is_graphics {
-            let text = emit_ptx(&module, "sm_80")?;
-            fs::write(out_dir.join(format!("{name}.ptx")), &text)?;
-            Some(text)
+            match emit_ptx(&module, "sm_80") {
+                Ok(text) => {
+                    fs::write(out_dir.join(format!("{name}.ptx")), &text)?;
+                    Some(text)
+                }
+                Err(e) if e.kind == slime_gpu::GpuErrorKind::Unsupported => {
+                    let _ = fs::remove_file(out_dir.join(format!("{name}.ptx")));
+                    eprintln!("ptx skipped (unsupported) for {name}: {}", e.message);
+                    None
+                }
+                Err(e) => return Err(e.into()),
+            }
         } else {
             None
         };

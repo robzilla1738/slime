@@ -8,8 +8,8 @@
 use std::collections::BTreeMap;
 
 use crate::capabilities::{
-    resolve_feature_plan, FeaturePlan, FeatureRequest, GpuBackendKind, GpuDeviceInfo,
-    GpuFeatureFlags,
+    resolve_feature_plan, FeatureFallback, FeaturePlan, FeatureRequest, GpuBackendKind,
+    GpuDeviceInfo, GpuFeatureFlags,
 };
 use crate::error::{GpuError, GpuErrorKind};
 use crate::exclusivity::GpuAccessMode;
@@ -137,9 +137,10 @@ pub struct GpuExecutionSession<D: GpuBackendDriver> {
     next_pipeline_id: u32,
     pipelines: BTreeMap<u32, CompiledPipelineInfo>,
     driver_ids: BTreeMap<DeviceBufferHandle, u32>,
+    pending_driver_releases: Vec<(DeviceBufferHandle, u32)>,
     next_driver_id: u32,
     pending_readbacks: BTreeMap<u64, (AsyncReadbackTicket, crate::resources::ReadbackHandle, u32)>,
-    fence_driver_map: BTreeMap<u64, u64>,
+    fence_driver_map: BTreeMap<(QueueId, u64), u64>,
     timings: Vec<TimingSample>,
     injected_queue_fault: Option<String>,
 }
@@ -156,6 +157,7 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
             next_pipeline_id: 1,
             pipelines: BTreeMap::new(),
             driver_ids: BTreeMap::new(),
+            pending_driver_releases: Vec::new(),
             next_driver_id: 1,
             pending_readbacks: BTreeMap::new(),
             fence_driver_map: BTreeMap::new(),
@@ -201,6 +203,7 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
         workgroup_size: [u32; 3],
         shader_bytes: &[u8],
     ) -> Result<u32, GpuError> {
+        self.ensure_device_alive("compile_pipeline")?;
         let id = self.next_pipeline_id;
         self.next_pipeline_id = self.next_pipeline_id.checked_add(1).ok_or_else(|| {
             GpuError::new(GpuErrorKind::OutOfMemory, "pipeline id space exhausted")
@@ -256,12 +259,55 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
     /// Mark caller release of `buffer` (physical free waits for active consumers).
     pub fn release_buffer(&mut self, buffer: DeviceBufferHandle) -> Result<bool, GpuError> {
         let freed_now = self.tracker.release_buffer(buffer)?;
-        if freed_now {
-            if let Some(driver_id) = self.driver_ids.remove(&buffer) {
+        if let Some(driver_id) = self.driver_ids.remove(&buffer) {
+            if freed_now {
                 let _ = self.driver.release_buffer(driver_id);
+            } else {
+                self.pending_driver_releases.push((buffer, driver_id));
             }
         }
         Ok(freed_now)
+    }
+
+    fn ensure_device_alive(&self, context: &str) -> Result<(), GpuError> {
+        if self.tracker.stats().device_lost {
+            return Err(GpuError::with_context(
+                GpuErrorKind::DeviceLost,
+                context,
+                format!("device epoch {} lost; call recover_device", self.epoch().0),
+            ));
+        }
+        Ok(())
+    }
+
+    fn flush_deferred_releases(&mut self) {
+        let mut still_retained = Vec::new();
+        let pending = std::mem::take(&mut self.pending_driver_releases);
+        for (handle, driver_id) in pending {
+            if self.tracker.is_buffer_retained(handle) {
+                still_retained.push((handle, driver_id));
+            } else {
+                let _ = self.driver.release_buffer(driver_id);
+            }
+        }
+        self.pending_driver_releases = still_retained;
+    }
+
+    fn map_driver_queue(&self, queue: QueueId) -> Result<QueueId, GpuError> {
+        let max_q = self.driver.device_info().limits.max_queues;
+        if queue.0 < max_q {
+            return Ok(queue);
+        }
+        if self.feature_plan.fallbacks.iter().any(|(f, _, fb)| {
+            *f == GpuFeatureFlags::MULTI_QUEUE && *fb == FeatureFallback::SingleQueueFifo
+        }) {
+            return Ok(QueueId(0));
+        }
+        Err(GpuError::with_context(
+            GpuErrorKind::Unsupported,
+            self.driver.device_info().device_name.clone(),
+            format!("queue {} exceeds device max_queues {max_q}", queue.0),
+        ))
     }
 
     /// Inject a deterministic queue fault for testing error propagation and recovery.
@@ -281,6 +327,7 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
         record_timestamps: bool,
         async_mode: bool,
     ) -> Result<SubmissionHandle, GpuError> {
+        self.ensure_device_alive("dispatch")?;
         if let Some(reason) = self.injected_queue_fault.take() {
             return Err(GpuError::with_context(
                 GpuErrorKind::QueueFault,
@@ -288,23 +335,7 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
                 reason,
             ));
         }
-        if queue.0 >= self.driver.device_info().limits.max_queues
-            && !self
-                .feature_plan
-                .fallbacks
-                .iter()
-                .any(|(f, _, _)| *f == GpuFeatureFlags::MULTI_QUEUE)
-        {
-            return Err(GpuError::with_context(
-                GpuErrorKind::Unsupported,
-                self.driver.device_info().device_name.clone(),
-                format!(
-                    "queue {} exceeds device max_queues {}",
-                    queue.0,
-                    self.driver.device_info().limits.max_queues
-                ),
-            ));
-        }
+        let driver_queue = self.map_driver_queue(queue)?;
         let info = self.pipelines.get(&pipeline_id).cloned().ok_or_else(|| {
             GpuError::new(
                 GpuErrorKind::ShaderInvalid,
@@ -392,13 +423,13 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
         }
         let mut driver_waits = Vec::with_capacity(wait_fences.len());
         for wf in wait_fences {
-            if let Some(&df) = self.fence_driver_map.get(&wf.value) {
+            if let Some(&df) = self.fence_driver_map.get(&(wf.queue, wf.value)) {
                 driver_waits.push(df);
             }
         }
 
         let (driver_fence, immediate_ns) = match self.driver.submit_dispatch(
-            queue,
+            driver_queue,
             pipeline_id,
             driver_mode,
             &driver_bindings,
@@ -409,15 +440,19 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
             Ok(res) => res,
             Err(err) => {
                 let _ = self.tracker.cancel_submission(report.submission);
+                self.flush_deferred_releases();
                 return Err(err);
             }
         };
 
-        self.fence_driver_map
-            .insert(report.submission.fence.value, driver_fence);
+        self.fence_driver_map.insert(
+            (report.submission.fence.queue, report.submission.fence.value),
+            driver_fence,
+        );
         if !async_mode {
             self.tracker
                 .complete_fence_token(report.submission.fence)?;
+            self.flush_deferred_releases();
             self.timings.push(TimingSample {
                 queue,
                 fence: report.submission.fence,
@@ -459,13 +494,23 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
         &mut self,
         ticket: AsyncReadbackTicket,
     ) -> Result<AsyncPollStatus<Vec<u8>>, GpuError> {
-        let Some(&(_, _, did)) = self.pending_readbacks.get(&ticket.id) else {
+        self.ensure_device_alive("poll_readback")?;
+        let Some(&(stored_ticket, _, did)) = self.pending_readbacks.get(&ticket.id) else {
             return Err(GpuError::new(
                 GpuErrorKind::StaleHandle,
                 "readback ticket already consumed or unknown",
             ));
         };
-        if let Some(&df) = self.fence_driver_map.get(&ticket.fence.value) {
+        if stored_ticket != ticket {
+            return Err(GpuError::new(
+                GpuErrorKind::StaleHandle,
+                "readback ticket does not match active readback registration",
+            ));
+        }
+        if let Some(&df) = self
+            .fence_driver_map
+            .get(&(ticket.fence.queue, ticket.fence.value))
+        {
             match self.driver.poll_fence(df)? {
                 AsyncPollStatus::Pending => return Ok(AsyncPollStatus::Pending),
                 AsyncPollStatus::Ready(gpu_ns) => {
@@ -485,18 +530,32 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
         let bytes = self
             .driver
             .read_buffer(did, ticket.span.offset, ticket.span.len)?;
+        self.flush_deferred_releases();
         Ok(AsyncPollStatus::Ready(bytes))
     }
 
     /// Wait synchronously for `ticket` to complete and return its bytes.
     pub fn wait_readback(&mut self, ticket: AsyncReadbackTicket) -> Result<Vec<u8>, GpuError> {
-        let Some((_, rb, did)) = self.pending_readbacks.remove(&ticket.id) else {
+        self.ensure_device_alive("wait_readback")?;
+        let Some(&(stored_ticket, _, did)) = self.pending_readbacks.get(&ticket.id) else {
             return Err(GpuError::new(
                 GpuErrorKind::StaleHandle,
                 "readback ticket already consumed or unknown",
             ));
         };
-        if let Some(&df) = self.fence_driver_map.get(&ticket.fence.value) {
+        if stored_ticket != ticket {
+            return Err(GpuError::new(
+                GpuErrorKind::StaleHandle,
+                "readback ticket does not match active readback registration",
+            ));
+        }
+        let (_, rb, _) = self.pending_readbacks.remove(&ticket.id).ok_or_else(|| {
+            GpuError::new(GpuErrorKind::StaleHandle, "readback ticket vanished")
+        })?;
+        if let Some(&df) = self
+            .fence_driver_map
+            .get(&(ticket.fence.queue, ticket.fence.value))
+        {
             let gpu_ns = self.driver.wait_fence(df)?;
             let _ = self.tracker.complete_fence_token(ticket.fence);
             self.timings.push(TimingSample {
@@ -506,8 +565,11 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
             });
         }
         self.tracker.finish_readback(rb)?;
-        self.driver
-            .read_buffer(did, ticket.span.offset, ticket.span.len)
+        let bytes = self
+            .driver
+            .read_buffer(did, ticket.span.offset, ticket.span.len)?;
+        self.flush_deferred_releases();
+        Ok(bytes)
     }
 
     /// Mark the active device epoch as lost.
@@ -522,6 +584,7 @@ impl<D: GpuBackendDriver> GpuExecutionSession<D> {
         self.fence_driver_map.clear();
         self.pipelines.clear();
         self.driver_ids.clear();
+        self.pending_driver_releases.clear();
         self.tracker.recover_device()
     }
 }

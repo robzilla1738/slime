@@ -51,14 +51,23 @@ typedef struct {
     id<MTLComputePipelineState> pso;
 } PipeSlot;
 
-typedef struct {
-    int active;
-    uint32_t qidx;
-    uint64_t fence;
+@interface SlimeFenceState : NSObject {
+@public
     int completed;
     int faulted;
     uint64_t gpu_ns;
     char error[256];
+}
+@end
+
+@implementation SlimeFenceState
+@end
+
+typedef struct {
+    int active;
+    uint32_t qidx;
+    uint64_t fence;
+    SlimeFenceState *state;
     id<MTLCommandBuffer> cb;
 } FenceSlot;
 
@@ -139,7 +148,11 @@ static void reset_resources(void) {
     for (int i = 0; i < SLIME_GPU_MAX_BUFFERS; i++) { g_bufs[i].alive = 0; g_bufs[i].buf = nil; }
     for (int i = 0; i < SLIME_GPU_MAX_TEXTURES; i++) { g_texs[i].alive = 0; g_texs[i].tex = nil; }
     for (int i = 0; i < SLIME_GPU_MAX_PIPELINES; i++) { g_pipes[i].alive = 0; g_pipes[i].pso = nil; }
-    for (int i = 0; i < SLIME_GPU_MAX_FENCES; i++) { g_fences[i].active = 0; g_fences[i].cb = nil; }
+    for (int i = 0; i < SLIME_GPU_MAX_FENCES; i++) {
+        g_fences[i].active = 0;
+        g_fences[i].cb = nil;
+        g_fences[i].state = nil;
+    }
 }
 
 static int init_queues(void) {
@@ -215,8 +228,15 @@ int main(void) {
             return 3;
         }
 
-        char line[8192];
+        char line[65536];
         while (fgets(line, sizeof(line), stdin)) {
+            size_t line_len = strlen(line);
+            if (line_len == sizeof(line) - 1 && line[line_len - 1] != '\n') {
+                int ch;
+                while ((ch = fgetc(stdin)) != '\n' && ch != EOF) {}
+                reply_err(SLIME_GPU_ERR_UNSUPPORTED, "command line exceeds 65536-byte protocol limit");
+                continue;
+            }
             char cmd[64];
             if (sscanf(line, "%63s", cmd) != 1) continue;
 
@@ -245,7 +265,11 @@ int main(void) {
                 g_device_lost = 0;
                 g_inject_queue_fault = 0;
                 g_epoch++;
-                init_queues();
+                if (!init_queues()) {
+                    g_device_lost = 1;
+                    reply_err(SLIME_GPU_ERR_QUEUE_FAULT, "failed recreating Metal command queues during RECOVER");
+                    continue;
+                }
                 printf("OK {\"epoch\":%" PRIu64 "}\n", g_epoch);
                 fflush(stdout);
                 continue;
@@ -493,6 +517,18 @@ int main(void) {
                     reply_err(SLIME_GPU_ERR_UNSUPPORTED, "queue index out of range");
                     continue;
                 }
+                if (nbufs > 30) {
+                    reply_err(SLIME_GPU_ERR_UNSUPPORTED, "buffer binding count exceeds Metal limit (30)");
+                    continue;
+                }
+                if (ntexs > 32) {
+                    reply_err(SLIME_GPU_ERR_UNSUPPORTED, "texture binding count exceeds Metal limit (32)");
+                    continue;
+                }
+                if (nwaits > 64) {
+                    reply_err(SLIME_GPU_ERR_UNSUPPORTED, "wait fence count exceeds Metal limit (64)");
+                    continue;
+                }
                 PipeSlot *ps = find_pipe(pipe_id);
                 if (!ps) { reply_err(SLIME_GPU_ERR_SHADER, "unknown pipeline id"); continue; }
 
@@ -509,22 +545,20 @@ int main(void) {
                     uint32_t bid = (uint32_t)strtoul(p, &p, 10);
                     if (*p == ':') p++;
                     uint64_t off = strtoull(p, &p, 10);
-                    if (i < 30) { buf_ids[i] = bid; buf_offs[i] = off; }
+                    buf_ids[i] = bid;
+                    buf_offs[i] = off;
                 }
                 for (uint32_t i = 0; i < ntexs; i++) {
-                    uint32_t tid = (uint32_t)strtoul(p, &p, 10);
-                    if (i < 32) tex_ids[i] = tid;
+                    tex_ids[i] = (uint32_t)strtoul(p, &p, 10);
                 }
                 for (uint32_t i = 0; i < nwaits; i++) {
-                    uint64_t wf = strtoull(p, &p, 10);
-                    if (i < 64) wait_fences[i] = wf;
+                    wait_fences[i] = strtoull(p, &p, 10);
                 }
 
                 // Cross-queue event waits before encoding work.
-                uint32_t wait_count = nwaits < 64 ? nwaits : 64;
-                for (uint32_t i = 0; i < wait_count; i++) {
+                for (uint32_t i = 0; i < nwaits; i++) {
                     FenceSlot *fs = find_fence(wait_fences[i]);
-                    if (fs && !__atomic_load_n(&fs->completed, __ATOMIC_ACQUIRE)) {
+                    if (fs && fs->state && !__atomic_load_n(&fs->state->completed, __ATOMIC_ACQUIRE)) {
                         [cb encodeWaitForEvent:g_events[fs->qidx] value:wait_fences[i]];
                     }
                 }
@@ -534,8 +568,7 @@ int main(void) {
 
                 uint32_t sizes[30];
                 memset(sizes, 0, sizeof(sizes));
-                uint32_t bind_count = nbufs < 30 ? nbufs : 30;
-                for (uint32_t i = 0; i < bind_count; i++) {
+                for (uint32_t i = 0; i < nbufs; i++) {
                     BufSlot *bs = find_buf(buf_ids[i]);
                     if (!bs || buf_offs[i] > bs->bytes) {
                         reply_err(SLIME_GPU_ERR_STALE_HANDLE, "invalid buffer binding");
@@ -554,8 +587,7 @@ int main(void) {
                     [enc setThreadgroupMemoryLength:ps->tg_sizes[i] atIndex:ps->tg_indices[i]];
                 }
 
-                uint32_t tex_count = ntexs < 32 ? ntexs : 32;
-                for (uint32_t i = 0; i < tex_count; i++) {
+                for (uint32_t i = 0; i < ntexs; i++) {
                     TexSlot *ts = find_tex(tex_ids[i]);
                     if (!ts) {
                         reply_err(SLIME_GPU_ERR_STALE_HANDLE, "invalid texture binding");
@@ -589,53 +621,62 @@ int main(void) {
                     if (!g_fences[i].active) { fslot = i; break; }
                 }
                 if (fslot < 0) {
-                    // Reclaim oldest completed slot.
+                    // Reclaim oldest completed slot; heap-allocated SlimeFenceState avoids handler races.
                     for (int i = 0; i < SLIME_GPU_MAX_FENCES; i++) {
-                        if (g_fences[i].completed) { fslot = i; g_fences[i].cb = nil; break; }
+                        if (g_fences[i].state && __atomic_load_n(&g_fences[i].state->completed, __ATOMIC_ACQUIRE)) {
+                            fslot = i;
+                            g_fences[i].cb = nil;
+                            g_fences[i].state = nil;
+                            break;
+                        }
                     }
                 }
                 if (fslot < 0) { reply_err(SLIME_GPU_ERR_OOM, "fence table full"); continue; }
 
+                SlimeFenceState *st = [[SlimeFenceState alloc] init];
+                st->completed = 0;
+                st->faulted = 0;
+                st->gpu_ns = 0;
+                st->error[0] = '\0';
                 g_fences[fslot].active = 1;
                 g_fences[fslot].qidx = qidx;
                 g_fences[fslot].fence = fence;
-                __atomic_store_n(&g_fences[fslot].completed, 0, __ATOMIC_RELEASE);
-                __atomic_store_n(&g_fences[fslot].faulted, 0, __ATOMIC_RELEASE);
-                g_fences[fslot].gpu_ns = 0;
-                g_fences[fslot].error[0] = '\0';
+                g_fences[fslot].state = st;
                 g_fences[fslot].cb = cb;
 
                 [cb encodeSignalEvent:g_events[qidx] value:fence];
-                int captured_slot = fslot;
-                [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                    if (done.status == MTLCommandBufferStatusError) {
-                        const char *msg = done.error ? done.error.localizedDescription.UTF8String : "Metal execution error";
-                        strncpy(g_fences[captured_slot].error, msg, sizeof(g_fences[captured_slot].error) - 1);
-                        __atomic_store_n(&g_fences[captured_slot].faulted, 1, __ATOMIC_RELEASE);
-                    }
-                    double dt = done.GPUEndTime - done.GPUStartTime;
-                    if (dt > 0.0) {
-                        g_fences[captured_slot].gpu_ns = (uint64_t)(dt * 1.0e9);
-                    }
-                    __atomic_store_n(&g_fences[captured_slot].completed, 1, __ATOMIC_RELEASE);
-                }];
-                [cb commit];
-
                 if (async_mode) {
+                    // Capture heap-allocated `st` so slot reuse or RECOVER can never race the callback.
+                    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                        if (done.status == MTLCommandBufferStatusError) {
+                            const char *msg = done.error ? done.error.localizedDescription.UTF8String : "Metal execution error";
+                            strncpy(st->error, msg, sizeof(st->error) - 1);
+                            __atomic_store_n(&st->faulted, 1, __ATOMIC_RELEASE);
+                        }
+                        double dt = done.GPUEndTime - done.GPUStartTime;
+                        if (dt > 0.0) {
+                            st->gpu_ns = (uint64_t)(dt * 1.0e9);
+                        }
+                        __atomic_store_n(&st->completed, 1, __ATOMIC_RELEASE);
+                    }];
+                    [cb commit];
                     printf("OK {\"fence\":%" PRIu64 "}\n", fence);
                 } else {
+                    // Sync mode skips addCompletedHandler entirely and inspects `cb` after waitUntilCompleted.
+                    [cb commit];
                     [cb waitUntilCompleted];
-                    if (cb.status == MTLCommandBufferStatusError || __atomic_load_n(&g_fences[fslot].faulted, __ATOMIC_ACQUIRE)) {
-                        const char *emsg = g_fences[fslot].error[0] ? g_fences[fslot].error : "Metal queue error";
+                    if (cb.status == MTLCommandBufferStatusError) {
+                        const char *emsg = cb.error ? cb.error.localizedDescription.UTF8String : "Metal queue error";
                         g_fences[fslot].active = 0;
                         g_fences[fslot].cb = nil;
+                        g_fences[fslot].state = nil;
                         reply_err(SLIME_GPU_ERR_QUEUE_FAULT, emsg);
                         continue;
                     }
                     double dt = cb.GPUEndTime - cb.GPUStartTime;
-                    uint64_t ns = dt > 0.0 ? (uint64_t)(dt * 1.0e9) : g_fences[fslot].gpu_ns;
-                    g_fences[fslot].gpu_ns = ns;
-                    __atomic_store_n(&g_fences[fslot].completed, 1, __ATOMIC_RELEASE);
+                    uint64_t ns = dt > 0.0 ? (uint64_t)(dt * 1.0e9) : 0;
+                    st->gpu_ns = ns;
+                    __atomic_store_n(&st->completed, 1, __ATOMIC_RELEASE);
                     g_fences[fslot].cb = nil;
                     printf("OK {\"fence\":%" PRIu64 ",\"gpu_ns\":%" PRIu64 "}\n", fence, ns);
                 }
@@ -647,14 +688,14 @@ int main(void) {
                 uint64_t f = 0;
                 sscanf(line, "%*s %" SCNu64, &f);
                 FenceSlot *fs = find_fence(f);
-                if (!fs) { reply_err(SLIME_GPU_ERR_STALE_HANDLE, "unknown fence"); continue; }
-                if (!__atomic_load_n(&fs->completed, __ATOMIC_ACQUIRE)) {
+                if (!fs || !fs->state) { reply_err(SLIME_GPU_ERR_STALE_HANDLE, "unknown fence"); continue; }
+                if (!__atomic_load_n(&fs->state->completed, __ATOMIC_ACQUIRE)) {
                     puts("OK {\"done\":false}");
-                } else if (__atomic_load_n(&fs->faulted, __ATOMIC_ACQUIRE)) {
-                    reply_err(SLIME_GPU_ERR_QUEUE_FAULT, fs->error[0] ? fs->error : "Metal fault");
+                } else if (__atomic_load_n(&fs->state->faulted, __ATOMIC_ACQUIRE)) {
+                    reply_err(SLIME_GPU_ERR_QUEUE_FAULT, fs->state->error[0] ? fs->state->error : "Metal fault");
                     continue;
                 } else {
-                    printf("OK {\"done\":true,\"gpu_ns\":%" PRIu64 "}\n", fs->gpu_ns);
+                    printf("OK {\"done\":true,\"gpu_ns\":%" PRIu64 "}\n", fs->state->gpu_ns);
                 }
                 fflush(stdout);
                 continue;
@@ -664,19 +705,24 @@ int main(void) {
                 uint64_t f = 0;
                 sscanf(line, "%*s %" SCNu64, &f);
                 FenceSlot *fs = find_fence(f);
-                if (!fs) { reply_err(SLIME_GPU_ERR_STALE_HANDLE, "unknown fence"); continue; }
-                if (fs->cb) [fs->cb waitUntilCompleted];
-                if (__atomic_load_n(&fs->faulted, __ATOMIC_ACQUIRE)) {
-                    reply_err(SLIME_GPU_ERR_QUEUE_FAULT, fs->error[0] ? fs->error : "Metal fault");
+                if (!fs || !fs->state) { reply_err(SLIME_GPU_ERR_STALE_HANDLE, "unknown fence"); continue; }
+                id<MTLCommandBuffer> cb = fs->cb;
+                if (cb) [cb waitUntilCompleted];
+                if ((cb && cb.status == MTLCommandBufferStatusError) ||
+                    __atomic_load_n(&fs->state->faulted, __ATOMIC_ACQUIRE)) {
+                    const char *emsg = fs->state->error[0] ? fs->state->error
+                        : (cb && cb.error ? cb.error.localizedDescription.UTF8String : "Metal fault");
+                    fs->cb = nil;
+                    reply_err(SLIME_GPU_ERR_QUEUE_FAULT, emsg);
                     continue;
                 }
-                if (fs->cb) {
-                    double dt = fs->cb.GPUEndTime - fs->cb.GPUStartTime;
-                    if (dt > 0.0) fs->gpu_ns = (uint64_t)(dt * 1.0e9);
+                if (cb) {
+                    double dt = cb.GPUEndTime - cb.GPUStartTime;
+                    if (dt > 0.0) fs->state->gpu_ns = (uint64_t)(dt * 1.0e9);
                     fs->cb = nil;
                 }
-                __atomic_store_n(&fs->completed, 1, __ATOMIC_RELEASE);
-                printf("OK {\"fence\":%" PRIu64 ",\"gpu_ns\":%" PRIu64 "}\n", f, fs->gpu_ns);
+                __atomic_store_n(&fs->state->completed, 1, __ATOMIC_RELEASE);
+                printf("OK {\"fence\":%" PRIu64 ",\"gpu_ns\":%" PRIu64 "}\n", f, fs->state->gpu_ns);
                 fflush(stdout);
                 continue;
             }

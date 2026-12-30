@@ -61,12 +61,12 @@ typedef struct {
     void *mapped;
 } VkBufSlot;
 
-static void detect_spirv_bindings(const uint32_t *spv, size_t nwords, VkDescriptorType types[16], uint32_t *out_count) {
+static int detect_spirv_bindings(const uint32_t *spv, size_t nwords, VkDescriptorType types[16], uint32_t *out_count) {
     /* Minimal SPIR-V scanner mapping each descriptor binding -> StorageBuffer or UniformBuffer. */
     for (uint32_t i = 0; i < 16; i++) types[i] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     uint32_t max_binding = 0;
     int saw_any = 0;
-    if (nwords < 5) { *out_count = 16; return; }
+    if (nwords < 5) { *out_count = 0; return 1; }
     typedef struct { uint32_t id; uint32_t binding; int has_bind; int desc_set; uint32_t storage_class; } VarInfo;
     VarInfo vars[64];
     uint32_t nvars = 0;
@@ -105,7 +105,8 @@ static void detect_spirv_bindings(const uint32_t *spv, size_t nwords, VkDescript
         pos += wc;
     }
     for (uint32_t v = 0; v < nvars; v++) {
-        if (vars[v].has_bind && vars[v].desc_set == 0 && vars[v].binding < 16) {
+        if (vars[v].has_bind && vars[v].desc_set == 0) {
+            if (vars[v].binding >= 16) return 0;
             types[vars[v].binding] = (vars[v].storage_class == 2u)
                 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
                 : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -113,7 +114,8 @@ static void detect_spirv_bindings(const uint32_t *spv, size_t nwords, VkDescript
             saw_any = 1;
         }
     }
-    *out_count = saw_any ? max_binding : 16u;
+    *out_count = saw_any ? max_binding : 0u;
+    return 1;
 }
 
 typedef struct {
@@ -151,7 +153,10 @@ static uint32_t g_num_queues = 1;
 static VkCommandPool g_pool = VK_NULL_HANDLE;
 static VkDescriptorPool g_dpool = VK_NULL_HANDLE;
 static int g_has_f16 = 0;
-static int g_has_subgroup = 0;
+static int g_has_subgroups = 0;
+static int g_has_subgroup_arith = 0;
+static int g_has_subgroup_ballot = 0;
+static int g_has_subgroup_shuffle = 0;
 static uint32_t g_subgroup_size = 0;
 static float g_timestamp_period = 0.0f;
 static int g_has_timestamps = 0;
@@ -296,7 +301,10 @@ static int init_vulkan(void) {
     VkPhysicalDeviceProperties2 props2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sg };
     vkGetPhysicalDeviceProperties2(g_phys, &props2);
     g_subgroup_size = sg.subgroupSize;
-    g_has_subgroup = (sg.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+    g_has_subgroups = (sg.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT) != 0;
+    g_has_subgroup_arith = (sg.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+    g_has_subgroup_ballot = (sg.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0;
+    g_has_subgroup_shuffle = (sg.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
 
     VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12 };
@@ -327,8 +335,13 @@ static int init_vulkan(void) {
         .queueCount = g_num_queues,
         .pQueuePriorities = prios,
     };
+    VkPhysicalDeviceVulkan12Features enable_f12 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .shaderFloat16 = g_has_f16 ? VK_TRUE : VK_FALSE,
+    };
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = g_has_f16 ? &enable_f12 : NULL,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
     };
@@ -378,8 +391,8 @@ static void handle_probe(void) {
            "\"max_buffer_bytes\":%" PRIu64 ",\"max_workgroup_storage_bytes\":%u,"
            "\"max_workgroup_x\":%u,\"max_workgroup_y\":%u,\"max_workgroup_z\":%u,"
            "\"max_queues\":%u,\"subgroup_size\":%u,"
-           "\"features\":[\"storage_atomics_u32\",\"storage_atomics_i32\",\"storage_textures\","
-           "\"indirect_dispatch\",\"async_readback\"%s%s%s%s]}\n",
+           "\"features\":[\"storage_atomics_u32\",\"storage_atomics_i32\","
+           "\"indirect_dispatch\",\"async_readback\"%s%s%s%s%s%s%s]}\n",
            vendor, g_props.vendorID, g_props.deviceID, driver_ver,
            vk_device_class(g_props.deviceType), g_epoch,
            (uint64_t)g_props.limits.maxStorageBufferRange,
@@ -389,7 +402,10 @@ static void handle_probe(void) {
            g_props.limits.maxComputeWorkGroupSize[2],
            g_num_queues, g_subgroup_size,
            g_has_timestamps ? ",\"timestamp_query\"" : "",
-           g_has_subgroup ? ",\"subgroups\",\"subgroup_arithmetic\",\"subgroup_ballot\",\"subgroup_shuffle\"" : "",
+           g_has_subgroups ? ",\"subgroups\"" : "",
+           g_has_subgroup_arith ? ",\"subgroup_arithmetic\"" : "",
+           g_has_subgroup_ballot ? ",\"subgroup_ballot\"" : "",
+           g_has_subgroup_shuffle ? ",\"subgroup_shuffle\"" : "",
            g_has_f16 ? ",\"half_float\"" : "",
            g_num_queues > 1 ? ",\"multi_queue\"" : "");
     fflush(stdout);
@@ -411,8 +427,15 @@ int main(void) {
         return 2;
     }
 
-    char line[8192];
+    char line[65536];
     while (fgets(line, sizeof(line), stdin)) {
+        size_t line_len = strlen(line);
+        if (line_len == sizeof(line) - 1 && line[line_len - 1] != '\n') {
+            int ch;
+            while ((ch = fgetc(stdin)) != '\n' && ch != EOF) {}
+            reply_err(SLIME_GPU_ERR_UNSUPPORTED, "command line exceeds 65536-byte protocol limit");
+            continue;
+        }
         char cmd[64] = {0};
         if (sscanf(line, "%63s", cmd) != 1) continue;
         if (strcmp(cmd, "QUIT") == 0) {
@@ -489,9 +512,17 @@ int main(void) {
                 vkDestroyBuffer(g_dev, buf, NULL);
                 reply_err(SLIME_GPU_ERR_OOM, "vkAllocateMemory failed"); continue;
             }
-            vkBindBufferMemory(g_dev, buf, mem, 0);
+            if (vkBindBufferMemory(g_dev, buf, mem, 0) != VK_SUCCESS) {
+                vkDestroyBuffer(g_dev, buf, NULL);
+                vkFreeMemory(g_dev, mem, NULL);
+                reply_err(SLIME_GPU_ERR_OOM, "vkBindBufferMemory failed"); continue;
+            }
             void *mapped = NULL;
-            vkMapMemory(g_dev, mem, 0, bytes, 0, &mapped);
+            if (vkMapMemory(g_dev, mem, 0, bytes, 0, &mapped) != VK_SUCCESS || !mapped) {
+                vkDestroyBuffer(g_dev, buf, NULL);
+                vkFreeMemory(g_dev, mem, NULL);
+                reply_err(SLIME_GPU_ERR_OOM, "vkMapMemory failed"); continue;
+            }
             memset(mapped, 0, (size_t)bytes);
             g_bufs[slot] = (VkBufSlot){1, id, bytes, usage, buf, mem, mapped};
             printf("OK {\"allocated\":%" PRIu64 "}\n", bytes);
@@ -556,8 +587,12 @@ int main(void) {
                 free(entry); free(spv); reply_err(SLIME_GPU_ERR_SHADER, "short COMPILE payload"); continue;
             }
             VkDescriptorType btypes[16];
-            uint32_t nb = 16;
-            detect_spirv_bindings(spv, (size_t)(slen / 4u), btypes, &nb);
+            uint32_t nb = 0;
+            if (!detect_spirv_bindings(spv, (size_t)(slen / 4u), btypes, &nb)) {
+                free(spv); free(entry);
+                reply_err(SLIME_GPU_ERR_UNSUPPORTED, "SPIR-V binding slot exceeds Vulkan runtime limit (16)");
+                continue;
+            }
             VkShaderModuleCreateInfo smci = {
                 .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                 .codeSize = slen,
@@ -660,8 +695,22 @@ int main(void) {
             uint32_t nbufs = (uint32_t)strtoul(p, &p, 10);
             uint32_t ntexs = (uint32_t)strtoul(p, &p, 10);
             uint32_t nwaits = (uint32_t)strtoul(p, &p, 10);
-            (void)ntexs;
-            if (qidx >= g_num_queues) qidx = 0;
+            if (ntexs > 0) {
+                reply_err(SLIME_GPU_ERR_UNSUPPORTED, "storage textures are not supported on the Vulkan runtime");
+                continue;
+            }
+            if (nbufs > 16) {
+                reply_err(SLIME_GPU_ERR_UNSUPPORTED, "buffer binding count exceeds Vulkan runtime limit (16)");
+                continue;
+            }
+            if (nwaits > 64) {
+                reply_err(SLIME_GPU_ERR_UNSUPPORTED, "wait fence count exceeds Vulkan runtime limit (64)");
+                continue;
+            }
+            if (qidx >= g_num_queues) {
+                reply_err(SLIME_GPU_ERR_UNSUPPORTED, "queue index exceeds Vulkan queue count");
+                continue;
+            }
             VkPipeSlot *ps = find_pipe(pipe_id);
             if (!ps) { reply_err(SLIME_GPU_ERR_SHADER, "unknown pipeline id"); continue; }
 
@@ -679,13 +728,17 @@ int main(void) {
             VkWriteDescriptorSet writes[16];
             uint32_t wcount = 0;
             int bad = 0;
-            for (uint32_t i = 0; i < nbufs && i < 16; i++) {
+            for (uint32_t i = 0; i < nbufs; i++) {
                 uint32_t bid = (uint32_t)strtoul(p, &p, 10);
                 if (*p == ':') p++;
                 uint64_t off = strtoull(p, &p, 10);
                 VkBufSlot *bs = find_buf(bid);
-                if (!bs || off >= bs->bytes) {
+                if (!bs || off > bs->bytes) {
                     reply_err(SLIME_GPU_ERR_STALE_HANDLE, "invalid buffer binding");
+                    bad = 1; break;
+                }
+                if (off == bs->bytes) {
+                    reply_err(SLIME_GPU_ERR_UNSUPPORTED, "zero-length Vulkan descriptor range at buffer end is unsupported");
                     bad = 1; break;
                 }
                 dbis[wcount] = (VkDescriptorBufferInfo){ bs->buf, off, bs->bytes - off };
@@ -700,15 +753,26 @@ int main(void) {
                 wcount++;
             }
             if (bad) { vkFreeDescriptorSets(g_dev, g_dpool, 1, &dset); continue; }
-            for (uint32_t i = 0; i < ntexs; i++) {
-                (void)strtoul(p, &p, 10);
-            }
             if (wcount) vkUpdateDescriptorSets(g_dev, wcount, writes, 0, NULL);
+            int wait_failed = 0;
             for (uint32_t i = 0; i < nwaits; i++) {
                 uint64_t wf = strtoull(p, &p, 10);
                 VkFenceSlot *fs = find_fence(wf);
-                if (fs && !fs->completed) vkWaitForFences(g_dev, 1, &fs->fence, VK_TRUE, UINT64_MAX);
+                if (fs && !fs->completed) {
+                    VkResult wr = vkWaitForFences(g_dev, 1, &fs->fence, VK_TRUE, UINT64_MAX);
+                    if (wr != VK_SUCCESS) {
+                        if (wr == VK_ERROR_DEVICE_LOST) g_device_lost = 1;
+                        vkFreeDescriptorSets(g_dev, g_dpool, 1, &dset);
+                        reply_err(wr == VK_ERROR_DEVICE_LOST ? SLIME_GPU_ERR_DEVICE_LOST : SLIME_GPU_ERR_QUEUE_FAULT,
+                                  "vkWaitForFences failed on dependency fence");
+                        wait_failed = 1;
+                        break;
+                    }
+                    fs->gpu_ns = read_qpool_ns(fs);
+                    fs->completed = 1;
+                }
             }
+            if (wait_failed) continue;
 
             VkCommandBufferAllocateInfo cbai = {
                 .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -717,9 +781,17 @@ int main(void) {
                 .commandBufferCount = 1,
             };
             VkCommandBuffer cmd = VK_NULL_HANDLE;
-            vkAllocateCommandBuffers(g_dev, &cbai, &cmd);
+            if (vkAllocateCommandBuffers(g_dev, &cbai, &cmd) != VK_SUCCESS ||
+                !cmd) {
+                vkFreeDescriptorSets(g_dev, g_dpool, 1, &dset);
+                reply_err(SLIME_GPU_ERR_OOM, "vkAllocateCommandBuffers failed"); continue;
+            }
             VkCommandBufferBeginInfo cbbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-            vkBeginCommandBuffer(cmd, &cbbi);
+            if (vkBeginCommandBuffer(cmd, &cbbi) != VK_SUCCESS) {
+                vkFreeCommandBuffers(g_dev, g_pool, 1, &cmd);
+                vkFreeDescriptorSets(g_dev, g_dpool, 1, &dset);
+                reply_err(SLIME_GPU_ERR_QUEUE_FAULT, "vkBeginCommandBuffer failed"); continue;
+            }
             VkQueryPool qp = VK_NULL_HANDLE;
             if (g_has_timestamps) {
                 VkQueryPoolCreateInfo qpci = {
@@ -748,11 +820,43 @@ int main(void) {
                 vkCmdDispatch(cmd, (uint32_t)g0, (uint32_t)g1, (uint32_t)g2);
             }
             if (qp) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
-            vkEndCommandBuffer(cmd);
+            if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+                vkFreeCommandBuffers(g_dev, g_pool, 1, &cmd);
+                if (qp) vkDestroyQueryPool(g_dev, qp, NULL);
+                vkFreeDescriptorSets(g_dev, g_dpool, 1, &dset);
+                reply_err(SLIME_GPU_ERR_QUEUE_FAULT, "vkEndCommandBuffer failed"); continue;
+            }
+
+            int fslot = -1;
+            for (int i = 0; i < SLIME_GPU_MAX_FENCES; i++) if (!g_fences[i].active) { fslot = i; break; }
+            if (fslot < 0) {
+                for (int i = 0; i < SLIME_GPU_MAX_FENCES; i++) {
+                    if (g_fences[i].completed) {
+                        if (g_fences[i].qpool) vkDestroyQueryPool(g_dev, g_fences[i].qpool, NULL);
+                        if (g_fences[i].fence) vkDestroyFence(g_dev, g_fences[i].fence, NULL);
+                        if (g_fences[i].cmd) vkFreeCommandBuffers(g_dev, g_pool, 1, &g_fences[i].cmd);
+                        if (g_fences[i].dset) vkFreeDescriptorSets(g_dev, g_dpool, 1, &g_fences[i].dset);
+                        g_fences[i].active = 0;
+                        fslot = i;
+                        break;
+                    }
+                }
+            }
+            if (fslot < 0) {
+                vkFreeCommandBuffers(g_dev, g_pool, 1, &cmd);
+                if (qp) vkDestroyQueryPool(g_dev, qp, NULL);
+                vkFreeDescriptorSets(g_dev, g_dpool, 1, &dset);
+                reply_err(SLIME_GPU_ERR_OOM, "Vulkan fence table full"); continue;
+            }
 
             VkFence fence = VK_NULL_HANDLE;
             VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-            vkCreateFence(g_dev, &fci, NULL, &fence);
+            if (vkCreateFence(g_dev, &fci, NULL, &fence) != VK_SUCCESS) {
+                vkFreeCommandBuffers(g_dev, g_pool, 1, &cmd);
+                if (qp) vkDestroyQueryPool(g_dev, qp, NULL);
+                vkFreeDescriptorSets(g_dev, g_dpool, 1, &dset);
+                reply_err(SLIME_GPU_ERR_OOM, "vkCreateFence failed"); continue;
+            }
             VkSubmitInfo si = {
                 .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                 .commandBufferCount = 1,
@@ -760,6 +864,7 @@ int main(void) {
             };
             VkResult sr = vkQueueSubmit(g_queues[qidx], 1, &si, fence);
             if (sr != VK_SUCCESS) {
+                if (sr == VK_ERROR_DEVICE_LOST) g_device_lost = 1;
                 vkDestroyFence(g_dev, fence, NULL);
                 vkFreeCommandBuffers(g_dev, g_pool, 1, &cmd);
                 if (qp) vkDestroyQueryPool(g_dev, qp, NULL);
@@ -769,14 +874,17 @@ int main(void) {
                 continue;
             }
             uint64_t fid = g_next_fence++;
-            int fslot = -1;
-            for (int i = 0; i < SLIME_GPU_MAX_FENCES; i++) if (!g_fences[i].active) { fslot = i; break; }
-            if (fslot < 0) fslot = 0;
             g_fences[fslot] = (VkFenceSlot){1, fid, fence, cmd, dset, qp, qp != VK_NULL_HANDLE, 0, 0};
             if (async_mode) {
                 printf("OK {\"fence\":%" PRIu64 "}\n", fid);
             } else {
-                vkWaitForFences(g_dev, 1, &fence, VK_TRUE, UINT64_MAX);
+                VkResult wr = vkWaitForFences(g_dev, 1, &fence, VK_TRUE, UINT64_MAX);
+                if (wr != VK_SUCCESS) {
+                    if (wr == VK_ERROR_DEVICE_LOST) g_device_lost = 1;
+                    reply_err(wr == VK_ERROR_DEVICE_LOST ? SLIME_GPU_ERR_DEVICE_LOST : SLIME_GPU_ERR_QUEUE_FAULT,
+                              "vkWaitForFences failed");
+                    continue;
+                }
                 g_fences[fslot].gpu_ns = read_qpool_ns(&g_fences[fslot]);
                 g_fences[fslot].completed = 1;
                 printf("OK {\"fence\":%" PRIu64 ",\"gpu_ns\":%" PRIu64 "}\n", fid, g_fences[fslot].gpu_ns);
@@ -804,7 +912,13 @@ int main(void) {
             VkFenceSlot *fs = find_fence(f);
             if (!fs) { reply_err(SLIME_GPU_ERR_STALE_HANDLE, "unknown fence"); continue; }
             if (!fs->completed) {
-                vkWaitForFences(g_dev, 1, &fs->fence, VK_TRUE, UINT64_MAX);
+                VkResult wr = vkWaitForFences(g_dev, 1, &fs->fence, VK_TRUE, UINT64_MAX);
+                if (wr != VK_SUCCESS) {
+                    if (wr == VK_ERROR_DEVICE_LOST) g_device_lost = 1;
+                    reply_err(wr == VK_ERROR_DEVICE_LOST ? SLIME_GPU_ERR_DEVICE_LOST : SLIME_GPU_ERR_QUEUE_FAULT,
+                              "vkWaitForFences failed");
+                    continue;
+                }
                 fs->gpu_ns = read_qpool_ns(fs);
                 fs->completed = 1;
             }

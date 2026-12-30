@@ -40,30 +40,107 @@ pub struct ShaderReflectionRecord {
     pub binding_count: usize,
 }
 
+fn push_json_str(out: &mut String, s: &str) {
+    use std::fmt::Write as _;
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn strip_c_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+        } else {
+            let ch = src[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn has_func_decl_token(src: &str, name: &str) -> bool {
+    let mut offset = 0usize;
+    while let Some(rel) = src[offset..].find(name) {
+        let pos = offset + rel;
+        let before_ok = pos == 0
+            || !src[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after = &src[pos + name.len()..];
+        let after_trimmed = after.trim_start();
+        if before_ok && after_trimmed.starts_with('(') {
+            return true;
+        }
+        offset = pos + name.len();
+    }
+    false
+}
+
 impl ShaderReflectionRecord {
     /// Serialize this provenance record as compact JSON.
     pub fn to_json(&self) -> String {
-        let ptx = match &self.ptx_hash {
-            Some(h) => format!("\"{h}\""),
-            None => "null".into(),
-        };
-        let glsl = self
-            .glsl_es_hashes
-            .iter()
-            .map(|(f, h)| format!("{{\"file\":\"{f}\",\"sha256\":\"{h}\"}}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        format!(
-            "{{\"module\":\"{}\",\"layout_sha256\":\"{}\",\"wgsl_sha256\":\"{}\",\"spirv_sha256\":\"{}\",\"msl_sha256\":\"{}\",\"hlsl_sha256\":\"{}\",\"ptx_sha256\":{ptx},\"glsl_es_sha256\":[{glsl}],\"entry_count\":{},\"binding_count\":{}}}",
-            self.module_name,
-            self.layout_hash,
-            self.wgsl_hash,
-            self.spirv_hash,
-            self.msl_hash,
-            self.hlsl_hash,
-            self.entry_count,
-            self.binding_count,
-        )
+        let mut out = String::with_capacity(512);
+        out.push_str("{\"module\":");
+        push_json_str(&mut out, &self.module_name);
+        out.push_str(",\"layout_sha256\":");
+        push_json_str(&mut out, &self.layout_hash);
+        out.push_str(",\"wgsl_sha256\":");
+        push_json_str(&mut out, &self.wgsl_hash);
+        out.push_str(",\"spirv_sha256\":");
+        push_json_str(&mut out, &self.spirv_hash);
+        out.push_str(",\"msl_sha256\":");
+        push_json_str(&mut out, &self.msl_hash);
+        out.push_str(",\"hlsl_sha256\":");
+        push_json_str(&mut out, &self.hlsl_hash);
+        out.push_str(",\"ptx_sha256\":");
+        match &self.ptx_hash {
+            Some(h) => push_json_str(&mut out, h),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"glsl_es_sha256\":[");
+        for (i, (f, h)) in self.glsl_es_hashes.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"file\":");
+            push_json_str(&mut out, f);
+            out.push_str(",\"sha256\":");
+            push_json_str(&mut out, h);
+            out.push('}');
+        }
+        out.push_str(&format!(
+            "],\"entry_count\":{},\"binding_count\":{}}}",
+            self.entry_count, self.binding_count
+        ));
+        out
     }
 }
 
@@ -86,12 +163,26 @@ pub fn validate_spirv_words(
             format!("invalid SPIR-V magic 0x{:08x} (expected 0x{SPIRV_MAGIC:08x})", words[0]),
         ));
     }
+    if !(0x0001_0000..=0x0001_0600).contains(&words[1]) {
+        return Err(GpuError::with_context(
+            GpuErrorKind::ShaderInvalid,
+            "spirv",
+            format!("invalid SPIR-V version 0x{:08x} (expected 1.0..=1.6)", words[1]),
+        ));
+    }
     let bound = words[3];
     if bound == 0 {
         return Err(GpuError::with_context(
             GpuErrorKind::ShaderInvalid,
             "spirv",
             "SPIR-V id bound must be non-zero",
+        ));
+    }
+    if words[4] != 0 {
+        return Err(GpuError::with_context(
+            GpuErrorKind::ShaderInvalid,
+            "spirv",
+            format!("invalid SPIR-V reserved schema word {} (must be 0)", words[4]),
         ));
     }
 
@@ -115,38 +206,69 @@ pub fn validate_spirv_words(
                 format!("unknown SPIR-V opcode {op_raw} at word {pos}"),
             )
         })?;
-        if op == Op::EntryPoint {
-            if wc < 4 {
+        let check_id = |id: u32, label: &str| -> Result<(), GpuError> {
+            if id == 0 || id >= bound {
                 return Err(GpuError::with_context(
                     GpuErrorKind::ShaderInvalid,
                     "spirv",
-                    "truncated OpEntryPoint instruction",
+                    format!("SPIR-V {label} id {id} out of bound {bound} at word {pos}"),
                 ));
             }
-            let bytes: Vec<u8> = words[pos + 3..pos + wc]
-                .iter()
-                .flat_map(|w| w.to_le_bytes())
-                .take_while(|&b| b != 0)
-                .collect();
-            let name = String::from_utf8(bytes).map_err(|_| {
-                GpuError::with_context(
-                    GpuErrorKind::ShaderInvalid,
-                    "spirv",
-                    "OpEntryPoint name is not valid UTF-8",
-                )
-            })?;
-            found_entries.push(name);
+            Ok(())
+        };
+        match op {
+            Op::EntryPoint => {
+                if wc < 4 {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::ShaderInvalid,
+                        "spirv",
+                        "truncated OpEntryPoint instruction",
+                    ));
+                }
+                check_id(words[pos + 2], "entry-point")?;
+                let bytes: Vec<u8> = words[pos + 3..pos + wc]
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .take_while(|&b| b != 0)
+                    .collect();
+                let name = String::from_utf8(bytes).map_err(|_| {
+                    GpuError::with_context(
+                        GpuErrorKind::ShaderInvalid,
+                        "spirv",
+                        "OpEntryPoint name is not valid UTF-8",
+                    )
+                })?;
+                found_entries.push(name);
+            }
+            Op::Function | Op::Variable if wc >= 3 => {
+                check_id(words[pos + 1], "result-type")?;
+                check_id(words[pos + 2], "result")?;
+            }
+            Op::Name | Op::Decorate if wc >= 2 => {
+                check_id(words[pos + 1], "target")?;
+            }
+            _ => {}
         }
         pos += wc;
     }
 
     let found_set: BTreeSet<&str> = found_entries.iter().map(String::as_str).collect();
-    for expected in expected_entries {
+    let expected_set: BTreeSet<&str> = expected_entries.iter().copied().collect();
+    for expected in &expected_set {
         if !found_set.contains(expected) {
             return Err(GpuError::with_context(
                 GpuErrorKind::ShaderInvalid,
                 "spirv",
                 format!("SPIR-V missing manifest entry point `{expected}`"),
+            ));
+        }
+    }
+    for extra in &found_set {
+        if !expected_set.contains(extra) {
+            return Err(GpuError::with_context(
+                GpuErrorKind::ShaderInvalid,
+                "spirv",
+                format!("SPIR-V contains unexpected entry point `{extra}` not in manifest"),
             ));
         }
     }
@@ -220,15 +342,17 @@ pub fn validate_bundle_reflection(
             "MSL missing safe floating-point pragma",
         ));
     }
+    let msl_code = strip_c_comments(&bundle.shaders.msl);
+    let hlsl_code = strip_c_comments(&bundle.shaders.hlsl);
     for entry in &bundle.manifest.entry_points {
-        if !bundle.shaders.msl.contains(&entry.msl_name) {
+        if !has_func_decl_token(&msl_code, &entry.msl_name) {
             return Err(GpuError::with_context(
                 GpuErrorKind::ShaderInvalid,
                 "msl",
                 format!("MSL missing reflected entry symbol `{}`", entry.msl_name),
             ));
         }
-        if !bundle.shaders.hlsl.contains(&entry.hlsl_name) {
+        if !has_func_decl_token(&hlsl_code, &entry.hlsl_name) {
             return Err(GpuError::with_context(
                 GpuErrorKind::ShaderInvalid,
                 "hlsl",

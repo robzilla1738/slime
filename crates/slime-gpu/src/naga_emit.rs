@@ -1296,7 +1296,13 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
                 GpuStmt::Assign { target, value } => {
                     let ptr = self.lower_place_ptr(target, block)?;
-                    let val = self.lower_expr_val(value, block)?;
+                    let mut val = self.lower_expr_val(value, block)?;
+                    if self
+                        .infer_place_type(target)
+                        .is_ok_and(|t| is_f16_type(&t))
+                    {
+                        val = self.emit_quantize_f16(val, block);
+                    }
                     block.push(
                         Statement::Store {
                             pointer: ptr,
@@ -1393,6 +1399,18 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     block.push(Statement::Barrier(flags), Span::UNDEFINED);
                 }
                 GpuStmt::Atomic { target, op, value, compare, result_local } => {
+                    let atomic_scalar = match self.infer_place_type(target)? {
+                        GpuType::Atomic(s @ (GpuScalar::U32 | GpuScalar::I32))
+                        | GpuType::Scalar(s @ (GpuScalar::U32 | GpuScalar::I32)) => s,
+                        other => {
+                            return Err(GpuError::with_context(
+                                GpuErrorKind::Unsupported,
+                                self.func_name,
+                                format!("atomic operation unsupported on element type {other:?}"),
+                            ));
+                        }
+                    };
+                    let naga_scalar = NagaLowerer::lower_scalar(atomic_scalar);
                     let ptr = self.lower_place_ptr(target, block)?;
                     let val = self.lower_expr_val(value, block)?;
                     let res_expr = match op {
@@ -1421,7 +1439,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                                 })?;
                                 let cas_id = self.lowerer.hlsl_cas_count;
                                 self.lowerer.hlsl_cas_count += 1;
-                                let cmp_ty = self.lowerer.intern_scalar(GpuScalar::U32);
+                                let cmp_ty = self.lowerer.intern_scalar(atomic_scalar);
                                 let cmp_lv = self.func.local_variables.append(
                                     LocalVariable {
                                         name: Some(format!("_slime_cas_cmp_{cas_id}")),
@@ -1459,10 +1477,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             let comparison = is_cas && !hlsl_cas;
                             let res_ty = if comparison {
                                 self.lowerer.naga.generate_predeclared_type(
-                                    naga::PredeclaredType::AtomicCompareExchangeWeakResult(Scalar::U32),
+                                    naga::PredeclaredType::AtomicCompareExchangeWeakResult(naga_scalar),
                                 )
                             } else {
-                                self.lowerer.intern_scalar(GpuScalar::U32)
+                                self.lowerer.intern_scalar(atomic_scalar)
                             };
                             let result = self.append_no_emit(Expression::AtomicResult {
                                 ty: res_ty,
@@ -1637,6 +1655,83 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
         }
         Ok(())
+    }
+
+    fn emit_quantize_f16(&mut self, arg: Handle<Expression>, block: &mut Block) -> Handle<Expression> {
+        self.emit_expr(
+            block,
+            Expression::Math {
+                fun: MathFunction::QuantizeToF16,
+                arg,
+                arg1: None,
+                arg2: None,
+                arg3: None,
+            },
+        )
+    }
+
+    fn infer_place_type(&self, place: &GpuPlace) -> Result<GpuType, GpuError> {
+        let mut ty = match place.root {
+            GpuPlaceRoot::Param(i) => self
+                .param_tys
+                .get(i as usize)
+                .cloned()
+                .ok_or_else(|| {
+                    GpuError::with_context(
+                        GpuErrorKind::Lowering,
+                        self.func_name,
+                        format!("invalid param index {i}"),
+                    )
+                })?,
+            GpuPlaceRoot::Local(id) => self
+                .locals
+                .get(&id)
+                .map(|(_, t)| t.clone())
+                .ok_or_else(|| {
+                    GpuError::with_context(
+                        GpuErrorKind::Lowering,
+                        self.func_name,
+                        format!("unknown local id {id}"),
+                    )
+                })?,
+            GpuPlaceRoot::Global(gid) => self
+                .lowerer
+                .src
+                .globals
+                .get(gid.0 as usize)
+                .map(|g| g.ty.clone())
+                .ok_or_else(|| {
+                    GpuError::with_context(
+                        GpuErrorKind::Lowering,
+                        self.func_name,
+                        format!("unknown global id {}", gid.0),
+                    )
+                })?,
+        };
+        for proj in &place.projections {
+            ty = match (proj, ty) {
+                (GpuPlaceProj::Index(_), GpuType::RuntimeArray { elem } | GpuType::Array { elem, .. }) => {
+                    *elem
+                }
+                (GpuPlaceProj::Index(_), GpuType::Vector { scalar, .. }) => GpuType::Scalar(scalar),
+                (GpuPlaceProj::Field(index), GpuType::Struct(sid)) => self
+                    .lowerer
+                    .src
+                    .structs
+                    .get(sid.0 as usize)
+                    .and_then(|s| s.fields.get(*index as usize))
+                    .map(|f| f.ty.clone())
+                    .ok_or_else(|| {
+                        GpuError::with_context(
+                            GpuErrorKind::Lowering,
+                            self.func_name,
+                            format!("invalid field index {index} on struct {}", sid.0),
+                        )
+                    })?,
+                (_, other) => return Ok(other),
+            };
+        }
+        Ok(ty)
     }
 
     fn lower_place_ptr(&mut self, place: &GpuPlace, block: &mut Block) -> Result<Handle<Expression>, GpuError> {
@@ -2160,9 +2255,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             return Ok(self.emit_expr(block, Expression::Load { pointer: inner_ptr }));
         }
         let loaded = self.emit_expr(block, Expression::Load { pointer: ptr });
-        if matches!(info, Some((LayoutRule::Std140, false))) {
+        let loaded = if matches!(info, Some((LayoutRule::Std140, false))) {
             let ty = self.infer_expr_type(expr)?;
-            self.convert_from_std140(loaded, &ty, block)
+            self.convert_from_std140(loaded, &ty, block)?
+        } else {
+            loaded
+        };
+        if self.infer_expr_type(expr).is_ok_and(|t| is_f16_type(&t)) {
+            Ok(self.emit_quantize_f16(loaded, block))
         } else {
             Ok(loaded)
         }
@@ -2427,14 +2527,27 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     GpuBinaryOp::Shl => BinaryOperator::ShiftLeft,
                     GpuBinaryOp::Shr => BinaryOperator::ShiftRight,
                 };
-                Ok(self.emit_expr(
+                let res = self.emit_expr(
                     block,
                     Expression::Binary {
                         op: nop,
                         left: lh,
                         right: rh,
                     },
-                ))
+                );
+                let is_arith = matches!(
+                    op,
+                    GpuBinaryOp::Add
+                        | GpuBinaryOp::Sub
+                        | GpuBinaryOp::Mul
+                        | GpuBinaryOp::Div
+                        | GpuBinaryOp::Rem
+                );
+                if is_arith && (is_f16_type(&left_ty) || is_f16_type(&right_ty)) {
+                    Ok(self.emit_quantize_f16(res, block))
+                } else {
+                    Ok(res)
+                }
             }
             GpuExpr::Math { func, args } => {
                 let broadcast = matches!(func, GpuMathFn::Min | GpuMathFn::Max | GpuMathFn::Clamp
@@ -2677,14 +2790,19 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             GpuExpr::Cast { expr, to } => {
                 let h = self.lower_expr_val(expr, block)?;
                 let kind = NagaLowerer::lower_scalar(*to).kind;
-                Ok(self.emit_expr(
+                let cast_h = self.emit_expr(
                     block,
                     Expression::As {
                         expr: h,
                         kind,
                         convert: Some(if *to == GpuScalar::Bool { 1 } else { 4 }),
                     },
-                ))
+                );
+                if *to == GpuScalar::F16 {
+                    Ok(self.emit_quantize_f16(cast_h, block))
+                } else {
+                    Ok(cast_h)
+                }
             }
             GpuExpr::Select {
                 cond,
@@ -3117,34 +3235,98 @@ pub fn lower_and_emit(
     })
 }
 
+fn is_f16_type(ty: &GpuType) -> bool {
+    matches!(
+        ty,
+        GpuType::Scalar(GpuScalar::F16) | GpuType::Vector { scalar: GpuScalar::F16, .. }
+    )
+}
+
+fn strip_wgsl_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+        } else {
+            let ch = src[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 fn wgsl_uses_subgroups(wgsl: &str) -> bool {
-    [
-        "subgroup_size",
-        "subgroup_invocation_id",
-        "subgroup_id",
-        "num_subgroups",
-        "subgroupBallot(",
-        "subgroupAdd(",
-        "subgroupExclusiveAdd(",
-        "subgroupInclusiveAdd(",
-        "subgroupMul(",
-        "subgroupExclusiveMul(",
-        "subgroupInclusiveMul(",
-        "subgroupMin(",
-        "subgroupMax(",
-        "subgroupAnd(",
-        "subgroupOr(",
-        "subgroupXor(",
-        "subgroupAll(",
-        "subgroupAny(",
-        "subgroupBroadcast(",
-        "subgroupShuffle(",
-        "subgroupShuffleUp(",
-        "subgroupShuffleDown(",
-        "subgroupShuffleXor(",
-    ]
-    .iter()
-    .any(|tok| wgsl.contains(tok))
+    let code = strip_wgsl_comments(wgsl);
+    // Match `@builtin(subgroup_*)` attributes (allowing whitespace inside parens).
+    let mut off = 0usize;
+    while let Some(rel) = code[off..].find("@builtin") {
+        let pos = off + rel + "@builtin".len();
+        let after = code[pos..].trim_start();
+        if let Some(rest) = after.strip_prefix('(') {
+            if let Some(end) = rest.find(')') {
+                let name = rest[..end].trim();
+                if matches!(
+                    name,
+                    "subgroup_size" | "subgroup_invocation_id" | "subgroup_id" | "num_subgroups"
+                ) {
+                    return true;
+                }
+            }
+        }
+        off = pos;
+    }
+    // Match word-bounded subgroup built-in calls followed by `(`.
+    const CALLS: &[&str] = &[
+        "subgroupBallot",
+        "subgroupAdd",
+        "subgroupExclusiveAdd",
+        "subgroupInclusiveAdd",
+        "subgroupMul",
+        "subgroupExclusiveMul",
+        "subgroupInclusiveMul",
+        "subgroupMin",
+        "subgroupMax",
+        "subgroupAnd",
+        "subgroupOr",
+        "subgroupXor",
+        "subgroupAll",
+        "subgroupAny",
+        "subgroupBroadcast",
+        "subgroupShuffle",
+        "subgroupShuffleUp",
+        "subgroupShuffleDown",
+        "subgroupShuffleXor",
+    ];
+    for name in CALLS {
+        let mut cursor = 0usize;
+        while let Some(rel) = code[cursor..].find(name) {
+            let pos = cursor + rel;
+            let before_ok = pos == 0
+                || !code[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            let after_ok = code[pos + name.len()..].trim_start().starts_with('(');
+            if before_ok && after_ok {
+                return true;
+            }
+            cursor = pos + name.len();
+        }
+    }
+    false
 }
 
 fn stmt_has_compare_exchange(stmt: &GpuStmt) -> bool {

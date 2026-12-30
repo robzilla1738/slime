@@ -17,8 +17,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::error::{GpuError, GpuErrorKind};
 use crate::ir::{
-    GpuAddressSpace, GpuBarrier, GpuBinaryOp, GpuBuiltin, GpuExpr, GpuFunction, GpuGlobalId,
-    GpuIoBinding, GpuLiteral, GpuModule, GpuPlaceProj, GpuPlaceRoot, GpuSpan, GpuStage, GpuStmt,
+    GpuAddressSpace, GpuBarrier, GpuBinaryOp, GpuBuiltin, GpuExpr, GpuFuncId, GpuFunction,
+    GpuGlobalId, GpuIoBinding, GpuLiteral, GpuModule, GpuPlaceProj, GpuPlaceRoot, GpuSpan,
+    GpuStage, GpuStmt,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,8 +36,12 @@ enum Prov {
     LocalRowMajor { row_axis: u8, col_axis: u8 },
     /// Linear function `mul * global_id[axis] + add`.
     GlobalAffine { axis: u8, mul: i64, add: i64 },
+    /// `global_id[axis] * uniform_stride` (not injective alone; forms `GlobalRowMajor` when `+ col`).
+    GlobalScaledByUniform(u8),
     /// `row_axis * uniform_or_const + col_axis` where axes are distinct global axes.
     GlobalRowMajor { row_axis: u8, col_axis: u8 },
+    /// `workgroup_id[axis] * wg_dims[axis]` ready to add `local_id[axis]`.
+    WorkgroupScaled(u8),
     /// `local_id + workgroup_id * workgroup_dim` (globally injective!).
     GlobalFlat,
     /// `workgroup_id[axis]` (constant across lanes in a workgroup, distinct across workgroups).
@@ -81,7 +86,6 @@ impl WgKey {
             }
             (Self::LocalXor(a1, m1), Self::LocalXor(a2, m2)) => a1 == a2 && m1 == m2,
             (Self::LocalRowMajor(r1, c1), Self::LocalRowMajor(r2, c2)) => r1 == r2 && c1 == c2,
-            (Self::Const(c1), Self::Const(c2)) => c1 == c2,
             _ => false,
         }
     }
@@ -100,15 +104,29 @@ impl WgKey {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExactLane {
+    Flat(i64),
+    Xyz(i64, i64, i64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TexCoordKey {
+    axes: Vec<Option<u8>>,
+    consts: Vec<Option<i64>>,
+    disjoint_global: bool,
+}
+
+impl TexCoordKey {
+    fn same_thread_match(&self, other: &Self) -> bool {
+        self.disjoint_global && other.disjoint_global && self.axes == other.axes && self.consts == other.consts
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GuardState {
-    single_lane_x: bool,
-    single_lane_y: bool,
-    single_lane_z: bool,
-    single_lane_flat: bool,
-    single_wg_x: bool,
-    single_wg_y: bool,
-    single_wg_z: bool,
+    lane_eq: [Option<i64>; 4],
+    wg_eq: [Option<i64>; 3],
     /// Active `local_id[axis] < sym_local` bound (e.g. `li < stride` in tree reduction).
     lt_uniform_sym: Option<(u8, u32)>,
     /// Pairs `(base_local, partner_local)` proved ordered (`partner > base` or `base < partner`).
@@ -119,34 +137,61 @@ struct GuardState {
 impl GuardState {
     fn new(wg_dims: [u32; 3]) -> Self {
         Self {
-            single_lane_x: wg_dims[0] == 1,
-            single_lane_y: wg_dims[1] == 1,
-            single_lane_z: wg_dims[2] == 1,
-            single_lane_flat: wg_dims[0] == 1 && wg_dims[1] == 1 && wg_dims[2] == 1,
-            single_wg_x: false,
-            single_wg_y: false,
-            single_wg_z: false,
+            lane_eq: [
+                (wg_dims[0] == 1).then_some(0),
+                (wg_dims[1] == 1).then_some(0),
+                (wg_dims[2] == 1).then_some(0),
+                (wg_dims[0] == 1 && wg_dims[1] == 1 && wg_dims[2] == 1).then_some(0),
+            ],
+            wg_eq: [None, None, None],
             lt_uniform_sym: None,
             ordered_xor_pairs: HashSet::new(),
             wg_dims,
         }
     }
 
+    fn exact_lane(&self) -> Option<ExactLane> {
+        if let Some(f) = self.lane_eq[3] {
+            Some(ExactLane::Flat(f))
+        } else if let (Some(x), Some(y), Some(z)) = (self.lane_eq[0], self.lane_eq[1], self.lane_eq[2]) {
+            Some(ExactLane::Xyz(x, y, z))
+        } else {
+            None
+        }
+    }
+
+    fn exact_wg(&self) -> Option<[i64; 3]> {
+        Some([self.wg_eq[0]?, self.wg_eq[1]?, self.wg_eq[2]?])
+    }
+
     fn single_lane_in_wg(&self) -> bool {
-        self.single_lane_flat || (self.single_lane_x && self.single_lane_y && self.single_lane_z)
+        self.exact_lane().is_some()
     }
 
     fn single_lane_global(&self) -> bool {
-        self.single_lane_in_wg() && self.single_wg_x && self.single_wg_y && self.single_wg_z
+        self.exact_lane().is_some() && self.exact_wg().is_some()
+    }
+
+    fn same_guarded_lane(&self, other: Option<ExactLane>) -> bool {
+        matches!((self.exact_lane(), other), (Some(a), Some(b)) if a == b)
+    }
+
+    fn same_guarded_global(&self, other_lane: Option<ExactLane>, other_wg: Option<[i64; 3]>) -> bool {
+        self.same_guarded_lane(other_lane)
+            && matches!((self.exact_wg(), other_wg), (Some(a), Some(b)) if a == b)
     }
 }
 
+type StorageAccessEntry = (Prov, Option<ExactLane>, Option<[i64; 3]>);
+type TexWriteEntry = (TexCoordKey, Option<ExactLane>, Option<[i64; 3]>);
+
 #[derive(Clone, Debug, Default)]
 struct EpochState {
-    wg_reads: HashMap<GpuGlobalId, Vec<(WgKey, bool)>>,
-    wg_writes: HashMap<GpuGlobalId, Vec<(WgKey, bool)>>,
-    storage_writes: HashMap<GpuGlobalId, Vec<(Prov, bool)>>,
-    storage_reads: HashMap<GpuGlobalId, Vec<Prov>>,
+    wg_reads: HashMap<GpuGlobalId, Vec<(WgKey, Option<ExactLane>)>>,
+    wg_writes: HashMap<GpuGlobalId, Vec<(WgKey, Option<ExactLane>)>>,
+    storage_writes: HashMap<GpuGlobalId, Vec<StorageAccessEntry>>,
+    storage_reads: HashMap<GpuGlobalId, Vec<StorageAccessEntry>>,
+    tex_writes: HashMap<GpuGlobalId, Vec<TexWriteEntry>>,
     atomic_globals: HashSet<GpuGlobalId>,
     nonatomic_globals: HashSet<GpuGlobalId>,
 }
@@ -185,6 +230,14 @@ impl EpochState {
                 }
             }
         }
+        for (&gid, list) in &other.tex_writes {
+            let entry = self.tex_writes.entry(gid).or_default();
+            for item in list {
+                if !entry.contains(item) {
+                    entry.push(item.clone());
+                }
+            }
+        }
         self.atomic_globals.extend(&other.atomic_globals);
         self.nonatomic_globals.extend(&other.nonatomic_globals);
     }
@@ -197,6 +250,7 @@ impl EpochState {
     fn clear_storage(&mut self) {
         self.storage_reads.clear();
         self.storage_writes.clear();
+        self.tex_writes.clear();
     }
 }
 
@@ -209,12 +263,17 @@ pub fn validate_compute_races(module: &GpuModule) -> Result<(), GpuError> {
         if func.stage != Some(GpuStage::Compute) {
             continue;
         }
+        let fid = GpuFuncId(idx as u32);
         let wg_dims = func.workgroup_size.unwrap_or([1, 1, 1]);
+        let mut call_stack = HashSet::new();
+        call_stack.insert(fid);
         let mut checker = RaceChecker {
             module,
             func,
             locals: HashMap::new(),
-            span: module.func_span(crate::ir::GpuFuncId(idx as u32)),
+            param_provs: Vec::new(),
+            call_stack,
+            span: module.func_span(fid),
         };
         let mut epoch = EpochState::default();
         let guard = GuardState::new(wg_dims);
@@ -227,6 +286,8 @@ struct RaceChecker<'a> {
     module: &'a GpuModule,
     func: &'a GpuFunction,
     locals: HashMap<u32, Prov>,
+    param_provs: Vec<Prov>,
+    call_stack: HashSet<GpuFuncId>,
     span: Option<GpuSpan>,
 }
 
@@ -408,8 +469,31 @@ impl<'a> RaceChecker<'a> {
                 }
                 GpuStmt::TextureStore { texture, coord, value } => {
                     self.eval_expr(texture, epoch, guard)?;
-                    self.eval_expr(coord, epoch, guard)?;
+                    let coord_key = self.eval_tex_coord(coord, epoch, guard)?;
                     self.eval_expr(value, epoch, guard)?;
+                    if !coord_key.disjoint_global && !guard.single_lane_global() {
+                        return Err(self.race_err(
+                            "texture_store lacks a proof of disjoint invocation coordinates",
+                        ));
+                    }
+                    if let GpuExpr::Global(gid) = *texture {
+                        if let Some(prevs) = epoch.tex_writes.get(&gid) {
+                            for (pk, p_lane, p_wg) in prevs {
+                                let same_global = guard.same_guarded_global(*p_lane, *p_wg);
+                                if !same_global && !coord_key.same_thread_match(pk) {
+                                    return Err(self.race_err(format!(
+                                        "storage texture `{}` write-after-write data race without synchronization",
+                                        self.global_name(gid)
+                                    )));
+                                }
+                            }
+                        }
+                        epoch.tex_writes.entry(gid).or_default().push((
+                            coord_key,
+                            guard.exact_lane(),
+                            guard.exact_wg(),
+                        ));
+                    }
                 }
                 GpuStmt::SubgroupBallot { predicate, result_local } => {
                     if let Some(p) = predicate {
@@ -429,11 +513,43 @@ impl<'a> RaceChecker<'a> {
                     self.locals.insert(*result_local, Prov::Other);
                 }
                 GpuStmt::MatrixUnitMulAdd { dst, a, b, c, .. } => {
-                    for p in [&a.projections, &b.projections, &c.projections, &dst.projections] {
-                        for proj in p {
+                    for src in [a, b, c] {
+                        let mut idx_prov = None;
+                        for proj in &src.projections {
                             if let GpuPlaceProj::Index(idx) = proj {
-                                self.eval_expr(idx, epoch, guard)?;
+                                let p = self.eval_expr(idx, epoch, guard)?;
+                                if idx_prov.is_none() {
+                                    idx_prov = Some(p);
+                                }
                             }
+                        }
+                        if let GpuPlaceRoot::Global(gid) = src.root {
+                            // Matrix loads span an entire tile; track conservatively as `Prov::Other`.
+                            self.record_global_read(gid, Prov::Other, epoch, guard)?;
+                        }
+                    }
+                    for proj in &dst.projections {
+                        if let GpuPlaceProj::Index(idx) = proj {
+                            self.eval_expr(idx, epoch, guard)?;
+                        }
+                    }
+                    if let GpuPlaceRoot::Global(gid) = dst.root {
+                        if self.is_workgroup(gid) {
+                            if !guard.single_lane_in_wg() {
+                                return Err(self.race_err(format!(
+                                    "matrix_unit_mul_add write to workgroup `{}` requires a single-lane guard",
+                                    self.global_name(gid)
+                                )));
+                            }
+                            self.record_global_write(gid, Prov::Other, epoch, guard)?;
+                        } else if self.is_rw_storage(gid) {
+                            if !guard.single_lane_global() {
+                                return Err(self.race_err(format!(
+                                    "matrix_unit_mul_add write to storage `{}` requires a single-invocation global guard",
+                                    self.global_name(gid)
+                                )));
+                            }
+                            self.record_global_write(gid, Prov::Const(0), epoch, guard)?;
                         }
                     }
                 }
@@ -444,6 +560,61 @@ impl<'a> RaceChecker<'a> {
             }
         }
         Ok(())
+    }
+
+    fn eval_tex_coord(
+        &mut self,
+        coord: &GpuExpr,
+        epoch: &mut EpochState,
+        guard: &GuardState,
+    ) -> Result<TexCoordKey, GpuError> {
+        let components: Vec<Prov> = match coord {
+            GpuExpr::Located { expr, .. } => return self.eval_tex_coord(expr, epoch, guard),
+            GpuExpr::VectorCompose { args, .. } => {
+                let mut out = Vec::with_capacity(args.len());
+                for a in args {
+                    out.push(self.eval_expr(a, epoch, guard)?);
+                }
+                out
+            }
+            other => vec![self.eval_expr(other, epoch, guard)?],
+        };
+        let mut seen_axes = HashSet::new();
+        let mut axes = Vec::with_capacity(components.len());
+        let mut consts = Vec::with_capacity(components.len());
+        let mut disjoint_global = true;
+        let mut has_global_axis = false;
+        for prov in &components {
+            match prov {
+                Prov::GlobalAffine { axis, mul, .. } if *mul != 0 => {
+                    if !seen_axes.insert(*axis) {
+                        disjoint_global = false;
+                    }
+                    has_global_axis = true;
+                    axes.push(Some(*axis));
+                    consts.push(None);
+                }
+                Prov::GlobalFlat | Prov::GlobalRowMajor { .. } if components.len() == 1 => {
+                    has_global_axis = true;
+                    axes.push(Some(3));
+                    consts.push(None);
+                }
+                Prov::Const(c) => {
+                    axes.push(None);
+                    consts.push(Some(*c));
+                }
+                _ => {
+                    disjoint_global = false;
+                    axes.push(None);
+                    consts.push(None);
+                }
+            }
+        }
+        Ok(TexCoordKey {
+            axes,
+            consts,
+            disjoint_global: disjoint_global && has_global_axis,
+        })
     }
 
     fn record_global_read(
@@ -457,8 +628,8 @@ impl<'a> RaceChecker<'a> {
             self.mark_access_mode(gid, false, epoch)?;
             let rk = idx.wg_key();
             if let Some(writes) = epoch.wg_writes.get(&gid) {
-                for &(wk, w_single) in writes {
-                    if guard.single_lane_in_wg() && w_single {
+                for &(wk, w_lane) in writes {
+                    if guard.same_guarded_lane(w_lane) {
                         continue;
                     }
                     if !rk.same_lane_only(wk) && !rk.disjoint_under(wk, guard.lt_uniform_sym) {
@@ -473,12 +644,14 @@ impl<'a> RaceChecker<'a> {
                 .wg_reads
                 .entry(gid)
                 .or_default()
-                .push((rk, guard.single_lane_in_wg()));
+                .push((rk, guard.exact_lane()));
         } else if self.is_rw_storage(gid) {
             self.mark_access_mode(gid, false, epoch)?;
+            let r_lane = guard.exact_lane();
+            let r_wg = guard.exact_wg();
             if let Some(writes) = epoch.storage_writes.get(&gid) {
-                for (wp, w_single) in writes {
-                    if !storage_same_thread_access(&idx, wp, *w_single, guard, &self.locals) {
+                for (wp, w_lane, w_wg) in writes {
+                    if !storage_same_thread_access(&idx, wp, r_lane, r_wg, *w_lane, *w_wg, guard, &self.locals) {
                         return Err(self.race_err(format!(
                             "storage read-after-write data race on `{}` without synchronization",
                             self.global_name(gid)
@@ -486,7 +659,7 @@ impl<'a> RaceChecker<'a> {
                     }
                 }
             }
-            epoch.storage_reads.entry(gid).or_default().push(idx);
+            epoch.storage_reads.entry(gid).or_default().push((idx, r_lane, r_wg));
         }
         Ok(())
     }
@@ -501,10 +674,10 @@ impl<'a> RaceChecker<'a> {
         if self.is_workgroup(gid) {
             self.mark_access_mode(gid, false, epoch)?;
             let wk = idx.wg_key();
-            let single = guard.single_lane_in_wg();
+            let w_lane = guard.exact_lane();
             // Reject colliding writes from multiple lanes to the same shared slot.
             match wk {
-                WgKey::Const(_) | WgKey::Any if !single => {
+                WgKey::Const(_) | WgKey::Any if w_lane.is_none() => {
                     return Err(self.race_err(format!(
                         "workgroup write-write data race on `{}`: multiple lanes may write the same slot without a lane guard",
                         self.global_name(gid)
@@ -513,8 +686,8 @@ impl<'a> RaceChecker<'a> {
                 _ => {}
             }
             if let Some(reads) = epoch.wg_reads.get(&gid) {
-                for &(rk, r_single) in reads {
-                    if single && r_single {
+                for &(rk, r_lane) in reads {
+                    if guard.same_guarded_lane(r_lane) {
                         continue;
                     }
                     if !wk.same_lane_only(rk) && !wk.disjoint_under(rk, guard.lt_uniform_sym) {
@@ -526,8 +699,8 @@ impl<'a> RaceChecker<'a> {
                 }
             }
             if let Some(writes) = epoch.wg_writes.get(&gid) {
-                for &(pwk, pw_single) in writes {
-                    if single && pw_single {
+                for &(pwk, pw_lane) in writes {
+                    if guard.same_guarded_lane(pw_lane) {
                         continue;
                     }
                     if !wk.same_lane_only(pwk) {
@@ -538,23 +711,24 @@ impl<'a> RaceChecker<'a> {
                     }
                 }
             }
-            epoch.wg_writes.entry(gid).or_default().push((wk, single));
+            epoch.wg_writes.entry(gid).or_default().push((wk, w_lane));
         } else if self.is_rw_storage(gid) {
             self.mark_access_mode(gid, false, epoch)?;
+            let w_lane = guard.exact_lane();
+            let w_wg = guard.exact_wg();
             let safe_unique = match &idx {
-                Prov::Const(_) => guard.single_lane_global() || guard.single_lane_in_wg() && guard.wg_dims[0] == 1,
+                Prov::Const(_) => guard.single_lane_global(),
                 Prov::Uniform | Prov::UniformSym(_) => guard.single_lane_global(),
-                Prov::WorkgroupId(_) => guard.single_lane_in_wg(),
-                Prov::LocalAffine { mul, .. } => *mul != 0 && guard.single_wg_x && guard.single_wg_y && guard.single_wg_z,
-                Prov::LocalRowMajor { .. } => guard.single_wg_x && guard.single_wg_y && guard.single_wg_z,
-                Prov::LocalPlusSym { .. } => guard.single_wg_x && guard.single_wg_y && guard.single_wg_z,
+                Prov::WorkgroupId(_) | Prov::WorkgroupScaled(_) => guard.single_lane_in_wg(),
+                Prov::LocalAffine { mul, .. } => *mul != 0 && guard.exact_wg().is_some(),
+                Prov::LocalRowMajor { .. } | Prov::LocalPlusSym { .. } => guard.exact_wg().is_some(),
                 Prov::XorPartner { base_local, mask_const, mask_local } => guard
-                .ordered_xor_pairs
-                .iter()
-                .any(|&(a, p)| a == *base_local && xor_partner_matches_guard(self.locals.get(&p), *base_local, *mask_const, *mask_local)),
-                Prov::GlobalAffine { .. } | Prov::GlobalRowMajor { .. } | Prov::GlobalFlat => true,
-                Prov::IdXor { is_global: true, .. } => false,
-                Prov::IdXor { is_global: false, .. } | Prov::Other => false,
+                    .ordered_xor_pairs
+                    .iter()
+                    .any(|&(a, p)| a == *base_local && xor_partner_matches_guard(self.locals.get(&p), *base_local, *mask_const, *mask_local)),
+                Prov::GlobalAffine { mul, .. } => *mul != 0,
+                Prov::GlobalRowMajor { .. } | Prov::GlobalFlat => true,
+                Prov::IdXor { .. } | Prov::GlobalScaledByUniform(_) | Prov::Other => false,
             };
             if !safe_unique {
                 return Err(self.race_err(format!(
@@ -563,8 +737,8 @@ impl<'a> RaceChecker<'a> {
                 )));
             }
             if let Some(reads) = epoch.storage_reads.get(&gid) {
-                for rp in reads {
-                    if !storage_same_thread_access(rp, &idx, guard.single_lane_in_wg(), guard, &self.locals) {
+                for (rp, r_lane, r_wg) in reads {
+                    if !storage_same_thread_access(rp, &idx, *r_lane, *r_wg, w_lane, w_wg, guard, &self.locals) {
                         return Err(self.race_err(format!(
                             "storage write-after-read data race on `{}` without synchronization",
                             self.global_name(gid)
@@ -572,11 +746,17 @@ impl<'a> RaceChecker<'a> {
                     }
                 }
             }
-            epoch
-                .storage_writes
-                .entry(gid)
-                .or_default()
-                .push((idx, guard.single_lane_in_wg()));
+            if let Some(writes) = epoch.storage_writes.get(&gid) {
+                for (wp, pw_lane, pw_wg) in writes {
+                    if !storage_same_thread_access(wp, &idx, *pw_lane, *pw_wg, w_lane, w_wg, guard, &self.locals) {
+                        return Err(self.race_err(format!(
+                            "storage write-after-write data race on `{}` without synchronization",
+                            self.global_name(gid)
+                        )));
+                    }
+                }
+            }
+            epoch.storage_writes.entry(gid).or_default().push((idx, w_lane, w_wg));
         }
         Ok(())
     }
@@ -595,27 +775,27 @@ impl<'a> RaceChecker<'a> {
                 let lp = self.peek_prov(lhs);
                 let rp = self.peek_prov(rhs);
                 for (a, b) in [(&lp, &rp), (&rp, &lp)] {
-                    if matches!(b, Prov::Const(0)) || matches!(b, Prov::Const(_)) {
+                    if let Prov::Const(c) = *b {
                         match a {
-                            Prov::LocalAffine { axis: 0, mul: 1, add: 0 } => g.single_lane_x = true,
-                            Prov::LocalAffine { axis: 1, mul: 1, add: 0 } => g.single_lane_y = true,
-                            Prov::LocalAffine { axis: 2, mul: 1, add: 0 } => g.single_lane_z = true,
-                            Prov::LocalAffine { axis: 3, mul: 1, add: 0 } => g.single_lane_flat = true,
+                            Prov::LocalAffine { axis: 0, mul: 1, add: 0 } => g.lane_eq[0] = Some(c),
+                            Prov::LocalAffine { axis: 1, mul: 1, add: 0 } => g.lane_eq[1] = Some(c),
+                            Prov::LocalAffine { axis: 2, mul: 1, add: 0 } => g.lane_eq[2] = Some(c),
+                            Prov::LocalAffine { axis: 3, mul: 1, add: 0 } => g.lane_eq[3] = Some(c),
                             Prov::GlobalAffine { axis: 0, mul: 1, add: 0 } => {
-                                g.single_lane_x = true;
-                                g.single_wg_x = true;
+                                g.lane_eq[0] = Some(c);
+                                g.wg_eq[0] = Some(c);
                             }
                             Prov::GlobalAffine { axis: 1, mul: 1, add: 0 } => {
-                                g.single_lane_y = true;
-                                g.single_wg_y = true;
+                                g.lane_eq[1] = Some(c);
+                                g.wg_eq[1] = Some(c);
                             }
                             Prov::GlobalAffine { axis: 2, mul: 1, add: 0 } => {
-                                g.single_lane_z = true;
-                                g.single_wg_z = true;
+                                g.lane_eq[2] = Some(c);
+                                g.wg_eq[2] = Some(c);
                             }
-                            Prov::WorkgroupId(0) => g.single_wg_x = true,
-                            Prov::WorkgroupId(1) => g.single_wg_y = true,
-                            Prov::WorkgroupId(2) => g.single_wg_z = true,
+                            Prov::WorkgroupId(0) => g.wg_eq[0] = Some(c),
+                            Prov::WorkgroupId(1) => g.wg_eq[1] = Some(c),
+                            Prov::WorkgroupId(2) => g.wg_eq[2] = Some(c),
                             _ => {}
                         }
                     }
@@ -678,6 +858,7 @@ impl<'a> RaceChecker<'a> {
                 Some(GpuIoBinding::Builtin(GpuBuiltin::LocalInvocationIndex)) => {
                     Prov::LocalAffine { axis: 3, mul: 1, add: 0 }
                 }
+                None => self.param_provs.get(*pidx as usize).cloned().unwrap_or(Prov::Other),
                 _ => Prov::Other,
             },
             _ => Prov::Other,
@@ -708,6 +889,7 @@ impl<'a> RaceChecker<'a> {
                 Some(GpuIoBinding::Builtin(GpuBuiltin::SubgroupSize | GpuBuiltin::NumSubgroups)) => {
                     Prov::Uniform
                 }
+                None => self.param_provs.get(*pidx as usize).cloned().unwrap_or(Prov::Other),
                 _ => Prov::Other,
             }),
             GpuExpr::Global(gid) => {
@@ -758,16 +940,40 @@ impl<'a> RaceChecker<'a> {
             GpuExpr::Binary { op, lhs, rhs } => {
                 let lp = self.eval_expr(lhs, epoch, guard)?;
                 let rp = self.eval_expr(rhs, epoch, guard)?;
-                Ok(combine_binary(*op, lhs, rhs, lp, rp))
+                Ok(combine_binary(*op, lhs, rhs, lp, rp, guard.wg_dims))
             }
             GpuExpr::Unary { expr, .. }
             | GpuExpr::Cast { expr, .. }
             | GpuExpr::Bitcast { expr, .. } => self.eval_expr(expr, epoch, guard),
+            GpuExpr::Call { func, args } => {
+                let mut arg_provs = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_provs.push(self.eval_expr(a, epoch, guard)?);
+                }
+                if self.call_stack.len() >= 16 || !self.call_stack.insert(*func) {
+                    return Err(self.race_err("recursive or overly deep GPU helper call cannot be race-checked"));
+                }
+                if let Some(callee) = self.module.functions.get(func.0 as usize) {
+                    let prev_func = std::mem::replace(&mut self.func, callee);
+                    let prev_locals = std::mem::take(&mut self.locals);
+                    let prev_params = std::mem::replace(&mut self.param_provs, arg_provs);
+                    let prev_span = std::mem::replace(&mut self.span, self.module.func_span(*func));
+                    let res = self.check_stmts(&callee.body, epoch, guard);
+                    self.func = prev_func;
+                    self.locals = prev_locals;
+                    self.param_provs = prev_params;
+                    self.span = prev_span;
+                    self.call_stack.remove(func);
+                    res?;
+                } else {
+                    self.call_stack.remove(func);
+                }
+                Ok(Prov::Other)
+            }
             GpuExpr::VectorCompose { args, .. }
             | GpuExpr::ArrayCompose { args, .. }
             | GpuExpr::StructCompose { args, .. }
-            | GpuExpr::Math { args, .. }
-            | GpuExpr::Call { args, .. } => {
+            | GpuExpr::Math { args, .. } => {
                 for a in args {
                     self.eval_expr(a, epoch, guard)?;
                 }
@@ -820,7 +1026,14 @@ impl<'a> RaceChecker<'a> {
     }
 }
 
-fn combine_binary(op: GpuBinaryOp, lhs: &GpuExpr, rhs: &GpuExpr, lp: Prov, rp: Prov) -> Prov {
+fn combine_binary(
+    op: GpuBinaryOp,
+    lhs: &GpuExpr,
+    rhs: &GpuExpr,
+    lp: Prov,
+    rp: Prov,
+    wg_dims: [u32; 3],
+) -> Prov {
     match op {
         GpuBinaryOp::Add => match (lp, rp) {
             (Prov::Const(a), Prov::Const(b)) => a.checked_add(b).map_or(Prov::Other, Prov::Const),
@@ -832,33 +1045,36 @@ fn combine_binary(op: GpuBinaryOp, lhs: &GpuExpr, rhs: &GpuExpr, lp: Prov, rp: P
             | (Prov::Const(c), Prov::GlobalAffine { axis, mul, add }) => {
                 add.checked_add(c).map_or(Prov::Other, |a| Prov::GlobalAffine { axis, mul, add: a })
             }
-            (Prov::WorkgroupId(wa), Prov::LocalAffine { axis, mul: 1, add: 0 })
-            | (Prov::LocalAffine { axis, mul: 1, add: 0 }, Prov::WorkgroupId(wa))
+            (Prov::WorkgroupScaled(wa), Prov::LocalAffine { axis, mul: 1, add: 0 })
+            | (Prov::LocalAffine { axis, mul: 1, add: 0 }, Prov::WorkgroupScaled(wa))
                 if wa == axis =>
             {
                 Prov::GlobalFlat
             }
             (Prov::LocalAffine { axis: a1, mul: m1, .. }, Prov::LocalAffine { axis: a2, mul: m2, .. })
-                if a1 != a2 && m1 != 0 && m2 != 0 =>
+                if a1 != a2
+                    && m1 != 0
+                    && m2 != 0
+                    && (a2 < 3 && m1.abs() >= i64::from(wg_dims[a2 as usize])
+                        || a1 < 3 && m2.abs() >= i64::from(wg_dims[a1 as usize])) =>
             {
                 Prov::LocalRowMajor { row_axis: a1, col_axis: a2 }
             }
             (Prov::GlobalAffine { axis: a1, mul: m1, .. }, Prov::GlobalAffine { axis: a2, mul: m2, .. })
-                if a1 != a2 && m1 != 0 && m2 != 0 =>
+                if a1 != a2
+                    && m1 != 0
+                    && m2 != 0
+                    && (a2 < 3 && m1.abs() >= i64::from(wg_dims[a2 as usize])
+                        || a1 < 3 && m2.abs() >= i64::from(wg_dims[a1 as usize])) =>
             {
                 Prov::GlobalRowMajor { row_axis: a1, col_axis: a2 }
             }
-            (Prov::GlobalAffine { axis: a1, .. }, Prov::LocalAffine { axis: a2, .. })
-            | (Prov::LocalAffine { axis: a2, .. }, Prov::GlobalAffine { axis: a1, .. })
-                if a1 != a2 =>
+            (Prov::GlobalScaledByUniform(r), Prov::GlobalAffine { axis: c, mul: 1, add: 0 })
+            | (Prov::GlobalAffine { axis: c, mul: 1, add: 0 }, Prov::GlobalScaledByUniform(r))
+                if r != c =>
             {
-                Prov::GlobalRowMajor { row_axis: a1, col_axis: a2 }
+                Prov::GlobalRowMajor { row_axis: r, col_axis: c }
             }
-            (Prov::Uniform, Prov::GlobalAffine { axis, mul, add })
-            | (Prov::GlobalAffine { axis, mul, add }, Prov::Uniform) => {
-                Prov::GlobalAffine { axis, mul, add }
-            }
-            // Note: `row * n + col` yields `GlobalRowMajor` via the `Mul` arm below.
             (Prov::GlobalRowMajor { row_axis, col_axis }, Prov::Const(_))
             | (Prov::Const(_), Prov::GlobalRowMajor { row_axis, col_axis }) => {
                 Prov::GlobalRowMajor { row_axis, col_axis }
@@ -866,12 +1082,6 @@ fn combine_binary(op: GpuBinaryOp, lhs: &GpuExpr, rhs: &GpuExpr, lp: Prov, rp: P
             (Prov::LocalAffine { axis, mul: 1, add: 0 }, Prov::UniformSym(sym_local))
             | (Prov::UniformSym(sym_local), Prov::LocalAffine { axis, mul: 1, add: 0 }) => {
                 Prov::LocalPlusSym { axis, sym_local }
-            }
-            (Prov::LocalAffine { axis, mul, add }, Prov::Uniform)
-            | (Prov::Uniform, Prov::LocalAffine { axis, mul, add })
-            | (Prov::LocalAffine { axis, mul, add }, Prov::UniformSym(_))
-            | (Prov::UniformSym(_), Prov::LocalAffine { axis, mul, add }) => {
-                Prov::LocalAffine { axis, mul, add }
             }
             _ => Prov::Other,
         },
@@ -903,18 +1113,21 @@ fn combine_binary(op: GpuBinaryOp, lhs: &GpuExpr, rhs: &GpuExpr, lp: Prov, rp: P
                     Prov::GlobalAffine { axis, mul: m, add: a }
                 })
             }
-            (Prov::GlobalAffine { axis, mul, add }, Prov::Uniform)
-            | (Prov::Uniform, Prov::GlobalAffine { axis, mul, add })
-            | (Prov::GlobalAffine { axis, mul, add }, Prov::UniformSym(_))
-            | (Prov::UniformSym(_), Prov::GlobalAffine { axis, mul, add }) => {
-                Prov::GlobalAffine { axis, mul, add }
+            (Prov::GlobalAffine { axis, mul: 1, add: 0 }, Prov::Uniform | Prov::UniformSym(_))
+            | (Prov::Uniform | Prov::UniformSym(_), Prov::GlobalAffine { axis, mul: 1, add: 0 }) => {
+                // Not injective alone (`out[gid.x * u.scale]` still fails); only pairs with `+ col`.
+                Prov::GlobalScaledByUniform(axis)
             }
-            (Prov::WorkgroupId(axis), Prov::Const(_))
-            | (Prov::Const(_), Prov::WorkgroupId(axis)) => Prov::WorkgroupId(axis),
-            (Prov::WorkgroupId(axis), Prov::Uniform)
-            | (Prov::Uniform, Prov::WorkgroupId(axis))
-            | (Prov::WorkgroupId(axis), Prov::UniformSym(_))
-            | (Prov::UniformSym(_), Prov::WorkgroupId(axis)) => Prov::WorkgroupId(axis),
+            (Prov::WorkgroupId(axis), Prov::Const(c))
+            | (Prov::Const(c), Prov::WorkgroupId(axis))
+                if c != 0 =>
+            {
+                if (axis as usize) < 3 && c == i64::from(wg_dims[axis as usize]) {
+                    Prov::WorkgroupScaled(axis)
+                } else {
+                    Prov::WorkgroupId(axis)
+                }
+            }
             (Prov::Uniform, Prov::Uniform)
             | (Prov::UniformSym(_), Prov::UniformSym(_))
             | (Prov::Uniform, Prov::UniformSym(_))
@@ -976,23 +1189,28 @@ fn xor_partner_matches_guard(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn storage_same_thread_access(
-    read: &Prov,
-    write: &Prov,
-    write_single: bool,
+    a: &Prov,
+    b: &Prov,
+    a_lane: Option<ExactLane>,
+    a_wg: Option<[i64; 3]>,
+    b_lane: Option<ExactLane>,
+    b_wg: Option<[i64; 3]>,
     guard: &GuardState,
     locals: &HashMap<u32, Prov>,
 ) -> bool {
-    if write_single && guard.single_lane_in_wg() {
+    let same_global = matches!((a_lane, b_lane, a_wg, b_wg), (Some(la), Some(lb), Some(wa), Some(wb)) if la == lb && wa == wb);
+    if same_global {
         return true;
     }
     let partner_ok = |base_local: u32, mask_const: Option<u64>, mask_local: Option<u32>| {
-        guard.ordered_xor_pairs.iter().any(|&(a, p)| {
-            a == base_local
+        guard.ordered_xor_pairs.iter().any(|&(a_id, p)| {
+            a_id == base_local
                 && xor_partner_matches_guard(locals.get(&p), base_local, mask_const, mask_local)
         })
     };
-    match (read, write) {
+    match (a, b) {
         (Prov::GlobalAffine { axis: a1, mul: m1, add: o1 }, Prov::GlobalAffine { axis: a2, mul: m2, add: o2 }) => {
             a1 == a2
                 && m1 == m2
@@ -1003,7 +1221,10 @@ fn storage_same_thread_access(
         (Prov::GlobalRowMajor { row_axis: r1, col_axis: c1 }, Prov::GlobalRowMajor { row_axis: r2, col_axis: c2 }) => {
             r1 == r2 && c1 == c2
         }
-        (Prov::Const(a), Prov::Const(b)) => a == b,
+        (Prov::WorkgroupId(ax1), Prov::WorkgroupId(ax2)) => {
+            ax1 == ax2 && matches!((a_lane, b_lane), (Some(la), Some(lb)) if la == lb)
+        }
+        (Prov::Const(c1), Prov::Const(c2)) => c1 == c2 && same_global,
         (Prov::XorPartner { base_local, mask_const, mask_local }, Prov::GlobalAffine { axis: 0, mul: 1, add: 0 })
         | (Prov::GlobalAffine { axis: 0, mul: 1, add: 0 }, Prov::XorPartner { base_local, mask_const, mask_local })
         | (Prov::XorPartner { base_local, mask_const, mask_local }, Prov::GlobalFlat)

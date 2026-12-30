@@ -18,11 +18,18 @@ use crate::layout::{compute_type_layout, LayoutRule};
 ///
 /// `sm_target` selects the target architecture (for example `"sm_80"` or `"sm_90"`).
 pub fn emit_ptx(module: &GpuModule, sm_target: &str) -> Result<String, GpuError> {
-    if !sm_target.starts_with("sm_") || sm_target.len() < 5 {
+    let valid_sm = sm_target.strip_prefix("sm_").is_some_and(|rest| {
+        let digits_end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let suffix = &rest[digits_end..];
+        (2..=3).contains(&digits_end) && (suffix.is_empty() || suffix == "a")
+    });
+    if !valid_sm {
         return Err(GpuError::with_context(
             GpuErrorKind::BackendEmit,
             "ptx",
-            format!("invalid PTX SM target `{sm_target}` (expected e.g. `sm_80`)"),
+            format!("invalid PTX SM target `{sm_target}` (expected e.g. `sm_80` or `sm_90a`)"),
         ));
     }
     let mut out = String::new();
@@ -78,6 +85,7 @@ pub fn emit_ptx(module: &GpuModule, sm_target: &str) -> Result<String, GpuError>
             next_label: 0,
             body: String::new(),
             decls: String::new(),
+            loop_stack: Vec::new(),
         };
         emitter.decls.push_str("    .reg .pred %p<32>;\n");
         for (gi, g) in module.globals.iter().enumerate() {
@@ -152,6 +160,7 @@ struct PtxFnEmitter<'a> {
     next_label: u32,
     body: String,
     decls: String,
+    loop_stack: Vec<(String, String)>,
 }
 
 impl<'a> PtxFnEmitter<'a> {
@@ -257,13 +266,17 @@ impl<'a> PtxFnEmitter<'a> {
                         self.emit_stmts(std::slice::from_ref(i.as_ref()))?;
                     }
                     let head = self.alloc_label("for_cond");
+                    let step_lbl = self.alloc_label("for_step");
                     let end = self.alloc_label("for_end");
                     let _ = writeln!(self.body, "{head}:");
                     let (cv, _) = self.emit_expr(cond)?;
                     let pred = self.alloc_reg("pf", "pred");
                     let _ = writeln!(self.body, "    setp.ne.u32 {pred}, {cv}, 0;");
                     let _ = writeln!(self.body, "    @!{pred} bra {end};");
+                    self.loop_stack.push((step_lbl.clone(), end.clone()));
                     self.emit_stmts(body)?;
+                    self.loop_stack.pop();
+                    let _ = writeln!(self.body, "{step_lbl}:");
                     if let Some(s) = step {
                         self.emit_stmts(std::slice::from_ref(s.as_ref()))?;
                     }
@@ -272,10 +285,16 @@ impl<'a> PtxFnEmitter<'a> {
                 }
                 GpuStmt::Loop { body, continuing } => {
                     let head = self.alloc_label("loop");
+                    let cont = self.alloc_label("loop_cont");
+                    let end = self.alloc_label("loop_end");
                     let _ = writeln!(self.body, "{head}:");
+                    self.loop_stack.push((cont.clone(), end.clone()));
                     self.emit_stmts(body)?;
+                    let _ = writeln!(self.body, "{cont}:");
                     self.emit_stmts(continuing)?;
+                    self.loop_stack.pop();
                     let _ = writeln!(self.body, "    bra {head};");
+                    let _ = writeln!(self.body, "{end}:");
                 }
                 GpuStmt::Barrier { barrier, .. } | GpuStmt::Expr(GpuExpr::Barrier(barrier)) => {
                     match barrier {
@@ -358,26 +377,101 @@ impl<'a> PtxFnEmitter<'a> {
                 }
                 GpuStmt::SubgroupCollective { op, collective, value, result_local } => {
                     let (val, vty) = self.emit_expr(value)?;
-                    let dst = self.alloc_reg("rc", &vty);
-                    let op_tok = match op {
-                        GpuSubgroupOp::Add => "add",
-                        GpuSubgroupOp::Mul => "mul",
-                        GpuSubgroupOp::Min => "min",
-                        GpuSubgroupOp::Max => "max",
-                        GpuSubgroupOp::And => "and",
-                        GpuSubgroupOp::Or => "or",
-                        GpuSubgroupOp::Xor => "xor",
-                        GpuSubgroupOp::All => "all",
-                        GpuSubgroupOp::Any => "any",
+                    if matches!(op, GpuSubgroupOp::All | GpuSubgroupOp::Any) {
+                        if *collective != GpuCollectiveOp::Reduce {
+                            return Err(GpuError::with_context(
+                                GpuErrorKind::Unsupported,
+                                "ptx",
+                                format!("PTX subgroup scan unsupported for {op:?}"),
+                            ));
+                        }
+                        let pr_in = self.alloc_reg("pva", "pred");
+                        let pr_out = self.alloc_reg("pvr", "pred");
+                        let dst = self.alloc_reg("rc", "u32");
+                        let vote_op = if *op == GpuSubgroupOp::All { "all" } else { "any" };
+                        let _ = writeln!(self.body, "    setp.ne.u32 {pr_in}, {val}, 0;");
+                        let _ = writeln!(self.body, "    vote.sync.{vote_op}.pred {pr_out}, {pr_in}, 0xffffffff;");
+                        let _ = writeln!(self.body, "    selp.u32 {dst}, 1, 0, {pr_out};");
+                        self.local_regs.insert(*result_local, (dst, "u32".into()));
+                        continue;
+                    }
+                    if !matches!(vty.as_str(), "u32" | "s32" | "f32") {
+                        return Err(GpuError::with_context(
+                            GpuErrorKind::Unsupported,
+                            "ptx",
+                            format!("PTX subgroup collective unsupported for scalar type `{vty}`"),
+                        ));
+                    }
+                    if matches!(op, GpuSubgroupOp::And | GpuSubgroupOp::Or | GpuSubgroupOp::Xor)
+                        && vty == "f32"
+                    {
+                        return Err(GpuError::with_context(
+                            GpuErrorKind::Unsupported,
+                            "ptx",
+                            format!("PTX bitwise subgroup op {op:?} invalid for f32"),
+                        ));
+                    }
+                    let acc = self.alloc_reg("rc", &vty);
+                    let tmp = self.alloc_reg("rct", &vty);
+                    let _ = writeln!(self.body, "    mov.{vty} {acc}, {val};");
+                    let emit_combine = |body: &mut String, op: GpuSubgroupOp, vty: &str, d: &str, a: &str, b: &str| {
+                        let _ = match op {
+                            GpuSubgroupOp::Add => writeln!(body, "    add.{vty} {d}, {a}, {b};"),
+                            GpuSubgroupOp::Mul => {
+                                if vty == "f32" {
+                                    writeln!(body, "    mul.f32 {d}, {a}, {b};")
+                                } else {
+                                    writeln!(body, "    mul.lo.{vty} {d}, {a}, {b};")
+                                }
+                            }
+                            GpuSubgroupOp::Min => writeln!(body, "    min.{vty} {d}, {a}, {b};"),
+                            GpuSubgroupOp::Max => writeln!(body, "    max.{vty} {d}, {a}, {b};"),
+                            GpuSubgroupOp::And => writeln!(body, "    and.b32 {d}, {a}, {b};"),
+                            GpuSubgroupOp::Or => writeln!(body, "    or.b32 {d}, {a}, {b};"),
+                            GpuSubgroupOp::Xor => writeln!(body, "    xor.b32 {d}, {a}, {b};"),
+                            _ => Ok(()),
+                        };
                     };
-                    let kind = match collective {
-                        GpuCollectiveOp::Reduce => "redux",
-                        GpuCollectiveOp::InclusiveScan => "inclusive_scan",
-                        GpuCollectiveOp::ExclusiveScan => "exclusive_scan",
-                    };
-                    let _ = writeln!(self.body, "    // warp {kind}.{op_tok}.{vty}");
-                    let _ = writeln!(self.body, "    shfl.sync.idx.b32 {dst}, {val}, 0, 31, 0xffffffff;");
-                    self.local_regs.insert(*result_local, (dst, vty));
+                    match collective {
+                        GpuCollectiveOp::Reduce => {
+                            for mask in [16u32, 8, 4, 2, 1] {
+                                let _ = writeln!(self.body, "    shfl.sync.bfly.b32 {tmp}, {acc}, {mask}, 31, 0xffffffff;");
+                                emit_combine(&mut self.body, *op, &vty, &acc, &acc, &tmp);
+                            }
+                        }
+                        GpuCollectiveOp::InclusiveScan | GpuCollectiveOp::ExclusiveScan => {
+                            let lane = self.alloc_reg("rln", "u32");
+                            let _ = writeln!(self.body, "    mov.u32 {lane}, %laneid;");
+                            for delta in [1u32, 2, 4, 8, 16] {
+                                let p = self.alloc_reg("psc", "pred");
+                                let _ = writeln!(self.body, "    shfl.sync.up.b32 {tmp}|{p}, {acc}, {delta}, 0, 0xffffffff;");
+                                let _ = writeln!(self.body, "    setp.ge.u32 {p}, {lane}, {delta};");
+                                let combined = self.alloc_reg("rcb", &vty);
+                                emit_combine(&mut self.body, *op, &vty, &combined, &acc, &tmp);
+                                let _ = writeln!(self.body, "    selp.{vty} {acc}, {combined}, {acc}, {p};");
+                            }
+                            if *collective == GpuCollectiveOp::ExclusiveScan {
+                                let p0 = self.alloc_reg("pe", "pred");
+                                let shifted = self.alloc_reg("rshf", &vty);
+                                let ident = match (op, vty.as_str()) {
+                                    (GpuSubgroupOp::Mul, "f32") => "0f3f800000",
+                                    (GpuSubgroupOp::Mul, _) => "1",
+                                    (GpuSubgroupOp::And, _) => "0xffffffff",
+                                    (GpuSubgroupOp::Min, "u32") => "0xffffffff",
+                                    (GpuSubgroupOp::Min, "s32") => "2147483647",
+                                    (GpuSubgroupOp::Min, "f32") => "0f7f800000",
+                                    (GpuSubgroupOp::Max, "s32") => "-2147483648",
+                                    (GpuSubgroupOp::Max, "f32") => "0fff800000",
+                                    (GpuSubgroupOp::Add, "f32") => "0f00000000",
+                                    _ => "0",
+                                };
+                                let _ = writeln!(self.body, "    shfl.sync.up.b32 {shifted}, {acc}, 1, 0, 0xffffffff;");
+                                let _ = writeln!(self.body, "    setp.eq.u32 {p0}, {lane}, 0;");
+                                let _ = writeln!(self.body, "    selp.{vty} {acc}, {ident}, {shifted}, {p0};");
+                            }
+                        }
+                    }
+                    self.local_regs.insert(*result_local, (acc, vty));
                 }
                 GpuStmt::SubgroupShuffle { mode, value, lane_or_mask, result_local } => {
                     let (val, vty) = self.emit_expr(value)?;
@@ -395,19 +489,40 @@ impl<'a> PtxFnEmitter<'a> {
                     let _ = writeln!(self.body, "    shfl.sync.{m}.b32 {dst}, {val}, {lane}, 31, 0xffffffff;");
                     self.local_regs.insert(*result_local, (dst, vty));
                 }
-                GpuStmt::TextureStore { coord, value, .. } => {
-                    let _ = self.emit_expr(coord)?;
-                    let _ = self.emit_expr(value)?;
-                    self.body.push_str("    // surf2Dwrite\n");
+                GpuStmt::TextureStore { .. } => {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::Unsupported,
+                        "ptx",
+                        "direct PTX surface writes (TextureStore) are not yet implemented",
+                    ));
                 }
-                GpuStmt::MatrixUnitMulAdd { m, n, k, .. } => {
-                    let _ = writeln!(
-                        self.body,
-                        "    // wmma.mma.sync.aligned.row.col.m{m}n{n}k{k}.f32.f32"
-                    );
+                GpuStmt::MatrixUnitMulAdd { .. } => {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::Unsupported,
+                        "ptx",
+                        "direct PTX WMMA lowering (MatrixUnitMulAdd) is not yet implemented",
+                    ));
                 }
                 GpuStmt::Return(_) => self.body.push_str("    ret;\n"),
-                GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
+                GpuStmt::Break => {
+                    let (_, break_lbl) = self.loop_stack.last().ok_or_else(|| {
+                        GpuError::with_context(GpuErrorKind::BackendEmit, "ptx", "`break` outside loop")
+                    })?;
+                    let _ = writeln!(self.body, "    bra {break_lbl};");
+                }
+                GpuStmt::Continue => {
+                    let (cont_lbl, _) = self.loop_stack.last().ok_or_else(|| {
+                        GpuError::with_context(GpuErrorKind::BackendEmit, "ptx", "`continue` outside loop")
+                    })?;
+                    let _ = writeln!(self.body, "    bra {cont_lbl};");
+                }
+                GpuStmt::Discard => {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::Unsupported,
+                        "ptx",
+                        "`discard` is only valid in fragment shaders",
+                    ));
+                }
                 GpuStmt::Expr(e) => {
                     let _ = self.emit_expr(e)?;
                 }
@@ -443,7 +558,11 @@ impl<'a> PtxFnEmitter<'a> {
                 GpuLiteral::Bool(b) => (if *b { "1" } else { "0" }.into(), "u32".into()),
                 GpuLiteral::I32(v) => (v.to_string(), "s32".into()),
                 GpuLiteral::U32(v) => (v.to_string(), "u32".into()),
-                GpuLiteral::F16(bits) => (format!("0x{bits:04x}"), "f16".into()),
+                GpuLiteral::F16(bits) => {
+                    let r = self.alloc_reg("rh", "f16");
+                    let _ = writeln!(self.body, "    mov.f16 {r}, 0H{bits:04x};");
+                    (r, "f16".into())
+                }
                 GpuLiteral::F32(v) => (format!("0f{:08x}", v.to_bits()), "f32".into()),
             }),
             GpuExpr::Local(id) => Ok(self
@@ -604,6 +723,7 @@ impl<'a> PtxFnEmitter<'a> {
                 let dst = self.alloc_reg("rm", &ty);
                 match func {
                     GpuMathFn::Sqrt => { let _ = writeln!(self.body, "    sqrt.rn.f32 {dst}, {};", vals[0].0); }
+                    GpuMathFn::InverseSqrt => { let _ = writeln!(self.body, "    rsqrt.approx.f32 {dst}, {};", vals[0].0); }
                     GpuMathFn::Fma if vals.len() >= 3 => {
                         let _ = writeln!(self.body, "    fma.rn.f32 {dst}, {}, {}, {};", vals[0].0, vals[1].0, vals[2].0);
                     }
@@ -613,14 +733,42 @@ impl<'a> PtxFnEmitter<'a> {
                     GpuMathFn::Max if vals.len() >= 2 => {
                         let _ = writeln!(self.body, "    max.{ty} {dst}, {}, {};", vals[0].0, vals[1].0);
                     }
+                    GpuMathFn::Clamp if vals.len() >= 3 => {
+                        let tmp = self.alloc_reg("rcl", &ty);
+                        let _ = writeln!(self.body, "    max.{ty} {tmp}, {}, {};", vals[0].0, vals[1].0);
+                        let _ = writeln!(self.body, "    min.{ty} {dst}, {tmp}, {};", vals[2].0);
+                    }
+                    GpuMathFn::Mix if vals.len() >= 3 && ty == "f32" => {
+                        let diff = self.alloc_reg("rmx", "f32");
+                        let _ = writeln!(self.body, "    sub.f32 {diff}, {}, {};", vals[1].0, vals[0].0);
+                        let _ = writeln!(self.body, "    fma.rn.f32 {dst}, {diff}, {}, {};", vals[2].0, vals[0].0);
+                    }
+                    GpuMathFn::Floor if ty == "f32" => { let _ = writeln!(self.body, "    cvt.rmi.f32.f32 {dst}, {};", vals[0].0); }
+                    GpuMathFn::Ceil if ty == "f32" => { let _ = writeln!(self.body, "    cvt.rpi.f32.f32 {dst}, {};", vals[0].0); }
+                    GpuMathFn::Round if ty == "f32" => { let _ = writeln!(self.body, "    cvt.rni.f32.f32 {dst}, {};", vals[0].0); }
+                    GpuMathFn::Fract if ty == "f32" => {
+                        let fl = self.alloc_reg("rfr", "f32");
+                        let _ = writeln!(self.body, "    cvt.rmi.f32.f32 {fl}, {};", vals[0].0);
+                        let _ = writeln!(self.body, "    sub.f32 {dst}, {}, {fl};", vals[0].0);
+                    }
+                    GpuMathFn::Exp2 if ty == "f32" => { let _ = writeln!(self.body, "    ex2.approx.f32 {dst}, {};", vals[0].0); }
+                    GpuMathFn::Log2 if ty == "f32" => { let _ = writeln!(self.body, "    lg2.approx.f32 {dst}, {};", vals[0].0); }
                     GpuMathFn::Abs => { let _ = writeln!(self.body, "    abs.{ty} {dst}, {};", vals[0].0); }
                     GpuMathFn::CountOnes => { let _ = writeln!(self.body, "    popc.b32 {dst}, {};", vals[0].0); }
                     GpuMathFn::LeadingZeros => { let _ = writeln!(self.body, "    clz.b32 {dst}, {};", vals[0].0); }
-                    GpuMathFn::Sin => { let _ = writeln!(self.body, "    sin.approx.f32 {dst}, {};", vals[0].0); }
-                    GpuMathFn::Cos => { let _ = writeln!(self.body, "    cos.approx.f32 {dst}, {};", vals[0].0); }
+                    GpuMathFn::TrailingZeros => {
+                        let rev = self.alloc_reg("rtz", "u32");
+                        let _ = writeln!(self.body, "    brev.b32 {rev}, {};", vals[0].0);
+                        let _ = writeln!(self.body, "    clz.b32 {dst}, {rev};");
+                    }
+                    GpuMathFn::Sin if ty == "f32" => { let _ = writeln!(self.body, "    sin.approx.f32 {dst}, {};", vals[0].0); }
+                    GpuMathFn::Cos if ty == "f32" => { let _ = writeln!(self.body, "    cos.approx.f32 {dst}, {};", vals[0].0); }
                     _ => {
-                        let a0 = vals.first().map(|v| v.0.as_str()).unwrap_or("0");
-                        let _ = writeln!(self.body, "    mov.{ty} {dst}, {a0}; // {func:?}");
+                        return Err(GpuError::with_context(
+                            GpuErrorKind::Unsupported,
+                            "ptx",
+                            format!("PTX math intrinsic `{func:?}` for `{ty}` is not implemented"),
+                        ));
                     }
                 }
                 Ok((dst, ty))
@@ -653,7 +801,29 @@ impl<'a> PtxFnEmitter<'a> {
                 let _ = writeln!(self.body, "    selp.{ty} {dst}, {t}, {e}, {p};");
                 Ok((dst, ty))
             }
-            _ => Ok(("0".into(), "u32".into())),
+            other => {
+                let kind = match other {
+                    GpuExpr::VectorCompose { .. } => "VectorCompose",
+                    GpuExpr::MatrixCompose { .. } => "MatrixCompose",
+                    GpuExpr::ArrayCompose { .. } => "ArrayCompose",
+                    GpuExpr::StructCompose { .. } => "StructCompose",
+                    GpuExpr::Field { .. } => "Field",
+                    GpuExpr::Global(_) => "Global",
+                    GpuExpr::Const(_) => "Const",
+                    GpuExpr::Swizzle { .. } => "Swizzle",
+                    GpuExpr::Sample { .. } => "Sample",
+                    GpuExpr::Load { .. } => "Load",
+                    GpuExpr::IfElse { .. } => "IfElse",
+                    GpuExpr::Call { .. } => "Call",
+                    GpuExpr::Barrier(_) => "Barrier",
+                    _ => "Expr",
+                };
+                Err(GpuError::with_context(
+                    GpuErrorKind::Unsupported,
+                    "ptx",
+                    format!("unsupported PTX expression form: {kind}"),
+                ))
+            }
         }
     }
 }

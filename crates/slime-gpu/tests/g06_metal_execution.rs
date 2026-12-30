@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use slime_gpu::backend::{
     AsyncPollStatus, DispatchMode, GpuBackendDriver, GpuExecutionSession,
@@ -37,34 +38,38 @@ fn repo_root() -> PathBuf {
 }
 
 fn ensure_runtime_and_fixtures() -> (PathBuf, PathBuf) {
-    let root = repo_root();
-    let rt = root.join("target/slime-rt-gpu/slime_gpu_metal");
-    if !rt.exists() {
-        let status = Command::new("bash")
-            .arg(root.join("runtime/slime-rt-gpu/build.sh"))
-            .status()
-            .expect("build runtime");
-        assert!(status.success(), "runtime/slime-rt-gpu/build.sh failed");
-    }
-    let fx = root.join("target/g06-fixtures");
-    if !fx.join("radix_scatter.msl").exists() {
-        let status = Command::new(env!("CARGO"))
-            .current_dir(&root)
-            .args([
-                "run",
-                "--locked",
-                "-p",
-                "slime-gpu",
-                "--example",
-                "emit_g06_suite",
-                "--",
-            ])
-            .arg(&fx)
-            .status()
-            .expect("emit g06 fixtures");
-        assert!(status.success(), "emit_g06_suite failed");
-    }
-    (rt, fx)
+    static INIT: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+    INIT.get_or_init(|| {
+        let root = repo_root();
+        let rt = root.join("target/slime-rt-gpu/slime_gpu_metal");
+        if !rt.exists() {
+            let status = Command::new("bash")
+                .arg(root.join("runtime/slime-rt-gpu/build.sh"))
+                .status()
+                .expect("build runtime");
+            assert!(status.success(), "runtime/slime-rt-gpu/build.sh failed");
+        }
+        let fx = root.join("target/g06-fixtures");
+        if !fx.join("radix_scatter.msl").exists() {
+            let status = Command::new(env!("CARGO"))
+                .current_dir(&root)
+                .args([
+                    "run",
+                    "--locked",
+                    "-p",
+                    "slime-gpu",
+                    "--example",
+                    "emit_g06_suite",
+                    "--",
+                ])
+                .arg(&fx)
+                .status()
+                .expect("emit g06 fixtures");
+            assert!(status.success(), "emit_g06_suite failed");
+        }
+        (rt, fx)
+    })
+    .clone()
 }
 
 fn read_msl(fx: &Path, name: &str) -> String {
@@ -614,4 +619,62 @@ fn g06_metal_faults_device_loss_recovery_oom_and_invalid_shader() {
     assert!(rec.new_epoch.0 > e0.0);
     let stale = sess.write_buffer(b, 0, &[1, 2, 3, 4]).unwrap_err();
     assert_eq!(stale.kind, GpuErrorKind::DeviceLost);
+}
+
+#[test]
+fn g06_metal_binding_limit_error_and_rapid_sync_recover() {
+    let (rt, fx) = ensure_runtime_and_fixtures();
+    let mut drv = NativeGpuDriver::spawn(&rt).unwrap();
+    drv.compile_pipeline(
+        1,
+        "prefix_sum_portable",
+        [64, 1, 1],
+        read_msl(&fx, "prefix_sum_portable").as_bytes(),
+    )
+    .unwrap();
+    drv.alloc_buffer(1, &buf_desc("b1", 256, BufferUsage::STORAGE))
+        .unwrap();
+    drv.alloc_buffer(2, &buf_desc("b2", 256, BufferUsage::STORAGE))
+        .unwrap();
+    // 31 bindings must fail explicitly with E_GPU_UNSUPPORTED (never silently truncate to 30).
+    let too_many: Vec<(u32, u64)> = (0..31).map(|_| (1u32, 0u64)).collect();
+    let err = drv
+        .submit_dispatch(
+            QueueId(0),
+            1,
+            DispatchMode::Direct([1, 1, 1]),
+            &too_many,
+            &[],
+            false,
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, GpuErrorKind::Unsupported);
+
+    // Rapid sync dispatch + RECOVER loop verifies no completion-handler slot-reuse race.
+    for _ in 0..25 {
+        drv.compile_pipeline(
+            1,
+            "prefix_sum_portable",
+            [64, 1, 1],
+            read_msl(&fx, "prefix_sum_portable").as_bytes(),
+        )
+        .unwrap();
+        drv.alloc_buffer(1, &buf_desc("b1", 256, BufferUsage::STORAGE))
+            .unwrap();
+        drv.alloc_buffer(2, &buf_desc("b2", 256, BufferUsage::STORAGE))
+            .unwrap();
+        let _ = drv
+            .submit_dispatch(
+                QueueId(0),
+                1,
+                DispatchMode::Direct([1, 1, 1]),
+                &[(1, 0), (2, 0)],
+                &[],
+                true,
+                false,
+            )
+            .unwrap();
+        drv.recover_device().unwrap();
+    }
 }

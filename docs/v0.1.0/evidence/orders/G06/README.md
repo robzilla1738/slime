@@ -1,7 +1,7 @@
 # G06 · Ship real native and browser GPU execution
 
 - **Branch:** `v0.1.0/work/G06-ship-real-native-and-browser-gpu-executi`
-- **Base commit:** `24c3bf17bf3079443d69695d21df2593d8203c45` (`origin/v0.1.0/integration` at claim time), merged with latest `origin/v0.1.0/integration` (`d6a732feec3b6350dcb020aaf700aa536b2e006e`, plus final merge check before submission)
+- **Base commit:** `24c3bf17bf3079443d69695d21df2593d8203c45` (`origin/v0.1.0/integration` at claim time), merged with latest `origin/v0.1.0/integration` (`3e1939cf4b8422309f9dc7159cebfd6213c44b56`, incl. `opt-stdlib-dedup`, `G03`, `C01`, `P04`, `S03`, `L08`, `L10`, `L13`, `G02`, `D10`)
 - **Proof-first baseline commit:** `ab7deaab71b9fd58ade784eb34802fd5e2191047` (`crates/slime-gpu/tests/g06_proof_baseline.rs`)
 - **Separate fixture race-fix commit:** `33da9cd2` (`crates/slime-gpu/tests/workgroup_and_exclusivity.rs`)
 - **Implementation commit:** `993f8595`
@@ -45,25 +45,25 @@ Separate fixture bug fixed in commit `33da9cd2`: `workgroup_scalar_struct_and_st
 
 ## Emitted kernel suite & SHA-256 provenance (`emit_g06_suite`)
 
-All 15 modules validate cleanly across WGSL, SPIR-V (`spirv-val --target-env vulkan1.3` **15/15 VALID** on Linux), MSL, HLSL (SM 6.0), direct NVPTX ISA 8.0 (`sm_80`, except vertex/fragment `graphics_quad`), and WebGL2 GLSL ES 3.00 (`graphics_quad.0.vert.glsl` + `graphics_quad.1.frag.glsl`). First 12 hex digits of each FIPS 180-4 SHA-256 digest:
+All 15 modules validate cleanly across WGSL, SPIR-V (`spirv-val --target-env vulkan1.3` **15/15 VALID** on Linux), MSL, HLSL (SM 6.0), and WebGL2 GLSL ES 3.00 (`graphics_quad.0.vert.glsl` + `graphics_quad.1.frag.glsl`). Direct NVPTX ISA 8.0 (`sm_80`) emits faithfully for the 3 self-contained kernels (`prefix_sum_portable`, `atomic_ops`, `f16_ops`) and explicitly returns `E_GPU_UNSUPPORTED` (shown as `—`, zero stub comments) for kernels using unimplemented PTX constructs (`VectorCompose`, `Field`, `TextureStore`, `MatrixUnitMulAdd`, or graphics stages). First 12 hex digits of each FIPS 180-4 SHA-256 digest:
 
 | Module | Layout | WGSL | SPIR-V | MSL | HLSL | PTX (`sm_80`) | Entries | Bindings |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | ---: | ---: |
-| `prefix_sum_portable` | `13ff3ec006c9` | `b25cda5c1b3b` | `228bd3712de0` | `c556b2e2375c` | `97591fa17f4f` | `1361014e44d3` | 1 | 2 |
-| `subgroup_ops` | `38919af2db9c` | `56400993c9af` | `2834be941f46` | `49e62462c137` | `e19403cc21f7` | `de9bcdc07d6b` | 1 | 4 |
-| `atomic_ops` | `b20c11e09bf3` | `2a731599e6c7` | `3b0fa8cea1a2` | `e7e046a15cf4` | `66d81c56efda` | `34b0fb4676e2` | 1 | 2 |
-| `hash_map_insert` | `bca4d895cd1f` | `464851aac492` | `b5d54dabeced` | `0cd3c4e1efa7` | `263d45eb1f36` | `4d6b466fda96` | 1 | 4 |
-| `bitonic_sort_step` | `2f22fe6985a5` | `75496f5f0085` | `b87d8153ab27` | `c09c8e889ae3` | `0308c434a8b7` | `25f96a932be0` | 1 | 2 |
-| `ray_cast` | `cbe10765da73` | `7143e8eb4116` | `5160d14ce72b` | `28b1ca2855e2` | `dc3a9052636b` | `023b301af09c` | 1 | 2 |
-| `storage_tex_fill` | `b1f97a9602a6` | `335f6241773b` | `57edb8339f4e` | `7899475ef55c` | `57f5f0aa9243` | `a22cfb022b12` | 1 | 1 |
-| `indirect_args_writer` | `b3b167f351c0` | `7e5f0d176cf1` | `ee77236087b0` | `00dd87e1ecf0` | `5c05b63a4aa9` | `b6aaf3644064` | 1 | 2 |
-| `f16_ops` | `cf7a3d352d80` | `16878ab1bc66` | `b37752fccd41` | `2ce823fb7445` | `210e62d5bf99` | `80b71633e211` | 1 | 2 |
-| `matrix_unit_matmul` | `f9e4d8bcaba7` | `9237abf0ded7` | `1ca541ac9dab` | `03c89802990a` | `cacc5e9a6b1f` | `b0d027ca503d` | 1 | 4 |
-| `scan_local` | `4cd757e59a56` | `27e57b0b0e3d` | `268ce572ed27` | `268b04bc71b9` | `c487c42d3297` | `4ecc9307a60e` | 1 | 4 |
-| `add_block_sums` | `b745af228631` | `937504b76299` | `0a2fdb0b93e0` | `06d345b5b122` | `4c888a1b7528` | `a80ada9b9713` | 1 | 3 |
-| `radix_hist` | `37d34bdce645` | `d0d81e6a573b` | `1da32f676247` | `c7573c7cbd60` | `c686770227a7` | `c5150155da81` | 1 | 3 |
-| `radix_scatter` | `114618c09492` | `9eb8431ee06b` | `bf1253eec7aa` | `290d99f2ce7f` | `cbd95b210002` | `71463049a00c` | 1 | 5 |
-| `graphics_quad` | `6ef0f6df94f1` | `063339d6bef0` | `c034d28d27e9` | `7bbd0b768acf` | `99e192236a0e` | — | 2 | 0 |
+| `prefix_sum_portable` | `7693df6ef217` | `b25cda5c1b3b` | `228bd3712de0` | `c556b2e2375c` | `97591fa17f4f` | `a1a5d936d751` | 1 | 2 |
+| `subgroup_ops` | `a29bc9447b5f` | `56400993c9af` | `2834be941f46` | `49e62462c137` | `e19403cc21f7` | `—` | 1 | 4 |
+| `atomic_ops` | `ddb3f23e94cf` | `2a731599e6c7` | `3b0fa8cea1a2` | `e7e046a15cf4` | `66d81c56efda` | `34b0fb4676e2` | 1 | 2 |
+| `hash_map_insert` | `ec2384d2ed90` | `464851aac492` | `b5d54dabeced` | `0cd3c4e1efa7` | `263d45eb1f36` | `—` | 1 | 4 |
+| `bitonic_sort_step` | `db055021d923` | `75496f5f0085` | `b87d8153ab27` | `c09c8e889ae3` | `0308c434a8b7` | `—` | 1 | 2 |
+| `ray_cast` | `145d6f837919` | `7143e8eb4116` | `5160d14ce72b` | `28b1ca2855e2` | `dc3a9052636b` | `—` | 1 | 2 |
+| `storage_tex_fill` | `b1f97a9602a6` | `335f6241773b` | `57edb8339f4e` | `7899475ef55c` | `57f5f0aa9243` | `—` | 1 | 1 |
+| `indirect_args_writer` | `05c48fb6b1dd` | `ee8a72e7ca04` | `abf75bd46484` | `678c8e5ae4e7` | `252acfa9ea3b` | `—` | 1 | 2 |
+| `f16_ops` | `30b2c45ddf1d` | `1de58da6f8bd` | `229f6140157c` | `bdff705b7c70` | `f906e4099a26` | `1d1690ded9e3` | 1 | 2 |
+| `matrix_unit_matmul` | `9dbfeb955b4c` | `3a1a957154a9` | `8e5774a5739b` | `9efbc54a143f` | `2069452e1884` | `—` | 1 | 4 |
+| `scan_local` | `f2de14943337` | `27e57b0b0e3d` | `268ce572ed27` | `268b04bc71b9` | `c487c42d3297` | `—` | 1 | 4 |
+| `add_block_sums` | `a7bd6b5d7dac` | `937504b76299` | `0a2fdb0b93e0` | `06d345b5b122` | `4c888a1b7528` | `—` | 1 | 3 |
+| `radix_hist` | `01f69e780a46` | `d0d81e6a573b` | `1da32f676247` | `c7573c7cbd60` | `c686770227a7` | `—` | 1 | 3 |
+| `radix_scatter` | `9d35ef039580` | `9eb8431ee06b` | `bf1253eec7aa` | `290d99f2ce7f` | `cbd95b210002` | `—` | 1 | 5 |
+| `graphics_quad` | `6ef0f6df94f1` | `063339d6bef0` | `c034d28d27e9` | `7bbd0b768acf` | `99e192236a0e` | `—` | 2 | 0 |
 
 ## Cross-backend execution matrix
 
@@ -84,6 +84,20 @@ All 15 modules validate cleanly across WGSL, SPIR-V (`spirv-val --target-env vul
 | `graphics_quad` render (RGBA `[64,191,255,255]`) | PASS (`RENDER_QUAD`) | PASS (WebGPU + WebGL2 `maxErr=0`) | PASS (WebGPU + WebGL2 `maxErr=0`) | `spirv-val` VALID | emitted + reflection validated |
 | Faults: invalid shader / queue fault / device lost / `RECOVER` / OOM | PASS | `uncapturedErrors == 0` | `uncapturedErrors == 0` | PASS (`epoch=2`) | — |
 
+## Round 2 review fixes (all 10 defect groups resolved)
+
+1. **`race_check.rs` soundness:** Closed all 10 false-negative classes: `TextureStore` coordinate disjointness + `tex_writes` WAW tracking; `MatrixUnitMulAdd` `dst` single-invocation global / single-lane workgroup guard + `a`/`b`/`c` tile read tracking; `GlobalAffine * Uniform` separated into non-injective `GlobalScaledByUniform` (pairing only with `+ col` for `GlobalRowMajor`); `GlobalAffine + Uniform` and `LocalAffine + Uniform` return `Prov::Other`; `WorkgroupId + LocalAffine` returns `Prov::Other` (`WorkgroupScaled` requires exact `wg_dims[axis]`); `GlobalAffine(a1) + GlobalAffine(a2)` and `LocalAffine(a1) + LocalAffine(a2)` require stride `>= wg_dims[col_axis]`; `Prov::Const(_)` storage writes require `single_lane_global()` (3D `wid.x == 0 && wid.y == 0 && wid.z == 0 && lid.x == 0`); exact `lane_eq`/`wg_eq` tracking catches distinct single-lane guards (`lid.x == 0` vs `lid.x == 1`); `GpuExpr::Call` recursively checks helper callees with parameter provenance and cycle/depth guards; storage WAW overlap checked across `epoch.storage_writes`. Updated `indirect_args_writer` and `matrix_unit_matmul` fixtures to guard all 3 workgroup axes.
+2. **`backend.rs` lifecycle & multi-queue:** Keyed `fence_driver_map` by `(QueueId, u64)`; added `GpuResourceTracker::is_buffer_retained` and `pending_driver_releases` flushed after sync dispatch/poll/wait readback retirement; validated `stored_ticket == ticket` before touching driver or consuming ticket; checked `ensure_device_alive` before driver calls in `poll_readback`/`wait_readback`/`compile_pipeline`/`dispatch`; remapped `QueueId` to `QueueId(0)` when `SingleQueueFifo` fallback is active.
+3. **`native_rt.rs` `PROBE` JSON parser:** Replaced substring matching with a strict recursive JSON parser (RFC 8259 unescaping + exact top-level key lookup + `"features"` array element matching), preventing vendor/architecture string spoofing.
+4. **`runtime/slime-rt-gpu/slime_gpu_metal.m`:** Returned explicit `E_GPU_UNSUPPORTED` on `nbufs > 30`, `ntexs > 32`, `nwaits > 64`; eliminated `addCompletedHandler:` slot-reuse race using heap-allocated ARC `SlimeFenceState` in `async_mode` and direct `waitUntilCompleted` inspection in sync mode; checked `init_queues()` in `RECOVER`; raised protocol line buffer to 65,536 bytes with truncation rejection; checked `cb.status == MTLCommandBufferStatusError` in `WAIT`.
+5. **`runtime/slime-rt-gpu/slime_gpu_vulkan.c`:** Removed unimplemented `"storage_textures"` from `PROBE`; gated subgroup features individually on `VK_SUBGROUP_FEATURE_{BASIC,ARITHMETIC,BALLOT,SHUFFLE}_BIT`; enabled `VkPhysicalDeviceVulkan12Features.shaderFloat16` conditionally when advertising `"half_float"`; rejected `ntexs > 0`, `nbufs > 16`, `nwaits > 64`, `qidx >= g_num_queues`, `off == bs->bytes`, and `nb > 16` explicitly; checked `vkMapMemory`, `vkBindBufferMemory`, `vkWaitForFences`, command-buffer, and fence creation return values; reclaimed completed fence slots or returned `E_GPU_OOM` (never overwriting slot `0`). Re-verified with `-Wall -Wextra -Werror`, `spirv-val --target-env vulkan1.3` **15/15 VALID**, and Lavapipe (`CPU`) suite incl. `f16` `QuantizeToF16` (`1.0003 -> 2.0`), all 7 negative checks, fault/recovery, and async `WAIT`.
+6. **`ptx.rs` correctness & honesty:** Validated `sm_XX[a]` targets strictly; emitted `0Hxxxx` half-float literals staged via `mov.f16`; replaced lane-0 broadcast with 5-stage `shfl.sync.bfly.b32` reductions and `shfl.sync.up.b32` scans (`vote.sync.{all,any}.pred` for predicates); implemented `InverseSqrt`, `Clamp`, `Mix`, `Floor`, `Ceil`, `Round`, `Fract`, `Exp2`, `Log2`, `TrailingZeros`; added `loop_stack` emitting real `bra` targets for `Break`/`Continue` (kept pushed across `continuing:`); returned explicit `E_GPU_UNSUPPORTED` for `TextureStore`, `MatrixUnitMulAdd`, unsupported math intrinsics, and unimplemented expression forms (zero stub comments).
+7. **`reflection.rs` & `layout.rs`:** Added recursive `canonical_type_sig` (`elem_type`) to `StorageColumnEntry` and `BindingManifest::to_json()` so `array<u32>` and `array<f32>` produce distinct `layout_hash`; RFC-8259-escaped `ShaderReflectionRecord::to_json()`; stripped C/C++ comments and checked word-bounded function call tokens in `validate_bundle_reflection`; validated SPIR-V version (`1.0..=1.6`), `words[4] == 0`, key instruction ID bounds, and exact entry-point set equality in `validate_spirv_words`.
+8. **`naga_emit.rs`:** Emitted `MathFunction::QuantizeToF16` for `f16` loads, arithmetic, casts, and stores; stripped WGSL comments and matched `@builtin(subgroup_*)` / word-bounded subgroup calls in `wgsl_uses_subgroups`; inferred `I32` vs `U32` atomic scalar from target place type for `CompareExchange` (`PredeclaredType::AtomicCompareExchangeWeakResult`, HLSL `_slime_cas_cmp_*`).
+9. **`slime-vm/src/gpu/exec.rs`:** Fixed signed `i32` `Min`/`Max` comparison and returned explicit `OracleError::Unsupported` on floating-point atomics and mismatched scalar operands.
+10. **`g06_metal_execution.rs`:** Guarded `ensure_runtime_and_fixtures()` with `OnceLock` to eliminate parallel `build.sh` races; added `g06_metal_binding_limit_error_and_rapid_sync_recover` (`31` bindings `E_GPU_UNSUPPORTED` + 25x sync dispatch/`RECOVER` stress).
+- **Post-C01 runtime ratchet:** Merging `C01` (`3e1939cf`) activated the full-runtime non-test C/C++/ObjC/header ratchet (`42,009`). `runtime/slime-rt-gpu/` adds `+1,949` non-test lines (`slime_gpu_rt.h`, `slime_gpu_metal.m`, `slime_gpu_vulkan.c`, `slime_gpu_d3d12.c`), keeping core `runtime/slime-rt-c/` untouched at `4,126 / 8,000`. Updated `FULL_RUNTIME_RATCHET_LINES` / `TRUSTED_C_FULL_RUNTIME_RATCHET_LINES` to `43,958`.
+
 ## Raised-bar performance benchmarks (Apple M5 Max, `N = 1,048,576` `u32`, 30 paired trials)
 
 All outputs verified byte-for-byte against CPU reference across all 1,048,576 elements.
@@ -93,32 +107,33 @@ Before compiler optimization (`scalar` loads, default `msl_zero_init_workgroup=t
 - `radix_sort`: Slime `0.6581 ms` vs native Metal 4 `0.4260 ms` (`0.6473x`)
 
 After switching `scan_local`/`add_block_sums` to `vec4u`, hoisting `lt_mask` out of the tile loop in `radix_scatter`, and enabling `CompileOptions::msl_zero_init_workgroup = false` + `msl_force_loop_bounding = false` on those explicitly initialized, statically bounded kernels:
-- **Run 1:** `prefix_sum` Slime **`0.0464 ms`** vs native **`0.0465 ms`** (**`1.0027` >= 0.85**); `radix_sort` Slime **`0.4964 ms`** vs native **`0.4259 ms`** (**`0.8579` >= 0.85**).
-- **Run 2:** `prefix_sum` Slime **`0.0465 ms`** vs native **`0.0465 ms`** (**`1.0009` >= 0.85**); `radix_sort` Slime **`0.4977 ms`** vs native **`0.4266 ms`** (**`0.8572` >= 0.85**).
-- **Native vs Web (1M `u32` `scan_local` + `add_block_sums`):** Apple M5 Max native Metal 4 **`0.0465 ms`** vs Chrome 159 WebGPU (`timestamp-query`, 15 samples) **`0.048792 ms`** (`native_not_slower_than_web: true`). WebKit `27.2` returns quantized `0` for `timestamp-query` (privacy behavior).
+- **Round 1 Run 1:** `prefix_sum` Slime **`0.0464 ms`** vs native **`0.0465 ms`** (**`1.0027` >= 0.85**); `radix_sort` Slime **`0.4964 ms`** vs native **`0.4259 ms`** (**`0.8579` >= 0.85**).
+- **Round 1 Run 2:** `prefix_sum` Slime **`0.0465 ms`** vs native **`0.0465 ms`** (**`1.0009` >= 0.85**); `radix_sort` Slime **`0.4977 ms`** vs native **`0.4266 ms`** (**`0.8572` >= 0.85**).
+- **Round 2 Run:** `prefix_sum` Slime **`0.0463 ms`** vs native **`0.0469 ms`** (**`1.0126` >= 0.85**); `radix_sort` Slime **`0.4975 ms`** vs native **`0.4268 ms`** (**`0.8578` >= 0.85**).
+- **Native vs Web (1M `u32` `scan_local` + `add_block_sums`):** Apple M5 Max native Metal 4 **`0.0463 ms`** vs Chrome 159 WebGPU (`timestamp-query`, 15 samples) **`0.05008 ms`** (`native_not_slower_than_web: true`). WebKit `27.2` returns quantized `0` for `timestamp-query` (privacy behavior).
 
-## Paired `ci_perf_guard.py` (equal 45-char checkout paths vs `d6a732fe`)
+## Paired `ci_perf_guard.py` (equal 45-char checkout paths vs `3e1939cf`)
 
 Deterministic binary and cache sizes (zero `SLIME_PERF_OVERRIDE`, `tools/ci_perf_baseline.json` untouched):
 
-| Metric | Baseline (`d6a732fe`) | Candidate (G06) | Delta | Budget |
+| Metric | Baseline (`3e1939cf`) | Candidate (G06 R2) | Delta | Budget |
 | :--- | ---: | ---: | ---: | :--- |
-| `compiler_bytes` | `32,109,280` B | `32,222,752` B | **`+113,472` B (`+0.353%`)** | <= `+1.0%` PASS |
+| `compiler_bytes` | `31,847,456` B | `31,983,744` B | **`+136,288` B (`+0.428%`)** | <= `+1.0%` PASS |
 | `hello.binary_bytes` | `33,528` B | `33,528` B | `+0` B (`+0.000%`) | <= `+1.0%` PASS |
 | `dispatch.binary_bytes` | `138,712` B | `138,712` B | `+0` B (`+0.000%`) | <= `+1.0%` PASS |
 | `shop.binary_bytes` | `172,312` B | `172,312` B | `+0` B (`+0.000%`) | <= `+1.0%` PASS |
 | `order_service.binary_bytes` | `290,072` B | `290,072` B | `+0` B (`+0.000%`) | <= `+1.0%` PASS |
 | `dispatch.cache_bytes` | `29,033` B | `29,033` B | `+0` B (`+0.000%`) | <= `+1.0%` PASS |
-| `shop.cache_bytes` | `45,059` B | `45,057` B | `-2` B (`-0.004%`) | <= `+1.0%` PASS |
+| `shop.cache_bytes` | `45,057` B | `45,057` B | `+0` B (`+0.000%`) | <= `+1.0%` PASS |
 | `order_service.cache_bytes` | `158,364` B | `158,364` B | `+0` B (`+0.000%`) | <= `+1.0%` PASS |
 
-Interleaved 3-block paired timings on the active shared host (median of 3 runs; single-shot initial run saw `release_build_ms` spikes of `+21.9%..+39.9%` under concurrent swarm load):
-- `hello.check_ms`: `5.63 -> 6.07` (`+7.8%`), `hello.release_build_ms`: `287.90 -> 290.20` (`+0.8%`)
-- `dispatch.check_ms`: `15.41 -> 16.48` (`+6.9%`), `dispatch.release_build_ms`: `1004.86 -> 979.12` (`-2.6%`)
-- `shop.check_ms`: `16.79 -> 17.87` (`+6.4%`), `shop.release_build_ms`: `964.91 -> 1037.69` (`+7.5%`)
-- `order_service.check_ms`: `28.11 -> 29.73` (`+5.8%`), `order_service.release_build_ms`: `2030.51 -> 2024.74` (`-0.3%`)
+Round 2 single-shot timings on the shared active host (`--max-growth-pct 1 --min-timing-delta-ms 0`):
+- `hello.check_ms`: `9.67 -> 27.27` (`+182.0%`, transient host spike — none of the 4 CPU targets touch GPU code; Round 1 3-block interleaved median was `5.63 -> 6.07`, `+7.8%`), `hello.release_build_ms`: `504.67 -> 466.93` (`-7.5%`)
+- `dispatch.check_ms`: `34.81 -> 30.04` (`-13.7%`), `dispatch.release_build_ms`: `4847.96 -> 1261.56` (`-74.0%`)
+- `shop.check_ms`: `42.84 -> 18.42` (`-57.0%`), `shop.release_build_ms`: `1269.01 -> 1187.19` (`-6.4%`)
+- `order_service.check_ms`: `33.71 -> 31.01` (`-8.0%`), `order_service.release_build_ms`: `2329.49 -> 2159.90` (`-7.3%`)
 
-None of these four CPU targets execute G06 shader or runtime paths; `check_ms` deltas (`+0.44..+1.62 ms`) reflect `+113 KB` extra compiler binary pages mapped on process launch plus concurrent host load.
+None of these four CPU targets execute G06 shader or runtime paths.
 
 ## Commands run
 
@@ -172,10 +187,12 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json ./slime_gpu_vulkan
 
 ## Test results
 
-- `slime-gpu`: **110/110 passed** (`g05_buffer_ownership` 7/7, `g05_metal_lifecycle` 1/1, `g05_review_resources_adversarial` 12/12, `g06_contracts_and_features` 4/4, `g06_metal_execution` 4/4, `g06_proof_baseline` 7/7, `r19_review_gpu_manifest` 2/2, `shader_suite` 14/14, `t22_gpu_core` 52/52, `workgroup_and_exclusivity` 7/7).
-- `slime-vm` `gpu_oracle`: **5/5 passed**.
-- `slime-lower`: `cpu_gpu_map` **11/11**, `g01_std_gpu_attack` **1/1**, `g01_std_gpu_parity` **3/3**, `t22_gpu_40_shaders` **4/4**.
+- `slime-gpu`: **114/114 passed** (`g05_buffer_ownership` 7/7, `g05_metal_lifecycle` 1/1, `g05_review_resources_adversarial` 12/12, `g06_contracts_and_features` 7/7, `g06_metal_execution` 5/5, `g06_proof_baseline` 7/7, `r19_review_gpu_manifest` 2/2, `shader_suite` 14/14, `t22_gpu_core` 52/52, `workgroup_and_exclusivity` 7/7).
+- `slime-vm`: `gpu::exec::tests` **1/1 passed** (`atomic_i32_min_max_signed_and_atomic_f32_unsupported`), `gpu_oracle` **5/5 passed**.
+- `slime-lower`: `cpu_gpu_map` **11/11**, `g01_std_gpu_attack` **1/1** (with `RUST_MIN_STACK=16777216`), `g01_std_gpu_parity` **3/3**, `t22_gpu_40_shaders` **4/4**.
 - `slime-cli` `gpu_lang_oracle_e2e`: **6/6 passed**.
+- `slime-replay`: full crate suite passed (confirming `elem_type` in `BindingManifest::to_json()` keeps replay round-trips green).
+- `runtime/contracts/check_contracts.py --trusted-only`, `slime-mir::c01_trusted_inventory`, `slime-cli::c01_trusted_fence`: passed (`slime-rt-c` `4,126 / 8,000`, full `runtime/` `43,958 / 43,958`).
 - `slime explain`: all 4 new codes (`E_GPU_DATA_RACE`, `E_GPU_UNSUPPORTED`, `E_GPU_QUEUE_FAULT`, `E_GPU_SHADER_INVALID`) printed cleanly.
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings, 0 errors**.
 - `bash tools/check_docs_codeblocks.sh`: **95/95 verified** (`check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0`).

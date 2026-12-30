@@ -346,6 +346,8 @@ pub struct StorageColumnEntry {
     pub binding: u32,
     /// Whether shader writes to this buffer.
     pub read_write: bool,
+    /// Canonical element type signature (e.g. `"u32"`, `"f32"`, `"vec4<f32>"`).
+    pub elem_type: String,
     /// Element byte size under `std430`.
     pub elem_size: u32,
     /// Element alignment under `std430`.
@@ -745,8 +747,14 @@ impl BindingManifest {
             push_opt_str(&mut out, s.column_name.as_deref());
             let _ = write!(
                 out,
-                ",\"group\":{},\"binding\":{},\"read_write\":{},\"elem_size\":{},\"elem_align\":{},\"elem_stride\":{},\"referenced\":{}}}",
-                s.group, s.binding, s.read_write, s.elem_size, s.elem_align, s.elem_stride, s.referenced
+                ",\"group\":{},\"binding\":{},\"read_write\":{},\"elem_type\":",
+                s.group, s.binding, s.read_write
+            );
+            push_json_str(&mut out, &s.elem_type);
+            let _ = write!(
+                out,
+                ",\"elem_size\":{},\"elem_align\":{},\"elem_stride\":{},\"referenced\":{}}}",
+                s.elem_size, s.elem_align, s.elem_stride, s.referenced
             );
         }
         out.push(']');
@@ -1349,6 +1357,7 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
                 let elem_stride = align_up(layout.byte_size, layout.align)?;
                 let elem_size = layout.byte_size;
                 let elem_align = layout.align;
+                let elem_type = canonical_type_sig(module, elem_ty, &mut HashSet::new());
                 let entries = entries();
                 record_layout(&layout, &entries);
                 storage_columns.push(StorageColumnEntry {
@@ -1359,6 +1368,7 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
                     group: g.group,
                     binding: g.binding,
                     read_write: g.space == GpuAddressSpace::StorageReadWrite,
+                    elem_type,
                     elem_size,
                     elem_align,
                     elem_stride,
@@ -1409,6 +1419,46 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
         buffer_layouts,
         aliased_buffer_layouts,
     })
+}
+
+/// Canonical recursive type signature string for reflection and layout hashing.
+fn canonical_type_sig(
+    module: &GpuModule,
+    ty: &GpuType,
+    visiting: &mut HashSet<GpuStructId>,
+) -> String {
+    match ty {
+        GpuType::Unit => "unit".into(),
+        GpuType::Scalar(s) => s.name().into(),
+        GpuType::Atomic(s) => format!("atomic<{}>", s.name()),
+        GpuType::Vector { size, scalar } => format!("vec{}<{}>", size.count(), scalar.name()),
+        GpuType::Matrix { cols, rows } => format!("mat{}x{}<f32>", cols.count(), rows.count()),
+        GpuType::Array { elem, len } => {
+            format!("array<{},{len}>", canonical_type_sig(module, elem, visiting))
+        }
+        GpuType::RuntimeArray { elem } => {
+            format!("runtime_array<{}>", canonical_type_sig(module, elem, visiting))
+        }
+        GpuType::Struct(sid) => {
+            if !visiting.insert(*sid) {
+                return format!("struct_cycle<{}>", sid.0);
+            }
+            let out = if let Some(def) = module.structs.get(sid.0 as usize) {
+                let fields: Vec<String> = def
+                    .fields
+                    .iter()
+                    .map(|f| format!("{}:{}", f.name, canonical_type_sig(module, &f.ty, visiting)))
+                    .collect();
+                format!("struct<{}{{{}}}>", def.name, fields.join(","))
+            } else {
+                format!("struct_unknown<{}>", sid.0)
+            };
+            visiting.remove(sid);
+            out
+        }
+        GpuType::Texture(k) => format!("texture<{k:?}>"),
+        GpuType::Sampler { comparison } => format!("sampler<cmp={comparison}>"),
+    }
 }
 
 /// Strips package/module mangling prefixes (`__pkg_p__f`, `__module_..._n_f`)
