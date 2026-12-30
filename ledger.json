@@ -323,7 +323,7 @@
    "agent": "d02-builder",
    "branch": "v0.1.0/work/D02-make-everyday-syntax-effortless",
    "since": "2026-12-30T06:42:24Z",
-   "until": "2026-12-30T18:46:26Z",
+   "until": "2026-12-30T18:50:12Z",
    "writes": [
     "crates/slime-check/src/calls/methods.rs",
     "crates/slime-check/src/checker.rs",
@@ -373,6 +373,7 @@
     "crates/slime-syntax/src/forms/expression/format_string.rs",
     "crates/slime-syntax/src/forms/mod.rs",
     "crates/slime-syntax/src/forms/statement/mod.rs",
+    "crates/slime-syntax/src/incremental/relocate.rs",
     "crates/slime-syntax/src/lexer.rs",
     "crates/slime-syntax/src/lib.rs",
     "crates/slime-syntax/src/token.rs",
