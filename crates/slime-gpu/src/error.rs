@@ -43,6 +43,8 @@ pub enum GpuErrorKind {
     DataRace,
     /// Shader binary, reflection table, or binding layout failed verification (`E_GPU_SHADER_INVALID`).
     ShaderInvalid,
+    /// Inexact `@within(ulps)` value flowed into an exact or tighter-tolerance sink (`E_GPU_PRECISION_LOSS`).
+    PrecisionLoss,
 }
 
 impl GpuErrorKind {
@@ -62,6 +64,7 @@ impl GpuErrorKind {
             Self::QueueFault => Some("E_GPU_QUEUE_FAULT"),
             Self::DataRace => Some("E_GPU_DATA_RACE"),
             Self::ShaderInvalid => Some("E_GPU_SHADER_INVALID"),
+            Self::PrecisionLoss => Some("E_GPU_PRECISION_LOSS"),
             Self::Layout
             | Self::Validation
             | Self::Lowering
