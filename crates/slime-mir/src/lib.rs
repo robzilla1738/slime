@@ -30,8 +30,11 @@ pub use no_alloc::check_no_alloc;
 pub use ownership::{check_and_insert_drops, places_conflict, OwnershipReport};
 pub use release::{check_release_invariants, is_test_or_dev_fn, release_roots};
 pub use semantics::{
-    format_matrix_markdown, BackendKind, SemanticsMatrixEntry, SupportLevel,
-    CROSS_BACKEND_SEMANTICS_MATRIX,
+    contract_widens, format_matrix_markdown, infer_mir_contract,
+    infer_mir_contracts, verify_semantic_contracts, AllocationFact, BackendKind, Certainty,
+    ContractVisibility, DisjointFact, Fact, FactOrigin, FunctionContract, SemanticsMatrixEntry,
+    SupportLevel, SuspensionFact, TargetFact, TransferObligation, TransferRequirement,
+    TransferStatus, SEMANTIC_CONTRACT_VERSION, CROSS_BACKEND_SEMANTICS_MATRIX,
 };
 pub use shake::{tree_shake, ShakeStats};
 pub use span::{DiagSeverity, MirDiagnostic, Span};

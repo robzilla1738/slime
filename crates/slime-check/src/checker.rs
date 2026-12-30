@@ -55,6 +55,7 @@ mod loan_flow;
 mod numeric;
 #[path = "output.rs"]
 mod output;
+pub use output::{infer_hir_contract, infer_hir_contracts};
 #[path = "t10.rs"]
 mod t10;
 #[path = "t12.rs"]

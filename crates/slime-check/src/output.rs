@@ -1,5 +1,1039 @@
-//! Types accepted by the shared print, debug and interpolation formatter.
+//! Types accepted by the shared print, debug and interpolation formatter,
+//! and inference of per-function semantic contracts from checked HIR.
+
 use super::*;
+use slime_mir::semantics::{
+    AllocationFact, Certainty, ContractVisibility, DisjointFact, Fact, FactOrigin, FunctionContract,
+    SuspensionFact, TransferObligation, TransferRequirement, TransferStatus,
+};
+
+fn contract_span(span: slime_diagnostics::Span) -> slime_mir::Span {
+    slime_mir::Span::new(span.file.0, span.start, span.end)
+}
+
+fn push_fact<T: PartialEq>(
+    facts: &mut Vec<Fact<T>>,
+    value: T,
+    span: slime_diagnostics::Span,
+    certainty: Certainty,
+    origin: FactOrigin,
+) {
+    let span = contract_span(span);
+    if let Some(existing) = facts.iter_mut().find(|candidate| {
+        candidate.value == value
+            && candidate.certainty == certainty
+            && candidate.origin == origin
+    }) {
+        if span < existing.span {
+            existing.span = span;
+        }
+        return;
+    }
+    facts.push(Fact {
+        value,
+        span,
+        certainty,
+        origin,
+    });
+}
+
+/// Infer a semantic contract for every function in `hir`, propagating private
+/// facts through direct call cycles to a fixed point.
+pub fn infer_hir_contracts(hir: &HirModule) -> std::collections::BTreeMap<DefId, FunctionContract> {
+    let caps = super::t11::infer_private_uses(hir);
+    let mut contracts = std::collections::BTreeMap::new();
+    let mut calls = std::collections::BTreeMap::new();
+    for (&did, f) in &hir.fns {
+        let visibility = if f.vis.is_pub() {
+            ContractVisibility::Public
+        } else {
+            ContractVisibility::Private
+        };
+        let mut scan = HirContractScan::new(hir, f, visibility);
+        if let Some(body) = &f.body {
+            scan.block(body);
+        } else {
+            scan.contract.allocation =
+                Fact::unknown(AllocationFact::Unknown, contract_span(f.span), FactOrigin::Unknown);
+            scan.contract.possible_suspension = Fact::unknown(
+                SuspensionFact::Unknown,
+                contract_span(f.span),
+                FactOrigin::Unknown,
+            );
+            push_fact(
+                &mut scan.contract.trap_behavior,
+                "unknown".to_owned(),
+                f.span,
+                Certainty::Unknown,
+                FactOrigin::Unknown,
+            );
+        }
+        scan.finish(&caps.get(&did).cloned().unwrap_or_default());
+        calls.insert(did, (scan.calls, scan.unknown_call));
+        contracts.insert(did, scan.contract);
+    }
+
+    let limit = hir.fns.len().max(1) + 2;
+    let mut converged = false;
+    for _ in 0..limit {
+        let snapshot = contracts.clone();
+        for (&did, (direct_calls, unknown_call)) in &calls {
+            let Some(contract) = contracts.get_mut(&did) else {
+                continue;
+            };
+            if let Some(span) = unknown_call {
+                let mir_span = contract_span(*span);
+                if contract.allocation.value == AllocationFact::NoAlloc {
+                    contract.allocation =
+                        Fact::unknown(AllocationFact::Unknown, mir_span, FactOrigin::Unknown);
+                }
+                if contract.possible_suspension.value == SuspensionFact::NoSuspend {
+                    contract.possible_suspension =
+                        Fact::unknown(SuspensionFact::Unknown, mir_span, FactOrigin::Unknown);
+                }
+                if !contract
+                    .trap_behavior
+                    .iter()
+                    .any(|fact| fact.value == "unknown" && fact.certainty == Certainty::Unknown)
+                {
+                    contract.trap_behavior.retain(|fact| fact.value != "none");
+                    push_fact(
+                        &mut contract.trap_behavior,
+                        "unknown".to_owned(),
+                        *span,
+                        Certainty::Unknown,
+                        FactOrigin::Unknown,
+                    );
+                }
+                if !contract
+                    .writes
+                    .iter()
+                    .any(|fact| fact.value == "unknown" && fact.certainty == Certainty::Unknown)
+                {
+                    push_fact(
+                        &mut contract.writes,
+                        "unknown".to_owned(),
+                        *span,
+                        Certainty::Unknown,
+                        FactOrigin::Unknown,
+                    );
+                }
+            }
+            for &(callee, call_span) in direct_calls {
+                let Some(callee_contract) = snapshot.get(&callee) else {
+                    continue;
+                };
+                match callee_contract.allocation.value {
+                    AllocationFact::MayAlloc
+                        if contract.allocation.value == AllocationFact::NoAlloc =>
+                    {
+                        contract.allocation = Fact::inferred(
+                            AllocationFact::MayAlloc,
+                            contract_span(call_span),
+                            FactOrigin::CallSummary,
+                        );
+                        }
+                    AllocationFact::Unknown
+                        if contract.allocation.value == AllocationFact::NoAlloc =>
+                    {
+                        contract.allocation =
+                            Fact::unknown(AllocationFact::Unknown, contract_span(call_span), FactOrigin::CallSummary);
+                        }
+                    _ => {}
+                }
+                match callee_contract.possible_suspension.value {
+                    SuspensionFact::MaySuspend
+                        if contract.possible_suspension.value == SuspensionFact::NoSuspend =>
+                    {
+                        contract.possible_suspension = Fact::inferred(
+                            SuspensionFact::MaySuspend,
+                            contract_span(call_span),
+                            FactOrigin::CallSummary,
+                        );
+                        }
+                    SuspensionFact::Unknown
+                        if contract.possible_suspension.value == SuspensionFact::NoSuspend =>
+                    {
+                        contract.possible_suspension = Fact::unknown(
+                            SuspensionFact::Unknown,
+                            contract_span(call_span),
+                            FactOrigin::CallSummary,
+                        );
+                        }
+                    _ => {}
+                }
+                for fact in &callee_contract.trap_behavior {
+                    if fact.value == "none" {
+                        continue;
+                    }
+                    if fact.certainty == Certainty::Unknown {
+                        if !contract
+                            .trap_behavior
+                            .iter()
+                            .any(|existing| existing.value == "unknown" && existing.certainty == Certainty::Unknown)
+                        {
+                            contract.trap_behavior.retain(|existing| existing.value != "none");
+                            push_fact(
+                                &mut contract.trap_behavior,
+                                "unknown".to_owned(),
+                                call_span,
+                                Certainty::Unknown,
+                                FactOrigin::CallSummary,
+                            );
+                                }
+                        continue;
+                    }
+                    if !contract.trap_behavior.iter().any(|existing| {
+                        existing.value == fact.value && existing.certainty == fact.certainty
+                    }) {
+                        push_fact(
+                            &mut contract.trap_behavior,
+                            fact.value.clone(),
+                            call_span,
+                            Certainty::Inferred,
+                            FactOrigin::CallSummary,
+                        );
+                        }
+                }
+            }
+            if contract.trap_behavior.iter().any(|fact| fact.value != "none") {
+                contract.trap_behavior.retain(|fact| fact.value != "none");
+            }
+            if contract.allocation.certainty == Certainty::Unknown
+                && contract.allocation.value == AllocationFact::Unknown
+                && contract
+                    .reads
+                    .iter()
+                    .any(|fact| fact.value == "unknown")
+            {
+                // no-op; preserves an explicit unknown allocation while facts flow
+            }
+        }
+        for contract in contracts.values_mut() {
+            contract.canonicalize();
+        }
+        if contracts == snapshot {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        for contract in contracts.values_mut() {
+            contract.allocation = Fact::unknown(
+                AllocationFact::Unknown,
+                contract.allocation.span,
+                FactOrigin::Unknown,
+            );
+            contract.possible_suspension = Fact::unknown(
+                SuspensionFact::Unknown,
+                contract.possible_suspension.span,
+                FactOrigin::Unknown,
+            );
+            contract.canonicalize();
+        }
+    }
+    contracts
+}
+
+/// Infer the semantic contract for one function in `hir`.
+pub fn infer_hir_contract(hir: &HirModule, def_id: DefId) -> Option<FunctionContract> {
+    infer_hir_contracts(hir).remove(&def_id)
+}
+
+struct HirContractScan<'a> {
+    hir: &'a HirModule,
+    func: &'a HirFn,
+    contract: FunctionContract,
+    calls: Vec<(DefId, slime_diagnostics::Span)>,
+    unknown_call: Option<slime_diagnostics::Span>,
+    local_names: HashMap<LocalId, String>,
+    param_names: HashMap<LocalId, String>,
+    field_accesses:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, slime_diagnostics::Span>>,
+    has_transfer_boundary: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccessMode {
+    Read,
+    Write,
+    Consume,
+}
+
+impl<'a> HirContractScan<'a> {
+    fn new(
+        hir: &'a HirModule,
+        func: &'a HirFn,
+        visibility: ContractVisibility,
+    ) -> Self {
+        let mut param_names = HashMap::new();
+        for param in &func.params {
+            param_names.insert(param.local, param.name.clone());
+        }
+        let mut scan = Self {
+            hir,
+            func,
+            contract: FunctionContract::new(func.name.clone(), visibility, contract_span(func.span)),
+            calls: Vec::new(),
+            unknown_call: None,
+            local_names: HashMap::new(),
+            param_names,
+            field_accesses: std::collections::BTreeMap::new(),
+            has_transfer_boundary: false,
+        };
+        scan.contract.allocation = Fact::proven(
+            AllocationFact::NoAlloc,
+            contract_span(func.span),
+            FactOrigin::Body,
+        );
+        scan.contract.possible_suspension = Fact::proven(
+            SuspensionFact::NoSuspend,
+            contract_span(func.span),
+            FactOrigin::Body,
+        );
+        for param in &func.params {
+            if param.mode == ParamMode::Take {
+                push_fact(
+                    &mut scan.contract.consumed,
+                    format!("param:{}", param.name),
+                    param.span,
+                    Certainty::Proven,
+                    FactOrigin::Declared,
+                );
+            }
+            if param.mode == ParamMode::Mut {
+                push_fact(
+                    &mut scan.contract.writes,
+                    format!("param:{}", param.name),
+                    param.span,
+                    Certainty::Inferred,
+                    FactOrigin::Declared,
+                );
+            }
+        }
+        scan
+    }
+
+    fn finish(&mut self, caps: &std::collections::BTreeSet<String>) {
+        for cap in caps {
+            let declared = self.func.needs.iter().any(|need| need == cap);
+            let origin = if declared {
+                FactOrigin::Declared
+            } else if self.contract.visibility == ContractVisibility::Public {
+                FactOrigin::PublicInference
+            } else {
+                FactOrigin::PrivateInference
+            };
+            push_fact(
+                &mut self.contract.effects,
+                cap.clone(),
+                self.func.span,
+                Certainty::Proven,
+                origin,
+            );
+        }
+        if self.func.attrs.is_no_alloc {
+            push_fact(
+                &mut self.contract.effects,
+                "@no_alloc".to_owned(),
+                self.func.span,
+                Certainty::Proven,
+                FactOrigin::Declared,
+            );
+        }
+        let loans = super::infer_fn_return_loans(self.hir, self.func);
+        for (index, param) in self.func.params.iter().enumerate() {
+            if index < 64 && (loans.shared_mask & (1u64 << index)) != 0 {
+                push_fact(
+                    &mut self.contract.escaping_origins,
+                    format!("return<-param:{}:shared", param.name),
+                    self.func.span,
+                    Certainty::Proven,
+                    FactOrigin::Body,
+                );
+            }
+            if index < 64 && (loans.mut_mask & (1u64 << index)) != 0 {
+                push_fact(
+                    &mut self.contract.escaping_origins,
+                    format!("return<-param:{}:mut", param.name),
+                    self.func.span,
+                    Certainty::Proven,
+                    FactOrigin::Body,
+                );
+            }
+        }
+        for (root, fields) in &self.field_accesses {
+            let entries: Vec<(&String, &slime_diagnostics::Span)> = fields.iter().collect();
+            for (i, (left, left_span)) in entries.iter().enumerate() {
+                for (right, _) in entries.iter().skip(i + 1) {
+                    if left == right {
+                        continue;
+                    }
+                    let mut pair = [left.as_str(), right.as_str()];
+                    pair.sort_unstable();
+                    push_fact(
+                        &mut self.contract.disjointness,
+                        DisjointFact {
+                            left: format!("{root}.{}", pair[0]),
+                            right: format!("{root}.{}", pair[1]),
+                        },
+                        **left_span,
+                        Certainty::Proven,
+                        FactOrigin::Body,
+                    );
+                }
+            }
+        }
+        if self.contract.trap_behavior.is_empty() {
+            push_fact(
+                &mut self.contract.trap_behavior,
+                "none".to_owned(),
+                self.func.span,
+                Certainty::Proven,
+                FactOrigin::Body,
+            );
+        }
+        if self.has_transfer_boundary {
+            self.add_transfer_obligations();
+        }
+        self.contract.canonicalize();
+    }
+
+    fn add_transfer_obligations(&mut self) {
+        for generic in &self.func.generics {
+            if generic.is_const {
+                continue;
+            }
+            for requirement in [TransferRequirement::Send, TransferRequirement::Sync] {
+                push_fact(
+                    &mut self.contract.transfer_obligations,
+                    TransferObligation {
+                        subject: format!("type_param:{}", generic.name),
+                        requirement,
+                        status: TransferStatus::Required,
+                        detail: generic.name.clone(),
+                    },
+                    generic.span,
+                    Certainty::Inferred,
+                    FactOrigin::PrivateInference,
+                );
+            }
+        }
+        let mut subjects: Vec<(String, Option<&HirType>, slime_diagnostics::Span)> = self
+            .func
+            .params
+            .iter()
+            .map(|p| (format!("param:{}", p.name), p.ty.as_ref(), p.span))
+            .collect();
+        subjects.push((
+            "return".to_owned(),
+            self.func.ret.as_ref(),
+            self.func.span,
+        ));
+        for (subject, ty, span) in subjects {
+            let Some(hir_ty) = ty else {
+                continue;
+            };
+            let ty = resolve_hir_type(self.hir, hir_ty);
+            let display = ty.display(self.hir);
+            for (requirement, boundary) in [
+                (TransferRequirement::Send, super::t12::Boundary::Transfer),
+                (TransferRequirement::Sync, super::t12::Boundary::Scoped),
+            ] {
+                let mut required = Vec::new();
+                let error = super::t12::transfer_error(
+                    self.hir,
+                    &ty,
+                    boundary,
+                    &mut HashSet::new(),
+                    &mut |index, _| {
+                        if !required.contains(&index) {
+                            required.push(index);
+                        }
+                    },
+                );
+                if let Some(why) = error {
+                    push_fact(
+                        &mut self.contract.transfer_obligations,
+                        TransferObligation {
+                            subject: subject.clone(),
+                            requirement,
+                            status: TransferStatus::Violated,
+                            detail: format!("{display}: {why}"),
+                        },
+                        span,
+                        Certainty::Proven,
+                        FactOrigin::Body,
+                    );
+                } else if required.is_empty() {
+                    push_fact(
+                        &mut self.contract.transfer_obligations,
+                        TransferObligation {
+                            subject: subject.clone(),
+                            requirement,
+                            status: TransferStatus::Satisfied,
+                            detail: display.clone(),
+                        },
+                        span,
+                        Certainty::Proven,
+                        FactOrigin::Body,
+                    );
+                } else {
+                    for index in required {
+                        let name = self
+                            .func
+                            .generics
+                            .iter()
+                            .find(|generic| generic.index == index)
+                            .map_or_else(|| format!("T{index}"), |generic| generic.name.clone());
+                        push_fact(
+                            &mut self.contract.transfer_obligations,
+                            TransferObligation {
+                                subject: format!("type_param:{name}"),
+                                requirement,
+                                status: TransferStatus::Required,
+                                detail: name,
+                            },
+                            span,
+                            Certainty::Inferred,
+                            FactOrigin::Body,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn note_path(
+        &mut self,
+        expr: &HirExpr,
+        mode: AccessMode,
+        span: slime_diagnostics::Span,
+    ) -> Option<String> {
+        let path = self.place_path(expr)?;
+        let root = path.split('.').next().unwrap_or(&path).to_owned();
+        if let Some(rest) = path.strip_prefix(&format!("{root}.")) {
+            if !rest.contains('.') && !rest.contains('[') {
+                let entry = self
+                    .field_accesses
+                    .entry(root.clone())
+                    .or_default()
+                    .entry(rest.to_owned())
+                    .or_insert(span);
+                if span < *entry {
+                    *entry = span;
+                }
+            }
+        }
+        match mode {
+            AccessMode::Read => push_fact(
+                &mut self.contract.reads,
+                path.clone(),
+                span,
+                Certainty::Proven,
+                FactOrigin::Body,
+            ),
+            AccessMode::Write => {
+                push_fact(
+                    &mut self.contract.reads,
+                    path.clone(),
+                    span,
+                    Certainty::Proven,
+                    FactOrigin::Body,
+                );
+                push_fact(
+                    &mut self.contract.writes,
+                    path.clone(),
+                    span,
+                    Certainty::Proven,
+                    FactOrigin::Body,
+                );
+            }
+            AccessMode::Consume => {
+                push_fact(
+                    &mut self.contract.reads,
+                    path.clone(),
+                    span,
+                    Certainty::Proven,
+                    FactOrigin::Body,
+                );
+                push_fact(
+                    &mut self.contract.consumed,
+                    path.clone(),
+                    span,
+                    Certainty::Proven,
+                    FactOrigin::Body,
+                );
+            }
+        }
+        Some(path)
+    }
+
+    fn place_path(&self, expr: &HirExpr) -> Option<String> {
+        match &expr.kind {
+            HirExprKind::Path {
+                res: Resolution::Local(local),
+                ..
+            } => {
+                if let Some(name) = self.param_names.get(local) {
+                    Some(format!("param:{name}"))
+                } else {
+                    self.local_names
+                        .get(local)
+                        .map(|name| format!("local:{name}"))
+                }
+            }
+            HirExprKind::Field { base, field, .. } => {
+                Some(format!("{}.{field}", self.place_path(base)?))
+            }
+            HirExprKind::Index { base, .. } => Some(format!("{}[]", self.place_path(base)?)),
+            _ => None,
+        }
+    }
+
+    fn bind_pattern(&mut self, pattern: &HirPattern) {
+        match &pattern.kind {
+            HirPatternKind::Binding { local, name, .. } => {
+                self.local_names.insert(*local, name.clone());
+            }
+            HirPatternKind::Tuple(parts) | HirPatternKind::Slice(parts) | HirPatternKind::Or(parts) => {
+                for part in parts {
+                    self.bind_pattern(part);
+                }
+            }
+            HirPatternKind::TupleStruct { fields, .. } => {
+                for field in fields {
+                    self.bind_pattern(field);
+                }
+            }
+            HirPatternKind::Struct { fields, .. } => {
+                for field in fields {
+                    if let Some(local) = field.shorthand_local {
+                        self.local_names.insert(local, field.name.clone());
+                    }
+                    if let Some(pattern) = &field.pattern {
+                        self.bind_pattern(pattern);
+                    }
+                }
+            }
+            HirPatternKind::EnumShorthand { payload, .. } => match payload {
+                HirEnumPatPayload::Unit => {}
+                HirEnumPatPayload::Tuple(parts) => {
+                    for part in parts {
+                        self.bind_pattern(part);
+                    }
+                }
+                HirEnumPatPayload::Struct { fields, .. } => {
+                    for field in fields {
+                        if let Some(local) = field.shorthand_local {
+                            self.local_names.insert(local, field.name.clone());
+                        }
+                        if let Some(pattern) = &field.pattern {
+                            self.bind_pattern(pattern);
+                        }
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn block(&mut self, block: &HirBlock) {
+        for statement in &block.stmts {
+            match &statement.kind {
+                HirStmtKind::Let {
+                    pattern,
+                    init,
+                    else_branch,
+                    ..
+                } => {
+                    self.expr(init, AccessMode::Read);
+                    self.bind_pattern(pattern);
+                    if let Some(else_branch) = else_branch {
+                        self.block(else_branch);
+                    }
+                }
+                HirStmtKind::Assign { target, value, .. } => {
+                    self.expr(target, AccessMode::Write);
+                    self.expr(value, AccessMode::Read);
+                }
+                HirStmtKind::Expr { expr, .. } => self.expr(expr, AccessMode::Read),
+                HirStmtKind::WorkgroupVar { local, name, .. } => {
+                    self.local_names.insert(*local, name.clone());
+                }
+                HirStmtKind::Item => {}
+            }
+        }
+        if let Some(tail) = &block.tail {
+            self.expr(tail, AccessMode::Read);
+        }
+    }
+
+    fn call_arg_mode(mode: ArgMode) -> AccessMode {
+        match mode {
+            ArgMode::Normal => AccessMode::Read,
+            ArgMode::Mut => AccessMode::Write,
+            ArgMode::Take => AccessMode::Consume,
+        }
+    }
+
+    fn note_direct_call(&mut self, callee: &HirExpr, span: slime_diagnostics::Span) {
+        match &callee.kind {
+            HirExprKind::Path {
+                res: Resolution::Def(def_id),
+                ..
+            } => {
+                if self.hir.fns.contains_key(def_id) {
+                    self.calls.push((*def_id, span));
+                } else {
+                    self.unknown_call.get_or_insert(span);
+                }
+            }
+            HirExprKind::TypeApply { expr, .. } => self.note_direct_call(expr, span),
+            HirExprKind::Path {
+                res: Resolution::Builtin(symbol),
+                segments,
+                ..
+            } => {
+                use slime_hir::BuiltinSym;
+                match symbol {
+                    BuiltinSym::FnPrint | BuiltinSym::FnPrintln => {
+                        push_fact(
+                            &mut self.contract.effects,
+                            "io".to_owned(),
+                            span,
+                            Certainty::Proven,
+                            FactOrigin::Body,
+                        );
+                        self.contract.allocation =
+                            Fact::proven(AllocationFact::MayAlloc, contract_span(span), FactOrigin::Body);
+                    }
+                    BuiltinSym::FnTasks | BuiltinSym::FnSpawn | BuiltinSym::FnParFor => {
+                        self.has_transfer_boundary = true;
+                        self.contract.possible_suspension = Fact::proven(
+                            SuspensionFact::MaySuspend,
+                            contract_span(span),
+                            FactOrigin::Body,
+                        );
+                    }
+                    _ => {
+                        let _ = segments;
+                        if segments.last().is_some_and(|name| name == "panic") {
+                            push_fact(
+                                &mut self.contract.trap_behavior,
+                                "Panic".to_owned(),
+                                span,
+                                Certainty::Proven,
+                                FactOrigin::Body,
+                            );
+                        }
+                    }
+                }
+            }
+            HirExprKind::Path { segments, .. }
+                if segments.last().is_some_and(|name| name == "panic") =>
+            {
+                push_fact(
+                    &mut self.contract.trap_behavior,
+                    "Panic".to_owned(),
+                    span,
+                    Certainty::Proven,
+                    FactOrigin::Body,
+                );
+            }
+            HirExprKind::Path { .. } => {
+                self.unknown_call.get_or_insert(span);
+            }
+            _ => {
+                self.unknown_call.get_or_insert(span);
+            }
+        }
+    }
+
+    fn method_effect(
+        &mut self,
+        method: &str,
+        span: slime_diagnostics::Span,
+        capability_call: bool,
+    ) {
+        const ALLOC_METHODS: &[&str] = &[
+            "push", "push_str", "insert", "reserve", "clone", "to_string", "collect",
+            "extend", "sort", "sort_by", "format", "into_bytes", "join", "concat",
+            "bounded", "rendezvous",
+        ];
+        const SUSPEND_METHODS: &[&str] = &[
+            "recv", "send", "recv_wait", "send_wait", "wait", "wait_event", "join",
+            "sleep", "acquire", "lock", "with",
+        ];
+        const PURE_METHODS: &[&str] = &[
+            "len", "is_empty", "get", "get_mut", "first", "last", "as_slice",
+            "as_mut_slice", "contains", "keys", "values", "iter", "next", "cap",
+            "capacity", "has", "is_some", "is_none", "is_ok", "is_err",
+        ];
+        if capability_call && self.contract.allocation.value == AllocationFact::NoAlloc {
+            self.contract.allocation = Fact::unknown(
+                AllocationFact::Unknown,
+                contract_span(span),
+                FactOrigin::Unknown,
+            );
+        }
+        if ALLOC_METHODS.contains(&method)
+            && !matches!(self.contract.allocation.value, AllocationFact::MayAlloc)
+        {
+            self.contract.allocation =
+                Fact::proven(AllocationFact::MayAlloc, contract_span(span), FactOrigin::Body);
+        }
+        if SUSPEND_METHODS.contains(&method) {
+            self.has_transfer_boundary = true;
+            if !matches!(self.contract.possible_suspension.value, SuspensionFact::MaySuspend) {
+                self.contract.possible_suspension = Fact::proven(
+                    SuspensionFact::MaySuspend,
+                    contract_span(span),
+                    FactOrigin::Body,
+                );
+            }
+        }
+        if matches!(method, "unwrap" | "expect") {
+            push_fact(
+                &mut self.contract.trap_behavior,
+                "Panic".to_owned(),
+                span,
+                Certainty::Proven,
+                FactOrigin::Body,
+            );
+            return;
+        }
+        if !ALLOC_METHODS.contains(&method)
+            && !SUSPEND_METHODS.contains(&method)
+            && !PURE_METHODS.contains(&method)
+            && !capability_call
+        {
+            self.unknown_call.get_or_insert(span);
+        }
+    }
+
+    fn expr(&mut self, expr: &HirExpr, mode: AccessMode) {
+        match &expr.kind {
+            HirExprKind::Literal(_) | HirExprKind::Error => {}
+            HirExprKind::Path { .. } => {
+                if self.note_path(expr, mode, expr.span).is_none() {
+                    if let HirExprKind::Path {
+                        res: Resolution::Builtin(BuiltinSym::FnPrint | BuiltinSym::FnPrintln),
+                        ..
+                    } = &expr.kind
+                    {
+                        self.note_direct_call(expr, expr.span);
+                    }
+                }
+            }
+            HirExprKind::EnumShorthand { args, .. } => {
+                if let Some(args) = args {
+                    for arg in args {
+                        self.expr(&arg.value, Self::call_arg_mode(arg.mode));
+                    }
+                }
+            }
+            HirExprKind::Tuple(items) | HirExprKind::Array(items) => {
+                for item in items {
+                    self.expr(item, AccessMode::Read);
+                }
+            }
+            HirExprKind::ArrayRepeat { value, count, .. } => {
+                self.expr(value, AccessMode::Read);
+                self.expr(count, AccessMode::Read);
+            }
+            HirExprKind::MapLit(entries) => {
+                for (key, value) in entries {
+                    self.expr(key, AccessMode::Read);
+                    self.expr(value, AccessMode::Read);
+                }
+            }
+            HirExprKind::StructLit { fields, rest, .. } => {
+                for (_, value, _) in fields {
+                    self.expr(value, AccessMode::Read);
+                }
+                if let Some(rest) = rest {
+                    self.expr(rest, AccessMode::Read);
+                }
+            }
+            HirExprKind::Unary { expr, .. } | HirExprKind::Try(expr) => {
+                self.expr(expr, AccessMode::Read);
+            }
+            HirExprKind::Binary { op, lhs, rhs } => {
+                self.expr(lhs, AccessMode::Read);
+                self.expr(rhs, AccessMode::Read);
+                if matches!(op, BinaryOp::Div | BinaryOp::Rem) {
+                    // Division and remainder always guard the zero divisor.
+                    push_fact(
+                        &mut self.contract.trap_behavior,
+                        "DivideByZero".to_owned(),
+                        expr.span,
+                        Certainty::Inferred,
+                        FactOrigin::Body,
+                    );
+                }
+            }
+            HirExprKind::Range { start, end, .. } => {
+                if let Some(start) = start {
+                    self.expr(start, AccessMode::Read);
+                }
+                if let Some(end) = end {
+                    self.expr(end, AccessMode::Read);
+                }
+            }
+            HirExprKind::Field { base, .. } => {
+                let recorded = self.note_path(expr, mode, expr.span).is_some();
+                if !recorded
+                    || !matches!(
+                        base.kind,
+                        HirExprKind::Path { .. } | HirExprKind::Field { .. }
+                    )
+                {
+                    self.expr(base, AccessMode::Read);
+                }
+            }
+            HirExprKind::FieldProject { base, .. } => self.expr(base, AccessMode::Read),
+            HirExprKind::MethodCall {
+                base,
+                method,
+                method_span,
+                args,
+                ..
+            } => {
+                let capability_call = matches!(
+                    &base.kind,
+                    HirExprKind::Path {
+                        res: Resolution::Builtin(symbol),
+                        ..
+                    } if symbol.capability_name().is_some()
+                );
+                if matches!(
+                    &base.kind,
+                    HirExprKind::Path {
+                        res: Resolution::Builtin(BuiltinSym::Lock | BuiltinSym::Chan),
+                        ..
+                    }
+                ) {
+                    self.has_transfer_boundary = true;
+                }
+                let mutates = matches!(
+                    method.as_str(),
+                    "push" | "push_str" | "insert" | "reserve" | "pop" | "remove"
+                        | "clear" | "set" | "sort" | "sort_by" | "swap" | "extend" | "retain"
+                );
+                self.expr(
+                    base,
+                    if mutates {
+                        AccessMode::Write
+                    } else {
+                        AccessMode::Read
+                    },
+                );
+                self.method_effect(method, *method_span, capability_call);
+                for arg in args {
+                    self.expr(&arg.value, Self::call_arg_mode(arg.mode));
+                }
+            }
+            HirExprKind::TypeApply { expr, .. } => self.expr(expr, mode),
+            HirExprKind::Call { callee, args, .. } => {
+                self.note_direct_call(callee, expr.span);
+                for arg in args {
+                    self.expr(&arg.value, Self::call_arg_mode(arg.mode));
+                }
+            }
+            HirExprKind::Index { base, index } => {
+                if self.note_path(expr, mode, expr.span).is_none() {
+                    self.expr(base, AccessMode::Read);
+                }
+                self.expr(index, AccessMode::Read);
+                push_fact(
+                    &mut self.contract.trap_behavior,
+                    "OutOfBounds".to_owned(),
+                    expr.span,
+                    Certainty::Inferred,
+                    FactOrigin::Body,
+                );
+            }
+            HirExprKind::Block(block) => self.block(block),
+            HirExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.expr(cond, AccessMode::Read);
+                self.block(then_branch);
+                if let Some(else_branch) = else_branch {
+                    self.expr(else_branch, AccessMode::Read);
+                }
+            }
+            HirExprKind::Match { scrutinee, arms } => {
+                self.expr(scrutinee, AccessMode::Read);
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        self.expr(guard, AccessMode::Read);
+                    }
+                    self.bind_pattern(&arm.pattern);
+                    self.expr(&arm.body, AccessMode::Read);
+                }
+            }
+            HirExprKind::For {
+                binders,
+                iter,
+                body,
+            } => {
+                self.expr(iter, AccessMode::Read);
+                for (_, pattern) in binders {
+                    self.bind_pattern(pattern);
+                }
+                self.block(body);
+            }
+            HirExprKind::While { cond, body } => {
+                self.expr(cond, AccessMode::Read);
+                self.block(body);
+            }
+            HirExprKind::Loop(body) => self.block(body),
+            HirExprKind::Break(value) => {
+                if let Some(value) = value {
+                    self.expr(value, AccessMode::Read);
+                }
+            }
+            HirExprKind::Continue => {}
+            HirExprKind::Return(value) => {
+                if let Some(value) = value {
+                    self.expr(value, AccessMode::Consume);
+                }
+            }
+            HirExprKind::Assert { cond, message } => {
+                self.expr(cond, AccessMode::Read);
+                if let Some(message) = message {
+                    self.expr(message, AccessMode::Read);
+                }
+                push_fact(
+                    &mut self.contract.trap_behavior,
+                    "AssertFailed".to_owned(),
+                    expr.span,
+                    Certainty::Proven,
+                    FactOrigin::Body,
+                );
+            }
+            HirExprKind::Closure { body, .. } => self.expr(body, AccessMode::Read),
+            HirExprKind::Provide { providers, body } => {
+                for provider in providers {
+                    self.expr(provider, AccessMode::Read);
+                }
+                self.block(body);
+            }
+            HirExprKind::FormatString { parts } => {
+                for part in parts {
+                    if let slime_hir::HirFormatPart::Expr { expr, .. } = part {
+                        self.expr(expr, AccessMode::Read);
+                    }
+                }
+            }
+            HirExprKind::ComptimeFor { body, .. } => self.block(body),
+        }
+    }
+}
 
 impl Checker<'_> {
     pub(super) fn check_output(&mut self, got: &Ty, span: Span, verb: &str) {
