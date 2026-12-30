@@ -487,7 +487,10 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
             String::new()
         };
         if let Some(ref compute) = compute {
-            compute.append_native_header(&mut hdr);
+            let resolved =
+                slime_llvm::resolve_target_cpu(Target::Native, req.target_cpu, effective_triple, simd128);
+            let widths = resolved.legal_vector_widths_bits(effective_triple);
+            compute.append_native_header(&mut hdr, &widths);
         }
         Ok(hdr)
     };
