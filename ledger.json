@@ -615,6 +615,28 @@
     "runtime/slime-rt-tasks/slime_tasks.c"
    ]
   },
+  "T04": {
+   "agent": "t04-builder",
+   "branch": "v0.1.0/work/T04-make-a-bug-a-portable-test",
+   "since": "2026-12-30T18:52:41Z",
+   "until": "2026-12-31T06:52:41Z",
+   "writes": [
+    "crates/slime-cli/src/behavior_diff.rs",
+    "crates/slime-cli/src/commands/keep/mod.rs",
+    "crates/slime-cli/src/commands/prove/mod.rs",
+    "crates/slime-cli/src/portable_case.rs",
+    "crates/slime-cli/src/portable_case/bundle.rs",
+    "crates/slime-cli/src/portable_case/replay_batch.rs",
+    "crates/slime-cli/src/portable_case/source.rs",
+    "crates/slime-cli/src/v05_cli/request.rs",
+    "crates/slime-cli/tests/golden/commands/keep/help.txt",
+    "crates/slime-cli/tests/golden/commands/prove/help.txt",
+    "crates/slime-cli/tests/golden/help.txt",
+    "crates/slime-cli/tests/t04_batch_replay.rs",
+    "crates/slime-cli/tests/t04_portable_case.rs",
+    "docs/v0.1.0/evidence/orders/T04"
+   ]
+  },
   "W01": {
    "agent": "w01-builder",
    "branch": "v0.1.0/work/W01-replay-programs-that-use-every-core",
