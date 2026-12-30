@@ -250,12 +250,6 @@
    "since": "2026-12-30T01:11:50Z",
    "until": "2026-12-30T13:11:50Z"
   },
-  "H12": {
-   "agent": "maple",
-   "branch": "v0.1.0/work/H12-split-the-parser-and-name-resolution",
-   "since": "2026-12-30T01:17:19Z",
-   "until": "2026-12-30T13:17:19Z"
-  },
   "H14": {
    "agent": "larch",
    "branch": "v0.1.0/work/H14-split-the-c-runtimes-and-set-their-edge",
@@ -355,6 +349,14 @@
   }
  },
  "review": {
+  "H12": {
+   "agent": "maple",
+   "branch": "v0.1.0/work/H12-split-the-parser-and-name-resolution",
+   "commit": "ba6bfdd3e81d44b99919339cea198c2bfe8d6ba9",
+   "evidence": "docs/v0.1.0/evidence/orders/H12/README.md",
+   "since": "2026-12-30T01:17:19Z",
+   "submitted": "2026-12-30T01:47:03Z"
+  },
   "H13": {
    "agent": "birch",
    "branch": "v0.1.0/work/H13-split-the-command-line-tool",
