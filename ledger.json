@@ -336,11 +336,12 @@
    "agent": "l04-builder",
    "branch": "v0.1.0/work/L04-finish-generic-interfaces-and-type-infer",
    "since": "2026-12-30T06:40:07Z",
-   "until": "2026-12-30T18:44:15Z",
+   "until": "2026-12-30T18:44:30Z",
    "writes": [
     "crates/slime-check/src/t10.rs",
     "crates/slime-check/src/ty.rs",
     "crates/slime-hir/src/hir/module.rs",
+    "crates/slime-hir/src/relocate.rs",
     "crates/slime-lower/src/generic_structs.rs",
     "crates/slime-lower/src/gpu/entry.rs",
     "crates/slime-syntax/src/forms/type/paths.rs"
