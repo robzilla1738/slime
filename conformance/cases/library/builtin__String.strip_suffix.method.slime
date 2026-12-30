@@ -1,0 +1,4 @@
+pub fn main() {
+    let text = String.from("file.slime")
+    assert text.strip_suffix(".slime") == Some("file")
+}

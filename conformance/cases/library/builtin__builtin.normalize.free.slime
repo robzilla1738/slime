@@ -1,0 +1,3 @@
+pub fn main() {
+    assert abs(normalize(vec2(3.0, 4.0)).len() - 1.0) < 0.001
+}

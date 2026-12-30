@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (2u8).checked_mul(3u8).unwrap() == 6u8
+}

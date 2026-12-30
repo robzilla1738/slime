@@ -1,0 +1,4 @@
+pub fn main() {
+    let x: i8 = 5i8
+    assert x.abs() == 5i8
+}

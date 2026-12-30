@@ -1,0 +1,4 @@
+test "brace" {
+    let s = "a {{ b"
+    assert s.len() == 5
+}

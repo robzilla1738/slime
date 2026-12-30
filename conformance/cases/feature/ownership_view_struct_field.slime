@@ -1,0 +1,11 @@
+view struct Labels { first: str, second: str }
+pub fn main() {
+    let mut old = String.from("old")
+    let peer = String.from("peer")
+    let next = String.from("tea")
+    let mut labels = Labels { first: old.as_str(), second: peer.as_str() }
+    labels.first = next.as_str()
+    old.clear()
+    old.push_str("new")
+    assert labels.first == "tea" && labels.second == "peer"
+}

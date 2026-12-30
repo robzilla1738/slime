@@ -1,0 +1,79 @@
+{
+  "input": {
+    "trait": {
+      "package": "demo",
+      "module": "shapes",
+      "name": "Render",
+      "params": ["T"],
+      "methods": [
+        {"name": "show", "params": ["&self", "T"], "ret": "string"}
+      ]
+    },
+    "impls": [
+      {
+        "package": "demo",
+        "module": "shapes",
+        "trait": {"package": "demo", "module": "shapes", "name": "Render"},
+        "trait_args": ["i32"],
+        "self_type": "named:Point",
+        "methods": [
+          {"name": "show", "params": ["&self", "i32"], "ret": "string"}
+        ]
+      },
+      {
+        "package": "demo",
+        "module": "shapes",
+        "trait": {"package": "demo", "module": "shapes", "name": "Render"},
+        "trait_args": ["i32"],
+        "self_type": "named:Line",
+        "methods": [
+          {"name": "show", "params": ["&self", "i32"], "ret": "string"}
+        ]
+      }
+    ],
+    "query": {
+      "trait": {"package": "demo", "module": "shapes", "name": "Render"},
+      "trait_args": ["i32"],
+      "self_type": "named:Point",
+      "method": "show"
+    }
+  },
+  "expected": {
+    "trait_id": "trait:d01656e6214e769cb4067c812d09278362a54671cf0469e8fb82297066adb6f8",
+    "impl_id": "impl:8f096d37abe4fa05569ff6f05ed2e887c01f9ad07f64ed9cdbd95fa236785ba5",
+    "method": "show",
+    "self_type": "named:Point",
+    "signature": {"params": ["&self", "i32"], "ret": "string"},
+    "resolved_sig": "(&self, i32) -> string",
+    "coherent": true
+  },
+  "negative_wire": [
+    {
+      "name": "tampered_impl_id",
+      "patch": [{"path": ["payload", "impls", 0, "id"], "value": "impl:0000000000000000000000000000000000000000000000000000000000000000"}],
+      "expect_error": "E_TRAIT_ID"
+    },
+    {
+      "name": "unresolved_query_type",
+      "patch": [{"path": ["payload", "query", "self_type"], "value": "named:Nope"}],
+      "expect_error": "E_TRAIT_UNRESOLVED"
+    },
+    {
+      "name": "trait_param_not_normalized",
+      "patch": [{"path": ["payload", "trait", "key", "params", 0], "value": "T"}],
+      "expect_error": "E_TRAIT_STRUCTURE"
+    }
+  ],
+  "negative_input": [
+    {
+      "name": "duplicate_coherence",
+      "patch": [{"path": ["impls", 1, "self_type"], "value": "named:Point"}],
+      "expect_error": "E_TRAIT_COHERENCE"
+    },
+    {
+      "name": "wrong_trait_arg_count",
+      "patch": [{"path": ["impls", 0, "trait_args"], "value": []}],
+      "expect_error": "E_TRAIT_STRUCTURE"
+    }
+  ]
+}

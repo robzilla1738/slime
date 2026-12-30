@@ -1,0 +1,28 @@
+pub fn main() {
+    let ch: Chan<i32> = Chan.bounded(1usize)
+    match ch.send_wait(99i32, 18446744073709551615u64) {
+        SendWaitResult.Ok => (),
+        _ => { assert false },
+    }
+    match ch.send_wait(100i32, 0u64) {
+        SendWaitResult.TimedOut(v) => { assert v == 100i32 },
+        _ => { assert false },
+    }
+    match ch.recv_wait(18446744073709551615u64) {
+        RecvWaitResult.Item(v) => { assert v == 99i32 },
+        _ => { assert false },
+    }
+    match ch.recv_wait(0u64) {
+        RecvWaitResult.TimedOut => (),
+        _ => { assert false },
+    }
+    ch.close()
+    match ch.recv_wait(18446744073709551615u64) {
+        RecvWaitResult.Closed => (),
+        _ => { assert false },
+    }
+    match ch.send_wait(101i32, 18446744073709551615u64) {
+        SendWaitResult.Closed(v) => { assert v == 101i32 },
+        _ => { assert false },
+    }
+}

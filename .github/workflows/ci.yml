@@ -111,6 +111,9 @@ jobs:
         run: |
           cargo check -p slime-lower --target wasm32-unknown-unknown
           cargo check --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
+      - name: Verify all conformance cells against this commit
+        if: ${{ !cancelled() }}
+        run: node tools/ci_result.mjs run --job linux --label conformance -- bash conformance/check.sh
       - name: Run full CI suite
         if: ${{ !cancelled() }}
         run: node tools/ci_result.mjs run --job linux --label ci-suite -- bash tools/ci.sh

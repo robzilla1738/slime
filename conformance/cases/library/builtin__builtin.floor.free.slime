@@ -1,0 +1,3 @@
+pub fn main() {
+    assert floor(2.9) == 2.0
+}

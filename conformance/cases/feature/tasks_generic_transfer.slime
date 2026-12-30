@@ -1,0 +1,8 @@
+fn publish<T>(ch: Chan<T>, x: T) -> bool { ch.send(x) }
+fn relay<U>(ch: Chan<U>, x: U) -> bool { publish(ch, x) }
+pub fn main() {
+    let ch: Chan<u64> = Chan.bounded(2usize)
+    tasks { spawn { let _ = relay(ch, 42u64) } }
+    let value = match ch.recv() { Some(v) => v, None => 0u64 }
+    assert value == 42u64
+}

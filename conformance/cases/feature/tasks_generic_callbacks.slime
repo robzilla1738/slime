@@ -1,0 +1,21 @@
+struct Counter { n: i32 }
+fn bump(mut counter: Counter) { counter.n += 1i32 }
+fn change<T>(f: fn(mut T), mut value: T) { f(mut value) }
+fn send<T>(ch: Chan<T>, x: T) -> bool { ch.send(x) }
+fn apply<T>(f: fn(Chan<T>, T) -> bool, ch: Chan<T>, x: T) -> bool { f(ch, x) }
+pub fn main() {
+    let op = change
+    let mut c = Counter { n: 41i32 }
+    op(bump, mut c)
+    assert c.n == 42i32
+    let ch: Chan<u64> = Chan.bounded(1usize)
+    tasks {
+        spawn {
+            let publish = send
+            let _ = apply(publish, ch, 1099511627776u64)
+        }
+    }
+    ch.close()
+    let n = match ch.recv() { Some(v) => v, None => 0u64 }
+    assert n == 1099511627776u64
+}

@@ -1,0 +1,3 @@
+fn f(s: str) -> str {
+    s[0usize..1usize]
+}

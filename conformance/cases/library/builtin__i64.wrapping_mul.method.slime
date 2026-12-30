@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (2i64).wrapping_mul(3i64) == 6i64
+}

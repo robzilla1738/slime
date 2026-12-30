@@ -1,0 +1,8 @@
+{"kind":"differences","op":"add","raw":72822,"exact":0}
+{"kind":"differences","op":"mul","raw":20868,"exact":0}
+{"kind":"differences","op":"div","raw":764773,"exact":0}
+{"kind":"differences","op":"sqrt","raw":446421,"exact":0}
+{"kind":"differences","op":"fma","raw":49842,"exact":0}
+{"kind":"differences","op":"lt","raw":31227,"exact":0}
+{"kind":"split_fma_control","raw":206514,"exact_integer":0}
+{"kind":"reassociation_control","differences":241640}

@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (1.5f64).to_f64() == 1.5f64
+}

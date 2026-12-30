@@ -1,0 +1,3 @@
+pub fn main() {
+    assert "ha".repeat(3usize).as_str() == "hahaha"
+}

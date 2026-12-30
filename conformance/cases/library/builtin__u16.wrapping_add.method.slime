@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (2u16).wrapping_add(3u16) == 5u16
+}

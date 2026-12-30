@@ -1,0 +1,8 @@
+fn run() -> bool uses { Fs } {
+    assert match Fs.write_atomic("a.txt", "hi".as_bytes()) { Ok(_) => true, Err(_) => false }
+    assert match Fs.exists("a.txt") { Ok(v) => v, Err(_) => false }
+    true
+}
+pub fn main() uses { Fs } {
+    assert run()
+}

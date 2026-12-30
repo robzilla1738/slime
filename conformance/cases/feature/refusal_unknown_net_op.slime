@@ -1,0 +1,3 @@
+pub fn resolve_name() uses { Net } {
+    let _ = Net.dns_resolve("localhost")
+}

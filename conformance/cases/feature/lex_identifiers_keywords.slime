@@ -1,0 +1,9 @@
+pub fn main() {
+    let mut total = 0i32
+    let _unused = 1i32
+    for i in 0usize..4usize {
+        if i == 2usize { continue }
+        total += i.to_i32()
+    }
+    assert total == 4i32
+}

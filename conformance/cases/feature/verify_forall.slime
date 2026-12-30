@@ -1,0 +1,6 @@
+test "wrapping add commutes" (forall a: i32, b: i32) {
+    assert a.wrapping_add(b) == b.wrapping_add(a)
+}
+pub fn main() {
+    assert 1i32.wrapping_add(2i32) == 3i32
+}

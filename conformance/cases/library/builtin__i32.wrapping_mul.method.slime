@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (2i32).wrapping_mul(3i32) == 6i32
+}

@@ -1,0 +1,9 @@
+fn main() {
+    let mut o = String.from("alpha beta alpha beta")
+    let ls = o.lines()
+    let mut v: Vec<str> = Vec.new()
+    v.push("static")
+    v[0] = ls[0]
+    o.clear()
+    println(v[0])
+}

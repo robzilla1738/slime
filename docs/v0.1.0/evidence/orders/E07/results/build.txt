@@ -1,0 +1,2 @@
+built e07_bench, e07_bench_mutant, e07_stats, e07_bench_novec with Homebrew clang version 23.1.8
+ASM CHECK PASSED: packed uses .4s NEON add/mul/div/sqrt with no FMA; mutant has FMA; scalar has no FMA

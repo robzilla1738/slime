@@ -1,0 +1,68 @@
+{
+  "input": {
+    "target": "native",
+    "entry": "main",
+    "functions": {
+      "main": {"declared": ["io.console"], "calls": ["read_cfg", "log"]},
+      "read_cfg": {"declared": ["fs.read"], "calls": []},
+      "log": {"declared": ["io.console"], "calls": []}
+    },
+    "providers": [
+      {
+        "id": "p.fs",
+        "kind": "host",
+        "target": "native",
+        "handles": [{"namespace": "fs", "name": "read", "args": []}],
+        "deterministic": true
+      },
+      {
+        "id": "p.console",
+        "kind": "host",
+        "target": "native",
+        "handles": [{"namespace": "io", "name": "console", "args": []}],
+        "deterministic": false
+      }
+    ]
+  },
+  "expected": {
+    "entry": "main",
+    "complete": true,
+    "residual": [],
+    "bindings": [
+      {"effect": {"args": [], "name": "read", "namespace": "fs"}, "provider": "p.fs"},
+      {"effect": {"args": [], "name": "console", "namespace": "io"}, "provider": "p.console"}
+    ]
+  },
+  "negative_wire": [
+    {
+      "name": "provider_misses_effect",
+      "patch": [{"path": ["payload", "providers", 1, "handles", 0, "name"], "value": "other"}],
+      "expect_error": "E_EFFECT_UNHANDLED"
+    },
+    {
+      "name": "duplicate_atom",
+      "patch": [
+        {"path": ["payload", "row", "effects", 1, "namespace"], "value": "fs"},
+        {"path": ["payload", "row", "effects", 1, "name"], "value": "read"}
+      ],
+      "expect_error": "E_EFFECT_NONCANONICAL"
+    },
+    {
+      "name": "target_mismatch",
+      "patch": [{"path": ["payload", "providers", 0, "target"], "value": "web"}],
+      "expect_error": "E_EFFECT_PROVIDER_TARGET"
+    }
+  ],
+  "negative_input": [
+    {
+      "name": "unknown_call",
+      "patch": [{"path": ["functions", "main", "calls", 0], "value": "missing"}],
+      "expect_error": "E_EFFECT_UNKNOWN_CALL"
+    },
+    {
+      "name": "malformed_atom",
+      "patch": [{"path": ["functions", "main", "declared", 0], "value": "noseparator"}],
+      "expect_error": "E_EFFECT_ATOM"
+    }
+  ]
+}

@@ -1,0 +1,355 @@
+{
+  "binary_sha256": "7e4d82bf67018d1c963d938bbfb2173dbbe7324da7456f105b55f6ca01c3aa3c",
+  "final/hand": {
+    "rows": 226,
+    "counts": {
+      "core or rejection": 81,
+      "check": 29,
+      "vm": 29,
+      "jit": 29,
+      "native": 29,
+      "wasm": 29
+    },
+    "failures": 0
+  },
+  "feature-final/results": {
+    "rows": 375,
+    "counts": {
+      "check": 75,
+      "vm": 75,
+      "jit": 75,
+      "native": 75,
+      "wasm": 75
+    },
+    "failures": 0,
+    "lean_matched": 75,
+    "table_sha256": "143488c50aa15228ec51a41240589e90680252f1ad70c201de0d71667dd40874"
+  },
+  "library-revised/results": {
+    "rows": 155,
+    "counts": {
+      "check": 31,
+      "vm": 31,
+      "jit": 31,
+      "native": 31,
+      "wasm": 31
+    },
+    "failures": 0,
+    "lean_matched": 978,
+    "table_sha256": "143488c50aa15228ec51a41240589e90680252f1ad70c201de0d71667dd40874"
+  },
+  "h07-core/results": {
+    "rows": 160,
+    "counts": {
+      "check": 32,
+      "vm": 32,
+      "jit": 32,
+      "native": 32,
+      "wasm": 32
+    },
+    "failures": 0
+  },
+  "interp-final": {
+    "command": "generated",
+    "binary_sha256": null,
+    "backends": [
+      "vm",
+      "jit",
+      "native",
+      "wasm"
+    ],
+    "interpreter": {
+      "count": 1100000,
+      "seed_start": 0,
+      "workers": 1,
+      "checked_ok": 1100000,
+      "families": {
+        "trap": 65660,
+        "moves": 176491,
+        "mixed": 98909,
+        "tasks": 142876,
+        "views": 198050,
+        "effects": 110737,
+        "pure": 307277
+      },
+      "tags": {
+        "trap": 65698,
+        "task_trap": 11057,
+        "tasks": 252842,
+        "moves": 275400,
+        "take_param": 176491,
+        "buf": 176491,
+        "views": 358126,
+        "mviews": 207813,
+        "loans": 381996,
+        "effects": 209646,
+        "clock": 110737,
+        "declared_uses": 32946,
+        "tasks_only": 42856,
+        "arith": 340086,
+        "overflow": 21939,
+        "assert": 10766,
+        "returned_view": 69248,
+        "divzero": 10908,
+        "bounds": 11028
+      },
+      "statuses": {
+        "trap": 65698,
+        "ok": 1034302
+      },
+      "traps": {
+        "TaskPanic": 11057,
+        "Overflow": 21939,
+        "AssertFailed": 10766,
+        "DivByZero": 10908,
+        "Bounds": 11028
+      },
+      "digest": "7c86ef92e3a7a231268f22f8e25df552",
+      "mismatches": [],
+      "elapsed_s": 116.09,
+      "ok": true
+    },
+    "ok": true,
+    "failure_count": 0
+  },
+  "controls-final": {
+    "command": "controls",
+    "checks": [
+      {
+        "name": "wrong_value_is_rejected",
+        "ok": true
+      },
+      {
+        "name": "missing_trap_is_rejected",
+        "ok": true
+      },
+      {
+        "name": "literal_answer_passes",
+        "ok": true
+      },
+      {
+        "name": "dynamic_use_after_move",
+        "ok": true,
+        "skipped": {
+          "status": "trap",
+          "trap": "UseAfterMove"
+        },
+        "checked": "rejected"
+      },
+      {
+        "name": "dynamic_stale_view",
+        "ok": true,
+        "skipped": {
+          "status": "trap",
+          "trap": "StaleView"
+        },
+        "checked": "rejected"
+      },
+      {
+        "name": "dynamic_move_across_view",
+        "ok": true,
+        "skipped": {
+          "status": "trap",
+          "trap": "StaleView"
+        },
+        "checked": "rejected"
+      },
+      {
+        "name": "dynamic_write_through_shared_view",
+        "ok": true,
+        "skipped": {
+          "status": "trap",
+          "trap": "Exclusivity"
+        },
+        "checked": "rejected"
+      },
+      {
+        "name": "oracle_overflow_control",
+        "ok": true
+      }
+    ],
+    "passed": 8,
+    "failed": 0,
+    "ok": true
+  },
+  "lean-verified": {
+    "lean_version": "Lean (version 4.33.1, arm64-apple-darwin24.6.0, commit 819816b2e0a3bf405af45ae5c7af2491d8f5bee6, Release)",
+    "cases": 1029,
+    "matched": 1029,
+    "failures": [],
+    "stderr_tail": "",
+    "returncode": 0,
+    "ok": true
+  },
+  "unique": {
+    "command": "uniqueness",
+    "count": 1100000,
+    "seed_start": 0,
+    "workers": 2,
+    "rendered": 1100000,
+    "unique": 1100000,
+    "duplicates": 0,
+    "elapsed_s": 29.03,
+    "ok": true
+  },
+  "reject-final": {
+    "command": "generated",
+    "binary_sha256": null,
+    "backends": [
+      "vm",
+      "jit",
+      "native",
+      "wasm"
+    ],
+    "reject_core": {
+      "count": 10000,
+      "checked_ok": 10000,
+      "codes": {
+        "C0201": 1054,
+        "C0202": 2634,
+        "C0103": 1578,
+        "C0301": 526,
+        "C0401": 1052,
+        "C0203": 526,
+        "C0402": 526,
+        "C0104": 526,
+        "C0302": 526,
+        "C0303": 1052
+      },
+      "variants": {
+        "move_use": 527,
+        "double_move": 527,
+        "borrow_move": 527,
+        "mutate_live_view": 527,
+        "clear_live_view": 527,
+        "mview_overlap": 527,
+        "not_mutable_push": 526,
+        "not_mutable_set": 526,
+        "not_mutable_call": 526,
+        "missing_effect": 526,
+        "task_move_outer": 526,
+        "task_mutate_outer": 526,
+        "view_escape": 526,
+        "tasks_max_zero": 526,
+        "move_borrowed_param": 526,
+        "underdeclared_uses": 526,
+        "read_owner_mview": 526,
+        "unsupported_fs": 526,
+        "unsupported_fs_probe": 526
+      },
+      "mismatches": [],
+      "elapsed_s": 0.401,
+      "ok": true
+    },
+    "ok": true,
+    "failure_count": 0
+  },
+  "h04": {
+    "feature_rows": 70,
+    "library_rows": 978,
+    "cells": 4192,
+    "mapped_rows": 1048,
+    "unmapped_rows": 0,
+    "stale_map_keys": [],
+    "map_errors": [],
+    "complete": true
+  },
+  "slime_plant": {
+    "checked": 10000,
+    "variants": {
+      "move_use": 527,
+      "double_move": 527,
+      "borrow_move": 527,
+      "mutate_live_view": 527,
+      "clear_live_view": 527,
+      "mview_overlap": 527,
+      "not_mutable_push": 526,
+      "not_mutable_set": 526,
+      "not_mutable_call": 526,
+      "missing_effect": 526,
+      "task_move_outer": 526,
+      "task_mutate_outer": 526,
+      "view_escape": 526,
+      "tasks_max_zero": 526,
+      "move_borrowed_param": 526,
+      "underdeclared_uses": 526,
+      "read_owner_mview": 526,
+      "unsupported_fs": 526,
+      "unsupported_fs_probe": 526
+    },
+    "diagnostic_sets": {
+      "E0407": 1054,
+      "E0404": 1053,
+      "E0404 E0409": 1581,
+      "E0405": 1578,
+      "E0315": 2104,
+      "E0421": 1052,
+      "E0409": 526,
+      "E0424": 526,
+      "E0301": 526
+    }
+  },
+  "final/generated": {
+    "ok": true,
+    "failures": 0
+  },
+  "generated-preflight": {
+    "ok": true,
+    "failures": 0
+  },
+  "raw_sha256": {
+    "final/hand.json": "5ab49ce34da07ebd27cb299f063d135f5396e7bc0ea622860b978288d6c2b330",
+    "feature-final/results.json": "b73305992b64432bec96c47b9030aafb09be2ed72a2f53a530b96f45cb1ce7c8",
+    "library-revised/results.json": "30d10633adde6f0da5a83207c69b1dbd91958a459bc55d638af4ab14226f9c46",
+    "h07-core/results.json": "9ce55b2b3b4ef182f6cd6e352b6533b1d161e4264c2f508a1b1d9e57954d0a13",
+    "interp-final.json": "1593f2d0000d14e95b01548a9f708baf67aa63f098124c08f97f8f915d54152d",
+    "controls-final.json": "cb4fc77215840d8ccc772a122626d3c1add3c2f8d17354df28f156462a083078",
+    "lean-verified.json": "cd5afd5274330c916f2272e69361487093c2805ba6de3dc8a881db1117061f6a",
+    "unique.json": "8447322a87f1e0066e6b20e6a88b47d369fbf6f28b6a857a6c545d3900ae4520",
+    "reject-final.json": "ee01d4a14a47a1d9550cc39c3d87d39fe9eb7b15475bfc5cbb666e4c0551421c",
+    "final-map-complete.json": "82b987b3dc4b9dbffdd541424423a080dd9d31cfe81208a0169be96ac072cbb4",
+    "reject-slime.json": "9e3831b770dabbaf6b8bfd133977e34c8ea9d7c94b6d2290c7ea7ac088766506",
+    "final/generated.json": "f9836a043c88d7c147f519dec49c74238579f4c4e0576a029ddc22bebdc2af5f",
+    "generated-preflight.json": "452549807083d619e481232f11f4bf0229d123a4c1380a4cef85017431f5a453",
+    "build.log": "57c2f19096fc34d0fa28f084dbe65884e94856c5d0fab104ed3eea413193a81c",
+    "h07-run.log": "af3f228aac63d107d635e1df2764b659486a8e8269e81b8a504d1517f9907ad0",
+    "h07-core.log": "70acc7e1e82f5fad535cb4b90acb1fd9ba13bab6772773e8eba26864214607a8",
+    "effects-before.log": "d865c9492e4c5ad8dad443a7e5d989c7525946cf3a4dea3a707b497a4bdf2cc1",
+    "effects-after.log": "347b6e807acb4d3990c20b61ad15fec7dc2aaba5bb9b40df869483c114c625ee",
+    "exact-before.log": "d6e64f7c36d7137f4c72b7b6dff93ee1ce2a015bd9adc53a42f8f52cbd0cb881",
+    "revised-before.log": "7f90374186302181fd1a974221ad9d86bcc3c5c4db4d2c99e1706d04ef64b85e",
+    "final-unit-complete.log": "65b59e399bfe0484d11db14c36b461e1de9e5c6cc95632fb6586d65ae48f3f2d"
+  },
+  "historical_bulk": {
+    "comparison": "historical low-31-bit batch digest",
+    "binary_sha256": "7e4d82bf67018d1c963d938bbfb2173dbbe7324da7456f105b55f6ca01c3aa3c",
+    "qualifying": false,
+    "backends": {
+      "vm": {
+        "scanned_programs": 1100000,
+        "value_programs": 1034302,
+        "batches": 1100,
+        "elapsed_s": 460.291
+      },
+      "jit": {
+        "scanned_programs": 1100000,
+        "value_programs": 1034302,
+        "batches": 1100,
+        "elapsed_s": 2708.317
+      },
+      "native": {
+        "scanned_programs": 1100000,
+        "value_programs": 1034302,
+        "batches": 1100,
+        "elapsed_s": 3917.48
+      },
+      "wasm": {
+        "scanned_programs": 1100000,
+        "value_programs": 1034302,
+        "batches": 2090,
+        "elapsed_s": 13622.958
+      }
+    },
+    "block_digest_sha256": "dfbb22482b60bf3b7267254090651a38673f2dda30e902ecd523479076986e7f"
+  }
+}

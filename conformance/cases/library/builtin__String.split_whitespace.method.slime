@@ -1,0 +1,5 @@
+pub fn main() {
+    let text = String.from(" a  b\tc ")
+    let parts = text.split_whitespace()
+    assert parts.len() == 3usize
+}

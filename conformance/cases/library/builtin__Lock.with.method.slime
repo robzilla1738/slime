@@ -1,0 +1,4 @@
+pub fn main() {
+    let lk = Lock.new(4)
+    assert lk.with(|mut x| x.to_i64()) == 4i64
+}

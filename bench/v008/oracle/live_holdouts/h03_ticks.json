@@ -1,0 +1,167 @@
+{
+  "items": [
+    {
+      "expected": {
+        "generation": 11,
+        "locations": [
+          {
+            "capacity": 1,
+            "closed": 0,
+            "id": 0,
+            "version": 1,
+            "x": 1,
+            "y": 32766
+          },
+          {
+            "capacity": 1,
+            "closed": 0,
+            "id": 1,
+            "version": 8,
+            "x": 32766,
+            "y": 32766
+          },
+          {
+            "capacity": 9,
+            "closed": 1,
+            "id": 5,
+            "version": 4,
+            "x": 100,
+            "y": 200
+          }
+        ],
+        "tick_seq": 6
+      },
+      "tick": {
+        "count": 3,
+        "events": [
+          {
+            "dx": -1,
+            "dy": 32768,
+            "id": 0,
+            "kind": "move"
+          },
+          {
+            "dx": 1,
+            "dy": -65535,
+            "id": 1,
+            "kind": "move"
+          },
+          {
+            "capacity": 9,
+            "closed": 1,
+            "id": 5,
+            "kind": "capacity"
+          }
+        ],
+        "generation": 10,
+        "seq": 6
+      }
+    },
+    {
+      "failure": "repeated_tick",
+      "tick": {
+        "count": 0,
+        "events": [],
+        "generation": 10,
+        "seq": 5
+      }
+    },
+    {
+      "failure": "truncated_tick",
+      "tick": {
+        "count": 0,
+        "events": [],
+        "generation": 10,
+        "seq": 7
+      }
+    },
+    {
+      "failure": "truncated_tick",
+      "tick": {
+        "count": 1,
+        "events": [],
+        "generation": 10,
+        "seq": 6
+      }
+    },
+    {
+      "failure": "stale_generation",
+      "tick": {
+        "count": 0,
+        "events": [],
+        "generation": 9,
+        "seq": 6
+      }
+    },
+    {
+      "failure": "duplicate_tick_target",
+      "tick": {
+        "count": 2,
+        "events": [
+          {
+            "dx": 1,
+            "dy": 0,
+            "id": 0,
+            "kind": "move"
+          },
+          {
+            "dx": 1,
+            "dy": 0,
+            "id": 0,
+            "kind": "move"
+          }
+        ],
+        "generation": 10,
+        "seq": 6
+      }
+    },
+    {
+      "failure": "unknown_location",
+      "tick": {
+        "count": 1,
+        "events": [
+          {
+            "dx": 1,
+            "dy": 0,
+            "id": 99,
+            "kind": "move"
+          }
+        ],
+        "generation": 10,
+        "seq": 6
+      }
+    }
+  ],
+  "kind": "tick",
+  "name": "h03_ticks",
+  "snapshot": {
+    "generation": 10,
+    "locations": [
+      {
+        "capacity": 1,
+        "closed": 0,
+        "id": 0,
+        "version": 0,
+        "x": 0,
+        "y": 0
+      },
+      {
+        "capacity": 2,
+        "closed": 0,
+        "id": 5,
+        "version": 3,
+        "x": 100,
+        "y": 200
+      },
+      {
+        "capacity": 1,
+        "closed": 0,
+        "id": 1,
+        "version": 7,
+        "x": 32767,
+        "y": 32767
+      }
+    ],
+    "tick_seq": 5
+  }
+}

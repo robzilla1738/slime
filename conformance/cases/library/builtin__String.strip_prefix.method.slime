@@ -1,0 +1,4 @@
+pub fn main() {
+    let text = String.from("hello world")
+    assert text.strip_prefix("hello ") == Some("world")
+}

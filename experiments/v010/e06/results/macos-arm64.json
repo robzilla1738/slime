@@ -1,0 +1,305 @@
+{
+  "binary": {
+    "build": "cc -O2 wrapper; see run.py compile_cmd_harness",
+    "driver_sha256": "9d880c8766d390d32f09a9882bc5e1f9d5deb4c370d2d134f7f3452df904b553",
+    "edits_sha256": "4e06b1005b5cc12e1789a4ce21a6b6e48817add1fc5492153acc7c3de8113739",
+    "harness_sha256": "a367f848ec9f4899987a7dcbf1634f23c2bb85ec3aae9b34d1556ce776d92050",
+    "harness_source_sha256": "36409cd5b22a4203745dddc09177eb2c2ea5accd16711d68081cb9b47cc3612b"
+  },
+  "compiler": {
+    "command": "cc",
+    "version": "Apple clang version 21.0.0 (clang-2100.4.1.1)"
+  },
+  "config": "macos-arm64",
+  "documented_conditions": {},
+  "edits": 1000,
+  "edits_seed": "0xe06",
+  "experiment": "E06",
+  "fresh_build": {
+    "edit_op_counts": {
+      "0": 346,
+      "1": 327,
+      "10": 315,
+      "11": 287,
+      "12": 295,
+      "2": 318,
+      "3": 297,
+      "4": 287,
+      "5": 322,
+      "6": 299,
+      "7": 331,
+      "8": 300,
+      "9": 324
+    },
+    "fresh_build_failures": 0,
+    "fresh_build_wall_ms": 48807.391,
+    "fresh_builds": 1000,
+    "fresh_compile": {
+      "max_ms": 485.7826,
+      "max_ns": 485782583.011,
+      "mean_ns": 192730155.618,
+      "min_ms": 97.6492,
+      "min_ns": 97649167.001,
+      "n": 1000,
+      "p50_ms": 187.1358,
+      "p50_ns": 187135791.988,
+      "p90_ns": 250629874.994,
+      "p95_ms": 277.0055,
+      "p95_ns": 277005540.993,
+      "p99_ms": 348.1743,
+      "p99_ns": 348174333.005,
+      "sum_ms": 192730.156
+    },
+    "jobs": 4
+  },
+  "host": {
+    "cpu_count": 10,
+    "cpu_model": "Apple M1 Pro",
+    "machine": "arm64",
+    "os_version": "macOS 27.3",
+    "python": "3.14.6",
+    "release": "27.3.0",
+    "system": "Darwin"
+  },
+  "probes": {
+    "hardened": {
+      "binary_hashes": {
+        "hardened_allowjit_probe_sha256": "b2658307161e3cb30b463732571f32a716e22d2685ac5d8ce2b630458ca4732d",
+        "hardened_allowjit_run_sha256": "24635f463df816fe8be9d351b0bde4f76b86eb6516641a7b86d9bcaaae1e1f74",
+        "hardened_noent_sha256": "f4a31053fc2e106eae7c19fd88d73730556b4c375de6e92e9233ee5c95e3020f"
+      },
+      "hardened_allowjit": {
+        "probe_jit": {
+          "exit_code": 0,
+          "json": {
+            "alloc_err": 0,
+            "alloc_ok": true,
+            "initial_ok": true,
+            "initial_val": 7,
+            "method": "mmap MAP_JIT + pthread_jit_write_protect_np + sys_icache_invalidate",
+            "patch_err": 0,
+            "patched_ok": true,
+            "patched_val": 45,
+            "plain_err": 13,
+            "plain_rwx_ok": false,
+            "probe": "jit"
+          },
+          "stderr": "",
+          "stdout": "{\"probe\":\"jit\",\"method\":\"mmap MAP_JIT + pthread_jit_write_protect_np + sys_icache_invalidate\",\"plain_rwx_ok\":false,\"plain_err\":13,\"alloc_ok\":true,\"alloc_err\":0,\"patch_err\":0,\"initial_ok\":true,\"initial_val\":7,\"patched_ok\":true,\"patched_val\":45}"
+        },
+        "probe_text": {
+          "exit_code": 0,
+          "json": {
+            "after": 2087528216623933828,
+            "api": "mprotect(RWX)",
+            "before": 2087528216623933828,
+            "err": 13,
+            "expected": 45,
+            "patch_ok": false,
+            "probe": "text",
+            "prot_ok": false
+          },
+          "stderr": "",
+          "stdout": "{\"probe\":\"text\",\"api\":\"mprotect(RWX)\",\"prot_ok\":false,\"patch_ok\":false,\"err\":13,\"before\":2087528216623933828,\"after\":2087528216623933828,\"expected\":45}"
+        }
+      },
+      "hardened_noent": {
+        "probe_jit": {
+          "exit_code": 0,
+          "json": {
+            "alloc_err": 22,
+            "alloc_ok": false,
+            "initial_ok": false,
+            "initial_val": 0,
+            "method": "mmap MAP_JIT + pthread_jit_write_protect_np + sys_icache_invalidate",
+            "patch_err": 0,
+            "patched_ok": false,
+            "patched_val": 0,
+            "plain_err": 13,
+            "plain_rwx_ok": false,
+            "probe": "jit"
+          },
+          "stderr": "",
+          "stdout": "{\"probe\":\"jit\",\"method\":\"mmap MAP_JIT + pthread_jit_write_protect_np + sys_icache_invalidate\",\"plain_rwx_ok\":false,\"plain_err\":13,\"alloc_ok\":false,\"alloc_err\":22,\"patch_err\":0,\"initial_ok\":false,\"initial_val\":0,\"patched_ok\":false,\"patched_val\":0}"
+        },
+        "probe_text": {
+          "exit_code": 0,
+          "json": {
+            "after": 2087528216623933828,
+            "api": "mprotect(RWX)",
+            "before": 2087528216623933828,
+            "err": 13,
+            "expected": 45,
+            "patch_ok": false,
+            "probe": "text",
+            "prot_ok": false
+          },
+          "stderr": "",
+          "stdout": "{\"probe\":\"text\",\"api\":\"mprotect(RWX)\",\"prot_ok\":false,\"patch_ok\":false,\"err\":13,\"before\":2087528216623933828,\"after\":2087528216623933828,\"expected\":45}"
+        }
+      }
+    },
+    "probe_jit": {
+      "exit_code": 0,
+      "json": {
+        "alloc_err": 0,
+        "alloc_ok": true,
+        "initial_ok": true,
+        "initial_val": 7,
+        "method": "mmap MAP_JIT + pthread_jit_write_protect_np + sys_icache_invalidate",
+        "patch_err": 0,
+        "patched_ok": true,
+        "patched_val": 45,
+        "plain_err": 13,
+        "plain_rwx_ok": false,
+        "probe": "jit"
+      },
+      "stderr": "",
+      "stdout": "{\"probe\":\"jit\",\"method\":\"mmap MAP_JIT + pthread_jit_write_protect_np + sys_icache_invalidate\",\"plain_rwx_ok\":false,\"plain_err\":13,\"alloc_ok\":true,\"alloc_err\":0,\"patch_err\":0,\"initial_ok\":true,\"initial_val\":7,\"patched_ok\":true,\"patched_val\":45}"
+    },
+    "probe_text": {
+      "exit_code": 0,
+      "json": {
+        "after": 2087528216623933828,
+        "api": "mprotect(RWX)",
+        "before": 2087528216623933828,
+        "err": 13,
+        "expected": 45,
+        "patch_ok": false,
+        "probe": "text",
+        "prot_ok": false
+      },
+      "stderr": "",
+      "stdout": "{\"probe\":\"text\",\"api\":\"mprotect(RWX)\",\"prot_ok\":false,\"patch_ok\":false,\"err\":13,\"before\":2087528216623933828,\"after\":2087528216623933828,\"expected\":45}"
+    }
+  },
+  "run": {
+    "code_len_bytes": {
+      "max": 108,
+      "min": 8,
+      "p50": 44
+    },
+    "edits_compared": 1000,
+    "edits_with_mismatch": 0,
+    "exit_code": 0,
+    "fresh_oracle_mismatches": 0,
+    "patched_mismatches": 0,
+    "samples_csv": "results/macos-arm64.samples.csv",
+    "samples_csv_sha256": "a33121d00466a6fd7143af72d3ee72d2acba8332752a8f39046a6d1bbb67e3fa",
+    "stale_detected_edits": 1000,
+    "stale_mismatch_inputs_total": 7676,
+    "stderr": "",
+    "stdout_json": {
+      "edits": 1000,
+      "edits_with_mismatch": 0,
+      "fresh_oracle_mismatch_inputs": 0,
+      "lib_failures": 0,
+      "mode": "run",
+      "ok": true,
+      "patch_failures": 0,
+      "patched_mismatch_inputs": 0,
+      "slot_bytes": 512,
+      "stale_detected_edits": 1000,
+      "stale_mismatch_inputs_total": 7676
+    },
+    "test_inputs_per_edit": 8,
+    "timings": {
+      "call_ns": {
+        "max_ms": 0.0005,
+        "max_ns": 500.0,
+        "mean_ns": 150.042,
+        "min_ms": 0.0,
+        "min_ns": 0.0,
+        "n": 1000,
+        "p50_ms": 0.0001,
+        "p50_ns": 125.0,
+        "p90_ns": 292.0,
+        "p95_ms": 0.0003,
+        "p95_ns": 292.0,
+        "p99_ms": 0.0004,
+        "p99_ns": 375.0,
+        "sum_ms": 0.15
+      },
+      "codegen_ns": {
+        "max_ms": 0.0033,
+        "max_ns": 3292.0,
+        "mean_ns": 160.946,
+        "min_ms": 0.0,
+        "min_ns": 0.0,
+        "n": 1000,
+        "p50_ms": 0.0002,
+        "p50_ns": 166.0,
+        "p90_ns": 292.0,
+        "p95_ms": 0.0003,
+        "p95_ns": 333.0,
+        "p99_ms": 0.0004,
+        "p99_ns": 375.0,
+        "sum_ms": 0.161
+      },
+      "fresh_call_ns": {
+        "max_ms": 0.0004,
+        "max_ns": 375.0,
+        "mean_ns": 119.391,
+        "min_ms": 0.0,
+        "min_ns": 0.0,
+        "n": 1000,
+        "p50_ms": 0.0001,
+        "p50_ns": 84.0,
+        "p90_ns": 250.0,
+        "p95_ms": 0.0003,
+        "p95_ns": 250.0,
+        "p99_ms": 0.0003,
+        "p99_ns": 292.0,
+        "sum_ms": 0.119
+      },
+      "fresh_load_ns": {
+        "max_ms": 191.2216,
+        "max_ns": 191221625.0,
+        "mean_ns": 54006307.371,
+        "min_ms": 30.8369,
+        "min_ns": 30836875.0,
+        "n": 1000,
+        "p50_ms": 40.6929,
+        "p50_ns": 40692875.0,
+        "p90_ns": 121129625.0,
+        "p95_ms": 127.0615,
+        "p95_ns": 127061541.0,
+        "p99_ms": 138.7877,
+        "p99_ns": 138787666.0,
+        "sum_ms": 54006.307
+      },
+      "live_ns": {
+        "max_ms": 0.004,
+        "max_ns": 4001.0,
+        "mean_ns": 1030.95,
+        "min_ms": 0.0004,
+        "min_ns": 417.0,
+        "n": 1000,
+        "p50_ms": 0.0009,
+        "p50_ns": 917.0,
+        "p90_ns": 1541.0,
+        "p95_ms": 0.0017,
+        "p95_ns": 1666.0,
+        "p99_ms": 0.0019,
+        "p99_ns": 1876.0,
+        "sum_ms": 1.031
+      },
+      "patch_ns": {
+        "max_ms": 0.0015,
+        "max_ns": 1500.0,
+        "mean_ns": 719.962,
+        "min_ms": 0.0003,
+        "min_ns": 291.0,
+        "n": 1000,
+        "p50_ms": 0.0007,
+        "p50_ns": 667.0,
+        "p90_ns": 1000.0,
+        "p95_ms": 0.0011,
+        "p95_ns": 1125.0,
+        "p99_ms": 0.0013,
+        "p99_ns": 1250.0,
+        "sum_ms": 0.72
+      }
+    }
+  }
+}

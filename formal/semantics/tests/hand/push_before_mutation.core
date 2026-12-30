@@ -1,0 +1,8 @@
+(program
+  (fn probe () -> Int
+    (let mut data (buf)
+      (do
+        (push! data 7)
+        (push! data (get data 0))
+        (let ignored (push! data (len data))
+          (add (get data 1) (get data 2)))))))

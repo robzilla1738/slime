@@ -1,0 +1,8 @@
+fn run() -> bool uses { Net, Clock } {
+    let listener = match Net.tcp_listen(SockAddr.loopback(0u32)) { Ok(v) => v, Err(_) => { return false } }
+    assert match listener.close() { Ok(_) => true, Err(_) => false }
+    true
+}
+pub fn main() uses { Net, Clock } {
+    assert run()
+}

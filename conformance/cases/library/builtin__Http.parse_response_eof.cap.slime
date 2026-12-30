@@ -1,0 +1,1 @@
+pub fn main() uses { Http } { match Http.parse_response_eof("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok".as_bytes(), 16u32, 1024u32, 1024u32) { Ok(r) => { assert r.status() == 200u32; let _ = r.free() }, Err(_) => { assert false } } }

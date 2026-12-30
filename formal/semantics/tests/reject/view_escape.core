@@ -1,0 +1,9 @@
+(program
+  (fn escape () -> View
+    (let mut v (buf)
+      (do
+        (push! v 1)
+        (view v))))
+  (fn probe () -> Int
+    (let s (call escape)
+      (len s))))

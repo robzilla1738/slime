@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (42u64).to_string().as_str() == "42"
+}

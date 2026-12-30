@@ -1,0 +1,5 @@
+(program
+  (fn probe () -> Int
+    (do
+      (assert (lt 5 3))
+      1)))

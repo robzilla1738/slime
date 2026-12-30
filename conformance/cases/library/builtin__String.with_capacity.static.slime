@@ -1,0 +1,4 @@
+pub fn main() {
+    let s = String.with_capacity(16usize)
+    assert s.len() == 0usize
+}

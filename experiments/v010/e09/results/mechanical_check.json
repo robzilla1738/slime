@@ -1,0 +1,221 @@
+{
+  "ast.slime": {
+    "codes": {
+      "E0208": 106,
+      "E0211": 2,
+      "E0310": 1,
+      "E0401": 1
+    },
+    "diagnostics": 110,
+    "functions": 9,
+    "parse_error_diagnostics": 0,
+    "parse_error_function_names": [],
+    "parse_error_functions": 0
+  },
+  "fmt_spec.slime": {
+    "codes": {
+      "E0301": 4,
+      "E0310": 8
+    },
+    "diagnostics": 12,
+    "functions": 5,
+    "parse_error_diagnostics": 0,
+    "parse_error_function_names": [],
+    "parse_error_functions": 0
+  },
+  "format.slime": {
+    "codes": {
+      "E0101": 48,
+      "E0211": 24,
+      "E0301": 14,
+      "E0306": 5,
+      "E0310": 27,
+      "E0320": 1,
+      "E0322": 2,
+      "E0406": 2
+    },
+    "diagnostics": 123,
+    "functions": 56,
+    "parse_error_diagnostics": 48,
+    "parse_error_function_names": [
+      [
+        "fmt_braced_list",
+        268
+      ],
+      [
+        "fmt_expr",
+        980
+      ],
+      [
+        "fmt_literal",
+        1446
+      ],
+      [
+        "fmt_pattern",
+        1479
+      ],
+      [
+        "fmt_stmt",
+        924
+      ],
+      [
+        "restore_comments",
+        59
+      ]
+    ],
+    "parse_error_functions": 6
+  },
+  "incremental.slime": {
+    "codes": {
+      "E0211": 5,
+      "E0304": 3,
+      "E0306": 7,
+      "E0310": 9,
+      "E0322": 1
+    },
+    "diagnostics": 25,
+    "functions": 10,
+    "parse_error_diagnostics": 0,
+    "parse_error_function_names": [],
+    "parse_error_functions": 0
+  },
+  "incremental_relocate.slime": {
+    "codes": {
+      "E0001": 30,
+      "E0101": 5,
+      "E0211": 2,
+      "E0310": 2
+    },
+    "diagnostics": 39,
+    "functions": 8,
+    "parse_error_diagnostics": 35,
+    "parse_error_function_names": [
+      [
+        "shift",
+        18
+      ],
+      [
+        "shift",
+        51
+      ],
+      [
+        "shift",
+        105
+      ]
+    ],
+    "parse_error_functions": 3
+  },
+  "lexer.slime": {
+    "codes": {
+      "E0101": 15,
+      "E0211": 106,
+      "E0301": 2,
+      "E0306": 2,
+      "E0310": 30,
+      "E0312": 1,
+      "E0322": 1,
+      "E0401": 1,
+      "E0405": 1
+    },
+    "diagnostics": 159,
+    "functions": 25,
+    "parse_error_diagnostics": 15,
+    "parse_error_function_names": [
+      [
+        "scan_escape",
+        658
+      ],
+      [
+        "scan_radix_int",
+        514
+      ]
+    ],
+    "parse_error_functions": 2
+  },
+  "lib.slime": {
+    "codes": {
+      "E0211": 5,
+      "E0301": 1,
+      "E0310": 1
+    },
+    "diagnostics": 7,
+    "functions": 4,
+    "parse_error_diagnostics": 0,
+    "parse_error_function_names": [],
+    "parse_error_functions": 0
+  },
+  "parser.slime": {
+    "codes": {
+      "E0101": 68,
+      "E0211": 768,
+      "E0301": 3,
+      "E0306": 45,
+      "E0310": 69,
+      "E0312": 1,
+      "E0320": 43,
+      "E0401": 2,
+      "E0405": 1,
+      "E0409": 3
+    },
+    "diagnostics": 1003,
+    "functions": 129,
+    "parse_error_diagnostics": 68,
+    "parse_error_function_names": [
+      [
+        "advance_raw_escaped_brace",
+        4367
+      ],
+      [
+        "check",
+        184
+      ],
+      [
+        "cur",
+        126
+      ],
+      [
+        "expect",
+        218
+      ],
+      [
+        "line_indent",
+        405
+      ],
+      [
+        "parse_assert_expr",
+        3825
+      ],
+      [
+        "parse_comptime_for_expr",
+        3287
+      ],
+      [
+        "parse_tasks_expr",
+        3717
+      ],
+      [
+        "parse_type",
+        1826
+      ],
+      [
+        "parse_view_type",
+        1809
+      ],
+      [
+        "skip_raw_escape",
+        4334
+      ]
+    ],
+    "parse_error_functions": 11
+  },
+  "token.slime": {
+    "codes": {
+      "E0211": 1
+    },
+    "diagnostics": 1,
+    "functions": 7,
+    "parse_error_diagnostics": 0,
+    "parse_error_function_names": [],
+    "parse_error_functions": 0
+  }
+}
