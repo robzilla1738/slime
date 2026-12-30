@@ -167,7 +167,9 @@ impl Scan<'_> {
                     self.expr(target);
                     self.expr(value);
                 }
-                HirStmtKind::Expr { expr, .. } => self.expr(expr),
+                HirStmtKind::Expr { expr, .. }
+                | HirStmtKind::Defer { body: expr }
+                | HirStmtKind::ErrDefer { body: expr } => self.expr(expr),
                 HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
             }
         }

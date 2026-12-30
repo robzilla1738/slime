@@ -706,6 +706,16 @@ pub enum StmtKind {
         /// Declared fixed-size or legal GPU type.
         ty: TypeExpr,
     },
+    /// `defer <expr>` — runs on every exit from the enclosing block.
+    Defer {
+        /// Cleanup expression or block.
+        body: Box<Expr>,
+    },
+    /// `errdefer <expr>` — runs on error exit from the enclosing block.
+    ErrDefer {
+        /// Cleanup expression or block.
+        body: Box<Expr>,
+    },
     /// Nested item declaration inside a block.
     Item(Box<Item>),
     /// Standalone `;`.

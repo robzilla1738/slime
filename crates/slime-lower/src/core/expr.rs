@@ -607,6 +607,12 @@ impl<'a> MirLowerCtx<'a> {
             HirStmtKind::Expr { expr, .. } => {
                 let _ = self.lower_expr(bc, expr);
             }
+            HirStmtKind::Defer { body } => {
+                self.cleanup_record(bc, false, body.clone());
+            }
+            HirStmtKind::ErrDefer { body } => {
+                self.cleanup_record(bc, true, body.clone());
+            }
             HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
         }
     }
@@ -1120,8 +1126,14 @@ impl<'a> MirLowerCtx<'a> {
             HirExprKind::Continue => {
                 if let Some(frame) = bc.loop_stack.last() {
                     let cont_bb = frame.resume;
-                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(cont_bb));
-                    bc.terminated = true;
+                    let cleanups = self.cleanup_snapshot_loop(bc);
+                    if !cleanups.is_empty() {
+                        self.emit_cleanup_exprs(bc, &cleanups);
+                    }
+                    if !bc.terminated {
+                        bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(cont_bb));
+                        bc.terminated = true;
+                    }
                 }
                 Operand::Const(ConstValue::Unit)
             }

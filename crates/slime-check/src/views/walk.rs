@@ -503,7 +503,9 @@ impl<'a> LoanAnalyzer<'a> {
                 self.walk_place_indices(target, live, emit);
                 self.walk_expr(value, live, emit);
             }
-            HirStmtKind::Expr { expr, .. } => self.walk_expr(expr, live, emit),
+            HirStmtKind::Expr { expr, .. }
+            | HirStmtKind::Defer { body: expr }
+            | HirStmtKind::ErrDefer { body: expr } => self.walk_expr(expr, live, emit),
             HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
         }
     }

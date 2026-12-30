@@ -74,6 +74,18 @@ impl Formatter {
                 self.fmt_type(ty);
                 self.out.push('\n');
             }
+            StmtKind::Defer { body } => {
+                self.write_indent();
+                self.out.push_str("defer ");
+                self.fmt_expr(body, ExprCtx::Normal);
+                self.out.push('\n');
+            }
+            StmtKind::ErrDefer { body } => {
+                self.write_indent();
+                self.out.push_str("errdefer ");
+                self.fmt_expr(body, ExprCtx::Normal);
+                self.out.push('\n');
+            }
             StmtKind::Item(item) => self.fmt_item(item),
             StmtKind::Empty => {}
         }
