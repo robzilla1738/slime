@@ -1,14 +1,6 @@
-#if defined(_WIN32) && defined(_MSC_VER)
-#include "slime_win32.h"
-#endif
-#ifndef _WIN32
-#define _POSIX_C_SOURCE 200809L
-#ifdef __APPLE__
-#define _DARWIN_C_SOURCE
-#endif
-#endif
-
-#include "slime_tls.h"
+/* Test-only TLS record framing, loopback session, and ephemeral OpenSSL
+ * self-test helpers relocated out of shipped runtime/slime-rt-tls/slime_tls.c. */
+#include "tls_loopback_helpers.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -272,12 +264,10 @@ static const char SLIME_HEALTH_REQ[] =
 static const char SLIME_HEALTH_RESP[] =
     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
 
-static pthread_once_t g_slime_tls_sigpipe_once = PTHREAD_ONCE_INIT;
+static pthread_once_t g_loopback_sigpipe_once = PTHREAD_ONCE_INIT;
 
-static void slime_tls_ignore_sigpipe_once(void) {
-#if defined(_WIN32)
-    /* Windows Winsock reports broken pipes through send/recv errors, not signals. */
-#else
+static void loopback_ignore_sigpipe_once(void) {
+#if !defined(_WIN32)
     struct sigaction old;
     if (sigaction(SIGPIPE, NULL, &old) == 0 && old.sa_handler == SIG_DFL) {
         struct sigaction sa;
@@ -289,8 +279,8 @@ static void slime_tls_ignore_sigpipe_once(void) {
 #endif
 }
 
-static void disable_sigpipe(int fd) {
-    (void)pthread_once(&g_slime_tls_sigpipe_once, slime_tls_ignore_sigpipe_once);
+static void loopback_disable_sigpipe(int fd) {
+    (void)pthread_once(&g_loopback_sigpipe_once, loopback_ignore_sigpipe_once);
 #ifdef SO_NOSIGPIPE
     int one = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
@@ -403,7 +393,7 @@ static void *tls_server_thread(void *raw) {
     if (acc < 0) {
         return NULL;
     }
-    disable_sigpipe(acc);
+    loopback_disable_sigpipe(acc);
 
     SSL *ssl = SSL_new(args->ctx);
     if (!ssl) {
@@ -522,7 +512,7 @@ static int run_openssl_loopback_case(
     if (!cli_ctx || cli_fd < 0) {
         goto cleanup;
     }
-    disable_sigpipe(cli_fd);
+    loopback_disable_sigpipe(cli_fd);
     if (SSL_CTX_set_min_proto_version(cli_ctx, TLS1_3_VERSION) != 1
         || SSL_CTX_set_max_proto_version(cli_ctx, TLS1_3_VERSION) != 1
         || SSL_CTX_set_alpn_protos(cli_ctx, client_alpn, client_alpn_len) != 0) {
@@ -633,7 +623,7 @@ cleanup:
     close(listen_fd);
     return rc == SLIME_TLS_OK ? srv_args.result : rc;
 }
-#endif /* SLIME_USE_OPENSSL && !_WIN32 */
+#endif /* SLIME_USE_OPENSSL */
 
 int slime_tls_openssl_loopback_https_test(void) {
 #if defined(SLIME_USE_OPENSSL)

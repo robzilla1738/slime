@@ -146,3 +146,51 @@ cd /tmp/slime-c01-eq-cand && CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO
 - **Pre-existing default-mode `check_contracts.py` issues (outside C01 claimed files)**: `contract_parser.py` mis-scans `__atomic_load_n`/`__volatile__` in `slime_primitives.c` and `main` in `bench_l13_systems.c`; post-`S03` contract header sync (`check_contracts.py --trusted-only` checks 100% of `slime-rt-c` exports, inline helpers, obligations, witnesses, wrappers, amalgamations, and line budgets). `P04` (`bb4571bf`) fixed `gen_slime_binding.py` (`629` functions fresh).
 - **Not run in Round 2**: Windows execution of `slime_trusted_wrappers.h` / `slime_safe_core.slime`; full `runtime/contracts/run_sanitizers.py`; paired `ci_perf_guard.py` rerun post-`S03`; full `A01`/`A02`/`A26` scorecard campaigns.
 - `c01_trusted_fence.rs` keeps its inline C harness in a temp directory rather than adding a `.c` file under `runtime/slime-rt-c/tests/` to avoid colliding with `run_sanitizers.py` `unlisted_tests()`.
+
+## Phase G — TLS Subset (`v0.1.0/opt-c01-g-tls`, base `376ced7f`)
+
+Relocated all test-only TLS record/loopback/ephemeral-cert helpers out of shipped runtime C into `runtime/tests/tls/` and deduplicated the production OpenSSL transport layer without weakening TLS 1.2/1.3, SNI, ALPN, IPv6 SAN, or certificate-verification behavior. Neither `runtime/contracts/check_contracts.py` nor `crates/slime-mir/src/trusted/mod.rs` was modified (ratchet remains `45,113` while D08 holds `trusted/mod.rs`).
+
+### Line Count Delta (`check_contracts.py._count_service_c_lines`)
+
+| File / Scope | Before (`376ced7f`) | After (Phase G) | Delta |
+| --- | ---: | ---: | ---: |
+| `runtime/slime-rt-tls/slime_tls.c` | 1,451 | 638 | **-813** |
+| `runtime/slime-rt-tls/slime_tls.h` | 140 | 79 | **-61** |
+| `runtime/slime-rt-tls/slime_cap_tls.c` | 328 | 328 | 0 |
+| `runtime/slime-rt-tls/` total counted | **1,919** | **1,045** | **-874 (-45.5%)** |
+| Full `runtime/` counted (ratchet `45,113`) | **45,113** | **44,239** | **-874** |
+| Core `runtime/slime-rt-c/` (budget `< 8,000`) | 4,126 | 4,126 | 0 |
+
+### Changes
+
+- **Moved test-only helpers to `runtime/tests/tls/tls_loopback_helpers.{h,inc}`** (included solely by `runtime/slime-rt-tls/test_slime_tls.c`):
+  - `slime_tls_native_backend`, `slime_tls_session_create`, `slime_tls_session_destroy`, `slime_tls_encode_record`, `slime_tls_decode_record`, `slime_tls_loopback_handshake`, `slime_tls_tcp_loopback_echo_test`, `slime_tls_openssl_loopback_https_test`, their test-only types/constants (`SLIME_TLS_REC_*`, `SLIME_TLS_MAX_RECORD_LEN`, `slime_tls_backend_t`, `slime_tls_config_t`, `slime_tls_record_t`, `slime_tls_session_t`), and static ephemeral-cert/loopback-server helpers.
+  - Replaced `01_record_protocol_session.inc` (`693` L) with `01_platform_sigpipe.inc` (`55` L) retaining only the MSVC `slime_win32.h` guard, platform headers, and production `disable_sigpipe`.
+- **Simplified `02_openssl_transport.inc`:**
+  - Unified `slime_tls_conn_read`/`slime_tls_conn_write` retry/wait/timeout handling into `tls_conn_io` (using `tls_io_dir_t`, preserving `const`-safety and `SSL_R_UNEXPECTED_EOF_WHILE_READING`).
+  - Unified handshake retry loops and connection allocation into `tls_handshake_step` (`tls_hs_mode_t`) and `tls_conn_new`, preserving `out_verify_code` and `min_version`/peer-cert checks verbatim.
+  - Extracted `prepare_tls_fd`, `valid_min_version`, `to_ossl_min_proto`, removed redundant single-line braces, and compacted `!SLIME_USE_OPENSSL` stubs to one line each.
+- **Synced metadata for the 8 removed test-only exports:**
+  - `runtime/slime_runtime_contracts.h` (`40 -> 32` `slime-rt-tls` entries), regenerated `runtime/slime-rt-bindings/src/lib.slime` via `gen_slime_binding.py --write`, updated `crates/slime-mir/src/trusted/inventory.tsv{,.gz}` (`722 -> 714` data rows), and updated `crates/slime-mir/tests/c01_trusted_inventory.rs` (`722 -> 714`, `host_capability` `566 -> 558`).
+  - Note: `runtime/contracts/run_sanitizers.py` was not modified (no collision with D08).
+
+### Verification (Linux x86-64 `boat.dev`, `Ubuntu clang 23.1.8`, `OpenSSL 3.0.13`, `rustc 1.101.0`)
+
+- **Contracts / amalgamations / compatibility:**
+  - `amalgamate.py --check`: `runtime amalgamations fresh: 10 files`
+  - `check_contracts.py --trusted-only`: `trusted contracts OK: slime-rt-c (4126 / 8000 lines), inventory & witnesses verified, generated wrappers fresh`
+  - `slime-rt-tls` contract/header audit: `contract minus exported: []`, `_clang_errors: []`, `exported minus contract: ['slime_tls_set_wait_hook']` (pre-existing from S03)
+  - `clang -std=c11 -fsyntax-only -Wall -Wextra -Werror -pedantic runtime/slime-rt-tls/slime_tls.h` (with and without `-DSLIME_USE_OPENSSL`): PASS
+  - `node --test tools/tests/r19_review_mingw_compat.test.mjs`: **2/2 PASS**
+- **Shipped object symbol check (`-std=c11 -O2 -Wall -Wextra -Werror -pedantic`):** `slime_tls.c` (with and without `-DSLIME_USE_OPENSSL`) and `slime_cap_tls.c` compile cleanly with **0** test-only helper symbols in `nm` output.
+- **Sanitizers (ASan+LSan, TSan, UBSan):**
+  - `run_sanitizers.py` `slime-rt-tls` manifest entries (`s03_tls_coop`, `test_slime_tls`, `tls_interop` -> `verify_tls_interop.py` across `openssl s_client`, `curl`, Python `ssl`, `slime_tls_connect_fd`): **9/9 PASS**
+  - Extra OpenSSL C suites (`test_slime_tls` w/ `-DSLIME_USE_OPENSSL`, `s03_review_tls_adversarial`, `s05_review_tls_adversarial` default, `s05_tls_concurrency_proof`): **ALL PASS** under ASan+LSan+UBSan and TSan (`EMB_NUL_SNI_RC=-1`, `CLOSE_WHILE_READ: close_rc=0 close_ms=0 read_rc=0 read_ms=50`, `TLS12_DOWNGRADE_REJECT_RC=-3`).
+  - *(Pre-existing disclosure: opt-in `S05_TEST_CONCURRENT_RW=1` in `s05_review_tls_adversarial.c` triggers a TSan race inside `libcrypto.so.3` between concurrent `SSL_read` and `SSL_write` on the same `SSL*` — unrelated to Phase G; `SSL*` requires external serialization for concurrent full-duplex threads.)*
+- **Rust & Clippy:**
+  - `cargo test --locked -p slime-net`: **7/7** test binaries PASS (`net_suite` 7/7, `review_no_std_adversarial` 4/4, `s05_proof_first` 6/6, `s05_review_adversarial` 7/7, `ticket21_http_fuzz` 1/1, `tls_suite` 5/5, `v007_transport` 3/3)
+  - `cargo test --locked -p slime-mir --test c01_trusted_inventory --test c01_review_trusted_inventory_adversarial`: **5/5** + **4/4** PASS
+  - `cargo test --locked -p slime-cli --test c01_trusted_fence --test s05_network_e2e --test s05_review_network_e2e`: **4/4** + **2/2** + **2/2** PASS
+  - `cargo clippy --locked --workspace --all-targets -- -D warnings`: exit 0 (0 warnings)
+- **Not run in Phase G:** `gen_slime_binding.py --check` on Linux (`sdl3.pc` absent on `slime-v010-base`; regenerated cleanly locally via `gen_slime_binding.py --write` and verified zero `slime-rt-tls` stale/binding diffs in `check_contracts.py`); Windows MSVC build; full `run_sanitizers.py` across unrelated services (pre-existing `unlisted_tests()` entries outside `slime-rt-tls`).
