@@ -13,12 +13,20 @@ pub mod audio_abi;
 pub mod audit;
 pub mod bind;
 pub mod c_emit;
+pub mod c_sandbox;
 pub mod clap_emit;
 pub mod coff_size;
+pub mod conformance;
 pub mod cost_report;
+pub mod cpp_bind;
+pub mod csharp_emit;
 pub mod elf_size;
 pub mod fixtures;
+pub mod go_emit;
+pub mod kotlin_emit;
 mod macho_size;
+pub mod pkg_emit;
+pub mod python_emit;
 pub mod rust_bind;
 pub mod rust_emit;
 pub mod size_report;
@@ -27,6 +35,7 @@ pub use slime_wasm::Passing;
 pub mod swift_emit;
 pub mod ts_emit;
 pub mod wasm_size;
+pub mod wit_emit;
 pub mod worklet_emit;
 
 pub use abi::{
@@ -47,10 +56,19 @@ pub use audit::{
     AuditParam, AuditReport, AuditSymbol, PointerKind, AUDIT_SCHEMA_VERSION,
 };
 pub use bind::{
-    bind_header, bind_header_to_package, parse_clang_ast_json, BindError, BindOptions,
+    bind_header, bind_header_to_package, emit_ownership_debug_shim, emit_union_accessors, format_variadic_wrapper_notes, parse_clang_ast_json, BindError, BindOptions,
     BoundConstant, BoundEnum, BoundField, BoundFunc, BoundHeader, BoundParam, BoundResult,
     BoundStruct, BoundTypedef, CType, LinearHandlePair, SkippedDecl, StructLayoutInfo,
 };
+pub use c_sandbox::{emit_sandbox_shim, SandboxPolicy, SANDBOX_MAX_FRAME_BYTES};
+pub use conformance::{emit_conformance_c_header, emit_conformance_json, fnv1a64, million_array_expected_sum, shared_conformance_vectors, ConformanceVector, MILLION_ELEM_LEN};
+pub use cpp_bind::{bind_cpp_header, is_zero_copy_cpp_container, parse_cpp_ast_summary, CppBindOptions, CppBoundHeader, CppClass, CppMethod, CppParam};
+pub use csharp_emit::{emit_csharp_package, CSharpEmitOptions, CSharpPackageFiles};
+pub use go_emit::{emit_go_package, GoEmitOptions, GoPackageFiles};
+pub use kotlin_emit::{emit_kotlin_package, KotlinEmitOptions, KotlinPackageFiles};
+pub use pkg_emit::{emit_ecosystem_package, Ecosystem};
+pub use python_emit::{emit_python_package, PythonEmitOptions, PythonPackageFiles};
+pub use wit_emit::{emit_wit_interface, WitEmitOptions};
 pub use c_emit::{emit_c_header, emit_cpp_header, emit_slime_c_header, emit_slime_cpp_header, validate_c_names, CEmitOptions};
 pub use clap_emit::{emit_clap_descriptor_header, ClapEmitOptions};
 pub use coff_size::{

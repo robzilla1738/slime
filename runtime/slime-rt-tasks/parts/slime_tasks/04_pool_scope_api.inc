@@ -60,6 +60,20 @@ slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, v
     pool->slots_cap = ST_INLINE_SLOTS;
     pool->num_workers = pool->deterministic ? 1 : threads;
     pool->earliest_timer_ns = UINT64_MAX;
+    atomic_init(&pool->shutdown_flag, 0);
+    atomic_init(&pool->ready_gen_atomic, 0);
+    atomic_init(&pool->earliest_timer_atomic, UINT64_MAX);
+    atomic_init(&pool->timer_scan_active, 0);
+    atomic_init(&pool->waiting_workers_atomic, 0);
+    atomic_init(&pool->ready_count, 0);
+    atomic_init(&pool->running_count, 0);
+    atomic_init(&pool->waiting_permit_count, 0);
+    atomic_init(&pool->reserved_stack_bytes, 0);
+    atomic_init(&pool->fiber_cache_count, 0);
+    atomic_init(&pool->fiber_cache_cap, 1u);
+    atomic_init(&pool->active_cpu_atomic, 0);
+    atomic_init(&pool->blk_engaged, 0);
+    pool->fiber_stack_bytes = 256u * 1024u;
     pool->hook = hook;
     pool->hook_ctx = hook_ctx;
     st_mutex_init(&pool->mu);
@@ -165,6 +179,7 @@ void slime_task_pool_destroy(slime_task_pool_t *pool) {
     }
     st_mutex_lock(&pool->mu);
     pool->shutdown = true;
+    atomic_store_explicit(&pool->shutdown_flag, 1, memory_order_release);
 #if defined(__linux__)
     size_t shut_ids[64];
     size_t shut_n = pool->deterministic ? 0 : pool_claim_all_wakes_locked(pool, shut_ids, 64);
@@ -224,7 +239,16 @@ void slime_task_pool_destroy(slime_task_pool_t *pool) {
     if (pool->queues) {
         for (size_t i = 0; i < pool->num_workers; i++) {
 #if ST_HAS_FIBERS
-            st_fiber_free(atomic_load(&pool->queues[i].spare_fiber));
+            st_fiber_t *sp = atomic_exchange_explicit(&pool->queues[i].spare_fiber, NULL, memory_order_acquire);
+            if (sp) {
+                atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+                st_fiber_free(sp);
+            }
+            for (size_t j = 0; j < pool->queues[i].extra_fibers_len; j++) {
+                atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+                st_fiber_free(pool->queues[i].extra_fibers[j]);
+            }
+            free(pool->queues[i].extra_fibers);
 #endif
             st_mutex_destroy(&pool->queues[i].mu);
         }
@@ -256,7 +280,7 @@ size_t slime_task_pool_approx_bytes(slime_task_pool_t *pool) {
         for (st_task_entry_t *e = pool->slots[i]; e; e = e->slot_next) {
             bytes += sizeof(st_task_entry_t) + e->frame.byte_len;
             /* Running callbacks can grow their cleanup list without pool->mu. */
-            if (e->status != ST_RUNNING) {
+            if (atomic_load_explicit(&e->status, memory_order_acquire) != ST_RUNNING) {
                 bytes += (size_t)e->frame.on_cancel_cap * sizeof(slime_cancel_entry_t);
             }
         }
@@ -391,6 +415,58 @@ bool slime_task_scope_set_running_limit(slime_task_scope_t *scope, size_t limit)
     return ok;
 }
 
+bool slime_task_pool_set_stack_size(slime_task_pool_t *pool, size_t stack_bytes) {
+    if (!pool || stack_bytes == 0u) return false;
+#if ST_HAS_FIBERS
+    size_t aligned;
+#if defined(_WIN32)
+    if (stack_bytes > SIZE_MAX - 8191u) return false;
+    aligned = (stack_bytes + 4095u) & ~(size_t)4095u;
+    if (aligned < 65536u) aligned = 65536u;
+#else
+    aligned = st_align_stack_size(stack_bytes);
+    if (aligned == 0u) return false;
+#endif
+    st_mutex_lock(&pool->mu);
+    bool ok = (pool->slots_len == 0u);
+    if (ok) pool->fiber_stack_bytes = aligned;
+    st_mutex_unlock(&pool->mu);
+    return ok;
+#else
+    (void)stack_bytes;
+    return false;
+#endif
+}
+
+bool slime_task_pool_configure_fiber_cache(slime_task_pool_t *pool, size_t max_per_worker) {
+    if (!pool) return false;
+#if ST_HAS_FIBERS
+    atomic_store_explicit(&pool->fiber_cache_cap, max_per_worker, memory_order_release);
+    for (size_t i = 0; i < pool->num_workers; i++) {
+        st_queue_t *q = &pool->queues[i];
+        if (max_per_worker == 0u) {
+            st_fiber_t *sp = atomic_exchange_explicit(&q->spare_fiber, NULL, memory_order_acquire);
+            if (sp) {
+                atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+                st_fiber_free(sp);
+            }
+        }
+        st_mutex_lock(&q->mu);
+        size_t keep_extra = max_per_worker > 1u ? (max_per_worker - 1u) : 0u;
+        while (q->extra_fibers_len > keep_extra) {
+            st_fiber_t *ev = q->extra_fibers[--q->extra_fibers_len];
+            atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+            st_fiber_free(ev);
+        }
+        st_mutex_unlock(&q->mu);
+    }
+    return true;
+#else
+    (void)max_per_worker;
+    return false;
+#endif
+}
+
 void slime_task_scope_set_limit(slime_task_scope_t *scope, size_t max_in_flight) {
     if (!scope || !scope->pool) {
         return;
@@ -437,7 +513,8 @@ static slime_task_id_t task_scope_spawn_internal(
     e->frame.call_site = call_site ? call_site : "";
     atomic_init(&e->frame.cancelled, 0);
     e->scope = scope;
-    e->status = ST_READY;
+    atomic_init(&e->status, ST_READY);
+    e->wait_idx = UINT32_MAX;
     e->use_fiber = use_fiber;
     e->step = step;
     e->task_ctx = task_ctx;
@@ -469,6 +546,7 @@ static slime_task_id_t task_scope_spawn_internal(
     }
     slime_task_id_t id = e->id;
     scope->remaining++;
+    atomic_fetch_add_explicit(&pool->ready_count, 1, memory_order_relaxed);
     qidx = pool->next_worker++ % pool->num_workers;
     st_mutex_unlock(&pool->mu);
 
@@ -483,18 +561,22 @@ static slime_task_id_t task_scope_spawn_internal(
 
     e->last_worker = qidx;
     queue_push(&pool->queues[qidx], e);
-    st_mutex_lock(&pool->mu);
-    pool->ready_gen++;
+    atomic_fetch_add_explicit(&pool->ready_gen_atomic, 1, memory_order_seq_cst);
+    if (__builtin_expect(atomic_load_explicit(&pool->waiting_workers_atomic, memory_order_seq_cst) > 0, 0)) {
+        st_mutex_lock(&pool->mu);
+        pool->ready_gen++;
+        atomic_fetch_add_explicit(&pool->ready_gen_atomic, 1, memory_order_seq_cst);
 #if defined(__linux__)
-    if (!pool->deterministic) {
-        int wi = pool_claim_one_wake_locked(pool, qidx);
-        st_mutex_unlock(&pool->mu);
-        if (wi >= 0) st_futex_wake_one((uint32_t *)&pool->queues[wi].park_word);
-        return id;
-    }
+        if (!pool->deterministic) {
+            int wi = pool_claim_one_wake_locked(pool, qidx);
+            st_mutex_unlock(&pool->mu);
+            if (wi >= 0) st_futex_wake_one((uint32_t *)&pool->queues[wi].park_word);
+            return id;
+        }
 #endif
-    if (pool->waiting_workers) st_cond_signal(&pool->cv);
-    st_mutex_unlock(&pool->mu);
+        if (pool->waiting_workers) st_cond_signal(&pool->cv);
+        st_mutex_unlock(&pool->mu);
+    }
     return id;
 }
 

@@ -968,6 +968,135 @@ impl CheckReport {
     }
 }
 
+struct WatchDb {
+    db: slime_db::SlimeDb,
+    file_id: FileId,
+    path: String,
+    package_name: Option<String>,
+    entry_requires_main: bool,
+    warnings: Vec<slime_diagnostics::Diagnostic>,
+    json: bool,
+}
+
+#[derive(Clone)]
+struct WatchFallback {
+    path: String,
+    package_name: String,
+    entry_requires_main: bool,
+    warnings: Vec<slime_diagnostics::Diagnostic>,
+    json: bool,
+}
+
+impl WatchDb {
+    fn from_fallback(cfg: WatchFallback, old_source: String, edition: slime_pkg::Edition) -> Option<Self> {
+        if slime_lower::expand::source_may_use_custom_derives(&old_source) {
+            return None;
+        }
+        let mut db = slime_db::SlimeDb::new();
+        let rep = db.set_file_with_edition(
+            cfg.path.clone(),
+            old_source,
+            slime_pkg::TargetKind::Native,
+            edition,
+        );
+        if db.has_mod_items(rep.file) {
+            return None;
+        }
+        Some(Self {
+            db,
+            file_id: rep.file,
+            path: cfg.path,
+            package_name: Some(cfg.package_name),
+            entry_requires_main: cfg.entry_requires_main,
+            warnings: cfg.warnings,
+            json: cfg.json,
+        })
+    }
+
+    fn apply_edit(
+        &mut self,
+        edit: VerifiedEdit,
+        inputs: &mut Inputs,
+        sources: &mut slime_diagnostics::SourceMap,
+    ) -> Option<CheckReport> {
+        if self.package_name.is_some()
+            && slime_lower::expand::source_may_use_custom_derives(&edit.text)
+        {
+            return None;
+        }
+        let rep = self.db.set_file_for_watch(
+            self.path.clone(),
+            edit.text.clone(),
+            slime_pkg::TargetKind::Native,
+            edit.edition,
+        );
+        if self.package_name.is_some() && self.db.has_mod_items(rep.file) {
+            return None;
+        }
+        let hir = self.db.hir(rep.file)?;
+        if self.package_name.is_some() && (hir.has_secrets || hir.has_shader_operations) {
+            return None;
+        }
+        if self.entry_requires_main
+            && !hir.fns.values().any(|f| {
+                f.owner.is_none() && f.trait_id.is_none() && !f.from_std && f.name == "main"
+            })
+        {
+            return None;
+        }
+        if self
+            .db
+            .check_result(rep.file)
+            .is_some_and(|c| !c.embed_requests.is_empty())
+        {
+            return None;
+        }
+        let mut diags = if self.package_name.is_some() {
+            self.warnings.clone()
+        } else {
+            Vec::new()
+        };
+        if self.db.has_diagnostics(rep.file) {
+            diags.extend(self.db.diagnostics(rep.file));
+        }
+        if !hir.imports.is_empty() {
+            slime_hir::check_unresolved_imports(hir, &mut diags);
+        }
+        if diags
+            .iter()
+            .any(|d| d.severity == slime_diagnostics::Severity::Error)
+        {
+            return None;
+        }
+        if self.file_id != edit.id {
+            for d in &mut diags {
+                for l in &mut d.labels {
+                    if l.span.file == self.file_id {
+                        l.span.file = edit.id;
+                    }
+                }
+                for s in &mut d.suggestions {
+                    if s.span.file == self.file_id {
+                        s.span.file = edit.id;
+                    }
+                }
+            }
+        }
+        sources.replace_source(edit.id, edit.text)?;
+        inputs.files = edit.files;
+        let rendered = crate::commands::render_mapped_diags(sources, &diags, self.json);
+        let report = match &self.package_name {
+            None if self.json => format!(r#"{{"ok":true,"diagnostics":{rendered}}}"#),
+            Some(name) if self.json => format!(
+                r#"{{"ok":true,"package":"{}","packages":1,"diagnostics":{rendered}}}"#,
+                json_escape(name)
+            ),
+            _ => rendered,
+        };
+        Some(CheckReport::File(report))
+    }
+}
+
 struct Checked {
     inputs: Inputs,
     sources: slime_diagnostics::SourceMap,
@@ -975,6 +1104,8 @@ struct Checked {
     report: CheckReport,
     calls: signature::CallSites,
     overlay: Option<signature::Overlay>,
+    watch_db: Option<WatchDb>,
+    watch_fallback: Option<WatchFallback>,
 }
 
 #[path = "watch_signature.rs"]
@@ -986,6 +1117,28 @@ impl Checked {
             CheckReport::File(text) => text.clone(),
             CheckReport::Package(package) => package.watch_report(&self.sources, json),
         }
+    }
+
+    fn try_watch_fallback(&mut self, files: Snapshot, old_src: String) -> PatchOutcome {
+        let Some(cfg) = self.watch_fallback.clone() else {
+            return PatchOutcome::Failed;
+        };
+        let Some(next_edit) = VerifiedEdit::read(&self.inputs, files, None) else {
+            return PatchOutcome::Failed;
+        };
+        let Some(mut wdb) = WatchDb::from_fallback(cfg, old_src, next_edit.edition) else {
+            return PatchOutcome::Failed;
+        };
+        let Some(report) = wdb.apply_edit(next_edit, &mut self.inputs, &mut self.sources) else {
+            return PatchOutcome::Failed;
+        };
+        self.package = None;
+        self.calls = Default::default();
+        self.overlay = None;
+        self.watch_fallback = None;
+        self.watch_db = Some(wdb);
+        self.report = report;
+        PatchOutcome::Applied
     }
 }
 
@@ -1004,7 +1157,17 @@ impl Revision for Checked {
     }
     fn patch(&mut self, mut files: Snapshot, watcher: Option<&mut Notifications>) -> PatchOutcome {
         let Some(mir) = self.package.as_mut() else {
-            return PatchOutcome::Failed;
+            let Some(wdb) = self.watch_db.as_mut() else {
+                return PatchOutcome::Failed;
+            };
+            let Some(edit) = VerifiedEdit::read(&self.inputs, files, None) else {
+                return PatchOutcome::Failed;
+            };
+            let Some(report) = wdb.apply_edit(edit, &mut self.inputs, &mut self.sources) else {
+                return PatchOutcome::Failed;
+            };
+            self.report = report;
+            return PatchOutcome::Applied;
         };
         if let Some(overlay) = self.overlay.as_mut() {
             let edited = overlay.definition_edited(&self.inputs, &files);
@@ -1079,6 +1242,7 @@ impl Revision for Checked {
         }
         // Closed scalar replacements have no calls. All other call
         // spans are either before the change or in its unchanged tail.
+        let old_source = self.watch_fallback.is_some().then(|| old.to_owned());
         if old.len() != new.len() {
             let suffix = old
                 .bytes()
@@ -1090,12 +1254,18 @@ impl Revision for Checked {
                 (old.len() - suffix).try_into(),
                 (new.len() - suffix).try_into(),
             ) else {
-                return PatchOutcome::Failed;
+                return match old_source {
+                    Some(src) => self.try_watch_fallback(edit.files, src),
+                    None => PatchOutcome::Failed,
+                };
             };
             if self.calls.shift(id, old_end, new_end).is_none()
                 || self.report.shift(id, old_end, new_end).is_none()
             {
-                return PatchOutcome::Failed;
+                return match old_source {
+                    Some(src) => self.try_watch_fallback(edit.files, src),
+                    None => PatchOutcome::Failed,
+                };
             }
         }
         match patch_revision(
@@ -1106,7 +1276,11 @@ impl Revision for Checked {
             WatchMode::Check,
         ) {
             PatchResult::Applied(_, _) => PatchOutcome::Applied,
-            PatchResult::Unmodified { .. } | PatchResult::Mutated => PatchOutcome::Failed,
+            PatchResult::Unmodified { files, .. } => match old_source {
+                Some(src) => self.try_watch_fallback(files, src),
+                None => PatchOutcome::Failed,
+            },
+            PatchResult::Mutated => PatchOutcome::Failed,
         }
     }
 }
@@ -1313,6 +1487,32 @@ pub(crate) fn check(file: &str, locked: bool, offline: bool, json: bool, stdin: 
                 .map_err(|diags| render_mapped_diags(&sources, &diags, json))?;
             let inputs = Inputs::package(&pkg, locked)?;
             let calls = signature::CallSites::new(index, &pkg);
+            let watch_fallback = (!locked
+                && !pkg.mir.contains_secrets
+                && pkg.mir.embedded_assets.is_empty()
+                && !pkg.hir.has_shader_operations
+                && pkg.graph.packages.len() == 1
+                && inputs.patchable.len() == 1)
+                .then(|| {
+                    let rp = pkg.graph.packages.values().next()?;
+                    if !rp.deps.is_empty() {
+                        return None;
+                    }
+                    let entry_requires_main = (rp.manifest.lib.is_none()
+                        && !rp.manifest.bins.is_empty())
+                        || rp
+                            .entry_file
+                            .file_name()
+                            .is_some_and(|n| n == "main.slime");
+                    Some(WatchFallback {
+                        path: rp.entry_file.to_string_lossy().into_owned(),
+                        package_name: pkg.graph.root_name.clone(),
+                        entry_requires_main,
+                        warnings: pkg.graph.warnings.clone(),
+                        json,
+                    })
+                })
+                .flatten();
             let report = CheckReport::Package(crate::commands::PackageCheck::new(&pkg));
             Ok(Checked {
                 inputs,
@@ -1321,6 +1521,8 @@ pub(crate) fn check(file: &str, locked: bool, offline: bool, json: bool, stdin: 
                 overlay: None,
                 package: Some(pkg.mir),
                 report,
+                watch_db: None,
+                watch_fallback,
             })
         } else {
             let source = crate::source_watch::read_watched_text(file)?;
@@ -1342,6 +1544,9 @@ pub(crate) fn check(file: &str, locked: bool, offline: bool, json: bool, stdin: 
             } else {
                 diagnostics
             };
+            let has_assets = db
+                .check_result(id)
+                .is_some_and(|c| !c.embed_requests.is_empty());
             Ok(Checked {
                 inputs,
                 sources,
@@ -1349,6 +1554,16 @@ pub(crate) fn check(file: &str, locked: bool, offline: bool, json: bool, stdin: 
                 overlay: None,
                 package: None,
                 report: CheckReport::File(report),
+                watch_db: (!has_assets).then_some(WatchDb {
+                    db,
+                    file_id: id,
+                    path: file.to_owned(),
+                    package_name: None,
+                    entry_requires_main: false,
+                    warnings: Vec::new(),
+                    json,
+                }),
+                watch_fallback: None,
             })
         }
     };

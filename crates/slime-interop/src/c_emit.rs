@@ -1176,9 +1176,16 @@ fn emit_cpp_header_inner(
     let _ = writeln!(out, "#include \"{c_header_include}\"");
     let _ = writeln!(out, "#include <cstddef>");
     let _ = writeln!(out, "#include <cstdint>");
+    let _ = writeln!(out, "#include <functional>");
     let _ = writeln!(out, "#include <optional>");
+    let _ = writeln!(out, "#include <string>");
     let _ = writeln!(out, "#include <string_view>");
+    let _ = writeln!(out, "#include <thread>");
     let _ = writeln!(out, "#include <utility>");
+    let _ = writeln!(out, "#include <vector>");
+    let _ = writeln!(out, "#if __cplusplus >= 202002L");
+    let _ = writeln!(out, "#include <span>");
+    let _ = writeln!(out, "#endif");
     let _ = writeln!(out);
     let _ = writeln!(
         out,
@@ -1202,6 +1209,9 @@ fn emit_cpp_header_inner(
         let _ = writeln!(out, "inline SlimeStr to_slime_str(std::string_view view) noexcept {{");
         let _ = writeln!(out, "    return SlimeStr{{ view.data(), view.size() }};");
         let _ = writeln!(out, "}}");
+        let _ = writeln!(out, "inline SlimeStr to_slime_str(const std::string &s) noexcept {{");
+        let _ = writeln!(out, "    return SlimeStr{{ s.data(), s.size() }};");
+        let _ = writeln!(out, "}}");
         let _ = writeln!(out, "inline std::string_view to_string_view(SlimeStr s) noexcept {{");
         let _ = writeln!(out, "    return s.ptr ? std::string_view(s.ptr, s.len) : std::string_view{{}};");
         let _ = writeln!(out, "}}");
@@ -1213,6 +1223,7 @@ fn emit_cpp_header_inner(
     let _ = writeln!(out, "    std::size_t len_ = 0;");
     let _ = writeln!(out, "    constexpr SliceView() noexcept = default;");
     let _ = writeln!(out, "    constexpr SliceView(const T *p, std::size_t n) noexcept : ptr_(p), len_(n) {{}}");
+    let _ = writeln!(out, "    explicit SliceView(const std::vector<T> &v) noexcept : ptr_(v.data()), len_(v.size()) {{}}");
     let _ = writeln!(out, "    constexpr const T *data() const noexcept {{ return ptr_; }}");
     let _ = writeln!(out, "    constexpr std::size_t size() const noexcept {{ return len_; }}");
     let _ = writeln!(out, "    constexpr bool empty() const noexcept {{ return len_ == 0; }}");
@@ -1222,6 +1233,76 @@ fn emit_cpp_header_inner(
     let _ = writeln!(out, "        if (!ptr_ || i >= len_) return std::nullopt;");
     let _ = writeln!(out, "        return ptr_[i];");
     let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "#if __cplusplus >= 202002L");
+    let _ = writeln!(out, "    constexpr std::span<const T> as_span() const noexcept {{ return {{ ptr_, len_ }}; }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "}};");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "template <typename T>");
+    let _ = writeln!(out, "struct MutSliceView {{");
+    let _ = writeln!(out, "    T *ptr_ = nullptr;");
+    let _ = writeln!(out, "    std::size_t len_ = 0;");
+    let _ = writeln!(out, "    constexpr MutSliceView() noexcept = default;");
+    let _ = writeln!(out, "    constexpr MutSliceView(T *p, std::size_t n) noexcept : ptr_(p), len_(n) {{}}");
+    let _ = writeln!(out, "    explicit MutSliceView(std::vector<T> &v) noexcept : ptr_(v.data()), len_(v.size()) {{}}");
+    let _ = writeln!(out, "    constexpr T *data() const noexcept {{ return ptr_; }}");
+    let _ = writeln!(out, "    constexpr std::size_t size() const noexcept {{ return len_; }}");
+    let _ = writeln!(out, "    constexpr bool empty() const noexcept {{ return len_ == 0; }}");
+    let _ = writeln!(out, "    constexpr T *begin() const noexcept {{ return ptr_; }}");
+    let _ = writeln!(out, "    constexpr T *end() const noexcept {{ return ptr_ ? ptr_ + len_ : nullptr; }}");
+    let _ = writeln!(out, "    constexpr T &operator[](std::size_t i) const noexcept {{ return ptr_[i]; }}");
+    let _ = writeln!(out, "#if __cplusplus >= 202002L");
+    let _ = writeln!(out, "    constexpr std::span<T> as_span() const noexcept {{ return {{ ptr_, len_ }}; }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "}};");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "class CancelToken {{");
+    let _ = writeln!(out, "    uint32_t cancelled_ = 0u;");
+    let _ = writeln!(out, "public:");
+    let _ = writeln!(out, "    constexpr CancelToken() noexcept = default;");
+    let _ = writeln!(out, "    void cancel() noexcept {{ __atomic_store_n(&cancelled_, 1u, __ATOMIC_RELEASE); }}");
+    let _ = writeln!(out, "    bool is_cancelled() const noexcept {{ return __atomic_load_n(&cancelled_, __ATOMIC_ACQUIRE) != 0u; }}");
+    let _ = writeln!(out, "    uint32_t *raw() noexcept {{ return &cancelled_; }}");
+    let _ = writeln!(out, "}};");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "class RetainedBuffer {{");
+    let _ = writeln!(out, "    void *ptr_ = nullptr;");
+    let _ = writeln!(out, "    std::size_t len_ = 0u;");
+    let _ = writeln!(out, "    std::function<void()> release_{{}};");
+    let _ = writeln!(out, "    bool active_ = false;");
+    let _ = writeln!(out, "public:");
+    let _ = writeln!(out, "    RetainedBuffer() noexcept = default;");
+    let _ = writeln!(out, "    RetainedBuffer(void *p, std::size_t n, std::function<void()> rel)");
+    let _ = writeln!(out, "        : ptr_(p), len_(n), release_(std::move(rel)), active_(true) {{}}");
+    let _ = writeln!(out, "    RetainedBuffer(const RetainedBuffer&) = delete;");
+    let _ = writeln!(out, "    RetainedBuffer& operator=(const RetainedBuffer&) = delete;");
+    let _ = writeln!(out, "    RetainedBuffer(RetainedBuffer&& o) noexcept");
+    let _ = writeln!(out, "        : ptr_(o.ptr_), len_(o.len_), release_(std::move(o.release_)), active_(o.active_) {{");
+    let _ = writeln!(out, "        o.ptr_ = nullptr; o.len_ = 0u; o.active_ = false;");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    RetainedBuffer& operator=(RetainedBuffer&& o) noexcept {{");
+    let _ = writeln!(out, "        if (this != &o) {{");
+    let _ = writeln!(out, "            release();");
+    let _ = writeln!(out, "            ptr_ = o.ptr_; len_ = o.len_; release_ = std::move(o.release_); active_ = o.active_;");
+    let _ = writeln!(out, "            o.ptr_ = nullptr; o.len_ = 0u; o.active_ = false;");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "        return *this;");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    ~RetainedBuffer() noexcept {{ release(); }}");
+    let _ = writeln!(out, "    void *data() const noexcept {{ return ptr_; }}");
+    let _ = writeln!(out, "    std::size_t size() const noexcept {{ return len_; }}");
+    let _ = writeln!(out, "    bool active() const noexcept {{ return active_; }}");
+    let _ = writeln!(out, "    void release() noexcept {{");
+    let _ = writeln!(out, "        if (active_) {{ active_ = false; ptr_ = nullptr; len_ = 0u; if (release_) release_(); release_ = {{}}; }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}};");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "class ThreadAffinityGuard {{");
+    let _ = writeln!(out, "    std::thread::id owner_{{std::this_thread::get_id()}};");
+    let _ = writeln!(out, "public:");
+    let _ = writeln!(out, "    ThreadAffinityGuard() noexcept = default;");
+    let _ = writeln!(out, "    bool is_owner_thread() const noexcept {{ return std::this_thread::get_id() == owner_; }}");
+    let _ = writeln!(out, "    std::thread::id owner() const noexcept {{ return owner_; }}");
     let _ = writeln!(out, "}};");
     let _ = writeln!(out);
     for (elem, mutable) in collect_slice_types(module) {
@@ -1234,6 +1315,16 @@ fn emit_cpp_header_inner(
         if !mutable {
             let _ = writeln!(out, "inline SliceView<{elem_c}> view_of({sname} s) noexcept {{");
             let _ = writeln!(out, "    return SliceView<{elem_c}>(s.ptr, s.len);");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out, "inline {sname} to_slice(const std::vector<{elem_c}> &v) noexcept {{");
+            let _ = writeln!(out, "    return {sname}{{ v.data(), v.size() }};");
+            let _ = writeln!(out, "}}");
+        } else {
+            let _ = writeln!(out, "inline MutSliceView<{elem_c}> mut_view_of({sname} s) noexcept {{");
+            let _ = writeln!(out, "    return MutSliceView<{elem_c}>(s.ptr, s.len);");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out, "inline {sname} to_mut_slice(std::vector<{elem_c}> &v) noexcept {{");
+            let _ = writeln!(out, "    return {sname}{{ v.data(), v.size() }};");
             let _ = writeln!(out, "}}");
         }
     }

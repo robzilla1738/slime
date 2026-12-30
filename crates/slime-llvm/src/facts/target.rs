@@ -13,7 +13,12 @@ use crate::emit::{CodegenError, Target};
 pub enum TargetCpu {
     #[default]
     Generic,
+    Sse2,
     X86_64V3,
+    Avx512,
+    Neon,
+    Sve,
+    Rvv,
     AppleM1,
     Native,
 }
@@ -22,11 +27,16 @@ impl TargetCpu {
     pub fn parse(raw: &str) -> Result<Self, CodegenError> {
         match raw {
             "generic" => Ok(Self::Generic),
-            "x86-64-v3" => Ok(Self::X86_64V3),
+            "sse2" => Ok(Self::Sse2),
+            "x86-64-v3" | "avx2" => Ok(Self::X86_64V3),
+            "x86-64-v4" | "avx512" | "avx512f" => Ok(Self::Avx512),
+            "neon" => Ok(Self::Neon),
+            "sve" => Ok(Self::Sve),
+            "rvv" => Ok(Self::Rvv),
             "apple-m1" => Ok(Self::AppleM1),
             "native" => Ok(Self::Native),
             other => Err(CodegenError::new(format!(
-                "unknown target CPU `{other}` (expected generic|x86-64-v3|apple-m1|native)"
+                "unknown target CPU `{other}` (expected generic|sse2|x86-64-v3|avx512|neon|sve|rvv|apple-m1|native)"
             ))),
         }
     }
@@ -34,7 +44,12 @@ impl TargetCpu {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Generic => "generic",
+            Self::Sse2 => "sse2",
             Self::X86_64V3 => "x86-64-v3",
+            Self::Avx512 => "x86-64-v4",
+            Self::Neon => "neon",
+            Self::Sve => "sve",
+            Self::Rvv => "rvv",
             Self::AppleM1 => "apple-m1",
             Self::Native => "native",
         }
@@ -44,9 +59,16 @@ impl TargetCpu {
     /// or `None` when baseline target defaults apply.
     pub fn clang_flag(self, triple: &str) -> Option<String> {
         let is_x86 = triple.starts_with("x86_64-") || triple.starts_with("i686-");
+        let is_apple_arm = triple.starts_with("arm64-apple-") || triple.starts_with("aarch64-apple-");
         match self {
             Self::Generic => None,
+            Self::Sse2 => Some("-march=x86-64".to_owned()),
             Self::X86_64V3 => Some("-march=x86-64-v3".to_owned()),
+            Self::Avx512 => Some("-march=x86-64-v4".to_owned()),
+            Self::Neon if is_apple_arm => Some("-mcpu=apple-m1".to_owned()),
+            Self::Neon => Some("-march=armv8-a+simd".to_owned()),
+            Self::Sve => Some("-march=armv8-a+sve".to_owned()),
+            Self::Rvv => Some("-march=rv64gcv".to_owned()),
             Self::AppleM1 => Some("-mcpu=apple-m1".to_owned()),
             Self::Native if is_x86 => Some("-march=native".to_owned()),
             Self::Native => Some("-mcpu=native".to_owned()),
@@ -57,12 +79,22 @@ impl TargetCpu {
     pub fn validate_for_triple(self, triple: &str) -> Result<(), CodegenError> {
         let is_x86 = triple.starts_with("x86_64-") || triple.starts_with("i686-");
         let is_arm64 = triple.starts_with("arm64-") || triple.starts_with("aarch64-");
+        let is_riscv64 = triple.starts_with("riscv64");
         match self {
-            Self::X86_64V3 if !is_x86 => Err(CodegenError::new(format!(
-                "--target-cpu x86-64-v3 is only supported on x86-64 triples (got `{triple}`)"
-            ))),
-            Self::AppleM1 if !is_arm64 => Err(CodegenError::new(format!(
-                "--target-cpu apple-m1 is only supported on ARM64 triples (got `{triple}`)"
+            Self::Sse2 | Self::X86_64V3 | Self::Avx512 if !is_x86 => {
+                Err(CodegenError::new(format!(
+                    "--target-cpu {} is only supported on x86-64 triples (got `{triple}`)",
+                    self.as_str()
+                )))
+            }
+            Self::Neon | Self::Sve | Self::AppleM1 if !is_arm64 => {
+                Err(CodegenError::new(format!(
+                    "--target-cpu {} is only supported on ARM64 triples (got `{triple}`)",
+                    self.as_str()
+                )))
+            }
+            Self::Rvv if !is_riscv64 => Err(CodegenError::new(format!(
+                "--target-cpu rvv is only supported on RISC-V 64 triples (got `{triple}`)"
             ))),
             _ => Ok(()),
         }
@@ -98,10 +130,15 @@ impl ResolvedCpu {
             features: vec![
                 "-avx512f".to_owned(),
                 "-avx512dq".to_owned(),
+                "-avx512bw".to_owned(),
+                "-avx512vl".to_owned(),
                 "-avx2".to_owned(),
+                "-sse4.2".to_owned(),
                 "-sse2".to_owned(),
                 "-sse".to_owned(),
                 "-neon".to_owned(),
+                "-sve".to_owned(),
+                "-v".to_owned(),
                 "-simd128".to_owned(),
                 "-fma".to_owned(),
             ],
@@ -135,6 +172,58 @@ impl ResolvedCpu {
 
     pub fn supports_fma(&self) -> bool {
         self.has_feature("fma")
+    }
+
+    pub fn supports_sse2(&self, triple: &str) -> bool {
+        (triple.starts_with("x86_64-") && self.feature_enabled("sse2", true))
+            || (triple.starts_with("i686-") && self.has_feature("sse2"))
+    }
+
+    pub fn supports_avx2(&self, triple: &str) -> bool {
+        (triple.starts_with("x86_64-") || triple.starts_with("i686-")) && self.has_feature("avx2")
+    }
+
+    pub fn supports_avx512(&self, triple: &str) -> bool {
+        (triple.starts_with("x86_64-") || triple.starts_with("i686-"))
+            && self.has_feature("avx512f")
+    }
+
+    pub fn supports_neon(&self, triple: &str) -> bool {
+        (triple.starts_with("aarch64-") || triple.starts_with("arm64-"))
+            && self.feature_enabled("neon", true)
+    }
+
+    pub fn supports_sve(&self, triple: &str) -> bool {
+        (triple.starts_with("aarch64-") || triple.starts_with("arm64-")) && self.has_feature("sve")
+    }
+
+    pub fn supports_rvv(&self, triple: &str) -> bool {
+        triple.starts_with("riscv64") && self.has_feature("v")
+    }
+
+    pub fn supports_wasm_simd128(&self, triple: &str) -> bool {
+        triple.starts_with("wasm32") && self.has_feature("simd128")
+    }
+
+    /// Canonical name of the widest legal SIMD ISA tier for `triple`.
+    pub fn isa_tier_name(&self, triple: &str) -> &'static str {
+        if self.supports_avx512(triple) {
+            "avx512f"
+        } else if self.supports_avx2(triple) {
+            "avx2"
+        } else if self.supports_sse2(triple) {
+            "sse2"
+        } else if self.supports_sve(triple) {
+            "sve"
+        } else if self.supports_neon(triple) {
+            "neon"
+        } else if self.supports_rvv(triple) {
+            "rvv"
+        } else if self.supports_wasm_simd128(triple) {
+            "wasm_simd128"
+        } else {
+            "scalar"
+        }
     }
 
     /// Widest legal SIMD register width in bits for `triple` under these features,
@@ -220,6 +309,8 @@ pub fn canonical_datalayout(target: Target, triple: &str) -> Option<&'static str
         Some("e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
     } else if triple.starts_with("x86_64-") && triple.contains("linux") {
         Some("e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
+    } else if triple.starts_with("riscv64") {
+        Some("e-m:e-p:64:64-i64:64-i128:128-n32:64-S128")
     } else {
         None
     }
@@ -289,6 +380,8 @@ fn default_cpu_name(triple: &str) -> &'static str {
         "apple-m1"
     } else if triple.starts_with("aarch64-") {
         "generic"
+    } else if triple.starts_with("riscv64") {
+        "generic-rv64"
     } else {
         "x86-64"
     }
