@@ -401,20 +401,38 @@ impl<'a> LowerCtx<'a> {
                 kind,
                 body,
             } => {
-                let target_hir = if *kind == slime_syntax::ast::ReflectKind::Fields {
-                    if let TypeKind::Path(path) = &target.kind {
-                        if path.segments.len() == 1 && path.segments[0].generics.is_empty() {
-                            let name = &path.segments[0].ident.name;
-                            if let Some((_, Resolution::Local(lid))) = self.lexical(name) {
-                                HirType {
-                                    id: self.alloc_hir_id(),
-                                    kind: HirTypeKind::Named {
-                                        name: name.clone(),
-                                        res: Resolution::Local(lid),
-                                        args: Vec::new(),
-                                    },
-                                    attrs: ValidatedAttrs::default(),
-                                    span: target.span,
+                if *kind == slime_syntax::ast::ReflectKind::Block {
+                    let hbody = self.lower_block(body);
+                    HirExprKind::ComptimeFor {
+                        binder: LocalId(0),
+                        binder_name: String::new(),
+                        target: Box::new(HirType {
+                            id: self.alloc_hir_id(),
+                            kind: HirTypeKind::Tuple(Vec::new()),
+                            attrs: ValidatedAttrs::default(),
+                            span: target.span,
+                        }),
+                        kind: slime_syntax::ast::ReflectKind::Block,
+                        body: hbody,
+                    }
+                } else {
+                    let target_hir = if *kind == slime_syntax::ast::ReflectKind::Fields {
+                        if let TypeKind::Path(path) = &target.kind {
+                            if path.segments.len() == 1 && path.segments[0].generics.is_empty() {
+                                let name = &path.segments[0].ident.name;
+                                if let Some((_, Resolution::Local(lid))) = self.lexical(name) {
+                                    HirType {
+                                        id: self.alloc_hir_id(),
+                                        kind: HirTypeKind::Named {
+                                            name: name.clone(),
+                                            res: Resolution::Local(lid),
+                                            args: Vec::new(),
+                                        },
+                                        attrs: ValidatedAttrs::default(),
+                                        span: target.span,
+                                    }
+                                } else {
+                                    self.lower_type(target)
                                 }
                             } else {
                                 self.lower_type(target)
@@ -424,25 +442,23 @@ impl<'a> LowerCtx<'a> {
                         }
                     } else {
                         self.lower_type(target)
+                    };
+                    self.push_scope();
+                    let binder_lid = self.alloc_local(
+                        binder.name.clone(),
+                        false,
+                        ParamMode::Read,
+                        binder.span,
+                    );
+                    let hbody = self.lower_block(body);
+                    self.pop_scope();
+                    HirExprKind::ComptimeFor {
+                        binder: binder_lid,
+                        binder_name: binder.name.clone(),
+                        target: Box::new(target_hir),
+                        kind: *kind,
+                        body: hbody,
                     }
-                } else {
-                    self.lower_type(target)
-                };
-                self.push_scope();
-                let binder_lid = self.alloc_local(
-                    binder.name.clone(),
-                    false,
-                    ParamMode::Read,
-                    binder.span,
-                );
-                let hbody = self.lower_block(body);
-                self.pop_scope();
-                HirExprKind::ComptimeFor {
-                    binder: binder_lid,
-                    binder_name: binder.name.clone(),
-                    target: Box::new(target_hir),
-                    kind: *kind,
-                    body: hbody,
                 }
             }
             ExprKind::Error => HirExprKind::Error,
