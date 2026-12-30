@@ -208,6 +208,7 @@ version = "0.0.10"
 name = "slime-gpu"
 version = "0.0.10"
 dependencies = [
+ "flate2",
  "naga",
  "spirv",
 ]
@@ -234,6 +235,7 @@ dependencies = [
 name = "slime-lower"
 version = "0.0.10"
 dependencies = [
+ "flate2",
  "slime-check",
  "slime-diagnostics",
  "slime-gpu",
@@ -241,6 +243,7 @@ dependencies = [
  "slime-interop",
  "slime-mir",
  "slime-syntax",
+ "slime-vm",
 ]
 
 [[package]]
