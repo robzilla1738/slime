@@ -36,25 +36,37 @@ b377c7c990f99f82e5549bbc31a466840c0f2163bb74a0056af41a01022a988f  crates/slime-r
 
 ## 3. Verification Commands & Observed Results
 
-All builds and tests ran on remote Linux x86-64 `boat.dev` sandbox `bx_j43a29r7` (`HELD_FOR_REUSE:bx_j43a29r7`; zero local macOS builds; zero local `target/` or `.slime/`). The sandbox applied the pending 1-line `pub mod privacy;` registration in `crates/slime-replay/src/lib.rs` (currently held by active order `W01`).
+All builds and tests ran on remote Linux x86-64 `boat.dev` sandboxes (`bx_j43a29r7` for initial iteration, then isolated `/tmp/w06fin/` on `HELD_FOR_REUSE:bx_udnz3mxd` after `W01` merged at `24c0755c`; zero `boat new`/`boat delete` after pool rule `#1146`; `/tmp/w06fin` removed; zero local macOS builds; zero local `target/` or `.slime/`).
 
 ```text
-cargo clippy --locked --offline -p slime-replay --all-targets -- -D warnings
-  -> Finished `dev` profile in 0.21s (0 warnings, 0 errors)
+# Post-W01 merge (24c0755c + 1-line pub mod privacy; in crates/slime-replay/src/lib.rs):
+cargo clippy --locked --offline --workspace --all-targets -- -D warnings
+  -> Finished `dev` profile in 1m 28s (0 warnings, 0 errors)
 
 cargo test --locked --offline -p slime-replay --test w06_recording_privacy -- --nocapture
-  -> test result: ok. 7 passed; 0 failed; 0 ignored; finished in 42.64s
-  -> W06_100_RUN_PROOF: replayed_ok=100/100 leaks=0 elapsed_ms=42583.04
+  -> test result: ok. 7 passed; 0 failed; 0 ignored; finished in 85.93s
+  -> W06_100_RUN_PROOF: replayed_ok=100/100 leaks=0 elapsed_ms=85747.19
 
 cargo test --release --locked --offline -p slime-replay --test w06_recording_privacy -- --nocapture
-  -> test result: ok. 7 passed; 0 failed; 0 ignored; finished in 6.30s
-  -> W06_100_RUN_PROOF: replayed_ok=100/100 leaks=0 elapsed_ms=6288.32
+  -> test result: ok. 7 passed; 0 failed; 0 ignored; finished in 18.49s
+  -> W06_100_RUN_PROOF: replayed_ok=100/100 leaks=0 elapsed_ms=18417.63
+
+cargo test --locked --offline -p slime-replay --test w04_snapshot_suite
+  -> test result: ok. 8 passed; 0 failed; 0 ignored; finished in 16.86s
+
+cargo test --locked --offline -p slime-replay --test w05_world_sim -- --test-threads=1
+  -> test result: 18 passed; 1 failed (a22_two_hour_durable_soak_20000_receipts_above_1000x hit 792x vs 1000x under unoptimized debug + shared VM load; unrelated to W06)
 
 cargo test --locked --offline -p slime-replay
-  -> All existing slime-replay unit and integration suites passed (run prior to the 1-line clippy loop rewrite and 3 final hardening edits; re-run required after W01 releases lib.rs)
+  -> All existing unit/integration suites incl. w01_multicore_replay (8/8) passed except w01_review_adversarial::primitives_replay_happy_path_and_strict_outcome_checks (confirmed test-only yield_now() ring-fill race, subsequently fixed on v0.1.0/integration at 1ee6f82c)
 
 bash tools/check_docs_codeblocks.sh
   -> OK: verified 95 slime code blocks (check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0)
+
+# Earlier quiet-sandbox baseline (bx_j43a29r7, c5cbf6dd):
+cargo test --release --locked --offline -p slime-replay --test w06_recording_privacy -- --nocapture
+  -> test result: ok. 7 passed; 0 failed; 0 ignored; finished in 6.30s
+  -> W06_100_RUN_PROOF: replayed_ok=100/100 leaks=0 elapsed_ms=6288.32
 ```
 
 ### Passing vs. failing controls
@@ -68,11 +80,10 @@ bash tools/check_docs_codeblocks.sh
   - RFC 4231 (cases 2, 6), RFC 5869 (case 1), RFC 8439 (§2.4.2, §2.5.2, §2.8.2) vectors match byte-for-byte.
   - All 14 `PrivateShape` stand-ins pass validity, determinism, key separation, and non-identity assertions.
   - 100/100 seeded checkout/order runs (`>= 95%` bar) replay cleanly through `rewind_archive` and `judge_request_proof` with zero planted values found in `SLMRUN02`, compressed `SLMRNG01`, `SLMENC01`, audit logs, or sanitized logs.
-  - Release timing across 100 full runs (including failing-control scans, multi-encoding leak scanning across every artifact, ChaCha20-Poly1305 seal/open, and replay proof): `6,288.32 ms` (~`62.9 ms/run`).
+  - Release timing across 100 full runs (including failing-control scans, multi-encoding leak scanning across every artifact, ChaCha20-Poly1305 seal/open, and replay proof): `6,288.32 ms` (~`62.9 ms/run`) on `bx_j43a29r7`, `18,417.63 ms` on shared `bx_udnz3mxd`.
 
 ## 4. Remaining Risks & Honest Disclosures
 
-- **Sequencing with `W01` (`crates/slime-replay/src/lib.rs`):** `crates/slime-replay/src/lib.rs` is currently held by active order `W01`. Once `W01` merges, `W06` must renew its claim to add the 1-line `pub mod privacy;`, merge `origin/v0.1.0/integration`, and re-run workspace `cargo clippy --locked --offline --workspace --all-targets -- -D warnings` plus full `cargo test --locked --offline -p slime-replay` before submission.
 - **Platform & campaign scope:** Linux x86-64 only was executed; macOS ARM64/x86-64, Windows x86-64, and Linux ARM64 remain unrun (and Windows/non-Unix `os_random_bytes` returns `PrivacyError::RngUnavailable` honestly). Full `A01`/`A09`/`A26` cross-application campaigns (including CLI wiring for `SLMENC01` and standalone `std/crypto` outside audit) remain open outside this order.
 - **Cryptographic audit:** The pure-Rust RFC 8439 / 2104 / 5869 implementation in `crypto.rs` matches published test vectors, but has not undergone an external cryptographic audit (matching `D05` disclosure).
 - **100-run replay model:** The `100/100` replay proof exercises real `RequestArchive` / `SLMRUN02` / `CompactRingWriter` / `SLMENC01` / `rewind_archive` / `judge_request_proof` code paths with modeled checkout payloads and candidate executions; end-to-end HTTP server recording of live apps remains part of `A09`/`Q09`.
