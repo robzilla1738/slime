@@ -1,0 +1,321 @@
+//! Layer 3 (Text & Data, `@no_alloc`) streaming POSIX ustar tar reader & writer (`L10`).
+//! Validates 512-byte header checksums, octal & GNU base-256 sizes, two-block EOF
+//! trailers, path-traversal safety (`..` and leading `/`), entry/total size limits,
+//! and exposes zero-copy borrowed payload spans.
+
+pub const TAR_BLOCK_SIZE: usize = 512usize
+
+@copy
+pub struct TarLimits {
+    pub max_entry_bytes: u64,
+    pub max_total_bytes: u64,
+    pub max_entries: usize,
+    pub allow_absolute_paths: bool,
+}
+
+impl TarLimits {
+    @no_alloc
+    pub fn strict_default() -> TarLimits {
+        TarLimits {
+            max_entry_bytes: 16777216u64,
+            max_total_bytes: 67108864u64,
+            max_entries: 4096usize,
+            allow_absolute_paths: false,
+        }
+    }
+}
+
+@copy
+pub enum TarErrorKind {
+    Truncated,
+    BufferFull,
+    BadChecksum,
+    InvalidOctal,
+    UnsafePath,
+    NameTooLong,
+    LimitExceeded,
+}
+
+@copy
+pub struct TarError {
+    pub offset: usize,
+    pub kind: TarErrorKind,
+}
+
+/// Zero-copy metadata for one tar archive entry.
+@copy
+pub struct TarEntry {
+    pub header_offset: usize,
+    pub name_start: usize,
+    pub name_end: usize,
+    pub data_start: usize,
+    pub data_end: usize,
+    pub mode: u32,
+    pub typeflag: u8,
+    pub size: u64,
+}
+
+@no_alloc
+fn tar_err(offset: usize, kind: TarErrorKind) -> TarError {
+    TarError { offset, kind }
+}
+
+@no_alloc
+fn tar_is_zero_block(block: [u8]) -> bool {
+    for i in 0usize..TAR_BLOCK_SIZE {
+        if block[i] != 0u8 { return false }
+    }
+    true
+}
+
+@no_alloc
+fn tar_header_checksum(block: [u8]) -> u32 {
+    let mut sum = 0u32
+    for i in 0usize..TAR_BLOCK_SIZE {
+        if i >= 148usize && i < 156usize {
+            sum += 32u32
+        } else {
+            sum += block[i].to_u32()
+        }
+    }
+    sum
+}
+
+@no_alloc
+fn tar_parse_octal(field: [u8], off: usize) -> Result<u64, TarError> {
+    let mut i = 0usize
+    while i < field.len() && (field[i] == 32u8 || field[i] == 0u8) {
+        i += 1usize
+    }
+    if i == field.len() { return Ok(0u64) }
+    let mut val = 0u64
+    while i < field.len() {
+        let b = field[i]
+        if b == 0u8 || b == 32u8 { break }
+        if b < 48u8 || b > 55u8 { return Err(tar_err(off + i, .InvalidOctal)) }
+        if val > 0x1fffffffffffffffu64 { return Err(tar_err(off + i, .LimitExceeded)) }
+        val = (val << 3u32) | (b - 48u8).to_u64()
+        i += 1usize
+    }
+    Ok(val)
+}
+
+@no_alloc
+fn tar_parse_size(field: [u8], off: usize) -> Result<u64, TarError> {
+    if field.len() == 12usize && (field[0] & 0x80u8) != 0u8 {
+        if (field[0] & 0x40u8) != 0u8 { return Err(tar_err(off, .LimitExceeded)) }
+        let mut val = (field[0] & 0x7fu8).to_u64()
+        for i in 1usize..12usize {
+            if val > 0x00ffffffffffffffu64 { return Err(tar_err(off + i, .LimitExceeded)) }
+            val = (val << 8u32) | field[i].to_u64()
+        }
+        return Ok(val)
+    }
+    tar_parse_octal(field, off)
+}
+
+@no_alloc
+fn tar_is_safe_path(name: [u8], allow_abs: bool) -> bool {
+    if name.len() == 0usize { return false }
+    if !allow_abs && name[0] == 47u8 { return false }
+    let mut seg_start = 0usize
+    for i in 0usize..(name.len() + 1usize) {
+        if i == name.len() || name[i] == 47u8 {
+            let slen = i - seg_start
+            if slen == 2usize && name[seg_start] == 46u8 && name[seg_start + 1usize] == 46u8 {
+                return false
+            }
+            seg_start = i + 1usize
+        } else if name[i] == 0u8 || name[i] == 92u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Zero-copy streaming cursor over POSIX ustar tar archives.
+@copy
+pub struct TarCursor {
+    pub pos: usize,
+    pub total_bytes: u64,
+    pub entries: usize,
+    pub limits: TarLimits,
+}
+
+impl TarCursor {
+    @no_alloc
+    pub fn new(limits: TarLimits) -> TarCursor {
+        TarCursor { pos: 0usize, total_bytes: 0u64, entries: 0usize, limits }
+    }
+
+    @no_alloc
+    pub fn borrow_data(self, buf: [u8], entry: TarEntry) -> Result<[u8], TarError> from buf {
+        if entry.data_start > entry.data_end || entry.data_end > buf.len() {
+            return Err(tar_err(entry.data_start, .Truncated))
+        }
+        Ok(buf[entry.data_start..entry.data_end])
+    }
+
+    @no_alloc
+    pub fn borrow_name(self, buf: [u8], entry: TarEntry) -> Result<[u8], TarError> from buf {
+        if entry.name_start > entry.name_end || entry.name_end > buf.len() {
+            return Err(tar_err(entry.name_start, .Truncated))
+        }
+        Ok(buf[entry.name_start..entry.name_end])
+    }
+
+    @no_alloc
+    pub fn next_entry(mut self, buf: [u8]) -> Result<Option<TarEntry>, TarError> {
+        if self.pos == buf.len() {
+            return Ok(None)
+        }
+        if buf.len().saturating_sub(self.pos) < TAR_BLOCK_SIZE {
+            return Err(tar_err(self.pos, .Truncated))
+        }
+        let hdr_off = self.pos
+        let block = buf[hdr_off..(hdr_off + TAR_BLOCK_SIZE)]
+        if tar_is_zero_block(block) {
+            self.pos += TAR_BLOCK_SIZE
+            return Ok(None)
+        }
+        let want_sum64 = tar_parse_octal(block[148usize..156usize], hdr_off + 148usize)?
+        if want_sum64 > 0xffffffffu64 {
+            return Err(tar_err(hdr_off + 148usize, .BadChecksum))
+        }
+        let want_sum = want_sum64.to_u32()
+        let got_sum = tar_header_checksum(block)
+        if want_sum != got_sum {
+            return Err(tar_err(hdr_off + 148usize, .BadChecksum))
+        }
+        let mut name_len = 0usize
+        while name_len < 100usize && block[name_len] != 0u8 { name_len += 1usize }
+        let name = block[0usize..name_len]
+        if !tar_is_safe_path(name, self.limits.allow_absolute_paths) {
+            return Err(tar_err(hdr_off, .UnsafePath))
+        }
+        let mode64 = tar_parse_octal(block[100usize..108usize], hdr_off + 100usize)?
+        if mode64 > 0xffffffffu64 {
+            return Err(tar_err(hdr_off + 100usize, .InvalidOctal))
+        }
+        let mode = mode64.to_u32()
+        let size = tar_parse_size(block[124usize..136usize], hdr_off + 124usize)?
+        if size > self.limits.max_entry_bytes {
+            return Err(tar_err(hdr_off + 124usize, .LimitExceeded))
+        }
+        if self.entries >= self.limits.max_entries {
+            return Err(tar_err(hdr_off, .LimitExceeded))
+        }
+        let next_total = self.total_bytes.saturating_add(size)
+        if next_total > self.limits.max_total_bytes {
+            return Err(tar_err(hdr_off + 124usize, .LimitExceeded))
+        }
+        let typeflag = block[156usize]
+        let data_start = hdr_off + TAR_BLOCK_SIZE
+        let size_u = size.to_usize()
+        if buf.len().saturating_sub(data_start) < size_u {
+            return Err(tar_err(data_start, .Truncated))
+        }
+        let padded = ((size_u + TAR_BLOCK_SIZE - 1usize) / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE
+        if buf.len().saturating_sub(data_start) < padded {
+            return Err(tar_err(data_start + size_u, .Truncated))
+        }
+        self.pos = data_start + padded
+        self.total_bytes = next_total
+        self.entries += 1usize
+        Ok(Some(TarEntry {
+            header_offset: hdr_off,
+            name_start: hdr_off,
+            name_end: hdr_off + name_len,
+            data_start,
+            data_end: data_start + size_u,
+            mode,
+            typeflag,
+            size,
+        }))
+    }
+}
+
+@no_alloc
+fn tar_write_octal(mut dst: [u8], val: u64) {
+    let n = dst.len()
+    for i in 0usize..n { dst[i] = 48u8 }
+    dst[n - 1usize] = 0u8
+    let mut x = val
+    let mut i = n - 1usize
+    while i > 0usize {
+        i -= 1usize
+        dst[i] = (48u64 + (x & 7u64)).wrap_u8()
+        x = x >> 3u32
+    }
+}
+
+/// Writes one POSIX ustar regular-file entry (`name` <= 100 bytes) into `dst[pos..]`.
+@no_alloc
+pub fn tar_write_entry(mut dst: [u8], pos: usize, name: str, data: [u8], mode: u32) -> Result<usize, TarError> {
+    let nb = name.as_bytes()
+    if nb.len() == 0usize || nb.len() > 100usize {
+        return Err(tar_err(pos, .NameTooLong))
+    }
+    if !tar_is_safe_path(nb, false) {
+        return Err(tar_err(pos, .UnsafePath))
+    }
+    let padded = ((data.len() + TAR_BLOCK_SIZE - 1usize) / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE
+    let need = TAR_BLOCK_SIZE + padded
+    if dst.len().saturating_sub(pos) < need {
+        return Err(tar_err(pos, .BufferFull))
+    }
+    for i in 0usize..need { dst[pos + i] = 0u8 }
+    for i in 0usize..nb.len() { dst[pos + i] = nb[i] }
+    tar_write_octal(mut dst[(pos + 100usize)..(pos + 108usize)], mode.to_u64())
+    tar_write_octal(mut dst[(pos + 108usize)..(pos + 116usize)], 0u64)
+    tar_write_octal(mut dst[(pos + 116usize)..(pos + 124usize)], 0u64)
+    tar_write_octal(mut dst[(pos + 124usize)..(pos + 136usize)], data.len().to_u64())
+    tar_write_octal(mut dst[(pos + 136usize)..(pos + 148usize)], 0u64)
+    dst[pos + 156usize] = 48u8 // '0' regular file
+    // magic "ustar\0" + version "00"
+    dst[pos + 257usize] = 117u8; dst[pos + 258usize] = 115u8; dst[pos + 259usize] = 116u8
+    dst[pos + 260usize] = 97u8; dst[pos + 261usize] = 114u8; dst[pos + 262usize] = 0u8
+    dst[pos + 263usize] = 48u8; dst[pos + 264usize] = 48u8
+    let sum = tar_header_checksum(dst[pos..(pos + TAR_BLOCK_SIZE)])
+    tar_write_octal(mut dst[(pos + 148usize)..(pos + 155usize)], sum.to_u64())
+    dst[pos + 155usize] = 32u8
+    for i in 0usize..data.len() {
+        dst[pos + TAR_BLOCK_SIZE + i] = data[i]
+    }
+    Ok(pos + need)
+}
+
+/// Appends the standard two-block (1024-byte) zero EOF trailer.
+@no_alloc
+pub fn tar_write_eof(mut dst: [u8], pos: usize) -> Result<usize, TarError> {
+    if dst.len().saturating_sub(pos) < 1024usize {
+        return Err(tar_err(pos, .BufferFull))
+    }
+    for i in 0usize..1024usize { dst[pos + i] = 0u8 }
+    Ok(pos + 1024usize)
+}
+
+test "tar ustar write and borrow read reject traversal and bad checksums" {
+    let mut buf = [0u8; 2048]
+    let payload = "hello tar".as_bytes()
+    let Ok(p1) = tar_write_entry(mut buf, 0usize, "dir/hi.txt", payload, 0o644u32) else { assert false; return }
+    let Ok(total) = tar_write_eof(mut buf, p1) else { assert false; return }
+    let mut cur = TarCursor.new(TarLimits.strict_default())
+    let Ok(Some(e)) = cur.next_entry(buf[0usize..total]) else { assert false; return }
+    assert e.size == 9u64
+    let Ok(data) = cur.borrow_data(buf[0usize..total], e) else { assert false; return }
+    assert data.len() == 9usize && data[0] == 104u8 && data[8] == 114u8
+    let Ok(None) = cur.next_entry(buf[0usize..total]) else { assert false; return }
+    // Flip a header byte -> BadChecksum
+    buf[1] = 88u8
+    let mut bad = TarCursor.new(TarLimits.strict_default())
+    match bad.next_entry(buf[0usize..total]) {
+        Err(err) => { assert err.kind == .BadChecksum && err.offset == 148usize },
+        _ => { assert false },
+    }
+    // Path traversal rejected
+    match tar_write_entry(mut buf, 0usize, "../evil", payload, 0o644u32) {
+        Err(err) => { assert err.kind == .UnsafePath },
+        _ => { assert false },
+    }
+}

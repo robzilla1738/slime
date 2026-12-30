@@ -1332,3 +1332,620 @@ test "json rejects embedded newline, string overflow, and depth 65 while accepti
     let Ok(an) = parse_json_slice_events(nested, allow, mut events) else { assert false; return }
     assert an == 10usize && events[1].aux == 0u32 && events[3].aux == 0u32 && events[6].aux == 1u32
 }
+
+// ---------------------------------------------------------------------------
+// Error locations, zero-copy borrowed slice cursor, NDJSON streaming parser,
+// and fast single-pass RFC 8259 validator (`L10`).
+// ---------------------------------------------------------------------------
+
+/// 0-based byte offset plus 1-based line and column (counted in bytes).
+@copy
+pub struct JsonLocation {
+    pub byte_offset: usize,
+    pub line: usize,
+    pub column: usize,
+}
+
+/// JSON error carrying exact byte offset, line, and column.
+@copy
+pub struct JsonLocateError {
+    pub loc: JsonLocation,
+    pub kind: JsonErrorKind,
+}
+
+/// Computes 1-based `(line, column)` for `byte_offset` in `bytes`.
+@no_alloc
+pub fn json_locate_offset(bytes: [u8], byte_offset: usize) -> JsonLocation {
+    let lim = if byte_offset < bytes.len() { byte_offset } else { bytes.len() }
+    let mut line = 1usize
+    let mut col = 1usize
+    for i in 0usize..lim {
+        if bytes[i] == 10u8 {
+            line += 1usize
+            col = 1usize
+        } else {
+            col += 1usize
+        }
+    }
+    JsonLocation { byte_offset: lim, line, column: col }
+}
+
+@no_alloc
+fn json_loc_err(bytes: [u8], offset: usize, kind: JsonErrorKind) -> JsonLocateError {
+    JsonLocateError { loc: json_locate_offset(bytes, offset), kind }
+}
+
+/// Token kinds emitted by the zero-copy borrowed `JsonSliceCursor`.
+@copy
+pub enum JsonBorrowedKind {
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Colon,
+    Comma,
+    StringTok,
+    NumberTok,
+    TrueTok,
+    FalseTok,
+    NullTok,
+}
+
+/// Zero-copy token referencing `[start..end]` in the source string.
+/// For `StringTok`, `[start..end]` excludes surrounding quotes; `needs_unescape`
+/// is `true` when the caller must explicitly unescape into an owned buffer.
+@copy
+pub struct JsonBorrowedToken {
+    pub kind: JsonBorrowedKind,
+    pub start: usize,
+    pub end: usize,
+    pub needs_unescape: bool,
+}
+
+/// Incremental `@no_alloc` tokenizer borrowing straight from an immutable `str`.
+@copy
+pub struct JsonSliceCursor {
+    pub pos: usize,
+}
+
+impl JsonSliceCursor {
+    @no_alloc
+    pub fn new(_src: str) -> JsonSliceCursor {
+        JsonSliceCursor { pos: 0usize }
+    }
+
+    /// Borrow an unescaped slice directly from `src`. Returns `None` if `tok`
+    /// contains escape sequences requiring owned decoding.
+    @no_alloc
+    pub fn borrow_str(self, src: str, tok: JsonBorrowedToken) -> Option<str> from src {
+        if tok.needs_unescape || tok.start > tok.end || tok.end > src.len() {
+            return None
+        }
+        Some(src[tok.start..tok.end])
+    }
+
+    @no_alloc
+    pub fn next_token(mut self, src: str) -> Result<Option<JsonBorrowedToken>, JsonLocateError> {
+        let bytes = src.as_bytes()
+        let n = bytes.len()
+        while self.pos < n && is_json_ws(bytes[self.pos]) {
+            self.pos += 1usize
+        }
+        if self.pos >= n {
+            return Ok(None)
+        }
+        let start = self.pos
+        let b = bytes[start]
+        if b == 123u8 { self.pos += 1usize; return Ok(Some(JsonBorrowedToken { kind: .LBrace, start, end: self.pos, needs_unescape: false })) }
+        if b == 125u8 { self.pos += 1usize; return Ok(Some(JsonBorrowedToken { kind: .RBrace, start, end: self.pos, needs_unescape: false })) }
+        if b == 91u8 { self.pos += 1usize; return Ok(Some(JsonBorrowedToken { kind: .LBracket, start, end: self.pos, needs_unescape: false })) }
+        if b == 93u8 { self.pos += 1usize; return Ok(Some(JsonBorrowedToken { kind: .RBracket, start, end: self.pos, needs_unescape: false })) }
+        if b == 58u8 { self.pos += 1usize; return Ok(Some(JsonBorrowedToken { kind: .Colon, start, end: self.pos, needs_unescape: false })) }
+        if b == 44u8 { self.pos += 1usize; return Ok(Some(JsonBorrowedToken { kind: .Comma, start, end: self.pos, needs_unescape: false })) }
+        if b == 34u8 {
+            let mut i = start + 1usize
+            let mut escaped = false
+            while i < n {
+                let c = bytes[i]
+                if c < 32u8 {
+                    return Err(json_loc_err(bytes, i, .UnescapedControlChar))
+                }
+                if c == 92u8 {
+                    escaped = true
+                    if i + 1usize >= n { return Err(json_loc_err(bytes, i, .UnexpectedEof)) }
+                    let esc = bytes[i + 1usize]
+                    if esc == 34u8 || esc == 92u8 || esc == 47u8 || esc == 98u8 || esc == 102u8 || esc == 110u8 || esc == 114u8 || esc == 116u8 {
+                        i += 2usize
+                    } else if esc == 117u8 {
+                        if i + 6usize > n { return Err(json_loc_err(bytes, i, .InvalidUnicodeEscape)) }
+                        let mut hi = 0u32
+                        for j in 0usize..4usize {
+                            let d = parse_hex_digit(bytes[i + 2usize + j])
+                            if d >= 16u32 { return Err(json_loc_err(bytes, i + 2usize + j, .InvalidUnicodeEscape)) }
+                            hi = (hi << 4u32) | d
+                        }
+                        if hi >= 55296u32 && hi <= 56319u32 {
+                            if i + 12usize > n || bytes[i + 6usize] != 92u8 || bytes[i + 7usize] != 117u8 {
+                                return Err(json_loc_err(bytes, i, .InvalidUnicodeEscape))
+                            }
+                            let mut lo = 0u32
+                            for j in 0usize..4usize {
+                                let d = parse_hex_digit(bytes[i + 8usize + j])
+                                if d >= 16u32 { return Err(json_loc_err(bytes, i + 8usize + j, .InvalidUnicodeEscape)) }
+                                lo = (lo << 4u32) | d
+                            }
+                            if lo < 56320u32 || lo > 57343u32 {
+                                return Err(json_loc_err(bytes, i + 6usize, .InvalidUnicodeEscape))
+                            }
+                            i += 12usize
+                        } else if hi >= 56320u32 && hi <= 57343u32 {
+                            return Err(json_loc_err(bytes, i, .InvalidUnicodeEscape))
+                        } else {
+                            i += 6usize
+                        }
+                    } else {
+                        return Err(json_loc_err(bytes, i + 1usize, .InvalidEscape))
+                    }
+                } else if c == 34u8 {
+                    self.pos = i + 1usize
+                    return Ok(Some(JsonBorrowedToken { kind: .StringTok, start: start + 1usize, end: i, needs_unescape: escaped }))
+                } else {
+                    i += 1usize
+                }
+            }
+            return Err(json_loc_err(bytes, n, .UnexpectedEof))
+        }
+        if b == 116u8 {
+            if n - start >= 4usize && bytes[start + 1usize] == 114u8 && bytes[start + 2usize] == 117u8 && bytes[start + 3usize] == 101u8 {
+                self.pos = start + 4usize
+                return Ok(Some(JsonBorrowedToken { kind: .TrueTok, start, end: self.pos, needs_unescape: false }))
+            }
+            return Err(json_loc_err(bytes, start, .InvalidLiteral))
+        }
+        if b == 102u8 {
+            if n - start >= 5usize && bytes[start + 1usize] == 97u8 && bytes[start + 2usize] == 108u8 && bytes[start + 3usize] == 115u8 && bytes[start + 4usize] == 101u8 {
+                self.pos = start + 5usize
+                return Ok(Some(JsonBorrowedToken { kind: .FalseTok, start, end: self.pos, needs_unescape: false }))
+            }
+            return Err(json_loc_err(bytes, start, .InvalidLiteral))
+        }
+        if b == 110u8 {
+            if n - start >= 4usize && bytes[start + 1usize] == 117u8 && bytes[start + 2usize] == 108u8 && bytes[start + 3usize] == 108u8 {
+                self.pos = start + 4usize
+                return Ok(Some(JsonBorrowedToken { kind: .NullTok, start, end: self.pos, needs_unescape: false }))
+            }
+            return Err(json_loc_err(bytes, start, .InvalidLiteral))
+        }
+        if b == 45u8 || is_ascii_digit(b) {
+            let mut i = start
+            if bytes[i] == 45u8 { i += 1usize }
+            if i >= n || !is_ascii_digit(bytes[i]) { return Err(json_loc_err(bytes, i, .InvalidNumber)) }
+            if bytes[i] == 48u8 {
+                i += 1usize
+            } else {
+                while i < n && is_ascii_digit(bytes[i]) { i += 1usize }
+            }
+            if i < n && bytes[i] == 46u8 {
+                i += 1usize
+                if i >= n || !is_ascii_digit(bytes[i]) { return Err(json_loc_err(bytes, i, .InvalidNumber)) }
+                while i < n && is_ascii_digit(bytes[i]) { i += 1usize }
+            }
+            if i < n && (bytes[i] == 101u8 || bytes[i] == 69u8) {
+                i += 1usize
+                if i < n && (bytes[i] == 43u8 || bytes[i] == 45u8) { i += 1usize }
+                if i >= n || !is_ascii_digit(bytes[i]) { return Err(json_loc_err(bytes, i, .InvalidNumber)) }
+                while i < n && is_ascii_digit(bytes[i]) { i += 1usize }
+            }
+            self.pos = i
+            return Ok(Some(JsonBorrowedToken { kind: .NumberTok, start, end: i, needs_unescape: false }))
+        }
+        Err(json_loc_err(bytes, start, .UnexpectedByte))
+    }
+}
+
+/// Event emitted by the bounded-memory streaming `NdjsonParser`.
+@copy
+pub enum NdjsonEvent {
+    NeedMore,
+    RecordEvent { record_idx: u64, event: JsonEvent },
+    RecordDone { record_idx: u64, record_bytes: usize },
+    Done { total_records: u64 },
+    Error { record_idx: u64, line: u64, byte_offset: u64, kind: JsonErrorKind },
+}
+
+/// Streaming `@no_alloc` NDJSON (newline-delimited JSON) parser.
+/// Resets its bounded `JsonParser` state after every record so processing 100x+
+/// more records never grows the live working set with total input size.
+@copy
+pub struct NdjsonParser {
+    limits: JsonLimits,
+    inner: JsonParser,
+    in_record: bool,
+    pending_cr: bool,
+    record_bytes: usize,
+    pub record_idx: u64,
+    pub line: u64,
+    pub stream_bytes: u64,
+    failed: bool,
+}
+
+impl NdjsonParser {
+    @no_alloc
+    pub fn new(limits: JsonLimits) -> NdjsonParser {
+        NdjsonParser {
+            limits,
+            inner: JsonParser.new(limits),
+            in_record: false,
+            pending_cr: false,
+            record_bytes: 0usize,
+            record_idx: 0u64,
+            line: 1u64,
+            stream_bytes: 0u64,
+            failed: false,
+        }
+    }
+
+    @no_alloc
+    pub fn has_pending(self) -> bool {
+        self.inner.has_pending_byte()
+    }
+
+    @no_alloc
+    pub fn drain_pending(mut self) -> NdjsonEvent {
+        if !self.inner.has_pending_byte() {
+            return .NeedMore
+        }
+        let ev = self.inner.drain_pending()
+        match ev {
+            .Error(e) => {
+                self.failed = true
+                NdjsonEvent.Error { record_idx: self.record_idx, line: self.line, byte_offset: self.stream_bytes.saturating_sub(1u64), kind: e.kind }
+            },
+            .NeedMore => NdjsonEvent.NeedMore,
+            _ => NdjsonEvent.RecordEvent { record_idx: self.record_idx, event: ev },
+        }
+    }
+
+    @no_alloc
+    fn finish_current_record(mut self, byte_off: u64) -> NdjsonEvent {
+        let mut last_ev = self.inner.finish()
+        loop {
+            match last_ev {
+                .Done => {
+                    let rec = self.record_idx
+                    let rbytes = self.record_bytes
+                    self.record_idx += 1u64
+                    self.record_bytes = 0usize
+                    self.in_record = false
+                    self.inner = JsonParser.new(self.limits)
+                    return NdjsonEvent.RecordDone { record_idx: rec, record_bytes: rbytes }
+                },
+                .Error(e) => {
+                    self.failed = true
+                    return NdjsonEvent.Error { record_idx: self.record_idx, line: self.line, byte_offset: byte_off, kind: e.kind }
+                },
+                _ => {
+                    last_ev = self.inner.finish()
+                },
+            }
+        }
+        .NeedMore
+    }
+
+    @no_alloc
+    pub fn feed_byte(mut self, b: u8) -> NdjsonEvent {
+        if self.failed {
+            return NdjsonEvent.Error { record_idx: self.record_idx, line: self.line, byte_offset: self.stream_bytes, kind: .UnexpectedByte }
+        }
+        let byte_off = self.stream_bytes
+        self.stream_bytes += 1u64
+        if self.pending_cr {
+            self.pending_cr = false
+            if b == 10u8 {
+                self.line += 1u64
+                return .NeedMore
+            }
+            self.line += 1u64
+        }
+        if b == 10u8 || b == 13u8 {
+            if b == 13u8 {
+                self.pending_cr = true
+            } else {
+                self.line += 1u64
+            }
+            if !self.in_record {
+                return .NeedMore
+            }
+            return self.finish_current_record(byte_off)
+        }
+        if !self.in_record {
+            if is_json_ws(b) {
+                return .NeedMore
+            }
+            self.in_record = true
+            self.record_bytes = 0usize
+            self.inner = JsonParser.new(self.limits)
+        }
+        self.record_bytes += 1usize
+        if self.record_bytes > self.limits.max_record_bytes {
+            self.failed = true
+            return NdjsonEvent.Error { record_idx: self.record_idx, line: self.line, byte_offset: byte_off, kind: .RecordTooLarge }
+        }
+        let ev = self.inner.feed_byte(b)
+        match ev {
+            .Error(e) => {
+                self.failed = true
+                NdjsonEvent.Error { record_idx: self.record_idx, line: self.line, byte_offset: byte_off, kind: e.kind }
+            },
+            .NeedMore => NdjsonEvent.NeedMore,
+            _ => NdjsonEvent.RecordEvent { record_idx: self.record_idx, event: ev },
+        }
+    }
+
+    @no_alloc
+    pub fn finish(mut self) -> NdjsonEvent {
+        if self.failed {
+            return NdjsonEvent.Error { record_idx: self.record_idx, line: self.line, byte_offset: self.stream_bytes, kind: .UnexpectedEof }
+        }
+        if self.in_record {
+            let off = self.stream_bytes
+            return self.finish_current_record(off)
+        }
+        NdjsonEvent.Done { total_records: self.record_idx }
+    }
+}
+
+@no_alloc
+fn skip_json_string_bytes(bytes: [u8], start: usize) -> Result<usize, JsonLocateError> {
+    let n = bytes.len()
+    let mut i = start + 1usize
+    while i < n {
+        let c = bytes[i]
+        if c == 34u8 {
+            return Ok(i + 1usize)
+        }
+        if c < 32u8 {
+            return Err(json_loc_err(bytes, i, .UnescapedControlChar))
+        }
+        if c == 92u8 {
+            if i + 1usize >= n { return Err(json_loc_err(bytes, i, .UnexpectedEof)) }
+            let e = bytes[i + 1usize]
+            if e == 117u8 {
+                if i + 6usize > n { return Err(json_loc_err(bytes, i, .InvalidUnicodeEscape)) }
+                let mut hi = 0u32
+                for j in 0usize..4usize {
+                    let d = parse_hex_digit(bytes[i + 2usize + j])
+                    if d >= 16u32 { return Err(json_loc_err(bytes, i + 2usize + j, .InvalidUnicodeEscape)) }
+                    hi = (hi << 4u32) | d
+                }
+                if hi >= 55296u32 && hi <= 56319u32 {
+                    if i + 12usize > n || bytes[i + 6usize] != 92u8 || bytes[i + 7usize] != 117u8 {
+                        return Err(json_loc_err(bytes, i, .InvalidUnicodeEscape))
+                    }
+                    let mut lo = 0u32
+                    for j in 0usize..4usize {
+                        let d = parse_hex_digit(bytes[i + 8usize + j])
+                        if d >= 16u32 { return Err(json_loc_err(bytes, i + 8usize + j, .InvalidUnicodeEscape)) }
+                        lo = (lo << 4u32) | d
+                    }
+                    if lo < 56320u32 || lo > 57343u32 {
+                        return Err(json_loc_err(bytes, i + 6usize, .InvalidUnicodeEscape))
+                    }
+                    i += 12usize
+                } else if hi >= 56320u32 && hi <= 57343u32 {
+                    return Err(json_loc_err(bytes, i, .InvalidUnicodeEscape))
+                } else {
+                    i += 6usize
+                }
+            } else if e == 34u8 || e == 92u8 || e == 47u8 || e == 98u8 || e == 102u8 || e == 110u8 || e == 114u8 || e == 116u8 {
+                i += 2usize
+            } else {
+                return Err(json_loc_err(bytes, i + 1usize, .InvalidEscape))
+            }
+        } else if c < 128u8 {
+            i += 1usize
+        } else if c >= 194u8 && c <= 223u8 {
+            if i + 1usize >= n || (bytes[i + 1usize] & 0xc0u8) != 0x80u8 {
+                return Err(json_loc_err(bytes, i, .InvalidUtf8))
+            }
+            i += 2usize
+        } else if c >= 224u8 && c <= 239u8 {
+            if i + 2usize >= n || (bytes[i + 1usize] & 0xc0u8) != 0x80u8 || (bytes[i + 2usize] & 0xc0u8) != 0x80u8 {
+                return Err(json_loc_err(bytes, i, .InvalidUtf8))
+            }
+            let cp = ((c.to_u32() & 0x0fu32) << 12u32) | ((bytes[i + 1usize].to_u32() & 0x3fu32) << 6u32) | (bytes[i + 2usize].to_u32() & 0x3fu32)
+            if cp < 0x800u32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) {
+                return Err(json_loc_err(bytes, i, .InvalidUtf8))
+            }
+            i += 3usize
+        } else if c >= 240u8 && c <= 244u8 {
+            if i + 3usize >= n || (bytes[i + 1usize] & 0xc0u8) != 0x80u8 || (bytes[i + 2usize] & 0xc0u8) != 0x80u8 || (bytes[i + 3usize] & 0xc0u8) != 0x80u8 {
+                return Err(json_loc_err(bytes, i, .InvalidUtf8))
+            }
+            let cp = ((c.to_u32() & 0x07u32) << 18u32) | ((bytes[i + 1usize].to_u32() & 0x3fu32) << 12u32) | ((bytes[i + 2usize].to_u32() & 0x3fu32) << 6u32) | (bytes[i + 3usize].to_u32() & 0x3fu32)
+            if cp < 0x10000u32 || cp > 0x10ffffu32 {
+                return Err(json_loc_err(bytes, i, .InvalidUtf8))
+            }
+            i += 4usize
+        } else {
+            return Err(json_loc_err(bytes, i, .InvalidUtf8))
+        }
+    }
+    Err(json_loc_err(bytes, n, .UnexpectedEof))
+}
+
+/// Fast single-pass `@no_alloc` RFC 8259 validator returning value count.
+/// Skips event materialization and duplicate-key tables for high-throughput validation.
+@no_alloc
+pub fn fast_validate_json(bytes: [u8], max_depth: u32) -> Result<usize, JsonLocateError> {
+    let n = bytes.len()
+    let mut stack: [u8; 64] = [0u8; 64]
+    let lim_d = if max_depth < 64u32 { max_depth.to_usize() } else { 64usize }
+    let mut depth = 0usize
+    let mut phase = 0u32 // 0=value, 1=obj_key_or_end, 2=obj_key, 3=obj_colon, 4=comma_or_end, 5=eof, 6=arr_val_or_end
+    let mut i = 0usize
+    let mut values = 0usize
+    while i < n {
+        let b = bytes[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i += 1usize
+            continue
+        }
+        if phase == 5u32 {
+            return Err(json_loc_err(bytes, i, .TrailingData))
+        }
+        if phase == 3u32 {
+            if b != 58u8 { return Err(json_loc_err(bytes, i, .UnexpectedByte)) }
+            phase = 0u32
+            i += 1usize
+            continue
+        }
+        if phase == 4u32 {
+            if b == 44u8 {
+                phase = if stack[depth - 1usize] == 1u8 { 2u32 } else { 0u32 }
+                i += 1usize
+                continue
+            }
+            let close = if stack[depth - 1usize] == 1u8 { 125u8 } else { 93u8 }
+            if b == close {
+                depth -= 1usize
+                phase = if depth == 0usize { 5u32 } else { 4u32 }
+                i += 1usize
+                continue
+            }
+            return Err(json_loc_err(bytes, i, .UnexpectedByte))
+        }
+        if phase == 1u32 && b == 125u8 {
+            depth -= 1usize
+            phase = if depth == 0usize { 5u32 } else { 4u32 }
+            i += 1usize
+            continue
+        }
+        if phase == 6u32 && b == 93u8 {
+            depth -= 1usize
+            phase = if depth == 0usize { 5u32 } else { 4u32 }
+            i += 1usize
+            continue
+        }
+        if phase == 1u32 || phase == 2u32 {
+            if b != 34u8 { return Err(json_loc_err(bytes, i, .UnexpectedByte)) }
+            i = skip_json_string_bytes(bytes, i)?
+            phase = 3u32
+            continue
+        }
+        // phase == 0: value
+        if b == 123u8 {
+            if depth >= lim_d { return Err(json_loc_err(bytes, i, .NestingLimitExceeded)) }
+            stack[depth] = 1u8
+            depth += 1usize
+            values += 1usize
+            phase = 1u32
+            i += 1usize
+        } else if b == 91u8 {
+            if depth >= lim_d { return Err(json_loc_err(bytes, i, .NestingLimitExceeded)) }
+            stack[depth] = 2u8
+            depth += 1usize
+            values += 1usize
+            phase = 6u32
+            i += 1usize
+        } else if b == 34u8 {
+            i = skip_json_string_bytes(bytes, i)?
+            values += 1usize
+            phase = if depth == 0usize { 5u32 } else { 4u32 }
+        } else if b == 116u8 {
+            if n - i < 4usize || bytes[i + 1usize] != 114u8 || bytes[i + 2usize] != 117u8 || bytes[i + 3usize] != 101u8 {
+                return Err(json_loc_err(bytes, i, .InvalidLiteral))
+            }
+            i += 4usize
+            values += 1usize
+            phase = if depth == 0usize { 5u32 } else { 4u32 }
+        } else if b == 102u8 {
+            if n - i < 5usize || bytes[i + 1usize] != 97u8 || bytes[i + 2usize] != 108u8 || bytes[i + 3usize] != 115u8 || bytes[i + 4usize] != 101u8 {
+                return Err(json_loc_err(bytes, i, .InvalidLiteral))
+            }
+            i += 5usize
+            values += 1usize
+            phase = if depth == 0usize { 5u32 } else { 4u32 }
+        } else if b == 110u8 {
+            if n - i < 4usize || bytes[i + 1usize] != 117u8 || bytes[i + 2usize] != 108u8 || bytes[i + 3usize] != 108u8 {
+                return Err(json_loc_err(bytes, i, .InvalidLiteral))
+            }
+            i += 4usize
+            values += 1usize
+            phase = if depth == 0usize { 5u32 } else { 4u32 }
+        } else if b == 45u8 || is_ascii_digit(b) {
+            if bytes[i] == 45u8 { i += 1usize }
+            if i >= n || !is_ascii_digit(bytes[i]) { return Err(json_loc_err(bytes, i, .InvalidNumber)) }
+            if bytes[i] == 48u8 {
+                i += 1usize
+            } else {
+                while i < n && is_ascii_digit(bytes[i]) { i += 1usize }
+            }
+            if i < n && bytes[i] == 46u8 {
+                i += 1usize
+                if i >= n || !is_ascii_digit(bytes[i]) { return Err(json_loc_err(bytes, i, .InvalidNumber)) }
+                while i < n && is_ascii_digit(bytes[i]) { i += 1usize }
+            }
+            if i < n && (bytes[i] == 101u8 || bytes[i] == 69u8) {
+                i += 1usize
+                if i < n && (bytes[i] == 43u8 || bytes[i] == 45u8) { i += 1usize }
+                if i >= n || !is_ascii_digit(bytes[i]) { return Err(json_loc_err(bytes, i, .InvalidNumber)) }
+                while i < n && is_ascii_digit(bytes[i]) { i += 1usize }
+            }
+            values += 1usize
+            phase = if depth == 0usize { 5u32 } else { 4u32 }
+        } else {
+            return Err(json_loc_err(bytes, i, .UnexpectedByte))
+        }
+    }
+    if depth != 0usize || phase != 5u32 {
+        return Err(json_loc_err(bytes, n, .UnexpectedEof))
+    }
+    Ok(values)
+}
+
+test "ndjson streaming resets state per record and borrowed cursor stays zero-copy" {
+    let nd = "{\"n\":1}\r\n\n{\"n\":2}\n"
+    let bytes = nd.as_bytes()
+    let mut lim = JsonLimits.strict_default()
+    lim.max_record_bytes = 8usize
+    let mut p = NdjsonParser.new(lim)
+    let mut recs = 0u64
+    for i in 0usize..bytes.len() {
+        let ev = p.feed_byte(bytes[i])
+        match ev {
+            .RecordDone { record_idx: _, record_bytes: _ } => { recs += 1u64 },
+            .Error { record_idx: _, line: _, byte_offset: _, kind: _ } => { assert false },
+            _ => {},
+        }
+        while p.has_pending() {
+            match p.drain_pending() {
+                .Error { record_idx: _, line: _, byte_offset: _, kind: _ } => { assert false },
+                _ => {},
+            }
+        }
+    }
+    match p.finish() {
+        .Done { total_records } => { assert total_records == 2u64 && recs == 2u64 },
+        _ => { assert false },
+    }
+    let src = "{\"k\":\"plain\",\"e\":\"a\\nb\"}"
+    let mut cur = JsonSliceCursor.new(src)
+    let Ok(Some(_)) = cur.next_token(src) else { assert false; return }
+    let Ok(Some(tk)) = cur.next_token(src) else { assert false; return }
+    assert cur.borrow_str(src, tk) == Some("k")
+    let Ok(Some(_)) = cur.next_token(src) else { assert false; return }
+    let Ok(Some(tv)) = cur.next_token(src) else { assert false; return }
+    assert cur.borrow_str(src, tv) == Some("plain")
+    let Ok(Some(_)) = cur.next_token(src) else { assert false; return }
+    let Ok(Some(ek)) = cur.next_token(src) else { assert false; return }
+    assert cur.borrow_str(src, ek) == Some("e")
+    let Ok(Some(_)) = cur.next_token(src) else { assert false; return }
+    let Ok(Some(ev2)) = cur.next_token(src) else { assert false; return }
+    assert ev2.needs_unescape && cur.borrow_str(src, ev2) == None
+    let Ok(vc) = fast_validate_json(src.as_bytes(), 8u32) else { assert false; return }
+    assert vc == 3usize
+    assert fast_validate_json("[]".as_bytes(), 8u32).is_ok()
+    assert fast_validate_json("[1,]".as_bytes(), 8u32).is_err()
+    assert fast_validate_json("{\"a\":1,}".as_bytes(), 8u32).is_err()
+}

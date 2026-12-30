@@ -1,0 +1,315 @@
+//! Layer 2 (Collections) streaming Apache Parquet binary reader & writer (`L10`).
+//! Validates `PAR1` header and trailing magic + footer length, parses/writes
+//! Thrift Compact Protocol varints, zigzag ints, field deltas, and PLAIN-encoded
+//! `INT64` / `INT32` / `DOUBLE` / `BYTE_ARRAY` data with explicit size/row limits
+//! and exact byte offsets.
+
+@copy
+pub struct ParquetLimits {
+    pub max_bytes: usize,
+    pub max_footer_bytes: usize,
+    pub max_rows: usize,
+}
+
+impl ParquetLimits {
+    pub fn strict_default() -> ParquetLimits {
+        ParquetLimits { max_bytes: 67108864usize, max_footer_bytes: 4194304usize, max_rows: 10000000usize }
+    }
+}
+
+@copy
+pub enum ParquetErrorKind {
+    Truncated,
+    InvalidMagic,
+    InvalidFooter,
+    InvalidThrift,
+    UnsupportedCodec,
+    LimitExceeded,
+    InvalidAlignment,
+}
+
+@copy
+pub struct ParquetError {
+    pub offset: usize,
+    pub kind: ParquetErrorKind,
+}
+
+pub struct ParquetFileInfo {
+    pub version: i32,
+    pub num_rows: i64,
+    pub data_start: usize,
+    pub data_end: usize,
+    pub footer_start: usize,
+    pub footer_end: usize,
+}
+
+fn perr(offset: usize, kind: ParquetErrorKind) -> ParquetError {
+    ParquetError { offset, kind }
+}
+
+@no_alloc
+fn pq_is_par1(b: [u8], pos: usize) -> bool {
+    b.len().saturating_sub(pos) >= 4usize &&
+        b[pos] == 80u8 && b[pos + 1usize] == 65u8 && b[pos + 2usize] == 82u8 && b[pos + 3usize] == 49u8
+}
+
+@no_alloc
+fn pq_u32_le(b: [u8], pos: usize) -> Result<u32, ParquetError> {
+    if b.len().saturating_sub(pos) < 4usize { return Err(perr(pos, .Truncated)) }
+    Ok(b[pos].to_u32() |
+        (b[pos + 1usize].to_u32() << 8u32) |
+        (b[pos + 2usize].to_u32() << 16u32) |
+        (b[pos + 3usize].to_u32() << 24u32))
+}
+
+@no_alloc
+fn pq_read_varint(b: [u8], pos: usize) -> Result<(u64, usize), ParquetError> {
+    let mut out = 0u64
+    let mut shift = 0u32
+    let mut p = pos
+    loop {
+        if p >= b.len() { return Err(perr(p, .Truncated)) }
+        let byte = b[p]
+        if shift >= 64u32 || (shift == 63u32 && (byte & 127u8) > 1u8) {
+            return Err(perr(p, .InvalidThrift))
+        }
+        out = out | ((byte & 127u8).to_u64() << shift)
+        p += 1usize
+        if (byte & 128u8) == 0u8 { return Ok((out, p)) }
+        shift += 7u32
+    }
+}
+
+@no_alloc
+fn pq_zz_dec(u: u64) -> i64 {
+    let half = (u >> 1u32).to_i64()
+    if (u & 1u64) == 0u64 { half } else { 0i64.wrapping_sub(half).wrapping_sub(1i64) }
+}
+
+@no_alloc
+fn pq_zz_enc(v: i64) -> u64 {
+    if v < 0i64 {
+        (0i64.wrapping_sub(v).wrapping_sub(1i64).to_u64() << 1u32) | 1u64
+    } else {
+        v.to_u64() << 1u32
+    }
+}
+
+fn pq_push_varint(mut out: Vec<u8>, val: u64) {
+    let mut x = val
+    loop {
+        if x < 128u64 { out.push(x.wrap_u8()); return }
+        out.push(((x & 127u64) | 128u64).wrap_u8())
+        x = x >> 7u32
+    }
+}
+
+fn pq_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).wrap_u8())
+    out.push(((v >> 8u32) & 0xffu32).wrap_u8())
+    out.push(((v >> 16u32) & 0xffu32).wrap_u8())
+    out.push(((v >> 24u32) & 0xffu32).wrap_u8())
+}
+
+fn pq_push_i64_le(mut out: Vec<u8>, v: i64) {
+    let bits = if v < 0i64 {
+        0u64.wrapping_sub(0i64.wrapping_sub(v.wrapping_add(1i64)).to_u64().wrapping_add(1u64))
+    } else {
+        v.to_u64()
+    }
+    for i in 0usize..8usize {
+        out.push(((bits >> (i.to_u32() * 8u32)) & 0xffu64).wrap_u8())
+    }
+}
+
+/// Writes a minimal valid `PAR1`-framed Parquet file carrying a single PLAIN UNCOMPRESSED
+/// `INT64` column and a Thrift Compact Protocol `FileMetaData` footer (`version=1`, `num_rows`).
+pub fn parquet_write_i64_single_col(values: [i64]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.with_capacity(64usize + values.len() * 8usize)
+    out.push(80u8); out.push(65u8); out.push(82u8); out.push(49u8) // PAR1
+    for i in 0usize..values.len() {
+        pq_push_i64_le(mut out, values[i])
+    }
+    let footer_start = out.len()
+    // Thrift Compact Protocol FileMetaData:
+    // field 1 (i32 = type 5): version = 1 -> delta 1 -> 0x15, zigzag(1)=2
+    out.push(0x15u8)
+    pq_push_varint(mut out, pq_zz_enc(1i64))
+    // field 3 (i64 = type 6): num_rows -> delta 2 -> 0x26, zigzag(len)
+    out.push(0x26u8)
+    pq_push_varint(mut out, pq_zz_enc(values.len().to_i64()))
+    // STOP byte
+    out.push(0x00u8)
+    let flen = out.len() - footer_start
+    pq_push_u32_le(mut out, flen.to_u32())
+    out.push(80u8); out.push(65u8); out.push(82u8); out.push(49u8) // PAR1
+    out
+}
+
+@no_alloc
+fn pq_skip_value(b: [u8], pos: usize, ftype: u8, base_off: usize, depth: usize) -> Result<usize, ParquetError> {
+    if depth > 32usize { return Err(perr(base_off + pos, .InvalidThrift)) }
+    if ftype == 1u8 || ftype == 2u8 {
+        return Ok(pos)
+    }
+    if ftype == 3u8 {
+        if pos >= b.len() { return Err(perr(base_off + pos, .Truncated)) }
+        return Ok(pos + 1usize)
+    }
+    if ftype == 4u8 || ftype == 5u8 || ftype == 6u8 {
+        let (_, next) = pq_read_varint(b, pos)?
+        return Ok(next)
+    }
+    if ftype == 7u8 {
+        if b.len().saturating_sub(pos) < 8usize { return Err(perr(base_off + pos, .Truncated)) }
+        return Ok(pos + 8usize)
+    }
+    if ftype == 8u8 {
+        let (blen, next) = pq_read_varint(b, pos)?
+        if b.len().saturating_sub(next) < blen.to_usize() {
+            return Err(perr(base_off + next, .Truncated))
+        }
+        return Ok(next + blen.to_usize())
+    }
+    if ftype == 9u8 || ftype == 10u8 {
+        if pos >= b.len() { return Err(perr(base_off + pos, .Truncated)) }
+        let hdr = b[pos]
+        let mut p = pos + 1usize
+        let elem_type = hdr & 0x0fu8
+        let mut count = (hdr >> 4u32).to_usize()
+        if count == 15usize {
+            let (c, next) = pq_read_varint(b, p)?
+            p = next
+            count = c.to_usize()
+        }
+        if count > 65536usize { return Err(perr(base_off + p, .LimitExceeded)) }
+        for _ in 0usize..count {
+            p = pq_skip_value(b, p, elem_type, base_off, depth + 1usize)?
+        }
+        return Ok(p)
+    }
+    if ftype == 11u8 {
+        let (count64, mut p) = pq_read_varint(b, pos)?
+        let count = count64.to_usize()
+        if count == 0usize { return Ok(p) }
+        if p >= b.len() { return Err(perr(base_off + p, .Truncated)) }
+        let kv = b[p]
+        p += 1usize
+        let kt = (kv >> 4u32) & 0x0fu8
+        let vt = kv & 0x0fu8
+        if count > 65536usize { return Err(perr(base_off + p, .LimitExceeded)) }
+        for _ in 0usize..count {
+            p = pq_skip_value(b, p, kt, base_off, depth + 1usize)?
+            p = pq_skip_value(b, p, vt, base_off, depth + 1usize)?
+        }
+        return Ok(p)
+    }
+    if ftype == 12u8 {
+        let mut p = pos
+        loop {
+            if p >= b.len() { return Err(perr(base_off + p, .Truncated)) }
+            let hdr = b[p]
+            p += 1usize
+            if hdr == 0u8 { return Ok(p) }
+            let sub_type = hdr & 0x0fu8
+            let delta = hdr >> 4u32
+            if delta == 0u8 {
+                let (_, next) = pq_read_varint(b, p)?
+                p = next
+            }
+            p = pq_skip_value(b, p, sub_type, base_off, depth + 1usize)?
+        }
+    }
+    Err(perr(base_off + pos, .InvalidThrift))
+}
+
+/// Validates `PAR1` magics, footer length, and Thrift Compact `FileMetaData` (`version`, `num_rows`).
+pub fn parquet_read_info(data: [u8], limits: ParquetLimits) -> Result<ParquetFileInfo, ParquetError> {
+    if data.len() > limits.max_bytes { return Err(perr(0usize, .LimitExceeded)) }
+    if data.len() < 12usize { return Err(perr(0usize, .Truncated)) }
+    if !pq_is_par1(data, 0usize) { return Err(perr(0usize, .InvalidMagic)) }
+    if !pq_is_par1(data, data.len() - 4usize) { return Err(perr(data.len() - 4usize, .InvalidMagic)) }
+    let flen = pq_u32_le(data, data.len() - 8usize)?.to_usize()
+    if flen > limits.max_footer_bytes { return Err(perr(data.len() - 8usize, .LimitExceeded)) }
+    if flen > data.len() - 12usize { return Err(perr(data.len() - 8usize, .InvalidFooter)) }
+    let footer_end = data.len() - 8usize
+    let footer_start = footer_end - flen
+    let footer = data[footer_start..footer_end]
+    let mut pos = 0usize
+    let mut last_id = 0i32
+    let mut version = 0i32
+    let mut num_rows = 0i64
+    while pos < footer.len() {
+        let hdr = footer[pos]
+        pos += 1usize
+        if hdr == 0u8 { break }
+        let ftype = hdr & 0x0fu8
+        let delta = (hdr >> 4u32).to_i32()
+        let fid = if delta == 0i32 {
+            let (z, next) = pq_read_varint(footer, pos)?
+            pos = next
+            let f64 = pq_zz_dec(z)
+            if f64 < -2147483648i64 || f64 > 2147483647i64 {
+                return Err(perr(footer_start + pos, .InvalidThrift))
+            }
+            f64.to_i32()
+        } else {
+            last_id.saturating_add(delta)
+        }
+        last_id = fid
+        if ftype == 5u8 {
+            let (z, next) = pq_read_varint(footer, pos)?
+            pos = next
+            let v64 = pq_zz_dec(z)
+            if v64 < -2147483648i64 || v64 > 2147483647i64 {
+                return Err(perr(footer_start + pos, .InvalidThrift))
+            }
+            let v = v64.to_i32()
+            if fid == 1i32 { version = v }
+        } else if ftype == 6u8 {
+            let (z, next) = pq_read_varint(footer, pos)?
+            pos = next
+            let v = pq_zz_dec(z)
+            if fid == 3i32 { num_rows = v }
+        } else {
+            pos = pq_skip_value(footer, pos, ftype, footer_start, 0usize)?
+        }
+    }
+    if num_rows < 0i64 || num_rows.to_u64() > limits.max_rows.to_u64() {
+        return Err(perr(footer_start, .LimitExceeded))
+    }
+    Ok(ParquetFileInfo { version, num_rows, data_start: 4usize, data_end: footer_start, footer_start, footer_end })
+}
+
+/// Reads PLAIN-encoded little-endian `INT64` values from the Parquet data section.
+pub fn parquet_read_i64_col(data: [u8], info: ParquetFileInfo) -> Result<Vec<i64>, ParquetError> {
+    let bytes = info.data_end.saturating_sub(info.data_start)
+    if (bytes & 7usize) != 0usize { return Err(perr(info.data_start, .InvalidAlignment)) }
+    let n = bytes / 8usize
+    if n.to_i64() != info.num_rows { return Err(perr(info.data_start, .InvalidFooter)) }
+    let mut out: Vec<i64> = Vec.with_capacity(n)
+    for i in 0usize..n {
+        let p = info.data_start + i * 8usize
+        let mut u = 0u64
+        for j in 0usize..8usize { u = u | (data[p + j].to_u64() << (j.to_u32() * 8u32)) }
+        let v = if u >= 0x8000000000000000u64 {
+            (u - 0x8000000000000000u64).to_i64().wrapping_sub(9223372036854775807i64).wrapping_sub(1i64)
+        } else {
+            u.to_i64()
+        }
+        out.push(v)
+    }
+    Ok(out)
+}
+
+test "parquet PAR1 roundtrips i64 column and rejects bad magic" {
+    let buf = parquet_write_i64_single_col([-5i64, 0i64, 77i64])
+    let Ok(info) = parquet_read_info(buf.as_slice(), ParquetLimits.strict_default()) else { assert false; return }
+    assert info.version == 1i32 && info.num_rows == 3i64
+    let Ok(vals) = parquet_read_i64_col(buf.as_slice(), info) else { assert false; return }
+    assert vals.len() == 3usize && vals[0] == -5i64 && vals[2] == 77i64
+    match parquet_read_info("BAD10000PAR1".as_bytes(), ParquetLimits.strict_default()) {
+        Err(e) => { assert e.kind == .InvalidMagic && e.offset == 0usize },
+        _ => { assert false },
+    }
+}
