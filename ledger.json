@@ -310,6 +310,15 @@
   }
  },
  "active": {
+  "B02": {
+   "agent": "b02-builder",
+   "branch": "v0.1.0/work/B02-make-builds-scale-with-the-edit",
+   "since": "2026-12-30T06:49:08Z",
+   "until": "2026-12-30T18:49:08Z",
+   "writes": [
+    "crates/slime-lsp/src/server.rs"
+   ]
+  },
   "D02": {
    "agent": "d02-builder",
    "branch": "v0.1.0/work/D02-make-everyday-syntax-effortless",
