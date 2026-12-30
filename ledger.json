@@ -820,6 +820,16 @@
    "reviewer": "s07-reviewer",
    "second": "s07-second-reviewer"
   },
+  "T07": {
+   "at": "2026-12-30T18:10:34Z",
+   "author": "t07-builder",
+   "commit": "9e00c010c9a2fc42387e48be51a8993e11731efd",
+   "evidence": "docs/v0.1.0/evidence/orders/T07/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: release >= 90% native DWARF recovery across 100 programs with composite types on every OS (slime-llvm/src/debug.rs emits scalar DIBasicType only; LLVM -O2 folds calc(21) to 6-byte ret i64 56 -> nt.slime 1/6=16.7%, reviewer fixture 2/7=28.6%, 0 __slime_ leaks); 100-program every-line visibility across maps/ids/tasks (current dev 100-program test checks one line with struct/enum/array/i64 only); apps/slime_editor DAP wiring; Q08 50 ms hot-swap budget; macOS ARM64/x86-64, Windows x86-64, and Linux ARM64 verification deferred per #840",
+   "reviewer": "t07-reviewer",
+   "second": "t07-second-reviewer"
+  },
   "V03": {
    "at": "2026-12-30T15:35:56Z",
    "author": "v03-builder",
@@ -890,44 +900,6 @@
     "runtime/slime-rt-store/parts/slime_store/06_v1_recording_commit_faults.inc",
     "runtime/slime-rt-store/slime_cap_db.c",
     "runtime/slime-rt-store/slime_store.c"
-   ]
-  },
-  "T07": {
-   "agent": "t07-builder",
-   "branch": "v0.1.0/work/T07-debug-a-running-system-at-source-level",
-   "commit": "c735fdaa3d0b8520fa5f7c9c1be5d01e2ff43720",
-   "evidence": "docs/v0.1.0/evidence/orders/T07/README.md",
-   "returned": "Round 2 verified 12/12 R1 blind tests + 4/5 R2 blind tests + clippy 0w + docs 95/95 + 0 __slime_ leaks; 1 live Round 2 regression in live_dap.rs:1577-1595 (slime/inspectKernel step:true infinite-loops on KernelStepOutcome::Barrier because step_cursor tracks stmt_index instead of step_one() call count). Also please align with @coordinator on --missed + --second reviewer for release DWARF >=90%.",
-   "since": "2026-12-30T17:01:57Z",
-   "submitted": "2026-12-30T18:04:11Z",
-   "writes": [
-    "Cargo.lock",
-    "crates/slime-cli/src/commands/dap/mod.rs",
-    "crates/slime-cli/src/debugging.rs",
-    "crates/slime-cli/src/dev_host.rs",
-    "crates/slime-cli/src/live_debug.rs",
-    "crates/slime-cli/src/main.rs",
-    "crates/slime-cli/src/v05_cli.rs",
-    "crates/slime-cli/tests/golden/commands/dap/help.txt",
-    "crates/slime-cli/tests/golden/commands/dap/json.txt",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-cli/tests/t07_live_debugger.rs",
-    "crates/slime-debug/Cargo.toml",
-    "crates/slime-debug/src/dap.rs",
-    "crates/slime-debug/src/hot_swap.rs",
-    "crates/slime-debug/src/json.rs",
-    "crates/slime-debug/src/lib.rs",
-    "crates/slime-debug/src/live_dap.rs",
-    "crates/slime-debug/src/opt_visibility.rs",
-    "crates/slime-debug/src/values.rs",
-    "crates/slime-debug/tests/t07_debugger.rs",
-    "crates/slime-llvm/src/debug.rs",
-    "crates/slime-vm/src/debugger.rs",
-    "crates/slime-vm/src/gpu/debugger.rs",
-    "crates/slime-vm/src/gpu/exec.rs",
-    "crates/slime-vm/src/gpu/mod.rs",
-    "crates/slime-vm/src/lib.rs",
-    "docs/v0.1.0/evidence/orders/T07"
    ]
   },
   "Y04": {
