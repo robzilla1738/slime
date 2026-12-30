@@ -109,7 +109,7 @@ static void append_live_frames_enc(void) {
 static void init_live_archive_locked(void) {
     close_live_archive(0);
     s_live_path[0] = '\0';
-    if (s_rec_mode != 2 || s_retention_enabled) return;
+    if (s_mm_base || s_rec_tier != 0 || s_rec_mode != 2 || s_retention_enabled) return;
     struct stat st;
     if (lstat(s_out_path, &st) == 0 && !S_ISREG(st.st_mode)) return;
     /* Write crash-readable checkpoint to <out>.live so SIGKILL never leaves
@@ -166,6 +166,7 @@ static void flush_archive_locked(void) {
     close_live_archive(0);
     if (s_rec_flushed || !s_rec_enabled) return;
     s_rec_flushed = 1;
+    if (s_mm_base) { mm_ring_close(); return; }
     if (s_rec_mode == 1 && !s_rec_failed) return;
 
     /* A process may flush before the connection close callback. */
@@ -525,7 +526,7 @@ static void rec_enqueue(
                        op == REC_OP_ATTACH_DB || op == REC_OP_FINISH ||
                        op == REC_OP_HEAP_INVALID || need > REC_TLS_RAW_BYTES ||
                        (op == REC_OP_STORE && event_kind == SLIME_EV_HANDLE_CLOSE &&
-                        meta && (meta->stmt != 0u || meta->tx == 0u)));
+                        meta && meta->tx == 0u));
     int need_heap_flush = (op == REC_OP_NET_READ || op == REC_OP_NET_WRITE);
     if (!force_flush) {
         uint64_t epoch = atomic_load_explicit(&s_q_epoch, memory_order_acquire);
@@ -675,7 +676,19 @@ static void *encoder_main(void *arg) {
         pthread_mutex_lock(&s_q_mu);
         while ((!s_q_head || (!s_q_woken && s_q_queued_bytes < s_q_watermark_bytes))
                && !s_q_stop && s_q_flush_done >= s_q_flush_req) {
-            pthread_cond_wait(&s_q_not_empty, &s_q_mu);
+            if (s_mm_base) {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += 50000000L;
+                if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+                int rc = pthread_cond_timedwait(&s_q_not_empty, &s_q_mu, &ts);
+                if (rc == ETIMEDOUT) {
+                    if (!s_q_head && s_q_cur && s_q_cur->used > 0u) { rec_push_slab_locked(s_q_cur); s_q_cur = NULL; }
+                    if (s_q_head) { s_q_woken = 1; break; }
+                }
+            } else {
+                pthread_cond_wait(&s_q_not_empty, &s_q_mu);
+            }
         }
         if (s_q_head) {
             rec_slab_t *s = s_q_head;
@@ -814,6 +827,7 @@ static void on_exit_flush(void) {
     s_q_queued_bytes = 0u;
     s_q_woken = 0;
     s_rec_enabled = 0;
+    mm_ring_close();
     close_live_archive(0);
     pthread_mutex_unlock(&s_life_mu);
 }

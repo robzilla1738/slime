@@ -29,6 +29,7 @@
 #include <sys/file.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -40,6 +41,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#endif
 
 #define SLIME_REC_MAX_BYTES (16u * 1024u * 1024u)
 /* The 64 MiB archive reader also reserves up to 16 MiB for its header. */
@@ -167,20 +171,18 @@ static uint64_t fnv1a64(const uint8_t *data, size_t len) {
     return fnv1a64_update(0xcbf29ce484222325ULL, data, len);
 }
 
-#ifdef SLIME_CAP_DB_ACTIVE
-static uint16_t rd_u16_le(const uint8_t *p) {
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
-}
-
-static uint32_t rd_u32_le(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
-        | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
 static uint64_t rd_u64_le(const uint8_t *p) {
     uint64_t v = 0u;
     for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i] << (i * 8));
     return v;
+}
+#ifdef SLIME_CAP_DB_ACTIVE
+static uint16_t rd_u16_le(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+static uint32_t rd_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
+        | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 #endif
 
@@ -552,5 +554,10 @@ static inline void init_adaptive_mutex(pthread_mutex_t *mu) {
 #endif
 static size_t s_frame_budget = SLIME_REC_MAX_BYTES;
 static size_t s_event_budget = SIZE_MAX;
+static int s_rec_tier = 0; /* 0=complete, 1=flight_history, 2=counters */
+static size_t s_ring_bytes = 0u;
+static size_t s_sample_every = 1u;
+static int s_compress_content = 1;
+static uint64_t s_ring_ev_seen = 0u;
 static char s_out_path[1024];
 static char s_incomplete_reason[128];

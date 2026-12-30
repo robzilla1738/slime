@@ -248,3 +248,102 @@ fn cli_rewind_recovers_torn_wrapped_slmrng01_ring() {
     assert_eq!(scope.get("crash_dump").and_then(Json::as_bool), Some(true));
     assert!(scope.get("corrupt_tail_bytes").and_then(Json::as_u64).unwrap_or(0) > 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn native_shop_flight_history_mmap_ring_survives_sigkill_and_wraps() {
+    let dir = TempDir::new("shop_mmap_ring");
+    let root = repo_root();
+    let out_dir = dir.path().join("bin");
+    let shop_src = root.join("apps/slime_shop/server/main.slime");
+    let build = Command::new(slime_bin())
+        .args([
+            "build",
+            shop_src.to_str().expect("src"),
+            "--backend",
+            "native",
+            "--release",
+            "--record-runtime",
+            "-o",
+            out_dir.to_str().expect("out"),
+        ])
+        .output()
+        .expect("build shop --record-runtime");
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let bin = out_dir.join("main");
+
+    // 1. Real MAP_SHARED SLMRNG01 ring with forced wrap (ring_bytes = 8192) surviving SIGKILL.
+    let db = dir.path().join("ring.db");
+    let ring_path = dir.path().join("flight.slimering");
+    let pol = dir.path().join("ring.toml");
+    fs::write(
+        &pol,
+        "[record]\nmode = \"all\"\ntier = \"flight_history\"\n[limits]\nring_bytes = 8192\n",
+    )
+    .expect("write ring.toml");
+    let mut child = Command::new(&bin)
+        .args(["--db", db.to_str().unwrap(), "--port", "0"])
+        .env("SLIME_GRANT_NET", "loopback")
+        .env("SLIME_GRANT_DB", &db)
+        .env("SLIME_RECORD_OUT", &ring_path)
+        .env("SLIME_RECORD_POLICY", &pol)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn shop ring");
+    let port = wait_port(child.stdout.as_mut().expect("stdout"));
+    for id in 1u32..=40u32 {
+        let body = format!("{{\"id\":{id},\"sku\":101,\"qty\":1}}");
+        let req = format!(
+            "POST /checkout HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nX-Private: RING_SECRET_{id}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = http_send(port, &req);
+        assert!(resp.starts_with("HTTP/1.1 201") || resp.starts_with("HTTP/1.1 409"), "{resp}");
+    }
+    // Wait briefly (>50ms encoder timedwait) then deliver uncatchable SIGKILL!
+    std::thread::sleep(Duration::from_millis(200));
+    let _ = Command::new("kill").args(["-KILL", &child.id().to_string()]).status();
+    let _ = child.wait().expect("wait shop ring");
+    let ring_bytes = fs::read(&ring_path).expect("read flight.slimering");
+    assert_eq!(ring_bytes.len(), 256 + 8192, "ring must stay strictly bounded");
+    let rec = slime_replay::recover_ring(&ring_bytes).expect("recover native SLMRNG01 ring");
+    assert!(!rec.events.is_empty(), "expected recovered events in SLMRNG01 ring");
+    assert!(rec.uncovered_head.is_some(), "expected ring wrap to report uncovered_head");
+    assert!(!rec.complete);
+    let raw_txt = String::from_utf8_lossy(&ring_bytes);
+    assert!(!raw_txt.contains("RING_SECRET_"), "secret leaked into mmap ring");
+    for ev in &rec.events {
+        assert!(!ev.payload.to_compact().contains("RING_SECRET_"));
+    }
+
+    // 2. Counters tier retains zero event frames and reports counters_only explicitly.
+    let db_c = dir.path().join("cnt.db");
+    let arc_c = dir.path().join("cnt.slimerun");
+    let pol_c = dir.path().join("cnt.toml");
+    fs::write(&pol_c, "[record]\nmode = \"all\"\ntier = \"counters\"\n").expect("write cnt.toml");
+    let mut child_c = Command::new(&bin)
+        .args(["--db", db_c.to_str().unwrap(), "--port", "0"])
+        .env("SLIME_GRANT_NET", "loopback")
+        .env("SLIME_GRANT_DB", &db_c)
+        .env("SLIME_RECORD_OUT", &arc_c)
+        .env("SLIME_RECORD_POLICY", &pol_c)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn shop counters");
+    let port_c = wait_port(child_c.stdout.as_mut().expect("stdout"));
+    let body = "{\"id\":1,\"sku\":101,\"qty\":1}";
+    let req = format!(
+        "POST /checkout HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = http_send(port_c, &req);
+    let _ = Command::new("kill").args(["-TERM", &child_c.id().to_string()]).status();
+    let _ = child_c.wait().expect("wait shop counters");
+    let cnt_arch = RequestArchive::decode(&fs::read(&arc_c).expect("read cnt.slimerun")).expect("decode");
+    assert!(!cnt_arch.header.complete);
+    assert_eq!(cnt_arch.header.incomplete_reason.as_deref(), Some("counters_only"));
+    assert!(cnt_arch.events.is_empty());
+    assert!(cnt_arch.header.dropped_events > 0);
+}

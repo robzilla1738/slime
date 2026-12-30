@@ -95,6 +95,7 @@ void slime_runtime_record_init(int argc, char **argv) {
     }
     s_frame_budget = SLIME_REC_MAX_BYTES;
     s_event_budget = SIZE_MAX;
+    s_rec_tier = 0; s_ring_bytes = 0u; s_sample_every = 1u; s_compress_content = 1; s_ring_ev_seen = 0u;
     pthread_mutex_lock(&s_pub_mu);
     memset(s_public_labels, 0, sizeof(s_public_labels));
     memset(s_public_labels_cold, 0, sizeof(s_public_labels_cold));
@@ -156,7 +157,17 @@ void slime_runtime_record_init(int argc, char **argv) {
     memset(s_pending, 0, sizeof(s_pending));
 
     rec_sync_queue_limits(s_frame_budget);
+    size_t out_len = strlen(out);
+    int want_ring = s_rec_tier == 1 || s_ring_bytes > 0u ||
+        (out_len >= 10u && !strcasecmp(out + out_len - 10u, ".slimering"));
+    if (want_ring && !mm_ring_open(out, s_ring_bytes ? s_ring_bytes : (32u * 1024u * 1024u))) {
+        s_rec_enabled = 0;
+        fputs("slime: recording disabled, mmap ring open failed\n", stderr);
+        pthread_mutex_unlock(&s_life_mu);
+        return;
+    }
     pthread_mutex_lock(&s_q_mu);
+    if (s_mm_base) s_q_watermark_bytes = REC_SLAB_BYTES;
     s_q_free = NULL;
     s_q_cur = NULL;
     s_q_head = s_q_tail = NULL;
@@ -169,6 +180,7 @@ void slime_runtime_record_init(int argc, char **argv) {
     atomic_fetch_add_explicit(&s_q_epoch, 1u, memory_order_release);
     init_live_archive_locked();
     if (pthread_create(&s_enc_thread, NULL, encoder_main, NULL) != 0) {
+        mm_ring_close();
         close_live_archive(1);
         s_q_active = 0;
         pthread_mutex_unlock(&s_q_mu);
@@ -189,7 +201,7 @@ void slime_runtime_record_init(int argc, char **argv) {
 
     atomic_store_explicit(&slime_record_enabled, 1, memory_order_seq_cst);
     atomic_store_explicit(&slime_record_events_active, 1, memory_order_seq_cst);
-    sync_heap_active_locked(1, 0, 0);
+    sync_heap_active_locked(s_rec_tier == 0, 0, 0);
     pthread_once(&s_atexit_once, register_atexit_once);
     pthread_mutex_unlock(&s_life_mu);
 }

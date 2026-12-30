@@ -23,6 +23,7 @@ pub const RING_FLAG_COMPLETE: u16 = 2;
 pub const RING_FLAG_CRASH_DUMP: u16 = 4;
 
 const REC_TAG_BATCH: u8 = 1;
+const REC_TAG_JSON_EVENT: u8 = 2;
 const REC_FLAG_LZ: u8 = 1;
 const WRAP_MARKER: u32 = u32::MAX;
 const ENTRY_DICT: u8 = 1;
@@ -413,7 +414,7 @@ pub fn recover_ring(buf: &[u8]) -> Result<RecoveredRing, String> {
         let mut csum_in = Vec::with_capacity(8 + body.len());
         csum_in.extend_from_slice(&rhdr[0..8]);
         csum_in.extend_from_slice(body);
-        if tag != REC_TAG_BATCH || fnv1a64(&csum_in) != want_csum {
+        if (tag != REC_TAG_BATCH && tag != REC_TAG_JSON_EVENT) || fnv1a64(&csum_in) != want_csum {
             corrupt_tail_bytes = header.write_pos - pos;
             complete = false;
             break;
@@ -430,13 +431,38 @@ pub fn recover_ring(buf: &[u8]) -> Result<RecoveredRing, String> {
         } else {
             body.to_vec()
         };
-        match decode_batch_payload(&raw, header.base_ns) {
-            Ok(mut batch_events) => events.append(&mut batch_events),
-            Err(_) => {
+        if tag == REC_TAG_BATCH {
+            match decode_batch_payload(&raw, header.base_ns) {
+                Ok(mut batch_events) => events.append(&mut batch_events),
+                Err(_) => {
+                    corrupt_tail_bytes = header.write_pos - pos;
+                    complete = false;
+                    break;
+                }
+            }
+        } else if tag == REC_TAG_JSON_EVENT {
+            let Ok(text) = std::str::from_utf8(&raw) else {
                 corrupt_tail_bytes = header.write_pos - pos;
                 complete = false;
                 break;
+            };
+            let Ok(val) = crate::mini_json::parse(text) else {
+                corrupt_tail_bytes = header.write_pos - pos;
+                complete = false;
+                break;
+            };
+            match RequestEvent::from_json(&val) {
+                Ok(ev) => events.push(ev),
+                Err(_) => {
+                    corrupt_tail_bytes = header.write_pos - pos;
+                    complete = false;
+                    break;
+                }
             }
+        } else {
+            corrupt_tail_bytes = header.write_pos - pos;
+            complete = false;
+            break;
         }
         pos += rec_len as u64;
     }
