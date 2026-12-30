@@ -182,6 +182,27 @@ impl<'a> Parser<'a> {
             TokenKind::Mod => ItemKind::Mod(self.parse_mod_item()),
             TokenKind::Use => ItemKind::Use(self.parse_use_item()),
             TokenKind::Fn => ItemKind::Fn(self.parse_fn_item(true)),
+            TokenKind::Ident(ref kw)
+                if kw == "derive" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::Fn) =>
+            {
+                let kw_tok = self.bump(); // contextual `derive`
+                let mut attrs_with_derive = attrs;
+                attrs_with_derive.push(Attribute {
+                    name: Ident::new("derive_fn", kw_tok.span),
+                    has_parens: false,
+                    args: Vec::new(),
+                    span: kw_tok.span,
+                });
+                let kind = ItemKind::Fn(self.parse_fn_item(true));
+                let span = start.merge(self.prev_span());
+                return Item {
+                    docs,
+                    attrs: attrs_with_derive,
+                    vis,
+                    kind,
+                    span,
+                };
+            }
             TokenKind::Struct => ItemKind::Struct(self.parse_struct_item(false)),
             TokenKind::Ident(_) if self.is_view_struct_start() => {
                 let _ = self.bump(); // contextual `view`

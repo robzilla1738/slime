@@ -5,7 +5,10 @@
 //! - Application host contract ([`AppDescriptor`]) via [`generate_app_descriptor`].
 
 mod app_descriptor;
+pub mod comptime_eval;
+mod comptime_layout;
 pub mod compute_graph;
+pub mod expand;
 mod gpu;
 pub mod gpu_from_mir;
 mod interop_lower;
@@ -73,6 +76,61 @@ pub(crate) fn current_user_cap_io_mode() -> UserCapIoMode {
     USER_CAP_IO_MODE.with(std::cell::Cell::get)
 }
 
+#[derive(Clone, Default)]
+struct DeclaredResources {
+    default: Option<std::collections::BTreeSet<String>>,
+    by_file: Vec<(FileId, std::collections::BTreeSet<String>)>,
+}
+
+thread_local! {
+    static DECLARED_RESOURCES: std::cell::RefCell<DeclaredResources> =
+        const { std::cell::RefCell::new(DeclaredResources {
+            default: None,
+            by_file: Vec::new(),
+        }) };
+}
+
+/// Runs `f` with the manifest-declared `resources` allowlist active for `comptime { ... }`
+/// evaluations, restoring the previous allowlist on exit.
+pub fn with_declared_resources<R>(
+    resources: Option<std::collections::BTreeSet<String>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    with_declared_resources_by_file(Vec::new(), resources, f)
+}
+
+/// Runs `f` with per-file (per-package) `resources` allowlists active for `comptime { ... }`
+/// evaluations, falling back to `default` for files without an explicit entry.
+pub fn with_declared_resources_by_file<R>(
+    by_file: Vec<(FileId, std::collections::BTreeSet<String>)>,
+    default: Option<std::collections::BTreeSet<String>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Guard(DeclaredResources);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            DECLARED_RESOURCES.with(|r| *r.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let next = DeclaredResources { default, by_file };
+    let prev = DECLARED_RESOURCES.with(|r| std::mem::replace(&mut *r.borrow_mut(), next));
+    let _guard = Guard(prev);
+    f()
+}
+
+pub(crate) fn current_declared_resources_for(
+    file: FileId,
+) -> Option<std::collections::BTreeSet<String>> {
+    DECLARED_RESOURCES.with(|r| {
+        let g = r.borrow();
+        g.by_file
+            .iter()
+            .find(|(fid, _)| *fid == file)
+            .map(|(_, s)| s.clone())
+            .or_else(|| g.default.clone())
+    })
+}
+
 use slime_check::{CheckResult, PointerWidth};
 use slime_diagnostics::{Diagnostic, FileId};
 use slime_hir::{lower_module_for_target, HirModule, ModuleId};
@@ -124,19 +182,33 @@ pub fn compile_source_for_target_with_edition(
     pointer_width: PointerWidth,
     edition: slime_syntax::Edition,
 ) -> Result<(HirModule, CheckResult), Vec<Diagnostic>> {
-    let parsed = slime_syntax::parse_with_edition(FileId(0), source, edition);
+    let expanded = expand::expand_source(
+        source,
+        pointer_width,
+        edition,
+        None,
+        None,
+        comptime_eval::ComptimeLimits::default(),
+    )?;
+    let parsed = slime_syntax::parse_with_edition(FileId(0), &expanded.source, edition);
     if parsed.diagnostics.has_errors() {
-        return Err(parsed.diagnostics.into_vec());
+        return Err(expand::remap_expanded_diagnostics(
+            &expanded,
+            parsed.diagnostics.into_vec(),
+        ));
     }
     let hir = lower_module_for_target(ModuleId(0), &parsed.module, pointer_width);
     let mut hir_diags = hir.diagnostics.as_slice().to_vec();
     slime_hir::check_unresolved_imports(&hir, &mut hir_diags);
     if hir_diags.iter().any(|d| d.severity == slime_diagnostics::Severity::Error) {
-        return Err(hir_diags);
+        return Err(expand::remap_expanded_diagnostics(&expanded, hir_diags));
     }
     let check = slime_check::check_module_for_target_with_edition(&hir, pointer_width, edition);
     if check.diagnostics.has_errors() {
-        return Err(check.diagnostics.into_vec());
+        return Err(expand::remap_expanded_diagnostics(
+            &expanded,
+            check.diagnostics.into_vec(),
+        ));
     }
     Ok((hir, check))
 }

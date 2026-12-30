@@ -482,15 +482,21 @@ impl Formatter {
                 kind,
                 body,
             } => {
-                self.out.push_str("comptime for ");
-                self.out.push_str(&binder.name);
-                self.out.push_str(" in ");
-                self.fmt_type(target);
-                self.out.push_str(match kind {
-                    ReflectKind::Fields => ".fields ",
-                    ReflectKind::Variants => ".variants ",
-                });
-                self.fmt_block(body);
+                if *kind == ReflectKind::Block {
+                    self.out.push_str("comptime ");
+                    self.fmt_block(body);
+                } else {
+                    self.out.push_str("comptime for ");
+                    self.out.push_str(&binder.name);
+                    self.out.push_str(" in ");
+                    self.fmt_type(target);
+                    self.out.push_str(match kind {
+                        ReflectKind::Fields => ".fields ",
+                        ReflectKind::Variants => ".variants ",
+                        ReflectKind::Block => unreachable!(),
+                    });
+                    self.fmt_block(body);
+                }
             }
             ExprKind::Error => self.out.push_str("/* error */"),
         }
