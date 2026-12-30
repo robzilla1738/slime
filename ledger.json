@@ -681,6 +681,16 @@
    "reviewer": "c01-reviewer",
    "second": "c01-second-reviewer"
   },
+  "C05": {
+   "at": "2026-12-30T17:04:26Z",
+   "author": "c05-builder",
+   "commit": "01c9feb5d90226d73256f49cb7a672f5ee591d8c",
+   "evidence": "docs/v0.1.0/evidence/orders/C05/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: std/map.slime:27 erase_index full 4-loop body not proved directly (map.erase_index_invariants and map.insert_lookup_frame prove inline extracted models model:std/map.slime); slime-verify is standalone and not yet wired into slime-cli/slime-check; Shop::commit_checkout (linear take) and unbounded Vec.sum() (split_cents returns honest unsupported) not proved; PostconditionViolated emits assert false rather than runnable ghost assertions and symbolic ring overflow (control_fail.ring_head_plus_count_overflow, len=13835058055282163712) has replay_confirmed=false; Round 3 macOS ARM64 end-to-end Z3 rerun (held per #840), z3 in Linux slime-v010-base, Windows x86-64/Linux ARM64/macOS x86-64, quiet-host <=2.0% paired timing, and full A01/A03 campaigns remain open",
+   "reviewer": "c05-reviewer",
+   "second": "c05-second-reviewer"
+  },
   "C06": {
    "at": "2026-12-30T16:41:16Z",
    "author": "c06-builder",
@@ -883,24 +893,6 @@
   }
  },
  "review": {
-  "C05": {
-   "agent": "c05-builder",
-   "branch": "v0.1.0/work/C05-prove-your-own-code-one-step-at-a-time",
-   "commit": "6345d0c479103e3e6a8f1f6a5b02fe335bdee771",
-   "evidence": "docs/v0.1.0/evidence/orders/C05/README.md",
-   "returned": "Round 2 verified all 11 Round 1 defects fixed at 8bc4d688, but caught 2 new critical false-Proved soundness bugs introduced in 66a7ba51 (confirmed with Z3 5.5.0 on exact dumped SMT2): (1) smt.rs:942/1107 inclusive for..= exit guard uses !(var <= end) contradicting var <= end, proving 255u8 == 123u8 non-vacuously (unsat/sat); (2) smt_int.rs:1215-1253 ignores match arm.guard completely, proving unreachable arm 99u64 non-vacuously (unsat/sat).",
-   "since": "2026-12-30T15:40:41Z",
-   "submitted": "2026-12-30T17:00:40Z",
-   "writes": [
-    "crates/slime-syntax/src/ast.rs",
-    "crates/slime-syntax/src/format/item.rs",
-    "crates/slime-syntax/src/forms/contracts",
-    "crates/slime-syntax/src/forms/item/functions.rs",
-    "crates/slime-syntax/src/incremental/relocate.rs",
-    "crates/slime-verify",
-    "std/verify.slime"
-   ]
-  },
   "D09": {
    "agent": "d09-builder",
    "branch": "v0.1.0/work/D09-pictures-fonts-sound-and-video-files",
