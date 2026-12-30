@@ -17,9 +17,11 @@ use slime_gpu::{
     GpuResourceBinding, GpuResourceTarget,
 };
 use slime_hir::{
-    DefId, HirBlock, HirCallArg, HirExpr, HirExprKind, HirFn, HirModule, HirStmtKind, LocalId,
-    Resolution, StorageAccess,
+    DefId, HirBlock, HirCallArg, HirExpr, HirExprKind, HirFn, HirModule, HirPatternKind,
+    HirStmtKind, LocalId, Resolution, StorageAccess,
 };
+use slime_syntax::ast::Literal;
+use slime_syntax::token::IntBase;
 
 use crate::ty::{Ty, TypeCtx};
 
@@ -58,9 +60,10 @@ pub fn check_gpu_dispatches(
             local_types,
             tctx,
             diagnostics,
-            exclusivity: GpuBindingExclusivity::new(),
+            state: FlowState::default(),
             plans: Vec::new(),
             buffer_names: HashMap::new(),
+            emit_plans: true,
         };
         checker.visit_block(body);
         if !checker.plans.is_empty() {
@@ -68,7 +71,7 @@ pub fn check_gpu_dispatches(
             let mut ids: Vec<_> = checker.buffer_names.keys().copied().collect();
             ids.sort_unstable();
             for bid in ids {
-                let mask = checker.exclusivity.gpu_dirty_mask(bid);
+                let mask = checker.state.exclusivity.gpu_dirty_mask(bid);
                 if !mask.is_clean() {
                     gpu_dirty_masks.push((checker.buffer_names[&bid].clone(), mask));
                 }
@@ -86,9 +89,10 @@ pub fn check_gpu_dispatches(
             local_types,
             tctx,
             diagnostics,
-            exclusivity: GpuBindingExclusivity::new(),
+            state: FlowState::default(),
             plans: Vec::new(),
             buffer_names: HashMap::new(),
+            emit_plans: true,
         };
         checker.visit_block(&t.body);
         if !checker.plans.is_empty() {
@@ -96,7 +100,7 @@ pub fn check_gpu_dispatches(
             let mut ids: Vec<_> = checker.buffer_names.keys().copied().collect();
             ids.sort_unstable();
             for bid in ids {
-                let mask = checker.exclusivity.gpu_dirty_mask(bid);
+                let mask = checker.state.exclusivity.gpu_dirty_mask(bid);
                 if !mask.is_clean() {
                     gpu_dirty_masks.push((checker.buffer_names[&bid].clone(), mask));
                 }
@@ -111,14 +115,98 @@ pub fn check_gpu_dispatches(
     schedules
 }
 
+#[derive(Clone, Default)]
+struct FlowState {
+    exclusivity: GpuBindingExclusivity,
+    pending_reads: Vec<GpuResourceTarget>,
+    pending_writes: Vec<GpuResourceTarget>,
+    in_flight_reads: Vec<GpuResourceTarget>,
+    in_flight_writes: Vec<GpuResourceTarget>,
+    host_mapped_reads: Vec<GpuResourceTarget>,
+    host_mapped_writes: Vec<GpuResourceTarget>,
+    released_buffers: HashSet<u32>,
+    abandoned_readbacks: HashSet<u32>,
+    device_lost: bool,
+    local_aliases: HashMap<LocalId, Vec<GpuResourceTarget>>,
+}
+
+impl FlowState {
+    fn push_unique(list: &mut Vec<GpuResourceTarget>, item: GpuResourceTarget) {
+        if !list.contains(&item) {
+            list.push(item);
+        }
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        for &r in &other.pending_reads {
+            Self::push_unique(&mut self.pending_reads, r);
+        }
+        for &r in &other.pending_writes {
+            Self::push_unique(&mut self.pending_writes, r);
+        }
+        for &r in &other.in_flight_reads {
+            Self::push_unique(&mut self.in_flight_reads, r);
+        }
+        for &r in &other.in_flight_writes {
+            Self::push_unique(&mut self.in_flight_writes, r);
+        }
+        for &r in &other.host_mapped_reads {
+            Self::push_unique(&mut self.host_mapped_reads, r);
+        }
+        for &r in &other.host_mapped_writes {
+            Self::push_unique(&mut self.host_mapped_writes, r);
+        }
+        self.released_buffers.extend(&other.released_buffers);
+        self.abandoned_readbacks.extend(&other.abandoned_readbacks);
+        self.device_lost |= other.device_lost;
+        // Retain only alias bindings consistent across both branches; merge union otherwise.
+        for (&lid, targets) in &other.local_aliases {
+            let entry = self.local_aliases.entry(lid).or_default();
+            for &t in targets {
+                Self::push_unique(entry, t);
+            }
+        }
+        // Keep the union of GPU dirty masks on the outer state for conservative upload planning.
+        self.exclusivity.merge_from(&other.exclusivity);
+    }
+
+    fn has_active_gpu_overlap(&self, target: GpuResourceTarget, include_reads: bool) -> bool {
+        let write_hit = self.pending_writes.iter().any(|w| w.overlaps(target))
+            || self.in_flight_writes.iter().any(|w| w.overlaps(target));
+        if write_hit {
+            return true;
+        }
+        include_reads
+            && (self.pending_reads.iter().any(|r| r.overlaps(target))
+                || self.in_flight_reads.iter().any(|r| r.overlaps(target)))
+    }
+
+    fn has_host_map_overlap(&self, target: GpuResourceTarget, include_reads: bool) -> bool {
+        let write_hit = self.host_mapped_writes.iter().any(|w| w.overlaps(target));
+        if write_hit {
+            return true;
+        }
+        include_reads && self.host_mapped_reads.iter().any(|r| r.overlaps(target))
+    }
+
+    fn target_buffer_id(target: GpuResourceTarget) -> u32 {
+        match target {
+            GpuResourceTarget::Buffer { buffer_id }
+            | GpuResourceTarget::Column { buffer_id, .. }
+            | GpuResourceTarget::ByteRange { buffer_id, .. } => buffer_id,
+        }
+    }
+}
+
 struct DispatchChecker<'a> {
     hir: &'a HirModule,
     local_types: &'a HashMap<LocalId, Ty>,
     tctx: &'a TypeCtx,
     diagnostics: &'a mut DiagnosticBag,
-    exclusivity: GpuBindingExclusivity,
+    state: FlowState,
     plans: Vec<GpuDispatchPlan>,
     buffer_names: HashMap<u32, String>,
+    emit_plans: bool,
 }
 
 impl<'a> DispatchChecker<'a> {
@@ -126,19 +214,46 @@ impl<'a> DispatchChecker<'a> {
         for stmt in &block.stmts {
             match &stmt.kind {
                 HirStmtKind::Let {
-                    init, else_branch, ..
+                    pattern,
+                    init,
+                    else_branch,
+                    ..
                 } => {
                     self.visit_expr(init);
+                    if let HirPatternKind::Binding { local, .. } = pattern.kind {
+                        let aliased = self.extract_targets(init);
+                        if !aliased.is_empty() && Self::is_alias_init(init) {
+                            self.state.local_aliases.insert(local, aliased);
+                        } else {
+                            self.state.local_aliases.remove(&local);
+                        }
+                    }
                     if let Some(eb) = else_branch {
+                        let saved = self.state.clone();
                         self.visit_block(eb);
+                        self.state.merge_from(&saved);
                     }
                 }
                 HirStmtKind::Assign { target, value, .. } => {
-                    self.visit_expr(target);
                     self.visit_expr(value);
-                    // Track CPU writes as dirty upload masks for known buffer locals.
-                    for res in self.extract_targets(target) {
-                        self.exclusivity.mark_cpu_dirty(res);
+                    let targets = self.extract_mutation_targets(target);
+                    self.visit_assign_target_subexprs(target);
+                    for res in &targets {
+                        self.check_cpu_mutation(*res, stmt.span);
+                        self.state.exclusivity.mark_cpu_dirty(*res);
+                    }
+                    // Update alias table if a mutable local alias binding is reassigned directly.
+                    if let HirExprKind::Path {
+                        res: Resolution::Local(lid),
+                        ..
+                    } = &target.kind
+                    {
+                        let rhs = self.extract_targets(value);
+                        if !rhs.is_empty() && Self::is_alias_init(value) {
+                            self.state.local_aliases.insert(*lid, rhs);
+                        } else {
+                            self.state.local_aliases.remove(lid);
+                        }
                     }
                 }
                 HirStmtKind::Expr { expr, .. }
@@ -152,6 +267,70 @@ impl<'a> DispatchChecker<'a> {
         }
     }
 
+    fn is_alias_init(expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::Path {
+                res: Resolution::Local(_),
+                ..
+            } => true,
+            HirExprKind::MethodCall { method, .. } => {
+                matches!(method.as_str(), "project" | "slice")
+            }
+            _ => false,
+        }
+    }
+
+    fn visit_assign_target_subexprs(&mut self, expr: &HirExpr) {
+        match &expr.kind {
+            HirExprKind::Index { base, index } => {
+                self.visit_expr(index);
+                self.visit_assign_target_subexprs(base);
+            }
+            HirExprKind::Field { base, .. } | HirExprKind::FieldProject { base, .. } => {
+                self.visit_assign_target_subexprs(base);
+            }
+            _ => self.visit_expr(expr),
+        }
+    }
+
+    fn check_cpu_mutation(&mut self, target: GpuResourceTarget, span: Span) {
+        let bid = FlowState::target_buffer_id(target);
+        if self.state.device_lost {
+            self.diagnostics.push(
+                Diagnostic::error("cannot mutate GPU buffer after device loss")
+                    .with_code("E_GPU_DEVICE_LOST")
+                    .with_primary(span, "device epoch is lost; recover before accessing buffers"),
+            );
+            return;
+        }
+        if self.state.released_buffers.contains(&bid) {
+            self.diagnostics.push(
+                Diagnostic::error("cannot mutate released GPU buffer handle")
+                    .with_code("E_GPU_STALE_HANDLE")
+                    .with_primary(span, "buffer handle was already released"),
+            );
+            return;
+        }
+        if self.state.has_host_map_overlap(target, true) {
+            self.diagnostics.push(
+                Diagnostic::error("cannot directly mutate GPU buffer span while host-mapped")
+                    .with_code("E_GPU_HOST_MAP")
+                    .with_primary(span, "unmap the buffer or write through the active map handle"),
+            );
+            return;
+        }
+        if self.state.has_active_gpu_overlap(target, true) {
+            self.diagnostics.push(
+                Diagnostic::error("host write before GPU completion")
+                    .with_code("E_GPU_IN_FLIGHT")
+                    .with_primary(span, "buffer span has a pending or in-flight GPU access")
+                    .with_help(
+                        "wait for completion (`Gpu.wait(...)`) before mutating on the CPU, or write to a disjoint span or buffer",
+                    ),
+            );
+        }
+    }
+
     fn visit_expr(&mut self, expr: &HirExpr) {
         match &expr.kind {
             HirExprKind::MethodCall {
@@ -160,13 +339,16 @@ impl<'a> DispatchChecker<'a> {
                 args,
                 ..
             } => {
-                if self.is_gpu_cap_expr(base) && method == "dispatch" {
-                    self.check_dispatch_call(args, expr.span);
+                if self.is_gpu_cap_expr(base)
+                    && self.handle_gpu_cap_method(method, args, expr.span)
+                {
                     return;
                 }
-                if self.is_gpu_cap_expr(base) && method == "submit" {
-                    self.exclusivity.reset_encoder();
-                    return;
+                if Self::is_mutating_host_method(method) {
+                    let targets = self.extract_targets(base);
+                    for res in targets {
+                        self.check_cpu_mutation(res, expr.span);
+                    }
                 }
                 self.visit_expr(base);
                 for a in args {
@@ -179,34 +361,46 @@ impl<'a> DispatchChecker<'a> {
                     self.visit_expr(&a.value);
                 }
             }
-            HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => self.visit_block(b),
+            HirExprKind::Block(b) => self.visit_block(b),
+            HirExprKind::Loop { body: b, .. } => self.visit_loop_body(b),
             HirExprKind::If {
                 cond,
                 then_branch,
                 else_branch,
             } => {
                 self.visit_expr(cond);
+                let base = self.state.clone();
                 self.visit_block(then_branch);
+                let then_state = std::mem::replace(&mut self.state, base.clone());
                 if let Some(e) = else_branch {
                     self.visit_expr(e);
                 }
+                self.state.merge_from(&then_state);
             }
             HirExprKind::While { cond, body, .. } => {
                 self.visit_expr(cond);
-                self.visit_block(body);
+                self.visit_loop_body(body);
             }
             HirExprKind::For { iter, body, .. } => {
                 self.visit_expr(iter);
-                self.visit_block(body);
+                self.visit_loop_body(body);
             }
             HirExprKind::Match { scrutinee, arms } => {
                 self.visit_expr(scrutinee);
+                let base = self.state.clone();
+                let mut joined: Option<FlowState> = None;
                 for arm in arms {
+                    self.state = base.clone();
                     if let Some(g) = &arm.guard {
                         self.visit_expr(g);
                     }
                     self.visit_expr(&arm.body);
+                    match &mut joined {
+                        Some(acc) => acc.merge_from(&self.state),
+                        None => joined = Some(self.state.clone()),
+                    }
                 }
+                self.state = joined.unwrap_or(base);
             }
             HirExprKind::Provide { providers, body } => {
                 for p in providers {
@@ -244,8 +438,24 @@ impl<'a> DispatchChecker<'a> {
             | HirExprKind::Return(Some(e))
             | HirExprKind::Yield(e) => self.visit_expr(e),
             HirExprKind::Index { base, index } => {
-                self.visit_expr(base);
                 self.visit_expr(index);
+                for res in self.extract_targets(base) {
+                    if self.state.has_active_gpu_overlap(res, false) {
+                        self.diagnostics.push(
+                            Diagnostic::error("host read before GPU write completion")
+                                .with_code("E_GPU_IN_FLIGHT")
+                                .with_primary(expr.span, "buffer span has a pending or in-flight GPU write")
+                                .with_help("wait for GPU completion before reading written elements on the CPU"),
+                        );
+                    } else if self.state.has_host_map_overlap(res, false) {
+                        self.diagnostics.push(
+                            Diagnostic::error("host read conflicts with active exclusive write map")
+                                .with_code("E_GPU_HOST_MAP")
+                                .with_primary(expr.span, "unmap the active write mapping before reading directly"),
+                        );
+                    }
+                }
+                self.visit_expr(base);
             }
             HirExprKind::StructLit { fields, rest, .. } => {
                 for (_, v, _) in fields {
@@ -263,6 +473,200 @@ impl<'a> DispatchChecker<'a> {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn visit_loop_body(&mut self, body: &HirBlock) {
+        let entry = self.state.clone();
+        self.visit_block(body);
+        // Check one back-edge pass without emitting duplicate plans.
+        let prev_emit = self.emit_plans;
+        let after_first = self.state.clone();
+        self.emit_plans = false;
+        self.visit_block(body);
+        self.emit_plans = prev_emit;
+        self.state.merge_from(&after_first);
+        self.state.merge_from(&entry);
+    }
+
+    fn is_mutating_host_method(method: &str) -> bool {
+        matches!(
+            method,
+            "write" | "push" | "pop" | "clear" | "insert" | "remove" | "truncate" | "set" | "fill"
+        )
+    }
+
+    fn handle_gpu_cap_method(
+        &mut self,
+        method: &str,
+        args: &[HirCallArg],
+        span: Span,
+    ) -> bool {
+        match method {
+            "dispatch" => {
+                self.check_dispatch_call(args, span);
+                true
+            }
+            "submit" => {
+                let pr = std::mem::take(&mut self.state.pending_reads);
+                let pw = std::mem::take(&mut self.state.pending_writes);
+                for r in pr {
+                    FlowState::push_unique(&mut self.state.in_flight_reads, r);
+                }
+                for w in pw {
+                    FlowState::push_unique(&mut self.state.in_flight_writes, w);
+                }
+                self.state.exclusivity.reset_encoder();
+                true
+            }
+            "wait" | "fence_wait" => {
+                if args.is_empty() {
+                    self.state.pending_reads.clear();
+                    self.state.pending_writes.clear();
+                    self.state.in_flight_reads.clear();
+                    self.state.in_flight_writes.clear();
+                } else {
+                    for a in args {
+                        for t in self.extract_targets(&a.value) {
+                            self.state.pending_reads.retain(|x| !x.overlaps(t));
+                            self.state.pending_writes.retain(|x| !x.overlaps(t));
+                            self.state.in_flight_reads.retain(|x| !x.overlaps(t));
+                            self.state.in_flight_writes.retain(|x| !x.overlaps(t));
+                        }
+                    }
+                }
+                true
+            }
+            "cancel" => {
+                if args.is_empty() {
+                    for t in self.state.in_flight_writes.iter().chain(&self.state.pending_writes) {
+                        self.state
+                            .abandoned_readbacks
+                            .insert(FlowState::target_buffer_id(*t));
+                    }
+                    self.state.pending_reads.clear();
+                    self.state.pending_writes.clear();
+                    self.state.in_flight_reads.clear();
+                    self.state.in_flight_writes.clear();
+                } else {
+                    for a in args {
+                        for t in self.extract_targets(&a.value) {
+                            self.state
+                                .abandoned_readbacks
+                                .insert(FlowState::target_buffer_id(t));
+                            self.state.pending_reads.retain(|x| !x.overlaps(t));
+                            self.state.pending_writes.retain(|x| !x.overlaps(t));
+                            self.state.in_flight_reads.retain(|x| !x.overlaps(t));
+                            self.state.in_flight_writes.retain(|x| !x.overlaps(t));
+                        }
+                    }
+                }
+                true
+            }
+            "readback" => {
+                for a in args {
+                    for t in self.extract_targets(&a.value) {
+                        let bid = FlowState::target_buffer_id(t);
+                        if self.state.device_lost {
+                            self.diagnostics.push(
+                                Diagnostic::error("readback attempted on lost device epoch")
+                                    .with_code("E_GPU_DEVICE_LOST")
+                                    .with_primary(span, "device is lost"),
+                            );
+                        } else if self.state.released_buffers.contains(&bid) {
+                            self.diagnostics.push(
+                                Diagnostic::error("readback references released buffer handle")
+                                    .with_code("E_GPU_STALE_HANDLE")
+                                    .with_primary(span, "buffer was already released"),
+                            );
+                        } else if self.state.abandoned_readbacks.contains(&bid) {
+                            self.diagnostics.push(
+                                Diagnostic::error("readback from abandoned generation")
+                                    .with_code("E_GPU_ABANDONED_GENERATION")
+                                    .with_primary(span, "submission generation was cancelled"),
+                            );
+                        } else if self.state.has_active_gpu_overlap(t, false) {
+                            self.diagnostics.push(
+                                Diagnostic::error("readback before GPU completion")
+                                    .with_code("E_GPU_IN_FLIGHT")
+                                    .with_primary(span, "wait for GPU completion before readback"),
+                            );
+                        }
+                    }
+                }
+                true
+            }
+            "release" => {
+                for a in args {
+                    for t in self.extract_targets(&a.value) {
+                        let bid = FlowState::target_buffer_id(t);
+                        if !self.state.released_buffers.insert(bid) {
+                            self.diagnostics.push(
+                                Diagnostic::error("double release of GPU buffer handle")
+                                    .with_code("E_GPU_STALE_HANDLE")
+                                    .with_primary(span, "buffer handle was already released"),
+                            );
+                        }
+                    }
+                }
+                true
+            }
+            "map_read" | "map_write" => {
+                let is_write = method == "map_write";
+                for a in args {
+                    for t in self.extract_targets(&a.value) {
+                        let bid = FlowState::target_buffer_id(t);
+                        if self.state.released_buffers.contains(&bid) {
+                            self.diagnostics.push(
+                                Diagnostic::error("cannot map released GPU buffer handle")
+                                    .with_code("E_GPU_STALE_HANDLE")
+                                    .with_primary(span, "buffer handle was already released"),
+                            );
+                        } else if self.state.has_host_map_overlap(t, is_write) {
+                            self.diagnostics.push(
+                                Diagnostic::error("overlapping host mapping on GPU buffer span")
+                                    .with_code("E_GPU_HOST_MAP")
+                                    .with_primary(span, "buffer span is already host-mapped"),
+                            );
+                        } else if self.state.has_active_gpu_overlap(t, is_write) {
+                            self.diagnostics.push(
+                                Diagnostic::error("cannot map GPU buffer span while in-flight")
+                                    .with_code("E_GPU_IN_FLIGHT")
+                                    .with_primary(span, "wait for completion before mapping"),
+                            );
+                        } else if is_write {
+                            FlowState::push_unique(&mut self.state.host_mapped_writes, t);
+                        } else {
+                            FlowState::push_unique(&mut self.state.host_mapped_reads, t);
+                        }
+                    }
+                }
+                true
+            }
+            "unmap" => {
+                for a in args {
+                    for t in self.extract_targets(&a.value) {
+                        self.state.host_mapped_reads.retain(|x| !x.overlaps(t));
+                        self.state.host_mapped_writes.retain(|x| !x.overlaps(t));
+                    }
+                }
+                true
+            }
+            "device_lost" => {
+                self.state.device_lost = true;
+                for t in self
+                    .state
+                    .in_flight_writes
+                    .iter()
+                    .chain(&self.state.pending_writes)
+                {
+                    self.state
+                        .abandoned_readbacks
+                        .insert(FlowState::target_buffer_id(*t));
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -300,20 +704,21 @@ impl<'a> DispatchChecker<'a> {
             return;
         };
 
-        // Collect `@storage(read)` / `@storage(read_write)` parameters in declaration order.
-        let storage_params: Vec<_> = kernel
+        // Include `@uniform` parameters in declaration order so storage arguments stay aligned.
+        let bind_params: Vec<_> = kernel
             .params
             .iter()
-            .filter(|p| p.attrs.storage.is_some())
+            .filter(|p| p.attrs.storage.is_some() || p.attrs.is_uniform)
             .collect();
-        // `Gpu.dispatch(kernel, grid, storage_arg_0, storage_arg_1, ...)`
+        // `Gpu.dispatch(kernel, grid, arg_0, arg_1, ...)`
         let bind_args = args.get(2..).unwrap_or(&[]);
         let mut bindings = Vec::new();
 
-        for (idx, (param, arg)) in storage_params.iter().zip(bind_args).enumerate() {
-            let access = match param.attrs.storage {
-                Some(StorageAccess::ReadWrite) => GpuAccessMode::ReadWrite,
-                Some(StorageAccess::Read) | None => GpuAccessMode::Read,
+        for (idx, (param, arg)) in bind_params.iter().zip(bind_args).enumerate() {
+            let access = match (param.attrs.storage, param.attrs.is_uniform) {
+                (Some(StorageAccess::ReadWrite), _) => GpuAccessMode::ReadWrite,
+                (Some(StorageAccess::Read), _) | (None, true) => GpuAccessMode::Read,
+                (None, false) => continue,
             };
             let (group, binding) = param.attrs.binding.unwrap_or((0, idx as u32));
             let targets = self.extract_targets(&arg.value);
@@ -321,6 +726,34 @@ impl<'a> DispatchChecker<'a> {
                 continue;
             }
             for resource in targets {
+                let bid = FlowState::target_buffer_id(resource);
+                if self.state.device_lost {
+                    self.diagnostics.push(
+                        Diagnostic::error("cannot dispatch against lost device epoch")
+                            .with_code("E_GPU_DEVICE_LOST")
+                            .with_primary(span, "device epoch is lost"),
+                    );
+                    continue;
+                }
+                if self.state.released_buffers.contains(&bid) {
+                    self.diagnostics.push(
+                        Diagnostic::error("cannot bind released GPU buffer handle")
+                            .with_code("E_GPU_STALE_HANDLE")
+                            .with_primary(arg.span, "buffer handle was already released"),
+                    );
+                    continue;
+                }
+                if self
+                    .state
+                    .has_host_map_overlap(resource, access == GpuAccessMode::ReadWrite)
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error("cannot dispatch GPU access overlapping active host map")
+                            .with_code("E_GPU_HOST_MAP")
+                            .with_primary(arg.span, "unmap the buffer span before dispatching"),
+                    );
+                    continue;
+                }
                 bindings.push(GpuResourceBinding {
                     resource,
                     group,
@@ -335,26 +768,51 @@ impl<'a> DispatchChecker<'a> {
         }
         let spec = GpuDispatchSpec {
             name: kernel.name.clone(),
-            bindings,
+            bindings: bindings.clone(),
         };
-        match self.exclusivity.record_dispatch(&spec) {
-            Ok(plan) => self.plans.push(plan),
-            Err(err) => {
-                self.diagnostics.push(
-                    Diagnostic::error(err.message)
-                        .with_code("E_GPU_BINDING_ALIAS")
-                        .with_primary(
-                            span,
-                            format!(
-                                "dispatch to `{}` aliases a mutable `@storage(read_write)` binding",
-                                kernel.name
-                            ),
-                        )
-                        .with_help(
-                            "bind disjoint `columns<T>.project(...)` views or split into separate dispatches",
-                        ),
-                );
+        match self.state.exclusivity.record_dispatch(&spec) {
+            Ok(plan) => {
+                if self.emit_plans {
+                    self.plans.push(plan);
+                }
+                for b in &bindings {
+                    match b.access {
+                        GpuAccessMode::Read => {
+                            FlowState::push_unique(&mut self.state.pending_reads, b.resource);
+                        }
+                        GpuAccessMode::ReadWrite => {
+                            FlowState::push_unique(&mut self.state.pending_writes, b.resource);
+                        }
+                    }
+                }
             }
+            Err(err) => {
+                if self.emit_plans {
+                    self.diagnostics.push(
+                        Diagnostic::error(err.message)
+                            .with_code("E_GPU_BINDING_ALIAS")
+                            .with_primary(
+                                span,
+                                format!(
+                                    "dispatch to `{}` aliases a mutable `@storage(read_write)` binding",
+                                    kernel.name
+                                ),
+                            )
+                            .with_help(
+                                "bind disjoint `columns<T>.project(...)` views or split into separate dispatches",
+                            ),
+                    );
+                }
+            }
+        }
+    }
+
+    fn extract_mutation_targets(&mut self, expr: &HirExpr) -> Vec<GpuResourceTarget> {
+        match &expr.kind {
+            HirExprKind::Index { base, .. }
+            | HirExprKind::Field { base, .. }
+            | HirExprKind::FieldProject { base, .. } => self.extract_mutation_targets(base),
+            _ => self.extract_targets(expr),
         }
     }
 
@@ -364,10 +822,35 @@ impl<'a> DispatchChecker<'a> {
                 segments,
                 res: Resolution::Local(lid),
             } => {
+                if let Some(aliased) = self.state.local_aliases.get(lid).cloned() {
+                    return aliased;
+                }
                 if let Some(name) = segments.first() {
                     self.buffer_names.entry(lid.0).or_insert_with(|| name.clone());
                 }
                 vec![GpuResourceTarget::Buffer { buffer_id: lid.0 }]
+            }
+            HirExprKind::MethodCall {
+                base,
+                method,
+                args,
+                ..
+            } if method == "slice" && args.len() == 2 => {
+                let bases = self.extract_targets(base);
+                let (Some(offset), Some(len)) = (
+                    literal_u64(&args[0].value),
+                    literal_u64(&args[1].value),
+                ) else {
+                    return bases;
+                };
+                bases
+                    .into_iter()
+                    .map(|t| GpuResourceTarget::ByteRange {
+                        buffer_id: FlowState::target_buffer_id(t),
+                        offset,
+                        len,
+                    })
+                    .collect()
             }
             HirExprKind::MethodCall {
                 base,
@@ -382,10 +865,21 @@ impl<'a> DispatchChecker<'a> {
                 else {
                     return Vec::new();
                 };
-                if let Some(name) = segments.first() {
-                    self.buffer_names.entry(lid.0).or_insert_with(|| name.clone());
-                }
-                let struct_def = self.local_types.get(lid).and_then(|ty| {
+                let (root_bid, root_lid) = match self.state.local_aliases.get(lid).map(Vec::as_slice)
+                {
+                    Some([GpuResourceTarget::Buffer { buffer_id }]) => {
+                        (*buffer_id, LocalId(*buffer_id))
+                    }
+                    _ => {
+                        if let Some(name) = segments.first() {
+                            self.buffer_names
+                                .entry(lid.0)
+                                .or_insert_with(|| name.clone());
+                        }
+                        (lid.0, *lid)
+                    }
+                };
+                let struct_def = self.local_types.get(&root_lid).or_else(|| self.local_types.get(lid)).and_then(|ty| {
                     let resolved = self.tctx.resolve(ty);
                     match resolved {
                         Ty::Columns(inner) | Ty::Slice(inner) | Ty::Table(inner) => {
@@ -411,7 +905,7 @@ impl<'a> DispatchChecker<'a> {
                                 .unwrap_or_else(|| stable_col_fallback(fname));
                             if seen.insert(col_idx) {
                                 targets.push(GpuResourceTarget::Column {
-                                    buffer_id: lid.0,
+                                    buffer_id: root_bid,
                                     column_index: col_idx,
                                 });
                             }
@@ -431,6 +925,20 @@ impl<'a> DispatchChecker<'a> {
             .position(|f| f.name == field_name)
             .map(|i| i as u32)
     }
+}
+
+fn literal_u64(expr: &HirExpr) -> Option<u64> {
+    let HirExprKind::Literal(Literal::Int { base, text, .. }) = &expr.kind else {
+        return None;
+    };
+    let radix = match base {
+        IntBase::Binary => 2,
+        IntBase::Octal => 8,
+        IntBase::Decimal => 10,
+        IntBase::Hex => 16,
+    };
+    let cleaned = text.replace('_', "");
+    u64::from_str_radix(&cleaned, radix).ok()
 }
 
 fn stable_col_fallback(name: &str) -> u32 {

@@ -39,25 +39,55 @@ pub enum GpuResourceTarget {
         /// Zero-based field/column index.
         column_index: u32,
     },
+    /// Half-open byte span `[offset, offset + len)` within a buffer.
+    ByteRange {
+        /// Logical buffer identifier.
+        buffer_id: u32,
+        /// Start byte offset.
+        offset: u64,
+        /// Span length in bytes.
+        len: u64,
+    },
 }
 
 impl GpuResourceTarget {
     fn buffer_id(self) -> u32 {
         match self {
-            Self::Buffer { buffer_id } | Self::Column { buffer_id, .. } => buffer_id,
+            Self::Buffer { buffer_id }
+            | Self::Column { buffer_id, .. }
+            | Self::ByteRange { buffer_id, .. } => buffer_id,
         }
     }
 
-    fn overlaps(self, other: Self) -> bool {
+    /// True if `self` and `other` can refer to any common byte of the same buffer.
+    pub fn overlaps(self, other: Self) -> bool {
         if self.buffer_id() != other.buffer_id() {
             return false;
         }
         match (self, other) {
+            (Self::ByteRange { len: 0, .. }, _) | (_, Self::ByteRange { len: 0, .. }) => false,
+            (
+                Self::ByteRange {
+                    offset: ao,
+                    len: al,
+                    ..
+                },
+                Self::ByteRange {
+                    offset: bo,
+                    len: bl,
+                    ..
+                },
+            ) => match (ao.checked_add(al), bo.checked_add(bl)) {
+                (Some(ae), Some(be)) => ao < be && bo < ae,
+                _ => true,
+            },
             (Self::Buffer { .. }, _) | (_, Self::Buffer { .. }) => true,
             (
                 Self::Column { column_index: a, .. },
                 Self::Column { column_index: b, .. },
             ) => a == b,
+            (Self::Column { .. }, Self::ByteRange { .. })
+            | (Self::ByteRange { .. }, Self::Column { .. }) => true,
         }
     }
 }
@@ -130,6 +160,8 @@ impl DirtyMask {
                 self.columns |= 1u64 << column_index;
             }
             GpuResourceTarget::Column { .. } => self.whole = true,
+            GpuResourceTarget::ByteRange { len: 0, .. } => {}
+            GpuResourceTarget::ByteRange { .. } => self.whole = true,
         }
     }
 
@@ -178,6 +210,24 @@ impl GpuBindingExclusivity {
     pub fn reset_encoder(&mut self) {
         self.written_since_barrier.clear();
         self.read_since_barrier.clear();
+    }
+
+    /// Merge hazard and dirty-mask state from a sibling control-flow branch.
+    pub fn merge_from(&mut self, other: &Self) {
+        self.written_since_barrier
+            .extend(other.written_since_barrier.iter().copied());
+        self.read_since_barrier
+            .extend(other.read_since_barrier.iter().copied());
+        for (&id, &mask) in &other.cpu_dirty {
+            let entry = self.cpu_dirty.entry(id).or_default();
+            entry.columns |= mask.columns;
+            entry.whole |= mask.whole;
+        }
+        for (&id, &mask) in &other.gpu_dirty {
+            let entry = self.gpu_dirty.entry(id).or_default();
+            entry.columns |= mask.columns;
+            entry.whole |= mask.whole;
+        }
     }
 
     /// Validate exclusivity within `spec`, compute required barriers against prior

@@ -11,6 +11,7 @@ mod compute;
 pub mod ir;
 pub mod layout;
 pub mod naga_emit;
+pub mod resources;
 mod spirv;
 pub use spirv::SpirvCombinedSampler;
 pub mod uniformity;
@@ -38,6 +39,13 @@ pub use layout::{
     VertexColumnEntry,
 };
 pub use naga_emit::{lower_and_emit, CompileOptions, EmittedShaders};
+pub use resources::{
+    BufferDesc, BufferUsage, ByteSpan, CancelReport, CompletionReport, CpuMutationReadiness,
+    DeviceBufferHandle, DeviceEpoch, DeviceLossReport, DeviceRecoveryReport, EncoderId,
+    FenceToken, GpuResourceTracker, HostMapAccess, HostMapHandle, MemoryKind, QueueId,
+    ReadbackHandle, ResourceStats, SubmissionBinding, SubmissionHandle, SubmissionReport,
+    SubresourceSpan, TransferKind,
+};
 pub use uniformity::{validate_barrier_uniformity, validate_derivative_uniformity};
 pub use validate::{validate_gpu_module, validate_stage_link, BackendLimits};
 
