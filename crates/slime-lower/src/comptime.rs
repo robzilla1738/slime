@@ -4,6 +4,14 @@ use super::*;
 
 pub(super) const COMPTIME_FUEL: usize = 1024;
 
+use crate::comptime_eval::{compute_decl_layout, FieldLayoutInfo};
+
+struct FieldSlot {
+    index: usize,
+    variant_index: Option<u32>,
+    is_pub: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum ComptimeValue {
     Field {
@@ -13,8 +21,10 @@ pub(super) enum ComptimeValue {
         element_ty: String,
         key_ty: String,
         index: usize,
+        layout: FieldLayoutInfo,
         variant_index: Option<u32>,
         attrs: Vec<String>,
+        is_pub: bool,
         is_copy: bool,
         is_struct: bool,
         is_enum: bool,
@@ -84,7 +94,13 @@ impl MirLowerCtx<'_> {
                                         &slime_check::resolve_hir_type(self.hir, t),
                                         enum_args,
                                     );
-                                    self.make_field_item(i.to_string(), i, Some(vi), &fty, Vec::new())
+                                    self.make_field_item(
+                                        i.to_string(),
+                                        FieldSlot { index: i, variant_index: Some(vi), is_pub: false },
+                                        &fty,
+                                        Vec::new(),
+                                        FieldLayoutInfo::default(),
+                                    )
                                 })
                                 .collect(),
                             HirVariantKind::Struct(fs) => fs
@@ -97,10 +113,10 @@ impl MirLowerCtx<'_> {
                                     );
                                     self.make_field_item(
                                         f.name.clone(),
-                                        i,
-                                        Some(vi),
+                                        FieldSlot { index: i, variant_index: Some(vi), is_pub: f.vis.is_pub() },
                                         &fty,
                                         collect_attrs(&f.attrs),
+                                        FieldLayoutInfo::default(),
                                     )
                                 })
                                 .collect(),
@@ -165,6 +181,7 @@ impl MirLowerCtx<'_> {
                     );
                     return Operand::Const(ConstValue::Unit);
                 };
+                let layout = compute_decl_layout(self.hir, did, self.check.pointer_width);
                 s.fields
                     .iter()
                     .enumerate()
@@ -173,7 +190,14 @@ impl MirLowerCtx<'_> {
                             &slime_check::resolve_hir_type(self.hir, &f.ty),
                             t_args,
                         );
-                        self.make_field_item(f.name.clone(), index, None, &fty, collect_attrs(&f.attrs))
+                        let fl = layout.fields.get(index).cloned().unwrap_or_default();
+                        self.make_field_item(
+                            f.name.clone(),
+                            FieldSlot { index, variant_index: None, is_pub: f.vis.is_pub() },
+                            &fty,
+                            collect_attrs(&f.attrs),
+                            fl,
+                        )
                     })
                     .collect()
             }
@@ -224,7 +248,27 @@ impl MirLowerCtx<'_> {
             return Operand::Const(ConstValue::Unit);
         }
 
-        let _ = span;
+        let item_count = items.len();
+        self.module.comptime_stats.evaluations =
+            self.module.comptime_stats.evaluations.saturating_add(1);
+        self.module.comptime_stats.total_steps = self
+            .module
+            .comptime_stats
+            .total_steps
+            .saturating_add(item_count as u64);
+        self.module.comptime_origins.push(slime_mir::ops::ComptimeOrigin {
+            kind: "comptime_for".to_owned(),
+            name: concrete_target.display(self.hir),
+            target: Some(concrete_target.display(self.hir)),
+            decl_span: MirSpan::new(target.span.file.0, target.span.start, target.span.end),
+            expanded_span: span,
+            depth: 0,
+            steps: item_count as u64,
+            memory_bytes: 0,
+            output_bytes: 0,
+            cache_key: String::new(),
+            cache_hit: false,
+        });
         let prev = self.comptime_bindings.remove(&binder);
         for item in items {
             self.comptime_bindings.insert(binder, item);
@@ -270,11 +314,18 @@ impl MirLowerCtx<'_> {
             (ComptimeValue::Field { ty_name, .. }, "ty") => {
                 Some(bc.value(text_type(), Rvalue::StaticBytes(ty_name.into_bytes()), span))
             }
-            (ComptimeValue::Field { index, .. }, "index") => Some(Operand::Const(self.usize_const(index))),
+            (ComptimeValue::Field { index, .. }, "index") => Some(Operand::Const(self.usize_const(index, span))),
+            (ComptimeValue::Field { layout, .. }, "offset") => Some(Operand::Const(self.usize_const(layout.offset, span))),
+            (ComptimeValue::Field { layout, .. }, "size") => Some(Operand::Const(self.usize_const(layout.size, span))),
+            (ComptimeValue::Field { layout, .. }, "align") => Some(Operand::Const(self.usize_const(layout.align, span))),
+            (ComptimeValue::Field { layout, .. }, "gpu_offset") => Some(Operand::Const(self.usize_const(layout.gpu_offset, span))),
+            (ComptimeValue::Field { layout, .. }, "gpu_size") => Some(Operand::Const(self.usize_const(layout.gpu_size, span))),
+            (ComptimeValue::Field { layout, .. }, "gpu_align") => Some(Operand::Const(self.usize_const(layout.gpu_align, span))),
             (ComptimeValue::Variant { index, .. }, "index") => Some(Operand::Const(ConstValue::U32(index))),
             (ComptimeValue::Variant { field_count, .. }, "field_count") => {
-                Some(Operand::Const(self.usize_const(field_count)))
+                Some(Operand::Const(self.usize_const(field_count, span)))
             }
+            (ComptimeValue::Field { is_pub, .. }, "is_pub") => Some(Operand::Const(ConstValue::Bool(is_pub))),
             (ComptimeValue::Field { is_copy, .. }, "is_copy") => Some(Operand::Const(ConstValue::Bool(is_copy))),
             (ComptimeValue::Field { is_struct, .. }, "is_struct") => Some(Operand::Const(ConstValue::Bool(is_struct))),
             (ComptimeValue::Field { is_enum, .. }, "is_enum") => Some(Operand::Const(ConstValue::Bool(is_enum))),
@@ -508,10 +559,10 @@ impl MirLowerCtx<'_> {
     fn make_field_item(
         &self,
         name: String,
-        index: usize,
-        variant_index: Option<u32>,
+        slot: FieldSlot,
         fty: &Ty,
         attrs: Vec<String>,
+        layout: FieldLayoutInfo,
     ) -> ComptimeValue {
         let (is_struct, is_enum) = match fty {
             Ty::Named(fd, _) => (
@@ -537,11 +588,13 @@ impl MirLowerCtx<'_> {
             is_vector: matches!(fty, Ty::VecList(_)),
             is_array: matches!(fty, Ty::Array(..)),
             is_map: matches!(fty, Ty::Map(..)),
+            is_pub: slot.is_pub,
             is_copy: fty.is_copy(self.hir),
             is_struct,
             is_enum,
-            index,
-            variant_index,
+            index: slot.index,
+            layout,
+            variant_index: slot.variant_index,
             attrs,
         }
     }
@@ -898,13 +951,28 @@ impl MirLowerCtx<'_> {
                 rhs,
             } => Some(self.eval_comptime_bool(lhs)? || self.eval_comptime_bool(rhs)?),
             HirExprKind::Binary {
-                op: op @ (BinaryOp::Eq | BinaryOp::Ne),
+                op: op @ (BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge),
                 lhs,
                 rhs,
             } => {
-                let l = self.eval_comptime_str(lhs)?;
-                let r = self.eval_comptime_str(rhs)?;
-                Some(if *op == BinaryOp::Eq { l == r } else { l != r })
+                if let (Some(l), Some(r)) = (self.eval_comptime_str(lhs), self.eval_comptime_str(rhs)) {
+                    return match op {
+                        BinaryOp::Eq => Some(l == r),
+                        BinaryOp::Ne => Some(l != r),
+                        _ => None,
+                    };
+                }
+                let l = self.eval_comptime_int(lhs)?;
+                let r = self.eval_comptime_int(rhs)?;
+                Some(match op {
+                    BinaryOp::Eq => l == r,
+                    BinaryOp::Ne => l != r,
+                    BinaryOp::Lt => l < r,
+                    BinaryOp::Le => l <= r,
+                    BinaryOp::Gt => l > r,
+                    BinaryOp::Ge => l >= r,
+                    _ => unreachable!(),
+                })
             }
             HirExprKind::Field { base, field, .. } => {
                 let HirExprKind::Path {
@@ -915,6 +983,7 @@ impl MirLowerCtx<'_> {
                     return None;
                 };
                 match (self.comptime_bindings.get(lid)?, field.as_str()) {
+                    (ComptimeValue::Field { is_pub, .. }, "is_pub") => Some(*is_pub),
                     (ComptimeValue::Field { is_copy, .. }, "is_copy") => Some(*is_copy),
                     (ComptimeValue::Field { is_struct, .. }, "is_struct") => Some(*is_struct),
                     (ComptimeValue::Field { is_enum, .. }, "is_enum") => Some(*is_enum),
@@ -947,6 +1016,36 @@ impl MirLowerCtx<'_> {
         }
     }
 
+    fn eval_comptime_int(&self, expr: &HirExpr) -> Option<u64> {
+        match &expr.kind {
+            HirExprKind::Literal(Literal::Int { text, base, .. }) => {
+                u64::from_str_radix(&text.replace('_', ""), base.radix()).ok()
+            }
+            HirExprKind::Field { base, field, .. } => {
+                let HirExprKind::Path {
+                    res: Resolution::Local(lid),
+                    ..
+                } = &base.kind
+                else {
+                    return None;
+                };
+                match (self.comptime_bindings.get(lid)?, field.as_str()) {
+                    (ComptimeValue::Field { index, .. }, "index") => Some(*index as u64),
+                    (ComptimeValue::Field { layout, .. }, "offset") => Some(layout.offset as u64),
+                    (ComptimeValue::Field { layout, .. }, "size") => Some(layout.size as u64),
+                    (ComptimeValue::Field { layout, .. }, "align") => Some(layout.align as u64),
+                    (ComptimeValue::Field { layout, .. }, "gpu_offset") => Some(layout.gpu_offset as u64),
+                    (ComptimeValue::Field { layout, .. }, "gpu_size") => Some(layout.gpu_size as u64),
+                    (ComptimeValue::Field { layout, .. }, "gpu_align") => Some(layout.gpu_align as u64),
+                    (ComptimeValue::Variant { index, .. }, "index") => Some(u64::from(*index)),
+                    (ComptimeValue::Variant { field_count, .. }, "field_count") => Some(*field_count as u64),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn eval_comptime_str(&self, expr: &HirExpr) -> Option<String> {
         match &expr.kind {
             HirExprKind::Literal(Literal::String(s) | Literal::RawString { value: s, .. }) => {
@@ -964,6 +1063,7 @@ impl MirLowerCtx<'_> {
                     (ComptimeValue::Field { name, .. }, "name")
                     | (ComptimeValue::Variant { name, .. }, "name") => Some(name.clone()),
                     (ComptimeValue::Field { element_ty, .. }, "element_ty") => Some(element_ty.clone()),
+                    (ComptimeValue::Field { key_ty, .. }, "key_ty") => Some(key_ty.clone()),
                     (ComptimeValue::Field { ty_name, .. }, "ty") => Some(ty_name.clone()),
                     _ => None,
                 }
@@ -986,10 +1086,14 @@ impl MirLowerCtx<'_> {
         Some(ty)
     }
 
-    pub(super) fn usize_const(&self, n: usize) -> ConstValue {
-        match self.check.pointer_width {
-            PointerWidth::W32 => ConstValue::U32(n as u32),
-            PointerWidth::W64 => ConstValue::U64(n as u64),
+    pub(super) fn usize_const(&mut self, n: usize, span: MirSpan) -> ConstValue {
+        let src_span = SrcSpan::new(slime_diagnostics::FileId(span.file), span.start, span.end);
+        match crate::comptime_eval::check_target_usize(n as u64, self.check.pointer_width, src_span) {
+            Ok(c) => c,
+            Err(d) => {
+                self.diagnostics.push(*d);
+                ConstValue::U32(0)
+            }
         }
     }
 }

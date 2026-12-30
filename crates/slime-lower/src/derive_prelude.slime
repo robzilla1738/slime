@@ -1,0 +1,294 @@
+//! Typed schema descriptors and hygienic item builders for `@derive_fn` compile-time codegen.
+//! Loaded automatically ONLY when a source file uses `@derive_fn` or custom `@derive(...)`.
+
+pub struct FieldInfo {
+    pub name: String,
+    pub ty: String,
+    pub element_ty: String,
+    pub key_ty: String,
+    pub index: usize,
+    pub offset: usize,
+    pub size: usize,
+    pub align: usize,
+    pub gpu_offset: usize,
+    pub gpu_size: usize,
+    pub gpu_align: usize,
+    pub is_pub: bool,
+    pub is_copy: bool,
+    pub is_struct: bool,
+    pub is_enum: bool,
+    pub is_option: bool,
+    pub is_vector: bool,
+    pub is_array: bool,
+    pub is_map: bool,
+    pub attrs: Vec<String>,
+}
+
+impl FieldInfo {
+    pub fn has_attr(self, want: str) -> bool {
+        let mut i = 0usize
+        while i < self.attrs.len() {
+            if self.attrs[i] == want {
+                return true
+            }
+            i += 1usize
+        }
+        false
+    }
+}
+
+pub struct VariantInfo {
+    pub name: String,
+    pub index: u32,
+    pub field_count: usize,
+    pub is_unit: bool,
+    pub is_tuple: bool,
+    pub is_struct: bool,
+    pub fields: Vec<FieldInfo>,
+    pub attrs: Vec<String>,
+}
+
+impl VariantInfo {
+    pub fn has_attr(self, want: str) -> bool {
+        let mut i = 0usize
+        while i < self.attrs.len() {
+            if self.attrs[i] == want {
+                return true
+            }
+            i += 1usize
+        }
+        false
+    }
+}
+
+pub struct TypeInfo {
+    pub name: String,
+    pub is_struct: bool,
+    pub is_enum: bool,
+    pub is_copy: bool,
+    pub size: usize,
+    pub align: usize,
+    pub gpu_size: usize,
+    pub gpu_align: usize,
+    pub pointer_width: u32,
+    pub attrs: Vec<String>,
+    pub fields: Vec<FieldInfo>,
+    pub variants: Vec<VariantInfo>,
+}
+
+impl TypeInfo {
+    pub fn has_attr(self, want: str) -> bool {
+        let mut i = 0usize
+        while i < self.attrs.len() {
+            if self.attrs[i] == want {
+                return true
+            }
+            i += 1usize
+        }
+        false
+    }
+}
+
+pub struct ParamSpec {
+    pub name: String,
+    pub mode: String,
+    pub ty: String,
+}
+
+pub struct FieldSpec {
+    pub name: String,
+    pub ty: String,
+    pub is_pub: bool,
+    pub attrs: Vec<String>,
+}
+
+pub struct VariantSpec {
+    pub name: String,
+    pub payload: String,
+    pub attrs: Vec<String>,
+}
+
+pub struct ItemSpec {
+    pub kind: String,
+    pub target: String,
+    pub name: String,
+    pub ret_ty: String,
+    pub is_pub: bool,
+    pub origin_field: String,
+    pub attrs: Vec<String>,
+    pub params: Vec<ParamSpec>,
+    pub fields: Vec<FieldSpec>,
+    pub variants: Vec<VariantSpec>,
+    pub body: Vec<String>,
+}
+
+pub struct Items {
+    pub items: Vec<ItemSpec>,
+}
+
+pub fn items_new() -> Items {
+    Items { items: Vec.new() }
+}
+
+pub fn param(name: str, ty: str) -> ParamSpec {
+    ParamSpec {
+        name: String.from(name),
+        mode: String.from(""),
+        ty: String.from(ty),
+    }
+}
+
+pub fn mut_param(name: str, ty: str) -> ParamSpec {
+    ParamSpec {
+        name: String.from(name),
+        mode: String.from("mut"),
+        ty: String.from(ty),
+    }
+}
+
+pub fn take_param(name: str, ty: str) -> ParamSpec {
+    ParamSpec {
+        name: String.from(name),
+        mode: String.from("take"),
+        ty: String.from(ty),
+    }
+}
+
+pub fn field_spec(name: str, ty: str, is_pub: bool) -> FieldSpec {
+    FieldSpec {
+        name: String.from(name),
+        ty: String.from(ty),
+        is_pub: is_pub,
+        attrs: Vec.new(),
+    }
+}
+
+pub fn variant_spec(name: str, payload: str) -> VariantSpec {
+    VariantSpec {
+        name: String.from(name),
+        payload: String.from(payload),
+        attrs: Vec.new(),
+    }
+}
+
+pub fn hyg(name: str) -> String {
+    let mut s = String.from("__slime_hyg__")
+    s.push_str(name)
+    s.push_str("__")
+    s
+}
+
+pub fn item_fn(
+    name: str,
+    is_pub: bool,
+    params: Vec<ParamSpec>,
+    ret_ty: str,
+    body: Vec<String>,
+    origin_field: str,
+) -> ItemSpec {
+    ItemSpec {
+        kind: String.from("fn"),
+        target: String.from(""),
+        name: String.from(name),
+        ret_ty: String.from(ret_ty),
+        is_pub: is_pub,
+        origin_field: String.from(origin_field),
+        attrs: Vec.new(),
+        params: params,
+        fields: Vec.new(),
+        variants: Vec.new(),
+        body: body,
+    }
+}
+
+pub fn item_method(
+    target: str,
+    name: str,
+    is_pub: bool,
+    params: Vec<ParamSpec>,
+    ret_ty: str,
+    body: Vec<String>,
+    origin_field: str,
+) -> ItemSpec {
+    ItemSpec {
+        kind: String.from("impl_method"),
+        target: String.from(target),
+        name: String.from(name),
+        ret_ty: String.from(ret_ty),
+        is_pub: is_pub,
+        origin_field: String.from(origin_field),
+        attrs: Vec.new(),
+        params: params,
+        fields: Vec.new(),
+        variants: Vec.new(),
+        body: body,
+    }
+}
+
+pub fn item_const(
+    name: str,
+    is_pub: bool,
+    ty: str,
+    expr: str,
+    origin_field: str,
+) -> ItemSpec {
+    let mut body = Vec.new()
+    body.push(String.from(expr))
+    ItemSpec {
+        kind: String.from("const"),
+        target: String.from(""),
+        name: String.from(name),
+        ret_ty: String.from(ty),
+        is_pub: is_pub,
+        origin_field: String.from(origin_field),
+        attrs: Vec.new(),
+        params: Vec.new(),
+        fields: Vec.new(),
+        variants: Vec.new(),
+        body: body,
+    }
+}
+
+pub fn item_struct(
+    name: str,
+    is_pub: bool,
+    attrs: Vec<String>,
+    fields: Vec<FieldSpec>,
+    origin_field: str,
+) -> ItemSpec {
+    ItemSpec {
+        kind: String.from("struct"),
+        target: String.from(""),
+        name: String.from(name),
+        ret_ty: String.from(""),
+        is_pub: is_pub,
+        origin_field: String.from(origin_field),
+        attrs: attrs,
+        params: Vec.new(),
+        fields: fields,
+        variants: Vec.new(),
+        body: Vec.new(),
+    }
+}
+
+pub fn item_enum(
+    name: str,
+    is_pub: bool,
+    attrs: Vec<String>,
+    variants: Vec<VariantSpec>,
+    origin_field: str,
+) -> ItemSpec {
+    ItemSpec {
+        kind: String.from("enum"),
+        target: String.from(""),
+        name: String.from(name),
+        ret_ty: String.from(""),
+        is_pub: is_pub,
+        origin_field: String.from(origin_field),
+        attrs: attrs,
+        params: Vec.new(),
+        fields: Vec.new(),
+        variants: variants,
+        body: Vec.new(),
+    }
+}

@@ -5,6 +5,8 @@
 //! - Application host contract ([`AppDescriptor`]) via [`generate_app_descriptor`].
 
 mod app_descriptor;
+pub mod comptime_eval;
+pub mod expand;
 mod gpu;
 mod interop_lower;
 mod mir_lower;
@@ -117,19 +119,33 @@ pub fn compile_source_for_target_with_edition(
     pointer_width: PointerWidth,
     edition: slime_syntax::Edition,
 ) -> Result<(HirModule, CheckResult), Vec<Diagnostic>> {
-    let parsed = slime_syntax::parse_with_edition(FileId(0), source, edition);
+    let expanded = expand::expand_source(
+        source,
+        pointer_width,
+        edition,
+        None,
+        None,
+        comptime_eval::ComptimeLimits::default(),
+    )?;
+    let parsed = slime_syntax::parse_with_edition(FileId(0), &expanded.source, edition);
     if parsed.diagnostics.has_errors() {
-        return Err(parsed.diagnostics.into_vec());
+        return Err(expand::remap_expanded_diagnostics(
+            &expanded,
+            parsed.diagnostics.into_vec(),
+        ));
     }
     let hir = lower_module_for_target(ModuleId(0), &parsed.module, pointer_width);
     let mut hir_diags = hir.diagnostics.as_slice().to_vec();
     slime_hir::check_unresolved_imports(&hir, &mut hir_diags);
     if hir_diags.iter().any(|d| d.severity == slime_diagnostics::Severity::Error) {
-        return Err(hir_diags);
+        return Err(expand::remap_expanded_diagnostics(&expanded, hir_diags));
     }
     let check = slime_check::check_module_for_target_with_edition(&hir, pointer_width, edition);
     if check.diagnostics.has_errors() {
-        return Err(check.diagnostics.into_vec());
+        return Err(expand::remap_expanded_diagnostics(
+            &expanded,
+            check.diagnostics.into_vec(),
+        ));
     }
     Ok((hir, check))
 }

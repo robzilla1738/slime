@@ -557,14 +557,16 @@ impl Checker<'_> {
             },
             Ty::ComptimeField => match field {
                 "name" | "ty" | "element_ty" | "key_ty" => Ty::Str,
-                "index" => Ty::Int(IntTy::Usize),
+                "index" | "offset" | "size" | "align" | "gpu_offset" | "gpu_size" | "gpu_align" => {
+                    Ty::Int(IntTy::Usize)
+                }
                 "attrs" => Ty::Slice(Box::new(Ty::Str)),
-                "is_copy" | "is_struct" | "is_enum" | "is_option" | "is_vector" | "is_array" | "is_map" => Ty::Bool,
+                "is_pub" | "is_copy" | "is_struct" | "is_enum" | "is_option" | "is_vector" | "is_array" | "is_map" => Ty::Bool,
                 _ => {
                     self.diagnostics.push(
                         Diagnostic::error(format!("comptime field descriptor has no property `{field}`"))
                             .with_code("E0306")
-                            .with_primary(field_span, "expected `name`, `ty`, `element_ty`, `key_ty`, `index`, `attrs`, `is_copy`, `is_struct`, `is_enum`, `is_option`, `is_vector`, `is_array`, or `is_map`"),
+                            .with_primary(field_span, "expected `name`, `ty`, `element_ty`, `key_ty`, `index`, `offset`, `size`, `align`, `gpu_offset`, `gpu_size`, `gpu_align`, `attrs`, `is_pub`, `is_copy`, `is_struct`, `is_enum`, `is_option`, `is_vector`, `is_array`, or `is_map`"),
                     );
                     Ty::Error
                 }

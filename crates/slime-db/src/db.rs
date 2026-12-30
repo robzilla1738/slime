@@ -383,11 +383,30 @@ impl SlimeDb {
         target: TargetKind,
         edition: Edition,
     ) -> Vec<Diagnostic> {
+        let expanded = if slime_lower::expand::source_may_use_custom_derives(text) {
+            match slime_lower::expand::expand_source(
+                text,
+                target.pointer_width(),
+                edition,
+                None,
+                None,
+                slime_lower::comptime_eval::ComptimeLimits::default(),
+            ) {
+                Ok(e) => Some(e),
+                Err(diags) => return diags,
+            }
+        } else {
+            None
+        };
+        let effective = expanded.as_ref().map_or(text, |e| e.source.as_str());
         let mut db = Self::new();
-        let file = db.update_file(path.into(), text.into(), target, edition, false).file;
+        let file = db.update_file(path.into(), effective.to_owned(), target, edition, false).file;
         let mut diagnostics = db.diagnostics(file);
         if let Some(hir) = db.hir(file) {
             slime_hir::check_unresolved_imports(hir, &mut diagnostics);
+        }
+        if let Some(exp) = &expanded {
+            diagnostics = slime_lower::expand::remap_expanded_diagnostics(exp, diagnostics);
         }
         diagnostics
     }
