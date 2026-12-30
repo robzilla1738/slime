@@ -660,7 +660,7 @@
    "agent": "v04-builder",
    "branch": "v0.1.0/work/V04-tune-releases-with-real-runs",
    "since": "2026-12-30T22:52:12Z",
-   "until": "2026-12-31T10:52:12Z",
+   "until": "2026-12-31T10:56:15Z",
    "writes": [
     "bench/v04_pgo",
     "crates/slime-cli/src/commands/build/mod.rs",
@@ -674,6 +674,7 @@
     "crates/slime-llvm/src/driver.rs",
     "crates/slime-llvm/src/emit.rs",
     "crates/slime-llvm/src/facts/tbaa.rs",
+    "crates/slime-llvm/src/ops/emitter.rs",
     "crates/slime-llvm/src/ops/module.rs",
     "crates/slime-llvm/src/ops/term.rs",
     "crates/slime-llvm/src/profile",
