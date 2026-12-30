@@ -54,6 +54,8 @@ pub struct VParam {
     pub is_size: bool,
     /// Original surface was `Vec<T>` (rather than a slice `[T]`).
     pub is_vec: bool,
+    /// Original surface used `take` ownership transfer semantics.
+    pub is_take: bool,
 }
 
 /// Verification-level binary operators distinguishing trapping vs wrapping/saturating arithmetic.
@@ -246,6 +248,24 @@ pub enum VExprKind {
     },
     /// Slice literal `[e0, e1, ...]`.
     SliceLit(Vec<VExpr>),
+    /// Empty `Vec.new()`.
+    VecNew,
+    /// Functional `vec.push(value)` producing a slice one element longer.
+    VecPush {
+        /// Base vector/slice expression.
+        base: Box<VExpr>,
+        /// Appended element value.
+        value: Box<VExpr>,
+    },
+    /// Ghost specification helper: smallest cyclic offset `k < slots.len()` where `slots[(pos + k) % len].0 == target`.
+    ProbeDist0 {
+        /// Slice of `u32` or tuples whose field `.0` is `u32`.
+        slots: Box<VExpr>,
+        /// Starting index (`usize`).
+        pos: Box<VExpr>,
+        /// Target value (`u32`).
+        target: Box<VExpr>,
+    },
     /// Conditional expression.
     If {
         /// Boolean condition.
@@ -687,6 +707,7 @@ struct LowerCtx<'a> {
     /// Counter for loop specs inside the target function.
     loop_counter: usize,
     in_ensures: bool,
+    in_loop_inv: bool,
     in_target_header: bool,
     header_invariants: Vec<VExpr>,
     header_decreases: Option<VExpr>,
@@ -713,6 +734,7 @@ impl<'a> LowerCtx<'a> {
             raw_methods: BTreeMap::new(),
             loop_counter: 0,
             in_ensures: false,
+            in_loop_inv: false,
             in_target_header: false,
             header_invariants: Vec::new(),
             header_decreases: None,
@@ -958,6 +980,7 @@ impl<'a> LowerCtx<'a> {
                 (t, sz, type_expr_is_vec(pty))
             };
             let is_mut = p.mode == ParamMode::Mut;
+            let is_take = p.mode == ParamMode::Take;
             env.insert(p.name.name.clone(), (ty.clone(), is_size));
             params.push(VParam {
                 name: p.name.name.clone(),
@@ -965,6 +988,7 @@ impl<'a> LowerCtx<'a> {
                 is_mut,
                 is_size,
                 is_vec,
+                is_take,
             });
         }
 
@@ -1119,6 +1143,15 @@ impl<'a> LowerCtx<'a> {
                 }
                 ExprKind::Continue { label: None } => {
                     stmts.push(VStmt::Continue);
+                    None
+                }
+                ExprKind::MethodCall {
+                    base,
+                    method,
+                    args,
+                    ..
+                } if method.name == "push" && args.len() == 1 => {
+                    stmts.push(self.lower_vec_push_stmt(base, &args[0].value, env)?);
                     None
                 }
                 ExprKind::If { pattern: None, .. }
@@ -1555,6 +1588,15 @@ impl<'a> LowerCtx<'a> {
                     });
                     Ok(())
                 }
+                ExprKind::MethodCall {
+                    base,
+                    method,
+                    args,
+                    ..
+                } if method.name == "push" && args.len() == 1 => {
+                    out.push(self.lower_vec_push_stmt(base, &args[0].value, env)?);
+                    Ok(())
+                }
                 _ => {
                     let e = self.lower_expr(expr, env, None, false)?;
                     out.push(VStmt::Expr(e));
@@ -1576,12 +1618,29 @@ impl<'a> LowerCtx<'a> {
         }
         if let Some(spec) = self.override_spec.and_then(|s| s.loops.get(&loop_idx)) {
             let mut invs = Vec::new();
+            self.in_loop_inv = true;
             for s in &spec.invariants {
-                let ast = parse_expr_str(s)?;
-                let e = self.lower_expr(&ast, env, Some(&Ty::Bool), false)?;
-                ensure_bool(&e, "invariant")?;
+                let ast = match parse_expr_str(s) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        self.in_loop_inv = false;
+                        return Err(e);
+                    }
+                };
+                let e = match self.lower_expr(&ast, env, Some(&Ty::Bool), false) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        self.in_loop_inv = false;
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = ensure_bool(&e, "invariant") {
+                    self.in_loop_inv = false;
+                    return Err(e);
+                }
                 invs.push(e);
             }
+            self.in_loop_inv = false;
             let dec = match &spec.decreases {
                 Some(d) => {
                     let ast = parse_expr_str(d)?;
@@ -1595,6 +1654,38 @@ impl<'a> LowerCtx<'a> {
             return Ok((self.header_invariants.clone(), self.header_decreases.clone()));
         }
         Ok((Vec::new(), None))
+    }
+
+    fn lower_vec_push_stmt(
+        &mut self,
+        base: &Expr,
+        arg: &Expr,
+        env: &mut BTreeMap<String, (Ty, bool)>,
+    ) -> Result<VStmt, String> {
+        let target_v = self.lower_assign_target(base, env)?;
+        let target_ty = self.assign_target_ty(&target_v, env)?;
+        let Ty::Slice(elem_ty) = target_ty.clone() else {
+            return Err(format!("cannot call `.push(...)` on `{}`", target_ty.slime_name()));
+        };
+        let cur = self.lower_expr(base, env, Some(&target_ty), false)?;
+        let val = self.lower_expr(arg, env, Some(&elem_ty), false)?;
+        if val.ty != *elem_ty {
+            return Err(format!(
+                "method `push` type mismatch: expected `{}`, got `{}`",
+                elem_ty.slime_name(),
+                val.ty.slime_name()
+            ));
+        }
+        Ok(VStmt::Assign {
+            target: target_v,
+            value: VExpr::new(
+                VExprKind::VecPush {
+                    base: Box::new(cur),
+                    value: Box::new(val),
+                },
+                target_ty,
+            ),
+        })
     }
 
     fn lower_assign_target(
@@ -1872,7 +1963,19 @@ impl<'a> LowerCtx<'a> {
             ExprKind::Call { callee, args, .. } => self.lower_call(callee, args, env, hint, hint_size),
             ExprKind::MethodCall {
                 base, method, args, ..
-            } => self.lower_method_call(base, &method.name, args, env, hint),
+            } => {
+                if method.name == "new" && args.is_empty() {
+                    if let ExprKind::Path(p) = &base.kind {
+                        if p.segments.len() == 1 && p.segments[0].ident.name == "Vec" {
+                            let Some(ht @ Ty::Slice(_)) = hint else {
+                                return Err("`Vec.new()` requires an explicit `Vec<T>` type annotation".to_owned());
+                            };
+                            return Ok(VExpr::new(VExprKind::VecNew, ht.clone()));
+                        }
+                    }
+                }
+                self.lower_method_call(base, &method.name, args, env, hint)
+            }
             ExprKind::If {
                 pattern: None,
                 cond,
@@ -2158,8 +2261,8 @@ impl<'a> LowerCtx<'a> {
                 return Ok(VExpr::new(VExprKind::ResultErr(Box::new(v)), ty));
             }
             "old" => {
-                if !self.in_ensures {
-                    return Err("`old(...)` is only allowed inside `ensures`".to_owned());
+                if !self.in_ensures && !self.in_loop_inv {
+                    return Err("`old(...)` is only allowed inside `ensures` or loop `invariant`".to_owned());
                 }
                 if args.len() != 1 {
                     return Err("`old` expects 1 argument".to_owned());
@@ -2167,6 +2270,32 @@ impl<'a> LowerCtx<'a> {
                 let v = self.lower_expr(&args[0].value, env, hint, false)?;
                 let ty = v.ty.clone();
                 return Ok(VExpr::new(VExprKind::Old(Box::new(v)), ty));
+            }
+            "probe_dist0" => {
+                if args.len() != 3 {
+                    return Err("`probe_dist0(slots, pos, target)` expects 3 arguments".to_owned());
+                }
+                let slots = self.lower_expr(&args[0].value, env, None, false)?;
+                let ok_elem = matches!(
+                    &slots.ty,
+                    Ty::Slice(elem)
+                        if matches!(elem.as_ref(), Ty::Int { signed: false, bits: 32 })
+                            || matches!(elem.as_ref(), Ty::Tuple(ts) if matches!(ts.first(), Some(Ty::Int { signed: false, bits: 32 })))
+                );
+                if !ok_elem {
+                    return Err("`probe_dist0` requires a slice of `u32` or tuples starting with `u32`".to_owned());
+                }
+                let idx_ty = Ty::uint(self.ptr_bits.bits());
+                let pos = self.lower_expr(&args[1].value, env, Some(&idx_ty), true)?;
+                let target = self.lower_expr(&args[2].value, env, Some(&Ty::uint(32)), false)?;
+                return Ok(VExpr::new(
+                    VExprKind::ProbeDist0 {
+                        slots: Box::new(slots),
+                        pos: Box::new(pos),
+                        target: Box::new(target),
+                    },
+                    idx_ty,
+                ));
             }
             "implies" => {
                 if args.len() != 2 {
@@ -2924,6 +3053,15 @@ fn collect_calls_in_expr(e: &VExpr, out: &mut Vec<String>) {
             collect_calls_in_expr(index, out);
             collect_calls_in_expr(value, out);
         }
+        VExprKind::VecPush { base, value } => {
+            collect_calls_in_expr(base, out);
+            collect_calls_in_expr(value, out);
+        }
+        VExprKind::ProbeDist0 { slots, pos, target } => {
+            collect_calls_in_expr(slots, out);
+            collect_calls_in_expr(pos, out);
+            collect_calls_in_expr(target, out);
+        }
         VExprKind::StructLit { fields, .. } => {
             for (_, v) in fields {
                 collect_calls_in_expr(v, out);
@@ -2991,6 +3129,6 @@ fn collect_calls_in_expr(e: &VExpr, out: &mut Vec<String>) {
                 collect_calls_in_expr(t, out);
             }
         }
-        VExprKind::Lit(_) | VExprKind::Var(_) | VExprKind::OptionNone => {}
+        VExprKind::Lit(_) | VExprKind::Var(_) | VExprKind::OptionNone | VExprKind::VecNew => {}
     }
 }

@@ -212,6 +212,19 @@ impl<'a> Evaluator<'a> {
                 Ok(())
             }
             VStmt::Assign { target, value } => {
+                if let (
+                    AssignTarget::Var(name),
+                    VExprKind::VecPush { base, value: elem_expr },
+                ) = (target, &value.kind)
+                {
+                    if matches!(&base.kind, VExprKind::Var(bname) if bname == name) {
+                        let ev = self.eval_expr(elem_expr, env)?;
+                        if let Some(Value::Slice(items)) = env.get_mut(name) {
+                            items.push(ev);
+                            return Ok(());
+                        }
+                    }
+                }
                 let v = self.eval_expr(value, env)?;
                 self.assign_target(target, v, env)
             }
@@ -493,8 +506,17 @@ impl<'a> Evaluator<'a> {
                 set_field(bv, name, vv)
             }
             VExprKind::Index { base, index } => {
-                let bv = self.eval_expr(base, env)?;
                 let iv = self.eval_expr(index, env)?;
+                if let VExprKind::Var(name) = &base.kind {
+                    let Some(bv) = env.get(name) else {
+                        return Err(Flow::Trap(EvalFailure {
+                            kind: FailureKind::InternalSoundnessMismatch,
+                            detail: format!("unbound variable `{name}`"),
+                        }));
+                    };
+                    return get_index(bv, &iv);
+                }
+                let bv = self.eval_expr(base, env)?;
                 get_index(&bv, &iv)
             }
             VExprKind::IndexSet { base, index, value } => {
@@ -504,27 +526,49 @@ impl<'a> Evaluator<'a> {
                 set_index(bv, &iv, vv)
             }
             VExprKind::Len(base) => {
-                let Value::Slice(items) = self.eval_expr(base, env)? else {
-                    return Err(Flow::Trap(EvalFailure {
-                        kind: FailureKind::ContractTrap,
-                        detail: "len() on non-slice".to_owned(),
-                    }));
+                let len = if let VExprKind::Var(name) = &base.kind {
+                    let Some(Value::Slice(items)) = env.get(name) else {
+                        return Err(Flow::Trap(EvalFailure {
+                            kind: FailureKind::ContractTrap,
+                            detail: "len() on non-slice".to_owned(),
+                        }));
+                    };
+                    items.len()
+                } else {
+                    let Value::Slice(items) = self.eval_expr(base, env)? else {
+                        return Err(Flow::Trap(EvalFailure {
+                            kind: FailureKind::ContractTrap,
+                            detail: "len() on non-slice".to_owned(),
+                        }));
+                    };
+                    items.len()
                 };
                 Ok(Value::Int {
                     signed: false,
                     bits: self.prog.ptr_bits.bits(),
-                    val: items.len() as i128,
+                    val: len as i128,
                     is_size: true,
                 })
             }
             VExprKind::IsEmpty(base) => {
-                let Value::Slice(items) = self.eval_expr(base, env)? else {
-                    return Err(Flow::Trap(EvalFailure {
-                        kind: FailureKind::ContractTrap,
-                        detail: "is_empty() on non-slice".to_owned(),
-                    }));
+                let empty = if let VExprKind::Var(name) = &base.kind {
+                    let Some(Value::Slice(items)) = env.get(name) else {
+                        return Err(Flow::Trap(EvalFailure {
+                            kind: FailureKind::ContractTrap,
+                            detail: "is_empty() on non-slice".to_owned(),
+                        }));
+                    };
+                    items.is_empty()
+                } else {
+                    let Value::Slice(items) = self.eval_expr(base, env)? else {
+                        return Err(Flow::Trap(EvalFailure {
+                            kind: FailureKind::ContractTrap,
+                            detail: "is_empty() on non-slice".to_owned(),
+                        }));
+                    };
+                    items.is_empty()
                 };
-                Ok(Value::Bool(items.is_empty()))
+                Ok(Value::Bool(empty))
             }
             VExprKind::Sum(base) => {
                 let Value::Slice(items) = self.eval_expr(base, env)? else {
@@ -605,6 +649,53 @@ impl<'a> Evaluator<'a> {
                 }
                 Ok(Value::Slice(out))
             }
+            VExprKind::VecNew => Ok(Value::Slice(Vec::new())),
+            VExprKind::VecPush { base, value } => {
+                let Value::Slice(mut items) = self.eval_expr(base, env)? else {
+                    return Err(Flow::Trap(EvalFailure {
+                        kind: FailureKind::ContractTrap,
+                        detail: "push() on non-slice".to_owned(),
+                    }));
+                };
+                items.push(self.eval_expr(value, env)?);
+                Ok(Value::Slice(items))
+            }
+            VExprKind::ProbeDist0 { slots, pos, target } => {
+                let Value::Slice(items) = self.eval_expr(slots, env)? else {
+                    return Err(Flow::Trap(EvalFailure {
+                        kind: FailureKind::ContractTrap,
+                        detail: "probe_dist0() on non-slice".to_owned(),
+                    }));
+                };
+                let len = items.len();
+                let pos_v = self.eval_expr(pos, env)?.as_i128().unwrap_or(-1);
+                let tgt = self.eval_expr(target, env)?.as_i128().unwrap_or(-1);
+                if len == 0 || pos_v < 0 || (pos_v as usize) >= len {
+                    return Err(Flow::Trap(EvalFailure {
+                        kind: FailureKind::ContractTrap,
+                        detail: "probe_dist0() start out of range".to_owned(),
+                    }));
+                }
+                for k in 0..len {
+                    let idx = ((pos_v as usize) + k) % len;
+                    let f0 = match &items[idx] {
+                        Value::Tuple(ts) => ts.first().and_then(Value::as_i128),
+                        other => other.as_i128(),
+                    };
+                    if f0 == Some(tgt) {
+                        return Ok(Value::Int {
+                            signed: false,
+                            bits: self.prog.ptr_bits.bits(),
+                            val: k as i128,
+                            is_size: true,
+                        });
+                    }
+                }
+                Err(Flow::Trap(EvalFailure {
+                    kind: FailureKind::ContractTrap,
+                    detail: "probe_dist0() target absent".to_owned(),
+                }))
+            }
             VExprKind::EnumLit {
                 name,
                 variant,
@@ -673,9 +764,10 @@ impl<'a> Evaluator<'a> {
             VExprKind::Forall { var, lo, hi, body } => {
                 let lo_v = self.eval_expr(lo, env)?.as_i128().unwrap_or(0);
                 let hi_v = self.eval_expr(hi, env)?.as_i128().unwrap_or(0);
+                let saved = env.get(var).cloned();
+                let mut res = Ok(Value::Bool(true));
                 for i in lo_v..hi_v {
-                    let mut qenv = env.clone();
-                    qenv.insert(
+                    env.insert(
                         var.clone(),
                         Value::Int {
                             signed: false,
@@ -684,18 +776,35 @@ impl<'a> Evaluator<'a> {
                             is_size: true,
                         },
                     );
-                    if !self.eval_expr(body, &mut qenv)?.as_bool().unwrap_or(false) {
-                        return Ok(Value::Bool(false));
+                    match self.eval_expr(body, env) {
+                        Ok(v) if v.as_bool().unwrap_or(false) => {}
+                        Ok(_) => {
+                            res = Ok(Value::Bool(false));
+                            break;
+                        }
+                        Err(e) => {
+                            res = Err(e);
+                            break;
+                        }
                     }
                 }
-                Ok(Value::Bool(true))
+                match saved {
+                    Some(v) => {
+                        env.insert(var.clone(), v);
+                    }
+                    None => {
+                        env.remove(var);
+                    }
+                }
+                res
             }
             VExprKind::Exists { var, lo, hi, body } => {
                 let lo_v = self.eval_expr(lo, env)?.as_i128().unwrap_or(0);
                 let hi_v = self.eval_expr(hi, env)?.as_i128().unwrap_or(0);
+                let saved = env.get(var).cloned();
+                let mut res = Ok(Value::Bool(false));
                 for i in lo_v..hi_v {
-                    let mut qenv = env.clone();
-                    qenv.insert(
+                    env.insert(
                         var.clone(),
                         Value::Int {
                             signed: false,
@@ -704,11 +813,27 @@ impl<'a> Evaluator<'a> {
                             is_size: true,
                         },
                     );
-                    if self.eval_expr(body, &mut qenv)?.as_bool().unwrap_or(false) {
-                        return Ok(Value::Bool(true));
+                    match self.eval_expr(body, env) {
+                        Ok(v) if v.as_bool().unwrap_or(false) => {
+                            res = Ok(Value::Bool(true));
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            res = Err(e);
+                            break;
+                        }
                     }
                 }
-                Ok(Value::Bool(false))
+                match saved {
+                    Some(v) => {
+                        env.insert(var.clone(), v);
+                    }
+                    None => {
+                        env.remove(var);
+                    }
+                }
+                res
             }
             VExprKind::Sorted(slice) => {
                 let Value::Slice(items) = self.eval_expr(slice, env)? else {
@@ -1908,11 +2033,13 @@ pub fn render_slime_test(
     );
     let mut setup = String::new();
     let mut call_args = Vec::new();
+    let mut param_exprs = BTreeMap::new();
+    let has_symbolic = witness.iter().any(|(_, v)| value_has_symbolic(v));
     let is_method = f.name.contains("::");
     for (idx, (p, (_, v))) in f.params.iter().zip(witness).enumerate() {
         let is_receiver = is_method && idx == 0;
+        let var_name = format!("arg_{}", p.name);
         if p.is_vec {
-            let var_name = format!("arg_{}", p.name);
             let vec_ty = match &p.ty {
                 Ty::Slice(elem) => format!("Vec<{}>", elem.slime_name()),
                 other => other.slime_name(),
@@ -1923,30 +2050,91 @@ pub fn render_slime_test(
                     setup.push_str(&format!("    {var_name}.push({})\n", item.to_slime_literal()));
                 }
             } else if let Value::SymbolicSlice { len, elem_ty } = v {
-                setup.push_str(&format!("    // symbolic Vec<{elem_ty}> of len {len}\n"));
+                setup.push_str(&format!(
+                    "    // symbolic Vec<{elem_ty}> of len {len} (cannot allocate concretely on {}-bit hardware)\n",
+                    ptr_bits.bits()
+                ));
             }
-            let prefix = if p.is_mut { "mut " } else { "" };
+            let prefix = if p.is_mut {
+                "mut "
+            } else if p.is_take {
+                "take "
+            } else {
+                ""
+            };
             call_args.push(format!("{prefix}{var_name}"));
-        } else if p.is_mut || matches!(p.ty, Ty::Slice(_)) || is_receiver {
+            param_exprs.insert(p.name.clone(), var_name);
+        } else if p.is_mut || p.is_take || matches!(p.ty, Ty::Slice(_)) || is_receiver {
             let lit = v.to_slime_literal();
             if p.is_mut {
-                setup.push_str(&format!("    let mut arg_{} = {lit}\n", p.name));
+                setup.push_str(&format!("    let mut {var_name} = {lit}\n"));
             } else {
-                setup.push_str(&format!("    let arg_{} = {lit}\n", p.name));
+                setup.push_str(&format!("    let {var_name} = {lit}\n"));
             }
-            let prefix = if p.is_mut { "mut " } else { "" };
-            let slice_ref = if matches!(p.ty, Ty::Slice(_)) {
-                format!("arg_{}[..]", p.name)
+            let prefix = if p.is_mut {
+                "mut "
+            } else if p.is_take {
+                "take "
             } else {
-                format!("arg_{}", p.name)
+                ""
+            };
+            let slice_ref = if matches!(p.ty, Ty::Slice(_)) {
+                format!("{var_name}[..]")
+            } else {
+                var_name.clone()
             };
             call_args.push(format!("{prefix}{slice_ref}"));
+            param_exprs.insert(p.name.clone(), slice_ref);
         } else {
-            call_args.push(v.to_slime_literal());
+            let lit = v.to_slime_literal();
+            if kind == FailureKind::PostconditionViolated {
+                setup.push_str(&format!("    let {var_name} = {lit}\n"));
+                call_args.push(var_name.clone());
+                param_exprs.insert(p.name.clone(), var_name);
+            } else {
+                call_args.push(lit);
+            }
         }
     }
+
+    let mut pre_old = String::new();
+    let mut post_checks = String::new();
+    if kind == FailureKind::PostconditionViolated && !has_symbolic && !f.contract.ensures.is_empty() {
+        let mut next_id = 0usize;
+        let mut all_rendered = true;
+        let mut rendered_pre = String::new();
+        let mut rendered_post = String::new();
+        for (idx, ens) in f.contract.ensures.iter().enumerate() {
+            let binder = f
+                .contract
+                .ensures_binders
+                .get(idx)
+                .unwrap_or(&f.contract.ensures_binder);
+            let mut ctx = ContractRenderCtx {
+                param_exprs: &param_exprs,
+                binder,
+                locals: Vec::new(),
+                pre_stmts: &mut rendered_pre,
+                post_stmts: &mut rendered_post,
+                next_id: &mut next_id,
+                ptr_bits,
+            };
+            match ctx.render_expr(ens, false) {
+                Ok(cond) => rendered_post.push_str(&format!("    assert {cond}\n")),
+                Err(()) => {
+                    all_rendered = false;
+                    break;
+                }
+            }
+        }
+        if all_rendered {
+            pre_old = rendered_pre;
+            post_checks = rendered_post;
+        }
+    }
+
     out.push_str(&format!(
-        "test \"{short_name}_counterexample_{}\" {{\n{setup}",
+        "test \"{short_name}_counterexample_{}\" {{\n{setup}{pre_old}",
         kind.as_str()
     ));
     let args_joined = call_args.join(", ");
@@ -1964,12 +2152,380 @@ pub fn render_slime_test(
         out.push_str(&format!("    let _out = {}({args_joined})\n", f.name));
     }
     if kind == FailureKind::PostconditionViolated {
-        out.push_str("    // Postcondition failed on this witness; assert contract after fix:\n");
-        out.push_str("    assert false\n");
+        if !post_checks.is_empty() {
+            out.push_str(&post_checks);
+        } else {
+            out.push_str("    // Postcondition failed on this witness (could not render runnable assertion).\n");
+            out.push_str("    assert false\n");
+        }
     } else {
         out.push_str("    // Runtime trap occurred on this witness under the stated requires:\n");
         out.push_str("    assert true\n");
     }
     out.push_str("}\n");
     out
+}
+
+fn value_has_symbolic(v: &Value) -> bool {
+    match v {
+        Value::SymbolicSlice { .. } => true,
+        Value::Slice(xs) | Value::Tuple(xs) => xs.iter().any(value_has_symbolic),
+        Value::Option(Some(x)) => value_has_symbolic(x),
+        Value::Result(Ok(x)) | Value::Result(Err(x)) => value_has_symbolic(x),
+        Value::Struct { fields, .. } => fields.iter().any(|(_, x)| value_has_symbolic(x)),
+        Value::Enum { payload, .. } => payload.iter().any(value_has_symbolic),
+        _ => false,
+    }
+}
+
+struct ContractRenderCtx<'a> {
+    param_exprs: &'a BTreeMap<String, String>,
+    binder: &'a str,
+    locals: Vec<String>,
+    pre_stmts: &'a mut String,
+    post_stmts: &'a mut String,
+    next_id: &'a mut usize,
+    ptr_bits: PointerBits,
+}
+
+impl<'a> ContractRenderCtx<'a> {
+    fn fresh(&mut self, prefix: &str) -> String {
+        let id = *self.next_id;
+        *self.next_id += 1;
+        format!("{prefix}_{id}")
+    }
+
+    fn hoist_old(&mut self, expr: &VExpr) -> Result<String, ()> {
+        let mut pre_body = String::new();
+        let val_expr = {
+            let mut sub = ContractRenderCtx {
+                param_exprs: self.param_exprs,
+                binder: self.binder,
+                locals: Vec::new(),
+                pre_stmts: self.pre_stmts,
+                post_stmts: &mut pre_body,
+                next_id: self.next_id,
+                ptr_bits: self.ptr_bits,
+            };
+            sub.render_expr(expr, true)?
+        };
+        let snap = self.fresh("__old");
+        self.pre_stmts.push_str(&pre_body);
+        self.pre_stmts.push_str(&format!("    let {snap} = {val_expr}\n"));
+        Ok(snap)
+    }
+
+    fn render_expr(&mut self, expr: &VExpr, in_old: bool) -> Result<String, ()> {
+        match &expr.kind {
+            VExprKind::Lit(v) => Ok(v.to_slime_literal()),
+            VExprKind::Var(name) => {
+                if self.locals.iter().any(|l| l == name) {
+                    Ok(name.clone())
+                } else if !in_old && name == self.binder {
+                    Ok("_out".to_owned())
+                } else if let Some(mapped) = self.param_exprs.get(name) {
+                    Ok(mapped.clone())
+                } else {
+                    Err(())
+                }
+            }
+            VExprKind::Old(inner) => {
+                if in_old {
+                    self.render_expr(inner, true)
+                } else {
+                    self.hoist_old(inner)
+                }
+            }
+            VExprKind::Field { base, name } => {
+                if !in_old && matches!(base.kind, VExprKind::Old(_)) {
+                    let VExprKind::Old(inner) = &base.kind else { unreachable!() };
+                    return self.hoist_old(&VExpr::new(
+                        VExprKind::Field {
+                            base: inner.clone(),
+                            name: name.clone(),
+                        },
+                        expr.ty.clone(),
+                    ));
+                }
+                Ok(format!("({}).{name}", self.render_expr(base, in_old)?))
+            }
+            VExprKind::Len(base) => {
+                if !in_old && matches!(base.kind, VExprKind::Old(_)) {
+                    let VExprKind::Old(inner) = &base.kind else { unreachable!() };
+                    return self.hoist_old(&VExpr::new(VExprKind::Len(inner.clone()), expr.ty.clone()));
+                }
+                Ok(format!("({}).len()", self.render_expr(base, in_old)?))
+            }
+            VExprKind::IsEmpty(base) => {
+                if !in_old && matches!(base.kind, VExprKind::Old(_)) {
+                    let VExprKind::Old(inner) = &base.kind else { unreachable!() };
+                    return self.hoist_old(&VExpr::new(VExprKind::IsEmpty(inner.clone()), expr.ty.clone()));
+                }
+                Ok(format!("({}).is_empty()", self.render_expr(base, in_old)?))
+            }
+            VExprKind::Index { base, index } => {
+                if !in_old && matches!(base.kind, VExprKind::Old(_)) {
+                    let VExprKind::Old(inner) = &base.kind else { unreachable!() };
+                    return self.hoist_old(&VExpr::new(
+                        VExprKind::Index {
+                            base: inner.clone(),
+                            index: index.clone(),
+                        },
+                        expr.ty.clone(),
+                    ));
+                }
+                let b = self.render_expr(base, in_old)?;
+                let i = self.render_expr(index, in_old)?;
+                Ok(format!("({b})[{i}]"))
+            }
+            VExprKind::Binary { op, lhs, rhs } => {
+                let l = self.render_expr(lhs, in_old)?;
+                let r = self.render_expr(rhs, in_old)?;
+                Ok(match op {
+                    VBinOp::Implies => format!("(!({l}) || ({r}))"),
+                    VBinOp::Add | VBinOp::WrappingAdd => format!("(({l}) + ({r}))"),
+                    VBinOp::Sub | VBinOp::WrappingSub => format!("(({l}) - ({r}))"),
+                    VBinOp::Mul | VBinOp::WrappingMul => format!("(({l}) * ({r}))"),
+                    VBinOp::Div => format!("(({l}) / ({r}))"),
+                    VBinOp::Rem => format!("(({l}) % ({r}))"),
+                    VBinOp::BitAnd => format!("(({l}) & ({r}))"),
+                    VBinOp::BitOr => format!("(({l}) | ({r}))"),
+                    VBinOp::BitXor => format!("(({l}) ^ ({r}))"),
+                    VBinOp::Shl => format!("(({l}) << ({r}))"),
+                    VBinOp::Shr => format!("(({l}) >> ({r}))"),
+                    VBinOp::Eq => format!("(({l}) == ({r}))"),
+                    VBinOp::Ne => format!("(({l}) != ({r}))"),
+                    VBinOp::Lt => format!("(({l}) < ({r}))"),
+                    VBinOp::Le => format!("(({l}) <= ({r}))"),
+                    VBinOp::Gt => format!("(({l}) > ({r}))"),
+                    VBinOp::Ge => format!("(({l}) >= ({r}))"),
+                    VBinOp::And => format!("(({l}) && ({r}))"),
+                    VBinOp::Or => format!("(({l}) || ({r}))"),
+                    VBinOp::SaturatingAdd | VBinOp::SaturatingSub => return Err(()),
+                })
+            }
+            VExprKind::Unary { op, expr: inner } => {
+                let v = self.render_expr(inner, in_old)?;
+                Ok(match op {
+                    VUnaryOp::Neg => format!("(-({v}))"),
+                    VUnaryOp::Not => format!("(!({v}))"),
+                    VUnaryOp::BitNot => format!("(~({v}))"),
+                })
+            }
+            VExprKind::Cast {
+                expr: inner,
+                to_ty,
+                to_is_size,
+            } => {
+                let v = self.render_expr(inner, in_old)?;
+                let m = match (to_ty, *to_is_size) {
+                    (Ty::Int { signed: false, .. }, true) => "to_usize".to_owned(),
+                    (Ty::Int { signed: true, .. }, true) => "to_isize".to_owned(),
+                    other => format!("to_{}", other.0.slime_name()),
+                };
+                Ok(format!("({v}).{m}()"))
+            }
+            VExprKind::OptionSome(inner) => Ok(format!("Some({})", self.render_expr(inner, in_old)?)),
+            VExprKind::OptionNone => Ok("None".to_owned()),
+            VExprKind::ResultOk(inner) => Ok(format!("Ok({})", self.render_expr(inner, in_old)?)),
+            VExprKind::ResultErr(inner) => Ok(format!("Err({})", self.render_expr(inner, in_old)?)),
+            VExprKind::IsSome(inner) => Ok(format!("({}).is_some()", self.render_expr(inner, in_old)?)),
+            VExprKind::IsNone(inner) => Ok(format!("({}).is_none()", self.render_expr(inner, in_old)?)),
+            VExprKind::IsOk(inner) => Ok(format!("({}).is_ok()", self.render_expr(inner, in_old)?)),
+            VExprKind::IsErr(inner) => Ok(format!("({}).is_err()", self.render_expr(inner, in_old)?)),
+            VExprKind::Unwrap(inner) => Ok(format!("({}).unwrap()", self.render_expr(inner, in_old)?)),
+            VExprKind::StructLit { name, fields } => {
+                let mut fs = Vec::with_capacity(fields.len());
+                for (k, fe) in fields {
+                    fs.push(format!("{k}: {}", self.render_expr(fe, in_old)?));
+                }
+                Ok(format!("{name} {{ {} }}", fs.join(", ")))
+            }
+            VExprKind::TupleLit(es) => {
+                let mut parts = Vec::with_capacity(es.len());
+                for e in es {
+                    parts.push(self.render_expr(e, in_old)?);
+                }
+                Ok(format!("({})", parts.join(", ")))
+            }
+            VExprKind::EnumLit {
+                name,
+                variant,
+                payload,
+            } => {
+                if payload.is_empty() {
+                    Ok(format!("{name}.{variant}"))
+                } else {
+                    let mut parts = Vec::with_capacity(payload.len());
+                    for e in payload {
+                        parts.push(self.render_expr(e, in_old)?);
+                    }
+                    Ok(format!("{name}.{variant}({})", parts.join(", ")))
+                }
+            }
+            VExprKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let c = self.render_expr(cond, in_old)?;
+                let t = self.render_expr(then_expr, in_old)?;
+                let e = self.render_expr(else_expr, in_old)?;
+                Ok(format!("if {c} {{ {t} }} else {{ {e} }}"))
+            }
+            VExprKind::Sum(base) => {
+                let s = self.render_expr(base, in_old)?;
+                let acc = self.fresh("__sum");
+                let idx = self.fresh("__si");
+                let zero = Value::int(
+                    matches!(expr.ty, Ty::Int { signed: true, .. }),
+                    match expr.ty {
+                        Ty::Int { bits, .. } => bits,
+                        _ => 64,
+                    },
+                    0,
+                    false,
+                )
+                .ok_or(())?
+                .to_slime_literal();
+                let stmts = if in_old { &mut *self.pre_stmts } else { &mut *self.post_stmts };
+                stmts.push_str(&format!(
+                    "    let mut {acc} = {zero}\n    for {idx} in 0usize..({s}).len() {{ {acc} = {acc} + ({s})[{idx}] }}\n"
+                ));
+                Ok(acc)
+            }
+            VExprKind::Forall { var, lo, hi, body } => {
+                let lo_s = self.render_expr(lo, in_old)?;
+                let hi_s = self.render_expr(hi, in_old)?;
+                let flag = self.fresh("__forall");
+                let mut inner_stmts = String::new();
+                let body_s = {
+                    let mut sub_locals = self.locals.clone();
+                    sub_locals.push(var.clone());
+                    let mut sub = ContractRenderCtx {
+                        param_exprs: self.param_exprs,
+                        binder: self.binder,
+                        locals: sub_locals,
+                        pre_stmts: self.pre_stmts,
+                        post_stmts: &mut inner_stmts,
+                        next_id: self.next_id,
+                        ptr_bits: self.ptr_bits,
+                    };
+                    sub.render_expr(body, in_old)?
+                };
+                let stmts = if in_old { &mut *self.pre_stmts } else { &mut *self.post_stmts };
+                stmts.push_str(&format!("    let mut {flag} = true\n"));
+                stmts.push_str(&format!("    for {var} in {lo_s}..{hi_s} {{\n"));
+                for line in inner_stmts.lines() {
+                    stmts.push_str(&format!("    {line}\n"));
+                }
+                stmts.push_str(&format!("        if !({body_s}) {{ {flag} = false }}\n    }}\n"));
+                Ok(flag)
+            }
+            VExprKind::Exists { var, lo, hi, body } => {
+                let lo_s = self.render_expr(lo, in_old)?;
+                let hi_s = self.render_expr(hi, in_old)?;
+                let flag = self.fresh("__exists");
+                let mut inner_stmts = String::new();
+                let body_s = {
+                    let mut sub_locals = self.locals.clone();
+                    sub_locals.push(var.clone());
+                    let mut sub = ContractRenderCtx {
+                        param_exprs: self.param_exprs,
+                        binder: self.binder,
+                        locals: sub_locals,
+                        pre_stmts: self.pre_stmts,
+                        post_stmts: &mut inner_stmts,
+                        next_id: self.next_id,
+                        ptr_bits: self.ptr_bits,
+                    };
+                    sub.render_expr(body, in_old)?
+                };
+                let stmts = if in_old { &mut *self.pre_stmts } else { &mut *self.post_stmts };
+                stmts.push_str(&format!("    let mut {flag} = false\n"));
+                stmts.push_str(&format!("    for {var} in {lo_s}..{hi_s} {{\n"));
+                for line in inner_stmts.lines() {
+                    stmts.push_str(&format!("    {line}\n"));
+                }
+                stmts.push_str(&format!("        if {body_s} {{ {flag} = true }}\n    }}\n"));
+                Ok(flag)
+            }
+            VExprKind::Sorted(slice) => {
+                let s = self.render_expr(slice, in_old)?;
+                let flag = self.fresh("__sorted");
+                let idx = self.fresh("__sr");
+                let stmts = if in_old { &mut *self.pre_stmts } else { &mut *self.post_stmts };
+                stmts.push_str(&format!(
+                    "    let mut {flag} = true\n    if ({s}).len() > 1usize {{ for {idx} in 0usize..({s}).len() - 1usize {{ if ({s})[{idx}] > ({s})[{idx} + 1usize] {{ {flag} = false }} }} }}\n"
+                ));
+                Ok(flag)
+            }
+            VExprKind::AllDigits { bytes, start, end } => {
+                let b = self.render_expr(bytes, in_old)?;
+                let st = self.render_expr(start, in_old)?;
+                let en = self.render_expr(end, in_old)?;
+                let flag = self.fresh("__digits");
+                let idx = self.fresh("__di");
+                let stmts = if in_old { &mut *self.pre_stmts } else { &mut *self.post_stmts };
+                stmts.push_str(&format!(
+                    "    let mut {flag} = ({st}) <= ({en}) && ({en}) <= ({b}).len()\n    if {flag} {{ for {idx} in ({st})..({en}) {{ let __db = ({b})[{idx}]\n if __db < 48u8 || __db > 57u8 {{ {flag} = false }} }} }}\n"
+                ));
+                Ok(flag)
+            }
+            VExprKind::DecFitsU64 { bytes, start, end } => {
+                let (ok, _) = self.emit_dec_loop(bytes, start, end, in_old)?;
+                Ok(ok)
+            }
+            VExprKind::DecEq {
+                bytes,
+                start,
+                end,
+                target,
+            } => {
+                let (ok, val) = self.emit_dec_loop(bytes, start, end, in_old)?;
+                let tgt = self.render_expr(target, in_old)?;
+                Ok(format!("({ok} && {val} == ({tgt}))"))
+            }
+            VExprKind::DecCmp {
+                op,
+                bytes,
+                start,
+                end,
+                target,
+            } => {
+                let (ok, val) = self.emit_dec_loop(bytes, start, end, in_old)?;
+                let tgt = self.render_expr(target, in_old)?;
+                let sym = match op {
+                    VBinOp::Lt => "<",
+                    VBinOp::Le => "<=",
+                    VBinOp::Gt => ">",
+                    VBinOp::Ge => ">=",
+                    VBinOp::Eq => "==",
+                    _ => return Err(()),
+                };
+                Ok(format!("({ok} && {val} {sym} ({tgt}))"))
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn emit_dec_loop(
+        &mut self,
+        bytes: &VExpr,
+        start: &VExpr,
+        end: &VExpr,
+        in_old: bool,
+    ) -> Result<(String, String), ()> {
+        let b = self.render_expr(bytes, in_old)?;
+        let st = self.render_expr(start, in_old)?;
+        let en = self.render_expr(end, in_old)?;
+        let ok = self.fresh("__dec_ok");
+        let val = self.fresh("__dec_val");
+        let idx = self.fresh("__dc");
+        let stmts = if in_old { &mut *self.pre_stmts } else { &mut *self.post_stmts };
+        stmts.push_str(&format!(
+            "    let mut {ok} = ({st}) <= ({en}) && ({en}) <= ({b}).len()\n    let mut {val} = 0u64\n    if {ok} {{ for {idx} in ({st})..({en}) {{ let __db = ({b})[{idx}]\n if __db < 48u8 || __db > 57u8 {{ {ok} = false }} else {{ let __dd = (__db - 48u8).to_u64()\n if {val} > (18446744073709551615u64 - __dd) / 10u64 {{ {ok} = false }} else {{ {val} = {val} * 10u64 + __dd }} }} }} }}\n"
+        ));
+        Ok((ok, val))
+    }
 }

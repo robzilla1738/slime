@@ -94,10 +94,11 @@ pub fn verify_with_smt(program: &VProgram, cfg: &SmtConfig) -> SmtOutcome {
             .as_millis() as u64
     };
 
-    // Prefer the exact pure-Int+Array encoder when decimal-parser ghost specs appear
+    // Prefer the exact pure-Int+Array encoder when decimal-parser or `.sum()` ghost specs appear
     // or non-bitwise unsigned multiplication+division triggers BV bit-blast blowup.
     // Every `uW`/`iW` variable keeps exact `[min, max]` range bounds and no-trap VCs.
     if crate::smt_int::uses_dec_ghost(&program.target)
+        || crate::smt_int::uses_sum(&program.target)
         || crate::smt_int::prefers_int_solver(&program.target)
     {
         let budget = rem_ms();
@@ -110,6 +111,21 @@ pub fn verify_with_smt(program: &VProgram, cfg: &SmtConfig) -> SmtOutcome {
         if let Some(outcome) = verify_with_smt_int(program, &z3_path, budget) {
             if matches!(outcome, SmtOutcome::Proved { .. } | SmtOutcome::Timeout { .. }) {
                 return outcome;
+            }
+        }
+    }
+
+    // Multi-loop quantified functions with slice-mutating `if` branches explode when merged into
+    // one monolithic `(ite ...)` array query; split into `ite`-free straight-line paths directly.
+    if has_quantified_multi_loop(&program.target) {
+        let budget = rem_ms();
+        if budget > 0 {
+            if let Some(outcome) =
+                verify_with_branch_splits(program, &z3_path, budget, cfg.timeout_ms)
+            {
+                if matches!(outcome, SmtOutcome::Proved { .. } | SmtOutcome::Timeout { .. }) {
+                    return outcome;
+                }
             }
         }
     }
@@ -231,7 +247,13 @@ pub fn verify_with_smt(program: &VProgram, cfg: &SmtConfig) -> SmtOutcome {
         Z3Run::Timeout => {
             let fb_budget = rem_ms();
             if fb_budget > 0 {
-                if let Some(outcome) = verify_with_smt_int(program, &z3_path, fb_budget) {
+                if let Some(outcome) = verify_with_branch_splits(program, &z3_path, fb_budget, cfg.timeout_ms) {
+                    return outcome;
+                }
+            }
+            let fb_budget2 = rem_ms();
+            if fb_budget2 > 0 {
+                if let Some(outcome) = verify_with_smt_int(program, &z3_path, fb_budget2) {
                     return outcome;
                 }
             }
@@ -245,6 +267,375 @@ pub fn verify_with_smt(program: &VProgram, cfg: &SmtConfig) -> SmtOutcome {
             query: combined_script,
         },
     }
+}
+
+/// Re-verifies a timed-out `QF_BV` function by splitting slice-mutating/looping `if`
+/// branches into independent `ite`-free straight-line paths (deduplicating identical VCs
+/// across paths and running up to 4 paths in parallel within the shared deadline).
+fn has_quantified_multi_loop(f: &VFunction) -> bool {
+    fn count_loops(stmts: &[VStmt]) -> usize {
+        stmts
+            .iter()
+            .map(|s| match s {
+                VStmt::While { body, .. } | VStmt::ForRange { body, .. } => 1 + count_loops(body),
+                VStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => count_loops(then_body) + count_loops(else_body),
+                _ => 0,
+            })
+            .sum()
+    }
+    count_loops(&f.body) >= 2 && crate::smt_int::prefers_int_solver_has_quant(f)
+}
+
+fn verify_with_branch_splits(
+    program: &VProgram,
+    z3_path: &str,
+    budget_ms: u64,
+    limit_ms: u64,
+) -> Option<SmtOutcome> {
+    let deadline = Instant::now() + Duration::from_millis(budget_ms);
+    let rem_ms = || deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+
+    // Enumerate up to 32 binary branch assignments via BFS over split points.
+    let mut queue: Vec<Vec<bool>> = vec![Vec::new()];
+    let mut leaves: Vec<EncodedQuery<'_>> = Vec::new();
+    let mut all_loops_terminate = true;
+    let mut saw_split = false;
+    while let Some(choices) = queue.pop() {
+        if leaves.len() + queue.len() > 64 {
+            return None;
+        }
+        let mut enc = Encoder::new_split(program, choices.clone());
+        let encoded = enc.encode_function(&program.target).ok()?;
+        all_loops_terminate &= encoded.all_loops_terminate;
+        if let Some(split_depth) = enc.first_unsplit_branch {
+            saw_split = true;
+            let mut f_branch = choices[..split_depth].to_vec();
+            f_branch.push(false);
+            let mut t_branch = choices[..split_depth].to_vec();
+            t_branch.push(true);
+            queue.push(t_branch);
+            queue.push(f_branch);
+        } else {
+            leaves.push(encoded);
+        }
+    }
+    if !saw_split || leaves.is_empty() {
+        return None;
+    }
+
+    type ScopeMeta = (usize, usize, usize, Vec<Vc>);
+    type ScopeJob = (String, Option<ScopeMeta>);
+    type QfiJob = (String, usize, usize, usize, Vc);
+
+    // Run independent leaf queries concurrently (capped at 4 workers) and fail closed on any non-unsat.
+    let mut seen_scripts: BTreeSet<String> = BTreeSet::new();
+    let mut job_scripts: Vec<ScopeJob> = Vec::new();
+    if let Some(ps) = {
+        let l0 = &leaves[0];
+        (!l0.pre_traps.is_empty()).then(|| l0.render_check(&l0.pre_traps, true, false))
+    } {
+        job_scripts.push((ps, None));
+    }
+    // Schedule pure-QF universal-instantiation jobs for single-/double-binder `forall` VCs;
+    // any VC proved `unsat` via QF_AUFBV skips the slow `ALL` solver.
+    let mut qfi_jobs: Vec<QfiJob> = Vec::new();
+    for (li, leaf) in leaves.iter().enumerate() {
+        let mut by_scope: BTreeMap<(usize, usize, u8), Vec<Vc>> = BTreeMap::new();
+        for vc in &leaf.vcs {
+            let dl = vc.decl_len.min(leaf.decls.len());
+            let al = vc.axiom_len.min(leaf.axioms.len());
+            if let Some(qfi) = leaf.render_check_qf_inst(vc, dl, al) {
+                if seen_scripts.insert(qfi.clone()) {
+                    qfi_jobs.push((qfi, li, dl, al, vc.clone()));
+                }
+                continue;
+            }
+            let bucket = if vc.formula.contains("probe_dist0") {
+                1
+            } else if vc.formula.contains("(exists ") && !vc.formula.contains("(forall ") {
+                2
+            } else {
+                0
+            };
+            by_scope.entry((dl, al, bucket)).or_default().push(vc.clone());
+        }
+        for ((dl, al, bucket), group) in by_scope {
+            let script = if bucket >= 1 && group.len() == 1 {
+                // Sound weakening upfront for `probe_dist0` / `exists` singletons; any non-`unsat`
+                // falls back cleanly via `prove_scope_group_individually` to the full `ALL` query.
+                let mode = if bucket == 1 { 1 } else { 2 };
+                leaf.render_check_pruned(&group[0], dl, al, mode)
+            } else {
+                leaf.render_check_prefix(&group, false, dl, al)
+            };
+            if seen_scripts.insert(script.clone()) {
+                job_scripts.push((script, Some((li, dl, al, group))));
+            }
+        }
+    }
+    let representative = leaves[0].render_check(&leaves[0].vcs, false, true);
+
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let timed_out = std::sync::atomic::AtomicBool::new(false);
+    let max_workers = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(4);
+    // Run fast `QF_AUFBV` universal-instantiation jobs via 4 persistent `z3 -in` `(reset)` streams
+    // (avoiding per-query fork/exec overhead); any non-`unsat` falls back cleanly to `ALL`.
+    let qfi_fallback: std::sync::Mutex<Vec<ScopeJob>> = std::sync::Mutex::new(Vec::new());
+    if !qfi_jobs.is_empty() {
+        let workers = qfi_jobs.len().min(max_workers).max(1);
+        let chunk_size = qfi_jobs.len().div_ceil(workers);
+        let chunks: Vec<&[QfiJob]> = qfi_jobs.chunks(chunk_size).collect();
+        thread::scope(|s| {
+            for chunk in chunks {
+                s.spawn(|| {
+                    let b = rem_ms();
+                    if b == 0 {
+                        timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                    let scripts: Vec<&str> = chunk.iter().map(|(sc, _, _, _, _)| sc.as_str()).collect();
+                    let verdicts = run_z3_reset_batch(z3_path, &scripts, 200, b);
+                    for ((_, li, dl, al, vc), v) in chunk.iter().zip(verdicts) {
+                        if v == Some(true) {
+                            continue;
+                        }
+                        let full = leaves[*li].render_check_prefix(std::slice::from_ref(vc), false, *dl, *al);
+                        if let Ok(mut fb) = qfi_fallback.lock() {
+                            fb.push((full, Some((*li, *dl, *al, vec![vc.clone()]))));
+                        }
+                    }
+                });
+            }
+        });
+    }
+    if let Ok(mut fb) = qfi_fallback.lock() {
+        for (s, m) in fb.drain(..) {
+            if seen_scripts.insert(s.clone()) {
+                job_scripts.push((s, m));
+            }
+        }
+    }
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let workers = job_scripts.len().min(max_workers).max(1);
+    thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                while !failed.load(std::sync::atomic::Ordering::Relaxed) {
+                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((script, meta)) = job_scripts.get(i) else {
+                        break;
+                    };
+                    let b = rem_ms();
+                    if b == 0 {
+                        timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                    let batch_b = match meta {
+                        Some((_, _, _, g)) if g.len() > 1 => b.min(1_800),
+                        Some((_, _, _, g))
+                            if g[0].formula.contains("probe_dist0")
+                                || g[0].formula.contains("(exists ") =>
+                        {
+                            b.min(600)
+                        }
+                        _ => b,
+                    };
+                    match run_z3(z3_path, script, batch_b) {
+                        Z3Run::Unsat => {}
+                        Z3Run::Timeout | Z3Run::Unknown(_) => {
+                            if let Some((li, dl, al, group)) = meta {
+                                if prove_scope_group_individually(
+                                    z3_path,
+                                    &leaves[*li],
+                                    group,
+                                    *dl,
+                                    *al,
+                                    &rem_ms,
+                                ) {
+                                    continue;
+                                }
+                            }
+                            timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Z3Run::Sat(_) => {
+                            // If a pruned singleton returned `sat`, fall back to full unpruned check!
+                            if let Some((li, dl, al, group)) = meta {
+                                if group.len() == 1
+                                    && (group[0].formula.contains("probe_dist0")
+                                        || group[0].formula.contains("(exists "))
+                                {
+                                    let full = leaves[*li].render_check_prefix(group, false, *dl, *al);
+                                    let b2 = rem_ms();
+                                    if b2 > 0
+                                        && matches!(run_z3(z3_path, &full, b2.min(2_500)), Z3Run::Unsat)
+                                    {
+                                        continue;
+                                    }
+                                }
+                            }
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+        if timed_out.load(std::sync::atomic::Ordering::Relaxed) {
+            return Some(SmtOutcome::Timeout {
+                limit_ms,
+                query: representative,
+            });
+        }
+        return None;
+    }
+
+    let vac_script = if leaves[0].preconds.is_empty() {
+        None
+    } else {
+        Some(leaves[0].render_vacuity_check())
+    };
+    let vacuous = match vac_script {
+        None => false,
+        Some(vs) => {
+            let b = rem_ms().min(2_000);
+            if b == 0 {
+                return Some(SmtOutcome::Timeout {
+                    limit_ms,
+                    query: vs,
+                });
+            }
+            match run_z3(z3_path, &vs, b) {
+                Z3Run::Unsat => true,
+                Z3Run::Sat(_) => false,
+                Z3Run::Timeout => {
+                    return Some(SmtOutcome::Timeout {
+                        limit_ms,
+                        query: vs,
+                    });
+                }
+                Z3Run::Unknown(reason) => {
+                    return Some(SmtOutcome::Unknown { reason, query: vs });
+                }
+            }
+        }
+    };
+    Some(SmtOutcome::Proved {
+        vacuous_precondition: vacuous,
+        termination_proved: all_loops_terminate,
+        query: representative,
+    })
+}
+
+fn prove_scope_group_individually(
+    z3_path: &str,
+    leaf: &EncodedQuery<'_>,
+    group: &[Vc],
+    dl: usize,
+    al: usize,
+    rem_ms: &dyn Fn() -> u64,
+) -> bool {
+    for vc in group {
+        let b = rem_ms();
+        if b == 0 {
+            return false;
+        }
+        // Single-VC groups already timed out unpruned; try sound QF universal instantiation
+        // and conclusion-guided weakening (mode 1 first for `probe_dist0` VCs, which only need
+        // `exists` witnesses and `pow2_ok`, not unrelated `forall` invariants).
+        if group.len() == 1 {
+            if let Some(qfi) = leaf.render_check_qf_inst(vc, dl, al) {
+                let b_now = rem_ms();
+                if b_now == 0 {
+                    return false;
+                }
+                if matches!(run_z3(z3_path, &qfi, b_now.min(1_500)), Z3Run::Unsat) {
+                    return true;
+                }
+            }
+            let modes: [u8; 3] = if vc.formula.contains("probe_dist0") {
+                [1, 2, 0]
+            } else if vc.formula.contains("(exists ") {
+                [2, 0, 1]
+            } else {
+                [0, 2, 1]
+            };
+            for mode in modes {
+                let b_now = rem_ms();
+                if b_now == 0 {
+                    return false;
+                }
+                let pruned = leaf.render_check_pruned(vc, dl, al, mode);
+                if matches!(run_z3(z3_path, &pruned, b_now.min(1_200)), Z3Run::Unsat) {
+                    return true;
+                }
+            }
+            let b_full = rem_ms();
+            if b_full == 0 {
+                return false;
+            }
+            let full = leaf.render_check_prefix(std::slice::from_ref(vc), false, dl, al);
+            return matches!(run_z3(z3_path, &full, b_full.min(2_500)), Z3Run::Unsat);
+        }
+        let s = leaf.render_check_prefix(std::slice::from_ref(vc), false, dl, al);
+        let cap = if vc.formula.contains("probe_dist0") || vc.formula.contains("(exists ") {
+            500
+        } else {
+            1_800
+        };
+        match run_z3(z3_path, &s, b.min(cap)) {
+            Z3Run::Unsat => continue,
+            Z3Run::Timeout | Z3Run::Unknown(_) => {
+                // Sound fallback 1: universal instantiation + Skolemization to pure QF_AUFBV.
+                if let Some(qfi) = leaf.render_check_qf_inst(vc, dl, al) {
+                    let b_q = rem_ms();
+                    if b_q == 0 {
+                        return false;
+                    }
+                    if matches!(run_z3(z3_path, &qfi, b_q.min(1_200)), Z3Run::Unsat) {
+                        continue;
+                    }
+                }
+                // Sound fallback 2: drop irrelevant quantified antecedents that never
+                // participate in proving this VC (weakening assumptions strictly strengthens the VC).
+                let modes: [u8; 3] = if vc.formula.contains("probe_dist0") {
+                    [1, 2, 0]
+                } else if vc.formula.contains("(exists ") {
+                    [2, 0, 1]
+                } else {
+                    [0, 2, 1]
+                };
+                let mut ok = false;
+                for mode in modes {
+                    let b2 = rem_ms();
+                    if b2 == 0 {
+                        return false;
+                    }
+                    let pruned = leaf.render_check_pruned(vc, dl, al, mode);
+                    if matches!(run_z3(z3_path, &pruned, b2.min(1_200)), Z3Run::Unsat) {
+                        ok = true;
+                        break;
+                    }
+                }
+                if ok {
+                    continue;
+                }
+                return false;
+            }
+            Z3Run::Sat(_) => return false,
+        }
+    }
+    true
 }
 
 fn resolve_z3_bin(explicit: Option<&str>) -> Option<String> {
@@ -287,6 +678,99 @@ enum Z3Run {
     Sat(String),
     Unknown(String),
     Timeout,
+}
+
+/// Runs independent SMT-LIB2 scripts inside one persistent `z3 -in` process separated by
+/// `(reset)` and uniquely indexed `(echo ...)` sentinels. Returns `Some(true)` ONLY for
+/// cleanly delimited `unsat` results (every other outcome returns `None`, failing closed).
+fn run_z3_reset_batch(
+    z3_path: &str,
+    scripts: &[&str],
+    per_query_ms: u64,
+    total_budget_ms: u64,
+) -> Vec<Option<bool>> {
+    let mut results = vec![None; scripts.len()];
+    if scripts.is_empty() {
+        return results;
+    }
+    let mut combined = String::new();
+    for (idx, sc) in scripts.iter().enumerate() {
+        combined.push_str(&format!("(set-option :timeout {per_query_ms})\n"));
+        combined.push_str(sc);
+        combined.push_str(&format!("\n(echo \"__SLIME_QEND_{idx}__\")\n(reset)\n"));
+    }
+    let mut child = match Command::new(z3_path)
+        .args(["-in", "-smt2"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return results,
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let payload = combined.into_bytes();
+        thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+        });
+    }
+    let out_handle = child.stdout.take().map(|mut out| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = out.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let err_handle = child.stderr.take().map(|mut err| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = err.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + Duration::from_millis(total_budget_ms.max(1));
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    let stdout = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let _ = err_handle.and_then(|h| h.join().ok());
+    let mut last_verdict: Option<&str> = None;
+    let mut saw_error = false;
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("\"__SLIME_QEND_").and_then(|s| s.strip_suffix("__\""))
+            .or_else(|| line.strip_prefix("__SLIME_QEND_").and_then(|s| s.strip_suffix("__")))
+        {
+            if let Ok(idx) = rest.parse::<usize>() {
+                if idx < results.len() && !saw_error && last_verdict == Some("unsat") {
+                    results[idx] = Some(true);
+                }
+            }
+            last_verdict = None;
+            saw_error = false;
+        } else if line.starts_with("(error") {
+            saw_error = true;
+        } else if matches!(line, "unsat" | "sat" | "unknown") {
+            last_verdict = Some(line);
+        }
+    }
+    results
 }
 
 fn run_z3(z3_path: &str, script: &str, timeout_ms: u64) -> Z3Run {
@@ -437,6 +921,8 @@ struct Vc {
     kind: FailureKind,
     detail: String,
     formula: String,
+    decl_len: usize,
+    axiom_len: usize,
 }
 
 #[derive(Clone)]
@@ -451,7 +937,10 @@ struct ParamSym {
 #[derive(Clone)]
 enum SymVal {
     Scalar(String),
-    Slice { data: String, len: String },
+    Slice {
+        arrays: Vec<String>,
+        len: String,
+    },
     Struct { name: String, fields: Vec<(String, SymVal)> },
     Tuple(Vec<SymVal>),
     Option { is_some: String, payload: Box<SymVal> },
@@ -485,10 +974,349 @@ impl<'a> EncodedQuery<'a> {
         }
         s.replace("(check-sat)\n", &format!("{bounds}(check-sat)\n"))
     }
+    fn render_check_qf_inst(&self, vc: &Vc, decl_len: usize, axiom_len: usize) -> Option<String> {
+        // Sound first-order logic reduction for 1- or 2-binder nested `forall` VCs:
+        // Skolemize outer `forall` binder(s) to fresh constants `__slime_sk_0`, `__slime_sk_1`,
+        // and apply universal instantiation (`∀x. P(x) ⊢ P(c)`) to matching antecedent `forall`s
+        // (dropping uninstantiated quantifiers is strictly sound antecedent weakening).
+        let vc_sexp = parse_sexps(&vc.formula).into_iter().next()?;
+        let Sexp::List(imp_parts) = vc_sexp else {
+            return None;
+        };
+        if imp_parts.len() != 3 || !matches!(&imp_parts[0], Sexp::Atom(op) if op == "=>") {
+            return None;
+        }
+        let hyp = &imp_parts[1];
+        let mut sk_binders: Vec<(String, String, String)> = Vec::new();
+        let mut cur = &imp_parts[2];
+        while sk_binders.len() < 2 {
+            let Sexp::List(fa_parts) = cur else {
+                break;
+            };
+            if fa_parts.len() != 3 || !matches!(&fa_parts[0], Sexp::Atom(op) if op == "forall") {
+                break;
+            }
+            let Sexp::List(binders) = &fa_parts[1] else {
+                break;
+            };
+            if binders.len() != 1 {
+                break;
+            }
+            let Sexp::List(bpair) = &binders[0] else {
+                break;
+            };
+            if bpair.len() != 2 {
+                break;
+            }
+            let Sexp::Atom(qv) = &bpair[0] else {
+                break;
+            };
+            let sk = format!("__slime_sk_{}", sk_binders.len());
+            sk_binders.push((qv.clone(), bpair[1].to_smt(), sk));
+            cur = &fa_parts[2];
+        }
+        if sk_binders.is_empty() {
+            return None;
+        }
+        let inst_match = |sexp: &Sexp| -> Option<String> {
+            let mut vars: Vec<(String, String)> = Vec::new();
+            let mut node = sexp;
+            while vars.len() < sk_binders.len() {
+                let Sexp::List(parts) = node else {
+                    break;
+                };
+                if parts.len() != 3 || !matches!(&parts[0], Sexp::Atom(op) if op == "forall") {
+                    break;
+                }
+                let Sexp::List(bs) = &parts[1] else {
+                    break;
+                };
+                if bs.len() != 1 {
+                    break;
+                }
+                let Sexp::List(bp) = &bs[0] else {
+                    break;
+                };
+                let Sexp::Atom(v) = &bp[0] else {
+                    break;
+                };
+                vars.push((v.clone(), bp[1].to_smt()));
+                node = &parts[2];
+            }
+            if vars.is_empty() {
+                return None;
+            }
+            // Match either exact arity (1->1, 2->2 at `(sk0, sk1)` — plus symmetric `(sk1, sk0)`)
+            // or 1-binder antecedent at each matching `sk_i`.
+            if vars.len() == sk_binders.len()
+                && vars.iter().zip(&sk_binders).all(|((_, vt), (_, st, _))| vt == st)
+            {
+                let mut conj = Vec::new();
+                let mut inst1 = node.clone();
+                for ((v, _), (_, _, sk)) in vars.iter().zip(&sk_binders) {
+                    inst1 = sexp_subst(&inst1, v, sk);
+                }
+                let s1 = inst1.to_smt();
+                if !needs_logic_all(&s1) {
+                    conj.push(s1);
+                }
+                if vars.len() == 2 && vars[0].1 == vars[1].1 {
+                    let inst2 = sexp_subst(&sexp_subst(node, &vars[0].0, &sk_binders[1].2), &vars[1].0, &sk_binders[0].2);
+                    let s2 = inst2.to_smt();
+                    if !needs_logic_all(&s2) {
+                        conj.push(s2);
+                    }
+                }
+                return match conj.len() {
+                    0 => None,
+                    1 => Some(conj.remove(0)),
+                    _ => Some(format!("(and {})", conj.join(" "))),
+                };
+            }
+            if vars.len() == 1 {
+                let mut conj = Vec::new();
+                for (_, st, sk) in &sk_binders {
+                    if &vars[0].1 == st {
+                        let s = sexp_subst(node, &vars[0].0, sk).to_smt();
+                        if !needs_logic_all(&s) {
+                            conj.push(s);
+                        }
+                    }
+                }
+                return match conj.len() {
+                    0 => None,
+                    1 => Some(conj.remove(0)),
+                    _ => Some(format!("(and {})", conj.join(" "))),
+                };
+            }
+            None
+        };
+
+        let mut out = String::new();
+        out.push_str("(set-logic QF_AUFBV)\n");
+        for (_, qsort, sk) in &sk_binders {
+            out.push_str(&format!("(declare-const {sk} {qsort})\n"));
+        }
+        for d in self.decls.iter().take(decl_len) {
+            if d.contains("probe_dist0") || d.contains("dec_val") {
+                continue;
+            }
+            if sk_binders.iter().any(|(_, _, sk)| d.contains(sk.as_str())) {
+                return None;
+            }
+            out.push_str(d);
+            out.push('\n');
+        }
+        for a in self.axioms.iter().take(axiom_len) {
+            if let Some(ax_sexp) = parse_sexps(a).into_iter().next() {
+                if let Sexp::List(eqp) = &ax_sexp {
+                    if eqp.len() == 3 && matches!(&eqp[0], Sexp::Atom(op) if op == "=") {
+                        if let Sexp::Atom(sym) = &eqp[1] {
+                            if sym.starts_with("inv_") || sym.starts_with("einv_") {
+                                if let Sexp::List(andp) = &eqp[2] {
+                                    if andp.len() == 3 && matches!(&andp[0], Sexp::Atom(op) if op == "and") {
+                                        let body_s = andp[2].to_smt();
+                                        if needs_logic_all(&body_s) {
+                                            if let Some(inst_s) = inst_match(&andp[2]) {
+                                                out.push_str(&format!("(assert (= {sym} (and {} {inst_s})))\n", andp[1].to_smt()));
+                                            } else {
+                                                out.push_str(&format!("(assert (= {sym} {}))\n", andp[1].to_smt()));
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if needs_logic_all(a) {
+                    if let Some(inst_s) = inst_match(&ax_sexp) {
+                        out.push_str(&format!("(assert {inst_s})\n"));
+                    }
+                    continue;
+                }
+            }
+            if needs_logic_all(a) {
+                continue;
+            }
+            out.push_str(&format!("(assert {a})\n"));
+        }
+        for p in &self.preconds {
+            if needs_logic_all(p) {
+                if let Some(p_sexp) = parse_sexps(p).into_iter().next() {
+                    if let Some(inst_s) = inst_match(&p_sexp) {
+                        out.push_str(&format!("(assert {inst_s})\n"));
+                    }
+                }
+                continue;
+            }
+            out.push_str(&format!("(assert {p})\n"));
+        }
+        let hyp_s = hyp.to_smt();
+        let mut body_node = cur.clone();
+        for (qv, _, sk) in &sk_binders {
+            body_node = sexp_subst(&body_node, qv, sk);
+        }
+        let body_s = body_node.to_smt();
+        if needs_logic_all(&hyp_s) || needs_logic_all(&body_s) {
+            return None;
+        }
+        out.push_str(&format!("(assert {hyp_s})\n(assert (not {body_s}))\n(check-sat)\n"));
+        Some(out)
+    }
+
+    fn render_check_pruned(&self, vc: &Vc, decl_len: usize, axiom_len: usize, mode: u8) -> String {
+        // Sound premise weakening for a timed-out single VC:
+        // - mode 0: keep `probe_dist0` only if VC uses it; drop unrelated slice-field quantifiers
+        //   (determined strictly from the VC conclusion) and quadratic nested `forall`s.
+        // - mode 1: also drop non-`exists` `forall` preconditions and `inv_*` `forall` conjuncts
+        //   when proving a `probe_dist0` VC (or drop all `probe_dist0` axioms otherwise).
+        let uses_pd0 = vc.formula.contains("probe_dist0");
+        let vc_has_nested_fa = vc.formula.matches("(forall ").count() >= 2;
+        let concl = vc_conclusion(&vc.formula);
+        let concl_uses_f0 = concl.contains("_f0_") || concl.contains("_d0_");
+        let concl_uses_f12 = concl.contains("_f1_")
+            || concl.contains("_f2_")
+            || concl.contains("_d1_")
+            || concl.contains("_d2_");
+        let drop_disjoint = concl_uses_f0 != concl_uses_f12;
+        let is_disjoint_quant = |s: &str| -> bool {
+            if !drop_disjoint {
+                return false;
+            }
+            let has_f0 = s.contains("_f0_") || s.contains("_d0_");
+            let has_f12 = s.contains("_f1_")
+                || s.contains("_f2_")
+                || s.contains("_d1_")
+                || s.contains("_d2_");
+            (concl_uses_f0 && has_f12 && !has_f0) || (concl_uses_f12 && has_f0 && !has_f12)
+        };
+        let mut out = String::new();
+        out.push_str("(set-logic ALL)\n");
+        for d in self.decls.iter().take(decl_len) {
+            if !uses_pd0 && d.contains("probe_dist0") {
+                continue;
+            }
+            out.push_str(d);
+            out.push('\n');
+        }
+        for a in self.axioms.iter().take(axiom_len) {
+            if !uses_pd0 && a.contains("probe_dist0") && a.starts_with("(forall ((a (Array") {
+                continue;
+            }
+            if let Some(weaker) = weaken_chained_hyp_mode(a, uses_pd0, mode, mode == 0 && !vc_has_nested_fa, &is_disjoint_quant) {
+                out.push_str("(assert ");
+                out.push_str(&weaker);
+                out.push_str(")\n");
+                continue;
+            }
+            out.push_str("(assert ");
+            out.push_str(a);
+            out.push_str(")\n");
+        }
+        for p in &self.preconds {
+            if !uses_pd0 && p.contains("probe_dist0") {
+                continue;
+            }
+            if is_disjoint_quant(p) && (p.contains("(forall ") || p.contains("(exists ")) {
+                continue;
+            }
+            if mode == 0 && !vc_has_nested_fa && p.matches("(forall ").count() >= 2 {
+                continue;
+            }
+            if mode == 1 && uses_pd0 && (p.contains("(forall ") || p.contains("(exists ")) {
+                continue;
+            }
+            if mode == 2
+                && ((p.contains("(exists ")
+                    && !p.contains("(forall ")
+                    && vc.formula.contains("(forall "))
+                    || (p.contains("(forall ") && !p.contains("(exists ")))
+            {
+                continue;
+            }
+            out.push_str("(assert ");
+            out.push_str(p);
+            out.push_str(")\n");
+        }
+        out.push_str(&format!("(assert (not {}))\n(check-sat)\n", vc.formula));
+        out
+    }
+
+    fn render_check_prefix(&self, vcs: &[Vc], is_pre: bool, decl_len: usize, axiom_len: usize) -> String {
+        let mut uses_pd0 = vcs.iter().any(|v| v.formula.contains("probe_dist0"))
+            || (!is_pre && self.preconds.iter().any(|p| p.contains("probe_dist0")));
+        let mut rendered_axioms: Vec<String> = Vec::with_capacity(axiom_len);
+        for a in self.axioms.iter().take(axiom_len) {
+            if !uses_pd0 && a.contains("probe_dist0") {
+                if a.starts_with("(forall ((a (Array") {
+                    continue;
+                }
+                if let Some(weaker) = weaken_chained_hyp_mode(a, false, 2, false, &|_| false) {
+                    rendered_axioms.push(weaker);
+                    continue;
+                }
+                uses_pd0 = true;
+            }
+            rendered_axioms.push(a.clone());
+        }
+        if uses_pd0 {
+            // Restore any skipped `probe_dist0` decl/axioms if an un-weakenable non-`inv` axiom used it.
+            rendered_axioms.clear();
+            rendered_axioms.extend(self.axioms.iter().take(axiom_len).cloned());
+        }
+        let uses_quant = vcs.iter().any(|v| needs_logic_all(&v.formula))
+            || rendered_axioms.iter().any(|a| needs_logic_all(a))
+            || (!is_pre && self.preconds.iter().any(|p| needs_logic_all(p)));
+        let mut out = String::new();
+        out.push_str(if uses_quant {
+            "(set-logic ALL)\n"
+        } else {
+            "(set-logic QF_AUFBV)\n"
+        });
+        for d in self.decls.iter().take(decl_len) {
+            if !uses_pd0 && d.contains("probe_dist0") {
+                continue;
+            }
+            out.push_str(d);
+            out.push('\n');
+        }
+        for a in &rendered_axioms {
+            out.push_str("(assert ");
+            out.push_str(a);
+            out.push_str(")\n");
+        }
+        if !is_pre {
+            for p in &self.preconds {
+                out.push_str("(assert ");
+                out.push_str(p);
+                out.push_str(")\n");
+            }
+        }
+        if vcs.is_empty() {
+            out.push_str("(assert false)\n");
+        } else if vcs.len() == 1 {
+            out.push_str(&format!("(assert (not {}))\n", vcs[0].formula));
+        } else {
+            let negs: Vec<String> = vcs.iter().map(|v| format!("(not {})", v.formula)).collect();
+            out.push_str(&format!("(assert (or {}))\n", negs.join(" ")));
+        }
+        out.push_str("(check-sat)\n");
+        out
+    }
+
     fn render_check(&self, vcs: &[Vc], is_pre: bool, include_axioms: bool) -> String {
         let mut out = String::new();
         out.push_str("(set-option :produce-models true)\n");
-        out.push_str("(set-logic ALL)\n");
+        let uses_quant = vcs.iter().any(|v| needs_logic_all(&v.formula))
+            || self.axioms.iter().any(|a| needs_logic_all(a))
+            || (!is_pre && self.preconds.iter().any(|p| needs_logic_all(p)));
+        out.push_str(if uses_quant {
+            "(set-logic ALL)\n"
+        } else {
+            "(set-logic QF_AUFBV)\n"
+        });
         for d in &self.decls {
             out.push_str(d);
             out.push('\n');
@@ -522,7 +1350,13 @@ impl<'a> EncodedQuery<'a> {
 
     fn render_vacuity_check(&self) -> String {
         let mut out = String::new();
-        out.push_str("(set-logic ALL)\n");
+        let uses_quant = self.axioms.iter().any(|a| needs_logic_all(a))
+            || self.preconds.iter().any(|p| needs_logic_all(p));
+        out.push_str(if uses_quant {
+            "(set-logic ALL)\n"
+        } else {
+            "(set-logic QF_AUFBV)\n"
+        });
         for d in &self.decls {
             out.push_str(d);
             out.push('\n');
@@ -548,11 +1382,16 @@ struct Encoder<'a> {
     decls: Vec<String>,
     axioms: Vec<String>,
     dec_val_emitted: bool,
+    probe_dist0_emitted: BTreeSet<u16>,
     preconds: Vec<String>,
     pre_traps: Vec<Vc>,
     vcs: Vec<Vc>,
     all_loops_terminate: bool,
     inline_stack: Vec<String>,
+    split_choices: Option<Vec<bool>>,
+    split_in_loop: bool,
+    branch_idx: usize,
+    first_unsplit_branch: Option<usize>,
 }
 
 impl<'a> Encoder<'a> {
@@ -563,12 +1402,43 @@ impl<'a> Encoder<'a> {
             decls: Vec::new(),
             axioms: Vec::new(),
             dec_val_emitted: false,
+            probe_dist0_emitted: BTreeSet::new(),
             preconds: Vec::new(),
             pre_traps: Vec::new(),
             vcs: Vec::new(),
             all_loops_terminate: true,
             inline_stack: Vec::new(),
+            split_choices: None,
+            split_in_loop: false,
+            branch_idx: 0,
+            first_unsplit_branch: None,
         }
+    }
+
+    fn new_split(prog: &'a VProgram, choices: Vec<bool>) -> Self {
+        let mut s = Self::new(prog);
+        s.split_choices = Some(choices);
+        s
+    }
+
+    fn push_vc(&mut self, kind: FailureKind, detail: String, formula: String) {
+        self.vcs.push(Vc {
+            kind,
+            detail,
+            formula,
+            decl_len: self.decls.len(),
+            axiom_len: self.axioms.len(),
+        });
+    }
+
+    fn push_pre_trap(&mut self, kind: FailureKind, detail: String, formula: String) {
+        self.pre_traps.push(Vc {
+            kind,
+            detail,
+            formula,
+            decl_len: self.decls.len(),
+            axiom_len: self.axioms.len(),
+        });
     }
 
     fn fresh(&mut self, prefix: &str) -> String {
@@ -604,16 +1474,25 @@ impl<'a> Encoder<'a> {
                 Ok(SymVal::Scalar(s))
             }
             Ty::Slice(elem) => {
-                let esort = self.scalar_smt_sort(elem)?;
-                let data = self.fresh(&format!("{hint}_data"));
+                let sorts = slice_elem_sorts(elem)?;
+                let pw = self.ptr_w();
+                let mut arrays = Vec::with_capacity(sorts.len());
+                for (fi, esort) in sorts.iter().enumerate() {
+                    let name = if sorts.len() == 1 {
+                        self.fresh(&format!("{hint}_data"))
+                    } else {
+                        self.fresh(&format!("{hint}_f{fi}"))
+                    };
+                    self.decls.push(format!(
+                        "(declare-const {name} (Array {} {esort}))",
+                        self.bv_sort(pw)
+                    ));
+                    arrays.push(name);
+                }
                 let len = self.fresh(&format!("{hint}_len"));
-                self.decls.push(format!(
-                    "(declare-const {data} (Array {} {esort}))",
-                    self.bv_sort(self.ptr_w())
-                ));
                 self.decls
-                    .push(format!("(declare-const {len} {})", self.bv_sort(self.ptr_w())));
-                Ok(SymVal::Slice { data, len })
+                    .push(format!("(declare-const {len} {})", self.bv_sort(pw)));
+                Ok(SymVal::Slice { arrays, len })
             }
             Ty::Tuple(ts) => {
                 let mut parts = Vec::new();
@@ -686,28 +1565,6 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    fn scalar_smt_sort(&self, ty: &Ty) -> Result<String, String> {
-        match ty {
-            Ty::Bool => Ok("Bool".to_owned()),
-            Ty::Int { bits, .. } => Ok(self.bv_sort(*bits)),
-            Ty::Tuple(ts) => {
-                // Support tuple slices (e.g. `[(u32, u32, u32)]` in `std/map.slime`) via concat BV!
-                let mut total = 0u16;
-                for t in ts {
-                    let Ty::Int { bits, .. } = t else {
-                        return Err(format!("unsupported slice element tuple field `{}`", t.slime_name()));
-                    };
-                    total += bits;
-                }
-                Ok(self.bv_sort(total))
-            }
-            other => Err(format!(
-                "unsupported slice element type `{}` in SMT encoder",
-                other.slime_name()
-            )),
-        }
-    }
-
     fn ensure_dec_val_axioms(&mut self) {
         if self.dec_val_emitted {
             return;
@@ -721,8 +1578,44 @@ impl<'a> Encoder<'a> {
             "(forall ((a (Array (_ BitVec {pw}) (_ BitVec 8))) (s Int)) (= (dec_val a s s) 0))"
         ));
         self.axioms.push(format!(
-            "(forall ((a (Array (_ BitVec {pw}) (_ BitVec 8))) (s Int) (e Int)) (=> (<= s e) (= (dec_val a s (+ e 1)) (+ (* 10 (dec_val a s e)) (- (ubv_to_int (select a ((_ int2bv {pw}) e))) 48)))))"
+            "(forall ((a (Array (_ BitVec {pw}) (_ BitVec 8))) (s Int) (e Int)) (=> (<= s e) (= (dec_val a s (+ e 1)) (+ (* 10 (dec_val a s e)) (- (bv2int (select a ((_ int2bv {pw}) e))) 48)))))"
         ));
+    }
+
+    fn ensure_probe_dist0_axioms(&mut self) -> String {
+        let fname = "probe_dist0_32".to_owned();
+        if !self.probe_dist0_emitted.insert(32) {
+            return fname;
+        }
+        let pw = self.ptr_w();
+        let arr_sort = format!("(Array (_ BitVec {pw}) (_ BitVec 32))");
+        let one = self.bv_lit(1, pw);
+        let zero = self.bv_lit(0, pw);
+        let cap_max = self.bv_lit(1u128 << 31, pw);
+        let pow2_ok = format!(
+            "(and (bvugt len {zero}) (bvule len {cap_max}) (= (bvand len (bvsub len {one})) {zero}) (bvult pos len))"
+        );
+        let has_target = format!(
+            "(exists ((e (_ BitVec {pw}))) (and (bvult e len) (= (select a e) t)))"
+        );
+        self.decls.push(format!(
+            "(declare-fun {fname} ({arr_sort} (_ BitVec {pw}) (_ BitVec {pw}) (_ BitVec 32)) (_ BitVec {pw}))"
+        ));
+        let d = format!("({fname} a len pos t)");
+        // Conservative definitional spec: unique minimum cyclic offset k < len matching target.
+        self.axioms.push(format!(
+            "(forall ((a {arr_sort}) (len (_ BitVec {pw})) (pos (_ BitVec {pw})) (t (_ BitVec 32))) (! (=> (and {pow2_ok} {has_target}) (and (bvult {d} len) (= (select a (bvand (bvadd pos {d}) (bvsub len {one}))) t) (forall ((j (_ BitVec {pw}))) (=> (bvult j {d}) (distinct (select a (bvand (bvadd pos j) (bvsub len {one}))) t))))) :pattern ({d})))",
+        ));
+        // Derived step lemma (pure consequence of minimality): advancing past a non-match decrements d by 1.
+        let next_pos = format!("(bvand (bvadd pos {one}) (bvsub len {one}))");
+        self.axioms.push(format!(
+            "(forall ((a {arr_sort}) (len (_ BitVec {pw})) (pos (_ BitVec {pw})) (t (_ BitVec 32))) (! (=> (and {pow2_ok} {has_target} (distinct (select a pos) t)) (and (bvugt {d} {zero}) (= ({fname} a len {next_pos} t) (bvsub {d} {one})))) :pattern ({d})))",
+        ));
+        // Derived frame lemma: overwriting a non-target slot with a non-target value preserves probe_dist0.
+        self.axioms.push(format!(
+            "(forall ((a {arr_sort}) (len (_ BitVec {pw})) (pos (_ BitVec {pw})) (t (_ BitVec 32)) (idx (_ BitVec {pw})) (v (_ BitVec 32))) (! (=> (and (distinct (select a idx) t) (distinct v t)) (= ({fname} (store a idx v) len pos t) {d})) :pattern (({fname} (store a idx v) len pos t))))",
+        ));
+        fname
     }
 
     fn encode_function(&mut self, f: &VFunction) -> Result<EncodedQuery<'a>, String> {
@@ -748,11 +1641,7 @@ impl<'a> Encoder<'a> {
             let mut traps = Vec::new();
             let val = self.enc_expr(req, &env, &old_env, &acc_pre, &mut traps)?;
             for (k, d, cond) in traps {
-                self.pre_traps.push(Vc {
-                    kind: k,
-                    detail: d,
-                    formula: format!("(=> {acc_pre} {cond})"),
-                });
+                self.push_pre_trap(k, d, format!("(=> {acc_pre} {cond})"));
             }
             let b = val.as_scalar()?;
             self.preconds.push(b.clone());
@@ -797,19 +1686,19 @@ impl<'a> Encoder<'a> {
                 let mut traps = Vec::new();
                 let ev = self.enc_expr(ens, &penv, &state.old_env, &post_hyp, &mut traps)?;
                 for (k, d, cond) in traps {
-                    self.vcs.push(Vc {
-                        kind: FailureKind::ContractTrap,
-                        detail: format!("ensures trap ({}): {d}", k.as_str()),
-                        formula: format!("(=> {post_hyp} {cond})"),
-                    });
+                    self.push_vc(
+                        FailureKind::ContractTrap,
+                        format!("ensures trap ({}): {d}", k.as_str()),
+                        format!("(=> {post_hyp} {cond})"),
+                    );
                 }
                 let eb = ev.as_scalar()?;
-                self.vcs.push(Vc {
-                    kind: FailureKind::PostconditionViolated,
-                    detail: "ensures postcondition violated".to_owned(),
-                    formula: format!("(=> {ret_cond} {eb})"),
-                });
-                post_hyp = and_bool(&post_hyp, &eb);
+                self.push_vc(
+                    FailureKind::PostconditionViolated,
+                    "ensures postcondition violated".to_owned(),
+                    format!("(=> {ret_cond} {eb})"),
+                );
+                post_hyp = self.bind_bool(and_bool(&post_hyp, &eb), "post");
             }
         }
 
@@ -824,6 +1713,92 @@ impl<'a> Encoder<'a> {
             params,
             all_loops_terminate: self.all_loops_terminate,
         })
+    }
+
+    fn bind_bool(&mut self, expr: String, hint: &str) -> String {
+        if expr.len() <= 48 || expr == "true" || expr == "false" {
+            return expr;
+        }
+        let name = self.fresh(hint);
+        self.decls.push(format!("(declare-const {name} Bool)"));
+        self.axioms.push(format!("(= {name} {expr})"));
+        name
+    }
+
+    fn bind_sym(&mut self, sym: SymVal, ty: &Ty, hint: &str) -> Result<SymVal, String> {
+        match (sym, ty) {
+            (SymVal::Scalar(s), Ty::Bool) if s.len() > 48 => {
+                let name = self.fresh(hint);
+                self.decls.push(format!("(declare-const {name} Bool)"));
+                self.axioms.push(format!("(= {name} {s})"));
+                Ok(SymVal::Scalar(name))
+            }
+            (SymVal::Scalar(s), Ty::Int { bits, .. }) if s.len() > 48 => {
+                let name = self.fresh(hint);
+                self.decls
+                    .push(format!("(declare-const {name} {})", self.bv_sort(*bits)));
+                self.axioms.push(format!("(= {name} {s})"));
+                Ok(SymVal::Scalar(name))
+            }
+            (SymVal::Slice { arrays, len }, Ty::Slice(elem)) => {
+                let pw = self.ptr_w();
+                let sorts = slice_elem_sorts(elem)?;
+                let mut bound_arrays = Vec::with_capacity(arrays.len());
+                for (fi, (arr, esort)) in arrays.into_iter().zip(sorts).enumerate() {
+                    if arr.len() > 48 {
+                        let name = self.fresh(&format!("{hint}_d{fi}"));
+                        self.decls.push(format!(
+                            "(declare-const {name} (Array {} {esort}))",
+                            self.bv_sort(pw)
+                        ));
+                        self.axioms.push(format!("(= {name} {arr})"));
+                        bound_arrays.push(name);
+                    } else {
+                        bound_arrays.push(arr);
+                    }
+                }
+                let len = if len.len() > 48 {
+                    let name = self.fresh(&format!("{hint}_l"));
+                    self.decls
+                        .push(format!("(declare-const {name} {})", self.bv_sort(pw)));
+                    self.axioms.push(format!("(= {name} {len})"));
+                    name
+                } else {
+                    len
+                };
+                Ok(SymVal::Slice {
+                    arrays: bound_arrays,
+                    len,
+                })
+            }
+            (SymVal::Tuple(xs), Ty::Tuple(ts)) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for (i, (x, t)) in xs.into_iter().zip(ts).enumerate() {
+                    out.push(self.bind_sym(x, t, &format!("{hint}_t{i}"))?);
+                }
+                Ok(SymVal::Tuple(out))
+            }
+            (SymVal::Struct { name, fields }, Ty::Struct(sname)) => {
+                let sdef = self
+                    .prog
+                    .structs
+                    .get(sname)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown struct `{sname}`"))?;
+                let mut out = Vec::with_capacity(fields.len());
+                for (k, fv) in fields {
+                    let fty = sdef
+                        .fields
+                        .iter()
+                        .find(|(n, _)| n == &k)
+                        .map(|(_, t)| t.clone())
+                        .ok_or_else(|| format!("unknown field `{k}` on `{sname}`"))?;
+                    out.push((k.clone(), self.bind_sym(fv, &fty, &format!("{hint}_{k}"))?));
+                }
+                Ok(SymVal::Struct { name, fields: out })
+            }
+            (other, _) => Ok(other),
+        }
     }
 
     fn exec_stmts(
@@ -891,17 +1866,22 @@ impl<'a> Encoder<'a> {
     ) -> Result<(), String> {
         match stmt {
             VStmt::Let { name, ty, init } => {
-                let v = self.enc_expr_in(init, state)?;
+                let raw = self.enc_expr_in(init, state)?;
+                let v = self.bind_sym(raw, ty, &format!("let_{}", sanitize_ident(name)))?;
                 state.env.insert(name.clone(), v);
                 state.var_tys.insert(name.clone(), ty.clone());
                 Ok(())
             }
             VStmt::Assign { target, value } => {
                 let v = self.enc_expr_in(value, state)?;
-                let cur = self.read_target_sym(target, state)?;
-                let updated = self.update_target_sym(target, cur, v, state)?;
+                let updated = self.write_target_sym(target, v, state)?;
                 let root = target.root_var().to_owned();
-                state.env.insert(root, updated);
+                let bound = if let Some(rty) = state.var_tys.get(&root).cloned() {
+                    self.bind_sym(updated, &rty, &format!("st_{}", sanitize_ident(&root)))?
+                } else {
+                    updated
+                };
+                state.env.insert(root, bound);
                 Ok(())
             }
             VStmt::If {
@@ -909,15 +1889,43 @@ impl<'a> Encoder<'a> {
                 then_body,
                 else_body,
             } => {
-                let c = self.enc_expr_in(cond, state)?.as_scalar()?;
-                let pre_active = state.active.clone();
+                let c_raw = self.enc_expr_in(cond, state)?.as_scalar()?;
+                let c = self.bind_bool(c_raw, "cond");
+                let pre_active = self.bind_bool(state.active.clone(), "act");
+
+                let should_split = self.split_choices.is_some()
+                    && (!in_loop || self.split_in_loop)
+                    && (stmts_mutate_slice(then_body, &state.var_tys)
+                        || stmts_mutate_slice(else_body, &state.var_tys)
+                        || stmts_have_loop(then_body)
+                        || stmts_have_loop(else_body));
+                if should_split {
+                    let bidx = self.branch_idx;
+                    self.branch_idx += 1;
+                    let take_then = match self.split_choices.as_ref().and_then(|cs| cs.get(bidx)) {
+                        Some(&v) => v,
+                        None => {
+                            if self.first_unsplit_branch.is_none() {
+                                self.first_unsplit_branch = Some(bidx);
+                            }
+                            false
+                        }
+                    };
+                    if take_then {
+                        state.active = self.bind_bool(and_bool(&pre_active, &c), "tact");
+                        return self.exec_scoped_stmts(then_body, state, in_loop);
+                    }
+                    state.active = self.bind_bool(and_bool(&pre_active, &format!("(not {c})")), "eact");
+                    return self.exec_scoped_stmts(else_body, state, in_loop);
+                }
+
                 let pre_env = state.env.clone();
 
                 let mut then_st = ExecState {
                     env: pre_env.clone(),
                     var_tys: state.var_tys.clone(),
                     old_env: state.old_env.clone(),
-                    active: and_bool(&pre_active, &c),
+                    active: self.bind_bool(and_bool(&pre_active, &c), "tact"),
                     returns: Vec::new(),
                 };
                 self.exec_scoped_stmts(then_body, &mut then_st, in_loop)?;
@@ -926,14 +1934,14 @@ impl<'a> Encoder<'a> {
                     env: pre_env,
                     var_tys: state.var_tys.clone(),
                     old_env: state.old_env.clone(),
-                    active: and_bool(&pre_active, &format!("(not {c})")),
+                    active: self.bind_bool(and_bool(&pre_active, &format!("(not {c})")), "eact"),
                     returns: Vec::new(),
                 };
                 self.exec_scoped_stmts(else_body, &mut else_st, in_loop)?;
 
                 state.returns.extend(then_st.returns);
                 state.returns.extend(else_st.returns);
-                let merged_active = or_bool(&then_st.active, &else_st.active);
+                let merged_active = self.bind_bool(or_bool(&then_st.active, &else_st.active), "mact");
                 // Merge variables present in both branches using exact ITEs.
                 let mut merged = state.env.clone();
                 let keys: Vec<String> = merged.keys().cloned().collect();
@@ -946,7 +1954,12 @@ impl<'a> Encoder<'a> {
                         } else {
                             ite_sym(&c, tv, ev)?
                         };
-                        merged.insert(k, m);
+                        let bound = if let Some(kty) = state.var_tys.get(&k).cloned() {
+                            self.bind_sym(m, &kty, &format!("phi_{}", sanitize_ident(&k)))?
+                        } else {
+                            m
+                        };
+                        merged.insert(k, bound);
                     }
                 }
                 state.env = merged;
@@ -1103,11 +2116,11 @@ impl<'a> Encoder<'a> {
             }
             VStmt::Assert(cond) => {
                 let c = self.enc_expr_in(cond, state)?.as_scalar()?;
-                self.vcs.push(Vc {
-                    kind: FailureKind::AssertionFailed,
-                    detail: "assert may evaluate to false".to_owned(),
-                    formula: implies(&state.active, &c),
-                });
+                self.push_vc(
+                    FailureKind::AssertionFailed,
+                    "assert may evaluate to false".to_owned(),
+                    implies(&state.active, &c),
+                );
                 Ok(())
             }
             VStmt::Expr(e) => {
@@ -1143,26 +2156,32 @@ impl<'a> Encoder<'a> {
         inclusive_stop: Option<(&str, &str)>,
         state: &mut ExecState,
     ) -> Result<(), String> {
-        let entry_active = state.active.clone();
+        let entry_active = self.bind_bool(state.active.clone(), "lentry");
 
         // 1. Initiation: pre & entry_active => each invariant (plus no traps).
         for (i, inv) in invariants.iter().enumerate() {
             let iv = self.enc_expr_in(inv, state)?.as_scalar()?;
-            self.vcs.push(Vc {
-                kind: FailureKind::LoopInvariantViolated,
-                detail: format!("loop invariant #{i} failed on entry"),
-                formula: implies(&entry_active, &iv),
-            });
+            self.push_vc(
+                FailureKind::LoopInvariantViolated,
+                format!("loop invariant #{i} failed on entry"),
+                implies(&entry_active, &iv),
+            );
         }
 
+        let full_modified = collect_whole_modified_vars(body);
+        let slice_field_mods = collect_modified_slice_fields(body);
+
         // 2. Havoc modified variables for arbitrary iteration state using exact tracked `Ty`.
-        let mut havoc_env = state.env.clone();
-        for name in modified {
-            if let Some(ty) = state.var_tys.get(name).cloned() {
-                let fresh_sym = self.declare_sym(&ty, &format!("loop_{}", sanitize_ident(name)))?;
-                havoc_env.insert(name.clone(), fresh_sym);
-            }
-        }
+        // Element-only slice writes never change `.len()`; tuple-field writes (`s[i].k = v`)
+        // preserve every unmodified field array verbatim (zero frame quantifiers needed).
+        let havoc_env = self.havoc_loop_env(
+            &state.env,
+            &state.var_tys,
+            modified,
+            &full_modified,
+            &slice_field_mods,
+            "loop",
+        )?;
 
         // Build assumption of invariants at arbitrary iteration.
         let mut inv_hyp = "true".to_owned();
@@ -1170,28 +2189,29 @@ impl<'a> Encoder<'a> {
             let mut traps = Vec::new();
             let iv = self.enc_expr(inv, &havoc_env, &state.old_env, &entry_active, &mut traps)?.as_scalar()?;
             for (k, d, c) in traps {
-                self.vcs.push(Vc {
-                    kind: k,
-                    detail: format!("loop invariant trap: {d}"),
-                    formula: implies(&and_bool(&entry_active, &inv_hyp), &c),
-                });
+                self.push_vc(
+                    k,
+                    format!("loop invariant trap: {d}"),
+                    implies(&and_bool(&entry_active, &inv_hyp), &c),
+                );
             }
-            inv_hyp = and_bool(&inv_hyp, &iv);
+            inv_hyp = self.bind_bool(and_bool(&inv_hyp, &iv), "inv");
         }
 
         let mut cond_traps = Vec::new();
+        let entry_inv = self.bind_bool(and_bool(&entry_active, &inv_hyp), "einv");
         let guard_b = self
-            .enc_expr(cond, &havoc_env, &state.old_env, &and_bool(&entry_active, &inv_hyp), &mut cond_traps)?
+            .enc_expr(cond, &havoc_env, &state.old_env, &entry_inv, &mut cond_traps)?
             .as_scalar()?;
         for (k, d, c) in cond_traps {
-            self.vcs.push(Vc {
-                kind: k,
-                detail: format!("loop condition trap: {d}"),
-                formula: implies(&and_bool(&entry_active, &inv_hyp), &c),
-            });
+            self.push_vc(
+                k,
+                format!("loop condition trap: {d}"),
+                implies(&entry_inv, &c),
+            );
         }
 
-        let iter_active = and_bool(&and_bool(&entry_active, &inv_hyp), &guard_b);
+        let iter_active = self.bind_bool(and_bool(&entry_inv, &guard_b), "iter");
 
         // Termination measure before body.
         let dec_before = if let Some(dec) = decreases {
@@ -1200,11 +2220,11 @@ impl<'a> Encoder<'a> {
                 .enc_expr(dec, &havoc_env, &state.old_env, &iter_active, &mut dec_traps)?
                 .as_scalar()?;
             for (k, d, c) in dec_traps {
-                self.vcs.push(Vc {
-                    kind: k,
-                    detail: format!("decreases measure trap: {d}"),
-                    formula: implies(&iter_active, &c),
-                });
+                self.push_vc(
+                    k,
+                    format!("decreases measure trap: {d}"),
+                    implies(&iter_active, &c),
+                );
             }
             Some((dv, dec.ty.clone()))
         } else {
@@ -1212,99 +2232,164 @@ impl<'a> Encoder<'a> {
             None
         };
 
-        // Execute loop body once symbolically.
-        let mut body_st = ExecState {
-            env: havoc_env.clone(),
-            var_tys: state.var_tys.clone(),
-            old_env: state.old_env.clone(),
-            active: iter_active,
-            returns: Vec::new(),
-        };
-        self.exec_scoped_stmts(body, &mut body_st, true)?;
-
-        // Forward any early returns out of the loop body!
-        state.returns.extend(body_st.returns);
-
-        // For inclusive `for var in lo..=hi`, when `var == end` at iteration start the body
-        // executes once and exits cleanly without another step or decrement check.
-        let cont_active = if let Some((iv, ev)) = inclusive_stop {
-            if let (Some(SymVal::Scalar(isym)), Some(SymVal::Scalar(esym))) =
-                (havoc_env.get(iv), havoc_env.get(ev))
-            {
-                and_bool(&body_st.active, &format!("(distinct {isym} {esym})"))
+        // Execute loop body symbolically; when branch-splitting is active, split slice-mutating
+        // `if`s locally per loop body so they stay `ite`-free without multiplying outer `leaves`.
+        let body_paths = if self.split_choices.is_some() {
+            let saved = (
+                self.split_choices.take(),
+                self.split_in_loop,
+                self.branch_idx,
+                self.first_unsplit_branch.take(),
+            );
+            let mut queue: Vec<Vec<bool>> = vec![Vec::new()];
+            let mut done: Vec<ExecState> = Vec::new();
+            let mut overflowed = false;
+            while let Some(choices) = queue.pop() {
+                if done.len() + queue.len() > 8 {
+                    overflowed = true;
+                    break;
+                }
+                self.split_choices = Some(choices.clone());
+                self.split_in_loop = true;
+                self.branch_idx = 0;
+                self.first_unsplit_branch = None;
+                let mut body_st = ExecState {
+                    env: havoc_env.clone(),
+                    var_tys: state.var_tys.clone(),
+                    old_env: state.old_env.clone(),
+                    active: iter_active.clone(),
+                    returns: Vec::new(),
+                };
+                self.exec_scoped_stmts(body, &mut body_st, true)?;
+                if let Some(d) = self.first_unsplit_branch.take() {
+                    let mut f_b = choices[..d].to_vec();
+                    f_b.push(false);
+                    let mut t_b = choices[..d].to_vec();
+                    t_b.push(true);
+                    queue.push(t_b);
+                    queue.push(f_b);
+                } else {
+                    done.push(body_st);
+                }
+            }
+            self.split_choices = saved.0;
+            self.split_in_loop = saved.1;
+            self.branch_idx = saved.2;
+            self.first_unsplit_branch = saved.3;
+            if overflowed {
+                let mut body_st = ExecState {
+                    env: havoc_env.clone(),
+                    var_tys: state.var_tys.clone(),
+                    old_env: state.old_env.clone(),
+                    active: iter_active,
+                    returns: Vec::new(),
+                };
+                self.exec_scoped_stmts(body, &mut body_st, true)?;
+                vec![body_st]
             } else {
-                body_st.active.clone()
+                done
             }
         } else {
-            body_st.active.clone()
+            let mut body_st = ExecState {
+                env: havoc_env.clone(),
+                var_tys: state.var_tys.clone(),
+                old_env: state.old_env.clone(),
+                active: iter_active,
+                returns: Vec::new(),
+            };
+            self.exec_scoped_stmts(body, &mut body_st, true)?;
+            vec![body_st]
         };
 
-        // 3. Preservation on continuing paths!
-        if cont_active != "false" {
-            for (i, inv) in invariants.iter().enumerate() {
-                let mut traps = Vec::new();
-                let iv = self
-                    .enc_expr(inv, &body_st.env, &state.old_env, &cont_active, &mut traps)?
-                    .as_scalar()?;
-                for (k, d, c) in traps {
-                    self.vcs.push(Vc {
-                        kind: k,
-                        detail: format!("loop invariant #{i} trap after body: {d}"),
-                        formula: implies(&cont_active, &c),
-                    });
-                }
-                self.vcs.push(Vc {
-                    kind: FailureKind::LoopInvariantViolated,
-                    detail: format!("loop invariant #{i} not preserved by loop body"),
-                    formula: implies(&cont_active, &iv),
-                });
-            }
-            if let (Some(dec), Some((dv_before, dec_ty))) = (decreases, dec_before) {
-                let mut dec_traps = Vec::new();
-                let dv_after = self
-                    .enc_expr(dec, &body_st.env, &state.old_env, &cont_active, &mut dec_traps)?
-                    .as_scalar()?;
-                for (k, d, c) in dec_traps {
-                    self.vcs.push(Vc {
-                        kind: k,
-                        detail: format!("decreases measure trap after body: {d}"),
-                        formula: implies(&cont_active, &c),
-                    });
-                }
-                let Ty::Int { signed, bits } = dec_ty else {
-                    return Err("`decreases` measure must be an integer".to_owned());
-                };
-                let strictly_smaller = if signed {
-                    format!(
-                        "(and (bvsge {dv_before} {}) (bvslt {dv_after} {dv_before}))",
-                        self.bv_lit(0, bits)
-                    )
+        for body_st in body_paths {
+            // Forward any early returns out of the loop body!
+            state.returns.extend(body_st.returns);
+
+            // For inclusive `for var in lo..=hi`, when `var == end` at iteration start the body
+            // executes once and exits cleanly without another step or decrement check.
+            let cont_active = self.bind_bool(
+                if let Some((iv, ev)) = inclusive_stop {
+                    if let (Some(SymVal::Scalar(isym)), Some(SymVal::Scalar(esym))) =
+                        (havoc_env.get(iv), havoc_env.get(ev))
+                    {
+                        and_bool(&body_st.active, &format!("(distinct {isym} {esym})"))
+                    } else {
+                        body_st.active.clone()
+                    }
                 } else {
-                    format!("(bvult {dv_after} {dv_before})")
-                };
-                self.vcs.push(Vc {
-                    kind: FailureKind::TerminationViolated,
-                    detail: "loop termination measure did not strictly decrease".to_owned(),
-                    formula: implies(&cont_active, &strictly_smaller),
-                });
+                    body_st.active.clone()
+                },
+                "cont",
+            );
+
+            // 3. Preservation on continuing paths!
+            if cont_active != "false" {
+                for (i, inv) in invariants.iter().enumerate() {
+                    let mut traps = Vec::new();
+                    let iv = self
+                        .enc_expr(inv, &body_st.env, &state.old_env, &cont_active, &mut traps)?
+                        .as_scalar()?;
+                    for (k, d, c) in traps {
+                        self.push_vc(
+                            k,
+                            format!("loop invariant #{i} trap after body: {d}"),
+                            implies(&cont_active, &c),
+                        );
+                    }
+                    self.push_vc(
+                        FailureKind::LoopInvariantViolated,
+                        format!("loop invariant #{i} not preserved by loop body"),
+                        implies(&cont_active, &iv),
+                    );
+                }
+                if let (Some(dec), Some((dv_before, dec_ty))) = (decreases, dec_before.as_ref()) {
+                    let mut dec_traps = Vec::new();
+                    let dv_after = self
+                        .enc_expr(dec, &body_st.env, &state.old_env, &cont_active, &mut dec_traps)?
+                        .as_scalar()?;
+                    for (k, d, c) in dec_traps {
+                        self.push_vc(
+                            k,
+                            format!("decreases measure trap after body: {d}"),
+                            implies(&cont_active, &c),
+                        );
+                    }
+                    let Ty::Int { signed, bits } = *dec_ty else {
+                        return Err("`decreases` measure must be an integer".to_owned());
+                    };
+                    let strictly_smaller = if signed {
+                        format!(
+                            "(and (bvsge {dv_before} {}) (bvslt {dv_after} {dv_before}))",
+                            self.bv_lit(0, bits)
+                        )
+                    } else {
+                        format!("(bvult {dv_after} {dv_before})")
+                    };
+                    self.push_vc(
+                        FailureKind::TerminationViolated,
+                        "loop termination measure did not strictly decrease".to_owned(),
+                        implies(&cont_active, &strictly_smaller),
+                    );
+                }
             }
         }
 
         // 4. After loop: havoc modified vars again using exact tracked `Ty` and assume invariants && !cond!
-        let mut exit_env = state.env.clone();
-        for name in modified {
-            if let Some(ty) = state.var_tys.get(name).cloned() {
-                let fresh_sym = self.declare_sym(&ty, &format!("after_{}", sanitize_ident(name)))?;
-                exit_env.insert(name.clone(), fresh_sym);
-            }
-        }
+        let exit_env = self.havoc_loop_env(
+            &state.env,
+            &state.var_tys,
+            modified,
+            &full_modified,
+            &slice_field_mods,
+            "after",
+        )?;
         let mut exit_hyp = "true".to_owned();
         for inv in invariants {
             let mut traps = Vec::new();
             let iv = self
                 .enc_expr(inv, &exit_env, &state.old_env, &entry_active, &mut traps)?
                 .as_scalar()?;
-            exit_hyp = and_bool(&exit_hyp, &iv);
+            exit_hyp = self.bind_bool(and_bool(&exit_hyp, &iv), "einv");
         }
         let mut exit_traps = Vec::new();
         let exit_guard = self
@@ -1329,13 +2414,13 @@ impl<'a> Encoder<'a> {
         } else {
             and_bool(&exit_hyp, &format!("(not {exit_guard})"))
         };
-        let post_active = and_bool(&entry_active, &post_cond);
+        let post_active = self.bind_bool(and_bool(&entry_active, &post_cond), "pact");
         for (k, d, c) in exit_traps {
-            self.vcs.push(Vc {
-                kind: k,
-                detail: format!("loop exit condition trap: {d}"),
-                formula: implies(&and_bool(&entry_active, &exit_hyp), &c),
-            });
+            self.push_vc(
+                k,
+                format!("loop exit condition trap: {d}"),
+                implies(&and_bool(&entry_active, &exit_hyp), &c),
+            );
         }
         state.active = post_active;
         state.env = exit_env;
@@ -1347,75 +2432,175 @@ impl<'a> Encoder<'a> {
         let active = state.active.clone();
         let v = self.enc_expr(expr, &state.env, &state.old_env, &active, &mut traps)?;
         for (k, d, cond) in traps {
-            self.vcs.push(Vc {
-                kind: k,
-                detail: d,
-                formula: implies(&active, &cond),
-            });
+            self.push_vc(k, d, implies(&active, &cond));
         }
         Ok(v)
     }
 
-    fn read_target_sym(&mut self, target: &AssignTarget, state: &mut ExecState) -> Result<SymVal, String> {
+    fn havoc_loop_env(
+        &mut self,
+        base_env: &BTreeMap<String, SymVal>,
+        var_tys: &BTreeMap<String, Ty>,
+        modified: &BTreeSet<String>,
+        full_modified: &BTreeSet<String>,
+        slice_field_mods: &BTreeMap<String, Option<BTreeSet<usize>>>,
+        prefix: &str,
+    ) -> Result<BTreeMap<String, SymVal>, String> {
+        let mut out = base_env.clone();
+        let pw = self.ptr_w();
+        for name in modified {
+            let Some(ty) = var_tys.get(name).cloned() else {
+                continue;
+            };
+            let fresh_sym = if !full_modified.contains(name) {
+                if let (Ty::Slice(elem), Some(SymVal::Slice { arrays, len })) =
+                    (&ty, base_env.get(name))
+                {
+                    let sorts = slice_elem_sorts(elem)?;
+                    let field_mods = slice_field_mods.get(name).and_then(|o| o.as_ref());
+                    let mut new_arrays = Vec::with_capacity(arrays.len());
+                    for (fi, (prev_arr, esort)) in arrays.iter().zip(sorts).enumerate() {
+                        if let Some(mod_set) = field_mods {
+                            if !mod_set.contains(&fi) {
+                                new_arrays.push(prev_arr.clone());
+                                continue;
+                            }
+                        }
+                        let sym = self.fresh(&format!("{prefix}_{}_f{fi}", sanitize_ident(name)));
+                        self.decls.push(format!(
+                            "(declare-const {sym} (Array {} {esort}))",
+                            self.bv_sort(pw)
+                        ));
+                        new_arrays.push(sym);
+                    }
+                    SymVal::Slice {
+                        arrays: new_arrays,
+                        len: len.clone(),
+                    }
+                } else {
+                    self.declare_sym(&ty, &format!("{prefix}_{}", sanitize_ident(name)))?
+                }
+            } else {
+                self.declare_sym(&ty, &format!("{prefix}_{}", sanitize_ident(name)))?
+            };
+            out.insert(name.clone(), fresh_sym);
+        }
+        Ok(out)
+    }
+
+    fn assign_target_ty(
+        &self,
+        target: &AssignTarget,
+        var_tys: &BTreeMap<String, Ty>,
+    ) -> Result<Ty, String> {
         match target {
-            AssignTarget::Var(name) => state
-                .env
+            AssignTarget::Var(name) => var_tys
                 .get(name)
                 .cloned()
-                .ok_or_else(|| format!("unbound assign target `{name}`")),
-            AssignTarget::Field { base, name } => {
-                let bv = self.read_target_sym(base, state)?;
-                sym_get_field(&bv, name)
-            }
-            AssignTarget::Index { base, index } => {
-                let bv = self.read_target_sym(base, state)?;
-                let iv = self.enc_expr_in(index, state)?.as_scalar()?;
-                let iv_pw = resize_bv(&iv, int_bits(&index.ty)?, self.ptr_w(), false);
-                let SymVal::Slice { data, len } = bv else {
-                    return Err("index assign on non-slice".to_owned());
-                };
-                self.vcs.push(Vc {
-                    kind: FailureKind::IndexOutOfBounds,
-                    detail: "slice index may be out of bounds".to_owned(),
-                    formula: implies(&state.active, &format!("(bvult {iv_pw} {len})")),
-                });
-                Ok(SymVal::Scalar(format!("(select {data} {iv_pw})")))
-            }
+                .ok_or_else(|| format!("unknown assign target type `{name}`")),
+            AssignTarget::Field { base, name } => match self.assign_target_ty(base, var_tys)? {
+                Ty::Struct(sname) => self
+                    .prog
+                    .structs
+                    .get(&sname)
+                    .and_then(|s| s.fields.iter().find(|(k, _)| k == name).map(|(_, t)| t.clone()))
+                    .ok_or_else(|| format!("unknown field `{name}` on `{sname}`")),
+                Ty::Tuple(ts) => {
+                    let idx = name
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid tuple index `{name}`"))?;
+                    ts.get(idx).cloned().ok_or_else(|| "tuple index OOB".to_owned())
+                }
+                other => Err(format!("field access on `{}`", other.slime_name())),
+            },
+            AssignTarget::Index { base, .. } => match self.assign_target_ty(base, var_tys)? {
+                Ty::Slice(elem) => Ok(*elem),
+                other => Err(format!("index on `{}`", other.slime_name())),
+            },
         }
     }
 
-    fn update_target_sym(
+    fn write_target_sym(
         &mut self,
         target: &AssignTarget,
-        _cur: SymVal,
         new_val: SymVal,
         state: &mut ExecState,
     ) -> Result<SymVal, String> {
         match target {
             AssignTarget::Var(_) => Ok(new_val),
             AssignTarget::Field { base, name } => {
-                let parent = self.read_target_sym(base, state)?;
-                let updated = sym_set_field(parent.clone(), name, new_val)?;
-                self.update_target_sym(base, parent, updated, state)
+                let (parent, writeback) = self.read_target_for_write(base, state)?;
+                let updated = sym_set_field(parent, name, new_val)?;
+                writeback(updated)
             }
             AssignTarget::Index { base, index } => {
-                let parent = self.read_target_sym(base, state)?;
+                let (parent, writeback) = self.read_target_for_write(base, state)?;
                 let iv = self.enc_expr_in(index, state)?.as_scalar()?;
                 let iv_pw = resize_bv(&iv, int_bits(&index.ty)?, self.ptr_w(), false);
-                let SymVal::Slice { data, len } = parent.clone() else {
+                let SymVal::Slice { arrays, len } = parent else {
                     return Err("index assign on non-slice".to_owned());
                 };
-                self.vcs.push(Vc {
-                    kind: FailureKind::IndexOutOfBounds,
-                    detail: "slice write index may be out of bounds".to_owned(),
-                    formula: implies(&state.active, &format!("(bvult {iv_pw} {len})")),
-                });
-                let elem_bv = pack_sym_to_bv(&new_val)?;
+                self.push_vc(
+                    FailureKind::IndexOutOfBounds,
+                    "slice write index may be out of bounds".to_owned(),
+                    implies(&state.active, &format!("(bvult {iv_pw} {len})")),
+                );
+                let elem_ty = self.assign_target_ty(target, &state.var_tys)?;
                 let updated = SymVal::Slice {
-                    data: format!("(store {data} {iv_pw} {elem_bv})"),
+                    arrays: store_slice_elem(&arrays, &iv_pw, &new_val, &elem_ty)?,
                     len,
                 };
-                self.update_target_sym(base, parent, updated, state)
+                writeback(updated)
+            }
+        }
+    }
+
+    fn read_target_for_write(
+        &mut self,
+        target: &AssignTarget,
+        state: &mut ExecState,
+    ) -> Result<WriteTarget, String> {
+        match target {
+            AssignTarget::Var(name) => {
+                let val = state
+                    .env
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("unbound assign target `{name}`"))?;
+                Ok((val, Box::new(Ok)))
+            }
+            AssignTarget::Field { base, name } => {
+                let (parent, wb) = self.read_target_for_write(base, state)?;
+                let child = sym_get_field(&parent, name)?;
+                let field_name = name.clone();
+                Ok((
+                    child,
+                    Box::new(move |new_child| wb(sym_set_field(parent, &field_name, new_child)?)),
+                ))
+            }
+            AssignTarget::Index { base, index } => {
+                let (parent, wb) = self.read_target_for_write(base, state)?;
+                let iv = self.enc_expr_in(index, state)?.as_scalar()?;
+                let iv_pw = resize_bv(&iv, int_bits(&index.ty)?, self.ptr_w(), false);
+                let SymVal::Slice { arrays, len } = parent else {
+                    return Err("index assign on non-slice".to_owned());
+                };
+                self.push_vc(
+                    FailureKind::IndexOutOfBounds,
+                    "slice index may be out of bounds".to_owned(),
+                    implies(&state.active, &format!("(bvult {iv_pw} {len})")),
+                );
+                let elem_ty = self.assign_target_ty(target, &state.var_tys)?;
+                let child = read_slice_elem(&arrays, &iv_pw, &elem_ty)?;
+                Ok((
+                    child,
+                    Box::new(move |new_child| {
+                        wb(SymVal::Slice {
+                            arrays: store_slice_elem(&arrays, &iv_pw, &new_child, &elem_ty)?,
+                            len,
+                        })
+                    }),
+                ))
             }
         }
     }
@@ -1508,7 +2693,7 @@ impl<'a> Encoder<'a> {
             VExprKind::Index { base, index } => {
                 let bv = self.enc_expr(base, env, old_env, active, traps)?;
                 let iv = self.enc_expr(index, env, old_env, active, traps)?.as_scalar()?;
-                let SymVal::Slice { data, len } = bv else {
+                let SymVal::Slice { arrays, len } = bv else {
                     return Err("index on non-slice".to_owned());
                 };
                 let iv_pw = resize_bv(&iv, int_bits(&index.ty)?, self.ptr_w(), false);
@@ -1517,14 +2702,13 @@ impl<'a> Encoder<'a> {
                     "slice read index may be out of bounds".to_owned(),
                     format!("(bvult {iv_pw} {len})"),
                 ));
-                let raw = format!("(select {data} {iv_pw})");
-                unpack_bv_to_sym(&raw, &expr.ty)
+                read_slice_elem(&arrays, &iv_pw, &expr.ty)
             }
             VExprKind::IndexSet { base, index, value } => {
                 let bv = self.enc_expr(base, env, old_env, active, traps)?;
                 let iv = self.enc_expr(index, env, old_env, active, traps)?.as_scalar()?;
                 let vv = self.enc_expr(value, env, old_env, active, traps)?;
-                let SymVal::Slice { data, len } = bv else {
+                let SymVal::Slice { arrays, len } = bv else {
                     return Err("index_set on non-slice".to_owned());
                 };
                 let iv_pw = resize_bv(&iv, int_bits(&index.ty)?, self.ptr_w(), false);
@@ -1533,9 +2717,8 @@ impl<'a> Encoder<'a> {
                     "slice write index may be out of bounds".to_owned(),
                     format!("(bvult {iv_pw} {len})"),
                 ));
-                let elem_bv = pack_sym_to_bv(&vv)?;
                 Ok(SymVal::Slice {
-                    data: format!("(store {data} {iv_pw} {elem_bv})"),
+                    arrays: store_slice_elem(&arrays, &iv_pw, &vv, &value.ty)?,
                     len,
                 })
             }
@@ -1847,12 +3030,13 @@ impl<'a> Encoder<'a> {
                 )))
             }
             VExprKind::Sorted(slice) => {
-                let SymVal::Slice { data, len } = self.enc_expr(slice, env, old_env, active, traps)? else {
+                let SymVal::Slice { arrays, len } = self.enc_expr(slice, env, old_env, active, traps)? else {
                     return Err("sorted() on non-slice".to_owned());
                 };
                 let Ty::Slice(elem) = &slice.ty else {
                     return Err("sorted() on non-slice".to_owned());
                 };
+                let data = &arrays[0];
                 let signed = matches!(**elem, Ty::Int { signed: true, .. });
                 let cmp = if signed { "bvsle" } else { "bvule" };
                 let pw = self.ptr_w();
@@ -1863,9 +3047,10 @@ impl<'a> Encoder<'a> {
                 )))
             }
             VExprKind::AllDigits { bytes, start, end } => {
-                let SymVal::Slice { data, len } = self.enc_expr(bytes, env, old_env, active, traps)? else {
+                let SymVal::Slice { arrays, len } = self.enc_expr(bytes, env, old_env, active, traps)? else {
                     return Err("all_digits() on non-slice".to_owned());
                 };
+                let data = &arrays[0];
                 let st = self.enc_expr(start, env, old_env, active, traps)?.as_scalar()?;
                 let en = self.enc_expr(end, env, old_env, active, traps)?.as_scalar()?;
                 let pw = self.ptr_w();
@@ -1876,13 +3061,14 @@ impl<'a> Encoder<'a> {
             }
             VExprKind::DecFitsU64 { bytes, start, end } => {
                 self.ensure_dec_val_axioms();
-                let SymVal::Slice { data, len } = self.enc_expr(bytes, env, old_env, active, traps)? else {
+                let SymVal::Slice { arrays, len } = self.enc_expr(bytes, env, old_env, active, traps)? else {
                     return Err("dec_fits_u64() on non-slice".to_owned());
                 };
+                let data = &arrays[0];
                 let st = self.enc_expr(start, env, old_env, active, traps)?.as_scalar()?;
                 let en = self.enc_expr(end, env, old_env, active, traps)?.as_scalar()?;
                 Ok(SymVal::Scalar(format!(
-                    "(and (bvule {st} {en}) (bvule {en} {len}) (<= (dec_val {data} (ubv_to_int {st}) (ubv_to_int {en})) {}))",
+                    "(and (bvule {st} {en}) (bvule {en} {len}) (<= (dec_val {data} (bv2int {st}) (bv2int {en})) {}))",
                     u64::MAX
                 )))
             }
@@ -1893,14 +3079,15 @@ impl<'a> Encoder<'a> {
                 target,
             } => {
                 self.ensure_dec_val_axioms();
-                let SymVal::Slice { data, len } = self.enc_expr(bytes, env, old_env, active, traps)? else {
+                let SymVal::Slice { arrays, len } = self.enc_expr(bytes, env, old_env, active, traps)? else {
                     return Err("dec_eq() on non-slice".to_owned());
                 };
+                let data = &arrays[0];
                 let st = self.enc_expr(start, env, old_env, active, traps)?.as_scalar()?;
                 let en = self.enc_expr(end, env, old_env, active, traps)?.as_scalar()?;
                 let tgt = self.enc_expr(target, env, old_env, active, traps)?.as_scalar()?;
                 Ok(SymVal::Scalar(format!(
-                    "(and (bvule {st} {en}) (bvule {en} {len}) (= (dec_val {data} (ubv_to_int {st}) (ubv_to_int {en})) (ubv_to_int {tgt})))"
+                    "(and (bvule {st} {en}) (bvule {en} {len}) (= (dec_val {data} (bv2int {st}) (bv2int {en})) (bv2int {tgt})))"
                 )))
             }
             VExprKind::DecCmp {
@@ -1911,9 +3098,10 @@ impl<'a> Encoder<'a> {
                 target,
             } => {
                 self.ensure_dec_val_axioms();
-                let SymVal::Slice { data, len } = self.enc_expr(bytes, env, old_env, active, traps)? else {
+                let SymVal::Slice { arrays, len } = self.enc_expr(bytes, env, old_env, active, traps)? else {
                     return Err("dec_cmp() on non-slice".to_owned());
                 };
+                let data = &arrays[0];
                 let st = self.enc_expr(start, env, old_env, active, traps)?.as_scalar()?;
                 let en = self.enc_expr(end, env, old_env, active, traps)?.as_scalar()?;
                 let tgt = self.enc_expr(target, env, old_env, active, traps)?.as_scalar()?;
@@ -1926,8 +3114,74 @@ impl<'a> Encoder<'a> {
                     _ => return Err("unsupported dec_cmp operator".to_owned()),
                 };
                 Ok(SymVal::Scalar(format!(
-                    "(and (bvule {st} {en}) (bvule {en} {len}) ({sop} (dec_val {data} (ubv_to_int {st}) (ubv_to_int {en})) (ubv_to_int {tgt})))"
+                    "(and (bvule {st} {en}) (bvule {en} {len}) ({sop} (dec_val {data} (bv2int {st}) (bv2int {en})) (bv2int {tgt})))"
                 )))
+            }
+            VExprKind::VecNew => {
+                let Ty::Slice(elem) = &expr.ty else {
+                    return Err("Vec.new() lacks slice type".to_owned());
+                };
+                let pw = self.ptr_w();
+                let sorts = slice_elem_sorts(elem)?;
+                let def = self.default_sym(elem)?;
+                let def_fields = match def {
+                    SymVal::Tuple(xs) => xs,
+                    single => vec![single],
+                };
+                let arrays = sorts
+                    .iter()
+                    .zip(&def_fields)
+                    .map(|(esort, d)| {
+                        Ok(format!(
+                            "((as const (Array (_ BitVec {pw}) {esort})) {})",
+                            d.as_scalar()?
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok(SymVal::Slice {
+                    arrays,
+                    len: self.bv_lit(0, pw),
+                })
+            }
+            VExprKind::VecPush { base, value } => {
+                let SymVal::Slice { arrays, len } = self.enc_expr(base, env, old_env, active, traps)? else {
+                    return Err("push() on non-slice".to_owned());
+                };
+                let val = self.enc_expr(value, env, old_env, active, traps)?;
+                let pw = self.ptr_w();
+                let max_len = self.bv_lit((1u128 << pw) - 1, pw);
+                traps.push((
+                    FailureKind::Overflow,
+                    "Vec.push length may overflow usize".to_owned(),
+                    format!("(bvult {len} {max_len})"),
+                ));
+                Ok(SymVal::Slice {
+                    arrays: store_slice_elem(&arrays, &len, &val, &value.ty)?,
+                    len: format!("(bvadd {len} {})", self.bv_lit(1, pw)),
+                })
+            }
+            VExprKind::ProbeDist0 { slots, pos, target } => {
+                let SymVal::Slice { arrays, len } = self.enc_expr(slots, env, old_env, active, traps)? else {
+                    return Err("probe_dist0() on non-slice".to_owned());
+                };
+                let f0_ok = match &slots.ty {
+                    Ty::Slice(elem) => match elem.as_ref() {
+                        Ty::Int { signed: false, bits: 32 } => true,
+                        Ty::Tuple(ts) => matches!(
+                            ts.first(),
+                            Some(Ty::Int { signed: false, bits: 32 })
+                        ),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if !f0_ok {
+                    return Err("probe_dist0() requires u32 or tuple starting with u32".to_owned());
+                }
+                let pos_s = self.enc_expr(pos, env, old_env, active, traps)?.as_scalar()?;
+                let tgt_s = self.enc_expr(target, env, old_env, active, traps)?.as_scalar()?;
+                let fname = self.ensure_probe_dist0_axioms();
+                Ok(SymVal::Scalar(format!("({fname} {} {len} {pos_s} {tgt_s})", arrays[0])))
             }
             VExprKind::Sum(_) => Err("slice `.sum()` over unbounded symbolic length requires explicit invariant/axiom".to_owned()),
             VExprKind::SliceLit(_) => Err("dynamic slice literals are unsupported in SMT encoder".to_owned()),
@@ -2201,6 +3455,8 @@ impl<'a> Encoder<'a> {
     }
 }
 
+type WriteTarget = (SymVal, Box<dyn FnOnce(SymVal) -> Result<SymVal, String>>);
+
 struct ExecState {
     env: BTreeMap<String, SymVal>,
     var_tys: BTreeMap<String, Ty>,
@@ -2236,41 +3492,178 @@ fn resize_bv(expr: &str, from_bits: u16, to_bits: u16, signed: bool) -> String {
     }
 }
 
-fn pack_sym_to_bv(sym: &SymVal) -> Result<String, String> {
-    match sym {
-        SymVal::Scalar(s) => Ok(s.clone()),
-        SymVal::Tuple(ts) => {
-            let parts: Vec<String> = ts.iter().map(pack_sym_to_bv).collect::<Result<_, _>>()?;
-            if parts.len() == 1 {
-                Ok(parts[0].clone())
-            } else {
-                Ok(format!("(concat {})", parts.join(" ")))
-            }
+fn slice_elem_sorts(elem: &Ty) -> Result<Vec<String>, String> {
+    let scalar_sort = |t: &Ty| -> Result<String, String> {
+        match t {
+            Ty::Bool => Ok("Bool".to_owned()),
+            Ty::Int { bits, .. } => Ok(format!("(_ BitVec {bits})")),
+            other => Err(format!(
+                "unsupported slice element type `{}` in SMT encoder",
+                other.slime_name()
+            )),
         }
-        _ => Err("cannot pack non-scalar/tuple value into array element".to_owned()),
+    };
+    match elem {
+        Ty::Tuple(ts) if !ts.is_empty() => ts.iter().map(scalar_sort).collect(),
+        other => Ok(vec![scalar_sort(other)?]),
     }
 }
 
-fn unpack_bv_to_sym(bv: &str, ty: &Ty) -> Result<SymVal, String> {
-    match ty {
-        Ty::Int { .. } | Ty::Bool => Ok(SymVal::Scalar(bv.to_owned())),
-        Ty::Tuple(ts) => {
-            let mut total = 0u16;
-            for t in ts {
-                total += int_bits(t)?;
-            }
-            let mut hi = total;
-            let mut parts = Vec::new();
-            for t in ts {
-                let w = int_bits(t)?;
-                let lo = hi - w;
-                parts.push(SymVal::Scalar(format!("((_ extract {} {lo}) {bv})", hi - 1)));
-                hi = lo;
-            }
-            Ok(SymVal::Tuple(parts))
-        }
-        _ => Err(format!("cannot unpack array element into `{}`", ty.slime_name())),
+fn read_slice_elem(arrays: &[String], idx: &str, elem_ty: &Ty) -> Result<SymVal, String> {
+    match elem_ty {
+        Ty::Tuple(ts) if ts.len() == arrays.len() => Ok(SymVal::Tuple(
+            arrays
+                .iter()
+                .map(|a| SymVal::Scalar(format!("(select {a} {idx})")))
+                .collect(),
+        )),
+        _ if arrays.len() == 1 => Ok(SymVal::Scalar(format!("(select {} {idx})", arrays[0]))),
+        _ => Err("slice array arity mismatch on read".to_owned()),
     }
+}
+
+fn store_slice_elem(arrays: &[String], idx: &str, val: &SymVal, elem_ty: &Ty) -> Result<Vec<String>, String> {
+    match (elem_ty, val) {
+        (Ty::Tuple(ts), SymVal::Tuple(vs)) if ts.len() == arrays.len() && vs.len() == arrays.len() => {
+            let mut out = Vec::with_capacity(arrays.len());
+            for (a, v) in arrays.iter().zip(vs) {
+                let s = v.as_scalar()?;
+                let same_read = format!("(select {a} {idx})");
+                if s == same_read {
+                    out.push(a.clone());
+                } else {
+                    out.push(format!("(store {a} {idx} {s})"));
+                }
+            }
+            Ok(out)
+        }
+        (_, SymVal::Scalar(s)) if arrays.len() == 1 => {
+            let same_read = format!("(select {} {idx})", arrays[0]);
+            if *s == same_read {
+                Ok(arrays.to_vec())
+            } else {
+                Ok(vec![format!("(store {} {idx} {s})", arrays[0])])
+            }
+        }
+        _ => Err("slice array arity mismatch on store".to_owned()),
+    }
+}
+
+fn needs_logic_all(s: &str) -> bool {
+    s.contains("(forall ")
+        || s.contains("(exists ")
+        || s.contains("dec_val")
+        || s.contains("probe_dist0")
+        || s.contains("bv2int")
+}
+
+fn vc_conclusion(formula: &str) -> &str {
+    // Extract `B` from `(=> A B)` respecting nested parens; otherwise return `formula`.
+    let Some(rest) = formula.strip_prefix("(=> ") else {
+        return formula;
+    };
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            b' ' if depth == 0 => {
+                return rest[i + 1..].strip_suffix(')').unwrap_or(&rest[i + 1..]);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    formula
+}
+
+fn weaken_chained_hyp_mode(
+    axiom: &str,
+    uses_pd0: bool,
+    mode: u8,
+    drop_nested_forall: bool,
+    is_disjoint_quant: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    // Matches `(= hyp_name (and prev_hyp body))` where `hyp_name` starts with `inv_` or `einv_`.
+    let rest = axiom.strip_prefix("(= ")?;
+    let sp = rest.find(' ')?;
+    let sym = &rest[..sp];
+    if !sym.starts_with("inv_") && !sym.starts_with("einv_") {
+        return None;
+    }
+    let rhs = rest[sp + 1..].strip_suffix(')')?;
+    let inner = rhs.strip_prefix("(and ")?;
+    let sp2 = inner.find(' ')?;
+    let prev = &inner[..sp2];
+    if !prev.starts_with("inv_") && !prev.starts_with("einv_") {
+        return None;
+    }
+    let body = &inner[sp2 + 1..inner.len() - 1];
+    let drop_body = (!uses_pd0 && body.contains("probe_dist0"))
+        || (is_disjoint_quant(body) && (body.contains("(forall ") || body.contains("(exists ")))
+        || (drop_nested_forall && body.matches("(forall ").count() >= 2)
+        || (mode == 1 && uses_pd0 && body.contains("(forall ") && !body.contains("(exists "))
+        || (mode == 2 && body.contains("(forall ") && !body.contains("(exists "));
+    if drop_body {
+        Some(format!("(= {sym} {prev})"))
+    } else {
+        None
+    }
+}
+
+fn collect_modified_slice_fields(stmts: &[VStmt]) -> BTreeMap<String, Option<BTreeSet<usize>>> {
+    fn walk(stmts: &[VStmt], out: &mut BTreeMap<String, Option<BTreeSet<usize>>>) {
+        for s in stmts {
+            match s {
+                VStmt::Assign { target, .. } => match target {
+                    AssignTarget::Field { base, name } => {
+                        if let AssignTarget::Index { base: ibase, .. } = base.as_ref() {
+                            if let AssignTarget::Var(v) = ibase.as_ref() {
+                                if let Ok(fi) = name.parse::<usize>() {
+                                    match out.get_mut(v) {
+                                        Some(None) => {}
+                                        Some(Some(set)) => {
+                                            set.insert(fi);
+                                        }
+                                        None => {
+                                            let mut set = BTreeSet::new();
+                                            set.insert(fi);
+                                            out.insert(v.clone(), Some(set));
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        out.insert(target.root_var().to_owned(), None);
+                    }
+                    _ => {
+                        out.insert(target.root_var().to_owned(), None);
+                    }
+                },
+                VStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    walk(then_body, out);
+                    walk(else_body, out);
+                }
+                VStmt::While { body, .. } | VStmt::ForRange { body, .. } => walk(body, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(stmts, &mut out);
+    out
 }
 
 fn sym_get_field(base: &SymVal, name: &str) -> Result<SymVal, String> {
@@ -2311,14 +3704,20 @@ fn sym_set_field(base: SymVal, name: &str, val: SymVal) -> Result<SymVal, String
 fn eq_sym(a: &SymVal, b: &SymVal, pw: u16, fresh: &mut impl FnMut(&str) -> String) -> Result<String, String> {
     match (a, b) {
         (SymVal::Scalar(x), SymVal::Scalar(y)) => Ok(format!("(= {x} {y})")),
-        (SymVal::Slice { data: dx, len: lx }, SymVal::Slice { data: dy, len: ly }) => {
-            if dx == dy {
+        (SymVal::Slice { arrays: dx, len: lx }, SymVal::Slice { arrays: dy, len: ly }) => {
+            let mut checks = Vec::new();
+            for (ax, ay) in dx.iter().zip(dy) {
+                if ax != ay {
+                    let qi = fresh("eq_i");
+                    checks.push(format!(
+                        "(forall (({qi} (_ BitVec {pw}))) (=> (bvult {qi} {lx}) (= (select {ax} {qi}) (select {ay} {qi}))))"
+                    ));
+                }
+            }
+            if checks.is_empty() {
                 Ok(format!("(= {lx} {ly})"))
             } else {
-                let qi = fresh("eq_i");
-                Ok(format!(
-                    "(and (= {lx} {ly}) (forall (({qi} (_ BitVec {pw}))) (=> (bvult {qi} {lx}) (= (select {dx} {qi}) (select {dy} {qi})))))"
-                ))
+                Ok(format!("(and (= {lx} {ly}) {})", checks.join(" ")))
             }
         }
         (SymVal::Tuple(xs), SymVal::Tuple(ys)) => {
@@ -2384,9 +3783,13 @@ fn ite_sym(cond: &str, t: &SymVal, e: &SymVal) -> Result<SymVal, String> {
                 Ok(SymVal::Scalar(format!("(ite {cond} {x} {y})")))
             }
         }
-        (SymVal::Slice { data: dx, len: lx }, SymVal::Slice { data: dy, len: ly }) => {
+        (SymVal::Slice { arrays: dx, len: lx }, SymVal::Slice { arrays: dy, len: ly }) => {
             Ok(SymVal::Slice {
-                data: if dx == dy { dx.clone() } else { format!("(ite {cond} {dx} {dy})") },
+                arrays: dx
+                    .iter()
+                    .zip(dy)
+                    .map(|(ax, ay)| if ax == ay { ax.clone() } else { format!("(ite {cond} {ax} {ay})") })
+                    .collect(),
                 len: if lx == ly { lx.clone() } else { format!("(ite {cond} {lx} {ly})") },
             })
         }
@@ -2490,6 +3893,37 @@ fn sanitize_ident(name: &str) -> String {
         .collect()
 }
 
+fn collect_whole_modified_vars(stmts: &[VStmt]) -> BTreeSet<String> {
+    fn has_index(t: &AssignTarget) -> bool {
+        match t {
+            AssignTarget::Var(_) => false,
+            AssignTarget::Field { base, .. } => has_index(base),
+            AssignTarget::Index { .. } => true,
+        }
+    }
+    let mut out = BTreeSet::new();
+    for s in stmts {
+        match s {
+            VStmt::Assign { target, .. } if !has_index(target) => {
+                out.insert(target.root_var().to_owned());
+            }
+            VStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                out.extend(collect_whole_modified_vars(then_body));
+                out.extend(collect_whole_modified_vars(else_body));
+            }
+            VStmt::While { body, .. } | VStmt::ForRange { body, .. } => {
+                out.extend(collect_whole_modified_vars(body));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn collect_modified_vars(stmts: &[VStmt]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for s in stmts {
@@ -2528,6 +3962,24 @@ fn contains_break_or_continue(stmts: &[VStmt]) -> bool {
     })
 }
 
+fn stmts_mutate_slice(stmts: &[VStmt], var_tys: &BTreeMap<String, Ty>) -> bool {
+    collect_modified_vars(stmts)
+        .iter()
+        .any(|v| matches!(var_tys.get(v), Some(Ty::Slice(_))))
+}
+
+fn stmts_have_loop(stmts: &[VStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        VStmt::While { .. } | VStmt::ForRange { .. } => true,
+        VStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => stmts_have_loop(then_body) || stmts_have_loop(else_body),
+        _ => false,
+    })
+}
+
 // ============================================================================
 // Strict SMT-LIB2 S-expression model parser
 // ============================================================================
@@ -2536,6 +3988,40 @@ fn contains_break_or_continue(stmts: &[VStmt]) -> bool {
 enum Sexp {
     Atom(String),
     List(Vec<Sexp>),
+}
+
+impl Sexp {
+    fn to_smt(&self) -> String {
+        match self {
+            Self::Atom(s) => s.clone(),
+            Self::List(items) => {
+                let parts: Vec<String> = items.iter().map(Self::to_smt).collect();
+                format!("({})", parts.join(" "))
+            }
+        }
+    }
+}
+
+fn sexp_subst(s: &Sexp, var: &str, repl: &str) -> Sexp {
+    match s {
+        Sexp::Atom(a) if a == var => Sexp::Atom(repl.to_owned()),
+        Sexp::Atom(_) => s.clone(),
+        Sexp::List(items) => {
+            if items.len() == 3 {
+                if let (Sexp::Atom(kw), Sexp::List(bs)) = (&items[0], &items[1]) {
+                    if kw == "forall" || kw == "exists" {
+                        let shadowed = bs.iter().any(|b| {
+                            matches!(b, Sexp::List(pair) if matches!(pair.first(), Some(Sexp::Atom(n)) if n == var))
+                        });
+                        if shadowed {
+                            return s.clone();
+                        }
+                    }
+                }
+            }
+            Sexp::List(items.iter().map(|e| sexp_subst(e, var, repl)).collect())
+        }
+    }
 }
 
 fn parse_sexps(input: &str) -> Vec<Sexp> {
@@ -2669,7 +4155,7 @@ fn decode_sym_value(
             let val = raw_bv_to_i128(raw, *signed, *bits);
             Value::int(*signed, *bits, val, is_size)
         }
-        (SymVal::Slice { data, len }, Ty::Slice(elem)) => {
+        (SymVal::Slice { arrays, len }, Ty::Slice(elem)) => {
             let len_raw = match defs.get(len) {
                 Some(expr) => parse_bv_u128(expr)?,
                 None => 0,
@@ -2685,13 +4171,29 @@ fn decode_sym_value(
             }
             let n = len_raw as usize;
             let mut items = Vec::with_capacity(n);
-            let arr_expr = defs.get(data);
             for i in 0..n {
-                let raw = match arr_expr {
-                    Some(ae) => eval_array_select(ae, i as u128)?,
-                    None => 0,
+                let item = match elem.as_ref() {
+                    Ty::Tuple(ts) if ts.len() == arrays.len() => {
+                        let mut parts = Vec::with_capacity(ts.len());
+                        for (a, ft) in arrays.iter().zip(ts) {
+                            let raw = match defs.get(a) {
+                                Some(ae) => eval_array_select(ae, i as u128)?,
+                                None => 0,
+                            };
+                            parts.push(decode_packed_bv(raw, ft)?);
+                        }
+                        Value::Tuple(parts)
+                    }
+                    _ if arrays.len() == 1 => {
+                        let raw = match defs.get(&arrays[0]) {
+                            Some(ae) => eval_array_select(ae, i as u128)?,
+                            None => 0,
+                        };
+                        decode_packed_bv(raw, elem)?
+                    }
+                    _ => return None,
                 };
-                items.push(decode_packed_bv(raw, elem)?);
+                items.push(item);
             }
             Some(Value::Slice(items))
         }
