@@ -436,33 +436,6 @@
   }
  },
  "active": {
-  "G01": {
-   "agent": "g01-builder",
-   "branch": "v0.1.0/work/G01-define-one-typed-compute-graph",
-   "commit": "ac35b6afc47321dc2625b70ea588644be37aaf35",
-   "evidence": "docs/v0.1.0/evidence/orders/G01/README.md",
-   "returned": "Blind adversarial review of ac35b6af found 11 verified defects (purity bypasses, step-boundary/version/capacity validation gaps, overflow-policy ignored, lowered f32 scan/reduce TypeMismatch, bool-in-struct Naga failure, SatAdd wrapping, 64-bit emulation bugs) plus git diff --check failure (crates/slime-mir/src/graph/mod.rs:618 blank line at EOF). See board post from @g01-reviewer for exact repros and line numbers.",
-   "since": "2026-12-30T10:58:36Z",
-   "submitted": "2026-12-30T11:33:26Z",
-   "until": "2026-12-30T23:39:01Z",
-   "writes": [
-    "crates/slime-gpu/src",
-    "crates/slime-lower/src/compute_graph.rs",
-    "crates/slime-lower/src/gpu/helpers.rs",
-    "crates/slime-lower/src/gpu/mod.rs",
-    "crates/slime-lower/src/gpu/pointwise.rs",
-    "crates/slime-lower/src/gpu_from_mir",
-    "crates/slime-lower/src/gpu_from_mir.rs",
-    "crates/slime-mir/src/gpu.rs",
-    "crates/slime-mir/src/graph",
-    "crates/slime-mir/src/graph.rs",
-    "crates/slime-mir/src/passes/gpu.rs",
-    "crates/slime-vm/src/compute_graph.rs",
-    "crates/slime-vm/src/gpu/eval.rs",
-    "crates/slime-vm/src/gpu/exec.rs",
-    "docs/spec/03-gpu-and-shaders.md"
-   ]
-  },
   "L08": {
    "agent": "l08-builder",
    "branch": "v0.1.0/work/L08-make-compile-time-code-predictable",
@@ -740,6 +713,32 @@
     "crates/slime-vm/src/calls/intrinsics.rs",
     "crates/slime-vm/src/calls/shared.rs",
     "std/iter.slime"
+   ]
+  },
+  "G01": {
+   "agent": "g01-builder",
+   "branch": "v0.1.0/work/G01-define-one-typed-compute-graph",
+   "commit": "5be0942800509b077e0b2a3cc9558cdefbc1304c",
+   "evidence": "docs/v0.1.0/evidence/orders/G01/README.md",
+   "returned": "Blind adversarial review of ac35b6af found 11 verified defects (purity bypasses, step-boundary/version/capacity validation gaps, overflow-policy ignored, lowered f32 scan/reduce TypeMismatch, bool-in-struct Naga failure, SatAdd wrapping, 64-bit emulation bugs) plus git diff --check failure (crates/slime-mir/src/graph/mod.rs:618 blank line at EOF). See board post from @g01-reviewer for exact repros and line numbers.",
+   "since": "2026-12-30T10:58:36Z",
+   "submitted": "2026-12-30T11:49:39Z",
+   "writes": [
+    "crates/slime-gpu/src",
+    "crates/slime-lower/src/compute_graph.rs",
+    "crates/slime-lower/src/gpu/helpers.rs",
+    "crates/slime-lower/src/gpu/mod.rs",
+    "crates/slime-lower/src/gpu/pointwise.rs",
+    "crates/slime-lower/src/gpu_from_mir",
+    "crates/slime-lower/src/gpu_from_mir.rs",
+    "crates/slime-mir/src/gpu.rs",
+    "crates/slime-mir/src/graph",
+    "crates/slime-mir/src/graph.rs",
+    "crates/slime-mir/src/passes/gpu.rs",
+    "crates/slime-vm/src/compute_graph.rs",
+    "crates/slime-vm/src/gpu/eval.rs",
+    "crates/slime-vm/src/gpu/exec.rs",
+    "docs/spec/03-gpu-and-shaders.md"
    ]
   }
  }
