@@ -603,28 +603,6 @@
     "tools/gpu"
    ]
   },
-  "S03": {
-   "agent": "s03-builder",
-   "branch": "v0.1.0/work/S03-make-every-wait-cooperative",
-   "commit": "7f8c11dbd1b555fd55574573ee997f82af6afaef",
-   "evidence": "docs/v0.1.0/evidence/orders/S03/README.md",
-   "returned": "PR #96 Round 3 Windows IOCP review found 3 bugs: (1) stack UAF on owners[i] in wsapoll_poller_main across WSAPoll sleep, (2) WSAEventSelect clobbering concurrent waiters on the same SOCKET in win_wait_fds_event, (3) g_win_sock_len never reset across tombstones/rehashes causing unbounded doubling and deadlock risk.",
-   "since": "2026-12-30T10:59:32Z",
-   "submitted": "2026-12-30T12:46:38Z",
-   "until": "2026-12-31T00:48:31Z",
-   "writes": [
-    ".github/workflows/s03-windows-iocp.yml",
-    "crates/slime-io/src/os.rs",
-    "crates/slime-io/tests/s03_dns_deadline.rs",
-    "crates/slime-llvm/src/driver.rs",
-    "docs/v0.1.0/evidence/orders/S03",
-    "runtime/contracts/run_sanitizers.py",
-    "runtime/slime-rt-io",
-    "runtime/slime-rt-store/slime_cap_db.c",
-    "runtime/slime-rt-tasks",
-    "runtime/slime-rt-tls"
-   ]
-  },
   "V05": {
    "agent": "v05-builder",
    "branch": "v0.1.0/work/V05-answer-every-edit-in-ten-milliseconds",
@@ -745,6 +723,27 @@
     "runtime/contracts/gen_slime_binding.py",
     "runtime/slime-rt-abi",
     "runtime/slime-rt-bindings"
+   ]
+  },
+  "S03": {
+   "agent": "s03-builder",
+   "branch": "v0.1.0/work/S03-make-every-wait-cooperative",
+   "commit": "0d73ea91c1042d29da1567e1e7e479df866f6b05",
+   "evidence": "docs/v0.1.0/evidence/orders/S03/README.md",
+   "returned": "PR #96 Round 3 Windows IOCP review found 3 bugs: (1) stack UAF on owners[i] in wsapoll_poller_main across WSAPoll sleep, (2) WSAEventSelect clobbering concurrent waiters on the same SOCKET in win_wait_fds_event, (3) g_win_sock_len never reset across tombstones/rehashes causing unbounded doubling and deadlock risk.",
+   "since": "2026-12-30T10:59:32Z",
+   "submitted": "2026-12-30T13:13:49Z",
+   "writes": [
+    ".github/workflows/s03-windows-iocp.yml",
+    "crates/slime-io/src/os.rs",
+    "crates/slime-io/tests/s03_dns_deadline.rs",
+    "crates/slime-llvm/src/driver.rs",
+    "docs/v0.1.0/evidence/orders/S03",
+    "runtime/contracts/run_sanitizers.py",
+    "runtime/slime-rt-io",
+    "runtime/slime-rt-store/slime_cap_db.c",
+    "runtime/slime-rt-tasks",
+    "runtime/slime-rt-tls"
    ]
   }
  }
