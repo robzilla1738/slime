@@ -638,29 +638,6 @@
    "since": "2026-12-30T22:02:46Z",
    "until": "2026-12-31T10:02:46Z"
   },
-  "V02": {
-   "agent": "v02-builder",
-   "branch": "v0.1.0/work/V02-beat-c-where-the-compiler-knows-more",
-   "commit": "074441dde744d4c6df58c57321de3127f314f952",
-   "evidence": "docs/v0.1.0/evidence/orders/V02/README.md",
-   "returned": "Ledger bump for R3 commit 607a8079dbe4f0ffd7eb346245c6b1765854b454 (#1494 post-shake extra_exports fix); V02 R3 passed all blind adversarial + proved suites and clippy -D warnings (Slot #25) \u2014 please claim and re-submit 607a8079 for merge + accept.",
-   "since": "2026-12-30T20:40:17Z",
-   "submitted": "2026-12-30T22:36:50Z",
-   "until": "2026-12-31T10:46:34Z",
-   "writes": [
-    "bench/v02_kernels",
-    "crates/slime-llvm/src/calls/abi.rs",
-    "crates/slime-llvm/src/calls/function.rs",
-    "crates/slime-llvm/src/facts",
-    "crates/slime-llvm/src/ops/module.rs",
-    "crates/slime-llvm/src/ops/place.rs",
-    "crates/slime-llvm/src/ops/table_gen.rs",
-    "crates/slime-llvm/tests/v02_proved_facts.rs",
-    "crates/slime-mir/src/passes",
-    "crates/slime-mir/tests/v02_proved_passes.rs",
-    "docs/v0.1.0/evidence/orders/V02"
-   ]
-  },
   "X02": {
    "agent": "x02-builder",
    "branch": "v0.1.0/work/X02-make-notes-a-reference-desktop-app",
@@ -1020,5 +997,28 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "V02": {
+   "agent": "v02-builder",
+   "branch": "v0.1.0/work/V02-beat-c-where-the-compiler-knows-more",
+   "commit": "607a8079dbe4f0ffd7eb346245c6b1765854b454",
+   "evidence": "docs/v0.1.0/evidence/orders/V02/README.md",
+   "returned": "Ledger bump for R3 commit 607a8079dbe4f0ffd7eb346245c6b1765854b454 (#1494 post-shake extra_exports fix); V02 R3 passed all blind adversarial + proved suites and clippy -D warnings (Slot #25) \u2014 please claim and re-submit 607a8079 for merge + accept.",
+   "since": "2026-12-30T20:40:17Z",
+   "submitted": "2026-12-30T22:46:59Z",
+   "writes": [
+    "bench/v02_kernels",
+    "crates/slime-llvm/src/calls/abi.rs",
+    "crates/slime-llvm/src/calls/function.rs",
+    "crates/slime-llvm/src/facts",
+    "crates/slime-llvm/src/ops/module.rs",
+    "crates/slime-llvm/src/ops/place.rs",
+    "crates/slime-llvm/src/ops/table_gen.rs",
+    "crates/slime-llvm/tests/v02_proved_facts.rs",
+    "crates/slime-mir/src/passes",
+    "crates/slime-mir/tests/v02_proved_passes.rs",
+    "docs/v0.1.0/evidence/orders/V02"
+   ]
+  }
+ }
 }
