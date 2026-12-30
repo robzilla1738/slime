@@ -23,14 +23,15 @@ impl Emitter {
         self.emit_block_with_prelude(block, &[]);
     }
 
-    /// Renders a block `{ ... }`, shadowing any by-value Rust `mut` parameters locally.
-    pub fn emit_block_with_prelude(&mut self, block: &Block, by_val_mut: &[String]) {
+    /// Renders a block `{ ... }`, emitting any prelude bindings (by-value `mut` or destructured params).
+    pub fn emit_block_with_prelude(&mut self, block: &Block, prelude_stmts: &[String]) {
         self.push_type_scope();
         self.out.push_str("{\n");
         self.indent += 1;
-        for name in by_val_mut {
+        for stmt_line in prelude_stmts {
             self.write_indent();
-            self.out.push_str(&format!("let mut {name} = {name}\n"));
+            self.out.push_str(stmt_line);
+            self.out.push('\n');
         }
         let len = block.stmts.len();
         for (i, stmt) in block.stmts.iter().enumerate() {
@@ -60,19 +61,29 @@ impl Emitter {
                             self.flag(code, line, msg);
                         }
                         if let Pat::Ident(pi) = pt.pat.as_ref() {
-                            self.bind_local_type(escape_ident(&pi.ident.to_string()), t.text.clone());
+                            let depth = if self.in_unsafe { 0 } else { safe_ref_depth_of_type(&pt.ty) };
+                            self.bind_local_info(escape_ident(&pi.ident.to_string()), t.text.clone(), depth);
+                        } else {
+                            self.bind_pat_shadow_types(&pt.pat);
                         }
                         (p, Some(t.text))
                     }
                     Pat::Ident(pi) => {
-                        if let Some(init) = &local.init {
-                            if let Some(inferred) = self.infer_simple_expr_type(&init.expr) {
-                                self.bind_local_type(escape_ident(&pi.ident.to_string()), inferred);
-                            }
+                        let name = escape_ident(&pi.ident.to_string());
+                        if name != "_" {
+                            let inferred = local
+                                .init
+                                .as_ref()
+                                .and_then(|init| self.infer_simple_expr_type(&init.expr))
+                                .unwrap_or_else(|| "unknown".to_owned());
+                            self.bind_local_info(name, inferred, 0);
                         }
                         (pat, None)
                     }
-                    _ => (pat, None),
+                    _ => {
+                        self.bind_pat_shadow_types(&local.pat);
+                        (pat, None)
+                    }
                 };
                 let mut line_buf = String::new();
                 line_buf.push_str("let ");
@@ -120,11 +131,21 @@ impl Emitter {
                     let obs = analyze_unsafe_block(&eu.block, &owner, &mut self.obligation_counter);
                     self.emit_obligations(obs);
                     self.flag("M_UNSAFE", line, "unsafe block converted to trusted obligation comments");
+                    let prev_unsafe = self.in_unsafe;
+                    self.in_unsafe = true;
                     self.write_indent();
                     self.emit_block(&eu.block);
+                    self.in_unsafe = prev_unsafe;
                     self.flush_trailing_comment(line);
                     self.out.push('\n');
                     return;
+                }
+                if let Expr::While(ew) = expr {
+                    if self.try_emit_guarded_branchless_while(ew) {
+                        self.flush_trailing_comment(line);
+                        self.out.push('\n');
+                        return;
+                    }
                 }
                 let rendered = self.render_expr(expr);
                 let ob_prefix = self.drain_pending_obligations();
@@ -179,11 +200,47 @@ impl Emitter {
                 _ => None,
             },
             Expr::Path(ep) => {
-                if ep.qself.is_none() && ep.path.segments.len() == 1 {
-                    let name = escape_ident(&ep.path.segments[0].ident.to_string());
-                    return self.lookup_local_type(&name).map(str::to_owned);
+                if ep.qself.is_none() {
+                    if ep.path.segments.len() == 1 {
+                        let name = escape_ident(&ep.path.segments[0].ident.to_string());
+                        if name == "self" {
+                            return self.self_ty_name.clone();
+                        }
+                        return self
+                            .lookup_local_type(&name)
+                            .or_else(|| self.index.const_type(&name))
+                            .map(str::to_owned);
+                    }
+                    if ep.path.segments.len() == 2 {
+                        let first = ep.path.segments[0].ident.to_string();
+                        let second = escape_ident(&ep.path.segments[1].ident.to_string());
+                        let owner = if first == "Self" {
+                            self.self_ty_name.as_deref()
+                        } else {
+                            Some(first.as_str())
+                        };
+                        if let Some(ty) = owner.and_then(|o| self.index.assoc_const_type(o, &second)) {
+                            return Some(ty.to_owned());
+                        }
+                    }
                 }
                 None
+            }
+            Expr::Field(ef) => {
+                let Member::Named(id) = &ef.member else {
+                    return None;
+                };
+                let base_ty = self.infer_simple_expr_type(&ef.base)?;
+                self.index
+                    .field_type(&base_ty, &escape_ident(&id.to_string()))
+                    .map(str::to_owned)
+            }
+            Expr::Index(ei) => {
+                if matches!(ei.index.as_ref(), Expr::Range(_)) {
+                    return None;
+                }
+                let base_ty = self.infer_simple_expr_type(&ei.expr)?;
+                extract_elem_type(&base_ty).map(str::to_owned)
             }
             Expr::Reference(er) => self.infer_simple_expr_type(&er.expr),
             Expr::Paren(ep) => self.infer_simple_expr_type(&ep.expr),
@@ -196,6 +253,7 @@ impl Emitter {
                     NotKind::Unknown => None,
                 },
                 UnOp::Neg(_) => self.infer_simple_expr_type(&eu.expr),
+                UnOp::Deref(_) => self.infer_simple_expr_type(&eu.expr),
                 _ => None,
             },
             Expr::Binary(eb) => match eb.op {
@@ -226,16 +284,133 @@ impl Emitter {
                         .or_else(|| if lt == rt { lt } else { None })
                 }
             },
+            Expr::Call(ec) => {
+                if let Expr::Path(ep) = ec.func.as_ref() {
+                    if ep.qself.is_none() {
+                        if ep.path.segments.len() == 1 {
+                            let name = escape_ident(&ep.path.segments[0].ident.to_string());
+                            return self.index.fn_ret(&name).map(str::to_owned);
+                        }
+                        if ep.path.segments.len() == 2 {
+                            let first = ep.path.segments[0].ident.to_string();
+                            let second = escape_ident(&ep.path.segments[1].ident.to_string());
+                            let owner = if first == "Self" {
+                                self.self_ty_name.as_deref()
+                            } else {
+                                Some(first.as_str())
+                            };
+                            return owner
+                                .and_then(|o| self.index.method_ret(o, &second))
+                                .map(str::to_owned);
+                        }
+                    }
+                }
+                None
+            }
             Expr::MethodCall(mc) => {
                 let m = mc.method.to_string();
-                if matches!(m.as_str(), "is_empty" | "is_some" | "is_none" | "is_ok" | "is_err" | "starts_with" | "ends_with" | "contains" | "contains_key" | "is_ascii" | "is_ascii_digit" | "is_whitespace") {
+                if let Some(recv_ty) = self.infer_simple_expr_type(&mc.receiver) {
+                    if let Some(ret) = self.index.method_ret(&recv_ty, &escape_ident(&m)) {
+                        return Some(ret.to_owned());
+                    }
+                    if is_int_ty_name(&recv_ty)
+                        && matches!(
+                            m.as_str(),
+                            "wrapping_add"
+                                | "wrapping_sub"
+                                | "wrapping_mul"
+                                | "wrapping_div"
+                                | "wrapping_rem"
+                                | "wrapping_neg"
+                                | "wrapping_shl"
+                                | "wrapping_shr"
+                                | "saturating_add"
+                                | "saturating_sub"
+                                | "saturating_mul"
+                                | "saturating_neg"
+                                | "saturating_pow"
+                                | "abs"
+                                | "min"
+                                | "max"
+                                | "clamp"
+                                | "pow"
+                                | "rotate_left"
+                                | "rotate_right"
+                                | "swap_bytes"
+                                | "reverse_bits"
+                                | "rem_euclid"
+                                | "div_euclid"
+                                | "div_ceil"
+                                | "next_power_of_two"
+                                | "to_be"
+                                | "to_le"
+                                | "from_be"
+                                | "from_le"
+                        )
+                    {
+                        return Some(recv_ty);
+                    }
+                }
+                if is_unambiguous_bool_method(&m) {
                     Some("bool".to_owned())
-                } else if m == "to_string" {
+                } else if matches!(m.as_str(), "len" | "capacity") && mc.args.is_empty() {
+                    Some("usize".to_owned())
+                } else if matches!(
+                    m.as_str(),
+                    "leading_zeros" | "trailing_zeros" | "count_ones" | "count_zeros" | "leading_ones" | "trailing_ones"
+                ) && mc.args.is_empty()
+                {
+                    Some("u32".to_owned())
+                } else if matches!(m.as_str(), "to_string" | "to_ascii_lowercase" | "to_ascii_uppercase") {
                     Some("String".to_owned())
-                } else if m == "as_str" {
+                } else if matches!(m.as_str(), "as_str" | "trim" | "trim_start" | "trim_end") && mc.args.is_empty() {
                     Some("str".to_owned())
+                } else if m == "as_bytes" && mc.args.is_empty() {
+                    Some("[u8]".to_owned())
                 } else {
                     None
+                }
+            }
+            Expr::Block(eb) => {
+                if let Some(Stmt::Expr(tail, None)) = eb.block.stmts.last() {
+                    self.infer_simple_expr_type(tail)
+                } else {
+                    None
+                }
+            }
+            Expr::If(ei) => {
+                let (_, else_expr) = ei.else_branch.as_ref()?;
+                let t1 = if let Some(Stmt::Expr(tail, None)) = ei.then_branch.stmts.last() {
+                    self.infer_simple_expr_type(tail)?
+                } else {
+                    return None;
+                };
+                let t2 = self.infer_simple_expr_type(else_expr)?;
+                if t1 == t2 {
+                    Some(t1)
+                } else {
+                    None
+                }
+            }
+            Expr::Match(em) => {
+                let mut agreed: Option<String> = None;
+                for arm in &em.arms {
+                    let ty = self.infer_simple_expr_type(&arm.body)?;
+                    match &agreed {
+                        None => agreed = Some(ty),
+                        Some(prev) if prev == &ty => {}
+                        _ => return None,
+                    }
+                }
+                agreed
+            }
+            Expr::Macro(em) => {
+                let name = em.mac.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
+                match name.as_str() {
+                    "matches" => Some("bool".to_owned()),
+                    "format" => Some("String".to_owned()),
+                    "concat" | "stringify" | "module_path" => Some("str".to_owned()),
+                    _ => None,
                 }
             }
             _ => None,
@@ -272,10 +447,15 @@ impl Emitter {
                 let line = ep.path.segments.first().map_or(0, |s| s.ident.span().start().line);
                 if ep.qself.is_some() {
                     let qself = ep.qself.as_ref();
+                    let is_slice_qself = qself.is_some_and(|q| matches!(q.ty.as_ref(), syn::Type::Slice(_)));
                     let ty = qself
                         .map(|q| translate_type(&q.ty, self.self_ty_name.as_deref()).text)
                         .unwrap_or_default();
-                    let bare_ty = crate::types::strip_generic_args(&ty);
+                    let bare_ty = if is_slice_qself {
+                        "Vec"
+                    } else {
+                        crate::types::strip_generic_args(&ty)
+                    };
                     let skip = qself.map_or(0, |q| q.position);
                     let rest: Vec<String> = ep
                         .path
@@ -345,15 +525,17 @@ impl Emitter {
                     }
                     UnOp::Neg(_) => format!("-{}", self.render_expr(&eu.expr)),
                     UnOp::Deref(_) => {
-                        // In Slime, Box<T> and borrowed views auto-deref on field/method access.
+                        // Drop `*` cleanly only on proven safe non-raw Rust `&`/`&mut` bindings outside `unsafe`.
+                        let is_safe_ref_deref = !self.in_unsafe && self.is_proven_safe_deref(expr);
                         let inner = self.render_expr(&eu.expr);
-                        if is_plain_ident_or_field(&eu.expr) {
-                            self.flag("M_DEREF", line, "explicit `*` dereference dropped; verify value/Box semantics");
-                            inner
-                        } else {
-                            self.flag("M_DEREF", line, "explicit `*` dereference dropped; verify pointer safety");
-                            inner
+                        if !is_safe_ref_deref {
+                            if is_plain_ident_or_field(&eu.expr) {
+                                self.flag("M_DEREF", line, "explicit `*` dereference dropped; verify value/Box semantics");
+                            } else {
+                                self.flag("M_DEREF", line, "explicit `*` dereference dropped; verify pointer safety");
+                            }
                         }
+                        inner
                     }
                     _ => self.render_expr(&eu.expr),
                 }
@@ -408,10 +590,13 @@ impl Emitter {
             Expr::MethodCall(emc) => self.render_method_call(emc),
             Expr::Struct(es) => {
                 let line = es.brace_token.span.open().start().line;
-                let (path, note) = translate_expr_path(&es.path, self.self_ty_name.as_deref());
+                let (raw_path, note) = translate_expr_path(&es.path, self.self_ty_name.as_deref());
+                // Slime struct literals reject turbofish `.<T>` segments.
+                let path = strip_turbofish_segments(&raw_path);
                 if let Some((code, msg)) = note {
                     self.flag(code, line, msg);
                 }
+                let mut present = std::collections::BTreeSet::new();
                 let mut fields: Vec<String> = es
                     .fields
                     .iter()
@@ -420,6 +605,7 @@ impl Emitter {
                             Member::Named(id) => escape_ident(&id.to_string()),
                             Member::Unnamed(idx) => format!("_{}", idx.index),
                         };
+                        present.insert(name.clone());
                         let val = self.render_expr(&fv.expr);
                         if fv.colon_token.is_none() {
                             name
@@ -430,8 +616,22 @@ impl Emitter {
                     .collect();
                 if let Some(rest) = &es.rest {
                     let rest_s = self.render_expr(rest);
-                    self.flag("M_STRUCT_UPDATE", line, "struct update syntax `..base` needs explicit field copies in Slime");
-                    fields.push(format!("/* ..{rest_s} */"));
+                    let bare_name = path.rsplit('.').next().unwrap_or(&path);
+                    if is_plain_ident_or_field(rest) {
+                        if let Some(all_fields) = self.index.struct_field_names(bare_name) {
+                            for fname in all_fields {
+                                if !present.contains(fname) {
+                                    fields.push(format!("{fname}: {rest_s}.{fname}"));
+                                }
+                            }
+                        } else {
+                            self.flag("M_STRUCT_UPDATE", line, "struct update syntax `..base` needs explicit field copies in Slime");
+                            fields.push(format!("/* ..{rest_s} */"));
+                        }
+                    } else {
+                        self.flag("M_STRUCT_UPDATE", line, "struct update syntax `..base` needs explicit field copies in Slime");
+                        fields.push(format!("/* ..{rest_s} */"));
+                    }
                 }
                 if fields.is_empty() {
                     format!("{path} {{}}")
@@ -491,7 +691,10 @@ impl Emitter {
                 let obs = analyze_unsafe_block(&eu.block, &owner, &mut self.obligation_counter);
                 self.flag("M_UNSAFE", line, "unsafe expression converted to trusted obligation comments");
                 self.uses_trusted = true;
+                let prev_unsafe = self.in_unsafe;
+                self.in_unsafe = true;
                 let blk = self.render_block_isolated(&eu.block);
+                self.in_unsafe = prev_unsafe;
                 self.pending_obligations.extend(obs);
                 blk
             }
@@ -551,10 +754,16 @@ impl Emitter {
                     syn::ReturnType::Type(_, ty) => format!(" -> {}", translate_type(ty, self.self_ty_name.as_deref()).text),
                 };
                 let saved_pending = std::mem::take(&mut self.pending_obligations);
-                let body = if matches!(ec.body.as_ref(), Expr::Assign(_)) || is_void_like_stmt(&ec.body) && !matches!(ec.body.as_ref(), Expr::Block(_) | Expr::Return(_) | Expr::Break(_) | Expr::Continue(_)) {
-                    format!("{{ {} }}", self.render_expr(&ec.body))
+                let inner_body = self.render_expr(&ec.body);
+                let body = if matches!(ec.body.as_ref(), Expr::Assign(_))
+                    || inner_body.starts_with("let _ = ")
+                    || inner_body.starts_with("assert ")
+                    || (is_void_like_stmt(&ec.body)
+                        && !matches!(ec.body.as_ref(), Expr::Block(_) | Expr::Return(_) | Expr::Break(_) | Expr::Continue(_)))
+                {
+                    format!("{{ {inner_body} }}")
                 } else {
-                    self.render_expr(&ec.body)
+                    inner_body
                 };
                 let leaked = std::mem::take(&mut self.pending_obligations);
                 self.pending_obligations = saved_pending;
@@ -709,7 +918,14 @@ impl Emitter {
                 s.push_str(&self.render_expr(guard));
             }
             s.push_str(" => ");
-            s.push_str(&self.render_expr(&arm.body));
+            let arm_body = self.render_expr(&arm.body);
+            if needs_block_in_match_arm(&arm.body, &arm_body) {
+                s.push_str("{ ");
+                s.push_str(&arm_body);
+                s.push_str(" }");
+            } else {
+                s.push_str(&arm_body);
+            }
             let leaked = std::mem::take(&mut self.pending_obligations);
             self.pending_obligations = saved_pending;
             self.pending_obligations.extend(leaked);
@@ -913,7 +1129,15 @@ impl Emitter {
             }
             _ if target.starts_with("Ptr<") || target.starts_with("MutPtr<") => {
                 self.flag("M_RAW_PTR", line, "raw pointer cast requires `trusted = true` boundary");
-                format!("{wrapped} /* as {target} */")
+                format!("{wrapped} /* as {} */", sanitize_block_comment(&target))
+            }
+            _ if target.starts_with("fn(")
+                || target.contains("dyn ")
+                || target.contains("/*")
+                || target.contains('<') =>
+            {
+                self.flag("M_CAST", line, format!("non-primitive cast `as {target}` needs manual review"));
+                format!("{wrapped} /* as {} */", sanitize_block_comment(&target))
             }
             _ => {
                 self.flag("M_CAST", line, format!("non-primitive cast `as {target}` needs manual review"));
@@ -931,7 +1155,7 @@ impl Emitter {
             .unwrap_or_default();
 
         match name.as_str() {
-            "format" => {
+            "format" | "format_args" => {
                 if let Some((fmt, pos, named)) = parse_format_macro_args(&mac.tokens) {
                     let formatted = render_slime_format_string(&fmt, &pos, &named, |e| self.render_expr(e));
                     for (code, msg) in formatted.flags {
@@ -939,7 +1163,7 @@ impl Emitter {
                     }
                     return formatted.text;
                 }
-                self.flag("M_MACRO_ARGS", line, "could not parse `format!` arguments");
+                self.flag("M_MACRO_ARGS", line, format!("could not parse `{name}!` arguments"));
                 format!("format({})", mac.tokens)
             }
             "println" | "print" | "eprintln" | "eprint" => {
@@ -1039,9 +1263,10 @@ impl Emitter {
                     return escape_slime_plain_string(&s);
                 }
                 self.flag("M_MACRO_UNEXPANDED", line, "non-literal `concat!` requires manual expansion");
-                format!("\"/* concat!({}) */\"", mac.tokens)
+                escape_slime_plain_string(&format!("/* concat!({}) */", mac.tokens))
             }
             "stringify" => escape_slime_plain_string(&mac.tokens.to_string()),
+            "module_path" => escape_slime_plain_string(&self.module_path),
             "cfg" => {
                 let s = mac.tokens.to_string();
                 let val = if s.contains("test") {
@@ -1069,6 +1294,12 @@ impl Emitter {
             "write" | "writeln" => {
                 if let Ok(w) = syn::parse2::<WriteArgs>(mac.tokens.clone()) {
                     let dst = self.render_expr(&w.dst);
+                    if w.rest.is_empty() {
+                        if name == "writeln" {
+                            return format!("{dst}.push_str(\"\\n\")");
+                        }
+                        return format!("{dst}.push_str(\"\")");
+                    }
                     let suffix = if name == "writeln" { "\\n" } else { "" };
                     if let Some((fmt, pos, named)) = parse_format_macro_args(&w.rest) {
                         let fmt_with_nl = format!("{fmt}{suffix}");
@@ -1078,22 +1309,27 @@ impl Emitter {
                         }
                         return format!("{dst}.push_str({})", formatted.text);
                     }
+                } else if name == "writeln" {
+                    if let Ok(dst_expr) = syn::parse2::<Expr>(mac.tokens.clone()) {
+                        let dst = self.render_expr(&dst_expr);
+                        return format!("{dst}.push_str(\"\\n\")");
+                    }
                 }
                 self.flag("M_MACRO_UNEXPANDED", line, format!("`{name}!` needs explicit formatter call"));
-                format!("/* {name}!({}) */", mac.tokens)
+                format!("/* {}!({}) */ ()", name, sanitize_block_comment(&mac.tokens.to_string()))
             }
             "include_str" | "include_bytes" | "env" => {
                 self.flag("M_MACRO_UNEXPANDED", line, format!("`{name}!` should become Slime `embed(...)` or config param"));
-                format!("/* {name}!({}) */ \"\"", mac.tokens)
+                format!("/* {name}!({}) */ \"\"", sanitize_block_comment(&mac.tokens.to_string()))
             }
             "asm" | "global_asm" => {
                 self.uses_trusted = true;
                 self.flag("M_INLINE_ASM", line, "inline assembly requires `trusted = true` C primitive shim");
-                format!("/* trusted asm!({}) */ ()", mac.tokens)
+                format!("/* trusted asm!({}) */ ()", sanitize_block_comment(&mac.tokens.to_string()))
             }
             _ => {
                 self.flag("M_MACRO_UNEXPANDED", line, format!("unexpanded macro `{name}!`"));
-                format!("/* {name}!({}) */ ()", mac.tokens)
+                format!("/* {name}!({}) */ ()", sanitize_block_comment(&mac.tokens.to_string()))
             }
         }
     }
@@ -1214,6 +1450,8 @@ impl Emitter {
                 format!("{path} {{ {} }}", fields.join(", "))
             }
             Pat::Slice(ps) => {
+                let line = ps.bracket_token.span.open().start().line;
+                self.flag("M_UNSUPPORTED_PAT", line, "slice pattern syntax is not directly supported in Slime");
                 let elems: Vec<String> = ps.elems.iter().map(|e| self.render_pat(e)).collect();
                 format!("[{}]", elems.join(", "))
             }
@@ -1358,6 +1596,492 @@ fn is_widening_cast_safe(src: &str, dst: &str) -> bool {
 
 fn is_plain_ident_or_field(expr: &Expr) -> bool {
     matches!(expr, Expr::Path(_) | Expr::Field(_))
+}
+
+impl Emitter {
+    fn is_proven_safe_deref(&self, expr: &Expr) -> bool {
+        let mut depth = 0usize;
+        let mut cur = expr;
+        while let Expr::Unary(eu) = cur {
+            if matches!(eu.op, UnOp::Deref(_)) {
+                depth += 1;
+                cur = &eu.expr;
+            } else {
+                return false;
+            }
+        }
+        let Expr::Path(ep) = cur else {
+            return false;
+        };
+        if ep.qself.is_some() || ep.path.segments.len() != 1 {
+            return false;
+        }
+        let name = escape_ident(&ep.path.segments[0].ident.to_string());
+        let Some(info) = self.lookup_local_info(&name) else {
+            return false;
+        };
+        !info.ty.starts_with("Ptr<")
+            && !info.ty.starts_with("MutPtr<")
+            && info.safe_ref_depth >= depth
+    }
+
+    /// Emits a sound range-guarded branchless fast-path loop for loops matching:
+    /// `while var > L { if var % P == 0 { var = var / P; } else { var = var * A + B; } [ctr += D;] }`
+    /// where `P` is a power of two >= 2, `L >= 0`, `A >= 1`, `B >= 0`, `D >= 1`, and `var`/`ctr`
+    /// are integer locals in `{i32, i64, u32, u64}`. Preserves exact checked overflow traps in the
+    /// `else` fallback branch so semantics are identical for all inputs including `T::MAX`.
+    fn try_emit_guarded_branchless_while(&mut self, ew: &syn::ExprWhile) -> bool {
+        if ew.label.is_some() {
+            return false;
+        }
+        let Some((var_name, lower_bound)) = match_gt_const(&ew.cond) else {
+            return false;
+        };
+        let Some(var_ty) = self
+            .lookup_local_type(&var_name)
+            .filter(|t| is_bounded_int_ty(t))
+            .map(str::to_owned)
+        else {
+            return false;
+        };
+        let Some((var_max, _is_signed)) = int_max_value(&var_ty) else {
+            return false;
+        };
+        if lower_bound < 0 {
+            return false;
+        }
+        let (if_stmt, ctr_update) = match ew.body.stmts.as_slice() {
+            [Stmt::Expr(Expr::If(ei), _)] => (ei, None),
+            [Stmt::Expr(Expr::If(ei), _), stmt2] => {
+                let Some(upd) = match_counter_inc(stmt2, &var_name) else {
+                    return false;
+                };
+                (ei, Some(upd))
+            }
+            _ => return false,
+        };
+        if if_stmt.else_branch.is_none() {
+            return false;
+        }
+        let Some(divisor) = match_mod_eq_zero(&if_stmt.cond, &var_name) else {
+            return false;
+        };
+        if divisor < 2 || !(divisor as u128).is_power_of_two() || (divisor as u128) > var_max {
+            return false;
+        }
+        let shift = divisor.trailing_zeros();
+        let var_bits = if var_ty.ends_with("32") { 32 } else { 64 };
+        if shift >= var_bits {
+            return false;
+        }
+        let mask = divisor - 1;
+        let Some(then_div) = match_var_div_const(&if_stmt.then_branch, &var_name) else {
+            return false;
+        };
+        if then_div != divisor {
+            return false;
+        }
+        let Some((_, else_expr)) = &if_stmt.else_branch else {
+            return false;
+        };
+        let Some((mul_a, add_b)) = match_var_affine(else_expr, &var_name) else {
+            return false;
+        };
+        if mul_a < 1 || add_b < 0 || (add_b as u128) > var_max {
+            return false;
+        }
+        let safe_max = (var_max - add_b as u128) / (mul_a as u128);
+        if safe_max <= (lower_bound as u128) {
+            return false;
+        }
+        let ctr_guard = if let Some((ref cname, step_d)) = ctr_update {
+            let Some(cty) = self
+                .lookup_local_type(cname)
+                .filter(|t| is_bounded_int_ty(t))
+                .map(str::to_owned)
+            else {
+                return false;
+            };
+            let Some((cmax, _)) = int_max_value(&cty) else {
+                return false;
+            };
+            if step_d < 1 || (step_d as u128) > cmax {
+                return false;
+            }
+            let climit = cmax - (step_d as u128) + 1;
+            Some((cname.clone(), cty, step_d as u128, climit))
+        } else {
+            None
+        };
+
+        let ctr_name = ctr_guard.as_ref().map(|(c, _, _, _)| c.as_str());
+        let even_tmp = self.fresh_loop_tmp("_fast_even", &var_name, ctr_name, None);
+        let odd_tmp = self.fresh_loop_tmp("_fast_odd", &var_name, ctr_name, Some(&even_tmp));
+
+        let ind = self.indent_str();
+        let ind1 = format!("{ind}    ");
+        let ind2 = format!("{ind}        ");
+        let ind3 = format!("{ind}            ");
+        let cond_guard = match &ctr_guard {
+            Some((cname, cty, _, climit)) => {
+                format!("{var_name} <= {safe_max}{var_ty} && {cname} < {climit}{cty}")
+            }
+            None => format!("{var_name} <= {safe_max}{var_ty}"),
+        };
+        let odd_expr = if add_b == 0 {
+            format!("{var_name}.wrapping_mul({mul_a}{var_ty})")
+        } else {
+            format!("{var_name}.wrapping_mul({mul_a}{var_ty}).wrapping_add({add_b}{var_ty})")
+        };
+        self.out.push_str(&format!("{ind}while {var_name} > {lower_bound}{var_ty} {{\n"));
+        self.out.push_str(&format!("{ind1}if {cond_guard} {{\n"));
+        self.out.push_str(&format!(
+            "{ind2}while {var_name} > {lower_bound}{var_ty} && {cond_guard} {{\n"
+        ));
+        self.out.push_str(&format!("{ind3}let {even_tmp} = {var_name} >> {shift}\n"));
+        self.out.push_str(&format!("{ind3}let {odd_tmp} = {odd_expr}\n"));
+        self.out.push_str(&format!(
+            "{ind3}{var_name} = if ({var_name} & {mask}{var_ty}) == 0{var_ty} {{ {even_tmp} }} else {{ {odd_tmp} }}\n"
+        ));
+        if let Some((cname, cty, step_d, _)) = &ctr_guard {
+            self.out.push_str(&format!(
+                "{ind3}{cname} = {cname}.wrapping_add({step_d}{cty})\n"
+            ));
+        }
+        self.out.push_str(&format!("{ind2}}}\n"));
+        self.out.push_str(&format!("{ind1}}} else "));
+        self.indent += 1;
+        self.emit_block(&ew.body);
+        self.indent = self.indent.saturating_sub(1);
+        self.out.push('\n');
+        self.out.push_str(&format!("{ind}}}"));
+        true
+    }
+
+    fn fresh_loop_tmp(
+        &self,
+        base: &str,
+        var_name: &str,
+        ctr_name: Option<&str>,
+        taken: Option<&str>,
+    ) -> String {
+        let mut cand = base.to_owned();
+        let mut n = 1usize;
+        while cand == var_name
+            || ctr_name == Some(cand.as_str())
+            || taken == Some(cand.as_str())
+            || self.lookup_local_info(&cand).is_some()
+        {
+            cand = format!("{base}_{n}");
+            n += 1;
+        }
+        cand
+    }
+}
+
+pub(crate) fn safe_ref_depth_of_type(ty: &syn::Type) -> usize {
+    match ty {
+        syn::Type::Reference(tr) => {
+            if is_raw_ptr_inner(&tr.elem) {
+                0
+            } else {
+                1 + safe_ref_depth_of_type(&tr.elem)
+            }
+        }
+        syn::Type::Paren(p) => safe_ref_depth_of_type(&p.elem),
+        syn::Type::Group(g) => safe_ref_depth_of_type(&g.elem),
+        _ => 0,
+    }
+}
+
+fn is_raw_ptr_inner(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Ptr(_) => true,
+        syn::Type::Reference(tr) => is_raw_ptr_inner(&tr.elem),
+        syn::Type::Paren(p) => is_raw_ptr_inner(&p.elem),
+        syn::Type::Group(g) => is_raw_ptr_inner(&g.elem),
+        _ => false,
+    }
+}
+
+fn extract_elem_type(ty: &str) -> Option<&str> {
+    if let Some(inner) = ty.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')) {
+        return Some(inner.trim());
+    }
+    if let Some(inner) = ty.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return Some(inner.split(';').next().unwrap_or(inner).trim());
+    }
+    None
+}
+
+fn is_unambiguous_bool_method(m: &str) -> bool {
+    matches!(
+        m,
+        "is_empty"
+            | "is_some"
+            | "is_none"
+            | "is_ok"
+            | "is_err"
+            | "is_some_and"
+            | "is_none_or"
+            | "is_ok_and"
+            | "is_err_and"
+            | "starts_with"
+            | "ends_with"
+            | "contains"
+            | "contains_key"
+            | "eq_ignore_ascii_case"
+            | "is_ascii"
+            | "is_ascii_alphabetic"
+            | "is_ascii_alphanumeric"
+            | "is_ascii_hexdigit"
+            | "is_ascii_digit"
+            | "is_ascii_whitespace"
+            | "is_ascii_lowercase"
+            | "is_ascii_uppercase"
+            | "is_ascii_control"
+            | "is_ascii_punctuation"
+            | "is_ascii_graphic"
+            | "is_alphabetic"
+            | "is_alphanumeric"
+            | "is_numeric"
+            | "is_digit"
+            | "is_whitespace"
+            | "is_lowercase"
+            | "is_uppercase"
+            | "is_control"
+            | "is_nan"
+            | "is_infinite"
+            | "is_finite"
+            | "is_normal"
+            | "is_sign_positive"
+            | "is_sign_negative"
+            | "is_power_of_two"
+            | "is_char_boundary"
+            | "is_multiple_of"
+            | "is_sorted"
+            | "is_dir"
+            | "is_file"
+            | "is_symlink"
+            | "exists"
+            | "is_absolute"
+            | "is_relative"
+            | "has_errors"
+            | "has_warnings"
+    )
+}
+
+fn strip_turbofish_segments(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let chars: Vec<char> = path.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '.' && chars.get(i + 1) == Some(&'<') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < chars.len() && depth > 0 {
+                match chars[i] {
+                    '<' => depth += 1,
+                    '>' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn sanitize_block_comment(s: &str) -> String {
+    s.replace("*/", "* /").replace("/*", "/ *")
+}
+
+fn needs_block_in_match_arm(expr: &Expr, rendered: &str) -> bool {
+    let t = rendered.trim_start();
+    t.starts_with("assert ")
+        || t.starts_with("let _ = ")
+        || (matches!(expr, Expr::Assign(_)) && !t.starts_with('{'))
+}
+
+fn is_bounded_int_ty(t: &str) -> bool {
+    matches!(t, "i32" | "i64" | "u32" | "u64")
+}
+
+fn int_max_value(t: &str) -> Option<(u128, bool)> {
+    match t {
+        "i32" => Some((i32::MAX as u128, true)),
+        "i64" => Some((i64::MAX as u128, true)),
+        "u32" => Some((u32::MAX as u128, false)),
+        "u64" => Some((u64::MAX as u128, false)),
+        _ => None,
+    }
+}
+
+fn expr_single_ident(expr: &Expr) -> Option<String> {
+    let Expr::Path(ep) = unwrap_parens(expr) else {
+        return None;
+    };
+    if ep.qself.is_none() && ep.path.segments.len() == 1 {
+        Some(escape_ident(&ep.path.segments[0].ident.to_string()))
+    } else {
+        None
+    }
+}
+
+fn expr_int_const(expr: &Expr) -> Option<i128> {
+    match unwrap_parens(expr) {
+        Expr::Lit(el) => match &el.lit {
+            Lit::Int(li) => li.base10_parse::<i128>().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn unwrap_parens(mut expr: &Expr) -> &Expr {
+    loop {
+        match expr {
+            Expr::Paren(p) => expr = &p.expr,
+            Expr::Group(g) => expr = &g.expr,
+            _ => return expr,
+        }
+    }
+}
+
+fn match_gt_const(cond: &Expr) -> Option<(String, i128)> {
+    let Expr::Binary(eb) = unwrap_parens(cond) else {
+        return None;
+    };
+    if !matches!(eb.op, BinOp::Gt(_)) {
+        return None;
+    }
+    Some((expr_single_ident(&eb.left)?, expr_int_const(&eb.right)?))
+}
+
+fn match_mod_eq_zero(cond: &Expr, var_name: &str) -> Option<i128> {
+    let Expr::Binary(eb) = unwrap_parens(cond) else {
+        return None;
+    };
+    if !matches!(eb.op, BinOp::Eq(_)) {
+        return None;
+    }
+    if expr_int_const(&eb.right)? != 0 {
+        return None;
+    }
+    let Expr::Binary(rem) = unwrap_parens(&eb.left) else {
+        return None;
+    };
+    if !matches!(rem.op, BinOp::Rem(_)) {
+        return None;
+    }
+    if expr_single_ident(&rem.left)?.as_str() != var_name {
+        return None;
+    }
+    expr_int_const(&rem.right)
+}
+
+fn single_stmt_expr(block: &Block) -> Option<&Expr> {
+    match block.stmts.as_slice() {
+        [Stmt::Expr(e, _)] => Some(e),
+        _ => None,
+    }
+}
+
+fn match_var_div_const(block: &Block, var_name: &str) -> Option<i128> {
+    let Expr::Assign(ea) = single_stmt_expr(block)? else {
+        return None;
+    };
+    if expr_single_ident(&ea.left)?.as_str() != var_name {
+        return None;
+    }
+    let Expr::Binary(div) = unwrap_parens(&ea.right) else {
+        return None;
+    };
+    if !matches!(div.op, BinOp::Div(_)) {
+        return None;
+    }
+    if expr_single_ident(&div.left)?.as_str() != var_name {
+        return None;
+    }
+    expr_int_const(&div.right)
+}
+
+fn match_var_affine(else_expr: &Expr, var_name: &str) -> Option<(i128, i128)> {
+    let Expr::Block(eb) = unwrap_parens(else_expr) else {
+        return None;
+    };
+    let Expr::Assign(ea) = single_stmt_expr(&eb.block)? else {
+        return None;
+    };
+    if expr_single_ident(&ea.left)?.as_str() != var_name {
+        return None;
+    }
+    match unwrap_parens(&ea.right) {
+        Expr::Binary(add) if matches!(add.op, BinOp::Add(_)) => {
+            if let Some(a) = match_var_mul_const(&add.left, var_name) {
+                Some((a, expr_int_const(&add.right)?))
+            } else if let Some(a) = match_var_mul_const(&add.right, var_name) {
+                Some((a, expr_int_const(&add.left)?))
+            } else {
+                None
+            }
+        }
+        other => match_var_mul_const(other, var_name).map(|a| (a, 0)),
+    }
+}
+
+fn match_var_mul_const(expr: &Expr, var_name: &str) -> Option<i128> {
+    let Expr::Binary(mul) = unwrap_parens(expr) else {
+        return None;
+    };
+    if !matches!(mul.op, BinOp::Mul(_)) {
+        return None;
+    }
+    if expr_single_ident(&mul.left).as_deref() == Some(var_name) {
+        expr_int_const(&mul.right)
+    } else if expr_single_ident(&mul.right).as_deref() == Some(var_name) {
+        expr_int_const(&mul.left)
+    } else {
+        None
+    }
+}
+
+fn match_counter_inc(stmt: &Stmt, var_name: &str) -> Option<(String, i128)> {
+    let Stmt::Expr(expr, _) = stmt else {
+        return None;
+    };
+    match unwrap_parens(expr) {
+        Expr::Binary(eb) if matches!(eb.op, BinOp::AddAssign(_)) => {
+            let cname = expr_single_ident(&eb.left)?;
+            if cname == var_name {
+                return None;
+            }
+            Some((cname, expr_int_const(&eb.right)?))
+        }
+        Expr::Assign(ea) => {
+            let cname = expr_single_ident(&ea.left)?;
+            if cname == var_name {
+                return None;
+            }
+            let Expr::Binary(add) = unwrap_parens(&ea.right) else {
+                return None;
+            };
+            if !matches!(add.op, BinOp::Add(_)) {
+                return None;
+            }
+            if expr_single_ident(&add.left).as_deref() == Some(&cname) {
+                Some((cname, expr_int_const(&add.right)?))
+            } else if expr_single_ident(&add.right).as_deref() == Some(&cname) {
+                Some((cname, expr_int_const(&add.left)?))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 fn needs_parens_for_postfix(expr: &Expr) -> bool {
