@@ -523,22 +523,6 @@
     "docs/v0.1.0/evidence/orders/D07"
    ]
   },
-  "D10": {
-   "agent": "d10-builder",
-   "branch": "v0.1.0/work/D10-shared-memory-for-experts",
-   "commit": "4b7f5d769b8a984e07a798ebb5154196520958ae",
-   "evidence": "docs/v0.1.0/evidence/orders/D10/README.md",
-   "returned": "Round 1 returned with 4 verified defects: (1) SC/TSO/PSO data-race blindness because GraphVerdict.hb includes rf/rfe/co/fr (missed all 6 W/R & W/W plain data races across SC/TSO/PSO); (2) replay_trace accepts 6 tampered trace classes (emptied/duplicated final_regs, forged Load data_deps, forged PlainLoad SeqCst order, forged Store read_val, forged Load write_val) plus unchecked InitWrite fields; (3) std/atomic try_acquire_flag rejects AcqRel with InvalidLoadOrder despite RMW swap body/doc; (4) dead Fence&&is_write branch in check_tso_or_pso.",
-   "since": "2026-12-30T12:35:36Z",
-   "submitted": "2026-12-30T12:53:43Z",
-   "until": "2026-12-31T01:00:18Z",
-   "writes": [
-    "crates/slime-replay/src/lib.rs",
-    "crates/slime-replay/src/weakmem",
-    "docs/v0.1.0/evidence/orders/D10",
-    "std/atomic"
-   ]
-  },
   "G03": {
    "agent": "g03-builder",
    "branch": "v0.1.0/work/G03-make-native-cpu-a-first-class-target",
@@ -731,6 +715,21 @@
     "runtime/contracts/check_contracts.py",
     "runtime/contracts/gen_trusted_wrappers.py",
     "runtime/slime-rt-c"
+   ]
+  },
+  "D10": {
+   "agent": "d10-builder",
+   "branch": "v0.1.0/work/D10-shared-memory-for-experts",
+   "commit": "426acc941a0f629ec84a0ead93b1329bf594e432",
+   "evidence": "docs/v0.1.0/evidence/orders/D10/README.md",
+   "returned": "Round 1 returned with 4 verified defects: (1) SC/TSO/PSO data-race blindness because GraphVerdict.hb includes rf/rfe/co/fr (missed all 6 W/R & W/W plain data races across SC/TSO/PSO); (2) replay_trace accepts 6 tampered trace classes (emptied/duplicated final_regs, forged Load data_deps, forged PlainLoad SeqCst order, forged Store read_val, forged Load write_val) plus unchecked InitWrite fields; (3) std/atomic try_acquire_flag rejects AcqRel with InvalidLoadOrder despite RMW swap body/doc; (4) dead Fence&&is_write branch in check_tso_or_pso.",
+   "since": "2026-12-30T12:35:36Z",
+   "submitted": "2026-12-30T13:06:28Z",
+   "writes": [
+    "crates/slime-replay/src/lib.rs",
+    "crates/slime-replay/src/weakmem",
+    "docs/v0.1.0/evidence/orders/D10",
+    "std/atomic"
    ]
   },
   "L08": {
