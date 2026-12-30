@@ -1,6 +1,6 @@
 //! Emit M01 exactness test shaders and 30 real Slime-compiled compute kernels
 //! in `exact_portable`, `exact_chip_native_guarded`, and `within_ulps` (raw fast) modes
-//! for execution by `runtime/gpu-tests/{exhaustive_metal,exhaustive_vulkan,exhaustive_webgpu}`.
+//! for execution by `runtime/tests/gpu/{exhaustive_metal,exhaustive_vulkan,exhaustive_webgpu}`.
 
 use std::env;
 use std::fs;

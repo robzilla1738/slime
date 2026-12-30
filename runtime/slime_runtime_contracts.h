@@ -550,22 +550,13 @@ SLIME_RT_CONTRACT(
     "any thread terminating trap; reads process-global handler/frame state"
 )
 
-/* ===== service: slime-rt-tasks (59 exported functions) ===== */
+/* ===== service: slime-rt-tasks (58 exported functions) ===== */
 SLIME_RT_CONTRACT(
     "slime-rt-tasks",
     bool,
     slime_chan_cancel_recv_waiter,
     (slime_chan_t *chan, slime_task_id_t task_id, void *out_item),
     "chan=borrowed_opaque (caller-owned channel/wait context borrowed for this call; callee does not free; channel operations lock internally); out_item=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
-    "returns true on success/valid state, false on invalid argument, capacity/limit failure or unavailable state; no error code; never unwinds",
-    "any thread (channel internal mutex); channel lifetime managed by caller"
-)
-SLIME_RT_CONTRACT(
-    "slime-rt-tasks",
-    bool,
-    slime_chan_cancel_send_waiter,
-    (slime_chan_t *chan, slime_task_id_t task_id, void *out_rejected),
-    "chan=borrowed_opaque (caller-owned channel/wait context borrowed for this call; callee does not free; channel operations lock internally); out_rejected=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
     "returns true on success/valid state, false on invalid argument, capacity/limit failure or unavailable state; no error code; never unwinds",
     "any thread (channel internal mutex); channel lifetime managed by caller"
 )
@@ -1083,7 +1074,7 @@ SLIME_RT_CONTRACT(
     "any thread (task runtime synchronizes shared state internally)"
 )
 
-/* ===== service: slime-rt-io (157 exported functions) ===== */
+/* ===== service: slime-rt-io (149 exported functions) ===== */
 SLIME_RT_CONTRACT(
     "slime-rt-io",
     uint64_t,
@@ -1905,60 +1896,6 @@ SLIME_RT_CONTRACT(
 )
 SLIME_RT_CONTRACT(
     "slime-rt-io",
-    void,
-    slime_io_mem_clock_advance_ns,
-    (slime_io_t *io, uint64_t delta_ns),
-    "io=borrowed_opaque (caller-owned slime_io_t borrowed for this call; callee does not free)",
-    "no error return; invalid arguments no-op or trap only as header documents; never unwinds",
-    "caller-synchronized per slime_io_t (provider state is not internally locked)"
-)
-SLIME_RT_CONTRACT(
-    "slime-rt-io",
-    void,
-    slime_io_mem_fs_inject_fault,
-    (slime_io_t *io, const char *path, slime_io_err_t err),
-    "io=borrowed_opaque (caller-owned slime_io_t borrowed for this call; callee does not free); path=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership)",
-    "no error return; invalid arguments no-op or trap only as header documents; never unwinds",
-    "caller-synchronized per slime_io_t (provider state is not internally locked)"
-)
-SLIME_RT_CONTRACT(
-    "slime-rt-io",
-    size_t,
-    slime_io_mem_fs_power_loss,
-    (slime_io_t *io),
-    "io=borrowed_opaque (caller-owned slime_io_t borrowed for this call; callee does not free)",
-    "returns value/count/length only (0 or documented sentinel when absent); no error code; never unwinds",
-    "caller-synchronized per slime_io_t (provider state is not internally locked)"
-)
-SLIME_RT_CONTRACT(
-    "slime-rt-io",
-    slime_io_err_t,
-    slime_io_mem_init,
-    (slime_io_t *io, uint64_t rng_seed, uint64_t unix_epoch_ms),
-    "io=borrowed_opaque (caller-owned slime_io_t borrowed for this call; callee does not free)",
-    "returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds",
-    "caller thread; returns new io provider context, not shared without external locking"
-)
-SLIME_RT_CONTRACT(
-    "slime-rt-io",
-    void,
-    slime_io_mem_net_add_dns,
-    (slime_io_t *io, const char *host, const uint8_t ip[4]),
-    "io=borrowed_opaque (caller-owned slime_io_t borrowed for this call; callee does not free); host=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); ip=borrowed_in (read-only pointer to uint8_t ip; caller retains ownership for the call)",
-    "no error return; invalid arguments no-op or trap only as header documents; never unwinds",
-    "caller-synchronized per slime_io_t (provider state is not internally locked)"
-)
-SLIME_RT_CONTRACT(
-    "slime-rt-io",
-    void,
-    slime_io_mem_set_sink,
-    (slime_io_t *io, slime_record_sink_fn sink, void *sink_ctx),
-    "io=borrowed_opaque (caller-owned slime_io_t borrowed for this call; callee does not free); sink_ctx=borrowed_opaque_ctx (caller-owned opaque context; callee neither inspects nor frees)",
-    "no error return; invalid arguments no-op or trap only as header documents; never unwinds",
-    "caller thread before concurrent provider use; sink_ctx must remain valid until replaced/destroy"
-)
-SLIME_RT_CONTRACT(
-    "slime-rt-io",
     slime_io_err_t,
     slime_io_os_init,
     (slime_io_t *io),
@@ -1997,15 +1934,6 @@ SLIME_RT_CONTRACT(
     "slime-rt-io",
     uint64_t,
     slime_io_v1_clock_now_ns,
-    (void),
-    "no pointer parameters or return; all values passed by value",
-    "returns time/deadline/expiry value only; no error code; never unwinds",
-    "caller-synchronized per slime_io_t (provider state is not internally locked)"
-)
-SLIME_RT_CONTRACT(
-    "slime-rt-io",
-    uint64_t,
-    slime_io_v1_clock_unix_ms,
     (void),
     "no pointer parameters or return; all values passed by value",
     "returns time/deadline/expiry value only; no error code; never unwinds",
@@ -2397,15 +2325,6 @@ SLIME_RT_CONTRACT(
     "net=borrowed_opaque (caller-owned slime_net_v1_t borrowed for this call; callee does not free); conns=borrowed_in (read-only pointer to uint64_t; caller retains ownership for the call); chan=borrowed_in (read-only pointer to slime_wait_chan_t; caller retains ownership for the call); out_kind=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership); out_stream=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership); out_ready_indices=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_ready_count=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership); out_msg=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
     "returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds",
     "any thread (net internal locks; parks caller fiber when task hook active)"
-)
-SLIME_RT_CONTRACT(
-    "slime-rt-io",
-    void,
-    slime_rng_fill_bytes,
-    (slime_rng_t *rng, uint8_t *dst, size_t len),
-    "rng=borrowed_opaque (caller-owned slime_rng_t borrowed for this call; callee does not free); dst=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
-    "no error return; invalid arguments no-op or trap only as header documents; never unwinds",
-    "single thread per slime_rng_t (caller-owned mutable state)"
 )
 SLIME_RT_CONTRACT(
     "slime-rt-io",

@@ -1,5 +1,5 @@
 // Browser WebGPU exactness verification runner for Slime M01 (`emit_m01_suite`).
-// Usage: node runtime/gpu-tests/exhaustive_webgpu.mjs [fixtures_dir]
+// Usage: node runtime/tests/gpu/exhaustive_webgpu.mjs [fixtures_dir]
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
