@@ -148,7 +148,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
         .map_err(CliError::runtime);
     }
     let a = parse_prove(args).map_err(CliError::usage)?;
-    if crate::v05_cli::request::is_slimerun02_file(&a.path) {
+    if crate::v05_cli::request::is_slimerun02_file(&a.path) || a.path.ends_with(".slimecase") {
         match a.source.as_deref() {
             None => {
                 let msg = "missing `--candidate <pkg>` for SLMRUN02 proof";

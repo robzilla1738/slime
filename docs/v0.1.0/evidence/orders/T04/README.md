@@ -118,3 +118,23 @@ Pre-existing unrelated failures observed in `bx_fntrmd9s` (neither caused by `T0
 - Intra-step peak tracking in `slime diff` currently supports stateless steps only; stateful `mut self` steps honestly return `missing_coverage` (exit `4`) because `Vm::alloc_temp` / `take_temp` are `pub(crate)` in `slime-vm` (currently claimed by `C03`).
 - `SLMCASE2` bundles embed `SLMRUN02` traces and caller-supplied sources/fixtures; full native `http_sql_v1` compilation/re-execution inside `replay_batch` delegates serially per run to `prove_recording_render` (`sqlite3` + loopback), whereas `ServiceOutcome` VM replays execute fully in-process in parallel.
 - macOS ARM64, Windows x86-64, and Linux ARM64 re-verification deferred per `#840`.
+
+## Round 2 review fixes (`#1167` + `.slimecase` CLI routing)
+
+Verified in isolated `/tmp/t04r2/` on `HELD_FOR_REUSE:bx_udnz3mxd` (`/tmp/t04r2` removed and confirmed absent; sandbox left alive per `#1146`; zero local Mac builds per `#840`; zero local `target/`/`.slime/`):
+
+1. **`v05_cli/request.rs` (`prove_v007_render`):** always runs `prove_recording_render(..., true)` internally when `bundle_max_opens.is_some()` so `max_opens` is enforced identically whether or not `--json` is passed; parses JSON strictly; fails `diff_for_review` + `over_opens` identically across `prove_v007_render`, `source.rs`, and `replay_batch.rs` (`fail` / `E_HANDLE_BUDGET` / exit `1`).
+2. **`portable_case/bundle.rs` (`decode_bundle`):** cross-validates `CostAssertions::from_contract(&parsed_contract, manifest.assertions.max_opens)? == manifest.assertions`, rejecting `max_opens_without_cleanup` and `manifest_contract_alloc_drift`.
+3. **`portable_case/source.rs` (`export`):** rejects contradictory `--max-opens` conflicting with a `SLMCASE2` bundle's `max_opens` before creating the companion `.slime` file.
+4. **`portable_case/replay_batch.rs` (`native_http_sql_v1`):** forwards external `--expect` contract TOML (`embedded_contract.as_deref().or(external_contract_toml)`), enforces `SLMCASE2` `max_opens` (including `diff_for_review` + `over_opens`), uses collision-free `AtomicU64` + BLAKE3 temp filenames under parallel workers, and extracts `missing_evidence` into `cause_key` for `inconclusive` outcomes.
+5. **`portable_case/bundle.rs` & `portable_case.rs`:** guards both Step 1 (`preserve_contract_causal_requests`) and Step 2 (`minimize_request_archive`) with `!contract.require_all_requests` so explicit `require_all_requests = true` on `contract_version = 1` never prunes requests.
+6. **`commands/prove/mod.rs`:** routes `*.slimecase` files to `prove_v007_render` (matching `mcp.rs`) instead of falling through to the legacy `SLMRUN01` branch.
+
+Round 2 verification results:
+- `portable_case::bundle::tests::decode_bundle_rejects_assertion_contract_drift`: **1/1 PASS**
+- `portable_case::source::tests::binds_exact_case_and_runs_both_assertions`: **1/1 PASS**
+- `t04_portable_case`: **3/3 PASS** (`0.36s`; incl. plain non-`--json` `slime test` and `slime prove` `E_HANDLE_BUDGET` `32 > 30`, `--max-opens 999` conflict refusal, and `require_all_requests = true` v1 `4 -> 4` retention)
+- `t04_batch_replay`: **2/2 PASS** (`75.60s` shared VM; `40 x 2,000 = 80,000` replays in `31,228.2 ms` unoptimized debug across 4 workers; `native_http_sql_batch_forwards_external_contract_and_separates_colliding_ids` PASS)
+- `v007_proof_matrix_e2e`: **1/1 PASS** (`1.41s`); `cli_registry_contract`: **3/3 PASS** (`0.24s`); `cli_command_goldens::global_help_and_version_match_goldens`: **1/1 PASS** (`0.04s`)
+- `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`: **0 warnings** (`44.95s`)
+- `bash tools/check_docs_codeblocks.sh`: **OK: verified 95 slime code blocks (check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0)**

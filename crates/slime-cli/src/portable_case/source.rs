@@ -26,6 +26,13 @@ pub(crate) fn export(path: &str, out: &str, limit: Option<u64>) -> Result<i32, S
     }
     let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let (_, policy, bundle_max_opens) = decode_any(&bytes)?;
+    if let (Some(want), Some(bundle_limit)) = (limit, bundle_max_opens) {
+        if want != bundle_limit {
+            return Err(format!(
+                "--max-opens {want} conflicts with bundle limit {bundle_limit}"
+            ));
+        }
+    }
     let effective = limit.or(bundle_max_opens);
     check_policy(policy, effective)?;
     fs::File::create_new(out)

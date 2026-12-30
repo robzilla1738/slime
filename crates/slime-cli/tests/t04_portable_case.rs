@@ -586,6 +586,53 @@ fn slmcase2_bundle_packages_reduces_enforces_32_vs_30_and_runs_clean_offline() {
         false,
     );
     assert!(trav_err.contains("traversal"), "{trav_err}");
+
+    // 10. Non-`--json` `slime test` and `slime prove` must enforce bundle `max_opens`.
+    let (plain_test, _) = run_cli(
+        clean.path(),
+        &["test", "bug.slimecase", "--offline", "--candidate", "expensive.slime"],
+        1,
+        true,
+    );
+    assert!(plain_test.contains("E_HANDLE_BUDGET") && plain_test.contains("32"), "{plain_test}");
+    let (plain_prove, _) = run_cli(
+        clean.path(),
+        &["prove", "bug.slimecase", "--candidate", "expensive.slime"],
+        1,
+        true,
+    );
+    assert!(plain_prove.contains("E_HANDLE_BUDGET") && plain_prove.contains("32"), "{plain_prove}");
+
+    // 11. Contradictory `--max-opens` during companion export must be rejected.
+    fs::copy(dir.path().join("bug.slimecase"), dir.path().join("conflict.slimecase")).expect("copy");
+    let (_, conflict_err) = run_cli(
+        dir.path(),
+        &["keep", "conflict.slimecase", "--out", "conflict.slime", "--max-opens", "999"],
+        1,
+        false,
+    );
+    assert!(conflict_err.contains("conflicts with bundle limit"), "{conflict_err}");
+    assert!(!dir.path().join("conflict.slime").exists());
+
+    // 12. `require_all_requests = true` on v1 contracts must prevent delta-debug pruning.
+    fs::write(dir.path().join("strict.contract"), order_contract(true)).expect("strict");
+    let (strict_keep, _) = run_cli(
+        dir.path(),
+        &[
+            "keep",
+            "incident.slimerun",
+            "--expect",
+            "strict.contract",
+            "--out",
+            "strict.slimecase",
+            "--bundle",
+            "--reduce-with",
+            "bad.slime",
+        ],
+        0,
+        false,
+    );
+    assert!(strict_keep.contains("4 -> 4 requests"), "{strict_keep}");
 }
 
 #[test]

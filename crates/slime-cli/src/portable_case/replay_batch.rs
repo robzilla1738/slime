@@ -19,7 +19,10 @@ use slime_replay::request_run::RequestArchive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+static NATIVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) const HIST_MAGIC: &[u8; 8] = b"SLMHST01";
 const MAX_HIST_BYTES: usize = 256 * 1024 * 1024;
@@ -285,6 +288,7 @@ fn evaluate_one_run(
     run_id: &str,
     raw: &[u8],
     external_contract: Option<&ProofContract>,
+    external_contract_toml: Option<&str>,
     candidate_path: &str,
 ) -> RunResult {
     let decoded = if portable_case::is_slimecase(raw) {
@@ -382,17 +386,20 @@ fn evaluate_one_run(
     // Native HTTP+SQLite recordings cannot be simulated inside the VM handler ABI;
     // delegate directly to `prove_recording_render` instead of guessing.
     if archive.header.schema_id == "native_http_sql_v1" {
+        let seq = NATIVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id_hash = blake3::hash(run_id.as_bytes()).to_hex();
         let tmp = std::env::temp_dir().join(format!(
-            "slime_batch_native_{}_{}",
+            "slime_batch_native_{}_{}_{}",
             std::process::id(),
-            run_id.replace(['/', '\\', ' '], "_")
+            seq,
+            &id_hash[..16]
         ));
         let _ = fs::write(&tmp, &run_bytes);
         let res = crate::v05_cli::request::prove_recording_render(
             &tmp.display().to_string(),
             candidate_path,
             &run_bytes,
-            embedded_contract.as_deref(),
+            embedded_contract.as_deref().or(external_contract_toml),
             None,
             None,
             true,
@@ -401,18 +408,71 @@ fn evaluate_one_run(
         return match res {
             Ok((code, raw_json)) => match slime_replay::mini_json::parse(&raw_json) {
                 Ok(j) => {
-                    let verdict = j.get("verdict").and_then(Json::as_str).unwrap_or("inconclusive").to_owned();
-                    let error_code = j.get("error_code").and_then(Json::as_str).unwrap_or("E_INCONCLUSIVE_MISSING_INPUT").to_owned();
-                    let detail = j.get("detail").and_then(Json::as_str).unwrap_or("").to_owned();
-                    let eff = j
-                        .get("first_wrong_effect")
-                        .and_then(|e| {
-                            e.get("column")
-                                .and_then(Json::as_str)
-                                .or_else(|| e.get("kind").and_then(Json::as_str))
-                        })
-                        .unwrap_or(&error_code)
+                    let verdict = j
+                        .get("verdict")
+                        .and_then(Json::as_str)
+                        .unwrap_or("inconclusive")
                         .to_owned();
+                    let error_code = j
+                        .get("error_code")
+                        .and_then(Json::as_str)
+                        .unwrap_or("E_INCONCLUSIVE_MISSING_INPUT")
+                        .to_owned();
+                    let detail = j
+                        .get("detail")
+                        .and_then(Json::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let is_inconclusive = code == EXIT_INCONCLUSIVE || verdict == "inconclusive";
+                    let own_complete = j
+                        .get("ownership")
+                        .and_then(|o| o.get("complete"))
+                        .and_then(Json::as_bool)
+                        == Some(true);
+                    let opened = j
+                        .get("ownership")
+                        .and_then(|o| o.get("opened"))
+                        .and_then(Json::as_u64);
+                    let over_opens = !is_inconclusive
+                        && max_opens
+                            .zip(opened)
+                            .is_some_and(|(max, n)| own_complete && n > max);
+                    if over_opens && verdict != "fail" {
+                        return RunResult {
+                            run_id: run_id.to_owned(),
+                            verdict: "fail".into(),
+                            exit_code: EXIT_FAIL,
+                            error_code: "E_HANDLE_BUDGET".into(),
+                            cause_key: "fail|E_HANDLE_BUDGET|handle_opens|bundle".into(),
+                            effect: "handle_opens".into(),
+                            site: "bundle".into(),
+                            expected: max_opens.map(Json::Uint),
+                            actual: opened.map(Json::Uint),
+                            detail: format!(
+                                "handle opens {} exceeded budget {}",
+                                opened.unwrap_or(0),
+                                max_opens.unwrap_or(0)
+                            ),
+                            max_opens_exceeded: true,
+                        };
+                    }
+                    let eff = if is_inconclusive {
+                        j.get("missing_evidence")
+                            .and_then(Json::as_arr)
+                            .and_then(|a| a.first())
+                            .and_then(Json::as_str)
+                            .map(|first| first.split(':').take(2).collect::<Vec<_>>().join(":"))
+                            .unwrap_or_else(|| "missing_evidence".into())
+                    } else {
+                        j.get("first_wrong_effect")
+                            .and_then(|e| {
+                                e.get("column")
+                                    .and_then(Json::as_str)
+                                    .or_else(|| e.get("kind").and_then(Json::as_str))
+                            })
+                            .unwrap_or(&error_code)
+                            .to_owned()
+                    };
                     RunResult {
                         run_id: run_id.to_owned(),
                         cause_key: format!("{verdict}|{error_code}|{eff}|native_http_sql_v1"),
@@ -424,7 +484,7 @@ fn evaluate_one_run(
                         expected: j.get("expected").cloned(),
                         actual: j.get("actual").cloned(),
                         detail,
-                        max_opens_exceeded: false,
+                        max_opens_exceeded: over_opens,
                     }
                 }
                 Err(e) => RunResult {
@@ -461,10 +521,12 @@ fn evaluate_one_run(
     let report = judge_request_proof(&archive, run_id, &cand_run, contract);
     let opened = report.ownership.get("opened").and_then(Json::as_u64);
     let own_complete = report.ownership.get("complete").and_then(Json::as_bool) == Some(true);
-    let over_opens = max_opens
-        .zip(opened)
-        .is_some_and(|(max, n)| own_complete && n > max);
-    if over_opens && report.verdict == "pass" {
+    let is_inconclusive = report.exit_code == EXIT_INCONCLUSIVE || report.verdict == "inconclusive";
+    let over_opens = !is_inconclusive
+        && max_opens
+            .zip(opened)
+            .is_some_and(|(max, n)| own_complete && n > max);
+    if over_opens && report.verdict != "fail" {
         return RunResult {
             run_id: run_id.to_owned(),
             verdict: "fail".into(),
@@ -537,12 +599,14 @@ pub(crate) fn run_batch(args: BatchArgs<'_>) -> Result<(i32, String), String> {
     }
     let history_blake3 = hist_hasher.finalize().to_string();
 
-    let external_contract = match args.expect_path {
-        Some(p) => Some(ProofContract::parse_toml(
-            &fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?,
-        )?),
+    let external_contract_toml = match args.expect_path {
+        Some(p) => Some(fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?),
         None => None,
     };
+    let external_contract = external_contract_toml
+        .as_deref()
+        .map(ProofContract::parse_toml)
+        .transpose()?;
     let (policy, policy_sha256) = match args.policy_path {
         Some(p) => {
             let txt = fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
@@ -581,11 +645,14 @@ pub(crate) fn run_batch(args: BatchArgs<'_>) -> Result<(i32, String), String> {
             .map(|slice| {
                 let mir_ref = &mir;
                 let contract_ref = external_contract.as_ref();
+                let contract_toml_ref = external_contract_toml.as_deref();
                 let cand = args.candidate_path;
                 scope.spawn(move || {
                     slice
                         .iter()
-                        .map(|(id, bytes)| evaluate_one_run(mir_ref, id, bytes, contract_ref, cand))
+                        .map(|(id, bytes)| {
+                            evaluate_one_run(mir_ref, id, bytes, contract_ref, contract_toml_ref, cand)
+                        })
                         .collect::<Vec<_>>()
                 })
             })

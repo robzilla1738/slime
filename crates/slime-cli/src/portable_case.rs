@@ -201,17 +201,21 @@ fn reduce(original: Vec<u8>, input: &str, text: &str, candidate: &str) -> Result
             .count()
     };
     let before = count(&archive);
-    let reduced = preserve_contract_causal_requests(&archive, &contract);
-    let encoded = reduced.encode()?;
-    let (mut result, mut after) = if count(&reduced) < before
-        && encoded.len() < original.len()
-        && signature(&encoded).is_ok_and(|got| got == expected)
-    {
-        (encoded, count(&reduced))
+    let (mut result, mut after) = if !contract.require_all_requests {
+        let reduced = preserve_contract_causal_requests(&archive, &contract);
+        let encoded = reduced.encode()?;
+        if count(&reduced) < before
+            && encoded.len() < original.len()
+            && signature(&encoded).is_ok_and(|got| got == expected)
+        {
+            (encoded, count(&reduced))
+        } else {
+            (original.clone(), before)
+        }
     } else {
         (original.clone(), before)
     };
-    if (!contract.require_all_requests || contract.contract_version == 1) && after > 1 {
+    if !contract.require_all_requests && after > 1 {
         let cur = RequestArchive::decode(&result)?;
         let key = "match".to_owned();
         let dd = minimize_request_archive(&cur, |trial| {

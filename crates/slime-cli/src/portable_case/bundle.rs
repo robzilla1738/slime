@@ -585,23 +585,25 @@ fn reduce_under_predicate(
     let mut search_complete = true;
     let mut strategy = String::from("none");
 
-    // Step 1: exact causal closure under the contract.
-    let causal = preserve_contract_causal_requests(&archive, contract);
-    let causal_bytes = causal.encode()?;
-    attempts += 1;
-    if req_count(&causal) < best_reqs
-        && causal_bytes.len() < best_bytes.len()
-        && failure_signature(archive_label, candidate, &causal_bytes, contract_toml, max_opens)
-            .is_ok_and(|got| got == expected)
-    {
-        best_reqs = req_count(&causal);
-        best_bytes = causal_bytes;
-        strategy = String::from("causal_contract");
+    // Step 1: exact causal closure under the contract (only when pruning is permitted).
+    if !contract.require_all_requests {
+        let causal = preserve_contract_causal_requests(&archive, contract);
+        let causal_bytes = causal.encode()?;
+        attempts += 1;
+        if req_count(&causal) < best_reqs
+            && causal_bytes.len() < best_bytes.len()
+            && failure_signature(archive_label, candidate, &causal_bytes, contract_toml, max_opens)
+                .is_ok_and(|got| got == expected)
+        {
+            best_reqs = req_count(&causal);
+            best_bytes = causal_bytes;
+            strategy = String::from("causal_contract");
+        }
     }
 
-    // Step 2: delta-debugging under the original failure predicate for v1
-    // recordings or v2 contracts with `require_all_requests = false`.
-    let can_delta_debug = !contract.require_all_requests || contract.contract_version == 1;
+    // Step 2: delta-debugging under the original failure predicate when the
+    // contract explicitly allows pruning (`require_all_requests = false`).
+    let can_delta_debug = !contract.require_all_requests;
     if can_delta_debug && best_reqs > 1 && attempts < MAX_REDUCTION_ATTEMPTS {
         let base_arch = RequestArchive::decode(&best_bytes)?;
         let expected_sig_json = Json::Arr(
@@ -803,6 +805,12 @@ pub(crate) fn decode_bundle(input: &[u8]) -> Result<(BundleManifest, &str, &[u8]
     let manifest = BundleManifest::from_json(&manifest_json)?;
     let contract = std::str::from_utf8(cbytes).map_err(|e| format!("invalid contract UTF-8: {e}"))?;
     validate_case_contract(run, contract)?;
+    let parsed_contract = ProofContract::parse_toml(contract)?;
+    let expected_assertions =
+        CostAssertions::from_contract(&parsed_contract, manifest.assertions.max_opens)?;
+    if expected_assertions != manifest.assertions {
+        return Err("bundle manifest assertions disagree with embedded contract".into());
+    }
     if !sha256_hex(contract.as_bytes()).eq_ignore_ascii_case(&manifest.contract_sha256) {
         return Err("bundle contract SHA-256 mismatch".into());
     }
@@ -898,4 +906,61 @@ pub(crate) fn inspect_v2_json(
         ("timeline", Json::Arr(timeline)),
     ])
     .to_compact()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slime_replay::{RecordMode, RecordPolicy, RequestHeader, RequestRecorder};
+
+    #[test]
+    fn decode_bundle_rejects_assertion_contract_drift() -> Result<(), String> {
+        let header = RequestHeader {
+            schema_id: "s".into(),
+            schema_version: 1,
+            complete: true,
+            ..RequestHeader::default()
+        };
+        let policy = RecordPolicy {
+            mode: RecordMode::All,
+            ..RecordPolicy::default()
+        };
+        let rec = RequestRecorder::new(policy, header).ok_or("recorder")?;
+        let run = rec.finish().encode()?;
+        let contract = "[contract]\ncontract_version = 1\nschema_id = \"s\"\nschema_version = 1\nrequire_handle_cleanup = false\n";
+        let base_manifest = BundleManifest {
+            compiler_version: env!("CARGO_PKG_VERSION").into(),
+            abi_version: "0.0.7-v1".into(),
+            schema_id: "s".into(),
+            schema_version: 1,
+            provider_id: "memory_sqlite_v1".into(),
+            package_sha256: String::new(),
+            source_sha256: String::new(),
+            contract_sha256: sha256_hex(contract.as_bytes()),
+            recording_sha256: sha256_hex(&run),
+            build_policy: BuildPolicy::default(),
+            sources: Vec::new(),
+            fixtures: Vec::new(),
+            typed_inputs: Vec::new(),
+            assertions: CostAssertions {
+                max_opens: Some(30),
+                max_request_allocations: None,
+                max_request_allocated_bytes: None,
+                max_request_peak_live_bytes: None,
+                max_request_new_live_end_bytes: None,
+                max_request_peak_new_live_bytes: None,
+                max_request_http_copy_bytes: None,
+            },
+            reduction: None,
+        };
+        let bad_opens = encode_bundle(&base_manifest, contract, &run)?;
+        assert!(decode_bundle(&bad_opens).is_err());
+
+        let mut drift = base_manifest;
+        drift.assertions.max_opens = None;
+        drift.assertions.max_request_allocations = Some(1);
+        let bad_alloc = encode_bundle(&drift, contract, &run)?;
+        assert!(decode_bundle(&bad_alloc).is_err());
+        Ok(())
+    }
 }

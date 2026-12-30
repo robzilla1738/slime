@@ -620,3 +620,60 @@ fn batch_replay_catches_all_20_harmful_passes_all_20_harmless_and_gates_on_polic
     assert_eq!(j1.get("candidate_sha256"), j4.get("candidate_sha256"));
     eprintln!("T04 40-change x {RUNS}-run campaign completed in {total_ms:.1} ms total");
 }
+
+#[test]
+fn native_http_sql_batch_forwards_external_contract_and_separates_colliding_ids() {
+    let dir = TempDir::new("native_batch");
+    let header = RequestHeader {
+        schema_id: "native_http_sql_v1".into(),
+        schema_version: 1,
+        complete: true,
+        ..RequestHeader::default()
+    };
+    let policy = RecordPolicy {
+        mode: RecordMode::All,
+        ..RecordPolicy::default()
+    };
+    let rec = RequestRecorder::new(policy, header).expect("rec");
+    let run = rec.finish().encode().expect("encode");
+
+    // Distinct run IDs that previously mapped to the same temp filename (`a_b`).
+    let mut pack = Vec::from(b"SLMHST01".as_slice());
+    for id in ["a/b", "a_b"] {
+        pack.extend_from_slice(&(id.len() as u32).to_le_bytes());
+        pack.extend_from_slice(id.as_bytes());
+        pack.extend_from_slice(&(run.len() as u32).to_le_bytes());
+        pack.extend_from_slice(&run);
+    }
+    fs::write(dir.path().join("native.slimehist"), pack).expect("pack");
+    fs::write(dir.path().join("cand.slime"), base_handler()).expect("cand");
+    fs::write(
+        dir.path().join("wrong.contract"),
+        "[contract]\ncontract_version = 1\nschema_id = \"other_schema_v9\"\nschema_version = 9\n",
+    )
+    .expect("contract");
+
+    let j = run_prove_history(
+        dir.path(),
+        &[
+            "prove",
+            "--history",
+            "native.slimehist",
+            "--expect",
+            "wrong.contract",
+            "--candidate",
+            "cand.slime",
+            "--jobs",
+            "2",
+            "--json",
+        ],
+        4,
+    );
+    assert_eq!(j.get("verdict").and_then(JsonValue::as_str), Some("inconclusive"));
+    assert_eq!(j.get("total_runs").and_then(JsonValue::as_u64), Some(2));
+    let groups = j.get("groups").and_then(JsonValue::as_array).expect("groups");
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    let key = groups[0].get("cause_key").and_then(JsonValue::as_str).expect("key");
+    assert!(key.contains("E_INCONCLUSIVE_UNKNOWN_SCHEMA"), "{groups:?}");
+    assert!(key.contains("unknown_schema:other_schema_v9"), "{groups:?}");
+}

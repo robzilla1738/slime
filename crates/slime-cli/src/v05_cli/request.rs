@@ -1222,52 +1222,82 @@ pub(crate) fn prove_v007_render(
     } else {
         (bytes.as_slice(), None, None)
     };
-    let (mut code, mut out) =
-        prove_recording_render(archive_path, candidate_path, run, embedded, expect_opt, emit_test_opt, json)?;
-    if let Some(max_opens) = bundle_max_opens {
-        if let Ok(mut report) = slime_replay::mini_json::parse(&out) {
-            let own_complete = report
-                .get("ownership")
-                .and_then(|o| o.get("complete"))
-                .and_then(Json::as_bool)
-                == Some(true);
-            let opened = report
-                .get("ownership")
-                .and_then(|o| o.get("opened"))
-                .and_then(Json::as_u64);
-            let is_inconclusive = code == 4
-                || report.get("verdict").and_then(Json::as_str) == Some("inconclusive");
-            if !is_inconclusive
-                && own_complete
-                && opened.is_some_and(|n| n > max_opens)
-                && code == 0
-            {
-                code = 1;
-                if let Json::Obj(map) = &mut report {
-                    map.insert("verdict".into(), Json::s("fail"));
-                    map.insert("error_code".into(), Json::s("E_HANDLE_BUDGET"));
-                    map.insert("exit_code".into(), Json::Int(1));
-                    map.insert("expected".into(), Json::Uint(max_opens));
-                    map.insert("actual".into(), Json::Uint(opened.unwrap_or(0)));
-                    map.insert(
-                        "detail".into(),
-                        Json::s(format!(
-                            "handle opens {} exceeded bundle budget {max_opens}",
-                            opened.unwrap_or(0)
-                        )),
-                    );
-                }
-                out = if json {
-                    report.to_compact()
-                } else {
-                    format!(
-                        "FAIL [E_HANDLE_BUDGET] (exit 1): handle opens {} exceeded bundle budget {max_opens}",
-                        opened.unwrap_or(0)
-                    )
-                };
-            }
+    let Some(max_opens) = bundle_max_opens else {
+        return prove_recording_render(
+            archive_path,
+            candidate_path,
+            run,
+            embedded,
+            expect_opt,
+            emit_test_opt,
+            json,
+        );
+    };
+    // Always evaluate structured JSON internally so `max_opens` is enforced
+    // identically whether or not the caller passed `--json`.
+    let (mut code, raw_json) = prove_recording_render(
+        archive_path,
+        candidate_path,
+        run,
+        embedded,
+        expect_opt,
+        emit_test_opt,
+        true,
+    )?;
+    let mut report = slime_replay::mini_json::parse(&raw_json)
+        .map_err(|e| format!("failed to parse proof output JSON for bundle budget check: {e}"))?;
+    let own_complete = report
+        .get("ownership")
+        .and_then(|o| o.get("complete"))
+        .and_then(Json::as_bool)
+        == Some(true);
+    let opened = report
+        .get("ownership")
+        .and_then(|o| o.get("opened"))
+        .and_then(Json::as_u64);
+    let is_inconclusive = code == 4
+        || report.get("verdict").and_then(Json::as_str) == Some("inconclusive");
+    let is_fail = code == 1 || report.get("verdict").and_then(Json::as_str) == Some("fail");
+    if !is_inconclusive
+        && !is_fail
+        && own_complete
+        && opened.is_some_and(|n| n > max_opens)
+    {
+        code = 1;
+        if let Json::Obj(map) = &mut report {
+            map.insert("verdict".into(), Json::s("fail"));
+            map.insert("error_code".into(), Json::s("E_HANDLE_BUDGET"));
+            map.insert("exit_code".into(), Json::Int(1));
+            map.insert("expected".into(), Json::Uint(max_opens));
+            map.insert("actual".into(), Json::Uint(opened.unwrap_or(0)));
+            map.insert(
+                "detail".into(),
+                Json::s(format!(
+                    "handle opens {} exceeded bundle budget {max_opens}",
+                    opened.unwrap_or(0)
+                )),
+            );
         }
     }
+    let out = if json {
+        report.to_compact()
+    } else {
+        let verdict = report
+            .get("verdict")
+            .and_then(Json::as_str)
+            .unwrap_or("inconclusive")
+            .to_ascii_uppercase();
+        let error_code = report
+            .get("error_code")
+            .and_then(Json::as_str)
+            .unwrap_or("E_INCONCLUSIVE_MISSING_INPUT");
+        let detail = report
+            .get("detail")
+            .and_then(Json::as_str)
+            .unwrap_or("see --json");
+        let actual = opened.map_or_else(|| "unknown".to_string(), |v| v.to_string());
+        format!("{verdict} [{error_code}] (exit {code}): {detail}\nHandle opens: {actual} (limit {max_opens})")
+    };
     Ok((code, out))
 }
 
