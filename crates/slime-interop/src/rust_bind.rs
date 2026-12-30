@@ -26,6 +26,11 @@ use crate::audit::{
     PointerKind,
 };
 
+mod traits;
+use traits::{
+    async_type_contains_handle, try_monomorphize_generics, try_resolve_impl_trait_param,
+};
+
 /// Diagnostic code constants for unsupported Rust public-API constructs.
 pub const R_BIND_GENERIC_FN: &str = "R_BIND_GENERIC_FN";
 /// Generic associated type (`GAT`) inside a trait definition.
@@ -147,8 +152,10 @@ pub struct RustBindReport {
     pub wrapped_handles: usize,
     /// Wrapped enums (unit-only and payload).
     pub wrapped_enums: usize,
-    /// Wrapped trait contract descriptors.
+    /// Wrapped trait-object vtable bridges (`bridge_new` + `bridge_drop` + `invoke_*`).
     pub wrapped_traits: usize,
+    /// Wrapped concrete trait-impl method shims (`Display`/`Debug`/`Default`/`Clone`/`PartialEq`/`Ord` + crate traits).
+    pub wrapped_trait_methods: usize,
     /// Wrapped `Iterator` constructors/impls (`next` + `next_batch`).
     pub wrapped_iterators: usize,
     /// Wrapped `async fn` / `impl Future` entrypoints (parked-task bridge).
@@ -170,6 +177,7 @@ impl RustBindReport {
             + self.wrapped_handles
             + self.wrapped_enums
             + self.wrapped_traits
+            + self.wrapped_trait_methods
             + self.wrapped_iterators
             + self.wrapped_async_fns
     }
@@ -196,6 +204,11 @@ impl RustBindReport {
         let _ = writeln!(out, "  \"wrapped_handles\": {},", self.wrapped_handles);
         let _ = writeln!(out, "  \"wrapped_enums\": {},", self.wrapped_enums);
         let _ = writeln!(out, "  \"wrapped_traits\": {},", self.wrapped_traits);
+        let _ = writeln!(
+            out,
+            "  \"wrapped_trait_methods\": {},",
+            self.wrapped_trait_methods
+        );
         let _ = writeln!(out, "  \"wrapped_iterators\": {},", self.wrapped_iterators);
         let _ = writeln!(out, "  \"wrapped_async_fns\": {},", self.wrapped_async_fns);
         out.push_str("  \"missing_capabilities\": {");
@@ -234,7 +247,7 @@ impl RustBindReport {
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "{} v{} (rustdoc v{}): {} — wrapped={} (fn={} method={} struct={} handle={} enum={} trait={} iter={} async={}) skipped={}",
+            "{} v{} (rustdoc v{}): {} — wrapped={} (fn={} method={} struct={} handle={} enum={} trait={} trait_method={} iter={} async={}) skipped={}",
             self.crate_name,
             self.crate_version,
             self.format_version,
@@ -246,6 +259,7 @@ impl RustBindReport {
             self.wrapped_handles,
             self.wrapped_enums,
             self.wrapped_traits,
+            self.wrapped_trait_methods,
             self.wrapped_iterators,
             self.wrapped_async_fns,
             self.skipped.len()
@@ -306,6 +320,8 @@ enum StructLayout {
 struct EnumVariantSpec {
     rust_name: String,
     fields: Vec<MappedType>,
+    is_struct: bool,
+    field_names: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -894,6 +910,7 @@ pub fn bind_rust_crate_from_json(
         used_free_helpers: BTreeSet::new(),
         used_slime_names: BTreeSet::new(),
         used_c_syms: BTreeSet::new(),
+        emitted_trait_impls: BTreeSet::new(),
         emitted_struct_defs: Vec::new(),
         emitted_enum_defs: Vec::new(),
         emitted_trait_defs: Vec::new(),
@@ -910,6 +927,7 @@ pub fn bind_rust_crate_from_json(
             wrapped_handles: 0,
             wrapped_enums: 0,
             wrapped_traits: 0,
+            wrapped_trait_methods: 0,
             wrapped_iterators: 0,
             wrapped_async_fns: 0,
             skipped: Vec::new(),
@@ -1495,6 +1513,7 @@ struct BindCtx<'a> {
     used_free_helpers: BTreeSet<FreeHelper>,
     used_slime_names: BTreeSet<String>,
     used_c_syms: BTreeSet<String>,
+    emitted_trait_impls: BTreeSet<(ItemKey, &'static str)>,
     emitted_struct_defs: Vec<String>,
     emitted_enum_defs: Vec<String>,
     emitted_trait_defs: Vec<String>,
@@ -2219,6 +2238,9 @@ impl BindCtx<'_> {
                 self.enum_ids.insert(key.clone());
                 self.enums.insert(slime_name);
             }
+        } else if inner.get("trait").is_some() {
+            let rust_path = rust_item_path(&prefix, mod_path, None, export_name);
+            self.item_rust_paths.entry(key.clone()).or_insert(rust_path);
         }
     }
 
@@ -2294,6 +2316,8 @@ impl BindCtx<'_> {
                     out.push(EnumVariantSpec {
                         rust_name: rust_ident(vname),
                         fields: Vec::new(),
+                        is_struct: false,
+                        field_names: Vec::new(),
                     });
                 } else if let Some(fields) = kind.and_then(|k| k.get("tuple")).and_then(Json::as_array) {
                     let mut payload = Vec::with_capacity(fields.len());
@@ -2318,6 +2342,44 @@ impl BindCtx<'_> {
                     out.push(EnumVariantSpec {
                         rust_name: rust_ident(vname),
                         fields: payload,
+                        is_struct: false,
+                        field_names: Vec::new(),
+                    });
+                } else if let Some(st) = kind.and_then(|k| k.get("struct")) {
+                    if st.get("has_stripped_fields").and_then(Json::as_bool).unwrap_or(false) {
+                        return;
+                    }
+                    let Some(fields) = st.get("fields").and_then(Json::as_array) else {
+                        return;
+                    };
+                    let mut payload = Vec::with_capacity(fields.len());
+                    let mut field_names = Vec::with_capacity(fields.len());
+                    for fid in fields {
+                        let Some(fi) = fid.as_id().and_then(|id| index.get(&id)) else {
+                            return;
+                        };
+                        let fname = fi.get("name").and_then(Json::as_str).unwrap_or("field");
+                        let Some(mapped) = fi
+                            .get("inner")
+                            .and_then(|i| i.get("struct_field"))
+                            .and_then(|ty| self.map_type_dry(key.crate_idx, ty))
+                        else {
+                            return;
+                        };
+                        if !is_enum_variant_payload_storable(&mapped) {
+                            return;
+                        }
+                        payload.push(mapped);
+                        field_names.push(rust_ident(fname));
+                    }
+                    if !payload.is_empty() {
+                        is_unit_only = false;
+                    }
+                    out.push(EnumVariantSpec {
+                        rust_name: rust_ident(vname),
+                        fields: payload,
+                        is_struct: true,
+                        field_names,
                     });
                 } else {
                     return;
@@ -2421,7 +2483,7 @@ impl BindCtx<'_> {
         } else if let Some(e) = inner.get("enum") {
             self.process_enum(key, item, export_name, e, mod_path);
         } else if let Some(t) = inner.get("trait") {
-            self.process_trait(key.crate_idx, export_name, t);
+            self.process_trait(key, export_name, t, mod_path);
         } else if let Some(f) = inner.get("function") {
             self.process_function(key.crate_idx, export_name, None, f, mod_path);
         } else if inner.get("proc_macro").is_some() {
@@ -2687,6 +2749,37 @@ impl BindCtx<'_> {
                     break;
                 }
                 let _ = writeln!(def, "    {}({}),", sanitize_ident(vname), payload.join(", "));
+            } else if let Some(st) = kind.and_then(|k| k.get("struct")) {
+                if st.get("has_stripped_fields").and_then(Json::as_bool).unwrap_or(false) {
+                    ok = false;
+                    break;
+                }
+                let Some(fields) = st.get("fields").and_then(Json::as_array) else {
+                    ok = false;
+                    break;
+                };
+                let mut payload = Vec::new();
+                for fid in fields {
+                    let mapped = fid
+                        .as_id()
+                        .and_then(|id| index.get(&id))
+                        .and_then(|fi| fi.get("inner"))
+                        .and_then(|i| i.get("struct_field"))
+                        .and_then(|ty| self.map_type_dry(key.crate_idx, ty));
+                    match mapped {
+                        Some(t) if is_enum_variant_payload_storable(&t) => {
+                            payload.push(t.slime_name())
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                let _ = writeln!(def, "    {}({}),", sanitize_ident(vname), payload.join(", "));
             } else {
                 ok = false;
                 break;
@@ -2712,7 +2805,7 @@ impl BindCtx<'_> {
         }
     }
 
-    fn process_trait(&mut self, crate_idx: usize, name: &str, t: &Json) {
+    fn process_trait(&mut self, key: &ItemKey, name: &str, t: &Json, mod_path: &[String]) {
         if t.get("is_unsafe").and_then(Json::as_bool).unwrap_or(false) && !self.options.allow_unsafe {
             self.skip(
                 name,
@@ -2758,7 +2851,7 @@ impl BindCtx<'_> {
             );
             return;
         }
-        let index = &self.crates[crate_idx].index;
+        let index = &self.crates[key.crate_idx].index;
         if let Some(items) = t.get("items").and_then(Json::as_array) {
             for iid in items {
                 let Some(mi) = iid.as_id().and_then(|id| index.get(&id)) else {
@@ -2841,7 +2934,9 @@ impl BindCtx<'_> {
                 }
             }
         }
-        // Slime does not yet pass dynamic vtables/callbacks across extern "c", so do NOT fake-count comment-only traits.
+        if self.emit_trait_vtable_bridge(key, name, t, mod_path) {
+            return;
+        }
         self.skip(
             name,
             "trait",
@@ -2868,20 +2963,29 @@ impl BindCtx<'_> {
             }
             if let Some(tr) = imp.get("trait").and_then(Json::as_obj) {
                 let path = tr.get("path").and_then(Json::as_str).unwrap_or("");
-                let is_std_iter = tr
-                    .get("id")
-                    .and_then(Json::as_id)
-                    .is_some_and(|tid| is_std_item(&self.crates[crate_idx], &tid, STD_ITERATOR));
+                let tid_opt = tr.get("id").and_then(Json::as_id);
+                let is_std_iter = tid_opt
+                    .as_deref()
+                    .is_some_and(|tid| is_std_item(&self.crates[crate_idx], tid, STD_ITERATOR));
                 if is_std_iter {
                     self.emit_iterator_wrapper(crate_idx, owner, imp, mod_path);
-                } else {
-                    self.skip(
-                        &format!("{} as {path}", owner.export_name),
-                        "trait_impl",
-                        R_BIND_TRAIT_FEATURE,
-                        format!("trait impl `{path}` requires explicit trait adapter bridging"),
-                    );
+                    continue;
                 }
+                if let Some(tid) = tid_opt.as_deref() {
+                    let tr_json = imp.get("trait").unwrap_or(&Json::Null);
+                    if self.emit_std_trait_impl_shim(crate_idx, owner, imp, tid, tr_json, mod_path) {
+                        continue;
+                    }
+                    if self.emit_concrete_trait_impl_shims(crate_idx, owner, imp, tid, tr_json, mod_path) {
+                        continue;
+                    }
+                }
+                self.skip(
+                    &format!("{} as {path}", owner.export_name),
+                    "trait_impl",
+                    R_BIND_TRAIT_FEATURE,
+                    format!("trait impl `{path}` requires explicit trait adapter bridging"),
+                );
                 continue;
             }
             if has_any_non_synthetic_generic_params(imp.get("generics")) {
@@ -3054,8 +3158,28 @@ impl BindCtx<'_> {
         f: &Json,
         mod_path: &[String],
     ) {
+        let _ = self.try_emit_function_impl(crate_idx, name, owner, f, mod_path, None, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_function_impl(
+        &mut self,
+        crate_idx: usize,
+        name: &str,
+        owner: Option<&OwnerInfo<'_>>,
+        f: &Json,
+        mod_path: &[String],
+        target_override: Option<&str>,
+        is_trait_method: bool,
+    ) -> bool {
         let owner_name = owner.map(|o| o.export_name);
-        let item_kind = if owner_name.is_some() { "method" } else { "function" };
+        let item_kind = if is_trait_method {
+            "trait_method"
+        } else if owner_name.is_some() {
+            "method"
+        } else {
+            "function"
+        };
         let qual = match owner_name {
             Some(o) => format!("{o}::{name}"),
             None => name.to_owned(),
@@ -3070,56 +3194,77 @@ impl BindCtx<'_> {
             .and_then(Json::as_bool)
             .unwrap_or(false);
         if is_unsafe && !self.options.allow_unsafe {
-            self.skip(
-                &qual,
-                item_kind,
-                R_BIND_UNSAFE_ITEM,
-                "unsafe function requires explicit allow_unsafe opt-in and audit review",
-            );
-            return;
+            if !is_trait_method {
+                self.skip(
+                    &qual,
+                    item_kind,
+                    R_BIND_UNSAFE_ITEM,
+                    "unsafe function requires explicit allow_unsafe opt-in and audit review",
+                );
+            }
+            return false;
         }
         if has_hrtb(f.get("generics")) {
-            self.skip(
-                &qual,
-                item_kind,
-                R_BIND_HRTB,
-                "function uses higher-ranked trait bounds (for<'a>)",
-            );
-            return;
+            if !is_trait_method {
+                self.skip(
+                    &qual,
+                    item_kind,
+                    R_BIND_HRTB,
+                    "function uses higher-ranked trait bounds (for<'a>)",
+                );
+            }
+            return false;
         }
         if has_const_generic_params(f.get("generics")) {
-            self.skip(
-                &qual,
-                item_kind,
-                R_BIND_CONST_GENERIC,
-                "function has const generic parameters",
-            );
-            return;
+            if !is_trait_method {
+                self.skip(
+                    &qual,
+                    item_kind,
+                    R_BIND_CONST_GENERIC,
+                    "function has const generic parameters",
+                );
+            }
+            return false;
         }
+        let mut generic_subst: Option<BTreeMap<String, MappedType>> = None;
+        let mut turbofish: Vec<String> = Vec::new();
         if has_generic_type_params(f.get("generics")) {
-            self.skip(
-                &qual,
-                item_kind,
-                R_BIND_GENERIC_FN,
-                "generic function requires explicit monomorphization list",
-            );
-            return;
+            if let Some((subst, tf)) = try_monomorphize_generics(&self.crates[crate_idx], f.get("generics")) {
+                generic_subst = Some(subst);
+                turbofish = tf;
+            } else {
+                if !is_trait_method {
+                    self.skip(
+                        &qual,
+                        item_kind,
+                        R_BIND_GENERIC_FN,
+                        "generic function requires explicit monomorphization list",
+                    );
+                }
+                return false;
+            }
+        } else if let Some((subst, _)) = try_monomorphize_generics(&self.crates[crate_idx], f.get("generics")) {
+            // Synthetic `impl AsRef<[u8]>` / `impl AsRef<str>` / `impl Into<String>` / `impl Display` params.
+            generic_subst = Some(subst);
         }
-        let Some(sig) = f.get("sig") else { return };
+        let Some(sig) = f.get("sig") else { return false };
         if sig
             .get("is_c_variadic")
             .and_then(Json::as_bool)
             .unwrap_or(false)
         {
-            self.skip(
-                &qual,
-                item_kind,
-                R_BIND_C_VARIADIC,
-                "C variadic signature requires fixed-arity wrapper",
-            );
-            return;
+            if !is_trait_method {
+                self.skip(
+                    &qual,
+                    item_kind,
+                    R_BIND_C_VARIADIC,
+                    "C variadic signature requires fixed-arity wrapper",
+                );
+            }
+            return false;
         }
 
+        let subst_ref = generic_subst.as_ref();
         let mut mapped_params = Vec::new();
         let inputs = sig.get("inputs").and_then(Json::as_array);
         if let Some(inputs) = inputs {
@@ -3129,7 +3274,7 @@ impl BindCtx<'_> {
                     continue;
                 }
                 let pname = pair[0].as_str().unwrap_or("arg");
-                match self.map_param_type(crate_idx, &pair[1], owner) {
+                match self.map_param_type_with_subst(crate_idx, &pair[1], owner, subst_ref) {
                     Ok((mt, pass)) => {
                         mapped_params.push(ParamSpec {
                             name: sanitize_param_ident(pname, idx),
@@ -3138,8 +3283,10 @@ impl BindCtx<'_> {
                         });
                     }
                     Err((code, reason)) => {
-                        self.skip(&qual, item_kind, code, reason);
-                        return;
+                        if !is_trait_method {
+                            self.skip(&qual, item_kind, code, reason);
+                        }
+                        return false;
                     }
                 }
             }
@@ -3147,11 +3294,13 @@ impl BindCtx<'_> {
 
         let ret_mapped = match sig.get("output") {
             None | Some(Json::Null) => MappedType::Unit,
-            Some(out_ty) => match self.map_type(crate_idx, out_ty, owner, true) {
+            Some(out_ty) => match self.map_type_with_subst(crate_idx, out_ty, owner, true, subst_ref, None, 0) {
                 Ok(mt) => mt,
                 Err((code, reason)) => {
-                    self.skip(&qual, item_kind, code, reason);
-                    return;
+                    if !is_trait_method {
+                        self.skip(&qual, item_kind, code, reason);
+                    }
+                    return false;
                 }
             },
         };
@@ -3161,40 +3310,51 @@ impl BindCtx<'_> {
         let is_iter = matches!(ret_mapped, MappedType::Iterator(_));
         let is_future = is_async || matches!(ret_mapped, MappedType::Future(_));
         if is_iter {
-            self.skip(
-                &qual,
-                item_kind,
-                R_BIND_OPAQUE_IMPL_TRAIT,
-                "function returning `impl Iterator` requires an explicit boxed iterator shim",
-            );
-            return;
-        }
-        let target_path = match owner {
-            Some(o) => {
-                let owner_path = self
-                    .item_rust_paths
-                    .get(o.key)
-                    .cloned()
-                    .unwrap_or_else(|| rust_item_path(&prefix, mod_path, None, o.export_name));
-                format!("{owner_path}::{}", rust_ident(name))
+            if !is_trait_method {
+                self.skip(
+                    &qual,
+                    item_kind,
+                    R_BIND_OPAQUE_IMPL_TRAIT,
+                    "function returning `impl Iterator` requires an explicit boxed iterator shim",
+                );
             }
-            None => {
-                let mut parts = Vec::with_capacity(mod_path.len() + 2);
-                parts.push(prefix.clone());
-                for seg in mod_path {
-                    parts.push(rust_ident(seg));
+            return false;
+        }
+        let mut target_path = if let Some(ov) = target_override {
+            ov.to_owned()
+        } else {
+            match owner {
+                Some(o) => {
+                    let owner_path = self
+                        .item_rust_paths
+                        .get(o.key)
+                        .cloned()
+                        .unwrap_or_else(|| rust_item_path(&prefix, mod_path, None, o.export_name));
+                    format!("{owner_path}::{}", rust_ident(name))
                 }
-                parts.push(rust_ident(name));
-                parts.join("::")
+                None => {
+                    let mut parts = Vec::with_capacity(mod_path.len() + 2);
+                    parts.push(prefix.clone());
+                    for seg in mod_path {
+                        parts.push(rust_ident(seg));
+                    }
+                    parts.push(rust_ident(name));
+                    parts.join("::")
+                }
             }
         };
+        if !turbofish.is_empty() {
+            let _ = write!(target_path, "::<{}>", turbofish.join(", "));
+        }
 
         let built = self.build_shim_call(&target_path, &mapped_params, &ret_mapped, is_future, is_unsafe);
         let built = match built {
             Ok(b) => b,
             Err((code, reason)) => {
-                self.skip(&qual, item_kind, code, reason);
-                return;
+                if !is_trait_method {
+                    self.skip(&qual, item_kind, code, reason);
+                }
+                return false;
             }
         };
 
@@ -3216,61 +3376,33 @@ impl BindCtx<'_> {
         let _ = writeln!(def, "extern \"c\" fn {sym}({slime_params}) -> {}", built.slime_ret);
         self.emitted_fns.push(def);
         self.emitted_shims.push(built.rust_code.replace("__SYM__", &sym));
-        for h in built.free_helpers {
-            self.used_free_helpers.insert(h);
+        for h in &built.free_helpers {
+            self.used_free_helpers.insert(h.clone());
         }
         if is_future {
             self.report.wrapped_async_fns += 1;
+        } else if is_trait_method {
+            self.report.wrapped_trait_methods += 1;
         } else if owner_name.is_some() {
             self.report.wrapped_methods += 1;
         } else {
             self.report.wrapped_functions += 1;
         }
-
-        let audit_params: Vec<AuditParam> = built
-            .c_params
-            .iter()
-            .map(|p| AuditParam {
-                name: p.name.clone(),
-                ty: p.slime_ty.clone(),
-                pointer_kind: p.pointer_kind,
-            })
-            .collect();
-        let raw_ptr_count = audit_params
-            .iter()
-            .filter(|p| p.pointer_kind.is_some())
-            .count()
-            + usize::from(built.ret_pointer_kind.is_some());
-        let has_mut_ptr = audit_params
-            .iter()
-            .any(|p| p.pointer_kind == Some(PointerKind::MutPtr))
-            || built.ret_pointer_kind == Some(PointerKind::MutPtr);
-        let fidelity = if has_mut_ptr || is_future {
-            AuditFidelity::BoundaryTainted
-        } else {
-            AuditFidelity::ValueLogged
-        };
         let reason = if is_future {
-            "async completion crosses non-blocking waker executor boundary".to_owned()
-        } else if has_mut_ptr {
-            "passes MutPtr or opaque Rust handle across boundary".to_owned()
-        } else if raw_ptr_count > 0 {
-            "zero-copy borrowed const slice/str across Rust boundary".to_owned()
+            "async completion crosses non-blocking waker executor boundary"
+        } else if built.c_params.iter().any(|p| p.pointer_kind == Some(PointerKind::MutPtr))
+            || built.ret_pointer_kind == Some(PointerKind::MutPtr)
+        {
+            "passes MutPtr or opaque Rust handle across boundary"
+        } else if built.c_params.iter().any(|p| p.pointer_kind.is_some())
+            || built.ret_pointer_kind.is_some()
+        {
+            "zero-copy borrowed const slice/str across Rust boundary"
         } else {
-            "value-only ABI call with catch_unwind containment".to_owned()
+            "value-only ABI call with catch_unwind containment"
         };
-        self.audit_symbols.push(AuditSymbol {
-            name: sym,
-            params: audit_params,
-            ret_ty: built.slime_ret.to_owned(),
-            ret_pointer_kind: built.ret_pointer_kind,
-            raw_ptr_count,
-            has_mut_ptr,
-            has_callback: is_future,
-            capability: Some("RustFfi".to_owned()),
-            fidelity,
-            reason,
-        });
+        self.record_audit_symbol(sym, &built, is_future, reason);
+        true
     }
 
     fn map_param_type(
@@ -3279,24 +3411,34 @@ impl BindCtx<'_> {
         ty: &Json,
         owner: Option<&OwnerInfo<'_>>,
     ) -> Result<(MappedType, PassMode), (&'static str, String)> {
+        self.map_param_type_with_subst(crate_idx, ty, owner, None)
+    }
+
+    fn map_param_type_with_subst(
+        &self,
+        crate_idx: usize,
+        ty: &Json,
+        owner: Option<&OwnerInfo<'_>>,
+        subst: Option<&BTreeMap<String, MappedType>>,
+    ) -> Result<(MappedType, PassMode), (&'static str, String)> {
         if let Some(br) = ty.get("borrowed_ref") {
             let is_mut = br.get("is_mutable").and_then(Json::as_bool).unwrap_or(false);
             let inner = br
                 .get("type")
                 .ok_or((R_BIND_EXTERN_TYPE, "borrowed_ref missing type".to_owned()))?;
-            let mt = match self.map_type(crate_idx, inner, owner, false)? {
+            let mt = match self.map_type_with_subst(crate_idx, inner, owner, false, subst, None, 0)? {
                 MappedType::Slice { elem, .. } => MappedType::Slice { elem, mutable: is_mut },
                 other => other,
             };
             let pass = if is_mut { PassMode::MutRef } else { PassMode::Ref };
             return Ok((mt, pass));
         }
-        let mt = self.map_type(crate_idx, ty, owner, false)?;
+        let mt = self.map_type_with_subst(crate_idx, ty, owner, false, subst, None, 0)?;
         Ok((mt, PassMode::ByValue))
     }
 
     fn map_type_dry(&self, crate_idx: usize, ty: &Json) -> Option<MappedType> {
-        self.map_type(crate_idx, ty, None, false).ok()
+        self.map_type_with_subst(crate_idx, ty, None, false, None, None, 0).ok()
     }
 
     fn map_type(
@@ -3306,6 +3448,23 @@ impl BindCtx<'_> {
         owner: Option<&OwnerInfo<'_>>,
         is_return: bool,
     ) -> Result<MappedType, (&'static str, String)> {
+        self.map_type_with_subst(crate_idx, ty, owner, is_return, None, None, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_type_with_subst(
+        &self,
+        crate_idx: usize,
+        ty: &Json,
+        owner: Option<&OwnerInfo<'_>>,
+        is_return: bool,
+        subst: Option<&BTreeMap<String, MappedType>>,
+        raw_subst: Option<&BTreeMap<String, Json>>,
+        depth: usize,
+    ) -> Result<MappedType, (&'static str, String)> {
+        if depth > 8 {
+            return Err((R_BIND_EXTERN_TYPE, "type alias expansion depth exceeded".to_owned()));
+        }
         if let Some(prim) = ty.get("primitive").and_then(Json::as_str) {
             return match prim {
                 "bool" => Ok(MappedType::Scalar { slime: "bool".into(), rust: "bool".into() }),
@@ -3339,11 +3498,11 @@ impl BindCtx<'_> {
             let len = len_str.parse::<usize>().map_err(|_| {
                 (R_BIND_CONST_GENERIC, format!("non-literal array length `{len_str}`"))
             })?;
-            let mapped = self.map_type(crate_idx, elem, owner, is_return)?;
+            let mapped = self.map_type_with_subst(crate_idx, elem, owner, is_return, subst, raw_subst, depth + 1)?;
             return Ok(MappedType::Array { elem: Box::new(mapped), len });
         }
         if let Some(slice_elem) = ty.get("slice") {
-            let mapped = self.map_type(crate_idx, slice_elem, owner, is_return)?;
+            let mapped = self.map_type_with_subst(crate_idx, slice_elem, owner, is_return, subst, raw_subst, depth + 1)?;
             return Ok(MappedType::Slice { elem: Box::new(mapped), mutable: false });
         }
         if let Some(br) = ty.get("borrowed_ref") {
@@ -3366,10 +3525,10 @@ impl BindCtx<'_> {
                 return Ok(MappedType::Str);
             }
             if let Some(elem) = inner.get("slice") {
-                let mapped = self.map_type(crate_idx, elem, owner, is_return)?;
+                let mapped = self.map_type_with_subst(crate_idx, elem, owner, is_return, subst, raw_subst, depth + 1)?;
                 return Ok(MappedType::Slice { elem: Box::new(mapped), mutable: is_mut });
             }
-            return self.map_type(crate_idx, inner, owner, is_return);
+            return self.map_type_with_subst(crate_idx, inner, owner, is_return, subst, raw_subst, depth + 1);
         }
         if ty.get("raw_pointer").is_some() {
             return Err((R_BIND_RAW_PTR, "raw pointer parameter/return requires explicit ownership audit".to_owned()));
@@ -3381,6 +3540,11 @@ impl BindCtx<'_> {
             return Err((R_BIND_CLOSURE_PARAM, "function pointer callback requires explicit C trampoline".to_owned()));
         }
         if let Some(impl_tr) = ty.get("impl_trait").and_then(Json::as_array) {
+            if !is_return {
+                if let Some(mt) = try_resolve_impl_trait_param(&self.crates[crate_idx], impl_tr) {
+                    return Ok(mt);
+                }
+            }
             for bound in impl_tr {
                 let Some(tb) = bound.get("trait_bound").and_then(|b| b.get("trait")) else {
                     continue;
@@ -3397,7 +3561,7 @@ impl BindCtx<'_> {
                         R_BIND_OPAQUE_IMPL_TRAIT,
                         "`impl Iterator` missing concrete `Item` associated type".to_owned(),
                     ))?;
-                    let item_ty = self.map_type(crate_idx, raw_item, owner, false)?;
+                    let item_ty = self.map_type_with_subst(crate_idx, raw_item, owner, false, subst, raw_subst, depth + 1)?;
                     return Ok(MappedType::Iterator(Box::new(item_ty)));
                 }
                 if is_return
@@ -3409,7 +3573,7 @@ impl BindCtx<'_> {
                         R_BIND_OPAQUE_IMPL_TRAIT,
                         "`impl Future` missing concrete `Output` associated type".to_owned(),
                     ))?;
-                    let out_ty = self.map_type(crate_idx, raw_out, owner, true)?;
+                    let out_ty = self.map_type_with_subst(crate_idx, raw_out, owner, true, subst, raw_subst, depth + 1)?;
                     return Ok(MappedType::Future(Box::new(out_ty)));
                 }
                 if tid
@@ -3425,6 +3589,12 @@ impl BindCtx<'_> {
             ));
         }
         if let Some(g) = ty.get("generic").and_then(Json::as_str) {
+            if let Some(raw_ty) = raw_subst.and_then(|m| m.get(g)) {
+                return self.map_type_with_subst(crate_idx, raw_ty, owner, is_return, subst, None, depth + 1);
+            }
+            if let Some(mt) = subst.and_then(|m| m.get(g)) {
+                return Ok(mt.clone());
+            }
             if g == "Self" {
                 if let Some(o) = owner {
                     if self.value_struct_ids.contains(o.key) {
@@ -3465,7 +3635,7 @@ impl BindCtx<'_> {
                         .and_then(|a| a.first())
                         .and_then(|a| a.get("type"))
                         .ok_or((R_BIND_EXTERN_TYPE, "Vec missing element type".to_owned()))?;
-                    let mapped = self.map_type(crate_idx, elem, owner, is_return)?;
+                    let mapped = self.map_type_with_subst(crate_idx, elem, owner, is_return, subst, raw_subst, depth + 1)?;
                     return Ok(MappedType::Vec { elem: Box::new(mapped) });
                 }
                 if is_std_item(doc, &id, STD_OPTION) {
@@ -3473,7 +3643,7 @@ impl BindCtx<'_> {
                         .and_then(|a| a.first())
                         .and_then(|a| a.get("type"))
                         .ok_or((R_BIND_EXTERN_TYPE, "Option missing inner type".to_owned()))?;
-                    let mapped = self.map_type(crate_idx, inner, owner, is_return)?;
+                    let mapped = self.map_type_with_subst(crate_idx, inner, owner, is_return, subst, raw_subst, depth + 1)?;
                     return Ok(MappedType::Option(Box::new(mapped)));
                 }
                 if is_std_item(doc, &id, STD_RESULT) {
@@ -3485,8 +3655,8 @@ impl BindCtx<'_> {
                         .and_then(|a| a.get(1))
                         .and_then(|a| a.get("type"))
                         .ok_or((R_BIND_EXTERN_TYPE, "Result missing Err type".to_owned()))?;
-                    let ok_m = self.map_type(crate_idx, ok, owner, is_return)?;
-                    let err_m = self.map_type(crate_idx, err, owner, is_return)?;
+                    let ok_m = self.map_type_with_subst(crate_idx, ok, owner, is_return, subst, raw_subst, depth + 1)?;
+                    let err_m = self.map_type_with_subst(crate_idx, err, owner, is_return, subst, raw_subst, depth + 1)?;
                     return Ok(MappedType::Result(Box::new(ok_m), Box::new(err_m)));
                 }
                 let candidate = resolve_target_id(self.crates, self.dep_by_name, crate_idx, &id)
@@ -3494,6 +3664,56 @@ impl BindCtx<'_> {
                         crate_idx,
                         id: id.clone(),
                     });
+                // Expand local or resolved dependency `type_alias` (e.g. `reqwest::Result<T>`).
+                if let Some(alias) = self
+                    .crates
+                    .get(candidate.crate_idx)
+                    .and_then(|d| d.index.get(&candidate.id))
+                    .and_then(|it| it.get("inner"))
+                    .and_then(|i| i.get("type_alias"))
+                {
+                    if let Some(target_ty) = alias.get("type") {
+                        let mut next_raw = BTreeMap::new();
+                        let alias_params = alias
+                            .get("generics")
+                            .and_then(|g| g.get("params"))
+                            .and_then(Json::as_array);
+                        if let Some(aps) = alias_params {
+                            let mut ty_idx = 0usize;
+                            for ap in aps {
+                                let Some(ty_p) = ap.get("kind").and_then(|k| k.get("type")) else {
+                                    continue;
+                                };
+                                let Some(pname) = ap.get("name").and_then(Json::as_str) else {
+                                    continue;
+                                };
+                                let arg_ty = args
+                                    .and_then(|a| a.iter().filter_map(|x| x.get("type")).nth(ty_idx))
+                                    .or_else(|| ty_p.get("default"));
+                                ty_idx += 1;
+                                if let Some(at) = arg_ty {
+                                    // Resolve nested generic args in the caller's `raw_subst` before passing down.
+                                    let resolved_arg = at
+                                        .get("generic")
+                                        .and_then(Json::as_str)
+                                        .and_then(|gn| raw_subst.and_then(|m| m.get(gn)))
+                                        .unwrap_or(at);
+                                    next_raw.insert(pname.to_owned(), resolved_arg.clone());
+                                }
+                            }
+                        }
+                        let rs = (!next_raw.is_empty()).then_some(&next_raw);
+                        return self.map_type_with_subst(
+                            candidate.crate_idx,
+                            target_ty,
+                            owner,
+                            is_return,
+                            subst,
+                            rs,
+                            depth + 1,
+                        );
+                    }
+                }
                 if let Some(sn) = self.item_slime_names.get(&candidate) {
                     if self.value_struct_ids.contains(&candidate) {
                         return Ok(MappedType::ValueStruct {
@@ -3545,6 +3765,7 @@ impl BindCtx<'_> {
     }
 }
 
+#[derive(Clone)]
 struct CAbiParam {
     name: String,
     slime_ty: String,
@@ -4598,12 +4819,27 @@ impl BindCtx<'_> {
                             ctor_fields.push(e);
                         }
                         stmts.push(format!("if {pname}_off != {pname}_bytes.len() {{ return {err_ret}; }}"));
-                        arms.push(format!(
-                            "{vi}i32 => {{ {} {rpath}::{}({}) }}",
-                            stmts.join(" "),
-                            v.rust_name,
-                            ctor_fields.join(", ")
-                        ));
+                        if v.is_struct {
+                            let pairs = v
+                                .field_names
+                                .iter()
+                                .zip(ctor_fields.iter())
+                                .map(|(fnm, val)| format!("{fnm}: {val}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            arms.push(format!(
+                                "{vi}i32 => {{ {} {rpath}::{} {{ {pairs} }} }}",
+                                stmts.join(" "),
+                                v.rust_name
+                            ));
+                        } else {
+                            arms.push(format!(
+                                "{vi}i32 => {{ {} {rpath}::{}({}) }}",
+                                stmts.join(" "),
+                                v.rust_name,
+                                ctor_fields.join(", ")
+                            ));
+                        }
                     }
                 }
                 let expr = if p.pass == PassMode::Ref {
@@ -4827,6 +5063,9 @@ impl BindCtx<'_> {
                 _ => Ok(format!("{val}.to_le_bytes().to_vec()")),
             },
             MappedType::OwnedString => Ok(format!("{val}.into_bytes()")),
+            MappedType::Handle { .. } => Ok(format!(
+                "(Box::into_raw(Box::new({val})) as usize).to_le_bytes().to_vec()"
+            )),
             MappedType::Vec { elem } => {
                 let Some(rust) = is_supported_scalar_vec_elem(elem) else {
                     return Err((R_BIND_EXTERN_TYPE, "async Vec return requires scalar element type".to_owned()));
@@ -4839,20 +5078,53 @@ impl BindCtx<'_> {
             MappedType::Enum { key, slime } => {
                 let k = key.as_ref().ok_or((R_BIND_EXTERN_TYPE, format!("missing enum `{slime}`")))?;
                 let el = self.enum_layouts.get(k).ok_or((R_BIND_EXTERN_TYPE, format!("enum `{slime}` layout unavailable")))?;
-                if !el.is_unit_only {
-                    return Err((R_BIND_EXTERN_TYPE, format!("async payload enum `{slime}` return requires explicit trampoline")));
-                }
                 let rpath = self.rust_type_path(key, slime)?;
-                let arms = el
-                    .variants
-                    .iter()
-                    .enumerate()
-                    .map(|(vi, v)| format!("{rpath}::{} => {vi}i32", v.rust_name))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                Ok(format!(
-                    "(match {val} {{ {arms}, _ => -1i32 }}).to_le_bytes().to_vec()"
-                ))
+                if el.is_unit_only {
+                    let arms = el
+                        .variants
+                        .iter()
+                        .enumerate()
+                        .map(|(vi, v)| format!("{rpath}::{} => {vi}i32", v.rust_name))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Ok(format!(
+                        "(match {val} {{ {arms}, _ => -1i32 }}).to_le_bytes().to_vec()"
+                    ));
+                }
+                let mut arms = Vec::with_capacity(el.variants.len());
+                for (vi, v) in el.variants.iter().enumerate() {
+                    let mut stmts = vec![format!("let mut __eb = ({vi}i32).to_le_bytes().to_vec();")];
+                    if v.fields.is_empty() {
+                        arms.push(format!("{rpath}::{} => {{ {} __eb }}", v.rust_name, stmts.join(" ")));
+                    } else {
+                        let binds = (0..v.fields.len()).map(|i| format!("__ev{i}")).collect::<Vec<_>>();
+                        for (i, ft) in v.fields.iter().enumerate() {
+                            self.emit_le_encode_stmts(ft, &binds[i], "__eb", 0, &mut stmts)?;
+                        }
+                        if v.is_struct {
+                            let pat = v
+                                .field_names
+                                .iter()
+                                .zip(binds.iter())
+                                .map(|(fnm, bv)| format!("{fnm}: {bv}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            arms.push(format!(
+                                "{rpath}::{} {{ {pat} }} => {{ {} __eb }}",
+                                v.rust_name,
+                                stmts.join(" ")
+                            ));
+                        } else {
+                            arms.push(format!(
+                                "{rpath}::{}({}) => {{ {} __eb }}",
+                                v.rust_name,
+                                binds.join(", "),
+                                stmts.join(" ")
+                            ));
+                        }
+                    }
+                }
+                Ok(format!("match {val} {{ {}, _ => Vec::new() }}", arms.join(", ")))
             }
             MappedType::ValueStruct { .. } => {
                 let mut stmts = vec!["let mut __b = Vec::new();".to_owned()];
@@ -4860,34 +5132,19 @@ impl BindCtx<'_> {
                 stmts.push("__b".to_owned());
                 Ok(format!("{{ {} }}", stmts.join(" ")))
             }
-            MappedType::Option(inner) => match inner.as_ref() {
-                MappedType::Unit | MappedType::Scalar { .. } | MappedType::ValueStruct { .. } => {
-                    let mut stmts = vec!["let mut __b = vec![1u8];".to_owned()];
-                    self.emit_le_encode_stmts(inner, "__v", "__b", 0, &mut stmts)?;
-                    stmts.push("__b".to_owned());
-                    Ok(format!("match {val} {{ Some(__v) => {{ {} }}, None => vec![0u8] }}", stmts.join(" ")))
-                }
-                _ => Err((R_BIND_EXTERN_TYPE, "async Option return requires unit/scalar/value inner type".to_owned())),
-            },
-            MappedType::Result(ok, err) => match (ok.as_ref(), err.as_ref()) {
-                (
-                    MappedType::Unit | MappedType::Scalar { .. } | MappedType::ValueStruct { .. },
-                    MappedType::Unit | MappedType::Scalar { .. } | MappedType::ValueStruct { .. },
-                ) => {
-                    let mut ok_s = vec!["let mut __b = vec![1u8];".to_owned()];
-                    self.emit_le_encode_stmts(ok, "__v", "__b", 0, &mut ok_s)?;
-                    ok_s.push("__b".to_owned());
-                    let mut err_s = vec!["let mut __b = vec![0u8];".to_owned()];
-                    self.emit_le_encode_stmts(err, "__e", "__b", 0, &mut err_s)?;
-                    err_s.push("__b".to_owned());
-                    Ok(format!(
-                        "match {val} {{ Ok(__v) => {{ {} }}, Err(__e) => {{ {} }} }}",
-                        ok_s.join(" "),
-                        err_s.join(" ")
-                    ))
-                }
-                _ => Err((R_BIND_EXTERN_TYPE, "async Result return requires unit/scalar/value Ok and Err types".to_owned())),
-            },
+            MappedType::Option(inner) => {
+                let payload = self.emit_async_serialize(inner, "__v")?;
+                Ok(format!(
+                    "match {val} {{ Some(__v) => {{ let mut __b = vec![1u8]; __b.extend_from_slice(&{payload}); __b }}, None => vec![0u8] }}"
+                ))
+            }
+            MappedType::Result(ok, err) => {
+                let ok_p = self.emit_async_serialize(ok, "__v")?;
+                let err_p = self.emit_async_serialize(err, "__e")?;
+                Ok(format!(
+                    "match {val} {{ Ok(__v) => {{ let mut __b = vec![1u8]; __b.extend_from_slice(&{ok_p}); __b }}, Err(__e) => {{ let mut __b = vec![0u8]; __b.extend_from_slice(&{err_p}); __b }} }}"
+                ))
+            }
             _ => Err((
                 R_BIND_EXTERN_TYPE,
                 "async return type requires explicit serialization trampoline".to_owned(),
@@ -4903,18 +5160,29 @@ impl BindCtx<'_> {
         is_async: bool,
         is_unsafe: bool,
     ) -> Result<BuiltShim, (&'static str, String)> {
-        let wrap_call = |call: String| {
+        self.build_shim_call_with_expr(params, ret, is_async, move |args| {
+            let call = format!("{target}({})", args.join(", "));
             if is_unsafe {
                 format!("unsafe {{ {call} }}")
             } else {
                 call
             }
-        };
+        })
+    }
+
+    pub(super) fn build_shim_call_with_expr(
+        &self,
+        params: &[ParamSpec],
+        ret: &MappedType,
+        is_async: bool,
+        build_call: impl FnOnce(&[String]) -> String,
+    ) -> Result<BuiltShim, (&'static str, String)> {
         if is_async {
             let eff_ret = match ret {
                 MappedType::Future(inner) => inner.as_ref(),
                 other => other,
             };
+            let needs_handle_cb = async_type_contains_handle(eff_ret);
             let mut c_params = Vec::new();
             let mut preludes = Vec::new();
             let mut call_args = Vec::new();
@@ -4926,7 +5194,26 @@ impl BindCtx<'_> {
                     ));
                 }
                 match &p.ty {
-                    MappedType::Scalar { .. } | MappedType::ValueStruct { .. } => {
+                    MappedType::Scalar { .. }
+                    | MappedType::ValueStruct { .. }
+                    | MappedType::OwnedString
+                    | MappedType::Vec { .. } => {
+                        let lowered = self.lower_sync_param(p)?;
+                        c_params.extend(lowered.c_params);
+                        if !lowered.prelude.is_empty() {
+                            preludes.push(lowered.prelude);
+                        }
+                        call_args.push(lowered.expr);
+                    }
+                    MappedType::Handle { key, slime } => {
+                        if let Some(k) = key {
+                            if !self.handle_is_send(k) {
+                                return Err((
+                                    R_BIND_EXTERN_TYPE,
+                                    format!("async handle parameter `{slime}` is not Send"),
+                                ));
+                            }
+                        }
                         let lowered = self.lower_sync_param(p)?;
                         c_params.extend(lowered.c_params);
                         if !lowered.prelude.is_empty() {
@@ -4953,7 +5240,7 @@ impl BindCtx<'_> {
                     _ => {
                         return Err((
                             R_BIND_EXTERN_TYPE,
-                            "async function requires Send value arguments (borrowed args or handles need explicit trampoline)".to_owned(),
+                            "async function requires Send value arguments (borrowed args need explicit trampoline)".to_owned(),
                         ));
                     }
                 }
@@ -4982,15 +5269,20 @@ impl BindCtx<'_> {
                 .map(|p| format!("{}: {}", p.name, p.rust_ty))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let cb_guard = if needs_handle_cb {
+                "    if on_done.is_none() { return SLIME_ABI_ERR_NULL_PTR; }\n"
+            } else {
+                ""
+            };
             let pre = if preludes.is_empty() {
                 String::new()
             } else {
                 format!("    {}\n", preludes.join("\n    "))
             };
-            let raw_call = wrap_call(format!("{target}({})", call_args.join(", ")));
+            let raw_call = build_call(&call_args);
             let rust_code = format!(
                 "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> i32 {{\n\
-                 {pre}\
+                 {cb_guard}{pre}\
                  \x20   let c_ptr = (!cancel.is_null()).then_some(cancel);\n\
                  \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
                  \x20       Ok(fut) => match spawn_async_task(async move {{ let __out = fut.await; {ser} }}, c_ptr, on_done, user_data) {{\n\
@@ -5035,7 +5327,7 @@ impl BindCtx<'_> {
         } else {
             format!("            {}\n", postludes.join("\n            "))
         };
-        let raw_call = wrap_call(format!("{target}({})", call_args.join(", ")));
+        let raw_call = build_call(&call_args);
 
         // 1. Flat value returns (Unit, Scalar, ValueStruct, unit Enum, Array of flat values).
         if matches!(ret, MappedType::Unit) {
@@ -5090,12 +5382,27 @@ impl BindCtx<'_> {
                     for (i, ft) in v.fields.iter().enumerate() {
                         self.emit_le_encode_stmts(ft, &binds[i], "__eb", 0, &mut stmts)?;
                     }
-                    arms.push(format!(
-                        "{rpath}::{}({}) => {{ {} ({vi}i32, __eb) }}",
-                        v.rust_name,
-                        binds.join(", "),
-                        stmts.join(" ")
-                    ));
+                    if v.is_struct {
+                        let pat = v
+                            .field_names
+                            .iter()
+                            .zip(binds.iter())
+                            .map(|(fnm, bv)| format!("{fnm}: {bv}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        arms.push(format!(
+                            "{rpath}::{} {{ {pat} }} => {{ {} ({vi}i32, __eb) }}",
+                            v.rust_name,
+                            stmts.join(" ")
+                        ));
+                    } else {
+                        arms.push(format!(
+                            "{rpath}::{}({}) => {{ {} ({vi}i32, __eb) }}",
+                            v.rust_name,
+                            binds.join(", "),
+                            stmts.join(" ")
+                        ));
+                    }
                 }
             }
             c_params.push(CAbiParam { name: "out_tag".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
@@ -5649,7 +5956,6 @@ impl Json {
         let mut p = JsonParser {
             bytes: input.as_bytes(),
             pos: 0,
-            depth: 0,
         };
         let v = p.parse_value()?;
         p.skip_ws();
@@ -5714,7 +6020,6 @@ impl Json {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
-    depth: usize,
 }
 
 impl JsonParser<'_> {
@@ -5728,23 +6033,135 @@ impl JsonParser<'_> {
     }
 
     fn parse_value(&mut self) -> Result<Json, String> {
-        self.skip_ws();
-        if self.depth >= 256 {
-            return Err("JSON nesting depth exceeded 256".to_owned());
+        enum Frame {
+            Obj { map: HashMap<String, Json>, key: Option<String> },
+            Arr(Vec<Json>),
         }
-        let &b = self
-            .bytes
-            .get(self.pos)
-            .ok_or_else(|| "unexpected EOF in JSON".to_owned())?;
-        match b {
-            b'{' => self.parse_object(),
-            b'[' => self.parse_array(),
-            b'"' => self.parse_string().map(Json::Str),
-            b't' => self.expect_kw(b"true", Json::Bool(true)),
-            b'f' => self.expect_kw(b"false", Json::Bool(false)),
-            b'n' => self.expect_kw(b"null", Json::Null),
-            b'-' | b'0'..=b'9' => self.parse_number(),
-            other => Err(format!("unexpected byte 0x{other:02x} at {}", self.pos)),
+        const MAX_JSON_DEPTH: usize = 2048;
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut expect_value = true;
+        let mut cur_val: Option<Json> = None;
+
+        loop {
+            self.skip_ws();
+            if expect_value {
+                if stack.len() >= MAX_JSON_DEPTH {
+                    return Err(format!("JSON nesting depth exceeded {MAX_JSON_DEPTH}"));
+                }
+                let &b = self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or_else(|| "unexpected EOF in JSON".to_owned())?;
+                match b {
+                    b'{' => {
+                        self.pos += 1;
+                        self.skip_ws();
+                        if self.bytes.get(self.pos) == Some(&b'}') {
+                            self.pos += 1;
+                            cur_val = Some(Json::Obj(HashMap::new()));
+                            expect_value = false;
+                        } else {
+                            if self.bytes.get(self.pos) != Some(&b'"') {
+                                return Err(format!("expected object key string at {}", self.pos));
+                            }
+                            let key = self.parse_string()?;
+                            self.skip_ws();
+                            if self.bytes.get(self.pos) != Some(&b':') {
+                                return Err(format!("expected ':' at {}", self.pos));
+                            }
+                            self.pos += 1;
+                            stack.push(Frame::Obj { map: HashMap::new(), key: Some(key) });
+                        }
+                    }
+                    b'[' => {
+                        self.pos += 1;
+                        self.skip_ws();
+                        if self.bytes.get(self.pos) == Some(&b']') {
+                            self.pos += 1;
+                            cur_val = Some(Json::Arr(Vec::new()));
+                            expect_value = false;
+                        } else {
+                            stack.push(Frame::Arr(Vec::new()));
+                        }
+                    }
+                    b'"' => {
+                        cur_val = Some(Json::Str(self.parse_string()?));
+                        expect_value = false;
+                    }
+                    b't' => {
+                        cur_val = Some(self.expect_kw(b"true", Json::Bool(true))?);
+                        expect_value = false;
+                    }
+                    b'f' => {
+                        cur_val = Some(self.expect_kw(b"false", Json::Bool(false))?);
+                        expect_value = false;
+                    }
+                    b'n' => {
+                        cur_val = Some(self.expect_kw(b"null", Json::Null)?);
+                        expect_value = false;
+                    }
+                    b'-' | b'0'..=b'9' => {
+                        cur_val = Some(self.parse_number()?);
+                        expect_value = false;
+                    }
+                    other => return Err(format!("unexpected byte 0x{other:02x} at {}", self.pos)),
+                }
+                continue;
+            }
+
+            let val = cur_val.take().ok_or_else(|| "internal JSON parser state error".to_owned())?;
+            let Some(frame) = stack.last_mut() else {
+                return Ok(val);
+            };
+            match frame {
+                Frame::Obj { map, key } => {
+                    if let Some(k) = key.take() {
+                        map.insert(k, val);
+                    }
+                    match self.bytes.get(self.pos) {
+                        Some(b',') => {
+                            self.pos += 1;
+                            self.skip_ws();
+                            if self.bytes.get(self.pos) != Some(&b'"') {
+                                return Err(format!("expected object key string at {}", self.pos));
+                            }
+                            let next_key = self.parse_string()?;
+                            self.skip_ws();
+                            if self.bytes.get(self.pos) != Some(&b':') {
+                                return Err(format!("expected ':' at {}", self.pos));
+                            }
+                            self.pos += 1;
+                            *key = Some(next_key);
+                            expect_value = true;
+                        }
+                        Some(b'}') => {
+                            self.pos += 1;
+                            if let Some(Frame::Obj { map, .. }) = stack.pop() {
+                                cur_val = Some(Json::Obj(map));
+                            }
+                            expect_value = false;
+                        }
+                        _ => return Err(format!("expected ',' or '}}' at {}", self.pos)),
+                    }
+                }
+                Frame::Arr(arr) => {
+                    arr.push(val);
+                    match self.bytes.get(self.pos) {
+                        Some(b',') => {
+                            self.pos += 1;
+                            expect_value = true;
+                        }
+                        Some(b']') => {
+                            self.pos += 1;
+                            if let Some(Frame::Arr(arr)) = stack.pop() {
+                                cur_val = Some(Json::Arr(arr));
+                            }
+                            expect_value = false;
+                        }
+                        _ => return Err(format!("expected ',' or ']' at {}", self.pos)),
+                    }
+                }
+            }
         }
     }
 
@@ -5754,67 +6171,6 @@ impl JsonParser<'_> {
             Ok(val)
         } else {
             Err(format!("invalid JSON token at {}", self.pos))
-        }
-    }
-
-    fn parse_object(&mut self) -> Result<Json, String> {
-        self.pos += 1;
-        self.depth += 1;
-        let mut map = HashMap::new();
-        self.skip_ws();
-        if self.bytes.get(self.pos) == Some(&b'}') {
-            self.pos += 1;
-            self.depth -= 1;
-            return Ok(Json::Obj(map));
-        }
-        loop {
-            self.skip_ws();
-            if self.bytes.get(self.pos) != Some(&b'"') {
-                return Err(format!("expected object key string at {}", self.pos));
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.bytes.get(self.pos) != Some(&b':') {
-                return Err(format!("expected ':' at {}", self.pos));
-            }
-            self.pos += 1;
-            let val = self.parse_value()?;
-            map.insert(key, val);
-            self.skip_ws();
-            match self.bytes.get(self.pos) {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    self.depth -= 1;
-                    return Ok(Json::Obj(map));
-                }
-                _ => return Err(format!("expected ',' or '}}' at {}", self.pos)),
-            }
-        }
-    }
-
-    fn parse_array(&mut self) -> Result<Json, String> {
-        self.pos += 1;
-        self.depth += 1;
-        let mut arr = Vec::new();
-        self.skip_ws();
-        if self.bytes.get(self.pos) == Some(&b']') {
-            self.pos += 1;
-            self.depth -= 1;
-            return Ok(Json::Arr(arr));
-        }
-        loop {
-            arr.push(self.parse_value()?);
-            self.skip_ws();
-            match self.bytes.get(self.pos) {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    self.depth -= 1;
-                    return Ok(Json::Arr(arr));
-                }
-                _ => return Err(format!("expected ',' or ']' at {}", self.pos)),
-            }
         }
     }
 

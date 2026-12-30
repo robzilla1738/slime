@@ -222,6 +222,88 @@ Key crate upgrades from cross-crate `pub use`:
 - **S04 / S07 direct `slime-tasks` integration:** generated standalone shims stay zero-dependency and expose `SlimeWakeFn`, `slime_<prefix>_set_wake_hook`, and `spawn_async_task_with_wake` matching `slime-tasks`'s `TaskPool::waker()` (`Arc<dyn Fn(TaskId) + Send + Sync>`) contract; full direct `TaskPool` foreign-wait-kind registration remains optional follow-up so `slime-vm`/`slime-replay` snapshot formats stay unchanged.
 - **Unrun environments / full campaigns:** Windows MSVC / Linux ARM64 cross-runs, quiet-host `ci_perf_guard.py` timing rerun, and full scorecard campaigns (`A01`–`A03`, `A15`, `A16`, `A19`, `A21`, `A24`–`A26`, `A42`).
 
+## Closure 2: real `async_shims`, `trait_shims` (vtable bridges + trait-impl methods), monomorphization, and iterative JSON (`v0.1.0/fix/p05-closure2-traits-async`)
+
+Follow-up PR on top of `origin/v0.1.0/integration` (`b7bd3fd4`) pushing P05 past PR #138 (`b853159b`) with zero fake stubs, zero comment-only traits, and zero edits outside `crates/slime-interop/src/rust_bind.rs`, `crates/slime-interop/src/rust_bind/traits.rs`, `crates/slime-interop/tests/p05_*`, and `docs/v0.1.0/evidence/orders/P05/`:
+
+1. **Real object-safe `trait_bridges` (`crates/slime-interop/src/rust_bind/traits.rs`):**
+   - For safe (or `allow_unsafe`), non-generic, non-lifetime, non-const-generic, non-HRTB, no-supertrait, no-associated-item traits whose methods all take `&self`/`&mut self`, have zero generic/lifetime/synthetic-`impl Trait` parameters (preventing `E0038`), zero `Self: Sized` bounds, and C-ABI-representable params/returns, emits a real `SlimeBridge_*` struct implementing `Drop` and the Rust trait over validated non-null C callback function pointers, wrapped in `Box<dyn Trait>`:
+     - `slime_<crate>_<trait>_bridge_new(user_data, fn_0, ..., drop_fn, out_status) -> MutPtr<u8>` (rejects any null callback with `SLIME_ABI_ERR_NULL_PTR`).
+     - `slime_<crate>_<trait>_bridge_drop(ptr: MutPtr<u8>)` (invokes C `drop_fn` exactly once inside `catch_unwind`).
+     - `slime_<crate>_<trait>_invoke_<method>(obj, ..., out_*) -> i32` (dispatches dynamically through `&dyn Trait`/`&mut dyn Trait` inside `catch_unwind`; callback failure traps as `SLIME_ABI_ERR_PANIC = 16`).
+   - Empty marker traits, sealed traits (supertrait bounds), generic/lifetime/async/`impl Trait` traits, and associated-item traits remain honestly skipped with `R_BIND_TRAIT_FEATURE` / `R_BIND_GAT` / `R_BIND_HRTB` / `R_BIND_GENERIC_TYPE`.
+
+2. **Real concrete `trait_method_shims` (`crates/slime-interop/src/rust_bind/traits.rs`):**
+   - Emits real `catch_unwind`-wrapped `extern "C"` shims for canonical `core`/`std` trait impls on wrapped value structs, opaque handles, and enums: `Display`, `Debug`, `Default`, `Clone`, `PartialEq<Self>`, and `Ord` (all matched strictly via canonical `doc.paths` + `external_crates`).
+   - Emits real `<OwnerPath as TraitPath>::method` shims for concrete, non-generic, safe crate/re-exported trait impls whose trait path is reachable from the root crate (e.g., `sha2::Sha256::update`, `sha2::Sha256::reset`, `serde_core::de::value::Error::custom`).
+   - Shared `build_shim_call_with_expr` and `record_audit_symbol` keep sync/trait/async ABI marshaling and `audit.json` bijection unified with zero duplicated code.
+
+3. **Upgraded `async_shims` on PR #138's atomic 4-state `Waker` executor (`crates/slime-interop/src/rust_bind.rs`):**
+   - Allows `ByValue` owned `Send` `Handle` (verified via absence of negative `Send` impl), `OwnedString`, and `Vec<scalar>` parameters into `async fn` / `impl Future`.
+   - Expands `emit_async_serialize` to handle `Handle` (`Box::into_raw` as LE `usize`), payload `Enum` (4-byte LE tag + LE fields, both tuple and struct variants), `Option<T>`, and `Result<Ok, Err>` across any combination of supported async types.
+   - Prevents leaks when an async return contains a `Handle`: rejects `on_done.is_none()` with `SLIME_ABI_ERR_NULL_PTR` *before* consuming any `ByValue` handle or spawning a task.
+
+4. **Type-alias expansion, safe generic monomorphization, closed struct-variant enums, and iterative JSON parsing:**
+   - Expands local and resolved dependency `type_alias` items (with generic argument substitution and depth cap `8`), unlocking e.g. `reqwest::Result<T>` and reclassifying `27` scalar-only `libc` structs from `@linear` handles to `@copy` value structs (`25 -> 52`).
+   - Safely monomorphizes generic functions and synthetic `impl Trait` parameters solely when all bounds on `T` are recognized and satisfied by concrete ABI types (`AsRef<[u8]>` -> `&[u8]`/`Vec<u8>`, `AsRef<str>` -> `&str`/`String`, `Into<String>` -> `String`, `Display` -> `String`), unlocking `hex::encode`, `hex::encode_upper`, `anyhow::Error::msg`, `anyhow::Error::context`, and `sha2::Sha256::update`. Unbounded generics (`fn<T>(x: T)`) continue to emit `R_BIND_GENERIC_FN`.
+   - Supports closed struct-variant enums (`!has_stripped_fields`, `!#[non_exhaustive]`, e.g., `hex::FromHexError::InvalidHexCharacter { c, index }`) via the existing LE buffer encoding.
+   - Replaced recursive `JsonParser::parse_value` (depth cap `256`) with an iterative explicit-stack parser (depth cap `2048`), parsing `typenum` cleanly and driving `dep_warnings_total` from `2` to `0`.
+
+5. **Refreshed Top-50 cached Rust crate audit (Linux x86-64, `rustdoc 1.103.0-nightly (86e1353db 2026-12-29)`):**
+
+```sh
+cargo +nightly rustdoc --offline --manifest-path <wrap>/Cargo.toml --target-dir <tdir> -p <crate>@<ver> --lib -- -Z unstable-options --output-format json
+slime check <bound_dir>
+cargo +nightly check --offline --manifest-path <bound_dir>/Cargo.toml --target-dir <shim_tdir>
+cargo +nightly build --offline --manifest-path <bound_dir>/Cargo.toml --target-dir <build_tdir>
+```
+
+| Metric | PR #138 (`b853159b`) | Closure 2 (`v0.1.0/fix/p05-closure2-traits-async`) | Delta |
+| --- | ---: | ---: | ---: |
+| `rustdoc_ok` / `bind_ok` | `50 / 50` | **`50 / 50`** | `0` |
+| `slime_check_ok` / `shim_check_ok` | `50 / 50` | **`50 / 50`** | `0` |
+| `crates_with_non_drop_shims` | `31 / 50` | **`42 / 50`** | **`+11`** |
+| `wrapped_with_diagnostics` / `diagnostics_only` | `41 / 9` | **`42 / 8`** | **`+1 / -1`** |
+| `real_callable_fn_shims` | `1,510` | **`1,573`** | **`+63`** |
+| `drop_shims` | `880` | **`869`** | `-11` (`libc` `300 -> 273`, `sha2`/`digest` `+8` each) |
+| `iter_shims` (`next` + `next_batch`) | `4` | **`4`** | `0` |
+| `async_shims` | `0` | **`3`** (`reqwest`) | **`+3`** |
+| `trait_bridges` (`Box<dyn Trait>` vtable bridges) | `0` | **`7`** (`base64`: 3, `memchr`: 1, `ahash`: 1, `sha2`: 1, `digest`: 1) | **`+7`** |
+| `trait_method_shims` (std + concrete crate impls) | `0` | **`2,594`** | **`+2,594`** |
+| `trait_shims` (`trait_bridges + trait_method_shims`) | `0` | **`2,601`** | **`+2,601`** |
+| Total real callable non-drop shims | `1,514` | **`4,181`** | **`+2,667` (`2.76x`)** |
+| `fake_stubs_or_comments` | `0` | **`0`** | `0` |
+| `slime_missing_shims` / `audit_missing_shims` | `0 / 0` | **`0 / 0`** | `0 / 0` |
+| `dep_warnings_total` | `2` (`typenum` depth `>256`) | **`0`** | **`-2`** |
+| Full `staticlib`+`cdylib` builds | `6 / 6` | **`14 / 14`** | **`+8`** |
+
+- **New real `async_shims` (3 on `reqwest@0.13.5`, `default_features = false`):** `slime_reqwest_requestbuilder_send_start`, `slime_reqwest_response_text_start`, `slime_reqwest_response_upgrade_start` (all wired to the atomic 4-state `Waker` executor).
+- **New real `trait_bridges` (7):** `base64::write::StrConsumer`, `base64::engine::Config`, `base64::engine::DecodeEstimate`, `memchr::arch::all::packedpair::HeuristicFrequencyRank`, `ahash::random_state::RandomSource`, `sha2::digest::Reset`, `digest::Reset`.
+- **Newly callable crates (+11, `31 -> 42/50`):** `serde` (`10` trait methods incl. `de::value::Error::custom`, `display`, `debug`, `clone`, `eq`, `default`), `anyhow` (`3` fns + `2` trait methods: `Error::msg`, `Error::context`, `Error::is::<String>`, `display`, `debug`), `hex` (`2` fns + `4` trait methods: `encode`, `encode_upper`, closed struct-variant `FromHexError` `display`/`debug`/`clone`/`eq`), `sha2` (`4` fns + `1` bridge + `141` trait methods incl. `Sha256::{default,update,reset,clone,debug}`), `digest` (`4` fns + `1` bridge + `100` trait methods), `itertools` (`3`), `indexmap` (`8`), `hashbrown` (`4`), `num-traits` (`3`), `bytemuck` (`8`), `zerocopy` (`7`).
+- **Remaining `8` honestly `diagnostics_only` crates (gap to `45/50` disclosed explicitly):** every remaining crate exposes no concrete, safe, non-generic, non-lifetime, non-`Pin`-trait runtime API under default features:
+  - Pure macro crates: `serde_derive` (proc-macro), `cfg-if` (`macro_rules!`), `thiserror` (proc-macro facade), `lazy_static` (`macro_rules!` + generic `initialize<T: LazyStatic>`).
+  - Trait/generic/lifetime/default-feature-empty crates: `futures-core` (`ready!` + `Pin<&mut Self>`/`Context<'_>` async traits), `tokio` (default features enable zero runtime/fs/net/sync modules; only `AsyncRead`/`AsyncWrite`/`AsyncSeek`/`AsyncBufRead`, `ReadBuf<'a>`, `pin!`), `quote` (`macro_rules!` + traits taking external `proc_macro2::TokenStream` or `fmt::Formatter`), `smallvec` (generic `SmallVec<A: Array>` + `CollectionAllocErr` containing external `core::alloc::Layout`).
+- **Note on `RustBindReport`:** added `pub wrapped_trait_methods: usize` (keeping `wrapped_traits` strictly for real `Box<dyn Trait>` vtable bridges, keeping `slime-cli` unchanged and all empty-trait tests at `wrapped_traits == 0`).
+
+6. **Closure 2 verification (Linux x86-64 `boat.dev`, `rustc 1.101.0`, `rustdoc 1.103.0-nightly`, `clang 23.1.8`):**
+
+```sh
+cargo test --locked --offline -p slime-interop --test p05_proof_first --test p05_rust_bridge --test p05_reexports --test p05_review_rust_emit_adversarial --test p05_closure2_traits_async --test p05_reexport_review_adversarial -- --nocapture
+cargo clippy --locked --offline --workspace --all-targets -- -D warnings
+bash tools/check_docs_codeblocks.sh
+```
+
+- `p05_proof_first`: **7/7 PASS**
+- `p05_rust_bridge`: **8/8 PASS** (updated `Score` assertion to `wrapped_traits == 1`, `bad_impl_fut` to generic `UnmappedGen<i32>`, and verified `fake::Iterator` wraps under its canonical path rather than `std::iter::Iterator`)
+- `p05_reexports`: **7/7 PASS**
+- `p05_review_rust_emit_adversarial`: **19/19 PASS**
+- `p05_reexport_review_adversarial`: **9/9 PASS** (incl. real `serde`, `clap`, `futures` builds with offline crate cache)
+- `p05_closure2_traits_async`: **2/2 PASS** (deep iterative JSON `depth = 400`, plus live C11 driver compiled with `-fsanitize=address,undefined` and executed under `ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1` verifying `Accum` vtable bridge + panic containment + single drop, `DigestBox::{default,feed,clone,count,debug,drop}`, `Score::{cmp,display}`, `encode_bytes::<&[u8]>`, struct-variant `AppErr::BadChar { c, index }`, `Msg::fetch_text`, `make_tok_async`, `consume_tok_async`, `on_done == NULL` handle preservation, and `!Send` rejection)
+- `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`: **0 warnings, 0 errors**
+- `bash tools/check_docs_codeblocks.sh`: **OK: verified 95 slime code blocks** (`check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0`)
+- Representative full `staticlib`+`cdylib` builds (`14/14 OK`): `syn`, `serde`, `serde_json`, `rand` (`24` deprecation warnings), `anyhow`, `futures`, `memchr`, `ahash`, `reqwest` (`2` warnings), `clap`, `base64` (`2` warnings), `hex`, `sha2`, `digest`.
+- Sandbox note: Linux-only verification per `#840`; per `#1146` pool rule, sandbox left alive (`HELD_FOR_REUSE:bx_jf3tvp6f`, temp dirs removed). No `Cargo.toml`, `Cargo.lock`, `runtime/`, `slime-cli/`, `tools/ci_perf_baseline.json`, or `SLIME_PERF_OVERRIDE` edits.
+
 ## Real callable shims, honest accounting, CLI `--rust`, and non-blocking async (`v0.1.0/opt-p05-real-shims`)
 
 Follow-up PR resolving all engineering gaps exposed by `p05-auditor` (`#908`) on `v0.1.0/integration` (`42ea7c81`):
