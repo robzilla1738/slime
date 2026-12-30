@@ -1324,14 +1324,14 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 } else {
                     (emitted.llvm_ir, "int main(void) { return 0; }\n".to_owned())
                 };
+                let record_active =
+                    req.record && slime_llvm::driver::should_enable_recording(&ir_for_link, Some(&harness));
                 let harness = inject_native_runtime_init(harness, &ir_for_link, req.record);
                 let published = publication.as_ref().expect("native staging directory").root().join(&exe_name);
                 let compiled = compile_native_with_units(
                     &ir_for_link, &bin_out, &opts, Some(&harness), req.record, &pkg_links, &published,
                     units.as_ref().map(|u| u as &dyn NativeUnits),
                 ).map_err(|e| if pkg_links.is_empty() { e.to_string() } else { format!("native link failed:\n{e}") })?;
-                let record_active =
-                    req.record && slime_llvm::driver::ir_uses_recordable_effect(&ir_for_link);
                 if req.release
                     && !req.debug
                     && !record_active

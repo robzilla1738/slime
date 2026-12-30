@@ -348,4 +348,53 @@ fn native_shop_flight_history_mmap_ring_survives_sigkill_and_wraps() {
     assert_eq!(cnt_arch.header.incomplete_reason.as_deref(), Some("counters_only"));
     assert!(cnt_arch.events.is_empty());
     assert!(cnt_arch.header.dropped_events > 0);
+
+    // 3. Round 1 regressions: counters+.slimering, sample+unwrapped, flight_history filtered, and stop_keep_prefix policy.
+    for (name, pol_txt, ext) in [
+        ("cnt_ring", "[record]\nmode = \"all\"\ntier = \"counters\"\n", "slimering"),
+        ("samp_ring", "[record]\nmode = \"all\"\ntier = \"flight_history\"\nbackpressure = \"sample\"\nsample_every = 4\n[limits]\nring_bytes = 65536\n", "slimering"),
+        ("filt_ring", "[record]\nmode = \"all\"\ntier = \"flight-history\"\nbackpressure = \"stop_keep_prefix\"\n[limits]\nring_bytes = 65536\n", "slimering"),
+    ] {
+        let db_r = dir.path().join(format!("{name}.db"));
+        let out_r = dir.path().join(format!("{name}.{ext}"));
+        let pol_r = dir.path().join(format!("{name}.toml"));
+        fs::write(&pol_r, pol_txt).expect("write pol");
+        let mut ch = Command::new(&bin)
+            .args(["--db", db_r.to_str().expect("utf8 db_r"), "--port", "0"])
+            .env("SLIME_GRANT_NET", "loopback")
+            .env("SLIME_GRANT_DB", &db_r)
+            .env("SLIME_RECORD_OUT", &out_r)
+            .env("SLIME_RECORD_POLICY", &pol_r)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn shop reg");
+        let p = wait_port(ch.stdout.as_mut().expect("stdout"));
+        let body = "{\"id\":1,\"sku\":101,\"qty\":1}";
+        let req = format!(
+            "POST /checkout HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = http_send(p, &req);
+        let _ = Command::new("kill").args(["-TERM", &ch.id().to_string()]).status();
+        let _ = ch.wait().expect("wait shop reg");
+        let raw = fs::read(&out_r).unwrap_or_else(|e| panic!("{name} missing output: {e}"));
+        let rec = slime_replay::recover_ring(&raw).unwrap_or_else(|e| panic!("{name} recover: {e}"));
+        assert!(!rec.complete, "{name} falsely claimed complete=true: {:?}", rec.header);
+        assert!(rec.header.dropped_events > 0, "{name} falsely claimed dropped_events=0: {:?}", rec.header);
+    }
+}
+
+#[test]
+fn ir_uses_recordable_effect_keeps_multicore_sync_primitives() {
+    for sym in ["@slime_chan_send", "@slime_lock_acquire", "@slime_task_pool_spawn", "@slime_par_for_reduce"] {
+        let ir = format!("declare void {sym}()\ndefine void @f() {{ call void {sym}() ret void }}\n");
+        assert!(
+            slime_llvm::driver::ir_uses_recordable_effect(&ir),
+            "expected {sym} to keep recording runtime enabled"
+        );
+    }
+    assert!(!slime_llvm::driver::ir_uses_recordable_effect(
+        "define i32 @main() { ret i32 42 }\n"
+    ));
 }

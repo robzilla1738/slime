@@ -1311,6 +1311,17 @@ impl RequestRecorder {
 
         if self.policy.tier == CaptureTier::Counters {
             self.next_seq = self.next_seq.saturating_add(1);
+            self.archive.header.dropped_events =
+                self.archive.header.dropped_events.saturating_add(1);
+            self.archive.header.dropped_bytes = self
+                .archive
+                .header
+                .dropped_bytes
+                .saturating_add(approx_bytes as u64);
+            self.archive.header.complete = false;
+            if self.archive.header.incomplete_reason.is_none() {
+                self.archive.header.incomplete_reason = Some("counters_only".to_owned());
+            }
             self.counters.events_dropped = self.counters.events_dropped.saturating_add(1);
             self.counters.bytes_dropped = self
                 .counters
@@ -1486,7 +1497,7 @@ impl RequestRecorder {
         let sanitized_path = self.policy.sanitize_request_target(path, &mut ev_redacted);
         let sanitized = self
             .policy
-            .sanitize_request_bytes(raw_request, &mut ev_redacted);
+            .sanitize_request_bytes_bounded(raw_request, &mut ev_redacted, &mut ev_truncated);
         let sanitized_body = body_json
             .map(|b| {
                 self.policy
@@ -1619,6 +1630,50 @@ impl WorkerEventBuffer {
         self.payloads.len()
     }
 
+    fn compact_live_storage(&mut self) {
+        let mut new_dict = CompactIdTable::default();
+        let mut new_payloads: Vec<Json> = Vec::new();
+        let mut new_hashes: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        for ev in &mut self.events {
+            if let Some(s) = self.dict.resolve(ev.request_sym) {
+                ev.request_sym = new_dict.intern(s);
+            }
+            if let Some((f, line, col, func)) = ev.span {
+                let nf = self.dict.resolve(f).map_or(0, |s| new_dict.intern(s));
+                let nfn = self.dict.resolve(func).map_or(0, |s| new_dict.intern(s));
+                ev.span = Some((nf, line, col, nfn));
+            }
+            for c in &mut ev.caller_syms {
+                if let Some(s) = self.dict.resolve(*c) {
+                    *c = new_dict.intern(s);
+                }
+            }
+            let payload = self.payloads[ev.payload_idx].clone();
+            let compact = payload.to_compact();
+            let hash = fnv1a64(compact.as_bytes());
+            let idx = if let Some(cands) = new_hashes.get(&hash) {
+                cands
+                    .iter()
+                    .copied()
+                    .find(|&i| new_payloads[i].to_compact() == compact)
+            } else {
+                None
+            };
+            ev.payload_idx = match idx {
+                Some(i) => i,
+                None => {
+                    let i = new_payloads.len();
+                    new_payloads.push(payload);
+                    new_hashes.entry(hash).or_default().push(i);
+                    i
+                }
+            };
+        }
+        self.dict = new_dict;
+        self.payloads = new_payloads;
+        self.payload_hashes = new_hashes;
+    }
+
     pub fn last_ts_delta_ns(&self) -> Option<i64> {
         self.events.back().map(|e| e.ts_delta_ns)
     }
@@ -1637,6 +1692,8 @@ impl WorkerEventBuffer {
     ) -> bool {
         let seq = self.next_local_seq;
         self.next_local_seq = self.next_local_seq.saturating_add(1);
+        let compact = payload.to_compact();
+        let approx_bytes = (compact.len() + 22) as u64;
         if self.max_events == 0 {
             self.dropped_events = self.dropped_events.saturating_add(1);
             let tail = self
@@ -1648,12 +1705,13 @@ impl WorkerEventBuffer {
                     dropped_bytes: 0,
                     reason: "worker_ring_overflow".to_owned(),
                 });
-            tail.record(seq, 0);
+            tail.record(seq, approx_bytes);
             return false;
         }
         if self.events.len() >= self.max_events {
             if self.drop_oldest {
                 if let Some(ev) = self.events.pop_front() {
+                    let evicted_bytes = (self.payloads[ev.payload_idx].to_compact().len() + 22) as u64;
                     self.dropped_events = self.dropped_events.saturating_add(1);
                     let head = self
                         .uncovered_head
@@ -1664,7 +1722,7 @@ impl WorkerEventBuffer {
                             dropped_bytes: 0,
                             reason: "worker_ring_wrapped".to_owned(),
                         });
-                    head.record(ev.local_seq, 0);
+                    head.record(ev.local_seq, evicted_bytes);
                 }
             } else {
                 self.dropped_events = self.dropped_events.saturating_add(1);
@@ -1677,11 +1735,15 @@ impl WorkerEventBuffer {
                         dropped_bytes: 0,
                         reason: "worker_ring_overflow".to_owned(),
                     });
-                tail.record(seq, 0);
+                tail.record(seq, approx_bytes);
                 return false;
             }
         }
-        let compact = payload.to_compact();
+        if self.payloads.len() >= self.max_events.saturating_mul(2).max(16)
+            || self.dict.len() >= self.max_events.saturating_mul(4).max(32)
+        {
+            self.compact_live_storage();
+        }
         let hash = fnv1a64(compact.as_bytes());
         let payload_idx = if let Some(cands) = self.payload_hashes.get(&hash) {
             if let Some(&idx) = cands.iter().find(|&&i| self.payloads[i].to_compact() == compact) {
@@ -1748,14 +1810,27 @@ pub fn handoff_workers_ordered(
                 .header
                 .dropped_events
                 .saturating_add(head.dropped_events);
+            recorder.archive.header.dropped_bytes = recorder
+                .archive
+                .header
+                .dropped_bytes
+                .saturating_add(head.dropped_bytes);
             recorder.counters.events_seen = recorder
                 .counters
                 .events_seen
                 .saturating_add(head.dropped_events);
+            recorder.counters.bytes_seen = recorder
+                .counters
+                .bytes_seen
+                .saturating_add(head.dropped_bytes);
             recorder.counters.events_dropped = recorder
                 .counters
                 .events_dropped
                 .saturating_add(head.dropped_events);
+            recorder.counters.bytes_dropped = recorder
+                .counters
+                .bytes_dropped
+                .saturating_add(head.dropped_bytes);
             recorder.archive.header.complete = false;
             recorder.archive.header.incomplete_reason = Some(head.reason.clone());
             recorder.omitted_set.insert(format!(
@@ -1769,14 +1844,27 @@ pub fn handoff_workers_ordered(
                 .header
                 .dropped_events
                 .saturating_add(tail.dropped_events);
+            recorder.archive.header.dropped_bytes = recorder
+                .archive
+                .header
+                .dropped_bytes
+                .saturating_add(tail.dropped_bytes);
             recorder.counters.events_seen = recorder
                 .counters
                 .events_seen
                 .saturating_add(tail.dropped_events);
+            recorder.counters.bytes_seen = recorder
+                .counters
+                .bytes_seen
+                .saturating_add(tail.dropped_bytes);
             recorder.counters.events_dropped = recorder
                 .counters
                 .events_dropped
                 .saturating_add(tail.dropped_events);
+            recorder.counters.bytes_dropped = recorder
+                .counters
+                .bytes_dropped
+                .saturating_add(tail.dropped_bytes);
             recorder.archive.header.complete = false;
             recorder.archive.header.incomplete_reason = Some(tail.reason.clone());
             recorder.omitted_set.insert(format!(
@@ -1925,7 +2013,7 @@ pub fn decompress_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
     if 28 + payload_len != data.len() {
         return Err("SLMCMP01 payload length mismatch".to_owned());
     }
-    let mut out = Vec::with_capacity(raw_len as usize);
+    let mut out = Vec::with_capacity((raw_len as usize).min(data.len().saturating_mul(4)).min(65_536));
     let mut pos = 28usize;
     while pos < data.len() {
         let tag = data[pos];

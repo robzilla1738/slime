@@ -195,6 +195,8 @@ static void rebuild_deny_matcher(void) {
 }
 
 static void init_deny_matcher_once(void) {
+    if ((s_mm_backp == 2) != ((seen & (1u << SAMPLE)) != 0u)) return 0;
+    if (s_mm_backp < 0) s_mm_backp = (s_rec_tier == 1) ? 1 : 0;
     rebuild_deny_matcher();
 }
 
@@ -301,7 +303,7 @@ static int parse_policy(const char *p) {
                 else return 0;
             } else if (i == TIER) {
                 if (!strncmp(p, "\"complete\"", 10)) { s_rec_tier = 0; p += 10; }
-                else if (!strncmp(p, "\"flight_history\"", 16)) { s_rec_tier = 1; p += 16; }
+                else if (!strncmp(p, "\"flight_history\"", 16) || !strncmp(p, "\"flight-history\"", 16)) { s_rec_tier = 1; p += 16; }
                 else if (!strncmp(p, "\"counters\"", 10)) { s_rec_tier = 2; p += 10; }
                 else return 0;
             } else if (i == COMP) {
@@ -309,9 +311,11 @@ static int parse_policy(const char *p) {
                 else if (!strncmp(p, "false", 5)) { s_compress_content = 0; p += 5; }
                 else return 0;
             } else if (i == BACKP) {
-                if (!strncmp(p, "\"stop\"", 6)) { p += 6; }
-                else if (!strncmp(p, "\"drop_oldest\"", 13)) { if (!s_rec_tier) s_rec_tier = 1; p += 13; }
-                else if (!strncmp(p, "\"sample\"", 8)) { if (!s_rec_tier) s_rec_tier = 1; p += 8; }
+                if (!strncmp(p, "\"stop_keep_prefix\"", 18)) { s_mm_backp = 0; p += 18; }
+                else if (!strncmp(p, "\"stop\"", 6)) { s_mm_backp = 0; p += 6; }
+                else if (!strncmp(p, "\"drop_oldest\"", 13)) { s_mm_backp = 1; if (!s_rec_tier) s_rec_tier = 1; p += 13; }
+                else if (!strncmp(p, "\"overwrite\"", 11)) { s_mm_backp = 1; if (!s_rec_tier) s_rec_tier = 1; p += 11; }
+                else if (!strncmp(p, "\"sample\"", 8)) { s_mm_backp = 2; if (!s_rec_tier) s_rec_tier = 1; p += 8; }
                 else return 0;
             } else if (i <= RETAINED || i == RINGB || i == SAMPLE) {
                 size_t n;
@@ -342,6 +346,8 @@ static int parse_policy(const char *p) {
         p = policy_space(p, 0);
         if (*p != '\n' && *p != '\0') return 0;
     }
+    if ((s_mm_backp == 2) != ((seen & (1u << SAMPLE)) != 0u)) return 0;
+    if (s_mm_backp < 0) s_mm_backp = (s_rec_tier == 1) ? 1 : 0;
     rebuild_deny_matcher();
     return 1;
 }

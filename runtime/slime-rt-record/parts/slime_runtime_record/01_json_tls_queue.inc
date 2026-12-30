@@ -507,7 +507,7 @@ static inline void init_adaptive_mutex(pthread_mutex_t *mu) {
 #endif
 static size_t s_frame_budget = SLIME_REC_MAX_BYTES;
 static size_t s_event_budget = SIZE_MAX;
-static int s_rec_tier = 0; /* 0=complete, 1=flight_history, 2=counters */
+static int s_rec_tier = 0, s_mm_backp = -1; /* tier: 0=complete, 1=flight_history, 2=counters; backp: -1=default, 0=stop, 1=drop_oldest, 2=sample */
 static size_t s_ring_bytes = 0u;
 static size_t s_sample_every = 1u;
 static int s_compress_content = 1;

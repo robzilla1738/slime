@@ -580,11 +580,16 @@ static void enc_process_slab(const rec_slab_t *s) {
                 memcpy(&meta, p, sizeof(meta));
                 if (s_rec_tier == 1 && meta.db_err == 0 && !(h.flags & 0x10u) &&
                     (h.flags & 0x0fu) != SLIME_DB_OUTCOME_UNCERTAIN) {
-                    if ((h.event_kind == SLIME_EV_TX_PRESTATE || h.event_kind == SLIME_EV_TX_COMMIT_INTENT)
-                        && ((s_mm_snap_n++ & 255u) != 0u)) break;
-                    if (h.event_kind == SLIME_EV_CAP_CALL) break;
-                    if ((h.event_kind == SLIME_EV_HANDLE_OPEN || h.event_kind == SLIME_EV_HANDLE_CLOSE)
-                        && (meta.stmt != 0u || meta.tx != 0u)) break;
+                    int skip = ((h.event_kind == SLIME_EV_TX_PRESTATE || h.event_kind == SLIME_EV_TX_COMMIT_INTENT)
+                        && ((s_mm_snap_n++ & 255u) != 0u))
+                        || h.event_kind == SLIME_EV_CAP_CALL
+                        || ((h.event_kind == SLIME_EV_HANDLE_OPEN || h.event_kind == SLIME_EV_HANDLE_CLOSE)
+                            && (meta.stmt != 0u || meta.tx != 0u));
+                    if (skip) {
+                        uint64_t sq = s_rec_seq++;
+                        mm_note_drop(1u, (uint64_t)(h.len1 + h.len2 + 22u), sq, "flight_history_filtered");
+                        break;
+                    }
                 }
                 const uint8_t *payload = h.len1 ? (p + sizeof(meta)) : NULL;
                 const char *detail = h.len2 ? (const char *)(p + sizeof(meta) + h.len1) : NULL;

@@ -64,6 +64,7 @@ pub struct RingHeader {
     pub dropped_bytes: u64,
     pub base_ns: u64,
     pub uncovered_head_last_seq: u64,
+    pub uncovered_head_first_seq: u64,
 }
 
 impl RingHeader {
@@ -82,6 +83,7 @@ impl RingHeader {
         buf[72..80].copy_from_slice(&self.base_ns.to_le_bytes());
         buf[80..88].copy_from_slice(&self.uncovered_head_last_seq.to_le_bytes());
         buf[88..96].copy_from_slice(&self.read_pos.to_le_bytes());
+        buf[96..104].copy_from_slice(&self.uncovered_head_first_seq.to_le_bytes());
         let csum = fnv1a64(&buf[0..120]);
         buf[120..128].copy_from_slice(&csum.to_le_bytes());
         buf
@@ -110,6 +112,7 @@ impl RingHeader {
         let base_ns = u64::from_le_bytes(slot[72..80].try_into().ok()?);
         let uncovered_head_last_seq = u64::from_le_bytes(slot[80..88].try_into().ok()?);
         let read_pos = u64::from_le_bytes(slot[88..96].try_into().ok()?);
+        let uncovered_head_first_seq = u64::from_le_bytes(slot[96..104].try_into().ok()?);
         if file_len < RING_DATA_OFFSET || capacity != (file_len - RING_DATA_OFFSET) as u64 {
             return None;
         }
@@ -132,6 +135,7 @@ impl RingHeader {
             dropped_bytes,
             base_ns,
             uncovered_head_last_seq,
+            uncovered_head_first_seq,
         })
     }
 }
@@ -140,6 +144,7 @@ impl RingHeader {
 struct BatchMeta {
     start: u64,
     end: u64,
+    first_seq: u64,
     last_seq: u64,
     events: u64,
 }
@@ -170,6 +175,7 @@ impl CompactRingWriter {
             dropped_bytes: 0,
             base_ns,
             uncovered_head_last_seq: 0,
+            uncovered_head_first_seq: 0,
         };
         let mut w = Self {
             buf: vec![0u8; RING_DATA_OFFSET + capacity],
@@ -240,6 +246,11 @@ impl CompactRingWriter {
             };
             self.header.dropped_events = self.header.dropped_events.saturating_add(old.events);
             self.header.dropped_bytes = self.header.dropped_bytes.saturating_add(old.end - old.start);
+            self.header.uncovered_head_first_seq = if self.header.uncovered_head_first_seq == 0 {
+                old.first_seq
+            } else {
+                self.header.uncovered_head_first_seq.min(old.first_seq)
+            };
             self.header.uncovered_head_last_seq = self.header.uncovered_head_last_seq.max(old.last_seq);
             self.header.flags |= RING_FLAG_WRAPPED;
             self.header.flags &= !RING_FLAG_COMPLETE;
@@ -277,6 +288,7 @@ impl CompactRingWriter {
         self.batches.push_back(BatchMeta {
             start,
             end: wp,
+            first_seq: batch_first_seq,
             last_seq: batch_last_seq,
             events: events.len() as u64,
         });
@@ -532,9 +544,17 @@ pub fn recover_ring(buf: &[u8]) -> Result<RecoveredRing, String> {
 
     let uncovered_head = if header.uncovered_head_last_seq > 0 {
         Some(UncoveredRange {
-            first_seq: 1,
+            first_seq: if header.uncovered_head_first_seq > 0 {
+                header.uncovered_head_first_seq
+            } else {
+                1
+            },
             last_seq: header.uncovered_head_last_seq,
-            reason: "ring_wrap".to_owned(),
+            reason: if (header.flags & RING_FLAG_WRAPPED) != 0 {
+                "ring_wrap".to_owned()
+            } else {
+                "ring_dropped".to_owned()
+            },
             dropped_events: header.dropped_events,
             dropped_bytes: header.dropped_bytes,
         })
@@ -775,7 +795,7 @@ impl<'a> BatchDec<'a> {
                 if n > 100_000 {
                     return Err("array exceeds safety bound".to_owned());
                 }
-                let mut items = Vec::with_capacity(n);
+                let mut items = Vec::with_capacity(n.min(64));
                 for _ in 0..n {
                     items.push(self.decode_json(ctx, depth + 1)?);
                 }

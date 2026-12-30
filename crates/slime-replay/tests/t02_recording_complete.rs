@@ -477,3 +477,77 @@ fn sixty_order_loss_test_under_contention_ordered_handoff_and_compression() {
         Some("ambiguous_commit")
     );
 }
+
+#[test]
+fn round1_review_regressions_redaction_bounds_workers_and_counters() {
+    // 5a. LF-delimited HTTP request with CRLFCRLF inside body must NOT leak password=.
+    let pol = RecordPolicy::parse_toml("[record]\nmode = \"all\"\n").expect("policy");
+    let mut red = BTreeSet::new();
+    let lf_req = b"POST /login HTTP/1.1\nHost: x\nContent-Type: application/x-www-form-urlencoded\n\nuser=bob&note=a\r\n\r\n&password=Hunter2";
+    let san = String::from_utf8(pol.sanitize_request_bytes(lf_req, &mut red)).expect("utf8");
+    assert!(!san.contains("Hunter2"), "LF request leaked password: {san}");
+
+    // 5b. URL #fragment key=value pairs must be redacted without leaking tokens.
+    let mut fred = BTreeSet::new();
+    let target = pol.sanitize_request_target("/cb#access_token=FRAG_TOK_999&api_key=FRAG_KEY_888", &mut fred);
+    assert!(!target.contains("FRAG_TOK_999") && !target.contains("FRAG_KEY_888"), "{target}");
+    assert!(fred.contains("access_token") && fred.contains("api_key"), "{fred:?}");
+
+    // 6. Required raw JSON body truncation reported, dotted path recorded, max_field_bytes honored.
+    let p6 = RecordPolicy::parse_toml(
+        "[record]\nmode = \"all\"\n[limits]\nmax_field_bytes = 20\nrequired_fields = [\"note\"]\n",
+    )
+    .expect("p6");
+    let mut rec = RequestRecorder::new(p6, RequestHeader::default()).expect("rec");
+    rec.record_request_start(
+        "r1",
+        1,
+        "POST",
+        "/x",
+        b"POST /x HTTP/1.1\r\nHost: h\r\n\r\n{\"note\":\"abcdefghijklmnopqrstuvwxyz\",\"user\":{\"secret\":\"S99\"}}",
+        None,
+        10,
+    );
+    let arch = rec.finish();
+    assert!(
+        arch.header.omitted_inputs.iter().any(|s| s == "truncated:note"),
+        "expected truncated:note in {:?}",
+        arch.header.omitted_inputs
+    );
+    assert!(
+        arch.header.redacted_fields.iter().any(|s| s == "user.secret"),
+        "expected dotted user.secret in {:?}",
+        arch.header.redacted_fields
+    );
+
+    let p5 = RecordPolicy::parse_toml("[record]\nmode = \"all\"\n[limits]\nmax_field_bytes = 5\n").expect("p5");
+    let mut t5 = BTreeSet::new();
+    let bounded = p5.redact_json_bounded(&Json::s("abcdefghij"), "k", false, &mut BTreeSet::new(), &mut t5);
+    assert!(bounded.as_str().expect("str").len() <= 5, "exceeded max_field_bytes=5: {bounded:?}");
+
+    // 7a. Counters tier updates header.dropped_events & complete=false.
+    let pc = RecordPolicy::parse_toml("[record]\nmode = \"all\"\ntier = \"counters\"\n").expect("pc");
+    let mut rc = RequestRecorder::new(pc, RequestHeader::default()).expect("rc");
+    for i in 0..5 {
+        rc.push_event(RunEventKind::CapCall, 0, &format!("r{i}"), None, Some(i), None, Vec::new(), Json::obj([("v", Json::Uint(i))]));
+    }
+    assert_eq!(rc.counters().events_dropped, 5);
+    let ac = rc.finish();
+    assert!(!ac.header.complete);
+    assert_eq!(ac.header.dropped_events, 5);
+    assert!(ac.header.dropped_bytes > 0);
+
+    // 7b. WorkerEventBuffer bounds retained unique payloads & handoff propagates dropped_bytes.
+    let mut wb = WorkerEventBuffer::new(3, 4, true);
+    for i in 0..500u64 {
+        wb.push(RunEventKind::CapCall, 0, &format!("req_{i}"), None, i * 10, None, &[], Json::obj([("u", Json::Uint(i))]));
+    }
+    assert_eq!(wb.len(), 4);
+    assert!(wb.unique_payloads() <= 16, "unbounded payloads retained: {}", wb.unique_payloads());
+    assert!(wb.uncovered_head.as_ref().expect("head").dropped_bytes > 0);
+    let mut rh = RequestRecorder::new(RecordPolicy::default(), RequestHeader::default()).expect("rh");
+    handoff_workers_ordered(vec![wb], &mut rh).expect("handoff");
+    let ah = rh.finish();
+    assert!(!ah.header.complete);
+    assert!(ah.header.dropped_bytes > 0, "dropped_bytes lost in handoff");
+}

@@ -225,7 +225,8 @@ pub fn ir_referenced_symbols(llvm_ir: &str) -> BTreeSet<&str> {
     refs
 }
 
-/// Returns `true` iff `llvm_ir` references a recordable effect capability or recorder hook.
+/// Returns `true` iff `llvm_ir` references a recordable effect capability,
+/// task/sync primitive, or recorder hook.
 pub fn ir_uses_recordable_effect(llvm_ir: &str) -> bool {
     let syms = ir_referenced_symbols(llvm_ir);
     const PREFIXES: &[&str] = &[
@@ -241,6 +242,10 @@ pub fn ir_uses_recordable_effect(llvm_ir: &str) -> bool {
         "slime_cap_process_",
         "slime_cap_clock_",
         "slime_cap_desktop_",
+        "slime_task_",
+        "slime_chan_",
+        "slime_lock_",
+        "slime_par_for_reduce",
         "slime_record_",
         "slime_runtime_record_",
         "slime_ckpt_",
@@ -250,6 +255,17 @@ pub fn ir_uses_recordable_effect(llvm_ir: &str) -> bool {
             .next()
             .is_some_and(|sym| sym.starts_with(p))
     })
+}
+
+/// Returns `true` iff `llvm_ir` or `harness_c` requires the recording runtime.
+pub fn should_enable_recording(llvm_ir: &str, harness_c: Option<&str>) -> bool {
+    ir_uses_recordable_effect(llvm_ir)
+        || harness_c.is_some_and(|h| {
+            h.contains("slime_record_")
+                || h.contains("slime_runtime_record_")
+                || h.contains("slime_ckpt_")
+                || h.contains("slime_cap_")
+        })
 }
 
 /// Like [`compile_native_staged`], with optional parallel LLVM code generation.
@@ -304,7 +320,7 @@ pub fn compile_native_with_units(
     let uses_http_ffi =
         uses_cap_http || uses_cap_ws || has_prefix("slime_http_v1_") || has_prefix("slime_ws_v1_");
     // Erase unreachable recording/checkpoint machinery in pure programs that
-    // use no recordable effect (and no harness calling recorder hooks).
+    // use no recordable effect, task sync primitive, or harness recorder hook.
     let uses_recordable_effect = uses_cap_net
         || uses_cap_db
         || uses_cap_fs
@@ -313,6 +329,7 @@ pub fn compile_native_with_units(
         || uses_cap_process
         || uses_cap_clock
         || uses_cap_desktop
+        || uses_tasks
         || has_prefix("slime_record_")
         || has_prefix("slime_runtime_record_")
         || has_prefix("slime_ckpt_")

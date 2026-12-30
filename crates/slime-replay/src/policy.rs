@@ -350,6 +350,16 @@ impl RecordPolicy {
         redacted_out: &mut BTreeSet<String>,
     ) -> Vec<(String, String)> {
         let mut truncated = BTreeSet::new();
+        self.redact_headers_bounded(headers, redacted_out, &mut truncated)
+    }
+
+    /// Redacts header pairs and reports truncated header keys at collection time.
+    pub fn redact_headers_bounded(
+        &self,
+        headers: &[(String, String)],
+        redacted_out: &mut BTreeSet<String>,
+        truncated_out: &mut BTreeSet<String>,
+    ) -> Vec<(String, String)> {
         headers
             .iter()
             .map(|(k, v)| {
@@ -357,7 +367,7 @@ impl RecordPolicy {
                     redacted_out.insert(k.to_ascii_lowercase());
                     (k.clone(), REDACTED_MARKER.to_owned())
                 } else {
-                    (k.clone(), self.bound_string(k, v, &mut truncated))
+                    (k.clone(), self.bound_string(k, v, truncated_out))
                 }
             })
             .collect()
@@ -405,7 +415,7 @@ impl RecordPolicy {
                         self.is_denied(k) || self.is_denied(&path)
                     };
                     if blocked {
-                        redacted_out.insert(k.to_ascii_lowercase());
+                        redacted_out.insert(path.to_ascii_lowercase());
                         out.insert(k.clone(), Json::s(REDACTED_MARKER));
                     } else {
                         out.insert(
@@ -459,7 +469,7 @@ impl RecordPolicy {
         let name = if key.is_empty() { "body" } else { key };
         truncated_out.insert(name.to_ascii_lowercase());
         if limit <= TRUNCATED_SUFFIX.len() {
-            return TRUNCATED_SUFFIX.to_owned();
+            return TRUNCATED_SUFFIX[..limit].to_owned();
         }
         let mut end = limit - TRUNCATED_SUFFIX.len();
         while end > 0 && !s.is_char_boundary(end) {
@@ -491,7 +501,18 @@ impl RecordPolicy {
         };
         if let Some(f) = frag {
             let decoded = percent_decode_lossy(f);
-            if looks_like_credential(&decoded) {
+            if f.contains('=') {
+                let mut f_out = String::with_capacity(f.len());
+                self.redact_kv_pairs(f, redacted_out, &mut f_out);
+                if looks_like_credential(&percent_decode_lossy(&f_out)) {
+                    redacted_out.insert("fragment".to_owned());
+                    out.push('#');
+                    out.push_str(REDACTED_MARKER);
+                } else {
+                    out.push('#');
+                    out.push_str(&f_out);
+                }
+            } else if looks_like_credential(&decoded) {
                 redacted_out.insert("fragment".to_owned());
                 out.push('#');
                 out.push_str(REDACTED_MARKER);
@@ -510,6 +531,16 @@ impl RecordPolicy {
         out: &mut String,
     ) {
         let mut truncated = BTreeSet::new();
+        self.redact_kv_pairs_bounded(encoded, redacted_out, &mut truncated, out);
+    }
+
+    fn redact_kv_pairs_bounded(
+        &self,
+        encoded: &str,
+        redacted_out: &mut BTreeSet<String>,
+        truncated_out: &mut BTreeSet<String>,
+        out: &mut String,
+    ) {
         for (idx, part) in encoded.split('&').enumerate() {
             if idx > 0 {
                 out.push('&');
@@ -533,7 +564,7 @@ impl RecordPolicy {
             } else {
                 out.push_str(raw_k);
                 out.push('=');
-                out.push_str(&self.bound_string(&decoded_k, raw_v, &mut truncated));
+                out.push_str(&self.bound_string(&decoded_k, raw_v, truncated_out));
             }
         }
     }
@@ -544,6 +575,17 @@ impl RecordPolicy {
         raw: &[u8],
         redacted_out: &mut BTreeSet<String>,
     ) -> Vec<u8> {
+        let mut truncated = BTreeSet::new();
+        self.sanitize_request_bytes_bounded(raw, redacted_out, &mut truncated)
+    }
+
+    /// Sanitizes raw HTTP-like request bytes and records both redacted and truncated keys.
+    pub fn sanitize_request_bytes_bounded(
+        &self,
+        raw: &[u8],
+        redacted_out: &mut BTreeSet<String>,
+        truncated_out: &mut BTreeSet<String>,
+    ) -> Vec<u8> {
         let Ok(text) = std::str::from_utf8(raw) else {
             // Opaque binary bodies are redacted unless explicitly allowlisted.
             if self.allow_fields.contains("raw_body") {
@@ -552,16 +594,20 @@ impl RecordPolicy {
             redacted_out.insert("raw_body".to_owned());
             return REDACTED_MARKER.as_bytes().to_vec();
         };
-        let sep = if text.contains("\r\n\r\n") { "\r\n\r\n" } else { "\n\n" };
-        let line_sep = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let sep = match (text.find("\r\n\r\n"), text.find("\n\n")) {
+            (Some(a), Some(b)) if a <= b => "\r\n\r\n",
+            (Some(_), Some(_)) => "\n\n",
+            (Some(_), None) => "\r\n\r\n",
+            _ => "\n\n",
+        };
         let (head, body) = match text.split_once(sep) {
             Some((h, b)) => (h, Some(b)),
             None => (text, None),
         };
+        let line_sep = if head.contains("\r\n") { "\r\n" } else { "\n" };
         let mut lines = head.split(line_sep);
         let mut out = String::new();
         let mut is_form_urlencoded = false;
-        let mut truncated = BTreeSet::new();
         if let Some(first) = lines.next() {
             let mut parts = first.splitn(3, ' ');
             match (parts.next(), parts.next(), parts.next()) {
@@ -596,7 +642,7 @@ impl RecordPolicy {
                     if v.len() > limit {
                         out.push_str(k);
                         out.push_str(": ");
-                        out.push_str(&self.bound_string(k, v, &mut truncated));
+                        out.push_str(&self.bound_string(k, v, truncated_out));
                         continue;
                     }
                 }
@@ -608,19 +654,25 @@ impl RecordPolicy {
             let trimmed = b.trim();
             if trimmed.starts_with('{') || trimmed.starts_with('[') {
                 if let Ok(parsed) = crate::mini_json::parse(trimmed) {
-                    let red = self.redact_json(&parsed, "", redacted_out);
+                    let red = self.redact_json_bounded(
+                        &parsed,
+                        "",
+                        true,
+                        redacted_out,
+                        truncated_out,
+                    );
                     out.push_str(&red.to_compact());
                 } else {
                     redacted_out.insert("body".to_owned());
                     out.push_str(REDACTED_MARKER);
                 }
             } else if is_form_urlencoded || looks_like_form_body(trimmed) {
-                self.redact_kv_pairs(trimmed, redacted_out, &mut out);
+                self.redact_kv_pairs_bounded(trimmed, redacted_out, truncated_out, &mut out);
             } else if looks_like_credential(trimmed) {
                 redacted_out.insert("body".to_owned());
                 out.push_str(REDACTED_MARKER);
             } else {
-                out.push_str(&self.bound_string("body", b, &mut truncated));
+                out.push_str(&self.bound_string("body", b, truncated_out));
             }
         }
         out.into_bytes()

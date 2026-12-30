@@ -631,7 +631,7 @@ pub(crate) fn build_native_harness(
 }
 
 pub(crate) fn inject_native_runtime_init(harness: String, llvm_ir: &str, record: bool) -> String {
-    let record = record && slime_llvm::driver::ir_uses_recordable_effect(llvm_ir);
+    let record = record && slime_llvm::driver::should_enable_recording(llvm_ir, Some(&harness));
     let uses_process = slime_llvm::driver::ir_referenced_symbols(llvm_ir)
         .range("slime_cap_process_"..)
         .next()
