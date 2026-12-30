@@ -390,18 +390,6 @@ fn contract_examples_positive_negative_and_wasm_diagnostics() {
     for ex in runnable {
         for backend in ["vm", "jit", "native"] {
             let out = slime_cmd(&["run", ex, "--no-record", "--backend", backend]);
-            if ex == "contracts/examples/pos_chan_wait.slime" && backend == "vm" {
-                assert!(
-                    !out.status.success(),
-                    "VM unexpectedly executed parked wait op {ex}"
-                );
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                assert!(
-                    stderr.contains("E0426"),
-                    "expected E0426 on VM for {ex}, got:\n{stderr}"
-                );
-                continue;
-            }
             assert!(
                 out.status.success(),
                 "run failed for {ex} on {backend}\n{}\n{}",
@@ -593,12 +581,12 @@ pub fn main() {
     );
 
     for (path, backends) in [
-        (&starve, &["jit", "native"][..]),
-        (&many, &["jit", "native"][..]),
-        (&sandwiched, &["jit", "native"][..]),
-        (&nested, &["jit", "native"][..]),
+        (&starve, &["vm", "jit", "native"][..]),
+        (&many, &["vm", "jit", "native"][..]),
+        (&sandwiched, &["vm", "jit", "native"][..]),
+        (&nested, &["vm", "jit", "native"][..]),
         (&types, &["vm", "jit", "native"][..]),
-        (&str_wait, &["jit", "native"][..]),
+        (&str_wait, &["vm", "jit", "native"][..]),
     ] {
         let p = path.to_str().expect("utf8 path");
         for backend in backends {
@@ -656,7 +644,7 @@ pub fn main() {
     );
 
     let cp = cancel.to_str().expect("utf8 path");
-    for backend in ["jit", "native"] {
+    for backend in ["vm", "jit", "native"] {
         let out = slime_cmd(&["run", cp, "--no-record", "--backend", backend]);
         assert!(!out.status.success(), "cancel test unexpectedly succeeded on {backend}");
         let err = String::from_utf8_lossy(&out.stderr);
@@ -665,7 +653,7 @@ pub fn main() {
 
     let bp = buf_refill.to_str().expect("utf8 path");
     for trial in 0..10 {
-        for backend in ["jit", "native"] {
+        for backend in ["vm", "jit", "native"] {
             let out = slime_cmd(&["run", bp, "--no-record", "--backend", backend]);
             assert!(
                 out.status.success(),

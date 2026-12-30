@@ -248,4 +248,40 @@ pub fn main() -> i32 {
         let (ok_bad, res_bad) = check_json(&bad_req);
         assert!(!ok_bad && res_bad.contains("unsupported edition"), "got {res_bad}");
     }
+
+    #[test]
+    fn runs_parked_waits_without_e0426() {
+        let forever = include_str!("../../../docs/v0.1.0/evidence/0.0.10/forever.slime");
+        let (ok, res) = run_json(&req(forever));
+        assert!(ok, "forever.slime failed in slime-wasm: {res}");
+        assert!(res.contains("\"stdout\":\"42\\n\""), "unexpected stdout: {res}");
+        assert!(!res.contains("E0426"), "unexpected E0426: {res}");
+
+        let lock_and_chan = r#"
+pub fn main() -> u64 {
+    let ch: Chan<u64> = Chan.rendezvous()
+    let lk: Lock<u64> = Lock.new(0u64)
+    tasks {
+        spawn {
+            let _ = lk.with(|mut v| {
+                let got = match ch.recv_wait(18446744073709551615u64) {
+                    RecvWaitResult.Item(x) => x,
+                    _ => 0u64,
+                }
+                v = got
+                got.to_i64()
+            })
+        }
+        spawn {
+            let _ = ch.send_wait(42u64, 18446744073709551615u64)
+        }
+    }
+    lk.with(|mut v| v.to_i64()).to_u64()
+}
+"#;
+        let (ok2, res2) = run_json(&req(lock_and_chan));
+        assert!(ok2, "rendezvous+lock failed in slime-wasm: {res2}");
+        assert!(res2.contains("\"value\":\"42\""), "unexpected value: {res2}");
+        assert!(!res2.contains("E0426"), "unexpected E0426: {res2}");
+    }
 }

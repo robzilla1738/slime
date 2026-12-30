@@ -93,9 +93,6 @@ impl<'m> Vm<'m> {
             self.needs_parking = self.module.functions.iter().any(requires_parking);
             self.checked_module = self.module;
         }
-        if self.needs_parking {
-            return Err(parked_task_error());
-        }
         self.call_with_tracer_ref(func_id, args, caps, &mut tracer)
     }
     pub(crate) fn call_with_tracer_ref(
