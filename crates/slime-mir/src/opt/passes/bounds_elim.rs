@@ -476,8 +476,14 @@ fn eliminate_in_function(f: &mut Function) -> bool {
                     step_stmt_env(stmt, &bounds, &borrowed, &mut env, &mut local_preds);
                 }
                 _ => {
-                    // Any mutating/effectful statement conservatively clears proved assert locals if affected.
-                    if matches!(stmt, Statement::Swap { .. } | Statement::Drop { .. } | Statement::StorageLive { .. } | Statement::StorageDead { .. } | Statement::CapabilityCall { .. } | Statement::TableRetainMut { .. } | Statement::ColumnsRetainMut { .. } | Statement::TablePairMut { .. } | Statement::TableForEachPairMut { .. } | Statement::ColumnsWithAt { .. }) {
+                    // Only pure, non-mutating statements preserve previously proved assert locals.
+                    if !matches!(
+                        stmt,
+                        Statement::Nop { .. }
+                            | Statement::Print { .. }
+                            | Statement::WriteGlobal { .. }
+                            | Statement::Assert { .. }
+                    ) {
                         proved_asserts.clear();
                     }
                     step_stmt_env(stmt, &bounds, &borrowed, &mut env, &mut local_preds);

@@ -62,7 +62,8 @@ fn real_apps_optimize_with_zero_mismatches_and_at_least_95pct_proved() {
     let mut skipped: Vec<(String, String)> = Vec::new();
     let mut total_fns = 0usize;
     let mut proved_fns = 0usize;
-    let mut all_fallbacks: Vec<(String, String, String)> = Vec::new();
+    let mut all_fallbacks: Vec<(String, String, usize, String)> = Vec::new();
+    let mut method_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut per_pass_totals: BTreeMap<String, (u64, u64, usize, usize, usize)> = BTreeMap::new();
 
     for rel in apps {
@@ -114,11 +115,22 @@ fn real_apps_optimize_with_zero_mismatches_and_at_least_95pct_proved() {
                 for (fname, outcome) in &report.function_outcomes {
                     total_fns += 1;
                     match outcome {
-                        FunctionProofOutcome::Unchanged | FunctionProofOutcome::Proved { .. } => {
+                        FunctionProofOutcome::Unchanged => {
+                            *method_counts.entry("Unchanged".into()).or_insert(0) += 1;
                             proved_fns += 1;
                         }
-                        FunctionProofOutcome::FallbackTested { reason, .. } => {
-                            all_fallbacks.push((rel.into(), fname.clone(), reason.clone()));
+                        FunctionProofOutcome::Proved { method } => {
+                            *method_counts.entry(format!("Proved({})", method.as_str())).or_insert(0) += 1;
+                            proved_fns += 1;
+                        }
+                        FunctionProofOutcome::FallbackTested { samples, reason } => {
+                            let label = if *samples == 0 {
+                                "FallbackTested(samples=0)".into()
+                            } else {
+                                "FallbackTested(fuzzed)".into()
+                            };
+                            *method_counts.entry(label).or_insert(0) += 1;
+                            all_fallbacks.push((rel.into(), fname.clone(), *samples, reason.clone()));
                         }
                         FunctionProofOutcome::Rejected { detail } => {
                             panic!("unexpected rejection in {rel}::{fname}: {detail}");
@@ -149,11 +161,12 @@ fn real_apps_optimize_with_zero_mismatches_and_at_least_95pct_proved() {
         skipped.len(),
         all_fallbacks.len()
     );
+    println!("B03_METHOD_COUNTS: {:?}", method_counts);
     for (app, reason) in &skipped {
         println!("B03_SKIPPED: {app} ({reason})");
     }
-    for (app, fname, reason) in &all_fallbacks {
-        println!("B03_FALLBACK: {app}::{fname} ({reason})");
+    for (app, fname, samples, reason) in &all_fallbacks {
+        println!("B03_FALLBACK: {app}::{fname} (samples={samples}; {reason})");
     }
     for (pass, (opt_us, ver_us, changed, proved, fb)) in &per_pass_totals {
         println!(

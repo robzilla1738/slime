@@ -53,9 +53,34 @@ impl SymState {
     }
 
     fn read_local(&self, arena: &mut SymArena, f: &Function, lid: LocalId) -> SymId {
+        // Never return a stale borrow-time snapshot: resolve live target value for tracked refs!
+        if let Some(target) = self.refs.get(&lid) {
+            let inner = match target {
+                CellTarget::Local(tl) if *tl != lid => self
+                    .locals
+                    .get(tl)
+                    .copied()
+                    .unwrap_or_else(|| self.uninit_sym(arena, f, *tl)),
+                CellTarget::Heap(hid) => self.heap.get(hid).copied().unwrap_or_else(|| {
+                    arena.intern(SymExpr::Opaque {
+                        id: 2_000_000 + *hid,
+                        label: format!("uninit_heap:{hid}"),
+                    })
+                }),
+                CellTarget::Local(tl) => self.uninit_sym(arena, f, *tl),
+            };
+            return arena.intern(SymExpr::Aggregate {
+                tag: "ref_val".into(),
+                elems: vec![inner],
+            });
+        }
         if let Some(&v) = self.locals.get(&lid) {
             return v;
         }
+        self.uninit_sym(arena, f, lid)
+    }
+
+    fn uninit_sym(&self, arena: &mut SymArena, f: &Function, lid: LocalId) -> SymId {
         let tk = f
             .locals
             .get(lid.index())
@@ -65,6 +90,71 @@ impl SymState {
             id: 1_000_000 + lid.0,
             label: format!("uninit:{}:{tk}", lid.0),
         })
+    }
+
+    fn invalidate_ref_targets(&mut self, arena: &mut SymArena, f: &Function, tag: &str) {
+        let targets: Vec<CellTarget> = self.refs.values().cloned().collect();
+        for target in targets {
+            let tok = arena.intern(SymExpr::CallResult {
+                callee_id: 0xffff_ffec,
+                callee_name: tag.to_owned(),
+                args: Vec::new(),
+                epoch: self.effect_epoch,
+                ty_key: match target {
+                    CellTarget::Local(lid) => f
+                        .locals
+                        .get(lid.index())
+                        .map(|l| type_key(&l.ty))
+                        .unwrap_or_else(|| "unit".into()),
+                    CellTarget::Heap(_) => "heap".into(),
+                },
+            });
+            match target {
+                CellTarget::Local(lid) => {
+                    self.locals.insert(lid, tok);
+                }
+                CellTarget::Heap(hid) => {
+                    self.heap.insert(hid, tok);
+                }
+            }
+        }
+    }
+
+    fn invalidate_arg_refs(&mut self, arena: &mut SymArena, f: &Function, args: &[Operand], tag: &str) {
+        for a in args {
+            let (Operand::Copy(p) | Operand::Move(p)) = a else {
+                continue;
+            };
+            if !p.is_plain_local() {
+                continue;
+            }
+            let Some(target) = self.refs.get(&p.local).cloned() else {
+                continue;
+            };
+            let tk = match target {
+                CellTarget::Local(lid) => f
+                    .locals
+                    .get(lid.index())
+                    .map(|l| type_key(&l.ty))
+                    .unwrap_or_else(|| "unit".into()),
+                CellTarget::Heap(_) => "heap".into(),
+            };
+            let tok = arena.intern(SymExpr::CallResult {
+                callee_id: 0xffff_ffeb,
+                callee_name: tag.to_owned(),
+                args: Vec::new(),
+                epoch: self.effect_epoch,
+                ty_key: tk,
+            });
+            match target {
+                CellTarget::Local(lid) => {
+                    self.locals.insert(lid, tok);
+                }
+                CellTarget::Heap(hid) => {
+                    self.heap.insert(hid, tok);
+                }
+            }
+        }
     }
 
     fn read_place(&mut self, arena: &mut SymArena, f: &Function, place: &Place) -> Option<SymId> {
@@ -78,8 +168,11 @@ impl SymState {
                     CellTarget::Heap(hid) => self.heap.get(&hid).copied(),
                 };
             }
-            let base = self.read_local(arena, f, place.local);
-            return Some(arena.intern(SymExpr::Extract { base, idx: 0xffff_0000 }));
+            // Unmapped deref: cannot prove aliasing soundly.
+            return None;
+        }
+        if place.projections.iter().any(|p| matches!(p, Projection::Deref)) {
+            return None;
         }
         let mut cur = self.read_local(arena, f, place.local);
         for proj in &place.projections {
@@ -91,9 +184,7 @@ impl SymState {
                     let idx = self.read_local(arena, f, *idx_local);
                     cur = arena.intern(SymExpr::Index { base: cur, idx });
                 }
-                Projection::Deref => {
-                    cur = arena.intern(SymExpr::Extract { base: cur, idx: 0xffff_0000 });
-                }
+                Projection::Deref => return None,
                 Projection::Downcast(v) => {
                     cur = arena.intern(SymExpr::Extract { base: cur, idx: 0x8000_0000 | *v });
                 }
@@ -102,24 +193,30 @@ impl SymState {
         Some(cur)
     }
 
-    fn write_place(&mut self, arena: &mut SymArena, f: &Function, place: &Place, val: SymId) {
+    fn write_place(&mut self, arena: &mut SymArena, f: &Function, place: &Place, val: SymId) -> bool {
         if place.projections.is_empty() {
             self.refs.remove(&place.local);
             self.locals.insert(place.local, val);
-            return;
+            return true;
         }
         if matches!(place.projections.as_slice(), [Projection::Deref]) {
             if let Some(target) = self.refs.get(&place.local).cloned() {
                 match target {
                     CellTarget::Local(lid) => {
+                        self.refs.remove(&lid);
                         self.locals.insert(lid, val);
                     }
                     CellTarget::Heap(hid) => {
                         self.heap.insert(hid, val);
                     }
                 }
-                return;
+                return true;
             }
+            // Unmapped deref write could alias any live local/heap cell.
+            return false;
+        }
+        if place.projections.iter().any(|p| matches!(p, Projection::Deref)) {
+            return false;
         }
         // Projected write encodes symbolic index values rather than raw LocalId names.
         let prev = self.locals.get(&place.local).copied().unwrap_or_else(|| arena.unit());
@@ -127,7 +224,7 @@ impl SymState {
         let mut elems = vec![prev, val];
         for pr in &place.projections {
             match pr {
-                Projection::Deref => tag_parts.push("D".to_owned()),
+                Projection::Deref => return false,
                 Projection::Field(i) => tag_parts.push(format!("F{i}")),
                 Projection::Downcast(c) => tag_parts.push(format!("C{c}")),
                 Projection::Index(il) => {
@@ -142,6 +239,7 @@ impl SymState {
             elems,
         });
         self.locals.insert(place.local, updated);
+        true
     }
 
     fn read_operand(&mut self, arena: &mut SymArena, f: &Function, op: &Operand) -> Option<SymId> {
@@ -197,6 +295,7 @@ fn should_expand_callee(callee: &Function, is_after: bool, depth: usize) -> bool
         || callee.extern_c.is_some()
         || !callee.call_cleanup.is_empty()
         || !callee.trap_cleanup.is_empty()
+        || callee.locals.iter().any(|l| l.ty.is_scoped_borrow())
     {
         return false;
     }
@@ -205,9 +304,18 @@ fn should_expand_callee(callee: &Function, is_after: bool, depth: usize) -> bool
     if is_after && (callee.name.starts_with("__cold_outline_") || callee.name.contains("__spec_")) {
         return true;
     }
-    callee.blocks.len() == 1
-        && callee.blocks[0].stmts.len() <= 24
-        && !callee.locals.iter().any(|l| l.ty.is_scoped_borrow())
+    callee.blocks.len() == 1 && callee.blocks[0].stmts.len() <= 24
+}
+
+#[derive(Clone, Debug)]
+struct SymExit {
+    path: SymId,
+    outcome: SymOutcome,
+    heap: BTreeMap<u32, SymId>,
+    next_heap: u32,
+    global_epoch: u32,
+    effect_epoch: u32,
+    next_opaque: u32,
 }
 
 /// Symbolically executes `f` from its entry block with exact trap/event/drop semantics.
@@ -260,7 +368,9 @@ pub fn execute_function_sym(
     if !ok || out.is_empty() {
         None
     } else {
-        Some(SymSummary { paths: out })
+        Some(SymSummary {
+            paths: out.into_iter().map(|e| (e.path, e.outcome)).collect(),
+        })
     }
 }
 
@@ -269,7 +379,7 @@ fn emit_trap(
     trap_cond: SymId,
     code: TrapCode,
     arena: &mut SymArena,
-    out: &mut Vec<(SymId, SymOutcome)>,
+    out: &mut Vec<SymExit>,
 ) -> Option<SymId> {
     if arena.is_unsat_under(state.path, trap_cond) {
         return Some(state.path);
@@ -278,13 +388,18 @@ fn emit_trap(
     if out.len() >= MAX_PATHS {
         return None;
     }
-    out.push((
-        trap_path,
-        SymOutcome::Trap {
+    out.push(SymExit {
+        path: trap_path,
+        outcome: SymOutcome::Trap {
             code,
             events: state.events.clone(),
         },
-    ));
+        heap: state.heap.clone(),
+        next_heap: state.next_heap,
+        global_epoch: state.global_epoch,
+        effect_epoch: state.effect_epoch,
+        next_opaque: state.next_opaque,
+    });
     let not_trap = arena.make_not(trap_cond);
     let cont_path = arena.make_and(state.path, not_trap);
     if matches!(arena.get(cont_path), SymExpr::Const(SymConst::Bool(false))) {
@@ -333,7 +448,7 @@ fn run_block(
     is_after: bool,
     expand_calls: bool,
     depth: usize,
-    out: &mut Vec<(SymId, SymOutcome)>,
+    out: &mut Vec<SymExit>,
     ok: &mut bool,
 ) {
     if !*ok || out.len() >= MAX_PATHS {
@@ -429,8 +544,12 @@ fn run_block(
                         epoch: state.effect_epoch,
                         ty_key: tk,
                     });
-                    state.write_place(arena, f, d, res);
+                    if !state.write_place(arena, f, d, res) {
+                        *ok = false;
+                        return;
+                    }
                 }
+                state.invalidate_arg_refs(arena, f, args, &format!("cap:{cap}.{method}"));
             }
             Statement::Swap { a, b, .. } => {
                 let (Some(va), Some(vb)) = (
@@ -440,22 +559,72 @@ fn run_block(
                     *ok = false;
                     return;
                 };
-                state.write_place(arena, f, a, vb);
-                state.write_place(arena, f, b, va);
+                if !state.write_place(arena, f, a, vb) || !state.write_place(arena, f, b, va) {
+                    *ok = false;
+                    return;
+                }
             }
             Statement::Assign { place, rvalue, .. } => {
                 if !eval_assign(module, f, place, rvalue, &mut state, arena, out, ok) {
                     return;
                 }
             }
-            // Collection mutations are modeled as exact ordered effect tokens.
+            // Collection mutations are modeled exhaustively with every operand and metadata flag.
             other => {
-                let kind = format!("{other:?}");
-                let tag = kind.split('{').next().unwrap_or("stmt").trim().to_owned();
                 state.effect_epoch += 1;
-                let mut args = Vec::new();
-                collect_stmt_sym_args(other, &mut state, arena, f, &mut args);
-                state.events.push(SymEvent::MemEffect { kind: tag, args });
+                let epoch = state.effect_epoch;
+                let encoded = {
+                    let mut read_p = |a: &mut SymArena, p: &Place| state.read_place(a, f, p);
+                    encode_other_stmt(other, arena, f, &mut read_p)
+                };
+                let Some(eff) = encoded else {
+                    *ok = false;
+                    return;
+                };
+                if eff.invokes_callback {
+                    state.global_epoch += 1;
+                    state.invalidate_ref_targets(arena, f, &eff.tag);
+                }
+                state.events.push(SymEvent::MemEffect {
+                    kind: eff.tag.clone(),
+                    args: eff.args.clone(),
+                });
+                if let Some(cp) = eff.mut_place {
+                    let tk = f
+                        .locals
+                        .get(cp.local.index())
+                        .map(|l| type_key(&l.ty))
+                        .unwrap_or_else(|| "unit".into());
+                    let tok = arena.intern(SymExpr::CallResult {
+                        callee_id: 0xffff_ffed,
+                        callee_name: format!("mut:{}", eff.tag),
+                        args: eff.args.clone(),
+                        epoch,
+                        ty_key: tk,
+                    });
+                    if !state.write_place(arena, f, cp, tok) {
+                        *ok = false;
+                        return;
+                    }
+                }
+                if let Some(d) = eff.dst {
+                    let tk = f
+                        .locals
+                        .get(d.local.index())
+                        .map(|l| type_key(&l.ty))
+                        .unwrap_or_else(|| "unit".into());
+                    let tok = arena.intern(SymExpr::CallResult {
+                        callee_id: 0xffff_ffef,
+                        callee_name: eff.tag,
+                        args: eff.args,
+                        epoch,
+                        ty_key: tk,
+                    });
+                    if !state.write_place(arena, f, d, tok) {
+                        *ok = false;
+                        return;
+                    }
+                }
             }
         }
     }
@@ -557,20 +726,44 @@ fn run_block(
                                 &mut callee_ok,
                             );
                             if callee_ok && !callee_out.is_empty() {
-                                for (cp, outcome) in callee_out {
-                                    match outcome {
+                                for exit in callee_out {
+                                    match exit.outcome {
                                         SymOutcome::Trap { code, events } => {
-                                            out.push((cp, SymOutcome::Trap { code, events }));
+                                            out.push(SymExit {
+                                                path: exit.path,
+                                                outcome: SymOutcome::Trap { code, events },
+                                                heap: exit.heap,
+                                                next_heap: exit.next_heap,
+                                                global_epoch: exit.global_epoch,
+                                                effect_epoch: exit.effect_epoch,
+                                                next_opaque: exit.next_opaque,
+                                            });
                                         }
                                         SymOutcome::Unreachable { events } => {
-                                            out.push((cp, SymOutcome::Unreachable { events }));
+                                            out.push(SymExit {
+                                                path: exit.path,
+                                                outcome: SymOutcome::Unreachable { events },
+                                                heap: exit.heap,
+                                                next_heap: exit.next_heap,
+                                                global_epoch: exit.global_epoch,
+                                                effect_epoch: exit.effect_epoch,
+                                                next_opaque: exit.next_opaque,
+                                            });
                                         }
                                         SymOutcome::Return { value, events } => {
                                             let mut ns = state.clone();
-                                            ns.path = cp;
+                                            ns.path = exit.path;
                                             ns.events = events;
+                                            ns.heap = exit.heap;
+                                            ns.next_heap = exit.next_heap;
+                                            ns.global_epoch = exit.global_epoch;
+                                            ns.effect_epoch = exit.effect_epoch;
+                                            ns.next_opaque = exit.next_opaque;
                                             if let Some(d) = dst {
-                                                ns.write_place(arena, f, d, value);
+                                                if !ns.write_place(arena, f, d, value) {
+                                                    *ok = false;
+                                                    return;
+                                                }
                                             }
                                             run_block(
                                                 module,
@@ -617,13 +810,17 @@ fn run_block(
                     .unwrap_or_else(|| "unit".into());
                 let res = arena.intern(SymExpr::CallResult {
                     callee_id: cid,
-                    callee_name: cname,
+                    callee_name: cname.clone(),
                     args: sargs,
                     epoch: state.effect_epoch,
                     ty_key: tk,
                 });
-                state.write_place(arena, f, d, res);
+                if !state.write_place(arena, f, d, res) {
+                    *ok = false;
+                    return;
+                }
             }
+            state.invalidate_arg_refs(arena, f, args, &cname);
             let _ = FuncId(cid);
             run_block(module, f, *next, state, arena, is_after, expand_calls, depth, out, ok);
         }
@@ -632,30 +829,45 @@ fn run_block(
                 *ok = false;
                 return;
             };
-            out.push((
-                state.path,
-                SymOutcome::Return {
+            out.push(SymExit {
+                path: state.path,
+                outcome: SymOutcome::Return {
                     value: v,
                     events: state.events,
                 },
-            ));
+                heap: state.heap,
+                next_heap: state.next_heap,
+                global_epoch: state.global_epoch,
+                effect_epoch: state.effect_epoch,
+                next_opaque: state.next_opaque,
+            });
         }
         Terminator::Trap { code, .. } => {
-            out.push((
-                state.path,
-                SymOutcome::Trap {
+            out.push(SymExit {
+                path: state.path,
+                outcome: SymOutcome::Trap {
                     code: *code,
                     events: state.events,
                 },
-            ));
+                heap: state.heap,
+                next_heap: state.next_heap,
+                global_epoch: state.global_epoch,
+                effect_epoch: state.effect_epoch,
+                next_opaque: state.next_opaque,
+            });
         }
         Terminator::Unreachable { .. } => {
-            out.push((
-                state.path,
-                SymOutcome::Unreachable {
+            out.push(SymExit {
+                path: state.path,
+                outcome: SymOutcome::Unreachable {
                     events: state.events,
                 },
-            ));
+                heap: state.heap,
+                next_heap: state.next_heap,
+                global_epoch: state.global_epoch,
+                effect_epoch: state.effect_epoch,
+                next_opaque: state.next_opaque,
+            });
         }
     }
 }
@@ -668,32 +880,60 @@ fn eval_assign(
     rvalue: &Rvalue,
     state: &mut SymState,
     arena: &mut SymArena,
-    out: &mut Vec<(SymId, SymOutcome)>,
+    out: &mut Vec<SymExit>,
     ok: &mut bool,
 ) -> bool {
+    let dst_is_ref = place.is_plain_local()
+        && matches!(
+            f.locals.get(place.local.index()).map(|l| &l.ty),
+            Some(Type::Ref { .. })
+        );
     let val = match rvalue {
-        Rvalue::Use(op) => match state.read_operand(arena, f, op) {
-            Some(v) => v,
-            None => {
+        Rvalue::Use(op) => {
+            if let Operand::Copy(src) | Operand::Move(src) = op {
+                if src.is_plain_local() {
+                    if let Some(target) = state.refs.get(&src.local).cloned() {
+                        if !place.is_plain_local() {
+                            *ok = false;
+                            return false;
+                        }
+                        if matches!(op, Operand::Move(_)) {
+                            state.refs.remove(&src.local);
+                        }
+                        state.locals.remove(&place.local);
+                        state.refs.insert(place.local, target);
+                        return true;
+                    }
+                    if dst_is_ref {
+                        // Copying an untracked reference cannot be modeled soundly.
+                        *ok = false;
+                        return false;
+                    }
+                } else if dst_is_ref {
+                    *ok = false;
+                    return false;
+                }
+            } else if dst_is_ref {
                 *ok = false;
                 return false;
             }
-        },
+            match state.read_operand(arena, f, op) {
+                Some(v) => v,
+                None => {
+                    *ok = false;
+                    return false;
+                }
+            }
+        }
         Rvalue::Borrow { place: src, .. } => {
             if src.is_plain_local() && place.is_plain_local() {
+                state.locals.remove(&place.local);
                 state.refs.insert(place.local, CellTarget::Local(src.local));
-                let v = state.read_local(arena, f, src.local);
-                state.locals.insert(place.local, v);
                 return true;
             }
-            let Some(sv) = state.read_place(arena, f, src) else {
-                *ok = false;
-                return false;
-            };
-            arena.intern(SymExpr::Aggregate {
-                tag: "borrow".into(),
-                elems: vec![sv],
-            })
+            // Projected or complex borrows cannot be tracked soundly without full alias sets.
+            *ok = false;
+            return false;
         }
         Rvalue::Alloc { ty, count } => {
             let Some(cv) = state.read_operand(arena, f, count) else {
@@ -716,8 +956,8 @@ fn eval_assign(
                     let hid = state.next_heap;
                     state.next_heap += 1;
                     state.heap.insert(hid, init);
+                    state.locals.remove(&place.local);
                     state.refs.insert(place.local, CellTarget::Heap(hid));
-                    state.locals.insert(place.local, init);
                     return true;
                 }
             }
@@ -893,11 +1133,19 @@ fn eval_assign(
             arena.intern(SymExpr::Extract { base: v, idx: 0xffff_2000 })
         }
         other => {
-            let label = format!("{other:?}");
-            let tag = label.split('{').next().unwrap_or("rv").trim().to_owned();
+            if dst_is_ref {
+                *ok = false;
+                return false;
+            }
             state.effect_epoch += 1;
-            let mut args = Vec::new();
-            collect_rvalue_sym_args(other, state, arena, f, &mut args);
+            let encoded = {
+                let mut read_p = |a: &mut SymArena, p: &Place| state.read_place(a, f, p);
+                encode_other_rvalue(other, arena, f, &mut read_p)
+            };
+            let Some((tag, args)) = encoded else {
+                *ok = false;
+                return false;
+            };
             state.events.push(SymEvent::MemEffect { kind: tag.clone(), args: args.clone() });
             arena.intern(SymExpr::CallResult {
                 callee_id: 0xffff_fff0,
@@ -912,63 +1160,330 @@ fn eval_assign(
             })
         }
     };
-    state.write_place(arena, f, place, val);
+    if !state.write_place(arena, f, place, val) {
+        *ok = false;
+        return false;
+    }
     true
 }
 
-fn collect_rvalue_sym_args(
-    rv: &Rvalue,
-    state: &mut SymState,
+pub(crate) struct EncodedStmt<'a> {
+    pub tag: String,
+    pub args: Vec<SymId>,
+    pub mut_place: Option<&'a Place>,
+    pub dst: Option<&'a Place>,
+    pub invokes_callback: bool,
+}
+
+fn read_op_via(
+    op: &Operand,
     arena: &mut SymArena,
-    f: &Function,
-    out: &mut Vec<SymId>,
-) {
-    match rv {
-        Rvalue::Subslice { place, start, end, .. } => {
-            if let Some(v) = state.read_place(arena, f, place) { out.push(v); }
-            if let Some(v) = state.read_operand(arena, f, start) { out.push(v); }
-            if let Some(v) = state.read_operand(arena, f, end) { out.push(v); }
-        }
-        Rvalue::TableInsert { table, value } | Rvalue::TableTryInsert { table, value, .. } => {
-            if let Some(v) = state.read_place(arena, f, table) { out.push(v); }
-            if let Some(v) = state.read_operand(arena, f, value) { out.push(v); }
-        }
-        Rvalue::TableGet { table, handle } | Rvalue::TableGetMut { table, handle } | Rvalue::TableContains { table, handle } => {
-            if let Some(v) = state.read_place(arena, f, table) { out.push(v); }
-            if let Some(v) = state.read_operand(arena, f, handle) { out.push(v); }
-        }
-        Rvalue::ColumnsGetAt { columns, index } => {
-            if let Some(v) = state.read_place(arena, f, columns) { out.push(v); }
-            if let Some(v) = state.read_operand(arena, f, index) { out.push(v); }
-        }
-        _ => {}
+    read_place: &mut dyn FnMut(&mut SymArena, &Place) -> Option<SymId>,
+) -> Option<SymId> {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => read_place(arena, p),
+        Operand::Const(c) => Some(arena.from_mir_const(c)),
+        Operand::FuncRef(fid) => Some(arena.intern(SymExpr::Const(SymConst::FuncRef(fid.0)))),
     }
 }
 
-fn collect_stmt_sym_args(
-    stmt: &Statement,
-    state: &mut SymState,
+/// Exhaustively encodes every non-core `Rvalue` variant with all operands and metadata.
+/// Returns `None` if an operand read fails (e.g. unmapped deref) or for core variants.
+pub(crate) fn encode_other_rvalue(
+    rv: &Rvalue,
     arena: &mut SymArena,
-    f: &Function,
-    out: &mut Vec<SymId>,
-) {
+    _f: &Function,
+    read_p: &mut dyn FnMut(&mut SymArena, &Place) -> Option<SymId>,
+) -> Option<(String, Vec<SymId>)> {
+    match rv {
+        Rvalue::Subslice { place, start, end, mutable } => Some((
+            format!("Subslice:{mutable}"),
+            vec![
+                read_p(arena, place)?,
+                read_op_via(start, arena, read_p)?,
+                read_op_via(end, arena, read_p)?,
+            ],
+        )),
+        Rvalue::SliceOffset { base, sub } => Some((
+            "SliceOffset".into(),
+            vec![read_p(arena, base)?, read_p(arena, sub)?],
+        )),
+        Rvalue::TableNew { table_id, capacity } => Some((
+            format!("TableNew:{}", table_id.0),
+            vec![read_op_via(capacity, arena, read_p)?],
+        )),
+        Rvalue::TableLen { table } => Some(("TableLen".into(), vec![read_p(arena, table)?])),
+        Rvalue::BufferView { table, mutable } => {
+            Some((format!("BufferView:{mutable}"), vec![read_p(arena, table)?]))
+        }
+        Rvalue::FreezeBuffer { table } => Some(("FreezeBuffer".into(), vec![read_p(arena, table)?])),
+        Rvalue::TableContains { table, handle } => Some((
+            "TableContains".into(),
+            vec![read_p(arena, table)?, read_op_via(handle, arena, read_p)?],
+        )),
+        Rvalue::TableInsert { table, value } => Some((
+            "TableInsert".into(),
+            vec![read_p(arena, table)?, read_op_via(value, arena, read_p)?],
+        )),
+        Rvalue::TableTryInsert { table, value, result_enum } => Some((
+            format!("TableTryInsert:{}", result_enum.0),
+            vec![read_p(arena, table)?, read_op_via(value, arena, read_p)?],
+        )),
+        Rvalue::TableGet { table, handle } => Some((
+            "TableGet".into(),
+            vec![read_p(arena, table)?, read_op_via(handle, arena, read_p)?],
+        )),
+        Rvalue::TableGetMut { table, handle } => Some((
+            "TableGetMut".into(),
+            vec![read_p(arena, table)?, read_op_via(handle, arena, read_p)?],
+        )),
+        Rvalue::TableGetAt { table, dense_index } => Some((
+            "TableGetAt".into(),
+            vec![read_p(arena, table)?, read_op_via(dense_index, arena, read_p)?],
+        )),
+        Rvalue::TableHandleAt { table, dense_index } => Some((
+            "TableHandleAt".into(),
+            vec![read_p(arena, table)?, read_op_via(dense_index, arena, read_p)?],
+        )),
+        Rvalue::HandleParts(op) => Some(("HandleParts".into(), vec![read_op_via(op, arena, read_p)?])),
+        Rvalue::ColumnsNew { elem_type, capacity } => Some((
+            format!("ColumnsNew:{}", elem_type.0),
+            vec![read_op_via(capacity, arena, read_p)?],
+        )),
+        Rvalue::ColumnsLen { columns } => Some(("ColumnsLen".into(), vec![read_p(arena, columns)?])),
+        Rvalue::ColumnsCap { columns } => Some(("ColumnsCap".into(), vec![read_p(arena, columns)?])),
+        Rvalue::ColumnsTryPush { columns, value, result_enum } => Some((
+            format!("ColumnsTryPush:{}", result_enum.0),
+            vec![read_p(arena, columns)?, read_op_via(value, arena, read_p)?],
+        )),
+        Rvalue::ColumnsGetAt { columns, index } => Some((
+            "ColumnsGetAt".into(),
+            vec![read_p(arena, columns)?, read_op_via(index, arena, read_p)?],
+        )),
+        Rvalue::ColumnsProject { columns, fields, mutable } => Some((
+            format!("ColumnsProject:{mutable}:{fields:?}"),
+            vec![read_p(arena, columns)?],
+        )),
+        Rvalue::ColumnsViewLen { view } => {
+            Some(("ColumnsViewLen".into(), vec![read_p(arena, view)?]))
+        }
+        Rvalue::ColumnsViewField { view, field_pos } => {
+            Some((format!("ColumnsViewField:{field_pos}"), vec![read_p(arena, view)?]))
+        }
+        Rvalue::TableIntoColumns { table } => {
+            Some(("TableIntoColumns".into(), vec![read_p(arena, table)?]))
+        }
+        Rvalue::ColumnsIntoTable { columns, table_id } => {
+            Some((format!("ColumnsIntoTable:{}", table_id.0), vec![read_p(arena, columns)?]))
+        }
+        Rvalue::Alloc { ty, count } => Some((
+            format!("Alloc:{}", type_key(ty)),
+            vec![read_op_via(count, arena, read_p)?],
+        )),
+        Rvalue::Use(_)
+        | Rvalue::Borrow { .. }
+        | Rvalue::BinaryOp { .. }
+        | Rvalue::UnaryOp { .. }
+        | Rvalue::Cast { .. }
+        | Rvalue::Aggregate { .. }
+        | Rvalue::EnumTag(_)
+        | Rvalue::StaticBytes(_)
+        | Rvalue::Len(_)
+        | Rvalue::ReadGlobal(_) => None,
+    }
+}
+
+/// Exhaustively encodes every non-core `Statement` variant with all operands, metadata,
+/// mutated container place, destination place, and callback flag.
+pub(crate) fn encode_other_stmt<'a>(
+    stmt: &'a Statement,
+    arena: &mut SymArena,
+    _f: &Function,
+    read_p: &mut dyn FnMut(&mut SymArena, &Place) -> Option<SymId>,
+) -> Option<EncodedStmt<'a>> {
     match stmt {
-        Statement::TableSet { table, handle, value, .. }
-        | Statement::TableSetAt { table, dense_index: handle, value, .. } => {
-            if let Some(v) = state.read_place(arena, f, table) { out.push(v); }
-            if let Some(v) = state.read_operand(arena, f, handle) { out.push(v); }
-            if let Some(v) = state.read_operand(arena, f, value) { out.push(v); }
+        Statement::TableReserve { table, additional, .. } => Some(EncodedStmt {
+            tag: "TableReserve".into(),
+            args: vec![read_p(arena, table)?, read_op_via(additional, arena, read_p)?],
+            mut_place: Some(table),
+            dst: None,
+            invokes_callback: false,
+        }),
+        Statement::TableSet { table, handle, value, .. } => Some(EncodedStmt {
+            tag: "TableSet".into(),
+            args: vec![
+                read_p(arena, table)?,
+                read_op_via(handle, arena, read_p)?,
+                read_op_via(value, arena, read_p)?,
+            ],
+            mut_place: Some(table),
+            dst: None,
+            invokes_callback: false,
+        }),
+        Statement::TableSetAt { table, dense_index, value, .. } => Some(EncodedStmt {
+            tag: "TableSetAt".into(),
+            args: vec![
+                read_p(arena, table)?,
+                read_op_via(dense_index, arena, read_p)?,
+                read_op_via(value, arena, read_p)?,
+            ],
+            mut_place: Some(table),
+            dst: None,
+            invokes_callback: false,
+        }),
+        Statement::TableRemove { table, handle, dst, .. } => Some(EncodedStmt {
+            tag: "TableRemove".into(),
+            args: vec![read_p(arena, table)?, read_op_via(handle, arena, read_p)?],
+            mut_place: Some(table),
+            dst: dst.as_ref(),
+            invokes_callback: false,
+        }),
+        Statement::TableSwapRemove { table, handle, dst, .. } => Some(EncodedStmt {
+            tag: "TableSwapRemove".into(),
+            args: vec![read_p(arena, table)?, read_op_via(handle, arena, read_p)?],
+            mut_place: Some(table),
+            dst: dst.as_ref(),
+            invokes_callback: false,
+        }),
+        Statement::TableTake { table, handle, swap, dst, .. } => Some(EncodedStmt {
+            tag: format!("TableTake:{swap}"),
+            args: vec![read_p(arena, table)?, read_op_via(handle, arena, read_p)?],
+            mut_place: Some(table),
+            dst: Some(dst),
+            invokes_callback: false,
+        }),
+        Statement::TableRetainMut { table, callback, extra_args, .. } => {
+            let mut args = vec![read_p(arena, table)?];
+            for a in extra_args {
+                args.push(read_op_via(a, arena, read_p)?);
+            }
+            Some(EncodedStmt {
+                tag: format!("TableRetainMut:{}", callback.0),
+                args,
+                mut_place: Some(table),
+                dst: None,
+                invokes_callback: true,
+            })
         }
-        Statement::ColumnsPush { columns, value, .. } => {
-            if let Some(v) = state.read_place(arena, f, columns) { out.push(v); }
-            if let Some(v) = state.read_operand(arena, f, value) { out.push(v); }
+        Statement::TablePairMut { table, handle_a, handle_b, callback, extra_args, .. } => {
+            let mut args = vec![
+                read_p(arena, table)?,
+                read_op_via(handle_a, arena, read_p)?,
+                read_op_via(handle_b, arena, read_p)?,
+            ];
+            for a in extra_args {
+                args.push(read_op_via(a, arena, read_p)?);
+            }
+            Some(EncodedStmt {
+                tag: format!("TablePairMut:{}", callback.0),
+                args,
+                mut_place: Some(table),
+                dst: None,
+                invokes_callback: true,
+            })
         }
-        Statement::ColumnsSetAt { columns, index, value, .. } => {
-            if let Some(v) = state.read_place(arena, f, columns) { out.push(v); }
-            if let Some(v) = state.read_operand(arena, f, index) { out.push(v); }
-            if let Some(v) = state.read_operand(arena, f, value) { out.push(v); }
+        Statement::TableForEachPairMut { table, callback, extra_args, .. } => {
+            let mut args = vec![read_p(arena, table)?];
+            for a in extra_args {
+                args.push(read_op_via(a, arena, read_p)?);
+            }
+            Some(EncodedStmt {
+                tag: format!("TableForEachPairMut:{}", callback.0),
+                args,
+                mut_place: Some(table),
+                dst: None,
+                invokes_callback: true,
+            })
         }
-        _ => {}
+        Statement::ColumnsReserve { columns, additional, .. } => Some(EncodedStmt {
+            tag: "ColumnsReserve".into(),
+            args: vec![read_p(arena, columns)?, read_op_via(additional, arena, read_p)?],
+            mut_place: Some(columns),
+            dst: None,
+            invokes_callback: false,
+        }),
+        Statement::ColumnsClear { columns, .. } => Some(EncodedStmt {
+            tag: "ColumnsClear".into(),
+            args: vec![read_p(arena, columns)?],
+            mut_place: Some(columns),
+            dst: None,
+            invokes_callback: false,
+        }),
+        Statement::ColumnsPush { columns, value, .. } => Some(EncodedStmt {
+            tag: "ColumnsPush".into(),
+            args: vec![read_p(arena, columns)?, read_op_via(value, arena, read_p)?],
+            mut_place: Some(columns),
+            dst: None,
+            invokes_callback: false,
+        }),
+        Statement::ColumnsSetAt { columns, index, value, .. } => Some(EncodedStmt {
+            tag: "ColumnsSetAt".into(),
+            args: vec![
+                read_p(arena, columns)?,
+                read_op_via(index, arena, read_p)?,
+                read_op_via(value, arena, read_p)?,
+            ],
+            mut_place: Some(columns),
+            dst: None,
+            invokes_callback: false,
+        }),
+        Statement::ColumnsPop { columns, dst, .. } => Some(EncodedStmt {
+            tag: "ColumnsPop".into(),
+            args: vec![read_p(arena, columns)?],
+            mut_place: Some(columns),
+            dst: dst.as_ref(),
+            invokes_callback: false,
+        }),
+        Statement::ColumnsRemove { columns, index, dst, .. } => Some(EncodedStmt {
+            tag: "ColumnsRemove".into(),
+            args: vec![read_p(arena, columns)?, read_op_via(index, arena, read_p)?],
+            mut_place: Some(columns),
+            dst: dst.as_ref(),
+            invokes_callback: false,
+        }),
+        Statement::ColumnsSwapRemove { columns, index, dst, .. } => Some(EncodedStmt {
+            tag: "ColumnsSwapRemove".into(),
+            args: vec![read_p(arena, columns)?, read_op_via(index, arena, read_p)?],
+            mut_place: Some(columns),
+            dst: dst.as_ref(),
+            invokes_callback: false,
+        }),
+        Statement::ColumnsRetainMut { columns, callback, extra_args, .. } => {
+            let mut args = vec![read_p(arena, columns)?];
+            for a in extra_args {
+                args.push(read_op_via(a, arena, read_p)?);
+            }
+            Some(EncodedStmt {
+                tag: format!("ColumnsRetainMut:{}", callback.0),
+                args,
+                mut_place: Some(columns),
+                dst: None,
+                invokes_callback: true,
+            })
+        }
+        Statement::ColumnsWithAt { columns, index, mutable, callback, extra_args, dst, .. } => {
+            let mut args = vec![read_p(arena, columns)?, read_op_via(index, arena, read_p)?];
+            for a in extra_args {
+                args.push(read_op_via(a, arena, read_p)?);
+            }
+            Some(EncodedStmt {
+                tag: format!("ColumnsWithAt:{mutable}:{}", callback.0),
+                args,
+                mut_place: if *mutable { Some(columns) } else { None },
+                dst: dst.as_ref(),
+                invokes_callback: true,
+            })
+        }
+        Statement::Assign { .. }
+        | Statement::WriteGlobal { .. }
+        | Statement::Swap { .. }
+        | Statement::CapabilityCall { .. }
+        | Statement::Print { .. }
+        | Statement::Drop { .. }
+        | Statement::StorageLive { .. }
+        | Statement::StorageDead { .. }
+        | Statement::Assert { .. }
+        | Statement::Nop { .. } => None,
     }
 }
 

@@ -167,6 +167,7 @@ fn check_contract_match(before: &Function, after: &Function) -> Option<EquivStat
         || b_params != a_params
         || before.ret_ty != after.ret_ty
         || before.param_takes != after.param_takes
+        || before.is_pub != after.is_pub
         || before.is_no_alloc != after.is_no_alloc
         || before.is_real_time != after.is_real_time
         || before.is_may_park != after.is_may_park
@@ -448,27 +449,21 @@ pub fn check_function_equivalence(
                         },
                     };
                 }
-                fuzz::FuzzResult::Unsupported(_) => {
+                fuzz::FuzzResult::Unsupported(_) | fuzz::FuzzResult::NoDiff { .. } => {
+                    let kind = if detail.contains("event/drop") {
+                        MismatchKind::EventTrace
+                    } else {
+                        MismatchKind::TrapOrder
+                    };
                     return FunctionEquivReport {
                         name,
                         changed: true,
                         status: EquivStatus::Mismatch {
-                            kind: MismatchKind::TrapOrder,
+                            kind,
                             detail,
                             witness: None,
                             before_outcome: None,
                             after_outcome: None,
-                        },
-                    };
-                }
-                fuzz::FuzzResult::NoDiff { samples_run } => {
-                    return FunctionEquivReport {
-                        name,
-                        changed: true,
-                        status: EquivStatus::EquivalentByFuzz {
-                            samples: samples_run,
-                            seed: cfg.fuzz_seed,
-                            fallback_reason: format!("bisim unaligned ({detail}); fuzz saw no diff"),
                         },
                     };
                 }
@@ -564,17 +559,32 @@ pub fn verify_pass_equivalence(
     pass: PassId,
     cfg: &VerifyConfig,
 ) -> PassVerifyReport {
-    let after_by_name: BTreeMap<&str, &Function> = after_mod
-        .functions
-        .iter()
-        .map(|f| (f.name.as_str(), f))
-        .collect();
+    let mut after_by_name: BTreeMap<&str, &Function> = BTreeMap::new();
+    let mut reports = Vec::with_capacity(before_mod.functions.len());
+    for f in &after_mod.functions {
+        if after_by_name.insert(f.name.as_str(), f).is_some() {
+            reports.push(FunctionEquivReport {
+                name: f.name.clone(),
+                changed: true,
+                status: EquivStatus::Mismatch {
+                    kind: MismatchKind::MalformedMir,
+                    detail: format!(
+                        "duplicate function name `{}` introduced during `{}`",
+                        f.name,
+                        pass.as_str()
+                    ),
+                    witness: None,
+                    before_outcome: None,
+                    after_outcome: None,
+                },
+            });
+        }
+    }
     let before_names: BTreeSet<&str> = before_mod
         .functions
         .iter()
         .map(|f| f.name.as_str())
         .collect();
-    let mut reports = Vec::with_capacity(before_mod.functions.len());
 
     for bf in &before_mod.functions {
         let Some(af) = after_by_name.get(bf.name.as_str()).copied() else {
@@ -620,8 +630,9 @@ pub fn verify_pass_equivalence(
         }
     }
 
-    // Reject module-level global/struct/enum tampering during optimization passes.
-    if before_mod.globals != after_mod.globals
+    // Reject module-level entry_points/global/struct/enum tampering during optimization passes.
+    if before_mod.entry_points != after_mod.entry_points
+        || before_mod.globals != after_mod.globals
         || before_mod.structs != after_mod.structs
         || before_mod.enums != after_mod.enums
         || before_mod.user_drops != after_mod.user_drops
@@ -631,7 +642,7 @@ pub fn verify_pass_equivalence(
             changed: true,
             status: EquivStatus::Mismatch {
                 kind: MismatchKind::SignatureOrEffect,
-                detail: "module globals, structs, enums, or user_drops mutated by pass".into(),
+                detail: "module entry_points, globals, structs, enums, or user_drops mutated by pass".into(),
                 witness: None,
                 before_outcome: None,
                 after_outcome: None,

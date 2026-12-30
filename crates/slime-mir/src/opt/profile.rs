@@ -365,11 +365,17 @@ pub fn parse_const_arg_key(key: &str) -> Option<crate::ir::ConstValue> {
         "u64" => val.parse::<u64>().ok().map(ConstValue::U64),
         "f32" => {
             let hex = val.strip_prefix("0x")?;
+            if hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                return None;
+            }
             let bits = u32::from_str_radix(hex, 16).ok()?;
             Some(ConstValue::F32(f32::from_bits(bits)))
         }
         "f64" => {
             let hex = val.strip_prefix("0x")?;
+            if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                return None;
+            }
             let bits = u64::from_str_radix(hex, 16).ok()?;
             Some(ConstValue::F64(f64::from_bits(bits)))
         }

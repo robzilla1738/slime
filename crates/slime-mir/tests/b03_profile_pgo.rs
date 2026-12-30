@@ -92,6 +92,18 @@ fn const_arg_keys_preserve_exact_float_bit_patterns() {
         parse_const_arg_key(&nan2),
         Some(ConstValue::F32(f32::from_bits(0x7fc0_0002)))
     );
+    // Reject non-canonical float hex keys (short, uppercase, signed).
+    for bad in [
+        "f32:0x1",
+        "f32:0x0000000A",
+        "f32:0x+0000001",
+        "f32:0x000000001",
+        "f64:0x1",
+        "f64:0x000000000000000F",
+        "f64:0x00000000000000001",
+    ] {
+        assert_eq!(parse_const_arg_key(bad), None, "must reject non-canonical key `{bad}`");
+    }
 }
 
 #[test]

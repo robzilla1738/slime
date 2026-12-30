@@ -757,24 +757,38 @@ impl SymArena {
                 let l = self.to_smt2(*lhs, decls, cache)?;
                 let r = self.to_smt2(*rhs, decls, cache)?;
                 let signed = matches!(ty_key.as_str(), "i32" | "i64");
-                let bits = if ty_key == "i64" || ty_key == "u64" { 64 } else { 32 };
+                let bits = match ty_key.as_str() {
+                    "i64" | "u64" => 64usize,
+                    "i32" | "u32" => 32usize,
+                    _ => return None,
+                };
+                let uid = id.0;
+                // Portable core SMT-LIB2 BitVec overflow encodings (Z3 4.8+ compatible).
                 match (op, signed) {
-                    (BinOp::CheckedAdd, true) => format!("(not (bvsaddo {l} {r}))"),
-                    (BinOp::CheckedAdd, false) => format!("(not (bvuaddo {l} {r}))"),
-                    (BinOp::CheckedSub, true) => format!("(not (bvssubo {l} {r}))"),
-                    (BinOp::CheckedSub, false) => format!("(not (bvusubo {l} {r}))"),
-                    (BinOp::CheckedMul, true) => {
-                        format!("(not (bvsmulo {l} {r}))")
-                    }
-                    (BinOp::CheckedMul, false) => {
-                        let _ = bits;
-                        format!("(not (bvumulo {l} {r}))")
-                    }
+                    (BinOp::CheckedAdd, true) => format!(
+                        "(let ((_bov_{uid} (bvadd ((_ sign_extend 1) {l}) ((_ sign_extend 1) {r})))) (not (= ((_ extract {bits} {bits}) _bov_{uid}) ((_ extract {} {}) _bov_{uid}))))",
+                        bits - 1,
+                        bits - 1
+                    ),
+                    (BinOp::CheckedAdd, false) => format!(
+                        "(= ((_ extract {bits} {bits}) (bvadd ((_ zero_extend 1) {l}) ((_ zero_extend 1) {r}))) #b1)"
+                    ),
+                    (BinOp::CheckedSub, true) => format!(
+                        "(let ((_bov_{uid} (bvsub ((_ sign_extend 1) {l}) ((_ sign_extend 1) {r})))) (not (= ((_ extract {bits} {bits}) _bov_{uid}) ((_ extract {} {}) _bov_{uid}))))",
+                        bits - 1,
+                        bits - 1
+                    ),
+                    (BinOp::CheckedSub, false) => format!("(bvult {l} {r})"),
+                    (BinOp::CheckedMul, true) => format!(
+                        "(let ((_bov_{uid} (bvmul ((_ sign_extend {bits}) {l}) ((_ sign_extend {bits}) {r})))) (not (= _bov_{uid} ((_ sign_extend {bits}) ((_ extract {} 0) _bov_{uid})))))",
+                        bits - 1
+                    ),
+                    (BinOp::CheckedMul, false) => format!(
+                        "(not (= ((_ extract {} {bits}) (bvmul ((_ zero_extend {bits}) {l}) ((_ zero_extend {bits}) {r}))) (_ bv0 {bits})))",
+                        2 * bits - 1
+                    ),
                     _ => return None,
                 }
-                .strip_prefix("(not ")?
-                .strip_suffix(')')?
-                .to_owned()
             }
             SymExpr::Ite { cond, then_v, else_v } => {
                 let c = self.to_smt2(*cond, decls, cache)?;

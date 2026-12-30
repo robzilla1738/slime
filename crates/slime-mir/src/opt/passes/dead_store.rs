@@ -5,11 +5,11 @@
 //! writes, capability calls, allocations, table/column mutations, or stores
 //! visible through projections/references/calls/successors).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{BinOp, Function, Module, Operand, Place, Projection, Rvalue, Statement, Terminator};
 use crate::opt::OptMode;
-use crate::types::LocalId;
+use crate::types::{BlockId, LocalId};
 
 fn place_reads(p: &Place, out: &mut BTreeSet<LocalId>) {
     out.insert(p.local);
@@ -33,19 +33,27 @@ fn rvalue_reads(rv: &Rvalue, out: &mut BTreeSet<LocalId>) {
         | Rvalue::UnaryOp { operand: op, .. }
         | Rvalue::Cast { operand: op, .. }
         | Rvalue::TableNew { capacity: op, .. }
-        | Rvalue::TableContains { handle: op, .. }
-        | Rvalue::TableInsert { value: op, .. }
-        | Rvalue::TableTryInsert { value: op, .. }
-        | Rvalue::TableGet { handle: op, .. }
-        | Rvalue::TableGetMut { handle: op, .. }
-        | Rvalue::TableGetAt { dense_index: op, .. }
-        | Rvalue::TableHandleAt { dense_index: op, .. }
         | Rvalue::ColumnsNew { capacity: op, .. }
-        | Rvalue::ColumnsTryPush { value: op, .. }
-        | Rvalue::ColumnsGetAt { index: op, .. }
         | Rvalue::HandleParts(op)
         | Rvalue::Alloc { count: op, .. } => operand_reads(op, out),
-        Rvalue::BinaryOp { lhs, rhs, .. } | Rvalue::Subslice { start: lhs, end: rhs, .. } => {
+        Rvalue::TableContains { table: place, handle: op }
+        | Rvalue::TableInsert { table: place, value: op }
+        | Rvalue::TableTryInsert { table: place, value: op, .. }
+        | Rvalue::TableGet { table: place, handle: op }
+        | Rvalue::TableGetMut { table: place, handle: op }
+        | Rvalue::TableGetAt { table: place, dense_index: op }
+        | Rvalue::TableHandleAt { table: place, dense_index: op }
+        | Rvalue::ColumnsTryPush { columns: place, value: op, .. }
+        | Rvalue::ColumnsGetAt { columns: place, index: op } => {
+            place_reads(place, out);
+            operand_reads(op, out);
+        }
+        Rvalue::Subslice { place, start: lhs, end: rhs, .. } => {
+            place_reads(place, out);
+            operand_reads(lhs, out);
+            operand_reads(rhs, out);
+        }
+        Rvalue::BinaryOp { lhs, rhs, .. } => {
             operand_reads(lhs, out);
             operand_reads(rhs, out);
         }
@@ -286,6 +294,12 @@ fn eliminate_in_function(module: &Module, f: &mut Function) -> bool {
 
     let mut live_in: Vec<BTreeSet<LocalId>> = block_uses.clone();
     let mut live_out: Vec<BTreeSet<LocalId>> = vec![BTreeSet::new(); nblocks];
+    let block_index_by_id: BTreeMap<BlockId, usize> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, bb)| (bb.id, i))
+        .collect();
     let mut iter_changed = true;
     while iter_changed {
         iter_changed = false;
@@ -300,6 +314,12 @@ fn eliminate_in_function(module: &Module, f: &mut Function) -> bool {
             if let Some(cleanups) = f.call_cleanup.get(&f.blocks[bi].id) {
                 for &(lid, _) in cleanups {
                     out.insert(lid);
+                }
+            }
+            // Keep trap_cleanup block live-in locals live whenever a block has trap cleanup.
+            if let Some(cleanup_bid) = f.trap_cleanup.get(&f.blocks[bi].id) {
+                if let Some(&ci) = block_index_by_id.get(cleanup_bid) {
+                    out.extend(live_in[ci].iter().copied());
                 }
             }
             let mut next_in = block_uses[bi].clone();
@@ -318,6 +338,11 @@ fn eliminate_in_function(module: &Module, f: &mut Function) -> bool {
 
     for bi in 0..nblocks {
         let mut live = live_out[bi].clone();
+        let trap_live: Option<BTreeSet<LocalId>> = f
+            .trap_cleanup
+            .get(&f.blocks[bi].id)
+            .and_then(|cb| block_index_by_id.get(cb))
+            .map(|&ci| live_in[ci].clone());
         let stmts = &f.blocks[bi].stmts;
         let mut keep = vec![true; stmts.len()];
         match &f.blocks[bi].terminator {
@@ -342,6 +367,22 @@ fn eliminate_in_function(module: &Module, f: &mut Function) -> bool {
 
         for si in (0..stmts.len()).rev() {
             let stmt = &stmts[si];
+            if let Some(ref tl) = trap_live {
+                let may_trap = !matches!(
+                    stmt,
+                    Statement::Nop { .. }
+                        | Statement::StorageLive { .. }
+                        | Statement::StorageDead { .. }
+                        | Statement::Print { .. }
+                        | Statement::WriteGlobal { .. }
+                ) && !matches!(
+                    stmt,
+                    Statement::Assign { rvalue, .. } if rvalue_is_pure_and_trap_free(module, f, rvalue)
+                );
+                if may_trap {
+                    live.extend(tl.iter().copied());
+                }
+            }
             match stmt {
                 Statement::Nop { .. } => {
                     keep[si] = false;

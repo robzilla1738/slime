@@ -1,10 +1,14 @@
-//! Nightly/reproducible LLVM-slice equivalence checker.
+//! Reproducible LLVM-slice contract and flag scanner.
 //!
 //! Inspects emitted LLVM IR slices handed to LLVM (`define ... @sym(...) { ... }`)
-//! to verify preservation of strict floating-point semantics (no unauthorized
-//! `fast` flags, no `contract` flags on non-`@fast_math` functions), trap hooks,
-//! and ABI signatures between baseline (`-O0`) and optimized (`-O3`/`-Oz`/PGO)
-//! module emissions.
+//! to verify preservation of strict floating-point rules (no unauthorized
+//! `fast`/`nnan`/`ninf`/`nsz`/`arcp`/`reassoc`/`afn`/`contract` flags or
+//! `@llvm.fma.*`/`@llvm.fmuladd.*` intrinsics outside `@fast_math`), trap and
+//! drop call retention, `nsw`/`nuw` stability, and ABI signatures between
+//! baseline (`-O0`) and optimized (`-O3`/`-Oz`/PGO) module emissions.
+//!
+//! This is a contract/flag scanner, not full LLVM IR semantic equivalence
+//! validation (which requires a translation validator such as Alive2).
 
 use std::collections::BTreeMap;
 
@@ -44,6 +48,24 @@ impl LlvmSliceReport {
     }
 }
 
+fn line_has_fp_flag(line: &str, flags: &[&str]) -> usize {
+    let body = line.split_once('=').map_or(line, |(_, rhs)| rhs).trim_start();
+    let mut toks = body
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | '(' | ')'))
+        .filter(|t| !t.is_empty());
+    let Some(first) = toks.next() else {
+        return 0;
+    };
+    let is_fp_or_call = matches!(
+        first,
+        "fadd" | "fsub" | "fmul" | "fdiv" | "frem" | "fcmp" | "fneg" | "select" | "phi" | "call" | "tail" | "musttail" | "notail"
+    );
+    if !is_fp_or_call {
+        return 0;
+    }
+    toks.filter(|tok| flags.contains(tok)).count()
+}
+
 /// Extracts per-function summaries from emitted LLVM IR text.
 pub fn summarize_llvm_slices(llvm_ir: &str) -> BTreeMap<String, LlvmSliceSummary> {
     let mut map = BTreeMap::new();
@@ -80,17 +102,18 @@ pub fn summarize_llvm_slices(llvm_ir: &str) -> BTreeMap<String, LlvmSliceSummary
             if line.contains("slime_drop") || line.contains("__drop_") {
                 cur.drop_calls += 1;
             }
-            for flag in [" fast ", " nnans ", " ninf ", " nsz ", " arcp ", " reassoc "] {
-                if line.contains(flag) {
-                    cur.fast_math_flags += 1;
-                }
-            }
-            if line.contains(" contract ") {
+            cur.fast_math_flags +=
+                line_has_fp_flag(line, &["fast", "nnan", "ninf", "nsz", "arcp", "reassoc", "afn"]);
+            if line_has_fp_flag(line, &["contract"]) > 0
+                || line.contains("@llvm.fma.")
+                || line.contains("@llvm.fmuladd.")
+            {
                 cur.has_fp_contract = true;
             }
-            if line.contains(" nsw ") || line.contains(" nuw ") {
-                cur.has_nsw_nuw += 1;
-            }
+            cur.has_nsw_nuw += line
+                .split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | '(' | ')'))
+                .filter(|tok| *tok == "nsw" || *tok == "nuw")
+                .count();
             if line == "}" {
                 let finished = current.take();
                 if let Some(s) = finished {
@@ -102,8 +125,8 @@ pub fn summarize_llvm_slices(llvm_ir: &str) -> BTreeMap<String, LlvmSliceSummary
     map
 }
 
-/// Checks semantic preservation invariants between baseline and optimized LLVM IR
-/// slices handed to LLVM (plus strict `@fast_math` opt-in enforcement).
+/// Checks contract and flag preservation invariants between baseline and optimized
+/// LLVM IR slices handed to LLVM (plus strict `@fast_math` opt-in enforcement).
 pub fn check_llvm_slice_pair(
     baseline_label: &str,
     baseline_ir: &str,
@@ -149,13 +172,25 @@ pub fn check_llvm_slice_pair(
         if !fast_ok && os.has_fp_contract && !bs.has_fp_contract {
             violations.push(LlvmSliceViolation {
                 symbol: sym.clone(),
-                detail: "unauthorized floating-point contraction flag introduced".into(),
+                detail: "unauthorized floating-point contraction or fma intrinsic introduced".into(),
             });
         }
         if os.drop_calls < bs.drop_calls {
             violations.push(LlvmSliceViolation {
                 symbol: sym.clone(),
                 detail: format!("drop calls decreased ({} -> {})", bs.drop_calls, os.drop_calls),
+            });
+        }
+        if os.trap_calls < bs.trap_calls {
+            violations.push(LlvmSliceViolation {
+                symbol: sym.clone(),
+                detail: format!("trap calls decreased ({} -> {})", bs.trap_calls, os.trap_calls),
+            });
+        }
+        if os.has_nsw_nuw != bs.has_nsw_nuw {
+            violations.push(LlvmSliceViolation {
+                symbol: sym.clone(),
+                detail: format!("nsw/nuw count drifted ({} -> {})", bs.has_nsw_nuw, os.has_nsw_nuw),
             });
         }
     }
@@ -166,8 +201,8 @@ pub fn check_llvm_slice_pair(
         slices_checked: checked,
         violations,
         notes: vec![
-            "Checks emitted IR slices handed to LLVM before clang optimization passes.".into(),
-            "For full LLVM-IR-to-machine-code validation (e.g. Alive2), run nightly Linux x86-64 job when Alive2/Z3 are provisioned.".into(),
+            "Contract and flag scanner only (ABI, FP flags/fma intrinsics, drop/trap calls, nsw/nuw) on IR slices before clang passes; does not prove arbitrary body equivalence.".into(),
+            "For full LLVM-IR-to-machine-code equivalence validation (e.g. Alive2), run a nightly Linux x86-64 job when Alive2/Z3 are provisioned.".into(),
         ],
     }
 }

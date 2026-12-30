@@ -112,13 +112,45 @@ fn fold_const_binop(op: BinOp, a: &ConstValue, b: &ConstValue) -> Option<ConstVa
 fn propagate_const_param(f: &mut Function, param_idx: usize, value: &ConstValue) {
     let target = LocalId(param_idx as u32);
     // Keep the parameter slot itself intact (ABI stays identical) and bind the
-    // entry block to `target = value` only if `target` is never mutated inside `f`.
+    // entry block to `target = value` only if `target` is never mutated or borrowed inside `f`.
     let is_written = f.blocks.iter().any(|bb| {
         bb.stmts.iter().any(|s| match s {
-            Statement::Assign { place, .. } => place.local == target,
+            Statement::Assign { place, rvalue, .. } => {
+                place.local == target
+                    || matches!(rvalue, Rvalue::Borrow { place: src, .. } if src.local == target)
+            }
             Statement::Swap { a, b, .. } => a.local == target || b.local == target,
             Statement::Drop { place, .. } => place.local == target,
-            _ => false,
+            Statement::StorageLive { local, .. } | Statement::StorageDead { local, .. } => {
+                *local == target
+            }
+            Statement::CapabilityCall { dst, .. } => dst.as_ref().is_some_and(|d| d.local == target),
+            Statement::TableReserve { table, .. }
+            | Statement::TableSet { table, .. }
+            | Statement::TableSetAt { table, .. }
+            | Statement::TableRetainMut { table, .. }
+            | Statement::TablePairMut { table, .. }
+            | Statement::TableForEachPairMut { table, .. } => table.local == target,
+            Statement::TableRemove { table, dst, .. }
+            | Statement::TableSwapRemove { table, dst, .. } => {
+                table.local == target || dst.as_ref().is_some_and(|d| d.local == target)
+            }
+            Statement::TableTake { table, dst, .. } => table.local == target || dst.local == target,
+            Statement::ColumnsReserve { columns, .. }
+            | Statement::ColumnsClear { columns, .. }
+            | Statement::ColumnsPush { columns, .. }
+            | Statement::ColumnsSetAt { columns, .. }
+            | Statement::ColumnsRetainMut { columns, .. } => columns.local == target,
+            Statement::ColumnsPop { columns, dst, .. }
+            | Statement::ColumnsRemove { columns, dst, .. }
+            | Statement::ColumnsSwapRemove { columns, dst, .. }
+            | Statement::ColumnsWithAt { columns, dst, .. } => {
+                columns.local == target || dst.as_ref().is_some_and(|d| d.local == target)
+            }
+            Statement::WriteGlobal { .. }
+            | Statement::Print { .. }
+            | Statement::Assert { .. }
+            | Statement::Nop { .. } => false,
         }) || matches!(
             &bb.terminator,
             Terminator::Call { dst: Some(d), .. } if d.local == target

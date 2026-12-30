@@ -86,41 +86,38 @@ fn llvm_slices_preserve_abi_fp_and_drop_contracts_across_opt_levels() {
 fn llvm_slice_checker_catches_planted_fast_math_abi_and_drop_faults() {
     let base = "\
 define i32 @calc(i32 %a, float %x) {
+  %s = add nsw i32 %a, 1
   %y = fadd float %x, 1.0
+  call void @__slime_trap(i32 1)
   call void @slime_drop_buf(ptr null)
-  ret i32 %a
+  ret i32 %s
 }
 ";
-    let bad_fast = "\
-define i32 @calc(i32 %a, float %x) {
-  %y = fadd fast float %x, 1.0
-  call void @slime_drop_buf(ptr null)
-  ret i32 %a
-}
-";
-    let bad_contract = "\
-define i32 @calc(i32 %a, float %x) {
-  %y = fadd contract float %x, 1.0
-  call void @slime_drop_buf(ptr null)
-  ret i32 %a
-}
-";
-    let bad_drop = "\
-define i32 @calc(i32 %a, float %x) {
-  %y = fadd float %x, 1.0
-  ret i32 %a
-}
-";
+    let bad_fast = base.replace("fadd float", "fadd fast float");
+    let bad_nnan = base.replace("fadd float", "fadd nnan float");
+    let bad_afn = base.replace("fadd float", "fadd afn float");
+    let bad_contract = base.replace("fadd float", "fadd contract float");
+    let bad_fma = base.replace("%y = fadd float %x, 1.0", "%y = call float @llvm.fma.f32(float %x, float %x, float 1.0)");
+    let bad_drop = base.replace("  call void @slime_drop_buf(ptr null)\n", "");
+    let bad_trap = base.replace("  call void @__slime_trap(i32 1)\n", "");
+    let bad_nsw = base.replace("add nsw i32", "add i32");
     let bad_abi = "\
 define i64 @calc(i32 %a, float %x) {
+  %s = add nsw i32 %a, 1
   %y = fadd float %x, 1.0
+  call void @__slime_trap(i32 1)
   call void @slime_drop_buf(ptr null)
   ret i64 0
 }
 ";
-    assert!(!check_llvm_slice_pair("O0", base, "O3", bad_fast, &[]).ok());
-    assert!(!check_llvm_slice_pair("O0", base, "O3", bad_contract, &[]).ok());
-    assert!(!check_llvm_slice_pair("O0", base, "O3", bad_drop, &[]).ok());
+    assert!(!check_llvm_slice_pair("O0", base, "O3", &bad_fast, &[]).ok());
+    assert!(!check_llvm_slice_pair("O0", base, "O3", &bad_nnan, &[]).ok());
+    assert!(!check_llvm_slice_pair("O0", base, "O3", &bad_afn, &[]).ok());
+    assert!(!check_llvm_slice_pair("O0", base, "O3", &bad_contract, &[]).ok());
+    assert!(!check_llvm_slice_pair("O0", base, "O3", &bad_fma, &[]).ok());
+    assert!(!check_llvm_slice_pair("O0", base, "O3", &bad_drop, &[]).ok());
+    assert!(!check_llvm_slice_pair("O0", base, "O3", &bad_trap, &[]).ok());
+    assert!(!check_llvm_slice_pair("O0", base, "O3", &bad_nsw, &[]).ok());
     assert!(!check_llvm_slice_pair("O0", base, "O3", bad_abi, &[]).ok());
-    assert!(check_llvm_slice_pair("O0", base, "O3", bad_fast, &["calc"]).ok());
+    assert!(check_llvm_slice_pair("O0", base, "O3", &bad_fast, &["calc"]).ok());
 }

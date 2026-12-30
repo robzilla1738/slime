@@ -527,6 +527,12 @@ fn compute_live_in(f: &Function) -> Vec<BTreeSet<LocalId>> {
         uses[bi] = u;
         defs[bi] = d;
     }
+    let block_index_by_id: BTreeMap<BlockId, usize> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, bb)| (bb.id, i))
+        .collect();
     let mut live_in = uses.clone();
     let mut changed = true;
     while changed {
@@ -541,6 +547,11 @@ fn compute_live_in(f: &Function) -> Vec<BTreeSet<LocalId>> {
             if let Some(cleanups) = f.call_cleanup.get(&f.blocks[bi].id) {
                 for &(lid, _) in cleanups {
                     out.insert(lid);
+                }
+            }
+            if let Some(cleanup_bid) = f.trap_cleanup.get(&f.blocks[bi].id) {
+                if let Some(&ci) = block_index_by_id.get(cleanup_bid) {
+                    out.extend(live_in[ci].iter().copied());
                 }
             }
             let mut next = uses[bi].clone();
@@ -562,6 +573,8 @@ fn compute_live_in(f: &Function) -> Vec<BTreeSet<LocalId>> {
 struct BlockState {
     locals: BTreeMap<LocalId, SymId>,
     refs: BTreeMap<LocalId, LocalId>,
+    fn_borrowed: BTreeSet<LocalId>,
+    heap_state: SymId,
     events: Vec<SymEvent>,
     traps: Vec<(TrapCode, SymId, Vec<SymEvent>)>,
     asserted: BTreeSet<SymId>,
@@ -573,6 +586,37 @@ struct BlockState {
 
 impl BlockState {
     fn read_local(&self, arena: &mut SymArena, f: &Function, lid: LocalId) -> SymId {
+        if let Some(&target) = self.refs.get(&lid) {
+            let inner = if target != lid {
+                self.locals.get(&target).copied().unwrap_or_else(|| {
+                    let tk = f
+                        .locals
+                        .get(target.index())
+                        .map(|l| type_key(&l.ty))
+                        .unwrap_or_else(|| "unit".into());
+                    arena.intern(SymExpr::Param {
+                        index: target.0 as usize,
+                        name: format!("l_{}", target.0),
+                        ty_key: tk,
+                    })
+                })
+            } else {
+                let tk = f
+                    .locals
+                    .get(lid.index())
+                    .map(|l| type_key(&l.ty))
+                    .unwrap_or_else(|| "unit".into());
+                arena.intern(SymExpr::Param {
+                    index: lid.0 as usize,
+                    name: format!("l_{}", lid.0),
+                    ty_key: tk,
+                })
+            };
+            return arena.intern(SymExpr::Aggregate {
+                tag: "ref_val".into(),
+                elems: vec![inner],
+            });
+        }
         if let Some(&v) = self.locals.get(&lid) {
             return v;
         }
@@ -588,58 +632,187 @@ impl BlockState {
         })
     }
 
-    fn read_place(&self, arena: &mut SymArena, f: &Function, p: &Place) -> SymId {
+    fn invalidate_ref_targets(&mut self, arena: &mut SymArena, f: &Function, tag: &str) {
+        let targets: Vec<LocalId> = self.refs.values().copied().collect();
+        for target in targets {
+            let tk = f
+                .locals
+                .get(target.index())
+                .map(|l| type_key(&l.ty))
+                .unwrap_or_else(|| "unit".into());
+            let tok = arena.intern(SymExpr::CallResult {
+                callee_id: 0xffff_ffec,
+                callee_name: tag.to_owned(),
+                args: Vec::new(),
+                epoch: self.effect_epoch,
+                ty_key: tk,
+            });
+            self.locals.insert(target, tok);
+        }
+    }
+
+    fn invalidate_arg_refs(&mut self, arena: &mut SymArena, f: &Function, args: &[Operand], tag: &str) {
+        for a in args {
+            let (Operand::Copy(p) | Operand::Move(p)) = a else {
+                continue;
+            };
+            if !p.is_plain_local() {
+                continue;
+            }
+            let Some(&target) = self.refs.get(&p.local) else {
+                continue;
+            };
+            let tk = f
+                .locals
+                .get(target.index())
+                .map(|l| type_key(&l.ty))
+                .unwrap_or_else(|| "unit".into());
+            let tok = arena.intern(SymExpr::CallResult {
+                callee_id: 0xffff_ffeb,
+                callee_name: tag.to_owned(),
+                args: Vec::new(),
+                epoch: self.effect_epoch,
+                ty_key: tk,
+            });
+            self.locals.insert(target, tok);
+        }
+    }
+
+    fn read_place(&self, arena: &mut SymArena, f: &Function, p: &Place) -> Option<SymId> {
         if p.projections.is_empty() {
-            return self.read_local(arena, f, p.local);
+            return Some(self.read_local(arena, f, p.local));
         }
         if matches!(p.projections.as_slice(), [Projection::Deref]) {
             if let Some(&target) = self.refs.get(&p.local) {
-                return self.read_local(arena, f, target);
+                return Some(self.read_local(arena, f, target));
             }
         }
         let mut cur = self.read_local(arena, f, p.local);
+        let mut saw_deref = false;
+        let mut tag_parts = Vec::with_capacity(p.projections.len());
+        let mut elems = Vec::new();
         for pr in &p.projections {
             match pr {
-                Projection::Field(i) => cur = arena.make_extract(cur, *i),
+                Projection::Deref => {
+                    if !saw_deref {
+                        saw_deref = true;
+                        elems.push(self.heap_state);
+                        elems.push(cur);
+                    }
+                    tag_parts.push("D".to_owned());
+                }
+                Projection::Field(i) => {
+                    if saw_deref {
+                        tag_parts.push(format!("F{i}"));
+                    } else {
+                        cur = arena.make_extract(cur, *i);
+                    }
+                }
                 Projection::Index(il) => {
                     let iv = self.read_local(arena, f, *il);
-                    cur = arena.intern(SymExpr::Index { base: cur, idx: iv });
+                    if saw_deref {
+                        tag_parts.push("I".to_owned());
+                        elems.push(iv);
+                    } else {
+                        cur = arena.intern(SymExpr::Index { base: cur, idx: iv });
+                    }
                 }
-                Projection::Deref => cur = arena.intern(SymExpr::Extract { base: cur, idx: 0xffff_0000 }),
                 Projection::Downcast(v) => {
-                    cur = arena.intern(SymExpr::Extract { base: cur, idx: 0x8000_0000 | *v });
+                    if saw_deref {
+                        tag_parts.push(format!("C{v}"));
+                    } else {
+                        cur = arena.intern(SymExpr::Extract { base: cur, idx: 0x8000_0000 | *v });
+                    }
                 }
             }
         }
-        cur
+        if saw_deref {
+            cur = arena.intern(SymExpr::Aggregate {
+                tag: format!("dr:{}", tag_parts.join(".")),
+                elems,
+            });
+        }
+        Some(cur)
     }
 
-    fn read_op(&self, arena: &mut SymArena, f: &Function, op: &Operand) -> SymId {
+    fn read_op(&self, arena: &mut SymArena, f: &Function, op: &Operand) -> Option<SymId> {
         match op {
             Operand::Copy(p) | Operand::Move(p) => self.read_place(arena, f, p),
-            Operand::Const(c) => arena.from_mir_const(c),
-            Operand::FuncRef(id) => arena.intern(SymExpr::Const(SymConst::FuncRef(id.0))),
+            Operand::Const(c) => Some(arena.from_mir_const(c)),
+            Operand::FuncRef(id) => Some(arena.intern(SymExpr::Const(SymConst::FuncRef(id.0)))),
         }
     }
 
-    fn write_place(&mut self, arena: &mut SymArena, f: &Function, p: &Place, v: SymId) {
+    fn write_place(&mut self, arena: &mut SymArena, f: &Function, p: &Place, v: SymId) -> bool {
         if p.projections.is_empty() {
             self.refs.remove(&p.local);
             self.locals.insert(p.local, v);
-            return;
+            if self.fn_borrowed.contains(&p.local) {
+                self.heap_state = arena.intern(SymExpr::Aggregate {
+                    tag: format!("hw:{}", p.local.0),
+                    elems: vec![self.heap_state, v],
+                });
+            }
+            return true;
         }
         if matches!(p.projections.as_slice(), [Projection::Deref]) {
             if let Some(&target) = self.refs.get(&p.local) {
+                self.refs.remove(&target);
                 self.locals.insert(target, v);
-                return;
+                if self.fn_borrowed.contains(&target) {
+                    self.heap_state = arena.intern(SymExpr::Aggregate {
+                        tag: format!("hw:{}", target.0),
+                        elems: vec![self.heap_state, v],
+                    });
+                }
+                return true;
             }
+        }
+        if p.projections.iter().any(|pr| matches!(pr, Projection::Deref)) {
+            // Sound heap-threaded model for cross-block or parameter deref writes:
+            // emit an observable DerefWrite event, advance heap_state, and clobber
+            // every local whose address is taken anywhere in the function.
+            let base = self.read_local(arena, f, p.local);
+            let mut tag_parts = Vec::with_capacity(p.projections.len());
+            let mut args = vec![self.heap_state, base, v];
+            for pr in &p.projections {
+                match pr {
+                    Projection::Deref => tag_parts.push("D".to_owned()),
+                    Projection::Field(i) => tag_parts.push(format!("F{i}")),
+                    Projection::Downcast(c) => tag_parts.push(format!("C{c}")),
+                    Projection::Index(il) => {
+                        tag_parts.push("I".to_owned());
+                        args.push(self.read_local(arena, f, *il));
+                    }
+                }
+            }
+            let kind = format!("DerefWrite:{}", tag_parts.join("."));
+            self.events.push(SymEvent::MemEffect {
+                kind: kind.clone(),
+                args: args.clone(),
+            });
+            self.heap_state = arena.intern(SymExpr::Aggregate {
+                tag: kind,
+                elems: args,
+            });
+            let borrowed: Vec<LocalId> = self.fn_borrowed.iter().copied().collect();
+            for bl in borrowed {
+                let prev_bl = self.read_local(arena, f, bl);
+                let clob = arena.intern(SymExpr::Aggregate {
+                    tag: format!("clobber:{}", bl.0),
+                    elems: vec![self.heap_state, prev_bl],
+                });
+                self.locals.insert(bl, clob);
+            }
+            self.asserted.clear();
+            return true;
         }
         let prev = self.locals.get(&p.local).copied().unwrap_or_else(|| arena.unit());
         let mut tag_parts = Vec::with_capacity(p.projections.len());
         let mut elems = vec![prev, v];
         for pr in &p.projections {
             match pr {
-                Projection::Deref => tag_parts.push("D".to_owned()),
+                Projection::Deref => return false,
                 Projection::Field(i) => tag_parts.push(format!("F{i}")),
                 Projection::Downcast(c) => tag_parts.push(format!("C{c}")),
                 Projection::Index(il) => {
@@ -655,6 +828,13 @@ impl BlockState {
             elems,
         });
         self.locals.insert(p.local, updated);
+        if self.fn_borrowed.contains(&p.local) {
+            self.heap_state = arena.intern(SymExpr::Aggregate {
+                tag: format!("hw:{}", p.local.0),
+                elems: vec![self.heap_state, updated],
+            });
+        }
+        true
     }
 
     fn interval_for(&self, arena: &SymArena, _f: &Function, op: &Operand) -> Option<Interval> {
@@ -710,7 +890,9 @@ fn step_block_stmts(
             | Statement::StorageLive { .. }
             | Statement::StorageDead { .. } => {}
             Statement::Assert { cond, code, .. } => {
-                let cv = st.read_op(arena, f, cond);
+                let Some(cv) = st.read_op(arena, f, cond) else {
+                    return false;
+                };
                 if matches!(arena.get(cv), SymExpr::Const(SymConst::Bool(true))) {
                     continue;
                 }
@@ -722,7 +904,13 @@ fn step_block_stmts(
                 st.asserted.insert(cv);
             }
             Statement::Print { format, value, newline, .. } => {
-                let v = value.as_ref().map(|op| st.read_op(arena, f, op));
+                let v = match value {
+                    Some(op) => match st.read_op(arena, f, op) {
+                        Some(id) => Some(id),
+                        None => return false,
+                    },
+                    None => None,
+                };
                 st.events.push(SymEvent::Print {
                     format: format_code(*format),
                     newline: *newline,
@@ -730,12 +918,16 @@ fn step_block_stmts(
                 });
             }
             Statement::WriteGlobal { global, value, .. } => {
-                let v = st.read_op(arena, f, value);
+                let Some(v) = st.read_op(arena, f, value) else {
+                    return false;
+                };
                 st.global_epoch += 1;
                 st.events.push(SymEvent::WriteGlobal { global: global.0, value: v });
             }
             Statement::Drop { place, .. } => {
-                let v = st.read_place(arena, f, place);
+                let Some(v) = st.read_place(arena, f, place) else {
+                    return false;
+                };
                 let tk = f
                     .locals
                     .get(place.local.index())
@@ -745,14 +937,25 @@ fn step_block_stmts(
                 st.asserted.clear();
             }
             Statement::Swap { a, b, .. } => {
-                let va = st.read_place(arena, f, a);
-                let vb = st.read_place(arena, f, b);
-                st.write_place(arena, f, a, vb);
-                st.write_place(arena, f, b, va);
+                let (Some(va), Some(vb)) = (
+                    st.read_place(arena, f, a),
+                    st.read_place(arena, f, b),
+                ) else {
+                    return false;
+                };
+                if !st.write_place(arena, f, a, vb) || !st.write_place(arena, f, b, va) {
+                    return false;
+                }
                 st.asserted.clear();
             }
             Statement::CapabilityCall { cap, method, args, dst, .. } => {
-                let sargs: Vec<SymId> = args.iter().map(|a| st.read_op(arena, f, a)).collect();
+                let mut sargs = Vec::with_capacity(args.len());
+                for a in args {
+                    let Some(sv) = st.read_op(arena, f, a) else {
+                        return false;
+                    };
+                    sargs.push(sv);
+                }
                 st.effect_epoch += 1;
                 st.events.push(SymEvent::CapCall {
                     cap: cap.clone(),
@@ -772,22 +975,83 @@ fn step_block_stmts(
                         epoch: st.effect_epoch,
                         ty_key: tk,
                     });
-                    st.write_place(arena, f, d, res);
+                    if !st.write_place(arena, f, d, res) {
+                        return false;
+                    }
                 }
+                st.invalidate_arg_refs(arena, f, args, &format!("cap:{cap}.{method}"));
+                st.heap_state = arena.intern(SymExpr::Aggregate {
+                    tag: format!("cap_hs:{}", st.effect_epoch),
+                    elems: vec![st.heap_state],
+                });
                 st.asserted.clear();
             }
             Statement::Assign { place, rvalue, .. } => {
+                let dst_is_ref = place.is_plain_local()
+                    && matches!(
+                        f.locals.get(place.local.index()).map(|l| &l.ty),
+                        Some(Type::Ref { .. })
+                    );
                 let val = match rvalue {
-                    Rvalue::Use(op) => st.read_op(arena, f, op),
-                    Rvalue::Borrow { place: src, .. } if src.is_plain_local() && place.is_plain_local() => {
-                        st.refs.insert(place.local, src.local);
-                        let v = st.read_local(arena, f, src.local);
-                        st.locals.insert(place.local, v);
-                        continue;
+                    Rvalue::Use(op) => {
+                        if let Operand::Copy(src) | Operand::Move(src) = op {
+                            if src.is_plain_local() {
+                                if let Some(&target) = st.refs.get(&src.local) {
+                                    if !place.is_plain_local() {
+                                        return false;
+                                    }
+                                    if matches!(op, Operand::Move(_)) {
+                                        st.refs.remove(&src.local);
+                                    }
+                                    st.locals.remove(&place.local);
+                                    st.refs.insert(place.local, target);
+                                    continue;
+                                }
+                            }
+                        }
+                        if dst_is_ref && !place.is_plain_local() {
+                            return false;
+                        }
+                        let Some(v) = st.read_op(arena, f, op) else {
+                            return false;
+                        };
+                        v
+                    }
+                    Rvalue::Borrow { mutable, place: src } => {
+                        if src.is_plain_local() && place.is_plain_local() {
+                            st.locals.remove(&place.local);
+                            st.refs.insert(place.local, src.local);
+                            continue;
+                        }
+                        let Some(base) = st.read_place(arena, f, src) else {
+                            return false;
+                        };
+                        let mut tag_parts = Vec::with_capacity(src.projections.len());
+                        let mut elems = vec![st.heap_state, base];
+                        for pr in &src.projections {
+                            match pr {
+                                Projection::Deref => tag_parts.push("D".to_owned()),
+                                Projection::Field(i) => tag_parts.push(format!("F{i}")),
+                                Projection::Downcast(c) => tag_parts.push(format!("C{c}")),
+                                Projection::Index(il) => {
+                                    tag_parts.push("I".to_owned());
+                                    elems.push(st.read_local(arena, f, *il));
+                                }
+                            }
+                        }
+                        st.refs.remove(&place.local);
+                        arena.intern(SymExpr::Aggregate {
+                            tag: format!("borrow:{mutable}:{}", tag_parts.join(".")),
+                            elems,
+                        })
                     }
                     Rvalue::BinaryOp { op, lhs, rhs } => {
-                        let lv = st.read_op(arena, f, lhs);
-                        let rv = st.read_op(arena, f, rhs);
+                        let (Some(lv), Some(rv)) = (
+                            st.read_op(arena, f, lhs),
+                            st.read_op(arena, f, rhs),
+                        ) else {
+                            return false;
+                        };
                         let tk = op_ty_key(f, lhs);
                         match op {
                             BinOp::CheckedAdd | BinOp::CheckedSub | BinOp::CheckedMul => {
@@ -866,7 +1130,9 @@ fn step_block_stmts(
                         arena.make_binop(*op, &tk, lv, rv)
                     }
                     Rvalue::UnaryOp { op, operand } => {
-                        let ov = st.read_op(arena, f, operand);
+                        let Some(ov) = st.read_op(arena, f, operand) else {
+                            return false;
+                        };
                         let tk = op_ty_key(f, operand);
                         if matches!(op, UnOp::CheckedNeg) {
                             let nov = arena.make_neg_overflow(&tk, ov);
@@ -877,7 +1143,9 @@ fn step_block_stmts(
                         arena.intern(SymExpr::Un { op: *op, ty_key: tk, operand: ov })
                     }
                     Rvalue::Cast { kind, operand } => {
-                        let ov = st.read_op(arena, f, operand);
+                        let Some(ov) = st.read_op(arena, f, operand) else {
+                            return false;
+                        };
                         let res = arena.intern(SymExpr::Cast { kind: *kind, operand: ov });
                         if matches!(
                             kind,
@@ -901,7 +1169,13 @@ fn step_block_stmts(
                         res
                     }
                     Rvalue::Aggregate { kind, operands } => {
-                        let elems: Vec<SymId> = operands.iter().map(|o| st.read_op(arena, f, o)).collect();
+                        let mut elems = Vec::with_capacity(operands.len());
+                        for o in operands {
+                            let Some(v) = st.read_op(arena, f, o) else {
+                                return false;
+                            };
+                            elems.push(v);
+                        }
                         let tag = match kind {
                             crate::ir::AggregateKind::Vec2 => "vec2".into(),
                             crate::ir::AggregateKind::Vec3 => "vec3".into(),
@@ -911,7 +1185,7 @@ fn step_block_stmts(
                         };
                         arena.intern(SymExpr::Aggregate { tag, elems })
                     }
-                    Rvalue::StaticBytes(b) => arena.intern(SymExpr::Const(SymConst::Bytes(b.clone()))),
+                    Rvalue::StaticBytes(bytes) => arena.intern(SymExpr::Const(SymConst::Bytes(bytes.clone()))),
                     Rvalue::ReadGlobal(gid) => {
                         let tk = module
                             .globals
@@ -925,44 +1199,122 @@ fn step_block_stmts(
                         })
                     }
                     Rvalue::EnumTag(p) => {
-                        let v = st.read_place(arena, f, p);
+                        let Some(v) = st.read_place(arena, f, p) else {
+                            return false;
+                        };
                         arena.intern(SymExpr::Extract { base: v, idx: 0xffff_1000 })
                     }
                     Rvalue::Len(p) => {
-                        let v = st.read_place(arena, f, p);
+                        let Some(v) = st.read_place(arena, f, p) else {
+                            return false;
+                        };
                         arena.intern(SymExpr::Extract { base: v, idx: 0xffff_2000 })
                     }
                     other => {
-                        let tag = format!("{other:?}");
-                        let name = tag.split('{').next().unwrap_or("rv").trim().to_owned();
                         st.effect_epoch += 1;
-                        st.events.push(SymEvent::MemEffect { kind: name.clone(), args: Vec::new() });
-                        arena.intern(SymExpr::CallResult {
+                        let encoded = {
+                            let mut read_p = |a: &mut SymArena, p: &Place| st.read_place(a, f, p);
+                            crate::opt_verify::sym::encode_other_rvalue(other, arena, f, &mut read_p)
+                        };
+                        let Some((name, mut args)) = encoded else {
+                            return false;
+                        };
+                        if dst_is_ref {
+                            args.push(st.heap_state);
+                        }
+                        st.events.push(SymEvent::MemEffect { kind: name.clone(), args: args.clone() });
+                        let tok = arena.intern(SymExpr::CallResult {
                             callee_id: 0xffff_fff1,
                             callee_name: name,
-                            args: Vec::new(),
+                            args,
                             epoch: st.effect_epoch,
                             ty_key: f
                                 .locals
                                 .get(place.local.index())
                                 .map(|l| type_key(&l.ty))
                                 .unwrap_or_else(|| "unit".into()),
-                        })
+                        });
+                        if matches!(
+                            other,
+                            Rvalue::TableGetMut { .. }
+                                | Rvalue::BufferView { mutable: true, .. }
+                                | Rvalue::ColumnsProject { mutable: true, .. }
+                                | Rvalue::Subslice { mutable: true, .. }
+                        ) {
+                            st.heap_state = arena.intern(SymExpr::Aggregate {
+                                tag: format!("ref_mut_hs:{}", st.effect_epoch),
+                                elems: vec![st.heap_state, tok],
+                            });
+                        }
+                        tok
                     }
                 };
                 // Any plain local overwrite invalidates asserted predicate on old symbolic id only
                 // if future assert reads the overwritten local (tracked via new SymId automatically).
-                st.write_place(arena, f, place, val);
+                if !st.write_place(arena, f, place, val) {
+                    return false;
+                }
                 if !place.is_plain_local() {
                     // Indirect/projected write could alias a previously asserted local.
                     st.asserted.clear();
                 }
             }
             other => {
-                let tag = format!("{other:?}");
-                let name = tag.split('{').next().unwrap_or("stmt").trim().to_owned();
                 st.effect_epoch += 1;
-                st.events.push(SymEvent::MemEffect { kind: name, args: Vec::new() });
+                let epoch = st.effect_epoch;
+                let encoded = {
+                    let mut read_p = |a: &mut SymArena, p: &Place| st.read_place(a, f, p);
+                    crate::opt_verify::sym::encode_other_stmt(other, arena, f, &mut read_p)
+                };
+                let Some(eff) = encoded else {
+                    return false;
+                };
+                if eff.invokes_callback {
+                    st.global_epoch += 1;
+                    st.invalidate_ref_targets(arena, f, &eff.tag);
+                    st.heap_state = arena.intern(SymExpr::Aggregate {
+                        tag: format!("cb_hs:{epoch}"),
+                        elems: vec![st.heap_state],
+                    });
+                }
+                st.events.push(SymEvent::MemEffect {
+                    kind: eff.tag.clone(),
+                    args: eff.args.clone(),
+                });
+                if let Some(cp) = eff.mut_place {
+                    let tk = f
+                        .locals
+                        .get(cp.local.index())
+                        .map(|l| type_key(&l.ty))
+                        .unwrap_or_else(|| "unit".into());
+                    let tok = arena.intern(SymExpr::CallResult {
+                        callee_id: 0xffff_ffed,
+                        callee_name: format!("mut:{}", eff.tag),
+                        args: eff.args.clone(),
+                        epoch,
+                        ty_key: tk,
+                    });
+                    if !st.write_place(arena, f, cp, tok) {
+                        return false;
+                    }
+                }
+                if let Some(d) = eff.dst {
+                    let tk = f
+                        .locals
+                        .get(d.local.index())
+                        .map(|l| type_key(&l.ty))
+                        .unwrap_or_else(|| "unit".into());
+                    let tok = arena.intern(SymExpr::CallResult {
+                        callee_id: 0xffff_ffef,
+                        callee_name: eff.tag,
+                        args: eff.args,
+                        epoch,
+                        ty_key: tk,
+                    });
+                    if !st.write_place(arena, f, d, tok) {
+                        return false;
+                    }
+                }
                 st.asserted.clear();
             }
         }
@@ -989,6 +1341,24 @@ pub fn check_cfg_bisimulation(
     let mut queue: VecDeque<(BlockId, BlockId)> = VecDeque::new();
     queue.push_back((before_fn.entry_block, after_fn.entry_block));
     let mut obligations = 0usize;
+
+    let collect_borrowed = |f: &Function| -> BTreeSet<LocalId> {
+        let mut s = BTreeSet::new();
+        for bb in &f.blocks {
+            for stmt in &bb.stmts {
+                if let Statement::Assign {
+                    rvalue: Rvalue::Borrow { place, .. },
+                    ..
+                } = stmt
+                {
+                    s.insert(place.local);
+                }
+            }
+        }
+        s
+    };
+    let mut fn_borrowed = collect_borrowed(before_fn);
+    fn_borrowed.extend(collect_borrowed(after_fn));
 
     while let Some((b_id, a_id)) = queue.pop_front() {
         if !visited.insert((b_id.0, a_id.0)) {
@@ -1028,9 +1398,16 @@ pub fn check_cfg_bisimulation(
             }
         }
 
+        let heap_entry = arena.intern(SymExpr::Param {
+            index: 0x00ff_0000 + b_id.0 as usize,
+            name: format!("b{}_heap", b_id.0),
+            ty_key: "heap".into(),
+        });
         let mut b_state = BlockState {
             locals: init_locals.clone(),
             refs: BTreeMap::new(),
+            fn_borrowed: fn_borrowed.clone(),
+            heap_state: heap_entry,
             events: Vec::new(),
             traps: Vec::new(),
             asserted: BTreeSet::new(),
@@ -1041,6 +1418,8 @@ pub fn check_cfg_bisimulation(
         let mut a_state = BlockState {
             locals: init_locals,
             refs: BTreeMap::new(),
+            fn_borrowed: fn_borrowed.clone(),
+            heap_state: heap_entry,
             events: Vec::new(),
             traps: Vec::new(),
             asserted: BTreeSet::new(),
@@ -1070,48 +1449,64 @@ pub fn check_cfg_bisimulation(
         {
             if let Some(callee) = before_mod.functions.get(cid.index()) {
                 if callee.blocks.len() == 1
+                    && callee.is_fast_math == before_fn.is_fast_math
                     && callee.call_cleanup.is_empty()
                     && callee.trap_cleanup.is_empty()
                     && callee.intrinsic.is_none()
                     && callee.extern_c.is_none()
+                    && callee.locals.iter().all(|l| !l.ty.is_scoped_borrow())
                     && callee.param_count == args.len()
                 {
                     let cbb = &callee.blocks[callee.entry_block.index()];
                     if let Terminator::Return { value: ret_val, .. } = &cbb.terminator {
                         let caller_locals = b_state.locals.clone();
                         let caller_refs = b_state.refs.clone();
-                        let arg_syms: Vec<SymId> =
-                            args.iter().map(|a| b_state.read_op(&mut arena, before_fn, a)).collect();
-                        let mut c_locals = BTreeMap::new();
-                        for (pi, sv) in arg_syms.into_iter().enumerate() {
-                            c_locals.insert(LocalId(pi as u32), sv);
-                        }
-                        b_state.locals = c_locals;
-                        b_state.refs.clear();
-                        if step_block_stmts(before_mod, callee, &cbb.stmts, &mut b_state, &mut arena) {
-                            let ret_sym = b_state.read_op(&mut arena, callee, ret_val);
-                            b_state.locals = caller_locals;
-                            b_state.refs = caller_refs;
-                            if let Some(d) = dst {
-                                b_state.write_place(&mut arena, before_fn, d, ret_sym);
-                            }
-                            if b_state.events == a_state.events && b_state.traps == a_state.traps {
-                                let Some(li) = live_in.get(next.index()) else {
-                                    return BisimResult::Unknown("missing live_in for inline next".into());
-                                };
-                                let mut all_ok = true;
-                                for &lid in li {
-                                    if b_state.locals.get(&lid).copied()
-                                        != a_state.locals.get(&lid).copied()
-                                    {
-                                        all_ok = false;
-                                        break;
-                                    }
+                        let mut arg_syms = Vec::with_capacity(args.len());
+                        let mut args_ok = true;
+                        for a in args {
+                            match b_state.read_op(&mut arena, before_fn, a) {
+                                Some(sv) => arg_syms.push(sv),
+                                None => {
+                                    args_ok = false;
+                                    break;
                                 }
-                                if all_ok {
-                                    obligations += 1;
-                                    queue.push_back((*next, *a_next));
-                                    continue;
+                            }
+                        }
+                        if args_ok {
+                            let mut c_locals = BTreeMap::new();
+                            for (pi, sv) in arg_syms.into_iter().enumerate() {
+                                c_locals.insert(LocalId(pi as u32), sv);
+                            }
+                            b_state.locals = c_locals;
+                            b_state.refs.clear();
+                            if step_block_stmts(before_mod, callee, &cbb.stmts, &mut b_state, &mut arena) {
+                                if let Some(ret_sym) = b_state.read_op(&mut arena, callee, ret_val) {
+                                    b_state.locals = caller_locals;
+                                    b_state.refs = caller_refs;
+                                    let write_ok = match dst {
+                                        Some(d) => b_state.write_place(&mut arena, before_fn, d, ret_sym),
+                                        None => true,
+                                    };
+                                    if write_ok && b_state.events == a_state.events && b_state.traps == a_state.traps {
+                                        let Some(li) = live_in.get(next.index()) else {
+                                            return BisimResult::Unknown("missing live_in for inline next".into());
+                                        };
+                                        let mut all_ok = true;
+                                        for &lid in li {
+                                            if b_state.refs.get(&lid) != a_state.refs.get(&lid)
+                                                || b_state.locals.get(&lid).copied()
+                                                    != a_state.locals.get(&lid).copied()
+                                            {
+                                                all_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if all_ok {
+                                            obligations += 1;
+                                            queue.push_back((*next, *a_next));
+                                            continue;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1127,29 +1522,45 @@ pub fn check_cfg_bisimulation(
         ) = (&b_bb.terminator, &a_bb.terminator)
         {
             if let Some(helper) = after_mod.functions.get(cid.index()) {
-                if helper.name.starts_with("__cold_outline_") && helper.blocks.len() == 1 {
+                if helper.name.starts_with("__cold_outline_")
+                    && helper.blocks.len() == 1
+                    && helper.locals.iter().all(|l| !l.ty.is_scoped_borrow())
+                {
                     let hbb = &helper.blocks[0];
                     if let Terminator::Trap { code: h_code, .. } = hbb.terminator {
                         let saved_locals = a_state.locals.clone();
-                        let arg_syms: Vec<SymId> =
-                            args.iter().map(|a| a_state.read_op(&mut arena, after_fn, a)).collect();
-                        a_state.locals.clear();
-                        for (pi, sv) in arg_syms.into_iter().enumerate() {
-                            a_state.locals.insert(LocalId(pi as u32), sv);
-                        }
-                        if step_block_stmts(after_mod, helper, &hbb.stmts, &mut a_state, &mut arena)
-                        {
-                            if b_code == &h_code
-                                && b_state.events == a_state.events
-                                && b_state.traps == a_state.traps
-                            {
-                                obligations += 1;
-                                a_state.locals = saved_locals;
-                                continue;
+                        let saved_refs = a_state.refs.clone();
+                        let mut arg_syms = Vec::with_capacity(args.len());
+                        let mut args_ok = true;
+                        for a in args {
+                            match a_state.read_op(&mut arena, after_fn, a) {
+                                Some(sv) => arg_syms.push(sv),
+                                None => {
+                                    args_ok = false;
+                                    break;
+                                }
                             }
-                            return BisimResult::Mismatch {
-                                detail: format!("outlined cold block {} changed trap/events", b_id.0),
-                            };
+                        }
+                        if args_ok {
+                            a_state.locals.clear();
+                            a_state.refs.clear();
+                            for (pi, sv) in arg_syms.into_iter().enumerate() {
+                                a_state.locals.insert(LocalId(pi as u32), sv);
+                            }
+                            if step_block_stmts(after_mod, helper, &hbb.stmts, &mut a_state, &mut arena) {
+                                if b_code == &h_code
+                                    && b_state.events == a_state.events
+                                    && b_state.traps == a_state.traps
+                                {
+                                    obligations += 1;
+                                    a_state.locals = saved_locals;
+                                    a_state.refs = saved_refs;
+                                    continue;
+                                }
+                                return BisimResult::Mismatch {
+                                    detail: format!("outlined cold block {} changed trap/events", b_id.0),
+                                };
+                            }
                         }
                     }
                 }
@@ -1170,13 +1581,16 @@ pub fn check_cfg_bisimulation(
 
         // Match terminators and check successor live-in equality!
         let check_live_out = |succ_b: BlockId, bs: &BlockState, as_: &BlockState| -> Result<(), LocalId> {
+            if bs.heap_state != as_.heap_state {
+                return Err(LocalId(u32::MAX - 1));
+            }
             let Some(li) = live_in.get(succ_b.index()) else {
                 return Err(LocalId(u32::MAX));
             };
             for &lid in li {
-                let bv = bs.locals.get(&lid).copied();
-                let av = as_.locals.get(&lid).copied();
-                if bv != av {
+                if bs.refs.get(&lid) != as_.refs.get(&lid)
+                    || bs.locals.get(&lid).copied() != as_.locals.get(&lid).copied()
+                {
                     return Err(lid);
                 }
             }
@@ -1200,8 +1614,12 @@ pub fn check_cfg_bisimulation(
                 Terminator::Branch { cond: bc, then_block: bt, else_block: be, .. },
                 Terminator::Branch { cond: ac, then_block: at, else_block: ae, .. },
             ) => {
-                let bv = b_state.read_op(&mut arena, before_fn, bc);
-                let av = a_state.read_op(&mut arena, after_fn, ac);
+                let (Some(bv), Some(av)) = (
+                    b_state.read_op(&mut arena, before_fn, bc),
+                    a_state.read_op(&mut arena, after_fn, ac),
+                ) else {
+                    return BisimResult::Unknown(format!("block {} branch condition unreadable", b_id.0));
+                };
                 if bv != av {
                     return BisimResult::Unknown(format!("block {} branch condition differs", b_id.0));
                 }
@@ -1217,8 +1635,12 @@ pub fn check_cfg_bisimulation(
                 Terminator::SwitchInt { discr: bd, targets: bt, otherwise: bo, .. },
                 Terminator::SwitchInt { discr: ad, targets: at, otherwise: ao, .. },
             ) if bt.len() == at.len() => {
-                let bv = b_state.read_op(&mut arena, before_fn, bd);
-                let av = a_state.read_op(&mut arena, after_fn, ad);
+                let (Some(bv), Some(av)) = (
+                    b_state.read_op(&mut arena, before_fn, bd),
+                    a_state.read_op(&mut arena, after_fn, ad),
+                ) else {
+                    return BisimResult::Unknown(format!("block {} switch discr unreadable", b_id.0));
+                };
                 if bv != av {
                     return BisimResult::Unknown(format!("block {} switch discr differs", b_id.0));
                 }
@@ -1243,16 +1665,25 @@ pub fn check_cfg_bisimulation(
                         let an_s = after_mod.functions.get(af.index()).map(|f| f.name.as_str());
                         bn_s == an_s
                     }
-                    _ => b_state.read_op(&mut arena, before_fn, bc)
-                        == a_state.read_op(&mut arena, after_fn, ac),
+                    _ => match (
+                        b_state.read_op(&mut arena, before_fn, bc),
+                        a_state.read_op(&mut arena, after_fn, ac),
+                    ) {
+                        (Some(bv), Some(av)) => bv == av,
+                        _ => false,
+                    },
                 };
                 if !callees_match {
                     return BisimResult::Unknown(format!("block {} callee differs", b_id.0));
                 }
                 for (b_arg, a_arg) in ba.iter().zip(aa.iter()) {
-                    if b_state.read_op(&mut arena, before_fn, b_arg)
-                        != a_state.read_op(&mut arena, after_fn, a_arg)
-                    {
+                    let (Some(bv), Some(av)) = (
+                        b_state.read_op(&mut arena, before_fn, b_arg),
+                        a_state.read_op(&mut arena, after_fn, a_arg),
+                    ) else {
+                        return BisimResult::Unknown(format!("block {} call arg unreadable", b_id.0));
+                    };
+                    if bv != av {
                         return BisimResult::Unknown(format!("block {} call arg differs", b_id.0));
                     }
                 }
@@ -1262,8 +1693,12 @@ pub fn check_cfg_bisimulation(
                 queue.push_back((*bn, *an));
             }
             (Terminator::Return { value: bv, .. }, Terminator::Return { value: av, .. }) => {
-                let br = b_state.read_op(&mut arena, before_fn, bv);
-                let ar = a_state.read_op(&mut arena, after_fn, av);
+                let (Some(br), Some(ar)) = (
+                    b_state.read_op(&mut arena, before_fn, bv),
+                    a_state.read_op(&mut arena, after_fn, av),
+                ) else {
+                    return BisimResult::Unknown(format!("block {} return value unreadable", b_id.0));
+                };
                 if br != ar {
                     return BisimResult::Unknown(format!("block {} return value differs", b_id.0));
                 }

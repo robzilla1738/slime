@@ -397,10 +397,19 @@ pub fn run_pipeline_checked(
                     EquivStatus::Proved { method, .. } => {
                         metrics.proved_count += 1;
                         if fr.changed {
-                            function_outcomes.insert(
-                                fr.name.clone(),
-                                FunctionProofOutcome::Proved { method: *method },
-                            );
+                            // Never let a later pass erase an earlier FallbackTested or Rejected verdict.
+                            if !matches!(
+                                function_outcomes.get(&fr.name),
+                                Some(
+                                    FunctionProofOutcome::Rejected { .. }
+                                        | FunctionProofOutcome::FallbackTested { .. }
+                                )
+                            ) {
+                                function_outcomes.insert(
+                                    fr.name.clone(),
+                                    FunctionProofOutcome::Proved { method: *method },
+                                );
+                            }
                         } else {
                             function_outcomes
                                 .entry(fr.name.clone())
@@ -415,11 +424,11 @@ pub fn run_pipeline_checked(
                         metrics.fallback_count += 1;
                         metrics
                             .fallback_functions
-                            .push((fr.name.clone(), fallback_reason.clone()));
-                        if !matches!(
-                            function_outcomes.get(&fr.name),
-                            Some(FunctionProofOutcome::Rejected { .. })
-                        ) {
+                            .push((fr.name.clone(), format!("samples={samples}; {fallback_reason}")));
+                        let prev = function_outcomes.get(&fr.name);
+                        let keep_prev = matches!(prev, Some(FunctionProofOutcome::Rejected { .. }))
+                            || matches!(prev, Some(FunctionProofOutcome::FallbackTested { samples: 0, .. }) if *samples > 0);
+                        if !keep_prev {
                             function_outcomes.insert(
                                 fr.name.clone(),
                                 FunctionProofOutcome::FallbackTested {

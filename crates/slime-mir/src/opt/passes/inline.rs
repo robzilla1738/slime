@@ -39,6 +39,10 @@ fn is_inlineable_callee(module: &Module, caller: &Function, callee: &Function) -
         || callee.extern_c.is_some()
         || callee.gpu_stage.is_some()
         || callee.is_fast_math != caller.is_fast_math
+        || (callee.is_may_park && !caller.is_may_park)
+        || (callee.is_worker_blocking && !caller.is_worker_blocking)
+        || (caller.is_no_alloc && !callee.is_no_alloc)
+        || (caller.is_real_time && !callee.is_real_time)
         || !callee.call_cleanup.is_empty()
         || !callee.trap_cleanup.is_empty()
         || !callee.narrow_views.is_empty()
