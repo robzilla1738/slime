@@ -176,9 +176,49 @@ python3 tools/ci_perf_guard.py --slime target/release/slime --baseline /tmp/p05_
 
 All 8 `shop` `object_bytes` entries are identical. No `SLIME_PERF_OVERRIDE` was used. No compile/codegen hot paths were modified; the single-shot `+3.5%` `shop.release_build_ms` delta reflects concurrent swarm host contention and remains disclosed for quiet-machine rerun. (Round 2 only updated `rust_emit.rs` / `rust_bind.rs` emitter strings and tests with zero runtime or compile-pipeline changes, so the Round 1 paired guard stands.)
 
+## Cross-crate `pub use` re-export upgrade (`v0.1.0/opt-p05-reexports`)
+
+Follow-up standalone PR branching from `v0.1.0/integration` (`6fea81c6`) to resolve cross-crate `pub use` re-exports and eliminate silent skips in `crates/slime-interop/src/rust_bind.rs` (zero hand-written glue, zero edits to `lib.rs` or any actively claimed file):
+
+1. **Per-crate scoped multi-crate resolution (`CrateDoc`, `ItemKey`, `CollectedItem`):**
+   - Keyed all items by `(crate_idx, item_id)` so numeric IDs never collide across crates in `rustdoc` format 61.
+   - Added `RustBindOptions::dep_jsons` (`BTreeMap<String, String>`) plus offline transitive dependency discovery `rust_bind::discover_dep_rustdoc_jsons` using `cargo metadata --offline --format-version 1` (following `resolve.nodes` for exact versions) and `cargo +nightly rustdoc --offline -- -Z unstable-options --output-format json`.
+   - Preserved root-crate export paths and aliases (`pub use dep::Foo as Bar;` -> `root::Bar`, `pub use serde_core::de;` -> `serde::de::*`, `pub use futures_channel as channel;` -> `futures::channel::*`), with O(1) `paths[id]` matching (`crate_id == 0`) plus module-walk fallback and cycle detection across both module and item `use` chains.
+   - Skipped `#[doc(hidden)]` re-exports/items (matching `#[doc(hidden)]` attribute syntax, never plain doc comments), skipped duplicate renamed aliases by canonical `ItemKey`, and prevented short-name fallback from misbinding external types (e.g. `std::io::Error` -> crate's `Error`).
+   - Replaced `collect_module_items`'s silent `continue` on unresolved `pub use` target IDs with explicit per-item `R_BIND_PROC_MACRO`, `R_BIND_DECL_MACRO`, or `R_BIND_EXTERN_TYPE` diagnostics (including stdlib re-exports and anonymous `as _` re-exports not already exposed by name).
+   - Moved `index`, `paths`, and `external_crates` out of the parsed `Json` root (`remove` instead of deep `clone`), and captured child `cargo +nightly rustdoc` output via `.output()`.
+
+2. **Refreshed Top-50 cached Rust crate audit (`docs/v0.1.0/evidence/orders/P05/top50_crates.json`):**
+
+| Metric | Round 3 (`6fea81c6`) | Upgraded (`opt-p05-reexports`) | Delta |
+| --- | ---: | ---: | ---: |
+| `rustdoc_ok` | `50 / 50` | **`50 / 50`** | `0` |
+| `bind_ok` / `bind_err` | `50 / 0` | **`50 / 0`** | `0` |
+| `slime_check_ok` | `50 / 50` | **`50 / 50`** | `0` |
+| `shim_check_ok` | `50 / 50` | **`50 / 50`** | `0` |
+| Crates emitting wrapped APIs (`>= 45/50` bar) | `44 / 50` | **`47 / 50`** | **`+3`** |
+| `wrapped_complete` | `1` (`sha2`) | **`0`** (`sha2` now follows `digest` + `hybrid_array`) | `-1` (honest) |
+| `wrapped_with_diagnostics` | `43` | **`47`** | **`+4`** |
+| `diagnostics_only` | `6` | **`3`** (`serde_derive`, `cfg-if`, `thiserror`) | **`-3`** |
+| Total wrapped items | `2,385` | **`3,088`** | **`+703`** |
+| Total skipped items (all with explicit `R_BIND_*`) | `2,266` | **`4,132`** | `+1,866` (re-exported deps now inspected honestly) |
+| Full `staticlib`+`cdylib` builds | `3 / 3` | **`6 / 6`** (`serde`, `clap`, `futures`, `serde_json`, `rand`, `syn`) | **`+3`** |
+
+Key crate upgrades from cross-crate `pub use`:
+- `clap@4.6.7`: `0 -> 283` wrapped (`9` value structs, `20` handles, `9` enums, `10` traits, `235` methods; `deps: anstyle, clap_builder`; `21` exported `_slime_clap_*` dylib symbols = `abi_version` + `20` `*_drop` destructors; `28M` staticlib; all `235` methods are commented `// requires manual C trampoline` signatures per existing `build_shim_call` scope).
+- `futures@0.3.34`: `0 -> 59` wrapped (`14` handles, `2` enums, `24` traits, `4` fns, `15` methods; `deps: futures_channel, futures_core, futures_executor, futures_io, futures_sink, futures_task, futures_util`; `15` exported `_slime_futures_*` dylib symbols = `abi_version` + `14` `*_drop` destructors; `20M` staticlib; all `19` fns/methods are commented `// requires manual C trampoline` signatures per existing `build_shim_call` scope).
+- `serde@1.0.230`: `0 -> 24` wrapped (`2` handles, `22` traits, `0` fns/methods; `deps: serde_core`; `3` exported `_slime_serde_*` dylib symbols = `abi_version` + `2` `*_drop` destructors; `19M` staticlib).
+- `thiserror@2.0.27`: `diagnostics_only` (`deps: thiserror_impl`; now reports `R_BIND_PROC_MACRO: 1` + `R_BIND_NO_PUBLIC_ITEMS: 1`).
+- Also gained automatically: `reqwest` `71 -> 149`, `hyper` `20 -> 86`, `sha2` `10 -> 68`, `tracing` `13 -> 62`, `digest` `24 -> 56`, `rayon` `20 -> 40`, `rand` `44 -> 57`, `futures-util` `14 -> 25`, `syn` `252 -> 255`, `time` `329 -> 332`, `parking_lot` `16 -> 18`, `indexmap` `6 -> 7`, `hashbrown` `2 -> 3`, `url` `35 -> 36`.
+- Compiled `serde`, `clap`, and `futures` `.dylib` shims linked and executed cleanly in a C11 harness (`FACADE_DYLIBS_OK`).
+- New regression suite `crates/slime-interop/tests/p05_reexports.rs` (**5/5**): cross-crate renamed/module re-exports compiled to `staticlib`+`cdylib` and invoked from C (plus generic/lifetime/DST/borrowed-enum diagnostics), cyclic module + cyclic item `use` termination and duplicate alias dedup, `#[doc(hidden)]`/private filtering and per-item unresolved `R_BIND_*` codes, offline Cargo graph `discover_dep_rustdoc_jsons`, and doc-comment non-matching.
+- **Verification on `v0.1.0/opt-p05-reexports`:**
+  - macOS ARM64 (`rustc 1.100.1`, `rustdoc 1.102.0-nightly`): `p04_foreign_boundary` **4/4**, `p05_proof_first` **7/7**, `p05_reexports` **5/5**, `p05_review_rust_emit_adversarial` **19/19**, `p05_rust_bridge` **6/6**, `p05_review_rust_bridge_e2e` **2/2**, `p05_service_bridge_e2e` **2/2** (`PARSEABLE_NS=1008 vs 4709`, `E2E_NS=15208 vs 8000`), `cargo clippy --locked --workspace --all-targets -- -D warnings` **0 warnings**, `check_docs_codeblocks.sh` **95/95 OK**.
+  - Linux x86-64 (`boat.dev --from slime-v010-base`, kernel `7.0.0-44-generic`, `rustc 1.101.0`, sandbox `bx_wt664aw6` deleted): `p04_foreign_boundary` **4/4**, `p05_proof_first` **7/7**, `p05_reexports` **5/5** (`1` nightly `rustdoc` sub-test skipped), `p05_review_rust_emit_adversarial` **19/19**, `p05_rust_bridge` **6/6** (`3` nightly `rustdoc` sub-tests skipped), `p05_review_rust_bridge_e2e` **2/2**, `p05_service_bridge_e2e` **2/2** (`1` nightly `rustdoc` sub-test skipped; `PARSEABLE_NS=917 vs 2773`, `E2E_NS=64491 vs 3650`).
+
 ## Disclosed open items (honest gaps)
 
-- **Top-50 crate wrapping depth:** all **`50/50`** top cached crates now resolve via offline `cargo +nightly rustdoc`, bind cleanly (`bind_err = 0`), pass `slime check` (`50/50`), and pass `cargo +nightly check --offline` (`50/50`), with `44/50` emitting wrapped runtime APIs (`1` `wrapped_complete` + `43` `wrapped_with_diagnostics`) and `6/50` honestly `diagnostics_only` (macro-only or pure external-crate re-export facades: `serde`, `serde_derive`, `cfg-if`, `thiserror`, `futures`, `clap`). Remaining `R_BIND_*` skips represent features requiring manual glue (generics, lifetimes, unsafe/raw-ptr, GATs, HRTBs, compound returns, borrowed enum payloads, `!Sized` DSTs, external types).
+- **Top-50 crate wrapping depth:** all **`50/50`** top cached crates resolve via offline `cargo +nightly rustdoc` with transitive cross-crate `pub use` discovery, bind cleanly (`bind_err = 0`), pass `slime check` (`50/50`), and pass `cargo +nightly check --offline` (`50/50`), with **`47/50`** emitting wrapped runtime APIs (`0` `wrapped_complete` + `47` `wrapped_with_diagnostics`; `3,088` wrapped / `4,132` skipped total) and **`3/50`** honestly `diagnostics_only` (strictly compile-time-macro-only crates: `serde_derive`, `cfg-if`, `thiserror`, each reporting exact `R_BIND_PROC_MACRO` / `R_BIND_DECL_MACRO` diagnostics). Remaining `R_BIND_*` skips represent features requiring manual glue (generics, lifetimes, unsafe/raw-ptr, GATs, HRTBs, compound returns, borrowed enum payloads, `!Sized` DSTs, stdlib/external types such as `typenum` size markers via `hybrid_array`).
 - **Direct `slime-tasks` S04 integration:** `crates/slime-tasks/src/{frame,lib,scheduler,sync}.rs` is actively held by `S04` (PR #110); `rust_emit`/`rust_bind` match S04's cooperative cancellation and parked-completion model via `slime_bridge` without modifying locked S04 files.
 - **CLI flag wiring for `rust_bind`:** `crates/slime-cli/src/commands/bind/mod.rs` and `crates/slime-cli/src/v05_cli.rs` are actively held by `P07` / `C01`, so `rust_bind` ships as a public `slime-interop` library API ready to wire into `slime bind` once unlocked.
 - **Unrun environments / full campaigns:** `rustdoc` JSON sub-tests on Linux `boat.dev` (no nightly `rustdoc` in `slime-v010-base`), Windows MSVC / Linux ARM64 cross-runs, quiet-host `ci_perf_guard.py` timing rerun, and full scorecard campaigns (`A01`–`A03`, `A15`, `A16`, `A19`, `A21`, `A24`–`A26`, `A42`).

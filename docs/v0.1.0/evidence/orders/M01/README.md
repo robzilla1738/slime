@@ -8,7 +8,7 @@
 
 ## Summary
 
-M01 makes Slime's GPU `f32` compilation exact by default (0 ULP, round-to-nearest ties-to-even, canonical quiet NaN `0x7fc00000`, signed zeros and subnormals preserved) using pure 32-bit portable WGSL/SPIR-V/MSL/HLSL helpers (`crates/slime-gpu/src/exact/`), requiring zero `f64`/`u64` GPU extensions. Hardware fast paths are enabled **only** when both the deterministic startup self-test passes and a matching SHA-256-sealed `ChipProofCertificate` matches the exact device and driver version. `@within(ulps)` tolerance typing (`FloatPrecision`, `validate_precision_flow`, `E_GPU_PRECISION_LOSS`) prevents inexact values from reaching exact or narrower-tolerance sinks. `.slimerun` archives record which GPU math mode ran in an optional backwards-compatible `GPUM` binary trailer and in JSON export. `runtime/gpu-tests/` ships the reproducible multi-vendor verification kit (`exact_oracle.h`, `exhaustive_metal.m`, `exhaustive_vulkan.c`, `exhaustive_webgpu.mjs`).
+M01 makes Slime's GPU `f32` compilation exact by default (0 ULP, round-to-nearest ties-to-even, canonical quiet NaN `0x7fc00000`, signed zeros and subnormals preserved) using pure 32-bit portable WGSL/SPIR-V/MSL/HLSL helpers (`crates/slime-gpu/src/exact/`), requiring zero `f64`/`u64` GPU extensions. Hardware fast paths are enabled **only** when both the deterministic startup self-test passes and a matching SHA-256-sealed `ChipProofCertificate` matches the exact device and driver version. `@within(ulps)` tolerance typing (`FloatPrecision`, `validate_precision_flow`, `E_GPU_PRECISION_LOSS`) prevents inexact values from reaching exact or narrower-tolerance sinks. `.slimerun` archives record which GPU math mode ran in an optional backwards-compatible `GPUM` binary trailer and in JSON export. `runtime/tests/gpu/` ships the reproducible multi-vendor verification kit (`exact_oracle.h`, `exhaustive_metal.m`, `exhaustive_vulkan.c`, `exhaustive_webgpu.mjs`).
 
 ## Proof-first baseline vs post-fix
 
@@ -197,7 +197,7 @@ cargo run --locked -p slime-gpu --example emit_m01_suite -- target/m01-fixtures
 ```sh
 xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -ffp-contract=off -fno-fast-math \
   -framework Foundation -framework Metal \
-  runtime/gpu-tests/exhaustive_metal.m -o target/m01_exhaustive_metal
+  runtime/tests/gpu/exhaustive_metal.m -o target/m01_exhaustive_metal
 ./target/m01_exhaustive_metal target/m01-fixtures target/m01-dumps
 ```
 
@@ -206,13 +206,13 @@ SLIME_M01_DUMP_DIR=target/m01-dumps cargo test --locked --release -p slime-vm --
 ```
 
 ```sh
-node runtime/gpu-tests/exhaustive_webgpu.mjs target/m01-fixtures
+node runtime/tests/gpu/exhaustive_webgpu.mjs target/m01-fixtures
 ```
 
 ```sh
 for f in target/m01-fixtures/*.spv; do spirv-val --target-env vulkan1.3 "$f"; done
 cc -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -fno-fast-math \
-  -Iruntime/gpu-tests runtime/gpu-tests/exhaustive_vulkan.c -lvulkan -lm \
+  -Iruntime/tests/gpu runtime/tests/gpu/exhaustive_vulkan.c -lvulkan -lm \
   -o target/m01_exhaustive_vulkan
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json ./target/m01_exhaustive_vulkan target/m01-fixtures 65536
 ```
@@ -234,7 +234,7 @@ git diff --check
 
 1. **Open external hardware requirement (cannot be certified on Apple M5 Max or Lavapipe software ICD):**
    - `hardware: real NVIDIA, AMD, Intel, Apple, Qualcomm and ARM graphics chips`
-   - Only **Apple** (Apple M5 Max, Metal 4 + Chrome `159` WebGPU + WebKit `27.2` WebGPU) was executed physically. **NVIDIA, AMD, Intel, Qualcomm (Adreno), and ARM (Mali/Immortalis)** physical hardware runs remain open; `runtime/gpu-tests/exhaustive_vulkan.c` and `runtime/gpu-tests/README.md` are ready to run unchanged on those devices.
+   - Only **Apple** (Apple M5 Max, Metal 4 + Chrome `159` WebGPU + WebKit `27.2` WebGPU) was executed physically. **NVIDIA, AMD, Intel, Qualcomm (Adreno), and ARM (Mali/Immortalis)** physical hardware runs remain open; `runtime/tests/gpu/exhaustive_vulkan.c` and `runtime/tests/gpu/README.md` are ready to run unchanged on those devices.
 2. **Missed 30-kernel `< 1.3x` cost target on portable / transcendental kernels:** `k08`, `k10`, `k12`, `k13`, `k15`–`k30` exceed `1.3x` on Apple M5 Max in the configurations reported above (portable basic exact is `1.38x–9.26x`, guarded `k15`–`k18` are `1.36x–2.85x`, pure-`u32` `k13_normalize3` is `33.94x`, and pure-`u32` emulated-`f64` transcendentals are `30.38x–156.76x`).
 3. **`.slime` source `@within(ulps)` attribute plumbing:** `crates/slime-hir/src/attrs.rs` remains claimed by `G11` (PR #111 Round 2 in review; `crates/slime-check/src/checker.rs` was freed by `D07` at `71b29391`). The full tolerance lattice, parser (`FloatPrecision::parse_within_attr`), `E_GPU_PRECISION_LOSS` type/flow validator (`validate_precision_flow` called from `slime-gpu::validate`), and `CompileOptions::with_within_ulps` API are shipped and tested end-to-end, while `@within(ulps)` parsing from `.slime` source text waits on `G11`.
 4. **Remaining non-`slime_exact_*` intrinsics:** `naga_emit.rs` now lowers `Add`, `Sub`, `Mul`, `Div`, `Sqrt`, `Fma`, `Lt`/`Le`/`Gt`/`Ge`/`Eq`/`Ne`, `Dot`, `LengthSq`, `Length`, `Distance`, `Normalize`, `Exp`, `Exp2`, `Log`, `Log2`, `Sin`, `Cos`, `Tan`, `Atan`, `Atan2`, `Asin`, `Acos`, `Pow`, `InverseSqrt`, and `Hypot` through `ExactHelperImporter`. `MinMax` and `Rounding` continue to use G01/Naga lowering.

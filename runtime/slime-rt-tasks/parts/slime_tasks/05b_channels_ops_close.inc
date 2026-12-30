@@ -269,35 +269,6 @@ int slime_chan_try_recv(slime_chan_t *chan, void *out_item) {
     return slime_chan_recv_state(chan, out_item);
 }
 
-bool slime_chan_cancel_send_waiter(slime_chan_t *chan, slime_task_id_t task_id, void *out_rejected) {
-    if (!chan) {
-        return false;
-    }
-    uint8_t *removed = NULL;
-    st_mutex_lock(&chan->mu);
-    uint32_t sidx = st_id_map_get(&chan->sw_map, task_id);
-    if (sidx != UINT32_MAX) {
-        removed = chan->send_waiters[sidx].item;
-        sw_unlink_node_locked(chan, sidx);
-        st_mutex_lock(&chan->pool->mu);
-        st_task_entry_t *se = slot_get_locked(chan->pool, task_id);
-        if (se && se->waiting_chan == chan) {
-            se->waiting_chan = NULL;
-        }
-        wg_clear_wait_locked(chan->pool, task_id);
-        st_mutex_unlock(&chan->pool->mu);
-    }
-    st_mutex_unlock(&chan->mu);
-    if (!removed) {
-        return false;
-    }
-    if (out_rejected) {
-        memcpy(out_rejected, removed, chan->elem_size);
-    }
-    free(removed);
-    return true;
-}
-
 bool slime_chan_cancel_recv_waiter(slime_chan_t *chan, slime_task_id_t task_id, void *out_item) {
     if (!chan) {
         return false;
