@@ -74,11 +74,11 @@ fn lower_scoped_module_inner(
     names: &crate::ModuleScopes,
     std_module: Option<&str>,
 ) -> crate::hir::HirModule {
-    let inline = (names.is_empty() && std_module.is_none())
+    let mut inline = (names.is_empty() && std_module.is_none())
         .then(|| crate::forms::everyday::flatten_inline_modules(module))
         .flatten();
-    let (active_module, inline_scopes, inline_diags) = match &inline {
-        Some((m, s, d)) => (m, Some(s), d.as_slice()),
+    let (active_module, inline_scopes, inline_diags) = match &mut inline {
+        Some((m, s, d)) => (&*m, Some(s), d.as_slice()),
         None => (module, None, &[][..]),
     };
     let mut ctx = LowerCtx::new(id, active_module, width, names);
@@ -87,6 +87,9 @@ fn lower_scoped_module_inner(
     ctx.register_top_level(active_module);
     ctx.resolve_pending_std_uses(active_module, width);
     if let Some(scopes) = inline_scopes {
+        for (name, span) in &ctx.std_bindings {
+            scopes.insert_into_enclosing(*span, name);
+        }
         ctx.names = scopes;
         ctx.constants = crate::constants::Constants::new(
             active_module,
@@ -143,6 +146,7 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) in_self_builtin_expansion: bool,
     pub(crate) next_hir_id: u32,
     pub(crate) pending_std_uses: Vec<(crate::std_imports::StdUseTarget, Span)>,
+    pub(crate) std_bindings: Vec<(String, Span)>,
     pub(crate) has_local_std_mod: bool,
     pub(crate) std_module: Option<&'a str>,
     pub(crate) diagnostics: DiagnosticBag,
@@ -199,6 +203,7 @@ impl<'a> LowerCtx<'a> {
             in_self_builtin_expansion: false,
             next_hir_id: 0,
             pending_std_uses: Vec::new(),
+            std_bindings: Vec::new(),
             has_local_std_mod,
             std_module: None,
             diagnostics,
