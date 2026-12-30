@@ -61,6 +61,11 @@ fn load_wrap(fail: bool) -> Result<i32, Wrap<IoErr>> {
     Ok(v + 2)
 }
 
+fn wrap_generic<E>(r: Result<i32, E>) -> Result<i32, Wrap<E>> {
+    let v = r?;
+    Ok(v + 3)
+}
+
 pub fn run_app(fail: bool) -> i32 {
     match load_app(fail) {
         Ok(v) => v,
@@ -70,6 +75,13 @@ pub fn run_app(fail: bool) -> i32 {
 
 pub fn run_wrap(fail: bool) -> i32 {
     match load_wrap(fail) {
+        Ok(v) => v,
+        Err(w) => w.inner.code * 10 + w.inner.detail.len().to_i32(),
+    }
+}
+
+pub fn run_wrap_generic(fail: bool) -> i32 {
+    match wrap_generic(read_io(fail)) {
         Ok(v) => v,
         Err(w) => w.inner.code * 10 + w.inner.detail.len().to_i32(),
     }
@@ -84,6 +96,8 @@ pub fn run_wrap(fail: bool) -> i32 {
         ("run_app", true, 111, false),
         ("run_wrap", false, 44, true),
         ("run_wrap", true, 74, false),
+        ("run_wrap_generic", false, 45, true),
+        ("run_wrap_generic", true, 74, false),
     ] {
         let before = (
             vm.alloc_count,

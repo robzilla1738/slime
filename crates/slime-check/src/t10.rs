@@ -380,7 +380,6 @@ pub(super) fn find_op_trait_method(
 
 /// Outcome of resolving a canonical one-hop `From` conversion for `?`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(super) enum FromResolution {
     Unique {
         trait_id: DefId,
@@ -573,14 +572,6 @@ pub(super) fn resolve_from_impl(
                 .map(|(tid, fid, _, sp)| (tid, fid, sp))
                 .collect(),
         ),
-    }
-}
-
-/// Finds a unique canonical one-hop `From` impl converting `src_ty -> dst_ty`.
-pub(super) fn find_from_impl(hir: &HirModule, dst_ty: &Ty, src_ty: &Ty) -> Option<DefId> {
-    match resolve_from_impl(hir, dst_ty, src_ty, &Default::default()) {
-        FromResolution::Unique { fn_id, .. } => Some(fn_id),
-        FromResolution::Ambiguous(_) | FromResolution::None => None,
     }
 }
 
