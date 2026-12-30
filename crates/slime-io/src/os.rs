@@ -97,8 +97,16 @@ impl FsCap for OsFs {
 
     fn sync(&mut self, path: &str) -> IoResult<()> {
         // FlushFileBuffers requires a write-capable handle on Windows; on Unix
-        // fsync on a read-only descriptor is valid, so open read-write there too.
-        let f = OpenOptions::new().read(true).write(true).open(path).map_err(map_io_err)?;
+        // fsync on a read-only descriptor is valid and must not require write
+        // permission.
+        #[cfg(windows)]
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(map_io_err)?;
+        #[cfg(not(windows))]
+        let f = File::open(path).map_err(map_io_err)?;
         f.sync_all().map_err(map_io_err)
     }
 
