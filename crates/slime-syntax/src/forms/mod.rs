@@ -10,6 +10,7 @@ pub(crate) mod statement;
 pub(crate) mod everyday;
 pub(crate) mod expression;
 pub mod cleanup;
+pub mod lanes;
 
 #[allow(unused_imports)]
 pub(crate) mod prelude {

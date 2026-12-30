@@ -94,6 +94,15 @@ typedef struct net_waiter {
     struct net_waiter *next;
 } net_waiter_t;
 
+enum { NET_MAX_CHUNKS = 24, NET_DEFAULT_INIT_CAP = 256 };
+
+typedef struct {
+    _Atomic(net_slot_t *) chunks[NET_MAX_CHUNKS];
+    size_t chunk_lens[NET_MAX_CHUNKS];
+    size_t chunk_count;
+    _Atomic size_t cap;
+} net_slot_table_t;
+
 struct slime_net_v1 {
     pthread_mutex_t mu;
     pthread_mutex_t reactor_mu;
@@ -104,6 +113,7 @@ struct slime_net_v1 {
     int reactor_chan_fd;
     uint64_t reactor_listener_handle;
     int reactor_listener_fd;
+    size_t reactor_slot_cap;
     uint32_t *slot_to_vec;
     uint64_t *slot_wait_gen;
     uint64_t *slot_seen_gen;
@@ -116,12 +126,68 @@ struct slime_net_v1 {
     size_t listen_count;
     net_rule_t *connect_rules;
     size_t connect_count;
-    size_t max_conns;
+    size_t max_conns; /* 0 = dynamic unbounded up to OS limits */
+    size_t chunk_base_size;
+    int dynamic_cap;
     _Atomic size_t live_listeners;
     _Atomic size_t live_streams;
-    net_slot_t *listeners;
-    net_slot_t *streams;
+    net_slot_table_t listeners;
+    net_slot_table_t streams;
 };
+
+#if defined(__GNUC__) || defined(__clang__)
+#define SLIME_NET_NOINLINE __attribute__((noinline))
+#else
+#define SLIME_NET_NOINLINE
+#endif
+
+static SLIME_NET_NOINLINE net_slot_t *slot_table_at(const net_slot_table_t *t, size_t base_size, size_t idx) {
+    size_t cap = atomic_load_explicit(&t->cap, memory_order_acquire);
+    if (idx >= cap || base_size == 0u) return NULL;
+    if (idx < base_size) {
+        net_slot_t *c0 = atomic_load_explicit(&t->chunks[0], memory_order_acquire);
+        return c0 ? &c0[idx] : NULL;
+    }
+    size_t q = idx / base_size;
+    size_t c = 1u;
+    size_t start = base_size;
+    while (q >= 2u && c + 1u < NET_MAX_CHUNKS) {
+        q >>= 1u;
+        start <<= 1u;
+        c++;
+    }
+    net_slot_t *arr = atomic_load_explicit(&t->chunks[c], memory_order_acquire);
+    if (!arr || idx < start) return NULL;
+    return &arr[idx - start];
+}
+
+static SLIME_NET_NOINLINE int slot_table_grow_locked(
+    net_slot_table_t *t, size_t base_size, size_t hard_max) {
+    size_t cur_cap = atomic_load_explicit(&t->cap, memory_order_relaxed);
+    if (hard_max > 0u && cur_cap >= hard_max) return 0;
+    if (t->chunk_count >= NET_MAX_CHUNKS) return 0;
+    size_t c = t->chunk_count;
+    size_t len = (c == 0u) ? base_size : (base_size << (c - 1u));
+    if (hard_max > 0u && len > hard_max - cur_cap) {
+        len = hard_max - cur_cap;
+    }
+    if (len == 0u || cur_cap >= (size_t)UINT32_MAX - 1u) return 0;
+    if (len > (size_t)UINT32_MAX - 1u - cur_cap) {
+        len = (size_t)UINT32_MAX - 1u - cur_cap;
+    }
+    net_slot_t *arr = (net_slot_t *)calloc(len, sizeof(net_slot_t));
+    if (!arr) return 0;
+    for (size_t i = 0; i < len; i++) {
+        (void)pthread_mutex_init(&arr[i].mu, NULL);
+        arr[i].fd = -1;
+        arr[i].watched_fd = -1;
+    }
+    t->chunk_lens[c] = len;
+    atomic_store_explicit(&t->chunks[c], arr, memory_order_release);
+    t->chunk_count = c + 1u;
+    atomic_store_explicit(&t->cap, cur_cap + len, memory_order_release);
+    return 1;
+}
 
 static void free_rules(net_rule_t *rules, size_t count) {
     if (!rules) return;
@@ -246,29 +312,40 @@ static int rules_match_host(
     return 0;
 }
 
-static int alloc_net_slot(net_slot_t *arr, size_t cap, size_t *hint, int fd, uint64_t *out_handle) {
-    size_t start = hint ? (*hint % cap) : 0;
-    for (size_t off = 0; off < cap; off++) {
-        size_t i = (start + off) % cap;
-        net_slot_t *s = &arr[i];
-        pthread_mutex_lock(&s->mu);
-        if (!s->used && !s->exhausted && !atomic_load_explicit(&s->closing, memory_order_relaxed)) {
-            if (s->gen == 0) s->gen = 1;
-            s->used = 1;
-            s->fd = fd;
-            s->write_closed = 0;
-            s->in_flight = 0;
-            atomic_store_explicit(&s->closing, 0, memory_order_relaxed);
-            atomic_store_explicit(&s->want_write, 0, memory_order_relaxed);
-            s->watched_events = 0;
-            s->watched_fd = -1;
-            uint64_t h = slime_handle_pack((uint32_t)(i + 1), s->gen);
-            pthread_mutex_unlock(&s->mu);
-            if (hint) *hint = (i + 1) % cap;
-            *out_handle = h;
-            return 1;
+static int alloc_net_slot(
+    net_slot_table_t *t, size_t base_size, size_t hard_max, int dynamic_cap,
+    size_t *hint, int fd, uint64_t *out_handle) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        size_t cap = atomic_load_explicit(&t->cap, memory_order_relaxed);
+        if (cap > 0u) {
+            size_t start = hint ? (*hint % cap) : 0u;
+            for (size_t off = 0; off < cap; off++) {
+                size_t i = (start + off) % cap;
+                net_slot_t *s = slot_table_at(t, base_size, i);
+                if (!s) continue;
+                pthread_mutex_lock(&s->mu);
+                if (!s->used && !s->exhausted && !atomic_load_explicit(&s->closing, memory_order_relaxed)) {
+                    if (s->gen == 0) s->gen = 1;
+                    s->used = 1;
+                    s->fd = fd;
+                    s->write_closed = 0;
+                    s->in_flight = 0;
+                    atomic_store_explicit(&s->closing, 0, memory_order_relaxed);
+                    atomic_store_explicit(&s->want_write, 0, memory_order_relaxed);
+                    s->watched_events = 0;
+                    s->watched_fd = -1;
+                    uint64_t h = slime_handle_pack((uint32_t)(i + 1u), s->gen);
+                    pthread_mutex_unlock(&s->mu);
+                    if (hint) *hint = (i + 1u) % cap;
+                    *out_handle = h;
+                    return 1;
+                }
+                pthread_mutex_unlock(&s->mu);
+            }
         }
-        pthread_mutex_unlock(&s->mu);
+        if (!dynamic_cap || attempt > 0) break;
+        if (!slot_table_grow_locked(t, base_size, hard_max)) break;
+        if (hint) *hint = cap;
     }
     return 0;
 }
@@ -280,6 +357,7 @@ static _Atomic(slime_net_wait_many_closing_fn) g_wait_many_closing_hook = NULL;
 static _Atomic(slime_net_cancel_fd_fn) g_cancel_fd_hook = NULL;
 static _Atomic(slime_net_blocking_fn) g_blocking_hook = NULL;
 static _Atomic(slime_net_dns_fn) g_dns_hook = NULL;
+static _Atomic(slime_net_signal_wake_fn) g_signal_wake_hook = NULL;
 
 void slime_net_v1_set_wait_hook(slime_net_wait_fn hook) {
     atomic_store_explicit(&g_wait_hook, hook, memory_order_release);
@@ -334,12 +412,16 @@ void slime_net_v1_set_dns_hook(slime_net_dns_fn hook) {
     atomic_store_explicit(&g_dns_hook, hook, memory_order_release);
 }
 
+void slime_net_v1_set_signal_wake_hook(slime_net_signal_wake_fn hook) {
+    atomic_store_explicit(&g_signal_wake_hook, hook, memory_order_release);
+}
+
 static net_slot_t *slot_acquire(
-    net_slot_t *arr, size_t max_conns, uint64_t handle, int *out_fd, int *out_wclosed) {
-    if (!arr || !slime_handle_valid(handle)) return NULL;
+    const net_slot_table_t *t, size_t base_size, uint64_t handle, int *out_fd, int *out_wclosed) {
+    if (!t || !slime_handle_valid(handle)) return NULL;
     uint32_t slot = slime_handle_slot(handle);
-    if (slot > max_conns) return NULL;
-    net_slot_t *s = &arr[slot - 1u];
+    net_slot_t *s = slot_table_at(t, base_size, (size_t)(slot - 1u));
+    if (!s) return NULL;
     pthread_mutex_lock(&s->mu);
     if (!s->used || s->exhausted || atomic_load_explicit(&s->closing, memory_order_relaxed)
         || s->gen != slime_handle_gen(handle) || s->fd < 0) {
@@ -444,9 +526,11 @@ static int ensure_reactor_locked(slime_net_v1_t *n) {
     n->reactor_fd = fd;
     n->reactor_chan_fd = -1;
     n->reactor_listener_fd = -1;
-    n->slot_to_vec = (uint32_t *)calloc(n->max_conns ? n->max_conns : 1u, sizeof(uint32_t));
-    n->slot_wait_gen = (uint64_t *)calloc(n->max_conns ? n->max_conns : 1u, sizeof(uint64_t));
-    n->slot_seen_gen = (uint64_t *)calloc(n->max_conns ? n->max_conns : 1u, sizeof(uint64_t));
+    size_t init_cap = atomic_load_explicit(&n->streams.cap, memory_order_acquire);
+    if (init_cap == 0u) init_cap = 1u;
+    n->slot_to_vec = (uint32_t *)calloc(init_cap, sizeof(uint32_t));
+    n->slot_wait_gen = (uint64_t *)calloc(init_cap, sizeof(uint64_t));
+    n->slot_seen_gen = (uint64_t *)calloc(init_cap, sizeof(uint64_t));
     if (!n->slot_to_vec || !n->slot_wait_gen || !n->slot_seen_gen) {
         free(n->slot_to_vec); n->slot_to_vec = NULL;
         free(n->slot_wait_gen); n->slot_wait_gen = NULL;
@@ -455,6 +539,7 @@ static int ensure_reactor_locked(slime_net_v1_t *n) {
         n->reactor_fd = -1;
         return -1;
     }
+    n->reactor_slot_cap = init_cap;
     return 0;
 #else
     (void)n;
@@ -488,16 +573,37 @@ static void reactor_disable_chan(slime_net_v1_t *net) {
     pthread_mutex_unlock(&net->reactor_mu);
 }
 
+static int ensure_reactor_slot_arrays_locked(slime_net_v1_t *n, size_t need_cap) {
+    if (need_cap <= n->reactor_slot_cap) return 0;
+    uint32_t *tv = (uint32_t *)realloc(n->slot_to_vec, need_cap * sizeof(uint32_t));
+    if (!tv) return -1;
+    n->slot_to_vec = tv;
+    uint64_t *wg = (uint64_t *)realloc(n->slot_wait_gen, need_cap * sizeof(uint64_t));
+    if (!wg) return -1;
+    n->slot_wait_gen = wg;
+    uint64_t *sg = (uint64_t *)realloc(n->slot_seen_gen, need_cap * sizeof(uint64_t));
+    if (!sg) return -1;
+    n->slot_seen_gen = sg;
+    size_t add = need_cap - n->reactor_slot_cap;
+    memset(n->slot_to_vec + n->reactor_slot_cap, 0, add * sizeof(uint32_t));
+    memset(n->slot_wait_gen + n->reactor_slot_cap, 0, add * sizeof(uint64_t));
+    memset(n->slot_seen_gen + n->reactor_slot_cap, 0, add * sizeof(uint64_t));
+    n->reactor_slot_cap = need_cap;
+    return 0;
+}
+
 /* Idle streams stay registered between waits. Drop a removed stream on its
  * first stale event so level-triggered EOF cannot keep the reactor awake. */
 static void reactor_drop_stream(slime_net_v1_t *net, size_t idx) {
     pthread_mutex_lock(&net->mu);
-    net_slot_t *s = &net->streams[idx];
-    pthread_mutex_lock(&net->reactor_mu);
-    reactor_detach_fd_locked(net, s->watched_fd, s->watched_events);
-    pthread_mutex_unlock(&net->reactor_mu);
-    s->watched_fd = -1;
-    s->watched_events = 0;
+    net_slot_t *s = slot_table_at(&net->streams, net->chunk_base_size, idx);
+    if (s) {
+        pthread_mutex_lock(&net->reactor_mu);
+        reactor_detach_fd_locked(net, s->watched_fd, s->watched_events);
+        pthread_mutex_unlock(&net->reactor_mu);
+        s->watched_fd = -1;
+        s->watched_events = 0;
+    }
     pthread_mutex_unlock(&net->mu);
 }
 #endif
@@ -536,7 +642,11 @@ static int wait_fd_closing(
         pfd.revents = 0;
         int rc = poll(&pfd, 1, timeout_ms);
         if (rc < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                slime_net_signal_wake_fn sw = atomic_load_explicit(&g_signal_wake_hook, memory_order_acquire);
+                if (sw && sw()) return -2;
+                continue;
+            }
             return -1;
         }
         if (rc == 0) {

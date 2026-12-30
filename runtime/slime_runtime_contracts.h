@@ -550,7 +550,7 @@ SLIME_RT_CONTRACT(
     "any thread terminating trap; reads process-global handler/frame state"
 )
 
-/* ===== service: slime-rt-tasks (57 exported functions) ===== */
+/* ===== service: slime-rt-tasks (59 exported functions) ===== */
 SLIME_RT_CONTRACT(
     "slime-rt-tasks",
     bool,
@@ -895,6 +895,15 @@ SLIME_RT_CONTRACT(
 )
 SLIME_RT_CONTRACT(
     "slime-rt-tasks",
+    bool,
+    slime_task_pool_configure_fiber_cache,
+    (slime_task_pool_t *pool, size_t max_per_worker),
+    "pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free)",
+    "returns true when updated, false on NULL pool; excess cached fibers are freed immediately; never unwinds",
+    "any thread (pool/worker cache synchronization)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
     slime_task_pool_t *,
     slime_task_pool_create,
     (size_t threads, slime_event_fn hook, void *hook_ctx),
@@ -946,6 +955,15 @@ SLIME_RT_CONTRACT(
     "pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free)",
     "returns count/value only (0 when empty/invalid); no error code; never unwinds",
     "any thread (pool internal lock)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    bool,
+    slime_task_pool_set_stack_size,
+    (slime_task_pool_t *pool, size_t stack_bytes),
+    "pool=borrowed_opaque (caller-owned slime_task_pool_t borrowed for this call; callee does not free)",
+    "returns true when updated, false on NULL pool or invalid/zero size; clamps to page-aligned minimum; never unwinds",
+    "any thread (atomic config store; applies to newly allocated fibers)"
 )
 SLIME_RT_CONTRACT(
     "slime-rt-tasks",
@@ -1065,7 +1083,7 @@ SLIME_RT_CONTRACT(
     "any thread (task runtime synchronizes shared state internally)"
 )
 
-/* ===== service: slime-rt-io (155 exported functions) ===== */
+/* ===== service: slime-rt-io (157 exported functions) ===== */
 SLIME_RT_CONTRACT(
     "slime-rt-io",
     uint64_t,
@@ -2166,6 +2184,15 @@ SLIME_RT_CONTRACT(
 )
 SLIME_RT_CONTRACT(
     "slime-rt-io",
+    slime_io_err_t,
+    slime_net_v1_create_with_grant_dynamic,
+    (const char *grant_spec, size_t initial_cap, size_t hard_cap, slime_net_v1_t **out_net),
+    "grant_spec=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); out_net=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API)",
+    "returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds",
+    "any thread (returns new net context; destroy after users stop)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
     void,
     slime_net_v1_destroy,
     (slime_net_v1_t *net),
@@ -2212,6 +2239,15 @@ SLIME_RT_CONTRACT(
 SLIME_RT_CONTRACT(
     "slime-rt-io",
     void,
+    slime_net_v1_set_signal_wake_hook,
+    (slime_net_signal_wake_fn hook),
+    "no pointer parameters or return; all values passed by value",
+    "no error return; invalid arguments no-op or trap only as header documents; never unwinds",
+    "any thread (atomic global hook update)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    void,
     slime_net_v1_set_wait_hook,
     (slime_net_wait_fn hook),
     "no pointer parameters or return; all values passed by value",
@@ -2226,6 +2262,15 @@ SLIME_RT_CONTRACT(
     "no pointer parameters or return; all values passed by value",
     "no error return; invalid arguments no-op or trap only as header documents; never unwinds",
     "any thread (atomic global hook update)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-io",
+    size_t,
+    slime_net_v1_stream_capacity,
+    (const slime_net_v1_t *net),
+    "net=borrowed_in (read-only pointer to slime_net_v1_t; caller retains ownership for the call)",
+    "returns value/count/length only (0 when net is NULL); no error code; never unwinds",
+    "any thread (atomic slot capacity load)"
 )
 SLIME_RT_CONTRACT(
     "slime-rt-io",

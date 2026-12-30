@@ -16,15 +16,23 @@ pub(crate) struct Relocator<'a> {
     /// Names newly introduced by an insertion. If an untouched suffix path
     /// matches one of these bare names, fall back to full lowering.
     pub added_names: &'a HashSet<String>,
+    /// When set, shift only spans belonging to `file` with `start >= min_start`.
+    pub min_start: Option<(slime_diagnostics::FileId, u32)>,
 }
 
 impl Relocator<'_> {
     #[inline]
     pub fn shift_span(&self, span: &mut Span) {
-        if self.byte_delta != 0 && *span != Span::DUMMY {
-            span.start = (i64::from(span.start) + self.byte_delta) as u32;
-            span.end = (i64::from(span.end) + self.byte_delta) as u32;
+        if self.byte_delta == 0 || *span == Span::DUMMY {
+            return;
         }
+        if let Some((file, min_start)) = self.min_start {
+            if span.file != file || span.start < min_start {
+                return;
+            }
+        }
+        span.start = (i64::from(span.start) + self.byte_delta) as u32;
+        span.end = (i64::from(span.end) + self.byte_delta) as u32;
     }
 
     #[inline]
@@ -116,7 +124,9 @@ impl Relocator<'_> {
             }
         }
         for g in generics {
-            self.shift_span(&mut g.span);
+            if !self.relocate_generic_param(g) {
+                return false;
+            }
         }
         for p in params {
             let HirParam {
@@ -515,4 +525,326 @@ impl Relocator<'_> {
         }
         true
     }
+
+    fn relocate_field(&self, field: &mut HirField) -> bool {
+        let HirField {
+            name: _,
+            vis,
+            attrs: _,
+            ty,
+            refinement,
+            default,
+            span,
+        } = field;
+        if let slime_syntax::ast::Visibility::Public(vs) = vis {
+            self.shift_span(vs);
+        }
+        self.shift_span(span);
+        self.relocate_type(ty)
+            && refinement.as_mut().map_or(true, |r| self.relocate_expr(r))
+            && default.as_mut().map_or(true, |d| self.relocate_expr(d))
+    }
+
+    fn relocate_generic_param(&self, g: &mut HirGenericParam) -> bool {
+        let HirGenericParam {
+            index: _,
+            name: _,
+            bounds: _,
+            bound_ids: _,
+            fn_bounds,
+            is_const: _,
+            const_ty,
+            default_ty,
+            default_const: _,
+            span,
+        } = g;
+        self.shift_span(span);
+        fn_bounds.iter_mut().all(|(_, ty)| self.relocate_type(ty))
+            && const_ty.as_mut().map_or(true, |ty| self.relocate_type(ty))
+            && default_ty.as_mut().map_or(true, |ty| self.relocate_type(ty))
+    }
+
+    fn relocate_assoc_type(&self, a: &mut HirAssocType) -> bool {
+        self.shift_span(&mut a.span);
+        a.generics.iter_mut().all(|g| self.relocate_generic_param(g))
+            && a.target.as_mut().map_or(true, |t| self.relocate_type(t))
+    }
+
+    fn relocate_assoc_const(&self, a: &mut HirAssocConst) -> bool {
+        self.shift_span(&mut a.span);
+        self.relocate_type(&mut a.ty)
+            && a.value.as_mut().map_or(true, |v| self.relocate_expr(v))
+    }
+}
+
+/// Shift all non-std source spans in `hir` belonging to `file` with `span.start >= old_end`
+/// by `byte_delta`. Returns `false` without mutating `hir` when spans cannot be shifted safely.
+pub fn shift_hir_spans_from(
+    hir: &mut HirModule,
+    file: slime_diagnostics::FileId,
+    old_end: u32,
+    byte_delta: i64,
+) -> bool {
+    if byte_delta == 0 {
+        return true;
+    }
+    if !hir.constant_scopes.is_empty()
+        || !hir.array_const_exprs.is_empty()
+        || !hir.diagnostics.is_empty()
+        || hir.defs.iter().any(|d| {
+            !d.from_std
+                && d.span != Span::DUMMY
+                && d.span.file == file
+                && d.span.start >= old_end
+                && !(i64::from(d.span.start) + byte_delta >= 0
+                    && i64::from(d.span.end) + byte_delta <= i64::from(u32::MAX))
+        })
+    {
+        return false;
+    }
+    let span_ok = |sp: Span| -> bool {
+        sp == Span::DUMMY
+            || sp.file != file
+            || sp.start < old_end
+            || (i64::from(sp.start) + byte_delta >= 0
+                && i64::from(sp.end) + byte_delta <= i64::from(u32::MAX))
+    };
+    if hir.imports.iter().any(|imp| !span_ok(imp.span))
+        || hir.trait_impls_by_pair.values().flatten().any(|&sp| !span_ok(sp))
+        || hir
+            .duplicate_inherent_methods
+            .iter()
+            .any(|(_, _, a, b)| !span_ok(*a) || !span_ok(*b))
+        || hir
+            .all_trait_impl_methods
+            .values()
+            .flatten()
+            .any(|c| !span_ok(c.span))
+    {
+        return false;
+    }
+    // Check item spans up front so a u32 overflow leaves `hir` untouched.
+    for item in &hir.items {
+        if let HirItem::Error(sp) = *item {
+            if !span_ok(sp) {
+                return false;
+            }
+        }
+    }
+    let mut std_local_ranges: Vec<std::ops::Range<u32>> = Vec::new();
+    for f in hir.fns.values() {
+        if f.from_std && f.local_ids.start < f.local_ids.end {
+            std_local_ranges.push(f.local_ids.clone());
+        } else if !f.from_std && !span_ok(f.span) {
+            return false;
+        }
+    }
+    for (&id, s) in &hir.structs {
+        if !hir.is_std_def(id) && !span_ok(s.span) {
+            return false;
+        }
+    }
+    for (&id, e) in &hir.enums {
+        if !hir.is_std_def(id) && !span_ok(e.span) {
+            return false;
+        }
+    }
+    for t in &hir.tests {
+        if !span_ok(t.span) {
+            return false;
+        }
+    }
+    if hir
+        .impls
+        .iter()
+        .any(|imp| imp.span.file == file && !span_ok(imp.span))
+        || hir
+            .traits
+            .iter()
+            .any(|(&id, tr)| !hir.is_std_def(id) && !span_ok(tr.span))
+        || hir
+            .capabilities
+            .values()
+            .any(|cap| !hir.is_std_def(cap.def_id) && !span_ok(cap.span))
+        || hir
+            .type_aliases
+            .iter()
+            .any(|(&id, ta)| !hir.is_std_def(id) && !span_ok(ta.span))
+        || hir
+            .consts
+            .iter()
+            .any(|(&id, c)| !hir.is_std_def(id) && !span_ok(c.span))
+    {
+        return false;
+    }
+    let empty_names = HashSet::new();
+    let reloc = Relocator {
+        byte_delta,
+        hir_delta: 0,
+        local_delta: 0,
+        def_remap: None,
+        added_names: &empty_names,
+        min_start: Some((file, old_end)),
+    };
+    let mut std_def_flags = Vec::new();
+    let has_std_defs = hir.defs.iter().any(|d| d.from_std);
+    if has_std_defs {
+        std_def_flags = hir.defs.iter().map(|d| d.from_std).collect();
+    }
+    let is_std_id = |id: DefId| -> bool {
+        has_std_defs && std_def_flags.get(id.0 as usize).copied().unwrap_or(false)
+    };
+    let is_std_local = |lid: LocalId| -> bool {
+        !std_local_ranges.is_empty() && std_local_ranges.iter().any(|r| r.contains(&lid.0))
+    };
+
+    for d in &mut hir.defs {
+        if !d.from_std {
+            reloc.shift_span(&mut d.span);
+            if let slime_syntax::ast::Visibility::Public(vs) = &mut d.vis {
+                reloc.shift_span(vs);
+            }
+        }
+    }
+    for item in &mut hir.items {
+        if let HirItem::Error(sp) = item {
+            reloc.shift_span(sp);
+        }
+    }
+    for imp in &mut hir.imports {
+        reloc.shift_span(&mut imp.span);
+    }
+    for (&id, s) in &mut hir.structs {
+        if is_std_id(id) {
+            continue;
+        }
+        reloc.shift_span(&mut s.span);
+        for g in &mut s.generics {
+            reloc.relocate_generic_param(g);
+        }
+        for f in &mut s.fields {
+            reloc.relocate_field(f);
+        }
+    }
+    for (&id, e) in &mut hir.enums {
+        if is_std_id(id) {
+            continue;
+        }
+        reloc.shift_span(&mut e.span);
+        for g in &mut e.generics {
+            reloc.relocate_generic_param(g);
+        }
+        for v in &mut e.variants {
+            reloc.shift_span(&mut v.span);
+            match &mut v.kind {
+                HirVariantKind::Unit => {}
+                HirVariantKind::Tuple(ts) => {
+                    for t in ts {
+                        reloc.relocate_type(t);
+                    }
+                }
+                HirVariantKind::Struct(fs) => {
+                    for f in fs {
+                        reloc.relocate_field(f);
+                    }
+                }
+            }
+        }
+    }
+    for f in hir.fns.values_mut() {
+        if f.from_std || is_std_id(f.def_id) {
+            continue;
+        }
+        let ok = reloc.relocate_fn(f);
+        debug_assert!(ok, "shift_hir_spans_from has def_remap=None");
+    }
+    for (&id, tr) in &mut hir.traits {
+        if is_std_id(id) {
+            continue;
+        }
+        reloc.shift_span(&mut tr.span);
+        for sp in &mut tr.supertrait_spans {
+            reloc.shift_span(sp);
+        }
+        for g in &mut tr.generics {
+            reloc.relocate_generic_param(g);
+        }
+        for a in &mut tr.assoc_types {
+            reloc.relocate_assoc_type(a);
+        }
+        for c in &mut tr.assoc_consts {
+            reloc.relocate_assoc_const(c);
+        }
+    }
+    for imp in &mut hir.impls {
+        if imp.span.file != file {
+            continue;
+        }
+        reloc.shift_span(&mut imp.span);
+        for g in &mut imp.generics {
+            reloc.relocate_generic_param(g);
+        }
+        for ta in &mut imp.trait_args {
+            reloc.relocate_type(ta);
+        }
+        reloc.relocate_type(&mut imp.target);
+        for a in &mut imp.assoc_types {
+            reloc.relocate_assoc_type(a);
+        }
+        for c in &mut imp.assoc_consts {
+            reloc.relocate_assoc_const(c);
+        }
+    }
+    for cap in hir.capabilities.values_mut() {
+        if !is_std_id(cap.def_id) {
+            reloc.shift_span(&mut cap.span);
+        }
+    }
+    for (&id, ta) in &mut hir.type_aliases {
+        if is_std_id(id) {
+            continue;
+        }
+        reloc.shift_span(&mut ta.span);
+        for g in &mut ta.generics {
+            reloc.relocate_generic_param(g);
+        }
+        if let Some(t) = &mut ta.target {
+            reloc.relocate_type(t);
+        }
+    }
+    for (&id, c) in &mut hir.consts {
+        if is_std_id(id) {
+            continue;
+        }
+        reloc.shift_span(&mut c.span);
+        reloc.relocate_type(&mut c.ty);
+        if let Some(v) = &mut c.value {
+            reloc.relocate_expr(v);
+        }
+    }
+    for t in &mut hir.tests {
+        reloc.relocate_test(t);
+    }
+    for local in &mut hir.locals {
+        if !is_std_local(local.id) {
+            reloc.shift_span(&mut local.span);
+        }
+    }
+    for spans in hir.trait_impls_by_pair.values_mut() {
+        for sp in spans {
+            reloc.shift_span(sp);
+        }
+    }
+    for cands in hir.all_trait_impl_methods.values_mut() {
+        for c in cands {
+            if !is_std_id(c.fn_id) {
+                reloc.shift_span(&mut c.span);
+            }
+        }
+    }
+    for (_, _, a, b) in &mut hir.duplicate_inherent_methods {
+        reloc.shift_span(a);
+        reloc.shift_span(b);
+    }
+    true
 }

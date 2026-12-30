@@ -162,6 +162,15 @@ typedef struct slime_task_pool_stats_t {
     uint64_t max_wake_latency_ns;
     size_t approx_bytes;
     const char *io_driver;
+    size_t ready_count;
+    size_t running_count;
+    size_t runnable_count;
+    size_t live_tasks;
+    size_t reserved_bytes;
+    size_t committed_bytes;
+    size_t fiber_cache_count;
+    size_t fiber_cache_cap;
+    size_t stack_bytes;
 } slime_task_pool_stats_t;
 
 typedef int (*slime_blocking_fn)(void *ctx);
@@ -174,6 +183,8 @@ bool slime_task_pool_configure_admission(
     size_t max_admission,
     size_t max_helpers,
     size_t max_queue);
+bool slime_task_pool_set_stack_size(slime_task_pool_t *pool, size_t stack_bytes);
+bool slime_task_pool_configure_fiber_cache(slime_task_pool_t *pool, size_t max_per_worker);
 void slime_task_pool_get_stats(slime_task_pool_t *pool, slime_task_pool_stats_t *out);
 
 /* Wake every fiber currently parked on `fd` with result -3 so a closing

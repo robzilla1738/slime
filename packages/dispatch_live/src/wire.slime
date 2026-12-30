@@ -1,0 +1,1182 @@
+//! Strict canonical JSON parser & encoder shared by Dispatch Live CLI and server.
+//!
+//! Enforces `apps/dispatch/live/CONTRACT.md` §1:
+//! - Strict base-10 integers only (no leading `+`, no leading zero like `01`, no `-0`, no floats)
+//! - Booleans are never accepted where integers are expected
+//! - No duplicate keys, no extra keys, no missing required keys
+//! - No backslash escapes in keys or enum tags (prevents `\u0069d` duplicate smuggling)
+//! - Exact `u32`, `u64`, `i32` overflow checking before arithmetic
+//! - Zero sentinel IDs (`id = 0` is valid everywhere)
+
+use crypto.{Sha256, Digest32}
+use super.{
+    Location, Query, TopEight, MoveEvent, CapacityEvent, FailureCode,
+    COORD_MAX, RADIUS_MAX, U32_MAX, U64_MAX, REQUEST_ID_MIN,
+    failure_name, failure_status, is_valid_location, is_valid_query,
+    write_canonical_location, digest_to_hex,
+    write_bytes_at, write_u64_dec, map_coord_to_pixel, write_rgb,
+    init_frame_background, plot_location_rgb,
+    distance_squared, empty_top_eight, top_eight_insert,
+}
+
+pub struct Snapshot {
+    pub generation: u64,
+    pub tick_seq: u64,
+    pub locations: Vec<Location>,
+}
+
+@copy
+pub enum TickEvent {
+    Move(MoveEvent),
+    Capacity(CapacityEvent),
+}
+
+pub struct TickRequest {
+    pub generation: u64,
+    pub seq: u64,
+    pub count: u32,
+    pub events: Vec<TickEvent>,
+}
+
+@copy
+pub struct ReserveRequest {
+    pub generation: u64,
+    pub id: u32,
+    pub point: u32,
+    pub radius: u32,
+    pub version: u32,
+    pub x: u32,
+    pub y: u32,
+}
+
+@copy
+pub struct CancelRequest {
+    pub generation: u64,
+    pub id: u32,
+}
+
+pub struct FrameData {
+    pub state_sha256: [u8; 64],
+    pub raster_sha256: [u8; 64],
+    pub rgb: Vec<u8>,
+}
+
+struct Parser {
+    pos: usize,
+}
+
+fn is_ws(ch: u8) -> bool {
+    ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8
+}
+
+fn skip_ws(b: [u8], p: Parser) -> Parser {
+    let mut pos = p.pos
+    while pos < b.len() && is_ws(b[pos]) {
+        pos = pos + 1usize
+    }
+    Parser { pos: pos }
+}
+
+fn eq_slice_str(b: [u8], start: usize, end: usize, lit: str) -> bool {
+    let lb = lit.as_bytes()
+    if end < start || (end - start) != lb.len() {
+        return false
+    }
+    let mut i = 0usize
+    while i < lb.len() {
+        if b[start + i] != lb[i] {
+            return false
+        }
+        i = i + 1usize
+    }
+    true
+}
+
+fn expect_byte(b: [u8], p: Parser, ch: u8) -> Option<Parser> {
+    let p2 = skip_ws(b, p)
+    if p2.pos >= b.len() || b[p2.pos] != ch {
+        return None
+    }
+    Some(Parser { pos: p2.pos + 1usize })
+}
+
+// Reads a plain ASCII quoted string without escapes (rejects control chars & backslashes).
+fn read_plain_string(b: [u8], p: Parser) -> Option<(Parser, usize, usize)> {
+    let p2 = skip_ws(b, p)
+    if p2.pos >= b.len() || b[p2.pos] != 34u8 {
+        return None
+    }
+    let start = p2.pos + 1usize
+    let mut i = start
+    while i < b.len() && b[i] != 34u8 {
+        let ch = b[i]
+        if ch < 32u8 || ch == 92u8 || ch >= 127u8 {
+            return None
+        }
+        i = i + 1usize
+    }
+    if i >= b.len() {
+        return None
+    }
+    Some((Parser { pos: i + 1usize }, start, i))
+}
+
+fn is_json_delim(ch: u8) -> bool {
+    is_ws(ch) || ch == 44u8 || ch == 125u8 || ch == 93u8
+}
+
+fn read_u64_strict(b: [u8], p: Parser) -> Option<(Parser, u64)> {
+    let p2 = skip_ws(b, p)
+    let start = p2.pos
+    if start >= b.len() {
+        return None
+    }
+    let first = b[start]
+    if first < 48u8 || first > 57u8 {
+        return None
+    }
+    let mut i = start
+    let mut acc = 0u64
+    while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+        let d = (b[i] - 48u8).to_u64()
+        if acc > (U64_MAX - d) / 10u64 {
+            return None
+        }
+        acc = acc * 10u64 + d
+        i = i + 1usize
+    }
+    if i > start + 1usize && first == 48u8 {
+        return None
+    }
+    if i < b.len() && !is_json_delim(b[i]) {
+        return None
+    }
+    Some((Parser { pos: i }, acc))
+}
+
+fn read_u32_strict(b: [u8], p: Parser, low: u32, high: u32) -> Option<(Parser, u32)> {
+    match read_u64_strict(b, p) {
+        Some((p2, v)) => {
+            if v < low.to_u64() || v > high.to_u64() {
+                None
+            } else {
+                Some((p2, v.to_u32()))
+            }
+        }
+        None => None,
+    }
+}
+
+fn read_i32_strict(b: [u8], p: Parser) -> Option<(Parser, i32)> {
+    let p2 = skip_ws(b, p)
+    if p2.pos >= b.len() {
+        return None
+    }
+    let mut neg = false
+    let mut start = p2.pos
+    if b[start] == 45u8 {
+        neg = true
+        start = start + 1usize
+    }
+    if start >= b.len() || b[start] < 48u8 || b[start] > 57u8 {
+        return None
+    }
+    let first = b[start]
+    let limit = if neg { 2147483648u64 } else { 2147483647u64 }
+    let mut i = start
+    let mut acc = 0u64
+    while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+        let d = (b[i] - 48u8).to_u64()
+        if acc > (limit - d) / 10u64 {
+            return None
+        }
+        acc = acc * 10u64 + d
+        i = i + 1usize
+    }
+    if i > start + 1usize && first == 48u8 {
+        return None
+    }
+    if neg && acc == 0u64 {
+        return None
+    }
+    if i < b.len() && !is_json_delim(b[i]) {
+        return None
+    }
+    let val = if neg {
+        if acc == 2147483648u64 {
+            -2147483648i32
+        } else {
+            0i32 - acc.to_i64().to_i32()
+        }
+    } else {
+        acc.to_i64().to_i32()
+    }
+    Some((Parser { pos: i }, val))
+}
+
+fn parse_location_at(b: [u8], p0: Parser) -> Option<(Parser, Location)> {
+    let mut p = match expect_byte(b, p0, 123u8) { Some(v) => v, None => { return None } }
+    let mut seen = [false; 6]
+    let mut vals = [0u32; 6]
+    let mut n = 0usize
+    while n < 6usize {
+        let (p_key, ks, ke) = match read_plain_string(b, p) { Some(v) => v, None => { return None } }
+        let idx = if eq_slice_str(b, ks, ke, "capacity") { 0usize }
+            else if eq_slice_str(b, ks, ke, "closed") { 1usize }
+            else if eq_slice_str(b, ks, ke, "id") { 2usize }
+            else if eq_slice_str(b, ks, ke, "version") { 3usize }
+            else if eq_slice_str(b, ks, ke, "x") { 4usize }
+            else if eq_slice_str(b, ks, ke, "y") { 5usize }
+            else { return None }
+        if seen[idx] { return None }
+        seen[idx] = true
+        p = match expect_byte(b, p_key, 58u8) { Some(v) => v, None => { return None } }
+        let high = if idx == 1usize { 1u32 } else if idx == 4usize || idx == 5usize { COORD_MAX } else { U32_MAX }
+        let (p_val, v) = match read_u32_strict(b, p, 0u32, high) { Some(x) => x, None => { return None } }
+        vals[idx] = v
+        n = n + 1usize
+        let delim = if n == 6usize { 125u8 } else { 44u8 }
+        p = match expect_byte(b, p_val, delim) { Some(x) => x, None => { return None } }
+    }
+    let loc = Location { capacity: vals[0], closed: vals[1], id: vals[2], version: vals[3], x: vals[4], y: vals[5] }
+    if !is_valid_location(loc) { return None }
+    Some((p, loc))
+}
+
+fn parse_query_at(b: [u8], p0: Parser) -> Option<(Parser, Query)> {
+    let mut p = match expect_byte(b, p0, 123u8) { Some(v) => v, None => { return None } }
+    let mut seen = [false; 3]
+    let mut vals = [0u32; 3]
+    let mut n = 0usize
+    while n < 3usize {
+        let (p_key, ks, ke) = match read_plain_string(b, p) { Some(v) => v, None => { return None } }
+        let idx = if eq_slice_str(b, ks, ke, "radius") { 0usize }
+            else if eq_slice_str(b, ks, ke, "x") { 1usize }
+            else if eq_slice_str(b, ks, ke, "y") { 2usize }
+            else { return None }
+        if seen[idx] { return None }
+        seen[idx] = true
+        p = match expect_byte(b, p_key, 58u8) { Some(v) => v, None => { return None } }
+        let high = if idx == 0usize { RADIUS_MAX } else { COORD_MAX }
+        let (p_val, v) = match read_u32_strict(b, p, 0u32, high) { Some(x) => x, None => { return None } }
+        vals[idx] = v
+        n = n + 1usize
+        let delim = if n == 3usize { 125u8 } else { 44u8 }
+        p = match expect_byte(b, p_val, delim) { Some(x) => x, None => { return None } }
+    }
+    let q = Query { radius: vals[0], x: vals[1], y: vals[2] }
+    if !is_valid_query(q) { return None }
+    Some((p, q))
+}
+
+pub fn parse_query_json(b: [u8]) -> Result<Query, FailureCode> {
+    let (p, q) = match parse_query_at(b, Parser { pos: 0usize }) {
+        Some(v) => v,
+        None => { return Err(.MalformedQuery) }
+    }
+    if skip_ws(b, p).pos != b.len() {
+        return Err(.MalformedQuery)
+    }
+    Ok(q)
+}
+
+pub fn parse_reserve_json(b: [u8]) -> Result<ReserveRequest, FailureCode> {
+    let mut p = match expect_byte(b, Parser { pos: 0usize }, 123u8) { Some(v) => v, None => { return Err(.MalformedRequest) } }
+    let mut seen = [false; 7]
+    let mut generation = 0u64
+    let mut vals = [0u32; 6]
+    let mut n = 0usize
+    while n < 7usize {
+        let (p_key, ks, ke) = match read_plain_string(b, p) { Some(v) => v, None => { return Err(.MalformedRequest) } }
+        let idx = if eq_slice_str(b, ks, ke, "generation") { 0usize }
+            else if eq_slice_str(b, ks, ke, "id") { 1usize }
+            else if eq_slice_str(b, ks, ke, "point") { 2usize }
+            else if eq_slice_str(b, ks, ke, "radius") { 3usize }
+            else if eq_slice_str(b, ks, ke, "version") { 4usize }
+            else if eq_slice_str(b, ks, ke, "x") { 5usize }
+            else if eq_slice_str(b, ks, ke, "y") { 6usize }
+            else { return Err(.MalformedRequest) }
+        if seen[idx] { return Err(.MalformedRequest) }
+        seen[idx] = true
+        p = match expect_byte(b, p_key, 58u8) { Some(v) => v, None => { return Err(.MalformedRequest) } }
+        if idx == 0usize {
+            let (p_val, gv) = match read_u64_strict(b, p) { Some(x) => x, None => { return Err(.MalformedRequest) } }
+            generation = gv
+            p = p_val
+        } else {
+            let low = if idx == 1usize { REQUEST_ID_MIN } else { 0u32 }
+            let high = if idx == 3usize { RADIUS_MAX } else if idx == 5usize || idx == 6usize { COORD_MAX } else { U32_MAX }
+            let (p_val, v) = match read_u32_strict(b, p, low, high) { Some(x) => x, None => { return Err(.MalformedRequest) } }
+            vals[idx - 1usize] = v
+            p = p_val
+        }
+        n = n + 1usize
+        let delim = if n == 7usize { 125u8 } else { 44u8 }
+        p = match expect_byte(b, p, delim) { Some(x) => x, None => { return Err(.MalformedRequest) } }
+    }
+    if skip_ws(b, p).pos != b.len() {
+        return Err(.MalformedRequest)
+    }
+    Ok(ReserveRequest {
+        generation: generation,
+        id: vals[0],
+        point: vals[1],
+        radius: vals[2],
+        version: vals[3],
+        x: vals[4],
+        y: vals[5],
+    })
+}
+
+pub fn parse_cancel_json(b: [u8]) -> Result<CancelRequest, FailureCode> {
+    let mut p = match expect_byte(b, Parser { pos: 0usize }, 123u8) { Some(v) => v, None => { return Err(.MalformedRequest) } }
+    let mut seen = [false; 2]
+    let mut generation = 0u64
+    let mut id = 0u32
+    let mut n = 0usize
+    while n < 2usize {
+        let (p_key, ks, ke) = match read_plain_string(b, p) { Some(v) => v, None => { return Err(.MalformedRequest) } }
+        let idx = if eq_slice_str(b, ks, ke, "generation") { 0usize }
+            else if eq_slice_str(b, ks, ke, "id") { 1usize }
+            else { return Err(.MalformedRequest) }
+        if seen[idx] { return Err(.MalformedRequest) }
+        seen[idx] = true
+        p = match expect_byte(b, p_key, 58u8) { Some(v) => v, None => { return Err(.MalformedRequest) } }
+        if idx == 0usize {
+            let (p_val, gv) = match read_u64_strict(b, p) { Some(x) => x, None => { return Err(.MalformedRequest) } }
+            generation = gv
+            p = p_val
+        } else {
+            let (p_val, iv) = match read_u32_strict(b, p, REQUEST_ID_MIN, U32_MAX) { Some(x) => x, None => { return Err(.MalformedRequest) } }
+            id = iv
+            p = p_val
+        }
+        n = n + 1usize
+        let delim = if n == 2usize { 125u8 } else { 44u8 }
+        p = match expect_byte(b, p, delim) { Some(x) => x, None => { return Err(.MalformedRequest) } }
+    }
+    if skip_ws(b, p).pos != b.len() {
+        return Err(.MalformedRequest)
+    }
+    Ok(CancelRequest { generation: generation, id: id })
+}
+
+// Open-addressing u32 set using u64::MAX sentinel so id=0 and id=u32::MAX both work.
+struct U32Set {
+    slots: Vec<u64>,
+    len: usize,
+}
+
+fn u32_hash(id: u32) -> usize {
+    let mut z = id.to_u64().wrapping_add(0x9E3779B97F4A7C15u64)
+    z = (z ^ (z >> 30u32)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    z = z ^ (z >> 27u32)
+    z.to_usize()
+}
+
+fn u32_set_new(cap_pow2: usize) -> U32Set {
+    let mut slots: Vec<u64> = Vec.new()
+    let mut i = 0usize
+    while i < cap_pow2 {
+        slots.push(U64_MAX)
+        i = i + 1usize
+    }
+    U32Set { slots: slots, len: 0usize }
+}
+
+fn u32_set_insert(mut s: U32Set, id: u32) -> bool {
+    if s.len * 2usize >= s.slots.len() {
+        let new_cap = s.slots.len() * 2usize
+        let mut next: Vec<u64> = Vec.new()
+        let mut i = 0usize
+        while i < new_cap {
+            next.push(U64_MAX)
+            i = i + 1usize
+        }
+        let mask = new_cap - 1usize
+        let mut j = 0usize
+        while j < s.slots.len() {
+            let cur = s.slots[j]
+            if cur != U64_MAX {
+                let mut slot = u32_hash(cur.to_u32()) & mask
+                while next[slot] != U64_MAX {
+                    slot = (slot + 1usize) & mask
+                }
+                next[slot] = cur
+            }
+            j = j + 1usize
+        }
+        s.slots = next
+    }
+    let key = id.to_u64()
+    let mask = s.slots.len() - 1usize
+    let mut slot = u32_hash(id) & mask
+    while s.slots[slot] != U64_MAX {
+        if s.slots[slot] == key {
+            return false
+        }
+        slot = (slot + 1usize) & mask
+    }
+    s.slots[slot] = key
+    s.len = s.len + 1usize
+    true
+}
+
+pub fn parse_snapshot_json(b: [u8]) -> Result<Snapshot, FailureCode> {
+    let mut p = match expect_byte(b, Parser { pos: 0usize }, 123u8) { Some(v) => v, None => { return Err(.MalformedSnapshot) } }
+    let mut seen = [false; 3]
+    let mut generation = 0u64
+    let mut tick_seq = 0u64
+    let mut locs: Vec<Location> = Vec.new()
+    let mut id_set = u32_set_new(16usize)
+    let mut n = 0usize
+    while n < 3usize {
+        let (p_key, ks, ke) = match read_plain_string(b, p) { Some(v) => v, None => { return Err(.MalformedSnapshot) } }
+        let idx = if eq_slice_str(b, ks, ke, "generation") { 0usize }
+            else if eq_slice_str(b, ks, ke, "locations") { 1usize }
+            else if eq_slice_str(b, ks, ke, "tick_seq") { 2usize }
+            else { return Err(.MalformedSnapshot) }
+        if seen[idx] { return Err(.MalformedSnapshot) }
+        seen[idx] = true
+        p = match expect_byte(b, p_key, 58u8) { Some(v) => v, None => { return Err(.MalformedSnapshot) } }
+        if idx == 0usize {
+            let (p_val, gv) = match read_u64_strict(b, p) { Some(x) => x, None => { return Err(.MalformedSnapshot) } }
+            generation = gv
+            p = p_val
+        } else if idx == 2usize {
+            let (p_val, tv) = match read_u64_strict(b, p) { Some(x) => x, None => { return Err(.MalformedSnapshot) } }
+            tick_seq = tv
+            p = p_val
+        } else {
+            p = match expect_byte(b, p, 91u8) { Some(x) => x, None => { return Err(.MalformedSnapshot) } }
+            p = skip_ws(b, p)
+            if p.pos < b.len() && b[p.pos] == 93u8 {
+                p = Parser { pos: p.pos + 1usize }
+            } else {
+                loop {
+                    let (p_loc, loc) = match parse_location_at(b, p) { Some(x) => x, None => { return Err(.MalformedSnapshot) } }
+                    if !u32_set_insert(mut id_set, loc.id) { return Err(.DuplicateLocationId) }
+                    locs.push(loc)
+                    p = skip_ws(b, p_loc)
+                    if p.pos >= b.len() { return Err(.MalformedSnapshot) }
+                    if b[p.pos] == 44u8 {
+                        p = Parser { pos: p.pos + 1usize }
+                    } else if b[p.pos] == 93u8 {
+                        p = Parser { pos: p.pos + 1usize }
+                        break
+                    } else {
+                        return Err(.MalformedSnapshot)
+                    }
+                }
+            }
+        }
+        n = n + 1usize
+        let delim = if n == 3usize { 125u8 } else { 44u8 }
+        p = match expect_byte(b, p, delim) { Some(x) => x, None => { return Err(.MalformedSnapshot) } }
+    }
+    if skip_ws(b, p).pos != b.len() {
+        return Err(.MalformedSnapshot)
+    }
+    Ok(Snapshot { generation: generation, tick_seq: tick_seq, locations: locs })
+}
+
+fn parse_tick_event_at(b: [u8], p0: Parser) -> Result<(Parser, TickEvent), FailureCode> {
+    let mut p = match expect_byte(b, p0, 123u8) { Some(v) => v, None => { return Err(.MalformedTick) } }
+    // Peek/collect fields into raw slots; validate exact key set once kind is known.
+    let mut has_kind = false
+    let mut is_move = false
+    let mut has_id = false
+    let mut has_dx = false
+    let mut has_dy = false
+    let mut has_cap = false
+    let mut has_closed = false
+    let mut id = 0u32
+    let mut dx = 0i32
+    let mut dy = 0i32
+    let mut cap = 0u32
+    let mut closed = 0u32
+    let mut count = 0usize
+    loop {
+        if count >= 4usize { return Err(.MalformedTick) }
+        let (p_key, ks, ke) = match read_plain_string(b, p) { Some(v) => v, None => { return Err(.MalformedTick) } }
+        p = match expect_byte(b, p_key, 58u8) { Some(v) => v, None => { return Err(.MalformedTick) } }
+        if eq_slice_str(b, ks, ke, "kind") {
+            if has_kind { return Err(.MalformedTick) }
+            has_kind = true
+            let (p_val, vs, ve) = match read_plain_string(b, p) { Some(v) => v, None => { return Err(.MalformedTick) } }
+            if eq_slice_str(b, vs, ve, "move") {
+                is_move = true
+            } else if eq_slice_str(b, vs, ve, "capacity") {
+                is_move = false
+            } else {
+                return Err(.MalformedTick)
+            }
+            p = p_val
+        } else if eq_slice_str(b, ks, ke, "id") {
+            if has_id { return Err(.MalformedTick) }
+            has_id = true
+            let (p_val, v) = match read_u32_strict(b, p, 0u32, U32_MAX) { Some(x) => x, None => { return Err(.MalformedTick) } }
+            id = v
+            p = p_val
+        } else if eq_slice_str(b, ks, ke, "dx") {
+            if has_dx { return Err(.MalformedTick) }
+            has_dx = true
+            let (p_val, v) = match read_i32_strict(b, p) { Some(x) => x, None => { return Err(.MalformedTick) } }
+            dx = v
+            p = p_val
+        } else if eq_slice_str(b, ks, ke, "dy") {
+            if has_dy { return Err(.MalformedTick) }
+            has_dy = true
+            let (p_val, v) = match read_i32_strict(b, p) { Some(x) => x, None => { return Err(.MalformedTick) } }
+            dy = v
+            p = p_val
+        } else if eq_slice_str(b, ks, ke, "capacity") {
+            if has_cap { return Err(.MalformedTick) }
+            has_cap = true
+            let (p_val, v) = match read_u32_strict(b, p, 0u32, U32_MAX) { Some(x) => x, None => { return Err(.MalformedTick) } }
+            cap = v
+            p = p_val
+        } else if eq_slice_str(b, ks, ke, "closed") {
+            if has_closed { return Err(.MalformedTick) }
+            has_closed = true
+            let (p_val, v) = match read_u32_strict(b, p, 0u32, 1u32) { Some(x) => x, None => { return Err(.MalformedTick) } }
+            closed = v
+            p = p_val
+        } else {
+            return Err(.MalformedTick)
+        }
+        count = count + 1usize
+        p = skip_ws(b, p)
+        if p.pos >= b.len() { return Err(.MalformedTick) }
+        if b[p.pos] == 44u8 {
+            p = Parser { pos: p.pos + 1usize }
+        } else if b[p.pos] == 125u8 {
+            p = Parser { pos: p.pos + 1usize }
+            break
+        } else {
+            return Err(.MalformedTick)
+        }
+    }
+    if !has_kind || !has_id { return Err(.MalformedTick) }
+    if is_move {
+        if !has_dx || !has_dy || has_cap || has_closed { return Err(.MalformedTick) }
+        Ok((p, TickEvent.Move(MoveEvent { id: id, dx: dx, dy: dy })))
+    } else {
+        if !has_cap || !has_closed || has_dx || has_dy { return Err(.MalformedTick) }
+        Ok((p, TickEvent.Capacity(CapacityEvent { id: id, capacity: cap, closed: closed })))
+    }
+}
+
+// Iterative strict-enough JSON value skipper for counting `events` elements
+// before per-event schema/duplicate validation (so `count != len(events)`
+// always produces `truncated_tick`, matching `live_oracle.py::validate_tick`).
+fn skip_json_value(b: [u8], p0: Parser) -> Option<Parser> {
+    let mut p = skip_ws(b, p0)
+    if p.pos >= b.len() { return None }
+    let mut stack: Vec<u8> = Vec.new() // 125='}' expects obj key/end; 93=']' expects val/end
+    let mut expect_val = true
+    let mut after_key = false
+    loop {
+        p = skip_ws(b, p)
+        if p.pos >= b.len() { return None }
+        let ch = b[p.pos]
+        if after_key {
+            if ch != 58u8 { return None }
+            p.pos = p.pos + 1usize
+            after_key = false
+            expect_val = true
+            continue
+        }
+        if expect_val {
+            if ch == 123u8 {
+                if stack.len() >= 64usize { return None }
+                p.pos = p.pos + 1usize
+                p = skip_ws(b, p)
+                if p.pos < b.len() && b[p.pos] == 125u8 {
+                    p.pos = p.pos + 1usize
+                    expect_val = false
+                } else {
+                    stack.push(125u8)
+                    expect_val = false
+                    // Next token must be an object key string.
+                    if p.pos >= b.len() || b[p.pos] != 34u8 { return None }
+                    p.pos = p.pos + 1usize
+                    while p.pos < b.len() && b[p.pos] != 34u8 {
+                        if b[p.pos] < 32u8 { return None }
+                        if b[p.pos] == 92u8 { p.pos = p.pos + 1usize; if p.pos >= b.len() { return None } }
+                        p.pos = p.pos + 1usize
+                    }
+                    if p.pos >= b.len() { return None }
+                    p.pos = p.pos + 1usize
+                    after_key = true
+                    continue
+                }
+            } else if ch == 91u8 {
+                if stack.len() >= 64usize { return None }
+                p.pos = p.pos + 1usize
+                p = skip_ws(b, p)
+                if p.pos < b.len() && b[p.pos] == 93u8 {
+                    p.pos = p.pos + 1usize
+                    expect_val = false
+                } else {
+                    stack.push(93u8)
+                    expect_val = true
+                    continue
+                }
+            } else if ch == 34u8 {
+                p.pos = p.pos + 1usize
+                while p.pos < b.len() && b[p.pos] != 34u8 {
+                    if b[p.pos] < 32u8 { return None }
+                    if b[p.pos] == 92u8 { p.pos = p.pos + 1usize; if p.pos >= b.len() { return None } }
+                    p.pos = p.pos + 1usize
+                }
+                if p.pos >= b.len() { return None }
+                p.pos = p.pos + 1usize
+                expect_val = false
+            } else if ch == 116u8 {
+                if !bytes_match_literal(b, p.pos, "true") { return None }
+                p.pos = p.pos + 4usize
+                expect_val = false
+            } else if ch == 102u8 {
+                if !bytes_match_literal(b, p.pos, "false") { return None }
+                p.pos = p.pos + 5usize
+                expect_val = false
+            } else if ch == 110u8 {
+                if !bytes_match_literal(b, p.pos, "null") { return None }
+                p.pos = p.pos + 4usize
+                expect_val = false
+            } else if ch == 45u8 || (ch >= 48u8 && ch <= 57u8) {
+                if ch == 45u8 { p.pos = p.pos + 1usize; if p.pos >= b.len() { return None } }
+                let ds = p.pos
+                while p.pos < b.len() && b[p.pos] >= 48u8 && b[p.pos] <= 57u8 { p.pos = p.pos + 1usize }
+                if p.pos == ds { return None }
+                if p.pos < b.len() && b[p.pos] == 46u8 {
+                    p.pos = p.pos + 1usize
+                    let fs = p.pos
+                    while p.pos < b.len() && b[p.pos] >= 48u8 && b[p.pos] <= 57u8 { p.pos = p.pos + 1usize }
+                    if p.pos == fs { return None }
+                }
+                if p.pos < b.len() && (b[p.pos] == 101u8 || b[p.pos] == 69u8) {
+                    p.pos = p.pos + 1usize
+                    if p.pos < b.len() && (b[p.pos] == 43u8 || b[p.pos] == 45u8) { p.pos = p.pos + 1usize }
+                    let es = p.pos
+                    while p.pos < b.len() && b[p.pos] >= 48u8 && b[p.pos] <= 57u8 { p.pos = p.pos + 1usize }
+                    if p.pos == es { return None }
+                }
+                expect_val = false
+            } else {
+                return None
+            }
+        }
+        if stack.len() == 0usize {
+            return Some(p)
+        }
+        p = skip_ws(b, p)
+        if p.pos >= b.len() { return None }
+        let top = stack[stack.len() - 1usize]
+        if b[p.pos] == 44u8 {
+            p.pos = p.pos + 1usize
+            if top == 125u8 {
+                p = skip_ws(b, p)
+                if p.pos >= b.len() || b[p.pos] != 34u8 { return None }
+                p.pos = p.pos + 1usize
+                while p.pos < b.len() && b[p.pos] != 34u8 {
+                    if b[p.pos] < 32u8 { return None }
+                    if b[p.pos] == 92u8 { p.pos = p.pos + 1usize; if p.pos >= b.len() { return None } }
+                    p.pos = p.pos + 1usize
+                }
+                if p.pos >= b.len() { return None }
+                p.pos = p.pos + 1usize
+                after_key = true
+            } else {
+                expect_val = true
+            }
+        } else if b[p.pos] == top {
+            p.pos = p.pos + 1usize
+            let _ = stack.pop()
+            if stack.len() == 0usize {
+                return Some(p)
+            }
+            expect_val = false
+        } else {
+            return None
+        }
+    }
+}
+
+fn bytes_match_literal(b: [u8], pos: usize, lit: str) -> bool {
+    let lb = lit.as_bytes()
+    if pos + lb.len() > b.len() { return false }
+    let mut i = 0usize
+    while i < lb.len() {
+        if b[pos + i] != lb[i] { return false }
+        i = i + 1usize
+    }
+    true
+}
+
+pub fn parse_tick_json(b: [u8]) -> Result<TickRequest, FailureCode> {
+    let mut p = match expect_byte(b, Parser { pos: 0usize }, 123u8) { Some(v) => v, None => { return Err(.MalformedTick) } }
+    let mut seen = [false; 4]
+    let mut count = 0u32
+    let mut generation = 0u64
+    let mut seq = 0u64
+    let mut elem_starts: Vec<usize> = Vec.new()
+    let mut elem_ends: Vec<usize> = Vec.new()
+    let mut n = 0usize
+    while n < 4usize {
+        let (p_key, ks, ke) = match read_plain_string(b, p) { Some(v) => v, None => { return Err(.MalformedTick) } }
+        let idx = if eq_slice_str(b, ks, ke, "count") { 0usize }
+            else if eq_slice_str(b, ks, ke, "events") { 1usize }
+            else if eq_slice_str(b, ks, ke, "generation") { 2usize }
+            else if eq_slice_str(b, ks, ke, "seq") { 3usize }
+            else { return Err(.MalformedTick) }
+        if seen[idx] { return Err(.MalformedTick) }
+        seen[idx] = true
+        p = match expect_byte(b, p_key, 58u8) { Some(v) => v, None => { return Err(.MalformedTick) } }
+        if idx == 0usize {
+            let (p_val, cv) = match read_u32_strict(b, p, 0u32, U32_MAX) { Some(x) => x, None => { return Err(.MalformedTick) } }
+            count = cv
+            p = p_val
+        } else if idx == 2usize {
+            let (p_val, gv) = match read_u64_strict(b, p) { Some(x) => x, None => { return Err(.MalformedTick) } }
+            generation = gv
+            p = p_val
+        } else if idx == 3usize {
+            let (p_val, sv) = match read_u64_strict(b, p) { Some(x) => x, None => { return Err(.MalformedTick) } }
+            seq = sv
+            p = p_val
+        } else {
+            p = match expect_byte(b, p, 91u8) { Some(x) => x, None => { return Err(.MalformedTick) } }
+            p = skip_ws(b, p)
+            if p.pos < b.len() && b[p.pos] == 93u8 {
+                p = Parser { pos: p.pos + 1usize }
+            } else {
+                loop {
+                    let es = skip_ws(b, p).pos
+                    let p_ev = match skip_json_value(b, p) {
+                        Some(v) => v,
+                        None => { return Err(.MalformedTick) }
+                    }
+                    elem_starts.push(es)
+                    elem_ends.push(p_ev.pos)
+                    p = skip_ws(b, p_ev)
+                    if p.pos >= b.len() { return Err(.MalformedTick) }
+                    if b[p.pos] == 44u8 {
+                        p = Parser { pos: p.pos + 1usize }
+                    } else if b[p.pos] == 93u8 {
+                        p = Parser { pos: p.pos + 1usize }
+                        break
+                    } else {
+                        return Err(.MalformedTick)
+                    }
+                }
+            }
+        }
+        n = n + 1usize
+        let delim = if n == 4usize { 125u8 } else { 44u8 }
+        p = match expect_byte(b, p, delim) { Some(x) => x, None => { return Err(.MalformedTick) } }
+    }
+    if skip_ws(b, p).pos != b.len() {
+        return Err(.MalformedTick)
+    }
+    // Check `count == len(events)` before per-event schema or duplicate validation.
+    if count.to_usize() != elem_starts.len() {
+        return Err(.TruncatedTick)
+    }
+    let mut events: Vec<TickEvent> = Vec.new()
+    let mut targets = u32_set_new(16usize)
+    let mut ei = 0usize
+    while ei < elem_starts.len() {
+        let slice = b[elem_starts[ei]..elem_ends[ei]]
+        let (p_end, ev) = match parse_tick_event_at(slice, Parser { pos: 0usize }) {
+            Ok(v) => v,
+            Err(e) => { return Err(e) }
+        }
+        if skip_ws(slice, p_end).pos != slice.len() {
+            return Err(.MalformedTick)
+        }
+        let target = match ev {
+            TickEvent.Move(m) => m.id,
+            TickEvent.Capacity(c) => c.id,
+        }
+        if !u32_set_insert(mut targets, target) { return Err(.DuplicateTickTarget) }
+        events.push(ev)
+        ei = ei + 1usize
+    }
+    Ok(TickRequest { generation: generation, seq: seq, count: count, events: events })
+}
+
+// ---------------------------------------------------------------------------
+// Canonical JSON encoders
+// ---------------------------------------------------------------------------
+pub fn push_location_json(mut s: String, loc: Location) {
+    s.push_str("{\"capacity\":")
+    s.push_u64_dec(loc.capacity.to_u64())
+    s.push_str(",\"closed\":")
+    s.push_u64_dec(loc.closed.to_u64())
+    s.push_str(",\"id\":")
+    s.push_u64_dec(loc.id.to_u64())
+    s.push_str(",\"version\":")
+    s.push_u64_dec(loc.version.to_u64())
+    s.push_str(",\"x\":")
+    s.push_u64_dec(loc.x.to_u64())
+    s.push_str(",\"y\":")
+    s.push_u64_dec(loc.y.to_u64())
+    s.push_str("}")
+}
+
+pub fn push_query_json(mut s: String, q: Query) {
+    s.push_str("{\"radius\":")
+    s.push_u64_dec(q.radius.to_u64())
+    s.push_str(",\"x\":")
+    s.push_u64_dec(q.x.to_u64())
+    s.push_str(",\"y\":")
+    s.push_u64_dec(q.y.to_u64())
+    s.push_str("}")
+}
+
+pub fn encode_failure_json(code: FailureCode) -> String {
+    let mut s = String.from("{\"error\":\"")
+    s.push_str(failure_name(code))
+    s.push_str("\",\"status\":")
+    s.push_u64_dec(failure_status(code).to_u64())
+    s.push_str("}")
+    s
+}
+
+pub fn encode_selection_json(generation: u64, tick_seq: u64, q: Query, top: TopEight) -> String {
+    let mut s = String.from("{\"generation\":")
+    s.push_u64_dec(generation)
+    s.push_str(",\"query\":")
+    push_query_json(mut s, q)
+    s.push_str(",\"results\":[")
+    let mut i = 0usize
+    while i < top.count.to_usize() {
+        if i > 0usize { s.push_str(",") }
+        s.push_str("{\"distance_squared\":")
+        s.push_u64_dec(top.distances[i].to_u64())
+        s.push_str(",\"id\":")
+        s.push_u64_dec(top.ids[i].to_u64())
+        s.push_str("}")
+        i = i + 1usize
+    }
+    s.push_str("],\"tick_seq\":")
+    s.push_u64_dec(tick_seq)
+    s.push_str("}")
+    s
+}
+
+pub fn encode_reserve_request_json(req: ReserveRequest) -> String {
+    let mut s = String.from("{\"generation\":")
+    s.push_u64_dec(req.generation)
+    s.push_str(",\"id\":")
+    s.push_u64_dec(req.id.to_u64())
+    s.push_str(",\"point\":")
+    s.push_u64_dec(req.point.to_u64())
+    s.push_str(",\"radius\":")
+    s.push_u64_dec(req.radius.to_u64())
+    s.push_str(",\"version\":")
+    s.push_u64_dec(req.version.to_u64())
+    s.push_str(",\"x\":")
+    s.push_u64_dec(req.x.to_u64())
+    s.push_str(",\"y\":")
+    s.push_u64_dec(req.y.to_u64())
+    s.push_str("}")
+    s
+}
+
+pub fn encode_reserve_receipt_json(generation: u64, id: u32, point: u32, version: u32) -> String {
+    let mut s = String.from("{\"generation\":")
+    s.push_u64_dec(generation)
+    s.push_str(",\"id\":")
+    s.push_u64_dec(id.to_u64())
+    s.push_str(",\"point\":")
+    s.push_u64_dec(point.to_u64())
+    s.push_str(",\"version\":")
+    s.push_u64_dec(version.to_u64())
+    s.push_str("}")
+    s
+}
+
+pub fn encode_cancel_receipt_json(generation: u64, id: u32, point: u32, version: u32) -> String {
+    let mut s = String.from("{\"cancelled\":true,\"generation\":")
+    s.push_u64_dec(generation)
+    s.push_str(",\"id\":")
+    s.push_u64_dec(id.to_u64())
+    s.push_str(",\"point\":")
+    s.push_u64_dec(point.to_u64())
+    s.push_str(",\"version\":")
+    s.push_u64_dec(version.to_u64())
+    s.push_str("}")
+    s
+}
+
+pub fn encode_tick_receipt_json(generation: u64, tick_seq: u64) -> String {
+    let mut s = String.from("{\"generation\":")
+    s.push_u64_dec(generation)
+    s.push_str(",\"tick_seq\":")
+    s.push_u64_dec(tick_seq)
+    s.push_str("}")
+    s
+}
+
+pub fn push_hex64(mut s: String, hex: [u8; 64]) {
+    let mut i = 0usize
+    while i < 64usize {
+        let ch = hex[i]
+        if ch == 48u8 { s.push_str("0") }
+        else if ch == 49u8 { s.push_str("1") }
+        else if ch == 50u8 { s.push_str("2") }
+        else if ch == 51u8 { s.push_str("3") }
+        else if ch == 52u8 { s.push_str("4") }
+        else if ch == 53u8 { s.push_str("5") }
+        else if ch == 54u8 { s.push_str("6") }
+        else if ch == 55u8 { s.push_str("7") }
+        else if ch == 56u8 { s.push_str("8") }
+        else if ch == 57u8 { s.push_str("9") }
+        else if ch == 97u8 { s.push_str("a") }
+        else if ch == 98u8 { s.push_str("b") }
+        else if ch == 99u8 { s.push_str("c") }
+        else if ch == 100u8 { s.push_str("d") }
+        else if ch == 101u8 { s.push_str("e") }
+        else { s.push_str("f") }
+        i = i + 1usize
+    }
+}
+
+pub fn encode_frame_json(
+    frame_id: u64,
+    generation: u64,
+    tick_seq: u64,
+    width: u32,
+    height: u32,
+    q: Query,
+    top: TopEight,
+    state_hex: [u8; 64],
+    raster_hex: [u8; 64],
+) -> String {
+    let mut s = String.from("{\"frame_id\":")
+    s.push_u64_dec(frame_id)
+    s.push_str(",\"generation\":")
+    s.push_u64_dec(generation)
+    s.push_str(",\"height\":")
+    s.push_u64_dec(height.to_u64())
+    s.push_str(",\"query\":")
+    push_query_json(mut s, q)
+    s.push_str(",\"raster\":{\"mode\":\"cpu_reference\",\"profile\":\"exact\",\"sha256\":\"")
+    push_hex64(mut s, raster_hex)
+    s.push_str("\"},\"selected_ids\":[")
+    let mut i = 0usize
+    while i < top.count.to_usize() {
+        if i > 0usize { s.push_str(",") }
+        s.push_u64_dec(top.ids[i].to_u64())
+        i = i + 1usize
+    }
+    s.push_str("],\"state_sha256\":\"")
+    push_hex64(mut s, state_hex)
+    s.push_str("\",\"tick_seq\":")
+    s.push_u64_dec(tick_seq)
+    s.push_str(",\"width\":")
+    s.push_u64_dec(width.to_u64())
+    s.push_str("}")
+    s
+}
+
+/// Sort locations in place by ascending `id` (heapsort: O(N log N) worst-case, zero recursion).
+pub fn sort_locations_by_id(mut locs: Vec<Location>) {
+    let n = locs.len()
+    if n <= 1usize {
+        return
+    }
+    // Build max-heap
+    let mut start = n / 2usize
+    while start > 0usize {
+        start = start - 1usize
+        let mut root = start
+        loop {
+            let left = root * 2usize + 1usize
+            if left >= n { break }
+            let mut swap = root
+            if locs[swap].id < locs[left].id { swap = left }
+            let right = left + 1usize
+            if right < n && locs[swap].id < locs[right].id { swap = right }
+            if swap == root { break }
+            let tmp = locs[root]
+            locs[root] = locs[swap]
+            locs[swap] = tmp
+            root = swap
+        }
+    }
+    // Extract max to end
+    let mut end = n
+    while end > 1usize {
+        end = end - 1usize
+        let tmp = locs[0usize]
+        locs[0usize] = locs[end]
+        locs[end] = tmp
+        let mut root = 0usize
+        loop {
+            let left = root * 2usize + 1usize
+            if left >= end { break }
+            let mut swap = root
+            if locs[swap].id < locs[left].id { swap = left }
+            let right = left + 1usize
+            if right < end && locs[swap].id < locs[right].id { swap = right }
+            if swap == root { break }
+            let t2 = locs[root]
+            locs[root] = locs[swap]
+            locs[swap] = t2
+            root = swap
+        }
+    }
+}
+
+pub fn encode_snapshot_json(generation: u64, tick_seq: u64, sorted_locs: [Location]) -> String {
+    let mut s = String.from("{\"generation\":")
+    s.push_u64_dec(generation)
+    s.push_str(",\"locations\":[")
+    let mut i = 0usize
+    while i < sorted_locs.len() {
+        if i > 0usize { s.push_str(",") }
+        push_location_json(mut s, sorted_locs[i])
+        i = i + 1usize
+    }
+    s.push_str("],\"tick_seq\":")
+    s.push_u64_dec(tick_seq)
+    s.push_str("}")
+    s
+}
+
+/// Streaming canonical snapshot SHA-256 + exact `cpu_reference` RGB8 rasterizer.
+/// Expects `sorted_locs` in ascending `id` order.
+pub fn compute_frame_data(
+    generation: u64,
+    tick_seq: u64,
+    sorted_locs: [Location],
+    q: Query,
+    top: TopEight,
+    width: u32,
+    height: u32,
+) -> FrameData {
+    let mut h = Sha256.new()
+    let mut buf: [u8; 4096] = [0u8; 4096]
+    let mut p = 0usize
+    p = write_bytes_at(mut buf, p, "{\"generation\":".as_bytes())
+    p = write_u64_dec(mut buf, p, generation)
+    p = write_bytes_at(mut buf, p, ",\"locations\":[".as_bytes())
+
+    let rgb_len = width.to_usize() * height.to_usize() * 3usize
+    let mut rgb: Vec<u8> = Vec.new()
+    let mut k = 0usize
+    while k < rgb_len {
+        rgb.push(0u8)
+        k = k + 1usize
+    }
+    init_frame_background(mut rgb.as_mut_slice(), width, height)
+
+    let mut i = 0usize
+    while i < sorted_locs.len() {
+        if p > 3950usize {
+            h.update(buf[0usize..p])
+            p = 0usize
+        }
+        if i > 0usize {
+            buf[p] = 44u8
+            p = p + 1usize
+        }
+        let loc = sorted_locs[i]
+        p = write_canonical_location(mut buf, p, loc)
+        plot_location_rgb(mut rgb.as_mut_slice(), width, height, loc)
+        i = i + 1usize
+    }
+    if p > 4000usize {
+        h.update(buf[0usize..p])
+        p = 0usize
+    }
+    p = write_bytes_at(mut buf, p, "],\"tick_seq\":".as_bytes())
+    p = write_u64_dec(mut buf, p, tick_seq)
+    buf[p] = 125u8
+    p = p + 1usize
+    h.update(buf[0usize..p])
+    let state_digest: Digest32 = h.finish()
+    let mut state_hex: [u8; 64] = [0u8; 64]
+    digest_to_hex(state_digest, mut state_hex[0usize..64usize])
+
+    // Overlay query center and top-8 markers using sorted_locs.
+    let cx = map_coord_to_pixel(q.x, width)
+    let cy = map_coord_to_pixel(q.y, height)
+    write_rgb(mut rgb.as_mut_slice(), width, cx, cy, 245u8, 194u8, 66u8)
+    let mut ri = top.count.to_usize()
+    while ri > 0usize {
+        ri = ri - 1usize
+        let tid = top.ids[ri]
+        // Binary search sorted_locs for tid.
+        let mut lo = 0usize
+        let mut hi = sorted_locs.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize
+            if sorted_locs[mid].id < tid {
+                lo = mid + 1usize
+            } else {
+                hi = mid
+            }
+        }
+        if lo < sorted_locs.len() && sorted_locs[lo].id == tid {
+            let px = map_coord_to_pixel(sorted_locs[lo].x, width)
+            let py = map_coord_to_pixel(sorted_locs[lo].y, height)
+            if ri == 0usize {
+                write_rgb(mut rgb.as_mut_slice(), width, px, py, 255u8, 104u8, 72u8)
+            } else {
+                write_rgb(mut rgb.as_mut_slice(), width, px, py, 72u8, 224u8, 152u8)
+            }
+        }
+    }
+
+    let mut rh = Sha256.new()
+    rh.update(rgb.as_slice())
+    let raster_digest: Digest32 = rh.finish()
+    let mut raster_hex: [u8; 64] = [0u8; 64]
+    digest_to_hex(raster_digest, mut raster_hex[0usize..64usize])
+    FrameData { state_sha256: state_hex, raster_sha256: raster_hex, rgb: rgb }
+}
+
+pub fn select_top_eight_locs(locs: [Location], q: Query) -> TopEight {
+    let mut top = empty_top_eight()
+    if !is_valid_query(q) {
+        return top
+    }
+    let r2 = q.radius.to_u64() * q.radius.to_u64()
+    let mut i = 0usize
+    while i < locs.len() {
+        let loc = locs[i]
+        if loc.closed == 0u32 && loc.capacity > 0u32 && loc.x <= COORD_MAX && loc.y <= COORD_MAX {
+            let d2 = distance_squared(loc.x, loc.y, q.x, q.y)
+            if d2.to_u64() <= r2 {
+                top = top_eight_insert(mut top, d2, loc.id)
+            }
+        }
+        i = i + 1usize
+    }
+    top
+}
+
+pub fn compact_ids_locs(locs: [Location], q: Query) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec.new()
+    if !is_valid_query(q) {
+        return out
+    }
+    let r2 = q.radius.to_u64() * q.radius.to_u64()
+    let mut i = 0usize
+    while i < locs.len() {
+        let loc = locs[i]
+        if loc.closed == 0u32 && loc.capacity > 0u32 && loc.x <= COORD_MAX && loc.y <= COORD_MAX {
+            let d2 = distance_squared(loc.x, loc.y, q.x, q.y)
+            if d2.to_u64() <= r2 {
+                out.push(loc.id)
+            }
+        }
+        i = i + 1usize
+    }
+    out
+}

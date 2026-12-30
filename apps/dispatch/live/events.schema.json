@@ -1,0 +1,396 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://slime.local/schemas/dispatch-live/1/events.schema.json",
+  "title": "Dispatch Live v1 Replayable Event & Wire Schema",
+  "description": "Canonical JSON schema for Dispatch Live (contract slime.dispatch_live v1, schema dispatch-live/1). All integers are strict base-10 integers with no leading zeros or floats; booleans are never integers; extra and duplicate keys are rejected.",
+  "$defs": {
+    "u32": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "requestId": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "u64": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "i32": {
+      "type": "integer",
+      "minimum": -2147483648,
+      "maximum": 2147483647
+    },
+    "coord": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 32767
+    },
+    "radius": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "distanceSquared": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147352578
+    },
+    "flag01": {
+      "type": "integer",
+      "enum": [0, 1]
+    },
+    "frameDim": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4096
+    },
+    "sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "location": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["capacity", "closed", "id", "version", "x", "y"],
+      "properties": {
+        "capacity": { "$ref": "#/$defs/u32" },
+        "closed": { "$ref": "#/$defs/flag01" },
+        "id": { "$ref": "#/$defs/u32" },
+        "version": { "$ref": "#/$defs/u32" },
+        "x": { "$ref": "#/$defs/coord" },
+        "y": { "$ref": "#/$defs/coord" }
+      }
+    },
+    "snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["generation", "locations", "tick_seq"],
+      "properties": {
+        "generation": { "$ref": "#/$defs/u64" },
+        "locations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/location" }
+        },
+        "tick_seq": { "$ref": "#/$defs/u64" }
+      }
+    },
+    "query": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["radius", "x", "y"],
+      "properties": {
+        "radius": { "$ref": "#/$defs/radius" },
+        "x": { "$ref": "#/$defs/coord" },
+        "y": { "$ref": "#/$defs/coord" }
+      }
+    },
+    "selectionRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["distance_squared", "id"],
+      "properties": {
+        "distance_squared": { "$ref": "#/$defs/distanceSquared" },
+        "id": { "$ref": "#/$defs/u32" }
+      }
+    },
+    "selectionResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["generation", "query", "results", "tick_seq"],
+      "properties": {
+        "generation": { "$ref": "#/$defs/u64" },
+        "query": { "$ref": "#/$defs/query" },
+        "results": {
+          "type": "array",
+          "maxItems": 8,
+          "items": { "$ref": "#/$defs/selectionRow" }
+        },
+        "tick_seq": { "$ref": "#/$defs/u64" }
+      }
+    },
+    "moveEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dx", "dy", "id", "kind"],
+      "properties": {
+        "dx": { "$ref": "#/$defs/i32" },
+        "dy": { "$ref": "#/$defs/i32" },
+        "id": { "$ref": "#/$defs/u32" },
+        "kind": { "const": "move" }
+      }
+    },
+    "capacityEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["capacity", "closed", "id", "kind"],
+      "properties": {
+        "capacity": { "$ref": "#/$defs/u32" },
+        "closed": { "$ref": "#/$defs/flag01" },
+        "id": { "$ref": "#/$defs/u32" },
+        "kind": { "const": "capacity" }
+      }
+    },
+    "tickRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["count", "events", "generation", "seq"],
+      "properties": {
+        "count": { "$ref": "#/$defs/u32" },
+        "events": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "$ref": "#/$defs/moveEvent" },
+              { "$ref": "#/$defs/capacityEvent" }
+            ]
+          }
+        },
+        "generation": { "$ref": "#/$defs/u64" },
+        "seq": { "$ref": "#/$defs/u64" }
+      }
+    },
+    "tickReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["generation", "tick_seq"],
+      "properties": {
+        "generation": { "$ref": "#/$defs/u64" },
+        "tick_seq": { "$ref": "#/$defs/u64" }
+      }
+    },
+    "reserveRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["generation", "id", "point", "radius", "version", "x", "y"],
+      "properties": {
+        "generation": { "$ref": "#/$defs/u64" },
+        "id": { "$ref": "#/$defs/requestId" },
+        "point": { "$ref": "#/$defs/u32" },
+        "radius": { "$ref": "#/$defs/radius" },
+        "version": { "$ref": "#/$defs/u32" },
+        "x": { "$ref": "#/$defs/coord" },
+        "y": { "$ref": "#/$defs/coord" }
+      }
+    },
+    "reserveReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["generation", "id", "point", "version"],
+      "properties": {
+        "generation": { "$ref": "#/$defs/u64" },
+        "id": { "$ref": "#/$defs/requestId" },
+        "point": { "$ref": "#/$defs/u32" },
+        "version": { "$ref": "#/$defs/u32" }
+      }
+    },
+    "cancelRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["generation", "id"],
+      "properties": {
+        "generation": { "$ref": "#/$defs/u64" },
+        "id": { "$ref": "#/$defs/requestId" }
+      }
+    },
+    "cancelReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cancelled", "generation", "id", "point", "version"],
+      "properties": {
+        "cancelled": { "const": true },
+        "generation": { "$ref": "#/$defs/u64" },
+        "id": { "$ref": "#/$defs/requestId" },
+        "point": { "$ref": "#/$defs/u32" },
+        "version": { "$ref": "#/$defs/u32" }
+      }
+    },
+    "failureCode": {
+      "type": "string",
+      "enum": [
+        "capacity_overflow",
+        "duplicate_location_id",
+        "duplicate_tick_target",
+        "generation_overflow",
+        "idempotency_mismatch",
+        "ineligible",
+        "ledger_overflow",
+        "malformed_observation",
+        "malformed_query",
+        "malformed_request",
+        "malformed_snapshot",
+        "malformed_tick",
+        "malformed_trace",
+        "repeated_tick",
+        "stale_generation",
+        "stale_version",
+        "truncated_tick",
+        "unknown_location",
+        "unknown_reservation",
+        "version_overflow"
+      ]
+    },
+    "failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error", "status"],
+      "properties": {
+        "error": { "$ref": "#/$defs/failureCode" },
+        "status": {
+          "type": "integer",
+          "enum": [400, 404, 409]
+        }
+      }
+    },
+    "ledgerEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["generation", "kind", "point", "request_id", "seq", "tick_seq"],
+      "properties": {
+        "generation": { "$ref": "#/$defs/u64" },
+        "kind": { "enum": ["cancelled", "reserved", "tick"] },
+        "point": { "oneOf": [{ "$ref": "#/$defs/u32" }, { "type": "null" }] },
+        "request_id": { "oneOf": [{ "$ref": "#/$defs/requestId" }, { "type": "null" }] },
+        "seq": { "$ref": "#/$defs/u64" },
+        "tick_seq": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] }
+      }
+    },
+    "reservationRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cancel_receipt", "cancelled", "id", "point", "receipt", "request", "status"],
+      "properties": {
+        "cancel_receipt": { "oneOf": [{ "type": "string" }, { "type": "null" }] },
+        "cancelled": { "$ref": "#/$defs/flag01" },
+        "id": { "$ref": "#/$defs/requestId" },
+        "point": { "$ref": "#/$defs/u32" },
+        "receipt": { "type": "string" },
+        "request": { "type": "string" },
+        "status": { "const": 201 }
+      }
+    },
+    "observation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["generation", "ledger", "locations", "reservations", "tick_seq"],
+      "properties": {
+        "generation": { "$ref": "#/$defs/u64" },
+        "ledger": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ledgerEvent" }
+        },
+        "locations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/location" }
+        },
+        "reservations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/reservationRecord" }
+        },
+        "tick_seq": { "$ref": "#/$defs/u64" }
+      }
+    },
+    "rasterRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "profile", "sha256"],
+      "properties": {
+        "mode": { "enum": ["cpu_reference", "device"] },
+        "profile": { "const": "exact" },
+        "sha256": { "$ref": "#/$defs/sha256Hex" }
+      }
+    },
+    "frame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "frame_id",
+        "generation",
+        "height",
+        "query",
+        "selected_ids",
+        "state_sha256",
+        "tick_seq",
+        "width"
+      ],
+      "properties": {
+        "frame_id": { "$ref": "#/$defs/u64" },
+        "generation": { "$ref": "#/$defs/u64" },
+        "height": { "$ref": "#/$defs/frameDim" },
+        "query": { "$ref": "#/$defs/query" },
+        "raster": { "$ref": "#/$defs/rasterRecord" },
+        "selected_ids": {
+          "type": "array",
+          "maxItems": 8,
+          "items": { "$ref": "#/$defs/u32" }
+        },
+        "state_sha256": { "$ref": "#/$defs/sha256Hex" },
+        "tick_seq": { "$ref": "#/$defs/u64" },
+        "width": { "$ref": "#/$defs/frameDim" }
+      }
+    },
+    "traceResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["body", "status"],
+      "properties": {
+        "body": { "type": "string" },
+        "status": { "type": "integer", "minimum": 100, "maximum": 599 }
+      }
+    },
+    "traceStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["observation", "op", "request", "response"],
+      "properties": {
+        "observation": { "$ref": "#/$defs/observation" },
+        "op": { "enum": ["reserve", "cancel", "tick"] },
+        "request": { "type": "object" },
+        "response": { "$ref": "#/$defs/traceResponse" }
+      }
+    },
+    "receiptTrace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["contract", "final", "initial", "steps"],
+      "properties": {
+        "contract": { "const": "dispatch-live-receipt-trace/1" },
+        "final": { "$ref": "#/$defs/observation" },
+        "initial": { "$ref": "#/$defs/snapshot" },
+        "steps": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/traceStep" }
+        }
+      }
+    },
+    "eventRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["generation", "kind", "seq", "payload"],
+      "properties": {
+        "generation": { "$ref": "#/$defs/u64" },
+        "kind": { "enum": ["snapshot_loaded", "query", "tick", "reserve", "cancel", "frame"] },
+        "seq": { "$ref": "#/$defs/u64" },
+        "payload": { "type": "object" }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/receiptTrace" },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["contract", "events"],
+      "properties": {
+        "contract": { "const": "dispatch-live-events/1" },
+        "events": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/eventRecord" }
+        }
+      }
+    }
+  ]
+}

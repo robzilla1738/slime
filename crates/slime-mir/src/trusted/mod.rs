@@ -22,7 +22,7 @@ pub const TRUSTED_C_CORE_RATCHET_LINES: usize = 4_126;
 /// Ratcheted ceiling for hand-written unique non-test C/C++/header/ObjC lines
 /// across all runtime services under `runtime/` (excluding generated
 /// contracts/wrappers, `win32-compat`, and vendored `include/clap/`).
-pub const TRUSTED_C_FULL_RUNTIME_RATCHET_LINES: usize = 44_062;
+pub const TRUSTED_C_FULL_RUNTIME_RATCHET_LINES: usize = 47_734;
 
 /// Canonical inventory filename inside `crates/slime-mir/src/trusted/`.
 pub const TRUSTED_INVENTORY_PATH: &str = "crates/slime-mir/src/trusted/inventory.tsv";

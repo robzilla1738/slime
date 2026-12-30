@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Dispatch Live · Slime</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='12' stroke='%230071e8' fill='none' stroke-width='5'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header>
+      <b><i aria-hidden="true">◉</i> Dispatch Live</b>
+      <span id="network" role="status">Initializing scalar Wasm…</span>
+    </header>
+    <main>
+      <section>
+        <h1>Pickup points &amp; top eight</h1>
+        <form id="query">
+          <label>East (x)<input type="number" id="qx" min="0" max="32767" value="10" required /></label>
+          <label>North (y)<input type="number" id="qy" min="0" max="32767" value="10" required /></label>
+          <label>Radius<input type="number" id="qr" min="0" max="65535" value="1" required /></label>
+          <button type="submit">Find top 8</button>
+        </form>
+        <article class="card">
+          <div class="bar">
+            <b id="count">Loading…</b>
+            <select id="dataset" aria-label="Dataset">
+              <option value="local">Local durable service</option>
+              <option value="seven">7 · frozen seed (1007)</option>
+              <option value="old100k">100,003 · old count (100003)</option>
+              <option value="flagship">1,048,579 · flagship (no GPU)</option>
+            </select>
+          </div>
+          <canvas
+            id="map"
+            width="960"
+            height="520"
+            aria-label="Dispatch Live coordinate grid showing eligible, full, closed, and top eight pickup points"
+          ></canvas>
+          <div class="bar legend">
+            <span>● Available</span>
+            <span>× Full / Closed</span>
+            <span>◉ Top 8</span>
+            <span id="meta">gen 0 · tick 0</span>
+          </div>
+        </article>
+        <article class="card">
+          <div class="bar">
+            <h2>Top 8 results</h2>
+            <small id="timing">Waiting…</small>
+          </div>
+          <ol id="top8"></ol>
+          <p id="compaction"></p>
+        </article>
+        <article class="card">
+          <div class="bar">
+            <h2>Replayable event trace</h2>
+            <button id="download-trace" type="button">Download trace JSON</button>
+          </div>
+          <p class="muted">Schema <code>dispatch-live-receipt-trace/1</code> verified by <code>live_receipt.py</code>.</p>
+          <ul id="trace-list"></ul>
+        </article>
+      </section>
+      <aside>
+        <article class="card">
+          <h2>Reservation</h2>
+          <strong id="winner">Run query</strong>
+          <p id="details"></p>
+          <div class="actions">
+            <button id="reserve" type="button" disabled>Reserve top slot</button>
+            <button id="cancel" type="button" hidden>Cancel reservation</button>
+            <button id="sync" type="button">Refresh</button>
+          </div>
+          <p id="notice" role="status"></p>
+        </article>
+        <article class="card">
+          <h2>Movement tick</h2>
+          <form id="tick-form">
+            <label>ID<input type="number" id="tid" min="0" max="4294967295" value="7" required /></label>
+            <label>dx<input type="number" id="tdx" min="-2147483648" max="2147483647" value="1" required /></label>
+            <label>dy<input type="number" id="tdy" min="-2147483648" max="2147483647" value="0" required /></label>
+            <button type="submit" id="apply-tick">Apply tick</button>
+          </form>
+          <p id="tick-status" class="muted"></p>
+        </article>
+        <article class="card">
+          <h2>Frame observation</h2>
+          <dl>
+            <div><dt>Raster mode</dt><dd id="frame-mode">cpu_reference · exact</dd></div>
+            <div><dt>State SHA-256</dt><dd><code id="state-sha">—</code></dd></div>
+            <div><dt>Raster SHA-256</dt><dd><code id="raster-sha">—</code></dd></div>
+            <div><dt>Fixture digest</dt><dd><code id="fixture-sha">—</code></dd></div>
+            <div><dt>Wasm binary</dt><dd id="wasm-size">—</dd></div>
+          </dl>
+        </article>
+      </aside>
+    </main>
+    <script type="module" src="client.mjs"></script>
+  </body>
+</html>

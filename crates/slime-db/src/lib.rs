@@ -14,6 +14,7 @@ pub mod db;
 mod fix_ctx;
 pub mod hash;
 pub mod index;
+mod mini_check;
 mod mir_gc;
 mod patch;
 pub mod queries;

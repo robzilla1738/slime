@@ -16,11 +16,11 @@ pub mod transfer;
 
 pub use frame::{
     CancelEntry, CancelEvent, CancelFn, EventHook, FrameRef, ParkedWaitKind, RuntimeEvent,
-    TaskError, TaskFrame, TaskId, TaskPoll, TaskTrap, PARKED_FRAME_BUDGET_BYTES,
+    TaskError, TaskFrame, TaskId, TaskPoll, TaskPriority, TaskTrap, PARKED_FRAME_BUDGET_BYTES,
     PARKED_FRAME_HEADER_BYTES,
 };
 pub use par_for::{par_for, par_for_reduce};
-pub use scheduler::{ScheduleMode, TaskCtx, TaskPool, TaskScope};
+pub use scheduler::{PoolStats, ScheduleMode, TaskCtx, TaskPool, TaskScope};
 pub use transfer::{ClosureKind, ForeignHandle, RefTy, Refusal, Requirement};
 pub use sync::{
     monotonic_now_ns, Chan, ChanStats, DeadlockEdge, DeadlockReport, Lock, RecvState,

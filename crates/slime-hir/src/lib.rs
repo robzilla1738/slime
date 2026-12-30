@@ -36,6 +36,7 @@ pub use lower::{
 };
 
 pub use method_names::collect_method_names_in_item;
+pub use relocate::shift_hir_spans_from;
 pub use scopes::ModuleScopes;
 pub use slime_syntax::Edition;
 pub use std_imports::{
