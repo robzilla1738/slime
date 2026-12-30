@@ -1,6 +1,6 @@
 //! LLVM wasm32 conventions for modules generated from Slime MIR.
 //! The generic C wrapper uses a different, indirect calling convention.
-use crate::abi::{AbiType, ExportModule, FieldLayout, TargetAbi, TypeLayout};
+use crate::abi::{AbiError, AbiType, ExportModule, FieldLayout, TargetAbi, TypeLayout};
 
 /// The lowered MIR parameter mode, before LLVM flattens aggregate values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,33 +32,40 @@ pub(crate) fn widen(ty: &mut AbiType) {
 }
 
 // Module validation at the emitter entry point rules out recursive value types.
-pub(crate) fn layout(m: &ExportModule, ty: &AbiType) -> TypeLayout {
+pub(crate) fn checked_layout(m: &ExportModule, ty: &AbiType) -> Result<TypeLayout, AbiError> {
     use AbiType::*;
-    let record = |fields: Vec<(String, &AbiType)>| {
-        let mut size = 0;
-        let mut align = 1;
-        let fields = fields
-            .into_iter()
-            .map(|(name, ty)| {
-                let l = layout(m, ty);
-                let offset = round_up(size, l.align);
-                size = offset + l.size;
-                align = align.max(l.align);
-                FieldLayout {
-                    name,
-                    offset,
-                    size: l.size,
-                    align: l.align,
-                }
-            })
-            .collect();
-        TypeLayout {
-            size: round_up(size, align),
+    let ov = |detail: String| crate::abi::AbiError::LayoutOverflow { detail };
+    let record = |fields: Vec<(String, &AbiType)>| -> std::result::Result<TypeLayout, crate::abi::AbiError> {
+        let mut size = 0usize;
+        let mut align = 1usize;
+        let mut out_fields = Vec::with_capacity(fields.len());
+        for (name, ty) in fields {
+            let l = checked_layout(m, ty)?;
+            let offset = checked_round_up(size, l.align)
+                .ok_or_else(|| ov(format!("wasm32 record field `{name}` alignment overflow")))?;
+            size = offset
+                .checked_add(l.size)
+                .ok_or_else(|| ov(format!("wasm32 record field `{name}` size overflow")))?;
+            align = align.max(l.align);
+            out_fields.push(FieldLayout {
+                name,
+                offset,
+                size: l.size,
+                align: l.align,
+            });
+        }
+        let total = checked_round_up(size, align)
+            .ok_or_else(|| ov("wasm32 record total size overflow".to_owned()))?;
+        if u32::try_from(total).is_err() {
+            return Err(ov(format!("wasm32 record size {total} exceeds u32::MAX")));
+        }
+        Ok(TypeLayout {
+            size: total,
             align,
-            fields,
+            fields: out_fields,
             variants: vec![],
             payload_offset: None,
-        }
+        })
     };
     let payload = match ty {
         Struct(id) => {
@@ -71,8 +78,15 @@ pub(crate) fn layout(m: &ExportModule, ty: &AbiType) -> TypeLayout {
             )
         }
         Array(elem, len) => {
-            let l = layout(m, elem);
-            return TypeLayout::scalar(l.size.saturating_mul(*len), l.align);
+            let l = checked_layout(m, elem)?;
+            let total = l
+                .size
+                .checked_mul(*len)
+                .ok_or_else(|| ov(format!("wasm32 array of {len} x {} bytes overflows", l.size)))?;
+            if u32::try_from(total).is_err() {
+                return Err(ov(format!("wasm32 array size {total} exceeds u32::MAX")));
+            }
+            return Ok(TypeLayout::scalar(total, l.align));
         }
         Tuple(items) => {
             return record(
@@ -83,30 +97,47 @@ pub(crate) fn layout(m: &ExportModule, ty: &AbiType) -> TypeLayout {
                     .collect(),
             )
         }
-        Enum(id) => m.enums[id.0]
-            .variants
-            .iter()
-            .filter_map(|v| v.payload.as_ref())
-            .map(|t| layout(m, t).size)
-            .max()
-            .unwrap_or(0),
-        Option(inner) => layout(m, inner).size,
-        Result { ok, err } => layout(m, ok).size.max(layout(m, err).size),
-        _ => return m.layout_unchecked(ty, TargetAbi::WASM32),
+        Enum(id) => {
+            let mut max_p = 0usize;
+            for v in &m.enums[id.0].variants {
+                if let Some(t) = &v.payload {
+                    max_p = max_p.max(checked_layout(m, t)?.size);
+                }
+            }
+            max_p
+        }
+        Option(inner) => checked_layout(m, inner)?.size,
+        Result { ok, err } => checked_layout(m, ok)?.size.max(checked_layout(m, err)?.size),
+        _ => return m.layout_of(ty, TargetAbi::WASM32),
     };
     // Matches slime-llvm's { i32 tag, [N x i64] storage } or a lone i32.
     let align = if payload == 0 { 4 } else { 8 };
-    TypeLayout {
-        size: align + round_up(payload, align),
+    let padded = checked_round_up(payload, align)
+        .ok_or_else(|| ov("wasm32 enum payload rounding overflow".to_owned()))?;
+    let total = align
+        .checked_add(padded)
+        .ok_or_else(|| ov("wasm32 enum total size overflow".to_owned()))?;
+    if u32::try_from(total).is_err() {
+        return Err(ov(format!("wasm32 enum size {total} exceeds u32::MAX")));
+    }
+    Ok(TypeLayout {
+        size: total,
         align,
         fields: vec![],
         variants: vec![],
         payload_offset: Some(align),
-    }
+    })
 }
 
-fn round_up(size: usize, align: usize) -> usize {
-    size.div_ceil(align) * align
+pub(crate) fn layout(m: &ExportModule, ty: &AbiType) -> TypeLayout {
+    checked_layout(m, ty).unwrap_or_else(|e| panic!("invalid wasm32 layout: {e}"))
+}
+
+fn checked_round_up(size: usize, align: usize) -> Option<usize> {
+    if align == 0 || !align.is_power_of_two() {
+        return None;
+    }
+    size.checked_add(align - 1).map(|v| v & !(align - 1))
 }
 
 /// Pairs a linear-memory offset with the DataView accessor for each scalar

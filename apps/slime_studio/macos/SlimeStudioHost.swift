@@ -104,7 +104,43 @@ private func mallocStats() -> (blocksInUse: Int, bytesInUse: Int) {
     return (Int(st.blocks_in_use), Int(st.size_in_use))
 }
 
-private func runVerify(outDir: String, durationSec: Double) throws {
+private struct PreallocatedQuadBuffers {
+    let pos: MTLBuffer
+    let size: MTLBuffer
+    let kind: MTLBuffer
+    let energy: MTLBuffer
+    let phase: MTLBuffer
+    let color: MTLBuffer
+
+    init(device: MTLDevice, capacity: Int) {
+        guard let pos = device.makeBuffer(length: capacity * MemoryLayout<SIMD2<Float>>.stride, options: .storageModeShared),
+              let size = device.makeBuffer(length: capacity * MemoryLayout<SIMD2<Float>>.stride, options: .storageModeShared),
+              let kind = device.makeBuffer(length: capacity * MemoryLayout<Float>.stride, options: .storageModeShared),
+              let energy = device.makeBuffer(length: capacity * MemoryLayout<Float>.stride, options: .storageModeShared),
+              let phase = device.makeBuffer(length: capacity * MemoryLayout<Float>.stride, options: .storageModeShared),
+              let color = device.makeBuffer(length: capacity * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared)
+        else {
+            fatalError("Failed to preallocate Metal quad buffers")
+        }
+        self.pos = pos
+        self.size = size
+        self.kind = kind
+        self.energy = energy
+        self.phase = phase
+        self.color = color
+    }
+
+    func upload(from soa: SoaQuadBuffers, count: Int) {
+        soa.pos.withUnsafeBytes { if let base = $0.baseAddress { pos.contents().copyMemory(from: base, byteCount: count * MemoryLayout<SIMD2<Float>>.stride) } }
+        soa.size.withUnsafeBytes { if let base = $0.baseAddress { size.contents().copyMemory(from: base, byteCount: count * MemoryLayout<SIMD2<Float>>.stride) } }
+        soa.kind.withUnsafeBytes { if let base = $0.baseAddress { kind.contents().copyMemory(from: base, byteCount: count * MemoryLayout<Float>.stride) } }
+        soa.energy.withUnsafeBytes { if let base = $0.baseAddress { energy.contents().copyMemory(from: base, byteCount: count * MemoryLayout<Float>.stride) } }
+        soa.phase.withUnsafeBytes { if let base = $0.baseAddress { phase.contents().copyMemory(from: base, byteCount: count * MemoryLayout<Float>.stride) } }
+        soa.color.withUnsafeBytes { if let base = $0.baseAddress { color.contents().copyMemory(from: base, byteCount: count * MemoryLayout<SIMD4<Float>>.stride) } }
+    }
+}
+
+private func runVerify(outDir: String, durationSec: Double, millionBlocks: Bool) throws {
     let fm = FileManager.default
     try fm.createDirectory(atPath: outDir, withIntermediateDirectories: true)
 
@@ -313,6 +349,117 @@ private func runVerify(outDir: String, durationSec: Double) throws {
     guard missedDeadlines == 0 else {
         fatalError("Missed \(missedDeadlines) 120 Hz deadlines")
     }
+
+    if millionBlocks {
+        // 4. 1,000,000-block offline CPU soak: 48 kHz, 128-sample blocks, 8 active voices,
+        //    parameter automation, and simultaneous Metal 3 offscreen rendering using
+        //    preallocated GPU buffers (no hardware audio interface DAC clock).
+        let gpuBufs = PreallocatedQuadBuffers(device: device, capacity: kMaxQuads)
+        final class RenderControl: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            private var frames = 0
+            func stop() {
+                lock.lock()
+                done = true
+                lock.unlock()
+            }
+            func isDone() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return done
+            }
+            func addFrame() {
+                lock.lock()
+                frames += 1
+                lock.unlock()
+            }
+            func frameCount() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return frames
+            }
+        }
+        let renderCtrl = RenderControl()
+        let renderGroup = DispatchGroup()
+        renderGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            var rScene = studio_init()
+            let rDsp = dsp_init(sample_rate: kSampleRate)
+            var rQuads = Array(repeating: emptyQuad, count: kMaxQuads)
+            var rSoa = SoaQuadBuffers(capacity: kMaxQuads)
+            var rUniform = FrameUniformData(
+                resolution: SIMD2<Float>(Float(width), Float(height)),
+                timeSec: 0, modValue: 0, energy: 0.5, playing: 1.0, pad0: 0, pad1: 0
+            )
+            while !renderCtrl.isDone() {
+                studio_step(scene: &rScene, dt: 1.0 / 120.0, energy: 0.5, mod_val: rDsp.mod_value, bpm: 120.0)
+                let cnt = Int(studio_build_instances(scene: rScene, dsp: rDsp, out: &rQuads))
+                rSoa.fill(from: rQuads, count: cnt)
+                gpuBufs.upload(from: rSoa, count: cnt)
+                rUniform.timeSec = rScene.time_sec
+                if let rcb = queue.makeCommandBuffer(),
+                   let renc = rcb.makeRenderCommandEncoder(descriptor: rpd) {
+                    renc.setRenderPipelineState(pipeline)
+                    renc.setVertexBytes(&rUniform, length: MemoryLayout<FrameUniformData>.stride, index: 0)
+                    renc.setVertexBuffer(gpuBufs.pos, offset: 0, index: 1)
+                    renc.setVertexBuffer(gpuBufs.size, offset: 0, index: 2)
+                    renc.setVertexBuffer(gpuBufs.kind, offset: 0, index: 3)
+                    renc.setVertexBuffer(gpuBufs.energy, offset: 0, index: 4)
+                    renc.setVertexBuffer(gpuBufs.phase, offset: 0, index: 5)
+                    renc.setVertexBuffer(gpuBufs.color, offset: 0, index: 6)
+                    renc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: cnt)
+                    renc.endEncoding()
+                    rcb.commit()
+                    rcb.waitUntilCompleted()
+                    renderCtrl.addFrame()
+                }
+            }
+            renderGroup.leave()
+        }
+
+        let blockCount = 1_000_000
+        let periodNs: UInt64 = 2_666_667
+        var mDsp = dsp_init(sample_rate: kSampleRate)
+        var mParams = default_params()
+        let chord: [UInt32] = [48, 52, 55, 59, 60, 64, 67, 72]
+        for key in chord {
+            dsp_event(state: &mDsp, cmd: DspCmd(kind: 0, channel: 0, key: key, velocity: 0.55), sample_rate: kSampleRate)
+        }
+        var mL = Array(repeating: Float(0), count: kBlockFrames)
+        var mR = Array(repeating: Float(0), count: kBlockFrames)
+        var blockNs = Array(repeating: UInt64(0), count: blockCount)
+        blockNs[0] = 0
+        var underruns = 0
+        var nanInf = 0
+        for b in 0..<blockCount {
+            let ph = Float(b & 4095) / 4096.0
+            mParams.cutoff = 0.25 + 0.65 * (0.5 + 0.5 * sin(ph * 6.2831855))
+            mParams.resonance = 0.15 + 0.45 * ph
+            mParams.pan = 0.2 + 0.6 * (0.5 + 0.5 * cos(ph * 6.2831855))
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            dsp_process(state: &mDsp, params: mParams, sample_rate: kSampleRate, left: &mL, right: &mR)
+            let dt = DispatchTime.now().uptimeNanoseconds - t0
+            blockNs[b] = dt
+            if dt >= periodNs { underruns += 1 }
+            for i in 0..<kBlockFrames {
+                if !mL[i].isFinite || !mR[i].isFinite { nanInf += 1 }
+            }
+        }
+        renderCtrl.stop()
+        renderGroup.wait()
+
+        blockNs.sort()
+        let mp50 = Double(blockNs[blockCount / 2]) / 1000.0
+        let mp99 = Double(blockNs[Int(Double(blockCount - 1) * 0.99)]) / 1000.0
+        let mp9999 = Double(blockNs[Int(Double(blockCount - 1) * 0.9999)]) / 1000.0
+        let mmax = Double(blockNs[blockCount - 1]) / 1000.0
+        print(String(format: "[macos] Million-block soak (offline CPU + concurrent Metal 3): blocks=%d sr=48000 frames=128 voices=8 metalFrames=%d p50=%.3fus p99=%.3fus p99.99=%.3fus max=%.3fus underruns=%d nanInf=%d",
+                     blockCount, renderCtrl.frameCount(), mp50, mp99, mp9999, mmax, underruns, nanInf))
+        guard underruns == 0 && nanInf == 0 && mp9999 < 1333.4 else {
+            fatalError("Million-block real-time gate failed: underruns=\(underruns) nanInf=\(nanInf) p99.99=\(mp9999)us")
+        }
+    }
 }
 
 // ── Interactive AppKit + MTKView (120 Hz) + CoreAudio GUI Mode ────────────────
@@ -406,9 +553,10 @@ enum SlimeStudioMain {
         if args.contains("--verify") {
             var outDir = "build/verify"
             var durationSec = 60.0
+            let millionBlocks = args.contains("--million-blocks")
             if let i = args.firstIndex(of: "--out"), i + 1 < args.count { outDir = args[i + 1] }
             if let i = args.firstIndex(of: "--duration"), i + 1 < args.count, let d = Double(args[i + 1]) { durationSec = d }
-            try runVerify(outDir: outDir, durationSec: durationSec)
+            try runVerify(outDir: outDir, durationSec: durationSec, millionBlocks: millionBlocks)
         } else {
             let app = NSApplication.shared
             let delegate = StudioAppDelegate()

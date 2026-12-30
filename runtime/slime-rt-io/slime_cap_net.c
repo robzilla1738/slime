@@ -58,7 +58,20 @@ static void init_net(void) {
     slime_net_v1_set_blocking_hook(slime_task_run_blocking_current);
 #endif
     const char *grant = getenv("SLIME_GRANT_NET");
-    if (grant && grant[0] != '\0' && slime_net_v1_create_with_grant(grant, 4096u, &s_net) == SLIME_IO_OK) {
+    size_t hard_cap = 0u;
+    const char *max_env = getenv("SLIME_NET_MAX_CONNS");
+    if (max_env && max_env[0] != '\0') {
+        size_t parsed = 0u;
+        int valid = 1;
+        for (const char *p = max_env; *p; p++) {
+            if (*p < '0' || *p > '9') { valid = 0; break; }
+            if (parsed > (SIZE_MAX - (size_t)(*p - '0')) / 10u) { valid = 0; break; }
+            parsed = parsed * 10u + (size_t)(*p - '0');
+        }
+        if (valid) hard_cap = parsed;
+    }
+    if (grant && grant[0] != '\0'
+        && slime_net_v1_create_with_grant_dynamic(grant, 256u, hard_cap, &s_net) == SLIME_IO_OK) {
         return;
     }
     (void)slime_net_v1_create_denied(&s_net);

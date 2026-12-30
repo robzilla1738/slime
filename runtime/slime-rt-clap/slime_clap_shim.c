@@ -24,6 +24,10 @@
     (SLIME_STATE_HEADER_BYTES + ((size_t)SLIME_CLAP_PARAM_COUNT * 8u) + (size_t)SLIME_CLAP_STATE_SIZE)
 #define SLIME_MAX_PARAMS (SLIME_CLAP_PARAM_COUNT > 0 ? SLIME_CLAP_PARAM_COUNT : 1)
 
+_Static_assert(sizeof(double) == sizeof(uint64_t), "double must be 64-bit");
+_Static_assert(ATOMIC_LLONG_LOCK_FREE == 2, "64-bit atomics must be lock-free");
+_Static_assert(SLIME_STATE_HEADER_BYTES == 16u, "CLAP state header size mismatch");
+
 static _Atomic int32_t g_last_trap = 0;
 
 /* Strong trap override so hosts never depend on external Slime runtime symbols. */
@@ -223,13 +227,15 @@ typedef struct SlimeClapPlugin {
     bool active;
     bool processing;
     float sample_rate;
+    uint32_t min_frames;
+    uint32_t max_frames;
     _Alignas(16) uint8_t state[SLIME_CLAP_STATE_SIZE > 0 ? SLIME_CLAP_STATE_SIZE : 16];
     _Alignas(16) uint8_t base_params[SLIME_CLAP_PARAMS_SIZE > 0 ? SLIME_CLAP_PARAMS_SIZE : 16];
     _Alignas(16) uint8_t eff_params[SLIME_CLAP_PARAMS_SIZE > 0 ? SLIME_CLAP_PARAMS_SIZE : 16];
     double param_min[SLIME_MAX_PARAMS];
     double param_max[SLIME_MAX_PARAMS];
     double param_def[SLIME_MAX_PARAMS];
-    double param_val[SLIME_MAX_PARAMS];
+    _Atomic uint64_t param_val_bits[SLIME_MAX_PARAMS];
     double param_mod[SLIME_MAX_PARAMS];
     uint32_t param_cookie_idx[SLIME_MAX_PARAMS];
     uint8_t state_staging[SLIME_STATE_TOTAL_BYTES];
@@ -239,13 +245,30 @@ typedef struct SlimeClapPlugin {
     _Atomic uint64_t retired_epoch;
 } SlimeClapPlugin;
 
+static inline double slime_load_param_val(const SlimeClapPlugin *p, uint32_t idx) {
+    uint64_t bits = atomic_load_explicit(&p->param_val_bits[idx], memory_order_acquire);
+    double v = 0.0;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+static inline void slime_store_param_val(SlimeClapPlugin *p, uint32_t idx, double v) {
+    uint64_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    atomic_store_explicit(&p->param_val_bits[idx], bits, memory_order_release);
+}
+
+static void slime_update_eff_param(SlimeClapPlugin *p, uint32_t idx) {
+    const SlimeClapParamDesc *d = &SLIME_CLAP_PARAMS[idx];
+    double v = slime_clamp_d(slime_load_param_val(p, idx) + p->param_mod[idx], p->param_min[idx], p->param_max[idx]);
+    if (d->stepped) v = (double)(int64_t)v;
+    slime_write_param_raw(p->eff_params, d, v);
+}
+
 static void slime_sync_eff_params(SlimeClapPlugin *p) {
     memset(p->eff_params, 0, sizeof(p->eff_params));
     for (uint32_t i = 0; i < SLIME_CLAP_PARAM_COUNT; i++) {
-        const SlimeClapParamDesc *d = &SLIME_CLAP_PARAMS[i];
-        double v = slime_clamp_d(p->param_val[i] + p->param_mod[i], p->param_min[i], p->param_max[i]);
-        if (d->stepped) v = (double)(int64_t)v;
-        slime_write_param_raw(p->eff_params, d, v);
+        slime_update_eff_param(p, i);
     }
 }
 
@@ -253,9 +276,9 @@ static void slime_sync_base_params(SlimeClapPlugin *p) {
     memset(p->base_params, 0, sizeof(p->base_params));
     for (uint32_t i = 0; i < SLIME_CLAP_PARAM_COUNT; i++) {
         const SlimeClapParamDesc *d = &SLIME_CLAP_PARAMS[i];
-        double v = slime_clamp_d(p->param_val[i], p->param_min[i], p->param_max[i]);
+        double v = slime_clamp_d(slime_load_param_val(p, i), p->param_min[i], p->param_max[i]);
         if (d->stepped) v = (double)(int64_t)v;
-        p->param_val[i] = v;
+        slime_store_param_val(p, i, v);
         slime_write_param_raw(p->base_params, d, v);
     }
     slime_sync_eff_params(p);
@@ -304,7 +327,7 @@ static void slime_init_param_tables(SlimeClapPlugin *p) {
         p->param_min[i] = lo;
         p->param_max[i] = hi;
         p->param_def[i] = slime_clamp_d(dv, lo, hi);
-        p->param_val[i] = p->param_def[i];
+        slime_store_param_val(p, i, p->param_def[i]);
         p->param_mod[i] = 0.0;
         p->param_cookie_idx[i] = i;
     }
@@ -312,7 +335,7 @@ static void slime_init_param_tables(SlimeClapPlugin *p) {
 }
 
 static void slime_apply_event(SlimeClapPlugin *p, const slime_dsp_vtable_t *vt, const clap_event_header_t *hdr) {
-    if (!hdr || hdr->space_id != CLAP_CORE_EVENT_SPACE_ID) return;
+    if (!hdr || hdr->size < sizeof(clap_event_header_t) || hdr->space_id != CLAP_CORE_EVENT_SPACE_ID) return;
     switch (hdr->type) {
         case CLAP_EVENT_PARAM_VALUE: {
             if (hdr->size < sizeof(clap_event_param_value_t)) return;
@@ -320,11 +343,12 @@ static void slime_apply_event(SlimeClapPlugin *p, const slime_dsp_vtable_t *vt, 
             if (!slime_is_finite(ev->value)) return;
             int32_t idx = slime_find_param_idx(p, ev->param_id, ev->cookie);
             if (idx < 0) return;
-            double v = slime_clamp_d(ev->value, p->param_min[idx], p->param_max[idx]);
-            if (SLIME_CLAP_PARAMS[idx].stepped) v = (double)(int64_t)v;
-            p->param_val[idx] = v;
-            slime_write_param_raw(p->base_params, &SLIME_CLAP_PARAMS[idx], v);
-            slime_sync_eff_params(p);
+            uint32_t uidx = (uint32_t)idx;
+            double v = slime_clamp_d(ev->value, p->param_min[uidx], p->param_max[uidx]);
+            if (SLIME_CLAP_PARAMS[uidx].stepped) v = (double)(int64_t)v;
+            slime_store_param_val(p, uidx, v);
+            slime_write_param_raw(p->base_params, &SLIME_CLAP_PARAMS[uidx], v);
+            slime_update_eff_param(p, uidx);
             break;
         }
         case CLAP_EVENT_PARAM_MOD: {
@@ -333,8 +357,9 @@ static void slime_apply_event(SlimeClapPlugin *p, const slime_dsp_vtable_t *vt, 
             if (!slime_is_finite(ev->amount)) return;
             int32_t idx = slime_find_param_idx(p, ev->param_id, ev->cookie);
             if (idx < 0) return;
-            p->param_mod[idx] = ev->amount;
-            slime_sync_eff_params(p);
+            uint32_t uidx = (uint32_t)idx;
+            p->param_mod[uidx] = ev->amount;
+            slime_update_eff_param(p, uidx);
             break;
         }
         case CLAP_EVENT_NOTE_ON: {
@@ -451,7 +476,7 @@ static bool CLAP_ABI ext_params_get_value(const clap_plugin_t *plugin, clap_id p
     if (!p || !out_value) return false;
     int32_t idx = slime_find_param_idx(p, param_id, NULL);
     if (idx < 0) return false;
-    *out_value = p->param_val[idx];
+    *out_value = slime_load_param_val(p, (uint32_t)idx);
     return true;
 }
 
@@ -539,7 +564,7 @@ static bool CLAP_ABI ext_state_save(const clap_plugin_t *plugin, const clap_ostr
     put_u32_le(buf + 12, SLIME_CLAP_STATE_SIZE);
     size_t off = SLIME_STATE_HEADER_BYTES;
     for (uint32_t i = 0; i < SLIME_CLAP_PARAM_COUNT; i++) {
-        double v = slime_clamp_d(p->param_val[i], p->param_min[i], p->param_max[i]);
+        double v = slime_clamp_d(slime_load_param_val(p, i), p->param_min[i], p->param_max[i]);
         memcpy(buf + off, &v, sizeof(v));
         off += sizeof(v);
     }
@@ -571,7 +596,7 @@ static bool CLAP_ABI ext_state_load(const clap_plugin_t *plugin, const clap_istr
         next_vals[i] = slime_clamp_d(v, p->param_min[i], p->param_max[i]);
     }
     for (uint32_t i = 0; i < SLIME_CLAP_PARAM_COUNT; i++) {
-        p->param_val[i] = next_vals[i];
+        slime_store_param_val(p, i, next_vals[i]);
         p->param_mod[i] = 0.0;
     }
     slime_sync_base_params(p);
@@ -637,11 +662,36 @@ static const slime_clap_ext_hotswap_t g_ext_hotswap = {
     .retired_epoch = ext_hotswap_retired_epoch,
 };
 
+/* ---- clap_plugin_render ---- */
+static bool CLAP_ABI ext_render_has_hard_realtime_requirement(const clap_plugin_t *plugin) {
+    (void)plugin;
+    return true;
+}
+
+static bool CLAP_ABI ext_render_set(const clap_plugin_t *plugin, clap_plugin_render_mode mode) {
+    (void)plugin;
+    return mode == CLAP_RENDER_REALTIME || mode == CLAP_RENDER_OFFLINE;
+}
+
+static const clap_plugin_render_t g_ext_render = {
+    .has_hard_realtime_requirement = ext_render_has_hard_realtime_requirement,
+    .set = ext_render_set,
+};
+
 /* ---- clap_plugin lifecycle ---- */
 static bool CLAP_ABI plugin_init(const clap_plugin_t *plugin) {
     SlimeClapPlugin *p = (SlimeClapPlugin *)plugin->plugin_data;
     if (!p) return false;
+    for (uint32_t i = 0; i < SLIME_CLAP_PARAM_COUNT; i++) {
+        const SlimeClapParamDesc *d = &SLIME_CLAP_PARAMS[i];
+        if ((size_t)d->offset > (size_t)SLIME_CLAP_PARAMS_SIZE ||
+            (size_t)d->size > (size_t)SLIME_CLAP_PARAMS_SIZE - (size_t)d->offset) {
+            return false;
+        }
+    }
     p->sample_rate = 48000.0f;
+    p->min_frames = 0u;
+    p->max_frames = 0u;
     atomic_store_explicit(&p->active_vtable, &g_default_vtable, memory_order_release);
     atomic_store_explicit(&p->rt_seq, 0u, memory_order_release);
     atomic_store_explicit(&p->rt_epoch, 0u, memory_order_release);
@@ -664,6 +714,8 @@ static bool CLAP_ABI plugin_activate(const clap_plugin_t *plugin, double sample_
         return false;
     }
     p->sample_rate = (float)sample_rate;
+    p->min_frames = min_frames;
+    p->max_frames = max_frames;
     memset(p->state, 0, sizeof(p->state));
     slime_clap_bind_init(p->state, p->sample_rate);
     p->active = true;
@@ -702,28 +754,80 @@ static void CLAP_ABI plugin_reset(const clap_plugin_t *plugin) {
     slime_sync_eff_params(p);
 }
 
+static bool slime_bufs_overlap(const float *a, const float *b, uint32_t frames) {
+    size_t nbytes = (size_t)frames * sizeof(float);
+    uintptr_t aa = (uintptr_t)a;
+    uintptr_t ba = (uintptr_t)b;
+    if (nbytes > UINTPTR_MAX - aa || nbytes > UINTPTR_MAX - ba) return true;
+    return aa < ba + nbytes && ba < aa + nbytes;
+}
+
 static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *plugin, const clap_process_t *process) {
     SlimeClapPlugin *p = (SlimeClapPlugin *)plugin->plugin_data;
     if (!p || !process || !p->active || !p->processing) return CLAP_PROCESS_ERROR;
-    if (process->frames_count == 0u || process->audio_outputs_count == 0u || !process->audio_outputs) {
-        return CLAP_PROCESS_CONTINUE;
-    }
-    clap_audio_buffer_t *out = &process->audio_outputs[0];
-    if (out->channel_count < 2u || !out->data32 || !out->data32[0] || !out->data32[1]) {
+    if ((process->audio_inputs_count > 0u && !process->audio_inputs) ||
+        (process->audio_outputs_count > 0u && !process->audio_outputs)) {
         return CLAP_PROCESS_ERROR;
+    }
+    const clap_input_events_t *in_ev = process->in_events;
+    if (in_ev && ((in_ev->size != NULL) != (in_ev->get != NULL))) {
+        return CLAP_PROCESS_ERROR;
+    }
+    uint32_t ev_count = (in_ev && in_ev->size) ? in_ev->size(in_ev) : 0u;
+    for (uint32_t i = 0u; i < ev_count; i++) {
+        const clap_event_header_t *hdr = in_ev->get(in_ev, i);
+        if (!hdr) continue;
+        if (hdr->size < sizeof(clap_event_header_t)) {
+            return CLAP_PROCESS_ERROR;
+        }
+    }
+    uint32_t frames = process->frames_count;
+    bool has_out = (frames > 0u && process->audio_outputs_count > 0u && process->audio_outputs != NULL);
+    float *left = NULL;
+    float *right = NULL;
+    clap_audio_buffer_t *out = NULL;
+    if (has_out) {
+        if (frames < p->min_frames || frames > p->max_frames || (size_t)frames > SIZE_MAX / sizeof(float)) {
+            return CLAP_PROCESS_ERROR;
+        }
+        out = &process->audio_outputs[0];
+        if (out->channel_count < 2u || !out->data32 || !out->data32[0] || !out->data32[1]) {
+            return CLAP_PROCESS_ERROR;
+        }
+        left = out->data32[0];
+        right = out->data32[1];
+        if (slime_bufs_overlap(left, right, frames)) {
+            return CLAP_PROCESS_ERROR;
+        }
+        for (uint32_t bi = 0u; bi < process->audio_inputs_count; bi++) {
+            const clap_audio_buffer_t *in = &process->audio_inputs[bi];
+            if (!in->data32) continue;
+            for (uint32_t ch = 0u; ch < in->channel_count; ch++) {
+                const float *src = in->data32[ch];
+                if (!src) continue;
+                if (slime_bufs_overlap(src, left, frames) || slime_bufs_overlap(src, right, frames)) {
+                    return CLAP_PROCESS_ERROR;
+                }
+            }
+        }
     }
 
     uint64_t seq = atomic_load_explicit(&p->rt_seq, memory_order_relaxed);
     atomic_store_explicit(&p->rt_seq, seq + 1u, memory_order_seq_cst);
     const slime_dsp_vtable_t *vt = atomic_load_explicit(&p->active_vtable, memory_order_seq_cst);
 
-    float *left = out->data32[0];
-    float *right = out->data32[1];
-    uint32_t frames = process->frames_count;
-    uint32_t cursor = 0u;
-    const clap_input_events_t *in_ev = process->in_events;
-    uint32_t ev_count = (in_ev && in_ev->size && in_ev->get) ? in_ev->size(in_ev) : 0u;
+    if (!has_out) {
+        for (uint32_t i = 0u; i < ev_count; i++) {
+            const clap_event_header_t *hdr = in_ev->get(in_ev, i);
+            if (!hdr) continue;
+            slime_apply_event(p, vt, hdr);
+        }
+        atomic_store_explicit(&p->rt_epoch, vt->epoch, memory_order_release);
+        atomic_store_explicit(&p->rt_seq, seq + 2u, memory_order_release);
+        return CLAP_PROCESS_CONTINUE;
+    }
 
+    uint32_t cursor = 0u;
     for (uint32_t i = 0u; i < ev_count; i++) {
         const clap_event_header_t *hdr = in_ev->get(in_ev, i);
         if (!hdr) continue;
@@ -767,6 +871,7 @@ static const void *CLAP_ABI plugin_get_extension(const clap_plugin_t *plugin, co
     if (strcmp(id, CLAP_EXT_NOTE_PORTS) == 0) return &g_ext_note_ports;
     if (strcmp(id, CLAP_EXT_PARAMS) == 0) return &g_ext_params;
     if (strcmp(id, CLAP_EXT_STATE) == 0) return &g_ext_state;
+    if (strcmp(id, CLAP_EXT_RENDER) == 0) return &g_ext_render;
     if (strcmp(id, SLIME_CLAP_EXT_HOTSWAP) == 0) return &g_ext_hotswap;
     return NULL;
 }

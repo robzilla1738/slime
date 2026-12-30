@@ -24,6 +24,7 @@ pub mod lower;
 pub mod runtime;
 pub mod session;
 pub mod shadow;
+pub mod simd;
 mod tiered;
 pub mod trampoline;
 pub mod watchpoint;

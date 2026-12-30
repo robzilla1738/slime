@@ -1,0 +1,643 @@
+//! Arbitrary-lane-count `@no_alloc` SIMD vector types, lane masks, shuffles,
+//! and strict scalar-bit-exact reductions (`std.simd`).
+//!
+//! Every operation executes identically to its scalar form across any lane count
+//! `N >= 1` (including non-power-of-two counts such as 3, 5, 7, 9, and 13), with
+//! left-to-right ordered reductions and IEEE-754 exact `fmin`/`fmax`.
+
+/// Arbitrary-lane-count boolean predicate mask (`N >= 1`).
+@copy
+pub struct Mask<const N: usize> {
+    pub bits: [bool; N],
+}
+
+impl<const N: usize> Mask<N> {
+    @no_alloc
+    pub fn splat(v: bool) -> Mask<N> {
+        Mask { bits: [v; N] }
+    }
+
+    @no_alloc
+    pub fn from_array(bits: [bool; N]) -> Mask<N> {
+        Mask { bits: bits }
+    }
+
+    @no_alloc
+    pub fn get(self, i: usize) -> bool {
+        self.bits[i]
+    }
+
+    @no_alloc
+    pub fn replace(self, i: usize, v: bool) -> Mask<N> {
+        let mut out = self.bits
+        out[i] = v
+        Mask { bits: out }
+    }
+
+    @no_alloc
+    pub fn any(self) -> bool {
+        let mut i = 0usize
+        while i < N {
+            if self.bits[i] {
+                return true
+            }
+            i += 1usize
+        }
+        false
+    }
+
+    @no_alloc
+    pub fn all(self) -> bool {
+        let mut i = 0usize
+        while i < N {
+            if !self.bits[i] {
+                return false
+            }
+            i += 1usize
+        }
+        true
+    }
+
+    @no_alloc
+    pub fn none(self) -> bool {
+        !self.any()
+    }
+
+    @no_alloc
+    pub fn count(self) -> usize {
+        let mut total = 0usize
+        let mut i = 0usize
+        while i < N {
+            if self.bits[i] {
+                total += 1usize
+            }
+            i += 1usize
+        }
+        total
+    }
+
+    /// Packs active lanes `0..min(N, 64)` into a `u64` bitmask (lane 0 = bit 0).
+    @no_alloc
+    pub fn bitmask(self) -> u64 {
+        let mut bits = 0u64
+        let limit = if N < 64usize { N } else { 64usize }
+        let mut i = 0usize
+        while i < limit {
+            if self.bits[i] {
+                bits = bits | (1u64 << i.to_u32())
+            }
+            i += 1usize
+        }
+        bits
+    }
+
+    @no_alloc
+    pub fn and(self, other: Mask<N>) -> Mask<N> {
+        let mut out = [false; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = self.bits[i] && other.bits[i]
+            i += 1usize
+        }
+        Mask { bits: out }
+    }
+
+    @no_alloc
+    pub fn or(self, other: Mask<N>) -> Mask<N> {
+        let mut out = [false; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = self.bits[i] || other.bits[i]
+            i += 1usize
+        }
+        Mask { bits: out }
+    }
+
+    @no_alloc
+    pub fn xor(self, other: Mask<N>) -> Mask<N> {
+        let mut out = [false; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = self.bits[i] != other.bits[i]
+            i += 1usize
+        }
+        Mask { bits: out }
+    }
+
+    @no_alloc
+    pub fn not(self) -> Mask<N> {
+        let mut out = [false; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = !self.bits[i]
+            i += 1usize
+        }
+        Mask { bits: out }
+    }
+}
+
+/// Generic arbitrary-lane-count vector container (`N >= 1`) supporting shuffles,
+/// permutes, masked selects, reversals, rotations, and interleaves.
+@copy
+pub struct Simd<T, const N: usize> {
+    pub lanes: [T; N],
+}
+
+impl<T, const N: usize> Simd<T, N> {
+    @no_alloc
+    pub fn from_array(lanes: [T; N]) -> Simd<T, N> {
+        Simd { lanes: lanes }
+    }
+
+    @no_alloc
+    pub fn to_array(self) -> [T; N] {
+        self.lanes
+    }
+
+    @no_alloc
+    pub fn len(self) -> usize {
+        N
+    }
+
+    @no_alloc
+    pub fn get(self, i: usize) -> T {
+        self.lanes[i]
+    }
+
+    @no_alloc
+    pub fn replace(self, i: usize, value: T) -> Simd<T, N> {
+        let mut out = self.lanes
+        out[i] = value
+        Simd { lanes: out }
+    }
+
+    @no_alloc
+    pub fn select(mask: Mask<N>, on_true: Simd<T, N>, on_false: Simd<T, N>) -> Simd<T, N> {
+        let mut out = on_false.lanes
+        let mut i = 0usize
+        while i < N {
+            if mask.bits[i] {
+                out[i] = on_true.lanes[i]
+            }
+            i += 1usize
+        }
+        Simd { lanes: out }
+    }
+
+    /// Single-input lane permutation; traps `OutOfBounds` if any index `>= N`.
+    @no_alloc
+    pub fn permute(self, indices: [usize; N]) -> Simd<T, N> {
+        let mut out = self.lanes
+        let mut i = 0usize
+        while i < N {
+            let idx = indices[i]
+            assert idx < N
+            out[i] = self.lanes[idx]
+            i += 1usize
+        }
+        Simd { lanes: out }
+    }
+
+    /// Two-input shuffle (`0..N` selects from `self`, `N..2*N` selects from `other`).
+    @no_alloc
+    pub fn shuffle(self, other: Simd<T, N>, indices: [usize; N]) -> Simd<T, N> {
+        let mut out = self.lanes
+        let mut i = 0usize
+        while i < N {
+            let idx = indices[i]
+            assert idx < N * 2usize
+            if idx < N {
+                out[i] = self.lanes[idx]
+            } else {
+                out[i] = other.lanes[idx - N]
+            }
+            i += 1usize
+        }
+        Simd { lanes: out }
+    }
+
+    @no_alloc
+    pub fn reverse(self) -> Simd<T, N> {
+        let mut out = self.lanes
+        let mut i = 0usize
+        while i < N {
+            out[i] = self.lanes[N - 1usize - i]
+            i += 1usize
+        }
+        Simd { lanes: out }
+    }
+
+    @no_alloc
+    pub fn rotate_left(self, count: usize) -> Simd<T, N> {
+        assert N > 0usize
+        let shift = count % N
+        let mut out = self.lanes
+        let mut i = 0usize
+        while i < N {
+            out[i] = self.lanes[(i + shift) % N]
+            i += 1usize
+        }
+        Simd { lanes: out }
+    }
+
+    @no_alloc
+    pub fn rotate_right(self, count: usize) -> Simd<T, N> {
+        assert N > 0usize
+        let shift = count % N
+        self.rotate_left((N - shift) % N)
+    }
+
+    /// Interleaves the lower halves of `self` and `other`: `[a0, b0, a1, b1, ...]`.
+    @no_alloc
+    pub fn interleave_lo(self, other: Simd<T, N>) -> Simd<T, N> {
+        let mut out = self.lanes
+        let mut i = 0usize
+        while i < N {
+            let pair = i / 2usize
+            if i % 2usize == 0usize {
+                out[i] = self.lanes[pair]
+            } else {
+                out[i] = other.lanes[pair]
+            }
+            i += 1usize
+        }
+        Simd { lanes: out }
+    }
+}
+
+/// Arbitrary-lane-count `f32` vector with strict IEEE-754 parity and ordered reductions.
+@copy
+pub struct SimdF32<const N: usize> {
+    pub lanes: [f32; N],
+}
+
+impl<const N: usize> SimdF32<N> {
+    @no_alloc
+    pub fn splat(v: f32) -> SimdF32<N> {
+        SimdF32 { lanes: [v; N] }
+    }
+
+    @no_alloc
+    pub fn zero() -> SimdF32<N> {
+        SimdF32 { lanes: [0.0f32; N] }
+    }
+
+    @no_alloc
+    pub fn from_array(lanes: [f32; N]) -> SimdF32<N> {
+        SimdF32 { lanes: lanes }
+    }
+
+    @no_alloc
+    pub fn get(self, i: usize) -> f32 {
+        self.lanes[i]
+    }
+
+    @no_alloc
+    pub fn replace(self, i: usize, v: f32) -> SimdF32<N> {
+        let mut out = self.lanes
+        out[i] = v
+        SimdF32 { lanes: out }
+    }
+
+    @no_alloc
+    pub fn add(self, other: SimdF32<N>) -> SimdF32<N> {
+        let mut out = [0.0f32; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = self.lanes[i] + other.lanes[i]
+            i += 1usize
+        }
+        SimdF32 { lanes: out }
+    }
+
+    @no_alloc
+    pub fn sub(self, other: SimdF32<N>) -> SimdF32<N> {
+        let mut out = [0.0f32; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = self.lanes[i] - other.lanes[i]
+            i += 1usize
+        }
+        SimdF32 { lanes: out }
+    }
+
+    @no_alloc
+    pub fn mul(self, other: SimdF32<N>) -> SimdF32<N> {
+        let mut out = [0.0f32; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = self.lanes[i] * other.lanes[i]
+            i += 1usize
+        }
+        SimdF32 { lanes: out }
+    }
+
+    @no_alloc
+    pub fn div(self, other: SimdF32<N>) -> SimdF32<N> {
+        let mut out = [0.0f32; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = self.lanes[i] / other.lanes[i]
+            i += 1usize
+        }
+        SimdF32 { lanes: out }
+    }
+
+    @no_alloc
+    pub fn neg(self) -> SimdF32<N> {
+        let mut out = [0.0f32; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = -self.lanes[i]
+            i += 1usize
+        }
+        SimdF32 { lanes: out }
+    }
+
+    @no_alloc
+    pub fn abs(self) -> SimdF32<N> {
+        let mut out = [0.0f32; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = abs(self.lanes[i])
+            i += 1usize
+        }
+        SimdF32 { lanes: out }
+    }
+
+    @no_alloc
+    pub fn min(self, other: SimdF32<N>) -> SimdF32<N> {
+        let mut out = [0.0f32; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = min(self.lanes[i], other.lanes[i])
+            i += 1usize
+        }
+        SimdF32 { lanes: out }
+    }
+
+    @no_alloc
+    pub fn max(self, other: SimdF32<N>) -> SimdF32<N> {
+        let mut out = [0.0f32; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = max(self.lanes[i], other.lanes[i])
+            i += 1usize
+        }
+        SimdF32 { lanes: out }
+    }
+
+    @no_alloc
+    pub fn cmp_gt(self, other: SimdF32<N>) -> Mask<N> {
+        let mut bits = [false; N]
+        let mut i = 0usize
+        while i < N {
+            bits[i] = self.lanes[i] > other.lanes[i]
+            i += 1usize
+        }
+        Mask { bits: bits }
+    }
+
+    @no_alloc
+    pub fn cmp_lt(self, other: SimdF32<N>) -> Mask<N> {
+        let mut bits = [false; N]
+        let mut i = 0usize
+        while i < N {
+            bits[i] = self.lanes[i] < other.lanes[i]
+            i += 1usize
+        }
+        Mask { bits: bits }
+    }
+
+    @no_alloc
+    pub fn cmp_eq(self, other: SimdF32<N>) -> Mask<N> {
+        let mut bits = [false; N]
+        let mut i = 0usize
+        while i < N {
+            bits[i] = self.lanes[i] == other.lanes[i]
+            i += 1usize
+        }
+        Mask { bits: bits }
+    }
+
+    @no_alloc
+    pub fn select(mask: Mask<N>, on_true: SimdF32<N>, on_false: SimdF32<N>) -> SimdF32<N> {
+        let mut out = [0.0f32; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = if mask.bits[i] { on_true.lanes[i] } else { on_false.lanes[i] }
+            i += 1usize
+        }
+        SimdF32 { lanes: out }
+    }
+
+    @no_alloc
+    pub fn shuffle(self, other: SimdF32<N>, indices: [usize; N]) -> SimdF32<N> {
+        let mut out = [0.0f32; N]
+        let mut i = 0usize
+        while i < N {
+            let idx = indices[i]
+            assert idx < N * 2usize
+            out[i] = if idx < N { self.lanes[idx] } else { other.lanes[idx - N] }
+            i += 1usize
+        }
+        SimdF32 { lanes: out }
+    }
+
+    /// Strict left-to-right ordered horizontal sum matching scalar accumulation.
+    @no_alloc
+    pub fn reduce_sum(self) -> f32 {
+        assert N > 0usize
+        let mut acc = self.lanes[0]
+        let mut i = 1usize
+        while i < N {
+            acc = acc + self.lanes[i]
+            i += 1usize
+        }
+        acc
+    }
+
+    /// Strict left-to-right ordered dot product with no implicit FMA contraction.
+    @no_alloc
+    pub fn dot(self, other: SimdF32<N>) -> f32 {
+        assert N > 0usize
+        let mut acc = self.lanes[0] * other.lanes[0]
+        let mut i = 1usize
+        while i < N {
+            acc = acc + (self.lanes[i] * other.lanes[i])
+            i += 1usize
+        }
+        acc
+    }
+
+    @no_alloc
+    pub fn reduce_min(self) -> f32 {
+        assert N > 0usize
+        let mut acc = self.lanes[0]
+        let mut i = 1usize
+        while i < N {
+            acc = min(acc, self.lanes[i])
+            i += 1usize
+        }
+        acc
+    }
+
+    @no_alloc
+    pub fn reduce_max(self) -> f32 {
+        assert N > 0usize
+        let mut acc = self.lanes[0]
+        let mut i = 1usize
+        while i < N {
+            acc = max(acc, self.lanes[i])
+            i += 1usize
+        }
+        acc
+    }
+}
+
+/// Arbitrary-lane-count `i32` vector with checked arithmetic and explicit wrapping ops.
+@copy
+pub struct SimdI32<const N: usize> {
+    pub lanes: [i32; N],
+}
+
+impl<const N: usize> SimdI32<N> {
+    @no_alloc
+    pub fn splat(v: i32) -> SimdI32<N> {
+        SimdI32 { lanes: [v; N] }
+    }
+
+    @no_alloc
+    pub fn from_array(lanes: [i32; N]) -> SimdI32<N> {
+        SimdI32 { lanes: lanes }
+    }
+
+    @no_alloc
+    pub fn get(self, i: usize) -> i32 {
+        self.lanes[i]
+    }
+
+    @no_alloc
+    pub fn add(self, other: SimdI32<N>) -> SimdI32<N> {
+        let mut out = [0; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = self.lanes[i] + other.lanes[i]
+            i += 1usize
+        }
+        SimdI32 { lanes: out }
+    }
+
+    @no_alloc
+    pub fn wrapping_add(self, other: SimdI32<N>) -> SimdI32<N> {
+        let mut out = [0; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = self.lanes[i].wrapping_add(other.lanes[i])
+            i += 1usize
+        }
+        SimdI32 { lanes: out }
+    }
+
+    @no_alloc
+    pub fn sub(self, other: SimdI32<N>) -> SimdI32<N> {
+        let mut out = [0; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = self.lanes[i] - other.lanes[i]
+            i += 1usize
+        }
+        SimdI32 { lanes: out }
+    }
+
+    @no_alloc
+    pub fn mul(self, other: SimdI32<N>) -> SimdI32<N> {
+        let mut out = [0; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = self.lanes[i] * other.lanes[i]
+            i += 1usize
+        }
+        SimdI32 { lanes: out }
+    }
+
+    @no_alloc
+    pub fn cmp_gt(self, other: SimdI32<N>) -> Mask<N> {
+        let mut bits = [false; N]
+        let mut i = 0usize
+        while i < N {
+            bits[i] = self.lanes[i] > other.lanes[i]
+            i += 1usize
+        }
+        Mask { bits: bits }
+    }
+
+    @no_alloc
+    pub fn select(mask: Mask<N>, on_true: SimdI32<N>, on_false: SimdI32<N>) -> SimdI32<N> {
+        let mut out = [0; N]
+        let mut i = 0usize
+        while i < N {
+            out[i] = if mask.bits[i] { on_true.lanes[i] } else { on_false.lanes[i] }
+            i += 1usize
+        }
+        SimdI32 { lanes: out }
+    }
+
+    @no_alloc
+    pub fn reduce_sum(self) -> i32 {
+        assert N > 0usize
+        let mut acc = self.lanes[0]
+        let mut i = 1usize
+        while i < N {
+            acc = acc + self.lanes[i]
+            i += 1usize
+        }
+        acc
+    }
+}
+
+/// Scalar-equivalent predicated shade kernel (`depth > 1.0 ? 0.0 : light * (1.0 - depth)`).
+@no_alloc
+pub fn shade_lanes<const N: usize>(depth: SimdF32<N>, light: SimdF32<N>) -> SimdF32<N> {
+    let one = SimdF32.splat(1.0f32)
+    let zero = SimdF32.zero()
+    let mask = depth.cmp_gt(one)
+    let lit = light.mul(one.sub(depth))
+    SimdF32.select(mask, zero, lit)
+}
+
+test "arbitrary lane count masks shuffles and ordered reductions" {
+    let a = SimdF32.from_array([0.25f32, 1.5f32, 0.5f32, 2.0f32, 0.0f32])
+    let b = SimdF32.from_array([4.0f32, 8.0f32, 2.0f32, 10.0f32, 3.0f32])
+    let shaded = shade_lanes(a, b)
+    assert shaded.get(0usize) == 3.0f32
+    assert shaded.get(1usize) == 0.0f32
+    assert shaded.get(2usize) == 1.0f32
+    assert shaded.get(3usize) == 0.0f32
+    assert shaded.get(4usize) == 3.0f32
+
+    let m = a.cmp_gt(SimdF32.splat(1.0f32))
+    assert m.any()
+    assert !m.all()
+    assert m.count() == 2usize
+    assert m.bitmask() == 10u64
+
+    let shuf = a.shuffle(b, [0usize, 5usize, 2usize, 9usize, 4usize])
+    assert shuf.get(0usize) == 0.25f32
+    assert shuf.get(1usize) == 4.0f32
+    assert shuf.get(2usize) == 0.5f32
+    assert shuf.get(3usize) == 3.0f32
+    assert shuf.get(4usize) == 0.0f32
+
+    let g = Simd.from_array([10, 20, 30])
+    let r = g.reverse()
+    assert r.get(0usize) == 30
+    assert r.get(2usize) == 10
+    let rot = g.rotate_left(1usize)
+    assert rot.get(0usize) == 20
+    assert rot.get(2usize) == 10
+
+    let iv = SimdI32.from_array([1, 2, 3, 4, 5, 6, 7])
+    assert iv.reduce_sum() == 28
+    assert a.dot(b) == 0.25f32 * 4.0f32 + 1.5f32 * 8.0f32 + 0.5f32 * 2.0f32 + 2.0f32 * 10.0f32 + 0.0f32 * 3.0f32
+}

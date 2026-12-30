@@ -26,6 +26,7 @@ members = [
     "crates/slime-pkg",
     "crates/slime-cli",
     "crates/slime-fuzz",
+    "crates/slime-migrate",
 ]
 
 [workspace.package]

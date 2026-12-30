@@ -902,18 +902,18 @@ fn eval_math(func: GpuMathFn, args: &[OracleValue]) -> Result<OracleValue, Oracl
         Ok(OracleValue::F32(f(args[0].as_f32()?)))
     };
     match func {
-        Sin => map1(f32::sin),
-        Cos => map1(f32::cos),
-        Tan => map1(f32::tan),
-        Exp => map1(f32::exp),
-        Exp2 => map1(f32::exp2),
-        Log => map1(f32::ln),
-        Log2 => map1(f32::log2),
-        Asin => map1(f32::asin),
-        Acos => map1(f32::acos),
-        Atan => map1(f32::atan),
-        Sqrt => map1(f32::sqrt),
-        InverseSqrt => map1(|x| 1.0 / x.sqrt()),
+        Sin => map1(slime_math::sinf),
+        Cos => map1(slime_math::cosf),
+        Tan => map1(slime_math::tanf),
+        Exp => map1(slime_math::expf),
+        Exp2 => map1(|x| slime_math::powf(2.0, x)),
+        Log => map1(slime_math::logf),
+        Log2 => map1(slime_math::log2f),
+        Asin => map1(slime_math::asinf),
+        Acos => map1(slime_math::acosf),
+        Atan => map1(slime_math::atanf),
+        Sqrt => map1(slime_math::sqrtf),
+        InverseSqrt => map1(|x| slime_math::canon_f32((1.0f64 / (x as f64).sqrt()) as f32)),
         Abs => match &args[0] {
             OracleValue::I32(x) => Ok(OracleValue::I32(x.wrapping_abs())),
             _ => map1(f32::abs),
@@ -948,10 +948,19 @@ fn eval_math(func: GpuMathFn, args: &[OracleValue]) -> Result<OracleValue, Oracl
             }
             _ => Err(OracleError::Execution("invalid clamp args".into())),
         },
-        Fma => Ok(OracleValue::F32(args[0].as_f32()?.mul_add(args[1].as_f32()?, args[2].as_f32()?))),
-        Pow => Ok(OracleValue::F32(args[0].as_f32()?.powf(args[1].as_f32()?))),
-        Atan2 => Ok(OracleValue::F32(args[0].as_f32()?.atan2(args[1].as_f32()?))),
-        Hypot => Ok(OracleValue::F32(args[0].as_f32()?.hypot(args[1].as_f32()?))),
+        Fma => Ok(OracleValue::F32(slime_math::fmaf(args[0].as_f32()?, args[1].as_f32()?, args[2].as_f32()?))),
+        Pow => Ok(OracleValue::F32(slime_math::powf(args[0].as_f32()?, args[1].as_f32()?))),
+        Atan2 => Ok(OracleValue::F32(slime_math::atan2f(args[0].as_f32()?, args[1].as_f32()?))),
+        Hypot => {
+            let x = args[0].as_f32()?;
+            let y = args[1].as_f32()?;
+            let res = if x.is_infinite() || y.is_infinite() {
+                f32::INFINITY
+            } else {
+                slime_math::canon_f32((((x as f64) * (x as f64)) + ((y as f64) * (y as f64))).sqrt() as f32)
+            };
+            Ok(OracleValue::F32(res))
+        }
         Distance => match (&args[0], &args[1]) {
             (OracleValue::Vec { lanes: a, .. }, OracleValue::Vec { lanes: b, .. }) => Ok(
                 OracleValue::F32(a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>().sqrt()),

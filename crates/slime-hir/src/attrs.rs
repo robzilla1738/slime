@@ -65,6 +65,8 @@ pub struct ValidatedAttrs {
     pub is_specialize: bool,
     /// `@fast_math` opt-in relaxed floating-point contraction/reassociation.
     pub is_fast_math: bool,
+    /// `@lanes` scalar-across-lanes SIMD kernel marker.
+    pub is_lanes: bool,
     /// `@on_cancel` cleanup method invoked when a task cancels holding a `@linear` value.
     pub is_on_cancel: bool,
     /// `@!trusted` module attribute enabling `extern "c"` / `Ptr<T>` / `MutPtr<T>`.
@@ -172,7 +174,7 @@ fn validate_for_site(
                 require_no_args(attr, diagnostics);
                 out.is_no_alloc = true;
             }
-            "real_time" => {
+            "real_time" | "realtime" => {
                 require_no_args(attr, diagnostics);
                 out.is_real_time = true;
                 out.is_no_alloc = true;
@@ -207,6 +209,13 @@ fn validate_for_site(
             "fast_math" => {
                 require_no_args(attr, diagnostics);
                 out.is_fast_math = true;
+            }
+            "lanes" => {
+                if let Err(diag) = slime_syntax::lanes::parse_lanes_attr(attr) {
+                    diagnostics.push(*diag);
+                } else {
+                    out.is_lanes = true;
+                }
             }
             "on_cancel" => {
                 require_no_args(attr, diagnostics);
