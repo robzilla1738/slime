@@ -157,12 +157,19 @@ fn vm_image_cache_reuses_literals_step_and_parking_metadata() {
         value: Operand::Const(ConstValue::Unit),
         span,
     });
-    let wait_id = parked.add_function(wait_fn);
+    let _wait_id = parked.add_function(wait_fn);
+    let mut main_fn = Function::new("main", Type::I32, span);
+    let main_entry = main_fn.add_block();
+    main_fn.block_mut(main_entry).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::I32(42)),
+        span,
+    });
+    let main_id = parked.add_function(main_fn);
     let parked_cache = VmImageCache::new(&parked);
     assert!(parked_cache.needs_parking);
     let mut parked_vm = VmImage::from_cache(&parked, &parked_cache).instantiate();
-    assert!(matches!(
-        parked_vm.call(wait_id, Vec::new(), &mut NullCapabilities, None),
-        Err(VmError::Runtime(msg)) if msg.contains("parked-task resumption")
-    ));
+    assert_eq!(
+        parked_vm.call(main_id, Vec::new(), &mut NullCapabilities, None),
+        Ok(Value::I32(42))
+    );
 }

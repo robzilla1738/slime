@@ -734,6 +734,31 @@ impl slime_vm::CapabilityProvider for TestCaps<'_> {
         }
         self.host.call(cap, method, args)
     }
+
+    fn clock_now_ns(&mut self) -> Option<u64> {
+        self.host.clock_now_ns()
+    }
+
+    fn is_virtual_clock(&self) -> bool {
+        self.host.is_virtual_clock()
+    }
+
+    fn advance_virtual_clock_to(&mut self, target_ns: u64) -> bool {
+        self.host.advance_virtual_clock_to(target_ns)
+    }
+
+    fn try_call_net_in_task(
+        &mut self,
+        task_id: u32,
+        method: &str,
+        args: &[Value],
+    ) -> Option<Result<Option<Value>, TrapCode>> {
+        self.host.try_call_net_in_task(task_id, method, args)
+    }
+
+    fn wait_external_event(&mut self, timeout_ns: Option<u64>) -> bool {
+        self.host.wait_external_event(timeout_ns)
+    }
 }
 
 fn parse_test(args: &[String]) -> Result<TestArgs, String> {

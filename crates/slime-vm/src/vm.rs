@@ -12,6 +12,8 @@ use crate::trace::{BranchEdgeEvent, WriteEvent, WriteTarget, WriteTraceHook};
 use crate::value::{CollectionId, ColumnData, ColumnsInstance, HandleValue, RefTarget, TableInstance, Value};
 
 use crate::numeric::{eval_binop, eval_cast, eval_unop, StepErr};
+use crate::conc::parked::{ParkRequest, ParkedWaitKind};
+use crate::conc::scheduler::{StepOutcome, VmScheduler};
 use crate::patterns::default_value;
 
 pub use crate::patterns::const_to_value;
@@ -85,11 +87,15 @@ pub(crate) struct VmChan {
     pub(crate) cap: usize,
     pub(crate) closed: bool,
     pub(crate) buf: VecDeque<Value>,
+    pub(crate) recv_waiters: VecDeque<u32>,
+    pub(crate) send_waiters: VecDeque<(u32, Value)>,
 }
 
 pub(crate) struct VmLock {
     pub(crate) locked: bool,
+    pub(crate) owner: Option<u32>,
     pub(crate) value: Value,
+    pub(crate) waiters: VecDeque<u32>,
 }
 
 pub(crate) fn arg_u64(args: &[Value], idx: usize, op: &str) -> Result<u64, VmError> {
@@ -210,12 +216,6 @@ pub(crate) fn requires_parking(function: &slime_mir::Function) -> bool {
     )
 }
 
-pub(crate) fn parked_task_error() -> VmError {
-    VmError::Runtime(
-        "[E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on the single-threaded VM (use Chan.recv_state / Chan.try_send_owned, or run on --backend jit|native)".into(),
-    )
-}
-
 /// Cached `VmImage` metadata (`StaticBytes` literal set, first `is_step`
 /// `FuncId`, and `requires_parking`). Valid only for the module it was built
 /// from, or after leaf-only patches that preserve all three invariants.
@@ -289,20 +289,11 @@ impl<'m> VmImage<'m> {
     }
 }
 
-pub(crate) struct PendingChild {
-    pub(crate) function: FuncId,
-    pub(crate) on_cancel: Option<FuncId>,
-    pub(crate) discard: Option<FuncId>,
-    pub(crate) context: u64,
-}
-
 #[derive(Default)]
 pub(crate) struct VmTaskScope {
-    pub(crate) ready: VecDeque<PendingChild>,
     pub(crate) limit: Option<usize>,
+    pub(crate) running_limit: Option<usize>,
     pub(crate) failed: i32,
-    pub(crate) admitted: u64,
-    pub(crate) cleanups: Vec<(FuncId, u64)>,
 }
 
 /// Deterministic MIR Reference Oracle interpreter.
@@ -341,6 +332,9 @@ pub struct Vm<'m> {
     pub(crate) task_id: u32,
     pub(crate) last_task_id: u32,
     pub(crate) task_scopes: HashMap<u64, VmTaskScope>,
+    pub(crate) scheduler: Option<Box<VmScheduler>>,
+    pub(crate) virtual_now_ns: u64,
+    pub(crate) last_parked_bytes: crate::conc::parked::VmParkedBytesReport,
     pub(crate) next_sync_id: u64,
     pub(crate) edge_trace: Option<Vec<BranchEdgeEvent>>,
     pub(crate) last_trap: Option<VmTrapDetail>,
@@ -392,6 +386,12 @@ impl<'m> Vm<'m> {
             task_id: 0,
             last_task_id: 0,
             task_scopes: HashMap::new(),
+            scheduler: None,
+            virtual_now_ns: 0,
+            last_parked_bytes: crate::conc::parked::VmParkedBytesReport {
+                header_bytes: std::mem::size_of::<crate::conc::parked::CompactTaskHeader>(),
+                max_bytes_by_kind: [0; ParkedWaitKind::COUNT],
+            },
             next_sync_id: 1,
             edge_trace: None,
             last_trap: None,
@@ -465,15 +465,16 @@ impl<'m> Vm<'m> {
         &mut self,
         intr: MirIntrinsic,
         args: Vec<Value>,
-        span: Span,
+        site: (Option<&Place>, BlockId, Span),
         caps: &mut dyn CapabilityProvider,
         tracer: &mut Option<&mut dyn WriteTraceHook>,
-    ) -> Result<Value, VmError> {
+    ) -> Result<Result<Value, ParkRequest>, VmError> {
+        let (dst, next, span) = site;
         match intr {
-            intr @ (MirIntrinsic::ExternCall { .. } | MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } | MirIntrinsic::FatPtrMake { .. } | MirIntrinsic::SharedClone { .. } | MirIntrinsic::SharedDrop { .. } | MirIntrinsic::SharedGet { .. } | MirIntrinsic::SharedNew { .. } | MirIntrinsic::SharedRefCount { .. }) => self.exec_calls_intrinsic(intr, args, span, caps, tracer),
-            intr @ (MirIntrinsic::AtomicBoolDrop | MirIntrinsic::AtomicBoolLoad | MirIntrinsic::AtomicBoolNew | MirIntrinsic::AtomicBoolStore | MirIntrinsic::AtomicBoolSwap | MirIntrinsic::AtomicU64CompareExchange | MirIntrinsic::AtomicU64Drop | MirIntrinsic::AtomicU64FetchAdd | MirIntrinsic::AtomicU64Load | MirIntrinsic::AtomicU64New | MirIntrinsic::AtomicU64Store | MirIntrinsic::ChanClose | MirIntrinsic::ChanDrop | MirIntrinsic::ChanNew { .. } | MirIntrinsic::ChanNewRendezvous { .. } | MirIntrinsic::ChanRecv { .. } | MirIntrinsic::ChanRecvState { .. } | MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSend { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::ChanTryRecv { .. } | MirIntrinsic::ChanTrySendOwned { .. } | MirIntrinsic::LockAcquire | MirIntrinsic::LockDrop | MirIntrinsic::LockNew { .. } | MirIntrinsic::LockRelease | MirIntrinsic::LockWith { .. } | MirIntrinsic::NetWait { .. } | MirIntrinsic::ParForReduce { .. } | MirIntrinsic::TaskScopeJoin | MirIntrinsic::TaskScopeNew | MirIntrinsic::TaskScopeRun { .. } | MirIntrinsic::TaskScopeSetLimit | MirIntrinsic::TaskSpawn { .. }) => self.exec_conc_intrinsic(intr, args, span, caps, tracer),
-            intr @ (MirIntrinsic::FAcosF32 | MirIntrinsic::FAcosF64 | MirIntrinsic::FAsinF32 | MirIntrinsic::FAsinF64) => self.exec_numeric_intrinsic(intr, args, span, caps, tracer),
-}
+            intr @ (MirIntrinsic::ExternCall { .. } | MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } | MirIntrinsic::FatPtrMake { .. } | MirIntrinsic::SharedClone { .. } | MirIntrinsic::SharedDrop { .. } | MirIntrinsic::SharedGet { .. } | MirIntrinsic::SharedNew { .. } | MirIntrinsic::SharedRefCount { .. }) => self.exec_calls_intrinsic(intr, args, span, caps, tracer).map(Ok),
+            intr @ (MirIntrinsic::AtomicBoolDrop | MirIntrinsic::AtomicBoolLoad | MirIntrinsic::AtomicBoolNew | MirIntrinsic::AtomicBoolStore | MirIntrinsic::AtomicBoolSwap | MirIntrinsic::AtomicU64CompareExchange | MirIntrinsic::AtomicU64Drop | MirIntrinsic::AtomicU64FetchAdd | MirIntrinsic::AtomicU64Load | MirIntrinsic::AtomicU64New | MirIntrinsic::AtomicU64Store | MirIntrinsic::ChanClose | MirIntrinsic::ChanDrop | MirIntrinsic::ChanNew { .. } | MirIntrinsic::ChanNewRendezvous { .. } | MirIntrinsic::ChanRecv { .. } | MirIntrinsic::ChanRecvState { .. } | MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSend { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::ChanTryRecv { .. } | MirIntrinsic::ChanTrySendOwned { .. } | MirIntrinsic::LockAcquire | MirIntrinsic::LockDrop | MirIntrinsic::LockNew { .. } | MirIntrinsic::LockRelease | MirIntrinsic::LockWith { .. } | MirIntrinsic::NetWait { .. } | MirIntrinsic::ParForReduce { .. } | MirIntrinsic::TaskScopeJoin | MirIntrinsic::TaskScopeNew | MirIntrinsic::TaskScopeRun { .. } | MirIntrinsic::TaskScopeSetLimit | MirIntrinsic::TaskSpawn { .. }) => self.exec_conc_intrinsic(intr, args, dst, next, span, caps, tracer),
+            intr @ (MirIntrinsic::FAcosF32 | MirIntrinsic::FAcosF64 | MirIntrinsic::FAsinF32 | MirIntrinsic::FAsinF64) => self.exec_numeric_intrinsic(intr, args, span, caps, tracer).map(Ok),
+        }
     }
 
 
@@ -649,6 +650,27 @@ impl<'m> Vm<'m> {
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) -> Result<Value, VmError> {
         loop {
+            match self.run_until_depth_step(target_depth, u64::MAX, caps, tracer)? {
+                StepOutcome::Returned(val) => return Ok(val),
+                StepOutcome::Parked(req) => {
+                    return self.drive_park(target_depth, *req, caps, tracer);
+                }
+                StepOutcome::Continue => continue,
+            }
+        }
+    }
+
+    pub(crate) fn run_until_depth_step(
+        &mut self,
+        target_depth: usize,
+        step_yield_at: u64,
+        caps: &mut dyn CapabilityProvider,
+        tracer: &mut Option<&mut dyn WriteTraceHook>,
+    ) -> Result<StepOutcome, VmError> {
+        loop {
+            if self.steps >= step_yield_at {
+                return Ok(StepOutcome::Continue);
+            }
             self.steps += 1;
             if self.steps > self.config.max_steps {
                 return Err(VmError::Trap {
@@ -660,7 +682,7 @@ impl<'m> Vm<'m> {
 
             let cur_depth = self.frames.len();
             if cur_depth <= target_depth {
-                return Ok(Value::Unit);
+                return Ok(StepOutcome::Returned(Value::Unit));
             }
             let frame_idx = cur_depth - 1;
             let (func_id, block_id, stmt_idx) = {
@@ -686,22 +708,37 @@ impl<'m> Vm<'m> {
             if stmt_idx < block.stmts.len() {
                 let stmt = &block.stmts[stmt_idx];
                 self.frames[frame_idx].stmt_idx += 1;
-                if let Err(err) = self.exec_stmt(frame_idx, stmt, caps, tracer) {
-                    self.capture_missing_trap(&err);
-                    return Err(err);
-                }
-            } else {
-                let term = &block.terminator;
-                let maybe_ret = match self.exec_term(frame_idx, term, caps, tracer) {
-                    Ok(v) => v,
+                match self.exec_stmt(frame_idx, stmt, caps, tracer) {
+                    Ok(None) => {}
+                    Ok(Some(req)) => return Ok(StepOutcome::Parked(Box::new(req))),
                     Err(err) => {
                         self.capture_missing_trap(&err);
                         return Err(err);
                     }
-                };
-                if let Some(ret_val) = maybe_ret {
-                    if self.frames.len() == target_depth {
-                        return Ok(ret_val);
+                }
+            } else {
+                let term = &block.terminator;
+                match self.exec_term(frame_idx, term, caps, tracer) {
+                    Ok(StepOutcome::Continue) => {}
+                    Ok(StepOutcome::Parked(req)) => return Ok(StepOutcome::Parked(req)),
+                    Ok(StepOutcome::Returned(ret_val)) => {
+                        if let Some(guard) = self.maybe_pop_lock_guard(self.frames.len()) {
+                            let caller_idx = self.frames.len() - 1;
+                            self.release_lock_guard(guard.clone());
+                            if let Some(d) = guard.caller_dst() {
+                                self.write_place(caller_idx, &d, ret_val, guard.span, tracer)?;
+                            }
+                            self.frames[caller_idx].block = guard.caller_next;
+                            self.frames[caller_idx].stmt_idx = 0;
+                            continue;
+                        }
+                        if self.frames.len() == target_depth {
+                            return Ok(StepOutcome::Returned(ret_val));
+                        }
+                    }
+                    Err(err) => {
+                        self.capture_missing_trap(&err);
+                        return Err(err);
                     }
                 }
             }
@@ -714,11 +751,11 @@ impl<'m> Vm<'m> {
         stmt: &Statement,
         caps: &mut dyn CapabilityProvider,
         tracer: &mut Option<&mut dyn WriteTraceHook>,
-    ) -> Result<(), VmError> {
+    ) -> Result<Option<ParkRequest>, VmError> {
         match stmt {
-            stmt @ (Statement::ColumnsClear { .. } | Statement::ColumnsPop { .. } | Statement::ColumnsPush { .. } | Statement::ColumnsRemove { .. } | Statement::ColumnsReserve { .. } | Statement::ColumnsRetainMut { .. } | Statement::ColumnsSetAt { .. } | Statement::ColumnsSwapRemove { .. } | Statement::ColumnsWithAt { .. } | Statement::TableForEachPairMut { .. } | Statement::TablePairMut { .. } | Statement::TableRemove { .. } | Statement::TableReserve { .. } | Statement::TableRetainMut { .. } | Statement::TableSet { .. } | Statement::TableSetAt { .. } | Statement::TableSwapRemove { .. }) => { return self.exec_collection_stmt(frame_idx, stmt, caps, tracer); }
+            stmt @ (Statement::ColumnsClear { .. } | Statement::ColumnsPop { .. } | Statement::ColumnsPush { .. } | Statement::ColumnsRemove { .. } | Statement::ColumnsReserve { .. } | Statement::ColumnsRetainMut { .. } | Statement::ColumnsSetAt { .. } | Statement::ColumnsSwapRemove { .. } | Statement::ColumnsWithAt { .. } | Statement::TableForEachPairMut { .. } | Statement::TablePairMut { .. } | Statement::TableRemove { .. } | Statement::TableReserve { .. } | Statement::TableRetainMut { .. } | Statement::TableSet { .. } | Statement::TableSetAt { .. } | Statement::TableSwapRemove { .. }) => { self.exec_collection_stmt(frame_idx, stmt, caps, tracer)?; return Ok(None); }
             stmt @ Statement::CapabilityCall { .. } => { return self.exec_capability_call_stmt(frame_idx, stmt, caps, tracer); }
-            stmt @ Statement::Print { .. } => { return self.exec_print_stmt(frame_idx, stmt, tracer); }
+            stmt @ Statement::Print { .. } => { self.exec_print_stmt(frame_idx, stmt, tracer)?; return Ok(None); }
             Statement::Assign {
                 place,
                 rvalue,
@@ -836,7 +873,7 @@ impl<'m> Vm<'m> {
             }
             Statement::Nop { .. } => {}
         }
-        Ok(())
+        Ok(None)
     }
 
 
@@ -849,12 +886,12 @@ impl<'m> Vm<'m> {
         term: &Terminator,
         caps: &mut dyn CapabilityProvider,
         tracer: &mut Option<&mut dyn WriteTraceHook>,
-    ) -> Result<Option<Value>, VmError> {
+    ) -> Result<StepOutcome, VmError> {
         match term {
             Terminator::Goto(b) => {
                 self.frames[frame_idx].block = *b;
                 self.frames[frame_idx].stmt_idx = 0;
-                Ok(None)
+                Ok(StepOutcome::Continue)
             }
             Terminator::Branch {
                 cond,
@@ -874,7 +911,7 @@ impl<'m> Vm<'m> {
                 }
                 self.frames[frame_idx].block = to;
                 self.frames[frame_idx].stmt_idx = 0;
-                Ok(None)
+                Ok(StepOutcome::Continue)
             }
             Terminator::SwitchInt {
                 discr,
@@ -906,7 +943,7 @@ impl<'m> Vm<'m> {
                 }
                 self.frames[frame_idx].block = next;
                 self.frames[frame_idx].stmt_idx = 0;
-                Ok(None)
+                Ok(StepOutcome::Continue)
             }
             Terminator::Call {
                 callee,
@@ -936,19 +973,23 @@ impl<'m> Vm<'m> {
                     }
                     self.frames[frame_idx].block = *next;
                     self.frames[frame_idx].stmt_idx = 0;
-                    return Ok(None);
+                    return Ok(StepOutcome::Continue);
                 }
                 if let Some(intr) = callee_fn.intrinsic.clone() {
-                    let ret = self.exec_mir_intrinsic(intr, eval_args, *span, caps, tracer)?;
-                    if let Some(ref d) = dst {
-                        self.write_place(frame_idx, d, ret, *span, tracer)?;
+                    match self.exec_mir_intrinsic(intr, eval_args, (dst.as_ref(), *next, *span), caps, tracer)? {
+                        Ok(ret) => {
+                            if let Some(ref d) = dst {
+                                self.write_place(frame_idx, d, ret, *span, tracer)?;
+                            }
+                            self.frames[frame_idx].block = *next;
+                            self.frames[frame_idx].stmt_idx = 0;
+                            return Ok(StepOutcome::Continue);
+                        }
+                        Err(req) => return Ok(StepOutcome::Parked(Box::new(req))),
                     }
-                    self.frames[frame_idx].block = *next;
-                    self.frames[frame_idx].stmt_idx = 0;
-                    return Ok(None);
                 }
                 self.push_frame(fid, eval_args, dst.clone(), *next, false, *span)?;
-                Ok(None)
+                Ok(StepOutcome::Continue)
             }
             Terminator::Return { value, span } => {
                 let ret = self.eval_operand(frame_idx, value, *span)?;
@@ -965,7 +1006,7 @@ impl<'m> Vm<'m> {
                         self.frames[caller_idx].stmt_idx = 0;
                     }
                 }
-                Ok(Some(ret))
+                Ok(StepOutcome::Returned(ret))
             }
             Terminator::Trap { code, span } => {
                 if let Some(trace) = &mut self.collection_trace {

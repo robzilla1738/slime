@@ -5,7 +5,7 @@
  * Guarantees:
  * - Zero application-specific routing or Shop/Order policy.
  * - Explicit caller-owned buffer lifetimes (parsed spans index caller's `in_buf`).
- * - Zero unwinding/panics across C ABI (`catch_unwind` at every entry point).
+ * - Zero unwinding/panics across C ABI (`no_std`, `panic = "abort"`, checked lengths/arithmetic, fallible allocations).
  * - Separate library so programs not using HTTP/WS do NOT link `slime-net`.
  */
 #pragma once

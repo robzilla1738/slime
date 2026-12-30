@@ -3764,6 +3764,15 @@ int slime_chan_send_wait_blocking(
         slime_task_id_t wake_recv = 0;
         SLIME_REC_TLS_FLUSH();
         st_mutex_lock(&chan->mu);
+#if ST_HAS_FIBERS
+        if (fib && fib->frame->cancelled) {
+            st_mutex_unlock(&chan->mu);
+            if (out_rejected) {
+                memcpy(out_rejected, item, chan->elem_size);
+            }
+            return -3;
+        }
+#endif
         if (chan->closed) {
             chan->rejected_closed_total++;
             st_mutex_unlock(&chan->mu);
@@ -3814,15 +3823,6 @@ int slime_chan_send_wait_blocking(
             }
             continue;
         }
-#if ST_HAS_FIBERS
-        if (fib && fib->frame->cancelled) {
-            st_mutex_unlock(&chan->mu);
-            if (out_rejected) {
-                memcpy(out_rejected, item, chan->elem_size);
-            }
-            return -3;
-        }
-#endif
         uint64_t now = slime_monotonic_now_ns();
         if (now >= deadline_ns) {
             st_mutex_unlock(&chan->mu);
@@ -3857,12 +3857,12 @@ int slime_chan_send_wait_blocking(
                     fail_rc = -1;
                 } else if (node.timed_out) {
                     fail_rc = -2;
-                } else if (chan->closed) {
-                    blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &node);
-                    fail_rc = -1;
                 } else if (fib->frame->cancelled) {
                     blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &node);
                     fail_rc = -3;
+                } else if (chan->closed) {
+                    blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &node);
+                    fail_rc = -1;
                 } else if (node.has_deadline && slime_monotonic_now_ns() >= node.deadline_ns) {
                     blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &node);
                     fail_rc = -2;
