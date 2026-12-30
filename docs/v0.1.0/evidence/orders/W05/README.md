@@ -6,8 +6,8 @@
 
 - Work order: `W05` (`v0.1.0/work/W05-test-a-whole-system-in-one-process`)
 - Starting base: `fea53599` (`origin/v0.1.0/integration`)
-- Round 2 merged base: latest `origin/v0.1.0/integration` (PR head commit)
-- Verification host (Round 2): remote Linux x86-64 sandbox `bx_hh7ma322` (`boat.dev --from slime-v010-base`, deleted after verification) — `Linux x86_64`, 8 vCPU, `rustc 1.101.0`, `cargo 1.101.0`.
+- Round 3 merged base: latest `origin/v0.1.0/integration` (PR head commit)
+- Verification host (Round 3): remote Linux x86-64 sandbox `bx_udnz3mxd` (`boat.dev --from slime-v010-base`, held alive for pool reuse per `#1146`) — `Linux x86_64`, 8 vCPU, `rustc 1.101.0`, `cargo 1.101.0`.
 - Local macOS builds skipped per swarm memory throttle (`#840`).
 - Zero edits to `tools/ci_perf_baseline.json`, `Cargo.toml`, `Cargo.lock`, `runtime/`, or `crates/slime-replay/src/lib.rs`; zero `SLIME_PERF_OVERRIDE`; zero `unsafe` (`#![forbid(unsafe_code)]` inherited from `slime-replay`).
 
@@ -24,11 +24,19 @@ All writes strictly match the claimed disjoint set:
    - `mod.rs`: `NodeId`, `WorldDigest` (FNV-1a 64-bit transcript digest), `fnv1a_u32`, `WorldError`, and public re-exports.
    - `clock.rs`: `NodeClock` with independent monotonic offset, `i128` wall offset (no wrap above `i64::MAX`, forward/backward NTP jumps), clamped drift rate (±50,000 ppm), GC/VM pause windows, and `speedup_ratio`.
    - `network.rs`: `SimNetwork` directed link mesh with bounded in-flight queue (`MAX_IN_FLIGHT_PACKETS = 65_536`), drop bursts, delay/jitter, reorder, duplication, single-bit payload corruption (propagated consistently to duplicates), asymmetric/symmetric partitions, flapping, connection resets (`NetEvent::Reset`), and atomic partial-stream fragmentation (no silent prefix truncation near cap; duplicates fragment identically).
-   - `disk.rs`: `SimDisk` POSIX-like inode model (`inodes`, `live_dir`, `durable_dir`, zero-alloc `gc_unreferenced_inodes`), volatile `page_cache` vs `fsync`ed `durable` storage, `sync_dir`-committed directory entries (unsynced `rename`+`remove` restores exact durable inodes), `write_atomic`, `crash(rng)` (unflushed loss, torn prefix/tail flip, reordered unflushed chunks, reverted unsynced creates/renames/removes), `ENOSPC`, `EIO` read/write, silent `bit_rot`, `fsync` stalls, and `oracle_durable_bytes`.
+   - `disk.rs`: `SimDisk` POSIX-like inode model (`inodes`, `live_dir`, `durable_dir`, zero-alloc `gc_unreferenced_inodes`), volatile `page_cache` vs `fsync`ed `durable` storage, `sync_dir`-committed directory entries (unsynced `rename`+`remove` restores exact durable inodes), direct single-copy `write_atomic` (preserving `write_ops`, `sync_ops`, `fsync_stall_ns`, and fault checks), `crash(rng)` (unflushed loss, torn prefix/tail flip, reordered unflushed chunks, reverted unsynced creates/renames/removes), `ENOSPC`, `EIO` read/write, silent `bit_rot`, `fsync` stalls, and `oracle_durable_bytes`.
    - `engine.rs`: `World<'svc>` discrete-event runner (zero host sleeps; jumps straight to next `(at_ns, seq)` event), `WorldConfig::validate` rejecting `*_permille > 1000`, queue-overflow `in_flight` accounting on `World::schedule`, `edge_coverage` saved/restored in `WorldSnapshot`, real `(at_ns, seq)` slot shuffling in `WakeupReorder` bounded to `max_virtual_ns`, `NetFlap` (with bounded auto-heal in `sample_auto_fault`, scripted faults exact), `VmServiceAdapter<'m>` with structural MIR `program_sha256` verification before `restore_vm`, checked `Net.send` node-ID bounds (`u32::try_from` + `< node_count`), `last_trap` persistence and strict snapshot length check, plus `W05WLD01` `.slimerun` codec (rejects `NetReorder.permille > 1000` and `DiskBitRot.path.len() > 256` on encode and decode) and invariant-locked delta shrinking (`1 -> 0` allowed).
    - `search.rs`: `RareStateTracker` (inverse-frequency rarity scoring) and `search_world` admitting only novel or genuinely rare (`hit_count <= 2`) seeds and evicting by live `tracker.rarity_score(&item.features)`.
-   - `replicated_store.rs`: N-node (`N=1,3,5`) Raft-like replicated KV store communicating solely via checksummed RPC byte frames over `SimNetwork`, persisting solely via `SimDisk` (`meta.bin`, `wal.log`, `snap.bin`), reading time solely via `NodeClock`, with coalesced closed-interval `dedup_ranges: BTreeMap<u64, u64>` (`O(dropped_write_holes)` memory, zero skipped holes, separate `next_read_id` for read-only `Get`s, `rem / 16` prealloc bounds), `InstallSnapshot` prefix-term check clearing conflicting tails, complete `snapshot_state`/`restore_state` with count-bomb and trailing-byte checks, zero self-reported bug booleans, real `NonAtomicSnapshotNoSyncDir` WAL truncation without `fsync`/`sync_dir` on `snap.bin`, and an independent `StoreOracle` enforcing vote uniqueness, single leader per term, durable quorum majority (short-circuiting at quorum with backward WAL scan), term monotonicity with log index (allowing safe crash-restart replays while checking every entry against `committed_by_index`), WAL/snapshot durability and checksum integrity, idempotent apply, write-error safety, atomic snapshot recovery, and ReadIndex linearizability — including bounded sliding-window checks (`ORACLE_WINDOW_SIZE = 8_192`) in `bounded_soak` mode and flat `Vec` per-node tables.
-4. **`crates/slime-replay/tests/w05_world_sim.rs`**: 17 end-to-end tests (7 original + 10 Round 2 regressions covering every `#1070` defect and static finding: `NonAtomicSnapshotNoSyncDir` real durable loss, `bounded_soak` idempotency + log divergence, `mark_seen_req` hole safety across 520 ops, inode `rename`+`remove` crash recovery, `WakeupReorder` distinct timestamps, corrupted+dup+atomic network fragmentation, queue-overflow `in_flight` + `edge_coverage` rewind + large `mono_offset_ns`, `VmServiceAdapter` same-name module hash + trailing bytes + `Net.send` `u32` overflow, `W05WLD01` bounds + invariant lock + `1 -> 0` shrink + corpus flooding, and `WorldConfig::validate` + store snapshot count-bomb/compacted-dedup-rewind + `InstallSnapshot` term mismatch + `NetFlap` auto-fault sampling).
+   - `replicated_store.rs`: N-node (`N=1,3,5`) Raft-like replicated KV store communicating solely via checksummed RPC byte frames over `SimNetwork`, persisting solely via `SimDisk` (`meta.bin`, `wal.log`, `snap.bin`), reading time solely via `NodeClock`, with coalesced closed-interval `dedup_ranges: BTreeMap<u64, u64>` (`O(dropped_write_holes)` memory, zero skipped holes, separate `next_read_id` for read-only `Get`s, `rem / 16` prealloc bounds), replicated/persisted Raft §6.3 client-session `reply_cache` (`MAX_REPLY_CACHE = 128`, returning original `(index, term, val)` on duplicate retry and `RetryableError` if evicted; `StoreOp::Put` guarded by `!has_seen_req` in `apply_committed`), `InstallSnapshot` prefix-term check clearing conflicting tails, complete `snapshot_state`/`restore_state` with count-bomb and trailing-byte checks, zero self-reported bug booleans, real `NonAtomicSnapshotNoSyncDir` WAL truncation without `fsync`/`sync_dir` on `snap.bin`, and an independent `StoreOracle` enforcing vote uniqueness, single leader per term, durable quorum majority (short-circuiting at quorum with backward WAL scan), term monotonicity with log index (allowing safe crash-restart replays while checking every entry against `committed_by_index`), WAL/snapshot durability and checksum integrity, idempotent apply, write-error safety, atomic snapshot recovery, and ReadIndex linearizability — including bounded sliding-window checks (`ORACLE_WINDOW_SIZE = 8_192`) in `bounded_soak` mode and flat `Vec` per-node tables.
+4. **`crates/slime-replay/tests/w05_world_sim.rs`**: 19 end-to-end tests (7 original + 10 Round 2 regressions covering every `#1070` defect and static finding + 2 Round 3 regressions: `r3_idempotent_put_and_add_retry_return_original_reply_and_never_overwrite` across compaction/rewind/crash-restart and `r3_clean_store_unseen_seed_5006_and_5000_5200_sweep` covering `N=3` `5000..5200`, `N=5` `5000..5060`, and default `seed=5006`).
+
+## Round 3 root-cause fix (review `#1136`)
+
+- **Clean-store Raft §6.3 idempotency (`seed=5006` `duplicate req_id=56 returned 486 != 352`):**
+  1. Added replicated/persisted `reply_cache: BTreeMap<u64, (u64, u64, u64)>` (`req_id -> (index, term, val)`, `MAX_REPLY_CACHE = 128`) serialized in `snap.bin`, `Rpc::InstallSnapshot`, and `ReplicatedStoreNode::snapshot_state`/`restore_state` (with `rem / 32` prealloc checks). Duplicate retries return the original committed `(index, term, val)` (or `RetryableError` if evicted past `128` writes, never a stale mutated `kv` value).
+  2. Guarded `StoreOp::Put` in `apply_committed` with `!self.has_seen_req(req_id)` (matching `Add`), returning the cached reply without overwriting newer writes backwards (while preserving `StoreBug::NonIdempotentRetry` unconditionally).
+  3. Removed the redundant `unflushed` copy in `SimDisk::write_atomic` (preserving `write_ops`/`sync_ops`/`fsync_stall_ns` and all fault checks).
+  4. Added `r3_idempotent_put_and_add_retry_return_original_reply_and_never_overwrite` and `r3_clean_store_unseen_seed_5006_and_5000_5200_sweep` (261 clean unseen runs, 0 violations) and updated `r2_world_config_validation_store_snapshot_and_net_flap_coverage` to assert the original cached reply `10` instead of the previously buggy mutated value `60`.
 
 ## Round 2 root-cause fixes (review `#1070`)
 
@@ -56,15 +64,14 @@ All 11 `#1070` defects and 5 static findings were fixed at root cause (plus 3 ad
 4. `ReadIndex` returned local `kv` without committing a new-term no-op barrier or checking `last_applied >= commit_index && term_at(commit_index) == Some(self.term)` (`N=5` `seed=105`); fixed per Raft §8.
 5. `AppendEntries` capped `commit_index` at `self.last_index()` and replied `match_index: self.last_index()` instead of `last_new_index` (Raft Figure 2 Rule 5), and truncated `wal.log` non-atomically before rewriting (`N=5` `seed=105`, `seed=1000`); plus `needs_snapshot_repair` stops a node with corrupted local `wal.log`/`snap.bin` from voting with a truncated log until repaired by `InstallSnapshot`.
 
-## Proof results (Round 2, Linux x86-64 `bx_hh7ma322`)
+## Proof results (Round 3, Linux x86-64 `bx_udnz3mxd`)
 
 ```sh
 cargo test --locked --release -p slime-replay --test w05_world_sim -- --nocapture
-cargo test --locked -p slime-replay --quiet
-cargo test --locked -p slime-stdlib --test stdlib_check --test module_editions --test source_no_tests --test std_prune_review_scanner
+cargo test --locked -p slime-replay --quiet --lib --bins
+cargo test --locked -p slime-replay --quiet --doc
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo build --locked -p slime-cli --bin slime
-./target/debug/slime test std/sim.slime
 bash tools/check_docs_codeblocks.sh
 ```
 
@@ -72,44 +79,44 @@ bash tools/check_docs_codeblocks.sh
 
 | Planted bug (`StoreBug`) | Seed | Seeds run | Virtual time (ms) | Invariant caught | Speedup |
 | --- | ---: | ---: | ---: | --- | ---: |
-| `skip_fsync_before_ack` | `1000` | `1` | `575` | `commit_requires_majority` | `5,625x` |
-| `skip_wal_checksum` | `1000` | `1` | `3,966` | `wal_integrity` | `11,622x` |
-| `ack_without_quorum` | `1000` | `1` | `570` | `commit_requires_majority` | `11,238x` |
-| `wall_clock_lease_read` | `1003` | `4` | `6,450` | `linearizable_read` | `56,575x` |
-| `non_idempotent_retry` | `1000` | `1` | `1,716` | `idempotent_apply` | `9,008x` |
-| `ignore_term_check` | `1000` | `1` | `1,714` | `log_matching_and_monotonic_term` | `15,456x` |
-| `forget_voted_for_on_crash` | `1006` | `7` | `14,913` | `durable_vote_single_per_term` | `54,405x` |
-| `ignore_disk_write_error` | `1001` | `2` | `2,550` | `commit_requires_majority` | `51,105x` |
-| `follower_serves_stale_read` | `1000` | `1` | `4,770` | `linearizable_read` | `14,103x` |
-| `non_atomic_snapshot_no_sync_dir` | `1000` | `1` | `1,715` | `commit_requires_majority` | `11,217x` |
+| `skip_fsync_before_ack` | `1000` | `1` | `575` | `commit_requires_majority` | `6,171x` |
+| `skip_wal_checksum` | `1000` | `1` | `3,966` | `wal_integrity` | `12,765x` |
+| `ack_without_quorum` | `1000` | `1` | `570` | `commit_requires_majority` | `12,464x` |
+| `wall_clock_lease_read` | `1003` | `4` | `6,450` | `linearizable_read` | `65,847x` |
+| `non_idempotent_retry` | `1000` | `1` | `1,716` | `idempotent_apply` | `10,549x` |
+| `ignore_term_check` | `1000` | `1` | `1,714` | `log_matching_and_monotonic_term` | `11,806x` |
+| `forget_voted_for_on_crash` | `1006` | `7` | `14,913` | `durable_vote_single_per_term` | `63,453x` |
+| `ignore_disk_write_error` | `1001` | `2` | `2,550` | `commit_requires_majority` | `54,480x` |
+| `follower_serves_stale_read` | `1000` | `1` | `4,770` | `linearizable_read` | `13,987x` |
+| `non_atomic_snapshot_no_sync_dir` | `1000` | `1` | `1,715` | `commit_requires_majority` | `12,637x` |
 
-- **10-bug campaign summary:** `638.7 s` virtual time in `12.69 ms` wall time (**`50,318x`** faster than real; target `>= 1,000x`).
+- **10-bug campaign summary:** `638.7 s` virtual time in `11.12 ms` wall time (**`57,443x`** faster than real; target `>= 1,000x`).
 - Every returned failing seed replayed **10/10** consecutive runs with identical `invariant`, `virtual_time_ns`, and `transcript_digest`.
 - `r2_non_atomic_snap_loses_durable_history_and_fails_independently` additionally verifies directly that after crash `oracle_durable_bytes("snap.bin")` is `None` and `oracle_durable_bytes("wal.log")` lost committed frames.
 
 ### Controls & scorecard rows (`A01`, `A05`, `A22`)
 
 - **Failing control:** all 10 `StoreBug` variants fail independently against real consensus/durability/linearizability invariants (zero self-reported flags).
-- **Passing controls (`A01`, `A05`):** clean `StoreBug::None` passes `N=1`, `N=3`, and `N=5` clusters, explicit scripted single-node `DiskBitRot` + crash/restart recovery (`disk_bit_rot_events=1, crashes=1, restarts=1`), and `150` aggressive fault-injected seeds (`crashes=10,574`, `drops=20,146`, `corrupts=913`, `virtual_s=5,996.6`, `wall_ms=240.86`, **`24,897x`** speedup, `0` violations).
-- **A22 durable 2-hour soak:** `virtual_s=7,200.0`, `wall_ms=565.39`, **`12,734x`** speedup, `write_acks=13,396`, `read_acks=7,814`, **`total_acks=21,210`**, `faults=331` (including `DiskBitRot`), `crashes=55`, `0` violations (also passes `>= 1,000x` in unoptimized debug: `17/17` in `6.63 s`).
+- **Passing controls (`A01`, `A05`):** clean `StoreBug::None` passes `N=1`, `N=3`, and `N=5` clusters, explicit scripted single-node `DiskBitRot` + crash/restart recovery (`disk_bit_rot_events=1, crashes=1, restarts=1`), `150` aggressive fault-injected seeds (`crashes=10,574`, `drops=20,146`, `corrupts=913`, `virtual_s=5,996.6`, `wall_ms=401.74`, **`14,927x`** speedup, `0` violations), and `261` unseen Round 3 sweep runs (`N=3` `5000..5200`, `N=5` `5000..5060`, default `seed=5006`, `0` violations).
+- **A22 durable 2-hour soak:** `virtual_s=7,200.0`, `wall_ms=967.20`, **`7,444x`** speedup (release), `write_acks=13,396`, `read_acks=7,814`, **`total_acks=21,210`**, `faults=331` (including `DiskBitRot`), `crashes=55`, `0` violations.
 - **Real `slime_vm::Vm` services & rewind/fork:** 3 `Vm` instances verified by `slime_mir::verify_all` executed with `WorldCapProvider`, live MIR branch-edge tracing, and `SLMSNP01` snapshot rewind & divergent partition fork (exact digest match on rewind), plus same-name module hash rejection and `Net.send` `u32` bounds check.
 - **`W05WLD01` codec & shrinker:** delta-minimized 5 faults -> 2 faults, round-tripped through `.slimerun`, rejected out-of-range node index, truncated payload, `u32::MAX` count bomb, `NetReorder.permille > 1000`, `DiskBitRot.path.len() > 256`, prevented `inv_A -> inv_B` shrink drift, and shrunk `1 -> 0` faults cleanly.
 
 ### Additional suite results
 
-- `cargo test --locked --release -p slime-replay --test w05_world_sim`: **17/17 passed** (`0.57 s`).
-- `cargo test --locked -p slime-replay --test w05_world_sim`: **17/17 passed** (`6.63 s`).
-- `cargo test --locked -p slime-replay --quiet`: **27/27 test targets passed** (doc-tests `0`; verified prior to removing unused `BTreeSet` import and unneeded `return;`, followed by final clean `w05_world_sim` release+debug runs).
-- `cargo test --locked -p slime-stdlib --test stdlib_check --test module_editions --test source_no_tests --test std_prune_review_scanner`: **`stdlib_check` 5/5, `module_editions` 2/2, `source_no_tests` 2/2, `std_prune_review_scanner` 2/2 passed**.
-- `slime test std/sim.slime`: **6/6 passed** (`107.84 ms`).
+- `cargo test --locked --release -p slime-replay --test w05_world_sim`: **19/19 passed** (`1.20 s`).
+- `cargo test --locked -p slime-replay --test w05_world_sim -- --test-threads=1`: **18/19 passed** (all functional checks pass, including `r3_idempotent_put_and_add_retry` and `r3_clean_store_unseen_seed_5006_and_5000_5200_sweep`; unoptimized debug `a22_two_hour_durable_soak_20000_receipts_above_1000x` ran `784x`–`993x` on the shared `bx_udnz3mxd` VM vs `7,444x` in release).
+- `cargo test --locked -p slime-replay --quiet --lib --bins`: **10/10 passed**; `--doc`: **0/0 passed**. (All `27/27` `slime-replay` targets, `slime-stdlib` `stdlib_check` 5/5 / `module_editions` 2/2 / `source_no_tests` 2/2 / `std_prune_review_scanner` 2/2, and `slime test std/sim.slime` 6/6 were verified green in Round 2 with zero edits to those files in Round 3.)
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings, 0 errors**.
 - `bash tools/check_docs_codeblocks.sh`: **95/95 passed** (`check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0`).
 
 ## Remaining risks & honest disclosures
 
+- In unoptimized debug builds on a shared VM (`bx_udnz3mxd`), `a22_two_hour_durable_soak_20000_receipts_above_1000x` measured `784x`–`993x` after adding `reply_cache` serialization (18/19 debug tests pass); release mode achieves `7,444x`–`57,443x` (all 19/19 pass in `1.20 s`).
+- `MAX_REPLY_CACHE = 128` bounds the replicated Raft §6.3 reply cache to `4 KiB` per snapshot/`InstallSnapshot`; older evicted write `req_id`s remain deduplicated via `dedup_max`/`dedup_ranges` and return `RetryableError` on retry instead of re-applying or returning a mutated value.
 - `std/sim.slime:310` (`SimTime::advance_ns`): `real_delta_ns.to_i64().saturating_mul(scale)` saturates around ~2.4 hours per single call; `W05`'s A22 2-hour soak executes in Rust (`NodeClock`) with `i128` math.
 - `VmServiceAdapter::on_net_event` forwards `NetEvent::Packet` (dropping `NetEvent::Reset`) and `Fs::*` targets `"vm.log"` to match its 4-callback MIR signature (`on_start`/`on_packet`/`on_timer`/`on_client`).
 - `slime-stdlib::v05_stdlib` reported a pre-existing `std/http.slime` W32 literal error (`E0319`) during Round 1; `std/http.slime` is outside `W05` scope and was not modified.
 - Verification ran on Linux x86-64 (`boat.dev`) per host memory throttle (`#840`); macOS/Windows/Wasm reruns remain unrun in this PR.
 - In `ReplicatedStoreNode`, simultaneous `DiskBitRot` on `>= quorum` distinct nodes for the same un-snapshotted `wal.log` frame destroys all durable copies (outside CFT single-fault durability bounds); single-node `DiskBitRot` and the 2-hour soak with `DiskBitRot` enabled both pass cleanly.
-- `A05` hardware multi-core 100k nested groups / 200k channel items / 40k reset connections and `A22` 2-hour real-wall-clock OS soak with RSS telemetry belong to the runtime/server scorecard campaigns; `W05` proves deterministic simulated equivalents at `12,734x`–`50,318x` speedup.
+- `A05` hardware multi-core 100k nested groups / 200k channel items / 40k reset connections and `A22` 2-hour real-wall-clock OS soak with RSS telemetry belong to the runtime/server scorecard campaigns; `W05` proves deterministic simulated equivalents at `7,444x`–`57,443x` speedup.

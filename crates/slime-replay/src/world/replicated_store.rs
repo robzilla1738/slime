@@ -31,6 +31,10 @@ const TIMER_RECOVER: u64 = 3;
 
 const WAL_FRAME_LEN: usize = 45; // 4 magic + 8 term + 8 index + 1 tag + 4 key + 8 val + 8 req_id + 4 crc
 const META_FILE_LEN: usize = 21; // 4 magic + 8 term + 1 has_vote + 4 voted_for + 4 crc
+/// Bounded Raft §6.3 client-session reply cache retained across snapshots & `InstallSnapshot`
+/// RPCs. Older evicted `req_id`s remain deduplicated via `dedup_max`/`dedup_ranges` and return
+/// `RetryableError` on retry rather than re-applying or returning a stale mutated value.
+const MAX_REPLY_CACHE: usize = 128;
 
 /// Ten genuinely distinct planted defects inside [`ReplicatedStoreNode`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -278,6 +282,7 @@ enum Rpc {
         kv: [u64; NUM_KEYS],
         dedup_max: u64,
         dedup_ranges: Vec<(u64, u64)>,
+        reply_cache: Vec<(u64, u64, u64, u64)>, // (req_id, index, term, val)
     },
 }
 
@@ -332,7 +337,7 @@ fn encode_rpc(rpc: &Rpc) -> Vec<u8> {
             b.extend_from_slice(&seq.to_le_bytes());
             b.push(u8::from(*ok));
         }
-        Rpc::InstallSnapshot { term, leader, base_index, base_term, kv, dedup_max, dedup_ranges } => {
+        Rpc::InstallSnapshot { term, leader, base_index, base_term, kv, dedup_max, dedup_ranges, reply_cache } => {
             b.push(6);
             b.extend_from_slice(&term.to_le_bytes());
             b.extend_from_slice(&leader.to_le_bytes());
@@ -346,6 +351,13 @@ fn encode_rpc(rpc: &Rpc) -> Vec<u8> {
             for &(lo, hi) in dedup_ranges {
                 b.extend_from_slice(&lo.to_le_bytes());
                 b.extend_from_slice(&hi.to_le_bytes());
+            }
+            b.extend_from_slice(&(reply_cache.len() as u32).to_le_bytes());
+            for &(rid, idx, eterm, val) in reply_cache {
+                b.extend_from_slice(&rid.to_le_bytes());
+                b.extend_from_slice(&idx.to_le_bytes());
+                b.extend_from_slice(&eterm.to_le_bytes());
+                b.extend_from_slice(&val.to_le_bytes());
             }
         }
     }
@@ -451,7 +463,16 @@ fn decode_rpc(bytes: &[u8]) -> Option<Rpc> {
                 }
                 dedup_ranges.push((lo, hi));
             }
-            Some(Rpc::InstallSnapshot { term, leader, base_index, base_term, kv, dedup_max, dedup_ranges })
+            let rlen = tu32(&mut pos)? as usize;
+            let rem = body.len().saturating_sub(pos);
+            if rlen > MAX_REPLY_CACHE || rlen.saturating_mul(32) > rem {
+                return None;
+            }
+            let mut reply_cache = Vec::with_capacity(rlen);
+            for _ in 0..rlen {
+                reply_cache.push((tu64(&mut pos)?, tu64(&mut pos)?, tu64(&mut pos)?, tu64(&mut pos)?));
+            }
+            Some(Rpc::InstallSnapshot { term, leader, base_index, base_term, kv, dedup_max, dedup_ranges, reply_cache })
         }
         _ => None,
     }
@@ -552,8 +573,11 @@ fn encode_snapshot(
     kv: &[u64; NUM_KEYS],
     dedup_max: u64,
     dedup_ranges: &BTreeMap<u64, u64>,
+    reply_cache: &BTreeMap<u64, (u64, u64, u64)>,
 ) -> Vec<u8> {
-    let mut b = Vec::with_capacity(4 + 16 + NUM_KEYS * 8 + 12 + dedup_ranges.len() * 16 + 4);
+    let mut b = Vec::with_capacity(
+        4 + 16 + NUM_KEYS * 8 + 16 + dedup_ranges.len() * 16 + reply_cache.len() * 32 + 4,
+    );
     b.extend_from_slice(SNAP_MAGIC);
     b.extend_from_slice(&base_index.to_le_bytes());
     b.extend_from_slice(&base_term.to_le_bytes());
@@ -566,16 +590,29 @@ fn encode_snapshot(
         b.extend_from_slice(&lo.to_le_bytes());
         b.extend_from_slice(&hi.to_le_bytes());
     }
+    b.extend_from_slice(&(reply_cache.len() as u32).to_le_bytes());
+    for (&rid, &(idx, term, val)) in reply_cache {
+        b.extend_from_slice(&rid.to_le_bytes());
+        b.extend_from_slice(&idx.to_le_bytes());
+        b.extend_from_slice(&term.to_le_bytes());
+        b.extend_from_slice(&val.to_le_bytes());
+    }
     let crc = fnv1a_u32(&b);
     b.extend_from_slice(&crc.to_le_bytes());
     b
 }
 
-#[allow(clippy::type_complexity)]
-fn decode_snapshot(
-    bytes: &[u8],
-    verify_crc: bool,
-) -> Option<(u64, u64, [u64; NUM_KEYS], u64, BTreeMap<u64, u64>, bool)> {
+type DecodedSnapshot = (
+    u64,
+    u64,
+    [u64; NUM_KEYS],
+    u64,
+    BTreeMap<u64, u64>,
+    BTreeMap<u64, (u64, u64, u64)>,
+    bool,
+);
+
+fn decode_snapshot(bytes: &[u8], verify_crc: bool) -> Option<DecodedSnapshot> {
     let min_len = 4 + 16 + NUM_KEYS * 8 + 12 + 4;
     if bytes.len() < min_len {
         return None;
@@ -615,7 +652,26 @@ fn decode_snapshot(
             pos += 16;
         }
     }
-    Some((base_index, base_term, kv, dedup_max, ranges, !crc_ok))
+    let mut reply_cache = BTreeMap::new();
+    if let Some(rlen_bytes) = body.get(pos..pos + 4) {
+        let rlen = u32::from_le_bytes(rlen_bytes.try_into().ok()?) as usize;
+        pos += 4;
+        let rrem = body.len().saturating_sub(pos);
+        if rlen > MAX_REPLY_CACHE || rlen.saturating_mul(32) > rrem {
+            return None;
+        }
+        for _ in 0..rlen {
+            if let Some(sl) = body.get(pos..pos + 32) {
+                let rid = read_u64_le(&sl[0..8]);
+                let idx = read_u64_le(&sl[8..16]);
+                let term = read_u64_le(&sl[16..24]);
+                let val = read_u64_le(&sl[24..32]);
+                reply_cache.insert(rid, (idx, term, val));
+                pos += 32;
+            }
+        }
+    }
+    Some((base_index, base_term, kv, dedup_max, ranges, reply_cache, !crc_ok))
 }
 
 fn check_disk_durable_req(disk: &SimDisk, req_id: u64) -> bool {
@@ -634,7 +690,7 @@ fn check_disk_durable_req(disk: &SimDisk, req_id: u64) -> bool {
         }
     }
     if let Some(sb) = disk.oracle_durable_bytes("snap.bin") {
-        if let Some((_, _, _, dmax, ranges, corrupt)) = decode_snapshot(sb, true) {
+        if let Some((_, _, _, dmax, ranges, _, corrupt)) = decode_snapshot(sb, true) {
             if !corrupt && dedup_contains(dmax, &ranges, req_id) {
                 return true;
             }
@@ -705,6 +761,8 @@ pub struct ReplicatedStoreNode {
     /// Disjoint closed intervals `[lo, hi]` of seen write `req_id`s above `dedup_max`.
     /// Coalescing keeps memory/snapshot size `O(dropped_write_holes)` with zero skipped holes.
     dedup_ranges: BTreeMap<u64, u64>,
+    /// Replicated Raft §6.3 client-session reply cache: `req_id -> (index, term, val)`.
+    reply_cache: BTreeMap<u64, (u64, u64, u64)>,
     // Volatile consensus state.
     pub is_leader: bool,
     pub leader_hint: Option<NodeId>,
@@ -741,6 +799,7 @@ impl ReplicatedStoreNode {
             kv: [0u64; NUM_KEYS],
             dedup_max: 0,
             dedup_ranges: BTreeMap::new(),
+            reply_cache: BTreeMap::new(),
             is_leader: false,
             leader_hint: None,
             commit_index: 0,
@@ -860,7 +919,14 @@ impl ReplicatedStoreNode {
         let Some(new_base_term) = self.term_at(new_base) else {
             return;
         };
-        let snap_bytes = encode_snapshot(new_base, new_base_term, &self.kv, self.dedup_max, &self.dedup_ranges);
+        let snap_bytes = encode_snapshot(
+            new_base,
+            new_base_term,
+            &self.kv,
+            self.dedup_max,
+            &self.dedup_ranges,
+            &self.reply_cache,
+        );
         if self.bug == Some(StoreBug::NonAtomicSnapshotNoSyncDir) {
             // Defect: overwrites snap.bin directly without temp file, fsync, rename, or sync_dir,
             // AND truncates/fsyncs wal.log right away so a crash before sync_dir genuinely loses
@@ -886,6 +952,13 @@ impl ReplicatedStoreNode {
         }
     }
 
+    fn record_reply(&mut self, req_id: u64, index: u64, term: u64, val: u64) {
+        self.reply_cache.insert(req_id, (index, term, val));
+        if self.reply_cache.len() > MAX_REPLY_CACHE {
+            let _ = self.reply_cache.pop_first();
+        }
+    }
+
     fn apply_committed(&mut self, ctx: &mut ServiceContext<'_>) {
         while self.last_applied < self.commit_index && self.last_applied < self.last_index() {
             let idx = self.last_applied + 1;
@@ -898,21 +971,44 @@ impl ReplicatedStoreNode {
                 break;
             };
             self.last_applied = idx;
-            let val = match entry.op {
+            let non_idem = self.bug == Some(StoreBug::NonIdempotentRetry);
+            let (ack_idx, ack_term, val) = match entry.op {
                 StoreOp::Put { key, val, req_id } => {
-                    self.kv[key as usize] = val;
-                    self.mark_seen_req(req_id);
-                    val
+                    if non_idem {
+                        self.kv[key as usize] = val;
+                        self.mark_seen_req(req_id);
+                        (idx, entry.term, val)
+                    } else if let Some(&cached) = self.reply_cache.get(&req_id) {
+                        cached
+                    } else if !self.has_seen_req(req_id) {
+                        self.kv[key as usize] = val;
+                        self.mark_seen_req(req_id);
+                        self.record_reply(req_id, idx, entry.term, val);
+                        (idx, entry.term, val)
+                    } else {
+                        (idx, entry.term, self.kv[key as usize])
+                    }
                 }
                 StoreOp::Add { key, delta, req_id } => {
-                    if self.bug == Some(StoreBug::NonIdempotentRetry) || !self.has_seen_req(req_id) {
-                        self.kv[key as usize] = self.kv[key as usize].wrapping_add(delta);
+                    if non_idem {
+                        let nv = self.kv[key as usize].wrapping_add(delta);
+                        self.kv[key as usize] = nv;
+                        self.mark_seen_req(req_id);
+                        (idx, entry.term, nv)
+                    } else if let Some(&cached) = self.reply_cache.get(&req_id) {
+                        cached
+                    } else if !self.has_seen_req(req_id) {
+                        let nv = self.kv[key as usize].wrapping_add(delta);
+                        self.kv[key as usize] = nv;
+                        self.mark_seen_req(req_id);
+                        self.record_reply(req_id, idx, entry.term, nv);
+                        (idx, entry.term, nv)
+                    } else {
+                        (idx, entry.term, self.kv[key as usize])
                     }
-                    self.mark_seen_req(req_id);
-                    self.kv[key as usize]
                 }
-                StoreOp::Get { key, .. } => self.kv[key as usize],
-                StoreOp::Noop { .. } => 0,
+                StoreOp::Get { key, .. } => (idx, entry.term, self.kv[key as usize]),
+                StoreOp::Noop { .. } => (idx, entry.term, 0),
             };
             self.applied_log.push(entry);
             if self.applied_log.len() > 256 {
@@ -922,8 +1018,8 @@ impl ReplicatedStoreNode {
                 if self.is_leader {
                     let resp = ClientResp::WriteOk {
                         req_id,
-                        index: idx,
-                        term: entry.term,
+                        index: ack_idx,
+                        term: ack_term,
                         val,
                     };
                     ctx.ack_client(req_id, resp.encode());
@@ -1047,6 +1143,11 @@ impl ReplicatedStoreNode {
                     kv: self.kv,
                     dedup_max: self.dedup_max,
                     dedup_ranges: self.dedup_ranges.iter().map(|(&lo, &hi)| (lo, hi)).collect(),
+                    reply_cache: self
+                        .reply_cache
+                        .iter()
+                        .map(|(&rid, &(idx, term, val))| (rid, idx, term, val))
+                        .collect(),
                 });
                 ctx.send(peer as NodeId, RPC_PORT, msg);
                 continue;
@@ -1338,7 +1439,7 @@ impl ReplicatedStoreNode {
                     ctx.ack_client(req_id, resp.encode());
                 }
             }
-            Rpc::InstallSnapshot { term, leader, base_index, base_term, kv, dedup_max, dedup_ranges } => {
+            Rpc::InstallSnapshot { term, leader, base_index, base_term, kv, dedup_max, dedup_ranges, reply_cache } => {
                 if term > self.term && !self.step_down(term, ctx.disk) {
                     return;
                 }
@@ -1349,7 +1450,11 @@ impl ReplicatedStoreNode {
                 self.leader_hint = Some(leader);
                 self.last_heartbeat_mono_ns = ctx.mono_ns();
                 let range_map: BTreeMap<u64, u64> = dedup_ranges.into_iter().collect();
-                let snap_bytes = encode_snapshot(base_index, base_term, &kv, dedup_max, &range_map);
+                let rc_map: BTreeMap<u64, (u64, u64, u64)> = reply_cache
+                    .into_iter()
+                    .map(|(rid, idx, eterm, val)| (rid, (idx, eterm, val)))
+                    .collect();
+                let snap_bytes = encode_snapshot(base_index, base_term, &kv, dedup_max, &range_map, &rc_map);
                 if ctx.disk.write_atomic("snap.bin", &snap_bytes).is_ok() {
                     let prefix_matches = self.term_at(base_index) == Some(base_term);
                     self.base_index = base_index;
@@ -1357,6 +1462,7 @@ impl ReplicatedStoreNode {
                     self.kv = kv;
                     self.dedup_max = dedup_max;
                     self.dedup_ranges = range_map;
+                    self.reply_cache = rc_map;
                     if prefix_matches {
                         self.log.retain(|e| e.index > base_index);
                     } else {
@@ -1381,6 +1487,7 @@ impl ReplicatedStoreNode {
         self.kv = [0u64; NUM_KEYS];
         self.dedup_max = 0;
         self.dedup_ranges.clear();
+        self.reply_cache.clear();
         self.is_leader = false;
         self.leader_hint = None;
         self.commit_index = 0;
@@ -1412,12 +1519,13 @@ impl ReplicatedStoreNode {
         let check_snap_crc = self.bug != Some(StoreBug::NonAtomicSnapshotNoSyncDir);
         match disk.read_all("snap.bin") {
             Ok(sbytes) => {
-                if let Some((bi, bt, kv, dmax, ranges, _corrupt)) = decode_snapshot(&sbytes, check_snap_crc) {
+                if let Some((bi, bt, kv, dmax, ranges, reply_cache, _corrupt)) = decode_snapshot(&sbytes, check_snap_crc) {
                     self.base_index = bi;
                     self.base_term = bt;
                     self.kv = kv;
                     self.dedup_max = dmax;
                     self.dedup_ranges = ranges;
+                    self.reply_cache = reply_cache;
                     self.commit_index = bi;
                     self.last_applied = bi;
                 } else if check_snap_crc && !sbytes.is_empty() {
@@ -1595,17 +1703,17 @@ impl SimService for ReplicatedStoreNode {
                     ctx.ack_client(req_id, resp.encode());
                     return;
                 }
-                // Idempotent retry: if already applied and NOT NonIdempotentRetry bug, return current value.
+                // Idempotent retry: return the original committed reply (Raft §6.3 client table)
+                // instead of the current mutated value.
                 if self.bug != Some(StoreBug::NonIdempotentRetry) && self.has_seen_req(op.req_id()) {
-                    let key = match op {
-                        StoreOp::Put { key, .. } | StoreOp::Add { key, .. } | StoreOp::Get { key, .. } => key,
-                        StoreOp::Noop { .. } => 0,
-                    };
-                    let resp = ClientResp::WriteOk {
-                        req_id,
-                        index: self.last_applied,
-                        term: self.term,
-                        val: self.kv[key as usize],
+                    let resp = match self.reply_cache.get(&op.req_id()) {
+                        Some(&(orig_idx, orig_term, orig_val)) => ClientResp::WriteOk {
+                            req_id,
+                            index: orig_idx,
+                            term: orig_term,
+                            val: orig_val,
+                        },
+                        None => ClientResp::RetryableError { req_id },
                     };
                     ctx.ack_client(req_id, resp.encode());
                     return;
@@ -1686,6 +1794,13 @@ impl SimService for ReplicatedStoreNode {
         for (&lo, &hi) in &self.dedup_ranges {
             out.extend_from_slice(&lo.to_le_bytes());
             out.extend_from_slice(&hi.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.reply_cache.len() as u32).to_le_bytes());
+        for (&rid, &(idx, term, val)) in &self.reply_cache {
+            out.extend_from_slice(&rid.to_le_bytes());
+            out.extend_from_slice(&idx.to_le_bytes());
+            out.extend_from_slice(&term.to_le_bytes());
+            out.extend_from_slice(&val.to_le_bytes());
         }
         for v in &self.kv {
             out.extend_from_slice(&v.to_le_bytes());
@@ -1788,6 +1903,17 @@ impl SimService for ReplicatedStoreNode {
             dedup_ranges.insert(lo, hi);
         }
         self.dedup_ranges = dedup_ranges;
+        let rc_raw = tu32(&mut pos)? as usize;
+        let rc_len = check_count(pos, rc_raw, 32)?;
+        let mut reply_cache = BTreeMap::new();
+        for _ in 0..rc_len {
+            let rid = tu64(&mut pos)?;
+            let idx = tu64(&mut pos)?;
+            let eterm = tu64(&mut pos)?;
+            let val = tu64(&mut pos)?;
+            reply_cache.insert(rid, (idx, eterm, val));
+        }
+        self.reply_cache = reply_cache;
         for slot in &mut self.kv {
             *slot = tu64(&mut pos)?;
         }
@@ -2098,7 +2224,7 @@ impl StoreOracle {
                         let snap_ok = disk
                             .oracle_durable_bytes("snap.bin")
                             .and_then(|sb| decode_snapshot(sb, true))
-                            .is_some_and(|(bi, _, _, _, _, corrupt)| !corrupt && bi >= nv.base_index);
+                            .is_some_and(|(bi, _, _, _, _, _, corrupt)| !corrupt && bi >= nv.base_index);
                         if !snap_ok {
                             return Some((
                                 "atomic_snapshot_recovery".to_owned(),
@@ -2324,6 +2450,7 @@ impl Clone for ReplicatedStoreNode {
             kv: self.kv,
             dedup_max: self.dedup_max,
             dedup_ranges: self.dedup_ranges.clone(),
+            reply_cache: self.reply_cache.clone(),
             is_leader: self.is_leader,
             leader_hint: self.leader_hint,
             commit_index: self.commit_index,

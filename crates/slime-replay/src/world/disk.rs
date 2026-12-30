@@ -404,12 +404,51 @@ impl SimDisk {
     /// Convenience helper implementing safe POSIX atomic file replacement:
     /// writes `tmp`, `fsync(tmp)`, `rename(tmp, path)`, `sync_dir()`.
     pub fn write_atomic(&mut self, path: &str, data: &[u8]) -> Result<u64, DiskError> {
+        self.write_ops = self.write_ops.saturating_add(1);
+        if self.faults.eio_write {
+            self.error_ops = self.error_ops.saturating_add(1);
+            return Err(DiskError::IoError(format!("EIO writing {path}")));
+        }
+        if data.len() > MAX_DISK_FILE_BYTES {
+            self.error_ops = self.error_ops.saturating_add(1);
+            return Err(DiskError::LimitExceeded(format!(
+                "{path} exceeds {MAX_DISK_FILE_BYTES} B cap"
+            )));
+        }
         let tmp = format!("{path}.tmp");
-        self.write_truncate(&tmp, data)?;
-        let s1 = self.fsync(&tmp)?;
-        self.rename(&tmp, path)?;
-        let s2 = self.sync_dir()?;
-        Ok(s1.saturating_add(s2))
+        let existing_tmp = self.file_len(&tmp).unwrap_or(0);
+        let growth = data.len().saturating_sub(existing_tmp);
+        let quota_hit = self
+            .quota_bytes
+            .is_some_and(|q| self.total_live_bytes().saturating_add(growth) > q);
+        if self.faults.enospc || quota_hit {
+            self.error_ops = self.error_ops.saturating_add(1);
+            return Err(DiskError::NoSpace(format!("ENOSPC writing {path}")));
+        }
+        let tmp_id = if let Some(&id) = self.live_dir.get(&tmp) {
+            id
+        } else {
+            if self.live_dir.len() >= MAX_DISK_FILES {
+                self.error_ops = self.error_ops.saturating_add(1);
+                return Err(DiskError::LimitExceeded("too many files on SimDisk".to_owned()));
+            }
+            let id = self.alloc_inode();
+            self.live_dir.insert(tmp.clone(), id);
+            id
+        };
+        if let Some(entry) = self.inodes.get_mut(&tmp_id) {
+            entry.page_cache = data.to_vec();
+            entry.durable = entry.page_cache.clone();
+            entry.unflushed.clear();
+            entry.pending_truncate = None;
+        }
+        self.live_dir.remove(&tmp);
+        self.live_dir.insert(path.to_owned(), tmp_id);
+        self.durable_dir = self.live_dir.clone();
+        self.gc_unreferenced_inodes();
+        self.sync_ops = self.sync_ops.saturating_add(2);
+        let stall = self.faults.fsync_stall_ns;
+        Ok(stall.saturating_add(stall))
     }
 
     /// Clears transient I/O errors while keeping durable files intact.

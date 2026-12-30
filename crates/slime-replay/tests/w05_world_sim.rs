@@ -1049,7 +1049,7 @@ fn r2_world_config_validation_store_snapshot_and_net_flap_coverage() {
     w.schedule_client_request(120_000_000, 0, 1, StoreOp::Add { key: 0, delta: 10, req_id: 1 }.encode());
     last_val.set(None);
     let _ = w.run_with_hooks(&mut t, &mut a, &mut inv);
-    assert_eq!(last_val.get(), Some(60), "dedup_max must survive compaction snapshot/restore");
+    assert_eq!(last_val.get(), Some(10), "compacted Add retry must return original cached reply 10");
 
     // InstallSnapshot with mismatched base_term clears conflicting tail entries.
     let mut s = ReplicatedStoreNode::new(1, 3, None, 4);
@@ -1067,7 +1067,8 @@ fn r2_world_config_validation_store_snapshot_and_net_flap_coverage() {
         rpc.extend_from_slice(&0u64.to_le_bytes());
     }
     rpc.extend_from_slice(&0u64.to_le_bytes()); // dedup_max
-    rpc.extend_from_slice(&0u32.to_le_bytes()); // dedup_tail len
+    rpc.extend_from_slice(&0u32.to_le_bytes()); // dedup_ranges len
+    rpc.extend_from_slice(&0u32.to_le_bytes()); // reply_cache len
     let crc = fnv1a_u32(&rpc);
     rpc.extend_from_slice(&crc.to_le_bytes());
     struct EmptySvc;
@@ -1117,4 +1118,90 @@ fn r2_world_config_validation_store_snapshot_and_net_flap_coverage() {
         }
     }
     assert!(saw_flap, "expected NetFlap to appear in sample_auto_fault");
+}
+
+#[test]
+fn r3_idempotent_put_and_add_retry_return_original_reply_and_never_overwrite() {
+    use slime_replay::sim::world::replicated_store::ReplicatedStoreNode;
+    use slime_replay::sim::world::StoreOp;
+    let mut cfg = WorldConfig::new(1, 31337);
+    cfg.fault_profile = WorldFaultProfile::none();
+    cfg.max_virtual_ns = 10_000_000;
+    let mut w = World::new(cfg, vec![Box::new(ReplicatedStoreNode::new(0, 1, None, 4))]).unwrap();
+    // Apply Put(k=0, 352, rid=1), Put(k=0, 486, rid=2), Add(k=1, 10, rid=3), Add(k=1, 20, rid=4),
+    // then retry rid=1 and rid=3 after later writes + compaction.
+    w.schedule_client_request(1_000_000, 0, 1, StoreOp::Put { key: 0, val: 352, req_id: 1 }.encode());
+    w.schedule_client_request(2_000_000, 0, 2, StoreOp::Put { key: 0, val: 486, req_id: 2 }.encode());
+    w.schedule_client_request(3_000_000, 0, 3, StoreOp::Add { key: 1, delta: 10, req_id: 3 }.encode());
+    w.schedule_client_request(4_000_000, 0, 4, StoreOp::Add { key: 1, delta: 20, req_id: 4 }.encode());
+    w.schedule_client_request(5_000_000, 0, 5, StoreOp::Put { key: 2, val: 99, req_id: 5 }.encode());
+    let replies = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(u64, u64)>::new()));
+    let r_ack = std::rc::Rc::clone(&replies);
+    let mut t = |_: &mut World<'_>| {};
+    let mut a = |_: u32, req_id: u64, resp: &[u8], _: &World<'_>| {
+        if resp.len() >= 33 && resp[0] == 0 {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&resp[25..33]);
+            r_ack.borrow_mut().push((req_id, u64::from_le_bytes(b)));
+        } else if resp.len() >= 17 && resp[0] == 1 {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&resp[9..17]);
+            r_ack.borrow_mut().push((req_id, u64::from_le_bytes(b)));
+        }
+    };
+    let mut inv = |_: &World<'_>| None;
+    let _ = w.run_with_hooks(&mut t, &mut a, &mut inv);
+
+    // Snapshot & restore across compaction, then crash & restart, wait for 1-node election
+    // timeout (150..300 ms), then retry rid=1 and rid=3.
+    let snap = w.snapshot().unwrap();
+    w.restore(&snap).unwrap();
+    w.config.max_virtual_ns = 500_000_000;
+    w.schedule_fault(20_000_000, WorldFaultKind::NodeCrash { node: 0 });
+    w.schedule_fault(30_000_000, WorldFaultKind::NodeRestart { node: 0 });
+    w.schedule_client_request(450_000_000, 0, 1, StoreOp::Put { key: 0, val: 352, req_id: 1 }.encode());
+    w.schedule_client_request(451_000_000, 0, 3, StoreOp::Add { key: 1, delta: 10, req_id: 3 }.encode());
+    w.schedule_client_request(452_000_000, 0, 100, StoreOp::Get { key: 0, req_id: 100 }.encode());
+    w.schedule_client_request(453_000_000, 0, 101, StoreOp::Get { key: 1, req_id: 101 }.encode());
+    replies.borrow_mut().clear();
+    let _ = w.run_with_hooks(&mut t, &mut a, &mut inv);
+    let got = replies.borrow().clone();
+    assert!(got.contains(&(1, 352)), "Put retry must return original 352, got {got:?}");
+    assert!(got.contains(&(3, 10)), "Add retry must return original 10, got {got:?}");
+    assert!(got.contains(&(100, 486)), "key 0 must remain 486, got {got:?}");
+    assert!(got.contains(&(101, 30)), "key 1 must remain 30, got {got:?}");
+}
+
+#[test]
+fn r3_clean_store_unseen_seed_5006_and_5000_5200_sweep() {
+    for &(nodes, end_seed) in &[(3usize, 5200u64), (5usize, 5060u64)] {
+        for seed in 5000..end_seed {
+            let mut cfg = StoreConfig::new(nodes, seed, None);
+            cfg.client_ops = 120;
+            cfg.client_interval_ns = 60_000_000;
+            cfg.snapshot_every = 8;
+            cfg.max_virtual_ns = 60_000_000_000;
+            cfg.fault_profile = WorldFaultProfile {
+                enable_network_faults: true,
+                enable_disk_faults: true,
+                enable_clock_faults: true,
+                enable_crash_faults: true,
+                enable_wakeup_reorder: true,
+                fault_interval_ns: 65_000_000,
+                swarm_mode: true,
+                bit_rot_targets: Vec::new(),
+            };
+            let out = run_store_world(&cfg).unwrap();
+            assert!(
+                out.failure.is_none(),
+                "clean N={nodes} failed on unseen seed={seed}: {:?}",
+                out.failure
+            );
+        }
+    }
+    // Also verify default StoreConfig on N=3 seed=5006.
+    let mut def = StoreConfig::new(3, 5006, None);
+    def.fault_profile.bit_rot_targets.clear();
+    let out = run_store_world(&def).unwrap();
+    assert!(out.failure.is_none(), "default clean N=3 seed=5006 failed: {:?}", out.failure);
 }
