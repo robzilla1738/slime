@@ -26,7 +26,7 @@ use crate::graph::{resolve_with_options, PackageGraph};
 use crate::iface::PackageInterface;
 use crate::lockfile::{verify_lockfile_for_target, Lockfile};
 use crate::manifest::{EntryKind, Manifest, TargetKind};
-use crate::trust::verify_package_permissions;
+use crate::trust::verify_package_permissions_with_files;
 
 /// Controls which root functions must satisfy foreign C/WASM ABI rules (`E0611`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -340,6 +340,7 @@ impl PackageGraph {
             pkg.private_items.clear();
             pkg.direct_capabilities.clear();
             pkg.extern_c_symbols = 0;
+            pkg.raw_ptr_uses = 0;
             pkg.forall_test_count = 0;
             pkg.imports.clear();
         }
@@ -422,17 +423,25 @@ fn compile_graph_inner(
             });
             let Some((key, sig)) = pin.filter(|p| p.version == package.version
                 && p.sha256 == package.sha256
+                && p.native_inputs_sha256 == package.native_inputs_sha256
                 && (p.source == package.source || legacy_source))
                 .and_then(|p| p.ed25519_pubkey.as_ref().zip(p.ed25519_sig.as_ref()))
             else {
                 return Err(vec![Diagnostic::error(format!(
-                    "missing matching signed lock entry for registry dependency `{}`; use `slime add`",
+                    "missing matching signed lock entry or changed native input for registry dependency `{}`; use `slime add`",
                     package.name
                 )).with_code("E0221")]);
             };
             if !options.locked {
-                crate::verify_package_signature(key, &package.name, &package.version, &package.sha256, sig)
-                    .map_err(|error| vec![Diagnostic::error(error).with_code("E0221")])?;
+                crate::registry::verify_package_release_signature(
+                    key,
+                    &package.name,
+                    &package.version,
+                    &package.sha256,
+                    package.native_inputs_sha256.as_deref(),
+                    sig,
+                )
+                .map_err(|error| vec![Diagnostic::error(error).with_code("E0221")])?;
             }
             package.ed25519_pubkey = Some(key.clone());
             package.ed25519_sig = Some(sig.clone());
@@ -440,6 +449,7 @@ fn compile_graph_inner(
                 package.registry_log_seq = pin.registry_log_seq;
                 package.registry_log_hash = pin.registry_log_hash.clone();
                 package.registry_log_pubkey = pin.registry_log_pubkey.clone();
+                package.owner_pubkey = pin.owner_pubkey.clone();
             }
         }
     }
@@ -575,8 +585,12 @@ fn check_graph(
     if hir.diagnostics.has_errors() {
         return Err(hir.diagnostics.into_vec());
     }
-    // Enforce capability/`trusted` sandboxing before target-provider or body checks.
-    let perm_diags = verify_package_permissions(graph, Some(&hir));
+    // Enforce capability/`trusted`/passive-install sandboxing before target-provider or body checks.
+    let perm_diags = verify_package_permissions_with_files(
+        graph,
+        Some(&hir),
+        Some(&linked.package_files),
+    );
     if !perm_diags.is_empty() {
         return Err(perm_diags);
     }

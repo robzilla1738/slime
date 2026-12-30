@@ -175,6 +175,39 @@ fn run_contract_diff(
         println!("{}", as_json(&report));
     } else {
         println!("{} {} → {}", report.name, report.from, report.to);
+        let source_delta = report.source_bytes_after as i64 - report.source_bytes_before as i64;
+        println!(
+            "  size (source bytes): {} → {} ({source_delta:+} B)",
+            report.source_bytes_before, report.source_bytes_after
+        );
+        if report.native_bytes_before > 0 || report.native_bytes_after > 0 {
+            let native_delta = report.native_bytes_after as i64 - report.native_bytes_before as i64;
+            println!(
+                "  size (native bytes): {} → {} ({native_delta:+} B)",
+                report.native_bytes_before, report.native_bytes_after
+            );
+        }
+        if report.license_before != report.license_after {
+            println!(
+                "  license: {} → {}",
+                report.license_before.as_deref().unwrap_or("none"),
+                report.license_after.as_deref().unwrap_or("none")
+            );
+        }
+        if report.host_tools_before != report.host_tools_after {
+            println!(
+                "  host_tools: [{}] → [{}]",
+                report.host_tools_before.join(", "),
+                report.host_tools_after.join(", ")
+            );
+        }
+        if report.links_before != report.links_after {
+            println!(
+                "  links: [{}] → [{}]",
+                report.links_before.join(", "),
+                report.links_after.join(", ")
+            );
+        }
         if report.changes.is_empty() {
             println!("No public contract changes.");
         }
@@ -1046,12 +1079,31 @@ fn as_json(report: &UpgradeReport) -> String {
             )
         })
         .collect::<Vec<_>>();
+    let list_json = |items: &[String]| {
+        items
+            .iter()
+            .map(|s| quote(s))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let source_delta = report.source_bytes_after as i64 - report.source_bytes_before as i64;
+    let native_delta = report.native_bytes_after as i64 - report.native_bytes_before as i64;
     format!(
-        r#"{{"schema_version":1,"name":{},"from":{},"to":{},"breaking":{},"changes":[{}],"consumers":[{}]}}"#,
+        r#"{{"schema_version":1,"name":{},"from":{},"to":{},"breaking":{},"size_delta":{{"source_bytes_before":{},"source_bytes_after":{},"source_bytes_delta":{source_delta},"native_bytes_before":{},"native_bytes_after":{},"native_bytes_delta":{native_delta}}},"license_before":{},"license_after":{},"host_tools_before":[{}],"host_tools_after":[{}],"links_before":[{}],"links_after":[{}],"changes":[{}],"consumers":[{}]}}"#,
         quote(&report.name),
         quote(&report.from),
         quote(&report.to),
         report.breaking(),
+        report.source_bytes_before,
+        report.source_bytes_after,
+        report.native_bytes_before,
+        report.native_bytes_after,
+        optional(&report.license_before),
+        optional(&report.license_after),
+        list_json(&report.host_tools_before),
+        list_json(&report.host_tools_after),
+        list_json(&report.links_before),
+        list_json(&report.links_after),
         changes.join(","),
         consumers.join(",")
     )
