@@ -1,0 +1,694 @@
+//! Ordinary distributed RPC package (`packages/rpc`).
+//!
+//! Provides versioned `SRP2` framing, schema compatibility checks, bounded
+//! deadlines and child-span trace propagation, idempotency-gated retry policy,
+//! bounded deduplication with an explicit retention window, monotonic stream
+//! headers, and `@linear` explicit ownership transfer across nodes.
+//!
+//! Guarantees & explicit non-goals:
+//! - No transparent remote memory: payloads cross node boundaries by value.
+//! - No universal exactly-once delivery: at-most-one effect per idempotency key
+//!   is promised ONLY within the declared retention window of the receiver.
+//! - Non-idempotent calls whose bytes may have left the client are never
+//!   retried automatically (`LinkFailureKind.AmbiguousAfterSend`).
+
+pub const SRP2_HEADER_LEN: usize = 48usize
+pub const SRP2_SCHEMA_MAJOR: u16 = 2u16
+pub const SRP2_SCHEMA_MINOR: u16 = 0u16
+pub const FEATURE_REQUIRED_MASK: u32 = 0xffff0000u32
+pub const STREAM_FLAG_END: u8 = 1u8
+pub const STREAM_FLAG_CANCEL: u8 = 2u8
+pub const STREAM_FLAG_ERROR: u8 = 4u8
+
+@copy
+pub enum FrameKind {
+    UnaryRequest,
+    UnaryResponse,
+    StreamOpen,
+    StreamItem,
+    StreamEnd,
+    Cancel,
+}
+
+impl FrameKind {
+    @no_alloc
+    pub fn to_u8(self) -> u8 {
+        match self {
+            .UnaryRequest => 1u8,
+            .UnaryResponse => 2u8,
+            .StreamOpen => 3u8,
+            .StreamItem => 4u8,
+            .StreamEnd => 5u8,
+            .Cancel => 6u8,
+        }
+    }
+
+    @no_alloc
+    pub fn from_u8(v: u8) -> Option<FrameKind> {
+        match v {
+            1u8 => Some(.UnaryRequest),
+            2u8 => Some(.UnaryResponse),
+            3u8 => Some(.StreamOpen),
+            4u8 => Some(.StreamItem),
+            5u8 => Some(.StreamEnd),
+            6u8 => Some(.Cancel),
+            _ => .None,
+        }
+    }
+}
+
+@copy
+pub struct SchemaVersion {
+    pub major: u16,
+    pub minor: u16,
+}
+
+@copy
+pub enum CompatError {
+    MajorMismatch,
+    UnknownRequiredFeature,
+}
+
+/// Checks schema version compatibility: major must match; minor evolution is
+/// forward- and backward-compatible when unknown optional TLV fields are kept.
+@no_alloc
+pub fn check_schema_compat(
+    sender: SchemaVersion,
+    receiver: SchemaVersion,
+    wire_features: u32,
+    supported_required_features: u32,
+) -> Result<(), CompatError> {
+    if sender.major != receiver.major {
+        return Err(.MajorMismatch)
+    }
+    let req = wire_features & FEATURE_REQUIRED_MASK
+    let unsupported = FEATURE_REQUIRED_MASK ^ (supported_required_features & FEATURE_REQUIRED_MASK)
+    if (req & unsupported) != 0u32 {
+        return Err(.UnknownRequiredFeature)
+    }
+    Ok(())
+}
+
+@copy
+pub struct Srp2Header {
+    pub kind: FrameKind,
+    pub version: SchemaVersion,
+    pub flags: u32,
+    pub trace_id: u64,
+    pub span_id: u64,
+    pub deadline_ms: u64,
+    pub payload_len: u32,
+    pub checksum: u32,
+}
+
+@copy
+pub enum CodecError {
+    BadMagic,
+    Truncated,
+    BufferTooSmall,
+    BadFrameKind,
+    PayloadTooLarge,
+    ChecksumMismatch,
+}
+
+@no_alloc
+fn write_u16_be(mut dst: [u8], pos: usize, v: u16) {
+    dst[pos] = ((v >> 8u16) & 0xffu16).to_u8()
+    dst[pos + 1usize] = (v & 0xffu16).to_u8()
+}
+
+@no_alloc
+fn read_u16_be(src: [u8], pos: usize) -> u16 {
+    (src[pos].to_u16() << 8u16) | src[pos + 1usize].to_u16()
+}
+
+@no_alloc
+fn write_u32_be(mut dst: [u8], pos: usize, v: u32) {
+    dst[pos] = ((v >> 24u32) & 0xffu32).to_u8()
+    dst[pos + 1usize] = ((v >> 16u32) & 0xffu32).to_u8()
+    dst[pos + 2usize] = ((v >> 8u32) & 0xffu32).to_u8()
+    dst[pos + 3usize] = (v & 0xffu32).to_u8()
+}
+
+@no_alloc
+fn read_u32_be(src: [u8], pos: usize) -> u32 {
+    (src[pos].to_u32() << 24u32) |
+        (src[pos + 1usize].to_u32() << 16u32) |
+        (src[pos + 2usize].to_u32() << 8u32) |
+        src[pos + 3usize].to_u32()
+}
+
+@no_alloc
+fn write_u64_be(mut dst: [u8], pos: usize, v: u64) {
+    write_u32_be(mut dst, pos, (v >> 32u32).to_u32())
+    write_u32_be(mut dst, pos + 4usize, (v & 0xffffffffu64).to_u32())
+}
+
+@no_alloc
+fn read_u64_be(src: [u8], pos: usize) -> u64 {
+    (read_u32_be(src, pos).to_u64() << 32u32) | read_u32_be(src, pos + 4usize).to_u64()
+}
+
+/// FNV-1a 32-bit digest matching `slime_net::rpc::protocol::fnv1a_32`.
+@no_alloc
+pub fn fnv1a_32(bytes: [u8]) -> u32 {
+    let mut h = 0xcbf29ce484222325u64
+    for i in 0usize..bytes.len() {
+        h = (h ^ bytes[i].to_u64()).wrapping_mul(0x00000100000001b3u64)
+    }
+    (((h >> 32u32) ^ h) & 0xffffffffu64).to_u32()
+}
+
+@no_alloc
+pub fn encode_header(
+    header: Srp2Header,
+    max_payload: u32,
+    mut dst: [u8],
+) -> Result<usize, CodecError> {
+    if header.payload_len > max_payload {
+        return Err(.PayloadTooLarge)
+    }
+    if dst.len() < SRP2_HEADER_LEN {
+        return Err(.BufferTooSmall)
+    }
+    dst[0] = 83u8 // 'S'
+    dst[1] = 82u8 // 'R'
+    dst[2] = 80u8 // 'P'
+    dst[3] = 50u8 // '2'
+    dst[4] = header.kind.to_u8()
+    dst[5] = 0u8
+    write_u16_be(mut dst, 6usize, header.version.major)
+    write_u16_be(mut dst, 8usize, header.version.minor)
+    write_u16_be(mut dst, 10usize, 0u16)
+    write_u32_be(mut dst, 12usize, header.flags)
+    write_u64_be(mut dst, 16usize, header.trace_id)
+    write_u64_be(mut dst, 24usize, header.span_id)
+    write_u64_be(mut dst, 32usize, header.deadline_ms)
+    write_u32_be(mut dst, 40usize, header.payload_len)
+    let checksum = fnv1a_32(dst[0usize..44usize])
+    write_u32_be(mut dst, 44usize, checksum)
+    Ok(SRP2_HEADER_LEN)
+}
+
+@no_alloc
+pub fn decode_header(src: [u8], max_payload: u32) -> Result<Srp2Header, CodecError> {
+    if src.len() < SRP2_HEADER_LEN {
+        return Err(.Truncated)
+    }
+    if src[0] != 83u8 || src[1] != 82u8 || src[2] != 80u8 || src[3] != 50u8 {
+        return Err(.BadMagic)
+    }
+    let Some(kind) = FrameKind.from_u8(src[4]) else {
+        return Err(.BadFrameKind)
+    }
+    let expected = read_u32_be(src, 44usize)
+    let actual = fnv1a_32(src[0usize..44usize])
+    if expected != actual {
+        return Err(.ChecksumMismatch)
+    }
+    let payload_len = read_u32_be(src, 40usize)
+    if payload_len > max_payload {
+        return Err(.PayloadTooLarge)
+    }
+    Ok(Srp2Header {
+        kind,
+        version: SchemaVersion {
+            major: read_u16_be(src, 6usize),
+            minor: read_u16_be(src, 8usize),
+        },
+        flags: read_u32_be(src, 12usize),
+        trace_id: read_u64_be(src, 16usize),
+        span_id: read_u64_be(src, 24usize),
+        deadline_ms: read_u64_be(src, 32usize),
+        payload_len,
+        checksum: expected,
+    })
+}
+
+@copy
+pub struct TraceContext {
+    pub trace_id: u64,
+    pub span_id: u64,
+    pub parent_span_id: u64,
+    pub sampled: bool,
+}
+
+impl TraceContext {
+    @no_alloc
+    pub fn child(self, next_span_id: u64) -> TraceContext {
+        TraceContext {
+            trace_id: self.trace_id,
+            span_id: next_span_id,
+            parent_span_id: self.span_id,
+            sampled: self.sampled,
+        }
+    }
+}
+
+@copy
+pub struct DeadlineBudget {
+    pub deadline_ms: u64,
+    pub cancelled: bool,
+}
+
+impl DeadlineBudget {
+    @no_alloc
+    pub fn remaining_ms(self, now_ms: u64) -> u64 {
+        if self.cancelled || now_ms >= self.deadline_ms {
+            0u64
+        } else {
+            self.deadline_ms - now_ms
+        }
+    }
+
+    @no_alloc
+    pub fn is_expired(self, now_ms: u64) -> bool {
+        self.cancelled || now_ms >= self.deadline_ms
+    }
+
+    /// Child RPC deadline can narrow the parent deadline, never extend it.
+    @no_alloc
+    pub fn derive_child(self, requested_child_deadline_ms: u64) -> DeadlineBudget {
+        let bounded = if requested_child_deadline_ms < self.deadline_ms {
+            requested_child_deadline_ms
+        } else {
+            self.deadline_ms
+        }
+        DeadlineBudget {
+            deadline_ms: bounded,
+            cancelled: self.cancelled,
+        }
+    }
+}
+
+@copy
+pub enum IdempotencyClass {
+    IdempotentRead,
+    IdempotentWrite,
+    NonIdempotent,
+}
+
+@copy
+pub enum LinkFailureKind {
+    DisconnectedBeforeSend,
+    AmbiguousAfterSend,
+    Reset,
+    Timeout,
+    Cancelled,
+    SchemaMismatch,
+    UnknownRequiredFeature,
+    DedupExpired,
+    OwnershipViolation,
+    Overloaded,
+    CorruptFrame,
+}
+
+@copy
+pub struct RetryPolicy {
+    pub max_attempts: u32,
+    pub base_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+}
+
+@copy
+pub enum RetryDecision {
+    RetryAfterMs(u64),
+    StopExhausted,
+    StopUnsafeNonIdempotent,
+    StopTerminalError,
+    StopDeadlineExceeded,
+}
+
+/// Computes bounded retry decision strictly honoring idempotency class,
+/// failure ambiguity, max attempts, and remaining deadline.
+@no_alloc
+pub fn decide_retry(
+    policy: RetryPolicy,
+    class: IdempotencyClass,
+    has_idempotency_key: bool,
+    err: LinkFailureKind,
+    attempt: u32,
+    now_ms: u64,
+    budget: DeadlineBudget,
+) -> RetryDecision {
+    if budget.is_expired(now_ms) {
+        return .StopDeadlineExceeded
+    }
+    if attempt >= policy.max_attempts {
+        return .StopExhausted
+    }
+    let transient = match err {
+        .DisconnectedBeforeSend => true,
+        .AmbiguousAfterSend => true,
+        .Reset => true,
+        .Overloaded => true,
+        .CorruptFrame => true,
+        _ => false,
+    }
+    if !transient {
+        return .StopTerminalError
+    }
+    let safe_to_retry = match err {
+        .DisconnectedBeforeSend => true,
+        _ => match class {
+            .IdempotentRead => true,
+            .IdempotentWrite => has_idempotency_key,
+            .NonIdempotent => false,
+        },
+    }
+    if !safe_to_retry {
+        return .StopUnsafeNonIdempotent
+    }
+    let shift = if attempt == 0u32 { 0u32 } else if attempt - 1u32 > 10u32 { 10u32 } else { attempt - 1u32 }
+    let scaled = policy.base_backoff_ms.saturating_mul(1u64 << shift)
+    let capped = if scaled > policy.max_backoff_ms { policy.max_backoff_ms } else { scaled }
+    let rem = budget.remaining_ms(now_ms)
+    if rem == 0u64 {
+        return .StopDeadlineExceeded
+    }
+    let delay = if capped < rem { capped } else { rem - 1u64 }
+    .RetryAfterMs(delay)
+}
+
+/// Explicit single-owner transfer token across nodes (`@linear`: cannot copy or drop).
+@linear
+pub struct OwnershipToken {
+    pub resource_id: u64,
+    pub epoch: u64,
+    pub owner_node: u32,
+    pub lease_until_ms: u64,
+}
+
+@copy
+pub struct FencingCheck {
+    pub expected_epoch: u64,
+    pub current_owner: u32,
+}
+
+@copy
+pub enum OwnershipError {
+    EpochExhausted,
+}
+
+impl OwnershipToken {
+    @no_alloc
+    pub fn mint(resource_id: u64, owner_node: u32, lease_until_ms: u64) -> OwnershipToken {
+        OwnershipToken { resource_id, epoch: 1u64, owner_node, lease_until_ms }
+    }
+
+    @no_alloc
+    pub fn transfer_to(
+        take self,
+        new_owner: u32,
+        next_lease_until_ms: u64,
+    ) -> Result<OwnershipToken, OwnershipError> {
+        let OwnershipToken { resource_id, epoch, owner_node: _, lease_until_ms: _ } = self
+        if epoch == 18446744073709551615u64 {
+            return Err(.EpochExhausted)
+        }
+        Ok(OwnershipToken {
+            resource_id,
+            epoch: epoch + 1u64,
+            owner_node: new_owner,
+            lease_until_ms: next_lease_until_ms,
+        })
+    }
+
+    @no_alloc
+    pub fn verify_fence(self, expected_epoch: u64, expected_owner: u32, now_ms: u64) -> bool {
+        self.epoch == expected_epoch &&
+            self.owner_node == expected_owner &&
+            now_ms < self.lease_until_ms
+    }
+
+    @no_alloc
+    pub fn release(take self) -> u64 {
+        let OwnershipToken { resource_id: _, epoch, owner_node: _, lease_until_ms: _ } = self
+        epoch
+    }
+}
+
+@copy
+pub enum DedupOutcome {
+    Fresh,
+    Replay(u32, i64),
+    Conflict,
+    Expired,
+}
+
+@copy
+struct DedupSlot {
+    active: bool,
+    key_hash: u64,
+    payload_hash: u64,
+    committed_at_ms: u64,
+    code: u32,
+    total_cents: i64,
+}
+
+/// Bounded deduplication ring with an explicit retention window.
+@copy
+pub struct DedupRing16 {
+    slots: [DedupSlot; 16],
+    retention_window_ms: u64,
+    next_evict: usize,
+    compacted_cutoff_ms: u64,
+}
+
+impl DedupRing16 {
+    @no_alloc
+    pub fn new(retention_window_ms: u64) -> DedupRing16 {
+        let empty = DedupSlot {
+            active: false,
+            key_hash: 0u64,
+            payload_hash: 0u64,
+            committed_at_ms: 0u64,
+            code: 0u32,
+            total_cents: 0i64,
+        }
+        DedupRing16 {
+            slots: [empty; 16],
+            retention_window_ms,
+            next_evict: 0usize,
+            compacted_cutoff_ms: 0u64,
+        }
+    }
+
+    @no_alloc
+    pub fn lookup(
+        self,
+        key_hash: u64,
+        payload_hash: u64,
+        client_created_ms: u64,
+        now_ms: u64,
+    ) -> DedupOutcome {
+        for i in 0usize..16usize {
+            let s = self.slots[i]
+            if s.active && s.key_hash == key_hash {
+                if now_ms >= s.committed_at_ms.saturating_add(self.retention_window_ms) {
+                    return .Expired
+                }
+                if s.payload_hash == payload_hash {
+                    return .Replay(s.code, s.total_cents)
+                }
+                return .Conflict
+            }
+        }
+        if self.compacted_cutoff_ms > 0u64 && client_created_ms < self.compacted_cutoff_ms {
+            return .Expired
+        }
+        .Fresh
+    }
+
+    @no_alloc
+    pub fn record(
+        mut self,
+        key_hash: u64,
+        payload_hash: u64,
+        now_ms: u64,
+        code: u32,
+        total_cents: i64,
+    ) {
+        let idx = self.next_evict
+        let old = self.slots[idx]
+        if old.active {
+            let cutoff = old.committed_at_ms.saturating_add(1u64)
+            if cutoff > self.compacted_cutoff_ms {
+                self.compacted_cutoff_ms = cutoff
+            }
+        }
+        self.slots[idx] = DedupSlot {
+            active: true,
+            key_hash,
+            payload_hash,
+            committed_at_ms: now_ms,
+            code,
+            total_cents,
+        }
+        self.next_evict = (idx + 1usize) % 16usize
+    }
+}
+
+@copy
+pub struct StreamState {
+    pub stream_id: u64,
+    pub next_seq: u64,
+    pub closed: bool,
+}
+
+@copy
+pub enum StreamError {
+    StreamClosed,
+    OutOfOrderSeq,
+}
+
+impl StreamState {
+    @no_alloc
+    pub fn open(stream_id: u64) -> StreamState {
+        StreamState { stream_id, next_seq: 0u64, closed: false }
+    }
+
+    @no_alloc
+    pub fn accept(mut self, seq: u64, flags: u8) -> Result<(), StreamError> {
+        if self.closed {
+            return Err(.StreamClosed)
+        }
+        if seq != self.next_seq {
+            return Err(.OutOfOrderSeq)
+        }
+        self.next_seq = self.next_seq.saturating_add(1u64)
+        if (flags & (STREAM_FLAG_END | STREAM_FLAG_CANCEL | STREAM_FLAG_ERROR)) != 0u8 {
+            self.closed = true
+        }
+        Ok(())
+    }
+}
+
+test "srp2 header round-trip, checksum tamper, and schema compat" {
+    let hdr = Srp2Header {
+        kind: .UnaryRequest,
+        version: SchemaVersion { major: SRP2_SCHEMA_MAJOR, minor: 1u16 },
+        flags: 0x00000003u32,
+        trace_id: 0x1122334455667788u64,
+        span_id: 42u64,
+        deadline_ms: 5000u64,
+        payload_len: 128u32,
+        checksum: 0u32,
+    }
+    let mut buf = [0u8; 48]
+    let n = encode_header(hdr, 1024u32, mut buf)?
+    assert n == SRP2_HEADER_LEN
+    let dec = decode_header(buf, 1024u32)?
+    assert dec.trace_id == 0x1122334455667788u64
+    assert dec.span_id == 42u64
+    assert dec.version.major == 2u16 && dec.version.minor == 1u16
+
+    check_schema_compat(dec.version, SchemaVersion { major: 2u16, minor: 0u16 }, dec.flags, 0u32)?
+    match check_schema_compat(
+        SchemaVersion { major: 3u16, minor: 0u16 },
+        SchemaVersion { major: 2u16, minor: 0u16 },
+        0u32,
+        0u32,
+    ) {
+        Err(.MajorMismatch) => { assert true },
+        _ => { assert false },
+    }
+    match check_schema_compat(
+        SchemaVersion { major: 2u16, minor: 0u16 },
+        SchemaVersion { major: 2u16, minor: 0u16 },
+        0x00010000u32,
+        0u32,
+    ) {
+        Err(.UnknownRequiredFeature) => { assert true },
+        _ => { assert false },
+    }
+
+    // Flip one bit -> checksum mismatch.
+    buf[20] = buf[20] ^ 1u8
+    match decode_header(buf, 1024u32) {
+        Err(.ChecksumMismatch) => { assert true },
+        _ => { assert false },
+    }
+}
+
+test "retry policy refuses non-idempotent post-send and bounds by deadline" {
+    let policy = RetryPolicy { max_attempts: 3u32, base_backoff_ms: 10u64, max_backoff_ms: 50u64 }
+    let budget = DeadlineBudget { deadline_ms: 1000u64, cancelled: false }
+
+    match decide_retry(policy, .NonIdempotent, false, .AmbiguousAfterSend, 1u32, 100u64, budget) {
+        .StopUnsafeNonIdempotent => { assert true },
+        _ => { assert false },
+    }
+    match decide_retry(policy, .NonIdempotent, false, .DisconnectedBeforeSend, 1u32, 100u64, budget) {
+        .RetryAfterMs(10u64) => { assert true },
+        _ => { assert false },
+    }
+    match decide_retry(policy, .IdempotentWrite, false, .Reset, 1u32, 100u64, budget) {
+        .StopUnsafeNonIdempotent => { assert true },
+        _ => { assert false },
+    }
+    match decide_retry(policy, .IdempotentWrite, true, .Reset, 2u32, 100u64, budget) {
+        .RetryAfterMs(20u64) => { assert true },
+        _ => { assert false },
+    }
+    match decide_retry(policy, .IdempotentRead, true, .Reset, 3u32, 100u64, budget) {
+        .StopExhausted => { assert true },
+        _ => { assert false },
+    }
+    let child = budget.derive_child(5000u64)
+    assert child.deadline_ms == 1000u64
+    let trace = TraceContext { trace_id: 99u64, span_id: 1u64, parent_span_id: 0u64, sampled: true }
+    let c = trace.child(2u64)
+    assert c.trace_id == 99u64 && c.parent_span_id == 1u64 && c.span_id == 2u64
+}
+
+test "linear ownership transfer, dedup window expiry, and stream monotonicity" {
+    let tok = OwnershipToken.mint(7u64, 1u32, 500u64)
+    assert tok.verify_fence(1u64, 1u32, 100u64)
+    assert !tok.verify_fence(1u64, 2u32, 100u64)
+    let moved = tok.transfer_to(2u32, 900u64)?
+    assert moved.verify_fence(2u64, 2u32, 600u64)
+    assert !moved.verify_fence(1u64, 1u32, 600u64)
+    assert moved.release() == 2u64
+
+    let maxed = OwnershipToken {
+        resource_id: 8u64,
+        epoch: 18446744073709551615u64,
+        owner_node: 1u32,
+        lease_until_ms: 900u64,
+    }
+    match maxed.transfer_to(2u32, 1000u64) {
+        Err(.EpochExhausted) => { assert true },
+        Ok(t) => {
+            let _ = t.release()
+            assert false
+        },
+    }
+
+    let mut dedup = DedupRing16.new(1000u64)
+    dedup.record(11u64, 22u64, 100u64, 1u32, 1750i64)
+    match dedup.lookup(11u64, 22u64, 100u64, 200u64) {
+        .Replay(1u32, 1750i64) => { assert true },
+        _ => { assert false },
+    }
+    match dedup.lookup(11u64, 99u64, 100u64, 200u64) {
+        .Conflict => { assert true },
+        _ => { assert false },
+    }
+    match dedup.lookup(11u64, 22u64, 100u64, 1100u64) {
+        .Expired => { assert true },
+        _ => { assert false },
+    }
+
+    let mut st = StreamState.open(5u64)
+    st.accept(0u64, 0u8)?
+    match st.accept(2u64, 0u8) {
+        Err(.OutOfOrderSeq) => { assert true },
+        _ => { assert false },
+    }
+    st.accept(1u64, STREAM_FLAG_END)?
+    match st.accept(2u64, 0u8) {
+        Err(.StreamClosed) => { assert true },
+        _ => { assert false },
+    }
+}
