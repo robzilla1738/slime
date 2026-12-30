@@ -787,6 +787,16 @@
    "open": "a Mac run of the repaired base. Hosted Mac runners cover most of it",
    "reviewer": "cedar"
   },
+  "S04": {
+   "at": "2026-12-30T15:40:48Z",
+   "author": "s04-builder",
+   "commit": "1201c701296c784d73f0e0f99cfede5be64a6579",
+   "evidence": "docs/v0.1.0/evidence/orders/S04/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Raised bar (draft E01) partially uncompleted: C/Rust runtime layer proven (1M parked C 213.99 MiB / 333-341 MiB max RSS, 1M timers, 1M chain, 2.54-5.95 ns switch, Linux 100k fibers 4,556.6 B/fiber, 4,400 live loopback streams, parked_readers.py 256/4,095, SIGUSR1 wake hook, Rust 500k parked 45.78 MiB, ASan+LSan+UBSan/TSan clean at 100k --max-tasks 100000 --fibers 256). Still missing/unrun: compiler growable heap-frame lowering in slime-lower/LLVM/Cranelift, Wasm task parking & VM/JIT/native/Wasm same-program parity, 100k live sockets multi-host, Rust 1M parked test, Windows MSVC run, and scorecard A01-A03/A05/A07-A09/A19/A22 campaigns (also note README.md:142 sanitizer 1M wording vs 100k actual, Round 2 full 1M/parked_readers/ci_perf_guard not rerun, and README.md:83 stale 4/4 vs 7/7). For owner decision / follow-up PR.",
+   "reviewer": "s04-reviewer",
+   "second": "s04-second-reviewer"
+  },
   "S05": {
    "at": "2026-12-30T15:39:03Z",
    "author": "s05-builder",
@@ -822,34 +832,5 @@
    "reviewer": "y01-reviewer"
   }
  },
- "review": {
-  "S04": {
-   "agent": "s04-builder",
-   "branch": "v0.1.0/work/S04-scale-scopes-without-a-memory-cliff",
-   "commit": "5b0a3e645bc0265a2f49a35939d14c75c88d3b00",
-   "evidence": "docs/v0.1.0/evidence/orders/S04/README.md",
-   "since": "2026-12-30T14:40:09Z",
-   "submitted": "2026-12-30T15:32:15Z",
-   "writes": [
-    "bench/v010",
-    "crates/slime-cranelift/src/trampoline/fiber.rs",
-    "crates/slime-mir/src/trusted/mod.rs",
-    "crates/slime-tasks/src/frame.rs",
-    "crates/slime-tasks/src/lib.rs",
-    "crates/slime-tasks/src/scheduler.rs",
-    "crates/slime-tasks/src/sync.rs",
-    "crates/slime-tasks/tests/s04_proof_first.rs",
-    "crates/slime-tasks/tests/s04_scale_and_fairness.rs",
-    "docs/v0.1.0/evidence/orders/S04",
-    "runtime/contracts/check_contracts.py",
-    "runtime/slime-rt-io/parts/slime_net_v1",
-    "runtime/slime-rt-io/slime_cap_net.c",
-    "runtime/slime-rt-io/slime_io_v1.h",
-    "runtime/slime-rt-io/slime_net_v1.c",
-    "runtime/slime-rt-io/tests/s04_stream_scaling.c",
-    "runtime/slime-rt-tasks",
-    "runtime/slime_runtime_contracts.h"
-   ]
-  }
- }
+ "review": {}
 }
