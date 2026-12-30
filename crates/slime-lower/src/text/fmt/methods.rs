@@ -81,9 +81,15 @@ impl MirLowerCtx<'_> {
                 }
                 Ty::Float(ft) => {
                     let val = self.lower_expr(bc, &arg.value);
-                    let op = self.freeze_call_operand(bc, val, span);
+                    let raw = self.freeze_call_operand(bc, val, span);
+                    let (op, is_f64) = match ft {
+                        FloatTy::F16 => (self.half_to_f64(bc, false, raw, span), true),
+                        FloatTy::Bf16 => (self.half_to_f64(bc, true, raw, span), true),
+                        FloatTy::F32 => (raw, false),
+                        FloatTy::F64 => (raw, true),
+                    };
                     let mut sink = ByteSink::Print;
-                    sink.push_float(self, bc, op, ft == FloatTy::F64, FormatSpec::default(), span);
+                    sink.push_float(self, bc, op, is_f64, FormatSpec::default(), span);
                     if newline {
                         bc.emit(Statement::Print {
                             format: slime_mir::PrintFormat::Empty,
@@ -788,6 +794,33 @@ impl MirLowerCtx<'_> {
                     sink.push_slice(bc, &Place::local(view), span);
                 }
             }
+            Ty::Wrapping(inner) | Ty::Saturating(inner) => {
+                self.emit_fmt_place(bc, place, inner, spec, sink, span, depth + 1);
+            }
+            Ty::Decimal => {
+                let (etid, _) = self.buffer_type(&Ty::String);
+                let s_op = self.dec_to_string(bc, Operand::Copy(place.clone()), span);
+                let buf = bc.value_local(s_op, Type::Table(etid), span);
+                let view = self.buffer_view(bc, Place::local(buf), false, span);
+                sink.push_slice(bc, &Place::local(view), span);
+                bc.emit(Statement::Drop { place: Place::local(buf), span });
+            }
+            Ty::BigInt => {
+                let (etid, _) = self.buffer_type(&Ty::String);
+                let s_op = self.bi_to_string(bc, Operand::Copy(place.clone()), span);
+                let buf = bc.value_local(s_op, Type::Table(etid), span);
+                let view = self.buffer_view(bc, Place::local(buf), false, span);
+                sink.push_slice(bc, &Place::local(view), span);
+                bc.emit(Statement::Drop { place: Place::local(buf), span });
+            }
+            Ty::Int(it @ (IntTy::I128 | IntTy::U128)) => {
+                let (etid, _) = self.buffer_type(&Ty::String);
+                let s_op = self.w128_to_string(bc, Operand::Copy(place.clone()), *it == IntTy::I128, span);
+                let buf = bc.value_local(s_op, Type::Table(etid), span);
+                let view = self.buffer_view(bc, Place::local(buf), false, span);
+                sink.push_slice(bc, &Place::local(view), span);
+                bc.emit(Statement::Drop { place: Place::local(buf), span });
+            }
             Ty::Int(it) => {
                 let val = Operand::Copy(place.clone());
                 let is_64 = matches!(it, IntTy::I64 | IntTy::U64)
@@ -871,11 +904,16 @@ impl MirLowerCtx<'_> {
                 }
             }
             Ty::Float(ft) => {
-                let is_f64 = *ft == FloatTy::F64;
+                let (op, is_f64) = match *ft {
+                    FloatTy::F16 => (self.half_to_f64(bc, false, Operand::Copy(place.clone()), span), true),
+                    FloatTy::Bf16 => (self.half_to_f64(bc, true, Operand::Copy(place.clone()), span), true),
+                    FloatTy::F32 => (Operand::Copy(place.clone()), false),
+                    FloatTy::F64 => (Operand::Copy(place.clone()), true),
+                };
                 if spec.has_layout() {
                     self.emit_float_layout(
                         bc,
-                        Operand::Copy(place.clone()),
+                        op,
                         if is_f64 { Type::F64 } else { Type::F32 },
                         spec,
                         sink,
@@ -883,7 +921,7 @@ impl MirLowerCtx<'_> {
                     );
                     return;
                 }
-                sink.push_float(self, bc, Operand::Copy(place.clone()), is_f64, spec, span);
+                sink.push_float(self, bc, op, is_f64, spec, span);
             }
             Ty::Vec(_, n) => {
                 sink.push_lit(bc, "vec(", span);

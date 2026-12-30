@@ -149,7 +149,7 @@ impl Checker<'_> {
                             }
                         }
                         match r {
-                            Ty::Int(_) | Ty::Float(_) | Ty::Vec(_, _) | Ty::Error | Ty::Never => r,
+                            Ty::Int(_) | Ty::Float(_) | Ty::Vec(_, _) | Ty::Wrapping(_) | Ty::Saturating(_) | Ty::Decimal | Ty::BigInt | Ty::Error | Ty::Never => r,
                             Ty::Infer(v) if matches!(v.kind, InferKind::Int | InferKind::Float | InferKind::General) => r,
                             _ => {
                                 self.diagnostics.push(

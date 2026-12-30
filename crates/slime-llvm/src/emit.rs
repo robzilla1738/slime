@@ -43,7 +43,7 @@ pub(crate) use ops::module::emit_module_inner;
 pub(crate) use ops::slow_loop::{
     analyze_slow_loop_outline, SlowLoopOutline,
 };
-pub(crate) use ops::{view, wrapping_fold};
+pub(crate) use ops::{overflow_elide, view, wrapping_fold};
 pub(crate) use profile::recording_ir;
 pub(crate) use profile::record_sites;
 pub(crate) use runtime::allocator::{

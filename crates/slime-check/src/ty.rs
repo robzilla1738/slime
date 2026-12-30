@@ -43,6 +43,8 @@ pub enum IntTy {
     I32,
     /// `i64`
     I64,
+    /// `i128`
+    I128,
     /// `isize`
     Isize,
     /// `u8`
@@ -53,6 +55,8 @@ pub enum IntTy {
     U32,
     /// `u64`
     U64,
+    /// `u128`
+    U128,
     /// `usize`
     Usize,
 }
@@ -91,6 +95,7 @@ impl IntTy {
                 slime_hir::PointerWidth::W64 => 64,
             },
             IntTy::I64 | IntTy::U64 => 64,
+            IntTy::I128 | IntTy::U128 => 128,
         }
     }
 
@@ -101,18 +106,20 @@ impl IntTy {
             Self::I16 => "i16",
             Self::I32 => "i32",
             Self::I64 => "i64",
+            Self::I128 => "i128",
             Self::Isize => "isize",
             Self::U8 => "u8",
             Self::U16 => "u16",
             Self::U32 => "u32",
             Self::U64 => "u64",
+            Self::U128 => "u128",
             Self::Usize => "usize",
         }
     }
 
     /// Returns `true` if this integer type is signed.
     pub const fn is_signed(self) -> bool {
-        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::Isize)
+        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::I128 | Self::Isize)
     }
 
     /// Parses an integer literal suffix.
@@ -122,11 +129,13 @@ impl IntTy {
             "i16" => Self::I16,
             "i32" => Self::I32,
             "i64" => Self::I64,
+            "i128" => Self::I128,
             "isize" => Self::Isize,
             "u8" => Self::U8,
             "u16" => Self::U16,
             "u32" => Self::U32,
             "u64" => Self::U64,
+            "u128" => Self::U128,
             "usize" => Self::Usize,
             _ => return None,
         })
@@ -136,6 +145,10 @@ impl IntTy {
 /// Floating-point primitive widths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FloatTy {
+    /// `f16` (IEEE-754 binary16)
+    F16,
+    /// `bf16` (bfloat16)
+    Bf16,
     /// `f32`
     F32,
     /// `f64`
@@ -146,6 +159,8 @@ impl FloatTy {
     /// Returns the Slime surface name.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::F16 => "f16",
+            Self::Bf16 => "bf16",
             Self::F32 => "f32",
             Self::F64 => "f64",
         }
@@ -154,6 +169,8 @@ impl FloatTy {
     /// Parses a float literal suffix.
     pub fn from_suffix(s: &str) -> Option<Self> {
         match s {
+            "f16" => Some(Self::F16),
+            "bf16" => Some(Self::Bf16),
             "f32" => Some(Self::F32),
             "f64" => Some(Self::F64),
             _ => None,
@@ -464,6 +481,14 @@ pub enum Ty {
     Tuple(Vec<Ty>),
     /// Range `start..end` / `start..=end`.
     Range(Box<Ty>),
+    /// Explicit modular wrapping integer wrapper `Wrapping<T>`.
+    Wrapping(Box<Ty>),
+    /// Explicit clamping saturating integer wrapper `Saturating<T>`.
+    Saturating(Box<Ty>),
+    /// Exact base-10 fixed-scale money type `Decimal`.
+    Decimal,
+    /// Arbitrary-precision signed integer `BigInt`.
+    BigInt,
     /// Function/closure signature.
     Fn {
         /// Parameter modes and types.
@@ -555,12 +580,16 @@ impl Ty {
             BuiltinSym::I16 => Self::Int(IntTy::I16),
             BuiltinSym::I32 => Self::Int(IntTy::I32),
             BuiltinSym::I64 => Self::Int(IntTy::I64),
+            BuiltinSym::I128 => Self::Int(IntTy::I128),
             BuiltinSym::Isize => Self::Int(IntTy::Isize),
             BuiltinSym::U8 => Self::Int(IntTy::U8),
             BuiltinSym::U16 => Self::Int(IntTy::U16),
             BuiltinSym::U32 => Self::Int(IntTy::U32),
             BuiltinSym::U64 => Self::Int(IntTy::U64),
+            BuiltinSym::U128 => Self::Int(IntTy::U128),
             BuiltinSym::Usize => Self::Int(IntTy::Usize),
+            BuiltinSym::F16 => Self::Float(FloatTy::F16),
+            BuiltinSym::Bf16 => Self::Float(FloatTy::Bf16),
             BuiltinSym::F32 => Self::Float(FloatTy::F32),
             BuiltinSym::F64 => Self::Float(FloatTy::F64),
             BuiltinSym::Char => Self::Char,
@@ -600,6 +629,10 @@ impl Ty {
             BuiltinSym::Ptr => Self::Ptr(Box::new(arg0(Self::Error))),
             BuiltinSym::MutPtr => Self::MutPtr(Box::new(arg0(Self::Error))),
             BuiltinSym::Secret => Self::Secret(Box::new(arg0(Self::Error))),
+            BuiltinSym::Wrapping => Self::Wrapping(Box::new(arg0(Self::Error))),
+            BuiltinSym::Saturating => Self::Saturating(Box::new(arg0(Self::Error))),
+            BuiltinSym::Decimal => Self::Decimal,
+            BuiltinSym::BigInt => Self::BigInt,
             BuiltinSym::Stored => arg0(Self::Error),
             BuiltinSym::Chan => Self::Chan(Box::new(arg0(Self::Error))),
             BuiltinSym::RecvState => Self::RecvState(Box::new(arg0(Self::Error))),
@@ -723,6 +756,10 @@ impl Ty {
             Self::Ptr(t) => format!("Ptr<{}>", t.display(hir)),
             Self::MutPtr(t) => format!("MutPtr<{}>", t.display(hir)),
             Self::Secret(t) => format!("Secret<{}>", t.display(hir)),
+            Self::Wrapping(t) => format!("Wrapping<{}>", t.display(hir)),
+            Self::Saturating(t) => format!("Saturating<{}>", t.display(hir)),
+            Self::Decimal => "Decimal".to_owned(),
+            Self::BigInt => "BigInt".to_owned(),
             Self::Chan(t) => format!("Chan<{}>", t.display(hir)),
             Self::RecvState(t) => format!("RecvState<{}>", t.display(hir)),
             Self::SendOwnedResult(t) => format!("SendOwnedResult<{}>", t.display(hir)),
@@ -832,8 +869,11 @@ impl Ty {
             | Self::ComptimeVariant
             | Self::Ptr(_)
             | Self::MutPtr(_)
+            | Self::Decimal
             | Self::Error => true,
             Self::Option(t)
+            | Self::Wrapping(t)
+            | Self::Saturating(t)
             | Self::RecvState(t)
             | Self::SendOwnedResult(t)
             | Self::RecvWaitResult(t)
@@ -869,6 +909,7 @@ impl Ty {
             | Self::Shared(_)
             | Self::Box(_)
             | Self::Secret(_)
+            | Self::BigInt
             | Self::Chan(_)
             | Self::BuiltinHandle(_)
             | Self::WaitEvent(_)
@@ -1097,6 +1138,8 @@ impl TypeCtx {
             | Ty::Ptr(t)
             | Ty::MutPtr(t)
             | Ty::Secret(t)
+            | Ty::Wrapping(t)
+            | Ty::Saturating(t)
             | Ty::Chan(t)
             | Ty::RecvState(t)
             | Ty::SendOwnedResult(t)
@@ -1204,6 +1247,8 @@ impl TypeCtx {
             (Ty::Ptr(a), Ty::Ptr(b)) => self.unify(a, b),
             (Ty::MutPtr(a), Ty::MutPtr(b)) => self.unify(a, b),
             (Ty::Secret(a), Ty::Secret(b)) => self.unify(a, b),
+            (Ty::Wrapping(a), Ty::Wrapping(b)) => self.unify(a, b),
+            (Ty::Saturating(a), Ty::Saturating(b)) => self.unify(a, b),
             (Ty::Chan(a), Ty::Chan(b)) => self.unify(a, b),
             (Ty::RecvState(a), Ty::RecvState(b)) => self.unify(a, b),
             (Ty::SendOwnedResult(a), Ty::SendOwnedResult(b)) => self.unify(a, b),
@@ -1379,34 +1424,13 @@ impl TypeCtx {
                 Slot::Int(_) | Slot::Float(_) => false,
                 Slot::Parent(_) => unreachable!("root cannot have a parent"),
             },
-            Ty::TypeRef(t)
-            | Ty::Option(t)
-            | Ty::VecList(t)
-            | Ty::Table(t)
-            | Ty::Columns(t)
-            | Ty::ColumnsView { elem: t, .. }
-            | Ty::Id(t)
-            | Ty::Set(t)
-            | Ty::Tape(t)
-            | Ty::DiffWitness(t)
-            | Ty::Owned(t)
-            | Ty::Shared(t)
-            | Ty::Box(t)
-            | Ty::Ptr(t)
-            | Ty::MutPtr(t)
-            | Ty::Secret(t)
-            | Ty::Chan(t)
-            | Ty::RecvState(t)
-            | Ty::SendOwnedResult(t)
-            | Ty::RecvWaitResult(t)
-            | Ty::SendWaitResult(t)
-            | Ty::WaitEvent(t)
-            | Ty::Lock(t)
-            | Ty::Iter(t)
-            | Ty::Slice(t)
-            | Ty::View(t)
-            | Ty::MutView(t)
-            | Ty::Range(t) => self.occurs(var_id, t),
+            Ty::TypeRef(t) | Ty::Option(t) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t)
+            | Ty::ColumnsView { elem: t, .. } | Ty::Id(t) | Ty::Set(t) | Ty::Tape(t)
+            | Ty::DiffWitness(t) | Ty::Owned(t) | Ty::Shared(t) | Ty::Box(t) | Ty::Ptr(t)
+            | Ty::MutPtr(t) | Ty::Secret(t) | Ty::Wrapping(t) | Ty::Saturating(t) | Ty::Chan(t)
+            | Ty::RecvState(t) | Ty::SendOwnedResult(t) | Ty::RecvWaitResult(t)
+            | Ty::SendWaitResult(t) | Ty::WaitEvent(t) | Ty::Lock(t) | Ty::Iter(t)
+            | Ty::Slice(t) | Ty::View(t) | Ty::MutView(t) | Ty::Range(t) => self.occurs(var_id, t),
             Ty::Array(t, len) => {
                 matches!(len, Some(ConstLen::Infer(v)) if self.occurs(var_id, &Ty::Infer(*v))) || self.occurs(var_id, t)
             }
@@ -1445,23 +1469,18 @@ pub fn builtin_method_owner(ty: &Ty) -> Option<(BuiltinSym, Vec<Ty>)> {
         Ty::Str => (BuiltinSym::Str, Vec::new()),
         Ty::Bool => (BuiltinSym::Bool, Vec::new()),
         Ty::Char => (BuiltinSym::Char, Vec::new()),
-        Ty::Int(i) => (
-            match i {
-                IntTy::I8 => BuiltinSym::I8,
-                IntTy::I16 => BuiltinSym::I16,
-                IntTy::I32 => BuiltinSym::I32,
-                IntTy::I64 => BuiltinSym::I64,
-                IntTy::Isize => BuiltinSym::Isize,
-                IntTy::U8 => BuiltinSym::U8,
-                IntTy::U16 => BuiltinSym::U16,
-                IntTy::U32 => BuiltinSym::U32,
-                IntTy::U64 => BuiltinSym::U64,
-                IntTy::Usize => BuiltinSym::Usize,
-            },
-            Vec::new(),
-        ),
-        Ty::Float(FloatTy::F32) => (BuiltinSym::F32, Vec::new()),
-        Ty::Float(FloatTy::F64) => (BuiltinSym::F64, Vec::new()),
+        Ty::Int(i) => (match i {
+            IntTy::I8 => BuiltinSym::I8, IntTy::I16 => BuiltinSym::I16,
+            IntTy::I32 => BuiltinSym::I32, IntTy::I64 => BuiltinSym::I64,
+            IntTy::I128 => BuiltinSym::I128, IntTy::Isize => BuiltinSym::Isize,
+            IntTy::U8 => BuiltinSym::U8, IntTy::U16 => BuiltinSym::U16,
+            IntTy::U32 => BuiltinSym::U32, IntTy::U64 => BuiltinSym::U64,
+            IntTy::U128 => BuiltinSym::U128, IntTy::Usize => BuiltinSym::Usize,
+        }, Vec::new()),
+        Ty::Float(f) => (match f {
+            FloatTy::F16 => BuiltinSym::F16, FloatTy::Bf16 => BuiltinSym::Bf16,
+            FloatTy::F32 => BuiltinSym::F32, FloatTy::F64 => BuiltinSym::F64,
+        }, Vec::new()),
         Ty::Vec(VecElem::F32, 2) => (BuiltinSym::Vec2f, Vec::new()),
         Ty::Vec(VecElem::F32, 3) => (BuiltinSym::Vec3f, Vec::new()),
         Ty::Vec(VecElem::F32, 4) => (BuiltinSym::Vec4f, Vec::new()),

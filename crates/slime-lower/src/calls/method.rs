@@ -98,18 +98,26 @@ impl<'a> MirLowerCtx<'a> {
         if matches!(self.check.expr_types.get(&base.id), Some(Ty::Range(_))) && matches!(method, "rev" | "step_by") {
             return self.adapt_range(bc, base, args.first().map(|a| &a.value), span);
         }
-        if method == "try_from" && args.len() == 1 {
-            if let Some(Ty::Option(dst)) = self.check.expr_types.get(&call_hir_id).cloned() {
-                if matches!(*dst, Ty::Int(_)) && matches!(self.check.expr_types.get(&base.id), Some(Ty::TypeRef(_))) {
-                    return self.try_integer(bc, &args[0].value, &dst, span);
-                }
-            }
+        if let Some(value) = self.lower_numeric_static(bc, base, method, args, call_hir_id, span) {
+            return value;
         }
         if method == "from_bits"
             && args.len() == 1
             && matches!(self.check.expr_types.get(&base.id), Some(Ty::TypeRef(_)))
         {
             match self.check.expr_types.get(&call_hir_id) {
+                Some(Ty::Float(FloatTy::F16 | FloatTy::Bf16)) => {
+                    let val = self.lower_expr(bc, &args[0].value);
+                    return bc.value(
+                        Type::U32,
+                        Rvalue::BinaryOp {
+                            op: BinOp::BitAnd,
+                            lhs: val,
+                            rhs: Operand::Const(ConstValue::U32(0xffff)),
+                        },
+                        span,
+                    );
+                }
                 Some(Ty::Float(FloatTy::F32)) => {
                     let val = self.lower_expr(bc, &args[0].value);
                     return emit_cast(bc, CastKind::BitsToF32, val, Type::F32, span);
@@ -1145,6 +1153,9 @@ impl<'a> MirLowerCtx<'a> {
         // Vector, wrapping, saturating, checked, math, and Option/Result instance methods.
         // Share comparison semantics and left-to-right evaluation with the
         // free functions, including when a later argument mutates the receiver.
+        if let Some(value) = self.lower_numeric_instance(bc, base, method, args, span) {
+            return value;
+        }
         if matches!(self.check.expr_types.get(&base.id), Some(Ty::Int(_) | Ty::Float(_))) {
             if let Some(sym @ (BuiltinSym::FnMin | BuiltinSym::FnMax | BuiltinSym::FnClamp
                 | BuiltinSym::FnAsin | BuiltinSym::FnAcos | BuiltinSym::FnAtan
@@ -1162,9 +1173,15 @@ impl<'a> MirLowerCtx<'a> {
         }
         if rty.is_int() && args.is_empty() {
             if let Some((dst, mode)) = IntTy::conversion(method) {
+                if matches!(dst, IntTy::I128 | IntTy::U128) {
+                    return self.w128_from_scalar(bc, recv, rty, dst == IntTy::I128, mode, span);
+                }
                 let target = self.lower_checked_ty(&Ty::Int(dst));
                 return numeric::integer_cast(bc, recv, rty, target, dst, mode, span);
             }
+        }
+        if let Some(value) = self.lower_int_method(bc, method, base, recv.clone(), args, span) {
+            return value;
         }
         match (method, &rty) {
             ("to_u32", Type::F32) => return emit_cast(bc, CastKind::F32ToU32Checked, recv, Type::U32, span),
@@ -1306,71 +1323,6 @@ impl<'a> MirLowerCtx<'a> {
                 });
                 return Operand::Copy(Place::local(tmp));
             }
-            ("wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add" | "saturating_sub" | "saturating_mul", t) if t.is_int() => {
-                let lhs = bc.value(rty.clone(), Rvalue::Use(recv), span);
-                let rhs = self.lower_expr(bc, &args[0].value);
-                let op = match method {
-                    "wrapping_add" => BinOp::WrapAdd,
-                    "wrapping_sub" => BinOp::WrapSub,
-                    "wrapping_mul" => BinOp::WrapMul,
-                    "saturating_add" => BinOp::SatAdd,
-                    "saturating_sub" => BinOp::SatSub,
-                    _ => BinOp::SatMul,
-                };
-                let result = bc.value(rty.clone(), Rvalue::BinaryOp { op, lhs, rhs }, span);
-                let source = self.check.expr_types.get(&base.id);
-                if method.starts_with("wrapping_") {
-                    return wrap_to_source_width(bc, source, result, span);
-                }
-                let (min, max) = match source {
-                    Some(Ty::Int(IntTy::U8)) => (ConstValue::U32(0), ConstValue::U32(u8::MAX.into())),
-                    Some(Ty::Int(IntTy::U16)) => (ConstValue::U32(0), ConstValue::U32(u16::MAX.into())),
-                    Some(Ty::Int(IntTy::I8)) => (ConstValue::I32(i8::MIN.into()), ConstValue::I32(i8::MAX.into())),
-                    Some(Ty::Int(IntTy::I16)) => (ConstValue::I32(i16::MIN.into()), ConstValue::I32(i16::MAX.into())),
-                    _ => return result,
-                };
-                return emit_clamp(bc, rty, result, Operand::Const(min), Operand::Const(max), span);
-            }
-            ("wrapping_shl" | "wrapping_shr", t) if t.is_int() => {
-                let lhs = bc.value(rty.clone(), Rvalue::Use(recv), span);
-                let count = self.lower_expr(bc, &args[0].value);
-                let source = self.check.expr_types.get(&base.id);
-                let bits = narrow_width(source).unwrap_or_else(|| rty.int_bit_width().expect("integer"));
-                let masked = bc.value(Type::U32, Rvalue::BinaryOp {
-                    op: BinOp::BitAnd, lhs: count, rhs: Operand::Const(ConstValue::U32(bits - 1)),
-                }, span);
-                let op = if method == "wrapping_shl" { BinOp::Shl } else { BinOp::Shr };
-                let result = bc.value(rty.clone(), Rvalue::BinaryOp { op, lhs, rhs: masked }, span);
-                return wrap_to_source_width(bc, source, result, span);
-            }
-            ("wrapping_neg", t) if t.is_int() => {
-                let result = bc.value(rty, Rvalue::UnaryOp { op: UnOp::WrapNeg, operand: recv }, span);
-                return wrap_to_source_width(bc, self.check.expr_types.get(&base.id), result, span);
-            }
-            ("checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem", t) if t.is_int() => {
-                let lhs = bc.value(rty.clone(), Rvalue::Use(recv), span);
-                let rhs = self.lower_expr(bc, &args[0].value);
-                let eid = self.ensure_option_enum(rty.clone());
-                let source = self.check.expr_types.get(&base.id);
-                let (value, invalid) = emit_fallible_integer(bc, method, rty, source, lhs, rhs, span);
-                let narrow = wrap_to_source_width(bc, source, value.clone(), span);
-                let invalid = if narrow == value {
-                    invalid
-                } else {
-                    bc.select_operand(Type::Bool, invalid, span,
-                        |_| Operand::Const(ConstValue::Bool(true)),
-                        |bc| bc.value(Type::Bool, Rvalue::BinaryOp {
-                            op: BinOp::Ne, lhs: narrow, rhs: value.clone(),
-                        }, span))
-                };
-                return bc.select_operand(Type::Enum(eid), invalid, span,
-                    |bc| bc.value(Type::Enum(eid), Rvalue::Aggregate {
-                        kind: AggregateKind::Enum { enum_id: eid, variant: 0 }, operands: vec![],
-                    }, span),
-                    |bc| bc.value(Type::Enum(eid), Rvalue::Aggregate {
-                        kind: AggregateKind::Enum { enum_id: eid, variant: 1 }, operands: vec![value],
-                    }, span));
-            }
             ("abs", ty) if ty.is_int() => return emit_int_abs(bc, rty, self.check.expr_types.get(&base.id), recv, span),
             ("to_char", Type::U32) => return recv,
             ("to_string", ty) if matches!(ty, Type::F32 | Type::F64 | Type::Bool) || ty.is_int() => {
@@ -1381,6 +1333,9 @@ impl<'a> MirLowerCtx<'a> {
                     };
                     return self.lower_display_value(bc, recv, rty, &inner, span);
                 }
+            }
+            ("to_f16" | "to_bf16", t) if (t.is_float() || t.is_int()) && args.is_empty() => {
+                return self.lower_to_half(bc, method == "to_bf16", recv, rty, span);
             }
             ("to_f32", Type::F32) | ("to_f64", Type::F64) => return recv,
             ("to_f64", Type::I32) => return emit_cast(bc, CastKind::I32ToF64, recv, Type::F64, span),

@@ -443,6 +443,7 @@ impl Checker<'_> {
                 Some(Ty::Int(IntTy::U32)),
             (Ty::Int(_), "count_ones" | "leading_zeros" | "trailing_zeros") if args.is_empty() =>
                 Some(Ty::Int(IntTy::U32)),
+            (Ty::Float(FloatTy::F16 | FloatTy::Bf16), "to_bits") if args.is_empty() => Some(Ty::Int(IntTy::U16)),
             (Ty::Float(FloatTy::F32), "to_bits") if args.is_empty() => Some(Ty::Int(IntTy::U32)),
             (Ty::Float(FloatTy::F64), "to_bits") if args.is_empty() => Some(Ty::Int(IntTy::U64)),
 
