@@ -11,14 +11,17 @@ guarded-program binary sizes do not grow; guarded check latency stays inside the
 2% guard.
 
 - Order: H09, builder `oak`
-- Base: `277f87ad33db70de63874a77c860d5663b1f65c0` (`v0.1.0/integration`,
-  accepted R19 merge; merged into the work branch at `3b4c73fbee6409e63b78155a475bf9c36a3e9c05`).
+- Base: `3d0dca12b504af23994f5f674a8b4f2900856fd9` (`v0.1.0/integration`,
+  accepted R19 merge; merged into the work branch at
+  `0a94199088c917a3147a8b404fce6c7afb069426`).
 - Work branch: `v0.1.0/work/H09-split-lowering-and-mir`
-- Implementation commit: `7d592196393f5910347336f6e94d6c3a1076818c`
+- Implementation commits: `7d592196393f5910347336f6e94d6c3a1076818c` (split),
+  `f52ea9d64ea150c949a40f6e182b498673577546` (EOF cleanup + backend proof).
 - Submitted tip: the pushed HEAD commit containing this file (`git rev-parse HEAD`).
 - Final build SHAs (git commits used for base/after comparisons):
-  base `277f87ad33db70de63874a77c860d5663b1f65c0`; after work tree at the
-  implementation/merge commits above plus the evidence and blank-line fixes.
+  base `3d0dca12b504af23994f5f674a8b4f2900856fd9`; after work tree at
+  `0a94199088c917a3147a8b404fce6c7afb069426` (contains the implementation and
+  fix commits above).
 - Host: BGM-D9NM7V4QQX, macOS 27.3.1 arm64, Apple silicon, Darwin 27.3.0
 - Toolchain: `rustc 1.100.1 (20ddd0171 2026-11-25)`,
   `cargo 1.100.1 (3acc79c0c 2026-11-05)`, Homebrew LLVM/Clang/LLD 23.1.8,
@@ -109,7 +112,7 @@ cmp baseline.txt after.txt
 shasum -a 256 baseline.txt after.txt
 ```
 
-Both the baseline run (on the `277f87ad` base work tree with the same harness
+Both the baseline run (on the `3d0dca12` base work tree with the same harness
 copied in) and the after run (on the split work tree) produced:
 
 ```text
@@ -118,10 +121,10 @@ copied in) and the after run (on the split work tree) produced:
 files=1166 rows=3498
 ```
 
-Exact commands used for the final base (`277f87ad`) and after comparison:
+Exact commands used for the final base (`3d0dca12`) and after comparison:
 
 ```sh
-cd <base worktree at 277f87ad with the two H09 examples copied in>
+cd <base worktree at 3d0dca12 with the two H09 examples copied in>
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$PROOF_TARGET \
   cargo run --locked --offline -q -p slime-lower --example h09_mir_identity > $LOGS/mir-base.txt
 cd <H09 work branch>
@@ -155,7 +158,7 @@ HLSL emission) and hashes the emitted backend sources (3 rows; 168 rows total).
 Same base/after comparison commands:
 
 ```sh
-cd <base worktree at 277f87ad with the two H09 examples copied in>
+cd <base worktree at 3d0dca12 with the two H09 examples copied in>
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$PROOF_TARGET \
   cargo run --locked --offline -q -p slime-lower --example h09_backend_identity > $LOGS/backend-base.txt
 cd <H09 work branch>
@@ -179,10 +182,9 @@ host.
 
 ### Full suite and gates
 
-Baseline full workspace suite on the accepted base (`279ba0ae`, the R19 merge
-before the Windows-compat and harness follow-ups; the follow-ups from
-`4cc90f0b` through `277f87ad` only changed Windows compat files/tests, test
-harnesses and R19 evidence docs, not lowering/MIR):
+Full workspace suite (passed on the split work tree after merging `277f87ad`;
+the later accepted base `3d0dca12` only changed R19 bench/runtime C/docs/tool
+test files, not lowering/MIR or any `.slime` file):
 
 ```sh
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 SLIME_ENFORCE_TIMING=0 \
@@ -204,7 +206,17 @@ CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 SLIME_ENFORCE_TIMING=0 \
   exit 0; 75 test result lines, 372 passed, 1 ignored
   (log SHA-256 `7e60a0e169643d7dda848937fee125454345101a45460e8bee2426fe2609e778`).
 - `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo clippy --locked --offline --workspace --all-targets -- -D warnings`
-  exit 0, no warnings (log SHA-256 `0a6364ffe9da1b93ae6788118f3b0aa92e8bcd2026c7929219f33dfef7f5edd9`).
+  exit 0, no warnings on the final base (`3d0dca12`) after the fix
+  (log SHA-256 `c523c26243ddd7d4c874cf607a502b2c7bd53744a6f747f622b9870c37fb1caa`).
+- Focused H09 tests on the final base (`3d0dca12` merged at `0a941990`):
+  `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 SLIME_ENFORCE_TIMING=0 cargo test --locked --offline -p slime-mir -p slime-lower --no-fail-fast`
+  exit 0; 82 test result lines, 413 passed, 1 ignored (log SHA-256
+  `2d49c663fd9638e56c4176e3b0455108bc3a8c906ab7447ebcca98fc287a6e18`).
+  Both identity harnesses were also rerun on `3d0dca12` and the split branch:
+  MIR/diagnostics `44b3c4b6...0443a0debd`, backend outputs
+  `4c365cff...8dca27bdc`, both `cmp` exit 0.
+- Trailing-blank-line fix: `git diff --check 3d0dca12b504af23994f5f674a8b4f2900856fd9...HEAD`
+  exits 0.
 - R19 merged harness tests: `cargo test -p slime-llvm --test t18_asin_acos_parity` 2 passed;
   `cargo test -p slime-cli --test owner_moves` 3 passed.
 - `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --locked --offline --manifest-path crates/slime-wasm/Cargo.toml`
