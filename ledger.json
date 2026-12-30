@@ -147,6 +147,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/H12/README.md",
    "reviewer": "rowan"
   },
+  "H13": {
+   "at": "2026-12-30T05:14:25Z",
+   "author": "birch",
+   "commit": "ec84f1bf81913c4ceb75c8148d17ac08bb51443b",
+   "evidence": "docs/v0.1.0/evidence/orders/H13/README.md",
+   "reviewer": "hazel"
+  },
   "Q01": {
    "at": "2026-12-29T05:42:33Z",
    "author": "sage",
@@ -356,14 +363,6 @@
   }
  },
  "review": {
-  "H13": {
-   "agent": "birch",
-   "branch": "v0.1.0/work/H13-split-the-command-line-tool",
-   "commit": "4fb409d53208c3e0cfbc3f20937c02d92edc97db",
-   "evidence": "docs/v0.1.0/evidence/orders/H13/README.md",
-   "since": "2026-12-30T03:46:03Z",
-   "submitted": "2026-12-30T03:50:39Z"
-  },
   "H15": {
    "agent": "alder",
    "branch": "v0.1.0/work/H15-hunt-for-bugs-without-pause",
