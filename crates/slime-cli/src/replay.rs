@@ -4,11 +4,13 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read as _;
 use std::path::Path;
 
 use slime_mir::{Module as MirModule, StructDef, Type as MirType};
 use slime_replay::task_orders::offline::{
-    decode_bundle_bin, ReplayDivergence, ReplayMatchMode, OFFLINE_BUNDLE_MAGIC,
+    decode_bundle_bin, ReplayDivergence, ReplayMatchMode, MAX_OFFLINE_BUNDLE_BYTES,
+    OFFLINE_BUNDLE_MAGIC,
 };
 use slime_replay::task_orders::por::replay_bundle_on_vm;
 use slime_replay::{
@@ -16,8 +18,7 @@ use slime_replay::{
     EXIT_DIFF_FOR_REVIEW, EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_PASS,
 };
 use slime_vm::{
-    restore_world, snapshot_world, NullCapabilities, Value, VecWriteTracer, Vm, WorldSnapshot,
-    WriteEvent,
+    restore_world, snapshot_world, NullCapabilities, Value, VecWriteTracer, Vm, WriteEvent,
 };
 
 use crate::commands::{compile_verified_mir, json_escape, read_source, value_to_json};
@@ -823,51 +824,67 @@ fn format_divergences_json(divs: &[ReplayDivergence]) -> String {
                     json_escape(method)
                 );
             }
+            ReplayDivergence::NonPortableArgument {
+                task_id,
+                cap,
+                method,
+                reason,
+            } => {
+                let _ = write!(
+                    out,
+                    "{{\"kind\":\"non_portable_argument\",\"task_id\":{task_id},\"effect\":\"{}.{}\",\"reason\":\"{}\"}}",
+                    json_escape(cap),
+                    json_escape(method),
+                    json_escape(reason)
+                );
+            }
         }
     }
     out.push(']');
     out
 }
 
-fn cmd_replay_offline_bundle(req: ReplayRequest<'_>, bytes: &[u8]) -> Result<i32, String> {
-    let mut bundle = decode_bundle_bin(bytes).map_err(|e| format!("invalid offline bundle `{}`: {e}", req.tape))?;
-    let resume_cp = match req.tick {
-        Some(cp_id) => {
-            let cp = bundle
-                .checkpoints
-                .iter()
-                .find(|c| c.id == cp_id)
-                .ok_or_else(|| format!("checkpoint id {cp_id} not found in offline bundle `{}`", req.tape))?;
-            if let Some(wb) = &cp.world_bytes {
-                let world = restore_world(&WorldSnapshot { bytes: wb.clone() })
-                    .map_err(|e| format!("failed to restore checkpoint {cp_id} world: {e}"))?;
-                let mut new_args = vec![slime_replay::task_orders::offline::ReplayValue::from_vm(&world)
-                    .map_err(|e| format!("checkpoint world not portable: {e}"))?];
-                new_args.extend(bundle.entry_args.iter().cloned());
-                bundle.entry_args = new_args;
-            }
-            Some(cp_id)
-        }
-        None => {
-            if let Some(wb) = &bundle.initial_world_bytes {
-                let world = restore_world(&WorldSnapshot { bytes: wb.clone() })
-                    .map_err(|e| format!("failed to restore initial world: {e}"))?;
-                let mut new_args = vec![slime_replay::task_orders::offline::ReplayValue::from_vm(&world)
-                    .map_err(|e| format!("initial world not portable: {e}"))?];
-                new_args.extend(bundle.entry_args.iter().cloned());
-                bundle.entry_args = new_args;
-            }
-            None
-        }
+fn read_offline_bundle_if_magic(path: &str) -> Result<Option<Vec<u8>>, String> {
+    let Ok(mut file) = fs::File::open(path) else {
+        return Ok(None);
     };
+    let mut magic = [0u8; 8];
+    if file.read_exact(&mut magic).is_err() || &magic != OFFLINE_BUNDLE_MAGIC {
+        return Ok(None);
+    }
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat offline bundle `{path}`: {e}"))?;
+    let max = MAX_OFFLINE_BUNDLE_BYTES as u64;
+    if meta.len() > max {
+        return Err(format!(
+            "invalid offline bundle `{path}`: size {} exceeds MAX_OFFLINE_BUNDLE_BYTES ({max})",
+            meta.len()
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_OFFLINE_BUNDLE_BYTES));
+    buf.extend_from_slice(&magic);
+    file.take(max - 8 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read offline bundle `{path}`: {e}"))?;
+    if buf.len() > MAX_OFFLINE_BUNDLE_BYTES {
+        return Err(format!(
+            "invalid offline bundle `{path}`: size exceeds MAX_OFFLINE_BUNDLE_BYTES ({max})"
+        ));
+    }
+    Ok(Some(buf))
+}
 
+fn cmd_replay_offline_bundle(req: ReplayRequest<'_>, bytes: &[u8]) -> Result<i32, String> {
+    let bundle =
+        decode_bundle_bin(bytes).map_err(|e| format!("invalid offline bundle `{}`: {e}", req.tape))?;
     let src = read_source(req.file)?;
     let mir = compile_verified_mir(req.file, &src)?;
     if mir.func_by_name(&bundle.entry_fn).is_none() {
         return Err(format!("entry function `{}` not found in `{}`", bundle.entry_fn, req.file));
     }
     let mut vm = Vm::new(&mir);
-    let result = replay_bundle_on_vm(&mut vm, &bundle, ReplayMatchMode::StrictOrder, resume_cp)
+    let result = replay_bundle_on_vm(&mut vm, &bundle, ReplayMatchMode::StrictOrder, req.tick)
         .map_err(|e| format!("offline replay failed: {e}"))?;
     let hr = &result.host_report;
 
@@ -956,10 +973,8 @@ fn cmd_replay_offline_bundle(req: ReplayRequest<'_>, bytes: &[u8]) -> Result<i32
 
 /// `slime replay <file> --tape <tape> [--tick N] [--init FN] [--step FN] [--params FN] [--json]`
 pub fn cmd_replay(req: ReplayRequest<'_>) -> Result<i32, String> {
-    if let Ok(raw) = fs::read(req.tape) {
-        if raw.starts_with(OFFLINE_BUNDLE_MAGIC) {
-            return cmd_replay_offline_bundle(req, &raw);
-        }
+    if let Some(raw) = read_offline_bundle_if_magic(req.tape)? {
+        return cmd_replay_offline_bundle(req, &raw);
     }
     let src = read_source(req.file)?;
     let mir = compile_verified_mir(req.file, &src)?;

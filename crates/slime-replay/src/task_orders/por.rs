@@ -4,11 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use slime_vm::{TaskSchedule, Value, Vm};
+use slime_mir::TrapCode;
+use slime_vm::{restore_world, TaskSchedule, Value, Vm, VmError, WorldSnapshot};
 
 use super::offline::{
-    CheckpointEntry, DenyByDefaultReplayHost, FairnessPolicy, OfflineDecisionBundle,
-    RecordedEffect, ReplayHostReport, ReplayMatchMode, ScheduleModel, SearchBound,
+    CheckpointEntry, Completeness, DenyByDefaultReplayHost, FairnessPolicy, OfflineDecisionBundle,
+    RecordedEffect, ReplayHostReport, ReplayMatchMode, ReplayValue, ScheduleModel, SearchBound,
 };
 use super::{program_trap, OrderError};
 use crate::error::ReplayError;
@@ -655,9 +656,107 @@ pub struct OfflineVmReplayResult {
     pub exhaustive: bool,
 }
 
+fn trap_code_from_label(label: &str) -> Option<TrapCode> {
+    (1..=17u32).filter_map(TrapCode::from_u32).find(|c| {
+        c.as_str().eq_ignore_ascii_case(label) || c.short_name().eq_ignore_ascii_case(label)
+    })
+}
+
+fn trap_matches_expected(err: &VmError, expected: &str) -> bool {
+    let exp = expected.trim();
+    if exp.is_empty() {
+        return false;
+    }
+    match err {
+        VmError::Trap { code, message, .. } => {
+            if let Some(exp_code) = trap_code_from_label(exp) {
+                return *code == exp_code;
+            }
+            if let Some(rest) = exp.strip_prefix("trap ") {
+                if let Some((name, after_name)) = rest.split_once(" (") {
+                    if let Some(exp_code) = trap_code_from_label(name.trim()) {
+                        if *code != exp_code {
+                            return false;
+                        }
+                        if let Some((_, msg_and_span)) = after_name.split_once("): ") {
+                            let exp_msg = msg_and_span
+                                .rsplit_once(" at ")
+                                .map_or(msg_and_span, |(m, _)| m);
+                            return message
+                                .to_ascii_lowercase()
+                                .contains(&exp_msg.to_ascii_lowercase());
+                        }
+                        return true;
+                    }
+                }
+            }
+            let exp_lower = exp.to_ascii_lowercase();
+            message.to_ascii_lowercase().contains(&exp_lower)
+                || err.to_string().to_ascii_lowercase().contains(&exp_lower)
+        }
+        VmError::Runtime(msg) => msg.to_ascii_lowercase().contains(&exp.to_ascii_lowercase()),
+    }
+}
+
+fn build_entry_args(
+    module: &slime_mir::Module,
+    bundle: &OfflineDecisionBundle,
+    world_bytes: Option<&[u8]>,
+) -> Result<Vec<Value>, ReplayError> {
+    let func = module
+        .func_by_name(&bundle.entry_fn)
+        .ok_or_else(|| ReplayError::InvalidTape {
+            reason: format!("entry_fn `{}` not found in module", bundle.entry_fn),
+        })?;
+    let mut args: Vec<Value> = bundle.entry_args.iter().map(ReplayValue::to_vm).collect();
+    match world_bytes {
+        Some(wb) => {
+            let world = restore_world(&WorldSnapshot { bytes: wb.to_vec() }).map_err(|e| {
+                ReplayError::InvalidTape {
+                    reason: format!("failed to restore world snapshot: {e}"),
+                }
+            })?;
+            ReplayValue::from_vm(&world)?;
+            if func.param_count == args.len() + 1 {
+                args.insert(0, world);
+            } else if func.param_count == args.len() && func.param_count > 0 {
+                args[0] = world;
+            } else {
+                return Err(ReplayError::InvalidTape {
+                    reason: format!(
+                        "entry_fn `{}` expects {} args, incompatible with {} entry_args and world snapshot",
+                        bundle.entry_fn,
+                        func.param_count,
+                        args.len()
+                    ),
+                });
+            }
+        }
+        None if func.param_count != args.len() => {
+            return Err(ReplayError::InvalidTape {
+                reason: format!(
+                    "entry_fn `{}` expects {} args, bundle provides {}",
+                    bundle.entry_fn,
+                    func.param_count,
+                    args.len()
+                ),
+            });
+        }
+        None => {}
+    }
+    Ok(args)
+}
+
 /// Replays a compiled VM module strictly offline against `bundle` with zero live
 /// writes, causal reconstruction, optional checkpoint resume, and bounded task
 /// schedule exploration.
+///
+/// World snapshot contract: when `resume_checkpoint` selects a checkpoint with
+/// `world_bytes` (or when starting fresh with `bundle.initial_world_bytes`), the
+/// restored world replaces `entry_args[0]` if `entry_fn.param_count == entry_args.len()`
+/// (and `param_count > 0`), or is prepended if `entry_fn.param_count == entry_args.len() + 1`.
+/// Any other arity mismatch, or a non-zero `schedule_cursor` on checkpoint resume, is
+/// rejected with `ReplayError::InvalidTape`.
 pub fn replay_bundle_on_vm(
     vm: &mut Vm<'_>,
     bundle: &OfflineDecisionBundle,
@@ -673,36 +772,59 @@ pub fn replay_bundle_on_vm(
             ),
         });
     }
-    let (mut host, start_cursor) = match resume_checkpoint {
+    let (mut host, world_bytes) = match resume_checkpoint {
         Some(cp_id) => {
             let (h, cp) = DenyByDefaultReplayHost::from_checkpoint(bundle, cp_id, mode)?;
-            (h, cp.schedule_cursor)
+            if cp.schedule_cursor != 0 {
+                return Err(ReplayError::InvalidTape {
+                    reason: format!(
+                        "checkpoint {cp_id} has non-zero schedule_cursor ({}), which cannot be resumed from entry_fn without VM scheduler snapshot",
+                        cp.schedule_cursor
+                    ),
+                });
+            }
+            (h, cp.world_bytes.as_deref())
         }
-        None => (DenyByDefaultReplayHost::new(bundle, mode)?, 0),
+        None => (
+            DenyByDefaultReplayHost::new(bundle, mode)?,
+            bundle.initial_world_bytes.as_deref(),
+        ),
     };
-    let args: Vec<Value> = bundle.entry_args.iter().map(|v| v.to_vm()).collect();
-    let choices = bundle.schedule.choices.get(start_cursor..).unwrap_or(&[]);
-    let mut sched = if choices.is_empty() {
+    let args = build_entry_args(vm.module, bundle, world_bytes)?;
+    let mut sched = if bundle.schedule.choices.is_empty() {
         TaskSchedule::seeded(bundle.seed)
     } else {
-        TaskSchedule::from_history(choices.to_vec())
+        TaskSchedule::from_history(bundle.schedule.choices.clone())
     };
     let exec_res = vm.call_scheduled_with_caps(&bundle.entry_fn, args, &mut sched, &mut host, None);
     let stdout = vm.take_stdout();
     let host_report = host.finish();
+    let reproduced_failing_seq = match (bundle.failing_seq, &exec_res) {
+        (Some(fseq), Err(err))
+            if !host_report.has_divergences() && host_report.last_replayed_seq == Some(fseq) =>
+        {
+            let failing_effect = bundle.effects.iter().find(|e| e.seq == fseq);
+            let outcome_ok = match failing_effect.map(|e| &e.outcome) {
+                Some(Err(expected_code)) => {
+                    matches!(err, VmError::Trap { code, .. } if code == expected_code)
+                }
+                Some(Ok(_)) => program_trap(err),
+                None => false,
+            };
+            let expected_ok = match bundle.expected_failure.as_deref() {
+                Some(exp) => trap_matches_expected(err, exp),
+                None => true,
+            };
+            outcome_ok && expected_ok
+        }
+        _ => false,
+    };
     let (value, trap_message) = match exec_res {
         Ok(v) => (Some(v), None),
         Err(e) => (None, Some(e.to_string())),
     };
-    let reproduced_failing_seq = match bundle.failing_seq {
-        Some(fseq) => {
-            trap_message.is_some()
-                && !host_report.has_divergences()
-                && host_report.last_replayed_seq == Some(fseq)
-        }
-        None => false,
-    };
     let exhaustive = bundle.schedule.exhaustive
+        && bundle.completeness.is_complete()
         && !bundle.schedule.native_interleavings_missing
         && !bundle.schedule.bound.hit_bound
         && bundle.schedule.bound.unfair_skipped == 0;
@@ -725,6 +847,8 @@ pub type VmOrderExploreResult = (SearchBound, Option<(Vec<(usize, usize)>, Order
 /// Explores bounded alternative VM `TaskSchedule` orders offline using
 /// [`DenyByDefaultReplayHost`] (`PerTaskCausal` mode) and a visible [`SearchBound`].
 /// Always sets `exhaustive = false` because native OS thread interleavings are unobserved.
+/// Rejects `Truncated` and `Redacted` bundles because incomplete effect tapes cannot
+/// certify alternative task orders.
 pub fn explore_offline_vm_orders(
     module: &slime_mir::Module,
     bundle: &OfflineDecisionBundle,
@@ -732,12 +856,23 @@ pub fn explore_offline_vm_orders(
     expected_value: &Value,
     expected_stdout: &str,
 ) -> Result<VmOrderExploreResult, ReplayError> {
+    bundle.validate()?;
+    if matches!(
+        bundle.completeness,
+        Completeness::Truncated { .. } | Completeness::Redacted { .. }
+    ) {
+        return Err(ReplayError::InvalidTape {
+            reason: format!(
+                "cannot explore task orders on incomplete bundle ({})",
+                bundle.completeness.label()
+            ),
+        });
+    }
     bound.explored = 0;
     bound.hit_bound = false;
     bound.bound_reason = None;
     let mut sched = TaskSchedule::default();
-    let args: Vec<Value> = bundle.entry_args.iter().map(|v| v.to_vm()).collect();
-    let mut remaining_steps = bound.max_steps_per_exec as u64;
+    let args = build_entry_args(module, bundle, bundle.initial_world_bytes.as_deref())?;
     let mut first_error = None;
 
     loop {
@@ -746,11 +881,21 @@ pub fn explore_offline_vm_orders(
             bound.bound_reason = Some(format!("hit max_executions ({})", bound.max_executions));
             break;
         }
+        if bound.max_steps_per_exec == 0 {
+            bound.hit_bound = true;
+            bound.bound_reason = Some("hit max_steps_per_exec (0)".to_owned());
+            break;
+        }
         let mut host = DenyByDefaultReplayHost::new(bundle, ReplayMatchMode::PerTaskCausal)?;
         let mut vm = Vm::new(module);
-        vm.config.max_steps = vm.config.max_steps.min(remaining_steps.max(1));
-        let res = vm.call_scheduled_with_caps(&bundle.entry_fn, args.clone(), &mut sched, &mut host, None);
-        remaining_steps = remaining_steps.saturating_sub(vm.steps);
+        vm.config.max_steps = vm.config.max_steps.min(bound.max_steps_per_exec as u64);
+        let res = vm.call_scheduled_with_caps(
+            &bundle.entry_fn,
+            args.clone(),
+            &mut sched,
+            &mut host,
+            None,
+        );
         let out = vm.take_stdout();
         let report = host.finish();
         bound.explored += 1;
@@ -768,6 +913,14 @@ pub fn explore_offline_vm_orders(
         }
         match res {
             Err(e) if !program_trap(&e) => {
+                if matches!(&e, VmError::Trap { message, .. } if message == "VM step limit exceeded")
+                {
+                    bound.hit_bound = true;
+                    bound.bound_reason = Some(format!(
+                        "hit max_steps_per_exec ({})",
+                        bound.max_steps_per_exec
+                    ));
+                }
                 first_error = Some((hist, OrderError::Inconclusive(e.to_string())));
                 break;
             }
@@ -799,14 +952,6 @@ pub fn explore_offline_vm_orders(
                 break;
             }
             Ok(_) => {}
-        }
-        if remaining_steps == 0 {
-            bound.hit_bound = true;
-            bound.bound_reason = Some(format!(
-                "hit max_steps_per_exec ({})",
-                bound.max_steps_per_exec
-            ));
-            break;
         }
         if !sched.advance() {
             break;

@@ -9,8 +9,10 @@ use std::process::Command;
 use slime_mir::TrapCode;
 use slime_replay::task_orders::offline::{
     args_sha256, encode_bundle_bin, CheckpointEntry, Completeness, EffectClass,
-    OfflineDecisionBundle, RecordedEffect, ReplayValue, ScheduleRecord, OFFLINE_BUNDLE_VERSION,
+    OfflineDecisionBundle, RecordedEffect, ReplayValue, ScheduleRecord, MAX_OFFLINE_BUNDLE_BYTES,
+    OFFLINE_BUNDLE_VERSION,
 };
+use slime_vm::{snapshot_world, Value};
 
 struct TempDir(PathBuf);
 impl TempDir {
@@ -89,6 +91,7 @@ fn mk_bundle(
     effects: Vec<RecordedEffect>,
     checkpoints: Vec<CheckpointEntry>,
     failing_seq: Option<u64>,
+    expected_failure: Option<&str>,
     completeness: Completeness,
 ) -> OfflineDecisionBundle {
     OfflineDecisionBundle {
@@ -104,7 +107,7 @@ fn mk_bundle(
         schedule: ScheduleRecord::default(),
         checkpoints,
         failing_seq,
-        expected_failure: failing_seq.map(|s| format!("failed at seq {s}")),
+        expected_failure: expected_failure.map(str::to_owned),
         completeness,
     }
 }
@@ -149,6 +152,7 @@ fn cli_disconnected_replay_covers_commit_upload_wake_changed_request_and_inconcl
             schedule_cursor: 0,
         }],
         Some(2),
+        Some("assertion failed"),
         Completeness::NativeInterleavingsUnobserved {
             reason: "single host capture".into(),
         },
@@ -229,6 +233,7 @@ fn cli_disconnected_replay_covers_commit_upload_wake_changed_request_and_inconcl
             schedule_cursor: 0,
         }],
         Some(3),
+        Some("Panic"),
         Completeness::Complete,
     );
     write_bundle(&upload_bundle, &b2);
@@ -293,6 +298,7 @@ fn cli_disconnected_replay_covers_commit_upload_wake_changed_request_and_inconcl
         vec![mk_clock_effect(1, "now_ns", vec![], Ok(ReplayValue::U64(250)), vec![], "wake")],
         vec![],
         Some(1),
+        Some("assertion failed"),
         Completeness::NativeInterleavingsUnobserved {
             reason: "native OS wake ordering unobserved".into(),
         },
@@ -315,6 +321,7 @@ fn cli_disconnected_replay_covers_commit_upload_wake_changed_request_and_inconcl
         ],
         vec![],
         None,
+        None,
         Completeness::Truncated {
             reason: "ring buffer wrapped".into(),
         },
@@ -325,6 +332,111 @@ fn cli_disconnected_replay_covers_commit_upload_wake_changed_request_and_inconcl
     assert!(stdout.contains("\"verdict\":\"inconclusive\""), "{stdout}");
     assert_eq!(
         fs::read_dir(&host_b.0).expect("read host_b").count(),
+        0,
+        "disconnected host cwd must remain empty"
+    );
+}
+
+#[test]
+fn cli_checkpoint_resume_with_world_bytes_redacted_tampered_and_oversized_bundle() {
+    let host_a = TempDir::new("host_a_cp");
+    let host_b = TempDir::new("host_b_cp_empty");
+
+    // 1. `--tick 1` checkpoint resume on a 1-arg entry fn replaces arg[0] with restored world_bytes.
+    let cp_src = host_a.0.join("resume.slime");
+    fs::write(
+        &cp_src,
+        r#"pub fn run(start: u32) -> u64 uses { Clock } {
+    if start == 0u32 {
+        let _ = Clock.now_ns()
+    }
+    Clock.unix_ms() + start.to_u64()
+}
+"#,
+    )
+    .expect("write resume.slime");
+    let cp_world = snapshot_world(&Value::U32(1)).expect("snapshot U32(1)").bytes;
+    let mut cp_bundle = mk_bundle(
+        "checkpoint_resume",
+        "run",
+        vec![
+            mk_clock_effect(1, "now_ns", vec![], Ok(ReplayValue::U64(100)), vec![], "clock"),
+            mk_clock_effect(2, "unix_ms", vec![], Ok(ReplayValue::U64(200)), vec![1], "clock"),
+        ],
+        vec![CheckpointEntry {
+            id: 1,
+            at_seq: 1,
+            world_bytes: Some(cp_world),
+            state_digest: test_digest(b"resume-cp1"),
+            consumed_effects: 1,
+            schedule_cursor: 0,
+        }],
+        None,
+        None,
+        Completeness::Complete,
+    );
+    cp_bundle.entry_args = vec![ReplayValue::U32(0)];
+    let cp_path = host_a.0.join("cp.slmoff");
+    write_bundle(&cp_path, &cp_bundle);
+    let (code, stdout, stderr) =
+        run_disconnected(&host_b.0, &cp_src, &cp_path, &["--tick", "1"]);
+    assert_eq!(code, 0, "stderr={stderr} stdout={stdout}");
+    assert!(stdout.contains("\"verdict\":\"ok\""), "{stdout}");
+    assert!(stdout.contains("\"effects_replayed\":1"), "{stdout}");
+    assert!(stdout.contains("\"live_writes\":0"), "{stdout}");
+
+    // 2. Redacted bundle exits 4 ("inconclusive").
+    let mut redacted_bundle = mk_bundle(
+        "redacted",
+        "run",
+        vec![
+            mk_clock_effect(1, "now_ns", vec![], Ok(ReplayValue::U64(100)), vec![], "clock"),
+            mk_clock_effect(2, "unix_ms", vec![], Ok(ReplayValue::U64(200)), vec![1], "clock"),
+        ],
+        vec![],
+        None,
+        None,
+        Completeness::Redacted {
+            fields: vec!["auth_token".into()],
+        },
+    );
+    redacted_bundle.entry_args = vec![ReplayValue::U32(0)];
+    let red_path = host_a.0.join("redacted.slmoff");
+    write_bundle(&red_path, &redacted_bundle);
+    let (code, stdout, stderr) = run_disconnected(&host_b.0, &cp_src, &red_path, &[]);
+    assert_eq!(code, 4, "stderr={stderr} stdout={stdout}");
+    assert!(stdout.contains("\"verdict\":\"inconclusive\""), "{stdout}");
+    assert!(stdout.contains("\"exhaustive\":false"), "{stdout}");
+
+    // 3. Tampered SLMOFF01 checksum is rejected with non-zero exit.
+    let mut tampered = encode_bundle_bin(&cp_bundle).expect("encode");
+    tampered[12] ^= 0x01;
+    let tampered_path = host_a.0.join("tampered.slmoff");
+    fs::write(&tampered_path, tampered).expect("write tampered");
+    let (code, stdout, stderr) = run_disconnected(&host_b.0, &cp_src, &tampered_path, &[]);
+    assert_ne!(code, 0, "tampered bundle must fail; stdout={stdout}");
+    assert!(
+        stderr.contains("checksum mismatch"),
+        "expected checksum mismatch stderr, got: {stderr}"
+    );
+
+    // 4. Oversized SLMOFF01 file is rejected before reading the full file into memory.
+    let big_path = host_a.0.join("oversized.slmoff");
+    let big_file = fs::File::create(&big_path).expect("create oversized");
+    use std::io::Write as _;
+    let mut writer = big_file;
+    writer.write_all(b"SLMOFF01").expect("write magic");
+    writer
+        .set_len((MAX_OFFLINE_BUNDLE_BYTES + 1) as u64)
+        .expect("set sparse length");
+    let (code, stdout, stderr) = run_disconnected(&host_b.0, &cp_src, &big_path, &[]);
+    assert_ne!(code, 0, "oversized bundle must fail; stdout={stdout}");
+    assert!(
+        stderr.contains("MAX_OFFLINE_BUNDLE_BYTES"),
+        "expected size cap error, got: {stderr}"
+    );
+    assert_eq!(
+        fs::read_dir(&host_b.0).expect("read host_b_cp").count(),
         0,
         "disconnected host cwd must remain empty"
     );

@@ -482,32 +482,146 @@ impl ReplayValue {
 }
 
 /// Canonical SHA-256 digest of a slice of arguments (safe to log without leaking values).
+///
+/// Uses an infallible, iterative canonical encoding with length prefixes so oversized
+/// strings, byte slices, sequences, or deeply nested values never silently drop or collide.
 pub fn args_sha256(args: &[ReplayValue]) -> [u8; 32] {
-    let mut w = Writer::default();
-    w.u32(args.len() as u32);
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&(args.len() as u64).to_le_bytes());
     for arg in args {
-        let _ = arg.encode_into(&mut w);
+        encode_value_for_hash(arg, &mut buf);
     }
-    sha256(&w.buf)
+    sha256(&buf)
+}
+
+fn encode_value_for_hash(root: &ReplayValue, out: &mut Vec<u8>) {
+    let mut stack = vec![root];
+    while let Some(val) = stack.pop() {
+        match val {
+            ReplayValue::Unit => out.push(0),
+            ReplayValue::Bool(b) => {
+                out.push(1);
+                out.push(u8::from(*b));
+            }
+            ReplayValue::I32(n) => {
+                out.push(2);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            ReplayValue::I64(n) => {
+                out.push(3);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            ReplayValue::U32(n) => {
+                out.push(4);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            ReplayValue::U64(n) => {
+                out.push(5);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            ReplayValue::F32(bits) => {
+                out.push(6);
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            ReplayValue::F64(bits) => {
+                out.push(7);
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            ReplayValue::Vec2(v) => {
+                out.push(8);
+                for x in v {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            ReplayValue::Vec3(v) => {
+                out.push(9);
+                for x in v {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            ReplayValue::Vec4(v) => {
+                out.push(10);
+                for x in v {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            ReplayValue::Mat4(v) => {
+                out.push(11);
+                for x in v {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            ReplayValue::Bytes(b) => {
+                out.push(12);
+                out.extend_from_slice(&(b.len() as u64).to_le_bytes());
+                out.extend_from_slice(b);
+            }
+            ReplayValue::String(s) => {
+                out.push(13);
+                out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+            ReplayValue::Tuple(items) => {
+                out.push(14);
+                out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                for item in items.iter().rev() {
+                    stack.push(item);
+                }
+            }
+            ReplayValue::Array(items) => {
+                out.push(15);
+                out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                for item in items.iter().rev() {
+                    stack.push(item);
+                }
+            }
+            ReplayValue::Struct { id, fields } => {
+                out.push(16);
+                out.extend_from_slice(&id.to_le_bytes());
+                out.extend_from_slice(&(fields.len() as u64).to_le_bytes());
+                for field in fields.iter().rev() {
+                    stack.push(field);
+                }
+            }
+            ReplayValue::Enum {
+                id,
+                variant,
+                payload,
+            } => {
+                out.push(17);
+                out.extend_from_slice(&id.to_le_bytes());
+                out.extend_from_slice(&variant.to_le_bytes());
+                out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+                for item in payload.iter().rev() {
+                    stack.push(item);
+                }
+            }
+            ReplayValue::Handle {
+                table_id,
+                slot,
+                gen,
+            } => {
+                out.push(18);
+                out.extend_from_slice(&table_id.to_le_bytes());
+                out.extend_from_slice(&slot.to_le_bytes());
+                out.extend_from_slice(&gen.to_le_bytes());
+            }
+        }
+    }
 }
 
 /// Returns `true` for internal/pure namespaces whose recorded outputs must never
 /// be captured or injected into recomputed code.
 pub fn is_forbidden_internal_cap(cap: &str) -> bool {
-    let lower = cap.to_ascii_lowercase();
+    let trimmed = cap.trim().to_ascii_lowercase();
+    let is_sep = |c: char| matches!(c, ':' | '/' | '.' | '_' | '-') || c.is_ascii_whitespace();
+    let root = trimmed.split(is_sep).next().unwrap_or("");
     matches!(
-        lower.as_str(),
-        "internal"
-            | "pure"
-            | "compute"
-            | "eval"
-            | "vm"
-            | "local"
-            | "mockinternal"
-            | "mock_internal"
-            | "replay"
-    ) || lower.starts_with("internal_")
-        || lower.starts_with("internal.")
+        root,
+        "internal" | "pure" | "compute" | "eval" | "vm" | "local" | "mockinternal" | "replay"
+    ) || trimmed
+        .strip_prefix("mock_internal")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(is_sep))
 }
 
 /// One recorded external boundary event inside an [`OfflineDecisionBundle`].
@@ -852,6 +966,12 @@ impl OfflineDecisionBundle {
             prev_seq = ev.seq;
         }
         self.schedule.validate()?;
+        if self.schedule.exhaustive && !self.completeness.is_complete() {
+            return Err(invalid(format!(
+                "bundle with completeness `{}` cannot be marked exhaustive",
+                self.completeness.label()
+            )));
+        }
         let mut prev_cp_id: Option<u32> = None;
         let mut prev_cp_seq = 0u64;
         for cp in &self.checkpoints {
@@ -1423,6 +1543,7 @@ impl<P: CapabilityProvider> CapabilityProvider for RecordingHost<'_, P> {
         method: &str,
         args: &[Value],
     ) -> Result<Value, TrapCode> {
+        let ann = self.next_annotation.take().unwrap_or_default();
         if is_forbidden_internal_cap(cap) {
             self.capture_error = Some(format!(
                 "refused to capture internal namespace `{cap}.{method}`"
@@ -1435,6 +1556,15 @@ impl<P: CapabilityProvider> CapabilityProvider for RecordingHost<'_, P> {
                 self.max_effects
             ));
             return Err(TrapCode::OutOfMemory);
+        }
+        let seq = self.next_seq;
+        for &dep in &ann.extra_causal_deps {
+            if dep == 0 || dep >= seq {
+                self.capture_error = Some(format!(
+                    "invalid extra_causal_dep {dep} for effect seq {seq} in {cap}.{method}"
+                ));
+                return Err(TrapCode::Panic);
+            }
         }
         let encoded_args = match args
             .iter()
@@ -1460,11 +1590,9 @@ impl<P: CapabilityProvider> CapabilityProvider for RecordingHost<'_, P> {
             },
             Err(code) => Err(*code),
         };
-        let ann = self.next_annotation.take().unwrap_or_default();
         let (default_class, default_write) = Self::classify_effect(cap, method);
         let class = ann.class.unwrap_or(default_class);
         let is_write = ann.is_write.unwrap_or(default_write);
-        let seq = self.next_seq;
         self.next_seq += 1;
         let receipt_id = ann.receipt_id.or_else(|| {
             (class == EffectClass::ExternalReceipt)
@@ -1475,7 +1603,7 @@ impl<P: CapabilityProvider> CapabilityProvider for RecordingHost<'_, P> {
             deps.push(prev);
         }
         for dep in ann.extra_causal_deps {
-            if dep < seq && !deps.contains(&dep) {
+            if !deps.contains(&dep) {
                 deps.push(dep);
             }
         }
@@ -1546,6 +1674,12 @@ pub enum ReplayDivergence {
     ForbiddenInternalInjection {
         cap: String,
         method: String,
+    },
+    NonPortableArgument {
+        task_id: u32,
+        cap: String,
+        method: String,
+        reason: String,
     },
 }
 
@@ -1684,7 +1818,7 @@ impl<'a> DenyByDefaultReplayHost<'a> {
             divergences: self.divergences.clone(),
             incomplete_reason,
             native_interleavings_missing: self.bundle.schedule.native_interleavings_missing,
-            exhaustive: self.bundle.schedule.exhaustive,
+            exhaustive: self.bundle.schedule.exhaustive && self.bundle.completeness.is_complete(),
             coverage_claim: self.bundle.schedule.coverage_claim(),
         }
     }
@@ -1777,10 +1911,13 @@ impl CapabilityProvider for DenyByDefaultReplayHost<'_> {
             .collect::<Result<Vec<_>, _>>()
         {
             Ok(v) => v,
-            Err(_) => {
-                self.denied_calls += 1;
-                self.sticky_failed = true;
-                return Err(TrapCode::MissingCapability);
+            Err(e) => {
+                return Err(self.deny(ReplayDivergence::NonPortableArgument {
+                    task_id,
+                    cap: cap.to_owned(),
+                    method: method.to_owned(),
+                    reason: e.to_string(),
+                }));
             }
         };
 

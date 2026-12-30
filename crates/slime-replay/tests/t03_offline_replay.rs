@@ -20,10 +20,11 @@ use slime_mir::{
 use slime_replay::sim::{decode_sim_schedule_from_slimerun, SimEvent};
 use slime_replay::slimerun::{ReplayFidelity, SlimerunArchive, SlimerunHeader, SLMRUN_VERSION};
 use slime_replay::task_orders::offline::{
-    args_sha256, decode_bundle_bin, encode_bundle_bin, CheckpointEntry, Completeness,
-    DenyByDefaultReplayHost, EffectAnnotation, EffectClass, FairnessPolicy, OfflineDecisionBundle,
-    RecordedEffect, RecordingHost, ReplayDivergence, ReplayMatchMode, ReplayValue, ScheduleModel,
-    ScheduleRecord, SearchBound, OFFLINE_BUNDLE_MAGIC, OFFLINE_BUNDLE_VERSION,
+    args_sha256, decode_bundle_bin, encode_bundle_bin, is_forbidden_internal_cap, CheckpointEntry,
+    Completeness, DenyByDefaultReplayHost, EffectAnnotation, EffectClass, FairnessPolicy,
+    OfflineDecisionBundle, RecordedEffect, RecordingHost, ReplayDivergence, ReplayMatchMode,
+    ReplayValue, ScheduleModel, ScheduleRecord, SearchBound, MAX_OFFLINE_STRING_LEN,
+    MAX_OFFLINE_VALUE_DEPTH, OFFLINE_BUNDLE_MAGIC, OFFLINE_BUNDLE_VERSION,
 };
 use slime_replay::task_orders::por::{
     explore_offline_vm_orders, explore_por, reconstruct_causal_order, replay_bundle_on_vm,
@@ -1117,5 +1118,346 @@ fn rejects_internal_injection_non_exhaustive_claims_and_tampered_codecs() {
     assert_eq!(
         decode_sim_schedule_from_slimerun(&make_sim_archive(ok_sim)).unwrap(),
         vec![SimEvent::Partition { from: 0, to: 2 }]
+    );
+}
+
+#[test]
+fn round2_regressions_cover_all_review_defects_and_minor_notes() {
+    // Defect 1: anti-injection blocks separator, prefix, case, and whitespace variants.
+    let forbidden = [
+        "internal::answer",
+        "internal/answer",
+        "pure.cached",
+        "pure_eval",
+        "vm.slot",
+        "compute.add",
+        "eval_cached",
+        "local.memo",
+        "replay.inject",
+        " Internal ",
+        "mock_internal::x",
+        "MockInternal",
+    ];
+    for cap in forbidden {
+        assert!(is_forbidden_internal_cap(cap), "must reject `{cap}`");
+        let mut live = HostALiveProvider::new(1, false);
+        let mut rec = RecordingHost::new(&mut live);
+        assert_eq!(
+            rec.call(cap, "op", &[]).unwrap_err(),
+            TrapCode::MissingCapability,
+            "RecordingHost must reject `{cap}`"
+        );
+        let empty = OfflineDecisionBundle {
+            version: OFFLINE_BUNDLE_VERSION,
+            scenario: "anti".into(),
+            source_host: "h".into(),
+            program_sha256: [0; 32],
+            initial_world_bytes: None,
+            entry_fn: "main".into(),
+            entry_args: vec![],
+            seed: 0,
+            effects: vec![],
+            schedule: ScheduleRecord::default(),
+            checkpoints: vec![],
+            failing_seq: None,
+            expected_failure: None,
+            completeness: Completeness::Complete,
+        };
+        let mut host = DenyByDefaultReplayHost::new(&empty, ReplayMatchMode::StrictOrder).unwrap();
+        assert_eq!(
+            host.call(cap, "op", &[]).unwrap_err(),
+            TrapCode::MissingCapability,
+            "DenyByDefaultReplayHost must reject `{cap}`"
+        );
+        assert!(host.finish().divergences.iter().any(|d| matches!(
+            d,
+            ReplayDivergence::ForbiddenInternalInjection { .. }
+        )));
+    }
+    for allowed in ["Clock", "Random", "Db", "Upload", "Wake", "Net", "Fs"] {
+        assert!(!is_forbidden_internal_cap(allowed), "must allow `{allowed}`");
+    }
+
+    // Defect 2: Truncated and Redacted bundles can never claim exhaustive: true.
+    for completeness in [
+        Completeness::Truncated {
+            reason: "dropped".into(),
+        },
+        Completeness::Redacted {
+            fields: vec!["secret".into()],
+        },
+        Completeness::NativeInterleavingsUnobserved {
+            reason: "single".into(),
+        },
+    ] {
+        let mut b = OfflineDecisionBundle {
+            version: OFFLINE_BUNDLE_VERSION,
+            scenario: "incomplete".into(),
+            source_host: "h".into(),
+            program_sha256: [0; 32],
+            initial_world_bytes: None,
+            entry_fn: "main".into(),
+            entry_args: vec![],
+            seed: 0,
+            effects: vec![],
+            schedule: ScheduleRecord {
+                native_interleavings_missing: false,
+                exhaustive: true,
+                ..ScheduleRecord::default()
+            },
+            checkpoints: vec![],
+            failing_seq: None,
+            expected_failure: None,
+            completeness: completeness.clone(),
+        };
+        assert!(
+            encode_bundle_bin(&b).is_err(),
+            "encode must reject exhaustive=true with {:?}",
+            completeness
+        );
+        assert!(DenyByDefaultReplayHost::new(&b, ReplayMatchMode::StrictOrder).is_err());
+        b.schedule.exhaustive = false;
+        let enc = encode_bundle_bin(&b).unwrap();
+        let dec = decode_bundle_bin(&enc).unwrap();
+        assert!(!dec.schedule.exhaustive);
+    }
+    let mut live_red = HostALiveProvider::new(1, false);
+    let mut rec_red = RecordingHost::new(&mut live_red);
+    rec_red.record_redacted_field("token");
+    assert!(rec_red
+        .into_bundle(
+            "red",
+            "h",
+            [0; 32],
+            None,
+            "main",
+            vec![],
+            0,
+            ScheduleRecord {
+                native_interleavings_missing: false,
+                exhaustive: true,
+                ..ScheduleRecord::default()
+            },
+            None,
+            None,
+        )
+        .is_err());
+
+    // Defect 3: non-portable call arg records a ReplayDivergence (no silent false ok).
+    let single_eff_bundle = OfflineDecisionBundle {
+        version: OFFLINE_BUNDLE_VERSION,
+        scenario: "non_portable".into(),
+        source_host: "h".into(),
+        program_sha256: [0; 32],
+        initial_world_bytes: None,
+        entry_fn: "main".into(),
+        entry_args: vec![],
+        seed: 0,
+        effects: vec![RecordedEffect {
+            seq: 1,
+            task_id: 0,
+            cap: "Clock".into(),
+            method: "now_ns".into(),
+            class: EffectClass::Time,
+            args: vec![],
+            outcome: Ok(ReplayValue::U64(1)),
+            receipt_id: None,
+            causal_deps: vec![],
+            resource_key: None,
+            is_write: false,
+            checkpoint_ref: None,
+        }],
+        schedule: ScheduleRecord::default(),
+        checkpoints: vec![],
+        failing_seq: Some(1),
+        expected_failure: None,
+        completeness: Completeness::Complete,
+    };
+    let mut host_np =
+        DenyByDefaultReplayHost::new(&single_eff_bundle, ReplayMatchMode::StrictOrder).unwrap();
+    assert_eq!(host_np.call("Clock", "now_ns", &[]), Ok(Value::U64(1)));
+    assert_eq!(
+        host_np.call("Db", "bad_arg", &[Value::Func(FuncId(0))]),
+        Err(TrapCode::MissingCapability)
+    );
+    let rep_np = host_np.finish();
+    assert_eq!(rep_np.denied_calls, 1);
+    assert!(rep_np.has_divergences());
+    assert!(rep_np.divergences.iter().any(|d| matches!(
+        d,
+        ReplayDivergence::NonPortableArgument { cap, method, .. }
+            if cap == "Db" && method == "bad_arg"
+    )));
+    let mut deep_val = Value::Unit;
+    for _ in 0..=(MAX_OFFLINE_VALUE_DEPTH + 2) {
+        deep_val = Value::Array(vec![deep_val]);
+    }
+    let mut host_deep =
+        DenyByDefaultReplayHost::new(&single_eff_bundle, ReplayMatchMode::StrictOrder).unwrap();
+    assert_eq!(
+        host_deep.call("Db", "deep", &[deep_val]),
+        Err(TrapCode::MissingCapability)
+    );
+    assert!(host_deep.finish().divergences.iter().any(|d| matches!(
+        d,
+        ReplayDivergence::NonPortableArgument { cap, method, .. }
+            if cap == "Db" && method == "deep"
+    )));
+
+    // Defect 4: unrelated trap right after failing_seq is NOT reproduced_failing_seq.
+    let mut m_div = Module::new("wrong_trap");
+    let mut f_div = Function::new("main", Type::U64, sp(0, 40));
+    let ts = f_div.add_local("ts", Type::U64, false, sp(0, 4));
+    let b = f_div.add_block();
+    let bb = f_div.block_mut(b);
+    cap_call(bb, "Clock", "now_ns", vec![], Some(Place::local(ts)), sp(1, 5));
+    bb.push(Statement::Assert {
+        cond: Operand::Const(ConstValue::Bool(false)),
+        code: TrapCode::DivideByZero,
+        span: sp(6, 10),
+    });
+    bb.set_term(Terminator::Return {
+        value: Operand::copy_local(ts),
+        span: sp(11, 15),
+    });
+    m_div.add_function(f_div);
+    let mut b_wrong = single_eff_bundle.clone();
+    b_wrong.expected_failure = Some("assertion failed".into());
+    let mut vm_div = Vm::new(&m_div);
+    let res_div =
+        replay_bundle_on_vm(&mut vm_div, &b_wrong, ReplayMatchMode::StrictOrder, None).unwrap();
+    assert!(res_div.trap_message.is_some());
+    assert!(!res_div.reproduced_failing_seq);
+
+    // Same trap code matches expected_failure = "DivideByZero".
+    let mut b_right = single_eff_bundle.clone();
+    b_right.expected_failure = Some("DivideByZero".into());
+    let mut vm_div_ok = Vm::new(&m_div);
+    let res_div_ok =
+        replay_bundle_on_vm(&mut vm_div_ok, &b_right, ReplayMatchMode::StrictOrder, None).unwrap();
+    assert!(res_div_ok.reproduced_failing_seq);
+
+    // Defect 5: args_sha256 distinguishes oversized strings and deeply nested values.
+    let big_a = ReplayValue::String("a".repeat(MAX_OFFLINE_STRING_LEN + 16));
+    let big_b = ReplayValue::String("b".repeat(MAX_OFFLINE_STRING_LEN + 16));
+    assert_ne!(args_sha256(&[big_a]), args_sha256(&[big_b]));
+    let mut deep_a = ReplayValue::U32(1);
+    let mut deep_b = ReplayValue::U32(2);
+    for _ in 0..(MAX_OFFLINE_VALUE_DEPTH + 4) {
+        deep_a = ReplayValue::Array(vec![deep_a]);
+        deep_b = ReplayValue::Array(vec![deep_b]);
+    }
+    assert_ne!(args_sha256(&[deep_a]), args_sha256(&[deep_b]));
+
+    // Defect 6 + minor note 2: stale annotation cleared on rejected calls & bad extra_causal_deps rejected.
+    let mut live_ann = HostALiveProvider::new(10, false);
+    let mut rec_ann = RecordingHost::new(&mut live_ann);
+    rec_ann.annotate_next(EffectAnnotation {
+        receipt_id: Some("stale-rcpt-should-not-leak".into()),
+        ..EffectAnnotation::default()
+    });
+    assert_eq!(
+        rec_ann.call("Internal", "bad", &[]).unwrap_err(),
+        TrapCode::MissingCapability
+    );
+    let _ = rec_ann.call("Db", "query_stock", &[]).unwrap();
+    assert_eq!(rec_ann.effects()[0].receipt_id, None);
+
+    let mut live_dep = HostALiveProvider::new(10, false);
+    let mut rec_dep = RecordingHost::new(&mut live_dep);
+    rec_dep.annotate_next(EffectAnnotation {
+        extra_causal_deps: vec![5],
+        ..EffectAnnotation::default()
+    });
+    assert_eq!(
+        rec_dep.call("Db", "query_stock", &[]).unwrap_err(),
+        TrapCode::Panic
+    );
+    assert!(rec_dep.capture_error().is_some());
+
+    // Defect 7 + minor note 4: max_steps_per_exec applies per execution, and incomplete bundles rejected.
+    let wake_mod = build_missed_wake_vm_module();
+    let mut vm_measure = Vm::new(&wake_mod);
+    assert_eq!(vm_measure.call_by_name("main", vec![]).unwrap(), Value::U64(3));
+    let single_steps = vm_measure.steps as usize;
+    let wake_bundle = OfflineDecisionBundle {
+        version: OFFLINE_BUNDLE_VERSION,
+        scenario: "missed_wake_budget".into(),
+        source_host: "h".into(),
+        program_sha256: [0; 32],
+        initial_world_bytes: None,
+        entry_fn: "main".into(),
+        entry_args: vec![],
+        seed: 0,
+        effects: vec![],
+        schedule: ScheduleRecord::default(),
+        checkpoints: vec![],
+        failing_seq: None,
+        expected_failure: None,
+        completeness: Completeness::NativeInterleavingsUnobserved {
+            reason: "vm only".into(),
+        },
+    };
+    let (b_out, err_out) = explore_offline_vm_orders(
+        &wake_mod,
+        &wake_bundle,
+        SearchBound::new(8, 16, single_steps + 10),
+        &Value::U64(3),
+        "",
+    )
+    .unwrap();
+    assert_eq!(b_out.explored, 2);
+    assert!(matches!(err_out, Some((_, OrderError::StillBroken(_)))));
+
+    let mut trunc_wake = wake_bundle.clone();
+    trunc_wake.completeness = Completeness::Truncated {
+        reason: "ring wrapped".into(),
+    };
+    assert!(explore_offline_vm_orders(
+        &wake_mod,
+        &trunc_wake,
+        SearchBound::new(8, 16, 100_000),
+        &Value::U64(3),
+        "",
+    )
+    .is_err());
+
+    // Defect 8 + minor note 3: world_bytes replaces arg[0] on matching arity, rejects bad arity & non-zero schedule_cursor.
+    let upload = build_upload_module(false);
+    let mut live_up = HostALiveProvider::new(10, true);
+    let mut rec_up = RecordingHost::new(&mut live_up);
+    let uid = rec_up.call("Upload", "start", &[]).unwrap();
+    let _ = rec_up.call("Upload", "put_chunk", &[uid.clone(), Value::U32(0)]).unwrap();
+    let cp_world = snapshot_world(&Value::U32(1)).unwrap().bytes;
+    rec_up.record_checkpoint(1, Some(cp_world), test_digest(b"cp1"), 0);
+    let _ = rec_up.call("Clock", "now_ns", &[]).unwrap();
+    let _ = rec_up.call("Random", "next_u64", &[]).unwrap();
+    let _ = rec_up.call("Upload", "put_chunk", &[uid, Value::U32(1)]).unwrap_err();
+    let fseq = rec_up.last_seq().unwrap();
+    let mut up_bundle = rec_up
+        .into_bundle(
+            "up_cp",
+            "h",
+            [0; 32],
+            None,
+            "run_upload",
+            vec![ReplayValue::U32(0)], // intentionally 0; cp.world_bytes=U32(1) must replace arg[0]
+            0,
+            ScheduleRecord::default(),
+            Some(fseq),
+            Some("Panic".into()),
+        )
+        .unwrap();
+    let mut vm_up = Vm::new(&upload);
+    let res_up =
+        replay_bundle_on_vm(&mut vm_up, &up_bundle, ReplayMatchMode::StrictOrder, Some(1)).unwrap();
+    assert!(res_up.reproduced_failing_seq);
+    assert_eq!(res_up.host_report.effects_replayed, 3);
+
+    up_bundle.schedule.choices.push((1, 0));
+    up_bundle.checkpoints[0].schedule_cursor = 1;
+    let mut vm_cur = Vm::new(&upload);
+    assert!(
+        replay_bundle_on_vm(&mut vm_cur, &up_bundle, ReplayMatchMode::StrictOrder, Some(1)).is_err()
     );
 }
