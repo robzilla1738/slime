@@ -8,7 +8,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     about: r##"Emit or verify a regression test from a run, tape or replay token"##,
     help: &[
         HelpBlock { order: 62, text: r##"  keep TEST.slimecase --out TEST.slime [--max-opens N]"## },
-        HelpBlock { order: 102, text: r##"  keep RUN.slimerun --expect CONTRACT --out TEST.slimecase [--reduce-with BAD]"## },
+        HelpBlock { order: 102, text: r##"  keep RUN.slimerun --expect CONTRACT --out TEST.slimecase [--bundle] [--source FILE]... [--fixture FILE]... [--max-opens N] [--reduce-with BAD]"## },
         HelpBlock { order: 104, text: r##"  keep <orig> --tape T --candidate C --after N --out OUT.slime [--observe F]
                                                  Emit a runnable `.slime` regression test"## },
         HelpBlock { order: 106, text: r##"  keep --replay <token> [--file PATH] [--name NAME] [--out OUT.slime | --stdout]
@@ -17,6 +17,8 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
                                                  Verify a scalar regression test against both revisions"## },
     ],
     options: &[
+        OptionSpec { flags: &[r##"--bundle"##], value: None, help: r##"Emit self-contained SLMCASE2 bundle"## },
+        OptionSpec { flags: &[r##"--fixture"##], value: Some(r##"FILE"##), help: r##"Embed fixture file in SLMCASE2 bundle (repeatable)"## },
         OptionSpec { flags: &[r##"--max-opens"##], value: Some(r##"N"##), help: r##"Limit opens for .slimecase retention"## },
         OptionSpec { flags: &[r##"--expect"##], value: Some(r##"CONTRACT|T:V"##), help: r##"Expected contract or value"## },
         OptionSpec { flags: &[r##"--out"##], value: Some(r##"FILE"##), help: r##"Output regression test file"## },
@@ -200,14 +202,65 @@ pub(crate) fn run(raw: &[String]) -> Result<i32, CliError> {
         };
     }
     if raw.windows(2).any(|p| p[0] == "--out" && p[1].ends_with(".slimecase")) {
-        let (args, reduce_with) = match raw {
-            [args @ .., flag, candidate] if flag == "--reduce-with" => (args, Some(candidate.clone())),
-            _ => (raw, None),
+        let mut input: Option<String> = None;
+        let mut expect: Option<String> = None;
+        let mut out: Option<String> = None;
+        let mut reduce_with: Option<String> = None;
+        let mut max_opens: Option<u64> = None;
+        let mut sources: Vec<String> = Vec::new();
+        let mut fixtures: Vec<String> = Vec::new();
+        let mut use_bundle = false;
+        let mut i = 0;
+        while i < raw.len() {
+            match raw[i].as_str() {
+                "--expect" => expect = Some(next_arg(raw, &mut i, "--expect").map_err(CliError::usage)?),
+                "--out" => out = Some(next_arg(raw, &mut i, "--out").map_err(CliError::usage)?),
+                "--reduce-with" => reduce_with = Some(next_arg(raw, &mut i, "--reduce-with").map_err(CliError::usage)?),
+                "--bundle" => use_bundle = true,
+                "--source" => {
+                    use_bundle = true;
+                    sources.push(next_arg(raw, &mut i, "--source").map_err(CliError::usage)?);
+                }
+                "--fixture" => {
+                    use_bundle = true;
+                    fixtures.push(next_arg(raw, &mut i, "--fixture").map_err(CliError::usage)?);
+                }
+                "--max-opens" => {
+                    use_bundle = true;
+                    let n = next_arg(raw, &mut i, "--max-opens").map_err(CliError::usage)?;
+                    max_opens = Some(n.parse::<u64>().map_err(|_| CliError::usage("expected unsigned --max-opens"))?);
+                }
+                f if f.starts_with('-') => {
+                    return Err(CliError::usage(format!("unknown option `{f}` for `slime keep --out TEST.slimecase`")));
+                }
+                pos => {
+                    if input.is_some() {
+                        return Err(CliError::usage("usage: slime keep RUN.slimerun --expect CONTRACT --out TEST.slimecase [--bundle] [--source FILE]... [--fixture FILE]... [--max-opens N] [--reduce-with BAD]"));
+                    }
+                    input = Some(pos.to_owned());
+                }
+            }
+            i += 1;
+        }
+        let (Some(path), Some(expect), Some(out)) = (input, expect, out) else {
+            return Err(CliError::usage("usage: slime keep RUN.slimerun --expect CONTRACT --out TEST.slimecase [--bundle] [--source FILE]... [--fixture FILE]... [--max-opens N] [--reduce-with BAD]"));
         };
-        return match args {
-            [path, exp, expect, flag, out] if exp == "--expect" && flag == "--out" && path.ends_with(".slimerun") =>
-                crate::portable_case::keep(path, expect, out, reduce_with.as_deref()).map_err(CliError::runtime),
-            _ => Err(CliError::usage("usage: slime keep RUN.slimerun --expect CONTRACT --out TEST.slimecase [--reduce-with BAD]")),
+        if !path.ends_with(".slimerun") {
+            return Err(CliError::usage("usage: slime keep RUN.slimerun --expect CONTRACT --out TEST.slimecase [--bundle] [--source FILE]... [--fixture FILE]... [--max-opens N] [--reduce-with BAD]"));
+        }
+        return if use_bundle {
+            crate::portable_case::bundle::keep_bundle(crate::portable_case::bundle::BundleOptions {
+                input: &path,
+                expect: &expect,
+                output: &out,
+                sources: &sources,
+                fixtures: &fixtures,
+                max_opens,
+                reduce_with: reduce_with.as_deref(),
+            })
+            .map_err(CliError::runtime)
+        } else {
+            crate::portable_case::keep(&path, &expect, &out, reduce_with.as_deref()).map_err(CliError::runtime)
         };
     }
     match parse_keep(raw).map_err(CliError::usage)? {

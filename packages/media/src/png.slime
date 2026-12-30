@@ -72,20 +72,6 @@ fn filter_bpp_bytes(bpp_bits: u64) -> usize {
     if b == 0u64 { 1usize } else { b.to_usize() }
 }
 
-fn paeth(a: i32, b: i32, c: i32) -> i32 {
-    let p = a + b - c
-    let pa = if p >= a { p - a } else { a - p }
-    let pb = if p >= b { p - b } else { b - p }
-    let pc = if p >= c { p - c } else { c - p }
-    if pa <= pb && pa <= pc {
-        a
-    } else if pb <= pc {
-        b
-    } else {
-        c
-    }
-}
-
 fn unfilter_row(filter: u8, row: [u8], prev: [u8], bpp: usize, mut dst: Vec<u8>, dst_off: usize, offset: usize) -> Result<(), MediaError> {
     let len = row.len()
     if filter == 0u8 {
@@ -97,46 +83,202 @@ fn unfilter_row(filter: u8, row: [u8], prev: [u8], bpp: usize, mut dst: Vec<u8>,
         return Ok(())
     }
     if filter == 1u8 {
+        let head = if bpp < len { bpp } else { len }
         let mut i = 0usize
+        while i < head {
+            dst[dst_off + i] = row[i]
+            i += 1usize
+        }
         while i < len {
-            let a = if i >= bpp { dst[dst_off + i - bpp].to_u32() } else { 0u32 }
+            let a = dst[dst_off + i - bpp].to_u32()
             dst[dst_off + i] = ((row[i].to_u32() + a) & 0xffu32).to_u8()
             i += 1usize
         }
         return Ok(())
     }
     if filter == 2u8 {
-        let mut i = 0usize
-        while i < len {
-            let b = if prev.len() > 0usize { prev[i].to_u32() } else { 0u32 }
-            dst[dst_off + i] = ((row[i].to_u32() + b) & 0xffu32).to_u8()
-            i += 1usize
+        if prev.len() == 0usize {
+            let mut i = 0usize
+            while i < len {
+                dst[dst_off + i] = row[i]
+                i += 1usize
+            }
+        } else {
+            let mut i = 0usize
+            while i < len {
+                dst[dst_off + i] = ((row[i].to_u32() + prev[i].to_u32()) & 0xffu32).to_u8()
+                i += 1usize
+            }
         }
         return Ok(())
     }
     if filter == 3u8 {
-        let mut i = 0usize
-        while i < len {
-            let a = if i >= bpp { dst[dst_off + i - bpp].to_u32() } else { 0u32 }
-            let b = if prev.len() > 0usize { prev[i].to_u32() } else { 0u32 }
-            dst[dst_off + i] = ((row[i].to_u32() + ((a + b) >> 1u32)) & 0xffu32).to_u8()
-            i += 1usize
+        let head = if bpp < len { bpp } else { len }
+        if prev.len() == 0usize {
+            let mut i = 0usize
+            while i < head {
+                dst[dst_off + i] = row[i]
+                i += 1usize
+            }
+            while i < len {
+                let a = dst[dst_off + i - bpp].to_u32()
+                dst[dst_off + i] = ((row[i].to_u32() + (a >> 1u32)) & 0xffu32).to_u8()
+                i += 1usize
+            }
+        } else {
+            let mut i = 0usize
+            while i < head {
+                dst[dst_off + i] = ((row[i].to_u32() + (prev[i].to_u32() >> 1u32)) & 0xffu32).to_u8()
+                i += 1usize
+            }
+            while i < len {
+                let a = dst[dst_off + i - bpp].to_u32()
+                let b = prev[i].to_u32()
+                dst[dst_off + i] = ((row[i].to_u32() + ((a + b) >> 1u32)) & 0xffu32).to_u8()
+                i += 1usize
+            }
         }
         return Ok(())
     }
     if filter == 4u8 {
-        let mut i = 0usize
-        while i < len {
-            let a = if i >= bpp { dst[dst_off + i - bpp].to_i32() } else { 0i32 }
-            let b = if prev.len() > 0usize { prev[i].to_i32() } else { 0i32 }
-            let c = if i >= bpp && prev.len() > 0usize { prev[i - bpp].to_i32() } else { 0i32 }
-            let pr = paeth(a, b, c)
-            dst[dst_off + i] = ((row[i].to_i32() + pr) & 0xffi32).to_u8()
-            i += 1usize
+        let head = if bpp < len { bpp } else { len }
+        if prev.len() == 0usize {
+            let mut i = 0usize
+            while i < head {
+                dst[dst_off + i] = row[i]
+                i += 1usize
+            }
+            while i < len {
+                let a = dst[dst_off + i - bpp].to_u32()
+                dst[dst_off + i] = ((row[i].to_u32() + a) & 0xffu32).to_u8()
+                i += 1usize
+            }
+        } else {
+            let mut i = 0usize
+            while i < head {
+                dst[dst_off + i] = ((row[i].to_u32() + prev[i].to_u32()) & 0xffu32).to_u8()
+                i += 1usize
+            }
+            while i < len {
+                let a = dst[dst_off + i - bpp].to_i32()
+                let b = prev[i].to_i32()
+                let c = prev[i - bpp].to_i32()
+                let p = a + b - c
+                let pa = if p >= a { p - a } else { a - p }
+                let pb = if p >= b { p - b } else { b - p }
+                let pc = if p >= c { p - c } else { c - p }
+                let pr = if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+                dst[dst_off + i] = ((row[i].to_i32() + pr) & 0xffi32).to_u8()
+                i += 1usize
+            }
         }
         return Ok(())
     }
     Err(media_err(.InvalidData, offset, 202u32))
+}
+
+fn unfilter_rgba8_direct(filter: u8, raw: [u8], raw_off: usize, mut rgba: Vec<u8>, dst_off: usize, has_prev: bool, rb: usize) -> Result<(), MediaError> {
+    if filter == 0u8 {
+        let mut i = 0usize
+        while i < rb {
+            rgba[dst_off + i] = raw[raw_off + i]
+            i += 1usize
+        }
+        return Ok(())
+    }
+    if filter == 1u8 {
+        let head = if 4usize < rb { 4usize } else { rb }
+        let mut i = 0usize
+        while i < head {
+            rgba[dst_off + i] = raw[raw_off + i]
+            i += 1usize
+        }
+        while i < rb {
+            rgba[dst_off + i] = ((raw[raw_off + i].to_u32() + rgba[dst_off + i - 4usize].to_u32()) & 0xffu32).to_u8()
+            i += 1usize
+        }
+        return Ok(())
+    }
+    if filter == 2u8 {
+        if !has_prev {
+            let mut i = 0usize
+            while i < rb {
+                rgba[dst_off + i] = raw[raw_off + i]
+                i += 1usize
+            }
+        } else {
+            let prev_off = dst_off - rb
+            let mut i = 0usize
+            while i < rb {
+                rgba[dst_off + i] = ((raw[raw_off + i].to_u32() + rgba[prev_off + i].to_u32()) & 0xffu32).to_u8()
+                i += 1usize
+            }
+        }
+        return Ok(())
+    }
+    if filter == 3u8 {
+        let head = if 4usize < rb { 4usize } else { rb }
+        if !has_prev {
+            let mut i = 0usize
+            while i < head {
+                rgba[dst_off + i] = raw[raw_off + i]
+                i += 1usize
+            }
+            while i < rb {
+                rgba[dst_off + i] = ((raw[raw_off + i].to_u32() + (rgba[dst_off + i - 4usize].to_u32() >> 1u32)) & 0xffu32).to_u8()
+                i += 1usize
+            }
+        } else {
+            let prev_off = dst_off - rb
+            let mut i = 0usize
+            while i < head {
+                rgba[dst_off + i] = ((raw[raw_off + i].to_u32() + (rgba[prev_off + i].to_u32() >> 1u32)) & 0xffu32).to_u8()
+                i += 1usize
+            }
+            while i < rb {
+                let a = rgba[dst_off + i - 4usize].to_u32()
+                let b = rgba[prev_off + i].to_u32()
+                rgba[dst_off + i] = ((raw[raw_off + i].to_u32() + ((a + b) >> 1u32)) & 0xffu32).to_u8()
+                i += 1usize
+            }
+        }
+        return Ok(())
+    }
+    if filter == 4u8 {
+        let head = if 4usize < rb { 4usize } else { rb }
+        if !has_prev {
+            let mut i = 0usize
+            while i < head {
+                rgba[dst_off + i] = raw[raw_off + i]
+                i += 1usize
+            }
+            while i < rb {
+                rgba[dst_off + i] = ((raw[raw_off + i].to_u32() + rgba[dst_off + i - 4usize].to_u32()) & 0xffu32).to_u8()
+                i += 1usize
+            }
+        } else {
+            let prev_off = dst_off - rb
+            let mut i = 0usize
+            while i < head {
+                rgba[dst_off + i] = ((raw[raw_off + i].to_u32() + rgba[prev_off + i].to_u32()) & 0xffu32).to_u8()
+                i += 1usize
+            }
+            while i < rb {
+                let a = rgba[dst_off + i - 4usize].to_i32()
+                let b = rgba[prev_off + i].to_i32()
+                let c = rgba[prev_off + i - 4usize].to_i32()
+                let p = a + b - c
+                let pa = if p >= a { p - a } else { a - p }
+                let pb = if p >= b { p - b } else { b - p }
+                let pc = if p >= c { p - c } else { c - p }
+                let pr = if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+                rgba[dst_off + i] = ((raw[raw_off + i].to_i32() + pr) & 0xffi32).to_u8()
+                i += 1usize
+            }
+        }
+        return Ok(())
+    }
+    Err(media_err(.InvalidData, raw_off - 1usize, 202u32))
 }
 
 fn scale_sample_to_u8(val: u32, bit_depth: u8) -> u8 {
@@ -539,53 +681,48 @@ pub fn decode_png(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaErr
     let h = info.height.to_usize()
     if info.interlace == 0u8 {
         let rb = row_bytes_checked(info.width.to_u64(), bpp_bits, 8usize)?.to_usize()
-        let mut prev = alloc_zeroed_bytes(0usize)
-        let mut cur = alloc_zeroed_bytes(rb)
+        let raw_sl = raw.as_slice()
         let mut off = 0usize
         let mut y = 0usize
-        let fast_rgba8 = info.color_type == 6u8 && info.bit_depth == 8u8
-        let fast_rgb8 = info.color_type == 2u8 && info.bit_depth == 8u8 && trns.len() == 0usize
-        while y < h {
-            let filter = raw[off]
-            unfilter_row(filter, raw.as_slice()[(off + 1usize)..(off + 1usize + rb)], prev.as_slice(), f_bpp, mut cur, 0usize, off)?
-            off += 1usize + rb
-            let row_base = y * w * 4usize
-            if fast_rgba8 {
-                let mut i = 0usize
-                while i < rb {
-                    rgba[row_base + i] = cur[i]
-                    i += 1usize
-                }
-            } else if fast_rgb8 {
-                let mut x = 0usize
-                let mut si = 0usize
-                while x < w {
-                    let di = row_base + x * 4usize
-                    rgba[di] = cur[si]
-                    rgba[di + 1usize] = cur[si + 1usize]
-                    rgba[di + 2usize] = cur[si + 2usize]
-                    rgba[di + 3usize] = 255u8
-                    si += 3usize
-                    x += 1usize
-                }
-            } else {
-                let mut x = 0usize
-                while x < w {
-                    write_pixel_rgba(cur.as_slice(), x, row_base + x * 4usize, info, plte.as_slice(), trns.as_slice(), mut rgba, off)?
-                    x += 1usize
-                }
+        if info.color_type == 6u8 && info.bit_depth == 8u8 {
+            while y < h {
+                unfilter_rgba8_direct(raw_sl[off], raw_sl, off + 1usize, mut rgba, y * rb, y > 0usize, rb)?
+                off += 1usize + rb
+                y += 1usize
             }
-            if prev.len() != rb {
+        } else {
+            let mut prev = alloc_zeroed_bytes(0usize)
+            let mut cur = alloc_zeroed_bytes(rb)
+            let fast_rgb8 = info.color_type == 2u8 && info.bit_depth == 8u8 && trns.len() == 0usize
+            while y < h {
+                let filter = raw_sl[off]
+                unfilter_row(filter, raw_sl[(off + 1usize)..(off + 1usize + rb)], prev.as_slice(), f_bpp, mut cur, 0usize, off)?
+                off += 1usize + rb
+                let row_base = y * w * 4usize
+                if fast_rgb8 {
+                    let mut x = 0usize
+                    let mut si = 0usize
+                    while x < w {
+                        let di = row_base + x * 4usize
+                        rgba[di] = cur[si]
+                        rgba[di + 1usize] = cur[si + 1usize]
+                        rgba[di + 2usize] = cur[si + 2usize]
+                        rgba[di + 3usize] = 255u8
+                        si += 3usize
+                        x += 1usize
+                    }
+                } else {
+                    let mut x = 0usize
+                    while x < w {
+                        write_pixel_rgba(cur.as_slice(), x, row_base + x * 4usize, info, plte.as_slice(), trns.as_slice(), mut rgba, off)?
+                        x += 1usize
+                    }
+                }
+                let tmp = prev
                 prev = cur
-                cur = alloc_zeroed_bytes(rb)
-            } else {
-                let mut k = 0usize
-                while k < rb {
-                    prev[k] = cur[k]
-                    k += 1usize
-                }
+                cur = if tmp.len() == rb { tmp } else { alloc_zeroed_bytes(rb) }
+                y += 1usize
             }
-            y += 1usize
         }
     } else {
         let xs: [usize; 7] = [0usize, 4usize, 0usize, 2usize, 0usize, 1usize, 0usize]

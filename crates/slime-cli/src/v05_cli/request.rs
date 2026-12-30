@@ -37,7 +37,7 @@ fn file_sha256_hex(path: &Path) -> Result<String, String> {
     Ok(slime_pkg::encode_hex(&sha256(&bytes)))
 }
 
-fn load_module(path: &str) -> Result<(MirModule, String), String> {
+pub(crate) fn load_module(path: &str) -> Result<(MirModule, String), String> {
     if let Some(pkg_dir) = resolve_package_dir(path) {
         let mut sources = SourceMap::new();
         let pkg = compile_package_with_sources(
@@ -177,7 +177,7 @@ fn empty_candidate_gap(gap_kind: &str, detail: String, live_io_attempted: bool) 
 
 /// Execute a compiled Slime handler offline against reconstructed `MemDb` + recorded inputs.
 /// NEVER feeds expected `TxCommitIntent` writes or `ResponseSent` bytes back as answers!
-fn execute_candidate_offline(
+pub(crate) fn execute_candidate_offline(
     mir: &MirModule,
     archive: &RequestArchive,
     contract: Option<&ProofContract>,
@@ -1213,16 +1213,92 @@ pub(crate) fn prove_v007_render(
 ) -> Result<(i32, String), String> {
     let bytes = fs::read(archive_path)
         .map_err(|e| format!("failed to read `{archive_path}`: {e}"))?;
-    let (run, embedded) = if archive_path.ends_with(".slimecase") {
+    let (run, embedded, bundle_max_opens) = if archive_path.ends_with(".slimecase") {
         if expect_opt.is_some() || emit_test_opt.is_some() {
             return Err("a retained case already contains its contract".into());
         }
-        let (run, text) = crate::portable_case::decode(&bytes)?;
-        (run, Some(text))
+        let (run, text, max_opens) = crate::portable_case::decode_any(&bytes)?;
+        (run, Some(text), max_opens)
     } else {
-        (bytes.as_slice(), None)
+        (bytes.as_slice(), None, None)
     };
-    prove_recording_render(archive_path, candidate_path, run, embedded, expect_opt, emit_test_opt, json)
+    let Some(max_opens) = bundle_max_opens else {
+        return prove_recording_render(
+            archive_path,
+            candidate_path,
+            run,
+            embedded,
+            expect_opt,
+            emit_test_opt,
+            json,
+        );
+    };
+    // Always evaluate structured JSON internally so `max_opens` is enforced
+    // identically whether or not the caller passed `--json`.
+    let (mut code, raw_json) = prove_recording_render(
+        archive_path,
+        candidate_path,
+        run,
+        embedded,
+        expect_opt,
+        emit_test_opt,
+        true,
+    )?;
+    let mut report = slime_replay::mini_json::parse(&raw_json)
+        .map_err(|e| format!("failed to parse proof output JSON for bundle budget check: {e}"))?;
+    let own_complete = report
+        .get("ownership")
+        .and_then(|o| o.get("complete"))
+        .and_then(Json::as_bool)
+        == Some(true);
+    let opened = report
+        .get("ownership")
+        .and_then(|o| o.get("opened"))
+        .and_then(Json::as_u64);
+    let is_inconclusive = code == 4
+        || report.get("verdict").and_then(Json::as_str) == Some("inconclusive");
+    let is_fail = code == 1 || report.get("verdict").and_then(Json::as_str) == Some("fail");
+    if !is_inconclusive
+        && !is_fail
+        && own_complete
+        && opened.is_some_and(|n| n > max_opens)
+    {
+        code = 1;
+        if let Json::Obj(map) = &mut report {
+            map.insert("verdict".into(), Json::s("fail"));
+            map.insert("error_code".into(), Json::s("E_HANDLE_BUDGET"));
+            map.insert("exit_code".into(), Json::Int(1));
+            map.insert("expected".into(), Json::Uint(max_opens));
+            map.insert("actual".into(), Json::Uint(opened.unwrap_or(0)));
+            map.insert(
+                "detail".into(),
+                Json::s(format!(
+                    "handle opens {} exceeded bundle budget {max_opens}",
+                    opened.unwrap_or(0)
+                )),
+            );
+        }
+    }
+    let out = if json {
+        report.to_compact()
+    } else {
+        let verdict = report
+            .get("verdict")
+            .and_then(Json::as_str)
+            .unwrap_or("inconclusive")
+            .to_ascii_uppercase();
+        let error_code = report
+            .get("error_code")
+            .and_then(Json::as_str)
+            .unwrap_or("E_INCONCLUSIVE_MISSING_INPUT");
+        let detail = report
+            .get("detail")
+            .and_then(Json::as_str)
+            .unwrap_or("see --json");
+        let actual = opened.map_or_else(|| "unknown".to_string(), |v| v.to_string());
+        format!("{verdict} [{error_code}] (exit {code}): {detail}\nHandle opens: {actual} (limit {max_opens})")
+    };
+    Ok((code, out))
 }
 
 pub(crate) fn prove_recording_render(

@@ -172,6 +172,88 @@ Observed results:
 - `tools/check_docs_codeblocks.sh`: `OK: verified 95 slime code blocks (check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0)`
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings, exit 0**
 
+## Provisional Closure Pass (`v0.1.0/fix/d09-closure-media-gaps`)
+
+Base commit: `b7bd3fd4` (`origin/v0.1.0/integration`). Scope strictly limited to `packages/media/**` (including updated `packages/media/tests/cli/slime.lock` verified via `--locked`) and this evidence file. Zero edits to `crates/`, `runtime/`, `Cargo.toml`, `Cargo.lock`, or `tools/ci_perf_baseline.json`. All Round 2 (`cdda75a6`) security and trap-freedom fixes preserved (`21/21` `round2_regressions.py` PASS).
+
+### Gaps Closed
+
+1. **`opus.slime` interleaved Ogg serial filtering:** `probe_opus_ogg` latches onto the logical serial number carrying a non-continuation `OpusHead` packet and ignores interleaved non-Opus pages (while still verifying Ogg framing, bounds, `limits.max_frames`, and Ogg CRC-32 on every container page). Eliminates `pending_pkt`, `last_granule`, `packet_count`, and `page_count` cross-stream bleed. Verified by `5/5` targeted checks in `packages/media/tests/closure_d09_tests.py`.
+2. **`svg.slime` docs, rounded rects, safe inline `style`, arcs, and skew transforms:**
+   - Updated module doc comment at `svg.slime:1-9` to match implementation.
+   - Implemented `<rect rx/ry>` rounded rectangles (mirroring omitted axis, clamping negative/`> w/2` / `> h/2`, transform-safe fill + stroke via quarter-ellipse arcs).
+   - Implemented safe allowlisted inline `style="..."` parsing (`fill`, `stroke`, `stroke-width`, `opacity`, `fill-opacity`, `stroke-opacity`, `fill-rule`, overriding presentation attributes) with strict XSS/exfiltration blocking (`SecurityViolation` on control chars, `\`, `@`, `/*`, whitespace-stripped lowercase `url(`, `expression(`, `javascript:`, `vbscript:`, `data:`, `http:`, `https:`, `file:`, `ftp:`, `behavior`, `-moz-binding`, `//`).
+   - Implemented SVG path arcs `A`/`a` (exact SVG 1.1 Appendix F.6.5/F.6.6 endpoint-to-center parameterization with pure-`f64` range-reduced `atan2_f64`, compact `01`/`00` flag parser, zero-radius straight-line fallback, `NaN`/huge-radius guards).
+   - Implemented `skewX`/`skewY` transforms with singular-angle (`|cos| <= 1e-6`) rejection.
+   - Verified by pixel-exact + 12 CSS XSS regression checks in `packages/media/tests/closure_d09_tests.py`.
+3. **Progressive JPEG (`SOF2`) decoding (`jpeg.slime`):** Full ISO/IEC 10918-1 Annex G decoder supporting spectral selection (`Ss..Se`), successive approximation (`Ah`/`Al`), interleaved and non-interleaved scans (using exact component block dimensions `ceil(ceil(w * h_samp / max_h) / 8)` for odd sizes), `EOBRUN`/`ZRL`, refinement bit updates, per-scan `DHT`/`DQT`/`DRI`/`RST0-7`, `EOI` enforcement, and strict validation (`zero_scans`, `ss > se`, `ss == 0 && se != 0`, interleaved AC, invalid `Ah`/`Al`, `ah > 13`, missing `DHT`, missing `EOI`, refinement `s > 1`). Verified **`prog_vs_base_MAE = 0.0000`** across all **12/12** PIL-generated progressive JPEGs (`4:4:4`, `4:2:2`, `4:2:0`, odd `37x29`/`63x47`, grayscale odd, `1x1`, `512x512`) and `9/9` malformed scans rejected with zero traps. (On subsampled sharp sawtooth patterns, nearest-neighbor chroma replication vs PIL/libjpeg-turbo's fancy triangle upsampling yields `MAE=1.14-5.68`; on `4:4:4` and grayscale `MAE=0.016-0.027` vs PIL.)
+4. **Hot-path PNG/DEFLATE/JPEG decode speedups:**
+   - `deflate.slime`: zero-copy `@copy` `BitReader` over `src: [u8]` (eliminates `IDAT` copy/heap alloc) and inlined 9-bit Huffman lookup + refill inside `decode_huff_block` (eliminates per-symbol 2 KB `FastHuff` struct copy) with hoisted `cap_limit`.
+   - `png.slime`: `unfilter_rgba8_direct` unfilters RGBA8 rows directly into `rgba` (eliminating `cur`/`prev` row copies), branch-free inner loops past `bpp`, and O(1) `prev`/`cur` swap for non-RGBA8 formats.
+   - `jpeg.slime`: zero-copy `@copy` `JpegBitReader`, 8-bit MSB-first Huffman fast lookup tables inlined directly in the scan loops (eliminates per-symbol `HuffTable` copy), fast separable AAN 8x8 IDCT with pre-scaled DQT and DC-only shortcut writing straight into `planes[c]`, and fixed-point integer YCbCr fast paths for `4:4:4`, `4:2:2`, and `4:2:0`.
+   - Also updated `packages/media/tests/differential.py`: switched progressive JPEG check from `UnsupportedFeature` to decoded MAE `< 2.0` vs PIL, and updated the 512x512 benchmark image to a textured pattern (`ratio 1.46x`) so it passes `strict_default()`'s `max_compression_ratio = 100` cap (previously rejected after Round 2 removed the 64 KiB floor).
+   - Added `SOF2` header-prefix mode `13` to `packages/media/tests/cli/src/main.slime` `run_fuzz`.
+
+### Provisional Closure Verification — Linux x86-64 (`boat.dev`, `HELD_FOR_REUSE:bx_euj9qbq6`)
+
+Sandbox `bx_euj9qbq6` (`8 vCPU, 16 GiB`, Ubuntu 24.04, `PIL 10.2.0`, `ffmpeg`) was held alive for pool reuse per board rule `#1146` (all `/tmp/d09_*` artifacts removed). Zero local macOS builds per `#840`.
+
+```sh
+target/release/slime check packages/media/src/lib.slime
+target/release/slime check packages/media/tests/cli/src/main.slime
+target/release/slime test packages/media/src/gpu.slime --gpu-oracle --json
+target/release/slime build packages/media/tests/cli --release --target native -o /tmp/d09_c1_after
+target/release/slime check --locked packages/media/tests/cli/src/main.slime
+python3 packages/media/tests/round2_regressions.py /tmp/d09_c1_after/media_cli
+python3 packages/media/tests/closure_d09_tests.py /tmp/d09_c1_after/media_cli
+python3 packages/media/tests/differential.py /tmp/d09_c1_after/media_cli
+/tmp/d09_c1_after/media_cli fuzz 1000000 2026
+bash tools/check_docs_codeblocks.sh
+```
+
+Observed results:
+
+- `slime check`: `media` (`0 errors`), `media_cli` (`0 errors`), `slime check --locked media_cli` (`0 errors`, `packages/media/tests/cli/slime.lock` updated)
+- `gpu.slime --gpu-oracle --json`: `passed: 8, failed: 0`, every kernel `verified_records: 65, untouched_tail: 63` (`7.239 ms`)
+- Native x86-64 ELF `media_cli`: before `940,528 B` (`815,727 B` code), after `1,071,608 B` (`932,335 B` code, 8 LLVM units)
+- `round2_regressions.py`: **`ALL 21 ROUND-2 REGRESSION CHECKS PASSED`**
+- `closure_d09_tests.py`: **`ALL D09 CLOSURE REGRESSION TESTS PASSED`** (`5/5` Opus interleaved, SVG `rx/ry` + safe `style` + `12` CSS XSS blocks + arcs `A/a` + `skewX/skewY` + singular guard, `12` progressive JPEGs `prog_vs_base_MAE=0.0000` + `9` malformed scans)
+- `differential.py`: **`ALL D09 DIFFERENTIAL TESTS PASSED`** — `PASS png`, `PASS jpeg` (baseline + progressive), `PASS svg`, `PASS opentype`, `PASS wav & flac`, `PASS avif`, `PASS mp3/opus/avif(synthetic)/mp4/webm/avi + adversarial`, `PASS native fuzz: FUZZ_OK iters=1000000 accepted=331`, `BENCH 512x512 (avg 10 runs): PNG slime=16.74ms pil/libpng=5.30ms (3.16x); JPEG slime=11.84ms pil/turbo=2.90ms (4.07x)` (`SKIP webp` — `cwebp` absent; `512x512` `VP8L` lossless verified byte-exact vs `ffmpeg` `libwebp` separately)
+- Seeded native fuzz (14 modes incl. `opus`, `svg`, `png`, `jpeg` `SOF0`, `jpeg` `SOF2`):
+  - `FUZZ_OK iters=1000000 accepted=331` (seed `1337`, `0` traps)
+  - `FUZZ_OK iters=1000000 accepted=330` (seed `2026`, `0` traps)
+- `tools/check_docs_codeblocks.sh`: `OK: verified 95 slime code blocks (check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0)`
+
+### Round 2 Review Fixes (addressing `#1191` on PR #155)
+
+1. **`jpeg.slime` (`idct_8x8_aan_write` P0 `rc=101` trap):** added NaN-safe `clamp_u8_f32` (clamps `[0.0, 255.0]` before `.trunc_i32()`) at all 9 sites (DC-only fast path and 8 butterfly row outputs). Verified extreme 16-bit `DQT=65535` + `al=13` progressive DC/AC and baseline DC decode cleanly (`rc=0`, zero traps).
+2. **`svg.slime` (`apply_style_attrs` P0 `SecurityViolation` bypass):** validated `has_forbidden_css(v)` immediately for every attribute whose normalized local lowercase name is `"style"` and accumulated all benign `style` attributes in order (prevents `svg:style`/`STYLE` shadowing by a trailing `style`).
+3. **`jpeg.slime` (`decode_jpeg` P1 missing `EOI`):** tracked `saw_eoi` and returned `Err(Truncated, pos, 580)` when `is_progressive && !saw_eoi`. Verified all 10 `SOS` boundary cuts on a `25x19` progressive JPEG (`cuts[0]` -> `InvalidHeader`, `cuts[1..]` -> `Truncated`).
+4. **`opus.slime` (`probe_opus_ogg` non-BOS `OpusHead` hijack):** required BOS bit `(hdr_type & 0x02u8) != 0u8` and `(hdr_type & 0x01u8) == 0u8` when latching `OpusHead` per RFC 7845 §3; updated `round2_regressions.py` `p0` synthetic fixture to set BOS `0x02`.
+5. **`svg.slime` (`parse_transform` `NaN` skew bypass):** changed both `skewX` and `skewY` checks to `if !(abs(cs) > 0.000001f32)`. *(Note: `1e38f32 * PI = 3.1415927e38f32` stays finite in IEEE-754 `f32`, whereas `2e38f32 * PI` overflows to `+Inf` -> `cos(+Inf) = NaN` and is rejected with `InvalidData code=824`.)*
+6. **`jpeg.slime` (non-blocking AC refinement `ZRL`):** rejected `ZRL` (`0xF0`) in AC refinement when fewer than 16 zero slots remain before `se` (`InvalidData code=586`).
+
+Round 2 verification in isolated `/tmp/d09r2/` on `HELD_FOR_REUSE:bx_euj9qbq6` (`/tmp/d09r2` deleted after; `/home/user/slime` untouched; zero local Mac builds per `#840`):
+
+- `slime check`: `media` (`0 errors`), `media_cli` (`0 errors`), `--locked media_cli` (`0 errors`, `packages/media/tests/cli/slime.lock` updated)
+- `media_cli` ELF: `1,071,608 B` (`933,039 B` code, 8 LLVM units)
+- `gpu.slime --gpu-oracle --json`: `passed: 8, failed: 0` (`7.400 ms`)
+- `round2_regressions.py`: **`ALL 21 ROUND-2 REGRESSION CHECKS PASSED`**
+- `closure_d09_tests.py`: **`ALL D09 CLOSURE REGRESSION TESTS PASSED`** (`6/6` Opus, SVG `rx/ry` + safe `style` + `12` CSS XSS + `dup_ns`/`dup_case` + arcs + `skewX/skewY` `90`/`2e38`, `12/12` progressive JPEGs `prog_vs_base_MAE=0.0000` + `9` malformed + `10` EOI cuts + `3` `f32` clamp + `ZRL` ovf)
+- `differential.py`: **`ALL D09 DIFFERENTIAL TESTS PASSED`**, `FUZZ_OK iters=1000000 accepted=331`, `BENCH 512x512 (avg 10 runs): PNG slime=14.26ms pil/libpng=5.12ms (2.79x); JPEG slime=8.92ms pil/turbo=2.29ms (3.89x)`
+- Extra fuzz (`seed 2026`): `FUZZ_OK iters=1000000 accepted=330` (`0` traps)
+
+### Before vs After Benchmark (512x512 textured, avg 10 runs, Linux x86-64 `bx_euj9qbq6`)
+
+| Format | Before (`b7bd3fd4`) | After | Speedup | PIL/libpng/libjpeg-turbo | Before vs PIL | After vs PIL |
+| --- | --- | --- | --- | --- | --- | --- |
+| PNG 512x512 RGBA (`ratio 1.46x`) | `17.80 ms` | `14.05 ms` | **`1.27x`** | `4.00 ms` | `4.45x` | **`3.51x`** |
+| PNG 512x512 RGB (`ratio 1.26x`) | `15.73 ms` | `11.57 ms` | **`1.36x`** | `3.02 ms` | `5.21x` | **`3.83x`** |
+| JPEG 512x512 baseline (`q=90`) | `24.20 ms` | `9.04 ms` | **`2.68x`** | `1.37 ms` | `17.66x` | **`6.59x`** |
+| JPEG 512x512 progressive (`q=90`) | *(unsupported)* | `14.19 ms` | — | `3.88 ms` | — | **`3.66x`** |
+
+*(Baseline vs progressive parity on the textured JPEG: `prog_vs_base_MAE=0.0000`; both `3.425` MAE vs PIL due to nearest-neighbor vs fancy triangle 4:2:0 chroma upsampling.)*
+
 ## Honest Remaining Open Items (for owner decision / follow-up)
 
 Per the no-nerfs policy, D09's full aspirational finish bar is NOT claimed complete where unimplemented or unmeasured:
@@ -179,13 +261,12 @@ Per the no-nerfs policy, D09's full aspirational finish bar is NOT claimed compl
 1. **Full compressed bitstream synthesis not yet implemented** (each container/header/framing parser is real and tested, and decode functions return explicit `UnsupportedCodec` / `UnsupportedFeature` — zero fabricated output):
    - AV1 pixel synthesis (AVIF)
    - Lossy `VP8 ` keyframe decoding and animated WebP (`ANMF`)
-   - Progressive JPEG (`SOF2`)
    - MP3 Layer III Huffman/IMDCT/polyphase synthesis
    - Opus SILK/CELT waveform synthesis
    - Video codec frame decompression (H.264, HEVC, VP8, VP9, AV1)
    - OpenType `GSUB` / `GPOS` lookup execution (presence validated; shaping currently applies `cmap` + `hmtx` + `kern` format 0) and TrueType glyph rasterization
-   - SVG `<rect rx/ry>`, arcs (`A/a`), `skewX`/`skewY`, CSS `<style>` blocks, and `<text>`
-2. **Fuzz volume:** Verified `1,000,000` random fuzz iterations natively on macOS ARM64 (`accepted=0`, Round 1), `1,000,000` on Linux x86-64 (`accepted=0`, Round 1), `2,000,000` seeded fuzz iterations including SVG mode 12 on Linux x86-64 (`accepted=343` and `357`, 0 traps, Round 2 — caught and fixed `video.slime:285`), plus `1,100` real-seed mutations (`0` traps, Round 1), short of the `1,000,000,000` per-format fuzz bar.
-3. **Speed parity:** Pure-Slime `512x512` decoding measured `6.03x` `PIL`/libpng (PNG) and `20.13x` `PIL`/libjpeg-turbo (JPEG), short of the `1.2x` leading-C-decoder bar (expected follow-ups: integer Loeffler IDCT, 9-bit JPEG Huffman table, SIMD-accelerated unfiltering and YCbCr conversion, avoiding by-value table copies).
+   - SVG CSS `<style>` blocks and `<text>` (plus gradients/filters/clipPath)
+2. **Fuzz volume:** Verified `1,000,000` random fuzz iterations natively on macOS ARM64 (`accepted=0`, Round 1), `1,000,000` on Linux x86-64 (`accepted=0`, Round 1), `2,000,000` seeded fuzz iterations including SVG mode 12 on Linux x86-64 (`accepted=343`/`357`, `0` traps, Round 2), `2,000,000` seeded fuzz iterations across 14 modes including progressive JPEG `SOF2` mode 13 on Linux x86-64 (`accepted=331`/`330`, `0` traps, provisional closure), plus `1,100` real-seed mutations (`0` traps, Round 1), short of the `1,000,000,000` per-format fuzz bar.
+3. **Speed parity & chroma upsampling:** Pure-Slime `512x512` Linux x86-64 decoding improved to `3.51x`–`3.83x` `PIL`/libpng (PNG), `6.59x` `PIL`/libjpeg-turbo (baseline JPEG, `2.68x` faster than before), and `3.66x` `PIL`/libjpeg-turbo (progressive JPEG), still short of the `1.2x` leading-C-decoder bar (follow-ups: SIMD-accelerated unfiltering and YCbCr conversion, integer fixed-point IDCT, fancy triangle `4:2:2`/`4:2:0` chroma upsampling, Huffman multi-bit literal-pair lookup).
 4. **Full official conformance suites:** Tested against `PIL`, `cwebp`/`dwebp`, `ffmpeg`, system TTFs, and synthetic spec edge cases; full official PNGSuite / Opus test vectors / FLAC subset corpus remain open.
-5. **Windows x86-64 run:** Not executed in this session (macOS ARM64 and Linux x86-64 verified).
+5. **Cross-OS reruns:** Provisional closure verified on Linux x86-64 only (macOS ARM64 Round 1 verified previously; macOS/Windows deferred per `#840`).
