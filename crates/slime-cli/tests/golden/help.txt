@@ -102,7 +102,7 @@ Commands:
                                                  Branch from tick N onto edited code & trace diff
   compare <orig> <edited> --tape T [--after N] [--observe F] [--json]
                                                  Diff baseline vs edited outcome over a `.tape`
-  keep RUN.slimerun --expect CONTRACT --out TEST.slimecase [--reduce-with BAD]
+  keep RUN.slimerun --expect CONTRACT --out TEST.slimecase [--bundle] [--source FILE]... [--fixture FILE]... [--max-opens N] [--reduce-with BAD]
   open TEST.slimecase [--json]   Inspect recorded order without running code
   keep <orig> --tape T --candidate C --after N --out OUT.slime [--observe F]
                                                  Emit a runnable `.slime` regression test
@@ -120,6 +120,8 @@ Commands:
   prove <file.slimerun> [--candidate PKG | --source FILE] [--original FILE] [--expect CONTRACT|T:V] [--emit-test PATH] [--continue sim] [--sims N] [--json]
                                                  Verify a candidate offline against recorded inputs and contract.
                                                  --sims N checks N alternative whole-task orders in the VM.
+  prove --history PATH --candidate PKG [--expect CONTRACT] [--policy APPROVALS] [--jobs N] [--require-approved] [--json]
+                                                 Replay a candidate against saved runs in parallel and gate by cause
   gpu cost <file|pkg> [--json]                   Estimate GPU pass costs, bottlenecks & savings
   bind <header.h> --out DIR [--name N] [--lib L] [--umbrella] [--json]
     [--rust <crate|rustdoc.json> [--max-workers W] [--max-queue Q] [--allow-unsafe] [--no-default-features]]

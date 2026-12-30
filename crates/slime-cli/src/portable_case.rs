@@ -5,7 +5,7 @@ use std::{fs, io::Write};
 const MAGIC: &[u8; 8] = b"SLMCASE1";
 const HEADER: usize = 8 + 4 + 32;
 
-fn validate(run: &[u8], contract: &str) -> Result<(), String> {
+pub(crate) fn validate_case_contract(run: &[u8], contract: &str) -> Result<(), String> {
     let archive = RequestArchive::decode(run)?;
     let policy = ProofContract::parse_toml(contract)?;
     if !policy.readonly_digests.is_empty() {
@@ -19,6 +19,10 @@ fn validate(run: &[u8], contract: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn is_slimecase(bytes: &[u8]) -> bool {
+    bytes.starts_with(MAGIC) || bundle::is_v2(bytes)
+}
+
 pub fn keep(
     input: &str,
     expect: &str,
@@ -27,7 +31,7 @@ pub fn keep(
 ) -> Result<i32, String> {
     let run = fs::read(input).map_err(|e| e.to_string())?;
     let contract = fs::read_to_string(expect).map_err(|e| e.to_string())?;
-    validate(&run, &contract)?;
+    validate_case_contract(&run, &contract)?;
     let run = if let Some(bad) = reduce_with {
         reduce(run, input, &contract, bad)?
     } else {
@@ -56,6 +60,15 @@ pub fn keep(
 }
 
 pub fn decode(input: &[u8]) -> Result<(&[u8], &str), String> {
+    let (run, contract, _) = decode_any(input)?;
+    Ok((run, contract))
+}
+
+pub(crate) fn decode_any(input: &[u8]) -> Result<(&[u8], &str, Option<u64>), String> {
+    if bundle::is_v2(input) {
+        let (manifest, contract, run) = bundle::decode_bundle(input)?;
+        return Ok((run, contract, manifest.assertions.max_opens));
+    }
     if input.len() < HEADER || !input.starts_with(MAGIC) {
         return Err("unsupported or incomplete .slimecase".into());
     }
@@ -69,13 +82,22 @@ pub fn decode(input: &[u8]) -> Result<(&[u8], &str), String> {
         .split_at_checked(size as usize)
         .ok_or("truncated case")?;
     let contract = std::str::from_utf8(text).map_err(|e| e.to_string())?;
-    validate(run, contract)?;
-    Ok((run, contract))
+    validate_case_contract(run, contract)?;
+    Ok((run, contract, None))
 }
 
 /// Inspect the event order without executing a candidate or printing bodies.
 pub fn inspect(path: &str, json: bool) -> Result<i32, String> {
     let input = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    if bundle::is_v2(&input) {
+        let (manifest, policy, run) = bundle::decode_bundle(&input)?;
+        let archive = RequestArchive::decode(run)?;
+        if json {
+            println!("{}", bundle::inspect_v2_json(&input, &manifest, policy, run, &archive));
+            return Ok(0);
+        }
+        return inspect_request(&input, run, Some(policy), false);
+    }
     let (run, policy) = decode(&input)?;
     inspect_request(&input, run, Some(policy), json)
 }
@@ -93,7 +115,9 @@ pub(crate) fn inspect_request(
     } else {
         println!(
             "{}  {} events  SHA-256 {}",
-            if policy.is_some() {
+            if bundle::is_v2(input) {
+                "SLMCASE2"
+            } else if policy.is_some() {
                 "SLMCASE1"
             } else {
                 "SLMRUN02"
@@ -131,10 +155,17 @@ pub(crate) fn inspect_request(
 // infer safety from the final state or from matching exit codes alone.
 fn reduce(original: Vec<u8>, input: &str, text: &str, candidate: &str) -> Result<Vec<u8>, String> {
     use slime_replay::{
-        mini_json, request_proof::preserve_contract_causal_requests, slimerun::RunEventKind,
+        mini_json,
+        request_proof::{minimize_request_archive, preserve_contract_causal_requests},
+        slimerun::RunEventKind,
     };
     let archive = RequestArchive::decode(&original)?;
-    if archive.truncated_tail || !archive.header.complete || archive.header.dropped_events != 0 {
+    if archive.truncated_tail
+        || !archive.header.complete
+        || archive.header.dropped_events != 0
+        || archive.header.dropped_bytes != 0
+        || archive.header.excluded_requests != 0
+    {
         return Err("cannot reduce an incomplete recording".into());
     }
     let contract = ProofContract::parse_toml(text)?;
@@ -163,7 +194,6 @@ fn reduce(original: Vec<u8>, input: &str, text: &str, candidate: &str) -> Result
         .map(|key| report.get(key).cloned()))
     };
     let expected = signature(&original)?;
-    let reduced = preserve_contract_causal_requests(&archive, &contract);
     let count = |a: &RequestArchive| {
         a.events
             .iter()
@@ -171,15 +201,36 @@ fn reduce(original: Vec<u8>, input: &str, text: &str, candidate: &str) -> Result
             .count()
     };
     let before = count(&archive);
-    let encoded = reduced.encode()?;
-    let (result, after) = if count(&reduced) < before
-        && encoded.len() < original.len()
-        && signature(&encoded).is_ok_and(|got| got == expected)
-    {
-        (encoded, count(&reduced))
+    let (mut result, mut after) = if !contract.require_all_requests {
+        let reduced = preserve_contract_causal_requests(&archive, &contract);
+        let encoded = reduced.encode()?;
+        if count(&reduced) < before
+            && encoded.len() < original.len()
+            && signature(&encoded).is_ok_and(|got| got == expected)
+        {
+            (encoded, count(&reduced))
+        } else {
+            (original.clone(), before)
+        }
     } else {
         (original.clone(), before)
     };
+    if !contract.require_all_requests && after > 1 {
+        let cur = RequestArchive::decode(&result)?;
+        let key = "match".to_owned();
+        let dd = minimize_request_archive(&cur, |trial| {
+            let bytes = trial.encode().ok()?;
+            (signature(&bytes).ok()? == expected).then(|| key.clone())
+        });
+        let dd_bytes = dd.encode()?;
+        let dd_count = count(&dd);
+        if (dd_count < after || dd_bytes.len() < result.len())
+            && signature(&dd_bytes).is_ok_and(|got| got == expected)
+        {
+            result = dd_bytes;
+            after = dd_count;
+        }
+    }
     if signature(&result)? != expected {
         return Err("the first failure changed during reduction".into());
     }
@@ -193,6 +244,11 @@ fn reduce(original: Vec<u8>, input: &str, text: &str, candidate: &str) -> Result
 
 pub fn inspect_json(path: &str) -> Result<String, String> {
     let input = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    if bundle::is_v2(&input) {
+        let (manifest, contract, run) = bundle::decode_bundle(&input)?;
+        let archive = RequestArchive::decode(run)?;
+        return Ok(bundle::inspect_v2_json(&input, &manifest, contract, run, &archive));
+    }
     let (run, policy) = if !path.ends_with(".slimecase") && RequestArchive::is_slimerun02(&input) {
         (input.as_slice(), None)
     } else {
@@ -272,4 +328,6 @@ fn inspection(input: &[u8], run: &[u8], policy: Option<&str>, archive: &RequestA
     ])
     .to_compact()
 }
+pub(crate) mod bundle;
+pub(crate) mod replay_batch;
 pub(crate) mod source;

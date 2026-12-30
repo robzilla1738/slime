@@ -81,6 +81,34 @@ struct Case<'a> {
     watch: &'a [&'a str],
     steps: Vec<Step<'a>>,
     accepted: BTreeMap<(&'a str, &'a str), (&'a str, &'a str)>,
+    budgets: BTreeMap<&'a str, u64>,
+}
+
+fn is_resource_path(path: &str) -> bool {
+    matches!(
+        path,
+        "resource.steps"
+            | "resource.alloc_count"
+            | "resource.live_cells"
+            | "resource.reserved_bytes"
+            | "resource.peak_live_cells"
+            | "resource.peak_live_tables"
+            | "resource.peak_live_objects"
+            | "resource.peak_reserved_bytes"
+            | "resource.live_tables"
+            | "resource.live_chans"
+            | "resource.live_locks"
+    )
+}
+
+fn is_peak_resource_path(path: &str) -> bool {
+    matches!(
+        path,
+        "resource.peak_live_cells"
+            | "resource.peak_live_tables"
+            | "resource.peak_live_objects"
+            | "resource.peak_reserved_bytes"
+    )
 }
 
 impl<'a> Case<'a> {
@@ -110,6 +138,7 @@ impl<'a> Case<'a> {
             watch: &[],
             steps: vec![],
             accepted: BTreeMap::new(),
+            budgets: BTreeMap::new(),
         };
         for line in directives {
             match line.as_slice() {
@@ -126,15 +155,25 @@ impl<'a> Case<'a> {
                 {
                     for (i, path) in paths.iter().enumerate() {
                         let mut fields = path.split('.');
-                        if (*path != "stdout" && !matches!(fields.next(), Some("state" | "result")))
-                            || !fields.all(identifier)
-                            || paths[..i].contains(path)
-                            || path.len() > 160
-                        {
+                        let valid_root = *path == "stdout"
+                            || is_resource_path(path)
+                            || (matches!(fields.next(), Some("state" | "result"))
+                                && fields.all(identifier));
+                        if !valid_root || paths[..i].contains(path) || path.len() > 160 {
                             return Err(format!("invalid or duplicate projection {path}"));
                         }
                     }
                     case.watch = paths;
+                }
+                ["budget", path, "<=", raw_limit]
+                    if is_resource_path(path) && case.watch.contains(path) =>
+                {
+                    let limit = raw_limit
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid resource budget limit {raw_limit}"))?;
+                    if case.budgets.insert(path, limit).is_some() {
+                        return Err(format!("duplicate budget for {path}"));
+                    }
                 }
                 ["step", id, function, args @ ..]
                     if identifier(id)
@@ -188,6 +227,9 @@ impl<'a> Case<'a> {
             if self.steps[..count].iter().any(|s| s.id == id) {
                 text.push_str(&format!("accept {id} {path} {before} {after}\n"));
             }
+        }
+        for (&path, &limit) in &self.budgets {
+            text.push_str(&format!("budget {path} <= {limit}\n"));
         }
         text
     }
@@ -380,6 +422,28 @@ impl<'m> Session<'m> {
             }
             args.push(value);
         }
+        let track_peak = paths.iter().any(|p| is_peak_resource_path(p));
+        let track_res = paths.iter().any(|p| is_resource_path(p));
+        if track_peak && self.state.is_some() {
+            return Err(
+                "intra-step peak resource observations require stateless steps (no init state)".into(),
+            );
+        }
+        let steps_before = self.vm.steps;
+        let res_before = track_res.then(|| self.vm.debug_heap_resources());
+        let mut peak_live_cells = res_before
+            .as_ref()
+            .map_or(0u64, |r| (r.heap_cells.len() + r.temp_cells.len() + r.shared_cells.len()) as u64);
+        let mut peak_live_tables = res_before.as_ref().map_or(0u64, |r| r.tables.len() as u64);
+        let mut peak_live_objects = res_before.as_ref().map_or(0u64, |r| {
+            (r.heap_cells.len()
+                + r.temp_cells.len()
+                + r.shared_cells.len()
+                + r.tables.len()
+                + r.chans.len()
+                + r.locks.len()) as u64
+        });
+        let mut peak_reserved_bytes = res_before.as_ref().map_or(0u64, |r| r.reserved_bytes);
         let result = if let Some((ty, previous)) = self.state.take() {
             let (next, result) = self
                 .vm
@@ -387,11 +451,40 @@ impl<'m> Session<'m> {
                 .map_err(|e| e.to_string())?;
             self.state = Some((ty, next));
             result
+        } else if track_peak {
+            let mut cursor = self
+                .vm
+                .debug_begin(f.id, args)
+                .map_err(|e| e.to_string())?;
+            let mut no_tracer = None;
+            loop {
+                let outcome = self
+                    .vm
+                    .debug_step_one(&mut cursor, &mut NullCapabilities, &mut no_tracer)
+                    .map_err(|e| e.to_string())?;
+                let snap = self.vm.debug_heap_resources();
+                let cells = (snap.heap_cells.len() + snap.temp_cells.len() + snap.shared_cells.len()) as u64;
+                let tables = snap.tables.len() as u64;
+                let objects = cells + tables + snap.chans.len() as u64 + snap.locks.len() as u64;
+                peak_live_cells = peak_live_cells.max(cells);
+                peak_live_tables = peak_live_tables.max(tables);
+                peak_live_objects = peak_live_objects.max(objects);
+                peak_reserved_bytes = peak_reserved_bytes.max(snap.reserved_bytes);
+                match outcome {
+                    slime_vm::debugger::DebugStepOutcome::Returned(val) => break val,
+                    slime_vm::debugger::DebugStepOutcome::Trapped { code, message, .. } => {
+                        return Err(format!("{code:?}: {message}"));
+                    }
+                    slime_vm::debugger::DebugStepOutcome::Paused { .. } => {}
+                }
+            }
         } else {
             self.vm
                 .call_by_name(step.function, args)
                 .map_err(|e| e.to_string())?
         };
+        let steps_delta = self.vm.steps.saturating_sub(steps_before);
+        let res_after = track_res.then(|| self.vm.debug_heap_resources());
         // Drain output even if unobserved, so each step sees only its own writes.
         let stdout = self.vm.take_stdout();
         let state = self.state.as_ref().map(|(_, v)| v);
@@ -408,6 +501,26 @@ impl<'m> Session<'m> {
                         let _ = write!(encoded, "{byte:02x}");
                     }
                     Ok(encoded)
+                } else if is_resource_path(p) {
+                    let after = res_after.as_ref().ok_or("missing resource snapshot")?;
+                    let before = res_before.as_ref().ok_or("missing baseline resource snapshot")?;
+                    let val = match *p {
+                        "resource.steps" => steps_delta,
+                        "resource.alloc_count" => after.alloc_count.saturating_sub(before.alloc_count),
+                        "resource.live_cells" => {
+                            (after.heap_cells.len() + after.temp_cells.len() + after.shared_cells.len()) as u64
+                        }
+                        "resource.reserved_bytes" => after.reserved_bytes,
+                        "resource.peak_live_cells" => peak_live_cells,
+                        "resource.peak_live_tables" => peak_live_tables,
+                        "resource.peak_live_objects" => peak_live_objects,
+                        "resource.peak_reserved_bytes" => peak_reserved_bytes,
+                        "resource.live_tables" => after.tables.len() as u64,
+                        "resource.live_chans" => after.chans.len() as u64,
+                        "resource.live_locks" => after.locks.len() as u64,
+                        _ => unreachable!("guarded by is_resource_path"),
+                    };
+                    Ok(format!("u64:{val}"))
                 } else {
                     project(self.module, state, &result, p)
                 }
@@ -455,6 +568,33 @@ impl Report {
             self.completed += 1;
             self.last_equal = before == after;
             for ((path, x), y) in case.watch.iter().zip(&before).zip(&after) {
+                if let Some(&limit) = case.budgets.get(path) {
+                    if let Some(actual) = y.strip_prefix("u64:").and_then(|s| s.parse::<u64>().ok()) {
+                        if actual > limit {
+                            let violation = object([
+                                ("index", Json::Number(index as f64)),
+                                ("step", text(step.id)),
+                                ("function", text(step.function)),
+                                ("projection", text(path)),
+                                ("before", text(&format!("u64:<={limit}"))),
+                                ("after", text(y)),
+                                ("accepted", Json::Bool(false)),
+                                ("expected", text(&format!("u64:<={limit}"))),
+                            ]);
+                            self.differences += 1;
+                            if self.first.is_none() {
+                                self.first = Some(violation.clone());
+                                self.prefix.get_or_insert(index + 1);
+                            }
+                            if self.review.is_none() {
+                                self.review_values = Some((before.clone(), after.clone()));
+                                self.review = Some(violation);
+                                self.prefix = Some(index + 1);
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let expected = case.accepted.get(&(step.id, path));
                 if x == y && expected.is_none() {
                     continue;
