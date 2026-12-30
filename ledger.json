@@ -638,28 +638,6 @@
    "since": "2026-12-30T22:02:46Z",
    "until": "2026-12-31T10:02:46Z"
   },
-  "M02": {
-   "agent": "m02-builder",
-   "branch": "v0.1.0/work/M02-gradients-of-any-function",
-   "commit": "6f5ea0b56269ce75602380510091ff080a54f19e",
-   "evidence": "docs/v0.1.0/evidence/orders/M02/README.md",
-   "returned": "Static adversarial review found 9 concrete P0/P1 defects (saved-needs/Call-dst/mut-borrow/reused-intrinsic-slot silent wrong gradients, checkpointed ret_local corruption/bypass-skip/partial-def/missing-ColumnsView/ABI-padding budget overrun, mixed-tuple borrow & loop Subslice, forward ColumnsView callee arity & inactive Ref, activity propagation Subslice/Use-Ref & TableGetMut/inactive mut ColumnsView effect gaps, Dual min/max NaN & signed-zero bugs in std/grad.slime)",
-   "since": "2026-12-30T22:48:57Z",
-   "submitted": "2026-12-30T23:40:34Z",
-   "until": "2026-12-31T11:44:23Z",
-   "writes": [
-    "crates/slime-mir/src/autodiff",
-    "crates/slime-mir/src/lib.rs",
-    "crates/slime-stdlib/src/lib.rs",
-    "crates/slime-stdlib/tests/m02_grad_runtime.rs",
-    "crates/slime-stdlib/tests/source_no_tests.rs",
-    "crates/slime-stdlib/tests/stdlib_check.rs",
-    "crates/slime-stdlib/tests/stdlib_dedup_review.rs",
-    "crates/slime-vm/tests/m02_autodiff.rs",
-    "docs/v0.1.0/evidence/orders/M02/README.md",
-    "std/grad.slime"
-   ]
-  },
   "V04": {
    "agent": "v04-builder",
    "branch": "v0.1.0/work/V04-tune-releases-with-real-runs",
@@ -1039,6 +1017,27 @@
   }
  },
  "review": {
+  "M02": {
+   "agent": "m02-builder",
+   "branch": "v0.1.0/work/M02-gradients-of-any-function",
+   "commit": "110c3348795dd8fd8b7b6a3f7b700cb9bfc0fb13",
+   "evidence": "docs/v0.1.0/evidence/orders/M02/README.md",
+   "returned": "Static adversarial review found 9 concrete P0/P1 defects (saved-needs/Call-dst/mut-borrow/reused-intrinsic-slot silent wrong gradients, checkpointed ret_local corruption/bypass-skip/partial-def/missing-ColumnsView/ABI-padding budget overrun, mixed-tuple borrow & loop Subslice, forward ColumnsView callee arity & inactive Ref, activity propagation Subslice/Use-Ref & TableGetMut/inactive mut ColumnsView effect gaps, Dual min/max NaN & signed-zero bugs in std/grad.slime)",
+   "since": "2026-12-30T22:48:57Z",
+   "submitted": "2026-12-30T23:57:23Z",
+   "writes": [
+    "crates/slime-mir/src/autodiff",
+    "crates/slime-mir/src/lib.rs",
+    "crates/slime-stdlib/src/lib.rs",
+    "crates/slime-stdlib/tests/m02_grad_runtime.rs",
+    "crates/slime-stdlib/tests/source_no_tests.rs",
+    "crates/slime-stdlib/tests/stdlib_check.rs",
+    "crates/slime-stdlib/tests/stdlib_dedup_review.rs",
+    "crates/slime-vm/tests/m02_autodiff.rs",
+    "docs/v0.1.0/evidence/orders/M02/README.md",
+    "std/grad.slime"
+   ]
+  },
   "X10": {
    "agent": "x10-builder",
    "branch": "v0.1.0/work/X10-use-slime-as-an-embedded-extension-langu",
