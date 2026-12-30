@@ -743,6 +743,16 @@ pub fn main() {
     assert_eq!(vm32.stdout(), expected_w32, "vm32 mismatch");
 
     assert_eq!(run_d02_wasm(&mir32), expected_w32, "wasm32 mismatch");
+
+    // Verify narrowed Vec<u8> / Vec<u16> literal coercion preserves packed table layout.
+    let vec_src = r#"
+pub fn main() {
+    let a: Vec<u8> = [1, 2, 3]
+    let b: Vec<u16> = [4, 5, 6]
+    println("{a[2]}:{b[1]}")
+}
+"#;
+    assert_eq!(capture_print(vec_src, "main").expect("Vec<u8>/Vec<u16> literal"), "3:5\n");
 }
 
 #[test]

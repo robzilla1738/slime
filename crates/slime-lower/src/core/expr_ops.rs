@@ -101,8 +101,7 @@ impl<'a> MirLowerCtx<'a> {
                 Some(Ty::VecList(inner)) => slime_check::ty::subst_ty(&inner, &self.type_args),
                 _ => return Operand::Const(ConstValue::Unit),
             };
-            let ety = self.lower_checked_ty(&elem_chk);
-            let (etid, tid) = self.buffer_for_elem(ety);
+            let (etid, tid) = self.buffer_type(&Ty::VecList(Box::new(elem_chk)));
             let cap = Operand::Const(ConstValue::U32(elems.len().max(1) as u32));
             let tmp = bc.new_temp(Type::Table(etid), span);
             bc.emit(Statement::Assign {
