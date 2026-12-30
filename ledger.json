@@ -685,27 +685,6 @@
     "std/http.slime",
     "std/ws.slime"
    ]
-  },
-  "V05": {
-   "agent": "v05-builder",
-   "branch": "v0.1.0/work/V05-answer-every-edit-in-ten-milliseconds",
-   "commit": "6ae2f4d3e6f4460d39979d9257944fb1e60dd16c",
-   "evidence": "docs/v0.1.0/evidence/orders/V05/README.md",
-   "returned": "Round 1 blind review found 2 verified functional defects (WatchDb accepting impl method main as top-level main bypassing E0201; check_sigs-without-verified fast path skipping lower_to_gpu and retaining stale E_GPU_VALIDATION while dropping E0529) plus Fast path 1d partial-mutation atomicity / omitted span shifts in shift_hir_spans_from, old_check_clean_for_mini pre-shift comparison bug, Fast path 1b has_mir_linear hardcode, and mini_check transfers handling.",
-   "since": "2026-12-30T13:12:53Z",
-   "submitted": "2026-12-30T14:07:30Z",
-   "until": "2026-12-31T02:22:22Z",
-   "writes": [
-    "crates/slime-cli/src/test_watch.rs",
-    "crates/slime-cli/src/watch_leaf_tests.rs",
-    "crates/slime-db",
-    "crates/slime-hir/src/lib.rs",
-    "crates/slime-hir/src/lower.rs",
-    "crates/slime-hir/src/relocate.rs",
-    "crates/slime-hir/src/relower.rs",
-    "crates/slime-syntax/src/incremental.rs",
-    "docs/v0.1.0/evidence/orders/V05"
-   ]
   }
  },
  "held": {},
@@ -847,6 +826,26 @@
     "crates/slime-store",
     "docs/v0.1.0/evidence/orders/S06",
     "runtime/slime-rt-store"
+   ]
+  },
+  "V05": {
+   "agent": "v05-builder",
+   "branch": "v0.1.0/work/V05-answer-every-edit-in-ten-milliseconds",
+   "commit": "64ebfbd7079f3296551c6e8d17bf01a6e3902e71",
+   "evidence": "docs/v0.1.0/evidence/orders/V05/README.md",
+   "returned": "Round 1 blind review found 2 verified functional defects (WatchDb accepting impl method main as top-level main bypassing E0201; check_sigs-without-verified fast path skipping lower_to_gpu and retaining stale E_GPU_VALIDATION while dropping E0529) plus Fast path 1d partial-mutation atomicity / omitted span shifts in shift_hir_spans_from, old_check_clean_for_mini pre-shift comparison bug, Fast path 1b has_mir_linear hardcode, and mini_check transfers handling.",
+   "since": "2026-12-30T13:12:53Z",
+   "submitted": "2026-12-30T14:35:57Z",
+   "writes": [
+    "crates/slime-cli/src/test_watch.rs",
+    "crates/slime-cli/src/watch_leaf_tests.rs",
+    "crates/slime-db",
+    "crates/slime-hir/src/lib.rs",
+    "crates/slime-hir/src/lower.rs",
+    "crates/slime-hir/src/relocate.rs",
+    "crates/slime-hir/src/relower.rs",
+    "crates/slime-syntax/src/incremental.rs",
+    "docs/v0.1.0/evidence/orders/V05"
    ]
   }
  }
