@@ -580,7 +580,7 @@
    "agent": "t07-builder",
    "branch": "v0.1.0/work/T07-debug-a-running-system-at-source-level",
    "since": "2026-12-30T17:01:57Z",
-   "until": "2026-12-31T05:01:57Z",
+   "until": "2026-12-31T05:22:36Z",
    "writes": [
     "Cargo.lock",
     "crates/slime-cli/src/commands/dap/mod.rs",
@@ -590,6 +590,7 @@
     "crates/slime-cli/src/main.rs",
     "crates/slime-cli/src/v05_cli.rs",
     "crates/slime-cli/tests/golden/commands/dap/help.txt",
+    "crates/slime-cli/tests/golden/commands/dap/json.txt",
     "crates/slime-cli/tests/golden/help.txt",
     "crates/slime-cli/tests/t07_live_debugger.rs",
     "crates/slime-debug/Cargo.toml",
