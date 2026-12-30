@@ -114,6 +114,9 @@ static void finish_tx_locked(
     uint8_t outcome, uint64_t changes, const char *detail
 ) {
     emit_tx_end(conn, tx, op, err, ext, outcome, changes, detail);
+#ifndef SLIME_STORE_RECORDING
+    (void)op; (void)err; (void)ext; (void)outcome; (void)changes; (void)detail;
+#endif
     conn->active_tx = NULL;
     conn->active_tx_h = SLIME_STORE_HANDLE_INVALID;
     tx->closed = true;
