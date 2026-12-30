@@ -494,11 +494,11 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                     }
                     match stmt {
                         GpuStmt::Let { id, init, .. } => {
-                            let val = self.eval(init, &fiber.params, &fiber.locals)?;
+                            let val = self.eval(init, &mut fiber.params, &mut fiber.locals)?;
                             fiber.locals.insert(*id, val);
                         }
                         GpuStmt::Assign { target, value } => {
-                            let val = self.eval(value, &fiber.params, &fiber.locals)?;
+                            let val = self.eval(value, &mut fiber.params, &mut fiber.locals)?;
                             self.assign(target, val, &mut fiber.params, &mut fiber.locals)?;
                         }
                         GpuStmt::If {
@@ -506,7 +506,7 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                             then_body,
                             else_body,
                         } => {
-                            let c = self.eval(cond, &fiber.params, &fiber.locals)?.as_bool()?;
+                            let c = self.eval(cond, &mut fiber.params, &mut fiber.locals)?.as_bool()?;
                             let branch = if c { then_body } else { else_body };
                             fiber.cursors.push(Cursor::Seq {
                                 stmts: branch,
@@ -581,7 +581,7 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                         }
                         GpuStmt::Return(expr) => {
                             if let Some(e) = expr {
-                                fiber.ret_val = self.eval(e, &fiber.params, &fiber.locals)?;
+                                fiber.ret_val = self.eval(e, &mut fiber.params, &mut fiber.locals)?;
                             }
                             fiber.cursors.clear();
                             fiber.returned = true;
@@ -598,7 +598,7 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                             return Ok(FiberYield::Barrier(*b));
                         }
                         GpuStmt::Expr(e) => {
-                            let _ = self.eval(e, &fiber.params, &fiber.locals)?;
+                            let _ = self.eval(e, &mut fiber.params, &mut fiber.locals)?;
                         }
                     }
                 }
@@ -639,7 +639,7 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                     phase,
                 } => match phase {
                     LoopPhase::Cond => {
-                        let c = self.eval(cond, &fiber.params, &fiber.locals)?.as_bool()?;
+                        let c = self.eval(cond, &mut fiber.params, &mut fiber.locals)?.as_bool()?;
                         if c {
                             fiber.cursors.push(Cursor::For {
                                 cond,

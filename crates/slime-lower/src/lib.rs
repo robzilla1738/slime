@@ -5,7 +5,9 @@
 //! - Application host contract ([`AppDescriptor`]) via [`generate_app_descriptor`].
 
 mod app_descriptor;
+pub mod compute_graph;
 mod gpu;
+pub mod gpu_from_mir;
 mod interop_lower;
 mod mir_lower;
 
@@ -14,6 +16,11 @@ pub use app_descriptor::{
     ObserveExport, SoaColumnDesc, APP_DESCRIPTOR_ABI_VERSION,
 };
 pub use gpu::{gpu_diagnostic, lower_to_gpu, summarize_gpu_entries, GpuEntrySummary};
+pub use compute_graph::{
+    compile_mir_fn_to_gpu, compile_pipeline_from_source, lower_explicit_pipeline,
+    CompiledPipeline, PipelineLowerError,
+};
+pub use gpu_from_mir::{line_col_for_offset, lower_mir_fn_to_gpu, GpuMirError, LoweredMirKernel};
 pub use interop_lower::{inspect_type, lower_exports_to_interop, lower_to_interop};
 pub use mir_lower::{
     build_mir_fn_index, has_unique_fn_keys, lower_to_mir, lower_to_mir_in_place_same_bindings,
