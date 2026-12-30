@@ -7,7 +7,8 @@
 - **Base (`origin/v0.1.0/integration` at claim):** `bd81434139cba0a2a6d3bd159d1700ef19d5760f`
 - **Merged `origin/v0.1.0/integration` (`S03` PR #86):** `03bd65e1c133f176158508e2a5a7609de8100ef7`
 - **Baseline failing proof commit:** `555025fa`
-- **Tested implementation commit:** `aa2fb8c33065153b5b9fcc2326a8b6a9c8135a8a`
+- **Tested Round 1 implementation commit:** `aa2fb8c33065153b5b9fcc2326a8b6a9c8135a8a`
+- **Tested Round 2 fixes commit:** `c58f109fd648cf1fdaa267cfc73fdbaaca69e954`
 - **Host / OS:** `macOS 27.3.1 arm64` (`BuildVersion 26C91`)
 - **GPU hardware:** `Apple M5 Max` (`40` cores, `Metal Support: Metal 4`)
 - **Toolchain:**
@@ -103,12 +104,45 @@ Observed results:
 wc -l crates/slime-gpu/src/resources/*.rs crates/slime-gpu/src/exclusivity.rs crates/slime-gpu/src/error.rs crates/slime-check/src/gpu_exclusivity.rs
 ```
 
-- `crates/slime-gpu/src/resources/mod.rs`: `979`
-- `crates/slime-gpu/src/resources/host_recovery.rs`: `666`
-- `crates/slime-gpu/src/resources/submit.rs`: `450`
-- `crates/slime-gpu/src/exclusivity.rs`: `363`
+- `crates/slime-gpu/src/resources/mod.rs`: `1,136`
+- `crates/slime-gpu/src/resources/host_recovery.rs`: `813`
+- `crates/slime-gpu/src/resources/submit.rs`: `480`
+- `crates/slime-gpu/src/exclusivity.rs`: `442`
 - `crates/slime-gpu/src/error.rs`: `125`
-- `crates/slime-check/src/gpu_exclusivity.rs`: `951`
+- `crates/slime-check/src/gpu_exclusivity.rs`: `1,127`
+
+## Round 2 Review Fixes (`c58f109f`, PR #92)
+
+All 10 defects + minor notes from Round 1 review (`#477`) are fixed and covered by `round2_regressions_alternating_cancels_partial_barriers_readbacks_forged_and_cascade` (`slime-gpu`) and `round2_regressions_chained_slice_arg_visit_cancel_retire_and_partial_unlock` (`slime-check`):
+
+1. **Bounded `abandoned_fences` under alternating cancel/complete (`resources/mod.rs`, `host_recovery.rs`):** Enforces `MAX_ABANDONED_INTERVALS = 64` per queue by folding oldest retired intervals into `abandoned_watermarks[queue]`, while checking `is_fence_abandoned_exact` + live `self.readbacks` so valid unconsumed readbacks created before compaction still succeed and cancelled readbacks still fail `E_GPU_ABANDONED_GENERATION`.
+2. **Partial barriers preserve unbarriered hazards (`resources/submit.rs`, `exclusivity.rs`):** Added `covers`/`subtract` on both `SubresourceSpan` and `GpuResourceTarget` so `Whole -> Column(0) -> Column(1)` retains the `Whole` hazard for `Column(1)` and `[0..128) -> [0..64) -> [64..128)` retains the exact remainder `[64..128)`.
+3. **Unconsumed `ReadbackHandle` blocks mutation (`resources/mod.rs`, `submit.rs`, `host_recovery.rs`):** Added `CpuMutationReadiness::blocking_readbacks`; `host_write`, `map_buffer(Write)`, `encode_dispatch`/`encode_copy`/`submit` (`ReadWrite`) reject overlaps with live unconsumed readbacks (`E_GPU_IN_FLIGHT`).
+4. **Exact handle verification & positive fences (`resources/host_recovery.rs`):** Rejects `fence.value == 0` in `begin_readback` and `complete_fence`; validates `SubmissionHandle` against live `self.submissions` or bounded `recent_completed_submissions` (`256`); stores `(buffer, span, submission)` in `ReadbackRecord` and enforces exact equality in `finish_readback` and `cancel_readback` before removing entries.
+5. **Transitive FIFO & cross-queue cancel cascade (`resources/host_recovery.rs`):** `cancel_submission` runs fixed-point propagation to invalidate downstream ordered submissions whose inputs/writes overlap a cancelled producer's `ReadWrite` spans (dropping their readback leases and recording `cascaded_submissions` on `CancelReport`), while leaving disjoint consumers valid.
+6. **Chained `.slice()` offset composition (`gpu_exclusivity.rs`):** Composes inner `(offset, len)` against outer `ByteRange` with overflow and bounds checks (falling back conservatively to the outer range on overflow/OOB).
+7. **Argument visiting on `Gpu.*` lifecycle calls (`gpu_exclusivity.rs`):** `handle_gpu_cap_method` visits all argument subexpressions before state updates for `submit`/`wait`/`fence_wait`/`cancel`/`readback`/`release`/`map_*`/`unmap`/`device_lost`.
+8. **Cancel retirement & generation recovery (`gpu_exclusivity.rs`):** `Gpu.cancel` retains in-flight/retiring rights until `Gpu.wait`; starting a fresh `ReadWrite` dispatch after retirement clears `abandoned_readbacks` so subsequent generations read back cleanly.
+9. **Exact partial `wait`/`unmap` (`gpu_exclusivity.rs`):** Uses `retain_minus_covered` so partial `slice(0, 1)` never unlocks a broader `Buffer`/`Column` or unrelated bytes.
+10. **Missing lifecycle checks & minors (`gpu_exclusivity.rs`):** Enforces `E_GPU_DEVICE_LOST` on `map_*`/`unmap`/`release`/`cancel`/CPU `Index`, `E_GPU_STALE_HANDLE` on CPU `Index` after `release` and on unmatched/double `unmap`, visits `MapLit`/`EnumShorthand`/`Range`, and recursively resolves chained `.project()`.
+
+### Round 2 Verification Results (`c58f109f`)
+
+- `slime-check --test g05_gpu_exclusivity`: **11 passed; 0 failed** (0.00s).
+- `slime-check --test gpu_resources`: **9 passed; 0 failed** (0.00s).
+- `slime-check --test h08_review_split_guard`: **4 passed; 0 failed** (0.10s).
+- `slime-gpu --test g05_buffer_ownership`: **7 passed; 0 failed** (5,000 alternating cancel/complete cycles stay `<= 64` intervals).
+- `slime-gpu --test g05_metal_lifecycle`: **1 passed; 0 failed** (Apple M5 Max Metal 4).
+- `slime-gpu --test workgroup_and_exclusivity`: **7 passed; 0 failed**.
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: **PASS** (0 warnings).
+- `bash tools/check_docs_codeblocks.sh`: **OK: verified 94 slime code blocks**.
+- `python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration`: **OK**.
+- `git diff --check`: **clean**.
+
+### Out-of-Scope Disclosed Minor Notes
+
+- `crates/slime-check/src/checker/expr.rs:392` (`saw_gpu_dispatch` only checks `method == "dispatch"`): left untouched because `L08` holds `checker/expr.rs` in PR #93.
+- `resources/mod.rs` `to_resource_target`: maps `SubresourceSpan::Column { column_index, range: Some(_) }` conservatively to `GpuResourceTarget::Column { buffer_id, column_index }` to preserve existing `GpuResourceTarget` public struct patterns (never drops hazards).
 
 ## Cost & Size Measurements (Paired Equal-Length 45-char Checkouts)
 
