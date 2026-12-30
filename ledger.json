@@ -360,6 +360,16 @@
     "crates/slime-mir/src/ops/function.rs"
    ]
   },
+  "C02": {
+   "agent": "c02-builder",
+   "branch": "v0.1.0/work/C02-prove-the-ownership-rules-by-machine",
+   "since": "2026-12-30T07:39:16Z",
+   "until": "2026-12-30T19:39:16Z",
+   "writes": [
+    "docs/v0.1.0/evidence/orders/C02/README.md",
+    "formal/ownership"
+   ]
+  },
   "L04": {
    "agent": "l04-builder",
    "branch": "v0.1.0/work/L04-finish-generic-interfaces-and-type-infer",
