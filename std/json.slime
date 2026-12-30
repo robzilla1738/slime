@@ -1561,8 +1561,10 @@ pub struct NdjsonParser {
     limits: JsonLimits,
     inner: JsonParser,
     in_record: bool,
+    finishing: bool,
     pending_cr: bool,
     record_bytes: usize,
+    record_start_byte: u64,
     pub record_idx: u64,
     pub line: u64,
     pub stream_bytes: u64,
@@ -1576,8 +1578,10 @@ impl NdjsonParser {
             limits,
             inner: JsonParser.new(limits),
             in_record: false,
+            finishing: false,
             pending_cr: false,
             record_bytes: 0usize,
+            record_start_byte: 0u64,
             record_idx: 0u64,
             line: 1u64,
             stream_bytes: 0u64,
@@ -1587,49 +1591,58 @@ impl NdjsonParser {
 
     @no_alloc
     pub fn has_pending(self) -> bool {
-        self.inner.has_pending_byte()
+        self.inner.has_pending_byte() || self.finishing
     }
 
     @no_alloc
     pub fn drain_pending(mut self) -> NdjsonEvent {
-        if !self.inner.has_pending_byte() {
-            return .NeedMore
+        if self.inner.has_pending_byte() {
+            let ev = self.inner.drain_pending()
+            return match ev {
+                .Error(e) => {
+                    self.failed = true
+                    NdjsonEvent.Error { record_idx: self.record_idx, line: self.line, byte_offset: self.record_start_byte.saturating_add(e.offset.to_u64()), kind: e.kind }
+                },
+                .NeedMore => NdjsonEvent.NeedMore,
+                _ => NdjsonEvent.RecordEvent { record_idx: self.record_idx, event: ev },
+            }
         }
-        let ev = self.inner.drain_pending()
-        match ev {
-            .Error(e) => {
-                self.failed = true
-                NdjsonEvent.Error { record_idx: self.record_idx, line: self.line, byte_offset: self.stream_bytes.saturating_sub(1u64), kind: e.kind }
-            },
-            .NeedMore => NdjsonEvent.NeedMore,
-            _ => NdjsonEvent.RecordEvent { record_idx: self.record_idx, event: ev },
+        if self.finishing {
+            let off = self.stream_bytes
+            return self.finish_current_record(off)
         }
+        .NeedMore
     }
 
     @no_alloc
     fn finish_current_record(mut self, byte_off: u64) -> NdjsonEvent {
-        let mut last_ev = self.inner.finish()
-        loop {
-            match last_ev {
-                .Done => {
-                    let rec = self.record_idx
-                    let rbytes = self.record_bytes
-                    self.record_idx += 1u64
-                    self.record_bytes = 0usize
-                    self.in_record = false
-                    self.inner = JsonParser.new(self.limits)
-                    return NdjsonEvent.RecordDone { record_idx: rec, record_bytes: rbytes }
-                },
-                .Error(e) => {
-                    self.failed = true
-                    return NdjsonEvent.Error { record_idx: self.record_idx, line: self.line, byte_offset: byte_off, kind: e.kind }
-                },
-                _ => {
-                    last_ev = self.inner.finish()
-                },
-            }
+        let ev = self.inner.finish()
+        match ev {
+            .Done => {
+                let rec = self.record_idx
+                let rbytes = self.record_bytes
+                self.record_idx += 1u64
+                self.record_bytes = 0usize
+                self.in_record = false
+                self.finishing = false
+                self.inner = JsonParser.new(self.limits)
+                NdjsonEvent.RecordDone { record_idx: rec, record_bytes: rbytes }
+            },
+            .Error(e) => {
+                self.failed = true
+                self.finishing = false
+                let err_off = if e.offset > 0usize { self.record_start_byte.saturating_add(e.offset.to_u64()) } else { byte_off }
+                NdjsonEvent.Error { record_idx: self.record_idx, line: self.line, byte_offset: err_off, kind: e.kind }
+            },
+            .NeedMore => {
+                self.finishing = false
+                NdjsonEvent.Error { record_idx: self.record_idx, line: self.line, byte_offset: byte_off, kind: .UnexpectedEof }
+            },
+            _ => {
+                self.finishing = true
+                NdjsonEvent.RecordEvent { record_idx: self.record_idx, event: ev }
+            },
         }
-        .NeedMore
     }
 
     @no_alloc
@@ -1663,7 +1676,9 @@ impl NdjsonParser {
                 return .NeedMore
             }
             self.in_record = true
+            self.finishing = false
             self.record_bytes = 0usize
+            self.record_start_byte = byte_off
             self.inner = JsonParser.new(self.limits)
         }
         self.record_bytes += 1usize
@@ -1675,7 +1690,7 @@ impl NdjsonParser {
         match ev {
             .Error(e) => {
                 self.failed = true
-                NdjsonEvent.Error { record_idx: self.record_idx, line: self.line, byte_offset: byte_off, kind: e.kind }
+                NdjsonEvent.Error { record_idx: self.record_idx, line: self.line, byte_offset: self.record_start_byte.saturating_add(e.offset.to_u64()), kind: e.kind }
             },
             .NeedMore => NdjsonEvent.NeedMore,
             _ => NdjsonEvent.RecordEvent { record_idx: self.record_idx, event: ev },

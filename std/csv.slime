@@ -792,16 +792,28 @@ impl CsvSliceCursor {
             let mut i = start
             let mut has_esc = false
             while i < n {
+                if i - start >= self.config.max_field_bytes && b[i] != 34u8 {
+                    return Err(CsvError { offset: i, record_idx: rec_idx, field_idx: fld_idx, kind: .FieldTooLarge })
+                }
                 if i - rec_start >= self.config.max_record_bytes {
                     return Err(CsvError { offset: i, record_idx: rec_idx, field_idx: fld_idx, kind: .RecordTooLarge })
                 }
                 if b[i] == 34u8 {
                     if i + 1usize < n && b[i + 1usize] == 34u8 {
+                        if i - start >= self.config.max_field_bytes {
+                            return Err(CsvError { offset: i, record_idx: rec_idx, field_idx: fld_idx, kind: .FieldTooLarge })
+                        }
                         has_esc = true
                         i += 2usize
                     } else {
                         let end = i
+                        if end - start > self.config.max_field_bytes {
+                            return Err(CsvError { offset: end, record_idx: rec_idx, field_idx: fld_idx, kind: .FieldTooLarge })
+                        }
                         i += 1usize
+                        if i < n && i - rec_start >= self.config.max_record_bytes && b[i] == delim {
+                            return Err(CsvError { offset: i, record_idx: rec_idx, field_idx: fld_idx, kind: .RecordTooLarge })
+                        }
                         let mut ended = false
                         if i >= n {
                             ended = true
@@ -851,10 +863,10 @@ impl CsvSliceCursor {
         let start = self.pos
         let mut i = start
         while i < n {
-            if i - rec_start >= self.config.max_record_bytes {
+            let c = b[i]
+            if i - rec_start >= self.config.max_record_bytes && (c == delim || (c != 10u8 && c != 13u8)) {
                 return Err(CsvError { offset: i, record_idx: rec_idx, field_idx: fld_idx, kind: .RecordTooLarge })
             }
-            let c = b[i]
             if c == 34u8 {
                 return Err(CsvError { offset: i, record_idx: rec_idx, field_idx: fld_idx, kind: .QuoteInUnquotedField })
             }
@@ -907,6 +919,9 @@ impl CsvSliceCursor {
                     has_escaped_quote: false,
                     record_ended: true,
                 }))
+            }
+            if i - start >= self.config.max_field_bytes {
+                return Err(CsvError { offset: i, record_idx: rec_idx, field_idx: fld_idx, kind: .FieldTooLarge })
             }
             i += 1usize
         }

@@ -59,9 +59,19 @@ fn xml_is_ws(c: u8) -> bool {
     c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
 }
 
+fn xml_is_name_start(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 58u8 || c >= 0xc0u8
+}
+
 fn xml_is_name_char(c: u8) -> bool {
-    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
-        (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8 || c == 46u8 || c == 58u8
+    xml_is_name_start(c) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 46u8 || c >= 0x80u8
+}
+
+fn xml_is_valid_char(cp: u32) -> bool {
+    cp == 0x09u32 || cp == 0x0au32 || cp == 0x0du32 ||
+        (cp >= 0x20u32 && cp <= 0xd7ffu32) ||
+        (cp >= 0xe000u32 && cp <= 0xfffdu32) ||
+        (cp >= 0x10000u32 && cp <= 0x10ffffu32)
 }
 
 fn xml_starts_with(b: [u8], pos: usize, lit: str) -> bool {
@@ -102,7 +112,7 @@ fn xml_decode_entities(src: str, start: usize, end: usize) -> Result<String, Xml
                     if cp > 0x10ffffu32 { return Err(xml_err(src, amp, .InvalidEntity)) }
                     cp = (cp << 4u32) | d.to_u32()
                 }
-                if cp == 0u32 || !out.push_scalar(cp) { return Err(xml_err(src, amp, .InvalidEntity)) }
+                if !xml_is_valid_char(cp) || !out.push_scalar(cp) { return Err(xml_err(src, amp, .InvalidEntity)) }
             } else if ent.starts_with("#") {
                 let mut cp = 0u32
                 let eb = ent.as_bytes()
@@ -113,7 +123,7 @@ fn xml_decode_entities(src: str, start: usize, end: usize) -> Result<String, Xml
                     if cp > 0x10ffffu32 { return Err(xml_err(src, amp, .InvalidEntity)) }
                     cp = cp * 10u32 + (c - 48u8).to_u32()
                 }
-                if cp == 0u32 || !out.push_scalar(cp) { return Err(xml_err(src, amp, .InvalidEntity)) }
+                if !xml_is_valid_char(cp) || !out.push_scalar(cp) { return Err(xml_err(src, amp, .InvalidEntity)) }
             } else {
                 return Err(xml_err(src, amp, .InvalidEntity))
             }
@@ -135,6 +145,7 @@ pub fn parse_xml(src: str, limits: XmlLimits) -> Result<Vec<XmlEvent>, XmlError>
     let n = b.len()
     let mut events: Vec<XmlEvent> = Vec.new()
     let mut stack: Vec<String> = Vec.new()
+    let mut saw_root = false
     let mut i = 0usize
     while i < n {
         if b[i] == 60u8 {
@@ -143,10 +154,13 @@ pub fn parse_xml(src: str, limits: XmlLimits) -> Result<Vec<XmlEvent>, XmlError>
                 i += 4usize
                 let mut found = false
                 while i + 2usize < n {
-                    if b[i] == 45u8 && b[i + 1usize] == 45u8 && b[i + 2usize] == 62u8 {
-                        i += 3usize
-                        found = true
-                        break
+                    if b[i] == 45u8 && b[i + 1usize] == 45u8 {
+                        if b[i + 2usize] == 62u8 {
+                            i += 3usize
+                            found = true
+                            break
+                        }
+                        return Err(xml_err(src, i, .Syntax))
                     }
                     i += 1usize
                 }
@@ -192,8 +206,8 @@ pub fn parse_xml(src: str, limits: XmlLimits) -> Result<Vec<XmlEvent>, XmlError>
                 let tag_off = i
                 i += 2usize
                 let ns = i
+                if i >= n || !xml_is_name_start(b[i]) { return Err(xml_err(src, tag_off, .Syntax)) }
                 while i < n && xml_is_name_char(b[i]) { i += 1usize }
-                if i == ns { return Err(xml_err(src, tag_off, .Syntax)) }
                 let name = src[ns..i]
                 while i < n && xml_is_ws(b[i]) { i += 1usize }
                 if i >= n || b[i] != 62u8 { return Err(xml_err(src, i, .Syntax)) }
@@ -209,16 +223,22 @@ pub fn parse_xml(src: str, limits: XmlLimits) -> Result<Vec<XmlEvent>, XmlError>
             }
             // Start tag
             let tag_off = i
+            if stack.len() == 0usize && saw_root {
+                return Err(xml_err(src, tag_off, .Syntax))
+            }
+            if stack.len() == 0usize { saw_root = true }
             i += 1usize
             let ns = i
+            if i >= n || !xml_is_name_start(b[i]) { return Err(xml_err(src, tag_off, .Syntax)) }
             while i < n && xml_is_name_char(b[i]) { i += 1usize }
-            if i == ns { return Err(xml_err(src, tag_off, .Syntax)) }
             let name = String.from(src[ns..i])
             let mut attrs: Vec<(String, String)> = Vec.new()
             let mut seen: Map<String, bool> = Map.new()
             let mut self_closing = false
             loop {
+                let ws_start = i
                 while i < n && xml_is_ws(b[i]) { i += 1usize }
+                let had_ws = i > ws_start
                 if i >= n { return Err(xml_err(src, tag_off, .Unterminated)) }
                 if b[i] == 47u8 {
                     if i + 1usize >= n || b[i + 1usize] != 62u8 { return Err(xml_err(src, i, .Syntax)) }
@@ -230,10 +250,11 @@ pub fn parse_xml(src: str, limits: XmlLimits) -> Result<Vec<XmlEvent>, XmlError>
                     i += 1usize
                     break
                 }
+                if !had_ws { return Err(xml_err(src, i, .Syntax)) }
                 if attrs.len() >= limits.max_attrs { return Err(xml_err(src, i, .LimitExceeded)) }
                 let as_ = i
+                if !xml_is_name_start(b[i]) { return Err(xml_err(src, i, .Syntax)) }
                 while i < n && xml_is_name_char(b[i]) { i += 1usize }
-                if i == as_ { return Err(xml_err(src, i, .Syntax)) }
                 let aname = String.from(src[as_..i])
                 if seen.contains_key(aname.as_str()) {
                     return Err(xml_err(src, as_, .DuplicateAttr))
@@ -246,7 +267,10 @@ pub fn parse_xml(src: str, limits: XmlLimits) -> Result<Vec<XmlEvent>, XmlError>
                 let q = b[i]
                 i += 1usize
                 let vs = i
-                while i < n && b[i] != q { i += 1usize }
+                while i < n && b[i] != q {
+                    if b[i] == 60u8 { return Err(xml_err(src, i, .Syntax)) }
+                    i += 1usize
+                }
                 if i >= n { return Err(xml_err(src, vs, .Unterminated)) }
                 let aval = xml_decode_entities(src, vs, i)?
                 i += 1usize
@@ -262,8 +286,19 @@ pub fn parse_xml(src: str, limits: XmlLimits) -> Result<Vec<XmlEvent>, XmlError>
             events.push(XmlEvent.StartElem { name, attrs, self_closing })
         } else {
             let ts = i
-            while i < n && b[i] != 60u8 { i += 1usize }
+            while i < n && b[i] != 60u8 {
+                if i + 2usize < n && b[i] == 93u8 && b[i + 1usize] == 93u8 && b[i + 2usize] == 62u8 {
+                    return Err(xml_err(src, i, .Syntax))
+                }
+                i += 1usize
+            }
             let txt = xml_decode_entities(src, ts, i)?
+            if stack.len() == 0usize {
+                let tb = txt.as_bytes()
+                for k in 0usize..tb.len() {
+                    if !xml_is_ws(tb[k]) { return Err(xml_err(src, ts + k, .Syntax)) }
+                }
+            }
             if txt.len() > 0usize {
                 events.push(.Text(txt))
             }
@@ -272,19 +307,29 @@ pub fn parse_xml(src: str, limits: XmlLimits) -> Result<Vec<XmlEvent>, XmlError>
     if stack.len() > 0usize {
         return Err(xml_err(src, n, .Unterminated))
     }
+    if !saw_root {
+        return Err(xml_err(src, n, .Syntax))
+    }
     Ok(events)
 }
 
 fn push_xml_escaped(mut out: String, s: str) {
     let b = s.as_bytes()
-    for i in 0usize..b.len() {
+    let n = b.len()
+    let mut i = 0usize
+    while i < n {
         let c = b[i]
-        if c == 38u8 { out.push_str("&amp;") }
-        else if c == 60u8 { out.push_str("&lt;") }
-        else if c == 62u8 { out.push_str("&gt;") }
-        else if c == 34u8 { out.push_str("&quot;") }
-        else if c == 39u8 { out.push_str("&apos;") }
-        else { out.push_str(s[i..(i + 1usize)]) }
+        if c == 38u8 { out.push_str("&amp;"); i += 1usize }
+        else if c == 60u8 { out.push_str("&lt;"); i += 1usize }
+        else if c == 62u8 { out.push_str("&gt;"); i += 1usize }
+        else if c == 34u8 { out.push_str("&quot;"); i += 1usize }
+        else if c == 39u8 { out.push_str("&apos;"); i += 1usize }
+        else {
+            let mut end = i + 1usize
+            while end < n && (b[end] & 0xc0u8) == 0x80u8 { end += 1usize }
+            out.push_str(s[i..end])
+            i = end
+        }
     }
 }
 

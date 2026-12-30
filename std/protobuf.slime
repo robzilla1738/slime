@@ -305,6 +305,14 @@ pub fn proto_decode_struct<T>(buf: [u8], mut out: T, limits: ProtoLimits) -> Res
                 if f.ty == "bool" {
                     if pf.wire_type != WIRE_VARINT { return Err(pb_err(pf.span_start, .TypeMismatch)) }
                     out.(f) = pf.val != 0u64
+                } else if f.ty == "u8" {
+                    if pf.wire_type != WIRE_VARINT { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    if pf.val > 255u64 { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    out.(f) = pf.val.to_u8()
+                } else if f.ty == "u16" {
+                    if pf.wire_type != WIRE_VARINT { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    if pf.val > 65535u64 { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    out.(f) = pf.val.to_u16()
                 } else if f.ty == "u32" {
                     if pf.wire_type != WIRE_VARINT { return Err(pb_err(pf.span_start, .TypeMismatch)) }
                     if pf.val > 4294967295u64 { return Err(pb_err(pf.span_start, .TypeMismatch)) }
@@ -312,6 +320,16 @@ pub fn proto_decode_struct<T>(buf: [u8], mut out: T, limits: ProtoLimits) -> Res
                 } else if f.ty == "u64" {
                     if pf.wire_type != WIRE_VARINT { return Err(pb_err(pf.span_start, .TypeMismatch)) }
                     out.(f) = pf.val
+                } else if f.ty == "i8" {
+                    if pf.wire_type != WIRE_VARINT { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    let v64 = pb_zigzag_decode(pf.val)
+                    if v64 < -128i64 || v64 > 127i64 { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    out.(f) = v64.to_i8()
+                } else if f.ty == "i16" {
+                    if pf.wire_type != WIRE_VARINT { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    let v64 = pb_zigzag_decode(pf.val)
+                    if v64 < -32768i64 || v64 > 32767i64 { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    out.(f) = v64.to_i16()
                 } else if f.ty == "i32" {
                     if pf.wire_type != WIRE_VARINT { return Err(pb_err(pf.span_start, .TypeMismatch)) }
                     let v64 = pb_zigzag_decode(pf.val)

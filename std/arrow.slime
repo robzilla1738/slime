@@ -124,7 +124,7 @@ pub fn arrow_read_frame(data: [u8], pos: usize, limits: ArrowLimits) -> Result<(
     let meta = data[meta_start..meta_end]
     // Inspect FlatBuffers root table -> Message { version(0), header_type(1), header(2), bodyLength(3) }.
     let root_off = a_u32_le(meta, 0usize)?.to_usize()
-    if root_off + 4usize > meta.len() { return Err(aerr(meta_start, .InvalidMetadata)) }
+    if meta.len().saturating_sub(root_off) < 4usize { return Err(aerr(meta_start, .InvalidMetadata)) }
     let vtbl_rel = a_i32_le(meta, root_off)?
     if vtbl_rel <= 0i32 || vtbl_rel.to_usize() > root_off {
         return Err(aerr(meta_start + root_off, .InvalidMetadata))
@@ -146,7 +146,7 @@ pub fn arrow_read_frame(data: [u8], pos: usize, limits: ArrowLimits) -> Result<(
     let header_type = if ht_off > 0usize && root_off + ht_off < meta.len() { meta[root_off + ht_off] } else { 0u8 }
     let body_len = if bl_off > 0usize && root_off + bl_off + 8usize <= meta.len() {
         let bl = a_i64_le(meta, root_off + bl_off)?
-        if bl < 0i64 { return Err(aerr(meta_start + root_off + bl_off, .InvalidMetadata)) }
+        if bl < 0i64 || (bl.to_u64() & 7u64) != 0u64 { return Err(aerr(meta_start + root_off + bl_off, .InvalidMetadata)) }
         bl.to_usize()
     } else {
         0usize
@@ -199,7 +199,11 @@ pub fn arrow_write_i64_batch(values: [i64]) -> Vec<u8> {
 
 /// Decodes little-endian `i64` values from an Arrow IPC RecordBatch frame body.
 pub fn arrow_read_i64_body(data: [u8], frame: ArrowFrame, limits: ArrowLimits) -> Result<Vec<i64>, ArrowError> {
-    let len = frame.body_end.saturating_sub(frame.body_start)
+    if frame.msg_header_type != 3u8 { return Err(aerr(frame.meta_start, .InvalidMetadata)) }
+    if frame.body_start > frame.body_end || frame.body_end > data.len() {
+        return Err(aerr(frame.body_start, .Truncated))
+    }
+    let len = frame.body_end - frame.body_start
     if (len & 7usize) != 0usize { return Err(aerr(frame.body_start, .InvalidAlignment)) }
     let rows = len / 8usize
     if rows > limits.max_rows { return Err(aerr(frame.body_start, .LimitExceeded)) }

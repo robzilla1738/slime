@@ -1232,3 +1232,340 @@ pub fn main() -> i32 uses { Stdio } {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("SPLITS_OK"));
 }
+
+#[test]
+fn round2_review_defect_regressions() {
+    let dir = TempDir::new("r2");
+    let src = r#"
+use std.toml.{parse_toml, toml_encode_struct, TomlLimits}
+use std.yaml.{parse_yaml, yaml_encode_struct, YamlLimits}
+use std.xml.{parse_xml, xml_encode_struct, XmlLimits}
+use std.zip.{zip_write_stored_single, zip_list_entries, zip_extract_entry, ZipLimits}
+use std.tar.{TarCursor, TarLimits, tar_write_entry, tar_write_eof}
+use std.parquet.{parquet_read_info, parquet_read_i64_col, ParquetLimits, ParquetFileInfo}
+use std.arrow.{arrow_read_frame, arrow_read_i64_body, arrow_write_i64_batch, ArrowLimits}
+use std.json.{NdjsonParser, JsonLimits, JsonEvent}
+use std.utf8.{GraphemeSegmenter, Utf8Policy}
+use std.csv.{CsvSliceCursor, CsvConfig}
+use std.wire.{WireFrameDecoder, wire_read_bool, wire_read_varint_u64}
+use std.io_stream.{ChanByteStream}
+use std.msgpack.{msgpack_encode_struct, msgpack_decode_struct, validate_msgpack, MsgPackLimits, mp_write_map_header, mp_write_str, mp_write_array_header, mp_write_uint, mp_write_bool}
+use std.protobuf.{proto_encode_struct, proto_decode_struct, ProtoLimits}
+use std.serde.{try_json_decode_with_limits, JsonCodecLimits}
+
+struct TxtRow { s: String }
+@copy
+struct NarrowRow { a: u8, b: i8, c: u16, d: i16 }
+@copy
+struct OkRow { ok: bool }
+
+fn set_tar_cksum(mut blk: [u8]) {
+    let mut sum = 0u32
+    for i in 0usize..512usize {
+        if i >= 148usize && i < 156usize { sum += 32u32 } else { sum += blk[i].to_u32() }
+    }
+    let mut x = sum
+    let mut i = 6usize
+    while i > 0usize {
+        i -= 1usize
+        blk[148usize + i] = (48u32 + (x & 7u32)).wrap_u8()
+        x = x >> 3u32
+    }
+    blk[154usize] = 0u8
+    blk[155usize] = 32u8
+}
+
+pub fn main() -> i32 uses { Stdio } {
+    // 1. UTF-8 multi-byte scalars in TOML / YAML / XML encoders & parsers
+    let tr = TxtRow { s: String.from("café😀\x01") }
+    let Ok(te) = toml_encode_struct(tr) else { return 1 }
+    if parse_toml(te.as_str(), TomlLimits.strict_default()).is_err() { return 2 }
+    if parse_toml("a = café\n", TomlLimits.strict_default()).is_ok() { return 3 }
+    let Ok(ye) = yaml_encode_struct(TxtRow { s: String.from("café😀") }) else { return 4 }
+    if parse_yaml(ye.as_str(), YamlLimits.strict_default()).is_err() { return 5 }
+    if parse_yaml("a: \"café\"\nb: 'café'\n", YamlLimits.strict_default()).is_err() { return 6 }
+    let Ok(xe) = xml_encode_struct("r", TxtRow { s: String.from("café😀") }) else { return 7 }
+    if parse_xml(xe.as_str(), XmlLimits.strict_default()).is_err() { return 8 }
+
+    // 2. ZIP: 65536-byte name, fake EOCD comment, LFH mismatch, trailing DEFLATE garbage, drive path
+    let mut big_name = String.with_capacity(65536usize)
+    for _ in 0usize..65536usize { big_name.push_str("a") }
+    if zip_write_stored_single(big_name.as_str(), "x".as_bytes()).is_ok() { return 9 }
+    if zip_write_stored_single("C:/evil", "x".as_bytes()).is_ok() { return 10 }
+    if zip_write_stored_single("C:evil", "x".as_bytes()).is_ok() { return 11 }
+    let Ok(zarc) = zip_write_stored_single("safe.txt", "hello".as_bytes()) else { return 12 }
+    let mut zfake = zarc.clone()
+    let zfl = zfake.len()
+    zfake[zfl - 2usize] = 26u8; zfake[zfl - 1usize] = 0u8
+    zfake.push(0x50u8); zfake.push(0x4bu8); zfake.push(0x05u8); zfake.push(0x06u8)
+    for _ in 0usize..22usize { zfake.push(0u8) }
+    let Ok(zflist) = zip_list_entries(zfake.as_slice(), ZipLimits.strict_default()) else { return 13 }
+    if zflist.len() != 1usize || zflist[0].name != "safe.txt" { return 14 }
+    let mut zbad_lfh = zarc.clone()
+    zbad_lfh[30usize] = 65u8 // safe.txt -> Aafe.txt
+    let Ok(zbl) = zip_list_entries(zbad_lfh.as_slice(), ZipLimits.strict_default()) else { return 15 }
+    if zip_extract_entry(zbad_lfh.as_slice(), zbl[0], ZipLimits.strict_default()).is_ok() { return 16 }
+    let mut zbad_crc = zarc.clone()
+    zbad_crc[14usize] = zbad_crc[14usize] ^ 1u8
+    let Ok(zcl) = zip_list_entries(zbad_crc.as_slice(), ZipLimits.strict_default()) else { return 17 }
+    if zip_extract_entry(zbad_crc.as_slice(), zcl[0], ZipLimits.strict_default()).is_ok() { return 18 }
+
+    // 3. tar: ustar prefix traversal, Windows drive path, single zero block EOF, octal trailing garbage
+    let mut tbuf = [0u8; 1536]
+    tbuf[0] = 102u8; tbuf[1] = 46u8; tbuf[2] = 116u8; tbuf[3] = 120u8; tbuf[4] = 116u8 // f.txt
+    tbuf[100] = 48u8; tbuf[101] = 54u8; tbuf[102] = 52u8; tbuf[103] = 52u8; tbuf[104] = 0u8
+    tbuf[124] = 48u8; tbuf[125] = 0u8
+    tbuf[156] = 48u8
+    tbuf[257] = 117u8; tbuf[258] = 115u8; tbuf[259] = 116u8; tbuf[260] = 97u8; tbuf[261] = 114u8
+    tbuf[345] = 46u8; tbuf[346] = 46u8; tbuf[347] = 47u8; tbuf[348] = 101u8; tbuf[349] = 116u8; tbuf[350] = 99u8
+    set_tar_cksum(mut tbuf[0usize..512usize])
+    let mut tcpfx = TarCursor.new(TarLimits.strict_default())
+    if tcpfx.next_entry(tbuf.as_slice()).is_ok() { return 19 }
+    let mut tdrv = [0u8; 1536]
+    tdrv[0] = 67u8; tdrv[1] = 58u8; tdrv[2] = 47u8; tdrv[3] = 97u8 // C:/a
+    set_tar_cksum(mut tdrv[0usize..512usize])
+    let mut tcdrv = TarCursor.new(TarLimits.strict_default())
+    if tcdrv.next_entry(tdrv.as_slice()).is_ok() { return 20 }
+    let mut tone = [0u8; 2048]
+    let Ok(tp) = tar_write_entry(mut tone, 0usize, "a.txt", "hi".as_bytes(), 0o644u32) else { return 21 }
+    let mut tcone = TarCursor.new(TarLimits.strict_default())
+    let Ok(Some(_)) = tcone.next_entry(tone[0usize..(tp + 512usize)]) else { return 22 }
+    if tcone.next_entry(tone[0usize..(tp + 512usize)]).is_ok() { return 23 } // missing 2nd zero block
+    // Octal trailing garbage rejected
+    let mut toct = [0u8; 1536]
+    toct[0] = 97u8
+    toct[100] = 48u8; toct[101] = 54u8; toct[102] = 52u8; toct[103] = 52u8; toct[104] = 32u8; toct[105] = 120u8 // "0644 x"
+    set_tar_cksum(mut toct[0usize..512usize])
+    let mut tcoct = TarCursor.new(TarLimits.strict_default())
+    if tcoct.next_entry(toct.as_slice()).is_ok() { return 78 }
+    // Trailing DEFLATE garbage rejected (single fixed-block empty stream + 0xDEADBEEF)
+    let mut zdef: Vec<u8> = Vec.new()
+    let zbody = [0x03u8, 0x00u8, 0xdeu8, 0xadu8, 0xbeu8, 0xefu8] // valid final empty DEFLATE block + 4 garbage bytes
+    let zcrc = 0u32
+    // LFH
+    zdef.push(0x50u8); zdef.push(0x4bu8); zdef.push(0x03u8); zdef.push(0x04u8)
+    zdef.push(20u8); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8)
+    zdef.push(8u8); zdef.push(0u8) // DEFLATE
+    zdef.push(0u8); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8)
+    zdef.push(0u8); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8) // crc=0
+    zdef.push(6u8); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8) // csize=6
+    zdef.push(0u8); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8) // usize=0
+    zdef.push(1u8); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8) // nlen=1, elen=0
+    zdef.push(97u8) // "a"
+    for k in 0usize..6usize { zdef.push(zbody[k]) }
+    let zcd_off = zdef.len()
+    // CD
+    zdef.push(0x50u8); zdef.push(0x4bu8); zdef.push(0x01u8); zdef.push(0x02u8)
+    zdef.push(20u8); zdef.push(0u8); zdef.push(20u8); zdef.push(0u8)
+    zdef.push(0u8); zdef.push(0u8); zdef.push(8u8); zdef.push(0u8)
+    zdef.push(0u8); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8)
+    zdef.push(0u8); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8)
+    zdef.push(6u8); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8)
+    zdef.push(0u8); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8)
+    zdef.push(1u8); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8)
+    zdef.push(0u8); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8)
+    zdef.push(0u8); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8)
+    zdef.push(0u8); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8)
+    zdef.push(97u8)
+    let zcd_sz = zdef.len() - zcd_off
+    // EOCD
+    zdef.push(0x50u8); zdef.push(0x4bu8); zdef.push(0x05u8); zdef.push(0x06u8)
+    zdef.push(0u8); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8)
+    zdef.push(1u8); zdef.push(0u8); zdef.push(1u8); zdef.push(0u8)
+    zdef.push(zcd_sz.to_u8()); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8)
+    zdef.push(zcd_off.to_u8()); zdef.push(0u8); zdef.push(0u8); zdef.push(0u8)
+    zdef.push(0u8); zdef.push(0u8)
+    let _ = zcrc
+    let Ok(zdl) = zip_list_entries(zdef.as_slice(), ZipLimits.strict_default()) else { return 79 }
+    if zip_extract_entry(zdef.as_slice(), zdl[0], ZipLimits.strict_default()).is_ok() { return 80 }
+    let Ok(tend) = tar_write_eof(mut tone, tp) else { return 24 }
+    let mut tctwo = TarCursor.new(TarLimits.strict_default())
+    let Ok(Some(_)) = tctwo.next_entry(tone[0usize..tend]) else { return 25 }
+    let Ok(None) = tctwo.next_entry(tone[0usize..tend]) else { return 26 }
+
+    // 4. Parquet forged info + missing STOP byte; Arrow Schema frame rejected
+    let forged = ParquetFileInfo { version: 1i32, num_rows: 2i64, data_start: 16usize, data_end: 32usize, footer_start: 32usize, footer_end: 33usize }
+    if parquet_read_i64_col("PAR100000000PAR1".as_bytes(), forged).is_ok() { return 27 }
+    let pq_nostop = [80u8, 65u8, 82u8, 49u8, 0x11u8, 1u8, 0u8, 0u8, 0u8, 80u8, 65u8, 82u8, 49u8]
+    if parquet_read_info(pq_nostop.as_slice(), ParquetLimits.strict_default()).is_ok() { return 28 }
+    let ar = arrow_write_i64_batch([1i64])
+    let Ok((Some(mut af), _)) = arrow_read_frame(ar.as_slice(), 0usize, ArrowLimits.strict_default()) else { return 29 }
+    af.msg_header_type = 1u8
+    if arrow_read_i64_body(ar.as_slice(), af, ArrowLimits.strict_default()).is_ok() { return 30 }
+
+    // 5. NDJSON bare number + duplicate key stream offset
+    let mut np = NdjsonParser.new(JsonLimits.strict_default())
+    let bnum = "42\n".as_bytes()
+    let mut saw_num = false
+    let mut saw_done = false
+    for i in 0usize..bnum.len() {
+        match np.feed_byte(bnum[i]) {
+            .RecordEvent { record_idx: _, event: JsonEvent.Number { start: _, len: _, hash: _ } } => { saw_num = true },
+            .RecordDone { record_idx: _, record_bytes: _ } => { saw_done = true },
+            _ => {},
+        }
+        while np.has_pending() {
+            match np.drain_pending() {
+                .RecordEvent { record_idx: _, event: JsonEvent.Number { start: _, len: _, hash: _ } } => { saw_num = true },
+                .RecordDone { record_idx: _, record_bytes: _ } => { saw_done = true },
+                _ => {},
+            }
+        }
+    }
+    if !saw_num || !saw_done { return 31 }
+    let mut np2 = NdjsonParser.new(JsonLimits.strict_default())
+    let dup_nd = "true\n{\"a\":1,\"\\u0061\":2}\n".as_bytes()
+    let mut dup_off = 999u64
+    for i in 0usize..dup_nd.len() {
+        match np2.feed_byte(dup_nd[i]) {
+            .Error { record_idx: _, line: _, byte_offset, kind: _ } => { dup_off = byte_offset; break },
+            _ => {},
+        }
+        while np2.has_pending() {
+            match np2.drain_pending() {
+                .Error { record_idx: _, line: _, byte_offset, kind: _ } => { dup_off = byte_offset; break },
+                _ => {},
+            }
+        }
+    }
+    if dup_off != 12u64 { return 32 }
+
+    // 6. GraphemeSegmenter Replace non-overlapping spans [0..1], [1..2]
+    let mut gs = GraphemeSegmenter.new(Utf8Policy.Replace)
+    let _ = gs.feed_byte(0xc3u8)
+    let ev_feed = gs.feed_byte(97u8)
+    match ev_feed {
+        .NeedMore => {},
+        _ => { return 33 },
+    }
+    let ev_a = gs.drain_pending()
+    let ev_b = gs.finish()
+    match ev_a {
+        .Cluster(sp) => { if sp.byte_start != 0usize || sp.byte_end != 1usize { return 33 } },
+        _ => { return 34 },
+    }
+    match ev_b {
+        .Cluster(sp) => { if sp.byte_start != 1usize || sp.byte_end != 2usize { return 35 } },
+        _ => { return 36 },
+    }
+
+    // 7. CsvSliceCursor enforces max_field_bytes & max_record_bytes
+    let mut ccfg = CsvConfig.rfc4180_default()
+    ccfg.max_field_bytes = 2usize
+    let mut cc1 = CsvSliceCursor.new("abcd,1", ccfg)
+    if cc1.next_field("abcd,1").is_ok() { return 37 }
+    let mut ccfg2 = CsvConfig.rfc4180_default()
+    ccfg2.max_record_bytes = 3usize
+    let mut cc2 = CsvSliceCursor.new("\"a\",b", ccfg2)
+    if cc2.next_field("\"a\",b").is_ok() { return 38 }
+
+    // 8. Wire sticky error, strict bool, strict varint
+    let mut wd = WireFrameDecoder.new(4usize)
+    let mut dst = [0u8; 4]
+    let _ = wd.feed_byte(10u8, mut dst)
+    let _ = wd.feed_byte(0u8, mut dst)
+    let _ = wd.feed_byte(0u8, mut dst)
+    let ev_err1 = wd.feed_byte(0u8, mut dst)
+    let ev_err2 = wd.feed_byte(0u8, mut dst)
+    match (ev_err1, ev_err2) {
+        (.Error { offset: _, kind: k1 }, .Error { offset: _, kind: k2 }) => {
+            if k1 != .LimitExceeded || k2 != .LimitExceeded { return 39 }
+        },
+        _ => { return 40 },
+    }
+    if wire_read_bool([2u8].as_slice(), 0usize).is_ok() { return 41 }
+    if wire_read_varint_u64([0x80u8, 0x00u8].as_slice(), 0usize).is_ok() { return 42 }
+
+    // 9. ChanByteStream.try_send after close() returns Closed
+    let raw_ch: Chan<Vec<u8>> = Chan.bounded(2usize)
+    let Ok(mut chs) = ChanByteStream.new(raw_ch, 16usize) else { return 43 }
+    chs.close()
+    match chs.try_send("late".as_bytes()) {
+        Err(e) => { if e != IoError.Closed { return 44 } },
+        _ => { return 45 },
+    }
+
+    // 10. MessagePack & Protobuf u8/i8/u16/i16 symmetry + unknown container skip + max_items + trailing byte
+    let nr = NarrowRow { a: 250u8, b: -120i8, c: 60000u16, d: -30000i16 }
+    let mut mb = [0u8; 128]
+    let Ok(mn) = msgpack_encode_struct(mut mb, nr) else { return 46 }
+    let mut nzero = NarrowRow { a: 0u8, b: 0i8, c: 0u16, d: 0i16 }
+    let Ok(ndec) = msgpack_decode_struct(mb[0usize..mn], mut nzero, MsgPackLimits.strict_default()) else { return 47 }
+    if ndec.a != 250u8 || ndec.b != -120i8 || ndec.c != 60000u16 || ndec.d != -30000i16 { return 48 }
+    let Ok(pn) = proto_encode_struct(mut mb, nr) else { return 49 }
+    let mut pzero = NarrowRow { a: 0u8, b: 0i8, c: 0u16, d: 0i16 }
+    let Ok(pdec) = proto_decode_struct(mb[0usize..pn], mut pzero, ProtoLimits.strict_default()) else { return 50 }
+    if pdec.a != 250u8 || pdec.b != -120i8 || pdec.c != 60000u16 || pdec.d != -30000i16 { return 51 }
+    // Unknown array value skipped & trailing byte rejected
+    let mut unk = [0u8; 64]
+    let Ok(mut up) = mp_write_map_header(mut unk, 0usize, 2usize) else { return 52 }
+    let Ok(up2) = mp_write_str(mut unk, up, "extra") else { return 53 }
+    let Ok(up3) = mp_write_array_header(mut unk, up2, 2usize) else { return 54 }
+    let Ok(up4) = mp_write_uint(mut unk, up3, 1u64) else { return 55 }
+    let Ok(up5) = mp_write_uint(mut unk, up4, 2u64) else { return 56 }
+    let Ok(up6) = mp_write_str(mut unk, up5, "ok") else { return 57 }
+    let Ok(up7) = mp_write_bool(mut unk, up6, true) else { return 58 }
+    let mut okz = OkRow { ok: false }
+    let Ok(okd) = msgpack_decode_struct(unk[0usize..up7], mut okz, MsgPackLimits.strict_default()) else { return 59 }
+    if !okd.ok { return 60 }
+    unk[up7] = 0xc0u8
+    if msgpack_decode_struct(unk[0usize..(up7 + 1usize)], mut okz, MsgPackLimits.strict_default()).is_ok() { return 61 }
+    let mut mplim = MsgPackLimits.strict_default()
+    mplim.max_items = 3usize
+    if validate_msgpack([0x93u8, 1u8, 2u8, 3u8].as_slice(), mplim).is_ok() { return 62 }
+
+    // 11. TOML [[items]], dup [srv], quoted key vs dotted, inline table, max_entries, 1__0, 0x10
+    if parse_toml("[[items]]\na = 1\n[[items]]\na = 2\n", TomlLimits.strict_default()).is_err() { return 63 }
+    if parse_toml("[srv]\na = 1\n[srv]\nb = 2\n", TomlLimits.strict_default()).is_ok() { return 64 }
+    if parse_toml("[a.b]\nc = 1\n[a]\n\"b.c\" = 2\n", TomlLimits.strict_default()).is_err() { return 65 }
+    if parse_toml("t = {{ a = 1, b = 2 }}\n", TomlLimits.strict_default()).is_err() { return 66 }
+    let mut tlim = TomlLimits.strict_default()
+    tlim.max_entries = 2usize
+    if parse_toml("a = [1, 2, 3, 4]\n", tlim).is_ok() { return 67 }
+    if parse_toml("a = 1__0\n", TomlLimits.strict_default()).is_ok() { return 68 }
+    if parse_toml("a = 0x10\n", TomlLimits.strict_default()).is_err() { return 69 }
+
+    // 12. XML well-formedness rejections
+    if parse_xml("<a/><b/>", XmlLimits.strict_default()).is_ok() { return 70 }
+    if parse_xml("<a x=\"1\"y=\"2\"/>", XmlLimits.strict_default()).is_ok() { return 71 }
+    if parse_xml("<a x=\"<\"/>", XmlLimits.strict_default()).is_ok() { return 72 }
+    if parse_xml("<!-- a--b --><a/>", XmlLimits.strict_default()).is_ok() { return 73 }
+    if parse_xml("<a>]]></a>", XmlLimits.strict_default()).is_ok() { return 74 }
+    if parse_xml("<123/>", XmlLimits.strict_default()).is_ok() { return 75 }
+    if parse_xml("<a>&#1;</a>", XmlLimits.strict_default()).is_ok() { return 76 }
+
+    // 13. serde JsonCodecLimits depth cap consistency
+    let mut deep = String.new()
+    for _ in 0usize..66usize { deep.push_str("[") }
+    for _ in 0usize..66usize { deep.push_str("]") }
+    let big_lim = JsonCodecLimits { max_bytes: 1024usize, max_depth: 100usize }
+    if try_json_decode_with_limits.<Vec<i32>>(deep.as_str(), big_lim).is_ok() { return 77 }
+
+    println("R2_OK")
+    0
+}
+"#;
+    let pkg = dir.0.join("r2");
+    dir.write(
+        "r2/slime.toml",
+        "[package]\nname = \"r2\"\nversion = \"0.1.0\"\nedition = \"0.5\"\n\n[[bin]]\nname = \"r2\"\npath = \"src/main.slime\"\n",
+    );
+    dir.write("r2/src/main.slime", src);
+    let out = slime()
+        .args(["run", "--no-record", "--backend", "vm"])
+        .arg(&pkg)
+        .output()
+        .expect("run r2");
+    assert!(
+        out.status.success(),
+        "r2 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("R2_OK"),
+        "r2 missing marker:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

@@ -72,6 +72,14 @@ fn yaml_trim_end(src: str, start: usize, end: usize) -> usize {
     e
 }
 
+fn yaml_push_scalar(mut out: String, src: str, i: usize, end: usize) -> usize {
+    let b = src.as_bytes()
+    let mut j = i + 1usize
+    while j < end && (b[j] & 0xc0u8) == 0x80u8 { j += 1usize }
+    out.push_str(src[i..j])
+    j
+}
+
 fn yaml_unquote_double(src: str, start: usize, end: usize) -> Result<(String, usize), YamlError> {
     let b = src.as_bytes()
     let mut i = start + 1usize
@@ -91,8 +99,7 @@ fn yaml_unquote_double(src: str, start: usize, end: usize) -> Result<(String, us
             else if e == 92u8 { out.push_str("\\") }
             else { return Err(yaml_err(src, i - 1usize, .InvalidEscape)) }
         } else {
-            out.push_str(src[i..(i + 1usize)])
-            i += 1usize
+            i = yaml_push_scalar(mut out, src, i, end)
         }
     }
     Err(yaml_err(src, start, .Unterminated))
@@ -112,8 +119,7 @@ fn yaml_unquote_single(src: str, start: usize, end: usize) -> Result<(String, us
                 return Ok((out, i + 1usize))
             }
         } else {
-            out.push_str(src[i..(i + 1usize)])
-            i += 1usize
+            i = yaml_push_scalar(mut out, src, i, end)
         }
     }
     Err(yaml_err(src, start, .Unterminated))
@@ -237,14 +243,16 @@ pub fn parse_yaml(src: str, limits: YamlLimits) -> Result<Vec<YamlEvent>, YamlEr
 fn push_yaml_quoted(mut out: String, s: str) {
     out.push_str("\"")
     let b = s.as_bytes()
-    for i in 0usize..b.len() {
+    let n = b.len()
+    let mut i = 0usize
+    while i < n {
         let c = b[i]
-        if c == 34u8 { out.push_str("\\\"") }
-        else if c == 92u8 { out.push_str("\\\\") }
-        else if c == 10u8 { out.push_str("\\n") }
-        else if c == 13u8 { out.push_str("\\r") }
-        else if c == 9u8 { out.push_str("\\t") }
-        else { out.push_str(s[i..(i + 1usize)]) }
+        if c == 34u8 { out.push_str("\\\""); i += 1usize }
+        else if c == 92u8 { out.push_str("\\\\"); i += 1usize }
+        else if c == 10u8 { out.push_str("\\n"); i += 1usize }
+        else if c == 13u8 { out.push_str("\\r"); i += 1usize }
+        else if c == 9u8 { out.push_str("\\t"); i += 1usize }
+        else { i = yaml_push_scalar(mut out, s, i, n) }
     }
     out.push_str("\"")
 }

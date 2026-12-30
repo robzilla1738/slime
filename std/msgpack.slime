@@ -417,6 +417,9 @@ pub fn validate_msgpack(buf: [u8], limits: MsgPackLimits) -> Result<usize, MsgPa
             return Err(mp_err(cur.pos, .Truncated))
         }
         values += 1usize
+        if values > limits.max_items {
+            return Err(mp_err(cur.pos, .LimitExceeded))
+        }
         if need_root {
             need_root = false
         } else {
@@ -619,6 +622,69 @@ fn mp_eq_bytes(a: [u8], b: [u8]) -> bool {
     true
 }
 
+@no_alloc
+fn mp_skip_value(mut cur: MsgPackCursor, buf: [u8], root: MsgPackValue) -> Result<(), MsgPackError> {
+    let mut rem: [usize; 64] = [0usize; 64]
+    let mut depth = 0usize
+    match root {
+        .Array { len } => {
+            if len > 0usize {
+                if depth >= cur.limits.max_depth.to_usize() || depth >= 64usize {
+                    return Err(mp_err(cur.pos, .DepthExceeded))
+                }
+                rem[depth] = len
+                depth += 1usize
+            }
+        },
+        .Map { len } => {
+            if len > 0usize {
+                if depth >= cur.limits.max_depth.to_usize() || depth >= 64usize {
+                    return Err(mp_err(cur.pos, .DepthExceeded))
+                }
+                if len > cur.limits.max_items / 2usize {
+                    return Err(mp_err(cur.pos, .LimitExceeded))
+                }
+                rem[depth] = len * 2usize
+                depth += 1usize
+            }
+        },
+        _ => return Ok(()),
+    }
+    while depth > 0usize {
+        if rem[depth - 1usize] == 0usize {
+            depth -= 1usize
+            continue
+        }
+        let Some(v) = cur.next_value(buf)? else { return Err(mp_err(cur.pos, .Truncated)) }
+        rem[depth - 1usize] -= 1usize
+        match v {
+            .Array { len } => {
+                if len > 0usize {
+                    if depth >= cur.limits.max_depth.to_usize() || depth >= 64usize {
+                        return Err(mp_err(cur.pos, .DepthExceeded))
+                    }
+                    rem[depth] = len
+                    depth += 1usize
+                }
+            },
+            .Map { len } => {
+                if len > 0usize {
+                    if depth >= cur.limits.max_depth.to_usize() || depth >= 64usize {
+                        return Err(mp_err(cur.pos, .DepthExceeded))
+                    }
+                    if len > cur.limits.max_items / 2usize {
+                        return Err(mp_err(cur.pos, .LimitExceeded))
+                    }
+                    rem[depth] = len * 2usize
+                    depth += 1usize
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok(())
+}
+
 /// Decodes a flat `@copy` struct from a MessagePack map encoded by field name.
 @no_alloc
 pub fn msgpack_decode_struct<T>(buf: [u8], mut out: T, limits: MsgPackLimits) -> Result<T, MsgPackError> {
@@ -637,10 +703,52 @@ pub fn msgpack_decode_struct<T>(buf: [u8], mut out: T, limits: MsgPackLimits) ->
         }
         let val_off = cur.pos
         let Some(vv) = cur.next_value(buf)? else { return Err(mp_err(cur.pos, .Truncated)) }
+        let mut matched = false
         comptime for f in T.fields {
             if mp_eq_bytes(buf[ks..ke], f.name.as_bytes()) {
+                matched = true
                 if f.ty == "bool" {
                     match vv { .Bool(b) => { out.(f) = b }, _ => return Err(mp_err(val_off, .TypeMismatch)) }
+                } else if f.ty == "i8" {
+                    match vv {
+                        .Int(i) => {
+                            if i < -128i64 || i > 127i64 { return Err(mp_err(val_off, .TypeMismatch)) }
+                            out.(f) = i.to_i8()
+                        },
+                        .UInt(u) => {
+                            if u > 127u64 { return Err(mp_err(val_off, .TypeMismatch)) }
+                            out.(f) = u.to_i8()
+                        },
+                        _ => return Err(mp_err(val_off, .TypeMismatch)),
+                    }
+                } else if f.ty == "u8" {
+                    match vv {
+                        .UInt(u) => {
+                            if u > 255u64 { return Err(mp_err(val_off, .TypeMismatch)) }
+                            out.(f) = u.to_u8()
+                        },
+                        _ => return Err(mp_err(val_off, .TypeMismatch)),
+                    }
+                } else if f.ty == "i16" {
+                    match vv {
+                        .Int(i) => {
+                            if i < -32768i64 || i > 32767i64 { return Err(mp_err(val_off, .TypeMismatch)) }
+                            out.(f) = i.to_i16()
+                        },
+                        .UInt(u) => {
+                            if u > 32767u64 { return Err(mp_err(val_off, .TypeMismatch)) }
+                            out.(f) = u.to_i16()
+                        },
+                        _ => return Err(mp_err(val_off, .TypeMismatch)),
+                    }
+                } else if f.ty == "u16" {
+                    match vv {
+                        .UInt(u) => {
+                            if u > 65535u64 { return Err(mp_err(val_off, .TypeMismatch)) }
+                            out.(f) = u.to_u16()
+                        },
+                        _ => return Err(mp_err(val_off, .TypeMismatch)),
+                    }
                 } else if f.ty == "i32" {
                     match vv {
                         .Int(i) => {
@@ -681,6 +789,12 @@ pub fn msgpack_decode_struct<T>(buf: [u8], mut out: T, limits: MsgPackLimits) ->
                 }
             }
         }
+        if !matched {
+            mp_skip_value(mut cur, buf, vv)?
+        }
+    }
+    if cur.pos != buf.len() {
+        return Err(mp_err(cur.pos, .TrailingData))
     }
     Ok(out)
 }

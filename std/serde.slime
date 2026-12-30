@@ -171,6 +171,7 @@ const MAX_JSON_DEPTH: usize = 64usize
 const MAX_JSON_BYTES: usize = 1048576usize
 
 /// Explicit resource bounds for `std.serde` JSON decoding and encoding (`L10`).
+/// `max_depth` is clamped to the recursive stack cap (`64`).
 @copy
 pub struct JsonCodecLimits {
     pub max_bytes: usize,
@@ -1580,7 +1581,7 @@ fn check_json_limits_cfg(src: str, limits: JsonCodecLimits, mut error: JsonDecod
             in_str = true
         } else if b == 123u8 || b == 91u8 {
             depth += 1usize
-            if depth > limits.max_depth {
+            if depth > limits.max_depth || depth > MAX_JSON_DEPTH {
                 error.kind = .DepthLimit
                 error.byte_offset = i
                 return Err(FmtError.BufferTooSmall)

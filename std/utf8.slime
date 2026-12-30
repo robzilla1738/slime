@@ -1315,7 +1315,11 @@ impl GraphemeSegmenter {
             .Invalid(err) => .Invalid(err),
             .Codepoint(cp) => {
                 let sc_s = self.scalar_start
-                let sc_e = self.dec.total_bytes.to_usize()
+                let sc_e = if self.dec.has_pending_byte() {
+                    self.dec.total_bytes.saturating_sub(1u64).to_usize()
+                } else {
+                    self.dec.total_bytes.to_usize()
+                }
                 self.step_scalar(cp, sc_s, sc_e)
             },
         }
@@ -1335,7 +1339,11 @@ impl GraphemeSegmenter {
             .Invalid(err) => .Invalid(err),
             .Codepoint(cp) => {
                 let sc_s = self.scalar_start
-                let sc_e = self.dec.total_bytes.to_usize()
+                let sc_e = if self.dec.has_pending_byte() {
+                    self.dec.total_bytes.saturating_sub(1u64).to_usize()
+                } else {
+                    self.dec.total_bytes.to_usize()
+                }
                 self.step_scalar(cp, sc_s, sc_e)
             },
         }

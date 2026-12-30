@@ -98,6 +98,10 @@ fn zip_crc32(data: [u8]) -> u32 {
 @no_alloc
 fn zip_is_safe_path(name: [u8]) -> bool {
     if name.len() == 0usize || name[0] == 47u8 { return false }
+    if name.len() >= 2usize && name[1] == 58u8 &&
+       ((name[0] >= 65u8 && name[0] <= 90u8) || (name[0] >= 97u8 && name[0] <= 122u8)) {
+        return false
+    }
     let mut seg = 0usize
     for i in 0usize..(name.len() + 1usize) {
         if i == name.len() || name[i] == 47u8 {
@@ -168,7 +172,7 @@ fn zip_build_huff(lens: [u32], off: usize) -> Result<ZipHuff, ZipError> {
     Ok(ZipHuff { counts, syms })
 }
 
-fn zip_dec_sym(mut br: ZipBits, src: [u8], tbl: ZipHuff) -> Result<u32, ZipError> {
+fn zip_dec_sym(mut br: ZipBits, src: [u8], base_off: usize, tbl: ZipHuff) -> Result<u32, ZipError> {
     let mut code = 0u32
     let mut first = 0u32
     let mut idx = 0usize
@@ -180,32 +184,32 @@ fn zip_dec_sym(mut br: ZipBits, src: [u8], tbl: ZipHuff) -> Result<u32, ZipError
         first = (first + c) << 1u32
         code = code << 1u32
     }
-    Err(zerr(br.pos, .InvalidDeflate))
+    Err(zerr(base_off + br.pos, .InvalidDeflate))
 }
 
-fn zip_dec_huff(mut br: ZipBits, src: [u8], ll: ZipHuff, dt: ZipHuff, mut out: Vec<u8>, max_out: usize) -> Result<(), ZipError> {
+fn zip_dec_huff(mut br: ZipBits, src: [u8], base_off: usize, ll: ZipHuff, dt: ZipHuff, mut out: Vec<u8>, max_out: usize) -> Result<(), ZipError> {
     let lbase: [usize; 29] = [3usize, 4usize, 5usize, 6usize, 7usize, 8usize, 9usize, 10usize, 11usize, 13usize, 15usize, 17usize, 19usize, 23usize, 27usize, 31usize, 35usize, 43usize, 51usize, 59usize, 67usize, 83usize, 99usize, 115usize, 131usize, 163usize, 195usize, 227usize, 258usize]
     let lextra: [u32; 29] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 1u32, 1u32, 2u32, 2u32, 2u32, 2u32, 3u32, 3u32, 3u32, 3u32, 4u32, 4u32, 4u32, 4u32, 5u32, 5u32, 5u32, 5u32, 0u32]
     let dbase: [usize; 30] = [1usize, 2usize, 3usize, 4usize, 5usize, 7usize, 9usize, 13usize, 17usize, 25usize, 33usize, 49usize, 65usize, 97usize, 129usize, 193usize, 257usize, 385usize, 513usize, 769usize, 1025usize, 1537usize, 2049usize, 3073usize, 4097usize, 6145usize, 8193usize, 12289usize, 16385usize, 24577usize]
     let dextra: [u32; 30] = [0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 2u32, 2u32, 3u32, 3u32, 4u32, 4u32, 5u32, 5u32, 6u32, 6u32, 7u32, 7u32, 8u32, 8u32, 9u32, 9u32, 10u32, 10u32, 11u32, 11u32, 12u32, 12u32, 13u32, 13u32]
     loop {
-        let sym = zip_dec_sym(mut br, src, ll)?
+        let sym = zip_dec_sym(mut br, src, base_off, ll)?
         if sym < 256u32 {
-            if out.len() >= max_out { return Err(zerr(br.pos, .LimitExceeded)) }
+            if out.len() >= max_out { return Err(zerr(base_off + br.pos, .LimitExceeded)) }
             out.push(sym.to_u8())
         } else if sym == 256u32 {
             return Ok(())
         } else if sym <= 285u32 {
             let li = (sym - 257u32).to_usize()
             let len = lbase[li] + br.read(src, lextra[li])?.to_usize()
-            let di = zip_dec_sym(mut br, src, dt)?.to_usize()
-            if di >= 30usize { return Err(zerr(br.pos, .InvalidDeflate)) }
+            let di = zip_dec_sym(mut br, src, base_off, dt)?.to_usize()
+            if di >= 30usize { return Err(zerr(base_off + br.pos, .InvalidDeflate)) }
             let dist = dbase[di] + br.read(src, dextra[di])?.to_usize()
-            if dist == 0usize || dist > out.len() { return Err(zerr(br.pos, .InvalidDeflate)) }
-            if max_out.saturating_sub(out.len()) < len { return Err(zerr(br.pos, .LimitExceeded)) }
+            if dist == 0usize || dist > out.len() { return Err(zerr(base_off + br.pos, .InvalidDeflate)) }
+            if max_out.saturating_sub(out.len()) < len { return Err(zerr(base_off + br.pos, .LimitExceeded)) }
             for _ in 0usize..len { let b = out[out.len() - dist]; out.push(b) }
         } else {
-            return Err(zerr(br.pos, .InvalidDeflate))
+            return Err(zerr(base_off + br.pos, .InvalidDeflate))
         }
     }
     Ok(())
@@ -235,7 +239,7 @@ fn zip_inflate(src: [u8], base_off: usize, max_out: usize) -> Result<Vec<u8>, Zi
             for _ in 0usize..32usize { dl.push(5u32) }
             let ll = zip_build_huff(lll.as_slice(), base_off + br.pos)?
             let dt = zip_build_huff(dl.as_slice(), base_off + br.pos)?
-            zip_dec_huff(mut br, src, ll, dt, mut out, max_out)?
+            zip_dec_huff(mut br, src, base_off, ll, dt, mut out, max_out)?
         } else if bt == 2u32 {
             let hlit = br.read(src, 5u32)?.to_usize() + 257usize
             let hdist = br.read(src, 5u32)?.to_usize() + 1usize
@@ -248,7 +252,7 @@ fn zip_inflate(src: [u8], base_off: usize, max_out: usize) -> Result<Vec<u8>, Zi
             let total = hlit + hdist
             let mut lens: Vec<u32> = Vec.with_capacity(total)
             while lens.len() < total {
-                let sym = zip_dec_sym(mut br, src, ct)?
+                let sym = zip_dec_sym(mut br, src, base_off, ct)?
                 if sym < 16u32 { lens.push(sym) }
                 else if sym == 16u32 {
                     if lens.len() == 0usize { return Err(zerr(base_off + br.pos, .InvalidDeflate)) }
@@ -268,10 +272,13 @@ fn zip_inflate(src: [u8], base_off: usize, max_out: usize) -> Result<Vec<u8>, Zi
             }
             let ll = zip_build_huff(lens.as_slice()[0usize..hlit], base_off + br.pos)?
             let dt = zip_build_huff(lens.as_slice()[hlit..total], base_off + br.pos)?
-            zip_dec_huff(mut br, src, ll, dt, mut out, max_out)?
+            zip_dec_huff(mut br, src, base_off, ll, dt, mut out, max_out)?
         } else {
             return Err(zerr(base_off + br.pos, .InvalidDeflate))
         }
+    }
+    if br.pos < src.len() || br.bits >= 8u32 {
+        return Err(zerr(base_off + br.pos, .InvalidDeflate))
     }
     Ok(out)
 }
@@ -282,7 +289,10 @@ fn find_eocd(data: [u8]) -> Result<usize, ZipError> {
     let mut i = data.len() - 22usize
     loop {
         if data[i] == 0x50u8 && data[i + 1usize] == 0x4bu8 && data[i + 2usize] == 0x05u8 && data[i + 3usize] == 0x06u8 {
-            return Ok(i)
+            let clen = z_u16(data, i + 20usize)?.to_usize()
+            if i + 22usize + clen == data.len() {
+                return Ok(i)
+            }
         }
         if i == min_pos { break }
         i -= 1usize
@@ -373,16 +383,34 @@ pub fn zip_list_entries(data: [u8], limits: ZipLimits) -> Result<Vec<ZipEntryInf
 pub fn zip_extract_entry(data: [u8], entry: ZipEntryInfo, limits: ZipLimits) -> Result<Vec<u8>, ZipError> {
     let off = entry.local_header_offset
     if z_u32(data, off)? != 0x04034b50u32 { return Err(zerr(off, .InvalidSignature)) }
+    let flags = z_u16(data, off + 6usize)?
     let method = z_u16(data, off + 8usize)?
+    let lfh_crc = z_u32(data, off + 14usize)?
+    let lfh_csize = z_u32(data, off + 18usize)?.to_usize()
+    let lfh_usize = z_u32(data, off + 22usize)?.to_usize()
     let nlen = z_u16(data, off + 26usize)?.to_usize()
     let elen = z_u16(data, off + 28usize)?.to_usize()
+    if data.len().saturating_sub(off + 30usize) < nlen + elen {
+        return Err(zerr(off, .Truncated))
+    }
+    if method != entry.method { return Err(zerr(off + 8usize, .InvalidSignature)) }
+    let lfh_name_bytes = data[(off + 30usize)..(off + 30usize + nlen)]
+    if !zip_is_safe_path(lfh_name_bytes) { return Err(zerr(off + 30usize, .UnsafePath)) }
+    let Some(lfh_name) = zip_decode_utf8(lfh_name_bytes) else { return Err(zerr(off + 30usize, .UnsafePath)) }
+    if lfh_name != entry.name { return Err(zerr(off + 30usize, .InvalidSignature)) }
+    if (flags & 0x0008u16) == 0u16 {
+        if lfh_crc != entry.crc32 { return Err(zerr(off + 14usize, .BadChecksum)) }
+        if lfh_csize != entry.compressed_size || lfh_usize != entry.uncompressed_size {
+            return Err(zerr(off + 18usize, .LengthMismatch))
+        }
+    }
+    if entry.compressed_size > limits.max_entry_bytes { return Err(zerr(off, .LimitExceeded)) }
     let payload_off = off + 30usize + nlen + elen
     if payload_off > data.len() || data.len().saturating_sub(payload_off) < entry.compressed_size {
         return Err(zerr(off, .Truncated))
     }
     let body = data[payload_off..(payload_off + entry.compressed_size)]
     let out = if method == 0u16 {
-        if entry.compressed_size > limits.max_entry_bytes { return Err(zerr(payload_off, .LimitExceeded)) }
         let mut v: Vec<u8> = Vec.with_capacity(body.len())
         for i in 0usize..body.len() { v.push(body[i]) }
         v
@@ -390,6 +418,9 @@ pub fn zip_extract_entry(data: [u8], entry: ZipEntryInfo, limits: ZipLimits) -> 
         zip_inflate(body, payload_off, limits.max_entry_bytes)?
     } else {
         return Err(zerr(off + 8usize, .UnsupportedMethod))
+    }
+    if entry.compressed_size > 0usize && out.len() / entry.compressed_size > limits.max_ratio {
+        return Err(zerr(payload_off, .LimitExceeded))
     }
     if out.len() != entry.uncompressed_size { return Err(zerr(payload_off, .LengthMismatch)) }
     if zip_crc32(out.as_slice()) != entry.crc32 { return Err(zerr(payload_off, .BadChecksum)) }
@@ -400,6 +431,11 @@ pub fn zip_extract_entry(data: [u8], entry: ZipEntryInfo, limits: ZipLimits) -> 
 pub fn zip_write_stored_single(name: str, payload: [u8]) -> Result<Vec<u8>, ZipError> {
     let nb = name.as_bytes()
     if !zip_is_safe_path(nb) { return Err(zerr(0usize, .UnsafePath)) }
+    if nb.len() > 65535usize { return Err(zerr(0usize, .LimitExceeded)) }
+    if payload.len().to_u64() > 0xffffffffu64 { return Err(zerr(0usize, .LimitExceeded)) }
+    let est_cd_off = 30u64 + nb.len().to_u64() + payload.len().to_u64()
+    let est_cd_size = 46u64 + nb.len().to_u64()
+    if est_cd_off > 0xffffffffu64 || est_cd_size > 0xffffffffu64 { return Err(zerr(0usize, .LimitExceeded)) }
     let crc = zip_crc32(payload)
     let mut out: Vec<u8> = Vec.with_capacity(128usize + nb.len() * 2usize + payload.len())
     // Local file header

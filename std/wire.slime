@@ -41,7 +41,9 @@ pub fn wire_write_bool(mut buf: [u8], pos: usize, v: bool) -> Result<usize, Wire
 @no_alloc
 pub fn wire_read_bool(buf: [u8], pos: usize) -> Result<(bool, usize), WireError> {
     let (b, next) = wire_read_u8(buf, pos)?
-    Ok((b != 0u8, next))
+    if b == 0u8 { Ok((false, next)) }
+    else if b == 1u8 { Ok((true, next)) }
+    else { Err(.Overflow) }
 }
 
 @no_alloc
@@ -73,6 +75,9 @@ pub fn wire_read_varint_u64(buf: [u8], pos: usize) -> Result<(u64, usize), WireE
         let low = (b & 127u8).to_u64()
         out = out | (low << shift)
         if (b & 128u8) == 0u8 {
+            if shift > 0u32 && low == 0u64 {
+                return Err(.Overflow)
+            }
             return Ok((out, p))
         }
         shift = shift + 7u32
@@ -355,6 +360,8 @@ pub struct WireFrameDecoder {
     crc_state: u32,
     crc_pos: usize,
     crc_want: u32,
+    err_kind: WireError,
+    err_offset: usize,
     pub total_bytes: usize,
     pub frames_completed: u64,
 }
@@ -372,6 +379,8 @@ impl WireFrameDecoder {
             crc_state: 0xffffffffu32,
             crc_pos: 0usize,
             crc_want: 0u32,
+            err_kind: .Truncated,
+            err_offset: 0usize,
             total_bytes: 0usize,
             frames_completed: 0u64,
         }
@@ -393,7 +402,7 @@ impl WireFrameDecoder {
     @no_alloc
     pub fn feed_byte(mut self, b: u8, mut dst: [u8]) -> WireFrameEvent {
         if self.state == WF_ERROR {
-            return WireFrameEvent.Error { offset: self.total_bytes, kind: .Truncated }
+            return WireFrameEvent.Error { offset: self.err_offset, kind: self.err_kind }
         }
         let off = self.total_bytes
         self.total_bytes += 1usize
@@ -404,6 +413,8 @@ impl WireFrameDecoder {
                 let plen = self.hdr_val.to_usize()
                 if plen > self.max_frame_bytes {
                     self.state = WF_ERROR
+                    self.err_offset = off
+                    self.err_kind = .LimitExceeded
                     return WireFrameEvent.Error { offset: off, kind: .LimitExceeded }
                 }
                 self.payload_len = plen
@@ -422,6 +433,8 @@ impl WireFrameDecoder {
                 dst[self.body_read] = b
             } else if dst.len() > 0usize {
                 self.state = WF_ERROR
+                self.err_offset = off
+                self.err_kind = .BufferFull
                 return WireFrameEvent.Error { offset: off, kind: .BufferFull }
             }
             self.crc_state = wire_crc32_step(self.crc_state, b)
@@ -439,6 +452,8 @@ impl WireFrameDecoder {
             let got = self.crc_state ^ 0xffffffffu32
             if got != self.crc_want {
                 self.state = WF_ERROR
+                self.err_offset = off
+                self.err_kind = .ChecksumMismatch
                 return WireFrameEvent.Error { offset: off, kind: .ChecksumMismatch }
             }
             let plen = self.payload_len

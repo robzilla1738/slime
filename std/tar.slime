@@ -46,6 +46,8 @@ pub struct TarError {
 @copy
 pub struct TarEntry {
     pub header_offset: usize,
+    pub prefix_start: usize,
+    pub prefix_end: usize,
     pub name_start: usize,
     pub name_end: usize,
     pub data_start: usize,
@@ -97,6 +99,12 @@ fn tar_parse_octal(field: [u8], off: usize) -> Result<u64, TarError> {
         val = (val << 3u32) | (b - 48u8).to_u64()
         i += 1usize
     }
+    while i < field.len() {
+        if field[i] != 0u8 && field[i] != 32u8 {
+            return Err(tar_err(off + i, .InvalidOctal))
+        }
+        i += 1usize
+    }
     Ok(val)
 }
 
@@ -118,6 +126,10 @@ fn tar_parse_size(field: [u8], off: usize) -> Result<u64, TarError> {
 fn tar_is_safe_path(name: [u8], allow_abs: bool) -> bool {
     if name.len() == 0usize { return false }
     if !allow_abs && name[0] == 47u8 { return false }
+    if !allow_abs && name.len() >= 2usize && name[1] == 58u8 &&
+       ((name[0] >= 65u8 && name[0] <= 90u8) || (name[0] >= 97u8 && name[0] <= 122u8)) {
+        return false
+    }
     let mut seg_start = 0usize
     for i in 0usize..(name.len() + 1usize) {
         if i == name.len() || name[i] == 47u8 {
@@ -157,6 +169,14 @@ impl TarCursor {
     }
 
     @no_alloc
+    pub fn borrow_prefix(self, buf: [u8], entry: TarEntry) -> Result<[u8], TarError> from buf {
+        if entry.prefix_start > entry.prefix_end || entry.prefix_end > buf.len() {
+            return Err(tar_err(entry.prefix_start, .Truncated))
+        }
+        Ok(buf[entry.prefix_start..entry.prefix_end])
+    }
+
+    @no_alloc
     pub fn borrow_name(self, buf: [u8], entry: TarEntry) -> Result<[u8], TarError> from buf {
         if entry.name_start > entry.name_end || entry.name_end > buf.len() {
             return Err(tar_err(entry.name_start, .Truncated))
@@ -175,7 +195,14 @@ impl TarCursor {
         let hdr_off = self.pos
         let block = buf[hdr_off..(hdr_off + TAR_BLOCK_SIZE)]
         if tar_is_zero_block(block) {
-            self.pos += TAR_BLOCK_SIZE
+            if buf.len().saturating_sub(hdr_off + TAR_BLOCK_SIZE) < TAR_BLOCK_SIZE {
+                return Err(tar_err(hdr_off + TAR_BLOCK_SIZE, .Truncated))
+            }
+            let block2 = buf[(hdr_off + TAR_BLOCK_SIZE)..(hdr_off + TAR_BLOCK_SIZE * 2usize)]
+            if !tar_is_zero_block(block2) {
+                return Err(tar_err(hdr_off + TAR_BLOCK_SIZE, .BadChecksum))
+            }
+            self.pos += TAR_BLOCK_SIZE * 2usize
             return Ok(None)
         }
         let want_sum64 = tar_parse_octal(block[148usize..156usize], hdr_off + 148usize)?
@@ -190,7 +217,18 @@ impl TarCursor {
         let mut name_len = 0usize
         while name_len < 100usize && block[name_len] != 0u8 { name_len += 1usize }
         let name = block[0usize..name_len]
-        if !tar_is_safe_path(name, self.limits.allow_absolute_paths) {
+        let mut pfx_len = 0usize
+        let is_ustar = block[257] == 117u8 && block[258] == 115u8 && block[259] == 116u8 && block[260] == 97u8 && block[261] == 114u8
+        if is_ustar {
+            while pfx_len < 155usize && block[345usize + pfx_len] != 0u8 { pfx_len += 1usize }
+            if pfx_len > 0usize {
+                let pfx = block[345usize..(345usize + pfx_len)]
+                if !tar_is_safe_path(pfx, self.limits.allow_absolute_paths) {
+                    return Err(tar_err(hdr_off + 345usize, .UnsafePath))
+                }
+            }
+        }
+        if !tar_is_safe_path(name, if pfx_len > 0usize { false } else { self.limits.allow_absolute_paths }) {
             return Err(tar_err(hdr_off, .UnsafePath))
         }
         let mode64 = tar_parse_octal(block[100usize..108usize], hdr_off + 100usize)?
@@ -211,19 +249,23 @@ impl TarCursor {
         }
         let typeflag = block[156usize]
         let data_start = hdr_off + TAR_BLOCK_SIZE
-        let size_u = size.to_usize()
-        if buf.len().saturating_sub(data_start) < size_u {
+        let rem = buf.len().saturating_sub(data_start)
+        if rem.to_u64() < size {
             return Err(tar_err(data_start, .Truncated))
         }
-        let padded = ((size_u + TAR_BLOCK_SIZE - 1usize) / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE
-        if buf.len().saturating_sub(data_start) < padded {
+        let size_u = size.to_usize()
+        let blocks = (size_u / TAR_BLOCK_SIZE) + if (size_u % TAR_BLOCK_SIZE) != 0usize { 1usize } else { 0usize }
+        if rem / TAR_BLOCK_SIZE < blocks {
             return Err(tar_err(data_start + size_u, .Truncated))
         }
+        let padded = blocks * TAR_BLOCK_SIZE
         self.pos = data_start + padded
         self.total_bytes = next_total
         self.entries += 1usize
         Ok(Some(TarEntry {
             header_offset: hdr_off,
+            prefix_start: hdr_off + 345usize,
+            prefix_end: hdr_off + 345usize + pfx_len,
             name_start: hdr_off,
             name_end: hdr_off + name_len,
             data_start,

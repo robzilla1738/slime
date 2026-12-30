@@ -147,8 +147,10 @@ pub fn parquet_write_i64_single_col(values: [i64]) -> Vec<u8> {
 }
 
 @no_alloc
-fn pq_skip_value(b: [u8], pos: usize, ftype: u8, base_off: usize, depth: usize) -> Result<usize, ParquetError> {
+fn pq_skip_value(b: [u8], pos: usize, ftype: u8, base_off: usize, depth: usize, mut steps: usize) -> Result<usize, ParquetError> {
     if depth > 32usize { return Err(perr(base_off + pos, .InvalidThrift)) }
+    if steps >= 65536usize { return Err(perr(base_off + pos, .LimitExceeded)) }
+    steps += 1usize
     if ftype == 1u8 || ftype == 2u8 {
         return Ok(pos)
     }
@@ -166,7 +168,7 @@ fn pq_skip_value(b: [u8], pos: usize, ftype: u8, base_off: usize, depth: usize) 
     }
     if ftype == 8u8 {
         let (blen, next) = pq_read_varint(b, pos)?
-        if b.len().saturating_sub(next) < blen.to_usize() {
+        if blen > b.len().saturating_sub(next).to_u64() {
             return Err(perr(base_off + next, .Truncated))
         }
         return Ok(next + blen.to_usize())
@@ -180,16 +182,18 @@ fn pq_skip_value(b: [u8], pos: usize, ftype: u8, base_off: usize, depth: usize) 
         if count == 15usize {
             let (c, next) = pq_read_varint(b, p)?
             p = next
+            if c > 65536u64 { return Err(perr(base_off + p, .LimitExceeded)) }
             count = c.to_usize()
         }
         if count > 65536usize { return Err(perr(base_off + p, .LimitExceeded)) }
         for _ in 0usize..count {
-            p = pq_skip_value(b, p, elem_type, base_off, depth + 1usize)?
+            p = pq_skip_value(b, p, elem_type, base_off, depth + 1usize, mut steps)?
         }
         return Ok(p)
     }
     if ftype == 11u8 {
         let (count64, mut p) = pq_read_varint(b, pos)?
+        if count64 > 65536u64 { return Err(perr(base_off + p, .LimitExceeded)) }
         let count = count64.to_usize()
         if count == 0usize { return Ok(p) }
         if p >= b.len() { return Err(perr(base_off + p, .Truncated)) }
@@ -197,10 +201,9 @@ fn pq_skip_value(b: [u8], pos: usize, ftype: u8, base_off: usize, depth: usize) 
         p += 1usize
         let kt = (kv >> 4u32) & 0x0fu8
         let vt = kv & 0x0fu8
-        if count > 65536usize { return Err(perr(base_off + p, .LimitExceeded)) }
         for _ in 0usize..count {
-            p = pq_skip_value(b, p, kt, base_off, depth + 1usize)?
-            p = pq_skip_value(b, p, vt, base_off, depth + 1usize)?
+            p = pq_skip_value(b, p, kt, base_off, depth + 1usize, mut steps)?
+            p = pq_skip_value(b, p, vt, base_off, depth + 1usize, mut steps)?
         }
         return Ok(p)
     }
@@ -217,7 +220,7 @@ fn pq_skip_value(b: [u8], pos: usize, ftype: u8, base_off: usize, depth: usize) 
                 let (_, next) = pq_read_varint(b, p)?
                 p = next
             }
-            p = pq_skip_value(b, p, sub_type, base_off, depth + 1usize)?
+            p = pq_skip_value(b, p, sub_type, base_off, depth + 1usize, mut steps)?
         }
     }
     Err(perr(base_off + pos, .InvalidThrift))
@@ -239,10 +242,14 @@ pub fn parquet_read_info(data: [u8], limits: ParquetLimits) -> Result<ParquetFil
     let mut last_id = 0i32
     let mut version = 0i32
     let mut num_rows = 0i64
+    let mut saw_stop = false
+    let mut steps = 0usize
     while pos < footer.len() {
         let hdr = footer[pos]
         pos += 1usize
-        if hdr == 0u8 { break }
+        if hdr == 0u8 { saw_stop = true; break }
+        if steps >= 65536usize { return Err(perr(footer_start + pos, .LimitExceeded)) }
+        steps += 1usize
         let ftype = hdr & 0x0fu8
         let delta = (hdr >> 4u32).to_i32()
         let fid = if delta == 0i32 {
@@ -272,8 +279,11 @@ pub fn parquet_read_info(data: [u8], limits: ParquetLimits) -> Result<ParquetFil
             let v = pq_zz_dec(z)
             if fid == 3i32 { num_rows = v }
         } else {
-            pos = pq_skip_value(footer, pos, ftype, footer_start, 0usize)?
+            pos = pq_skip_value(footer, pos, ftype, footer_start, 0usize, mut steps)?
         }
+    }
+    if !saw_stop {
+        return Err(perr(footer_end, .Truncated))
     }
     if num_rows < 0i64 || num_rows.to_u64() > limits.max_rows.to_u64() {
         return Err(perr(footer_start, .LimitExceeded))
@@ -283,7 +293,10 @@ pub fn parquet_read_info(data: [u8], limits: ParquetLimits) -> Result<ParquetFil
 
 /// Reads PLAIN-encoded little-endian `INT64` values from the Parquet data section.
 pub fn parquet_read_i64_col(data: [u8], info: ParquetFileInfo) -> Result<Vec<i64>, ParquetError> {
-    let bytes = info.data_end.saturating_sub(info.data_start)
+    if info.data_start > info.data_end || info.data_end > data.len() {
+        return Err(perr(info.data_start, .Truncated))
+    }
+    let bytes = info.data_end - info.data_start
     if (bytes & 7usize) != 0usize { return Err(perr(info.data_start, .InvalidAlignment)) }
     let n = bytes / 8usize
     if n.to_i64() != info.num_rows { return Err(perr(info.data_start, .InvalidFooter)) }
