@@ -661,12 +661,6 @@
     "docs/v0.1.0/evidence/orders/V02"
    ]
   },
-  "X02": {
-   "agent": "x02-builder",
-   "branch": "v0.1.0/work/X02-make-notes-a-reference-desktop-app",
-   "since": "2026-12-30T22:02:39Z",
-   "until": "2026-12-31T10:02:39Z"
-  },
   "X04": {
    "agent": "x04-builder",
    "branch": "v0.1.0/work/X04-use-the-same-core-on-phones",
@@ -1016,5 +1010,14 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "X02": {
+   "agent": "x02-builder",
+   "branch": "v0.1.0/work/X02-make-notes-a-reference-desktop-app",
+   "commit": "681c91c0f75bb978aead558061c552bdf17d67db",
+   "evidence": "docs/v0.1.0/evidence/orders/X02/README.md",
+   "since": "2026-12-30T22:02:39Z",
+   "submitted": "2026-12-30T22:35:26Z"
+  }
+ }
 }
