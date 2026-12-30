@@ -128,4 +128,6 @@ Commands:
                                                  Verify trusted obligations and workspace bans
   publish [<pkg_dir>] --dry-run [--baseline OLD] [--json]
                                                  Run pre-publish check, Trust Card & semver diff
+  upgrade [<dir>] [--advisories FILE] [--advisory-sig FILE] [--advisory-pubkey HEX] [--min-seq N] [--check] [--json]
+                                                 Check compiler and slime.lock against a security advisory feed
   lsp                                            Run Slime LSP 3.17 server over stdio

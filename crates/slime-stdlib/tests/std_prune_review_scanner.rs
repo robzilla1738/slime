@@ -215,12 +215,12 @@ fn scanner_diagnostic_line_col_parity_matches_original_std_sources() {
     for name in ["http", "utf8", "collections", "ui", "map", "str"] {
         let module = get_module(name).expect("std module");
         let mut full_sources = SourceMap::new();
-        let full_file = full_sources.add_file(module.path, module.source);
+        let full_file = full_sources.add_file(module.path, module.source());
         let mut stripped_sources = SourceMap::new();
         let stripped_src = module.source_no_tests();
         let stripped_file = stripped_sources.add_file(module.path, stripped_src.as_ref());
 
-        let full = parse_with_edition(full_file, module.source, module.edition);
+        let full = parse_with_edition(full_file, module.source(), module.edition);
         let stripped = parse_with_edition(stripped_file, &stripped_src, module.edition);
         assert!(!full.diagnostics.has_errors(), "{name}: full parse failed");
         assert!(

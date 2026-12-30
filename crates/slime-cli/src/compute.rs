@@ -229,12 +229,13 @@ extern "C" {
         release: bool,
         artifacts: &mut Vec<String>,
     ) -> Result<(), String> {
+        use crate::runtime_helper::{embeds, gunzip_str};
         let js = if release {
-            include_str!("../../../runtime/slime-rt-web/slime_compute.min.mjs")
+            gunzip_str(embeds::SLIME_COMPUTE_MIN_MJS_GZ)
         } else {
-            include_str!("../../../runtime/slime-rt-web/slime_compute.mjs")
+            gunzip_str(embeds::SLIME_COMPUTE_MJS_GZ)
         };
-        let types = include_str!("../../../runtime/slime-rt-web/slime_compute.d.mts");
+        let types = gunzip_str(embeds::SLIME_COMPUTE_DMTS_GZ);
         let js_stem = json_escape(stem);
         let entries = self.descriptors.join(",\n");
         let mut loader =
@@ -247,31 +248,29 @@ extern "C" {
             .join(" | ");
         let mut declarations = format!("export type KernelName = {names};\n{types}");
         if self.simd {
-            loader.push_str(include_str!("../../../runtime/slime-rt-web/slime_simd.mjs"));
-            declarations.push_str(include_str!(
-                "../../../runtime/slime-rt-web/slime_simd.d.mts"
-            ));
+            loader.push_str(&gunzip_str(embeds::SLIME_SIMD_MJS_GZ));
+            declarations.push_str(&gunzip_str(embeds::SLIME_SIMD_DMTS_GZ));
         }
         // A separate import keeps existing fixed-backend bundles byte-identical.
         let adaptive = format!(
             "import * as loaders from \"./{js_stem}.compute.mjs\";\nconst stem = \"{js_stem}\";\nconst plans = new Map([{entries}]);\n{}",
-            include_str!("../../../runtime/slime-rt-web/slime_adaptive.mjs")
+            gunzip_str(embeds::SLIME_ADAPTIVE_MJS_GZ)
         );
         let adaptive_types = format!(
             "import type {{ KernelName, ComputeOptions }} from \"./{js_stem}.compute.mjs\";\nimport type {{ WorkerRun }} from \"./{js_stem}.compute.workers.mjs\";\n{}",
-            include_str!("../../../runtime/slime-rt-web/slime_adaptive.d.mts")
+            gunzip_str(embeds::SLIME_ADAPTIVE_DMTS_GZ)
         );
         let workers = format!(
             "const stem = \"{js_stem}\";\nconst plans = new Map([{entries}]);\n{}",
-            include_str!("../../../runtime/slime-rt-web/slime_workers.mjs")
+            gunzip_str(embeds::SLIME_WORKERS_MJS_GZ)
         );
         let worker = format!(
             "import {{ loadCompute }} from \"./{js_stem}.compute.mjs\";\n{}",
-            include_str!("../../../runtime/slime-rt-web/slime_worker.mjs")
+            gunzip_str(embeds::SLIME_WORKER_MJS_GZ)
         );
         let worker_types = format!(
             "import type {{ KernelName }} from \"./{js_stem}.compute.mjs\";\n{}",
-            include_str!("../../../runtime/slime-rt-web/slime_workers.d.mts")
+            gunzip_str(embeds::SLIME_WORKERS_DMTS_GZ)
         );
         for (ext, code) in [
             ("mjs", loader),

@@ -1,9 +1,15 @@
 //! Embedded Slime Agent Guide (`slime guide`), backed directly by `skills/slime/SKILL.md`.
 
-use crate::commands::json_escape;
+use std::sync::OnceLock;
 
-/// Full contents of `skills/slime/SKILL.md` compiled into the `slime` binary.
-pub(crate) const SKILL_MD: &str = include_str!("../../../skills/slime/SKILL.md");
+use crate::commands::json_escape;
+use crate::runtime_helper::{embeds, gunzip_str};
+
+/// Full contents of `skills/slime/SKILL.md`, gzipped in `.rodata` and inflated on demand.
+fn skill_md() -> &'static str {
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE.get_or_init(|| gunzip_str(embeds::SKILL_MD_GZ)).as_str()
+}
 
 /// Conservative token estimate (`ceil(bytes / 3.5)`).
 pub(crate) fn estimate_tokens(text: &str) -> usize {
@@ -148,8 +154,9 @@ pub(crate) fn render_guide(
     list: bool,
     json: bool,
 ) -> Result<String, String> {
-    let sections = parse_sections(SKILL_MD);
-    let total_tokens = estimate_tokens(SKILL_MD);
+    let skill = skill_md();
+    let sections = parse_sections(skill);
+    let total_tokens = estimate_tokens(skill);
 
     if list {
         if json {
@@ -209,10 +216,10 @@ pub(crate) fn render_guide(
     if json {
         return Ok(format!(
             r#"{{"schema_version":1,"tokens":{total_tokens},"content":"{}"}}"#,
-            json_escape(SKILL_MD)
+            json_escape(skill)
         ));
     }
-    Ok(SKILL_MD.to_owned())
+    Ok(skill.to_owned())
 }
 
 #[cfg(test)]
@@ -221,13 +228,14 @@ mod tests {
 
     #[test]
     fn skill_md_stays_strictly_under_6000_tokens_and_sections_lookup() {
-        let est = estimate_tokens(SKILL_MD);
+        let skill = skill_md();
+        let est = estimate_tokens(skill);
         assert!(
             est < 6000,
             "skills/slime/SKILL.md is {est} estimated tokens ({} bytes); must be < 6000",
-            SKILL_MD.len()
+            skill.len()
         );
-        let sections = parse_sections(SKILL_MD);
+        let sections = parse_sections(skill);
         assert!(sections.len() >= 8, "expected >= 8 sections, got {}", sections.len());
         let list_out = render_guide(None, true, true).expect("list json");
         assert!(list_out.contains("\"sections\":["), "{list_out}");

@@ -26,7 +26,15 @@ pub use caps::{normalize_cap_value, CapabilityProvider, NullCapabilities, Script
 pub use conc::parked::{
     CompactTaskHeader, ParkedWaitKind, VmParkedBytesReport, PARKED_FRAME_BUDGET_BYTES,
 };
-pub use snapshot::{restore_world, snapshot_world, WorldSnapshot};
+pub use snapshot::{
+    rebase_compact_frame_snapshot, restore_world, snapshot_world, validate_compact_frame_snapshot,
+    VmCallStatus, VmChanSnapshot,
+    VmCompactColdSnapshot, VmCompactFrameSnapshot, VmCompactRefSnapshot, VmExecSnapshot,
+    VmFrameSnapshot, VmLockGuardSnapshot, VmLockSnapshot, VmNetWaitArgsSnapshot,
+    VmPendingStartSnapshot, VmSchedScopeSnapshot, VmSchedulerSnapshot, VmSlotArgsSnapshot,
+    VmSocketArgsSnapshot, VmTaskScopeSnapshot, VmTaskSnapshot, VmWaitOutcomeSnapshot,
+    VmWaitPayloadSnapshot, VmWaitStateSnapshot, WorldSnapshot,
+};
 pub use trace::{BranchEdgeEvent, VecWriteTracer, WriteEvent, WriteTraceHook};
 pub use value::{ColumnData, ColumnsInstance, HandleValue, RefStep, RefTarget, SlotEntry, TableInstance, Value};
 pub use vm::{const_to_value, Vm, VmConfig, VmError, VmImage, VmImageCache, VmTrapDetail};

@@ -413,171 +413,202 @@ fn encode_value(bytes: &mut Vec<u8>, cold_values: &mut Vec<Value>, val: &Value, 
     }
 }
 
-fn rd_u8(b: &[u8], p: &mut usize) -> u8 {
-    let v = b[*p];
+const MAX_COMPACT_DECODE_DEPTH: u8 = 32;
+
+const KNOWN_FRAME_FLAGS: u8 = FRAME_FLAG_BOUNDARY
+    | FRAME_FLAG_DST_LOCAL
+    | FRAME_FLAG_DST_SPILL
+    | FRAME_FLAG_INV_U64
+    | FRAME_FLAG_SPAN_INLINE;
+
+fn try_rd_u8(b: &[u8], p: &mut usize) -> Result<u8, String> {
+    let &v = b.get(*p).ok_or_else(|| "truncated compact frame (u8)".to_owned())?;
     *p += 1;
-    v
+    Ok(v)
 }
 
-fn rd_u16(b: &[u8], p: &mut usize) -> u16 {
-    let v = u16::from_le_bytes([b[*p], b[*p + 1]]);
+fn try_rd_u16(b: &[u8], p: &mut usize) -> Result<u16, String> {
+    let s = b
+        .get(*p..*p + 2)
+        .ok_or_else(|| "truncated compact frame (u16)".to_owned())?;
     *p += 2;
-    v
+    Ok(u16::from_le_bytes([s[0], s[1]]))
 }
 
-fn rd_u32(b: &[u8], p: &mut usize) -> u32 {
-    let v = u32::from_le_bytes([b[*p], b[*p + 1], b[*p + 2], b[*p + 3]]);
+fn try_rd_u32(b: &[u8], p: &mut usize) -> Result<u32, String> {
+    let s = b
+        .get(*p..*p + 4)
+        .ok_or_else(|| "truncated compact frame (u32)".to_owned())?;
     *p += 4;
-    v
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-fn rd_u64(b: &[u8], p: &mut usize) -> u64 {
-    let v = u64::from_le_bytes([
-        b[*p], b[*p + 1], b[*p + 2], b[*p + 3], b[*p + 4], b[*p + 5], b[*p + 6], b[*p + 7],
-    ]);
+fn try_rd_u64(b: &[u8], p: &mut usize) -> Result<u64, String> {
+    let s = b
+        .get(*p..*p + 8)
+        .ok_or_else(|| "truncated compact frame (u64)".to_owned())?;
     *p += 8;
-    v
+    Ok(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
 }
 
-fn decode_steps(b: &[u8], p: &mut usize) -> Vec<RefStep> {
-    let n = rd_u8(b, p) as usize;
+fn try_decode_steps(b: &[u8], p: &mut usize) -> Result<Vec<RefStep>, String> {
+    let n = try_rd_u8(b, p)? as usize;
     let mut steps = Vec::with_capacity(n);
     for _ in 0..n {
-        match rd_u8(b, p) {
-            STEP_FIELD => steps.push(RefStep::Field(rd_u32(b, p))),
-            STEP_INDEX => steps.push(RefStep::Index(rd_u64(b, p) as usize)),
-            STEP_DOWNCAST => steps.push(RefStep::Downcast(rd_u32(b, p))),
-            other => unreachable!("invalid compact RefStep tag {other}"),
+        match try_rd_u8(b, p)? {
+            STEP_FIELD => steps.push(RefStep::Field(try_rd_u32(b, p)?)),
+            STEP_INDEX => {
+                let idx = usize::try_from(try_rd_u64(b, p)?)
+                    .map_err(|_| "compact RefStep index exceeds usize".to_owned())?;
+                steps.push(RefStep::Index(idx));
+            }
+            STEP_DOWNCAST => steps.push(RefStep::Downcast(try_rd_u32(b, p)?)),
+            other => return Err(format!("invalid compact RefStep tag {other}")),
         }
     }
-    steps
+    Ok(steps)
 }
 
-fn decode_ref_with_tag(tag: u8, b: &[u8], p: &mut usize) -> RefTarget {
+fn try_decode_ref_with_tag(tag: u8, b: &[u8], p: &mut usize) -> Result<RefTarget, String> {
     match tag {
-        TAG_REF_LOCAL => RefTarget::Local {
-            frame: rd_u16(b, p) as usize,
-            local: rd_u16(b, p) as u32,
+        TAG_REF_LOCAL => Ok(RefTarget::Local {
+            frame: try_rd_u16(b, p)? as usize,
+            local: try_rd_u16(b, p)? as u32,
             steps: Vec::new(),
-        },
-        TAG_REF_LOCAL_STEPS => RefTarget::Local {
-            frame: rd_u16(b, p) as usize,
-            local: rd_u16(b, p) as u32,
-            steps: decode_steps(b, p),
-        },
-        TAG_REF_HEAP => RefTarget::Heap {
-            alloc_id: rd_u64(b, p),
+        }),
+        TAG_REF_LOCAL_STEPS => Ok(RefTarget::Local {
+            frame: try_rd_u16(b, p)? as usize,
+            local: try_rd_u16(b, p)? as u32,
+            steps: try_decode_steps(b, p)?,
+        }),
+        TAG_REF_HEAP => Ok(RefTarget::Heap {
+            alloc_id: try_rd_u64(b, p)?,
             steps: Vec::new(),
-        },
-        TAG_REF_HEAP_STEPS => RefTarget::Heap {
-            alloc_id: rd_u64(b, p),
-            steps: decode_steps(b, p),
-        },
-        TAG_REF_TEMP => RefTarget::Temp {
-            id: rd_u64(b, p),
+        }),
+        TAG_REF_HEAP_STEPS => Ok(RefTarget::Heap {
+            alloc_id: try_rd_u64(b, p)?,
+            steps: try_decode_steps(b, p)?,
+        }),
+        TAG_REF_TEMP => Ok(RefTarget::Temp {
+            id: try_rd_u64(b, p)?,
             steps: Vec::new(),
-        },
-        TAG_REF_TEMP_STEPS => RefTarget::Temp {
-            id: rd_u64(b, p),
-            steps: decode_steps(b, p),
-        },
-        other => unreachable!("invalid compact RefTarget tag {other}"),
+        }),
+        TAG_REF_TEMP_STEPS => Ok(RefTarget::Temp {
+            id: try_rd_u64(b, p)?,
+            steps: try_decode_steps(b, p)?,
+        }),
+        other => Err(format!("invalid compact RefTarget tag {other}")),
     }
 }
 
-fn decode_value(b: &[u8], p: &mut usize, cold_values: &[Value]) -> Value {
-    let tag = rd_u8(b, p);
+fn try_decode_value(
+    b: &[u8],
+    p: &mut usize,
+    cold_values: &[Value],
+    depth: u8,
+) -> Result<Value, String> {
+    if depth > MAX_COMPACT_DECODE_DEPTH {
+        return Err("compact frame value nesting depth exceeded".to_owned());
+    }
+    let tag = try_rd_u8(b, p)?;
     match tag {
-        TAG_UNIT => Value::Unit,
-        TAG_BOOL_FALSE => Value::Bool(false),
-        TAG_BOOL_TRUE => Value::Bool(true),
-        TAG_I32 => Value::I32(rd_u32(b, p) as i32),
-        TAG_U32 => Value::U32(rd_u32(b, p)),
-        TAG_F32 => Value::F32(f32::from_bits(rd_u32(b, p))),
-        TAG_FUNC => Value::Func(FuncId(rd_u32(b, p))),
-        TAG_I64 => Value::I64(rd_u64(b, p) as i64),
-        TAG_U64 => Value::U64(rd_u64(b, p)),
-        TAG_F64 => Value::F64(f64::from_bits(rd_u64(b, p))),
-        TAG_HANDLE => Value::Handle(HandleValue {
-            table_id: rd_u32(b, p),
-            slot: rd_u32(b, p),
-            gen: rd_u32(b, p),
-        }),
-        TAG_VEC2 => Value::Vec2([
-            f32::from_bits(rd_u32(b, p)),
-            f32::from_bits(rd_u32(b, p)),
-        ]),
-        TAG_VEC3 => Value::Vec3([
-            f32::from_bits(rd_u32(b, p)),
-            f32::from_bits(rd_u32(b, p)),
-            f32::from_bits(rd_u32(b, p)),
-        ]),
-        TAG_VEC4 => Value::Vec4([
-            f32::from_bits(rd_u32(b, p)),
-            f32::from_bits(rd_u32(b, p)),
-            f32::from_bits(rd_u32(b, p)),
-            f32::from_bits(rd_u32(b, p)),
-        ]),
+        TAG_UNIT => Ok(Value::Unit),
+        TAG_BOOL_FALSE => Ok(Value::Bool(false)),
+        TAG_BOOL_TRUE => Ok(Value::Bool(true)),
+        TAG_I32 => Ok(Value::I32(try_rd_u32(b, p)? as i32)),
+        TAG_U32 => Ok(Value::U32(try_rd_u32(b, p)?)),
+        TAG_F32 => Ok(Value::F32(f32::from_bits(try_rd_u32(b, p)?))),
+        TAG_FUNC => Ok(Value::Func(FuncId(try_rd_u32(b, p)?))),
+        TAG_I64 => Ok(Value::I64(try_rd_u64(b, p)? as i64)),
+        TAG_U64 => Ok(Value::U64(try_rd_u64(b, p)?)),
+        TAG_F64 => Ok(Value::F64(f64::from_bits(try_rd_u64(b, p)?))),
+        TAG_HANDLE => Ok(Value::Handle(HandleValue {
+            table_id: try_rd_u32(b, p)?,
+            slot: try_rd_u32(b, p)?,
+            gen: try_rd_u32(b, p)?,
+        })),
+        TAG_VEC2 => Ok(Value::Vec2([
+            f32::from_bits(try_rd_u32(b, p)?),
+            f32::from_bits(try_rd_u32(b, p)?),
+        ])),
+        TAG_VEC3 => Ok(Value::Vec3([
+            f32::from_bits(try_rd_u32(b, p)?),
+            f32::from_bits(try_rd_u32(b, p)?),
+            f32::from_bits(try_rd_u32(b, p)?),
+        ])),
+        TAG_VEC4 => Ok(Value::Vec4([
+            f32::from_bits(try_rd_u32(b, p)?),
+            f32::from_bits(try_rd_u32(b, p)?),
+            f32::from_bits(try_rd_u32(b, p)?),
+            f32::from_bits(try_rd_u32(b, p)?),
+        ])),
         TAG_MAT4 => {
             let mut m = [0.0f32; 16];
             for slot in &mut m {
-                *slot = f32::from_bits(rd_u32(b, p));
+                *slot = f32::from_bits(try_rd_u32(b, p)?);
             }
-            Value::Mat4(m)
+            Ok(Value::Mat4(m))
         }
         TAG_REF_LOCAL
         | TAG_REF_LOCAL_STEPS
         | TAG_REF_HEAP
         | TAG_REF_HEAP_STEPS
         | TAG_REF_TEMP
-        | TAG_REF_TEMP_STEPS => Value::Ref(decode_ref_with_tag(tag, b, p)),
+        | TAG_REF_TEMP_STEPS => Ok(Value::Ref(try_decode_ref_with_tag(tag, b, p)?)),
         TAG_SLICE => {
-            let rtag = rd_u8(b, p);
-            let target = decode_ref_with_tag(rtag, b, p);
-            let start = rd_u64(b, p) as usize;
-            let len = rd_u64(b, p) as usize;
-            Value::Slice { target, start, len }
+            let rtag = try_rd_u8(b, p)?;
+            let target = try_decode_ref_with_tag(rtag, b, p)?;
+            let start = usize::try_from(try_rd_u64(b, p)?)
+                .map_err(|_| "compact slice start exceeds usize".to_owned())?;
+            let len = usize::try_from(try_rd_u64(b, p)?)
+                .map_err(|_| "compact slice len exceeds usize".to_owned())?;
+            Ok(Value::Slice { target, start, len })
         }
         TAG_STRUCT => {
-            let id = StructId(rd_u32(b, p));
-            let n = rd_u8(b, p) as usize;
+            let id = StructId(try_rd_u32(b, p)?);
+            let n = try_rd_u8(b, p)? as usize;
             let mut fields = Vec::with_capacity(n);
             for _ in 0..n {
-                fields.push(decode_value(b, p, cold_values));
+                fields.push(try_decode_value(b, p, cold_values, depth + 1)?);
             }
-            Value::Struct { id, fields }
+            Ok(Value::Struct { id, fields })
         }
         TAG_ENUM => {
-            let id = EnumId(rd_u32(b, p));
-            let variant = rd_u32(b, p);
-            let n = rd_u8(b, p) as usize;
+            let id = EnumId(try_rd_u32(b, p)?);
+            let variant = try_rd_u32(b, p)?;
+            let n = try_rd_u8(b, p)? as usize;
             let mut payload = Vec::with_capacity(n);
             for _ in 0..n {
-                payload.push(decode_value(b, p, cold_values));
+                payload.push(try_decode_value(b, p, cold_values, depth + 1)?);
             }
-            Value::Enum { id, variant, payload }
+            Ok(Value::Enum { id, variant, payload })
         }
         TAG_TUPLE => {
-            let n = rd_u8(b, p) as usize;
+            let n = try_rd_u8(b, p)? as usize;
             let mut elems = Vec::with_capacity(n);
             for _ in 0..n {
-                elems.push(decode_value(b, p, cold_values));
+                elems.push(try_decode_value(b, p, cold_values, depth + 1)?);
             }
-            Value::Tuple(elems)
+            Ok(Value::Tuple(elems))
         }
         TAG_ARRAY => {
-            let n = rd_u8(b, p) as usize;
+            let n = try_rd_u8(b, p)? as usize;
             let mut elems = Vec::with_capacity(n);
             for _ in 0..n {
-                elems.push(decode_value(b, p, cold_values));
+                elems.push(try_decode_value(b, p, cold_values, depth + 1)?);
             }
-            Value::Array(elems)
+            Ok(Value::Array(elems))
         }
         TAG_SPILL => {
-            let idx = rd_u16(b, p) as usize;
-            cold_values[idx].clone()
+            let idx = try_rd_u16(b, p)? as usize;
+            cold_values
+                .get(idx)
+                .cloned()
+                .ok_or_else(|| format!("compact cold value index {idx} out of bounds"))
         }
-        other => unreachable!("invalid compact local tag {other}"),
+        other => Err(format!("invalid compact local tag {other}")),
     }
 }
 
@@ -650,7 +681,8 @@ impl CompactFrameBuf {
         }
     }
 
-    pub(crate) fn decode(self) -> Vec<Frame> {
+    /// Bounds-checked decoder for untrusted or deserialized `CompactFrameBuf` buffers.
+    pub(crate) fn try_decode(&self) -> Result<Vec<Frame>, String> {
         let mut pos = 0usize;
         let b = &self.bytes;
         let (cold_values, cold_places): (&[Value], &[Place]) = match self.cold.as_deref() {
@@ -659,39 +691,61 @@ impl CompactFrameBuf {
         };
         let mut out = Vec::with_capacity(self.frame_count as usize);
         for _ in 0..self.frame_count {
-            let func_id = FuncId(rd_u32(b, &mut pos));
-            let block = BlockId(rd_u32(b, &mut pos));
-            let stmt_idx = rd_u32(b, &mut pos) as usize;
-            let ret_block = BlockId(rd_u32(b, &mut pos));
-            let total_locals = rd_u16(b, &mut pos) as usize;
-            let live_count = rd_u16(b, &mut pos) as usize;
-            let flags = rd_u8(b, &mut pos);
+            let func_id = FuncId(try_rd_u32(b, &mut pos)?);
+            let block = BlockId(try_rd_u32(b, &mut pos)?);
+            let stmt_idx = usize::try_from(try_rd_u32(b, &mut pos)?)
+                .map_err(|_| "compact frame stmt_idx exceeds usize".to_owned())?;
+            let ret_block = BlockId(try_rd_u32(b, &mut pos)?);
+            let total_locals = try_rd_u16(b, &mut pos)? as usize;
+            let live_count = try_rd_u16(b, &mut pos)? as usize;
+            if live_count > total_locals {
+                return Err(format!(
+                    "compact frame live_count {live_count} exceeds total_locals {total_locals}"
+                ));
+            }
+            let flags = try_rd_u8(b, &mut pos)?;
+            if flags & !KNOWN_FRAME_FLAGS != 0 {
+                return Err(format!("unknown compact frame flags 0x{flags:02x}"));
+            }
+            if flags & FRAME_FLAG_DST_LOCAL != 0 && flags & FRAME_FLAG_DST_SPILL != 0 {
+                return Err("compact frame has mutually exclusive DST_LOCAL and DST_SPILL flags".to_owned());
+            }
             let invocation = if flags & FRAME_FLAG_INV_U64 != 0 {
-                rd_u64(b, &mut pos)
+                try_rd_u64(b, &mut pos)?
             } else {
-                rd_u32(b, &mut pos) as u64
+                try_rd_u32(b, &mut pos)? as u64
             };
             let call_span = if flags & FRAME_FLAG_SPAN_INLINE != 0 {
                 let mut sp = Span::synthetic();
-                sp.file = rd_u32(b, &mut pos);
-                sp.start = rd_u32(b, &mut pos);
-                sp.end = rd_u32(b, &mut pos);
+                sp.file = try_rd_u32(b, &mut pos)?;
+                sp.start = try_rd_u32(b, &mut pos)?;
+                sp.end = try_rd_u32(b, &mut pos)?;
                 sp
             } else {
                 Span::synthetic()
             };
             let dst = if flags & FRAME_FLAG_DST_LOCAL != 0 {
-                Some(Place::local(LocalId(rd_u32(b, &mut pos))))
+                Some(Place::local(LocalId(try_rd_u32(b, &mut pos)?)))
             } else if flags & FRAME_FLAG_DST_SPILL != 0 {
-                let idx = rd_u16(b, &mut pos) as usize;
-                Some(cold_places[idx].clone())
+                let idx = try_rd_u16(b, &mut pos)? as usize;
+                let place = cold_places
+                    .get(idx)
+                    .cloned()
+                    .ok_or_else(|| format!("compact cold place index {idx} out of bounds"))?;
+                Some(place)
             } else {
                 None
             };
             let mut locals = vec![None; total_locals];
             for _ in 0..live_count {
-                let slot = rd_u16(b, &mut pos) as usize;
-                locals[slot] = Some(decode_value(b, &mut pos, cold_values));
+                let slot = try_rd_u16(b, &mut pos)? as usize;
+                let dst_slot = locals
+                    .get_mut(slot)
+                    .ok_or_else(|| format!("compact frame local slot {slot} >= total_locals {total_locals}"))?;
+                if dst_slot.is_some() {
+                    return Err(format!("duplicate compact frame local slot {slot}"));
+                }
+                *dst_slot = Some(try_decode_value(b, &mut pos, cold_values, 0)?);
             }
             out.push(Frame {
                 func_id,
@@ -705,7 +759,17 @@ impl CompactFrameBuf {
                 is_boundary: flags & FRAME_FLAG_BOUNDARY != 0,
             });
         }
-        out
+        if pos != b.len() {
+            return Err(format!(
+                "compact frame has {} trailing byte(s)",
+                b.len() - pos
+            ));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn decode(self) -> Vec<Frame> {
+        self.try_decode().expect("valid CompactFrameBuf")
     }
 
     pub(crate) fn approx_heap_bytes(&self) -> usize {
