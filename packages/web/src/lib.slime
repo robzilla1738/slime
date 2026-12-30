@@ -1,0 +1,151 @@
+//! Ordinary Slime web application stack (`packages/web`):
+//! typed routing, context-aware HTML/attr/URL/JS/SSE escaping, streaming chunked
+//! HTTP formatting, forms & RFC 7578 multipart uploads, cookies/CSRF/HMAC sessions,
+//! Origin/Referer checks, ETag/Cache-Control, and OpenAPI 3.1 schema generation.
+
+pub mod escape
+pub mod routing
+pub mod forms
+pub mod security
+pub mod openapi
+
+pub use escape.{
+    HtmlChunk, HtmlBuf, escape_html_text, escape_html_attr, escape_js_string,
+    escape_inline_json, sanitize_url, sanitize_redirect, sanitize_header_value,
+    encode_sse_event, format_http_chunk,
+}
+pub use routing.{
+    KeyValue, WebError, RouteMethod, RouteParam, decode_percent_strict,
+    decode_percent_bytes, split_target, parse_u32_strict, match_route,
+    find_param, find_param_u32, parse_kv_pairs, parse_query_params, get_kv,
+    safe_static_path,
+}
+pub use forms.{
+    MultipartPart, parse_urlencoded_form, parse_multipart_boundary,
+    parse_multipart_form, sanitize_upload_filename, is_allowed_upload_type,
+    verify_upload_bytes,
+}
+pub use security.{
+    bytes_to_hex, hex_to_bytes_strict, parse_secret_key32_hex,
+    parse_cookies, get_cookie, format_set_cookie,
+    sign_token_hex, verify_token_hex, derive_session_id,
+    derive_csrf_token, verify_csrf_token, check_same_origin,
+    make_etag, if_none_match_hit, cache_control_immutable,
+    security_response_headers,
+}
+pub use openapi.{FieldSpec, RouteSpec, ApiSpec, openapi_json}
+
+test "html escaping, url sanitization, and redirect defense" {
+    let xss = escape_html_text("<script>alert('x\"&')</script>")
+    assert xss == "&lt;script&gt;alert(&#39;x&quot;&amp;&#39;)&lt;/script&gt;"
+    let js = escape_js_string("</script><tag>\n\u{2028}")
+    assert !js.contains("</script>")
+    assert js.contains("\\u003c\\/script\\u003e")
+    assert js.contains("\\u2028")
+    assert sanitize_url("javascript:alert(1)").is_none()
+    assert sanitize_url("java\tscript:alert(1)").is_none()
+    assert sanitize_url("data:text/html,<script>").is_none()
+    assert sanitize_url("//evil.example/x").is_none()
+    assert sanitize_url("https://example.com/ok").is_some()
+    assert sanitize_url("/orders/1#top").is_some()
+    assert sanitize_redirect("https://evil.example") == "/"
+    assert sanitize_redirect("//evil.example") == "/"
+    assert sanitize_redirect("/\\evil.example") == "/"
+    assert sanitize_redirect("/orders/1\r\nSet-Cookie: a=b") == "/"
+    assert sanitize_redirect("/orders/1?saved=1#order-form") == "/orders/1?saved=1#order-form"
+}
+
+test "sse encoding blocks event injection" {
+    let ev = encode_sse_event("1\nevent: fake", "order\r\n", "line1\n\nevent: pwn\ndata: x")
+    assert ev.contains("id: 1event: fake\n")
+    assert ev.contains("event: order\n")
+    assert ev.contains("data: line1\ndata: \ndata: event: pwn\ndata: data: x\n\n")
+}
+
+test "typed routing and traversal-safe static path validation" {
+    let m = match_route("/orders/:id:u32", "/orders/42?tab=info#top")
+    assert m.is_some()
+    match m {
+        Some(ps) => {
+            assert find_param_u32(ps.as_slice(), "id") == Some(42u32)
+        }
+        None => { assert false }
+    }
+    assert match_route("/orders/:id:u32", "/orders/01").is_none()
+    assert match_route("/orders/:id:u32", "/orders/abc").is_none()
+    assert match_route("/orders/:id:u32", "/orders/..%2fetc").is_none()
+    let slug_m = match_route("/items/:slug:slug", "/items/widget-101")
+    assert slug_m.is_some()
+    assert match_route("/items/:slug:slug", "/items/Bad_Slug").is_none()
+    assert safe_static_path("js/slime_web.mjs").is_some()
+    assert safe_static_path("../secret").is_none()
+    assert safe_static_path("%2e%2e/secret").is_none()
+    assert safe_static_path("a%2fb").is_none()
+    assert safe_static_path(".env").is_none()
+    assert safe_static_path("/etc/passwd").is_none()
+}
+
+test "forms, multipart parsing, and upload filename safety" {
+    let form = parse_urlencoded_form("id=7&sku=101&qty=3&note=hello+world%21".as_bytes(), 1024usize, 16usize)
+    match form {
+        Ok(kvs) => {
+            assert get_kv(kvs.as_slice(), "qty") == Some(String.from("3"))
+            assert get_kv(kvs.as_slice(), "note") == Some(String.from("hello world!"))
+        }
+        Err(_) => { assert false }
+    }
+    assert parse_urlencoded_form("a=%00".as_bytes(), 1024usize, 8usize).is_err()
+    assert parse_multipart_boundary("multipart/form-data; boundary=abc123") == Some(String.from("abc123"))
+    assert parse_multipart_boundary("multipart/form-data; boundary=a; boundary=b").is_none()
+    assert sanitize_upload_filename("../../etc/passwd") == Some(String.from("passwd"))
+    assert sanitize_upload_filename("..hidden") == None
+    assert sanitize_upload_filename("a..b.txt") == None
+    assert is_allowed_upload_type("note.txt", "text/plain")
+    assert !is_allowed_upload_type("evil.svg", "image/svg+xml")
+    assert !is_allowed_upload_type("xss.html", "text/html")
+
+    let raw_mp = "--B1\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nhi!\r\n--B1--\r\n"
+    match parse_multipart_form(raw_mp.as_bytes(), "B1", 4usize, 512usize, 64usize) {
+        Ok(parts) => {
+            assert parts.len() == 1usize
+            assert parts[0].filename == "note.txt"
+            assert parts[0].data.len() == 3usize
+        }
+        Err(_) => { assert false }
+    }
+}
+
+test "cookies, csrf, origin checks, and etag matching" {
+    let hdr = "sid=abc123; theme=dark"
+    assert get_cookie(hdr, "sid") == Some(String.from("abc123"))
+    assert get_cookie("sid=a; sid=b", "sid").is_none()
+    let sc = format_set_cookie("sid", "deadbeef", 3600u32, true, false)
+    match sc {
+        Some(v) => {
+            assert v.contains("HttpOnly") && v.contains("SameSite=Lax") && v.contains("Secure")
+        }
+        None => { assert false }
+    }
+    assert format_set_cookie("sid", "bad;val", 3600u32, true, false).is_none()
+    let secret = parse_secret_key32_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    match secret {
+        Some(k) => {
+            let sid = derive_session_id(k, 1u64, 1u64, 100u64)
+            let sid2 = derive_session_id(k, 1u64, 2u64, 100u64)
+            assert sid.len() == 64usize && sid != sid2
+            let tok = derive_csrf_token(k, sid.as_str())
+            assert verify_csrf_token(k, sid.as_str(), tok.as_str())
+            assert !verify_csrf_token(k, sid2.as_str(), tok.as_str())
+        }
+        None => { assert false }
+    }
+    assert parse_secret_key32_hex("0000000000000000000000000000000000000000000000000000000000000000").is_none()
+    assert check_same_origin("http://127.0.0.1:8080", "", "127.0.0.1:8080", false, true)
+    assert !check_same_origin("https://evil.example", "", "127.0.0.1:8080", false, true)
+    assert !check_same_origin("null", "", "127.0.0.1:8080", false, true)
+    assert !check_same_origin("", "", "127.0.0.1:8080", false, true)
+    let etag = make_etag("hello".as_bytes())
+    assert if_none_match_hit(etag.as_str(), etag.as_str())
+    assert if_none_match_hit("W/\"other\", \"sha256-2cf24dba5fb0a30e26e83b2ac5b9e29e\"", etag.as_str())
+    assert !if_none_match_hit("\"different\"", etag.as_str())
+}

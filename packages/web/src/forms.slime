@@ -1,0 +1,391 @@
+//! Strict URL-encoded form parsing, RFC 7578 `multipart/form-data` upload parsing,
+//! filename sanitization, and content-type / magic-byte allowlist checks.
+
+use super.routing.{KeyValue, WebError, parse_kv_pairs}
+
+pub struct MultipartPart {
+    pub name: String,
+    pub filename: String,
+    pub content_type: String,
+    pub data: Vec<u8>,
+}
+
+fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i = 0usize
+    while i < a.len() {
+        if to_lower_ascii(a[i]) != to_lower_ascii(b[i]) { return false }
+        i = i + 1usize
+    }
+    true
+}
+
+fn starts_with_bytes(hay: [u8], needle: [u8]) -> bool {
+    if hay.len() < needle.len() { return false }
+    let mut i = 0usize
+    while i < needle.len() {
+        if hay[i] != needle[i] { return false }
+        i = i + 1usize
+    }
+    true
+}
+
+fn bytes_to_ascii_string(b: [u8]) -> Option<String> {
+    let mut out = String.with_capacity(b.len())
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c < 32u8 && c != 9u8 { return None }
+        if c >= 127u8 { return None }
+        let _ = out.push_scalar(c.to_u32())
+        i = i + 1usize
+    }
+    Some(out)
+}
+
+fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() {
+        out.push(src[i])
+        i = i + 1usize
+    }
+    out
+}
+
+fn trim_ows(b: [u8], s_in: usize, e_in: usize) -> (usize, usize) {
+    let mut s = s_in
+    let mut e = e_in
+    while s < e && (b[s] == 32u8 || b[s] == 9u8) { s = s + 1usize }
+    while e > s && (b[e - 1usize] == 32u8 || b[e - 1usize] == 9u8) { e = e - 1usize }
+    (s, e)
+}
+
+pub fn parse_urlencoded_form(body: [u8], max_bytes: usize, max_fields: usize) -> Result<Vec<KeyValue>, WebError> {
+    parse_kv_pairs(body, max_bytes, max_fields)
+}
+
+fn is_valid_boundary_char(c: u8) -> bool {
+    if (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) {
+        return true
+    }
+    c == 39u8 || c == 40u8 || c == 41u8 || c == 43u8 || c == 95u8 || c == 44u8 ||
+        c == 45u8 || c == 46u8 || c == 47u8 || c == 58u8 || c == 61u8 || c == 63u8
+}
+
+/// Extracts and validates the RFC 2046 `boundary` parameter from a `multipart/form-data`
+/// `Content-Type` header. Rejects duplicate/empty/oversized/control-smuggled boundaries.
+pub fn parse_multipart_boundary(content_type: str) -> Option<String> {
+    let b = content_type.as_bytes()
+    if b.len() == 0usize || b.len() > 256usize { return None }
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] < 32u8 && b[i] != 9u8 { return None }
+        if b[i] == 127u8 { return None }
+        i = i + 1usize
+    }
+    let mut semi = 0usize
+    while semi < b.len() && b[semi] != 59u8 { semi = semi + 1usize }
+    let (ms, me) = trim_ows(b, 0usize, semi)
+    if !eq_ci(b[ms..me], "multipart/form-data".as_bytes()) { return None }
+    if semi >= b.len() { return None }
+
+    let mut pos = semi + 1usize
+    let mut found: Option<String> = None
+    while pos < b.len() {
+        let mut next = pos
+        let mut in_quotes = false
+        while next < b.len() {
+            let c = b[next]
+            if c == 34u8 {
+                in_quotes = !in_quotes
+            } else if c == 59u8 && !in_quotes {
+                break
+            }
+            next = next + 1usize
+        }
+        if in_quotes { return None }
+        let (ps, pe) = trim_ows(b, pos, next)
+        if pe > ps {
+            let mut eq = ps
+            while eq < pe && b[eq] != 61u8 { eq = eq + 1usize }
+            if eq < pe {
+                let (ks, ke) = trim_ows(b, ps, eq)
+                if eq_ci(b[ks..ke], "boundary".as_bytes()) {
+                    if found.is_some() { return None }
+                    let (mut vs, mut ve) = trim_ows(b, eq + 1usize, pe)
+                    if ve - vs >= 2usize && b[vs] == 34u8 && b[ve - 1usize] == 34u8 {
+                        vs = vs + 1usize
+                        ve = ve - 1usize
+                    }
+                    let blen = ve - vs
+                    if blen == 0usize || blen > 70usize { return None }
+                    let mut bi = vs
+                    while bi < ve {
+                        if !is_valid_boundary_char(b[bi]) { return None }
+                        bi = bi + 1usize
+                    }
+                    found = bytes_to_ascii_string(b[vs..ve])
+                    if found.is_none() { return None }
+                }
+            }
+        }
+        pos = next + 1usize
+    }
+    found
+}
+
+fn find_bytes(hay: [u8], needle: [u8], start: usize) -> Option<usize> {
+    if needle.len() == 0usize || start > hay.len() || hay.len() - start < needle.len() {
+        return None
+    }
+    let last = hay.len() - needle.len()
+    let mut i = start
+    while i <= last {
+        if starts_with_bytes(hay[i..hay.len()], needle) {
+            return Some(i)
+        }
+        i = i + 1usize
+    }
+    None
+}
+
+/// Strips directory prefixes (`/` and `\`), rejects `.`, `..`, dotfiles, NUL/controls,
+/// and non-safe characters, enforcing length 1..=64.
+pub fn sanitize_upload_filename(raw: str) -> Option<String> {
+    let b = raw.as_bytes()
+    if b.len() == 0usize || b.len() > 256usize { return None }
+    let mut start = 0usize
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c < 32u8 || c == 127u8 { return None }
+        if c == 47u8 || c == 92u8 {
+            start = i + 1usize
+        }
+        i = i + 1usize
+    }
+    let base = b[start..b.len()]
+    if base.len() == 0usize || base.len() > 64usize || base[0] == 46u8 {
+        return None
+    }
+    let mut out = String.with_capacity(base.len())
+    let mut j = 0usize
+    while j < base.len() {
+        let c = base[j]
+        let ok = (c >= 65u8 && c <= 90u8) ||
+            (c >= 97u8 && c <= 122u8) ||
+            (c >= 48u8 && c <= 57u8) ||
+            c == 45u8 ||
+            c == 95u8 ||
+            c == 46u8
+        if !ok { return None }
+        // Reject `..` anywhere inside filename to stop double-dot tricks.
+        if c == 46u8 && j + 1usize < base.len() && base[j + 1usize] == 46u8 {
+            return None
+        }
+        let _ = out.push_scalar(c.to_u32())
+        j = j + 1usize
+    }
+    Some(out)
+}
+
+fn has_ext_ci(filename: str, ext: str) -> bool {
+    let fb = filename.as_bytes()
+    let eb = ext.as_bytes()
+    if fb.len() <= eb.len() { return false }
+    eq_ci(fb[(fb.len() - eb.len())..fb.len()], eb)
+}
+
+/// Strict allowlist for safe uploaded attachment types (no HTML, SVG, JS, executables).
+pub fn is_allowed_upload_type(filename: str, content_type: str) -> bool {
+    let ctb = content_type.as_bytes()
+    let mut semi = 0usize
+    while semi < ctb.len() && ctb[semi] != 59u8 { semi = semi + 1usize }
+    let (ms, me) = trim_ows(ctb, 0usize, semi)
+    let mime = ctb[ms..me]
+    if has_ext_ci(filename, ".txt") {
+        return mime.len() == 0usize || eq_ci(mime, "text/plain".as_bytes())
+    }
+    if has_ext_ci(filename, ".json") {
+        return mime.len() == 0usize || eq_ci(mime, "application/json".as_bytes())
+    }
+    if has_ext_ci(filename, ".csv") {
+        return mime.len() == 0usize || eq_ci(mime, "text/csv".as_bytes())
+    }
+    if has_ext_ci(filename, ".png") {
+        return eq_ci(mime, "image/png".as_bytes())
+    }
+    false
+}
+
+/// Magic-byte check preventing disguised HTML/scripts uploaded as PNG or text attachments.
+pub fn verify_upload_bytes(filename: str, data: [u8]) -> bool {
+    if has_ext_ci(filename, ".png") {
+        if data.len() < 8usize { return false }
+        return data[0] == 0x89u8 && data[1] == 0x50u8 && data[2] == 0x4eu8 && data[3] == 0x47u8 &&
+            data[4] == 0x0du8 && data[5] == 0x0au8 && data[6] == 0x1au8 && data[7] == 0x0au8
+    }
+    // Reject NUL bytes in text/json/csv uploads.
+    let mut i = 0usize
+    while i < data.len() {
+        if data[i] == 0u8 { return false }
+        i = i + 1usize
+    }
+    true
+}
+
+fn parse_disposition(val: [u8]) -> Result<(String, String), WebError> {
+    let mut semi = 0usize
+    while semi < val.len() && val[semi] != 59u8 { semi = semi + 1usize }
+    let (ds, de) = trim_ows(val, 0usize, semi)
+    if !eq_ci(val[ds..de], "form-data".as_bytes()) {
+        return Err(.MalformedMultipart)
+    }
+    let mut name_opt: Option<String> = None
+    let mut file_opt: Option<String> = None
+    let mut pos = semi + 1usize
+    while pos < val.len() {
+        let mut next = pos
+        let mut in_quotes = false
+        while next < val.len() {
+            let c = val[next]
+            if c == 34u8 {
+                in_quotes = !in_quotes
+            } else if c == 59u8 && !in_quotes {
+                break
+            }
+            next = next + 1usize
+        }
+        if in_quotes { return Err(.MalformedMultipart) }
+        let (ps, pe) = trim_ows(val, pos, next)
+        if pe > ps {
+            let mut eq = ps
+            while eq < pe && val[eq] != 61u8 { eq = eq + 1usize }
+            if eq >= pe { return Err(.MalformedMultipart) }
+            let (ks, ke) = trim_ows(val, ps, eq)
+            let (mut vs, mut ve) = trim_ows(val, eq + 1usize, pe)
+            if ve - vs >= 2usize && val[vs] == 34u8 && val[ve - 1usize] == 34u8 {
+                vs = vs + 1usize
+                ve = ve - 1usize
+            }
+            let Some(clean) = bytes_to_ascii_string(val[vs..ve]) else { return Err(.BadEncoding) }
+            if eq_ci(val[ks..ke], "name".as_bytes()) {
+                if name_opt.is_some() { return Err(.MalformedMultipart) }
+                if clean.len() == 0usize || clean.len() > 64usize { return Err(.MalformedMultipart) }
+                name_opt = Some(clean)
+            } else if eq_ci(val[ks..ke], "filename".as_bytes()) {
+                if file_opt.is_some() { return Err(.MalformedMultipart) }
+                let Some(safe_name) = sanitize_upload_filename(clean.as_str()) else { return Err(.InvalidFilename) }
+                file_opt = Some(safe_name)
+            }
+        }
+        pos = next + 1usize
+    }
+    let Some(name) = name_opt else { return Err(.MalformedMultipart) }
+    let filename = match file_opt {
+        Some(f) => f,
+        None => String.new(),
+    }
+    Ok((name, filename))
+}
+
+/// Strictly parses bounded RFC 7578 `multipart/form-data` request bodies.
+pub fn parse_multipart_form(
+    body: [u8],
+    boundary: str,
+    max_parts: usize,
+    max_part_headers: usize,
+    max_file_bytes: usize,
+) -> Result<Vec<MultipartPart>, WebError> {
+    let bb = boundary.as_bytes()
+    if bb.len() == 0usize || bb.len() > 70usize { return Err(.InvalidBoundary) }
+    let mut dash_bnd: Vec<u8> = Vec.with_capacity(bb.len() + 2usize)
+    dash_bnd.push(45u8); dash_bnd.push(45u8)
+    let mut bi = 0usize
+    while bi < bb.len() { dash_bnd.push(bb[bi]); bi = bi + 1usize }
+
+    let mut delim: Vec<u8> = Vec.with_capacity(dash_bnd.len() + 2usize)
+    delim.push(13u8); delim.push(10u8)
+    let mut di = 0usize
+    while di < dash_bnd.len() { delim.push(dash_bnd[di]); di = di + 1usize }
+
+    if !starts_with_bytes(body, dash_bnd.as_slice()) {
+        return Err(.MalformedMultipart)
+    }
+    let mut pos = dash_bnd.len()
+    let mut parts: Vec<MultipartPart> = Vec.new()
+    loop {
+        if pos + 2usize > body.len() { return Err(.MalformedMultipart) }
+        if body[pos] == 45u8 && body[pos + 1usize] == 45u8 {
+            // Closing boundary; allow optional trailing CRLF only.
+            let tail = pos + 2usize
+            if tail == body.len() { break }
+            if tail + 2usize == body.len() && body[tail] == 13u8 && body[tail + 1usize] == 10u8 {
+                break
+            }
+            return Err(.MalformedMultipart)
+        }
+        if body[pos] != 13u8 || body[pos + 1usize] != 10u8 {
+            return Err(.MalformedMultipart)
+        }
+        if parts.len() >= max_parts { return Err(.TooManyFields) }
+        pos = pos + 2usize
+        let Some(head_end) = find_bytes(body, "\r\n\r\n".as_bytes(), pos) else {
+            return Err(.MalformedMultipart)
+        }
+        if head_end - pos > max_part_headers {
+            return Err(.PayloadTooLarge)
+        }
+        let mut disp_name: Option<String> = None
+        let mut disp_file = String.new()
+        let mut part_ct = String.new()
+        let mut hp = pos
+        while hp < head_end {
+            let mut le = hp
+            while le < head_end && body[le] != 10u8 { le = le + 1usize }
+            let line_end = if le < head_end {
+                if le > hp && body[le - 1usize] == 13u8 { le - 1usize } else { return Err(.MalformedMultipart) }
+            } else {
+                head_end
+            }
+            let mut col = hp
+            while col < line_end && body[col] != 58u8 { col = col + 1usize }
+            if col == hp || col >= line_end { return Err(.MalformedMultipart) }
+            let (ks, ke) = trim_ows(body, hp, col)
+            let (vs, ve) = trim_ows(body, col + 1usize, line_end)
+            if eq_ci(body[ks..ke], "content-disposition".as_bytes()) {
+                if disp_name.is_some() { return Err(.MalformedMultipart) }
+                let (nm, fl) = parse_disposition(body[vs..ve])?
+                disp_name = Some(nm)
+                disp_file = fl
+            } else if eq_ci(body[ks..ke], "content-type".as_bytes()) {
+                let Some(ct_s) = bytes_to_ascii_string(body[vs..ve]) else { return Err(.BadEncoding) }
+                part_ct = ct_s
+            }
+            hp = le + 1usize
+        }
+        let Some(part_name) = disp_name else { return Err(.MalformedMultipart) }
+        let data_start = head_end + 4usize
+        let Some(next_delim) = find_bytes(body, delim.as_slice(), data_start) else {
+            return Err(.MalformedMultipart)
+        }
+        let data_len = next_delim - data_start
+        if data_len > max_file_bytes {
+            return Err(.PayloadTooLarge)
+        }
+        let data = copy_bytes(body[data_start..next_delim])
+        parts.push(MultipartPart {
+            name: part_name,
+            filename: disp_file,
+            content_type: part_ct,
+            data,
+        })
+        pos = next_delim + delim.len()
+    }
+    Ok(parts)
+}

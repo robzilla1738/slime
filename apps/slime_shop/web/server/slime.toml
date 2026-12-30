@@ -1,0 +1,15 @@
+[package]
+name = "shop_web_server"
+version = "0.1.0"
+edition = "2026"
+
+[bin]
+name = "shop_web_server"
+path = "src/main.slime"
+
+[dependencies]
+web = { path = "../../../../packages/web", capabilities = [] }
+crypto = { path = "../../../../std/crypto", capabilities = [] }
+shop_web_shared = { path = "../shared", capabilities = [] }
+shop_catalog = { path = "../../catalog", capabilities = [] }
+shop_payments = { path = "../../payments", capabilities = [] }

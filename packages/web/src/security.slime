@@ -1,0 +1,362 @@
+//! Cookies, CSRF tokens, HMAC-SHA256 session tokens, Origin/Referer checks,
+//! ETags, Cache-Control, and security response headers.
+
+use crypto.{sha256, hmac_sha256_raw, ct_eq_bytes}
+use super.routing.KeyValue
+
+fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn hex_char(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return Some(c - 48u8) }
+    if c >= 65u8 && c <= 70u8 { return Some(c - 55u8) }
+    if c >= 97u8 && c <= 102u8 { return Some(c - 87u8) }
+    None
+}
+
+pub fn bytes_to_hex(data: [u8]) -> String {
+    let mut out = String.with_capacity(data.len() * 2usize)
+    let mut i = 0usize
+    while i < data.len() {
+        let b = data[i]
+        let _ = out.push_scalar(hex_char(b >> 4u8).to_u32())
+        let _ = out.push_scalar(hex_char(b & 0xfu8).to_u32())
+        i = i + 1usize
+    }
+    out
+}
+
+pub fn hex_to_bytes_strict(hex: str) -> Option<Vec<u8>> {
+    let b = hex.as_bytes()
+    if (b.len() & 1usize) != 0usize { return None }
+    let mut out: Vec<u8> = Vec.with_capacity(b.len() / 2usize)
+    let mut i = 0usize
+    while i < b.len() {
+        let Some(hi) = hex_nibble(b[i]) else { return None }
+        let Some(lo) = hex_nibble(b[i + 1usize]) else { return None }
+        out.push((hi << 4u8) | lo)
+        i = i + 2usize
+    }
+    Some(out)
+}
+
+/// Parses a 64-hex-char 256-bit secret key, rejecting all-zero weak keys.
+pub fn parse_secret_key32_hex(hex: str) -> Option<[u8; 32]> {
+    let raw = hex_to_bytes_strict(hex)?
+    if raw.len() != 32usize { return None }
+    let mut key = [0u8; 32]
+    let mut nonzero = 0u8
+    let mut i = 0usize
+    while i < 32usize {
+        key[i] = raw[i]
+        nonzero = nonzero | raw[i]
+        i = i + 1usize
+    }
+    if nonzero == 0u8 { return None }
+    Some(key)
+}
+
+fn is_cookie_token(b: u8) -> bool {
+    if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
+        return true
+    }
+    b == 33u8 || b == 35u8 || b == 36u8 || b == 38u8 || b == 39u8 || b == 42u8 ||
+        b == 43u8 || b == 45u8 || b == 46u8 || b == 94u8 || b == 95u8 || b == 96u8 ||
+        b == 124u8 || b == 126u8
+}
+
+fn is_cookie_value_byte(b: u8) -> bool {
+    b >= 33u8 && b <= 126u8 && b != 34u8 && b != 44u8 && b != 59u8 && b != 92u8
+}
+
+fn ascii_string(b: [u8]) -> Option<String> {
+    let mut out = String.with_capacity(b.len())
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c < 32u8 || c >= 127u8 { return None }
+        let _ = out.push_scalar(c.to_u32())
+        i = i + 1usize
+    }
+    Some(out)
+}
+
+fn trim_ows(b: [u8], s_in: usize, e_in: usize) -> (usize, usize) {
+    let mut s = s_in
+    let mut e = e_in
+    while s < e && (b[s] == 32u8 || b[s] == 9u8) { s = s + 1usize }
+    while e > s && (b[e - 1usize] == 32u8 || b[e - 1usize] == 9u8) { e = e - 1usize }
+    (s, e)
+}
+
+/// Parses RFC 6265 `Cookie` header pairs strictly.
+pub fn parse_cookies(header: str, max_cookies: usize) -> Vec<KeyValue> {
+    let b = header.as_bytes()
+    let mut out: Vec<KeyValue> = Vec.new()
+    if b.len() == 0usize || b.len() > 8192usize { return out }
+    let mut pos = 0usize
+    while pos < b.len() && out.len() < max_cookies {
+        let mut end = pos
+        while end < b.len() && b[end] != 59u8 { end = end + 1usize }
+        let (ps, pe) = trim_ows(b, pos, end)
+        if pe > ps {
+            let mut eq = ps
+            while eq < pe && b[eq] != 61u8 { eq = eq + 1usize }
+            if eq > ps && eq < pe {
+                let (ns, ne) = trim_ows(b, ps, eq)
+                let (vs, ve) = trim_ows(b, eq + 1usize, pe)
+                let mut valid = ne > ns && ve >= vs
+                let mut ni = ns
+                while valid && ni < ne {
+                    if !is_cookie_token(b[ni]) { valid = false }
+                    ni = ni + 1usize
+                }
+                let mut vi = vs
+                while valid && vi < ve {
+                    if !is_cookie_value_byte(b[vi]) { valid = false }
+                    vi = vi + 1usize
+                }
+                if valid {
+                    match ascii_string(b[ns..ne]) {
+                        Some(key) => {
+                            match ascii_string(b[vs..ve]) {
+                                Some(value) => out.push(KeyValue { key, value }),
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        pos = end + 1usize
+    }
+    out
+}
+
+/// Returns cookie value only when uniquely present (defends against duplicate cookie shadowing).
+pub fn get_cookie(header: str, name: str) -> Option<String> {
+    let cookies = parse_cookies(header, 64usize)
+    let mut found: Option<String> = None
+    let mut i = 0usize
+    while i < cookies.len() {
+        if cookies[i].key.as_str() == name {
+            if found.is_some() { return None }
+            found = Some(cookies[i].value.clone())
+        }
+        i = i + 1usize
+    }
+    found
+}
+
+/// Builds a hardened `Set-Cookie` header value with `HttpOnly`, `Path=/`, `SameSite`,
+/// and optional `Secure`. Rejects CRLF/semicolon/control injection in name or value.
+pub fn format_set_cookie(name: str, value: str, max_age_secs: u32, secure: bool, same_site_strict: bool) -> Option<String> {
+    let nb = name.as_bytes()
+    if nb.len() == 0usize { return None }
+    let mut i = 0usize
+    while i < nb.len() {
+        if !is_cookie_token(nb[i]) { return None }
+        i = i + 1usize
+    }
+    let vb = value.as_bytes()
+    let mut j = 0usize
+    while j < vb.len() {
+        if !is_cookie_value_byte(vb[j]) { return None }
+        j = j + 1usize
+    }
+    let mut out = String.new()
+    out.push_str(name)
+    out.push_str("=")
+    out.push_str(value)
+    out.push_str("; Path=/; HttpOnly; Max-Age=")
+    out.push_u64_dec(max_age_secs.to_u64())
+    out.push_str(if same_site_strict { "; SameSite=Strict" } else { "; SameSite=Lax" })
+    if secure {
+        out.push_str("; Secure")
+    }
+    Some(out)
+}
+
+/// Computes an HMAC-SHA256 hex signature using the 256-bit server secret key.
+pub fn sign_token_hex(secret: [u8; 32], payload: str) -> String {
+    let digest = hmac_sha256_raw(secret, payload.as_bytes())
+    bytes_to_hex(digest.bytes.as_slice())
+}
+
+/// Verifies an HMAC-SHA256 hex signature in constant time.
+pub fn verify_token_hex(secret: [u8; 32], payload: str, sig_hex: str) -> bool {
+    let Some(cand) = hex_to_bytes_strict(sig_hex) else { return false }
+    if cand.len() != 32usize { return false }
+    let expected = hmac_sha256_raw(secret, payload.as_bytes())
+    ct_eq_bytes(expected.bytes.as_slice(), cand.as_slice())
+}
+
+/// Derives a globally unique, unforgeable 256-bit session ID via HMAC-SHA256 PRF
+/// over `(boot_seq, session_counter, now_ns)`.
+pub fn derive_session_id(secret: [u8; 32], boot_seq: u64, counter: u64, now_ns: u64) -> String {
+    let mut msg = String.from("sid:v1|")
+    msg.push_u64_dec(boot_seq)
+    msg.push_str("|")
+    msg.push_u64_dec(counter)
+    msg.push_str("|")
+    msg.push_u64_dec(now_ns)
+    sign_token_hex(secret, msg.as_str())
+}
+
+/// Derives a session-bound 256-bit CSRF token (`HMAC-SHA256(secret, "csrf:v1|" || sid)`).
+pub fn derive_csrf_token(secret: [u8; 32], session_id: str) -> String {
+    let mut msg = String.from("csrf:v1|")
+    msg.push_str(session_id)
+    sign_token_hex(secret, msg.as_str())
+}
+
+/// Constant-time verification of a session-bound CSRF token.
+pub fn verify_csrf_token(secret: [u8; 32], session_id: str, candidate: str) -> bool {
+    if session_id.len() != 64usize || candidate.len() != 64usize {
+        return false
+    }
+    let mut msg = String.from("csrf:v1|")
+    msg.push_str(session_id)
+    verify_token_hex(secret, msg.as_str(), candidate)
+}
+
+fn eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i = 0usize
+    while i < a.len() {
+        if to_lower_ascii(a[i]) != to_lower_ascii(b[i]) { return false }
+        i = i + 1usize
+    }
+    true
+}
+
+fn extract_origin_host(origin: [u8], expect_https: bool) -> Option<String> {
+    let scheme = if expect_https { "https://".as_bytes() } else { "http://".as_bytes() }
+    if origin.len() <= scheme.len() { return None }
+    if !eq_ci(origin[0usize..scheme.len()], scheme) { return None }
+    let rest = origin[scheme.len()..origin.len()]
+    let mut i = 0usize
+    while i < rest.len() {
+        let c = rest[i]
+        // Reject userinfo (`@`), paths/queries/fragments, whitespace, controls, backslashes.
+        if c <= 32u8 || c == 127u8 || c == 64u8 || c == 47u8 || c == 63u8 || c == 35u8 || c == 92u8 {
+            return None
+        }
+        i = i + 1usize
+    }
+    ascii_string(rest)
+}
+
+/// Verifies `Origin` (or `Referer` origin prefix when `Origin` is absent) matches
+/// `(scheme, expected_host)`. Rejects `null`, scheme downgrades, userinfo, and foreign hosts.
+/// When `require_present` is true, requests lacking both headers are rejected (recommended for WS).
+pub fn check_same_origin(origin_hdr: str, referer_hdr: str, expected_host: str, is_https: bool, require_present: bool) -> bool {
+    let exp_b = expected_host.as_bytes()
+    if exp_b.len() == 0usize { return false }
+    if origin_hdr.len() > 0usize {
+        if origin_hdr == "null" { return false }
+        match extract_origin_host(origin_hdr.as_bytes(), is_https) {
+            Some(h) => { return eq_ci(h.as_bytes(), exp_b) }
+            None => { return false }
+        }
+    }
+    if referer_hdr.len() > 0usize {
+        let rb = referer_hdr.as_bytes()
+        let scheme = if is_https { "https://".as_bytes() } else { "http://".as_bytes() }
+        if rb.len() < scheme.len() + exp_b.len() { return false }
+        if !eq_ci(rb[0usize..scheme.len()], scheme) { return false }
+        let host_end = scheme.len() + exp_b.len()
+        if !eq_ci(rb[scheme.len()..host_end], exp_b) { return false }
+        if host_end == rb.len() { return true }
+        let delim = rb[host_end]
+        return delim == 47u8 || delim == 63u8 || delim == 35u8
+    }
+    !require_present
+}
+
+/// Computes a strong ETag from SHA-256 (`"sha256-<first 16 bytes hex>"`).
+pub fn make_etag(body: [u8]) -> String {
+    let d = sha256(body)
+    let mut out = String.from("\"sha256-")
+    let hex = bytes_to_hex(d.bytes[0usize..16usize])
+    out.push_str(hex.as_str())
+    out.push_str("\"")
+    out
+}
+
+/// Evaluates HTTP `If-None-Match` (weak comparison per RFC 9110 §8.8.3.2).
+pub fn if_none_match_hit(header: str, etag: str) -> bool {
+    let hb = header.as_bytes()
+    if hb.len() == 0usize || etag.len() == 0usize { return false }
+    let eb = etag.as_bytes()
+    let mut pos = 0usize
+    while pos < hb.len() {
+        let mut end = pos
+        let mut in_q = false
+        while end < hb.len() {
+            let c = hb[end]
+            if c == 34u8 {
+                in_q = !in_q
+            } else if c == 44u8 && !in_q {
+                break
+            }
+            end = end + 1usize
+        }
+        let (mut ts, te) = trim_ows(hb, pos, end)
+        if te - ts == 1usize && hb[ts] == 42u8 {
+            return true
+        }
+        if te - ts >= 2usize && hb[ts] == 87u8 && hb[ts + 1usize] == 47u8 {
+            ts = ts + 2usize
+        }
+        let mut es = 0usize
+        if eb.len() >= 2usize && eb[0] == 87u8 && eb[1] == 47u8 {
+            es = 2usize
+        }
+        if te - ts == eb.len() - es {
+            let mut same = true
+            let mut k = 0usize
+            while k < te - ts {
+                if hb[ts + k] != eb[es + k] {
+                    same = false
+                    break
+                }
+                k = k + 1usize
+            }
+            if same { return true }
+        }
+        pos = end + 1usize
+    }
+    false
+}
+
+pub fn cache_control_immutable(max_age_secs: u32) -> String {
+    let mut out = String.from("public, max-age=")
+    out.push_u64_dec(max_age_secs.to_u64())
+    out.push_str(", immutable")
+    out
+}
+
+pub fn security_response_headers(nonce: str, allow_wasm: bool) -> String {
+    let mut out = String.from("X-Content-Type-Options: nosniff\r\n")
+    out.push_str("X-Frame-Options: DENY\r\n")
+    out.push_str("Referrer-Policy: strict-origin-when-cross-origin\r\n")
+    out.push_str("Cross-Origin-Opener-Policy: same-origin\r\n")
+    out.push_str("Content-Security-Policy: default-src 'self'; script-src 'self'")
+    if allow_wasm {
+        out.push_str(" 'wasm-unsafe-eval'")
+    }
+    if nonce.len() > 0usize {
+        out.push_str(" 'nonce-")
+        out.push_str(nonce)
+        out.push_str("'")
+    }
+    out.push_str("; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; base-uri 'self'; form-action 'self'; frame-ancestors 'none'\r\n")
+    out
+}

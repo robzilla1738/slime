@@ -1,0 +1,1817 @@
+//! Full-stack Slime Shop web server (`apps/slime_shop/web/server`):
+//! - Chunked streaming SSR HTML (`Transfer-Encoding: chunked`)
+//! - Progressive enhancement: 100% functional without JS, Wasm island hydration with JS
+//! - Shared validation (`shop_web_shared`) compiled to both native and browser Wasm
+//! - Hardened sessions (HMAC-SHA256-PRF 256-bit IDs + DB-persisted boot_seq), rotation,
+//!   HttpOnly/SameSite=Lax/(optional Secure) cookies, constant-time session-bound CSRF
+//!   tokens, Origin/Referer checks, strict XSS/URL/JS/SSE escaping, open-redirect defense
+//! - SQLite WAL + synchronous=FULL, 100% parameterized queries, idempotent receipts,
+//!   PRG flash error preservation across browser refresh
+//! - Safe RFC 7578 multipart file uploads (size/MIME/extension/magic checks, SHA-256 keys)
+//! - Live OpenAPI 3.1.0 schema (`/openapi.json`), ETag/If-None-Match 304 caching,
+//!   static asset traversal protection, SSE (`/events` + `Last-Event-ID`), and
+//!   Origin+CSRF-authenticated WebSocket (`/ws`) with bounded slow-client isolation.
+
+use std.http.{status_reason_str, write_response_to_stream, HttpServerResp}
+use web.{
+    escape_html_text, escape_html_attr, escape_js_string, escape_inline_json,
+    sanitize_redirect, encode_sse_event, format_http_chunk,
+    match_route, find_param_u32, parse_query_params, get_kv, safe_static_path, split_target,
+    parse_urlencoded_form, parse_multipart_boundary, parse_multipart_form,
+    is_allowed_upload_type, verify_upload_bytes,
+    get_cookie, format_set_cookie, parse_secret_key32_hex, bytes_to_hex,
+    derive_session_id, derive_csrf_token, verify_csrf_token, check_same_origin,
+    make_etag, if_none_match_hit, security_response_headers,
+    FieldSpec, RouteSpec, ApiSpec, openapi_json, KeyValue, WebError,
+}
+use crypto.{sha256, ct_eq_bytes}
+use shop_web_shared.{
+    SHOP_SKU, SHOP_PRICE_CENTS, validate_order_strings, error_message, shop_quote_cents,
+}
+
+const MAX_HEADER_COUNT: u32 = 48u32
+const MAX_HEADER_BYTES: u32 = 16384u32
+const MAX_BODY_BYTES: u32 = 131072u32
+const MAX_UPLOAD_BYTES: usize = 65536usize
+const MAX_CONNECTIONS: u32 = 64u32
+const READ_TIMEOUT_MS: u64 = 5000u64
+const WRITE_TIMEOUT_MS: u64 = 5000u64
+const DB_DEADLINE_NS: u64 = 3000000000u64
+const SESSION_COOKIE: str = "slime_sid"
+const SESSION_MAX_AGE: u32 = 86400u32
+const HTTP_ERR_INCOMPLETE: i32 = -1i32
+const HTTP_ERR_HEADER_LIMIT: i32 = -3i32
+const HTTP_ERR_BODY_LIMIT: i32 = -4i32
+
+@copy
+struct Config {
+    port: u32,
+    secure_cookies: bool,
+    bad_arg: bool,
+}
+
+@copy
+struct BalanceRow {
+    stock: i64,
+    reserved: i64,
+    ledger: i64,
+}
+
+struct SessionRow {
+    sid: String,
+    csrf: String,
+    is_new: bool,
+    flash_code: i64,
+    flash_id: String,
+    flash_sku: String,
+    flash_qty: String,
+}
+
+struct ReqHead {
+    method: String,
+    target: String,
+    body: Vec<u8>,
+    raw_head: Vec<u8>,
+    host: String,
+    origin: String,
+    referer: String,
+    cookie: String,
+    content_type: String,
+    if_none_match: String,
+    last_event_id: String,
+    csrf_header: String,
+    accept: String,
+    upgrade: String,
+    is_fragment: bool,
+}
+
+struct OrderRow {
+    id: i64,
+    sku: i64,
+    qty: i64,
+    amount: i64,
+}
+
+struct AttachRow {
+    id: i64,
+    orig_name: String,
+    store_key: String,
+    content_type: String,
+    byte_len: i64,
+}
+
+fn str_to_vec(s: str) -> Vec<u8> {
+    let b = s.as_bytes()
+    let mut out: Vec<u8> = Vec.with_capacity(b.len())
+    let mut i = 0usize
+    while i < b.len() { out.push(b[i]); i = i + 1usize }
+    out
+}
+
+fn push_i64_dec(mut out: String, val: i64) {
+    if val < 0i64 {
+        out.push_str("-")
+        let mag = (0i64 - (val + 1i64)).to_u64() + 1u64
+        out.push_u64_dec(mag)
+        return
+    }
+    out.push_u64_dec(val.to_u64())
+}
+
+fn format_usd(cents: i64) -> String {
+    let mut out = String.from("$")
+    let neg = cents < 0i64
+    let mag = if neg { (0i64 - (cents + 1i64)).to_u64() + 1u64 } else { cents.to_u64() }
+    if neg { out.push_str("-") }
+    out.push_u64_dec(mag / 100u64)
+    out.push_str(".")
+    let rem = mag % 100u64
+    if rem < 10u64 { out.push_str("0") }
+    out.push_u64_dec(rem)
+    out
+}
+
+fn parse_u32_simple(s: str) -> Option<u32> {
+    let b = s.as_bytes()
+    if b.len() == 0usize || b.len() > 10usize { return None }
+    let mut acc = 0u64
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+        if acc > 4294967295u64 { return None }
+        i = i + 1usize
+    }
+    Some(acc.to_u32())
+}
+
+fn parse_u64_simple(s: str) -> Option<u64> {
+    let b = s.as_bytes()
+    if b.len() == 0usize || b.len() > 20usize { return None }
+    let mut acc = 0u64
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return None }
+        let d = (c - 48u8).to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 { return None }
+        acc = acc * 10u64 + d
+        i = i + 1usize
+    }
+    Some(acc)
+}
+
+fn write_all_tcp(mut stream: TcpStream, data: [u8], dl: u64) -> bool uses { Net } {
+    let mut off = 0usize
+    while off < data.len() {
+        match stream.write(data[off..data.len()], dl) {
+            Ok(0usize) => { return false }
+            Ok(n) => { off = off + n }
+            Err(_) => { return false }
+        }
+    }
+    true
+}
+
+fn write_str_chunk(mut stream: TcpStream, s: str, dl: u64) -> bool uses { Net } {
+    if s.len() == 0usize { return true }
+    let chunk = format_http_chunk(s.as_bytes())
+    write_all_tcp(mut stream, chunk.as_slice(), dl)
+}
+
+fn send_resp(mut stream: TcpStream, status: u32, ct: str, extra: str, body: [u8], dl: u64) uses { Net, Http, Clock } {
+    let mut hdrs = security_response_headers("", true)
+    hdrs.push_str(extra)
+    let resp = HttpServerResp {
+        status,
+        content_type: String.from(ct),
+        extra_headers: hdrs,
+        body: {
+            let mut v: Vec<u8> = Vec.with_capacity(body.len())
+            let mut i = 0usize
+            while i < body.len() { v.push(body[i]); i = i + 1usize }
+            v
+        },
+    }
+    let _ = write_response_to_stream(mut stream, resp, false, WRITE_TIMEOUT_MS)
+    let _ = dl
+}
+
+fn send_redirect(mut stream: TcpStream, raw_loc: str, extra_hdr: str, is_fragment: bool, dl: u64) uses { Net, Http, Clock } {
+    let safe_loc = sanitize_redirect(raw_loc)
+    let mut hdrs = String.from("Location: ")
+    hdrs.push_str(safe_loc.as_str())
+    hdrs.push_str("\r\nCache-Control: no-store\r\n")
+    if is_fragment {
+        hdrs.push_str("X-Slime-Redirect: ")
+        hdrs.push_str(safe_loc.as_str())
+        hdrs.push_str("\r\n")
+    }
+    hdrs.push_str(extra_hdr)
+    send_resp(mut stream, 303u32, "text/plain; charset=utf-8", hdrs.as_str(), "".as_bytes(), dl)
+}
+
+fn send_json(mut stream: TcpStream, status: u32, json: str, extra: str, dl: u64) uses { Net, Http, Clock } {
+    send_resp(mut stream, status, "application/json; charset=utf-8", extra, json.as_bytes(), dl)
+}
+
+fn send_err_json(mut stream: TcpStream, status: u32, msg: str, dl: u64) uses { Net, Http, Clock } {
+    let mut out = String.from("{\"status\":")
+    out.push_u64_dec(status.to_u64())
+    out.push_str(",\"error\":\"")
+    let esc = escape_js_string(msg)
+    out.push_str(esc.as_str())
+    out.push_str("\"}")
+    send_json(mut stream, status, out.as_str(), "Cache-Control: no-store\r\n", dl)
+}
+
+fn build_openapi_spec() -> String {
+    let mut order_req: Vec<FieldSpec> = Vec.new()
+    order_req.push(FieldSpec { name: String.from("id"), json_type: String.from("integer"), required: true, minimum: 1i64, has_min: true, description: String.from("Unique order ID") })
+    order_req.push(FieldSpec { name: String.from("sku"), json_type: String.from("integer"), required: true, minimum: 101i64, has_min: true, description: String.from("Catalog SKU") })
+    order_req.push(FieldSpec { name: String.from("qty"), json_type: String.from("integer"), required: true, minimum: 1i64, has_min: true, description: String.from("Units to purchase") })
+
+    let mut order_resp: Vec<FieldSpec> = Vec.new()
+    order_resp.push(FieldSpec { name: String.from("id"), json_type: String.from("integer"), required: true, minimum: 1i64, has_min: true, description: String.from("Order ID") })
+    order_resp.push(FieldSpec { name: String.from("sku"), json_type: String.from("integer"), required: true, minimum: 1i64, has_min: true, description: String.from("Catalog SKU") })
+    order_resp.push(FieldSpec { name: String.from("qty"), json_type: String.from("integer"), required: true, minimum: 1i64, has_min: true, description: String.from("Units purchased") })
+    order_resp.push(FieldSpec { name: String.from("amount"), json_type: String.from("integer"), required: true, minimum: 0i64, has_min: true, description: String.from("Total cents") })
+
+    let mut health_resp: Vec<FieldSpec> = Vec.new()
+    health_resp.push(FieldSpec { name: String.from("ok"), json_type: String.from("boolean"), required: true, minimum: 0i64, has_min: false, description: String.from("Health flag") })
+
+    let mut routes: Vec<RouteSpec> = Vec.new()
+    routes.push(RouteSpec {
+        method: String.from("GET"),
+        path: String.from("/health"),
+        operation_id: String.from("getHealth"),
+        summary: String.from("Liveness probe"),
+        request_fields: Vec.new(),
+        request_content_type: String.new(),
+        response_status: 200u32,
+        response_fields: health_resp,
+        requires_csrf: false,
+        streaming: false,
+        websocket: false,
+    })
+    routes.push(RouteSpec {
+        method: String.from("POST"),
+        path: String.from("/orders"),
+        operation_id: String.from("createOrder"),
+        summary: String.from("Create or replay an idempotent order"),
+        request_fields: order_req,
+        request_content_type: String.from("application/json"),
+        response_status: 201u32,
+        response_fields: {
+            let mut v: Vec<FieldSpec> = Vec.new()
+            let mut i = 0usize
+            while i < order_resp.len() {
+                v.push(FieldSpec {
+                    name: order_resp[i].name.clone(),
+                    json_type: order_resp[i].json_type.clone(),
+                    required: order_resp[i].required,
+                    minimum: order_resp[i].minimum,
+                    has_min: order_resp[i].has_min,
+                    description: order_resp[i].description.clone(),
+                })
+                i = i + 1usize
+            }
+            v
+        },
+        requires_csrf: true,
+        streaming: false,
+        websocket: false,
+    })
+    routes.push(RouteSpec {
+        method: String.from("GET"),
+        path: String.from("/orders/{id}"),
+        operation_id: String.from("getOrder"),
+        summary: String.from("Fetch a durable order receipt"),
+        request_fields: Vec.new(),
+        request_content_type: String.new(),
+        response_status: 200u32,
+        response_fields: order_resp,
+        requires_csrf: false,
+        streaming: false,
+        websocket: false,
+    })
+    routes.push(RouteSpec {
+        method: String.from("GET"),
+        path: String.from("/events"),
+        operation_id: String.from("subscribeEvents"),
+        summary: String.from("Server-Sent Events order stream"),
+        request_fields: Vec.new(),
+        request_content_type: String.new(),
+        response_status: 200u32,
+        response_fields: Vec.new(),
+        requires_csrf: false,
+        streaming: true,
+        websocket: false,
+    })
+    routes.push(RouteSpec {
+        method: String.from("GET"),
+        path: String.from("/ws"),
+        operation_id: String.from("openOrderSocket"),
+        summary: String.from("Authenticated WebSocket live order stream"),
+        request_fields: Vec.new(),
+        request_content_type: String.new(),
+        response_status: 101u32,
+        response_fields: Vec.new(),
+        requires_csrf: true,
+        streaming: false,
+        websocket: true,
+    })
+    openapi_json(ApiSpec {
+        title: String.from("Slime Shop Web API"),
+        version: String.from("0.1.0"),
+        routes,
+    })
+}
+
+fn exec_sql(conn: DbConn, sql: str, dl: u64) -> bool uses { Db } {
+    match conn.prepare(sql) {
+        Ok(stmt) => {
+            let res = stmt.exec(dl)
+            let _ = stmt.finalize()
+            res.is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
+fn init_db_and_bump_boot(db_path: str) -> Option<u64> uses { Db, Clock, Console } {
+    let dl = Clock.deadline_after_ns(DB_DEADLINE_NS)
+    let conn = match Db.open(db_path, dl) { Ok(c) => c, Err(e) => { Console.eprintln("db open err"); let _ = e; return None } }
+    let tx = match conn.begin_tx(dl) { Ok(t) => t, Err(_) => { Console.eprintln("begin_tx err"); let _ = conn.close(); return None } }
+    let ok = exec_sql(conn, "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, val INTEGER NOT NULL)", dl) &&
+        exec_sql(conn, "INSERT OR IGNORE INTO meta(key, val) VALUES ('boot_seq', 0)", dl) &&
+        exec_sql(conn, "INSERT OR IGNORE INTO meta(key, val) VALUES ('sid_seq', 0)", dl) &&
+        exec_sql(conn, "UPDATE meta SET val = val + 1 WHERE key = 'boot_seq'", dl) &&
+        exec_sql(conn, "CREATE TABLE IF NOT EXISTS balance(singleton INTEGER PRIMARY KEY CHECK(singleton=1), stock INTEGER NOT NULL CHECK(stock>=0), reserved INTEGER NOT NULL CHECK(reserved>=0), ledger INTEGER NOT NULL CHECK(ledger>=0))", dl) &&
+        exec_sql(conn, "INSERT OR IGNORE INTO balance(singleton, stock, reserved, ledger) VALUES (1, 10, 0, 0)", dl) &&
+        exec_sql(conn, "CREATE TABLE IF NOT EXISTS receipts(id INTEGER PRIMARY KEY CHECK(id>0), sku INTEGER NOT NULL, qty INTEGER NOT NULL CHECK(qty>0), amount INTEGER NOT NULL, response BLOB NOT NULL)", dl) &&
+        exec_sql(conn, "CREATE TABLE IF NOT EXISTS sessions(sid TEXT PRIMARY KEY, csrf TEXT NOT NULL, flash_code INTEGER NOT NULL, flash_id TEXT NOT NULL, flash_sku TEXT NOT NULL, flash_qty TEXT NOT NULL, created_ns INTEGER NOT NULL)", dl) &&
+        exec_sql(conn, "CREATE TABLE IF NOT EXISTS attachments(id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL, orig_name TEXT NOT NULL, store_key TEXT NOT NULL, content_type TEXT NOT NULL, byte_len INTEGER NOT NULL)", dl) &&
+        exec_sql(conn, "CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL, payload TEXT NOT NULL)", dl)
+    if !ok {
+        Console.eprintln("init sql err")
+        let _ = tx.rollback()
+        let _ = conn.close()
+        return None
+    }
+    let mut boot_seq = 0u64
+    let mut got = false
+    match conn.prepare("SELECT val FROM meta WHERE key = ?") {
+        Ok(st) => {
+            if st.bind_text(1i32, "boot_seq").is_ok() {
+                match st.query(dl) {
+                    Ok(rr) => {
+                        if rr.row_count() == 1u32 {
+                            match rr.cell_i64(0u32, 0u32) {
+                                Ok(v) => { boot_seq = v.to_u64(); got = true }
+                                Err(_) => { Console.eprintln("cell_i64 err") }
+                            }
+                        } else { Console.eprintln("row_count != 1") }
+                        let _ = rr.free()
+                    }
+                    Err(_) => { Console.eprintln("query err") }
+                }
+            } else { Console.eprintln("bind_text err") }
+            let _ = st.finalize()
+        }
+        Err(_) => { Console.eprintln("prepare select err") }
+    }
+    if !got {
+        let _ = tx.rollback()
+        let _ = conn.close()
+        return None
+    }
+    if tx.commit().is_err() {
+        Console.eprintln("commit err")
+        let _ = conn.close()
+        return None
+    }
+    let _ = conn.close()
+    Some(boot_seq)
+}
+
+fn load_balance(conn: DbConn, dl: u64) -> Option<BalanceRow> uses { Db } {
+    let mut out: Option<BalanceRow> = None
+    match conn.prepare("SELECT stock, reserved, ledger FROM balance WHERE singleton = 1") {
+        Ok(st) => {
+            match st.query(dl) {
+                Ok(rr) => {
+                    if rr.row_count() == 1u32 {
+                        let a = rr.cell_i64(0u32, 0u32)
+                        let b = rr.cell_i64(0u32, 1u32)
+                        let c = rr.cell_i64(0u32, 2u32)
+                        match a {
+                            Ok(stock) => match b {
+                                Ok(reserved) => match c {
+                                    Ok(ledger) => { out = Some(BalanceRow { stock, reserved, ledger }) }
+                                    Err(_) => {}
+                                }
+                                Err(_) => {}
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    let _ = rr.free()
+                }
+                Err(_) => {}
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    out
+}
+
+fn list_recent_orders(conn: DbConn, dl: u64) -> Vec<OrderRow> uses { Db } {
+    let mut rows: Vec<OrderRow> = Vec.new()
+    match conn.prepare("SELECT id, sku, qty, amount FROM receipts ORDER BY id DESC LIMIT 20") {
+        Ok(st) => {
+            match st.query(dl) {
+                Ok(rr) => {
+                    let n = rr.row_count()
+                    let mut i = 0u32
+                    while i < n {
+                        let id = match rr.cell_i64(i, 0u32) { Ok(v) => v, Err(_) => 0i64 }
+                        let sku = match rr.cell_i64(i, 1u32) { Ok(v) => v, Err(_) => 0i64 }
+                        let qty = match rr.cell_i64(i, 2u32) { Ok(v) => v, Err(_) => 0i64 }
+                        let amount = match rr.cell_i64(i, 3u32) { Ok(v) => v, Err(_) => 0i64 }
+                        rows.push(OrderRow { id, sku, qty, amount })
+                        i = i + 1u32
+                    }
+                    let _ = rr.free()
+                }
+                Err(_) => {}
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    rows
+}
+
+fn load_order(conn: DbConn, order_id: u32, dl: u64) -> Option<(OrderRow, Vec<u8>)> uses { Db } {
+    let mut out: Option<(OrderRow, Vec<u8>)> = None
+    match conn.prepare("SELECT id, sku, qty, amount, response FROM receipts WHERE id = ?") {
+        Ok(st) => {
+            if st.bind_i64(1i32, order_id.to_u64().to_i64()).is_ok() {
+                match st.query(dl) {
+                    Ok(rr) => {
+                        if rr.row_count() == 1u32 {
+                            let id = match rr.cell_i64(0u32, 0u32) { Ok(v) => v, Err(_) => 0i64 }
+                            let sku = match rr.cell_i64(0u32, 1u32) { Ok(v) => v, Err(_) => 0i64 }
+                            let qty = match rr.cell_i64(0u32, 2u32) { Ok(v) => v, Err(_) => 0i64 }
+                            let amount = match rr.cell_i64(0u32, 3u32) { Ok(v) => v, Err(_) => 0i64 }
+                            match rr.cell_bytes(0u32, 4u32) {
+                                Ok(resp) => { out = Some((OrderRow { id, sku, qty, amount }, resp)) }
+                                Err(_) => {}
+                            }
+                        }
+                        let _ = rr.free()
+                    }
+                    Err(_) => {}
+                }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    out
+}
+
+fn read_cell_str(rr: DbRows, row: u32, col: u32, fallback: str) -> String uses { Db } {
+    match rr.cell_bytes(row, col) {
+        Ok(bs) => match str.from_utf8(bs.as_slice()) {
+            Ok(s) => s,
+            Err(_) => String.from(fallback),
+        },
+        Err(_) => String.from(fallback),
+    }
+}
+
+fn list_attachments(conn: DbConn, order_id: u32, dl: u64) -> Vec<AttachRow> uses { Db } {
+    let mut rows: Vec<AttachRow> = Vec.new()
+    match conn.prepare("SELECT id, orig_name, store_key, content_type, byte_len FROM attachments WHERE order_id = ? ORDER BY id DESC") {
+        Ok(st) => {
+            if st.bind_i64(1i32, order_id.to_u64().to_i64()).is_ok() {
+                match st.query(dl) {
+                    Ok(rr) => {
+                        let n = rr.row_count()
+                        let mut i = 0u32
+                        while i < n {
+                            let id = match rr.cell_i64(i, 0u32) { Ok(v) => v, Err(_) => 0i64 }
+                            let orig_name = read_cell_str(rr, i, 1u32, "")
+                            let store_key = read_cell_str(rr, i, 2u32, "")
+                            let content_type = read_cell_str(rr, i, 3u32, "")
+                            let byte_len = match rr.cell_i64(i, 4u32) { Ok(v) => v, Err(_) => 0i64 }
+                            rows.push(AttachRow { id, orig_name, store_key, content_type, byte_len })
+                            i = i + 1u32
+                        }
+                        let _ = rr.free()
+                    }
+                    Err(_) => {}
+                }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    rows
+}
+
+fn lookup_session(conn: DbConn, sid: str, dl: u64) -> Option<SessionRow> uses { Db } {
+    if sid.len() != 64usize { return None }
+    let mut out: Option<SessionRow> = None
+    match conn.prepare("SELECT sid, csrf, flash_code, flash_id, flash_sku, flash_qty FROM sessions WHERE sid = ?") {
+        Ok(st) => {
+            if st.bind_text(1i32, sid).is_ok() {
+                match st.query(dl) {
+                    Ok(rr) => {
+                        if rr.row_count() == 1u32 {
+                            let s = read_cell_str(rr, 0u32, 0u32, "")
+                            let c = read_cell_str(rr, 0u32, 1u32, "")
+                            let fc = match rr.cell_i64(0u32, 2u32) { Ok(v) => v, Err(_) => 0i64 }
+                            let fi = read_cell_str(rr, 0u32, 3u32, "")
+                            let fs = read_cell_str(rr, 0u32, 4u32, "")
+                            let fq = read_cell_str(rr, 0u32, 5u32, "")
+                            if s.len() == 64usize && c.len() == 64usize {
+                                out = Some(SessionRow { sid: s, csrf: c, is_new: false, flash_code: fc, flash_id: fi, flash_sku: fs, flash_qty: fq })
+                            }
+                        }
+                        let _ = rr.free()
+                    }
+                    Err(_) => {}
+                }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    out
+}
+
+fn create_session(conn: DbConn, secret: [u8; 32], boot_seq: u64, dl: u64) -> Option<SessionRow> uses { Db, Clock } {
+    let tx = match conn.begin_tx(dl) { Ok(t) => t, Err(_) => { return None } }
+    if !exec_sql(conn, "UPDATE meta SET val = val + 1 WHERE key = 'sid_seq'", dl) {
+        let _ = tx.rollback()
+        return None
+    }
+    let mut seq = 0u64
+    let mut ok = false
+    match conn.prepare("SELECT val FROM meta WHERE key = ?") {
+        Ok(st) => {
+            if st.bind_text(1i32, "sid_seq").is_ok() {
+                match st.query(dl) {
+                    Ok(rr) => {
+                        if rr.row_count() == 1u32 {
+                            match rr.cell_i64(0u32, 0u32) { Ok(v) => { seq = v.to_u64(); ok = true }, Err(_) => {} }
+                        }
+                        let _ = rr.free()
+                    }
+                    Err(_) => {}
+                }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    if !ok { let _ = tx.rollback(); return None }
+    let now_ns = Clock.now_ns()
+    let sid = derive_session_id(secret, boot_seq, seq, now_ns)
+    let csrf = derive_csrf_token(secret, sid.as_str())
+    let mut ins_ok = false
+    match conn.prepare("INSERT INTO sessions(sid, csrf, flash_code, flash_id, flash_sku, flash_qty, created_ns) VALUES (?, ?, 0, '', '', '', ?)") {
+        Ok(st) => {
+            if st.bind_text(1i32, sid.as_str()).is_ok() &&
+                st.bind_text(2i32, csrf.as_str()).is_ok() &&
+                st.bind_i64(3i32, now_ns.to_i64()).is_ok()
+            {
+                match st.exec(dl) { Ok(n) => { ins_ok = n == 1u64 }, Err(_) => {} }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    if !ins_ok {
+        let _ = tx.rollback()
+        return None
+    }
+    if tx.commit().is_err() {
+        return None
+    }
+    Some(SessionRow { sid, csrf, is_new: true, flash_code: 0i64, flash_id: String.new(), flash_sku: String.new(), flash_qty: String.new() })
+}
+
+fn delete_session(conn: DbConn, sid: str, dl: u64) uses { Db } {
+    match conn.prepare("DELETE FROM sessions WHERE sid = ?") {
+        Ok(st) => {
+            if st.bind_text(1i32, sid).is_ok() { let _ = st.exec(dl) }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+}
+
+fn set_session_flash(conn: DbConn, sid: str, code: u32, id_raw: str, sku_raw: str, qty_raw: str, dl: u64) -> bool uses { Db } {
+    let tx = match conn.begin_tx(dl) { Ok(t) => t, Err(_) => { return false } }
+    let mut ok = false
+    match conn.prepare("UPDATE sessions SET flash_code = ?, flash_id = ?, flash_sku = ?, flash_qty = ? WHERE sid = ?") {
+        Ok(st) => {
+            if st.bind_i64(1i32, code.to_u64().to_i64()).is_ok() &&
+                st.bind_text(2i32, id_raw).is_ok() &&
+                st.bind_text(3i32, sku_raw).is_ok() &&
+                st.bind_text(4i32, qty_raw).is_ok() &&
+                st.bind_text(5i32, sid).is_ok()
+            {
+                match st.exec(dl) { Ok(n) => { ok = n == 1u64 }, Err(_) => {} }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    if !ok { let _ = tx.rollback(); return false }
+    tx.commit().is_ok()
+}
+
+fn clear_session_flash(conn: DbConn, sid: str, dl: u64) -> bool uses { Db } {
+    set_session_flash(conn, sid, 0u32, "", "", "", dl)
+}
+
+fn load_or_create_session(conn: DbConn, cookie_hdr: str, secret: [u8; 32], boot_seq: u64, dl: u64) -> Option<SessionRow> uses { Db, Clock } {
+    match get_cookie(cookie_hdr, SESSION_COOKIE) {
+        Some(sid) => match lookup_session(conn, sid.as_str(), dl) {
+            Some(row) => { return Some(row) }
+            None => {}
+        }
+        None => {}
+    }
+    create_session(conn, secret, boot_seq, dl)
+}
+
+fn session_cookie_header(sid: str, secure: bool) -> String {
+    match format_set_cookie(SESSION_COOKIE, sid, SESSION_MAX_AGE, secure, false) {
+        Some(v) => {
+            let mut h = String.from("Set-Cookie: ")
+            h.push_str(v.as_str())
+            h.push_str("\r\n")
+            h
+        }
+        None => String.new(),
+    }
+}
+
+fn build_receipt_json(id: u32, sku: u32, qty: u32, amount: i64, stock: i64, reserved: i64, ledger: i64) -> String {
+    let mut s = String.from("{\"id\":")
+    s.push_u64_dec(id.to_u64())
+    s.push_str(",\"sku\":")
+    s.push_u64_dec(sku.to_u64())
+    s.push_str(",\"qty\":")
+    s.push_u64_dec(qty.to_u64())
+    s.push_str(",\"amount\":")
+    push_i64_dec(mut s, amount)
+    s.push_str(",\"stock\":")
+    push_i64_dec(mut s, stock)
+    s.push_str(",\"reserved\":")
+    push_i64_dec(mut s, reserved)
+    s.push_str(",\"ledger\":")
+    push_i64_dec(mut s, ledger)
+    s.push_str("}")
+    s
+}
+
+/// Executes an atomic idempotent checkout and appends an SSE/WS event row on fresh commit.
+/// Returns `(http_status, receipt_json_or_empty)`.
+fn commit_order_tx(conn: DbConn, id: u32, sku: u32, qty: u32, dl: u64) -> (u32, String) uses { Db } {
+    let tx = match conn.begin_tx(dl) { Ok(t) => t, Err(_) => { return (503u32, String.new()) } }
+    let mut has_prior = false
+    let mut prior_sku = 0i64
+    let mut prior_qty = 0i64
+    let mut prior_json = String.new()
+    let mut db_ok = true
+    match conn.prepare("SELECT sku, qty, response FROM receipts WHERE id = ?") {
+        Ok(st) => {
+            if st.bind_i64(1i32, id.to_u64().to_i64()).is_ok() {
+                match st.query(dl) {
+                    Ok(rr) => {
+                        if rr.row_count() == 1u32 {
+                            has_prior = true
+                            match rr.cell_i64(0u32, 0u32) { Ok(v) => { prior_sku = v }, Err(_) => { db_ok = false } }
+                            match rr.cell_i64(0u32, 1u32) { Ok(v) => { prior_qty = v }, Err(_) => { db_ok = false } }
+                            match rr.cell_bytes(0u32, 2u32) {
+                                Ok(bs) => match str.from_utf8(bs.as_slice()) {
+                                    Ok(s) => { prior_json = s }
+                                    Err(_) => { db_ok = false }
+                                }
+                                Err(_) => { db_ok = false }
+                            }
+                        }
+                        let _ = rr.free()
+                    }
+                    Err(_) => { db_ok = false }
+                }
+            } else { db_ok = false }
+            let _ = st.finalize()
+        }
+        Err(_) => { db_ok = false }
+    }
+    if !db_ok { let _ = tx.rollback(); return (503u32, String.new()) }
+    if has_prior {
+        let _ = tx.rollback()
+        if prior_sku == sku.to_u64().to_i64() && prior_qty == qty.to_u64().to_i64() {
+            return (200u32, prior_json)
+        }
+        return (409u32, String.new())
+    }
+    let bal = match load_balance(conn, dl) {
+        Some(b) => b,
+        None => {
+            let _ = tx.rollback()
+            return (503u32, String.new())
+        }
+    }
+    if sku != SHOP_SKU || qty == 0u32 || qty.to_u64().to_i64() > bal.stock {
+        let _ = tx.rollback()
+        return (409u32, String.new())
+    }
+    let charge_u64 = shop_quote_cents(sku, qty)
+    if charge_u64 == 0u64 || charge_u64 > 9223372036854775807u64 {
+        let _ = tx.rollback()
+        return (409u32, String.new())
+    }
+    let charge = charge_u64.to_i64()
+    if bal.ledger > 9223372036854775807i64 - charge {
+        let _ = tx.rollback()
+        return (409u32, String.new())
+    }
+    let new_stock = bal.stock - qty.to_u64().to_i64()
+    let new_ledger = bal.ledger + charge
+    let receipt = build_receipt_json(id, sku, qty, charge, new_stock, bal.reserved, new_ledger)
+
+    let mut ins_ok = false
+    match conn.prepare("INSERT INTO receipts(id, sku, qty, amount, response) VALUES (?, ?, ?, ?, ?)") {
+        Ok(st) => {
+            if st.bind_i64(1i32, id.to_u64().to_i64()).is_ok() &&
+                st.bind_i64(2i32, sku.to_u64().to_i64()).is_ok() &&
+                st.bind_i64(3i32, qty.to_u64().to_i64()).is_ok() &&
+                st.bind_i64(4i32, charge).is_ok() &&
+                st.bind_blob(5i32, receipt.as_bytes()).is_ok()
+            {
+                match st.exec(dl) { Ok(n) => { ins_ok = n == 1u64 }, Err(_) => {} }
+            }
+            let _ = st.finalize()
+        }
+        Err(_) => {}
+    }
+    let mut upd_ok = false
+    if ins_ok {
+        match conn.prepare("UPDATE balance SET stock = ?, reserved = ?, ledger = ? WHERE singleton = 1") {
+            Ok(st) => {
+                if st.bind_i64(1i32, new_stock).is_ok() &&
+                    st.bind_i64(2i32, bal.reserved).is_ok() &&
+                    st.bind_i64(3i32, new_ledger).is_ok()
+                {
+                    match st.exec(dl) { Ok(n) => { upd_ok = n == 1u64 }, Err(_) => {} }
+                }
+                let _ = st.finalize()
+            }
+            Err(_) => {}
+        }
+    }
+    let mut ev_ok = false
+    if upd_ok {
+        match conn.prepare("INSERT INTO events(event, payload) VALUES (?, ?)") {
+            Ok(st) => {
+                if st.bind_text(1i32, "order").is_ok() &&
+                    st.bind_text(2i32, receipt.as_str()).is_ok()
+                {
+                    match st.exec(dl) { Ok(n) => { ev_ok = n == 1u64 }, Err(_) => {} }
+                }
+                let _ = st.finalize()
+            }
+            Err(_) => {}
+        }
+    }
+    if !ev_ok {
+        let _ = tx.rollback()
+        return (503u32, String.new())
+    }
+    if tx.commit().is_err() {
+        return (503u32, String.new())
+    }
+    (201u32, receipt)
+}
+
+fn page_head_html(title: str) -> String {
+    let mut h = String.from("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>")
+    let t = escape_html_text(title)
+    h.push_str(t.as_str())
+    h.push_str("</title><style>:root{color-scheme:light dark;font-family:system-ui,-apple-system,sans-serif}body{margin:0;line-height:1.45}.shell{max-width:44rem;margin:1.5rem auto;padding:0 1rem}nav a{margin-right:1rem}label{display:block;font-weight:600;margin-top:.75rem}input,button{font:inherit;padding:.45rem .6rem;border-radius:6px;border:1px solid #888}input:focus,button:focus,a:focus{outline:2px solid #0071e8;outline-offset:2px}.err{color:#b42318;font-weight:600}.card{border:1px solid #ccc;border-radius:8px;padding:.75rem 1rem;margin:1rem 0}</style><script type=\"module\" src=\"/static/boot.mjs\" defer></script></head><body><div class=\"shell\"><header><h1>Slime Shop</h1><nav aria-label=\"Main\"><a href=\"/\" data-slime-nav>Shop</a><a href=\"/items/101\" data-slime-nav>Item 101</a><a href=\"/openapi.json\">OpenAPI</a></nav></header><main id=\"main\">")
+    h
+}
+
+fn render_home_fragment(bal: BalanceRow, orders: [OrderRow], sess: SessionRow) -> String {
+    let mut h = String.from("<section class=\"card\"><h2>Inventory</h2><p>SKU ")
+    h.push_u64_dec(SHOP_SKU.to_u64())
+    h.push_str(" · ")
+    let price_s = format_usd(SHOP_PRICE_CENTS.to_i64())
+    h.push_str(price_s.as_str())
+    h.push_str(" · <strong id=\"stock-count\">")
+    push_i64_dec(mut h, bal.stock)
+    h.push_str("</strong> in stock · Ledger: ")
+    let ledger_s = format_usd(bal.ledger)
+    h.push_str(ledger_s.as_str())
+    h.push_str("</p></section>")
+
+    h.push_str("<section class=\"card\" data-slime-island=\"shop-checkout\" data-slime-props=\"{&quot;sku&quot;:101,&quot;stock&quot;:")
+    push_i64_dec(mut h, bal.stock)
+    h.push_str("}\"><h2>Place order</h2>")
+    if sess.flash_code > 0i64 {
+        h.push_str("<p id=\"err\" class=\"err\" role=\"alert\">")
+        let em = escape_html_text(error_message(sess.flash_code.to_u32()))
+        h.push_str(em.as_str())
+        h.push_str("</p>")
+    } else {
+        h.push_str("<p id=\"err\" class=\"err\" role=\"alert\" hidden></p>")
+    }
+    let id_val = if sess.flash_id.len() > 0usize { escape_html_attr(sess.flash_id.as_str()) } else { String.new() }
+    let sku_val = if sess.flash_sku.len() > 0usize { escape_html_attr(sess.flash_sku.as_str()) } else { String.from("101") }
+    let qty_val = if sess.flash_qty.len() > 0usize { escape_html_attr(sess.flash_qty.as_str()) } else { String.from("1") }
+    let id_invalid = if sess.flash_code == 1i64 || sess.flash_code == 2i64 { " aria-invalid=\"true\"" } else { "" }
+    let sku_invalid = if sess.flash_code == 3i64 { " aria-invalid=\"true\"" } else { "" }
+    let qty_invalid = if sess.flash_code == 4i64 || sess.flash_code == 5i64 || sess.flash_code == 6i64 { " aria-invalid=\"true\"" } else { "" }
+
+    h.push_str("<form id=\"order-form\" method=\"POST\" action=\"/orders\" data-slime-enhance><input type=\"hidden\" name=\"csrf_token\" value=\"")
+    let csrf_a = escape_html_attr(sess.csrf.as_str())
+    h.push_str(csrf_a.as_str())
+    h.push_str("\"><label for=\"f-id\">Order ID</label><input id=\"f-id\" name=\"id\" inputmode=\"numeric\" value=\"")
+    h.push_str(id_val.as_str())
+    h.push_str("\"")
+    h.push_str(id_invalid)
+    h.push_str("><label for=\"f-sku\">SKU</label><input id=\"f-sku\" name=\"sku\" inputmode=\"numeric\" value=\"")
+    h.push_str(sku_val.as_str())
+    h.push_str("\"")
+    h.push_str(sku_invalid)
+    h.push_str("><label for=\"f-qty\">Quantity</label><input id=\"f-qty\" name=\"qty\" inputmode=\"numeric\" value=\"")
+    h.push_str(qty_val.as_str())
+    h.push_str("\"")
+    h.push_str(qty_invalid)
+    h.push_str("><p id=\"quote\" role=\"status\" aria-live=\"polite\">Unit price: $15.00</p><button type=\"submit\">Place order</button></form>")
+    h.push_str("<form method=\"POST\" action=\"/session/rotate\"><input type=\"hidden\" name=\"csrf_token\" value=\"")
+    h.push_str(csrf_a.as_str())
+    h.push_str("\"><button type=\"submit\">Rotate session</button></form></section>")
+
+    h.push_str("<section class=\"card\" id=\"orders-list\"><h2>Recent orders</h2>")
+    if orders.len() == 0usize {
+        h.push_str("<p>No orders yet.</p>")
+    } else {
+        h.push_str("<ul>")
+        let mut i = 0usize
+        while i < orders.len() {
+            h.push_str("<li data-key=\"order-")
+            push_i64_dec(mut h, orders[i].id)
+            h.push_str("\"><a href=\"/orders/")
+            push_i64_dec(mut h, orders[i].id)
+            h.push_str("\" data-slime-nav>Order #")
+            push_i64_dec(mut h, orders[i].id)
+            h.push_str("</a> — ")
+            push_i64_dec(mut h, orders[i].qty)
+            h.push_str(" x SKU ")
+            push_i64_dec(mut h, orders[i].sku)
+            h.push_str(" (")
+            let amt = format_usd(orders[i].amount)
+            h.push_str(amt.as_str())
+            h.push_str(")</li>")
+            i = i + 1usize
+        }
+        h.push_str("</ul>")
+    }
+    h.push_str("</section>")
+    let mut state_json = String.from("{\"sku\":101,\"stock\":")
+    push_i64_dec(mut state_json, bal.stock)
+    state_json.push_str(",\"ledger\":")
+    push_i64_dec(mut state_json, bal.ledger)
+    state_json.push_str("}")
+    h.push_str("<script type=\"application/json\" id=\"__slime_state__\">")
+    let sj = escape_inline_json(state_json.as_str())
+    h.push_str(sj.as_str())
+    h.push_str("</script>")
+    h
+}
+
+fn stream_home_page(mut stream: TcpStream, bal: BalanceRow, orders: [OrderRow], sess: SessionRow, secure: bool, dl: u64) uses { Net, Clock } {
+    let mut head = String.from("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n")
+    let sec_h = security_response_headers("", true)
+    head.push_str(sec_h.as_str())
+    if sess.is_new {
+        let sc = session_cookie_header(sess.sid.as_str(), secure)
+        head.push_str(sc.as_str())
+    }
+    head.push_str("\r\n")
+    if !write_all_tcp(mut stream, head.as_bytes(), dl) { return }
+    // Chunk 1: shell header immediately before body content.
+    let c1 = page_head_html("Slime Shop")
+    if !write_str_chunk(mut stream, c1.as_str(), dl) { return }
+    // Chunk 2: inventory, form, CSRF token, flash errors, recent orders, state.
+    let c2 = render_home_fragment(bal, orders, sess)
+    if !write_str_chunk(mut stream, c2.as_str(), dl) { return }
+    // Chunk 3: closing tags + optional progressive enhancement bootstrap.
+    let c3 = "</main></div></body></html>"
+    if !write_str_chunk(mut stream, c3, dl) { return }
+    let _ = write_all_tcp(mut stream, "0\r\n\r\n".as_bytes(), dl)
+}
+
+fn render_order_page(order: OrderRow, attaches: [AttachRow], csrf: str) -> String {
+    let mut h = String.from("<section class=\"card\"><h2>Order #")
+    push_i64_dec(mut h, order.id)
+    h.push_str("</h2><p>SKU: ")
+    push_i64_dec(mut h, order.sku)
+    h.push_str(" · Qty: ")
+    push_i64_dec(mut h, order.qty)
+    h.push_str(" · Amount: ")
+    let amt = format_usd(order.amount)
+    h.push_str(amt.as_str())
+    h.push_str("</p><p><a href=\"/\" data-slime-nav>Back to shop</a></p></section>")
+
+    h.push_str("<section class=\"card\"><h3>Attachments</h3>")
+    if attaches.len() == 0usize {
+        h.push_str("<p>No attachments yet.</p>")
+    } else {
+        h.push_str("<ul>")
+        let mut i = 0usize
+        while i < attaches.len() {
+            h.push_str("<li><a href=\"/attachments/")
+            push_i64_dec(mut h, attaches[i].id)
+            h.push_str("\">")
+            let nm = escape_html_text(attaches[i].orig_name.as_str())
+            h.push_str(nm.as_str())
+            h.push_str("</a> (")
+            push_i64_dec(mut h, attaches[i].byte_len)
+            h.push_str(" B)</li>")
+            i = i + 1usize
+        }
+        h.push_str("</ul>")
+    }
+    h.push_str("<form method=\"POST\" enctype=\"multipart/form-data\" action=\"/orders/")
+    push_i64_dec(mut h, order.id)
+    h.push_str("/note\"><input type=\"hidden\" name=\"csrf_token\" value=\"")
+    let ca = escape_html_attr(csrf)
+    h.push_str(ca.as_str())
+    h.push_str("\"><label for=\"f-file\">Upload receipt note (.txt, .json, .csv, .png, max 64 KiB)</label><input id=\"f-file\" name=\"file\" type=\"file\" required><button type=\"submit\">Upload</button></form></section>")
+    h
+}
+
+fn parse_order_json_fields(body: [u8]) -> Option<(String, String, String)> {
+    // Extract flat JSON object fields strictly for `id`, `sku`, `qty`.
+    let mut i = 0usize
+    while i < body.len() && (body[i] == 32u8 || body[i] == 9u8 || body[i] == 10u8 || body[i] == 13u8) { i = i + 1usize }
+    if i >= body.len() || body[i] != 123u8 { return None }
+    i = i + 1usize
+    let mut id_s = String.new()
+    let mut sku_s = String.new()
+    let mut qty_s = String.new()
+    let mut got_id = false
+    let mut got_sku = false
+    let mut got_qty = false
+    loop {
+        while i < body.len() && (body[i] == 32u8 || body[i] == 9u8 || body[i] == 10u8 || body[i] == 13u8) { i = i + 1usize }
+        if i >= body.len() { return None }
+        if body[i] == 125u8 { i = i + 1usize; break }
+        if body[i] != 34u8 { return None }
+        i = i + 1usize
+        let ks = i
+        while i < body.len() && body[i] != 34u8 {
+            if body[i] < 32u8 || body[i] == 92u8 { return None }
+            i = i + 1usize
+        }
+        if i >= body.len() { return None }
+        let key = match str.from_utf8(body[ks..i]) { Ok(k) => k, Err(_) => { return None } }
+        i = i + 1usize
+        while i < body.len() && (body[i] == 32u8 || body[i] == 9u8 || body[i] == 10u8 || body[i] == 13u8) { i = i + 1usize }
+        if i >= body.len() || body[i] != 58u8 { return None }
+        i = i + 1usize
+        while i < body.len() && (body[i] == 32u8 || body[i] == 9u8 || body[i] == 10u8 || body[i] == 13u8) { i = i + 1usize }
+        let vs = i
+        while i < body.len() && body[i] >= 48u8 && body[i] <= 57u8 { i = i + 1usize }
+        if i == vs { return None }
+        let val = match str.from_utf8(body[vs..i]) { Ok(v) => v, Err(_) => { return None } }
+        if key == "id" { if got_id { return None }; got_id = true; id_s = val }
+        else if key == "sku" { if got_sku { return None }; got_sku = true; sku_s = val }
+        else if key == "qty" { if got_qty { return None }; got_qty = true; qty_s = val }
+        else { return None }
+        while i < body.len() && (body[i] == 32u8 || body[i] == 9u8 || body[i] == 10u8 || body[i] == 13u8) { i = i + 1usize }
+        if i >= body.len() { return None }
+        if body[i] == 44u8 { i = i + 1usize; continue }
+        if body[i] == 125u8 { i = i + 1usize; break }
+        return None
+    }
+    while i < body.len() && (body[i] == 32u8 || body[i] == 9u8 || body[i] == 10u8 || body[i] == 13u8) { i = i + 1usize }
+    if i != body.len() || !got_id || !got_sku || !got_qty { return None }
+    Some((id_s, sku_s, qty_s))
+}
+
+fn find_header_end(buf: [u8]) -> usize {
+    let mut i = 0usize
+    while i + 3usize < buf.len() {
+        if buf[i] == 13u8 && buf[i + 1usize] == 10u8 && buf[i + 2usize] == 13u8 && buf[i + 3usize] == 10u8 {
+            return i + 4usize
+        }
+        i = i + 1usize
+    }
+    0usize
+}
+
+fn mime_for_static(path: str) -> str {
+    if path.ends_with(".html") { return "text/html; charset=utf-8" }
+    if path.ends_with(".css") { return "text/css; charset=utf-8" }
+    if path.ends_with(".mjs") || path.ends_with(".js") { return "text/javascript; charset=utf-8" }
+    if path.ends_with(".wasm") { return "application/wasm" }
+    if path.ends_with(".json") { return "application/json; charset=utf-8" }
+    if path.ends_with(".txt") { return "text/plain; charset=utf-8" }
+    if path.ends_with(".csv") { return "text/csv; charset=utf-8" }
+    if path.ends_with(".png") { return "image/png" }
+    "application/octet-stream"
+}
+
+fn handle_sse(mut stream: TcpStream, conn: DbConn, last_id_raw: str) uses { Net, Db, Clock, Process } {
+    let mut since_seq = match parse_u64_simple(last_id_raw) { Some(v) => v, None => 0u64 }
+    let dl0 = Clock.deadline_after_ns(WRITE_TIMEOUT_MS * 1000000u64)
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\nretry: 2000\n\n: connected\n\n"
+    if !write_all_tcp(mut stream, hdr.as_bytes(), dl0) { return }
+    let idle: Chan<u8> = Chan.bounded(1usize)
+    let mut ticks = 0u32
+    while !Process.shutdown_requested() && ticks < 20u32 {
+        let dl = Clock.deadline_after_ns(WRITE_TIMEOUT_MS * 1000000u64)
+        let mut wrote_event = false
+        let mut write_ok = true
+        match conn.prepare("SELECT seq, event, payload FROM events WHERE seq > ? ORDER BY seq ASC LIMIT 16") {
+            Ok(st) => {
+                if st.bind_i64(1i32, since_seq.to_i64()).is_ok() {
+                    match st.query(dl) {
+                        Ok(rr) => {
+                            let n = rr.row_count()
+                            let mut i = 0u32
+                            while i < n && write_ok {
+                                let seq = match rr.cell_i64(i, 0u32) { Ok(v) => v.to_u64(), Err(_) => since_seq }
+                                let ev = read_cell_str(rr, i, 1u32, "order")
+                                let pay = read_cell_str(rr, i, 2u32, "")
+                                let mut seq_s = String.new()
+                                seq_s.push_u64_dec(seq)
+                                let wire = encode_sse_event(seq_s.as_str(), ev.as_str(), pay.as_str())
+                                if !write_all_tcp(mut stream, wire.as_bytes(), dl) {
+                                    write_ok = false
+                                } else {
+                                    since_seq = seq
+                                    wrote_event = true
+                                }
+                                i = i + 1u32
+                            }
+                            let _ = rr.free()
+                        }
+                        Err(_) => {}
+                    }
+                }
+                let _ = st.finalize()
+            }
+            Err(_) => {}
+        }
+        if !write_ok {
+            idle.close()
+            return
+        }
+        if !wrote_event {
+            if !write_all_tcp(mut stream, ": ping\n\n".as_bytes(), dl) {
+                idle.close()
+                return
+            }
+        }
+        let _ = idle.recv_wait(Clock.deadline_after_ns(250000000u64))
+        ticks = ticks + 1u32
+    }
+    idle.close()
+}
+
+fn handle_ws(mut stream: TcpStream, conn: DbConn, req: ReqHead, secret: [u8; 32], secure: bool) uses { Net, Http, Ws, Db, Clock, Process } {
+    let dl = Clock.deadline_after_ns(WRITE_TIMEOUT_MS * 1000000u64)
+    // CSWSH defense: require explicit same-origin Origin header BEFORE 101 upgrade.
+    if !check_same_origin(req.origin.as_str(), "", req.host.as_str(), secure, true) {
+        send_err_json(mut stream, 403u32, "cross-origin websocket rejected", dl)
+        return
+    }
+    let Some(sid) = get_cookie(req.cookie.as_str(), SESSION_COOKIE) else {
+        send_err_json(mut stream, 403u32, "missing session for websocket", dl)
+        return
+    }
+    let Some(sess) = lookup_session(conn, sid.as_str(), dl) else {
+        send_err_json(mut stream, 403u32, "invalid session for websocket", dl)
+        return
+    }
+    let qparams = match parse_query_params(req.target.as_str(), 16usize) {
+        Ok(q) => q,
+        Err(_) => { send_err_json(mut stream, 400u32, "bad websocket query", dl); return }
+    }
+    let csrf_tok = match get_kv(qparams.as_slice(), "csrf") {
+        Some(t) => t,
+        None => req.csrf_header.clone(),
+    }
+    if !verify_csrf_token(secret, sess.sid.as_str(), csrf_tok.as_str()) {
+        send_err_json(mut stream, 403u32, "invalid csrf token for websocket", dl)
+        return
+    }
+    let up = match Ws.server_upgrade(req.raw_head.as_slice(), MAX_HEADER_BYTES) {
+        Ok(bytes) => bytes,
+        Err(_) => { send_err_json(mut stream, 400u32, "invalid websocket upgrade", dl); return }
+    }
+    if !write_all_tcp(mut stream, up.as_slice(), dl) { return }
+    // Push current shop balance immediately after upgrade.
+    match load_balance(conn, dl) {
+        Some(bal) => {
+            let mut hello = String.from("{\"event\":\"balance\",\"stock\":")
+            push_i64_dec(mut hello, bal.stock)
+            hello.push_str(",\"ledger\":")
+            push_i64_dec(mut hello, bal.ledger)
+            hello.push_str("}")
+            match Ws.encode_frame(true, 1u32, hello.as_bytes(), false, 0u32) {
+                Ok(fr) => { if !write_all_tcp(mut stream, fr.as_slice(), dl) { return } }
+                Err(_) => {}
+            }
+        }
+        None => {}
+    }
+    let mut in_buf: Vec<u8> = Vec.new()
+    let mut chunk = [0u8; 4096]
+    while !Process.shutdown_requested() {
+        let rdl = Clock.deadline_after_ns(READ_TIMEOUT_MS * 1000000u64)
+        match stream.read(chunk.as_slice(), rdl) {
+            Ok(0usize) => { break }
+            Ok(n) => {
+                let mut i = 0usize
+                while i < n { in_buf.push(chunk[i]); i = i + 1usize }
+                if in_buf.len() > 8192usize {
+                    match Ws.encode_frame(true, 8u32, "".as_bytes(), false, 0u32) {
+                        Ok(cl) => { let _ = write_all_tcp(mut stream, cl.as_slice(), rdl) }
+                        Err(_) => {}
+                    }
+                    break
+                }
+                let mut decoding = true
+                while decoding && in_buf.len() > 0usize {
+                    match Ws.decode_frame(in_buf.as_slice(), true, 4096u32) {
+                        Ok(fr) => {
+                            let op = fr.opcode()
+                            let cons = fr.consumed().to_usize()
+                            let pay = fr.payload()
+                            let _ = fr.free()
+                            let mut rem: Vec<u8> = Vec.new()
+                            let mut k = cons
+                            while k < in_buf.len() { rem.push(in_buf[k]); k = k + 1usize }
+                            in_buf = rem
+                            if op == 8u32 {
+                                match Ws.encode_frame(true, 8u32, pay.as_slice(), false, 0u32) {
+                                    Ok(cl) => { let _ = write_all_tcp(mut stream, cl.as_slice(), rdl) }
+                                    Err(_) => {}
+                                }
+                                return
+                            } else if op == 9u32 {
+                                match Ws.encode_frame(true, 10u32, pay.as_slice(), false, 0u32) {
+                                    Ok(pg) => { if !write_all_tcp(mut stream, pg.as_slice(), rdl) { return } }
+                                    Err(_) => { return }
+                                }
+                            } else if op == 1u32 {
+                                match Ws.encode_frame(true, 1u32, pay.as_slice(), false, 0u32) {
+                                    Ok(ec) => { if !write_all_tcp(mut stream, ec.as_slice(), rdl) { return } }
+                                    Err(_) => { return }
+                                }
+                            }
+                        }
+                        Err(code) => {
+                            if code == -1i32 {
+                                decoding = false
+                            } else {
+                                match Ws.encode_frame(true, 8u32, "".as_bytes(), false, 0u32) {
+                                    Ok(cl) => { let _ = write_all_tcp(mut stream, cl.as_slice(), rdl) }
+                                    Err(_) => {}
+                                }
+                                return
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => { break }
+        }
+    }
+}
+
+fn read_request(mut stream: TcpStream) -> Option<ReqHead> uses { Net, Http, Clock } {
+    let dl = Clock.deadline_after_ns(READ_TIMEOUT_MS * 1000000u64)
+    let mut buf: Vec<u8> = Vec.new()
+    let mut chunk = [0u8; 4096]
+    let max_raw = (MAX_HEADER_BYTES + MAX_BODY_BYTES + 1024u32).to_usize()
+    loop {
+        if buf.len() > 0usize {
+            let hend = find_header_end(buf.as_slice())
+            if hend > 0usize {
+                match Http.parse_request(buf.as_slice(), MAX_HEADER_COUNT, MAX_HEADER_BYTES, MAX_BODY_BYTES) {
+                    Ok(req) => {
+                        let method = req.method()
+                        let target = req.path()
+                        let body = req.body()
+                        let host = match req.header("host") { Some(v) => v, None => String.new() }
+                        let origin = match req.header("origin") { Some(v) => v, None => String.new() }
+                        let referer = match req.header("referer") { Some(v) => v, None => String.new() }
+                        let cookie = match req.header("cookie") { Some(v) => v, None => String.new() }
+                        let content_type = match req.header("content-type") { Some(v) => v, None => String.new() }
+                        let if_none_match = match req.header("if-none-match") { Some(v) => v, None => String.new() }
+                        let last_event_id = match req.header("last-event-id") { Some(v) => v, None => String.new() }
+                        let csrf_header = match req.header("x-csrf-token") { Some(v) => v, None => String.new() }
+                        let accept = match req.header("accept") { Some(v) => v, None => String.new() }
+                        let upgrade = match req.header("upgrade") { Some(v) => v, None => String.new() }
+                        let is_fragment = match req.header("x-slime-fragment") { Some(v) => v.as_str() == "1", None => false }
+                        let _ = req.free()
+                        let mut raw_head: Vec<u8> = Vec.with_capacity(hend)
+                        let mut k = 0usize
+                        while k < hend { raw_head.push(buf[k]); k = k + 1usize }
+                        return Some(ReqHead {
+                            method, target, body, raw_head, host, origin, referer,
+                            cookie, content_type, if_none_match, last_event_id,
+                            csrf_header, accept, upgrade, is_fragment,
+                        })
+                    }
+                    Err(code) => {
+                        if code == HTTP_ERR_HEADER_LIMIT {
+                            send_err_json(mut stream, 431u32, "headers too large", dl)
+                            return None
+                        }
+                        if code == HTTP_ERR_BODY_LIMIT {
+                            send_err_json(mut stream, 413u32, "body too large", dl)
+                            return None
+                        }
+                        if code != HTTP_ERR_INCOMPLETE {
+                            send_err_json(mut stream, 400u32, "malformed http request", dl)
+                            return None
+                        }
+                    }
+                }
+            }
+        }
+        match stream.read(chunk.as_slice(), dl) {
+            Ok(0usize) => { return None }
+            Ok(n) => {
+                let mut i = 0usize
+                while i < n { buf.push(chunk[i]); i = i + 1usize }
+                if buf.len() > max_raw {
+                    send_err_json(mut stream, 413u32, "request too large", dl)
+                    return None
+                }
+            }
+            Err(e) => {
+                if e == IoError.TimedOut {
+                    send_err_json(mut stream, 408u32, "request timeout", dl)
+                }
+                return None
+            }
+        }
+    }
+}
+
+fn dispatch(
+    mut stream: TcpStream,
+    conn: DbConn,
+    secret: [u8; 32],
+    boot_seq: u64,
+    static_dir: str,
+    upload_dir: str,
+    secure: bool,
+    openapi_doc: str,
+    stopping: bool,
+) uses { Net, Http, Ws, Db, Fs, Clock, Process } {
+    let Some(req) = read_request(mut stream) else { return }
+    let dl = Clock.deadline_after_ns(DB_DEADLINE_NS)
+    let m = req.method.as_str()
+    let target = req.target.as_str()
+
+    if match_route("/health", target).is_some() {
+        if m != "GET" { send_err_json(mut stream, 405u32, "method not allowed", dl); return }
+        send_json(mut stream, 200u32, "{\"ok\":true}", "Cache-Control: no-store\r\n", dl)
+        return
+    }
+    if match_route("/ready", target).is_some() {
+        if m != "GET" { send_err_json(mut stream, 405u32, "method not allowed", dl); return }
+        if stopping { send_json(mut stream, 503u32, "{\"ready\":false}", "Cache-Control: no-store\r\n", dl); return }
+        send_json(mut stream, 200u32, "{\"ready\":true}", "Cache-Control: no-store\r\n", dl)
+        return
+    }
+    if match_route("/openapi.json", target).is_some() {
+        if m != "GET" { send_err_json(mut stream, 405u32, "method not allowed", dl); return }
+        let etag = make_etag(openapi_doc.as_bytes())
+        let mut h = String.from("ETag: ")
+        h.push_str(etag.as_str())
+        h.push_str("\r\nCache-Control: public, max-age=60\r\n")
+        if if_none_match_hit(req.if_none_match.as_str(), etag.as_str()) {
+            send_resp(mut stream, 304u32, "application/json; charset=utf-8", h.as_str(), "".as_bytes(), dl)
+            return
+        }
+        send_json(mut stream, 200u32, openapi_doc, h.as_str(), dl)
+        return
+    }
+    if match_route("/events", target).is_some() {
+        if m != "GET" { send_err_json(mut stream, 405u32, "method not allowed", dl); return }
+        handle_sse(mut stream, conn, req.last_event_id.as_str())
+        return
+    }
+    if match_route("/ws", target).is_some() {
+        if m != "GET" { send_err_json(mut stream, 405u32, "method not allowed", dl); return }
+        handle_ws(mut stream, conn, req, secret, secure)
+        return
+    }
+    if target.starts_with("/static/") {
+        if m != "GET" { send_err_json(mut stream, 405u32, "method not allowed", dl); return }
+        let (path_only, _) = split_target(target)
+        let rel = path_only[8usize..path_only.len()]
+        let Some(safe_rel) = safe_static_path(rel) else {
+            send_err_json(mut stream, 400u32, "invalid static path", dl)
+            return
+        }
+        let mut full = String.from(static_dir)
+        full.push_str("/")
+        full.push_str(safe_rel.as_str())
+        match Fs.read_bytes(full.as_str()) {
+            Ok(data) => {
+                let etag = make_etag(data.as_slice())
+                let mut h = String.from("ETag: ")
+                h.push_str(etag.as_str())
+                h.push_str("\r\nCache-Control: public, max-age=3600\r\n")
+                let ct = mime_for_static(safe_rel.as_str())
+                if if_none_match_hit(req.if_none_match.as_str(), etag.as_str()) {
+                    send_resp(mut stream, 304u32, ct, h.as_str(), "".as_bytes(), dl)
+                } else {
+                    send_resp(mut stream, 200u32, ct, h.as_str(), data.as_slice(), dl)
+                }
+            }
+            Err(_) => { send_err_json(mut stream, 404u32, "static asset not found", dl) }
+        }
+        return
+    }
+    if let Some(params) = match_route("/attachments/:id:u32", target) {
+        if m != "GET" { send_err_json(mut stream, 405u32, "method not allowed", dl); return }
+        let Some(aid) = find_param_u32(params.as_slice(), "id") else {
+            send_err_json(mut stream, 404u32, "not found", dl); return
+        }
+        let mut found: Option<AttachRow> = None
+        match conn.prepare("SELECT id, orig_name, store_key, content_type, byte_len FROM attachments WHERE id = ?") {
+            Ok(st) => {
+                if st.bind_i64(1i32, aid.to_u64().to_i64()).is_ok() {
+                    match st.query(dl) {
+                        Ok(rr) => {
+                            if rr.row_count() == 1u32 {
+                                let id = match rr.cell_i64(0u32, 0u32) { Ok(v) => v, Err(_) => 0i64 }
+                                let orig_name = read_cell_str(rr, 0u32, 1u32, "")
+                                let store_key = read_cell_str(rr, 0u32, 2u32, "")
+                                let content_type = read_cell_str(rr, 0u32, 3u32, "application/octet-stream")
+                                let byte_len = match rr.cell_i64(0u32, 4u32) { Ok(v) => v, Err(_) => 0i64 }
+                                found = Some(AttachRow { id, orig_name, store_key, content_type, byte_len })
+                            }
+                            let _ = rr.free()
+                        }
+                        Err(_) => {}
+                    }
+                }
+                let _ = st.finalize()
+            }
+            Err(_) => {}
+        }
+        let Some(att) = found else { send_err_json(mut stream, 404u32, "attachment not found", dl); return }
+        let Some(safe_key) = safe_static_path(att.store_key.as_str()) else {
+            send_err_json(mut stream, 500u32, "corrupt attachment key", dl); return
+        }
+        let mut full = String.from(upload_dir)
+        full.push_str("/")
+        full.push_str(safe_key.as_str())
+        match Fs.read_bytes(full.as_str()) {
+            Ok(data) => {
+                let mut h = String.from("Content-Disposition: attachment; filename=\"")
+                h.push_str(att.orig_name.as_str())
+                h.push_str("\"\r\nCache-Control: private, no-store\r\n")
+                send_resp(mut stream, 200u32, att.content_type.as_str(), h.as_str(), data.as_slice(), dl)
+            }
+            Err(_) => { send_err_json(mut stream, 404u32, "attachment bytes missing", dl) }
+        }
+        return
+    }
+    if match_route("/", target).is_some() || match_route("/orders/new", target).is_some() {
+        if m != "GET" { send_err_json(mut stream, 405u32, "method not allowed", dl); return }
+        let Some(sess) = load_or_create_session(conn, req.cookie.as_str(), secret, boot_seq, dl) else {
+            send_err_json(mut stream, 503u32, "session store unavailable", dl); return
+        }
+        let Some(bal) = load_balance(conn, dl) else {
+            send_err_json(mut stream, 503u32, "database unavailable", dl); return
+        }
+        let orders = list_recent_orders(conn, dl)
+        if req.is_fragment {
+            let frag = render_home_fragment(bal, orders.as_slice(), sess)
+            let extra = if sess.is_new {
+                let mut h = String.from("Cache-Control: no-store\r\n")
+                let sc = session_cookie_header(sess.sid.as_str(), secure)
+                h.push_str(sc.as_str())
+                h
+            } else { String.from("Cache-Control: no-store\r\n") }
+            send_resp(mut stream, 200u32, "text/html; charset=utf-8", extra.as_str(), frag.as_bytes(), dl)
+        } else {
+            stream_home_page(mut stream, bal, orders.as_slice(), sess, secure, dl)
+        }
+        return
+    }
+    if let Some(params) = match_route("/items/:sku:u32", target) {
+        if m != "GET" { send_err_json(mut stream, 405u32, "method not allowed", dl); return }
+        let Some(sku) = find_param_u32(params.as_slice(), "sku") else {
+            send_err_json(mut stream, 404u32, "item not found", dl); return
+        }
+        if sku != SHOP_SKU { send_err_json(mut stream, 404u32, "item not found", dl); return }
+        let Some(bal) = load_balance(conn, dl) else {
+            send_err_json(mut stream, 503u32, "database unavailable", dl); return
+        }
+        let mut frag = String.from("<section class=\"card\"><h2>Item SKU 101</h2><p>Price: $15.00 · Stock: ")
+        push_i64_dec(mut frag, bal.stock)
+        frag.push_str("</p><p><a href=\"/#order-form\" data-slime-nav>Order this item</a></p></section>")
+        if req.is_fragment {
+            send_resp(mut stream, 200u32, "text/html; charset=utf-8", "Cache-Control: no-store\r\n", frag.as_bytes(), dl)
+        } else {
+            let mut html = page_head_html("Item 101 — Slime Shop")
+            html.push_str(frag.as_str())
+            html.push_str("</main></div></body></html>")
+            send_resp(mut stream, 200u32, "text/html; charset=utf-8", "Cache-Control: no-store\r\n", html.as_bytes(), dl)
+        }
+        return
+    }
+    if match_route("/session/rotate", target).is_some() {
+        if m != "POST" { send_err_json(mut stream, 405u32, "method not allowed", dl); return }
+        if !check_same_origin(req.origin.as_str(), req.referer.as_str(), req.host.as_str(), secure, false) {
+            send_err_json(mut stream, 403u32, "cross-origin request blocked", dl); return
+        }
+        let Some(old_sid) = get_cookie(req.cookie.as_str(), SESSION_COOKIE) else {
+            send_err_json(mut stream, 403u32, "missing session", dl); return
+        }
+        let Some(old_sess) = lookup_session(conn, old_sid.as_str(), dl) else {
+            send_err_json(mut stream, 403u32, "invalid session", dl); return
+        }
+        let fields = match parse_urlencoded_form(req.body.as_slice(), 4096usize, 8usize) {
+            Ok(f) => f,
+            Err(_) => Vec.new(),
+        }
+        let csrf_cand = match get_kv(fields.as_slice(), "csrf_token") {
+            Some(c) => c,
+            None => req.csrf_header.clone(),
+        }
+        if !verify_csrf_token(secret, old_sess.sid.as_str(), csrf_cand.as_str()) {
+            send_err_json(mut stream, 403u32, "invalid csrf token", dl); return
+        }
+        delete_session(conn, old_sess.sid.as_str(), dl)
+        let Some(fresh) = create_session(conn, secret, boot_seq, dl) else {
+            send_err_json(mut stream, 503u32, "session rotation failed", dl); return
+        }
+        let sc = session_cookie_header(fresh.sid.as_str(), secure)
+        send_redirect(mut stream, "/", sc.as_str(), req.is_fragment, dl)
+        return
+    }
+    if match_route("/orders", target).is_some() {
+        if m != "POST" { send_err_json(mut stream, 405u32, "method not allowed", dl); return }
+        if !check_same_origin(req.origin.as_str(), req.referer.as_str(), req.host.as_str(), secure, false) {
+            send_err_json(mut stream, 403u32, "cross-origin post rejected", dl); return
+        }
+        let wants_json = req.accept.contains("application/json") || req.content_type.contains("application/json")
+        let Some(sid) = get_cookie(req.cookie.as_str(), SESSION_COOKIE) else {
+            send_err_json(mut stream, 403u32, "missing session cookie", dl); return
+        }
+        let Some(sess) = lookup_session(conn, sid.as_str(), dl) else {
+            send_err_json(mut stream, 403u32, "invalid session cookie", dl); return
+        }
+        let mut id_raw = String.new()
+        let mut sku_raw = String.new()
+        let mut qty_raw = String.new()
+        let mut csrf_cand = req.csrf_header.clone()
+        if req.content_type.contains("application/json") {
+            let Some((i_s, s_s, q_s)) = parse_order_json_fields(req.body.as_slice()) else {
+                send_err_json(mut stream, 400u32, "malformed order json", dl); return
+            }
+            id_raw = i_s; sku_raw = s_s; qty_raw = q_s
+        } else {
+            let fields = match parse_urlencoded_form(req.body.as_slice(), 8192usize, 16usize) {
+                Ok(f) => f,
+                Err(_) => { send_err_json(mut stream, 400u32, "malformed form body", dl); return }
+            }
+            id_raw = match get_kv(fields.as_slice(), "id") { Some(v) => v, None => String.new() }
+            sku_raw = match get_kv(fields.as_slice(), "sku") { Some(v) => v, None => String.new() }
+            qty_raw = match get_kv(fields.as_slice(), "qty") { Some(v) => v, None => String.new() }
+            match get_kv(fields.as_slice(), "csrf_token") {
+                Some(v) => { csrf_cand = v }
+                None => {}
+            }
+        }
+        if !verify_csrf_token(secret, sess.sid.as_str(), csrf_cand.as_str()) {
+            send_err_json(mut stream, 403u32, "csrf verification failed", dl); return
+        }
+        let Some(bal) = load_balance(conn, dl) else {
+            send_err_json(mut stream, 503u32, "database unavailable", dl); return
+        }
+        let stock_u32 = if bal.stock < 0i64 { 0u32 } else { bal.stock.to_u64().to_u32() }
+        match validate_order_strings(id_raw.as_str(), sku_raw.as_str(), qty_raw.as_str(), stock_u32) {
+            Err(code) => {
+                if !set_session_flash(conn, sess.sid.as_str(), code, id_raw.as_str(), sku_raw.as_str(), qty_raw.as_str(), dl) {
+                    send_err_json(mut stream, 503u32, "session flash persist failed", dl)
+                    return
+                }
+                if wants_json {
+                    send_err_json(mut stream, 422u32, error_message(code), dl)
+                } else if req.is_fragment {
+                    let orders = list_recent_orders(conn, dl)
+                    let updated_sess = SessionRow {
+                        sid: sess.sid.clone(), csrf: sess.csrf.clone(), is_new: false,
+                        flash_code: code.to_u64().to_i64(),
+                        flash_id: id_raw, flash_sku: sku_raw, flash_qty: qty_raw,
+                    }
+                    let frag = render_home_fragment(bal, orders.as_slice(), updated_sess)
+                    send_resp(mut stream, 422u32, "text/html; charset=utf-8", "Cache-Control: no-store\r\n", frag.as_bytes(), dl)
+                } else {
+                    send_redirect(mut stream, "/#order-form", "", false, dl)
+                }
+                return
+            }
+            Ok(order) => {
+                let (st, receipt) = commit_order_tx(conn, order.id, order.sku, order.qty, dl)
+                if st == 200u32 || st == 201u32 {
+                    let _ = clear_session_flash(conn, sess.sid.as_str(), dl)
+                    if wants_json {
+                        send_json(mut stream, st, receipt.as_str(), "Cache-Control: no-store\r\n", dl)
+                    } else {
+                        let mut loc = String.from("/orders/")
+                        loc.push_u64_dec(order.id.to_u64())
+                        send_redirect(mut stream, loc.as_str(), "", req.is_fragment, dl)
+                    }
+                } else {
+                    send_err_json(mut stream, st, "order conflict or storage error", dl)
+                }
+                return
+            }
+        }
+    }
+    if let Some(params) = match_route("/orders/:id:u32/note", target) {
+        if m != "POST" { send_err_json(mut stream, 405u32, "method not allowed", dl); return }
+        if !check_same_origin(req.origin.as_str(), req.referer.as_str(), req.host.as_str(), secure, false) {
+            send_err_json(mut stream, 403u32, "cross-origin upload rejected", dl); return
+        }
+        let Some(oid) = find_param_u32(params.as_slice(), "id") else {
+            send_err_json(mut stream, 404u32, "order not found", dl); return
+        }
+        let Some(sid) = get_cookie(req.cookie.as_str(), SESSION_COOKIE) else {
+            send_err_json(mut stream, 403u32, "missing session cookie", dl); return
+        }
+        let Some(sess) = lookup_session(conn, sid.as_str(), dl) else {
+            send_err_json(mut stream, 403u32, "invalid session cookie", dl); return
+        }
+        if load_order(conn, oid, dl).is_none() {
+            send_err_json(mut stream, 404u32, "order not found", dl); return
+        }
+        let Some(boundary) = parse_multipart_boundary(req.content_type.as_str()) else {
+            send_err_json(mut stream, 400u32, "invalid multipart content-type", dl); return
+        }
+        let parts = match parse_multipart_form(req.body.as_slice(), boundary.as_str(), 8usize, 1024usize, MAX_UPLOAD_BYTES) {
+            Ok(p) => p,
+            Err(WebError.PayloadTooLarge) => { send_err_json(mut stream, 413u32, "upload exceeds 64 KiB", dl); return }
+            Err(WebError.InvalidFilename) => { send_err_json(mut stream, 400u32, "unsafe upload filename", dl); return }
+            Err(_) => { send_err_json(mut stream, 400u32, "malformed multipart upload", dl); return }
+        }
+        let mut csrf_cand = req.csrf_header.clone()
+        let mut file_idx: Option<usize> = None
+        let mut pi = 0usize
+        while pi < parts.len() {
+            if parts[pi].name.as_str() == "csrf_token" {
+                match str.from_utf8(parts[pi].data.as_slice()) {
+                    Ok(s) => { csrf_cand = s }
+                    Err(_) => {}
+                }
+            } else if parts[pi].name.as_str() == "file" {
+                file_idx = Some(pi)
+            }
+            pi = pi + 1usize
+        }
+        if !verify_csrf_token(secret, sess.sid.as_str(), csrf_cand.as_str()) {
+            send_err_json(mut stream, 403u32, "csrf verification failed", dl); return
+        }
+        let Some(fi) = file_idx else {
+            send_err_json(mut stream, 400u32, "missing file part", dl); return
+        }
+        let orig_name = parts[fi].filename.clone()
+        let part_ct = parts[fi].content_type.clone()
+        if orig_name.len() == 0usize || !is_allowed_upload_type(orig_name.as_str(), part_ct.as_str()) {
+            send_err_json(mut stream, 415u32, "unsupported upload type", dl); return
+        }
+        if !verify_upload_bytes(orig_name.as_str(), parts[fi].data.as_slice()) {
+            send_err_json(mut stream, 415u32, "upload content failed validation", dl); return
+        }
+        let digest = sha256(parts[fi].data.as_slice())
+        let mut store_key = bytes_to_hex(digest.bytes[0usize..16usize])
+        store_key.push_str(".bin")
+        let mut dest = String.from(upload_dir)
+        dest.push_str("/")
+        dest.push_str(store_key.as_str())
+        let _ = Fs.mkdir_p(upload_dir)
+        if Fs.write_atomic(dest.as_str(), parts[fi].data.as_slice()).is_err() {
+            send_err_json(mut stream, 503u32, "upload storage failed", dl); return
+        }
+        let safe_ct = if part_ct.len() > 0usize { part_ct.as_str() } else { "application/octet-stream" }
+        match conn.prepare("INSERT INTO attachments(order_id, orig_name, store_key, content_type, byte_len) VALUES (?, ?, ?, ?, ?)") {
+            Ok(st) => {
+                if st.bind_i64(1i32, oid.to_u64().to_i64()).is_ok() &&
+                    st.bind_text(2i32, orig_name.as_str()).is_ok() &&
+                    st.bind_text(3i32, store_key.as_str()).is_ok() &&
+                    st.bind_text(4i32, safe_ct).is_ok() &&
+                    st.bind_i64(5i32, parts[fi].data.len().to_u64().to_i64()).is_ok()
+                {
+                    let _ = st.exec(dl)
+                }
+                let _ = st.finalize()
+            }
+            Err(_) => {}
+        }
+        let mut loc = String.from("/orders/")
+        loc.push_u64_dec(oid.to_u64())
+        send_redirect(mut stream, loc.as_str(), "", req.is_fragment, dl)
+        return
+    }
+    if let Some(params) = match_route("/orders/:id:u32", target) {
+        if m != "GET" { send_err_json(mut stream, 405u32, "method not allowed", dl); return }
+        let Some(oid) = find_param_u32(params.as_slice(), "id") else {
+            send_err_json(mut stream, 404u32, "order not found", dl); return
+        }
+        let Some((ord, raw_json)) = load_order(conn, oid, dl) else {
+            send_err_json(mut stream, 404u32, "order not found", dl); return
+        }
+        if req.accept.contains("application/json") {
+            let etag = make_etag(raw_json.as_slice())
+            let mut h = String.from("ETag: ")
+            h.push_str(etag.as_str())
+            h.push_str("\r\nCache-Control: private, no-cache\r\n")
+            if if_none_match_hit(req.if_none_match.as_str(), etag.as_str()) {
+                send_resp(mut stream, 304u32, "application/json; charset=utf-8", h.as_str(), "".as_bytes(), dl)
+            } else {
+                send_resp(mut stream, 200u32, "application/json; charset=utf-8", h.as_str(), raw_json.as_slice(), dl)
+            }
+            return
+        }
+        let Some(sess) = load_or_create_session(conn, req.cookie.as_str(), secret, boot_seq, dl) else {
+            send_err_json(mut stream, 503u32, "session store unavailable", dl); return
+        }
+        let attaches = list_attachments(conn, oid, dl)
+        let frag = render_order_page(ord, attaches.as_slice(), sess.csrf.as_str())
+        let extra = if sess.is_new {
+            let mut h = String.from("Cache-Control: no-store\r\n")
+            let sc = session_cookie_header(sess.sid.as_str(), secure)
+            h.push_str(sc.as_str())
+            h
+        } else { String.from("Cache-Control: no-store\r\n") }
+        if req.is_fragment {
+            send_resp(mut stream, 200u32, "text/html; charset=utf-8", extra.as_str(), frag.as_bytes(), dl)
+        } else {
+            let mut html = page_head_html("Order Receipt — Slime Shop")
+            html.push_str(frag.as_str())
+            html.push_str("</main></div></body></html>")
+            send_resp(mut stream, 200u32, "text/html; charset=utf-8", extra.as_str(), html.as_bytes(), dl)
+        }
+        return
+    }
+    send_err_json(mut stream, 404u32, "route not found", dl)
+}
+
+fn parse_cli() -> (Config, String, String, String) uses { Process } {
+    let argc = Process.arg_count()
+    let mut cfg = Config { port: 0u32, secure_cookies: false, bad_arg: false }
+    let mut db_path = String.new()
+    let mut static_dir = String.from("static")
+    let mut upload_dir = String.from("uploads")
+    let mut i = 1u32
+    while i < argc {
+        let flag = Process.arg(i)
+        if flag == "--db" && i + 1u32 < argc {
+            db_path = Process.arg(i + 1u32)
+            i = i + 2u32
+        } else if flag == "--port" && i + 1u32 < argc {
+            match parse_u32_simple(Process.arg(i + 1u32).as_str()) {
+                Some(p) if p <= 65535u32 => { cfg.port = p }
+                _ => { cfg.bad_arg = true }
+            }
+            i = i + 2u32
+        } else if flag == "--static-dir" && i + 1u32 < argc {
+            static_dir = Process.arg(i + 1u32)
+            i = i + 2u32
+        } else if flag == "--upload-dir" && i + 1u32 < argc {
+            upload_dir = Process.arg(i + 1u32)
+            i = i + 2u32
+        } else if flag == "--secure-cookies" {
+            cfg.secure_cookies = true
+            i = i + 1u32
+        } else {
+            cfg.bad_arg = true
+            i = i + 1u32
+        }
+    }
+    (cfg, db_path, static_dir, upload_dir)
+}
+
+@on_cancel
+pub fn main() -> i32 uses { Process, Console, Clock, Net, Http, Ws, Db, Fs } {
+    Process.install_shutdown_signals()
+    let (cfg, db_path, static_dir, upload_dir) = parse_cli()
+    if cfg.bad_arg || db_path.len() == 0usize {
+        Console.eprintln("usage: shop_web_server --db <path> [--port <u16>] [--static-dir <rel>] [--upload-dir <rel>] [--secure-cookies]")
+        Process.exit(2i32)
+        return 2i32
+    }
+    let secret_hex = match Process.env("SLIME_WEB_SECRET") {
+        Some(v) => v,
+        None => {
+            Console.eprintln("SLIME_WEB_SECRET (64 hex chars, non-zero) is required")
+            Process.exit(2i32)
+            return 2i32
+        }
+    }
+    let Some(secret) = parse_secret_key32_hex(secret_hex.as_str()) else {
+        Console.eprintln("SLIME_WEB_SECRET must be 64 valid hex chars and non-zero")
+        Process.exit(2i32)
+        return 2i32
+    }
+    let Some(boot_seq) = init_db_and_bump_boot(db_path.as_str()) else {
+        Console.eprintln("failed to initialize database")
+        Process.exit(10i32)
+        return 10i32
+    }
+    let listener = match Net.tcp_listen(SockAddr.loopback(cfg.port)) {
+        Ok(l) => l,
+        Err(_) => {
+            Console.eprintln("failed to listen on loopback")
+            Process.exit(12i32)
+            return 12i32
+        }
+    }
+    match listener.local_addr() {
+        Ok(local) => { println(local.port()) }
+        Err(_) => { let _ = listener.close(); Process.exit(14i32); return 14i32 }
+    }
+    let openapi_doc = build_openapi_spec()
+    let done: Chan<u8> = Chan.bounded(MAX_CONNECTIONS.to_usize())
+    let mut active = 0u32
+    tasks(max: MAX_CONNECTIONS) {
+        while !Process.shutdown_requested() {
+            match listener.accept(Clock.deadline_after_ns(200000000u64)) {
+                Ok(pair) => {
+                    let (mut stream, _peer) = pair
+                    while active > 0u32 {
+                        match done.recv_state() {
+                            RecvState.Item(_) => { active = active - 1u32 }
+                            _ => { break }
+                        }
+                    }
+                    if active >= MAX_CONNECTIONS {
+                        let dl = Clock.deadline_after_ns(100000000u64)
+                        send_err_json(mut stream, 503u32, "server busy", dl)
+                        let _ = stream.shutdown_write()
+                        let _ = stream.close()
+                    } else {
+                        active = active + 1u32
+                        let db_v = db_path.as_str()
+                        let st_v = static_dir.as_str()
+                        let up_v = upload_dir.as_str()
+                        let oa_v = openapi_doc.as_str()
+                        let sec_c = cfg.secure_cookies
+                        let secret_c = secret
+                        spawn {
+                            let cdl = Clock.deadline_after_ns(DB_DEADLINE_NS)
+                            match Db.open(db_v, cdl) {
+                                Ok(conn) => {
+                                    dispatch(mut stream, conn, secret_c, boot_seq, st_v, up_v, sec_c, oa_v, Process.shutdown_requested())
+                                    let _ = conn.close()
+                                }
+                                Err(_) => {
+                                    send_err_json(mut stream, 503u32, "database busy", cdl)
+                                }
+                            }
+                            let _ = stream.shutdown_write()
+                            let _ = stream.close()
+                            let _ = done.try_send_owned(1u8)
+                        }
+                    }
+                }
+                Err(e) => {
+                    if e != IoError.TimedOut && e != IoError.WouldBlock { break }
+                }
+            }
+        }
+    }
+    done.close()
+    let _ = listener.close()
+    0i32
+}

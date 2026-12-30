@@ -1,0 +1,118 @@
+//! Shared Slime Shop web validation and pricing rules compiled to BOTH
+//! the native SSR server and the browser WebAssembly progressive-enhancement bundle.
+
+pub const SHOP_SKU: u32 = 101u32
+pub const SHOP_PRICE_CENTS: u64 = 1500u64
+pub const SHOP_OPENING_STOCK: u32 = 10u32
+
+// Validation result bitmask/codes shared between native SSR and browser Wasm.
+pub const ERR_NONE: u32 = 0u32
+pub const ERR_ID_REQUIRED: u32 = 1u32
+pub const ERR_ID_INVALID: u32 = 2u32
+pub const ERR_SKU_UNKNOWN: u32 = 3u32
+pub const ERR_QTY_REQUIRED: u32 = 4u32
+pub const ERR_QTY_INVALID: u32 = 5u32
+pub const ERR_QTY_LIMIT: u32 = 6u32
+pub const ERR_OVERFLOW: u32 = 7u32
+
+/// Validates order fields `(id, sku, qty)` identically on client (Wasm) and server (native).
+/// Returns `0` when valid or one of `ERR_*` codes above.
+@no_alloc
+@export("shop_validate_order_code")
+pub fn shop_validate_order_code(id: u32, sku: u32, qty: u32, available_stock: u32) -> u32 {
+    if id == 0u32 { return ERR_ID_INVALID }
+    if sku != SHOP_SKU { return ERR_SKU_UNKNOWN }
+    if qty == 0u32 { return ERR_QTY_INVALID }
+    if qty > available_stock { return ERR_QTY_LIMIT }
+    ERR_NONE
+}
+
+/// Computes order total in cents with overflow guard. Returns `0` on invalid SKU/qty/overflow.
+@no_alloc
+@export("shop_quote_cents")
+pub fn shop_quote_cents(sku: u32, qty: u32) -> u64 {
+    if sku != SHOP_SKU || qty == 0u32 { return 0u64 }
+    let max_qty = 18446744073709551615u64 / SHOP_PRICE_CENTS
+    let q = qty.to_u64()
+    if q > max_qty { return 0u64 }
+    q * SHOP_PRICE_CENTS
+}
+
+@no_alloc
+@export("shop_remaining_stock")
+pub fn shop_remaining_stock(available_stock: u32, qty: u32) -> u32 {
+    if qty > available_stock { return available_stock }
+    available_stock - qty
+}
+
+pub fn parse_positive_u32(raw: str) -> Result<u32, u32> {
+    let b = raw.as_bytes()
+    if b.len() == 0usize { return Err(ERR_ID_REQUIRED) }
+    if b.len() > 10usize { return Err(ERR_ID_INVALID) }
+    if b.len() > 1usize && b[0] == 48u8 { return Err(ERR_ID_INVALID) }
+    let mut acc = 0u64
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return Err(ERR_ID_INVALID) }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+        if acc > 4294967295u64 { return Err(ERR_ID_INVALID) }
+        i = i + 1usize
+    }
+    if acc == 0u64 { return Err(ERR_ID_INVALID) }
+    Ok(acc.to_u32())
+}
+
+@copy
+pub struct ValidOrder {
+    pub id: u32,
+    pub sku: u32,
+    pub qty: u32,
+    pub total_cents: u64,
+}
+
+/// Validates raw form strings (`id`, `sku`, `qty`) against `available_stock`.
+pub fn validate_order_strings(id_raw: str, sku_raw: str, qty_raw: str, available_stock: u32) -> Result<ValidOrder, u32> {
+    if id_raw.len() == 0usize { return Err(ERR_ID_REQUIRED) }
+    let id = parse_positive_u32(id_raw)?
+    let sku = match parse_positive_u32(sku_raw) {
+        Ok(v) => v,
+        Err(_) => { return Err(ERR_SKU_UNKNOWN) }
+    }
+    if qty_raw.len() == 0usize { return Err(ERR_QTY_REQUIRED) }
+    let qty = match parse_positive_u32(qty_raw) {
+        Ok(v) => v,
+        Err(_) => { return Err(ERR_QTY_INVALID) }
+    }
+    let code = shop_validate_order_code(id, sku, qty, available_stock)
+    if code != ERR_NONE { return Err(code) }
+    let total = shop_quote_cents(sku, qty)
+    if total == 0u64 { return Err(ERR_OVERFLOW) }
+    Ok(ValidOrder { id, sku, qty, total_cents: total })
+}
+
+pub fn error_message(code: u32) -> str {
+    if code == ERR_ID_REQUIRED { return "Order ID is required." }
+    if code == ERR_ID_INVALID { return "Order ID must be a positive integer (1..4294967295)." }
+    if code == ERR_SKU_UNKNOWN { return "Unknown SKU (expected 101)." }
+    if code == ERR_QTY_REQUIRED { return "Quantity is required." }
+    if code == ERR_QTY_INVALID { return "Quantity must be a positive integer." }
+    if code == ERR_QTY_LIMIT { return "Requested quantity exceeds available stock." }
+    if code == ERR_OVERFLOW { return "Order total overflowed." }
+    "Invalid order."
+}
+
+test "shared order validation and quote parity" {
+    assert shop_validate_order_code(1u32, 101u32, 3u32, 10u32) == ERR_NONE
+    assert shop_validate_order_code(0u32, 101u32, 3u32, 10u32) == ERR_ID_INVALID
+    assert shop_validate_order_code(1u32, 999u32, 3u32, 10u32) == ERR_SKU_UNKNOWN
+    assert shop_validate_order_code(1u32, 101u32, 0u32, 10u32) == ERR_QTY_INVALID
+    assert shop_validate_order_code(1u32, 101u32, 11u32, 10u32) == ERR_QTY_LIMIT
+    assert shop_quote_cents(101u32, 3u32) == 4500u64
+    assert shop_quote_cents(999u32, 3u32) == 0u64
+    assert shop_remaining_stock(10u32, 3u32) == 7u32
+    assert shop_remaining_stock(2u32, 5u32) == 2u32
+    assert validate_order_strings("7", "101", "2", 10u32).is_ok()
+    assert validate_order_strings("01", "101", "2", 10u32).is_err()
+    assert validate_order_strings("", "101", "2", 10u32) == Err(ERR_ID_REQUIRED)
+}
