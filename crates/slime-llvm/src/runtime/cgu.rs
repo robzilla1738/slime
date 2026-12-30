@@ -1,7 +1,6 @@
 //! Deterministic, package-aware LLVM IR partitioner for parallel native codegen
 //! and per-unit incremental object caching without requiring `llvm-split`.
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 use crate::emit::CodegenError;
 
@@ -228,9 +227,9 @@ pub fn partition_module_ir(
     // cannot hijack libc or runtime symbols across codegen units.
     let mut taken: BTreeSet<String> = globals
         .iter()
-        .map(|g| g.name.to_owned())
-        .chain(declares.iter().map(|d| d.name.to_owned()))
-        .chain(functions.iter().map(|f| f.name.to_owned()))
+        .map(|g| unquote_symbol(g.name).to_owned())
+        .chain(declares.iter().map(|d| unquote_symbol(d.name).to_owned()))
+        .chain(functions.iter().map(|f| unquote_symbol(f.name).to_owned()))
         .collect();
     let mut renames: BTreeMap<&str, String> = BTreeMap::new();
     for (fi, f) in functions.iter().enumerate() {
@@ -287,7 +286,7 @@ pub fn partition_module_ir(
         }
         for decl in &declares {
             if unit_refs[u].contains(decl.name) {
-                out.push_str(decl.line);
+                out.push_str(&rewrite_symbols(decl.line, &renames));
                 out.push('\n');
             }
         }
@@ -314,7 +313,8 @@ pub fn partition_module_ir(
             out.push('\n');
         }
         for line in &trailer_lines {
-            let _ = writeln!(out, "{line}");
+            out.push_str(&rewrite_symbols(line, &renames));
+            out.push('\n');
         }
         units.push(out);
     }
@@ -475,18 +475,24 @@ fn rewrite_symbols<'a>(
     }
 }
 
-fn allocate_promoted_name(name: &str, taken: &mut BTreeSet<String>) -> String {
-    let (quote, raw) = name
-        .strip_prefix('"')
+fn unquote_symbol(name: &str) -> &str {
+    name.strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
-        .map_or(("", name), |inner| ("\"", inner));
-    let mut candidate = format!("{quote}__slime_cgu_{raw}{quote}");
+        .unwrap_or(name)
+}
+
+fn allocate_promoted_name(name: &str, taken: &mut BTreeSet<String>) -> String {
+    let (quote, raw) = match name.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        Some(inner) => ("\"", inner),
+        None => ("", name),
+    };
+    let mut mangled = format!("__slime_cgu_{raw}");
     let mut suffix = 1usize;
-    while !taken.insert(candidate.clone()) {
-        candidate = format!("{quote}__slime_cgu_{suffix}_{raw}{quote}");
+    while !taken.insert(mangled.clone()) {
+        mangled = format!("__slime_cgu_{suffix}_{raw}");
         suffix += 1;
     }
-    candidate
+    format!("{quote}{mangled}{quote}")
 }
 
 fn replace_linkage(line: &str, old: &str, new: &str) -> Option<String> {
@@ -609,6 +615,7 @@ fn parse_llvm_type_len(s: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
 
     #[test]
     fn auto_units_keeps_tiny_modules_single_unit_and_splits_large_ones() {
@@ -735,5 +742,55 @@ attributes #0 = { \"target-cpu\"=\"x86-64\" }\n";
             // Existing user symbol `@__slime_cgu_send` must not collide with promoted `@send`.
             assert!(joined.contains("@__slime_cgu___slime_cgu_send("), "{joined}");
         }
+    }
+
+    #[test]
+    fn quoted_and_unquoted_promoted_names_share_collision_set_and_rewrite_trailers_and_decls() {
+        let ir = "\
+target triple = \"x86_64-unknown-linux-gnu\"
+
+declare void @ext_fn() personality ptr @send
+
+define internal void @\"1_send\"() {
+  ret void
+}
+
+define internal void @send() {
+  ret void
+}
+
+define internal void @__slime_cgu_send() {
+  ret void
+}
+
+define void @main() {
+  call void @ext_fn()
+  call void @\"1_send\"()
+  call void @send()
+  call void @__slime_cgu_send()
+  ret void
+}
+
+!0 = !{ptr @send}
+";
+        let units = partition_module_ir(ir, 4, false)
+            .expect("partition")
+            .expect("units");
+        let joined = units.join("\n");
+        let def_names: BTreeSet<&str> = joined
+            .lines()
+            .filter_map(|line| {
+                let rest = line.strip_prefix("define ")?;
+                let after_at = rest.split_once('@')?.1;
+                let end = after_at.find('(')?;
+                Some(unquote_symbol(&after_at[..end]))
+            })
+            .collect();
+        assert_eq!(def_names.len(), 4, "colliding defs in:\n{joined}");
+        assert!(def_names.contains("main"));
+        assert!(!joined.contains("!0 = !{ptr @send}"), "{joined}");
+        assert!(joined.contains("!0 = !{ptr @__slime_cgu_"), "{joined}");
+        assert!(!joined.contains("personality ptr @send"), "{joined}");
+        assert!(joined.contains("personality ptr @__slime_cgu_"), "{joined}");
     }
 }

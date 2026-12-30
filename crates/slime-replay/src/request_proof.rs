@@ -2293,7 +2293,7 @@ fn reduce_optional_gets(
     let mut ids = BTreeMap::new();
     let mut net_handles = BTreeMap::new();
     let mut open_net = BTreeSet::new();
-    let mut open_other = BTreeMap::<LogicalHandle, usize>::new();
+    let mut open_other = BTreeMap::<LogicalHandle, BTreeMap<&str, usize>>::new();
     for event in &archive.events {
         if event.kind == RunEventKind::RecordGap {
             return archive.clone();
@@ -2307,24 +2307,44 @@ fn reduce_optional_gets(
         if event.kind == HandleOpen {
             if kind == Some("NetConn") {
                 open_net.insert(handle);
-            } else if is_other {
-                *open_other.entry(handle).or_insert(0usize) += 1;
+            } else if let Some(other) = kind {
+                *open_other
+                    .entry(handle)
+                    .or_default()
+                    .entry(other)
+                    .or_insert(0usize) += 1;
             }
         }
-        // Separate handle tables reuse (gen, slot). Ignore events provably
-        // scoped to another open family (DbConn/DbStmt/DbTx); keep any event
-        // that is NetConn-typed, occurs while that NetConn is open, or is
-        // unattributed outside another family's lifetime.
-        if is_net || (!is_other && (open_net.contains(&handle) || !open_other.contains_key(&handle))) {
+        // Separate handle tables reuse (gen, slot). Only ignore events provably
+        // scoped to another open family (DbConn/DbStmt/DbTx) — either via
+        // `handle_kind != "NetConn"` or DB-specific event/payload fields from
+        // `slime-rt-record` — never an unattributed event while `DbConn` is open.
+        let is_db_event = matches!(
+            event.kind,
+            RunEventKind::TxPrestate | RunEventKind::TxCommitIntent | RunEventKind::TxOutcome
+        ) || (event.kind == RunEventKind::CapCall
+            && event.payload.get("stmt").is_some()
+            && event.payload.get("tx").is_some()
+            && event.payload.get("db_err").is_some());
+        let is_proven_other = is_other
+            || (!open_net.contains(&handle)
+                && open_other.contains_key(&handle)
+                && is_db_event);
+        if is_net || !is_proven_other {
             *net_handles.entry(handle).or_insert(0usize) += 1;
         }
         if event.kind == HandleClose {
             if kind == Some("NetConn") {
                 open_net.remove(&handle);
-            } else if is_other {
-                if let Some(depth) = open_other.get_mut(&handle) {
-                    *depth -= 1;
-                    if *depth == 0 {
+            } else if let Some(other) = kind {
+                if let Some(families) = open_other.get_mut(&handle) {
+                    if let Some(depth) = families.get_mut(other) {
+                        *depth -= 1;
+                        if *depth == 0 {
+                            families.remove(other);
+                        }
+                    }
+                    if families.is_empty() {
                         open_other.remove(&handle);
                     }
                 }

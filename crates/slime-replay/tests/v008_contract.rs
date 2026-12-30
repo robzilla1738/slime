@@ -452,6 +452,12 @@ fn optional_gets_require_an_explicit_successful_route_and_complete_socket() -> R
     // while keeping the DbStmt events and still refusing ambiguous/orphan CapCalls.
     let db_stmt = Json::obj([("handle_kind", Json::s("DbStmt"))]);
     let net_conn = Json::obj([("handle_kind", Json::s("NetConn"))]);
+    let db_conn = Json::obj([("handle_kind", Json::s("DbConn"))]);
+    let db_call = Json::obj([
+        ("stmt", Json::Int(4294967298)),
+        ("tx", Json::Int(0)),
+        ("db_err", Json::Int(0)),
+    ]);
     let make_ev = |seq, req: &str, kind, slot, payload| RequestEvent {
         seq,
         request_id: req.into(),
@@ -467,8 +473,8 @@ fn optional_gets_require_an_explicit_successful_route_and_complete_socket() -> R
         header: RequestHeader::default(),
         events: vec![
             make_ev(1, "native", HandleOpen, 2, db_stmt.clone()),
-            make_ev(2, "native", RunEventKind::CapCall, 2, Json::Null),
-            make_ev(3, "native", HandleClose, 2, db_stmt),
+            make_ev(2, "native", RunEventKind::CapCall, 2, db_call.clone()),
+            make_ev(3, "native", HandleClose, 2, db_stmt.clone()),
             make_ev(4, "", HandleOpen, 2, net_conn.clone()),
             make_ev(
                 5,
@@ -488,13 +494,50 @@ fn optional_gets_require_an_explicit_successful_route_and_complete_socket() -> R
                 2,
                 Json::obj([("body", Json::s("{}")), ("status", Json::Int(200))]),
             ),
-            make_ev(7, "ready", HandleClose, 2, net_conn),
+            make_ev(7, "ready", HandleClose, 2, net_conn.clone()),
         ],
         truncated_tail: false,
         torn_at_byte: None,
     };
     let reduced_mixed = preserve_contract_causal_requests(&mixed, &contract);
     assert_eq!(reduced_mixed.events, mixed.events[..3]);
+
+    // An orphan unattributed CapCall sharing (1, 2) blocks pruning even while DbConn is open.
+    let mut with_open_db = mixed.clone();
+    with_open_db
+        .events
+        .insert(0, make_ev(0, "native", HandleOpen, 2, db_conn.clone()));
+    with_open_db
+        .events
+        .push(make_ev(8, "native", RunEventKind::CapCall, 2, Json::Null));
+    with_open_db
+        .events
+        .push(make_ev(9, "native", HandleClose, 2, db_conn.clone()));
+    assert_eq!(
+        preserve_contract_causal_requests(&with_open_db, &contract).events,
+        with_open_db.events
+    );
+
+    // Mismatched HandleClose(DbConn) must not drop an open DbStmt lifetime.
+    let mismatched_close = RequestArchive {
+        header: RequestHeader::default(),
+        events: vec![
+            make_ev(1, "native", HandleOpen, 2, db_stmt.clone()),
+            make_ev(2, "native", HandleClose, 2, db_conn),
+            make_ev(3, "native", RunEventKind::CapCall, 2, db_call),
+            make_ev(4, "native", HandleClose, 2, db_stmt),
+            mixed.events[3].clone(),
+            mixed.events[4].clone(),
+            mixed.events[5].clone(),
+            mixed.events[6].clone(),
+        ],
+        truncated_tail: false,
+        torn_at_byte: None,
+    };
+    assert_eq!(
+        preserve_contract_causal_requests(&mismatched_close, &contract).events,
+        mismatched_close.events[..4]
+    );
 
     // An orphan unattributed CapCall sharing (1, 2) outside DbStmt blocks pruning.
     mixed.events.push(make_ev(8, "native", RunEventKind::CapCall, 2, Json::Null));
