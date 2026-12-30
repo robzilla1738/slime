@@ -667,18 +667,6 @@
     "docs/v0.1.0/evidence/orders/V02"
    ]
   },
-  "W07": {
-   "agent": "w07-builder",
-   "branch": "v0.1.0/work/W07-update-a-running-program",
-   "since": "2026-12-30T20:48:27Z",
-   "until": "2026-12-31T08:48:27Z",
-   "writes": [
-    "Cargo.lock",
-    "Cargo.toml",
-    "crates/slime-live",
-    "docs/v0.1.0/evidence/orders/W07"
-   ]
-  },
   "X04": {
    "agent": "x04-builder",
    "branch": "v0.1.0/work/X04-use-the-same-core-on-phones",
@@ -988,5 +976,20 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "W07": {
+   "agent": "w07-builder",
+   "branch": "v0.1.0/work/W07-update-a-running-program",
+   "commit": "c5b6fcb8381422c4496dd433c7eb7d3ec4c08b11",
+   "evidence": "docs/v0.1.0/evidence/orders/W07/README.md",
+   "since": "2026-12-30T20:48:27Z",
+   "submitted": "2026-12-30T21:35:14Z",
+   "writes": [
+    "Cargo.lock",
+    "Cargo.toml",
+    "crates/slime-live",
+    "docs/v0.1.0/evidence/orders/W07"
+   ]
+  }
+ }
 }
