@@ -1542,7 +1542,7 @@ fn invoke_on_host(
         if let Some(eid) = func.extern_c {
             if let Some(ext) = module.extern_fns.iter().find(|e| e.id == eid) {
                 return Err(CraneliftError::Compile(format!(
-                    "extern \"c\" symbol `{}` requires a shared library path for Cranelift JIT",
+                    "E_JIT_SHARED_LIBRARY: extern \"c\" symbol `{}` requires a shared library path for Cranelift JIT",
                     ext.symbol
                 )));
             }
@@ -1787,154 +1787,10 @@ pub(crate) fn build_host_isa(options: &JitOptions) -> Result<OwnedTargetIsa, Cra
 }
 
 fn collect_referenced_externs(module: &Module) -> std::collections::HashSet<slime_mir::ExternFnId> {
-    use slime_mir::{Operand, Rvalue, Statement, Terminator};
-    let mut referenced_fns = std::collections::HashSet::new();
-    let mut mark_fid = |fid: FuncId| {
-        referenced_fns.insert(fid);
-    };
-    let mark_op = |op: &Operand, mark: &mut dyn FnMut(FuncId)| {
-        if let Operand::FuncRef(fid) = op {
-            mark(*fid);
-        }
-    };
-    for &ep in &module.entry_points {
-        mark_fid(ep);
-    }
-    for vt in &module.vtables {
-        if let Some(d) = vt.drop_fn {
-            mark_fid(d);
-        }
-        for &m in &vt.methods {
-            mark_fid(m);
-        }
-    }
-    for f in &module.functions {
-        if let Some(intr) = &f.intrinsic {
-            match intr {
-                slime_mir::MirIntrinsic::SharedDrop { drop_fn: Some(fid), .. }
-                | slime_mir::MirIntrinsic::LockWith { callback: fid, .. } => mark_fid(*fid),
-                slime_mir::MirIntrinsic::TaskScopeRun { tasks, on_cancel } => {
-                    for &fid in tasks.iter().chain(on_cancel.iter()) {
-                        mark_fid(fid);
-                    }
-                }
-                slime_mir::MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
-                    mark_fid(*task_fn);
-                    if let Some(fid) = on_cancel {
-                        mark_fid(*fid);
-                    }
-                    if let Some(fid) = discard {
-                        mark_fid(*fid);
-                    }
-                }
-                slime_mir::MirIntrinsic::ParForReduce { map_leaf, merge, .. } => {
-                    mark_fid(*map_leaf);
-                    mark_fid(*merge);
-                }
-                _ => {}
-            }
-        }
-        for cleanups in f.call_cleanup.values() {
-            for &(_, fid) in cleanups {
-                mark_fid(fid);
-            }
-        }
-        for block in &f.blocks {
-            for stmt in &block.stmts {
-                match stmt {
-                    Statement::Assign { rvalue, .. } => match rvalue {
-                        Rvalue::Use(op)
-                        | Rvalue::TableInsert { value: op, .. }
-                        | Rvalue::TableTryInsert { value: op, .. }
-                        | Rvalue::ColumnsTryPush { value: op, .. }
-                        | Rvalue::TableNew { capacity: op, .. }
-                        | Rvalue::ColumnsNew { capacity: op, .. }
-                        | Rvalue::Alloc { count: op, .. }
-                        | Rvalue::UnaryOp { operand: op, .. }
-                        | Rvalue::Cast { operand: op, .. }
-                        | Rvalue::TableContains { handle: op, .. }
-                        | Rvalue::TableGet { handle: op, .. }
-                        | Rvalue::TableGetMut { handle: op, .. }
-                        | Rvalue::TableGetAt { dense_index: op, .. }
-                        | Rvalue::TableHandleAt { dense_index: op, .. }
-                        | Rvalue::ColumnsGetAt { index: op, .. } => mark_op(op, &mut mark_fid),
-                        Rvalue::BinaryOp { lhs, rhs, .. }
-                        | Rvalue::Subslice { start: lhs, end: rhs, .. } => {
-                            mark_op(lhs, &mut mark_fid);
-                            mark_op(rhs, &mut mark_fid);
-                        }
-                        Rvalue::Aggregate { operands, .. } => {
-                            for op in operands {
-                                mark_op(op, &mut mark_fid);
-                            }
-                        }
-                        _ => {}
-                    },
-                    Statement::WriteGlobal { value: op, .. }
-                    | Statement::TableReserve { additional: op, .. }
-                    | Statement::ColumnsReserve { additional: op, .. }
-                    | Statement::ColumnsPush { value: op, .. }
-                    | Statement::TableRemove { handle: op, .. }
-                    | Statement::TableSwapRemove { handle: op, .. }
-                    | Statement::Assert { cond: op, .. } => mark_op(op, &mut mark_fid),
-                    Statement::TableSet { handle, value, .. }
-                    | Statement::TableSetAt { dense_index: handle, value, .. }
-                    | Statement::ColumnsSetAt { index: handle, value, .. } => {
-                        mark_op(handle, &mut mark_fid);
-                        mark_op(value, &mut mark_fid);
-                    }
-                    Statement::TableRetainMut { callback, extra_args, .. }
-                    | Statement::TableForEachPairMut { callback, extra_args, .. }
-                    | Statement::ColumnsRetainMut { callback, extra_args, .. }
-                    | Statement::ColumnsWithAt { callback, extra_args, .. } => {
-                        mark_fid(*callback);
-                        for op in extra_args {
-                            mark_op(op, &mut mark_fid);
-                        }
-                    }
-                    Statement::TablePairMut { handle_a, handle_b, callback, extra_args, .. } => {
-                        mark_op(handle_a, &mut mark_fid);
-                        mark_op(handle_b, &mut mark_fid);
-                        mark_fid(*callback);
-                        for op in extra_args {
-                            mark_op(op, &mut mark_fid);
-                        }
-                    }
-                    Statement::CapabilityCall { args, .. } => {
-                        for op in args {
-                            mark_op(op, &mut mark_fid);
-                        }
-                    }
-                    Statement::Print { value: Some(op), .. } => mark_op(op, &mut mark_fid),
-                    Statement::ColumnsClear { .. }
-                    | Statement::ColumnsPop { .. }
-                    | Statement::ColumnsRemove { .. }
-                    | Statement::ColumnsSwapRemove { .. }
-                    | Statement::Swap { .. }
-                    | Statement::Print { value: None, .. }
-                    | Statement::Drop { .. }
-                    | Statement::StorageLive { .. }
-                    | Statement::StorageDead { .. }
-                    | Statement::Nop { .. } => {}
-                }
-            }
-            match &block.terminator {
-                Terminator::Call { callee, args, .. } => {
-                    mark_op(callee, &mut mark_fid);
-                    for op in args {
-                        mark_op(op, &mut mark_fid);
-                    }
-                }
-                Terminator::Branch { cond, .. } => mark_op(cond, &mut mark_fid),
-                Terminator::SwitchInt { discr, .. } => mark_op(discr, &mut mark_fid),
-                Terminator::Return { value, .. } => mark_op(value, &mut mark_fid),
-                Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
-            }
-        }
-    }
+    let reachable = slime_mir::ops::collect_reachable_functions(module);
     let mut used = std::collections::HashSet::new();
     for f in &module.functions {
-        if !referenced_fns.contains(&f.id) {
+        if !reachable.contains(&f.id) {
             continue;
         }
         if let Some(eid) = f.extern_c {
@@ -1967,7 +1823,7 @@ fn new_jit_module_with_externs(
         }
         let lib_path = ext.library.as_deref().ok_or_else(|| {
             CraneliftError::Compile(format!(
-                "extern \"c\" symbol `{}` requires a shared library path for Cranelift JIT",
+                "E_JIT_SHARED_LIBRARY: extern \"c\" symbol `{}` requires a shared library path for Cranelift JIT",
                 ext.symbol
             ))
         })?;

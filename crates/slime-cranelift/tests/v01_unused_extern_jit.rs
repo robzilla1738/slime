@@ -74,6 +74,42 @@ fn uncalled_extern_c_stub_compiles_and_runs_in_jit() {
     assert_eq!(out, Value::I32(42));
 }
 
+fn build_module_with_dead_extern_caller() -> Module {
+    let span = Span::synthetic();
+    let mut m = build_module_with_extern(false);
+    let mut dead = Function::new("dead_helper", Type::I32, span);
+    dead.id = FuncId(2);
+    dead.is_pub = true; // even `pub` dead helper must not poison JIT when entry_points=[main]
+    let db = dead.add_block();
+    let dst = dead.add_local("_r", Type::U32, true, span);
+    let done = dead.add_block();
+    dead.block_mut(db).set_term(Terminator::Call {
+        callee: Operand::FuncRef(FuncId(0)),
+        args: vec![Operand::Const(ConstValue::U64(0))],
+        dst: Some(Place::local(dst)),
+        next: done,
+        span,
+    });
+    dead.block_mut(done).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::I32(99)),
+        span,
+    });
+    m.functions.push(dead);
+    verify_module(&m).expect("verify module");
+    m
+}
+
+#[test]
+fn dead_helper_calling_unbacked_extern_compiles_and_runs_in_jit() {
+    let m = build_module_with_dead_extern_caller();
+    let mut jit = LiveSession::new(m, JitOptions::default())
+        .expect("dead helper calling unbacked extern must not block JIT compilation");
+    let out = jit
+        .call_by_name("main", vec![])
+        .expect("main should run in JIT");
+    assert_eq!(out, Value::I32(42));
+}
+
 #[test]
 fn called_extern_c_stub_without_library_still_rejected_in_jit() {
     let m = build_module_with_extern(true);
@@ -82,7 +118,8 @@ fn called_extern_c_stub_without_library_still_rejected_in_jit() {
         .expect("called extern without library must fail JIT startup");
     let msg = err.to_string();
     assert!(
-        msg.contains("requires a shared library path for Cranelift JIT"),
+        msg.contains("E_JIT_SHARED_LIBRARY")
+            && msg.contains("requires a shared library path for Cranelift JIT"),
         "unexpected error: {msg}"
     );
 }

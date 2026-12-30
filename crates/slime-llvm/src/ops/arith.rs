@@ -63,13 +63,16 @@ impl<'a> FnEmitter<'a> {
     }
 
     pub(crate) fn emit_binop(&mut self, op: BinOp, lt: &Type, l: &str, r: &str) -> Result<String, CodegenError> {
-        if let Some(res) = self.emit_simple_binop(op, lt, l, r) {
-            return Ok(res);
-        }
         let lty = llvm_type(self.m, lt);
         let signed = lt.is_signed_int();
         let out = self.next_tmp();
-        Ok(match op {
+        Ok(slime_mir::dispatch_binop!(
+            op,
+            simple => {
+                return self
+                    .emit_simple_binop(op, lt, l, r)
+                    .ok_or_else(|| CodegenError::new(format!("invalid simple binop {op:?} on {lt:?}")));
+            },
             BinOp::CheckedDiv | BinOp::CheckedRem => {
                 let is_z = self.next_tmp();
                 let bad_z = self.next_lbl("div0");
@@ -404,9 +407,8 @@ impl<'a> FnEmitter<'a> {
                 let p = if op == BinOp::Eq { "eq" } else { "ne" };
                 let _ = writeln!(self.out, "  {} = icmp {} {} {}, {}", out, p, lty, l, r);
                 out
-            }
-            other => return Err(CodegenError::new(format!("unsupported complex binop {other:?}"))),
-        })
+            },
+        ))
     }
 
     pub(crate) fn ext_f32(&mut self, lty: &str, vec: &str, idx: usize) -> String {
@@ -427,12 +429,15 @@ impl<'a> FnEmitter<'a> {
     }
 
     pub(crate) fn emit_unop(&mut self, op: UnOp, t: &Type, v: &str) -> Result<String, CodegenError> {
-        if let Some(res) = self.emit_simple_unop(op, t, v) {
-            return Ok(res);
-        }
         let lty = llvm_type(self.m, t);
         let out = self.next_tmp();
-        Ok(match op {
+        Ok(slime_mir::dispatch_unop!(
+            op,
+            simple => {
+                return self
+                    .emit_simple_unop(op, t, v)
+                    .ok_or_else(|| CodegenError::new(format!("invalid simple unop {op:?} on {t:?}")));
+            },
             UnOp::VecNeg => {
                 let n = t.vec_len().ok_or_else(|| CodegenError::new("expected vector type"))?;
                 let mut acc = "undef".to_string();
@@ -489,9 +494,8 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "{}:", l_done);
                 let _ = writeln!(self.out, "  {} = phi {} [ zeroinitializer, %{} ], [ {}, %{} ]", out, lty, l_z, acc, l_nz);
                 out
-            }
-            other => return Err(CodegenError::new(format!("unsupported complex unop {other:?}"))),
-        })
+            },
+        ))
     }
 
     /// Exact IEEE-754 power-of-two scale fold for checked float->signed-int casts:
@@ -582,11 +586,14 @@ impl<'a> FnEmitter<'a> {
     }
 
     pub(crate) fn emit_cast(&mut self, kind: CastKind, v: &str) -> Result<String, CodegenError> {
-        if let Some(res) = self.emit_simple_cast(kind, v) {
-            return Ok(res);
-        }
         let out = self.next_tmp();
-        Ok(match kind {
+        Ok(slime_mir::dispatch_cast!(
+            kind,
+            simple => {
+                return self
+                    .emit_simple_cast(kind, v)
+                    .ok_or_else(|| CodegenError::new(format!("invalid simple cast {kind:?}")));
+            },
             CastKind::F32ToU32Checked | CastKind::F64ToU32Checked => {
                 let ty = if kind == CastKind::F32ToU32Checked { "float" } else { "double" };
                 let nonnegative = self.next_tmp();
@@ -680,8 +687,7 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  {out} = fptosi {fty} {v} to {ity}");
                 }
                 out
-            }
-            other => return Err(CodegenError::new(format!("unsupported complex cast {other:?}"))),
-        })
+            },
+        ))
     }
 }

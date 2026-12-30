@@ -213,3 +213,192 @@ fn verifier_uses_table_type_rules_and_rejects_mismatched_ops() {
     assert!(binop_spec(BinOp::CheckedDiv).traps.contains(&TrapCode::IntegerOverflow));
     assert!(binop_spec(BinOp::WrapAdd).traps.is_empty());
 }
+
+#[test]
+fn jit_check_rejects_called_unbacked_extern_and_allows_dead_caller() {
+    let span = Span::synthetic();
+    let mut m = Module::new("v01_jit_extern_check");
+    let eid = slime_mir::ExternFnId(0);
+    m.extern_fns.push(slime_mir::ExternFnDef {
+        id: eid,
+        symbol: "slime_missing_sym".into(),
+        library: None,
+        params: vec![Type::I32],
+        param_is_mut_ptr: vec![false],
+        ret: Type::I32,
+    });
+    let mut stub = Function::new("slime_missing_sym", Type::I32, span);
+    stub.id = slime_mir::FuncId(0);
+    stub.param_count = 1;
+    stub.extern_c = Some(eid);
+    stub.add_local("x", Type::I32, false, span);
+    let sb = stub.add_block();
+    stub.block_mut(sb).set_term(Terminator::Trap { code: TrapCode::MissingCapability, span });
+    m.functions.push(stub);
+
+    let mut dead = Function::new("dead", Type::I32, span);
+    dead.id = slime_mir::FuncId(1);
+    let db = dead.add_block();
+    let done = dead.add_block();
+    dead.block_mut(db).set_term(Terminator::Call {
+        callee: Operand::FuncRef(slime_mir::FuncId(0)),
+        args: vec![Operand::Const(ConstValue::I32(1))],
+        dst: None,
+        next: done,
+        span,
+    });
+    dead.block_mut(done).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::I32(0)),
+        span,
+    });
+    m.functions.push(dead);
+
+    let mut main = Function::new("main", Type::I32, span);
+    main.id = slime_mir::FuncId(2);
+    main.is_pub = true;
+    let mb = main.add_block();
+    main.block_mut(mb).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::I32(0)),
+        span,
+    });
+    m.functions.push(main);
+    m.entry_points.push(slime_mir::FuncId(2));
+    verify_module(&m).expect("verify dead-caller module");
+
+    check_backend_support(&m, BackendKind::Cranelift, BuildProfile::Dev)
+        .expect("dead helper calling unbacked extern must pass JIT check");
+    check_backend_support(&m, BackendKind::LlvmNative, BuildProfile::Dev)
+        .expect("native target accepts unbacked extern");
+
+    // Now make main call the unbacked extern directly.
+    let call_b = m.functions[2].add_block();
+    m.functions[2].blocks[0].set_term(Terminator::Call {
+        callee: Operand::FuncRef(slime_mir::FuncId(0)),
+        args: vec![Operand::Const(ConstValue::I32(1))],
+        dst: None,
+        next: call_b,
+        span,
+    });
+    m.functions[2].block_mut(call_b).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::I32(0)),
+        span,
+    });
+    let errs = check_backend_support(&m, BackendKind::Cranelift, BuildProfile::Dev)
+        .expect_err("called unbacked extern must fail JIT check");
+    assert!(
+        errs.iter().any(|d| d.code == "E_JIT_SHARED_LIBRARY"),
+        "expected E_JIT_SHARED_LIBRARY, got {errs:?}"
+    );
+}
+
+#[test]
+fn llvm_check_rejects_multicolumn_struct_table_get_mut() {
+    let span = Span::synthetic();
+    let mut m = Module::new("v01_soa_get_mut");
+    let sid = slime_mir::StructId(0);
+    m.structs.push(slime_mir::StructDef {
+        id: sid,
+        name: "Row".into(),
+        fields: vec![
+            slime_mir::FieldDef { name: "x".into(), ty: Type::I32, span, default_value: None },
+            slime_mir::FieldDef { name: "y".into(), ty: Type::I32, span, default_value: None },
+        ],
+        is_copy: true,
+        is_world: false,
+        span,
+    });
+    let etid = slime_mir::ElemTypeId(0);
+    m.table_types.push(slime_mir::TableTypeDef {
+        buffer: None,
+        id: etid,
+        name: "Row".into(),
+        elem_ty: Type::Struct(sid),
+    });
+    let tid = slime_mir::TableId(0);
+    m.tables.push(slime_mir::TableDef {
+        id: tid,
+        name: "rows".into(),
+        elem_type: etid,
+    });
+
+    let mut f = Function::new("main", Type::I32, span);
+    f.id = slime_mir::FuncId(0);
+    f.is_pub = true;
+    let tbl = f.add_local("tbl", Type::Table(etid), true, span);
+    let h = f.add_local("h", Type::Handle(tid), true, span);
+    let r = f.add_local("r", Type::Ref { mutable: true, inner: Box::new(Type::Struct(sid)) }, true, span);
+    let b = f.add_block();
+    f.block_mut(b).push(Statement::Assign {
+        place: Place::local(tbl),
+        rvalue: Rvalue::TableNew { table_id: tid, capacity: Operand::Const(ConstValue::U32(4)) },
+        span,
+    });
+    f.block_mut(b).push(Statement::Assign {
+        place: Place::local(h),
+        rvalue: Rvalue::TableInsert {
+            table: Place::local(tbl),
+            value: Operand::Const(ConstValue::Unit),
+        },
+        span,
+    });
+    f.block_mut(b).push(Statement::Assign {
+        place: Place::local(r),
+        rvalue: Rvalue::TableGetMut {
+            table: Place::local(tbl),
+            handle: Operand::Copy(Place::local(h)),
+        },
+        span,
+    });
+    f.block_mut(b).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::I32(0)),
+        span,
+    });
+    m.functions.push(f);
+    m.entry_points.push(slime_mir::FuncId(0));
+
+    for ok in [BackendKind::Vm, BackendKind::Cranelift] {
+        check_module_backend_ops(&m, ok)
+            .unwrap_or_else(|e| panic!("{ok:?} should accept multi-column TableGetMut: {e:?}"));
+    }
+    for llvm in [BackendKind::LlvmNative, BackendKind::LlvmWasm32] {
+        let errs = check_module_backend_ops(&m, llvm)
+            .expect_err("LLVM must reject multi-column SoA TableGetMut at check time");
+        assert!(
+            errs.iter().any(|d| d.code == "E0426" && d.message.contains("TableGetMut")),
+            "expected E0426 for {llvm:?}, got {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn all_test_refs_point_to_existing_tests_or_conformance_rows() {
+    use std::path::PathBuf;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let parity_src = std::fs::read_to_string(root.join("crates/slime-cli/tests/v01_op_table_parity.rs"))
+        .expect("read v01_op_table_parity.rs");
+    let table_toml = std::fs::read_to_string(root.join("conformance/table.toml"))
+        .expect("read conformance/table.toml");
+    let row_ids: BTreeSet<&str> = table_toml
+        .lines()
+        .filter_map(|line| line.strip_prefix("id = \"").and_then(|rest| rest.strip_suffix('"')))
+        .collect();
+
+    for op in all_op_specs() {
+        let r = op.test_ref;
+        if let Some(row) = r.strip_prefix("conformance::") {
+            assert!(row_ids.contains(row), "{} references missing conformance row {row}", op.id);
+        } else if let Some(fn_name) = r.strip_prefix("v01_op_table_parity::") {
+            let needle = format!("fn {fn_name}(");
+            assert!(
+                parity_src.contains(&needle),
+                "{} references missing test function {fn_name} in v01_op_table_parity.rs",
+                op.id
+            );
+        } else {
+            let exists = ["slime-llvm", "slime-cranelift", "slime-cli", "slime-vm", "slime-mir"]
+                .iter()
+                .any(|c| root.join(format!("crates/{c}/tests/{r}.rs")).is_file());
+            assert!(exists, "{} references missing test file {r}.rs", op.id);
+        }
+    }
+}

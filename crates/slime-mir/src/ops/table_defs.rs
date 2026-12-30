@@ -118,6 +118,42 @@ macro_rules! for_each_binop {
     };
 }
 
+/// Exhaustively matches a `BinOp` against the generated `Simple` arms and explicit `Complex` arms (no wildcard).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __slime_dispatch_binop_match {
+    ($op:expr, $simple:expr, { $($arm:tt)* };
+        wrap_int: [$(($wi:ident, $($wi_r:tt)*)),* $(,)?],
+        bitwise: [$(($bw:ident, $($bw_r:tt)*)),* $(,)?],
+        bool_logic: [$(($bl:ident, $($bl_r:tt)*)),* $(,)?],
+        checked_int: [$(($ci:ident, $($ci_r:tt)*)),* $(,)?],
+        sat_add_sub: [$(($sa:ident, $($sa_r:tt)*)),* $(,)?],
+        float_arith: [$(($fa:ident, $($fa_r:tt)*)),* $(,)?],
+        float_math: [$(($fm:ident, $($fm_r:tt)*)),* $(,)?],
+        ordered_cmp: [$(($oc:ident, $($oc_r:tt)*)),* $(,)?],
+    ) => {
+        match $op {
+            $($crate::BinOp::$wi)|*
+            | $($crate::BinOp::$bw)|*
+            | $($crate::BinOp::$bl)|*
+            | $($crate::BinOp::$ci)|*
+            | $($crate::BinOp::$sa)|*
+            | $($crate::BinOp::$fa)|*
+            | $($crate::BinOp::$fm)|*
+            | $($crate::BinOp::$oc)|* => $simple,
+            $($arm)*
+        }
+    };
+}
+
+#[macro_export]
+macro_rules! dispatch_binop {
+    ($op:expr, simple => $simple:expr, $($arm:tt)*) => {{
+        use $crate::__slime_dispatch_binop_match as __slime_cb;
+        $crate::for_each_simple_binop!(__slime_cb, $op, $simple, { $($arm)* };)
+    }};
+}
+
 /// Defines the canonical list of simple scalar `UnOp` variants and their backend lowerings.
 #[macro_export]
 macro_rules! for_each_simple_unop {
@@ -185,6 +221,42 @@ macro_rules! for_each_unop {
     };
 }
 
+/// Exhaustively matches a `UnOp` against the generated `Simple` arms and explicit `Complex` arms (no wildcard).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __slime_dispatch_unop_match {
+    ($op:expr, $simple:expr, { $($arm:tt)* };
+        checked_neg: $cn:ident,
+        wrap_neg: $wn:ident,
+        fneg: $fn_:ident,
+        not: $not:ident,
+        bit_not: $bn:ident,
+        bit_count: [$(($bc:ident, $($bc_r:tt)*)),* $(,)?],
+        float_intr: [$(($fi:ident, $($fi_r:tt)*)),* $(,)?],
+        float_math: [$(($fm:ident, $($fm_r:tt)*)),* $(,)?],
+    ) => {
+        match $op {
+            $crate::UnOp::$cn
+            | $crate::UnOp::$wn
+            | $crate::UnOp::$fn_
+            | $crate::UnOp::$not
+            | $crate::UnOp::$bn
+            | $($crate::UnOp::$bc)|*
+            | $($crate::UnOp::$fi)|*
+            | $($crate::UnOp::$fm)|* => $simple,
+            $($arm)*
+        }
+    };
+}
+
+#[macro_export]
+macro_rules! dispatch_unop {
+    ($op:expr, simple => $simple:expr, $($arm:tt)*) => {{
+        use $crate::__slime_dispatch_unop_match as __slime_cb;
+        $crate::for_each_simple_unop!(__slime_cb, $op, $simple, { $($arm)* };)
+    }};
+}
+
 /// Defines the canonical list of simple scalar `CastKind` variants and their backend lowerings.
 #[macro_export]
 macro_rules! for_each_simple_cast {
@@ -237,6 +309,53 @@ macro_rules! for_each_simple_cast {
             },
         }
     };
+}
+
+/// Exhaustively matches a `CastKind` against the generated `Simple` arms and explicit `Complex` arms (no wildcard).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __slime_dispatch_cast_match {
+    ($kind:expr, $simple:expr, { $($arm:tt)* };
+        ext_trunc: [$(($et:ident, $($et_r:tt)*)),* $(,)?],
+        noop_wrap: [$(($nw:ident, $($nw_r:tt)*)),* $(,)?],
+        int_to_float: [$(($itf:ident, $($itf_r:tt)*)),* $(,)?],
+        float_to_float: [$(($ftf:ident, $($ftf_r:tt)*)),* $(,)?],
+        bitcast: [$(($bc:ident, $($bc_r:tt)*)),* $(,)?],
+        bool_u32: { to_u32: $b2u:ident, to_bool: $u2b:ident $(,)? },
+        checked_int: {
+            i64_to_i32: $c1:ident,
+            u64_to_u32: $c2:ident,
+            i32_to_u32: $c3:ident,
+            u32_to_i32: $c4:ident,
+            i64_to_u64: $c5:ident,
+            u64_to_i64: $c6:ident $(,)?
+        },
+    ) => {
+        match $kind {
+            $($crate::CastKind::$et)|*
+            | $($crate::CastKind::$nw)|*
+            | $($crate::CastKind::$itf)|*
+            | $($crate::CastKind::$ftf)|*
+            | $($crate::CastKind::$bc)|*
+            | $crate::CastKind::$b2u
+            | $crate::CastKind::$u2b
+            | $crate::CastKind::$c1
+            | $crate::CastKind::$c2
+            | $crate::CastKind::$c3
+            | $crate::CastKind::$c4
+            | $crate::CastKind::$c5
+            | $crate::CastKind::$c6 => $simple,
+            $($arm)*
+        }
+    };
+}
+
+#[macro_export]
+macro_rules! dispatch_cast {
+    ($kind:expr, simple => $simple:expr, $($arm:tt)*) => {{
+        use $crate::__slime_dispatch_cast_match as __slime_cb;
+        $crate::for_each_simple_cast!(__slime_cb, $kind, $simple, { $($arm)* };)
+    }};
 }
 
 /// Defines metadata for ALL 34 `CastKind` variants (single source of truth).

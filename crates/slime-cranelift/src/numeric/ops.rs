@@ -199,13 +199,16 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         r: ClValue,
         span: Span,
     ) -> Result<(ClValue, Type), String> {
-        if let Some(out) = self.eval_simple_scalar_binop(op, ty, l, r, span)? {
-            return Ok(out);
-        }
         let is_signed = ty.is_signed_int();
         let cl_ty = scalar_cl_ty(ty);
 
-        Ok(match op {
+        Ok(slime_mir::dispatch_binop!(
+            op,
+            simple => {
+                return self
+                    .eval_simple_scalar_binop(op, ty, l, r, span)?
+                    .ok_or_else(|| format!("invalid simple scalar binop {:?}", op));
+            },
             BinOp::CheckedDiv | BinOp::CheckedRem => {
                 let l64 = self.value_as_u64(l, is_signed);
                 let r64 = self.value_as_u64(r, is_signed);
@@ -326,8 +329,16 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 };
                 (b, Type::Bool)
             }
-            _ => return Err(format!("unsupported scalar binop {:?}", op)),
-        })
+            BinOp::VecAdd
+            | BinOp::VecSub
+            | BinOp::VecMul
+            | BinOp::VecDiv
+            | BinOp::VecScale
+            | BinOp::VecDot
+            | BinOp::VecCross
+            | BinOp::MatVecMul
+            | BinOp::MatMul => return Err(format!("non-scalar binop {:?}", op)),
+        ))
     }
     pub(crate) fn eval_unop_into(
         &mut self,
@@ -337,7 +348,16 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         span: Span,
     ) -> Result<(), String> {
         let ty = operand_type(self.module, self.func, operand)?;
-        match op {
+        slime_mir::dispatch_unop!(
+            op,
+            simple => {
+                let (v, _) = self.eval_operand_scalar(operand, span)?;
+                let r = self
+                    .eval_simple_scalar_unop(op, &ty, v, span)?
+                    .ok_or_else(|| format!("invalid simple scalar unop {:?}", op))?;
+                self.store_scalar(dst_addr, &ty, r)?;
+                Ok(())
+            },
             UnOp::VecNeg => {
                 let (addr, _) = self.eval_operand_temp(operand, span)?;
                 let len = vec_or_mat_len(&ty);
@@ -380,23 +400,18 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     self.builder.ins().store(MemFlagsData::new(), out, dst_addr, off);
                 }
                 Ok(())
-            }
-            _ => {
-                let (v, _) = self.eval_operand_scalar(operand, span)?;
-                let r = self
-                    .eval_simple_scalar_unop(op, &ty, v, span)?
-                    .ok_or_else(|| format!("unsupported scalar unop {:?}", op))?;
-                self.store_scalar(dst_addr, &ty, r)?;
-                Ok(())
-            }
-        }
+            },
+        )
     }
     pub(crate) fn eval_cast(&mut self, kind: CastKind, operand: &Operand, span: Span) -> Result<ClValue, String> {
         let (v, _) = self.eval_operand_scalar(operand, span)?;
-        if let Some(out) = self.eval_simple_cast(kind, v, span)? {
-            return Ok(out);
-        }
-        Ok(match kind {
+        Ok(slime_mir::dispatch_cast!(
+            kind,
+            simple => {
+                return self
+                    .eval_simple_cast(kind, v, span)?
+                    .ok_or_else(|| format!("invalid simple cast {:?}", kind));
+            },
             CastKind::F32ToU32Checked | CastKind::F64ToU32Checked => {
                 let (lo, hi, ckind) = if kind == CastKind::F32ToU32Checked {
                     (self.builder.ins().f32const(0.0f32), self.builder.ins().f32const(4294967296.0f32), TrapOperandKind::CastF32)
@@ -435,9 +450,8 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let z = self.builder.ins().iconst(types::I64, 0);
                 self.emit_trap_if_ops(bad, TrapCode::IntegerOverflow, TrapOperandKind::CastF64, v64, z, span)?;
                 self.builder.ins().fcvt_to_sint(types::I64, v)
-            }
-            other => return Err(format!("unsupported complex cast {:?}", other)),
-        })
+            },
+        ))
     }
     pub(crate) fn emit_vec_sq_len(&mut self, addr: ClValue, len: usize) -> ClValue {
         let mut acc = None;

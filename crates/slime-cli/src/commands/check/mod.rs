@@ -183,10 +183,17 @@ fn check_single_file_backend(
         BuildProfile::Dev => slime_mir::BuildProfile::Dev,
         BuildProfile::Release => slime_mir::BuildProfile::Release,
     };
-    match slime_mir::ops::check_backend_support(&mir, backend, mir_profile) {
-        Ok(()) => Vec::new(),
-        Err(diags) => mir_diags_to_diagnostics(diags),
+    if let Err(diags) = slime_mir::ops::check_backend_support(&mir, backend, mir_profile) {
+        return mir_diags_to_diagnostics(diags);
     }
+    let abi_name = interop_module_name(&stem);
+    let abi_res = match backend {
+        slime_mir::BackendKind::LlvmWasm32 => slime_lower::lower_to_interop(&abi_name, &hir, &check),
+        slime_mir::BackendKind::LlvmNative
+        | slime_mir::BackendKind::Vm
+        | slime_mir::BackendKind::Cranelift => slime_lower::lower_exports_to_interop(&abi_name, &hir, &check),
+    };
+    abi_res.err().unwrap_or_default()
 }
 
 fn cmd_check_with_mode(
@@ -202,12 +209,17 @@ fn cmd_check_with_mode(
     let profile = if release { BuildProfile::Release } else { BuildProfile::Dev };
     let check_backend = target.is_some() || release;
     if let Some(pkg_dir) = resolve_package_dir(file) {
+        let abi_exports = if target_kind == TargetKind::Web {
+            AbiExports::PublicFallback
+        } else {
+            AbiExports::ExplicitOnly
+        };
         let opts = CompilePkgOptions {
             target: target_kind,
             profile,
             locked,
             offline,
-            ..Default::default()
+            abi_exports,
         };
         let mut sources = SourceMap::new();
         return match compile_package_with_sources(&pkg_dir, &opts, &mut sources) {
