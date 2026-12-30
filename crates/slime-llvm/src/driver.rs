@@ -17,7 +17,7 @@ use discovery::{
     command_exists, ensure_net_ffi_staticlib, find_cross_gcc, find_windows_accesskit,
     triple_arch_os, unique_temp_dir,
 };
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 use discovery::source_net_ffi_root;
 #[cfg(test)]
 use wasm::parse_and_maybe_strip_wasm;
