@@ -26,7 +26,7 @@ fn repo_std_dir() -> PathBuf {
 
 #[test]
 fn all_std_modules_parse_format_roundtrip_and_type_check() {
-    assert_eq!(ALL_MODULES.len(), 43, "expected 43 std modules");
+    assert_eq!(ALL_MODULES.len(), 54, "expected 54 std modules");
     assert!(get_module("math").is_some());
     assert!(get_module("utf8").is_some());
     assert!(get_module("io").is_some());
@@ -48,12 +48,12 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
     assert!(get_module("graph").is_some());
     assert!(get_module("nonexistent").is_none());
 
-    assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 9);
-    assert_eq!(modules_in_layer(StdLayer::Collections).count(), 18);
-    assert_eq!(modules_in_layer(StdLayer::TextData).count(), 4);
+    assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 10);
+    assert_eq!(modules_in_layer(StdLayer::Collections).count(), 24);
+    assert_eq!(modules_in_layer(StdLayer::TextData).count(), 7);
     assert_eq!(modules_in_layer(StdLayer::Domain).count(), 4);
     assert_eq!(modules_in_layer(StdLayer::Simulation).count(), 1);
-    assert_eq!(modules_in_layer(StdLayer::Network).count(), 3);
+    assert_eq!(modules_in_layer(StdLayer::Network).count(), 4);
     assert_eq!(modules_in_layer(StdLayer::Storage).count(), 2);
     assert_eq!(modules_in_layer(StdLayer::App).count(), 2);
 
@@ -75,6 +75,7 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
         disk_files,
         vec![
             "a11y.slime",
+            "arrow.slime",
             "assets.slime",
             "audio.slime",
             "bitset.slime",
@@ -88,14 +89,18 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
             "http.slime",
             "interner.slime",
             "io.slime",
+            "io_stream.slime",
             "iter.slime",
             "json.slime",
             "map.slime",
             "math.slime",
+            "msgpack.slime",
             "option.slime",
             "ordered_map.slime",
+            "parquet.slime",
             "path.slime",
             "physics2d.slime",
+            "protobuf.slime",
             "rand.slime",
             "render.slime",
             "result.slime",
@@ -109,14 +114,20 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
             "sql.slime",
             "store.slime",
             "str.slime",
+            "stream.slime",
+            "tar.slime",
             "term.slime",
             "time.slime",
+            "toml.slime",
             "ui.slime",
             "utf8.slime",
             "vec.slime",
             "verify.slime",
             "wire.slime",
             "ws.slime",
+            "xml.slime",
+            "yaml.slime",
+            "zip.slime",
         ]
     );
 
@@ -175,6 +186,16 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
                             matches!(c.as_str(), "Net" | "Http" | "Tls" | "Clock" | "Process")
                         }),
                         "{}::{}: std/http may only require Net/Http/Tls/Clock/Process, got {:?}",
+                        m.path,
+                        f.name,
+                        f.needs
+                    );
+                } else if m.name == "io_stream" {
+                    assert!(
+                        f.needs.iter().all(|c| {
+                            matches!(c.as_str(), "Fs" | "Net" | "Chan" | "Clock")
+                        }),
+                        "{}::{}: std/io_stream may only require Fs/Net/Chan/Clock, got {:?}",
                         m.path,
                         f.name,
                         f.needs
