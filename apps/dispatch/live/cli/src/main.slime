@@ -1,0 +1,390 @@
+//! Dispatch Live CLI sharing `packages/dispatch_live` with server and browser.
+//!
+//! Subcommands:
+//!   fixture-digest --seed S --count N [--queries Q]
+//!   query          --snapshot FILE --query FILE
+//!   compact        --snapshot FILE --query FILE
+//!   tick           --snapshot FILE --tick FILE
+//!   frame          --snapshot FILE --query FILE --width W --height H [--frame-id F] [--rgb-out FILE]
+//!   run            --seed S --count N [--queries Q]
+
+use dispatch_live.{
+    Location, Query, FailureCode, U64_MAX,
+    failure_status, is_valid_frame_dims,
+    apply_move_location, apply_capacity_location,
+    next_fixture_location, next_fixture_query,
+    fixture_digest_sha256, digest_to_hex,
+}
+use dispatch_live.wire.{
+    Snapshot, TickEvent, TickRequest,
+    parse_snapshot_json, parse_query_json, parse_tick_json,
+    encode_failure_json, encode_selection_json, encode_snapshot_json,
+    encode_frame_json, push_hex64, push_query_json,
+    sort_locations_by_id, compute_frame_data,
+    select_top_eight_locs, compact_ids_locs,
+}
+
+fn parse_u64_arg(s: str) -> Option<u64> {
+    let b = s.as_bytes()
+    if b.len() == 0usize { return None }
+    if b.len() > 1usize && b[0] == 48u8 { return None }
+    let mut acc = 0u64
+    let mut i = 0usize
+    while i < b.len() {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 { return None }
+        let d = (ch - 48u8).to_u64()
+        if acc > (U64_MAX - d) / 10u64 { return None }
+        acc = acc * 10u64 + d
+        i = i + 1usize
+    }
+    Some(acc)
+}
+
+fn parse_u32_arg(s: str) -> Option<u32> {
+    match parse_u64_arg(s) {
+        Some(v) if v <= 4294967295u64 => Some(v.to_u32()),
+        _ => None,
+    }
+}
+
+fn fail_json(code: FailureCode) -> i32 uses { Console } {
+    println(encode_failure_json(code).as_str())
+    1i32
+}
+
+fn read_all_bytes(path: str) -> Option<Vec<u8>> uses { Fs } {
+    match Fs.read_bytes(path) {
+        Ok(b) => Some(b),
+        Err(_) => None,
+    }
+}
+
+fn write_all_bytes(path: str, data: [u8]) -> bool uses { Fs } {
+    match Fs.open(path, 14u32) {
+        Ok(f) => {
+            let mut mf = f
+            let mut off = 0usize
+            let mut ok = true
+            while off < data.len() && ok {
+                match mf.write(data[off..data.len()]) {
+                    Ok(0usize) => { ok = false }
+                    Ok(n) => { off = off + n }
+                    Err(_) => { ok = false }
+                }
+            }
+            if ok {
+                match mf.sync() { Ok(_) => {}, Err(_) => { ok = false } }
+            }
+            let _ = mf.close()
+            ok
+        }
+        Err(_) => false,
+    }
+}
+
+fn find_loc_index(sorted: [Location], id: u32) -> Option<usize> {
+    let mut lo = 0usize
+    let mut hi = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize
+        if sorted[mid].id < id {
+            lo = mid + 1usize
+        } else {
+            hi = mid
+        }
+    }
+    if lo < sorted.len() && sorted[lo].id == id {
+        Some(lo)
+    } else {
+        None
+    }
+}
+
+fn apply_tick_to_snapshot(mut snap: Snapshot, tick: TickRequest) -> Result<(), FailureCode> {
+    if tick.seq <= snap.tick_seq {
+        return Err(.RepeatedTick)
+    }
+    if snap.tick_seq == U64_MAX || tick.seq != snap.tick_seq + 1u64 {
+        return Err(.TruncatedTick)
+    }
+    if tick.generation != snap.generation {
+        return Err(.StaleGeneration)
+    }
+    if snap.generation == U64_MAX {
+        return Err(.GenerationOverflow)
+    }
+    sort_locations_by_id(mut snap.locations)
+    let mut staged: Vec<Location> = Vec.new()
+    let mut idxs: Vec<usize> = Vec.new()
+    let mut ei = 0usize
+    while ei < tick.events.len() {
+        let ev = tick.events[ei]
+        let tid = match ev {
+            TickEvent.Move(m) => m.id,
+            TickEvent.Capacity(c) => c.id,
+        }
+        let idx = match find_loc_index(snap.locations.as_slice(), tid) {
+            Some(i) => i,
+            None => { return Err(.UnknownLocation) }
+        }
+        let cur = snap.locations[idx]
+        let updated = match ev {
+            TickEvent.Move(m) => apply_move_location(cur, m.dx, m.dy),
+            TickEvent.Capacity(c) => apply_capacity_location(cur, c.capacity, c.closed),
+        }
+        match updated {
+            Ok(loc) => { staged.push(loc); idxs.push(idx) }
+            Err(e) => { return Err(e) }
+        }
+        ei = ei + 1usize
+    }
+    let mut si = 0usize
+    while si < staged.len() {
+        snap.locations[idxs[si]] = staged[si]
+        si = si + 1usize
+    }
+    snap.generation = snap.generation + 1u64
+    snap.tick_seq = tick.seq
+    Ok(())
+}
+
+fn cmd_fixture_digest() -> i32 uses { Process, Console } {
+    let mut seed = 0u64
+    let mut has_seed = false
+    let mut count = 0u32
+    let mut has_count = false
+    let mut queries = 4u32
+    let mut i = 2u32
+    while i < Process.arg_count() {
+        if i + 1u32 >= Process.arg_count() {
+            Console.eprintln("usage: dispatch-live-cli fixture-digest --seed S --count N [--queries Q]")
+            return 2i32
+        }
+        let flag = Process.arg(i)
+        let val = Process.arg(i + 1u32)
+        if flag == "--seed" {
+            match parse_u64_arg(val.as_str()) { Some(v) => { seed = v; has_seed = true }, None => { return 2i32 } }
+        } else if flag == "--count" {
+            match parse_u32_arg(val.as_str()) { Some(v) => { count = v; has_count = true }, None => { return 2i32 } }
+        } else if flag == "--queries" {
+            match parse_u32_arg(val.as_str()) { Some(v) if v <= 10000u32 => { queries = v }, _ => { return 2i32 } }
+        } else {
+            return 2i32
+        }
+        i = i + 2u32
+    }
+    if !has_seed || !has_count {
+        Console.eprintln("usage: dispatch-live-cli fixture-digest --seed S --count N [--queries Q]")
+        return 2i32
+    }
+    let d = fixture_digest_sha256(seed, count, queries)
+    let mut hex: [u8; 64] = [0u8; 64]
+    digest_to_hex(d, mut hex[0usize..64usize])
+    let mut out = String.new()
+    push_hex64(mut out, hex)
+    println(out.as_str())
+    0i32
+}
+
+fn cmd_query(compact_mode: bool) -> i32 uses { Process, Console, Fs } {
+    let mut snap_path = String.new()
+    let mut query_path = String.new()
+    let mut i = 2u32
+    while i < Process.arg_count() {
+        if i + 1u32 >= Process.arg_count() { return 2i32 }
+        let flag = Process.arg(i)
+        let val = Process.arg(i + 1u32)
+        if flag == "--snapshot" { snap_path = val }
+        else if flag == "--query" { query_path = val }
+        else { return 2i32 }
+        i = i + 2u32
+    }
+    if snap_path.as_str() == "" || query_path.as_str() == "" { return 2i32 }
+    let sbytes = match read_all_bytes(snap_path.as_str()) { Some(b) => b, None => { Console.eprintln("cannot read snapshot"); return 3i32 } }
+    let qbytes = match read_all_bytes(query_path.as_str()) { Some(b) => b, None => { Console.eprintln("cannot read query"); return 3i32 } }
+    let snap = match parse_snapshot_json(sbytes.as_slice()) { Ok(s) => s, Err(e) => { return fail_json(e) } }
+    let q = match parse_query_json(qbytes.as_slice()) { Ok(v) => v, Err(e) => { return fail_json(e) } }
+    if compact_mode {
+        let ids = compact_ids_locs(snap.locations.as_slice(), q)
+        let mut out = String.from("[")
+        let mut j = 0usize
+        while j < ids.len() {
+            if j > 0usize { out.push_str(",") }
+            out.push_u64_dec(ids[j].to_u64())
+            j = j + 1usize
+        }
+        out.push_str("]")
+        println(out.as_str())
+    } else {
+        let top = select_top_eight_locs(snap.locations.as_slice(), q)
+        println(encode_selection_json(snap.generation, snap.tick_seq, q, top).as_str())
+    }
+    0i32
+}
+
+fn cmd_tick() -> i32 uses { Process, Console, Fs } {
+    let mut snap_path = String.new()
+    let mut tick_path = String.new()
+    let mut i = 2u32
+    while i < Process.arg_count() {
+        if i + 1u32 >= Process.arg_count() { return 2i32 }
+        let flag = Process.arg(i)
+        let val = Process.arg(i + 1u32)
+        if flag == "--snapshot" { snap_path = val }
+        else if flag == "--tick" { tick_path = val }
+        else { return 2i32 }
+        i = i + 2u32
+    }
+    if snap_path.as_str() == "" || tick_path.as_str() == "" { return 2i32 }
+    let sbytes = match read_all_bytes(snap_path.as_str()) { Some(b) => b, None => { Console.eprintln("cannot read snapshot"); return 3i32 } }
+    let tbytes = match read_all_bytes(tick_path.as_str()) { Some(b) => b, None => { Console.eprintln("cannot read tick"); return 3i32 } }
+    let mut snap = match parse_snapshot_json(sbytes.as_slice()) { Ok(s) => s, Err(e) => { return fail_json(e) } }
+    let tick = match parse_tick_json(tbytes.as_slice()) { Ok(t) => t, Err(e) => { return fail_json(e) } }
+    match apply_tick_to_snapshot(mut snap, tick) {
+        Ok(_) => {
+            println(encode_snapshot_json(snap.generation, snap.tick_seq, snap.locations.as_slice()).as_str())
+            0i32
+        }
+        Err(e) => {
+            let _ = failure_status(e)
+            fail_json(e)
+        }
+    }
+}
+
+fn cmd_frame() -> i32 uses { Process, Console, Fs } {
+    let mut snap_path = String.new()
+    let mut query_path = String.new()
+    let mut rgb_out = String.new()
+    let mut width = 16u32
+    let mut height = 16u32
+    let mut frame_id = 0u64
+    let mut i = 2u32
+    while i < Process.arg_count() {
+        if i + 1u32 >= Process.arg_count() { return 2i32 }
+        let flag = Process.arg(i)
+        let val = Process.arg(i + 1u32)
+        if flag == "--snapshot" { snap_path = val }
+        else if flag == "--query" { query_path = val }
+        else if flag == "--rgb-out" { rgb_out = val }
+        else if flag == "--width" {
+            match parse_u32_arg(val.as_str()) { Some(v) => { width = v }, None => { return 2i32 } }
+        } else if flag == "--height" {
+            match parse_u32_arg(val.as_str()) { Some(v) => { height = v }, None => { return 2i32 } }
+        } else if flag == "--frame-id" {
+            match parse_u64_arg(val.as_str()) { Some(v) => { frame_id = v }, None => { return 2i32 } }
+        } else {
+            return 2i32
+        }
+        i = i + 2u32
+    }
+    if snap_path.as_str() == "" || query_path.as_str() == "" || !is_valid_frame_dims(width, height) { return 2i32 }
+    let sbytes = match read_all_bytes(snap_path.as_str()) { Some(b) => b, None => { Console.eprintln("cannot read snapshot"); return 3i32 } }
+    let qbytes = match read_all_bytes(query_path.as_str()) { Some(b) => b, None => { Console.eprintln("cannot read query"); return 3i32 } }
+    let mut snap = match parse_snapshot_json(sbytes.as_slice()) { Ok(s) => s, Err(e) => { return fail_json(e) } }
+    let q = match parse_query_json(qbytes.as_slice()) { Ok(v) => v, Err(e) => { return fail_json(e) } }
+    sort_locations_by_id(mut snap.locations)
+    let top = select_top_eight_locs(snap.locations.as_slice(), q)
+    let fdata = compute_frame_data(snap.generation, snap.tick_seq, snap.locations.as_slice(), q, top, width, height)
+    if rgb_out.as_str() != "" {
+        if !write_all_bytes(rgb_out.as_str(), fdata.rgb.as_slice()) {
+            Console.eprintln("cannot write rgb output")
+            return 4i32
+        }
+    }
+    println(encode_frame_json(frame_id, snap.generation, snap.tick_seq, width, height, q, top, fdata.state_sha256, fdata.raster_sha256).as_str())
+    0i32
+}
+
+fn cmd_run() -> i32 uses { Process, Console } {
+    let mut seed = 0u64
+    let mut has_seed = false
+    let mut count = 0u32
+    let mut has_count = false
+    let mut queries = 4u32
+    let mut i = 2u32
+    while i < Process.arg_count() {
+        if i + 1u32 >= Process.arg_count() { return 2i32 }
+        let flag = Process.arg(i)
+        let val = Process.arg(i + 1u32)
+        if flag == "--seed" {
+            match parse_u64_arg(val.as_str()) { Some(v) => { seed = v; has_seed = true }, None => { return 2i32 } }
+        } else if flag == "--count" {
+            match parse_u32_arg(val.as_str()) { Some(v) => { count = v; has_count = true }, None => { return 2i32 } }
+        } else if flag == "--queries" {
+            match parse_u32_arg(val.as_str()) { Some(v) if v <= 10000u32 => { queries = v }, _ => { return 2i32 } }
+        } else {
+            return 2i32
+        }
+        i = i + 2u32
+    }
+    if !has_seed || !has_count { return 2i32 }
+
+    let d = fixture_digest_sha256(seed, count, queries)
+    let mut hex: [u8; 64] = [0u8; 64]
+    digest_to_hex(d, mut hex[0usize..64usize])
+
+    let mut locs: Vec<Location> = Vec.new()
+    let mut state = seed
+    let mut id = 0u32
+    while id < count {
+        let gen = next_fixture_location(state, id)
+        state = gen.next_state
+        locs.push(gen.loc)
+        id = id + 1u32
+    }
+    let mut qlist: Vec<Query> = Vec.new()
+    let mut qi = 0u32
+    while qi < queries {
+        let gq = next_fixture_query(state)
+        state = gq.next_state
+        qlist.push(gq.query)
+        qi = qi + 1u32
+    }
+    let mut out = String.from("{\"count\":")
+    out.push_u64_dec(count.to_u64())
+    out.push_str(",\"digest\":\"")
+    push_hex64(mut out, hex)
+    out.push_str("\",\"queries\":[")
+    let mut j = 0usize
+    while j < qlist.len() {
+        if j > 0usize { out.push_str(",") }
+        push_query_json(mut out, qlist[j])
+        j = j + 1usize
+    }
+    out.push_str("],\"seed\":")
+    out.push_u64_dec(seed)
+    out.push_str(",\"selections\":[")
+    let mut k = 0usize
+    while k < qlist.len() {
+        if k > 0usize { out.push_str(",") }
+        let top = select_top_eight_locs(locs.as_slice(), qlist[k])
+        out.push_str(encode_selection_json(0u64, 0u64, qlist[k], top).as_str())
+        k = k + 1usize
+    }
+    out.push_str("]}")
+    println(out.as_str())
+    0i32
+}
+
+fn run_cli() -> i32 uses { Process, Console, Fs } {
+    if Process.arg_count() < 2u32 {
+        Console.eprintln("usage: dispatch-live-cli <fixture-digest|query|compact|tick|frame|run> ...")
+        return 2i32
+    }
+    let sub = Process.arg(1u32)
+    if sub == "fixture-digest" { return cmd_fixture_digest() }
+    if sub == "query" { return cmd_query(false) }
+    if sub == "compact" { return cmd_query(true) }
+    if sub == "tick" { return cmd_tick() }
+    if sub == "frame" { return cmd_frame() }
+    if sub == "run" { return cmd_run() }
+    Console.eprintln("unknown subcommand")
+    2i32
+}
+
+pub fn main() uses { Process, Console, Fs } {
+    let rc = run_cli()
+    if rc != 0i32 { Process.exit(rc) }
+}
