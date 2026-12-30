@@ -1,0 +1,4 @@
+struct X { a: i32 }
+impl Display for X {
+    fn fmt(self) -> str { "x" }
+}

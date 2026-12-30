@@ -1,0 +1,7 @@
+(program
+  (fn mk () -> Buf
+    (buf))
+  (fn probe () -> Int
+    (let v (call mk)
+      (tasks
+        (spawn (len v))))))

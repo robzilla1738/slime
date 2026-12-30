@@ -1,0 +1,6 @@
+pub fn main() {
+    let mut v: Vec<i32> = Vec.new()
+    v.push(1)
+    v.clear()
+    assert v.is_empty()
+}

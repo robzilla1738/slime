@@ -1,0 +1,4 @@
+pub fn main() uses { Clock } {
+    let dl = Clock.deadline_after_ns(1000000000u64)
+    let _ = Clock.is_expired(dl)
+}

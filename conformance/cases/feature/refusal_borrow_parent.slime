@@ -1,0 +1,8 @@
+struct Product { name: String, qty: i32 }
+struct Stock { product: Product }
+pub fn main() {
+    let mut stock = Stock { product: Product { name: String.from("tea"), qty: 2 } }
+    let label = stock.product.name.as_str()
+    stock.product = Product { name: String.from("coffee"), qty: 3 }
+    assert label == "tea"
+}

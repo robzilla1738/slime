@@ -1,0 +1,6 @@
+pub fn main() {
+    let mut v: Vec<String> = Vec.new()
+    v.push(String.from("a"))
+    v.push(String.from("b"))
+    assert v.join(",").as_str() == "a,b"
+}

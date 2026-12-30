@@ -1,0 +1,4 @@
+pub fn main() {
+    let p = "k=v".split_once("=").unwrap()
+    assert p.0 == "k" && p.1 == "v"
+}

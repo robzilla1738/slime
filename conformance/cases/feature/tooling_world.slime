@@ -1,0 +1,11 @@
+@world
+struct W { count: i32 }
+@copy
+struct I { delta: i32 }
+@step
+fn advance(mut w: W, input: I) { w.count += input.delta }
+pub fn main() {
+    let mut w = W { count: 0i32 }
+    advance(mut w, I { delta: 2i32 })
+    assert w.count == 2i32
+}

@@ -1,0 +1,6 @@
+pub fn main() {
+    let mut v: Vec<i32> = Vec.new()
+    v.push(7)
+    let c = v.clone()
+    assert c.len() == 1usize
+}

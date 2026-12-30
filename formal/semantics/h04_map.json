@@ -1,0 +1,15 @@
+{
+  "schema": "core-slime-h04-map-v1",
+  "note": "Cross-references to the initial Core rule index for metadata-only table checks. A strict audit uses the full source inventories and executable reductions in h04_features.py and h04_library.py.",
+  "mappings": {
+    "feature.ownership_move_copy": ["core.move.assign"],
+    "feature.ownership_parameter_modes": ["core.move.take_param", "core.reject.not_mutable"],
+    "feature.ownership_returned_views": ["core.view.returned_from", "core.reject.view_escape"],
+    "feature.ownership_scoped_mut": ["core.mview.exclusive", "core.loan.last_use", "core.reject.loan_conflict"],
+    "feature.tasks_borrow_until_join": ["core.tasks.borrow_capture"],
+    "feature.caps_uses_with": ["core.effect.clock"],
+    "feature.refusal_use_after_move": ["core.reject.use_after_move"],
+    "feature.refusal_borrow_parent": ["core.reject.loan_conflict"],
+    "feature.refusal_private_effect": ["core.reject.missing_effect", "core.reject.effect_underdeclared"]
+  }
+}

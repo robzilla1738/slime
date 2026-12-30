@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (5u16).saturating_sub(2u16) == 3u16
+}

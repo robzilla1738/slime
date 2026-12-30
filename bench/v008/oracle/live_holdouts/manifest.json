@@ -1,0 +1,37 @@
+{
+  "cases": [
+    {
+      "file": "live_holdouts/h01_selection_ties.json",
+      "name": "h01_selection_ties",
+      "sha256": "54bc7863f6ab885dfda6ec42cdcbbea9ccbcb188694e984aade6e42af8b4fcb6"
+    },
+    {
+      "file": "live_holdouts/h02_selection_boundary.json",
+      "name": "h02_selection_boundary",
+      "sha256": "a4749ba2db1cfe33928478ac92f3f84486d6b5e802060e296f1b59ec46df5dc2"
+    },
+    {
+      "file": "live_holdouts/h03_ticks.json",
+      "name": "h03_ticks",
+      "sha256": "0b7145cb16d34e9dee4d9e8542a535db0048c5fdb70e5aa34ffcbb0338e36684"
+    },
+    {
+      "file": "live_holdouts/h04_frame.json",
+      "name": "h04_frame",
+      "sha256": "de7420e4f2bd0c453b760372413be909f20bdf9a48f712da569f98dba61dbf0e"
+    },
+    {
+      "file": "live_holdouts/h05_receipt_trace.json",
+      "name": "h05_receipt_trace",
+      "sha256": "ed09bd28c21a860228c77c97aef706318d920876d8990fd30f08530697d735c1"
+    },
+    {
+      "file": "live_holdouts/h06_receipt_stale.json",
+      "name": "h06_receipt_stale",
+      "sha256": "d171d226ba8a15c13d366bd26940fef161dfda707ced824f107114de90a5fc65"
+    }
+  ],
+  "custodian": "independent-review",
+  "schema": "slime-dispatch-live-holdout-manifest/1",
+  "sealed": true
+}

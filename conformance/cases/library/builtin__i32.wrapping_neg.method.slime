@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (0i32).wrapping_neg() == 0i32
+}

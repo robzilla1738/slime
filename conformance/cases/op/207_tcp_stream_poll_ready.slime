@@ -1,0 +1,17 @@
+fn run() -> bool uses { Net, Clock } {
+    let dl = Clock.deadline_after_ns(5000000000u64)
+    let listener = match Net.tcp_listen(SockAddr.loopback(0u32)) { Ok(v) => v, Err(_) => { return false } }
+    let addr = match listener.local_addr() { Ok(v) => v, Err(_) => { let _ = listener.close(); return false } }
+    let client = match Net.tcp_connect(addr, dl) { Ok(v) => v, Err(_) => { let _ = listener.close(); return false } }
+    let pair = match listener.accept(dl) { Ok(v) => v, Err(_) => { let _ = client.close(); let _ = listener.close(); return false } }
+    let (server, _peer) = pair
+    assert match client.write("b".as_bytes(), dl) { Ok(n) => n == 1usize, Err(_) => false }
+    assert match server.poll_ready(1u32, dl) { Ok(events) => (events & 1u32) != 0u32, Err(_) => false }
+    assert match client.close() { Ok(_) => true, Err(_) => false }
+    assert match server.close() { Ok(_) => true, Err(_) => false }
+    assert match listener.close() { Ok(_) => true, Err(_) => false }
+    true
+}
+pub fn main() uses { Net, Clock } {
+    assert run()
+}

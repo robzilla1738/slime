@@ -1,0 +1,4 @@
+pub fn main() {
+    let parts = " a  b\tc ".split_whitespace()
+    assert parts.len() == 3usize
+}

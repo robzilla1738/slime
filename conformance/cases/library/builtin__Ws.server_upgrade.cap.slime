@@ -1,0 +1,6 @@
+pub fn main() uses { Ws } {
+    match Ws.server_upgrade("".as_bytes(), 1024u32) {
+        Ok(out) => { assert out.len() > 0usize },
+        Err(_) => (),
+    }
+}

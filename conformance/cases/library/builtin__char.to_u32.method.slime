@@ -1,0 +1,3 @@
+pub fn main() {
+    assert 'A'.to_u32() == 65u32
+}

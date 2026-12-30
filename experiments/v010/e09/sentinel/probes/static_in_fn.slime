@@ -1,0 +1,4 @@
+fn f() -> i32 {
+    static EMPTY: i32 = 1
+    EMPTY
+}

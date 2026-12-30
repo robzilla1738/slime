@@ -1,0 +1,5 @@
+pub fn main() {
+    let s = Shared.new(42)
+    let c = s.clone()
+    assert c.ref_count() == 2u64
+}

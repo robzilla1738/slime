@@ -1,0 +1,5 @@
+pub fn main() {
+    let mut s: Set<i32> = Set.new()
+    let _ = s.insert(4)
+    assert s.swap_remove(4)
+}

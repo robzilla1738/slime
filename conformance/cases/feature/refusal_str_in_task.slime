@@ -1,0 +1,4 @@
+fn forward(label: str) -> str from label {
+    tasks { spawn { return label } }
+    label
+}

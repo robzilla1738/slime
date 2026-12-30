@@ -1,0 +1,4 @@
+pub fn main() {
+    let a: Result<i32, i32> = Ok(4)
+    assert a.map(|x| x + 3).unwrap() == 7
+}

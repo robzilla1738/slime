@@ -1,0 +1,3 @@
+pub fn main() {
+    assert dbg(7) == 7
+}

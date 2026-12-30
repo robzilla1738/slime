@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (9i16).clamp(0i16, 5i16) == 5i16
+}

@@ -1,0 +1,4 @@
+pub fn main() {
+    let a = [1, 2]
+    assert a.split_at(1usize).is_some()
+}

@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (2usize).checked_add(3usize).unwrap() == 5usize
+}

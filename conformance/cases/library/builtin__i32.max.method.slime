@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (3i32).max(7i32) == 7i32
+}

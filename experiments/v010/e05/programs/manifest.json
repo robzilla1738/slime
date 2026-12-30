@@ -1,0 +1,352 @@
+{
+  "schema": "slime-e05-reconstructed-ownership-pairs/1",
+  "note": "Reconstructed cases for E05; not the missing historical 1,167-case Linux corpus.",
+  "path_base": "repository root",
+  "count": 43,
+  "cases": [
+    {
+      "id": "u01",
+      "family": "vec_insert",
+      "mechanism": "vec_insert",
+      "description": "Supplied insert program: Vec.insert stores a str view; clear+push_str leaves x stale",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u01.slime",
+      "valid": "experiments/v010/e05/programs/valid/v01.slime"
+    },
+    {
+      "id": "u02",
+      "family": "vec_insert",
+      "mechanism": "vec_insert",
+      "description": "Vec.insert stores a view read through the row after clear",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u02.slime",
+      "valid": "experiments/v010/e05/programs/valid/v02.slime"
+    },
+    {
+      "id": "u03",
+      "family": "vec_insert",
+      "mechanism": "vec_insert",
+      "description": "Vec.insert stores a view then the owner is grown",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u03.slime",
+      "valid": "experiments/v010/e05/programs/valid/v03.slime"
+    },
+    {
+      "id": "u04",
+      "family": "vec_insert",
+      "mechanism": "vec_insert",
+      "description": "Vec.insert stores a view then a loop-break move clears the owner",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u04.slime",
+      "valid": "experiments/v010/e05/programs/valid/v04.slime"
+    },
+    {
+      "id": "u05",
+      "family": "vec_insert",
+      "mechanism": "vec_insert",
+      "description": "Vec.insert stores a view then the owner is overwritten into another variable",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u05.slime",
+      "valid": "experiments/v010/e05/programs/valid/v05.slime"
+    },
+    {
+      "id": "u06",
+      "family": "vec_insert",
+      "mechanism": "vec_insert",
+      "description": "Vec.insert stores a view inside a for loop then the owner is cleared",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u06.slime",
+      "valid": "experiments/v010/e05/programs/valid/v06.slime"
+    },
+    {
+      "id": "u07",
+      "family": "vec_insert",
+      "mechanism": "vec_insert",
+      "description": "A helper stores a str parameter into a Vec through a mut receiver",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u07.slime",
+      "valid": "experiments/v010/e05/programs/valid/v07.slime"
+    },
+    {
+      "id": "u08",
+      "family": "vec_insert",
+      "mechanism": "vec_insert",
+      "description": "A helper receives a fresh as_str view and stores it via Vec.insert",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u08.slime",
+      "valid": "experiments/v010/e05/programs/valid/v08.slime"
+    },
+    {
+      "id": "u09",
+      "family": "vec_insert",
+      "mechanism": "vec_insert",
+      "description": "Vec.insert stores a named view variable and a copy read from the row",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u09.slime",
+      "valid": "experiments/v010/e05/programs/valid/v09.slime"
+    },
+    {
+      "id": "u10",
+      "family": "vec_insert",
+      "mechanism": "vec_insert",
+      "description": "Vec.insert stores views of two owners; clearing the first leaves it stale",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u10.slime",
+      "valid": "experiments/v010/e05/programs/valid/v10.slime"
+    },
+    {
+      "id": "u11",
+      "family": "vec_insert",
+      "mechanism": "vec_insert",
+      "description": "Vec.insert stores views of two owners; clearing the second leaves it stale",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u11.slime",
+      "valid": "experiments/v010/e05/programs/valid/v11.slime"
+    },
+    {
+      "id": "u12",
+      "family": "vec_insert",
+      "mechanism": "vec_insert",
+      "description": "A helper stores two str parameters into a Vec",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u12.slime",
+      "valid": "experiments/v010/e05/programs/valid/v12.slime"
+    },
+    {
+      "id": "u13",
+      "family": "vec_insert",
+      "mechanism": "vec_insert",
+      "description": "Vec.insert stores the same owner's view twice then the owner is cleared",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u13.slime",
+      "valid": "experiments/v010/e05/programs/valid/v13.slime"
+    },
+    {
+      "id": "u14",
+      "family": "vec_insert",
+      "mechanism": "vec_insert",
+      "description": "Vec.insert stores a split view then the owner grows",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u14.slime",
+      "valid": "experiments/v010/e05/programs/valid/v14.slime"
+    },
+    {
+      "id": "u15",
+      "family": "vec_insert",
+      "mechanism": "vec_insert",
+      "description": "Vec.insert stores a lines() view then a copied view is read after clear",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u15.slime",
+      "valid": "experiments/v010/e05/programs/valid/v15.slime"
+    },
+    {
+      "id": "u16",
+      "family": "vec_insert",
+      "mechanism": "vec_insert",
+      "description": "A helper inserts then the owner is moved by loop break and cleared",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u16.slime",
+      "valid": "experiments/v010/e05/programs/valid/v16.slime"
+    },
+    {
+      "id": "u17",
+      "family": "vec_insert",
+      "mechanism": "vec_insert",
+      "description": "A split view is copied into another Vec through insert then the source is cleared",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u17.slime",
+      "valid": "experiments/v010/e05/programs/valid/v17.slime"
+    },
+    {
+      "id": "u18",
+      "family": "vec_insert",
+      "mechanism": "vec_insert",
+      "description": "A lines() view is copied into another Vec through insert then the source is cleared",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u18.slime",
+      "valid": "experiments/v010/e05/programs/valid/v18.slime"
+    },
+    {
+      "id": "u19",
+      "family": "vec_index_assign",
+      "mechanism": "vec_index_assign",
+      "description": "Vec index assignment stores a view, copied out before the owner is cleared",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u19.slime",
+      "valid": "experiments/v010/e05/programs/valid/v19.slime"
+    },
+    {
+      "id": "u20",
+      "family": "vec_index_assign",
+      "mechanism": "vec_index_assign",
+      "description": "Vec index assignment stores a view read directly after clear",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u20.slime",
+      "valid": "experiments/v010/e05/programs/valid/v20.slime"
+    },
+    {
+      "id": "u21",
+      "family": "vec_index_assign",
+      "mechanism": "vec_index_assign",
+      "description": "Vec index assignment stores a view then the owner grows",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u21.slime",
+      "valid": "experiments/v010/e05/programs/valid/v21.slime"
+    },
+    {
+      "id": "u22",
+      "family": "vec_index_assign",
+      "mechanism": "vec_index_assign",
+      "description": "Vec index assignment stores a view then a loop-break move clears the owner",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u22.slime",
+      "valid": "experiments/v010/e05/programs/valid/v22.slime"
+    },
+    {
+      "id": "u23",
+      "family": "vec_index_assign",
+      "mechanism": "vec_index_assign",
+      "description": "Vec index assignment stores a view then the owner is moved into another binding",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u23.slime",
+      "valid": "experiments/v010/e05/programs/valid/v23.slime"
+    },
+    {
+      "id": "u24",
+      "family": "vec_index_assign",
+      "mechanism": "vec_index_assign",
+      "description": "Vec index assignment runs in a loop before the owner is cleared",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u24.slime",
+      "valid": "experiments/v010/e05/programs/valid/v24.slime"
+    },
+    {
+      "id": "u25",
+      "family": "vec_index_assign",
+      "mechanism": "vec_index_assign",
+      "description": "A helper writes a str parameter through Vec index assignment",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u25.slime",
+      "valid": "experiments/v010/e05/programs/valid/v25.slime"
+    },
+    {
+      "id": "u26",
+      "family": "vec_index_assign",
+      "mechanism": "vec_index_assign",
+      "description": "Vec index assignment stores a named view variable",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u26.slime",
+      "valid": "experiments/v010/e05/programs/valid/v26.slime"
+    },
+    {
+      "id": "u27",
+      "family": "vec_index_assign",
+      "mechanism": "vec_index_assign",
+      "description": "A helper receives a fresh as_str view and writes it through Vec index assignment",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u27.slime",
+      "valid": "experiments/v010/e05/programs/valid/v27.slime"
+    },
+    {
+      "id": "u28",
+      "family": "vec_index_assign",
+      "mechanism": "vec_index_assign",
+      "description": "Vec index assignment at slot one then the owner is cleared",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u28.slime",
+      "valid": "experiments/v010/e05/programs/valid/v28.slime"
+    },
+    {
+      "id": "u29",
+      "family": "vec_index_assign",
+      "mechanism": "vec_index_assign",
+      "description": "Vec index assignment stores two owners' views; clearing the second leaves it stale",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u29.slime",
+      "valid": "experiments/v010/e05/programs/valid/v29.slime"
+    },
+    {
+      "id": "u30",
+      "family": "vec_index_assign",
+      "mechanism": "vec_index_assign",
+      "description": "A loop assigns a local view into a Vec slot then the owner is cleared",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u30.slime",
+      "valid": "experiments/v010/e05/programs/valid/v30.slime"
+    },
+    {
+      "id": "u31",
+      "family": "vec_index_assign",
+      "mechanism": "vec_index_assign",
+      "description": "A view copied from a slot is copied again before the owner is cleared",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u31.slime",
+      "valid": "experiments/v010/e05/programs/valid/v31.slime"
+    },
+    {
+      "id": "u32",
+      "family": "vec_index_assign",
+      "mechanism": "vec_index_assign",
+      "description": "A split view is copied into another Vec through index assignment then the source is cleared",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u32.slime",
+      "valid": "experiments/v010/e05/programs/valid/v32.slime"
+    },
+    {
+      "id": "u33",
+      "family": "vec_index_assign",
+      "mechanism": "vec_index_assign",
+      "description": "A lines() view is copied into another Vec through index assignment then the source is cleared",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u33.slime",
+      "valid": "experiments/v010/e05/programs/valid/v33.slime"
+    },
+    {
+      "id": "u34",
+      "family": "map_entry",
+      "mechanism": "map_entry_or_insert",
+      "description": "Supplied entry program: Map.entry or_insert moves o while parts is live, then m.clear",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u34.slime",
+      "valid": "experiments/v010/e05/programs/valid/v34.slime"
+    },
+    {
+      "id": "u35",
+      "family": "map_entry",
+      "mechanism": "map_entry_or_insert",
+      "description": "Map.entry or_insert moves the owner while a lines() view is live",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u35.slime",
+      "valid": "experiments/v010/e05/programs/valid/v35.slime"
+    },
+    {
+      "id": "u36",
+      "family": "map_entry",
+      "mechanism": "map_entry_or_insert",
+      "description": "Map.entry insert followed by Map.remove drops the owner while a split view is live",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u36.slime",
+      "valid": "experiments/v010/e05/programs/valid/v36.slime"
+    },
+    {
+      "id": "u37",
+      "family": "map_entry",
+      "mechanism": "map_entry_or_insert",
+      "description": "Map.entry or_insert on a direct binding then m.clear leaves split view stale",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u37.slime",
+      "valid": "experiments/v010/e05/programs/valid/v37.slime"
+    },
+    {
+      "id": "u38",
+      "family": "map_entry",
+      "mechanism": "map_entry_or_insert",
+      "description": "Map.entry insert in a block, then bare Map.remove call, then stale split read",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u38.slime",
+      "valid": "experiments/v010/e05/programs/valid/v38.slime"
+    },
+    {
+      "id": "u39",
+      "family": "map_entry",
+      "mechanism": "map_entry_or_insert",
+      "description": "A split view is stored in another Vec before entry move and m.clear",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u39.slime",
+      "valid": "experiments/v010/e05/programs/valid/v39.slime"
+    },
+    {
+      "id": "u40",
+      "family": "map_entry",
+      "mechanism": "map_entry_or_insert",
+      "description": "A lines() view is stored in another Vec before entry move and m.clear",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u40.slime",
+      "valid": "experiments/v010/e05/programs/valid/v40.slime"
+    },
+    {
+      "id": "u41",
+      "family": "map_entry",
+      "mechanism": "map_entry_or_insert",
+      "description": "A split view is stored in another Vec by index assignment before entry move and m.clear",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u41.slime",
+      "valid": "experiments/v010/e05/programs/valid/v41.slime"
+    },
+    {
+      "id": "u42",
+      "family": "loop_break",
+      "mechanism": "loop_break_move",
+      "description": "Supplied loop program: loop-break moves o while parts is live, then w.clear",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u42.slime",
+      "valid": "experiments/v010/e05/programs/valid/v42.slime"
+    },
+    {
+      "id": "u43",
+      "family": "loop_break",
+      "mechanism": "loop_break_move",
+      "description": "loop-break moves o while a lines() view is live, then w.clear",
+      "unsafe": "experiments/v010/e05/programs/unsafe/u43.slime",
+      "valid": "experiments/v010/e05/programs/valid/v43.slime"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+(program
+  (fn take_len ((take b Buf)) -> Int
+    (len b))
+  (fn probe () -> Int
+    (let mut a (buf)
+      (do
+        (push! a 4)
+        (push! a 5)
+        (let b (move a)
+          (let c (move b)
+            (call take_len (move c))))))))

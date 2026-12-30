@@ -1,0 +1,5 @@
+pub fn main() {
+    let mut s = String.from("a")
+    s.push_str("b")
+    assert s.as_str() == "ab"
+}

@@ -1,0 +1,6 @@
+pub fn main() {
+    let mut v: Vec<i32> = Vec.new()
+    v.push(9)
+    assert v.get(0usize).unwrap() == 9
+    assert v.get(1usize).is_none()
+}

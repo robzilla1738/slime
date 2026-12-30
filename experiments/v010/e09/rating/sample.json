@@ -1,0 +1,142 @@
+[
+  {
+    "n": 1,
+    "file": "ast.rs",
+    "name": "as_ident",
+    "rust_line": 554,
+    "slime_line": 521
+  },
+  {
+    "n": 2,
+    "file": "ast.rs",
+    "name": "as_str",
+    "rust_line": 744,
+    "slime_line": 703
+  },
+  {
+    "n": 3,
+    "file": "ast.rs",
+    "name": "as_str",
+    "rust_line": 774,
+    "slime_line": 733
+  },
+  {
+    "n": 4,
+    "file": "ast.rs",
+    "name": "as_str",
+    "rust_line": 831,
+    "slime_line": 790
+  },
+  {
+    "n": 5,
+    "file": "ast.rs",
+    "name": "binding_power",
+    "rust_line": 856,
+    "slime_line": 815
+  },
+  {
+    "n": 6,
+    "file": "fmt_spec.rs",
+    "name": "parse",
+    "rust_line": 75,
+    "slime_line": 75
+  },
+  {
+    "n": 7,
+    "file": "fmt_spec.rs",
+    "name": "parse_align",
+    "rust_line": 176,
+    "slime_line": 223
+  },
+  {
+    "n": 8,
+    "file": "lexer.rs",
+    "name": "eat",
+    "rust_line": 83,
+    "slime_line": 87
+  },
+  {
+    "n": 9,
+    "file": "lexer.rs",
+    "name": "is_ident_start",
+    "rust_line": 795,
+    "slime_line": 811
+  },
+  {
+    "n": 10,
+    "file": "lexer.rs",
+    "name": "peek_second",
+    "rust_line": 61,
+    "slime_line": 62
+  },
+  {
+    "n": 11,
+    "file": "lexer.rs",
+    "name": "rest",
+    "rust_line": 51,
+    "slime_line": 51
+  },
+  {
+    "n": 12,
+    "file": "lexer.rs",
+    "name": "scan_block_comment",
+    "rust_line": 200,
+    "slime_line": 208
+  },
+  {
+    "n": 13,
+    "file": "lexer.rs",
+    "name": "scan_char",
+    "rust_line": 620,
+    "slime_line": 624
+  },
+  {
+    "n": 14,
+    "file": "lexer.rs",
+    "name": "scan_numeric_suffix",
+    "rust_line": 570,
+    "slime_line": 574
+  },
+  {
+    "n": 15,
+    "file": "lexer.rs",
+    "name": "scan_radix_int",
+    "rust_line": 514,
+    "slime_line": 522
+  },
+  {
+    "n": 16,
+    "file": "lexer.rs",
+    "name": "scan_trivia",
+    "rust_line": 124,
+    "slime_line": 132
+  },
+  {
+    "n": 17,
+    "file": "lexer.rs",
+    "name": "try_scan_raw_string",
+    "rust_line": 742,
+    "slime_line": 762
+  },
+  {
+    "n": 18,
+    "file": "token.rs",
+    "name": "ends_stmt",
+    "rust_line": 439,
+    "slime_line": 436
+  },
+  {
+    "n": 19,
+    "file": "token.rs",
+    "name": "is_comment",
+    "rust_line": 36,
+    "slime_line": 36
+  },
+  {
+    "n": 20,
+    "file": "token.rs",
+    "name": "prefix",
+    "rust_line": 72,
+    "slime_line": 69
+  }
+]

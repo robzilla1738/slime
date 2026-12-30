@@ -1,0 +1,4 @@
+pub fn main() {
+    let x: u8 = 9u8
+    assert x.wrap_u8() == 9u8
+}

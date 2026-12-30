@@ -1,0 +1,7 @@
+(program
+  (fn probe () -> Int
+    (let mut v (buf)
+      (do
+        (push! v 9)
+        (tasks
+          (spawn (do (push! v 1) (len v))))))))

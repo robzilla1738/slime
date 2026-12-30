@@ -1,0 +1,346 @@
+{
+  "input": {
+    "root": "app",
+    "packages": {
+      "app": {
+        "version": "0.1.0",
+        "edition": "0.5",
+        "trusted": false,
+        "requires": [
+          "Clock"
+        ],
+        "dependencies": {
+          "files": {
+            "source": {
+              "kind": "path",
+              "value": "../files"
+            },
+            "capabilities": [],
+            "grants": [
+              {
+                "capability": "Fs",
+                "readonly": true,
+                "root": "/data"
+              }
+            ],
+            "allow_trusted": false
+          },
+          "metrics": {
+            "source": {
+              "kind": "path",
+              "value": "../metrics"
+            },
+            "capabilities": [
+              "Clock"
+            ],
+            "grants": [],
+            "allow_trusted": true
+          }
+        }
+      },
+      "files": {
+        "version": "0.2.0",
+        "edition": "0.5",
+        "trusted": false,
+        "requires": [
+          "Fs"
+        ],
+        "dependencies": {
+          "helper": {
+            "source": {
+              "kind": "path",
+              "value": "../helper"
+            },
+            "capabilities": [
+              "Fs"
+            ],
+            "grants": [],
+            "allow_trusted": false
+          }
+        }
+      },
+      "helper": {
+        "version": "0.1.0",
+        "edition": "0.5",
+        "trusted": false,
+        "requires": [
+          "Fs"
+        ],
+        "dependencies": {}
+      },
+      "metrics": {
+        "version": "0.3.0",
+        "edition": "0.5",
+        "trusted": true,
+        "requires": [
+          "Clock"
+        ],
+        "dependencies": {}
+      }
+    }
+  },
+  "expected": {
+    "admitted": true,
+    "root": "app",
+    "closure": [
+      "app",
+      "files",
+      "helper",
+      "metrics"
+    ],
+    "edge_grants": {
+      "app->files": [
+        "Fs"
+      ],
+      "app->metrics": [
+        "Clock"
+      ],
+      "files->helper": [
+        "Fs"
+      ]
+    },
+    "grants": [
+      {
+        "edge": "app->files",
+        "grant": {
+          "capability": "Fs",
+          "readonly": true,
+          "root": "/data"
+        }
+      }
+    ]
+  },
+  "negative_wire": [
+    {
+      "name": "trusted_not_allowed",
+      "patch": [
+        {
+          "path": [
+            "payload",
+            "edges",
+            1,
+            "allow_trusted"
+          ],
+          "value": false
+        }
+      ],
+      "expect_error": "E_PACKAGE_TRUSTED"
+    },
+    {
+      "name": "capability_not_granted",
+      "patch": [
+        {
+          "path": [
+            "payload",
+            "edges",
+            0,
+            "grants"
+          ],
+          "value": []
+        }
+      ],
+      "expect_error": "E_PACKAGE_CAPABILITY"
+    },
+    {
+      "name": "missing_child",
+      "patch": [
+        {
+          "path": [
+            "payload",
+            "edges",
+            2,
+            "child"
+          ],
+          "value": "missing"
+        }
+      ],
+      "expect_error": "E_PACKAGE_UNKNOWN"
+    },
+    {
+      "name": "dependency_cycle",
+      "patch": [
+        {
+          "path": [
+            "payload",
+            "edges",
+            0,
+            "child"
+          ],
+          "value": "app"
+        }
+      ],
+      "expect_error": "E_PACKAGE_CYCLE"
+    },
+    {
+      "name": "unreachable_edge_missing_grant",
+      "patch": [
+        {
+          "path": [
+            "payload",
+            "packages"
+          ],
+          "value": [
+            {
+              "name": "app",
+              "version": "0.1.0",
+              "edition": "0.5",
+              "trusted": false,
+              "requires": [
+                "Clock"
+              ]
+            },
+            {
+              "name": "extra",
+              "version": "0.1.0",
+              "edition": "0.5",
+              "trusted": false,
+              "requires": []
+            },
+            {
+              "name": "files",
+              "version": "0.2.0",
+              "edition": "0.5",
+              "trusted": false,
+              "requires": [
+                "Fs"
+              ]
+            },
+            {
+              "name": "helper",
+              "version": "0.1.0",
+              "edition": "0.5",
+              "trusted": false,
+              "requires": [
+                "Fs"
+              ]
+            },
+            {
+              "name": "metrics",
+              "version": "0.3.0",
+              "edition": "0.5",
+              "trusted": true,
+              "requires": [
+                "Clock"
+              ]
+            }
+          ]
+        },
+        {
+          "path": [
+            "payload",
+            "edges",
+            2,
+            "parent"
+          ],
+          "value": "extra"
+        },
+        {
+          "path": [
+            "payload",
+            "edges",
+            2,
+            "capabilities"
+          ],
+          "value": []
+        }
+      ],
+      "expect_error": "E_PACKAGE_CAPABILITY"
+    }
+  ],
+  "negative_input": [
+    {
+      "name": "unknown_capability",
+      "patch": [
+        {
+          "path": [
+            "packages",
+            "app",
+            "requires",
+            0
+          ],
+          "value": "Magic"
+        }
+      ],
+      "expect_error": "E_PACKAGE_CAPABILITY_UNKNOWN"
+    },
+    {
+      "name": "bad_version",
+      "patch": [
+        {
+          "path": [
+            "packages",
+            "app",
+            "version"
+          ],
+          "value": "v1"
+        }
+      ],
+      "expect_error": "E_PACKAGE_STRUCTURE"
+    },
+    {
+      "name": "fs_grant_without_root",
+      "patch": [
+        {
+          "path": [
+            "packages",
+            "app",
+            "dependencies",
+            "files",
+            "grants",
+            0,
+            "root"
+          ],
+          "value": ""
+        }
+      ],
+      "expect_error": "E_PACKAGE_GRANT"
+    }
+  ],
+  "extra_cases": [
+    {
+      "name": "alias_key_uses_alias",
+      "patch": [
+        {
+          "path": [
+            "payload",
+            "edges",
+            0,
+            "alias"
+          ],
+          "value": "doc_files"
+        }
+      ],
+      "expected": {
+        "admitted": true,
+        "root": "app",
+        "closure": [
+          "app",
+          "files",
+          "helper",
+          "metrics"
+        ],
+        "edge_grants": {
+          "app->doc_files": [
+            "Fs"
+          ],
+          "app->metrics": [
+            "Clock"
+          ],
+          "files->helper": [
+            "Fs"
+          ]
+        },
+        "grants": [
+          {
+            "edge": "app->doc_files",
+            "grant": {
+              "capability": "Fs",
+              "readonly": true,
+              "root": "/data"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

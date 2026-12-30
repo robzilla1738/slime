@@ -1,0 +1,5 @@
+pub fn main() {
+    let mut s = String.from("hi")
+    s.clear()
+    assert s.is_empty()
+}

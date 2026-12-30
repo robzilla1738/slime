@@ -1,0 +1,59 @@
+{
+  "order": "E08",
+  "question": "Can a simple rule choose between scalar, SIMD, all cores and the GPU?",
+  "preregistered": true,
+  "host_class": "Apple Silicon macOS ARM64 with Metal GPU (measured host recorded in machine.txt)",
+  "kernels": {
+    "total": 30,
+    "train_ids": [0, 2, 3, 5, 7, 9, 12, 13, 14, 16, 18, 19, 21, 23, 26, 27, 29],
+    "holdout_ids": [1, 4, 6, 8, 10, 11, 15, 17, 20, 22, 24, 25, 28],
+    "split_note": "stratified over the six kernel categories; fixed before measurement"
+  },
+  "sizes": [16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 8388608],
+  "sizes_train_indices": [0, 2, 3, 5, 6, 8],
+  "sizes_holdout_indices": [1, 4, 7, 9],
+  "primary_holdout_cells": "holdout kernels x holdout sizes (13 x 4 = 52 cells)",
+  "secondary_holdout_cells": [
+    "holdout kernels at train sizes (13 x 6 = 78)",
+    "train kernels at holdout sizes (17 x 4 = 68)",
+    "holdout kernels at all sizes (13 x 10 = 130)"
+  ],
+  "measurement": {
+    "trials": 31,
+    "warmup": 3,
+    "order": "paired randomized backend order per cell and trial from fixed seed",
+    "replicate_rule": "reps = clamp(1024/n, 1, 64), timing divided by reps; elapsed wall clock CLOCK_MONOTONIC_RAW",
+    "gpu_boundary": "memcpy host arrays into shared Metal buffers, command buffer encode/commit/wait, memcpy output back",
+    "cpu_boundary": "one call into prepared arrays; cores uses persistent 10-thread pool (main + 9 workers) with the SIMD-compiled kernel per chunk",
+    "correctness": "every backend bitwise equal to scalar reference on every 30x10 cell before timing; separate verify pass and independent Python oracle at n=64"
+  },
+  "backends": ["scalar", "simd", "cores", "gpu"],
+  "rule": {
+    "name": "nonnegative linear cost model",
+    "features": ["1", "n/1e6", "n*ops/1e8", "n*loads/1e8", "n*strided/1e8", "n*log2(n)/1e8"],
+    "fit": "per-backend nonnegative least squares on training cells (train kernels x train sizes = 17 x 6 = 102 cells) using median call time in ns",
+    "select": "argmin predicted ns; tie order scalar, simd, cores, gpu",
+    "calibration_calls": 0
+  },
+  "fallback": {
+    "name": "short trial run at start",
+    "primary_trial1": "one call per eligible backend; pick fastest sample; winner's trial call is the first delivered call; subsequent calls use the winner; trial cost = sum of the 4 trial-call samples",
+    "ideal_trial1_median": "same but selection and trial cost use per-cell medians (optimistic lower bound)"
+  },
+  "metrics": {
+    "oracle": "median-fastest backend per cell",
+    "best_fixed_choice": "single backend with lowest geometric mean median time over the holdout cells; also report fixed total and per-cell ratio",
+    "acceptance_reference": "G08 raised bar: within 10% of best in 95% of cases and never >1.5x worse",
+    "a11_bursts": {
+      "bursts_short": [1, 8, 38],
+      "burst_long": 1000,
+      "short_comparator": "prepared scalar: B * median_scalar_ns (no setup)",
+      "long_comparator": "best legal fixed backend per cell: cold min_b(setup_b + B*t_b), warm min_b(B*t_b)",
+      "cold": "auto includes setup once (chosen backend for rule; all eligible backends for trial fallback) and calibration/trial calls",
+      "warm": "setup excluded; rule has no calibration; trial fallback keeps trial-call cost",
+      "upper_bound": "bootstrap 95% upper bound of aggregate ratio over holdout cells, 5000 resamples, fixed seed; also report worst cell and p95 cell ratio"
+    }
+  },
+  "bootstrap_seed": 235450375,
+  "bootstrap_resamples": 5000
+}

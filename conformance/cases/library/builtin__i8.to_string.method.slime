@@ -1,0 +1,3 @@
+pub fn main() {
+    assert (-7i8).to_string().as_str() == "-7"
+}

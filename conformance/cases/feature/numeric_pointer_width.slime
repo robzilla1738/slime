@@ -1,0 +1,6 @@
+pub fn main() {
+    let size: usize = 4294967295usize
+    assert size == 4294967295usize
+    let x = 7usize
+    assert x.to_u64() == 7u64
+}

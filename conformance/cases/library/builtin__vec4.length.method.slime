@@ -1,0 +1,3 @@
+pub fn main() {
+    assert abs(vec4(1.0, 2.0, 2.0, 4.0).length() - 5.0) < 0.001
+}

@@ -1,0 +1,3 @@
+pub fn main() {
+    assert round(2.6) == 3.0
+}

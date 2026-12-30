@@ -1,0 +1,4 @@
+pub fn main() {
+    let b = AtomicBool.new(true)
+    assert b.load()
+}

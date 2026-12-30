@@ -1,0 +1,8 @@
+(program
+  (fn probe () -> Int
+    (let mut v (buf)
+      (do
+        (push! v 1)
+        (let a (move v)
+          (let b (move v)
+            (add (len a) (len b))))))))

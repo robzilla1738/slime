@@ -1,0 +1,266 @@
+{
+  "as_cast": {
+    "exit": 1,
+    "first_code": "E0101",
+    "mode": "check",
+    "status": "fail"
+  },
+  "bound_chars_next": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "check",
+    "status": "pass"
+  },
+  "box_coerce_to_value": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "test",
+    "status": "pass"
+  },
+  "box_field_access": {
+    "exit": 1,
+    "first_code": "E0306",
+    "mode": "test",
+    "status": "fail"
+  },
+  "box_recursive_derive": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "check",
+    "status": "pass"
+  },
+  "box_recursive_derive_clone": {
+    "exit": 1,
+    "first_code": "E0208",
+    "mode": "check",
+    "status": "fail"
+  },
+  "builder_mut_self_return": {
+    "exit": 1,
+    "first_code": "E_MOVE_OUT_OF_BORROW",
+    "mode": "check",
+    "status": "fail"
+  },
+  "builder_take_self_rebuild": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "test",
+    "status": "pass"
+  },
+  "byte_char_literal": {
+    "exit": 1,
+    "first_code": "E0101",
+    "mode": "check",
+    "status": "fail"
+  },
+  "char_is_ascii_digit": {
+    "exit": 1,
+    "first_code": "E0310",
+    "mode": "check",
+    "status": "fail"
+  },
+  "char_is_whitespace": {
+    "exit": 1,
+    "first_code": "E0310",
+    "mode": "check",
+    "status": "fail"
+  },
+  "chars_next_iterator": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "check",
+    "status": "pass"
+  },
+  "const_fn": {
+    "exit": 1,
+    "first_code": "E0101",
+    "mode": "check",
+    "status": "fail"
+  },
+  "deref_operator": {
+    "exit": 1,
+    "first_code": "E0101",
+    "mode": "check",
+    "status": "fail"
+  },
+  "display_trait_impl": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "check",
+    "status": "pass"
+  },
+  "doubled_brace_in_string": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "test",
+    "status": "pass"
+  },
+  "for_mut_elements": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "test",
+    "status": "pass"
+  },
+  "format_macro_positional": {
+    "exit": 1,
+    "first_code": "E0101",
+    "mode": "check",
+    "status": "fail"
+  },
+  "impl_associated_const": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "check",
+    "status": "pass"
+  },
+  "impl_trait_param": {
+    "exit": 1,
+    "first_code": "E0101",
+    "mode": "check",
+    "status": "fail"
+  },
+  "integer_i64_from": {
+    "exit": 1,
+    "first_code": "E0310",
+    "mode": "check",
+    "status": "fail"
+  },
+  "literal_brace_in_string": {
+    "exit": 1,
+    "first_code": "E0102",
+    "mode": "test",
+    "status": "fail"
+  },
+  "macro_rules": {
+    "exit": 1,
+    "first_code": "E0101",
+    "mode": "check",
+    "status": "fail"
+  },
+  "matches_or_pattern": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "test",
+    "status": "pass"
+  },
+  "once_lock_unavailable": {
+    "exit": 1,
+    "first_code": "E0211",
+    "mode": "check",
+    "status": "fail"
+  },
+  "option_reuse_after_pattern": {
+    "exit": 1,
+    "first_code": "E_USE_AFTER_MOVE",
+    "mode": "check",
+    "status": "fail"
+  },
+  "rust_string_literal_interpolation": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "test",
+    "status": "pass"
+  },
+  "static_const_outside_fn": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "test",
+    "status": "pass"
+  },
+  "static_in_fn": {
+    "exit": 1,
+    "first_code": "E0101",
+    "mode": "check",
+    "status": "fail"
+  },
+  "str_get_range": {
+    "exit": 1,
+    "first_code": "E0310",
+    "mode": "check",
+    "status": "fail"
+  },
+  "str_to_owned": {
+    "exit": 1,
+    "first_code": "E0310",
+    "mode": "check",
+    "status": "fail"
+  },
+  "str_to_string": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "check",
+    "status": "pass"
+  },
+  "string_slice_return": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "check",
+    "status": "pass"
+  },
+  "temporary_chars_next": {
+    "exit": 1,
+    "first_code": "E0405",
+    "mode": "check",
+    "status": "fail"
+  },
+  "tuple_struct": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "check",
+    "status": "pass"
+  },
+  "tuple_struct_constructor": {
+    "exit": 1,
+    "first_code": "E0308",
+    "mode": "check",
+    "status": "fail"
+  },
+  "u32_to_char": {
+    "exit": 1,
+    "first_code": "E0310",
+    "mode": "check",
+    "status": "fail"
+  },
+  "u32_to_char_workaround": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "test",
+    "status": "pass"
+  },
+  "u8_ascii_digit_method": {
+    "exit": 1,
+    "first_code": "E0310",
+    "mode": "check",
+    "status": "fail"
+  },
+  "u8_to_char": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "check",
+    "status": "pass"
+  },
+  "vec_equality": {
+    "exit": 1,
+    "first_code": "E0405",
+    "mode": "test",
+    "status": "fail"
+  },
+  "view_return_with_from": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "check",
+    "status": "pass"
+  },
+  "view_return_without_from": {
+    "exit": 0,
+    "first_code": null,
+    "mode": "check",
+    "status": "pass"
+  },
+  "write_macro": {
+    "exit": 1,
+    "first_code": "E0101",
+    "mode": "check",
+    "status": "fail"
+  }
+}

@@ -1,0 +1,2 @@
+oracle_selftest N=1500000 edges=80
+failures add=0 mul=0 div=0 sqrt=0 fma=0 lt=0

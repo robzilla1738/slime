@@ -24,6 +24,21 @@ that test under `api.example`. To see a failure, change the expected ID in
 the first assertion in `packages/dispatch_score/src/lib.slime` from `7u32`
 to `11u32` and rerun the test. Restore `7u32` and check that it passes again.
 
+## Dispatch Live flagship contract
+
+The v0.1.0 Dispatch Live contract lives in [live/CONTRACT.md](live/CONTRACT.md)
+with pinned constants in [live/contract.toml](live/contract.toml). Its separate
+wide-integer scalar oracle, independent receipt checker, frozen public seeds
+and sealed holdouts live under `bench/v008/oracle/` and import no production
+kernels. Run their acceptance checks from the repository root:
+
+```sh
+python3 -B bench/v008/oracle/test_live_oracle.py -v
+```
+
+The old Dispatch application, `packages/dispatch_score` and its replay remain
+unchanged for the historical 100,003-point workload.
+
 ## Reproduce the incident
 
 Stay in `routing`. For the native exercise, install Python 3, clang and

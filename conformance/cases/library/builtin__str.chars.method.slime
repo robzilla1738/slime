@@ -1,0 +1,3 @@
+pub fn main() {
+    assert "hi".chars().len() == 2usize
+}

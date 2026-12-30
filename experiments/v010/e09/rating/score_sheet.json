@@ -1,0 +1,29 @@
+{
+  "reader": "quartz (independent reviewer)",
+  "date": "2026-12-29",
+  "sample_source": "rating/packet.md",
+  "rows": [
+    {"n": 1, "file": "ast.rs", "name": "as_ident", "names": 5, "clarity": 5, "idiomatic": 5, "artifacts": 5, "worth_keeping": 5},
+    {"n": 2, "file": "ast.rs", "name": "as_str", "names": 5, "clarity": 5, "idiomatic": 4, "artifacts": 3, "worth_keeping": 4},
+    {"n": 3, "file": "ast.rs", "name": "as_str", "names": 5, "clarity": 5, "idiomatic": 4, "artifacts": 3, "worth_keeping": 4},
+    {"n": 4, "file": "ast.rs", "name": "as_str", "names": 5, "clarity": 5, "idiomatic": 4, "artifacts": 3, "worth_keeping": 4},
+    {"n": 5, "file": "ast.rs", "name": "binding_power", "names": 5, "clarity": 5, "idiomatic": 4, "artifacts": 3, "worth_keeping": 4},
+    {"n": 6, "file": "fmt_spec.rs", "name": "parse", "names": 4, "clarity": 3, "idiomatic": 2, "artifacts": 1, "worth_keeping": 2},
+    {"n": 7, "file": "fmt_spec.rs", "name": "parse_align", "names": 5, "clarity": 5, "idiomatic": 5, "artifacts": 5, "worth_keeping": 5},
+    {"n": 8, "file": "lexer.rs", "name": "eat", "names": 5, "clarity": 5, "idiomatic": 4, "artifacts": 4, "worth_keeping": 4},
+    {"n": 9, "file": "lexer.rs", "name": "is_ident_start", "names": 5, "clarity": 5, "idiomatic": 4, "artifacts": 4, "worth_keeping": 4},
+    {"n": 10, "file": "lexer.rs", "name": "peek_second", "names": 5, "clarity": 5, "idiomatic": 4, "artifacts": 5, "worth_keeping": 4},
+    {"n": 11, "file": "lexer.rs", "name": "rest", "names": 5, "clarity": 5, "idiomatic": 5, "artifacts": 4, "worth_keeping": 4},
+    {"n": 12, "file": "lexer.rs", "name": "scan_block_comment", "names": 5, "clarity": 5, "idiomatic": 4, "artifacts": 4, "worth_keeping": 4},
+    {"n": 13, "file": "lexer.rs", "name": "scan_char", "names": 5, "clarity": 5, "idiomatic": 4, "artifacts": 4, "worth_keeping": 4},
+    {"n": 14, "file": "lexer.rs", "name": "scan_numeric_suffix", "names": 5, "clarity": 5, "idiomatic": 4, "artifacts": 4, "worth_keeping": 4},
+    {"n": 15, "file": "lexer.rs", "name": "scan_radix_int", "names": 4, "clarity": 4, "idiomatic": 3, "artifacts": 2, "worth_keeping": 3},
+    {"n": 16, "file": "lexer.rs", "name": "scan_trivia", "names": 4, "clarity": 3, "idiomatic": 2, "artifacts": 1, "worth_keeping": 2},
+    {"n": 17, "file": "lexer.rs", "name": "try_scan_raw_string", "names": 4, "clarity": 4, "idiomatic": 3, "artifacts": 3, "worth_keeping": 3},
+    {"n": 18, "file": "token.rs", "name": "ends_stmt", "names": 5, "clarity": 4, "idiomatic": 2, "artifacts": 2, "worth_keeping": 2},
+    {"n": 19, "file": "token.rs", "name": "is_comment", "names": 5, "clarity": 4, "idiomatic": 2, "artifacts": 2, "worth_keeping": 2},
+    {"n": 20, "file": "token.rs", "name": "prefix", "names": 5, "clarity": 5, "idiomatic": 4, "artifacts": 3, "worth_keeping": 4}
+  ],
+  "overall": 3,
+  "reason": "All 20 functions are understandable and several simple ones read cleanly, but many carry visible machine artifacts (double-spaced signatures, match-to-bool rewrites, String.from/.to_string(), manual byte/char helper loops) that a Slime programmer would rewrite; the 118-line mechanical parse is the clearest example."
+}

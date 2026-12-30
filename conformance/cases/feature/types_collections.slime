@@ -1,0 +1,17 @@
+pub fn main() {
+    let mut v: Vec<i32> = Vec.new()
+    v.push(1)
+    v.push(2)
+    assert v.len() == 2 && v.get(0usize) == Some(1)
+    let mut m: Map<String, i32> = Map.new()
+    m.insert(String.from("a"), 1)
+    assert m.get("a") == Some(1)
+    let mut s: Set<i32> = Set.new()
+    assert s.insert(1)
+    assert s.contains(1)
+    let mut t: table<i32> = table.new()
+    let id = t.insert(5)
+    assert t.get(id) == Some(5)
+    let c = t.into_columns()
+    assert c.len() == 1
+}

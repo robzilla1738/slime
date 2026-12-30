@@ -1,0 +1,12 @@
+@copy
+struct Pair { a: i32, b: i32 }
+fn sum_fields(p: Pair) -> i32 {
+    let mut s = 0
+    comptime for f in Pair.fields {
+        s += p.(f)
+    }
+    s
+}
+pub fn main() {
+    assert sum_fields(Pair { a: 19, b: 23 }) == 42
+}
