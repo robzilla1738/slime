@@ -158,7 +158,7 @@ and ticket21 5/5 (8.18 s); strict Clippy finished with no warnings;
 `r19*.test.mjs` 10/10 passed. On Windows the same ticket20/ticket21 binaries
 passed in 18.24 s and 52.17 s. The local R19 changes cost one C socket flag,
 one accepted-stream blocking line, one trap-source map argument, and the
-failure ledger below; no test was skipped and no expectation was lowered.
+failure ledger below; no test expectation was lowered. The only Windows test not compiled is the Unix-only ELF linker case recorded in the ledger and below; the 10 ignored tests are the existing opt-in/benchmark/network ignores.
 Windows MSVC clang has no linkable/runnable ASan+UBSan runtime in this image,
 so the sanitizer-instrumented harnesses run the same non-sanitizer assertions
 uninstrumented on Windows only (documented in `8efc9f0b`/`82f8725d`); Linux
@@ -288,7 +288,7 @@ the size check remains a real trap-reporting growth check.
 | `late_inference_preserves_wide_numbers_across_backends` | MSVC clang lacks ASan/UBSan runtime; guarded instrumentation retains assertions; MSVC -lm mapping | 8efc9f0b, 82f8725d |
 | `legacy_brace_warnings_follow_constant_bindings_in_each_module` | Windows interop/pkg/replay test portability: path separators, POSIX tools, node file URLs, C11 flags | 0c4dbb44 |
 | `linked_builtin_methods_work_without_privileging_the_importer` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
-| `linked_dynamic_symbols_survive_stripping_without_duplicate_charges` | Windows interop/pkg/replay test portability: path separators, POSIX tools, node file URLs, C11 flags | 0c4dbb44 |
+| `linked_dynamic_symbols_survive_stripping_without_duplicate_charges` | ELF dynamic-symbol test needs host `ld.lld`, which the Windows LLVM install omits; test is Unix-only (`#[cfg(unix)]`) | 0c4dbb44 |
 | `list_literal_into_vec_on_all_backends` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
 | `listener_survives_garbage_slowloris_endless_stream_and_flood` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
 | `llvm_ir_purity_no_table_overhead_and_vectorizable_retain_mut` | Windows LLVM distribution omits opt.exe; use clang -O3 pipeline | 8efc9f0b |
@@ -485,6 +485,24 @@ the size check remains a real trap-reporting growth check.
 | `verifier_225_regression_tests` | MSVC clang lacks ASan/UBSan runtime; guarded instrumentation retains assertions; MSVC -lm mapping | 8efc9f0b, 82f8725d |
 | `wrapped_cluster_and_leading_hole_preserve_copy_row_writeback` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
 | `wrapping_chains_preserve_loop_values_and_checked_overflow` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
+
+Windows test omission: `linked_dynamic_symbols_survive_stripping_without_duplicate_charges`
+is `#[cfg(unix)]` in `crates/slime-interop/tests/elf_functions.rs` and is not compiled on
+Windows because linking the ELF shared object requires host `ld.lld`, which the Windows
+LLVM install does not provide. Linux and macOS run it. This omission and the 10 existing
+opt-in/benchmark/network ignores are the complete Windows test exclusions.
+
+Independent reviewer `cedar` returned `815d4929` because `OsFs::sync` changed to open
+read+write on every platform (regressing Unix read-only files) and the evidence did not
+record the Unix-only ELF test. `71280ba1` keeps `File::open` on Unix and read+write only on
+Windows, adds `crates/slime-io/tests/r19_sync_readonly_regression.rs`, and this page now
+records the omission. Reviewer's independent probe
+`crates/slime-io/tests/r19_cedar_readonly_sync.rs` passes locally (1/1, 0.01 s), as does
+the new regression test (1/1, 0.02 s). A focused local rerun on `71280ba1` also passed:
+`print_parity` 4/4 (3.53 s), ticket20/ticket21 passed (ticket21 5/5, 10.22 s), strict
+Clippy clean, and `r19*.test.mjs` 10/10. Targeted Windows run
+[52647518406](https://github.com/robzilla1738/slime/actions/runs/52647518406) on `7bcb07a3`
+(merge of `71280ba1`) passed the new sync regression test 1/1 (0.03 s).
 
 Remaining pre-merge facts and risks:
 
