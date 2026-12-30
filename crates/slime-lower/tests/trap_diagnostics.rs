@@ -474,6 +474,8 @@ fn direct_mir_traps_and_multifile_spans_match_across_four_backends() {
             name: name.into(),
             locals,
             param_count: 0,
+            param_takes: vec![],
+            carried_transfer: vec![],
             ret_ty,
             blocks,
             entry_block: BlockId(0),

@@ -32,7 +32,7 @@ POLICY = "slime-ci.toml"
 # jobs outside the four shadow runner providers; REVIEWED_WORKFLOW pins the
 # exact workflow bytes for all of them.
 NON_SHADOW_JOBS = {"cross-targets", "desktop-package", "windows-installer-verify", "ci-self-check", "promotion"}
-REVIEWED_WORKFLOW = "ee5a7ee60f98c4a46b46ed98a6d991263bc1d5a6d7b35ae1df2398d0dbfcccb7"
+REVIEWED_WORKFLOW = "b3039c640f16a9b979d57f132540fa6a8c5b174aa86cbeaef97e86bca983b40c"
 SHARED = {POLICY, "Cargo.toml", "slime.toml", "build.rs", "rust-toolchain",
           "rust-toolchain.toml", "package.json", "package-lock.json", "pnpm-lock.yaml", ".gitmodules"}
 

@@ -9,8 +9,10 @@
 
 pub mod frame;
 pub mod par_for;
+pub mod reference;
 pub mod scheduler;
 pub mod sync;
+pub mod transfer;
 
 pub use frame::{
     CancelEntry, CancelEvent, CancelFn, EventHook, FrameRef, RuntimeEvent, TaskError, TaskFrame,
@@ -18,6 +20,7 @@ pub use frame::{
 };
 pub use par_for::{par_for, par_for_reduce};
 pub use scheduler::{ScheduleMode, TaskCtx, TaskPool, TaskScope};
+pub use transfer::{ClosureKind, ForeignHandle, RefTy, Refusal, Requirement};
 pub use sync::{
     monotonic_now_ns, Chan, ChanStats, DeadlockEdge, DeadlockReport, Lock, RecvState,
     RecvWaitState, SendOwnedResult, SendWaitOutcome, SendWaitState, SyncId, TimerHooks, WaitGraph,

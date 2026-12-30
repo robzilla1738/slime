@@ -20,6 +20,7 @@ pub(crate) struct LinkedSource {
     pub source_roots: HashMap<FileId, std::path::PathBuf>,
     pub source_editions: HashMap<FileId, Edition>,
     pub dependency_files: BTreeSet<FileId>,
+    pub package_files: BTreeMap<String, BTreeSet<FileId>>,
     pub scopes: ModuleScopes,
     pub text: String,
 }
@@ -52,18 +53,22 @@ impl LinkedSource {
             items: vec![],
         };
         let mut dependency_files = BTreeSet::new();
+        let mut package_files = BTreeMap::new();
         for name in &graph.topo_order {
             let pkg = graph.packages.get_mut(name).expect("resolved package");
             let root = *name == graph.root_name;
             let start = linker.items.len();
             let (parsed, exports) = linker.resolve_unit(pkg, root, sources);
+            let pkg_files: BTreeSet<FileId> =
+                linker.items[start..].iter().map(|item| item.span.file).collect();
             if root {
                 module.span = parsed.span;
                 module.inner_docs = parsed.inner_docs;
                 module.attrs = parsed.attrs;
             } else {
-                dependency_files.extend(linker.items[start..].iter().map(|item| item.span.file));
+                dependency_files.extend(pkg_files.iter().copied());
             }
+            package_files.insert(name.clone(), pkg_files);
             linker
                 .private
                 .insert(name.clone(), pkg.private_items.clone());
@@ -100,6 +105,7 @@ impl LinkedSource {
             source_editions: linker.source_editions,
             scopes: linker.scopes,
             dependency_files,
+            package_files,
             text,
         })
     }

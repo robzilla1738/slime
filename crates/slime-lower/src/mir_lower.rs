@@ -592,6 +592,8 @@ pub fn lower_to_mir_reusing_same_bindings_indexed(
         ctx.lower_tests();
     }
     ctx.finish_clock_callbacks();
+    ctx.attach_specialization_contracts();
+    ctx.module.carried_type_transfer = slime_check::infer_type_transfer(hir);
     if !ctx.diagnostics.is_empty() {
         return Err(ctx.diagnostics);
     }
@@ -663,6 +665,8 @@ pub fn lower_to_mir_reusing_owned(
         ctx.lower_tests();
     }
     ctx.finish_clock_callbacks();
+    ctx.attach_specialization_contracts();
+    ctx.module.carried_type_transfer = slime_check::infer_type_transfer(hir);
     if !ctx.diagnostics.is_empty() {
         return Err(ctx.diagnostics);
     }
@@ -887,6 +891,8 @@ fn lower_to_mir_reusing_inner(
         ctx.lower_tests();
     }
     ctx.finish_clock_callbacks();
+    ctx.attach_specialization_contracts();
+    ctx.module.carried_type_transfer = slime_check::infer_type_transfer(hir);
     if !ctx.diagnostics.is_empty() {
         return Err(ctx.diagnostics);
     }
@@ -1054,6 +1060,42 @@ fn registered_function_matches(previous: &Function, registered: &Function) -> bo
     previous.id == registered.id && registered_function_contract_matches(previous, registered)
 }
 
+impl<'a> MirLowerCtx<'a> {
+    fn attach_specialization_contracts(&mut self) {
+        // Populate specialized functions' source `take` modes and Send/Sync obligations
+        // after lowering finishes so specialization metadata stays outside `specialize.rs`.
+        for (spec, &fid) in &self.specializations {
+            let Some(hfn) = self.hir.fns.get(&spec.definition) else {
+                continue;
+            };
+            let Some(func) = self.module.functions.get_mut(fid.index()) else {
+                continue;
+            };
+            if func.carried_transfer.is_empty() {
+                func.carried_transfer = slime_check::transfer_obligations_for_hir_fn(
+                    self.hir,
+                    hfn,
+                    &spec.type_args,
+                );
+            }
+            if func.param_takes.is_empty() && func.param_count > 0 {
+                let mut takes = Vec::with_capacity(func.param_count);
+                for (i, p) in hfn.params.iter().enumerate() {
+                    if let Some(cb) = spec.callbacks.iter().find(|c| c.index == i) {
+                        takes.resize(takes.len() + cb.captures.len(), false);
+                    } else {
+                        takes.push(p.mode == ParamMode::Take);
+                    }
+                }
+                if spec.fixed_clock {
+                    takes.push(false);
+                }
+                func.param_takes = takes;
+            }
+        }
+    }
+}
+
 fn registered_function_contract_matches(previous: &Function, registered: &Function) -> bool {
     previous.name == registered.name
         && previous.is_pub == registered.is_pub
@@ -1064,6 +1106,8 @@ fn registered_function_contract_matches(previous: &Function, registered: &Functi
         && previous.is_render == registered.is_render
         && previous.needs == registered.needs
         && previous.param_count == registered.param_count
+        && previous.param_takes == registered.param_takes
+        && previous.carried_transfer == registered.carried_transfer
         && previous.narrow_views == registered.narrow_views
         && previous.ret_ty == registered.ret_ty
         && previous.gpu_io == registered.gpu_io

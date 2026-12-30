@@ -561,6 +561,55 @@ static void test_worker_cannot_destroy_borrowed_pool(void) {
     slime_task_pool_destroy(pool);
 }
 
+typedef struct {
+    slime_chan_t *gate;
+    const char *msg;
+} det_trap_ctx_t;
+
+static slime_task_poll_t fiber_trap_after_gate(slime_task_frame_t *f, void *ctx) {
+    det_trap_ctx_t *tc = (det_trap_ctx_t *)ctx;
+    uint64_t v = 0;
+    (void)slime_chan_recv_wait_blocking(tc->gate, UINT64_MAX, &v);
+    f->trap_msg = tc->msg;
+    return SLIME_POLL_TRAPPED;
+}
+
+static slime_task_poll_t fiber_trap_now(slime_task_frame_t *f, void *ctx) {
+    f->trap_msg = (const char *)ctx;
+    return SLIME_POLL_TRAPPED;
+}
+
+static void test_deterministic_trap_selection(void) {
+    slime_task_pool_t *pool = slime_task_pool_create(1, NULL, NULL);
+    slime_chan_t *gate = slime_chan_create(pool, 1, sizeof(uint64_t), "trap_det");
+    slime_task_scope_t *scope = slime_task_scope_create(pool);
+    assert(pool && gate && scope);
+
+    det_trap_ctx_t low_ctx = { gate, "low" };
+    slime_task_id_t low =
+        slime_task_scope_spawn_fiber(scope, 0, "low", fiber_trap_after_gate, &low_ctx);
+    assert(low != 0);
+    const struct timespec pause = { 0, 100000L };
+    while (slime_task_pool_parked_count(pool) != 1) {
+        nanosleep(&pause, NULL);
+    }
+    /* High traps first and cancels the scope, waking low to trap second. */
+    slime_task_id_t high =
+        slime_task_scope_spawn_fiber(scope, 0, "high", fiber_trap_now, "high");
+    assert(high != 0 && low < high);
+
+    slime_task_id_t trap_id = 0;
+    const char *trap_msg = NULL;
+    assert(slime_task_scope_join_all(scope, &trap_id, &trap_msg, NULL) == SLIME_SCOPE_TRAPPED);
+    assert(trap_id == low);
+    assert(trap_msg && strcmp(trap_msg, "low") == 0);
+
+    slime_task_scope_destroy(scope);
+    slime_chan_destroy(gate);
+    slime_task_pool_destroy(pool);
+    printf("[c11] deterministic lowest-task-id trap selection: PASS\n");
+}
+
 int main(void) {
     test_worker_cannot_destroy_borrowed_pool();
     test_cancel_with_borrow();
@@ -568,6 +617,7 @@ int main(void) {
     test_par_for_bit_exact();
     test_par_for_auto_threads_and_leaf();
     test_cancel_unwind();
+    test_deterministic_trap_selection();
     run_deadlock_case(2);
     run_deadlock_case(4);
     printf("[c11] 2-task & 4-task deadlock cycle detection: PASS\n");
