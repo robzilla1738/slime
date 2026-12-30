@@ -513,6 +513,34 @@
   }
  },
  "active": {
+  "C06": {
+   "agent": "c06-builder",
+   "branch": "v0.1.0/work/C06-assume-attackers-are-reading-this",
+   "since": "2026-12-30T14:21:18Z",
+   "until": "2026-12-31T02:21:18Z",
+   "writes": [
+    ".github/workflows/release.yml",
+    "README.md",
+    "SECURITY.md",
+    "apps/package_registry/server.slime",
+    "crates/slime-cli/src/commands/upgrade",
+    "crates/slime-cli/src/v05_cli.rs",
+    "crates/slime-cli/tests/golden/commands/upgrade",
+    "crates/slime-cli/tests/golden/help.txt",
+    "crates/slime-mir/src/trusted/audit.rs",
+    "crates/slime-pkg/src/advisory.rs",
+    "crates/slime-pkg/src/hash.rs",
+    "crates/slime-pkg/src/lib.rs",
+    "crates/slime-pkg/src/registry.rs",
+    "crates/slime-pkg/src/trust.rs",
+    "crates/slime-replay/src/secret.rs",
+    "docs/security",
+    "docs/v0.1.0/evidence/orders/C06",
+    "runtime/slime-rt-io/slime_cap_fs.c",
+    "runtime/slime-rt-record/slime_record.c",
+    "tools/redteam"
+   ]
+  },
   "D07": {
    "agent": "d07-builder",
    "branch": "v0.1.0/work/D07-let-types-clean-up-after-themselves",
