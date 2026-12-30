@@ -64,12 +64,16 @@ def find_override_note(repo_root: Path) -> str | None:
     return None
 
 
-def measure_check_ms(slime: Path, target: Path, runs: int = 3) -> float:
+def measure_check_ms(
+    slime: Path, target: Path, runs: int = 3, *, cwd: Path | None = None
+) -> float:
+    slime = slime.resolve()
     best = float("inf")
     for _ in range(runs):
         start = time.perf_counter()
         proc = subprocess.run(
             [str(slime), "check", str(target)],
+            cwd=cwd,
             capture_output=True,
             text=True,
             check=False,
@@ -127,8 +131,17 @@ def cache_ledger(cache: Path) -> dict:
 
 
 def measure_release_build(
-    slime: Path, target: Path, out_dir: Path, cache_dir: Path, opt: str | None = None
+    slime: Path,
+    target: Path,
+    out_dir: Path,
+    cache_dir: Path,
+    opt: str | None = None,
+    *,
+    cwd: Path | None = None,
 ) -> tuple[float, int, int]:
+    slime = slime.resolve()
+    out_dir = out_dir.resolve()
+    cache_dir = cache_dir.resolve()
     if out_dir.exists():
         shutil.rmtree(out_dir)
     if cache_dir.exists():
@@ -150,7 +163,7 @@ def measure_release_build(
     if opt is not None:
         cmd.extend(["--opt", opt])
     start = time.perf_counter()
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, check=False)
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     if proc.returncode != 0:
         raise RuntimeError(
@@ -162,27 +175,32 @@ def measure_release_build(
 
 
 def collect_metrics(slime: Path, repo_root: Path) -> dict:
+    slime = slime.resolve()
+    repo_root = repo_root.resolve()
     with tempfile.TemporaryDirectory(prefix="slime-ci-perf-") as tmp:
         tmp_path = Path(tmp)
         hello = tmp_path / "hello.slime"
         hello.write_text("pub fn main() -> i32 { 0 }\n", encoding="utf-8")
 
+        # Pass paths relative to each target root so checkout/temp directory
+        # length never leaks into embedded trap strings.
         targets = [
-            ("hello", hello, "size"),
-            ("dispatch", repo_root / "apps/dispatch/server/dispatch.slime", None),
-            ("shop", repo_root / "apps/slime_shop/server/main.slime", None),
-            ("order_service", repo_root / "apps/order_service/slime_native/src/main.slime", None),
+            ("hello", Path("hello.slime"), "size", tmp_path),
+            ("dispatch", Path("apps/dispatch/server/dispatch.slime"), None, repo_root),
+            ("shop", Path("apps/slime_shop/server/main.slime"), None, repo_root),
+            ("order_service", Path("apps/order_service/slime_native/src/main.slime"), None, repo_root),
         ]
 
         results = {}
-        for name, target, opt in targets:
-            check_ms = measure_check_ms(slime, target)
+        for name, target, opt, cwd in targets:
+            check_ms = measure_check_ms(slime, target, cwd=cwd)
             build_ms, cache_bytes, bin_bytes = measure_release_build(
                 slime,
                 target,
                 tmp_path / f"out_{name}",
                 tmp_path / f"cache_{name}",
                 opt=opt,
+                cwd=cwd,
             )
             results[name] = {
                 "check_ms": check_ms,

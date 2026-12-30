@@ -1,13 +1,24 @@
 
-/* ========================================================================= */
-/* Zero-syscall deterministic in-memory provider                             */
-/* ========================================================================= */
+/* Test-only zero-syscall deterministic in-memory provider (used only by test_slime_io.c). */
 
 #define MEM_MAX_FILES 64
 #define MEM_MAX_DNS   16
 #define MEM_MAX_TIMERS 64
 #define MEM_MAX_FAULTS 16
 #define MEM_MAX_SOCKS 16
+
+static char *mem_dup_str(const char *s) {
+    size_t n = strlen(s);
+    char *c = (char *)malloc(n + 1);
+    if (c) memcpy(c, s, n + 1);
+    return c;
+}
+
+static int mem_cmp_str_ptr(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
 
 typedef struct {
     int used;
@@ -304,7 +315,7 @@ static slime_io_err_t mem_fs_read_dir(void *ctx, const char *path, char ***out_n
             rest = f->path + plen + 1;
         }
         if (rest && rest[0] != '\0' && strchr(rest, '/') == NULL) {
-            char *copy = dup_str(rest);
+            char *copy = mem_dup_str(rest);
             if (!copy) {
                 slime_io_free_names(names, count);
                 return SLIME_IO_ERR_OTHER;
@@ -312,7 +323,7 @@ static slime_io_err_t mem_fs_read_dir(void *ctx, const char *path, char ***out_n
             names[count++] = copy;
         }
     }
-    if (count > 1) qsort(names, count, sizeof(char *), cmp_str_ptr);
+    if (count > 1) qsort(names, count, sizeof(char *), mem_cmp_str_ptr);
     *out_names = names;
     *out_count = count;
     mem_emit(m, SLIME_CAP_FS, SLIME_OP_FS_READ_DIR, 0, slime_fnv1a64(path, plen), (uint64_t)count, NULL);
@@ -551,7 +562,7 @@ static const slime_io_vtable_t MEM_VT = {
     mem_destroy
 };
 
-slime_io_err_t slime_io_mem_init(slime_io_t *io, uint64_t rng_seed, uint64_t unix_epoch_ms) {
+static slime_io_err_t slime_io_mem_init(slime_io_t *io, uint64_t rng_seed, uint64_t unix_epoch_ms) {
     mem_ctx_t *m = (mem_ctx_t *)calloc(1, sizeof(mem_ctx_t));
     if (!m) return SLIME_IO_ERR_OTHER;
     m->owner = io;
@@ -569,13 +580,13 @@ slime_io_err_t slime_io_mem_init(slime_io_t *io, uint64_t rng_seed, uint64_t uni
 }
 
 #ifndef SLIME_IO_NO_RECORD
-void slime_io_mem_set_sink(slime_io_t *io, slime_record_sink_fn sink, void *sink_ctx) {
+static void slime_io_mem_set_sink(slime_io_t *io, slime_record_sink_fn sink, void *sink_ctx) {
     io->sink = sink;
     io->sink_ctx = sink_ctx;
 }
 #endif
 
-void slime_io_mem_fs_inject_fault(slime_io_t *io, const char *path, slime_io_err_t err) {
+static void slime_io_mem_fs_inject_fault(slime_io_t *io, const char *path, slime_io_err_t err) {
     mem_ctx_t *m = (mem_ctx_t *)io->ctx;
     for (int i = 0; i < MEM_MAX_FAULTS; i++) {
         if (!m->faults[i].used) {
@@ -587,7 +598,7 @@ void slime_io_mem_fs_inject_fault(slime_io_t *io, const char *path, slime_io_err
     }
 }
 
-size_t slime_io_mem_fs_power_loss(slime_io_t *io) {
+static size_t slime_io_mem_fs_power_loss(slime_io_t *io) {
     mem_ctx_t *m = (mem_ctx_t *)io->ctx;
     size_t dropped = 0;
     for (int i = 0; i < MEM_MAX_FILES; i++) {
@@ -606,19 +617,7 @@ size_t slime_io_mem_fs_power_loss(slime_io_t *io) {
     return dropped;
 }
 
-void slime_io_mem_clock_advance_ns(slime_io_t *io, uint64_t delta_ns) {
+static void slime_io_mem_clock_advance_ns(slime_io_t *io, uint64_t delta_ns) {
     mem_ctx_t *m = (mem_ctx_t *)io->ctx;
     m->now_ns = (delta_ns > UINT64_MAX - m->now_ns) ? UINT64_MAX : (m->now_ns + delta_ns);
-}
-
-void slime_io_mem_net_add_dns(slime_io_t *io, const char *host, const uint8_t ip[4]) {
-    mem_ctx_t *m = (mem_ctx_t *)io->ctx;
-    for (int i = 0; i < MEM_MAX_DNS; i++) {
-        if (!m->dns[i].used) {
-            m->dns[i].used = 1;
-            strncpy(m->dns[i].host, host, sizeof(m->dns[i].host) - 1);
-            memcpy(m->dns[i].ip, ip, 4);
-            return;
-        }
-    }
 }

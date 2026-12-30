@@ -258,7 +258,12 @@ fn collect_provided_caps_expr_full(expr: &HirExpr, caps: &mut CapabilitySet) {
     match &expr.kind {
         HirExprKind::Provide { providers, body } => {
             for p in providers {
-                if let Some((name, _)) = cap_binding(p) {
+                let explicit = cap_binding(p);
+                let val_expr = explicit.map_or(p, |(_, val)| val);
+                if fixed_delta(val_expr).is_some() {
+                    continue;
+                }
+                if let Some((name, _)) = explicit {
                     caps.insert(name);
                 } else if let Some(name) = extract_cap_name(p) {
                     caps.insert(name);

@@ -442,7 +442,7 @@ fn hash_intrinsic(
 /// Canonicalizes structurally identical plain user structs (same field layout, copy flag,
 /// narrow widths, and defaults) so generic functions over distinct same-layout records
 /// share one verified MIR body without violating `verify_module` `StructId` equality.
-fn canonicalize_plain_structs(module: &mut Module) {
+fn canonicalize_plain_structs(module: &mut Module, protected_fids: &HashSet<FuncId>) {
     let mut protected: HashSet<StructId> = HashSet::new();
     if let Some(wt) = module.world_type {
         protected.insert(wt);
@@ -453,10 +453,14 @@ fn canonicalize_plain_structs(module: &mut Module) {
     protected.extend(module.shared_structs.keys().copied());
     protected.extend(module.fat_ptr_structs.keys().copied());
     protected.extend(module.user_drops.struct_drops.keys().copied());
-    // Protect structs directly appearing in public/entry signatures so contract
-    // field names and public ABI identities never collapse unexpectedly.
+    // Protect structs directly appearing in public/entry/GPU-kernel signatures so
+    // contract field names, ABI identities, and pointwise `canStep` types never collapse.
     for func in &module.functions {
-        if func.is_pub || module.entry_points.contains(&func.id) {
+        if func.is_pub
+            || module.entry_points.contains(&func.id)
+            || func.gpu_stage.is_some()
+            || protected_fids.contains(&func.id)
+        {
             collect_type_structs(&func.ret_ty, &mut protected);
             for p in func.param_locals() {
                 collect_type_structs(&p.ty, &mut protected);
@@ -798,13 +802,38 @@ pub fn share_generic_bodies(
     specialized_fids: &HashSet<FuncId>,
     enabled: bool,
 ) -> SizeLedger {
+    share_generic_bodies_with_protected(module, specialized_fids, &HashSet::new(), enabled)
+}
+
+pub(crate) fn share_generic_bodies_for_hir(
+    module: &mut Module,
+    hir: &slime_hir::hir::HirModule,
+    func_map: &HashMap<slime_hir::DefId, FuncId>,
+    specialized_fids: &HashSet<FuncId>,
+    enabled: bool,
+) -> SizeLedger {
+    let protected_fids: HashSet<FuncId> = hir
+        .fns
+        .iter()
+        .filter(|(_, f)| f.attrs.is_cpu_gpu || f.attrs.gpu_stage.is_some())
+        .filter_map(|(did, _)| func_map.get(did).copied())
+        .collect();
+    share_generic_bodies_with_protected(module, specialized_fids, &protected_fids, enabled)
+}
+
+fn share_generic_bodies_with_protected(
+    module: &mut Module,
+    specialized_fids: &HashSet<FuncId>,
+    protected_fids: &HashSet<FuncId>,
+    enabled: bool,
+) -> SizeLedger {
     let mut ledger = SizeLedger {
         sharing_enabled: enabled,
         ..SizeLedger::default()
     };
 
     if enabled {
-        canonicalize_plain_structs(module);
+        canonicalize_plain_structs(module, protected_fids);
     }
 
     let entry_set: BTreeSet<FuncId> = module.entry_points.iter().copied().collect();

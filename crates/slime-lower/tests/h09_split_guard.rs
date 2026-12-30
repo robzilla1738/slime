@@ -37,6 +37,9 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
             }
             collect_files(&path, out);
         } else if path.is_file() {
+            if path.extension().and_then(|ext| ext.to_str()) == Some("gz") {
+                continue;
+            }
             out.push(path);
         }
     }

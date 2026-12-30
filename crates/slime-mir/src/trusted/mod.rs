@@ -22,7 +22,7 @@ pub const TRUSTED_C_CORE_RATCHET_LINES: usize = 4_126;
 /// Ratcheted ceiling for hand-written unique non-test C/C++/header/ObjC lines
 /// across all runtime services under `runtime/` (excluding generated
 /// contracts/wrappers, `win32-compat`, and vendored `include/clap/`).
-pub const TRUSTED_C_FULL_RUNTIME_RATCHET_LINES: usize = 47_734;
+pub const TRUSTED_C_FULL_RUNTIME_RATCHET_LINES: usize = 45_113;
 
 /// Canonical inventory filename inside `crates/slime-mir/src/trusted/`.
 pub const TRUSTED_INVENTORY_PATH: &str = "crates/slime-mir/src/trusted/inventory.tsv";
@@ -166,7 +166,7 @@ pub fn count_runtime_c_lines(repo_root: &Path) -> RuntimeLineCounts {
             if !path.is_dir()
                 || matches!(
                     name.as_str(),
-                    "contracts" | "tools" | "slime-rt-web" | "slime-rt-bindings" | "win32-compat"
+                    "contracts" | "tools" | "tests" | "slime-rt-web" | "slime-rt-bindings" | "win32-compat"
                 )
             {
                 continue;
