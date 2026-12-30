@@ -9,6 +9,7 @@ mod checker;
 mod console_rewrite;
 mod exhaust;
 mod gpu_exclusivity;
+mod secret;
 pub mod ty;
 
 pub use console_rewrite::{rewrite_console_uses, ConsoleRewriteEdit};
