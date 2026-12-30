@@ -647,25 +647,6 @@
     "packages/media"
    ]
   },
-  "S07": {
-   "agent": "s07-builder",
-   "branch": "v0.1.0/work/S07-make-task-composition-natural",
-   "commit": "c4611cbc6871c1d0695ff3fb9de45c4fee4a6298",
-   "evidence": "docs/v0.1.0/evidence/orders/S07/README.md",
-   "returned": "Round 1 blind adversarial review (c4611cbc, PR #129) found 7 reproducible defects on Linux x86-64: (1) HIGH silent wrongcode: slime-lower collect_disjoint_write_targets_expr omits Assert/FormatString/EnumShorthand/MapLit while slime-check accepts them (assert=0/136, format=0/136, enum_shorthand=0/36); (2) HIGH aliasing soundness hole: slime-check t12.rs:125-147 skips iter in disjoint-write alias checks, accepting par for i, v in out { out[i] = v + 1 } plus aliased slice/mut-param/mut-array variants with zero errors; (3) HIGH par_map(0, &items, 0, f) clamps threads 0->1 and runs single-threaded on 8 vCPU (par_for.rs:209); (4) HIGH run_with_deadline omits scope.cancel_all() on body Err and overwrites Err(InvalidConfig) with Err(TimedOut) after 5.000s (compose.rs:486-500); (5) HIGH spawn_producer and pipe_stage on_cancel call close() without cancel_send_waiter/cancel_recv_waiter, leaking parked payloads and rendezvous handoffs inside live channels (compose.rs:659-688, 742-781); (6) MEDIUM par_map_scoped runs 20/20 items after item 0 returns Err(TaskError::Cancelled) (compose.rs:609-612); (7) MEDIUM select_recv unconditionally starves channel 1+ (c0_hits=100, c1_hits=0) (compose.rs:335-341, 457-463). Also merge 376ced7f (PR #123 fixed_clock) for Round 2.",
-   "since": "2026-12-30T15:50:49Z",
-   "submitted": "2026-12-30T16:23:34Z",
-   "until": "2026-12-31T04:30:03Z",
-   "writes": [
-    "crates/slime-check/src/t12.rs",
-    "crates/slime-cranelift/src/conc/scope.rs",
-    "crates/slime-lower/src/conc/env.rs",
-    "crates/slime-lower/src/conc/par.rs",
-    "crates/slime-mir/src/passes/verify/mod.rs",
-    "crates/slime-tasks",
-    "docs/v0.1.0/evidence/orders/S07"
-   ]
-  },
   "T02": {
    "agent": "t02-builder",
    "branch": "v0.1.0/work/T02-keep-recording-fast-and-complete",
@@ -905,6 +886,24 @@
     "runtime/slime-rt-io/slime_cap_fs.c",
     "runtime/slime-rt-record/slime_record.c",
     "tools/redteam"
+   ]
+  },
+  "S07": {
+   "agent": "s07-builder",
+   "branch": "v0.1.0/work/S07-make-task-composition-natural",
+   "commit": "65bc73a625e08d8ac3515569d0adbcd4f961192f",
+   "evidence": "docs/v0.1.0/evidence/orders/S07/README.md",
+   "returned": "Round 1 blind adversarial review (c4611cbc, PR #129) found 7 reproducible defects on Linux x86-64: (1) HIGH silent wrongcode: slime-lower collect_disjoint_write_targets_expr omits Assert/FormatString/EnumShorthand/MapLit while slime-check accepts them (assert=0/136, format=0/136, enum_shorthand=0/36); (2) HIGH aliasing soundness hole: slime-check t12.rs:125-147 skips iter in disjoint-write alias checks, accepting par for i, v in out { out[i] = v + 1 } plus aliased slice/mut-param/mut-array variants with zero errors; (3) HIGH par_map(0, &items, 0, f) clamps threads 0->1 and runs single-threaded on 8 vCPU (par_for.rs:209); (4) HIGH run_with_deadline omits scope.cancel_all() on body Err and overwrites Err(InvalidConfig) with Err(TimedOut) after 5.000s (compose.rs:486-500); (5) HIGH spawn_producer and pipe_stage on_cancel call close() without cancel_send_waiter/cancel_recv_waiter, leaking parked payloads and rendezvous handoffs inside live channels (compose.rs:659-688, 742-781); (6) MEDIUM par_map_scoped runs 20/20 items after item 0 returns Err(TaskError::Cancelled) (compose.rs:609-612); (7) MEDIUM select_recv unconditionally starves channel 1+ (c0_hits=100, c1_hits=0) (compose.rs:335-341, 457-463). Also merge 376ced7f (PR #123 fixed_clock) for Round 2.",
+   "since": "2026-12-30T15:50:49Z",
+   "submitted": "2026-12-30T16:40:07Z",
+   "writes": [
+    "crates/slime-check/src/t12.rs",
+    "crates/slime-cranelift/src/conc/scope.rs",
+    "crates/slime-lower/src/conc/env.rs",
+    "crates/slime-lower/src/conc/par.rs",
+    "crates/slime-mir/src/passes/verify/mod.rs",
+    "crates/slime-tasks",
+    "docs/v0.1.0/evidence/orders/S07"
    ]
   },
   "W04": {
