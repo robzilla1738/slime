@@ -1,5 +1,7 @@
 # Apex Vela
 
+**[Play it at slimelang.org](https://slimelang.org/demos/apex_vela.html)** in a browser with WebGPU.
+
 Apex Vela is a single-seater racing game originally developed on the
 `claude/slime-formula-racer-xxwf1a` branch at `82c8b14`. Its [original
 findings](notes/FINDINGS.md) describe that branch. This port uses typed

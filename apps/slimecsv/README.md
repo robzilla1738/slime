@@ -1,6 +1,6 @@
 # slimecsv
 
-A single-threaded, streaming CSV command-line tool written in Slime. It reads a header once, validates every row and extracts only the requested columns. See the [Boat results](../../bench/slimecsv/README.md) and [benchmark method](../../bench/slimecsv/METHOD.md).
+A single-threaded, streaming CSV command-line tool written in Slime. It reads a header once, validates every row and extracts only the requested columns. See the [benchmark method](../../bench/slimecsv/METHOD.md).
 
 ## Build and try
 

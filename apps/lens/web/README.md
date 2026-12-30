@@ -1,5 +1,7 @@
 # Lens for offline Chrome
 
+**[Try it at slimelang.org](https://slimelang.org/demos/lens/)**
+
 Open the generated `target/lens-web/lens.html` directly from disk. Drop a UTF-8 JSON Lines file or try the sample. Filter with the severity and component menus, then click a histogram bar to select its time range. Click again to clear the time range. Tab to the records, use the arrow keys, Home, End or Page Up/Down, press Enter for the original JSON or C to copy it. Export writes the original matched bytes with one LF per record.
 
 From the repository root, with the Slime CLI toolchain and Node installed, run

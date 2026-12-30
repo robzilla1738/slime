@@ -1,5 +1,7 @@
 # Undertow
 
+**[Try it at slimelang.org](https://slimelang.org/demos/undertow.html)**
+
 Stir a periodic fluid with the pointer or focus the canvas and use the arrow keys. **Ink** follows a passive pigment, **Spin** shows signed vorticity and **Speed** shows velocity magnitude. **Step** advances four lattice ticks and pauses. Reduced-motion users start paused.
 
 **Replay** starts a fixed 240-frame stroke. **Record** replaces that clip with the next 240 frames or until you stop. Each recorded frame stores the exact four float32 paddle inputs consumed by the solver. A recording also keeps its initial and final fields. Replay restores the initial state and reruns the calculation. On the same backend, “Exact replay” requires equality of every final 32-bit word. Switching backends preserves the field. Expect small floating-point differences across devices.

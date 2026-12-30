@@ -1,5 +1,7 @@
 # Slime Studio
 
+**[Play it at slimelang.org](https://slimelang.org/demos/studio.html)**
+
 Flagship v0.4 Engine Cartridge proof (`docs/v0.4-roadmap.md`, Ticket 14): one shared `.slime` core (`apps/slime_studio/core/`) powering three shipping targets from a single locked package revision (`slime_studio_core`, SHA-256 `b4aa26da9ae377731402dfce8484c9836751507c969dbef0b2ed86ca8cb32ddd`).
 
 ## Architecture

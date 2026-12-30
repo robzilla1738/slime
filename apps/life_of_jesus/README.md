@@ -1,6 +1,6 @@
 # The Life of Jesus
 
-Open [the standalone globe](../../dist/life-of-jesus/index.html) in a browser with WebAssembly enabled. You can send that one file to someone else. It works offline and starts on the road to Bethlehem.
+[Build the globe](#build), then open `dist/life-of-jesus/index.html` in a browser with WebAssembly enabled. You can send that one file to someone else. It works offline and starts on the road to Bethlehem.
 
 Drag to turn or tilt the globe, tap to shake it, and choose **Zoom in** for a closer view. Select the scripture reference to read an excerpt from the King James Version. **Play journey** advances through the twelve scenes and stops at the Ascension. Sound starts muted.
 
