@@ -253,10 +253,10 @@ fn synthesize_one(
         "E0305" => fix_e0305(span, snippet, msg, ctx),
         "E0306" => fix_e0306(span, snippet, msg, ctx),
         "E0307" => fix_e0307(span, file, msg, ctx),
-        "E0308" => fix_e0308(span, src),
+        "E0308" => fix_e0308(span, file),
         "E0309" => fix_e0309(span, snippet, msg),
         "E0310" => fix_e0310(span, snippet, msg, ctx),
-        "E0312" => fix_e0312(span, src, msg),
+        "E0312" => fix_e0312(span, file, msg),
         "E0313" => fix_e0313(span, file, msg, ctx),
         "E0314" => fix_e0314(span, snippet, msg),
         "E0315" | "E_MISSING_CAPABILITY" => fix_missing_cap(span, file, msg, ctx),
@@ -335,7 +335,7 @@ fn synthesize_one(
             true,
         ),
         "E0405" | "E_MUTABILITY" => fix_mutability(span, file, msg, ctx),
-        "E0406" => fix_e0406(span, src),
+        "E0406" => fix_e0406(span, file),
         "E0407" | "E_USE_AFTER_MOVE" => clone_suggestion(
             "clone the value or pass by read view instead of moving",
             span,
@@ -923,11 +923,39 @@ fn is_simple_float_literal(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || b == b'.' || b == b'_')
 }
 
+fn is_balanced_outer_parens(t: &str) -> bool {
+    if !(t.starts_with('(') && t.ends_with(')')) {
+        return false;
+    }
+    let bytes = t.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_non_code(bytes, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && i + 1 < bytes.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    depth == 0
+}
+
 fn wrap_for_method(snippet: &str) -> String {
     let t = snippet.trim();
-    if t.chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '(' || c == ')')
-        && !t.contains(' ')
+    if is_balanced_outer_parens(t)
+        || (t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '(' || c == ')')
+            && !t.contains(' '))
     {
         t.to_owned()
     } else {
@@ -935,26 +963,29 @@ fn wrap_for_method(snippet: &str) -> String {
     }
 }
 
-fn numeric_conversion_suggestion(span: Span, snippet: &str, expected: &str) -> Suggestion {
+fn numeric_conversion_suggestion(span: Span, snippet: &str, expected: &str) -> Option<Suggestion> {
     let t = snippet.trim();
+    if t.contains('\n') || t.contains("//") || t.contains("/*") {
+        return None;
+    }
     if is_float_type(expected) && is_simple_int_literal(t) {
         let repl = format!("{t}.0");
-        return Suggestion::safe(
+        return Some(Suggestion::safe(
             format!("write floating-point literal `{repl}`"),
             span,
             repl,
-        );
+        ));
     }
     if is_int_type(expected) && is_simple_int_literal(t) {
         let repl = match expected {
             "i32" => t.to_owned(),
             other => format!("{t}{other}"),
         };
-        return Suggestion::safe(
+        return Some(Suggestion::safe(
             format!("annotate integer literal as `{expected}`"),
             span,
             repl,
-        );
+        ));
     }
     if is_int_type(expected) && is_simple_float_literal(t) {
         if let Some(int_part) = t.split('.').next().filter(|p| !p.is_empty()) {
@@ -962,20 +993,86 @@ fn numeric_conversion_suggestion(span: Span, snippet: &str, expected: &str) -> S
                 "i32" => int_part.to_owned(),
                 other => format!("{int_part}{other}"),
             };
-            return Suggestion::needs_review(
+            return Some(Suggestion::needs_review(
                 format!("truncate float literal to `{expected}`"),
                 span,
                 suffixed,
-            );
+            ));
         }
     }
     let recv = wrap_for_method(t);
     let repl = format!("{recv}.to_{expected}()");
-    Suggestion::safe(
+    Some(Suggestion::safe(
         format!("convert value to `{expected}` with `.to_{expected}()`"),
         span,
         repl,
-    )
+    ))
+}
+
+fn split_single_top_level_binop(snippet: &str) -> Option<(&str, &str, &str, &str, &str)> {
+    if snippet.contains('\n') || snippet.contains("//") || snippet.contains("/*") {
+        return None;
+    }
+    let bytes = snippet.as_bytes();
+    let mut i = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut found: Option<(usize, usize)> = None;
+    while i < bytes.len() {
+        if let Some(next) = skip_non_code(bytes, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.checked_sub(1)?,
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.checked_sub(1)?,
+            b'{' => brace += 1,
+            b'}' => brace = brace.checked_sub(1)?,
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^'
+                if paren == 0 && bracket == 0 && brace == 0 =>
+            {
+                let prev = snippet[..i].trim_end();
+                if prev.is_empty()
+                    || matches!(
+                        prev.as_bytes().last(),
+                        Some(b'(' | b'[' | b'{' | b',' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'=' | b'<' | b'>' | b'!')
+                    )
+                {
+                    i += 1;
+                    continue;
+                }
+                if i + 1 < bytes.len()
+                    && matches!(bytes[i + 1], b'=' | b'&' | b'|' | b'<' | b'>')
+                {
+                    return None;
+                }
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((i, i + 1));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if paren != 0 || bracket != 0 || brace != 0 {
+        return None;
+    }
+    let (op_start, op_end) = found?;
+    let lhs_raw = &snippet[..op_start];
+    let lhs = lhs_raw.trim_end();
+    let ws_before = &lhs_raw[lhs.len()..];
+    let op = &snippet[op_start..op_end];
+    let rhs_raw = &snippet[op_end..];
+    let rhs = rhs_raw.trim_start();
+    let ws_after = &rhs_raw[..rhs_raw.len() - rhs.len()];
+    if lhs.is_empty() || rhs.is_empty() {
+        return None;
+    }
+    Some((lhs, ws_before, op, ws_after, rhs))
 }
 
 fn fix_e0301(span: Span, file: &SourceFile, msg: &str, _ctx: &FixContext) -> Vec<Suggestion> {
@@ -987,7 +1084,35 @@ fn fix_e0301(span: Span, file: &SourceFile, msg: &str, _ctx: &FixContext) -> Vec
         return Vec::new();
     };
     if is_numeric_type(expected) && is_numeric_type(found) && expected != found {
-        return vec![numeric_conversion_suggestion(span, snippet, expected)];
+        if snippet.contains('\n') || snippet.contains("//") || snippet.contains("/*") {
+            return Vec::new();
+        }
+        if let Some((lhs, ws_before, op, ws_after, rhs)) = split_single_top_level_binop(snippet) {
+            let rhs_repl = format!(
+                "{lhs}{ws_before}{op}{ws_after}{}.to_{expected}()",
+                wrap_for_method(rhs)
+            );
+            let lhs_repl = format!(
+                "{}.to_{expected}(){ws_before}{op}{ws_after}{rhs}",
+                wrap_for_method(lhs)
+            );
+            // Operand types are unknown here; mark both needs_review until compile-verified.
+            return vec![
+                Suggestion::needs_review(
+                    format!("convert right operand to `{expected}` with `.to_{expected}()`"),
+                    span,
+                    rhs_repl,
+                ),
+                Suggestion::needs_review(
+                    format!("convert left operand to `{expected}` with `.to_{expected}()`"),
+                    span,
+                    lhs_repl,
+                ),
+            ];
+        }
+        return numeric_conversion_suggestion(span, snippet, expected)
+            .into_iter()
+            .collect();
     }
     if expected == "String" && found == "str" {
         return vec![Suggestion::safe(
@@ -1091,10 +1216,11 @@ fn fix_e0302(span: Span, file: &SourceFile, msg: &str) -> Vec<Suggestion> {
                     format!("-{}.to_i32()", wrap_for_method(snippet.trim_start_matches('-'))),
                 )];
             }
-            if ty == "bool" {
+            if ty == "bool" && snippet.starts_with('-') {
+                let start = file.clamp_offset(span.start) as u32;
                 return vec![Suggestion::safe(
                     "use `!` for boolean negation",
-                    Span::new(span.file, span.start, span.start + 1),
+                    Span::new(span.file, start, start.saturating_add(1)),
                     "!",
                 )];
             }
@@ -1109,7 +1235,9 @@ fn fix_e0302(span: Span, file: &SourceFile, msg: &str) -> Vec<Suggestion> {
     }
     if let Some((expected, found)) = parse_expected_found(msg) {
         if is_numeric_type(expected) && is_numeric_type(found) && expected != found {
-            return vec![numeric_conversion_suggestion(span, snippet, expected)];
+            return numeric_conversion_suggestion(span, snippet, expected)
+                .into_iter()
+                .collect();
         }
     }
     // Common `cannot apply \`+\` to \`i32\` and \`f32\`` pattern.
@@ -1118,7 +1246,9 @@ fn fix_e0302(span: Span, file: &SourceFile, msg: &str) -> Vec<Suggestion> {
         .filter(|t| is_numeric_type(t))
         .collect();
     if tys.len() == 2 && tys[0] != tys[1] {
-        return vec![numeric_conversion_suggestion(span, snippet, tys[0])];
+        return numeric_conversion_suggestion(span, snippet, tys[0])
+            .into_iter()
+            .collect();
     }
     Vec::new()
 }
@@ -1227,9 +1357,11 @@ fn fix_e0307(span: Span, file: &SourceFile, msg: &str, ctx: &FixContext) -> Vec<
         .get(&(owner.to_owned(), field.to_owned()))
         .and_then(|ty| default_value_for_type(ty))
         .unwrap_or("0");
-    let snippet = file.slice(span);
+    let start = file.clamp_offset(span.start);
+    let end = file.clamp_offset(span.end).max(start);
+    let snippet = &file.source()[start..end];
     if let Some(close_rel) = snippet.rfind('}') {
-        let insert_pos = span.start + close_rel as u32;
+        let insert_pos = (start + close_rel) as u32;
         let before = snippet[..close_rel].trim_end();
         let prefix = if before.ends_with('{') || before.ends_with(',') {
             " "
@@ -1245,12 +1377,13 @@ fn fix_e0307(span: Span, file: &SourceFile, msg: &str, ctx: &FixContext) -> Vec<
     Vec::new()
 }
 
-fn fix_e0308(span: Span, src: &str) -> Vec<Suggestion> {
-    let after = &src[span.end as usize..];
+fn fix_e0308(span: Span, file: &SourceFile) -> Vec<Suggestion> {
+    let end = file.clamp_offset(span.end);
+    let after = &file.source()[end..];
     if after.starts_with("()") {
         return vec![Suggestion::needs_review(
             "remove trailing `()`",
-            Span::new(span.file, span.end, span.end + 2),
+            Span::new(span.file, end as u32, (end + 2) as u32),
             "",
         )];
     }
@@ -1316,15 +1449,17 @@ fn fix_e0310(span: Span, snippet: &str, msg: &str, ctx: &FixContext) -> Vec<Sugg
     Vec::new()
 }
 
-fn fix_e0312(span: Span, src: &str, msg: &str) -> Vec<Suggestion> {
+fn fix_e0312(span: Span, file: &SourceFile, msg: &str) -> Vec<Suggestion> {
     let Some(rest) = msg.split("missing pattern(s) ").nth(1) else {
         return Vec::new();
     };
-    let snippet = slice_safe(src, span);
+    let start = file.clamp_offset(span.start);
+    let end = file.clamp_offset(span.end).max(start);
+    let snippet = &file.source()[start..end];
     let Some(close_rel) = snippet.rfind('}') else {
         return Vec::new();
     };
-    let insert_pos = span.start + close_rel as u32;
+    let insert_pos = (start + close_rel) as u32;
     let mut arms = String::new();
     for pat in rest.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         arms.push_str("    ");
@@ -1440,16 +1575,16 @@ fn fix_missing_cap(span: Span, file: &SourceFile, msg: &str, ctx: &FixContext) -
 }
 
 fn fallback_insert_uses(span: Span, src: &str, cap: &str) -> Option<Suggestion> {
-    let before = &src[..span.start as usize];
-    let fn_pos = before.rfind("fn ")?;
-    let header_tail = &src[fn_pos..span.start as usize];
-    let lbrace_rel = header_tail.find('{')?;
+    let limit = clamp_str_offset(src, span.start);
+    let fn_pos = rfind_in_code(src, limit, "fn ", true)?;
+    let header_tail = &src[fn_pos..limit];
+    let lbrace_rel = find_in_code(header_tail, "{", false)?;
     // If `uses { ... }` appears before the body `{`, insert inside it.
     let before_brace = &header_tail[..lbrace_rel];
-    if let Some(uses_rel) = before_brace.find("uses") {
+    if let Some(uses_rel) = find_in_code(before_brace, "uses", true) {
         let after_uses = &header_tail[uses_rel..];
-        let u_open = after_uses.find('{')?;
-        let u_close = after_uses[u_open..].find('}')? + u_open;
+        let u_open = find_in_code(after_uses, "{", false)?;
+        let u_close = find_in_code(&after_uses[u_open..], "}", false)? + u_open;
         let inner = after_uses[u_open + 1..u_close].trim();
         if inner.split(',').any(|c| c.trim() == cap) {
             return None;
@@ -1479,7 +1614,7 @@ fn fix_e0318(span: Span, file: &SourceFile, msg: &str) -> Vec<Suggestion> {
     let tr = extract_backtick_after(msg, "bound `").unwrap_or("");
     if tr == "Copy" && !ty.is_empty() {
         let needle = format!("struct {ty}");
-        if let Some(pos) = file.source().find(&needle) {
+        if let Some(pos) = find_in_code(file.source(), &needle, true) {
             let line_start = file.source()[..pos].rfind('\n').map_or(0, |i| i + 1);
             let before = &file.source()[line_start..pos];
             if !before.contains("@copy") {
@@ -1569,9 +1704,9 @@ fn fix_remove_copy_attr(
             )];
         }
     }
-    // Source fallback: scan backwards to nearest `@copy` above `span.start`.
-    let before = &file.source()[..file.clamp_offset(span.start)];
-    if let Some(pos) = before.rfind("@copy") {
+    // Source fallback: scan code tokens only for the nearest `@copy` above `span.start`.
+    let limit = file.clamp_offset(span.start);
+    if let Some(pos) = rfind_in_code(file.source(), limit, "@copy", true) {
         let raw = Span::new(span.file, pos as u32, (pos + 5) as u32);
         let expanded = expand_attr_removal(file.source(), raw);
         return vec![Suggestion::safe("remove `@copy` attribute", expanded, "")];
@@ -1651,8 +1786,9 @@ fn fix_mutability(
             && enclosing.map_or(true, |ef| ef == *fn_span)
             && bspan.start <= span.start
         {
+            let bstart = file.clamp_offset(bspan.start);
             if *is_param {
-                let before = &src[..bspan.start as usize];
+                let before = &src[..bstart];
                 if before.trim_end().ends_with("mut") {
                     return Vec::new();
                 }
@@ -1662,7 +1798,7 @@ fn fix_mutability(
                     "mut ",
                 )];
             }
-            let prefix = &src[..bspan.start as usize];
+            let prefix = &src[..bstart];
             if prefix.trim_end().ends_with("let") {
                 return vec![Suggestion::safe(
                     format!("declare `{name}` as `let mut {name}`"),
@@ -1672,21 +1808,17 @@ fn fix_mutability(
             }
         }
     }
-    // Source fallback: look for `let <name>` before `span.start`.
+    // Source fallback: look for `let <name>` in code tokens only before `span.start`.
     // Never rewrite `for <name> in ...` to `for mut <name>` because that mutates the collection.
-    let before = &src[..file.clamp_offset(span.start)];
-    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    if let Some(pos) = before.rfind(&format!("let {name}")) {
-        let prev_ok = pos == 0 || !is_ident_byte(src.as_bytes()[pos - 1]);
-        let after = pos + 4 + name.len();
-        if prev_ok && !src.as_bytes().get(after).is_some_and(|&b| is_ident_byte(b)) {
-            let insert_at = (pos + 4) as u32;
-            return vec![Suggestion::safe(
-                format!("declare `{name}` as `let mut {name}`"),
-                Span::new(span.file, insert_at, insert_at),
-                "mut ",
-            )];
-        }
+    let limit = file.clamp_offset(span.start);
+    let needle = format!("let {name}");
+    if let Some(pos) = rfind_in_code(src, limit, &needle, true) {
+        let insert_at = (pos + 4) as u32;
+        return vec![Suggestion::safe(
+            format!("declare `{name}` as `let mut {name}`"),
+            Span::new(span.file, insert_at, insert_at),
+            "mut ",
+        )];
     }
     Vec::new()
 }
@@ -1720,8 +1852,9 @@ fn clone_suggestion(msg: &str, span: Span, snippet: &str, replace_span: bool) ->
     }
 }
 
-fn fix_e0406(span: Span, src: &str) -> Vec<Suggestion> {
-    let before = &src[..span.start as usize];
+fn fix_e0406(span: Span, file: &SourceFile) -> Vec<Suggestion> {
+    let start = file.clamp_offset(span.start);
+    let before = &file.source()[..start];
     if before.trim_end().ends_with("mut") {
         let last_word = before.trim_end();
         let word_start = last_word
@@ -1733,7 +1866,7 @@ fn fix_e0406(span: Span, src: &str) -> Vec<Suggestion> {
     }
     vec![Suggestion::safe(
         "prefix argument with `mut`",
-        span.shrink_to_start(),
+        Span::new(span.file, start as u32, start as u32),
         "mut ",
     )]
 }
@@ -1800,6 +1933,164 @@ fn default_value_for_type(ty: &str) -> Option<&'static str> {
         t if t.starts_with("Option<") => Some("None"),
         _ => None,
     }
+}
+
+fn clamp_str_offset(src: &str, offset: u32) -> usize {
+    let mut idx = (offset as usize).min(src.len());
+    while idx > 0 && !src.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// If `bytes[i]` starts a comment, raw string, char literal, or string literal,
+/// returns the byte index immediately after that non-code token.
+/// Advances past a line comment, nested block comment, raw string, char literal, or string literal.
+pub fn skip_non_code(bytes: &[u8], mut i: usize) -> Option<usize> {
+    let b = *bytes.get(i)?;
+    if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+        i += 2;
+        while i < bytes.len() && bytes[i] != b'\n' {
+            i += 1;
+        }
+        return Some(i);
+    }
+    if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        i += 2;
+        let mut depth = 1usize;
+        while i < bytes.len() && depth > 0 {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                depth += 1;
+                i += 2;
+            } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        return Some(i);
+    }
+    if b == b'r'
+        && (i == 0 || !is_ident_byte(bytes[i - 1]))
+        && matches!(bytes.get(i + 1), Some(b'"' | b'#'))
+    {
+        let mut j = i + 1;
+        let mut hashes = 0usize;
+        while bytes.get(j) == Some(&b'#') {
+            hashes += 1;
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b'"') {
+            j += 1;
+            while j < bytes.len() {
+                if bytes[j] == b'"'
+                    && j + 1 + hashes <= bytes.len()
+                    && bytes[j + 1..j + 1 + hashes].iter().all(|&h| h == b'#')
+                {
+                    j += 1 + hashes;
+                    break;
+                }
+                j += 1;
+            }
+            return Some(j);
+        }
+    }
+    if b == b'\'' {
+        i += 1;
+        if bytes.get(i) == Some(&b'\\') {
+            i = (i + 2).min(bytes.len());
+        } else {
+            while i < bytes.len() && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                i += 1;
+            }
+        }
+        if bytes.get(i) == Some(&b'\'') {
+            i += 1;
+        }
+        return Some(i);
+    }
+    if b == b'"' {
+        i += 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i = (i + 2).min(bytes.len()),
+                b'"' => {
+                    i += 1;
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        return Some(i);
+    }
+    None
+}
+
+fn find_in_code(src: &str, needle: &str, word_boundary: bool) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    let bytes = src.as_bytes();
+    let nbytes = needle.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_non_code(bytes, i) {
+            i = next;
+            continue;
+        }
+        if bytes[i..].starts_with(nbytes) {
+            let prev_ok = !word_boundary
+                || nbytes[0] == b'@'
+                || i == 0
+                || !is_ident_byte(bytes[i - 1]);
+            let after = i + nbytes.len();
+            let next_ok = !word_boundary
+                || !is_ident_byte(nbytes[nbytes.len() - 1])
+                || !bytes.get(after).is_some_and(|&b| is_ident_byte(b));
+            if prev_ok && next_ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rfind_in_code(src: &str, limit: usize, needle: &str, word_boundary: bool) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    let bytes = src.as_bytes();
+    let nbytes = needle.as_bytes();
+    let end = limit.min(bytes.len());
+    let mut i = 0usize;
+    let mut last = None;
+    while i < end {
+        if let Some(next) = skip_non_code(bytes, i) {
+            i = next;
+            continue;
+        }
+        if i + nbytes.len() <= end && bytes[i..end].starts_with(nbytes) {
+            let prev_ok = !word_boundary
+                || nbytes[0] == b'@'
+                || i == 0
+                || !is_ident_byte(bytes[i - 1]);
+            let after = i + nbytes.len();
+            let next_ok = !word_boundary
+                || !is_ident_byte(nbytes[nbytes.len() - 1])
+                || !bytes.get(after).is_some_and(|&b| is_ident_byte(b));
+            if prev_ok && next_ok {
+                last = Some(i);
+            }
+        }
+        i += 1;
+    }
+    last
 }
 
 fn slice_safe(src: &str, span: Span) -> &str {
@@ -1987,7 +2278,7 @@ pub fn synthesize_edition_05_brace_edits(source: &str, file: FileId) -> Vec<Sugg
 /// rewritten text and the exact subset of edits applied.
 pub fn apply_non_overlapping_edits(source: &str, edits: &[Suggestion]) -> (String, Vec<Suggestion>) {
     let mut sorted: Vec<&Suggestion> = edits.iter().collect();
-    sorted.sort_by(|a, b| {
+    sorted.sort_unstable_by(|a, b| {
         a.span
             .start
             .cmp(&b.span.start)

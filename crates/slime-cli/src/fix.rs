@@ -21,6 +21,7 @@ pub(crate) struct FixArgs {
     pub path: String,
     pub plan: bool,
     pub edition: Option<Edition>,
+    pub expect_sha256: Option<String>,
     pub json: bool,
 }
 
@@ -45,6 +46,7 @@ impl FixArgs {
         let mut path = None;
         let mut plan = false;
         let mut edition = None;
+        let mut expect_sha256 = None;
         let mut json = false;
         let mut i = 0;
         while i < args.len() {
@@ -57,6 +59,16 @@ impl FixArgs {
                         "missing value after `--edition` (expected `0.4` or `0.5`)".to_owned()
                     })?;
                     edition = Some(Edition::parse(raw)?);
+                }
+                "--expect-sha256" => {
+                    i += 1;
+                    let raw = args.get(i).ok_or_else(|| {
+                        "missing value after `--expect-sha256`".to_owned()
+                    })?;
+                    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(format!("invalid `--expect-sha256` digest `{raw}` (expected 64 hex chars)"));
+                    }
+                    expect_sha256 = Some(raw.to_ascii_lowercase());
                 }
                 flag if flag.starts_with('-') => {
                     return Err(format!("unknown option `{flag}` for `slime fix`"));
@@ -71,18 +83,24 @@ impl FixArgs {
             i += 1;
         }
         let path = path.ok_or_else(|| {
-            "usage: slime fix <file|pkg> [--plan] [--edition 0.4|0.5] [--json]".to_owned()
+            "usage: slime fix <file|pkg> [--plan] [--edition 0.4|0.5] [--expect-sha256 HEX] [--json]".to_owned()
         })?;
         Ok(Self {
             path,
             plan,
             edition,
+            expect_sha256,
             json,
         })
     }
 
     pub(crate) fn run(self) -> Result<i32, String> {
-        let reports = fix_path(&self.path, self.plan, self.edition)?;
+        let reports = fix_path_checked(
+            &self.path,
+            self.plan,
+            self.edition,
+            self.expect_sha256.as_deref(),
+        )?;
         if self.json {
             println!("{}", render_json(&reports, self.plan, self.edition));
         } else {
@@ -93,13 +111,17 @@ impl FixArgs {
     }
 }
 
-/// Fixes a single file or package directory (loading package context when `slime.toml` exists).
-pub(crate) fn fix_path(
+/// Fixes a file or package while rejecting stale source text before writing.
+pub(crate) fn fix_path_checked(
     raw: &str,
     plan: bool,
     edition: Option<Edition>,
+    expect_sha256: Option<&str>,
 ) -> Result<Vec<FixFileReport>, String> {
     let files = collect_target_files(raw)?;
+    if expect_sha256.is_some() && files.len() != 1 {
+        return Err("`--expect-sha256` requires a single target file".to_owned());
+    }
     let mut pkg_db: Option<(SlimeDb, std::collections::HashSet<PathBuf>)> = None;
     if let Some(pkg_dir) = crate::commands::resolve_package_dir(raw) {
         let mut db = SlimeDb::new();
@@ -145,6 +167,14 @@ pub(crate) fn fix_path(
     for file in &files {
         let label = file.display().to_string();
         let source = read_source(&label)?;
+        if let Some(expected) = expect_sha256 {
+            let actual = slime_pkg::sha256_hex(source.as_bytes());
+            if actual != expected {
+                return Err(format!(
+                    "stale text for `{label}`: expected sha256 {expected}, found {actual}; refusing to write"
+                ));
+            }
+        }
         // An opted-in file already uses interpolation. Escaping its braces
         // would silently replace expressions with literal text.
         let source_edition = slime_pkg::Manifest::source_edition(file)?;
@@ -163,6 +193,12 @@ pub(crate) fn fix_path(
             _ => fix_source(&label, &source, edition),
         };
         if !plan && report.rewritten != report.original {
+            let current_disk = read_source(&label)?;
+            if current_disk != report.original {
+                return Err(format!(
+                    "stale text for `{label}`: file changed on disk during fix planning; refusing to write"
+                ));
+            }
             fs::write(file, &report.rewritten)
                 .map_err(|e| format!("failed to write `{label}`: {e}"))?;
         }
@@ -184,7 +220,12 @@ fn check_pkg_file(
     let mut diags = db.diagnostics(rep.file);
     diags.extend(db.cross_pkg_diagnostics_for_file(rep.file));
     if let Some(hir) = db.hir(rep.file) {
-        slime_hir::check_unresolved_imports(hir, &mut diags);
+        let mut import_diags = Vec::new();
+        slime_hir::check_unresolved_imports(hir, &mut import_diags);
+        if !import_diags.is_empty() {
+            synthesize_suggestions(&mut import_diags, &sources, &FixContext::default());
+            diags.extend(import_diags);
+        }
     }
     append_mir_diagnostics(db, rep.file, fid, label, &sources, &mut diags);
     for d in &mut diags {
@@ -199,8 +240,6 @@ fn check_pkg_file(
             }
         }
     }
-    let ctx = FixContext::default();
-    synthesize_suggestions(&mut diags, &sources, &ctx);
     (sources, diags)
 }
 
@@ -226,10 +265,14 @@ fn append_mir_diagnostics(
         if let Err(mut mir_diags) = mir_res {
             for d in &mut mir_diags {
                 for label in &mut d.labels {
-                    label.span.file = local_fid;
+                    if label.span.file.is_dummy() || label.span.file == db_fid {
+                        label.span.file = local_fid;
+                    }
                 }
                 for s in &mut d.suggestions {
-                    s.span.file = local_fid;
+                    if s.span.file.is_dummy() || s.span.file == db_fid {
+                        s.span.file = local_fid;
+                    }
                 }
             }
             let ctx = FixContext::default();
@@ -250,13 +293,17 @@ pub(crate) fn check_source_full(file_name: &str, source: &str) -> (SourceMap, Ve
         Err(e) => return (sources, vec![Diagnostic::error(e).with_code("E0201")]),
     };
     let rep = db.set_file_with_edition(file_name, source, slime_pkg::TargetKind::Native, edition);
+    // `db.diagnostics` already synthesizes suggestions using the full semantic FixContext.
     let mut diags = db.diagnostics(rep.file);
     if let Some(hir) = db.hir(rep.file) {
-        slime_hir::check_unresolved_imports(hir, &mut diags);
+        let mut import_diags = Vec::new();
+        slime_hir::check_unresolved_imports(hir, &mut import_diags);
+        if !import_diags.is_empty() {
+            synthesize_suggestions(&mut import_diags, &sources, &FixContext::default());
+            diags.extend(import_diags);
+        }
     }
     append_mir_diagnostics(&db, rep.file, fid, file_name, &sources, &mut diags);
-    let ctx = FixContext::default();
-    synthesize_suggestions(&mut diags, &sources, &ctx);
     (sources, diags)
 }
 
