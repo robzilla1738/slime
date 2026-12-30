@@ -173,6 +173,21 @@ pub fn main() {
     assert compare_locale("ch", "i", CollationLocale.Czech, ni) < 0
     assert compare_locale("ı", "i", CollationLocale.Turkish, ni) < 0
     assert compare_locale("ź", "ż", CollationLocale.Polish, ni) < 0
+    // Round 1 regressions: Swedish/Danish no collision with Egyptian/Greek, GermanPhonebook case, options honored
+    assert compare_locale("å", "α", CollationLocale.Swedish, ni) < 0
+    assert compare_locale("ö", "\u{142a1}", CollationLocale.Swedish, ni) < 0
+    assert compare_locale("å", "\u{142a1}", CollationLocale.Danish, ni) < 0
+    assert compare_locale("a", "A", CollationLocale.GermanPhonebook, ni) < 0
+    let pri_only = CollationOptions { strength: .Primary, variable: .NonIgnorable, backward_secondary: false }
+    assert compare_locale("ae", "ä", CollationLocale.GermanPhonebook, pri_only) == 0
+    assert compare_locale("a", "A", CollationLocale.Swedish, pri_only) == 0
+    assert compare_locale("a", "á", CollationLocale.Turkish, pri_only) == 0
+    assert compare_locale("a b", "ab", CollationLocale.GermanPhonebook, sh) < 0
+    assert compare_locale("a b", "ab", CollationLocale.Swedish, sh) < 0
+    let sec_only = CollationOptions { strength: .Secondary, variable: .NonIgnorable, backward_secondary: false }
+    assert compare_locale("ae", "ä", CollationLocale.GermanPhonebook, sec_only) < 0
+    assert compare_locale("a", "A", CollationLocale.GermanPhonebook, sec_only) == 0
+    assert compare_locale("côte", "coté", CollationLocale.Swedish, CollationOptions { strength: .Secondary, variable: .NonIgnorable, backward_secondary: true }) < 0
     let mut sv_words: Vec<String> = Vec.new()
     sv_words.push(String.from("ö"))
     sv_words.push(String.from("a"))
@@ -205,6 +220,13 @@ pub fn main() {
     assert brs.len() == 2usize && brs[0].byte_offset == 3usize && brs[0].kind == BreakKind.Mandatory
     let cjk_lines = wrap_lines("你好世界", 4usize)
     assert cjk_lines.len() == 2usize && cjk_lines[0].as_str() == "你好" && cjk_lines[1].as_str() == "世界"
+    // Round 1 regressions: wrap_lines width=0 splits mandatory breaks; trims LS/PS/NEL/VT/FF
+    let w0 = wrap_lines("a\nb", 0usize)
+    assert w0.len() == 2usize && w0[0].as_str() == "a" && w0[1].as_str() == "b"
+    let w_ls = wrap_lines("hi\u{2028}ok", 10usize)
+    assert w_ls.len() == 2usize && w_ls[0].as_str() == "hi" && w_ls[1].as_str() == "ok"
+    let w_nel = wrap_lines("hi\u{0085}ok", 10usize)
+    assert w_nel.len() == 2usize && w_nel[0].as_str() == "hi" && w_nel[1].as_str() == "ok"
 
     // 7. Linear-time Regex
     let Ok(rx1) = Regex.compile("(?i)café") else { assert false; return }
@@ -232,6 +254,25 @@ pub fn main() {
     let Ok(rx9) = Regex.compile("(e\\u0301|a)") else { assert false; return }
     let Some(m9) = rx9.find("e\u{0301}") else { assert false; return }
     assert m9.start == 0usize && m9.end == 3usize
+    // Round 1 regressions: (?i) ranges, \p{C} incl. Cn, (?i)\p{Lu/Ll/Lt}, [a-\d] rejected, find_all trailing empty
+    let Ok(rx_ci1) = Regex.compile("(?i)[A-\\u00B5]") else { assert false; return }
+    assert !rx_ci1.is_match("α") && !rx_ci1.is_match("\u{0200}") && rx_ci1.is_match("μ") && rx_ci1.is_match("Μ")
+    let Ok(rx_ci2) = Regex.compile("(?i)[\\x7f-\\u017f]") else { assert false; return }
+    assert rx_ci2.is_match("s") && rx_ci2.is_match("S") && rx_ci2.is_match("\u{039c}") &&
+        rx_ci2.is_match("\u{03bc}") && rx_ci2.is_match("\u{1e9e}") && rx_ci2.is_match("\u{212b}")
+    let Ok(rx_c) = Regex.compile("\\p{C}") else { assert false; return }
+    assert rx_c.is_match("\u{0378}") && rx_c.is_match("\u{1000c}") && !rx_c.is_match("a")
+    let Ok(rx_lu) = Regex.compile("(?i)\\p{Lu}") else { assert false; return }
+    assert rx_lu.is_match("a") && rx_lu.is_match("A") && rx_lu.is_match("ſ") && !rx_lu.is_match("1")
+    let Ok(rx_ll) = Regex.compile("(?i)\\p{Ll}") else { assert false; return }
+    assert rx_ll.is_match("A") && rx_ll.is_match("\u{1e9e}") && !rx_ll.is_match("1")
+    let Ok(rx_lt) = Regex.compile("(?i)\\p{Lt}") else { assert false; return }
+    assert rx_lt.is_match("\u{01c4}") && rx_lt.is_match("\u{01c6}") && !rx_lt.is_match("a")
+    assert Regex.compile("[a-\\d]").is_err()
+    assert Regex.compile("[a-\\p{L}]").is_err()
+    let Ok(rx_fa) = Regex.compile("a*") else { assert false; return }
+    let fa = rx_fa.find_all("a")
+    assert fa.len() == 2usize && fa[0].start == 0usize && fa[0].end == 1usize && fa[1].start == 1usize && fa[1].end == 1usize
     assert Regex.compile("a{1000}{1000}").is_err()
     assert Regex.compile_with_limits("ab", RegexLimits { max_pattern_bytes: 1usize, max_states: 16usize, max_depth: 4usize, max_captures: 2usize, max_repeat_expansion: 4usize }).is_err()
 }

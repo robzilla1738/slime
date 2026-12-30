@@ -4,6 +4,8 @@
 
 use crate.data_case.{casefold_common}
 use crate.data_props.{
+    fold_equiv_hits_range,
+    fold_equiv_matches_cased_gc,
     is_gc_c,
     is_gc_l,
     is_gc_ll,
@@ -18,6 +20,7 @@ use crate.data_props.{
     is_gc_s,
     is_gc_ws,
     is_gc_z,
+    simple_fold_s,
 }
 use crate.decode.{decode_scalars_with_offsets}
 use crate.grapheme.{grapheme_spans}
@@ -218,40 +221,42 @@ fn match_prop(prop: u8, cp: u32) -> bool {
     }
 }
 
+@no_alloc
+fn simple_fold(cp: u32) -> u32 {
+    let s = simple_fold_s(cp)
+    if s != 0u32 { s } else { casefold_common(cp) }
+}
+
+@no_alloc
+fn match_prop_ci(prop: u8, cp: u32, fc: u32, ci: bool) -> bool {
+    if prop >= 128u8 {
+        return !match_prop_ci(prop - 128u8, cp, fc, ci)
+    }
+    if ci && (prop == 6u8 || prop == 7u8 || prop == 8u8) {
+        return match_prop(prop, cp) || fold_equiv_matches_cased_gc(fc, prop)
+    }
+    match_prop(prop, cp)
+}
+
 fn match_class(cls: CharClass, cp: u32) -> bool {
     let mut hit = false
-    let fc = if cls.case_insensitive { casefold_common(cp) } else { cp }
+    let fc = if cls.case_insensitive { simple_fold(cp) } else { cp }
     for i in 0usize..cls.ranges.len() {
         let r = cls.ranges[i]
-        if (cp >= r.lo && cp <= r.hi) ||
-            (cls.case_insensitive && (fc >= casefold_common(r.lo) && fc <= casefold_common(r.hi) ||
-                (r.hi - r.lo <= 128u32 && range_matches_ci(r.lo, r.hi, fc))))
-        {
+        if (cp >= r.lo && cp <= r.hi) || (cls.case_insensitive && fold_equiv_hits_range(fc, r.lo, r.hi)) {
             hit = true
             break
         }
     }
     if !hit {
         for i in 0usize..cls.props.len() {
-            if match_prop(cls.props[i], cp) {
+            if match_prop_ci(cls.props[i], cp, fc, cls.case_insensitive) {
                 hit = true
                 break
             }
         }
     }
     if cls.negated { !hit } else { hit }
-}
-
-@no_alloc
-fn range_matches_ci(lo: u32, hi: u32, folded_cp: u32) -> bool {
-    let mut c = lo
-    while c <= hi {
-        if casefold_common(c) == folded_cp {
-            return true
-        }
-        c += 1u32
-    }
-    false
 }
 
 @no_alloc
@@ -508,6 +513,11 @@ fn parse_char_class(
             if bytes[i] == 92u8 {
                 if i + 1usize >= bytes.len() { return Err(RegexError { offset: i, kind: .InvalidEscape }) }
                 let e = bytes[i + 1usize]
+                if e == 100u8 || e == 68u8 || e == 119u8 || e == 87u8 ||
+                    e == 115u8 || e == 83u8 || e == 112u8 || e == 80u8
+                {
+                    return Err(RegexError { offset: i, kind: .InvalidRange })
+                }
                 if e == 110u8 { end_cp = 10u32; i += 2usize }
                 else if e == 114u8 { end_cp = 13u32; i += 2usize }
                 else if e == 116u8 { end_cp = 9u32; i += 2usize }
@@ -956,7 +966,7 @@ impl Regex {
                     let mut props: Vec<u8> = Vec.new()
                     props.push(pid)
                     let cidx = classes.len()
-                    classes.push(CharClass { negated: e == 80u8, case_insensitive: false, ranges: Vec.new(), props })
+                    classes.push(CharClass { negated: e == 80u8, case_insensitive: ci, ranges: Vec.new(), props })
                     insts.push(Inst { op: OP_CLASS, flag: 0u8, a: cidx.to_u32(), b: 0u32 })
                     next_i = ne + 1usize
                 } else if e == 110u8 { insts.push(Inst { op: OP_CHAR, flag: 0u8, a: 10u32, b: 0u32 }); next_i = i + 2usize }
@@ -964,18 +974,18 @@ impl Regex {
                 else if e == 116u8 { insts.push(Inst { op: OP_CHAR, flag: 0u8, a: 9u32, b: 0u32 }); next_i = i + 2usize }
                 else if e == 120u8 || e == 117u8 {
                     let (v, nx) = parse_hex_escape(bytes, i + 2usize, i, e == 117u8)?
-                    let cp = if ci { casefold_common(v) } else { v }
+                    let cp = if ci { simple_fold(v) } else { v }
                     insts.push(Inst { op: OP_CHAR, flag: if ci { 1u8 } else { 0u8 }, a: cp, b: 0u32 })
                     next_i = nx
                 } else {
                     let (v, nx) = decode_utf8_at(bytes, i + 1usize)?
-                    let cp = if ci { casefold_common(v) } else { v }
+                    let cp = if ci { simple_fold(v) } else { v }
                     insts.push(Inst { op: OP_CHAR, flag: if ci { 1u8 } else { 0u8 }, a: cp, b: 0u32 })
                     next_i = nx
                 }
             } else {
                 let (v, nx) = decode_utf8_at(bytes, i)?
-                let cp = if ci { casefold_common(v) } else { v }
+                let cp = if ci { simple_fold(v) } else { v }
                 insts.push(Inst { op: OP_CHAR, flag: if ci { 1u8 } else { 0u8 }, a: cp, b: 0u32 })
                 next_i = nx
             }
@@ -1045,23 +1055,79 @@ impl Regex {
         None
     }
 
-    /// Finds all non-overlapping matches in `text`.
+    /// Finds all non-overlapping matches in `text` in linear `O(m * n)` time.
     pub fn find_all(self, text: str) -> Vec<Match> {
         let mut out: Vec<Match> = Vec.new()
-        let mut pos = 0usize
         let len = text.len()
-        while pos <= len {
-            let Some(m) = self.find_at(text, pos) else { break }
-            out.push(m)
-            if m.end == m.start {
-                if m.end >= len { break }
-                // Advance one UTF-8 scalar to avoid infinite loop on empty matches.
-                let b = text.as_bytes()
-                let mut nx = m.end + 1usize
-                while nx < len && (b[nx] & 0xc0u8) == 0x80u8 { nx += 1usize }
-                pos = nx
+        if self.is_literal {
+            let mut pos = 0usize
+            while pos <= len {
+                let Some(idx) = find_literal_bytes(text.as_bytes(), self.literal.as_slice(), pos) else { break }
+                let end = idx + self.literal.len()
+                out.push(Match { start: idx, end })
+                if end == idx {
+                    if end >= len { break }
+                    let b = text.as_bytes()
+                    let mut nx = end + 1usize
+                    while nx < len && (b[nx] & 0xc0u8) == 0x80u8 { nx += 1usize }
+                    pos = nx
+                } else {
+                    pos = end
+                }
+            }
+            return out
+        }
+        let (cps, offs) = decode_scalars_with_offsets(text)
+        let (has_g, g_end_cp) = self.build_grapheme_map(text, cps.as_slice(), offs.as_slice())
+        let mut gen_stamp: Vec<u32> = Vec.new()
+        for _ in 0usize..self.insts.len() { gen_stamp.push(0u32) }
+        let mut gen_state = [1u32]
+        let mut start_cp = 0usize
+        while start_cp <= cps.len() {
+            let caps = self.captures_prepared(
+                cps.as_slice(),
+                offs.as_slice(),
+                g_end_cp.as_slice(),
+                has_g,
+                start_cp,
+                mut gen_stamp,
+                mut gen_state,
+            )
+            if caps.len() < 2usize { break }
+            let mut s = 0usize
+            let mut e = 0usize
+            match (caps[0], caps[1]) {
+                (.Some(sv), .Some(ev)) => { s = sv; e = ev },
+                _ => break,
+            }
+            out.push(Match { start: s, end: e })
+            if e == s {
+                while start_cp < cps.len() && offs[start_cp] < e { start_cp += 1usize }
+                if start_cp >= cps.len() { break }
+                start_cp += 1usize
             } else {
-                pos = m.end
+                while start_cp < cps.len() && offs[start_cp] < e { start_cp += 1usize }
+                if start_cp >= cps.len() && e >= len {
+                    // Check for one trailing zero-width match only when we still have to advance past `e`.
+                    if start_cp == cps.len() {
+                        let tail = self.captures_prepared(
+                            cps.as_slice(),
+                            offs.as_slice(),
+                            g_end_cp.as_slice(),
+                            has_g,
+                            start_cp,
+                            mut gen_stamp,
+                            mut gen_state,
+                        )
+                        if tail.len() >= 2usize {
+                            match (tail[0], tail[1]) {
+                                (.Some(ts), .Some(te)) => { out.push(Match { start: ts, end: te }) },
+                                _ => {},
+                            }
+                        }
+                    }
+                    break
+                }
             }
         }
         out
@@ -1071,6 +1137,27 @@ impl Regex {
     /// Returns an empty `Vec` on no match.
     pub fn captures(self, text: str) -> Vec<Option<usize>> {
         self.captures_at(text, 0usize)
+    }
+
+    fn build_grapheme_map(self, text: str, cps: [u32], offs: [usize]) -> (bool, Vec<usize>) {
+        let mut has_g = false
+        for i in 0usize..self.insts.len() {
+            if self.insts[i].op == OP_GRAPHEME { has_g = true; break }
+        }
+        let mut g_end_cp: Vec<usize> = Vec.new()
+        if has_g {
+            for _ in 0usize..(cps.len() + 1usize) { g_end_cp.push(0usize) }
+            let gspans = grapheme_spans(text)
+            let mut sc_i = 0usize
+            for gi in 0usize..gspans.len() {
+                let sp = gspans[gi]
+                while sc_i < cps.len() && offs[sc_i] < sp.byte_start { sc_i += 1usize }
+                let s_idx = sc_i
+                while sc_i < cps.len() && offs[sc_i] < sp.byte_end { sc_i += 1usize }
+                g_end_cp[s_idx] = sc_i
+            }
+        }
+        (has_g, g_end_cp)
     }
 
     /// Returns capture group byte spans starting at or after byte offset `start`.
@@ -1090,35 +1177,42 @@ impl Regex {
             }
         }
         let (cps, offs) = decode_scalars_with_offsets(text)
-        let bytes = text.as_bytes()
         let mut start_cp = 0usize
         while start_cp < cps.len() && offs[start_cp] < start {
             start_cp += 1usize
         }
-        // Build grapheme end map lazily only if regex contains OP_GRAPHEME.
-        let mut has_g = false
-        for i in 0usize..self.insts.len() {
-            if self.insts[i].op == OP_GRAPHEME { has_g = true; break }
-        }
-        let mut g_end_cp: Vec<usize> = Vec.new()
-        if has_g {
-            for _ in 0usize..(cps.len() + 1usize) { g_end_cp.push(0usize) }
-            let gspans = grapheme_spans(text)
-            let mut sc_i = 0usize
-            for gi in 0usize..gspans.len() {
-                let sp = gspans[gi]
-                while sc_i < cps.len() && offs[sc_i] < sp.byte_start { sc_i += 1usize }
-                let s_idx = sc_i
-                while sc_i < cps.len() && offs[sc_i] < sp.byte_end { sc_i += 1usize }
-                g_end_cp[s_idx] = sc_i
-            }
-        }
-        let slots = self.num_caps * 2usize
-        let n_inst = self.insts.len()
-        // Briggs-Torczon generation stamps ensure O(1) dedup per input position -> O(m*n).
+        let (has_g, g_end_cp) = self.build_grapheme_map(text, cps.as_slice(), offs.as_slice())
         let mut gen_stamp: Vec<u32> = Vec.new()
-        for _ in 0usize..n_inst { gen_stamp.push(0u32) }
-        let mut cur_gen = 1u32
+        for _ in 0usize..self.insts.len() { gen_stamp.push(0u32) }
+        let mut gen_state = [1u32]
+        self.captures_prepared(
+            cps.as_slice(),
+            offs.as_slice(),
+            g_end_cp.as_slice(),
+            has_g,
+            start_cp,
+            mut gen_stamp,
+            mut gen_state,
+        )
+    }
+
+    fn captures_prepared(
+        self,
+        cps: [u32],
+        offs: [usize],
+        g_end_cp: [usize],
+        has_g: bool,
+        start_cp: usize,
+        mut gen_stamp: Vec<u32>,
+        mut gen_state: [u32],
+    ) -> Vec<Option<usize>> {
+        let slots = self.num_caps * 2usize
+        // Briggs-Torczon generation stamps ensure O(1) dedup per input position -> O(m*n).
+        let mut cur_gen = gen_state[0] + 1u32
+        if cur_gen > 0xffff0000u32 {
+            for k in 0usize..gen_stamp.len() { gen_stamp[k] = 0u32 }
+            cur_gen = 1u32
+        }
         let mut cur_pcs: Vec<usize> = Vec.new()
         let mut cur_wait: Vec<usize> = Vec.new() // 0 = active, > 0 = deferred \X target scalar index
         let mut cur_caps: Vec<Vec<usize>> = Vec.new() // stored as byte_off + 1 (0 = unset)
@@ -1223,7 +1317,7 @@ impl Regex {
                 let cp = cps[pos]
                 let next_byte = offs[pos + 1usize]
                 if ins.op == OP_CHAR {
-                    let cmp = if ins.flag != 0u8 { casefold_common(cp) } else { cp }
+                    let cmp = if ins.flag != 0u8 { simple_fold(cp) } else { cp }
                     if cmp == ins.a {
                         let pre = next_pcs.len()
                         self.add_thread(
@@ -1314,6 +1408,7 @@ impl Regex {
             cur_caps = next_caps.clone()
             pos += 1usize
         }
+        gen_state[0] = cur_gen
         if !found {
             return Vec.new()
         }

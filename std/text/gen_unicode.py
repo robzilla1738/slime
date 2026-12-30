@@ -1171,17 +1171,56 @@ pub fn ducet_contraction_ces(idx: usize, mut out: [u32]) -> usize {{
 
 def write_data_props(ucd: Path, out_dir: Path, gc_by_cp, hashes: dict[str, str]):
     # General_Category major classes for regex \p{...}: L, Lu, Ll, Lt, Lm, Lo, M, N, Nd, P, S, Z, C
-    # plus White_Space from PropList.
+    # plus White_Space from PropList, and exact UAX #44 Table 12 complement for C (incl. Cn).
     cats = {}
-    for name in ("L", "Lu", "Ll", "Lt", "Lm", "Lo", "M", "N", "Nd", "P", "S", "Z", "C"):
+    for name in ("L", "Lu", "Ll", "Lt", "Lm", "Lo", "M", "N", "Nd", "P", "S", "Z"):
         if len(name) == 1:
             cats[name] = {cp for cp, gc in gc_by_cp.items() if gc.startswith(name)}
         else:
             cats[name] = {cp for cp, gc in gc_by_cp.items() if gc == name}
+    non_c = cats["L"] | cats["M"] | cats["N"] | cats["P"] | cats["S"] | cats["Z"]
+    c_expected = {cp for cp in range(0x110000) if cp not in non_c}
+    assert all(gc_by_cp.get(cp, "Cn").startswith("C") for cp in c_expected)
+    assert all(not gc.startswith("C") for cp, gc in gc_by_cp.items() if cp in non_c)
     ws: set[int] = set()
     for lo, hi, _ in parse_prop_ranges(ucd / "PropList.txt", prop="White_Space"):
         ws.update(range(lo, hi + 1))
     cats["WS"] = ws
+
+    # Simple case folding (CaseFolding.txt C + S) equivalence table for exact O(log N) (?i) regex matching.
+    fold_c: dict[int, int] = {}
+    fold_s: dict[int, int] = {}
+    with (ucd / "CaseFolding.txt").open() as f:
+        for line in f:
+            s = line.split("#", 1)[0].strip()
+            if not s:
+                continue
+            p = [x.strip() for x in s.split(";")]
+            cp = int(p[0], 16)
+            status = p[1]
+            seq = [int(x, 16) for x in p[2].split()]
+            if status == "C":
+                assert len(seq) == 1
+                fold_c[cp] = seq[0]
+            elif status == "S":
+                assert len(seq) == 1
+                fold_s[cp] = seq[0]
+    fold_cs = {**fold_c, **fold_s}
+    groups: dict[int, list[int]] = {}
+    for cp in range(0x110000):
+        if 0xD800 <= cp <= 0xDFFF:
+            continue
+        fc = fold_cs.get(cp, cp)
+        groups.setdefault(fc, []).append(cp)
+    fold_pairs: list[tuple[int, int]] = []
+    for fc, ms in sorted(groups.items()):
+        if len(ms) <= 1:
+            continue
+        for m in sorted(ms):
+            if m != fc:
+                fold_pairs.append((fc, m))
+    fold_b64 = "".join(enc_u((fc << 21) | m, 7) for fc, m in fold_pairs)
+    fold_s_arms = "\n".join(f"        0x{cp:04x}u32 => 0x{tgt:04x}u32," for cp, tgt in sorted(fold_s.items()))
 
     fns = []
     for name, cps in cats.items():
@@ -1189,13 +1228,109 @@ def write_data_props(ucd: Path, out_dir: Path, gc_by_cp, hashes: dict[str, str])
         fns.append(
             f'@no_alloc\npub fn is_gc_{name.lower()}(cp: u32) -> bool {{\n    has_range5("{b64}".as_bytes(), {n}usize, cp)\n}}'
         )
-    text = f"""//! Generated Unicode 17.0.0 General_Category and White_Space property tables for regex.
+    text = f"""//! Generated Unicode 17.0.0 General_Category, White_Space, and simple case-fold tables for regex.
 //! UnicodeData.txt sha256: {hashes['UnicodeData.txt']}
 //! PropList.txt sha256: {hashes['PropList.txt']}
+//! CaseFolding.txt sha256: {hashes['CaseFolding.txt']}
 
-use crate.decode.{{has_range5}}
+use crate.decode.{{b64_val, has_range5}}
 
 {chr(10).join(fns)}
+
+/// UAX #44 Table 12 `Other` (`C`) = `Cc | Cf | Cs | Co | Cn`.
+@no_alloc
+pub fn is_gc_c(cp: u32) -> bool {{
+    cp <= 0x10ffffu32 && !(is_gc_l(cp) || is_gc_m(cp) || is_gc_n(cp) || is_gc_p(cp) || is_gc_s(cp) || is_gc_z(cp))
+}}
+
+/// Returns the `CaseFolding.txt` status `S` override for `cp`, or `0` if none.
+@no_alloc
+pub fn simple_fold_s(cp: u32) -> u32 {{
+    match cp {{
+{fold_s_arms}
+        _ => 0u32,
+    }}
+}}
+
+@no_alloc
+fn fold_pair_at(tbl: [u8], idx: usize) -> (u32, u32) {{
+    let o = idx * 7usize
+    let w = (b64_val(tbl[o]).to_u64() << 36u32) |
+        (b64_val(tbl[o + 1usize]).to_u64() << 30u32) |
+        (b64_val(tbl[o + 2usize]).to_u64() << 24u32) |
+        (b64_val(tbl[o + 3usize]).to_u64() << 18u32) |
+        (b64_val(tbl[o + 4usize]).to_u64() << 12u32) |
+        (b64_val(tbl[o + 5usize]).to_u64() << 6u32) |
+        b64_val(tbl[o + 6usize]).to_u64()
+    (((w >> 21u32) & 0x1fffffu64).to_u32(), (w & 0x1fffffu64).to_u32())
+}}
+
+@no_alloc
+fn fold_pair_find(tbl: [u8], n: usize, fc: u32) -> (bool, usize) {{
+    let mut lo = 0usize
+    let mut hi = n
+    while lo < hi {{
+        let mid = lo + (hi - lo) / 2usize
+        let (k, _) = fold_pair_at(tbl, mid)
+        if fc < k {{
+            hi = mid
+        }} else if fc > k {{
+            lo = mid + 1usize
+        }} else {{
+            let mut s = mid
+            while s > 0usize {{
+                let (pk, _) = fold_pair_at(tbl, s - 1usize)
+                if pk != fc {{ break }}
+                s -= 1usize
+            }}
+            return (true, s)
+        }}
+    }}
+    (false, 0usize)
+}}
+
+@no_alloc
+fn fold_pairs_bytes() -> [u8] {{
+    "{fold_b64}".as_bytes()
+}}
+
+/// Returns true if any scalar sharing simple case-fold `fc` lies in `[lo..=hi]`.
+@no_alloc
+pub fn fold_equiv_hits_range(fc: u32, lo: u32, hi: u32) -> bool {{
+    if fc >= lo && fc <= hi {{ return true }}
+    let tbl = fold_pairs_bytes()
+    let n = {len(fold_pairs)}usize
+    let (ok, mut idx) = fold_pair_find(tbl, n, fc)
+    if !ok {{ return false }}
+    while idx < n {{
+        let (k, other) = fold_pair_at(tbl, idx)
+        if k != fc {{ break }}
+        if other >= lo && other <= hi {{ return true }}
+        idx += 1usize
+    }}
+    false
+}}
+
+/// Returns true if any scalar sharing simple case-fold `fc` has GC `kind` (`6=Lu, 7=Ll, 8=Lt`).
+@no_alloc
+pub fn fold_equiv_matches_cased_gc(fc: u32, kind: u8) -> bool {{
+    if (kind == 6u8 && is_gc_lu(fc)) || (kind == 7u8 && is_gc_ll(fc)) || (kind == 8u8 && is_gc_lt(fc)) {{
+        return true
+    }}
+    let tbl = fold_pairs_bytes()
+    let n = {len(fold_pairs)}usize
+    let (ok, mut idx) = fold_pair_find(tbl, n, fc)
+    if !ok {{ return false }}
+    while idx < n {{
+        let (k, other) = fold_pair_at(tbl, idx)
+        if k != fc {{ break }}
+        if (kind == 6u8 && is_gc_lu(other)) || (kind == 7u8 && is_gc_ll(other)) || (kind == 8u8 && is_gc_lt(other)) {{
+            return true
+        }}
+        idx += 1usize
+    }}
+    false
+}}
 """
     (out_dir / "data_props.slime").write_text(text)
 

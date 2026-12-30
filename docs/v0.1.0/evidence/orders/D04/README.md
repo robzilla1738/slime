@@ -226,8 +226,56 @@ git diff --check origin/v0.1.0/integration...HEAD
 ## Honest Disclosures & Remaining Risks
 
 - **`std/str.slime` remains ASCII-only:** `String.to_lowercase` / `String.to_uppercase` only transform ASCII bytes `< 128` (`std/str.slime:54-90`). `std/str.slime` is outside D04's claimed writes and was intentionally left untouched; callers needing full Unicode case mapping use `text.case`.
-- **Regex worst-case complexity for very large non-literal patterns:** The Thompson NFA / Pike VM guarantees `O(m * n)` matching time (strictly linear in input length `n` for any fixed pattern `m`, zero backtracking, zero recursion) and rejects patterns exceeding `RegexLimits` (`max_pattern_bytes = 1 MiB`, `max_states = 65,536`, `max_depth = 512`, `max_repeat_expansion = 4,096`). A pattern with tens of thousands of simultaneously active states (e.g., `"x" * 20_000 + ".z"` on `"y"*100 + "x"*20_000 + "qz"`) ran in `9.69 s` on macOS ARM64 (`O(m * n)` state simulation with `Vec<usize>` capture copies per active thread). Pure literal patterns use a KMP `O(n + m)` fast-path (`3.35 ms` at 1 MB).
+- **Regex worst-case complexity for very large non-literal patterns:** The Thompson NFA / Pike VM guarantees `O(m * n)` matching time (strictly linear in input length `n` for any fixed pattern `m`, zero backtracking, zero recursion) and rejects patterns exceeding `RegexLimits` (`max_pattern_bytes = 1 MiB`, `max_states = 65,536`, `max_depth = 512`, `max_repeat_expansion = 4,096`). A pattern with tens of thousands of simultaneously active states (e.g., `"x" * 20_000 + ".z"` on `"y"*100 + "x"*20_000 + "qz"`) ran in `9.69 s` on macOS ARM64 (`O(m * n)` state simulation with `Vec<usize>` capture copies per active thread). Pure literal patterns use a KMP `O(n + m)` fast-path (`2.92 ms` at 1 MB).
 - **`pyarrow` absent on `slime-v010-base`:** `l10_streaming_codecs::independent_python_decoders_match_zip_tar_arrow_parquet_and_compress` fails on Linux sandbox due to missing `pyarrow` Python package (passes 8/8 on macOS).
 - **Quiet-host `check_ms` rerun:** The shared `boat.dev` VM exhibited ±4–14% spawn/scheduling jitter across 25 interleaved rounds (including on `hello`, which imports no `std` modules). Binary sizes (`+0 B` across all 4 targets, `+3,584 B` / `+0.0087%` compiler) are deterministic.
 - **Unrun platforms:** Windows and Linux ARM64 were not executed for D04; pure Slime and generated Base64 `.rodata` tables are platform-independent.
 - **Broader scorecard campaigns:** Full `A01`, `A04` (142 inherited operations + 40 sealed tasks), and final `A38` release gates remain owned by their dedicated integration campaigns.
+
+## Round 2 Fixes (Addressing Blind Review `#603`)
+
+All 8 Round 1 defects and both `wrap_lines` edge items were fixed at root cause in `std/text/` (zero changes to `std/utf8.slime`, compiler crates, `tools/ci_perf_baseline.json`, or `crates/slime-stdlib`):
+
+1. **Regex `(?i)` class ranges (`std/text/gen_unicode.py`, `data_props.slime`, `regex.slime`):** added a single shared 1,512-pair `CaseFolding.txt` (`C + S`) equivalence table (`fold_pairs_bytes()` + `simple_fold_s`) in `data_props.slime` (`23,680 B -> 36,651 B`; not linked by `case_only` or `hello`), replaced the broken monotonic endpoint check & 128-cap in `match_class` with `fold_equiv_hits_range`, and switched `OP_CHAR` `(?i)` folding to `simple_fold` (`C + S`).
+2. **Regex `\p{C}` / `\p{Other}` (`gen_unicode.py`, `data_props.slime`):** defined `is_gc_c` as the exact UAX #44 Table 12 complement `cp <= 0x10ffff && !(L|M|N|P|S|Z)` (asserted against `{Cc, Cf, Cs, Co, Cn}` in `gen_unicode.py`).
+3. **Regex `(?i)\p{Lu}` / `\p{Ll}` / `\p{Lt}` (`regex.slime`, `data_props.slime`):** passed `case_insensitive: ci` for standalone `\p{...}`/`\P{...}` and added `match_prop_ci` calling `fold_equiv_matches_cased_gc`.
+4. **Regex `[a-\d]` invalid range endpoints (`regex.slime`):** rejected `\d`, `\D`, `\w`, `\W`, `\s`, `\S`, `\p`, and `\P` as class range endpoints with `Err(RegexErrorKind.InvalidRange)`.
+5. **Linear `Regex.find_all` / `replace_all` / `split` (`regex.slime`):** decoded `(cps, offs)`, built `g_end_cp` (for `\X`), and allocated `gen_stamp` once per `find_all` via `captures_prepared`, eliminating `O(n²)` re-decoding.
+6. **Collation `Swedish`/`Danish` collision (`collation.slime`):** placed tailored letters directly after DUCET `'z'` via `(z_pri, 2..=4)` vs `(p, 1)` for untailored characters (zero collision with Greek, Cyrillic, Egyptian `U+142A1..=142A3`, or any other DUCET primary).
+7. **Collation `GermanPhonebook` case & uniform `CollationOptions` (`collation.slime`):** factored shared `append_ce_levels` and `finalize_sort_key` across all 9 locales so `Strength` (`Primary`..`Identical`), `VariableWeight` (`NonIgnorable`/`Shifted`), and `backward_secondary` apply uniformly, and bumped `l2` by `+1` on the first CE of `ä/ö/ü/ß/ẞ` in `GermanPhonebook` while preserving full `l3` case.
+8. **`linebreak.slime` `LB30a` `O(n)` + `wrap_lines` edge items (`linebreak.slime`):** tracked running `ri_odd` parity in the forward pass (`line_breaks` and `line_break_flags`), removed the `max_width == 0` early return so mandatory breaks split cleanly, and extended `trim_trailing_line_end` to trim `VT`, `FF`, `NEL` (`U+0085`), `LS` (`U+2028`), and `PS` (`U+2029`).
+
+Regeneration determinism check (`data_case`, `data_norm`, `data_width`, `data_linebreak`, `data_ducet`, and `std/utf8.slime` byte-identical):
+
+```sh
+python3 std/text/gen_unicode.py --ucd-dir "$SCRATCH/ucd17" --update-utf8
+```
+
+Round 2 verification results (macOS ARM64, compiled native `r2_probe.so` + `probe.so` + `slime` release):
+
+```sh
+target/release/slime check std/text
+python3 "$SCRATCH/run_r2.py"
+python3 "$SCRATCH/run_conformance.py"
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked --release -p slime-cli --test d04_text_suite --test d04_proof_first
+target/release/slime test std/utf8.slime
+SLIME_BIN=target/release/slime SLIME_BIN_PREBUILT=1 bash tools/check_docs_codeblocks.sh
+```
+
+| Check | Result | Timing / Rate |
+| --- | --- | --- |
+| Exhaustive `(?i)[A-\u00B5]` (all `1,112,064` scalars vs UCD 17.0.0 `C+S`) | `hits=121, bad=0` | `373.5 ms` |
+| Exhaustive `(?i)[\x7f-\u017f]` (all `1,112,064` scalars) | `hits=263, bad=0` | `376.0 ms` |
+| Exhaustive `(?i)[a-z]` (all `1,112,064` scalars) | `hits=54, bad=0` | `383.1 ms` |
+| Exhaustive `\p{C}` (all `1,112,064` scalars incl. `Cn`) | `hits=952,433, bad=0` | `537.5 ms` |
+| Exhaustive `(?i)\p{Lu}` / `(?i)\p{Ll}` / `(?i)\p{Lt}` | `3,322` / `3,729` / `66`, all `bad=0` | `446.5` / `453.7` / `414.1 ms` |
+| Invalid ranges `[a-\d]`, `[a-\D]`, `[a-\w]`, `[a-\W]`, `[a-\s]`, `[a-\S]`, `[a-\p{L}]`, `[a-\P{L}]` | **8/8** rejected (`InvalidRange`) | — |
+| `Regex.find_all("[a]")` (`2k`/`4k`/`8k`/`16k`/`64k`) | exact counts, flat `O(n)` | `0.79` / `1.60` / `3.80` / `5.89` / `23.42 ms` (`365.9 ns/ch` @ 64k) |
+| `Regex.find_all("\X")` (`1k`/`2k`/`4k`/`8k`/`16k`) | exact counts, flat `O(n)` | `0.52` / `0.99` / `1.97` / `4.12` / `8.25 ms` (`515.9 ns/ch` @ 16k) |
+| `Collation` R2 matrix (Swedish/Danish/Egyptian/Greek, GermanPhonebook case, Primary..Identical, Shifted, backward) | **25/25** passed | — |
+| `LB30a` RI runs (`4k`/`8k`/`16k`/`64k` copies of `🇺`) | exact `n/2` breaks, flat `O(n)` | `0.23` / `0.43` / `0.81` / `3.36 ms` (`52.5 ns/ch` @ 64k) |
+| `wrap_lines` (`width=0` `"a\nb"`, `U+2028`, `U+2029`, `U+0085`, `VT`, `FF`) | **PASS** (6/6) | — |
+| Official `run_conformance.py` (all 7 suites + `(a+)+b` 1 KiB–1 MiB + 1 MiB literal + `a{1000}{1000}`) | **ALL PASSED** (`766/766`, `20,034/20,034`, `19,338/19,338`, Case `0/0`, Width `15/15`, `208,039/208,039`, `229,829/229,829`, `1 MiB` `176.15 ms / 168.0 ns/B`, literal `2.92 ms`) | — |
+| `d04_proof_first` / `d04_text_suite` / `std/utf8.slime` | **3/3**, **2/2** (VM/JIT/native), **9/9** | `0.69 s` / `3.41 s` / `93.56 ms` |
+| Lazy load & zero-byte `hello` (macOS ARM64) | `libcase_only.o` **`16,072 B`** (`nm` clean), `case_only.wasm` **`26,811 B`**, `hello.wasm` **`93 B`** | — |
+| `check_docs_codeblocks.sh` | **95/95 OK** | — |

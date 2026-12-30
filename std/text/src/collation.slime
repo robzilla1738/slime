@@ -285,45 +285,51 @@ fn collect_ducet_ces(nfd_cps: [u32]) -> Vec<u32> {
     ces
 }
 
-/// Generates a raw UTS #10 sort key (`Vec<u16>`) using DUCET 17.0.0.
-pub fn sort_key_root(s: str, opts: CollationOptions) -> Vec<u16> {
-    let raw = decode_scalars_lossy(s)
-    let nfd_cps = nfd_scalars(raw.as_slice())
-    let ces = collect_ducet_ces(nfd_cps.as_slice())
-    let mut l1: Vec<u16> = Vec.new()
-    let mut l2: Vec<u16> = Vec.new()
-    let mut l3: Vec<u16> = Vec.new()
-    let mut l4: Vec<u16> = Vec.new()
-    let shifted = opts.variable == .Shifted
-    let mut after_var = false
-
-    for i in 0usize..ces.len() {
-        let ce = ces[i]
-        let p = ce_pri(ce)
-        let sc = ce_sec(ce)
-        let t = ce_ter(ce)
-        if shifted {
-            if ce_var(ce) {
-                after_var = true
-                if p != 0u16 { l4.push(p) }
-            } else if p == 0u16 && sc == 0u16 && t == 0u16 {
-                // Completely ignorable: omit from all levels (do not reset after_var).
-            } else if p == 0u16 && after_var {
-                // Ignorable following variable is shifted to completely ignorable.
-            } else {
-                after_var = false
-                if p != 0u16 { l1.push(p) }
-                if sc != 0u16 { l2.push(sc) }
-                if t != 0u16 { l3.push(t) }
-                l4.push(0xffffu16)
-            }
+fn append_ce_levels(
+    ce: u32,
+    shifted: bool,
+    after_var: bool,
+    mut l1: Vec<u16>,
+    mut l2: Vec<u16>,
+    mut l3: Vec<u16>,
+    mut l4: Vec<u16>,
+) -> bool {
+    let mut av = after_var
+    let p = ce_pri(ce)
+    let sc = ce_sec(ce)
+    let t = ce_ter(ce)
+    if shifted {
+        if ce_var(ce) {
+            av = true
+            if p != 0u16 { l4.push(p) }
+        } else if p == 0u16 && sc == 0u16 && t == 0u16 {
+            // Completely ignorable: omit from all levels (do not reset after_var).
+        } else if p == 0u16 && av {
+            // Ignorable following variable is shifted to completely ignorable.
         } else {
+            av = false
             if p != 0u16 { l1.push(p) }
             if sc != 0u16 { l2.push(sc) }
             if t != 0u16 { l3.push(t) }
+            l4.push(0xffffu16)
         }
+    } else {
+        if p != 0u16 { l1.push(p) }
+        if sc != 0u16 { l2.push(sc) }
+        if t != 0u16 { l3.push(t) }
     }
+    av
+}
 
+fn finalize_sort_key(
+    l1: [u16],
+    l2: [u16],
+    l3: [u16],
+    l4: [u16],
+    nfd_cps: [u32],
+    opts: CollationOptions,
+) -> Vec<u16> {
+    let shifted = opts.variable == .Shifted
     let mut key: Vec<u16> = Vec.new()
     for i in 0usize..l1.len() { key.push(l1[i]) }
     let level = match opts.strength {
@@ -366,33 +372,52 @@ pub fn sort_key_root(s: str, opts: CollationOptions) -> Vec<u16> {
     key
 }
 
-fn tailor_expand_locale(src: [u32], locale: CollationLocale) -> Vec<u32> {
-    // Applies compact CLDR-style locale tailorings before DUCET weighting via NFD + PUA markers.
-    // German phonebook expands ä/ö/ü/ß -> ae/oe/ue/ss while keeping secondary distinction.
-    let mut out: Vec<u32> = Vec.new()
-    if locale == .GermanPhonebook {
-        for i in 0usize..src.len() {
-            let c = src[i]
-            if c == 0x00e4u32 { out.push(0x0061u32); out.push(0x0065u32) }
-            else if c == 0x00c4u32 { out.push(0x0041u32); out.push(0x0065u32) }
-            else if c == 0x00f6u32 { out.push(0x006fu32); out.push(0x0065u32) }
-            else if c == 0x00d6u32 { out.push(0x004fu32); out.push(0x0065u32) }
-            else if c == 0x00fcu32 { out.push(0x0075u32); out.push(0x0065u32) }
-            else if c == 0x00dcu32 { out.push(0x0055u32); out.push(0x0065u32) }
-            else if c == 0x00dfu32 || c == 0x1e9eu32 { out.push(0x0073u32); out.push(0x0073u32) }
-            else { out.push(c) }
-        }
-        return out
+/// Generates a raw UTS #10 sort key (`Vec<u16>`) using DUCET 17.0.0.
+pub fn sort_key_root(s: str, opts: CollationOptions) -> Vec<u16> {
+    let raw = decode_scalars_lossy(s)
+    let nfd_cps = nfd_scalars(raw.as_slice())
+    let ces = collect_ducet_ces(nfd_cps.as_slice())
+    let mut l1: Vec<u16> = Vec.new()
+    let mut l2: Vec<u16> = Vec.new()
+    let mut l3: Vec<u16> = Vec.new()
+    let mut l4: Vec<u16> = Vec.new()
+    let shifted = opts.variable == .Shifted
+    let mut after_var = false
+    for i in 0usize..ces.len() {
+        after_var = append_ce_levels(ces[i], shifted, after_var, mut l1, mut l2, mut l3, mut l4)
     }
-    for i in 0usize..src.len() {
-        out.push(src[i])
-    }
-    out
+    finalize_sort_key(l1.as_slice(), l2.as_slice(), l3.as_slice(), l4.as_slice(), nfd_cps.as_slice(), opts)
 }
 
-/// Applies locale-specific primary-rank adjustments (`sv`/`fi`, `da`/`no`, `es`, `tr`, `pl`, `cs`).
-/// Base latin letters use DUCET primaries shifted with room; tailored letters use dedicated
-/// primary weight slots (`0x8000..=0x80FF`, or interleaved between neighbors) via sort-key tailoring.
+@no_alloc
+fn is_phonebook_expanded(c: u32) -> bool {
+    c == 0x00e4u32 || c == 0x00c4u32 || c == 0x00f6u32 ||
+        c == 0x00d6u32 || c == 0x00fcu32 || c == 0x00dcu32 ||
+        c == 0x00dfu32 || c == 0x1e9eu32
+}
+
+fn push_tailored_l1(
+    ce: u32,
+    sub: u16,
+    shifted: bool,
+    after_var: bool,
+    mut l1: Vec<u16>,
+    mut l2: Vec<u16>,
+    mut l3: Vec<u16>,
+    mut l4: Vec<u16>,
+) -> bool {
+    let prev_l1 = l1.len()
+    let next_av = append_ce_levels(ce, shifted, after_var, mut l1, mut l2, mut l3, mut l4)
+    if l1.len() > prev_l1 {
+        l1.push(sub)
+    }
+    next_av
+}
+
+/// Applies locale-specific collation rules (`de-phonebk`, `fr-CA`, `sv`/`fi`, `da`/`no`, `es`, `tr`, `pl`, `cs`).
+/// All locales honor `opts.strength`, `opts.variable`, and `opts.backward_secondary`.
+/// `Swedish`/`Danish` place tailored letters right after DUCET `'z'` via `(z_pri, 2..=4)` vs `(p, 1)`
+/// so no collision can occur with Greek, Cyrillic, Egyptian Hieroglyphs, or any other DUCET primary.
 fn locale_primary_key(s: str, locale: CollationLocale, opts: CollationOptions) -> Vec<u16> {
     if locale == .Root {
         return sort_key_root(s, opts)
@@ -402,46 +427,46 @@ fn locale_primary_key(s: str, locale: CollationLocale, opts: CollationOptions) -
         fc_opts.backward_secondary = true
         return sort_key_root(s, fc_opts)
     }
-    if locale == .GermanPhonebook {
-        let raw_cps = decode_scalars_lossy(s)
-        let cps = nfc_scalars(raw_cps.as_slice())
-        let exp = tailor_expand_locale(cps.as_slice(), locale)
-        let nfd_exp = nfd_scalars(exp.as_slice())
-        let ces = collect_ducet_ces(nfd_exp.as_slice())
-        let mut key: Vec<u16> = Vec.new()
-        for i in 0usize..ces.len() {
-            let p = ce_pri(ces[i])
-            if p != 0u16 { key.push(p) }
-        }
-        key.push(0u16)
-        for i in 0usize..ces.len() {
-            let sc = ce_sec(ces[i])
-            if sc != 0u16 { key.push(sc) }
-        }
-        // Subtle tie-break so base+e < umlaut and ss < ß/ẞ.
-        key.push(0u16)
-        for i in 0usize..cps.len() {
-            let c = cps[i]
-            let bonus = if c == 0x00e4u32 || c == 0x00c4u32 || c == 0x00f6u32 ||
-                c == 0x00d6u32 || c == 0x00fcu32 || c == 0x00dcu32 ||
-                c == 0x00dfu32 || c == 0x1e9eu32
-            {
-                2u16
-            } else {
-                1u16
-            }
-            key.push(bonus)
-        }
-        return key
-    }
-    // Tailored alphabets (sv/fi, da/no, es, tr/az, pl, cs):
-    // Normalize to NFC first so canonically equivalent strings (e.g. `a\u0308` vs `ä`) sort identically.
     let raw_in = decode_scalars_lossy(s)
     let raw = nfc_scalars(raw_in.as_slice())
+    let nfd_orig = nfd_scalars(raw_in.as_slice())
+    let shifted = opts.variable == .Shifted
+    let mut after_var = false
     let mut l1: Vec<u16> = Vec.new()
     let mut l2: Vec<u16> = Vec.new()
     let mut l3: Vec<u16> = Vec.new()
+    let mut l4: Vec<u16> = Vec.new()
+
+    if locale == .GermanPhonebook {
+        for i in 0usize..raw.len() {
+            let c = raw[i]
+            let mut one_exp: Vec<u32> = Vec.new()
+            let expanded = is_phonebook_expanded(c)
+            if c == 0x00e4u32 { one_exp.push(0x0061u32); one_exp.push(0x0065u32) }
+            else if c == 0x00c4u32 { one_exp.push(0x0041u32); one_exp.push(0x0065u32) }
+            else if c == 0x00f6u32 { one_exp.push(0x006fu32); one_exp.push(0x0065u32) }
+            else if c == 0x00d6u32 { one_exp.push(0x004fu32); one_exp.push(0x0065u32) }
+            else if c == 0x00fcu32 { one_exp.push(0x0075u32); one_exp.push(0x0065u32) }
+            else if c == 0x00dcu32 { one_exp.push(0x0055u32); one_exp.push(0x0065u32) }
+            else if c == 0x00dfu32 || c == 0x1e9eu32 { one_exp.push(0x0073u32); one_exp.push(0x0073u32) }
+            else { one_exp.push(c) }
+            let nfd1 = nfd_scalars(one_exp.as_slice())
+            let ces1 = collect_ducet_ces(nfd1.as_slice())
+            let l2_start = l2.len()
+            for k in 0usize..ces1.len() {
+                after_var = append_ce_levels(ces1[k], shifted, after_var, mut l1, mut l2, mut l3, mut l4)
+            }
+            // Secondary bump distinguishes ä/ö/ü/ß from ae/oe/ue/ss without affecting Primary or Tertiary case.
+            if expanded && l2.len() > l2_start {
+                l2[l2_start] = l2[l2_start] + 1u16
+            }
+        }
+        return finalize_sort_key(l1.as_slice(), l2.as_slice(), l3.as_slice(), l4.as_slice(), nfd_orig.as_slice(), opts)
+    }
+
     let mut buf = [0u32; 24]
+    let _ = ducet_lookup_single(0x007au32, mut buf)
+    let z_pri = ce_pri(buf[0])
     let mut i = 0usize
     while i < raw.len() {
         let cp = raw[i]
@@ -450,10 +475,9 @@ fn locale_primary_key(s: str, locale: CollationLocale, opts: CollationOptions) -
             let nx = raw[i + 1usize]
             if nx == 0x0068u32 || nx == 0x0048u32 {
                 let _ = ducet_lookup_single(0x0068u32, mut buf)
-                l1.push(ce_pri(buf[0]))
-                l1.push(2u16)
-                l2.push(0x0020u16)
-                l3.push(if cp == 0x0043u32 { 0x0008u16 } else { 0x0002u16 })
+                let ter: u32 = if cp == 0x0043u32 { 0x0008u32 } else { 0x0002u32 }
+                let ce = ((ce_pri(buf[0]).to_u32()) << 14u32) | (0x0020u32 << 5u32) | ter
+                after_var = push_tailored_l1(ce, 2u16, shifted, after_var, mut l1, mut l2, mut l3, mut l4)
                 i += 2usize
                 continue
             }
@@ -461,13 +485,13 @@ fn locale_primary_key(s: str, locale: CollationLocale, opts: CollationOptions) -
         let mut custom_p = 0u16
         let mut custom_sub = 0u16
         if locale == .Swedish {
-            if cp == 0x00e5u32 || cp == 0x00c5u32 { custom_p = 0x7001u16 }
-            else if cp == 0x00e4u32 || cp == 0x00c4u32 || cp == 0x00e6u32 || cp == 0x00c6u32 { custom_p = 0x7002u16 }
-            else if cp == 0x00f6u32 || cp == 0x00d6u32 || cp == 0x00f8u32 || cp == 0x00d8u32 { custom_p = 0x7003u16 }
+            if cp == 0x00e5u32 || cp == 0x00c5u32 { custom_p = z_pri; custom_sub = 2u16 }
+            else if cp == 0x00e4u32 || cp == 0x00c4u32 || cp == 0x00e6u32 || cp == 0x00c6u32 { custom_p = z_pri; custom_sub = 3u16 }
+            else if cp == 0x00f6u32 || cp == 0x00d6u32 || cp == 0x00f8u32 || cp == 0x00d8u32 { custom_p = z_pri; custom_sub = 4u16 }
         } else if locale == .Danish {
-            if cp == 0x00e6u32 || cp == 0x00c6u32 || cp == 0x00e4u32 || cp == 0x00c4u32 { custom_p = 0x7001u16 }
-            else if cp == 0x00f8u32 || cp == 0x00d8u32 || cp == 0x00f6u32 || cp == 0x00d6u32 { custom_p = 0x7002u16 }
-            else if cp == 0x00e5u32 || cp == 0x00c5u32 { custom_p = 0x7003u16 }
+            if cp == 0x00e6u32 || cp == 0x00c6u32 || cp == 0x00e4u32 || cp == 0x00c4u32 { custom_p = z_pri; custom_sub = 2u16 }
+            else if cp == 0x00f8u32 || cp == 0x00d8u32 || cp == 0x00f6u32 || cp == 0x00d6u32 { custom_p = z_pri; custom_sub = 3u16 }
+            else if cp == 0x00e5u32 || cp == 0x00c5u32 { custom_p = z_pri; custom_sub = 4u16 }
         } else if locale == .Spanish {
             if cp == 0x00f1u32 || cp == 0x00d1u32 {
                 let _ = ducet_lookup_single(0x006eu32, mut buf)
@@ -494,16 +518,14 @@ fn locale_primary_key(s: str, locale: CollationLocale, opts: CollationOptions) -
             else if cp == 0x017cu32 || cp == 0x017bu32 { let _ = ducet_lookup_single(0x007au32, mut buf); custom_p = ce_pri(buf[0]); custom_sub = 3u16 }
         }
         if custom_p != 0u16 {
-            l1.push(custom_p)
-            if custom_sub != 0u16 { l1.push(custom_sub) }
-            else { l1.push(1u16) }
-            l2.push(0x0020u16)
             let is_upper = (cp >= 0x0041u32 && cp <= 0x005au32) || cp == 0x00c4u32 || cp == 0x00c5u32 ||
                 cp == 0x00c6u32 || cp == 0x00c7u32 || cp == 0x00d1u32 || cp == 0x00d3u32 || cp == 0x00d6u32 ||
                 cp == 0x00d8u32 || cp == 0x00dcu32 || cp == 0x0104u32 || cp == 0x0106u32 || cp == 0x0118u32 ||
                 cp == 0x011eu32 || cp == 0x0130u32 || cp == 0x0141u32 || cp == 0x0143u32 || cp == 0x015au32 ||
                 cp == 0x015eu32 || cp == 0x0179u32 || cp == 0x017bu32
-            l3.push(if is_upper { 0x0008u16 } else { 0x0002u16 })
+            let ter: u32 = if is_upper { 0x0008u32 } else { 0x0002u32 }
+            let ce = ((custom_p.to_u32()) << 14u32) | (0x0020u32 << 5u32) | ter
+            after_var = push_tailored_l1(ce, if custom_sub != 0u16 { custom_sub } else { 1u16 }, shifted, after_var, mut l1, mut l2, mut l3, mut l4)
             i += 1usize
             continue
         }
@@ -511,27 +533,11 @@ fn locale_primary_key(s: str, locale: CollationLocale, opts: CollationOptions) -
         let nfd1 = nfd_scalars(one.as_slice())
         let ces1 = collect_ducet_ces(nfd1.as_slice())
         for k in 0usize..ces1.len() {
-            let p = ce_pri(ces1[k])
-            let sc = ce_sec(ces1[k])
-            let t = ce_ter(ces1[k])
-            if p != 0u16 {
-                l1.push(p)
-                if locale != .Swedish && locale != .Danish {
-                    l1.push(1u16)
-                }
-            }
-            if sc != 0u16 { l2.push(sc) }
-            if t != 0u16 { l3.push(t) }
+            after_var = push_tailored_l1(ces1[k], 1u16, shifted, after_var, mut l1, mut l2, mut l3, mut l4)
         }
         i += 1usize
     }
-    let mut key: Vec<u16> = Vec.new()
-    for k in 0usize..l1.len() { key.push(l1[k]) }
-    key.push(0u16)
-    for k in 0usize..l2.len() { key.push(l2[k]) }
-    key.push(0u16)
-    for k in 0usize..l3.len() { key.push(l3[k]) }
-    key
+    finalize_sort_key(l1.as_slice(), l2.as_slice(), l3.as_slice(), l4.as_slice(), nfd_orig.as_slice(), opts)
 }
 
 /// Computes a sortable multi-level key for `s` under `locale` and `opts`.

@@ -143,7 +143,7 @@ fn prev_base(raw: [u8], idx: usize) -> (bool, usize) {
 /// (after LB1 & LB9/LB10), raw classes `raw`, and scalars `cps`.
 /// Returns `0` = no break, `1` = allowed, `2` = mandatory.
 @no_alloc
-fn lb_break_at(cps: [u32], raw: [u8], eff: [u8], i: usize) -> u8 {
+fn lb_break_at(cps: [u32], raw: [u8], eff: [u8], i: usize, ri_odd: bool) -> u8 {
     let prev = eff[i - 1usize]
     let next = eff[i]
     let prev_raw = raw[i - 1usize]
@@ -372,20 +372,9 @@ fn lb_break_at(cps: [u32], raw: [u8], eff: [u8], i: usize) -> u8 {
     // LB30: (AL | HL | NU) x [OP - F/W/H]; [CP - F/W/H] x (AL | HL | NU)
     if (prev == LB_AL || prev == LB_HL || prev == LB_NU) && next == LB_OP && !is_ea_fwh(next_cp) { return 0u8 }
     if prev == LB_CP && !is_ea_fwh(prev_cp) && (next == LB_AL || next == LB_HL || next == LB_NU) { return 0u8 }
-    // LB30a: pair RI symbols (ignoring CM/ZWJ attached to RI)
+    // LB30a: pair RI symbols using running `ri_odd` parity (ignoring CM/ZWJ attached to RI) -> O(1).
     if prev == LB_RI && next == LB_RI {
-        let mut ri_count = 0usize
-        let mut k = i
-        while k > 0usize {
-            k -= 1usize
-            if raw[k] == LB_CM || raw[k] == LB_ZWJ { continue }
-            if eff[k] == LB_RI {
-                ri_count += 1usize
-            } else {
-                break
-            }
-        }
-        if (ri_count % 2usize) == 1usize { return 0u8 }
+        if ri_odd { return 0u8 }
     }
     // LB30b: EB x EM; [ExtPict & Cn] x EM
     if next == LB_EM && (prev == LB_EB || is_ext_pict_unassigned(prev_cp)) { return 0u8 }
@@ -431,12 +420,16 @@ pub fn line_breaks(s: str) -> Vec<LineBreak> {
             base_cps.push(cps[i])
         }
     }
+    let mut ri_odd = eff[0] == LB_RI
     for i in 1usize..n {
-        let dec = lb_break_at(base_cps.as_slice(), raw.as_slice(), eff.as_slice(), i)
+        let dec = lb_break_at(base_cps.as_slice(), raw.as_slice(), eff.as_slice(), i, ri_odd)
         if dec == 1u8 {
             out.push(LineBreak { byte_offset: offsets[i], kind: .Allowed })
         } else if dec == 2u8 {
             out.push(LineBreak { byte_offset: offsets[i], kind: .Mandatory })
+        }
+        if raw[i] != LB_CM && raw[i] != LB_ZWJ {
+            ri_odd = if eff[i] == LB_RI { !ri_odd } else { false }
         }
     }
     let last_eff = eff[n - 1usize]
@@ -478,8 +471,12 @@ pub fn line_break_flags(cps: [u32]) -> Vec<u8> {
         }
     }
     flags.push(0u8) // LB2: never break at start of text
+    let mut ri_odd = eff[0] == LB_RI
     for i in 1usize..n {
-        flags.push(lb_break_at(base_cps.as_slice(), raw.as_slice(), eff.as_slice(), i))
+        flags.push(lb_break_at(base_cps.as_slice(), raw.as_slice(), eff.as_slice(), i, ri_odd))
+        if raw[i] != LB_CM && raw[i] != LB_ZWJ {
+            ri_odd = if eff[i] == LB_RI { !ri_odd } else { false }
+        }
     }
     flags.push(1u8) // LB3: always break at end of text
     flags
@@ -488,8 +485,19 @@ pub fn line_break_flags(cps: [u32]) -> Vec<u8> {
 fn trim_trailing_line_end(seg: str) -> str from seg {
     let b = seg.as_bytes()
     let mut end = b.len()
-    while end > 0usize && (b[end - 1usize] == 10u8 || b[end - 1usize] == 13u8 || b[end - 1usize] == 32u8) {
-        end -= 1usize
+    while end > 0usize {
+        let last = b[end - 1usize]
+        if last == 10u8 || last == 11u8 || last == 12u8 || last == 13u8 || last == 32u8 {
+            end -= 1usize
+        } else if end >= 2usize && b[end - 2usize] == 0xc2u8 && last == 0x85u8 {
+            // U+0085 NEL
+            end -= 2usize
+        } else if end >= 3usize && b[end - 3usize] == 0xe2u8 && b[end - 2usize] == 0x80u8 && (last == 0xa8u8 || last == 0xa9u8) {
+            // U+2028 LS, U+2029 PS
+            end -= 3usize
+        } else {
+            break
+        }
     }
     seg[0usize..end]
 }
@@ -498,10 +506,6 @@ fn trim_trailing_line_end(seg: str) -> str from seg {
 pub fn wrap_lines_ambiguous(s: str, max_width: usize, amb: AmbiguousWidth) -> Vec<String> {
     let mut lines: Vec<String> = Vec.new()
     if s.len() == 0usize {
-        return lines
-    }
-    if max_width == 0usize {
-        lines.push(String.from(s))
         return lines
     }
     let breaks = line_breaks(s)
