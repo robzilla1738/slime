@@ -24,12 +24,18 @@ import tarfile
 SCHEMA_VERSION = 1
 PROVIDER_INTERFACE = "slime.host.v1"
 HOST_MODES = ("native", "container", "request-driven")
-HOST_PATH_LEAKS = ("/Users/", "/home/", "C:\\Users\\", "/private/var/")
-SECRET_PATTERNS = (
-    re.compile(r"sk_live_[A-Za-z0-9]{8,}"),
-    re.compile(r"ghp_[A-Za-z0-9]{20,}"),
-    re.compile(r"AKIA[0-9A-Z]{16}"),
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+SERVICE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+HOST_PATH_LEAKS_BYTES = (b"/Users/", b"/home/", b"C:\\Users\\", b"/private/var/")
+SECRET_PATTERNS_BYTES = (
+    re.compile(rb"sk_live_[A-Za-z0-9_-]{8,}"),
+    re.compile(rb"ghp_[A-Za-z0-9_-]{16,}"),
+    re.compile(rb"xoxb-[A-Za-z0-9_-]{10,}"),
+    re.compile(rb"AKIA[0-9A-Z]{16}"),
+    re.compile(rb"Bearer\s+[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(rb"\b\d{3}-\d{2}-\d{4}\b"),
+    re.compile(rb"\b(?:\d{4}[- ]){3}\d{4}\b"),
 )
 DEFAULT_ENDPOINTS = {
     "health": "/health",
@@ -63,20 +69,36 @@ def write_normalized(path: pathlib.Path, content: bytes, mode: int = 0o644) -> N
     os.chmod(path, mode)
 
 
+def validate_service_name(name: str) -> str:
+    if not SERVICE_NAME_RE.fullmatch(name):
+        raise ValueError(f"invalid service name {name!r} (expected lowercase [a-z0-9_-], max 64 chars)")
+    return name
+
+
+def validate_version(ver: str) -> str:
+    if not VERSION_RE.fullmatch(ver) or ".." in ver:
+        raise ValueError(f"invalid version {ver!r} (expected [A-Za-z0-9._+-], no '..', max 64 chars)")
+    return ver
+
+
+def validate_port(port: int) -> int:
+    if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
+        raise ValueError(f"invalid port {port!r} (expected 1..=65535)")
+    return port
+
+
 def check_no_leaks(root: pathlib.Path) -> None:
     for p in sorted(root.rglob("*")):
-        if not p.is_file() or p.suffix in {"", ".wasm", ".bin", ".exe"}:
+        if not p.is_file():
             continue
-        try:
-            text = p.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
-        for marker in HOST_PATH_LEAKS:
-            if marker in text:
-                raise ValueError(f"host path leak ({marker}) in {p.relative_to(root)}")
-        for pat in SECRET_PATTERNS:
-            if pat.search(text):
-                raise ValueError(f"secret material detected in {p.relative_to(root)}")
+        raw = p.read_bytes()
+        rel = p.relative_to(root)
+        for marker in HOST_PATH_LEAKS_BYTES:
+            if marker in raw:
+                raise ValueError(f"host path leak ({marker.decode('ascii')}) in {rel}")
+        for pat in SECRET_PATTERNS_BYTES:
+            if pat.search(raw):
+                raise ValueError(f"secret material detected in {rel}")
 
 
 def config_schema(service: str, version: str, host_mode: str, port: int) -> dict:
@@ -210,10 +232,19 @@ def render_request_adapter() -> bytes:
     return (
         "export function createRequestHandler(service) {\n"
         "  let draining = false;\n"
+        "  let initialized = false;\n"
         "  return {\n"
         "    interface: 'slime.host.v1',\n"
-        "    health: () => ({ status: 200, body: { ok: true, draining } }),\n"
-        "    readiness: () => service.readiness ? service.readiness() : { status: draining ? 503 : 200, body: { ready: !draining } },\n"
+        "    init: async () => {\n"
+        "      if (typeof service.init === 'function') await service.init();\n"
+        "      initialized = true;\n"
+        "      return { interface: 'slime.host.v1', initialized };\n"
+        "    },\n"
+        "    health: () => ({ status: 200, body: { ok: true, draining, initialized } }),\n"
+        "    readiness: () => {\n"
+        "      if (draining) return { status: 503, body: { ready: false, draining: true } };\n"
+        "      return service.readiness ? service.readiness() : { status: 200, body: { ready: true, draining: false } };\n"
+        "    },\n"
         "    metrics: () => service.metrics ? service.metrics() : '',\n"
         "    drain: async () => { draining = true; if (service.drain) await service.drain(); },\n"
         "    shutdown: async () => { draining = true; if (service.close) await service.close(); },\n"
@@ -285,29 +316,35 @@ def pack_deterministic_tar_gz(stage: pathlib.Path, archive_path: pathlib.Path, e
 
 
 def build_bundle(args: argparse.Namespace) -> dict:
+    service = validate_service_name(args.service)
+    version = validate_version(args.version)
+    port = validate_port(args.port)
     src = args.artifact.resolve()
     if not src.is_file():
         raise FileNotFoundError(f"artifact not found: {src}")
+    bin_name = src.name
+    if any(ch in bin_name for ch in ("/", "\\", "\n", "\r", " ")):
+        raise ValueError(f"unsafe artifact filename: {bin_name!r}")
+
     out_dir = args.out.resolve()
-    bundle_name = f"{args.service}-{args.version}-{args.host_mode}"
+    bundle_name = f"{service}-{version}-{args.host_mode}"
     stage = out_dir / bundle_name
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir(parents=True, exist_ok=True)
 
-    bin_name = src.name
     bin_bytes = src.read_bytes()
     bin_sha = sha256_bytes(bin_bytes)
     mode = 0o755 if os.access(src, os.X_OK) else 0o644
     write_normalized(stage / "bin" / bin_name, bin_bytes, mode=mode)
 
-    schema_bytes = canonical_json(config_schema(args.service, args.version, args.host_mode, args.port))
+    schema_bytes = canonical_json(config_schema(service, version, args.host_mode, port))
     write_normalized(stage / "config" / "config.schema.json", schema_bytes)
-    contract_bytes = canonical_json(provider_contract(args.service, args.version, args.host_mode, args.port))
+    contract_bytes = canonical_json(provider_contract(service, version, args.host_mode, port))
     write_normalized(stage / "provider-contract.json", contract_bytes)
 
     if args.host_mode == "native":
-        write_normalized(stage / "supervisor" / f"{args.service}.service", render_systemd_unit(args.service, bin_name, args.port))
+        write_normalized(stage / "supervisor" / f"{service}.service", render_systemd_unit(service, bin_name, port))
         write_normalized(stage / "supervisor" / "policy.json", canonical_json({
             "restart": "on-failure",
             "base_backoff_ms": 100,
@@ -317,15 +354,15 @@ def build_bundle(args: argparse.Namespace) -> dict:
             "readiness_probe": {"path": "/ready", "timeout_ms": 1000, "interval_ms": 100},
         }))
     elif args.host_mode == "container":
-        write_normalized(stage / "Containerfile", render_containerfile(args.service, bin_name, args.port, bin_sha))
-        write_normalized(stage / "oci-config.json", canonical_json(render_oci_config(args.service, bin_name, args.port)))
+        write_normalized(stage / "Containerfile", render_containerfile(service, bin_name, port, bin_sha))
+        write_normalized(stage / "oci-config.json", canonical_json(render_oci_config(service, bin_name, port)))
     else:
         write_normalized(stage / "adapter.mjs", render_request_adapter())
 
-    compatible = [v.strip() for v in args.compatible.split(",") if v.strip()]
-    if args.version not in compatible:
-        compatible.append(args.version)
-    compatible.sort()
+    compatible = [validate_version(v.strip()) for v in args.compatible.split(",") if v.strip()]
+    if version not in compatible:
+        compatible.append(version)
+    compatible = sorted(set(compatible))
 
     files_meta = []
     for p in sorted(stage.rglob("*")):
@@ -338,8 +375,8 @@ def build_bundle(args: argparse.Namespace) -> dict:
 
     manifest = {
         "schema_version": SCHEMA_VERSION,
-        "service": args.service,
-        "version": args.version,
+        "service": service,
+        "version": version,
         "compatible_versions": compatible,
         "host_mode": args.host_mode,
         "provider_interface": PROVIDER_INTERFACE,
@@ -363,7 +400,7 @@ def build_bundle(args: argparse.Namespace) -> dict:
         "archive_sha256": archive_sha,
         "checksums_sha256": sums_sha,
         "host_mode": args.host_mode,
-        "version": args.version,
+        "version": version,
         "artifact_sha256": bin_sha,
         "archive_bytes": archive.stat().st_size,
     }
@@ -380,12 +417,15 @@ def verify_bundle(bundle_dir: pathlib.Path) -> dict:
         digest, rel = line.split("  ", 1)
         rel = rel.removeprefix("./")
         expected[rel] = digest
-    actual = {}
+    actual: dict[str, str] = {}
+    sizes: dict[str, int] = {}
     for p in sorted(root.rglob("*")):
         if p.is_symlink():
             raise ValueError(f"symlink forbidden in bundle: {p}")
         if p.is_file() and p != sums_file:
-            actual[p.relative_to(root).as_posix()] = sha256_file(p)
+            rel = p.relative_to(root).as_posix()
+            actual[rel] = sha256_file(p)
+            sizes[rel] = p.stat().st_size
     if set(expected) != set(actual):
         missing = sorted(set(expected) - set(actual))
         extra = sorted(set(actual) - set(expected))
@@ -401,12 +441,43 @@ def verify_bundle(bundle_dir: pathlib.Path) -> dict:
         raise ValueError("unsupported provider_interface")
     if manifest.get("host_mode") not in HOST_MODES:
         raise ValueError("invalid host_mode")
-    return {"ok": True, "service": manifest["service"], "version": manifest["version"], "host_mode": manifest["host_mode"], "files": len(actual)}
+    validate_service_name(str(manifest.get("service", "")))
+    validate_version(str(manifest.get("version", "")))
+    artifact_rel = manifest.get("artifact", "")
+    if artifact_rel not in actual or actual[artifact_rel] != manifest.get("artifact_sha256"):
+        raise ValueError("manifest artifact_sha256 mismatch")
+    schema_rel = "config/config.schema.json"
+    if schema_rel not in actual or actual[schema_rel] != manifest.get("config_schema_sha256"):
+        raise ValueError("manifest config_schema_sha256 mismatch")
+    raw_files = manifest.get("files")
+    if not isinstance(raw_files, list) or not raw_files:
+        raise ValueError("manifest files[] must be a non-empty list")
+    manifest_paths: set[str] = set()
+    for entry in raw_files:
+        if not isinstance(entry, dict):
+            raise ValueError("manifest files[] entry must be an object")
+        rel = entry.get("path", "")
+        if rel in manifest_paths:
+            raise ValueError(f"duplicate manifest files[] entry: {rel}")
+        manifest_paths.add(rel)
+        if rel not in actual or actual[rel] != entry.get("sha256") or sizes[rel] != entry.get("bytes"):
+            raise ValueError(f"manifest files[] mismatch for {rel}")
+    expected_non_manifest = set(actual) - {"manifest.json"}
+    if manifest_paths != expected_non_manifest:
+        raise ValueError("manifest files[] does not match bundle contents")
+    return {
+        "ok": True,
+        "service": manifest["service"],
+        "version": manifest["version"],
+        "host_mode": manifest["host_mode"],
+        "compatible_versions": manifest.get("compatible_versions", [manifest["version"]]),
+        "files": len(actual),
+    }
 
 
 def switch_pointer(deploy_root: pathlib.Path, version: str | None, rollback: bool) -> dict:
     root = deploy_root.resolve()
-    releases = root / "releases"
+    releases = (root / "releases").resolve()
     state_file = root / "state.json"
     history_file = root / "history.jsonl"
     state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.is_file() else {"current": None, "previous": None}
@@ -419,15 +490,34 @@ def switch_pointer(deploy_root: pathlib.Path, version: str | None, rollback: boo
     else:
         if not version:
             raise ValueError("--version required for activate")
-        target = version
+        target = validate_version(version)
         action = "activate"
 
-    target_dir = releases / target
+    validate_version(str(target))
+    target_dir = (releases / target).resolve()
+    try:
+        target_dir.relative_to(releases)
+    except ValueError as exc:
+        raise ValueError(f"release version escapes releases directory: {target!r}") from exc
     if not target_dir.is_dir():
         raise ValueError(f"release directory not found: {target_dir}")
-    verify_bundle(target_dir)
+    target_info = verify_bundle(target_dir)
+    if target_info["version"] != target:
+        raise ValueError(f"release manifest version {target_info['version']!r} != {target!r}")
 
     prev = state.get("current")
+    if prev and prev != target and not rollback:
+        prev_dir = (releases / prev).resolve()
+        if prev_dir.is_dir():
+            prev_info = verify_bundle(prev_dir)
+            if target_info["service"] != prev_info["service"]:
+                raise ValueError("cannot activate a different service over current release")
+            if (
+                target not in prev_info["compatible_versions"]
+                and prev not in target_info["compatible_versions"]
+            ):
+                raise ValueError(f"version {target!r} is not declared compatible with current {prev!r}")
+
     new_state = {"current": target, "previous": prev if prev != target else state.get("previous")}
     tmp_link = root / ".current.tmp"
     if tmp_link.exists() or tmp_link.is_symlink():

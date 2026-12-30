@@ -21,6 +21,9 @@ const TENANT_B_CANARY = "CANARY_TENANT_BRAVO_8822";
 test("config validation enforces bounds, rejects unknown keys, and redacts secret refs", () => {
   assert.throws(() => validateConfig({ bogusKey: 1 }), /unknown config key/);
   assert.throws(() => validateConfig({ port: 99999 }), /invalid config port/);
+  assert.throws(() => validateConfig({ port: 0 }), /invalid config port/);
+  assert.throws(() => validateConfig({ port: true }), /invalid config port/);
+  assert.throws(() => loadConfig({ env: { SLIME_PORT: "" } }), /invalid config port/);
   assert.throws(() => validateConfig({ telemetryRedactDefault: false }), /telemetryRedactDefault/);
   const cfg = loadConfig({
     env: { SLIME_PORT: "9090", SLIME_HOST_MODE: "container", SLIME_QUEUE_CAPACITY: "32" },
@@ -74,6 +77,17 @@ test("W3C traceparent validation, child propagation, and secret/cardinality guar
     secrets: [SECRET_TOKEN, "alice@example.com", "123-45-6789", "4111-1111-1111-1111"],
   });
   assert.equal(iso.ok, true);
+
+  // Cardinality overflow into "_other" must NOT false-positive on a tenant's own canary.
+  const ownOverflow = createTelemetry({ service: "ovf", version: "1.0.0", maxTenantCardinality: 1 });
+  ownOverflow.recordSpan({ trace: createRootTrace(), name: "ok", startMs: 1, endMs: 2, tenantId: "t1" });
+  ownOverflow.recordSpan({ trace: createRootTrace(), name: "ok", startMs: 1, endMs: 2, tenantId: "t2", attributes: { note: "T2_OWN" } });
+  assert.equal(ownOverflow.verifyIsolation({ tenantCanaries: [["t2", "T2_OWN"]] }).ok, true);
+
+  // Untagged failure recording containing a tenant canary MUST be caught by verifyIsolation.
+  const leakTel = createTelemetry({ service: "leak", version: "1.0.0" });
+  leakTel.recordSpan({ trace: createRootTrace(), name: "POST /bad", startMs: 1, endMs: 2, status: "error", failureDetail: TENANT_A_CANARY });
+  assert.equal(leakTel.verifyIsolation({ tenantCanaries: [["alpha", TENANT_A_CANARY]] }).ok, false);
 });
 
 test("end-to-end order trace, delayed storage, roll v1->v2, drain v1, rollback v1, tenant isolation", async (t) => {
@@ -166,6 +180,7 @@ test("end-to-end order trace, delayed storage, roll v1->v2, drain v1, rollback v
   assert.equal(gammaSpan.recordingRef.reason, "failed");
 
   // 3. Deliberately delay storage -> readiness flips 503 degraded + slow recording linked -> recover.
+  //    A fast read must NOT mask slow write lag.
   await v1.setStorageDelay(130);
   const slowRes = await fetch(`${edge.url}/orders`, {
     method: "POST",
@@ -173,17 +188,46 @@ test("end-to-end order trace, delayed storage, roll v1->v2, drain v1, rollback v
     body: JSON.stringify({ req_id: "r-slow", order_id: "8", cents: 250 }),
   });
   assert.equal(slowRes.status, 200);
-  const degradedReady = await fetch(`${v1.url}/ready`);
-  assert.equal(degradedReady.status, 503);
+  assert.equal((await fetch(`${v1.url}/ready`)).status, 503);
   const slowSpan = v1.telemetry.spans.find((s) => s.requestId === "ord-slow" && s.kind === "SERVER");
   assert.ok(slowSpan?.recordingRef, "slow request must link to a recording");
   await v1.setStorageDelay(0);
+  // Both read and write must complete fast before readiness returns 200.
   await fetch(`${edge.url}/orders/7`, { headers: { "x-tenant-id": "alpha" } });
+  assert.equal((await fetch(`${v1.url}/ready`)).status, 503);
+  await fetch(`${edge.url}/orders`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-tenant-id": "alpha", "x-request-id": "ord-recov" },
+    body: JSON.stringify({ req_id: "r-slow", order_id: "8", cents: 250 }),
+  });
   assert.equal((await fetch(`${v1.url}/ready`)).status, 200);
 
-  // 4. Roll between compatible versions (v1 -> v2), drain v1, verify zero loss, then roll back to v1.
+  // Early rejections (bad tenant, bad order ID, oversized edge POST) MUST record failure spans & recordings.
+  const badTenant = await fetch(`${v1.url}/orders/7`, { headers: { "x-tenant-id": "bad tenant!" } });
+  assert.equal(badTenant.status, 400);
+  const badId = await fetch(`${v1.url}/orders/not-a-number`, { headers: { "x-tenant-id": "alpha" } });
+  assert.equal(badId.status, 404);
+  const tooBig = await fetch(`${edge.url}/orders`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-tenant-id": "alpha" },
+    body: "x".repeat(20000),
+  });
+  assert.equal(tooBig.status, 413);
+  assert.ok(v1.telemetry.recordings.some((r) => r.detail?.includes("tenant")));
+  assert.ok(edge.telemetry.recordings.some((r) => r.reason === "failed"));
+
+  // 4. Roll between compatible versions (v1 -> v2) while an order is in-flight on v1, drain v1, verify zero loss.
+  await v1.setStorageDelay(80);
+  const inflightV1 = fetch(`${edge.url}/orders`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-tenant-id": "alpha", "x-request-id": "ord-drain" },
+    body: JSON.stringify({ req_id: "r-drain", order_id: "10", cents: 77 }),
+  });
   edge.switchBackend(v2.url);
-  await v1.drain();
+  const drainPromise = v1.drain();
+  const [drainRes] = await Promise.all([inflightV1, drainPromise]);
+  assert.equal(drainRes.status, 200);
+  await v1.setStorageDelay(0);
   assert.equal((await fetch(`${v1.url}/ready`)).status, 503);
   assert.equal((await fetch(`${v1.url}/health`)).status, 200);
   const r2 = await fetch(`${edge.url}/orders`, {
@@ -251,4 +295,10 @@ test("all three explicit host providers obey slime.host.v1 lifecycle contract", 
     }
     await provider.shutdown();
   }
+});
+
+test("relay server.mjs rejects all-zero traceparent IDs", () => {
+  const src = readFileSync(new URL("../../relay/server.mjs", import.meta.url), "utf8");
+  assert.match(src, /!\/\^0\+\$\/\.test\(tpMatch\[1\]\)/);
+  assert.match(src, /!\/\^0\+\$\/\.test\(tpMatch\[2\]\)/);
 });

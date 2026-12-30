@@ -458,11 +458,20 @@ impl ProfileTrace {
                 .max(trace.cache.iter().map(|c| c.stall_ns).sum::<u64>())
                 .max(trace.storage_io_ns)
                 .max(trace.queue_wait_ns)
-                .max(trace.serialization_ns);
+                .max(trace.serialization_ns)
+                .max(trace.retry_wait_ns);
         }
         Ok(trace)
     }
+}
 
+fn has_ident_token(name: &str, tokens: &[&str]) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| tokens.contains(&part))
+}
+
+impl ProfileTrace {
     /// Derive deterministic exact-count profile views directly from a recorded `RequestArchive`.
     /// Views without recorded events (e.g. hardware cache or GPU passes absent from archive)
     /// remain empty so callers honestly report `available: false`.
@@ -479,6 +488,17 @@ impl ProfileTrace {
 
         let mut min_ns = u64::MAX;
         let mut max_ns = 0u64;
+
+        // Track next event timestamp per (task_id, request_id) so interleaved requests keep exact durations.
+        let mut next_ts_by_key: Vec<Option<u64>> = vec![None; archive.events.len()];
+        let mut seen_next: BTreeMap<(u32, String), u64> = BTreeMap::new();
+        for (i, ev) in archive.events.iter().enumerate().rev() {
+            let key = (ev.task_id, ev.request_id.clone());
+            next_ts_by_key[i] = seen_next.get(&key).copied();
+            if let Some(ns) = ev.monotonic_ns {
+                seen_next.insert(key, ns);
+            }
+        }
 
         for (i, ev) in archive.events.iter().enumerate() {
             if !ev.request_id.is_empty() {
@@ -500,19 +520,10 @@ impl ProfileTrace {
                         .map(|m| m.saturating_mul(1_000_000))
                 })
                 .or_else(|| {
-                    let next = archive.events.get(i + 1)?;
-                    if next.task_id == ev.task_id && next.request_id == ev.request_id {
-                        let ns = next.monotonic_ns?;
-                        if ns >= start {
-                            return Some(ns - start);
-                        }
-                    }
-                    None
+                    let ns = next_ts_by_key[i]?;
+                    (ns >= start).then_some(ns - start)
                 })
                 .unwrap_or(0);
-            if start > 0 {
-                max_ns = max_ns.max(start.saturating_add(dur_ns));
-            }
             let name = ev
                 .payload
                 .get("op")
@@ -536,19 +547,17 @@ impl ProfileTrace {
             if matches!(
                 ev.kind,
                 RunEventKind::TxPrestate | RunEventKind::TxCommitIntent | RunEventKind::TxOutcome
-            ) || name.contains("db")
-                || name.contains("storage")
-                || name.contains("sqlite")
+            ) || has_ident_token(&name, &["db", "storage", "sqlite", "sql", "postgres", "mysql"])
             {
                 storage_io_ns = storage_io_ns.saturating_add(dur_ns);
             }
-            if name.contains("queue") || ev.kind == RunEventKind::ChanWait {
+            if has_ident_token(&name, &["queue"]) || ev.kind == RunEventKind::ChanWait {
                 queue_wait_ns = queue_wait_ns.saturating_add(dur_ns);
             }
-            if name.contains("encode") || name.contains("decode") || name.contains("serialize") || name.contains("json") {
+            if has_ident_token(&name, &["encode", "decode", "serialize", "deserialize", "json"]) {
                 serialization_ns = serialization_ns.saturating_add(dur_ns);
             }
-            if name.contains("retry") {
+            if has_ident_token(&name, &["retry", "retries"]) {
                 retry_count = retry_count.saturating_add(1);
                 retry_wait_ns = retry_wait_ns.saturating_add(dur_ns);
             }
@@ -906,6 +915,7 @@ pub fn verify_change(
 
     let mut regressed_views = Vec::new();
     let check_views = [
+        ("time", before.trace.time.iter().map(|x| x.exclusive_ns).sum::<u64>(), after.trace.time.iter().map(|x| x.exclusive_ns).sum::<u64>()),
         ("alloc", before.trace.alloc.iter().map(|x| x.bytes_allocated).sum::<u64>(), after.trace.alloc.iter().map(|x| x.bytes_allocated).sum::<u64>()),
         ("cache", before.trace.cache.iter().map(|x| x.stall_ns).sum::<u64>(), after.trace.cache.iter().map(|x| x.stall_ns).sum::<u64>()),
         ("lock", before.trace.locks.iter().map(|x| x.wait_ns).sum::<u64>(), after.trace.locks.iter().map(|x| x.wait_ns).sum::<u64>()),
@@ -914,6 +924,19 @@ pub fn verify_change(
     for (view, bv, av) in check_views {
         if view != expected.view_name() && bv > 0 && av as f64 > bv as f64 * 1.10 {
             regressed_views.push(view.to_owned());
+        }
+    }
+    // Detect same-view sibling regressions (e.g., fixing one time/alloc metric while spiking another).
+    let sibling_checks = [
+        ("storage_io", CauseKind::SlowStorageIo, before.trace.storage_io_ns, after.trace.storage_io_ns),
+        ("queue_wait", CauseKind::QueueSaturation, before.trace.queue_wait_ns, after.trace.queue_wait_ns),
+        ("serialization", CauseKind::SerializationOverhead, before.trace.serialization_ns, after.trace.serialization_ns),
+        ("retry_wait", CauseKind::UnboundedRetry, before.trace.retry_wait_ns, after.trace.retry_wait_ns),
+        ("retained_bytes", CauseKind::RetentionLeak, before.trace.alloc.iter().map(AllocEntry::retained_bytes).sum(), after.trace.alloc.iter().map(AllocEntry::retained_bytes).sum()),
+    ];
+    for (label, sibling_cause, bv, av) in sibling_checks {
+        if sibling_cause != expected && bv > 0 && av as f64 > bv as f64 * 1.10 {
+            regressed_views.push(label.to_owned());
         }
     }
 

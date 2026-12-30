@@ -94,6 +94,13 @@ export class RequestDrivenProvider extends NativeProcessProvider {
     return super.drain();
   }
 
+  readiness() {
+    if (this.draining) {
+      return { status: 503, body: { ready: false, draining: true, mode: this.mode } };
+    }
+    return super.readiness();
+  }
+
   async handleRequest(req) {
     if (this.draining) {
       return { status: 503, headers: { "content-type": "application/json" }, body: '{"error":"draining"}' };

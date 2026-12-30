@@ -9,9 +9,10 @@
 //!
 //! Every slow or failed request includes an explicit `recording_ref` linking back
 //! to the exact recording path, request ID, sequence range, and trace ID.
-//! Sensitive values are redacted by default using [`RecordPolicy::redact_json_denylist_only`]
-//! and [`crate::privacy::sanitize_log_line`], and [`verify_telemetry_isolation`] scans
-//! every exported surface for both credential leaks and cross-tenant canary leaks.
+//! Sensitive values are redacted by default using [`RecordPolicy::redact_json_denylist_only`],
+//! [`crate::privacy::sanitize_log_line`], and inline SSN/PAN/email scrubbing, and
+//! [`verify_telemetry_isolation`] scans every exported surface for both encoded
+//! credential leaks and cross-tenant canary leaks.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -185,6 +186,10 @@ pub struct DerivedTelemetry {
     pub metrics: DerivedMetrics,
     pub failed_or_slow_refs: Vec<RecordingRef>,
     pub redacted_keys: BTreeSet<String>,
+    // Private unbucketed tenant owners used only by isolation verification to avoid
+    // false positives when distinct tenants overflow into the "_other" label bucket.
+    span_raw_tenants: Vec<Option<String>>,
+    log_raw_tenants: Vec<Option<String>>,
 }
 
 /// Decode either a `SLMRUN02` archive or a `SLMRNG01` crash-safe ring into a `RequestArchive`.
@@ -199,20 +204,47 @@ pub fn load_recording_archive(bytes: &[u8]) -> Result<RequestArchive, String> {
     Err("unsupported recording format (expected SLMRUN02 or SLMRNG01)".to_owned())
 }
 
-fn trace_id_hex(request_id: &str, existing: Option<&str>) -> String {
+fn parse_w3c_traceparent(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 55 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes[0] != b'0' || bytes[1] != b'0' || bytes[2] != b'-' || bytes[35] != b'-' || bytes[52] != b'-' {
+        return None;
+    }
+    let is_hex = |slice: &[u8]| slice.iter().all(u8::is_ascii_hexdigit);
+    let trace_slice = &bytes[3..35];
+    let span_slice = &bytes[36..52];
+    let flags_slice = &bytes[53..55];
+    if !is_hex(trace_slice) || !is_hex(span_slice) || !is_hex(flags_slice) {
+        return None;
+    }
+    if trace_slice.iter().all(|&b| b == b'0') || span_slice.iter().all(|&b| b == b'0') {
+        return None;
+    }
+    let trace_id = String::from_utf8_lossy(trace_slice).to_ascii_lowercase();
+    let parent_span_id = String::from_utf8_lossy(span_slice).to_ascii_lowercase();
+    Some((trace_id, parent_span_id))
+}
+
+fn trace_id_and_parent(request_id: &str, existing: Option<&str>) -> (String, String) {
     if let Some(raw) = existing {
+        if let Some((tid, psid)) = parse_w3c_traceparent(raw) {
+            return (tid, psid);
+        }
         let clean: String = raw
             .bytes()
             .filter(u8::is_ascii_hexdigit)
-            .map(|b| (b.to_ascii_lowercase()) as char)
+            .map(|b| b.to_ascii_lowercase() as char)
             .collect();
         if clean.len() == 32 && clean.bytes().any(|b| b != b'0') {
-            return clean;
+            return (clean, String::new());
         }
     }
     let lo = fnv1a64(request_id.as_bytes()).max(1);
     let hi = fnv1a64(format!("slime-trace:{request_id}").as_bytes()).max(1);
-    format!("{hi:016x}{lo:016x}")
+    (format!("{hi:016x}{lo:016x}"), String::new())
 }
 
 fn span_id_hex(seed: u64, tag: &str) -> String {
@@ -241,8 +273,26 @@ fn extract_u64_field(payload: &Json, keys: &[&str]) -> Option<u64> {
     None
 }
 
+fn has_error_token(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            matches!(
+                tok,
+                "error" | "err" | "failed" | "fail" | "failure" | "rolled" | "rollback"
+                    | "timeout" | "timed" | "ambiguous" | "cancelled" | "canceled" | "rejected"
+            )
+        })
+        || low == "rolled_back"
+        || low == "timed_out"
+        || low == "ambiguous_commit"
+}
+
 fn is_error_event(ev: &RequestEvent) -> bool {
-    if matches!(ev.kind, RunEventKind::Cancel | RunEventKind::ClientDisconnect | RunEventKind::RecordGap) {
+    if matches!(
+        ev.kind,
+        RunEventKind::Cancel | RunEventKind::ClientDisconnect | RunEventKind::RecordGap
+    ) {
         return true;
     }
     if let Some(status) = extract_u64_field(&ev.payload, &["status", "http_status", "code"]) {
@@ -255,20 +305,16 @@ fn is_error_event(ev: &RequestEvent) -> bool {
             return true;
         }
     }
-    if let Some(outcome) = extract_str_field(&ev.payload, &["outcome", "status_text", "error"]) {
-        let low = outcome.to_ascii_lowercase();
-        if matches!(
-            low.as_str(),
-            "error" | "failed" | "rolled_back" | "timeout" | "timed_out" | "ambiguous_commit"
-        ) || low.contains("err")
-            || low.contains("fail")
-        {
+    if let Some(outcome) = extract_str_field(&ev.payload, &["outcome", "status_text"]) {
+        if has_error_token(&outcome) {
             return true;
         }
     }
-    ev.payload
-        .get("error")
-        .is_some_and(|v| !matches!(v, Json::Null))
+    match ev.payload.get("error") {
+        None | Some(Json::Null) | Some(Json::Bool(false)) => false,
+        Some(Json::Str(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    }
 }
 
 fn is_sensitive_attr_key(key: &str) -> bool {
@@ -305,6 +351,82 @@ fn is_sensitive_attr_key(key: &str) -> bool {
     .any(|needle| low.contains(needle))
 }
 
+fn scrub_ssn_pan_email(input: &str) -> String {
+    // 1. Scrub SSNs (DDD-DD-DDDD), grouped/contiguous PANs (13..=19 digits), and emails.
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // SSN check: DDD-DD-DDDD with non-digit boundaries.
+        if i + 11 <= bytes.len()
+            && (i == 0 || !bytes[i - 1].is_ascii_digit())
+            && bytes[i..i + 3].iter().all(u8::is_ascii_digit)
+            && bytes[i + 3] == b'-'
+            && bytes[i + 4..i + 6].iter().all(u8::is_ascii_digit)
+            && bytes[i + 6] == b'-'
+            && bytes[i + 7..i + 11].iter().all(u8::is_ascii_digit)
+            && (i + 11 == bytes.len() || !bytes[i + 11].is_ascii_digit())
+        {
+            out.push_str(REDACTED_MARKER);
+            i += 11;
+            continue;
+        }
+        // PAN check: 13..=19 digits separated optionally by '-' or ' '.
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_digit()) {
+            let mut j = i;
+            let mut digits = 0usize;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'-' || bytes[j] == b' ') {
+                if bytes[j].is_ascii_digit() {
+                    digits += 1;
+                }
+                j += 1;
+            }
+            let mut end = j;
+            while end > i && (bytes[end - 1] == b'-' || bytes[end - 1] == b' ') {
+                end -= 1;
+            }
+            if (13..=19).contains(&digits) && end > i && bytes[end - 1].is_ascii_digit() {
+                out.push_str(REDACTED_MARKER);
+                i = end;
+                continue;
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    // 2. Scrub email-like tokens (`local@domain.tld`).
+    let mut final_out = String::with_capacity(out.len());
+    let mut start = 0usize;
+    let ob = out.as_bytes();
+    while start < ob.len() {
+        while start < ob.len() && (ob[start].is_ascii_whitespace() || matches!(ob[start], b'"' | b'\'' | b',' | b';' | b'=' | b':' | b'(' | b')' | b'<' | b'>')) {
+            final_out.push(ob[start] as char);
+            start += 1;
+        }
+        let mut end = start;
+        while end < ob.len() && !(ob[end].is_ascii_whitespace() || matches!(ob[end], b'"' | b'\'' | b',' | b';' | b'=' | b':' | b'(' | b')' | b'<' | b'>')) {
+            end += 1;
+        }
+        let tok = &out[start..end];
+        if let Some((local, domain)) = tok.split_once('@') {
+            if !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.') && !domain.contains('@') {
+                final_out.push_str(REDACTED_MARKER);
+            } else {
+                final_out.push_str(tok);
+            }
+        } else {
+            final_out.push_str(tok);
+        }
+        start = end;
+    }
+    final_out
+}
+
 fn default_standin_generator(service: &str, rec_path: &str) -> Option<StandInGenerator> {
     let mut seed = [0u8; 32];
     for i in 0..4 {
@@ -328,7 +450,7 @@ fn sanitize_string(
     let Some(standin_gen) = standins else {
         return REDACTED_MARKER.to_owned();
     };
-    if let Ok((cleaned, _)) = crate::privacy::sanitize_log_line(
+    let cleaned = match crate::privacy::sanitize_log_line(
         schema,
         standin_gen,
         Some(policy),
@@ -336,9 +458,10 @@ fn sanitize_string(
         &[],
         SecretHandling::Redact,
     ) {
-        return cleaned;
-    }
-    REDACTED_MARKER.to_owned()
+        Ok((c, _)) => c,
+        Err(_) => return REDACTED_MARKER.to_owned(),
+    };
+    scrub_ssn_pan_email(&cleaned)
 }
 
 fn sanitize_attrs(
@@ -407,11 +530,12 @@ fn bucket_tenant(
 pub fn derive_telemetry(archive: &RequestArchive, cfg: &ObservabilityConfig) -> DerivedTelemetry {
     let policy = RecordPolicy::default();
     let schema = TypePrivacySchema::default();
-    let rec_path = cfg
+    let raw_rec_path = cfg
         .recording_path
         .clone()
         .unwrap_or_else(|| "<in-memory.slimerun>".to_owned());
-    let standins = default_standin_generator(&cfg.service_name, &rec_path);
+    let standins = default_standin_generator(&cfg.service_name, &raw_rec_path);
+    let rec_path = sanitize_string(&raw_rec_path, cfg, &policy, &schema, standins.as_ref());
     let mut redacted_keys = BTreeSet::new();
     let mut grouped: BTreeMap<String, Vec<&RequestEvent>> = BTreeMap::new();
     for ev in &archive.events {
@@ -424,12 +548,14 @@ pub fn derive_telemetry(archive: &RequestArchive, cfg: &ObservabilityConfig) -> 
     }
 
     let mut spans = Vec::new();
+    let mut span_raw_tenants = Vec::new();
     let mut logs = Vec::new();
+    let mut log_raw_tenants = Vec::new();
     let mut failed_or_slow_refs = Vec::new();
     let mut seen_tenants = BTreeSet::new();
     let mut metrics = DerivedMetrics {
-        service: cfg.service_name.clone(),
-        version: cfg.service_version.clone(),
+        service: sanitize_string(&cfg.service_name, cfg, &policy, &schema, standins.as_ref()),
+        version: sanitize_string(&cfg.service_version, cfg, &policy, &schema, standins.as_ref()),
         requests_total: 0,
         request_errors_total: 0,
         request_slow_total: 0,
@@ -445,49 +571,61 @@ pub fn derive_telemetry(archive: &RequestArchive, cfg: &ObservabilityConfig) -> 
         latency_count: 0,
     };
 
-    for (req_key, events) in grouped {
+    for (raw_req_key, events) in grouped {
         let first = events[0];
         let last = events[events.len() - 1];
         let first_seq = events.iter().map(|e| e.seq).min().unwrap_or(first.seq);
         let last_seq = events.iter().map(|e| e.seq).max().unwrap_or(last.seq);
-        let is_request = !req_key.starts_with("__system_task_");
+        let is_request = !raw_req_key.starts_with("__system_task_");
+        let req_key = sanitize_string(&raw_req_key, cfg, &policy, &schema, standins.as_ref());
 
         let explicit_trace = events
             .iter()
-            .find_map(|e| extract_str_field(&e.payload, &["trace_id", "traceparent"]));
-        let trace_id = trace_id_hex(&req_key, explicit_trace.as_deref());
-        let root_span_id = span_id_hex(first_seq, &format!("root:{req_key}"));
+            .find_map(|e| extract_str_field(&e.payload, &["traceparent", "trace_id"]));
+        let (trace_id, upstream_parent) = trace_id_and_parent(&raw_req_key, explicit_trace.as_deref());
+        let root_span_id = span_id_hex(first_seq, &format!("root:{raw_req_key}"));
 
-        let raw_tenant = events
+        let distinct_tenants: BTreeSet<String> = events
             .iter()
-            .find_map(|e| extract_str_field(&e.payload, &["tenant_id", "tenant"]));
-        let tenant_id = bucket_tenant(
-            raw_tenant,
+            .filter_map(|e| extract_str_field(&e.payload, &["tenant_id", "tenant"]))
+            .collect();
+        let req_raw_tenant = if distinct_tenants.len() == 1 {
+            distinct_tenants.iter().next().cloned()
+        } else {
+            None
+        };
+        let req_tenant_id = bucket_tenant(
+            req_raw_tenant
+                .as_deref()
+                .map(|t| sanitize_string(t, cfg, &policy, &schema, standins.as_ref())),
             &mut seen_tenants,
             cfg.max_tenant_cardinality,
             &mut metrics.tenant_label_overflow_total,
         );
 
         let start_ns = events.iter().filter_map(|e| e.monotonic_ns).min().unwrap_or(0);
-        let end_ns = events
+        let max_ts = events.iter().filter_map(|e| e.monotonic_ns).max().unwrap_or(start_ns);
+        let max_explicit_dur = events
             .iter()
             .filter_map(|e| {
-                let dur = extract_u64_field(&e.payload, &["duration_ns"])
-                    .or_else(|| extract_u64_field(&e.payload, &["duration_ms"]).map(|m| m.saturating_mul(1_000_000)))
-                    .unwrap_or(0);
-                e.monotonic_ns.map(|t| t.saturating_add(dur))
+                extract_u64_field(&e.payload, &["duration_ns"]).or_else(|| {
+                    extract_u64_field(&e.payload, &["duration_ms"]).map(|m| m.saturating_mul(1_000_000))
+                })
             })
             .max()
-            .unwrap_or(start_ns);
+            .unwrap_or(0);
+        // Avoid double-counting when the final event timestamp is already a completion timestamp.
+        let ts_span = max_ts.saturating_sub(start_ns);
+        let end_ns = if ts_span >= max_explicit_dur {
+            max_ts
+        } else {
+            start_ns.saturating_add(max_explicit_dur)
+        };
         let dur_ms = end_ns.saturating_sub(start_ns) as f64 / 1_000_000.0;
 
         let has_error = events.iter().any(|e| is_error_event(e));
         let is_slow = dur_ms >= cfg.slow_request_ms;
-        let req_status = if has_error {
-            SpanStatus::Error
-        } else {
-            SpanStatus::Ok
-        };
+        let req_status = if has_error { SpanStatus::Error } else { SpanStatus::Ok };
 
         let rec_ref = if has_error || is_slow {
             let reason = match (has_error, is_slow) {
@@ -526,7 +664,7 @@ pub fn derive_telemetry(archive: &RequestArchive, cfg: &ObservabilityConfig) -> 
                         metrics.latency_bucket_counts[idx].saturating_add(1);
                 }
             }
-            if let Some(ref tid) = tenant_id {
+            if let Some(ref tid) = req_tenant_id {
                 *metrics.per_tenant_requests.entry(tid.clone()).or_insert(0) += 1;
                 if has_error {
                     *metrics.per_tenant_errors.entry(tid.clone()).or_insert(0) += 1;
@@ -538,19 +676,23 @@ pub fn derive_telemetry(archive: &RequestArchive, cfg: &ObservabilityConfig) -> 
         root_attrs.insert("slime.event_count".to_owned(), events.len().to_string());
         root_attrs.insert("slime.request_id".to_owned(), req_key.clone());
         root_attrs.insert("slime.slow".to_owned(), is_slow.to_string());
-        if let Some(ref tid) = tenant_id {
+        if distinct_tenants.len() > 1 {
+            root_attrs.insert("slime.tenant_conflict".to_owned(), "true".to_owned());
+        }
+        if let Some(ref tid) = req_tenant_id {
             root_attrs.insert("slime.tenant_id".to_owned(), tid.clone());
         }
         if let Some(ref rr) = rec_ref {
             root_attrs.insert("slime.recording_path".to_owned(), rr.path.clone());
             root_attrs.insert("slime.recording_first_seq".to_owned(), rr.first_seq.to_string());
             root_attrs.insert("slime.recording_last_seq".to_owned(), rr.last_seq.to_string());
+            root_attrs.insert("slime.recording_reason".to_owned(), rr.reason.clone());
         }
 
         spans.push(DerivedSpan {
             trace_id: trace_id.clone(),
             span_id: root_span_id.clone(),
-            parent_span_id: String::new(),
+            parent_span_id: upstream_parent,
             name: if is_request {
                 format!("request {req_key}")
             } else {
@@ -558,17 +700,34 @@ pub fn derive_telemetry(archive: &RequestArchive, cfg: &ObservabilityConfig) -> 
             },
             kind: "SERVER".to_owned(),
             request_id: req_key.clone(),
-            tenant_id: tenant_id.clone(),
+            tenant_id: req_tenant_id.clone(),
             start_ns,
             end_ns,
             status: req_status,
             attributes: root_attrs,
             recording_ref: rec_ref.clone(),
         });
+        span_raw_tenants.push(req_raw_tenant.clone());
 
         for (idx, ev) in events.iter().enumerate() {
-            let eff_name = extract_str_field(&ev.payload, &["op", "effect", "cap", "method"])
+            let raw_eff = extract_str_field(&ev.payload, &["op", "effect", "cap", "method"])
                 .unwrap_or_else(|| ev.kind.as_str().to_owned());
+            let eff_name = sanitize_string(&raw_eff, cfg, &policy, &schema, standins.as_ref());
+            let ev_raw_tenant = extract_str_field(&ev.payload, &["tenant_id", "tenant"])
+                .or_else(|| req_raw_tenant.clone());
+            let ev_tenant_id = if ev_raw_tenant == req_raw_tenant {
+                req_tenant_id.clone()
+            } else {
+                bucket_tenant(
+                    ev_raw_tenant
+                        .as_deref()
+                        .map(|t| sanitize_string(t, cfg, &policy, &schema, standins.as_ref())),
+                    &mut seen_tenants,
+                    cfg.max_tenant_cardinality,
+                    &mut metrics.tenant_label_overflow_total,
+                )
+            };
+
             let ev_start = ev.monotonic_ns.unwrap_or(start_ns);
             let explicit_dur_ns = extract_u64_field(&ev.payload, &["duration_ns"]).or_else(|| {
                 extract_u64_field(&ev.payload, &["duration_ms"]).map(|m| m.saturating_mul(1_000_000))
@@ -612,14 +771,37 @@ pub fn derive_telemetry(archive: &RequestArchive, cfg: &ObservabilityConfig) -> 
             );
             attrs.insert("slime.seq".to_owned(), ev.seq.to_string());
             attrs.insert("slime.event_kind".to_owned(), ev.kind.as_str().to_owned());
-            if let Some(ref tid) = tenant_id {
+            if let Some(ref tid) = ev_tenant_id {
                 attrs.insert("slime.tenant_id".to_owned(), tid.clone());
+                if attrs.contains_key("tenant_id") {
+                    attrs.insert("tenant_id".to_owned(), tid.clone());
+                }
+                if attrs.contains_key("tenant") {
+                    attrs.insert("tenant".to_owned(), tid.clone());
+                }
             }
             if let Some(ref sp) = ev.span {
-                attrs.insert("code.filepath".to_owned(), sp.file.clone());
+                attrs.insert(
+                    "code.filepath".to_owned(),
+                    sanitize_string(&sp.file, cfg, &policy, &schema, standins.as_ref()),
+                );
                 attrs.insert("code.lineno".to_owned(), sp.line.to_string());
-                attrs.insert("code.function".to_owned(), sp.func.clone());
+                attrs.insert(
+                    "code.function".to_owned(),
+                    sanitize_string(&sp.func, cfg, &policy, &schema, standins.as_ref()),
+                );
             }
+            let child_rec_ref = if ev_err || ev_dur_ms >= cfg.slow_request_ms {
+                if let Some(ref rr) = rec_ref {
+                    attrs.insert("slime.recording_path".to_owned(), rr.path.clone());
+                    attrs.insert("slime.recording_first_seq".to_owned(), rr.first_seq.to_string());
+                    attrs.insert("slime.recording_last_seq".to_owned(), rr.last_seq.to_string());
+                    attrs.insert("slime.recording_reason".to_owned(), rr.reason.clone());
+                }
+                rec_ref.clone()
+            } else {
+                None
+            };
 
             spans.push(DerivedSpan {
                 trace_id: trace_id.clone(),
@@ -628,19 +810,25 @@ pub fn derive_telemetry(archive: &RequestArchive, cfg: &ObservabilityConfig) -> 
                 name: eff_name.clone(),
                 kind: "INTERNAL".to_owned(),
                 request_id: req_key.clone(),
-                tenant_id: tenant_id.clone(),
+                tenant_id: ev_tenant_id.clone(),
                 start_ns: ev_start,
                 end_ns: ev_end,
                 status: if ev_err { SpanStatus::Error } else { SpanStatus::Ok },
                 attributes: attrs.clone(),
-                recording_ref: if ev_err || ev_dur_ms >= cfg.slow_request_ms {
-                    rec_ref.clone()
-                } else {
-                    None
-                },
+                recording_ref: child_rec_ref.clone(),
             });
+            span_raw_tenants.push(ev_raw_tenant.clone());
 
-            if ev_err || ev_dur_ms >= cfg.slow_request_ms || matches!(ev.kind, RunEventKind::RequestStart | RunEventKind::ResponseSent | RunEventKind::TxOutcome | RunEventKind::RecordGap) {
+            if ev_err
+                || ev_dur_ms >= cfg.slow_request_ms
+                || matches!(
+                    ev.kind,
+                    RunEventKind::RequestStart
+                        | RunEventKind::ResponseSent
+                        | RunEventKind::TxOutcome
+                        | RunEventKind::RecordGap
+                )
+            {
                 let level = if ev_err {
                     "error"
                 } else if ev_dur_ms >= cfg.slow_request_ms {
@@ -651,13 +839,13 @@ pub fn derive_telemetry(archive: &RequestArchive, cfg: &ObservabilityConfig) -> 
                 logs.push(DerivedLog {
                     timestamp_ns: ev_start,
                     level: level.to_owned(),
-                    service: cfg.service_name.clone(),
-                    version: cfg.service_version.clone(),
+                    service: metrics.service.clone(),
+                    version: metrics.version.clone(),
                     event: eff_name.clone(),
                     request_id: req_key.clone(),
                     trace_id: trace_id.clone(),
                     span_id: child_span_id,
-                    tenant_id: tenant_id.clone(),
+                    tenant_id: ev_tenant_id,
                     duration_ms: Some(ev_dur_ms),
                     status: if ev_err { "error" } else { "ok" }.to_owned(),
                     message: sanitize_string(
@@ -668,20 +856,17 @@ pub fn derive_telemetry(archive: &RequestArchive, cfg: &ObservabilityConfig) -> 
                         standins.as_ref(),
                     ),
                     fields: attrs,
-                    recording_ref: if ev_err || ev_dur_ms >= cfg.slow_request_ms {
-                        rec_ref.clone()
-                    } else {
-                        None
-                    },
+                    recording_ref: child_rec_ref,
                 });
+                log_raw_tenants.push(ev_raw_tenant);
             }
         }
     }
 
     DerivedTelemetry {
-        service_name: cfg.service_name.clone(),
-        service_version: cfg.service_version.clone(),
-        environment: cfg.environment.clone(),
+        service_name: metrics.service.clone(),
+        service_version: metrics.version.clone(),
+        environment: sanitize_string(&cfg.environment, cfg, &policy, &schema, standins.as_ref()),
         recording_path: rec_path,
         archive_complete: archive.header.complete && !archive.truncated_tail,
         spans,
@@ -689,6 +874,8 @@ pub fn derive_telemetry(archive: &RequestArchive, cfg: &ObservabilityConfig) -> 
         metrics,
         failed_or_slow_refs,
         redacted_keys,
+        span_raw_tenants,
+        log_raw_tenants,
     }
 }
 
@@ -880,16 +1067,22 @@ impl DerivedTelemetry {
             let _ = writeln!(out, "slime_effect_calls_total{{service=\"{svc}\",effect=\"{}\"}} {count}", esc_prom_label(eff));
         }
 
-        let _ = writeln!(out, "# HELP slime_effect_duration_ms_sum Cumulative effect duration in ms.");
-        let _ = writeln!(out, "# TYPE slime_effect_duration_ms_sum counter");
+        let _ = writeln!(out, "# HELP slime_effect_duration_ms_total Cumulative effect duration in ms.");
+        let _ = writeln!(out, "# TYPE slime_effect_duration_ms_total counter");
         for (eff, sum) in &m.per_effect_duration_ms_sum {
-            let _ = writeln!(out, "slime_effect_duration_ms_sum{{service=\"{svc}\",effect=\"{}\"}} {sum:.3}", esc_prom_label(eff));
+            let _ = writeln!(out, "slime_effect_duration_ms_total{{service=\"{svc}\",effect=\"{}\"}} {sum:.3}", esc_prom_label(eff));
         }
 
         let _ = writeln!(out, "# HELP slime_tenant_requests_total Requests by bounded tenant label.");
         let _ = writeln!(out, "# TYPE slime_tenant_requests_total counter");
         for (tid, count) in &m.per_tenant_requests {
             let _ = writeln!(out, "slime_tenant_requests_total{{service=\"{svc}\",tenant=\"{}\"}} {count}", esc_prom_label(tid));
+        }
+
+        let _ = writeln!(out, "# HELP slime_tenant_errors_total Failed requests by bounded tenant label.");
+        let _ = writeln!(out, "# TYPE slime_tenant_errors_total counter");
+        for (tid, count) in &m.per_tenant_errors {
+            let _ = writeln!(out, "slime_tenant_errors_total{{service=\"{svc}\",tenant=\"{}\"}} {count}", esc_prom_label(tid));
         }
         let _ = writeln!(out, "# EOF");
         out
@@ -977,8 +1170,32 @@ impl IsolationReport {
     }
 }
 
+fn check_encoded_canaries(
+    blob: &[u8],
+    owner: Option<&str>,
+    surface: &str,
+    request_id: &str,
+    tenant_canaries: &[(String, String)],
+    out: &mut Vec<CrossTenantLeak>,
+) {
+    for (canary_tenant, canary) in tenant_canaries {
+        if canary.is_empty() || owner == Some(canary_tenant.as_str()) {
+            continue;
+        }
+        let planted = [PlantedValue::text(canary_tenant.clone(), canary.clone())];
+        if !scan_bytes_for_leaks(blob, &planted).is_empty() {
+            out.push(CrossTenantLeak {
+                record_tenant: owner.unwrap_or("<untagged>").to_owned(),
+                leaked_tenant: canary_tenant.clone(),
+                surface: surface.to_owned(),
+                request_id: request_id.to_owned(),
+            });
+        }
+    }
+}
+
 /// Verify zero sensitive values across all exported telemetry surfaces and
-/// zero cross-tenant canary contamination between tenant-tagged spans and logs.
+/// zero cross-tenant canary contamination across spans, logs, metrics, and summaries.
 pub fn verify_telemetry_isolation(
     telemetry: &DerivedTelemetry,
     tenant_canaries: &[(String, String)],
@@ -989,13 +1206,20 @@ pub fn verify_telemetry_isolation(
         .enumerate()
         .map(|(i, s)| PlantedValue::secret(format!("secret_{i}"), s.as_bytes().to_vec()))
         .collect();
+    let otlp_text = telemetry.to_otlp_json();
+    let metrics_text = telemetry.to_openmetrics();
+    let logs_text = telemetry.to_structured_logs_jsonl();
+    let chrome_text = telemetry.to_chrome_trace_json();
+    let summary_text = telemetry.summary_json().to_compact();
+
     let mut secret_findings = Vec::new();
     if !planted_secrets.is_empty() {
         for (surface, text) in [
-            ("otlp_json", telemetry.to_otlp_json()),
-            ("openmetrics", telemetry.to_openmetrics()),
-            ("logs_jsonl", telemetry.to_structured_logs_jsonl()),
-            ("chrome_trace", telemetry.to_chrome_trace_json()),
+            ("otlp_json", &otlp_text),
+            ("openmetrics", &metrics_text),
+            ("logs_jsonl", &logs_text),
+            ("chrome_trace", &chrome_text),
+            ("summary_json", &summary_text),
         ] {
             for mut finding in scan_bytes_for_leaks(text.as_bytes(), &planted_secrets) {
                 finding.container_path = format!("{surface}:{}", finding.container_path);
@@ -1005,41 +1229,54 @@ pub fn verify_telemetry_isolation(
     }
 
     let mut cross_tenant_leaks = Vec::new();
-    for sp in &telemetry.spans {
-        let Some(ref owner) = sp.tenant_id else {
-            continue;
-        };
-        let blob = format!(
-            "{} {} {:?}",
-            sp.name, sp.request_id, sp.attributes
+    for (idx, sp) in telemetry.spans.iter().enumerate() {
+        let owner = telemetry
+            .span_raw_tenants
+            .get(idx)
+            .and_then(Option::as_deref)
+            .or(sp.tenant_id.as_deref());
+        let blob = format!("{} {} {:?}", sp.name, sp.request_id, sp.attributes);
+        check_encoded_canaries(
+            blob.as_bytes(),
+            owner,
+            "span",
+            &sp.request_id,
+            tenant_canaries,
+            &mut cross_tenant_leaks,
         );
-        for (other_tenant, canary) in tenant_canaries {
-            if other_tenant != owner && !canary.is_empty() && blob.contains(canary.as_str()) {
-                cross_tenant_leaks.push(CrossTenantLeak {
-                    record_tenant: owner.clone(),
-                    leaked_tenant: other_tenant.clone(),
-                    surface: "span".to_owned(),
-                    request_id: sp.request_id.clone(),
-                });
-            }
-        }
     }
-    for log in &telemetry.logs {
-        let Some(ref owner) = log.tenant_id else {
-            continue;
-        };
+    for (idx, log) in telemetry.logs.iter().enumerate() {
+        let owner = telemetry
+            .log_raw_tenants
+            .get(idx)
+            .and_then(Option::as_deref)
+            .or(log.tenant_id.as_deref());
         let blob = format!("{} {} {:?}", log.message, log.request_id, log.fields);
-        for (other_tenant, canary) in tenant_canaries {
-            if other_tenant != owner && !canary.is_empty() && blob.contains(canary.as_str()) {
-                cross_tenant_leaks.push(CrossTenantLeak {
-                    record_tenant: owner.clone(),
-                    leaked_tenant: other_tenant.clone(),
-                    surface: "log".to_owned(),
-                    request_id: log.request_id.clone(),
-                });
-            }
-        }
+        check_encoded_canaries(
+            blob.as_bytes(),
+            owner,
+            "log",
+            &log.request_id,
+            tenant_canaries,
+            &mut cross_tenant_leaks,
+        );
     }
+    check_encoded_canaries(
+        metrics_text.as_bytes(),
+        None,
+        "openmetrics",
+        "",
+        tenant_canaries,
+        &mut cross_tenant_leaks,
+    );
+    check_encoded_canaries(
+        summary_text.as_bytes(),
+        None,
+        "summary_json",
+        "",
+        tenant_canaries,
+        &mut cross_tenant_leaks,
+    );
 
     IsolationReport {
         ok: secret_findings.is_empty() && cross_tenant_leaks.is_empty(),
@@ -1048,7 +1285,29 @@ pub fn verify_telemetry_isolation(
     }
 }
 
-/// Scan arbitrary raw telemetry text bytes for leaked secrets and tenant cross-talk.
+fn otlp_attr_str(span: &Json, target_key: &str) -> Option<String> {
+    let attrs = span.get("attributes")?.as_arr()?;
+    for item in attrs {
+        if item.get("key").and_then(Json::as_str) == Some(target_key) {
+            return item
+                .get("value")
+                .and_then(|v| v.get("stringValue"))
+                .and_then(Json::as_str)
+                .map(str::to_owned);
+        }
+    }
+    None
+}
+
+fn json_owner_tenant(obj: &Json) -> Option<String> {
+    extract_str_field(obj, &["tenant_id", "tenant"])
+        .or_else(|| obj.get("fields").and_then(|f| extract_str_field(f, &["slime.tenant_id", "tenant_id", "tenant"])))
+        .or_else(|| obj.get("args").and_then(|a| extract_str_field(a, &["slime.tenant_id", "tenant_id", "tenant"])))
+        .or_else(|| otlp_attr_str(obj, "slime.tenant_id"))
+}
+
+/// Scan arbitrary raw telemetry text bytes (OTLP JSON, Chrome trace JSON, JSONL logs,
+/// or OpenMetrics text) for leaked secrets and cross-tenant canary contamination.
 pub fn scan_raw_telemetry_bytes(
     data: &[u8],
     secrets: &[String],
@@ -1066,28 +1325,95 @@ pub fn scan_raw_telemetry_bytes(
     };
     let mut cross_tenant_leaks = Vec::new();
     let text = String::from_utf8_lossy(data);
+    let trimmed_doc = text.trim();
+
+    if let Ok(doc) = crate::mini_json::parse(trimmed_doc) {
+        if let Some(resource_spans) = doc.get("resourceSpans").and_then(Json::as_arr) {
+            for rs in resource_spans {
+                if let Some(scopes) = rs.get("scopeSpans").and_then(Json::as_arr) {
+                    for sc in scopes {
+                        if let Some(spans) = sc.get("spans").and_then(Json::as_arr) {
+                            for sp in spans {
+                                let owner = json_owner_tenant(sp);
+                                let req_id = otlp_attr_str(sp, "slime.request_id")
+                                    .or_else(|| extract_str_field(sp, &["name"]))
+                                    .unwrap_or_default();
+                                check_encoded_canaries(
+                                    sp.to_compact().as_bytes(),
+                                    owner.as_deref(),
+                                    "otlp_span",
+                                    &req_id,
+                                    tenant_canaries,
+                                    &mut cross_tenant_leaks,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            return IsolationReport {
+                ok: secret_findings.is_empty() && cross_tenant_leaks.is_empty(),
+                secret_findings,
+                cross_tenant_leaks,
+            };
+        }
+        if let Some(events) = doc.get("traceEvents").and_then(Json::as_arr) {
+            for ev in events {
+                let owner = json_owner_tenant(ev);
+                let req_id = ev
+                    .get("args")
+                    .and_then(|a| extract_str_field(a, &["slime.request_id"]))
+                    .or_else(|| extract_str_field(ev, &["name"]))
+                    .unwrap_or_default();
+                check_encoded_canaries(
+                    ev.to_compact().as_bytes(),
+                    owner.as_deref(),
+                    "chrome_event",
+                    &req_id,
+                    tenant_canaries,
+                    &mut cross_tenant_leaks,
+                );
+            }
+            return IsolationReport {
+                ok: secret_findings.is_empty() && cross_tenant_leaks.is_empty(),
+                secret_findings,
+                cross_tenant_leaks,
+            };
+        }
+    }
+
     for (idx, line) in text.lines().enumerate() {
         let trimmed = line.trim();
-        if !trimmed.starts_with('{') {
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let Ok(parsed) = crate::mini_json::parse(trimmed) else {
-            continue;
-        };
-        let Some(owner) = extract_str_field(&parsed, &["tenant_id", "tenant"]) else {
-            continue;
-        };
-        let req_id = extract_str_field(&parsed, &["request_id"]).unwrap_or_else(|| format!("line_{}", idx + 1));
-        for (other_tenant, canary) in tenant_canaries {
-            if other_tenant != &owner && !canary.is_empty() && trimmed.contains(canary.as_str()) {
-                cross_tenant_leaks.push(CrossTenantLeak {
-                    record_tenant: owner.clone(),
-                    leaked_tenant: other_tenant.clone(),
-                    surface: "raw_jsonl".to_owned(),
-                    request_id: req_id.clone(),
-                });
+        if trimmed.starts_with('{') {
+            if let Ok(parsed) = crate::mini_json::parse(trimmed) {
+                let owner = json_owner_tenant(&parsed);
+                let req_id = extract_str_field(&parsed, &["request_id"])
+                    .unwrap_or_else(|| format!("line_{}", idx + 1));
+                check_encoded_canaries(
+                    trimmed.as_bytes(),
+                    owner.as_deref(),
+                    "raw_jsonl",
+                    &req_id,
+                    tenant_canaries,
+                    &mut cross_tenant_leaks,
+                );
+                continue;
             }
         }
+        // OpenMetrics or plain text lines carry no tenant payload isolation exemption.
+        let mut line_findings = Vec::new();
+        check_encoded_canaries(
+            trimmed.as_bytes(),
+            None,
+            "raw_text",
+            &format!("line_{}", idx + 1),
+            tenant_canaries,
+            &mut line_findings,
+        );
+        cross_tenant_leaks.extend(line_findings);
     }
     IsolationReport {
         ok: secret_findings.is_empty() && cross_tenant_leaks.is_empty(),

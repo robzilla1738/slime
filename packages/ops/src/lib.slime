@@ -257,10 +257,14 @@ pub fn decide_restart(
         delay = delay * 2u64
         i = i + 1u64
     }
-    // Deterministic 0..=24% jitter prevents synchronized restart storms.
+    // Deterministic 0..=24% jitter prevents synchronized restart storms without u64 overflow.
     let jitter_pct = ((seed ^ (restarts_in_window.to_u64() * 2654435761u64)) % 25u64)
-    let jitter = (delay * jitter_pct) / 100u64
-    let bounded = if delay + jitter > policy.max_backoff_ms { policy.max_backoff_ms } else { delay + jitter }
+    let jitter = (delay / 100u64) * jitter_pct + ((delay % 100u64) * jitter_pct) / 100u64
+    let bounded = if jitter >= policy.max_backoff_ms || delay > policy.max_backoff_ms - jitter {
+        policy.max_backoff_ms
+    } else {
+        delay + jitter
+    }
     .RestartAfterMs(bounded)
 }
 
@@ -307,6 +311,9 @@ pub fn validate_config(cfg: ServiceConfig) -> Result<(), ConfigError> {
     }
     if cfg.drain_timeout_ms < 50u32 || cfg.drain_timeout_ms > 300000u32 {
         return Err(.BadDrainTimeout)
+    }
+    if cfg.slow_request_ms == 0u32 || cfg.slow_request_ms > 300000u32 {
+        return Err(.BadTimeout)
     }
     if cfg.max_tenant_cardinality == 0u32 || cfg.max_tenant_cardinality > 10000u32 {
         return Err(.BadCardinality)

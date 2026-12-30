@@ -35,14 +35,20 @@ const DEFAULTS = Object.freeze({
 });
 
 function parseIntInRange(name, raw, min, max) {
-  const n = typeof raw === "number" ? raw : Number(raw);
+  if (typeof raw === "boolean" || raw === null || raw === undefined) {
+    throw new RangeError(`invalid config ${name}=${JSON.stringify(raw)} (expected integer ${min}..=${max})`);
+  }
+  if (typeof raw === "string" && !/^-?\d+$/.test(raw.trim())) {
+    throw new RangeError(`invalid config ${name}=${JSON.stringify(raw)} (expected integer ${min}..=${max})`);
+  }
+  const n = typeof raw === "number" ? raw : Number(raw.trim());
   if (!Number.isInteger(n) || n < min || n > max) {
     throw new RangeError(`invalid config ${name}=${JSON.stringify(raw)} (expected integer ${min}..=${max})`);
   }
   return n;
 }
 
-export function validateConfig(input) {
+export function validateConfig(input, { allowEphemeralPort = false } = {}) {
   for (const key of Object.keys(input)) {
     if (!ALLOWED_KEYS.has(key)) {
       throw new Error(`unknown config key: ${key}`);
@@ -61,7 +67,7 @@ export function validateConfig(input) {
   if (typeof cfg.bindHost !== "string" || !cfg.bindHost.trim() || /\s/.test(cfg.bindHost)) {
     throw new Error(`invalid config bindHost: ${JSON.stringify(cfg.bindHost)}`);
   }
-  cfg.port = parseIntInRange("port", cfg.port, 0, 65535);
+  cfg.port = parseIntInRange("port", cfg.port, allowEphemeralPort ? 0 : 1, 65535);
   cfg.queueCapacity = parseIntInRange("queueCapacity", cfg.queueCapacity, 1, 65536);
   cfg.requestTimeoutMs = parseIntInRange("requestTimeoutMs", cfg.requestTimeoutMs, 10, 300000);
   cfg.drainTimeoutMs = parseIntInRange("drainTimeoutMs", cfg.drainTimeoutMs, 50, 300000);

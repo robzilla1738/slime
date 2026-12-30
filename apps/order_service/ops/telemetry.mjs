@@ -18,6 +18,8 @@ const CREDENTIAL_VALUE_RES = [
   /\b(?:\d[ -]*?){13,19}\b/g,
 ];
 const LATENCY_BUCKETS_MS = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 5000];
+const SAFE_SCALAR_RE = /^[0-9.a-z_-]{0,64}$/;
+const NINE_DIGITS_RE = /(?:\d[\s-]*){9}/;
 
 export function parseTraceparent(header) {
   if (typeof header !== "string") return null;
@@ -49,9 +51,6 @@ export function childSpan(parent) {
     flags: parent.flags || "01",
   };
 }
-
-const SAFE_SCALAR_RE = /^[0-9.a-z_-]{0,64}$/;
-const NINE_DIGITS_RE = /(?:\d[\s-]*){9}/;
 
 function isSafeScalar(s) {
   return (
@@ -120,6 +119,10 @@ export function createTelemetry({
   const logs = [];
   const spans = [];
   const recordings = [];
+  // Private owner tracking so overflowed "_other" buckets do not false-positive in isolation checks.
+  const spanOwners = [];
+  const logOwners = [];
+  const recordingOwners = [];
   const seenTenants = new Set();
   let tenantOverflow = 0;
   let requestsTotal = 0;
@@ -129,6 +132,7 @@ export function createTelemetry({
   let latencySum = 0;
   const buckets = new Array(LATENCY_BUCKETS_MS.length).fill(0);
   const perTenant = new Map();
+  const perTenantErrors = new Map();
   let seq = 0;
 
   if (recordingPath) {
@@ -146,8 +150,9 @@ export function createTelemetry({
     return "_other";
   }
 
-  function recordRecording(entry) {
+  function recordRecording(entry, rawOwner) {
     recordings.push(entry);
+    recordingOwners.push(rawOwner || null);
     if (recordingPath) {
       appendFileSync(recordingPath, JSON.stringify(entry) + "\n", "utf8");
     }
@@ -155,18 +160,22 @@ export function createTelemetry({
 
   function log(level, event, fields = {}) {
     if (!enabled) return null;
+    const rawTenant = fields.tenantId || fields.tenant_id || null;
     const clean = redactObject(fields, extraSecrets);
-    const tenantId = fields.tenantId ? bucketTenant(fields.tenantId) : undefined;
+    delete clean.tenantId;
+    delete clean.tenant_id;
+    const safeTenant = rawTenant ? bucketTenant(redactString(rawTenant, extraSecrets)) : undefined;
     const line = {
       ts_ns: String(Date.now()) + "000000",
       level,
       service,
       version,
-      event,
+      event: redactString(event, extraSecrets),
       ...clean,
-      ...(tenantId ? { tenant_id: tenantId } : {}),
+      ...(safeTenant ? { tenant_id: safeTenant } : {}),
     };
     logs.push(line);
+    logOwners.push(rawTenant ? String(rawTenant) : null);
     return line;
   }
 
@@ -184,7 +193,10 @@ export function createTelemetry({
   }) {
     if (!enabled) return null;
     const durMs = Math.max(0, endMs - startMs);
-    const bucketedTenant = tenantId ? bucketTenant(tenantId) : null;
+    const cleanTenantInput = tenantId ? redactString(tenantId, extraSecrets) : null;
+    const bucketedTenant = cleanTenantInput ? bucketTenant(cleanTenantInput) : null;
+    const safeName = redactString(name, extraSecrets);
+    const safeRequestId = requestId ? redactString(requestId, extraSecrets) : "";
     const isSlow = durMs >= slowRequestMs;
     const isError = status === "error";
     const spanSeq = ++seq;
@@ -194,22 +206,25 @@ export function createTelemetry({
       const reason = isError && isSlow ? "failed_and_slow" : isError ? "failed" : "slow";
       recordingRef = {
         path: recordingPath || "<memory>",
-        request_id: requestId || `span-${spanSeq}`,
+        request_id: safeRequestId || `span-${spanSeq}`,
         trace_id: trace.traceId,
         span_id: trace.spanId,
         seq: spanSeq,
         reason,
       };
-      recordRecording({
-        ...recordingRef,
-        service,
-        version,
-        name,
-        duration_ms: durMs,
-        status,
-        tenant_id: bucketedTenant,
-        detail: failureDetail ? redactString(failureDetail, extraSecrets) : null,
-      });
+      recordRecording(
+        {
+          ...recordingRef,
+          service,
+          version,
+          name: safeName,
+          duration_ms: durMs,
+          status,
+          tenant_id: bucketedTenant,
+          detail: failureDetail ? redactString(failureDetail, extraSecrets) : null,
+        },
+        tenantId ? String(tenantId) : null,
+      );
     }
 
     if (kind === "SERVER") {
@@ -222,9 +237,12 @@ export function createTelemetry({
       }
       if (bucketedTenant) {
         perTenant.set(bucketedTenant, (perTenant.get(bucketedTenant) || 0) + 1);
+        if (isError) {
+          perTenantErrors.set(bucketedTenant, (perTenantErrors.get(bucketedTenant) || 0) + 1);
+        }
       }
     }
-    if (name.includes("storage") && isSlow) {
+    if (safeName.includes("storage") && isSlow) {
       storageDelayTotal++;
     }
 
@@ -233,16 +251,17 @@ export function createTelemetry({
     if (recordingRef) {
       cleanAttrs["slime.recording_path"] = recordingRef.path;
       cleanAttrs["slime.recording_seq"] = String(recordingRef.seq);
+      cleanAttrs["slime.recording_reason"] = recordingRef.reason;
     }
     const span = {
       traceId: trace.traceId,
       spanId: trace.spanId,
       parentSpanId: trace.parentSpanId || "",
-      name,
+      name: safeName,
       kind,
       service,
       version,
-      requestId: requestId || "",
+      requestId: safeRequestId,
       tenantId: bucketedTenant,
       startUnixNano: String(Math.floor(startMs * 1e6)),
       endUnixNano: String(Math.floor(endMs * 1e6)),
@@ -252,6 +271,7 @@ export function createTelemetry({
       recordingRef,
     };
     spans.push(span);
+    spanOwners.push(tenantId ? String(tenantId) : null);
     return span;
   }
 
@@ -328,16 +348,23 @@ export function createTelemetry({
         ([tid, cnt]) =>
           `slime_tenant_requests_total{service="${svc}",tenant="${escapePromLabel(tid)}"} ${cnt}`,
       ),
+      "# HELP slime_tenant_errors_total Failed requests by bounded tenant label.",
+      "# TYPE slime_tenant_errors_total counter",
+      ...[...perTenantErrors.entries()].map(
+        ([tid, cnt]) =>
+          `slime_tenant_errors_total{service="${svc}",tenant="${escapePromLabel(tid)}"} ${cnt}`,
+      ),
       "# EOF",
     ];
     return lines.join("\n") + "\n";
   }
 
   function verifyIsolation({ tenantCanaries = [], secrets = [] } = {}) {
+    const metricsText = toOpenMetrics();
     const surfaces = {
       logs: logs.map((l) => JSON.stringify(l)).join("\n"),
       otlp: toOtlpJson(),
-      metrics: toOpenMetrics(),
+      metrics: metricsText,
       recordings: recordings.map((r) => JSON.stringify(r)).join("\n"),
     };
     const secretLeaks = [];
@@ -349,25 +376,30 @@ export function createTelemetry({
       }
     }
     const crossTenantLeaks = [];
-    for (const sp of spans) {
-      if (!sp.tenantId) continue;
-      const blob = JSON.stringify(sp);
-      for (const [otherTenant, canary] of tenantCanaries) {
-        if (otherTenant !== sp.tenantId && canary && blob.includes(canary)) {
-          crossTenantLeaks.push({ owner: sp.tenantId, leaked: otherTenant, surface: "span" });
+    const scanEntries = (items, owners, surface) => {
+      for (let i = 0; i < items.length; i++) {
+        const owner = owners[i];
+        const blob = JSON.stringify(items[i]);
+        for (const [canaryTenant, canary] of tenantCanaries) {
+          if (canary && (owner === null || canaryTenant !== owner) && blob.includes(canary)) {
+            crossTenantLeaks.push({ owner: owner ?? "<untagged>", leaked: canaryTenant, surface });
+          }
         }
       }
-    }
-    for (const l of logs) {
-      if (!l.tenant_id) continue;
-      const blob = JSON.stringify(l);
-      for (const [otherTenant, canary] of tenantCanaries) {
-        if (otherTenant !== l.tenant_id && canary && blob.includes(canary)) {
-          crossTenantLeaks.push({ owner: l.tenant_id, leaked: otherTenant, surface: "log" });
-        }
+    };
+    scanEntries(spans, spanOwners, "span");
+    scanEntries(logs, logOwners, "log");
+    scanEntries(recordings, recordingOwners, "recording");
+    for (const [canaryTenant, canary] of tenantCanaries) {
+      if (canary && metricsText.includes(canary)) {
+        crossTenantLeaks.push({ owner: "<metrics>", leaked: canaryTenant, surface: "metrics" });
       }
     }
-    return { ok: secretLeaks.length === 0 && crossTenantLeaks.length === 0, secretLeaks, crossTenantLeaks };
+    return {
+      ok: secretLeaks.length === 0 && crossTenantLeaks.length === 0,
+      secretLeaks,
+      crossTenantLeaks,
+    };
   }
 
   return {

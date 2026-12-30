@@ -87,6 +87,96 @@ class Y05BundleAndSupervisorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sb.verify_bundle(bdir)
 
+    def test_verify_rejects_extensionless_leak_manifest_tamper_and_injection(self):
+        with tempfile.TemporaryDirectory() as d:
+            art = pathlib.Path(d) / "svc"
+            art.write_bytes(b"clean-binary")
+            out = pathlib.Path(d) / "out"
+            with self.assertRaises(ValueError):
+                sb.build_bundle(sb.argparse.Namespace(
+                    service="bad\nExecStart=/bin/sh", version="1.0.0",
+                    artifact=art, host_mode="native", port=8080, compatible="", epoch=0, out=out,
+                ))
+            with self.assertRaises(ValueError):
+                sb.build_bundle(sb.argparse.Namespace(
+                    service="svc", version="1.0.0",
+                    artifact=art, host_mode="native", port=999999, compatible="", epoch=0, out=out,
+                ))
+
+            # Extensionless leak inside bin/svc MUST fail build/verify.
+            bad_art = pathlib.Path(d) / "svc_bad"
+            bad_art.write_bytes(b"sk_live_LEAKED_IN_EXTLESS_FILE")
+            with self.assertRaises(ValueError):
+                sb.build_bundle(sb.argparse.Namespace(
+                    service="svc", version="1.0.0",
+                    artifact=bad_art, host_mode="container", port=8080, compatible="", epoch=0, out=out,
+                ))
+
+            # Tampered manifest.json with recomputed SHA256SUMS MUST still fail verify_bundle.
+            res = subprocess.run(
+                [sys.executable, str(HERE / "service_bundle.py"), "build",
+                 "--service", "svc", "--version", "1.0.0",
+                 "--artifact", str(art), "--host-mode", "native", "--out", str(out)],
+                check=True, capture_output=True, text=True,
+            )
+            bdir = pathlib.Path(json.loads(res.stdout)["bundle_dir"])
+            mpath = bdir / "manifest.json"
+            manifest = json.loads(mpath.read_text())
+            manifest["artifact_sha256"] = "0" * 64
+            manifest["files"] = []
+            mpath.write_bytes(sb.canonical_json(manifest))
+            sb.write_checksums(bdir)
+            with self.assertRaises(ValueError):
+                sb.verify_bundle(bdir)
+
+    def test_request_adapter_init_and_drain_readiness(self):
+        with tempfile.TemporaryDirectory() as d:
+            art = pathlib.Path(d) / "svc"
+            art.write_bytes(b"binary-v1")
+            out = pathlib.Path(d) / "out"
+            res = subprocess.run(
+                [sys.executable, str(HERE / "service_bundle.py"), "build",
+                 "--service", "svc", "--version", "1.0.0",
+                 "--artifact", str(art), "--host-mode", "request-driven", "--out", str(out)],
+                check=True, capture_output=True, text=True,
+            )
+            adapter_path = pathlib.Path(json.loads(res.stdout)["bundle_dir"]) / "adapter.mjs"
+            script = (
+                f"import assert from 'node:assert/strict';"
+                f"import {{ createRequestHandler }} from {json.dumps(adapter_path.as_uri())};"
+                f"const h = createRequestHandler({{ handleRequest: async () => ({{ status: 200 }}) }});"
+                f"assert.equal((await h.init()).initialized, true);"
+                f"assert.equal(h.readiness().status, 200);"
+                f"await h.drain();"
+                f"assert.equal(h.readiness().status, 503);"
+                f"assert.equal((await h.handleRequest({{}})).status, 503);"
+            )
+            subprocess.run(["node", "--input-type=module", "-e", script], check=True)
+
+    def test_switch_pointer_rejects_traversal_and_incompatible_version(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d) / "deploy"
+            releases = root / "releases"
+            for ver, compat in (("1.0.0", "1.0.0"), ("2.0.0", "2.0.0")):
+                art = pathlib.Path(d) / f"svc-{ver}"
+                art.write_bytes(f"v-{ver}".encode())
+                out = pathlib.Path(d) / f"out-{ver}"
+                res = subprocess.run(
+                    [sys.executable, str(HERE / "service_bundle.py"), "build",
+                     "--service", "svc", "--version", ver,
+                     "--artifact", str(art), "--host-mode", "native",
+                     "--compatible", compat, "--out", str(out)],
+                    check=True, capture_output=True, text=True,
+                )
+                bdir = pathlib.Path(json.loads(res.stdout)["bundle_dir"])
+                (releases / ver).parent.mkdir(parents=True, exist_ok=True)
+                bdir.rename(releases / ver)
+            with self.assertRaises(ValueError):
+                sb.switch_pointer(root, "../../outside_evil", rollback=False)
+            sb.switch_pointer(root, "1.0.0", rollback=False)
+            with self.assertRaises(ValueError):
+                sb.switch_pointer(root, "2.0.0", rollback=False)
+
     def test_activate_and_rollback_pointer(self):
         with tempfile.TemporaryDirectory() as d:
             root = pathlib.Path(d) / "deploy"
@@ -180,14 +270,53 @@ srv.serve_forever()
                 v2.ready_url = f"http://127.0.0.1:{p2_file.read_text()}/ready"
                 v2.wait_ready(2.0)
 
-                rc = v1.drain_and_stop()
-                self.assertEqual(rc, 0)
+                transitions = sup.roll_version(v1, v2)
+                self.assertEqual([x["transition"] for x in transitions], ["new_ready", "old_drained"])
+                self.assertEqual(transitions[1]["exit_code"], 0)
                 self.assertIsNone(v2.proc.poll())
                 self.assertTrue(any(e["event"] == "ready" for e in v2.events))
                 self.assertTrue(any(e["event"] == "draining" for e in v1.events))
             finally:
                 v1.drain_and_stop()
                 v2.drain_and_stop()
+
+    def test_supervisor_roll_version_stops_unready_new_and_handles_large_stdout(self):
+        unready = sup.ManagedProcess(
+            name="orders",
+            version="2.0.0",
+            cmd=[sys.executable, "-c", "import time; time.sleep(30)"],
+            ready_url="http://127.0.0.1:1/never-ready",
+            policy=sup.SupervisionPolicy(readiness_timeout_s=0.15, drain_timeout_s=1.0),
+        )
+        old = sup.ManagedProcess(
+            name="orders",
+            version="1.0.0",
+            cmd=[sys.executable, "-c", "import sys; sys.stdout.write('x' * 200000); sys.stdout.flush()"],
+        )
+        old.start()
+        assert old.proc is not None
+        self.assertEqual(old.proc.wait(timeout=3), 0)
+        with self.assertRaises(TimeoutError):
+            sup.roll_version(old, unready)
+        assert unready.proc is not None
+        self.assertIsNotNone(unready.proc.poll(), "unready new process must not be orphaned")
+        old.drain_and_stop()
+
+        reload_proc = sup.ManagedProcess(
+            name="reloadable",
+            version="1.0.0",
+            cmd=[sys.executable, "-c", "import signal, sys, time; signal.signal(signal.SIGHUP, lambda *_: sys.exit(0)); time.sleep(10)"],
+        )
+        try:
+            reload_proc.start()
+            import time
+            time.sleep(0.05)
+            reload_proc.reload()
+            assert reload_proc.proc is not None
+            self.assertEqual(reload_proc.proc.wait(timeout=2), 0)
+            self.assertTrue(any(e["event"] == "reload_sent" for e in reload_proc.events))
+        finally:
+            reload_proc.drain_and_stop()
 
 
 if __name__ == "__main__":

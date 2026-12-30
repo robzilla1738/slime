@@ -4,7 +4,8 @@
 use slime_replay::compact_ring::CompactRingWriter;
 use slime_replay::mini_json::{parse as parse_json, Json};
 use slime_replay::observability::{
-    derive_telemetry, load_recording_archive, verify_telemetry_isolation, ObservabilityConfig,
+    derive_telemetry, load_recording_archive, scan_raw_telemetry_bytes, verify_telemetry_isolation,
+    ObservabilityConfig,
 };
 use slime_replay::profiler::{
     profile_report, verify_change, AllocEntry, CacheEntry, CauseKind, GpuEntry, LockEntry,
@@ -302,4 +303,102 @@ fn profiler_is_exact_deterministic_and_identifies_20_planted_slow_spots() {
     let verified = verify_change(&before, &after, CauseKind::LockContention);
     assert_eq!(verified.verdict, "improved");
     assert!(verified.reduction_pct > 90.0);
+
+    // Same-view sibling regression must be detected.
+    let regressed_after = profile_report(&ProfileTrace {
+        workload: "w09_sibling_regress".into(),
+        source: "trace".into(),
+        total_wall_ns: 120_000_000,
+        request_count: 100,
+        storage_io_ns: 10_000_000,
+        locks: after.trace.locks.clone(),
+        time: vec![TimeEntry { name: "hot".into(), calls: 10, inclusive_ns: 90_000_000, exclusive_ns: 90_000_000, max_ns: 10_000_000 }],
+        ..Default::default()
+    });
+    let before_with_time = profile_report(&ProfileTrace {
+        time: vec![TimeEntry { name: "hot".into(), calls: 10, inclusive_ns: 5_000_000, exclusive_ns: 5_000_000, max_ns: 1_000_000 }],
+        ..cases[8].0.clone()
+    });
+    let reg = verify_change(&before_with_time, &regressed_after, CauseKind::LockContention);
+    assert_eq!(reg.verdict, "regressed");
+    assert!(reg.regressed_views.iter().any(|v| v == "time"));
+}
+
+#[test]
+fn observability_round2_traceparent_pii_isolation_and_error_tokens() {
+    let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let ssn = "123-45-6789";
+    let pan = "4111-1111-1111-1111";
+    let email = "alice@example.com";
+
+    let mut archive = RequestArchive::new(RequestHeader::default());
+    archive.events = vec![
+        ev(
+            1,
+            RunEventKind::RequestStart,
+            "req-tp",
+            1_000_000,
+            Json::obj([
+                ("op", Json::s("sandbox.exec")),
+                ("traceparent", Json::s(tp)),
+                ("tenant_id", Json::s("t1")),
+                ("outcome", Json::s("deferred")),
+                ("error", Json::Bool(false)),
+                ("note", Json::s(format!("ssn={ssn} pan={pan} email={email}"))),
+            ]),
+        ),
+        ev(
+            2,
+            RunEventKind::ResponseSent,
+            "req-tp",
+            250_000_000,
+            Json::obj([
+                ("op", Json::s("sandbox.done")),
+                ("tenant_id", Json::s("t1")),
+                ("duration_ms", Json::Uint(249)),
+                ("outcome", Json::s("override_ok")),
+            ]),
+        ),
+    ];
+    let cfg = ObservabilityConfig {
+        service_name: "svc".to_owned(),
+        max_tenant_cardinality: 1,
+        ..ObservabilityConfig::default()
+    };
+    let tel = derive_telemetry(&archive, &cfg);
+    let root = tel.spans.iter().find(|s| s.kind == "SERVER").expect("root span");
+    assert_eq!(root.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(root.parent_span_id, "00f067aa0ba902b7");
+    assert_eq!(root.end_ns, 250_000_000);
+    assert_eq!(tel.metrics.request_errors_total, 0);
+    assert!(tel.to_openmetrics().contains("slime_effect_duration_ms_total"));
+
+    let iso = verify_telemetry_isolation(
+        &tel,
+        &[("t1".to_owned(), "T1_CANARY".to_owned())],
+        &[ssn.to_owned(), pan.to_owned(), email.to_owned()],
+    );
+    assert!(iso.ok, "unexpected leaks: {:?}", iso);
+
+    // Raw scanner must catch cross-tenant canary inside OTLP JSON.
+    let raw_otlp = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"name":"leak","attributes":[{"key":"slime.tenant_id","value":{"stringValue":"alpha"}},{"key":"note","value":{"stringValue":"BRAVO_CANARY_88"}}]}]}]}]}"#;
+    let raw_report = scan_raw_telemetry_bytes(
+        raw_otlp.as_bytes(),
+        &[],
+        &[("bravo".to_owned(), "BRAVO_CANARY_88".to_owned())],
+    );
+    assert!(!raw_report.ok);
+
+    // Interleaved profiler durations + "sandbox" must NOT classify as storage_io.
+    let mut interleaved = RequestArchive::new(RequestHeader::default());
+    interleaved.events = vec![
+        ev(1, RunEventKind::CapCall, "a", 1_000_000, Json::obj([("op", Json::s("sandbox.run"))])),
+        ev(2, RunEventKind::CapCall, "b", 2_000_000, Json::obj([("op", Json::s("feedback.log"))])),
+        ev(3, RunEventKind::CapCall, "a", 51_000_000, Json::obj([("op", Json::s("sandbox.end"))])),
+        ev(4, RunEventKind::CapCall, "b", 7_000_000, Json::obj([("op", Json::s("feedback.end"))])),
+    ];
+    let pt = ProfileTrace::from_request_archive(&interleaved, "interleaved");
+    assert_eq!(pt.storage_io_ns, 0);
+    let run_entry = pt.time.iter().find(|t| t.name == "sandbox.run").expect("sandbox.run");
+    assert_eq!(run_entry.exclusive_ns, 50_000_000);
 }

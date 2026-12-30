@@ -33,7 +33,8 @@ export async function start(port = 0, delay = 0) {
   const http = createServer((req, res) => {
     requestsTotal++;
     const tp = req.headers.traceparent;
-    if (typeof tp === "string" && /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/.test(tp)) {
+    const tpMatch = typeof tp === "string" && /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/.exec(tp);
+    if (tpMatch && !/^0+$/.test(tpMatch[1]) && !/^0+$/.test(tpMatch[2])) {
       res.setHeader("traceparent", tp);
     }
     const url = new URL(req.url, "http://localhost");

@@ -113,6 +113,32 @@ bash tools/check_docs_codeblocks.sh
 
 Cleanup: `rm -rf target .slime` -> `CLEANED_MAC_SLOT18`.
 
+## Round 2 Defect Fixes & Mac Slot #21 Verification (`#1485`, `#1486`, `#1488`)
+
+All 10 Round 1 defects (and P2 notes) were fixed at root cause:
+- **`tools/dist/service_bundle.py`**: strict validation on `--service`, `--version`, `--port` (`1..=65535`), and `--compatible`; raw-byte leak scanning across **all** files (including extensionless `Containerfile`/`bin/*`, `xoxb-`, `Bearer `, SSN, dashed PAN, `sk_live_[A-Za-z0-9_-]{8,}`, `ghp_[A-Za-z0-9_-]{16,}`); `verify_bundle` validates `artifact_sha256`, `config_schema_sha256`, and every `manifest["files"]` entry (`sha256` + `bytes` + exact set); `switch_pointer` blocks path traversal and enforces `manifest.version == target` and `compatible_versions`; `adapter.mjs` adds `init()` and returns `readiness()=503` while draining.
+- **`tools/dist/service_supervisor.py`**: replaces undrained `PIPE`s with `tempfile.TemporaryFile()` sink (zero 64 KiB deadlock); deterministic jittered backoff; `start()`/`roll_version()` stop unready `new` cleanly on failure.
+- **`apps/order_service/ops/{config,provider,telemetry,topology,ops.test}.mjs` + `apps/relay/server.mjs`**: rejects `port: 0`, `port: true`, `SLIME_PORT=""`; `RequestDrivenProvider.readiness()` returns `503` when draining; redacts `name`, `requestId`, `tenantId`, and raw `log()` fields; private unbucketed owner tracking fixes `_other` false positives while scanning `spans`/`logs`/`recordings`/`metrics` including untagged records; records spans, error metrics, and `recordingRef`s on all early rejections (`400`/`404`/`413`/`503`); separates read vs write storage lag; caps edge POST body at `16 KiB` (`413` with `connection: close`, without premature `req.destroy()`); awaits in-flight requests on `edge.drain()` and `v1.drain()` during roll; rejects all-zero `traceparent` IDs in Relay.
+- **`crates/slime-replay/src/{observability,profiler}.rs` + `packages/ops/src/lib.slime`**: strict 55-char W3C `traceparent` extraction; inline SSN/PAN/email scrub plus sanitization of `request_id`/`tenant_id`/`op`/`code.*`/`recording_path`; private raw-tenant tracking and encoded canary scans across all 5 surfaces plus `scan_raw_telemetry_bytes` for OTLP/Chrome/OpenMetrics/JSONL; whole-token `is_error_event` (ignoring `"deferred"`/`"override"`/`"error": false`); `recording_ref` attrs on child and root OTLP spans; `slime_tenant_errors_total` and `slime_effect_duration_ms_total`; non-double-counted `end_ns`; interleaved profiler durations, token-boundary storage match (excludes `"sandbox"`/`"feedback"`), `retry_wait_ns` wall fallback, and `"time"` + same-view sibling regressions in `verify_change`; overflow-safe `decide_restart` and `slow_request_ms == 0` rejection in `packages/ops`.
+
+Verified results:
+```sh
+node --test apps/order_service/ops/ops.test.mjs          # 5/5 pass (300.69 ms)
+python3 -m unittest -v tools/dist/test_y05_ops.py        # 9/9 pass (1.068 s, 0 ResourceWarnings)
+python3 -m unittest -v tools/dist/test_p08_dist.py       # 5/5 pass (0.033 s)
+node --check apps/relay/server.mjs                       # exit 0
+git diff --check                                         # clean
+
+# Mac Slot #21 (rustc 1.100.1, LLVM 23.1.8, CARGO_BUILD_JOBS=2 nice -n 10):
+cargo test --locked --offline -p slime-replay --test y05_observability_and_profiler  # 4/4 pass (0.03s)
+cargo test --locked --offline -p slime-cli --test y05_observe_cli                    # 1/1 pass (3.00s)
+diff -u .../observe/{help.txt,json.txt} <(slime observe ...)                         # OBSERVE_GOLDENS_EXACT_MATCH
+target/debug/slime check packages/ops                                                # ok (0 errors)
+target/debug/slime test packages/ops/src/lib.slime                                   # 3/3 pass (21.46 ms)
+cargo clippy --locked --offline -p slime-replay -p slime-cli --no-deps --all-targets -- -D warnings -A clippy::manual_is_multiple_of -A clippy::collapsible_match  # 0 warnings, 0 errors
+rm -rf target .slime                                                                 # CLEANED_MAC_SLOT21
+```
+
 ## Open Items & Honest Disclosures
 
 - **Live native `<1%` recording overhead (Raised Bar #1):** offline derivation from recordings adds `0.00%` runtime overhead, but quiet-host paired `<1%` live native recording overhead across workloads remains open (inherited from `T02`: shared VM jitter, `SLMRNG01` ring sizing, and explicit `--record` opt-in). Also note the JS proof harness in `apps/order_service/ops/topology.mjs` shows `+18.20%` median on 15 us/req lookups and `+10.08%` median on local APFS SQLite writes (`-27.28%..+33.73%` spread).
