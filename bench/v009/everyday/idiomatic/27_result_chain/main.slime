@@ -1,0 +1,62 @@
+@copy
+enum ConfigErr {
+    EmptyHost,
+    BadPort,
+    TimeoutRange,
+}
+
+struct NetConfig {
+    host: String,
+    port: u32,
+    timeout_ms: u32,
+}
+
+fn validate_host(raw: str) -> Result<String, ConfigErr> {
+    let t = raw.trim()
+    if t.len() == 0usize { return Err(ConfigErr.EmptyHost) }
+    Ok(String.from(t))
+}
+
+fn validate_port(raw: str) -> Result<u32, ConfigErr> {
+    let p = match raw.parse.<u32>() {
+        Ok(v) => v,
+        Err(_) => { return Err(ConfigErr.BadPort) }
+    }
+    if p == 0u32 || p > 65535u32 { return Err(ConfigErr.BadPort) }
+    Ok(p)
+}
+
+fn validate_timeout(ms: u32) -> Result<u32, ConfigErr> {
+    if ms < 50u32 || ms > 60000u32 { return Err(ConfigErr.TimeoutRange) }
+    Ok(ms)
+}
+
+fn build_config(host: str, port: str, timeout_ms: u32) -> Result<NetConfig, ConfigErr> {
+    let h = validate_host(host)?
+    let p = validate_port(port)?
+    let t = validate_timeout(timeout_ms)?
+    Ok(NetConfig { host: h, port: p, timeout_ms: t })
+}
+
+fn describe(res: Result<NetConfig, ConfigErr>) {
+    match res {
+        Ok(c) => {
+            print("ok:")
+            print(c.host)
+            print(":")
+            print(c.port)
+            print(":")
+            println(c.timeout_ms)
+        }
+        Err(ConfigErr.EmptyHost) => println("err:empty_host"),
+        Err(ConfigErr.BadPort) => println("err:bad_port"),
+        Err(ConfigErr.TimeoutRange) => println("err:timeout_range"),
+    }
+}
+
+pub fn main() {
+    describe(build_config(" example.com ", "443", 5000u32))
+    describe(build_config("   ", "443", 5000u32))
+    describe(build_config("example.com", "99999", 5000u32))
+    describe(build_config("example.com", "80", 10u32))
+}

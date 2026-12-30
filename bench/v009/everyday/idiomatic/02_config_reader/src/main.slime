@@ -1,0 +1,35 @@
+fn parse_config(text: str) -> Map<String, String> {
+    let mut cfg: Map<String, String> = Map.new()
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.len() == 0usize || line.starts_with("#") {
+            continue
+        }
+        if let Some((k, v)) = line.split_once("=") {
+            cfg.insert(String.from(k.trim()), String.from(v.trim()))
+        }
+    }
+    cfg
+}
+
+pub fn main() uses { Fs } {
+    let bytes = match Fs.read_bytes("config.ini") {
+        Ok(b) => b,
+        Err(e) => {
+            println("read_err={e}")
+            return
+        }
+    }
+    let text = match str.from_utf8(bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => {
+            println("utf8_err")
+            return
+        }
+    }
+    let cfg = parse_config(text)
+    let host = match cfg.get("host") { Some(v) => v, None => "localhost" }
+    let port = match cfg.get("port") { Some(v) => v, None => "8080" }
+    let mode = match cfg.get("mode") { Some(v) => v, None => "dev" }
+    println("host={host} port={port} mode={mode}")
+}

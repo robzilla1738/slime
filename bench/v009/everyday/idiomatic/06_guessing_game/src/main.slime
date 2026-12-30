@@ -1,0 +1,19 @@
+pub fn main() {
+    let secret = 37
+    let guesses = [50, 25, 40, 35, 37, 99]
+    let mut attempts = 0
+    let mut won = false
+
+    for g in guesses {
+        if won { continue }
+        attempts += 1
+        if g < secret {
+            println("guess {g}: too low")
+        } else if g > secret {
+            println("guess {g}: too high")
+        } else {
+            println("guess {g}: correct in {attempts} tries")
+            won = true
+        }
+    }
+}

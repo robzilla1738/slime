@@ -1,0 +1,37 @@
+enum CalcErr {
+    DivByZero,
+    BadOp,
+}
+
+fn eval(a: i64, op: str, b: i64) -> Result<i64, CalcErr> {
+    if op == "+" { Ok(a + b) }
+    else if op == "-" { Ok(a - b) }
+    else if op == "*" { Ok(a * b) }
+    else if op == "/" {
+        if b == 0i64 { Err(CalcErr.DivByZero) } else { Ok(a / b) }
+    } else {
+        Err(CalcErr.BadOp)
+    }
+}
+
+fn run_line(expr: str) {
+    let mut parts = expr.split(" ")
+    let Some(a_s) = parts.next() else { println("err"); return }
+    let Some(op) = parts.next() else { println("err"); return }
+    let Some(b_s) = parts.next() else { println("err"); return }
+    let Ok(a) = a_s.parse.<i64>() else { println("err"); return }
+    let Ok(b) = b_s.parse.<i64>() else { println("err"); return }
+    match eval(a, op, b) {
+        Ok(v) => println(v),
+        Err(CalcErr.DivByZero) => println("div_zero"),
+        Err(CalcErr.BadOp) => println("bad_op"),
+    }
+}
+
+pub fn main() {
+    run_line("12 + 30")
+    run_line("50 - 8")
+    run_line("6 * 7")
+    run_line("84 / 2")
+    run_line("10 / 0")
+}

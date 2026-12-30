@@ -116,6 +116,28 @@ pub const RAND_SLIME: &str = include_str!("../../../std/rand.slime");
 pub const A11Y_SLIME: &str = include_str!("../../../std/a11y.slime");
 /// Layer 2 checked generational graph built on `table<T>`, `Id<T>`, `Map<Id<T>, V>`, and `Set<Id<T>>`.
 pub const GRAPH_SLIME: &str = include_str!("../../../std/graph.slime");
+/// Layer 1 freestanding `@no_alloc` keyed SipHash-2-4 deterministic hash.
+pub const HASH_SLIME: &str = include_str!("../../../std/hash.slime");
+/// Layer 2 key-sorted balanced AA-tree `OrderedMap<K, V>`.
+pub const ORDERED_MAP_SLIME: &str = include_str!("../../../std/ordered_map.slime");
+/// Layer 2 inline-8 small vector `SmallVec8<T>` spilling to `Vec<T>`.
+pub const SMALLVEC_SLIME: &str = include_str!("../../../std/smallvec.slime");
+/// Layer 2 compact word-packed `BitSet`.
+pub const BITSET_SLIME: &str = include_str!("../../../std/bitset.slime");
+/// Layer 2 generational `SlotMap<T>` with ABA-safe `SlotKey`.
+pub const SLOTMAP_SLIME: &str = include_str!("../../../std/slotmap.slime");
+/// Layer 2 runtime-capacity fixed circular buffer `Ring<T>`.
+pub const RING_SLIME: &str = include_str!("../../../std/ring.slime");
+/// Layer 2 deterministic SipHash-backed string `Interner` and `Symbol`.
+pub const INTERNER_SLIME: &str = include_str!("../../../std/interner.slime");
+/// Layer 2 portable and OS-flavor path operations including non-Unicode `OsPath`.
+pub const PATH_SLIME: &str = include_str!("../../../std/path.slime");
+/// Layer 1 freestanding `@no_alloc` civil calendar, RFC 3339, offsets, and monotonic time.
+pub const TIME_SLIME: &str = include_str!("../../../std/time.slime");
+/// Layer 2 terminal ANSI colors, `NO_COLOR` detection, stripping, and CSI key decoder.
+pub const TERM_SLIME: &str = include_str!("../../../std/term.slime");
+/// Layer 2 pure-Slime CRC-32, Adler-32, DEFLATE, zlib, and gzip codec.
+pub const COMPRESS_SLIME: &str = include_str!("../../../std/compress.slime");
 
 /// All bundled Slime standard library modules in canonical order.
 pub const ALL_MODULES: &[StdModule] = &[
@@ -374,6 +396,94 @@ pub const ALL_MODULES: &[StdModule] = &[
         edition: Edition::V04,
         source: GRAPH_SLIME,
         source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/graph.no_tests.slime")),
+    },
+    StdModule {
+        name: "hash",
+        path: "std/hash.slime",
+        layer: StdLayer::Freestanding,
+        edition: Edition::V04,
+        source: HASH_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/hash.no_tests.slime")),
+    },
+    StdModule {
+        name: "ordered_map",
+        path: "std/ordered_map.slime",
+        layer: StdLayer::Collections,
+        edition: Edition::V04,
+        source: ORDERED_MAP_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/ordered_map.no_tests.slime")),
+    },
+    StdModule {
+        name: "smallvec",
+        path: "std/smallvec.slime",
+        layer: StdLayer::Collections,
+        edition: Edition::V04,
+        source: SMALLVEC_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/smallvec.no_tests.slime")),
+    },
+    StdModule {
+        name: "bitset",
+        path: "std/bitset.slime",
+        layer: StdLayer::Collections,
+        edition: Edition::V04,
+        source: BITSET_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/bitset.no_tests.slime")),
+    },
+    StdModule {
+        name: "slotmap",
+        path: "std/slotmap.slime",
+        layer: StdLayer::Collections,
+        edition: Edition::V04,
+        source: SLOTMAP_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/slotmap.no_tests.slime")),
+    },
+    StdModule {
+        name: "ring",
+        path: "std/ring.slime",
+        layer: StdLayer::Collections,
+        edition: Edition::V04,
+        source: RING_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/ring.no_tests.slime")),
+    },
+    StdModule {
+        name: "interner",
+        path: "std/interner.slime",
+        layer: StdLayer::Collections,
+        edition: Edition::V04,
+        source: INTERNER_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/interner.no_tests.slime")),
+    },
+    StdModule {
+        name: "path",
+        path: "std/path.slime",
+        layer: StdLayer::Collections,
+        edition: Edition::V04,
+        source: PATH_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/path.no_tests.slime")),
+    },
+    StdModule {
+        name: "time",
+        path: "std/time.slime",
+        layer: StdLayer::Freestanding,
+        edition: Edition::V04,
+        source: TIME_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/time.no_tests.slime")),
+    },
+    StdModule {
+        name: "term",
+        path: "std/term.slime",
+        layer: StdLayer::Collections,
+        edition: Edition::V04,
+        source: TERM_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/term.no_tests.slime")),
+    },
+    StdModule {
+        name: "compress",
+        path: "std/compress.slime",
+        layer: StdLayer::Collections,
+        edition: Edition::V04,
+        source: COMPRESS_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/compress.no_tests.slime")),
     },
 ];
 

@@ -1,0 +1,14 @@
+pub fn main() {
+    let nums = [-3, 0, 2, 5, 4, -8, 6, 7, 10]
+    let sum_sq = nums
+        .iter()
+        .filter(|x| x > 0 && x % 2 == 0)
+        .map(|x| x * x)
+        .fold(0, |acc, x| acc + x)
+    let count_pos = nums
+        .iter()
+        .filter(|x| x > 0)
+        .fold(0, |acc, _x| acc + 1)
+    println(sum_sq)
+    println(count_pos)
+}

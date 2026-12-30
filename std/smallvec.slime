@@ -1,0 +1,182 @@
+//! Layer 2 inline-8 small vector `SmallVec8<T>` (`T: Copy`).
+//!
+//! Stores up to 8 elements inline on the stack with zero heap allocations.
+//! Pushing the 9th element lazily allocates and spills once into `Vec<T>`,
+//! continuing with standard doubling growth. Deterministic index order `0..len`.
+//! Complexity: `push`/`pop`/`get`/`set`/`swap_remove` O(1) amortized; spill O(8).
+
+pub struct SmallVec8<T> {
+    inline: [T; 8],
+    heap: Option<Vec<T>>,
+    inline_len: usize,
+}
+
+@no_alloc
+pub fn smallvec_new<T: Copy>(fill: T) -> SmallVec8<T> {
+    SmallVec8 {
+        inline: [fill; 8],
+        heap: None,
+        inline_len: 0usize,
+    }
+}
+
+@no_alloc
+pub fn smallvec_len<T: Copy>(v: SmallVec8<T>) -> usize {
+    match v.heap {
+        Some(h) => h.len()
+        None => v.inline_len
+    }
+}
+
+@no_alloc
+pub fn smallvec_is_empty<T: Copy>(v: SmallVec8<T>) -> bool {
+    smallvec_len(v) == 0usize
+}
+
+@no_alloc
+pub fn smallvec_is_spilled<T: Copy>(v: SmallVec8<T>) -> bool {
+    match v.heap {
+        Some(_) => true
+        None => false
+    }
+}
+
+@no_alloc
+pub fn smallvec_get<T: Copy>(v: SmallVec8<T>, index: usize) -> Option<T> {
+    match v.heap {
+        Some(h) => h.get(index)
+        None => if index < v.inline_len { Some(v.inline[index]) } else { None }
+    }
+}
+
+@no_alloc
+pub fn smallvec_set<T: Copy>(mut v: SmallVec8<T>, index: usize, value: T) -> bool {
+    match replace(mut v.heap, take None) {
+        Some(mut h) => {
+            let ok = if index < h.len() {
+                h[index] = value
+                true
+            } else {
+                false
+            }
+            v.heap = Some(h)
+            ok
+        }
+        None => {
+            if index >= v.inline_len {
+                return false
+            }
+            v.inline[index] = value
+            true
+        }
+    }
+}
+
+pub fn smallvec_push<T: Copy>(mut v: SmallVec8<T>, value: T) {
+    match replace(mut v.heap, take None) {
+        Some(mut h) => {
+            h.push(value)
+            v.heap = Some(h)
+        }
+        None => {
+            if v.inline_len < 8usize {
+                v.inline[v.inline_len] = value
+                v.inline_len += 1usize
+                return
+            }
+            let mut h: Vec<T> = Vec.with_capacity(16usize)
+            let mut i = 0usize
+            while i < 8usize {
+                h.push(v.inline[i])
+                i += 1usize
+            }
+            h.push(value)
+            v.inline_len = 0usize
+            v.heap = Some(h)
+        }
+    }
+}
+
+@no_alloc
+pub fn smallvec_pop<T: Copy>(mut v: SmallVec8<T>) -> Option<T> {
+    match replace(mut v.heap, take None) {
+        Some(mut h) => {
+            let out = h.pop()
+            v.heap = Some(h)
+            out
+        }
+        None => {
+            if v.inline_len == 0usize {
+                return None
+            }
+            v.inline_len -= 1usize
+            Some(v.inline[v.inline_len])
+        }
+    }
+}
+
+@no_alloc
+pub fn smallvec_swap_remove<T: Copy>(mut v: SmallVec8<T>, index: usize) -> Option<T> {
+    match replace(mut v.heap, take None) {
+        Some(mut h) => {
+            let out = if index < h.len() { h.swap_remove(index) } else { None }
+            v.heap = Some(h)
+            out
+        }
+        None => {
+            if index >= v.inline_len {
+                return None
+            }
+            let removed = v.inline[index]
+            v.inline_len -= 1usize
+            if index < v.inline_len {
+                v.inline[index] = v.inline[v.inline_len]
+            }
+            Some(removed)
+        }
+    }
+}
+
+@no_alloc
+pub fn smallvec_clear<T: Copy>(mut v: SmallVec8<T>) {
+    match replace(mut v.heap, take None) {
+        Some(mut h) => {
+            h.clear()
+            v.heap = Some(h)
+        }
+        None => {
+            v.inline_len = 0usize
+        }
+    }
+}
+
+pub fn smallvec_to_vec<T: Copy>(v: SmallVec8<T>) -> Vec<T> {
+    let n = smallvec_len(v)
+    let mut out: Vec<T> = Vec.with_capacity(n)
+    let mut i = 0usize
+    while i < n {
+        if let Some(item) = smallvec_get(v, i) {
+            out.push(item)
+        }
+        i += 1usize
+    }
+    out
+}
+
+test "smallvec stays inline up to 8 and spills cleanly" {
+    let mut v = smallvec_new(0)
+    for i in 0..8 {
+        smallvec_push(mut v, i * 10)
+    }
+    assert !smallvec_is_spilled(v)
+    assert smallvec_len(v) == 8usize
+    assert smallvec_swap_remove(mut v, 1usize) == Some(10)
+    assert smallvec_get(v, 1usize) == Some(70)
+    smallvec_push(mut v, 80)
+    smallvec_push(mut v, 90)
+    assert smallvec_is_spilled(v)
+    assert smallvec_len(v) == 9usize
+    assert smallvec_pop(mut v) == Some(90)
+    let all = smallvec_to_vec(v)
+    assert all.len() == 8usize && all[0usize] == 0 && all[7usize] == 80
+}

@@ -19,7 +19,7 @@ impl<'m> Vm<'m> {
             } => {
                 let add = self.eval_operand(frame_idx, additional, *span)?;
                 let n = as_u32(&add, *span)?;
-                let did_alloc = self.with_table_mut(frame_idx, table, *span, |t| Ok(t.reserve(n)))?;
+                let did_alloc = self.with_table_mut(frame_idx, table, *span, |t| t.reserve(n))?;
                 if did_alloc {
                     self.alloc_count += 1;
                 }

@@ -1,0 +1,433 @@
+//! Layer 2 portable and OS-flavor path operations including non-Unicode `OsPath`.
+//!
+//! Portable subset: pure manipulation over `PathFlavor.Posix` and
+//! `PathFlavor.Windows` without ambient filesystem access. `OsPath` stores raw
+//! `Vec<u8>` so non-UTF-8 OS filenames round-trip losslessly; `to_str` validates
+//! UTF-8 and `to_string_lossy` replaces invalid sequences with U+FFFD.
+
+@copy
+pub enum PathFlavor {
+    Posix,
+    Windows,
+}
+
+@copy
+pub enum PathError {
+    ContainsNul,
+    AbsoluteOverride,
+    EscapesRoot,
+}
+
+pub struct OsPath {
+    bytes: Vec<u8>,
+}
+
+fn is_sep(b: u8, flavor: PathFlavor) -> bool {
+    match flavor {
+        PathFlavor.Posix => b == 47u8
+        PathFlavor.Windows => b == 47u8 || b == 92u8
+    }
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_win_drive(b: [u8]) -> bool {
+    b.len() >= 2usize && is_ascii_alpha(b[0usize]) && b[1usize] == 58u8
+}
+
+pub fn has_nul(b: [u8]) -> bool {
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] == 0u8 {
+            return true
+        }
+        i += 1usize
+    }
+    false
+}
+
+fn is_win_root_or_drive_rel(b: [u8]) -> bool {
+    b.len() > 0usize && (is_sep(b[0usize], PathFlavor.Windows) || is_win_drive(b))
+}
+
+fn is_override_bytes(b: [u8], flavor: PathFlavor) -> bool {
+    match flavor {
+        PathFlavor.Posix => is_absolute_bytes(b, flavor)
+        PathFlavor.Windows => is_win_root_or_drive_rel(b)
+    }
+}
+
+/// Returns the byte length of the path root prefix that `normalize` / `parent` must preserve.
+fn root_prefix_len(b: [u8], flavor: PathFlavor) -> usize {
+    if b.len() == 0usize {
+        return 0usize
+    }
+    match flavor {
+        PathFlavor.Posix => if b[0usize] == 47u8 { 1usize } else { 0usize }
+        PathFlavor.Windows => {
+            if is_win_drive(b) {
+                if b.len() >= 3usize && is_sep(b[2usize], flavor) { 3usize } else { 2usize }
+            } else if b.len() >= 2usize && is_sep(b[0usize], flavor) && is_sep(b[1usize], flavor) {
+                let mut i = 2usize
+                while i < b.len() && is_sep(b[i], flavor) { i += 1usize }
+                while i < b.len() && !is_sep(b[i], flavor) { i += 1usize }
+                while i < b.len() && is_sep(b[i], flavor) { i += 1usize }
+                while i < b.len() && !is_sep(b[i], flavor) { i += 1usize }
+                if i < b.len() && is_sep(b[i], flavor) { i + 1usize } else { i }
+            } else if is_sep(b[0usize], flavor) {
+                1usize
+            } else {
+                0usize
+            }
+        }
+    }
+}
+
+pub fn is_absolute_bytes(b: [u8], flavor: PathFlavor) -> bool {
+    if b.len() == 0usize {
+        return false
+    }
+    match flavor {
+        PathFlavor.Posix => b[0usize] == 47u8
+        PathFlavor.Windows => {
+            (b.len() >= 2usize && is_sep(b[0usize], flavor) && is_sep(b[1usize], flavor)) ||
+                (b.len() >= 3usize && is_win_drive(b) && is_sep(b[2usize], flavor))
+        }
+    }
+}
+
+fn push_bytes(mut dst: Vec<u8>, src: [u8]) {
+    let mut i = 0usize
+    while i < src.len() {
+        dst.push(src[i])
+        i += 1usize
+    }
+}
+
+fn bytes_eq_lit(b: [u8], start: usize, end: usize, lit: str) -> bool {
+    let lb = lit.as_bytes()
+    if end - start != lb.len() {
+        return false
+    }
+    let mut i = 0usize
+    while i < lb.len() {
+        if b[start + i] != lb[i] {
+            return false
+        }
+        i += 1usize
+    }
+    true
+}
+
+impl OsPath {
+    pub fn from_bytes(raw: [u8]) -> OsPath {
+        let mut v: Vec<u8> = Vec.with_capacity(raw.len())
+        push_bytes(mut v, raw)
+        OsPath { bytes: v }
+    }
+
+    pub fn from_str(s: str) -> OsPath {
+        OsPath.from_bytes(s.as_bytes())
+    }
+
+    @no_alloc
+    pub fn as_bytes(self) -> [u8] from self {
+        self.bytes.as_slice()
+    }
+
+    @no_alloc
+    pub fn len(self) -> usize {
+        self.bytes.len()
+    }
+
+    @no_alloc
+    pub fn has_nul(self) -> bool {
+        has_nul(self.bytes.as_slice())
+    }
+
+    fn decode_utf8(self, lossy: bool) -> Result<String, str> {
+        let b = self.bytes.as_slice()
+        let n = b.len()
+        let mut out = String.with_capacity(n)
+        let mut i = 0usize
+        while i < n {
+            let b0 = b[i].to_u32()
+            if b0 < 0x80u32 {
+                let _ = out.push_scalar(b0)
+                i += 1usize
+            } else if b0 >= 0xc2u32 && b0 <= 0xdfu32 && i + 1usize < n && (b[i + 1usize] & 0xc0u8) == 0x80u8 {
+                let cp = ((b0 & 0x1fu32) << 6u32) | (b[i + 1usize].to_u32() & 0x3fu32)
+                let _ = out.push_scalar(cp)
+                i += 2usize
+            } else if b0 >= 0xe0u32 && b0 <= 0xefu32 && i + 2usize < n &&
+                (b[i + 1usize] & 0xc0u8) == 0x80u8 && (b[i + 2usize] & 0xc0u8) == 0x80u8 {
+                let cp = ((b0 & 0x0fu32) << 12u32) |
+                    ((b[i + 1usize].to_u32() & 0x3fu32) << 6u32) |
+                    (b[i + 2usize].to_u32() & 0x3fu32)
+                if cp >= 0x800u32 && !(cp >= 0xd800u32 && cp <= 0xdfffu32) {
+                    let _ = out.push_scalar(cp)
+                    i += 3usize
+                } else if lossy {
+                    let _ = out.push_scalar(0xfffdu32)
+                    i += 1usize
+                } else {
+                    return Err("invalid UTF-8")
+                }
+            } else if b0 >= 0xf0u32 && b0 <= 0xf4u32 && i + 3usize < n &&
+                (b[i + 1usize] & 0xc0u8) == 0x80u8 &&
+                (b[i + 2usize] & 0xc0u8) == 0x80u8 &&
+                (b[i + 3usize] & 0xc0u8) == 0x80u8 {
+                let cp = ((b0 & 0x07u32) << 18u32) |
+                    ((b[i + 1usize].to_u32() & 0x3fu32) << 12u32) |
+                    ((b[i + 2usize].to_u32() & 0x3fu32) << 6u32) |
+                    (b[i + 3usize].to_u32() & 0x3fu32)
+                if cp >= 0x10000u32 && cp <= 0x10ffffu32 {
+                    let _ = out.push_scalar(cp)
+                    i += 4usize
+                } else if lossy {
+                    let _ = out.push_scalar(0xfffdu32)
+                    i += 1usize
+                } else {
+                    return Err("invalid UTF-8")
+                }
+            } else if lossy {
+                let _ = out.push_scalar(0xfffdu32)
+                i += 1usize
+            } else {
+                return Err("invalid UTF-8")
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn to_str(self) -> Result<String, str> {
+        self.decode_utf8(false)
+    }
+
+    /// Replaces invalid UTF-8 byte sequences with U+FFFD (`\xef\xbf\xbd`).
+    pub fn to_string_lossy(self) -> String {
+        match self.decode_utf8(true) {
+            Ok(s) => s
+            Err(_) => String.new()
+        }
+    }
+
+    pub fn join(self, child: [u8], flavor: PathFlavor) -> OsPath {
+        if child.len() == 0usize {
+            return OsPath.from_bytes(self.bytes.as_slice())
+        }
+        if is_override_bytes(child, flavor) || self.bytes.len() == 0usize {
+            return OsPath.from_bytes(child)
+        }
+        let mut out: Vec<u8> = Vec.with_capacity(self.bytes.len() + 1usize + child.len())
+        push_bytes(mut out, self.bytes.as_slice())
+        if !is_sep(out[out.len() - 1usize], flavor) {
+            let sep = match flavor { PathFlavor.Posix => 47u8, PathFlavor.Windows => 92u8 }
+            out.push(sep)
+        }
+        push_bytes(mut out, child)
+        OsPath { bytes: out }
+    }
+
+    /// Joins `rel` under root `self`, rejecting NUL bytes, absolute paths, and `..` escape.
+    pub fn join_checked(self, rel: [u8], flavor: PathFlavor) -> Result<OsPath, PathError> {
+        if has_nul(self.bytes.as_slice()) || has_nul(rel) {
+            return Err(PathError.ContainsNul)
+        }
+        if is_override_bytes(rel, flavor) {
+            return Err(PathError.AbsoluteOverride)
+        }
+        let mut depth = 0i64
+        let mut norm: Vec<(usize, usize)> = Vec.new()
+        let mut i = 0usize
+        while i < rel.len() {
+            while i < rel.len() && is_sep(rel[i], flavor) { i += 1usize }
+            let start = i
+            while i < rel.len() && !is_sep(rel[i], flavor) { i += 1usize }
+            if i == start || bytes_eq_lit(rel, start, i, ".") {
+                continue
+            }
+            if bytes_eq_lit(rel, start, i, "..") {
+                if depth == 0i64 {
+                    return Err(PathError.EscapesRoot)
+                }
+                depth -= 1i64
+                let _ = norm.pop()
+            } else {
+                depth += 1i64
+                norm.push((start, i))
+            }
+        }
+        let sep = match flavor { PathFlavor.Posix => 47u8, PathFlavor.Windows => 92u8 }
+        let mut out: Vec<u8> = Vec.with_capacity(self.bytes.len() + 1usize + rel.len())
+        push_bytes(mut out, self.bytes.as_slice())
+        let mut k = 0usize
+        while k < norm.len() {
+            let (s, e) = norm[k]
+            if out.len() > 0usize && !is_sep(out[out.len() - 1usize], flavor) {
+                out.push(sep)
+            }
+            push_bytes(mut out, rel[s..e])
+            k += 1usize
+        }
+        Ok(OsPath { bytes: out })
+    }
+
+    pub fn normalize(self, flavor: PathFlavor) -> OsPath {
+        let b = self.bytes.as_slice()
+        let sep = match flavor { PathFlavor.Posix => 47u8, PathFlavor.Windows => 92u8 }
+        let mut start_idx = 0usize
+        let mut abs = false
+        let mut prefix: Vec<u8> = Vec.new()
+        let root_len = root_prefix_len(b, flavor)
+        if flavor == PathFlavor.Windows && is_win_drive(b) {
+            prefix.push(b[0usize])
+            prefix.push(b[1usize])
+            start_idx = 2usize
+            if root_len == 3usize {
+                prefix.push(92u8)
+                abs = true
+                start_idx = 3usize
+            }
+        } else if flavor == PathFlavor.Windows && b.len() >= 2usize && is_sep(b[0usize], flavor) && is_sep(b[1usize], flavor) {
+            abs = true
+            prefix.push(92u8)
+            prefix.push(92u8)
+            let mut p = 2usize
+            while p < b.len() && is_sep(b[p], flavor) { p += 1usize }
+            let srv_start = p
+            while p < b.len() && !is_sep(b[p], flavor) { p += 1usize }
+            push_bytes(mut prefix, b[srv_start..p])
+            while p < b.len() && is_sep(b[p], flavor) { p += 1usize }
+            let sh_start = p
+            while p < b.len() && !is_sep(b[p], flavor) { p += 1usize }
+            if p > sh_start {
+                prefix.push(92u8)
+                push_bytes(mut prefix, b[sh_start..p])
+            }
+            if p < b.len() && is_sep(b[p], flavor) {
+                prefix.push(92u8)
+                p += 1usize
+            }
+            start_idx = p
+        } else if root_len == 1usize {
+            abs = true
+            prefix.push(sep)
+            start_idx = 1usize
+        }
+        let mut segs: Vec<(usize, usize)> = Vec.new()
+        let mut i = start_idx
+        while i < b.len() {
+            while i < b.len() && is_sep(b[i], flavor) { i += 1usize }
+            let s = i
+            while i < b.len() && !is_sep(b[i], flavor) { i += 1usize }
+            if i == s || bytes_eq_lit(b, s, i, ".") {
+                continue
+            }
+            if bytes_eq_lit(b, s, i, "..") {
+                if segs.len() > 0usize {
+                    let (ps, pe) = segs[segs.len() - 1usize]
+                    if !bytes_eq_lit(b, ps, pe, "..") {
+                        let _ = segs.pop()
+                    } else if !abs {
+                        segs.push((s, i))
+                    }
+                } else if !abs {
+                    segs.push((s, i))
+                }
+            } else {
+                segs.push((s, i))
+            }
+        }
+        let mut out = prefix
+        let mut k = 0usize
+        while k < segs.len() {
+            if k > 0usize {
+                out.push(sep)
+            }
+            let (s, e) = segs[k]
+            push_bytes(mut out, b[s..e])
+            k += 1usize
+        }
+        if out.len() == 0usize {
+            out.push(46u8)
+        }
+        OsPath { bytes: out }
+    }
+
+    pub fn file_name(self, flavor: PathFlavor) -> Option<OsPath> {
+        let b = self.bytes.as_slice()
+        let mut end = b.len()
+        while end > 0usize && is_sep(b[end - 1usize], flavor) {
+            end -= 1usize
+        }
+        if end == 0usize {
+            return None
+        }
+        let mut start = end
+        while start > 0usize && !is_sep(b[start - 1usize], flavor) {
+            start -= 1usize
+        }
+        if bytes_eq_lit(b, start, end, ".") || bytes_eq_lit(b, start, end, "..") {
+            return None
+        }
+        Some(OsPath.from_bytes(b[start..end]))
+    }
+
+    pub fn parent(self, flavor: PathFlavor) -> Option<OsPath> {
+        let b = self.bytes.as_slice()
+        let min_len = root_prefix_len(b, flavor)
+        let mut end = b.len()
+        while end > min_len && is_sep(b[end - 1usize], flavor) {
+            end -= 1usize
+        }
+        if end <= min_len {
+            return None
+        }
+        while end > min_len && !is_sep(b[end - 1usize], flavor) {
+            end -= 1usize
+        }
+        while end > min_len && is_sep(b[end - 1usize], flavor) {
+            end -= 1usize
+        }
+        Some(OsPath.from_bytes(b[0usize..end]))
+    }
+
+    pub fn extension(self, flavor: PathFlavor) -> Option<OsPath> {
+        let Some(name) = self.file_name(flavor) else { return None }
+        let nb = name.as_bytes()
+        let mut i = nb.len()
+        while i > 0usize {
+            i -= 1usize
+            if nb[i] == 46u8 {
+                if i == 0usize {
+                    return None
+                }
+                return Some(OsPath.from_bytes(nb[i + 1usize..nb.len()]))
+            }
+        }
+        None
+    }
+}
+
+test "ospath preserves non-unicode bytes and guards root escapes" {
+    let raw: [u8; 6] = [102u8, 111u8, 111u8, 95u8, 0xffu8, 0xfeu8]
+    let p = OsPath.from_bytes(raw.as_slice())
+    assert p.as_bytes().len() == 6usize
+    assert p.to_str().is_err()
+    assert p.to_string_lossy().len() == 10usize
+
+    let root = OsPath.from_str("/srv/data")
+    assert root.join_checked("../etc/passwd".as_bytes(), PathFlavor.Posix).is_err()
+    assert root.join_checked("/abs".as_bytes(), PathFlavor.Posix).is_err()
+    assert root.join_checked("a\0b".as_bytes(), PathFlavor.Posix).is_err()
+    let Ok(ok) = root.join_checked("sub/../notes/a.txt".as_bytes(), PathFlavor.Posix) else {
+        assert false
+        return
+    }
+    assert ok.to_str().unwrap().as_str() == "/srv/data/notes/a.txt"
+    assert ok.extension(PathFlavor.Posix).unwrap().to_str().unwrap().as_str() == "txt"
+    assert OsPath.from_str("C:\\a\\b\\..\\c.slime").normalize(PathFlavor.Windows).to_str().unwrap().as_str() == "C:\\a\\c.slime"
+}
