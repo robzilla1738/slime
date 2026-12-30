@@ -625,6 +625,33 @@
   }
  },
  "active": {
+  "P08": {
+   "agent": "p08-builder",
+   "branch": "v0.1.0/work/P08-build-for-the-machine-the-user-names",
+   "commit": "a20f2bacb336dfc2ee622e3069c06e14914cb843",
+   "evidence": "docs/v0.1.0/evidence/orders/P08/README.md",
+   "returned": "PR #174 R1 review caught 6 concrete P1 defects (Xtensa aliases bypass P08_PLANNED_TARGET; canonical_arch_os_env drift on wasm; build_graph skips validate_link_mode; Rust BLAKE3 vs Python SHA-256 + empty nodes + case-sensitive feature + alias digest mismatch; C:\\Users\\ JSON-escape bypass; runtime_objects drops clang envs) plus P2 polish items",
+   "since": "2026-12-30T21:22:36Z",
+   "submitted": "2026-12-30T21:44:32Z",
+   "until": "2026-12-31T09:49:41Z",
+   "writes": [
+    "crates/slime-cli/src/commands/build/mod.rs",
+    "crates/slime-cli/src/native_output",
+    "crates/slime-cli/src/native_output.rs",
+    "crates/slime-cli/tests/p08_repro_provenance.rs",
+    "crates/slime-llvm/src/driver.rs",
+    "crates/slime-llvm/src/lib.rs",
+    "crates/slime-llvm/src/runtime/driver/discovery.rs",
+    "crates/slime-llvm/src/runtime/driver/wasm.rs",
+    "crates/slime-llvm/src/targets",
+    "crates/slime-llvm/tests/p08_targets.rs",
+    "docs/v0.1.0/evidence/orders/P08",
+    "tools/dist/build_graph.py",
+    "tools/dist/package_toolchain.sh",
+    "tools/dist/target_descriptors.py",
+    "tools/dist/test_p08_dist.py"
+   ]
+  },
   "V02": {
    "agent": "v02-builder",
    "branch": "v0.1.0/work/V02-beat-c-where-the-compiler-knows-more",
@@ -954,31 +981,6 @@
   }
  },
  "review": {
-  "P08": {
-   "agent": "p08-builder",
-   "branch": "v0.1.0/work/P08-build-for-the-machine-the-user-names",
-   "commit": "a20f2bacb336dfc2ee622e3069c06e14914cb843",
-   "evidence": "docs/v0.1.0/evidence/orders/P08/README.md",
-   "since": "2026-12-30T21:22:36Z",
-   "submitted": "2026-12-30T21:44:32Z",
-   "writes": [
-    "crates/slime-cli/src/commands/build/mod.rs",
-    "crates/slime-cli/src/native_output",
-    "crates/slime-cli/src/native_output.rs",
-    "crates/slime-cli/tests/p08_repro_provenance.rs",
-    "crates/slime-llvm/src/driver.rs",
-    "crates/slime-llvm/src/lib.rs",
-    "crates/slime-llvm/src/runtime/driver/discovery.rs",
-    "crates/slime-llvm/src/runtime/driver/wasm.rs",
-    "crates/slime-llvm/src/targets",
-    "crates/slime-llvm/tests/p08_targets.rs",
-    "docs/v0.1.0/evidence/orders/P08",
-    "tools/dist/build_graph.py",
-    "tools/dist/package_toolchain.sh",
-    "tools/dist/target_descriptors.py",
-    "tools/dist/test_p08_dist.py"
-   ]
-  },
   "W07": {
    "agent": "w07-builder",
    "branch": "v0.1.0/work/W07-update-a-running-program",
