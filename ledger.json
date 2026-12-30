@@ -578,8 +578,9 @@
    "agent": "l11-builder",
    "branch": "v0.1.0/work/L11-make-allocation-an-explicit-choice",
    "since": "2026-12-30T10:58:28Z",
-   "until": "2026-12-30T23:05:06Z",
+   "until": "2026-12-30T23:08:05Z",
    "writes": [
+    "crates/slime-cranelift/src/iter/table.rs",
     "crates/slime-db/src/costs.rs",
     "crates/slime-interop/src/cost_report.rs",
     "crates/slime-interop/src/lib.rs",
