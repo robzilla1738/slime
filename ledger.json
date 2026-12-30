@@ -520,6 +520,23 @@
     "std/utf8.slime"
    ]
   },
+  "D05": {
+   "agent": "d05-builder",
+   "branch": "v0.1.0/work/D05-safe-cryptography-by-default",
+   "commit": "f8e2c4bf9b11bda187d5421f2b7d7226b7ee118f",
+   "evidence": "docs/v0.1.0/evidence/orders/D05/README.md",
+   "returned": "Round 2 review at 4f2b7a6fe98d3109596be54e1cd0e95c0d551cb9 (PR #103; ledger submit f8e2c4bf) verified all 14 Round 1 fixes clean (10/11 in d05_review_secret_adversarial; C ASan+UBSan PASS incl. SIZE_MAX and nonce overlap; pure-Slime 13/13 incl. all 3 Ed25519 small-order rejections; NonceGen E0407; VM/JIT/native 255/255/255; h08 2/2; 13/13 SHA-256 OK; zero /Users/), but reproduced 5 concrete defects (4 in d05_review_round2_adversarial.rs + 1 consumer E0221): (1) Secret.declassify_ciphertext(p.ct) in calls.rs:514-517 uses place_root_local and wipes unrelated sibling secret field p.secret (if p.secret == 42i32 got []); (2) Secret.declassify_ct_bit (calls.rs:290-294,376-378; t13_t20_t21.rs:340-345) has no branch_depth==0 check, no &1u8 mask, and no audit/trust restriction \u2014 arbitrary full secret byte declassified inside if pub_cond got []; (3) inline a.as_slice()[0usize] drops DIRECT element taint (if/div got []) unlike let sl = a.as_slice(); (4) String.push_str(s.expose_secret()) drops taint (Record.emit(buf.as_str()) got []); (5) real path-dep consumer [dependencies] crypto = { path = 'std/crypto' } fails with two E0221 errors because std/crypto/native/*.c sits inside the non-trusted std/crypto package root (split native/ outside std/crypto/ \u2014 avoid runtime/ to keep C01's 42,009 ratchet intact).",
+   "since": "2026-12-30T12:36:41Z",
+   "submitted": "2026-12-30T13:51:25Z",
+   "until": "2026-12-31T01:58:02Z",
+   "writes": [
+    "crates/slime-check/src/calls/methods.rs",
+    "crates/slime-check/src/checker/incremental.rs",
+    "crates/slime-check/src/secret",
+    "crates/slime-lower/src/t13_t20_t21.rs",
+    "std/crypto"
+   ]
+  },
   "D07": {
    "agent": "d07-builder",
    "branch": "v0.1.0/work/D07-let-types-clean-up-after-themselves",
@@ -749,22 +766,6 @@
   }
  },
  "review": {
-  "D05": {
-   "agent": "d05-builder",
-   "branch": "v0.1.0/work/D05-safe-cryptography-by-default",
-   "commit": "f8e2c4bf9b11bda187d5421f2b7d7226b7ee118f",
-   "evidence": "docs/v0.1.0/evidence/orders/D05/README.md",
-   "returned": "Round 1 blind adversarial review at fa9bc24ca58c62b4ad3748180d17e2e6f0d131de (PR #103) reproduced 14 verified defects across slime_crypto_openssl.c (3), std/crypto/src/lib.slime (2), and crates/slime-check/src/secret/ (9). Native C: (1) ASan stack-overflow OOB write in slime_crypto_hkdf_expand calling OPENSSL_cleanse(out, out_len) when out_len > 8160; (2) slime_crypto_aead_seal/open omit nonce overlap check against out_sealed/out_pt; (3) ed25519_is_small_order mislabels canonical order-8 NEG_C7/NEG_C7_SIGN as non-canonical and omits explicit order-2 ec..ff. Pure Slime: (4) ed_is_small_order omits 26e8..05, 26e8..85, and ec..ff \u2014 live slime test ACCEPTED forged Ed25519 sig pk=R=26e8..05 S=0 msg=[4u8]; (5) NonceGen derives @copy causing silent nonce reuse (g1.next()==g2.next()). Secret checker (9/11 failing in d05_review_secret_adversarial.rs): (6) FormatString drops taint to PUBLIC and Console.eprintln bypasses E0338; (7) struct copy (let q = p) loses field_taint bypassing E0335/E0336/E0337/E0338; (8) array copy and slice range drop DIRECT element taint bypassing E0336 on if/div; (9) interprocedural slice element return drops DIRECT bypassing E0336 on div; (10) Vec.push (mutating collection methods) drops element taint bypassing E0335/E0336/E0338; (11) closure mutating captured local loses taint when locals restored; (12) Option/Result branching methods (unwrap_or/is_some/etc.) bypass E0336; (13) bodyless extern c functions silently accept exposed secrets (empty FnSummary); (14) aead_seal_into key taint propagates to ciphertext mut out causing E0338 on File.write contrary to E0338 help text. All passing KAT/timing/parity/doc/verify checks recorded on board.",
-   "since": "2026-12-30T12:36:41Z",
-   "submitted": "2026-12-30T13:51:25Z",
-   "writes": [
-    "crates/slime-check/src/calls/methods.rs",
-    "crates/slime-check/src/checker/incremental.rs",
-    "crates/slime-check/src/secret",
-    "crates/slime-lower/src/t13_t20_t21.rs",
-    "std/crypto"
-   ]
-  },
   "G06": {
    "agent": "g06-builder",
    "branch": "v0.1.0/work/G06-ship-real-native-and-browser-gpu-executi",
