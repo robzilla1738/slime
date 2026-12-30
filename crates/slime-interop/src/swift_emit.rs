@@ -136,11 +136,13 @@ pub fn emit_swift_wrapper(
         module.name
     );
     let _ = writeln!(out, "import Foundation");
+    let _ = writeln!(out, "#if canImport(Darwin)\nimport Darwin\n#elseif canImport(Glibc)\nimport Glibc\n#endif");
     let _ = writeln!(out, "import {cmod}");
     let _ = writeln!(out);
 
-    // Core math value types.
+    // Core math value types and ABI v1 lifecycle support.
     emit_math_types(&mut out, cmod);
+    emit_lifecycle_support(&mut out, module);
 
     // Empty / scalar error wrapper types when Result<_, E> uses non-Error payloads.
     let mut needs_empty_err = false;
@@ -582,6 +584,149 @@ fn emit_math_types(out: &mut String, cmod: &str) {
          \x20   }}\n\
          }}\n"
     );
+}
+
+fn emit_lifecycle_support(out: &mut String, module: &ExportModule) {
+    let _ = writeln!(
+        out,
+        "public struct SlimeAbiError: Error, Equatable, Sendable {{\n\
+         \x20   public var code: Int32\n\
+         \x20   public var trapCode: Int32\n\
+         \x20   public var domain: UInt32\n\
+         \x20   public var requiredLen: UInt64\n\
+         \x20   public var message: String\n\
+         \x20   public init(code: Int32 = 0, trapCode: Int32 = 0, domain: UInt32 = 0, requiredLen: UInt64 = 0, message: String = \"\") {{\n\
+         \x20       self.code = code; self.trapCode = trapCode; self.domain = domain; self.requiredLen = requiredLen; self.message = message\n\
+         \x20   }}\n\
+         }}\n\
+         public struct SlimeCallerBuffer: Equatable, @unchecked Sendable {{\n\
+         \x20   public var ptr: UnsafeMutablePointer<UInt8>?\n\
+         \x20   public var cap: Int\n\
+         \x20   public var len: Int\n\
+         \x20   public var align: Int\n\
+         \x20   public init(ptr: UnsafeMutablePointer<UInt8>?, cap: Int, len: Int = 0, align: Int = 1) {{\n\
+         \x20       self.ptr = ptr; self.cap = cap; self.len = len; self.align = align\n\
+         \x20   }}\n\
+         }}\n\
+         public struct SlimeOwnedBuffer: Equatable, @unchecked Sendable {{\n\
+         \x20   public var ptr: UnsafeMutablePointer<UInt8>?\n\
+         \x20   public var len: Int\n\
+         \x20   public var cap: Int\n\
+         \x20   public var align: Int\n\
+         \x20   public var ownerId: UInt64\n\
+         \x20   public var freed: Bool\n\
+         \x20   public init(ptr: UnsafeMutablePointer<UInt8>?, len: Int, cap: Int, align: Int = 1, ownerId: UInt64 = 0, freed: Bool = false) {{\n\
+         \x20       self.ptr = ptr; self.len = len; self.cap = cap; self.align = align; self.ownerId = ownerId; self.freed = freed\n\
+         \x20   }}\n\
+         }}\n\
+         public final class SlimeCancelToken: @unchecked Sendable {{\n\
+         \x20   private let lock = NSLock()\n\
+         \x20   private var _cancelled = false\n\
+         \x20   public init() {{}}\n\
+         \x20   public func cancel() {{ lock.lock(); _cancelled = true; lock.unlock() }}\n\
+         \x20   public var isCancelled: Bool {{ lock.lock(); defer {{ lock.unlock() }}; return _cancelled }}\n\
+         \x20   public func throwIfCancelled() throws {{\n\
+         \x20       if isCancelled {{ throw SlimeAbiError(code: 13, message: \"operation cancelled\") }}\n\
+         \x20   }}\n\
+         }}\n\
+         public final class SlimeRetainedBuffer: @unchecked Sendable {{\n\
+         \x20   private let lock = NSLock()\n\
+         \x20   private var active = true\n\
+         \x20   private var onRelease: (() -> Void)?\n\
+         \x20   public let byteCount: Int\n\
+         \x20   public init(byteCount: Int, onRelease: @escaping () -> Void) {{\n\
+         \x20       self.byteCount = byteCount\n\
+         \x20       self.onRelease = onRelease\n\
+         \x20   }}\n\
+         \x20   public var isActive: Bool {{ lock.lock(); defer {{ lock.unlock() }}; return active }}\n\
+         \x20   public func release() {{\n\
+         \x20       lock.lock()\n\
+         \x20       guard active else {{ lock.unlock(); return }}\n\
+         \x20       active = false\n\
+         \x20       let cb = onRelease\n\
+         \x20       onRelease = nil\n\
+         \x20       lock.unlock()\n\
+         \x20       cb?()\n\
+         \x20   }}\n\
+         \x20   deinit {{ release() }}\n\
+         }}\n\
+         public struct SlimeThreadAffinity: Sendable {{\n\
+         \x20   public let ownerToken: UInt64\n\
+         \x20   public init() {{\n\
+         \x20       self.ownerToken = SlimeThreadAffinity.currentToken()\n\
+         \x20   }}\n\
+         \x20   public static func currentToken() -> UInt64 {{\n\
+         \x20       #if canImport(Darwin)\n\
+         \x20       return UInt64(bitPattern: Int64(Int(bitPattern: pthread_self())))\n\
+         \x20       #elseif canImport(Glibc)\n\
+         \x20       return UInt64(pthread_self())\n\
+         \x20       #else\n\
+         \x20       return 0\n\
+         \x20       #endif\n\
+         \x20   }}\n\
+         \x20   public var isOwnerThread: Bool {{ Self.currentToken() == ownerToken }}\n\
+         \x20   public func check() throws {{\n\
+         \x20       if !isOwnerThread {{ throw SlimeAbiError(code: 1, message: \"thread affinity violation\") }}\n\
+         \x20   }}\n\
+         }}\n"
+    );
+    let mut emitted_env = BTreeSet::new();
+    let mut scan = |ty: &AbiType| {
+        if matches!(ty, AbiType::Callback { .. } | AbiType::AsyncCompletion { .. }) {
+            let name = format!("Slime{}", module.mangle_type_name(ty));
+            if emitted_env.insert(name.clone()) {
+                match ty {
+                    AbiType::Callback { thread_safe, reentrant, .. } => {
+                        let _ = writeln!(
+                            out,
+                            "public final class {name}: @unchecked Sendable {{\n\
+                             \x20   public static let threadSafe: Bool = {thread_safe}\n\
+                             \x20   public static let reentrantAllowed: Bool = {reentrant}\n\
+                             \x20   private let lock = NSLock()\n\
+                             \x20   private var dropped = false\n\
+                             \x20   private var dropCtx: (() -> Void)?\n\
+                             \x20   public init(dropCtx: (() -> Void)? = nil) {{ self.dropCtx = dropCtx }}\n\
+                             \x20   public func drop() {{\n\
+                             \x20       lock.lock(); guard !dropped else {{ lock.unlock(); return }}; dropped = true; let d = dropCtx; dropCtx = nil; lock.unlock(); d?()\n\
+                             \x20   }}\n\
+                             \x20   deinit {{ drop() }}\n\
+                             }}"
+                        );
+                    }
+                    AbiType::AsyncCompletion { .. } => {
+                        let _ = writeln!(
+                            out,
+                            "public final class {name}: @unchecked Sendable {{\n\
+                             \x20   private let lock = NSLock()\n\
+                             \x20   private var done = false\n\
+                             \x20   public let cancelToken: SlimeCancelToken?\n\
+                             \x20   private var onComplete: ((SlimeAbiError?, Data) -> Void)?\n\
+                             \x20   private var dropCtx: (() -> Void)?\n\
+                             \x20   public init(cancelToken: SlimeCancelToken? = nil, onComplete: @escaping (SlimeAbiError?, Data) -> Void, dropCtx: (() -> Void)? = nil) {{\n\
+                             \x20       self.cancelToken = cancelToken; self.onComplete = onComplete; self.dropCtx = dropCtx\n\
+                             \x20   }}\n\
+                             \x20   public func complete(error: SlimeAbiError? = nil, data: Data = Data()) {{\n\
+                             \x20       lock.lock(); guard !done else {{ lock.unlock(); return }}; done = true\n\
+                             \x20       let cb = onComplete; let d = dropCtx; onComplete = nil; dropCtx = nil; let cancelled = cancelToken?.isCancelled ?? false; lock.unlock()\n\
+                             \x20       if cancelled {{ cb?(SlimeAbiError(code: 13, message: \"cancelled\"), Data()) }} else {{ cb?(error, data) }}\n\
+                             \x20       d?()\n\
+                             \x20   }}\n\
+                             \x20   deinit {{ complete(error: SlimeAbiError(code: 13, message: \"dropped\")) }}\n\
+                             }}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+    for f in &module.functions {
+        for p in &f.params {
+            scan(&p.ty);
+        }
+        scan(&f.ret);
+    }
+    let _ = writeln!(out);
 }
 
 fn emit_helper_converters(module: &ExportModule, cmod: &str, mod_pascal: &str, out: &mut String) {
@@ -1179,10 +1324,10 @@ fn swift_type_name(module: &ExportModule, ty: &AbiType) -> String {
             format!("Result<{}, {err_ty}>", swift_type_name(module, ok))
         }
         AbiType::Callback { .. }
-        | AbiType::AsyncCompletion { .. }
-        | AbiType::CallerBuffer
-        | AbiType::OwnedBuffer
-        | AbiType::AbiError => format!("Slime{}", module.mangle_type_name(ty)),
+        | AbiType::AsyncCompletion { .. } => format!("Slime{}", module.mangle_type_name(ty)),
+        AbiType::CallerBuffer => "SlimeCallerBuffer".to_owned(),
+        AbiType::OwnedBuffer => "SlimeOwnedBuffer".to_owned(),
+        AbiType::AbiError => "SlimeAbiError".to_owned(),
     }
 }
 
