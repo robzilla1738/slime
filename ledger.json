@@ -638,25 +638,6 @@
    "since": "2026-12-30T22:02:46Z",
    "until": "2026-12-31T10:02:46Z"
   },
-  "V02": {
-   "agent": "v02-builder",
-   "branch": "v0.1.0/work/V02-beat-c-where-the-compiler-knows-more",
-   "since": "2026-12-30T20:40:17Z",
-   "until": "2026-12-31T08:40:17Z",
-   "writes": [
-    "bench/v02_kernels",
-    "crates/slime-llvm/src/calls/abi.rs",
-    "crates/slime-llvm/src/calls/function.rs",
-    "crates/slime-llvm/src/facts",
-    "crates/slime-llvm/src/ops/module.rs",
-    "crates/slime-llvm/src/ops/place.rs",
-    "crates/slime-llvm/src/ops/table_gen.rs",
-    "crates/slime-llvm/tests/v02_proved_facts.rs",
-    "crates/slime-mir/src/passes",
-    "crates/slime-mir/tests/v02_proved_passes.rs",
-    "docs/v0.1.0/evidence/orders/V02"
-   ]
-  },
   "X02": {
    "agent": "x02-builder",
    "branch": "v0.1.0/work/X02-make-notes-a-reference-desktop-app",
@@ -988,5 +969,27 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "V02": {
+   "agent": "v02-builder",
+   "branch": "v0.1.0/work/V02-beat-c-where-the-compiler-knows-more",
+   "commit": "8f6b45f2fd7aadef1f359fbfe90b13821dfc0e7d",
+   "evidence": "docs/v0.1.0/evidence/orders/V02/README.md",
+   "since": "2026-12-30T20:40:17Z",
+   "submitted": "2026-12-30T22:21:37Z",
+   "writes": [
+    "bench/v02_kernels",
+    "crates/slime-llvm/src/calls/abi.rs",
+    "crates/slime-llvm/src/calls/function.rs",
+    "crates/slime-llvm/src/facts",
+    "crates/slime-llvm/src/ops/module.rs",
+    "crates/slime-llvm/src/ops/place.rs",
+    "crates/slime-llvm/src/ops/table_gen.rs",
+    "crates/slime-llvm/tests/v02_proved_facts.rs",
+    "crates/slime-mir/src/passes",
+    "crates/slime-mir/tests/v02_proved_passes.rs",
+    "docs/v0.1.0/evidence/orders/V02"
+   ]
+  }
+ }
 }
