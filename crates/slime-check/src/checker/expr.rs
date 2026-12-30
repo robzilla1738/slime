@@ -238,24 +238,61 @@ impl Checker<'_> {
                                     if !self.tctx.unify(&err, &ret_err) {
                                         let ez = self.tctx.resolve(&err);
                                         let rz = self.tctx.resolve(&ret_err);
-                                        if let Some(from_id) = t10::find_from_impl(self.hir, &rz, &ez) {
-                                            self.try_from_impls.insert(expr.id, from_id);
-                                        } else {
-                                            self.diagnostics.push(
-                                                Diagnostic::error(format!(
-                                                    "`?` cannot convert error type `{}` to `{}`",
+                                        match t10::resolve_from_impl(
+                                            self.hir,
+                                            &rz,
+                                            &ez,
+                                            &self.active_type_param_bounds,
+                                        ) {
+                                            t10::FromResolution::Unique {
+                                                fn_id, impl_args, ..
+                                            } => {
+                                                self.try_from_impls.insert(expr.id, fn_id);
+                                                if !impl_args.is_empty() {
+                                                    self.call_type_args.insert(expr.id, impl_args);
+                                                }
+                                            }
+                                            t10::FromResolution::Ambiguous(cands) => {
+                                                let mut diag = Diagnostic::error(format!(
+                                                    "`?` conversion from `{}` to `{}` is ambiguous",
                                                     err.display(self.hir),
-                                                    ret_err.display(self.hir)
+                                                    ret_err.display(self.hir),
                                                 ))
-                                                .with_code("E0313")
-                                                .with_primary(expr.span, "incompatible error type")
-                                                .with_help(format!(
-                                                    "implement `From` for `{}` with `fn from(e: {}) -> {}`",
-                                                    rz.display(self.hir),
-                                                    ez.display(self.hir),
-                                                    rz.display(self.hir),
-                                                )),
-                                            );
+                                                .with_code("E0317")
+                                                .with_primary(
+                                                    expr.span,
+                                                    "multiple `From` implementations match",
+                                                );
+                                                for (tid, _, sp) in cands {
+                                                    let tname = self
+                                                        .hir
+                                                        .traits
+                                                        .get(&tid)
+                                                        .map_or("From", |t| t.name.as_str());
+                                                    diag = diag.with_secondary(
+                                                        sp,
+                                                        format!("candidate from trait `{tname}`"),
+                                                    );
+                                                }
+                                                self.diagnostics.push(diag);
+                                            }
+                                            t10::FromResolution::None => {
+                                                self.diagnostics.push(
+                                                    Diagnostic::error(format!(
+                                                        "`?` cannot convert error type `{}` to `{}`",
+                                                        err.display(self.hir),
+                                                        ret_err.display(self.hir)
+                                                    ))
+                                                    .with_code("E0313")
+                                                    .with_primary(expr.span, "incompatible error type")
+                                                    .with_help(format!(
+                                                        "implement `From` for `{}` with `fn from(e: {}) -> {}`",
+                                                        rz.display(self.hir),
+                                                        ez.display(self.hir),
+                                                        rz.display(self.hir),
+                                                    )),
+                                                );
+                                            }
                                         }
                                     }
                                 }

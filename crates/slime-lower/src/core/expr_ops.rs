@@ -689,7 +689,60 @@ impl<'a> MirLowerCtx<'a> {
                     .as_deref()
                     .and_then(|m| m.get(&expr.id))
                 {
-                    if let Some(from_fid) = self.lookup_func(&from_did) {
+                    let from_fid = if let Some(type_args) = self
+                        .check
+                        .call_type_args
+                        .get(&expr.id)
+                        .filter(|args| !args.is_empty())
+                        .map(|args| {
+                            args.iter()
+                                .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
+                                .collect::<Vec<_>>()
+                        })
+                    {
+                        self.hir.fns.get(&from_did).cloned().map(|hfn| {
+                            let raw_err_ty = self.module.enums[eid.index()].variants
+                                [err_tag as usize]
+                                .payload
+                                .first()
+                                .cloned()
+                                .unwrap_or(Type::Unit);
+                            let param_ty = match hfn.params.first().map(|p| p.mode) {
+                                Some(ParamMode::Mut)
+                                    if !matches!(raw_err_ty, Type::Ref { .. }) =>
+                                {
+                                    Type::Ref {
+                                        mutable: true,
+                                        inner: Box::new(raw_err_ty),
+                                    }
+                                }
+                                Some(ParamMode::Read)
+                                    if !self.module.is_type_copy(&raw_err_ty)
+                                        && !matches!(raw_err_ty, Type::Ref { .. })
+                                        && (matches!(raw_err_ty, Type::Struct(_))
+                                            || self.module.is_type_linear(&raw_err_ty)
+                                            || (matches!(raw_err_ty, Type::Enum(_))
+                                                && self.module.type_needs_drop(&raw_err_ty))) =>
+                                {
+                                    Type::Ref {
+                                        mutable: false,
+                                        inner: Box::new(raw_err_ty),
+                                    }
+                                }
+                                _ => raw_err_ty,
+                            };
+                            let dst_ty = self.module.enums[ret_eid.index()].variants
+                                [err_tag as usize]
+                                .payload
+                                .first()
+                                .cloned()
+                                .unwrap_or(Type::Unit);
+                            self.monomorphize_fn(&hfn, &[param_ty], dst_ty, &[], type_args, false)
+                        })
+                    } else {
+                        self.lookup_func(&from_did)
+                    };
+                    if let Some(from_fid) = from_fid {
                         let dst_ty = self.module.functions[from_fid.index()].ret_ty.clone();
                         let arg_op = if let Some(Type::Ref { mutable, inner }) = self
                             .module
@@ -719,6 +772,16 @@ impl<'a> MirLowerCtx<'a> {
                         bc.cur_block = c_next;
                         self.read_place_op(&bc.func, Place::local(c_tmp))
                     } else {
+                        let src = SrcSpan::new(
+                            slime_diagnostics::FileId(expr.span.file.0),
+                            expr.span.start,
+                            expr.span.end,
+                        );
+                        self.diagnostics.push(
+                            Diagnostic::error("failed to lower `From` conversion for `?`")
+                                .with_code("E0313")
+                                .with_primary(src, "resolved `From::from` implementation is missing"),
+                        );
                         raw_err
                     }
                 } else {
