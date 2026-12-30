@@ -288,13 +288,13 @@ def main() -> int:
                     c = ((c << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if (c & 0x80000000) else (c << 1) & 0xFFFFFFFF
             return c
         head_pkt = b"OpusHead" + bytes([1, 2, 0, 0]) + struct.pack("<I", 48000) + b"\x00\x00\x00"
-        def make_ogg(pay: bytes, segs: list[int], serial: int = 1, seq: int = 0) -> bytes:
-            hdr = bytearray(b"OggS\x00\x00" + struct.pack("<QIII", 0, serial, seq, 0) + bytes([len(segs)]) + bytes(segs))
+        def make_ogg(pay: bytes, segs: list[int], serial: int = 1, seq: int = 0, hdr_type: int = 0) -> bytes:
+            hdr = bytearray(b"OggS\x00" + bytes([hdr_type]) + struct.pack("<QIII", 0, serial, seq, 0) + bytes([len(segs)]) + bytes(segs))
             page = bytes(hdr) + pay
             c = ogg_crc(page)
             hdr[22:26] = struct.pack("<I", c)
             return bytes(hdr) + pay
-        p0 = make_ogg(head_pkt, [len(head_pkt)], seq=0)
+        p0 = make_ogg(head_pkt, [len(head_pkt)], seq=0, hdr_type=0x02)
         tags_pkt = b"OpusTags" + b"\x00" * 8
         p1 = make_ogg(tags_pkt, [len(tags_pkt)], seq=1)
         p2 = make_ogg(b"\x00" * 255, [255], seq=2)
