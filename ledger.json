@@ -226,6 +226,12 @@
   }
  },
  "active": {
+  "H10": {
+   "agent": "willow",
+   "branch": "v0.1.0/work/H10-split-the-native-backend",
+   "since": "2026-12-30T01:11:12Z",
+   "until": "2026-12-30T13:11:12Z"
+  },
   "H13": {
    "agent": "birch",
    "branch": "v0.1.0/work/H13-split-the-command-line-tool",
