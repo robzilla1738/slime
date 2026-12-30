@@ -269,29 +269,15 @@
    "open": "MISSED TARGET: Frozen 2% check latency: Dispatch 16.67 ms exceeds 15.6468 ms cap; Shop 25.205 ms exceeds 21.4302 ms cap",
    "reviewer": "r19_prep",
    "second": "r18_second_review"
+  },
+  "R19": {
+   "at": "2026-12-30T00:42:55Z",
+   "author": "quartz",
+   "commit": "279ba0aeb9bb461408acb07e11bd06f0d552888d",
+   "evidence": "docs/v0.1.0/evidence/orders/R19/README.md",
+   "open": "a Mac run of the repaired base. Hosted Mac runners cover most of it",
+   "reviewer": "cedar"
   }
  },
- "review": {
-  "R19": {
-   "agent": "quartz",
-   "branch": "v0.1.0/work/R19-freeze-a-trustworthy-integration-base",
-   "commit": "24f6a8fd1290a6e00cf11fd80385a68c2d0cd187",
-   "evidence": "docs/v0.1.0/evidence/orders/R19/README.md",
-   "returned": "crates/slime-io/src/os.rs OsFs::sync opens the path read+write on every platform; on Unix this regresses syncing a read-only file (previously File::open plus fsync succeeded, now PermissionDenied). Keep read+write only on Windows (cfg(windows)) and File::open on Unix. Independent test crates/slime-io/tests/r19_cedar_readonly_sync.rs fails on 815d4929 with PermissionDenied on macOS. Also the evidence says no test was skipped, but linked_dynamic_symbols_survive_stripping_without_duplicate_charges is now #[cfg(unix)] and does not run on Windows; port it or record that skip explicitly in the ledger.",
-   "since": "2026-12-29T18:48:25Z",
-   "submitted": "2026-12-30T00:41:24Z",
-   "writes": [
-    ".gitattributes",
-    ".github/workflows",
-    "HANDOFF.md",
-    "apps/slime_importer/clients/web_client.mjs",
-    "crates",
-    "docs/v0.1.0/baseline.json",
-    "runtime",
-    "tools/ci.sh",
-    "tools/ci_result.mjs",
-    "tools/tests/ci_result.test.mjs"
-   ]
-  }
- }
+ "review": {}
 }
