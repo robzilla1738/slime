@@ -951,4 +951,9 @@ fn round2_probe_spoof_ptx_reflection_naga_and_f16() {
     );
     let f16_bundle = compile_gpu_module(&f16_mod, &BackendLimits::default(), &CompileOptions::with_features(GpuFeatureFlags::HALF_FLOAT)).unwrap();
     assert!(f16_bundle.shaders.wgsl.contains("quantizeToF16"));
+    let f16_col = &f16_bundle.manifest.storage_columns[0];
+    assert_eq!(f16_col.elem_type, "f16");
+    assert_eq!((f16_col.elem_size, f16_col.elem_align, f16_col.elem_stride), (4, 4, 4));
+    let f16_ptx = emit_ptx(&f16_mod, "sm_80").unwrap();
+    assert!(f16_ptx.contains(", 2;"), "native PTX .f16 must retain 2-byte stride:\n{f16_ptx}");
 }

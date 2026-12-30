@@ -140,12 +140,14 @@ fn ptx_ty_for_type(ty: &GpuType) -> &'static str {
 
 fn ptx_elem_bytes(module: &GpuModule, ty: &GpuType) -> u32 {
     match ty {
-        GpuType::RuntimeArray { elem } | GpuType::Array { elem, .. } => {
-            compute_type_layout(module, elem, LayoutRule::Std430)
+        GpuType::RuntimeArray { elem } | GpuType::Array { elem, .. } => match elem.as_ref() {
+            // Direct PTX emits native 2-byte `.f16` storage rather than Naga's 4-byte fallback.
+            GpuType::Scalar(s) | GpuType::Atomic(s) => s.byte_size(),
+            other => compute_type_layout(module, other, LayoutRule::Std430)
                 .ok()
                 .and_then(|l| l.size)
-                .unwrap_or(4)
-        }
+                .unwrap_or(4),
+        },
         GpuType::Scalar(s) | GpuType::Atomic(s) => s.byte_size(),
         _ => 4,
     }

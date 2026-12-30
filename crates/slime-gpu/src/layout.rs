@@ -118,11 +118,16 @@ fn compute_type_layout_inner(
             align: s.byte_size().max(4),
             stride: None,
         }),
-        GpuType::Scalar(s) => Ok(TypeLayout {
-            size: Some(s.byte_size()),
-            align: s.byte_size().max(2),
-            stride: None,
-        }),
+        GpuType::Scalar(s) => {
+            // Naga 24 lowers `f16` to 4-byte `f32` (+ `QuantizeToF16`) across `std140`/`std430`
+            // buffers; `GpuScalar::F16.byte_size()` remains `2` for native `.f16` PTX.
+            let abi_bytes = s.byte_size().max(4);
+            Ok(TypeLayout {
+                size: Some(abi_bytes),
+                align: abi_bytes,
+                stride: None,
+            })
+        }
         GpuType::Vector { size, .. } => {
             let (s, a) = match size {
                 GpuVecSize::Bi => (8, 8),

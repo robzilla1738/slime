@@ -57,7 +57,7 @@ All 15 modules validate cleanly across WGSL, SPIR-V (`spirv-val --target-env vul
 | `ray_cast` | `145d6f837919` | `7143e8eb4116` | `5160d14ce72b` | `28b1ca2855e2` | `dc3a9052636b` | `—` | 1 | 2 |
 | `storage_tex_fill` | `b1f97a9602a6` | `335f6241773b` | `57edb8339f4e` | `7899475ef55c` | `57f5f0aa9243` | `—` | 1 | 1 |
 | `indirect_args_writer` | `05c48fb6b1dd` | `ee8a72e7ca04` | `abf75bd46484` | `678c8e5ae4e7` | `252acfa9ea3b` | `—` | 1 | 2 |
-| `f16_ops` | `30b2c45ddf1d` | `1de58da6f8bd` | `229f6140157c` | `bdff705b7c70` | `f906e4099a26` | `1d1690ded9e3` | 1 | 2 |
+| `f16_ops` | `b2920c6452fc` | `1de58da6f8bd` | `229f6140157c` | `bdff705b7c70` | `f906e4099a26` | `1d1690ded9e3` | 1 | 2 |
 | `matrix_unit_matmul` | `9dbfeb955b4c` | `3a1a957154a9` | `8e5774a5739b` | `9efbc54a143f` | `2069452e1884` | `—` | 1 | 4 |
 | `scan_local` | `f2de14943337` | `27e57b0b0e3d` | `268ce572ed27` | `268b04bc71b9` | `c487c42d3297` | `—` | 1 | 4 |
 | `add_block_sums` | `a7bd6b5d7dac` | `937504b76299` | `0a2fdb0b93e0` | `06d345b5b122` | `4c888a1b7528` | `—` | 1 | 3 |
@@ -67,22 +67,22 @@ All 15 modules validate cleanly across WGSL, SPIR-V (`spirv-val --target-env vul
 
 ## Cross-backend execution matrix
 
-| Check | Metal 4 (`Apple M5 Max`, physical) | Chrome `159` WebGPU (physical) | WebKit `27.2` WebGPU (physical) | Vulkan Lavapipe (`CPU` software ICD) | HLSL SM 6.0 / PTX (`sm_80`) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `prefix_sum_portable` (64 lanes) | PASS | PASS | PASS | PASS | emitted + reflection validated |
-| `subgroup_ops` (scan + ballot + shuffle xor) | PASS (32) | PASS (32) | PASS (32) | PASS (8) | emitted + reflection validated |
-| `atomic_ops` (Add/Min/Max/Xor/Or/CAS) | PASS | PASS | PASS | PASS | emitted (`InterlockedCompareExchange` / `.f16`/`.global`) |
-| `hash_map_insert` (128 keys -> 64 unique, cnt=2) | PASS | PASS | PASS | PASS | emitted + reflection validated |
-| `bitonic_sort_step` (full 128-elem sort) | PASS | PASS | PASS | PASS | emitted + reflection validated |
-| `ray_cast` (16x16, <=1 LSB vs CPU) | PASS | PASS | PASS | PASS | emitted + reflection validated |
-| `storage_tex_fill` (8x8 `r32uint`) | PASS | PASS | PASS | `spirv-val` VALID | emitted + reflection validated |
-| `indirect_args_writer` + indirect dispatch | PASS (`MTLEvent` Q0->Q1) | PASS | PASS | PASS | emitted + reflection validated |
-| `f16_ops` (portable `f32` in Naga; `.f16` in PTX) | PASS | PASS | PASS | PASS | `.reg .f16` verified in PTX |
-| `matrix_unit_matmul` (8x8 fallback + native `simdgroup_float8x8`) | PASS (both) | PASS (fallback) | PASS (fallback) | PASS (fallback) | emitted + reflection validated |
-| `scan_local` + `add_block_sums` (1,048,576 elems) | PASS | PASS | PASS | `spirv-val` VALID | emitted + reflection validated |
-| `radix_hist` + `radix_scatter` (full 8-pass sort) | PASS (12,345 + 1,048,576) | — (tested via `bitonic_sort_step`) | — | `spirv-val` VALID | emitted + reflection validated |
-| `graphics_quad` render (RGBA `[64,191,255,255]`) | PASS (`RENDER_QUAD`) | PASS (WebGPU + WebGL2 `maxErr=0`) | PASS (WebGPU + WebGL2 `maxErr=0`) | `spirv-val` VALID | emitted + reflection validated |
-| Faults: invalid shader / queue fault / device lost / `RECOVER` / OOM | PASS | `uncapturedErrors == 0` | `uncapturedErrors == 0` | PASS (`epoch=2`) | — |
+| Check | Metal 4 (`Apple M5 Max`, physical) | Chrome `159` WebGPU (physical) | WebKit `27.2` WebGPU (physical) | Vulkan Lavapipe (`CPU` software ICD) | HLSL SM 6.0 | PTX (`sm_80`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `prefix_sum_portable` (64 lanes) | PASS | PASS | PASS | PASS | emitted | emitted |
+| `subgroup_ops` (scan + ballot + shuffle xor) | PASS (32) | PASS (32) | PASS (32) | PASS (8) | emitted | `E_GPU_UNSUPPORTED` (`VectorCompose`) |
+| `atomic_ops` (Add/Min/Max/Xor/Or/CAS) | PASS | PASS | PASS | PASS | emitted (`InterlockedCompareExchange`) | emitted (`.global`) |
+| `hash_map_insert` (128 keys -> 64 unique, cnt=2) | PASS | PASS | PASS | PASS | emitted | `E_GPU_UNSUPPORTED` (`Field`) |
+| `bitonic_sort_step` (full 128-elem sort) | PASS | PASS | PASS | PASS | emitted | `E_GPU_UNSUPPORTED` (`Field`) |
+| `ray_cast` (16x16, <=1 LSB vs CPU) | PASS | PASS | PASS | PASS | emitted | `E_GPU_UNSUPPORTED` (`Field`) |
+| `storage_tex_fill` (8x8 `r32uint`) | PASS | PASS | PASS | `spirv-val` VALID | emitted | `E_GPU_UNSUPPORTED` (`TextureStore`) |
+| `indirect_args_writer` + indirect dispatch | PASS (`MTLEvent` Q0->Q1) | PASS | PASS | PASS | emitted | `E_GPU_UNSUPPORTED` (`Field`) |
+| `f16_ops` (4B `f32`+`QuantizeToF16` in Naga; 2B `.f16` in PTX) | PASS | PASS | PASS | PASS | emitted | emitted (`0Hxxxx`, 2B stride) |
+| `matrix_unit_matmul` (8x8 fallback + native `simdgroup_float8x8`) | PASS (both) | PASS (fallback) | PASS (fallback) | PASS (fallback) | emitted | `E_GPU_UNSUPPORTED` (`MatrixUnitMulAdd`) |
+| `scan_local` + `add_block_sums` (1,048,576 elems) | PASS | PASS | PASS | `spirv-val` VALID | emitted | `E_GPU_UNSUPPORTED` (`Field`) |
+| `radix_hist` + `radix_scatter` (full 8-pass sort) | PASS (12,345 + 1,048,576) | — (tested via `bitonic_sort_step`) | — | `spirv-val` VALID | emitted | `E_GPU_UNSUPPORTED` (`Field`) |
+| `graphics_quad` render (RGBA `[64,191,255,255]`) | PASS (`RENDER_QUAD`) | PASS (WebGPU + WebGL2 `maxErr=0`) | PASS (WebGPU + WebGL2 `maxErr=0`) | `spirv-val` VALID | emitted | — (graphics stage) |
+| Faults: invalid shader / queue fault / device lost / `RECOVER` / OOM | PASS | `uncapturedErrors == 0` | `uncapturedErrors == 0` | PASS (`epoch=2`) | — | — |
 
 ## Round 2 review fixes (all 10 defect groups resolved)
 
@@ -201,14 +201,15 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json ./slime_gpu_vulkan
 
 ## Applicable scorecard rows
 
-G06 touches infrastructure serving `A01` (correctness & zero silent fallbacks), `A03` (shader/IR acceptance & race rejections), `A10`/`A12` (resident indirect/multi-queue execution & device-loss recovery), `A11` (explicit capability/fallback planning), `A13` (WebGL2/WebGPU graphics export), `A14` (bounded timing & non-blocking async readback), `A15` (small zero-dependency runtimes, `+0.353%` compiler size), `A19` (no Rust/Blood regression), and `A32` (bit-exact / <=1 LSB parity across Metal 4, Chrome WebGPU, WebKit WebGPU, and Vulkan Lavapipe). Full multi-vendor scorecard campaigns belong to later gates (`M01`, `G07`, `X04`).
+G06 touches infrastructure serving `A01` (correctness & zero silent fallbacks), `A03` (shader/IR acceptance & race rejections), `A10`/`A12` (resident indirect/multi-queue execution & device-loss recovery), `A11` (explicit capability/fallback planning), `A13` (WebGL2/WebGPU graphics export), `A14` (bounded timing & non-blocking async readback), `A15` (small zero-dependency runtimes, `+0.428%` compiler size vs `3e1939cf`), `A19` (no Rust/Blood regression), and `A32` (bit-exact / <=1 LSB parity across Metal 4, Chrome WebGPU, WebKit WebGPU, and Vulkan Lavapipe). Full multi-vendor scorecard campaigns belong to later gates (`M01`, `G07`, `X04`).
 
 ## Disclosed limitations & open external checks (`--open` on accept)
 
 1. **`contracts/v007_ops.toml` surface:** Per G05 review guidance, `Gpu.submit`/`wait`/`map`/`cancel`/`readback`/`release`/`device_lost` are not wired into `contracts/v007_ops.toml` here because `checker/expr.rs` is held by `L08`, `contracts/v007_ops.toml` has workspace-wide consumers across unrelated crates, and stubbed ops are forbidden.
 2. **Firefox Nightly `162.0.1`:** Cached Playwright JS client sent deprecated `Browser.setDownloadOptions.legacyInterceptor` rejected by Firefox 162's protocol schema; Chrome `159` and WebKit `27.2` ran the full 12-kernel WebGPU + WebGL2 suites.
-3. **Naga 24 `f16` portable fallback:** Naga-emitted WGSL/SPIR-V/MSL/HLSL promotes `GpuScalar::F16` to `f32` (stride >= 4 bytes); native `.f16` is emitted directly in PTX (`f16_ops.ptx`).
-4. **Open external hardware requirement (cannot be certified by software ICD or macOS host):**
+3. **Naga 24 `f16` portable fallback:** Naga-emitted WGSL/SPIR-V/MSL/HLSL promotes `GpuScalar::F16` to 4-byte `f32` with `MathFunction::QuantizeToF16`, and `layout.rs` / `BindingManifest` match that emitted ABI (`elem_type: "f16"`, `elem_size: 4`, `elem_align: 4`, `elem_stride: 4`). Direct PTX keeps `GpuScalar::F16.byte_size() == 2` for native 2-byte `.f16` storage (`f16_ops.ptx`).
+4. **Round 3 fix:** Aligned `compute_type_layout_inner` for `GpuScalar::F16` to `4` B / align `4` (`ptx_elem_bytes` retains `2` B for native `.f16`) and split the cross-backend matrix HLSL/PTX columns to match the SHA-256 table honestly.
+5. **Open external hardware requirement (cannot be certified by software ICD or macOS host):**
    - Physical discrete Metal GPU (Apple M5 Max is unified memory / `INTEGRATED_GPU`).
    - Physical integrated and discrete Vulkan GPUs (Linux sandbox ran Mesa Lavapipe `CPU` software ICD only).
    - Physical integrated and discrete Direct3D 12 GPUs on Windows (runtime compiles as explicit `E_GPU_UNSUPPORTED` off Windows; HLSL SM 6.0 validated structurally, not compiled with `dxc` on Windows).
