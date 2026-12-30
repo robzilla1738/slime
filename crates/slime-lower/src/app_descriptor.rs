@@ -535,6 +535,16 @@ fn abi_type_label(ty: &AbiType) -> String {
         AbiType::Result { ok, err } => {
             format!("Result<{}, {}>", abi_type_label(ok), abi_type_label(err))
         }
+        AbiType::Callback { params, ret, .. } => {
+            let parts: Vec<String> = params.iter().map(abi_type_label).collect();
+            format!("callback({}) -> {}", parts.join(","), abi_type_label(ret))
+        }
+        AbiType::AsyncCompletion { result } => {
+            format!("AsyncCompletion<{}>", abi_type_label(result))
+        }
+        AbiType::CallerBuffer => "CallerBuffer".to_owned(),
+        AbiType::OwnedBuffer => "OwnedBuffer".to_owned(),
+        AbiType::AbiError => "AbiError".to_owned(),
     }
 }
 
