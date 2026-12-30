@@ -625,40 +625,6 @@
     "tools/redteam"
    ]
   },
-  "D08": {
-   "agent": "d08-builder",
-   "branch": "v0.1.0/work/D08-stop-and-restart-like-a-good-citizen",
-   "since": "2026-12-30T13:22:23Z",
-   "until": "2026-12-31T04:08:45Z",
-   "writes": [
-    ".github/workflows/d08-windows-lifecycle.yml",
-    "apps/order_service/slime_native/d08_signal_matrix.py",
-    "apps/order_service/slime_native/src/main.slime",
-    "contracts/v007_ops.toml",
-    "crates/slime-cli/src/cap_providers.rs",
-    "crates/slime-cli/tests/d08_process_lifecycle.rs",
-    "crates/slime-io/src/lib.rs",
-    "crates/slime-io/src/lifecycle.rs",
-    "crates/slime-llvm/src/calls/cap_call.rs",
-    "crates/slime-llvm/src/calls/cap_symbols.rs",
-    "crates/slime-llvm/src/driver.rs",
-    "crates/slime-mir/src/trusted/mod.rs",
-    "docs/v0.1.0/evidence/orders/D08",
-    "runtime/contracts/check_contracts.py",
-    "runtime/contracts/run_sanitizers.py",
-    "runtime/slime-rt-io/lifecycle",
-    "runtime/slime-rt-io/parts/slime_net_v1/02_grant_rules_hooks.inc",
-    "runtime/slime-rt-io/parts/slime_net_v1/03_lifecycle_limits.inc",
-    "runtime/slime-rt-io/parts/slime_net_v1/06_wait_reactor.inc",
-    "runtime/slime-rt-io/slime_cap_process.c",
-    "runtime/slime-rt-io/slime_io_v1.h",
-    "runtime/slime-rt-io/slime_net_v1.c",
-    "runtime/slime-rt-record/parts/slime_runtime_record/05_archive_encoder.inc",
-    "runtime/slime-rt-record/parts/slime_runtime_record/06_public_init_conn.inc",
-    "runtime/slime-rt-record/slime_runtime_record.c",
-    "std/process"
-   ]
-  },
   "S07": {
    "agent": "s07-builder",
    "branch": "v0.1.0/work/S07-make-task-composition-natural",
@@ -897,6 +863,42 @@
   }
  },
  "review": {
+  "D08": {
+   "agent": "d08-builder",
+   "branch": "v0.1.0/work/D08-stop-and-restart-like-a-good-citizen",
+   "commit": "1ab3786cb8767705fced2bf03ad7b9efb0aaca0c",
+   "evidence": "docs/v0.1.0/evidence/orders/D08/README.md",
+   "since": "2026-12-30T13:22:23Z",
+   "submitted": "2026-12-30T16:23:06Z",
+   "writes": [
+    ".github/workflows/d08-windows-lifecycle.yml",
+    "apps/order_service/slime_native/d08_signal_matrix.py",
+    "apps/order_service/slime_native/src/main.slime",
+    "contracts/v007_ops.toml",
+    "crates/slime-cli/src/cap_providers.rs",
+    "crates/slime-cli/tests/d08_process_lifecycle.rs",
+    "crates/slime-io/src/lib.rs",
+    "crates/slime-io/src/lifecycle.rs",
+    "crates/slime-llvm/src/calls/cap_call.rs",
+    "crates/slime-llvm/src/calls/cap_symbols.rs",
+    "crates/slime-llvm/src/driver.rs",
+    "crates/slime-mir/src/trusted/mod.rs",
+    "docs/v0.1.0/evidence/orders/D08",
+    "runtime/contracts/check_contracts.py",
+    "runtime/contracts/run_sanitizers.py",
+    "runtime/slime-rt-io/lifecycle",
+    "runtime/slime-rt-io/parts/slime_net_v1/02_grant_rules_hooks.inc",
+    "runtime/slime-rt-io/parts/slime_net_v1/03_lifecycle_limits.inc",
+    "runtime/slime-rt-io/parts/slime_net_v1/06_wait_reactor.inc",
+    "runtime/slime-rt-io/slime_cap_process.c",
+    "runtime/slime-rt-io/slime_io_v1.h",
+    "runtime/slime-rt-io/slime_net_v1.c",
+    "runtime/slime-rt-record/parts/slime_runtime_record/05_archive_encoder.inc",
+    "runtime/slime-rt-record/parts/slime_runtime_record/06_public_init_conn.inc",
+    "runtime/slime-rt-record/slime_runtime_record.c",
+    "std/process"
+   ]
+  },
   "D09": {
    "agent": "d09-builder",
    "branch": "v0.1.0/work/D09-pictures-fonts-sound-and-video-files",
