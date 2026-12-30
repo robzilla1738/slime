@@ -1,5 +1,37 @@
 use super::*;
 
+fn is_trivially_transfer_safe(ty: &Ty) -> bool {
+    match ty {
+        Ty::Unit
+        | Ty::Bool
+        | Ty::Int(_)
+        | Ty::Float(_)
+        | Ty::Char
+        | Ty::StrSpan
+        | Ty::ByteSpan
+        | Ty::StrSpan64
+        | Ty::Vec(..)
+        | Ty::Mat(_)
+        | Ty::IoError
+        | Ty::DbError
+        | Ty::FsMeta
+        | Ty::SockAddr
+        | Ty::AtomicU64
+        | Ty::AtomicBool
+        | Ty::TableStats
+        | Ty::CapacityError
+        | Ty::HistoryError
+        | Ty::TapeError
+        | Ty::CheckError
+        | Ty::FmtError
+        | Ty::ConstVal(_) => true,
+        Ty::Option(inner) | Ty::Array(inner, _) => is_trivially_transfer_safe(inner),
+        Ty::Result(a, b) => is_trivially_transfer_safe(a) && is_trivially_transfer_safe(b),
+        Ty::Tuple(elems) => elems.iter().all(is_trivially_transfer_safe),
+        _ => false,
+    }
+}
+
 impl<'a> MirLowerCtx<'a> {
 
     pub(crate) fn resolve_method_def_id(&self, did: DefId, method: &str, call_hir_id: HirId) -> Option<&DefId> {
@@ -176,7 +208,7 @@ impl<'a> MirLowerCtx<'a> {
         // Reserve the concrete signature before lowering recursive calls.
         let id = self.module.add_function(bc.func.clone());
         bc.func.id = id;
-        self.specializations.insert(key, id);
+        self.specializations.insert(key.clone(), id);
         let outer_args = std::mem::replace(&mut self.type_args, type_args);
         let outer_in_std = std::mem::replace(&mut self.in_std_fn, hfn.from_std);
         let tail_op = hfn.body.as_ref().and_then(|b| {
@@ -201,6 +233,61 @@ impl<'a> MirLowerCtx<'a> {
         let elapsed = std::time::Duration::ZERO;
         let lowering = elapsed.saturating_sub(self.specialization_time - prior);
         self.specialization_time = prior + elapsed;
+        let new_transfer_safe = key.type_args.iter().all(is_trivially_transfer_safe);
+        let mut candidates: Vec<FuncId> = self
+            .specializations
+            .iter()
+            .filter(|(spec, &fid)| {
+                spec.definition == hfn.def_id
+                    && fid != id
+                    && (spec.type_args == key.type_args
+                        || (new_transfer_safe
+                            && spec.type_args.iter().all(is_trivially_transfer_safe)))
+            })
+            .map(|(_, &fid)| fid)
+            .filter(|fid| {
+                self.module.functions.get(fid.index()).is_some_and(|f| {
+                    f.param_count == bc.func.param_count
+                        && f.ret_ty == bc.func.ret_ty
+                        && f.locals.len() == bc.func.locals.len()
+                        && f.blocks.len() == bc.func.blocks.len()
+                        && self.module.specializations.contains_key(&f.name)
+                })
+            })
+            .collect();
+        candidates.sort();
+        candidates.dedup();
+        let canonical = |func: &Function| {
+            let mut norm = func.clone();
+            let mut map = HashMap::new();
+            for i in 0..self.module.functions.len() {
+                let fid = FuncId(i as u32);
+                map.insert(fid, if fid == func.id { FuncId(u32::MAX) } else { fid });
+            }
+            let _ = norm.remap_function_ids(FuncId(0), &map);
+            norm.name.clear();
+            norm
+        };
+        let norm_new = (!candidates.is_empty()).then(|| canonical(&bc.func));
+        let dup_id = norm_new.and_then(|norm| {
+            candidates.into_iter().find(|&cid| {
+                canonical(&self.module.functions[cid.index()]) == norm
+            })
+        });
+        if let Some(existing_id) = dup_id {
+            let target = std::iter::once(id).collect();
+            let escaped = (0..self.module.functions.len())
+                .any(|i| i != id.index() && self.module.functions[i].references_any_func(&target));
+            if !escaped {
+                if id.index() + 1 == self.module.functions.len() {
+                    self.module.functions.pop();
+                } else {
+                    self.module.functions[id.index()] = bc.func;
+                }
+                self.specializations.insert(key, existing_id);
+                return existing_id;
+            }
+        }
         self.module.specializations.insert(bc.func.name.clone(), slime_mir::ir::SpecializationCost {
             template: hfn.name.clone(),
             arguments: concrete_args.iter().map(|t| t.display(self.hir)).collect(),

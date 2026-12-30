@@ -1,49 +1,120 @@
 #!/usr/bin/env bash
 # Installed CLI commands find these sources relative to share/slime.
+# Pass --features <comma-separated list> to stage only selected host runtimes.
+# Defaults to "all" so full SDK and toolchain archives keep every runtime.
 set -euo pipefail
+
+features="all"
+if [[ "${1:-}" == "--features" ]]; then
+  features="${2:?expected comma-separated feature list after --features}"
+  shift 2
+fi
 data="${1:?expected share/slime directory}"
+
+stage_io=0 stage_net=0 stage_http=0 stage_tasks=0 stage_record=0
+stage_store=0 stage_app=0 stage_tls=0 stage_desktop=0 stage_clap=0 stage_examples=0
+IFS=',' read -r -a requested <<< "$features"
+for feat in "${requested[@]}"; do
+  case "$feat" in
+    all)
+      stage_io=1 stage_net=1 stage_http=1 stage_tasks=1 stage_record=1
+      stage_store=1 stage_app=1 stage_tls=1 stage_desktop=1 stage_clap=1 stage_examples=1
+      ;;
+    core) ;;
+    io) stage_io=1 ;;
+    net) stage_net=1 ;;
+    http) stage_http=1 ;;
+    tasks) stage_tasks=1 ;;
+    record) stage_record=1 ;;
+    store) stage_store=1 ;;
+    app) stage_app=1 ;;
+    tls) stage_tls=1 ;;
+    desktop) stage_desktop=1 ;;
+    clap) stage_clap=1 ;;
+    examples) stage_examples=1 ;;
+    *)
+      echo "unknown runtime feature: $feat (expected all,core,io,net,http,tasks,record,store,app,tls,desktop,clap,examples)" >&2
+      exit 2
+      ;;
+  esac
+done
+
 shopt -s nullglob
-for dir in runtime/slime-rt-{c,native,io,tasks,record,checkpoint,store,app,tls}; do
+copy_rt_dir() {
+  local dir="runtime/$1"
   mkdir -p "$data/$dir"
   # Keep library sources, headers and the one installed smoke test below.
-  sources=()
+  local sources=()
   for source in "$dir"/*.{h,c,hpp,m}; do
     [[ "$source" == */test_*.c ]] || sources+=("$source")
   done
   cp "${sources[@]}" "$data/$dir/"
-done
+}
 
+copy_rt_dir slime-rt-c
+copy_rt_dir slime-rt-native
 # slime-smoke compiles this C driver against the installed streams API.
 cp runtime/slime-rt-native/test_streams.c "$data/runtime/slime-rt-native/"
 
-# The installed native app builder also compiles the SDL window adapter.
-desktop=runtime/slime-rt-desktop
-mkdir -p "$data/$desktop/fonts"
-cp "$desktop"/slime_*.{c,h,m} "$data/$desktop/"
-cp "$desktop"/fonts/{DejaVuSans.ttf,LICENSE.DejaVu} "$data/$desktop/fonts/"
+if (( stage_io || stage_net || stage_http )); then
+  mkdir -p "$data/runtime/slime-rt-io"
+  if (( stage_io )); then
+    cp runtime/slime-rt-io/{slime_io.h,slime_io.c,slime_io_v1.h,slime_io_v1.c,slime_cap_clock.c,slime_cap_fs.c,slime_cap_process.c} "$data/runtime/slime-rt-io/"
+  fi
+  if (( stage_net )); then
+    cp runtime/slime-rt-io/{slime_io.h,slime_io_v1.h,slime_net_v1.c,slime_cap_net.c} "$data/runtime/slime-rt-io/"
+  fi
+  if (( stage_http )); then
+    cp runtime/slime-rt-io/{slime_http_v1.h,slime_cap_http.c,slime_cap_ws.c} "$data/runtime/slime-rt-io/"
+  fi
+fi
 
-clap=runtime/slime-rt-clap
-mkdir -p "$data/$clap" "$data/skills/slime" "$data/contracts"
-cp "$clap"/{slime_clap_shim.c,slime_clap_hotswap.h,LICENSE.clap} "$data/$clap/"
-cp -R "$clap/include" "$data/$clap/"
+(( stage_tasks )) && copy_rt_dir slime-rt-tasks
+if (( stage_record )); then
+  copy_rt_dir slime-rt-record
+  copy_rt_dir slime-rt-checkpoint
+fi
+(( stage_store )) && copy_rt_dir slime-rt-store
+(( stage_app )) && copy_rt_dir slime-rt-app
+(( stage_tls )) && copy_rt_dir slime-rt-tls
+
+if (( stage_desktop )); then
+  # The installed native app builder also compiles the SDL window adapter.
+  desktop=runtime/slime-rt-desktop
+  mkdir -p "$data/$desktop/fonts"
+  cp "$desktop"/slime_*.{c,h,m} "$data/$desktop/"
+  cp "$desktop"/fonts/{DejaVuSans.ttf,LICENSE.DejaVu} "$data/$desktop/fonts/"
+fi
+
+mkdir -p "$data/skills/slime" "$data/contracts"
+if (( stage_clap )); then
+  clap=runtime/slime-rt-clap
+  mkdir -p "$data/$clap"
+  cp "$clap"/{slime_clap_shim.c,slime_clap_hotswap.h,LICENSE.clap} "$data/$clap/"
+  cp -R "$clap/include" "$data/$clap/"
+fi
 cp skills/slime/SKILL.md "$data/skills/slime/"
 cp contracts/v007_ops.toml "$data/contracts/"
 
-# The installed example and slime new use the same explicit file list.
-while IFS= read -r file; do
-  mkdir -p "$data/$(dirname "$file")"
-  cp "$file" "$data/$file"
-done < apps/dispatch/example.files
+if (( stage_examples )); then
+  # The installed example and slime new use the same explicit file list.
+  while IFS= read -r file; do
+    mkdir -p "$data/$(dirname "$file")"
+    cp "$file" "$data/$file"
+  done < apps/dispatch/example.files
+fi
 
-# Native HTTP and WebSocket programs link this host archive offline.
-ffi=crates/slime-net/ffi
-cargo build --offline --locked --release --manifest-path "$ffi/Cargo.toml" --target-dir "$ffi/target"
-mkdir -p "$data/lib"
-archive=libslime_net_ffi.a
-if [[ "$(uname -s)" == Darwin ]]; then
-  # Darwin strip rewrites ar member dates and owner IDs on each invocation.
-  # Keep identical runtime payloads byte-comparable across compiler profiles.
-  ZERO_AR_DATE=1 /usr/bin/strip -S -x -o "$data/lib/$archive" "$ffi/target/release/$archive"
-else
-  strip --strip-debug --discard-locals -o "$data/lib/$archive" "$ffi/target/release/$archive"
+if (( stage_http )); then
+  # Native HTTP and WebSocket programs link this host archive offline.
+  ffi=crates/slime-net/ffi
+  cargo build --offline --locked --release --manifest-path "$ffi/Cargo.toml" --target-dir "$ffi/target"
+  mkdir -p "$data/lib"
+  archive=libslime_net_ffi.a
+  if [[ "$(uname -s)" == Darwin ]]; then
+    # Darwin strip rewrites ar member dates and owner IDs on each invocation.
+    # Keep identical runtime payloads byte-comparable across compiler profiles.
+    ZERO_AR_DATE=1 /usr/bin/strip -S -x -o "$data/lib/$archive" "$ffi/target/release/$archive"
+  else
+    strip --strip-debug --discard-locals -o "$data/lib/$archive" "$ffi/target/release/$archive"
+  fi
 fi

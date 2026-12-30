@@ -5,6 +5,7 @@ mod runtime_objects;
 #[path = "runtime/driver/wasm.rs"]
 mod wasm;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -158,6 +159,72 @@ pub trait NativeUnits {
     fn compile(&self, clang: &Command, ir: &Path, dir: &Path) -> Result<Vec<PathBuf>, CodegenError>;
 }
 
+/// Collects external `@symbol` identifiers referenced in LLVM IR bodies,
+/// skipping comments, quoted string literals, `declare` lines, and symbols
+/// defined within the module itself.
+pub fn ir_referenced_symbols(llvm_ir: &str) -> BTreeSet<&str> {
+    let mut defined = BTreeSet::new();
+    let mut refs = BTreeSet::new();
+    let is_sym = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$');
+    for line in llvm_ir.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with("declare ") {
+            continue;
+        }
+        let is_define = trimmed.starts_with("define ");
+        let is_global_def = trimmed.starts_with('@');
+        let bytes = trimmed.as_bytes();
+        let mut i = 0;
+        let mut in_str = false;
+        let mut first_sym = true;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_str {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b';' {
+                break;
+            }
+            if b == b'"' {
+                in_str = true;
+                i += 1;
+                continue;
+            }
+            if b == b'@' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && is_sym(bytes[end]) {
+                    end += 1;
+                }
+                if end > start {
+                    let sym = &trimmed[start..end];
+                    if (is_define || is_global_def) && first_sym {
+                        defined.insert(sym);
+                    } else {
+                        refs.insert(sym);
+                    }
+                    first_sym = false;
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    for sym in defined {
+        refs.remove(sym);
+    }
+    refs
+}
+
 /// Like [`compile_native_staged`], with optional parallel LLVM code generation.
 #[allow(clippy::too_many_arguments)]
 pub fn compile_native_with_units(
@@ -232,8 +299,15 @@ pub fn compile_native_with_units(
              #endif\n",
         );
     }
-    let uses_trap_site = options.trap_mode == TrapMode::TrapSite
-        || llvm_ir.contains("@__slime_trap_site(");
+    let ir_syms = ir_referenced_symbols(llvm_ir);
+    let has_sym = |sym: &str| ir_syms.contains(sym);
+    let has_prefix = |prefix: &str| {
+        ir_syms
+            .range(prefix..)
+            .next()
+            .is_some_and(|sym| sym.starts_with(prefix))
+    };
+    let uses_trap_site = options.trap_mode == TrapMode::TrapSite || has_sym("__slime_trap_site");
     if uses_trap_site {
         shim.push_str(
             "#include <stdint.h>\n\
@@ -280,21 +354,23 @@ pub fn compile_native_with_units(
     let rec_c_path = tmp.join("slime_record.c");
     let ckpt_c_path = tmp.join("slime_checkpoint.c");
     let tasks_c_path = tmp.join("slime_tasks.c");
-    let uses_tasks = llvm_ir.contains("@slime_task_")
-        || llvm_ir.contains("@slime_chan_")
-        || llvm_ir.contains("@slime_lock_")
-        || llvm_ir.contains("@slime_par_for_reduce(");
-    let uses_cap_clock = llvm_ir.contains("@slime_cap_clock_");
-    let uses_cap_fs = llvm_ir.contains("@slime_cap_fs_");
-    let uses_cap_db = llvm_ir.contains("@slime_cap_db_");
-    let uses_cap_process = llvm_ir.contains("@slime_cap_process_");
-    let uses_cap_http = llvm_ir.contains("@slime_cap_http_");
-    let uses_cap_ws = llvm_ir.contains("@slime_cap_ws_");
-    let uses_cap_tls = llvm_ir.contains("@slime_cap_tls_") || llvm_ir.contains("@slime_tls_");
-    let uses_cap_net = llvm_ir.contains("@slime_cap_net_") || uses_cap_tls;
-    let uses_cap_desktop = llvm_ir.contains("@slime_cap_desktop_");
+    let uses_tasks = has_prefix("slime_task_")
+        || has_prefix("slime_chan_")
+        || has_prefix("slime_lock_")
+        || has_sym("slime_par_for_reduce");
+    let uses_cap_clock = has_prefix("slime_cap_clock_");
+    let uses_cap_fs = has_prefix("slime_cap_fs_");
+    let uses_cap_db = has_prefix("slime_cap_db_");
+    let uses_cap_process = has_prefix("slime_cap_process_");
+    let uses_cap_http = has_prefix("slime_cap_http_");
+    let uses_cap_ws = has_prefix("slime_cap_ws_");
+    let uses_cap_tls = has_prefix("slime_cap_tls_") || has_prefix("slime_tls_");
+    let uses_cap_net = has_prefix("slime_cap_net_") || uses_cap_tls;
+    let uses_cap_desktop = has_prefix("slime_cap_desktop_");
+    let uses_desktop_a11y = has_prefix("slime_cap_desktop_a11y_");
+    let uses_desktop_menu = has_prefix("slime_cap_desktop_menu_");
     let uses_http_ffi =
-        uses_cap_http || uses_cap_ws || llvm_ir.contains("@slime_http_v1_") || llvm_ir.contains("@slime_ws_v1_");
+        uses_cap_http || uses_cap_ws || has_prefix("slime_http_v1_") || has_prefix("slime_ws_v1_");
     let mut cap_c_srcs: Vec<PathBuf> = Vec::new();
     let mut cap_objc_srcs: Vec<PathBuf> = Vec::new();
     let mut cap_cflags: Vec<String> = Vec::new();
@@ -318,7 +394,10 @@ pub fn compile_native_with_units(
         )?;
     }
     if uses_cap_process {
-        if ["read_bytes", "write_bytes", "flush"].iter().any(|name| llvm_ir.contains(&format!("@slime_cap_process_{name}("))) {
+        if ["slime_cap_process_read_bytes", "slime_cap_process_write_bytes", "slime_cap_process_flush"]
+            .iter()
+            .any(|sym| has_sym(sym))
+        {
             cap_cflags.push("-DSLIME_BINARY_STDIO".to_owned());
         }
         stage_c(
@@ -373,7 +452,7 @@ pub fn compile_native_with_units(
             cap_cflags.push("-DSLIME_STORE_RECORDING".to_owned());
             cap_cflags.push("-DSLIME_CAP_DB_ACTIVE".to_owned());
         }
-        if llvm_ir.contains("@slime_cap_db_barrier(") {
+        if has_sym("slime_cap_db_barrier") {
             cap_cflags.push("-DSLIME_STORE_FAULT_INJECT".to_owned());
         }
         // An explicit archive makes Linux distribution size include SQLite
@@ -411,7 +490,7 @@ pub fn compile_native_with_units(
     if uses_cap_tls {
         stage_c("slime_tls.h", include_str!("../../../runtime/slime-rt-tls/slime_tls.h"))?;
         stage_c("slime_tls.c", include_str!("../../../runtime/slime-rt-tls/slime_tls.c"))?;
-        if llvm_ir.contains("@slime_cap_tls_") {
+        if has_prefix("slime_cap_tls_") {
             stage_c("slime_cap_tls.c", include_str!("../../../runtime/slime-rt-tls/slime_cap_tls.c"))?;
         }
     }
@@ -435,23 +514,12 @@ pub fn compile_native_with_units(
             include_str!("../../../runtime/slime-rt-desktop/slime_desktop_v1.h"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_desktop_v1.h: {e}")))?;
-        fs::write(
-            desk_dir.join("slime_a11y_v1.h"),
-            include_str!("../../../runtime/slime-rt-desktop/slime_a11y_v1.h"),
-        )
-        .map_err(|e| CodegenError::new(format!("failed to stage slime_a11y_v1.h: {e}")))?;
         let d_v1 = desk_dir.join("slime_desktop_v1.c");
         fs::write(
             &d_v1,
             include_str!("../../../runtime/slime-rt-desktop/slime_desktop_v1.c"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_desktop_v1.c: {e}")))?;
-        let d_a11y = desk_dir.join("slime_a11y_v1.c");
-        fs::write(
-            &d_a11y,
-            include_str!("../../../runtime/slime-rt-desktop/slime_a11y_v1.c"),
-        )
-        .map_err(|e| CodegenError::new(format!("failed to stage slime_a11y_v1.c: {e}")))?;
         let d_cap = desk_dir.join("slime_cap_desktop.c");
         fs::write(
             &d_cap,
@@ -459,11 +527,24 @@ pub fn compile_native_with_units(
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_cap_desktop.c: {e}")))?;
         cap_c_srcs.push(d_v1);
-        cap_c_srcs.push(d_a11y);
         cap_c_srcs.push(d_cap);
         cap_cflags.push(format!("-I{}", desk_dir.display()));
-        cap_cflags.push("-DSLIME_HAS_A11Y".to_owned());
-        if is_apple && !is_cross {
+        if uses_desktop_a11y {
+            fs::write(
+                desk_dir.join("slime_a11y_v1.h"),
+                include_str!("../../../runtime/slime-rt-desktop/slime_a11y_v1.h"),
+            )
+            .map_err(|e| CodegenError::new(format!("failed to stage slime_a11y_v1.h: {e}")))?;
+            let d_a11y = desk_dir.join("slime_a11y_v1.c");
+            fs::write(
+                &d_a11y,
+                include_str!("../../../runtime/slime-rt-desktop/slime_a11y_v1.c"),
+            )
+            .map_err(|e| CodegenError::new(format!("failed to stage slime_a11y_v1.c: {e}")))?;
+            cap_c_srcs.push(d_a11y);
+            cap_cflags.push("-DSLIME_HAS_A11Y".to_owned());
+        }
+        if is_apple && !is_cross && uses_desktop_menu {
             fs::write(
                 desk_dir.join("slime_menu_macos.h"),
                 include_str!("../../../runtime/slime-rt-desktop/slime_menu_macos.h"),
@@ -584,15 +665,17 @@ pub fn compile_native_with_units(
                 cap_link_args.push("-Wl,-rpath,/opt/slime-desktop/prefix/lib".to_owned());
             }
         }
-        if let Some((ak_inc, ak_lib)) = find_native_accesskit(is_apple) {
-            cap_cflags.push("-DSLIME_HAS_ACCESSKIT".to_owned());
-            cap_cflags.push(format!("-I{}", ak_inc.display()));
-            if is_apple && ak_lib.join("libaccesskit.a").is_file() {
-                cap_link_args.push(ak_lib.join("libaccesskit.a").display().to_string());
-            } else {
-                cap_link_args.push(format!("-L{}", ak_lib.display()));
-                cap_link_args.push(format!("-Wl,-rpath,{}", ak_lib.display()));
-                cap_link_args.push("-laccesskit".to_owned());
+        if uses_desktop_a11y {
+            if let Some((ak_inc, ak_lib)) = find_native_accesskit(is_apple) {
+                cap_cflags.push("-DSLIME_HAS_ACCESSKIT".to_owned());
+                cap_cflags.push(format!("-I{}", ak_inc.display()));
+                if is_apple && ak_lib.join("libaccesskit.a").is_file() {
+                    cap_link_args.push(ak_lib.join("libaccesskit.a").display().to_string());
+                } else {
+                    cap_link_args.push(format!("-L{}", ak_lib.display()));
+                    cap_link_args.push(format!("-Wl,-rpath,{}", ak_lib.display()));
+                    cap_link_args.push("-laccesskit".to_owned());
+                }
             }
         }
         if is_apple {
@@ -619,24 +702,26 @@ pub fn compile_native_with_units(
                 cap_link_args.push("-lSDL3_ttf".to_owned());
             }
         }
-        let mut ak_roots = Vec::new();
-        for var in ["SLIME_WINDOWS_ACCESSKIT_DIR", "SLIME_ACCESSKIT_DIR"] {
-            if let Some(dir) = std::env::var_os(var) {
-                ak_roots.push(PathBuf::from(dir));
+        if uses_desktop_a11y {
+            let mut ak_roots = Vec::new();
+            for var in ["SLIME_WINDOWS_ACCESSKIT_DIR", "SLIME_ACCESSKIT_DIR"] {
+                if let Some(dir) = std::env::var_os(var) {
+                    ak_roots.push(PathBuf::from(dir));
+                }
             }
-        }
-        if let Some(ref prefix) = win_prefix {
-            ak_roots.push(prefix.clone());
-        }
-        ak_roots.push(PathBuf::from("/opt/slime-desktop/win-prefix"));
-        ak_roots.push(PathBuf::from(
-            "/opt/slime-desktop/src/accesskit-c/accesskit-c-0.24.0",
-        ));
-        if let Some((ak_inc, ak_lib)) = find_windows_accesskit(triple, &ak_roots) {
-            cap_cflags.push("-DSLIME_HAS_ACCESSKIT".to_owned());
-            cap_cflags.push(format!("-I{}", ak_inc.display()));
-            cap_link_args.push(format!("-L{}", ak_lib.display()));
-            cap_link_args.push("-laccesskit".to_owned());
+            if let Some(ref prefix) = win_prefix {
+                ak_roots.push(prefix.clone());
+            }
+            ak_roots.push(PathBuf::from("/opt/slime-desktop/win-prefix"));
+            ak_roots.push(PathBuf::from(
+                "/opt/slime-desktop/src/accesskit-c/accesskit-c-0.24.0",
+            ));
+            if let Some((ak_inc, ak_lib)) = find_windows_accesskit(triple, &ak_roots) {
+                cap_cflags.push("-DSLIME_HAS_ACCESSKIT".to_owned());
+                cap_cflags.push(format!("-I{}", ak_inc.display()));
+                cap_link_args.push(format!("-L{}", ak_lib.display()));
+                cap_link_args.push("-laccesskit".to_owned());
+            }
         }
     }
     if is_win && !cap_link_args.iter().any(|arg| arg == "-lws2_32") {
