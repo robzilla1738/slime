@@ -598,7 +598,7 @@
    "agent": "t02-builder",
    "branch": "v0.1.0/work/T02-keep-recording-fast-and-complete",
    "since": "2026-12-30T14:42:24Z",
-   "until": "2026-12-31T05:03:12Z",
+   "until": "2026-12-31T05:36:54Z",
    "writes": [
     "crates/slime-cli/src/v05_cli/request.rs",
     "crates/slime-replay/src/compact_ring.rs",
@@ -608,6 +608,7 @@
     "crates/slime-replay/src/request_run.rs",
     "docs/v0.1.0/evidence/orders/T02",
     "runtime/slime-rt-record/parts/slime_runtime_record/01_json_tls_queue.inc",
+    "runtime/slime-rt-record/parts/slime_runtime_record/02_heap_windows.inc",
     "runtime/slime-rt-record/parts/slime_runtime_record/03_policy_redaction.inc",
     "runtime/slime-rt-record/parts/slime_runtime_record/04_snapshots_frames.inc",
     "runtime/slime-rt-record/parts/slime_runtime_record/05_archive_encoder.inc",
