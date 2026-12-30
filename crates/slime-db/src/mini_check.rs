@@ -11,9 +11,9 @@ use std::collections::HashMap;
 use slime_check::{check_module_for_target, CheckResult};
 use slime_diagnostics::DiagnosticBag;
 use slime_hir::{
-    DefId, DefInfo, DefKind, HirBlock, HirExpr, HirExprKind, HirFn, HirFormatPart, HirId, HirItem,
-    HirModule, HirPattern, HirPatternKind, HirStmtKind, HirType, HirTypeKind, LocalId, ModuleId,
-    Resolution,
+    BuiltinSym, DefId, DefInfo, DefKind, HirBlock, HirExpr, HirExprKind, HirFn, HirFormatPart,
+    HirId, HirItem, HirModule, HirPattern, HirPatternKind, HirStmtKind, HirType, HirTypeKind,
+    LocalId, ModuleId, Resolution,
 };
 use slime_syntax::ast::Visibility;
 
@@ -215,9 +215,31 @@ pub(crate) fn try_check_single_pure_fn(
 
 fn type_is_builtin_pure(ty: &HirType) -> bool {
     match &ty.kind {
-        HirTypeKind::Named { res: Resolution::Builtin(_), args, .. } => {
-            args.iter().all(type_is_builtin_pure)
-        }
+        HirTypeKind::Named {
+            res: Resolution::Builtin(sym),
+            args,
+            ..
+        } if args.is_empty() => matches!(
+            sym,
+            BuiltinSym::Bool
+                | BuiltinSym::I8
+                | BuiltinSym::I16
+                | BuiltinSym::I32
+                | BuiltinSym::I64
+                | BuiltinSym::I128
+                | BuiltinSym::Isize
+                | BuiltinSym::U8
+                | BuiltinSym::U16
+                | BuiltinSym::U32
+                | BuiltinSym::U64
+                | BuiltinSym::U128
+                | BuiltinSym::Usize
+                | BuiltinSym::F16
+                | BuiltinSym::Bf16
+                | BuiltinSym::F32
+                | BuiltinSym::F64
+                | BuiltinSym::Char
+        ),
         HirTypeKind::Tuple(ts) => ts.iter().all(type_is_builtin_pure),
         HirTypeKind::Array { elem, .. } => type_is_builtin_pure(elem),
         _ => false,

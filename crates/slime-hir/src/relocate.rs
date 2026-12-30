@@ -124,7 +124,9 @@ impl Relocator<'_> {
             }
         }
         for g in generics {
-            self.shift_span(&mut g.span);
+            if !self.relocate_generic_param(g) {
+                return false;
+            }
         }
         for p in params {
             let HirParam {
@@ -587,6 +589,7 @@ pub fn shift_hir_spans_from(
         return true;
     }
     if !hir.constant_scopes.is_empty()
+        || !hir.array_const_exprs.is_empty()
         || !hir.diagnostics.is_empty()
         || hir.defs.iter().any(|d| {
             !d.from_std
@@ -650,6 +653,29 @@ pub fn shift_hir_spans_from(
         if !span_ok(t.span) {
             return false;
         }
+    }
+    if hir
+        .impls
+        .iter()
+        .any(|imp| imp.span.file == file && !span_ok(imp.span))
+        || hir
+            .traits
+            .iter()
+            .any(|(&id, tr)| !hir.is_std_def(id) && !span_ok(tr.span))
+        || hir
+            .capabilities
+            .values()
+            .any(|cap| !hir.is_std_def(cap.def_id) && !span_ok(cap.span))
+        || hir
+            .type_aliases
+            .iter()
+            .any(|(&id, ta)| !hir.is_std_def(id) && !span_ok(ta.span))
+        || hir
+            .consts
+            .iter()
+            .any(|(&id, c)| !hir.is_std_def(id) && !span_ok(c.span))
+    {
+        return false;
     }
     let empty_names = HashSet::new();
     let reloc = Relocator {
@@ -729,9 +755,8 @@ pub fn shift_hir_spans_from(
         if f.from_std || is_std_id(f.def_id) {
             continue;
         }
-        if !reloc.relocate_fn(f) {
-            return false;
-        }
+        let ok = reloc.relocate_fn(f);
+        debug_assert!(ok, "shift_hir_spans_from has def_remap=None");
     }
     for (&id, tr) in &mut hir.traits {
         if is_std_id(id) {
@@ -752,7 +777,7 @@ pub fn shift_hir_spans_from(
         }
     }
     for imp in &mut hir.impls {
-        if imp.target_def.is_some_and(is_std_id) {
+        if imp.span.file != file {
             continue;
         }
         reloc.shift_span(&mut imp.span);

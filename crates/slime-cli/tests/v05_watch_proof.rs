@@ -253,3 +253,34 @@ fn v05_external_watch_p99_95k() {
         nl.0, nl.1, nl.2, nl.3, lf.0, lf.1, lf.2, lf.3
     );
 }
+
+#[test]
+fn package_deleted_main_with_impl_main_method_rejected_in_watch() {
+    let tmp = TempDir::new("main_impl");
+    fs::create_dir_all(tmp.0.join("src")).expect("src");
+    fs::write(
+        tmp.0.join("slime.toml"),
+        "[package]\nname = \"pkgedge\"\nversion = \"0.1.0\"\nedition = \"0.5\"\n\n[[bin]]\nname = \"pkgedge\"\npath = \"src/main.slime\"\n",
+    )
+    .expect("manifest");
+    let main_file = tmp.0.join("src/main.slime");
+    let v1 = "struct S { x: i32 }\nimpl S {\n    fn main(self) -> i32 { self.x }\n}\nfn helper(v: i32) -> i32 { v + 1 }\npub fn main() -> i32 { helper(1) }\n";
+    let v2 = "struct S { x: i32 }\nimpl S {\n    fn main(self) -> i32 { self.x }\n}\nfn helper(v: i32) -> i32 { v + 1 }\npub fn main() -> i32 {\n    let y = helper(1)\n    y + 2\n}\n";
+    let v3 = "struct S { x: i32 }\nimpl S {\n    fn main(self) -> i32 { self.x }\n}\nfn helper(v: i32) -> i32 { v + 1 }\n";
+    fs::write(&main_file, v1).expect("v1");
+
+    let mut client = WatchClient::spawn(tmp.0.to_str().expect("path"));
+    let startup = client.next_line();
+    assert_eq!(json_bool(&startup, "incremental"), Some(false), "{startup}");
+
+    fs::write(&main_file, v2).expect("v2");
+    let ev2 = client.request_check();
+    assert_eq!(json_bool(&ev2, "incremental"), Some(true), "{ev2}");
+
+    fs::write(&main_file, v3).expect("v3");
+    let ev3 = client.request_check();
+    assert!(
+        ev3.contains("\"event\":\"error\"") && ev3.contains("E0201"),
+        "deleting top-level main while keeping impl S.main must emit E0201: {ev3}"
+    );
+}

@@ -1037,7 +1037,11 @@ impl WatchDb {
         if self.package_name.is_some() && (hir.has_secrets || hir.has_shader_operations) {
             return None;
         }
-        if self.entry_requires_main && !hir.fns.values().any(|f| f.name == "main") {
+        if self.entry_requires_main
+            && !hir.fns.values().any(|f| {
+                f.owner.is_none() && f.trait_id.is_none() && !f.from_std && f.name == "main"
+            })
+        {
             return None;
         }
         if self

@@ -214,6 +214,7 @@ struct FileEntry {
     has_hir_linear: bool,
     has_mir_linear: bool,
     has_generic_fns: bool,
+    has_lowering_diags: bool,
     last_reparse_items: Option<(usize, usize)>,
     fingerprints: FileFingerprints,
     syntax: Option<ast::Module>,
@@ -829,6 +830,7 @@ impl SlimeDb {
                     let mut index = old.index;
                     index.rev_deps = snap.rev_deps;
                     index.rev_proj_deps = snap.rev_proj_deps;
+                    let snap_has_mir_linear = snap.verified.has_linear_types();
                     self.total_cache_hits += 1;
                     self.files.insert(
                         fid,
@@ -850,11 +852,12 @@ impl SlimeDb {
                             has_comptime_blocks: snap.text.contains("comptime"),
                             has_block_items: hir.defs.iter().any(|d| d.name.starts_with("__slime_local_")),
                             has_hir_linear: hir_has_linear_types(&hir),
-                            has_mir_linear: false,
+                            has_mir_linear: snap_has_mir_linear,
                             has_generic_fns: hir
                                 .fns
                                 .values()
                                 .any(|f| !f.from_std && !f.generics.is_empty()),
+                            has_lowering_diags: false,
                             last_reparse_items: None,
                             fingerprints: snap.fingerprints,
                             syntax,
@@ -1010,6 +1013,7 @@ impl SlimeDb {
                             has_hir_linear,
                             has_mir_linear,
                             has_generic_fns,
+                            has_lowering_diags: false,
                             last_reparse_items: Some(outcome.edit_new_items),
                             fingerprints: outcome.fingerprints,
                             syntax: Some(outcome.new_ast),
@@ -1054,6 +1058,7 @@ impl SlimeDb {
                         has_hir_linear,
                         has_mir_linear,
                         has_generic_fns,
+                        has_lowering_diags: false,
                         last_reparse_items: None,
                         fingerprints: input.fingerprints,
                         syntax: None,
@@ -1340,6 +1345,7 @@ impl SlimeDb {
                     has_hir_linear: snap_has_hir_linear,
                     has_mir_linear: snap_has_mir_linear,
                     has_generic_fns: snap_has_generic_fns,
+                    has_lowering_diags: false,
                     last_reparse_items: None,
                     fingerprints: snap.fingerprints,
                     syntax: None,
@@ -1401,8 +1407,8 @@ impl SlimeDb {
                     .map_or(true, |m| can_shift_mir_spans_from(m, fid, old_end, delta));
                 diags_ok
                     && mir_ok
-                    && old.index.shift_spans_from(fid, old_end, delta)
                     && slime_hir::shift_hir_spans_from(&mut old.hir, fid, old_end, delta)
+                    && old.index.shift_spans_from(fid, old_end, delta)
                     && {
                         for d in old.check.diagnostics.as_mut_slice() {
                             shift_diagnostic_in_place(d, old_end, delta);
@@ -1459,6 +1465,13 @@ impl SlimeDb {
                 let check_ok = old.check.diagnostics.is_empty()
                     || (old.verified.is_none()
                         && old.check_sigs.is_some()
+                        && !old.has_lowering_diags
+                        && !old.hir.has_shader_operations
+                        && !old
+                            .hir
+                            .fns
+                            .values()
+                            .any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu)
                         && old.check.diagnostics.as_slice().iter().all(|d| {
                             can_shift_diagnostic(d, &edit.old_range, edit.byte_delta)
                         }));
@@ -1591,6 +1604,7 @@ impl SlimeDb {
             let old_has_hir_linear = old.has_hir_linear;
             let old_has_mir_linear = old.has_mir_linear;
             let old_has_generic_fns = old.has_generic_fns;
+            let old_has_lowering_diags = old.has_lowering_diags;
             let mut old_fp = old.fingerprints;
             let old_check = old.check;
             let old_index = old.index;
@@ -1716,6 +1730,17 @@ impl SlimeDb {
                                 } else {
                                     Vec::new()
                                 };
+                                let old_check_clean_for_mini = !old_has_diags
+                                    || edit_old_items.as_deref().is_some_and(|items| {
+                                        items.iter().all(|(_, sp, _, _)| {
+                                            let range = sp.start..sp.end;
+                                            old_check
+                                                .diagnostics
+                                                .as_slice()
+                                                .iter()
+                                                .all(|d| !diag_overlaps_range(d, &range))
+                                        })
+                                    });
                                 let saved_untouched_diags = if old_has_diags {
                                     let mut diags = old_check.diagnostics.as_slice().to_vec();
                                     if summary.byte_delta != 0 {
@@ -1741,17 +1766,6 @@ impl SlimeDb {
                                         .sum::<u32>()
                                         <= 512;
                                 mir_changed_ids = Some(rechecked_ids.clone());
-                                let old_check_clean_for_mini = !old_has_diags
-                                    || edit_old_items.as_deref().is_some_and(|items| {
-                                        items.iter().all(|(_, sp, _, _)| {
-                                            let range = sp.start..sp.end;
-                                            old_check_for_owned
-                                                .diagnostics
-                                                .as_slice()
-                                                .iter()
-                                                .all(|d| !diag_overlaps_range(d, &range))
-                                        })
-                                    });
                                 let mini_ok = signatures.is_empty()
                                     && old_check_clean_for_mini
                                     && summary.changed_defs.len() == 1
@@ -1853,6 +1867,7 @@ impl SlimeDb {
                     let mut mir_reused_functions = 0;
                     let mut mir_evicted_specializations = 0;
                     let mut gpu_functions = BTreeSet::new();
+                    let mut has_lowering_diags = false;
                     if had_verified && !hir.diagnostics.has_errors() && !check.diagnostics.has_errors() {
                         let mut ran_in_place = false;
                         let result = if fast_pure {
@@ -2005,15 +2020,66 @@ impl SlimeDb {
                                                 .map(|function| fn_key(&hir, function)),
                                         );
                                     }
-                                    Err(errors) => check.diagnostics.extend(errors),
+                                    Err(errors) => {
+                                        has_lowering_diags = true;
+                                        check.diagnostics.extend(errors);
+                                    }
                                 }
                             }
                         }
                         match result {
                             Ok(mir) if !check.diagnostics.has_errors() => verified = Some(mir),
                             Ok(_) => {}
-                            Err(errors) => check.diagnostics.extend(errors),
+                            Err(errors) => {
+                                has_lowering_diags = true;
+                                check.diagnostics.extend(errors);
+                            }
                         }
+                    } else if !hir.diagnostics.has_errors() && !check.diagnostics.has_errors() {
+                        if hir
+                            .fns
+                            .values()
+                            .any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu)
+                        {
+                            match slime_lower::lower_to_gpu(&path, &hir, &check) {
+                                Ok(gm) => {
+                                    let names: BTreeSet<_> = gm
+                                        .functions
+                                        .iter()
+                                        .map(|function| function.name.as_str())
+                                        .collect();
+                                    gpu_functions.extend(
+                                        hir.fns
+                                            .values()
+                                            .filter(|function| names.contains(function.name.as_str()))
+                                            .map(|function| fn_key(&hir, function)),
+                                    );
+                                }
+                                Err(errors) => {
+                                    has_lowering_diags = true;
+                                    check.diagnostics.extend(errors);
+                                }
+                            }
+                        }
+                        match slime_lower::lower_to_mir_with_profile(
+                            &path,
+                            &hir,
+                            &check,
+                            slime_lower::BuildProfile::Dev,
+                        )
+                        .and_then(|mut mir| {
+                            slime_lower::verify_mir(&mut mir)?;
+                            Ok(mir)
+                        }) {
+                            Ok(mir) if !check.diagnostics.has_errors() => verified = Some(mir),
+                            Ok(_) => {}
+                            Err(errors) => {
+                                has_lowering_diags = true;
+                                check.diagnostics.extend(errors);
+                            }
+                        }
+                    } else {
+                        has_lowering_diags = old_has_lowering_diags;
                     }
                     let changed: BTreeSet<_> = signatures.union(&bodies).cloned().collect();
                     let mut affected: BTreeSet<_> =
@@ -2479,6 +2545,7 @@ impl SlimeDb {
                             has_hir_linear: old_has_hir_linear,
                             has_mir_linear: next_has_mir_linear,
                             has_generic_fns: next_has_generic_fns,
+                            has_lowering_diags,
                             last_reparse_items: Some(edit_new_items),
                             fingerprints,
                             syntax: Some(module),
@@ -2537,6 +2604,7 @@ impl SlimeDb {
                         has_hir_linear: old_has_hir_linear,
                         has_mir_linear: old_has_mir_linear,
                         has_generic_fns: old_has_generic_fns,
+                        has_lowering_diags: old_has_lowering_diags,
                         last_reparse_items: None,
                         fingerprints: old_fp,
                         syntax: Some(module),
@@ -2849,6 +2917,7 @@ impl SlimeDb {
         let mut verified = None;
         let mut mir_reused_functions = 0;
         let mut gpu_functions = BTreeSet::new();
+        let mut has_lowering_diags = false;
         let mut restored_verified = general_saved_verified;
         if parse_diags.is_empty() && !hir.diagnostics.has_errors() && !check.diagnostics.has_errors() {
             let owned_recovery_mir = if use_owned_recovery && !reuse.ids.is_empty() {
@@ -2956,14 +3025,20 @@ impl SlimeDb {
                                 .filter(|function| names.contains(function.name.as_str()))
                                 .map(|function| fn_key(&hir, function)));
                         }
-                        Err(errors) => check.diagnostics.extend(errors),
+                        Err(errors) => {
+                            has_lowering_diags = true;
+                            check.diagnostics.extend(errors);
+                        }
                     }
                 }
             }
             match result {
                 Ok(module) if !check.diagnostics.has_errors() => verified = Some(module),
                 Ok(_) => {}
-                Err(errors) => check.diagnostics.extend(errors),
+                Err(errors) => {
+                    has_lowering_diags = true;
+                    check.diagnostics.extend(errors);
+                }
             }
         }
         if use_owned_recovery && verified.is_none() {
@@ -3243,7 +3318,7 @@ impl SlimeDb {
             .values()
             .any(|f| !f.from_std && !f.generics.is_empty());
         self.files.insert(fid, FileEntry {
-            path, text, revision, gpu_functions, target, verified, mir_unique_names, mir_fn_index, mir_spec_gc, check_sigs, cached_def_keys, cached_all_fn_ids, cached_all_keys, intervals_disjoint, has_comptime_blocks, has_block_items, has_hir_linear, has_mir_linear, has_generic_fns, last_reparse_items: None, fingerprints, syntax, parse_diags,
+            path, text, revision, gpu_functions, target, verified, mir_unique_names, mir_fn_index, mir_spec_gc, check_sigs, cached_def_keys, cached_all_fn_ids, cached_all_keys, intervals_disjoint, has_comptime_blocks, has_block_items, has_hir_linear, has_mir_linear, has_generic_fns, has_lowering_diags, last_reparse_items: None, fingerprints, syntax, parse_diags,
             hir, check, index, last_good,
         });
         drop(prior);

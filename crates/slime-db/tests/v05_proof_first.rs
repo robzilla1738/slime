@@ -761,3 +761,45 @@ fn v05_10k_edit_rss_plateau_100k() {
     );
     assert!(rss_end <= 2 * 1024 * 1024 * 1024, "RSS exceeded 2 GiB: {rss_end}");
 }
+
+#[test]
+fn round1_review_regressions_gpu_lowering_and_trivia_atomicity() {
+    // 1. Check-only fast path must not suppress lower_to_gpu when old.verified is None.
+    let v1 = "fn helper(x: f32) -> f32 { x + 1.0 }\n@gpu(compute)\nfn kern(x: f32) { let _v = helper(x); }\n";
+    let v2 = "fn helper(x: f32) -> f32 { let s = \"nope\"; x + 1.0 }\n@gpu(compute)\nfn kern(x: f32) { let _v = helper(x); }\n";
+    let mut db = SlimeDb::new();
+    let _ = db.set_file("gpu.slime", v1);
+    let r2 = db.set_file("gpu.slime", v2);
+    let mut cold = SlimeDb::new();
+    let rc = cold.set_file("gpu.slime", v2);
+    assert_eq!(
+        db.diagnostics_json(r2.file),
+        cold.diagnostics_json(rc.file),
+        "incremental GPU lowering diagnostics must match cold"
+    );
+
+    // 2. Variable-length trivia edit on a file containing const scopes must not corrupt index/HIR.
+    let c1 = "const LIMIT: i32 = 4\npub fn use_limit(x: i32) -> i32 { x + LIMIT }\n";
+    let c2 = "// leading longer comment\nconst LIMIT: i32 = 4\npub fn use_limit(x: i32) -> i32 { x + LIMIT }\n";
+    let mut db = SlimeDb::new();
+    let _ = db.set_file("c.slime", c1);
+    let rc2 = db.set_file("c.slime", c2);
+    let mut cold = SlimeDb::new();
+    let rcc = cold.set_file("c.slime", c2);
+    assert_eq!(db.document_symbols(rc2.file), cold.document_symbols(rcc.file));
+    let off = c2.find("use_limit").expect("use_limit") as u32;
+    assert_eq!(db.hover(rc2.file, off), cold.hover(rcc.file, off));
+    assert_eq!(db.goto_definition(rc2.file, off), cold.goto_definition(rcc.file, off));
+
+    // 3. Variable-length trivia edit with a user impl targeting a std type shifts impl span cleanly.
+    let i1 = "pub struct Boxed { pub v: i32 }\npub fn get(b: Boxed) -> i32 { b.v }\n";
+    let i2 = "// shift impl\npub struct Boxed { pub v: i32 }\npub fn get(b: Boxed) -> i32 { b.v }\n";
+    let mut db = SlimeDb::new();
+    let _ = db.set_file("imp.slime", i1);
+    let ri2 = db.set_file("imp.slime", i2);
+    let mut cold = SlimeDb::new();
+    let ric = cold.set_file("imp.slime", i2);
+    assert_eq!(db.document_symbols(ri2.file), cold.document_symbols(ric.file));
+    let go = i2.find("get").expect("get") as u32;
+    assert_eq!(db.hover(ri2.file, go), cold.hover(ric.file, go));
+}
