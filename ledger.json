@@ -497,6 +497,12 @@
     "crates/slime-vm/src/calls/shared.rs"
    ]
   },
+  "L08": {
+   "agent": "l08-builder",
+   "branch": "v0.1.0/work/L08-make-compile-time-code-predictable",
+   "since": "2026-12-30T10:56:26Z",
+   "until": "2026-12-30T22:56:26Z"
+  },
   "L09": {
    "agent": "l09-builder",
    "branch": "v0.1.0/work/L09-complete-the-everyday-library",
