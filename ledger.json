@@ -457,6 +457,23 @@
   }
  },
  "active": {
+  "C01": {
+   "agent": "c01-builder",
+   "branch": "v0.1.0/work/C01-shrink-and-fence-the-code-that-must-be-t",
+   "since": "2026-12-30T12:36:39Z",
+   "until": "2026-12-31T00:36:39Z",
+   "writes": [
+    "crates/slime-cli/src/commands/audit/mod.rs",
+    "crates/slime-cli/src/v05_cli.rs",
+    "crates/slime-cli/tests/golden/commands/audit/help.txt",
+    "crates/slime-cli/tests/golden/help.txt",
+    "crates/slime-mir/src/trusted",
+    "docs/v0.1.0/evidence/orders/C01",
+    "runtime/contracts/check_contracts.py",
+    "runtime/contracts/gen_trusted_wrappers.py",
+    "runtime/slime-rt-c"
+   ]
+  },
   "D07": {
    "agent": "d07-builder",
    "branch": "v0.1.0/work/D07-let-types-clean-up-after-themselves",
