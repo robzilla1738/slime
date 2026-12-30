@@ -1,9 +1,9 @@
 //! Native views keep the public pointer and length at the front of the
 //! descriptor. The private tail describes the storage of the current view.
 //! A null load function denotes ordinary Slime storage.
-use super::*;
+use super::super::*;
 
-pub(super) fn header(m: &Module, ty: &Type) -> &'static str {
+pub(crate) fn header(m: &Module, ty: &Type) -> &'static str {
     if m.adapted_slice(ty) {
         "%slime.View"
     } else {
@@ -12,14 +12,14 @@ pub(super) fn header(m: &Module, ty: &Type) -> &'static str {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Access {
+pub(crate) enum Access {
     Read,
     Write,
     BorrowMut,
     Array,
 }
 
-pub(super) struct Writeback {
+pub(crate) struct Writeback {
     destination: String,
     scratch: String,
     load: String,
@@ -31,7 +31,7 @@ pub(super) struct Writeback {
 }
 
 impl FnEmitter<'_> {
-    pub(super) fn view_field(&mut self, ptr: &str, index: usize, ty: &str) -> String {
+    pub(crate) fn view_field(&mut self, ptr: &str, index: usize, ty: &str) -> String {
         let field = self.next_tmp();
         let value = self.next_tmp();
         let _ = writeln!(
@@ -42,7 +42,7 @@ impl FnEmitter<'_> {
         value
     }
 
-    pub(super) fn index_address(
+    pub(crate) fn index_address(
         &mut self,
         elem: &Type,
         width: Option<u32>,
@@ -69,7 +69,7 @@ impl FnEmitter<'_> {
         result
     }
 
-    pub(super) fn make_view(
+    pub(crate) fn make_view(
         &mut self,
         elem: &Type,
         width: Option<u32>,
@@ -108,7 +108,7 @@ impl FnEmitter<'_> {
 
     /// Materialize just the selected element, never the slice. Allocate in
     /// the function entry so the bound is independent of loop iterations.
-    pub(super) fn view_element(
+    pub(crate) fn view_element(
         &mut self,
         header: &str,
         address: &str,
@@ -149,7 +149,7 @@ impl FnEmitter<'_> {
         (pointer, write)
     }
 
-    pub(super) fn defer_write(
+    pub(crate) fn defer_write(
         &mut self,
         mut write: Writeback,
         access: Access,
@@ -169,7 +169,7 @@ impl FnEmitter<'_> {
             self.direct_writes.push(write);
         }
     }
-    pub(super) fn finish_writes(&mut self, borrowed: bool) {
+    pub(crate) fn finish_writes(&mut self, borrowed: bool) {
         let pending = if borrowed {
             &mut self.borrow_writes
         } else {
@@ -215,7 +215,7 @@ impl FnEmitter<'_> {
     }
 }
 
-pub(super) struct ArrayPath {
+pub(crate) struct ArrayPath {
     pub header: String,
     pub address: String,
     pub steps: Vec<String>,
@@ -224,7 +224,7 @@ pub(super) struct ArrayPath {
 impl FnEmitter<'_> {
     // Intermediate slice headers reside inside the converted parent. Only
     // the innermost projection can address a fixed array in C storage.
-    pub(super) fn projects_final_view(
+    pub(crate) fn projects_final_view(
         &self,
         place: &Place,
         step: usize,
@@ -249,7 +249,7 @@ impl FnEmitter<'_> {
 
     // Project through the actual C struct fields rather than returning a
     // pointer into an element temporary. Indices were checked by resolve_place.
-    pub(super) fn project_array(
+    pub(crate) fn project_array(
         &mut self,
         path: ArrayPath,
         ptr: &str,
@@ -303,7 +303,7 @@ impl FnEmitter<'_> {
 /// materialized record uses wide MIR carriers, whereas a helper borrowing a
 /// fixed array directly uses its declared packed width. Scalar references
 /// to packed fields have the opposite conversion.
-pub(super) struct BorrowStorage {
+pub(crate) struct BorrowStorage {
     pub original: String,
     pub argument: String,
     pub ty: Type,
@@ -312,7 +312,7 @@ pub(super) struct BorrowStorage {
 }
 
 impl FnEmitter<'_> {
-    pub(super) fn borrow_argument(
+    pub(crate) fn borrow_argument(
         &mut self,
         callee: &Operand,
         index: usize,
@@ -360,7 +360,7 @@ impl FnEmitter<'_> {
         argument
     }
 
-    pub(super) fn transfer_borrow(&mut self, borrow: &BorrowStorage, returning: bool) {
+    pub(crate) fn transfer_borrow(&mut self, borrow: &BorrowStorage, returning: bool) {
         let BorrowStorage {
             original,
             argument,

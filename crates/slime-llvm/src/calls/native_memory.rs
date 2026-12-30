@@ -1,10 +1,10 @@
 //! Trusted native FFI operations for exchanging byte buffers with the OS.
 //! Raw addresses are valid only for the lifetime of their backing storage.
 //! As with other extern calls, the caller must uphold that contract.
-use super::*;
+use super::super::*;
 use slime_mir::ExternFnDef;
 
-pub(super) fn emit(
+pub(crate) fn emit(
     out: &mut String,
     module: &Module,
     ext: &ExternFnDef,

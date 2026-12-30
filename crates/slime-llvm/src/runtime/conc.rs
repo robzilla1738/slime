@@ -11,9 +11,9 @@ use std::fmt::Write as _;
 
 use slime_mir::{Function, MirIntrinsic, Module, Type};
 
-use super::{abi, llvm_type, llvm_type_size_align, CodegenOptions, Target};
+use crate::emit::{abi, llvm_type, llvm_type_size_align, CodegenOptions, Target};
 
-pub(super) fn module_uses_tasks(m: &Module) -> bool {
+pub(crate) fn module_uses_tasks(m: &Module) -> bool {
     m.functions.iter().any(|f| {
         matches!(
             f.intrinsic,
@@ -46,7 +46,7 @@ pub(super) fn module_uses_tasks(m: &Module) -> bool {
     })
 }
 
-pub(super) fn module_uses_conc_alloc(m: &Module) -> bool {
+pub(crate) fn module_uses_conc_alloc(m: &Module) -> bool {
     m.functions.iter().any(|f| {
         matches!(
             f.intrinsic,
@@ -64,7 +64,7 @@ pub(super) fn module_uses_conc_alloc(m: &Module) -> bool {
     })
 }
 
-pub(super) fn emit_task_decls(out: &mut String, m: &Module, target: Target) {
+pub(crate) fn emit_task_decls(out: &mut String, m: &Module, target: Target) {
     if !module_uses_tasks(m) || target != Target::Native {
         return;
     }
@@ -134,7 +134,7 @@ done:
     );
 }
 
-pub(super) fn emit_conc_helpers(out: &mut String, m: &Module, options: &CodegenOptions, workers: &super::task_failure::Workers) {
+pub(crate) fn emit_conc_helpers(out: &mut String, m: &Module, options: &CodegenOptions, workers: &crate::emit::task_failure::Workers) {
     let target = options.target;
     let is_wasm = target == Target::Wasm32;
     for f in &m.functions {
@@ -346,7 +346,7 @@ held:
     );
 }
 
-fn emit_lock_acquire(out: &mut String, ret_hdr: &str, workers: &super::IntrinsicWorkers<'_>) {
+fn emit_lock_acquire(out: &mut String, ret_hdr: &str, workers: &crate::emit::IntrinsicWorkers<'_>) {
     out.push_str(
         "  %lk = load ptr, ptr %blk, align 8
   %tid = call i64 @slime_lock_acquire_blocking(ptr %lk)
@@ -369,14 +369,14 @@ fail:
     let _ = writeln!(out, "held:");
 }
 
-pub(super) fn emit_conc_intrinsic(
+pub(crate) fn emit_conc_intrinsic(
     out: &mut String,
     m: &Module,
     f: &Function,
     options: &CodegenOptions,
     intr: &MirIntrinsic,
     ret_hdr: &str,
-    workers: super::IntrinsicWorkers<'_>,
+    workers: crate::emit::IntrinsicWorkers<'_>,
 ) -> bool {
     let target = options.target;
     let is_wasm = target == Target::Wasm32;

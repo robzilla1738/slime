@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 const WIDTH: usize = 16;
 
-pub(super) struct Predicate {
+pub(crate) struct Predicate {
     ops: Vec<Op>,
     result: usize,
 }
@@ -20,7 +20,7 @@ enum Op {
 }
 
 impl Predicate {
-    pub(super) fn project<'a>(
+    pub(crate) fn project<'a>(
         cb: &Function,
         column_types: impl Iterator<Item = &'a str>,
         args: impl ExactSizeIterator<Item = &'a str>,
@@ -148,7 +148,7 @@ impl Predicate {
     /// With either operand at least 2^-102 in magnitude, the gap to either
     /// neighbor is at least 2^-126, so even flush-to-zero preserves the sign.
     /// Keep the original arithmetic for actual row updates and dynamic bounds.
-    pub(super) fn specialize_column_order(&mut self, out: &mut String, pending: &mut Vec<String>) {
+    pub(crate) fn specialize_column_order(&mut self, out: &mut String, pending: &mut Vec<String>) {
         let Op::Comparison(op @ ("fcmp ogt" | "fcmp olt"), left, right) = self.ops[self.result]
         else {
             return;
@@ -197,7 +197,7 @@ impl Predicate {
 
     /// Emit the same ordered floating-point operations into either an existing
     /// function or a standalone helper with its own SSA namespace.
-    pub(super) fn vector<const LANES: usize>(
+    pub(crate) fn vector<const LANES: usize>(
         &self,
         index: &str,
         column: impl Fn(usize) -> (String, String),
@@ -235,7 +235,7 @@ impl Predicate {
         names.swap_remove(self.result)
     }
 
-    pub(super) fn mask<const LANES: usize>(
+    pub(crate) fn mask<const LANES: usize>(
         &self,
         em: &mut FnEmitter<'_>,
         row: &RowLayout<'_>,
@@ -260,7 +260,7 @@ impl Predicate {
     }
 }
 
-pub(super) fn scan(
+pub(crate) fn scan(
     em: &mut FnEmitter<'_>,
     row: &RowLayout<'_>,
     predicate: &Predicate,

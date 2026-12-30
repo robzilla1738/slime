@@ -11,7 +11,7 @@ use slime_mir::{Module, PrintFormat, Statement};
 use crate::emit::Target;
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct PrintUsage {
+pub(crate) struct PrintUsage {
     pub empty: bool,
     pub str_val: bool,
     pub string_val: bool,
@@ -22,7 +22,7 @@ pub(super) struct PrintUsage {
 }
 
 impl PrintUsage {
-    pub(super) fn scan(m: &Module) -> Self {
+    pub(crate) fn scan(m: &Module) -> Self {
         let mut u = Self::default();
         for f in &m.functions {
             for b in &f.blocks {
@@ -49,7 +49,7 @@ impl PrintUsage {
         u
     }
 
-    pub(super) fn any(self) -> bool {
+    pub(crate) fn any(self) -> bool {
         self.empty
             || self.str_val
             || self.string_val
@@ -59,7 +59,7 @@ impl PrintUsage {
     }
 }
 
-pub(super) fn emit_helpers(out: &mut String, usage: PrintUsage, target: Target) {
+pub(crate) fn emit_helpers(out: &mut String, usage: PrintUsage, target: Target) {
     if !usage.any() && !usage.eprintln {
         return;
     }

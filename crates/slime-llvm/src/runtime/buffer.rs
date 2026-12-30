@@ -1,9 +1,9 @@
 //! A buffer uses the first four fields of the owned storage header. Unlike a
 //! generational table it has no slot, free-list or row indirection allocations.
 //! Dense indices never escape to source code as public handles.
-use super::*;
+use super::super::*;
 
-pub(super) fn emit(out: &mut String, m: &Module, id: u32, target: Target, bits: Option<u32>) {
+pub(crate) fn emit(out: &mut String, m: &Module, id: u32, target: Target, bits: Option<u32>) {
     let ty = &m.table_types[id as usize].elem_ty;
     let bits = bits.filter(|_| target == Target::Native);
     let row = llvm_type(m, ty);

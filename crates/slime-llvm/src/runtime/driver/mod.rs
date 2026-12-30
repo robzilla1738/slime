@@ -464,7 +464,7 @@ pub fn compile_native_with_units(
             fs::write(compat_dir.join(name), content)
                 .map_err(|e| CodegenError::new(format!("failed to stage win32-compat/{name}: {e}")))
         };
-        stage("slime_win32.h", include_str!("../../../runtime/win32-compat/slime_win32.h"))?;
+        stage("slime_win32.h", include_str!("../../../../../runtime/win32-compat/slime_win32.h"))?;
         let shadow = "#include \"slime_win32.h\"\n";
         for name in [
             "pthread.h", "unistd.h", "dirent.h", "poll.h", "netdb.h", "strings.h", "spawn.h",
@@ -524,12 +524,12 @@ pub fn compile_native_with_units(
         if uses_trap_site {
             fs::write(
                 tmp.join("slime_rt.h"),
-                include_str!("../../../runtime/slime-rt-c/slime_rt.h"),
+                include_str!("../../../../../runtime/slime-rt-c/slime_rt.h"),
             )
             .map_err(|e| CodegenError::new(format!("failed to stage slime_rt.h: {e}")))?;
             fs::write(
                 &rt_c_path,
-                include_str!("../../../runtime/slime-rt-c/slime_rt.c"),
+                include_str!("../../../../../runtime/slime-rt-c/slime_rt.c"),
             )
             .map_err(|e| CodegenError::new(format!("failed to stage slime_rt.c: {e}")))?;
         }
@@ -575,7 +575,7 @@ pub fn compile_native_with_units(
     if uses_cap_clock {
         stage_c(
             "slime_cap_clock.c",
-            include_str!("../../../runtime/slime-rt-io/slime_cap_clock.c"),
+            include_str!("../../../../../runtime/slime-rt-io/slime_cap_clock.c"),
         )?;
     }
     if uses_cap_process {
@@ -584,32 +584,32 @@ pub fn compile_native_with_units(
         }
         stage_c(
             "slime_cap_process.c",
-            include_str!("../../../runtime/slime-rt-io/slime_cap_process.c"),
+            include_str!("../../../../../runtime/slime-rt-io/slime_cap_process.c"),
         )?;
         if record_enabled {
             cap_cflags.push("-DSLIME_STORE_RECORDING".to_owned());
         }
     }
     if uses_cap_fs {
-        stage_c("slime_io.h", include_str!("../../../runtime/slime-rt-io/slime_io.h"))?;
-        stage_c("slime_io.c", include_str!("../../../runtime/slime-rt-io/slime_io.c"))?;
-        stage_c("slime_io_v1.h", include_str!("../../../runtime/slime-rt-io/slime_io_v1.h"))?;
-        stage_c("slime_io_v1.c", include_str!("../../../runtime/slime-rt-io/slime_io_v1.c"))?;
-        stage_c("slime_cap_fs.c", include_str!("../../../runtime/slime-rt-io/slime_cap_fs.c"))?;
+        stage_c("slime_io.h", include_str!("../../../../../runtime/slime-rt-io/slime_io.h"))?;
+        stage_c("slime_io.c", include_str!("../../../../../runtime/slime-rt-io/slime_io.c"))?;
+        stage_c("slime_io_v1.h", include_str!("../../../../../runtime/slime-rt-io/slime_io_v1.h"))?;
+        stage_c("slime_io_v1.c", include_str!("../../../../../runtime/slime-rt-io/slime_io_v1.c"))?;
+        stage_c("slime_cap_fs.c", include_str!("../../../../../runtime/slime-rt-io/slime_cap_fs.c"))?;
         if !record_enabled {
             cap_cflags.push("-DSLIME_IO_NO_RECORD".to_owned());
         }
     }
     if uses_cap_net {
         if !uses_cap_fs {
-            stage_c("slime_io.h", include_str!("../../../runtime/slime-rt-io/slime_io.h"))?;
-            stage_c("slime_io_v1.h", include_str!("../../../runtime/slime-rt-io/slime_io_v1.h"))?;
+            stage_c("slime_io.h", include_str!("../../../../../runtime/slime-rt-io/slime_io.h"))?;
+            stage_c("slime_io_v1.h", include_str!("../../../../../runtime/slime-rt-io/slime_io_v1.h"))?;
             if !record_enabled {
                 cap_cflags.push("-DSLIME_IO_NO_RECORD".to_owned());
             }
         }
-        stage_c("slime_net_v1.c", include_str!("../../../runtime/slime-rt-io/slime_net_v1.c"))?;
-        stage_c("slime_cap_net.c", include_str!("../../../runtime/slime-rt-io/slime_cap_net.c"))?;
+        stage_c("slime_net_v1.c", include_str!("../../../../../runtime/slime-rt-io/slime_net_v1.c"))?;
+        stage_c("slime_cap_net.c", include_str!("../../../../../runtime/slime-rt-io/slime_cap_net.c"))?;
         if uses_tasks {
             cap_cflags.push("-DSLIME_HAS_TASKS".to_owned());
         }
@@ -618,18 +618,18 @@ pub fn compile_native_with_units(
         }
     }
     if uses_cap_http || uses_cap_ws {
-        stage_c("slime_http_v1.h", include_str!("../../../runtime/slime-rt-io/slime_http_v1.h"))?;
+        stage_c("slime_http_v1.h", include_str!("../../../../../runtime/slime-rt-io/slime_http_v1.h"))?;
         if uses_cap_http {
-            stage_c("slime_cap_http.c", include_str!("../../../runtime/slime-rt-io/slime_cap_http.c"))?;
+            stage_c("slime_cap_http.c", include_str!("../../../../../runtime/slime-rt-io/slime_cap_http.c"))?;
         }
         if uses_cap_ws {
-            stage_c("slime_cap_ws.c", include_str!("../../../runtime/slime-rt-io/slime_cap_ws.c"))?;
+            stage_c("slime_cap_ws.c", include_str!("../../../../../runtime/slime-rt-io/slime_cap_ws.c"))?;
         }
     }
     if uses_cap_db {
-        stage_c("slime_store.h", include_str!("../../../runtime/slime-rt-store/slime_store.h"))?;
-        stage_c("slime_store.c", include_str!("../../../runtime/slime-rt-store/slime_store.c"))?;
-        stage_c("slime_cap_db.c", include_str!("../../../runtime/slime-rt-store/slime_cap_db.c"))?;
+        stage_c("slime_store.h", include_str!("../../../../../runtime/slime-rt-store/slime_store.h"))?;
+        stage_c("slime_store.c", include_str!("../../../../../runtime/slime-rt-store/slime_store.c"))?;
+        stage_c("slime_cap_db.c", include_str!("../../../../../runtime/slime-rt-store/slime_cap_db.c"))?;
         if record_enabled {
             cap_cflags.push("-DSLIME_STORE_RECORDING".to_owned());
             cap_cflags.push("-DSLIME_CAP_DB_ACTIVE".to_owned());
@@ -670,10 +670,10 @@ pub fn compile_native_with_units(
         }
     }
     if uses_cap_tls {
-        stage_c("slime_tls.h", include_str!("../../../runtime/slime-rt-tls/slime_tls.h"))?;
-        stage_c("slime_tls.c", include_str!("../../../runtime/slime-rt-tls/slime_tls.c"))?;
+        stage_c("slime_tls.h", include_str!("../../../../../runtime/slime-rt-tls/slime_tls.h"))?;
+        stage_c("slime_tls.c", include_str!("../../../../../runtime/slime-rt-tls/slime_tls.c"))?;
         if llvm_ir.contains("@slime_cap_tls_") {
-            stage_c("slime_cap_tls.c", include_str!("../../../runtime/slime-rt-tls/slime_cap_tls.c"))?;
+            stage_c("slime_cap_tls.c", include_str!("../../../../../runtime/slime-rt-tls/slime_cap_tls.c"))?;
         }
     }
     let triple = options.native_triple.as_str();
@@ -688,35 +688,35 @@ pub fn compile_native_with_units(
             .map_err(|e| CodegenError::new(format!("failed to create slime-rt-desktop staging dir: {e}")))?;
         fs::write(
             io_dir.join("slime_io.h"),
-            include_str!("../../../runtime/slime-rt-io/slime_io.h"),
+            include_str!("../../../../../runtime/slime-rt-io/slime_io.h"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_io.h: {e}")))?;
         fs::write(
             desk_dir.join("slime_desktop_v1.h"),
-            include_str!("../../../runtime/slime-rt-desktop/slime_desktop_v1.h"),
+            include_str!("../../../../../runtime/slime-rt-desktop/slime_desktop_v1.h"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_desktop_v1.h: {e}")))?;
         fs::write(
             desk_dir.join("slime_a11y_v1.h"),
-            include_str!("../../../runtime/slime-rt-desktop/slime_a11y_v1.h"),
+            include_str!("../../../../../runtime/slime-rt-desktop/slime_a11y_v1.h"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_a11y_v1.h: {e}")))?;
         let d_v1 = desk_dir.join("slime_desktop_v1.c");
         fs::write(
             &d_v1,
-            include_str!("../../../runtime/slime-rt-desktop/slime_desktop_v1.c"),
+            include_str!("../../../../../runtime/slime-rt-desktop/slime_desktop_v1.c"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_desktop_v1.c: {e}")))?;
         let d_a11y = desk_dir.join("slime_a11y_v1.c");
         fs::write(
             &d_a11y,
-            include_str!("../../../runtime/slime-rt-desktop/slime_a11y_v1.c"),
+            include_str!("../../../../../runtime/slime-rt-desktop/slime_a11y_v1.c"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_a11y_v1.c: {e}")))?;
         let d_cap = desk_dir.join("slime_cap_desktop.c");
         fs::write(
             &d_cap,
-            include_str!("../../../runtime/slime-rt-desktop/slime_cap_desktop.c"),
+            include_str!("../../../../../runtime/slime-rt-desktop/slime_cap_desktop.c"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_cap_desktop.c: {e}")))?;
         cap_c_srcs.push(d_v1);
@@ -727,13 +727,13 @@ pub fn compile_native_with_units(
         if is_apple && !is_cross {
             fs::write(
                 desk_dir.join("slime_menu_macos.h"),
-                include_str!("../../../runtime/slime-rt-desktop/slime_menu_macos.h"),
+                include_str!("../../../../../runtime/slime-rt-desktop/slime_menu_macos.h"),
             )
             .map_err(|e| CodegenError::new(format!("failed to stage slime_menu_macos.h: {e}")))?;
             let d_menu = desk_dir.join("slime_menu_macos.m");
             fs::write(
                 &d_menu,
-                include_str!("../../../runtime/slime-rt-desktop/slime_menu_macos.m"),
+                include_str!("../../../../../runtime/slime-rt-desktop/slime_menu_macos.m"),
             )
             .map_err(|e| CodegenError::new(format!("failed to stage slime_menu_macos.m: {e}")))?;
             cap_objc_srcs.push(d_menu);
@@ -923,39 +923,39 @@ pub fn compile_native_with_units(
     if record_enabled {
         fs::write(
             tmp.join("slime_record.h"),
-            include_str!("../../../runtime/slime-rt-record/slime_record.h"),
+            include_str!("../../../../../runtime/slime-rt-record/slime_record.h"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_record.h: {e}")))?;
         fs::write(
             &rec_c_path,
-            include_str!("../../../runtime/slime-rt-record/slime_record.c"),
+            include_str!("../../../../../runtime/slime-rt-record/slime_record.c"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_record.c: {e}")))?;
         fs::write(
             &rt_rec_c_path,
-            include_str!("../../../runtime/slime-rt-record/slime_runtime_record.c"),
+            include_str!("../../../../../runtime/slime-rt-record/slime_runtime_record.c"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_runtime_record.c: {e}")))?;
         fs::write(
             tmp.join("slime_checkpoint.h"),
-            include_str!("../../../runtime/slime-rt-checkpoint/slime_checkpoint.h"),
+            include_str!("../../../../../runtime/slime-rt-checkpoint/slime_checkpoint.h"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_checkpoint.h: {e}")))?;
         fs::write(
             &ckpt_c_path,
-            include_str!("../../../runtime/slime-rt-checkpoint/slime_checkpoint.c"),
+            include_str!("../../../../../runtime/slime-rt-checkpoint/slime_checkpoint.c"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_checkpoint.c: {e}")))?;
     }
     if uses_tasks {
         fs::write(
             tmp.join("slime_tasks.h"),
-            include_str!("../../../runtime/slime-rt-tasks/slime_tasks.h"),
+            include_str!("../../../../../runtime/slime-rt-tasks/slime_tasks.h"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_tasks.h: {e}")))?;
         fs::write(
             &tasks_c_path,
-            include_str!("../../../runtime/slime-rt-tasks/slime_tasks.c"),
+            include_str!("../../../../../runtime/slime-rt-tasks/slime_tasks.c"),
         )
         .map_err(|e| CodegenError::new(format!("failed to stage slime_tasks.c: {e}")))?;
     }
@@ -1486,7 +1486,7 @@ fn link_wasm(
         })
     {
         let helper = tmp.join("wasm_multi3.c");
-        fs::write(&helper, include_bytes!("wasm_multi3.c"))
+        fs::write(&helper, include_bytes!("../../wasm_multi3.c"))
             .map_err(|e| CodegenError::new(format!("cannot stage wasm multiply helper: {e}")))?;
         cmd.arg(compile_c(&helper, &[])?);
     }
@@ -1835,7 +1835,7 @@ pub fn link_c_entries_for_cpu(
 }
 
 #[cfg(all(test, unix))]
-#[path = "recorded_heap_test.rs"]
+#[path = "../../profile/recorded_heap_test.rs"]
 mod recorded_heap_test;
 
 #[cfg(test)]

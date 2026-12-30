@@ -1,7 +1,7 @@
 //! A failed join in a worker's callee must cross its callers before the
 //! scheduler can cancel siblings. Keep the ordinary ABI and trap behavior
 //! intact by specializing just the paths from tasks to panic exits.
-use super::*;
+use super::super::*;
 use slime_mir::{BlockId, FuncId, FuncSig, FuncSigId, MirIntrinsic};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -33,10 +33,10 @@ fn callee(m: &Module, f: &Function, term: &Terminator) -> Option<Node> {
 }
 
 #[derive(Default)]
-pub(super) struct Workers(BTreeSet<Node>);
+pub(crate) struct Workers(BTreeSet<Node>);
 
 impl Workers {
-    pub(super) fn emit(
+    pub(crate) fn emit(
         out: &mut String,
         module: &Module,
         options: &CodegenOptions,
@@ -195,11 +195,11 @@ impl Workers {
         let _ = writeln!(out, "}}");
     }
 
-    pub(super) fn contains(&self, f: FuncId) -> bool {
+    pub(crate) fn contains(&self, f: FuncId) -> bool {
         self.0.contains(&Node::Function(f))
     }
 
-    pub(super) fn invoke(&self, out: &mut String, f: &Function, arg: &str) {
+    pub(crate) fn invoke(&self, out: &mut String, f: &Function, arg: &str) {
         if self.contains(f.id) {
             let _ = writeln!(out, "  %failed = alloca i32");
             let _ = writeln!(out, "  store i32 0, ptr %failed");
@@ -219,7 +219,7 @@ impl Workers {
         }
     }
 
-    pub(super) fn cleanup(&self, m: &Module, f: &Function) -> Cleanup {
+    pub(crate) fn cleanup(&self, m: &Module, f: &Function) -> Cleanup {
         let calls = f
             .blocks
             .iter()
@@ -232,15 +232,15 @@ impl Workers {
     }
 }
 
-pub(super) struct Cleanup(BTreeMap<BlockId, Vec<LocalId>>);
+pub(crate) struct Cleanup(BTreeMap<BlockId, Vec<LocalId>>);
 
 impl FnEmitter<'_> {
-    pub(super) fn worker_failure(&mut self, code: TrapCode) {
+    pub(crate) fn worker_failure(&mut self, code: TrapCode) {
         let _ = writeln!(self.out, "  store i32 {}, ptr %worker_failed", code as u32);
         self.worker_return_zero();
     }
 
-    pub(super) fn worker_failure_value(&mut self, code_i32: &str) {
+    pub(crate) fn worker_failure_value(&mut self, code_i32: &str) {
         let _ = writeln!(self.out, "  store i32 {code_i32}, ptr %worker_failed");
         self.worker_return_zero();
     }
@@ -260,7 +260,7 @@ impl FnEmitter<'_> {
         }
     }
 
-    pub(super) fn worker_check(&mut self, locals: &[LocalId]) -> Result<(), CodegenError> {
+    pub(crate) fn worker_check(&mut self, locals: &[LocalId]) -> Result<(), CodegenError> {
         let block = BlockId(self.cur_block.expect("worker call in a MIR block"));
         let err_code = self.next_tmp();
         let failed = self.next_tmp();
@@ -324,7 +324,7 @@ fn stmt_may_trap(stmt: &Statement) -> bool {
 }
 
 impl Cleanup {
-    pub(super) fn drops(&self, block: Option<u32>) -> Option<&[LocalId]> {
+    pub(crate) fn drops(&self, block: Option<u32>) -> Option<&[LocalId]> {
         self.0.get(&BlockId(block?)).map(Vec::as_slice)
     }
 }

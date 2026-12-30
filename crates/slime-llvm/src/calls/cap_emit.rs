@@ -523,7 +523,7 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn cap_store_result_unit(&mut self, dst: &Place, rc: &str) -> Result<(), CodegenError> {
-        let (dst_ptr, dst_ty) = self.place_address(dst, super::view::Access::Write)?;
+        let (dst_ptr, dst_ty) = self.place_address(dst, crate::emit::view::Access::Write)?;
         let Type::Enum(eid) = dst_ty else {
             return Err(CodegenError::new("expected Result enum destination"));
         };
@@ -555,7 +555,7 @@ impl<'a> FnEmitter<'a> {
         out_slot: &str,
         ok_llvm_ty: &str,
     ) -> Result<(), CodegenError> {
-        let (dst_ptr, dst_ty) = self.place_address(dst, super::view::Access::Write)?;
+        let (dst_ptr, dst_ty) = self.place_address(dst, crate::emit::view::Access::Write)?;
         let Type::Enum(eid) = dst_ty else {
             return Err(CodegenError::new("expected Result enum destination"));
         };
@@ -608,7 +608,7 @@ impl<'a> FnEmitter<'a> {
         rc: &str,
         write_ok: impl FnOnce(&mut Self, &str) -> Result<(), CodegenError>,
     ) -> Result<(), CodegenError> {
-        let (dst_ptr, dst_ty) = self.place_address(dst, super::view::Access::Write)?;
+        let (dst_ptr, dst_ty) = self.place_address(dst, crate::emit::view::Access::Write)?;
         let Type::Enum(eid) = dst_ty else {
             return Err(CodegenError::new("expected Result enum destination"));
         };
@@ -786,7 +786,7 @@ impl<'a> FnEmitter<'a> {
         ptr_slot: &str,
         len_slot: &str,
     ) -> Result<(), CodegenError> {
-        let (dst_ptr, dst_ty) = self.place_address(dst, super::view::Access::Write)?;
+        let (dst_ptr, dst_ty) = self.place_address(dst, crate::emit::view::Access::Write)?;
         let Type::Enum(eid) = dst_ty else {
             return Err(CodegenError::new("expected Option<String> destination"));
         };
@@ -932,7 +932,7 @@ impl<'a> FnEmitter<'a> {
             }
             // Default release builds omit fault-injection barrier symbols completely.
             if let Some(d) = dst {
-                let (dst_ptr, dst_ty) = self.place_address(d, super::view::Access::Write)?;
+                let (dst_ptr, dst_ty) = self.place_address(d, crate::emit::view::Access::Write)?;
                 if let Type::Enum(eid) = dst_ty {
                     let _ = writeln!(self.out, "  store %enum.E{} zeroinitializer, ptr {dst_ptr}", eid.0);
                 }
@@ -947,7 +947,7 @@ impl<'a> FnEmitter<'a> {
                 let r = self.next_tmp();
                 let _ = writeln!(self.out, "  {r} = call i64 @{sym}()");
                 if let Some(d) = dst {
-                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    let (dp, dty) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.store_place(d, &dp, &dty, &r);
                 }
             }
@@ -955,7 +955,7 @@ impl<'a> FnEmitter<'a> {
                 let r = self.next_tmp();
                 let _ = writeln!(self.out, "  {r} = call float @{sym}()");
                 if let Some(d) = dst {
-                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    let (dp, dty) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.store_place(d, &dp, &dty, &r);
                 }
             }
@@ -964,7 +964,7 @@ impl<'a> FnEmitter<'a> {
                 let r = self.next_tmp();
                 let _ = writeln!(self.out, "  {r} = call i64 @{sym}(i64 {dl})");
                 if let Some(d) = dst {
-                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    let (dp, dty) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.store_place(d, &dp, &dty, &r);
                 }
             }
@@ -975,7 +975,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {r8} = call i8 @{sym}(i64 {dl})");
                 let _ = writeln!(self.out, "  {r1} = icmp ne i8 {r8}, 0");
                 if let Some(d) = dst {
-                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    let (dp, dty) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.store_place(d, &dp, &dty, &r1);
                 }
             }
@@ -1298,7 +1298,7 @@ impl<'a> FnEmitter<'a> {
                 let r = self.next_tmp();
                 let _ = writeln!(self.out, "  {r} = call i32 @{sym}(i64 {h})");
                 if let Some(d) = dst {
-                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    let (dp, dty) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.store_place(d, &dp, &dty, &r);
                 }
             }
@@ -1391,7 +1391,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  call void @{sym}(i64 {h}, ptr {buf}, i64 512, ptr {out_l})");
                 if let Some(d) = dst {
                     let dty = self.place_ty_for_cap(d)?;
-                    let (dp, _) = self.place_address(d, super::view::Access::Write)?;
+                    let (dp, _) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.cap_fill_byte_table_direct(&dp, &dty, &out_p, &out_l)?;
                 }
             }
@@ -1400,7 +1400,7 @@ impl<'a> FnEmitter<'a> {
                 let r = self.next_tmp();
                 let _ = writeln!(self.out, "  {r} = call i32 @{sym}()");
                 if let Some(d) = dst {
-                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    let (dp, dty) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.store_place(d, &dp, &dty, &r);
                 }
             }
@@ -1413,7 +1413,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  call i32 @{sym}(i32 {idx}, ptr {out_p}, ptr {out_l})");
                 if let Some(d) = dst {
                     let dty = self.place_ty_for_cap(d)?;
-                    let (dp, _) = self.place_address(d, super::view::Access::Write)?;
+                    let (dp, _) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.cap_fill_byte_table_direct(&dp, &dty, &out_p, &out_l)?;
                 }
             }
@@ -1437,7 +1437,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {r8} = call i8 @{sym}()");
                 let _ = writeln!(self.out, "  {r1} = icmp ne i8 {r8}, 0");
                 if let Some(d) = dst {
-                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    let (dp, dty) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.store_place(d, &dp, &dty, &r1);
                 }
             }
@@ -1534,7 +1534,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  call void @{sym}(i64 {h}, ptr {out_p}, ptr {out_l})");
                 if let Some(d) = dst {
                     let dty = self.place_ty_for_cap(d)?;
-                    let (dp, _) = self.place_address(d, super::view::Access::Write)?;
+                    let (dp, _) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.cap_fill_byte_table_direct(&dp, &dty, &out_p, &out_l)?;
                 }
             }
@@ -1557,7 +1557,7 @@ impl<'a> FnEmitter<'a> {
                 let r = self.next_tmp();
                 let _ = writeln!(self.out, "  {r} = call i64 @{sym}(i64 {h})");
                 if let Some(d) = dst {
-                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    let (dp, dty) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.store_place(d, &dp, &dty, &r);
                 }
             }
@@ -1568,7 +1568,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {r8} = call i8 @{sym}(i64 {h})");
                 let _ = writeln!(self.out, "  {r1} = icmp ne i8 {r8}, 0");
                 if let Some(d) = dst {
-                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    let (dp, dty) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.store_place(d, &dp, &dty, &r1);
                 }
             }
@@ -1579,7 +1579,7 @@ impl<'a> FnEmitter<'a> {
                 let r = self.next_tmp();
                 let _ = writeln!(self.out, "  {r} = call i32 @{sym}(i64 {h})");
                 if let Some(d) = dst {
-                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    let (dp, dty) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.store_place(d, &dp, &dty, &r);
                 }
             }
@@ -1826,7 +1826,7 @@ impl<'a> FnEmitter<'a> {
                 let r = self.next_tmp();
                 let _ = writeln!(self.out, "  {r} = call i32 @{sym}(i64 {h}, i32 {fld})");
                 if let Some(d) = dst {
-                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    let (dp, dty) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.store_place(d, &dp, &dty, &r);
                 }
             }
@@ -1836,7 +1836,7 @@ impl<'a> FnEmitter<'a> {
                 let r = self.next_tmp();
                 let _ = writeln!(self.out, "  {r} = call float @{sym}(i64 {h}, i32 {fld})");
                 if let Some(d) = dst {
-                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    let (dp, dty) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.store_place(d, &dp, &dty, &r);
                 }
             }
@@ -1850,7 +1850,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {rc} = call i32 @{sym}(i64 {h}, ptr {out_p}, ptr {out_l})");
                 if let Some(d) = dst {
                     let dty = self.place_ty_for_cap(d)?;
-                    let (dp, _) = self.place_address(d, super::view::Access::Write)?;
+                    let (dp, _) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.cap_fill_byte_table_direct(&dp, &dty, &out_p, &out_l)?;
                 }
                 let bp = self.next_tmp();
@@ -2014,7 +2014,7 @@ impl<'a> FnEmitter<'a> {
                 let width = self.next_tmp();
                 let _ = writeln!(self.out, "  {width} = call float @{sym}(i64 {h}, ptr {tp}, i64 {tl}, float {px}, i32 {fl})");
                 if let Some(d) = dst {
-                    let (dp, dty) = self.place_address(d, super::view::Access::Write)?;
+                    let (dp, dty) = self.place_address(d, crate::emit::view::Access::Write)?;
                     self.store_place(d, &dp, &dty, &width);
                 }
             }

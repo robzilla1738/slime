@@ -13,20 +13,18 @@
 //! `gen == u32::MAX` slot exhaustion (`flags = 2`), and RAII drops for
 //! ownership-bearing rows (`type_needs_drop`).
 
-use super::*;
+use super::super::*;
 
-#[path = "retain_prefix.rs"]
 mod retain_prefix;
-#[path = "retain_compact.rs"]
 mod retain_compact;
 
-pub(super) fn arm64_table_optimizations(options: &CodegenOptions) -> bool {
+pub(crate) fn arm64_table_optimizations(options: &CodegenOptions) -> bool {
     is_aarch64_native(options) && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3)
 }
 
 /// The caller proves a full 64-row chunk of non-dropping struct elements,
 /// with one column per field. %sparse_base is a zero-extended row index.
-pub(super) fn column_predicate(
+pub(crate) fn column_predicate(
     cb: &Function,
     col_meta: &[(String, Type, u64)],
     extra_params: &[(String, String)],
@@ -918,7 +916,7 @@ fn callback_is_table_pure(cb: &Function) -> bool {
 /// Conservatively determines which top-level struct columns `cb` may mutate
 /// through its first `&mut row` parameter. Any escape or non-field access marks
 /// every column dirty.
-pub(super) fn dirty_columns(m: &Module, cb: &Function, elem_ty: &Type, col_count: usize) -> Vec<bool> {
+pub(crate) fn dirty_columns(m: &Module, cb: &Function, elem_ty: &Type, col_count: usize) -> Vec<bool> {
     let mut dirty = vec![false; col_count];
     let Type::Struct(sid) = elem_ty else {
         return vec![true; col_count];

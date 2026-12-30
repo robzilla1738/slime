@@ -4,7 +4,7 @@ use super::CodegenError;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub(super) fn compile(
+pub(crate) fn compile(
     clang: &Command,
     dir: &Path,
     sources: &[PathBuf],

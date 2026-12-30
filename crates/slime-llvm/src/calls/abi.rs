@@ -1,7 +1,7 @@
 //! Native slice parameters are two-word C structs. SysV AMD64 assigns both
 //! words to integer registers or the entire descriptor to the stack. LLVM's
 //! default aggregate lowering can split the descriptor across the boundary.
-use super::*;
+use super::super::*;
 
 /// AAPCS64 passes a large composite by address, except for homogeneous
 /// floating aggregates. Above 16 bytes only three or four doubles can
@@ -41,12 +41,12 @@ fn double_lanes(m: &Module, ty: &Type) -> Option<u32> {
     }
 }
 
-pub(super) struct Parameters {
+pub(crate) struct Parameters {
     remaining_gprs: Option<u32>,
 }
 
 impl Parameters {
-    pub(super) fn new(m: &Module, opts: &CodegenOptions, ret: &Type) -> Self {
+    pub(crate) fn new(m: &Module, opts: &CodegenOptions, ret: &Type) -> Self {
         let sysv = opts.target == Target::Native
             && opts.native_triple.starts_with("x86_64-")
             && !opts.native_triple.contains("windows");
@@ -61,7 +61,7 @@ impl Parameters {
 
     /// Advance the integer argument bank. SSE arguments and aggregates
     /// already passed by memory do not consume integer argument registers.
-    pub(super) fn stack_slice(&mut self, m: &Module, ty: &Type) -> bool {
+    pub(crate) fn stack_slice(&mut self, m: &Module, ty: &Type) -> bool {
         let Some(available) = &mut self.remaining_gprs else {
             return false;
         };
@@ -118,7 +118,7 @@ fn argument_type(m: &Module, ty: &Type, opts: &CodegenOptions, stack_slice: bool
     }
 }
 
-pub(super) fn signature(m: &Module, f: &Function, opts: &CodegenOptions) -> Vec<String> {
+pub(crate) fn signature(m: &Module, f: &Function, opts: &CodegenOptions) -> Vec<String> {
     let mut params = Parameters::new(m, opts, &f.ret_ty);
     f.param_locals()
         .iter()
@@ -132,7 +132,7 @@ pub(super) fn signature(m: &Module, f: &Function, opts: &CodegenOptions) -> Vec<
 
 /// Forward the arguments after the receiver. Replacing a two-word fat pointer
 /// with its data pointer can move a SysV slice between registers and the stack.
-pub(super) fn method_arguments(
+pub(crate) fn method_arguments(
     out: &mut String,
     m: &Module,
     opts: &CodegenOptions,

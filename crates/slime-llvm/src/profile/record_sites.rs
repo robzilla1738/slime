@@ -1,6 +1,6 @@
 //! Opt-in source attribution at synchronous native database boundaries.
 //! No source expressions or workspace directory names enter the recording.
-use super::FnEmitter;
+use super::super::FnEmitter;
 use slime_diagnostics::{FileId, SourceMap};
 use slime_mir::{Module, Span, Statement};
 use std::fmt::Write as _;
@@ -17,7 +17,7 @@ fn constant(out: &mut String, name: &str, text: &str) {
     out.push_str("\"\n");
 }
 
-pub(super) fn declare(out: &mut String, module: &Module, sources: &SourceMap) {
+pub(crate) fn declare(out: &mut String, module: &Module, sources: &SourceMap) {
     let _ = writeln!(out, "@slime_record_events_active = external global i8");
     let _ = writeln!(
         out,
@@ -39,7 +39,7 @@ pub(super) fn declare(out: &mut String, module: &Module, sources: &SourceMap) {
 }
 
 impl FnEmitter<'_> {
-    pub(super) fn begin_db_site(&mut self, span: Span) -> bool {
+    pub(crate) fn begin_db_site(&mut self, span: Span) -> bool {
         if span.is_synthetic() {
             return false;
         }
@@ -70,7 +70,7 @@ impl FnEmitter<'_> {
         );
         true
     }
-    pub(super) fn end_db_site(&mut self) {
+    pub(crate) fn end_db_site(&mut self) {
         let t = self.tmp;
         self.tmp += 1;
         let l = self.lbl;

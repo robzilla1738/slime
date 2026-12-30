@@ -8,7 +8,7 @@
 //!   `noalias` column parameters and disjoint `!tbaa !slime_tbl_col_{i}` tags
 //!   are sound and let LLVM vectorize `retain_mut` cleanly.
 
-use super::*;
+use super::super::*;
 
 pub(crate) fn emit_common(out: &mut String) {
     let _ = writeln!(
@@ -71,7 +71,7 @@ fn field_path(col: &TableCol) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_helpers_for_type(
+pub(crate) fn emit_helpers_for_type(
     out: &mut String,
     m: &Module,
     etid: u32,

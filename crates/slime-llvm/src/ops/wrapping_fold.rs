@@ -173,7 +173,7 @@ fn loop_blocks<'a>(
         .then(|| [body, header].into_iter().chain(latch))
 }
 
-pub(super) fn rewrite(f: &Function) -> Option<Function> {
+pub(crate) fn rewrite(f: &Function) -> Option<Function> {
     let mut rewritten = None;
     let mut references = None;
     for body in &f.blocks {

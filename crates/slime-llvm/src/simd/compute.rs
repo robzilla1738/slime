@@ -1,5 +1,5 @@
 //! Batch adapters for Wasm and native SIMD maps.
-use super::*;
+use super::super::*;
 use std::ops::Range;
 
 pub struct Batch {
@@ -48,7 +48,7 @@ impl Buffer {
 
 /// The last buffer is the destination. All views use WebGPU strides so both
 /// backends accept the same arrays, even when a record contains a vec3.
-pub(super) fn append_batch(
+pub(crate) fn append_batch(
     ir: &mut String,
     module: &Module,
     opts: &CodegenOptions,
@@ -158,7 +158,7 @@ struct Lanes {
     inputs: u8,
 }
 
-pub(super) struct VectorPlan {
+pub(crate) struct VectorPlan {
     instructions: String,
     result: String,
     first_op: &'static str,
@@ -176,7 +176,7 @@ pub fn supports_native_simd(func: &Function, buffers: &[Buffer]) -> bool {
 /// Map each MIR definition to a fresh four-lane SSA value. Preserve operand
 /// order and intermediate rounding, including when a local is reassigned.
 /// Reject the whole batch for any non-arithmetic statement or control flow.
-pub(super) fn vector_plan(
+pub(crate) fn vector_plan(
     func: &Function,
     buffers: &[Buffer],
     target: Target,
@@ -280,7 +280,7 @@ pub(super) fn vector_plan(
 
 /// Use unaligned vector loads: chunk buffers are packed end to end, and
 /// even a page-aligned start does not imply a 16-byte-aligned second array.
-pub(super) fn append_simd(ir: &mut String, batch: &str, plan: &VectorPlan, target: Target) {
+pub(crate) fn append_simd(ir: &mut String, batch: &str, plan: &VectorPlan, target: Target) {
     let body = &plan.instructions;
     let value = &plan.result;
     let (result, guard, finish) = match target {
@@ -327,7 +327,7 @@ tail:
 }
 
 /// The scalar ABI returns the number of elements, including counts below 4.
-pub(super) fn append_scalar(ir: &mut String, batch: &str) {
+pub(crate) fn append_scalar(ir: &mut String, batch: &str) {
     let guard = native_guard(1);
     let _ = writeln!(
         ir,
@@ -343,7 +343,7 @@ entry:
 /// Choose an eligible native loop once. Use the checked forced entry
 /// points so the validation and rejection behavior cannot diverge.
 /// Keep both bodies out of line to avoid duplicating the vector kernel.
-pub(super) fn append_auto(ir: &mut String, batch: &str) {
+pub(crate) fn append_auto(ir: &mut String, batch: &str) {
     let _ = writeln!(
         ir,
         r#"

@@ -5,7 +5,7 @@ use super::*;
 // Read row, write row, free queue tail, free queue length.
 type Cursor = [String; 4];
 
-pub(super) struct Compaction<'a> {
+pub(crate) struct Compaction<'a> {
     pub row: &'a RowLayout<'a>,
     pub meta: &'a TableMeta<'a>,
     pub callback: &'a str,
@@ -48,7 +48,7 @@ impl Compaction<'_> {
         (id, slot)
     }
 
-    pub(super) fn scalar(
+    pub(crate) fn scalar(
         &self,
         em: &mut FnEmitter<'_>,
         cursor: &Cursor,
@@ -160,7 +160,7 @@ impl Compaction<'_> {
         let _ = writeln!(em.out, "  {nr} = add nuw i32 {r}, 1");
     }
 
-    pub(super) fn adaptive(
+    pub(crate) fn adaptive(
         &self,
         em: &mut FnEmitter<'_>,
         start: &Cursor,
