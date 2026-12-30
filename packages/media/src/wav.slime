@@ -5,7 +5,7 @@
 
 use super.common.{
     MediaError, MediaLimits, AudioPcm, media_err,
-    checked_add_usize, validate_audio_samples,
+    checked_add_usize, checked_mul_u64, validate_audio_samples,
     read_u16_le, read_i16_le, read_u24_le, read_u32_le, read_i32_le, read_u64_le,
     match_fourcc, push_u16_le, push_u32_le,
 }
@@ -108,11 +108,10 @@ pub fn probe_wav(data: [u8], limits: MediaLimits) -> Result<WavInfo, MediaError>
         return Err(media_err(.InvalidMagic, 0usize, 303u32))
     }
     let riff_size = read_u32_le(data, 4usize)?.to_usize()
-    let file_end = if riff_size > data.len() - 8usize {
-        data.len()
-    } else {
-        checked_add_usize(riff_size, 8usize, 4usize)?
+    if riff_size < 4usize || data.len().saturating_sub(8usize) < riff_size {
+        return Err(media_err(.Truncated, 4usize, 303u32))
     }
+    let file_end = checked_add_usize(riff_size, 8usize, 4usize)?
     let mut pos = 12usize
     let mut chunks = 0usize
     let mut saw_fmt = false
@@ -159,6 +158,10 @@ pub fn probe_wav(data: [u8], limits: MediaLimits) -> Result<WavInfo, MediaError>
                 let cb_size = read_u16_le(data, body_off + 16usize)?
                 if cb_size < 22u16 {
                     return Err(media_err(.InvalidHeader, body_off + 16usize, 308u32))
+                }
+                let valid_bits_ext = read_u16_le(data, body_off + 18usize)?
+                if valid_bits_ext > bits {
+                    return Err(media_err(.InvalidHeader, body_off + 18usize, 308u32))
                 }
                 mask = read_u32_le(data, body_off + 20usize)?
                 let guid = data[(body_off + 24usize)..(body_off + 40usize)]
@@ -289,13 +292,15 @@ pub fn encode_wav_pcm16(pcm: AudioPcm) -> Result<Vec<u8>, MediaError> {
     if pcm.sample_rate == 0u32 || pcm.channels == 0u32 || pcm.channels > 65535u32 {
         return Err(media_err(.InvalidHeader, 0usize, 320u32))
     }
-    if pcm.frames * pcm.channels.to_u64() != pcm.samples.len().to_u64() {
+    let expected_samples = checked_mul_u64(pcm.frames, pcm.channels.to_u64(), 0usize)?
+    if expected_samples != pcm.samples.len().to_u64() {
         return Err(media_err(.InvalidData, 0usize, 321u32))
     }
-    let data_bytes = pcm.samples.len() * 2usize
-    if data_bytes > 4294967258usize {
+    let data_bytes_u64 = checked_mul_u64(pcm.samples.len().to_u64(), 2u64, 0usize)?
+    if data_bytes_u64 > 4294967258u64 {
         return Err(media_err(.LimitExceeded, 0usize, 322u32))
     }
+    let data_bytes = data_bytes_u64.to_usize()
     let mut out: Vec<u8> = Vec.with_capacity(44usize + data_bytes)
     out.push(82u8); out.push(73u8); out.push(70u8); out.push(70u8)
     push_u32_le(mut out, (36usize + data_bytes).to_u32())

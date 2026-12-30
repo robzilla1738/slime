@@ -144,6 +144,49 @@ fn print_pcm_ok(pcm: AudioPcm) uses { Console } {
     println(s.as_str())
 }
 
+fn push_seed_prefix(mut buf: Vec<u8>, mode: u64) {
+    if mode == 0u64 {
+        buf.push(0x89u8); buf.push(0x50u8); buf.push(0x4eu8); buf.push(0x47u8)
+        buf.push(0x0du8); buf.push(0x0au8); buf.push(0x1au8); buf.push(0x0au8)
+    } else if mode == 1u64 {
+        buf.push(0xffu8); buf.push(0xd8u8); buf.push(0xffu8); buf.push(0xc0u8)
+    } else if mode == 2u64 {
+        buf.push(82u8); buf.push(73u8); buf.push(70u8); buf.push(70u8)
+        buf.push(16u8); buf.push(0u8); buf.push(0u8); buf.push(0u8)
+        buf.push(87u8); buf.push(69u8); buf.push(66u8); buf.push(80u8)
+        buf.push(86u8); buf.push(80u8); buf.push(56u8); buf.push(76u8)
+    } else if mode == 3u64 {
+        buf.push(0u8); buf.push(0u8); buf.push(0u8); buf.push(16u8)
+        buf.push(102u8); buf.push(116u8); buf.push(121u8); buf.push(112u8)
+        buf.push(97u8); buf.push(118u8); buf.push(105u8); buf.push(102u8)
+    } else if mode == 4u64 {
+        buf.push(0u8); buf.push(1u8); buf.push(0u8); buf.push(0u8)
+    } else if mode == 5u64 {
+        buf.push(82u8); buf.push(73u8); buf.push(70u8); buf.push(70u8)
+        buf.push(36u8); buf.push(0u8); buf.push(0u8); buf.push(0u8)
+        buf.push(87u8); buf.push(65u8); buf.push(86u8); buf.push(69u8)
+    } else if mode == 6u64 {
+        buf.push(102u8); buf.push(76u8); buf.push(97u8); buf.push(67u8)
+        buf.push(0x80u8); buf.push(0u8); buf.push(0u8); buf.push(34u8)
+    } else if mode == 7u64 {
+        buf.push(0xffu8); buf.push(0xfbu8); buf.push(0x90u8); buf.push(0x00u8)
+    } else if mode == 8u64 {
+        buf.push(79u8); buf.push(103u8); buf.push(103u8); buf.push(83u8)
+    } else if mode == 9u64 {
+        buf.push(0u8); buf.push(0u8); buf.push(0u8); buf.push(16u8)
+        buf.push(102u8); buf.push(116u8); buf.push(121u8); buf.push(112u8)
+        buf.push(105u8); buf.push(115u8); buf.push(111u8); buf.push(109u8)
+    } else if mode == 10u64 {
+        buf.push(0x1au8); buf.push(0x45u8); buf.push(0xdfu8); buf.push(0xa3u8)
+    } else if mode == 11u64 {
+        buf.push(82u8); buf.push(73u8); buf.push(70u8); buf.push(70u8)
+        buf.push(36u8); buf.push(0u8); buf.push(0u8); buf.push(0u8)
+        buf.push(65u8); buf.push(86u8); buf.push(73u8); buf.push(32u8)
+    } else {
+        buf.push(60u8); buf.push(115u8); buf.push(118u8); buf.push(103u8); buf.push(32u8)
+    }
+}
+
 fn run_fuzz(iters: u64, seed_in: u64) -> i32 uses { Console } {
     let mut state = seed_in
     let mut lim = MediaLimits.strict_default()
@@ -158,8 +201,12 @@ fn run_fuzz(iters: u64, seed_in: u64) -> i32 uses { Console } {
     let mut ok_count = 0u64
     while i < iters {
         let len = (xorshift64(mut state) % 96u64).to_usize()
-        let mode = xorshift64(mut state) % 12u64
-        let mut buf: Vec<u8> = Vec.with_capacity(len)
+        let mode = xorshift64(mut state) % 13u64
+        let use_seed = (xorshift64(mut state) & 1u64) == 0u64
+        let mut buf: Vec<u8> = Vec.with_capacity(len + 16usize)
+        if use_seed {
+            push_seed_prefix(mut buf, mode)
+        }
         let mut j = 0usize
         while j < len {
             buf.push((xorshift64(mut state) & 0xffu64).to_u8())
@@ -188,8 +235,12 @@ fn run_fuzz(iters: u64, seed_in: u64) -> i32 uses { Console } {
             if let Ok(_) = probe_mp4(sl, lim) { ok_count += 1u64 }
         } else if mode == 10u64 {
             if let Ok(_) = probe_webm(sl, lim) { ok_count += 1u64 }
-        } else {
+        } else if mode == 11u64 {
             if let Ok(_) = probe_avi(sl, lim) { ok_count += 1u64 }
+        } else {
+            if let Ok(s) = String.from_utf8(buf) {
+                if let Ok(_) = render_svg(s.as_str(), lim) { ok_count += 1u64 }
+            }
         }
         i += 1u64
     }
@@ -208,6 +259,19 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
     }
     let cmd = Process.arg(1u32)
     let lim = MediaLimits.strict_default()
+    if cmd == "wav-encode-overflow" {
+        let bad = AudioPcm {
+            sample_rate: 48000u32,
+            channels: 2u32,
+            bits_per_sample: 16u32,
+            frames: 0u64.wrapping_sub(1u64),
+            samples: Vec.new(),
+        }
+        match encode_wav_pcm16(bad) {
+            Ok(_) => { println("OK"); return 0i32 }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
     if cmd == "fuzz" {
         if Process.arg_count() < 4u32 { return 2i32 }
         return run_fuzz(parse_u64(Process.arg(2u32)), parse_u64(Process.arg(3u32)))
@@ -231,6 +295,31 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
                 let mut s = String.from("OK len=")
                 s.push_u64_dec(out.len().to_u64())
                 println(s.as_str())
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if cmd == "zlib-ratio" && Process.arg_count() >= 5u32 {
+        let max_out = parse_u64(Process.arg(3u32)).to_usize()
+        let ratio = parse_u64(Process.arg(4u32))
+        match inflate_zlib_limited(sl, max_out, ratio) {
+            Ok(out) => {
+                let mut s = String.from("OK len=")
+                s.push_u64_dec(out.len().to_u64())
+                println(s.as_str())
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if cmd == "png-decode-ratio" && Process.arg_count() >= 5u32 {
+        let mut rlim = MediaLimits.strict_default()
+        rlim.max_compression_ratio = parse_u64(Process.arg(4u32))
+        match decode_png(sl, rlim) {
+            Ok(img) => {
+                if !write_all_bytes(Process.arg(3u32), img.pixels.as_slice()) { return 2i32 }
+                print_img_ok(img.width, img.height)
                 return 0i32
             }
             Err(e) => { print_err(e); return 1i32 }
@@ -404,6 +493,14 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
                 s.push_u64_dec(g.contour_ends.len().to_u64())
                 s.push_str(" points=")
                 s.push_u64_dec(g.points.len().to_u64())
+                if g.points.len() > 0usize {
+                    let p0 = g.points[0usize]
+                    s.push_str(" p0=(")
+                    if p0.x < 0i32 { s.push_str("-"); s.push_u64_dec(0i64.wrapping_sub(p0.x.to_i64()).to_u64()) } else { s.push_u64_dec(p0.x.to_u64()) }
+                    s.push_str(",")
+                    if p0.y < 0i32 { s.push_str("-"); s.push_u64_dec(0i64.wrapping_sub(p0.y.to_i64()).to_u64()) } else { s.push_u64_dec(p0.y.to_u64()) }
+                    s.push_str(")")
+                }
                 println(s.as_str())
                 return 0i32
             }

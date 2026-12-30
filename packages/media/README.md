@@ -2,7 +2,7 @@
 
 Pure Slime (`edition = "2026"`, zero `unsafe`/`trusted` code, zero capabilities) package delivering bounded media decoding, encoding, SVG rasterization, OpenType text shaping, audio/video container demuxing, and `@cpu_gpu` pointwise color-space/compositing kernels.
 
-Every entry point enforces caller-supplied `MediaLimits` (input bytes, output bytes, width/height/pixels, compression ratio, chunk/box/frame/sample counts, nesting depth, SVG elements/segments, font glyph count) with checked `u64`/`usize` arithmetic before allocating buffers.
+Every entry point enforces caller-supplied `MediaLimits` (input bytes, output bytes, width/height/pixels, compression ratio, chunk/box/frame/sample counts, nesting depth, SVG elements/segments, font glyph count) with checked `u64`/`usize` arithmetic before allocating buffers. Note: `MediaLimits.strict_default()` sets `max_compression_ratio = 100`; callers that want to decode highly compressible solid-color PNGs (above 100x) may set `max_compression_ratio = 0` (which relies on the exact `IHDR`-derived output byte cap and `max_output_bytes`).
 
 ## Format Coverage
 

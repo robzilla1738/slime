@@ -338,6 +338,8 @@ fn parse_png_chunks(data: [u8], limits: MediaLimits) -> Result<(PngInfo, Vec<u8>
     let mut saw_ihdr = false
     let mut saw_plte = false
     let mut saw_trns = false
+    let mut saw_gama = false
+    let mut saw_srgb = false
     let mut saw_idat = false
     let mut idat_closed = false
     let mut saw_iend = false
@@ -453,15 +455,17 @@ fn parse_png_chunks(data: [u8], limits: MediaLimits) -> Result<(PngInfo, Vec<u8>
             }
             saw_trns = true
         } else if is_gama {
-            if saw_idat || saw_plte || length != 4usize {
+            if saw_gama || saw_idat || saw_plte || length != 4usize {
                 return Err(media_err(.InvalidHeader, type_off, 229u32))
             }
+            saw_gama = true
             info.has_gamma = true
             info.gamma_x100000 = read_u32_be(payload, 0usize)?
         } else if is_srgb {
-            if saw_idat || saw_plte || length != 1usize || payload[0usize] > 3u8 {
+            if saw_srgb || saw_idat || saw_plte || length != 1usize || payload[0usize] > 3u8 {
                 return Err(media_err(.InvalidHeader, type_off, 230u32))
             }
+            saw_srgb = true
             info.has_srgb = true
             info.srgb_intent = payload[0usize]
         } else if is_idat {
@@ -524,7 +528,7 @@ pub fn decode_png(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaErr
     if raw_expected > limits.max_output_bytes.to_u64() {
         return Err(media_err(.DecompressionBomb, 8usize, 240u32))
     }
-    let raw = inflate_zlib_limited(idat.as_slice(), raw_cap, 0u64)?
+    let raw = inflate_zlib_limited(idat.as_slice(), raw_cap, limits.max_compression_ratio)?
     if raw.len().to_u64() != raw_expected {
         return Err(media_err(.InvalidData, 8usize, 241u32))
     }

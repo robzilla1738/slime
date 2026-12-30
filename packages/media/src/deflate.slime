@@ -270,9 +270,7 @@ pub fn inflate_raw_limited(
         if in_len > max_u / max_compression_ratio {
             max_output_bytes.to_u64()
         } else {
-            let r = in_len * max_compression_ratio
-            let floor = 65536u64
-            if r < floor { floor } else { r }
+            in_len * max_compression_ratio
         }
     }
     let mut br = BitReader.from_slice(data)

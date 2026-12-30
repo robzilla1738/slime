@@ -12,7 +12,7 @@
 ## Machines and tool versions
 
 - **macOS ARM64:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `Homebrew clang version 23.1.8`, `LLVM 23.1.8`, `Python 3.15.3`, `PIL 13.0.0`, `ffmpeg 9.1`, `cwebp 1.6.0`
-- **Linux x86-64 (`boat.dev --from slime-v010-base`, sandbox `bx_e7wcx88m` deleted after verification):** kernel `7.0.0-44-generic` (Ubuntu 24.04), `rustc 1.101.0 (4fe83d837 2026-12-22)`, `LLVM 23`, `clang-23`, `python3`, `ffmpeg` (with `libwebp` and `libaom-av1` encoders)
+- **Linux x86-64 (`boat.dev --from slime-v010-base`, Round 1 `bx_e7wcx88m` and Round 2 `bx_jz695qp9` both deleted after verification):** kernel `7.0.0-44-generic` (Ubuntu 24.04), `rustc 1.101.0 (4fe83d837 2026-12-22)`, `LLVM 23`, `clang-23`, `python3`, `ffmpeg` (with `libwebp` and `libaom-av1` encoders)
 
 ## Baseline (before implementation)
 
@@ -114,6 +114,64 @@ Observed results:
   - `LINUX PASS native fuzz: FUZZ_OK iters=1000000 accepted=0`
   - `ALL LINUX X86-64 D09 TESTS PASSED`
 
+## Round 2 Fixes & Verification (addressing `#879` + seeded fuzz finding)
+
+Round 1 (`fe2ecd8b`, PR #125) was returned by `d09-reviewer` (`#879`) with 20 defects. Every defect was fixed at root cause in `packages/media/`, plus 1 additional overflow trap discovered by our new Round 2 seeded 1M fuzz run (`video.slime:285`):
+
+1. **`svg.slime` huge-coordinate trap:** added `clamp_coord_to_i32` (NaN and huge-float safe) before `.trunc_i32()` in `rasterize_edges`.
+2. **`svg.slime` tag & `href` security bypasses:** added `normalize_tag_local_lower` (strips namespace prefix + ASCII lowercase) and expanded tag blocklist (`script`, `foreignobject`, `iframe`, `object`, `embed`); hardened `is_forbidden_href` (trims leading ASCII ws/ctrl, rejects embedded ctrl `<=31`, lowercases, blocks `http:`, `https:`, `file:`, `ftp:`, `javascript:`, `vbscript:`, `data:`, `//`, `\\`).
+3. **`svg.slime` path stroke, transform, circle/ellipse stroke, syntax:** preserved horizontal/vertical segments via `push_edge_raw` and stroked raw edges with `st.transform`; added stroke rendering for `<circle>` and `<ellipse>`; `parse_transform` requires closing `)`; `parse_length` rejects unrecognized units.
+4. **`opentype.slime` compound glyph safety & transforms:** rejected `n_contours < -1i16`; added `f2dot14_to_f64` and `checked_coord_i32` (returns `IntegerOverflow` instead of trapping); applied real F2Dot14 2×2 compound transforms (`0x0008`, `0x0040`, `0x0080`); added shared `budget: Vec<usize>` (`1024` components, `65535` total points) checking `base_pt + sub.points.len() <= 65535` and `ce <= 65535` before `.to_u16()`.
+5. **`wav.slime`:** rejected truncated `riff_size`; checked `WAVE_FORMAT_EXTENSIBLE` `wValidBitsPerSample <= bits`; replaced unchecked multiplications in `encode_wav_pcm16` with `checked_mul_u64`.
+6. **`jpeg.slime`:** tracked `APP14` color transform (`2` YCCK -> `UnsupportedFeature`, `>2` -> `InvalidHeader`); rejected duplicate component IDs in `SOF0`/`SOF1` and `SOS`; required `EOI` (`0xd9`) after entropy scan and rejected `br.eof_hit`.
+7. **`avif.slime`:** buffered `iloc` entries and resolved `primary_item_id` after `meta` scan so `iloc` before `pitm` works; enforced `limits.max_chunks` inside `iprp` and `ipco`.
+8. **`deflate.slime` & `png.slime`:** removed the hardcoded `65536` floor from `inflate_raw_limited` so `in_len * max_compression_ratio` is strictly enforced; passed `limits.max_compression_ratio` from `png.slime` (`solid256.png` and `1024x1024` solid PNG reject under default `100` and decode under `0`; documented in `packages/media/README.md`); rejected duplicate `gAMA` and `sRGB` chunks.
+9. **`webp.slime`:** verified non-animated embedded `VP8L`/`VP8 ` dimensions match `VP8X` dimensions.
+10. **`flac.slime`:** verified `info.total_samples > 0 && total_frames_out != info.total_samples` returns `Truncated`.
+11. **`mp3.slime`:** rejected trailing non-frame bytes (`pos < end` -> `InvalidData`).
+12. **`opus.slime`:** rejected unterminated trailing Ogg packet (`pending_pkt.len() > 0` -> `Truncated`).
+13. **`video.slime`:** `probe_avi` validates `riff_size` and only accepts `avih` inside `LIST hdrl` (not `LIST movi`); **`probe_webm` (caught by Round 2 seeded 1M fuzz):** rejects EBML `PixelWidth`/`PixelHeight` `> 8` bytes or `> u32::MAX` with `InvalidHeader` instead of trapping `val.to_u32()`.
+14. **`lib.slime` `sniff_format`:** `OpusOgg` requires `OpusHead` at page-0 payload; `Mp3` validates frame header bits (rejects AAC ADTS `0xFFF1`); `Svg` skips whitespace/optional `<?xml ...?>` and matches case-insensitive `<svg` followed by ws/`>`/`/`/`:` (rejects `<html>`).
+15. **`tests/cli/src/main.slime`, `tests/differential.py`, `tests/round2_regressions.py`:** added seeded header prefixes and `render_svg` (mode 12) to `fuzz`, added `wav-encode-overflow`/`zlib-ratio`/`png-decode-ratio` commands and `p0=(x,y)` output on `font-glyph`, aligned `differential.py` (`solid256.png` ratio-100 check, `p0=(0,0)` assertion, optional `PIL` import), and added 21-case `tests/round2_regressions.py`.
+
+### Round 2 Verification — Linux x86-64 (`boat.dev`, `bx_jz695qp9` deleted)
+
+All Round 2 builds and tests ran on Linux x86-64 (`origin/v0.1.0/integration` at `f60105e5`, followed by zero-overlap merge of `26fc2736`; zero local macOS builds per active `#840` memory throttle — Round 1 verified macOS ARM64 as well):
+
+```sh
+target/release/slime check packages/media/src/lib.slime
+target/release/slime check packages/media/tests/cli/src/main.slime
+target/release/slime test packages/media/src/gpu.slime --gpu-oracle --json
+target/release/slime build packages/media/src/gpu.slime --lib --target web --release --emit-shaders -o /tmp/d09_r2_gpu/gpu.wasm
+target/release/slime build packages/media/tests/cli --release --target native -o /tmp/d09_r2_build
+target/release/slime check --locked packages/media/tests/cli/src/main.slime
+python3 packages/media/tests/round2_regressions.py /tmp/d09_r2_build/media_cli
+bash tools/check_docs_codeblocks.sh
+cargo clippy --locked --workspace --all-targets -- -D warnings
+```
+
+Observed results:
+
+- `slime check`: `media` (`0 errors`), `media_cli` (`0 errors`), `slime check --locked media_cli` (`0 errors`, updated `packages/media/tests/cli/slime.lock`)
+- `gpu.slime --gpu-oracle --json`: `passed: 8, failed: 0`, every kernel `verified_records: 65, untouched_tail: 63` (`12.573 ms`)
+- `gpu.slime --lib --target web --release --emit-shaders`: **11 artifacts** (`gpu.wasm` `17,203 B` raw / `9,813 B` gzip, `12,112 B` code)
+- Native x86-64 ELF `media_cli`: `909,272 B` raw (`792,855 B` code, 8 LLVM units)
+- `round2_regressions.py`: **`ALL 21 ROUND-2 REGRESSION CHECKS PASSED`**
+- Linux differential suite (stdlib Python + `ffmpeg` `libwebp`/`libaom-av1`/`libmp3lame`/`libopus`):
+  - `LINUX PASS png (all 5 filters, Adam7, roundtrip, ffmpeg exact, solid256 ratio 100/0, CRC/Adler/bombs)`
+  - `LINUX PASS jpeg`: `420 MAE=1.378`, `422 MAE=0.891`, `444 MAE=0.027`, `gray MAE=0.027`
+  - `LINUX PASS webp (VP8L lossless byte-exact vs ffmpeg)`
+  - `PASS svg (rect/circle/path evenodd/transform/alpha + DTD/script/href/depth security)`
+  - `PASS opentype (probe, cmap fmt 4, kern fmt 0 shaping, glyf outline, cycle bomb, system TTF)` (incl. `DejaVuSans.ttf`)
+  - `PASS wav & flac (PCM16, float32 NaN/Inf sanitized, roundtrip, real ffmpeg FLAC exact match, CRC-16 check)` (re-verified on final `video.slime`)
+  - `PASS avif (real ffmpeg libaom-av1 probed + OBUs parsed + honest UnsupportedCodec)` (re-verified on final `video.slime`)
+  - `PASS mp3, opus, avif(synthetic), mp4, webm, avi + adversarial container/CRC/depth/overflow checks` (re-verified on final `video.slime`)
+- Seeded native fuzz (with format header prefixes + SVG mode 12):
+  - `FUZZ_OK iters=1000000 accepted=343` (seed `1337`, 0 traps)
+  - `FUZZ_OK iters=1000000 accepted=357` (seed `2026`, 0 traps)
+- `tools/check_docs_codeblocks.sh`: `OK: verified 95 slime code blocks (check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0)`
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings, exit 0**
+
 ## Honest Remaining Open Items (for owner decision / follow-up)
 
 Per the no-nerfs policy, D09's full aspirational finish bar is NOT claimed complete where unimplemented or unmeasured:
@@ -127,7 +185,7 @@ Per the no-nerfs policy, D09's full aspirational finish bar is NOT claimed compl
    - Video codec frame decompression (H.264, HEVC, VP8, VP9, AV1)
    - OpenType `GSUB` / `GPOS` lookup execution (presence validated; shaping currently applies `cmap` + `hmtx` + `kern` format 0) and TrueType glyph rasterization
    - SVG `<rect rx/ry>`, arcs (`A/a`), `skewX`/`skewY`, CSS `<style>` blocks, and `<text>`
-2. **Fuzz volume:** Verified `1,000,000` random fuzz iterations natively on macOS ARM64 AND `1,000,000` on Linux x86-64 (`accepted=0`, 0 traps) plus `1,100` real-seed mutations (`0` traps), short of the `1,000,000,000` per-format fuzz bar.
+2. **Fuzz volume:** Verified `1,000,000` random fuzz iterations natively on macOS ARM64 (`accepted=0`, Round 1), `1,000,000` on Linux x86-64 (`accepted=0`, Round 1), `2,000,000` seeded fuzz iterations including SVG mode 12 on Linux x86-64 (`accepted=343` and `357`, 0 traps, Round 2 — caught and fixed `video.slime:285`), plus `1,100` real-seed mutations (`0` traps, Round 1), short of the `1,000,000,000` per-format fuzz bar.
 3. **Speed parity:** Pure-Slime `512x512` decoding measured `6.03x` `PIL`/libpng (PNG) and `20.13x` `PIL`/libjpeg-turbo (JPEG), short of the `1.2x` leading-C-decoder bar (expected follow-ups: integer Loeffler IDCT, 9-bit JPEG Huffman table, SIMD-accelerated unfiltering and YCbCr conversion, avoiding by-value table copies).
 4. **Full official conformance suites:** Tested against `PIL`, `cwebp`/`dwebp`, `ffmpeg`, system TTFs, and synthetic spec edge cases; full official PNGSuite / Opus test vectors / FLAC subset corpus remain open.
 5. **Windows x86-64 run:** Not executed in this session (macOS ARM64 and Linux x86-64 verified).

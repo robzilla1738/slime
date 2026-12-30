@@ -624,6 +624,9 @@ pub fn decode_flac(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaErr
         total_frames_out = next_frames
         pos = footer_off + 2usize
     }
+    if info.total_samples > 0u64 && total_frames_out != info.total_samples {
+        return Err(media_err(.Truncated, pos, 477u32))
+    }
     Ok(AudioPcm {
         sample_rate: info.sample_rate,
         channels: info.channels,

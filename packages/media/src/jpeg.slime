@@ -534,14 +534,19 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
             }
             dri = read_u16_be(data, body)?.to_usize()
         } else if marker == 0xeeu8 {
-            // Adobe APP14 marker: detect transform == 0 (RGB) for 3-component images.
+            // Adobe APP14 marker: 0=RGB/CMYK, 1=YCbCr, 2=YCCK (not decoded yet).
             if seg_len >= 14usize &&
                 data[body] == 65u8 && data[body + 1usize] == 100u8 &&
                 data[body + 2usize] == 111u8 && data[body + 3usize] == 98u8 &&
                 data[body + 4usize] == 101u8
             {
-                if data[body + 11usize] == 0u8 {
+                let xf = data[body + 11usize]
+                if xf == 0u8 {
                     is_adobe_rgb = true
+                } else if xf == 2u8 {
+                    return Err(media_err(.UnsupportedFeature, body + 11usize, 558u32))
+                } else if xf > 2u8 {
+                    return Err(media_err(.InvalidHeader, body + 11usize, 558u32))
                 }
             }
         } else if marker == 0xc0u8 || marker == 0xc1u8 {
@@ -572,6 +577,13 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
                 if h == 0u32 || h > 4u32 || v == 0u32 || v > 4u32 || tq > 3u32 {
                     return Err(media_err(.InvalidHeader, body + 7usize + c * 3usize, 563u32))
                 }
+                let mut dup_c = 0usize
+                while dup_c < c {
+                    if comps[dup_c].id == id {
+                        return Err(media_err(.InvalidHeader, body + 6usize + c * 3usize, 563u32))
+                    }
+                    dup_c += 1usize
+                }
                 comps[c] = JpegComp { id: id, h_samp: h, v_samp: v, tq: tq, td: 0u32, ta: 0u32, dc_pred: 0i32 }
                 c += 1usize
             }
@@ -586,6 +598,7 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
             if ns != nf || seg_len != 6usize + ns * 2usize {
                 return Err(media_err(.UnsupportedFeature, body, 566u32))
             }
+            let mut seen_scan_ids: [bool; 4] = [false; 4]
             let mut s = 0usize
             while s < ns {
                 let cid = data[body + 1usize + s * 2usize].to_u32()
@@ -599,6 +612,10 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
                 let mut c = 0usize
                 while c < nf {
                     if comps[c].id == cid {
+                        if seen_scan_ids[c] {
+                            return Err(media_err(.InvalidHeader, body + 1usize + s * 2usize, 568u32))
+                        }
+                        seen_scan_ids[c] = true
                         let mut cur = comps[c]
                         cur.td = td
                         cur.ta = ta
@@ -764,6 +781,23 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
             mx += 1usize
         }
         my += 1usize
+    }
+    if br.eof_hit {
+        return Err(media_err(.Truncated, br.pos, 579u32))
+    }
+    if br.pending_marker == 0u8 {
+        while br.pos < br.data.len() && br.data[br.pos] != 0xffu8 {
+            br.pos += 1usize
+        }
+        while br.pos < br.data.len() && br.data[br.pos] == 0xffu8 {
+            br.pos += 1usize
+        }
+        if br.pos < br.data.len() {
+            br.pending_marker = br.data[br.pos]
+        }
+    }
+    if br.pending_marker != 0xd9u8 {
+        return Err(media_err(.Truncated, br.pos, 580u32))
     }
     let mut rgba = alloc_zeroed_bytes(out_bytes)
     let mut y = 0usize

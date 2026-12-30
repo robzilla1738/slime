@@ -846,6 +846,8 @@ pub fn probe_webp(data: [u8], limits: MediaLimits) -> Result<WebpInfo, MediaErro
                 info.height = h
                 info.has_alpha = ((bits >> 28u32) & 1u32) != 0u32
                 saw_header = true
+            } else if !info.has_animation && (w != info.width || h != info.height) {
+                return Err(media_err(.InvalidHeader, body + 1usize, 664u32))
             }
             if info.image_size == 0usize {
                 info.image_offset = body
@@ -867,6 +869,8 @@ pub fn probe_webp(data: [u8], limits: MediaLimits) -> Result<WebpInfo, MediaErro
                 info.width = w
                 info.height = h
                 saw_header = true
+            } else if !info.has_animation && (w != info.width || h != info.height) {
+                return Err(media_err(.InvalidHeader, body + 6usize, 665u32))
             }
             if info.image_size == 0usize {
                 info.image_offset = body

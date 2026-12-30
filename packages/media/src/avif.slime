@@ -37,6 +37,15 @@ pub struct Av1Obu {
     pub size: usize,
 }
 
+@copy
+struct IlocEntry {
+    item_id: u32,
+    cm: u32,
+    base_off: usize,
+    rel_off: usize,
+    length: usize,
+}
+
 fn read_box_header(data: [u8], pos: usize, limit_end: usize) -> Result<(usize, usize, usize), MediaError> {
     if limit_end.saturating_sub(pos) < 8usize {
         return Err(media_err(.Truncated, pos, 700u32))
@@ -176,6 +185,8 @@ pub fn probe_avif(data: [u8], limits: MediaLimits) -> Result<AvifInfo, MediaErro
     let mut item_base_off = 0usize
     let mut item_rel_off = 0usize
     let mut item_construction_method = 0u8
+    let mut iloc_entries: Vec<IlocEntry> = Vec.new()
+    let mut saw_pitm = false
     while pos < data.len() {
         boxes += 1usize
         if boxes > limits.max_chunks {
@@ -228,6 +239,7 @@ pub fn probe_avif(data: [u8], limits: MediaLimits) -> Result<AvifInfo, MediaErro
                         read_u32_be(data, mb + 4usize)?
                     }
                     info.primary_item_id = pitm_id
+                    saw_pitm = true
                 } else if match_fourcc(data, mt, 105u8, 108u8, 111u8, 99u8) {
                     if me.saturating_sub(mb) < 8usize {
                         return Err(media_err(.Truncated, mb, 729u32))
@@ -293,11 +305,14 @@ pub fn probe_avif(data: [u8], limits: MediaLimits) -> Result<AvifInfo, MediaErro
                             ip += offset_sz
                             let elen = read_uint_n_be(data, ip, length_sz)?
                             ip += length_sz
-                            if ex == 0usize && (id == pitm_id || (pitm_id == 0u32 && it == 0usize)) {
-                                item_base_off = base_off.to_usize()
-                                item_rel_off = eoff.to_usize()
-                                item_construction_method = cm
-                                info.item_length = elen.to_usize()
+                            if ex == 0usize {
+                                iloc_entries.push(IlocEntry {
+                                    item_id: id,
+                                    cm: cm.to_u32(),
+                                    base_off: base_off.to_usize(),
+                                    rel_off: eoff.to_usize(),
+                                    length: elen.to_usize(),
+                                })
                             }
                             ex += 1usize
                         }
@@ -310,10 +325,18 @@ pub fn probe_avif(data: [u8], limits: MediaLimits) -> Result<AvifInfo, MediaErro
                     // iprp -> ipco
                     let mut rp = mb
                     while rp < me {
+                        boxes += 1usize
+                        if boxes > limits.max_chunks {
+                            return Err(media_err(.LimitExceeded, rp, 738u32))
+                        }
                         let (rb, re, rt) = read_box_header(data, rp, me)?
                         if match_fourcc(data, rt, 105u8, 112u8, 99u8, 111u8) {
                             let mut cp = rb
                             while cp < re {
+                                boxes += 1usize
+                                if boxes > limits.max_chunks {
+                                    return Err(media_err(.LimitExceeded, cp, 739u32))
+                                }
                                 let (cb, ce, ct) = read_box_header(data, cp, re)?
                                 if match_fourcc(data, ct, 105u8, 115u8, 112u8, 101u8) && ce.saturating_sub(cb) >= 12usize {
                                     let w = read_u32_be(data, cb + 4usize)?
@@ -354,6 +377,18 @@ pub fn probe_avif(data: [u8], limits: MediaLimits) -> Result<AvifInfo, MediaErro
     }
     if info.width == 0u32 || info.height == 0u32 {
         return Err(media_err(.InvalidDimensions, pos, 741u32))
+    }
+    let mut ei = 0usize
+    while ei < iloc_entries.len() {
+        let e = iloc_entries[ei]
+        if (saw_pitm && e.item_id == info.primary_item_id) || (!saw_pitm && ei == 0usize) {
+            item_base_off = e.base_off
+            item_rel_off = e.rel_off
+            item_construction_method = e.cm.to_u8()
+            info.item_length = e.length
+            break
+        }
+        ei += 1usize
     }
     let abs_off = if item_construction_method == 1u8 {
         if idat_end == 0usize {

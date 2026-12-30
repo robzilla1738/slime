@@ -8,16 +8,16 @@ type_projection_version = 1
 [[package]]
 name = "media"
 version = "0.1.0"
-source = "sha256:3fb17cc2ee38ae3b4eb970f046d02a5cc14190b071754971a7b69ac400d7e2ef"
-sha256 = "3fb17cc2ee38ae3b4eb970f046d02a5cc14190b071754971a7b69ac400d7e2ef"
+source = "sha256:21e678be3f61016634cb80e039e6996e5a4c9dc13ca366a879f55d029791152d"
+sha256 = "21e678be3f61016634cb80e039e6996e5a4c9dc13ca366a879f55d029791152d"
 dependencies = []
 origin = "path"
 
 [[package]]
 name = "media_cli"
 version = "0.1.0"
-source = "sha256:4675903673eb68de8d511135bb1d8ad64b1c1158fd03d93d156f7c8d7a8da8d4"
-sha256 = "4675903673eb68de8d511135bb1d8ad64b1c1158fd03d93d156f7c8d7a8da8d4"
+source = "sha256:f5a41c462651f0bce1d02cb030ff97d23eefdfe209b054b3801ddbb37af28afc"
+sha256 = "f5a41c462651f0bce1d02cb030ff97d23eefdfe209b054b3801ddbb37af28afc"
 dependencies = ["media"]
 capabilities = ["Console", "Fs", "Process"]
 origin = "path"

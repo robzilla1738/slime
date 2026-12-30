@@ -286,6 +286,9 @@ pub fn probe_opus_ogg(data: [u8], limits: MediaLimits) -> Result<OpusStreamInfo,
         }
         pos = page_end
     }
+    if pending_pkt.len() > 0usize {
+        return Err(media_err(.Truncated, pos, 1033u32))
+    }
     if !saw_head {
         return Err(media_err(.InvalidHeader, 0usize, 1032u32))
     }

@@ -238,6 +238,9 @@ pub fn probe_mp3(data: [u8], limits: MediaLimits) -> Result<Mp3Info, MediaError>
         total_samples += hdr.samples_per_frame.to_u64()
         pos = next_pos
     }
+    if pos < end {
+        return Err(media_err(.InvalidData, pos, 1128u32))
+    }
     if frames == 0usize {
         return Err(media_err(.InvalidData, audio_off, 1127u32))
     }

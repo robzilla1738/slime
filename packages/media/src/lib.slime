@@ -72,7 +72,19 @@ pub fn sniff_format(data: [u8]) -> MediaFormat {
     if n >= 4usize &&
         data[0usize] == 79u8 && data[1usize] == 103u8 && data[2usize] == 103u8 && data[3usize] == 83u8
     {
-        return .OpusOgg
+        if n >= 27usize {
+            let nsegs = data[26usize].to_usize()
+            let pay = 27usize + nsegs
+            if n.saturating_sub(pay) >= 8usize &&
+                data[pay] == 79u8 && data[pay + 1usize] == 112u8 &&
+                data[pay + 2usize] == 117u8 && data[pay + 3usize] == 115u8 &&
+                data[pay + 4usize] == 72u8 && data[pay + 5usize] == 101u8 &&
+                data[pay + 6usize] == 97u8 && data[pay + 7usize] == 100u8
+            {
+                return .OpusOgg
+            }
+        }
+        return .Unknown
     }
     if n >= 4usize &&
         ((data[0usize] == 0x00u8 && data[1usize] == 0x01u8 && data[2usize] == 0x00u8 && data[3usize] == 0x00u8) ||
@@ -81,13 +93,46 @@ pub fn sniff_format(data: [u8]) -> MediaFormat {
     {
         return .OpenType
     }
-    if (n >= 3usize && data[0usize] == 73u8 && data[1usize] == 68u8 && data[2usize] == 51u8) ||
-        (n >= 2usize && data[0usize] == 0xffu8 && (data[1usize] & 0xe0u8) == 0xe0u8)
-    {
+    if n >= 3usize && data[0usize] == 73u8 && data[1usize] == 68u8 && data[2usize] == 51u8 {
         return .Mp3
     }
-    if n >= 4usize && data[0usize] == 60u8 {
-        return .Svg
+    if n >= 4usize && data[0usize] == 0xffu8 && (data[1usize] & 0xe0u8) == 0xe0u8 {
+        let ver_bits = (data[1usize].to_u32() >> 3u32) & 3u32
+        let lay_bits = (data[1usize].to_u32() >> 1u32) & 3u32
+        let br_idx = (data[2usize].to_u32() >> 4u32) & 0x0fu32
+        let sr_idx = (data[2usize].to_u32() >> 2u32) & 3u32
+        if ver_bits != 1u32 && lay_bits != 0u32 && br_idx != 0u32 && br_idx != 15u32 && sr_idx != 3u32 {
+            return .Mp3
+        }
+    }
+    // Match optional XML prolog / whitespace followed by `<svg` (case-insensitive).
+    let mut si = 0usize
+    while si < n && (data[si] == 32u8 || data[si] == 9u8 || data[si] == 10u8 || data[si] == 13u8) {
+        si += 1usize
+    }
+    if n.saturating_sub(si) >= 5usize && data[si] == 60u8 && data[si + 1usize] == 63u8 {
+        let mut qi = si + 2usize
+        while qi + 1usize < n {
+            if data[qi] == 63u8 && data[qi + 1usize] == 62u8 {
+                si = qi + 2usize
+                break
+            }
+            qi += 1usize
+        }
+        while si < n && (data[si] == 32u8 || data[si] == 9u8 || data[si] == 10u8 || data[si] == 13u8) {
+            si += 1usize
+        }
+    }
+    if n.saturating_sub(si) >= 5usize && data[si] == 60u8 {
+        let c1 = data[si + 1usize] | 0x20u8
+        let c2 = data[si + 2usize] | 0x20u8
+        let c3 = data[si + 3usize] | 0x20u8
+        let c4 = data[si + 4usize]
+        if c1 == 115u8 && c2 == 118u8 && c3 == 103u8 &&
+            (c4 == 32u8 || c4 == 9u8 || c4 == 10u8 || c4 == 13u8 || c4 == 62u8 || c4 == 47u8 || c4 == 58u8)
+        {
+            return .Svg
+        }
     }
     .Unknown
 }

@@ -303,12 +303,10 @@ def test_png(cli: str, tmp: Path) -> None:
             o = (y * 5 + x) * 4
             assert got16[o : o + 4] == bytes([(x * 12000) >> 8, (y * 15000) >> 8, ((x + y) * 5000) >> 8, (65535 - x * 1000) >> 8])
 
-    # Solid 256x256 PNG (high compression ratio > 100x must NOT falsely fail!)
+    # Solid 256x256 PNG (~875x ratio) must be rejected under strict_default max_compression_ratio=100
     solid = tmp / "solid256.png"
     Image.new("RGBA", (256, 256), (12, 34, 56, 255)).save(solid)
-    o_solid = tmp / "solid256.rgba"
-    run_cli(cli, tmp, ["png-decode", str(solid), str(o_solid)])
-    assert o_solid.read_bytes() == Image.open(solid).tobytes()
+    check_expect_err(cli, ["png-decode", "solid256.png", "x"], "DecompressionBomb", "png solid256 ratio>100", cwd=tmp)
 
     # Roundtrip encode_png_rgba -> PIL decode
     rt_png = tmp / "rt.png"
@@ -511,7 +509,7 @@ def test_opentype(cli: str, tmp: Path) -> None:
     # 'A' (adv 600 + kern -80 = 520), 'V' (adv 620)
     assert sh.stdout.strip() == b"OK count=2 1:520 2:620", sh.stdout
     gl = run_cli(cli, tmp, ["font-glyph", str(ttf), "1"])
-    assert gl.stdout.strip() == b"OK contours=1 points=3", gl.stdout
+    assert gl.stdout.strip() == b"OK contours=1 points=3 p0=(0,0)", gl.stdout
 
     # Cyclic compound glyph rejected cleanly with DepthExceeded
     cyc = tmp / "cyc.ttf"

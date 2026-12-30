@@ -440,6 +440,17 @@ pub fn shape_text(data: [u8], text: str, limits: MediaLimits) -> Result<Vec<Shap
     Ok(out)
 }
 
+fn f2dot14_to_f64(raw: i16) -> f64 {
+    raw.to_f64() / 16384.0f64
+}
+
+fn checked_coord_i32(v: f64, offset: usize) -> Result<i32, MediaError> {
+    if v < -2147483648.0f64 || v > 2147483647.0f64 {
+        return Err(media_err(.IntegerOverflow, offset, 983u32))
+    }
+    Ok(v.round().trunc_i32())
+}
+
 fn read_glyph_outline_rec(
     data: [u8],
     loca: SfntTable,
@@ -449,6 +460,7 @@ fn read_glyph_outline_rec(
     gid: u16,
     depth: usize,
     limits: MediaLimits,
+    mut budget: Vec<usize>,
 ) -> Result<GlyphOutline, MediaError> {
     if depth > limits.max_depth {
         return Err(media_err(.DepthExceeded, 0usize, 960u32))
@@ -485,6 +497,9 @@ fn read_glyph_outline_rec(
         return Err(media_err(.Truncated, pos, 965u32))
     }
     let n_contours = read_i16_be(data, pos)?
+    if n_contours < -1i16 {
+        return Err(media_err(.InvalidData, pos, 965u32))
+    }
     let x_min = read_i16_be(data, pos + 2usize)?
     let y_min = read_i16_be(data, pos + 4usize)?
     let x_max = read_i16_be(data, pos + 6usize)?
@@ -576,7 +591,7 @@ fn read_glyph_outline_rec(
             contour_ends: cends, points: pts,
         })
     }
-    // Compound glyph (recursive with strict depth limit!)
+    // Compound glyph (recursive with strict depth, component, and point budgets!)
     let mut p = pos + 10usize
     let mut all_cends: Vec<u16> = Vec.new()
     let mut all_pts: Vec<GlyphPoint> = Vec.new()
@@ -584,9 +599,10 @@ fn read_glyph_outline_rec(
     let mut comps = 0usize
     while more {
         comps += 1usize
-        if comps > limits.max_chunks {
+        if budget[0usize] == 0usize || comps > limits.max_chunks {
             return Err(media_err(.LimitExceeded, p, 976u32))
         }
+        budget[0usize] -= 1usize
         if end.saturating_sub(p) < 4usize {
             return Err(media_err(.Truncated, p, 977u32))
         }
@@ -612,27 +628,55 @@ fn read_glyph_outline_rec(
             p += 2usize
             if args_xy { dx = a1; dy = a2 }
         }
+        let mut m_xx = 1.0f64
+        let mut m_xy = 0.0f64
+        let mut m_yx = 0.0f64
+        let mut m_yy = 1.0f64
         if (cflags & 0x0008u16) != 0u16 {
             if end.saturating_sub(p) < 2usize { return Err(media_err(.Truncated, p, 980u32)) }
+            let sc = f2dot14_to_f64(read_i16_be(data, p)?)
+            m_xx = sc
+            m_yy = sc
             p += 2usize
         } else if (cflags & 0x0040u16) != 0u16 {
             if end.saturating_sub(p) < 4usize { return Err(media_err(.Truncated, p, 980u32)) }
+            m_xx = f2dot14_to_f64(read_i16_be(data, p)?)
+            m_yy = f2dot14_to_f64(read_i16_be(data, p + 2usize)?)
             p += 4usize
         } else if (cflags & 0x0080u16) != 0u16 {
             if end.saturating_sub(p) < 8usize { return Err(media_err(.Truncated, p, 980u32)) }
+            m_xx = f2dot14_to_f64(read_i16_be(data, p)?)
+            m_yx = f2dot14_to_f64(read_i16_be(data, p + 2usize)?)
+            m_xy = f2dot14_to_f64(read_i16_be(data, p + 4usize)?)
+            m_yy = f2dot14_to_f64(read_i16_be(data, p + 6usize)?)
             p += 8usize
         }
-        let sub = read_glyph_outline_rec(data, loca, glyf, loc_fmt, num_glyphs, sub_gid, depth + 1usize, limits)?
+        let sub = read_glyph_outline_rec(data, loca, glyf, loc_fmt, num_glyphs, sub_gid, depth + 1usize, limits, mut budget)?
         let base_pt = all_pts.len()
+        if sub.points.len() > 65535usize.saturating_sub(base_pt) {
+            return Err(media_err(.LimitExceeded, p, 984u32))
+        }
+        if sub.points.len() > budget[1usize] {
+            return Err(media_err(.LimitExceeded, p, 985u32))
+        }
+        budget[1usize] -= sub.points.len()
         let mut k = 0usize
         while k < sub.points.len() {
             let sp = sub.points[k]
-            all_pts.push(GlyphPoint { x: sp.x + dx, y: sp.y + dy, on_curve: sp.on_curve })
+            let fx = m_xx * sp.x.to_f64() + m_xy * sp.y.to_f64() + dx.to_f64()
+            let fy = m_yx * sp.x.to_f64() + m_yy * sp.y.to_f64() + dy.to_f64()
+            let nx = checked_coord_i32(fx, p)?
+            let ny = checked_coord_i32(fy, p)?
+            all_pts.push(GlyphPoint { x: nx, y: ny, on_curve: sp.on_curve })
             k += 1usize
         }
         k = 0usize
         while k < sub.contour_ends.len() {
-            all_cends.push((sub.contour_ends[k].to_usize() + base_pt).to_u16())
+            let ce = sub.contour_ends[k].to_usize() + base_pt
+            if ce > 65535usize {
+                return Err(media_err(.LimitExceeded, p, 986u32))
+            }
+            all_cends.push(ce.to_u16())
             k += 1usize
         }
         more = (cflags & 0x0020u16) != 0u16
@@ -643,7 +687,7 @@ fn read_glyph_outline_rec(
     })
 }
 
-/// Loads a TrueType glyph outline (simple or compound) with recursion bounds.
+/// Loads a TrueType glyph outline (simple or compound) with recursion and expansion bounds.
 pub fn read_glyph_outline(data: [u8], gid: u16, limits: MediaLimits) -> Result<GlyphOutline, MediaError> {
     let tables = parse_sfnt_tables(data, limits)?
     let metrics = probe_font(data, limits)?
@@ -653,5 +697,8 @@ pub fn read_glyph_outline(data: [u8], gid: u16, limits: MediaLimits) -> Result<G
     let Some(glyf) = find_table(tables.as_slice(), tag4(103u8, 108u8, 121u8, 102u8)) else {
         return Err(media_err(.UnsupportedFeature, 0usize, 982u32))
     }
-    read_glyph_outline_rec(data, loca, glyf, metrics.index_to_loc_format, metrics.num_glyphs, gid, 0usize, limits)
+    let mut budget: Vec<usize> = Vec.with_capacity(2usize)
+    budget.push(1024usize)
+    budget.push(65535usize)
+    read_glyph_outline_rec(data, loca, glyf, metrics.index_to_loc_format, metrics.num_glyphs, gid, 0usize, limits, mut budget)
 }
