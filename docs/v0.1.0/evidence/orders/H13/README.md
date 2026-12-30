@@ -1,14 +1,18 @@
 # H13 · Split the command line tool
 
-Author `birch`. Base `v0.1.0/integration` at accepted R19
-`4cc90f0be8d6851fd5decbd9e62a69d388bea7fd`. Work branch
-`v0.1.0/work/H13-split-the-command-line-tool`.
+Author `birch`. Base `v0.1.0/integration`. Work started at accepted R19
+`4cc90f0be8d6851fd5decbd9e62a69d388bea7fd`; after reviewer return, the newest
+accepted R19 `277f87ad33db70de63874a77c860d5663b1f65c0` was merged into the
+work branch. Work branch `v0.1.0/work/H13-split-the-command-line-tool`.
 
 Code commits: `20b85eef` (declarative command folders, generated registry,
 help/agent-tool rendering, goldens), `e366d872` (merge of accepted R19
 `4cc90f0b` into the work branch), `9d1f8959` (asset-size fixture path after
-the split), `87e58b95` (test-only registry/folder coverage assertion). This
-evidence file is the last commit on top of `87e58b95`.
+the split), `87e58b95` (test-only registry/folder coverage assertion),
+`bd593ea4` (merge of accepted R19 `277f87ad`), `7dee3fe3` (review fixes:
+ported the two missing `args.rs` tests and removed trailing blank lines at
+EOF flagged by `git diff --check`). This evidence file is the last commit on
+top of `7dee3fe3`.
 
 Machine: macOS 27.3.1 (26C91), Darwin arm64 (Apple silicon), 18 logical CPU
 cores. Tool versions: rustc 1.100.1, cargo 1.100.1, Homebrew clang/LLVM
@@ -47,6 +51,12 @@ test was skipped or weakened.
 - `crates/slime-cli/tests/asset_size.rs` only updates its fixture path from
   the deleted `src/commands.rs` to `src/commands/shared.rs`; the byte-budget
   assertions are unchanged.
+- The two tests that lived in the deleted `args.rs` were ported into
+  `crates/slime-cli/src/commands/run/mod.rs`: the parser/help/example
+  consistency check (`run_help_lists_and_demonstrates_every_parsed_option`)
+  and the filesystem read-only grant reset check
+  (`grant_fs_resets_read_only_for_subsequent_grant`). Their assertions are
+  preserved against `parse_run` and `cli::usage_for`.
 
 ## Before and after proof
 
@@ -169,15 +179,50 @@ identical and CI's quiet-machine perf gate remains the qualification run.
 New release binary SHA-256:
 `75da7f17f340ee19693e16598a0a2e0647318f78f86de87f49198e0f76792419`.
 
+## Reviewer return fixes
+
+Reviewer `hazel` returned the submitted `c7a440ef` with two blockers, both
+fixed in `7dee3fe3`:
+
+1. The deletion of `args.rs` removed two tests. Both are restored as
+   meaningful tests in `crates/slime-cli/src/commands/run/mod.rs`:
+   `run_help_lists_and_demonstrates_every_parsed_option` discovers literal
+   flags from the current `parse_run`, compares them to
+   `cli::usage_for("run")`, and parses every documented example with
+   `parse_run`; `grant_fs_resets_read_only_for_subsequent_grant` asserts that
+   a later `--grant-fs` resets read-only and that `--grant-fs-ro` applies
+   only to the preceding grant.
+2. `git diff --check` flagged trailing blank lines at EOF in 10 new command
+   files; those files now end with exactly one newline.
+
+Verification on `7dee3fe3`:
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --locked -p slime-cli --bin slime cli::tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --locked -p slime-cli --bin slime commands::run::tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --locked -p slime-cli --test cli_command_goldens
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --locked -p slime-cli --test asset_size
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo clippy --locked --workspace --all-targets -- -D warnings
+git diff --check origin/v0.1.0/integration...HEAD
+```
+
+Results: `cli::tests` 3/3 passed, `commands::run::tests` 2/2 passed,
+`cli_command_goldens` 2/2 passed, `asset_size` 1/1 passed, workspace strict
+Clippy passed, and `git diff --check` exited 0. The review-fix commit changes
+only tests and trailing whitespace, so the earlier size/speed measurements
+from the same CLI source remain applicable.
+
 ## Scorecard rows
 
 - **A01 (Correctness):** 37/37 command help and output goldens match the
   accepted base binary; targeted CLI suites pass; strict workspace Clippy,
-  docs-codeblock check and editor validation pass. No check was skipped,
-  deleted, or loosened; the relocated asset-size fixture keeps its original
-  assertions. Workspace test result: 325/326 targets passed; the only failure
-  was the stale asset-size fixture path, fixed in `9d1f8959` and verified by
-  its passing 1/1 rerun. No other workspace test failed.
+  docs-codeblock check and editor validation pass. No test was skipped,
+  weakened, or deleted: the two tests from deleted `args.rs` are ported into
+  `commands/run/mod.rs` and pass 2/2, and the relocated asset-size fixture
+  keeps its original assertions. Workspace test result: 325/326 targets
+  passed; the only failure was the stale asset-size fixture path, fixed in
+  `9d1f8959` and verified by its passing 1/1 rerun. No other workspace test
+  failed.
 - **A23 (First-use success):** the CLI now has a single generated source of
   truth for command names, options, help and the MCP agent tool list, all 37
   commands have golden help/output, and a new command needs only a new folder
