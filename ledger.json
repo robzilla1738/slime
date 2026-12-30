@@ -634,28 +634,6 @@
     "docs/v0.1.0/evidence/orders/W05",
     "std/sim.slime"
    ]
-  },
-  "X07": {
-   "agent": "x07-builder",
-   "branch": "v0.1.0/work/X07-ship-an-audio-processor-across-hosts",
-   "since": "2026-12-30T18:13:23Z",
-   "until": "2026-12-31T06:13:23Z",
-   "writes": [
-    "apps/slime_audio_fx",
-    "apps/slime_audio_synth",
-    "crates/slime-cli/tests/x07_audio_hosts_e2e.rs",
-    "crates/slime-interop/src/audio_abi.rs",
-    "crates/slime-interop/src/clap_emit.rs",
-    "crates/slime-interop/src/worklet_emit.rs",
-    "docs/v0.1.0/evidence/orders/X07",
-    "packages/audio_graph",
-    "runtime/slime-rt-clap/slime_clap_hotswap.h",
-    "runtime/slime-rt-clap/slime_clap_shim.c",
-    "runtime/slime-rt-web/slime_worklet.mjs",
-    "tools/audio/x07_clap_host.c",
-    "tools/audio/x07_standalone_host.c",
-    "tools/audio/x07_worklet_verify.mjs"
-   ]
   }
  },
  "held": {},
@@ -952,6 +930,30 @@
     "runtime/slime-rt-tasks/parts/slime_tasks/03_scheduler_workgroups.inc",
     "runtime/slime-rt-tasks/parts/slime_tasks/04_pool_scope_api.inc",
     "runtime/slime-rt-tasks/slime_tasks.c"
+   ]
+  },
+  "X07": {
+   "agent": "x07-builder",
+   "branch": "v0.1.0/work/X07-ship-an-audio-processor-across-hosts",
+   "commit": "04dc9f3af92b7816802822e20d66c7a9e18287cd",
+   "evidence": "docs/v0.1.0/evidence/orders/X07/README.md",
+   "since": "2026-12-30T18:13:23Z",
+   "submitted": "2026-12-30T18:40:51Z",
+   "writes": [
+    "apps/slime_audio_fx",
+    "apps/slime_audio_synth",
+    "crates/slime-cli/tests/x07_audio_hosts_e2e.rs",
+    "crates/slime-interop/src/audio_abi.rs",
+    "crates/slime-interop/src/clap_emit.rs",
+    "crates/slime-interop/src/worklet_emit.rs",
+    "docs/v0.1.0/evidence/orders/X07",
+    "packages/audio_graph",
+    "runtime/slime-rt-clap/slime_clap_hotswap.h",
+    "runtime/slime-rt-clap/slime_clap_shim.c",
+    "runtime/slime-rt-web/slime_worklet.mjs",
+    "tools/audio/x07_clap_host.c",
+    "tools/audio/x07_standalone_host.c",
+    "tools/audio/x07_worklet_verify.mjs"
    ]
   }
  }
