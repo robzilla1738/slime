@@ -56,9 +56,11 @@ pub use audit::{
     AuditParam, AuditReport, AuditSymbol, PointerKind, AUDIT_SCHEMA_VERSION,
 };
 pub use bind::{
-    bind_header, bind_header_to_package, emit_ownership_debug_shim, emit_union_accessors, format_variadic_wrapper_notes, parse_clang_ast_json, BindError, BindOptions,
-    BoundConstant, BoundEnum, BoundField, BoundFunc, BoundHeader, BoundParam, BoundResult,
-    BoundStruct, BoundTypedef, CType, LinearHandlePair, SkippedDecl, StructLayoutInfo,
+    bind_header, bind_header_to_package, emit_ownership_debug_shim, emit_union_accessors,
+    emit_variadic_trampolines, format_variadic_wrapper_notes, parse_clang_ast_json, BindError,
+    BindOptions, BoundConstant, BoundEnum, BoundField, BoundFunc, BoundHeader, BoundParam,
+    BoundResult, BoundStruct, BoundTypedef, CType, LinearHandlePair, SkippedDecl,
+    StructLayoutInfo, VariadicWrapperSpec,
 };
 pub use c_sandbox::{emit_sandbox_shim, SandboxPolicy, SANDBOX_MAX_FRAME_BYTES};
 pub use conformance::{emit_conformance_c_header, emit_conformance_json, fnv1a64, million_array_expected_sum, shared_conformance_vectors, ConformanceVector, MILLION_ELEM_LEN};
