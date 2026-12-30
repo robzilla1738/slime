@@ -58,6 +58,9 @@ pub(crate) fn collect_method_names_in_block(block: &Block, out: &mut BTreeSet<St
                 collect_method_names_in_expr(value, out);
             }
             StmtKind::Expr { expr, .. } => collect_method_names_in_expr(expr, out),
+            StmtKind::Defer { body } | StmtKind::ErrDefer { body } => {
+                collect_method_names_in_expr(body, out);
+            }
             StmtKind::Item(item) => collect_method_names_in_item(item, out),
             StmtKind::WorkgroupVar { .. } | StmtKind::Empty => {}
         }

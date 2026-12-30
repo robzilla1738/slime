@@ -696,6 +696,7 @@ fn visit_stmt(stmt: &Stmt, state: &mut AstAuditState, unknown_attrs: &mut Vec<St
         }
         StmtKind::WorkgroupVar { ty, .. } => visit_type(ty, state),
         StmtKind::Expr { expr, .. } => visit_expr(expr, state),
+        StmtKind::Defer { body } | StmtKind::ErrDefer { body } => visit_expr(body, state),
         StmtKind::Item(item) => visit_item(item, state, unknown_attrs),
         StmtKind::Empty => {}
     }

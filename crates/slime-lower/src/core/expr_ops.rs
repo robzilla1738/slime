@@ -673,6 +673,10 @@ impl<'a> MirLowerCtx<'a> {
                 },
                 span,
             });
+            let cleanups = self.cleanup_snapshot_all(bc, true);
+            if !cleanups.is_empty() {
+                self.emit_cleanup_exprs(bc, &cleanups);
+            }
             self.emit_all_owned_drops(bc, span);
             let ret_val = self.read_place_op(&bc.func, Place::local(ret_tmp));
             bc.func.block_mut(bc.cur_block).set_term(Terminator::Return {

@@ -141,6 +141,10 @@ pub enum TokenKind {
     Continue,
     /// `return`
     Return,
+    /// `defer`
+    Defer,
+    /// `errdefer`
+    ErrDefer,
     /// `assert`
     Assert,
     /// `where`
@@ -299,7 +303,7 @@ pub enum TokenKind {
 }
 
 impl TokenKind {
-    /// Looks up a keyword token kind for an identifier word (exact 34 v0.1 keywords).
+    /// Looks up a keyword token kind for an identifier word (exact 36 keywords).
     pub fn keyword(word: &str) -> Option<Self> {
         Some(match word {
             "assert" => Self::Assert,
@@ -307,8 +311,10 @@ impl TokenKind {
             "capability" => Self::Capability,
             "const" => Self::Const,
             "continue" => Self::Continue,
+            "defer" => Self::Defer,
             "else" => Self::Else,
             "enum" => Self::Enum,
+            "errdefer" => Self::ErrDefer,
             "extern" => Self::Extern,
             "false" => Self::False,
             "fn" => Self::Fn,
@@ -370,6 +376,8 @@ impl TokenKind {
             Self::Break => "`break`",
             Self::Continue => "`continue`",
             Self::Return => "`return`",
+            Self::Defer => "`defer`",
+            Self::ErrDefer => "`errdefer`",
             Self::Assert => "`assert`",
             Self::Where => "`where`",
             Self::Uses => "`uses`",

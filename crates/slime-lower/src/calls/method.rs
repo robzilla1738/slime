@@ -1376,9 +1376,9 @@ impl<'a> MirLowerCtx<'a> {
             }
             ("abs", ty) if ty.is_int() => return emit_int_abs(bc, rty, self.check.expr_types.get(&base.id), recv, span),
             ("to_char", Type::U32) => return recv,
-            ("to_string", Type::F32 | Type::F64) => {
-                if let Some(ty) = self.effective_expr_ty(base) {
-                    let inner = match ty {
+            ("to_string", ty) if matches!(ty, Type::F32 | Type::F64 | Type::Bool) || ty.is_int() => {
+                if let Some(src_ty) = self.effective_expr_ty(base) {
+                    let inner = match src_ty {
                         Ty::View(t) | Ty::MutView(t) => *t,
                         t => t,
                     };

@@ -1629,8 +1629,9 @@ fn collect_single_item_dep_projections(
                         locals.insert(name.name.clone(), t.to_owned());
                     }
                 }
-                StmtKind::Expr { expr, .. } => {
-                    walk_expr(expr, ctx, used, locals);
+                StmtKind::Expr { expr, .. } => walk_expr(expr, ctx, used, locals),
+                StmtKind::Defer { body } | StmtKind::ErrDefer { body } => {
+                    walk_expr(body, ctx, used, locals);
                 }
                 StmtKind::Item(_) | StmtKind::Empty => {}
             }

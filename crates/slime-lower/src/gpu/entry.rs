@@ -507,6 +507,9 @@ impl<'a> GpuLowerer<'a> {
             }
             HirStmtKind::Expr { expr, .. } => self.lower_effect(expr, ctx, out),
             HirStmtKind::Item => self.unsupported(stmt.span, "local items in shaders"),
+            HirStmtKind::Defer { .. } | HirStmtKind::ErrDefer { .. } => {
+                self.unsupported(stmt.span, "`defer`/`errdefer` is not supported in shaders");
+            }
         }
     }
 

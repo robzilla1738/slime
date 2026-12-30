@@ -41,6 +41,8 @@ impl<'a> Parser<'a> {
             let before = self.pos;
             match self.cur_kind() {
                 TokenKind::Let => stmts.push(self.parse_let_stmt()),
+                TokenKind::Defer => stmts.push(self.parse_defer_stmt(false)),
+                TokenKind::ErrDefer => stmts.push(self.parse_defer_stmt(true)),
                 TokenKind::At if self.at_workgroup_var_stmt() => {
                     stmts.push(self.parse_workgroup_var_stmt());
                 }

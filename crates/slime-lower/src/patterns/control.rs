@@ -78,6 +78,10 @@ impl<'a> MirLowerCtx<'a> {
                 }
             }
             let exit_bb = frame.exit;
+            let cleanups = self.cleanup_snapshot_loop(bc);
+            if !cleanups.is_empty() {
+                self.emit_cleanup_exprs(bc, &cleanups);
+            }
             if let Some(ref w) = frame.writeback {
                 self.emit_loop_writeback(bc, w, span);
             }
@@ -110,6 +114,16 @@ impl<'a> MirLowerCtx<'a> {
             } else {
                 ConstValue::Unit
             }));
+        if bc.terminated {
+            return Operand::Const(ConstValue::Unit);
+        }
+        let entries = self.cleanup_snapshot_entries_all(bc);
+        let v = if !entries.is_empty() {
+            self.emit_exit_cleanups_for_value(bc, Some(v), entries, span)
+                .unwrap_or(Operand::Const(ConstValue::Unit))
+        } else {
+            v
+        };
         let wbs: Vec<LoopWriteback> = bc
             .loop_stack
             .iter()
@@ -258,5 +272,219 @@ impl<'a> MirLowerCtx<'a> {
         } else {
             Operand::Const(ConstValue::Unit)
         }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct CleanupEntry {
+    pub(crate) is_err: bool,
+    pub(crate) body: HirExpr,
+}
+
+type CleanupKey = (u32, String);
+type CleanupStack = Vec<(usize, Vec<CleanupEntry>)>;
+
+// Kept thread-local keyed by `(FuncId, function name)` while L04 holds
+// `crates/slime-lower/src/mir_lower.rs` (`BodyCtx`). Follow-up: lift into a field on `BodyCtx`.
+thread_local! {
+    static CLEANUP_SCOPES: std::cell::RefCell<HashMap<CleanupKey, CleanupStack>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn cleanup_key(bc: &BodyCtx) -> CleanupKey {
+    (bc.func.id.0, bc.func.name.clone())
+}
+
+impl<'a> MirLowerCtx<'a> {
+    pub(crate) fn cleanup_push_scope(&self, bc: &BodyCtx) {
+        let key = cleanup_key(bc);
+        let loop_len = bc.loop_stack.len();
+        CLEANUP_SCOPES.with(|map| {
+            map.borrow_mut().entry(key).or_default().push((loop_len, Vec::new()));
+        });
+    }
+
+    pub(crate) fn cleanup_pop_scope(&self, bc: &BodyCtx) -> Vec<CleanupEntry> {
+        let key = cleanup_key(bc);
+        CLEANUP_SCOPES.with(|map| {
+            let mut m = map.borrow_mut();
+            let popped = m.get_mut(&key).and_then(Vec::pop).map(|(_, es)| es).unwrap_or_default();
+            if m.get(&key).is_some_and(Vec::is_empty) {
+                m.remove(&key);
+            }
+            popped
+        })
+    }
+
+    pub(crate) fn cleanup_record(&self, bc: &BodyCtx, is_err: bool, body: HirExpr) {
+        let key = cleanup_key(bc);
+        CLEANUP_SCOPES.with(|map| {
+            if let Some((_, entries)) = map.borrow_mut().get_mut(&key).and_then(|s| s.last_mut()) {
+                entries.push(CleanupEntry { is_err, body });
+            }
+        });
+    }
+
+    pub(crate) fn cleanup_snapshot_entries_all(&self, bc: &BodyCtx) -> Vec<CleanupEntry> {
+        let key = cleanup_key(bc);
+        CLEANUP_SCOPES.with(|map| {
+            map.borrow()
+                .get(&key)
+                .map(|stack| {
+                    stack
+                        .iter()
+                        .flat_map(|(_, entries)| entries.iter().cloned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    pub(crate) fn cleanup_snapshot_all(&self, bc: &BodyCtx, include_err: bool) -> Vec<HirExpr> {
+        let key = cleanup_key(bc);
+        CLEANUP_SCOPES.with(|map| {
+            map.borrow()
+                .get(&key)
+                .map(|stack| {
+                    stack
+                        .iter()
+                        .rev()
+                        .flat_map(|(_, entries)| entries.iter().rev())
+                        .filter(|e| include_err || !e.is_err)
+                        .map(|e| e.body.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    pub(crate) fn cleanup_snapshot_loop(&self, bc: &BodyCtx) -> Vec<HirExpr> {
+        let key = cleanup_key(bc);
+        let cur_loop_len = bc.loop_stack.len();
+        CLEANUP_SCOPES.with(|map| {
+            let m = map.borrow();
+            let Some(stack) = m.get(&key) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for (loop_len, entries) in stack.iter().rev() {
+                if *loop_len < cur_loop_len {
+                    break;
+                }
+                for e in entries.iter().rev() {
+                    if !e.is_err {
+                        out.push(e.body.clone());
+                    }
+                }
+            }
+            out
+        })
+    }
+
+    pub(crate) fn materialize_cleanup_value(
+        &self,
+        bc: &mut BodyCtx,
+        op: Operand,
+        span: MirSpan,
+    ) -> Operand {
+        if matches!(op, Operand::Const(_)) {
+            return op;
+        }
+        let ty = self.operand_ty(&bc.func, &op);
+        if ty == Type::Unit {
+            return op;
+        }
+        let tmp = bc.value_local(op, ty, span);
+        self.read_place_op(&bc.func, Place::local(tmp))
+    }
+
+    pub(crate) fn emit_cleanup_exprs(&mut self, bc: &mut BodyCtx, exprs: &[HirExpr]) {
+        let saved_term = bc.terminated;
+        bc.terminated = false;
+        for expr in exprs {
+            let _ = self.lower_expr(bc, expr);
+            bc.terminated = false;
+        }
+        bc.terminated = saved_term;
+    }
+
+    pub(crate) fn emit_exit_cleanups_for_value(
+        &mut self,
+        bc: &mut BodyCtx,
+        val: Option<Operand>,
+        entries: Vec<CleanupEntry>,
+        span: MirSpan,
+    ) -> Option<Operand> {
+        if entries.is_empty() {
+            return val;
+        }
+        let has_err = entries.iter().any(|e| e.is_err);
+        let ok_defers: Vec<HirExpr> = entries
+            .iter()
+            .rev()
+            .filter(|e| !e.is_err)
+            .map(|e| e.body.clone())
+            .collect();
+        let all_defers: Vec<HirExpr> = entries.iter().rev().map(|e| e.body.clone()).collect();
+        let saved = val.map(|op| self.materialize_cleanup_value(bc, op, span));
+        if !has_err {
+            self.emit_cleanup_exprs(bc, &ok_defers);
+            return saved;
+        }
+        let ok_tag = match &bc.func.ret_ty {
+            Type::Enum(eid) => {
+                let first = self
+                    .module
+                    .enums
+                    .get(eid.index())
+                    .and_then(|e| e.variants.first())
+                    .map(|v| v.name.as_str());
+                match first {
+                    Some("Ok") => Some(0u64),
+                    Some("None") => Some(1u64),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some(ok_tag) = ok_tag else {
+            self.emit_cleanup_exprs(bc, &ok_defers);
+            return saved;
+        };
+        let Some(Operand::Copy(ret_place) | Operand::Move(ret_place)) = saved.clone() else {
+            self.emit_cleanup_exprs(bc, &ok_defers);
+            return saved;
+        };
+        let tag = bc.new_temp(Type::U32, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(tag),
+            rvalue: Rvalue::EnumTag(ret_place),
+            span,
+        });
+        let ok_bb = bc.func.add_block();
+        let err_bb = bc.func.add_block();
+        let done_bb = bc.func.add_block();
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::SwitchInt {
+            discr: Operand::Copy(Place::local(tag)),
+            targets: vec![(ok_tag, ok_bb)],
+            otherwise: err_bb,
+            span,
+        });
+        let pre_moved = bc.moved_owned.clone();
+        bc.cur_block = ok_bb;
+        bc.terminated = false;
+        self.emit_cleanup_exprs(bc, &ok_defers);
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(done_bb));
+
+        bc.moved_owned = pre_moved.clone();
+        bc.cur_block = err_bb;
+        bc.terminated = false;
+        self.emit_cleanup_exprs(bc, &all_defers);
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(done_bb));
+
+        bc.moved_owned = pre_moved;
+        bc.cur_block = done_bb;
+        bc.terminated = false;
+        saved
     }
 }

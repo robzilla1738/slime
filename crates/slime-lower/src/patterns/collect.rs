@@ -44,7 +44,9 @@ pub(crate) fn collect_free_locals_block(block: &HirBlock, bound: &mut Vec<HirLoc
                 collect_free_locals_expr(target, bound, out);
                 collect_free_locals_expr(value, bound, out);
             }
-            HirStmtKind::Expr { expr, .. } => collect_free_locals_expr(expr, bound, out),
+            HirStmtKind::Expr { expr, .. }
+            | HirStmtKind::Defer { body: expr }
+            | HirStmtKind::ErrDefer { body: expr } => collect_free_locals_expr(expr, bound, out),
             HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
         }
     }
@@ -250,7 +252,9 @@ pub(crate) fn collect_mut_free_locals_block(
                 collect_mut_free_locals_expr(target, bound, out);
                 collect_mut_free_locals_expr(value, bound, out);
             }
-            HirStmtKind::Expr { expr, .. } => collect_mut_free_locals_expr(expr, bound, out),
+            HirStmtKind::Expr { expr, .. }
+            | HirStmtKind::Defer { body: expr }
+            | HirStmtKind::ErrDefer { body: expr } => collect_mut_free_locals_expr(expr, bound, out),
             HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
         }
     }

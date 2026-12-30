@@ -187,7 +187,9 @@ impl<'a> Scan<'a> {
                     self.expr(target, provided);
                     self.expr(value, provided);
                 }
-                HirStmtKind::Expr { expr: e, .. } => self.expr(e, provided),
+                HirStmtKind::Expr { expr: e, .. }
+                | HirStmtKind::Defer { body: e }
+                | HirStmtKind::ErrDefer { body: e } => self.expr(e, provided),
                 _ => {}
             }
         }

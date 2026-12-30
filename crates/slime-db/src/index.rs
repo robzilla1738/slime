@@ -1474,7 +1474,9 @@ impl<'a> IndexBuilder<'a> {
                 self.visit_expr(target);
                 self.visit_expr(value);
             }
-            HirStmtKind::Expr { expr, .. } => self.visit_expr(expr),
+            HirStmtKind::Expr { expr, .. }
+            | HirStmtKind::Defer { body: expr }
+            | HirStmtKind::ErrDefer { body: expr } => self.visit_expr(expr),
             HirStmtKind::WorkgroupVar { local, name, ty } => {
                 self.visit_type(ty);
                 let pty = format_hir_type(self.hir, ty);

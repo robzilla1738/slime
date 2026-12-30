@@ -2,7 +2,10 @@ use super::*;
 
 pub(crate) fn collect_provided_caps_block(block: &HirBlock, caps: &mut CapabilitySet) {
     for stmt in &block.stmts {
-        if let HirStmtKind::Expr { expr, .. } = &stmt.kind {
+        if let HirStmtKind::Expr { expr, .. }
+        | HirStmtKind::Defer { body: expr }
+        | HirStmtKind::ErrDefer { body: expr } = &stmt.kind
+        {
             collect_provided_caps_expr(expr, caps);
         }
     }
@@ -56,7 +59,9 @@ pub(crate) fn block_uses_host_replay(block: &HirBlock) -> bool {
         HirStmtKind::Assign { target, value, .. } => {
             expr_uses_host_replay(target) || expr_uses_host_replay(value)
         }
-        HirStmtKind::Expr { expr, .. } => expr_uses_host_replay(expr),
+        HirStmtKind::Expr { expr, .. }
+        | HirStmtKind::Defer { body: expr }
+        | HirStmtKind::ErrDefer { body: expr } => expr_uses_host_replay(expr),
         HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => false,
     }) || block.tail.as_deref().is_some_and(expr_uses_host_replay)
 }

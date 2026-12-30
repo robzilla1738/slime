@@ -855,7 +855,9 @@ fn test_has_locals(block: &HirBlock) -> bool {
         HirStmtKind::Assign { target, value, .. } => {
             expr_has_locals(target) || expr_has_locals(value)
         }
-        HirStmtKind::Expr { expr, .. } => expr_has_locals(expr),
+        HirStmtKind::Expr { expr, .. }
+        | HirStmtKind::Defer { body: expr }
+        | HirStmtKind::ErrDefer { body: expr } => expr_has_locals(expr),
         HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => true,
     }) || block.tail.as_deref().is_some_and(expr_has_locals)
 }

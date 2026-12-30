@@ -216,12 +216,23 @@ impl<'a> LinearChecker<'a> {
 
     fn check_block(&mut self, block: &HirBlock, flow: &mut Flow, mode: UseMode) -> bool {
         let mut scope_locals = Vec::new();
+        let mut defer_bodies = Vec::new();
         for stmt in &block.stmts {
             if !flow.reachable {
                 break;
             }
-            if let HirStmtKind::Let { pattern, .. } = &stmt.kind {
-                collect_pat_locals(pattern, &mut scope_locals);
+            match &stmt.kind {
+                HirStmtKind::Let { pattern, .. } => collect_pat_locals(pattern, &mut scope_locals),
+                HirStmtKind::Defer { body } => {
+                    defer_bodies.push(body);
+                    continue;
+                }
+                HirStmtKind::ErrDefer { body } => {
+                    let mut err_flow = flow.clone();
+                    let _ = self.check_expr(body, &mut err_flow, UseMode::Discard);
+                    continue;
+                }
+                _ => {}
             }
             self.check_stmt(stmt, flow);
         }
@@ -235,6 +246,9 @@ impl<'a> LinearChecker<'a> {
             false
         };
         if flow.reachable {
+            for body in defer_bodies.into_iter().rev() {
+                let _ = self.check_expr(body, flow, UseMode::Discard);
+            }
             for lid in scope_locals {
                 match flow.state(lid) {
                     ValState::Live(s) | ValState::MaybeLive(s) => {
@@ -317,7 +331,10 @@ impl<'a> LinearChecker<'a> {
                     );
                 }
             }
-            HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
+            HirStmtKind::WorkgroupVar { .. }
+            | HirStmtKind::Item
+            | HirStmtKind::Defer { .. }
+            | HirStmtKind::ErrDefer { .. } => {}
         }
     }
 

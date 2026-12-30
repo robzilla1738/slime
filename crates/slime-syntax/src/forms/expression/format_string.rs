@@ -100,32 +100,77 @@ impl<'a> Parser<'a> {
                         parts.push(FormatPart::Literal(std::mem::take(&mut lit)));
                     }
                     let expr_start = idx + 1;
-                    let mut depth = 1usize;
-                    let mut in_quote: Option<char> = None;
-                    let mut escaped = false;
+                    let mut scan_stack = vec![FmtScan::Interp(1)];
                     let mut expr_end = None;
-                    for (j, c) in chars.by_ref() {
-                        if let Some(q) = in_quote {
-                            if escaped {
-                                escaped = false;
-                            } else if c == '\\' {
-                                escaped = true;
-                            } else if c == q {
-                                in_quote = None;
-                            }
-                        } else {
-                            match c {
-                                '"' | '\'' => in_quote = Some(c),
-                                '{' => depth += 1,
+                    while let Some((j, c)) = chars.next() {
+                        match scan_stack.last_mut() {
+                            Some(FmtScan::Interp(depth)) => match c {
+                                '"' => scan_stack.push(FmtScan::Quote),
+                                '\'' => scan_stack.push(FmtScan::Char),
+                                '{' => *depth += 1,
                                 '}' => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        expr_end = Some(j);
-                                        break;
+                                    *depth -= 1;
+                                    if *depth == 0 {
+                                        let _ = scan_stack.pop();
+                                        if scan_stack.is_empty() {
+                                            expr_end = Some(j);
+                                            break;
+                                        }
                                     }
                                 }
                                 _ => {}
-                            }
+                            },
+                            Some(FmtScan::Quote) => match c {
+                                '"' => {
+                                    let _ = scan_stack.pop();
+                                }
+                                '\\' => {
+                                    if let Some((_, next)) = chars.next() {
+                                        if next == 'u'
+                                            && chars.peek().is_some_and(|&(_, ch)| ch == '{')
+                                        {
+                                            let _ = chars.next();
+                                            for (_, hc) in chars.by_ref() {
+                                                if hc == '}' {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                '{' => {
+                                    if chars.peek().is_some_and(|&(_, ch)| ch == '{') {
+                                        let _ = chars.next();
+                                    } else {
+                                        scan_stack.push(FmtScan::Interp(1));
+                                    }
+                                }
+                                '}' if chars.peek().is_some_and(|&(_, ch)| ch == '}') => {
+                                    let _ = chars.next();
+                                }
+                                _ => {}
+                            },
+                            Some(FmtScan::Char) => match c {
+                                '\'' => {
+                                    let _ = scan_stack.pop();
+                                }
+                                '\\' => {
+                                    if let Some((_, next)) = chars.next() {
+                                        if next == 'u'
+                                            && chars.peek().is_some_and(|&(_, ch)| ch == '{')
+                                        {
+                                            let _ = chars.next();
+                                            for (_, hc) in chars.by_ref() {
+                                                if hc == '}' {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            },
+                            None => break,
                         }
                     }
                     let Some(end_idx) = expr_end else {
@@ -168,7 +213,7 @@ impl<'a> Parser<'a> {
                             span,
                         };
                     }
-                    let sub_lex = crate::lexer::lex(self.file, expr_src);
+                    let sub_lex = crate::lexer::lex_with_edition(self.file, expr_src, self.edition);
                     let mut sub_parser = Parser::new(
                         self.file,
                         expr_src,
@@ -393,50 +438,94 @@ fn scan_raw_json_object(raw: &str, open_brace: usize) -> Result<usize, &'static 
     Err("unterminated `{` in JSON string literal")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FmtScan {
+    Interp(usize),
+    Quote,
+    Char,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawScan {
+    Interp(usize),
+    UnescapedQuote,
+    EscapedQuote,
+    Char,
+}
+
 fn find_raw_placeholder_end(raw: &str, open_brace: usize) -> Option<usize> {
     let bytes = raw.as_bytes();
     let mut i = open_brace + 1;
-    let mut depth = 1usize;
-    let mut in_quote: Option<u8> = None;
+    let mut stack = vec![RawScan::Interp(1)];
     while i < bytes.len() {
-        if let Some(q) = in_quote {
-            if bytes[i] == b'\\' {
-                if q == b'"' && bytes.get(i + 1) == Some(&b'"') {
-                    in_quote = None;
+        match stack.last_mut() {
+            Some(RawScan::Interp(depth)) => match bytes[i] {
+                b'\\' if bytes.get(i + 1) == Some(&b'"') => {
+                    stack.push(RawScan::EscapedQuote);
                     i += 2;
+                }
+                b'"' => {
+                    stack.push(RawScan::UnescapedQuote);
+                    i += 1;
+                }
+                b'\'' => {
+                    stack.push(RawScan::Char);
+                    i += 1;
+                }
+                b'\\' => skip_raw_escape(bytes, &mut i),
+                b'{' => {
+                    *depth += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    *depth -= 1;
+                    if *depth == 0 {
+                        let _ = stack.pop();
+                        if stack.is_empty() {
+                            return Some(i);
+                        }
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
+            },
+            Some(RawScan::UnescapedQuote) => match bytes[i] {
+                b'"' => {
+                    let _ = stack.pop();
+                    i += 1;
+                }
+                b'\\' => skip_raw_escape(bytes, &mut i),
+                b'{' if bytes.get(i + 1) == Some(&b'{') => i += 2,
+                b'{' => {
+                    stack.push(RawScan::Interp(1));
+                    i += 1;
+                }
+                b'}' if bytes.get(i + 1) == Some(&b'}') => i += 2,
+                _ => i += 1,
+            },
+            Some(RawScan::EscapedQuote) => {
+                if bytes[i] == b'\\' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        let _ = stack.pop();
+                        i += 2;
+                        continue;
+                    }
+                    skip_raw_escape(bytes, &mut i);
                     continue;
                 }
-                skip_raw_escape(bytes, &mut i);
-                continue;
-            }
-            if q == b'\'' && bytes[i] == b'\'' {
-                in_quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match bytes[i] {
-            b'\\' if bytes.get(i + 1) == Some(&b'"') => {
-                in_quote = Some(b'"');
-                i += 2;
-            }
-            b'\'' => {
-                in_quote = Some(b'\'');
                 i += 1;
             }
-            b'\\' => skip_raw_escape(bytes, &mut i),
-            b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
+            Some(RawScan::Char) => {
+                if bytes[i] == b'\'' {
+                    let _ = stack.pop();
+                    i += 1;
+                } else if bytes[i] == b'\\' {
+                    skip_raw_escape(bytes, &mut i);
+                } else {
+                    i += 1;
                 }
-                i += 1;
             }
-            _ => i += 1,
+            None => return None,
         }
     }
     None
