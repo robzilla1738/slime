@@ -836,7 +836,7 @@ impl Checker<'_> {
             collect_expr_free_locals(iter, &HashSet::new(), &mut iter_free);
         }
         let write_ids: HashSet<LocalId> = disjoint_writes.iter().map(|(id, _)| *id).collect();
-        let report_alias = |diags: &mut Vec<Diagnostic>, hir: &HirModule, w_id: LocalId, w_sp: Span, o_id: LocalId| {
+        let report_alias = |diags: &mut slime_diagnostics::DiagnosticBag, hir: &HirModule, w_id: LocalId, w_sp: Span, o_id: LocalId| {
             let wname = hir.local(w_id).map_or("?", |l| l.name.as_str());
             let oname = hir.local(o_id).map_or("?", |l| l.name.as_str());
             diags.push(
