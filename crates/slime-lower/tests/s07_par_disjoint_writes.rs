@@ -77,6 +77,26 @@ fn disjoint_write_rejects_all_aliasing_and_non_index_patterns() {
             "pub fn f() { let mut arr = [1i32; 8]\npar for i, v in arr { arr[i] = v + i.to_i32() } }",
             "E0421",
         ),
+        (
+            "vec_string_disjoint_write",
+            "pub fn f(mut out: Vec<String>, n: usize) { par for i in 0usize..n { out[i] = \"updated\" } }",
+            "E0422",
+        ),
+        (
+            "mut_slice_string_disjoint_write",
+            "pub fn f(mut out: [String], n: usize) { par for i in 0usize..n { out[i] = \"updated\" } }",
+            "E0422",
+        ),
+        (
+            "vec_vec_disjoint_write",
+            "pub fn f(mut out: Vec<Vec<u64>>, n: usize) { let empty: Vec<u64> = Vec.new()\npar for i in 0usize..n { out[i] = empty } }",
+            "E0422",
+        ),
+        (
+            "vec_opt_string_disjoint_write",
+            "pub fn f(mut out: Vec<Option<String>>, n: usize) { par for i in 0usize..n { out[i] = .None } }",
+            "E0422",
+        ),
     ];
     for (name, src, expected_code) in bad_cases {
         let diags = support::check_diags(src, slime_check::Edition::V05, None, false);
@@ -164,6 +184,28 @@ pub fn run_disjoint_array_and_enum_seq() -> i32 {
 
 enum Wrap { Val(i32) }
 
+@copy
+struct Pair { a: u64, b: u64 }
+
+pub fn run_disjoint_copy_struct_vec() -> i32 {
+    let mut ps: Vec<Pair> = Vec.with_capacity(16usize)
+    for i in 0usize..16usize {
+        ps.push(Pair { a: i.to_u64(), b: 0u64 })
+    }
+    par for i in 0usize..16usize {
+        ps[i] = Pair { a: i.to_u64(), b: i.to_u64() * 3u64 }
+    }
+    let mut sum = 0u64
+    for i in 0usize..16usize {
+        sum += ps[i].a + ps[i].b
+    }
+    // sum_{i=0..15} 4i = 4 * 120 = 480
+    if sum != 480u64 {
+        return 1
+    }
+    42
+}
+
 pub fn run_disjoint_nested_expr_writes() -> i32 {
     let mut a = [0i32; 16]
     let mut b = [0i32; 16]
@@ -199,6 +241,7 @@ pub fn run_disjoint_nested_expr_writes() -> i32 {
         &[
             ("run_disjoint_vec_and_slice", 42),
             ("run_disjoint_array_and_enum_seq", 42),
+            ("run_disjoint_copy_struct_vec", 42),
             ("run_disjoint_nested_expr_writes", 42),
         ],
         true,
