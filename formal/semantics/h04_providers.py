@@ -14,7 +14,7 @@ def access(key, backend):
     """Predict the host admission result independently from the table cells."""
     if key.startswith("library.op."):
         number = int(key.split(".")[-1])
-        if number in (408, 409) and backend in ("vm", "wasm"):
+        if number in (408, 409) and backend == "wasm":
             return "refused:E0426"
         if number == 1 or 401 <= number <= 410 or 501 <= number <= 503:
             return "works"

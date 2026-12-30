@@ -81,6 +81,48 @@ pub trait CapabilityProvider {
     ) -> Option<Vec<(u64, i32, u8)>> {
         None
     }
+
+    /// Current monotonic clock reading in nanoseconds, if this provider exposes
+    /// a clock directly without executing a recorded capability call.
+    fn clock_now_ns(&mut self) -> Option<u64> {
+        None
+    }
+
+    /// True when the provider uses a virtual clock (`Clock.Fixed` or simulation
+    /// mock) so pending deadlines advance immediately with zero host sleeps.
+    fn is_virtual_clock(&self) -> bool {
+        false
+    }
+
+    /// Advances a virtual clock directly to `target_ns` (monotonic; never moves
+    /// backwards). Returns `true` if the clock was advanced.
+    fn advance_virtual_clock_to(&mut self, _target_ns: u64) -> bool {
+        false
+    }
+
+    /// Non-blocking attempt for a `Net` capability call.
+    ///
+    /// - `None`: provider does not support non-blocking dispatch; caller falls
+    ///   back to synchronous `call_in_task`.
+    /// - `Some(Ok(Some(val)))`: completed immediately with `val`.
+    /// - `Some(Ok(None))`: would block (`WouldBlock`); caller should park in
+    ///   the VM wait set rather than sleeping the host thread.
+    /// - `Some(Err(code))`: trapped with `code`.
+    fn try_call_net_in_task(
+        &mut self,
+        _task_id: u32,
+        _method: &str,
+        _args: &[Value],
+    ) -> Option<Result<Option<Value>, TrapCode>> {
+        None
+    }
+
+    /// Waits briefly for external host I/O or real-time progress when no VM task
+    /// is runnable and the provider is NOT using a virtual clock.
+    /// Returns `true` if the provider may have new readiness.
+    fn wait_external_event(&mut self, _timeout_ns: Option<u64>) -> bool {
+        false
+    }
 }
 
 /// Default provider that rejects any capability invocation with `MissingCapability`.

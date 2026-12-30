@@ -19,6 +19,9 @@ pub mod value;
 pub mod vm;
 
 pub use caps::{normalize_cap_value, CapabilityProvider, NullCapabilities, ScriptedCapabilities};
+pub use conc::parked::{
+    CompactTaskHeader, ParkedWaitKind, VmParkedBytesReport, PARKED_FRAME_BUDGET_BYTES,
+};
 pub use snapshot::{restore_world, snapshot_world, WorldSnapshot};
 pub use trace::{BranchEdgeEvent, VecWriteTracer, WriteEvent, WriteTraceHook};
 pub use value::{ColumnData, ColumnsInstance, HandleValue, RefStep, RefTarget, SlotEntry, TableInstance, Value};

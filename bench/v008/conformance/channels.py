@@ -101,7 +101,7 @@ def execute(out, name, command, runs, expected):
     with stdout.open("xb") as output, stderr.open("xb") as errors:
         proc = subprocess.run(command, cwd=out, timeout=120, stdout=output, stderr=errors)
     runs[name] = dict(exit_code=proc.returncode, stdout_sha256=digest(stdout), stderr_sha256=digest(stderr))
-    refusal = name in ("parked-vm", "parked-web-build")
+    refusal = name == "parked-web-build"
     assert proc.returncode == int(refusal), (name, proc.returncode, stderr.read_text()[-2000:])
     if refusal:
         assert not stdout.read_bytes() and re.search(r"\[E0426\].*parked-task", stderr.read_text()), stderr
@@ -127,8 +127,6 @@ def run(slime, out, smoke):
         report[key + "source_sha256"] = digest(path)
         for backend in ("vm", "jit"):
             args = [slime, "run", path, "--no-record", "--backend", backend]
-            if parked and backend == "vm":
-                args.append("--json")
             execute(out, prefix + backend, args, runs, expected)
         directory = out / (prefix + "native")
         execute(out, prefix + "build", [slime, "build", path, "--backend", "native", "--release",
@@ -156,7 +154,7 @@ def run(slime, out, smoke):
             assert digest(wasm) == report["wasm_sha256"]
     assert report["compiler_sha256"] == digest(slime)
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-    print(f"Passed {len(cases)} channel cases across six executions and explicit VM and Wasm refusals.")
+    print(f"Passed {len(cases)} channel cases across seven executions and explicit Wasm refusal.")
 
 
 if __name__ == "__main__":
