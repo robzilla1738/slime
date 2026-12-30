@@ -576,18 +576,6 @@
   }
  },
  "active": {
-  "W01": {
-   "agent": "w01-builder",
-   "branch": "v0.1.0/work/W01-replay-programs-that-use-every-core",
-   "since": "2026-12-30T18:50:53Z",
-   "until": "2026-12-31T06:50:53Z",
-   "writes": [
-    "crates/slime-replay/src/lib.rs",
-    "crates/slime-replay/src/multicore",
-    "crates/slime-replay/tests/w01_multicore_replay.rs",
-    "docs/v0.1.0/evidence/orders/W01"
-   ]
-  },
   "W05": {
    "agent": "w05-builder",
    "branch": "v0.1.0/work/W05-test-a-whole-system-in-one-process",
@@ -919,6 +907,20 @@
     "crates/slime-cli/tests/t04_batch_replay.rs",
     "crates/slime-cli/tests/t04_portable_case.rs",
     "docs/v0.1.0/evidence/orders/T04"
+   ]
+  },
+  "W01": {
+   "agent": "w01-builder",
+   "branch": "v0.1.0/work/W01-replay-programs-that-use-every-core",
+   "commit": "518373a445e49b1618e461a83e5a85c2467b6613",
+   "evidence": "docs/v0.1.0/evidence/orders/W01/README.md",
+   "since": "2026-12-30T18:50:53Z",
+   "submitted": "2026-12-30T19:08:08Z",
+   "writes": [
+    "crates/slime-replay/src/lib.rs",
+    "crates/slime-replay/src/multicore",
+    "crates/slime-replay/tests/w01_multicore_replay.rs",
+    "docs/v0.1.0/evidence/orders/W01"
    ]
   }
  }
