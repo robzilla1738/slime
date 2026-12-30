@@ -1,0 +1,6 @@
+{
+  "initial_stock": 10,
+  "qty": 4,
+  "unit_cents": 1500,
+  "expected_stock": 6
+}

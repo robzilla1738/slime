@@ -1,0 +1,15 @@
+//! {name} — Slime starter application.
+
+@!budget(binary_kb <= 512)
+
+pub fn add_scaled(a: i32, b: i32, k: i32) -> i32 {
+    (a + b) * k
+}
+
+pub fn main() -> i32 {
+    add_scaled(10, 11, 2)
+}
+
+test "add_scaled computes deterministically" {
+    assert add_scaled(10, 11, 2) == 42
+}

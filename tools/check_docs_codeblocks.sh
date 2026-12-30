@@ -39,6 +39,7 @@ slime_bin = sys.argv[2]
 
 files = [os.path.join(root, "skills/slime/SKILL.md")]
 files.extend(sorted(glob.glob(os.path.join(root, "docs/spec/*.md"))))
+files.extend(sorted(glob.glob(os.path.join(root, "docs/book/*.md"))))
 
 # All code blocks in skills/slime/SKILL.md and docs/spec/*.md are verified directly;
 # zero legacy unannotated fragments remain.

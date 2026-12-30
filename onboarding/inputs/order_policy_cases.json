@@ -1,0 +1,34 @@
+{
+  "cases": [
+    {
+      "old": {
+        "id": 71,
+        "cents": 1250
+      },
+      "incoming": {
+        "id": 71,
+        "cents": 1275
+      },
+      "expected": "ReviewConflict"
+    },
+    {
+      "old": {
+        "id": 72,
+        "cents": 900
+      },
+      "incoming": {
+        "id": 72,
+        "cents": 900
+      },
+      "expected": "Unchanged"
+    },
+    {
+      "old": null,
+      "incoming": {
+        "id": 73,
+        "cents": -50
+      },
+      "expected": "RejectNegative"
+    }
+  ]
+}

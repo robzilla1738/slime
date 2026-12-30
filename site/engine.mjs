@@ -102,5 +102,11 @@ export async function loadSlimeEngine(wasmSource) {
       if (opts.expectValue != null) req.expect_value = String(opts.expectValue);
       return callJson("slime_wasm_prove_edit", req);
     },
+    explain(code = "--list") {
+      return withInputBytes(encoder.encode(String(code)), (ptr, len) => exports.slime_wasm_explain(ptr, len));
+    },
+    exportProject(req) {
+      return callJson("slime_wasm_export_project", req);
+    },
   };
 }

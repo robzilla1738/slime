@@ -24,9 +24,8 @@ fn header() {
     print(r##"<header><a class="mark" href="#top" aria-label="Slime home">"##)
     halo()
     print(r##"</a><nav aria-label="Main"><a href="#language">Language</a><a href="#showcase">Showcase</a>
-    <a href="https://github.com/robzilla1738/slime/tree/main/docs/spec">Docs"##)
-    external()
-    print(r#"</a><a href="https://github.com/robzilla1738/slime">GitHub"#)
+    <a href="book/index.html">Book</a><a href="book/from-rust.html">Rust Guide</a><a href="book/from-blood.html">Blood Guide</a><a href="book/reference.html">Reference</a>
+    <a href="https://github.com/robzilla1738/slime">GitHub"#)
     external()
     println("</a></nav></header>")
 }

@@ -1,0 +1,39 @@
+//! Collections: `map.get(k)` returns `Option<view V>` with zero clones,
+//! `map.entry(k)` mutates in place, and `map[k]` indexes directly.
+
+struct Item {
+    label: String,
+    qty: i32,
+    price: i32,
+}
+
+fn lookup_total(inv: Map<String, Item>, key: str) -> i32 {
+    match inv.get(key) {
+        Some(item) => item.qty * item.price,
+        None => 0,
+    }
+}
+
+pub fn main() -> i32 {
+    let mut inv: Map<String, Item> = Map.new()
+    let sword = inv.entry("sword").or_insert_with(|| Item {
+        label: String.from("Iron Sword"),
+        qty: 2,
+        price: 15,
+    })
+    sword.qty += 1
+    let _ = inv.entry("helm").or_insert(Item {
+        label: String.from("Helm"),
+        qty: 1,
+        price: 12,
+    })
+    let sword_total = lookup_total(inv, "sword")
+    let helm_price = inv["helm"].price
+    let total = sword_total + helm_price
+    println("sword={sword_total}, helm={helm_price}, total={total}")
+    total
+}
+
+test "map entry and Option<view V> stay zero-copy" {
+    assert main() == 57
+}

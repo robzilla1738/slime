@@ -1,0 +1,23 @@
+//! Slime enforces the Law of Exclusivity without 'a lifetime annotations.
+//! Click "Break E0404" below to see two overlapping mutable borrows rejected live.
+
+@no_alloc
+fn swap_values(mut a: i32, mut b: i32) {
+    let tmp = a
+    a = b
+    b = tmp
+}
+
+pub fn main() -> i32 {
+    let mut left = 19
+    let mut right = 42
+    swap_values(mut left, mut right)
+    left
+}
+
+test "swaps distinct mutable locals" {
+    let mut a = 1
+    let mut b = 9
+    swap_values(mut a, mut b)
+    assert a == 9 && b == 1
+}
