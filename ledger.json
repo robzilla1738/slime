@@ -583,23 +583,6 @@
   }
  },
  "active": {
-  "B03": {
-   "agent": "b03-builder",
-   "branch": "v0.1.0/work/B03-make-optimizer-changes-independently-che",
-   "since": "2026-12-30T19:08:45Z",
-   "until": "2026-12-31T07:08:45Z",
-   "writes": [
-    "crates/slime-lower/tests/b03_apps_equiv.rs",
-    "crates/slime-lower/tests/b03_llvm_slices.rs",
-    "crates/slime-mir/src/lib.rs",
-    "crates/slime-mir/src/opt",
-    "crates/slime-mir/src/opt_verify",
-    "crates/slime-mir/tests/b03_opt_passes.rs",
-    "crates/slime-mir/tests/b03_planted_faults.rs",
-    "crates/slime-mir/tests/b03_profile_pgo.rs",
-    "docs/v0.1.0/evidence/orders/B03"
-   ]
-  },
   "C04": {
    "agent": "c04-builder",
    "branch": "v0.1.0/work/C04-contain-a-failure-to-the-task-that-faile",
@@ -944,6 +927,25 @@
   }
  },
  "review": {
+  "B03": {
+   "agent": "b03-builder",
+   "branch": "v0.1.0/work/B03-make-optimizer-changes-independently-che",
+   "commit": "e48d855ab12eadcc55da281388d32e1d51bdd0b6",
+   "evidence": "docs/v0.1.0/evidence/orders/B03/README.md",
+   "since": "2026-12-30T19:08:45Z",
+   "submitted": "2026-12-30T19:31:03Z",
+   "writes": [
+    "crates/slime-lower/tests/b03_apps_equiv.rs",
+    "crates/slime-lower/tests/b03_llvm_slices.rs",
+    "crates/slime-mir/src/lib.rs",
+    "crates/slime-mir/src/opt",
+    "crates/slime-mir/src/opt_verify",
+    "crates/slime-mir/tests/b03_opt_passes.rs",
+    "crates/slime-mir/tests/b03_planted_faults.rs",
+    "crates/slime-mir/tests/b03_profile_pgo.rs",
+    "docs/v0.1.0/evidence/orders/B03"
+   ]
+  },
   "T04": {
    "agent": "t04-builder",
    "branch": "v0.1.0/work/T04-make-a-bug-a-portable-test",
