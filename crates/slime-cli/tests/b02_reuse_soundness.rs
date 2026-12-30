@@ -1,5 +1,6 @@
-#![cfg(unix)]
+//! Unix reuse-soundness regression tests for B02.
 #![allow(clippy::unwrap_used, missing_docs)]
+#![cfg(unix)]
 
 use std::fs;
 use std::path::PathBuf;
