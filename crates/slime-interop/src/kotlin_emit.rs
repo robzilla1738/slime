@@ -126,7 +126,7 @@ fn validate_jni_struct_field(module: &ExportModule, ty: &AbiType) -> Result<(), 
     check(module, ty, &mut Vec::new())
 }
 
-fn validate_jni_type(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError> {
+fn validate_jni_type(module: &ExportModule, ty: &AbiType, is_return: bool) -> Result<(), AbiError> {
     match ty {
         AbiType::Void | AbiType::Str | AbiType::Handle(_) => Ok(()),
         t if is_jni_scalar(t) => Ok(()),
@@ -134,6 +134,11 @@ fn validate_jni_type(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError
             validate_jni_struct_field(module, ty)
         }
         AbiType::Callback { params, ret, .. } => {
+            if is_return {
+                return Err(AbiError::InvalidSliceElement {
+                    detail: "Kotlin/JNI emitter does not support returning Callback".to_owned(),
+                });
+            }
             for p in params {
                 if !is_jni_scalar(p) {
                     return Err(AbiError::InvalidSliceElement {
@@ -148,7 +153,14 @@ fn validate_jni_type(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError
             }
             Ok(())
         }
-        AbiType::AsyncCompletion { .. } => Ok(()),
+        AbiType::AsyncCompletion { .. } => {
+            if is_return {
+                return Err(AbiError::InvalidSliceElement {
+                    detail: "Kotlin/JNI emitter does not support returning AsyncCompletion".to_owned(),
+                });
+            }
+            Ok(())
+        }
         AbiType::Slice { elem, .. } => match elem.as_ref() {
             AbiType::I8
             | AbiType::U8
@@ -334,9 +346,9 @@ pub fn emit_kotlin_package(
     validate_c_names(module)?;
     for f in &module.functions {
         for p in &f.params {
-            validate_jni_type(module, &p.ty)?;
+            validate_jni_type(module, &p.ty, false)?;
         }
-        validate_jni_type(module, &f.ret)?;
+        validate_jni_type(module, &f.ret, true)?;
     }
     let struct_order = topo_sort_structs(module)?;
     let _ = &struct_order;
@@ -578,7 +590,7 @@ pub fn emit_kotlin_package(
 
     let mut jni_c = String::with_capacity(3072);
     let _ = writeln!(jni_c, "/* Generated C11 JNI bridge for module `{}`. Zero-copy via GetDirectBufferAddress. */", module.name);
-    jni_c.push_str("#include <jni.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n");
+    jni_c.push_str("#include <jni.h>\n#include <stdatomic.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n");
     let _ = writeln!(jni_c, "#include \"{}.h\"\n", module.name);
     let needs_utf8 = module
         .functions
@@ -674,11 +686,11 @@ pub fn emit_kotlin_package(
         .any(|c| matches!(c, AbiType::Callback { .. } | AbiType::AsyncCompletion { .. }));
     if needs_cb_ctx {
         jni_c.push_str(
-            "typedef struct SlimeJniCbCtx { JavaVM *vm; jobject ref; jmethodID mid; int dropped; } SlimeJniCbCtx;\n\
-             static void slime_jni_cb_drop(void *raw) {\n\
-             \x20   SlimeJniCbCtx *c = (SlimeJniCbCtx *)raw;\n\
-             \x20   if (!c || c->dropped) return;\n\
-             \x20   c->dropped = 1;\n\
+            "/* Single-ownership contract: caller must invoke drop_ctx at most once.\n\
+             \x20* Atomic `dropped` and `refs` prevent races between concurrent callbacks and drop_ctx. */\n\
+             typedef struct SlimeJniCbCtx { JavaVM *vm; jobject ref; jmethodID mid; _Atomic int dropped; _Atomic int refs; } SlimeJniCbCtx;\n\
+             static void slime_jni_cb_release(SlimeJniCbCtx *c) {\n\
+             \x20   if (atomic_fetch_sub_explicit(&c->refs, 1, memory_order_acq_rel) != 1) return;\n\
              \x20   if (c->vm && c->ref) {\n\
              \x20       JNIEnv *env = NULL;\n\
              \x20       int detached = 0;\n\
@@ -689,6 +701,38 @@ pub fn emit_kotlin_package(
              \x20       if (detached) (*c->vm)->DetachCurrentThread(c->vm);\n\
              \x20   }\n\
              \x20   free(c);\n\
+             }\n\
+             static int slime_jni_cb_enter(SlimeJniCbCtx *c) {\n\
+             \x20   if (!c) return 0;\n\
+             \x20   int r = atomic_load_explicit(&c->refs, memory_order_acquire);\n\
+             \x20   while (r > 0) {\n\
+             \x20       if (atomic_load_explicit(&c->dropped, memory_order_acquire)) return 0;\n\
+             \x20       if (atomic_compare_exchange_weak_explicit(&c->refs, &r, r + 1, memory_order_acq_rel, memory_order_acquire)) return 1;\n\
+             \x20   }\n\
+             \x20   return 0;\n\
+             }\n\
+             static void slime_jni_cb_drop(void *raw) {\n\
+             \x20   SlimeJniCbCtx *c = (SlimeJniCbCtx *)raw;\n\
+             \x20   if (!c) return;\n\
+             \x20   if (atomic_exchange_explicit(&c->dropped, 1, memory_order_acq_rel) != 0) return;\n\
+             \x20   slime_jni_cb_release(c);\n\
+             }\n\
+             static jstring slime_jni_utf8_from_bytes(JNIEnv *env, const uint8_t *ptr, size_t len) {\n\
+             \x20   if (!ptr || len == 0u || len > (size_t)0x7fffffffu) return NULL;\n\
+             \x20   jbyteArray bytes = (*env)->NewByteArray(env, (jsize)len);\n\
+             \x20   if (!bytes) return NULL;\n\
+             \x20   (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)len, (const jbyte *)ptr);\n\
+             \x20   jclass sc = (*env)->FindClass(env, \"java/lang/String\");\n\
+             \x20   if (!sc) { (*env)->DeleteLocalRef(env, bytes); return NULL; }\n\
+             \x20   jmethodID mid = (*env)->GetMethodID(env, sc, \"<init>\", \"([BLjava/lang/String;)V\");\n\
+             \x20   jstring cs = (*env)->NewStringUTF(env, \"UTF-8\");\n\
+             \x20   jstring out = NULL;\n\
+             \x20   if (mid && cs) out = (jstring)(*env)->NewObject(env, sc, mid, bytes, cs);\n\
+             \x20   if (cs) (*env)->DeleteLocalRef(env, cs);\n\
+             \x20   (*env)->DeleteLocalRef(env, sc);\n\
+             \x20   (*env)->DeleteLocalRef(env, bytes);\n\
+             \x20   if ((*env)->ExceptionCheck(env)) { if (out) (*env)->DeleteLocalRef(env, out); return NULL; }\n\
+             \x20   return out;\n\
              }\n\n",
         );
     }
@@ -730,15 +774,16 @@ pub fn emit_kotlin_package(
                 let _ = writeln!(jni_c, "static {c_ret} slime_jni_cb_tramp_{name}({}) {{", c_args.join(", "));
                 let zero = if matches!(ret.as_ref(), AbiType::Void) { "" } else { " 0" };
                 jni_c.push_str("    SlimeJniCbCtx *c = (SlimeJniCbCtx *)raw;\n");
-                let _ = writeln!(jni_c, "    if (!c || c->dropped || !c->vm || !c->ref) return{zero};");
+                let _ = writeln!(jni_c, "    if (!slime_jni_cb_enter(c)) return{zero};");
+                let _ = writeln!(jni_c, "    if (!c->vm || !c->ref) {{ slime_jni_cb_release(c); return{zero}; }}");
                 jni_c.push_str("    JNIEnv *env = NULL;\n    int detached = 0;\n");
                 jni_c.push_str("    if ((*c->vm)->GetEnv(c->vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) {\n");
-                let _ = writeln!(jni_c, "        if ((*c->vm)->AttachCurrentThread(c->vm, (void **)&env, NULL) != JNI_OK) return{zero};");
+                let _ = writeln!(jni_c, "        if ((*c->vm)->AttachCurrentThread(c->vm, (void **)&env, NULL) != JNI_OK) {{ slime_jni_cb_release(c); return{zero}; }}");
                 jni_c.push_str("        detached = 1;\n    }\n");
                 let call_args = if j_args.is_empty() { String::new() } else { format!(", {}", j_args.join(", ")) };
                 if matches!(ret.as_ref(), AbiType::Void) {
                     let _ = writeln!(jni_c, "    (*env)->CallVoidMethod(env, c->ref, c->mid{call_args});");
-                    jni_c.push_str("    if (detached) (*c->vm)->DetachCurrentThread(c->vm);\n}\n\n");
+                    jni_c.push_str("    if (detached) (*c->vm)->DetachCurrentThread(c->vm);\n    slime_jni_cb_release(c);\n}\n\n");
                 } else {
                     let jm = match ret.as_ref() {
                         AbiType::Bool => "CallBooleanMethod",
@@ -754,13 +799,14 @@ pub fn emit_kotlin_package(
                         jni_c.push_str("    res = res ? 1u : 0u;\n");
                     }
                     jni_c.push_str("    if ((*env)->ExceptionCheck(env)) res = 0;\n");
-                    jni_c.push_str("    if (detached) (*c->vm)->DetachCurrentThread(c->vm);\n    return res;\n}\n\n");
+                    jni_c.push_str("    if (detached) (*c->vm)->DetachCurrentThread(c->vm);\n    slime_jni_cb_release(c);\n    return res;\n}\n\n");
                 }
                 let _ = writeln!(jni_c, "static int slime_jni_to_c_{name}(JNIEnv *env, jobject obj, {name} *out) {{");
                 jni_c.push_str("    memset(out, 0, sizeof(*out));\n");
                 jni_c.push_str("    if (!obj) return 1;\n");
                 jni_c.push_str("    SlimeJniCbCtx *c = (SlimeJniCbCtx *)calloc(1u, sizeof(*c));\n");
                 jni_c.push_str("    if (!c) return 0;\n");
+                jni_c.push_str("    atomic_init(&c->dropped, 0);\n    atomic_init(&c->refs, 1);\n");
                 jni_c.push_str("    if ((*env)->GetJavaVM(env, &c->vm) != 0) { free(c); return 0; }\n");
                 jni_c.push_str("    jclass cls = (*env)->GetObjectClass(env, obj);\n");
                 jni_c.push_str("    if (!cls) { free(c); return 0; }\n");
@@ -778,16 +824,14 @@ pub fn emit_kotlin_package(
                 }
                 let _ = writeln!(jni_c, "static void slime_jni_ac_tramp_{name}(void *raw, const SlimeAbiError *err, const uint8_t *result_ptr, size_t result_len) {{");
                 jni_c.push_str("    SlimeJniCbCtx *c = (SlimeJniCbCtx *)raw;\n");
-                jni_c.push_str("    if (!c || c->dropped || !c->vm || !c->ref) return;\n");
+                jni_c.push_str("    if (!slime_jni_cb_enter(c)) return;\n");
+                jni_c.push_str("    if (!c->vm || !c->ref) { slime_jni_cb_release(c); return; }\n");
                 jni_c.push_str("    JNIEnv *env = NULL;\n    int detached = 0;\n");
                 jni_c.push_str("    if ((*c->vm)->GetEnv(c->vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) {\n");
-                jni_c.push_str("        if ((*c->vm)->AttachCurrentThread(c->vm, (void **)&env, NULL) != JNI_OK) return;\n");
+                jni_c.push_str("        if ((*c->vm)->AttachCurrentThread(c->vm, (void **)&env, NULL) != JNI_OK) { slime_jni_cb_release(c); return; }\n");
                 jni_c.push_str("        detached = 1;\n    }\n");
                 jni_c.push_str("    jint code = err ? (jint)err->code : 0;\n");
-                jni_c.push_str("    jstring msg = NULL;\n");
-                jni_c.push_str("    if (err && err->message.ptr && err->message.len > 0u) {\n");
-                jni_c.push_str("        char *tmp = (char *)malloc(err->message.len + 1u);\n");
-                jni_c.push_str("        if (tmp) { memcpy(tmp, err->message.ptr, err->message.len); tmp[err->message.len] = '\\0'; msg = (*env)->NewStringUTF(env, tmp); free(tmp); }\n    }\n");
+                jni_c.push_str("    jstring msg = (err && err->message.ptr && err->message.len > 0u) ? slime_jni_utf8_from_bytes(env, (const uint8_t *)err->message.ptr, err->message.len) : NULL;\n");
                 jni_c.push_str("    jbyteArray arr = NULL;\n");
                 jni_c.push_str("    if (result_ptr && result_len > 0u && result_len <= (size_t)0x7fffffffu) {\n");
                 jni_c.push_str("        arr = (*env)->NewByteArray(env, (jsize)result_len);\n");
@@ -795,12 +839,13 @@ pub fn emit_kotlin_package(
                 jni_c.push_str("    (*env)->CallVoidMethod(env, c->ref, c->mid, code, msg, arr);\n");
                 jni_c.push_str("    if (msg) (*env)->DeleteLocalRef(env, msg);\n");
                 jni_c.push_str("    if (arr) (*env)->DeleteLocalRef(env, arr);\n");
-                jni_c.push_str("    if (detached) (*c->vm)->DetachCurrentThread(c->vm);\n}\n\n");
+                jni_c.push_str("    if (detached) (*c->vm)->DetachCurrentThread(c->vm);\n    slime_jni_cb_release(c);\n}\n\n");
                 let _ = writeln!(jni_c, "static int slime_jni_to_c_{name}(JNIEnv *env, jobject obj, {name} *out) {{");
                 jni_c.push_str("    memset(out, 0, sizeof(*out));\n");
                 jni_c.push_str("    if (!obj) return 1;\n");
                 jni_c.push_str("    SlimeJniCbCtx *c = (SlimeJniCbCtx *)calloc(1u, sizeof(*c));\n");
                 jni_c.push_str("    if (!c) return 0;\n");
+                jni_c.push_str("    atomic_init(&c->dropped, 0);\n    atomic_init(&c->refs, 1);\n");
                 jni_c.push_str("    if ((*env)->GetJavaVM(env, &c->vm) != 0) { free(c); return 0; }\n");
                 jni_c.push_str("    jclass cls = (*env)->GetObjectClass(env, obj);\n");
                 jni_c.push_str("    if (!cls) { free(c); return 0; }\n");
@@ -828,7 +873,7 @@ pub fn emit_kotlin_package(
             }
             AbiType::Option(inner) => {
                 fields.push(("isSome".to_owned(), "is_some".to_owned(), AbiType::Bool, None));
-                fields.push(("value".to_owned(), "value".to_owned(), inner.as_ref().clone(), None));
+                fields.push(("value".to_owned(), "value".to_owned(), inner.as_ref().clone(), Some(1)));
             }
             AbiType::Result { ok, err } => {
                 fields.push(("isOk".to_owned(), "is_ok".to_owned(), AbiType::Bool, None));
@@ -858,7 +903,11 @@ pub fn emit_kotlin_package(
             for (jf, cf, fty, guard) in &fields {
                 let fsig = jni_field_sig(module, &pkg_slash, &jni_cls_name, fty);
                 if let Some(t) = guard {
-                    let disc = if matches!(cty, AbiType::Result { .. }) { "out->is_ok" } else { "out->tag" };
+                    let disc = match cty {
+                        AbiType::Option(_) => "out->is_some",
+                        AbiType::Result { .. } => "out->is_ok",
+                        _ => "out->tag",
+                    };
                     let _ = writeln!(jni_c, "    if ({disc} == {t}) {{");
                 } else {
                     jni_c.push_str("    {\n");
@@ -901,7 +950,11 @@ pub fn emit_kotlin_package(
             for (jf, cf, fty, guard) in &fields {
                 let fsig = jni_field_sig(module, &pkg_slash, &jni_cls_name, fty);
                 if let Some(t) = guard {
-                    let disc = if matches!(cty, AbiType::Result { .. }) { "val.is_ok" } else { "val.tag" };
+                    let disc = match cty {
+                        AbiType::Option(_) => "val.is_some",
+                        AbiType::Result { .. } => "val.is_ok",
+                        _ => "val.tag",
+                    };
                     let _ = writeln!(jni_c, "    if ({disc} == {t}) {{");
                 } else {
                     jni_c.push_str("    {\n");

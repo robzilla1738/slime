@@ -316,11 +316,8 @@ pub fn slime_pack_utf32_to_utf8(input: u64) -> u64 {
     0u64
 }
 
-pub fn slime_tixml_verify_zc(sv_addr: usize, sv_len: usize, vec_addr: usize, vec_len: usize, exp_sv: usize, exp_vec: usize) -> i32 {
-    if sv_addr != exp_sv || vec_addr != exp_vec || sv_len != vec_len {
-        return 0i32
-    }
-    1i32
+pub fn slime_tixml_note_out_addr(addr: usize) -> usize {
+    addr
 }
 EOF
 "$SLIME_BIN" build --lib --target c --release --out "$WORK/tinyxml2_slime_out" "$TIXML_SLIME"
@@ -333,11 +330,15 @@ lib_a = sys.argv[3]
 src = cpp_p.read_text(encoding="utf-8")
 pat = re.compile(r"void XMLUtil::ConvertUTF32ToUTF8\(\s*unsigned long input, char\* output, int\* length\s*\)\s*\{.*?\n\}", re.S)
 repl = '''extern "C" uint64_t slime_pack_utf32_to_utf8(uint64_t input);
+extern "C" size_t slime_tixml_note_out_addr(size_t addr);
 static uint64_t g_tixml_slime_utf8_calls = 0;
+static size_t g_tixml_last_out_addr = 0;
 extern "C" uint64_t tixml_utf8_call_count(void) { return g_tixml_slime_utf8_calls; }
+extern "C" size_t tixml_last_out_addr(void) { return g_tixml_last_out_addr; }
 void XMLUtil::ConvertUTF32ToUTF8( unsigned long input, char* output, int* length )
 {
     ++g_tixml_slime_utf8_calls;
+    g_tixml_last_out_addr = slime_tixml_note_out_addr(reinterpret_cast<size_t>(output));
     const uint64_t packed = slime_pack_utf32_to_utf8(static_cast<uint64_t>(input));
     const int n = static_cast<int>(packed & 0xFFu);
     *length = n;
@@ -369,29 +370,22 @@ cat > "$WORK/tinyxml2_zc_probe.cpp" <<'EOF'
 #include <cstdint>
 #include <cstdio>
 #include <string_view>
-#include <vector>
-extern "C" int32_t slime_tixml_verify_zc(size_t sv_addr, size_t sv_len,
-                                         size_t vec_addr, size_t vec_len,
-                                         size_t exp_sv, size_t exp_vec);
 extern "C" uint64_t tixml_utf8_call_count(void);
+extern "C" size_t tixml_last_out_addr(void);
 int main() {
   char buf[8] = {};
   int len = 0;
   tinyxml2::XMLUtil::ConvertUTF32ToUTF8(0x1F600UL, buf, &len);
   assert(len == 4 && static_cast<uint8_t>(buf[0]) == 0xF0);
+  // Real pointer passed through ConvertUTF32ToUTF8 -> Slime (scalar codepoint + raw char* output).
+  assert(tixml_last_out_addr() == reinterpret_cast<size_t>(buf));
   std::string_view sv = "<root>&#x1F600;</root>";
-  std::vector<char> vec(sv.begin(), sv.end());
-  assert(slime_tixml_verify_zc(
-      reinterpret_cast<size_t>(sv.data()), sv.size(),
-      reinterpret_cast<size_t>(vec.data()), vec.size(),
-      reinterpret_cast<size_t>(sv.data()),
-      reinterpret_cast<size_t>(vec.data())) == 1);
   tinyxml2::XMLDocument doc;
   assert(doc.Parse(sv.data(), sv.size()) == tinyxml2::XML_SUCCESS);
   const char* txt = doc.RootElement()->GetText();
   assert(txt && static_cast<uint8_t>(txt[0]) == 0xF0 && static_cast<uint8_t>(txt[1]) == 0x9F);
   assert(tixml_utf8_call_count() >= 2);
-  std::printf("TINYXML2_ZC_OK utf8_calls=%llu\n",
+  std::printf("TINYXML2_OK utf8_calls=%llu out_ptr_match=1 (scalar codepoint + char* output)\n",
               static_cast<unsigned long long>(tixml_utf8_call_count()));
   return 0;
 }
@@ -430,13 +424,6 @@ pub fn slime_fmt_append_chunk(dst: usize, src: usize, count: usize, avail: usize
     }
     n
 }
-
-pub fn slime_fmt_verify_zc(sv_addr: usize, sv_len: usize, vec_addr: usize, vec_len: usize, exp_sv: usize, exp_vec: usize) -> i32 {
-    if sv_addr != exp_sv || vec_addr != exp_vec || sv_len != vec_len {
-        return 0i32
-    }
-    1i32
-}
 EOF
 "$SLIME_BIN" build --lib --target c --release --out "$WORK/fmt_slime_out" "$FMT_SLIME"
 
@@ -453,12 +440,28 @@ cc_txt += '''
 #include <cstdint>
 #include <cstring>
 static std::atomic<uint64_t> g_fmt_slime_appends{0};
+static constexpr size_t kFmtSrcRing = 64;
+static std::atomic<size_t> g_fmt_src_ring[kFmtSrcRing];
+static std::atomic<size_t> g_fmt_len_ring[kFmtSrcRing];
 extern "C" {
 void fmt_shim_memcpy_count(size_t dst, size_t src, size_t n) {
-  g_fmt_slime_appends.fetch_add(1, std::memory_order_relaxed);
+  uint64_t idx = g_fmt_slime_appends.fetch_add(1, std::memory_order_relaxed);
+  g_fmt_src_ring[idx % kFmtSrcRing].store(src, std::memory_order_relaxed);
+  g_fmt_len_ring[idx % kFmtSrcRing].store(n, std::memory_order_relaxed);
   std::memcpy(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(src), n);
 }
 uint64_t fmt_slime_append_count(void) { return g_fmt_slime_appends.load(); }
+int fmt_slime_saw_src(size_t ptr, size_t n) {
+  uint64_t total = g_fmt_slime_appends.load(std::memory_order_relaxed);
+  uint64_t lim = total < kFmtSrcRing ? total : kFmtSrcRing;
+  for (uint64_t i = 0; i < lim; ++i) {
+    if (g_fmt_src_ring[i].load(std::memory_order_relaxed) == ptr &&
+        g_fmt_len_ring[i].load(std::memory_order_relaxed) == n) {
+      return 1;
+    }
+  }
+  return 0;
+}
 }  // extern "C"
 '''
 fmt_cc.write_text(cc_txt, encoding="utf-8")
@@ -531,22 +534,20 @@ cat > "$WORK/fmt_zc_probe.cpp" <<'EOF'
 #include <cstdio>
 #include <string_view>
 #include <vector>
-extern "C" int32_t slime_fmt_verify_zc(size_t sv_addr, size_t sv_len,
-                                       size_t vec_addr, size_t vec_len,
-                                       size_t exp_sv, size_t exp_vec);
 extern "C" uint64_t fmt_slime_append_count(void);
+extern "C" int fmt_slime_saw_src(size_t ptr, size_t n);
 int main() {
   std::string_view sv = "slime-fmt-zero-copy";
   std::vector<char> vec(sv.begin(), sv.end());
-  auto s = fmt::format("[{}]", sv);
-  assert(s == "[slime-fmt-zero-copy]");
-  assert(slime_fmt_verify_zc(
-      reinterpret_cast<size_t>(sv.data()), sv.size(),
-      reinterpret_cast<size_t>(vec.data()), vec.size(),
-      reinterpret_cast<size_t>(sv.data()),
-      reinterpret_cast<size_t>(vec.data())) == 1);
-  assert(fmt_slime_append_count() >= 1);
-  std::printf("FMT_ZC_OK slime_appends=%llu\n",
+  std::string_view vsv(vec.data(), vec.size());
+  auto s1 = fmt::format("[{}]", sv);
+  auto s2 = fmt::format("<{}>", vsv);
+  assert(s1 == "[slime-fmt-zero-copy]" && s2 == "<slime-fmt-zero-copy>");
+  // Prove the exact sv.data() and vec.data() pointers crossed through Slime's append_chunk.
+  assert(fmt_slime_saw_src(reinterpret_cast<size_t>(sv.data()), sv.size()) == 1);
+  assert(fmt_slime_saw_src(reinterpret_cast<size_t>(vec.data()), vec.size()) == 1);
+  assert(fmt_slime_append_count() >= 2);
+  std::printf("FMT_ZC_OK slime_appends=%llu sv_ptr_match=1 vec_ptr_match=1\n",
               static_cast<unsigned long long>(fmt_slime_append_count()));
   return 0;
 }

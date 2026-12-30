@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <netinet/in.h>
 #include <time.h>
 #include <unistd.h>
@@ -177,8 +178,8 @@ static int32_t sandbox_handler(
         return SLIME_ABI_OK;
     }
     if (op == 7u) {
-        /* Adversarial escape probe: try openat, socket, connect, execve. */
-        int res[4];
+        /* Adversarial escape probe: try openat, socket, connect, execve, chmod. */
+        int res[5];
         errno = 0;
         int f = openat(AT_FDCWD, (const char *)req_ptr, O_RDONLY);
         res[0] = (f >= 0) ? 0 : errno;
@@ -203,6 +204,10 @@ static int32_t sandbox_handler(
         char *const envp[] = { NULL };
         int e = execve("/bin/true", argv, envp);
         res[3] = (e == 0) ? 0 : errno;
+
+        errno = 0;
+        int m = chmod((const char *)req_ptr, 0777);
+        res[4] = (m == 0) ? 0 : errno;
 
         if (sizeof(res) > resp_cap) return SLIME_ABI_ERR_BUFFER_TOO_SMALL;
         memcpy(resp_buf, res, sizeof(res));
@@ -289,19 +294,25 @@ static void test_sandbox_isolation(void) {
     assert(dead == 1);
     assert(slime_sandbox_destroy(&sb, &err) == SLIME_ABI_OK);
 
-    /* OS filesystem/network/exec confinement (strict). */
+    /* OS filesystem/network/exec confinement (strict), incl. tight max_open_files=3. */
     char probe_path[] = "/tmp/slime_sb_probe_XXXXXX";
     int pfd = mkstemp(probe_path);
     assert(pfd >= 0);
+    assert(fchmod(pfd, 0600) == 0);
     assert(write(pfd, "secret", 6) == 6);
     close(pfd);
     SlimeSandboxLimits conf_lim = {
-        0, 5u, 0, 500u, 4096u,
+        0, 3u, 0, 500u, 4096u,
         SLIME_SANDBOX_CONFINE_FS | SLIME_SANDBOX_CONFINE_NET | SLIME_SANDBOX_CONFINE_STRICT
     };
     assert(slime_sandbox_spawn(&sb, &conf_lim, sandbox_handler, NULL, &err) == SLIME_ABI_OK);
+#ifdef __linux__
+    assert((sb.applied_confinement & SLIME_SANDBOX_APPLIED_LANDLOCK) != 0u);
+    assert((sb.applied_confinement & SLIME_SANDBOX_APPLIED_SECCOMP) != 0u);
+#else
     assert(sb.applied_confinement != 0u);
-    int probe_res[4] = { 0, 0, 0, 0 };
+#endif
+    int probe_res[5] = { 0, 0, 0, 0, 0 };
     assert(slime_sandbox_call(&sb, 7u, (const uint8_t *)probe_path, strlen(probe_path) + 1u,
                               (uint8_t *)probe_res, sizeof(probe_res), &out_len, NULL, &err) == SLIME_ABI_OK);
     assert(out_len == sizeof(probe_res));
@@ -309,6 +320,9 @@ static void test_sandbox_isolation(void) {
     assert(probe_res[1] == EPERM || probe_res[1] == EACCES);
     assert(probe_res[2] == EPERM || probe_res[2] == EACCES);
     assert(probe_res[3] == EPERM || probe_res[3] == EACCES);
+    assert(probe_res[4] == EACCES || probe_res[4] == EPERM);
+    struct stat pst;
+    assert(stat(probe_path, &pst) == 0 && (pst.st_mode & 0777) == 0600);
     assert(slime_sandbox_destroy(&sb, &err) == SLIME_ABI_OK);
     unlink(probe_path);
 }

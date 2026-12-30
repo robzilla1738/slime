@@ -40,8 +40,8 @@ pub struct GoPackageFiles {
     pub go_src: String,
 }
 
-fn validate_go_type(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError> {
-    fn check(module: &ExportModule, ty: &AbiType, visiting: &mut Vec<(u8, usize)>) -> Result<(), AbiError> {
+fn validate_go_type(module: &ExportModule, ty: &AbiType, is_ret: bool) -> Result<(), AbiError> {
+    fn check(module: &ExportModule, ty: &AbiType, in_composite: bool, is_ret: bool, visiting: &mut Vec<(u8, usize)>) -> Result<(), AbiError> {
         match ty {
             AbiType::Void
             | AbiType::Bool
@@ -61,11 +61,22 @@ fn validate_go_type(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError>
             | AbiType::Vec3
             | AbiType::Vec4
             | AbiType::Mat4
-            | AbiType::Str
             | AbiType::Handle(_)
             | AbiType::CallerBuffer
             | AbiType::OwnedBuffer
             | AbiType::AbiError => Ok(()),
+            AbiType::Str => {
+                if in_composite || is_ret {
+                    Err(AbiError::InvalidSliceElement {
+                        detail: "Go cgo emitter only supports Str as a top-level parameter".to_owned(),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            AbiType::Array(_, _) => Err(AbiError::InvalidSliceElement {
+                detail: "Go cgo emitter does not yet support fixed-size Array types".to_owned(),
+            }),
             AbiType::Enum(id) => {
                 if module.enums[id.0].is_unit_only() {
                     return Ok(());
@@ -76,7 +87,7 @@ fn validate_go_type(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError>
                 visiting.push((1, id.0));
                 for v in &module.enums[id.0].variants {
                     if let Some(p) = &v.payload {
-                        check(module, p, visiting)?;
+                        check(module, p, true, false, visiting)?;
                     }
                 }
                 visiting.pop();
@@ -88,19 +99,26 @@ fn validate_go_type(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError>
                 }
                 visiting.push((0, id.0));
                 for f in &module.structs[id.0].fields {
-                    check(module, &f.ty, visiting)?;
+                    check(module, &f.ty, true, false, visiting)?;
                 }
                 visiting.pop();
                 Ok(())
             }
-            AbiType::Slice { elem, .. } | AbiType::Array(elem, _) => check(module, elem, visiting),
+            AbiType::Slice { elem, .. } => {
+                if in_composite || is_ret {
+                    return Err(AbiError::InvalidSliceElement {
+                        detail: "Go cgo emitter only supports Slice as a top-level parameter".to_owned(),
+                    });
+                }
+                check(module, elem, true, false, visiting)
+            }
             AbiType::Option(inner) => {
                 if matches!(inner.as_ref(), AbiType::Void) {
                     return Err(AbiError::InvalidSliceElement {
                         detail: "Go cgo emitter does not support Option<Void>".to_owned(),
                     });
                 }
-                check(module, inner, visiting)
+                check(module, inner, true, false, visiting)
             }
             AbiType::Tuple(elems) => {
                 if elems.is_empty() {
@@ -109,24 +127,24 @@ fn validate_go_type(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError>
                     });
                 }
                 for e in elems {
-                    check(module, e, visiting)?;
+                    check(module, e, true, false, visiting)?;
                 }
                 Ok(())
             }
             AbiType::Result { ok, err } => {
-                check(module, ok, visiting)?;
-                check(module, err, visiting)
+                check(module, ok, true, false, visiting)?;
+                check(module, err, true, false, visiting)
             }
             AbiType::Callback { params, ret, .. } => {
                 for p in params {
-                    check(module, p, visiting)?;
+                    check(module, p, true, false, visiting)?;
                 }
-                check(module, ret, visiting)
+                check(module, ret, true, false, visiting)
             }
-            AbiType::AsyncCompletion { result } => check(module, result, visiting),
+            AbiType::AsyncCompletion { result } => check(module, result, true, false, visiting),
         }
     }
-    check(module, ty, &mut Vec::new())
+    check(module, ty, false, is_ret, &mut Vec::new())
 }
 
 fn go_needs_unsafe(module: &ExportModule) -> bool {
@@ -473,21 +491,21 @@ pub fn emit_go_package(
     validate_c_names(module)?;
     for s in &module.structs {
         for f in &s.fields {
-            validate_go_type(module, &f.ty)?;
+            validate_go_type(module, &f.ty, true)?;
         }
     }
     for e in &module.enums {
         for v in &e.variants {
             if let Some(p) = &v.payload {
-                validate_go_type(module, p)?;
+                validate_go_type(module, p, true)?;
             }
         }
     }
     for f in &module.functions {
         for p in &f.params {
-            validate_go_type(module, &p.ty)?;
+            validate_go_type(module, &p.ty, false)?;
         }
-        validate_go_type(module, &f.ret)?;
+        validate_go_type(module, &f.ret, true)?;
     }
 
     let pkg = module.name.replace('-', "_");

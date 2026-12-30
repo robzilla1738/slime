@@ -61,129 +61,67 @@ static int write_all(int fd, const void *buf, size_t n, int use_rw) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0u;
     while (sent < n) {
-        ssize_t w = use_rw
-            ? write(fd, p + sent, n - sent)
-            : send(fd, p + sent, n - sent,
 #ifdef MSG_NOSIGNAL
-                   MSG_NOSIGNAL
+        ssize_t w = use_rw ? write(fd, p + sent, n - sent) : send(fd, p + sent, n - sent, MSG_NOSIGNAL);
 #else
-                   0
+        ssize_t w = use_rw ? write(fd, p + sent, n - sent) : send(fd, p + sent, n - sent, 0);
 #endif
-              );
-        if (w < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -1;
-        }
-        if (w == 0) {
-            return -1;
-        }
+        if (w < 0) { if (errno == EINTR) continue; return -1; }
+        if (w == 0) return -1;
         sent += (size_t)w;
     }
     return 0;
 }
 
 /* Reads exact `n` bytes; returns 0 on success, -1 on EOF/error, -2 timeout, -3 cancel. */
-static int read_all_deadline(
-    int fd,
-    void *buf,
-    size_t n,
-    uint64_t deadline_ms,
-    int has_deadline,
-    const SlimeCancelToken *cancel,
-    int use_rw) {
+static int read_all_deadline(int fd, void *buf, size_t n, uint64_t deadline_ms, int has_deadline, const SlimeCancelToken *cancel, int use_rw) {
     uint8_t *p = (uint8_t *)buf;
     size_t got = 0u;
     while (got < n) {
-        if (cancel && slime_cancel_token_is_cancelled(cancel)) {
-            return -3;
-        }
+        if (cancel && slime_cancel_token_is_cancelled(cancel)) return -3;
         if (has_deadline || cancel) {
             int wait_ms = 50;
             if (has_deadline) {
                 uint64_t cur = now_ms();
-                if (cur >= deadline_ms) {
-                    return -2;
-                }
+                if (cur >= deadline_ms) return -2;
                 uint64_t rem = deadline_ms - cur;
-                if (!cancel) {
-                    wait_ms = rem > 60000u ? 60000 : (int)rem;
-                } else if (rem < (uint64_t)wait_ms) {
-                    wait_ms = (int)rem;
-                }
+                if (!cancel) wait_ms = rem > 60000u ? 60000 : (int)rem;
+                else if (rem < (uint64_t)wait_ms) wait_ms = (int)rem;
             }
-            struct pollfd pfd;
-            pfd.fd = fd;
-            pfd.events = POLLIN;
-            pfd.revents = 0;
+            struct pollfd pfd = { fd, POLLIN, 0 };
             int pr = poll(&pfd, 1, wait_ms);
-            if (pr < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                return -1;
-            }
-            if (pr == 0) {
-                continue;
-            }
+            if (pr < 0) { if (errno == EINTR) continue; return -1; }
+            if (pr == 0) continue;
         }
         ssize_t r = use_rw ? read(fd, p + got, n - got) : recv(fd, p + got, n - got, 0);
-        if (r < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -1;
-        }
-        if (r == 0) {
-            return -1;
-        }
+        if (r < 0) { if (errno == EINTR) continue; return -1; }
+        if (r == 0) return -1;
         got += (size_t)r;
     }
     return 0;
 }
 
 static void apply_limits(const SlimeSandboxLimits *lim) {
-    struct rlimit rl;
-    rl.rlim_cur = 0;
-    rl.rlim_max = 0;
+    struct rlimit rl = { 0, 0 };
     (void)setrlimit(RLIMIT_CORE, &rl);
-    if (!lim) {
-        return;
-    }
+    if (!lim) return;
     if (lim->max_memory_bytes > 0u) {
-        rl.rlim_cur = (rlim_t)lim->max_memory_bytes;
-        rl.rlim_max = (rlim_t)lim->max_memory_bytes;
+        rl.rlim_cur = rl.rlim_max = (rlim_t)lim->max_memory_bytes;
         /* Best-effort: macOS ignores/rejects RLIMIT_AS on some kernels. */
         (void)setrlimit(RLIMIT_AS, &rl);
     }
-    if (lim->max_cpu_secs > 0u) {
-        rl.rlim_cur = (rlim_t)lim->max_cpu_secs;
-        rl.rlim_max = (rlim_t)lim->max_cpu_secs;
-        (void)setrlimit(RLIMIT_CPU, &rl);
-    }
-    if (lim->max_open_files > 0u) {
-        rl.rlim_cur = (rlim_t)lim->max_open_files;
-        rl.rlim_max = (rlim_t)lim->max_open_files;
-        (void)setrlimit(RLIMIT_NOFILE, &rl);
-    }
+    if (lim->max_cpu_secs > 0u) { rl.rlim_cur = rl.rlim_max = (rlim_t)lim->max_cpu_secs; (void)setrlimit(RLIMIT_CPU, &rl); }
+    if (lim->max_open_files > 0u) { rl.rlim_cur = rl.rlim_max = (rlim_t)lim->max_open_files; (void)setrlimit(RLIMIT_NOFILE, &rl); }
 }
 
 static void close_inherited_fds(int keep_fd) {
     struct rlimit rl;
     long max_fd = 1024;
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
-        if (rl.rlim_cur > 0 && rl.rlim_cur < 65536) {
-            max_fd = (long)rl.rlim_cur;
-        } else if (rl.rlim_cur >= 65536) {
-            max_fd = 65536;
-        }
+        if (rl.rlim_cur > 0 && rl.rlim_cur < 65536) max_fd = (long)rl.rlim_cur;
+        else if (rl.rlim_cur >= 65536) max_fd = 65536;
     }
-    for (int fd = 3; fd < (int)max_fd; fd++) {
-        if (fd != keep_fd) {
-            close(fd);
-        }
-    }
+    for (int fd = 3; fd < (int)max_fd; fd++) { if (fd != keep_fd) close(fd); }
 }
 
 static uint32_t apply_os_confinement(uint32_t flags, int *out_ok) {
@@ -201,9 +139,13 @@ static uint32_t apply_os_confinement(uint32_t flags, int *out_ok) {
         return 0u;
     }
 #ifdef __NR_landlock_create_ruleset
+    int landlock_unsupported = 0;
     if (need & SLIME_SANDBOX_CONFINE_FS) {
+        errno = 0;
         long abi = syscall(__NR_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
-        if (abi > 0) {
+        if (abi <= 0) {
+            if (errno == ENOSYS || errno == EOPNOTSUPP) landlock_unsupported = 1;
+        } else {
             struct landlock_ruleset_attr attr;
             memset(&attr, 0, sizeof(attr));
             attr.handled_access_fs =
@@ -222,18 +164,17 @@ static uint32_t apply_os_confinement(uint32_t flags, int *out_ok) {
 #endif
             int lfd = (int)syscall(__NR_landlock_create_ruleset, &attr, sizeof(attr), 0);
             if (lfd >= 0) {
-                if (syscall(__NR_landlock_restrict_self, lfd, 0) == 0) {
-                    applied |= SLIME_SANDBOX_APPLIED_LANDLOCK;
-                    fs_ok = 1;
-                }
+                if (syscall(__NR_landlock_restrict_self, lfd, 0) == 0) { applied |= SLIME_SANDBOX_APPLIED_LANDLOCK; fs_ok = 1; }
                 close(lfd);
             }
         }
     }
+#else
+    int landlock_unsupported = 1;
 #endif
 #if defined(__x86_64__) || defined(__aarch64__)
     {
-        struct sock_filter f[96];
+        struct sock_filter f[160];
         size_t n = 0u;
 #if defined(__x86_64__)
         const uint32_t arch = AUDIT_ARCH_X86_64;
@@ -248,34 +189,21 @@ static uint32_t apply_os_confinement(uint32_t flags, int *out_ok) {
         f[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 0, 1);
         f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
 #endif
-#define DENY_NR(sysnr, errv) do { \
-    if (n + 2u < 96u) { \
-        f[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(sysnr), 0, 1); \
-        f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)(errv)); \
-    } \
-} while (0)
-        DENY_NR(SYS_execve, EPERM);
+#define DENY_NR(sysnr, errv) do { if (n + 2u < 160u) { f[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(sysnr), 0, 1); f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)(errv)); } } while (0)
+        DENY_NR(SYS_execve, EPERM); DENY_NR(SYS_ptrace, EPERM);
 #ifdef SYS_execveat
         DENY_NR(SYS_execveat, EPERM);
 #endif
-        DENY_NR(SYS_ptrace, EPERM);
 #ifdef SYS_io_uring_setup
         DENY_NR(SYS_io_uring_setup, EPERM);
 #endif
         if (need & SLIME_SANDBOX_CONFINE_NET) {
-            DENY_NR(SYS_socket, EPERM);
-            DENY_NR(SYS_socketpair, EPERM);
-            DENY_NR(SYS_connect, EPERM);
-            DENY_NR(SYS_bind, EPERM);
-            DENY_NR(SYS_listen, EPERM);
-            DENY_NR(SYS_accept, EPERM);
+            DENY_NR(SYS_socket, EPERM); DENY_NR(SYS_socketpair, EPERM); DENY_NR(SYS_connect, EPERM);
+            DENY_NR(SYS_bind, EPERM); DENY_NR(SYS_listen, EPERM); DENY_NR(SYS_accept, EPERM);
+            DENY_NR(SYS_sendto, EPERM); DENY_NR(SYS_recvfrom, EPERM); DENY_NR(SYS_sendmsg, EPERM); DENY_NR(SYS_recvmsg, EPERM);
 #ifdef SYS_accept4
             DENY_NR(SYS_accept4, EPERM);
 #endif
-            DENY_NR(SYS_sendto, EPERM);
-            DENY_NR(SYS_recvfrom, EPERM);
-            DENY_NR(SYS_sendmsg, EPERM);
-            DENY_NR(SYS_recvmsg, EPERM);
 #ifdef SYS_sendmmsg
             DENY_NR(SYS_sendmmsg, EPERM);
 #endif
@@ -284,10 +212,14 @@ static uint32_t apply_os_confinement(uint32_t flags, int *out_ok) {
 #endif
         }
         if (need & SLIME_SANDBOX_CONFINE_FS) {
+            DENY_NR(SYS_openat, EACCES); DENY_NR(SYS_unlinkat, EACCES); DENY_NR(SYS_renameat, EACCES);
+            DENY_NR(SYS_mkdirat, EACCES); DENY_NR(SYS_symlinkat, EACCES); DENY_NR(SYS_linkat, EACCES);
+            DENY_NR(SYS_fchmod, EACCES); DENY_NR(SYS_fchmodat, EACCES); DENY_NR(SYS_fchown, EACCES);
+            DENY_NR(SYS_fchownat, EACCES); DENY_NR(SYS_utimensat, EACCES); DENY_NR(SYS_truncate, EACCES);
+            DENY_NR(SYS_ftruncate, EACCES); DENY_NR(SYS_mknodat, EACCES);
 #ifdef SYS_open
             DENY_NR(SYS_open, EACCES);
 #endif
-            DENY_NR(SYS_openat, EACCES);
 #ifdef SYS_openat2
             DENY_NR(SYS_openat2, EACCES);
 #endif
@@ -297,35 +229,58 @@ static uint32_t apply_os_confinement(uint32_t flags, int *out_ok) {
 #ifdef SYS_unlink
             DENY_NR(SYS_unlink, EACCES);
 #endif
-            DENY_NR(SYS_unlinkat, EACCES);
+#ifdef SYS_rmdir
+            DENY_NR(SYS_rmdir, EACCES);
+#endif
 #ifdef SYS_rename
             DENY_NR(SYS_rename, EACCES);
 #endif
-            DENY_NR(SYS_renameat, EACCES);
 #ifdef SYS_renameat2
             DENY_NR(SYS_renameat2, EACCES);
 #endif
 #ifdef SYS_mkdir
             DENY_NR(SYS_mkdir, EACCES);
 #endif
-            DENY_NR(SYS_mkdirat, EACCES);
 #ifdef SYS_symlink
             DENY_NR(SYS_symlink, EACCES);
 #endif
-            DENY_NR(SYS_symlinkat, EACCES);
 #ifdef SYS_link
             DENY_NR(SYS_link, EACCES);
 #endif
-            DENY_NR(SYS_linkat, EACCES);
+#ifdef SYS_chmod
+            DENY_NR(SYS_chmod, EACCES);
+#endif
+#ifdef SYS_fchmodat2
+            DENY_NR(SYS_fchmodat2, EACCES);
+#endif
+#ifdef SYS_chown
+            DENY_NR(SYS_chown, EACCES);
+#endif
+#ifdef SYS_lchown
+            DENY_NR(SYS_lchown, EACCES);
+#endif
+#ifdef SYS_utimes
+            DENY_NR(SYS_utimes, EACCES);
+#endif
+#ifdef SYS_futimesat
+            DENY_NR(SYS_futimesat, EACCES);
+#endif
+#ifdef SYS_mknod
+            DENY_NR(SYS_mknod, EACCES);
+#endif
+#ifdef SYS_open_by_handle_at
+            DENY_NR(SYS_open_by_handle_at, EACCES);
+#endif
+#ifdef SYS_name_to_handle_at
+            DENY_NR(SYS_name_to_handle_at, EACCES);
+#endif
         }
 #undef DENY_NR
         f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
-        struct sock_fprog prog;
-        prog.len = (unsigned short)n;
-        prog.filter = f;
+        struct sock_fprog prog = { (unsigned short)n, f };
         if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0) {
             applied |= SLIME_SANDBOX_APPLIED_SECCOMP;
-            fs_ok = 1;
+            if (landlock_unsupported) fs_ok = 1;
             net_ok = 1;
         }
     }
@@ -368,30 +323,16 @@ static void child_loop(
     (void)setpgid(0, 0);
     (void)signal(SIGPIPE, SIG_IGN);
     close_inherited_fds(fd);
-    apply_limits(limits);
-    uint8_t *req_buf = (uint8_t *)malloc(max_frame);
-    uint8_t *resp_buf = (uint8_t *)malloc(max_frame);
-    if (!req_buf || !resp_buf) {
-        free(req_buf);
-        free(resp_buf);
-        close(fd);
-        _exit(125);
-    }
     uint32_t cflags = limits ? limits->confine_flags : 0u;
     int confine_ok = 1;
     uint32_t applied = apply_os_confinement(cflags, &confine_ok);
+    apply_limits(limits);
+    uint8_t *req_buf = (uint8_t *)malloc(max_frame);
+    uint8_t *resp_buf = (uint8_t *)malloc(max_frame);
+    if (!req_buf || !resp_buf) { free(req_buf); free(resp_buf); close(fd); _exit(125); }
     uint32_t ack[2] = { applied, (uint32_t)confine_ok };
-    if (write_all(fd, ack, sizeof(ack), 1) != 0) {
-        free(req_buf);
-        free(resp_buf);
-        close(fd);
-        _exit(124);
-    }
-    if ((cflags & SLIME_SANDBOX_CONFINE_STRICT) && !confine_ok) {
-        free(req_buf);
-        free(resp_buf);
-        close(fd);
-        _exit(124);
+    if (write_all(fd, ack, sizeof(ack), 1) != 0 || ((cflags & SLIME_SANDBOX_CONFINE_STRICT) && !confine_ok)) {
+        free(req_buf); free(resp_buf); close(fd); _exit(124);
     }
     for (;;) {
         SandboxFrameHdr hdr;
