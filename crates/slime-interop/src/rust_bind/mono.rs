@@ -94,14 +94,24 @@ impl MonoContext {
 }
 
 pub(super) fn validate_cargo_features(features: &[&str]) -> Result<(), RustBindError> {
+    let mut seen = BTreeSet::new();
     for feat in features {
-        let ok = !feat.is_empty()
+        let valid_chars = !feat.is_empty()
+            && feat.as_bytes()[0].is_ascii_alphanumeric()
+            && !feat.contains("..")
+            && !feat.split('/').any(|s| s.is_empty())
+            && !feat.split(':').any(|s| s.is_empty())
             && feat
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b':' | b'.'));
-        if !ok {
+        if !valid_chars {
             return Err(RustBindError {
                 message: format!("invalid Cargo feature name `{feat}`"),
+            });
+        }
+        if !seen.insert(*feat) {
+            return Err(RustBindError {
+                message: format!("duplicate Cargo feature name `{feat}`"),
             });
         }
     }
@@ -117,16 +127,23 @@ pub(super) fn collect_trait_ext_dep_crates(doc: &CrateDoc, deps: &mut BTreeSet<S
         let Some(t) = item.get("inner").and_then(|i| i.get("trait")) else {
             continue;
         };
+        if has_any_non_synthetic_generic_params(t.get("generics"))
+            || has_hrtb(t.get("generics"))
+            || t.get("is_unsafe").and_then(Json::as_bool).unwrap_or(false)
+        {
+            continue;
+        }
         let Some(items) = t.get("items").and_then(Json::as_array) else {
             continue;
         };
         for iid in items {
-            let Some(f) = iid
-                .as_id()
-                .and_then(|id| doc.index.get(&id))
-                .and_then(|mi| mi.get("inner"))
-                .and_then(|i| i.get("function"))
-            else {
+            let Some(mi) = iid.as_id().and_then(|id| doc.index.get(&id)) else {
+                continue;
+            };
+            if is_doc_hidden(mi) {
+                continue;
+            }
+            let Some(f) = mi.get("inner").and_then(|i| i.get("function")) else {
                 continue;
             };
             let Some(sig) = f.get("sig") else { continue };
@@ -221,6 +238,73 @@ fn is_assoc_item_of(ty: &Json, param_name: &str) -> bool {
     })
 }
 
+fn is_sized_bound(b: &Json) -> bool {
+    b.get("trait_bound")
+        .and_then(|tb| tb.get("trait"))
+        .and_then(|t| t.get("path"))
+        .and_then(Json::as_str)
+        .is_some_and(|p| p == "Sized" || p.ends_with("::Sized"))
+}
+
+fn has_non_self_sized_where_predicates(generics: Option<&Json>) -> bool {
+    let Some(preds) = generics
+        .and_then(|g| g.get("where_predicates"))
+        .and_then(Json::as_array)
+    else {
+        return false;
+    };
+    preds.iter().any(|pr| {
+        let Some(bp) = pr.get("bound_predicate") else {
+            return true;
+        };
+        if bp
+            .get("generic_params")
+            .and_then(Json::as_array)
+            .is_some_and(|gp| !gp.is_empty())
+        {
+            return true;
+        }
+        if !bp.get("type").is_some_and(|t| is_generic_param(t, "Self")) {
+            return true;
+        }
+        bp.get("bounds")
+            .and_then(Json::as_array)
+            .map_or(true, |bs| bs.iter().any(|b| !is_sized_bound(b)))
+    })
+}
+
+fn bounds_satisfied_by_scalar(doc: &CrateDoc, bounds: &[Json]) -> bool {
+    for b in bounds {
+        if let Some(outlives) = b.get("outlives").and_then(Json::as_str) {
+            if outlives != "'static" {
+                return false;
+            }
+            continue;
+        }
+        let Some(tb) = b.get("trait_bound") else {
+            return false;
+        };
+        if tb
+            .get("generic_params")
+            .and_then(Json::as_array)
+            .is_some_and(|gp| !gp.is_empty())
+        {
+            return false;
+        }
+        let Some(tid) = tb
+            .get("trait")
+            .and_then(|t| t.get("id"))
+            .and_then(Json::as_id)
+        else {
+            return false;
+        };
+        if !is_allowed_scalar_bound(doc, &tid) {
+            return false;
+        }
+    }
+    true
+}
+
 fn has_self_sized_bound(generics: Option<&Json>) -> bool {
     let Some(preds) = generics
         .and_then(|g| g.get("where_predicates"))
@@ -239,11 +323,12 @@ fn has_self_sized_bound(generics: Option<&Json>) -> bool {
             .and_then(Json::as_array)
             .is_some_and(|bs| {
                 bs.iter().any(|b| {
-                    b.get("trait_bound")
-                        .and_then(|tb| tb.get("trait"))
-                        .and_then(|t| t.get("path"))
+                    let is_maybe = b
+                        .get("trait_bound")
+                        .and_then(|tb| tb.get("modifier"))
                         .and_then(Json::as_str)
-                        .is_some_and(|p| p == "Sized" || p.ends_with("::Sized"))
+                        == Some("maybe");
+                    !is_maybe && is_sized_bound(b)
                 })
             })
     })
@@ -377,12 +462,51 @@ fn array_impl_sizes_for_trait(doc: &CrateDoc, trait_id: &str) -> (BTreeSet<usize
             }
             if kind.get("const").is_some() {
                 has_const_n = true;
-            } else if kind.get("type").is_some() && p.get("name").and_then(Json::as_str) != Some(elem_g) {
-                bad = true;
-                break;
+            } else if let Some(tp) = kind.get("type") {
+                if p.get("name").and_then(Json::as_str) != Some(elem_g) {
+                    bad = true;
+                    break;
+                }
+                let inline_bounds = tp
+                    .get("bounds")
+                    .and_then(Json::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if !bounds_satisfied_by_scalar(doc, inline_bounds) {
+                    bad = true;
+                    break;
+                }
             }
         }
         if bad {
+            continue;
+        }
+        // Reject any `where` predicate on `[T; N]` or unsatisfied bounds on `T`.
+        let where_ok = imp
+            .get("generics")
+            .and_then(|g| g.get("where_predicates"))
+            .and_then(Json::as_array)
+            .map_or(true, |preds| {
+                preds.iter().all(|pr| {
+                    let Some(bp) = pr.get("bound_predicate") else {
+                        return false;
+                    };
+                    if bp
+                        .get("generic_params")
+                        .and_then(Json::as_array)
+                        .is_some_and(|gp| !gp.is_empty())
+                    {
+                        return false;
+                    }
+                    if !bp.get("type").is_some_and(|t| is_generic_param(t, elem_g)) {
+                        return false;
+                    }
+                    bp.get("bounds")
+                        .and_then(Json::as_array)
+                        .is_some_and(|bs| bounds_satisfied_by_scalar(doc, bs))
+                })
+            });
+        if !where_ok {
             continue;
         }
         // Verify `type Item = T;` so substituting `A::Item` is exact.
@@ -814,17 +938,33 @@ impl BindCtx<'_> {
         let mut candidates: Vec<(usize, String, String)> = Vec::new();
         for entry in top_items {
             let doc = &self.crates[entry.key.crate_idx];
-            let Some(t) = doc
-                .index
-                .get(&entry.key.id)
-                .and_then(|it| it.get("inner"))
-                .and_then(|i| i.get("trait"))
-            else {
+            let Some(item) = doc.index.get(&entry.key.id) else {
+                continue;
+            };
+            if !is_public(item) || is_doc_hidden(item) {
+                continue;
+            }
+            let Some(t) = item.get("inner").and_then(|i| i.get("trait")) else {
                 continue;
             };
             if has_any_non_synthetic_generic_params(t.get("generics"))
+                || has_hrtb(t.get("generics"))
                 || t.get("is_unsafe").and_then(Json::as_bool).unwrap_or(false)
             {
+                continue;
+            }
+            let Some(items) = t.get("items").and_then(Json::as_array) else {
+                continue;
+            };
+            let trait_has_skip_item = items.iter().any(|iid| {
+                iid.as_id()
+                    .and_then(|id| doc.index.get(&id))
+                    .and_then(|mi| mi.get("inner"))
+                    .is_some_and(|minner| {
+                        minner.get("assoc_type").is_some() || minner.get("assoc_const").is_some()
+                    })
+            });
+            if trait_has_skip_item {
                 continue;
             }
             let has_prim_impl = t
@@ -841,25 +981,38 @@ impl BindCtx<'_> {
                             return false;
                         };
                         !has_any_non_synthetic_generic_params(imp.get("generics"))
+                            && !has_non_self_sized_where_predicates(imp.get("generics"))
                             && !imp.get("is_negative").and_then(Json::as_bool).unwrap_or(false)
+                            && !imp.get("is_unsafe").and_then(Json::as_bool).unwrap_or(false)
                             && primitive_impl_target(doc, imp.get("for")).is_some()
                     })
                 });
             if !has_prim_impl {
                 continue;
             }
-            let Some(items) = t.get("items").and_then(Json::as_array) else {
-                continue;
-            };
             for iid in items {
-                let Some(f) = iid
-                    .as_id()
-                    .and_then(|id| doc.index.get(&id))
-                    .and_then(|mi| mi.get("inner"))
-                    .and_then(|i| i.get("function"))
-                else {
+                let Some(mi) = iid.as_id().and_then(|id| doc.index.get(&id)) else {
                     continue;
                 };
+                if is_doc_hidden(mi) {
+                    continue;
+                }
+                let Some(f) = mi.get("inner").and_then(|i| i.get("function")) else {
+                    continue;
+                };
+                if has_any_non_synthetic_generic_params(f.get("generics"))
+                    || has_hrtb(f.get("generics"))
+                    || f.get("header")
+                        .and_then(|h| h.get("is_unsafe"))
+                        .and_then(Json::as_bool)
+                        .unwrap_or(false)
+                    || f.get("header")
+                        .and_then(|h| h.get("is_async"))
+                        .and_then(Json::as_bool)
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
                 let Some(sig) = f.get("sig") else { continue };
                 if let Some(inputs) = sig.get("inputs").and_then(Json::as_array) {
                     for pair in inputs.iter().filter_map(Json::as_array) {
@@ -886,6 +1039,9 @@ impl BindCtx<'_> {
             let Some(dep_item) = dep_doc.index.get(&target_key.id) else {
                 continue;
             };
+            if !is_public(dep_item) || is_doc_hidden(dep_item) {
+                continue;
+            }
             let Some(s) = dep_item.get("inner").and_then(|i| i.get("struct")) else {
                 continue;
             };
@@ -1036,6 +1192,9 @@ impl BindCtx<'_> {
             let Some(mi) = tid.as_id().and_then(|id| doc.index.get(&id)) else {
                 continue;
             };
+            if is_doc_hidden(mi) {
+                continue;
+            }
             let Some(mname) = mi.get("name").and_then(Json::as_str) else {
                 continue;
             };
@@ -1060,6 +1219,7 @@ impl BindCtx<'_> {
                 continue;
             };
             if has_any_non_synthetic_generic_params(imp.get("generics"))
+                || has_non_self_sized_where_predicates(imp.get("generics"))
                 || imp.get("is_negative").and_then(Json::as_bool).unwrap_or(false)
                 || imp.get("is_unsafe").and_then(Json::as_bool).unwrap_or(false)
             {
@@ -1076,6 +1236,9 @@ impl BindCtx<'_> {
                     let Some(mi) = mid.as_id().and_then(|id| doc.index.get(&id)) else {
                         continue;
                     };
+                    if is_doc_hidden(mi) {
+                        continue;
+                    }
                     let Some(mname) = mi.get("name").and_then(Json::as_str) else {
                         continue;
                     };
@@ -1097,6 +1260,7 @@ impl BindCtx<'_> {
                     continue;
                 }
                 if has_any_non_synthetic_generic_params(f.get("generics"))
+                    || has_non_self_sized_where_predicates(f.get("generics"))
                     || has_hrtb(f.get("generics"))
                     || f.get("header")
                         .and_then(|h| h.get("is_unsafe"))

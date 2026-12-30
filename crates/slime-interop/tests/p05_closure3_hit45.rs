@@ -78,13 +78,190 @@ fn with_features_emits_cargo_features_and_rejects_injection() {
     );
     assert_eq!(bound.report.status, "diagnostics_only");
 
-    for bad in ["", "rt\", evil = \"1", "rt sync", "rt\nsync", "rt;rm"] {
+    for bad in [
+        "",
+        "rt\", evil = \"1",
+        "rt sync",
+        "rt\nsync",
+        "rt;rm",
+        "--bad",
+        "../evil",
+        "::",
+        "foo//bar",
+        "dep:",
+    ] {
         assert!(
             bind_rust_crate_from_json_with_features(json, &RustBindOptions::default(), &[bad])
                 .is_err(),
             "must reject invalid feature `{bad}`"
         );
     }
+    assert!(
+        bind_rust_crate_from_json_with_features(json, &RustBindOptions::default(), &["rt", "rt"])
+            .is_err(),
+        "must reject duplicate feature names"
+    );
+}
+
+#[test]
+fn rejects_bounded_array_impl_and_doc_hidden_ext_dep_in_json() {
+    // Regression for #1346 BUG #1: `impl<T: MustHaveCustom> RestrictedArr for [T; 16]`
+    // must NOT monomorphize for `u8`/`i64` (which do not satisfy `MustHaveCustom`).
+    let bounded_json = r#"{
+      "format_version": 62,
+      "root": 0,
+      "crate_version": "0.1.0",
+      "index": {
+        "0": {
+          "name": "bounded_arr",
+          "visibility": "public",
+          "inner": { "module": { "items": [1, 2, 3] } }
+        },
+        "1": {
+          "name": "MustHaveCustom",
+          "visibility": "public",
+          "inner": { "trait": { "is_unsafe": false, "generics": { "params": [], "where_predicates": [] }, "items": [], "implementations": [] } }
+        },
+        "2": {
+          "name": "RestrictedArr",
+          "visibility": "public",
+          "inner": { "trait": { "is_unsafe": false, "generics": { "params": [], "where_predicates": [] }, "items": [], "implementations": [4] } }
+        },
+        "3": {
+          "name": "RestrictedBuf",
+          "visibility": "public",
+          "inner": {
+            "struct": {
+              "kind": { "plain": { "fields": [], "has_stripped_fields": true } },
+              "generics": {
+                "params": [{
+                  "name": "A",
+                  "kind": { "type": { "is_synthetic": false, "bounds": [{ "trait_bound": { "trait": { "id": 2, "path": "RestrictedArr" }, "generic_params": [] } }] } }
+                }],
+                "where_predicates": []
+              },
+              "impls": []
+            }
+          }
+        },
+        "4": {
+          "visibility": "default",
+          "inner": {
+            "impl": {
+              "is_negative": false,
+              "generics": {
+                "params": [{
+                  "name": "T",
+                  "kind": { "type": { "is_synthetic": false, "bounds": [{ "trait_bound": { "trait": { "id": 1, "path": "MustHaveCustom" }, "generic_params": [] } }] } }
+                }],
+                "where_predicates": []
+              },
+              "trait": { "id": 2, "path": "RestrictedArr" },
+              "for": { "array": { "type": { "generic": "T" }, "len": "16" } },
+              "items": [5]
+            }
+          }
+        },
+        "5": {
+          "name": "Item",
+          "visibility": "default",
+          "inner": { "assoc_type": { "type": { "generic": "T" }, "generics": { "params": [], "where_predicates": [] } } }
+        }
+      },
+      "paths": {},
+      "external_crates": {}
+    }"#;
+    let bounded =
+        bind_rust_crate_from_json(bounded_json, &RustBindOptions::default()).expect("bind bounded");
+    assert_eq!(bounded.report.wrapped_handles, 0, "{}", bounded.report.to_human());
+    assert_eq!(bounded.report.status, "diagnostics_only");
+
+    // Regression for #1346 BUG #2: `#[doc(hidden)]` trait methods / dep structs present in JSON
+    // (e.g. from `--document-hidden-items`) must never leak into Cargo.toml or emitted shims.
+    let dep_json = r#"{
+      "format_version": 62,
+      "root": 0,
+      "crate_version": "0.1.0",
+      "index": {
+        "0": { "name": "hdep2", "visibility": "public", "inner": { "module": { "items": [1] } } },
+        "1": {
+          "name": "SecretTok",
+          "visibility": "public",
+          "attrs": ["#[doc(hidden)]"],
+          "inner": { "struct": { "kind": { "unit": null }, "generics": { "params": [], "where_predicates": [] }, "impls": [] } }
+        }
+      },
+      "paths": {
+        "1": { "crate_id": 0, "path": ["hdep2", "SecretTok"], "kind": "struct" }
+      },
+      "external_crates": {}
+    }"#;
+    let root_json = r#"{
+      "format_version": 62,
+      "root": 0,
+      "crate_version": "0.1.0",
+      "index": {
+        "0": { "name": "hroot2", "visibility": "public", "inner": { "module": { "items": [1] } } },
+        "1": {
+          "name": "PubT",
+          "visibility": "public",
+          "inner": {
+            "trait": {
+              "is_unsafe": false,
+              "generics": { "params": [], "where_predicates": [] },
+              "items": [2],
+              "implementations": [3]
+            }
+          }
+        },
+        "2": {
+          "name": "__hidden_prov",
+          "visibility": "default",
+          "attrs": ["#[doc(hidden)]"],
+          "inner": {
+            "function": {
+              "has_body": true,
+              "header": { "is_unsafe": false, "is_async": false },
+              "generics": { "params": [], "where_predicates": [] },
+              "sig": {
+                "inputs": [["self", { "borrowed_ref": { "is_mutable": false, "type": { "generic": "Self" } } }], ["tok", { "borrowed_ref": { "is_mutable": true, "type": { "resolved_path": { "id": 99, "path": "hdep2::SecretTok" } } } }]],
+                "output": null,
+                "is_c_variadic": false
+              }
+            }
+          }
+        },
+        "3": {
+          "visibility": "default",
+          "inner": {
+            "impl": {
+              "is_negative": false,
+              "is_unsafe": false,
+              "generics": { "params": [], "where_predicates": [] },
+              "trait": { "id": 1, "path": "PubT" },
+              "for": { "primitive": "i32" },
+              "items": []
+            }
+          }
+        }
+      },
+      "paths": {
+        "99": { "crate_id": 1, "path": ["hdep2", "SecretTok"], "kind": "struct" }
+      },
+      "external_crates": { "1": { "name": "hdep2" } }
+    }"#;
+    let mut dep_jsons = BTreeMap::new();
+    dep_jsons.insert("hdep2".to_owned(), dep_json.to_owned());
+    let hidden = bind_rust_crate_from_json(
+        root_json,
+        &RustBindOptions { dep_jsons, ..Default::default() },
+    )
+    .expect("bind hroot2");
+    assert!(!hidden.shim_cargo_toml.contains("hdep2"), "{}", hidden.shim_cargo_toml);
+    assert!(!hidden.shim_lib_rs.contains("SecretTok"), "{}", hidden.shim_lib_rs);
+    assert!(!hidden.shim_lib_rs.contains("__hidden_prov"), "{}", hidden.shim_lib_rs);
+    assert_eq!(hidden.report.wrapped_handles, 0);
+    assert_eq!(hidden.report.wrapped_trait_methods, 0);
 }
 
 #[test]
