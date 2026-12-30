@@ -983,177 +983,116 @@ pub enum GcbClass {
     ExtendedPictographic,
 }
 
+// BEGIN GENERATED UAX29_17 (std/text/gen_unicode.py)
+// GCB: 579 ranges x 6 chars (21b start, 11b len-1, 4b class)
+// EP:  157 ranges x 5 chars (21b start, 9b len-1)
+// InCB=Consonant: 76 ranges x 5 chars; InCB=Linker: 20 scalars
 @no_alloc
-fn is_gcb_prepend(cp: u32) -> bool {
-    (cp >= 0x0600u32 && cp <= 0x0605u32) ||
-        cp == 0x06ddu32 ||
-        cp == 0x070fu32 ||
-        cp == 0x0890u32 ||
-        cp == 0x0891u32 ||
-        cp == 0x08e2u32 ||
-        cp == 0x0d4eu32 ||
-        cp == 0x110bdu32 ||
-        cp == 0x110cdu32
+fn uax29_b64(b: u8) -> u32 {
+    if b >= 65u8 && b <= 90u8 { return (b - 65u8).to_u32() }
+    if b >= 97u8 && b <= 122u8 { return (b - 71u8).to_u32() }
+    if b >= 48u8 && b <= 57u8 { return (b + 4u8).to_u32() }
+    if b == 45u8 { return 62u32 }
+    63u32
 }
 
 @no_alloc
-fn is_gcb_control(cp: u32) -> bool {
-    cp <= 0x0009u32 ||
-        cp == 0x000bu32 ||
-        cp == 0x000cu32 ||
-        (cp >= 0x000eu32 && cp <= 0x001fu32) ||
-        (cp >= 0x007fu32 && cp <= 0x009fu32) ||
-        cp == 0x00adu32 ||
-        cp == 0x061cu32 ||
-        cp == 0x180eu32 ||
-        cp == 0x200bu32 ||
-        cp == 0x200eu32 ||
-        cp == 0x200fu32 ||
-        (cp >= 0x2028u32 && cp <= 0x202eu32) ||
-        (cp >= 0x2060u32 && cp <= 0x206fu32) ||
-        cp == 0xfeffu32 ||
-        (cp >= 0xfff0u32 && cp <= 0xfffbu32)
+fn uax29_has_range5(tbl: [u8], count: usize, cp: u32) -> bool {
+    let mut lo = 0usize
+    let mut hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize
+        let o = mid * 5usize
+        let v = (uax29_b64(tbl[o]) << 24u32) |
+            (uax29_b64(tbl[o + 1usize]) << 18u32) |
+            (uax29_b64(tbl[o + 2usize]) << 12u32) |
+            (uax29_b64(tbl[o + 3usize]) << 6u32) |
+            uax29_b64(tbl[o + 4usize])
+        let s = v >> 9u32
+        let e = s + (v & 511u32)
+        if cp < s {
+            hi = mid
+        } else if cp > e {
+            lo = mid + 1usize
+        } else {
+            return true
+        }
+    }
+    false
 }
 
 @no_alloc
-fn is_gcb_extend(cp: u32) -> bool {
-    (cp >= 0x0300u32 && cp <= 0x036fu32) ||
-        (cp >= 0x0483u32 && cp <= 0x0489u32) ||
-        (cp >= 0x0591u32 && cp <= 0x05bdu32) ||
-        cp == 0x05bfu32 ||
-        cp == 0x05c1u32 ||
-        cp == 0x05c2u32 ||
-        cp == 0x05c4u32 ||
-        cp == 0x05c5u32 ||
-        cp == 0x05c7u32 ||
-        (cp >= 0x0610u32 && cp <= 0x061au32) ||
-        (cp >= 0x064bu32 && cp <= 0x065fu32) ||
-        cp == 0x0670u32 ||
-        (cp >= 0x06d6u32 && cp <= 0x06dcu32) ||
-        (cp >= 0x06dfu32 && cp <= 0x06e4u32) ||
-        cp == 0x06e7u32 ||
-        cp == 0x06e8u32 ||
-        (cp >= 0x06eau32 && cp <= 0x06edu32) ||
-        (cp >= 0x0900u32 && cp <= 0x0902u32) ||
-        cp == 0x093au32 ||
-        cp == 0x093cu32 ||
-        (cp >= 0x0941u32 && cp <= 0x0948u32) ||
-        cp == 0x094du32 ||
-        (cp >= 0x0951u32 && cp <= 0x0957u32) ||
-        cp == 0x0962u32 ||
-        cp == 0x0963u32 ||
-        cp == 0x0981u32 ||
-        cp == 0x09bcu32 ||
-        cp == 0x09c1u32 ||
-        (cp >= 0x09c2u32 && cp <= 0x09c4u32) ||
-        cp == 0x09cdu32 ||
-        cp == 0x0e31u32 ||
-        (cp >= 0x0e34u32 && cp <= 0x0e3au32) ||
-        (cp >= 0x0e47u32 && cp <= 0x0e4eu32) ||
-        (cp >= 0x1ab0u32 && cp <= 0x1affu32) ||
-        (cp >= 0x1dc0u32 && cp <= 0x1dffu32) ||
-        cp == 0x200cu32 ||
-        (cp >= 0x20d0u32 && cp <= 0x20ffu32) ||
-        (cp >= 0x302au32 && cp <= 0x302fu32) ||
-        cp == 0x3099u32 ||
-        cp == 0x309au32 ||
-        (cp >= 0xfe00u32 && cp <= 0xfe0fu32) ||
-        (cp >= 0xfe20u32 && cp <= 0xfe2fu32) ||
-        (cp >= 0x1f3fbu32 && cp <= 0x1f3ffu32) ||
-        (cp >= 0xe0020u32 && cp <= 0xe007fu32) ||
-        (cp >= 0xe0100u32 && cp <= 0xe01efu32)
+fn uax29_lookup_gcb6(tbl: [u8], count: usize, cp: u32) -> u32 {
+    let mut lo = 0usize
+    let mut hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize
+        let o = mid * 6usize
+        let hi_w = (uax29_b64(tbl[o]) << 12u32) | (uax29_b64(tbl[o + 1usize]) << 6u32) | uax29_b64(tbl[o + 2usize])
+        let lo_w = (uax29_b64(tbl[o + 3usize]) << 12u32) | (uax29_b64(tbl[o + 4usize]) << 6u32) | uax29_b64(tbl[o + 5usize])
+        let s = (hi_w << 3u32) | (lo_w >> 15u32)
+        let e = s + ((lo_w >> 4u32) & 2047u32)
+        if cp < s {
+            hi = mid
+        } else if cp > e {
+            lo = mid + 1usize
+        } else {
+            return lo_w & 15u32
+        }
+    }
+    0u32
 }
 
 @no_alloc
-fn is_gcb_spacing_mark(cp: u32) -> bool {
-    cp == 0x0903u32 ||
-        cp == 0x093bu32 ||
-        (cp >= 0x093eu32 && cp <= 0x0940u32) ||
-        (cp >= 0x0949u32 && cp <= 0x094cu32) ||
-        cp == 0x094eu32 ||
-        cp == 0x094fu32 ||
-        cp == 0x0982u32 ||
-        cp == 0x0983u32 ||
-        (cp >= 0x09beu32 && cp <= 0x09c0u32) ||
-        cp == 0x09c7u32 ||
-        cp == 0x09c8u32 ||
-        cp == 0x09cbu32 ||
-        cp == 0x09ccu32 ||
-        cp == 0x0bbeu32 ||
-        cp == 0x0bc0u32 ||
-        (cp >= 0x0bc6u32 && cp <= 0x0bc8u32) ||
-        (cp >= 0x0bcau32 && cp <= 0x0bccu32) ||
-        cp == 0x0d02u32 ||
-        cp == 0x0d03u32 ||
-        (cp >= 0x0d3eu32 && cp <= 0x0d40u32) ||
-        cp == 0x0e33u32 ||
-        cp == 0x0eb3u32 ||
-        (cp >= 0x19b0u32 && cp <= 0x19b4u32) ||
-        cp == 0x19b8u32 ||
-        cp == 0x19b9u32 ||
-        (cp >= 0x19bbu32 && cp <= 0x19c0u32) ||
-        cp == 0x19c8u32 ||
-        cp == 0x19c9u32
+pub fn is_ext_pictographic(cp: u32) -> bool {
+    let tbl = "AAVIAAAVwAAQHgAAQJIAAQkQAAQnIAAQygFAQ1IBARjQBARlAAAR54AAR9IKAR_ACASYQAAS1QBAS2wAAS4AAAS_YDATAAEATBwAATCIAATCgBATDAAATDoAATEAAATEQBATEwAATFQAATFwBATHACATIAAATIQAATJALATL4BATMYAATMoBATNAAATPYAATPwBATSQFATTIAATTYBATUABATU4AATVQBATWABATXoBATYgBATZAAATZwBATaIAATaYBATdIBATeAFATe4DATfoAATgQAATgoAAThAFATh4AATiQAATigAATiwAATjoAATkIAATlAAATmYBATogAATo4AATpgAATpwAATqYCATq4AATsYBATyoCAT0IAAT2AAAT34AAUmgBAVgoCAVjYBAVqAAAVqoAAYGAAAYHoAAZS4AAZTIAD4AgAD4FgDD4SgLD4V4BD4YAAD4Z4BD4ewJD4uABD4vwBD4xwAD4yIJD41w3D5AIOD5DQAD5F4AD5GQID5HgDD5JIWD5My7D5khvD5ywBD5zICD5zxSD5-YCD5-4DD6AD9D6f4-D6pIFD6qAXD6t4BD6uYHD6w4AD6xQDD6yAAD6yoBD60gBD61AAD62IBD63gAD64QCD66ICD67gCD68IAD68YAD69AAD694AD6-YAD6_RVD7QBFD7ZYHD7aoQD7dIAD7dYFD7eYMD77QlD8BgDD8JAHD8LQFD8RAHD8VwBD8XgDD8YQND8bImD8hguD8ngJD8o64D9LAHD9NyRD-AH_D_AH9".as_bytes()
+    uax29_has_range5(tbl, 157usize, cp)
 }
 
 @no_alloc
-fn is_gcb_ext_pictographic(cp: u32) -> bool {
-    cp == 0x00a9u32 ||
-        cp == 0x00aeu32 ||
-        cp == 0x203cu32 ||
-        cp == 0x2049u32 ||
-        cp == 0x2122u32 ||
-        cp == 0x2139u32 ||
-        (cp >= 0x2194u32 && cp <= 0x2199u32) ||
-        cp == 0x21a9u32 ||
-        cp == 0x21aau32 ||
-        cp == 0x231au32 ||
-        cp == 0x231bu32 ||
-        cp == 0x2328u32 ||
-        cp == 0x23cfu32 ||
-        (cp >= 0x23e9u32 && cp <= 0x23f3u32) ||
-        (cp >= 0x23f8u32 && cp <= 0x23fau32) ||
-        cp == 0x24c2u32 ||
-        cp == 0x25aau32 ||
-        cp == 0x25abu32 ||
-        cp == 0x25b6u32 ||
-        cp == 0x25c0u32 ||
-        (cp >= 0x25fbu32 && cp <= 0x25feu32) ||
-        (cp >= 0x2600u32 && cp <= 0x27bfu32) ||
-        cp == 0x2934u32 ||
-        cp == 0x2935u32 ||
-        (cp >= 0x2b05u32 && cp <= 0x2b07u32) ||
-        cp == 0x2b1bu32 ||
-        cp == 0x2b1cu32 ||
-        cp == 0x2b50u32 ||
-        cp == 0x2b55u32 ||
-        cp == 0x3030u32 ||
-        cp == 0x303du32 ||
-        cp == 0x3297u32 ||
-        cp == 0x3299u32 ||
-        (cp >= 0x1f000u32 && cp <= 0x1f0ffu32) ||
-        (cp >= 0x1f10du32 && cp <= 0x1f10fu32) ||
-        cp == 0x1f12fu32 ||
-        (cp >= 0x1f16cu32 && cp <= 0x1f171u32) ||
-        cp == 0x1f17eu32 ||
-        cp == 0x1f17fu32 ||
-        cp == 0x1f18eu32 ||
-        (cp >= 0x1f191u32 && cp <= 0x1f19au32) ||
-        (cp >= 0x1f1adu32 && cp <= 0x1f1e5u32) ||
-        (cp >= 0x1f200u32 && cp <= 0x1f2ffu32) ||
-        (cp >= 0x1f300u32 && cp <= 0x1f3fau32) ||
-        (cp >= 0x1f400u32 && cp <= 0x1f6ffu32) ||
-        (cp >= 0x1f780u32 && cp <= 0x1faffu32)
+pub fn is_incb_consonant(cp: u32) -> bool {
+    let tbl = "AEiokAErAHAEvAHAEyoTAE1QGAE2QAAE2wDAE7gBAE74AAE-ABAFSoTAFVQGAFWQBAFWoEAFfIAAFioTAFlQGAFmQBAFmoEAFrgBAFr4AAFuIAAGCoTAGFQPAGLACAGiolAIAAqAIH4AAIKAFAILQDAIMIAAIMoBAINwCAIOoMAIRwAALwAzANEA0ANhYBANiYgANooHANwYdAN1wBAN3YCBUxICBUx4jBU8AEBU84IBU_QEBVMAPBVOICBVPQABVPwBBVcAKBV4AaCFAAACFCADCFCoCCFDIcCIgYjCIogACIo4ACJwAJCJxYACJxwACJyAlCMgAGCMhIACMhgHCMioBCMjAXCNAAACNBYnCNKAACNLgnCPggMCPiQh".as_bytes()
+    uax29_has_range5(tbl, 76usize, cp)
 }
 
-/// Classifies a Unicode scalar value using compact UAX #29 break tables.
+@no_alloc
+pub fn is_incb_linker(cp: u32) -> bool {
+    cp == 0x094du32 || cp == 0x09cdu32 || cp == 0x0acdu32 || cp == 0x0b4du32 || cp == 0x0c4du32 || cp == 0x0d4du32 || cp == 0x1039u32 || cp == 0x17d2u32 || cp == 0x1a60u32 || cp == 0x1b44u32 || cp == 0x1babu32 || cp == 0xa9c0u32 || cp == 0xaaf6u32 || cp == 0x10a3fu32 || cp == 0x11133u32 || cp == 0x113d0u32 || cp == 0x1193eu32 || cp == 0x11a47u32 || cp == 0x11a99u32 || cp == 0x11f42u32
+}
+
+@no_alloc
+fn uax29_gcb_code(cp: u32) -> u32 {
+    let tbl = "AAAACTAABYATAABwETAAP4IDAAVoADABgAb0ACQYBkACyILEAC34AEAC4IAUAC4gAUAC44AEADAABXADCACkADDgADADJYFEADOAAEADawBkADboAHADb4BUADc4AUADdQA0ADh4AHADiIAEADmAGkAD0wCkAD9YCEAD_oAEAECwA0AEDYCEAEEoAkAEFIBEAELIAkAESAAXAES4CEAEZQF0AEcQAHAEcYH0AEgYAIAEnQAEAEnYAIAEngAEAEnwAoAEoIB0AEpIA4AEpoAEAEpwAYAEqIBkAEsQAUAEwIAEAEwQAYAE3gAEAE3wAEAE34AYAE4IA0AE44AYAE5YAYAE5oAEAE64AEAE8QAUAE_wAEAFAIAUAFAYAIAFHgAEAFHwAoAFIIAUAFI4AUAFJYAkAFKIAEAFOAAUAFOoAEAFQIAUAFQYAIAFXgAEAFXwAoAFYIBEAFY4AUAFZIAIAFZYAYAFZoAEAFcQAUAFfQBUAFgIAEAFgQAYAFngAEAFnwAUAFoAAIAFoIA0AFo4AYAFpYAYAFpoAEAFqoAkAFsQAUAFwQAEAF3wAEAF34AIAF4AAEAF4IAYAF4wAoAF5QAoAF5oAEAF64AEAGAAAEAGAIAoAGAgAEAGHgAEAGHwAkAGIIA4AGIwAkAGJQA0AGKoAUAGMQAUAGQIAEAGQQAYAGXgAEAGXwAIAGX4AUAGYIAIAGYQAEAGYYAYAGYwAkAGZQA0AGaoAUAGcQAUAGeYAIAGgAAUAGgQAYAGnYAUAGnwAEAGn4AYAGoIA0AGowAoAGpQAoAGpoAEAGpwAHAGq4AEAGsQAUAGwIAEAGwQAYAG5QAEAG54AEAG6AAYAG6QAkAG6wAEAG7ABoAG74AEAG-QAYAHGIAEAHGYAIAHGgBkAHI4B0AHWIAEAHWYAIAHWgCEAHZABkAHjAAUAHmoAEAHm4AEAHnIAEAHnwAYAHuIDUAHv4AIAHwABEAHwwAUAHxoCkAHzII0AH4wAEAIFoA0AIGIAIAIGQBUAIHIAUAIHYAYAIHoAUAIKwAYAILAAUAILwAkAIOIA0AIQQAEAIQgAIAIQoAUAIRoAEAIToAEAJroAkALiQA0ALmQAkALqQAUALuQAUAL2gAUAL2wAIAL24BkAL3wB4AL4wAEAL44AYAL5ICkAL7oAEAMBYAkAMBwADAMB4AEAMQoAUAMVIAEAMkAAkAMkYA4AMk4AUAMlIAoAMmAAYAMmQAEAMmYBYAMnIAkANC4AUANDIAYANDYAEANKoAIANKwAEANK4AIANLABkANMAAEANMQAEANMoB0ANNoBYANOYCUANP4AEANWALUANcAC0ANgAA0ANggAIANmgCUANnwA4ANoQAkANtYCEANwAAUANwQAIAN0IAIAN0QA0AN0wAYAN1ABUAN8wAEAN84AIAN9AAUAN9QAoAN9oAEAN9wAIAN94BEAOEgB4AOFgB0AOGgAYAOGwAUAOaAAkAOagDEAOcIAIAOcQBkAOdoAEAOegAEAOe4AIAOfAAUAO4AP0AQBYADAQBgAEAQBwATAQFABjAQMADzAQaAIEAWd4AkAWv4AEAW8AH0AYFQBUAYTIAUBTN4A0BTOgCUBTTwAUBTeAAUBUAQAEBUAwAEBUBYAEBUEYAYBUEoAUBUE4AIBUFgAEBUQAAYBUWgD4BUYgAUBUcAEUBUf4AEBUkwB0BUo4CkBUqQAIBUqYAEBUwAAkBUwYAIBU2YAEBU2gAYBU2wA0BU3QAYBU3gAUBU3wAYBU4AAEBU8oAEBVFIBUBVF4AYBVGIAUBVGYAYBVGoAUBVIYAEBVJgAEBVJoAIBVPgAEBVWAAEBVWQAkBVW4AUBVXwAUBVYIAEBVdYAIBVdgAUBVdwAYBVeoAIBVewAEBV8YAYBV8oAEBV8wAYBV9AAEBV9IAYBV9gAIBV9oAEB9jwAEB_AAD0B_EAD0B_f4ADB_zwAUB_-ACzCA_oAECBcAAECBuwBECFAIAkCFAoAUCFBgA0CFHAAkCFH4AECFcoAUCGkgA0CGtIBECHVYAUCHfQBUCHowCkCHwQA0CIAAAICIAIAECIAQAICIHADkCIOAAECIOYAUCIP4AkCIQQAICIWAAoCIWYA0CIW4AYCIXIAUCIXoAHCIYQAECIZoAHCIgAAkCIk4BECIlgAICIloB0CIooAYCIuYAECIwAAUCIwQAICI2YAoCI2wCECI34AICI4AAECI4QAXCI5IA0CI5wAICI54AECJFgAoCJF4AkCJGQAYCJGgA0CJHwAECJIIAECJb4AECJcAAoCJcYB0CJgAAUCJgQAYCJnYAUCJnwAECJn4AICJoAAECJoIA4CJo4AYCJpYAYCJpoAECJq4AECJsQAYCJswBkCJuABECJ3AAECJ3IAYCJ3YBUCJ4QAECJ4oAECJ44AkCJ5QAICJ5gAYCJ5wAkCJ6IAHCJ6QAECJ8IAUCKGoAoCKHAB0CKIAAYCKIQAkCKIoAICKIwAECKLwAECKWAAECKWIAYCKWYBUCKXIAICKXQAECKXYAYCKXoAECKXwAICKX4AUCKYIAICKYQAUCK14AECK2AAYCK2QA0CK3AA4CK3gAUCK3wAICK34AUCK7gAUCLGAAoCLGYB0CLHYAYCLHoAECLHwAICLH4AUCLVYAECLVgAICLVoAECLVwAYCLWAB0CLjoAECLjwAICLj4AECLkQA0CLkwAICLk4BECMFgAoCMF4CECMHAAICMHIAUCMmAAECMmIBICMm4AYCMnYA0CMn4AHCMoAAICMoIAHCMoQAICMoYAECM6IAoCM6gA0CM7QAUCM7gA4CM8AAECM8gAICNAICUCNGYBUCNHIAICNHYA0CNI4AECNKIBUCNK4AYCNLIAkCNQgBXCNRQDECNS4AICNTAAUCNsAAECNsIAICNsQAkCNsoAICNswAECNs4AICOF4AICOGABkCOHABUCOHwAICOH4AECOSQFUCOVIAICOVQBkCOWIAICOWQAUCOWgAICOWoAUCOmIBUCOnQAECOngAUCOn4BkCOowAHCOo4AECOxQBICOyAAUCOyYAYCOyoAECOywAICOy4AECPeYAUCPeoAYCPgAAUCPgQAHCPgYAICPmgAYCPmwBECPnwAYCPoAAkCPrQAECaGADzCaIAAECaI4DkCwjwC0CwlQAoCwloAkC1eABEC1mABkC2sYAKC2s4A6C3p4AEC3qINoC3x4A0C38gAEC3-AAUDeToAUDeUAAzDngALUDnmAFkDosoBEDotoBUDouYBzDovYB0DowoBkDo1QA0DpIQAkDtAANkDtHYMUDtOoAEDtQgAEDtTYBEDtUIDkDwAABkDwBAEEDwDYBkDwEYAUDwEwBEDwR4AEDwmABkDxVwAEDxdgA0DydgA0Dy9wAUDzcYAEDzcwAEDzdwAUDzeoAED0aABkD0ogBkD5_YBEcAAAHzcAEAX0cAQAfzcAgA70cA-H_zcE-GDz".as_bytes()
+    uax29_lookup_gcb6(tbl, 579usize, cp)
+}
+// END GENERATED UAX29_17
+
+@no_alloc
+fn gcb_from_code(code: u32) -> GcbClass {
+    match code {
+        1u32 => .Cr,
+        2u32 => .Lf,
+        3u32 => .Control,
+        4u32 => .Extend,
+        5u32 => .Zwj,
+        6u32 => .RegionalIndicator,
+        7u32 => .Prepend,
+        8u32 => .SpacingMark,
+        9u32 => .HangulL,
+        10u32 => .HangulV,
+        11u32 => .HangulT,
+        12u32 => .HangulLV,
+        13u32 => .HangulLVT,
+        _ => .Other,
+    }
+}
+
+/// Classifies a Unicode scalar value using full Unicode 17.0.0 UAX #29 tables.
 @no_alloc
 pub fn gcb_class(cp: u32) -> GcbClass {
     if cp == 0x000du32 { return .Cr }
     if cp == 0x000au32 { return .Lf }
     if cp == 0x200du32 { return .Zwj }
-    if is_gcb_prepend(cp) { return .Prepend }
-    if is_gcb_control(cp) { return .Control }
     if cp >= 0x1f1e6u32 && cp <= 0x1f1ffu32 { return .RegionalIndicator }
     if (cp >= 0x1100u32 && cp <= 0x115fu32) || (cp >= 0xa960u32 && cp <= 0xa97cu32) {
         return .HangulL
@@ -1170,9 +1109,11 @@ pub fn gcb_class(cp: u32) -> GcbClass {
         }
         return .HangulLVT
     }
-    if is_gcb_extend(cp) { return .Extend }
-    if is_gcb_spacing_mark(cp) { return .SpacingMark }
-    if is_gcb_ext_pictographic(cp) { return .ExtendedPictographic }
+    let code = uax29_gcb_code(cp)
+    if code != 0u32 {
+        return gcb_from_code(code)
+    }
+    if is_ext_pictographic(cp) { return .ExtendedPictographic }
     .Other
 }
 
@@ -1185,7 +1126,14 @@ fn gcb_is_ctrl_break(c: GcbClass) -> bool {
 }
 
 @no_alloc
-fn gcb_should_break(prev: GcbClass, next: GcbClass, ri_odd: bool, ep_state: u32) -> bool {
+fn gcb_should_break(
+    prev: GcbClass,
+    next: GcbClass,
+    ri_odd: bool,
+    ep_state: u32,
+    gb9c_state: u32,
+    next_incb_cons: bool,
+) -> bool {
     // GB3: CR x LF
     if prev == .Cr && next == .Lf { return false }
     // GB4 / GB5: Control | CR | LF break on both sides
@@ -1209,6 +1157,8 @@ fn gcb_should_break(prev: GcbClass, next: GcbClass, ri_odd: bool, ep_state: u32)
     if next == .SpacingMark { return false }
     // GB9b: Prepend x
     if prev == .Prepend { return false }
+    // GB9c: InCB=Consonant [Extend|Linker]* Linker [Extend|Linker]* x InCB=Consonant
+    if gb9c_state == 2u32 && next_incb_cons { return false }
     // GB11: ExtPic Extend* ZWJ x ExtPic
     if ep_state == 2u32 && next == .ExtendedPictographic { return false }
     // GB12 / GB13: pair Regional_Indicator symbols
@@ -1216,7 +1166,8 @@ fn gcb_should_break(prev: GcbClass, next: GcbClass, ri_odd: bool, ep_state: u32)
     true
 }
 
-/// Incremental, chunk-safe `@no_alloc` UAX #29 extended grapheme cluster segmenter.
+/// Incremental, chunk-safe `@no_alloc` UAX #29 extended grapheme cluster segmenter
+/// (Unicode 17.0.0 GB1-GB13 including GB9c Indic conjunct clusters).
 @copy
 pub struct GraphemeSegmenter {
     dec: Utf8Decoder,
@@ -1225,6 +1176,7 @@ pub struct GraphemeSegmenter {
     prev_class: GcbClass,
     ri_odd: bool,
     ep_state: u32, // 0 = none, 1 = ExtPic Extend*, 2 = ExtPic Extend* ZWJ
+    gb9c_state: u32, // 0 = none, 1 = Cons Ext*, 2 = Cons [Ext|Link]* Link [Ext|Link]*
     cluster_start: usize,
     cluster_end: usize,
     cluster_scalars: usize,
@@ -1241,6 +1193,7 @@ impl GraphemeSegmenter {
             prev_class: .Other,
             ri_odd: false,
             ep_state: 0u32,
+            gb9c_state: 0u32,
             cluster_start: 0usize,
             cluster_end: 0usize,
             cluster_scalars: 0usize,
@@ -1257,17 +1210,22 @@ impl GraphemeSegmenter {
     fn step_scalar(mut self, cp: u32, sc_start: usize, sc_end: usize) -> GraphemeEvent {
         self.total_scalars += 1usize
         let nc = gcb_class(cp)
+        let is_cons = is_incb_consonant(cp)
+        let is_link = is_incb_linker(cp)
+        let is_incb_ext = (nc == .Extend && cp != 0x200cu32 && !is_link) || cp == 0x200du32
+        let is_ep = is_ext_pictographic(cp)
         if !self.has_prev {
             self.has_prev = true
             self.prev_class = nc
             self.ri_odd = nc == .RegionalIndicator
-            self.ep_state = if nc == .ExtendedPictographic { 1u32 } else { 0u32 }
+            self.ep_state = if is_ep { 1u32 } else { 0u32 }
+            self.gb9c_state = if is_cons { 1u32 } else { 0u32 }
             self.cluster_start = sc_start
             self.cluster_end = sc_end
             self.cluster_scalars = 1usize
             return .NeedMore
         }
-        let brk = gcb_should_break(self.prev_class, nc, self.ri_odd, self.ep_state)
+        let brk = gcb_should_break(self.prev_class, nc, self.ri_odd, self.ep_state, self.gb9c_state, is_cons)
         if brk {
             let emitted = GraphemeSpan {
                 byte_start: self.cluster_start,
@@ -1278,7 +1236,8 @@ impl GraphemeSegmenter {
             self.cluster_end = sc_end
             self.cluster_scalars = 1usize
             self.ri_odd = nc == .RegionalIndicator
-            self.ep_state = if nc == .ExtendedPictographic { 1u32 } else { 0u32 }
+            self.ep_state = if is_ep { 1u32 } else { 0u32 }
+            self.gb9c_state = if is_cons { 1u32 } else { 0u32 }
             self.prev_class = nc
             return .Cluster(emitted)
         }
@@ -1293,12 +1252,22 @@ impl GraphemeSegmenter {
             self.ep_state = 1u32
         } else if self.ep_state == 1u32 && nc == .Zwj {
             self.ep_state = 2u32
-        } else if self.ep_state == 2u32 && nc == .ExtendedPictographic {
+        } else if self.ep_state == 2u32 && is_ep {
             self.ep_state = 1u32
-        } else if nc == .ExtendedPictographic {
+        } else if is_ep {
             self.ep_state = 1u32
         } else {
             self.ep_state = 0u32
+        }
+        if is_cons {
+            self.gb9c_state = 1u32
+        } else if self.gb9c_state != 0u32 && is_link {
+            self.gb9c_state = 2u32
+        } else if self.gb9c_state != 0u32 && is_incb_ext {
+            // Preserve current 1 or 2 state across InCB=Extend (including ZWJ).
+            self.gb9c_state = self.gb9c_state
+        } else {
+            self.gb9c_state = 0u32
         }
         self.prev_class = nc
         .NeedMore
