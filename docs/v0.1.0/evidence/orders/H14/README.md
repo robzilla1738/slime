@@ -114,7 +114,11 @@ undefined-behaviour defect and requires each sanitizer to catch it.
 `tools/ci.sh` gains gate 23 (`runtime-contracts`) running the contract checks,
 control tests, sanitizer self-test and full sanitizer suite. The Linux CI job
 runs `bash tools/ci.sh` on every commit, and `.github/workflows/ci.yml` renames
-the job label to `23-gate`.
+the job label to `23-gate`. Because that changes the reviewed workflow bytes,
+`bench/v008/ci/audit.py` updates `REVIEWED_WORKFLOW` to the exact reviewed
+sha256 `ddba12aa3a3257dd9a953d1bce48093665bf058c72ad8170a446999cf1b14e09`;
+provider inventory and `NON_SHADOW_JOBS` are unchanged and still match the
+reviewed jobs.
 
 ## Proof
 
@@ -262,6 +266,29 @@ Logs held outside Git (SHA-256): `H14-checker-tests-final2.log`
 `H14-validate-editor-final2.log`
 `74d022e4a4ca789bee7b199191ba48ffbd44f260f9ca8232f918ef52ed13d712`.
 
+### Reviewed workflow audit pin
+
+```sh
+sha256sum .github/workflows/ci.yml
+python3 -B bench/v008/ci/test_audit.py
+```
+
+Observed:
+
+```text
+ddba12aa3a3257dd9a953d1bce48093665bf058c72ad8170a446999cf1b14e09  .github/workflows/ci.yml
+........
+----------------------------------------------------------------------
+Ran 8 tests in 1.311s
+
+OK
+```
+
+`bench/v008/ci/audit.py` pins the same workflow digest and the provider
+inventory/`NON_SHADOW_JOBS` checks pass all 8 tests. Log held outside Git:
+`H14-audit-final.log` SHA-256
+`dce0b98622bafcc166026b0f46017d44fc5d9405ce4362f63c30b0738dd390f0`.
+
 ### A15 small artifacts
 
 ```sh
@@ -305,8 +332,8 @@ recipe were not touched, and the runtime production objects are unchanged.
   target/sanitizer entries; gate 23 adds this suite plus contract checks to the
   Linux 23-gate CI job. The split adds 112 sanitizer-only lines in
   `slime_tasks.c`; no production artifact bytes or hashes grew. The
-  implementation diff from `d65964ff` (before this evidence file) touches 87
-  files (33,739 insertions, 10 deletions), almost all split parts, contract
+  implementation diff from `d65964ff` (before this evidence file) touches 88
+  files (33,740 insertions, 11 deletions), almost all split parts, contract
   metadata, generated binding and evidence tooling.
 - Remaining risks/open checks:
   1. `test_a11y_atspi` live AT-SPI/Orca interaction is not executed on macOS or
