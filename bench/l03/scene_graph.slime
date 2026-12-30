@@ -1,0 +1,67 @@
+// L03 Raised Bar 4: Scene graph transform hierarchy (zero trusted code).
+
+@copy
+struct SceneNode {
+    parent: i32,
+    lx: f32,
+    ly: f32,
+    lz: f32,
+    wx: f32,
+    wy: f32,
+    wz: f32,
+    scale: f32,
+}
+
+pub fn main() {
+    let count = 4096usize
+    let mut nodes: Vec<SceneNode> = Vec.with_capacity(count)
+    nodes.push(SceneNode {
+        parent: -1,
+        lx: 1.0,
+        ly: 2.0,
+        lz: 3.0,
+        wx: 0.0,
+        wy: 0.0,
+        wz: 0.0,
+        scale: 1.0,
+    })
+    let mut i = 1usize
+    while i < count {
+        let p = ((i - 1usize) / 2usize).to_i32()
+        nodes.push(SceneNode {
+            parent: p,
+            lx: (i % 7usize).to_f32() * 0.25,
+            ly: (i % 5usize).to_f32() * 0.5,
+            lz: (i % 3usize).to_f32() * 0.125,
+            wx: 0.0,
+            wy: 0.0,
+            wz: 0.0,
+            scale: 1.0,
+        })
+        i += 1usize
+    }
+    let mut frame = 0
+    while frame < 200 {
+        nodes[0usize].lx = frame.to_f32() * 0.01
+        let mut idx = 0usize
+        while idx < count {
+            let p = nodes[idx].parent
+            if p < 0 {
+                nodes[idx].wx = nodes[idx].lx
+                nodes[idx].wy = nodes[idx].ly
+                nodes[idx].wz = nodes[idx].lz
+            } else {
+                let pu = p.to_usize()
+                nodes[idx].wx = nodes[pu].wx + nodes[idx].lx * nodes[idx].scale
+                nodes[idx].wy = nodes[pu].wy + nodes[idx].ly * nodes[idx].scale
+                nodes[idx].wz = nodes[pu].wz + nodes[idx].lz * nodes[idx].scale
+            }
+            idx += 1usize
+        }
+        frame += 1
+    }
+    let last = nodes[count - 1usize]
+    println((last.wx * 100.0).trunc_i32())
+    println((last.wy * 100.0).trunc_i32())
+    println((last.wz * 100.0).trunc_i32())
+}

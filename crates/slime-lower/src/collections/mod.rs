@@ -294,6 +294,10 @@ pub(crate) fn is_text_ty(ty: &Ty) -> bool {
     matches!(ty, Ty::String | Ty::Str)
 }
 
+pub(crate) fn is_scalar_key_ty(ty: &Type) -> bool {
+    matches!(ty, Type::Bool | Type::I32 | Type::U32 | Type::I64 | Type::U64)
+}
+
 impl OrderedIndex {
     fn new(ctx: &mut MirLowerCtx<'_>, at: Place, elem: Type, is_text_key: bool) -> Self {
         let Type::Tuple(fields) = &elem else {
@@ -365,6 +369,142 @@ impl OrderedIndex {
                 span: s,
             });
         });
+        Self::finalize_hash(b, Operand::copy_local(h), s)
+    }
+
+    fn mix_u32(b: &mut BodyCtx, h: LocalId, v: Operand, s: MirSpan) {
+        let xored = b.word_op(BinOp::BitXor, Operand::copy_local(h), v, s);
+        let next = b.word_op(BinOp::WrapMul, xored, word(0x0100_0193), s);
+        b.emit(Statement::Assign {
+            place: Place::local(h),
+            rvalue: Rvalue::Use(next),
+            span: s,
+        });
+    }
+
+    fn hash_into(ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, h: LocalId, place: &Place, ty: &Type, s: MirSpan) {
+        match ty {
+            Type::Unit => Self::mix_u32(b, h, word(0), s),
+            Type::Bool => {
+                let v = emit_cast(b, CastKind::BoolToU32, Operand::Copy(place.clone()), Type::U32, s);
+                Self::mix_u32(b, h, v, s);
+            }
+            Type::U32 => Self::mix_u32(b, h, Operand::Copy(place.clone()), s),
+            Type::I32 => {
+                let v = emit_cast(b, CastKind::I32ToU32Wrap, Operand::Copy(place.clone()), Type::U32, s);
+                Self::mix_u32(b, h, v, s);
+            }
+            Type::I64 | Type::U64 => {
+                let x = if *ty == Type::I64 {
+                    emit_cast(b, CastKind::I64ToU64Wrap, Operand::Copy(place.clone()), Type::U64, s)
+                } else {
+                    Operand::Copy(place.clone())
+                };
+                let mask = Operand::Const(ConstValue::U64(u32::MAX.into()));
+                let lo64 = b.value(
+                    Type::U64,
+                    Rvalue::BinaryOp { op: BinOp::BitAnd, lhs: x.clone(), rhs: mask },
+                    s,
+                );
+                let lo = emit_cast(b, CastKind::U64ToU32Checked, lo64, Type::U32, s);
+                Self::mix_u32(b, h, lo, s);
+                let hi64 = b.value(
+                    Type::U64,
+                    Rvalue::BinaryOp { op: BinOp::Shr, lhs: x, rhs: word(32) },
+                    s,
+                );
+                let hi = emit_cast(b, CastKind::U64ToU32Checked, hi64, Type::U32, s);
+                Self::mix_u32(b, h, hi, s);
+            }
+            Type::Table(id) if ctx.module.table_types[id.index()].buffer.is_some() => {
+                let view = Place::local(ctx.buffer_view(b, place.clone(), false, s));
+                let len = b.value(Type::U32, Rvalue::Len(view.clone()), s);
+                Self::mix_u32(b, h, len.clone(), s);
+                b.dense_loop(len, s, |b, i| {
+                    Self::mix_u32(b, h, Operand::Copy(view.index(i)), s);
+                });
+            }
+            Type::Slice { elem, .. } => {
+                let len = b.value(Type::U32, Rvalue::Len(place.clone()), s);
+                Self::mix_u32(b, h, len.clone(), s);
+                let elem = elem.clone();
+                b.dense_loop(len, s, |b, i| {
+                    Self::hash_into(ctx, b, h, &place.clone().index(i), &elem, s);
+                });
+            }
+            Type::Array(elem, len) => {
+                let elem = elem.clone();
+                b.dense_loop(word(*len), s, |b, i| {
+                    Self::hash_into(ctx, b, h, &place.clone().index(i), &elem, s);
+                });
+            }
+            Type::Tuple(elems) => {
+                let elems = elems.clone();
+                for (i, t) in elems.iter().enumerate() {
+                    Self::hash_into(ctx, b, h, &place.clone().field(i as u32), t, s);
+                }
+            }
+            Type::Struct(sid) => {
+                let fields: Vec<Type> = ctx.module.structs[sid.index()]
+                    .fields
+                    .iter()
+                    .map(|f| f.ty.clone())
+                    .collect();
+                for (i, fty) in fields.iter().enumerate() {
+                    Self::hash_into(ctx, b, h, &place.clone().field(i as u32), fty, s);
+                }
+            }
+            Type::Enum(eid) => {
+                let tag = b.value(Type::U32, Rvalue::EnumTag(place.clone()), s);
+                Self::mix_u32(b, h, tag.clone(), s);
+                let variants: Vec<Vec<Type>> = ctx.module.enums[eid.index()]
+                    .variants
+                    .iter()
+                    .map(|v| v.payload.clone())
+                    .collect();
+                if variants.iter().any(|p| !p.is_empty()) {
+                    let dispatch = b.cur_block;
+                    let done = b.func.add_block();
+                    let mut targets = Vec::new();
+                    for (vi, payload) in variants.iter().enumerate() {
+                        if payload.is_empty() {
+                            continue;
+                        }
+                        b.cur_block = b.func.add_block();
+                        targets.push((vi as u64, b.cur_block));
+                        for (fi, fty) in payload.iter().enumerate() {
+                            Self::hash_into(
+                                ctx,
+                                b,
+                                h,
+                                &place.clone().downcast(vi as u32).field(fi as u32),
+                                fty,
+                                s,
+                            );
+                        }
+                        b.jumps(done);
+                    }
+                    b.func.block_mut(dispatch).set_term(Terminator::SwitchInt {
+                        discr: tag,
+                        targets,
+                        otherwise: done,
+                        span: s,
+                    });
+                    b.cur_block = done;
+                }
+            }
+            _ => unreachable!("checked hashable collection key"),
+        }
+    }
+
+    fn hash_place(ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, place: &Place, ty: &Type, s: MirSpan) -> Operand {
+        let h = b.new_temp(Type::U32, s);
+        b.emit(Statement::Assign {
+            place: Place::local(h),
+            rvalue: Rvalue::Use(word(0x811c_9dc5)),
+            span: s,
+        });
+        Self::hash_into(ctx, b, h, place, ty, s);
         Self::finalize_hash(b, Operand::copy_local(h), s)
     }
 
@@ -520,12 +660,17 @@ impl OrderedIndex {
         slot
     }
 
-    fn probe(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, key: Operand, s: MirSpan) -> (Operand, Operand, Operand) {
+    fn probe_place(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, key_place: &Place, s: MirSpan) -> (Operand, Operand, Operand) {
         let slots_view = ctx.buffer_view(b, self.slots.at.clone(), false, s);
         let key_view = ctx.buffer_view(b, self.key_rows().at.clone(), false, s);
         let cap = self.slots.len(b, s);
         let mask = b.word_op(BinOp::CheckedSub, cap, word(1), s);
-        let hash = self.hash(b, key.clone(), s);
+        let is_scalar = is_scalar_key_ty(&self.key_ty);
+        let hash = if is_scalar {
+            self.hash(b, Operand::Copy(key_place.clone()), s)
+        } else {
+            Self::hash_place(ctx, b, key_place, &self.key_ty, s)
+        };
         let pos = b.new_temp(Type::U32, s);
         let slot = Operand::copy_local(pos);
         let init = b.word_op(BinOp::BitAnd, hash.clone(), mask.clone(), s);
@@ -570,15 +715,26 @@ impl OrderedIndex {
         } else {
             Operand::Copy(Place::local(key_view).index(idx).field(0))
         };
-        let equal = b.value(
-            Type::Bool,
-            Rvalue::BinaryOp {
-                op: BinOp::Eq,
-                lhs: row_key,
-                rhs: key,
-            },
-            s,
-        );
+        let equal = if is_scalar {
+            b.value(
+                Type::Bool,
+                Rvalue::BinaryOp {
+                    op: BinOp::Eq,
+                    lhs: row_key,
+                    rhs: Operand::Copy(key_place.clone()),
+                },
+                s,
+            )
+        } else {
+            ctx.aggregate_eq(
+                b,
+                [row_key, Operand::Copy(key_place.clone())],
+                &self.key_ty,
+                None,
+                true,
+                s,
+            )
+        };
         b.fork(equal, done, advance, s);
         b.cur_block = advance;
         let next = b.word_op(BinOp::WrapAdd, slot.clone(), word(1), s);
@@ -672,15 +828,17 @@ impl OrderedIndex {
         b.cur_block = done;
     }
 
-    fn insert(
+    fn insert_place(
         &self,
         ctx: &MirLowerCtx<'_>,
         b: &mut BodyCtx,
-        key: Operand,
+        key_local: LocalId,
         value: Option<Operand>,
         s: MirSpan,
     ) -> Operand {
-        let (slot, entry, hash) = self.probe(ctx, b, key.clone(), s);
+        let key_place = Place::local(key_local);
+        let (slot, entry, hash) = self.probe_place(ctx, b, &key_place, s);
+        let key = ctx.read_place_op(&b.func, key_place);
         let vacant = b.value(
             Type::Bool,
             Rvalue::BinaryOp {
@@ -706,14 +864,16 @@ impl OrderedIndex {
             self.rows.push(b, val, s);
         } else {
             let row = if let Some(val) = value {
-                b.value(
-                    self.rows.elem.clone(),
-                    Rvalue::Aggregate {
+                let row_tmp = b.new_temp(self.rows.elem.clone(), s);
+                b.emit(Statement::Assign {
+                    place: Place::local(row_tmp),
+                    rvalue: Rvalue::Aggregate {
                         kind: AggregateKind::Tuple,
                         operands: vec![key, val],
                     },
-                    s,
-                )
+                    span: s,
+                });
+                ctx.read_place_op(&b.func, Place::local(row_tmp))
             } else {
                 key
             };
