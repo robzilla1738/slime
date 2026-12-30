@@ -1000,7 +1000,9 @@ impl<'a> MirLowerCtx<'a> {
             let next_id = FuncId(self.module.functions.len() as u32);
             let mfn = self.build_fn_header(hir, f, next_id);
             let fid = self.module.add_function(mfn);
-            if f.vis.is_pub() || f.attrs.export.is_some() || f.attrs.is_step {
+            if (self.hir.std_module.is_some() || !f.from_std)
+                && (f.vis.is_pub() || f.attrs.export.is_some() || f.attrs.is_step)
+            {
                 self.module.entry_points.push(fid);
             }
             self.func_map.insert(did, fid);

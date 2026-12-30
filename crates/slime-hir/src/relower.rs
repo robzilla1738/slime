@@ -140,9 +140,11 @@ pub fn relower_module(
     for item in &module.items[first..new_end] {
         collect_method_names_in_item(item, &mut new_method_names);
     }
-    if new_method_names
-        .iter()
-        .any(|m| !slime_diagnostics::builtins::std_modules_for_method(m).is_empty())
+    if !new_method_names.is_empty()
+        && (!hir.source_editions.is_empty()
+            || new_method_names
+                .iter()
+                .any(|m| !slime_diagnostics::builtins::std_modules_for_method(m).is_empty()))
     {
         return Err(RelowerFallback);
     }
