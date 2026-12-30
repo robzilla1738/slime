@@ -633,6 +633,20 @@
     "std/process"
    ]
   },
+  "D09": {
+   "agent": "d09-builder",
+   "branch": "v0.1.0/work/D09-pictures-fonts-sound-and-video-files",
+   "commit": "fe2ecd8bffc97effc9c3e6498ddfb26e67eaa2c8",
+   "evidence": "docs/v0.1.0/evidence/orders/D09/README.md",
+   "returned": "Blind adversarial review on Linux x86-64 (boat.dev, bx_s4c8mkk4 deleted) reproduced 4 live rc=101 IntegerOverflow traps (svg.slime:479:29 extreme rect coords, opentype.slime:635:28 18-level compound DAG bomb with no total-point cap, opentype.slime:630:42 compound coord i32 overflow, wav.slime:292:8 encode_wav_pcm16 frames*channels overflow), 8 SVG security blocklist bypasses (SCRIPT/Script/svg:script/FOREIGNOBJECT/JAVASCRIPT:/  http:// /HTTP:/ //), vanished horizontal <path> strokes & dropped transform scale (svg.slime:370,876), ignored <circle>/<ellipse> stroke (svg.slime:801-815), compound glyph scale ignored & reserved n_contours=-2 accepted (opentype.slime:492,615-624), truncated/EOI-less JPEG & duplicate component IDs accepted (jpeg.slime:96-99,565-615), AVIF ipco max_chunks bypass & iloc-before-pitm failure (avif.slime:296,312-345), deflate ratio floor=65536 bypass & ignored PNG max_compression_ratio (deflate.slime:274, png.slime:527), VP8X/VP8L dim mismatch (webp.slime:843), duplicate PNG gAMA/sRGB, unclosed SVG transform/bogus unit, truncated WAV/AVI RIFF & invalid wValidBitsPerSample=99, AVI avih outside hdrl, FLAC missing audio frames, MP3 trailing garbage, Opus unterminated trailing packet, loose sniff_format false positives, and uniform-random 0..95B fuzz harness omitting SVG. Fix root causes and resubmit merged with latest origin/v0.1.0/integration.",
+   "since": "2026-12-30T15:38:25Z",
+   "submitted": "2026-12-30T16:07:18Z",
+   "until": "2026-12-31T04:38:40Z",
+   "writes": [
+    "docs/v0.1.0/evidence/orders/D09/README.md",
+    "packages/media"
+   ]
+  },
   "S07": {
    "agent": "s07-builder",
    "branch": "v0.1.0/work/S07-make-task-composition-natural",
@@ -891,18 +905,6 @@
     "runtime/slime-rt-io/slime_cap_fs.c",
     "runtime/slime-rt-record/slime_record.c",
     "tools/redteam"
-   ]
-  },
-  "D09": {
-   "agent": "d09-builder",
-   "branch": "v0.1.0/work/D09-pictures-fonts-sound-and-video-files",
-   "commit": "fe2ecd8bffc97effc9c3e6498ddfb26e67eaa2c8",
-   "evidence": "docs/v0.1.0/evidence/orders/D09/README.md",
-   "since": "2026-12-30T15:38:25Z",
-   "submitted": "2026-12-30T16:07:18Z",
-   "writes": [
-    "docs/v0.1.0/evidence/orders/D09/README.md",
-    "packages/media"
    ]
   },
   "W04": {
