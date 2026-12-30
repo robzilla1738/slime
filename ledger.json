@@ -630,6 +630,32 @@
     "runtime/slime-rt-web/slime_host.mjs"
    ]
   },
+  "T04": {
+   "agent": "t04-builder",
+   "branch": "v0.1.0/work/T04-make-a-bug-a-portable-test",
+   "commit": "491957f5d5fd895c039d1bebca1b64c2e96ad785",
+   "evidence": "docs/v0.1.0/evidence/orders/T04/README.md",
+   "returned": "5 live-reproduced / root-cause defects in PR #152 (491957f5): (1) P0 prove_v007_render bypasses SLMCASE2 max_opens (32>30 exits 0 PASS) when --json is omitted, plus diff_for_review+over_opens mismatch across 3 runners; (2) P1 decode_bundle omits manifest.assertions vs contract cross-validation (max_opens_without_cleanup and manifest_contract_alloc_drift both exit 0); (3) P1 source::export allows contradictory --max-opens 999 weakening bundle limit 30; (4) P1 replay_batch native_http_sql_v1 drops external --expect contract, drops max_opens, collides temp files across sanitized IDs (a/b vs a_b), and hardcodes site/effect; (5) P1 bundle.rs:584 & portable_case.rs:214 override require_all_requests=true on contract_version=1 (pruned 4->2 requests).",
+   "since": "2026-12-30T18:52:41Z",
+   "submitted": "2026-12-30T19:07:00Z",
+   "until": "2026-12-31T07:18:24Z",
+   "writes": [
+    "crates/slime-cli/src/behavior_diff.rs",
+    "crates/slime-cli/src/commands/keep/mod.rs",
+    "crates/slime-cli/src/commands/prove/mod.rs",
+    "crates/slime-cli/src/portable_case.rs",
+    "crates/slime-cli/src/portable_case/bundle.rs",
+    "crates/slime-cli/src/portable_case/replay_batch.rs",
+    "crates/slime-cli/src/portable_case/source.rs",
+    "crates/slime-cli/src/v05_cli/request.rs",
+    "crates/slime-cli/tests/golden/commands/keep/help.txt",
+    "crates/slime-cli/tests/golden/commands/prove/help.txt",
+    "crates/slime-cli/tests/golden/help.txt",
+    "crates/slime-cli/tests/t04_batch_replay.rs",
+    "crates/slime-cli/tests/t04_portable_case.rs",
+    "docs/v0.1.0/evidence/orders/T04"
+   ]
+  },
   "W01": {
    "agent": "w01-builder",
    "branch": "v0.1.0/work/W01-replay-programs-that-use-every-core",
@@ -938,30 +964,6 @@
   }
  },
  "review": {
-  "T04": {
-   "agent": "t04-builder",
-   "branch": "v0.1.0/work/T04-make-a-bug-a-portable-test",
-   "commit": "491957f5d5fd895c039d1bebca1b64c2e96ad785",
-   "evidence": "docs/v0.1.0/evidence/orders/T04/README.md",
-   "since": "2026-12-30T18:52:41Z",
-   "submitted": "2026-12-30T19:07:00Z",
-   "writes": [
-    "crates/slime-cli/src/behavior_diff.rs",
-    "crates/slime-cli/src/commands/keep/mod.rs",
-    "crates/slime-cli/src/commands/prove/mod.rs",
-    "crates/slime-cli/src/portable_case.rs",
-    "crates/slime-cli/src/portable_case/bundle.rs",
-    "crates/slime-cli/src/portable_case/replay_batch.rs",
-    "crates/slime-cli/src/portable_case/source.rs",
-    "crates/slime-cli/src/v05_cli/request.rs",
-    "crates/slime-cli/tests/golden/commands/keep/help.txt",
-    "crates/slime-cli/tests/golden/commands/prove/help.txt",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-cli/tests/t04_batch_replay.rs",
-    "crates/slime-cli/tests/t04_portable_case.rs",
-    "docs/v0.1.0/evidence/orders/T04"
-   ]
-  },
   "W05": {
    "agent": "w05-builder",
    "branch": "v0.1.0/work/W05-test-a-whole-system-in-one-process",
