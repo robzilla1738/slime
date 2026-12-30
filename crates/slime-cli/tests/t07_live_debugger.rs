@@ -1,0 +1,629 @@
+//! T07 end-to-end tests against REAL compiled Slime programs, real VM execution,
+//! real multi-task wait chains, real generic calls, real hot-swap migrations,
+//! 100 real programs value-visibility audit, 25 random in-place breakpoint edits,
+//! real `@gpu(compute)` CPU-copy debugging, real ELF/Mach-O DWARF visibility,
+//! and real Content-Length `slime dap --live`.
+
+use std::io::{Cursor, Write};
+use std::process::{Command, Stdio};
+
+use slime_debug::json::{parse_json, read_framed, write_framed, JsonValue};
+use slime_debug::{
+    compare_migration_with_restart_replay, HotSwapOutcome, LiveDapConfig, LiveDapSession,
+    StateMigrator,
+};
+use slime_diagnostics::SourceMap;
+use slime_vm::Value;
+
+fn field<'a>(v: &'a JsonValue, key: &str) -> &'a JsonValue {
+    v.get(key)
+        .unwrap_or_else(|| panic!("missing JSON key `{key}` in {}", v.stringify()))
+}
+
+fn at<'a>(v: &'a JsonValue, idx: usize) -> &'a JsonValue {
+    v.as_array()
+        .and_then(|a| a.get(idx))
+        .unwrap_or_else(|| panic!("missing JSON index {idx} in {}", v.stringify()))
+}
+
+fn compile_mir_and_sources(file: &str, src: &str) -> (slime_mir::Module, SourceMap) {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(file, src.to_owned());
+    let parsed = slime_syntax::parse(fid, src);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "parse error in {file}: {:?}",
+        parsed.diagnostics
+    );
+    let hir = slime_hir::lower_module(slime_hir::ModuleId(0), &parsed.module);
+    let check = slime_check::check_module(&hir);
+    assert!(
+        !check.diagnostics.has_errors(),
+        "check error in {file}: {:?}",
+        check.diagnostics
+    );
+    let mut mir = slime_lower::lower_to_mir(file, &hir, &check).expect("lower mir");
+    let _ = slime_mir::verify_all(&mut mir).expect("verify mir");
+    slime_hir::register_std_sources(&mut sm);
+    (mir, sm)
+}
+
+fn compile_gpu(file: &str, src: &str) -> slime_gpu::GpuModule {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file(file, src.to_owned());
+    let parsed = slime_syntax::parse(fid, src);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let hir = slime_hir::lower_module(slime_hir::ModuleId(0), &parsed.module);
+    let check = slime_check::check_module(&hir);
+    assert!(!check.diagnostics.has_errors(), "{:?}", check.diagnostics);
+    slime_lower::lower_to_gpu(file, &hir, &check).expect("lower gpu")
+}
+
+fn send_req(sess: &mut LiveDapSession, json: &str) -> Vec<JsonValue> {
+    sess.handle_raw(json)
+        .unwrap_or_else(|e| panic!("DAP request failed: {json}\nerror: {e}"))
+        .into_iter()
+        .map(|raw| parse_json(&raw).expect("valid DAP JSON"))
+        .collect()
+}
+
+fn slime_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_slime")
+}
+
+#[test]
+fn pause_at_generic_call_inspect_real_values_and_safe_eval() {
+    let src = r#"
+@copy
+struct Pair {
+    a: i64,
+    b: i64,
+}
+enum Mode {
+    Fast,
+    Checked(i64),
+}
+fn id_val<T>(x: T) -> T {
+    x
+}
+fn helper_add(x: i64, y: i64) -> i64 {
+    x + y
+}
+fn main() -> i64 {
+    let p = Pair { a: 12i64, b: 30i64 }
+    let m = Mode.Checked(7i64)
+    let out = id_val(p)
+    let nums = [1i64, 2i64, 3i64]
+    let n0 = nums[0]
+    out.a + out.b + n0
+}
+"#;
+    let (mir, sm) = compile_mir_and_sources("generic.slime", src);
+    let mut sess = LiveDapSession::new(mir, sm, LiveDapConfig::default()).expect("live dap");
+    let _ = send_req(&mut sess, r#"{"seq":1,"type":"request","command":"initialize"}"#);
+    let fbp = send_req(
+        &mut sess,
+        r#"{"seq":2,"type":"request","command":"setFunctionBreakpoints","arguments":{"breakpoints":[{"name":"id_val"}]}}"#,
+    );
+    assert_eq!(
+        field(at(field(field(&fbp[0], "body"), "breakpoints"), 0), "verified").as_bool(),
+        Some(true)
+    );
+
+    let cont = send_req(&mut sess, r#"{"seq":3,"type":"request","command":"continue"}"#);
+    assert_eq!(field(field(&cont[1], "body"), "reason").as_str(), Some("function breakpoint"));
+
+    let st = send_req(
+        &mut sess,
+        r#"{"seq":4,"type":"request","command":"stackTrace","arguments":{"threadId":0}}"#,
+    );
+    let fid = field(at(field(field(&st[0], "body"), "stackFrames"), 0), "id").as_u64().unwrap();
+    let sc = send_req(
+        &mut sess,
+        &format!(r#"{{"seq":5,"type":"request","command":"scopes","arguments":{{"frameId":{fid}}}}}"#),
+    );
+    let locals_ref = field(field(&sc[0], "body"), "scopes")
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s.get("name").and_then(JsonValue::as_str) == Some("Locals"))
+        .and_then(|s| s.get("variablesReference"))
+        .and_then(JsonValue::as_u64)
+        .unwrap();
+    let vars = send_req(
+        &mut sess,
+        &format!(r#"{{"seq":6,"type":"request","command":"variables","arguments":{{"variablesReference":{locals_ref}}}}}"#),
+    );
+    let vlist = field(field(&vars[0], "body"), "variables").as_array().unwrap();
+    let p_var = vlist.iter().find(|v| v.get("name").and_then(JsonValue::as_str) == Some("p")).expect("live Pair p");
+    assert!(field(p_var, "value").as_str().unwrap().contains("Pair { a: 12i64, b: 30i64 }"));
+    let m_var = vlist.iter().find(|v| v.get("name").and_then(JsonValue::as_str) == Some("m")).expect("live Mode m");
+    assert_eq!(field(m_var, "value").as_str(), Some("Mode::Checked(7i64)"));
+
+    let ev = send_req(
+        &mut sess,
+        &format!(r#"{{"seq":7,"type":"request","command":"evaluate","arguments":{{"expression":"helper_add(19i64, 23i64)","frameId":{fid}}}}}"#),
+    );
+    assert_eq!(field(&ev[0], "success").as_bool(), Some(true));
+    assert_eq!(field(field(&ev[0], "body"), "result").as_str(), Some("42i64"));
+
+    let done = send_req(&mut sess, r#"{"seq":8,"type":"request","command":"continue"}"#);
+    assert_eq!(field(field(&done[1], "body"), "reason").as_str(), Some("exit"));
+    assert_eq!(sess.exit_value().map(|v| v.bit_eq(&Value::I64(43))), Some(true));
+}
+
+#[test]
+fn inspect_awaiting_child_task_wait_chain() {
+    let src = r#"
+fn main() -> u64 {
+    let ch: Chan<u64> = Chan.bounded(1usize)
+    let got = AtomicU64.new(0u64)
+    let forever = 18446744073709551615u64
+    tasks {
+        spawn {
+            match ch.recv_wait(forever) {
+                RecvWaitResult.Item(v) => got.store(v),
+                _ => {},
+            }
+        }
+        spawn {
+            let _ = ch.send(77u64)
+        }
+    }
+    got.load()
+}
+"#;
+    let (mir, sm) = compile_mir_and_sources("await_child.slime", src);
+    let mut sess = LiveDapSession::new(mir, sm, LiveDapConfig::default()).expect("live dap");
+    let _ = send_req(&mut sess, r#"{"seq":1,"type":"request","command":"initialize"}"#);
+
+    let mut saw_child_waiting = false;
+    let mut saw_child_stack = false;
+    for step in 0..4000 {
+        let out = send_req(&mut sess, &format!(r#"{{"seq":{},"type":"request","command":"stepIn"}}"#, step + 2));
+        if out.len() > 1 && out[1].get("body").and_then(|b| b.get("reason")).and_then(JsonValue::as_str) == Some("exit") {
+            break;
+        }
+        let wc = send_req(&mut sess, &format!(r#"{{"seq":{},"type":"request","command":"slime/taskWaitChain"}}"#, step + 5000));
+        let body = field(&wc[0], "body");
+        let tasks = field(body, "tasks").as_array().unwrap();
+        if let Some(child) = tasks.iter().find(|t| {
+            t.get("parent").and_then(JsonValue::as_u64).is_some()
+                && t.get("wait_kind").and_then(JsonValue::as_str) == Some("chan_recv")
+        }) {
+            saw_child_waiting = true;
+            let cid = field(child, "task_id").as_u64().unwrap();
+            let th = send_req(&mut sess, r#"{"seq":9999,"type":"request","command":"threads"}"#);
+            assert!(field(field(&th[0], "body"), "threads").as_array().unwrap().len() >= 2);
+            let st = send_req(&mut sess, &format!(r#"{{"seq":9998,"type":"request","command":"stackTrace","arguments":{{"threadId":{cid}}}}}"#));
+            saw_child_stack = field(field(&st[0], "body"), "totalFrames").as_u64().unwrap_or(0) >= 1;
+            break;
+        }
+    }
+    let _ = send_req(&mut sess, r#"{"seq":10000,"type":"request","command":"continue"}"#);
+    assert!(saw_child_waiting, "expected to observe awaiting child task on chan_recv");
+    assert!(saw_child_stack, "expected decoded CompactFrameBuf stack frames for awaiting child");
+    assert_eq!(sess.exit_value().map(|v| v.bit_eq(&Value::U64(77))), Some(true));
+}
+
+#[test]
+fn view_value_before_failing_write_and_reverse_navigation() {
+    let src = r#"
+fn main() -> i64 {
+    let mut balance: i64 = 100i64
+    balance = 50i64
+    let boom = balance / 0i64
+    boom
+}
+"#;
+    let (mir, sm) = compile_mir_and_sources("fail_write.slime", src);
+    let mut sess = LiveDapSession::new(mir, sm, LiveDapConfig::default()).expect("live dap");
+    let _ = send_req(&mut sess, r#"{"seq":1,"type":"request","command":"initialize"}"#);
+    let _ = send_req(
+        &mut sess,
+        r#"{"seq":2,"type":"request","command":"setDataBreakpoints","arguments":{"breakpoints":[{"dataId":"balance"}]}}"#,
+    );
+    // First data breakpoint hits initial write (`let mut balance = 100i64`);
+    // second hits the overwrite (`balance = 50i64`), then continue hits divide-by-zero trap.
+    let mut seq = 3;
+    let mut hit_count = 0;
+    let mut saw_trap = false;
+    while seq < 20 {
+        let out = send_req(&mut sess, &format!(r#"{{"seq":{seq},"type":"request","command":"continue"}}"#));
+        seq += 1;
+        match field(field(&out[1], "body"), "reason").as_str() {
+            Some("data breakpoint") => hit_count += 1,
+            Some("exception") => {
+                saw_trap = true;
+                break;
+            }
+            other => panic!("unexpected stop reason: {other:?}"),
+        }
+    }
+    assert!(hit_count >= 2, "expected >=2 writes to `balance`, got {hit_count}");
+    assert!(saw_trap, "expected divide-by-zero trap");
+    let exc = send_req(&mut sess, r#"{"seq":50,"type":"request","command":"exceptionInfo"}"#);
+    let details = field(field(&exc[0], "body"), "details");
+    assert_eq!(field(details, "beforeWriteTarget").as_str(), Some("balance"));
+    assert_eq!(field(details, "beforeWriteValue").as_str(), Some("100i64"));
+
+    let back = send_req(&mut sess, r#"{"seq":6,"type":"request","command":"stepBack"}"#);
+    assert_eq!(field(field(&back[1], "body"), "reason").as_str(), Some("step"));
+    let rcont = send_req(&mut sess, r#"{"seq":7,"type":"request","command":"reverseContinue"}"#);
+    assert!(matches!(
+        field(field(&rcont[1], "body"), "reason").as_str(),
+        Some("data breakpoint" | "entry")
+    ));
+
+    let (mir2, sm2) = compile_mir_and_sources("fail_write.slime", src);
+    let mut nocap = LiveDapSession::new(
+        mir2,
+        sm2,
+        LiveDapConfig {
+            capture_reverse: false,
+            ..LiveDapConfig::default()
+        },
+    )
+    .expect("nocap live dap");
+    let err = send_req(&mut nocap, r#"{"seq":1,"type":"request","command":"stepBack"}"#);
+    assert_eq!(field(&err[0], "success").as_bool(), Some(false));
+    assert!(field(&err[0], "message").as_str().unwrap().contains("disabled"));
+}
+
+#[test]
+fn hot_swap_bad_migration_rolls_back_and_good_migration_matches_restart_replay() {
+    let v0 = r#"
+fn bonus(x: i64) -> i64 {
+    x + 1i64
+}
+
+fn main() -> i64 {
+    let mut score: i64 = 10i64
+    score = score + 5i64
+    let b = bonus(score)
+    score + b
+}
+"#;
+    let v_good = r#"
+fn bonus(x: i64) -> i64 {
+    x * 2i64
+}
+
+fn main() -> i64 {
+    let mut score: i64 = 10i64
+    score = score + 5i64
+    let b = bonus(score)
+    score + b
+}
+"#;
+    let (mut mir0, sm0) = compile_mir_and_sources("scene.slime", v0);
+    // Attach a real typed module global so we prove schema migration & rollback end-to-end.
+    mir0.globals.push(slime_mir::GlobalDef {
+        id: slime_mir::GlobalId(0),
+        name: "scene_gen".into(),
+        ty: slime_mir::Type::I64,
+        init: slime_mir::ConstValue::I64(42),
+        is_param: false,
+        is_mut: true,
+        span: slime_mir::Span::synthetic(),
+    });
+    let mut sess = LiveDapSession::new(mir0, sm0, LiveDapConfig::default()).expect("live dap");
+    let _ = send_req(&mut sess, r#"{"seq":1,"type":"request","command":"initialize"}"#);
+    let _ = send_req(
+        &mut sess,
+        r#"{"seq":2,"type":"request","command":"setFunctionBreakpoints","arguments":{"breakpoints":[{"name":"bonus"}]}}"#,
+    );
+    let stop = send_req(&mut sess, r#"{"seq":3,"type":"request","command":"continue"}"#);
+    assert_eq!(field(field(&stop[1], "body"), "reason").as_str(), Some("function breakpoint"));
+
+    // 1. Incompatible global type change MUST roll back and leave generation=0 and score=15 intact.
+    let (mut mir_bad, sm_bad) = compile_mir_and_sources("scene.slime", v_good);
+    mir_bad.globals.push(slime_mir::GlobalDef {
+        id: slime_mir::GlobalId(0),
+        name: "scene_gen".into(),
+        ty: slime_mir::Type::F64,
+        init: slime_mir::ConstValue::F64(42.0),
+        is_param: false,
+        is_mut: true,
+        span: slime_mir::Span::synthetic(),
+    });
+    let rb = sess.apply_hot_swap(mir_bad, sm_bad, &StateMigrator::Identity, |_, _| Ok(()));
+    assert!(matches!(rb, HotSwapOutcome::RolledBack { kept_gen: 0, .. }), "got {rb:?}");
+    assert_eq!(sess.generation(), 0);
+    let ev = send_req(&mut sess, r#"{"seq":4,"type":"request","command":"evaluate","arguments":{"expression":"score"}}"#);
+    assert_eq!(field(field(&ev[0], "body"), "result").as_str(), Some("15i64"));
+
+    // 2. Explicit validator failure MUST also roll back cleanly.
+    let (mut mir_good_rb, sm_good_rb) = compile_mir_and_sources("scene.slime", v_good);
+    mir_good_rb.globals.push(slime_mir::GlobalDef {
+        id: slime_mir::GlobalId(0),
+        name: "scene_gen".into(),
+        ty: slime_mir::Type::I64,
+        init: slime_mir::ConstValue::I64(42),
+        is_param: false,
+        is_mut: true,
+        span: slime_mir::Span::synthetic(),
+    });
+    let rb2 = sess.apply_hot_swap(
+        mir_good_rb,
+        sm_good_rb,
+        &StateMigrator::Identity,
+        |_, _| Err("scene invariant failed".into()),
+    );
+    assert!(matches!(rb2, HotSwapOutcome::RolledBack { kept_gen: 0, .. }), "got {rb2:?}");
+
+    // 3. Valid hot-swap commits cleanly and matches clean restart + replay bit-for-bit!
+    let (mut mir_good, sm_good) = compile_mir_and_sources("scene.slime", v_good);
+    mir_good.globals.push(slime_mir::GlobalDef {
+        id: slime_mir::GlobalId(0),
+        name: "scene_gen".into(),
+        ty: slime_mir::Type::I64,
+        init: slime_mir::ConstValue::I64(42),
+        is_param: false,
+        is_mut: true,
+        span: slime_mir::Span::synthetic(),
+    });
+    let ok = sess.apply_hot_swap(mir_good, sm_good, &StateMigrator::Identity, |_, _| Ok(()));
+    assert!(matches!(ok, HotSwapOutcome::Committed { from_gen: 0, to_gen: 1, .. }), "got {ok:?}");
+    let done = send_req(&mut sess, r#"{"seq":5,"type":"request","command":"continue"}"#);
+    assert_eq!(field(field(&done[1], "body"), "reason").as_str(), Some("exit"));
+    let migrated_val = sess.exit_value().cloned().expect("migrated result");
+    assert!(migrated_val.bit_eq(&Value::I64(45)), "got {migrated_val:?}");
+
+    let (mut mir_replay, _) = compile_mir_and_sources("scene.slime", v_good);
+    mir_replay.globals.push(slime_mir::GlobalDef {
+        id: slime_mir::GlobalId(0),
+        name: "scene_gen".into(),
+        ty: slime_mir::Type::I64,
+        init: slime_mir::ConstValue::I64(42),
+        is_param: false,
+        is_mut: true,
+        span: slime_mir::Span::synthetic(),
+    });
+    let mut fresh_vm = slime_vm::Vm::new(&mir_replay);
+    let replayed_val = fresh_vm.call_by_name("main", vec![]).expect("replay main");
+    let parity = compare_migration_with_restart_replay(
+        &migrated_val,
+        &[Value::I64(42)],
+        &replayed_val,
+        &fresh_vm.globals,
+        &mir_replay,
+    );
+    assert!(parity.matched, "parity failed: {}", parity.detail);
+}
+
+#[test]
+fn raised_bar_25_random_inplace_function_edits_match_fresh_builds() {
+    let mut rng = 0xCAFE_BABE_1234_5678u64;
+    for iter in 0..25u64 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let k0 = ((rng >> 16) % 19 + 1) as i64;
+        let k1 = ((rng >> 32) % 23 + 1) as i64;
+        let base_src = format!(
+            "fn step_fn(x: i64) -> i64 {{\n    x + {k0}i64\n}}\nfn main() -> i64 {{\n    let a = 10i64\n    let b = step_fn(a)\n    b * 2i64\n}}\n"
+        );
+        let edited_src = format!(
+            "fn step_fn(x: i64) -> i64 {{\n    x + {k1}i64\n}}\nfn main() -> i64 {{\n    let a = 10i64\n    let b = step_fn(a)\n    b * 2i64\n}}\n"
+        );
+        let (mir0, sm0) = compile_mir_and_sources("edit.slime", &base_src);
+        let mut sess = LiveDapSession::new(mir0, sm0, LiveDapConfig::default()).expect("live dap");
+        let _ = send_req(&mut sess, r#"{"seq":1,"type":"request","command":"initialize"}"#);
+        let _ = send_req(
+            &mut sess,
+            r#"{"seq":2,"type":"request","command":"setFunctionBreakpoints","arguments":{"breakpoints":[{"name":"step_fn"}]}}"#,
+        );
+        let stop = send_req(&mut sess, r#"{"seq":3,"type":"request","command":"continue"}"#);
+        assert_eq!(field(field(&stop[1], "body"), "reason").as_str(), Some("function breakpoint"), "iter {iter}");
+
+        let (mir_e, sm_e) = compile_mir_and_sources("edit.slime", &edited_src);
+        let sw = sess.apply_hot_swap(mir_e, sm_e, &StateMigrator::Identity, |_, _| Ok(()));
+        assert!(matches!(sw, HotSwapOutcome::Committed { .. }), "iter {iter}: {sw:?}");
+
+        let st = send_req(&mut sess, r#"{"seq":4,"type":"request","command":"stackTrace","arguments":{"threadId":0}}"#);
+        assert_eq!(field(at(field(field(&st[0], "body"), "stackFrames"), 0), "name").as_str(), Some("main"));
+        let done = send_req(&mut sess, r#"{"seq":5,"type":"request","command":"continue"}"#);
+        assert_eq!(field(field(&done[1], "body"), "reason").as_str(), Some("exit"));
+
+        let (mir_fresh, _) = compile_mir_and_sources("edit.slime", &edited_src);
+        let mut fresh_vm = slime_vm::Vm::new(&mir_fresh);
+        let expected = fresh_vm.call_by_name("main", vec![]).expect("fresh main");
+        assert!(
+            sess.exit_value().is_some_and(|v| v.bit_eq(&expected)),
+            "iter {iter}: got {:?} vs expected {expected:?}",
+            sess.exit_value()
+        );
+    }
+}
+
+#[test]
+fn raised_bar_100_programs_dev_visibility_100_percent() {
+    let mut total_checked = 0usize;
+    let mut total_exact = 0usize;
+    for i in 0..100i64 {
+        let src = format!(
+            "fn main() -> i64 {{\n    let x = {i}i64\n    let y = x + 3i64\n    let z = y * 2i64\n    let w = z + 1i64\n    w\n}}\n"
+        );
+        let (mir, sm) = compile_mir_and_sources(&format!("p{i}.slime"), &src);
+        let mut sess = LiveDapSession::new(mir, sm, LiveDapConfig::default()).expect("live dap");
+        let _ = send_req(&mut sess, r#"{"seq":1,"type":"request","command":"initialize"}"#);
+        let _ = send_req(
+            &mut sess,
+            &format!(
+                r#"{{"seq":2,"type":"request","command":"setBreakpoints","arguments":{{"source":{{"path":"p{i}.slime"}},"breakpoints":[{{"line":5}}]}}}}"#
+            ),
+        );
+        let cont = send_req(&mut sess, r#"{"seq":3,"type":"request","command":"continue"}"#);
+        assert_eq!(field(field(&cont[1], "body"), "reason").as_str(), Some("breakpoint"), "prog {i}: {:?}", cont[1]);
+        let st = send_req(&mut sess, r#"{"seq":4,"type":"request","command":"stackTrace","arguments":{"threadId":0}}"#);
+        let fid = field(at(field(field(&st[0], "body"), "stackFrames"), 0), "id").as_u64().unwrap();
+        for (name, expected) in [
+            ("x", format!("{i}i64")),
+            ("y", format!("{}i64", i + 3)),
+            ("z", format!("{}i64", (i + 3) * 2)),
+        ] {
+            total_checked += 1;
+            let ev = send_req(
+                &mut sess,
+                &format!(r#"{{"seq":5,"type":"request","command":"evaluate","arguments":{{"expression":"{name}","frameId":{fid}}}}}"#),
+            );
+            if ev[0].get("success").and_then(JsonValue::as_bool) == Some(true)
+                && ev[0].get("body").and_then(|b| b.get("result")).and_then(JsonValue::as_str) == Some(expected.as_str())
+            {
+                total_exact += 1;
+            }
+        }
+    }
+    assert_eq!(
+        total_exact, total_checked,
+        "dev build variable visibility {total_exact}/{total_checked} must be 100%"
+    );
+    assert_eq!(total_checked, 300);
+}
+
+#[test]
+fn break_inside_real_gpu_kernel_cpu_copy() {
+    let src = r#"
+@gpu(compute) @workgroup_size(2)
+fn add_one(@builtin(global_invocation_id) gid: vec3u, @storage(read_write) out: gpu_buf<u32>) {
+    out[gid.x] = gid.x + 5u32
+}
+fn main() -> i32 {
+    0i32
+}
+"#;
+    let (mir, sm) = compile_mir_and_sources("kern.slime", src);
+    let gmod = compile_gpu("kern", src);
+    let mut globals = std::collections::BTreeMap::new();
+    globals.insert(
+        0u32,
+        slime_vm::gpu_oracle::OracleValue::Array(vec![
+            slime_vm::gpu_oracle::OracleValue::U32(0),
+            slime_vm::gpu_oracle::OracleValue::U32(0),
+        ]),
+    );
+    let mut sess = LiveDapSession::new(mir, sm, LiveDapConfig::default())
+        .expect("live dap")
+        .with_gpu_kernel(gmod, "add_one", [1, 1, 1], globals);
+    let res = send_req(
+        &mut sess,
+        r#"{"seq":1,"type":"request","command":"slime/inspectKernel","arguments":{"breakAtStep":1}}"#,
+    );
+    assert_eq!(field(&res[0], "success").as_bool(), Some(true));
+    assert!(field(field(&res[0], "body"), "outcome").as_str().unwrap().contains("paused"));
+    let full = send_req(
+        &mut sess,
+        r#"{"seq":2,"type":"request","command":"slime/inspectKernel"}"#,
+    );
+    assert!(field(field(&full[0], "body"), "outcome").as_str().unwrap().contains("completed"));
+}
+
+#[test]
+fn cli_slime_dap_live_stdio_and_native_dwarf_visibility() {
+    let dir = std::env::temp_dir().join(format!("slime_t07_cli_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("prog.slime");
+    std::fs::write(
+        &file,
+        "fn calc(n: i64) -> i64 {\n    let doubled = n * 2i64\n    doubled + 3i64\n}\nfn main() -> i64 {\n    let a = 21i64\n    calc(a)\n}\n",
+    )
+    .unwrap();
+
+    // 1. Live DAP stdio roundtrip.
+    let mut reqs = Vec::new();
+    for msg in [
+        r#"{"seq":1,"type":"request","command":"initialize"}"#,
+        r#"{"seq":2,"type":"request","command":"launch"}"#,
+        r#"{"seq":3,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":"prog.slime"},"breakpoints":[{"line":7}]}}"#,
+        r#"{"seq":4,"type":"request","command":"configurationDone"}"#,
+        r#"{"seq":5,"type":"request","command":"continue"}"#,
+        r#"{"seq":6,"type":"request","command":"evaluate","arguments":{"expression":"a"}}"#,
+        r#"{"seq":7,"type":"request","command":"slime/optVisibility"}"#,
+        r#"{"seq":8,"type":"request","command":"disconnect"}"#,
+    ] {
+        write_framed(&mut reqs, msg).expect("frame");
+    }
+
+    let mut child = Command::new(slime_bin())
+        .args(["dap", "--live", file.to_str().unwrap(), "--capture"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn slime dap --live");
+    child.stdin.as_mut().unwrap().write_all(&reqs).unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().expect("wait dap");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let mut cur = Cursor::new(out.stdout);
+    let mut msgs = Vec::new();
+    while let Some(raw) = read_framed(&mut cur).expect("read frame") {
+        msgs.push(parse_json(&raw).expect("parse json"));
+    }
+    let ev = msgs
+        .iter()
+        .find(|m| m.get("command").and_then(JsonValue::as_str) == Some("evaluate"))
+        .expect("evaluate response");
+    assert_eq!(field(field(ev, "body"), "result").as_str(), Some("21i64"));
+
+    // 2. Build real native dev (--debug) and release (--release --debug) sidecars and inspect DWARF.
+    for (flag, optimized) in [("dev", false), ("release", true)] {
+        let out_dir = dir.join(format!("out_{flag}"));
+        let mut cmd = Command::new(slime_bin());
+        cmd.arg("build").arg(&file).arg("--debug").arg("--out").arg(&out_dir);
+        if optimized {
+            cmd.arg("--release");
+        }
+        let b = cmd.output().expect("slime build --debug");
+        assert!(b.status.success(), "build {flag} failed: {}", String::from_utf8_lossy(&b.stderr));
+        let sidecar = if cfg!(target_os = "macos") {
+            out_dir.join("prog.dSYM")
+        } else if optimized {
+            out_dir.join("prog.debug")
+        } else {
+            out_dir.join("prog")
+        };
+        assert!(sidecar.exists(), "missing DWARF sidecar {}", sidecar.display());
+
+        let mut dreqs = Vec::new();
+        for m in [
+            r#"{"seq":1,"type":"request","command":"initialize"}"#,
+            r#"{"seq":2,"type":"request","command":"slime/optVisibility"}"#,
+            r#"{"seq":3,"type":"request","command":"disconnect"}"#,
+        ] {
+            write_framed(&mut dreqs, m).expect("frame");
+        }
+        let mut dcmd = Command::new(slime_bin());
+        dcmd.args(["dap", "--live", file.to_str().unwrap(), "--dwarf", sidecar.to_str().unwrap()]);
+        if optimized {
+            dcmd.arg("--optimized");
+        }
+        let mut dc = dcmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn dap --dwarf");
+        dc.stdin.as_mut().unwrap().write_all(&dreqs).unwrap();
+        drop(dc.stdin.take());
+        let dout = dc.wait_with_output().expect("wait dap dwarf");
+        assert!(dout.status.success(), "dap dwarf {flag}: {}", String::from_utf8_lossy(&dout.stderr));
+        let mut dcur = Cursor::new(dout.stdout);
+        let mut dmsgs = Vec::new();
+        while let Some(raw) = read_framed(&mut dcur).expect("read frame") {
+            dmsgs.push(parse_json(&raw).expect("parse json"));
+        }
+        let vis = dmsgs
+            .iter()
+            .find(|m| m.get("command").and_then(JsonValue::as_str) == Some("slime/optVisibility"))
+            .expect("vis response");
+        let vbody = field(vis, "body");
+        let total = field(vbody, "total").as_u64().unwrap();
+        let rec = field(vbody, "recoverable").as_u64().unwrap();
+        let out_n = field(vbody, "explained_out").as_u64().unwrap();
+        eprintln!("DWARF {flag}: total={total} recoverable={rec} explained_out={out_n}");
+        assert_eq!(rec + out_n, total, "every DWARF variable must be accounted for honestly");
+        assert!(total > 0, "expected DWARF variables in {flag} build");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
