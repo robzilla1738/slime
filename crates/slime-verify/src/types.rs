@@ -218,7 +218,7 @@ impl Value {
                 format!("[{inner}]")
             }
             Self::SymbolicSlice { len, elem_ty } => {
-                format!("/* symbolic [{elem_ty}] of len {len} */ []")
+                format!("/* symbolic [{elem_ty}] of len {len} (exceeds concrete RAM) */ []")
             }
             Self::Tuple(items) => {
                 let inner = items

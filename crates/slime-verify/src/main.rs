@@ -176,14 +176,13 @@ fn cmd_targets(args: &[String]) -> Result<ExitCode, String> {
             "--dump-smt" => {
                 i += 1;
                 let want = args.get(i).ok_or("missing target id for --dump-smt")?.clone();
-                let results = run_all_targets(&repo, &cfg)?;
-                for (spec, r) in results {
-                    if spec.id == want {
-                        eprintln!("=== VERDICT: {:?} ===", r.verdict);
-                        if let Some(q) = r.smt_query {
-                            print!("{q}");
-                        }
-                    }
+                let (_, r) = slime_verify::targets::run_target_by_id(&repo, &want, &cfg)?;
+                eprintln!("=== VERDICT: {:?} (total {} ms) ===", r.verdict, r.total_elapsed_ms);
+                for st in &r.steps {
+                    eprintln!("  step={} status={} cases={} ms={} note={}", st.step, st.status.as_str(), st.cases_checked, st.elapsed_ms, st.note);
+                }
+                if let Some(q) = r.smt_query {
+                    print!("{q}");
                 }
                 return Ok(ExitCode::SUCCESS);
             }

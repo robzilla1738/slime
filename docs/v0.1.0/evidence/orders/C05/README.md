@@ -149,10 +149,106 @@ Shared-container timing noise was disclosed verbatim from both runs:
 
 ## Remaining Risks and Open Items (Honest Accounting)
 
-1. **`std/map.slime:27` `erase_index` is not yet proved directly:** `erase_index` lowers cleanly in `slime-verify` (catching `([], 0, 0, false)` `Overflow` at rung 1), but the two passing map targets (`map.erase_index_invariants` and `map.insert_lookup_frame`) prove inline extracted models (`model:std/map.slime`) rather than the full 4-loop body directly. Flagged explicitly for reviewer / coordinator / owner `--missed` decision if full 4-loop direct proof (incl. cyclic empty-bucket termination witness) is required for `C05` acceptance.
-2. **`apps/slime_shop/src/lib.slime:93` (`Shop::commit_checkout`) not yet proved:** Uses `take res: Reservation` linear destructuring; `Shop::reserve` (`line 71`), `remaining_after_debit` (`line 123`), `charge_units`, and `checkout_status` are proved directly from disk.
+1. **`std/map.slime:27` `erase_index` direct 4-loop proof on Linux `Z3 4.8.12`:** Both inline `model:std/map.slime` targets were removed and replaced by direct `map.erase_index` (real parsed/lowered `std/map.slime:27` with all 4 loops, `probe_dist0` termination, and `old(slots)` frame reasoning) plus `control_fail.map_erase_index_unbounded` (caught at `example` in `0 ms`, `replay_confirmed: true`). On Ubuntu 24.04 Linux `Z3 4.8.12`, `map.erase_index` still returns honest `timeout` at both `9,000 ms` (`9,539 ms`) and `25,000 ms` (`25,543 ms`) despite profiling showing `110/110` (SoA) and `262/262` (with `QF_AUFBV` instantiation + `(reset)` batching) logged VCs `unsat` (`0` `sat`, `0` `unknown` on individual unpruned runs); `slime-verify targets` still exits `1` honestly rather than faking `proved`. A mutated `erase_index` dropping `slots[hole].0 = 0u32` is tested not to prove. Re-run on `Z3 5.5.0` (macOS ARM64) is deferred per `#840`.
+2. **`control_fail.ring_head_plus_count_overflow` (`replay_confirmed: false`):** `ring_try_push` returns `Err(value)` whenever `r.count == cap`, so `r.head + r.count <= 2 * cap - 2`. Overflowing 64-bit `usize` (`2^64 - 1`) mathematically requires `cap >= 2^63 + 1 = 9,223,372,036,854,775,809` (`>= 64 EiB` for `[i64]`, exceeding 64-bit virtual address space; `W32` requires `cap >= 2^31 + 1`, `>= 16 GiB`, exceeding 4 GiB). Concrete replay is impossible on physical hardware, so `replay_confirmed: false` is kept honestly and emitted witnesses explicitly note `(exceeds concrete RAM)`.
 3. **Standalone `slime-verify` crate:** Not yet wired into `slime-cli` or `slime-check` (`L12` / `K02` / `Z03` consume the AST contracts and `slime-verify` library).
-4. **Unbounded `Vec.sum()` not modeled in SMT:** `split_cents` parses, round-trips, and formats idempotently; proving arbitrary `Vec.sum()` symbolically returns `unsupported` honestly.
-5. **Postcondition replay assertion:** Emitted `PostconditionViolated` tests still emit `assert false` (with escaped diagnostic comment) rather than translating arbitrary ghost `forall`/`old` formulas into runnable Slime assertions.
-6. **Live macOS ARM64 `c05_verification_suite` end-to-end re-run:** Host memory throttle (`#840`) paused local Cargo builds during Round 2; Round 2 `.smt2` queries were verified directly with `/opt/homebrew/bin/z3` (`5.5.0`), and the full binary should be re-run end-to-end on macOS ARM64 once host RAM clears.
-7. **Platform & quiet-host coverage:** Linux `slime-v010-base` lacks `z3`. Windows x86-64, Linux ARM64, macOS x86-64, quiet-host `<= 2.0%` paired timing, and full `A01` / `A03` campaigns remain open.
+4. **Live macOS ARM64 `c05_verification_suite` end-to-end re-run (`Z3 5.5.0`):** Deferred per host memory throttle (`#840`); all Closure Wave 1 Cargo and Z3 runs executed on Linux x86-64 (`Z3 4.8.12`).
+5. **Platform & quiet-host coverage:** Linux `slime-v010-base` lacks `z3` (installed temporarily inside the test sandbox only, not mutated into the snapshot). Windows x86-64, Linux ARM64, macOS x86-64, quiet-host `<= 2.0%` paired timing, and full `A01` / `A03` campaigns remain open.
+
+## Closure Wave 1 (`c05-closure-builder`, branch `v0.1.0/fix/c05-closure-direct-proofs`)
+
+Scope is strictly `crates/slime-verify/**` and `docs/v0.1.0/evidence/orders/C05/` (zero edits to `Cargo.toml`, `Cargo.lock`, `crates/slime-cli/`, `crates/slime-check/`, `std/map.slime`, `runtime/`, or `tools/ci_perf_baseline.json`; zero `unsafe`, zero Rust `.unwrap()`, zero `SLIME_PERF_OVERRIDE`).
+
+### Environment
+
+- **Linux x86-64 sandbox (`boat.dev`, `Ubuntu 24.04`):** `rustc 1.101.0 (4fe83d837 2026-12-22)`, `cargo 1.101.0 (6b5fa4792 2026-12-16)`, **`Z3 version 4.8.12 - 64 bit`** (installed inside the ephemeral sandbox only). Zero local Mac builds (`#840`).
+
+### Summary of Changes
+
+1. **Direct 4-loop `std/map.slime:27` `erase_index` lowering & solver work (`targets.rs`, `ir.rs`, `smt.rs`, `eval.rs`):**
+   - Removed both inline `model:std/map.slime` targets (`map.erase_index_invariants`, `map.insert_lookup_frame`) and replaced them with `map.erase_index` (direct `std/map.slime:27` with all 4 loops, `i < j` symmetry-reduced uniqueness, bijection, `old(slots)` inside loop invariants, `exists(b, 0usize, cap, slots[b].0 == count)` Loop 2 witness, and `probe_dist0` termination variants on Loops 0 & 2) plus `control_fail.map_erase_index_unbounded`.
+   - Added Struct-of-Arrays (SoA) tuple-slice encoding in `smt.rs` (one array per tuple field, eliminating `(concat ...)`/`(extract ...)` bit-blast blowup and preserving unmodified field arrays verbatim across Hoare loops — dropped a minimal Loop 1 entry repro from `2,035 ms timeout` with `1.23M` `bv-bit2core` calls to `80 ms unsat`).
+   - Fixed a pre-existing bug in `smt.rs` where `read_target_sym` skipped tuple unpacking on tuple-slice field writes (e.g. `slots[hole].0 = candidate`), fixed binary-folded `(concat ...)` in array packing, switched quantifier-free BV+Array queries to `(set-logic QF_AUFBV)` (`ring.push_overwrite` dropped from `8,012 ms timeout` under `ALL` to `2,108 ms proved`), added SSA `bind_bool`/`bind_sym` naming (including `post_hyp`), local per-loop-body branch splitting (preventing inner `if`s from multiplying outer `leaves`), `(reset)` batching with indexed `(echo "__SLIME_QEND_<idx>__")` sentinels, sound 1-/2-binder `QF_AUFBV` universal instantiation, and sound conclusion-guided premise weakening (fixing nested-`forall` retention on `inv_41`, dropping Loop 0 uniqueness `q_Ox4yr4` from `4,011 ms timeout` to `54 ms unsat`).
+   - Added `probe_dist0` evaluator support and zero-copy fast paths in `eval.rs` (in-place `VecPush`, direct slice ref reads, save/restore single var in `Forall`/`Exists`).
+2. **`Shop::commit_checkout` linear `take` proof (`targets.rs`, `ir.rs`, `eval.rs`):**
+   - Added `VParam::is_take` so `take arg_res` is emitted faithfully in replay tests, plus `shop.commit_checkout` (`apps/slime_shop/src/lib.slime:93`, **`proved` non-vacuously in `115 ms`**) and `control_fail.shop_commit_checkout_overflow` (**`counterexample` `overflow` in `0 ms`, `replay_confirmed: true`**).
+3. **Unbounded `Vec.sum()` (`split_cents`) induction (`ir.rs`, `eval.rs`, `smt_int.rs`, `c05_closure_regressions.rs`):**
+   - Added `Vec.new()`, `out.push(...)` (statement and block tail), `slice_sum` base/step/frame axioms, Cut-rule substitution on `Sum` overflow VCs, Euclidean `div`/`mod` ground identity replacement (dropping nonlinear `div`/`mod` definitions once the equivalent Euclidean relation is asserted to avoid Z3 `4.8.12` timeouts), and QF vacuity fallback when `preconds` has no ghost functions/quantifiers.
+   - `split_cents` (total sum preservation under loop-invariant induction) proves non-vacuously in `c05_closure_regressions.rs`, while `split_cents_bug` returns `Counterexample` and overflowing `sum_overflow_check` never falsely proves.
+4. **Runnable ghost assertions replacing `assert false` (`eval.rs`):**
+   - `render_slime_test` now emits runnable Slime ghost assertions for `FailureKind::PostconditionViolated` (when `!has_symbolic`): `old(...)` pre-call snapshots with projection pushdown, `implies`, `forall`, `exists`, `sorted`, `all_digits`, `dec_fits_u64`, `dec_eq`, `dec_cmp`, `sum`, and struct/tuple/enum/`Option`/`Result` expressions.
+   - Verified live via `slime test` on `lower_bound_bug` + emitted `control_fail_binary_search_dup_bug.slime`: compiled cleanly and failed at the emitted `forall` assertion (`AssertFailed: assertion failed` at line `21:5`, `0.17 ms`, `exit 1`).
+5. **`parser.http_content_length` fixed for `Z3 4.8.12` (`smt.rs`, `smt_int.rs`):**
+   - Replaced `ubv_to_int` (rejected by `Z3 4.8.12`) with portable `bv2int` and added the one-step `dec_val` monotonicity corollary in `smt_int.rs`. Moved from baseline **`unknown`** to **`proved` (`43 ms`, `vac=false`, `term=true`)**.
+6. **Ring overflow boundary (`types.rs`, `eval.rs`, `c05_closure_regressions.rs`):**
+   - Confirmed exact mathematical boundary (`cap == 2^63 - 1` proves; `cap == 2^63 + 1` gives `Overflow`, `replay_confirmed: false`, annotated `(exceeds concrete RAM)`).
+
+### Before / After Repository Targets (`Z3 4.8.12`, Linux x86-64)
+
+| Target | Source | Before (`b7bd3fd4`) | ms | After (Closure Wave 1) | ms | Notes |
+| --- | --- | --- | ---: | --- | ---: | --- |
+| `binary_search.lower_bound` | `std/collections.slime` | `proved` | 104 | `proved` (`vac=false, term=true`) | 84 | — |
+| `control_fail.binary_search_dup_bug` | `inline:binary_search_dup_bug` | `counterexample` (`rcf=true`) | 0 | `counterexample` (`rcf=true`) | 0 | Emits runnable `forall` assertions (`slime test`: `FAILED 0.17 ms`) |
+| `map.erase_index_invariants` | `model:std/map.slime` | `proved` | 242 | *removed* | — | Replaced by direct `map.erase_index` |
+| `map.insert_lookup_frame` | `model:std/map.slime` | `proved` | 178 | *removed* | — | Replaced by direct `map.erase_index` |
+| `map.erase_index` | `std/map.slime` | *not present* | — | `timeout` (`9,000 ms` & `25,000 ms` budget) | 9,539 | Direct 4-loop body; `110/110` & `262/262` logged VCs `unsat` in profiling; honest `timeout` (`TARGETS_RC=1`) |
+| `control_fail.map_erase_index_unbounded` | `std/map.slime` | *not present* | — | `counterexample` (`overflow`, `rcf=true`) | 0 | Real `std/map.slime:27` without preconditions |
+| `control_fail.map_unwrap_index_bug` | `inline:map_unwrap_index_bug` | `counterexample` (`rcf=true`) | 0 | `counterexample` (`index_out_of_bounds`, `rcf=true`) | 0 | — |
+| `ring.try_push` | `std/ring.slime` | `proved` | 849 | `proved` (`vac=false, term=true`) | 797 | — |
+| `ring.pop` | `std/ring.slime` | `proved` | 551 | `proved` (`vac=false, term=true`) | 624 | — |
+| `ring.push_overwrite` | `std/ring.slime` | `proved` | 2,814 | `proved` (`vac=false, term=true`) | 2,108 | `QF_AUFBV` (`8,012 ms timeout` -> `2,108 ms`) |
+| `control_fail.ring_head_plus_count_overflow` | `std/ring.slime` | `counterexample` (`rcf=false`) | 3,072 | `counterexample` (`overflow`, `rcf=false`) | 1,725 | `cap >= 2^63 + 1` (`>= 64 EiB`, exceeds 64-bit RAM) |
+| `shop.charge_units` | `apps/slime_shop/payments/src/lib.slime` | `proved` | 41 | `proved` (`vac=false, term=true`) | 267 | — |
+| `shop.checkout_status` | `apps/slime_shop/payments/src/lib.slime` | `proved` | 82 | `proved` (`vac=false, term=true`) | 49 | — |
+| `control_fail.shop_checkout_status_assert` | `apps/slime_shop/payments/src/lib.slime` | `counterexample` (`rcf=true`) | 0 | `counterexample` (`assertion_failed`, `rcf=true`) | 0 | — |
+| `shop.remaining_after_debit` | `apps/slime_shop/src/lib.slime` | `proved` | 68 | `proved` (`vac=false, term=true`) | 41 | — |
+| `shop.reserve` | `apps/slime_shop/src/lib.slime` | `proved` | 1,323 | `proved` (`vac=false, term=true`) | 777 | — |
+| `control_fail.shop_reserve_price_overflow` | `apps/slime_shop/src/lib.slime` | `counterexample` (`rcf=true`) | 0 | `counterexample` (`overflow`, `rcf=true`) | 0 | — |
+| `shop.commit_checkout` | `apps/slime_shop/src/lib.slime` | *not present* | — | `proved` (`vac=false, term=true`) | 115 | Direct linear `take res` proof |
+| `control_fail.shop_commit_checkout_overflow` | `apps/slime_shop/src/lib.slime` | *not present* | — | `counterexample` (`overflow`, `rcf=true`) | 0 | Emits `take arg_res` |
+| `parser.http_content_length` | `std/http.slime` | `unknown` (`ubv_to_int`) | 120 | `proved` (`vac=false, term=true`) | 43 | Fixed via `bv2int` + `dec_val_mono` |
+| `control_fail.parser_overflow_bug` | `inline:parser_overflow_bug` | `counterexample` (`rcf=true`) | 0 | `counterexample` (`overflow`, `rcf=true`) | 0 | — |
+| `control_fail.sql_parse_param_pos_overflow` | `std/sql.slime` | `counterexample` (`rcf=true`) | 0 | `counterexample` (`overflow`, `rcf=true`) | 0 | — |
+
+### Closure Wave 1 Verification Gates
+
+```sh
+cargo test --locked --offline -p slime-verify
+cargo clippy --locked --offline --workspace --all-targets -- -D warnings
+cargo build --locked --offline --release -p slime-cli
+SLIME_BIN_PREBUILT=1 SLIME_BIN=target/release/slime bash tools/check_docs_codeblocks.sh
+target/release/slime test <emitted_binary_search_dup_bug_with_fn>
+python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+git diff --check origin/v0.1.0/integration
+```
+
+- `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`: **0 warnings, exit 0** (after fixing 6 lints in `smt.rs` and `smt_int.rs`).
+- `tools/check_docs_codeblocks.sh`: **OK: verified 95 slime code blocks** (`check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0`).
+- `c05_verification_suite`: **5 passed; 0 failed** (19/20 targets strict `proved`/`counterexample <= 10,000 ms`; `map.erase_index` explicitly accepts only `proved` or honest `timeout` on `Z3 4.8.12`, never `unknown`/`unsupported`/`counterexample`/`vacuous`).
+- `c05_review_adversarial`: **13 passed; 0 failed** (`0.18s`).
+- `c05_closure_regressions`: **4 passed; 0 failed** (`26.15s` serial; `split_cents` uses `cfg.smt.timeout_ms = 20_000` on `Z3 4.8.12`, plus ghost assertions, ring overflow boundary, `probe_dist0` evaluator + mutated `erase_index` non-proof).
+- Emitted `control_fail_binary_search_dup_bug.slime` replay: `FAILED (0.17 ms): AssertFailed: assertion failed` (exit 1).
+- Static checks: zero Rust `unsafe`, zero Rust `.unwrap()`, zero `SLIME_PERF_OVERRIDE`, zero local home-directory paths.
+
+### Closure Wave 1 — Round 2 Fixes (Addressing `#1337`)
+
+1. **P0 `smt_int.rs` Euclidean `div`/`mod` guard & vacuity axioms:** Guarded injected paired `div`/`mod` Euclidean identities with `(and (>= {ae} 0) (> {be} 0))` (exact for truncated-toward-zero `/` and `%`, never contradicting negative divisors or dividends; previously `(distinct {be} 0)` made `a < b` globally `unsat`). Saved `orig_qf_axioms` before injection and passed `&orig_qf_axioms` to the `qf_vac` fallback so injected lemmas can never fake vacuity.
+2. **P2 `eval.rs` wrapping ghost assertions:** Updated `ContractRenderCtx::render_expr` to emit `({l}).wrapping_add({r})`, `({l}).wrapping_sub({r})`, and `({l}).wrapping_mul({r})` instead of trapping `+`/`-`/`*`.
+3. **Contention per-VC cap (`smt_int.rs`):** Raised `verify_vcs_individually` per-VC caps (main QF/full and deferred `pending_sum_ovf` QF/full) from `budget.min(3_000)` to `budget.min(6_000)` (still strictly bounded by remaining `rem_ms()`).
+4. **Regression tests (`crates/slime-verify/tests/c05_closure_regressions.rs`):** Added `round1_review_regressions_divmod_soundness_and_wrapping_ghost_emit` covering `unsound_split_p0` (`a < b`, `d = a - b`, paired `div`/`mod`, false `out.len() == 999999usize`), `signed_divmod_neg` (`a == -5i64 && b == -2i64`), and `wrap_bug` (`wrapping_add`/`wrapping_sub`/`wrapping_mul` assertion text).
+
+Verification on Linux x86-64 (`bx_ysp6rzbp`, `Ubuntu 24.04`, `rustc 1.101.0`, **`Z3 version 4.8.12 - 64 bit`**; zero local Mac builds per `#840`):
+
+```sh
+cargo test --locked --offline -p slime-verify -- --test-threads=1
+cargo clippy --locked --offline -p slime-verify --all-targets -- -D warnings
+cargo build --locked --offline --release -p slime-verify
+target/release/slime test <emitted_wrap_bug_test>
+```
+
+- `c05_closure_regressions`: **5 passed; 0 failed** (`30.69s`, incl. `split_cents`, `ring_overflow_boundary`, and `round1_review_regressions_divmod_soundness_and_wrapping_ghost_emit`).
+- `c05_review_adversarial`: **13 passed; 0 failed** (`0.44s`).
+- `c05_verification_suite`: **5 passed; 0 failed** (`24.89s`).
+- `cargo clippy --locked --offline -p slime-verify --all-targets -- -D warnings`: **0 warnings**.
+- `cargo build --locked --offline --release -p slime-verify`: **succeeded** (`26.53s`).
+- Live `slime test` on emitted `wrap_bug` (`arg_a = 0u64`): emitted `assert ((_out) == ((arg_a).wrapping_add(1u64)))` -> `FAILED (9.94 ms): AssertFailed: assertion failed` (exit 1). Workspace `clippy` and `check_docs_codeblocks.sh` (`95/95`) are unchanged from Round 1 `1d629028` because Round 2 modifies only `crates/slime-verify` and this README. (Both Boat sandboxes were deleted per `#1347` after `task-818` completed, so the optional standalone `u64::MAX` shell replay was not run.)

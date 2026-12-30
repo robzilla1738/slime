@@ -12,6 +12,22 @@ use crate::ir::{AssignTarget, VBinOp, VExpr, VExprKind, VFunction, VPattern, VPr
 use crate::smt::{run_z3_raw, SmtOutcome, Z3RawStatus};
 use crate::types::{FailureKind, Ty, Value};
 
+/// Returns `true` when `f` uses `forall`/`exists`/`sorted` quantifiers (regardless of bitwise ops).
+pub(crate) fn prefers_int_solver_has_quant(f: &VFunction) -> bool {
+    let mut found = false;
+    fn walk_e(e: &VExpr, found: &mut bool) {
+        match &e.kind {
+            VExprKind::Forall { .. } | VExprKind::Exists { .. } | VExprKind::Sorted(_) => *found = true,
+            VExprKind::Binary { lhs, rhs, .. } => { walk_e(lhs, found); walk_e(rhs, found); }
+            VExprKind::Unary { expr, .. } | VExprKind::Old(expr) | VExprKind::Cast { expr, .. } => walk_e(expr, found),
+            _ => {}
+        }
+    }
+    for r in &f.contract.requires { walk_e(r, &mut found); }
+    for e in &f.contract.ensures { walk_e(e, &mut found); }
+    found
+}
+
 /// Returns `true` when `f` combines multiplication and division (or quantified slice specs)
 /// without bitwise ops, where exact range-constrained `Int` avoids `QF_BV` bit-blast timeouts.
 pub(crate) fn prefers_int_solver(f: &VFunction) -> bool {
@@ -51,6 +67,15 @@ pub(crate) fn prefers_int_solver(f: &VFunction) -> bool {
             VExprKind::EnumLit { payload, .. } => {
                 for pe in payload { walk_expr(pe, f, has_quant); }
             }
+            VExprKind::VecPush { base, value } => {
+                walk_expr(base, f, has_quant);
+                walk_expr(value, f, has_quant);
+            }
+            VExprKind::ProbeDist0 { .. } => {
+                // `probe_dist0` is BV-only.
+                f(VBinOp::BitAnd);
+            }
+            VExprKind::Sum(base) => walk_expr(base, f, has_quant),
             VExprKind::If { cond, then_expr, else_expr } => {
                 walk_expr(cond, f, has_quant); walk_expr(then_expr, f, has_quant); walk_expr(else_expr, f, has_quant);
             }
@@ -97,6 +122,74 @@ pub(crate) fn prefers_int_solver(f: &VFunction) -> bool {
     for s in &f.body { walk_stmt(s, &mut scan_op, &mut has_quant); }
     if let Some(t) = &f.tail { walk_expr(t, &mut scan_op, &mut has_quant); }
     (has_mul && has_div || has_quant) && !has_bit
+}
+
+/// Returns `true` when `f` references unbounded slice `.sum()`.
+pub(crate) fn uses_sum(f: &VFunction) -> bool {
+    let mut found = false;
+    fn walk(e: &VExpr, out: &mut bool) {
+        match &e.kind {
+            VExprKind::Sum(_) => *out = true,
+            VExprKind::Binary { lhs, rhs, .. } => { walk(lhs, out); walk(rhs, out); }
+            VExprKind::Unary { expr, .. }
+            | VExprKind::Old(expr)
+            | VExprKind::Cast { expr, .. }
+            | VExprKind::IsSome(expr)
+            | VExprKind::IsNone(expr)
+            | VExprKind::IsOk(expr)
+            | VExprKind::IsErr(expr)
+            | VExprKind::OptionSome(expr)
+            | VExprKind::ResultOk(expr)
+            | VExprKind::ResultErr(expr)
+            | VExprKind::Unwrap(expr)
+            | VExprKind::Len(expr)
+            | VExprKind::IsEmpty(expr)
+            | VExprKind::Field { base: expr, .. } => walk(expr, out),
+            VExprKind::If { cond, then_expr, else_expr } => {
+                walk(cond, out);
+                walk(then_expr, out);
+                walk(else_expr, out);
+            }
+            VExprKind::VecPush { base, value } => { walk(base, out); walk(value, out); }
+            VExprKind::Forall { lo, hi, body, .. } | VExprKind::Exists { lo, hi, body, .. } => {
+                walk(lo, out);
+                walk(hi, out);
+                walk(body, out);
+            }
+            _ => {}
+        }
+    }
+    fn walk_stmt(s: &VStmt, out: &mut bool) {
+        match s {
+            VStmt::Let { init, .. } => walk(init, out),
+            VStmt::Assign { value, .. } => walk(value, out),
+            VStmt::If { cond, then_body, else_body } => {
+                walk(cond, out);
+                for x in then_body { walk_stmt(x, out); }
+                for x in else_body { walk_stmt(x, out); }
+            }
+            VStmt::While { cond, invariants, decreases, body } => {
+                walk(cond, out);
+                for i in invariants { walk(i, out); }
+                if let Some(d) = decreases { walk(d, out); }
+                for x in body { walk_stmt(x, out); }
+            }
+            VStmt::ForRange { start, end, invariants, decreases, body, .. } => {
+                walk(start, out);
+                walk(end, out);
+                for i in invariants { walk(i, out); }
+                if let Some(d) = decreases { walk(d, out); }
+                for x in body { walk_stmt(x, out); }
+            }
+            VStmt::Return(Some(e)) | VStmt::Assert(e) | VStmt::Expr(e) => walk(e, out),
+            _ => {}
+        }
+    }
+    for r in &f.contract.requires { walk(r, &mut found); }
+    for e in &f.contract.ensures { walk(e, &mut found); }
+    for s in &f.body { walk_stmt(s, &mut found); }
+    if let Some(t) = &f.tail { walk(t, &mut found); }
+    found
 }
 
 /// Returns `true` when `f` references `dec_val` ghost predicates (`dec_fits_u64`/`dec_eq`/`dec_le`/etc.).
@@ -203,17 +296,34 @@ pub(crate) fn verify_with_smt_int(
             }
         }
     }
+    let main_cap = if uses_sum(&program.target) {
+        timeout_ms.min(800)
+    } else {
+        timeout_ms
+    };
     let script = q.render(&q.vcs);
-    match run_z3_raw(z3_path, &script, timeout_ms) {
+    match run_z3_raw(z3_path, &script, main_cap) {
         Z3RawStatus::Unsat => {
             let vacuous = if q.preconds.is_empty() {
                 false
             } else {
                 let vac_script = q.render_vacuity();
-                matches!(
-                    run_z3_raw(z3_path, &vac_script, timeout_ms.min(2_000)),
-                    Z3RawStatus::Unsat
-                )
+                match run_z3_raw(z3_path, &vac_script, timeout_ms.min(2_000)) {
+                    Z3RawStatus::Unsat => true,
+                    Z3RawStatus::Sat => false,
+                    Z3RawStatus::Timeout => {
+                        return Some(SmtOutcome::Timeout {
+                            limit_ms: timeout_ms,
+                            query: vac_script,
+                        });
+                    }
+                    Z3RawStatus::Unknown(reason) => {
+                        return Some(SmtOutcome::Unknown {
+                            reason: format!("vacuity check unknown: {reason}"),
+                            query: vac_script,
+                        });
+                    }
+                }
             };
             Some(SmtOutcome::Proved {
                 vacuous_precondition: vacuous,
@@ -228,15 +338,447 @@ pub(crate) fn verify_with_smt_int(
                 query: script,
             })
         }
-        Z3RawStatus::Timeout => Some(SmtOutcome::Timeout {
-            limit_ms: timeout_ms,
-            query: script,
-        }),
-        Z3RawStatus::Unknown(reason) => Some(SmtOutcome::Unknown {
-            reason,
-            query: script,
-        }),
+        Z3RawStatus::Unknown(reason) => {
+            if let Some(proved_or_err) = verify_vcs_individually(&q, z3_path, timeout_ms) {
+                return Some(proved_or_err);
+            }
+            Some(SmtOutcome::Unknown {
+                reason,
+                query: script,
+            })
+        }
+        Z3RawStatus::Timeout => {
+            if let Some(proved_or_err) = verify_vcs_individually(&q, z3_path, timeout_ms) {
+                return Some(proved_or_err);
+            }
+            Some(SmtOutcome::Timeout {
+                limit_ms: timeout_ms,
+                query: script,
+            })
+        }
     }
+}
+
+fn verify_vcs_individually(
+    q: &Query,
+    z3_path: &str,
+    timeout_ms: u64,
+) -> Option<SmtOutcome> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let rem_ms = || deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+    if q.vcs.is_empty() {
+        return None;
+    }
+
+    // Build a strictly weaker quantifier-free context (drops `forall`/`exists`/`slice_sum`/`dec_val`).
+    let mut qf_decls = Vec::new();
+    for d in &q.decls {
+        if !d.contains("slice_sum") && !d.contains("dec_val") {
+            qf_decls.push(d.clone());
+        }
+    }
+    let mut qf_axioms = Vec::new();
+    for a in &q.axioms {
+        if !a.contains("forall") && !a.contains("exists") && !a.contains("slice_sum") && !a.contains("dec_val") {
+            qf_axioms.push(a.clone());
+        }
+    }
+    let qf_pres: Vec<String> = q
+        .preconds
+        .iter()
+        .filter(|p| !p.contains("forall") && !p.contains("exists") && !p.contains("slice_sum") && !p.contains("dec_val"))
+        .cloned()
+        .collect();
+
+    // Extract Euclidean div/mod ground identities (`a == b * (a div b) + (a mod b)`) from let bindings.
+    let mut divs: Vec<(String, String, String)> = Vec::new();
+    let mut mods: Vec<(String, String, String)> = Vec::new();
+    for a in &q.axioms {
+        if let Some((name, a_e, b_e)) = parse_def_binop(a, "div") {
+            divs.push((name, a_e, b_e));
+        }
+        if let Some((name, a_e, b_e)) = parse_def_binop(a, "mod") {
+            mods.push((name, a_e, b_e));
+        }
+    }
+    // Keep the unmutated QF axioms for vacuity checking; only inject Euclidean identities
+    // guarded by `ae >= 0 && be > 0` (exact for truncated-toward-zero div/mod without ever
+    // contradicting negative divisors or negative dividends).
+    let orig_qf_axioms = qf_axioms.clone();
+    let mut replaced_divmod: BTreeSet<String> = BTreeSet::new();
+    for (qn, ae, be) in &divs {
+        for (rn, ae2, be2) in &mods {
+            if ae == ae2 && be == be2 {
+                qf_axioms.push(format!(
+                    "(=> (and (>= {ae} 0) (> {be} 0)) (and (= {ae} (+ (* {be} {qn}) {rn})) (>= {rn} 0) (< {rn} {be})))"
+                ));
+                replaced_divmod.insert(qn.clone());
+                replaced_divmod.insert(rn.clone());
+            }
+        }
+    }
+    // Dropping `(div ...)`/`(mod ...)` once the equivalent Euclidean identity is asserted
+    // eliminates Z3 4.8.12 nonlinear `div`/`mod` timeouts (strictly weaker outside `ae >= 0, be > 0`).
+    let qf_axioms_clean: Vec<String> = qf_axioms
+        .iter()
+        .filter(|a| {
+            !parse_def_binop(a, "div").is_some_and(|(n, _, _)| replaced_divmod.contains(&n))
+                && !parse_def_binop(a, "mod").is_some_and(|(n, _, _)| replaced_divmod.contains(&n))
+        })
+        .cloned()
+        .collect();
+
+    // Index proved equality siblings `(hyp, sum_term) -> rhs` for sound Cut substitution on Sum overflow VCs.
+    let mut sum_eq_siblings: Vec<(String, String, String)> = Vec::new();
+    for (_, _, formula) in &q.vcs {
+        if let Some((hyp, s_term, rhs)) = parse_imp_sum_eq(formula) {
+            sum_eq_siblings.push((hyp, s_term, rhs));
+        }
+    }
+    let mut proved_sum_eqs: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut pending_sum_ovf: Vec<(usize, String, String, String, String)> = Vec::new();
+
+    for (idx, (_, _, formula)) in q.vcs.iter().enumerate() {
+        let budget = rem_ms();
+        if budget == 0 {
+            return Some(SmtOutcome::Timeout {
+                limit_ms: timeout_ms,
+                query: q.render(&q.vcs),
+            });
+        }
+        // Defer Sum overflow VCs whose sibling equality can be proved first (Cut rule).
+        if let Some((hyp, s_term, lo, hi)) = parse_imp_range(formula) {
+            if s_term.contains("slice_sum")
+                && sum_eq_siblings
+                    .iter()
+                    .any(|(eh, es, _)| es == &s_term && hyp_contains_all(&hyp, eh))
+            {
+                pending_sum_ovf.push((idx, hyp, s_term, lo, hi));
+                continue;
+            }
+        }
+
+        // First try pure QF-NIA (weakening antecedent conjuncts mentioning quantifiers/ghost fns).
+        if let Some(weak_form) = weaken_imp_qf(formula) {
+            if !weak_form.contains("slice_sum")
+                && !weak_form.contains("dec_val")
+                && !weak_form.contains("forall")
+                && !weak_form.contains("exists")
+            {
+                let qf_script = render_custom(&qf_decls, &qf_axioms_clean, &qf_pres, &weak_form);
+                if matches!(run_z3_raw(z3_path, &qf_script, budget.min(6_000)), Z3RawStatus::Unsat) {
+                    continue;
+                }
+            }
+        }
+
+        let b2 = rem_ms();
+        if b2 == 0 {
+            return Some(SmtOutcome::Timeout {
+                limit_ms: timeout_ms,
+                query: q.render(&q.vcs),
+            });
+        }
+        let one_script = q.render(std::slice::from_ref(&q.vcs[idx]));
+        match run_z3_raw(z3_path, &one_script, b2.min(6_000)) {
+            Z3RawStatus::Unsat => {
+                if let Some((hyp, s_term, rhs)) = parse_imp_sum_eq(formula) {
+                    proved_sum_eqs.insert((hyp, s_term, rhs));
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    // Resolve deferred Sum overflow VCs using ONLY independently proved equality siblings.
+    for (idx, hyp, s_term, lo, hi) in pending_sum_ovf {
+        let matched_rhs = proved_sum_eqs
+            .iter()
+            .find(|(eh, es, _)| es == &s_term && hyp_contains_all(&hyp, eh))
+            .map(|(_, _, rhs)| rhs.clone());
+        let rhs = matched_rhs?;
+        let subst = format!("(=> {hyp} (and (>= {rhs} {lo}) (<= {rhs} {hi})))");
+        let budget = rem_ms();
+        if budget == 0 {
+            return Some(SmtOutcome::Timeout {
+                limit_ms: timeout_ms,
+                query: q.render(&q.vcs),
+            });
+        }
+        if let Some(weak_form) = weaken_imp_qf(&subst) {
+            let qf_script = render_custom(&qf_decls, &qf_axioms_clean, &qf_pres, &weak_form);
+            if matches!(run_z3_raw(z3_path, &qf_script, budget.min(6_000)), Z3RawStatus::Unsat) {
+                continue;
+            }
+        }
+        let b2 = rem_ms();
+        if b2 == 0 {
+            return Some(SmtOutcome::Timeout {
+                limit_ms: timeout_ms,
+                query: q.render(&q.vcs),
+            });
+        }
+        let one_script = q.render(std::slice::from_ref(&q.vcs[idx]));
+        if !matches!(run_z3_raw(z3_path, &one_script, b2.min(6_000)), Z3RawStatus::Unsat) {
+            return None;
+        }
+    }
+
+    // All VCs independently proved `unsat`; check vacuity honestly.
+    let vacuous = if q.preconds.is_empty() {
+        false
+    } else {
+        let vac_budget = rem_ms().min(2_000);
+        if vac_budget == 0 {
+            return Some(SmtOutcome::Timeout {
+                limit_ms: timeout_ms,
+                query: q.render_vacuity(),
+            });
+        }
+        let vac_script = q.render_vacuity();
+        match run_z3_raw(z3_path, &vac_script, vac_budget) {
+            Z3RawStatus::Unsat => true,
+            Z3RawStatus::Sat => false,
+            Z3RawStatus::Timeout | Z3RawStatus::Unknown(_)
+                if q.preconds.iter().all(|p| {
+                    !p.contains("slice_sum")
+                        && !p.contains("dec_val")
+                        && !p.contains("forall")
+                        && !p.contains("exists")
+                }) =>
+            {
+                // Preconditions do not mention ghost functions or quantifiers;
+                // use unmutated original QF axioms so injected lemmas can never fake vacuity.
+                let qf_vac = render_custom_check(&qf_decls, &orig_qf_axioms, &qf_pres);
+                let b_qf = rem_ms().min(1_500);
+                if b_qf == 0 {
+                    return Some(SmtOutcome::Timeout {
+                        limit_ms: timeout_ms,
+                        query: vac_script,
+                    });
+                }
+                match run_z3_raw(z3_path, &qf_vac, b_qf) {
+                    Z3RawStatus::Unsat => true,
+                    Z3RawStatus::Sat => false,
+                    Z3RawStatus::Timeout => {
+                        return Some(SmtOutcome::Timeout {
+                            limit_ms: timeout_ms,
+                            query: qf_vac,
+                        });
+                    }
+                    Z3RawStatus::Unknown(reason) => {
+                        return Some(SmtOutcome::Unknown {
+                            reason: format!("vacuity check unknown: {reason}"),
+                            query: qf_vac,
+                        });
+                    }
+                }
+            }
+            Z3RawStatus::Timeout => {
+                return Some(SmtOutcome::Timeout {
+                    limit_ms: timeout_ms,
+                    query: vac_script,
+                });
+            }
+            Z3RawStatus::Unknown(reason) => {
+                return Some(SmtOutcome::Unknown {
+                    reason: format!("vacuity check unknown: {reason}"),
+                    query: vac_script,
+                });
+            }
+        }
+    };
+    Some(SmtOutcome::Proved {
+        vacuous_precondition: vacuous,
+        termination_proved: q.all_loops_terminate,
+        query: q.render(&q.vcs),
+    })
+}
+
+fn render_custom_check(decls: &[String], axioms: &[String], pres: &[String]) -> String {
+    let mut s = String::from("(set-logic ALL)\n");
+    for d in decls {
+        s.push_str(d);
+        s.push('\n');
+    }
+    for a in axioms {
+        s.push_str("(assert ");
+        s.push_str(a);
+        s.push_str(")\n");
+    }
+    for p in pres {
+        s.push_str("(assert ");
+        s.push_str(p);
+        s.push_str(")\n");
+    }
+    s.push_str("(check-sat)\n");
+    s
+}
+
+fn render_custom(decls: &[String], axioms: &[String], pres: &[String], formula: &str) -> String {
+    let mut s = String::from("(set-logic ALL)\n");
+    for d in decls {
+        s.push_str(d);
+        s.push('\n');
+    }
+    for a in axioms {
+        s.push_str("(assert ");
+        s.push_str(a);
+        s.push_str(")\n");
+    }
+    for p in pres {
+        s.push_str("(assert ");
+        s.push_str(p);
+        s.push_str(")\n");
+    }
+    s.push_str(&format!("(assert (not {formula}))\n(check-sat)\n"));
+    s
+}
+
+fn split_top_sexps(inner: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '(' => {
+                if depth == 0 && start.is_none() {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if let Some(st) = start.take() {
+                        out.push(inner[st..=i].to_owned());
+                    }
+                }
+            }
+            c if c.is_whitespace() => {
+                if depth == 0 {
+                    if let Some(st) = start.take() {
+                        out.push(inner[st..i].to_owned());
+                    }
+                }
+            }
+            _ => {
+                if depth == 0 && start.is_none() {
+                    start = Some(i);
+                }
+            }
+        }
+    }
+    if let Some(st) = start {
+        out.push(inner[st..].to_owned());
+    }
+    out
+}
+
+fn strip_outer_call(s: &str, head: &str) -> Option<Vec<String>> {
+    let trimmed = s.trim();
+    let inner = trimmed.strip_prefix('(')?.strip_suffix(')')?;
+    let rest = inner.strip_prefix(head)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(split_top_sexps(rest))
+}
+
+fn parse_def_binop(axiom: &str, op: &str) -> Option<(String, String, String)> {
+    let eq_args = strip_outer_call(axiom, "=")?;
+    if eq_args.len() != 2 {
+        return None;
+    }
+    let bargs = strip_outer_call(&eq_args[1], op)?;
+    if bargs.len() != 2 {
+        return None;
+    }
+    Some((eq_args[0].clone(), bargs[0].clone(), bargs[1].clone()))
+}
+
+fn unwrap_imps(formula: &str) -> (Vec<String>, String) {
+    let mut hyps = Vec::new();
+    let mut cur = formula.to_owned();
+    while let Some(args) = strip_outer_call(&cur, "=>") {
+        if args.len() != 2 {
+            break;
+        }
+        flatten_and(&args[0], &mut hyps);
+        cur = args[1].clone();
+    }
+    (hyps, cur)
+}
+
+fn join_and(parts: &[String]) -> String {
+    if parts.is_empty() {
+        "true".to_owned()
+    } else if parts.len() == 1 {
+        parts[0].clone()
+    } else {
+        format!("(and {})", parts.join(" "))
+    }
+}
+
+fn parse_imp_sum_eq(formula: &str) -> Option<(String, String, String)> {
+    let (hyps, concl) = unwrap_imps(formula);
+    let eq = strip_outer_call(&concl, "=")?;
+    if eq.len() != 2 {
+        return None;
+    }
+    let hyp = join_and(&hyps);
+    if eq[0].contains("slice_sum") {
+        Some((hyp, eq[0].clone(), eq[1].clone()))
+    } else if eq[1].contains("slice_sum") {
+        Some((hyp, eq[1].clone(), eq[0].clone()))
+    } else {
+        None
+    }
+}
+
+fn parse_imp_range(formula: &str) -> Option<(String, String, String, String)> {
+    let (hyps, concl) = unwrap_imps(formula);
+    let conj = strip_outer_call(&concl, "and")?;
+    if conj.len() != 2 {
+        return None;
+    }
+    let ge = strip_outer_call(&conj[0], ">=")?;
+    let le = strip_outer_call(&conj[1], "<=")?;
+    if ge.len() == 2 && le.len() == 2 && ge[0] == le[0] {
+        Some((join_and(&hyps), ge[0].clone(), ge[1].clone(), le[1].clone()))
+    } else {
+        None
+    }
+}
+
+fn flatten_and(expr: &str, out: &mut Vec<String>) {
+    if let Some(parts) = strip_outer_call(expr, "and") {
+        for p in parts {
+            flatten_and(&p, out);
+        }
+    } else {
+        out.push(expr.to_owned());
+    }
+}
+
+fn hyp_contains_all(sup: &str, sub: &str) -> bool {
+    let mut sup_parts = Vec::new();
+    let mut sub_parts = Vec::new();
+    flatten_and(sup, &mut sup_parts);
+    flatten_and(sub, &mut sub_parts);
+    sub_parts.iter().all(|sp| sup_parts.contains(sp))
+}
+
+fn weaken_imp_qf(formula: &str) -> Option<String> {
+    let (hyps, concl) = unwrap_imps(formula);
+    if hyps.is_empty() {
+        return Some(formula.to_owned());
+    }
+    let kept: Vec<String> = hyps
+        .into_iter()
+        .filter(|p| !p.contains("slice_sum") && !p.contains("dec_val") && !p.contains("forall") && !p.contains("exists"))
+        .collect();
+    Some(imp(&join_and(&kept), &concl))
 }
 
 #[derive(Clone)]
@@ -361,6 +903,7 @@ struct IntEnc<'a> {
     decls: Vec<String>,
     axioms: Vec<String>,
     dec_emitted: bool,
+    sum_emitted: bool,
     preconds: Vec<String>,
     pre_traps: Vec<(FailureKind, String, String)>,
     vcs: Vec<(FailureKind, String, String)>,
@@ -375,11 +918,31 @@ impl<'a> IntEnc<'a> {
             decls: Vec::new(),
             axioms: Vec::new(),
             dec_emitted: false,
+            sum_emitted: false,
             preconds: Vec::new(),
             pre_traps: Vec::new(),
             vcs: Vec::new(),
             all_loops_terminate: true,
         }
+    }
+
+    fn emit_sum_axioms(&mut self) {
+        if self.sum_emitted {
+            return;
+        }
+        self.sum_emitted = true;
+        self.decls
+            .push("(declare-fun slice_sum ((Array Int Int) Int Int) Int)".to_owned());
+        self.axioms.push(
+            "(forall ((a (Array Int Int)) (s Int)) (! (= (slice_sum a s s) 0) :pattern ((slice_sum a s s))))".to_owned(),
+        );
+        self.axioms.push(
+            "(forall ((a (Array Int Int)) (s Int) (e Int)) (! (=> (<= s e) (= (slice_sum a s (+ e 1)) (+ (slice_sum a s e) (select a e)))) :pattern ((slice_sum a s (+ e 1)))))".to_owned(),
+        );
+        // Frame axiom: updating an index outside `[s, e)` preserves `slice_sum(a, s, e)`.
+        self.axioms.push(
+            "(forall ((a (Array Int Int)) (i Int) (v Int) (s Int) (e Int)) (! (=> (or (< i s) (>= i e)) (= (slice_sum (store a i v) s e) (slice_sum a s e))) :pattern ((slice_sum (store a i v) s e))))".to_owned(),
+        );
     }
 
     fn fresh(&mut self, p: &str) -> String {
@@ -433,6 +996,10 @@ impl<'a> IntEnc<'a> {
         // Inductive monotonicity lemma: non-negative decimal prefix never shrinks when ASCII digits are appended.
         self.axioms.push(
             "(forall ((a (Array Int Int)) (s Int) (k Int) (m Int)) (! (=> (and (<= s k) (<= k m) (>= (dec_val a s k) 0) (forall ((j Int)) (! (=> (and (<= k j) (< j m)) (and (>= (select a j) 48) (<= (select a j) 57))) :pattern ((select a j))))) (<= (dec_val a s k) (dec_val a s m))) :pattern ((dec_val a s k) (dec_val a s m))))".to_owned(),
+        );
+        // One-step monotonicity corollary: exposes `10 * dec_val(s, k) + d <= dec_val(s, m)` without requiring `dec_val(s, k+1)` to appear as a ground term.
+        self.axioms.push(
+            "(forall ((a (Array Int Int)) (s Int) (k Int) (m Int)) (! (=> (and (<= s k) (< k m) (>= (dec_val a s k) 0) (forall ((j Int)) (! (=> (and (<= k j) (< j m)) (and (>= (select a j) 48) (<= (select a j) 57))) :pattern ((select a j))))) (<= (+ (* 10 (dec_val a s k)) (- (select a k) 48)) (dec_val a s m))) :pattern ((dec_val a s k) (dec_val a s m))))".to_owned(),
         );
     }
 
@@ -621,16 +1188,60 @@ impl<'a> IntEnc<'a> {
         res
     }
 
+    fn bind_sym(&mut self, sym: Sym, ty: &Ty, hint: &str) -> Sym {
+        match (sym, ty) {
+            (Sym::Scalar(s), Ty::Int { .. })
+                if s.len() > 24 || s.contains("(div ") || s.contains("(mod ") =>
+            {
+                let name = self.fresh(hint);
+                self.decls.push(format!("(declare-const {name} Int)"));
+                self.axioms.push(format!("(= {name} {s})"));
+                Sym::Scalar(name)
+            }
+            (Sym::Scalar(s), Ty::Bool) if s.len() > 48 => {
+                let name = self.fresh(hint);
+                self.decls.push(format!("(declare-const {name} Bool)"));
+                self.axioms.push(format!("(= {name} {s})"));
+                Sym::Scalar(name)
+            }
+            (Sym::Slice { data, len }, Ty::Slice(_)) => {
+                let data = if data.len() > 48 {
+                    let name = self.fresh(&format!("{hint}_d"));
+                    self.decls.push(format!("(declare-const {name} (Array Int Int))"));
+                    self.axioms.push(format!("(= {name} {data})"));
+                    name
+                } else {
+                    data
+                };
+                let len = if len.len() > 48 {
+                    let name = self.fresh(&format!("{hint}_l"));
+                    self.decls.push(format!("(declare-const {name} Int)"));
+                    self.axioms.push(format!("(= {name} {len})"));
+                    name
+                } else {
+                    len
+                };
+                Sym::Slice { data, len }
+            }
+            (other, _) => other,
+        }
+    }
+
     fn exec_stmt(&mut self, stmt: &VStmt, st: &mut State) -> Result<(), ()> {
         match stmt {
             VStmt::Let { name, ty, init } => {
-                let v = self.enc(init, &st.env, &st.old_env, &st.active)?;
+                let raw = self.enc(init, &st.env, &st.old_env, &st.active)?;
+                let v = self.bind_sym(raw, ty, &format!("let_{name}"));
                 st.env.insert(name.clone(), v);
                 st.var_tys.insert(name.clone(), ty.clone());
                 Ok(())
             }
             VStmt::Assign { target: AssignTarget::Var(name), value } => {
-                let v = self.enc(value, &st.env, &st.old_env, &st.active)?;
+                let raw = self.enc(value, &st.env, &st.old_env, &st.active)?;
+                let v = match st.var_tys.get(name).cloned() {
+                    Some(ty) => self.bind_sym(raw, &ty, &format!("st_{name}")),
+                    None => raw,
+                };
                 st.env.insert(name.clone(), v);
                 Ok(())
             }
@@ -710,7 +1321,10 @@ impl<'a> IntEnc<'a> {
                 let mut inv_h = "true".to_owned();
                 for inv in invariants {
                     let hyp = and_s(&entry_active, &inv_h);
+                    // Trap freedom of invariants is proved inductively at entry and preservation.
+                    let saved = self.vcs.len();
                     let iv = self.enc(inv, &havoc, &st.old_env, &hyp)?.scalar()?;
+                    self.vcs.truncate(saved);
                     inv_h = and_s(&inv_h, &iv);
                 }
                 let guard = self.enc(cond, &havoc, &st.old_env, &and_s(&entry_active, &inv_h))?.scalar()?;
@@ -760,7 +1374,9 @@ impl<'a> IntEnc<'a> {
                 let mut exit_h = "true".to_owned();
                 for inv in invariants {
                     let hyp = and_s(&entry_active, &exit_h);
+                    let saved = self.vcs.len();
                     let iv = self.enc(inv, &exit_env, &st.old_env, &hyp)?.scalar()?;
+                    self.vcs.truncate(saved);
                     exit_h = and_s(&exit_h, &iv);
                 }
                 let exit_g = self.enc(cond, &exit_env, &st.old_env, &and_s(&entry_active, &exit_h))?.scalar()?;
@@ -820,7 +1436,10 @@ impl<'a> IntEnc<'a> {
                 let mut inv_h = "true".to_owned();
                 for inv in invariants {
                     let hyp = and_s(&entry_active, &inv_h);
+                    // Trap freedom of invariants is proved inductively at entry and preservation.
+                    let saved = self.vcs.len();
                     let iv = self.enc(inv, &havoc, &st.old_env, &hyp)?.scalar()?;
+                    self.vcs.truncate(saved);
                     inv_h = and_s(&inv_h, &iv);
                 }
                 let cur_v = havoc.get(var).ok_or(())?.scalar()?;
@@ -887,7 +1506,9 @@ impl<'a> IntEnc<'a> {
                 let mut exit_h = "true".to_owned();
                 for inv in invariants {
                     let hyp = and_s(&entry_active, &exit_h);
+                    let saved = self.vcs.len();
                     let iv = self.enc(inv, &exit_env, &st.old_env, &hyp)?.scalar()?;
+                    self.vcs.truncate(saved);
                     exit_h = and_s(&exit_h, &iv);
                 }
                 let ev = exit_env.get(var).ok_or(())?.scalar()?;
@@ -1020,6 +1641,44 @@ impl<'a> IntEnc<'a> {
                 Sym::Slice { len, .. } => Ok(Sym::Scalar(len)),
                 _ => Err(()),
             },
+            VExprKind::VecNew => Ok(Sym::Slice {
+                data: "((as const (Array Int Int)) 0)".to_owned(),
+                len: "0".to_owned(),
+            }),
+            VExprKind::VecPush { base, value } => {
+                let Sym::Slice { data, len } = self.enc(base, env, old, active)? else {
+                    return Err(());
+                };
+                let val = self.enc(value, env, old, active)?.scalar()?;
+                let ptr_max = Ty::uint(self.prog.ptr_bits.bits()).int_max().ok_or(())?;
+                self.vcs.push((
+                    FailureKind::Overflow,
+                    "Vec.push length may overflow usize".to_owned(),
+                    imp(active, &format!("(< {len} {ptr_max})")),
+                ));
+                Ok(Sym::Slice {
+                    data: format!("(store {data} {len} {val})"),
+                    len: format!("(+ {len} 1)"),
+                })
+            }
+            VExprKind::Sum(base) => {
+                self.emit_sum_axioms();
+                let Sym::Slice { data, len } = self.enc(base, env, old, active)? else {
+                    return Err(());
+                };
+                let lo = expr.ty.int_min().ok_or(())?;
+                let hi = expr.ty.int_max().ok_or(())?;
+                let res = format!("(slice_sum {data} 0 {len})");
+                self.vcs.push((
+                    FailureKind::Overflow,
+                    "slice `.sum()` may overflow target integer range".to_owned(),
+                    imp(
+                        active,
+                        &format!("(and (>= {res} {}) (<= {res} {}))", Self::int_lit(lo), Self::int_lit(hi)),
+                    ),
+                ));
+                Ok(Sym::Scalar(res))
+            }
             VExprKind::Index { base, index } => match self.enc(base, env, old, active)? {
                 Sym::Slice { data, len } => {
                     let i = self.enc(index, env, old, active)?.scalar()?;

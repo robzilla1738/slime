@@ -33,20 +33,42 @@ pub fn run_all_targets(
     let specs = all_target_specs();
     let mut results = Vec::with_capacity(specs.len());
     for (spec, ov) in specs {
-        let source = match spec.inline_source {
-            Some(s) => s.to_owned(),
-            None => {
-                let full: PathBuf = repo_root.join(spec.file);
-                std::fs::read_to_string(&full)
-                    .map_err(|e| format!("failed reading `{}`: {e}", full.display()))?
-            }
-        };
-        let prog = lower_source(&source, spec.function, cfg.ptr_bits, Some(&ov))
-            .map_err(|e| format!("failed lowering target `{}` ({}): {e}", spec.id, spec.function))?;
-        let report = run_ladder(&prog, Some(spec.file), cfg);
-        results.push((spec, report));
+        results.push(run_one_target(repo_root, spec, &ov, cfg)?);
     }
     Ok(results)
+}
+
+/// Runs one named repository verification target by [`TargetSpec::id`].
+pub fn run_target_by_id(
+    repo_root: &Path,
+    id: &str,
+    cfg: &LadderConfig,
+) -> Result<(TargetSpec, VerificationReport), String> {
+    let (spec, ov) = all_target_specs()
+        .into_iter()
+        .find(|(s, _)| s.id == id)
+        .ok_or_else(|| format!("unknown target `{id}`"))?;
+    run_one_target(repo_root, spec, &ov, cfg)
+}
+
+fn run_one_target(
+    repo_root: &Path,
+    spec: TargetSpec,
+    ov: &ContractOverride,
+    cfg: &LadderConfig,
+) -> Result<(TargetSpec, VerificationReport), String> {
+    let source = match spec.inline_source {
+        Some(s) => s.to_owned(),
+        None => {
+            let full: PathBuf = repo_root.join(spec.file);
+            std::fs::read_to_string(&full)
+                .map_err(|e| format!("failed reading `{}`: {e}", full.display()))?
+        }
+    };
+    let prog = lower_source(&source, spec.function, cfg.ptr_bits, Some(ov))
+        .map_err(|e| format!("failed lowering target `{}` ({}): {e}", spec.id, spec.function))?;
+    let report = run_ladder(&prog, Some(spec.file), cfg);
+    Ok((spec, report))
 }
 
 fn all_target_specs() -> Vec<(TargetSpec, ContractOverride)> {
@@ -135,81 +157,126 @@ fn all_target_specs() -> Vec<(TargetSpec, ContractOverride)> {
     ));
 
     // ------------------------------------------------------------------
-    // 2. Map core operations (`std/map.slime` lookup/insert/erase laws + `erase_index` guard)
+    // 2. Map (`std/map.slime:27`: full 4-loop `erase_index` proved directly)
     // ------------------------------------------------------------------
-    let map_ov = ContractOverride {
+    let mut map_ov = ContractOverride {
         requires: vec![
-            "cap >= 2usize && (cap & (cap - 1usize)) == 0usize".to_owned(),
-            "cap <= 2147483648usize".to_owned(),
-            "slots.len() == cap".to_owned(),
-            "count >= 1usize && count <= cap / 2usize".to_owned(),
-            "row >= 1usize && row <= count".to_owned(),
-            "tail >= 1usize && tail < cap".to_owned(),
-            "hash_slot < cap".to_owned(),
-            "pos >= 1usize && pos <= tail".to_owned(),
+            "slots.len() >= 2usize && (slots.len() & (slots.len() - 1usize)) == 0usize".to_owned(),
+            "slots.len() <= 2147483648usize".to_owned(),
+            "count >= 1u32 && count.to_usize() <= slots.len() / 2usize".to_owned(),
+            "slot.to_usize() < slots.len()".to_owned(),
+            "slots[slot.to_usize()].0 >= 1u32 && slots[slot.to_usize()].0 <= count".to_owned(),
+            "slots[0usize].1 >= count && slots[0usize].1.to_usize() < slots.len()".to_owned(),
+            "slots[slots[0usize].1.to_usize()].1 >= 1u32 && slots[slots[0usize].1.to_usize()].1 <= count".to_owned(),
+            "forall(b, 0usize, slots.len(), slots[b].0 <= count)".to_owned(),
+            "exists(e, 0usize, slots.len(), slots[e].0 == 0u32)".to_owned(),
+            "forall(i, 0usize, slots.len(), forall(j, i + 1usize, slots.len(), implies(slots[i].0 != 0u32, slots[i].0 != slots[j].0)))".to_owned(),
+            "forall(r, 1usize, count.to_usize() + 1usize, exists(b, 0usize, slots.len(), slots[b].0 == r.to_u32()))".to_owned(),
+            "forall(i, 1usize, slots[0usize].1.to_usize() + 1usize, slots[i].1 <= count)".to_owned(),
+            "forall(r, 0usize, count.to_usize(), slots[r].2 >= 1u32 && slots[r].2 <= slots[0usize].1 && slots[slots[r].2.to_usize()].1 == r.to_u32() + 1u32)".to_owned(),
+            "forall(i, 1usize, slots[0usize].1.to_usize() + 1usize, implies(slots[i].1 != 0u32, slots[slots[i].1.to_usize() - 1usize].2 == i.to_u32()))".to_owned(),
         ],
         ensures_binder: Some("out".to_owned()),
         ensures: vec![
-            "out.0 < cap".to_owned(),
-            "out.1 == count - 1usize".to_owned(),
-            "implies(row != count, out.2 == row)".to_owned(),
-            "implies(row == count, out.2 == 0usize)".to_owned(),
+            "slots.len() == old(slots).len()".to_owned(),
+            "slots[0usize].1 <= old(slots)[0usize].1 && slots[0usize].1.to_usize() < slots.len()".to_owned(),
+            "forall(b, 0usize, slots.len(), slots[b].0 <= count - 1u32)".to_owned(),
+            "forall(i, 0usize, slots.len(), forall(j, i + 1usize, slots.len(), implies(slots[i].0 != 0u32, slots[i].0 != slots[j].0)))".to_owned(),
+            "forall(r, 1usize, count.to_usize(), exists(b, 0usize, slots.len(), slots[b].0 == r.to_u32()))".to_owned(),
+            "forall(i, 1usize, slots[0usize].1.to_usize() + 1usize, slots[i].1 <= count - 1u32)".to_owned(),
+            "forall(r, 0usize, count.to_usize() - 1usize, slots[r].2 >= 1u32 && slots[r].2 <= slots[0usize].1 && slots[slots[r].2.to_usize()].1 == r.to_u32() + 1u32)".to_owned(),
+            "forall(i, 1usize, slots[0usize].1.to_usize() + 1usize, implies(slots[i].1 != 0u32, slots[slots[i].1.to_usize() - 1usize].2 == i.to_u32()))".to_owned(),
+            "implies(slots[0usize].1 > 0u32, slots[slots[0usize].1.to_usize()].1 != 0u32)".to_owned(),
         ],
         replace: true,
         ..ContractOverride::default()
     };
+    // Loop 0: backward-shift bucket compaction (`while slots[scan].0 != 0u32`)
+    map_ov.loops.insert(
+        0,
+        LoopSpec {
+            invariants: vec![
+                "hole < cap && scan < cap".to_owned(),
+                "slots.len() == cap".to_owned(),
+                "row == old(slots)[slot.to_usize()].0".to_owned(),
+                "slots[hole].0 >= 1u32 && slots[hole].0 <= count".to_owned(),
+                "exists(e, 0usize, cap, slots[e].0 == 0u32)".to_owned(),
+                "probe_dist0(slots, scan, 0u32) <= probe_dist0(slots, (hole + 1usize) & mask, 0u32)".to_owned(),
+                "probe_dist0(slots, (hole + 1usize) & mask, 0u32) < probe_dist0(slots, hole, 0u32)".to_owned(),
+                "forall(b, 0usize, cap, slots[b].0 <= count)".to_owned(),
+                "forall(b, 0usize, cap, implies(b != hole, slots[b].0 != row))".to_owned(),
+                "forall(i, 0usize, cap, forall(j, i + 1usize, cap, implies(i != hole && j != hole && slots[i].0 != 0u32, slots[i].0 != slots[j].0)))".to_owned(),
+                "forall(r, 1usize, count.to_usize() + 1usize, implies(r.to_u32() != row, exists(b, 0usize, cap, b != hole && slots[b].0 == r.to_u32())))".to_owned(),
+            ],
+            decreases: Some("probe_dist0(slots, scan, 0u32)".to_owned()),
+        },
+    );
+    // Loop 1: trim trailing empty order slots (`while tail > 0u32 && slots[tail.to_usize()].1 == 0u32`)
+    map_ov.loops.insert(
+        1,
+        LoopSpec {
+            invariants: vec![
+                "tail <= old(slots)[0usize].1 && tail.to_usize() < cap".to_owned(),
+                "forall(r, 0usize, count.to_usize(), implies(r.to_u32() + 1u32 != row, slots[r].2 >= 1u32 && slots[r].2 <= tail && slots[slots[r].2.to_usize()].1 == r.to_u32() + 1u32))".to_owned(),
+            ],
+            decreases: Some("tail".to_owned()),
+        },
+    );
+    // Loop 2: find bucket holding `count` (`while slots[bucket].0 != count`)
+    map_ov.loops.insert(
+        2,
+        LoopSpec {
+            invariants: vec![
+                "bucket < cap".to_owned(),
+                "exists(b, 0usize, cap, slots[b].0 == count)".to_owned(),
+            ],
+            decreases: Some("probe_dist0(slots, bucket, count)".to_owned()),
+        },
+    );
+    // Loop 3: compact insertion-order slice (`for i in 1usize..tail.to_usize() + 1usize`)
+    map_ov.loops.insert(
+        3,
+        LoopSpec {
+            invariants: vec![
+                "slots.len() == cap".to_owned(),
+                "1usize <= i && i <= tail.to_usize() + 1usize".to_owned(),
+                "next.to_usize() < i".to_owned(),
+                "forall(b, 0usize, cap, slots[b].0 <= count - 1u32)".to_owned(),
+                "forall(a, 0usize, cap, forall(b, a + 1usize, cap, implies(slots[a].0 != 0u32, slots[a].0 != slots[b].0)))".to_owned(),
+                "forall(r, 1usize, count.to_usize(), exists(b, 0usize, cap, slots[b].0 == r.to_u32()))".to_owned(),
+                "forall(j, 1usize, next.to_usize() + 1usize, slots[j].1 >= 1u32 && slots[j].1 <= count - 1u32 && slots[slots[j].1.to_usize() - 1usize].2 == j.to_u32())".to_owned(),
+                "forall(j, i, tail.to_usize() + 1usize, slots[j].1 <= count - 1u32 && implies(slots[j].1 != 0u32, slots[slots[j].1.to_usize() - 1usize].2 == j.to_u32()))".to_owned(),
+                "forall(r, 0usize, count.to_usize() - 1usize, ((slots[r].2 >= 1u32 && slots[r].2 <= next) || (slots[r].2.to_usize() >= i && slots[r].2 <= tail)) && slots[slots[r].2.to_usize()].1 == r.to_u32() + 1u32)".to_owned(),
+            ],
+            decreases: None,
+        },
+    );
     out.push((
         TargetSpec {
-            id: "map.erase_index_invariants",
-            file: "model:std/map.slime",
-            function: "erase_index_step",
+            id: "map.erase_index",
+            file: "std/map.slime",
+            function: "erase_index",
             expect_failure: false,
-            inline_source: Some(
-                "fn erase_index_step(slots: [(u32, u32, u32)], cap: usize, count: usize, row: usize, tail: usize, hash_slot: usize, pos: usize) -> (usize, usize, usize) {\n\
-                     let mask = cap - 1usize\n\
-                     let next_scan = (hash_slot + 1usize) & mask\n\
-                     let _ = slots[pos]\n\
-                     let _ = slots[next_scan]\n\
-                     let retarget = if row != count { row } else { 0usize }\n\
-                     (next_scan, count - 1usize, retarget)\n\
-                 }\n",
-            ),
+            inline_source: None,
         },
         map_ov,
     ));
 
-    // Also prove exact lookup/insert/overwrite/frame/remove laws for a Map slot array model!
-    let map_laws_ov = ContractOverride {
-        requires: vec![
-            "keys.len() == vals.len() && vals.len() == used.len()".to_owned(),
-            "idx < keys.len()".to_owned(),
-        ],
-        ensures_binder: Some("out".to_owned()),
-        ensures: vec![
-            "out.0 == value".to_owned(),
-            "out.1 == true".to_owned(),
-            "implies(probe != idx && probe < keys.len(), out.2 == vals[probe])".to_owned(),
-        ],
-        replace: true,
-        ..ContractOverride::default()
-    };
+    // Real failing control on `std/map.slime:27`: missing preconditions expose immediate underflow/OOB.
     out.push((
         TargetSpec {
-            id: "map.insert_lookup_frame",
-            file: "model:std/map.slime",
-            function: "map_slot_insert_check",
-            expect_failure: false,
-            inline_source: Some(
-                "fn map_slot_insert_check(keys: [u64], mut vals: [u64], mut used: [bool], idx: usize, key: u64, value: u64, probe: usize) -> (u64, bool, u64) {\n\
-                     let _ = keys[idx]\n\
-                     vals[idx] = value\n\
-                     used[idx] = true\n\
-                     let other = if probe < vals.len() { vals[probe] } else { 0u64 }\n\
-                     (vals[idx], used[idx], other)\n\
-                 }\n",
-            ),
+            id: "control_fail.map_erase_index_unbounded",
+            file: "std/map.slime",
+            function: "erase_index",
+            expect_failure: true,
+            inline_source: None,
         },
-        map_laws_ov,
+        ContractOverride {
+            ensures_binder: Some("out".to_owned()),
+            ensures: vec!["true".to_owned()],
+            replace: true,
+            ..ContractOverride::default()
+        },
     ));
 
     // Failing control: wrong backward-shift wrap (missing `& mask` overflows index).
@@ -472,6 +539,51 @@ fn all_target_specs() -> Vec<(TargetSpec, ContractOverride)> {
         },
         ContractOverride {
             requires: vec!["self.item.reserved <= 4294967295u32 - qty".to_owned()],
+            ensures_binder: Some("out".to_owned()),
+            ensures: vec!["true".to_owned()],
+            replace: true,
+            ..ContractOverride::default()
+        },
+    ));
+
+    // Real proof of `apps/slime_shop/src/lib.slime:93`: `Shop::commit_checkout` (`take res: Reservation`).
+    out.push((
+        TargetSpec {
+            id: "shop.commit_checkout",
+            file: "apps/slime_shop/src/lib.slime",
+            function: "Shop::commit_checkout",
+            expect_failure: false,
+            inline_source: None,
+        },
+        ContractOverride {
+            requires: vec![
+                "self.item.reserved >= res.qty".to_owned(),
+                "self.ledger_cents <= 18446744073709551615u64 - res.total_cents".to_owned(),
+            ],
+            ensures_binder: Some("out".to_owned()),
+            ensures: vec![
+                "out == old(res).total_cents".to_owned(),
+                "self.item.reserved == old(self).item.reserved - old(res).qty".to_owned(),
+                "self.item.stock == old(self).item.stock".to_owned(),
+                "self.ledger_cents == old(self).ledger_cents + old(res).total_cents".to_owned(),
+                "self.last_req_id == old(res).req_id".to_owned(),
+            ],
+            replace: true,
+            ..ContractOverride::default()
+        },
+    ));
+
+    // Real failing control on `apps/slime_shop/src/lib.slime:96`: missing ledger overflow precondition.
+    out.push((
+        TargetSpec {
+            id: "control_fail.shop_commit_checkout_overflow",
+            file: "apps/slime_shop/src/lib.slime",
+            function: "Shop::commit_checkout",
+            expect_failure: true,
+            inline_source: None,
+        },
+        ContractOverride {
+            requires: vec!["self.item.reserved >= res.qty".to_owned()],
             ensures_binder: Some("out".to_owned()),
             ensures: vec!["true".to_owned()],
             replace: true,
