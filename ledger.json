@@ -511,6 +511,32 @@
    "since": "2026-12-30T10:55:58Z",
    "until": "2026-12-30T22:55:58Z"
   },
+  "L11": {
+   "agent": "l11-builder",
+   "branch": "v0.1.0/work/L11-make-allocation-an-explicit-choice",
+   "since": "2026-12-30T10:58:28Z",
+   "until": "2026-12-30T22:58:28Z",
+   "writes": [
+    "crates/slime-db/src/costs.rs",
+    "crates/slime-interop/src/cost_report.rs",
+    "crates/slime-llvm/src/ops/rvalue.rs",
+    "crates/slime-llvm/src/runtime/allocator.rs",
+    "crates/slime-llvm/src/runtime/buffer.rs",
+    "crates/slime-llvm/src/runtime/columns.rs",
+    "crates/slime-llvm/src/runtime/tables.rs",
+    "crates/slime-mir/src/passes/no_alloc/mod.rs",
+    "crates/slime-vm/src/value.rs",
+    "docs/spec/02-memory-and-tables.md",
+    "runtime/slime-rt-bindings/src/lib.slime",
+    "runtime/slime-rt-c/parts/slime_rt/04_bump_allocator.inc",
+    "runtime/slime-rt-c/parts/slime_rt/05_heap_allocator.inc",
+    "runtime/slime-rt-c/parts/slime_rt/06_memory_resources.inc",
+    "runtime/slime-rt-c/slime_rt.c",
+    "runtime/slime-rt-c/slime_rt.h",
+    "runtime/slime-rt-c/test_slime_rt.c",
+    "runtime/slime_runtime_contracts.h"
+   ]
+  },
   "P02": {
    "agent": "p02-builder",
    "branch": "v0.1.0/work/P02-make-packages-safe-to-adopt",
