@@ -17,6 +17,7 @@ mod parser;
 pub mod token;
 
 pub use fmt_spec::{FormatAlign, FormatRadix, FormatSpec};
+pub use forms::cleanup;
 
 /// Language edition controlling backward-compatible syntax and diagnostic rules.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]

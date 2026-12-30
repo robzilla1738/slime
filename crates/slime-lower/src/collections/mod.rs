@@ -879,6 +879,16 @@ impl OrderedIndex {
             b.fork(vacant.clone(), add, update, s);
             b.cur_block = update;
             let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
+            if slime_mir::cleanup::type_has_user_drop(&ctx.module, &ctx.module.user_drops, &keys.elem) {
+                if let Operand::Copy(p) | Operand::Move(p) = keys.get(ctx, b, i.clone(), s) {
+                    b.emit(Statement::Drop { place: p, span: s });
+                }
+            }
+            if slime_mir::cleanup::type_has_user_drop(&ctx.module, &ctx.module.user_drops, &self.rows.elem) {
+                if let Operand::Copy(p) | Operand::Move(p) = self.rows.get(ctx, b, i.clone(), s) {
+                    b.emit(Statement::Drop { place: p, span: s });
+                }
+            }
             keys.set(b, i.clone(), key.clone(), s);
             self.rows.set(b, i, val.clone(), s);
             b.jumps(done);
@@ -903,6 +913,11 @@ impl OrderedIndex {
             b.fork(vacant.clone(), add, update, s);
             b.cur_block = update;
             let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
+            if slime_mir::cleanup::type_has_user_drop(&ctx.module, &ctx.module.user_drops, &self.rows.elem) {
+                if let Operand::Copy(p) | Operand::Move(p) = self.rows.get(ctx, b, i.clone(), s) {
+                    b.emit(Statement::Drop { place: p, span: s });
+                }
+            }
             self.rows.set(b, i, row.clone(), s);
             b.jumps(done);
             b.cur_block = add;

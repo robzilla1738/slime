@@ -33,6 +33,10 @@ pub enum StoreError {
     CommitUncertain(String),
     /// Stored schema version did not match expected version.
     SchemaMismatch(String),
+    /// Bounded pool/queue capacity saturated (load shedding / HTTP 429 equivalent).
+    Overloaded(String),
+    /// Bounded wait deadline expired before acquiring a pool lease (HTTP 504 equivalent).
+    Timeout(String),
 }
 
 impl fmt::Display for StoreError {
@@ -45,6 +49,8 @@ impl fmt::Display for StoreError {
             Self::DuplicateKey(m) => write!(f, "store duplicate key: {m}"),
             Self::CommitUncertain(m) => write!(f, "store commit outcome uncertain: {m}"),
             Self::SchemaMismatch(m) => write!(f, "store schema mismatch: {m}"),
+            Self::Overloaded(m) => write!(f, "store overloaded: {m}"),
+            Self::Timeout(m) => write!(f, "store timeout: {m}"),
         }
     }
 }
@@ -296,10 +302,11 @@ impl StoreFs for OsStoreFs {
             .append(true)
             .open(&path)
             .map_err(map_io_err)?;
-        f.write_all(data).map_err(map_io_err)?;
         if !existed {
+            // Persist the directory entry immediately even if the subsequent write fails partially.
             self.sync_dir()?;
         }
+        f.write_all(data).map_err(map_io_err)?;
         Ok(())
     }
 
@@ -374,12 +381,59 @@ pub struct MemStoreFs {
     pub fail_next_truncate: bool,
     /// If true, next `write_atomic` fails with [`StoreError::NoSpace`].
     pub fail_next_atomic: bool,
+    /// If true, records crash-cut disk images at every physical write/sync/rename/truncate step.
+    pub record_cuts: bool,
+    cut_states: Vec<MemStoreFs>,
 }
 
 impl MemStoreFs {
     /// Creates an empty in-memory store filesystem.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Captures durable `committed` disk state with an optional torn unsynced WAL prefix or orphan tmp file.
+    fn capture_cut(&mut self, wal_override: Option<Vec<u8>>, orphan_tmp: Option<(String, Vec<u8>)>) {
+        if !self.record_cuts {
+            return;
+        }
+        let mut disk = self.committed.clone();
+        if let Some(wal) = wal_override {
+            disk.insert("wal.log".to_owned(), wal);
+        }
+        if let Some((tname, tbytes)) = orphan_tmp {
+            disk.insert(tname, tbytes);
+        }
+        self.cut_states.push(Self {
+            committed: disk.clone(),
+            pending: disk,
+            enospc_partial_bytes: None,
+            fail_next_sync: false,
+            fail_next_truncate: false,
+            fail_next_atomic: false,
+            record_cuts: false,
+            cut_states: Vec::new(),
+        });
+    }
+
+    /// Drains all simulated power-cut disk images captured since the last call.
+    pub fn take_cut_states(&mut self) -> Vec<MemStoreFs> {
+        std::mem::take(&mut self.cut_states)
+    }
+
+    /// Removes any orphan temporary files matching `.*.tmp` (simulating `OsStoreFs::open` cleanup).
+    pub fn cleanup_orphan_temps(&mut self) -> Vec<String> {
+        let keys: Vec<String> = self
+            .pending
+            .keys()
+            .filter(|k| k.starts_with('.') && k.ends_with(".tmp"))
+            .cloned()
+            .collect();
+        for k in &keys {
+            self.pending.remove(k);
+            self.committed.remove(k);
+        }
+        keys
     }
 
     /// Simulates immediate `SIGKILL` / power loss: drops all unsynced writes and optionally
@@ -457,22 +511,56 @@ impl StoreFs for MemStoreFs {
                 .entry(name.to_owned())
                 .or_default()
                 .extend_from_slice(&data[..take]);
+            if self.record_cuts && name == "wal.log" {
+                let w = self.pending.get(name).cloned().unwrap_or_default();
+                self.capture_cut(Some(w), None);
+            }
             return Err(StoreError::NoSpace("simulated ENOSPC on append".into()));
         }
         self.pending
             .entry(name.to_owned())
             .or_default()
             .extend_from_slice(data);
+        if self.record_cuts && name == "wal.log" && !data.is_empty() {
+            let base_len = self.committed.get(name).map_or(0, Vec::len);
+            let full = self.pending.get(name).cloned().unwrap_or_default();
+            // Capture pre-write, torn-byte prefix cuts, and unsynced full-frame cut.
+            self.capture_cut(None, None);
+            let mid = data.len() / 2;
+            for extra in [1usize, mid, data.len().saturating_sub(1), data.len()] {
+                let end = base_len.saturating_add(extra).min(full.len());
+                if end > base_len {
+                    self.capture_cut(Some(full[..end].to_vec()), None);
+                }
+            }
+        }
         Ok(())
     }
 
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> Result<(), StoreError> {
         if self.fail_next_atomic {
             self.fail_next_atomic = false;
+            if self.record_cuts {
+                let half = &data[..data.len() / 2];
+                self.capture_cut(None, Some((format!(".{name}.1.tmp"), half.to_vec())));
+            }
             return Err(StoreError::NoSpace("simulated ENOSPC on checkpoint".into()));
+        }
+        if self.record_cuts {
+            let tmp = format!(".{name}.1.tmp");
+            // 1. Partial temp write before sync (old target survives, orphan tmp present).
+            self.capture_cut(None, Some((tmp.clone(), data[..data.len() / 2].to_vec())));
+            // 2. Full temp written & synced before rename (old target survives, orphan tmp present).
+            self.capture_cut(None, Some((tmp, data.to_vec())));
+            // 3. Atomic rename completed before dir_sync (either old or new target survives).
+            self.capture_cut(None, None);
         }
         self.pending.insert(name.to_owned(), data.to_vec());
         self.committed.insert(name.to_owned(), data.to_vec());
+        if self.record_cuts {
+            // 4. Dir sync completed (new target durable, zero temp files).
+            self.capture_cut(None, None);
+        }
         Ok(())
     }
 
@@ -480,6 +568,10 @@ impl StoreFs for MemStoreFs {
         if self.fail_next_truncate {
             self.fail_next_truncate = false;
             return Err(StoreError::Io("simulated I/O error on truncate".into()));
+        }
+        if self.record_cuts {
+            // Power cut before truncate becomes durable.
+            self.capture_cut(None, None);
         }
         let target = usize::try_from(len).map_err(|_| StoreError::Io("len overflow".into()))?;
         self.pending
@@ -496,6 +588,9 @@ impl StoreFs for MemStoreFs {
         }
         if let Some(buf) = self.pending.get(name) {
             self.committed.insert(name.to_owned(), buf.clone());
+        }
+        if self.record_cuts {
+            self.capture_cut(None, None);
         }
         Ok(())
     }
