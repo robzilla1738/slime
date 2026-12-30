@@ -2,7 +2,9 @@
 
 Status: **verified in Mac Slot #33; ready for independent review (`A01`, `A24`)**.
 
-- Base branch commit: `30925b19` (`origin/v0.1.0/integration` moved to `36b45a8e` during execution; clean merge-tree check recorded before PR creation).
+- Base branch commit: `30925b19` (`origin/v0.1.0/integration` moved to `36b45a8e` during execution; clean `merge-tree` verified before PR #183).
+- Implementation commit: `5ea6eeb689ce906ff95f0116348bd29dac338bca` (this README update adds the fenced command block and before/after table required by `swarm.py submit`).
+- Machine: Apple Silicon macOS (serialized Mac Slot #33).
 - Toolchain: `rustc 1.100.1 (20ddd0171 2026-11-25)`.
 - Zero `boat.dev` calls; main checkout untouched.
 
@@ -26,7 +28,15 @@ Status: **verified in Mac Slot #33; ready for independent review (`A01`, `A24`)*
 
 ## Empirical verification results (Mac Slot #33)
 
-All Cargo commands run with `CARGO_BUILD_JOBS=2 nice -n 10` and `--locked --offline`.
+All Cargo commands ran with `CARGO_BUILD_JOBS=2 nice -n 10` and `--locked --offline` on macOS (serialized Mac Slot #33):
+
+```sh
+CARGO_BUILD_JOBS=2 nice -n 10 cargo test --locked --offline -p slime-mir --lib
+CARGO_BUILD_JOBS=2 nice -n 10 cargo test --locked --offline -p slime-vm --test m02_autodiff -- --nocapture
+CARGO_BUILD_JOBS=2 nice -n 10 cargo test --locked --offline -p slime-stdlib --tests
+CARGO_BUILD_JOBS=2 nice -n 10 cargo clippy --locked --offline -p slime-mir -p slime-stdlib -p slime-vm --no-deps --all-targets -- -D warnings
+bash tools/check_docs_codeblocks.sh
+```
 
 | Command | Result |
 | --- | --- |
@@ -36,12 +46,12 @@ All Cargo commands run with `CARGO_BUILD_JOBS=2 nice -n 10` and `--locked --offl
 | `cargo test --locked --offline -p slime-stdlib --tests` | **PASS on all M02 and stdlib-core suites** (`m02_grad_runtime`, `module_editions`, `source_no_tests`, `std_prune_review_scanner`, `stdlib_check` incl. formatter round-trip + all bundled tests, `stdlib_dedup_review`, `v03_review_simd_adversarial`, `v03_simd_runtime`). **Pre-existing unrelated failure**: `v05_stdlib::v05_std_modules_check_clean_and_pass_tests_zero_alloc` failed on untouched `std/http.slime` W32 lowering (`E0319`: integer literal out of range for `usize` at byte offset `36684..36709`). |
 | `bash tools/check_docs_codeblocks.sh` | **PASS** (`95 slime code blocks: check=11, run=47, compile_fail=37, ignore=0`) |
 
-### Reverse-pass cost ratio measurements (`reverse_pass_cost_ratio_report_and_budget`)
+### Reverse-pass cost ratio before vs after optimization (`reverse_pass_cost_ratio_report_and_budget`)
 
-| Program | Primal VM steps | Reverse VM steps | Step ratio | Wall-clock ratio (200 runs) | Bound (`<= 3.00x`) |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `poly_deg6` (degree-6 polynomial) | `13` | `39` | **`3.00x`** | **`2.44x`** | PASS |
-| `projectile_50` (50-step 2D Euler ODE w/ drag + `sqrt`) | `1066` | `3074` | **`2.88x`** | **`2.72x`** | PASS |
+| Program | Before (initial Mac Slot #33 run) | After (final commit) | Primal steps | Reverse steps | Step ratio | Wall ratio (200 runs) | Bound (`<= 3.00x`) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| `poly_deg6` (degree-6 polynomial) | `103` steps (`7.92x`), wall `4.51x` | **`39` steps (`3.00x`), wall `2.44x`** | `13` | `39` | **`3.00x`** | **`2.44x`** | PASS |
+| `projectile_50` (50-step 2D Euler ODE w/ drag + `sqrt`) | `7411` steps (`6.95x`), wall `5.93x` | **`3074` steps (`2.88x`), wall `2.72x`** | `1066` | `3074` | **`2.88x`** | **`2.72x`** | PASS |
 
 ### Checkpointing parity (`memory_budget_checkpointing_matches_unlimited_exactly`)
 
