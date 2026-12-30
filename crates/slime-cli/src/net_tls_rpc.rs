@@ -12,7 +12,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use crate::runtime_helper::{embeds, gunzip_bytes, hash_win32_compat};
+use slime_llvm::runtime_embeds::blobs;
+
+use crate::runtime_helper::{gunzip_bytes, hash_win32_compat};
 
 const NET_TLS_RPC_MAIN_C: &str = r#"
 #if defined(__APPLE__)
@@ -379,13 +381,13 @@ impl Drop for NetTlsRpcClient {
 fn ensure_helper_binary() -> Result<PathBuf, String> {
     let prefix = slime_llvm::driver::find_openssl_prefix()
         .ok_or_else(|| "OpenSSL headers not found; TLS is unavailable".to_owned())?;
-    let io_h = gunzip_bytes(embeds::SLIME_IO_H_GZ);
-    let io_v1_h = gunzip_bytes(embeds::SLIME_IO_V1_H_GZ);
-    let net_v1_bytes = gunzip_bytes(embeds::SLIME_NET_V1_C_GZ);
-    let cap_net_bytes = gunzip_bytes(embeds::SLIME_CAP_NET_C_GZ);
-    let tls_h = gunzip_bytes(embeds::SLIME_TLS_H_GZ);
-    let tls_bytes = gunzip_bytes(embeds::SLIME_TLS_C_GZ);
-    let cap_tls_bytes = gunzip_bytes(embeds::SLIME_CAP_TLS_C_GZ);
+    let io_h = gunzip_bytes(blobs::SLIME_IO_H_GZ);
+    let io_v1_h = gunzip_bytes(blobs::SLIME_IO_V1_H_GZ);
+    let net_v1_bytes = gunzip_bytes(blobs::SLIME_NET_V1_C_GZ);
+    let cap_net_bytes = gunzip_bytes(blobs::SLIME_CAP_NET_C_GZ);
+    let tls_h = gunzip_bytes(blobs::SLIME_TLS_H_GZ);
+    let tls_bytes = gunzip_bytes(blobs::SLIME_TLS_C_GZ);
+    let cap_tls_bytes = gunzip_bytes(blobs::SLIME_CAP_TLS_C_GZ);
     let mut h = blake3::Hasher::new();
     for s in [
         io_h.as_slice(),
