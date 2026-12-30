@@ -36,7 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(SLIME_RECORD_HEAP) && !defined(_WIN32)
+#if defined(SLIME_RECORD_HEAP)
 extern _Atomic uint8_t slime_record_enabled;
 extern void slime_runtime_record_tls_flush(void);
 #define SLIME_REC_TLS_FLUSH() do { \
@@ -355,6 +355,7 @@ static VOID WINAPI st_fiber_trampoline(void *arg) {
     for (;;) {
         f->result = f->step(f->frame, f->task_ctx);
         f->done = true;
+        SLIME_REC_TLS_FLUSH();
         SwitchToFiber(f->worker_fiber);
     }
 }
@@ -549,6 +550,7 @@ static void st_fiber_trampoline(void) {
 #endif
     f->result = f->step(f->frame, f->task_ctx);
     f->done = true;
+    SLIME_REC_TLS_FLUSH();
 #if defined(ST_SANITIZER_TSAN)
     __tsan_switch_to_fiber(st_worker_tsan_fiber, 0);
     st_fiber_swap(&f->ctx, &f->worker_ctx);
@@ -643,6 +645,10 @@ static void st_fiber_release(st_queue_t *worker, st_fiber_t *f) {
 
 #if ST_HAS_FIBERS
 static void st_fiber_yield(st_fiber_t *f) {
+    /* Flush per-thread recording events before a fiber can resume on another
+     * worker thread; otherwise a response event staged here could be written
+     * after a close event from the worker that resumes the fiber. */
+    SLIME_REC_TLS_FLUSH();
 #if defined(_WIN32)
     SwitchToFiber(f->worker_fiber);
 #else
@@ -5078,6 +5084,7 @@ int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_re
             break;
         }
         st_mutex_unlock(&pool->io_mu);
+        SLIME_REC_TLS_FLUSH();
 #if defined(ST_SANITIZER_TSAN) || defined(ST_SANITIZER_ASAN)
         st_fiber_yield(fib);
 #else
@@ -5169,6 +5176,7 @@ int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
             break;
         }
         st_mutex_unlock(&pool->io_mu);
+        SLIME_REC_TLS_FLUSH();
 #if defined(ST_SANITIZER_TSAN) || defined(ST_SANITIZER_ASAN)
         st_fiber_yield(fib);
 #else

@@ -32,7 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(SLIME_RECORD_HEAP) && !defined(_WIN32)
+#if defined(SLIME_RECORD_HEAP)
 extern _Atomic uint8_t slime_record_enabled;
 extern void slime_runtime_record_tls_flush(void);
 #define SLIME_REC_TLS_FLUSH() do { \

@@ -45,6 +45,7 @@ static VOID WINAPI st_fiber_trampoline(void *arg) {
     for (;;) {
         f->result = f->step(f->frame, f->task_ctx);
         f->done = true;
+        SLIME_REC_TLS_FLUSH();
         SwitchToFiber(f->worker_fiber);
     }
 }
@@ -239,6 +240,7 @@ static void st_fiber_trampoline(void) {
 #endif
     f->result = f->step(f->frame, f->task_ctx);
     f->done = true;
+    SLIME_REC_TLS_FLUSH();
 #if defined(ST_SANITIZER_TSAN)
     __tsan_switch_to_fiber(st_worker_tsan_fiber, 0);
     st_fiber_swap(&f->ctx, &f->worker_ctx);
@@ -333,6 +335,10 @@ static void st_fiber_release(st_queue_t *worker, st_fiber_t *f) {
 
 #if ST_HAS_FIBERS
 static void st_fiber_yield(st_fiber_t *f) {
+    /* Flush per-thread recording events before a fiber can resume on another
+     * worker thread; otherwise a response event staged here could be written
+     * after a close event from the worker that resumes the fiber. */
+    SLIME_REC_TLS_FLUSH();
 #if defined(_WIN32)
     SwitchToFiber(f->worker_fiber);
 #else

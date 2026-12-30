@@ -553,6 +553,7 @@ int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_re
             break;
         }
         st_mutex_unlock(&pool->io_mu);
+        SLIME_REC_TLS_FLUSH();
 #if defined(ST_SANITIZER_TSAN) || defined(ST_SANITIZER_ASAN)
         st_fiber_yield(fib);
 #else
@@ -644,6 +645,7 @@ int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
             break;
         }
         st_mutex_unlock(&pool->io_mu);
+        SLIME_REC_TLS_FLUSH();
 #if defined(ST_SANITIZER_TSAN) || defined(ST_SANITIZER_ASAN)
         st_fiber_yield(fib);
 #else

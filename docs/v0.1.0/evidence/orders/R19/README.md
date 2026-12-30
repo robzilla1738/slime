@@ -216,6 +216,7 @@ the size check remains a real trap-reporting growth check.
 | `decodes_20_real_world_json_replies_across_all_backends` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
 | `default_deny_and_single_host_grant_parity_across_all_three_backends` | Windows accepted test streams inherited nonblocking mode | 3e4a5e14 |
 | `desktop-package (Windows GNU cross-compile)` | win32-compat headers staged for MinGW conflicted with MinGW CRT declarations | a4d6b31e |
+| `string_owner_moves` | Concurrent tests reused pid+SystemTime temp path on a Windows clock tick; diagnostics came from vector_and_map source | 3cfccffd |
 | `diagnostics_for_utf8_mut_addr_plus_length_and_alias_are_accurate` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
 | `differential_arithmetic_and_traps_vm_native_wasm` | dllimport _write regression crashed static-CRT native trap tests | 95f332db |
 | `differential_fibonacci_and_size_under_15kb` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
@@ -253,7 +254,7 @@ the size check remains a real trap-reporting growth check.
 | `failed_uncle_cancels_a_parent_waiting_to_admit_a_sender` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
 | `fallible_methods_return_none_instead_of_trapping` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
 | `fast_math_links_and_runs_all_math_functions` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
-| `fast_trig_helper_contract_links_and_matches_exact_bits` | Win64 PE has no COFF symbol table; inspect linked objects with llvm-nm | 8efc9f0b |
+| `fast_trig_helper_contract_links_and_matches_exact_bits` | Win64 PE has no COFF symbol table; Linux glibc sqrt requires libm | 8efc9f0b, 54a1f44f |
 | `file_network_and_database_errors_match_on_vm_jit_and_native` | Windows slime-cli harness portability: file:// URLs, EXE_SUFFIX, POSIX tools, path escaping | d1539b65 |
 | `five_backend_parity_copy_ops_projections_retain_and_conversions` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
 | `five_backend_parity_oob_traps_and_option_bounds` | Windows shim/stdio and Win32 compat declarations missing for native builds | 9365c40a |
@@ -516,12 +517,86 @@ produces valid PE executables for `apps/notes` and `apps/dispatch/desktop/linux`
 `x86_64-pc-windows-gnu`; and `ticket24_cross_compile::cross_compile_all_available_targets`
 passes. R19 was reopened for this fix; the failed qualification attempt does not count.
 
+Qualification attempt run [52652183471](https://github.com/robzilla1738/slime/actions/runs/52652183471)
+on merge `4cc90f0b` passed desktop-package and Windows clean-machine install but failed Linux and
+Windows workspace tests: (a) Linux `fast_trig_helper_contract_links_and_matches_exact_bits`
+failed with `ld.lld: undefined symbol: sqrt` because the C math objects keep an external sqrt
+under `-fno-builtin` and glibc keeps sqrt in libm; `54a1f44f` adds `-lm` on non-Windows only.
+(b) Windows `string_owner_moves` failed with diagnostics at byte 303/line 10 col 13 instead of
+byte 220/line 8 col 13; that span exactly matches the `Vec<R>` source from concurrent
+`vector_and_map_owner_moves`, proving the two tests shared a pid+`SystemTime` nonce path on a
+repeated Windows clock tick; `3cfccffd` adds a process-local atomic counter, leaving all
+assertions unchanged. R19 was reopened again for these two fixes.
+
 Qualification attempt run [52648169628](https://github.com/robzilla1738/slime/actions/runs/52648169628)
 (Linux performance comparison) still missed the inherited R18 frozen caps: dispatch.check_ms
 15.34 -> 24.48 ms (+59.6% > 2%), shop.check_ms 21.01 -> 37.335 ms (+77.7% > 2%),
 dispatch.release_build_ms +13.0%, shop.release_build_ms +13.0%; the 15% working guard also
 flagged candidate dispatch.release_build_ms (+15.6%/+19.3%), shop.release_build_ms
-(+16.5%/+16.8%) and shop.cache_bytes 98280 -> 114232 (+16.2%). The owner decision remains open.
+(+16.5%/+16.8%) and shop.cache_bytes 98280 -> 114232 (+16.2%). The owner decision remains open. The follow-up performance run
+[52652183451](https://github.com/robzilla1738/slime/actions/runs/52652183451) on `4cc90f0b`
+still missed the frozen 2% check caps: dispatch.check_ms 15.34 -> 16.525 ms (+7.7%) and
+shop.check_ms 21.01 -> 24.9 ms (+18.5%); the 15% working guard passed on that run.
+
+Qualification attempt run [52660383344](https://github.com/robzilla1738/slime/actions/runs/52660383344)
+on accepted merge `277f87ad` passed Windows MSVC, desktop packaging and the Windows
+clean-machine install, cross-targets and the CI self-checks, but Linux failed in
+`tools/dist/package_toolchain.sh --verify-preview`: `bench/v03/w7/public-pin.json` still
+pinned the pre-`80fb946e` importer source (actual source lines 2707 vs pinned 2699)
+after that accepted order gave `apps/slime_importer/src/main.slime` its missing main.
+The preview step exited before `node tools/build_showcase.mjs` wrote
+`target/showcase/sizes.json`, so step 17 failed on the missing file as well. `831bd575`
+recomputes the public pin from the current sources; only the importer main's hashes and
+line count changed. The later macOS jobs from this invalid attempt were cancelled once
+Linux failed.
+
+Qualification attempt run [52661661357](https://github.com/robzilla1738/slime/actions/runs/52661661357)
+on `277f87ad` failed `qualify-linux.yml` twice: (a) `bench/v008/ci/test_audit.py`
+expected the old four-job workflow digest and provider inventory; `b0c0d283` pins the
+current reviewed `ci.yml` digest
+`0db855475d4f69d881931ccd4254986db6615e73ac069ad8b43137098d23c267` and lists the five
+reviewed non-shadow v0.1.0 jobs (`cross-targets`, `desktop-package`,
+`windows-installer-verify`, `ci-self-check`, `promotion`) in `NON_SHADOW_JOBS`; the
+digest still binds every workflow byte and any other job id is rejected.
+(b) `record_matrix.py` failed with `service=w5 arm=c4-p2-record unclosed HTTP
+connection`: recording events could remain staged in the old worker thread's TLS
+buffer when a fiber yielded and resumed on another worker, so a `ResponseSent` event
+(monotonic_ns 47546157137571) was appended after `HandleClose` events for the same
+connection (monotonic_ns 47546159162343) and the archive closed with
+`incomplete_reason: ambiguous_response_framing` and `dropped_events: 1`. `d442c898`
+flushed the recording TLS buffer in `st_fiber_yield`, but reviewer cedar returned the
+candidate because `slime_task_wait_fd`, `slime_task_wait_fds` and
+`st_fiber_trampoline` still switched from a fiber to its worker with raw
+`st_fiber_swap`/`SwitchToFiber` without flushing, and the flush macro was disabled on
+Windows recording builds. `44d86dee` flushes before every fiber-to-worker swap
+(including the Windows trampoline) and enables the flush on Windows; the macro
+remains a no-op in non-recording builds. Reviewer cedar's independent static test
+`tools/tests/r19_cedar_fiber_recording_flush.test.mjs` failed on the returned
+candidate on those three bypassing swaps and passes on `44d86dee`. In the Linux
+preflight container on `44d86dee`, a clean release build and five-pair
+`record_perf.py` ladder runs for both W5 and Shop produced 20 record archives each
+across clients 1/4/16/32, all complete with zero dropped events or bytes and no
+incomplete reason; both runs exit only on the legacy statistical budget line
+because the release gate uses 30 pairs.
+
+```sh
+python3 -B bench/v008/ci/test_audit.py
+node bench/v03/w7/test_public.mjs
+# Reviewer test copied into tools/tests for the check:
+node --test tools/tests/cedar_fiber_check.tmp.test.mjs
+# Linux preflight container, 44d86dee:
+cargo build --release --locked --offline -p slime-cli --bin slime
+target/release/slime build apps/order_service/slime_native/src/main.slime --backend native --release -o target/fix2/w5-default
+target/release/slime build apps/order_service/slime_native/src/main.slime --backend native --release --record-runtime -o target/fix2/w5-record
+target/release/slime build apps/slime_shop/server/main.slime --backend native --release -o target/fix2/shop-default
+target/release/slime build apps/slime_shop/server/main.slime --backend native --release --record-runtime -o target/fix2/shop-record
+python3 -B bench/v008/cases/record_perf.py --service w5 --client c --default target/fix2/w5-default/main --record target/fix2/w5-record/main --out target/fix2/w5 --pairs 5
+python3 -B bench/v008/cases/record_perf.py --service shop --client c --default target/fix2/shop-default/main --record target/fix2/shop-record/main --out target/fix2/shop --pairs 5
+```
+
+Observed: `test_audit.py` 8/8 OK; `test_public.mjs` 3/3 passed; the reviewer
+static test passed; the Linux five-pair runs completed every arm and audited all 20
+W5 and 20 Shop record archives as complete with zero drops.
 
 Remaining pre-merge facts and risks:
 

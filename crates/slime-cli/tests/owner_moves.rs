@@ -5,7 +5,10 @@ use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 const REPRO: &str = r#"struct R { name: String }
 pub fn main() {
@@ -23,8 +26,13 @@ pub fn main() {
 
 fn check(source: &str, expected: &[(&str, u64)]) -> Result<PathBuf, Box<dyn Error>> {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let path =
-        std::env::temp_dir().join(format!("owner-moves-{}-{nonce}.slime", std::process::id()));
+    let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    // Two tests in this binary run concurrently; Windows SystemTime resolution
+    // can return the same nonce, so the process-local counter keeps paths unique.
+    let path = std::env::temp_dir().join(format!(
+        "owner-moves-{}-{nonce}-{seq}.slime",
+        std::process::id()
+    ));
     fs::write(&path, source)?;
     let output = Command::new(env!("CARGO_BIN_EXE_slime"))
         .arg("check")
