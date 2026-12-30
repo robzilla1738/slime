@@ -440,7 +440,20 @@ impl<'a> DispatchChecker<'a> {
             HirExprKind::Index { base, index } => {
                 self.visit_expr(index);
                 for res in self.extract_targets(base) {
-                    if self.state.has_active_gpu_overlap(res, false) {
+                    let bid = FlowState::target_buffer_id(res);
+                    if self.state.device_lost {
+                        self.diagnostics.push(
+                            Diagnostic::error("cannot read GPU buffer after device loss")
+                                .with_code("E_GPU_DEVICE_LOST")
+                                .with_primary(expr.span, "device epoch is lost; recover before accessing buffers"),
+                        );
+                    } else if self.state.released_buffers.contains(&bid) {
+                        self.diagnostics.push(
+                            Diagnostic::error("cannot read released GPU buffer handle")
+                                .with_code("E_GPU_STALE_HANDLE")
+                                .with_primary(expr.span, "buffer handle was already released"),
+                        );
+                    } else if self.state.has_active_gpu_overlap(res, false) {
                         self.diagnostics.push(
                             Diagnostic::error("host read before GPU write completion")
                                 .with_code("E_GPU_IN_FLIGHT")
@@ -470,6 +483,25 @@ impl<'a> DispatchChecker<'a> {
                 self.visit_expr(cond);
                 if let Some(m) = message {
                     self.visit_expr(m);
+                }
+            }
+            HirExprKind::MapLit(pairs) => {
+                for (k, v) in pairs {
+                    self.visit_expr(k);
+                    self.visit_expr(v);
+                }
+            }
+            HirExprKind::EnumShorthand { args, .. } => {
+                for a in args.iter().flatten() {
+                    self.visit_expr(&a.value);
+                }
+            }
+            HirExprKind::Range { start, end, .. } => {
+                if let Some(s) = start {
+                    self.visit_expr(s);
+                }
+                if let Some(e) = end {
+                    self.visit_expr(e);
                 }
             }
             _ => {}
@@ -502,11 +534,29 @@ impl<'a> DispatchChecker<'a> {
         args: &[HirCallArg],
         span: Span,
     ) -> bool {
+        if method == "dispatch" {
+            self.check_dispatch_call(args, span);
+            return true;
+        }
+        if !matches!(
+            method,
+            "submit"
+                | "wait"
+                | "fence_wait"
+                | "cancel"
+                | "readback"
+                | "release"
+                | "map_read"
+                | "map_write"
+                | "unmap"
+                | "device_lost"
+        ) {
+            return false;
+        }
+        for a in args {
+            self.visit_expr(&a.value);
+        }
         match method {
-            "dispatch" => {
-                self.check_dispatch_call(args, span);
-                true
-            }
             "submit" => {
                 let pr = std::mem::take(&mut self.state.pending_reads);
                 let pw = std::mem::take(&mut self.state.pending_writes);
@@ -528,36 +578,51 @@ impl<'a> DispatchChecker<'a> {
                 } else {
                     for a in args {
                         for t in self.extract_targets(&a.value) {
-                            self.state.pending_reads.retain(|x| !x.overlaps(t));
-                            self.state.pending_writes.retain(|x| !x.overlaps(t));
-                            self.state.in_flight_reads.retain(|x| !x.overlaps(t));
-                            self.state.in_flight_writes.retain(|x| !x.overlaps(t));
+                            retain_minus_covered(&mut self.state.pending_reads, t);
+                            retain_minus_covered(&mut self.state.pending_writes, t);
+                            retain_minus_covered(&mut self.state.in_flight_reads, t);
+                            retain_minus_covered(&mut self.state.in_flight_writes, t);
                         }
                     }
                 }
                 true
             }
             "cancel" => {
+                if self.state.device_lost {
+                    self.diagnostics.push(
+                        Diagnostic::error("cannot cancel on lost device epoch")
+                            .with_code("E_GPU_DEVICE_LOST")
+                            .with_primary(span, "device epoch is lost"),
+                    );
+                    return true;
+                }
+                // Keep cancelled work in-flight until `Gpu.wait` confirms hardware retirement,
+                // while marking readbacks from the cancelled generation abandoned immediately.
                 if args.is_empty() {
-                    for t in self.state.in_flight_writes.iter().chain(&self.state.pending_writes) {
+                    for t in self
+                        .state
+                        .in_flight_writes
+                        .iter()
+                        .chain(&self.state.pending_writes)
+                    {
                         self.state
                             .abandoned_readbacks
                             .insert(FlowState::target_buffer_id(*t));
                     }
-                    self.state.pending_reads.clear();
-                    self.state.pending_writes.clear();
-                    self.state.in_flight_reads.clear();
-                    self.state.in_flight_writes.clear();
+                    let pr = std::mem::take(&mut self.state.pending_reads);
+                    let pw = std::mem::take(&mut self.state.pending_writes);
+                    for r in pr {
+                        FlowState::push_unique(&mut self.state.in_flight_reads, r);
+                    }
+                    for w in pw {
+                        FlowState::push_unique(&mut self.state.in_flight_writes, w);
+                    }
                 } else {
                     for a in args {
                         for t in self.extract_targets(&a.value) {
                             self.state
                                 .abandoned_readbacks
                                 .insert(FlowState::target_buffer_id(t));
-                            self.state.pending_reads.retain(|x| !x.overlaps(t));
-                            self.state.pending_writes.retain(|x| !x.overlaps(t));
-                            self.state.in_flight_reads.retain(|x| !x.overlaps(t));
-                            self.state.in_flight_writes.retain(|x| !x.overlaps(t));
                         }
                     }
                 }
@@ -597,6 +662,14 @@ impl<'a> DispatchChecker<'a> {
                 true
             }
             "release" => {
+                if self.state.device_lost {
+                    self.diagnostics.push(
+                        Diagnostic::error("cannot release GPU buffer on lost device epoch")
+                            .with_code("E_GPU_DEVICE_LOST")
+                            .with_primary(span, "device epoch is lost"),
+                    );
+                    return true;
+                }
                 for a in args {
                     for t in self.extract_targets(&a.value) {
                         let bid = FlowState::target_buffer_id(t);
@@ -616,7 +689,13 @@ impl<'a> DispatchChecker<'a> {
                 for a in args {
                     for t in self.extract_targets(&a.value) {
                         let bid = FlowState::target_buffer_id(t);
-                        if self.state.released_buffers.contains(&bid) {
+                        if self.state.device_lost {
+                            self.diagnostics.push(
+                                Diagnostic::error("cannot map GPU buffer on lost device epoch")
+                                    .with_code("E_GPU_DEVICE_LOST")
+                                    .with_primary(span, "device epoch is lost"),
+                            );
+                        } else if self.state.released_buffers.contains(&bid) {
                             self.diagnostics.push(
                                 Diagnostic::error("cannot map released GPU buffer handle")
                                     .with_code("E_GPU_STALE_HANDLE")
@@ -644,10 +723,25 @@ impl<'a> DispatchChecker<'a> {
                 true
             }
             "unmap" => {
+                if self.state.device_lost {
+                    self.diagnostics.push(
+                        Diagnostic::error("cannot unmap GPU buffer on lost device epoch")
+                            .with_code("E_GPU_DEVICE_LOST")
+                            .with_primary(span, "device epoch is lost"),
+                    );
+                    return true;
+                }
                 for a in args {
                     for t in self.extract_targets(&a.value) {
-                        self.state.host_mapped_reads.retain(|x| !x.overlaps(t));
-                        self.state.host_mapped_writes.retain(|x| !x.overlaps(t));
+                        let removed_r = retain_minus_covered(&mut self.state.host_mapped_reads, t);
+                        let removed_w = retain_minus_covered(&mut self.state.host_mapped_writes, t);
+                        if !removed_r && !removed_w {
+                            self.diagnostics.push(
+                                Diagnostic::error("unmap targets stale or unmapped GPU buffer span")
+                                    .with_code("E_GPU_STALE_HANDLE")
+                                    .with_primary(span, "buffer span has no matching active host map"),
+                            );
+                        }
                     }
                 }
                 true
@@ -781,6 +875,12 @@ impl<'a> DispatchChecker<'a> {
                             FlowState::push_unique(&mut self.state.pending_reads, b.resource);
                         }
                         GpuAccessMode::ReadWrite => {
+                            // Starting a fresh write after prior cancelled work retired begins a new generation.
+                            if !self.state.has_active_gpu_overlap(b.resource, true) {
+                                self.state
+                                    .abandoned_readbacks
+                                    .remove(&FlowState::target_buffer_id(b.resource));
+                            }
                             FlowState::push_unique(&mut self.state.pending_writes, b.resource);
                         }
                     }
@@ -845,10 +945,33 @@ impl<'a> DispatchChecker<'a> {
                 };
                 bases
                     .into_iter()
-                    .map(|t| GpuResourceTarget::ByteRange {
-                        buffer_id: FlowState::target_buffer_id(t),
-                        offset,
-                        len,
+                    .map(|t| match t {
+                        GpuResourceTarget::ByteRange {
+                            buffer_id,
+                            offset: base_off,
+                            len: base_len,
+                        } => {
+                            let in_bounds = offset
+                                .checked_add(len)
+                                .is_some_and(|rel_end| rel_end <= base_len);
+                            let new_off = base_off.checked_add(offset);
+                            if in_bounds {
+                                if let Some(off) = new_off {
+                                    return GpuResourceTarget::ByteRange {
+                                        buffer_id,
+                                        offset: off,
+                                        len,
+                                    };
+                                }
+                            }
+                            t
+                        }
+                        GpuResourceTarget::Buffer { buffer_id } => GpuResourceTarget::ByteRange {
+                            buffer_id,
+                            offset,
+                            len,
+                        },
+                        other => other,
                     })
                     .collect()
             }
@@ -858,28 +981,33 @@ impl<'a> DispatchChecker<'a> {
                 args,
                 ..
             } if method == "project" => {
-                let HirExprKind::Path {
-                    segments,
-                    res: Resolution::Local(lid),
-                } = &base.kind
-                else {
-                    return Vec::new();
-                };
-                let (root_bid, root_lid) = match self.state.local_aliases.get(lid).map(Vec::as_slice)
-                {
-                    Some([GpuResourceTarget::Buffer { buffer_id }]) => {
-                        (*buffer_id, LocalId(*buffer_id))
-                    }
-                    _ => {
-                        if let Some(name) = segments.first() {
-                            self.buffer_names
-                                .entry(lid.0)
-                                .or_insert_with(|| name.clone());
+                let (root_bid, root_lid) = match &base.kind {
+                    HirExprKind::Path {
+                        segments,
+                        res: Resolution::Local(lid),
+                    } => match self.state.local_aliases.get(lid).map(Vec::as_slice) {
+                        Some([GpuResourceTarget::Buffer { buffer_id }]) => {
+                            (*buffer_id, LocalId(*buffer_id))
                         }
-                        (lid.0, *lid)
+                        _ => {
+                            if let Some(name) = segments.first() {
+                                self.buffer_names
+                                    .entry(lid.0)
+                                    .or_insert_with(|| name.clone());
+                            }
+                            (lid.0, *lid)
+                        }
+                    },
+                    _ => {
+                        let bases = self.extract_targets(base);
+                        let Some(first) = bases.first() else {
+                            return Vec::new();
+                        };
+                        let bid = FlowState::target_buffer_id(*first);
+                        (bid, LocalId(bid))
                     }
                 };
-                let struct_def = self.local_types.get(&root_lid).or_else(|| self.local_types.get(lid)).and_then(|ty| {
+                let struct_def = self.local_types.get(&root_lid).and_then(|ty| {
                     let resolved = self.tctx.resolve(ty);
                     match resolved {
                         Ty::Columns(inner) | Ty::Slice(inner) | Ty::Table(inner) => {
@@ -925,6 +1053,54 @@ impl<'a> DispatchChecker<'a> {
             .position(|f| f.name == field_name)
             .map(|i| i as u32)
     }
+}
+
+fn retain_minus_covered(list: &mut Vec<GpuResourceTarget>, covered: GpuResourceTarget) -> bool {
+    let mut changed = false;
+    let mut next = Vec::with_capacity(list.len());
+    for item in list.drain(..) {
+        if covered.covers(item) {
+            changed = true;
+            continue;
+        }
+        if let (
+            GpuResourceTarget::ByteRange {
+                buffer_id,
+                offset: ao,
+                len: al,
+            },
+            GpuResourceTarget::ByteRange {
+                buffer_id: b_id,
+                offset: bo,
+                len: bl,
+            },
+        ) = (item, covered)
+        {
+            if buffer_id == b_id && item.overlaps(covered) {
+                if let (Some(ae), Some(be)) = (ao.checked_add(al), bo.checked_add(bl)) {
+                    changed = true;
+                    if bo > ao {
+                        next.push(GpuResourceTarget::ByteRange {
+                            buffer_id,
+                            offset: ao,
+                            len: bo - ao,
+                        });
+                    }
+                    if be < ae {
+                        next.push(GpuResourceTarget::ByteRange {
+                            buffer_id,
+                            offset: be,
+                            len: ae - be,
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+        next.push(item);
+    }
+    *list = next;
+    changed
 }
 
 fn literal_u64(expr: &HirExpr) -> Option<u64> {

@@ -59,6 +59,76 @@ impl GpuResourceTarget {
         }
     }
 
+    /// True if `self` fully contains every byte represented by `inner`.
+    pub fn covers(self, inner: Self) -> bool {
+        if self.buffer_id() != inner.buffer_id() {
+            return false;
+        }
+        match (self, inner) {
+            (_, Self::ByteRange { len: 0, .. }) => true,
+            (Self::Buffer { .. }, _) => true,
+            (Self::Column { column_index: a, .. }, Self::Column { column_index: b, .. }) => a == b,
+            (
+                Self::ByteRange {
+                    offset: ao,
+                    len: al,
+                    ..
+                },
+                Self::ByteRange {
+                    offset: bo,
+                    len: bl,
+                    ..
+                },
+            ) => match (ao.checked_add(al), bo.checked_add(bl)) {
+                (Some(ae), Some(be)) => bo >= ao && be <= ae,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn subtract(self, covered: Self) -> Vec<Self> {
+        if !self.overlaps(covered) {
+            return vec![self];
+        }
+        if covered.covers(self) {
+            return Vec::new();
+        }
+        if let (
+            Self::ByteRange {
+                buffer_id,
+                offset: ao,
+                len: al,
+            },
+            Self::ByteRange {
+                offset: bo,
+                len: bl,
+                ..
+            },
+        ) = (self, covered)
+        {
+            if let (Some(ae), Some(be)) = (ao.checked_add(al), bo.checked_add(bl)) {
+                let mut out = Vec::with_capacity(2);
+                if bo > ao {
+                    out.push(Self::ByteRange {
+                        buffer_id,
+                        offset: ao,
+                        len: bo - ao,
+                    });
+                }
+                if be < ae {
+                    out.push(Self::ByteRange {
+                        buffer_id,
+                        offset: be,
+                        len: ae - be,
+                    });
+                }
+                return out;
+            }
+        }
+        vec![self]
+    }
+
     /// True if `self` and `other` can refer to any common byte of the same buffer.
     pub fn overlaps(self, other: Self) -> bool {
         if self.buffer_id() != other.buffer_id() {
@@ -282,10 +352,19 @@ impl GpuBindingExclusivity {
             }
         }
 
-        // Flushing a barrier settles all prior accesses on the conflicting resources.
+        // Only settle the exact bytes/resources covered by each barrier so partial
+        // barriers never erase unbarriered hazards on sibling columns or byte spans.
         for hazard in &hazards {
-            self.written_since_barrier.retain(|w| !w.overlaps(hazard.resource));
-            self.read_since_barrier.retain(|r| !r.overlaps(hazard.resource));
+            let next_written: BTreeSet<_> = std::mem::take(&mut self.written_since_barrier)
+                .into_iter()
+                .flat_map(|w| w.subtract(hazard.resource))
+                .collect();
+            self.written_since_barrier = next_written;
+            let next_read: BTreeSet<_> = std::mem::take(&mut self.read_since_barrier)
+                .into_iter()
+                .flat_map(|r| r.subtract(hazard.resource))
+                .collect();
+            self.read_since_barrier = next_read;
         }
 
         for b in &spec.bindings {

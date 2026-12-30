@@ -39,6 +39,11 @@ impl GpuResourceTracker {
                 out.blocking_maps.push(map_id);
             }
         }
+        for (&rb_id, rb) in &self.readbacks {
+            if rb.buffer.id == handle.id && rb.span.overlaps(span) {
+                out.blocking_readbacks.push(rb_id);
+            }
+        }
         Ok(out)
     }
 
@@ -71,16 +76,18 @@ impl GpuResourceTracker {
         if !readiness.blocking_fences.is_empty()
             || !readiness.blocking_abandoned.is_empty()
             || !readiness.blocking_encoders.is_empty()
+            || !readiness.blocking_readbacks.is_empty()
         {
             return Err(GpuError::with_context(
                 GpuErrorKind::InFlightHazard,
                 "host_write",
                 format!(
-                    "host write before GPU completion on `{}` (fences={:?}, retiring={:?}, encoders={:?})",
+                    "host write before GPU completion on `{}` (fences={:?}, retiring={:?}, encoders={:?}, readbacks={:?})",
                     desc.label,
                     readiness.blocking_fences,
                     readiness.blocking_abandoned,
-                    readiness.blocking_encoders
+                    readiness.blocking_encoders,
+                    readiness.blocking_readbacks
                 ),
             ));
         }
@@ -205,6 +212,15 @@ impl GpuResourceTracker {
                     ));
                 }
             }
+            for (&rb_id, rb) in &self.readbacks {
+                if rb.buffer.id == handle.id && rb.span.overlaps(span) {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::InFlightHazard,
+                        "map_buffer",
+                        format!("write map overlaps unconsumed readback {rb_id}"),
+                    ));
+                }
+            }
         }
         let id = self.next_map_id;
         self.next_map_id = self.next_map_id.checked_add(1).ok_or_else(|| {
@@ -306,6 +322,13 @@ impl GpuResourceTracker {
                 "readback requested for a submission from an abandoned device epoch",
             ));
         }
+        if submission.fence.value == 0 {
+            return Err(GpuError::with_context(
+                GpuErrorKind::StaleHandle,
+                "begin_readback",
+                "fence value must be positive (>= 1)",
+            ));
+        }
         if self.is_fence_abandoned(submission.fence.queue, submission.fence.value) {
             return Err(GpuError::with_context(
                 GpuErrorKind::AbandonedGeneration,
@@ -327,6 +350,23 @@ impl GpuResourceTracker {
                 "readback references an unsubmitted fence token",
             ));
         }
+        let verified_submission = if let Some(sub) = self.submissions.get(&submission.id) {
+            sub.handle == submission
+        } else if self.completed_fence(submission.fence.queue) >= submission.fence.value {
+            self.recent_completed_submissions.contains(&submission)
+        } else {
+            false
+        };
+        if !verified_submission {
+            return Err(GpuError::with_context(
+                GpuErrorKind::StaleHandle,
+                "begin_readback",
+                format!(
+                    "submission handle ({}, {:?}, {}) does not match any live or recent completed submission",
+                    submission.id, submission.fence.queue, submission.fence.value
+                ),
+            ));
+        }
         let id = self.next_readback_id;
         self.next_readback_id = self.next_readback_id.checked_add(1).ok_or_else(|| {
             GpuError::with_context(GpuErrorKind::OutOfMemory, "begin_readback", "readback IDs exhausted")
@@ -334,8 +374,9 @@ impl GpuResourceTracker {
         self.readbacks.insert(
             id,
             ReadbackRecord {
-                buffer_id: buffer.id,
-                submission_id: submission.id,
+                buffer,
+                span,
+                submission,
             },
         );
         self.slots[buffer.id as usize]
@@ -364,7 +405,7 @@ impl GpuResourceTracker {
                 "readback belongs to an abandoned device epoch",
             ));
         }
-        if self.is_fence_abandoned(readback.submission.fence.queue, readback.submission.fence.value)
+        if self.is_fence_abandoned_exact(readback.submission.fence.queue, readback.submission.fence.value)
         {
             return Err(GpuError::with_context(
                 GpuErrorKind::AbandonedGeneration,
@@ -378,13 +419,31 @@ impl GpuResourceTracker {
             ));
         }
         let Some(rec) = self.readbacks.get(&readback.id) else {
+            let wm = self
+                .abandoned_watermarks
+                .get(&readback.submission.fence.queue)
+                .copied()
+                .unwrap_or(0);
+            if readback.submission.fence.value <= wm {
+                return Err(GpuError::with_context(
+                    GpuErrorKind::AbandonedGeneration,
+                    "finish_readback",
+                    format!(
+                        "readback {} falls at or below compacted abandoned watermark {wm}",
+                        readback.id
+                    ),
+                ));
+            }
             return Err(GpuError::with_context(
                 GpuErrorKind::StaleHandle,
                 "finish_readback",
                 format!("readback {} was already consumed or cancelled", readback.id),
             ));
         };
-        if rec.buffer_id != readback.buffer.id || rec.submission_id != readback.submission.id {
+        if rec.buffer != readback.buffer
+            || rec.span != readback.span
+            || rec.submission != readback.submission
+        {
             return Err(GpuError::with_context(
                 GpuErrorKind::StaleHandle,
                 "finish_readback",
@@ -456,22 +515,34 @@ impl GpuResourceTracker {
         &mut self,
         readback: ReadbackHandle,
     ) -> Result<Option<DeviceBufferHandle>, GpuError> {
-        let Some(rec) = self.readbacks.remove(&readback.id) else {
+        let Some(rec) = self.readbacks.get(&readback.id) else {
             return Err(GpuError::with_context(
                 GpuErrorKind::StaleHandle,
                 "cancel_readback",
                 format!("readback {} is stale or already removed", readback.id),
             ));
         };
-        self.remove_consumer(rec.buffer_id, ConsumerKey::Readback(readback.id));
-        Ok(self.try_free_slot(rec.buffer_id))
+        if rec.buffer != readback.buffer
+            || rec.span != readback.span
+            || rec.submission != readback.submission
+        {
+            return Err(GpuError::with_context(
+                GpuErrorKind::StaleHandle,
+                "cancel_readback",
+                "readback metadata mismatch",
+            ));
+        }
+        let rec = self.readbacks.remove(&readback.id).expect("checked readback");
+        self.remove_consumer(rec.buffer.id, ConsumerKey::Readback(readback.id));
+        Ok(self.try_free_slot(rec.buffer.id))
     }
 
-    /// Cancel an in-flight submission.
+    /// Cancel an in-flight submission and transitively invalidate dependent submissions.
     ///
-    /// Immediately marks the submission's fence generation abandoned (failing any
-    /// associated readbacks or downstream waits with `E_GPU_ABANDONED_GENERATION`) while
-    /// keeping device bytes pinned until hardware fence retirement completes.
+    /// Immediately marks the submission (and any downstream ordered consumer whose inputs
+    /// overlap a written span) abandoned so readbacks and waits fail with
+    /// `E_GPU_ABANDONED_GENERATION`, while keeping device bytes pinned until hardware
+    /// fence retirement completes.
     pub fn cancel_submission(&mut self, submission: SubmissionHandle) -> Result<CancelReport, GpuError> {
         if submission.fence.epoch != self.epoch {
             return Err(GpuError::with_context(
@@ -502,17 +573,81 @@ impl GpuResourceTracker {
             ));
         }
         sub.abandoned = true;
-        let touched = sub.touched_buffers.clone();
+        let mut newly_abandoned = vec![(
+            sub.handle,
+            sub.accesses
+                .iter()
+                .filter(|a| a.access == GpuAccessMode::ReadWrite)
+                .map(|a| (a.buffer.id, a.span))
+                .collect::<Vec<_>>(),
+        )];
+        let mut touched = sub.touched_buffers.clone();
         self.record_abandoned_fence(submission.fence.queue, submission.fence.value);
         self.total_cancellations += 1;
 
-        // Drop readback consumer leases tied to this abandoned submission so callers that
+        // Transitively invalidate FIFO and cross-queue consumers reading/writing spans
+        // produced by any cancelled submission.
+        let mut cascaded_submissions = Vec::new();
+        let mut abandoned_sub_ids = vec![submission.id];
+        let mut cursor = 0usize;
+        while cursor < newly_abandoned.len() {
+            let (prod_handle, prod_writes) = newly_abandoned[cursor].clone();
+            cursor += 1;
+            if prod_writes.is_empty() {
+                continue;
+            }
+            let dep_ids: Vec<u64> = self
+                .submissions
+                .iter()
+                .filter(|(_, s)| {
+                    if s.abandoned {
+                        return false;
+                    }
+                    let ordered_after = s
+                        .frontier
+                        .get(&prod_handle.fence.queue)
+                        .copied()
+                        .unwrap_or(0)
+                        >= prod_handle.fence.value;
+                    ordered_after
+                        && s.accesses.iter().any(|a| {
+                            prod_writes
+                                .iter()
+                                .any(|&(pid, pspan)| pid == a.buffer.id && pspan.overlaps(a.span))
+                        })
+                })
+                .map(|(&id, _)| id)
+                .collect();
+            for dep_id in dep_ids {
+                let (dep_handle, dep_writes, dep_touched) = {
+                    let dep = self.submissions.get_mut(&dep_id).expect("dep submission");
+                    dep.abandoned = true;
+                    (
+                        dep.handle,
+                        dep.accesses
+                            .iter()
+                            .filter(|a| a.access == GpuAccessMode::ReadWrite)
+                            .map(|a| (a.buffer.id, a.span))
+                            .collect::<Vec<_>>(),
+                        dep.touched_buffers.clone(),
+                    )
+                };
+                self.record_abandoned_fence(dep_handle.fence.queue, dep_handle.fence.value);
+                self.total_cancellations += 1;
+                touched.extend(dep_touched);
+                cascaded_submissions.push(dep_handle);
+                abandoned_sub_ids.push(dep_id);
+                newly_abandoned.push((dep_handle, dep_writes));
+            }
+        }
+
+        // Drop readback consumer leases tied to abandoned submissions so callers that
         // drop failed ReadbackHandles cannot leak device memory.
         let dead_rbs: Vec<(u64, u32)> = self
             .readbacks
             .iter()
-            .filter(|(_, r)| r.submission_id == submission.id)
-            .map(|(&id, r)| (id, r.buffer_id))
+            .filter(|(_, r)| abandoned_sub_ids.contains(&r.submission.id))
+            .map(|(&id, r)| (id, r.buffer.id))
             .collect();
         for (rb_id, buf_id) in &dead_rbs {
             self.readbacks.remove(rb_id);
@@ -525,6 +660,7 @@ impl GpuResourceTracker {
             .sum();
         Ok(CancelReport {
             submission,
+            cascaded_submissions,
             invalidated_readbacks: dead_rbs.len(),
             retiring_bytes,
         })
@@ -538,6 +674,13 @@ impl GpuResourceTracker {
         value: u64,
     ) -> Result<CompletionReport, GpuError> {
         self.ensure_device_alive("complete_fence")?;
+        if value == 0 {
+            return Err(GpuError::with_context(
+                GpuErrorKind::Validation,
+                "complete_fence",
+                "fence value must be positive (>= 1)",
+            ));
+        }
         let qstate = self.queues.entry(queue).or_default();
         let last_submitted = qstate.next_fence.saturating_sub(1);
         if value > last_submitted {
@@ -573,9 +716,11 @@ impl GpuResourceTracker {
             if sub.abandoned {
                 report.retired_abandoned.push(sub.handle);
             } else {
+                self.record_completed_submission(sub.handle);
                 report.retired_completed.push(sub.handle);
             }
         }
+        self.compact_abandoned_fences(queue);
         Ok(report)
     }
 
@@ -656,6 +801,8 @@ impl GpuResourceTracker {
         self.host_maps.clear();
         self.readbacks.clear();
         self.abandoned_fences.clear();
+        self.abandoned_watermarks.clear();
+        self.recent_completed_submissions.clear();
         self.total_frees += freed_count;
         Ok(DeviceRecoveryReport {
             lost_epoch,

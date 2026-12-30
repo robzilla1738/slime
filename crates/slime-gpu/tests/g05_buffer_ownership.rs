@@ -638,3 +638,270 @@ fn bounded_device_memory_and_tracking_under_repeated_cancellation() {
         .is_err());
     assert!(tr.release_buffer(b).expect("free"));
 }
+
+#[test]
+fn round2_regressions_alternating_cancels_partial_barriers_readbacks_forged_and_cascade() {
+    // 1. Alternating cancel / complete stays strictly bounded (<= 64 intervals).
+    let mut tr = GpuResourceTracker::new(4096);
+    let q0 = QueueId(0);
+    let q1 = QueueId(1);
+    let mut first_cancelled_rb = None;
+    let mut second_live_rb = None;
+    for i in 0..5_000u64 {
+        let b = tr.allocate_buffer(shared_desc("alt", 128)).expect("alloc");
+        let e = tr.begin_encoder(q0).expect("enc");
+        tr.encode_dispatch(
+            e,
+            "step",
+            &[SubmissionBinding {
+                buffer: b,
+                span: SubresourceSpan::Whole,
+                group: 0,
+                binding: 0,
+                access: GpuAccessMode::ReadWrite,
+            }],
+        )
+        .expect("encode");
+        let sub = tr.submit(e, &[]).expect("submit").submission;
+        let rb = tr.begin_readback(sub, b, ByteSpan::new(0, 128)).expect("rb");
+        if i % 2 == 0 {
+            tr.cancel_submission(sub).expect("cancel odd");
+            if i == 0 {
+                first_cancelled_rb = Some(rb);
+            }
+            assert!(!tr.release_buffer(b).expect("deferred"));
+            tr.complete_fence(q0, sub.fence.value).expect("retire");
+        } else {
+            tr.complete_fence(q0, sub.fence.value).expect("complete");
+            if i == 1 {
+                second_live_rb = Some((rb, b));
+            } else {
+                tr.finish_readback(rb).expect("finish");
+                assert!(tr.release_buffer(b).expect("free"));
+            }
+        }
+    }
+    let st = tr.stats();
+    assert!(
+        st.abandoned_fence_intervals <= 64,
+        "alternating cancels must stay bounded: {}",
+        st.abandoned_fence_intervals
+    );
+    assert_eq!(
+        tr.finish_readback(first_cancelled_rb.expect("rb0"))
+            .expect_err("compacted cancelled readback must still fail")
+            .kind,
+        GpuErrorKind::AbandonedGeneration
+    );
+    // Live unconsumed readback created before compaction MUST still succeed!
+    let (live_rb, live_b) = second_live_rb.expect("rb1");
+    assert_eq!(
+        tr.host_write(live_b, ByteSpan::new(0, 64))
+            .expect_err("unconsumed readback must block CPU write")
+            .kind,
+        GpuErrorKind::InFlightHazard
+    );
+    tr.finish_readback(live_rb).expect("live readback succeeds");
+    tr.host_write(live_b, ByteSpan::new(0, 64))
+        .expect("write succeeds after readback finishes");
+    assert!(tr.release_buffer(live_b).expect("free live_b"));
+
+    // 2. Partial barriers must not erase unbarriered RAW hazards (both tracker & exclusivity).
+    let buf = tr.allocate_buffer(shared_desc("bar", 256)).expect("bar");
+    let eb = tr.begin_encoder(q0).expect("eb");
+    tr.encode_dispatch(
+        eb,
+        "w_whole",
+        &[SubmissionBinding {
+            buffer: buf,
+            span: SubresourceSpan::Whole,
+            group: 0,
+            binding: 0,
+            access: GpuAccessMode::ReadWrite,
+        }],
+    )
+    .expect("w_whole");
+    let h_c0 = tr
+        .encode_dispatch(
+            eb,
+            "r_col0",
+            &[SubmissionBinding {
+                buffer: buf,
+                span: SubresourceSpan::Column {
+                    column_index: 0,
+                    range: None,
+                },
+                group: 0,
+                binding: 0,
+                access: GpuAccessMode::Read,
+            }],
+        )
+        .expect("r_col0");
+    assert_eq!(h_c0[0].kind, GpuHazardKind::ReadAfterWrite);
+    let h_c1 = tr
+        .encode_dispatch(
+            eb,
+            "r_col1",
+            &[SubmissionBinding {
+                buffer: buf,
+                span: SubresourceSpan::Column {
+                    column_index: 1,
+                    range: None,
+                },
+                group: 0,
+                binding: 0,
+                access: GpuAccessMode::Read,
+            }],
+        )
+        .expect("r_col1");
+    assert_eq!(h_c1.len(), 1, "column 1 must retain RAW hazard after column 0 barrier");
+    tr.cancel_encoder(eb).expect("cancel eb");
+
+    let mut ex = GpuBindingExclusivity::new();
+    ex.record_dispatch(&GpuDispatchSpec {
+        name: "w_128".into(),
+        bindings: vec![GpuResourceBinding {
+            resource: GpuResourceTarget::ByteRange { buffer_id: 3, offset: 0, len: 128 },
+            group: 0,
+            binding: 0,
+            access: GpuAccessMode::ReadWrite,
+        }],
+    })
+    .expect("w_128");
+    let p_lo = ex
+        .record_dispatch(&GpuDispatchSpec {
+            name: "r_lo".into(),
+            bindings: vec![GpuResourceBinding {
+                resource: GpuResourceTarget::ByteRange { buffer_id: 3, offset: 0, len: 64 },
+                group: 0,
+                binding: 0,
+                access: GpuAccessMode::Read,
+            }],
+        })
+        .expect("r_lo");
+    assert_eq!(p_lo.hazards.len(), 1);
+    let p_hi = ex
+        .record_dispatch(&GpuDispatchSpec {
+            name: "r_hi".into(),
+            bindings: vec![GpuResourceBinding {
+                resource: GpuResourceTarget::ByteRange { buffer_id: 3, offset: 64, len: 64 },
+                group: 0,
+                binding: 0,
+                access: GpuAccessMode::Read,
+            }],
+        })
+        .expect("r_hi");
+    assert_eq!(p_hi.hazards.len(), 1, "[64..128) must retain RAW hazard after [0..64) barrier");
+
+    // 3. Forged/mismatched SubmissionHandle & ReadbackHandle rejected; fence 0 rejected.
+    assert!(tr.complete_fence(q0, 0).is_err());
+    let e_live = tr.begin_encoder(q0).expect("e_live");
+    tr.encode_dispatch(
+        e_live,
+        "w",
+        &[SubmissionBinding {
+            buffer: buf,
+            span: SubresourceSpan::Bytes(ByteSpan::new(0, 64)),
+            group: 0,
+            binding: 0,
+            access: GpuAccessMode::ReadWrite,
+        }],
+    )
+    .expect("encode");
+    let s_live = tr.submit(e_live, &[]).expect("submit").submission;
+    let mut zero_sub = s_live;
+    zero_sub.fence.value = 0;
+    assert_eq!(
+        tr.begin_readback(zero_sub, buf, ByteSpan::new(0, 32))
+            .expect_err("fence 0 must fail")
+            .kind,
+        GpuErrorKind::StaleHandle
+    );
+    let mut bad_sub = s_live;
+    bad_sub.id += 100;
+    assert_eq!(
+        tr.begin_readback(bad_sub, buf, ByteSpan::new(0, 32))
+            .expect_err("forged sub id must fail")
+            .kind,
+        GpuErrorKind::StaleHandle
+    );
+    let real_rb = tr.begin_readback(s_live, buf, ByteSpan::new(0, 32)).expect("real rb");
+    let mut bad_span_rb = real_rb;
+    bad_span_rb.span = ByteSpan::new(0, 64);
+    assert_eq!(
+        tr.cancel_readback(bad_span_rb)
+            .expect_err("tampered cancel_readback must fail")
+            .kind,
+        GpuErrorKind::StaleHandle
+    );
+    tr.complete_fence(q0, s_live.fence.value).expect("complete s_live");
+    assert_eq!(
+        tr.finish_readback(bad_span_rb)
+            .expect_err("tampered finish_readback span must fail")
+            .kind,
+        GpuErrorKind::StaleHandle
+    );
+    tr.finish_readback(real_rb).expect("untampered readback still works");
+
+    // 4. Same-queue FIFO and cross-queue dependent consumers cascade-invalidate on producer cancel;
+    //    disjoint consumers remain valid!
+    let e_p = tr.begin_encoder(q0).expect("e_p");
+    tr.encode_dispatch(
+        e_p,
+        "prod",
+        &[SubmissionBinding {
+            buffer: buf,
+            span: SubresourceSpan::Bytes(ByteSpan::new(0, 64)),
+            group: 0,
+            binding: 0,
+            access: GpuAccessMode::ReadWrite,
+        }],
+    )
+    .expect("prod");
+    let s_p = tr.submit(e_p, &[]).expect("s_p").submission;
+
+    let e_fifo = tr.begin_encoder(q0).expect("e_fifo");
+    tr.encode_dispatch(
+        e_fifo,
+        "fifo_cons",
+        &[SubmissionBinding {
+            buffer: buf,
+            span: SubresourceSpan::Bytes(ByteSpan::new(0, 64)),
+            group: 0,
+            binding: 0,
+            access: GpuAccessMode::Read,
+        }],
+    )
+    .expect("fifo_cons");
+    let s_fifo = tr.submit(e_fifo, &[]).expect("s_fifo").submission;
+    let rb_fifo = tr.begin_readback(s_fifo, buf, ByteSpan::new(0, 64)).expect("rb_fifo");
+
+    let e_disj = tr.begin_encoder(q1).expect("e_disj");
+    tr.encode_dispatch(
+        e_disj,
+        "disjoint_ok",
+        &[SubmissionBinding {
+            buffer: buf,
+            span: SubresourceSpan::Bytes(ByteSpan::new(128, 64)),
+            group: 0,
+            binding: 0,
+            access: GpuAccessMode::ReadWrite,
+        }],
+    )
+    .expect("disjoint");
+    let s_disj = tr.submit(e_disj, &[]).expect("s_disj").submission;
+    let rb_disj = tr.begin_readback(s_disj, buf, ByteSpan::new(128, 64)).expect("rb_disj");
+
+    let cancel = tr.cancel_submission(s_p).expect("cancel prod");
+    assert_eq!(cancel.cascaded_submissions, vec![s_fifo]);
+    tr.complete_fence(q0, s_fifo.fence.value).expect("retire q0");
+    assert_eq!(
+        tr.finish_readback(rb_fifo)
+            .expect_err("FIFO dependent readback must fail AbandonedGeneration")
+            .kind,
+        GpuErrorKind::AbandonedGeneration
+    );
+    tr.complete_fence(q1, s_disj.fence.value).expect("complete q1");
+    tr.finish_readback(rb_disj).expect("disjoint consumer stays valid");
+    assert!(tr.release_buffer(buf).expect("free bar"));
+}

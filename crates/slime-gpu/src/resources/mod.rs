@@ -294,6 +294,70 @@ impl SubresourceSpan {
         }
     }
 
+    /// True when `self` fully covers every byte of `inner`.
+    pub fn covers(self, inner: Self) -> bool {
+        if inner.is_empty() {
+            return true;
+        }
+        match (self, inner) {
+            (Self::Whole, _) => true,
+            (
+                Self::Column {
+                    column_index: a,
+                    range: ra,
+                },
+                Self::Column {
+                    column_index: b,
+                    range: rb,
+                },
+            ) => {
+                if a != b {
+                    return false;
+                }
+                match (ra, rb) {
+                    (None, _) => true,
+                    (Some(x), Some(y)) => x.contains(y),
+                    (Some(_), None) => false,
+                }
+            }
+            (Self::Bytes(a), Self::Bytes(b)) => a.contains(b),
+            _ => false,
+        }
+    }
+
+    /// Return the uncovered remainder after settling `covered` with a barrier.
+    pub(crate) fn subtract(self, covered: Self) -> Vec<Self> {
+        if !self.overlaps(covered) {
+            return vec![self];
+        }
+        if covered.covers(self) {
+            return Vec::new();
+        }
+        match (self, covered) {
+            (Self::Bytes(a), Self::Bytes(b)) => subtract_byte_span(a, b)
+                .into_iter()
+                .map(Self::Bytes)
+                .collect(),
+            (
+                Self::Column {
+                    column_index: a,
+                    range: Some(ra),
+                },
+                Self::Column {
+                    column_index: b,
+                    range: Some(rb),
+                },
+            ) if a == b => subtract_byte_span(ra, rb)
+                .into_iter()
+                .map(|r| Self::Column {
+                    column_index: a,
+                    range: Some(r),
+                })
+                .collect(),
+            _ => vec![self],
+        }
+    }
+
     fn is_empty(self) -> bool {
         matches!(
             self,
@@ -357,6 +421,8 @@ pub struct CompletionReport {
 pub struct CancelReport {
     /// Abandoned submission handle.
     pub submission: SubmissionHandle,
+    /// Downstream dependent submissions transitively invalidated.
+    pub cascaded_submissions: Vec<SubmissionHandle>,
     /// Number of pending readback handles invalidated immediately.
     pub invalidated_readbacks: usize,
     /// Bytes still awaiting hardware fence retirement before physical reuse.
@@ -398,6 +464,8 @@ pub struct CpuMutationReadiness {
     pub blocking_encoders: Vec<EncoderId>,
     /// Active host mappings overlapping the queried span.
     pub blocking_maps: Vec<u64>,
+    /// Unconsumed live readbacks overlapping the queried span.
+    pub blocking_readbacks: Vec<u64>,
     /// True if the device is currently lost.
     pub device_lost: bool,
 }
@@ -410,6 +478,7 @@ impl CpuMutationReadiness {
             && self.blocking_abandoned.is_empty()
             && self.blocking_encoders.is_empty()
             && self.blocking_maps.is_empty()
+            && self.blocking_readbacks.is_empty()
     }
 }
 
@@ -528,9 +597,13 @@ struct HostMapRecord {
     released_on_loss: bool,
 }
 
+const MAX_ABANDONED_INTERVALS: usize = 64;
+const MAX_RECENT_COMPLETED: usize = 256;
+
 struct ReadbackRecord {
-    buffer_id: u32,
-    submission_id: u64,
+    buffer: DeviceBufferHandle,
+    span: ByteSpan,
+    submission: SubmissionHandle,
 }
 
 /// Deterministic GPU buffer ownership and lifecycle state machine.
@@ -548,6 +621,8 @@ pub struct GpuResourceTracker {
     host_maps: BTreeMap<u64, HostMapRecord>,
     readbacks: BTreeMap<u64, ReadbackRecord>,
     abandoned_fences: BTreeMap<QueueId, Vec<(u64, u64)>>,
+    abandoned_watermarks: BTreeMap<QueueId, u64>,
+    recent_completed_submissions: std::collections::VecDeque<SubmissionHandle>,
     next_encoder_id: u64,
     next_submission_id: u64,
     next_map_id: u64,
@@ -576,6 +651,8 @@ impl GpuResourceTracker {
             host_maps: BTreeMap::new(),
             readbacks: BTreeMap::new(),
             abandoned_fences: BTreeMap::new(),
+            abandoned_watermarks: BTreeMap::new(),
+            recent_completed_submissions: std::collections::VecDeque::new(),
             next_encoder_id: 1,
             next_submission_id: 1,
             next_map_id: 1,
@@ -919,6 +996,10 @@ impl GpuResourceTracker {
     }
 
     fn record_abandoned_fence(&mut self, queue: QueueId, value: u64) {
+        let watermark = self.abandoned_watermarks.get(&queue).copied().unwrap_or(0);
+        if value <= watermark {
+            return;
+        }
         let intervals = self.abandoned_fences.entry(queue).or_default();
         let pos = intervals.partition_point(|&(start, _)| start <= value);
         let mut new_start = value;
@@ -943,15 +1024,91 @@ impl GpuResourceTracker {
             }
         }
         intervals.splice(remove_start..remove_end, [(new_start, new_end)]);
+        self.compact_abandoned_fences(queue);
     }
 
-    fn is_fence_abandoned(&self, queue: QueueId, value: u64) -> bool {
+    fn compact_abandoned_fences(&mut self, queue: QueueId) {
+        let completed = self.completed_fence(queue);
+        let Some(intervals) = self.abandoned_fences.get_mut(&queue) else {
+            return;
+        };
+        while intervals.len() > MAX_ABANDONED_INTERVALS {
+            let Some(&(first_start, first_end)) = intervals.first() else {
+                break;
+            };
+            if first_end > completed {
+                break;
+            }
+            let _ = (first_start, intervals.remove(0));
+            let wm = self.abandoned_watermarks.entry(queue).or_insert(0);
+            *wm = (*wm).max(first_end);
+        }
+    }
+
+    fn is_fence_abandoned_exact(&self, queue: QueueId, value: u64) -> bool {
         let Some(intervals) = self.abandoned_fences.get(&queue) else {
             return false;
         };
         let pos = intervals.partition_point(|&(start, _)| start <= value);
         pos > 0 && value <= intervals[pos - 1].1
     }
+
+    fn is_fence_abandoned(&self, queue: QueueId, value: u64) -> bool {
+        let wm = self.abandoned_watermarks.get(&queue).copied().unwrap_or(0);
+        value <= wm || self.is_fence_abandoned_exact(queue, value)
+    }
+
+    fn record_completed_submission(&mut self, handle: SubmissionHandle) {
+        if self.recent_completed_submissions.len() >= MAX_RECENT_COMPLETED {
+            self.recent_completed_submissions.pop_front();
+        }
+        self.recent_completed_submissions.push_back(handle);
+    }
+
+    fn check_readback_write_conflict(
+        &self,
+        buffer: DeviceBufferHandle,
+        span: SubresourceSpan,
+        access: GpuAccessMode,
+        context: &str,
+    ) -> Result<(), GpuError> {
+        if access != GpuAccessMode::ReadWrite {
+            return Ok(());
+        }
+        for (&rb_id, rb) in &self.readbacks {
+            if rb.buffer.id == buffer.id && span.overlaps(SubresourceSpan::Bytes(rb.span)) {
+                return Err(GpuError::with_context(
+                    GpuErrorKind::InFlightHazard,
+                    context,
+                    format!(
+                        "GPU write overlaps unconsumed readback {rb_id} on buffer slot {}",
+                        buffer.id
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn subtract_byte_span(a: ByteSpan, b: ByteSpan) -> Vec<ByteSpan> {
+    if !a.overlaps(b) {
+        return vec![a];
+    }
+    if b.contains(a) {
+        return Vec::new();
+    }
+    let (Some(ae), Some(be)) = (a.end(), b.end()) else {
+        return vec![a];
+    };
+    let mut out = Vec::with_capacity(2);
+    if b.offset > a.offset {
+        out.push(ByteSpan::new(a.offset, b.offset - a.offset));
+    }
+    if be < ae {
+        out.push(ByteSpan::new(be, ae - be));
+    }
+    out
 }
 
 fn to_resource_target(buffer_id: u32, span: SubresourceSpan) -> crate::exclusivity::GpuResourceTarget {

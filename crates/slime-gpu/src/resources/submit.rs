@@ -57,6 +57,7 @@ impl GpuResourceTracker {
                 ));
             }
             self.check_host_map_conflict(b.buffer, b.span, b.access, name)?;
+            self.check_readback_write_conflict(b.buffer, b.span, b.access, name)?;
         }
 
         for i in 0..bindings.len() {
@@ -145,6 +146,7 @@ impl GpuResourceTracker {
         let dst_sub = SubresourceSpan::Bytes(dst_span);
         self.check_host_map_conflict(src, src_sub, GpuAccessMode::Read, "encode_copy")?;
         self.check_host_map_conflict(dst, dst_sub, GpuAccessMode::ReadWrite, "encode_copy")?;
+        self.check_readback_write_conflict(dst, dst_sub, GpuAccessMode::ReadWrite, "encode_copy")?;
         let kind = match (src_desc.memory, dst_desc.memory) {
             (MemoryKind::StagingUpload | MemoryKind::Shared, MemoryKind::DeviceLocal) => {
                 TransferKind::Upload
@@ -287,6 +289,7 @@ impl GpuResourceTracker {
 
         for acc in &accesses {
             self.check_host_map_conflict(acc.buffer, acc.span, acc.access, "submit")?;
+            self.check_readback_write_conflict(acc.buffer, acc.span, acc.access, "submit")?;
             for sub in self.submissions.values() {
                 if !sub.touched_buffers.contains(&acc.buffer.id) {
                     continue;
@@ -416,15 +419,42 @@ impl GpuResourceTracker {
                 }
             }
             for acc in accesses {
-                if new_hazards
-                    .iter()
-                    .any(|h| matches_target(h.resource, acc.buffer.id, acc.span))
-                {
-                    rec.written_since_barrier
-                        .retain(|(id, s)| !(*id == acc.buffer.id && s.overlaps(acc.span)));
-                    rec.read_since_barrier
-                        .retain(|(id, s)| !(*id == acc.buffer.id && s.overlaps(acc.span)));
-                }
+                let next_written: Vec<_> = std::mem::take(&mut rec.written_since_barrier)
+                    .into_iter()
+                    .flat_map(|(id, s)| {
+                        if id == acc.buffer.id
+                            && new_hazards
+                                .iter()
+                                .any(|h| matches_target(h.resource, acc.buffer.id, acc.span))
+                        {
+                            s.subtract(acc.span)
+                                .into_iter()
+                                .map(|rem| (id, rem))
+                                .collect::<Vec<_>>()
+                        } else {
+                            vec![(id, s)]
+                        }
+                    })
+                    .collect();
+                rec.written_since_barrier = next_written;
+                let next_read: Vec<_> = std::mem::take(&mut rec.read_since_barrier)
+                    .into_iter()
+                    .flat_map(|(id, s)| {
+                        if id == acc.buffer.id
+                            && new_hazards
+                                .iter()
+                                .any(|h| matches_target(h.resource, acc.buffer.id, acc.span))
+                        {
+                            s.subtract(acc.span)
+                                .into_iter()
+                                .map(|rem| (id, rem))
+                                .collect::<Vec<_>>()
+                        } else {
+                            vec![(id, s)]
+                        }
+                    })
+                    .collect();
+                rec.read_since_barrier = next_read;
             }
             for acc in accesses {
                 match acc.access {
