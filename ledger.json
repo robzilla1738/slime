@@ -640,6 +640,22 @@
     "docs/v0.1.0/evidence/orders/V02"
    ]
   },
+  "W06": {
+   "agent": "w06-builder",
+   "branch": "v0.1.0/work/W06-keep-secrets-out-of-recordings",
+   "commit": "94182cc52c9086f4439c5c4cfed5c6f71263cbe9",
+   "evidence": "docs/v0.1.0/evidence/orders/W06/README.md",
+   "returned": "PR #160 Round 2 (94182cc5): 17/18 blind adversarial tests passed (all 12 #1226 fixes verified), 1 remaining live panic in scrub_dirty_page_runs (crates/slime-replay/src/privacy/scrub.rs:1505): hardcodes SNAPSHOT_PAGE_SIZE (4096) when writing back scrubbed bytes, panicking on sub-page GpuBufferSnapshot or trailing partial dirty pages (range end index 4096 out of range for slice of length 64).",
+   "since": "2026-12-30T18:51:11Z",
+   "submitted": "2026-12-30T20:12:30Z",
+   "until": "2026-12-31T08:19:19Z",
+   "writes": [
+    "crates/slime-replay/src/lib.rs",
+    "crates/slime-replay/src/privacy",
+    "crates/slime-replay/tests/w06_recording_privacy.rs",
+    "docs/v0.1.0/evidence/orders/W06"
+   ]
+  },
   "X01": {
    "agent": "x01-builder",
    "branch": "v0.1.0/work/X01-run-professional-text-tools-on-real-inpu",
@@ -985,21 +1001,6 @@
     "crates/slime-vm/tests/c04_vm_containment.rs",
     "docs/v0.1.0/evidence/orders/C04",
     "runtime/slime-rt-web/slime_host.mjs"
-   ]
-  },
-  "W06": {
-   "agent": "w06-builder",
-   "branch": "v0.1.0/work/W06-keep-secrets-out-of-recordings",
-   "commit": "94182cc52c9086f4439c5c4cfed5c6f71263cbe9",
-   "evidence": "docs/v0.1.0/evidence/orders/W06/README.md",
-   "returned": "PR #160 (4ee1e001) failed blind adversarial review: scan_crash_snapshot blind to all non-heap fields (encode_snapshot_json emits counts only); capture_request_archive leaks url query token + Secret request_id; capture_tape skips Value::Enum/Vec/Table/Columns; sanitize_log_line leaks url=/Digest/quoted Private/tab-separated tokens; std Base64 with _/- prefix bypassed; SeparatorStripped skipped for PlantedValue::Secret; lifetime-ref is_secret_type_name bypass; struct Public downgrades global Secret; register_mir_struct skips MANDATORY_DENY; purge_expired_dir aborts on corrupt SLMENC01 + symlink guard; non-canonical Base64 padding; capture_crash_snapshot policy=None/gpu_buffers/module_contains_secrets under Redact.",
-   "since": "2026-12-30T18:51:11Z",
-   "submitted": "2026-12-30T20:12:30Z",
-   "writes": [
-    "crates/slime-replay/src/lib.rs",
-    "crates/slime-replay/src/privacy",
-    "crates/slime-replay/tests/w06_recording_privacy.rs",
-    "docs/v0.1.0/evidence/orders/W06"
    ]
   },
   "X07": {
