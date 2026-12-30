@@ -376,7 +376,7 @@ fn record_expr(pkg: &mut ResolvedPackage, expr: &Expr) {
                 }
             }
         }
-        ExprKind::Block(b) | ExprKind::Loop { body: b } => record_block(pkg, b),
+        ExprKind::Block(b) | ExprKind::Loop { body: b, .. } => record_block(pkg, b),
         ExprKind::If {
             cond,
             then_branch,
@@ -416,6 +416,7 @@ fn record_expr(pkg: &mut ResolvedPackage, expr: &Expr) {
             record_block(pkg, body);
         }
         ExprKind::ComptimeFor { body, .. } => record_block(pkg, body),
+        ExprKind::Yield { value } => record_expr(pkg, value),
         _ => {}
     }
 }

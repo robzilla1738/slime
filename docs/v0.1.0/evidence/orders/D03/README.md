@@ -2,7 +2,7 @@
 
 - **Work order:** `docs/v0.1.0/work/D03.md`
 - **Branch:** `v0.1.0/work/D03-loops-and-closures-that-go-anywhere`
-- **Base commit (`origin/v0.1.0/integration`):** `24f28042`
+- **Base commit (`origin/v0.1.0/integration`):** `24f28042` (merged `c1e77ac7` / `P02` prior to submit)
 - **Proof-first failing commit:** `1047286f`
 - **Tested code commit:** `42f7b542`
 - **Host / toolchain:** `Darwin 27.3.0 arm64`, `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, `Homebrew clang version 23.1.8`, `node v26.15.1`, `Python 3.15.3`
@@ -30,7 +30,7 @@
    - Added `Fn -> FnMut -> FnOnce` coercions (`t10.rs`), `Box.new` closure hints, `Map.insert` coercion, callable `View`/`MutView`/`Box` targets, generic `F: Fn*` / `impl Fn*` bounds, `FnMut` mutability enforcement (`E0405`), and callable struct-field capability checks.
    - Dedicated `__t10_env_drop_N(&mut env)` fixes non-Copy captured-closure leaks (e.g., `Box<Fn>` capturing another `Box<Fn>`).
    - Root-cause fix for vtable compaction mismatch under `shake.rs`: always route empty-env closures through `MirIntrinsic::FatPtrMake` so `shake.rs` keeps and remaps `VtableId`, while LLVM, Cranelift, and VM fast-path empty no-drop `data_ty` to data word `0` with zero heap allocation and zero free.
-   - Minimal exhaustive-match updates in `crates/slime-check/examples/conformance_receivers.rs` and `crates/slime-cli/src/upgrade.rs` (4 lines, coordinated as disjoint with `P02` in `#401` and `#410`).
+   - Minimal exhaustive-match updates in `crates/slime-check/examples/conformance_receivers.rs`, `crates/slime-cli/src/upgrade.rs` (4 lines), and `crates/slime-pkg/src/trust.rs` (2 lines after merging `P02` `c1e77ac7`).
 
 ## Failing-First Proof vs Passing Controls
 
@@ -193,12 +193,12 @@ The initial concurrent-load `ci_perf_guard.py` run showed single-run timing spik
 
 - **`yield` status:** explicitly **proposed**; full language-level stabilization belongs to spec review.
 - **`contracts/v007_ops.toml` `Vec.sort_by_key` entry:** deferred until after `L09` merges (temporary `sort_by_key -> collections` fallback in `std_imports.rs`, `forms/item/registration.rs`, and `relower.rs`, per `#399`).
-- **`crates/slime-cli/src/upgrade.rs` (4-line exhaustive-match edit):** disjoint from `P02` edits (`#401`, `#410`), awaiting claim yield or `P02` merge at submission time.
+- **`crates/slime-cli/src/upgrade.rs` & `crates/slime-pkg/src/trust.rs`:** minimal exhaustive-match updates claimed on D03 after `P02` merged at `c1e77ac7`.
 - **Pre-existing upstream failures (not introduced by D03):**
   - `slime-db --test r13_repo_attack`: panics at `crates/slime-lower/src/collections/storage.rs:54` (`L03` commit `4813c218`) on `conformance/cases/feature/ownership_clone_derive.slime` step 1.
   - `slime-lower --test lists_maps_closures` (`fix3a`, `fix4`): fails `L06` commit `c6c7ca68` `E0315` requiring explicit `uses { Console }` on `pub fn run()`.
   - `slime-lower --test h09_split_guard`: upstream `shake.rs` (1,666 lines) and `semantics.rs` (>1,500 lines).
-  - `trap_diagnostics::trig_stale_handle` (`L03`), `cli_command_goldens::restore` (`P01`/`P02`).
+  - `trap_diagnostics::trig_stale_handle` (`L03`). (`cli_command_goldens::restore` was fixed in `P02` `c1e77ac7`.)
   - `tools/ci_perf_guard.py:173` checkout-path-length skew (mitigated here with equal 45-char worktree paths).
 - **Deferred host/campaign checks:** quiet-machine rerun of `shop.release_build_ms`, Linux and Windows CI verification, and full scorecard campaigns for `A01`, `A04`, and `A33`.
 - **Note on source landmarks:** `docs/v0.1.0/work/D03.md` cites reference snapshot `cdc18ee3`; actual edits target the post-`H08`/`H09` split layout on `v0.1.0/integration` (`24f28042`).
