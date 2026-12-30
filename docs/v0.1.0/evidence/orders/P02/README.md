@@ -4,7 +4,7 @@
 - Branch: `v0.1.0/work/P02-make-packages-safe-to-adopt`
 - Base: `v0.1.0/integration` at `24f28042fcb1ac0a133b5f6eb8b3665ed67840f8`
 - Proof-first failing commit: `44d98cf69ee9a117830601aa268fc721de8ecbcb`
-- Tested code commit: `1cce87af50b3b510f6a24aaab083ac8b04f5a0d5`
+- Tested code commit: `22aaae992e07fd01d2e6b57ceed948dd1af69c42` (Round 1 code commit: `1cce87af50b3b510f6a24aaab083ac8b04f5a0d5`)
 - Host: macOS 27.3.1 (26C91) arm64, Apple M5 Max
 - Tools: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, Homebrew `clang 23.1.8`, `Python 3.15.3`, `git 2.56.1`
 
@@ -90,3 +90,38 @@ Both fail on `packages/stream_parser/slime.lock` for path dependency `json = { p
 ## Raised-bar attack summary
 
 `crates/slime-pkg/tests/p02_safety.rs::replay_2026_build_script_and_50_plus_supply_chain_attacks` replays 53 distinct attacks (the 2026 `build.slime` + `postinstall.sh` + `Net`/`Fs` attack plus 52 additional attacks: 22 build/install script filenames including `package.json` install hooks, hidden `.slime_hook`, 7 forbidden manifest keys, direct `Net`/`Fs`/`Db` escalations, transitive `Net`/`Fs` laundering with full `app -> mid -> leaf` paths, submodule/inline-`mod`/nested-`fn` hidden `Net`, undeclared `extern "c"`/`links`/native inputs, unmangled `extern "c"` inside a dependency module attributed to the dependency via `FileId`, foreign code warning + block without `allow_trusted`, transitive foreign dep block, symlink escape, stolen owner key, revoked key, confusable `rnath` vs `math`, uppercase `MathUpper`, non-canonical Ed25519 `S >= L`, cross-version signature replay, corrupt `slime.lock` bypass, and `owner_pubkey` lock mismatch). Additional tests cover signed public-log yank surviving deleted `.yanked`, forged `.yanked` rejection, explicit owner-change approval, `host_tools` and `allow_links` gates, changed native inputs blocking updates and locked builds, duplicate JSON key rejection, and legacy `path:` lock restore compatibility.
+
+## Reviewer return fixes (Round 2, `22aaae99`)
+
+All 6 defects plus both minor hardenings returned by `p02-reviewer` against `2f373052` are fixed at root cause and covered by `crates/slime-pkg/tests/p02_safety.rs::review_regressions_log_hijack_native_sigs_contagion_transitive_and_escapes`:
+
+1. **CRITICAL — `transfer_registry_owner` log-key hijack** (`crates/slime-pkg/src/registry.rs`): added `verified.status.log_pubkey != log_key.public_key_hex()` check before `append_entries` so a wrong `log_key` cannot rewrite `checkpoint.json` or `registry.json`.
+2. **CRITICAL — Hardened registry native inputs hashed, signed, and logged** (`registry.rs`, `add.rs`, `lockfile.rs`, `vendor.rs`): bound `native_inputs_sha256` (when non-empty, leaving pure Slime package hashes and `slime-pkg-sig-v1` signatures byte-identical) into domain-separated Ed25519 release signatures (`slime-pkg-native-v1\n<name>\n<version>\n<sha256>\n<native_sha256>`), `LogEntry`, `IndexEntry`, `verify_log_internal`, `publish_registry_package` content collision checks, `install_from_registry`, and `verify_lockfile_inner`.
+3. **CRITICAL — Vendored native-input tampering on unlocked signed-registry builds and cache re-add** (`compile.rs`, `vendor.rs`, `add.rs`): `compile_graph_inner` now requires `pin.native_inputs_sha256 == package.native_inputs_sha256` and verifies `verify_package_release_signature` even when `locked = false`; `install_package_to` and `ensure_content_store` verify `native_inputs_digest`, `install_actions`, and `symlinks` on existing cache/store entries instead of returning early on `.slime`-only hash match; `restore_package_from_store` verifies `native_inputs_sha256` and release signature; `add_package_with_grants` checks `prior.native_inputs_sha256` across all packages in `prior_pins` (including transitive deps and the `only_unknown_imports` branch).
+4. **HIGH — Cross-package `any_trusted` contagion** (`graph.rs`, `trust.rs`, `compile.rs`): added `raw_ptr_uses` on `ResolvedPackage` (reset in `compile_test_overlay`), scanned `Ptr`/`MutPtr` across AST types in `record_type` (covering `Fn`, `Struct`, `Enum`, `TypeAlias`, `Const`, `Impl`, `Trait`, `Capability`, `Mod`, `Test`, `Let`, `WorkgroupVar`, and `TypeApply`), and rejected `raw_ptr_uses > 0 && !declared_trusted` per package with `E0221` in `verify_package_permissions_with_files`.
+5. **HIGH — Transitive `native inputs` deltas in `compare_upgrade`** (`upgrade.rs`): `contracts()` now hashes native inputs transitively across the dependency closure (`<pkg>:<rel_path>`), flagging transitive additions, removals, or edits as breaking `"native inputs"`.
+6. **MEDIUM — Passive-install scan bypasses** (`hash.rs`, `manifest.rs`, `registry.rs`): `package_json_has_install_hook` now parses `package.json` with `registry::parse_json_value` (decoding `\uXXXX` escapes and rejecting duplicate keys) and fails closed on unparseable `package.json`; `reject_forbidden_install_keys_recursive` checks every TOML table/array recursively (covering `[lib]`, `[target.native]`, `[dependencies.*]`, etc.) and adds `post_install`, `pre_install`, `prepublish`, `prepublishonly`, `build-script`, `pre-install`, `post-install`, `install-actions`, `install_action`, `install-action`, `pre_build`, `post_build`, `prebuild`, and `postbuild`.
+7. **Minor hardenings** (`add.rs`, `hash.rs`): `run_git` passes `-c protocol.ext.allow=never` and `install_from_git` rejects URLs containing `::`; `is_native_input` matches versioned shared libraries (`.so.<n>` and `.dylib.<n>`).
+
+Round 2 verification commands at `22aaae99`:
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-pkg
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 SLIME_ENFORCE_TIMING=0 cargo test --locked -p slime-cli --test cli_command_goldens --test t13_bind_audit --test t13b_cli_links_e2e --test ticket23_c_interop --test v05_cli_unify_e2e --test upgrade
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo clippy --locked --workspace --all-targets -- -D warnings
+SLIME=target/debug/slime bash apps/package_registry/smoke.sh
+bash tools/check_docs_codeblocks.sh
+python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+git diff --check
+```
+
+Round 2 observed results:
+
+- `slime-pkg`: 112 passed, 0 failed across all 23 test binaries (`p02_safety` 16/16 including the new Round 2 regression suite).
+- `cli_command_goldens` (2/2), `t13_bind_audit` (1/1), `t13b_cli_links_e2e` (5/5), `ticket23_c_interop` (5/5), `v05_cli_unify_e2e` (1/1), `upgrade` (1/1): all passed.
+- Strict workspace Clippy (`-D warnings`): exit 0.
+- `apps/package_registry/smoke.sh`: passed.
+- `bash tools/check_docs_codeblocks.sh`: 92 verified (`check=11`, `run=44`, `compile_fail=37`, `ignore=0`).
+- `swarm.py verify --against origin/v0.1.0/integration`: passed (177 orders, 45 gates, 28 inherited tickets).
+- `git diff --check`: clean.
+- Note: `target/release/slime` was measured on Round 1 (`1cce87af`: `30614528` bytes); Round 2 changed pure validation logic in `slime-pkg` only and did not rebuild release or alter any guarded hot path.
