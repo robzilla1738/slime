@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use slime_check::PointerWidth;
 use slime_cranelift::{JitOptions, LiveSession};
 use slime_diagnostics::SourceMap;
-use slime_llvm::{compile_native, compile_wasm, emit_module, emit_module_with_sources, CodegenOptions, OptLevel, Target};
+use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
 use slime_lower::{compile_to_mir_for_target, verify_mir, BuildProfile};
 use slime_vm::Vm;
 

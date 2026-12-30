@@ -963,7 +963,8 @@ static inline struct tm *slime_gmtime_r(const time_t *t, struct tm *out) {
 /* --- socket compatibility --- */
 static inline int slime_socket(int af, int type, int proto) {
     slime_wsa_ensure();
-    SOCKET s = WSASocketA(af, type, proto, NULL, 0, 0);
+    /* WSA_FLAG_OVERLAPPED matches socket(); non-overlapped sockets ignore SO_RCVTIMEO. */
+    SOCKET s = WSASocketA(af, type, proto, NULL, 0, WSA_FLAG_OVERLAPPED);
     if (s == INVALID_SOCKET) { slime_wsa_fail(); return -1; }
     return (int)(intptr_t)s;
 }
