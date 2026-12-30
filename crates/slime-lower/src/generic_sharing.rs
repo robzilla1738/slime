@@ -212,6 +212,9 @@ fn fn_fingerprint(func: &Function, self_id: FuncId, remap: &HashMap<FuncId, Func
     func.ret_ty.hash(&mut h);
     func.needs.hash(&mut h);
     func.is_no_alloc.hash(&mut h);
+    func.is_real_time.hash(&mut h);
+    func.is_may_park.hash(&mut h);
+    func.is_worker_blocking.hash(&mut h);
     func.is_pub.hash(&mut h);
     func.is_step.hash(&mut h);
     func.is_render.hash(&mut h);

@@ -3,7 +3,7 @@
 
 use std::fmt::{self, Write as _};
 
-use slime_mir::no_alloc::allocation_paths;
+use slime_mir::no_alloc::{allocation_paths, check_real_time_roots};
 use slime_mir::Module as MirModule;
 
 use crate::abi::{AbiError, AbiStruct, AbiType, ExportModule, LayoutContext, StructId, TargetAbi};
@@ -212,13 +212,15 @@ pub fn verify_audio_no_alloc(export: &ExportModule, mir: &MirModule) -> Result<(
             ));
             continue;
         };
-        if !mfn.is_no_alloc && mfn.gpu_stage.is_none() {
+        if !mfn.is_no_alloc && !mfn.is_real_time && mfn.gpu_stage.is_none() {
             errors.push(format!(
                 "audio cartridge entry `{}` must be proven `@no_alloc` (add `@no_alloc` annotation)",
                 f.export_symbol
             ));
         }
+        let mut saw_alloc = false;
         for path in allocation_paths(mir, mfn) {
+            saw_alloc = true;
             let chain = path
                 .hops
                 .iter()
@@ -229,6 +231,17 @@ pub fn verify_audio_no_alloc(export: &ExportModule, mir: &MirModule) -> Result<(
                 "audio cartridge entry `{}` is not `@no_alloc`: reaches `{}` via {chain}",
                 f.export_symbol, path.kind
             ));
+        }
+        if let Err(rt_diags) = check_real_time_roots(mir, &[mfn.id]) {
+            for diag in rt_diags {
+                if saw_alloc && diag.code == "E_ALLOC_IN_REAL_TIME" {
+                    continue;
+                }
+                errors.push(format!(
+                    "audio cartridge entry `{}` is not `@no_alloc`/real-time safe [{}]: {}",
+                    f.export_symbol, diag.code, diag.message
+                ));
+            }
         }
     }
     if errors.is_empty() {
@@ -368,6 +381,9 @@ pub fn extract_audio_contract(
     let structs: Vec<AudioStructLayout> = (0..export.structs.len())
         .map(|i| compute_struct_layout(export, StructId(i), target))
         .collect();
+    for s in &structs {
+        validate_struct_layout(s)?;
+    }
     let state = structs[state_id.0].clone();
     let params_struct = structs[params_id.0].clone();
     let cmd = cmd_id.map(|id| structs[id.0].clone());
@@ -433,6 +449,44 @@ fn compute_struct_layout(export: &ExportModule, id: StructId, target: TargetAbi)
         align: layout.align,
         fields,
     }
+}
+
+fn validate_struct_layout(s: &AudioStructLayout) -> Result<(), AudioAbiError> {
+    if s.align == 0 || !s.align.is_power_of_two() {
+        return Err(AudioAbiError::Contract(format!(
+            "audio layout `{}` has invalid alignment {}",
+            s.name, s.align
+        )));
+    }
+    if s.byte_size % s.align != 0 {
+        return Err(AudioAbiError::Contract(format!(
+            "audio layout `{}` size {} is not a multiple of alignment {}",
+            s.name, s.byte_size, s.align
+        )));
+    }
+    let mut prev_end = 0usize;
+    for f in &s.fields {
+        if f.align == 0 || !f.align.is_power_of_two() || f.offset % f.align != 0 {
+            return Err(AudioAbiError::Contract(format!(
+                "audio field `{}.{}` has misaligned offset {} for align {}",
+                s.name, f.name, f.offset, f.align
+            )));
+        }
+        let Some(end) = f.offset.checked_add(f.size) else {
+            return Err(AudioAbiError::Contract(format!(
+                "audio field `{}.{}` overflows layout size",
+                s.name, f.name
+            )));
+        };
+        if f.offset < prev_end || end > s.byte_size {
+            return Err(AudioAbiError::Contract(format!(
+                "audio field `{}.{}` [{}, {}) overlaps previous field or exceeds struct size {}",
+                s.name, f.name, f.offset, end, s.byte_size
+            )));
+        }
+        prev_end = end;
+    }
+    Ok(())
 }
 
 fn extract_params(
