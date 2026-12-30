@@ -1265,7 +1265,11 @@ pub fn judge_request_proof(
 
     // 4. Check archive completeness / gaps from crashes, ring overflow, or redaction.
     if !rec.complete {
-        let code = if rec.gaps.iter().any(|g| g.starts_with("redaction")) {
+        let code = if rec
+            .gaps
+            .iter()
+            .any(|g| g.starts_with("redaction") || g.starts_with("omitted_input:redacted:"))
+        {
             "E_INCONCLUSIVE_REDACTION_GAP"
         } else if rec.gaps.iter().any(|g| g.starts_with("unknown_schema")) {
             "E_INCONCLUSIVE_UNKNOWN_SCHEMA"
@@ -1273,7 +1277,11 @@ pub fn judge_request_proof(
             "E_INCONCLUSIVE_UNSUPPORTED_EFFECT"
         } else if rec.gaps.iter().any(|g| g.starts_with("unrecorded_schedule")) {
             "E_INCONCLUSIVE_SCHEDULE_GAP"
-        } else if rec.gaps.iter().any(|g| g.starts_with("missing_input")) {
+        } else if rec
+            .gaps
+            .iter()
+            .any(|g| g.starts_with("missing_input") || g.starts_with("omitted_input:"))
+        {
             "E_INCONCLUSIVE_MISSING_INPUT"
         } else {
             "E_INCONCLUSIVE_TRUNCATED"

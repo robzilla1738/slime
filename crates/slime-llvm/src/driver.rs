@@ -226,6 +226,49 @@ pub fn ir_referenced_symbols(llvm_ir: &str) -> BTreeSet<&str> {
     refs
 }
 
+/// Returns `true` iff `llvm_ir` references a recordable effect capability,
+/// task/sync primitive, or recorder hook.
+pub fn ir_uses_recordable_effect(llvm_ir: &str) -> bool {
+    let syms = ir_referenced_symbols(llvm_ir);
+    const PREFIXES: &[&str] = &[
+        "slime_cap_net_",
+        "slime_cap_tls_",
+        "slime_tls_",
+        "slime_cap_db_",
+        "slime_cap_fs_",
+        "slime_cap_http_",
+        "slime_cap_ws_",
+        "slime_http_v1_",
+        "slime_ws_v1_",
+        "slime_cap_process_",
+        "slime_cap_clock_",
+        "slime_cap_desktop_",
+        "slime_task_",
+        "slime_chan_",
+        "slime_lock_",
+        "slime_par_for_reduce",
+        "slime_record_",
+        "slime_runtime_record_",
+        "slime_ckpt_",
+    ];
+    PREFIXES.iter().any(|p| {
+        syms.range(*p..)
+            .next()
+            .is_some_and(|sym| sym.starts_with(p))
+    })
+}
+
+/// Returns `true` iff `llvm_ir` or `harness_c` requires the recording runtime.
+pub fn should_enable_recording(llvm_ir: &str, harness_c: Option<&str>) -> bool {
+    ir_uses_recordable_effect(llvm_ir)
+        || harness_c.is_some_and(|h| {
+            h.contains("slime_record_")
+                || h.contains("slime_runtime_record_")
+                || h.contains("slime_ckpt_")
+                || h.contains("slime_cap_")
+        })
+}
+
 /// Like [`compile_native_staged`], with optional parallel LLVM code generation.
 #[allow(clippy::too_many_arguments)]
 pub fn compile_native_with_units(
@@ -252,6 +295,52 @@ pub fn compile_native_with_units(
     } else {
         tmp.join("shim.c")
     };
+    let ir_syms = ir_referenced_symbols(llvm_ir);
+    let has_sym = |sym: &str| ir_syms.contains(sym);
+    let has_prefix = |prefix: &str| {
+        ir_syms
+            .range(prefix..)
+            .next()
+            .is_some_and(|sym| sym.starts_with(prefix))
+    };
+    let uses_tasks = has_prefix("slime_task_")
+        || has_prefix("slime_chan_")
+        || has_prefix("slime_lock_")
+        || has_sym("slime_par_for_reduce");
+    let uses_cap_clock = has_prefix("slime_cap_clock_");
+    let uses_cap_fs = has_prefix("slime_cap_fs_");
+    let uses_cap_db = has_prefix("slime_cap_db_");
+    let uses_cap_process = has_prefix("slime_cap_process_");
+    let uses_cap_http = has_prefix("slime_cap_http_");
+    let uses_cap_ws = has_prefix("slime_cap_ws_");
+    let uses_cap_tls = has_prefix("slime_cap_tls_") || has_prefix("slime_tls_");
+    let uses_cap_net = has_prefix("slime_cap_net_") || uses_cap_tls;
+    let uses_cap_desktop = has_prefix("slime_cap_desktop_");
+    let uses_desktop_a11y = has_prefix("slime_cap_desktop_a11y_");
+    let uses_desktop_menu = has_prefix("slime_cap_desktop_menu_");
+    let uses_http_ffi =
+        uses_cap_http || uses_cap_ws || has_prefix("slime_http_v1_") || has_prefix("slime_ws_v1_");
+    // Erase unreachable recording/checkpoint machinery in pure programs that
+    // use no recordable effect, task sync primitive, or harness recorder hook.
+    let uses_recordable_effect = uses_cap_net
+        || uses_cap_db
+        || uses_cap_fs
+        || uses_cap_tls
+        || uses_http_ffi
+        || uses_cap_process
+        || uses_cap_clock
+        || uses_cap_desktop
+        || uses_tasks
+        || has_prefix("slime_record_")
+        || has_prefix("slime_runtime_record_")
+        || has_prefix("slime_ckpt_")
+        || harness_c.is_some_and(|h| {
+            h.contains("slime_record_")
+                || h.contains("slime_runtime_record_")
+                || h.contains("slime_ckpt_")
+                || h.contains("slime_cap_")
+        });
+    let record_enabled = record_enabled && uses_recordable_effect;
     let staged_ir = if record_enabled {
         crate::emit::recording_ir(llvm_ir)?
     } else {
@@ -302,14 +391,6 @@ pub fn compile_native_with_units(
              #endif\n",
         );
     }
-    let ir_syms = ir_referenced_symbols(llvm_ir);
-    let has_sym = |sym: &str| ir_syms.contains(sym);
-    let has_prefix = |prefix: &str| {
-        ir_syms
-            .range(prefix..)
-            .next()
-            .is_some_and(|sym| sym.starts_with(prefix))
-    };
     let uses_trap_site = options.trap_mode == TrapMode::TrapSite || has_sym("__slime_trap_site");
     if uses_trap_site {
         shim.push_str(
@@ -357,23 +438,6 @@ pub fn compile_native_with_units(
     let rec_c_path = tmp.join("slime_record.c");
     let ckpt_c_path = tmp.join("slime_checkpoint.c");
     let tasks_c_path = tmp.join("slime_tasks.c");
-    let uses_tasks = has_prefix("slime_task_")
-        || has_prefix("slime_chan_")
-        || has_prefix("slime_lock_")
-        || has_sym("slime_par_for_reduce");
-    let uses_cap_clock = has_prefix("slime_cap_clock_");
-    let uses_cap_fs = has_prefix("slime_cap_fs_");
-    let uses_cap_db = has_prefix("slime_cap_db_");
-    let uses_cap_process = has_prefix("slime_cap_process_");
-    let uses_cap_http = has_prefix("slime_cap_http_");
-    let uses_cap_ws = has_prefix("slime_cap_ws_");
-    let uses_cap_tls = has_prefix("slime_cap_tls_") || has_prefix("slime_tls_");
-    let uses_cap_net = has_prefix("slime_cap_net_") || uses_cap_tls;
-    let uses_cap_desktop = has_prefix("slime_cap_desktop_");
-    let uses_desktop_a11y = has_prefix("slime_cap_desktop_a11y_");
-    let uses_desktop_menu = has_prefix("slime_cap_desktop_menu_");
-    let uses_http_ffi =
-        uses_cap_http || uses_cap_ws || has_prefix("slime_http_v1_") || has_prefix("slime_ws_v1_");
     let mut cap_c_srcs: Vec<PathBuf> = Vec::new();
     let mut cap_objc_srcs: Vec<PathBuf> = Vec::new();
     let mut cap_cflags: Vec<String> = Vec::new();
