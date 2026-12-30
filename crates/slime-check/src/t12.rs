@@ -97,9 +97,9 @@ fn transfer_error_inner(
         | Ty::Secret(t) | Ty::Range(t) => {
             transfer_error_inner(hir, t, boundary, visited, require)
         }
-        Ty::Shared(t) => transfer_error_inner(hir, t, Boundary::Transfer, visited, require)
+        Ty::Shared(t) | Ty::Weak(t) => transfer_error_inner(hir, t, Boundary::Transfer, visited, require)
             .or_else(|| transfer_error_inner(hir, t, Boundary::Scoped, visited, require))
-            .map(|reason| format!("Shared<T> value must be Send and Sync: {reason}")),
+            .map(|reason| format!("Shared<T>/Weak<T> value must be Send and Sync: {reason}")),
         Ty::Result(a, b) | Ty::Map(a, b) => {
             transfer_error_inner(hir, a, boundary, visited, require)
                 .or_else(|| transfer_error_inner(hir, b, boundary, visited, require))
@@ -1043,6 +1043,7 @@ fn linear_handle_reason_inner(
         | Ty::View(t)
         | Ty::Owned(t)
         | Ty::Shared(t)
+        | Ty::Weak(t)
         | Ty::Box(t)
         | Ty::Secret(t)
         | Ty::Range(t) => linear_handle_reason_inner(hir, t, visited),

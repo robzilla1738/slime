@@ -65,6 +65,21 @@ pub enum MirIntrinsic {
         shared_struct: StructId,
         drop_fn: Option<FuncId>,
     },
+    /// Increment weak refcount of a live `Shared<T>` and return a `Weak<T>` handle.
+    WeakDowngrade {
+        shared_struct: StructId,
+        weak_struct: StructId,
+    },
+    /// Increment weak refcount of a live `Weak<T>` and return the same `Weak<T>` handle.
+    WeakClone { weak_struct: StructId },
+    /// Attempt to upgrade `Weak<T>` to `Shared<T>`; returns handle `u64` or `0` if expired.
+    WeakUpgrade { weak_struct: StructId },
+    /// Atomic `Acquire` load of the live strong refcount (`u64`).
+    WeakStrongCount { weak_struct: StructId },
+    /// Atomic `Acquire` load of the live weak refcount excluding the implicit strong ref (`u64`).
+    WeakWeakCount { weak_struct: StructId },
+    /// Decrement weak refcount; frees control block when it reaches `0`.
+    WeakDrop { weak_struct: StructId },
     /// Pack `(data, vtable_id)` into a fat-pointer struct; heap-allocates `data` when `owned`.
     FatPtrMake {
         fat_struct: StructId,
@@ -238,6 +253,12 @@ fn visit_intrinsic_func_ids(intr: &MirIntrinsic, visit: &mut impl FnMut(FuncId))
         | MirIntrinsic::SharedClone { .. }
         | MirIntrinsic::SharedGet { .. }
         | MirIntrinsic::SharedRefCount { .. }
+        | MirIntrinsic::WeakDowngrade { .. }
+        | MirIntrinsic::WeakClone { .. }
+        | MirIntrinsic::WeakUpgrade { .. }
+        | MirIntrinsic::WeakStrongCount { .. }
+        | MirIntrinsic::WeakWeakCount { .. }
+        | MirIntrinsic::WeakDrop { .. }
         | MirIntrinsic::FatPtrMake { .. }
         | MirIntrinsic::FatPtrCall { .. }
         | MirIntrinsic::FatPtrDrop { .. }
@@ -315,6 +336,12 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::SharedClone { .. }
         | MirIntrinsic::SharedGet { .. }
         | MirIntrinsic::SharedRefCount { .. }
+        | MirIntrinsic::WeakDowngrade { .. }
+        | MirIntrinsic::WeakClone { .. }
+        | MirIntrinsic::WeakUpgrade { .. }
+        | MirIntrinsic::WeakStrongCount { .. }
+        | MirIntrinsic::WeakWeakCount { .. }
+        | MirIntrinsic::WeakDrop { .. }
         | MirIntrinsic::FatPtrMake { .. }
         | MirIntrinsic::FatPtrCall { .. }
         | MirIntrinsic::FatPtrDrop { .. }
@@ -765,6 +792,7 @@ impl Function {
                         }
                         Rvalue::Borrow { .. }
                         | Rvalue::EnumTag(_)
+                        | Rvalue::HandleParts(_)
                         | Rvalue::StaticBytes(_)
                         | Rvalue::Len(_)
                         | Rvalue::SliceOffset { .. }
@@ -784,6 +812,7 @@ impl Function {
                     | Statement::TableReserve { additional: value, .. }
                     | Statement::TableRemove { handle: value, .. }
                     | Statement::TableSwapRemove { handle: value, .. }
+                    | Statement::TableTake { handle: value, .. }
                     | Statement::ColumnsReserve { additional: value, .. }
                     | Statement::ColumnsPush { value, .. }
                     | Statement::ColumnsRemove { index: value, .. }
@@ -879,7 +908,8 @@ impl Function {
                 | Rvalue::TableGet { handle: capacity, .. }
                 | Rvalue::TableGetMut { handle: capacity, .. }
                 | Rvalue::TableGetAt { dense_index: capacity, .. }
-                | Rvalue::TableHandleAt { dense_index: capacity, .. } => operand(capacity, map)?,
+                | Rvalue::TableHandleAt { dense_index: capacity, .. }
+                | Rvalue::HandleParts(capacity) => operand(capacity, map)?,
                 Rvalue::Borrow { .. } | Rvalue::EnumTag(_) | Rvalue::StaticBytes(_)
                 | Rvalue::Len(_) | Rvalue::SliceOffset { .. } | Rvalue::ReadGlobal(_)
                 | Rvalue::TableLen { .. } | Rvalue::BufferView { .. } | Rvalue::FreezeBuffer { .. }
@@ -910,7 +940,8 @@ impl Function {
                         operand(value, &mut map)?;
                     }
                     Statement::TableRemove { handle, .. }
-                    | Statement::TableSwapRemove { handle, .. } => operand(handle, &mut map)?,
+                    | Statement::TableSwapRemove { handle, .. }
+                    | Statement::TableTake { handle, .. } => operand(handle, &mut map)?,
                     Statement::TableSetAt { dense_index, value, .. } => {
                         operand(dense_index, &mut map)?;
                         operand(value, &mut map)?;

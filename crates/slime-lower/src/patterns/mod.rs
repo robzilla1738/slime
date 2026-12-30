@@ -606,6 +606,29 @@ impl MirLowerCtx<'_> {
                     );
                 }
             }
+            Type::Handle(_) => {
+                let lp = bc.value(
+                    Type::Tuple(vec![Type::U32, Type::U32, Type::U32]),
+                    Rvalue::HandleParts(Operand::Copy(l)),
+                    span,
+                );
+                let rp = bc.value(
+                    Type::Tuple(vec![Type::U32, Type::U32, Type::U32]),
+                    Rvalue::HandleParts(Operand::Copy(r)),
+                    span,
+                );
+                let (Operand::Copy(lp) | Operand::Move(lp)) = lp else { unreachable!("handle parts") };
+                let (Operand::Copy(rp) | Operand::Move(rp)) = rp else { unreachable!("handle parts") };
+                for idx in 0..3u32 {
+                    bc.compare(
+                        Operand::Copy(lp.clone().field(idx)),
+                        BinOp::Eq,
+                        Operand::Copy(rp.clone().field(idx)),
+                        fail,
+                        span,
+                    );
+                }
+            }
             Type::Unit => {}
             _ => bc.compare(Operand::Copy(l), BinOp::Eq, Operand::Copy(r), fail, span),
         }

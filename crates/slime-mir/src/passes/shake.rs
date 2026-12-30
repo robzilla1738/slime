@@ -152,8 +152,17 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                         }
                     }
                     MirIntrinsic::SharedClone { shared_struct }
-                    | MirIntrinsic::SharedRefCount { shared_struct } => {
+                    | MirIntrinsic::SharedRefCount { shared_struct }
+                    | MirIntrinsic::WeakClone { weak_struct: shared_struct }
+                    | MirIntrinsic::WeakUpgrade { weak_struct: shared_struct }
+                    | MirIntrinsic::WeakStrongCount { weak_struct: shared_struct }
+                    | MirIntrinsic::WeakWeakCount { weak_struct: shared_struct }
+                    | MirIntrinsic::WeakDrop { weak_struct: shared_struct } => {
                         mark_struct(module, *shared_struct, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs, &mut live_slice_elems);
+                    }
+                    MirIntrinsic::WeakDowngrade { shared_struct, weak_struct } => {
+                        mark_struct(module, *shared_struct, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs, &mut live_slice_elems);
+                        mark_struct(module, *weak_struct, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs, &mut live_slice_elems);
                     }
                     MirIntrinsic::FatPtrMake { fat_struct, vtable, data_ty, .. } => {
                         mark_struct(module, *fat_struct, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs, &mut live_slice_elems);
@@ -433,6 +442,7 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                             }
                             Rvalue::Borrow { .. }
                             | Rvalue::EnumTag(_)
+                            | Rvalue::HandleParts(_)
                             | Rvalue::Len(_)
                             | Rvalue::SliceOffset { .. }
                             | Rvalue::BufferView { .. } | Rvalue::FreezeBuffer { .. } | Rvalue::TableLen { .. }
@@ -469,7 +479,8 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                             visit_op(value);
                         }
                         Statement::TableRemove { handle, .. }
-                        | Statement::TableSwapRemove { handle, .. } => visit_op(handle),
+                        | Statement::TableSwapRemove { handle, .. }
+                        | Statement::TableTake { handle, .. } => visit_op(handle),
                         Statement::TableRetainMut {
                             callback,
                             extra_args,
@@ -847,6 +858,25 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                     shared_struct: struct_map[shared_struct],
                     drop_fn: drop_fn.map(|df| func_map[&df]),
                 },
+                MirIntrinsic::WeakDowngrade { shared_struct, weak_struct } => MirIntrinsic::WeakDowngrade {
+                    shared_struct: struct_map[shared_struct],
+                    weak_struct: struct_map[weak_struct],
+                },
+                MirIntrinsic::WeakClone { weak_struct } => MirIntrinsic::WeakClone {
+                    weak_struct: struct_map[weak_struct],
+                },
+                MirIntrinsic::WeakUpgrade { weak_struct } => MirIntrinsic::WeakUpgrade {
+                    weak_struct: struct_map[weak_struct],
+                },
+                MirIntrinsic::WeakStrongCount { weak_struct } => MirIntrinsic::WeakStrongCount {
+                    weak_struct: struct_map[weak_struct],
+                },
+                MirIntrinsic::WeakWeakCount { weak_struct } => MirIntrinsic::WeakWeakCount {
+                    weak_struct: struct_map[weak_struct],
+                },
+                MirIntrinsic::WeakDrop { weak_struct } => MirIntrinsic::WeakDrop {
+                    weak_struct: struct_map[weak_struct],
+                },
                 MirIntrinsic::FatPtrMake { fat_struct, vtable, data_ty, owned } => MirIntrinsic::FatPtrMake {
                     fat_struct: struct_map[fat_struct],
                     vtable: vtable_map[vtable],
@@ -973,6 +1003,7 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                                     operands: operands.iter().map(remap_op).collect(),
                                 },
                                 Rvalue::EnumTag(p) => Rvalue::EnumTag(p.clone()),
+                                Rvalue::HandleParts(op) => Rvalue::HandleParts(remap_op(op)),
                                 Rvalue::Subslice { place, start, end, mutable } => Rvalue::Subslice {
                                     place: place.clone(),
                                     start: remap_op(start),
@@ -1150,6 +1181,19 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                         } => Statement::TableSwapRemove {
                             table: table.clone(),
                             handle: remap_op(handle),
+                            dst: dst.clone(),
+                            span: *span,
+                        },
+                        Statement::TableTake {
+                            table,
+                            handle,
+                            swap,
+                            dst,
+                            span,
+                        } => Statement::TableTake {
+                            table: table.clone(),
+                            handle: remap_op(handle),
+                            swap: *swap,
                             dst: dst.clone(),
                             span: *span,
                         },

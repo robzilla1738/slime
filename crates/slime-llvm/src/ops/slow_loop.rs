@@ -91,6 +91,7 @@ pub(crate) fn analyze_slow_loop_outline(
                             }
                         }
                         Rvalue::EnumTag(p) | Rvalue::Len(p) => collect_locals_in_place(p, &mut rhs_uses),
+                        Rvalue::HandleParts(op) => collect_locals_in_operand(op, &mut rhs_uses),
                         _ => return None,
                     }
                     for u in rhs_uses {
@@ -219,6 +220,9 @@ pub(crate) fn analyze_slow_loop_outline(
                             collect_locals_in_place(base, &mut read_outside);
                             collect_locals_in_place(sub, &mut read_outside);
                         }
+                        Rvalue::HandleParts(op) => {
+                            collect_locals_in_operand(op, &mut read_outside);
+                        }
                         Rvalue::Borrow { place: p, .. }
                         | Rvalue::EnumTag(p)
                         | Rvalue::Len(p)
@@ -241,6 +245,7 @@ pub(crate) fn analyze_slow_loop_outline(
                 | Statement::ColumnsPush { value: op, .. }
                 | Statement::TableRemove { handle: op, .. }
                 | Statement::TableSwapRemove { handle: op, .. }
+                | Statement::TableTake { handle: op, .. }
                 | Statement::ColumnsRemove { index: op, .. }
                 | Statement::ColumnsSwapRemove { index: op, .. }
                 | Statement::Assert { cond: op, .. } => collect_locals_in_operand(op, &mut read_outside),

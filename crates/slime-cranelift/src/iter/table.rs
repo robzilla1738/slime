@@ -42,8 +42,10 @@ pub(crate) extern "C" fn rt_table_new(
             };
             host.buffers.insert(id, buf);
         } else {
+            let mut inst = TableInstance::new(table_id, sid, cols, capacity);
+            inst.arena_id = id as u32;
             host.tables.insert(id, HostTable {
-                instance: TableInstance::new(table_id, sid, cols, capacity), elem_ty,
+                instance: inst, elem_ty,
             });
         }
         host.next_table_handle += 1;
@@ -299,6 +301,17 @@ pub(crate) extern "C" fn rt_table_get(
         return err_code(TrapCode::Panic);
     };
     with_host_mut(ctx, |host| {
+        if let Some(buf) = host.read_buffer(tbl_handle) {
+            if h.table_id != buf.table_id {
+                return err_code(TrapCode::WrongTable);
+            }
+            if h.gen != 1 || h.slot >= buf.len {
+                return err_code(TrapCode::StaleHandle);
+            }
+            return buf
+                .read(h.slot, out_val_ptr, out_val_len)
+                .map_or_else(err_code, |()| ok());
+        }
         if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
             return err_code(code);
         }
@@ -309,7 +322,7 @@ pub(crate) extern "C" fn rt_table_get(
             Ok(v) => v,
             Err(code) => {
                 let expected = tbl.instance.slots.get(h.slot as usize).map_or(0, |e| e.gen);
-                let tid = tbl.instance.table_id;
+                let tid = tbl.instance.arena_id;
                 record_table_trap_ops(host, tid, tbl.instance.len(), expected, Some(h), None, code);
                 return err_code(code);
             }
@@ -379,7 +392,7 @@ pub(crate) extern "C" fn rt_table_get_mut(
             Ok(d) => d,
             Err(code) => {
                 let expected = tbl.instance.slots.get(h.slot as usize).map_or(0, |e| e.gen);
-                let tid = tbl.instance.table_id;
+                let tid = tbl.instance.arena_id;
                 record_table_trap_ops(host, tid, tbl.instance.len(), expected, Some(h), None, code);
                 return err_code(code);
             }
@@ -472,7 +485,7 @@ pub(crate) extern "C" fn rt_table_get_at(
         let val = match tbl.instance.get_at(dense_idx) {
             Ok(v) => v,
             Err(code) => {
-                let tid = tbl.instance.table_id;
+                let tid = tbl.instance.arena_id;
                 let len = tbl.instance.len();
                 record_table_trap_ops(host, tid, len, 0, None, Some(dense_idx as u64), code);
                 return err_code(code);
@@ -539,7 +552,7 @@ pub(crate) extern "C" fn rt_table_handle_at(
                 ok()
             }
             Err(code) => {
-                let tid = tbl.instance.table_id;
+                let tid = tbl.instance.arena_id;
                 let len = tbl.instance.len();
                 record_table_trap_ops(host, tid, len, 0, None, Some(dense_idx as u64), code);
                 err_code(code)
@@ -596,7 +609,7 @@ pub(crate) extern "C" fn rt_table_set(
             }
             Err(code) => {
                 let expected = tbl.instance.slots.get(h.slot as usize).map_or(0, |e| e.gen);
-                let tid = tbl.instance.table_id;
+                let tid = tbl.instance.arena_id;
                 let len = tbl.instance.len();
                 record_table_trap_ops(host, tid, len, expected, Some(h), None, code);
                 err_code(code)
@@ -652,7 +665,7 @@ pub(crate) extern "C" fn rt_table_set_at(
                 ok()
             }
             Err(code) => {
-                let tid = tbl.instance.table_id;
+                let tid = tbl.instance.arena_id;
                 let len = tbl.instance.len();
                 record_table_trap_ops(host, tid, len, 0, None, Some(dense_idx as u64), code);
                 err_code(code)
@@ -703,7 +716,7 @@ pub(crate) extern "C" fn rt_table_remove(
             }
             Err(code) => {
                 let expected = tbl.instance.slots.get(h.slot as usize).map_or(0, |e| e.gen);
-                let tid = tbl.instance.table_id;
+                let tid = tbl.instance.arena_id;
                 let len = tbl.instance.len();
                 record_table_trap_ops(host, tid, len, expected, Some(h), None, code);
                 err_code(code)
@@ -754,7 +767,7 @@ pub(crate) extern "C" fn rt_table_swap_remove(
             }
             Err(code) => {
                 let expected = tbl.instance.slots.get(h.slot as usize).map_or(0, |e| e.gen);
-                let tid = tbl.instance.table_id;
+                let tid = tbl.instance.arena_id;
                 let len = tbl.instance.len();
                 record_table_trap_ops(host, tid, len, expected, Some(h), None, code);
                 err_code(code)
@@ -1037,7 +1050,7 @@ pub(crate) extern "C" fn rt_table_pair_mut(
             let (da, db) = match tbl.instance.resolve_pair_mut(ha, hb) {
                 Ok(pair) => pair,
                 Err(code) => {
-                    let tid = tbl.instance.table_id;
+                    let tid = tbl.instance.arena_id;
                     let len = tbl.instance.len();
                     let expected = tbl.instance.slots.get(ha.slot as usize).map_or(0, |e| e.gen);
                     record_table_trap_ops(host, tid, len, expected, Some(ha), None, code);

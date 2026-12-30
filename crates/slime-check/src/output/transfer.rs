@@ -20,6 +20,7 @@ fn contains_unknown_ty(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) -
         | Ty::MutView(t)
         | Ty::Owned(t)
         | Ty::Shared(t)
+        | Ty::Weak(t)
         | Ty::Box(t)
         | Ty::Secret(t)
         | Ty::Wrapping(t)

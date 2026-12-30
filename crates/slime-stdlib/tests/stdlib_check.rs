@@ -26,7 +26,7 @@ fn repo_std_dir() -> PathBuf {
 
 #[test]
 fn all_std_modules_parse_format_roundtrip_and_type_check() {
-    assert_eq!(ALL_MODULES.len(), 31, "expected 31 std modules");
+    assert_eq!(ALL_MODULES.len(), 32, "expected 32 std modules");
     assert!(get_module("math").is_some());
     assert!(get_module("utf8").is_some());
     assert!(get_module("io").is_some());
@@ -45,10 +45,11 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
     assert!(get_module("wire").is_some());
     assert!(get_module("cli").is_some());
     assert!(get_module("serde").is_some());
+    assert!(get_module("graph").is_some());
     assert!(get_module("nonexistent").is_none());
 
     assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 7);
-    assert_eq!(modules_in_layer(StdLayer::Collections).count(), 8);
+    assert_eq!(modules_in_layer(StdLayer::Collections).count(), 9);
     assert_eq!(modules_in_layer(StdLayer::TextData).count(), 4);
     assert_eq!(modules_in_layer(StdLayer::Domain).count(), 4);
     assert_eq!(modules_in_layer(StdLayer::Simulation).count(), 1);
@@ -80,6 +81,7 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
             "collections.slime",
             "color.slime",
             "csv.slime",
+            "graph.slime",
             "http.slime",
             "io.slime",
             "iter.slime",

@@ -56,6 +56,7 @@ impl<'a> MirLowerCtx<'a> {
             // A failing guard must leave a linear payload for subsequent arms.
             let defer_move = !borrowed && arm.guard.is_some() && self.module.is_type_linear(&sc_ty);
             let saved = defer_move.then(|| (bc.locals.clone(), bc.is_ref_param.clone()));
+            bc.owned_scopes.push(Vec::new());
             if borrowed || defer_move {
                 self.bind_pattern_by_ref(bc, scrutinee_place.clone(), &sc_ty, &arm.pattern, span);
             } else {
@@ -68,6 +69,7 @@ impl<'a> MirLowerCtx<'a> {
                     bc.is_ref_param = refs;
                 }
                 if bc.terminated {
+                    bc.owned_scopes.pop();
                     bc.cur_block = next_bb;
                     bc.terminated = false;
                     continue;
@@ -88,14 +90,18 @@ impl<'a> MirLowerCtx<'a> {
             };
             if !bc.terminated {
                 if let Some(ol) = out {
+                    t10::mark_moved_expr(bc, &arm.body);
                     bc.emit(Statement::Assign {
                         place: Place::local(ol),
                         rvalue: Rvalue::Use(val),
                         span,
                     });
                 }
+                self.emit_pop_owned_scope(bc, span);
                 bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(join_bb));
                 any_open = true;
+            } else {
+                bc.owned_scopes.pop();
             }
             bc.cur_block = next_bb;
             bc.terminated = false;
@@ -439,6 +445,9 @@ impl<'a> MirLowerCtx<'a> {
                     rvalue: Rvalue::Use(self.read_place_op(&bc.func, place)),
                     span,
                 });
+                if !is_ref {
+                    t10::track_owned_local(&self.module, bc, ml);
+                }
                 if let Some(inner) = subpattern {
                     self.bind_pattern_mir(bc, Place::local(ml), ty, inner, span);
                 }

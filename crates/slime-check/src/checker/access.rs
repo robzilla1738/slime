@@ -457,12 +457,24 @@ impl Checker<'_> {
             );
             return Ty::Error;
         }
-        let resolved = self.tctx.resolve(&base_ty);
-        let (resolved, view_mutability) = match resolved {
-            Ty::View(inner) => (self.tctx.resolve(&inner), Some(false)),
-            Ty::MutView(inner) => (self.tctx.resolve(&inner), Some(true)),
-            other => (other, None),
-        };
+        let mut resolved = self.tctx.resolve(&base_ty);
+        let mut view_mutability = None;
+        loop {
+            match resolved {
+                Ty::View(inner) => {
+                    view_mutability = Some(false);
+                    resolved = self.tctx.resolve(&inner);
+                }
+                Ty::MutView(inner) => {
+                    view_mutability = Some(true);
+                    resolved = self.tctx.resolve(&inner);
+                }
+                Ty::Box(inner) => {
+                    resolved = self.tctx.resolve(&inner);
+                }
+                _ => break,
+            }
+        }
         match resolved {
             Ty::Named(def_id, type_args) => {
                 if let Some(s) = self.hir.structs.get(&def_id) {

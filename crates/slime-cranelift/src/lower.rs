@@ -912,7 +912,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
     ) -> Result<bool, String> {
         match stmt {
             stmt @ Statement::CapabilityCall { .. } => self.lower_capability_call_stmt(stmt),
-            stmt @ (Statement::ColumnsClear { .. } | Statement::ColumnsPop { .. } | Statement::ColumnsPush { .. } | Statement::ColumnsRemove { .. } | Statement::ColumnsReserve { .. } | Statement::ColumnsRetainMut { .. } | Statement::ColumnsSetAt { .. } | Statement::ColumnsSwapRemove { .. } | Statement::ColumnsWithAt { .. } | Statement::TableForEachPairMut { .. } | Statement::TablePairMut { .. } | Statement::TableRemove { .. } | Statement::TableReserve { .. } | Statement::TableRetainMut { .. } | Statement::TableSet { .. } | Statement::TableSetAt { .. } | Statement::TableSwapRemove { .. }) => self.lower_collection_stmt(block, stmt_idx, stmt),
+            stmt @ (Statement::ColumnsClear { .. } | Statement::ColumnsPop { .. } | Statement::ColumnsPush { .. } | Statement::ColumnsRemove { .. } | Statement::ColumnsReserve { .. } | Statement::ColumnsRetainMut { .. } | Statement::ColumnsSetAt { .. } | Statement::ColumnsSwapRemove { .. } | Statement::ColumnsWithAt { .. } | Statement::TableForEachPairMut { .. } | Statement::TablePairMut { .. } | Statement::TableRemove { .. } | Statement::TableReserve { .. } | Statement::TableRetainMut { .. } | Statement::TableSet { .. } | Statement::TableSetAt { .. } | Statement::TableSwapRemove { .. } | Statement::TableTake { .. }) => self.lower_collection_stmt(block, stmt_idx, stmt),
             stmt @ Statement::Print { .. } => self.lower_print_stmt(stmt),
             Statement::Nop { .. } => Ok(false),
             Statement::StorageLive { local, span } => {
@@ -1200,6 +1200,16 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let tag = self.builder.ins().load(types::I32, MemFlagsData::new(), addr, 0);
                 self.emit_shadow_check(dst_addr, 4, 4, AccessMode::Write)?;
                 self.builder.ins().store(MemFlagsData::new(), tag, dst_addr, 0);
+                Ok(())
+            }
+            Rvalue::HandleParts(op) => {
+                let (src, _) = self.eval_operand_temp(op, span)?;
+                self.emit_shadow_check(src, 12, 4, AccessMode::ReadInit)?;
+                self.emit_shadow_check(dst_addr, 12, 4, AccessMode::Write)?;
+                for off in [0i32, 4, 8] {
+                    let w = self.builder.ins().load(types::I32, MemFlagsData::new(), src, off);
+                    self.builder.ins().store(MemFlagsData::new(), w, dst_addr, off);
+                }
                 Ok(())
             }
             Rvalue::StaticBytes(bytes) => {
@@ -1535,7 +1545,7 @@ fn compile_intrinsic_stub(
             verify_memory,
         };
         match intr {
-            intr @ (MirIntrinsic::ExternCall { .. } | MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } | MirIntrinsic::FatPtrMake { .. } | MirIntrinsic::SharedClone { .. } | MirIntrinsic::SharedDrop { .. } | MirIntrinsic::SharedGet { .. } | MirIntrinsic::SharedNew { .. } | MirIntrinsic::SharedRefCount { .. }) => stub.lower_calls_intrinsic(intr)?,
+            intr @ (MirIntrinsic::ExternCall { .. } | MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } | MirIntrinsic::FatPtrMake { .. } | MirIntrinsic::SharedClone { .. } | MirIntrinsic::SharedDrop { .. } | MirIntrinsic::SharedGet { .. } | MirIntrinsic::SharedNew { .. } | MirIntrinsic::SharedRefCount { .. } | MirIntrinsic::WeakClone { .. } | MirIntrinsic::WeakDowngrade { .. } | MirIntrinsic::WeakDrop { .. } | MirIntrinsic::WeakStrongCount { .. } | MirIntrinsic::WeakUpgrade { .. } | MirIntrinsic::WeakWeakCount { .. }) => stub.lower_calls_intrinsic(intr)?,
             intr @ (MirIntrinsic::AtomicBoolDrop | MirIntrinsic::AtomicBoolLoad | MirIntrinsic::AtomicBoolNew | MirIntrinsic::AtomicBoolStore | MirIntrinsic::AtomicBoolSwap | MirIntrinsic::AtomicU64CompareExchange | MirIntrinsic::AtomicU64Drop | MirIntrinsic::AtomicU64FetchAdd | MirIntrinsic::AtomicU64Load | MirIntrinsic::AtomicU64New | MirIntrinsic::AtomicU64Store | MirIntrinsic::ChanClose | MirIntrinsic::ChanDrop | MirIntrinsic::ChanNew { .. } | MirIntrinsic::ChanNewRendezvous { .. } | MirIntrinsic::ChanRecv { .. } | MirIntrinsic::ChanRecvState { .. } | MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSend { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::ChanTryRecv { .. } | MirIntrinsic::ChanTrySendOwned { .. } | MirIntrinsic::LockAcquire | MirIntrinsic::LockDrop | MirIntrinsic::LockNew { .. } | MirIntrinsic::LockRelease | MirIntrinsic::LockWith { .. } | MirIntrinsic::NetWait { .. } | MirIntrinsic::ParForReduce { .. } | MirIntrinsic::TaskScopeJoin | MirIntrinsic::TaskScopeNew | MirIntrinsic::TaskScopeRun { .. } | MirIntrinsic::TaskScopeSetLimit | MirIntrinsic::TaskSpawn { .. }) => stub.lower_conc_intrinsic(intr)?,
             intr @ (MirIntrinsic::FAcosF32 | MirIntrinsic::FAcosF64 | MirIntrinsic::FAsinF32 | MirIntrinsic::FAsinF64) => stub.lower_numeric_intrinsic(intr)?,
         }

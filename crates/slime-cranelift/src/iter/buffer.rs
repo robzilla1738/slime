@@ -22,7 +22,7 @@ use crate::iter::columns::HostColumns;
 use slime_vm::HandleValue;
 
 pub(crate) struct Buffer {
-    table_id: u32,
+    pub(crate) table_id: u32,
     pub(crate) elem: Type,
     pub(crate) data: AlignedBuf,
     stride: usize,

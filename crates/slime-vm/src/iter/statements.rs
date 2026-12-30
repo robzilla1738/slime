@@ -75,6 +75,20 @@ impl<'m> Vm<'m> {
                 }
             }
 
+            Statement::TableTake {
+                table,
+                handle,
+                swap,
+                dst,
+                span,
+            } => {
+                let h = as_handle(&self.eval_operand(frame_idx, handle, *span)?, *span)?;
+                let val = self.with_table_mut_diag(frame_idx, table, Some(h), None, *span, |t| {
+                    t.take_row(h, *swap)
+                })?;
+                self.write_place(frame_idx, dst, val, *span, tracer)?;
+            }
+
             Statement::TableRetainMut {
                 table,
                 callback,

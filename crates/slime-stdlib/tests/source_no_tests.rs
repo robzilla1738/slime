@@ -7,7 +7,7 @@ use slime_syntax::parse_with_edition;
 
 #[test]
 fn source_no_tests_preserves_ast_bytes_and_spans_for_all_std_modules() {
-    assert_eq!(ALL_MODULES.len(), 31, "expected 31 std modules");
+    assert_eq!(ALL_MODULES.len(), 32, "expected 32 std modules");
 
     for module in ALL_MODULES {
         assert_eq!(

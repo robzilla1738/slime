@@ -18,7 +18,7 @@ impl<'m> Vm<'m> {
     }
     pub(crate) fn drop_value(&mut self, val: Value) {
         let mut releases = Releases::default();
-        releases.visit(&val);
+        releases.consume(val);
         self.account_releases(releases);
     }
 }
