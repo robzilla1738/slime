@@ -50,6 +50,7 @@ float __slime_cr_atanf(float x);
 float __slime_cr_atan2f(float y, float x);
 float __slime_cr_asinf(float x);
 float __slime_cr_acosf(float x);
+float __slime_cr_fmodf(float x, float y);
 
 /* f64 functions */
 double __slime_cr_sqrt(double x);
@@ -66,3 +67,4 @@ double __slime_cr_atan(double x);
 double __slime_cr_atan2(double y, double x);
 double __slime_cr_asin(double x);
 double __slime_cr_acos(double x);
+double __slime_cr_fmod(double x, double y);

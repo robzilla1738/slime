@@ -18,6 +18,9 @@ const CR_FLAGS: &[&str] = &[
 pub fn prepare_cr(dir: &Path, ir: &str) -> io::Result<(Vec<PathBuf>, Vec<String>)> {
     let need_f32 = ir.contains("float @__slime_cr_");
     let need_f64 = ir.contains("double @__slime_cr_");
+    let need_fmod = ir.contains("__slime_cr_fmod");
+    let need_cr_f32 = ir.lines().any(|l| l.contains("float @__slime_cr_") && !l.contains("@__slime_cr_fmodf("));
+    let need_cr_f64 = ir.lines().any(|l| l.contains("double @__slime_cr_") && !l.contains("@__slime_cr_fmod("));
     if !need_f32 && !need_f64 {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -28,16 +31,17 @@ pub fn prepare_cr(dir: &Path, ir: &str) -> io::Result<(Vec<PathBuf>, Vec<String>
               if $name.ends_with(".c") { sources.push(dir.join($name)); })+
         }
     }
-    stage_cr!(
-        "slime_math.h",
-        "slime_math_bf.h",
-        "slime_math_tables.h",
-        "slime_math_bf.c"
-    );
-    if need_f32 {
+    stage_cr!("slime_math.h");
+    if need_fmod {
+        stage_cr!("slime_math_fmod.c");
+    }
+    if need_cr_f32 || need_cr_f64 {
+        stage_cr!("slime_math_bf.h", "slime_math_tables.h", "slime_math_bf.c");
+    }
+    if need_cr_f32 {
         stage_cr!("slime_math_f32.c");
     }
-    if need_f64 {
+    if need_cr_f64 {
         stage_cr!("slime_math_fma.c", "slime_math_f64.c");
     }
     Ok((sources, CR_FLAGS.iter().map(|s| (*s).to_owned()).collect()))

@@ -370,10 +370,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             BinOp::FMul => (self.builder.ins().fmul(l, r), ty.clone()),
             BinOp::FDiv => (self.builder.ins().fdiv(l, r), ty.clone()),
             BinOp::FRem => {
-                let q = self.builder.ins().fdiv(l, r);
-                let t = self.builder.ins().trunc(q);
-                let p = self.builder.ins().fmul(t, r);
-                (self.builder.ins().fsub(l, p), ty.clone())
+                let fref = if *ty == Type::F32 { Helper::F32Fmod } else { Helper::F64Fmod };
+                let call = self.runtime_call(fref, &[l, r])?;
+                (self.builder.inst_results(call)[0], ty.clone())
             }
             BinOp::FMin | BinOp::FMax => {
                 // Cranelift preserves signed-zero ties but propagates NaNs.

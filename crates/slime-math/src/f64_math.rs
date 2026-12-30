@@ -91,7 +91,7 @@ fn exp_accurate_dd(x: f64) -> (f64, f64, i32) {
     let kf = round_nearest(x * (64.0 * INV_LN2_HI));
     let k = kf as i32;
     let r1 = x - kf * LN2_64_HI;
-    let (r_hi, r_lo) = fast_two_sum(r1, -kf * LN2_64_LO);
+    let (r_hi, r_lo) = two_sum(r1, -kf * LN2_64_LO);
     let r_lo = r_lo - kf * LN2_64_TAIL;
     let r2 = r_hi * r_hi;
     let p_tail = r2
@@ -189,7 +189,7 @@ fn log_accurate_dd(x: f64) -> (f64, f64) {
     let lo = (e1 + e2 + e3)
         + (ef * LN2_EX_LO + ef * LN2_EX_TAIL + l_lo)
         + (r_lo * (1.0 - r_hi) + sq_lo + poly_hi_rem);
-    fast_two_sum(s3, lo)
+    two_sum(s3, lo)
 }
 
 /// Correctly-rounded `f64` natural logarithm (`ln(x)`).
@@ -220,14 +220,17 @@ pub fn log(x: f64) -> f64 {
         let p = r * (-0.5 + r * ((1.0 / 3.0) + r * (-0.25) + r2 * (0.2 + r * (-1.0 / 6.0))));
         let (l_hi, l_lo) = LOG_TBL[k];
         let ef = e as f64;
-        let (hi, e1) = two_sum(ef * LN2_EX_HI, l_hi);
-        let lo = (e1 + ef * LN2_EX_LO + l_lo) + (r + r * p);
-        let err = if hi.abs() > 1e-290 { hi.abs() * 3e-18 } else { 1e-310 };
+        let (s1, e1) = two_sum(ef * LN2_EX_HI, l_hi);
+        let (hi, e2) = two_sum(s1, r);
+        let lo = (e1 + e2) + (ef * LN2_EX_LO + l_lo) + r * p;
+        let scale = (ef * LN2_EX_HI).abs() + l_hi.abs() + r.abs();
+        let err = scale.max(hi.abs()) * 4e-18 + r2 * r2 * r2 * r.abs();
         if let Some(res) = round_f64_fast(hi, lo, err) {
             return res;
         }
         let (ah, al) = log_accurate_dd(x);
-        if let Some(res) = round_f64_fast(ah, al, ah.abs() * 1e-20) {
+        let err2 = ah.abs() * 1e-21 + (ef.abs() + 1.0) * 2e-23;
+        if let Some(res) = round_f64_fast(ah, al, err2) {
             return res;
         }
     }
@@ -270,17 +273,22 @@ pub fn log2(x: f64) -> f64 {
         let k = ((frac + (1u64 << 44)) >> 45) as usize;
         let r = fma(m, LOG_INV_C[k], -1.0);
         let r2 = r * r;
-        let p = r * (1.0 + r * (-0.5 + r * ((1.0 / 3.0) + r * (-0.25) + r2 * (0.2 + r * (-1.0 / 6.0)))));
+        let p_tail = r * (-0.5 + r * ((1.0 / 3.0) + r * (-0.25) + r2 * (0.2 + r * (-1.0 / 6.0))));
+        let (rh, rl) = two_prod(r, INV_LN2_HI);
         let (l_hi, l_lo) = LOG2_TBL[k];
-        let (hi, e1) = two_sum(e as f64, l_hi);
-        let lo = e1 + l_lo + p * INV_LN2_HI + p * INV_LN2_LO;
-        let err = if hi.abs() > 1e-290 { hi.abs() * 1e-18 } else { 1e-310 };
+        let ef = e as f64;
+        let (s1, e1) = two_sum(ef, l_hi);
+        let (hi, e2) = two_sum(s1, rh);
+        let lo = (e1 + e2) + l_lo + rl + r * INV_LN2_LO + (r * p_tail) * INV_LN2_HI;
+        let scale = ef.abs() + l_hi.abs() + rh.abs();
+        let err = scale.max(hi.abs()) * 4e-18 + r2 * r2 * r2 * r.abs() * 0.5;
         if let Some(res) = round_f64_fast(hi, lo, err) {
             return res;
         }
         let (lh, ll) = log_accurate_dd(x);
         let prod = dd_mul(Dd::new(lh, ll), Dd::new(INV_LN2_HI, INV_LN2_LO));
-        if let Some(res) = round_f64_fast(prod.hi, prod.lo, prod.hi.abs() * 1e-20) {
+        let err2 = prod.hi.abs() * 1e-21 + (ef.abs() + 1.0) * 3e-23;
+        if let Some(res) = round_f64_fast(prod.hi, prod.lo, err2) {
             return res;
         }
     }
@@ -362,7 +370,7 @@ pub fn pow(x: f64, y: f64) -> f64 {
             let (eh, el, n) = exp_accurate_dd(prod2.hi);
             let sc = f64::from_bits(((n as i64 + 1023) as u64) << 52);
             let (ah, al) = fast_two_sum(eh, el + eh * prod2.lo);
-            let rel2 = 2e-20 + (prod2.hi.abs() + y.abs()) * 1e-28;
+            let rel2 = 2e-20 + (prod2.hi.abs() + y.abs()) * 1e-22;
             if let Some(res) = round_f64_fast(ah, al, ah * rel2) {
                 return res * sc;
             }
@@ -462,12 +470,12 @@ fn reduce_pio2_f64(x: f64, ax: f64) -> Option<(i64, Dd)> {
         let (p2_hi, p2_lo) = two_prod(q, PI_2_LO);
         let (s, e) = two_sum(r1, -p2_hi);
         let lo = e - p1_lo - p2_lo - q * PI_2_TAIL;
-        let (r_hi, r_lo) = fast_two_sum(s, lo);
+        let (r_hi, r_lo) = two_sum(s, lo);
         return Some((q as i64, Dd::new(r_hi, r_lo)));
     }
     let (q, f_hi, f_lo) = ph_reduce_pio2_frac(x, 20)?;
     let (p1_hi, p1_lo) = two_prod(f_hi, PI_2_HI);
-    let (r_hi, r_lo) = fast_two_sum(p1_hi, p1_lo + f_hi * PI_2_LO + f_lo * PI_2_HI);
+    let (r_hi, r_lo) = two_sum(p1_hi, p1_lo + f_hi * PI_2_LO + f_lo * PI_2_HI);
     Some((q, Dd::new(r_hi, r_lo)))
 }
 
@@ -479,7 +487,7 @@ fn sincos_reduced_dd(r: Dd) -> (Dd, Dd) {
     let kf = k as f64;
     let (k1_hi, k1_lo) = two_prod(kf, PI_HI / 128.0);
     let (s, e) = two_sum(rh, -k1_hi);
-    let (dh, dl) = fast_two_sum(s, (e - k1_lo) - kf * (PI_LO / 128.0) + rl);
+    let (dh, dl) = two_sum(s, (e - k1_lo) - kf * (PI_LO / 128.0) + rl);
     let d2 = dh * dh;
     let sd_tail = dh * d2 * (-1.0 / 6.0 + d2 * (1.0 / 120.0 + d2 * (-1.0 / 5040.0)));
     let cd_tail = d2 * (-0.5 + d2 * (1.0 / 24.0 + d2 * (-1.0 / 720.0 + d2 / 40320.0)));
@@ -776,8 +784,9 @@ fn atan_pos_stage1(a: f64) -> (f64, f64) {
     let p_tail = t * t2 * ((-1.0 / 3.0 + t2 * 0.2) + (t2 * t2) * (-1.0 / 7.0 + t2 / 9.0));
     let (ah, al) = ATAN_TBL[k];
     if inv {
-        let (hi, e1) = two_sum(PI_2_HI, -ah);
-        let lo = e1 + (PI_2_LO - al) - (t + t_lo + p_tail);
+        let (sh, e1) = two_sum(PI_2_HI, -ah);
+        let (hi, e2) = two_sum(sh, -t);
+        let lo = (e1 + e2) + (PI_2_LO - al) - (t_lo + p_tail);
         (hi, lo)
     } else if ah == 0.0 {
         fast_two_sum(t, t_lo + p_tail)
@@ -785,6 +794,23 @@ fn atan_pos_stage1(a: f64) -> (f64, f64) {
         let (hi, e1) = two_sum(ah, t);
         (hi, e1 + al + t_lo + p_tail)
     }
+}
+
+#[inline(always)]
+fn atan_plus_tail_dd(t: Dd) -> Dd {
+    const C3_HI: f64 = -1.0 / 3.0;
+    const C3_LO: f64 = f64::from_bits(0xbc75_5555_5555_5555);
+    let (t2_hi, t2_lo) = two_prod(t.hi, t.hi);
+    let (t3_hi, t3_lo) = two_prod(t.hi, t2_hi);
+    let (c3_hi, c3_lo) = two_prod(t3_hi, C3_HI);
+    let rest = t3_hi
+        * (t2_hi
+            * (0.2
+                + t2_hi
+                    * (-1.0 / 7.0
+                        + t2_hi * (1.0 / 9.0 + t2_hi * (-1.0 / 11.0 + t2_hi * (1.0 / 13.0 - t2_hi / 15.0))))));
+    let tail_lo = c3_lo + t3_hi * C3_LO + C3_HI * (t3_lo + t.hi * t2_lo + t.lo * t2_hi) + rest;
+    dd_add(t, Dd::new(c3_hi, tail_lo))
 }
 
 /// Stage-2 accurate double-double `atan(a)` for `a >= 0`.
@@ -797,10 +823,8 @@ fn atan_pos_dd(a: Dd) -> Dd {
     let num = dd_add_d(u, -c);
     let den = dd_add_d(dd_mul_d(u, c), 1.0);
     let t = dd_div_fast(num, den);
-    let t2 = t.hi * t.hi;
-    let p_tail = t.hi * t2 * ((-1.0 / 3.0 + t2 * 0.2) + (t2 * t2) * (-1.0 / 7.0 + t2 / 9.0));
     let (ah, al) = ATAN_TBL[k];
-    let v = dd_add(Dd::new(ah, al), dd_add_d(t, p_tail));
+    let v = dd_add(Dd::new(ah, al), atan_plus_tail_dd(t));
     if inv {
         dd_add(Dd::new(PI_2_HI, PI_2_LO), Dd::new(-v.hi, -v.lo))
     } else {
@@ -821,10 +845,8 @@ fn atan2_pos_dd(ay: f64, ax: f64) -> Dd {
     let (n_hi, n_e) = two_sum(num, -cx_hi);
     let (d_hi, d_e) = two_sum(den, cy_hi);
     let t = dd_div_fast(Dd::new(n_hi, n_e - cx_lo), Dd::new(d_hi, d_e + cy_lo));
-    let t2 = t.hi * t.hi;
-    let p_tail = t.hi * t2 * ((-1.0 / 3.0 + t2 * 0.2) + (t2 * t2) * (-1.0 / 7.0 + t2 / 9.0));
     let (ah, al) = ATAN_TBL[k];
-    let v = dd_add(Dd::new(ah, al), dd_add_d(t, p_tail));
+    let v = dd_add(Dd::new(ah, al), atan_plus_tail_dd(t));
     if swap {
         dd_add(Dd::new(PI_2_HI, PI_2_LO), Dd::new(-v.hi, -v.lo))
     } else {
@@ -910,7 +932,8 @@ pub fn atan2(y: f64, x: f64) -> f64 {
         let p_tail = t * t2 * ((-1.0 / 3.0 + t2 * 0.2) + (t2 * t2) * (-1.0 / 7.0 + t2 / 9.0));
         let (h0, l0) = if swap {
             let (sh, se) = two_sum(PI_2_HI, -ah);
-            (sh, se + (PI_2_LO - al) - (t + t_lo + p_tail))
+            let (h, e2) = two_sum(sh, -t);
+            (h, (se + e2) + (PI_2_LO - al) - (t_lo + p_tail))
         } else if ah == 0.0 {
             fast_two_sum(t, t_lo + p_tail)
         } else {
@@ -1014,9 +1037,11 @@ fn asin_tail_dd(u: f64) -> Dd {
     let rest = z * ((lo + z8 * mid) + (z8 * z8) * (hi0 + z8 * hi1));
     let (c0z_hi, c0z_lo) = two_prod(ASIN_C[0], z);
     let (t_hi, t_lo) = two_prod(u, c0z_hi);
-    let rem = t_lo + u * (c0z_lo + C0_LO * z + ASIN_C[0] * z_lo + z * rest);
-    let (h, l) = fast_two_sum(t_hi, rem);
-    Dd::new(h, l)
+    let (r_hi, r_lo) = two_prod(u, z * rest);
+    let (h, e) = two_sum(t_hi, r_hi);
+    let rem = e + t_lo + r_lo + u * (c0z_lo + C0_LO * z + ASIN_C[0] * z_lo);
+    let (fh, fl) = fast_two_sum(h, rem);
+    Dd::new(fh, fl)
 }
 
 #[inline(always)]
@@ -1028,10 +1053,8 @@ fn atan2_dd(y: Dd, x: Dd) -> Dd {
     let num = dd_add(y, Dd::new(-xc.hi, -xc.lo));
     let den = dd_add(x, dd_mul_d(y, c));
     let t = dd_div_fast(num, den);
-    let t2 = t.hi * t.hi;
-    let p_tail = t.hi * t2 * ((-1.0 / 3.0 + t2 * 0.2) + (t2 * t2) * (-1.0 / 7.0 + t2 / 9.0));
     let (ah, al) = ATAN_TBL[k];
-    dd_add(Dd::new(ah, al), dd_add_d(t, p_tail))
+    dd_add(Dd::new(ah, al), atan_plus_tail_dd(t))
 }
 
 /// Correctly-rounded `f64` arcsine.
@@ -1076,7 +1099,9 @@ pub fn asin(x: f64) -> f64 {
         let omx2 = dd_add_d(Dd::new(-x2.0, -x2.1), 1.0);
         atan2_dd(Dd::from_f64(ax), dd_sqrt(omx2))
     } else {
-        let z = dd_sqrt(dd_div_fast(Dd::from_f64(1.0 - ax), Dd::from_f64(1.0 + ax)));
+        let (nh, nl) = two_sum(1.0, -ax);
+        let (dh, dl) = two_sum(1.0, ax);
+        let z = dd_sqrt(dd_div_fast(Dd::new(nh, nl), Dd::new(dh, dl)));
         let a = atan_pos_dd(z);
         dd_add(Dd::new(PI_2_HI, PI_2_LO), Dd::new(-2.0 * a.hi, -2.0 * a.lo))
     };
@@ -1169,7 +1194,9 @@ pub fn acos(x: f64) -> f64 {
             dd_add(Dd::new(PI_2_HI, PI_2_LO), Dd::new(-s.hi, -s.lo))
         }
     } else {
-        let z = dd_sqrt(dd_div_fast(Dd::from_f64(1.0 - ax), Dd::from_f64(1.0 + ax)));
+        let (nh, nl) = two_sum(1.0, -ax);
+        let (dh, dl) = two_sum(1.0, ax);
+        let z = dd_sqrt(dd_div_fast(Dd::new(nh, nl), Dd::new(dh, dl)));
         let a = atan_pos_dd(z);
         let two_a = Dd::new(2.0 * a.hi, 2.0 * a.lo);
         if x < 0.0 {

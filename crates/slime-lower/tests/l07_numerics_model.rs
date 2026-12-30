@@ -165,7 +165,7 @@ extern uint64_t rnd64_bits(uint64_t);
 int main(void) {
     if (rem32_bits(0x3f800000u, 0x3dcccccdU) != 0x3dcccccbu) return 1;
     if (rem32_bits(0x3f800000u, 0x7f800000u) != 0x3f800000u) return 2;
-    if (rem32_bits(0x7149f2cau, 0x0e0637bdu) != 0x0d8483a0u) return 3;
+    if (rem32_bits(0x7149f2cau, 0x0da24260u) != 0x0d8483a0u) return 3;
     if (rem32_bits(0x80000000u, 0x3f800000u) != 0x80000000u) return 4;
     if (rem32_bits(0x3f800000u, 0u) != 0x7fc00000u) return 5;
     if (rem64_bits(0x3ff0000000000000ULL, 0x3fb999999999999aULL) != 0x3fb9999999999996ULL) return 6;
@@ -202,7 +202,7 @@ assert.deepEqual(WebAssembly.Module.imports(m), []);
 const e = new WebAssembly.Instance(m).exports;
 assert.equal(e.rem32_bits(0x3f800000, 0x3dcccccd) >>> 0, 0x3dcccccb);
 assert.equal(e.rem32_bits(0x3f800000, 0x7f800000) >>> 0, 0x3f800000);
-assert.equal(e.rem32_bits(0x7149f2ca, 0x0e0637bd) >>> 0, 0x0d8483a0);
+assert.equal(e.rem32_bits(0x7149f2ca, 0x0da24260) >>> 0, 0x0d8483a0);
 assert.equal(e.rem32_bits(0x80000000, 0x3f800000) >>> 0, 0x80000000);
 assert.equal(e.rem32_bits(0x3f800000, 0) >>> 0, 0x7fc00000);
 assert.equal(BigInt.asUintN(64, e.rem64_bits(0x3ff0000000000000n, 0x3fb999999999999an)), 0x3fb9999999999996n);
@@ -407,8 +407,8 @@ pub fn bits_u8(a: u8) -> u32 { a.count_ones() * 10000u32 + a.leading_zeros() * 1
             check_u32(&mut vm, &mut jit, "add_u8", args.clone(), a.checked_add(b).map(u32::from).ok_or(TrapCode::IntegerOverflow));
             check_u32(&mut vm, &mut jit, "sub_u8", args.clone(), a.checked_sub(b).map(u32::from).ok_or(TrapCode::IntegerOverflow));
             check_u32(&mut vm, &mut jit, "mul_u8", args.clone(), a.checked_mul(b).map(u32::from).ok_or(TrapCode::IntegerOverflow));
-            check_u32(&mut vm, &mut jit, "div_u8", args.clone(), if b == 0 { Err(TrapCode::DivideByZero) } else { Ok((a / b).into()) });
-            check_u32(&mut vm, &mut jit, "rem_u8", args.clone(), if b == 0 { Err(TrapCode::DivideByZero) } else { Ok((a % b).into()) });
+            check_u32(&mut vm, &mut jit, "div_u8", args.clone(), a.checked_div(b).map(u32::from).ok_or(TrapCode::DivideByZero));
+            check_u32(&mut vm, &mut jit, "rem_u8", args.clone(), a.checked_rem(b).map(u32::from).ok_or(TrapCode::DivideByZero));
             check_u32(&mut vm, &mut jit, "wadd_u8", args.clone(), Ok(a.wrapping_add(b).into()));
             check_u32(&mut vm, &mut jit, "wsub_u8", args.clone(), Ok(a.wrapping_sub(b).into()));
             check_u32(&mut vm, &mut jit, "wmul_u8", args.clone(), Ok(a.wrapping_mul(b).into()));
@@ -422,4 +422,230 @@ pub fn bits_u8(a: u8) -> u32 { a.count_ones() * 10000u32 + a.leading_zeros() * 1
             check_i32(&mut vm, &mut jit, "crem_u8", args.clone(), Ok(a.checked_rem(b).map_or(999, i32::from)));
         }
     }
+}
+
+#[test]
+fn l07_exhaustive_all_65536_i8_u8_pairs_native_and_wasm() {
+    let src = r#"
+pub fn wadd_i8(a: i8, b: i8) -> i8 { a.wrapping_add(b) }
+pub fn wsub_i8(a: i8, b: i8) -> i8 { a.wrapping_sub(b) }
+pub fn wmul_i8(a: i8, b: i8) -> i8 { a.wrapping_mul(b) }
+pub fn sadd_i8(a: i8, b: i8) -> i8 { a.saturating_add(b) }
+pub fn ssub_i8(a: i8, b: i8) -> i8 { a.saturating_sub(b) }
+pub fn smul_i8(a: i8, b: i8) -> i8 { a.saturating_mul(b) }
+pub fn cadd_i8(a: i8, b: i8) -> i32 { match a.checked_add(b) { Some(v) => v.to_i32(), None => 999 } }
+pub fn csub_i8(a: i8, b: i8) -> i32 { match a.checked_sub(b) { Some(v) => v.to_i32(), None => 999 } }
+pub fn cmul_i8(a: i8, b: i8) -> i32 { match a.checked_mul(b) { Some(v) => v.to_i32(), None => 999 } }
+pub fn cdiv_i8(a: i8, b: i8) -> i32 { match a.checked_div(b) { Some(v) => v.to_i32(), None => 999 } }
+pub fn crem_i8(a: i8, b: i8) -> i32 { match a.checked_rem(b) { Some(v) => v.to_i32(), None => 999 } }
+pub fn wadd_u8(a: u8, b: u8) -> u8 { a.wrapping_add(b) }
+pub fn wsub_u8(a: u8, b: u8) -> u8 { a.wrapping_sub(b) }
+pub fn wmul_u8(a: u8, b: u8) -> u8 { a.wrapping_mul(b) }
+pub fn sadd_u8(a: u8, b: u8) -> u8 { a.saturating_add(b) }
+pub fn ssub_u8(a: u8, b: u8) -> u8 { a.saturating_sub(b) }
+pub fn smul_u8(a: u8, b: u8) -> u8 { a.saturating_mul(b) }
+pub fn cadd_u8(a: u8, b: u8) -> i32 { match a.checked_add(b) { Some(v) => v.to_i32(), None => 999 } }
+pub fn csub_u8(a: u8, b: u8) -> i32 { match a.checked_sub(b) { Some(v) => v.to_i32(), None => 999 } }
+pub fn cmul_u8(a: u8, b: u8) -> i32 { match a.checked_mul(b) { Some(v) => v.to_i32(), None => 999 } }
+pub fn cdiv_u8(a: u8, b: u8) -> i32 { match a.checked_div(b) { Some(v) => v.to_i32(), None => 999 } }
+pub fn crem_u8(a: u8, b: u8) -> i32 { match a.checked_rem(b) { Some(v) => v.to_i32(), None => 999 } }
+"#;
+    let mut m = compile_to_mir("l07_all_i8_u8", src).expect("lower");
+    verify_all(&mut m).expect("verify");
+    let dir = std::env::temp_dir().join(format!("l07-all8-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("scratch");
+    let harness = r#"
+#include <stdint.h>
+extern int8_t wadd_i8(int8_t,int8_t), wsub_i8(int8_t,int8_t), wmul_i8(int8_t,int8_t);
+extern int8_t sadd_i8(int8_t,int8_t), ssub_i8(int8_t,int8_t), smul_i8(int8_t,int8_t);
+extern int32_t cadd_i8(int8_t,int8_t), csub_i8(int8_t,int8_t), cmul_i8(int8_t,int8_t), cdiv_i8(int8_t,int8_t), crem_i8(int8_t,int8_t);
+extern uint8_t wadd_u8(uint8_t,uint8_t), wsub_u8(uint8_t,uint8_t), wmul_u8(uint8_t,uint8_t);
+extern uint8_t sadd_u8(uint8_t,uint8_t), ssub_u8(uint8_t,uint8_t), smul_u8(uint8_t,uint8_t);
+extern int32_t cadd_u8(uint8_t,uint8_t), csub_u8(uint8_t,uint8_t), cmul_u8(uint8_t,uint8_t), cdiv_u8(uint8_t,uint8_t), crem_u8(uint8_t,uint8_t);
+static int8_t ci8(int32_t x) { return x < -128 ? -128 : (x > 127 ? 127 : (int8_t)x); }
+static uint8_t cu8(int32_t x) { return x < 0 ? 0 : (x > 255 ? 255 : (uint8_t)x); }
+int main(void) {
+    for (int a = -128; a <= 127; a++) {
+        for (int b = -128; b <= 127; b++) {
+            int8_t ia = (int8_t)a, ib = (int8_t)b;
+            if (wadd_i8(ia,ib) != (int8_t)((uint8_t)ia + (uint8_t)ib)) return 1;
+            if (wsub_i8(ia,ib) != (int8_t)((uint8_t)ia - (uint8_t)ib)) return 2;
+            if (wmul_i8(ia,ib) != (int8_t)((uint8_t)ia * (uint8_t)ib)) return 3;
+            if (sadd_i8(ia,ib) != ci8(a + b)) return 4;
+            if (ssub_i8(ia,ib) != ci8(a - b)) return 5;
+            if (smul_i8(ia,ib) != ci8(a * b)) return 6;
+            if (cadd_i8(ia,ib) != ((a+b < -128 || a+b > 127) ? 999 : a+b)) return 7;
+            if (csub_i8(ia,ib) != ((a-b < -128 || a-b > 127) ? 999 : a-b)) return 8;
+            if (cmul_i8(ia,ib) != ((a*b < -128 || a*b > 127) ? 999 : a*b)) return 9;
+            int32_t wd = (b == 0 || (a == -128 && b == -1)) ? 999 : a / b;
+            int32_t wr = (b == 0 || (a == -128 && b == -1)) ? 999 : a % b;
+            if (cdiv_i8(ia,ib) != wd) return 10;
+            if (crem_i8(ia,ib) != wr) return 11;
+        }
+    }
+    for (int a = 0; a <= 255; a++) {
+        for (int b = 0; b <= 255; b++) {
+            uint8_t ua = (uint8_t)a, ub = (uint8_t)b;
+            if (wadd_u8(ua,ub) != (uint8_t)(ua + ub)) return 12;
+            if (wsub_u8(ua,ub) != (uint8_t)(ua - ub)) return 13;
+            if (wmul_u8(ua,ub) != (uint8_t)(ua * ub)) return 14;
+            if (sadd_u8(ua,ub) != cu8(a + b)) return 15;
+            if (ssub_u8(ua,ub) != cu8(a - b)) return 16;
+            if (smul_u8(ua,ub) != cu8(a * b)) return 17;
+            if (cadd_u8(ua,ub) != (a+b > 255 ? 999 : a+b)) return 18;
+            if (csub_u8(ua,ub) != (a-b < 0 ? 999 : a-b)) return 19;
+            if (cmul_u8(ua,ub) != (a*b > 255 ? 999 : a*b)) return 20;
+            if (cdiv_u8(ua,ub) != (b == 0 ? 999 : a / b)) return 21;
+            if (crem_u8(ua,ub) != (b == 0 ? 999 : a % b)) return 22;
+        }
+    }
+    return 0;
+}
+"#;
+    let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
+    let ir = emit_module(&m, &opts).expect("native ir");
+    let bin = compile_native(&ir.llvm_ir, &dir.join("all8"), &opts, Some(harness)).expect("native link");
+    let st = Command::new(&bin.path).status().expect("run");
+    assert!(st.success(), "native all8 failed: {st}");
+
+    let wasm_js = r#"
+const assert = require('node:assert/strict');
+const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+assert.deepEqual(WebAssembly.Module.imports(m), []);
+const e = new WebAssembly.Instance(m).exports;
+const i8 = (x) => (x << 24) >> 24;
+const u8 = (x) => x & 0xff;
+const ci8 = (x) => x < -128 ? -128 : (x > 127 ? 127 : (x | 0));
+const cu8 = (x) => x < 0 ? 0 : (x > 255 ? 255 : x);
+for (let a = -128; a <= 127; a++) {
+    for (let b = -128; b <= 127; b++) {
+        assert.equal(i8(e.wadd_i8(a, b)), i8(a + b));
+        assert.equal(i8(e.wsub_i8(a, b)), i8(a - b));
+        assert.equal(i8(e.wmul_i8(a, b)), i8(a * b));
+        assert.equal(i8(e.sadd_i8(a, b)), ci8(a + b));
+        assert.equal(i8(e.ssub_i8(a, b)), ci8(a - b));
+        assert.equal(i8(e.smul_i8(a, b)), ci8(a * b));
+        assert.equal(e.cadd_i8(a, b), (a+b < -128 || a+b > 127) ? 999 : a+b);
+        assert.equal(e.csub_i8(a, b), (a-b < -128 || a-b > 127) ? 999 : a-b);
+        assert.equal(e.cmul_i8(a, b), (a*b < -128 || a*b > 127) ? 999 : ((a*b) | 0));
+        assert.equal(e.cdiv_i8(a, b), (b === 0 || (a === -128 && b === -1)) ? 999 : (Math.trunc(a / b) | 0));
+        assert.equal(e.crem_i8(a, b), (b === 0 || (a === -128 && b === -1)) ? 999 : ((a % b) | 0));
+    }
+}
+for (let a = 0; a <= 255; a++) {
+    for (let b = 0; b <= 255; b++) {
+        assert.equal(u8(e.wadd_u8(a, b)), u8(a + b));
+        assert.equal(u8(e.wsub_u8(a, b)), u8(a - b));
+        assert.equal(u8(e.wmul_u8(a, b)), u8(a * b));
+        assert.equal(u8(e.sadd_u8(a, b)), cu8(a + b));
+        assert.equal(u8(e.ssub_u8(a, b)), cu8(a - b));
+        assert.equal(u8(e.smul_u8(a, b)), cu8(a * b));
+        assert.equal(e.cadd_u8(a, b), a+b > 255 ? 999 : a+b);
+        assert.equal(e.csub_u8(a, b), a-b < 0 ? 999 : a-b);
+        assert.equal(e.cmul_u8(a, b), a*b > 255 ? 999 : a*b);
+        assert.equal(e.cdiv_u8(a, b), b === 0 ? 999 : Math.trunc(a / b));
+        assert.equal(e.crem_u8(a, b), b === 0 ? 999 : (a % b));
+    }
+}
+"#;
+    let wopts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::Oz,
+        wasm_exports: [
+            "wadd_i8", "wsub_i8", "wmul_i8", "sadd_i8", "ssub_i8", "smul_i8",
+            "cadd_i8", "csub_i8", "cmul_i8", "cdiv_i8", "crem_i8",
+            "wadd_u8", "wsub_u8", "wmul_u8", "sadd_u8", "ssub_u8", "smul_u8",
+            "cadd_u8", "csub_u8", "cmul_u8", "cdiv_u8", "crem_u8",
+        ].map(String::from).to_vec(),
+        ..Default::default()
+    };
+    let wir = emit_module(&m, &wopts).expect("wasm ir");
+    let wasm = compile_wasm(&wir.llvm_ir, &dir.join("all8.wasm"), &wopts).expect("wasm link");
+    let out = Command::new("node").arg("-e").arg(wasm_js).arg(&wasm.path).output().expect("node");
+    assert!(out.status.success(), "wasm all8: {}", String::from_utf8_lossy(&out.stderr));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn l07_exhaustive_i16_u16_unary_and_boundary_pairs_across_backends() {
+    let src = r#"
+pub fn wneg_i16(a: i16) -> i16 { a.wrapping_neg() }
+pub fn not_i16(a: i16) -> i16 { ~a }
+pub fn rotl_i16(a: i16, k: u32) -> i16 { a.rotate_left(k) }
+pub fn wneg_u16(a: u16) -> u16 { a.wrapping_neg() }
+pub fn not_u16(a: u16) -> u16 { ~a }
+pub fn rotr_u16(a: u16, k: u32) -> u16 { a.rotate_right(k) }
+pub fn cadd_i16(a: i16, b: i16) -> i32 { match a.checked_add(b) { Some(v) => v.to_i32(), None => 999999 } }
+pub fn cmul_i16(a: i16, b: i16) -> i32 { match a.checked_mul(b) { Some(v) => v.to_i32(), None => 999999 } }
+pub fn sadd_i16(a: i16, b: i16) -> i16 { a.saturating_add(b) }
+pub fn ssub_u16(a: u16, b: u16) -> u16 { a.saturating_sub(b) }
+pub fn cdiv_i16(a: i16, b: i16) -> i32 { match a.checked_div(b) { Some(v) => v.to_i32(), None => 999999 } }
+pub fn cmul_u16(a: u16, b: u16) -> i32 { match a.checked_mul(b) { Some(v) => v.to_i32(), None => 999999 } }
+"#;
+    let mut m = compile_to_mir("l07_i16_u16", src).expect("lower");
+    verify_all(&mut m).expect("verify");
+    let dir = std::env::temp_dir().join(format!("l07-16-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("scratch");
+    let harness = r#"
+#include <stdint.h>
+extern int16_t wneg_i16(int16_t), not_i16(int16_t), rotl_i16(int16_t, uint32_t);
+extern uint16_t wneg_u16(uint16_t), not_u16(uint16_t), rotr_u16(uint16_t, uint32_t);
+extern int32_t cadd_i16(int16_t,int16_t), cmul_i16(int16_t,int16_t), cdiv_i16(int16_t,int16_t), cmul_u16(uint16_t,uint16_t);
+extern int16_t sadd_i16(int16_t,int16_t);
+extern uint16_t ssub_u16(uint16_t,uint16_t);
+int main(void) {
+    for (int32_t a = -32768; a <= 32767; a++) {
+        int16_t ia = (int16_t)a;
+        uint16_t ua = (uint16_t)a;
+        if (wneg_i16(ia) != (int16_t)(0u - (uint16_t)ia)) return 1;
+        if (not_i16(ia) != (int16_t)(~ua)) return 2;
+        if (rotl_i16(ia, 5u) != (int16_t)((uint16_t)(ua << 5) | (uint16_t)(ua >> 11))) return 3;
+        if (wneg_u16(ua) != (uint16_t)(0u - ua)) return 4;
+        if (not_u16(ua) != (uint16_t)(~ua)) return 5;
+        if (rotr_u16(ua, 5u) != (uint16_t)((uint16_t)(ua >> 5) | (uint16_t)(ua << 11))) return 6;
+    }
+    const int32_t sb[] = {-32768, -32767, -256, -255, -181, -180, -2, -1, 0, 1, 2, 180, 181, 255, 256, 32766, 32767};
+    for (size_t i = 0; i < sizeof(sb)/sizeof(sb[0]); i++) {
+        for (size_t j = 0; j < sizeof(sb)/sizeof(sb[0]); j++) {
+            int32_t a = sb[i], b = sb[j];
+            int16_t ia = (int16_t)a, ib = (int16_t)b;
+            int32_t want_add = (a+b < -32768 || a+b > 32767) ? 999999 : a+b;
+            int32_t want_mul = (a*b < -32768 || a*b > 32767) ? 999999 : a*b;
+            int16_t want_sat = a+b < -32768 ? -32768 : (a+b > 32767 ? 32767 : (int16_t)(a+b));
+            int32_t want_div = (b == 0 || (a == -32768 && b == -1)) ? 999999 : a/b;
+            if (cadd_i16(ia,ib) != want_add) return 7;
+            if (cmul_i16(ia,ib) != want_mul) return 8;
+            if (sadd_i16(ia,ib) != want_sat) return 9;
+            if (cdiv_i16(ia,ib) != want_div) return 10;
+        }
+    }
+    const int32_t ub[] = {0, 1, 2, 255, 256, 257, 32767, 32768, 65534, 65535};
+    for (size_t i = 0; i < sizeof(ub)/sizeof(ub[0]); i++) {
+        for (size_t j = 0; j < sizeof(ub)/sizeof(ub[0]); j++) {
+            int32_t a = ub[i], b = ub[j];
+            if (ssub_u16((uint16_t)a,(uint16_t)b) != (a < b ? 0 : (uint16_t)(a-b))) return 11;
+            if (cmul_u16((uint16_t)a,(uint16_t)b) != (a*b > 65535 ? 999999 : a*b)) return 12;
+        }
+    }
+    return 0;
+}
+"#;
+    let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
+    let ir = emit_module(&m, &opts).expect("native ir");
+    let bin = compile_native(&ir.llvm_ir, &dir.join("all16"), &opts, Some(harness)).expect("native link");
+    assert!(Command::new(&bin.path).status().expect("run").success());
+
+    let mut vm = Vm::new(&m);
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("jit");
+    for a in [i16::MIN, -32767, -1, 0, 1, 32767] {
+        for b in [i16::MIN, -1, 0, 1, 181, 32767] {
+            let args = vec![Value::I32(a.into()), Value::I32(b.into())];
+            let wm = Value::I32(a.checked_mul(b).map_or(999999, i32::from));
+            assert_eq!(vm.call_by_name("cmul_i16", args.clone()), Ok(wm.clone()));
+            assert_eq!(jit.call_by_name("cmul_i16", args).expect("jit"), wm);
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
 }

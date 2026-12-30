@@ -39,6 +39,25 @@ impl<'a> FnEmitter<'a> {
         val
     }
 
+    fn emit_canon_nan(&mut self, lty: &str, is_f32: bool, val: &str) -> String {
+        let bits = self.next_tmp();
+        let abs_bits = self.next_tmp();
+        let is_nan = self.next_tmp();
+        let canon_bits = self.next_tmp();
+        let canon = self.next_tmp();
+        let (ity, abs_mask, inf_bits, canon_val) = if is_f32 {
+            ("i32", "2147483647", "2139095040", "2143289344")
+        } else {
+            ("i64", "9223372036854775807", "9218868437227405312", "9221120237041090560")
+        };
+        let _ = writeln!(self.out, "  {bits} = bitcast {lty} {val} to {ity}");
+        let _ = writeln!(self.out, "  {abs_bits} = and {ity} {bits}, {abs_mask}");
+        let _ = writeln!(self.out, "  {is_nan} = icmp ugt {ity} {abs_bits}, {inf_bits}");
+        let _ = writeln!(self.out, "  {canon_bits} = select i1 {is_nan}, {ity} {canon_val}, {ity} {bits}");
+        let _ = writeln!(self.out, "  {canon} = bitcast {ity} {canon_bits} to {lty}");
+        canon
+    }
+
     pub(crate) fn fp_flags(&self) -> &'static str {
         if self.f.is_fast_math { " fast" } else { "" }
     }
@@ -274,42 +293,50 @@ impl<'a> FnEmitter<'a> {
             }
             BinOp::FRem => {
                 let ff = self.fp_flags();
-                let q = self.next_tmp();
-                let tr = self.next_tmp();
-                let p = self.next_tmp();
-                let _ = writeln!(self.out, "  {} = fdiv{} {} {}, {}", q, ff, lty, l, r);
-                let _ = writeln!(self.out, "  {} = call{} {} @llvm.trunc.{}({} {})", tr, ff, lty, lty, lty, q);
-                let _ = writeln!(self.out, "  {} = fmul{} {} {}, {}", p, ff, lty, tr, r);
-                let _ = writeln!(self.out, "  {} = fsub{} {} {}, {}", out, ff, lty, l, p);
+                let symbol = math_symbol(self.opts.target, "fmod", *lt == Type::F32);
+                let _ = writeln!(
+                    self.out,
+                    "  {out} = call{ff} {lty} @{symbol}({lty} {l}, {lty} {r})"
+                );
                 out
             }
             BinOp::FMin | BinOp::FMax => {
                 let pred = if op == BinOp::FMin { "olt" } else { "ogt" };
-                let ity = if *lt == Type::F32 { "i32" } else { "i64" };
+                let (ity, canon_val) = if *lt == Type::F32 {
+                    ("i32", "2143289344")
+                } else {
+                    ("i64", "9221120237041090560")
+                };
                 let tie_op = if op == BinOp::FMin { "or" } else { "and" };
                 let a_nan = self.next_tmp();
                 let b_nan = self.next_tmp();
+                let both_nan = self.next_tmp();
                 let cmp = self.next_tmp();
                 let eq_v = self.next_tmp();
                 let li = self.next_tmp();
                 let ri = self.next_tmp();
                 let ti = self.next_tmp();
                 let tf = self.next_tmp();
+                let cf = self.next_tmp();
                 let s1 = self.next_tmp();
                 let s_eq = self.next_tmp();
                 let s2 = self.next_tmp();
+                let s3 = self.next_tmp();
                 let _ = writeln!(self.out, "  {} = fcmp uno {} {}, {}", a_nan, lty, l, l);
                 let _ = writeln!(self.out, "  {} = fcmp uno {} {}, {}", b_nan, lty, r, r);
+                let _ = writeln!(self.out, "  {} = and i1 {}, {}", both_nan, a_nan, b_nan);
                 let _ = writeln!(self.out, "  {} = fcmp {} {} {}, {}", cmp, pred, lty, l, r);
                 let _ = writeln!(self.out, "  {} = fcmp oeq {} {}, {}", eq_v, lty, l, r);
                 let _ = writeln!(self.out, "  {} = bitcast {} {} to {}", li, lty, l, ity);
                 let _ = writeln!(self.out, "  {} = bitcast {} {} to {}", ri, lty, r, ity);
                 let _ = writeln!(self.out, "  {} = {} {} {}, {}", ti, tie_op, ity, li, ri);
                 let _ = writeln!(self.out, "  {} = bitcast {} {} to {}", tf, ity, ti, lty);
+                let _ = writeln!(self.out, "  {} = bitcast {} {} to {}", cf, ity, canon_val, lty);
                 let _ = writeln!(self.out, "  {} = select i1 {}, {} {}, {} {}", s1, cmp, lty, l, lty, r);
                 let _ = writeln!(self.out, "  {} = select i1 {}, {} {}, {} {}", s_eq, eq_v, lty, tf, lty, s1);
                 let _ = writeln!(self.out, "  {} = select i1 {}, {} {}, {} {}", s2, a_nan, lty, r, lty, s_eq);
-                let _ = writeln!(self.out, "  {} = select i1 {}, {} {}, {} {}", out, b_nan, lty, l, lty, s2);
+                let _ = writeln!(self.out, "  {} = select i1 {}, {} {}, {} {}", s3, b_nan, lty, l, lty, s2);
+                let _ = writeln!(self.out, "  {} = select i1 {}, {} {}, {} {}", out, both_nan, lty, cf, lty, s3);
                 out
             }
             BinOp::VecAdd | BinOp::VecSub | BinOp::VecMul | BinOp::VecDiv => {
@@ -582,22 +609,7 @@ impl<'a> FnEmitter<'a> {
                 let width = if *t == Type::F32 { "f32" } else { "f64" };
                 let _ = writeln!(self.out, "  {out} = call {lty} @llvm.{name}.{width}({lty} {v})");
                 if op == UnOp::FSqrt {
-                    let bits = self.next_tmp();
-                    let abs_bits = self.next_tmp();
-                    let is_nan = self.next_tmp();
-                    let canon_bits = self.next_tmp();
-                    let canon = self.next_tmp();
-                    let (ity, abs_mask, inf_bits, canon_val) = if *t == Type::F32 {
-                        ("i32", "2147483647", "2139095040", "2143289344")
-                    } else {
-                        ("i64", "9223372036854775807", "9218868437227405312", "9221120237041090560")
-                    };
-                    let _ = writeln!(self.out, "  {bits} = bitcast {lty} {out} to {ity}");
-                    let _ = writeln!(self.out, "  {abs_bits} = and {ity} {bits}, {abs_mask}");
-                    let _ = writeln!(self.out, "  {is_nan} = icmp ugt {ity} {abs_bits}, {inf_bits}");
-                    let _ = writeln!(self.out, "  {canon_bits} = select i1 {is_nan}, {ity} {canon_val}, {ity} {bits}");
-                    let _ = writeln!(self.out, "  {canon} = bitcast {ity} {canon_bits} to {lty}");
-                    canon
+                    self.emit_canon_nan(&lty, *t == Type::F32, &out)
                 } else {
                     out
                 }
@@ -614,7 +626,11 @@ impl<'a> FnEmitter<'a> {
                 };
                 let symbol = math_symbol(self.opts.target, name, *t == Type::F32);
                 let _ = writeln!(self.out, "  {out} = call {lty} @{symbol}({lty} {v})");
-                out
+                if op == UnOp::FRound {
+                    self.emit_canon_nan(&lty, *t == Type::F32, &out)
+                } else {
+                    out
+                }
             }
             UnOp::FNeg => {
                 let _ = writeln!(self.out, "  {} = fneg{} {} {}", out, self.fp_flags(), lty, v);

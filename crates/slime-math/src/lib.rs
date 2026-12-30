@@ -11,6 +11,7 @@ mod dd;
 mod f32_math;
 mod f64_math;
 mod fma;
+mod fmod;
 mod tables;
 
 pub use f32_math::{
@@ -18,6 +19,7 @@ pub use f32_math::{
 };
 pub use f64_math::{acos, asin, atan, atan2, cos, exp, log, log2, pow, sin, sqrt, tan};
 pub use fma::{fma, fmaf, soft_fma, soft_fmaf};
+pub use fmod::{fmod, fmodf};
 
 /// Canonical quiet NaN bit pattern for `f32`.
 pub const CANON_NAN_F32_BITS: u32 = 0x7fc0_0000;

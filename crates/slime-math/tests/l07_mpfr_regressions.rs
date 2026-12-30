@@ -69,4 +69,31 @@ fn l07_mpfr_1024bit_f64_rounding_regressions() {
         ),
         0x0d18_756e_7a7e_dc49,
     );
+    // Stage-1 atan/atan2 subtracted t inside lo without two_sum(sh, -t).
+    assert_bits_f64(
+        "atan(0xc002c7aa6aec1d2f)",
+        atan(f64::from_bits(0xc002_c7aa_6aec_1d2f)),
+        0xbff2_b07f_afe4_97ff,
+    );
+    // asin_tail_dd added z * rest inside rem before two_sum(t_hi, r_hi).
+    assert_bits_f64(
+        "asin(0x3fe0000000000bde)",
+        asin(f64::from_bits(0x3fe0_0000_0000_0bde)),
+        0x3fe0_c152_382d_8119,
+    );
+    assert_bits_f64(
+        "asin(0xbfe0000000000bde)",
+        asin(f64::from_bits(0xbfe0_0000_0000_0bde)),
+        0xbfe0_c152_382d_8119,
+    );
+    assert_bits_f64(
+        "asin(0x3fe0000000001721)",
+        asin(f64::from_bits(0x3fe0_0000_0000_1721)),
+        0x3fe0_c152_382d_8e1a,
+    );
+    assert_bits_f64(
+        "asin(0xbfe0000000001721)",
+        asin(f64::from_bits(0xbfe0_0000_0000_1721)),
+        0xbfe0_c152_382d_8e1a,
+    );
 }
