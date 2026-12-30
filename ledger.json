@@ -112,6 +112,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/H07/README.md",
    "reviewer": "cypress"
   },
+  "H08": {
+   "at": "2026-12-30T04:42:06Z",
+   "author": "ash",
+   "commit": "64c40785ad4315b02fbd3851d5a5f425857e8fd5",
+   "evidence": "docs/v0.1.0/evidence/orders/H08/README.md",
+   "reviewer": "kestrel"
+  },
   "Q01": {
    "at": "2026-12-29T05:42:33Z",
    "author": "sage",
@@ -292,14 +299,6 @@
   }
  },
  "review": {
-  "H08": {
-   "agent": "ash",
-   "branch": "v0.1.0/work/H08-split-the-checker-so-eight-tracks-can-wo",
-   "commit": "968aed7ae7eac9a6d111a08ea748f2d424e38665",
-   "evidence": "docs/v0.1.0/evidence/orders/H08/README.md",
-   "since": "2026-12-30T03:45:44Z",
-   "submitted": "2026-12-30T03:48:21Z"
-  },
   "H09": {
    "agent": "oak",
    "branch": "v0.1.0/work/H09-split-lowering-and-mir",
