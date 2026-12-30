@@ -632,6 +632,37 @@
     "runtime/slime-rt-clap/slime_clap_shim.c"
    ]
   },
+  "P07": {
+   "agent": "p07-builder",
+   "branch": "v0.1.0/work/P07-make-slime-a-library-for-other-ecosystem",
+   "commit": "1e0b57fbf482198f9cf3cd0cb38057e5dec833d9",
+   "evidence": "docs/v0.1.0/evidence/orders/P07/README.md",
+   "returned": "Round 1 blind review of 1e0b57fb (PR #107) found verified defects across slime_sandbox.c (OP_SHUTDOWN kills worker, inherited parent FDs leaked, grandchild survives timeout kill), swift_emit.rs (ABI v1 envelopes fail swiftc -typecheck; native handle align unvalidated), ts_emit.rs (OwnedBuffer read drops fields, AbiError drops message, Callback fn has no Wasm trampoline), python_emit.rs (bytearray(40) as [i32] causes 4x overread, forward struct NameError, silent c_void_p ABI corruption), go_emit.rs (Handle return fails go vet with *Sess(_ret), silent uintptr), kotlin_emit.rs (missing JNI _1 escaping in package/class, non-direct ByteBuffer silently NULL/0, MUTF-8), csharp_emit.rs (silent IntPtr/uint ABI corruption, no safe Span wrapper), wit_emit.rs (invalid result<_,_>/result<s32,_>, unescaped type keyword, foo_bar/fooBar collision), cpp_bind.rs (accepts invalid JSON, leaks sub/api.hpp, breaks template commas, comments-only shim/facade), c_sandbox.rs/bind.rs (invalid C name accepted, comments-only union accessors, reserved __ guard & stub ownership shim, bind --umbrella -I / or empty path), and test/evidence gaps (hand-written C call-cost probe, mocked Node memory.grow, node --check only). See board post for full itemized list.",
+   "since": "2026-12-30T13:27:17Z",
+   "submitted": "2026-12-30T13:55:25Z",
+   "until": "2026-12-31T01:59:50Z",
+   "writes": [
+    "crates/slime-cli/src/commands/bind/mod.rs",
+    "crates/slime-cli/tests/golden/commands/bind/help.txt",
+    "crates/slime-interop/src/bind.rs",
+    "crates/slime-interop/src/c_emit.rs",
+    "crates/slime-interop/src/c_sandbox.rs",
+    "crates/slime-interop/src/conformance.rs",
+    "crates/slime-interop/src/cpp_bind.rs",
+    "crates/slime-interop/src/csharp_emit.rs",
+    "crates/slime-interop/src/go_emit.rs",
+    "crates/slime-interop/src/kotlin_emit.rs",
+    "crates/slime-interop/src/pkg_emit.rs",
+    "crates/slime-interop/src/python_emit.rs",
+    "crates/slime-interop/src/slime_wasm.rs",
+    "crates/slime-interop/src/swift_emit.rs",
+    "crates/slime-interop/src/ts_emit.rs",
+    "crates/slime-interop/src/wit_emit.rs",
+    "docs/spec/05-interop-and-budgets.md",
+    "docs/v0.1.0/evidence/orders/P07",
+    "runtime/slime-rt-abi"
+   ]
+  },
   "S04": {
    "agent": "s04-builder",
    "branch": "v0.1.0/work/S04-scale-scopes-without-a-memory-cliff",
@@ -819,35 +850,6 @@
     "crates/slime-interop/src/rust_emit.rs",
     "docs/v0.1.0/evidence/orders/P05",
     "packages/stream_parser"
-   ]
-  },
-  "P07": {
-   "agent": "p07-builder",
-   "branch": "v0.1.0/work/P07-make-slime-a-library-for-other-ecosystem",
-   "commit": "1e0b57fbf482198f9cf3cd0cb38057e5dec833d9",
-   "evidence": "docs/v0.1.0/evidence/orders/P07/README.md",
-   "since": "2026-12-30T13:27:17Z",
-   "submitted": "2026-12-30T13:55:25Z",
-   "writes": [
-    "crates/slime-cli/src/commands/bind/mod.rs",
-    "crates/slime-cli/tests/golden/commands/bind/help.txt",
-    "crates/slime-interop/src/bind.rs",
-    "crates/slime-interop/src/c_emit.rs",
-    "crates/slime-interop/src/c_sandbox.rs",
-    "crates/slime-interop/src/conformance.rs",
-    "crates/slime-interop/src/cpp_bind.rs",
-    "crates/slime-interop/src/csharp_emit.rs",
-    "crates/slime-interop/src/go_emit.rs",
-    "crates/slime-interop/src/kotlin_emit.rs",
-    "crates/slime-interop/src/pkg_emit.rs",
-    "crates/slime-interop/src/python_emit.rs",
-    "crates/slime-interop/src/slime_wasm.rs",
-    "crates/slime-interop/src/swift_emit.rs",
-    "crates/slime-interop/src/ts_emit.rs",
-    "crates/slime-interop/src/wit_emit.rs",
-    "docs/spec/05-interop-and-budgets.md",
-    "docs/v0.1.0/evidence/orders/P07",
-    "runtime/slime-rt-abi"
    ]
   }
  }
