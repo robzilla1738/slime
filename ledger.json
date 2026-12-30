@@ -680,27 +680,6 @@
     "runtime/slime-rt-store/slime_store.c"
    ]
   },
-  "V03": {
-   "agent": "v03-builder",
-   "branch": "v0.1.0/work/V03-simd-without-the-pain",
-   "since": "2026-12-30T14:38:44Z",
-   "until": "2026-12-31T03:08:54Z",
-   "writes": [
-    "crates/slime-cranelift/src/lib.rs",
-    "crates/slime-cranelift/src/simd",
-    "crates/slime-cranelift/src/trampoline/mod.rs",
-    "crates/slime-llvm/examples/v03_bench20.rs",
-    "crates/slime-llvm/src/facts/target.rs",
-    "crates/slime-llvm/src/simd",
-    "crates/slime-stdlib/src/lib.rs",
-    "crates/slime-stdlib/tests/source_no_tests.rs",
-    "crates/slime-syntax/src/forms/lanes",
-    "crates/slime-syntax/src/forms/mod.rs",
-    "crates/slime-syntax/src/lib.rs",
-    "docs/v0.1.0/evidence/orders/V03",
-    "std/simd.slime"
-   ]
-  },
   "V05": {
    "agent": "v05-builder",
    "branch": "v0.1.0/work/V05-answer-every-edit-in-ten-milliseconds",
@@ -917,6 +896,29 @@
     "runtime/slime-rt-tls",
     "std/http.slime",
     "std/ws.slime"
+   ]
+  },
+  "V03": {
+   "agent": "v03-builder",
+   "branch": "v0.1.0/work/V03-simd-without-the-pain",
+   "commit": "3d7eaef5b7f6c465c0ce59ee919cf7047762d7ee",
+   "evidence": "docs/v0.1.0/evidence/orders/V03/README.md",
+   "since": "2026-12-30T14:38:44Z",
+   "submitted": "2026-12-30T15:08:57Z",
+   "writes": [
+    "crates/slime-cranelift/src/lib.rs",
+    "crates/slime-cranelift/src/simd",
+    "crates/slime-cranelift/src/trampoline/mod.rs",
+    "crates/slime-llvm/examples/v03_bench20.rs",
+    "crates/slime-llvm/src/facts/target.rs",
+    "crates/slime-llvm/src/simd",
+    "crates/slime-stdlib/src/lib.rs",
+    "crates/slime-stdlib/tests/source_no_tests.rs",
+    "crates/slime-syntax/src/forms/lanes",
+    "crates/slime-syntax/src/forms/mod.rs",
+    "crates/slime-syntax/src/lib.rs",
+    "docs/v0.1.0/evidence/orders/V03",
+    "std/simd.slime"
    ]
   }
  }
