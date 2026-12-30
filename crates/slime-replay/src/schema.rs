@@ -18,7 +18,9 @@ pub struct SchemaPlan {
     pub actions: Vec<FieldAction>,
 }
 
-/// Deterministic FNV-1a 64-bit hash of a struct's field names and types.
+/// Deterministic FNV-1a 64-bit hash of a struct's field names and shallow types.
+/// For structural hashing that follows nested `StructId` definitions, use
+/// [`struct_schema_hash_in_module`].
 pub fn struct_schema_hash(def: &StructDef) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     let mut feed = |bytes: &[u8]| {
@@ -38,6 +40,52 @@ pub fn struct_schema_hash(def: &StructDef) -> u64 {
     h
 }
 
+/// Deterministic cycle-safe FNV-1a 64-bit structural hash of a struct and all nested
+/// struct definitions referenced by its fields.
+pub fn struct_schema_hash_in_module(def: &StructDef, structs: &[StructDef]) -> u64 {
+    fn feed(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    fn hash_type(h: &mut u64, ty: &Type, structs: &[StructDef], visiting: &mut Vec<usize>) {
+        match ty {
+            Type::Struct(sid) => {
+                feed(h, b"struct{");
+                let idx = sid.index();
+                if let Some(pos) = visiting.iter().position(|&v| v == idx) {
+                    feed(h, b"rec:");
+                    feed(h, &(pos as u64).to_le_bytes());
+                } else if let Some(nested) = structs.get(idx) {
+                    visiting.push(idx);
+                    hash_struct(h, nested, structs, visiting);
+                    visiting.pop();
+                } else {
+                    feed(h, b"missing:");
+                    feed(h, &(idx as u64).to_le_bytes());
+                }
+                feed(h, b"}");
+            }
+            other => feed(h, format!("{other:?}").as_bytes()),
+        }
+    }
+    fn hash_struct(h: &mut u64, def: &StructDef, structs: &[StructDef], visiting: &mut Vec<usize>) {
+        feed(h, def.name.as_bytes());
+        feed(h, &[0]);
+        for f in &def.fields {
+            feed(h, f.name.as_bytes());
+            feed(h, b":");
+            hash_type(h, &f.ty, structs, visiting);
+            feed(h, b";");
+        }
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut visiting = vec![def.id.index()];
+    hash_struct(&mut h, def, structs, &mut visiting);
+    h
+}
+
 /// Validates a schema change strictly without Mun-style position/type guessing:
 /// - Unchanged or reordered fields with identical name & type copy directly.
 /// - Removed fields are dropped explicitly.
@@ -49,6 +97,36 @@ pub fn validate_schema_transition(
     new: &StructDef,
     explicit_renames: &[(String, String)],
 ) -> Result<SchemaPlan, ReplayError> {
+    let mut old_names = std::collections::BTreeSet::new();
+    for f in &old.fields {
+        if !old_names.insert(f.name.as_str()) {
+            return Err(ReplayError::SchemaIncompatible {
+                reason: format!("duplicate field `{}` in old schema `{}`", f.name, old.name),
+            });
+        }
+    }
+    let mut new_names = std::collections::BTreeSet::new();
+    for f in &new.fields {
+        if !new_names.insert(f.name.as_str()) {
+            return Err(ReplayError::SchemaIncompatible {
+                reason: format!("duplicate field `{}` in new schema `{}`", f.name, new.name),
+            });
+        }
+    }
+    let mut rename_srcs = std::collections::BTreeSet::new();
+    let mut rename_dsts = std::collections::BTreeSet::new();
+    for (src, dst) in explicit_renames {
+        if !rename_srcs.insert(src.as_str()) {
+            return Err(ReplayError::SchemaIncompatible {
+                reason: format!("duplicate source `{src}` in explicit renames"),
+            });
+        }
+        if !rename_dsts.insert(dst.as_str()) {
+            return Err(ReplayError::SchemaIncompatible {
+                reason: format!("duplicate target `{dst}` in explicit renames"),
+            });
+        }
+    }
     let mut actions = Vec::new();
     let mut old_used = vec![false; old.fields.len()];
 
@@ -200,6 +278,15 @@ pub fn apply_schema_plan(
     new_def: &StructDef,
     plan: &SchemaPlan,
 ) -> Result<Value, ReplayError> {
+    let expected_new = struct_schema_hash(new_def);
+    if plan.new_hash != expected_new {
+        return Err(ReplayError::SchemaIncompatible {
+            reason: format!(
+                "schema plan target hash 0x{:016x} does not match `{}` (0x{:016x})",
+                plan.new_hash, new_def.name, expected_new
+            ),
+        });
+    }
     let Value::Struct { fields: old_fields, .. } = old_world else {
         return Err(ReplayError::SchemaIncompatible {
             reason: "expected flat Value::Struct for schema transition".into(),
@@ -216,10 +303,20 @@ pub fn apply_schema_plan(
                     .ok_or_else(|| ReplayError::SchemaIncompatible {
                         reason: format!("old field index {} out of bounds", old_idx),
                     })?;
-                new_fields[*new_idx] = val.clone();
+                let slot = new_fields
+                    .get_mut(*new_idx)
+                    .ok_or_else(|| ReplayError::SchemaIncompatible {
+                        reason: format!("new field index {} out of bounds", new_idx),
+                    })?;
+                *slot = val.clone();
             }
             FieldAction::Default { new_idx, value, .. } => {
-                new_fields[*new_idx] = value.clone();
+                let slot = new_fields
+                    .get_mut(*new_idx)
+                    .ok_or_else(|| ReplayError::SchemaIncompatible {
+                        reason: format!("new field index {} out of bounds", new_idx),
+                    })?;
+                *slot = value.clone();
             }
             FieldAction::Drop { .. } => {}
         }

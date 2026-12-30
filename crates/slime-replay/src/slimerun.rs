@@ -497,6 +497,11 @@ impl TaskRing {
     /// Decodes all flushed 2-word and 4-word records in ring order without losing any entry.
     pub fn decode_all(&self) -> Result<Vec<RunEvent>, ReplayError> {
         let len = self.flushed_cursor.load(Ordering::Acquire) as usize;
+        if len > self.words.len() {
+            return Err(ReplayError::InvalidTape {
+                reason: format!("ring flushed cursor {len} exceeds capacity {}", self.words.len()),
+            });
+        }
         let mut out = Vec::new();
         let mut i = 0usize;
         while i < len {
@@ -643,6 +648,11 @@ pub fn encode_slimerun_bin(archive: &SlimerunArchive) -> Result<Vec<u8>, ReplayE
 
 /// Decodes and validates a checksummed `SLMRUN01` binary archive.
 pub fn decode_slimerun_bin(bytes: &[u8]) -> Result<SlimerunArchive, ReplayError> {
+    if bytes.len() > MAX_TAPE_BYTES {
+        return Err(ReplayError::InvalidTape {
+            reason: format!("SLMRUN01 size {} exceeds MAX_TAPE_BYTES ({MAX_TAPE_BYTES})", bytes.len()),
+        });
+    }
     if bytes.len() < 16 || &bytes[..8] != SLMRUN_MAGIC {
         return Err(ReplayError::InvalidTape {
             reason: "invalid SLMRUN01 magic header".to_owned(),
@@ -678,11 +688,30 @@ pub fn decode_slimerun_bin(bytes: &[u8]) -> Result<SlimerunArchive, ReplayError>
     let fidelity = ReplayFidelity::from_u8(c.u8()?).ok_or_else(|| ReplayError::InvalidTape {
         reason: "invalid fidelity tag".to_owned(),
     })?;
-    let portable = c.u8()? != 0;
+    let portable = match c.u8()? {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(ReplayError::InvalidTape {
+                reason: format!("invalid SLMRUN01 portable flag {other} (expected 0 or 1)"),
+            });
+        }
+    };
+    if portable && fidelity == ReplayFidelity::BoundaryTainted {
+        return Err(ReplayError::InvalidTape {
+            reason: "boundary_tainted SLMRUN01 archive cannot claim portable=true".to_owned(),
+        });
+    }
     let ring_tasks = c.u32()?;
     let ring_bytes_per_task = c.u32()?;
 
     let ev_count = c.u32()? as usize;
+    let remaining = c.data.len().saturating_sub(c.pos);
+    if ev_count > remaining / 34 {
+        return Err(ReplayError::InvalidTape {
+            reason: format!("event count {ev_count} exceeds remaining stream bytes ({remaining})"),
+        });
+    }
     let mut events = Vec::with_capacity(ev_count.min(4096));
     for _ in 0..ev_count {
         let task_id = c.u32()?;
