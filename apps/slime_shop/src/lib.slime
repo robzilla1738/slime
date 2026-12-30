@@ -6,7 +6,7 @@
 
 use shop_catalog.{catalog_sku, opening_stock, price_cents}
 use shop_payments.{charge_units, checkout_status}
-use std.serde.{json_decode_struct, json_encode_struct}
+use std.serde.{json_decode_struct_strict, json_encode_struct}
 use std.sim.{SimClock, SimSeed, TickQueue16, FaultSchedule16, FaultKind, ReplayDigest}
 
 @copy
@@ -398,7 +398,7 @@ pub fn shop_open(mut state: Balance) {
 pub fn shop_decode(method: str, path: str, body: str, mut order: Checkout) -> u32 {
     if path != "/checkout" { return 404u32 }
     if method != "POST" { return 405u32 }
-    let Ok(_) = json_decode_struct(body, mut order) else { return 400u32 }
+    let Ok(_) = json_decode_struct_strict(body, mut order) else { return 400u32 }
     if order.id == 0u32 || order.qty == 0u32 { return 400u32 }
     200u32
 }
