@@ -440,7 +440,7 @@ pub(crate) fn generic_ret_borrowed_params(
     if effective_ret.is_some_and(|t| contains_return_view_in(hir, t)) {
         return matching;
     }
-    if effective_ret.is_none_or(ty_has_infer)
+    if effective_ret.map_or(true, ty_has_infer)
         && arg_exprs.iter().any(|(pidx, expr)| {
             matching.contains(pidx)
                 && expr_types

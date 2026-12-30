@@ -716,197 +716,208 @@ fn lower_to_mir(spec: &Spec) -> Module {
         }
     }
 
-    fn emit_ops(
-        f: &mut Function,
-        cur: &mut BlockId,
-        ops: &[Op],
-        ids: &[LocalId],
+    struct EmitCtx<'a> {
+        f: &'a mut Function,
+        ids: &'a [LocalId],
         sink_u32: LocalId,
-        handle_for_table: &BTreeMap<usize, LocalId>,
+        handle_for_table: &'a BTreeMap<usize, LocalId>,
         cb_mm: Option<(FuncId, FuncSigId)>,
         cb_mu: Option<(FuncId, FuncSigId)>,
-        seq: &mut u32,
-    ) {
-        for op in ops {
-            *seq += 1;
-            let s = sp(*seq);
-            match op {
-                Op::BorrowScalar { dst, target, mutable } => {
-                    f.block_mut(*cur).push(Statement::Assign {
-                        place: Place::local(ids[*dst]),
-                        rvalue: Rvalue::Borrow {
-                            place: Place::local(ids[*target]),
-                            mutable: *mutable,
-                        },
-                        span: s,
-                    });
-                }
-                Op::Reborrow { dst, src, mutable } => {
-                    f.block_mut(*cur).push(Statement::Assign {
-                        place: Place::local(ids[*dst]),
-                        rvalue: Rvalue::Borrow {
-                            place: Place::local(ids[*src]).deref(),
-                            mutable: *mutable,
-                        },
-                        span: s,
-                    });
-                }
-                Op::ReadOwner { target } => {
-                    f.block_mut(*cur).push(Statement::Assign {
-                        place: Place::local(sink_u32),
-                        rvalue: Rvalue::Use(Operand::copy_local(ids[*target])),
-                        span: s,
-                    });
-                }
-                Op::WriteOwner { target, val } => {
-                    f.block_mut(*cur).push(Statement::Assign {
-                        place: Place::local(ids[*target]),
-                        rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(*val))),
-                        span: s,
-                    });
-                }
-                Op::ReadDeref { holder } => {
-                    f.block_mut(*cur).push(Statement::Assign {
-                        place: Place::local(sink_u32),
-                        rvalue: Rvalue::Use(Operand::Copy(Place::local(ids[*holder]).deref())),
-                        span: s,
-                    });
-                }
-                Op::WriteDeref { holder, val } => {
-                    f.block_mut(*cur).push(Statement::Assign {
-                        place: Place::local(ids[*holder]).deref(),
-                        rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(*val))),
-                        span: s,
-                    });
-                }
-                Op::Subslice { dst, src, start, end, mutable }
-                | Op::SubsliceFromSlice { dst, src, start, end, mutable } => {
-                    f.block_mut(*cur).push(Statement::Assign {
-                        place: Place::local(ids[*dst]),
-                        rvalue: Rvalue::Subslice {
-                            place: Place::local(ids[*src]),
-                            start: Operand::Const(ConstValue::U64(*start)),
-                            end: Operand::Const(ConstValue::U64(*end)),
-                            mutable: *mutable,
-                        },
-                        span: s,
-                    });
-                }
-                Op::SliceLen { slice } => {
-                    f.block_mut(*cur).push(Statement::Assign {
-                        place: Place::local(sink_u32),
-                        rvalue: Rvalue::Len(Place::local(ids[*slice])),
-                        span: s,
-                    });
-                }
-                Op::MakeRefPair { dst, r0, r1 } => {
-                    f.block_mut(*cur).push(Statement::Assign {
-                        place: Place::local(ids[*dst]),
-                        rvalue: Rvalue::Aggregate {
-                            kind: AggregateKind::Tuple,
-                            operands: vec![
-                                Operand::move_local(ids[*r0]),
-                                Operand::move_local(ids[*r1]),
-                            ],
-                        },
-                        span: s,
-                    });
-                }
-                Op::CallPair { a, b } => {
-                    let arg_op = |arg: &RefArg| match *arg {
-                        RefArg::PairField(p, fi) => Operand::Move(Place::local(ids[p]).field(fi as u32)),
-                        RefArg::Owner(o) => Operand::copy_local(ids[o]),
-                    };
-                    let (fid, _) = match b {
-                        RefArg::PairField(..) => cb_mm.unwrap(),
-                        RefArg::Owner(..) => cb_mu.unwrap(),
-                    };
-                    let next = f.add_block();
-                    f.block_mut(*cur).set_term(Terminator::Call {
-                        callee: Operand::FuncRef(fid),
-                        args: vec![arg_op(a), arg_op(b)],
-                        dst: None,
-                        next,
-                        span: s,
-                    });
-                    *cur = next;
-                }
-                Op::MoveField { dst, tuple, field } => {
-                    f.block_mut(*cur).push(Statement::Assign {
-                        place: Place::local(ids[*dst]),
-                        rvalue: Rvalue::Use(Operand::Move(Place::local(ids[*tuple]).field(*field as u32))),
-                        span: s,
-                    });
-                }
-                Op::RestoreField { tuple, field, src } => {
-                    f.block_mut(*cur).push(Statement::Assign {
-                        place: Place::local(ids[*tuple]).field(*field as u32),
-                        rvalue: Rvalue::Use(Operand::move_local(ids[*src])),
-                        span: s,
-                    });
-                }
-                Op::ReadField { tuple, field } => {
-                    f.block_mut(*cur).push(Statement::Assign {
-                        place: Place::local(sink_u32),
-                        rvalue: Rvalue::Use(Operand::Copy(Place::local(ids[*tuple]).field(*field as u32).field(0))),
-                        span: s,
-                    });
-                }
-                Op::TableInsert { table, val } => {
-                    let h = handle_for_table[table];
-                    f.block_mut(*cur).push(Statement::Assign {
-                        place: Place::local(h),
-                        rvalue: Rvalue::TableInsert {
-                            table: Place::local(ids[*table]),
-                            value: Operand::copy_local(ids[*val]),
-                        },
-                        span: s,
-                    });
-                }
-                Op::TableGet { dst, table } => {
-                    let h = handle_for_table[table];
-                    f.block_mut(*cur).push(Statement::Assign {
-                        place: Place::local(ids[*dst]),
-                        rvalue: Rvalue::TableGet {
-                            table: Place::local(ids[*table]),
-                            handle: Operand::copy_local(h),
-                        },
-                        span: s,
-                    });
-                }
-                Op::Swap { a, b } => {
-                    f.block_mut(*cur).push(Statement::Swap {
-                        a: Place::local(ids[*a]),
-                        b: Place::local(ids[*b]),
-                        span: s,
-                    });
-                }
-                Op::Branch { cond, then_ops, else_ops } => {
-                    let mut tb = f.add_block();
-                    let mut eb = f.add_block();
-                    let join = f.add_block();
-                    f.block_mut(*cur).set_term(Terminator::Branch {
-                        cond: Operand::copy_local(ids[*cond]),
-                        then_block: tb,
-                        else_block: eb,
-                        span: s,
-                    });
-                    emit_ops(f, &mut tb, then_ops, ids, sink_u32, handle_for_table, cb_mm, cb_mu, seq);
-                    f.block_mut(tb).set_term(Terminator::Goto(join));
-                    emit_ops(f, &mut eb, else_ops, ids, sink_u32, handle_for_table, cb_mm, cb_mu, seq);
-                    f.block_mut(eb).set_term(Terminator::Goto(join));
-                    *cur = join;
+        seq: u32,
+    }
+
+    impl EmitCtx<'_> {
+        fn emit_ops(&mut self, cur: &mut BlockId, ops: &[Op]) {
+            for op in ops {
+                self.seq += 1;
+                let s = sp(self.seq);
+                match op {
+                    Op::BorrowScalar { dst, target, mutable } => {
+                        self.f.block_mut(*cur).push(Statement::Assign {
+                            place: Place::local(self.ids[*dst]),
+                            rvalue: Rvalue::Borrow {
+                                place: Place::local(self.ids[*target]),
+                                mutable: *mutable,
+                            },
+                            span: s,
+                        });
+                    }
+                    Op::Reborrow { dst, src, mutable } => {
+                        self.f.block_mut(*cur).push(Statement::Assign {
+                            place: Place::local(self.ids[*dst]),
+                            rvalue: Rvalue::Borrow {
+                                place: Place::local(self.ids[*src]).deref(),
+                                mutable: *mutable,
+                            },
+                            span: s,
+                        });
+                    }
+                    Op::ReadOwner { target } => {
+                        self.f.block_mut(*cur).push(Statement::Assign {
+                            place: Place::local(self.sink_u32),
+                            rvalue: Rvalue::Use(Operand::copy_local(self.ids[*target])),
+                            span: s,
+                        });
+                    }
+                    Op::WriteOwner { target, val } => {
+                        self.f.block_mut(*cur).push(Statement::Assign {
+                            place: Place::local(self.ids[*target]),
+                            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(*val))),
+                            span: s,
+                        });
+                    }
+                    Op::ReadDeref { holder } => {
+                        self.f.block_mut(*cur).push(Statement::Assign {
+                            place: Place::local(self.sink_u32),
+                            rvalue: Rvalue::Use(Operand::Copy(Place::local(self.ids[*holder]).deref())),
+                            span: s,
+                        });
+                    }
+                    Op::WriteDeref { holder, val } => {
+                        self.f.block_mut(*cur).push(Statement::Assign {
+                            place: Place::local(self.ids[*holder]).deref(),
+                            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(*val))),
+                            span: s,
+                        });
+                    }
+                    Op::Subslice { dst, src, start, end, mutable }
+                    | Op::SubsliceFromSlice { dst, src, start, end, mutable } => {
+                        self.f.block_mut(*cur).push(Statement::Assign {
+                            place: Place::local(self.ids[*dst]),
+                            rvalue: Rvalue::Subslice {
+                                place: Place::local(self.ids[*src]),
+                                start: Operand::Const(ConstValue::U64(*start)),
+                                end: Operand::Const(ConstValue::U64(*end)),
+                                mutable: *mutable,
+                            },
+                            span: s,
+                        });
+                    }
+                    Op::SliceLen { slice } => {
+                        self.f.block_mut(*cur).push(Statement::Assign {
+                            place: Place::local(self.sink_u32),
+                            rvalue: Rvalue::Len(Place::local(self.ids[*slice])),
+                            span: s,
+                        });
+                    }
+                    Op::MakeRefPair { dst, r0, r1 } => {
+                        self.f.block_mut(*cur).push(Statement::Assign {
+                            place: Place::local(self.ids[*dst]),
+                            rvalue: Rvalue::Aggregate {
+                                kind: AggregateKind::Tuple,
+                                operands: vec![
+                                    Operand::move_local(self.ids[*r0]),
+                                    Operand::move_local(self.ids[*r1]),
+                                ],
+                            },
+                            span: s,
+                        });
+                    }
+                    Op::CallPair { a, b } => {
+                        let arg_op = |arg: &RefArg| match *arg {
+                            RefArg::PairField(p, fi) => Operand::Move(Place::local(self.ids[p]).field(fi as u32)),
+                            RefArg::Owner(o) => Operand::copy_local(self.ids[o]),
+                        };
+                        let (fid, _) = match b {
+                            RefArg::PairField(..) => self.cb_mm.unwrap(),
+                            RefArg::Owner(..) => self.cb_mu.unwrap(),
+                        };
+                        let next = self.f.add_block();
+                        self.f.block_mut(*cur).set_term(Terminator::Call {
+                            callee: Operand::FuncRef(fid),
+                            args: vec![arg_op(a), arg_op(b)],
+                            dst: None,
+                            next,
+                            span: s,
+                        });
+                        *cur = next;
+                    }
+                    Op::MoveField { dst, tuple, field } => {
+                        self.f.block_mut(*cur).push(Statement::Assign {
+                            place: Place::local(self.ids[*dst]),
+                            rvalue: Rvalue::Use(Operand::Move(Place::local(self.ids[*tuple]).field(*field as u32))),
+                            span: s,
+                        });
+                    }
+                    Op::RestoreField { tuple, field, src } => {
+                        self.f.block_mut(*cur).push(Statement::Assign {
+                            place: Place::local(self.ids[*tuple]).field(*field as u32),
+                            rvalue: Rvalue::Use(Operand::move_local(self.ids[*src])),
+                            span: s,
+                        });
+                    }
+                    Op::ReadField { tuple, field } => {
+                        self.f.block_mut(*cur).push(Statement::Assign {
+                            place: Place::local(self.sink_u32),
+                            rvalue: Rvalue::Use(Operand::Copy(Place::local(self.ids[*tuple]).field(*field as u32).field(0))),
+                            span: s,
+                        });
+                    }
+                    Op::TableInsert { table, val } => {
+                        let h = self.handle_for_table[table];
+                        self.f.block_mut(*cur).push(Statement::Assign {
+                            place: Place::local(h),
+                            rvalue: Rvalue::TableInsert {
+                                table: Place::local(self.ids[*table]),
+                                value: Operand::copy_local(self.ids[*val]),
+                            },
+                            span: s,
+                        });
+                    }
+                    Op::TableGet { dst, table } => {
+                        let h = self.handle_for_table[table];
+                        self.f.block_mut(*cur).push(Statement::Assign {
+                            place: Place::local(self.ids[*dst]),
+                            rvalue: Rvalue::TableGet {
+                                table: Place::local(self.ids[*table]),
+                                handle: Operand::copy_local(h),
+                            },
+                            span: s,
+                        });
+                    }
+                    Op::Swap { a, b } => {
+                        self.f.block_mut(*cur).push(Statement::Swap {
+                            a: Place::local(self.ids[*a]),
+                            b: Place::local(self.ids[*b]),
+                            span: s,
+                        });
+                    }
+                    Op::Branch { cond, then_ops, else_ops } => {
+                        let mut tb = self.f.add_block();
+                        let mut eb = self.f.add_block();
+                        let join = self.f.add_block();
+                        self.f.block_mut(*cur).set_term(Terminator::Branch {
+                            cond: Operand::copy_local(self.ids[*cond]),
+                            then_block: tb,
+                            else_block: eb,
+                            span: s,
+                        });
+                        self.emit_ops(&mut tb, then_ops);
+                        self.f.block_mut(tb).set_term(Terminator::Goto(join));
+                        self.emit_ops(&mut eb, else_ops);
+                        self.f.block_mut(eb).set_term(Terminator::Goto(join));
+                        *cur = join;
+                    }
                 }
             }
         }
     }
 
     let mut cur = entry;
-    let mut seq = 10;
-    emit_ops(&mut f, &mut cur, &spec.ops, &ids, sink_u32, &handle_for_table, cb_mm, cb_mu, &mut seq);
+    let mut ctx = EmitCtx {
+        f: &mut f,
+        ids: &ids,
+        sink_u32,
+        handle_for_table: &handle_for_table,
+        cb_mm,
+        cb_mu,
+        seq: 10,
+    };
+    ctx.emit_ops(&mut cur, &spec.ops);
+    let final_seq = ctx.seq;
     f.block_mut(cur).set_term(Terminator::Return {
         value: Operand::Const(ConstValue::Unit),
-        span: sp(seq + 1),
+        span: sp(final_seq + 1),
     });
     m.add_function(f);
     m
