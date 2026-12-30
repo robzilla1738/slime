@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use slime_check::CheckResult;
-use slime_diagnostics::{Diagnostic, SourceMap};
+use slime_diagnostics::{Diagnostic, FileId, SourceMap};
 use crate::linked_source::LinkedSource;
 use slime_gpu::GpuModule;
 use slime_hir::HirModule;
@@ -285,7 +285,7 @@ pub fn compile_package_with_sources(
         &BTreeMap::new(),
         None,
     )?;
-    compile_graph(graph, linked, options, sources)
+    compile_graph_inner(graph, linked, options, sources, None, true)
 }
 
 /// Compiles a package with explicit root feature selections enabled.
@@ -304,7 +304,7 @@ pub fn compile_package_with_features(
         &BTreeMap::new(),
         None,
     )?;
-    compile_graph(graph, linked, options, &sources)
+    compile_graph_inner(graph, linked, options, &mut sources, None, false)
 }
 
 /// Compile a resident diagnostic snapshot with resolved direct-call bindings.
@@ -323,7 +323,7 @@ pub fn compile_package_tracking_calls(
         &BTreeMap::new(),
         None,
     )?;
-    let pkg = compile_graph_inner(graph, linked, options, sources, Some(calls))?;
+    let pkg = compile_graph_inner(graph, linked, options, sources, Some(calls), true)?;
     pkg.validate_entry(EntryContract::CheckOrTest)?;
     Ok(pkg)
 }
@@ -363,15 +363,150 @@ pub(crate) fn compile_graph(
     options: &CompilePkgOptions,
     sources: &SourceMap,
 ) -> Result<CompiledPackage, Vec<Diagnostic>> {
-    compile_graph_inner(graph, linked, options, sources, None)
+    let mut owned = sources.clone();
+    compile_graph_inner(graph, linked, options, &mut owned, None, false)
+}
+
+struct ExpandedPkg {
+    expanded: slime_lower::expand::ExpandedSource,
+    orig_file: Option<FileId>,
+    expanded_file: Option<FileId>,
+}
+
+fn pkg_entry_label(pkg_name: &str, pkg: &crate::graph::ResolvedPackage) -> String {
+    let rel = pkg.entry_file.strip_prefix(&pkg.root).unwrap_or(&pkg.entry_file);
+    format!("{pkg_name}/{}", rel.display())
+}
+
+fn file_id_by_name(sources: &SourceMap, label: &str) -> Option<FileId> {
+    sources.files().find(|f| f.name() == label).map(|f| f.id())
+}
+
+type ExpandedPackages = (BTreeMap<String, ExpandedPkg>, Option<SourceMap>);
+
+fn expand_packages_if_needed(
+    graph: &mut PackageGraph,
+    linked: &mut LinkedSource,
+    orig_sources: &SourceMap,
+) -> Result<ExpandedPackages, Vec<Diagnostic>> {
+    if !graph
+        .packages
+        .values()
+        .any(|p| slime_lower::expand::source_may_use_custom_derives(&p.entry_source))
+    {
+        return Ok((BTreeMap::new(), None));
+    }
+    let width = graph.target.pointer_width();
+    let mut expanded_map = BTreeMap::new();
+    for name in &graph.topo_order {
+        let pkg = graph.packages.get_mut(name).expect("resolved package");
+        if !slime_lower::expand::source_may_use_custom_derives(&pkg.entry_source) {
+            continue;
+        }
+        let label = pkg_entry_label(name, pkg);
+        let orig_file = file_id_by_name(orig_sources, &label);
+        let declared_resources: std::collections::BTreeSet<String> = pkg
+            .manifest
+            .resources
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        let expanded = slime_lower::expand::expand_source(
+            &pkg.entry_source,
+            width,
+            pkg.edition(),
+            Some(&pkg.root),
+            Some(&declared_resources),
+            slime_lower::comptime_eval::ComptimeLimits::default(),
+        )
+        .map_err(|mut diags| {
+            if let Some(fid) = orig_file {
+                for d in &mut diags {
+                    for l in &mut d.labels {
+                        if l.span.file == FileId(0) {
+                            l.span.file = fid;
+                        }
+                    }
+                }
+            }
+            diags
+        })?;
+        if expanded.expanded {
+            pkg.entry_source = expanded.source.clone();
+            expanded_map.insert(
+                name.clone(),
+                ExpandedPkg { expanded, orig_file, expanded_file: None },
+            );
+        }
+    }
+    if expanded_map.is_empty() {
+        return Ok((BTreeMap::new(), None));
+    }
+    for pkg in graph.packages.values_mut() {
+        pkg.public_items.clear();
+        pkg.private_items.clear();
+        pkg.direct_capabilities.clear();
+        pkg.extern_c_symbols = 0;
+        pkg.raw_ptr_uses = 0;
+        pkg.forall_test_count = 0;
+        pkg.imports.clear();
+    }
+    let mut local_sources = SourceMap::new();
+    *linked = LinkedSource::resolve(graph, &mut local_sources)?;
+    for (name, ep) in &mut expanded_map {
+        let pkg = &graph.packages[name];
+        let label = pkg_entry_label(name, pkg);
+        ep.expanded_file = file_id_by_name(&local_sources, &label);
+    }
+    Ok((expanded_map, Some(local_sources)))
+}
+
+fn remap_pkg_diagnostics(
+    expanded_map: &BTreeMap<String, ExpandedPkg>,
+    diags: Vec<Diagnostic>,
+) -> Vec<Diagnostic> {
+    if expanded_map.is_empty() {
+        return diags;
+    }
+    diags
+        .into_iter()
+        .flat_map(|d| {
+            let matched = expanded_map.values().find(|ep| {
+                let Some(ef) = ep.expanded_file else {
+                    return false;
+                };
+                d.labels.iter().any(|l| {
+                    l.span.file == ef
+                        && ep
+                            .expanded
+                            .origins
+                            .iter()
+                            .any(|o| l.span.start >= o.expanded_start && l.span.start < o.expanded_end)
+                })
+            });
+            let Some(ep) = matched else {
+                return vec![d];
+            };
+            let mut remapped = slime_lower::expand::remap_expanded_diagnostics(&ep.expanded, vec![d]);
+            if let Some(orig_file) = ep.orig_file {
+                for rd in &mut remapped {
+                    for l in &mut rd.labels {
+                        l.span.file = orig_file;
+                    }
+                }
+            }
+            remapped
+        })
+        .collect()
 }
 
 fn compile_graph_inner(
-    graph: PackageGraph,
-    linked: LinkedSource,
+    mut graph: PackageGraph,
+    mut linked: LinkedSource,
     options: &CompilePkgOptions,
-    sources: &SourceMap,
+    sources: &mut SourceMap,
     calls: Option<&mut slime_check::DirectCalls>,
+    sync_caller_sources: bool,
 ) -> Result<CompiledPackage, Vec<Diagnostic>> {
     let mut lockfile = graph.to_lockfile();
     let mut registry = std::collections::BTreeSet::new();
@@ -454,7 +589,11 @@ fn compile_graph_inner(
         }
     }
 
-    let CheckedGraph { mut hir, check, dependency_files, package_files, text } = check_graph(&graph, linked, calls)?;
+    let (expanded_map, expanded_sources) =
+        expand_packages_if_needed(&mut graph, &mut linked, sources)?;
+    let CheckedGraph { mut hir, check, dependency_files, package_files, text } =
+        check_graph(&graph, linked, calls)
+            .map_err(|diags| remap_pkg_diagnostics(&expanded_map, diags))?;
     let interfaces = PackageInterface::from_graph(&graph, &hir, &check, &package_files);
 
     // Public names in dependencies participate in source imports and their
@@ -467,7 +606,7 @@ fn compile_graph_inner(
     }
     let present = |mut diagnostics: Vec<Diagnostic>| {
         names::present(&graph, &mut diagnostics);
-        diagnostics
+        remap_pkg_diagnostics(&expanded_map, diagnostics)
     };
     let mut mir = lower_to_mir_with_profile(&graph.root_name, &hir, &check, options.profile)
         .map_err(present)?;
@@ -493,10 +632,19 @@ fn compile_graph_inner(
     }
     .map_err(present)?;
 
+    let final_sources = match expanded_sources {
+        Some(local_sources) => {
+            if sync_caller_sources {
+                *sources = local_sources.clone();
+            }
+            local_sources
+        }
+        None => sources.clone(),
+    };
     let pkg = CompiledPackage {
         graph,
         linked_source: text,
-        sources: sources.clone(),
+        sources: final_sources,
         lockfile,
         hir,
         check,
