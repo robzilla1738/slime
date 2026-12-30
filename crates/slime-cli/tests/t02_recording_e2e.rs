@@ -278,7 +278,7 @@ fn native_shop_flight_history_mmap_ring_survives_sigkill_and_wraps() {
     let pol = dir.path().join("ring.toml");
     fs::write(
         &pol,
-        "[record]\nmode = \"all\"\ntier = \"flight_history\"\n[limits]\nring_bytes = 8192\n",
+        "[record]\nmode = \"all\"\ntier = \"flight_history\"\n[limits]\nring_bytes = 8192\n[redaction]\ndeny_fields = [\"x-private\"]\n",
     )
     .expect("write ring.toml");
     let mut child = Command::new(&bin)
@@ -295,7 +295,7 @@ fn native_shop_flight_history_mmap_ring_survives_sigkill_and_wraps() {
     for id in 1u32..=40u32 {
         let body = format!("{{\"id\":{id},\"sku\":101,\"qty\":1}}");
         let req = format!(
-            "POST /checkout HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nX-Private: RING_SECRET_{id}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /checkout HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nX-Private: RING_SECRET_{id}\r\nAuthorization: Bearer sk_live_RING_{id}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         let resp = http_send(port, &req);
@@ -313,8 +313,10 @@ fn native_shop_flight_history_mmap_ring_survives_sigkill_and_wraps() {
     assert!(!rec.complete);
     let raw_txt = String::from_utf8_lossy(&ring_bytes);
     assert!(!raw_txt.contains("RING_SECRET_"), "secret leaked into mmap ring");
+    assert!(!raw_txt.contains("sk_live_RING_"), "auth token leaked into mmap ring");
     for ev in &rec.events {
-        assert!(!ev.payload.to_compact().contains("RING_SECRET_"));
+        let s = ev.payload.to_compact();
+        assert!(!s.contains("RING_SECRET_") && !s.contains("sk_live_RING_"));
     }
 
     // 2. Counters tier retains zero event frames and reports counters_only explicitly.

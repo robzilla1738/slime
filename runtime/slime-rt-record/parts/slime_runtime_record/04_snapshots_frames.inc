@@ -346,23 +346,23 @@ static void write_slmb_tables_json(json_buf *mem, const uint8_t *p, size_t len, 
 }
 #endif
 
-static int s_mm_fd = -1;
+static int s_mm_fd = -1, s_mm_dirty = 0;
 static uint8_t *volatile s_mm_base = NULL;
-static size_t s_mm_cap = 0u, s_mm_meta_cap = 0u, s_mm_meta_h = 0u, s_mm_meta_n = 0u;
-static uint64_t s_mm_gen = 0u, s_mm_wp = 0u, s_mm_rp = 0u, s_mm_fseq = 0u, s_mm_lseq = 0u, s_mm_uncov = 0u, s_mm_drop_ev = 0u, s_mm_drop_by = 0u, s_mm_bns = 0u;
+static uint8_t *s_mm_batch = NULL, *s_mm_cbuf = NULL;
+static size_t s_mm_cap = 0u, s_mm_meta_cap = 0u, s_mm_meta_h = 0u, s_mm_meta_n = 0u, s_mm_batch_cap = 0u, s_mm_batch_len = 0u, s_mm_cbuf_cap = 0u;
+static uint64_t s_mm_gen = 0u, s_mm_wp = 0u, s_mm_rp = 0u, s_mm_fseq = 0u, s_mm_lseq = 0u, s_mm_uncov = 0u, s_mm_drop_ev = 0u, s_mm_drop_by = 0u, s_mm_bns = 0u, s_mm_bseq = 0u, s_mm_snap_n = 0u;
 static uint16_t s_mm_flags = 2u;
 static struct { uint64_t start, end, seq; } *s_mm_meta = NULL;
-static uint32_t s_lz_head[16384];
+static uint32_t s_lz_pos[16384], s_lz_gen[16384], s_lz_cur_gen = 0u;
 #if defined(__unix__) || defined(__APPLE__)
 static struct sigaction s_old_segv, s_old_abrt, s_old_bus;
 static void mm_write_hdr_raw(uint8_t *base, uint16_t flags, uint64_t gen) {
     uint8_t h[128] = {0};
     memcpy(h, "SLMRNG01", 8); put_u16_le(h + 8, 1u); put_u16_le(h + 10, flags);
-    put_u64_le(h + 16, gen); put_u64_le(h + 24, s_mm_cap); put_u64_le(h + 32, s_mm_wp);
-    put_u64_le(h + 40, s_mm_fseq); put_u64_le(h + 48, s_mm_lseq); put_u64_le(h + 56, s_mm_drop_ev);
-    put_u64_le(h + 64, s_mm_drop_by); put_u64_le(h + 72, s_mm_bns); put_u64_le(h + 80, s_mm_uncov);
-    put_u64_le(h + 88, s_mm_rp); put_u64_le(h + 120, fnv1a64(h, 120u));
-    memcpy(base + (size_t)((gen & 1u) * 128u), h, 128u);
+    put_u64_le(h + 16, gen); put_u64_le(h + 24, s_mm_cap); put_u64_le(h + 32, s_mm_wp); put_u64_le(h + 40, s_mm_fseq);
+    put_u64_le(h + 48, s_mm_lseq); put_u64_le(h + 56, s_mm_drop_ev); put_u64_le(h + 64, s_mm_drop_by);
+    put_u64_le(h + 72, s_mm_bns); put_u64_le(h + 80, s_mm_uncov); put_u64_le(h + 88, s_mm_rp);
+    put_u64_le(h + 120, fnv1a64(h, 120u)); memcpy(base + (size_t)((gen & 1u) * 128u), h, 128u);
 }
 static void mm_ring_crash_sig(int sig) {
     uint8_t *b = s_mm_base;
@@ -377,73 +377,49 @@ static void mm_ring_crash_sig(int sig) {
             memcpy(out, pick_c ? c : a, 128u);
             uint64_t ng = (pick_c ? gc : ga) + 1u;
             out[10] |= 4u; put_u64_le(out + 16u, ng); put_u64_le(out + 120u, fnv1a64(out, 120u));
-            memcpy(b + (size_t)((ng & 1u) * 128u), out, 128u);
-            (void)msync(b, 256u, MS_ASYNC);
+            memcpy(b + (size_t)((ng & 1u) * 128u), out, 128u); (void)msync(b, 256u, MS_ASYNC);
         }
     }
-    struct sigaction *prev = sig == SIGSEGV ? &s_old_segv : sig == SIGABRT ? &s_old_abrt : &s_old_bus;
-    sigaction(sig, prev, NULL); raise(sig);
-}
-static void mm_ring_close(void) {
-    if (s_mm_base) {
-        sigaction(SIGSEGV, &s_old_segv, NULL); sigaction(SIGABRT, &s_old_abrt, NULL); sigaction(SIGBUS, &s_old_bus, NULL);
-        (void)msync(s_mm_base, 256u + s_mm_cap, MS_SYNC); (void)munmap(s_mm_base, 256u + s_mm_cap);
-        s_mm_base = NULL;
-    }
-    if (s_mm_fd >= 0) { close(s_mm_fd); s_mm_fd = -1; }
-    free(s_mm_meta); s_mm_meta = NULL; s_mm_meta_cap = s_mm_meta_h = s_mm_meta_n = 0u;
-}
-static int mm_ring_open(const char *path, size_t cap) {
-    mm_ring_close();
-    if (cap < 4096u) cap = 4096u;
-    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0 || ftruncate(fd, (off_t)(256u + cap)) != 0) { if (fd >= 0) close(fd); return 0; }
-    void *m = mmap(NULL, 256u + cap, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (m == MAP_FAILED) { close(fd); return 0; }
-    s_mm_fd = fd; s_mm_base = (uint8_t *)m; s_mm_cap = cap; s_mm_gen = 0u; s_mm_flags = 2u;
-    s_mm_wp = s_mm_rp = s_mm_fseq = s_mm_lseq = s_mm_uncov = s_mm_drop_ev = s_mm_drop_by = 0u;
-    s_mm_bns = mono_ns();
-    mm_write_hdr_raw(s_mm_base, s_mm_flags, 0u);
-    struct sigaction sa; memset(&sa, 0, sizeof(sa)); sa.sa_handler = mm_ring_crash_sig;
-    sigaction(SIGSEGV, &sa, &s_old_segv); sigaction(SIGABRT, &sa, &s_old_abrt); sigaction(SIGBUS, &sa, &s_old_bus);
-    return 1;
+    sigaction(sig, sig == SIGSEGV ? &s_old_segv : sig == SIGABRT ? &s_old_abrt : &s_old_bus, NULL); raise(sig);
 }
 static size_t slmcmp01_compress(const uint8_t *raw, size_t rlen, uint8_t *out, size_t ocap) {
     if (ocap < 28u + rlen) return 0u;
     memcpy(out, "SLMCMP01", 8); put_u64_le(out + 8, rlen); put_u64_le(out + 16, fnv1a64(raw, rlen));
-    memset(s_lz_head, 0xff, sizeof(s_lz_head));
-    size_t op = 28u, pos = 0u, ls = 0u;
+    if (++s_lz_cur_gen == 0u) { memset(s_lz_gen, 0, sizeof(s_lz_gen)); s_lz_cur_gen = 1u; }
+    uint32_t gen = s_lz_cur_gen; size_t op = 28u, pos = 0u, ls = 0u;
     while (pos + 4u <= rlen) {
         uint32_t k = ((uint32_t)raw[pos] << 24) | ((uint32_t)raw[pos + 1] << 16) | ((uint32_t)raw[pos + 2] << 8) | raw[pos + 3];
-        size_t h = (size_t)((k * 2654435761u) >> 18); uint32_t cand = s_lz_head[h]; s_lz_head[h] = (uint32_t)pos;
+        size_t h = (size_t)((k * 2654435761u) >> 18);
+        uint32_t cand = (s_lz_gen[h] == gen) ? s_lz_pos[h] : UINT32_MAX;
+        s_lz_gen[h] = gen; s_lz_pos[h] = (uint32_t)pos;
         if (cand != UINT32_MAX && pos - cand <= 65535u) {
             size_t ml = 0u, mx = rlen - pos < 131u ? rlen - pos : 131u;
             while (ml < mx && raw[cand + ml] == raw[pos + ml]) ml++;
             if (ml >= 4u) {
                 while (ls < pos) { size_t c = pos - ls < 128u ? pos - ls : 128u; if (op + 1u + c >= ocap) return 0u; out[op++] = (uint8_t)(c - 1u); memcpy(out + op, raw + ls, c); op += c; ls += c; }
                 if (op + 3u >= ocap) return 0u;
-                out[op++] = (uint8_t)(0x80u | (ml - 4u)); put_u16_le(out + op, (uint16_t)(pos - cand)); op += 2u;
-                pos += ml; ls = pos; continue;
+                out[op++] = (uint8_t)(0x80u | (ml - 4u)); put_u16_le(out + op, (uint16_t)(pos - cand)); op += 2u; pos += ml; ls = pos; continue;
             }
         }
         pos++;
     }
     while (ls < rlen) { size_t c = rlen - ls < 128u ? rlen - ls : 128u; if (op + 1u + c >= ocap) return 0u; out[op++] = (uint8_t)(c - 1u); memcpy(out + op, raw + ls, c); op += c; ls += c; }
-    put_u32_le(out + 24, (uint32_t)(op - 28u));
-    return op < rlen ? op : 0u;
+    put_u32_le(out + 24, (uint32_t)(op - 28u)); return op < rlen ? op : 0u;
 }
-static void mm_ring_append_json(uint16_t kind, uint64_t seq, const char *json, size_t len) {
+static void mm_ring_write_rec(uint8_t tag, uint16_t kind, uint64_t seq, const uint8_t *raw, size_t len) {
     if (!s_mm_base || !len) return;
-    uint8_t *cbuf = (s_compress_content && len >= 64u) ? (uint8_t *)malloc(len + 64u) : NULL;
-    size_t clen = cbuf ? slmcmp01_compress((const uint8_t *)json, len, cbuf, len + 64u) : 0u;
-    const uint8_t *body = clen ? cbuf : (const uint8_t *)json;
+    size_t clen = 0u;
+    if (s_compress_content && len >= 64u) {
+        size_t need_c = len + 64u;
+        if (need_c > s_mm_cbuf_cap) { uint8_t *nc = (uint8_t *)realloc(s_mm_cbuf, need_c); if (nc) { s_mm_cbuf = nc; s_mm_cbuf_cap = need_c; } }
+        if (s_mm_cbuf && s_mm_cbuf_cap >= need_c) clen = slmcmp01_compress(raw, len, s_mm_cbuf, s_mm_cbuf_cap);
+    }
+    const uint8_t *body = clen ? s_mm_cbuf : raw;
     size_t blen = clen ? clen : len, rlen = 16u + blen;
-    if (rlen > s_mm_cap) { free(cbuf); s_mm_drop_ev++; s_mm_drop_by += rlen; return; }
+    if (rlen > s_mm_cap) { s_mm_drop_ev++; s_mm_drop_by += rlen; return; }
     if (s_mm_meta_n == s_mm_meta_cap) {
-        size_t nc = s_mm_meta_cap ? s_mm_meta_cap * 2u : 128u;
-        void *nm = malloc(nc * sizeof(*s_mm_meta));
-        if (!nm) { free(cbuf); s_mm_drop_ev++; s_mm_drop_by += rlen; return; }
-        size_t tail = s_mm_meta_cap - s_mm_meta_h, first = s_mm_meta_n < tail ? s_mm_meta_n : tail;
+        size_t nc = s_mm_meta_cap ? s_mm_meta_cap * 2u : 128u, tail = s_mm_meta_cap - s_mm_meta_h, first = s_mm_meta_n < tail ? s_mm_meta_n : tail;
+        void *nm = malloc(nc * sizeof(*s_mm_meta)); if (!nm) { s_mm_drop_ev++; s_mm_drop_by += rlen; return; }
         if (first) memcpy(nm, s_mm_meta + s_mm_meta_h, first * sizeof(*s_mm_meta));
         if (s_mm_meta_n > first) memcpy((uint8_t *)nm + first * sizeof(*s_mm_meta), s_mm_meta, (s_mm_meta_n - first) * sizeof(*s_mm_meta));
         free(s_mm_meta); s_mm_meta = nm; s_mm_meta_cap = nc; s_mm_meta_h = 0u;
@@ -453,27 +429,58 @@ static void mm_ring_append_json(uint16_t kind, uint64_t seq, const char *json, s
     while (s_mm_wp + need - s_mm_rp > s_mm_cap && s_mm_meta_n > 0u) {
         s_mm_drop_ev++; s_mm_drop_by += s_mm_meta[s_mm_meta_h].end - s_mm_meta[s_mm_meta_h].start;
         if (s_mm_meta[s_mm_meta_h].seq > s_mm_uncov) s_mm_uncov = s_mm_meta[s_mm_meta_h].seq;
-        s_mm_flags = (uint16_t)((s_mm_flags | 1u) & ~2u);
-        s_mm_meta_h = (s_mm_meta_h + 1u) % s_mm_meta_cap; s_mm_meta_n--;
+        s_mm_flags = (uint16_t)((s_mm_flags | 1u) & ~2u); s_mm_meta_h = (s_mm_meta_h + 1u) % s_mm_meta_cap; s_mm_meta_n--;
         s_mm_rp = s_mm_meta_n ? s_mm_meta[s_mm_meta_h].start : s_mm_wp + wskip;
     }
-    if (wskip >= 4u) put_u32_le(s_mm_base + 256u + phys, UINT32_MAX);
-    else if (wskip) memset(s_mm_base + 256u + phys, 0, (size_t)wskip);
-    s_mm_wp += wskip;
-    uint8_t *dst = s_mm_base + 256u + (size_t)(s_mm_wp % s_mm_cap);
-    uint8_t rh[16]; put_u32_le(rh, (uint32_t)blen); rh[4] = 2u; rh[5] = clen ? 1u : 0u; put_u16_le(rh + 6, kind);
+    if (wskip >= 4u) put_u32_le(s_mm_base + 256u + phys, UINT32_MAX); else if (wskip) memset(s_mm_base + 256u + phys, 0, (size_t)wskip);
+    s_mm_wp += wskip; uint8_t *dst = s_mm_base + 256u + (size_t)(s_mm_wp % s_mm_cap);
+    uint8_t rh[16]; put_u32_le(rh, (uint32_t)blen); rh[4] = tag; rh[5] = clen ? 1u : 0u; put_u16_le(rh + 6, kind);
     put_u64_le(rh + 8, fnv1a64_update(fnv1a64(rh, 8u), body, blen));
-    memcpy(dst, rh, 16u); memcpy(dst + 16u, body, blen); free(cbuf);
+    memcpy(dst, rh, 16u); memcpy(dst + 16u, body, blen);
     uint64_t start = s_mm_wp; s_mm_wp += rlen;
     if (s_mm_meta_n < s_mm_meta_cap) { size_t ti = (s_mm_meta_h + s_mm_meta_n++) % s_mm_meta_cap; s_mm_meta[ti].start = start; s_mm_meta[ti].end = s_mm_wp; s_mm_meta[ti].seq = seq; }
     if (s_mm_meta_n == 1u && s_mm_rp < start) s_mm_rp = start;
-    s_mm_fseq = s_mm_uncov ? s_mm_uncov + 1u : (s_mm_fseq ? s_mm_fseq : seq);
-    if (seq > s_mm_lseq) s_mm_lseq = seq;
-    atomic_thread_fence(memory_order_release);
-    mm_write_hdr_raw(s_mm_base, s_mm_flags, ++s_mm_gen);
+    s_mm_fseq = s_mm_meta_n ? s_mm_meta[s_mm_meta_h].seq : 0u; if (seq > s_mm_lseq) s_mm_lseq = seq; s_mm_dirty = 1;
+}
+static void mm_ring_flush(void) {
+    if (!s_mm_base) return;
+    if (s_mm_batch_len > 0u) { mm_ring_write_rec(3u, 0u, s_mm_bseq, s_mm_batch, s_mm_batch_len); s_mm_batch_len = 0u; }
+    if (s_mm_dirty) { atomic_thread_fence(memory_order_release); mm_write_hdr_raw(s_mm_base, s_mm_flags, ++s_mm_gen); s_mm_dirty = 0; }
+}
+static void mm_ring_append_json(uint16_t kind, uint64_t seq, const char *json, size_t len) {
+    if (!s_mm_base || !len) return;
+    size_t ent = 14u + len;
+    if (!s_mm_batch || ent > s_mm_batch_cap) { mm_ring_flush(); mm_ring_write_rec(2u, kind, seq, (const uint8_t *)json, len); return; }
+    if (s_mm_batch_len + ent > s_mm_batch_cap) mm_ring_flush();
+    uint8_t *d = s_mm_batch + s_mm_batch_len; put_u16_le(d, kind); put_u64_le(d + 2, seq); put_u32_le(d + 10, (uint32_t)len);
+    memcpy(d + 14u, json, len); s_mm_batch_len += ent; s_mm_bseq = seq;
+}
+static void mm_ring_close(void) {
+    if (s_mm_base) {
+        mm_ring_flush(); sigaction(SIGSEGV, &s_old_segv, NULL); sigaction(SIGABRT, &s_old_abrt, NULL); sigaction(SIGBUS, &s_old_bus, NULL);
+        (void)msync(s_mm_base, 256u + s_mm_cap, MS_SYNC); (void)munmap(s_mm_base, 256u + s_mm_cap); s_mm_base = NULL;
+    }
+    if (s_mm_fd >= 0) { close(s_mm_fd); s_mm_fd = -1; }
+    free(s_mm_meta); free(s_mm_batch); free(s_mm_cbuf); s_mm_meta = NULL; s_mm_batch = NULL; s_mm_cbuf = NULL;
+    s_mm_meta_cap = s_mm_meta_h = s_mm_meta_n = s_mm_batch_cap = s_mm_batch_len = s_mm_cbuf_cap = 0u; s_mm_dirty = 0;
+}
+static int mm_ring_open(const char *path, size_t cap) {
+    mm_ring_close(); if (cap < 4096u) cap = 4096u;
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0 || ftruncate(fd, (off_t)(256u + cap)) != 0) { if (fd >= 0) close(fd); return 0; }
+    void *m = mmap(NULL, 256u + cap, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) { close(fd); return 0; }
+    size_t bcap = cap / 4u; if (bcap > 32768u) bcap = 32768u; if (bcap < 512u) bcap = 512u;
+    s_mm_batch = (uint8_t *)malloc(bcap); s_mm_batch_cap = s_mm_batch ? bcap : 0u; s_mm_batch_len = 0u;
+    s_mm_fd = fd; s_mm_base = (uint8_t *)m; s_mm_cap = cap; s_mm_gen = 0u; s_mm_flags = 2u; s_mm_dirty = 0;
+    s_mm_wp = s_mm_rp = s_mm_fseq = s_mm_lseq = s_mm_uncov = s_mm_drop_ev = s_mm_drop_by = s_mm_bseq = s_mm_snap_n = 0u;
+    s_mm_bns = mono_ns(); mm_write_hdr_raw(s_mm_base, s_mm_flags, 0u);
+    struct sigaction sa; memset(&sa, 0, sizeof(sa)); sa.sa_handler = mm_ring_crash_sig;
+    sigaction(SIGSEGV, &sa, &s_old_segv); sigaction(SIGABRT, &sa, &s_old_abrt); sigaction(SIGBUS, &sa, &s_old_bus); return 1;
 }
 #else
 static void mm_ring_close(void) {}
+static void mm_ring_flush(void) {}
 static int mm_ring_open(const char *path, size_t cap) { (void)path; (void)cap; return 0; }
 static void mm_ring_append_json(uint16_t kind, uint64_t seq, const char *json, size_t len) { (void)kind; (void)seq; (void)json; (void)len; }
 #endif
@@ -507,7 +514,6 @@ static void push_frame_locked(uint16_t kind, const json_buf *frame) {
     }
     /* Match the portable recorder: payload plus the 22-byte frame header.
      * Once over budget, retain only the contiguous prefix of the history. */
-    size_t frame_bytes = len + 22u;
     if (!s_frame_full) {
         const char *reason = NULL;
         if (s_frames_len >= s_event_budget) reason = "ring_overflow";

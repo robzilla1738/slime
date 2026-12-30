@@ -93,19 +93,9 @@ static inline int json_reserve(json_buf *b, size_t n) {
     return json_grow(b, n);
 }
 
-static void json_bytes(json_buf *b, const char *s, size_t n) {
-    if (!n || !json_reserve(b, n)) return;
-    memcpy(b->data + b->len, s, n);
-    b->len += n;
-}
-
-static void json_text(json_buf *b, const char *s) {
-    json_bytes(b, s, strlen(s));
-}
-
-static void json_char(json_buf *b, char c) {
-    if (json_reserve(b, 1)) b->data[b->len++] = c;
-}
+static void json_bytes(json_buf *b, const char *s, size_t n) { if (n && json_reserve(b, n)) { memcpy(b->data + b->len, s, n); b->len += n; } }
+static void json_text(json_buf *b, const char *s) { json_bytes(b, s, strlen(s)); }
+static void json_char(json_buf *b, char c) { if (json_reserve(b, 1)) b->data[b->len++] = c; }
 
 static void json_uint(json_buf *b, uint64_t x) {
     char digits[20], *end = digits + sizeof(digits), *p = end;
@@ -132,13 +122,8 @@ static void json_uint(json_buf *b, uint64_t x) {
     json_bytes(b, p, (size_t)(end - p));
 }
 
-static void json_int(json_buf *b, int64_t x) {
-    if (x < 0) json_char(b, '-');
-    json_uint(b, x < 0 ? 0u - (uint64_t)x : (uint64_t)x);
-}
-
-static void json_format(json_buf *b, const char *format, ...)
-    __attribute__((format(printf, 2, 3)));
+static void json_int(json_buf *b, int64_t x) { if (x < 0) json_char(b, '-'); json_uint(b, x < 0 ? 0u - (uint64_t)x : (uint64_t)x); }
+static void json_format(json_buf *b, const char *format, ...) __attribute__((format(printf, 2, 3)));
 
 static void json_format(json_buf *b, const char *format, ...) {
     if (!json_reserve(b, 64)) return;
@@ -155,19 +140,11 @@ static void json_format(json_buf *b, const char *format, ...) {
 }
 
 static char *json_finish(json_buf *b) {
-    if (!json_reserve(b, 0)) {
-        if (!b->borrowed) free(b->data);
-        return NULL;
-    }
-    b->data[b->len] = '\0';
-    return b->data;
+    if (!json_reserve(b, 0)) { if (!b->borrowed) free(b->data); return NULL; }
+    b->data[b->len] = '\0'; return b->data;
 }
-
 static uint64_t fnv1a64_update(uint64_t h, const uint8_t *data, size_t len) {
-    for (size_t i = 0; i < len; i++) {
-        h ^= (uint64_t)data[i];
-        h *= 0x00000100000001b3ULL;
-    }
+    for (size_t i = 0; i < len; i++) { h ^= (uint64_t)data[i]; h *= 0x00000100000001b3ULL; }
     return h;
 }
 
@@ -175,39 +152,15 @@ static uint64_t fnv1a64(const uint8_t *data, size_t len) {
     return fnv1a64_update(0xcbf29ce484222325ULL, data, len);
 }
 
-static uint64_t rd_u64_le(const uint8_t *p) {
-    uint64_t v = 0u;
-    for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i] << (i * 8));
-    return v;
-}
+static uint64_t rd_u64_le(const uint8_t *p) { uint64_t v = 0u; for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i] << (i * 8)); return v; }
 #ifdef SLIME_CAP_DB_ACTIVE
-static uint16_t rd_u16_le(const uint8_t *p) {
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
-}
-static uint32_t rd_u32_le(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
-        | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
+static uint16_t rd_u16_le(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint32_t rd_u32_le(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 #endif
-
-static void put_u16_le(uint8_t *p, uint16_t v) {
-    p[0] = (uint8_t)(v & 0xffu);
-    p[1] = (uint8_t)((v >> 8) & 0xffu);
-}
-
-static void put_u32_le(uint8_t *p, uint32_t v) {
-    for (int i = 0; i < 4; i++) p[i] = (uint8_t)((v >> (i * 8)) & 0xffu);
-}
-
-static void put_u64_le(uint8_t *p, uint64_t v) {
-    for (int i = 0; i < 8; i++) p[i] = (uint8_t)((v >> (i * 8)) & 0xffu);
-}
-
-static uint64_t mono_ns(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
+static void put_u16_le(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put_u32_le(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (i * 8)); }
+static void put_u64_le(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (i * 8)); }
+static uint64_t mono_ns(void) { struct timespec ts; return clock_gettime(CLOCK_MONOTONIC, &ts) ? 0u : (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec; }
 
 static const char *const k_mandatory_deny[] = {
     "authorization", "proxy-authorization", "cookie", "set-cookie",
@@ -1767,23 +1720,23 @@ static void write_slmb_tables_json(json_buf *mem, const uint8_t *p, size_t len, 
 }
 #endif
 
-static int s_mm_fd = -1;
+static int s_mm_fd = -1, s_mm_dirty = 0;
 static uint8_t *volatile s_mm_base = NULL;
-static size_t s_mm_cap = 0u, s_mm_meta_cap = 0u, s_mm_meta_h = 0u, s_mm_meta_n = 0u;
-static uint64_t s_mm_gen = 0u, s_mm_wp = 0u, s_mm_rp = 0u, s_mm_fseq = 0u, s_mm_lseq = 0u, s_mm_uncov = 0u, s_mm_drop_ev = 0u, s_mm_drop_by = 0u, s_mm_bns = 0u;
+static uint8_t *s_mm_batch = NULL, *s_mm_cbuf = NULL;
+static size_t s_mm_cap = 0u, s_mm_meta_cap = 0u, s_mm_meta_h = 0u, s_mm_meta_n = 0u, s_mm_batch_cap = 0u, s_mm_batch_len = 0u, s_mm_cbuf_cap = 0u;
+static uint64_t s_mm_gen = 0u, s_mm_wp = 0u, s_mm_rp = 0u, s_mm_fseq = 0u, s_mm_lseq = 0u, s_mm_uncov = 0u, s_mm_drop_ev = 0u, s_mm_drop_by = 0u, s_mm_bns = 0u, s_mm_bseq = 0u, s_mm_snap_n = 0u;
 static uint16_t s_mm_flags = 2u;
 static struct { uint64_t start, end, seq; } *s_mm_meta = NULL;
-static uint32_t s_lz_head[16384];
+static uint32_t s_lz_pos[16384], s_lz_gen[16384], s_lz_cur_gen = 0u;
 #if defined(__unix__) || defined(__APPLE__)
 static struct sigaction s_old_segv, s_old_abrt, s_old_bus;
 static void mm_write_hdr_raw(uint8_t *base, uint16_t flags, uint64_t gen) {
     uint8_t h[128] = {0};
     memcpy(h, "SLMRNG01", 8); put_u16_le(h + 8, 1u); put_u16_le(h + 10, flags);
-    put_u64_le(h + 16, gen); put_u64_le(h + 24, s_mm_cap); put_u64_le(h + 32, s_mm_wp);
-    put_u64_le(h + 40, s_mm_fseq); put_u64_le(h + 48, s_mm_lseq); put_u64_le(h + 56, s_mm_drop_ev);
-    put_u64_le(h + 64, s_mm_drop_by); put_u64_le(h + 72, s_mm_bns); put_u64_le(h + 80, s_mm_uncov);
-    put_u64_le(h + 88, s_mm_rp); put_u64_le(h + 120, fnv1a64(h, 120u));
-    memcpy(base + (size_t)((gen & 1u) * 128u), h, 128u);
+    put_u64_le(h + 16, gen); put_u64_le(h + 24, s_mm_cap); put_u64_le(h + 32, s_mm_wp); put_u64_le(h + 40, s_mm_fseq);
+    put_u64_le(h + 48, s_mm_lseq); put_u64_le(h + 56, s_mm_drop_ev); put_u64_le(h + 64, s_mm_drop_by);
+    put_u64_le(h + 72, s_mm_bns); put_u64_le(h + 80, s_mm_uncov); put_u64_le(h + 88, s_mm_rp);
+    put_u64_le(h + 120, fnv1a64(h, 120u)); memcpy(base + (size_t)((gen & 1u) * 128u), h, 128u);
 }
 static void mm_ring_crash_sig(int sig) {
     uint8_t *b = s_mm_base;
@@ -1798,73 +1751,49 @@ static void mm_ring_crash_sig(int sig) {
             memcpy(out, pick_c ? c : a, 128u);
             uint64_t ng = (pick_c ? gc : ga) + 1u;
             out[10] |= 4u; put_u64_le(out + 16u, ng); put_u64_le(out + 120u, fnv1a64(out, 120u));
-            memcpy(b + (size_t)((ng & 1u) * 128u), out, 128u);
-            (void)msync(b, 256u, MS_ASYNC);
+            memcpy(b + (size_t)((ng & 1u) * 128u), out, 128u); (void)msync(b, 256u, MS_ASYNC);
         }
     }
-    struct sigaction *prev = sig == SIGSEGV ? &s_old_segv : sig == SIGABRT ? &s_old_abrt : &s_old_bus;
-    sigaction(sig, prev, NULL); raise(sig);
-}
-static void mm_ring_close(void) {
-    if (s_mm_base) {
-        sigaction(SIGSEGV, &s_old_segv, NULL); sigaction(SIGABRT, &s_old_abrt, NULL); sigaction(SIGBUS, &s_old_bus, NULL);
-        (void)msync(s_mm_base, 256u + s_mm_cap, MS_SYNC); (void)munmap(s_mm_base, 256u + s_mm_cap);
-        s_mm_base = NULL;
-    }
-    if (s_mm_fd >= 0) { close(s_mm_fd); s_mm_fd = -1; }
-    free(s_mm_meta); s_mm_meta = NULL; s_mm_meta_cap = s_mm_meta_h = s_mm_meta_n = 0u;
-}
-static int mm_ring_open(const char *path, size_t cap) {
-    mm_ring_close();
-    if (cap < 4096u) cap = 4096u;
-    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0 || ftruncate(fd, (off_t)(256u + cap)) != 0) { if (fd >= 0) close(fd); return 0; }
-    void *m = mmap(NULL, 256u + cap, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (m == MAP_FAILED) { close(fd); return 0; }
-    s_mm_fd = fd; s_mm_base = (uint8_t *)m; s_mm_cap = cap; s_mm_gen = 0u; s_mm_flags = 2u;
-    s_mm_wp = s_mm_rp = s_mm_fseq = s_mm_lseq = s_mm_uncov = s_mm_drop_ev = s_mm_drop_by = 0u;
-    s_mm_bns = mono_ns();
-    mm_write_hdr_raw(s_mm_base, s_mm_flags, 0u);
-    struct sigaction sa; memset(&sa, 0, sizeof(sa)); sa.sa_handler = mm_ring_crash_sig;
-    sigaction(SIGSEGV, &sa, &s_old_segv); sigaction(SIGABRT, &sa, &s_old_abrt); sigaction(SIGBUS, &sa, &s_old_bus);
-    return 1;
+    sigaction(sig, sig == SIGSEGV ? &s_old_segv : sig == SIGABRT ? &s_old_abrt : &s_old_bus, NULL); raise(sig);
 }
 static size_t slmcmp01_compress(const uint8_t *raw, size_t rlen, uint8_t *out, size_t ocap) {
     if (ocap < 28u + rlen) return 0u;
     memcpy(out, "SLMCMP01", 8); put_u64_le(out + 8, rlen); put_u64_le(out + 16, fnv1a64(raw, rlen));
-    memset(s_lz_head, 0xff, sizeof(s_lz_head));
-    size_t op = 28u, pos = 0u, ls = 0u;
+    if (++s_lz_cur_gen == 0u) { memset(s_lz_gen, 0, sizeof(s_lz_gen)); s_lz_cur_gen = 1u; }
+    uint32_t gen = s_lz_cur_gen; size_t op = 28u, pos = 0u, ls = 0u;
     while (pos + 4u <= rlen) {
         uint32_t k = ((uint32_t)raw[pos] << 24) | ((uint32_t)raw[pos + 1] << 16) | ((uint32_t)raw[pos + 2] << 8) | raw[pos + 3];
-        size_t h = (size_t)((k * 2654435761u) >> 18); uint32_t cand = s_lz_head[h]; s_lz_head[h] = (uint32_t)pos;
+        size_t h = (size_t)((k * 2654435761u) >> 18);
+        uint32_t cand = (s_lz_gen[h] == gen) ? s_lz_pos[h] : UINT32_MAX;
+        s_lz_gen[h] = gen; s_lz_pos[h] = (uint32_t)pos;
         if (cand != UINT32_MAX && pos - cand <= 65535u) {
             size_t ml = 0u, mx = rlen - pos < 131u ? rlen - pos : 131u;
             while (ml < mx && raw[cand + ml] == raw[pos + ml]) ml++;
             if (ml >= 4u) {
                 while (ls < pos) { size_t c = pos - ls < 128u ? pos - ls : 128u; if (op + 1u + c >= ocap) return 0u; out[op++] = (uint8_t)(c - 1u); memcpy(out + op, raw + ls, c); op += c; ls += c; }
                 if (op + 3u >= ocap) return 0u;
-                out[op++] = (uint8_t)(0x80u | (ml - 4u)); put_u16_le(out + op, (uint16_t)(pos - cand)); op += 2u;
-                pos += ml; ls = pos; continue;
+                out[op++] = (uint8_t)(0x80u | (ml - 4u)); put_u16_le(out + op, (uint16_t)(pos - cand)); op += 2u; pos += ml; ls = pos; continue;
             }
         }
         pos++;
     }
     while (ls < rlen) { size_t c = rlen - ls < 128u ? rlen - ls : 128u; if (op + 1u + c >= ocap) return 0u; out[op++] = (uint8_t)(c - 1u); memcpy(out + op, raw + ls, c); op += c; ls += c; }
-    put_u32_le(out + 24, (uint32_t)(op - 28u));
-    return op < rlen ? op : 0u;
+    put_u32_le(out + 24, (uint32_t)(op - 28u)); return op < rlen ? op : 0u;
 }
-static void mm_ring_append_json(uint16_t kind, uint64_t seq, const char *json, size_t len) {
+static void mm_ring_write_rec(uint8_t tag, uint16_t kind, uint64_t seq, const uint8_t *raw, size_t len) {
     if (!s_mm_base || !len) return;
-    uint8_t *cbuf = (s_compress_content && len >= 64u) ? (uint8_t *)malloc(len + 64u) : NULL;
-    size_t clen = cbuf ? slmcmp01_compress((const uint8_t *)json, len, cbuf, len + 64u) : 0u;
-    const uint8_t *body = clen ? cbuf : (const uint8_t *)json;
+    size_t clen = 0u;
+    if (s_compress_content && len >= 64u) {
+        size_t need_c = len + 64u;
+        if (need_c > s_mm_cbuf_cap) { uint8_t *nc = (uint8_t *)realloc(s_mm_cbuf, need_c); if (nc) { s_mm_cbuf = nc; s_mm_cbuf_cap = need_c; } }
+        if (s_mm_cbuf && s_mm_cbuf_cap >= need_c) clen = slmcmp01_compress(raw, len, s_mm_cbuf, s_mm_cbuf_cap);
+    }
+    const uint8_t *body = clen ? s_mm_cbuf : raw;
     size_t blen = clen ? clen : len, rlen = 16u + blen;
-    if (rlen > s_mm_cap) { free(cbuf); s_mm_drop_ev++; s_mm_drop_by += rlen; return; }
+    if (rlen > s_mm_cap) { s_mm_drop_ev++; s_mm_drop_by += rlen; return; }
     if (s_mm_meta_n == s_mm_meta_cap) {
-        size_t nc = s_mm_meta_cap ? s_mm_meta_cap * 2u : 128u;
-        void *nm = malloc(nc * sizeof(*s_mm_meta));
-        if (!nm) { free(cbuf); s_mm_drop_ev++; s_mm_drop_by += rlen; return; }
-        size_t tail = s_mm_meta_cap - s_mm_meta_h, first = s_mm_meta_n < tail ? s_mm_meta_n : tail;
+        size_t nc = s_mm_meta_cap ? s_mm_meta_cap * 2u : 128u, tail = s_mm_meta_cap - s_mm_meta_h, first = s_mm_meta_n < tail ? s_mm_meta_n : tail;
+        void *nm = malloc(nc * sizeof(*s_mm_meta)); if (!nm) { s_mm_drop_ev++; s_mm_drop_by += rlen; return; }
         if (first) memcpy(nm, s_mm_meta + s_mm_meta_h, first * sizeof(*s_mm_meta));
         if (s_mm_meta_n > first) memcpy((uint8_t *)nm + first * sizeof(*s_mm_meta), s_mm_meta, (s_mm_meta_n - first) * sizeof(*s_mm_meta));
         free(s_mm_meta); s_mm_meta = nm; s_mm_meta_cap = nc; s_mm_meta_h = 0u;
@@ -1874,27 +1803,58 @@ static void mm_ring_append_json(uint16_t kind, uint64_t seq, const char *json, s
     while (s_mm_wp + need - s_mm_rp > s_mm_cap && s_mm_meta_n > 0u) {
         s_mm_drop_ev++; s_mm_drop_by += s_mm_meta[s_mm_meta_h].end - s_mm_meta[s_mm_meta_h].start;
         if (s_mm_meta[s_mm_meta_h].seq > s_mm_uncov) s_mm_uncov = s_mm_meta[s_mm_meta_h].seq;
-        s_mm_flags = (uint16_t)((s_mm_flags | 1u) & ~2u);
-        s_mm_meta_h = (s_mm_meta_h + 1u) % s_mm_meta_cap; s_mm_meta_n--;
+        s_mm_flags = (uint16_t)((s_mm_flags | 1u) & ~2u); s_mm_meta_h = (s_mm_meta_h + 1u) % s_mm_meta_cap; s_mm_meta_n--;
         s_mm_rp = s_mm_meta_n ? s_mm_meta[s_mm_meta_h].start : s_mm_wp + wskip;
     }
-    if (wskip >= 4u) put_u32_le(s_mm_base + 256u + phys, UINT32_MAX);
-    else if (wskip) memset(s_mm_base + 256u + phys, 0, (size_t)wskip);
-    s_mm_wp += wskip;
-    uint8_t *dst = s_mm_base + 256u + (size_t)(s_mm_wp % s_mm_cap);
-    uint8_t rh[16]; put_u32_le(rh, (uint32_t)blen); rh[4] = 2u; rh[5] = clen ? 1u : 0u; put_u16_le(rh + 6, kind);
+    if (wskip >= 4u) put_u32_le(s_mm_base + 256u + phys, UINT32_MAX); else if (wskip) memset(s_mm_base + 256u + phys, 0, (size_t)wskip);
+    s_mm_wp += wskip; uint8_t *dst = s_mm_base + 256u + (size_t)(s_mm_wp % s_mm_cap);
+    uint8_t rh[16]; put_u32_le(rh, (uint32_t)blen); rh[4] = tag; rh[5] = clen ? 1u : 0u; put_u16_le(rh + 6, kind);
     put_u64_le(rh + 8, fnv1a64_update(fnv1a64(rh, 8u), body, blen));
-    memcpy(dst, rh, 16u); memcpy(dst + 16u, body, blen); free(cbuf);
+    memcpy(dst, rh, 16u); memcpy(dst + 16u, body, blen);
     uint64_t start = s_mm_wp; s_mm_wp += rlen;
     if (s_mm_meta_n < s_mm_meta_cap) { size_t ti = (s_mm_meta_h + s_mm_meta_n++) % s_mm_meta_cap; s_mm_meta[ti].start = start; s_mm_meta[ti].end = s_mm_wp; s_mm_meta[ti].seq = seq; }
     if (s_mm_meta_n == 1u && s_mm_rp < start) s_mm_rp = start;
-    s_mm_fseq = s_mm_uncov ? s_mm_uncov + 1u : (s_mm_fseq ? s_mm_fseq : seq);
-    if (seq > s_mm_lseq) s_mm_lseq = seq;
-    atomic_thread_fence(memory_order_release);
-    mm_write_hdr_raw(s_mm_base, s_mm_flags, ++s_mm_gen);
+    s_mm_fseq = s_mm_meta_n ? s_mm_meta[s_mm_meta_h].seq : 0u; if (seq > s_mm_lseq) s_mm_lseq = seq; s_mm_dirty = 1;
+}
+static void mm_ring_flush(void) {
+    if (!s_mm_base) return;
+    if (s_mm_batch_len > 0u) { mm_ring_write_rec(3u, 0u, s_mm_bseq, s_mm_batch, s_mm_batch_len); s_mm_batch_len = 0u; }
+    if (s_mm_dirty) { atomic_thread_fence(memory_order_release); mm_write_hdr_raw(s_mm_base, s_mm_flags, ++s_mm_gen); s_mm_dirty = 0; }
+}
+static void mm_ring_append_json(uint16_t kind, uint64_t seq, const char *json, size_t len) {
+    if (!s_mm_base || !len) return;
+    size_t ent = 14u + len;
+    if (!s_mm_batch || ent > s_mm_batch_cap) { mm_ring_flush(); mm_ring_write_rec(2u, kind, seq, (const uint8_t *)json, len); return; }
+    if (s_mm_batch_len + ent > s_mm_batch_cap) mm_ring_flush();
+    uint8_t *d = s_mm_batch + s_mm_batch_len; put_u16_le(d, kind); put_u64_le(d + 2, seq); put_u32_le(d + 10, (uint32_t)len);
+    memcpy(d + 14u, json, len); s_mm_batch_len += ent; s_mm_bseq = seq;
+}
+static void mm_ring_close(void) {
+    if (s_mm_base) {
+        mm_ring_flush(); sigaction(SIGSEGV, &s_old_segv, NULL); sigaction(SIGABRT, &s_old_abrt, NULL); sigaction(SIGBUS, &s_old_bus, NULL);
+        (void)msync(s_mm_base, 256u + s_mm_cap, MS_SYNC); (void)munmap(s_mm_base, 256u + s_mm_cap); s_mm_base = NULL;
+    }
+    if (s_mm_fd >= 0) { close(s_mm_fd); s_mm_fd = -1; }
+    free(s_mm_meta); free(s_mm_batch); free(s_mm_cbuf); s_mm_meta = NULL; s_mm_batch = NULL; s_mm_cbuf = NULL;
+    s_mm_meta_cap = s_mm_meta_h = s_mm_meta_n = s_mm_batch_cap = s_mm_batch_len = s_mm_cbuf_cap = 0u; s_mm_dirty = 0;
+}
+static int mm_ring_open(const char *path, size_t cap) {
+    mm_ring_close(); if (cap < 4096u) cap = 4096u;
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0 || ftruncate(fd, (off_t)(256u + cap)) != 0) { if (fd >= 0) close(fd); return 0; }
+    void *m = mmap(NULL, 256u + cap, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) { close(fd); return 0; }
+    size_t bcap = cap / 4u; if (bcap > 32768u) bcap = 32768u; if (bcap < 512u) bcap = 512u;
+    s_mm_batch = (uint8_t *)malloc(bcap); s_mm_batch_cap = s_mm_batch ? bcap : 0u; s_mm_batch_len = 0u;
+    s_mm_fd = fd; s_mm_base = (uint8_t *)m; s_mm_cap = cap; s_mm_gen = 0u; s_mm_flags = 2u; s_mm_dirty = 0;
+    s_mm_wp = s_mm_rp = s_mm_fseq = s_mm_lseq = s_mm_uncov = s_mm_drop_ev = s_mm_drop_by = s_mm_bseq = s_mm_snap_n = 0u;
+    s_mm_bns = mono_ns(); mm_write_hdr_raw(s_mm_base, s_mm_flags, 0u);
+    struct sigaction sa; memset(&sa, 0, sizeof(sa)); sa.sa_handler = mm_ring_crash_sig;
+    sigaction(SIGSEGV, &sa, &s_old_segv); sigaction(SIGABRT, &sa, &s_old_abrt); sigaction(SIGBUS, &sa, &s_old_bus); return 1;
 }
 #else
 static void mm_ring_close(void) {}
+static void mm_ring_flush(void) {}
 static int mm_ring_open(const char *path, size_t cap) { (void)path; (void)cap; return 0; }
 static void mm_ring_append_json(uint16_t kind, uint64_t seq, const char *json, size_t len) { (void)kind; (void)seq; (void)json; (void)len; }
 #endif
@@ -1928,7 +1888,6 @@ static void push_frame_locked(uint16_t kind, const json_buf *frame) {
     }
     /* Match the portable recorder: payload plus the 22-byte frame header.
      * Once over budget, retain only the contiguous prefix of the history. */
-    size_t frame_bytes = len + 22u;
     if (!s_frame_full) {
         const char *reason = NULL;
         if (s_frames_len >= s_event_budget) reason = "ring_overflow";
@@ -2075,58 +2034,88 @@ static void close_live_archive(int remove_file) {
     s_live_frames_written = 0u;
 }
 
+static void make_slmrun02_prefix(uint8_t prefix[20], const char *hdr, size_t hlen) {
+    memcpy(prefix, "SLMRUN02", 8); put_u32_le(prefix + 8, (uint32_t)hlen); put_u64_le(prefix + 12, fnv1a64((const uint8_t *)hdr, hlen));
+}
+static void make_slmrun02_fhdr(uint8_t fhdr[22], const rec_frame_t *fr) {
+    put_u32_le(fhdr, (uint32_t)fr->len); put_u64_le(fhdr + 4, fr->seq); put_u16_le(fhdr + 12, fr->kind);
+    put_u64_le(fhdr + 14, fnv1a64_update(fnv1a64(fhdr + 4, 10), (const uint8_t *)fr->json, fr->len));
+}
 static void append_live_frames_enc(void) {
-    if (s_live_fd < 0 || s_frames_len <= s_live_frames_written) return;
-    while (s_live_frames_written < s_frames_len) {
-        rec_frame_t *fr = &s_frames[s_live_frames_written];
-        uint8_t fhdr[22];
-        put_u32_le(fhdr, (uint32_t)fr->len);
-        put_u64_le(fhdr + 4, fr->seq);
-        put_u16_le(fhdr + 12, fr->kind);
-        uint64_t csum = fnv1a64(fhdr + 4, 10);
-        csum = fnv1a64_update(csum, (const uint8_t *)fr->json, fr->len);
-        put_u64_le(fhdr + 14, csum);
-        if (write_all_fd(s_live_fd, fhdr, sizeof(fhdr)) != 0 ||
-            write_all_fd(s_live_fd, fr->json, fr->len) != 0) {
-            close_live_archive(0);
-            return;
-        }
+    while (s_live_fd >= 0 && s_live_frames_written < s_frames_len) {
+        rec_frame_t *fr = &s_frames[s_live_frames_written]; uint8_t fhdr[22]; make_slmrun02_fhdr(fhdr, fr);
+        if (write_all_fd(s_live_fd, fhdr, sizeof(fhdr)) != 0 || write_all_fd(s_live_fd, fr->json, fr->len) != 0) { close_live_archive(0); return; }
         s_live_frames_written++;
     }
 }
 
-static void init_live_archive_locked(void) {
-    close_live_archive(0);
-    s_live_path[0] = '\0';
-    if (s_mm_base || s_rec_tier != 0 || s_rec_mode != 2 || s_retention_enabled) return;
-    struct stat st;
-    if (lstat(s_out_path, &st) == 0 && !S_ISREG(st.st_mode)) return;
-    /* Write crash-readable checkpoint to <out>.live so SIGKILL never leaves
-     * zero trace while preserving atomic non-clobbering publish of <out>. */
-    int lp = snprintf(s_live_path, sizeof(s_live_path), "%s.live", s_out_path);
-    if (lp <= 0 || (size_t)lp >= sizeof(s_live_path)) {
-        s_live_path[0] = '\0';
-        return;
+static char *build_slmrun02_header(int live, size_t *out_len) {
+    char sh_reason[sizeof(s_shutdown_reason)] = "unclean_exit_or_killed";
+    char sh_signal[sizeof(s_shutdown_signal)] = "none";
+    int sh_exit_code = 137;
+    uint32_t sh_sig_count = 0u, sh_reload_count = 0u;
+    uint8_t sh_timed_out = 0u;
+    uint64_t sh_elapsed_ms = 0u, sh_limit_ms = 0u, sh_completed = 0u, sh_cancelled = 0u;
+    int complete = 0;
+    const char *reason = sh_reason;
+    if (!live) {
+        pthread_mutex_lock(&s_shutdown_mu);
+        memcpy(sh_reason, s_shutdown_reason, sizeof(sh_reason));
+        memcpy(sh_signal, s_shutdown_signal, sizeof(sh_signal));
+        sh_exit_code = s_exit_code; sh_sig_count = s_signal_count; sh_reload_count = s_reload_count;
+        sh_timed_out = s_shutdown_timed_out; sh_elapsed_ms = s_shutdown_elapsed_ms; sh_limit_ms = s_shutdown_limit_ms;
+        sh_completed = s_shutdown_completed; sh_cancelled = s_shutdown_cancelled;
+        pthread_mutex_unlock(&s_shutdown_mu);
+        if (sh_timed_out || strstr(sh_reason, "_twice") != NULL) {
+            if (s_rec_complete) snprintf(s_incomplete_reason, sizeof(s_incomplete_reason), "%s", sh_reason);
+            s_rec_complete = 0;
+        }
+        complete = s_rec_complete; reason = s_incomplete_reason;
     }
-
     json_buf header = {0}, *hmem = &header;
     json_format(hmem,
         "{\"abi_version\":\"0.0.7-v1\",\"build_options\":\"record\",\"capability_grants\":[],"
-        "\"cancelled_tasks\":0,\"complete\":false,\"compiler_version\":\"" SLIME_COMPILER_VERSION "\","
-        "\"completed_tasks\":0,\"dropped_bytes\":0,\"dropped_events\":0,"
-        "\"excluded_requests\":0,\"exit_code\":137,\"fidelity\":\"exact\",\"format_version\":2,"
+        "\"cancelled_tasks\":%llu,\"complete\":%s,\"compiler_version\":\"" SLIME_COMPILER_VERSION "\","
+        "\"completed_tasks\":%llu,\"dropped_bytes\":%llu,\"dropped_events\":%llu,"
+        "\"excluded_requests\":0,\"exit_code\":%d,\"fidelity\":\"exact\",\"format_version\":2,"
         "\"handle_abi\":\"u64((generation_u32 << 32) | slot_u32)\",\"handler_fn\":\"main\","
-        "\"incomplete_reason\":\"unclean_exit_or_killed\","
-        "\"package_sha256\":\"\",\"policy\":{\"mode\":\"all\"},"
-        "\"provider_id\":\"native_sqlite_v1\",\"readonly_digests\":{},\"redacted_fields\":[],"
-        "\"reload_count\":0,\"schema_id\":\"native_v1\",\"schema_version\":1,\"seed\":0,"
-        "\"shutdown_elapsed_ms\":0,\"shutdown_limit_ms\":0,\"shutdown_reason\":\"unclean_exit_or_killed\","
-        "\"shutdown_signal\":\"none\",\"shutdown_timed_out\":false,\"signal_count\":0,"
-        "\"source_sha256\":\"\"}");
-    char *hdr = json_finish(hmem);
-    size_t hlen = hmem->len;
-    if (!hdr || hlen > UINT32_MAX) { free(hdr); s_live_path[0] = '\0'; return; }
+        "\"incomplete_reason\":",
+        (unsigned long long)sh_cancelled, complete ? "true" : "false", (unsigned long long)sh_completed,
+        live ? 0ULL : (unsigned long long)atomic_load_explicit(&s_rec_dropped_bytes, memory_order_relaxed),
+        live ? 0ULL : (unsigned long long)atomic_load_explicit(&s_rec_dropped_events, memory_order_relaxed),
+        sh_exit_code);
+    if (!complete && reason[0] != '\0') json_escape_append(hmem, reason, strlen(reason));
+    else json_text(hmem, "null");
+    json_format(hmem,
+        ",\"package_sha256\":\"\",\"policy\":{\"mode\":\"%s\"},"
+        "\"provider_id\":\"native_sqlite_v1\",\"readonly_digests\":{},\"redacted_fields\":[",
+        (live || s_rec_mode == 2) ? "all" : "failed");
+    if (!live) for (size_t i = 0; i < s_redacted_len; i++) {
+        if (i > 0u) json_char(hmem, ',');
+        json_escape_append(hmem, s_redacted_fields[i], strlen(s_redacted_fields[i]));
+    }
+    json_format(hmem, "],\"reload_count\":%u,\"schema_id\":\"%s\",\"schema_version\":1,\"seed\":0,"
+        "\"shutdown_elapsed_ms\":%llu,\"shutdown_limit_ms\":%llu,\"shutdown_reason\":",
+        (unsigned)sh_reload_count, (!live && s_saw_http) ? "native_http_sql_v1" : "native_v1",
+        (unsigned long long)sh_elapsed_ms, (unsigned long long)sh_limit_ms);
+    json_escape_append(hmem, sh_reason, strlen(sh_reason));
+    json_text(hmem, ",\"shutdown_signal\":"); json_escape_append(hmem, sh_signal, strlen(sh_signal));
+    json_format(hmem, ",\"shutdown_timed_out\":%s,\"signal_count\":%u,\"source_sha256\":\"\"}",
+        sh_timed_out ? "true" : "false", (unsigned)sh_sig_count);
+    char *hdr = json_finish(hmem); *out_len = hmem->len;
+    if (!hdr || hmem->len > UINT32_MAX) { free(hdr); return NULL; }
+    return hdr;
+}
 
+static void init_live_archive_locked(void) {
+    close_live_archive(0); s_live_path[0] = '\0';
+    if (s_mm_base || s_rec_tier != 0 || s_rec_mode != 2 || s_retention_enabled) return;
+    struct stat st;
+    if (lstat(s_out_path, &st) == 0 && !S_ISREG(st.st_mode)) return;
+    int lp = snprintf(s_live_path, sizeof(s_live_path), "%s.live", s_out_path);
+    if (lp <= 0 || (size_t)lp >= sizeof(s_live_path)) { s_live_path[0] = '\0'; return; }
+    size_t hlen = 0u; char *hdr = build_slmrun02_header(1, &hlen);
+    if (!hdr) { s_live_path[0] = '\0'; return; }
     char temp[sizeof(s_live_path) + sizeof(".tmp.XXXXXX")];
     snprintf(temp, sizeof(temp), "%s.tmp.XXXXXX", s_live_path);
     int fd = mkstemp(temp);
@@ -2134,21 +2123,11 @@ static void init_live_archive_locked(void) {
 #ifdef FD_CLOEXEC
     (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 #endif
-    uint8_t prefix[20];
-    memcpy(prefix, "SLMRUN02", 8);
-    put_u32_le(prefix + 8, (uint32_t)hlen);
-    put_u64_le(prefix + 12, fnv1a64((const uint8_t *)hdr, hlen));
-    int ok = (write_all_fd(fd, prefix, sizeof(prefix)) == 0 &&
-              write_all_fd(fd, hdr, hlen) == 0);
+    uint8_t prefix[20]; make_slmrun02_prefix(prefix, hdr, hlen);
+    int ok = (write_all_fd(fd, prefix, sizeof(prefix)) == 0 && write_all_fd(fd, hdr, hlen) == 0);
     free(hdr);
-    if (!ok || rename(temp, s_live_path) != 0) {
-        close(fd);
-        unlink(temp);
-        s_live_path[0] = '\0';
-        return;
-    }
-    s_live_fd = fd;
-    s_live_frames_written = 0u;
+    if (!ok || rename(temp, s_live_path) != 0) { close(fd); unlink(temp); s_live_path[0] = '\0'; return; }
+    s_live_fd = fd; s_live_frames_written = 0u;
 }
 
 static void flush_archive_locked(void) {
@@ -2157,8 +2136,6 @@ static void flush_archive_locked(void) {
     s_rec_flushed = 1;
     if (s_mm_base) { mm_ring_close(); return; }
     if (s_rec_mode == 1 && !s_rec_failed) return;
-
-    /* A process may flush before the connection close callback. */
     for (size_t i = 0; i < SLIME_REC_MAX_CONNS; ++i) {
         const rec_conn_t *c = &s_conns[i];
         if (c->overlapping_tail || (c->pipelined && c->active)) {
@@ -2166,83 +2143,12 @@ static void flush_archive_locked(void) {
             s_rec_complete = 0;
         }
     }
-    pthread_mutex_lock(&s_shutdown_mu);
-    char sh_reason[sizeof(s_shutdown_reason)];
-    char sh_signal[sizeof(s_shutdown_signal)];
-    memcpy(sh_reason, s_shutdown_reason, sizeof(sh_reason));
-    memcpy(sh_signal, s_shutdown_signal, sizeof(sh_signal));
-    int sh_exit_code = s_exit_code;
-    uint32_t sh_sig_count = s_signal_count;
-    uint32_t sh_reload_count = s_reload_count;
-    uint8_t sh_timed_out = s_shutdown_timed_out;
-    uint64_t sh_elapsed_ms = s_shutdown_elapsed_ms;
-    uint64_t sh_limit_ms = s_shutdown_limit_ms;
-    uint64_t sh_completed = s_shutdown_completed;
-    uint64_t sh_cancelled = s_shutdown_cancelled;
-    pthread_mutex_unlock(&s_shutdown_mu);
-
-    if (sh_timed_out || strstr(sh_reason, "_twice") != NULL) {
-        if (s_rec_complete) {
-            snprintf(s_incomplete_reason, sizeof(s_incomplete_reason), "%s", sh_reason);
-        }
-        s_rec_complete = 0;
-    }
-
-    /* A short write at a frame boundary could otherwise look complete. */
     struct stat st;
     if (lstat(s_out_path, &st) == 0 && !S_ISREG(st.st_mode)) {
-        fputs("slime: recording output must be a regular file\n", stderr);
-        return;
+        fputs("slime: recording output must be a regular file\n", stderr); return;
     }
-
-    json_buf header = {0}, *hmem = &header;
-    const char *mode_s = (s_rec_mode == 2) ? "all" : "failed";
-    json_format(hmem,
-        "{\"abi_version\":\"0.0.7-v1\",\"build_options\":\"record\",\"capability_grants\":[],"
-        "\"complete\":%s,\"compiler_version\":\"" SLIME_COMPILER_VERSION "\","
-        "\"dropped_bytes\":%llu,\"dropped_events\":%llu,"
-        "\"excluded_requests\":0,\"fidelity\":\"exact\",\"format_version\":2,"
-        "\"handle_abi\":\"u64((generation_u32 << 32) | slot_u32)\",\"handler_fn\":\"main\","
-        "\"incomplete_reason\":",
-        s_rec_complete ? "true" : "false",
-        (unsigned long long)atomic_load_explicit(&s_rec_dropped_bytes, memory_order_relaxed),
-        (unsigned long long)atomic_load_explicit(&s_rec_dropped_events, memory_order_relaxed));
-    if (!s_rec_complete && s_incomplete_reason[0] != '\0') {
-        json_escape_append(hmem, s_incomplete_reason, strlen(s_incomplete_reason));
-    } else {
-        json_text(hmem, "null");
-    }
-    json_format(hmem,
-        ",\"package_sha256\":\"\",\"policy\":{\"mode\":\"%s\"},"
-        "\"provider_id\":\"native_sqlite_v1\",\"readonly_digests\":{},\"redacted_fields\":[",
-        mode_s);
-    for (size_t i = 0; i < s_redacted_len; i++) {
-        if (i > 0u) json_char(hmem, ',');
-        json_escape_append(hmem, s_redacted_fields[i], strlen(s_redacted_fields[i]));
-    }
-    json_format(hmem,
-        "],\"cancelled_tasks\":%llu,\"completed_tasks\":%llu,"
-        "\"exit_code\":%d,\"reload_count\":%u,\"schema_id\":\"",
-        (unsigned long long)sh_cancelled,
-        (unsigned long long)sh_completed,
-        sh_exit_code,
-        (unsigned)sh_reload_count);
-    json_text(hmem, s_saw_http ? "native_http_sql_v1" : "native_v1");
-    json_format(hmem,
-        "\",\"schema_version\":1,\"seed\":0,"
-        "\"shutdown_elapsed_ms\":%llu,\"shutdown_limit_ms\":%llu,\"shutdown_reason\":",
-        (unsigned long long)sh_elapsed_ms,
-        (unsigned long long)sh_limit_ms);
-    json_escape_append(hmem, sh_reason, strlen(sh_reason));
-    json_text(hmem, ",\"shutdown_signal\":");
-    json_escape_append(hmem, sh_signal, strlen(sh_signal));
-    json_format(hmem,
-        ",\"shutdown_timed_out\":%s,\"signal_count\":%u,\"source_sha256\":\"\"}",
-        sh_timed_out ? "true" : "false",
-        (unsigned)sh_sig_count);
-    char *hdr = json_finish(hmem);
-    size_t hlen = hmem->len;
-    if (!hdr || hlen > UINT32_MAX) { free(hdr); return; }
+    size_t hlen = 0u; char *hdr = build_slmrun02_header(0, &hlen);
+    if (!hdr) return;
 
     char temp[sizeof(s_out_path) + sizeof(".tmp.XXXXXX")];
     snprintf(temp, sizeof(temp), "%s.tmp.XXXXXX", s_out_path);
@@ -2258,31 +2164,12 @@ static void flush_archive_locked(void) {
         return;
     }
 
-    int io_ok = 1;
-    uint8_t prefix[20];
-    memcpy(prefix, "SLMRUN02", 8);
-    put_u32_le(prefix + 8, (uint32_t)hlen);
-    put_u64_le(prefix + 12, fnv1a64((const uint8_t *)hdr, hlen));
-    if (fwrite(prefix, 1, sizeof(prefix), fp) != sizeof(prefix) || fwrite(hdr, 1, hlen, fp) != hlen) {
-        io_ok = 0;
-    }
+    int io_ok = 1; uint8_t prefix[20]; make_slmrun02_prefix(prefix, hdr, hlen);
+    if (fwrite(prefix, 1, sizeof(prefix), fp) != sizeof(prefix) || fwrite(hdr, 1, hlen, fp) != hlen) io_ok = 0;
     free(hdr);
-
     for (size_t i = 0; i < s_frames_len && io_ok; i++) {
-        rec_frame_t *fr = &s_frames[i];
-        uint8_t fhdr[22];
-        put_u32_le(fhdr, (uint32_t)fr->len);
-        put_u64_le(fhdr + 4, fr->seq);
-        put_u16_le(fhdr + 12, fr->kind);
-        /* The checksum covers little-endian sequence and kind followed by
-         * the payload. Stream both spans directly from their wire buffers. */
-        uint64_t csum = fnv1a64(fhdr + 4, 10);
-        csum = fnv1a64_update(csum, (const uint8_t *)fr->json, fr->len);
-        put_u64_le(fhdr + 14, csum);
-        if (fwrite(fhdr, 1, sizeof(fhdr), fp) != sizeof(fhdr)
-            || fwrite(fr->json, 1, fr->len, fp) != fr->len) {
-            io_ok = 0;
-        }
+        rec_frame_t *fr = &s_frames[i]; uint8_t fhdr[22]; make_slmrun02_fhdr(fhdr, fr);
+        if (fwrite(fhdr, 1, sizeof(fhdr), fp) != sizeof(fhdr) || fwrite(fr->json, 1, fr->len, fp) != fr->len) io_ok = 0;
     }
     if (fflush(fp) != 0) io_ok = 0;
     if (fclose(fp) != 0) io_ok = 0;
@@ -2515,7 +2402,7 @@ static void rec_enqueue(
                        op == REC_OP_ATTACH_DB || op == REC_OP_FINISH ||
                        op == REC_OP_HEAP_INVALID || need > REC_TLS_RAW_BYTES ||
                        (op == REC_OP_STORE && event_kind == SLIME_EV_HANDLE_CLOSE &&
-                        meta && meta->tx == 0u));
+                        meta && meta->stmt == 0u && meta->tx == 0u));
     int need_heap_flush = (op == REC_OP_NET_READ || op == REC_OP_NET_WRITE);
     if (!force_flush) {
         uint64_t epoch = atomic_load_explicit(&s_q_epoch, memory_order_acquire);
@@ -2639,6 +2526,14 @@ static void enc_process_slab(const rec_slab_t *s) {
             case REC_OP_STORE: {
                 rec_store_meta_t meta;
                 memcpy(&meta, p, sizeof(meta));
+                if (s_rec_tier == 1 && meta.db_err == 0 && !(h.flags & 0x10u) &&
+                    (h.flags & 0x0fu) != SLIME_DB_OUTCOME_UNCERTAIN) {
+                    if ((h.event_kind == SLIME_EV_TX_PRESTATE || h.event_kind == SLIME_EV_TX_COMMIT_INTENT)
+                        && ((s_mm_snap_n++ & 255u) != 0u)) break;
+                    if (h.event_kind == SLIME_EV_CAP_CALL) break;
+                    if ((h.event_kind == SLIME_EV_HANDLE_OPEN || h.event_kind == SLIME_EV_HANDLE_CLOSE)
+                        && (meta.stmt != 0u || meta.tx != 0u)) break;
+                }
                 const uint8_t *payload = h.len1 ? (p + sizeof(meta)) : NULL;
                 const char *detail = h.len2 ? (const char *)(p + sizeof(meta) + h.len1) : NULL;
                 enc_store_event(&h, &meta, payload, detail);
@@ -2657,6 +2552,7 @@ static void enc_process_slab(const rec_slab_t *s) {
         pos += total;
     }
     append_live_frames_enc();
+    if (s_mm_base) mm_ring_flush();
 }
 
 static void *encoder_main(void *arg) {
@@ -2838,36 +2734,19 @@ void slime_runtime_record_note_exit(int code) {
 }
 
 void slime_runtime_record_note_lifecycle(
-    const char *reason,
-    const char *signal,
-    int exit_code,
-    uint32_t signal_count,
-    uint32_t reload_count,
-    int timed_out,
-    uint64_t elapsed_ms,
-    uint64_t limit_ms,
-    uint64_t completed_tasks,
-    uint64_t cancelled_tasks) {
+    const char *reason, const char *signal, int exit_code, uint32_t signal_count,
+    uint32_t reload_count, int timed_out, uint64_t elapsed_ms, uint64_t limit_ms,
+    uint64_t completed_tasks, uint64_t cancelled_tasks) {
     pthread_mutex_lock(&s_shutdown_mu);
-    if (reason && reason[0] != '\0') {
-        snprintf(s_shutdown_reason, sizeof(s_shutdown_reason), "%s", reason);
-    }
-    if (signal && signal[0] != '\0') {
-        snprintf(s_shutdown_signal, sizeof(s_shutdown_signal), "%s", signal);
-    }
-    s_exit_code = exit_code;
-    s_signal_count = signal_count;
-    s_reload_count = reload_count;
-    s_shutdown_timed_out = timed_out ? 1u : 0u;
-    s_shutdown_elapsed_ms = elapsed_ms;
-    s_shutdown_limit_ms = limit_ms;
-    s_shutdown_completed = completed_tasks;
-    s_shutdown_cancelled = cancelled_tasks;
-    s_shutdown_noted = 1u;
+    if (reason && reason[0]) snprintf(s_shutdown_reason, sizeof(s_shutdown_reason), "%s", reason);
+    if (signal && signal[0]) snprintf(s_shutdown_signal, sizeof(s_shutdown_signal), "%s", signal);
+    s_exit_code = exit_code; s_signal_count = signal_count; s_reload_count = reload_count;
+    s_shutdown_timed_out = timed_out ? 1u : 0u; s_shutdown_elapsed_ms = elapsed_ms;
+    s_shutdown_limit_ms = limit_ms; s_shutdown_completed = completed_tasks;
+    s_shutdown_cancelled = cancelled_tasks; s_shutdown_noted = 1u;
     pthread_mutex_unlock(&s_shutdown_mu);
-    if (timed_out || (reason && strstr(reason, "_twice") != NULL)) {
+    if (timed_out || (reason && strstr(reason, "_twice")))
         atomic_store_explicit(&s_rec_failed, 1, memory_order_relaxed);
-    }
 }
 
 void slime_runtime_record_finish(int failed) {
@@ -2985,7 +2864,7 @@ void slime_runtime_record_init(int argc, char **argv) {
     rec_sync_queue_limits(s_frame_budget);
     size_t out_len = strlen(out);
     int want_ring = s_rec_tier == 1 || s_ring_bytes > 0u ||
-        (out_len >= 10u && !strcasecmp(out + out_len - 10u, ".slimering"));
+        (out_len >= 10u && memcmp(out + out_len - 10u, ".slimering", 10u) == 0);
     if (want_ring && !mm_ring_open(out, s_ring_bytes ? s_ring_bytes : (32u * 1024u * 1024u))) {
         s_rec_enabled = 0;
         fputs("slime: recording disabled, mmap ring open failed\n", stderr);

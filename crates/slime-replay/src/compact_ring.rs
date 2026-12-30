@@ -5,7 +5,6 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::mini_json::Json;
-use crate::policy::CaptureTier;
 use crate::request_run::{
     compress_bytes, decompress_bytes, fnv1a64, RequestArchive, RequestEvent, RequestHeader,
     SpanRef, UncoveredRange, MAX_SLMRUN02_BYTES,
@@ -24,6 +23,7 @@ pub const RING_FLAG_CRASH_DUMP: u16 = 4;
 
 const REC_TAG_BATCH: u8 = 1;
 const REC_TAG_JSON_EVENT: u8 = 2;
+const REC_TAG_JSON_BATCH: u8 = 3;
 const REC_FLAG_LZ: u8 = 1;
 const WRAP_MARKER: u32 = u32::MAX;
 const ENTRY_DICT: u8 = 1;
@@ -336,9 +336,9 @@ impl RecoveredRing {
             dropped_bytes: self.header.dropped_bytes,
             uncovered_head: self.uncovered_head.clone(),
             capture_tier: if (self.header.flags & RING_FLAG_WRAPPED) != 0 {
-                CaptureTier::FlightHistory
+                "flight_history".to_owned()
             } else {
-                CaptureTier::Complete
+                "complete".to_owned()
             },
             ..RequestHeader::default()
         };
@@ -371,6 +371,7 @@ pub fn recover_ring(buf: &[u8]) -> Result<RecoveredRing, String> {
 
     let cap = header.capacity as usize;
     let mut events = Vec::new();
+    let mut next_json_seq = header.first_seq.max(header.uncovered_head_last_seq.saturating_add(1));
     let mut pos = header.read_pos;
     let mut corrupt_tail_bytes = 0u64;
     let mut complete = (header.flags & RING_FLAG_COMPLETE) != 0 && header.uncovered_head_last_seq == 0;
@@ -414,7 +415,9 @@ pub fn recover_ring(buf: &[u8]) -> Result<RecoveredRing, String> {
         let mut csum_in = Vec::with_capacity(8 + body.len());
         csum_in.extend_from_slice(&rhdr[0..8]);
         csum_in.extend_from_slice(body);
-        if (tag != REC_TAG_BATCH && tag != REC_TAG_JSON_EVENT) || fnv1a64(&csum_in) != want_csum {
+        if (tag != REC_TAG_BATCH && tag != REC_TAG_JSON_EVENT && tag != REC_TAG_JSON_BATCH)
+            || fnv1a64(&csum_in) != want_csum
+        {
             corrupt_tail_bytes = header.write_pos - pos;
             complete = false;
             break;
@@ -451,13 +454,73 @@ pub fn recover_ring(buf: &[u8]) -> Result<RecoveredRing, String> {
                 complete = false;
                 break;
             };
-            match RequestEvent::from_json(&val) {
-                Ok(ev) => events.push(ev),
+            let kind_raw = u16::from_le_bytes([rhdr[6], rhdr[7]]);
+            let seq = val.get("seq").and_then(Json::as_u64).unwrap_or_else(|| {
+                let s = next_json_seq;
+                next_json_seq = next_json_seq.saturating_add(1);
+                s
+            });
+            match RequestEvent::from_json(seq, kind_raw, &val) {
+                Ok(ev) => {
+                    next_json_seq = next_json_seq.max(ev.seq.saturating_add(1));
+                    events.push(ev);
+                }
                 Err(_) => {
                     corrupt_tail_bytes = header.write_pos - pos;
                     complete = false;
                     break;
                 }
+            }
+        } else if tag == REC_TAG_JSON_BATCH {
+            let mut bpos = 0usize;
+            let mut ok = true;
+            while bpos < raw.len() {
+                if bpos + 14 > raw.len() {
+                    ok = false;
+                    break;
+                }
+                let kind_raw = u16::from_le_bytes([raw[bpos], raw[bpos + 1]]);
+                let Ok(sb) = raw[bpos + 2..bpos + 10].try_into() else {
+                    ok = false;
+                    break;
+                };
+                let seq = u64::from_le_bytes(sb);
+                let Ok(lb) = raw[bpos + 10..bpos + 14].try_into() else {
+                    ok = false;
+                    break;
+                };
+                let elen = u32::from_le_bytes(lb) as usize;
+                let Some(end) = (bpos + 14).checked_add(elen) else {
+                    ok = false;
+                    break;
+                };
+                if end > raw.len() {
+                    ok = false;
+                    break;
+                }
+                let Some(val) = std::str::from_utf8(&raw[bpos + 14..end])
+                    .ok()
+                    .and_then(|t| crate::mini_json::parse(t).ok())
+                else {
+                    ok = false;
+                    break;
+                };
+                match RequestEvent::from_json(seq, kind_raw, &val) {
+                    Ok(ev) => {
+                        next_json_seq = next_json_seq.max(ev.seq.saturating_add(1));
+                        events.push(ev);
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+                bpos = end;
+            }
+            if !ok {
+                corrupt_tail_bytes = header.write_pos - pos;
+                complete = false;
+                break;
             }
         } else {
             corrupt_tail_bytes = header.write_pos - pos;
