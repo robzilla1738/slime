@@ -304,6 +304,57 @@ bash tools/check_docs_codeblocks.sh
 - Representative full `staticlib`+`cdylib` builds (`14/14 OK`): `syn`, `serde`, `serde_json`, `rand` (`24` deprecation warnings), `anyhow`, `futures`, `memchr`, `ahash`, `reqwest` (`2` warnings), `clap`, `base64` (`2` warnings), `hex`, `sha2`, `digest`.
 - Sandbox note: Linux-only verification per `#840`; per `#1146` pool rule, sandbox left alive (`HELD_FOR_REUSE:bx_jf3tvp6f`, temp dirs removed). No `Cargo.toml`, `Cargo.lock`, `runtime/`, `slime-cli/`, `tools/ci_perf_baseline.json`, or `SLIME_PERF_OVERRIDE` edits.
 
+## Closure 3: hitting `45 / 50` real non-drop crates (`v0.1.0/fix/p05-closure3-hit-45`)
+
+Follow-up PR on top of `origin/v0.1.0/integration` (`a6ec4774`) pushing P05 from **`42 / 50` -> `45 / 50`** real non-drop wrapped crates with zero fake stubs, zero `#[doc(hidden)]` / `__private` / `spanned` wrapping, and zero edits outside `crates/slime-interop/src/rust_bind.rs`, `crates/slime-interop/src/rust_bind/mono.rs`, `crates/slime-interop/tests/p05_closure3_hit45.rs`, and `docs/v0.1.0/evidence/orders/P05/` (preserving all PR #156 `traits.rs`/`Send`/`SlotReservation` rules unchanged):
+
+1. **General-purpose array-backed generic container monomorphization (`crates/slime-interop/src/rust_bind/mono.rs`):**
+   - For any public generic struct `S<A: Bound>` (no lifetimes, no const generics, not `!Sized`) whose single trait `Bound` defines `type Item;` and provides concrete `impl<T> Bound for [T; N]` (or `impl<T, const N: usize> Bound for [T; N]`) with `type Item = T;`, instantiates concrete `@linear` handles for `[u8; 16]` and `[i64; 8]` (verifying every `where` predicate on `impl` blocks and methods is satisfied by `u8`/`i64`; preserving the generic struct itself in `skipped` with `R_BIND_GENERIC_TYPE` and `unsafe trait` bounds with `R_BIND_UNSAFE_ITEM`).
+   - Unlocks **`smallvec@1.16.7`** on **default features** (`default_features = true, features = []`): `4` handles (`SmallVec_u8_16`, `SmallVec_i64_8`, `IntoIter_u8_16`, `IntoIter_i64_8`), `52` callable methods (`new`, `with_capacity`, `from_vec`, `inline_size`, `len`, `is_empty`, `capacity`, `spilled`, `push`, `pop`, `grow`, `reserve`, `reserve_exact`, `shrink_to_fit`, `truncate`, `swap_remove`, `clear`, `remove`, `insert`, `into_vec`, `dedup`, `from_slice`, `insert_from_slice`, `extend_from_slice`, `resize`, `from_elem`), and `10` trait methods (`debug`, `default`, `clone`, `cmp`).
+
+2. **Concrete primitive/`str`/`String` trait-impl shims + referenced external-dep handles (`crates/slime-interop/src/rust_bind/mono.rs`):**
+   - Scans public traits (never `#[doc(hidden)]`, never `unsafe`, never generic) for concrete non-generic impls on primitives, `str`, and `String` (checking `Self: Sized` before emitting provided methods like `into_token_stream` on unsized `str`).
+   - Registers concrete non-generic external dependency structs referenced directly by those trait signatures under their real crate path (using `RustBindOptions::default()` so the root crate's `cargo_package_name` never overrides a dependency's package name), adding them to the generated shim `Cargo.toml` `[dependencies]` and emitting `drop` + std trait impls (`Default`/`Display`/`Debug`/`Clone`). Also scans public trait method signatures in `referenced_external_reexport_crates`.
+   - Unlocks **`quote@1.0.47`** on **default features** (`default_features = true, features = []`, zero `#[doc(hidden)]`/`__private`/`spanned`): `1` handle (`proc_macro2::TokenStream`) + `51` concrete `ToTokens` and `TokenStream` trait methods. Also unlocks **`num-traits@0.2.19`** (`3 -> 1,056` trait methods, e.g. `Bounded::{min_value,max_value}`), `bitflags` (`2 -> 12`), `time` (`75 -> 91`), and `base64` (`26 -> 35`).
+
+3. **Explicit Cargo feature forwarding without breaking `RustBindOptions` (`crates/slime-interop/src/rust_bind.rs`):**
+   - Added `pub fn bind_rust_crate_from_json_with_features(json_str, options, features)` (delegating from `bind_rust_crate_from_json` with `&[]`, zero changes to `RustBindOptions` or `slime-cli/`), strictly validating Cargo feature names and emitting `features = [...]` in the generated shim `Cargo.toml`.
+   - Unlocks **`tokio@1.55.0`** with disclosed **`features = ["rt", "sync", "time"]`** (zero extra dependencies beyond required `pin-project-lite`; default `features = []` baseline explicitly verified as `diagnostics_only`, `0` wrapped, `12` skipped in `top50_crates.json`): `5` free fns, `59` methods, `29` handles, `6` enums, `82` concrete trait methods, and **`2` real `async` shims** (`yield_now_start`, `coop_consume_budget_start`).
+
+4. **Refreshed Top-50 cached Rust crate audit (`docs/v0.1.0/evidence/orders/P05/top50_crates.json`, Linux x86-64, `rustdoc 1.103.0-nightly (86e1353db 2026-12-29)`):**
+
+| Metric | Closure 2 (`a6ec4774`) | Closure 3 (`v0.1.0/fix/p05-closure3-hit-45`) | Delta |
+| --- | ---: | ---: | ---: |
+| `rustdoc_ok` / `bind_ok` | `50 / 50` | **`50 / 50`** | `0` |
+| `slime_check_ok` / `shim_check_ok` | `50 / 50` | **`50 / 50`** | `0` |
+| **`crates_with_non_drop_shims`** | `42 / 50` | **`45 / 50`** | **`+3`** |
+| `wrapped_with_diagnostics` / `diagnostics_only` | `42 / 8` | **`45 / 5`** | **`+3 / -3`** |
+| `real_callable_fn_shims` | `1,573` | **`1,689`** | **`+116`** |
+| `drop_shims` | `869` | **`903`** | **`+34`** |
+| `iter_shims` (`next` + `next_batch`) | `4` | **`4`** | `0` |
+| `async_shims` | `3` (`reqwest`) | **`5`** (`reqwest`: 3, `tokio`: 2) | **`+2`** |
+| `trait_bridges` (`Box<dyn Trait>`) | `7` | **`7`** | `0` |
+| `trait_method_shims` | `2,594` | **`3,816`** | **`+1,222`** |
+| `trait_shims` (`trait_bridges + trait_method_shims`) | `2,601` | **`3,823`** | **`+1,222`** |
+| `fake_stubs_or_comments` | `0` | **`0`** | `0` |
+| `slime_missing_shims` / `audit_missing_shims` | `0 / 0` | **`0 / 0`** | `0 / 0` |
+| `dep_warnings_total` | `0` | **`0`** | `0` |
+| Full `staticlib`+`cdylib` builds | `14 / 14` | **`17 / 17`** | **`+3`** (`smallvec`, `quote`, `tokio`) |
+
+- **Disclosed feature flags:**
+  - `reqwest@0.13.5`: `default_features = false` (prior; default requires uncached macOS `system-configuration v0.8.0`).
+  - `tokio@1.55.0`: `default_features = true, features = ["rt", "sync", "time"]` (zero extra deps; `default = []` verified `diagnostics_only` / `0` wrapped).
+  - All other 48 crates (incl. `smallvec@1.16.7` and `quote@1.0.47`): `default_features = true, features = []`.
+- **Remaining `5` honestly `diagnostics_only` crates (zero callable non-hidden runtime APIs):** `serde_derive` (proc-macro), `cfg-if` (`macro_rules!`), `thiserror` (proc-macro facade), `lazy_static` (`macro_rules!` + generic `initialize<T: LazyStatic>`), and `futures-core` (`ready!` + `Pin<&mut Self>`/`Context<'_>` traits + `#[doc(hidden)] __internal`).
+
+5. **Closure 3 live ASan+LSan+UBSan verification (Linux x86-64 `bx_s9harxyc`, `rustc 1.101.0`, `rustdoc 1.103.0-nightly`, `clang 23.1.8`):**
+   - Live C11 drivers compiled with `-fsanitize=address,undefined` and executed under `ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`:
+     - **`REAL_SMALLVEC_ASAN_OK`** (`libsmallvec_slime_shim.a`): `SmallVec_u8_16::{new,inline_size=16,spilled 0->1,extend_from_slice,push 5..20,len=20,remove(99)->16 panic contained,pop=20,into_vec+bytes_free}` + `SmallVec_i64_8::{default,push(-9876543210123),spilled=0,pop,drop}`.
+     - **`REAL_QUOTE_ASAN_OK`** (`libquote_slime_shim.a`): `TokenStream::default`, `ToTokens::{i32,bool,str}::to_tokens` -> `"42i32 true \"hi\""`, `ToTokens::i32::to_token_stream(-7)` -> `"- 7i32"`, `TokenStream::display`, `bytes_free`, `drop`.
+     - **`REAL_TOKIO_ASAN_OK`** (`libtokio_slime_shim.a`): `Builder::new_current_thread`, `Handle::try_current` -> `is_missing_context == 1`, `Semaphore::{new(3),available_permits,add_permits(4)->7,close,is_closed,drop}`, plus live async `yield_now_start` + `coop_consume_budget_start` completing on the atomic 4-state `Waker` executor (`g_done == 2, status == 0`).
+   - Full `p05_*` suite (incl. new `crates/slime-interop/tests/p05_closure3_hit45.rs` **3/3**), `cargo clippy --locked --offline -p slime-interop -p slime-cli --all-targets -- -D warnings`, and `bash tools/check_docs_codeblocks.sh` (`95/95 OK`) all green.
+   - Sandbox note: Linux-only verification per `#840`; `/tmp/p05_45/` removed, `bx_s9harxyc` left alive per `#1146` (`HELD_FOR_REUSE:bx_s9harxyc`).
+
 ## Real callable shims, honest accounting, CLI `--rust`, and non-blocking async (`v0.1.0/opt-p05-real-shims`)
 
 Follow-up PR resolving all engineering gaps exposed by `p05-auditor` (`#908`) on `v0.1.0/integration` (`42ea7c81`):
