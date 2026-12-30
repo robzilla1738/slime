@@ -576,6 +576,25 @@
     "runtime/slime-rt-tasks/slime_tasks.c"
    ]
   },
+  "C05": {
+   "agent": "c05-builder",
+   "branch": "v0.1.0/work/C05-prove-your-own-code-one-step-at-a-time",
+   "commit": "352a009797d64dae83ff85ad2d7186d371dc075a",
+   "evidence": "docs/v0.1.0/evidence/orders/C05/README.md",
+   "returned": "Round 1 blind adversarial review at 352a0097 reproduced 11 defects including 4 critical soundness / false-Proved bugs (enum equality ignoring payloads, multiple ensures binders colliding with input params, non-exhaustive match defaulting to last arm, pre_traps SAT falling through to Proved on unparseable model), eval/SMT scope clobbering (ForRange & If-let), all_digits/dec_fits_u64 OOB mismatch vs eval, real std/map.slime proof gap (extracted 5-line inline model), emitted .slime test/literal defects, byte-parser generator blind spot (47 '/' and 58 ':'), inclusive 0u8..=255u8 false overflow, IR validation gaps, contextual keyword rejected as first token of contract clause, and multi-fn --emit-test overwrite.",
+   "since": "2026-12-30T15:40:41Z",
+   "submitted": "2026-12-30T16:31:37Z",
+   "until": "2026-12-31T04:38:36Z",
+   "writes": [
+    "crates/slime-syntax/src/ast.rs",
+    "crates/slime-syntax/src/format/item.rs",
+    "crates/slime-syntax/src/forms/contracts",
+    "crates/slime-syntax/src/forms/item/functions.rs",
+    "crates/slime-syntax/src/incremental/relocate.rs",
+    "crates/slime-verify",
+    "std/verify.slime"
+   ]
+  },
   "D08": {
    "agent": "d08-builder",
    "branch": "v0.1.0/work/D08-stop-and-restart-like-a-good-citizen",
@@ -841,23 +860,6 @@
   }
  },
  "review": {
-  "C05": {
-   "agent": "c05-builder",
-   "branch": "v0.1.0/work/C05-prove-your-own-code-one-step-at-a-time",
-   "commit": "352a009797d64dae83ff85ad2d7186d371dc075a",
-   "evidence": "docs/v0.1.0/evidence/orders/C05/README.md",
-   "since": "2026-12-30T15:40:41Z",
-   "submitted": "2026-12-30T16:31:37Z",
-   "writes": [
-    "crates/slime-syntax/src/ast.rs",
-    "crates/slime-syntax/src/format/item.rs",
-    "crates/slime-syntax/src/forms/contracts",
-    "crates/slime-syntax/src/forms/item/functions.rs",
-    "crates/slime-syntax/src/incremental/relocate.rs",
-    "crates/slime-verify",
-    "std/verify.slime"
-   ]
-  },
   "C06": {
    "agent": "c06-builder",
    "branch": "v0.1.0/work/C06-assume-attackers-are-reading-this",
