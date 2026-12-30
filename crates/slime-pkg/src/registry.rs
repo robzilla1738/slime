@@ -286,16 +286,22 @@ pub(crate) enum JsonValue {
     Null,
 }
 
+/// Maximum allowed nesting depth for JSON arrays and objects in package/registry metadata.
+pub(crate) const MAX_JSON_DEPTH: usize = 64;
+
 pub(crate) fn parse_json_value(input: &str) -> Result<JsonValue, String> {
     let mut cur = input.trim();
-    let value = parse_json_inner(&mut cur)?;
+    let value = parse_json_inner(&mut cur, 0)?;
     if !cur.trim().is_empty() {
         return Err("trailing characters in JSON".to_owned());
     }
     Ok(value)
 }
 
-fn parse_json_inner(s: &mut &str) -> Result<JsonValue, String> {
+fn parse_json_inner(s: &mut &str, depth: usize) -> Result<JsonValue, String> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(format!("JSON nesting depth exceeds limit ({MAX_JSON_DEPTH})"));
+    }
     *s = s.trim_start();
     let first = s
         .as_bytes()
@@ -313,7 +319,7 @@ fn parse_json_inner(s: &mut &str) -> Result<JsonValue, String> {
                     *s = rest;
                     return Ok(JsonValue::Array(items));
                 }
-                items.push(parse_json_inner(s)?);
+                items.push(parse_json_inner(s, depth + 1)?);
                 *s = s.trim_start();
                 if let Some(rest) = s.strip_prefix(',') {
                     *s = rest;
@@ -343,7 +349,7 @@ fn parse_json_inner(s: &mut &str) -> Result<JsonValue, String> {
                     return Err("expected `:` in JSON object".to_owned());
                 };
                 *s = after_colon;
-                let val = parse_json_inner(s)?;
+                let val = parse_json_inner(s, depth + 1)?;
                 map.insert(key, val);
                 *s = s.trim_start();
                 if let Some(rest) = s.strip_prefix(',') {
@@ -366,14 +372,62 @@ fn parse_json_inner(s: &mut &str) -> Result<JsonValue, String> {
                 "true" | "false" => Ok(JsonValue::Bool),
                 "null" => Ok(JsonValue::Null),
                 other => {
-                    if other.is_empty() {
-                        return Err("unexpected JSON token".to_owned());
+                    if !is_valid_json_number(other) {
+                        return Err(format!("invalid JSON token `{other}`"));
                     }
                     Ok(JsonValue::Number(other.to_owned()))
                 }
             }
         }
     }
+}
+
+/// Strict RFC 8259 JSON number validation (rejects `+5`, `01`, `.5`, `1.`, `NaN`, etc.).
+fn is_valid_json_number(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    if b[i] == b'-' {
+        i += 1;
+        if i >= b.len() {
+            return false;
+        }
+    }
+    if b[i] == b'0' {
+        i += 1;
+    } else if b[i].is_ascii_digit() {
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    } else {
+        return false;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == b.len()
 }
 
 fn parse_json_str(s: &mut &str) -> Result<String, String> {
@@ -472,6 +526,15 @@ pub(crate) fn verify_package_release_signature(
     native_sha256_hex: Option<&str>,
     sig_hex: &str,
 ) -> Result<(), String> {
+    if name.chars().any(char::is_control)
+        || version.chars().any(char::is_control)
+        || sha256_hex.chars().any(char::is_control)
+        || native_sha256_hex.is_some_and(|n| n.chars().any(char::is_control))
+    {
+        return Err(format!(
+            "invalid control character in release signature metadata for `{name}@{version}`"
+        ));
+    }
     match native_sha256_hex {
         None => verify_package_signature(pubkey_hex, name, version, sha256_hex, sig_hex),
         Some(nat_sha) => {

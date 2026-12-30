@@ -235,7 +235,8 @@ fn load_trusted_inventory() -> Result<Vec<slime_mir::trusted::TrustedPrimitive>,
 
 fn audit_trusted_target(path: &str) -> Result<slime_mir::trusted::TrustedAuditReport, String> {
     let inventory = load_trusted_inventory()?;
-    let attach_counts = |report: slime_mir::trusted::TrustedAuditReport| {
+    let attach_counts = |report: slime_mir::trusted::TrustedAuditReport, declass: Vec<String>| {
+        let report = report.with_declassifications(declass);
         if let Some(root) = find_repo_root_for_audit(Path::new(path)) {
             report.with_line_counts(slime_mir::trusted::count_runtime_c_lines(&root))
         } else {
@@ -257,9 +258,23 @@ fn audit_trusted_target(path: &str) -> Result<slime_mir::trusted::TrustedAuditRe
             &mut sources,
         ) {
             Ok(pkg) => {
-                return Ok(attach_counts(slime_mir::trusted::audit_mir_module(
-                    path, &pkg.mir, &inventory,
-                )?));
+                let mut declass = Vec::new();
+                for name in &pkg.graph.topo_order {
+                    if let Some(rp) = pkg.graph.packages.get(name) {
+                        for (file_path, src) in rp.source_snapshot() {
+                            let label = file_path
+                                .strip_prefix(&rp.root)
+                                .unwrap_or(file_path)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            scan_declassifications_in_source(&format!("{}/{label}", rp.name), src, &mut declass);
+                        }
+                    }
+                }
+                return Ok(attach_counts(
+                    slime_mir::trusted::audit_mir_module(path, &pkg.mir, &inventory)?,
+                    declass,
+                ));
             }
             Err(diags) => {
                 let err_summary = diags
@@ -267,6 +282,21 @@ fn audit_trusted_target(path: &str) -> Result<slime_mir::trusted::TrustedAuditRe
                     .map(|d| d.message.clone())
                     .unwrap_or_else(|| "package failed to compile".to_owned());
                 let (report, _) = audit_target_with_links(path)?;
+                let mut declass = Vec::new();
+                if let Ok(graph) = resolve_package_graph(&pkg_dir, TargetKind::Native) {
+                    for name in &graph.topo_order {
+                        if let Some(rp) = graph.packages.get(name) {
+                            for (file_path, src) in rp.source_snapshot() {
+                                let label = file_path
+                                    .strip_prefix(&rp.root)
+                                    .unwrap_or(file_path)
+                                    .to_string_lossy()
+                                    .replace('\\', "/");
+                                scan_declassifications_in_source(&format!("{}/{label}", rp.name), src, &mut declass);
+                            }
+                        }
+                    }
+                }
                 let mut sym_reasons = std::collections::BTreeMap::new();
                 let mut unregistered = BTreeSet::new();
                 for pkg in &report.trusted_packages {
@@ -294,16 +324,20 @@ fn audit_trusted_target(path: &str) -> Result<slime_mir::trusted::TrustedAuditRe
                         unregistered,
                     )?
                     .with_warning(err_summary),
+                    declass,
                 ));
             }
         }
     }
 
     let src = read_source(path)?;
+    let mut declass = Vec::new();
+    scan_declassifications_in_source(path, &src, &mut declass);
     match compile_verified_mir(path, &src) {
-        Ok(mir) => Ok(attach_counts(slime_mir::trusted::audit_mir_module(
-            path, &mir, &inventory,
-        )?)),
+        Ok(mir) => Ok(attach_counts(
+            slime_mir::trusted::audit_mir_module(path, &mir, &inventory)?,
+            declass,
+        )),
         Err(err) => {
             let err_summary = err.lines().next().unwrap_or("source failed to compile").to_owned();
             let mut syms = Vec::new();
@@ -334,8 +368,174 @@ fn audit_trusted_target(path: &str) -> Result<slime_mir::trusted::TrustedAuditRe
                     unregistered,
                 )?
                 .with_warning(err_summary),
+                declass,
             ))
         }
+    }
+}
+
+/// Scans Slime source outside comments and non-interpolated string/char literals for
+/// explicit `Secret.declassify_*` and `.expose_secret` boundaries (D05/C06 audit trail).
+/// Char-boundary safe across arbitrary UTF-8; descends into format-string `{...}`
+/// interpolations and ignores whitespace/comments between receiver, `.`, and method.
+fn scan_declassifications_in_source(label: &str, src: &str, out: &mut Vec<String>) {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Tok {
+        Ident(String),
+        Dot,
+        Other,
+    }
+
+    let mut chars = src.chars().peekable();
+    let mut line = 1usize;
+    let mut in_str = false;
+    let mut interp_braces: Vec<usize> = Vec::new();
+    let mut tokens: Vec<(usize, Tok)> = Vec::new();
+
+    while let Some(ch) = chars.next() {
+        if in_str {
+            match ch {
+                '\n' => line += 1,
+                '\\' => {
+                    if let Some(esc) = chars.next() {
+                        if esc == '\n' {
+                            line += 1;
+                        }
+                    }
+                }
+                '"' => in_str = false,
+                '{' => {
+                    if chars.peek() == Some(&'{') {
+                        chars.next();
+                    } else {
+                        interp_braces.push(0);
+                        in_str = false;
+                    }
+                }
+                '}' => {
+                    if chars.peek() == Some(&'}') {
+                        chars.next();
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        match ch {
+            '\n' => line += 1,
+            c if c.is_whitespace() => {}
+            '/' if chars.peek() == Some(&'/') => {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        line += 1;
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut depth = 1usize;
+                while depth > 0 {
+                    let Some(c) = chars.next() else { break };
+                    if c == '\n' {
+                        line += 1;
+                    } else if c == '/' && chars.peek() == Some(&'*') {
+                        chars.next();
+                        depth += 1;
+                    } else if c == '*' && chars.peek() == Some(&'/') {
+                        chars.next();
+                        depth -= 1;
+                    }
+                }
+            }
+            '"' => {
+                in_str = true;
+                tokens.push((line, Tok::Other));
+            }
+            '\'' => {
+                while let Some(c) = chars.next() {
+                    if c == '\n' {
+                        line += 1;
+                    } else if c == '\\' {
+                        if let Some(esc) = chars.next() {
+                            if esc == '\n' {
+                                line += 1;
+                            }
+                        }
+                    } else if c == '\'' {
+                        break;
+                    }
+                }
+                tokens.push((line, Tok::Other));
+            }
+            '{' => {
+                if let Some(top) = interp_braces.last_mut() {
+                    *top += 1;
+                }
+                tokens.push((line, Tok::Other));
+            }
+            '}' => {
+                if let Some(top) = interp_braces.last_mut() {
+                    if *top == 0 {
+                        interp_braces.pop();
+                        in_str = true;
+                        continue;
+                    }
+                    *top -= 1;
+                }
+                tokens.push((line, Tok::Other));
+            }
+            '.' => tokens.push((line, Tok::Dot)),
+            c if c.is_alphanumeric() || c == '_' => {
+                let start_line = line;
+                let mut ident = String::new();
+                ident.push(c);
+                while let Some(&p) = chars.peek() {
+                    if p.is_alphanumeric() || p == '_' {
+                        ident.push(p);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push((start_line, Tok::Ident(ident)));
+            }
+            _ => tokens.push((line, Tok::Other)),
+        }
+    }
+
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        if idx + 2 < tokens.len() {
+            if let (
+                (secret_line, Tok::Ident(recv)),
+                (_, Tok::Dot),
+                (_, Tok::Ident(method)),
+            ) = (&tokens[idx], &tokens[idx + 1], &tokens[idx + 2])
+            {
+                if recv == "Secret"
+                    && (method == "declassify_ct_bit" || method == "declassify_ciphertext")
+                {
+                    out.push(format!("{label}:{secret_line} Secret.{method}"));
+                    idx += 3;
+                    continue;
+                }
+            }
+        }
+        if idx + 1 < tokens.len() {
+            if let ((_, Tok::Dot), (method_line, Tok::Ident(method))) =
+                (&tokens[idx], &tokens[idx + 1])
+            {
+                if method == "expose_secret" {
+                    out.push(format!("{label}:{method_line} .expose_secret"));
+                    idx += 2;
+                    continue;
+                }
+            }
+        }
+        idx += 1;
     }
 }
 

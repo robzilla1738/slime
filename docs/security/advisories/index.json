@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "seq": 1,
+  "generated_at": "2026-12-30T00:00:00Z",
+  "advisories": [
+    {
+      "id": "SLIME-SA-2026-0001",
+      "package": "slime",
+      "severity": "high",
+      "title": "Unbounded JSON nesting depth in package manifest/registry parser can overflow stack",
+      "affected": "<0.0.11",
+      "fixed": "0.1.0",
+      "status": "fixed",
+      "summary": "crates/slime-pkg/src/registry.rs parse_json_value recursed without a depth limit when parsing package.json, registry indexes, and log files. Fixed by enforcing MAX_JSON_DEPTH = 64 and failing closed in package.json scanning.",
+      "regression_test": "crates/slime-pkg/tests/c06_security_proof.rs"
+    },
+    {
+      "id": "SLIME-SA-2026-0002",
+      "package": "slime",
+      "severity": "high",
+      "title": "Package trust scanner missed raw pointers in call-arg blocks and dot-dir hooks/native inputs",
+      "affected": "<0.0.11",
+      "fixed": "0.1.0",
+      "status": "fixed",
+      "summary": "crates/slime-pkg/src/trust.rs skipped ExprKind call arguments, generics, and where-clauses during raw-pointer/foreign-code scanning, and crates/slime-pkg/src/hash.rs ignored non-.git/.slime dot-directories when checking install hooks, native inputs, and symlinks.",
+      "regression_test": "crates/slime-pkg/tests/c06_security_proof.rs"
+    },
+    {
+      "id": "SLIME-SA-2026-0003",
+      "package": "slime",
+      "severity": "high",
+      "title": "Registry transfer log-key hijack and unhashed native inputs on hardened registries",
+      "affected": "<0.0.11",
+      "fixed": "0.1.0",
+      "status": "fixed",
+      "summary": "Resolved in P02: transfer_registry_owner validates log_pubkey before appending, native inputs are bound into domain-separated Ed25519 signatures (slime-pkg-native-v1), and unlocked/cached builds verify native input digests.",
+      "regression_test": "crates/slime-pkg/tests/p02_safety.rs"
+    },
+    {
+      "id": "SLIME-SA-2026-0004",
+      "package": "slime",
+      "severity": "high",
+      "title": "OpenSSL 4.1.1 EVP_DecryptFinal_ex ChaCha20-Poly1305 tag verification timing leak",
+      "affected": "<0.0.11",
+      "fixed": "0.1.0",
+      "status": "fixed",
+      "summary": "Resolved in D05: EVP_DecryptFinal_ex(EVP_chacha20_poly1305()) leaked ~66 ns on tag failure on Apple M5 Max. Replaced with EVP_chacha20 + EVP_MAC(POLY1305) + CRYPTO_memcmp + unconditional volatile mask wipe.",
+      "regression_test": "native/crypto_openssl/bench_d05_timing.c"
+    },
+    {
+      "id": "SLIME-SA-2026-0005",
+      "package": "slime",
+      "severity": "high",
+      "title": "Unbounded async bounce-buffer allocation in slime_cap_fs_file_read/write",
+      "affected": "<0.0.11",
+      "fixed": "0.1.0",
+      "status": "fixed",
+      "summary": "Under SLIME_HAS_TASKS, slime_cap_fs_file_read and slime_cap_fs_file_write allocated caller-supplied cap/len directly via malloc without enforcing the 16 MiB cap applied to read_bytes and write_atomic.",
+      "regression_test": "tools/redteam/attack_runner.py"
+    },
+    {
+      "id": "SLIME-SA-2026-0006",
+      "package": "slime",
+      "severity": "medium",
+      "title": "slime-replay Secret<T> derived PartialEq/Eq and lacked volatile drop zeroization",
+      "affected": "<0.0.11",
+      "fixed": "0.1.0",
+      "status": "fixed",
+      "summary": "Removed PartialEq/Eq derives from slime_replay::Secret<T> and added volatile zeroization on Drop for byte buffers and slime_record_scrub_secret.",
+      "regression_test": "crates/slime-replay/tests/t14_t17_phase_a.rs"
+    }
+  ]
+}

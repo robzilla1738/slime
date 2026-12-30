@@ -137,6 +137,14 @@ pub fn verify_package_signature(
     sha256_hex: &str,
     sig_hex: &str,
 ) -> Result<(), String> {
+    if name.chars().any(char::is_control)
+        || version.chars().any(char::is_control)
+        || sha256_hex.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "invalid control character in package signature metadata for `{name}@{version}`"
+        ));
+    }
     let pk = decode_hex_exact::<32>(pubkey_hex)
         .map_err(|e| format!("invalid Ed25519 public key for `{name}@{version}`: {e}"))?;
     let sig = decode_hex_exact::<64>(sig_hex)

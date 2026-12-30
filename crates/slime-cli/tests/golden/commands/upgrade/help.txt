@@ -1,0 +1,2 @@
+slime upgrade [<dir>] [--advisories FILE] [--advisory-sig FILE] [--advisory-pubkey HEX] [--min-seq N] [--check] [--json]
+                                                 Check compiler and slime.lock against a security advisory feed

@@ -141,9 +141,10 @@ jobs:
         with:
           name: release-macos-arm64
           path: release-staging/macos
-      - name: Verify kit checksums and assemble draft release assets
+      - name: Verify kit checksums, generate SBOM, and assemble draft release assets
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          SLIME_RELEASE_SIGNING_KEY: ${{ secrets.SLIME_RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           mkdir -p release-assets
@@ -169,8 +170,38 @@ jobs:
             tag="v${version}"
           fi
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+
+          python3 -B ../tools/redteam/sbom.py \
+            --repo .. \
+            --out slime-sbom.cdx.json \
+            --artifact slime-*.tar.gz
+          python3 -B ../tools/redteam/sign_release.py manifest \
+            --tag "$tag" \
+            --out release-manifest.json \
+            SHA256SUMS slime-sbom.cdx.json slime-*.tar.gz install.sh install.ps1
+          if [[ -n "${SLIME_RELEASE_SIGNING_KEY:-}" ]]; then
+            key_tmp="$(mktemp)"
+            trap 'rm -f "$key_tmp"' EXIT
+            printf '%s\n' "$SLIME_RELEASE_SIGNING_KEY" > "$key_tmp"
+            chmod 600 "$key_tmp"
+            python3 -B ../tools/redteam/sign_release.py sign \
+              --tag "$tag" \
+              --manifest release-manifest.json \
+              --key "$key_tmp" \
+              --out release-manifest.sig.json
+            pub_hex="$(python3 -c 'import json; print(json.load(open("release-manifest.sig.json"))["ed25519_pubkey"])')"
+            python3 -B ../tools/redteam/sign_release.py verify \
+              --tag "$tag" \
+              --manifest release-manifest.json \
+              --sig release-manifest.sig.json \
+              --pubkey "$pub_hex"
+            rm -f "$key_tmp"
+            sig_status="signed (Ed25519)"
+          else
+            sig_status="unsigned draft (SLIME_RELEASE_SIGNING_KEY not configured)"
+          fi
           {
-            echo "### Draft release assets for \`$tag\`"
+            echo "### Draft release assets for \`$tag\` (${sig_status})"
             echo ""
             echo '```'
             cat SHA256SUMS
