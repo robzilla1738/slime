@@ -6,7 +6,8 @@
 - **Proof-first commit:** `2a067bf3` (`test(C05): add proof-first failing test for contract clause syntax`)
 - **Round 1 commits:** `b05ac178`, `f615eba6` (`--dump-smt` usage), `bbc5e3b8` (workspace Clippy + overflow-safe `full_size`), `352a0097` (Round 1 evidence)
 - **Round 2 fixes commit:** `66a7ba51` (`fix(C05): resolve Round 1 soundness, scoping, emission, and Shop::reserve defects`)
-- **Integration merges:** `7a6e96dc` (`d544ba63`), `be2e7874` (`f2e20845`, incl. `C01-A`, `P05` re-exports, `Z01`), `351ef7df` (`376ced7f`, incl. PR #123 and PR #124), `81c7557c` (`ff6491cc`, incl. `W04`, `C06`, and `compiler-size` Part 1; zero conflicts)
+- **Round 3 fixes commit:** `b25228e5` (`fix(C05): fix inclusive-for exit guard, smt_int match guard, and vacuity timeout`)
+- **Integration merges:** `7a6e96dc` (`d544ba63`), `be2e7874` (`f2e20845`, incl. `C01-A`, `P05` re-exports, `Z01`), `351ef7df` (`376ced7f`, incl. PR #123 and PR #124), `81c7557c` (`ff6491cc`, incl. `W04`, `C06`, and `compiler-size` Part 1), `b04450ef` (`a7d2000d`, incl. `C01-G` TLS `-874`L; zero conflicts)
 - **Claimed scope (`swarm.py claim C05`):**
   - `crates/slime-verify/` (standalone crate + `slime-verify` CLI, zero external crates, zero `unsafe`, zero Rust `.unwrap()`)
   - `std/verify.slime` (`+46` lines: `@copy enum ProofStep`, `@copy enum ProofOutcome`, `@no_alloc fn proof_is_full`, `@no_alloc fn proof_step_name`; **0** new `test` blocks so `verify_release_and_replay.rs`'s exact 6-test assertion holds)
@@ -19,7 +20,7 @@
 ## Hosts and Toolchains
 
 - **macOS ARM64 (`Darwin 27.3.0 arm64`):** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, `Z3 version 5.5.0 - 64 bit`, Homebrew `clang 23.1.8`, `Node v26.15.1`, `Python 3.15.3`.
-- **Linux x86-64 (`boat.dev --from slime-v010-base`, all sandboxes deleted after use: `bx_rqckrh53`, `bx_akjkpwmm`, `bx_tsn4g92m`):** `Linux 7.0.0-44-generic x86_64`, `rustc 1.101.0 (4fe83d837 2026-12-22)`, `cargo 1.101.0 (6b5fa4792 2026-12-16)`, Ubuntu `clang 18.1.3 (1ubuntu1)`, `Node v24.22.1`, `Python 3.12.3`. **`z3` is not installed** in `slime-v010-base` (not installed by this order per `AGENTS.md`).
+- **Linux x86-64 (`boat.dev --from slime-v010-base`, all sandboxes deleted after use: `bx_rqckrh53`, `bx_akjkpwmm`, `bx_tsn4g92m`, `bx_7tjrjntg`):** `Linux 7.0.0-44-generic x86_64`, `rustc 1.101.0 (4fe83d837 2026-12-22)`, `cargo 1.101.0 (6b5fa4792 2026-12-16)`, Ubuntu `clang 18.1.3 (1ubuntu1)`, `Node v24.22.1`, `Python 3.12.3`. **`z3` is not installed** in `slime-v010-base` (not installed by this order per `AGENTS.md`).
 
 ## Deliverable Summary
 
@@ -45,6 +46,13 @@ Reports always record `step_reached`, per-step status/counts/elapsed ms, and hon
 9. **Contextual contract keywords as expression starters (`crates/slime-syntax/src/forms/contracts/mod.rs`):** Lookahead via `peek_at(1)` treats `requires`/`ensures`/`invariant`/`decreases` as a variable expression when followed by a binary/comparison/postfix token (e.g. `requires ensures >= 0`).
 10. **Digit boundaries, inclusive `for`, and IR validation (`eval.rs`, `ir.rs`, `smt.rs`, `smt_int.rs`):** Added `'/'`, `':'`, `'-'`, `' '` digit boundaries to `Rng` and `b"09/:"` to `small_domain` (`off_by_one_digits` caught pre-solver); represented `inclusive: bool` directly on `VStmt::ForRange` so `0u8..=255u8` executes all 256 values with no overflow; rejected mismatched `wrapping_*`/`saturating_*` argument types, unknown/duplicate `StructLit` fields, and `TypeKind::Refined` predicates.
 11. **Hardening & vacuity short-circuit (`smt.rs`, `smt_int.rs`):** Shared remaining wall-clock deadline across sub-queries; concurrent stdout/stderr reader threads in `run_z3` prevent pipe deadlock on >64 KiB models; `resize_bv` on `AssignTarget::Index`; `eq_sym` on slices compares only indices `< len`; skipped vacuity Z3 call when `preconds` is empty (always satisfiable; dropped total target Z3 queries from `26` to `23` and avoided a `10s` vacuity timeout on `parser.http_content_length`).
+
+## Round 3 Fixes (`b25228e5`, merged `a7d2000d` at `b04450ef`)
+
+1. **Inclusive `for var in lo..=hi` post-loop exit guard (`smt.rs:encode_hoare_loop_ex`):** Uses `(bvuge exit_i exit_end)` (`bvsge` for signed loop vars) instead of `(not (bvule exit_i exit_end))`, which was unsatisfiable when `hi == MAX` (e.g. `n == 255u8` or `127i8`). Verified with Z3 5.5.0: `r2_inc2_0.smt2` **`sat`** and `r2_inc_signed_0.smt2` **`sat`**.
+2. **`smt_int.rs` `Match` arm guards:** Returns `Err(())` whenever `arm.guard.is_some()` (falling back cleanly to `QF_BV`, which gates guards and guard traps soundly) and scans `arm.guard` in `prefers_int_solver`. Verified with Z3 5.5.0: `r2_guard_0.smt2` **`sat`** with `(ite (= p_x_0 (_ bv1 64)) (_ bv99 64) (_ bv0 64))`.
+3. **Honest vacuity timeout/unknown (`smt.rs:verify_with_smt`):** Returns `SmtOutcome::Timeout` / `SmtOutcome::Unknown` whenever `vac_budget == 0` or the vacuity Z3 run does not return `sat`/`unsat`, rather than reporting `vacuous_precondition: false`.
+4. **Regressions (`c05_verification_suite.rs`):** Added `inc_post_false` and `smt_int_guard_bug` checks to `round2_soundness_scoping_emission_and_validation_regressions`. Verified on Linux x86-64 (`bx_7tjrjntg`, deleted, `ZERO_C05_SANDBOXES`): `c05_contracts_syntax` **2/2**, `c05_contracts_roundtrip` **3/3**, `form_layout` **3/3**, `round2_soundness_scoping_emission_and_validation_regressions` **1/1**, `targets` **18/18** (`6` concrete failing controls + `12` honest `solver_unavailable`), `cargo clippy --locked -p slime-syntax -p slime-verify --all-targets -- -D warnings` **0 warnings**. (Prior Round 2 `81c7557c` already ran full workspace Clippy, `verify_release_and_replay` 4/4, release `slime-cli`, and `check_docs_codeblocks.sh` 95/95; Round 3 changed only `crates/slime-verify`.)
 
 ## Commands and Results
 
