@@ -874,7 +874,11 @@ pub fn expand_source(
     let source_idents = collect_ident_refs(source);
     let (mut top_symbols, mut method_symbols) = collect_existing_symbols(&parsed.module);
     let eval_base = build_derive_eval_base(source, &parsed.module);
-    let mut output_src = extract_source_no_custom_derives(source, &parsed.module);
+    let raw_output_src = extract_source_no_custom_derives(source, &parsed.module);
+    let mut output_src = format_source_with_edition(&raw_output_src, edition).unwrap_or(raw_output_src);
+    if !output_src.is_empty() && !output_src.ends_with('\n') {
+        output_src.push('\n');
+    }
     // Keep only the current module text for recursive type lookups.
     let mut current_types_src = output_src.clone();
     let mut generated_types_src = String::new();
@@ -1172,9 +1176,8 @@ pub fn expand_source(
         }
     }
 
-    let final_src = format_source_with_edition(&output_src, edition).unwrap_or(output_src);
     Ok(ExpandedSource {
-        source: final_src,
+        source: output_src,
         expanded: true,
         origins,
         stats,

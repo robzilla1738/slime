@@ -278,6 +278,16 @@ fn five_pure_derives_expand_and_match_across_vm_jit_and_native() {
     assert!(expanded.stats.expanded_items >= 6);
     assert!(expanded.stats.total_output_bytes > 200);
     assert_eq!(expanded.origins.len() as u64, expanded.stats.expanded_items);
+    for o in &expanded.origins {
+        let slice = &expanded.source[o.expanded_start as usize..o.expanded_end as usize];
+        assert!(
+            slice.contains(&o.generated_item),
+            "origin span {}..{} must slice exact item `{}`: {slice:?}",
+            o.expanded_start,
+            o.expanded_end,
+            o.generated_item
+        );
+    }
 
     // Expanded source must compile completely standalone with zero derive support.
     let (hir, check) = compile_source_for_target_with_edition(
@@ -739,7 +749,26 @@ pub fn unit_speed() -> Speed {
     let qnan = value_to_slime_literal(&mir, &slime_mir::Type::F64, &Value::F64(f64::NAN)).expect("nan");
     assert!(qnan.starts_with("f64.from_bits("));
 
-    // 7. SHA-256 sanity vector (NIST empty string).
+    // 7. Target-width TypeInfo reflection (native 64-bit vs web 32-bit usize layout).
+    let pw_src = r#"
+@derive_fn
+fn emit_pw(info: TypeInfo) -> Items {
+    let mut out = items_new()
+    let sz = info.fields[0usize].size
+    out.items.push(item_const("PW_BITS", true, "u32", "{info.pointer_width}u32", ""))
+    out.items.push(item_const("USIZE_FIELD_BYTES", true, "usize", "{sz}usize", ""))
+    out
+}
+@derive(emit_pw)
+@copy
+struct Handle { idx: usize }
+"#;
+    let e64 = expand_source(pw_src, PointerWidth::W64, Edition::V05, None, None, ComptimeLimits::default()).expect("w64");
+    let e32 = expand_source(pw_src, PointerWidth::W32, Edition::V05, None, None, ComptimeLimits::default()).expect("w32");
+    assert!(e64.source.contains("64u32") && e64.source.contains("8usize"), "{}", e64.source);
+    assert!(e32.source.contains("32u32") && e32.source.contains("4usize"), "{}", e32.source);
+
+    // 8. SHA-256 sanity vector (NIST empty string).
     assert_eq!(
         sha256_hex(b""),
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
