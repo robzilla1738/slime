@@ -240,6 +240,11 @@ fn analyze_fn(checker: &Checker<'_>, f: &HirFn) -> EffectRow {
         active_closures: HashSet::new(),
     };
     ctx.block(body, &mut row);
+    for (_, drop_fn, provided) in crate::checker::cleanup::collect_hir_drop_callees_with_targets(checker.hir, f) {
+        let saved_prov = std::mem::replace(&mut ctx.provided_caps, provided);
+        ctx.invoke_callable(BoundCallable::Named(drop_fn), &[], f.span, &mut row);
+        ctx.provided_caps = saved_prov;
+    }
     row
 }
 

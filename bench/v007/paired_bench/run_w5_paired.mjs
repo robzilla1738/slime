@@ -126,20 +126,25 @@ const CLK_TCK = (() => {
 
 function parsePsCpuTimeMs(text) {
   const s = text.trim();
-  if (!s) return 0;
+  if (!s) return null;
   let days = 0;
   let rest = s;
   if (rest.includes("-")) {
-    const [d, r] = rest.split("-");
-    days = Number(d);
-    rest = r;
+    const pieces = rest.split("-");
+    if (pieces.length !== 2 || !/^\d+$/.test(pieces[0])) return null;
+    days = Number(pieces[0]);
+    rest = pieces[1];
   }
-  const parts = rest.split(":").map(Number);
-  if (parts.some((x) => !Number.isFinite(x))) return 0;
+  const rawParts = rest.split(":");
+  if (rawParts.length < 1 || rawParts.length > 3 || rawParts.some((p) => !/^\d+(?:\.\d+)?$/.test(p))) {
+    return null;
+  }
+  const parts = rawParts.map(Number);
+  if (parts.some((x) => !Number.isFinite(x) || x < 0)) return null;
   let secs = days * 86400;
   if (parts.length === 3) secs += parts[0] * 3600 + parts[1] * 60 + parts[2];
   else if (parts.length === 2) secs += parts[0] * 60 + parts[1];
-  else if (parts.length === 1) secs += parts[0];
+  else secs += parts[0];
   return secs * 1000;
 }
 
@@ -154,19 +159,20 @@ function sampleProcessCpuMs(rootPid) {
         // After ") ", field[0] is state (field 3), so utime (14) = fields[11], stime (15) = fields[12].
         const utime = Number(fields[11]);
         const stime = Number(fields[12]);
-        if (Number.isFinite(utime) && Number.isFinite(stime)) {
+        if (Number.isFinite(utime) && Number.isFinite(stime) && utime >= 0 && stime >= 0) {
           return ((utime + stime) / CLK_TCK) * 1000;
         }
       }
+      return null;
     } catch {
-      return 0;
+      return null;
     }
   }
   try {
     const out = execFileSync("ps", ["-o", "cputime=", "-p", String(rootPid)], { encoding: "utf8" });
     return parsePsCpuTimeMs(out);
   } catch {
-    return 0;
+    return null;
   }
 }
 
@@ -201,7 +207,7 @@ async function measureIdleCpu(entry, { quietVisitors, idleS, work }) {
     }
   }
   const sockets = [];
-  let cpuMs = 0;
+  let cpuMs = null;
   let elapsedS = idleS;
   try {
     await Promise.all(
@@ -218,7 +224,9 @@ async function measureIdleCpu(entry, { quietVisitors, idleS, work }) {
     await new Promise((res) => setTimeout(res, idleS * 1000));
     const t1 = performance.now();
     const cpu1 = sampleProcessCpuMs(server.pid);
-    cpuMs = Math.max(0, cpu1 - cpu0);
+    if (cpu0 !== null && cpu1 !== null && cpu1 >= cpu0) {
+      cpuMs = cpu1 - cpu0;
+    }
     elapsedS = Math.max(0.001, (t1 - t0) / 1000);
   } finally {
     for (const sock of sockets) sock.destroy();
@@ -227,14 +235,14 @@ async function measureIdleCpu(entry, { quietVisitors, idleS, work }) {
     rmSync(database + "-wal", { force: true });
     rmSync(database + "-shm", { force: true });
   }
-  const cpuPctOfCore = Number(((cpuMs / (elapsedS * 1000)) * 100).toFixed(4));
+  const cpuPctOfCore = cpuMs === null ? null : Number(((cpuMs / (elapsedS * 1000)) * 100).toFixed(4));
   const rec = {
     label: entry.label,
     quiet_visitors: quietVisitors,
     idle_s: Number(elapsedS.toFixed(3)),
-    cpu_ms: Number(cpuMs.toFixed(3)),
+    cpu_ms: cpuMs === null ? null : Number(cpuMs.toFixed(3)),
     cpu_pct_of_core: cpuPctOfCore,
-    pass_under_0_5_pct: cpuPctOfCore < 0.5,
+    pass_under_0_5_pct: cpuPctOfCore === null ? false : cpuPctOfCore < 0.5,
   };
   console.log(JSON.stringify({ idle: rec }));
   return rec;
@@ -450,14 +458,16 @@ async function runCell({ entry, concurrency, trial, order, warmupS, steadyS, wor
     };
   }
 
-  let warm, measured, load1, fdsEnd, cpuMs = 0;
+  let warm, measured, load1, fdsEnd, cpuMs = null;
   try {
     warm = await load(warmupS);
     load1 = Number(loadavg()[0].toFixed(2));
     const cpu0 = sampleProcessCpuMs(server.pid);
     measured = await load(steadyS);
     const cpu1 = sampleProcessCpuMs(server.pid);
-    cpuMs = Math.max(0, cpu1 - cpu0);
+    if (cpu0 !== null && cpu1 !== null && cpu1 >= cpu0) {
+      cpuMs = cpu1 - cpu0;
+    }
     fdsEnd = sampleFdCount(server.pid);
   } finally {
     clearInterval(timer);
@@ -474,6 +484,7 @@ async function runCell({ entry, concurrency, trial, order, warmupS, steadyS, wor
   const steadyErrs = Object.values(measured.errors).reduce((a, b) => a + b, 0);
   const unexpectedErrors = warmErrs + steadyErrs;
   const eligible = measured.completed > 0
+    && cpuMs !== null
     && measured.p99_ms <= CONTRACT.limits.p99_ms_max
     && unexpectedErrors <= CONTRACT.limits.error_cap;
 
@@ -488,9 +499,9 @@ async function runCell({ entry, concurrency, trial, order, warmupS, steadyS, wor
     unacknowledged: committed - warm.completed - measured.completed,
     warm,
     ...measured,
-    cpu_ms: Number(cpuMs.toFixed(3)),
-    cpu_ms_per_req: measured.completed > 0 ? Number((cpuMs / measured.completed).toFixed(5)) : null,
-    cpu_cores_used: Number((cpuMs / (measured.elapsed_s * 1000)).toFixed(4)),
+    cpu_ms: cpuMs === null ? null : Number(cpuMs.toFixed(3)),
+    cpu_ms_per_req: cpuMs !== null && measured.completed > 0 ? Number((cpuMs / measured.completed).toFixed(5)) : null,
+    cpu_cores_used: cpuMs !== null ? Number((cpuMs / (measured.elapsed_s * 1000)).toFixed(4)) : null,
     unexpected_errors: unexpectedErrors,
     peak_rss_bytes: peakRssBytes,
     peak_rss_mib: Number((peakRssBytes / (1024 * 1024)).toFixed(3)),
@@ -519,18 +530,14 @@ function buildPairedComparisons(labels, ladder, rows) {
         p50_ms: pairedStats(a.map((r) => r.p50_ms), b.map((r) => r.p50_ms), "ms", c + 20),
         p95_ms: pairedStats(a.map((r) => r.p95_ms), b.map((r) => r.p95_ms), "ms", c + 30),
         p99_ms: pairedStats(a.map((r) => r.p99_ms), b.map((r) => r.p99_ms), "ms", c + 40),
-        cpu_ms_per_req: pairedStats(
-          a.map((r) => r.cpu_ms_per_req ?? 0),
-          b.map((r) => r.cpu_ms_per_req ?? 0),
-          "ms/req",
-          c + 45,
-        ),
-        cpu_cores_used: pairedStats(
-          a.map((r) => r.cpu_cores_used ?? 0),
-          b.map((r) => r.cpu_cores_used ?? 0),
-          "cores",
-          c + 47,
-        ),
+        cpu_ms_per_req: a.every((r) => typeof r.cpu_ms_per_req === "number")
+          && b.every((r) => typeof r.cpu_ms_per_req === "number")
+          ? pairedStats(a.map((r) => r.cpu_ms_per_req), b.map((r) => r.cpu_ms_per_req), "ms/req", c + 45)
+          : null,
+        cpu_cores_used: a.every((r) => typeof r.cpu_cores_used === "number")
+          && b.every((r) => typeof r.cpu_cores_used === "number")
+          ? pairedStats(a.map((r) => r.cpu_cores_used), b.map((r) => r.cpu_cores_used), "cores", c + 47)
+          : null,
         peak_rss_mib: pairedStats(a.map((r) => r.peak_rss_mib), b.map((r) => r.peak_rss_mib), "MiB", c + 50),
         eligible_pairs: a.filter((r, i) => r.eligible && b[i].eligible).length,
       };
@@ -676,8 +683,8 @@ async function main() {
         : null,
       idle_cpu_lt_0_5_pct: idle.slime_native ? idle.slime_native.pass_under_0_5_pct : null,
     };
-    const gateValues = Object.values(gates).filter((v) => v !== null);
-    const allGatesPass = gateValues.every(Boolean);
+    const gateValues = Object.values(gates);
+    const allGatesPass = gateValues.every((v) => v === true);
     const report = {
       schema_version: 3,
       workload: "W5_paired_roadmap",
@@ -721,6 +728,9 @@ async function main() {
     writeFileSync(outPath, JSON.stringify(report, null, 2) + "\n");
     console.log(JSON.stringify({ verdict: report.verdict, gates, idle, paired_comparisons: comparisons }, null, 2));
     console.log(`report: ${outPath}`);
+    if (report.verdict !== "pass") {
+      process.exitCode = 1;
+    }
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

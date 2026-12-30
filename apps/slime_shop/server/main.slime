@@ -9,7 +9,7 @@
 //!
 //! Default release build links ZERO GPU, TLS, recorder, or barrier symbols.
 
-use std.http.{read_request_buffered, write_response_to_stream, HttpServerOptions, HttpServerResp, HttpError}
+use std.http.{write_response_to_stream, HttpServerResp}
 
 @copy
 struct Order {
@@ -421,7 +421,7 @@ fn init_schema(conn: DbConn, dl: u64, recovery_stop: str) -> bool uses { Db, Pro
 }
 
 fn count_receipts(conn: DbConn, dl: u64) -> i64 uses { Db } {
-    let mut count = 0i64
+    let mut count = -1i64
     match conn.prepare("SELECT COUNT(*) FROM receipts") {
         Ok(sr) => {
             match sr.query(dl) {
@@ -440,7 +440,7 @@ fn count_receipts(conn: DbConn, dl: u64) -> i64 uses { Db } {
     count
 }
 
-fn query_state_reply(conn: DbConn, dl: u64) -> HttpReply uses { Db } {
+fn query_state_reply(conn: DbConn, dl: u64) -> HttpReply uses { Db, Clock } {
     let mut ok = false
     let mut stock = 0i64
     let mut reserved = 0i64
@@ -450,10 +450,23 @@ fn query_state_reply(conn: DbConn, dl: u64) -> HttpReply uses { Db } {
             match sb.query(dl) {
                 Ok(rb) => {
                     if rb.row_count() == 1u32 {
-                        match rb.cell_i64(0u32, 0u32) { Ok(v) => { stock = v }, Err(_) => {} }
-                        match rb.cell_i64(0u32, 1u32) { Ok(v) => { reserved = v }, Err(_) => {} }
-                        match rb.cell_i64(0u32, 2u32) { Ok(v) => { ledger = v }, Err(_) => {} }
-                        ok = true
+                        let c0 = rb.cell_i64(0u32, 0u32)
+                        let c1 = rb.cell_i64(0u32, 1u32)
+                        let c2 = rb.cell_i64(0u32, 2u32)
+                        match c0 {
+                            Ok(v0) => {
+                                match c1 {
+                                    Ok(v1) => {
+                                        match c2 {
+                                            Ok(v2) => { stock = v0; reserved = v1; ledger = v2; ok = true }
+                                            Err(_) => {}
+                                        }
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            Err(_) => {}
+                        }
                     }
                     let _ = rb.free()
                 }
@@ -463,8 +476,9 @@ fn query_state_reply(conn: DbConn, dl: u64) -> HttpReply uses { Db } {
         }
         Err(_) => {}
     }
-    if !ok { return err_reply(503u32) }
+    if !ok { return err_reply(if Clock.now_ns() >= dl { 504u32 } else { 503u32 }) }
     let count = count_receipts(conn, dl)
+    if count < 0i64 { return err_reply(if Clock.now_ns() >= dl { 504u32 } else { 503u32 }) }
     let mut body = String.new()
     body.push_str("{\"stock\":")
     push_i64_dec(mut body, stock)
@@ -478,27 +492,35 @@ fn query_state_reply(conn: DbConn, dl: u64) -> HttpReply uses { Db } {
     HttpReply { status: 200u32, body: str_to_bytes(body.as_str()) }
 }
 
-fn query_order_reply(conn: DbConn, order_id: u32, dl: u64) -> HttpReply uses { Db } {
+fn query_order_reply(conn: DbConn, order_id: u32, dl: u64) -> HttpReply uses { Db, Clock } {
     let mut found = false
+    let mut db_ok = true
     let mut resp_bytes: Vec<u8> = Vec.new()
     match conn.prepare("SELECT response FROM receipts WHERE id=?") {
         Ok(sp) => {
-            let _ = sp.bind_i64(1i32, order_id.to_u64().to_i64())
-            match sp.query(dl) {
-                Ok(rp) => {
-                    if rp.row_count() == 1u32 {
-                        match rp.cell_bytes(0u32, 0u32) {
-                            Ok(b) => { resp_bytes = b; found = true }
-                            Err(_) => {}
+            match sp.bind_i64(1i32, order_id.to_u64().to_i64()) {
+                Ok(_) => {
+                    match sp.query(dl) {
+                        Ok(rp) => {
+                            if rp.row_count() == 1u32 {
+                                match rp.cell_bytes(0u32, 0u32) {
+                                    Ok(b) => { resp_bytes = b; found = true }
+                                    Err(_) => { db_ok = false }
+                                }
+                            }
+                            let _ = rp.free()
                         }
+                        Err(_) => { db_ok = false }
                     }
-                    let _ = rp.free()
                 }
-                Err(_) => {}
+                Err(_) => { db_ok = false }
             }
             let _ = sp.finalize()
         }
-        Err(_) => {}
+        Err(_) => { db_ok = false }
+    }
+    if !db_ok {
+        return err_reply(if Clock.is_expired(dl) { 504u32 } else { 503u32 })
     }
     if found {
         HttpReply { status: 200u32, body: resp_bytes }
@@ -615,6 +637,7 @@ fn apply_checkout_in_tx(
             return (false, HttpReply { status: 201u32, body: prior_resp }, String.new())
         }
         log_event("conflict", req_trace_id, tx_id, 409u32, "payload_mismatch")
+        m.rejected = m.rejected + 1u64
         return (false, err_reply(409u32), String.new())
     }
 
@@ -643,10 +666,12 @@ fn apply_checkout_in_tx(
     let qty_i64 = order.qty.to_u64().to_i64()
     if order.sku != SKU_CATALOG || qty_i64 > stock {
         log_event("conflict", req_trace_id, tx_id, 409u32, "catalog_or_stock")
+        m.rejected = m.rejected + 1u64
         return (false, err_reply(409u32), String.new())
     }
     let room = 9223372036854775807i64 - ledger
     if qty_i64 > room / PRICE_CENTS {
+        m.rejected = m.rejected + 1u64
         return (false, err_reply(409u32), String.new())
     }
 
@@ -762,51 +787,71 @@ fn route_request(
     let trace_id = m.trace_seq
 
     if chunked || has_te {
+        m.rejected = m.rejected + 1u64
         return err_reply(400u32)
     }
     if path == "/health" {
-        if method != "GET" { return err_reply(405u32) }
+        if method != "GET" { m.rejected = m.rejected + 1u64; return err_reply(405u32) }
         return HttpReply { status: 200u32, body: str_to_bytes("{\"ok\":true}") }
     }
     if path == "/ready" {
-        if method != "GET" { return err_reply(405u32) }
+        if method != "GET" { m.rejected = m.rejected + 1u64; return err_reply(405u32) }
         if stopping {
             return HttpReply { status: 503u32, body: str_to_bytes("{\"ready\":false}") }
         }
         return HttpReply { status: 200u32, body: str_to_bytes("{\"ready\":true}") }
     }
     if path == "/metrics" {
-        if method != "GET" { return err_reply(405u32) }
+        if method != "GET" { m.rejected = m.rejected + 1u64; return err_reply(405u32) }
         let mj = metrics_json(m)
         return HttpReply { status: 200u32, body: str_to_bytes(mj.as_str()) }
     }
     if path == "/state" {
-        if method != "GET" { return err_reply(405u32) }
+        if method != "GET" { m.rejected = m.rejected + 1u64; return err_reply(405u32) }
         return query_state_reply(conn, dl)
     }
     if let Some(oid) = parse_order_path_id(path) {
-        if method != "GET" { return err_reply(405u32) }
-        return query_order_reply(conn, oid, dl)
+        if method != "GET" { m.rejected = m.rejected + 1u64; return err_reply(405u32) }
+        let rep = query_order_reply(conn, oid, dl)
+        if rep.status == 404u32 { m.rejected = m.rejected + 1u64 }
+        return rep
     }
     if path != "/checkout" && path != "/orders" {
+        m.rejected = m.rejected + 1u64
         return err_reply(404u32)
     }
     if method != "POST" {
+        m.rejected = m.rejected + 1u64
         return err_reply(405u32)
     }
     let body_text = match decode_utf8_strict(body) {
         Some(t) => t,
-        None => { return err_reply(400u32) }
+        None => { m.rejected = m.rejected + 1u64; return err_reply(400u32) }
     }
     match Db.canon_json(body_text.as_str()) {
         Ok(_) => {}
-        Err(_) => { return err_reply(400u32) }
+        Err(_) => { m.rejected = m.rejected + 1u64; return err_reply(400u32) }
     }
     let order = match parse_order_strict(body) {
         Some(o) => o,
-        None => { return err_reply(400u32) }
+        None => { m.rejected = m.rejected + 1u64; return err_reply(400u32) }
     }
     execute_checkout(conn, checkout, mut stream, order, trace_id, dl, stop_stage, mut m)
+}
+
+const HTTP_ERR_INCOMPLETE: i32 = -1i32
+const HTTP_ERR_HEADER_LIMIT: i32 = -3i32
+const HTTP_ERR_BODY_LIMIT: i32 = -4i32
+
+fn send_http_reply(mut stream: TcpStream, take reply: HttpReply) uses { Net, Http, Clock } {
+    let resp = HttpServerResp {
+        status: reply.status,
+        content_type: String.from("application/json"),
+        extra_headers: String.new(),
+        body: reply.body,
+    }
+    let _ = write_response_to_stream(mut stream, resp, false, 1000u64)
+    let _ = stream.shutdown_write()
 }
 
 fn read_and_handle_conn(
@@ -820,61 +865,92 @@ fn read_and_handle_conn(
 ) uses { Db, Net, Http, Clock, Console, Process } {
     let mut stream = s
     let dl = Clock.deadline_after_ns(timeout_ns)
-    let timeout_ms = timeout_ns / 1000000u64
-    let opts = HttpServerOptions {
-        max_connections: 1u32,
-        read_timeout_ms: timeout_ms,
-        write_timeout_ms: 1000u64,
-        idle_timeout_ms: timeout_ms,
-        max_headers: MAX_HEADER_COUNT,
-        max_header_bytes: MAX_HEADER_BYTES,
-        max_body_bytes: MAX_BODY_BYTES,
-        timeout_status: 504u32,
-        keep_alive: false,
-    }
+    let max_raw = (MAX_HEADER_BYTES + MAX_BODY_BYTES + 16u32).to_usize()
     let mut buf: Vec<u8> = Vec.new()
-    match read_request_buffered(mut stream, mut buf, opts, true) {
-        Ok(pair) => {
-            let (maybe_req, _rem) = pair
-            match maybe_req {
-                Some(req) => {
-                    let has_te = req.transfer_encoding.len() > 0usize
-                    let selected = if stop_stage == "before_commit" {
-                        match Process.env("SLIME_STOP_REQUEST") {
-                            Some(id) => req.request_id.as_str() == id.as_str(),
-                            None => true,
+    let mut chunk = [0u8; 4096]
+    let mut done = false
+    while !done {
+        if Clock.is_expired(dl) {
+            m.abandoned = m.abandoned + 1u64
+            send_http_reply(mut stream, take err_reply(504u32))
+            done = true
+        } else {
+            if buf.len() > 0usize {
+                match Http.parse_request(buf.as_slice(), MAX_HEADER_COUNT, MAX_HEADER_BYTES, MAX_BODY_BYTES) {
+                    Ok(req) => {
+                        let method = req.method()
+                        let path = req.path()
+                        let body = req.body()
+                        let chunked = req.chunked()
+                        let request_id = match req.header("x-request-id") { Some(v) => v, None => String.new() }
+                        let has_te = match req.header("transfer-encoding") { Some(v) => v.len() > 0usize, None => false }
+                        let consumed = req.consumed().to_usize()
+                        let _ = req.free()
+                        if consumed > max_raw {
+                            m.rejected = m.rejected + 1u64
+                            send_http_reply(mut stream, take err_reply(413u32))
+                        } else {
+                            let selected = if stop_stage == "before_commit" {
+                                match Process.env("SLIME_STOP_REQUEST") {
+                                    Some(id) => request_id.as_str() == id.as_str(),
+                                    None => true,
+                                }
+                            } else { true }
+                            let reply = route_request(
+                                conn,
+                                checkout,
+                                mut stream,
+                                method.as_str(),
+                                path.as_str(),
+                                body.as_slice(),
+                                chunked,
+                                has_te,
+                                dl,
+                                if selected { stop_stage } else { "none" },
+                                mut m,
+                                stopping,
+                            )
+                            send_http_reply(mut stream, take reply)
                         }
-                    } else { true }
-                    let reply = route_request(
-                        conn,
-                        checkout,
-                        mut stream,
-                        req.method.as_str(),
-                        req.path.as_str(),
-                        req.body.as_slice(),
-                        req.chunked,
-                        has_te,
-                        dl,
-                        if selected { stop_stage } else { "none" },
-                        mut m,
-                        stopping,
-                    )
-                    let resp = HttpServerResp {
-                        status: reply.status,
-                        content_type: String.from("application/json"),
-                        extra_headers: String.new(),
-                        body: reply.body,
+                        done = true
                     }
-                    let _ = write_response_to_stream(mut stream, resp, false, 1000u64)
-                    let _ = stream.shutdown_write()
+                    Err(code) => {
+                        if code == HTTP_ERR_HEADER_LIMIT {
+                            m.rejected = m.rejected + 1u64
+                            send_http_reply(mut stream, take err_reply(431u32))
+                            done = true
+                        } else if code == HTTP_ERR_BODY_LIMIT || (code == HTTP_ERR_INCOMPLETE && buf.len() > max_raw) {
+                            m.rejected = m.rejected + 1u64
+                            send_http_reply(mut stream, take err_reply(413u32))
+                            done = true
+                        } else if code != HTTP_ERR_INCOMPLETE {
+                            m.rejected = m.rejected + 1u64
+                            send_http_reply(mut stream, take err_reply(400u32))
+                            done = true
+                        }
+                    }
                 }
-                None => {}
             }
-        }
-        Err(e) => {
-            match e {
-                .Timeout => { m.abandoned = m.abandoned + 1u64 }
-                _ => {}
+            if !done {
+                match stream.read(chunk.as_slice(), dl) {
+                    Ok(0usize) => { done = true }
+                    Ok(n) => {
+                        let mut k = 0usize
+                        while k < n { buf.push(chunk[k]); k = k + 1usize }
+                        if buf.len() > max_raw + 1024usize {
+                            m.rejected = m.rejected + 1u64
+                            send_http_reply(mut stream, take err_reply(413u32))
+                            done = true
+                        }
+                    }
+                    Err(e) => {
+                        if e == IoError.TimedOut {
+                            m.abandoned = m.abandoned + 1u64
+                            send_http_reply(mut stream, take err_reply(504u32))
+                        }
+                        done = true
+                    }
+                }
             }
         }
     }
@@ -978,7 +1054,10 @@ fn serve() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
             abandoned: 0u64,
             committed: 0u64,
             retried: 0u64,
-            recovered: count_receipts(conn, MAX_DL).to_u64(),
+            recovered: {
+                let rc_n = count_receipts(conn, MAX_DL)
+                if rc_n < 0i64 { 0u64 } else { rc_n.to_u64() }
+            },
             tx_seq: 0u64,
             trace_seq: 0u64,
         }
