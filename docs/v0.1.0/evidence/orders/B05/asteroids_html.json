@@ -1,0 +1,756 @@
+{
+  "artifact": "/tmp/b05/extra/ast_html/main.html",
+  "blake3": "40af0778e6cc537c482f736c21da1e605b02e203f0a322b5741a28a2660b7875",
+  "build_only_bytes": 0,
+  "class_totals": {
+    "application": 17504,
+    "asset": 4273,
+    "container_overhead": 725,
+    "debug_payload": 0,
+    "dynamic_library": 0,
+    "font": 0,
+    "host_glue": 74893,
+    "private_dependency": 0,
+    "release_runtime": 9279,
+    "shader": 16250,
+    "unassigned": 0
+  },
+  "companions": [],
+  "component_core_modules": 0,
+  "component_nested": 0,
+  "compression": {
+    "algorithm": "miniz_oxide-gzip-9",
+    "gzip_bytes": 40531,
+    "raw_bytes": 122924
+  },
+  "debug_sections": [],
+  "debug_sidecar_bytes": 0,
+  "dynamic_libs": [],
+  "embedded_assets": [],
+  "first_run_download_bytes": 0,
+  "first_run_downloads": [],
+  "format": "html_bundle",
+  "function_bytes": {
+    "GameWorld_new": 6436,
+    "__slime_bump_alloc": 146,
+    "__slime_chk_slice_32_4": 116,
+    "__slime_cr_cosf": 237,
+    "__slime_cr_sinf": 256,
+    "__slime_tbl1_try_insert": 477,
+    "__slime_tbl2_try_insert": 529,
+    "__slime_tbl_drop": 1067,
+    "app_init": 1052,
+    "app_render_pack": 1100,
+    "asteroids_tick_bullet": 56,
+    "asteroids_wrap_coord": 221,
+    "cos_poly_f64": 118,
+    "from_fixed_be": 20,
+    "mul64": 121,
+    "normalize_slice": 411,
+    "reduce_pio2_f32": 822,
+    "round_f32_fast": 109,
+    "sin_poly_f64": 121,
+    "slime_app_asteroid_count": 10,
+    "slime_app_bullet_count": 10,
+    "slime_app_dispose": 108,
+    "slime_app_init": 716,
+    "slime_app_lives": 10,
+    "slime_app_particle_count": 10,
+    "slime_app_render_count": 10,
+    "slime_app_render_pack": 9,
+    "slime_app_render_ptr": 7,
+    "slime_app_score": 10,
+    "slime_app_ship_angle": 10,
+    "slime_app_ship_x": 10,
+    "slime_app_ship_y": 10,
+    "slime_app_step": 230,
+    "slime_bf_add": 1155,
+    "slime_bf_copy": 171,
+    "slime_bf_div": 69,
+    "slime_bf_div_u64": 261,
+    "slime_bf_from_f64": 116,
+    "slime_bf_from_u64": 49,
+    "slime_bf_mul": 496,
+    "slime_bf_neg": 24,
+    "slime_bf_pi": 18,
+    "slime_bf_recip": 329,
+    "slime_bf_reduce_pio2": 1168,
+    "slime_bf_round_f32_checked": 127,
+    "slime_bf_sincos": 693,
+    "slime_bf_sub": 66,
+    "slime_bf_to_f32_exact": 476,
+    "slime_bf_zero": 73,
+    "spawn_burst": 316,
+    "step_game": 5620,
+    "trigf_slow": 574,
+    "wrap_pos": 407
+  },
+  "loader": null,
+  "primary_raw_bytes": 122924,
+  "schema_version": 1,
+  "shipped_sidecar_bytes": 0,
+  "shipped_total_bytes": 122924,
+  "source_paths": [
+    {
+      "bytes": 6436,
+      "class": "application",
+      "path": [
+        "slime_app_init",
+        "app_init",
+        "GameWorld_new"
+      ],
+      "reason": "reachable application function",
+      "root_export": "slime_app_init",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "GameWorld_new"
+    },
+    {
+      "bytes": 5620,
+      "class": "application",
+      "path": [
+        "slime_app_step",
+        "app_step",
+        "step_game"
+      ],
+      "reason": "reachable application function",
+      "root_export": "slime_app_step",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "step_game"
+    },
+    {
+      "bytes": 1168,
+      "class": "release_runtime",
+      "path": [
+        "slime_bf_reduce_pio2"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_bf_reduce_pio2",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_bf_reduce_pio2"
+    },
+    {
+      "bytes": 1155,
+      "class": "release_runtime",
+      "path": [
+        "slime_bf_add"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_bf_add",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_bf_add"
+    },
+    {
+      "bytes": 1100,
+      "class": "application",
+      "path": [
+        "slime_app_render_pack",
+        "app_render_pack"
+      ],
+      "reason": "reachable application function",
+      "root_export": "slime_app_render_pack",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "app_render_pack"
+    },
+    {
+      "bytes": 1067,
+      "class": "release_runtime",
+      "path": [
+        "__slime_tbl_drop"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_tbl_drop",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_tbl_drop"
+    },
+    {
+      "bytes": 1052,
+      "class": "application",
+      "path": [
+        "slime_app_init",
+        "app_init"
+      ],
+      "reason": "reachable application function",
+      "root_export": "slime_app_init",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "app_init"
+    },
+    {
+      "bytes": 822,
+      "class": "application",
+      "path": [
+        "reduce_pio2_f32"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "reduce_pio2_f32",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "reduce_pio2_f32"
+    },
+    {
+      "bytes": 716,
+      "class": "release_runtime",
+      "path": [
+        "slime_app_init"
+      ],
+      "reason": "runtime/capability helper reachable from entry",
+      "root_export": "slime_app_init",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_app_init"
+    },
+    {
+      "bytes": 693,
+      "class": "release_runtime",
+      "path": [
+        "slime_bf_sincos"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_bf_sincos",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_bf_sincos"
+    },
+    {
+      "bytes": 574,
+      "class": "application",
+      "path": [
+        "trigf_slow"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "trigf_slow",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "trigf_slow"
+    },
+    {
+      "bytes": 529,
+      "class": "release_runtime",
+      "path": [
+        "__slime_tbl2_try_insert"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_tbl2_try_insert",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_tbl2_try_insert"
+    },
+    {
+      "bytes": 496,
+      "class": "release_runtime",
+      "path": [
+        "slime_bf_mul"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_bf_mul",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_bf_mul"
+    },
+    {
+      "bytes": 477,
+      "class": "release_runtime",
+      "path": [
+        "__slime_tbl1_try_insert"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_tbl1_try_insert",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_tbl1_try_insert"
+    },
+    {
+      "bytes": 476,
+      "class": "release_runtime",
+      "path": [
+        "slime_bf_to_f32_exact"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_bf_to_f32_exact",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_bf_to_f32_exact"
+    },
+    {
+      "bytes": 411,
+      "class": "application",
+      "path": [
+        "normalize_slice"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "normalize_slice",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "normalize_slice"
+    },
+    {
+      "bytes": 407,
+      "class": "application",
+      "path": [
+        "asteroids_tick_bullet",
+        "wrap_pos"
+      ],
+      "reason": "reachable application function",
+      "root_export": "asteroids_tick_bullet",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "wrap_pos"
+    },
+    {
+      "bytes": 329,
+      "class": "release_runtime",
+      "path": [
+        "slime_bf_recip"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_bf_recip",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_bf_recip"
+    },
+    {
+      "bytes": 316,
+      "class": "application",
+      "path": [
+        "slime_app_step",
+        "app_step",
+        "step_game",
+        "spawn_burst"
+      ],
+      "reason": "reachable application function",
+      "root_export": "slime_app_step",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "spawn_burst"
+    },
+    {
+      "bytes": 261,
+      "class": "release_runtime",
+      "path": [
+        "slime_bf_div_u64"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_bf_div_u64",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_bf_div_u64"
+    },
+    {
+      "bytes": 256,
+      "class": "release_runtime",
+      "path": [
+        "__slime_cr_sinf"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_cr_sinf",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cr_sinf"
+    },
+    {
+      "bytes": 237,
+      "class": "release_runtime",
+      "path": [
+        "__slime_cr_cosf"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_cr_cosf",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cr_cosf"
+    },
+    {
+      "bytes": 230,
+      "class": "release_runtime",
+      "path": [
+        "slime_app_step"
+      ],
+      "reason": "runtime/capability helper reachable from entry",
+      "root_export": "slime_app_step",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_app_step"
+    },
+    {
+      "bytes": 221,
+      "class": "application",
+      "path": [
+        "asteroids_wrap_coord"
+      ],
+      "reason": "reachable application function",
+      "root_export": "asteroids_wrap_coord",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "asteroids_wrap_coord"
+    },
+    {
+      "bytes": 171,
+      "class": "release_runtime",
+      "path": [
+        "slime_bf_copy"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_bf_copy",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_bf_copy"
+    },
+    {
+      "bytes": 146,
+      "class": "release_runtime",
+      "path": [
+        "__slime_bump_alloc"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_bump_alloc",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_bump_alloc"
+    },
+    {
+      "bytes": 127,
+      "class": "release_runtime",
+      "path": [
+        "slime_bf_round_f32_checked"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_bf_round_f32_checked",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_bf_round_f32_checked"
+    },
+    {
+      "bytes": 121,
+      "class": "application",
+      "path": [
+        "mul64"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "mul64",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "mul64"
+    },
+    {
+      "bytes": 121,
+      "class": "application",
+      "path": [
+        "sin_poly_f64"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "sin_poly_f64",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "sin_poly_f64"
+    },
+    {
+      "bytes": 118,
+      "class": "application",
+      "path": [
+        "cos_poly_f64"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "cos_poly_f64",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "cos_poly_f64"
+    },
+    {
+      "bytes": 116,
+      "class": "release_runtime",
+      "path": [
+        "__slime_chk_slice_32_4"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_chk_slice_32_4",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_chk_slice_32_4"
+    },
+    {
+      "bytes": 116,
+      "class": "release_runtime",
+      "path": [
+        "slime_bf_from_f64"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_bf_from_f64",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_bf_from_f64"
+    },
+    {
+      "bytes": 109,
+      "class": "application",
+      "path": [
+        "round_f32_fast"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "round_f32_fast",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "round_f32_fast"
+    },
+    {
+      "bytes": 108,
+      "class": "release_runtime",
+      "path": [
+        "slime_app_dispose"
+      ],
+      "reason": "runtime/capability helper reachable from entry",
+      "root_export": "slime_app_dispose",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_app_dispose"
+    },
+    {
+      "bytes": 73,
+      "class": "release_runtime",
+      "path": [
+        "slime_bf_zero"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_bf_zero",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_bf_zero"
+    },
+    {
+      "bytes": 69,
+      "class": "release_runtime",
+      "path": [
+        "slime_bf_div"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_bf_div",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_bf_div"
+    },
+    {
+      "bytes": 66,
+      "class": "release_runtime",
+      "path": [
+        "slime_bf_sub"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_bf_sub",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_bf_sub"
+    },
+    {
+      "bytes": 56,
+      "class": "application",
+      "path": [
+        "asteroids_tick_bullet"
+      ],
+      "reason": "reachable application function",
+      "root_export": "asteroids_tick_bullet",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "asteroids_tick_bullet"
+    },
+    {
+      "bytes": 49,
+      "class": "release_runtime",
+      "path": [
+        "slime_bf_from_u64"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_bf_from_u64",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_bf_from_u64"
+    },
+    {
+      "bytes": 24,
+      "class": "release_runtime",
+      "path": [
+        "slime_bf_neg"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_bf_neg",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_bf_neg"
+    },
+    {
+      "bytes": 20,
+      "class": "application",
+      "path": [
+        "from_fixed_be"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "from_fixed_be",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "from_fixed_be"
+    },
+    {
+      "bytes": 18,
+      "class": "release_runtime",
+      "path": [
+        "slime_bf_pi"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_bf_pi",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_bf_pi"
+    },
+    {
+      "bytes": 10,
+      "class": "release_runtime",
+      "path": [
+        "slime_app_asteroid_count"
+      ],
+      "reason": "runtime/capability helper reachable from entry",
+      "root_export": "slime_app_asteroid_count",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_app_asteroid_count"
+    },
+    {
+      "bytes": 10,
+      "class": "release_runtime",
+      "path": [
+        "slime_app_bullet_count"
+      ],
+      "reason": "runtime/capability helper reachable from entry",
+      "root_export": "slime_app_bullet_count",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_app_bullet_count"
+    },
+    {
+      "bytes": 10,
+      "class": "release_runtime",
+      "path": [
+        "slime_app_lives"
+      ],
+      "reason": "runtime/capability helper reachable from entry",
+      "root_export": "slime_app_lives",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_app_lives"
+    },
+    {
+      "bytes": 10,
+      "class": "release_runtime",
+      "path": [
+        "slime_app_particle_count"
+      ],
+      "reason": "runtime/capability helper reachable from entry",
+      "root_export": "slime_app_particle_count",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_app_particle_count"
+    },
+    {
+      "bytes": 10,
+      "class": "release_runtime",
+      "path": [
+        "slime_app_render_count"
+      ],
+      "reason": "runtime/capability helper reachable from entry",
+      "root_export": "slime_app_render_count",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_app_render_count"
+    },
+    {
+      "bytes": 10,
+      "class": "release_runtime",
+      "path": [
+        "slime_app_score"
+      ],
+      "reason": "runtime/capability helper reachable from entry",
+      "root_export": "slime_app_score",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_app_score"
+    },
+    {
+      "bytes": 10,
+      "class": "release_runtime",
+      "path": [
+        "slime_app_ship_angle"
+      ],
+      "reason": "runtime/capability helper reachable from entry",
+      "root_export": "slime_app_ship_angle",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_app_ship_angle"
+    },
+    {
+      "bytes": 10,
+      "class": "release_runtime",
+      "path": [
+        "slime_app_ship_x"
+      ],
+      "reason": "runtime/capability helper reachable from entry",
+      "root_export": "slime_app_ship_x",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_app_ship_x"
+    },
+    {
+      "bytes": 10,
+      "class": "release_runtime",
+      "path": [
+        "slime_app_ship_y"
+      ],
+      "reason": "runtime/capability helper reachable from entry",
+      "root_export": "slime_app_ship_y",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_app_ship_y"
+    },
+    {
+      "bytes": 9,
+      "class": "release_runtime",
+      "path": [
+        "slime_app_render_pack"
+      ],
+      "reason": "runtime/capability helper reachable from entry",
+      "root_export": "slime_app_render_pack",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_app_render_pack"
+    },
+    {
+      "bytes": 7,
+      "class": "release_runtime",
+      "path": [
+        "slime_app_render_ptr"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_app_render_ptr",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_app_render_ptr"
+    }
+  ],
+  "tradeoffs": [
+    {
+      "detail": "-Oz minimizes code size (avoids aggressive loop unrolling and inlining); may trade throughput on tight loops vs --opt speed (-O3).",
+      "topic": "optimization_profile"
+    },
+    {
+      "detail": "Identical phantom generic specializations are deduplicated during lowering; LLVM/LLD ICF and shared __slime_trap paths reduce per-call overhead.",
+      "topic": "sharing_and_merging"
+    },
+    {
+      "detail": "Wasm transfers benefit strongly from gzip/brotli on repetitive bytecode and JS host glue; raw bytes remain authoritative for compile/instantiation cost.",
+      "topic": "compression"
+    }
+  ],
+  "unassigned_bytes": 0
+}

@@ -1,0 +1,87 @@
+{
+  "compiler_bytes": 44131992,
+  "targets": {
+    "dispatch": {
+      "binary_bytes": 123680,
+      "cache_bytes": 35960,
+      "check_ms": 25.78,
+      "release_build_ms": 1682.65
+    },
+    "hello": {
+      "binary_bytes": 4816,
+      "cache_bytes": 0,
+      "check_ms": 2.84,
+      "release_build_ms": 155.61
+    },
+    "order_service": {
+      "binary_bytes": 334808,
+      "cache_bytes": 199568,
+      "check_ms": 65.63,
+      "release_build_ms": 4662.8
+    },
+    "shop": {
+      "binary_bytes": 156576,
+      "cache_bytes": 57294,
+      "cache_ledger": {
+        "bytes_by_dependency_group": {
+          "application + runtime": 6213,
+          "application + runtime + std.http": 12892,
+          "runtime": 18339,
+          "runtime + std.http": 19850
+        },
+        "slots": [
+          {
+            "bytes": 2263,
+            "dependencies": "runtime",
+            "object_bytes": 5096,
+            "slot": "unit0"
+          },
+          {
+            "bytes": 6213,
+            "dependencies": "application + runtime",
+            "object_bytes": 18624,
+            "slot": "unit1"
+          },
+          {
+            "bytes": 829,
+            "dependencies": "runtime",
+            "object_bytes": 1872,
+            "slot": "unit2"
+          },
+          {
+            "bytes": 6212,
+            "dependencies": "runtime + std.http",
+            "object_bytes": 13912,
+            "slot": "unit3"
+          },
+          {
+            "bytes": 12892,
+            "dependencies": "application + runtime + std.http",
+            "object_bytes": 39920,
+            "slot": "unit4"
+          },
+          {
+            "bytes": 13638,
+            "dependencies": "runtime + std.http",
+            "object_bytes": 37608,
+            "slot": "unit5"
+          },
+          {
+            "bytes": 5522,
+            "dependencies": "runtime",
+            "object_bytes": 18504,
+            "slot": "unit6"
+          },
+          {
+            "bytes": 9725,
+            "dependencies": "runtime",
+            "object_bytes": 24792,
+            "slot": "unit7"
+          }
+        ]
+      },
+      "check_ms": 41.56,
+      "release_build_ms": 1863.93
+    }
+  }
+}

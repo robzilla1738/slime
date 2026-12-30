@@ -1,0 +1,311 @@
+{
+  "metadata": {
+    "clang": "Ubuntu clang version 23.1.8 (++20261215074230+8bd1f7f0e771-1~exp1~20261215074251.108)",
+    "compiler_bytes": 44133160,
+    "compiler_path": "/tmp/b05/target/release/slime",
+    "compiler_sha256": "c4e6db0d19cea630a3e5fab52f354dc388c565a17ca2a25fa17f476818ca5f3f",
+    "git_commit": "6194d74f724949665f67fe3d9f611d8c4ead8ce6",
+    "machine": "x86_64",
+    "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "wasm_ld": "Ubuntu LLD 23.1.8"
+  },
+  "targets": {
+    "native": {
+      "minimum": {
+        "blake3": "570d9134006cb7b7dc30c1ad199f16b67f92c5df7b214f6eddfc4abfc3f6eb46",
+        "class_totals": {
+          "application": 0,
+          "asset": 59,
+          "container_overhead": 4515,
+          "debug_payload": 0,
+          "dynamic_library": 0,
+          "font": 0,
+          "host_glue": 28,
+          "private_dependency": 0,
+          "release_runtime": 0,
+          "shader": 0,
+          "unassigned": 310
+        },
+        "dynamic_libs": [
+          "libm.so.6",
+          "libc.so.6"
+        ],
+        "gzip_bytes": 1679,
+        "loader": "/lib64/ld-linux-x86-64.so.2",
+        "primary_bytes": 4912,
+        "sample_paths": [],
+        "sha256": "79f301e3453826f1a17419477f932767337ba777d90bd43d3dd4717885700841",
+        "shipped_total_bytes": 4912,
+        "source_paths_count": 0,
+        "specializations_count": 0
+      },
+      "reachable_generic": {
+        "blake3": "35a43e99daf16a141a9b91f1d4509a5c71d8cf814e95bf0717460caa74373252",
+        "class_totals": {
+          "application": 0,
+          "asset": 110,
+          "container_overhead": 4512,
+          "debug_payload": 0,
+          "dynamic_library": 0,
+          "font": 0,
+          "host_glue": 28,
+          "private_dependency": 0,
+          "release_runtime": 0,
+          "shader": 0,
+          "unassigned": 342
+        },
+        "dynamic_libs": [
+          "libm.so.6",
+          "libc.so.6"
+        ],
+        "gzip_bytes": 1719,
+        "loader": "/lib64/ld-linux-x86-64.so.2",
+        "primary_bytes": 4992,
+        "sample_paths": [],
+        "sha256": "57ccf19215657210a4372d72c3fd46975052fb50be89762a23d648d0dbeb6880",
+        "shipped_total_bytes": 4992,
+        "source_paths_count": 0,
+        "specializations_count": 1
+      },
+      "reachable_provider": {
+        "blake3": "0945570a66e5cf310e009deb7320b682a62b48e71af30028edc1b07fd247cf50",
+        "class_totals": {
+          "application": 0,
+          "asset": 59,
+          "container_overhead": 4511,
+          "debug_payload": 0,
+          "dynamic_library": 0,
+          "font": 0,
+          "host_glue": 28,
+          "private_dependency": 0,
+          "release_runtime": 0,
+          "shader": 0,
+          "unassigned": 330
+        },
+        "dynamic_libs": [
+          "libm.so.6",
+          "libc.so.6"
+        ],
+        "gzip_bytes": 1699,
+        "loader": "/lib64/ld-linux-x86-64.so.2",
+        "primary_bytes": 4928,
+        "sample_paths": [],
+        "sha256": "961031094c031f7d517e38e64456660e5ba1d1598791c4b5935cfe011dff965d",
+        "shipped_total_bytes": 4928,
+        "source_paths_count": 0,
+        "specializations_count": 0
+      },
+      "speed_vs_size_provider": {
+        "delta_bytes": 16,
+        "delta_gzip": -5,
+        "size_opt_bytes": 4928,
+        "size_opt_gzip": 1699,
+        "speed_opt_bytes": 4944,
+        "speed_opt_gzip": 1694
+      },
+      "unused_large_asset": {
+        "blake3": "570d9134006cb7b7dc30c1ad199f16b67f92c5df7b214f6eddfc4abfc3f6eb46",
+        "class_totals": {
+          "application": 0,
+          "asset": 59,
+          "container_overhead": 4515,
+          "debug_payload": 0,
+          "dynamic_library": 0,
+          "font": 0,
+          "host_glue": 28,
+          "private_dependency": 0,
+          "release_runtime": 0,
+          "shader": 0,
+          "unassigned": 310
+        },
+        "dynamic_libs": [
+          "libm.so.6",
+          "libc.so.6"
+        ],
+        "gzip_bytes": 1679,
+        "loader": "/lib64/ld-linux-x86-64.so.2",
+        "primary_bytes": 4912,
+        "sample_paths": [],
+        "sha256": "79f301e3453826f1a17419477f932767337ba777d90bd43d3dd4717885700841",
+        "shipped_total_bytes": 4912,
+        "source_paths_count": 0,
+        "specializations_count": 0
+      }
+    },
+    "web": {
+      "minimum": {
+        "blake3": "f7fa49377e12364f6c74f4a799ed61e2f5c72e73f25a51a240402ad8b98aa841",
+        "class_totals": {
+          "application": 5,
+          "asset": 0,
+          "container_overhead": 76,
+          "debug_payload": 0,
+          "dynamic_library": 0,
+          "font": 0,
+          "host_glue": 0,
+          "private_dependency": 0,
+          "release_runtime": 0,
+          "shader": 0,
+          "unassigned": 0
+        },
+        "dynamic_libs": [],
+        "gzip_bytes": 94,
+        "loader": null,
+        "primary_bytes": 81,
+        "sample_paths": [
+          {
+            "bytes": 5,
+            "class": "application",
+            "path": [
+              "run"
+            ],
+            "reason": "reachable application function",
+            "root_export": "run",
+            "specialization_args": [],
+            "specialization_template": null,
+            "symbol": "run"
+          }
+        ],
+        "sha256": "6ba20a91a2593ce62b751b038e86d8fe3b5a2dfa9de993e5f37e5fc664c8f5e0",
+        "shipped_total_bytes": 81,
+        "source_paths_count": 1,
+        "specializations_count": 0
+      },
+      "reachable_generic": {
+        "blake3": "e7b0f302c1d944c3f4178942b085044cbdf9b3396ec9071cc07ea5dfd5744a8f",
+        "class_totals": {
+          "application": 69,
+          "asset": 0,
+          "container_overhead": 76,
+          "debug_payload": 0,
+          "dynamic_library": 0,
+          "font": 0,
+          "host_glue": 0,
+          "private_dependency": 0,
+          "release_runtime": 0,
+          "shader": 0,
+          "unassigned": 0
+        },
+        "dynamic_libs": [],
+        "gzip_bytes": 143,
+        "loader": null,
+        "primary_bytes": 145,
+        "sample_paths": [
+          {
+            "bytes": 69,
+            "class": "application",
+            "path": [
+              "run"
+            ],
+            "reason": "reachable application function",
+            "root_export": "run",
+            "specialization_args": [],
+            "specialization_template": null,
+            "symbol": "run"
+          }
+        ],
+        "sha256": "1d4e9a6de7e94d22d58e36be8e7ca02581231d90ea3c3521b0bdaaa357513e09",
+        "shipped_total_bytes": 145,
+        "source_paths_count": 1,
+        "specializations_count": 1
+      },
+      "reachable_provider": {
+        "blake3": "3b8b28cb3c5bb93539c216748a99e8dbbde01f5511dc361315307674be501be0",
+        "class_totals": {
+          "application": 104,
+          "asset": 0,
+          "container_overhead": 89,
+          "debug_payload": 0,
+          "dynamic_library": 0,
+          "font": 0,
+          "host_glue": 0,
+          "private_dependency": 0,
+          "release_runtime": 61,
+          "shader": 0,
+          "unassigned": 0
+        },
+        "dynamic_libs": [],
+        "gzip_bytes": 228,
+        "loader": null,
+        "primary_bytes": 254,
+        "sample_paths": [
+          {
+            "bytes": 104,
+            "class": "application",
+            "path": [
+              "run"
+            ],
+            "reason": "reachable application function",
+            "root_export": "run",
+            "specialization_args": [],
+            "specialization_template": null,
+            "symbol": "run"
+          },
+          {
+            "bytes": 61,
+            "class": "release_runtime",
+            "path": [
+              "__slime_chk_slice_4_4"
+            ],
+            "reason": "linked runtime/capability symbol",
+            "root_export": "__slime_chk_slice_4_4",
+            "specialization_args": [],
+            "specialization_template": null,
+            "symbol": "__slime_chk_slice_4_4"
+          }
+        ],
+        "sha256": "58744dce9bd6a42b8e5328ebc3521168990a858f766a56c27bd441c25b36c57d",
+        "shipped_total_bytes": 254,
+        "source_paths_count": 2,
+        "specializations_count": 0
+      },
+      "speed_vs_size_provider": {
+        "delta_bytes": 0,
+        "delta_gzip": 0,
+        "size_opt_bytes": 254,
+        "size_opt_gzip": 228,
+        "speed_opt_bytes": 254,
+        "speed_opt_gzip": 228
+      },
+      "unused_large_asset": {
+        "blake3": "f7fa49377e12364f6c74f4a799ed61e2f5c72e73f25a51a240402ad8b98aa841",
+        "class_totals": {
+          "application": 5,
+          "asset": 0,
+          "container_overhead": 76,
+          "debug_payload": 0,
+          "dynamic_library": 0,
+          "font": 0,
+          "host_glue": 0,
+          "private_dependency": 0,
+          "release_runtime": 0,
+          "shader": 0,
+          "unassigned": 0
+        },
+        "dynamic_libs": [],
+        "gzip_bytes": 94,
+        "loader": null,
+        "primary_bytes": 81,
+        "sample_paths": [
+          {
+            "bytes": 5,
+            "class": "application",
+            "path": [
+              "run"
+            ],
+            "reason": "reachable application function",
+            "root_export": "run",
+            "specialization_args": [],
+            "specialization_template": null,
+            "symbol": "run"
+          }
+        ],
+        "sha256": "6ba20a91a2593ce62b751b038e86d8fe3b5a2dfa9de993e5f37e5fc664c8f5e0",
+        "shipped_total_bytes": 81,
+        "source_paths_count": 1,
+        "specializations_count": 0
+      }
+    }
+  }
+}

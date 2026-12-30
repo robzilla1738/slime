@@ -1,0 +1,1062 @@
+{
+  "apps": [
+    {
+      "class_totals": {
+        "application": 0,
+        "asset": 7119,
+        "container_overhead": 25694,
+        "debug_payload": 0,
+        "dynamic_library": 0,
+        "font": 0,
+        "host_glue": 28,
+        "private_dependency": 0,
+        "release_runtime": 0,
+        "shader": 0,
+        "unassigned": 70071
+      },
+      "dynamic_libs": [
+        "libm.so.6",
+        "libsqlite3.so.0",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "gzip_bytes": 51743,
+      "loader": "/lib64/ld-linux-x86-64.so.2",
+      "name": "dispatch",
+      "ok": true,
+      "path": "apps/dispatch/server/dispatch.slime",
+      "raw_bytes": 102912,
+      "target": "native",
+      "unassigned_bytes": 70071
+    },
+    {
+      "class_totals": {
+        "application": 0,
+        "asset": 11620,
+        "container_overhead": 26232,
+        "debug_payload": 0,
+        "dynamic_library": 0,
+        "font": 0,
+        "host_glue": 28,
+        "private_dependency": 0,
+        "release_runtime": 0,
+        "shader": 0,
+        "unassigned": 93592
+      },
+      "dynamic_libs": [
+        "libm.so.6",
+        "libsqlite3.so.0",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "gzip_bytes": 62905,
+      "loader": "/lib64/ld-linux-x86-64.so.2",
+      "name": "shop",
+      "ok": true,
+      "path": "apps/slime_shop/server/main.slime",
+      "raw_bytes": 131472,
+      "target": "native",
+      "unassigned_bytes": 93592
+    },
+    {
+      "class_totals": {
+        "application": 0,
+        "asset": 7919,
+        "container_overhead": 42147,
+        "debug_payload": 0,
+        "dynamic_library": 0,
+        "font": 0,
+        "host_glue": 28,
+        "private_dependency": 0,
+        "release_runtime": 0,
+        "shader": 0,
+        "unassigned": 240498
+      },
+      "dynamic_libs": [
+        "libm.so.6",
+        "libsqlite3.so.0",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "gzip_bytes": 135687,
+      "loader": "/lib64/ld-linux-x86-64.so.2",
+      "name": "order_service",
+      "ok": true,
+      "path": "apps/order_service/slime_native/src/main.slime",
+      "raw_bytes": 290592,
+      "target": "native",
+      "unassigned_bytes": 240498
+    },
+    {
+      "class_totals": {
+        "application": 27276,
+        "asset": 34,
+        "container_overhead": 738,
+        "debug_payload": 0,
+        "dynamic_library": 0,
+        "font": 0,
+        "host_glue": 0,
+        "private_dependency": 0,
+        "release_runtime": 380,
+        "shader": 0,
+        "unassigned": 0
+      },
+      "dynamic_libs": [],
+      "gzip_bytes": 10800,
+      "loader": null,
+      "name": "lens_core",
+      "ok": true,
+      "path": "packages/lens_core/src/lib.slime",
+      "raw_bytes": 28428,
+      "target": "web",
+      "unassigned_bytes": 0
+    },
+    {
+      "class_totals": {
+        "application": 545,
+        "asset": 11,
+        "container_overhead": 178,
+        "debug_payload": 0,
+        "dynamic_library": 0,
+        "font": 0,
+        "host_glue": 0,
+        "private_dependency": 0,
+        "release_runtime": 0,
+        "shader": 0,
+        "unassigned": 0
+      },
+      "dynamic_libs": [],
+      "gzip_bytes": 448,
+      "loader": null,
+      "name": "order_policy",
+      "ok": true,
+      "path": "packages/order_policy/src/lib.slime",
+      "raw_bytes": 734,
+      "target": "web",
+      "unassigned_bytes": 0
+    },
+    {
+      "class_totals": {
+        "application": 17504,
+        "asset": 4273,
+        "container_overhead": 725,
+        "debug_payload": 0,
+        "dynamic_library": 0,
+        "font": 0,
+        "host_glue": 0,
+        "private_dependency": 0,
+        "release_runtime": 9279,
+        "shader": 14583,
+        "unassigned": 0
+      },
+      "dynamic_libs": [],
+      "gzip_bytes": 17053,
+      "loader": null,
+      "name": "slime_asteroids",
+      "ok": true,
+      "path": "apps/slime_asteroids/main.slime",
+      "raw_bytes": 29432,
+      "target": "web",
+      "unassigned_bytes": 0
+    },
+    {
+      "class_totals": {
+        "application": 5706,
+        "asset": 6601,
+        "container_overhead": 343,
+        "debug_payload": 0,
+        "dynamic_library": 0,
+        "font": 0,
+        "host_glue": 0,
+        "private_dependency": 0,
+        "release_runtime": 9369,
+        "shader": 0,
+        "unassigned": 0
+      },
+      "dynamic_libs": [],
+      "gzip_bytes": 13634,
+      "loader": null,
+      "name": "slime_synth",
+      "ok": true,
+      "path": "apps/slime_synth/main.slime",
+      "raw_bytes": 22019,
+      "target": "web",
+      "unassigned_bytes": 0
+    }
+  ],
+  "examples": [
+    {
+      "path": "examples/01_hello_math.slime",
+      "web": {
+        "gzip_bytes": 743,
+        "ok": true,
+        "raw_bytes": 1290,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "path": "examples/02_particle_arena.slime",
+      "web": {
+        "gzip_bytes": 2903,
+        "ok": true,
+        "raw_bytes": 7219,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "path": "examples/03_audio_synth.slime",
+      "web": {
+        "gzip_bytes": 7561,
+        "ok": true,
+        "raw_bytes": 13403,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "path": "examples/05_web_physics_lib.slime",
+      "web": {
+        "gzip_bytes": 1020,
+        "ok": true,
+        "raw_bytes": 1774,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "path": "examples/06_indexed_mesh.slime",
+      "web": {
+        "gzip_bytes": 680,
+        "ok": true,
+        "raw_bytes": 1626,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "path": "examples/07_cpu_gpu.slime",
+      "web": {
+        "gzip_bytes": 150,
+        "ok": true,
+        "raw_bytes": 149,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "path": "examples/v007_single_file_server.slime",
+      "web": {
+        "gzip_bytes": 113,
+        "ok": true,
+        "raw_bytes": 101,
+        "unassigned_bytes": 0
+      }
+    }
+  ],
+  "hello": {
+    "native": {
+      "cap_bytes": 14504,
+      "class_totals": {
+        "application": 0,
+        "asset": 12,
+        "container_overhead": 4498,
+        "debug_payload": 0,
+        "dynamic_library": 0,
+        "font": 0,
+        "host_glue": 28,
+        "private_dependency": 0,
+        "release_runtime": 0,
+        "shader": 0,
+        "unassigned": 278
+      },
+      "dynamic_libs": [
+        "libm.so.6",
+        "libc.so.6"
+      ],
+      "gzip_bytes": 1633,
+      "loader": "/lib64/ld-linux-x86-64.so.2",
+      "passed": true,
+      "raw_bytes": 4816
+    },
+    "web": {
+      "cap_bytes": 181,
+      "class_totals": {
+        "application": 10,
+        "asset": 0,
+        "container_overhead": 83,
+        "debug_payload": 0,
+        "dynamic_library": 0,
+        "font": 0,
+        "host_glue": 0,
+        "private_dependency": 0,
+        "release_runtime": 0,
+        "shader": 0,
+        "unassigned": 0
+      },
+      "dynamic_libs": [],
+      "gzip_bytes": 100,
+      "loader": null,
+      "passed": true,
+      "raw_bytes": 93
+    }
+  },
+  "metadata": {
+    "clang": "Ubuntu clang version 23.1.8 (++20261215074230+8bd1f7f0e771-1~exp1~20261215074251.108)",
+    "compiler_bytes": 44132136,
+    "compiler_path": "/tmp/b05/target/release/slime",
+    "compiler_sha256": "d4447837d77c9deecd910d9e468c43e826ff27383ab4dc91cd1565f382f4f412",
+    "git_commit": "6194d74f724949665f67fe3d9f611d8c4ead8ce6",
+    "machine": "x86_64",
+    "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "wasm_ld": "Ubuntu LLD 23.1.8"
+  },
+  "samples": [
+    {
+      "name": "s01_hello",
+      "native": {
+        "gzip_bytes": 1636,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 278
+      },
+      "web": {
+        "gzip_bytes": 100,
+        "ok": true,
+        "raw_bytes": 93,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s02_const_i32",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 101,
+        "ok": true,
+        "raw_bytes": 93,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s03_add_param",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 118,
+        "ok": true,
+        "raw_bytes": 106,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s04_mul_sub",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 148,
+        "ok": true,
+        "raw_bytes": 145,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s05_i64_arith",
+      "native": {
+        "gzip_bytes": 1635,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 254,
+        "ok": true,
+        "raw_bytes": 324,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s06_u32_hash",
+      "native": {
+        "gzip_bytes": 1636,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 115,
+        "ok": true,
+        "raw_bytes": 92,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s07_u64_mix",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 117,
+        "ok": true,
+        "raw_bytes": 94,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s08_bool_logic",
+      "native": {
+        "gzip_bytes": 1639,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 129,
+        "ok": true,
+        "raw_bytes": 128,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s09_if_chain",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 102,
+        "ok": true,
+        "raw_bytes": 88,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s10_while_sum",
+      "native": {
+        "gzip_bytes": 1638,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 236,
+        "ok": true,
+        "raw_bytes": 316,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s11_for_range",
+      "native": {
+        "gzip_bytes": 1638,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 235,
+        "ok": true,
+        "raw_bytes": 316,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s12_nested_loop",
+      "native": {
+        "gzip_bytes": 1636,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 175,
+        "ok": true,
+        "raw_bytes": 205,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s13_bit_ops",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 98,
+        "ok": true,
+        "raw_bytes": 86,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s14_abs_i32",
+      "native": {
+        "gzip_bytes": 1636,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 133,
+        "ok": true,
+        "raw_bytes": 121,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s15_min_max",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 102,
+        "ok": true,
+        "raw_bytes": 88,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s16_fib_iter",
+      "native": {
+        "gzip_bytes": 1636,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 230,
+        "ok": true,
+        "raw_bytes": 286,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s17_fib_rec",
+      "native": {
+        "gzip_bytes": 2027,
+        "ok": true,
+        "raw_bytes": 5576,
+        "unassigned_bytes": 529
+      },
+      "web": {
+        "gzip_bytes": 169,
+        "ok": true,
+        "raw_bytes": 188,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s18_gcd",
+      "native": {
+        "gzip_bytes": 1653,
+        "ok": true,
+        "raw_bytes": 4848,
+        "unassigned_bytes": 310
+      },
+      "web": {
+        "gzip_bytes": 145,
+        "ok": true,
+        "raw_bytes": 147,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s19_collatz_steps",
+      "native": {
+        "gzip_bytes": 1872,
+        "ok": true,
+        "raw_bytes": 5312,
+        "unassigned_bytes": 397
+      },
+      "web": {
+        "gzip_bytes": 183,
+        "ok": true,
+        "raw_bytes": 208,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s20_f32_lerp",
+      "native": {
+        "gzip_bytes": 1635,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 145,
+        "ok": true,
+        "raw_bytes": 165,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s21_f64_poly",
+      "native": {
+        "gzip_bytes": 1640,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 181,
+        "ok": true,
+        "raw_bytes": 322,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s22_f32_clamp",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 111,
+        "ok": true,
+        "raw_bytes": 97,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s23_struct_pair",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 134,
+        "ok": true,
+        "raw_bytes": 138,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s24_struct_vec3",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 152,
+        "ok": true,
+        "raw_bytes": 193,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s25_struct_nested",
+      "native": {
+        "gzip_bytes": 1636,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 126,
+        "ok": true,
+        "raw_bytes": 113,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s26_enum_unit",
+      "native": {
+        "gzip_bytes": 1636,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 95,
+        "ok": true,
+        "raw_bytes": 82,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s27_enum_payload",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 118,
+        "ok": true,
+        "raw_bytes": 106,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s28_option_match",
+      "native": {
+        "gzip_bytes": 1636,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 101,
+        "ok": true,
+        "raw_bytes": 87,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s29_result_ok_err",
+      "native": {
+        "gzip_bytes": 1638,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 134,
+        "ok": true,
+        "raw_bytes": 128,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s30_result_try",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 151,
+        "ok": true,
+        "raw_bytes": 162,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s31_tuple_swap",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 150,
+        "ok": true,
+        "raw_bytes": 150,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s32_tuple_triple",
+      "native": {
+        "gzip_bytes": 1638,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 149,
+        "ok": true,
+        "raw_bytes": 194,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s33_generic_id",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 92,
+        "ok": true,
+        "raw_bytes": 79,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s34_generic_phantom",
+      "native": {
+        "gzip_bytes": 1636,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 146,
+        "ok": true,
+        "raw_bytes": 168,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s35_generic_ord",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 109,
+        "ok": true,
+        "raw_bytes": 97,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s36_generic_pair",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 133,
+        "ok": true,
+        "raw_bytes": 138,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s37_trait_impl",
+      "native": {
+        "gzip_bytes": 1636,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 133,
+        "ok": true,
+        "raw_bytes": 117,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s38_closure_local",
+      "native": {
+        "gzip_bytes": 1638,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 118,
+        "ok": true,
+        "raw_bytes": 106,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s39_match_guard",
+      "native": {
+        "gzip_bytes": 1638,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 134,
+        "ok": true,
+        "raw_bytes": 127,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s40_array_sum",
+      "native": {
+        "gzip_bytes": 1638,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 166,
+        "ok": true,
+        "raw_bytes": 252,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s41_array_mut",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 119,
+        "ok": true,
+        "raw_bytes": 106,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s42_helper_chain",
+      "native": {
+        "gzip_bytes": 1636,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 145,
+        "ok": true,
+        "raw_bytes": 164,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s43_wrapping_add",
+      "native": {
+        "gzip_bytes": 1635,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 96,
+        "ok": true,
+        "raw_bytes": 83,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s44_checked_div",
+      "native": {
+        "gzip_bytes": 1635,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 147,
+        "ok": true,
+        "raw_bytes": 153,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s45_assert_live",
+      "native": {
+        "gzip_bytes": 1636,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 132,
+        "ok": true,
+        "raw_bytes": 127,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s46_dead_helper",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 119,
+        "ok": true,
+        "raw_bytes": 106,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s47_dead_generic",
+      "native": {
+        "gzip_bytes": 1639,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 118,
+        "ok": true,
+        "raw_bytes": 106,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s48_multi_export",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 140,
+        "ok": true,
+        "raw_bytes": 146,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s49_switch_heavy",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 130,
+        "ok": true,
+        "raw_bytes": 122,
+        "unassigned_bytes": 0
+      }
+    },
+    {
+      "name": "s50_const_fold_guard",
+      "native": {
+        "gzip_bytes": 1637,
+        "ok": true,
+        "raw_bytes": 4816,
+        "unassigned_bytes": 285
+      },
+      "web": {
+        "gzip_bytes": 146,
+        "ok": true,
+        "raw_bytes": 145,
+        "unassigned_bytes": 0
+      }
+    }
+  ]
+}

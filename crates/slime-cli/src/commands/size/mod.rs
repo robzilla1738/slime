@@ -12,13 +12,30 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
                                                  Inspect decimal bytes, ledger, or build diff"## },
         HelpBlock { order: 87, text: r##"  size --asset FILE|- [--budget-bytes N] [--gzip-budget-bytes N] [--json]
                                                  Measure complete files using portable level-9 gzip"## },
-        HelpBlock { order: 89, text: r##"  size <binary> --why [--source FILE] [--target native|web] [--json]"## },
+        HelpBlock { order: 89, text: r##"  size <binary> --why [--source FILE] [--target native|web] [--json]
+  size <binary> --attribution [--source FILE] [--bundle-dir DIR] [--manifest FILE]
+                [--target native|web|component] [--opt size|speed] [--json]
+                                                 Reconcile all shipped bytes, paths, and tradeoffs
+  size <binary> --diff-causes OLD [--source FILE] [--old-source FILE]
+                [--bundle-dir DIR] [--old-bundle-dir DIR] [--markdown]
+                [--max-growth-bytes N] [--max-growth-pct P] [--json]
+                                                 Show PR size delta grouped by ownership cause"## },
     ],
     options: &[
         OptionSpec { flags: &[r##"--asset"##], value: None, help: r##"Measure a complete file instead of a binary"## },
         OptionSpec { flags: &[r##"--why"##], value: None, help: r##"Explain artifact size"## },
-        OptionSpec { flags: &[r##"--source"##], value: Some(r##"FILE"##), help: r##"Source file for --why"## },
-        OptionSpec { flags: &[r##"--target"##], value: Some(r##"native|web"##), help: r##"Target for --why"## },
+        OptionSpec { flags: &[r##"--attribution"##], value: None, help: r##"Emit byte-level ownership attribution"## },
+        OptionSpec { flags: &[r##"--diff-causes"##], value: Some(r##"OLD"##), help: r##"Compare ownership causes against baseline artifact or JSON"## },
+        OptionSpec { flags: &[r##"--source"##], value: Some(r##"FILE"##), help: r##"Source file for --why, --attribution, or --diff-causes"## },
+        OptionSpec { flags: &[r##"--old-source"##], value: Some(r##"FILE"##), help: r##"Baseline source file for --diff-causes"## },
+        OptionSpec { flags: &[r##"--bundle-dir"##], value: Some(r##"DIR"##), help: r##"Companion shipment directory for --attribution or --diff-causes"## },
+        OptionSpec { flags: &[r##"--old-bundle-dir"##], value: Some(r##"DIR"##), help: r##"Baseline companion directory for --diff-causes"## },
+        OptionSpec { flags: &[r##"--manifest"##], value: Some(r##"FILE"##), help: r##"JSON manifest listing first-run downloads"## },
+        OptionSpec { flags: &[r##"--opt"##], value: Some(r##"size|speed"##), help: r##"Optimization profile label for tradeoff notes"## },
+        OptionSpec { flags: &[r##"--markdown"##], value: None, help: r##"Render PR-ready Markdown cause diff"## },
+        OptionSpec { flags: &[r##"--max-growth-bytes"##], value: Some(r##"N"##), help: r##"Fail --diff-causes if shipped delta exceeds N bytes"## },
+        OptionSpec { flags: &[r##"--max-growth-pct"##], value: Some(r##"P"##), help: r##"Fail --diff-causes if shipped delta exceeds P percent"## },
+        OptionSpec { flags: &[r##"--target"##], value: Some(r##"native|web"##), help: r##"Target for --why or --attribution"## },
         OptionSpec { flags: &[r##"--ledger"##], value: None, help: r##"Emit machine-readable ByteLedger"## },
         OptionSpec { flags: &[r##"--diff"##], value: Some(r##"OLD"##), help: r##"Compare against baseline binary"## },
         OptionSpec { flags: &[r##"--budget-bytes"##], value: Some(r##"N"##), help: r##"Strict raw byte budget"## },
@@ -116,7 +133,17 @@ fn parse_size(args: &[String]) -> Result<SizeArgs, String> {
     let mut asset = false;
     let mut binary = None;
     let mut why = false;
+    let mut attribution = false;
+    let mut diff_causes = None;
     let mut source = None;
+    let mut old_source = None;
+    let mut bundle_dir = None;
+    let mut old_bundle_dir = None;
+    let mut manifest = None;
+    let mut opt = None;
+    let mut markdown = false;
+    let mut max_growth_bytes = None;
+    let mut max_growth_pct = None;
     let mut target = None;
     let mut ledger = false;
     let mut diff = None;
@@ -131,7 +158,26 @@ fn parse_size(args: &[String]) -> Result<SizeArgs, String> {
             "--asset" if !asset => asset = true,
             "-" if binary.is_none() => binary = Some("-".into()),
             "--why" => why=true,
+            "--attribution" => attribution = true,
+            "--diff-causes" => diff_causes = Some(next_arg(args, &mut i, "--diff-causes")?),
             "--source" => source=Some(next_arg(args,&mut i,"--source")?),
+            "--old-source" => old_source = Some(next_arg(args, &mut i, "--old-source")?),
+            "--bundle-dir" => bundle_dir = Some(next_arg(args, &mut i, "--bundle-dir")?),
+            "--old-bundle-dir" => old_bundle_dir = Some(next_arg(args, &mut i, "--old-bundle-dir")?),
+            "--manifest" => manifest = Some(next_arg(args, &mut i, "--manifest")?),
+            "--opt" => opt = Some(next_arg(args, &mut i, "--opt")?),
+            "--markdown" => markdown = true,
+            "--max-growth-bytes" => {
+                let raw = next_arg(args, &mut i, "--max-growth-bytes")?;
+                let parsed = raw
+                    .parse::<i64>()
+                    .map_err(|_| format!("invalid integer `{raw}` for --max-growth-bytes"))?;
+                max_growth_bytes = Some(parsed);
+            }
+            "--max-growth-pct" => {
+                let raw = next_arg(args, &mut i, "--max-growth-pct")?;
+                max_growth_pct = Some(parse_non_neg_f64(&raw, "--max-growth-pct")?);
+            }
             "--target" => target=Some(next_arg(args,&mut i,"--target")?),
             "--ledger" => ledger = true,
             "--diff" => diff = Some(next_arg(args, &mut i, "--diff")?),
@@ -163,8 +209,11 @@ fn parse_size(args: &[String]) -> Result<SizeArgs, String> {
         i += 1;
     }
     if asset {
-        if why || ledger || diff.is_some() || source.is_some() || target.is_some()
-            || budget_kb.is_some() || gzip_budget_kb.is_some() {
+        if why || attribution || diff_causes.is_some() || ledger || diff.is_some()
+            || source.is_some() || old_source.is_some() || bundle_dir.is_some()
+            || old_bundle_dir.is_some() || manifest.is_some() || opt.is_some()
+            || markdown || max_growth_bytes.is_some() || max_growth_pct.is_some()
+            || target.is_some() || budget_kb.is_some() || gzip_budget_kb.is_some() {
             return Err("--asset accepts only byte budgets and --json".into());
         }
         return Ok(SizeArgs::Asset {
@@ -177,13 +226,54 @@ fn parse_size(args: &[String]) -> Result<SizeArgs, String> {
     if binary.as_deref() == Some("-") {
         return Err("stdin requires --asset".into());
     }
+    if attribution {
+        if why || diff_causes.is_some() || ledger || diff.is_some()
+            || budget_bytes.is_some() || gzip_budget_bytes.is_some()
+            || budget_kb.is_some() || gzip_budget_kb.is_some()
+            || old_source.is_some() || old_bundle_dir.is_some()
+            || markdown || max_growth_bytes.is_some() || max_growth_pct.is_some() {
+            return Err("use --attribution separately from --why, --diff-causes, ledger, diff and budget checks".into());
+        }
+        return Ok(SizeArgs::Attribution {
+            binary: binary.ok_or("missing binary for --attribution")?,
+            source,
+            bundle_dir,
+            manifest,
+            target,
+            opt,
+            json,
+        });
+    }
+    if let Some(old) = diff_causes {
+        if why || ledger || diff.is_some() || manifest.is_some() || opt.is_some()
+            || target.is_some() || budget_bytes.is_some() || gzip_budget_bytes.is_some()
+            || budget_kb.is_some() || gzip_budget_kb.is_some() {
+            return Err("use --diff-causes separately from --why, ledger, diff and legacy budget checks".into());
+        }
+        return Ok(SizeArgs::DiffCauses {
+            binary: binary.ok_or("missing binary for --diff-causes")?,
+            old,
+            source,
+            old_source,
+            bundle_dir,
+            old_bundle_dir,
+            markdown,
+            max_growth_bytes,
+            max_growth_pct,
+            json,
+        });
+    }
     if why {
         if ledger || diff.is_some() || budget_bytes.is_some() || gzip_budget_bytes.is_some() || budget_kb.is_some() || gzip_budget_kb.is_some() {
             return Err("use --why separately from ledger, diff and budget checks".into());
         }
         return Ok(SizeArgs::Why { binary: binary.ok_or("missing binary")?, source, target, json });
     }
-    if source.is_some() || target.is_some() {return Err("--source and --target require --why".into());}
+    if source.is_some() || target.is_some() || old_source.is_some()
+        || bundle_dir.is_some() || old_bundle_dir.is_some() || manifest.is_some()
+        || opt.is_some() || markdown || max_growth_bytes.is_some() || max_growth_pct.is_some() {
+        return Err("--source, --target, --bundle-dir, --manifest, --opt, --markdown and growth flags require --why, --attribution or --diff-causes".into());
+    }
     Ok(SizeArgs::Size {
         binary: binary.ok_or_else(|| "missing <binary> for `slime size`".to_owned())?,
         ledger,
@@ -199,6 +289,15 @@ fn parse_size(args: &[String]) -> Result<SizeArgs, String> {
 enum SizeArgs {
     Asset { path: String, raw_limit: Option<u64>, gzip_limit: Option<u64>, json: bool },
     Why { binary: String, source: Option<String>, target: Option<String>, json: bool },
+    Attribution {
+        binary: String, source: Option<String>, bundle_dir: Option<String>,
+        manifest: Option<String>, target: Option<String>, opt: Option<String>, json: bool,
+    },
+    DiffCauses {
+        binary: String, old: String, source: Option<String>, old_source: Option<String>,
+        bundle_dir: Option<String>, old_bundle_dir: Option<String>, markdown: bool,
+        max_growth_bytes: Option<i64>, max_growth_pct: Option<f64>, json: bool,
+    },
     Size { binary: String, ledger: bool, diff: Option<String>, budget_bytes: Option<u64>,
            gzip_budget_bytes: Option<u64>, budget_kb: Option<f64>, gzip_budget_kb: Option<f64>, json: bool },
 }
@@ -209,6 +308,26 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
             cmd_asset_size(&path, raw_limit, gzip_limit, json).map_err(CliError::runtime),
         SizeArgs::Why { binary, source, target, json } =>
             crate::cartridge::cmd_why(&binary, source.as_deref(), target.as_deref(), json).map_err(CliError::runtime),
+        SizeArgs::Attribution { binary, source, bundle_dir, manifest, target, opt, json } =>
+            crate::size_attribution::cmd_attribution(
+                &binary,
+                crate::size_attribution::AttributionOptions {
+                    source: source.as_deref(),
+                    bundle_dir: bundle_dir.as_deref(),
+                    manifest: manifest.as_deref(),
+                    target: target.as_deref(),
+                    opt: opt.as_deref(),
+                },
+                json,
+            ).map_err(CliError::runtime),
+        SizeArgs::DiffCauses {
+            binary, old, source, old_source, bundle_dir, old_bundle_dir,
+            markdown, max_growth_bytes, max_growth_pct, json,
+        } => crate::size_attribution::cmd_diff_causes(
+            &binary, &old, source.as_deref(), old_source.as_deref(),
+            bundle_dir.as_deref(), old_bundle_dir.as_deref(),
+            markdown, json, max_growth_bytes, max_growth_pct,
+        ).map_err(CliError::runtime),
         SizeArgs::Size { binary, ledger, diff, budget_bytes, gzip_budget_bytes, budget_kb, gzip_budget_kb, json } =>
             cmd_size(&binary, ledger, diff.as_deref(), budget_bytes, gzip_budget_bytes, budget_kb, gzip_budget_kb, json).map_err(CliError::runtime),
     }
