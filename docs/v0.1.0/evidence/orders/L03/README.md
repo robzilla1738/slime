@@ -2,7 +2,7 @@
 
 - **Agent:** `l03-builder`
 - **Branch:** `v0.1.0/work/L03-make-recursive-structures-ordinary`
-- **Base integration commit:** `27485e45b2c7b8d8a1c83612ab609828fb0b2f4c` (includes `B04` `3f142c0a`, `L07` `6f89b044`, `T06` `feee0976`, and `L05` `27485e45`)
+- **Base integration commit:** `e21f1bc2eaa6a3fcd34d3c2595b995b5de5d298d` (includes `B04` `3f142c0a`, `L07` `6f89b044`, `T06` `feee0976`, `L05` `27485e45`, and `Y01` `e21f1bc2`; Round 1 branched from `27485e45b2c7b8d8a1c83612ab609828fb0b2f4c`)
 - **Code commits:**
   - `eb06451f` — Phase A: composite `Map`/`Set` keys, Tarjan SCC iterative heap-worklist drop in LLVM, `docs/spec/02-memory-and-tables.md`, `bench/l03/` (5 matched Slime + zero-`unsafe` Rust benchmarks + `run.py`), initial `l03_recursive_structures.rs`
   - `c4f5e997` — iterative VM drop (`dismantle_value`) and non-cloning `step_replace`
@@ -10,7 +10,10 @@
   - `1fedccec` — test-only update of `crates/slime-stdlib/tests/{source_no_tests,stdlib_check}.rs` (`31 -> 32` modules, `Collections 8 -> 9`, `"graph.slime"`)
   - `13756d9a` — factored `pub(crate) type SharedCell` for `clippy::type_complexity`
   - `a7a893ee` — covered `Ty::Weak` in `crates/slime-check/src/t10.rs` (`interior_mut_inner`, `dyn_trait_inner`, `heap_feature_inner`)
-- **Diff vs `27485e45` (before this evidence README):** 75 files changed, `+4,794 / -232`
+  - `3b4ff8bc` — Round 1 evidence README
+  - `2aba8448` — Round 2: fixed all 8 `#350` review defects and expanded `l03_recursive_structures.rs` from 22 to 30 tests (`50 files changed, +1,095 / -176` vs `3b4ff8bc`)
+  - `f379d43b` — clean merge of `origin/v0.1.0/integration` (`Y01` `e21f1bc2`, zero conflicts)
+- **Diff vs `e21f1bc2` (excluding this evidence README):** 95 files changed, `+5,777 / -296` (Round 1 vs `27485e45`: 75 files, `+4,794 / -232`)
 - **Dependency / lockfile changes:** None (`Cargo.toml` and `Cargo.lock` untouched)
 - **Safety / policy:** Zero `unsafe`, zero `trusted` in `std/graph.slime` and `bench/l03/*.slime`, zero `unsafe` in `bench/l03/*.rs`, zero `SLIME_PERF_OVERRIDE`
 - **Scorecard rows addressed:** `A01`, `A02`, `A03`, `A04`, `A14`, `A17` (plus inherited Ticket `18`)
@@ -23,8 +26,9 @@
 
 ### Linux x86-64 (disposable `boat.dev` sandbox `--from slime-v010-base --type large`, deleted after run)
 - Ubuntu 24.04 x86-64, `rustc 1.101.0`, `clang 23.1.8`
-- `bx_y7gbgewx` (paired `ci_perf_guard.py` + 30-run interleaved `bench/l03/`, `exit 0`, deleted cleanly)
-- `bx_ymx5phwe` (Linux `l03_recursive_structures` 22/22 passed in `7.66s` before failing on a typoed `--json-out` flag to `ci_perf_guard.py`; deleted cleanly)
+- `bx_8rb2x378` (Round 2 `f379d43b` vs `e21f1bc2`: `l03_recursive_structures` 30/30 passed in `5.27s` and both paired `ci_perf_guard.py` JSON runs finished before a `:+d` float format bug in the inline Python summary; deleted cleanly)
+- `bx_y7gbgewx` (Round 1 paired `ci_perf_guard.py` + 30-run interleaved `bench/l03/`, `exit 0`, deleted cleanly)
+- `bx_ymx5phwe` (Round 1 Linux `l03_recursive_structures` 22/22 passed in `7.66s` before failing on a typoed `--json-out` flag to `ci_perf_guard.py`; deleted cleanly)
 
 ## Summary of Changes
 
@@ -58,6 +62,15 @@
    - `crates/slime-vm/src/{vm.rs,patterns/value.rs,patterns/places.rs}`: iterative `dismantle_value` and non-cloning `step_replace` (removed unused `step_write`), plus `take_target_value` in `Operand::Move` / `Statement::Drop`.
 6. **Raised-bar benchmarks (`bench/l03/`):**
    - Five matched Slime (zero `trusted`) + Rust (zero `unsafe`) programs: `balanced_tree`, `doc_undo`, `lru_cache`, `scene_graph`, `compiler_ir`, plus `bench/l03/run.py`.
+7. **Round 2 fixes (`2aba8448`, addressing all 8 `#350` review defects):**
+   - **Cross-table `Id<T>` isolation:** Added per-instance `arena_id: u32` on non-buffer `table<T>` across VM (`TableInstance.arena_id`, `vm.next_arena_id`), Cranelift (`iter/{table,columns}.rs`), and LLVM (`@__slime_next_table_id` + `@__slime_alloc_table_id` inside `crates/slime-llvm/src/runtime/tables.rs` with zero edits to `ops/module.rs`; native `atomicrmw add`, Wasm32 single-threaded load/add/store). Preserves Slime's `None`/`false`/`None` rejection contract while keeping both keys distinct in `Map<Id<T>, V>`.
+   - **No UAF / double-free on non-`Copy` take:** Added `Statement::TableTake { table, handle, swap, dst, span }` across MIR, `slime-db`, `slime-wasm/src/mir_format.rs`, LLVM (`i1 %do_drop` only when `!is_buf && needs_drop`; buffer-safe `extractvalue`), Cranelift (buffer-aware `rt_table_get`), VM (zero-clone non-dropping `ColumnData::remove_stable_take`/`swap_remove_take` + `TableInstance::take_row`), and `slime-cli`; switched `table.remove`/`swap_remove`, `Box::into_inner`, and `remove_and_drop` to `Statement::TableTake`.
+   - **`Shared<T>.get()` returns `View<T>` for non-`Copy` `T` + `View`/`MutView` read methods + drop cycle fix:** Updated `slime-check/src/calls/methods.rs`, `views/loans.rs` (`| Ty::Shared(_)`), `slime-lower/src/t10.rs` (both `ensure_shared_stub` and `lower_t10_method`; broke recursive `emit_t10_drop_place` cycles via `ensure_t10_drop_fn` call), LLVM `calls/intrinsics.rs`, Cranelift `calls/{intrinsics,rt}.rs`, and VM (`RefTarget::Shared`).
+   - **Tightened `check_escaping_table_handle` (`E0409`):** Tracks wrapped locals, verifies the *exact* owning arena local is returned, and records method-call receivers on arena-containing structs (`crates/slime-check/src/layout/aliases.rs`).
+   - **`Set<Tuple>` key lowering:** Replaced `!matches!(self.rows.elem, Type::Tuple(_))` with explicit `is_set: bool` on `OrderedIndex` (`crates/slime-lower/src/collections/mod.rs`).
+   - **VM deep `Box<Node>` return & match stack overflow:** Non-cloning `Terminator::Return` move when `!popped.is_boundary && !has_lock_guard_at`, `TableInstance::take_row`, and borrowed `Rvalue::EnumTag` (`inspect_target` + `step_ref` instead of deep-cloning via `read_place`). Verified up to `d=20000` `Box<Node>` and `d=5000` mutual `Even`/`Odd` (10,000 nodes) on VM.
+   - **Nested `Box.into_inner()` + `mut Box` params:** `materialize_place(..., true, ...)` in `Box::into_inner` (`slime-lower/src/t10.rs`) and `Operand::Move` on auto-borrowed `Box<T>` call args (`slime-lower/src/calls/direct.rs`).
+   - **Unhashable `Map`/`Set` without method calls -> `E0301`:** Added `validate_collection_keys_in_ty` on `Map`/`Set` constructors (`slime-check/src/collections.rs`) and `let` type annotations (`slime-check/src/checker/items.rs`).
 
 ## Failing Controls & Root Causes Fixed
 
@@ -89,7 +102,7 @@ CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 \
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 \
   cargo test --locked -p slime-check --test h08_module_layout
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 \
-  cargo test --locked -p slime-lower --test d01_collections --test t10_dyn_closures_shared_parity
+  cargo test --locked -p slime-lower --test d01_collections --test t06_collections_parity --test t10_dyn_closures_shared_parity
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 \
   cargo test --locked -p slime-stdlib
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 \
@@ -98,43 +111,45 @@ CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 \
   cargo test --locked -p slime-cranelift --test differential
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 \
   cargo clippy --locked --workspace --all-targets -- -D warnings
-CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 \
-  cargo clippy --locked -p slime-check --all-targets -- -D warnings
 bash tools/check_docs_codeblocks.sh
 python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 git diff --check origin/v0.1.0/integration
 ```
 
-Observed:
-- `slime-cli::l03_recursive_structures`: **22/22 passed** on macOS ARM64 (`e6553d9b`/`a7a893ee`) and **22/22 passed** on Linux x86-64 (`bx_ymx5phwe`, `7.66s`). Includes `box_nested_inplace_edit_zero_alloc_and_methods` (asserts LLVM IR `@edit_root_val` contains no `@__slime_alloc` or `_insert(`), `weak_shared_lifecycle_drop_and_counts`, `map_and_set_id_keys_distinguish_generations`, `arena_escaping_handle_rejected_e0409_and_bundled_allowed`, `proof_tree_editor_graph_and_dom_on_all_backends`, `table_pair_mut_rejects_aliased_ids_on_all_backends`, 200k `Box<List>`, 100k mutual `NodeA<->NodeB`, and 100k `Vec<VNode>` across native, JIT, and VM.
-- `slime-cli::ticket18_language_gaps`: **8/8 passed** (`a7a893ee`).
-- `slime-check --lib`: **23/23 passed** (`a7a893ee`); `h08_module_layout`: **2/2 passed**.
-- `slime-lower`: `d01_collections` **23/23 passed**; `t10_dyn_closures_shared_parity` **3/3 passed**.
-- `slime-stdlib`: `module_editions` **2/2**, `source_no_tests` **1/1**, `std_prune_review_scanner` **2/2**, `stdlib_check` **4/4** (includes `std/graph.slime` format roundtrip and bundled test execution).
-- `slime-llvm`: `codegen_opt` **12/12 passed**; `differential` **15/15 passed**.
-- `slime-cranelift`: `differential` **15/15 passed**.
-- `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings** at `13756d9a`; `cargo clippy --locked -p slime-check --all-targets -- -D warnings`: **0 warnings** at `a7a893ee` (only commit touching code after `13756d9a` was the 3-line `Ty::Weak` addition in `crates/slime-check/src/t10.rs`).
-- `bash tools/check_docs_codeblocks.sh`: `OK: verified 71 slime code blocks (check=11, run=32, compile_fail=28, ignore=0, legacy_spec_fragments=0)`.
-- `python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration`: `Nothing was dropped or reworded since origin/v0.1.0/integration.` (`177 work orders, 45 gates and 28 inherited tickets`, `427 source items traced`).
+Observed (Round 2: `2aba8448` / `f379d43b`):
+- `slime-cli::l03_recursive_structures`: **30/30 passed** on macOS ARM64 (`2aba8448`, `5.31s`; `round2_cross_table_id_isolation_and_map_keys` re-verified `1/1 passed` after moving `@__slime_alloc_table_id` into `runtime/tables.rs`) and **30/30 passed** on Linux x86-64 (`f379d43b`, `bx_8rb2x378`, `5.27s`). Covers all 22 Round 1 tests plus 8 Round 2 regressions (`round2_cross_table_id_isolation_and_map_keys`, `round2_table_remove_non_copy_row_no_uaf`, `round2_shared_get_returns_view_for_non_copy`, `round2_escaping_table_handle_bypasses_rejected_e0409`, `round2_set_tuple_keys_on_all_backends`, `round2_vm_return_deep_box_chain`, `round2_nested_box_into_inner_and_mut_box_params`, `round2_unhashable_map_and_set_without_method_call_rejected_e0301`).
+- Standalone VM deep-chain smoke tests (Round 2): `d=20000` `Box<Node>` return+match+unbox -> `20000 EXIT=0`; mutual `Even`/`Odd` `d=5000` (10,000 nodes) -> `5000 EXIT=0`.
+- `slime-cli::ticket18_language_gaps`: **8/8 passed** (Round 2).
+- `slime-check --lib`: **23/23 passed**; `h08_module_layout`: **2/2 passed** (Round 2).
+- `slime-lower`: `d01_collections` **23/23 passed**; `t06_collections_parity` **2/2 passed** (incl. 4-backend + ASan/UBSan); `t10_dyn_closures_shared_parity` **3/3 passed** (incl. 4-backend + fused iterator ≤2%) (Round 2).
+- `slime-stdlib`: `module_editions` **2/2**, `source_no_tests` **1/1**, `std_prune_review_scanner` **2/2**, `stdlib_check` **4/4** (includes `std/graph.slime` format roundtrip and bundled test execution), `v05_stdlib` **3/3**, `verify_release_and_replay` **4/4** (Round 2).
+- `slime-llvm`: `codegen_opt` **12/12 passed**; `differential` **15/15 passed** (Round 2).
+- `slime-cranelift`: `differential` **15/15 passed** (Round 2).
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings** (`f379d43b`).
+- `bash tools/check_docs_codeblocks.sh`: `OK: verified 92 slime code blocks (check=11, run=44, compile_fail=37, ignore=0, legacy_spec_fragments=0)` (`f379d43b`, after merging `Y01` `docs/book/*.md`).
+- `python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration`: `Nothing was dropped or reworded since origin/v0.1.0/integration.` (`177 work orders, 45 gates and 28 inherited tickets`, `427 source items traced, none left over`, `56 accepted, 0 in review, 4 active in v0.1.0/ledger at 6305457400ca`).
 - `git diff --check origin/v0.1.0/integration`: clean.
 
-### Wasm32 Build and Execution (`a7a893ee`, macOS ARM64 + Node.js `v26.15.1`)
+### Wasm32 Build and Execution (`f379d43b`, macOS ARM64 + Node.js `v26.15.1`)
 
-Program combining `Box<List>`, `Shared<T>`, `Weak<T>`, `Map<Coord, i32>`, and `Map<Id<Node>, i32>` built with `target/release/slime build --release --target web`:
+Round 2 program combining `Box<List>` + `into_inner`, `Shared<Payload>` + `Weak<Payload>` + `View<Payload>` `get()`, cross-table `Id<Node>` isolation (`__slime_alloc_table_id` Wasm32 path), `table.remove` (`TableTake`), `Map<Id<Node>, i32>`, `Map<Coord, i32>`, and `Set<(i32, i32)>` built with `target/release/slime build --release --target web`:
 
 ```sh
 target/release/slime build --release --target web "$TMP/main.slime" --out "$TMP/web"
-node -e 'const fs = require("fs"); WebAssembly.instantiate(fs.readFileSync(process.argv[1]), {}).then(({ instance }) => { const r = instance.exports.main(); console.log("WASM_MAIN_RESULT=" + r); if (r !== 45) process.exit(1); });' "$TMP/web/main.wasm"
+gzip -c "$TMP/web/main.wasm" | wc -c
+node -e 'const fs = require("fs"); const bytes = fs.readFileSync(process.argv[1]); WebAssembly.compile(bytes).then(mod => { console.log("IMPORTS:", JSON.stringify(WebAssembly.Module.imports(mod))); console.log("EXPORTS:", JSON.stringify(WebAssembly.Module.exports(mod).map(e => e.name))); return WebAssembly.instantiate(mod, {}); }).then(inst => { const r = inst.exports.main(); console.log("WASM_MAIN_RESULT=" + r); if (r !== 45) process.exit(1); });' "$TMP/web/main.wasm"
 ```
 
 Observed:
-- Raw size: `12264 B (11.98 KiB)` (`code` section `12143 B`)
-- Gzip size: `4638 B (4.53 KiB)` reported by `slime` (`gzip -c | wc -c` reported `4648`)
+- Raw size: `24955 B (24.37 KiB)` (`Code size: 24788 B`, `code` section `24792 B`)
+- Gzip size: `6694 B (6.54 KiB)` reported by `slime` (`gzip -c | wc -c` reported `6703`)
 - `IMPORTS: []` (zero host imports)
 - `EXPORTS: ["memory","__slime_trap_code","__slime_bump_alloc","main"]`
 - `WASM_MAIN_RESULT=45` (`exit 0`)
 
-### Raised-Bar Benchmarks (`bench/l03/`, 30 interleaved runs, exact stdout parity)
+*(Round 1 smaller snippet at `a7a893ee`, without `table.remove`, second `table<Node>`, `into_inner`, non-`Copy` `Shared.get()`, or `Set<(i32, i32)>`: `12264 B` raw / `4638 B` gzip, `IMPORTS: []`, `WASM_MAIN_RESULT=45`.)*
+
+### Raised-Bar Benchmarks (`bench/l03/`, Round 1 `a7a893ee`, 30 interleaved runs, exact stdout parity)
 
 Built with `slime build --release --opt speed --target native` (`--target-cpu native`) vs `rustc -C opt-level=3 -C target-cpu=native -C overflow-checks=yes` (checked) and without `-C overflow-checks=yes` (default).
 
@@ -166,44 +181,74 @@ Built with `slime build --release --opt speed --target native` (`--target-cpu na
 python3 tools/ci_perf_guard.py --slime target/release/slime --out /tmp/head_perf.json
 ```
 
-#### macOS ARM64 (`a7a893ee`, standalone)
-- `compiler_bytes`: `29,954,256`
-- `dispatch`: `binary 138,712 B`, `cache 29,004 B`, `check_ms 11.96`, `release_build_ms 1,989.49`
-- `hello`: `binary 33,528 B`, `cache 0 B`, `check_ms 4.32`, `release_build_ms 327.77`
-- `order_service`: `binary 273,096 B`, `cache 158,339 B`, `check_ms 26.00`, `release_build_ms 1,547.27`
-- `shop`: `binary 172,312 B`, `cache 45,057 B`, `check_ms 13.60`, `release_build_ms 848.34`
+#### macOS ARM64 paired delta (`f379d43b` vs `e21f1bc2`, relative paths — zero checkout-path skew)
 
-#### Linux x86-64 paired delta (`a7a893ee` vs `27485e45`, same VM `bx_y7gbgewx`)
+```sh
+slime build apps/dispatch/server/dispatch.slime --target native --release --out "$OUT"
+slime build apps/slime_shop/server/main.slime --target native --release --out "$OUT"
+slime build apps/order_service/slime_native/src/main.slime --target native --release --out "$OUT"
+```
 
-| Metric | Base (`27485e45`) | Head (`a7a893ee`) | Delta |
+| Metric | Base (`e21f1bc2`) | Head (`f379d43b`) | Delta |
 | --- | ---: | ---: | ---: |
-| `compiler_bytes` | `39,042,528` | `39,252,328` | **`+0.537%`** |
-| `dispatch.binary_bytes` | `116,864` | `116,864` | `+0.000%` |
-| `dispatch.cache_bytes` | `35,676` | `35,676` | `+0.000%` |
-| `dispatch.check_ms` | `35.63` | `28.77` | `-19.253%` |
-| `dispatch.release_build_ms` | `2,825.55` | `3,317.89` | `+17.425%` |
-| `hello.binary_bytes` | `4,816` | `4,816` | `+0.000%` |
-| `hello.check_ms` | `3.30` | `4.42` | `+33.939%` |
-| `hello.release_build_ms` | `170.23` | `231.57` | `+36.034%` |
-| `order_service.binary_bytes` | `288,616` | `288,648` | `+0.011%` |
-| `order_service.cache_bytes` | `190,062` | `190,026` | `-0.019%` |
-| `order_service.check_ms` | `71.03` | `72.64` | `+2.267%` |
-| `order_service.release_build_ms` | `4,545.19` | `4,434.56` | `-2.434%` |
-| `shop.binary_bytes` | `153,696` | `155,344` | **`+1.072%`** (`+1,648 B`) |
-| `shop.cache_bytes` | `54,882` | `55,101` | `+0.399%` (`+219 B`) |
-| `shop.check_ms` | `28.02` | `34.73` | `+23.947%` |
-| `shop.release_build_ms` | `1,644.85` | `1,875.94` | `+14.049%` |
+| `compiler_bytes` | `29,855,504` | `30,073,856` | **`+0.731%`** (`+218,352 B`) |
+| `dispatch.binary_bytes` (rel) | `138,712` | `138,712` | **`+0.000%`** (`+0 B`) |
+| `dispatch.cache_bytes` (rel) | `29,004` | `29,004` | **`+0.000%`** (`+0 B`) |
+| `shop.binary_bytes` (rel) | `155,800` | `155,800` | **`+0.000%`** (`+0 B`) |
+| `shop.cache_bytes` (rel) | `44,750` | `44,750` | **`+0.000%`** (`+0 B`) |
+| `order_service.binary_bytes` (rel) | `273,096` | `273,096` | **`+0.000%`** (`+0 B`) |
+| `order_service.cache_bytes` (rel) | `158,323` | `158,339` | **`+0.010%`** (`+16 B`) |
 
-`shop.cache_ledger` object bytes (`unit0`..`unit7`, base -> head): `unit0` `3632 -> 3632` (`+0`), `unit1` `15552 -> 15688` (`+136`), `unit2` `1912 -> 2016` (`+104`), `unit3` `27864 -> 27968` (`+104`), `unit4` `23416 -> 23728` (`+312`), `unit5` `36200 -> 36656` (`+456`), `unit6` `19328 -> 19432` (`+104`), `unit7` `19088 -> 19512` (`+424`). Compressed group deltas: `application + runtime` `+0.579%`, `application + runtime + std.http` `+0.441%`, `runtime` `+0.348%`, `runtime + std.http` `+0.386%`.
+#### Linux x86-64 paired delta (`f379d43b` vs `e21f1bc2`, same VM `bx_8rb2x378`)
+
+| Metric | Base (`e21f1bc2`) | Head (`f379d43b`) | Delta |
+| --- | ---: | ---: | ---: |
+| `compiler_bytes` | `39,139,760` | `39,398,232` | **`+0.660%`** (`+258,472 B`) |
+| `dispatch.binary_bytes` | `116,864` | `116,864` | **`+0.000%`** |
+| `dispatch.cache_bytes` | `35,676` | `35,676` | **`+0.000%`** |
+| `dispatch.check_ms` | `17.40` | `19.64` | `+12.874%` (`+2.24 ms`) |
+| `dispatch.release_build_ms` | `2,174.82` | `1,786.07` | `-17.875%` |
+| `hello.binary_bytes` | `4,816` | `4,816` | **`+0.000%`** |
+| `hello.check_ms` | `2.24` | `2.03` | `-9.375%` |
+| `hello.release_build_ms` | `147.07` | `200.28` | `+36.180%` |
+| `order_service.binary_bytes` | `288,616` | `288,648` | **`+0.011%`** (`+32 B`) |
+| `order_service.cache_bytes` | `190,062` | `190,026` | **`-0.019%`** (`-36 B`) |
+| `order_service.check_ms` | `44.90` | `45.31` | `+0.913%` |
+| `order_service.release_build_ms` | `3,406.86` | `2,883.08` | `-15.374%` |
+| `shop.binary_bytes` | `153,696` | `155,344` | **`+1.072%`** (`+1,648 B` — checkout-path artifact, see below) |
+| `shop.cache_bytes` | `54,882` | `55,101` | `+0.399%` (`+219 B`) |
+| `shop.check_ms` | `18.35` | `17.27` | `-5.886%` |
+| `shop.release_build_ms` | `1,201.04` | `1,204.19` | `+0.262%` |
+
+`shop.cache_ledger` object bytes (`unit0`..`unit7`, base -> head, identical in both Round 1 `27485e45 -> a7a893ee` and Round 2 `e21f1bc2 -> f379d43b`): `unit0` `3632 -> 3632` (`+0`), `unit1` `15552 -> 15688` (`+136`), `unit2` `1912 -> 2016` (`+104`), `unit3` `27864 -> 27968` (`+104`), `unit4` `23416 -> 23728` (`+312`), `unit5` `36200 -> 36656` (`+456`), `unit6` `19328 -> 19432` (`+104`), `unit7` `19088 -> 19512` (`+424`). Compressed group deltas: `application + runtime` `5351 -> 5382` (`+0.579%`), `application + runtime + std.http` `9066 -> 9106` (`+0.441%`), `runtime` `21529 -> 21604` (`+0.348%`), `runtime + std.http` `18936 -> 19009` (`+0.386%`).
+
+#### Exact diagnosis of Linux `shop.binary_bytes` `+1,648 B` (`+1.072%`)
+
+`tools/ci_perf_guard.py:173` passes the absolute path `repo_root / "apps/slime_shop/server/main.slime"` to `slime build`, which embeds the full checkout prefix in every `l_.slime.trap.*` string in `unit1..unit7`. On `boat.dev`, the head checkout (`/var/lib/ascii-lazy/retired/home/slime-v100-L03/`, 48 bytes) is **35 bytes longer** than the detached base worktree (`/tmp/base_wt/`, 13 bytes). Counting embedded path occurrences across all 8 `shop` units yields exact agreement with every single unit delta (within 8-byte ELF section alignment):
+
+| Unit | Trap path hits | `hits × 35 B` | Observed Linux delta (`e21f1bc2 -> f379d43b`) |
+| --- | ---: | ---: | ---: |
+| `unit0` | `0` | `0` | `+0` |
+| `unit1` | `4` | `140` | `+136` |
+| `unit2` | `3` | `105` | `+104` |
+| `unit3` | `3` | `105` | `+104` |
+| `unit4` | `9` | `315` | `+312` |
+| `unit5` | `13` | `455` | `+456` |
+| `unit6` | `3` | `105` | `+104` |
+| `unit7` | `12` | `420` | `+424` |
+| **Total** | **`47`** | **`1,645 B`** | **`+1,640 B`** objects / **`+1,648 B`** binary |
+
+Confirming directly on macOS ARM64 with the same binary (`target/release/slime`), building `shop` with a relative path produces `155,800 B` vs `172,312 B` with an absolute 45-byte checkout path (`+16,512 B`), while `order_service` is invariant (`273,096 B` both ways). Comparing `e21f1bc2` vs `f379d43b` with relative paths gives **`+0 B` (`+0.000%`)** for `shop`, `dispatch`, and `order_service`. `tools/ci_perf_guard.py` was left untouched (outside L03 scope).
 
 ## Remaining Risks & Open Gaps
 
-1. **`shop.binary_bytes` `+1,648 B` (`+1.072%`) on Linux x86-64:** Within `SCORECARD.md` `A16` (≤ 2% for `shop` and `order_service`, ≤ 15% for `shop` cache), but `+111 B` (`+0.072%`) above `ci_perf_guard.py`'s `compare_release` 1% bar. Not diagnosed to its exact instruction/metadata delta yet (notably `unit2`, `unit3`, and `unit6` each grew by exactly `+104 B`, `unit4` by `+312 B`, while `unit0` stayed `+0 B`, `dispatch` stayed `+0 B`, `hello` stayed `+0 B`, and `order_service` grew only `+32 B`). Single-run timing deltas (`check_ms` / `release_build_ms`) on the shared `boat.dev` VM show high variance in both directions (`dispatch check_ms -19.25%`, `hello check_ms +33.94%`).
-2. **Raised-bar 5% speed target vs Rust (`bench/l03/`):**
+1. **`tools/ci_perf_guard.py` checkout-path sensitivity (`shop.binary_bytes`):** Passing an absolute path to `slime build` embeds checkout-path length in `shop`'s 47 trap strings (`+1,648 B` on `boat.dev` solely from `/var/lib/ascii-lazy/retired/home/slime-v100-L03` vs `/tmp/base_wt`; true delta at identical path on macOS is `+0 B`, `+0.000%`). Switching `tools/ci_perf_guard.py` to invoke `slime build` with repo-relative paths (`cwd=repo_root`) or equal-length worktree directories is a separate follow-up. Single-run timing deltas on the shared `boat.dev` VM also show high variance in both directions (`dispatch.release_build_ms -17.88%`, `hello.release_build_ms +36.18%`).
+2. **Raised-bar 5% speed target vs Rust (`bench/l03/`, Round 1 `a7a893ee`):**
+   - `bench/l03/` was not re-run after Round 2 (`2aba8448` / `f379d43b`).
    - On macOS ARM64 (median vs checked Rust): `balanced_tree` (`1.047x`), `doc_undo` (`1.031x`), and `compiler_ir` (`0.856x`) meet ≤ 1.05x; `lru_cache` (`1.055x`) and `scene_graph` (`1.087x`) exceed by 0.5% and 3.7% respectively.
    - On the noisy shared Linux VM (min / med vs checked Rust): `compiler_ir` (`0.761x` / `0.742x`) is faster than Rust, while `balanced_tree` (`1.125x` / `1.306x`), `lru_cache` (`1.191x` / `1.272x`), `doc_undo` (`1.284x` / `1.417x`), and `scene_graph` (`1.386x` / `1.465x`) exceed 1.05x.
    - `doc_undo`, `scene_graph`, and `compiler_ir` are 2–6 ms subprocess wall-time runs; isolated in-process / pinned-core benchmarking and closing the remaining runtime overhead gap are still open.
 3. **GPU copy/replay of `Id<T>`:** Compact 12-byte `(table_id, slot, gen)` representation, `Rvalue::HandleParts`, `Map`/`Set` keys, and deterministic execution are proven, but an end-to-end live GPU hardware `gpu_buf<Id<T>>` dispatch test was not added.
-4. **Escaping `Id<T>` coverage:** `check_escaping_table_handle` (`crates/slime-check/src/layout/aliases.rs`) rejects returning `Id<T>` (direct or wrapped) from a local `table<T>` without returning or taking the owning `table<T>`, but does not yet reject general escapes into outer-scope mutable variables across nested blocks.
+4. **Escaping `Id<T>` coverage:** `check_escaping_table_handle` (`crates/slime-check/src/layout/aliases.rs`) rejects returning `Id<T>` (direct, wrapped in locals/structs/tuples/`Option`, or from method calls on arena-containing structs) unless the exact owning arena local is returned or passed in as a parameter, but does not yet reject general escapes into outer-scope mutable variables across nested blocks.
 5. **Non-`Copy` in-place row edits:** `table.with_mut(id, |mut row| -> R) -> Option<R>` is not yet added; `Copy` rows use `table.set` and `table.pair_mut`.
 6. **Multi-platform / full-scorecard gaps:** Windows x86-64 and Linux ARM64 CI were not run; full `A01`–`A04`/`A14`/`A17` campaigns (e.g. 100k-program fuzzing, 1M audio blocks, F100 100k-line daemon measurements) belong to downstream gate orders.
