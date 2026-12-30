@@ -204,11 +204,13 @@ pub fn probe_opus_ogg(data: [u8], limits: MediaLimits) -> Result<OpusStreamInfo,
         mapping_family: 0u8,
     }
     let mut serial = 0u32
+    let mut head_latched = false
     let mut last_granule = 0u64
+    let mut total_pages = 0usize
     let mut pending_pkt: Vec<u8> = Vec.new()
     while pos < data.len() {
-        pages += 1usize
-        if pages > limits.max_frames {
+        total_pages += 1usize
+        if total_pages > limits.max_frames {
             return Err(media_err(.LimitExceeded, pos, 1022u32))
         }
         if data.len().saturating_sub(pos) < 27usize {
@@ -246,12 +248,25 @@ pub fn probe_opus_ogg(data: [u8], limits: MediaLimits) -> Result<OpusStreamInfo,
         }
         let granule = read_u64_le(data, pos + 6usize)?
         let pser = read_u32_le(data, pos + 14usize)?
-        if !saw_head {
+        let body_start = pos + hdr_len
+        if !head_latched {
+            if nsegs == 0usize || (data[pos + 5usize] & 0x01u8) != 0u8 ||
+                !match_bytes8(data[body_start..page_end], 0usize, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8)
+            {
+                pos = page_end
+                continue
+            }
             serial = pser
-        } else if pser == serial && granule != 0xffffffffffffffffu64 {
+            head_latched = true
+        } else if pser != serial {
+            pos = page_end
+            continue
+        }
+        pages += 1usize
+        if granule != 0xffffffffffffffffu64 {
             last_granule = granule
         }
-        let mut bp = pos + hdr_len
+        let mut bp = body_start
         s = 0usize
         while s < nsegs {
             let sl = data[pos + 27usize + s].to_usize()
