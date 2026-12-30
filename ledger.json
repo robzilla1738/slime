@@ -602,7 +602,7 @@
    "returned": "Round 1 blind review at 17dbf672 (PR #93) found 10 verified defects: (1) embed() declared_resources allowlist bypass via whitespace (embed (\"secret.txt\") / embed\\t(\"secret.txt\")) in eval_source_fn, @derive_fn, and slime-pkg (comptime_eval.rs:1334); (2) method call in comptime block calling embed() bypasses declared_resources (comptime_block.rs:277-292); (3) FatPtrCall (dyn Trait) in comptime block panics slime-vm/src/vm.rs:803 and bypasses verify_pure_closure (comptime_eval.rs:143-207); (4) comptime_cache_key collides on 22 Rvalue / 15 Statement variants hashed only by discriminant (comptime_eval.rs:767-770,832-835); (5) comptime_cache_key shifts when unrelated table types are added/reordered due to raw table_id.0 (comptime_eval.rs:528,755); (6) apply_hygiene rewrites __slime_hyg__* inside string literals (expand.rs:646-669); (7) Vec.with_capacity(4_000_000usize) (32 MiB) passes 16 MiB memory budget with memory_bytes=80 because budget is checked only post-hoc (comptime_eval.rs:1002); (8) slime-pkg installs only root manifest resources during MIR lowering, breaking dependency packages' own declared resources (slime-pkg/src/compile.rs:1415-1424); (9) SlimeDb::invalidate_comptime_dependents misses MethodCall edits (slime-db/src/db.rs:91-309); (10) source_may_use_custom_derives misses @derive (Foo) and derive\\nfn (expand.rs:83-85).",
    "since": "2026-12-30T10:56:26Z",
    "submitted": "2026-12-30T12:20:34Z",
-   "until": "2026-12-31T00:27:20Z",
+   "until": "2026-12-31T01:01:34Z",
    "writes": [
     "crates/slime-check/src/checker/access.rs",
     "crates/slime-check/src/checker/expr.rs",
@@ -628,12 +628,16 @@
     "crates/slime-lower/src/expand.rs",
     "crates/slime-lower/src/lib.rs",
     "crates/slime-lower/src/mir_lower.rs",
+    "crates/slime-lower/src/t13_t20_t21.rs",
     "crates/slime-mir/src/ops/module.rs",
     "crates/slime-pkg/src/compile.rs",
     "crates/slime-syntax/src/ast.rs",
     "crates/slime-syntax/src/format/expr.rs",
     "crates/slime-syntax/src/forms/expression/primary.rs",
-    "crates/slime-syntax/src/forms/item/mod.rs"
+    "crates/slime-syntax/src/forms/item/mod.rs",
+    "crates/slime-vm/src/iter/rvalues.rs",
+    "crates/slime-vm/src/iter/statements.rs",
+    "crates/slime-vm/src/vm.rs"
    ]
   },
   "S03": {
