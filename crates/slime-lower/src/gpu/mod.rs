@@ -152,6 +152,7 @@ pub fn gpu_diagnostic(err: slime_gpu::GpuError, fallback: Option<Span>) -> Diagn
             GpuErrorKind::Unsupported => "unsupported GPU backend or capability",
             GpuErrorKind::QueueFault => "GPU queue fault",
             GpuErrorKind::ShaderInvalid => "shader validation or reflection mismatch",
+            GpuErrorKind::PrecisionLoss => "inexact `@within(ulps)` value flowed into an exact or tighter sink",
             _ => err.context.as_deref().unwrap_or("invalid shader"),
         };
         diagnostic = diagnostic.with_primary(span, label);
