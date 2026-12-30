@@ -10,6 +10,9 @@
 - **Merge with `origin/v0.1.0/integration` (`d6a732fe`, PR #95 L10):** `dd9d52a3d0aa57f992b7780e85a80c171dae5419`
 - **Merge with `origin/v0.1.0/integration` (`01b73af4`, PR #93 L08):** `4ceaa88fe8bb7d7dcffb8b0b8e4ca78a5a44e90a`
 - **Merge with `origin/v0.1.0/integration` (`28771c36`, PR #97 D10, disjoint `slime-replay` + `std/atomic`):** `1e8496015a054c8107f8ecf839613a7d5c92d6ab`
+- **Round 1 evidence commit (PR #101):** `f5ae6fae225a44198915e25a7b5d7633ec929707`
+- **Round 2 merges with `origin/v0.1.0/integration`:** `f2bd76e6` (PR #96 `S03`), `bb4571bf` (PR #98 `P04`), and `e7788147` (PR #100 `opt-stdlib-dedup`, merged at `55340871`)
+- **Round 2 review-fix commit:** `3f1af87c888c274fde7d49dc9973e205adc74464`
 - **Hosts / Toolchains:**
   - **macOS ARM64:** `arm64-apple-darwin` (Apple M5), `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, Homebrew LLVM/Clang `23.1.8`, LLD `23.1.8`
   - **Linux x86-64 (`boat.dev`, `--from slime-v010-base`, sandbox deleted after run):** `Linux 7.0.0-44-generic #44~24.04.1-Ubuntu SMP x86_64`, AMD EPYC `znver5` (4 vCPU, SSE2/AVX/FMA/AVX2/AVX-512F), LLVM/Clang `23`
@@ -19,16 +22,16 @@ Note on source landmarks: `G03.md` references `crates/slime-llvm/src/compute.rs`
 
 ## Summary of Changes
 
-All modified and added production files remain strictly under the 1,500-line split ceiling (4,119 lines total):
+All modified and added production files remain strictly under the 1,500-line split ceiling (4,221 lines total; plus 4 net lines in `crates/slime-cli/src/commands/build/mod.rs` to pass `legal_vector_widths_bits` to `append_native_header`):
 
 | File | Lines | Change |
 | --- | ---: | --- |
-| `crates/slime-llvm/src/facts/target.rs` | 354 | Added `ResolvedCpu::with_features`, `scalar_only`, `has_feature`, ordered `+feat`/`-feat` `feature_enabled`, `supports_fma`, `simd_width_bits`, `legal_vector_widths_bits`, `supports_width_bits`, and `select_vector_lanes`. |
+| `crates/slime-llvm/src/facts/target.rs` | 345 | Added `ResolvedCpu::with_features`, `scalar_only`, `has_feature`, ordered `+feat`/`-feat` `feature_enabled`, `supports_fma`, `simd_width_bits`, `legal_vector_widths_bits`, `supports_width_bits`, and `select_vector_lanes`. |
 | `crates/slime-llvm/src/simd/mod.rs` | 2 | Exported `pub mod native_cpu;`. |
-| `crates/slime-llvm/src/simd/compute.rs` | 1,004 | Added `MissedOptReason`, `MissedOptReport` (`Display`), `explain_native_simd_miss`, and `explain_wasm_simd_miss` over shared `plan_full_internal` (`Box<MissedOptReport>` error). Extended native batch `vector_plan_full` to `f32`/`f64`/`i32`/`u32`/`i64`/`u64` and `CheckedAdd`/`CheckedSub`/`CheckedMul`/`WrapAdd`/`WrapSub`/`WrapMul`/`BitAnd`/`BitOr`/`BitXor` with cold `%ovf_tail` scalar replay before vector stores (distinct `%ovf_rem`/`%ovf_a`/`%ovf_b`/`%ovf_o`/`%ovf_groups` SSA names). Added `append_simd_width_named`, `append_simd_width`, `append_scalar_bytes`, `append_auto_target`, and generalized `native_guard(minimum, elem_bytes)`. Left `Target::Wasm32` unchanged. |
-| `crates/slime-llvm/src/simd/native_cpu.rs` | 1,431 | Added `MAX_CPU_WORKERS = 64`, `CpuElemTy` (`F32`/`F64`/`I32`/`U32`/`I64`/`U64`, fixed `tree_lanes`: 16 for 32-bit, 8 for 64-bit), `ReduceOp` (`FAdd`/`FMin`/`FMax`/`WrapAdd`/`CheckedAdd`/`Min`/`Max`), `CpuKernelReport`, `EmittedCpuKernel`, `emit_native_map_kernel` (1..=8 inputs, `FNeg`/`FAbs`/`CheckedNeg`/`WrapNeg`/`BitNot`, bit-exact NaN/signed-zero `FMin`/`FMax`, `_scalar_body` with `!llvm.loop` disable, `_scalar`, legal `_simd_w{128,256,512}`, `_simd`, `_auto`, `_chunk`, scalar-only fallback with `VectorWidthFallback`/`TargetLacksFeature` explanations), and `emit_native_reduce_kernel` (explicit balanced binary reduction tree, `_scalar_leaf`, `_simd_leaf_w{bits}`, `_merge`, `_leaf_cb`/`_merge_cb` compatible with `slime_par_for_reduce`, `_reduce_leaves`, `_scalar`/`_simd`/`_auto`, checked overflow cold replay and merge checks). |
-| `crates/slime-llvm/src/ops/module.rs` | 835 | Preserved `{symbol}_simd` at 128-bit for existing C ABI compatibility, emitted wider `{symbol}_simd_w256`/`{symbol}_simd_w512` variants when `resolved_cpu.legal_vector_widths_bits(triple)` includes `> 128`, routed `_auto` to the widest legal variant, and emitted `compute_decls` only when `batches` is non-empty (zero bytes added to non-compute builds). |
-| `crates/slime-cli/src/compute.rs` | 257 | Wired `slime_llvm::emit::compute::explain_native_simd_miss` into native SIMD error reporting while preserving the `"native SIMD requires"` diagnostic prefix. |
+| `crates/slime-llvm/src/simd/compute.rs` | 1,008 | Added `MissedOptReason`, `MissedOptReport` (`Display`), `explain_native_simd_miss`, and `explain_wasm_simd_miss` over shared `plan_full_internal` (`Box<MissedOptReport>` error). Extended native batch `vector_plan_full` to `f32`/`f64`/`i32`/`u32`/`i64`/`u64` and `CheckedAdd`/`CheckedSub`/`CheckedMul`/`WrapAdd`/`WrapSub`/`WrapMul`/`BitAnd`/`BitOr`/`BitXor` with cold `%ovf_tail` scalar replay before vector stores (distinct `%ovf_rem`/`%ovf_a`/`%ovf_b`/`%ovf_o`/`%ovf_groups` SSA names). Added `append_simd_width_named`, `append_simd_width`, `append_scalar_bytes`, `append_auto_target`, and generalized `native_guard(minimum, elem_bytes)`. Threaded `cold_true` metadata ID for `!prof`. Left `Target::Wasm32` unchanged. |
+| `crates/slime-llvm/src/simd/native_cpu.rs` | 1,441 | Added `MAX_CPU_WORKERS = 64`, `CpuElemTy` (`F32`/`F64`/`I32`/`U32`/`I64`/`U64`, fixed `tree_lanes`: 16 for 32-bit, 8 for 64-bit), `ReduceOp` (`FAdd`/`FMin`/`FMax`/`WrapAdd`/`CheckedAdd`/`Min`/`Max`), `CpuKernelReport`, `EmittedCpuKernel`, `emit_native_map_kernel` (and `*_with_prof`), `emit_native_reduce_kernel` (and `*_with_prof`), `select_cpu_width`, parameter-reassignment-safe `locals[li]` lookups, signed `_chunk` bounds guards, and `i64 -> i32` `OutOfBounds` guards in `_leaf_cb`. |
+| `crates/slime-llvm/src/ops/module.rs` | 836 | Preserved `{symbol}_simd` at 128-bit for existing C ABI compatibility, emitted wider `{symbol}_simd_w256`/`{symbol}_simd_w512` variants when `resolved_cpu.legal_vector_widths_bits(triple)` includes `> 128`, routed `_auto` to the widest legal variant, threaded `tbaa.cold_trap_true()`, and emitted `compute_decls` only when `batches` is non-empty (zero bytes added to non-compute builds). |
+| `crates/slime-cli/src/compute.rs` | 353 | Wired `slime_llvm::emit::compute::explain_native_simd_miss` into native SIMD error reporting while preserving the `"native SIMD requires"` diagnostic prefix; updated `append_native_header` to emit exact element pointer types and legal `_simd_w{256,512}` prototypes (with unit test). |
 | `crates/slime-tasks/src/par_for.rs` | 236 | Pure safe Rust (`#![forbid(unsafe_code)]`). Added `MAX_PAR_WORKERS = 64` and `effective_worker_count(requested, n_leaves)`. Replaced `Vec<Range<usize>>` with `O(log(len / leaf))` zero-alloc `leaf_count`/`leaf_range`. Replaced `mpsc::channel` with per-worker pre-reserved `Vec<(usize, T)>` joined via `ScopedJoinHandle::join()` and a zero-alloc `reduce_inline` fast path for `workers == 1`. |
 
 ## Failing Controls (Proof-First Commit `16e7cfa8`) vs Passing Results
@@ -191,11 +194,38 @@ All deterministic size metrics are well within the 1% compiler / 2% binary & cac
 - **`A15` (Small artifacts):** Non-compute apps emit zero extra bytes (`+0 B` across all four sample binaries; lazy `compute_decls`).
 - **`A19`, `A33` (Rust comparison):** Initial real-silicon comparisons recorded on Apple M5 and AMD EPYC `znver5` (including checked `i32` faster than Rust `chk_on` on both hosts). Full 60-kernel A33 and 7-family A19 paired-block campaigns remain open for benchmark qualification orders.
 
+## Round 2 Review Fixes (`3f1af87c`)
+
+All 7 Round 1 blind review defects (plus the redundant `select i1 true,` cleanup) are fixed and covered by `round1_review_defects_all_fixed` in `crates/slime-llvm/tests/g03_native_cpu_suite.rs` and `compute::tests::append_native_header_matches_element_types_and_legal_widths` in `crates/slime-cli/src/compute.rs`:
+
+1. **Parameter reassignment wrongcode (`crates/slime-llvm/src/simd/native_cpu.rs`):** Removed `CpuExpr::Param` so reads of parameters resolve uniformly through `locals[li]`, returning `22.0f32` (not `2.0f32`) for `x = x + y; let z = x * 2.0f32; return z` in both `_scalar` and `_simd`.
+2. **Negative/inverted `{symbol}_chunk` bounds (`crates/slime-llvm/src/simd/native_cpu.rs`):** Replaced `icmp uge i32 %lo, %hi` with signed `lo < 0 || hi < 0 || lo >= hi`, returning `0` with zero reads/writes outside the buffer.
+3. **Hardcoded `!prof !0` with DWARF debug metadata (`crates/slime-llvm/src/simd/compute.rs`, `ops/module.rs`, `simd/native_cpu.rs`):** Threaded `tbaa.cold_trap_true()` through `compute::append_simd_width_named` / `append_simd_width` / `append_simd_variant`; added `emit_native_map_kernel_with_prof` and `emit_native_reduce_kernel_with_prof` taking `cold_true_md: Option<usize>` (leaving existing `emit_native_*_kernel` signatures unchanged with no hardcoded `!prof !0`). Verified with `emit_module_with_build_sources(..., Some(&sources), ...)` and `llc -verify-machineinstrs`.
+4. **Silent `i64 -> i32` truncation in `{symbol}_leaf_cb` (`crates/slime-llvm/src/simd/native_cpu.rs`):** Added signed guard `lo < 0 || hi < 0 || lo > hi || hi > i32::MAX`, trapping with `TrapCode::OutOfBounds` (`3`) on out-of-range inputs before truncating to `i32`.
+5. **`legal_vector_widths_bits` vs `-avx2` (`crates/slime-llvm/src/facts/target.rs`):** Gated `128`/`256`/`512` independently on `sse2`/`avx2`/`avx512f` (so `+avx512f,-avx2` reports `[128, 512]`, `supports_width_bits(..., 256) == false`, `simd_width_bits == 512`) and derived `simd_width_bits` and `supports_width_bits` directly from `legal_vector_widths_bits`.
+6. **Non-standard `requested_bits` fallback reporting (`crates/slime-llvm/src/simd/native_cpu.rs`):** Extracted `select_cpu_width` so any non-zero `requested_bits` not in `legal_vector_widths_bits` emits `MissedOptReason::VectorWidthFallback` (e.g. `192 -> 128`, `64 -> 0`), while `Some(0)` selects scalar cleanly with empty `missed`.
+7. **`append_native_header` element types & wide variants (`crates/slime-cli/src/compute.rs`, `crates/slime-cli/src/commands/build/mod.rs`):** Stored per-batch `NativeBatchSig { symbol, c_ty, elem_bits }` from `function.ret_ty`, passed `legal_vector_widths_bits` from `resolve_target_cpu`, emitted exact C pointer types (`float`/`double`/`int32_t`/`uint32_t`/`int64_t`/`uint64_t`), updated header docs, and emitted `_simd_w256`/`_simd_w512` prototypes for legal widths `> 128`.
+8. **Minor cleanup (`crates/slime-llvm/src/simd/native_cpu.rs`):** Removed redundant `select i1 true, {vty} {upd}, {vty} {upd}` by using `{upd}` directly in `vloop` phi and `vstore`; paired `l`/`r` in `emit_scalar_reduce_pair` to satisfy Clippy `too_many_arguments` with zero `#[allow]`.
+
+### Round 2 Verification (`3f1af87c`, post-merge `S03`/`P04`/`opt-stdlib-dedup`)
+
+- **macOS ARM64 (`arm64-apple-darwin`, Apple M5):**
+  - `slime-llvm`: `--lib` **24/24**, `--test codegen_opt` **12/12**, `--test differential` **15/15**, `--test g03_native_cpu_suite` **5/5**, `--test g03_proof_native_cpu` **5/5**, `--test h10_public_api_surface` **3/3**.
+  - `slime-tasks`: `--test g03_par_for_matrix` **3/3**, `--test g03_proof_par_for` **2/2**.
+  - `slime-cli`: `--bin slime compute::tests` **1/1**, `--test native_simd` **2/2** (7.34s).
+  - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **PASS (0 warnings)**.
+  - `bash tools/check_docs_codeblocks.sh`: **OK: verified 95 slime code blocks (check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0)**.
+  - `python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration`: **OK**.
+  - `git diff --check origin/v0.1.0/integration`: **clean**.
+- **Linux x86-64 (`boat.dev`, AMD EPYC `znver5`, AVX-512F; sandboxes `bx_qxwmb4st` & `bx_acz4x8mb` deleted):**
+  - `slime-llvm`: `g03_native_cpu_suite` **5/5** (1.90s, incl. `round1_review_defects_all_fixed` and `llc -verify-machineinstrs`), `g03_proof_native_cpu` **5/5** (0.06s), `h10_public_api_surface` **3/3** (0.03s).
+  - `slime-tasks`: `g03_par_for_matrix` **3/3** (0.09s), `g03_proof_par_for` **2/2** (0.05s).
+  - `slime-cli`: `--bin slime compute::tests` **1/1** (0.00s), `--test native_simd` **2/2** (0.91s).
+
 ## Honest Disclosures & Remaining Risks
 
-1. **`runtime/slime-rt-tasks` (`slime_par_for_reduce`):** Owned by active order `S03`, so the C runtime's unbounded `threads` argument was not edited here. Only Rust `crates/slime-tasks/src/par_for.rs` enforces `MAX_PAR_WORKERS = 64`.
+1. **`runtime/slime-rt-tasks` (`slime_par_for_reduce`):** Currently claimed by active order `S04`, so the C runtime's unbounded `threads` argument was left untouched to avoid write-set overlap. Only Rust `crates/slime-tasks/src/par_for.rs` enforces `MAX_PAR_WORKERS = 64`.
 2. **Existing C ABI width contract:** `crates/slime-llvm/src/ops/module.rs` keeps `{symbol}_simd` at 128-bit to preserve existing `native_simd.rs` `%xmm` / `<4 x float>` contracts, emitting `_simd_w256`/`_simd_w512` alongside it and routing `_auto` to the widest legal variant. `native_cpu::emit_native_map_kernel` selects the widest legal width directly for `_simd` and falls back to scalar when `simd_width_bits == 0`.
-3. **Linux `native_simd` timeout:** `cargo test --locked -p slime-cli --test native_simd` timed out during compilation under `boat exec`'s ~30s limit on Linux x86-64; it passes 2/2 on macOS ARM64 on `4ceaa88f`.
-4. **Pre-existing `h10_split_layout` failure:** Fails solely on untouched `crates/slime-llvm/src/runtime/tables.rs` (1,780 lines > 1,500 limit).
-5. **Noisy host timings:** `ci_perf_guard.py` wall-clock `release_build_ms` failed the 2% check under concurrent swarm CPU load (`order_service`/`shop` +23.8% to +44.6% while `dispatch` dropped -66.6%); deterministic byte deltas all passed cleanly (`compiler_bytes +0.1190%`).
-6. **Out-of-scope campaigns / platforms:** Windows x86-64, Linux ARM64, multi-vendor GPUs, quiet-machine 30-block paired timings, full 60-kernel `A33`, and 7-family `A19` campaigns were not run in G03 and stay open.
+3. **Pre-existing `h10_split_layout` failure:** Fails solely on untouched `crates/slime-llvm/src/runtime/tables.rs` (1,780 lines > 1,500 limit).
+4. **Noisy host timings:** `ci_perf_guard.py` wall-clock `release_build_ms` failed the 2% check under concurrent swarm CPU load (`order_service`/`shop` +23.8% to +44.6% while `dispatch` dropped -66.6%); deterministic byte deltas all passed cleanly (`compiler_bytes +0.1190%`).
+5. **Out-of-scope campaigns / platforms:** Windows x86-64, Linux ARM64, multi-vendor GPUs, quiet-machine 30-block paired timings, full 60-kernel `A33`, and 7-family `A19` campaigns were not run in G03 and stay open.
