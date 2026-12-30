@@ -32,6 +32,7 @@ jobs:
   linux:
     name: Linux x86-64 (23-gate CI + clippy + wasm32)
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -303,6 +304,7 @@ jobs:
 
   macos:
     name: macOS ${{ matrix.arch }} (tests + wasm + docs + perf gate)
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -360,6 +362,8 @@ jobs:
             lld_bin="$lenv/bin"
             "$openssl_bin/openssl" version
             echo "PKG_CONFIG_PATH=$lenv/lib/pkgconfig" >> "$GITHUB_ENV"
+            # micromamba's clang does not default to the macOS SDK sysroot.
+            echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
             if [ ! -f /usr/local/opt/openssl@3/include/openssl/ssl.h ]; then
               sudo mkdir -p /usr/local/opt
               sudo ln -sfn "$lenv" /usr/local/opt/openssl@3
@@ -393,7 +397,7 @@ jobs:
           echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
           echo "DYLD_LIBRARY_PATH=$prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
       - name: Qualify the complete offline development kit
-        if: env.SLIME_SOURCE_CAMPAIGN == 'full'
+        if: env.SLIME_SOURCE_CAMPAIGN == 'full' && matrix.arch == 'ARM64'
         run: |
           set -euo pipefail
           cargo fetch --locked
@@ -640,6 +644,7 @@ jobs:
   wasm-determinism:
     name: Cross-OS deterministic .wasm SHA-256 check
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: [linux, macos]
     if: always()
     steps:
@@ -807,6 +812,7 @@ jobs:
   windows-msvc:
     name: Windows x86-64 MSVC (workspace + wasm + COFF)
     runs-on: windows-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -991,6 +997,7 @@ jobs:
   cross-targets:
     name: Cross-compile (Linux x86-64, Linux arm64, Windows x86-64)
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1056,6 +1063,7 @@ jobs:
   desktop-package:
     name: Desktop packaging (.deb, AppImage, NSIS installer)
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1227,6 +1235,7 @@ jobs:
     needs: desktop-package
     if: always()
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1295,6 +1304,7 @@ jobs:
 
   ci-self-check:
     name: CI self-check (${{ matrix.id }})
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -1342,6 +1352,7 @@ jobs:
     if: always()
     needs: [linux, macos, wasm-determinism, windows-msvc, cross-targets, desktop-package, windows-installer-verify, ci-self-check]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:

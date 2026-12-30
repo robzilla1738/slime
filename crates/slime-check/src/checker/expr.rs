@@ -357,7 +357,16 @@ impl Checker<'_> {
                 let ty = self.check_method_call(expr.id, base, method, *method_span, type_args, args, expected, expr.span);
                 // Some builtins mutate storage without invalidating its views.
                 // A task still needs exclusive access for those operations.
+                // Synchronized interior-mutability handles (atomics, channels,
+                // locks, Shared) are safe to call concurrently on one binding.
+                let shared_handle = self.expr_types.get(&base.id).is_some_and(|ty| {
+                    matches!(
+                        self.tctx.resolve(ty),
+                        Ty::AtomicU64 | Ty::AtomicBool | Ty::Chan(_) | Ty::Lock(_) | Ty::Shared(_)
+                    )
+                });
                 if !self.task_captures.is_empty()
+                    && !shared_handle
                     && (self.mut_access_exprs.contains(&base.id) || is_builtin_mutating_method(method))
                 {
                     if let Some(place) = self.extract_place_path(base) {
@@ -710,9 +719,14 @@ impl Checker<'_> {
             }
             HirExprKind::Provide { providers, body } => {
                 let prev_caps = self.active_caps.clone();
+                let has_spawn = super::t12::block_contains_spawn(body);
                 for p in providers {
                     if let Some((cap_name, val_expr)) = t11::parse_cap_binding(p) {
-                        let _ = self.check_expr(val_expr, None);
+                        let val_ty = self.check_expr(val_expr, None);
+                        if has_spawn {
+                            let val_ty = self.tctx.zonk(&val_ty, true);
+                            self.check_provider_cross_task(&val_ty, cap_name, val_expr.span);
+                        }
                         self.active_caps.insert(cap_name.to_owned());
                     } else {
                         let _ = self.check_expr(p, None);

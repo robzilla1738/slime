@@ -5,13 +5,24 @@ impl<'a> FnEmitter<'a> {
         if let Some(trap_msgs) = self.trap_msgs.as_deref_mut() {
             let loc_span = if self.cur_span.is_synthetic() { self.f.span } else { self.cur_span };
             let (file, line, col, _) = resolve_site_loc(self.trap_sources, loc_span);
-            let msg = if line > 0 {
-                format!("trap {code:?} ({}): {file}:{line}:{col}\n", code as u32)
+            let detail = self
+                .m
+                .assertion_messages
+                .get(&self.cur_span)
+                .map(String::as_str)
+                .filter(|s| !s.is_empty());
+            let mut msg = if line > 0 {
+                format!("trap {code:?} ({}): {file}:{line}:{col}", code as u32)
             } else if !file.is_empty() {
-                format!("trap {code:?} ({}): {file}\n", code as u32)
+                format!("trap {code:?} ({}): {file}", code as u32)
             } else {
-                format!("trap {code:?} ({})\n", code as u32)
+                format!("trap {code:?} ({})", code as u32)
             };
+            if let Some(detail) = detail {
+                msg.push_str(": ");
+                msg.push_str(detail);
+            }
+            msg.push('\n');
             let (id, len) = trap_msgs.intern(msg);
             let _ = writeln!(
                 self.out,
