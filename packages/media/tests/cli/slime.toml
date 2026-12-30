@@ -1,0 +1,11 @@
+[package]
+name = "media_cli"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+media = { path = "../..", capabilities = [] }
+
+[[bin]]
+name = "media-cli"
+path = "src/main.slime"

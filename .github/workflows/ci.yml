@@ -10,6 +10,7 @@ on:
       - 'v0.1.0/next'
       - 'claude/project-thread-e4uoym'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
@@ -30,8 +31,83 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/tags/')) }}
 
 jobs:
+  changes:
+    name: Classify PR changed paths
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EXPECTED_COUNT: ${{ github.event.pull_request.changed_files }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          def is_non_code_doc(path: str) -> bool:
+              if not path.endswith(".md") or path.startswith("/") or ".." in path.split("/"):
+                  return False
+              # Allowlist only non-packaged v0.1.0 planning/evidence prose; everything in
+              # code/kit/spec/book/skills/std/packages/apps/bench/runtime runs full CI.
+              if path.startswith("docs/v0.1.0/evidence/"):
+                  return path != "docs/v0.1.0/evidence/orders/R01/README.md"
+              if path.startswith("docs/v0.1.0/work/"):
+                  return True
+              return path in {
+                  "docs/v0.1.0/CHANGES.md",
+                  "docs/v0.1.0/COVERAGE.md",
+                  "docs/v0.1.0/INDEX.md",
+                  "docs/v0.1.0/OWNER-LIST.md",
+                  "docs/v0.1.0/PROMPT.md",
+                  "docs/v0.1.0/VISION.md",
+              }
+
+          docs_only = False
+          try:
+              out = subprocess.check_output(
+                  ["gh", "api", "--paginate", f"repos/{os.environ['REPO']}/pulls/{os.environ['PR_NUMBER']}/files"],
+                  text=True,
+              )
+              # --paginate concatenates JSON arrays; decode sequentially.
+              decoder = json.JSONDecoder()
+              idx, files = 0, []
+              while idx < len(out):
+                  while idx < len(out) and out[idx].isspace():
+                      idx += 1
+                  if idx >= len(out):
+                      break
+                  chunk, idx = decoder.raw_decode(out, idx)
+                  files.extend(chunk)
+              expected = int(os.environ.get("EXPECTED_COUNT", "0"))
+              # Fail safe to full CI if empty, truncated at GitHub's 3000-file cap, or count mismatches.
+              if files and len(files) < 3000 and len(files) == expected:
+                  paths = []
+                  for entry in files:
+                      paths.append(entry["filename"])
+                      if entry.get("previous_filename"):
+                          paths.append(entry["previous_filename"])
+                  docs_only = all(is_non_code_doc(p) for p in paths)
+          except Exception as exc:
+              print(f"Failing safe to full CI: {exc}")
+              docs_only = False
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"docs_only={'true' if docs_only else 'false'}\n")
+          print(f"docs_only={docs_only}")
+          PY
+
   linux:
     name: Linux x86-64 (23-gate CI + clippy + wasm32)
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -305,6 +381,8 @@ jobs:
 
   macos:
     name: macOS ${{ matrix.arch }} (tests + wasm + docs + perf gate)
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs.changes.outputs.docs_only != 'true')) }}
     timeout-minutes: 180
     strategy:
       fail-fast: false
@@ -646,8 +724,8 @@ jobs:
     name: Cross-OS deterministic .wasm SHA-256 check
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: [linux, macos]
-    if: always()
+    needs: [changes, linux, macos]
+    if: always() && !cancelled() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs.changes.outputs.docs_only != 'true'))
     steps:
       - uses: actions/checkout@v4
         with:
@@ -812,6 +890,8 @@ jobs:
 
   windows-msvc:
     name: Windows x86-64 MSVC (workspace + wasm + COFF)
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -997,6 +1077,8 @@ jobs:
 
   cross-targets:
     name: Cross-compile (Linux x86-64, Linux arm64, Windows x86-64)
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -1063,6 +1145,8 @@ jobs:
 
   desktop-package:
     name: Desktop packaging (.deb, AppImage, NSIS installer)
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs.changes.outputs.docs_only != 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -1233,8 +1317,8 @@ jobs:
 
   windows-installer-verify:
     name: Windows clean-machine install, launch, and uninstall
-    needs: desktop-package
-    if: always()
+    needs: [changes, desktop-package]
+    if: always() && !cancelled() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs.changes.outputs.docs_only != 'true'))
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -1305,6 +1389,8 @@ jobs:
 
   ci-self-check:
     name: CI self-check (${{ matrix.id }})
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs.changes.outputs.docs_only != 'true')) }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -1350,8 +1436,8 @@ jobs:
 
   promotion:
     name: CI result (promotion gate)
-    if: always()
-    needs: [linux, macos, wasm-determinism, windows-msvc, cross-targets, desktop-package, windows-installer-verify, ci-self-check]
+    if: always() && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs.changes.outputs.docs_only != 'true'))
+    needs: [changes, linux, macos, wasm-determinism, windows-msvc, cross-targets, desktop-package, windows-installer-verify, ci-self-check]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

@@ -1,0 +1,637 @@
+//! Full RFC 9639 / Xiph FLAC decoder.
+//! Verifies `fLaC` magic, `STREAMINFO` + metadata blocks, frame sync `0x3FFE`,
+//! UTF-8 coded frame/sample number, CRC-8 frame headers, CRC-16 frame footers,
+//! `CONSTANT` / `VERBATIM` / `FIXED` (0..4) / `LPC` (1..32) subframes with `i64`
+//! accumulators, Rice / Rice2 partitions, and left/right/mid-side decorrelation.
+
+use super.common.{
+    MediaError, MediaLimits, AudioPcm, media_err,
+    checked_add_usize, validate_audio_samples,
+    read_u16_be, read_u24_be, read_u32_be, match_fourcc,
+    flac_crc8, flac_crc16,
+}
+
+@copy
+pub struct FlacStreamInfo {
+    pub min_block_size: u16,
+    pub max_block_size: u16,
+    pub min_frame_size: u32,
+    pub max_frame_size: u32,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub bits_per_sample: u32,
+    pub total_samples: u64,
+    pub md5: [u8; 16],
+}
+
+struct FlacBits {
+    data: Vec<u8>,
+    byte_pos: usize,
+    bit_pos: u32,
+}
+
+impl FlacBits {
+    fn from_slice(src: [u8], start: usize) -> FlacBits {
+        let mut v: Vec<u8> = Vec.with_capacity(src.len())
+        let mut i = 0usize
+        while i < src.len() {
+            v.push(src[i])
+            i += 1usize
+        }
+        FlacBits { data: v, byte_pos: start, bit_pos: 0u32 }
+    }
+
+    fn read_bit(mut self) -> Result<u32, MediaError> {
+        if self.byte_pos >= self.data.len() {
+            return Err(media_err(.Truncated, self.byte_pos, 400u32))
+        }
+        let b = self.data[self.byte_pos].to_u32()
+        let v = (b >> (7u32 - self.bit_pos)) & 1u32
+        self.bit_pos += 1u32
+        if self.bit_pos == 8u32 {
+            self.bit_pos = 0u32
+            self.byte_pos += 1usize
+        }
+        Ok(v)
+    }
+
+    fn read_u64(mut self, count: u32) -> Result<u64, MediaError> {
+        if count > 64u32 {
+            return Err(media_err(.InvalidData, self.byte_pos, 401u32))
+        }
+        let mut out = 0u64
+        let mut rem = count
+        while rem > 0u32 {
+            if self.byte_pos >= self.data.len() {
+                return Err(media_err(.Truncated, self.byte_pos, 402u32))
+            }
+            let avail = 8u32 - self.bit_pos
+            let take = if rem < avail { rem } else { avail }
+            let shift = avail - take
+            let mask = (1u32 << take) - 1u32
+            let chunk = (self.data[self.byte_pos].to_u32() >> shift) & mask
+            out = (out << take) | chunk.to_u64()
+            self.bit_pos += take
+            if self.bit_pos == 8u32 {
+                self.bit_pos = 0u32
+                self.byte_pos += 1usize
+            }
+            rem -= take
+        }
+        Ok(out)
+    }
+
+    fn read_i64(mut self, count: u32) -> Result<i64, MediaError> {
+        if count == 0u32 {
+            return Ok(0i64)
+        }
+        let raw = self.read_u64(count)?
+        if count == 64u32 {
+            let sign_bit = 1u64 << 63u32
+            if (raw & sign_bit) != 0u64 {
+                return Ok((raw - sign_bit).to_i64() - 9223372036854775807i64 - 1i64)
+            }
+            return Ok(raw.to_i64())
+        }
+        let sign_bit = 1u64 << (count - 1u32)
+        if (raw & sign_bit) != 0u64 {
+            Ok((raw - sign_bit).to_i64() - sign_bit.to_i64())
+        } else {
+            Ok(raw.to_i64())
+        }
+    }
+
+    fn read_unary_zeros(mut self, max_zeros: u32) -> Result<u64, MediaError> {
+        let mut count = 0u64
+        while true {
+            let b = self.read_bit()?
+            if b == 1u32 {
+                return Ok(count)
+            }
+            count += 1u64
+            if count > max_zeros.to_u64() {
+                return Err(media_err(.InvalidData, self.byte_pos, 403u32))
+            }
+        }
+        Ok(count)
+    }
+
+    fn align_byte(mut self) {
+        if self.bit_pos != 0u32 {
+            self.bit_pos = 0u32
+            self.byte_pos += 1usize
+        }
+    }
+}
+
+fn read_flac_utf8_u64(data: [u8], pos: usize) -> Result<(u64, usize), MediaError> {
+    if pos >= data.len() {
+        return Err(media_err(.Truncated, pos, 410u32))
+    }
+    let first = data[pos].to_u32()
+    if (first & 0x80u32) == 0u32 {
+        return Ok((first.to_u64(), pos + 1usize))
+    }
+    let mut len = 0usize
+    let mut mask = 0u32
+    if (first & 0xe0u32) == 0xc0u32 { len = 2usize; mask = 0x1fu32 }
+    else if (first & 0xf0u32) == 0xe0u32 { len = 3usize; mask = 0x0fu32 }
+    else if (first & 0xf8u32) == 0xf0u32 { len = 4usize; mask = 0x07u32 }
+    else if (first & 0xfcu32) == 0xf8u32 { len = 5usize; mask = 0x03u32 }
+    else if (first & 0xfeu32) == 0xfcu32 { len = 6usize; mask = 0x01u32 }
+    else if first == 0xfeu32 { len = 7usize; mask = 0x00u32 }
+    else { return Err(media_err(.InvalidData, pos, 411u32)) }
+    if data.len().saturating_sub(pos) < len {
+        return Err(media_err(.Truncated, pos, 412u32))
+    }
+    let mut v = (first & mask).to_u64()
+    let mut i = 1usize
+    while i < len {
+        let c = data[pos + i].to_u32()
+        if (c & 0xc0u32) != 0x80u32 {
+            return Err(media_err(.InvalidData, pos + i, 413u32))
+        }
+        v = (v << 6u32) | (c & 0x3fu32).to_u64()
+        i += 1usize
+    }
+    Ok((v, pos + len))
+}
+
+fn parse_flac_metadata(data: [u8], limits: MediaLimits) -> Result<(FlacStreamInfo, usize), MediaError> {
+    if data.len() == 0usize {
+        return Err(media_err(.Empty, 0usize, 420u32))
+    }
+    if data.len() > limits.max_input_bytes {
+        return Err(media_err(.LimitExceeded, 0usize, 421u32))
+    }
+    if !match_fourcc(data, 0usize, 102u8, 76u8, 97u8, 67u8) {
+        return Err(media_err(.InvalidMagic, 0usize, 422u32))
+    }
+    let mut pos = 4usize
+    let mut blocks = 0usize
+    let mut saw_streaminfo = false
+    let mut is_last = false
+    let mut info = FlacStreamInfo {
+        min_block_size: 0u16,
+        max_block_size: 0u16,
+        min_frame_size: 0u32,
+        max_frame_size: 0u32,
+        sample_rate: 0u32,
+        channels: 0u32,
+        bits_per_sample: 0u32,
+        total_samples: 0u64,
+        md5: [0u8; 16],
+    }
+    while !is_last {
+        blocks += 1usize
+        if blocks > limits.max_chunks {
+            return Err(media_err(.LimitExceeded, pos, 423u32))
+        }
+        if data.len().saturating_sub(pos) < 4usize {
+            return Err(media_err(.Truncated, pos, 424u32))
+        }
+        let hdr = data[pos]
+        is_last = (hdr & 0x80u8) != 0u8
+        let btype = hdr & 0x7fu8
+        let blen = read_u24_be(data, pos + 1usize)?.to_usize()
+        let body_off = pos + 4usize
+        if data.len().saturating_sub(body_off) < blen {
+            return Err(media_err(.Truncated, body_off, 425u32))
+        }
+        if btype == 127u8 {
+            return Err(media_err(.InvalidHeader, pos, 426u32))
+        }
+        if !saw_streaminfo {
+            if btype != 0u8 || blen != 34usize {
+                return Err(media_err(.InvalidHeader, pos, 427u32))
+            }
+            let min_bs = read_u16_be(data, body_off)?
+            let max_bs = read_u16_be(data, body_off + 2usize)?
+            if min_bs < 16u16 || max_bs < min_bs {
+                return Err(media_err(.InvalidHeader, body_off, 428u32))
+            }
+            let min_fs = read_u24_be(data, body_off + 4usize)?
+            let max_fs = read_u24_be(data, body_off + 7usize)?
+            let packed = ((data[body_off + 10usize].to_u64() << 56u32) |
+                (data[body_off + 11usize].to_u64() << 48u32) |
+                (data[body_off + 12usize].to_u64() << 40u32) |
+                (data[body_off + 13usize].to_u64() << 32u32) |
+                (data[body_off + 14usize].to_u64() << 24u32) |
+                (data[body_off + 15usize].to_u64() << 16u32) |
+                (data[body_off + 16usize].to_u64() << 8u32) |
+                data[body_off + 17usize].to_u64())
+            let sr = (packed >> 44u32).to_u32()
+            let ch = (((packed >> 41u32) & 7u64) + 1u64).to_u32()
+            let bps = (((packed >> 36u32) & 31u64) + 1u64).to_u32()
+            let total = packed & 0xfffffffffu64
+            if sr == 0u32 || sr > limits.max_sample_rate || ch > limits.max_channels || bps < 4u32 || bps > 32u32 {
+                return Err(media_err(.InvalidHeader, body_off + 10usize, 429u32))
+            }
+            let mut md5: [u8; 16] = [0u8; 16]
+            let mut k = 0usize
+            while k < 16usize {
+                md5[k] = data[body_off + 18usize + k]
+                k += 1usize
+            }
+            info = FlacStreamInfo {
+                min_block_size: min_bs,
+                max_block_size: max_bs,
+                min_frame_size: min_fs,
+                max_frame_size: max_fs,
+                sample_rate: sr,
+                channels: ch,
+                bits_per_sample: bps,
+                total_samples: total,
+                md5: md5,
+            }
+            saw_streaminfo = true
+        }
+        pos = checked_add_usize(body_off, blen, pos)?
+    }
+    if !saw_streaminfo {
+        return Err(media_err(.InvalidHeader, 4usize, 430u32))
+    }
+    Ok((info, pos))
+}
+
+/// Parses and validates FLAC `STREAMINFO` and metadata blocks.
+pub fn probe_flac(data: [u8], limits: MediaLimits) -> Result<FlacStreamInfo, MediaError> {
+    let (info, _off) = parse_flac_metadata(data, limits)?
+    Ok(info)
+}
+
+fn decode_rice_residual(
+    mut br: FlacBits,
+    block_size: usize,
+    predictor_order: usize,
+    mut out: Vec<i64>,
+) -> Result<(), MediaError> {
+    let method = br.read_u64(2u32)?.to_u32()
+    if method > 1u32 {
+        return Err(media_err(.InvalidData, br.byte_pos, 440u32))
+    }
+    let param_bits = if method == 0u32 { 4u32 } else { 5u32 }
+    let escape = if method == 0u32 { 15u32 } else { 31u32 }
+    let order = br.read_u64(4u32)?.to_u32()
+    let parts = 1usize << order
+    if (block_size % parts) != 0usize {
+        return Err(media_err(.InvalidData, br.byte_pos, 441u32))
+    }
+    let part_size = block_size / parts
+    if part_size < predictor_order {
+        return Err(media_err(.InvalidData, br.byte_pos, 442u32))
+    }
+    let mut p = 0usize
+    while p < parts {
+        let count = if p == 0usize { part_size - predictor_order } else { part_size }
+        let param = br.read_u64(param_bits)?.to_u32()
+        if param == escape {
+            let rbits = br.read_u64(5u32)?.to_u32()
+            let mut k = 0usize
+            while k < count {
+                out.push(br.read_i64(rbits)?)
+                k += 1usize
+            }
+        } else {
+            let mut k = 0usize
+            while k < count {
+                let q = br.read_unary_zeros(65536u32)?
+                let r = br.read_u64(param)?
+                if param > 0u32 && q > (0u64.wrapping_sub(1u64) >> param) {
+                    return Err(media_err(.InvalidData, br.byte_pos, 443u32))
+                }
+                let z = (q << param) | r
+                let s = if (z & 1u64) == 0u64 {
+                    (z >> 1u32).to_i64()
+                } else {
+                    0i64.wrapping_sub((z >> 1u32).to_i64()).wrapping_sub(1i64)
+                }
+                out.push(s)
+                k += 1usize
+            }
+        }
+        p += 1usize
+    }
+    Ok(())
+}
+
+fn decode_subframe(mut br: FlacBits, block_size: usize, bps: u32) -> Result<Vec<i64>, MediaError> {
+    if br.read_bit()? != 0u32 {
+        return Err(media_err(.InvalidData, br.byte_pos, 450u32))
+    }
+    let stype = br.read_u64(6u32)?.to_u32()
+    let has_wasted = br.read_bit()?
+    let mut wasted = 0u32
+    if has_wasted != 0u32 {
+        wasted = br.read_unary_zeros(32u32)?.to_u32() + 1u32
+    }
+    if wasted >= bps {
+        return Err(media_err(.InvalidData, br.byte_pos, 451u32))
+    }
+    let eff_bps = bps - wasted
+    let mut samples: Vec<i64> = Vec.with_capacity(block_size)
+    if stype == 0u32 {
+        // CONSTANT
+        let v = br.read_i64(eff_bps)?
+        let mut i = 0usize
+        while i < block_size {
+            samples.push(v)
+            i += 1usize
+        }
+    } else if stype == 1u32 {
+        // VERBATIM
+        let mut i = 0usize
+        while i < block_size {
+            samples.push(br.read_i64(eff_bps)?)
+            i += 1usize
+        }
+    } else if stype >= 8u32 && stype <= 12u32 {
+        // FIXED
+        let order = (stype - 8u32).to_usize()
+        if order > block_size {
+            return Err(media_err(.InvalidData, br.byte_pos, 452u32))
+        }
+        let mut i = 0usize
+        while i < order {
+            samples.push(br.read_i64(eff_bps)?)
+            i += 1usize
+        }
+        let mut res: Vec<i64> = Vec.with_capacity(block_size - order)
+        decode_rice_residual(mut br, block_size, order, mut res)?
+        let mut r = 0usize
+        while r < res.len() {
+            let n = samples.len()
+            let pred = if order == 0usize {
+                0i64
+            } else if order == 1usize {
+                samples[n - 1usize]
+            } else if order == 2usize {
+                2i64.wrapping_mul(samples[n - 1usize]).wrapping_sub(samples[n - 2usize])
+            } else if order == 3usize {
+                3i64.wrapping_mul(samples[n - 1usize])
+                    .wrapping_sub(3i64.wrapping_mul(samples[n - 2usize]))
+                    .wrapping_add(samples[n - 3usize])
+            } else {
+                4i64.wrapping_mul(samples[n - 1usize])
+                    .wrapping_sub(6i64.wrapping_mul(samples[n - 2usize]))
+                    .wrapping_add(4i64.wrapping_mul(samples[n - 3usize]))
+                    .wrapping_sub(samples[n - 4usize])
+            }
+            samples.push(pred.wrapping_add(res[r]))
+            r += 1usize
+        }
+    } else if stype >= 32u32 && stype <= 63u32 {
+        // LPC
+        let order = (stype - 31u32).to_usize()
+        if order > block_size {
+            return Err(media_err(.InvalidData, br.byte_pos, 453u32))
+        }
+        let mut i = 0usize
+        while i < order {
+            samples.push(br.read_i64(eff_bps)?)
+            i += 1usize
+        }
+        let qlp_prec_raw = br.read_u64(4u32)?.to_u32()
+        if qlp_prec_raw == 15u32 {
+            return Err(media_err(.InvalidData, br.byte_pos, 454u32))
+        }
+        let qlp_prec = qlp_prec_raw + 1u32
+        let qlp_shift = br.read_i64(5u32)?
+        let mut coeffs: Vec<i64> = Vec.with_capacity(order)
+        i = 0usize
+        while i < order {
+            coeffs.push(br.read_i64(qlp_prec)?)
+            i += 1usize
+        }
+        let mut res: Vec<i64> = Vec.with_capacity(block_size - order)
+        decode_rice_residual(mut br, block_size, order, mut res)?
+        let mut r = 0usize
+        while r < res.len() {
+            let n = samples.len()
+            let mut sum = 0i64
+            let mut j = 0usize
+            while j < order {
+                sum = sum.wrapping_add(coeffs[j].wrapping_mul(samples[n - 1usize - j]))
+                j += 1usize
+            }
+            let pred = if qlp_shift >= 0i64 {
+                sum >> qlp_shift.to_u32()
+            } else {
+                sum << (0i64.wrapping_sub(qlp_shift)).to_u32()
+            }
+            samples.push(pred.wrapping_add(res[r]))
+            r += 1usize
+        }
+    } else {
+        return Err(media_err(.InvalidData, br.byte_pos, 455u32))
+    }
+    if wasted > 0u32 {
+        let mut i = 0usize
+        while i < samples.len() {
+            samples[i] = samples[i] << wasted
+            i += 1usize
+        }
+    }
+    Ok(samples)
+}
+
+/// Decodes a FLAC file into interleaved normalized `f32` PCM samples.
+/// Strictly verifies frame header CRC-8 and frame footer CRC-16 on every frame.
+pub fn decode_flac(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaError> {
+    let (info, start_off) = parse_flac_metadata(data, limits)?
+    if info.total_samples > 0u64 {
+        validate_audio_samples(info.sample_rate, info.channels, info.total_samples, limits, 4usize)?
+    }
+    let mut out: Vec<f32> = Vec.new()
+    let mut pos = start_off
+    let mut frames_decoded = 0usize
+    let mut total_frames_out = 0u64
+    let mut br = FlacBits.from_slice(data, start_off)
+    while pos < data.len() {
+        frames_decoded += 1usize
+        if frames_decoded > limits.max_frames {
+            return Err(media_err(.LimitExceeded, pos, 460u32))
+        }
+        if data.len().saturating_sub(pos) < 6usize {
+            return Err(media_err(.Truncated, pos, 461u32))
+        }
+        let b0 = data[pos].to_u32()
+        let b1 = data[pos + 1usize].to_u32()
+        let sync = (b0 << 6u32) | (b1 >> 2u32)
+        if sync != 0x3ffeu32 || (b1 & 0x02u32) != 0u32 {
+            return Err(media_err(.InvalidData, pos, 462u32))
+        }
+        let b2 = data[pos + 2usize].to_u32()
+        let b3 = data[pos + 3usize].to_u32()
+        let bs_code = b2 >> 4u32
+        let sr_code = b2 & 0x0fu32
+        let ch_code = b3 >> 4u32
+        let bps_code = (b3 >> 1u32) & 0x07u32
+        if (b3 & 1u32) != 0u32 {
+            return Err(media_err(.InvalidData, pos + 3usize, 463u32))
+        }
+        let (_coded_num, mut hpos) = read_flac_utf8_u64(data, pos + 4usize)?
+        let block_size = if bs_code == 1u32 {
+            192usize
+        } else if bs_code >= 2u32 && bs_code <= 5u32 {
+            576usize << (bs_code - 2u32)
+        } else if bs_code == 6u32 {
+            if hpos >= data.len() { return Err(media_err(.Truncated, hpos, 464u32)) }
+            let v = data[hpos].to_usize() + 1usize
+            hpos += 1usize
+            v
+        } else if bs_code == 7u32 {
+            let v = read_u16_be(data, hpos)?.to_usize() + 1usize
+            hpos += 2usize
+            v
+        } else if bs_code >= 8u32 {
+            256usize << (bs_code - 8u32)
+        } else {
+            return Err(media_err(.InvalidData, pos + 2usize, 465u32))
+        }
+        let frame_sr = if sr_code == 0u32 {
+            info.sample_rate
+        } else if sr_code == 1u32 { 88200u32 }
+        else if sr_code == 2u32 { 176400u32 }
+        else if sr_code == 3u32 { 192000u32 }
+        else if sr_code == 4u32 { 8000u32 }
+        else if sr_code == 5u32 { 16000u32 }
+        else if sr_code == 6u32 { 22050u32 }
+        else if sr_code == 7u32 { 24000u32 }
+        else if sr_code == 8u32 { 32000u32 }
+        else if sr_code == 9u32 { 44100u32 }
+        else if sr_code == 10u32 { 48000u32 }
+        else if sr_code == 11u32 { 96000u32 }
+        else if sr_code == 12u32 {
+            if hpos >= data.len() { return Err(media_err(.Truncated, hpos, 466u32)) }
+            let v = data[hpos].to_u32() * 1000u32
+            hpos += 1usize
+            v
+        } else if sr_code == 13u32 {
+            let v = read_u16_be(data, hpos)?.to_u32()
+            hpos += 2usize
+            v
+        } else if sr_code == 14u32 {
+            let v = read_u16_be(data, hpos)?.to_u32() * 10u32
+            hpos += 2usize
+            v
+        } else {
+            return Err(media_err(.InvalidData, pos + 2usize, 468u32))
+        }
+        if frame_sr == 0u32 || frame_sr > limits.max_sample_rate {
+            return Err(media_err(.InvalidHeader, pos + 2usize, 476u32))
+        }
+        if hpos >= data.len() {
+            return Err(media_err(.Truncated, hpos, 469u32))
+        }
+        let want_crc8 = data[hpos]
+        let got_crc8 = flac_crc8(data[pos..hpos])
+        if got_crc8 != want_crc8 {
+            return Err(media_err(.InvalidChecksum, hpos, 470u32))
+        }
+        hpos += 1usize
+        let channels = if ch_code < 8u32 {
+            (ch_code + 1u32).to_usize()
+        } else if ch_code <= 10u32 {
+            2usize
+        } else {
+            return Err(media_err(.InvalidData, pos + 3usize, 471u32))
+        }
+        if channels.to_u32() != info.channels {
+            return Err(media_err(.InvalidData, pos + 3usize, 472u32))
+        }
+        let bps = if bps_code == 0u32 { info.bits_per_sample }
+            else if bps_code == 1u32 { 8u32 }
+            else if bps_code == 2u32 { 12u32 }
+            else if bps_code == 4u32 { 16u32 }
+            else if bps_code == 5u32 { 20u32 }
+            else if bps_code == 6u32 { 24u32 }
+            else if bps_code == 7u32 { 32u32 }
+            else { return Err(media_err(.InvalidData, pos + 3usize, 473u32)) }
+        let next_frames = total_frames_out + block_size.to_u64()
+        validate_audio_samples(info.sample_rate, info.channels, next_frames, limits, pos)?
+        br.byte_pos = hpos
+        br.bit_pos = 0u32
+        let mut chans: Vec<Vec<i64>> = Vec.with_capacity(channels)
+        let mut c = 0usize
+        while c < channels {
+            let sub_bps = if (ch_code == 8u32 && c == 1usize) ||
+                (ch_code == 9u32 && c == 0usize) ||
+                (ch_code == 10u32 && c == 1usize)
+            {
+                bps + 1u32
+            } else {
+                bps
+            }
+            chans.push(decode_subframe(mut br, block_size, sub_bps)?)
+            c += 1usize
+        }
+        br.align_byte()
+        let footer_off = br.byte_pos
+        if data.len().saturating_sub(footer_off) < 2usize {
+            return Err(media_err(.Truncated, footer_off, 474u32))
+        }
+        let want_crc16 = read_u16_be(data, footer_off)?
+        let got_crc16 = flac_crc16(data[pos..footer_off])
+        if got_crc16 != want_crc16 {
+            return Err(media_err(.InvalidChecksum, footer_off, 475u32))
+        }
+        // Stereo decorrelation & normalized f32 interleave.
+        let scale = pow(2.0f64, (bps - 1u32).to_f64())
+        let mut i = 0usize
+        if ch_code == 8u32 {
+            // Left/side
+            while i < block_size {
+                let l = chans[0usize][i]
+                let s = chans[1usize][i]
+                let r = l.wrapping_sub(s)
+                out.push((l.to_f64() / scale).to_f32())
+                out.push((r.to_f64() / scale).to_f32())
+                i += 1usize
+            }
+        } else if ch_code == 9u32 {
+            // Side/right
+            while i < block_size {
+                let s = chans[0usize][i]
+                let r = chans[1usize][i]
+                let l = r.wrapping_add(s)
+                out.push((l.to_f64() / scale).to_f32())
+                out.push((r.to_f64() / scale).to_f32())
+                i += 1usize
+            }
+        } else if ch_code == 10u32 {
+            // Mid/side
+            while i < block_size {
+                let m = chans[0usize][i]
+                let s = chans[1usize][i]
+                let mid = (m << 1u32).wrapping_add(s & 1i64)
+                let l = (mid.wrapping_add(s)) >> 1u32
+                let r = (mid.wrapping_sub(s)) >> 1u32
+                out.push((l.to_f64() / scale).to_f32())
+                out.push((r.to_f64() / scale).to_f32())
+                i += 1usize
+            }
+        } else {
+            while i < block_size {
+                let mut ch = 0usize
+                while ch < channels {
+                    out.push((chans[ch][i].to_f64() / scale).to_f32())
+                    ch += 1usize
+                }
+                i += 1usize
+            }
+        }
+        total_frames_out = next_frames
+        pos = footer_off + 2usize
+    }
+    if info.total_samples > 0u64 && total_frames_out != info.total_samples {
+        return Err(media_err(.Truncated, pos, 477u32))
+    }
+    Ok(AudioPcm {
+        sample_rate: info.sample_rate,
+        channels: info.channels,
+        bits_per_sample: info.bits_per_sample,
+        frames: total_frames_out,
+        samples: out,
+    })
+}

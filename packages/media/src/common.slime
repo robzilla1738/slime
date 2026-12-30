@@ -1,0 +1,447 @@
+//! Shared media types, resource limits, checked arithmetic, bounds-checked
+//! byte cursor, and table-driven checksums (IEEE CRC-32, Ogg CRC-32,
+//! FLAC CRC-8/CRC-16, Adler-32). Zero unsafe code.
+
+@copy
+pub enum MediaFormat {
+    Unknown,
+    Png,
+    Jpeg,
+    Webp,
+    Avif,
+    Svg,
+    OpenType,
+    Wav,
+    Flac,
+    Mp3,
+    OpusOgg,
+    Mp4,
+    Webm,
+    Avi,
+}
+
+@copy
+pub enum MediaErrorKind {
+    Empty,
+    Truncated,
+    InvalidMagic,
+    InvalidHeader,
+    InvalidData,
+    InvalidChecksum,
+    InvalidDimensions,
+    IntegerOverflow,
+    LimitExceeded,
+    DecompressionBomb,
+    DepthExceeded,
+    UnsupportedFeature,
+    UnsupportedCodec,
+    SecurityViolation,
+}
+
+@copy
+pub struct MediaError {
+    pub kind: MediaErrorKind,
+    pub offset: usize,
+    pub code: u32,
+}
+
+pub fn media_err(kind: MediaErrorKind, offset: usize, code: u32) -> MediaError {
+    MediaError { kind: kind, offset: offset, code: code }
+}
+
+@copy
+pub struct MediaLimits {
+    pub max_input_bytes: usize,
+    pub max_output_bytes: usize,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_pixels: u64,
+    pub max_compression_ratio: u64,
+    pub max_chunks: usize,
+    pub max_depth: usize,
+    pub max_frames: usize,
+    pub max_samples: u64,
+    pub max_sample_rate: u32,
+    pub max_channels: u32,
+    pub max_svg_elements: usize,
+    pub max_svg_segments: usize,
+    pub max_font_glyphs: u32,
+}
+
+impl MediaLimits {
+    pub fn strict_default() -> MediaLimits {
+        MediaLimits {
+            max_input_bytes: 67108864usize,
+            max_output_bytes: 67108864usize,
+            max_width: 16384u32,
+            max_height: 16384u32,
+            max_pixels: 67108864u64,
+            max_compression_ratio: 100u64,
+            max_chunks: 65536usize,
+            max_depth: 32usize,
+            max_frames: 1000000usize,
+            max_samples: 67108864u64,
+            max_sample_rate: 384000u32,
+            max_channels: 32u32,
+            max_svg_elements: 65536usize,
+            max_svg_segments: 262144usize,
+            max_font_glyphs: 65535u32,
+        }
+    }
+}
+
+/// Decoded RGBA8 image buffer stored row-major, 4 bytes per pixel (`R, G, B, A`).
+pub struct ImageRgba {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Decoded interleaved PCM audio samples normalized to `[-1.0, 1.0]`.
+pub struct AudioPcm {
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub bits_per_sample: u32,
+    pub frames: u64,
+    pub samples: Vec<f32>,
+}
+
+/// Checks `a + b` without wrapping `usize`, returning `IntegerOverflow` on failure.
+pub fn checked_add_usize(a: usize, b: usize, offset: usize) -> Result<usize, MediaError> {
+    let max_u = 0usize.wrapping_sub(1usize)
+    if a > max_u - b {
+        return Err(media_err(.IntegerOverflow, offset, 1u32))
+    }
+    Ok(a + b)
+}
+
+/// Checks `a * b` in `u64` without wrapping.
+pub fn checked_mul_u64(a: u64, b: u64, offset: usize) -> Result<u64, MediaError> {
+    let max_u = 0u64.wrapping_sub(1u64)
+    if a == 0u64 || b == 0u64 {
+        return Ok(0u64)
+    }
+    if a > max_u / b {
+        return Err(media_err(.IntegerOverflow, offset, 2u32))
+    }
+    Ok(a * b)
+}
+
+/// Validates image dimensions and computes exact RGBA8 byte count safely.
+pub fn validate_image_rgba_bytes(
+    width: u32,
+    height: u32,
+    limits: MediaLimits,
+    offset: usize,
+) -> Result<usize, MediaError> {
+    if width == 0u32 || height == 0u32 {
+        return Err(media_err(.InvalidDimensions, offset, 1u32))
+    }
+    if width > limits.max_width || height > limits.max_height {
+        return Err(media_err(.LimitExceeded, offset, 2u32))
+    }
+    let pixels = checked_mul_u64(width.to_u64(), height.to_u64(), offset)?
+    if pixels > limits.max_pixels {
+        return Err(media_err(.LimitExceeded, offset, 3u32))
+    }
+    let bytes = checked_mul_u64(pixels, 4u64, offset)?
+    if bytes > limits.max_output_bytes.to_u64() {
+        return Err(media_err(.LimitExceeded, offset, 4u32))
+    }
+    Ok(bytes.to_usize())
+}
+
+/// Validates audio stream header and computes total sample count safely.
+pub fn validate_audio_samples(
+    sample_rate: u32,
+    channels: u32,
+    frames: u64,
+    limits: MediaLimits,
+    offset: usize,
+) -> Result<u64, MediaError> {
+    if sample_rate == 0u32 || sample_rate > limits.max_sample_rate {
+        return Err(media_err(.InvalidHeader, offset, 1u32))
+    }
+    if channels == 0u32 || channels > limits.max_channels {
+        return Err(media_err(.InvalidHeader, offset, 2u32))
+    }
+    let total = checked_mul_u64(frames, channels.to_u64(), offset)?
+    if total > limits.max_samples {
+        return Err(media_err(.LimitExceeded, offset, 5u32))
+    }
+    let bytes = checked_mul_u64(total, 4u64, offset)?
+    if bytes > limits.max_output_bytes.to_u64() {
+        return Err(media_err(.LimitExceeded, offset, 6u32))
+    }
+    Ok(total)
+}
+
+/// Bounds-checked slice helpers (never panic on truncated or overflowing offsets).
+pub fn read_u8_at(data: [u8], pos: usize) -> Result<u8, MediaError> {
+    if pos >= data.len() {
+        return Err(media_err(.Truncated, pos, 1u32))
+    }
+    Ok(data[pos])
+}
+
+pub fn read_u16_be(data: [u8], pos: usize) -> Result<u16, MediaError> {
+    if data.len().saturating_sub(pos) < 2usize {
+        return Err(media_err(.Truncated, pos, 2u32))
+    }
+    Ok(((data[pos].to_u32() << 8u32) | data[pos + 1usize].to_u32()).to_u16())
+}
+
+pub fn read_i16_be(data: [u8], pos: usize) -> Result<i16, MediaError> {
+    let v = read_u16_be(data, pos)?.to_u32()
+    let s = if v >= 32768u32 { v.to_i32() - 65536i32 } else { v.to_i32() }
+    Ok(s.to_i16())
+}
+
+pub fn read_u16_le(data: [u8], pos: usize) -> Result<u16, MediaError> {
+    if data.len().saturating_sub(pos) < 2usize {
+        return Err(media_err(.Truncated, pos, 3u32))
+    }
+    Ok((data[pos].to_u32() | (data[pos + 1usize].to_u32() << 8u32)).to_u16())
+}
+
+pub fn read_i16_le(data: [u8], pos: usize) -> Result<i16, MediaError> {
+    let v = read_u16_le(data, pos)?.to_u32()
+    let s = if v >= 32768u32 { v.to_i32() - 65536i32 } else { v.to_i32() }
+    Ok(s.to_i16())
+}
+
+pub fn read_u24_be(data: [u8], pos: usize) -> Result<u32, MediaError> {
+    if data.len().saturating_sub(pos) < 3usize {
+        return Err(media_err(.Truncated, pos, 4u32))
+    }
+    Ok((data[pos].to_u32() << 16u32) | (data[pos + 1usize].to_u32() << 8u32) | data[pos + 2usize].to_u32())
+}
+
+pub fn read_u24_le(data: [u8], pos: usize) -> Result<u32, MediaError> {
+    if data.len().saturating_sub(pos) < 3usize {
+        return Err(media_err(.Truncated, pos, 5u32))
+    }
+    Ok(data[pos].to_u32() | (data[pos + 1usize].to_u32() << 8u32) | (data[pos + 2usize].to_u32() << 16u32))
+}
+
+pub fn read_u32_be(data: [u8], pos: usize) -> Result<u32, MediaError> {
+    if data.len().saturating_sub(pos) < 4usize {
+        return Err(media_err(.Truncated, pos, 6u32))
+    }
+    Ok((data[pos].to_u32() << 24u32) |
+        (data[pos + 1usize].to_u32() << 16u32) |
+        (data[pos + 2usize].to_u32() << 8u32) |
+        data[pos + 3usize].to_u32())
+}
+
+pub fn read_i32_be(data: [u8], pos: usize) -> Result<i32, MediaError> {
+    let v = read_u32_be(data, pos)?.to_u64()
+    let s = if v >= 2147483648u64 { v.to_i64() - 4294967296i64 } else { v.to_i64() }
+    Ok(s.to_i32())
+}
+
+pub fn read_u32_le(data: [u8], pos: usize) -> Result<u32, MediaError> {
+    if data.len().saturating_sub(pos) < 4usize {
+        return Err(media_err(.Truncated, pos, 7u32))
+    }
+    Ok(data[pos].to_u32() |
+        (data[pos + 1usize].to_u32() << 8u32) |
+        (data[pos + 2usize].to_u32() << 16u32) |
+        (data[pos + 3usize].to_u32() << 24u32))
+}
+
+pub fn read_i32_le(data: [u8], pos: usize) -> Result<i32, MediaError> {
+    let v = read_u32_le(data, pos)?.to_u64()
+    let s = if v >= 2147483648u64 { v.to_i64() - 4294967296i64 } else { v.to_i64() }
+    Ok(s.to_i32())
+}
+
+pub fn read_u64_be(data: [u8], pos: usize) -> Result<u64, MediaError> {
+    if data.len().saturating_sub(pos) < 8usize {
+        return Err(media_err(.Truncated, pos, 8u32))
+    }
+    let hi = read_u32_be(data, pos)?.to_u64()
+    let lo = read_u32_be(data, pos + 4usize)?.to_u64()
+    Ok((hi << 32u32) | lo)
+}
+
+pub fn read_u64_le(data: [u8], pos: usize) -> Result<u64, MediaError> {
+    if data.len().saturating_sub(pos) < 8usize {
+        return Err(media_err(.Truncated, pos, 9u32))
+    }
+    let lo = read_u32_le(data, pos)?.to_u64()
+    let hi = read_u32_le(data, pos + 4usize)?.to_u64()
+    Ok((hi << 32u32) | lo)
+}
+
+pub fn match_fourcc(data: [u8], pos: usize, a: u8, b: u8, c: u8, d: u8) -> bool {
+    if data.len().saturating_sub(pos) < 4usize {
+        return false
+    }
+    data[pos] == a && data[pos + 1usize] == b && data[pos + 2usize] == c && data[pos + 3usize] == d
+}
+
+pub fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    let u = v.to_u32()
+    out.push((u & 0xffu32).to_u8())
+    out.push(((u >> 8u32) & 0xffu32).to_u8())
+}
+
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+pub fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+pub fn alloc_zeroed_bytes(len: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.with_capacity(len)
+    let mut i = 0usize
+    while i < len {
+        out.push(0u8)
+        i += 1usize
+    }
+    out
+}
+
+/// Builds a 256-entry reflected IEEE CRC-32 table (polynomial `0xEDB88320`).
+pub fn make_crc32_table() -> [u32; 256] {
+    let mut tbl: [u32; 256] = [0u32; 256]
+    let mut i = 0usize
+    while i < 256usize {
+        let mut c = i.to_u32()
+        let mut b = 0u32
+        while b < 8u32 {
+            if (c & 1u32) != 0u32 {
+                c = (c >> 1u32) ^ 0xedb88320u32
+            } else {
+                c = c >> 1u32
+            }
+            b += 1u32
+        }
+        tbl[i] = c
+        i += 1usize
+    }
+    tbl
+}
+
+/// Fast table-driven IEEE CRC-32 update (`start = 0u32`).
+pub fn crc32_table_update(tbl: [u32; 256], crc_in: u32, data: [u8]) -> u32 {
+    let mut c = crc_in ^ 0xffffffffu32
+    let mut i = 0usize
+    let n = data.len()
+    while i < n {
+        let idx = ((c ^ data[i].to_u32()) & 0xffu32).to_usize()
+        c = tbl[idx] ^ (c >> 8u32)
+        i += 1usize
+    }
+    c ^ 0xffffffffu32
+}
+
+pub fn crc32_fast(data: [u8]) -> u32 {
+    let tbl = make_crc32_table()
+    crc32_table_update(tbl, 0u32, data)
+}
+
+/// Ogg CRC-32 (non-reflected polynomial `0x04C11DB7`, init 0, xorout 0).
+pub fn make_ogg_crc32_table() -> [u32; 256] {
+    let mut tbl: [u32; 256] = [0u32; 256]
+    let mut i = 0usize
+    while i < 256usize {
+        let mut r = i.to_u32() << 24u32
+        let mut b = 0u32
+        while b < 8u32 {
+            if (r & 0x80000000u32) != 0u32 {
+                r = (r << 1u32) ^ 0x04c11db7u32
+            } else {
+                r = r << 1u32
+            }
+            b += 1u32
+        }
+        tbl[i] = r
+        i += 1usize
+    }
+    tbl
+}
+
+pub fn ogg_crc32_update(tbl: [u32; 256], crc_in: u32, data: [u8]) -> u32 {
+    let mut c = crc_in
+    let mut i = 0usize
+    let n = data.len()
+    while i < n {
+        let idx = (((c >> 24u32) ^ data[i].to_u32()) & 0xffu32).to_usize()
+        c = (c << 8u32) ^ tbl[idx]
+        i += 1usize
+    }
+    c
+}
+
+/// FLAC frame header CRC-8 (polynomial `0x07`, init 0).
+pub fn flac_crc8(data: [u8]) -> u8 {
+    let mut crc = 0u32
+    let mut i = 0usize
+    while i < data.len() {
+        crc = crc ^ data[i].to_u32()
+        let mut b = 0u32
+        while b < 8u32 {
+            if (crc & 0x80u32) != 0u32 {
+                crc = ((crc << 1u32) ^ 0x07u32) & 0xffu32
+            } else {
+                crc = (crc << 1u32) & 0xffu32
+            }
+            b += 1u32
+        }
+        i += 1usize
+    }
+    crc.to_u8()
+}
+
+/// FLAC frame footer CRC-16 (polynomial `0x8005`, init 0).
+pub fn flac_crc16(data: [u8]) -> u16 {
+    let mut crc = 0u32
+    let mut i = 0usize
+    while i < data.len() {
+        crc = crc ^ (data[i].to_u32() << 8u32)
+        let mut b = 0u32
+        while b < 8u32 {
+            if (crc & 0x8000u32) != 0u32 {
+                crc = ((crc << 1u32) ^ 0x8005u32) & 0xffffu32
+            } else {
+                crc = (crc << 1u32) & 0xffffu32
+            }
+            b += 1u32
+        }
+        i += 1usize
+    }
+    crc.to_u16()
+}
+
+/// Fast Adler-32 with deferred modulo every 5552 bytes (RFC 1950).
+pub fn adler32_fast(data: [u8]) -> u32 {
+    let mut s1 = 1u32
+    let mut s2 = 0u32
+    let mut i = 0usize
+    let n = data.len()
+    while i < n {
+        let mut chunk = n - i
+        if chunk > 5552usize {
+            chunk = 5552usize
+        }
+        let end = i + chunk
+        while i < end {
+            s1 += data[i].to_u32()
+            s2 += s1
+            i += 1usize
+        }
+        s1 = s1 % 65521u32
+        s2 = s2 % 65521u32
+    }
+    (s2 << 16u32) | s1
+}

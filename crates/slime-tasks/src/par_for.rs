@@ -126,6 +126,190 @@ where
     );
 }
 
+/// Mutate `data` in place across strictly disjoint chunks (`split_at_mut`, zero `unsafe`).
+///
+/// Each worker invocation receives `(start_index, &mut data[start_index..end_index])`.
+/// Matches a serial loop exactly when `body` depends only on each element's own slot.
+pub fn par_for_disjoint<T, F>(threads: usize, data: &mut [T], leaf_size: usize, body: F)
+where
+    T: Send,
+    F: Fn(usize, &mut [T]) + Sync,
+{
+    let len = data.len();
+    if len == 0 {
+        return;
+    }
+    let leaf = if leaf_size > 0 {
+        leaf_size
+    } else {
+        len.div_ceil(PAR_TARGET_CHUNKS).max(1)
+    };
+    let n_leaves = leaf_count(len, leaf);
+    let workers = effective_worker_count(threads, n_leaves);
+    if workers == 1 {
+        body(0, data);
+        return;
+    }
+    // Split recursively along the exact same `mid = lo + n / 2` tree so chunks are disjoint.
+    let mut chunks: Vec<(usize, &mut [T])> = Vec::with_capacity(n_leaves);
+    split_disjoint(0, data, leaf, &mut chunks);
+    chunks.reverse();
+    let queue = std::sync::Mutex::new(chunks);
+    let pop_next = || queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 0..(workers - 1) {
+            let pop_next = &pop_next;
+            let body = &body;
+            handles.push(s.spawn(move || {
+                while let Some((start, slice)) = pop_next() {
+                    body(start, slice);
+                }
+            }));
+        }
+        while let Some((start, slice)) = pop_next() {
+            body(start, slice);
+        }
+        for handle in handles {
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    });
+}
+
+fn split_disjoint<'a, T>(lo: usize, slice: &'a mut [T], leaf: usize, out: &mut Vec<(usize, &'a mut [T])>) {
+    let n = slice.len();
+    if n <= leaf {
+        out.push((lo, slice));
+        return;
+    }
+    let mid = n / 2;
+    let (left, right) = slice.split_at_mut(mid);
+    split_disjoint(lo, left, leaf, out);
+    split_disjoint(lo + mid, right, leaf, out);
+}
+
+/// Map `items` in parallel across bounded workers, preserving exact serial output order.
+pub fn par_map<T, R, F>(threads: usize, items: &[T], leaf_size: usize, f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(usize, &T) -> R + Sync,
+{
+    let len = items.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let leaf = if leaf_size > 0 {
+        leaf_size
+    } else {
+        len.div_ceil(PAR_TARGET_CHUNKS).max(1)
+    };
+    let n_leaves = leaf_count(len, leaf);
+    let workers = if leaf_size > 0 {
+        effective_worker_count(threads, n_leaves)
+    } else {
+        effective_worker_count(threads, len)
+    };
+    if workers == 1 {
+        return items.iter().enumerate().map(|(i, x)| f(i, x)).collect();
+    }
+    if leaf_size == 0 {
+        let q = len / workers;
+        let r = len % workers;
+        let split = |w: usize| (w * q + w.min(r))..((w + 1) * q + (w + 1).min(r));
+        let mut out = Vec::with_capacity(len);
+        let mut rest: Vec<Vec<R>> = Vec::with_capacity(workers - 1);
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers - 1);
+            for w in 1..workers {
+                let range = split(w);
+                let lo = range.start;
+                let slice = &items[range];
+                let f = &f;
+                handles.push(s.spawn(move || {
+                    let mut buf = Vec::with_capacity(slice.len());
+                    buf.extend(slice.iter().enumerate().map(|(off, x)| f(lo + off, x)));
+                    buf
+                }));
+            }
+            let r0 = split(0);
+            out.extend(items[r0].iter().enumerate().map(|(off, x)| f(off, x)));
+            for handle in handles {
+                match handle.join() {
+                    Ok(buf) => rest.push(buf),
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
+            }
+        });
+        for mut buf in rest {
+            out.append(&mut buf);
+        }
+        return out;
+    }
+    let next_idx = AtomicUsize::new(0);
+    let mut leaves: Vec<Option<Vec<R>>> = (0..n_leaves).map(|_| None).collect();
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 0..(workers - 1) {
+            let next_idx = &next_idx;
+            let f = &f;
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n_leaves {
+                        break;
+                    }
+                    let range = leaf_range(len, leaf, idx);
+                    let mut buf = Vec::with_capacity(range.len());
+                    for i in range {
+                        buf.push(f(i, &items[i]));
+                    }
+                    local.push((idx, buf));
+                }
+                local
+            }));
+        }
+        let mut main_local = Vec::new();
+        loop {
+            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+            if idx >= n_leaves {
+                break;
+            }
+            let range = leaf_range(len, leaf, idx);
+            let mut buf = Vec::with_capacity(range.len());
+            for i in range {
+                buf.push(f(i, &items[i]));
+            }
+            main_local.push((idx, buf));
+        }
+        for (idx, buf) in main_local {
+            leaves[idx] = Some(buf);
+        }
+        for handle in handles {
+            let local = match handle.join() {
+                Ok(v) => v,
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            for (idx, buf) in local {
+                leaves[idx] = Some(buf);
+            }
+        }
+    });
+    let mut out = if let Some(mut first) = leaves[0].take() {
+        first.reserve(len - first.len());
+        first
+    } else {
+        Vec::with_capacity(len)
+    };
+    for mut chunk in leaves.into_iter().skip(1).flatten() {
+        out.append(&mut chunk);
+    }
+    out
+}
+
 fn reduce_inline<T, M, R>(lo: usize, hi: usize, leaf: usize, map_leaf: &M, reduce: &R) -> T
 where
     M: Fn(Range<usize>) -> T + Sync,
