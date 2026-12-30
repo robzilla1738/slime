@@ -505,9 +505,6 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
 
-                    self.self_builtin_target.pop();
-                    self.self_type_stack.pop();
-                    self.type_param_scopes.pop();
                     let trait_args = imp
                         .trait_ref
                         .as_ref()
@@ -518,6 +515,9 @@ impl<'a> LowerCtx<'a> {
                             _ => None,
                         })
                         .unwrap_or_default();
+                    self.self_builtin_target.pop();
+                    self.self_type_stack.pop();
+                    self.type_param_scopes.pop();
                     let impl_idx = self.impls.len();
                     self.impls.push(HirImpl {
                         generics: impl_generics,
