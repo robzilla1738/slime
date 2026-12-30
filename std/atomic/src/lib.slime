@@ -547,10 +547,13 @@ pub fn swap_bool(a: OrderedBool, value: bool, order: Ordering) -> Result<bool, O
     Ok(a.cell.swap(value))
 }
 
-/// Attempts a false-to-true flag transition using a valid acquire/rmw ordering.
+/// Attempts a false-to-true flag transition using an acquire ordering
+/// (`Acquire`, `AcqRel`, or `SeqCst`).
 @no_alloc
 pub fn try_acquire_flag(a: OrderedBool, order: Ordering) -> Result<bool, OrderError> {
-    let _ = validate_load_order(order)?
+    if !order_is_acquire(order) {
+        return Err(.InvalidLoadOrder)
+    }
     Ok(!a.cell.swap(true))
 }
 
@@ -655,9 +658,12 @@ test "OrderedU32, OrderedI64, and OrderedBool wrap and validate cleanly" {
     let f = new_bool(false)
     assert load_bool(f, .Release) == Err(.InvalidLoadOrder)
     assert release_flag(f, .Acquire) == Err(.InvalidStoreOrder)
+    assert try_acquire_flag(f, .Relaxed) == Err(.InvalidLoadOrder)
     assert try_acquire_flag(f, .Release) == Err(.InvalidLoadOrder)
     assert try_acquire_flag(f, .Acquire)?
-    assert !try_acquire_flag(f, .Acquire)?
+    assert !try_acquire_flag(f, .AcqRel)?
+    release_flag(f, .Release)?
+    assert try_acquire_flag(f, .SeqCst)?
     release_flag(f, .Release)?
     assert !load_bool(f, .Acquire)?
     assert !swap_bool(f, true, .AcqRel)?

@@ -654,15 +654,62 @@ fn eventcount(store_ord: MemoryOrder, load_ord: MemoryOrder) -> Program {
     )
 }
 
+fn without_races(mut program: Program) -> Program {
+    program.check_data_races = false;
+    program
+}
+
 #[test]
 fn ten_lock_free_structures_good_clean_and_broken_caught_replayable() {
     // 1. Message-passing publication
-    assert_clean(&mp_publish(Release, Acquire), MemoryModel::Rc11);
-    assert_clean(&mp_publish(Release, Acquire), MemoryModel::ArmV8);
-    assert_clean(&mp_publish(Relaxed, Relaxed), MemoryModel::Sc);
-    let _ = assert_caught_and_replayable(&mp_publish(Relaxed, Relaxed), MemoryModel::Pso);
-    let _ = assert_caught_and_replayable(&mp_publish(Relaxed, Relaxed), MemoryModel::Rc11);
-    let _ = assert_caught_and_replayable(&mp_publish(Relaxed, Relaxed), MemoryModel::ArmV8);
+    for m in [MemoryModel::Sc, MemoryModel::Tso, MemoryModel::Pso, MemoryModel::Rc11, MemoryModel::ArmV8] {
+        assert_clean(&mp_publish(Release, Acquire), m);
+    }
+    // Hardware value reordering only (check_data_races=false): Relaxed passes SC/TSO, fails PSO/RC11/ARMv8.
+    assert_clean(&without_races(mp_publish(Relaxed, Relaxed)), MemoryModel::Sc);
+    assert_clean(&without_races(mp_publish(Relaxed, Relaxed)), MemoryModel::Tso);
+    let _ = assert_caught_and_replayable(&without_races(mp_publish(Relaxed, Relaxed)), MemoryModel::Pso);
+    // C11 DRF (check_data_races=true): unsynchronized plain access is caught on ALL 5 models.
+    // On SC/TSO the value assertion still holds, so the defect must be DataRace specifically;
+    // on PSO/RC11/ARMv8 either AssertionFailed (stale read) or DataRace fires first.
+    for m in [MemoryModel::Sc, MemoryModel::Tso] {
+        let trace = assert_caught_and_replayable(&mp_publish(Relaxed, Relaxed), m);
+        assert!(matches!(trace.violation, ViolationKind::DataRace { .. }), "expected DataRace on {}", m.name());
+    }
+    for m in [MemoryModel::Pso, MemoryModel::Rc11, MemoryModel::ArmV8] {
+        let trace = assert_caught_and_replayable(&mp_publish(Relaxed, Relaxed), m);
+        assert!(
+            matches!(trace.violation, ViolationKind::DataRace { .. } | ViolationKind::AssertionFailed { .. }),
+            "expected DataRace or AssertionFailed on {}",
+            m.name()
+        );
+    }
+    let plain_ww = make_prog(
+        "plain_ww",
+        &[("x", 0)],
+        vec![
+            ("w0", vec![Op::PlainStore { loc: l(0), val: e_const(1) }]),
+            ("w1", vec![Op::PlainStore { loc: l(0), val: e_const(2) }]),
+        ],
+        vec![],
+        true,
+    );
+    let plain_wr = make_prog(
+        "plain_wr",
+        &[("x", 0)],
+        vec![
+            ("w", vec![Op::PlainStore { loc: l(0), val: e_const(1) }]),
+            ("r", vec![Op::PlainLoad { dst: r(0), loc: l(0) }]),
+        ],
+        vec![],
+        true,
+    );
+    for m in [MemoryModel::Sc, MemoryModel::Tso, MemoryModel::Pso, MemoryModel::Rc11, MemoryModel::ArmV8] {
+        let tw = assert_caught_and_replayable(&plain_ww, m);
+        assert!(matches!(tw.violation, ViolationKind::DataRace { .. }), "plain W/W on {}", m.name());
+        let tr = assert_caught_and_replayable(&plain_wr, m);
+        assert!(matches!(tr.violation, ViolationKind::DataRace { .. }), "plain W/R on {}", m.name());
+    }
 
     // 2. Dekker mutual exclusion
     assert_clean(&dekker_lock(SeqCst, SeqCst), MemoryModel::Rc11);
@@ -672,24 +719,27 @@ fn ten_lock_free_structures_good_clean_and_broken_caught_replayable() {
     let _ = assert_caught_and_replayable(&dekker_lock(Release, Acquire), MemoryModel::Rc11);
     let _ = assert_caught_and_replayable(&dekker_lock(Release, Acquire), MemoryModel::ArmV8);
 
-    // 3. Treiber stack
+    // 3. Treiber stack (single-item publication kernel)
     assert_clean(&treiber_stack(Release, Acquire), MemoryModel::Rc11);
     assert_clean(&treiber_stack(Release, Acquire), MemoryModel::ArmV8);
-    assert_clean(&treiber_stack(Relaxed, Relaxed), MemoryModel::Sc);
+    assert_clean(&without_races(treiber_stack(Relaxed, Relaxed)), MemoryModel::Sc);
+    let _ = assert_caught_and_replayable(&treiber_stack(Relaxed, Relaxed), MemoryModel::Sc);
     let _ = assert_caught_and_replayable(&treiber_stack(Relaxed, Relaxed), MemoryModel::Rc11);
     let _ = assert_caught_and_replayable(&treiber_stack(Relaxed, Relaxed), MemoryModel::ArmV8);
 
-    // 4. Michael-Scott queue
+    // 4. Michael-Scott queue (single-item publication kernel)
     assert_clean(&ms_queue(Release, Acquire), MemoryModel::Rc11);
     assert_clean(&ms_queue(Release, Acquire), MemoryModel::ArmV8);
-    assert_clean(&ms_queue(Relaxed, Relaxed), MemoryModel::Sc);
+    assert_clean(&without_races(ms_queue(Relaxed, Relaxed)), MemoryModel::Sc);
+    let _ = assert_caught_and_replayable(&ms_queue(Relaxed, Relaxed), MemoryModel::Sc);
     let _ = assert_caught_and_replayable(&ms_queue(Relaxed, Relaxed), MemoryModel::Rc11);
     let _ = assert_caught_and_replayable(&ms_queue(Relaxed, Relaxed), MemoryModel::ArmV8);
 
     // 5. SPSC ring buffer with slot reuse
     assert_clean(&spsc_ring(Release, Release), MemoryModel::Rc11);
     assert_clean(&spsc_ring(Release, Release), MemoryModel::ArmV8);
-    assert_clean(&spsc_ring(Relaxed, Release), MemoryModel::Sc);
+    assert_clean(&without_races(spsc_ring(Relaxed, Release)), MemoryModel::Sc);
+    let _ = assert_caught_and_replayable(&spsc_ring(Relaxed, Release), MemoryModel::Sc);
     let _ = assert_caught_and_replayable(&spsc_ring(Relaxed, Release), MemoryModel::Rc11);
     let _ = assert_caught_and_replayable(&spsc_ring(Release, Relaxed), MemoryModel::Rc11);
 
@@ -704,13 +754,15 @@ fn ten_lock_free_structures_good_clean_and_broken_caught_replayable() {
     // 7. TAS spinlock
     assert_clean(&tas_spinlock(Acquire, Release), MemoryModel::Rc11);
     assert_clean(&tas_spinlock(Acquire, Release), MemoryModel::ArmV8);
-    assert_clean(&tas_spinlock(Relaxed, Relaxed), MemoryModel::Sc);
+    assert_clean(&without_races(tas_spinlock(Relaxed, Relaxed)), MemoryModel::Sc);
+    let _ = assert_caught_and_replayable(&tas_spinlock(Relaxed, Relaxed), MemoryModel::Sc);
     let _ = assert_caught_and_replayable(&tas_spinlock(Relaxed, Relaxed), MemoryModel::Rc11);
     let _ = assert_caught_and_replayable(&tas_spinlock(Acquire, Relaxed), MemoryModel::Rc11);
 
     // 8. Intrusive Arc::drop refcount
     assert_clean(&arc_refcount(true), MemoryModel::Rc11);
     assert_clean(&arc_refcount(true), MemoryModel::ArmV8);
+    let _ = assert_caught_and_replayable(&arc_refcount(false), MemoryModel::Sc);
     let _ = assert_caught_and_replayable(&arc_refcount(false), MemoryModel::Rc11);
     let _ = assert_caught_and_replayable(&arc_refcount(false), MemoryModel::ArmV8);
 
@@ -960,6 +1012,48 @@ fn ordering_matrix_validation_and_tampered_trace_rejection() {
     let mut trace2 = assert_caught_and_replayable(&broken_mp, MemoryModel::Rc11);
     trace2.violation = ViolationKind::InvariantViolated { name: "fake".into() };
     assert!(replay_trace(&broken_mp, &trace2).is_err());
+
+    // Round-2 tamper checks: final_regs, load/store/plain-load/init forged fields.
+    let base_trace = assert_caught_and_replayable(&broken_mp, MemoryModel::Rc11);
+    let mut emptied = base_trace.clone();
+    for tregs in &mut emptied.final_regs {
+        tregs.clear();
+    }
+    assert!(replay_trace(&broken_mp, &emptied).is_err());
+
+    let mut duped = base_trace.clone();
+    if let Some(first) = duped.final_regs.get_mut(1).and_then(|v| v.first().copied()) {
+        duped.final_regs[1].push(first);
+    }
+    assert!(replay_trace(&broken_mp, &duped).is_err());
+
+    let mut forged_load_deps = base_trace.clone();
+    if let Some(ev) = forged_load_deps.events.iter_mut().find(|e| e.kind == slime_replay::weakmem::EventKind::Load) {
+        ev.data_deps.push(0);
+    }
+    assert!(replay_trace(&broken_mp, &forged_load_deps).is_err());
+
+    let mut forged_plain_ord = base_trace.clone();
+    if let Some(ev) = forged_plain_ord.events.iter_mut().find(|e| e.kind == slime_replay::weakmem::EventKind::Load && e.is_plain) {
+        ev.order = SeqCst;
+    }
+    assert!(replay_trace(&broken_mp, &forged_plain_ord).is_err());
+
+    let mut forged_store_rv = base_trace.clone();
+    if let Some(ev) = forged_store_rv.events.iter_mut().find(|e| e.kind == slime_replay::weakmem::EventKind::Store) {
+        ev.read_val = Some(1);
+    }
+    assert!(replay_trace(&broken_mp, &forged_store_rv).is_err());
+
+    let mut forged_load_wv = base_trace.clone();
+    if let Some(ev) = forged_load_wv.events.iter_mut().find(|e| e.kind == slime_replay::weakmem::EventKind::Load) {
+        ev.write_val = Some(1);
+    }
+    assert!(replay_trace(&broken_mp, &forged_load_wv).is_err());
+
+    let mut forged_init = base_trace.clone();
+    forged_init.events[0].data_deps.push(0);
+    assert!(replay_trace(&broken_mp, &forged_init).is_err());
 
     // Verify `std/atomic` uses exact same ordering codes `0..=4`.
     let std_atomic_src = std::fs::read_to_string(

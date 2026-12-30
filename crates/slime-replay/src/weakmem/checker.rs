@@ -1021,10 +1021,18 @@ pub fn replay_trace(program: &Program, trace: &ReplayTrace) -> Result<ViolationK
     }
     for (idx, &(loc, val)) in program.init.iter().enumerate() {
         let ev = &events[idx];
-        if ev.kind != EventKind::InitWrite
+        if ev.id != idx
+            || ev.kind != EventKind::InitWrite
             || ev.tid != INIT_TID
+            || ev.po_idx != idx
             || ev.loc != Some(loc)
+            || ev.order != MemoryOrder::Release
+            || ev.is_plain
+            || ev.read_val.is_some()
             || ev.write_val != Some(val)
+            || ev.rf_from.is_some()
+            || !ev.data_deps.is_empty()
+            || !ev.ctrl_deps.is_empty()
         {
             return Err(WeakMemError::InvalidReplay(format!(
                 "init event {idx} mismatch"
@@ -1108,7 +1116,11 @@ pub fn replay_trace(program: &Program, trace: &ReplayTrace) -> Result<ViolationK
                         let expected_ctrl = current_ctrl_deps(&ctrl);
                         if ev.kind != EventKind::Fence
                             || ev.order != order
+                            || ev.is_plain
                             || ev.loc.is_some()
+                            || ev.read_val.is_some()
+                            || ev.write_val.is_some()
+                            || !ev.data_deps.is_empty()
                             || ev.ctrl_deps != expected_ctrl
                         {
                             return Err(WeakMemError::InvalidReplay(format!(
@@ -1132,6 +1144,8 @@ pub fn replay_trace(program: &Program, trace: &ReplayTrace) -> Result<ViolationK
                             || ev.loc != Some(loc)
                             || ev.order != order
                             || ev.is_plain
+                            || ev.write_val.is_some()
+                            || !ev.data_deps.is_empty()
                             || ev.ctrl_deps != expected_ctrl
                         {
                             return Err(WeakMemError::InvalidReplay(format!(
@@ -1148,7 +1162,10 @@ pub fn replay_trace(program: &Program, trace: &ReplayTrace) -> Result<ViolationK
                         let expected_ctrl = current_ctrl_deps(&ctrl);
                         if ev.kind != EventKind::Load
                             || ev.loc != Some(loc)
+                            || ev.order != MemoryOrder::Relaxed
                             || !ev.is_plain
+                            || ev.write_val.is_some()
+                            || !ev.data_deps.is_empty()
                             || ev.ctrl_deps != expected_ctrl
                         {
                             return Err(WeakMemError::InvalidReplay(format!(
@@ -1246,19 +1263,22 @@ pub fn replay_trace(program: &Program, trace: &ReplayTrace) -> Result<ViolationK
         }
     }
 
-    // Re-check final registers against trace snapshot.
-    if trace.final_regs.len() != regs.len() {
-        return Err(WeakMemError::InvalidReplay("final_regs thread count mismatch".into()));
+    // Re-check final registers for exact equality (no missing, duplicate, or forged entries).
+    let mut used_regs: Vec<BTreeSet<u16>> = vec![BTreeSet::new(); program.threads.len()];
+    for (tid, t) in program.threads.iter().enumerate() {
+        collect_written_regs(&t.ops, &mut used_regs[tid]);
     }
-    for (tid, pairs) in trace.final_regs.iter().enumerate() {
-        for &(reg, val) in pairs {
-            if reg.0 >= MAX_REGS || regs[tid][reg.0 as usize] != val {
-                return Err(WeakMemError::InvalidReplay(format!(
-                    "thread {tid} register r{} mismatch",
-                    reg.0
-                )));
-            }
-        }
+    let expected_final_regs: Vec<Vec<(RegId, u64)>> = used_regs
+        .into_iter()
+        .enumerate()
+        .map(|(tid, set)| {
+            set.into_iter()
+                .map(|r| (RegId(r), regs[tid][r as usize]))
+                .collect()
+        })
+        .collect();
+    if trace.final_regs != expected_final_regs {
+        return Err(WeakMemError::InvalidReplay("final_regs mismatch".into()));
     }
 
     // Re-check axiomatic consistency under the recorded model.
@@ -1325,6 +1345,7 @@ fn check_replay_store(
         || ev.loc != Some(loc)
         || ev.order != order
         || ev.is_plain != is_plain
+        || ev.read_val.is_some()
         || ev.write_val != Some(val)
         || ev.data_deps != exp_deps
         || ev.ctrl_deps != exp_ctrl

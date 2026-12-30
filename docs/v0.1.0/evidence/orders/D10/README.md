@@ -3,9 +3,14 @@
 ## Summary
 
 - **Order:** `D10` (`v0.1.0/work/D10-shared-memory-for-experts`)
-- **Base commit (`origin/v0.1.0/integration`):** `d2ec94b2e32a830accfeba640428e6b1b4875ccc` (initial worktree at `4e25d22dfea2667fbbc910dd8b1945ac6773f8aa`, merged `d2ec94b2`)
+- **Base commit (`origin/v0.1.0/integration`):** `d6a732feec3b6350dcb020aaf700aa536b2e006e` (initial worktree at `4e25d22d`, merged `d2ec94b2` in Round 1 and `d6a732fe` in Round 2)
 - **Proof-first commit:** `df168d52`
-- **Implementation commit:** `cf92c69b92dd781085051befda4822fa190e92e0`
+- **Round 1 implementation / submission:** `cf92c69b92dd781085051befda4822fa190e92e0` / `4b7f5d769b8a984e07a798ebb5154196520958ae` (PR #97, returned by `d10-reviewer` for 4 defects fixed in Round 2)
+- **Round 2 fixes:**
+  1. Extracted shared `compute_c11_hb(events, po)` (`hb = (po ∪ sw)+`) in `crates/slime-replay/src/weakmem/axioms.rs` and returned it in `GraphVerdict.hb` for **all five** models (`SC`, `TSO`, `PSO`, `RC11`, `ARMv8`), fixing blind data-race detection on `SC`, `TSO`, and `PSO`.
+  2. Tightened `replay_trace` in `crates/slime-replay/src/weakmem/checker.rs` to reject all 6 tampered-trace classes (`InitWrite` metadata/deps, `Fence` plain/read_val/write_val/data_deps, `Load`/`PlainLoad` order/write_val/data_deps, `Store` read_val, and exact `final_regs` equality matching `collect_written_regs`).
+  3. Updated `try_acquire_flag` in `std/atomic/src/lib.slime` to accept `.Acquire | .AcqRel | .SeqCst` (rejecting `.Relaxed | .Release` with `Err(.InvalidLoadOrder)`), matching its doc comment and RMW semantics.
+  4. Removed the unreachable `W -> W` fence branch inside `check_tso_or_pso`.
 - **Files added/changed:**
   - `std/atomic/slime.toml`
   - `std/atomic/src/lib.slime`
@@ -66,14 +71,14 @@ Result (exit 101 — 1 passed control, 2 failed gaps):
 
 | # | Structure | Good (fully explored, 0 violations, `truncated=false`) | Broken variant caught + JSON round-tripped + replayed |
 | --- | --- | --- | --- |
-| 1 | `mp_publish` | `Release`/`Acquire` clean on `RC11`, `ARMv8` | `Relaxed`/`Relaxed` clean on `SC`, caught on `PSO`, `RC11`, `ARMv8` |
+| 1 | `mp_publish` | `Release`/`Acquire` clean on all 5 models | Value-only (`check_data_races=false`): `Relaxed` clean on `SC`/`TSO`, caught on `PSO`; C11 DRF (`true`): caught on all 5 (`DataRace` on `SC`/`TSO`) |
 | 2 | `dekker_lock` | `SeqCst`/`SeqCst` clean on `RC11`, `ARMv8` | `Release`/`Acquire` clean on `SC`, caught on `TSO`, `RC11`, `ARMv8` |
-| 3 | `treiber_stack` | `Release`/`Acquire` clean on `RC11`, `ARMv8` | `Relaxed`/`Relaxed` clean on `SC`, caught on `RC11`, `ARMv8` |
-| 4 | `ms_queue` | `Release`/`Acquire` clean on `RC11`, `ARMv8` | `Relaxed`/`Relaxed` clean on `SC`, caught on `RC11`, `ARMv8` |
-| 5 | `spsc_ring` (slot reuse) | `Release`/`Release` clean on `RC11`, `ARMv8` | Missing publish or tail `Release` clean on `SC`, caught on `RC11` |
+| 3 | `treiber_stack` | `Release`/`Acquire` clean on `RC11`, `ARMv8` | Value-only `Relaxed` clean on `SC`; C11 DRF caught on `SC`, `RC11`, `ARMv8` |
+| 4 | `ms_queue` | `Release`/`Acquire` clean on `RC11`, `ARMv8` | Value-only `Relaxed` clean on `SC`; C11 DRF caught on `SC`, `RC11`, `ARMv8` |
+| 5 | `spsc_ring` (slot reuse) | `Release`/`Release` clean on `RC11`, `ARMv8` | Value-only `Relaxed` clean on `SC`; C11 DRF caught on `SC`, `RC11` (publish & tail) |
 | 6 | `seqlock` (relaxed data + fences) | Reader `Fence(Acquire)` clean on `RC11`, `ARMv8` | Missing reader fence clean on `SC`/`TSO`, caught on `RC11`, `ARMv8` |
-| 7 | `tas_spinlock` | `Acquire`/`Release` clean on `RC11`, `ARMv8` | `Relaxed`/`Relaxed` clean on `SC`; missing `Acquire` or `Release` caught on `RC11` |
-| 8 | `arc_refcount` (`Arc::drop`) | `FetchSub(Release)` + `Fence(Acquire)` clean on `RC11`, `ARMv8` | Missing `Fence(Acquire)` caught on `RC11`, `ARMv8` |
+| 7 | `tas_spinlock` | `Acquire`/`Release` clean on `RC11`, `ARMv8` | Value-only `Relaxed` clean on `SC`; C11 DRF caught on `SC`, `RC11` (acquire & release) |
+| 8 | `arc_refcount` (`Arc::drop`) | `FetchSub(Release)` + `Fence(Acquire)` clean on `RC11`, `ARMv8` | Missing `Fence(Acquire)` caught on `SC`, `RC11`, `ARMv8` |
 | 9 | `ws_deque` (Chase-Lev pop vs 2 steals) | Owner `Fence(SeqCst)` clean on `TSO`, `RC11`, `ARMv8` | Missing owner `Fence(SeqCst)` clean on `SC`, caught on `TSO`, `RC11`, `ARMv8` |
 | 10 | `eventcount` (futex lost wakeup) | `SeqCst`/`SeqCst` clean on `TSO`, `RC11`, `ARMv8` | `Release`/`Acquire` clean on `SC`, caught on `TSO`, `RC11`, `ARMv8` |
 
@@ -81,8 +86,8 @@ Additional litmus and validation coverage in `d10_lockfree_suite.rs`:
 - `SB`, `SB+Fence(SeqCst)`, `MP+Fence(Release)+Fence(Acquire)`, `2+2W`
 - `LB` independent (forbidden on `SC`/`TSO`/`PSO`/`RC11`, allowed on `ARMv8`), one-sided `Acquire` (allowed on `ARMv8`), two-sided `Acquire` (forbidden on `ARMv8`), data-dependent `LB` and ctrl-dependent `LB` (forbidden on `ARMv8`, no OOTA)
 - `IRIW` (`Release`/`Acquire` vs `SeqCst`), `CoRR`, release sequence (`Rmw` vs plain `Store(Relaxed)`), `CAS(SeqCst, Relaxed)` failure ordering
-- Concurrent `PlainLoad`s allowed; `PlainStore` + `Load(Relaxed)` caught as `DataRace`
-- Full 5x5 `MemoryOrder::validate_cas` matrix, `std/atomic` code parity `0..=4`, invalid program rejection, tampered `ReplayTrace` rejection, and honest `CheckLimits` truncation.
+- Concurrent `PlainLoad`s allowed; `PlainStore` + `Load(Relaxed)`, `PlainStore` + `PlainLoad`, and `PlainStore` + `PlainStore` caught as `DataRace` on all 5 models (`SC`, `TSO`, `PSO`, `RC11`, `ARMv8`).
+- Full 5x5 `MemoryOrder::validate_cas` matrix, `std/atomic` code parity `0..=4`, invalid program rejection, tampered `ReplayTrace` rejection (incl. `model`, `violation`, `emptied_final_regs`, `duplicated_final_regs`, `forged_load_data_deps`, `forged_plain_load_seqcst_order`, `forged_store_read_val`, `forged_load_write_val`, `forged_init`), and honest `CheckLimits` truncation.
 
 ## Verification commands and results
 
@@ -108,19 +113,19 @@ git diff --check d2ec94b2..HEAD
 ```
 
 Observed results:
-- `cargo test --locked -p slime-replay`: **all suites passed, 0 failed, 0 ignored** (including `d10_proof_first` 3/3 in 0.00s, `d10_lockfree_suite` 4/4 in 0.13s, `fuzzer` 3/3 incl. `asan_ubsan_native_memory_safety_run` in 11.89s, `t14_t17_phase_a` 4/4 in 1.74s).
-- `cargo clippy --locked --workspace --all-targets -- -D warnings`: **exit 0, 0 warnings** (38.28s).
+- `cargo test --locked -p slime-replay`: **all suites passed, 0 failed, 0 ignored** (Round 2 post-merge `d6a732fe`: `d10_proof_first` 3/3 in 0.00s, `d10_lockfree_suite` 4/4 in 0.13s, `fuzzer` 3/3 incl. `asan_ubsan_native_memory_safety_run` in 11.47s).
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: **exit 0, 0 warnings** (Round 2 post-merge `d6a732fe`).
 - `slime check std/atomic`: **ok: package `atomic` (1 package(s) checked, 0 errors)**.
-- `slime test std/atomic`: **4 passed; 0 failed** (27.95 ms debug, 17.98 ms release).
-- `slime test examples/01_hello_math.slime`: **3 passed; 0 failed** (6.78 ms release).
+- `slime test std/atomic`: **4 passed; 0 failed** (19.38 ms debug Round 2; 17.98 ms release Round 1).
+- `slime test examples/01_hello_math.slime`: **3 passed; 0 failed** (6.78 ms release, Round 1).
 - `slime fmt --check std/atomic/src/lib.slime`: **ok: formatted**.
-- Cross-engine `std/atomic` + `tasks` probes (run in a temporary directory, not committed):
+- Cross-engine `std/atomic` + `tasks` probes (Round 1, run in a temporary directory, not committed):
   - `OrderedU64` + `OrderedBool` + `atomic_fence` without `tasks`: `VM = 427`, `JIT = 427`, `native = 427`.
   - `counter.cell` borrowed across 3 `tasks { spawn { ... } }` + `atomic_fence(.SeqCst)` + `load_u64(counter, .Acquire)`: `VM = 42`, `JIT = 42`, `native = 42`.
   - Ownership negative tests: move-after-move rejected with `E0407` on `OrderedU64`; `Shared.new(OrderedU64)` rejected with `E0330`.
-- `bash tools/check_docs_codeblocks.sh`: **OK: verified 94 slime code blocks (check=11, run=46, compile_fail=37, ignore=0, legacy_spec_fragments=0)**.
+- `bash tools/check_docs_codeblocks.sh`: **OK: verified 95 slime code blocks (check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0)**.
 - `python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration`: **Nothing was dropped or reworded; valid plan with 177 work orders, 45 gates, 28 inherited tickets**.
-- `git diff --check d2ec94b2..HEAD`: **exit 0, clean** (caught and fixed 2 trailing spaces in `std/atomic/src/lib.slime` doc comments).
+- `git diff --check d6a732fe..HEAD`: **exit 0, clean**.
 
 ### Linux x86-64 (`boat.dev`, ephemeral sandbox `bx_dykc8f2t`, deleted after run)
 
@@ -160,3 +165,5 @@ Observed results:
 - **Standard library registration:** `std/atomic/` is delivered as a standalone Slime package (`std/atomic/slime.toml`) rather than added to `crates/slime-stdlib/src/lib.rs`, which is held by `L10` in review.
 - **Unrun checks:** `tools/ci_perf_guard.py` against a separate equal-length base checkout was not run because D10 touches no compiler hot path, runtime, or CLI code. Windows/Wasm/GPU executions were not run for D10.
 - **Unbounded loops / dynamic addresses:** `weakmem` targets bounded small concurrent tests (`MAX_REGS = 64`, static `LocId`s, configurable `CheckLimits` with explicit `SearchOutcome::Truncated`); unbounded loops should be unrolled/bounded explicitly.
+- **Scope of structure models:** `treiber_stack` and `ms_queue` in `d10_lockfree_suite.rs` model single-item publication kernels (no concurrent pop/ABA/reclamation loop).
+- **Linux x86-64 note:** `boat.dev` verification above ran on Round 1 (`cf92c69b`); Round 2 edits are pure safe Rust and Slime logic verified on macOS ARM64.

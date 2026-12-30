@@ -213,7 +213,8 @@ pub(crate) fn check_consistency(
             if !g.is_irreflexive() {
                 return Err("SC cycle");
             }
-            Ok(GraphVerdict { hb: g })
+            let hb = compute_c11_hb(events, &po)?;
+            Ok(GraphVerdict { hb })
         }
         MemoryModel::Tso => check_tso_or_pso(events, &po, &rf, &rfe, &co, &fr, false),
         MemoryModel::Pso => check_tso_or_pso(events, &po, &rf, &rfe, &co, &fr, true),
@@ -272,19 +273,11 @@ fn check_tso_or_pso(
                 continue;
             }
             let b = &events[j];
-            if a.kind == EventKind::Fence || b.kind == EventKind::Fence {
-                if a.order == MemoryOrder::SeqCst || b.order == MemoryOrder::SeqCst {
-                    ghb.set(i, j);
-                    continue;
-                }
-                if relax_ww
-                    && (a.order.is_release() || b.order.is_release())
-                    && a.kind.is_write()
-                    && b.kind.is_write()
-                {
-                    ghb.set(i, j);
-                    continue;
-                }
+            if (a.kind == EventKind::Fence || b.kind == EventKind::Fence)
+                && (a.order == MemoryOrder::SeqCst || b.order == MemoryOrder::SeqCst)
+            {
+                ghb.set(i, j);
+                continue;
             }
             // Preserved if separated by an intervening fence (or SeqCst fence).
             let mut fenced = false;
@@ -329,35 +322,14 @@ fn check_tso_or_pso(
     if !ghb.is_irreflexive() {
         return Err(if relax_ww { "PSO cycle" } else { "TSO cycle" });
     }
-    Ok(GraphVerdict { hb: ghb })
+    let hb = compute_c11_hb(events, po)?;
+    Ok(GraphVerdict { hb })
 }
 
-fn check_rc11_or_armv8(
-    events: &[Event],
-    po: &Relation,
-    rf: &Relation,
-    co: &Relation,
-    fr: &Relation,
-    allow_indep_lb: bool,
-) -> Result<GraphVerdict, &'static str> {
+/// Computes C11 happens-before `hb = (po ∪ sw)+` using C++20 P0982 RMW-only
+/// release sequences and release/acquire fences (excluding plain/non-sync edges).
+fn compute_c11_hb(events: &[Event], po: &Relation) -> Result<Relation, &'static str> {
     let n = events.len();
-
-    // 1. No out-of-thin-air: `po ∪ rf` acyclic (RC11) or `ppo ∪ rf` acyclic (ARMv8).
-    let mut no_oota = if allow_indep_lb {
-        build_armv8_ppo(events, po)
-    } else {
-        po.clone()
-    };
-    no_oota.union_with(rf);
-    if !no_oota.is_acyclic() {
-        return Err(if allow_indep_lb {
-            "ARMv8 ppo U rf cycle (dependency/OOTA)"
-        } else {
-            "RC11 po U rf cycle (no-OOTA)"
-        });
-    }
-
-    // 2. Release sequences (C++20 / RC11): w0 itself plus contiguous RMW chains in rf.
     let mut rs_heads: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (i, ev) in events.iter().enumerate() {
         if ev.kind != EventKind::InitWrite && !ev.is_plain && ev.kind.is_write() && ev.order.is_release() {
@@ -385,7 +357,6 @@ fn check_rc11_or_armv8(
         }
     }
 
-    // 3. Synchronizes-with (`sw`), including Release/Acquire fences.
     let mut f_rel_before: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut f_acq_after: Vec<Vec<usize>> = vec![Vec::new(); n];
     for i in 0..n {
@@ -417,7 +388,6 @@ fn check_rc11_or_armv8(
             continue;
         }
         let r_acq = rev.order.is_acquire();
-        // Direct release-head -> acquire/fence sync.
         for &w0 in &rs_heads[w] {
             if r_acq {
                 sw.set(w0, r);
@@ -426,7 +396,6 @@ fn check_rc11_or_armv8(
                 sw.set(w0, fa);
             }
         }
-        // Release fence before `w` (or before any RMW in the release sequence leading to `w`).
         let mut chain_writes = vec![w];
         let mut cur = w;
         while events[cur].kind.is_rmw() && !events[cur].is_plain {
@@ -454,13 +423,42 @@ fn check_rc11_or_armv8(
         }
     }
 
-    // 4. Happens-before (`hb = (po ∪ sw)+`) must be irreflexive.
     let mut hb = po.clone();
     hb.union_with(&sw);
     hb.close_transitive();
     if !hb.is_irreflexive() {
         return Err("happens-before cycle");
     }
+    Ok(hb)
+}
+
+fn check_rc11_or_armv8(
+    events: &[Event],
+    po: &Relation,
+    rf: &Relation,
+    co: &Relation,
+    fr: &Relation,
+    allow_indep_lb: bool,
+) -> Result<GraphVerdict, &'static str> {
+    let n = events.len();
+
+    // 1. No out-of-thin-air: `po ∪ rf` acyclic (RC11) or `ppo ∪ rf` acyclic (ARMv8).
+    let mut no_oota = if allow_indep_lb {
+        build_armv8_ppo(events, po)
+    } else {
+        po.clone()
+    };
+    no_oota.union_with(rf);
+    if !no_oota.is_acyclic() {
+        return Err(if allow_indep_lb {
+            "ARMv8 ppo U rf cycle (dependency/OOTA)"
+        } else {
+            "RC11 po U rf cycle (no-OOTA)"
+        });
+    }
+
+    // 2. Release sequences, synchronizes-with, and happens-before `hb = (po ∪ sw)+`.
+    let hb = compute_c11_hb(events, po)?;
 
     // 5. Coherence (`eco = (rf ∪ co ∪ fr)+`, `(hb ; eco)` irreflexive).
     let mut eco = rf.clone();
