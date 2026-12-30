@@ -1424,36 +1424,13 @@ impl TypeCtx {
                 Slot::Int(_) | Slot::Float(_) => false,
                 Slot::Parent(_) => unreachable!("root cannot have a parent"),
             },
-            Ty::TypeRef(t)
-            | Ty::Option(t)
-            | Ty::VecList(t)
-            | Ty::Table(t)
-            | Ty::Columns(t)
-            | Ty::ColumnsView { elem: t, .. }
-            | Ty::Id(t)
-            | Ty::Set(t)
-            | Ty::Tape(t)
-            | Ty::DiffWitness(t)
-            | Ty::Owned(t)
-            | Ty::Shared(t)
-            | Ty::Box(t)
-            | Ty::Ptr(t)
-            | Ty::MutPtr(t)
-            | Ty::Secret(t)
-            | Ty::Wrapping(t)
-            | Ty::Saturating(t)
-            | Ty::Chan(t)
-            | Ty::RecvState(t)
-            | Ty::SendOwnedResult(t)
-            | Ty::RecvWaitResult(t)
-            | Ty::SendWaitResult(t)
-            | Ty::WaitEvent(t)
-            | Ty::Lock(t)
-            | Ty::Iter(t)
-            | Ty::Slice(t)
-            | Ty::View(t)
-            | Ty::MutView(t)
-            | Ty::Range(t) => self.occurs(var_id, t),
+            Ty::TypeRef(t) | Ty::Option(t) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t)
+            | Ty::ColumnsView { elem: t, .. } | Ty::Id(t) | Ty::Set(t) | Ty::Tape(t)
+            | Ty::DiffWitness(t) | Ty::Owned(t) | Ty::Shared(t) | Ty::Box(t) | Ty::Ptr(t)
+            | Ty::MutPtr(t) | Ty::Secret(t) | Ty::Wrapping(t) | Ty::Saturating(t) | Ty::Chan(t)
+            | Ty::RecvState(t) | Ty::SendOwnedResult(t) | Ty::RecvWaitResult(t)
+            | Ty::SendWaitResult(t) | Ty::WaitEvent(t) | Ty::Lock(t) | Ty::Iter(t)
+            | Ty::Slice(t) | Ty::View(t) | Ty::MutView(t) | Ty::Range(t) => self.occurs(var_id, t),
             Ty::Array(t, len) => {
                 matches!(len, Some(ConstLen::Infer(v)) if self.occurs(var_id, &Ty::Infer(*v))) || self.occurs(var_id, t)
             }
@@ -1492,27 +1469,18 @@ pub fn builtin_method_owner(ty: &Ty) -> Option<(BuiltinSym, Vec<Ty>)> {
         Ty::Str => (BuiltinSym::Str, Vec::new()),
         Ty::Bool => (BuiltinSym::Bool, Vec::new()),
         Ty::Char => (BuiltinSym::Char, Vec::new()),
-        Ty::Int(i) => (
-            match i {
-                IntTy::I8 => BuiltinSym::I8,
-                IntTy::I16 => BuiltinSym::I16,
-                IntTy::I32 => BuiltinSym::I32,
-                IntTy::I64 => BuiltinSym::I64,
-                IntTy::I128 => BuiltinSym::I128,
-                IntTy::Isize => BuiltinSym::Isize,
-                IntTy::U8 => BuiltinSym::U8,
-                IntTy::U16 => BuiltinSym::U16,
-                IntTy::U32 => BuiltinSym::U32,
-                IntTy::U64 => BuiltinSym::U64,
-                IntTy::U128 => BuiltinSym::U128,
-                IntTy::Usize => BuiltinSym::Usize,
-            },
-            Vec::new(),
-        ),
-        Ty::Float(FloatTy::F16) => (BuiltinSym::F16, Vec::new()),
-        Ty::Float(FloatTy::Bf16) => (BuiltinSym::Bf16, Vec::new()),
-        Ty::Float(FloatTy::F32) => (BuiltinSym::F32, Vec::new()),
-        Ty::Float(FloatTy::F64) => (BuiltinSym::F64, Vec::new()),
+        Ty::Int(i) => (match i {
+            IntTy::I8 => BuiltinSym::I8, IntTy::I16 => BuiltinSym::I16,
+            IntTy::I32 => BuiltinSym::I32, IntTy::I64 => BuiltinSym::I64,
+            IntTy::I128 => BuiltinSym::I128, IntTy::Isize => BuiltinSym::Isize,
+            IntTy::U8 => BuiltinSym::U8, IntTy::U16 => BuiltinSym::U16,
+            IntTy::U32 => BuiltinSym::U32, IntTy::U64 => BuiltinSym::U64,
+            IntTy::U128 => BuiltinSym::U128, IntTy::Usize => BuiltinSym::Usize,
+        }, Vec::new()),
+        Ty::Float(f) => (match f {
+            FloatTy::F16 => BuiltinSym::F16, FloatTy::Bf16 => BuiltinSym::Bf16,
+            FloatTy::F32 => BuiltinSym::F32, FloatTy::F64 => BuiltinSym::F64,
+        }, Vec::new()),
         Ty::Vec(VecElem::F32, 2) => (BuiltinSym::Vec2f, Vec::new()),
         Ty::Vec(VecElem::F32, 3) => (BuiltinSym::Vec3f, Vec::new()),
         Ty::Vec(VecElem::F32, 4) => (BuiltinSym::Vec4f, Vec::new()),
