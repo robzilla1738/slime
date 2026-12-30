@@ -88,11 +88,13 @@ impl Emitter {
                     if let Some((_, diverge)) = &init.diverge {
                         line_buf.push_str(" else ");
                         if let Expr::Block(eb) = diverge.as_ref() {
-                            let saved = std::mem::take(&mut self.out);
-                            self.emit_block(&eb.block);
-                            line_buf.push_str(&std::mem::replace(&mut self.out, saved));
+                            line_buf.push_str(&self.render_block_isolated(&eb.block));
                         } else {
+                            let saved_pending = std::mem::take(&mut self.pending_obligations);
                             let d = self.render_expr(diverge);
+                            let leaked = std::mem::take(&mut self.pending_obligations);
+                            self.pending_obligations = saved_pending;
+                            self.pending_obligations.extend(leaked);
                             line_buf.push_str("{ ");
                             line_buf.push_str(&d);
                             line_buf.push_str(" }");
@@ -478,14 +480,10 @@ impl Emitter {
                 if let Some(label) = &eb.label {
                     let line = label.name.apostrophe.start().line;
                     self.flag("M_LABELED_BLOCK", line, format!("labeled block `'{} : {{ ... }}` is not supported directly in Slime", label.name.ident));
-                    let saved = std::mem::take(&mut self.out);
-                    self.emit_block(&eb.block);
-                    let blk = std::mem::replace(&mut self.out, saved);
+                    let blk = self.render_block_isolated(&eb.block);
                     return format!("'{}: {blk}", label.name.ident);
                 }
-                let saved = std::mem::take(&mut self.out);
-                self.emit_block(&eb.block);
-                std::mem::replace(&mut self.out, saved)
+                self.render_block_isolated(&eb.block)
             }
             Expr::Unsafe(eu) => {
                 let line = eu.unsafe_token.span.start().line;
@@ -493,11 +491,7 @@ impl Emitter {
                 let obs = analyze_unsafe_block(&eu.block, &owner, &mut self.obligation_counter);
                 self.flag("M_UNSAFE", line, "unsafe expression converted to trusted obligation comments");
                 self.uses_trusted = true;
-                let saved_pending = std::mem::take(&mut self.pending_obligations);
-                let saved_out = std::mem::take(&mut self.out);
-                self.emit_block(&eu.block);
-                let blk = std::mem::replace(&mut self.out, saved_out);
-                self.pending_obligations = saved_pending;
+                let blk = self.render_block_isolated(&eu.block);
                 self.pending_obligations.extend(obs);
                 blk
             }
@@ -507,9 +501,7 @@ impl Emitter {
                     .as_ref()
                     .map(|l| format!("'{}: ", l.name.ident))
                     .unwrap_or_default();
-                let saved = std::mem::take(&mut self.out);
-                self.emit_block(&el.body);
-                let blk = std::mem::replace(&mut self.out, saved);
+                let blk = self.render_block_isolated(&el.body);
                 format!("{label}loop {blk}")
             }
             Expr::While(ew) => {
@@ -519,9 +511,10 @@ impl Emitter {
                     .map(|l| format!("'{}: ", l.name.ident))
                     .unwrap_or_default();
                 let cond = self.render_no_struct_cond(&ew.cond);
-                let saved = std::mem::take(&mut self.out);
-                self.emit_block(&ew.body);
-                let blk = std::mem::replace(&mut self.out, saved);
+                self.push_type_scope();
+                self.bind_let_cond_shadows(&ew.cond);
+                let blk = self.render_block_isolated(&ew.body);
+                self.pop_type_scope();
                 format!("{label}while {cond} {blk}")
             }
             Expr::ForLoop(ef) => {
@@ -535,10 +528,10 @@ impl Emitter {
                 self.push_type_scope();
                 if let (Pat::Ident(pi), Some(elem_ty)) = (ef.pat.as_ref(), self.infer_range_elem_type(&ef.expr)) {
                     self.bind_local_type(escape_ident(&pi.ident.to_string()), elem_ty);
+                } else {
+                    self.bind_pat_shadow_types(&ef.pat);
                 }
-                let saved = std::mem::take(&mut self.out);
-                self.emit_block(&ef.body);
-                let blk = std::mem::replace(&mut self.out, saved);
+                let blk = self.render_block_isolated(&ef.body);
                 self.pop_type_scope();
                 format!("{label}for {pat} in {iter} {blk}")
             }
@@ -548,16 +541,25 @@ impl Emitter {
                 format!("let {pat} = {val}")
             }
             Expr::Closure(ec) => {
+                self.push_type_scope();
+                for p in &ec.inputs {
+                    self.bind_pat_shadow_types(p);
+                }
                 let params: Vec<String> = ec.inputs.iter().map(|p| self.render_closure_param(p)).collect();
                 let ret = match &ec.output {
                     syn::ReturnType::Default => String::new(),
                     syn::ReturnType::Type(_, ty) => format!(" -> {}", translate_type(ty, self.self_ty_name.as_deref()).text),
                 };
+                let saved_pending = std::mem::take(&mut self.pending_obligations);
                 let body = if matches!(ec.body.as_ref(), Expr::Assign(_)) || is_void_like_stmt(&ec.body) && !matches!(ec.body.as_ref(), Expr::Block(_) | Expr::Return(_) | Expr::Break(_) | Expr::Continue(_)) {
                     format!("{{ {} }}", self.render_expr(&ec.body))
                 } else {
                     self.render_expr(&ec.body)
                 };
+                let leaked = std::mem::take(&mut self.pending_obligations);
+                self.pending_obligations = saved_pending;
+                self.pending_obligations.extend(leaked);
+                self.pop_type_scope();
                 if params.is_empty() {
                     format!("||{ret} {body}")
                 } else {
@@ -573,21 +575,15 @@ impl Emitter {
             Expr::Async(ea) => {
                 let line = ea.async_token.span.start().line;
                 self.flag("M_ASYNC", line, "Rust `async` block needs explicit Slime task lowering");
-                let saved = std::mem::take(&mut self.out);
-                self.emit_block(&ea.block);
-                std::mem::replace(&mut self.out, saved)
+                self.render_block_isolated(&ea.block)
             }
             Expr::TryBlock(et) => {
                 let line = et.try_token.span.start().line;
                 self.flag("M_TRY_BLOCK", line, "nightly `try {}` block needs Result helper conversion");
-                let saved = std::mem::take(&mut self.out);
-                self.emit_block(&et.block);
-                std::mem::replace(&mut self.out, saved)
+                self.render_block_isolated(&et.block)
             }
             Expr::Const(ec) => {
-                let saved = std::mem::take(&mut self.out);
-                self.emit_block(&ec.block);
-                let blk = std::mem::replace(&mut self.out, saved);
+                let blk = self.render_block_isolated(&ec.block);
                 format!("comptime {blk}")
             }
             other => {
@@ -598,24 +594,98 @@ impl Emitter {
         }
     }
 
+    fn render_block_isolated(&mut self, block: &Block) -> String {
+        let saved_pending = std::mem::take(&mut self.pending_obligations);
+        let saved_out = std::mem::take(&mut self.out);
+        self.emit_block(block);
+        let blk = std::mem::replace(&mut self.out, saved_out);
+        let leaked = std::mem::take(&mut self.pending_obligations);
+        self.pending_obligations = saved_pending;
+        self.pending_obligations.extend(leaked);
+        blk
+    }
+
+    fn bind_pat_shadow_types(&mut self, pat: &Pat) {
+        match pat {
+            Pat::Type(pt) => {
+                if let Pat::Ident(pi) = pt.pat.as_ref() {
+                    let ty = translate_type(&pt.ty, self.self_ty_name.as_deref()).text;
+                    self.bind_local_type(escape_ident(&pi.ident.to_string()), ty);
+                } else {
+                    self.bind_pat_shadow_types(&pt.pat);
+                }
+            }
+            Pat::Ident(pi) => {
+                let name = escape_ident(&pi.ident.to_string());
+                if name != "_" {
+                    self.bind_local_type(name, "unknown");
+                }
+                if let Some((_, sub)) = &pi.subpat {
+                    self.bind_pat_shadow_types(sub);
+                }
+            }
+            Pat::Tuple(pt) => {
+                for e in &pt.elems {
+                    self.bind_pat_shadow_types(e);
+                }
+            }
+            Pat::TupleStruct(pts) => {
+                for e in &pts.elems {
+                    self.bind_pat_shadow_types(e);
+                }
+            }
+            Pat::Struct(ps) => {
+                for f in &ps.fields {
+                    self.bind_pat_shadow_types(&f.pat);
+                }
+            }
+            Pat::Slice(ps) => {
+                for e in &ps.elems {
+                    self.bind_pat_shadow_types(e);
+                }
+            }
+            Pat::Or(po) => {
+                for c in &po.cases {
+                    self.bind_pat_shadow_types(c);
+                }
+            }
+            Pat::Reference(pr) => self.bind_pat_shadow_types(&pr.pat),
+            Pat::Paren(pp) => self.bind_pat_shadow_types(&pp.pat),
+            _ => {}
+        }
+    }
+
+    fn bind_let_cond_shadows(&mut self, cond: &Expr) {
+        match cond {
+            Expr::Let(el) => self.bind_pat_shadow_types(&el.pat),
+            Expr::Binary(eb) if matches!(eb.op, BinOp::And(_)) => {
+                self.bind_let_cond_shadows(&eb.left);
+                self.bind_let_cond_shadows(&eb.right);
+            }
+            Expr::Paren(ep) => self.bind_let_cond_shadows(&ep.expr),
+            Expr::Group(eg) => self.bind_let_cond_shadows(&eg.expr),
+            _ => {}
+        }
+    }
+
     fn render_if_expr(&mut self, ei: &ExprIf) -> String {
         let cond = self.render_no_struct_cond(&ei.cond);
-        let saved = std::mem::take(&mut self.out);
-        self.emit_block(&ei.then_branch);
-        let then_s = std::mem::replace(&mut self.out, saved);
+        self.push_type_scope();
+        self.bind_let_cond_shadows(&ei.cond);
+        let then_s = self.render_block_isolated(&ei.then_branch);
+        self.pop_type_scope();
+        let saved_pending = std::mem::take(&mut self.pending_obligations);
         let else_s = match &ei.else_branch {
             Some((_, eb)) => match eb.as_ref() {
                 Expr::If(next_if) => format!(" else {}", self.render_if_expr(next_if)),
-                Expr::Block(b) => {
-                    let s = std::mem::take(&mut self.out);
-                    self.emit_block(&b.block);
-                    let blk = std::mem::replace(&mut self.out, s);
-                    format!(" else {blk}")
-                }
+                Expr::Block(b) => format!(" else {}", self.render_block_isolated(&b.block)),
                 other => format!(" else {{ {} }}", self.render_expr(other)),
             },
             None => String::new(),
         };
+        let leaked = std::mem::take(&mut self.pending_obligations);
+        self.pending_obligations = saved_pending;
+        self.pending_obligations.extend(leaked);
         format!("if {cond} {then_s}{else_s}")
     }
 
@@ -631,12 +701,19 @@ impl Emitter {
             s.push_str(&cmt);
             s.push_str(&self.indent_str());
             s.push_str(&self.render_pat(&arm.pat));
+            self.push_type_scope();
+            self.bind_pat_shadow_types(&arm.pat);
+            let saved_pending = std::mem::take(&mut self.pending_obligations);
             if let Some((_, guard)) = &arm.guard {
                 s.push_str(" if ");
                 s.push_str(&self.render_expr(guard));
             }
             s.push_str(" => ");
             s.push_str(&self.render_expr(&arm.body));
+            let leaked = std::mem::take(&mut self.pending_obligations);
+            self.pending_obligations = saved_pending;
+            self.pending_obligations.extend(leaked);
+            self.pop_type_scope();
             s.push_str(",\n");
         }
         self.indent = self.indent.saturating_sub(1);
@@ -809,6 +886,12 @@ impl Emitter {
         match target.as_str() {
             "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
             | "u128" | "usize" | "f32" | "f64" | "char" => {
+                if src_ty.as_deref() == Some("bool") && target != "char" && target != "f32" && target != "f64" {
+                    if target == "u32" {
+                        return format!("{wrapped}.to_u32()");
+                    }
+                    return format!("if {wrapped} {{ 1{target} }} else {{ 0{target} }}");
+                }
                 let is_float_src = matches!(src_ty.as_deref(), Some("f32" | "f64"));
                 if is_float_src && target == "i32" {
                     self.flag("M_LOSSY_CAST", line, "float-to-int `as i32` truncates in Rust; `.trunc_i32()` traps if out of range");
@@ -1269,7 +1352,7 @@ fn is_widening_cast_safe(src: &str, dst: &str) -> bool {
             | ("i16", "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
             | ("i32", "i64" | "i128" | "f64")
             | ("f32", "f64")
-            | ("bool", "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize")
+            | ("bool", "u32")
     )
 }
 

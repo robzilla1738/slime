@@ -42,9 +42,9 @@ impl Emitter {
             Item::Use(iu) => self.emit_use(iu),
             Item::Mod(im) => self.emit_mod(im),
             Item::Const(ic) => {
+                let line = ic.const_token.span.start().line;
                 self.emit_doc_attrs(&ic.attrs);
-                self.write_indent();
-                self.emit_vis(&ic.vis);
+                self.emit_non_test_cfg(&ic.attrs, line);
                 let raw_const_name = ic.ident.to_string();
                 let name = if raw_const_name == "_" {
                     self.obligation_counter += 1;
@@ -54,14 +54,18 @@ impl Emitter {
                 };
                 let ty = translate_type(&ic.ty, self.self_ty_name.as_deref());
                 if let Some((code, msg)) = ty.note {
-                    self.flag(code, ic.const_token.span.start().line, msg);
+                    self.flag(code, line, msg);
                 }
                 let val = self.render_expr(&ic.expr);
+                self.flush_pending_obligations();
+                self.write_indent();
+                self.emit_vis(&ic.vis);
                 self.out.push_str(&format!("const {name}: {} = {val}\n", ty.text));
             }
             Item::Static(ist) => {
                 self.emit_doc_attrs(&ist.attrs);
                 let line = ist.static_token.span.start().line;
+                self.emit_non_test_cfg(&ist.attrs, line);
                 if matches!(ist.mutability, syn::StaticMutability::Mut(_)) {
                     let ob = obligation_for_static_mut(ist, &mut self.obligation_counter);
                     self.emit_obligations(vec![ob]);
@@ -69,22 +73,25 @@ impl Emitter {
                 } else {
                     self.flag("M_STATIC", line, "Rust `static` mapped to Slime `const`");
                 }
-                self.write_indent();
-                self.emit_vis(&ist.vis);
                 let name = escape_ident(&ist.ident.to_string());
                 let ty = translate_type(&ist.ty, self.self_ty_name.as_deref()).text;
                 let val = self.render_expr(&ist.expr);
+                self.flush_pending_obligations();
+                self.write_indent();
+                self.emit_vis(&ist.vis);
                 self.out.push_str(&format!("const {name}: {ty} = {val}\n"));
             }
             Item::Type(it) => {
+                let line = it.type_token.span.start().line;
                 self.emit_doc_attrs(&it.attrs);
+                self.emit_non_test_cfg(&it.attrs, line);
                 self.write_indent();
                 self.emit_vis(&it.vis);
                 let name = escape_ident(&it.ident.to_string());
                 let gens = translate_generic_params(&it.generics, self.self_ty_name.as_deref());
                 let ty = translate_type(&it.ty, self.self_ty_name.as_deref());
                 if let Some((code, msg)) = ty.note {
-                    self.flag(code, it.type_token.span.start().line, msg);
+                    self.flag(code, line, msg);
                 }
                 self.out.push_str(&format!("type {name}{gens} = {}\n", ty.text));
             }
@@ -157,6 +164,7 @@ impl Emitter {
                 self.out.push_str(&format!("// untranslated item: {}\n", truncate_one_line(&other.to_token_stream().to_string(), 80)));
             }
         }
+        self.flush_pending_obligations();
         self.out.push('\n');
     }
 
@@ -183,7 +191,9 @@ impl Emitter {
 
     fn emit_mod(&mut self, im: &ItemMod) {
         let is_cfg_test = has_cfg_test(&im.attrs);
+        let line = im.mod_token.span.start().line;
         self.emit_doc_attrs(&im.attrs);
+        self.emit_non_test_cfg(&im.attrs, line);
         let name = escape_ident(&im.ident.to_string());
         if let Some((_, items)) = &im.content {
             let prev_test = self.in_test_context;
@@ -250,11 +260,7 @@ impl Emitter {
                 }
             }
         }
-        if let Some(cfg_txt) = non_test_cfg_attr(&is.attrs) {
-            self.flag("M_CFG_ATTR", line, format!("conditional `{cfg_txt}` requires manual target selection"));
-            self.write_indent();
-            self.out.push_str(&format!("// {cfg_txt}\n"));
-        }
+        self.emit_non_test_cfg(&is.attrs, line);
         if emit_copy {
             self.write_indent();
             self.out.push_str("@copy\n");
@@ -407,11 +413,7 @@ impl Emitter {
             self.out.push_str(&format!("@derive({})\n", slime_derives.join(", ")));
         }
 
-        if let Some(cfg_txt) = non_test_cfg_attr(&ie.attrs) {
-            self.flag("M_CFG_ATTR", line, format!("conditional `{cfg_txt}` requires manual target selection"));
-            self.write_indent();
-            self.out.push_str(&format!("// {cfg_txt}\n"));
-        }
+        self.emit_non_test_cfg(&ie.attrs, line);
         if has_lt {
             self.flag("M_VIEW_ENUM", line, format!("enum `{ename}` carries borrowed views; Slime has no `view enum` syntax yet"));
             self.write_indent();
@@ -497,6 +499,7 @@ impl Emitter {
     fn emit_trait(&mut self, tr: &ItemTrait) {
         let line = tr.trait_token.span.start().line;
         self.emit_doc_attrs(&tr.attrs);
+        self.emit_non_test_cfg(&tr.attrs, line);
         if tr.unsafety.is_some() {
             let ob = obligation_for_unsafe_trait(tr, &mut self.obligation_counter);
             self.emit_obligations(vec![ob]);
@@ -568,6 +571,7 @@ impl Emitter {
     fn emit_impl(&mut self, imp: &ItemImpl) {
         let line = imp.impl_token.span.start().line;
         self.emit_doc_attrs(&imp.attrs);
+        self.emit_non_test_cfg(&imp.attrs, line);
         if imp.unsafety.is_some() {
             let ob = obligation_for_unsafe_impl(imp, &mut self.obligation_counter);
             self.emit_obligations(vec![ob]);
@@ -606,12 +610,15 @@ impl Emitter {
                     }
                 }
                 ImplItem::Const(mc) => {
+                    let cline = mc.const_token.span.start().line;
                     self.emit_doc_attrs(&mc.attrs);
-                    self.write_indent();
-                    self.emit_vis(&mc.vis);
+                    self.emit_non_test_cfg(&mc.attrs, cline);
                     let name = escape_ident(&mc.ident.to_string());
                     let ty = translate_type(&mc.ty, Some(&target.text)).text;
                     let val = self.render_expr(&mc.expr);
+                    self.flush_pending_obligations();
+                    self.write_indent();
+                    self.emit_vis(&mc.vis);
                     self.out.push_str(&format!("const {name}: {ty} = {val}\n"));
                 }
                 ImplItem::Type(mt) => {
@@ -641,11 +648,7 @@ impl Emitter {
         self.emit_doc_attrs(&mf.attrs);
         self.begin_fn(qname.to_owned());
         self.push_type_scope();
-        if let Some(cfg_txt) = non_test_cfg_attr(&mf.attrs) {
-            self.flag("M_CFG_ATTR", line, format!("conditional `{cfg_txt}` requires manual target selection"));
-            self.write_indent();
-            self.out.push_str(&format!("// {cfg_txt}\n"));
-        }
+        self.emit_non_test_cfg(&mf.attrs, line);
         if mf.sig.unsafety.is_some() {
             let ob = obligation_for_unsafe_fn(&mf.sig, qname, &mut self.obligation_counter);
             self.emit_obligations(vec![ob]);
@@ -677,11 +680,7 @@ impl Emitter {
         self.begin_fn(qname.clone());
         self.push_type_scope();
 
-        if let Some(cfg_txt) = non_test_cfg_attr(&func.attrs) {
-            self.flag("M_CFG_ATTR", line, format!("conditional `{cfg_txt}` requires manual target selection"));
-            self.write_indent();
-            self.out.push_str(&format!("// {cfg_txt}\n"));
-        }
+        self.emit_non_test_cfg(&func.attrs, line);
         if func.sig.unsafety.is_some() {
             let ob = obligation_for_unsafe_fn(&func.sig, &qname, &mut self.obligation_counter);
             self.emit_obligations(vec![ob]);
@@ -801,6 +800,21 @@ impl Emitter {
     fn emit_vis(&mut self, vis: &Visibility) {
         if matches!(vis, Visibility::Public(_) | Visibility::Restricted(_)) {
             self.out.push_str("pub ");
+        }
+    }
+
+    fn emit_non_test_cfg(&mut self, attrs: &[Attribute], line: usize) {
+        if let Some(cfg_txt) = non_test_cfg_attr(attrs) {
+            self.flag("M_CFG_ATTR", line, format!("conditional `{cfg_txt}` requires manual target selection"));
+            self.write_indent();
+            self.out.push_str(&format!("// {cfg_txt}\n"));
+        }
+    }
+
+    fn flush_pending_obligations(&mut self) {
+        let prefix = self.drain_pending_obligations();
+        if !prefix.is_empty() {
+            self.out.push_str(&prefix);
         }
     }
 
@@ -970,7 +984,7 @@ fn fields_have_borrowed(fields: &Fields) -> bool {
 fn non_test_cfg_attr(attrs: &[Attribute]) -> Option<String> {
     for a in attrs {
         if a.path().is_ident("cfg") {
-            let txt = a.to_token_stream().to_string();
+            let txt = a.meta.to_token_stream().to_string();
             if txt != "cfg (test)" && txt != "cfg(test)" {
                 return Some(format!("#[{txt}]"));
             }

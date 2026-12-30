@@ -218,10 +218,12 @@ fn count_json_diagnostics(stdout: &str) -> usize {
     if trimmed.is_empty() || trimmed == "[]" {
         return 0;
     }
-    // Count `"severity"` entries emitted by `slime check --json`.
-    let by_sev = trimmed.matches("\"severity\"").count();
-    if by_sev > 0 {
-        by_sev
+    // Count error-severity diagnostics emitted by `slime check --json` so warnings
+    // (such as stale lockfile notices on a clean check) do not inflate error counts.
+    let errors = trimmed.matches("\"severity\":\"error\"").count()
+        + trimmed.matches("\"severity\": \"error\"").count();
+    if trimmed.contains("\"severity\"") {
+        errors
     } else {
         trimmed.matches("\"code\"").count().max(1)
     }

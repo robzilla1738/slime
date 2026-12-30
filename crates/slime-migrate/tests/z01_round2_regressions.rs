@@ -302,3 +302,106 @@ fn comments_metadata_parse_error_pct_and_stderr_parity_are_honest() {
     assert!(!rep.outputs_match, "stderr mismatch must fail parity");
     let _ = fs::remove_dir_all(&vdir);
 }
+
+#[test]
+fn round3_obligations_shadowing_bool_casts_and_cfg_mod_are_sound() {
+    let rust = r#"
+pub const K: i32 = unsafe { 42 };
+
+pub fn pure_fn() -> i32 {
+    let a = 1;
+    a
+}
+
+pub fn if_unsafe_cond(flag: bool) -> i32 {
+    if unsafe { flag } {
+        let a = 1;
+        a
+    } else {
+        2
+    }
+}
+
+pub fn closure_shadow(x: bool) -> u32 {
+    let f = |x: u32| !x;
+    let g = |x| !x;
+    let _ = g(true);
+    let _ = x;
+    f(7)
+}
+
+pub fn match_and_if_let_shadow(x: u32, opt: Option<bool>) -> bool {
+    let r = match opt {
+        Some(x) => !x,
+        None => x == 0,
+    };
+    if let Some(x) = opt {
+        let _ = !x;
+    }
+    r
+}
+
+pub fn bool_casts(b: bool) -> (u32, i32, u8) {
+    (b as u32, b as i32, b as u8)
+}
+
+#[cfg(unix)]
+pub mod os_impl {
+    pub const TAG: i32 = 1;
+}
+
+#[cfg(unix)]
+pub const OS_CONST: i32 = 1;
+
+#[cfg(unix)]
+pub type OsInt = i32;
+
+#[cfg(unix)]
+pub trait OsTrait {}
+
+#[cfg(unix)]
+impl OsTrait for i32 {}
+
+#[cfg(test)]
+mod cfg_test_should_not_flag {}
+"#;
+    let m = translate_source(rust, "src/r3.rs", &opts()).expect("translate");
+    let src = &m.slime_source;
+    // 1. const K's obligation must precede `const K`, NEVER leak into `pure_fn`.
+    let k_ob = src.find("@slime-obligation(").expect("K obligation");
+    let k_decl = src.find("pub const K:").expect("const K");
+    let pure_decl = src.find("pub fn pure_fn()").expect("pure_fn");
+    assert!(k_ob < k_decl, "obligation must sit above const K:\n{src}");
+    let pure_body = &src[pure_decl..src.find("pub fn if_unsafe_cond").expect("if_unsafe_cond")];
+    assert!(!pure_body.contains("@slime-obligation("), "K's obligation leaked into pure_fn:\n{pure_body}");
+
+    // 2. `if unsafe { flag }` obligation must sit above `if`, NOT inside `then` branch.
+    let if_fn = &src[src.find("pub fn if_unsafe_cond").expect("if_unsafe_cond")..src.find("pub fn closure_shadow").expect("closure_shadow")];
+    let if_ob = if_fn.find("@slime-obligation(").expect("if_unsafe_cond obligation");
+    let if_kw = if_fn.find("if {").expect("if {");
+    assert!(if_ob < if_kw, "obligation leaked inside then branch:\n{if_fn}");
+
+    // 3. Closure typed param shadows outer bool -> ~x; untyped shadows to unknown -> M_AMBIGUOUS_NOT.
+    let cl_fn = &src[src.find("pub fn closure_shadow").expect("closure_shadow")..src.find("pub fn match_and_if_let_shadow").expect("match_and_if_let_shadow")];
+    assert!(cl_fn.contains("|x: u32| ~x"), "closure typed shadow must emit ~x:\n{cl_fn}");
+    let by_name: BTreeMap<_, _> = m.functions.iter().map(|f| (f.name.as_str(), f)).collect();
+    assert!(by_name["closure_shadow"].diag_codes.contains(&"M_AMBIGUOUS_NOT".to_owned()), "untyped closure shadow must flag M_AMBIGUOUS_NOT");
+
+    // 4. match / if-let arm shadows outer u32 -> must NOT emit ~x on bool.
+    let ma_fn = &src[src.find("pub fn match_and_if_let_shadow").expect("match_and_if_let_shadow")..src.find("pub fn bool_casts").expect("bool_casts")];
+    assert!(!ma_fn.contains("~x"), "match/if-let shadow leaked outer u32 into bool arm:\n{ma_fn}");
+    assert!(ma_fn.contains("Some(x) => !x"), "match arm must stay !x:\n{ma_fn}");
+    assert!(by_name["match_and_if_let_shadow"].diag_codes.contains(&"M_AMBIGUOUS_NOT".to_owned()));
+
+    // 5. bool casts: only `to_u32()` exists in Slime; `i32`/`u8` lower to exact `if b { 1T } else { 0T }`.
+    let bc_fn = &src[src.find("pub fn bool_casts").expect("bool_casts")..src.find("// #[cfg").expect("cfg comment")];
+    assert!(bc_fn.contains("b.to_u32()"), "bool as u32 should use to_u32:\n{bc_fn}");
+    assert!(!bc_fn.contains(".to_i32()") && !bc_fn.contains(".to_u8()"), "unsupported bool.to_* emitted:\n{bc_fn}");
+    assert!(bc_fn.contains("if b { 1i32 } else { 0i32 }"), "bool as i32 must emit if/else:\n{bc_fn}");
+    assert!(bc_fn.contains("if b { 1u8 } else { 0u8 }"), "bool as u8 must emit if/else:\n{bc_fn}");
+    assert!(by_name["bool_casts"].clean);
+
+    // 6. #[cfg(unix)] flagged on mod, const, type, trait, impl (all 5).
+    let cfg_count = m.diagnostics.iter().filter(|d| d.code == "M_CFG_ATTR").count();
+    assert_eq!(cfg_count, 5, "expected 5 M_CFG_ATTR diags (mod/const/type/trait/impl), got {cfg_count}: {:?}", m.diagnostics);
+}
