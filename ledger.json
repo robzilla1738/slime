@@ -507,21 +507,6 @@
     "crates/slime-replay/src/slimerun.rs",
     "docs/v0.1.0/evidence/orders/T01/README.md"
    ]
-  },
-  "T08": {
-   "agent": "t08-builder",
-   "branch": "v0.1.0/work/T08-generate-and-shrink-language-tests",
-   "since": "2026-12-30T06:43:34Z",
-   "until": "2026-12-30T18:45:13Z",
-   "writes": [
-    "crates/slime-cli/src/prop_test.rs",
-    "crates/slime-fuzz/src/features.rs",
-    "crates/slime-fuzz/src/shrink.rs",
-    "crates/slime-replay/src/lang_gen.rs",
-    "crates/slime-replay/src/lib.rs",
-    "crates/slime-replay/src/prop.rs",
-    "docs/v0.1.0/evidence/orders/T08/README.md"
-   ]
   }
  },
  "held": {},
@@ -577,5 +562,23 @@
    "reviewer": "cedar"
   }
  },
- "review": {}
+ "review": {
+  "T08": {
+   "agent": "t08-builder",
+   "branch": "v0.1.0/work/T08-generate-and-shrink-language-tests",
+   "commit": "7cd34970c280a82bc37eab3142d589884ca2e2d3",
+   "evidence": "docs/v0.1.0/evidence/orders/T08/README.md",
+   "since": "2026-12-30T06:43:34Z",
+   "submitted": "2026-12-30T07:06:32Z",
+   "writes": [
+    "crates/slime-cli/src/prop_test.rs",
+    "crates/slime-fuzz/src/features.rs",
+    "crates/slime-fuzz/src/shrink.rs",
+    "crates/slime-replay/src/lang_gen.rs",
+    "crates/slime-replay/src/lib.rs",
+    "crates/slime-replay/src/prop.rs",
+    "docs/v0.1.0/evidence/orders/T08/README.md"
+   ]
+  }
+ }
 }
