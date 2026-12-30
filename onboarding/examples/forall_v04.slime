@@ -1,0 +1,31 @@
+//! v0.4 seeded forall property tests execute right inside the browser VM
+//! alongside const integer generics (`Ring<T, const N: usize>`).
+
+@copy
+pub struct Ring<T, const N: usize> {
+    pub buf: [T; N],
+    pub head: usize,
+}
+
+pub fn ring_push_i32<const N: usize>(mut r: Ring<i32, N>, val: i32) {
+    r.buf[r.head % N] = val
+    r.head = r.head.wrapping_add(1usize)
+}
+
+pub fn main() -> i32 {
+    let mut r = Ring { buf: [0; 4], head: 0usize }
+    ring_push_i32(mut r, 10)
+    ring_push_i32(mut r, 42)
+    r.buf[1usize]
+}
+
+test "wrapping add commutes and preserves ring slot" (forall a: i32, b: i32) {
+    assert a.wrapping_add(b) == b.wrapping_add(a)
+    let mut r = Ring { buf: [0; 4], head: 0usize }
+    ring_push_i32(mut r, a)
+    assert r.buf[0usize] == a
+}
+
+test "u32 xor is self-inverse" (forall x: u32, mask: u32) {
+    assert ((x ^ mask) ^ mask) == x
+}

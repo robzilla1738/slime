@@ -1,0 +1,93 @@
+//! {name} — Offline-replayable Slime service template.
+
+@copy
+pub struct ServiceOutcome {
+    pub status: i64,
+    pub stock: i64,
+    pub reserved: i64,
+    pub ledger_cents: i64,
+    pub debit_cents: i64,
+    pub receipts_added: i64,
+    pub debits_added: i64,
+    pub receipt_stock: i64,
+    pub handles_opened: i64,
+    pub handles_closed: i64,
+}
+
+pub fn handle_request(
+    stock: i64,
+    reserved: i64,
+    ledger_cents: i64,
+    receipts: i64,
+    qty: i64,
+    unit_cents: i64,
+    is_retry: i64,
+    first_stock: i64,
+) -> ServiceOutcome {
+    if is_retry != 0i64 {
+        let replay_stock = if first_stock >= 0i64 { first_stock } else { stock }
+        return ServiceOutcome {
+            status: 201i64,
+            stock: stock,
+            reserved: reserved,
+            ledger_cents: ledger_cents,
+            debit_cents: 0i64,
+            receipts_added: 0i64,
+            debits_added: 0i64,
+            receipt_stock: replay_stock,
+            handles_opened: 1i64,
+            handles_closed: 1i64,
+        }
+    }
+    if qty <= 0i64 || qty > stock {
+        return ServiceOutcome {
+            status: 400i64,
+            stock: stock,
+            reserved: reserved,
+            ledger_cents: ledger_cents,
+            debit_cents: 0i64,
+            receipts_added: 0i64,
+            debits_added: 0i64,
+            receipt_stock: stock,
+            handles_opened: 1i64,
+            handles_closed: 1i64,
+        }
+    }
+    let _ = receipts
+    let charge = qty * unit_cents
+    let next_stock = stock - qty
+    ServiceOutcome {
+        status: 201i64,
+        stock: next_stock,
+        reserved: reserved,
+        ledger_cents: ledger_cents + charge,
+        debit_cents: charge,
+        receipts_added: 1i64,
+        debits_added: 1i64,
+        receipt_stock: next_stock,
+        handles_opened: 1i64,
+        handles_closed: 1i64,
+    }
+}
+
+pub fn main() -> i32 {
+    let a = handle_request(10i64, 0i64, 0i64, 0i64, 3i64, 1500i64, 0i64, -1i64)
+    let b = handle_request(a.stock, a.reserved, a.ledger_cents, 1i64, 2i64, 1500i64, 0i64, -1i64)
+    let retry_a = handle_request(b.stock, b.reserved, b.ledger_cents, 2i64, 3i64, 1500i64, 1i64, a.receipt_stock)
+    if retry_a.status == 201i64 && retry_a.stock == 5i64 && retry_a.ledger_cents == 7500i64 && retry_a.receipt_stock == 7i64 { 0 } else { 1 }
+}
+
+test "idempotent order A -> B -> retry A" {
+    let a = handle_request(10i64, 0i64, 0i64, 0i64, 3i64, 1500i64, 0i64, -1i64)
+    assert a.status == 201i64 && a.stock == 7i64 && a.ledger_cents == 4500i64
+    let b = handle_request(a.stock, a.reserved, a.ledger_cents, 1i64, 2i64, 1500i64, 0i64, -1i64)
+    assert b.status == 201i64 && b.stock == 5i64 && b.ledger_cents == 7500i64
+    let r = handle_request(b.stock, b.reserved, b.ledger_cents, 2i64, 3i64, 1500i64, 1i64, a.receipt_stock)
+    assert r.status == 201i64 && r.stock == 5i64 && r.ledger_cents == 7500i64 && r.receipt_stock == 7i64
+    assert r.handles_opened == r.handles_closed
+}
+
+test "oversell request is rejected" {
+    let bad = handle_request(5i64, 0i64, 7500i64, 2i64, 99i64, 1500i64, 0i64, 7i64)
+    assert bad.status >= 400i64 && bad.stock == 5i64 && bad.ledger_cents == 7500i64
+}

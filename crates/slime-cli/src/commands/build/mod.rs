@@ -588,7 +588,9 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
 
             if req.bundle_html {
                 let bundler = find_repo_bundler()
-                    .ok_or_else(|| "could not locate tools/bundle_web.mjs".to_owned())?;
+                    .ok_or_else(|| {
+                        "could not locate `<sdk>/share/slime/tools/bundle_web.mjs`. Re-extract the matching Slime SDK archive (keeping `bin/` and `share/slime/` together), or build without `--bundle-html`.".to_owned()
+                    })?;
                 let html_out = out_dir.join(format!("{stem}.html"));
                 let mut cmd = ProcessCommand::new("node");
                 cmd.arg(bundler)
@@ -645,7 +647,9 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
         }
         (BuildTarget::Clap, _, _) => {
             let rt_dir = find_repo_runtime_dir()
-                .ok_or_else(|| "could not locate runtime/slime-rt-clap/slime_clap_shim.c".to_owned())?;
+                .ok_or_else(|| {
+                    "could not locate `<sdk>/share/slime/runtime/slime-rt-clap/slime_clap_shim.c`. Re-extract the matching Slime SDK archive with the `clap` runtime feature (keeping `bin/` and `share/slime/` together).".to_owned()
+                })?;
             export_aliases.extend(wasm_exports.into_iter().map(|name| (name.clone(), name)));
             build_clap_cartridge(
                 &stem,
@@ -845,7 +849,9 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 "`--target native --window` requires `@export(\"slime_app_init\")` and `@export(\"slime_app_step\")`".to_owned()
             })?;
             let rt_dir = find_repo_runtime_dir()
-                .ok_or_else(|| "could not locate runtime/slime-rt-native/slime_native_host.c".to_owned())?;
+                .ok_or_else(|| {
+                    "could not locate `<sdk>/share/slime/runtime/slime-rt-native/slime_native_host.c`. Re-extract the matching Slime SDK archive with the `desktop` runtime feature (keeping `bin/` and `share/slime/` together).".to_owned()
+                })?;
             let has_obs = ad
                 .observers
                 .iter()
@@ -1147,7 +1153,9 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
 
             if let Some(cli_main_path) = cli_main {
                 let rt_dir = find_repo_runtime_dir()
-                    .ok_or_else(|| "could not locate runtime/slime-rt-native/slime_streams.c".to_owned())?;
+                    .ok_or_else(|| {
+                        "could not locate `<sdk>/share/slime/runtime/slime-rt-native/slime_streams.c`. Re-extract the matching Slime SDK archive (keeping `bin/` and `share/slime/` together).".to_owned()
+                    })?;
                 let mut lib_ir = String::with_capacity(emitted.llvm_ir.len() + 128);
                 let mut replaced = false;
                 for line in emitted.llvm_ir.lines() {

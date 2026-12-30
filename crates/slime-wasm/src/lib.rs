@@ -6,6 +6,8 @@
 
 #[forbid(unsafe_code)]
 pub mod engine;
+#[forbid(unsafe_code)]
+pub mod export;
 #[cfg(target_arch = "wasm32")]
 mod ffi;
 #[forbid(unsafe_code)]
@@ -18,9 +20,10 @@ pub mod rewind;
 mod vfs;
 
 pub use engine::{
-    check_json, emit_shaders_json, format_json, inspect_mir_json, inspect_wasm_bytes_json,
-    list_std_json, read_std_json, run_json, run_tests_json,
+    check_json, emit_shaders_json, explain_json, format_json, inspect_mir_json,
+    inspect_wasm_bytes_json, list_std_json, read_std_json, run_json, run_tests_json,
 };
+pub use export::export_project_json;
 pub use rewind::{prove_edit_json, record_trace_json};
 
 #[cfg(test)]
@@ -283,5 +286,29 @@ pub fn main() -> u64 {
         assert!(ok2, "rendezvous+lock failed in slime-wasm: {res2}");
         assert!(res2.contains("\"value\":\"42\""), "unexpected value: {res2}");
         assert!(!res2.contains("E0426"), "unexpected E0426: {res2}");
+    }
+
+    #[test]
+    fn explains_error_codes_and_exports_locked_project() {
+        let (ok_list, list_json) = explain_json("--list");
+        assert!(ok_list && list_json.contains("\"E0404\""), "list missing E0404: {list_json}");
+
+        let (ok_e, e_json) = explain_json("e0404");
+        assert!(ok_e && e_json.contains("\"code\":\"E0404\"") && e_json.contains("\"fix\":"), "{e_json}");
+
+        let (ok_missing, _) = explain_json("NO_SUCH_CODE");
+        assert!(!ok_missing);
+
+        let export_req = r#"{"name":"demo_export","version":"0.1.0","edition":"0.5","entry":"main.slime","source":"pub fn main() -> i32 uses { Clock } { let _ = Clock.delta_secs()\n 0 }\n","input_files":{"inputs/sample.json":"{\"ok\":true}\n"}}"#;
+        let (ok_exp, exp_json) = export_project_json(export_req);
+        assert!(ok_exp, "export failed: {exp_json}");
+        assert!(exp_json.contains("slime.lock"), "{exp_json}");
+        assert!(exp_json.contains("source = \\\"sha256:"), "{exp_json}");
+        assert!(exp_json.contains("capabilities = [\\\"Clock\\\"]"), "{exp_json}");
+        assert!(exp_json.contains("inputs/sample.json"), "{exp_json}");
+
+        let bad_req = r#"{"name":"../escape","source":"pub fn main() -> i32 { 0 }"}"#;
+        let (ok_bad, _) = export_project_json(bad_req);
+        assert!(!ok_bad, "path traversal project name must be rejected");
     }
 }

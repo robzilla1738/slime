@@ -1,0 +1,20 @@
+# Independent proof contract for {name}.
+[contract]
+contract_version = 1
+schema_id = "service_orders_v1"
+schema_version = 1
+require_all_requests = true
+require_handle_cleanup = true
+require_tx_atomicity = true
+check_validation_probe = true
+required_fields = ["qty", "unit_cents"]
+expected_response_status = 201
+invariants = ["receipt_count == debit_count", "sum_debits == ledger_cents", "stock >= 0"]
+
+[expected_i64]
+"inventory.101.stock" = 5
+"inventory.101.reserved" = 0
+"ledger.main.cents" = 7500
+
+[expected_row_counts]
+"receipts" = 2
