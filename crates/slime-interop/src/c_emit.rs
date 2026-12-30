@@ -34,17 +34,10 @@ pub fn emit_c_header(module: &ExportModule, options: &CEmitOptions) -> Result<St
     emit_header(module, options, |_, _| crate::Passing::Value, &[])
 }
 
-/// Emit native bindings using the compiler's actual parameter modes. Slice
-/// descriptors are passed by value even when their elements are writable.
-/// `record_layout` provides the native byte size and alignment of each opaque
-/// owner. The library initializes caller-provided storage through its first
-/// parameter and consumes owners through exclusive pointers.
-pub fn emit_slime_c_header(
+pub(crate) fn validate_native_handles(
     module: &ExportModule,
-    options: &CEmitOptions,
-    passing: impl Fn(&str, usize) -> crate::Passing,
-    record_layout: impl Fn(&str) -> Option<(u32, u32)>,
-) -> Result<String, AbiError> {
+    record_layout: &impl Fn(&str) -> Option<(u32, u32)>,
+) -> Result<Vec<(usize, usize)>, AbiError> {
     let mut handles = Vec::with_capacity(module.handles.len());
     for (id, h) in module.handles.iter().enumerate() {
         let (size, align) = record_layout(&h.name).ok_or(AbiError::UnknownTypeId {
@@ -64,8 +57,30 @@ pub fn emit_slime_c_header(
                 align: align as usize,
             });
         }
+        if size % align != 0 {
+            return Err(AbiError::InvalidAlignment {
+                kind: "native handle size not multiple of alignment",
+                name: h.name.clone(),
+                align: align as usize,
+            });
+        }
         handles.push((size as usize, align as usize));
     }
+    Ok(handles)
+}
+
+/// Emit native bindings using the compiler's actual parameter modes. Slice
+/// descriptors are passed by value even when their elements are writable.
+/// `record_layout` provides the native byte size and alignment of each opaque
+/// owner. The library initializes caller-provided storage through its first
+/// parameter and consumes owners through exclusive pointers.
+pub fn emit_slime_c_header(
+    module: &ExportModule,
+    options: &CEmitOptions,
+    passing: impl Fn(&str, usize) -> crate::Passing,
+    record_layout: impl Fn(&str) -> Option<(u32, u32)>,
+) -> Result<String, AbiError> {
+    let handles = validate_native_handles(module, &record_layout)?;
     emit_header(module, options, passing, &handles)
 }
 
@@ -136,8 +151,12 @@ fn emit_header(
     let _ = writeln!(out, "#endif /* SLIME_ABI_STATIC_ASSERT */");
     let _ = writeln!(out);
 
+    let needs_abi_error = uses_abi_v1_type(module, |t| {
+        matches!(t, AbiType::AbiError | AbiType::AsyncCompletion { .. })
+    });
+
     // Declare SlimeStr if any exported signature or type references Str or AbiError.
-    if uses_str(module) || uses_abi_v1_type(module, |t| matches!(t, AbiType::AbiError)) {
+    if uses_str(module) || needs_abi_error {
         let _ = writeln!(out, "#ifndef SLIME_STR_DEFINED");
         let _ = writeln!(out, "#define SLIME_STR_DEFINED");
         let _ = writeln!(out, "/* Borrowed UTF-8 string slice (embedded NUL allowed; not guaranteed NUL-terminated). */");
@@ -154,7 +173,7 @@ fn emit_header(
     }
 
     // Declare ABI v1 envelope structs when referenced (layout-identical to `slime_abi_v1.h`).
-    if uses_abi_v1_type(module, |t| matches!(t, AbiType::AbiError)) {
+    if needs_abi_error {
         emit_abi_error_def(&mut out, layouts, options);
     }
     if uses_abi_v1_type(module, |t| matches!(t, AbiType::CallerBuffer)) {
@@ -418,16 +437,30 @@ pub fn validate_c_names(module: &ExportModule) -> Result<(), AbiError> {
     // identifier namespace. Check the complete generated spelling, including
     // helpers and the tag typedef synthesized for payload enums.
     let mut names = BTreeSet::new();
+    let mod_upper = module.name.to_ascii_uppercase();
     for built_in in [
         "SlimeTrapCode", "SlimeVec2", "SlimeVec3", "SlimeVec4", "SlimeMat4",
         "SLIME_ABI_STATIC_ASSERT", "SLIME_ABI_ALIGNOF", "SLIME_CORE_TYPES_DEFINED",
+        "SLIME_ALLOC_TYPES_DEFINED", "SLIME_RT_H", "SLIME_ABI_V1_H",
+        "SLIME_ABI_VERSION_MAJOR", "SLIME_ABI_VERSION_MINOR",
+        "SLIME_ABI_VERSION_PATCH", "SLIME_ABI_VERSION",
+        "SLIME_ABI_STATUS_DEFINED", "SLIME_ABI_ERROR_DEFINED",
+        "SLIME_CALLER_BUFFER_DEFINED", "SLIME_OWNED_BUFFER_DEFINED",
+        "SLIME_CANCEL_TOKEN_DEFINED", "SLIME_STR_DEFINED",
         "size_t", "ptrdiff_t", "wchar_t", "max_align_t",
         "int8_t", "int16_t", "int32_t", "int64_t",
         "uint8_t", "uint16_t", "uint32_t", "uint64_t",
     ] {
         names.insert(built_in.to_owned());
     }
-    let guard = format!("SLIME_{}_H", module.name.to_ascii_uppercase());
+    for macro_name in [
+        format!("SLIME_{mod_upper}_ABI_VERSION"),
+        format!("SLIME_{mod_upper}_ABI_DIGEST"),
+        format!("SLIME_{mod_upper}_PTR_BYTES"),
+    ] {
+        names.insert(macro_name);
+    }
+    let guard = format!("SLIME_{mod_upper}_H");
     if guard.contains("__") {
         return Err(AbiError::InvalidIdent {
             kind: "C/C++ reserved header guard",
@@ -438,13 +471,14 @@ pub fn validate_c_names(module: &ExportModule) -> Result<(), AbiError> {
     for trap in crate::abi::TrapCode::ALL {
         names.insert(format!("SLIME_TRAP_{}", trap.name()));
     }
-    if uses_str(module) || uses_abi_v1_type(module, |t| matches!(t, AbiType::AbiError)) {
+    let needs_abi_error = uses_abi_v1_type(module, |t| {
+        matches!(t, AbiType::AbiError | AbiType::AsyncCompletion { .. })
+    });
+    if uses_str(module) || needs_abi_error {
         names.insert("SlimeStr".to_owned());
-        names.insert("SLIME_STR_DEFINED".to_owned());
     }
-    if uses_abi_v1_type(module, |t| matches!(t, AbiType::AbiError)) {
+    if needs_abi_error {
         names.insert("SlimeAbiError".to_owned());
-        names.insert("SLIME_ABI_V1_H".to_owned());
     }
     if uses_abi_v1_type(module, |t| matches!(t, AbiType::CallerBuffer)) {
         names.insert("SlimeCallerBuffer".to_owned());
@@ -482,6 +516,9 @@ pub fn validate_c_names(module: &ExportModule) -> Result<(), AbiError> {
         let name = format!("Slime{}", module.mangle_type_name(&helper));
         add(name.clone())?;
         add(format!("{}_DEFINED", name.to_ascii_uppercase()))?;
+        if matches!(helper, AbiType::Callback { .. } | AbiType::AsyncCompletion { .. }) {
+            add(format!("{name}_Fn"))?;
+        }
     }
     for handle in &module.handles {
         if !module.functions.iter().any(|function| function.export_symbol == handle.destroy_symbol) {
@@ -835,20 +872,16 @@ fn emit_helper_type(
         }
         AbiType::AsyncCompletion { result } => {
             let fn_name = format!("{cname}_Fn");
-            let result_param = if matches!(**result, AbiType::Void) {
-                "const void *result_ptr, size_t result_len".to_owned()
-            } else {
-                format!("const {} *result_ptr, size_t result_len", c_type_name(module, result))
-            };
+            let result_doc = c_type_name(module, result);
             let _ = writeln!(out, "#ifndef {cguard}");
             let _ = writeln!(out, "#define {cguard}");
             let _ = writeln!(
                 out,
-                "/* Async completion contract: invoked at most once; drop_ctx runs once after completion. */"
+                "/* Async completion contract (compatible with SlimeCompletionFn): invoked at most once; drop_ctx runs once after completion. result_ptr carries `{result_doc}` bytes. */"
             );
             let _ = writeln!(
                 out,
-                "typedef void (*{fn_name})(void *user_data, int32_t status, {result_param});"
+                "typedef void (*{fn_name})(void *user_data, const SlimeAbiError *err, const uint8_t *result_ptr, size_t result_len);"
             );
             let _ = writeln!(out, "typedef struct {cname} {{");
             let _ = writeln!(out, "    {fn_name} on_complete;");
@@ -921,7 +954,7 @@ pub fn c_type_name(module: &ExportModule, ty: &AbiType) -> String {
     }
 }
 
-fn uses_abi_v1_type(module: &ExportModule, pred: impl Fn(&AbiType) -> bool) -> bool {
+pub(crate) fn uses_abi_v1_type(module: &ExportModule, pred: impl Fn(&AbiType) -> bool) -> bool {
     fn scan(ty: &AbiType, pred: &dyn Fn(&AbiType) -> bool) -> bool {
         if pred(ty) {
             return true;
@@ -1094,8 +1127,37 @@ pub fn emit_cpp_header(
     options: &CEmitOptions,
     c_header_include: &str,
 ) -> Result<String, AbiError> {
+    emit_cpp_header_inner(module, options, c_header_include, &[])
+}
+
+/// Emits a C++17 companion header matching [`emit_slime_c_header`] for native
+/// opaque record handles (passes `&handle_` to `destroy_symbol` and includes
+/// concrete handle layouts in the ABI digest check).
+pub fn emit_slime_cpp_header(
+    module: &ExportModule,
+    options: &CEmitOptions,
+    c_header_include: &str,
+    record_layout: impl Fn(&str) -> Option<(u32, u32)>,
+) -> Result<String, AbiError> {
+    let handles = validate_native_handles(module, &record_layout)?;
+    emit_cpp_header_inner(module, options, c_header_include, &handles)
+}
+
+fn emit_cpp_header_inner(
+    module: &ExportModule,
+    options: &CEmitOptions,
+    c_header_include: &str,
+    handles: &[(usize, usize)],
+) -> Result<String, AbiError> {
     module.validate()?;
     validate_c_names(module)?;
+    if c_reserved(&module.name) || module.name.starts_with('_') {
+        return Err(AbiError::InvalidIdent {
+            kind: "C++ reserved namespace",
+            name: module.name.clone(),
+        });
+    }
+    let native_records = !handles.is_empty();
     let mod_upper = module.name.to_ascii_uppercase();
     let ns = module.name.clone();
     let guard = format!("SLIME_{mod_upper}_HPP");
@@ -1105,7 +1167,7 @@ pub fn emit_cpp_header(
             name: guard,
         });
     }
-    let digest = module.abi_digest(options.target)?;
+    let digest = module.abi_digest_with_handles(options.target, handles)?;
     let mut out = String::with_capacity(2048);
     let _ = writeln!(out, "/* Generated C++17 view & RAII wrapper for `{}`. */", module.name);
     let _ = writeln!(out, "#ifndef {guard}");
@@ -1127,12 +1189,16 @@ pub fn emit_cpp_header(
     let _ = writeln!(out, "#define SLIME_CPP_BOUNDARY_BEGIN try {{");
     let _ = writeln!(
         out,
-        "#define SLIME_CPP_BOUNDARY_END(err_code_out) }} catch (...) {{ *(err_code_out) = 16 /* SLIME_ABI_ERR_PANIC */; }}"
+        "#define SLIME_CPP_BOUNDARY_END(err_code_out) }} catch (...) {{ if (err_code_out) {{ *(err_code_out) = 16 /* SLIME_ABI_ERR_PANIC */; }} }}"
     );
     let _ = writeln!(out, "#endif");
     let _ = writeln!(out);
     let _ = writeln!(out, "namespace slime::{ns} {{");
-    if uses_str(module) || uses_abi_v1_type(module, |t| matches!(t, AbiType::AbiError)) {
+    if uses_str(module)
+        || uses_abi_v1_type(module, |t| {
+            matches!(t, AbiType::AbiError | AbiType::AsyncCompletion { .. })
+        })
+    {
         let _ = writeln!(out, "inline SlimeStr to_slime_str(std::string_view view) noexcept {{");
         let _ = writeln!(out, "    return SlimeStr{{ view.data(), view.size() }};");
         let _ = writeln!(out, "}}");
@@ -1171,6 +1237,7 @@ pub fn emit_cpp_header(
             let _ = writeln!(out, "}}");
         }
     }
+    let dtor_arg = if native_records { "&handle_" } else { "handle_" };
     for h in &module.handles {
         let h_name = c_symbol_name(&h.name);
         let owner = format!("{h_name}Owner");
@@ -1200,7 +1267,7 @@ pub fn emit_cpp_header(
         let _ = writeln!(out, "    const {h_name}& get() const noexcept {{ return handle_; }}");
         let _ = writeln!(out, "    {h_name} release() noexcept {{ valid_ = false; return handle_; }}");
         let _ = writeln!(out, "    void reset() noexcept {{");
-        let _ = writeln!(out, "        if (valid_) {{ valid_ = false; {}(handle_); }}", h.destroy_symbol);
+        let _ = writeln!(out, "        if (valid_) {{ valid_ = false; {}({dtor_arg}); }}", h.destroy_symbol);
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "}};");
         let _ = writeln!(out);

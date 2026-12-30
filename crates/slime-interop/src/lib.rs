@@ -50,7 +50,7 @@ pub use bind::{
     BoundConstant, BoundEnum, BoundField, BoundFunc, BoundHeader, BoundParam, BoundResult,
     BoundStruct, BoundTypedef, CType, LinearHandlePair, SkippedDecl, StructLayoutInfo,
 };
-pub use c_emit::{emit_c_header, emit_cpp_header, emit_slime_c_header, validate_c_names, CEmitOptions};
+pub use c_emit::{emit_c_header, emit_cpp_header, emit_slime_c_header, emit_slime_cpp_header, validate_c_names, CEmitOptions};
 pub use clap_emit::{emit_clap_descriptor_header, ClapEmitOptions};
 pub use coff_size::{
     is_coff_archive, is_coff_object, is_pe_executable, parse_coff_archive_size,

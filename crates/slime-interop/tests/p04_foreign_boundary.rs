@@ -12,9 +12,10 @@ use std::process::Command;
 
 use slime_diagnostics::FileId;
 use slime_interop::{
-    bind_header, check_abi_compatibility, emit_c_header, emit_cpp_header, AbiEnum, AbiEnumVariant,
-    AbiField, AbiFunc, AbiParam, AbiStruct, AbiType, BindOptions, CEmitOptions, ExportModule,
-    OpaqueHandle, TargetAbi, SLIME_ABI_VERSION,
+    bind_header, check_abi_compatibility, emit_c_header, emit_cpp_header, emit_rust_cartridge,
+    emit_slime_c_header, emit_slime_cpp_header, AbiEnum, AbiEnumVariant, AbiField, AbiFunc,
+    AbiParam, AbiStruct, AbiType, BindOptions, CEmitOptions, ExportModule, OpaqueHandle, Passing,
+    RustEmitOptions, TargetAbi, SLIME_ABI_VERSION,
 };
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -352,4 +353,160 @@ void rich_log(const char *fmt, ...);
         "lib.slime parse errors: {:?}",
         parsed_b.diagnostics.as_slice().iter().take(5).collect::<Vec<_>>()
     );
+    // Regression #17: multi-level pointer constness in regenerated lib.slime.
+    assert!(binding_src.contains("out_trap_msg: MutPtr<Ptr<u8>>"));
+    assert!(binding_src.contains("out_ptr: MutPtr<Ptr<u8>>"));
+    assert!(!binding_src.contains("Ptr<MutPtr<u8>>")
+        || binding_src.contains("slime_process_argument(argc: i32, arg1: Ptr<MutPtr<u8>>"));
+}
+
+#[test]
+fn round1_review_regressions_emit_validate_and_rust_cartridge() {
+    let dir = CleanDir(temp_dir("round1"));
+    let rt_abi = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/slime-rt-abi");
+    let m = full_boundary_module();
+
+    // #8 & #9: generated .h included BEFORE slime_abi_v1.h compiles cleanly and
+    // emitted AsyncCompletion callback typedef matches SlimeCompletionFn exactly.
+    let c64 = emit_c_header(&m, &CEmitOptions::default()).expect("emit c64");
+    fs::write(dir.0.join("p04_boundary.h"), &c64).expect("write h");
+    let order_c = dir.0.join("order.c");
+    let order_o = dir.0.join("order.o");
+    fs::write(
+        &order_c,
+        r#"
+#include "p04_boundary.h"
+#include "slime_abi_v1.h"
+void check_fn_compat(SlimeAsyncCompletion_Sample_Fn fn) {
+    SlimeCompletionFn base = fn;
+    (void)base;
+}
+"#,
+    )
+    .expect("write order.c");
+    let out = Command::new("clang")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-c"])
+        .arg(format!("-I{}", dir.0.display()))
+        .arg(format!("-I{}", rt_abi.display()))
+        .arg(&order_c)
+        .arg("-o")
+        .arg(&order_o)
+        .output()
+        .expect("clang order.c");
+    assert!(out.status.success(), "order.c failed:\n{}", String::from_utf8_lossy(&out.stderr));
+
+    // #10: emit_slime_cpp_header compiles cleanly against emit_slime_c_header for native handles.
+    let mut hm = ExportModule::new("native_mod");
+    hm.add_handle(OpaqueHandle {
+        name: "Engine".to_owned(),
+        destroy_symbol: "engine_destroy".to_owned(),
+        doc: None,
+    });
+    let hc = emit_slime_c_header(&hm, &CEmitOptions::default(), |_, _| Passing::Value, |_| Some((16, 8)))
+        .expect("emit native c");
+    let hpp = emit_slime_cpp_header(&hm, &CEmitOptions::default(), "native_mod.h", |_| Some((16, 8)))
+        .expect("emit native cpp");
+    fs::write(dir.0.join("native_mod.h"), &hc).expect("write native h");
+    fs::write(dir.0.join("native_mod.hpp"), &hpp).expect("write native hpp");
+    let nat_cpp = dir.0.join("native.cpp");
+    let nat_o = dir.0.join("native.o");
+    fs::write(
+        &nat_cpp,
+        r#"
+#include "native_mod.hpp"
+int test_native(void) {
+    int err = 0;
+    SLIME_CPP_BOUNDARY_BEGIN
+        throw 1;
+    SLIME_CPP_BOUNDARY_END((int*)nullptr);
+    SLIME_CPP_BOUNDARY_BEGIN
+        throw 1;
+    SLIME_CPP_BOUNDARY_END(&err);
+    return err == 16;
+}
+"#,
+    )
+    .expect("write native.cpp");
+    let out_cpp = Command::new("clang++")
+        .args(["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-c"])
+        .arg(format!("-I{}", dir.0.display()))
+        .arg(&nat_cpp)
+        .arg("-o")
+        .arg(&nat_o)
+        .output()
+        .expect("clang++ native.cpp");
+    assert!(out_cpp.status.success(), "native.cpp failed:\n{}", String::from_utf8_lossy(&out_cpp.stderr));
+
+    // #11: C++ keyword module name rejected by emit_cpp_header.
+    let kw_mod = ExportModule::new("class");
+    assert!(emit_cpp_header(&kw_mod, &CEmitOptions::default(), "class.h").is_err());
+
+    // #12: WASM32 array exceeding u32::MAX bytes rejected.
+    let mut big_mod = ExportModule::new("big32");
+    big_mod.add_function(AbiFunc {
+        name: "f".to_owned(),
+        export_symbol: "big32_f".to_owned(),
+        params: vec![AbiParam {
+            name: "a".to_owned(),
+            ty: AbiType::Array(Box::new(AbiType::U8), (u32::MAX as usize) + 1),
+        }],
+        ret: AbiType::Void,
+        no_alloc: false,
+        doc: None,
+    });
+    assert!(big_mod.validate().is_err());
+
+    // #13: colliding handle.destroy_symbol with wrong signature rejected.
+    let mut dtor_mod = ExportModule::new("dtor_bad");
+    dtor_mod.add_handle(OpaqueHandle {
+        name: "Conn".to_owned(),
+        destroy_symbol: "conn_destroy".to_owned(),
+        doc: None,
+    });
+    dtor_mod.add_function(AbiFunc {
+        name: "wrong".to_owned(),
+        export_symbol: "conn_destroy".to_owned(),
+        params: vec![AbiParam { name: "x".to_owned(), ty: AbiType::I32 }],
+        ret: AbiType::I32,
+        no_alloc: false,
+        doc: None,
+    });
+    assert!(dtor_mod.validate().is_err());
+
+    // #14: native handle with size % align != 0 rejected in C, C++, and Rust emitters.
+    assert!(emit_slime_c_header(&hm, &CEmitOptions::default(), |_, _| Passing::Value, |_| Some((5, 4))).is_err());
+    assert!(emit_slime_cpp_header(&hm, &CEmitOptions::default(), "n.h", |_| Some((5, 4))).is_err());
+    assert!(emit_rust_cartridge(&hm, &RustEmitOptions::default(), |_, _| Passing::Value, |_| Some((5, 4))).is_err());
+
+    // #15: generated Rust cartridge with ABI v1 envelope types compiles with rustc.
+    let rs = emit_rust_cartridge(&m, &RustEmitOptions::default(), |_, _| Passing::Value, |_| Some((16, 8)))
+        .expect("emit rust cartridge");
+    let rs_path = dir.0.join("cartridge.rs");
+    let rlib_path = dir.0.join("libcartridge.rlib");
+    fs::write(&rs_path, &rs.lib_rs).expect("write cartridge.rs");
+    let rs_out = Command::new("rustc")
+        .args(["--edition=2021", "--crate-type=lib", "-D", "warnings"])
+        .arg(&rs_path)
+        .arg("-o")
+        .arg(&rlib_path)
+        .output()
+        .expect("rustc cartridge");
+    assert!(
+        rs_out.status.success(),
+        "rustc cartridge failed:\n{}\n---SRC---\n{}",
+        String::from_utf8_lossy(&rs_out.stderr),
+        rs.lib_rs
+    );
+
+    // #16: export symbol colliding with generated ABI macro rejected.
+    let mut macro_mod = ExportModule::new("modx");
+    macro_mod.add_function(AbiFunc {
+        name: "bad".to_owned(),
+        export_symbol: "SLIME_MODX_ABI_VERSION".to_owned(),
+        params: vec![],
+        ret: AbiType::Void,
+        no_alloc: false,
+        doc: None,
+    });
+    assert!(emit_c_header(&macro_mod, &CEmitOptions::default()).is_err());
 }

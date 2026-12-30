@@ -125,6 +125,39 @@ python3 tools/ci_perf_guard.py --slime target/release/slime --baseline /tmp/p04_
 
 All 8 `shop` `object_bytes` entries are byte-for-byte identical. No `SLIME_PERF_OVERRIDE` was used. No compile/codegen hot paths (`slime-syntax`, `slime-hir`, `slime-check`, `slime-llvm`, `slime-lower/src/mir_lower.rs`) were modified; timing variance reflects concurrent swarm CPU contention on the shared 18-core host and remains disclosed for quiet-machine rerun (`A17`).
 
+## Round 2 fixes (addressing all 17 Round 1 blind review defects)
+
+1. **`runtime/slime-rt-abi/{slime_abi_v1.h,slime_abi_v1.c}` (#1–#8):**
+   - `slime_abi_header_check`: rejects unknown/unsupported `actual->flags` (`(actual->flags & ~expected->flags) != 0u`) and enforces `expected->struct_size >= sizeof(SlimeAbiHeader)` and `actual->struct_size >= expected->struct_size`.
+   - `slime_owned_buf_free`: rejects `expected_vtable == NULL` (no bypass) and documents `owner_id` disambiguation when allocators share a vtable.
+   - `slime_handle_table_destroy`: drains every remaining active handle (catching panics inside destructors in hosted mode) and frees `table->entries` before re-raising the first error.
+   - `slime_completion_fire`: validates `(result_ptr, result_len)` before mutating state; in hosted mode invokes `on_complete` and `drop_ctx` inside `slime_abi_catch` so `drop_ctx` runs once and `comp->state` always reaches `SLIME_COMPLETION_DONE` before propagating any error. Added `SlimeCancelToken` lifetime contract note.
+   - `slime_abi_raise` / `slime_abi_catch`: copies bounded error text (`256`-byte buffer in `SlimeCatchFrame` + TLS `g_slime_last_err_msg`) so `out_err->message` remains valid after stack unwind / clobber.
+   - Added `#ifndef SLIME_*_DEFINED` guards on `SlimeAbiStatus`, `SlimeAbiError`, `SlimeCallerBuffer`, `SlimeAllocProvenance`/`SlimeOwnedBuffer`, and `SlimeCancelToken` so generated `.h` and `slime_abi_v1.h` compile cleanly in either include order.
+
+2. **`crates/slime-interop/src/{abi,c_emit,rust_emit,lib}.rs` (#9–#16):**
+   - Aligned `AsyncCompletion` callback typedef in `c_emit.rs` with `SlimeCompletionFn` (`const SlimeAbiError *err, const uint8_t *result_ptr, size_t result_len`), and emitted `SlimeStr`/`SlimeAbiError` whenever `AsyncCompletion` is used.
+   - Added `emit_slime_cpp_header` (using `abi_digest_with_handles` and `&handle_` destructor calls), guarded `if (err_code_out)` in `SLIME_CPP_BOUNDARY_END`, and rejected C++ reserved keywords (e.g. `class`) as namespaces.
+   - Enforced 32-bit address-space bounds (`<= u32::MAX`) on `TargetAbi::WASM32` layouts in `abi.rs`.
+   - Rejected duplicate `destroy_symbol` across handles and colliding `module.functions` entries whose signature does not match `fn(Handle(id)) -> Void`.
+   - Shared `validate_native_handles` across `emit_slime_c_header`, `emit_slime_cpp_header`, and `emit_rust_cartridge`, rejecting `size % align != 0` and non-power-of-two alignments.
+   - Defined and publicly re-exported `#[repr(C)]` ABI v1 envelope structs (`SlimeStr`, `SlimeAbiError`, `SlimeCallerBuffer`, `SlimeAllocProvenance`, `SlimeOwnedBuffer`, `SlimeCancelToken`, `Callback`, `AsyncCompletion`) with layout assertions in `emit_rust_cartridge` (and recursed into `Callback`/`AsyncCompletion` in `collect_slice_types`).
+   - Added generated ABI version/digest/ptr-width macros, include guards, and `{name}_Fn` typedefs to `validate_c_names`.
+
+3. **`runtime/contracts/gen_slime_binding.py` & `runtime/slime-rt-bindings/src/lib.slime` (#17):**
+   - Fixed multi-level pointer `const` parsing so only qualifiers after the previous `*` govern the outermost pointer level. Regenerated `lib.slime` (fixing 18 signatures including `const char **` -> `MutPtr<Ptr<u8>>` and `char * const *` -> `Ptr<MutPtr<u8>>`; verified byte-identical `629 functions` on both Apple clang 21 and Homebrew clang 23).
+
+### Round 2 verification results
+
+- **macOS ARM64 (`rustc 1.100.1`, Homebrew `clang 23.1.8`, Apple `clang 21.0.0`):**
+  - `gen_slime_binding.py --check`: `Slime binding fresh: 629 functions` on both Apple clang 21 and Homebrew clang 23.
+  - `runtime/slime-rt-abi`: C11 `-O2`, ASan+UBSan, TSan (0 warnings), C++17 ASan+UBSan, freestanding `nm -u` empty, `wasm32-unknown-unknown` OK (incl. all Round 1 regressions #1–#7 in `test_p04_abi_v1.c`).
+  - `slime-interop`: `bind_and_audit` **5/5**, `cost_report_tests` **7/7**, `interop_e2e` **10/10**, `l11_cost_visibility` **4/4**, `p04_foreign_boundary` **4/4** (incl. regressions #8–#17 and `rustc --edition=2021 --crate-type=lib -D warnings` on generated Rust cartridge with ABI v1 types), `p04_proof_first` **13/13**.
+  - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings, 0 errors**.
+  - `bash tools/check_docs_codeblocks.sh`: **95/95 OK**; `swarm.py verify --against origin/v0.1.0/integration` and `git diff --check`: clean.
+- **Linux x86-64 (`boat.dev`, Clang 23.1.8, sandbox `bx_3wcnm5ce` deleted):** C11 `-O2`, ASan+UBSan, TSan (0 warnings), C++17 ASan+UBSan, `LINUX_FS_NM=EMPTY`, `LINUX_WASM32=OK`.
+- **Size/perf note:** Round 2 touches no compile/codegen hot paths; Round 1 paired `ci_perf_guard.py` baseline (`d2ec94b2` vs P04 on `5eab4a59`) remains above.
+
 ## Disclosed open items (honest gaps)
 
 - **Scope reserved for P07 / later orders:** bundling a standalone C compiler, process/sandbox isolation for risky C libraries, importing C++ classes/templates/exceptions directly, replacing files in 3 large open C++ projects, and full 6-library unmodified-header call-cost parity benchmarks remain owned by P07.

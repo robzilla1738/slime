@@ -220,11 +220,18 @@ def _map_type(types: Types, qt: str, depth: int = 0) -> str:
     if "*" in qt:
         star = qt.rfind("*")
         pointee = qt[:star].strip()
-        const = pointee.startswith("const ") or pointee.endswith(" const")
-        if pointee.startswith("const "):
-            pointee = pointee[6:].strip()
-        if pointee.endswith(" const"):
-            pointee = pointee[:-6].strip()
+        # Only a `const` qualifier belonging to the outermost pointer level
+        # (after any earlier `*`) makes this pointer itself read-only.
+        prev_star = pointee.rfind("*")
+        if prev_star >= 0:
+            head = pointee[: prev_star + 1]
+            tail = pointee[prev_star + 1 :]
+            const = bool(re.search(r"\bconst\b", tail))
+            tail = re.sub(r"\b(const|volatile|restrict|__restrict)\b", "", tail).strip()
+            pointee = f"{head} {tail}".strip() if tail else head
+        else:
+            const = bool(re.search(r"\bconst\b", pointee))
+            pointee = re.sub(r"\b(const|volatile|restrict|__restrict)\b", "", pointee).strip()
         inner = _map_type(types, pointee, depth + 1)
         if inner == "()":
             inner = "u8"

@@ -520,6 +520,7 @@ impl ExportModule {
             }
         }
 
+        let mut destroy_syms = BTreeSet::new();
         for h in &self.handles {
             if !is_valid_ident(&h.name) {
                 return Err(AbiError::InvalidIdent {
@@ -537,6 +538,12 @@ impl ExportModule {
                 return Err(AbiError::DuplicateName {
                     kind: "type",
                     name: h.name.clone(),
+                });
+            }
+            if !destroy_syms.insert(h.destroy_symbol.clone()) {
+                return Err(AbiError::DuplicateName {
+                    kind: "handle destructor",
+                    name: h.destroy_symbol.clone(),
                 });
             }
         }
@@ -590,6 +597,21 @@ impl ExportModule {
                 }
             }
             self.validate_type(&f.ret, true)?;
+        }
+
+        // If a handle's destructor symbol also appears in `functions`, require matching signature.
+        for (hi, h) in self.handles.iter().enumerate() {
+            if let Some(f) = self.functions.iter().find(|f| f.export_symbol == h.destroy_symbol) {
+                let sig_ok = f.params.len() == 1
+                    && matches!(f.params[0].ty, AbiType::Handle(id) if id.0 == hi)
+                    && matches!(f.ret, AbiType::Void);
+                if !sig_ok {
+                    return Err(AbiError::DuplicateName {
+                        kind: "handle destructor signature mismatch",
+                        name: h.destroy_symbol.clone(),
+                    });
+                }
+            }
         }
 
         // Reject cyclic by-value struct/enum definitions via DFS coloring.
@@ -1356,6 +1378,7 @@ impl LayoutContext<'_> {
                     .size
                     .checked_mul(*len)
                     .ok_or_else(|| ov(format!("array length {len} * {} overflows usize", l.size)))?;
+                check_target_size(size, target, "array size")?;
                 Ok(TypeLayout::scalar(size, l.align))
             }
             AbiType::Str | AbiType::Slice { .. } => {
@@ -1494,6 +1517,7 @@ impl LayoutContext<'_> {
                     .checked_add(union_total)
                     .and_then(|s| checked_align_up(s, total_align))
                     .ok_or_else(|| ov(format!("enum `{}` total size", e.name)))?;
+                check_target_size(total_size, target, &format!("enum `{}` size", e.name))?;
                 Ok(TypeLayout {
                     size: total_size,
                     align: total_align,
@@ -1516,6 +1540,7 @@ impl LayoutContext<'_> {
                     .checked_add(inner_layout.size)
                     .and_then(|s| checked_align_up(s, total_align))
                     .ok_or_else(|| ov("Option total size".to_owned()))?;
+                check_target_size(total_size, target, "Option size")?;
                 Ok(TypeLayout {
                     size: total_size,
                     align: total_align,
@@ -1564,6 +1589,7 @@ impl LayoutContext<'_> {
                     .checked_add(union_total)
                     .and_then(|s| checked_align_up(s, total_align))
                     .ok_or_else(|| ov("Result total size".to_owned()))?;
+                check_target_size(total_size, target, "Result size")?;
                 Ok(TypeLayout {
                     size: total_size,
                     align: total_align,
@@ -1620,6 +1646,7 @@ impl LayoutContext<'_> {
         let size = checked_align_up(offset, max_align).ok_or_else(|| AbiError::LayoutOverflow {
             detail: "struct trailing padding overflow".to_owned(),
         })?;
+        check_target_size(size, target, "struct size")?;
         Ok(TypeLayout {
             size,
             align: max_align,
@@ -1988,6 +2015,15 @@ impl fmt::Display for AbiError {
 }
 
 impl std::error::Error for AbiError {}
+
+fn check_target_size(size: usize, target: TargetAbi, detail: &str) -> Result<(), AbiError> {
+    if target.ptr_bytes == 4 && size > u32::MAX as usize {
+        return Err(AbiError::LayoutOverflow {
+            detail: format!("{detail} ({size} bytes) exceeds 32-bit address space"),
+        });
+    }
+    Ok(())
+}
 
 fn checked_align_up(value: usize, align: usize) -> Option<usize> {
     if align <= 1 {

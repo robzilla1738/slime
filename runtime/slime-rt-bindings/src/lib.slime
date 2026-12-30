@@ -589,7 +589,7 @@ extern "c" {
     // ownership: scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free); out_trap_task=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_trap_msg=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API); out_deadlock=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
     // errors: returns slime_scope_status_t: OK(0), TRAPPED(1 with out_trap_task/out_trap_msg), DEADLOCK(2 with out_deadlock), ERR(3 pending external input); never unwinds
     // threads: owner thread/driver thread only; joins all scope tasks before return
-    pub fn slime_task_scope_join_all(scope: MutPtr<slime_task_scope_t>, out_trap_task: MutPtr<u64>, out_trap_msg: Ptr<MutPtr<u8>>, out_deadlock: MutPtr<slime_deadlock_report_t>) -> i32
+    pub fn slime_task_scope_join_all(scope: MutPtr<slime_task_scope_t>, out_trap_task: MutPtr<u64>, out_trap_msg: MutPtr<Ptr<u8>>, out_deadlock: MutPtr<slime_deadlock_report_t>) -> i32
     // ownership: scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free)
     // errors: no error return; invalid arguments are ignored or handled per header; never unwinds
     // threads: any thread (pool/scope internal mutex); destroy/join on owner thread after no concurrent calls
@@ -725,7 +725,7 @@ extern "c" {
     // ownership: out_ptr=borrowed_out_transfer (points to request-owned bytes valid until httpreq_free; do not free); out_len=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: void getter; invalid/NULL handle yields zero/empty output or no-op; no error code; never unwinds
     // threads: any thread; pure request/response helpers or mutex-protected handle table
-    pub fn slime_cap_http_httpreq_body(h: u64, out_ptr: Ptr<MutPtr<u8>>, out_len: MutPtr<u64>)
+    pub fn slime_cap_http_httpreq_body(h: u64, out_ptr: MutPtr<Ptr<u8>>, out_len: MutPtr<u64>)
     // ownership: no pointer parameters or return; all values passed by value
     // errors: void getter; invalid/NULL handle yields zero/empty output or no-op; no error code; never unwinds
     // threads: any thread; pure request/response helpers or mutex-protected handle table
@@ -749,7 +749,7 @@ extern "c" {
     // ownership: name=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); out_ptr=borrowed_out_transfer (points to request-owned bytes valid until httpreq_free; do not free); out_len=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: returns status/handle/value; error statuses use SLIME_HTTP_V1_* negative codes as int32_t or 0 on success where documented; never unwinds
     // threads: any thread; pure request/response helpers or mutex-protected handle table
-    pub fn slime_cap_http_httpreq_header(h: u64, name: Ptr<u8>, name_len: u64, out_ptr: Ptr<MutPtr<u8>>, out_len: MutPtr<u64>) -> u32
+    pub fn slime_cap_http_httpreq_header(h: u64, name: Ptr<u8>, name_len: u64, out_ptr: MutPtr<Ptr<u8>>, out_len: MutPtr<u64>) -> u32
     // ownership: no pointer parameters or return; all values passed by value
     // errors: void getter; invalid/NULL handle yields zero/empty output or no-op; no error code; never unwinds
     // threads: any thread; pure request/response helpers or mutex-protected handle table
@@ -757,11 +757,11 @@ extern "c" {
     // ownership: out_ptr=borrowed_out_transfer (points to request-owned bytes valid until httpreq_free; do not free); out_len=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: void getter; invalid/NULL handle yields zero/empty output or no-op; no error code; never unwinds
     // threads: any thread; pure request/response helpers or mutex-protected handle table
-    pub fn slime_cap_http_httpreq_method(h: u64, out_ptr: Ptr<MutPtr<u8>>, out_len: MutPtr<u64>)
+    pub fn slime_cap_http_httpreq_method(h: u64, out_ptr: MutPtr<Ptr<u8>>, out_len: MutPtr<u64>)
     // ownership: out_ptr=borrowed_out_transfer (points to request-owned bytes valid until httpreq_free; do not free); out_len=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: void getter; invalid/NULL handle yields zero/empty output or no-op; no error code; never unwinds
     // threads: any thread; pure request/response helpers or mutex-protected handle table
-    pub fn slime_cap_http_httpreq_path(h: u64, out_ptr: Ptr<MutPtr<u8>>, out_len: MutPtr<u64>)
+    pub fn slime_cap_http_httpreq_path(h: u64, out_ptr: MutPtr<Ptr<u8>>, out_len: MutPtr<u64>)
     // ownership: no pointer parameters or return; all values passed by value
     // errors: returns status/handle/value; error statuses use SLIME_HTTP_V1_* negative codes as int32_t or 0 on success where documented; never unwinds
     // threads: any thread; pure request/response helpers or mutex-protected handle table
@@ -837,7 +837,7 @@ extern "c" {
     // ownership: out_ptr=borrowed_out_transfer (points to process argv-owned bytes for process lifetime); out_len=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
-    pub fn slime_cap_process_arg(idx: u32, out_ptr: Ptr<MutPtr<u8>>, out_len: MutPtr<u64>) -> u32
+    pub fn slime_cap_process_arg(idx: u32, out_ptr: MutPtr<Ptr<u8>>, out_len: MutPtr<u64>) -> u32
     // ownership: no pointer parameters or return; all values passed by value
     // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
@@ -849,7 +849,7 @@ extern "c" {
     // ownership: name=borrowed_bytes_in (read-only bytes valid for this call; caller retains ownership); out_ptr=borrowed_out_transfer (points to process env-owned bytes for process lifetime); out_len=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
-    pub fn slime_cap_process_env(name: Ptr<u8>, len: u64, out_ptr: Ptr<MutPtr<u8>>, out_len: MutPtr<u64>) -> u32
+    pub fn slime_cap_process_env(name: Ptr<u8>, len: u64, out_ptr: MutPtr<Ptr<u8>>, out_len: MutPtr<u64>) -> u32
     // ownership: no pointer parameters or return; all values passed by value
     // errors: no error return; invalid arguments no-op or trap only as header documents; never unwinds
     // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
@@ -937,7 +937,7 @@ extern "c" {
     // ownership: out_ptr=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API); out_len=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: void getter; invalid/NULL handle yields zero/empty output or no-op; no error code; never unwinds
     // threads: any thread; pure request/response helpers or mutex-protected handle table
-    pub fn slime_cap_ws_wsframe_payload(h: u64, out_ptr: Ptr<MutPtr<u8>>, out_len: MutPtr<u64>)
+    pub fn slime_cap_ws_wsframe_payload(h: u64, out_ptr: MutPtr<Ptr<u8>>, out_len: MutPtr<u64>)
     // ownership: no pointer parameters or return; all values passed by value
     // errors: void getter; invalid/NULL handle yields zero/empty output or no-op; no error code; never unwinds
     // threads: any thread; pure request/response helpers or mutex-protected handle table
@@ -1281,7 +1281,7 @@ extern "c" {
     // ownership: out_ptr=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API); out_len=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: returns uint32_t cast of SLIME_DB_OK(0) or slime_db_err_t (1 BUSY,2 LOCKED,3 CONSTRAINT,4 UNIQUE_CONFLICT,5 NULL_VIOLATION,6 RANGE,7 NO_SPACE,8 IO,9 COMMIT_UNCERTAIN,10 SCHEMA_MISMATCH,11 INVALID_SQL,12 ACTIVE_STMTS,13 FINALIZED_HANDLE,14 STALE_HANDLE,15 TX_ALREADY_CLOSED,16 CANCELLED,17 TIMED_OUT,18 PERMISSION_DENIED,255 OTHER); never unwinds
     // threads: any thread (global handle table and store connections have internal mutexes)
-    pub fn slime_cap_db_dbrows_cell_bytes_ptr(rows: u64, row: u32, col: u32, out_ptr: Ptr<MutPtr<u8>>, out_len: MutPtr<u64>) -> u32
+    pub fn slime_cap_db_dbrows_cell_bytes_ptr(rows: u64, row: u32, col: u32, out_ptr: MutPtr<Ptr<u8>>, out_len: MutPtr<u64>) -> u32
     // ownership: out_v=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
     // errors: returns uint32_t cast of SLIME_DB_OK(0) or slime_db_err_t (1 BUSY,2 LOCKED,3 CONSTRAINT,4 UNIQUE_CONFLICT,5 NULL_VIOLATION,6 RANGE,7 NO_SPACE,8 IO,9 COMMIT_UNCERTAIN,10 SCHEMA_MISMATCH,11 INVALID_SQL,12 ACTIVE_STMTS,13 FINALIZED_HANDLE,14 STALE_HANDLE,15 TX_ALREADY_CLOSED,16 CANCELLED,17 TIMED_OUT,18 PERMISSION_DENIED,255 OTHER); never unwinds
     // threads: any thread (global handle table and store connections have internal mutexes)
@@ -1301,7 +1301,7 @@ extern "c" {
     // ownership: out_ptr=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API); out_len=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: returns uint32_t cast of SLIME_DB_OK(0) or slime_db_err_t (1 BUSY,2 LOCKED,3 CONSTRAINT,4 UNIQUE_CONFLICT,5 NULL_VIOLATION,6 RANGE,7 NO_SPACE,8 IO,9 COMMIT_UNCERTAIN,10 SCHEMA_MISMATCH,11 INVALID_SQL,12 ACTIVE_STMTS,13 FINALIZED_HANDLE,14 STALE_HANDLE,15 TX_ALREADY_CLOSED,16 CANCELLED,17 TIMED_OUT,18 PERMISSION_DENIED,255 OTHER); never unwinds
     // threads: any thread (global handle table and store connections have internal mutexes)
-    pub fn slime_cap_db_dbrows_col_name_ptr(rows: u64, col: u32, out_ptr: Ptr<MutPtr<u8>>, out_len: MutPtr<u64>) -> u32
+    pub fn slime_cap_db_dbrows_col_name_ptr(rows: u64, col: u32, out_ptr: MutPtr<Ptr<u8>>, out_len: MutPtr<u64>) -> u32
     // ownership: no pointer parameters or return; all values passed by value
     // errors: returns uint32_t cast of SLIME_DB_OK(0) or slime_db_err_t (1 BUSY,2 LOCKED,3 CONSTRAINT,4 UNIQUE_CONFLICT,5 NULL_VIOLATION,6 RANGE,7 NO_SPACE,8 IO,9 COMMIT_UNCERTAIN,10 SCHEMA_MISMATCH,11 INVALID_SQL,12 ACTIVE_STMTS,13 FINALIZED_HANDLE,14 STALE_HANDLE,15 TX_ALREADY_CLOSED,16 CANCELLED,17 TIMED_OUT,18 PERMISSION_DENIED,255 OTHER); never unwinds
     // threads: any thread (global handle table and store connections have internal mutexes)
@@ -1541,7 +1541,7 @@ extern "c" {
     // ownership: out_ptr=borrowed_out_transfer (points to rows-owned bytes valid until rows_free; do not free); out_len=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: returns SLIME_DB_OK(0) or slime_db_err_t (1 BUSY,2 LOCKED,3 CONSTRAINT,4 UNIQUE_CONFLICT,5 NULL_VIOLATION,6 RANGE,7 NO_SPACE,8 IO,9 COMMIT_UNCERTAIN,10 SCHEMA_MISMATCH,11 INVALID_SQL,12 ACTIVE_STMTS,13 FINALIZED_HANDLE,14 STALE_HANDLE,15 TX_ALREADY_CLOSED,16 CANCELLED,17 TIMED_OUT,18 PERMISSION_DENIED,255 OTHER); never unwinds; last_error on connection records db/ext/message on failure
     // threads: any thread (global handle table and per-connection locks); handles must not be used after close
-    pub fn slime_store_v1_rows_cell_bytes(rows: u64, row: u32, col: u32, out_ptr: Ptr<MutPtr<u8>>, out_len: MutPtr<usize>) -> i32
+    pub fn slime_store_v1_rows_cell_bytes(rows: u64, row: u32, col: u32, out_ptr: MutPtr<Ptr<u8>>, out_len: MutPtr<usize>) -> i32
     // ownership: out_val=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
     // errors: returns SLIME_DB_OK(0) or slime_db_err_t (1 BUSY,2 LOCKED,3 CONSTRAINT,4 UNIQUE_CONFLICT,5 NULL_VIOLATION,6 RANGE,7 NO_SPACE,8 IO,9 COMMIT_UNCERTAIN,10 SCHEMA_MISMATCH,11 INVALID_SQL,12 ACTIVE_STMTS,13 FINALIZED_HANDLE,14 STALE_HANDLE,15 TX_ALREADY_CLOSED,16 CANCELLED,17 TIMED_OUT,18 PERMISSION_DENIED,255 OTHER); never unwinds; last_error on connection records db/ext/message on failure
     // threads: any thread (global handle table and per-connection locks); handles must not be used after close
@@ -1561,7 +1561,7 @@ extern "c" {
     // ownership: out_name=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API); out_len=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: returns SLIME_DB_OK(0) or slime_db_err_t (1 BUSY,2 LOCKED,3 CONSTRAINT,4 UNIQUE_CONFLICT,5 NULL_VIOLATION,6 RANGE,7 NO_SPACE,8 IO,9 COMMIT_UNCERTAIN,10 SCHEMA_MISMATCH,11 INVALID_SQL,12 ACTIVE_STMTS,13 FINALIZED_HANDLE,14 STALE_HANDLE,15 TX_ALREADY_CLOSED,16 CANCELLED,17 TIMED_OUT,18 PERMISSION_DENIED,255 OTHER); never unwinds; last_error on connection records db/ext/message on failure
     // threads: any thread (global handle table and per-connection locks); handles must not be used after close
-    pub fn slime_store_v1_rows_col_name(rows: u64, col: u32, out_name: Ptr<MutPtr<u8>>, out_len: MutPtr<usize>) -> i32
+    pub fn slime_store_v1_rows_col_name(rows: u64, col: u32, out_name: MutPtr<Ptr<u8>>, out_len: MutPtr<usize>) -> i32
     // ownership: no pointer parameters or return; all values passed by value
     // errors: returns SLIME_DB_OK(0) or slime_db_err_t (1 BUSY,2 LOCKED,3 CONSTRAINT,4 UNIQUE_CONFLICT,5 NULL_VIOLATION,6 RANGE,7 NO_SPACE,8 IO,9 COMMIT_UNCERTAIN,10 SCHEMA_MISMATCH,11 INVALID_SQL,12 ACTIVE_STMTS,13 FINALIZED_HANDLE,14 STALE_HANDLE,15 TX_ALREADY_CLOSED,16 CANCELLED,17 TIMED_OUT,18 PERMISSION_DENIED,255 OTHER); never unwinds; last_error on connection records db/ext/message on failure
     // threads: any thread (global handle table and per-connection locks); handles must not be used after close
@@ -2153,7 +2153,7 @@ extern "c" {
     // ownership: ctx=borrowed_in (read-only pointer to slime_desktop_v1_t; caller retains ownership for the call); out_name=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API); out_len=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds; stale window/file/image handles -> STALE_HANDLE; invalid args -> INVALID_INPUT; ungranted -> PERMISSION_DENIED
     // threads: main/UI thread only (desktop context and SDL/AppKit state are single-threaded)
-    pub fn slime_desktop_file_display_name(ctx: Ptr<slime_desktop_v1_t>, file_handle: u64, out_name: Ptr<MutPtr<u8>>, out_len: MutPtr<usize>) -> i32
+    pub fn slime_desktop_file_display_name(ctx: Ptr<slime_desktop_v1_t>, file_handle: u64, out_name: MutPtr<Ptr<u8>>, out_len: MutPtr<usize>) -> i32
     // ownership: ctx=borrowed_opaque_ctx (caller-owned opaque context; callee neither inspects nor frees); dst=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_read=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds; stale window/file/image handles -> STALE_HANDLE; invalid args -> INVALID_INPUT; ungranted -> PERMISSION_DENIED
     // threads: main/UI thread only (desktop context and SDL/AppKit state are single-threaded)
@@ -2233,7 +2233,7 @@ extern "c" {
     // ownership: ctx=borrowed_in (read-only pointer to slime_desktop_v1_t; caller retains ownership for the call); out_ptr=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API); out_len=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds; stale window/file/image handles -> STALE_HANDLE; invalid args -> INVALID_INPUT; ungranted -> PERMISSION_DENIED
     // threads: main/UI thread only (desktop context and SDL/AppKit state are single-threaded)
-    pub fn slime_desktop_record_bytes(ctx: Ptr<slime_desktop_v1_t>, out_ptr: Ptr<MutPtr<u8>>, out_len: MutPtr<usize>) -> i32
+    pub fn slime_desktop_record_bytes(ctx: Ptr<slime_desktop_v1_t>, out_ptr: MutPtr<Ptr<u8>>, out_len: MutPtr<usize>) -> i32
     // ownership: ctx=borrowed_opaque_ctx (caller-owned opaque context; callee neither inspects nor frees)
     // errors: returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds; stale window/file/image handles -> STALE_HANDLE; invalid args -> INVALID_INPUT; ungranted -> PERMISSION_DENIED
     // threads: main/UI thread only (desktop context and SDL/AppKit state are single-threaded)
@@ -2245,7 +2245,7 @@ extern "c" {
     // ownership: ctx=borrowed_in (read-only pointer to slime_desktop_v1_t; caller retains ownership for the call); out_ptr=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API); out_len=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds; stale window/file/image handles -> STALE_HANDLE; invalid args -> INVALID_INPUT; ungranted -> PERMISSION_DENIED
     // threads: main/UI thread only (desktop context and SDL/AppKit state are single-threaded)
-    pub fn slime_desktop_replay_last_saved(ctx: Ptr<slime_desktop_v1_t>, out_ptr: Ptr<MutPtr<u8>>, out_len: MutPtr<usize>) -> i32
+    pub fn slime_desktop_replay_last_saved(ctx: Ptr<slime_desktop_v1_t>, out_ptr: MutPtr<Ptr<u8>>, out_len: MutPtr<usize>) -> i32
     // ownership: ctx=borrowed_opaque_ctx (caller-owned opaque context; callee neither inspects nor frees); ev=borrowed_in (read-only pointer to slime_desktop_event_t; caller retains ownership for the call)
     // errors: returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds; stale window/file/image handles -> STALE_HANDLE; invalid args -> INVALID_INPUT; ungranted -> PERMISSION_DENIED
     // threads: main/UI thread only (desktop context is not thread-safe)
@@ -2361,7 +2361,7 @@ extern "c" {
     // ownership: out_ptr=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API); out_len=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership)
     // errors: no error return; NULL handle no-op; never unwinds
     // threads: any thread (handle table lookup; copies metadata)
-    pub fn slime_cap_tls_tlsstream_alpn(h: u64, out_ptr: Ptr<MutPtr<u8>>, out_len: MutPtr<u64>)
+    pub fn slime_cap_tls_tlsstream_alpn(h: u64, out_ptr: MutPtr<Ptr<u8>>, out_len: MutPtr<u64>)
     // ownership: no pointer parameters or return; all values passed by value
     // errors: returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present
     // threads: any thread (handle table mutex; closes stream once)
@@ -2445,7 +2445,7 @@ extern "c" {
     // ownership: client=borrowed_opaque (caller-owned slime_tls_session_t borrowed for this call; callee does not free); server=borrowed_opaque (caller-owned slime_tls_session_t borrowed for this call; callee does not free); server_alpn=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); out_negotiated_alpn=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API)
     // errors: returns SLIME_TLS_OK(0) or negative SLIME_TLS_ERR_* (-1 INVAL,-2 BAD_RECORD,-3 VERIFY,-4 IO,-5 UNSUPPORTED,-6 TIMEOUT); never unwinds; invalid args -> INVAL; NULL/stale handles -> INVAL; verify failures -> VERIFY with out_verify_code where present
     // threads: single thread per session pair (sessions not shared)
-    pub fn slime_tls_loopback_handshake(client: MutPtr<slime_tls_session_t>, server: MutPtr<slime_tls_session_t>, server_alpn: Ptr<u8>, out_negotiated_alpn: Ptr<MutPtr<u8>>) -> i32
+    pub fn slime_tls_loopback_handshake(client: MutPtr<slime_tls_session_t>, server: MutPtr<slime_tls_session_t>, server_alpn: Ptr<u8>, out_negotiated_alpn: MutPtr<Ptr<u8>>) -> i32
     // ownership: no pointer parameters or return; all values passed by value
     // errors: returns selected backend enum; no error path
     // threads: any thread; compile-time backend selection
@@ -2637,7 +2637,7 @@ extern "c" {
     // ownership: argv=borrowed_in (OS argv array valid for process lifetime; read-only); arg=borrowed_opaque (caller-owned SlimeBytes borrowed for this call; callee does not free)
     // errors: returns value/status or void; invalid args return 0/-1 as documented; never unwinds
     // threads: single thread per object (clock/input/audio/framebuffer owned by caller; not internally locked)
-    pub fn slime_process_argument(argc: i32, arg1: MutPtr<MutPtr<u8>>, index: usize, arg: MutPtr<SlimeBytes>) -> i32
+    pub fn slime_process_argument(argc: i32, arg1: Ptr<MutPtr<u8>>, index: usize, arg: MutPtr<SlimeBytes>) -> i32
     // ownership: no pointer parameters or return; all values passed by value
     // errors: returns value/status or void; invalid args return 0/-1 as documented; never unwinds
     // threads: single thread per object (clock/input/audio/framebuffer owned by caller; not internally locked)

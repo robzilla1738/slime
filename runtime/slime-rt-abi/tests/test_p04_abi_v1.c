@@ -200,6 +200,25 @@ static void test_version_handshake(void) {
     act = exp;
     act.digest ^= 1ULL;
     assert(slime_abi_header_check(&exp, &act, &err) == SLIME_ABI_ERR_LAYOUT_MISMATCH);
+
+    /* Round 1 regression #1: unsupported flags rejected. */
+    act = exp;
+    act.flags = 0xdeadbeefu;
+    assert(slime_abi_header_check(&exp, &act, &err) == SLIME_ABI_ERR_LAYOUT_MISMATCH);
+    exp.flags = 0x3u;
+    act = exp;
+    act.flags = 0x1u;
+    assert(slime_abi_header_check(&exp, &act, &err) == SLIME_ABI_OK);
+    act.flags = 0x5u;
+    assert(slime_abi_header_check(&exp, &act, &err) == SLIME_ABI_ERR_LAYOUT_MISMATCH);
+    exp.flags = 0u;
+
+    /* Round 1 regression #2: expected->struct_size larger than actual rejected. */
+    exp.struct_size = (uint32_t)(sizeof(SlimeAbiHeader) + 8u);
+    act = exp;
+    act.struct_size = (uint32_t)sizeof(SlimeAbiHeader);
+    assert(slime_abi_header_check(&exp, &act, &err) == SLIME_ABI_ERR_LAYOUT_MISMATCH);
+    assert(err.required_len == (uint64_t)(sizeof(SlimeAbiHeader) + 8u));
 }
 
 static void test_slices_and_utf8(void) {
@@ -277,6 +296,8 @@ static void test_caller_and_owned_buffers(void) {
     assert(slime_owned_buf_alloc(&res, 77, 64, 16, &ob, &err) == SLIME_ABI_OK);
     assert((((uintptr_t)ob.ptr) & 15u) == 0 && ta.live_allocs == 1);
     assert(slime_owned_buf_free(&ob, 99, &TEST_VT, &err) == SLIME_ABI_ERR_ALLOC_MISMATCH);
+    /* Round 1 regression #3: NULL expected_vtable must NOT bypass provenance check. */
+    assert(slime_owned_buf_free(&ob, 77, NULL, &err) == SLIME_ABI_ERR_ALLOC_MISMATCH);
     assert(ta.live_allocs == 1);
     assert(slime_owned_buf_free(&ob, 77, &TEST_VT, &err) == SLIME_ABI_OK);
     assert(ta.live_allocs == 0 && ta.live_bytes == 0 && ta.alloc_calls == ta.free_calls);
@@ -366,6 +387,84 @@ static void test_callbacks_and_async_completion(void) {
     }
 }
 
+static int g_r1_d1 = 0;
+static int g_r1_d2 = 0;
+static void r1_raising_dtor(void *p) {
+    (void)p;
+    g_r1_d1++;
+    slime_abi_raise(SLIME_ABI_ERR_PANIC, SLIME_TRAP_PANIC, "dtor boom", 9);
+}
+static void r1_second_dtor(void *p) {
+    (void)p;
+    g_r1_d2++;
+}
+static void r1_destroy_table_call(void *p) {
+    SlimeHandleTable *t = (SlimeHandleTable *)p;
+    SlimeAbiError e;
+    (void)slime_handle_table_destroy(t, &e);
+}
+
+static int g_r1_cb_dropped = 0;
+static void r1_raising_completion(void *ctx, const SlimeAbiError *err, const uint8_t *ptr, size_t len) {
+    (void)ctx; (void)err; (void)ptr; (void)len;
+    slime_abi_raise(SLIME_ABI_ERR_PANIC, SLIME_TRAP_PANIC, "cb boom", 7);
+}
+static void r1_drop_ctx(void *ctx) {
+    (void)ctx;
+    g_r1_cb_dropped++;
+}
+static void r1_fire_completion_call(void *p) {
+    SlimeAsyncCompletion *c = (SlimeAsyncCompletion *)p;
+    SlimeAbiError e;
+    (void)slime_completion_fire(c, NULL, NULL, 0, &e);
+}
+
+static void r1_raise_from_local_stack(void *ctx) {
+    (void)ctx;
+    char local_msg[] = "stack_local_error_msg";
+    slime_abi_raise(SLIME_ABI_ERR_USER, SLIME_TRAP_PANIC, local_msg, sizeof(local_msg) - 1);
+}
+static void r1_clobber_stack(void) {
+    volatile char junk[2048];
+    for (size_t i = 0; i < sizeof(junk); i++) junk[i] = (char)0xaa;
+    (void)junk[0];
+}
+
+static void test_round1_regressions(void) {
+    /* #4: panic in handle destructor still drains remaining handles & frees table entries */
+    TestAlloc ta;
+    memset(&ta, 0, sizeof(ta));
+    SlimeMemResource res = { &ta, &TEST_VT };
+    SlimeHandleTable tbl;
+    SlimeAbiError err;
+    assert(slime_handle_table_init(&tbl, res, 4, &err) == SLIME_ABI_OK);
+    int obj1 = 1, obj2 = 2;
+    SlimeOpaqueHandle h1, h2;
+    assert(slime_handle_insert(&tbl, 1, &obj1, r1_raising_dtor, &h1, &err) == SLIME_ABI_OK);
+    assert(slime_handle_insert(&tbl, 1, &obj2, r1_second_dtor, &h2, &err) == SLIME_ABI_OK);
+    g_r1_d1 = 0; g_r1_d2 = 0;
+    assert(slime_abi_catch(r1_destroy_table_call, &tbl, &err) == SLIME_ABI_ERR_PANIC);
+    assert(g_r1_d1 == 1 && g_r1_d2 == 1 && ta.live_allocs == 0);
+    assert(err.message.len == 9 && memcmp(err.message.ptr, "dtor boom", 9) == 0);
+
+    /* #5: completion_fire rejects invalid (NULL, 16) slice before mutating state */
+    SlimeAsyncCompletion comp;
+    g_r1_cb_dropped = 0;
+    assert(slime_completion_init(&comp, r1_raising_completion, NULL, r1_drop_ctx, NULL, &err) == SLIME_ABI_OK);
+    assert(slime_completion_fire(&comp, NULL, NULL, 16, &err) == SLIME_ABI_ERR_NULL_PTR);
+    assert(comp.state == SLIME_COMPLETION_PENDING && g_r1_cb_dropped == 0);
+
+    /* #6: panic inside on_complete still calls drop_ctx once & transitions state to DONE */
+    assert(slime_abi_catch(r1_fire_completion_call, &comp, &err) == SLIME_ABI_ERR_PANIC);
+    assert(g_r1_cb_dropped == 1 && comp.state == SLIME_COMPLETION_DONE);
+    assert(err.message.len == 7 && memcmp(err.message.ptr, "cb boom", 7) == 0);
+
+    /* #7: slime_abi_raise copies message so caller stack clobber never invalidates it */
+    assert(slime_abi_catch(r1_raise_from_local_stack, NULL, &err) == SLIME_ABI_ERR_USER);
+    r1_clobber_stack();
+    assert(err.message.len == 21 && memcmp(err.message.ptr, "stack_local_error_msg", 21) == 0);
+}
+
 static void test_panic_containment(void) {
     pthread_t threads[4];
     int ids[4] = { 1, 2, 3, 4 };
@@ -380,6 +479,7 @@ int main(void) {
     test_opaque_handles();
     test_callbacks_and_async_completion();
     test_panic_containment();
+    test_round1_regressions();
     printf("PASS: P04 ABI v1 C11 suite\n");
     return 0;
 }

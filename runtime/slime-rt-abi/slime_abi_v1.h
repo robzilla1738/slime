@@ -123,6 +123,8 @@ typedef struct SlimeMutBytes {
 } SlimeMutBytes;
 
 /* Standardized versioned foreign-boundary status codes. */
+#ifndef SLIME_ABI_STATUS_DEFINED
+#define SLIME_ABI_STATUS_DEFINED
 typedef enum SlimeAbiStatus {
     SLIME_ABI_OK                  = 0,
     SLIME_ABI_ERR_INVALID_ARG     = 1,
@@ -144,6 +146,7 @@ typedef enum SlimeAbiStatus {
     SLIME_ABI_ERR_REENTRANT       = 17,
     SLIME_ABI_ERR_USER            = 18
 } SlimeAbiStatus;
+#endif /* SLIME_ABI_STATUS_DEFINED */
 
 /* Versioned compatibility handshake header exchanged across C/C++ boundaries. */
 typedef struct SlimeAbiHeader {
@@ -155,6 +158,8 @@ typedef struct SlimeAbiHeader {
 } SlimeAbiHeader;
 
 /* Structured error envelope crossing the foreign boundary without unwinding. */
+#ifndef SLIME_ABI_ERROR_DEFINED
+#define SLIME_ABI_ERROR_DEFINED
 typedef struct SlimeAbiError {
     int32_t  code;
     int32_t  trap_code;
@@ -163,26 +168,31 @@ typedef struct SlimeAbiError {
     uint64_t required_len;
     SlimeStr message;
 } SlimeAbiError;
+#endif /* SLIME_ABI_ERROR_DEFINED */
 
 /* Caller-owned writable buffer passed into callee; callee writes [0..len) <= cap. */
+#ifndef SLIME_CALLER_BUFFER_DEFINED
+#define SLIME_CALLER_BUFFER_DEFINED
 typedef struct SlimeCallerBuffer {
     uint8_t *ptr;
     size_t   cap;
     size_t   len;
     size_t   align;
 } SlimeCallerBuffer;
+#endif /* SLIME_CALLER_BUFFER_DEFINED */
 
-/* Allocator provenance identifying the exact owner responsible for freeing a buffer. */
+#define SLIME_OWNED_BUF_FLAG_FREED     (1u << 0)
+#define SLIME_OWNED_BUF_FLAG_ZERO_SIZE (1u << 1)
+
+/* Allocator provenance + owned heap buffer for exact-owner single teardown. */
+#ifndef SLIME_OWNED_BUFFER_DEFINED
+#define SLIME_OWNED_BUFFER_DEFINED
 typedef struct SlimeAllocProvenance {
     uint64_t owner_id;
     const SlimeMemResourceVtable *vtable;
     void *ctx;
 } SlimeAllocProvenance;
 
-#define SLIME_OWNED_BUF_FLAG_FREED     (1u << 0)
-#define SLIME_OWNED_BUF_FLAG_ZERO_SIZE (1u << 1)
-
-/* Owned heap buffer carrying allocator provenance for exact-owner single teardown. */
 typedef struct SlimeOwnedBuffer {
     uint8_t *ptr;
     size_t   len;
@@ -192,6 +202,7 @@ typedef struct SlimeOwnedBuffer {
     uint32_t reserved;
     SlimeAllocProvenance provenance;
 } SlimeOwnedBuffer;
+#endif /* SLIME_OWNED_BUFFER_DEFINED */
 
 /* Generational, type-tagged opaque handle token (zero token is always invalid). */
 typedef struct SlimeOpaqueHandle {
@@ -238,9 +249,12 @@ typedef struct SlimeCallback {
 
 /* Atomic cancellation token (plain uint32_t for identical C11/C++17 struct layout;
  * accessed via __atomic builtins). */
+#ifndef SLIME_CANCEL_TOKEN_DEFINED
+#define SLIME_CANCEL_TOKEN_DEFINED
 typedef struct SlimeCancelToken {
     uint32_t cancelled;
 } SlimeCancelToken;
+#endif /* SLIME_CANCEL_TOKEN_DEFINED */
 
 typedef void (*SlimeCompletionFn)(
     void *user_data,
@@ -316,7 +330,9 @@ int32_t slime_caller_buf_write(
     size_t *out_written,
     SlimeAbiError *out_err);
 
-/* Allocator-provenance owned buffer operations (exact-owner single free). */
+/* Allocator-provenance owned buffer operations (exact-owner single free).
+ * `expected_vtable` must be non-NULL and match `buf->provenance.vtable`;
+ * use distinct `owner_id` values when multiple allocator instances share a vtable. */
 int32_t slime_owned_buf_alloc(
     const SlimeMemResource *res,
     uint64_t owner_id,
@@ -361,7 +377,10 @@ int32_t slime_handle_table_destroy(
 /* Callback teardown (idempotent, invokes drop_ctx at most once). */
 void slime_callback_drop(SlimeCallback *cb);
 
-/* Cancellation & exactly-once async completion. */
+/* Cancellation & exactly-once async completion.
+ * Lifetime: any attached `SlimeCancelToken` must outlive all concurrent
+ * `slime_completion_cancel` and `slime_completion_fire` calls (do not free it
+ * inside `drop_ctx`). */
 void    slime_cancel_token_init(SlimeCancelToken *token);
 void    slime_cancel_token_cancel(SlimeCancelToken *token);
 int32_t slime_cancel_token_is_cancelled(const SlimeCancelToken *token);
