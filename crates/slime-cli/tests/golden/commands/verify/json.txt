@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "workspace_forbid_trusted": false,
+  "workspace_max_trusted": null,
+  "total_trusted_packages": 0,
+  "total_extern_c": 0,
+  "total_raw_ptrs": 0,
+  "total_trusted_attrs": 0,
+  "total_obligations": 0,
+  "proven_count": 0,
+  "declared_valid_count": 0,
+  "runtime_checked_count": 0,
+  "unproven_count": 0,
+  "failed_count": 0,
+  "violations": [],
+  "packages": [
+    {
+      "name": "ok",
+      "trusted": false,
+      "extern_c_count": 0,
+      "raw_ptr_count": 0,
+      "trusted_attr_count": 0,
+      "native_input_count": 0,
+      "links": [],
+      "proven_count": 0,
+      "declared_valid_count": 0,
+      "runtime_checked_count": 0,
+      "unproven_count": 0,
+      "failed_count": 0,
+      "obligations": []
+    }
+  ]
+}

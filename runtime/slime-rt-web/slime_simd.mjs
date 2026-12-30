@@ -7,6 +7,7 @@ export async function loadSimdCompute(name, options = {}) {
   if (!spec) throw new Error("Unknown Slime kernel " + name);
   if (!spec.simd) throw new Error("SIMD unavailable for " + name +
     ": expected one strict f32 +, -, * or / on two storage arguments in declaration order");
+  if (!probeWebCapabilities().simd128) throw new Error("WebAssembly SIMD128 is unavailable in this runtime");
   const key = Symbol();
   kernels.set(key, {...spec, batch: spec.batch + "_simd"});
   let runner;
@@ -22,6 +23,7 @@ export async function loadSimdCompute(name, options = {}) {
   };
   return Object.freeze({
     backend:"simd", lanes:4, outputStride:runner.outputStride,
+    get loadStats() { return runner.loadStats; },
     run:wrap("run",0), runInto:wrap("runInto",1),
     runSteps:wrap("runSteps",0), runStepsInto:wrap("runStepsInto",1),
     destroy:runner.destroy,
