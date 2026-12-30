@@ -185,6 +185,16 @@ pub fn compile_source_for_target_with_edition(
     pointer_width: PointerWidth,
     edition: slime_syntax::Edition,
 ) -> Result<(HirModule, CheckResult), Vec<Diagnostic>> {
+    compile_source_with_target_context(source, pointer_width, edition, None)
+}
+
+/// Checks source with an explicit target/capability/feature [`slime_syntax::targets::TargetContext`].
+pub fn compile_source_with_target_context(
+    source: &str,
+    pointer_width: PointerWidth,
+    edition: slime_syntax::Edition,
+    target_context: Option<slime_syntax::targets::TargetContext>,
+) -> Result<(HirModule, CheckResult), Vec<Diagnostic>> {
     let expanded = expand::expand_source(
         source,
         pointer_width,
@@ -200,7 +210,8 @@ pub fn compile_source_for_target_with_edition(
             parsed.diagnostics.into_vec(),
         ));
     }
-    let hir = lower_module_for_target(ModuleId(0), &parsed.module, pointer_width);
+    let mut hir = lower_module_for_target(ModuleId(0), &parsed.module, pointer_width);
+    hir.target_context = target_context;
     let mut hir_diags = hir.diagnostics.as_slice().to_vec();
     slime_hir::check_unresolved_imports(&hir, &mut hir_diags);
     if hir_diags.iter().any(|d| d.severity == slime_diagnostics::Severity::Error) {
@@ -250,6 +261,24 @@ pub fn compile_to_mir_for_target_with_edition(
     edition: slime_syntax::Edition,
 ) -> Result<slime_mir::Module, Vec<Diagnostic>> {
     let (hir, check) = compile_source_for_target_with_edition(source, pointer_width, edition)?;
+    lower_to_mir_with_profile(name, &hir, &check, profile)
+}
+
+/// Compiles with explicit profile, edition, and target/capability/feature context.
+pub fn compile_to_mir_with_target_context(
+    name: &str,
+    source: &str,
+    profile: BuildProfile,
+    edition: slime_syntax::Edition,
+    target_context: slime_syntax::targets::TargetContext,
+) -> Result<slime_mir::Module, Vec<Diagnostic>> {
+    let pointer_width = if target_context.profile.pointer_width == 32 {
+        PointerWidth::W32
+    } else {
+        PointerWidth::W64
+    };
+    let (hir, check) =
+        compile_source_with_target_context(source, pointer_width, edition, Some(target_context))?;
     lower_to_mir_with_profile(name, &hir, &check, profile)
 }
 

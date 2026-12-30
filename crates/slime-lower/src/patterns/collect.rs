@@ -95,6 +95,13 @@ pub(crate) fn collect_free_locals_expr(expr: &HirExpr, bound: &[HirLocalId], out
             inner.push(*binder);
             collect_free_locals_block(body, &mut inner, out);
         }
+        HirExprKind::When { then_branch, else_branch, .. } => {
+            let mut inner = bound.to_vec();
+            collect_free_locals_block(then_branch, &mut inner, out);
+            if let Some(eb) = else_branch {
+                collect_free_locals_expr(eb, bound, out);
+            }
+        }
         HirExprKind::Index { base, index } => {
             collect_free_locals_expr(base, bound, out);
             collect_free_locals_expr(index, bound, out);
@@ -298,6 +305,13 @@ pub(crate) fn collect_mut_free_locals_expr(
             let mut inner = bound.to_vec();
             inner.push(*binder);
             collect_mut_free_locals_block(body, &mut inner, out);
+        }
+        HirExprKind::When { then_branch, else_branch, .. } => {
+            let mut inner = bound.to_vec();
+            collect_mut_free_locals_block(then_branch, &mut inner, out);
+            if let Some(eb) = else_branch {
+                collect_mut_free_locals_expr(eb, bound, out);
+            }
         }
         HirExprKind::Binary { lhs, rhs, .. }
         | HirExprKind::Index {

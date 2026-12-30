@@ -941,6 +941,7 @@ impl<'a> MirLowerCtx<'a> {
     }
 
     pub(crate) fn integer_constant(&mut self, did: DefId) -> Option<ConstValue> {
+        let did = self.resolve_active_def(did);
         let c = self.hir.consts.get(&did)?;
         let n = c.integer?;
         Some(match self.lower_hir_type(&c.ty) {
@@ -953,6 +954,7 @@ impl<'a> MirLowerCtx<'a> {
     }
 
     pub(crate) fn lower_constant(&mut self, bc: &mut BodyCtx, did: DefId) -> Operand {
+        let did = self.resolve_active_def(did);
         if let Some(value) = self.integer_constant(did) {
             return Operand::Const(value);
         }
@@ -982,7 +984,10 @@ impl<'a> MirLowerCtx<'a> {
         match &expr.kind {
             HirExprKind::Literal(l) => Some(self.lower_literal(l, expr.id, expr.span, false)),
             HirExprKind::Path { res: Resolution::Def(did), .. } => self.integer_constant(*did)
-                .or_else(|| self.eval_const_value(self.hir.consts.get(did)?.value.as_ref()?)),
+                .or_else(|| {
+                    let active = self.resolve_active_def(*did);
+                    self.eval_const_value(self.hir.consts.get(&active)?.value.as_ref()?)
+                }),
             HirExprKind::Unary { op: UnaryOp::Neg, expr: inner } => {
                 if let HirExprKind::Literal(l @ Literal::Int { .. }) = &inner.kind {
                     return Some(self.lower_literal(l, inner.id, expr.span, true));
@@ -1287,6 +1292,21 @@ impl<'a> MirLowerCtx<'a> {
                     self.lower_comptime_block(bc, expr.id, body, span)
                 } else {
                     self.lower_comptime_for(bc, *binder, target, *kind, body, span)
+                }
+            }
+            HirExprKind::When {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                if cond.eval(&self.target_ctx) {
+                    self.lower_block(bc, then_branch)
+                        .unwrap_or(Operand::Const(ConstValue::Unit))
+                } else if let Some(eb) = else_branch {
+                    self.lower_expr(bc, eb)
+                } else {
+                    Operand::Const(ConstValue::Unit)
                 }
             }
             HirExprKind::Provide { providers, body } => self.lower_provide(bc, providers, body),

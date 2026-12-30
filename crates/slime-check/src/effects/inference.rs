@@ -347,6 +347,12 @@ impl<'a> Scan<'a> {
                 }
             }
             HirExprKind::ComptimeFor { body, .. } => self.block(body, provided),
+            HirExprKind::When { then_branch, else_branch, .. } => {
+                self.block(then_branch, provided);
+                if let Some(other) = else_branch {
+                    self.expr(other, provided);
+                }
+            }
             HirExprKind::FieldProject { base, .. } => self.expr(base, provided),
             HirExprKind::Range { start, end, .. } => {
                 if let Some(s) = start {

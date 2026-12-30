@@ -3,13 +3,15 @@
 use crate::cli::*;
 use super::shared::*;
 
+mod conditions;
+
 pub(crate) const COMMAND: CommandSpec = CommandSpec {
     name: r##"size"##,
     about: r##"Inspect decimal bytes, ledger, or build diff"##,
     help: &[
-        HelpBlock { order: 84, text: r##"  size <binary> [--ledger] [--diff OLD] [--budget-bytes N] [--gzip-budget-bytes N]
-                [--budget-kib N] [--gzip-budget-kib N] [--json]
-                                                 Inspect decimal bytes, ledger, or build diff"## },
+        HelpBlock { order: 84, text: r##"  size <binary> [--ledger [--source FILE|PKG] [--target-triple TRIPLE] [--features LIST]] [--diff OLD]
+                [--budget-bytes N] [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]
+                                                 Inspect decimal bytes, ledger, condition attribution, or build diff"## },
         HelpBlock { order: 87, text: r##"  size --asset FILE|- [--budget-bytes N] [--gzip-budget-bytes N] [--json]
                                                  Measure complete files using portable level-9 gzip"## },
         HelpBlock { order: 89, text: r##"  size <binary> --why [--source FILE] [--target native|web] [--json]
@@ -36,6 +38,8 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--max-growth-bytes"##], value: Some(r##"N"##), help: r##"Fail --diff-causes if shipped delta exceeds N bytes"## },
         OptionSpec { flags: &[r##"--max-growth-pct"##], value: Some(r##"P"##), help: r##"Fail --diff-causes if shipped delta exceeds P percent"## },
         OptionSpec { flags: &[r##"--target"##], value: Some(r##"native|web"##), help: r##"Target for --why or --attribution"## },
+        OptionSpec { flags: &[r##"--target-triple"##], value: Some(r##"TRIPLE"##), help: r##"Target profile for --ledger --source condition attribution"## },
+        OptionSpec { flags: &[r##"--features"##], value: Some(r##"LIST"##), help: r##"Comma-separated features for --ledger --source condition attribution"## },
         OptionSpec { flags: &[r##"--ledger"##], value: None, help: r##"Emit machine-readable ByteLedger"## },
         OptionSpec { flags: &[r##"--diff"##], value: Some(r##"OLD"##), help: r##"Compare against baseline binary"## },
         OptionSpec { flags: &[r##"--budget-bytes"##], value: Some(r##"N"##), help: r##"Strict raw byte budget"## },
@@ -103,21 +107,8 @@ pub fn cmd_size(
             print!("{}", format_size_diff_human(&d));
         }
     } else if ledger {
-        let bl = build_byte_ledger(&report, &BTreeMap::new());
-        if json {
-            println!("{}", format_ledger_json_with_checks(&bl, &checks));
-        } else {
-            println!(
-                "Byte ledger: {} ({}, {} B raw, {} B unassigned)",
-                bl.artifact, bl.target, bl.raw_bytes, bl.unassigned_bytes
-            );
-            for e in &bl.entries {
-                println!(
-                    "  [{:<12}] {:<28} {:>8} B  consumer={}",
-                    e.section, e.attribution, e.linked_bytes, e.consumer
-                );
-            }
-        }
+        cmd_size_ledger(binary, None, None, &[], &report, &checks, json)?;
+        return Ok(if checks.passed() { 0 } else { 1 });
     } else if json {
         println!("{}", format_size_json_with_checks(&report, &checks));
     } else {
@@ -127,6 +118,51 @@ pub fn cmd_size(
         print!("{}", checks.human());
     }
     Ok(if checks.passed() { 0 } else { 1 })
+}
+
+fn cmd_size_ledger(
+    _binary: &str,
+    source: Option<&str>,
+    target_triple: Option<&str>,
+    features: &[String],
+    report: &slime_interop::SizeReport,
+    checks: &SizeChecks,
+    json: bool,
+) -> Result<(), String> {
+    let bl = build_byte_ledger(report, &BTreeMap::new());
+    let conds = match source {
+        Some(src) => Some(conditions::collect_condition_ledger(
+            src,
+            target_triple,
+            features,
+            &bl,
+        )?),
+        None => None,
+    };
+    if json {
+        let base = format_ledger_json_with_checks(&bl, checks);
+        if let Some(ref entries) = conds {
+            println!("{}", conditions::append_conditions_json(&base, entries));
+        } else {
+            println!("{base}");
+        }
+    } else {
+        println!(
+            "Byte ledger: {} ({}, {} B raw, {} B unassigned)",
+            bl.artifact, bl.target, bl.raw_bytes, bl.unassigned_bytes
+        );
+        for e in &bl.entries {
+            println!(
+                "  [{:<12}] {:<28} {:>8} B  consumer={}",
+                e.section, e.attribution, e.linked_bytes, e.consumer
+            );
+        }
+        if let Some(ref entries) = conds {
+            conditions::print_conditions_human(entries);
+        }
+        print!("{}", checks.human());
+    }
+    Ok(())
 }
 
 fn parse_size(args: &[String]) -> Result<SizeArgs, String> {
@@ -145,6 +181,8 @@ fn parse_size(args: &[String]) -> Result<SizeArgs, String> {
     let mut max_growth_bytes = None;
     let mut max_growth_pct = None;
     let mut target = None;
+    let mut target_triple = None;
+    let mut features = Vec::new();
     let mut ledger = false;
     let mut diff = None;
     let mut budget_bytes = None;
@@ -179,6 +217,11 @@ fn parse_size(args: &[String]) -> Result<SizeArgs, String> {
                 max_growth_pct = Some(parse_non_neg_f64(&raw, "--max-growth-pct")?);
             }
             "--target" => target=Some(next_arg(args,&mut i,"--target")?),
+            "--target-triple" => target_triple = Some(next_arg(args, &mut i, "--target-triple")?),
+            "--features" => {
+                let raw = next_arg(args, &mut i, "--features")?;
+                parse_feature_list(&raw, &mut features)?;
+            }
             "--ledger" => ledger = true,
             "--diff" => diff = Some(next_arg(args, &mut i, "--diff")?),
             "--budget-bytes" => {
@@ -269,14 +312,30 @@ fn parse_size(args: &[String]) -> Result<SizeArgs, String> {
         }
         return Ok(SizeArgs::Why { binary: binary.ok_or("missing binary")?, source, target, json });
     }
-    if source.is_some() || target.is_some() || old_source.is_some()
-        || bundle_dir.is_some() || old_bundle_dir.is_some() || manifest.is_some()
-        || opt.is_some() || markdown || max_growth_bytes.is_some() || max_growth_pct.is_some() {
-        return Err("--source, --target, --bundle-dir, --manifest, --opt, --markdown and growth flags require --why, --attribution or --diff-causes".into());
+    if !ledger
+        && (source.is_some() || target.is_some() || target_triple.is_some() || !features.is_empty()
+            || old_source.is_some() || bundle_dir.is_some() || old_bundle_dir.is_some()
+            || manifest.is_some() || opt.is_some() || markdown || max_growth_bytes.is_some()
+            || max_growth_pct.is_some())
+    {
+        return Err("--source, --target, --target-triple, --features, --bundle-dir, --manifest, --opt, --markdown and growth flags require --why, --attribution, --diff-causes, or --ledger".into());
+    }
+    if ledger && source.is_none() && (target_triple.is_some() || !features.is_empty()) {
+        return Err("--target-triple and --features with --ledger require --source".into());
+    }
+    if ledger
+        && (target.is_some() || old_source.is_some() || bundle_dir.is_some()
+            || old_bundle_dir.is_some() || manifest.is_some() || opt.is_some()
+            || markdown || max_growth_bytes.is_some() || max_growth_pct.is_some())
+    {
+        return Err("--ledger accepts only --source, --target-triple, --features, --json, and byte budgets".into());
     }
     Ok(SizeArgs::Size {
         binary: binary.ok_or_else(|| "missing <binary> for `slime size`".to_owned())?,
         ledger,
+        source,
+        target_triple,
+        features,
         diff,
         budget_bytes,
         gzip_budget_bytes,
@@ -298,7 +357,8 @@ enum SizeArgs {
         bundle_dir: Option<String>, old_bundle_dir: Option<String>, markdown: bool,
         max_growth_bytes: Option<i128>, max_growth_pct: Option<f64>, json: bool,
     },
-    Size { binary: String, ledger: bool, diff: Option<String>, budget_bytes: Option<u64>,
+    Size { binary: String, ledger: bool, source: Option<String>, target_triple: Option<String>,
+           features: Vec<String>, diff: Option<String>, budget_bytes: Option<u64>,
            gzip_budget_bytes: Option<u64>, budget_kb: Option<f64>, gzip_budget_kb: Option<f64>, json: bool },
 }
 
@@ -328,7 +388,18 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
             bundle_dir.as_deref(), old_bundle_dir.as_deref(),
             markdown, json, max_growth_bytes, max_growth_pct,
         ).map_err(CliError::runtime),
-        SizeArgs::Size { binary, ledger, diff, budget_bytes, gzip_budget_bytes, budget_kb, gzip_budget_kb, json } =>
-            cmd_size(&binary, ledger, diff.as_deref(), budget_bytes, gzip_budget_bytes, budget_kb, gzip_budget_kb, json).map_err(CliError::runtime),
+        SizeArgs::Size { binary, ledger, source, target_triple, features, diff, budget_bytes, gzip_budget_bytes, budget_kb, gzip_budget_kb, json } => {
+            if ledger && (source.is_some() || target_triple.is_some() || !features.is_empty()) {
+                let report = load_size_report_any(Path::new(&binary)).map_err(CliError::runtime)?;
+                let budget = BudgetDecl { max_binary_kb: budget_kb, max_gzip_kb: gzip_budget_kb, max_code_kb: None };
+                let byte_budget = ByteBudget { max_binary_bytes: budget_bytes, max_gzip_bytes: gzip_budget_bytes, max_code_bytes: None };
+                let checks = SizeChecks::new(&report, &budget, &byte_budget);
+                cmd_size_ledger(&binary, source.as_deref(), target_triple.as_deref(), &features, &report, &checks, json)
+                    .map_err(CliError::runtime)?;
+                Ok(if checks.passed() { 0 } else { 1 })
+            } else {
+                cmd_size(&binary, ledger, diff.as_deref(), budget_bytes, gzip_budget_bytes, budget_kb, gzip_budget_kb, json).map_err(CliError::runtime)
+            }
+        }
     }
 }

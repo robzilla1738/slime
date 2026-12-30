@@ -24,9 +24,9 @@ enum ExportScope {
 pub fn lower_to_interop(
     name: &str,
     hir: &HirModule,
-    _check: &CheckResult,
+    check: &CheckResult,
 ) -> Result<ExportModule, Vec<Diagnostic>> {
-    lower_abi(name, hir, None, ExportScope::PublicFallback)
+    lower_abi(name, hir, None, ExportScope::PublicFallback, check.pointer_width)
 }
 
 /// Lowers only explicitly `@export`-annotated functions (plus their transitively referenced
@@ -35,15 +35,15 @@ pub fn lower_to_interop(
 pub fn lower_exports_to_interop(
     name: &str,
     hir: &HirModule,
-    _check: &CheckResult,
+    check: &CheckResult,
 ) -> Result<ExportModule, Vec<Diagnostic>> {
-    lower_abi(name, hir, None, ExportScope::ExplicitOnly)
+    lower_abi(name, hir, None, ExportScope::ExplicitOnly, check.pointer_width)
 }
 
 /// Project one named type through the same ABI lowerer, including private types
 /// which are not reachable from any exported function.
 pub fn inspect_type(name: &str, hir: &HirModule, item: DefId) -> Result<ExportModule, Vec<Diagnostic>> {
-    lower_abi(name, hir, Some(item), ExportScope::PublicFallback)
+    lower_abi(name, hir, Some(item), ExportScope::PublicFallback, slime_check::PointerWidth::W64)
 }
 
 fn lower_abi(
@@ -51,6 +51,7 @@ fn lower_abi(
     hir: &HirModule,
     item: Option<DefId>,
     scope: ExportScope,
+    pointer_width: slime_check::PointerWidth,
 ) -> Result<ExportModule, Vec<Diagnostic>> {
     let mut lower = InteropLowerer {
         hir,
@@ -82,9 +83,21 @@ fn lower_abi(
     }
     lower.module.budget = budget;
 
+    let target_ctx = hir.target_context.clone().unwrap_or_else(|| {
+        slime_syntax::targets::TargetContext::for_pointer_width(matches!(
+            pointer_width,
+            slime_check::PointerWidth::W32
+        ))
+    });
     // Select `@export` functions, falling back to `pub` non-`@gpu` functions.
     let mut fn_ids: Vec<DefId> = hir.fns.keys().copied().collect();
     fn_ids.sort();
+    fn_ids.retain(|id| {
+        match hir.fns.get(id).and_then(|f| f.attrs.when_cond.as_ref()) {
+            Some(c) => c.eval(&target_ctx),
+            None => true,
+        }
+    });
     let has_explicit_exports = fn_ids.iter().any(|id| {
         hir.fns
             .get(id)

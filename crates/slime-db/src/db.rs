@@ -344,6 +344,12 @@ fn invalidate_comptime_dependents(
             | HirExprKind::ComptimeFor { body: b, .. } => {
                 walk_block(hir, b, inside_comptime, out, seen_fns);
             }
+            HirExprKind::When { then_branch, else_branch, .. } => {
+                walk_block(hir, then_branch, inside_comptime, out, seen_fns);
+                if let Some(eb) = else_branch {
+                    walk_expr(hir, eb, inside_comptime, out, seen_fns);
+                }
+            }
             HirExprKind::If { cond, then_branch, else_branch, .. } => {
                 walk_expr(hir, cond, inside_comptime, out, seen_fns);
                 walk_block(hir, then_branch, inside_comptime, out, seen_fns);

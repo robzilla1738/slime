@@ -539,6 +539,13 @@ impl Manifest {
                         conflicts: Vec::new(),
                     },
                     TomlValue::Table(tbl) => {
+                        for bad in crate::features::FORBIDDEN_FEATURE_KEYS {
+                            if tbl.contains_key(*bad) {
+                                return Err(format!(
+                                    "features only add: disabling key `{bad}` is forbidden in [features.{feature}]"
+                                ));
+                            }
+                        }
                         warn_unknown_keys(
                             tbl,
                             &["enables", "conflicts"],
@@ -609,6 +616,8 @@ impl Manifest {
         if m.package.is_none() && m.workspace_members.is_empty() {
             return Err("slime.toml must declare `[package]` or `[workspace]`".to_owned());
         }
+
+        crate::features::validate_additive_manifest(&m)?;
 
         Ok((m, warnings))
     }
@@ -1039,12 +1048,7 @@ fn parse_string_array(items: &[TomlValue], where_: &str) -> Result<Vec<String>, 
     Ok(out)
 }
 
-pub(crate) fn is_valid_feature_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        && s.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-}
+pub(crate) use slime_syntax::targets::is_valid_feature_name;
 
 pub(crate) fn is_valid_pkg_ident(s: &str) -> bool {
     let mut chars = s.chars();

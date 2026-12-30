@@ -889,6 +889,16 @@ fn scan_expr(expr: &Expr, stats: &mut SourceStats) {
             scan_type(target, stats);
             scan_block(body, stats);
         }
+        ExprKind::When {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            scan_block(then_branch, stats);
+            if let Some(other) = else_branch {
+                scan_expr(other, stats);
+            }
+        }
     }
 }
 

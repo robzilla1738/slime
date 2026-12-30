@@ -324,6 +324,17 @@ pub enum HirExprKind {
         /// Unrolled body block.
         body: HirBlock,
     },
+    /// Typed conditional expression `when <cond> { ... } [else ... ]`.
+    When {
+        /// Validated typed condition (or `Bool(true)` on recovery after `E0218`).
+        cond: slime_syntax::targets::TargetCond,
+        /// Source span of the condition expression.
+        cond_span: Span,
+        /// Active branch when `cond` evaluates to `true`.
+        then_branch: HirBlock,
+        /// Optional `else` block or chained `else when` expression.
+        else_branch: Option<Box<HirExpr>>,
+    },
     /// Recovered error expression.
     Error,
 }

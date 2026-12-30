@@ -505,6 +505,11 @@ pub(crate) fn load_graph_with_options(
         vec![Diagnostic::error(msg).with_code("E0201")]
     })?;
 
+    for feature in features {
+        if let Err(reason) = crate::features::validate_feature_token(feature) {
+            return Err(vec![Diagnostic::error(reason).with_code("E0213")]);
+        }
+    }
     let resolver = Resolver {
         replacement,
         overlay,
@@ -614,11 +619,11 @@ struct EdgeRecord {
 }
 
 #[derive(Default)]
-struct FeaturePlan {
-    enabled: BTreeSet<String>,
-    activated_optional: BTreeSet<String>,
-    dep_features: BTreeMap<String, BTreeSet<String>>,
-    diagnostics: Vec<Diagnostic>,
+pub(crate) struct FeaturePlan {
+    pub(crate) enabled: BTreeSet<String>,
+    pub(crate) activated_optional: BTreeSet<String>,
+    pub(crate) dep_features: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) diagnostics: Vec<Diagnostic>,
 }
 
 struct Pass<'a> {
@@ -1924,6 +1929,25 @@ fn plan_features(
         origins: BTreeMap::new(),
     };
     planner.run(requested)
+}
+
+pub(crate) fn plan_features_for_manifest(
+    package: &str,
+    manifest: &Manifest,
+    target: TargetKind,
+    features: &[String],
+) -> FeaturePlan {
+    let mut requested: BTreeMap<String, Vec<FeatureRequest>> = BTreeMap::new();
+    for feature in features {
+        requested
+            .entry(feature.clone())
+            .or_default()
+            .push(FeatureRequest {
+                requester: "root".to_owned(),
+                implicit_default: false,
+            });
+    }
+    plan_features(package, manifest, target, &requested)
 }
 struct Resolver<'a> {
     overlay: Option<(&'a Path, &'a str)>,

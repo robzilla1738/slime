@@ -96,6 +96,7 @@ impl Checker<'_> {
                 self.local_types.get(lid).cloned().unwrap_or(Ty::Error)
             }
             Resolution::Def(def_id) => {
+                targets::check_def_guard(self, *def_id, span);
                 if let Some(sig) = self.fn_sigs.get(def_id) {
                     if let Some(index) = &mut self.calls {
                         index.escaped.insert(*def_id);
@@ -325,6 +326,7 @@ impl Checker<'_> {
         }
         match res {
             Resolution::Def(def_id) => {
+                targets::check_def_guard(self, *def_id, span);
                 let Some(sdef) = self.hir.structs.get(def_id).cloned() else {
                     for (_, e, _) in fields {
                         let _ = self.check_expr(e, None);

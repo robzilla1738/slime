@@ -127,6 +127,9 @@ impl<'a> Parser<'a> {
                 if name == "yield" && self.starts_yield_operand() {
                     return self.parse_yield_expr();
                 }
+                if self.is_when_expr_start() {
+                    return self.parse_when_expr();
+                }
                 let tok = self.bump();
                 let path = Path {
                     segments: vec![PathSegment {
@@ -172,6 +175,23 @@ impl<'a> Parser<'a> {
                 Expr {
                     kind: ExprKind::Block(block),
                     span,
+                }
+            }
+            TokenKind::Capability
+                if self.in_target_cond
+                    && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::Dot) =>
+            {
+                let tok = self.bump();
+                Expr {
+                    kind: ExprKind::Path(Path {
+                        segments: vec![PathSegment {
+                            ident: Ident::new("capability", tok.span),
+                            generics: Vec::new(),
+                            span: tok.span,
+                        }],
+                        span: tok.span,
+                    }),
+                    span: tok.span,
                 }
             }
             TokenKind::If => self.parse_if_expr(),

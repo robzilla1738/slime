@@ -380,6 +380,12 @@ impl Scan<'_> {
                 }
             }
             ComptimeFor { body, .. } => self.block(body),
+            When { then_branch, else_branch, .. } => {
+                self.block(then_branch);
+                if let Some(other) = else_branch {
+                    self.expr(other);
+                }
+            }
             Path { .. }
             | Continue { .. }
             | Break { value: None, .. }

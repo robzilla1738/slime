@@ -210,6 +210,7 @@ variants! {
         Self::Provide { providers, body } => [providers, body],
         Self::FormatString { parts } => [parts],
         Self::ComptimeFor { binder, target, kind: _, body } => [binder, target, body],
+        Self::When { cond, then_branch, else_branch } => [cond, then_branch, else_branch],
     }
     ElseBranch {
         Self::Block(block) => [block],

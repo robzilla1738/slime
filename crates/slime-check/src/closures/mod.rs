@@ -133,6 +133,12 @@ pub(crate) fn collect_expr_free_locals(
             nb.insert(*binder);
             collect_block_free_locals(body, &nb, out);
         }
+        HirExprKind::When { then_branch, else_branch, .. } => {
+            collect_block_free_locals(then_branch, bound, out);
+            if let Some(other) = else_branch {
+                collect_expr_free_locals(other, bound, out);
+            }
+        }
         HirExprKind::Binary { lhs, rhs, .. }
         | HirExprKind::Index {
             base: lhs,
@@ -334,6 +340,12 @@ pub(crate) fn collect_expr_mut_free_locals(
             let mut nb = bound.clone();
             nb.insert(*binder);
             collect_block_mut_free_locals(body, &nb, out);
+        }
+        HirExprKind::When { then_branch, else_branch, .. } => {
+            collect_block_mut_free_locals(then_branch, bound, out);
+            if let Some(other) = else_branch {
+                collect_expr_mut_free_locals(other, bound, out);
+            }
         }
         HirExprKind::Binary { lhs, rhs, .. }
         | HirExprKind::Index {
@@ -1077,6 +1089,12 @@ impl Checker<'_> {
             }
             HirExprKind::ComptimeFor { body, .. } => {
                 self.walk_closure_block(body, live, emit);
+            }
+            HirExprKind::When { then_branch, else_branch, .. } => {
+                self.walk_closure_block(then_branch, live, emit);
+                if let Some(other) = else_branch {
+                    self.walk_closure_expr(other, live, emit);
+                }
             }
             HirExprKind::Literal(_)
             | HirExprKind::Path { .. }

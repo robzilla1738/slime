@@ -407,6 +407,10 @@ fn expr_has_yield(expr: &HirExpr) -> bool {
                 || block_has_yield(then_branch)
                 || else_branch.as_deref().is_some_and(expr_has_yield)
         }
+        HirExprKind::When { then_branch, else_branch, .. } => {
+            block_has_yield(then_branch)
+                || else_branch.as_deref().is_some_and(expr_has_yield)
+        }
         HirExprKind::While { cond, body, .. } => expr_has_yield(cond) || block_has_yield(body),
         HirExprKind::For { iter, body, .. } => expr_has_yield(iter) || block_has_yield(body),
         HirExprKind::Match { scrutinee, arms } => {

@@ -945,6 +945,8 @@ fn make_error_outcome(
         array_const_params: HashMap::new(),
         array_const_exprs: HashMap::new(),
         const_generic_args: HashMap::new(),
+        cond_groups: HashMap::new(),
+        target_context: None,
         diagnostics: bad_hir_diags,
     };
     PatchOutcome {
@@ -1590,6 +1592,18 @@ fn shift_hir_expr(
             shift_lid(binder);
             shift_hir_type(target, shift_def, shift_hid, shift_sp);
             shift_hir_block(body, shift_def, shift_hid, shift_lid, shift_sp);
+        }
+        HirExprKind::When {
+            cond_span,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            shift_sp(cond_span);
+            shift_hir_block(then_branch, shift_def, shift_hid, shift_lid, shift_sp);
+            if let Some(other) = else_branch {
+                shift_hir_expr(other, shift_def, shift_hid, shift_lid, shift_sp);
+            }
         }
     }
 }

@@ -62,6 +62,8 @@ pub(crate) struct Parser<'a> {
     pub(crate) delim_depth: usize,
     /// Guard against stack overflow on pathologically nested input.
     pub(crate) depth: usize,
+    /// True while parsing a `@when(...)` or `when <cond>` condition so `capability.<name>` parses as a path base.
+    pub(crate) in_target_cond: bool,
     pub(crate) edition: crate::Edition,
     pub(crate) diagnostics: DiagnosticBag,
 }
@@ -83,6 +85,7 @@ impl<'a> Parser<'a> {
             pending_gt: None,
             delim_depth: 0,
             depth: 0,
+            in_target_cond: false,
             edition,
             diagnostics,
         }

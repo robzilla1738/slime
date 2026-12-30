@@ -423,6 +423,16 @@ pub(crate) fn collect_method_names_in_expr(expr: &Expr, out: &mut BTreeSet<Strin
             collect_in_type(target, out);
             collect_method_names_in_block(body, out);
         }
+        ExprKind::When {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_method_names_in_block(then_branch, out);
+            if let Some(other) = else_branch {
+                collect_method_names_in_expr(other, out);
+            }
+        }
         ExprKind::If {
             pattern,
             cond,

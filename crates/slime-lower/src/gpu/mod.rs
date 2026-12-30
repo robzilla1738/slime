@@ -105,8 +105,20 @@ pub fn lower_to_gpu(
     };
 
     // Resolve explicit resources first so synthesized map buffers cannot change their slots.
+    let target_ctx = hir.target_context.clone().unwrap_or_else(|| {
+        slime_syntax::targets::TargetContext::for_pointer_width(matches!(
+            check.pointer_width,
+            slime_check::PointerWidth::W32
+        ))
+    });
     let mut entries = hir.fns.values()
-        .filter(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu)
+        .filter(|f| {
+            (f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu)
+                && match f.attrs.when_cond.as_ref() {
+                    Some(c) => c.eval(&target_ctx),
+                    None => true,
+                }
+        })
         .map(|f| {
             let pointwise = f.attrs.gpu_stage.is_none() && f.ret.as_ref().is_some_and(|ret|
                 !matches!(&ret.kind, HirTypeKind::Tuple(fields) if fields.is_empty()));

@@ -63,6 +63,7 @@ pub struct BuildRequest<'a> {
     pub codegen_units: Option<usize>,
     pub target_cpu: slime_llvm::TargetCpu,
     pub target_triple: Option<&'a str>,
+    pub features: &'a [String],
     pub simd128: Option<bool>,
     pub host_allocator: bool,
     /// Attach native symbols or emit a WebAssembly source map.
@@ -182,6 +183,20 @@ pub(crate) fn compile_verified_mir_with_profile(
     compile_build_mir(file, source, profile, target, false).map_err(CompileError::into_message)
 }
 
+pub(crate) fn parse_feature_list(raw: &str, out: &mut Vec<String>) -> Result<(), String> {
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err("empty feature name in `--features`".to_owned());
+        }
+        slime_pkg::validate_feature_token(token)?;
+        if !out.iter().any(|existing| existing == token) {
+            out.push(token.to_owned());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn compile_build_mir(
     file: &str,
     source: &str,
@@ -189,10 +204,45 @@ pub(crate) fn compile_build_mir(
     target: TargetKind,
     json: bool,
 ) -> Result<MirModule, CompileError> {
+    compile_build_mir_with_target(file, source, profile, target, None, &[], json)
+}
+
+pub(crate) fn compile_build_mir_with_target(
+    file: &str,
+    source: &str,
+    profile: BuildProfile,
+    target: TargetKind,
+    target_id: Option<&str>,
+    features: &[String],
+    json: bool,
+) -> Result<MirModule, CompileError> {
     let stem = module_stem(file);
     let edition = Manifest::source_edition(Path::new(file))?;
-    let mut mir = compile_to_mir_for_target_with_edition(&stem, source, profile, target.pointer_width(), edition)
-        .map_err(|diags| CompileError::Diagnostics(render_diags(file, source, &diags, json)))?;
+    let mut mir = if target_id.is_some() || !features.is_empty() {
+        let profile_desc = match target_id {
+            Some(id) => slime_syntax::targets::lookup_target_profile(id)
+                .ok_or_else(|| format!("unknown target profile `{id}`"))?,
+            None if target == TargetKind::Web => {
+                slime_syntax::targets::lookup_target_profile("wasm32-browser")
+                    .expect("wasm32-browser exists")
+            }
+            None => slime_syntax::targets::host_target_profile(),
+        };
+        let ctx = slime_syntax::targets::TargetContext::from_profile(
+            profile_desc,
+            features.iter().cloned().collect(),
+        );
+        slime_lower::compile_to_mir_with_target_context(&stem, source, profile, edition, ctx)
+    } else {
+        compile_to_mir_for_target_with_edition(
+            &stem,
+            source,
+            profile,
+            target.pointer_width(),
+            edition,
+        )
+    }
+    .map_err(|diags| CompileError::Diagnostics(render_diags(file, source, &diags, json)))?;
     slime_lower::verify_mir(&mut mir)
         .map_err(|diags| CompileError::Diagnostics(render_diags(file, source, &diags, json)))?;
     Ok(mir)

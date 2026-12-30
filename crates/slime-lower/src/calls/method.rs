@@ -409,7 +409,7 @@ impl<'a> MirLowerCtx<'a> {
                         if let (Some(impl_id), Some(impl_fn)) =
                             (impl_id, impl_id.and_then(|id| self.hir.fns.get(&id)))
                         {
-                            if let Some(&target_fid) = self.func_map.get(&impl_id) {
+                            if let Some(target_fid) = self.lookup_func(&impl_id) {
                                 let mut cargs = Vec::new();
                                 if impl_fn.params.first().is_some_and(|p| p.is_self) {
                                     let self_param_ty = self.module.functions[target_fid.index()]

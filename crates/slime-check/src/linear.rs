@@ -326,6 +326,16 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                 }
                 false
             }
+            HirExprKind::When { then_branch, else_branch: Some(eb), .. } => {
+                if flow.reachable {
+                    let mut then_flow = flow.clone();
+                    let _ = self.check_block_inner(then_branch, &mut then_flow, mode, true);
+                    let mut else_flow = flow.clone();
+                    let _ = self.check_tail_expr(eb, &mut else_flow, mode);
+                    flow.reachable = false;
+                }
+                false
+            }
             HirExprKind::Match { scrutinee, arms } => self.check_match(scrutinee, arms, flow, mode, true),
             _ => {
                 let _ = self.check_expr(expr, flow, mode);
@@ -837,6 +847,27 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                 false
             }
             HirExprKind::ComptimeFor { body, .. } => self.check_block(body, flow, mode),
+            HirExprKind::When { then_branch, else_branch, .. } => {
+                let mut then_flow = flow.clone();
+                let then_prod = self.check_block(then_branch, &mut then_flow, mode);
+                let mut else_flow = flow.clone();
+                let else_prod = if let Some(ref eb) = else_branch {
+                    self.check_expr(eb, &mut else_flow, mode)
+                } else {
+                    false
+                };
+                if !then_flow.reachable {
+                    *flow = else_flow;
+                    else_prod
+                } else if !else_flow.reachable {
+                    *flow = then_flow;
+                    then_prod
+                } else {
+                    then_flow.join_from(&else_flow);
+                    *flow = then_flow;
+                    then_prod || else_prod
+                }
+            }
             HirExprKind::Unary { expr: inner, .. } => {
                 self.check_discard(inner, flow, "unary operand discards a `@linear` value");
                 false
@@ -1449,6 +1480,7 @@ impl<'a, 'b> LinearChecker<'a, 'b> {
                 expr.kind,
                 HirExprKind::Block(_)
                     | HirExprKind::If { .. }
+                    | HirExprKind::When { .. }
                     | HirExprKind::Match { .. }
                     | HirExprKind::Provide { .. }
             ) {

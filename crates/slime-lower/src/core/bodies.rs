@@ -319,6 +319,12 @@ impl<'a> MirLowerCtx<'a> {
     pub(crate) fn lower_tests(&mut self) {
         let hir = self.hir;
         for (idx, t) in hir.tests.iter().enumerate() {
+            if t.when_cond
+                .as_ref()
+                .is_some_and(|c| !c.eval(&self.target_ctx))
+            {
+                continue;
+            }
             let slug: String = t
                 .name
                 .chars()

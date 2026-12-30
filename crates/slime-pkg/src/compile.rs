@@ -276,16 +276,7 @@ pub fn compile_package_with_sources(
     options: &CompilePkgOptions,
     sources: &mut SourceMap,
 ) -> Result<CompiledPackage, Vec<Diagnostic>> {
-    let (graph, linked) = resolve_with_options(
-        pkg_dir,
-        options.target,
-        None,
-        sources,
-        &[],
-        &BTreeMap::new(),
-        None,
-    )?;
-    compile_graph_inner(graph, linked, options, sources, None, true)
+    compile_package_with_target_and_features(pkg_dir, options, None, &[], sources)
 }
 
 /// Compiles a package with explicit root feature selections enabled.
@@ -304,7 +295,27 @@ pub fn compile_package_with_features(
         &BTreeMap::new(),
         None,
     )?;
-    compile_graph_inner(graph, linked, options, &mut sources, None, false)
+    compile_graph_inner(graph, linked, options, None, &mut sources, None, false)
+}
+
+/// Compiles a package for an explicit P08 target profile ID/triple and root features.
+pub fn compile_package_with_target_and_features(
+    pkg_dir: &Path,
+    options: &CompilePkgOptions,
+    target_id: Option<&str>,
+    features: &[String],
+    sources: &mut SourceMap,
+) -> Result<CompiledPackage, Vec<Diagnostic>> {
+    let (graph, linked) = resolve_with_options(
+        pkg_dir,
+        options.target,
+        None,
+        sources,
+        features,
+        &BTreeMap::new(),
+        None,
+    )?;
+    compile_graph_inner(graph, linked, options, target_id, sources, None, true)
 }
 
 /// Compile a resident diagnostic snapshot with resolved direct-call bindings.
@@ -323,7 +334,7 @@ pub fn compile_package_tracking_calls(
         &BTreeMap::new(),
         None,
     )?;
-    let pkg = compile_graph_inner(graph, linked, options, sources, Some(calls), true)?;
+    let pkg = compile_graph_inner(graph, linked, options, None, sources, Some(calls), true)?;
     pkg.validate_entry(EntryContract::CheckOrTest)?;
     Ok(pkg)
 }
@@ -364,7 +375,7 @@ pub(crate) fn compile_graph(
     sources: &SourceMap,
 ) -> Result<CompiledPackage, Vec<Diagnostic>> {
     let mut owned = sources.clone();
-    compile_graph_inner(graph, linked, options, &mut owned, None, false)
+    compile_graph_inner(graph, linked, options, None, &mut owned, None, false)
 }
 
 struct ExpandedPkg {
@@ -506,6 +517,7 @@ fn compile_graph_inner(
     mut graph: PackageGraph,
     mut linked: LinkedSource,
     options: &CompilePkgOptions,
+    target_id: Option<&str>,
     sources: &mut SourceMap,
     calls: Option<&mut slime_check::DirectCalls>,
     sync_caller_sources: bool,
@@ -594,7 +606,7 @@ fn compile_graph_inner(
     let (expanded_map, expanded_sources) =
         expand_packages_if_needed(&mut graph, &mut linked, sources)?;
     let CheckedGraph { mut hir, check, dependency_files, package_files, text } =
-        check_graph(&graph, linked, calls)
+        check_graph(&graph, linked, target_id, calls)
             .map_err(|diags| remap_pkg_diagnostics(&expanded_map, diags))?;
     let interfaces = PackageInterface::from_graph(&graph, &hir, &check, &package_files);
 
@@ -741,10 +753,20 @@ struct CheckedGraph {
 fn check_graph(
     graph: &PackageGraph,
     linked: LinkedSource,
+    target_id: Option<&str>,
     calls: Option<&mut slime_check::DirectCalls>,
 ) -> Result<CheckedGraph, Vec<Diagnostic>> {
     let width = graph.target.pointer_width();
+    let root_pkg = &graph.packages[&graph.root_name];
+    let target_ctx = crate::features::build_target_context(
+        graph.target,
+        target_id,
+        &root_pkg.enabled_features,
+        &root_pkg.manifest,
+    )
+    .map_err(|d| vec![*d])?;
     let mut hir = slime_hir::lower_scoped_module(slime_hir::ModuleId(0), &linked.module, width, &linked.scopes);
+    hir.target_context = Some(target_ctx);
     // HIR owns the resolved names and original spans. Release syntax before
     // allocating inference tables and MIR for the same package graph.
     drop(linked.module);

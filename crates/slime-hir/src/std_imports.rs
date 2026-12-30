@@ -973,6 +973,16 @@ impl ReachWalker<'_> {
                 self.walk_type(target);
                 self.walk_block(body);
             }
+            ExprKind::When {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.walk_block(then_branch);
+                if let Some(other) = else_branch {
+                    self.walk_expr(other);
+                }
+            }
             ExprKind::If {
                 pattern,
                 cond,

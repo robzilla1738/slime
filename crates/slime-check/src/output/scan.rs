@@ -867,6 +867,12 @@ impl<'a> HirContractScan<'a> {
                 }
             }
             HirExprKind::ComptimeFor { body, .. } => self.block(body),
+            HirExprKind::When { then_branch, else_branch, .. } => {
+                self.block(then_branch);
+                if let Some(other) = else_branch {
+                    self.expr(other, AccessMode::Read);
+                }
+            }
         }
     }
 }

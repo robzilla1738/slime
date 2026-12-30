@@ -37,6 +37,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--codegen-units"##], value: Some(r##"auto|N"##), help: r##"Native codegen units"## },
         OptionSpec { flags: &[r##"--target-cpu"##], value: Some(r##"CPU"##), help: r##"Target CPU"## },
         OptionSpec { flags: &[r##"--target-triple"##], value: Some(r##"TRIPLE"##), help: r##"Cross target triple"## },
+        OptionSpec { flags: &[r##"--features"##], value: Some(r##"LIST"##), help: r##"Comma-separated additive package features to enable"## },
         OptionSpec { flags: &[r##"--simd128"##], value: None, help: r##"Enable Web SIMD128"## },
         OptionSpec { flags: &[r##"--no-simd128"##], value: None, help: r##"Disable Web SIMD128"## },
         OptionSpec { flags: &[r##"--host-allocator"##], value: None, help: r##"Expose Web host allocator ABI"## },
@@ -139,11 +140,16 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
     } else {
         AbiExports::ExplicitOnly
     };
+    let condition_target_id = match req.target {
+        BuildTarget::Web | BuildTarget::WebWorklet => Some("wasm32-browser"),
+        BuildTarget::WindowsX86_64Msvc => Some("windows-x86_64-msvc"),
+        _ => req.target_triple,
+    };
     let mut sources = SourceMap::new();
     let pkg_dir_opt = resolve_package_dir(req.file);
     let (stem, source, package_gpu, mut mir, interop_opt, pkg_ifaces, pkg_links) =
         if let Some(ref pkg_dir) = pkg_dir_opt {
-            let mut pkg = compile_package_with_sources(
+            let mut pkg = slime_pkg::compile_package_with_target_and_features(
                 pkg_dir,
                 &CompilePkgOptions {
                     target: target_kind,
@@ -152,6 +158,8 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     offline: req.offline,
                     abi_exports,
                 },
+                condition_target_id,
+                req.features,
                 &mut sources,
             )
             .map_err(|diags| CompileError::Diagnostics(render_mapped_diags(&sources, &diags, req.json)))?;
@@ -204,7 +212,15 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
             sources.add_file(req.file, src.clone());
             slime_hir::register_std_sources(&mut sources);
             let stem = module_stem(req.file);
-            let m = compile_build_mir(req.file, &src, profile, target_kind, req.json)?;
+            let m = compile_build_mir_with_target(
+                req.file,
+                &src,
+                profile,
+                target_kind,
+                condition_target_id,
+                req.features,
+                req.json,
+            )?;
             let interop = try_compile_interop(req.file, &src, abi_exports)?;
             (stem, Some(src), None, m, interop, None, Vec::new())
         };
@@ -1441,10 +1457,13 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     &published_primary,
                 )
                 .map_err(|e| format!("cannot hash unsigned output: {e}"))?;
-                let features = resolved_cpu_info
+                let mut features: std::collections::BTreeSet<String> = resolved_cpu_info
                     .as_ref()
                     .map(|c| c.features.iter().cloned().collect())
                     .unwrap_or_default();
+                for feat in req.features {
+                    features.insert(format!("feature:{feat}"));
+                }
                 let link_mode = if native_library || is_web {
                     slime_llvm::LinkMode::Static
                 } else {
@@ -1583,6 +1602,7 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
     let mut codegen_units: Option<Option<usize>> = None;
     let mut target_cpu = None;
     let mut target_triple: Option<String> = None;
+    let mut features: Vec<String> = Vec::new();
     let mut simd128 = None;
     let mut host_allocator = false;
     let mut debug = false;
@@ -1656,6 +1676,10 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
                     return Err(format!("invalid target triple `{value}`"));
                 }
                 target_triple = Some(value);
+            }
+            "--features" => {
+                let value = next_arg(args, &mut i, "--features")?;
+                parse_feature_list(&value, &mut features)?;
             }
             "--simd128" => simd128 = Some(true),
             "--no-simd128" => simd128 = Some(false),
@@ -1787,6 +1811,7 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
         codegen_units,
         target_cpu,
         target_triple,
+        features,
         simd128,
         host_allocator,
         file: file.ok_or_else(|| "missing <file|pkg> for `slime build`".to_owned())?,
@@ -1823,6 +1848,7 @@ struct BuildArgs {
     codegen_units: Option<usize>,
     target_cpu: slime_llvm::TargetCpu,
     target_triple: Option<String>,
+    features: Vec<String>,
     simd128: Option<bool>,
     host_allocator: bool,
     file: String,
@@ -1861,7 +1887,7 @@ pub(crate) fn run(raw: &[String]) -> Result<i32, CliError> {
     cmd_build(BuildRequest {
         file: &a.file, target: a.target, lib: a.lib, window: a.window, release: a.release,
         record: a.record, fault_inject: a.fault_inject, opt: a.opt, codegen_units: a.codegen_units,
-        target_cpu: a.target_cpu, target_triple: a.target_triple.as_deref(), simd128: a.simd128,
+        target_cpu: a.target_cpu, target_triple: a.target_triple.as_deref(), features: &a.features, simd128: a.simd128,
         host_allocator: a.host_allocator, debug: a.debug, no_strip: a.no_strip, locked: a.locked,
         offline: a.offline, emit_iface: a.emit_iface, reuse: a.reuse, out: a.out.as_deref(),
         emit_llvm: a.emit_llvm, emit_shaders: a.emit_shaders, emit_glsl_es: a.emit_glsl_es,

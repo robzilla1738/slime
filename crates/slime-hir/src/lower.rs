@@ -115,6 +115,8 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) has_secrets: bool,
     pub(crate) defs: Vec<DefInfo>,
     pub(crate) symbols: HashMap<String, DefId>,
+    pub(crate) cond_groups: HashMap<DefId, Vec<DefId>>,
+    pub(crate) item_def_ids: HashMap<(u32, u32, u32), DefId>,
     pub(crate) imports: Vec<HirImport>,
     pub(crate) items: Vec<HirItem>,
     pub(crate) structs: HashMap<DefId, HirStruct>,
@@ -172,6 +174,8 @@ impl<'a> LowerCtx<'a> {
             has_secrets: false,
             defs: Vec::with_capacity(module.items.len()),
             symbols: HashMap::with_capacity(module.items.len()),
+            cond_groups: HashMap::new(),
+            item_def_ids: HashMap::new(),
             imports: Vec::new(),
             items: Vec::with_capacity(module.items.len()),
             structs: HashMap::new(),
@@ -299,8 +303,38 @@ impl<'a> LowerCtx<'a> {
         None
     }
 
+    pub(crate) fn item_def_id(&self, span: Span, name: &str) -> Option<DefId> {
+        self.item_def_ids
+            .get(&(span.file.0, span.start, span.end))
+            .copied()
+            .or_else(|| self.symbols.get(name).copied())
+    }
+
+    pub(crate) fn record_item_def_id(&mut self, span: Span, def_id: DefId) {
+        self.item_def_ids
+            .insert((span.file.0, span.start, span.end), def_id);
+    }
+
     pub(crate) fn register_symbol(&mut self, name: &str, def_id: DefId, span: Span) {
         if let Some(&prev) = self.symbols.get(name) {
+            let compatible = self.defs.get(prev.0 as usize).zip(self.defs.get(def_id.0 as usize)).is_some_and(|(a, b)| {
+                a.attrs.when_cond.is_some()
+                    && b.attrs.when_cond.is_some()
+                    && matches!(
+                        (a.kind, b.kind),
+                        (DefKind::Fn | DefKind::ExternFn, DefKind::Fn | DefKind::ExternFn)
+                            | (DefKind::Const, DefKind::Const)
+                            | (DefKind::TypeAlias, DefKind::TypeAlias)
+                    )
+            });
+            if compatible {
+                let members = self
+                    .cond_groups
+                    .entry(prev)
+                    .or_insert_with(|| vec![prev]);
+                members.push(def_id);
+                return;
+            }
             let prev_span = self.defs.get(prev.0 as usize).map(|d| d.span);
             let mut diag = Diagnostic::error(format!("duplicate top-level definition `{name}`"))
                 .with_code("E0210")
@@ -354,6 +388,8 @@ impl<'a> LowerCtx<'a> {
             array_const_params: self.array_const_params,
             array_const_exprs: self.array_const_exprs,
             const_generic_args: self.const_generic_args,
+            cond_groups: self.cond_groups,
+            target_context: None,
             diagnostics: self.diagnostics,
         }
     }

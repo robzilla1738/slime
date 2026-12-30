@@ -71,6 +71,12 @@ pub struct HirModule {
     pub array_const_exprs: HashMap<HirId, ConstLenExpr>,
     /// Evaluated const generic arguments placed inside `Named.args` / `type_args`, keyed by argument `HirType.id`.
     pub const_generic_args: HashMap<HirId, HirConstArg>,
+    /// Conditional sibling groups keyed by the canonical `DefId` registered in `symbols`
+    /// (or the first inherent method `DefId`). Contains all variants including the key.
+    pub cond_groups: HashMap<DefId, Vec<DefId>>,
+    /// Active target/capability/feature context populated by `slime-pkg` or the CLI.
+    /// When `None`, defaults to the profile inferred from `pointer_width`.
+    pub target_context: Option<slime_syntax::targets::TargetContext>,
     /// Lowering and attribute validation diagnostics.
     pub diagnostics: DiagnosticBag,
 }

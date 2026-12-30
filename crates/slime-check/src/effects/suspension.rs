@@ -472,6 +472,12 @@ fn check_call_callback_bounds_expr<'h>(
         HirExprKind::ComptimeFor { body, .. } => {
             check_call_callback_bounds_block(checker, body, env, diags);
         }
+        HirExprKind::When { then_branch, else_branch, .. } => {
+            check_call_callback_bounds_block(checker, then_branch, env, diags);
+            if let Some(other) = else_branch {
+                check_call_callback_bounds_expr(checker, other, env, diags);
+            }
+        }
         _ => {}
     }
 }
@@ -1136,6 +1142,12 @@ impl<'h> WalkCtx<'_, 'h> {
                 }
             }
             HirExprKind::ComptimeFor { body, .. } => self.block(body, row),
+            HirExprKind::When { then_branch, else_branch, .. } => {
+                self.block(then_branch, row);
+                if let Some(other) = else_branch {
+                    self.expr(other, row);
+                }
+            }
             HirExprKind::Assert { cond, message } => {
                 self.expr(cond, row);
                 if let Some(m) = message {

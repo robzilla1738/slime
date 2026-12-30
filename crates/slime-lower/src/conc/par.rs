@@ -595,6 +595,12 @@ fn collect_disjoint_write_targets_expr(expr: &HirExpr, out: &mut Vec<HirLocal>) 
             collect_disjoint_write_targets_block(body, out);
         }
         HirExprKind::ComptimeFor { body, .. } => collect_disjoint_write_targets_block(body, out),
+        HirExprKind::When { then_branch, else_branch, .. } => {
+            collect_disjoint_write_targets_block(then_branch, out);
+            if let Some(eb) = else_branch {
+                collect_disjoint_write_targets_expr(eb, out);
+            }
+        }
         HirExprKind::Closure { body, .. }
         | HirExprKind::Unary { expr: body, .. }
         | HirExprKind::Try(body)

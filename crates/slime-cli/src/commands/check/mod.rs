@@ -19,6 +19,8 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--json"##], value: None, help: r##"Emit RFC 8259 JSON diagnostics"## },
         OptionSpec { flags: &[r##"--grouped"##], value: None, help: r##"Group JSON diagnostics by shared cause"## },
         OptionSpec { flags: &[r##"--target"##], value: Some(r##"native|web|vm|jit"##), help: r##"Check target backend operation support"## },
+        OptionSpec { flags: &[r##"--target-triple"##], value: Some(r##"TRIPLE"##), help: r##"Check target conditions against a P08 target id, triple, or alias"## },
+        OptionSpec { flags: &[r##"--features"##], value: Some(r##"LIST"##), help: r##"Comma-separated additive package features to enable"## },
         OptionSpec { flags: &[r##"--release"##], value: None, help: r##"Enforce release-profile restrictions"## },
     ],
     json: JsonSpec::Flag { flag: "--json", schema: "[] | diagnostics array | {ok,package,packages,diagnostics}" },
@@ -167,10 +169,21 @@ fn check_single_file_backend(
     edition: slime_pkg::Edition,
     backend: slime_mir::BackendKind,
     profile: BuildProfile,
+    target_ctx: Option<slime_syntax::targets::TargetContext>,
 ) -> Vec<Diagnostic> {
     let mut sources = SourceMap::new();
     sources.add_file(file, source.to_owned());
-    let (hir, check) = match slime_lower::compile_source_with_edition(source, edition) {
+    let (hir, check) = match match target_ctx {
+        Some(ctx) => {
+            let width = if ctx.profile.pointer_width == 32 {
+                slime_check::PointerWidth::W32
+            } else {
+                slime_check::PointerWidth::W64
+            };
+            slime_lower::compile_source_with_target_context(source, width, edition, Some(ctx))
+        }
+        None => slime_lower::compile_source_with_edition(source, edition),
+    } {
         Ok(pair) => pair,
         Err(diags) => return diags,
     };
@@ -196,18 +209,37 @@ fn check_single_file_backend(
     abi_res.err().unwrap_or_default()
 }
 
-fn cmd_check_with_mode(
-    file: &str,
-    locked: bool,
-    offline: bool,
-    json: bool,
-    grouped: bool,
-    target: Option<&str>,
-    release: bool,
-) -> Result<i32, String> {
-    let (target_kind, backend_kind) = resolve_check_backend(target)?;
+fn cmd_check_with_mode(args: &CheckArgs) -> Result<i32, String> {
+    let CheckArgs {
+        file,
+        locked,
+        offline,
+        json,
+        grouped,
+        target,
+        target_triple,
+        features,
+        release,
+        ..
+    } = args;
+    let file = file.as_str();
+    let (locked, offline, json, grouped, release) = (*locked, *offline, *json, *grouped, *release);
+    let target = target.as_deref();
+    let target_triple = target_triple.as_deref();
+    let features = features.as_slice();
+    let (mut target_kind, mut backend_kind) = resolve_check_backend(target)?;
+    let mut condition_target_id = target_triple;
+    if let Some(raw) = target_triple {
+        let profile = slime_syntax::targets::lookup_target_profile(raw)
+            .ok_or_else(|| format!("unknown target profile `{raw}`"))?;
+        condition_target_id = Some(profile.id);
+        if target.is_none() && profile.kind() == slime_syntax::targets::TargetKindName::Web {
+            target_kind = TargetKind::Web;
+            backend_kind = slime_mir::BackendKind::LlvmWasm32;
+        }
+    }
     let profile = if release { BuildProfile::Release } else { BuildProfile::Dev };
-    let check_backend = target.is_some() || release;
+    let check_backend = target.is_some() || target_triple.is_some() || !features.is_empty() || release;
     if let Some(pkg_dir) = resolve_package_dir(file) {
         let abi_exports = if target_kind == TargetKind::Web {
             AbiExports::PublicFallback
@@ -222,7 +254,13 @@ fn cmd_check_with_mode(
             abi_exports,
         };
         let mut sources = SourceMap::new();
-        return match compile_package_with_sources(&pkg_dir, &opts, &mut sources) {
+        return match slime_pkg::compile_package_with_target_and_features(
+            &pkg_dir,
+            &opts,
+            condition_target_id,
+            features,
+            &mut sources,
+        ) {
             Ok(pkg) => {
                 let mut check = PackageCheck::new(&pkg);
                 if check_backend {
@@ -286,12 +324,36 @@ fn cmd_check_with_mode(
     }
     let source = read_source(file)?;
     let edition = Manifest::source_edition(Path::new(file))?;
+    let target_ctx = if target_triple.is_some() || !features.is_empty() {
+        let prof = match condition_target_id {
+            Some(id) => slime_syntax::targets::lookup_target_profile(id)
+                .ok_or_else(|| format!("unknown target profile `{id}`"))?,
+            None if target_kind == TargetKind::Web => {
+                slime_syntax::targets::lookup_target_profile("wasm32-browser")
+                    .expect("wasm32-browser exists")
+            }
+            None => slime_syntax::targets::host_target_profile(),
+        };
+        Some(slime_syntax::targets::TargetContext::from_profile(
+            prof,
+            features.iter().cloned().collect(),
+        ))
+    } else {
+        None
+    };
     if json && grouped {
         let mut db = SlimeDb::new();
         let rep = db.set_file_with_edition(file, &source, target_kind, edition);
         let mut diags = db.diagnostics(rep.file);
-        if check_backend && !diags.iter().any(Diagnostic::is_error) {
-            diags.extend(check_single_file_backend(file, &source, edition, backend_kind, profile));
+        if check_backend && (target_ctx.is_some() || !diags.iter().any(Diagnostic::is_error)) {
+            diags = check_single_file_backend(
+                file,
+                &source,
+                edition,
+                backend_kind,
+                profile,
+                target_ctx.clone(),
+            );
         }
         let has_errors = diags
             .iter()
@@ -316,10 +378,15 @@ fn cmd_check_with_mode(
         );
         return Ok(if has_errors { 1 } else { 0 });
     }
-    let mut diags = SlimeDb::check_once(file, &source, target_kind, edition);
-    if check_backend && !diags.iter().any(Diagnostic::is_error) {
-        diags.extend(check_single_file_backend(file, &source, edition, backend_kind, profile));
-    }
+    let diags = if target_ctx.is_some() {
+        check_single_file_backend(file, &source, edition, backend_kind, profile, target_ctx)
+    } else {
+        let mut diags = SlimeDb::check_once(file, &source, target_kind, edition);
+        if check_backend && !diags.iter().any(Diagnostic::is_error) {
+            diags.extend(check_single_file_backend(file, &source, edition, backend_kind, profile, None));
+        }
+        diags
+    };
     let has_errors = diags
         .iter()
         .any(|d| d.severity == slime_diagnostics::Severity::Error);
@@ -355,6 +422,8 @@ struct CheckArgs {
     json: bool,
     grouped: bool,
     target: Option<String>,
+    target_triple: Option<String>,
+    features: Vec<String>,
     release: bool,
 }
 
@@ -367,6 +436,8 @@ fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
     let mut json = false;
     let mut grouped = false;
     let mut target = None;
+    let mut target_triple = None;
+    let mut features = Vec::new();
     let mut release = false;
     let mut i = 0;
     while i < args.len() {
@@ -384,6 +455,19 @@ fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
                 let _ = resolve_check_backend(Some(val))?;
                 target = Some(val.clone());
             }
+            "--target-triple" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| "missing value after `--target-triple`".to_owned())?;
+                if slime_syntax::targets::lookup_target_profile(val).is_none() {
+                    return Err(format!("unknown target profile `{val}`"));
+                }
+                target_triple = Some(val.clone());
+            }
+            "--features" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| "missing value after `--features`".to_owned())?;
+                parse_feature_list(val, &mut features)?;
+            }
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime check`")),
             pos => {
                 if file.is_some() {
@@ -399,7 +483,7 @@ fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
     }
     Ok(CheckArgs {
         file: file.ok_or_else(|| "missing <file|pkg> for `slime check`".to_owned())?,
-        watch, stdin, locked, offline, json, grouped, target, release,
+        watch, stdin, locked, offline, json, grouped, target, target_triple, features, release,
     })
 }
 
@@ -409,15 +493,6 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
         crate::test_watch::check(&parsed.file, parsed.locked, parsed.offline, parsed.json, parsed.stdin)
             .map_err(CliError::runtime)
     } else {
-        cmd_check_with_mode(
-            &parsed.file,
-            parsed.locked,
-            parsed.offline,
-            parsed.json,
-            parsed.grouped,
-            parsed.target.as_deref(),
-            parsed.release,
-        )
-        .map_err(CliError::runtime)
+        cmd_check_with_mode(&parsed).map_err(CliError::runtime)
     }
 }

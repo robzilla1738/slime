@@ -452,6 +452,7 @@ impl Checker<'_> {
                 } = &inner.kind
                 {
                     if self.hir.structs.contains_key(def_id) || self.hir.enums.contains_key(def_id) {
+                        targets::check_def_guard(self, *def_id, expr.span);
                         return Ty::TypeRef(Box::new(Ty::Named(*def_id, lowered)));
                     }
                 }
@@ -643,6 +644,79 @@ impl Checker<'_> {
                     }
                     Ty::Unit
                 }
+            }
+            HirExprKind::When {
+                cond,
+                cond_span,
+                then_branch,
+                else_branch,
+            } => {
+                targets::validate_declared_features(
+                    &self.target_guards,
+                    cond,
+                    *cond_span,
+                    &mut self.diagnostics,
+                );
+                let before_moved = self.moved_locals.clone();
+                let prev_when = self.active_when_cond.clone();
+                self.view_branches.begin();
+                self.active_when_cond =
+                    slime_syntax::targets::TargetCond::conjoin(prev_when.clone(), cond.clone());
+                let then_ty = self.check_block(then_branch, expected);
+                self.view_branches.finish_arm(
+                    &mut self.borrowed_views,
+                    self.conditional_writes || then_ty != Ty::Never,
+                );
+                let then_moved = std::mem::replace(&mut self.moved_locals, before_moved.clone());
+                let result = if let Some(ref eb) = else_branch {
+                    self.active_when_cond = slime_syntax::targets::TargetCond::conjoin(
+                        prev_when.clone(),
+                        cond.clone().negate(),
+                    );
+                    let else_ty = self.check_expr(eb, expected.or(Some(&then_ty)));
+                    self.view_branches.finish_arm(
+                        &mut self.borrowed_views,
+                        self.conditional_writes || else_ty != Ty::Never,
+                    );
+                    self.view_branches.end(&mut self.borrowed_views);
+                    let else_moved = std::mem::replace(&mut self.moved_locals, before_moved);
+                    if then_ty == Ty::Never && else_ty != Ty::Never {
+                        self.moved_locals = else_moved;
+                    } else if else_ty == Ty::Never && then_ty != Ty::Never {
+                        self.moved_locals = then_moved;
+                    } else {
+                        self.moved_locals = then_moved;
+                        for (k, v) in else_moved {
+                            self.moved_locals.entry(k).or_insert(v);
+                        }
+                    }
+                    if !self.tctx.unify(&then_ty, &else_ty) {
+                        self.type_mismatch(eb.span, &then_ty, &else_ty);
+                    }
+                    if then_ty == Ty::Never { else_ty } else { then_ty }
+                } else {
+                    self.view_branches.finish_arm(&mut self.borrowed_views, true);
+                    self.view_branches.end(&mut self.borrowed_views);
+                    self.moved_locals = before_moved;
+                    if then_ty != Ty::Never || !self.loops.is_empty() {
+                        for (k, v) in then_moved {
+                            self.moved_locals.entry(k).or_insert(v);
+                        }
+                    }
+                    // A `when` without `else` evaluates to `()` on targets where `cond` is false,
+                    // so the `then` branch must also be compatible with `()`.
+                    if !self.tctx.unify(&then_ty, &Ty::Unit) {
+                        let tail_span = then_branch
+                            .tail
+                            .as_ref()
+                            .map(|t| t.span)
+                            .unwrap_or(then_branch.span);
+                        self.type_mismatch(tail_span, &Ty::Unit, &then_ty);
+                    }
+                    Ty::Unit
+                };
+                self.active_when_cond = prev_when;
+                result
             }
             HirExprKind::Match { scrutinee, arms } => {
                 self.check_match(scrutinee, arms, expected, expr.span)

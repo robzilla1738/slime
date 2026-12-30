@@ -392,6 +392,12 @@ fn reject_try_expr(expr: &HirExpr, diags: &mut slime_diagnostics::DiagnosticBag)
             }
         }
         HirExprKind::ComptimeFor { body, .. } => reject_try_in_drop(body, diags),
+        HirExprKind::When { then_branch, else_branch, .. } => {
+            reject_try_in_drop(then_branch, diags);
+            if let Some(other) = else_branch {
+                reject_try_expr(other, diags);
+            }
+        }
         HirExprKind::Range { start, end, .. } => {
             if let Some(s) = start {
                 reject_try_expr(s, diags);
@@ -1149,6 +1155,12 @@ fn walk_expr(
         HirExprKind::ComptimeFor { body, .. } => {
             walk_block(checker, cleanup, body, provided, diags, dropped_sites);
         }
+        HirExprKind::When { then_branch, else_branch, .. } => {
+            walk_block(checker, cleanup, then_branch, provided, diags, dropped_sites);
+            if let Some(other) = else_branch {
+                walk_expr(checker, cleanup, other, provided, diags, dropped_sites);
+            }
+        }
         HirExprKind::Range { start, end, .. } => {
             if let Some(s) = start {
                 walk_expr(checker, cleanup, s, provided, diags, dropped_sites);
@@ -1370,6 +1382,12 @@ fn scan_hir_expr_drops(
         }
         HirExprKind::ComptimeFor { body, .. } => {
             scan_hir_block_drops(hir, cleanup, body, provided, seen, out);
+        }
+        HirExprKind::When { then_branch, else_branch, .. } => {
+            scan_hir_block_drops(hir, cleanup, then_branch, provided, seen, out);
+            if let Some(other) = else_branch {
+                scan_hir_expr_drops(hir, cleanup, other, provided, seen, out);
+            }
         }
         HirExprKind::Range { start, end, .. } => {
             if let Some(s) = start {

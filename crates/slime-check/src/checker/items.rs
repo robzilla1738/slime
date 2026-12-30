@@ -107,16 +107,24 @@ impl Checker<'_> {
         // recheck must inspect every body, but need not clone their syntax.
         let hir = self.hir;
         cleanup::validate_drop_impls(hir, &mut self.diagnostics);
+        targets::check_module_targets(self);
         self.shader_only = gpu_resources::validate(self.hir, &mut self.diagnostics);
         if !self.hir.consts.is_empty() {
             let consts: Vec<_> = self.hir.consts.values().cloned().collect();
             for c in &consts {
                 if let Some(ref val) = c.value {
+                    let prev_when = std::mem::replace(
+                        &mut self.active_when_cond,
+                        hir.def(c.def_id)
+                            .and_then(|d| d.attrs.when_cond.clone())
+                            .unwrap_or(slime_syntax::targets::TargetCond::Bool(true)),
+                    );
                     let expected = self.const_types.get(&c.def_id).cloned().unwrap_or(Ty::Error);
                     let got = self.check_expr(val, Some(&expected));
                     if !self.tctx.unify_coerce(&got, &expected) {
                         self.type_mismatch(val.span, &expected, &got);
                     }
+                    self.active_when_cond = prev_when;
                 }
             }
         }
@@ -134,7 +142,15 @@ impl Checker<'_> {
                     self.check_native_memory_signature(f);
                     continue;
                 }
+                let prev_when = std::mem::replace(
+                    &mut self.active_when_cond,
+                    f.attrs
+                        .when_cond
+                        .clone()
+                        .unwrap_or(slime_syntax::targets::TargetCond::Bool(true)),
+                );
                 self.check_fn(f);
+                self.active_when_cond = prev_when;
             }
         }
 
@@ -142,7 +158,14 @@ impl Checker<'_> {
             if reused.contains(&t.def_id) {
                 continue;
             }
+            let prev_when = std::mem::replace(
+                &mut self.active_when_cond,
+                t.when_cond
+                    .clone()
+                    .unwrap_or(slime_syntax::targets::TargetCond::Bool(true)),
+            );
             self.check_test_item(t);
+            self.active_when_cond = prev_when;
         }
     }
 

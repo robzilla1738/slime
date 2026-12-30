@@ -336,6 +336,10 @@ fn expr_provides_cap_at(expr: &HirExpr, cap: &str, target: Span) -> bool {
         HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } | HirExprKind::ComptimeFor { body: b, .. } => {
             block_provides_cap_at(b, cap, target)
         }
+        HirExprKind::When { then_branch, else_branch, .. } => {
+            block_provides_cap_at(then_branch, cap, target)
+                || else_branch.as_deref().is_some_and(|e| expr_provides_cap_at(e, cap, target))
+        }
         HirExprKind::If {
             cond,
             then_branch,
@@ -488,6 +492,12 @@ fn check_expr_providers(
         }
         HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } | HirExprKind::ComptimeFor { body: b, .. } => {
             check_block_providers(checker, b, scope, diags)
+        }
+        HirExprKind::When { then_branch, else_branch, .. } => {
+            check_block_providers(checker, then_branch, scope, diags);
+            if let Some(other) = else_branch {
+                check_expr_providers(checker, other, scope, diags);
+            }
         }
         HirExprKind::If {
             cond,

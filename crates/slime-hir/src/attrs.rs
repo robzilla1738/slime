@@ -97,6 +97,8 @@ pub struct ValidatedAttrs {
     pub derives: Vec<String>,
     /// `@derive_fn` compile-time typed derivation function marker.
     pub is_derive_fn: bool,
+    /// `@when(<cond>)` typed target/capability/feature guard.
+    pub when_cond: Option<slime_syntax::targets::TargetCond>,
 }
 
 /// Validates a slice of AST attributes and extracts structured [`ValidatedAttrs`].
@@ -417,6 +419,28 @@ fn validate_for_site(
                                 .with_primary(arg.span, "expected `metric <= number`"),
                         );
                     }
+                }
+            }
+            "when" => {
+                if is_param {
+                    diagnostics.push(
+                        Diagnostic::error("`@when` is not allowed on parameters")
+                            .with_code("E0218")
+                            .with_primary(attr.span, "move `@when(...)` to the enclosing item"),
+                    );
+                    continue;
+                }
+                if out.when_cond.is_some() {
+                    diagnostics.push(
+                        Diagnostic::error("duplicate `@when` attribute on the same item")
+                            .with_code("E0218")
+                            .with_primary(attr.span, "combine conditions with `&&` or `all(...)`"),
+                    );
+                    continue;
+                }
+                match slime_syntax::targets::parse_when_attr(attr) {
+                    Ok(cond) => out.when_cond = Some(cond),
+                    Err(diag) => diagnostics.push(*diag),
                 }
             }
             "derive_fn" => {
