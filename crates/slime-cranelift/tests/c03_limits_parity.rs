@@ -623,11 +623,20 @@ fn round2_table_insert_columns_push_reserve_rollback_drop_and_snapshot_budget() 
         jit.call_by_name("insert_n", vec![Value::U32(1000)]),
         Err(CraneliftError::Trap { code: TrapCode::OutOfMemory, .. })
     ));
+    let ins_used = jit.memory_budget_stats().used_bytes;
+    assert!(ins_used > 0 && ins_used <= 128);
+    jit.leave_memory_scope(tok);
+
+    // Separate session so trapped insert_n's live buffer does not mask col_push_n charging.
+    let mut jit_col = LiveSession::new(m.clone(), JitOptions::default()).expect("jit_col");
+    let ctok = jit_col.enter_memory_scope(128);
     assert!(matches!(
-        jit.call_by_name("col_push_n", vec![Value::U32(1000)]),
+        jit_col.call_by_name("col_push_n", vec![Value::U32(1000)]),
         Err(CraneliftError::Trap { code: TrapCode::OutOfMemory, .. })
     ));
-    jit.leave_memory_scope(tok);
+    let col_used = jit_col.memory_budget_stats().used_bytes;
+    assert!(col_used > 0 && col_used <= 128);
+    jit_col.leave_memory_scope(ctok);
 
     // Failed TableNew(u32::MAX) must roll back budget on both VM and Cranelift.
     let mut vm = Vm::with_config(&m, VmConfig::default());
@@ -640,32 +649,33 @@ fn round2_table_insert_columns_push_reserve_rollback_drop_and_snapshot_budget() 
     assert_eq!(vm.reserved_bytes(), 0);
     vm.leave_memory_scope(vtok);
 
-    let jtok = jit.enter_memory_scope(u64::MAX - 1);
+    let mut jit_dt = LiveSession::new(m.clone(), JitOptions::default()).expect("jit_dt");
+    let jtok = jit_dt.enter_memory_scope(u64::MAX - 1);
     assert!(matches!(
-        jit.call_by_name("alloc_drop_table", vec![Value::U32(u32::MAX)]),
+        jit_dt.call_by_name("alloc_drop_table", vec![Value::U32(u32::MAX)]),
         Err(CraneliftError::Trap { code: TrapCode::OutOfMemory, .. })
     ));
-    assert_eq!(jit.memory_budget_stats().used_bytes, 0);
-    jit.leave_memory_scope(jtok);
+    assert_eq!(jit_dt.memory_budget_stats().used_bytes, 0);
+    jit_dt.leave_memory_scope(jtok);
 
     // Repeated alloc+drop within a 4096 B scope must release memory on Drop.
-    let jtok2 = jit.enter_memory_scope(4096);
+    let jtok2 = jit_dt.enter_memory_scope(4096);
     for _ in 0..10 {
         assert_eq!(
-            jit.call_by_name("alloc_drop_table", vec![Value::U32(32)]).expect("alloc drop"),
+            jit_dt.call_by_name("alloc_drop_table", vec![Value::U32(32)]).expect("alloc drop"),
             Value::U32(0)
         );
     }
-    assert_eq!(jit.memory_budget_stats().used_bytes, 0);
-    jit.leave_memory_scope(jtok2);
+    assert_eq!(jit_dt.memory_budget_stats().used_bytes, 0);
+    jit_dt.leave_memory_scope(jtok2);
 
     // Columns reserve doubling from 100 -> 200 u64s (1600 B) must fail inside 1200 B scope.
-    let jtok3 = jit.enter_memory_scope(1200);
+    let jtok3 = jit_dt.enter_memory_scope(1200);
     assert!(matches!(
-        jit.call_by_name("col_reserve_double", vec![]),
+        jit_dt.call_by_name("col_reserve_double", vec![]),
         Err(CraneliftError::Trap { code: TrapCode::OutOfMemory, .. })
     ));
-    jit.leave_memory_scope(jtok3);
+    jit_dt.leave_memory_scope(jtok3);
 
     // VM snapshot restore must preserve active memory limit and used bytes.
     let vtok2 = vm.enter_memory_scope(64);

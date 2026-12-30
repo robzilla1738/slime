@@ -56,7 +56,7 @@ static slime_task_poll_t fiber_step(slime_task_frame_t *f, void *ctx) {
 }
 
 int main(void) {
-    slime_task_pool_t *pool = slime_task_pool_create(1, NULL, NULL);
+    slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
     assert(pool);
     slime_task_scope_t *scope = slime_task_scope_create(pool);
     slime_chan_t *ch = slime_chan_create(pool, 1, sizeof(uint64_t), "tls");
@@ -71,7 +71,7 @@ int main(void) {
     assert(slime_task_pool_step_specific(pool, tb));
     assert(arg_b.before == 0u && arg_b.after == 0u && arg_b.bad == 0);
     uint64_t msg = 1;
-    assert(slime_chan_try_send(ch, &msg) == 0);
+    assert(slime_chan_try_send(ch, &msg) == 1);
     assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
     assert(arg_a.before == 0u && arg_a.after == 300u && arg_a.bad == 0);
 

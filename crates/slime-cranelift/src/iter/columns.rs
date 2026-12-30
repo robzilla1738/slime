@@ -396,7 +396,7 @@ pub(crate) extern "C" fn rt_columns_reserve(
             can_st = cols.invalidate_bufs(&mut host.shadow, &module, RetireReason::Realloc);
             cols.instance.reserve(additional)
         });
-        let did_alloc = matches!(res, Ok(true)) && can_st == 0;
+        let did_alloc = matches!(res, Ok(true));
         if did_alloc {
             cols.charged_bytes = cols.charged_bytes.saturating_add(charged);
         } else {
@@ -490,7 +490,7 @@ pub(crate) extern "C" fn rt_columns_push(
             can_st = cols.invalidate_bufs(&mut host.shadow, &module, RetireReason::Realloc);
             cols.instance.push(val)
         });
-        let did_alloc = matches!(res, Ok(true)) && can_st == 0;
+        let did_alloc = matches!(res, Ok(true));
         if did_alloc {
             cols.charged_bytes = cols.charged_bytes.saturating_add(charged);
         } else {
