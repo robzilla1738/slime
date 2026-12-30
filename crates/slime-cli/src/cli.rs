@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn dispatch_help_matches_generated_text() {
-        assert_eq!(usage_for("run").expect("run usage").lines().next(), Some("slime run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|native] [--jit-verify] [--json]"));
+        assert_eq!(usage_for("run").expect("run usage").lines().next(), Some("slime run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|tiered|native] [--jit-verify] [--json]"));
         assert!(dispatch(&["--help".into()]).is_ok());
         assert!(dispatch(&["no-such-command".into()]).err().is_some_and(|e| e.exit_code() == 2));
     }
