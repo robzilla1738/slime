@@ -707,6 +707,26 @@
     "docs/v0.1.0/evidence/orders/X04",
     "packages/mobile_core"
    ]
+  },
+  "X10": {
+   "agent": "x10-builder",
+   "branch": "v0.1.0/work/X10-use-slime-as-an-embedded-extension-langu",
+   "commit": "961a912b4183283de8669a167b0561846e181b05",
+   "evidence": "docs/v0.1.0/evidence/orders/X10/README.md",
+   "returned": "PR #181 (961a912b) static audit returned: 10 concrete P0/P1 defects (hot_replace state/taint/cancel/record leaks; drive_park + Drop cleanup hang bypassing fuel/cancel; cross-instance ExecBudget reset; stdout memory bypass + pre-grant slice copy; native SHA-256/dlopen-before-verify/load_instance(Native); non-end-to-end Wasm 10-plugin demo + no slow Wasm hostile; emit_plugin_host_mjs import/replace/maxPages gaps; version Rust code injection + compat gaps; contains_secrets error leak; serial <5ns bench + cargo --offline).",
+   "since": "2026-12-30T21:30:40Z",
+   "submitted": "2026-12-30T23:16:43Z",
+   "until": "2026-12-31T11:20:23Z",
+   "writes": [
+    "apps/plugin_editor_demo",
+    "crates/slime-interop/src/lib.rs",
+    "crates/slime-interop/src/plugin_host.rs",
+    "crates/slime-interop/tests/x10_plugin_host.rs",
+    "crates/slime-vm/src/embed",
+    "crates/slime-vm/src/lib.rs",
+    "crates/slime-vm/tests/x10_embed_host.rs",
+    "docs/v0.1.0/evidence/orders/X10"
+   ]
   }
  },
  "held": {},
@@ -1030,24 +1050,5 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {
-  "X10": {
-   "agent": "x10-builder",
-   "branch": "v0.1.0/work/X10-use-slime-as-an-embedded-extension-langu",
-   "commit": "961a912b4183283de8669a167b0561846e181b05",
-   "evidence": "docs/v0.1.0/evidence/orders/X10/README.md",
-   "since": "2026-12-30T21:30:40Z",
-   "submitted": "2026-12-30T23:16:43Z",
-   "writes": [
-    "apps/plugin_editor_demo",
-    "crates/slime-interop/src/lib.rs",
-    "crates/slime-interop/src/plugin_host.rs",
-    "crates/slime-interop/tests/x10_plugin_host.rs",
-    "crates/slime-vm/src/embed",
-    "crates/slime-vm/src/lib.rs",
-    "crates/slime-vm/tests/x10_embed_host.rs",
-    "docs/v0.1.0/evidence/orders/X10"
-   ]
-  }
- }
+ "review": {}
 }
