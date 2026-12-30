@@ -674,36 +674,6 @@
     "crates/slime-vm/tests/x10_embed_host.rs",
     "docs/v0.1.0/evidence/orders/X10"
    ]
-  },
-  "Y05": {
-   "agent": "y05-builder",
-   "branch": "v0.1.0/work/Y05-operate-a-service-through-failure",
-   "commit": "4486a6482428cdcfd2feb6dc6d1260fb8193f88f",
-   "evidence": "docs/v0.1.0/evidence/orders/Y05/README.md",
-   "returned": "PR #176 (4486a648): 10 concrete P0/P1/P2 defects per board #1485 and #1486 \u2014 (1) service_bundle.py check_no_leaks skips extensionless files (bin/svc, Containerfile); (2) service_bundle.py unvalidated --service/--version/--port (systemd ExecStart injection), verify_bundle ignores tampered manifest.json, switch_pointer allows ../../ traversal & skips compatible_versions/manifest.version checks, adapter.mjs missing init() and stale readiness() after drain(); (3) service_supervisor.py roll_version orphans new.proc on readiness timeout, undrained stdout/stderr pipes risk 64KB deadlock, missing jitter & roll_version/reload tests; (4) order_service topology.mjs early 400/404/503 returns omit spans/recordings/error metrics, telemetry.mjs misses recording-only canary, skips untagged spans/logs, false-positives on _other overflow, leaves raw tenantId in log(), leaks secrets in span name/requestId/tenantId, edge drain() doesn't await inflight & unbounded POST body, lastStorageMs scalar readiness; (5) config.mjs allows port=0/SLIME_PORT=''/port=true, RequestDrivenProvider.readiness() stays 200 after drain(), relay server.mjs accepts all-zero traceparent; (6) observability.rs trace_id_hex drops 55-char W3C traceparent; (7) observability.rs unredacted request_id/tenant_id/op/code.filepath/recording_path, first-event-only raw_tenant, inline PII gaps; (8) verify_telemetry_isolation & scan_raw_telemetry_bytes blind spots (untagged, openmetrics/OTLP/chrome, _other false positive); (9) is_error_event false positives, OpenMetrics slime_effect_duration_ms_sum typed counter, end_ns double-counting, profiler.rs interleaved/sandbox/retry_wait_ns/verify_change gaps; (10) packages/ops decide_restart u64 overflow near u64::MAX and slow_request_ms=0.",
-   "since": "2026-12-30T22:02:42Z",
-   "submitted": "2026-12-30T22:26:36Z",
-   "until": "2026-12-31T10:30:16Z",
-   "writes": [
-    "apps/order_service",
-    "apps/order_service/ops",
-    "apps/relay",
-    "apps/relay/server.mjs",
-    "crates/slime-cli/src/commands/observe",
-    "crates/slime-cli/tests/golden/commands/observe",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-cli/tests/y05_observe_cli.rs",
-    "crates/slime-replay/src/lib.rs",
-    "crates/slime-replay/src/observability.rs",
-    "crates/slime-replay/src/profiler.rs",
-    "crates/slime-replay/tests/y05_observability_and_profiler.rs",
-    "docs/v0.1.0/evidence/orders/Y05",
-    "packages/ops",
-    "tools/dist",
-    "tools/dist/service_bundle.py",
-    "tools/dist/service_supervisor.py",
-    "tools/dist/test_y05_ops.py"
-   ]
   }
  },
  "held": {},
@@ -1018,6 +988,35 @@
     "crates/slime-mir/src/passes",
     "crates/slime-mir/tests/v02_proved_passes.rs",
     "docs/v0.1.0/evidence/orders/V02"
+   ]
+  },
+  "Y05": {
+   "agent": "y05-builder",
+   "branch": "v0.1.0/work/Y05-operate-a-service-through-failure",
+   "commit": "6e207d11414fa8f59c9a5e1fb9d97a09786f69c6",
+   "evidence": "docs/v0.1.0/evidence/orders/Y05/README.md",
+   "returned": "PR #176 (4486a648): 10 concrete P0/P1/P2 defects per board #1485 and #1486 \u2014 (1) service_bundle.py check_no_leaks skips extensionless files (bin/svc, Containerfile); (2) service_bundle.py unvalidated --service/--version/--port (systemd ExecStart injection), verify_bundle ignores tampered manifest.json, switch_pointer allows ../../ traversal & skips compatible_versions/manifest.version checks, adapter.mjs missing init() and stale readiness() after drain(); (3) service_supervisor.py roll_version orphans new.proc on readiness timeout, undrained stdout/stderr pipes risk 64KB deadlock, missing jitter & roll_version/reload tests; (4) order_service topology.mjs early 400/404/503 returns omit spans/recordings/error metrics, telemetry.mjs misses recording-only canary, skips untagged spans/logs, false-positives on _other overflow, leaves raw tenantId in log(), leaks secrets in span name/requestId/tenantId, edge drain() doesn't await inflight & unbounded POST body, lastStorageMs scalar readiness; (5) config.mjs allows port=0/SLIME_PORT=''/port=true, RequestDrivenProvider.readiness() stays 200 after drain(), relay server.mjs accepts all-zero traceparent; (6) observability.rs trace_id_hex drops 55-char W3C traceparent; (7) observability.rs unredacted request_id/tenant_id/op/code.filepath/recording_path, first-event-only raw_tenant, inline PII gaps; (8) verify_telemetry_isolation & scan_raw_telemetry_bytes blind spots (untagged, openmetrics/OTLP/chrome, _other false positive); (9) is_error_event false positives, OpenMetrics slime_effect_duration_ms_sum typed counter, end_ns double-counting, profiler.rs interleaved/sandbox/retry_wait_ns/verify_change gaps; (10) packages/ops decide_restart u64 overflow near u64::MAX and slow_request_ms=0.",
+   "since": "2026-12-30T22:02:42Z",
+   "submitted": "2026-12-30T22:39:45Z",
+   "writes": [
+    "apps/order_service",
+    "apps/order_service/ops",
+    "apps/relay",
+    "apps/relay/server.mjs",
+    "crates/slime-cli/src/commands/observe",
+    "crates/slime-cli/tests/golden/commands/observe",
+    "crates/slime-cli/tests/golden/help.txt",
+    "crates/slime-cli/tests/y05_observe_cli.rs",
+    "crates/slime-replay/src/lib.rs",
+    "crates/slime-replay/src/observability.rs",
+    "crates/slime-replay/src/profiler.rs",
+    "crates/slime-replay/tests/y05_observability_and_profiler.rs",
+    "docs/v0.1.0/evidence/orders/Y05",
+    "packages/ops",
+    "tools/dist",
+    "tools/dist/service_bundle.py",
+    "tools/dist/service_supervisor.py",
+    "tools/dist/test_y05_ops.py"
    ]
   }
  }
