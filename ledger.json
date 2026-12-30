@@ -625,21 +625,6 @@
     "tools/redteam"
    ]
   },
-  "S07": {
-   "agent": "s07-builder",
-   "branch": "v0.1.0/work/S07-make-task-composition-natural",
-   "since": "2026-12-30T15:50:49Z",
-   "until": "2026-12-31T04:02:36Z",
-   "writes": [
-    "crates/slime-check/src/t12.rs",
-    "crates/slime-cranelift/src/conc/scope.rs",
-    "crates/slime-lower/src/conc/env.rs",
-    "crates/slime-lower/src/conc/par.rs",
-    "crates/slime-mir/src/passes/verify/mod.rs",
-    "crates/slime-tasks",
-    "docs/v0.1.0/evidence/orders/S07"
-   ]
-  },
   "T02": {
    "agent": "t02-builder",
    "branch": "v0.1.0/work/T02-keep-recording-fast-and-complete",
@@ -909,6 +894,23 @@
    "writes": [
     "docs/v0.1.0/evidence/orders/D09/README.md",
     "packages/media"
+   ]
+  },
+  "S07": {
+   "agent": "s07-builder",
+   "branch": "v0.1.0/work/S07-make-task-composition-natural",
+   "commit": "c4611cbc6871c1d0695ff3fb9de45c4fee4a6298",
+   "evidence": "docs/v0.1.0/evidence/orders/S07/README.md",
+   "since": "2026-12-30T15:50:49Z",
+   "submitted": "2026-12-30T16:23:34Z",
+   "writes": [
+    "crates/slime-check/src/t12.rs",
+    "crates/slime-cranelift/src/conc/scope.rs",
+    "crates/slime-lower/src/conc/env.rs",
+    "crates/slime-lower/src/conc/par.rs",
+    "crates/slime-mir/src/passes/verify/mod.rs",
+    "crates/slime-tasks",
+    "docs/v0.1.0/evidence/orders/S07"
    ]
   },
   "W04": {
