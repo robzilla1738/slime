@@ -1,6 +1,6 @@
 # Slime Quick Reference
 
-Use `slime explain <code>` (or the browser playground Diagnostics pane, or VS Code `Slime: Explain Error Code or Topic`) for exact offline recovery guidance on all 149 compiler error codes.
+Use `slime explain <code>` (or the browser playground Diagnostics pane, or VS Code `Slime: Explain Error Code or Topic`) for exact offline recovery guidance on the 149 cataloged compiler error codes and language/stdlib topics (14 additional compiler error codes are tracked separately as uncataloged).
 
 ## Core language
 
@@ -53,6 +53,6 @@ test "edition 0.5 formatting" {
 
 ## Standard library modules (`std.*`)
 
-`std.math`, `std.io`, `std.utf8`, `std.json`, `std.csv`, `std.color`, `std.collections`, `std.audio`, `std.physics2d`, `std.ui`, `std.verify`.
+`std.a11y`, `std.assets`, `std.audio`, `std.cli`, `std.collections`, `std.color`, `std.csv`, `std.http`, `std.io`, `std.iter`, `std.json`, `std.map`, `std.math`, `std.option`, `std.physics2d`, `std.rand`, `std.render`, `std.result`, `std.rpc`, `std.serde`, `std.set`, `std.sim`, `std.sql`, `std.store`, `std.str`, `std.ui`, `std.utf8`, `std.vec`, `std.verify`, `std.wire`, `std.ws`.
 
 See also: `docs/spec/` (full language specification) and `skills/slime/SKILL.md` (agent guide).

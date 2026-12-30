@@ -283,7 +283,7 @@ async function activate(context) {
     const onboarding = require("./onboarding");
     const command = vscode.workspace.getConfiguration("slime").get("cli.path", "slime");
     const wsDir = vscode.workspace.workspaceFolders?.[0]?.uri?.fsPath;
-    const loaded = onboarding.loadCatalog(wsDir);
+    const loaded = onboarding.loadCatalog(wsDir, command);
     const items = (loaded?.catalog?.starters || [
       { id: "app", label: "Starter: App", summary: "Minimal native/web app with tests." },
       { id: "game", label: "Starter: Game (CPU+GPU)", summary: "SoA table<Particle>, @gpu shaders, @step." },
@@ -310,8 +310,9 @@ async function activate(context) {
   context.subscriptions.push(vscode.commands.registerCommand("slime.openExample", async () => {
     if (!vscode.workspace.isTrusted) return;
     const onboarding = require("./onboarding");
+    const command = vscode.workspace.getConfiguration("slime").get("cli.path", "slime");
     const wsDir = vscode.workspace.workspaceFolders?.[0]?.uri?.fsPath;
-    const loaded = onboarding.loadCatalog(wsDir);
+    const loaded = onboarding.loadCatalog(wsDir, command);
     if (!loaded) {
       return vscode.window.showWarningMessage("Could not locate onboarding/catalog.json in workspace or extension.");
     }

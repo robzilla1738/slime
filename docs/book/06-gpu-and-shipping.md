@@ -48,8 +48,8 @@ Host effects are forbidden inside `@gpu` functions (`E_GPU_EFFECT` / `E0315` / `
 ```sh
 slime new my_game --template game
 slime build my_game --target web --release --emit-shaders --out dist_web
-slime build my_game/main.slime --target native --release --out dist_native
-slime size dist_web/main.wasm --ledger
+slime build my_game --target native --window --release --out dist_native
+slime size dist_web/my_game.wasm --ledger
 slime package my_game --format app --out dist_pkg       # macOS
 slime package my_game --format appdir --out dist_pkg    # Linux
 ```
@@ -58,4 +58,4 @@ Standalone native binaries require no Slime runtime installation on the target m
 
 ## Exercise
 
-Scaffold `my_lib` with `slime new my_lib --template lib`, build it with `slime build my_lib --lib --target web --release --out dist_lib`, and inspect the emitted `.wasm`, `.d.ts`, and `.mjs` files plus `slime size dist_lib/lib.wasm --ledger`.
+Scaffold `my_lib` with `slime new my_lib --template lib`, build it with `slime build my_lib --lib --target web --release --out dist_lib`, and inspect the emitted `.wasm`, `.d.ts`, and `.mjs` files plus `slime size dist_lib/my_lib.wasm --ledger`.

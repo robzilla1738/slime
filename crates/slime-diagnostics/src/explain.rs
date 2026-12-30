@@ -261,3 +261,272 @@ pub const ERROR_CATALOG: &[ErrorExplanation] = &[
     ErrorExplanation { code: "E_WORLD_INVALID", phase: "mir/verify", kind: ExampleKind::Internal, summary: "`@world` struct violates closed serializable world rules.", fix: "Ensure all reachable fields are `@copy`, owned containers, `table<T>`, `columns<T>`, or `Id<T>` with no pointers/views.", failing: "@world struct W { raw: fn() -> i32 }", fixed: "@world struct W { tick: i32 }" },
     ErrorExplanation { code: "E_WRONG_TABLE_HANDLE", phase: "mir/verify", kind: ExampleKind::Internal, summary: "`Id<T>` handle used with a table of a different element type.", fix: "Use an `Id<T>` belonging to the exact same `table<T>` type.", failing: "ta.get(id_from_tb)", fixed: "ta.get(id_from_ta)" },
 ];
+
+
+/// Structured offline documentation entry for a language or standard-library topic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TopicEntry {
+    /// Canonical lowercase topic name.
+    pub name: &'static str,
+    /// Alternate lookup names accepted by `find_topic_explanation`.
+    pub aliases: &'static [&'static str],
+    /// One-line summary.
+    pub summary: &'static str,
+    /// Full offline guide body.
+    pub body: &'static str,
+}
+
+/// Looks up a language or stdlib topic case-insensitively (normalizing `-` to `_` and `/` to `.`).
+pub fn find_topic_explanation(query: &str) -> Option<&'static TopicEntry> {
+    let normalized = query.trim().to_ascii_lowercase().replace('-', "_").replace('/', ".");
+    TOPICS
+        .iter()
+        .find(|t| t.name == normalized || t.aliases.iter().any(|a| *a == normalized))
+}
+
+/// Renders one documentation topic in canonical schema-v1 JSON.
+pub fn render_topic_explanation_json(t: &TopicEntry) -> String {
+    let mut out = String::from(r#"{"schema_version":1,"kind":"topic","topic":"#);
+    write_json_str(&mut out, t.name);
+    out.push_str(r#","aliases":["#);
+    for (i, a) in t.aliases.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_json_str(&mut out, a);
+    }
+    out.push_str(r#"],"summary":"#);
+    write_json_str(&mut out, t.summary);
+    out.push_str(r#","body":"#);
+    write_json_str(&mut out, t.body);
+    out.push('}');
+    out
+}
+
+/// Renders both error codes and documentation topics in canonical schema-v1 JSON.
+pub fn render_explain_list_json() -> String {
+    let mut out = String::from(r#"{"schema_version":1,"errors":["#);
+    for (i, e) in ERROR_CATALOG.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(r#"{"code":"#);
+        write_json_str(&mut out, e.code);
+        out.push_str(r#","phase":"#);
+        write_json_str(&mut out, e.phase);
+        out.push_str(r#","summary":"#);
+        write_json_str(&mut out, e.summary);
+        out.push('}');
+    }
+    out.push_str(r#"],"topics":["#);
+    for (i, t) in TOPICS.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(r#"{"topic":"#);
+        write_json_str(&mut out, t.name);
+        out.push_str(r#","aliases":["#);
+        for (j, a) in t.aliases.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            write_json_str(&mut out, a);
+        }
+        out.push_str(r#"],"summary":"#);
+        write_json_str(&mut out, t.summary);
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}
+
+/// Shared offline documentation topics for `slime explain` and the browser engine.
+pub const TOPICS: &[TopicEntry] = &[
+    TopicEntry {
+        name: "columns",
+        aliases: &["columns<t>", "soa", "project"],
+        summary: "Handle-free dense SoA `columns<T>` and disjoint column projections.",
+        body: "Use `columns<T>` when you want pure parallel dense `[Field]` arrays + `len` + `capacity` with zero slot map, reverse index, free list, or generation checks.\n\
+               - Construct: `let mut cols = columns.<Particle>.with_capacity(64u32)` or `.new()`.\n\
+               - Mutate/filter: `cols.push(p)`, `cols.try_push(p)` (`@no_alloc`), `cols.retain_mut(|mut p| ...)`, `cols.remove(i)`, `cols.swap_remove(i)`.\n\
+               - Disjoint projections: `cols.project(pos)` returns `columns<Particle, pos>`. Calling `step(mut cols.project(pos), mut cols.project(vel))` compiles cleanly, while overlapping mutable projections fail with `E0404` and accessing an unprojected field fails with `E0306`.\n\
+               - Convert explicitly with `table.into_columns()` and `cols.into_table()` (move-checked `E0407`).\n\
+               - Binds directly to `Gpu.draw_instanced` and `@gpu(compute)` identically to `table<T>`.",
+    },
+    TopicEntry {
+        name: "table",
+        aliases: &["tables", "table<t>", "id"],
+        summary: "Generational SoA `table<T>` with `Id<T>` handles.",
+        body: "Use `table<T>` when entities need stable generational identity (`Id<T>`) across removals and reordering.\n\
+               - Internal layout: dense parallel columns + `slot_map` + reverse index + deterministic free list + table tag.\n\
+               - Operations: `new`, `with_capacity`, `insert`, `try_insert` (`@no_alloc`), `get`, `with_mut`, `remove` (stable), `swap_remove` (O(1)), `retain_mut`, `pair_mut`, `for_each_pair_mut`, `clear`, `stats`, `into_columns`.\n\
+               - Stale or wrong-table handles return `None` from `.get(id)` or trap with `GENERATION` (4) / `WRONG_TABLE` (11).",
+    },
+    TopicEntry {
+        name: "ownership",
+        aliases: &["copy", "move", "raii", "modes"],
+        summary: "Zero-GC value semantics, `@copy`, `mut`/`take` call-site markers, and RAII drops.",
+        body: "Slime has zero GC, zero reference-counting cycles, and zero `'a` lifetime syntax.\n\
+               - Move by default for owning types (`String`, `Vec<T>`, `Map<K, V>`, `Set<T>`, `table<T>`, `columns<T>`).\n\
+               - Opt into POD duplication with `@copy` when every field is `Copy` (`E0401` otherwise).\n\
+               - Parameter modes: `x: T` (read view), `mut x: T` (exclusive inout; call site writes `f(mut x)` or `E0406`), `take x: T` (transfer ownership).\n\
+               - Deterministic MIR RAII drops run in reverse declaration order at scope exit, early `?`/`return`, `break`, or overwrite.",
+    },
+    TopicEntry {
+        name: "exclusivity",
+        aliases: &["borrow", "aliasing", "law_of_exclusivity", "split_at_mut"],
+        summary: "Law of Exclusivity (`E0404`, `E_ALIAS_CONFLICT`) and disjoint access rules.",
+        body: "An exclusive `mut` access cannot overlap any other live read or write to the same place.\n\
+               - Allowed: disjoint struct fields (`step(mut w.players, mut w.bullets)`), disjoint `columns<T>.project(...)` subsets, distinct literal array indices (`a[0]`, `a[2]`), and `pair_mut`/`for_each_pair_mut`.\n\
+               - Rejected: `swap(mut a, mut a)` (`E0404`), overlapping `columns<T>` mutable projections (`E0404`), structural mutation during `for ... in` (`E0403`), and overlapping range loans (`E_ALIAS_CONFLICT`).",
+    },
+    TopicEntry {
+        name: "no_alloc",
+        aliases: &["alloc", "dsp", "realtime"],
+        summary: "Transitive `@no_alloc` static allocation checking for audio, hot loops, and shaders.",
+        body: "Annotating `fn` with `@no_alloc` statically checks its entire transitive call graph for heap allocation (`E_ALLOC_IN_NO_ALLOC`) and unverified indirect calls (`E_INDIRECT_IN_NO_ALLOC`).\n\
+               - Allowed on `table<T>` / `columns<T>`: `try_insert`, `try_push`, `retain_mut`, `pair_mut`, `for_each_pair_mut`.\n\
+               - Rejected: `new`, `with_capacity`, `reserve`, `push`, `insert`, `into_table`, growing `Vec`/`String`/`Map`.\n\
+               - Debug exact call chains with `slime query <file> explain-allocation --fn <NAME>`.",
+    },
+    TopicEntry {
+        name: "gpu",
+        aliases: &["shaders", "naga", "wgsl", "msl", "hlsl", "spirv"],
+        summary: "`@gpu(vertex|fragment|compute)` lowering through Naga to WGSL, SPIR-V, MSL, and HLSL.",
+        body: "Pure `@no_alloc` functions with empty `uses { }` compile via Naga IR to WGSL, SPIR-V, MSL, and HLSL.\n\
+               - Stages: `@gpu(vertex)`, `@gpu(fragment)`, `@gpu(compute)` + `@workgroup_size(x, y, z)`.\n\
+               - Legal types: `bool`, `i32`, `u32`, `f32`, `vec2/3/4*`, `mat2/3/4`, fixed arrays `[T; N]`, legal `@copy` structs, `@storage(read|read_write)` slices, and `@binding(group, slot)` textures/samplers.\n\
+               - No recursion (`E_GPU_RECURSION`), no host effects (`E_GPU_EFFECT`), no `table`/`columns` allocation inside shaders (`E_GPU_ILLEGAL_OP`).\n\
+               - Inspect bindings, pruned columns, and shader sizes with `slime inspect draw <file>` and `slime inspect layout <file> --type <T>`.",
+    },
+    TopicEntry {
+        name: "cartridges",
+        aliases: &["build", "lib", "targets", "web_worklet", "clap", "swift", "rust", "msvc"],
+        summary: "Universal `slime build --lib` engine cartridge targets.",
+        body: "Export functions with `@export` (or `@export(\"c_name\")`) using ABI-safe types (`E0611`).\n\
+               - `--target web`: freestanding `.wasm` + `.wasm.sym` + `.d.ts` + zero-dep `.mjs` loader (+ `--simd128`, `--bundle-html`).\n\
+               - `--target web-worklet`: zero-alloc `@no_alloc` `AudioWorkletProcessor` + `SharedArrayBuffer` SPSC ring (+ `--simd128`).\n\
+               - `--target clap`: single-file CLAP 1.2 DSP plugin bundle (`.clap`, verified `@no_alloc`, optional `slime.hotswap`).\n\
+               - `--target c`: static `.a` + `.h` C11/C++17 header.\n\
+               - `--target swift`: `.xcframework` + `module.modulemap` + safe `.swift` wrapper + `.msl`.\n\
+               - `--target rust`: static `.a` + safe Rust wrapper crate (`#![forbid(unsafe_code)]` caller).\n\
+               - `--target windows-x86_64-msvc`: COFF `.obj`/`.lib` + `.h` + `.hlsl`.",
+    },
+    TopicEntry {
+        name: "errors",
+        aliases: &["result", "option", "try"],
+        summary: "Single error channel: `Result<T, E>`, `Option<T>`, and `?` (no `null` or exceptions).",
+        body: "Slime uses a single value-based error channel with no `null` and no exceptions.\n\
+               - Use `Option<T>` (`Some(v)` / `None`) for absence and `Result<T, E>` (`Ok(v)` / `Err(e)`) for errors.\n\
+               - Postfix `?` propagates `Err`/`None` out of matching functions (or fails `test \"...\"` cleanly).\n\
+               - Integer arithmetic traps on overflow (`OVERFLOW` = 1) in both debug and release; use `.wrapping_*`, `.saturating_*`, or `.checked_*` explicitly.",
+    },
+    TopicEntry {
+        name: "refinements",
+        aliases: &["where", "check"],
+        summary: "Lightweight `where` predicates and `T.check(value)` constructors.",
+        body: "Attach boolean predicates (`E0501`) to struct fields or parameters, e.g. `life: f32 where self >= 0.0`.\n\
+               - Defaults follow `where`: `life: f32 where self >= 0.0 = 1.0`.\n\
+               - Missing static proofs insert runtime checks (`INVALID_REFINEMENT` = 15); validate untrusted inputs with `T.check(val)`.",
+    },
+    TopicEntry {
+        name: "worlds",
+        aliases: &["world", "replay", "tape", "capabilities", "uses", "with"],
+        summary: "Explicit `uses`/`with` capabilities and opt-in `@world` deterministic replay.",
+        body: "Effects (`Gpu`, `Window`, `Input`, `Audio`, `Clock`, `Fs`, `Net`, `Random`) declare `uses { ... }` and are specialized statically via `with { ... } { ... }`.\n\
+               - `@world`, `@params`, `@step`, and `@render` are opt-in and excluded from release binaries that do not use history.\n\
+               - Ticks are strictly 0-based: `state[0]` is initial state, and `inputs[t]` transitions `state[t]` -> `state[t + 1]`.",
+    },
+    TopicEntry {
+        name: "budgets",
+        aliases: &["size", "ledger", "why"],
+        summary: "Decimal byte budgets (`< 1,000,000 B`), `slime size`, and 7-category byte attribution.",
+        body: "Declare `@!budget(binary_kb <= N)` or pass `--budget-bytes N` / `--gzip-budget-bytes N` to `slime build` or `slime size`.\n\
+               - `slime size <bin> --ledger`: decimal byte ledger across WASM/ELF/Mach-O/COFF.\n\
+               - `slime size <bin> --why --source <file> --target native|web`: 7-category attribution aiming for `0 B` unassigned (standalone `.wasm`/`.o`/`.a` artifacts carry no build-profile header, so `profile` is `\"unknown\"` unless debug sections are present on COFF).\n\
+               - `slime size <new> --diff <old>`: before/after raw & gzip section delta.",
+    },
+    TopicEntry {
+        name: "upgrade",
+        aliases: &["upgrade_diff", "migration", "compat"],
+        summary: "Package compatibility checks and v0.2/v0.3 -> v0.4 upgrade audits (`slime upgrade-diff`).",
+        body: "Two modes:\n\
+               - `slime upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]`: diffs public contracts and rechecks consumers (exit `3` on breakage).\n\
+               - `slime upgrade-diff <path> [--baseline OLD.wasm] [--json]`: checks a single v0.2/v0.3 file or package against the current compiler, reports handle-free `columns<T>` candidates, cartridge target opportunities, and optional WASM byte-footprint deltas.",
+    },
+    TopicEntry {
+        name: "std.math",
+        aliases: &["math"],
+        summary: "Pure `@no_alloc`, GPU-compatible math helpers (`std/math.slime`).",
+        body: "Constants: `PI`, `TAU`, `EPSILON`.\n\
+               Functions: `lerp`, `clamp01`, `smoothstep`, `remap`, `wrap_angle`, `aabb_overlaps`, `circle_overlaps`, `mat4_ortho`, `mat4_translate_scale`, plus deterministic PRNG helpers.",
+    },
+    TopicEntry {
+        name: "std.io",
+        aliases: &["io"],
+        summary: "Freestanding `@no_alloc` byte cursors, comparisons, and checked parse/format (`std/io.slime`).",
+        body: "Zero OS/allocator dependencies. Provides `Ord`, `ConvertError`, `NumParseError`, `FmtError`, `StreamError`, `combine_errors`, `cmp_u8`/`cmp_u32`/`cmp_i64`/`cmp_u64`, and checked integer/float parse and format into caller-owned `[u8]` buffers.",
+    },
+    TopicEntry {
+        name: "std.collections",
+        aliases: &["collections"],
+        summary: "Fixed-capacity and allocator-backed collections (`std/collections.slime`).",
+        body: "Provides `@copy` `RingQueue16`, `HeapEntry`, `MinHeap16`, `insertion_sort_stable`, and growable `Deque<T>` with checked non-growing `deque_try_push_back` / `deque_try_push_front` operations.",
+    },
+    TopicEntry {
+        name: "std.audio",
+        aliases: &["audio"],
+        summary: "Real-time `@no_alloc` DSP building blocks (`std/audio.slime`).",
+        body: "Provides `TWO_PI`, `Waveform`, `Oscillator`, `EnvStage`, `Adsr`, `OnePoleLowpass`, and `soft_clip`.",
+    },
+    TopicEntry {
+        name: "std.color",
+        aliases: &["color"],
+        summary: "Pure `@no_alloc`, GPU-compatible color utilities (`std/color.slime`).",
+        body: "Provides `Rgba`, `Hsva`, `rgba_lerp`, `premultiply`, `srgb_to_linear`, `hsv_to_rgba`, and `palette_neon`.",
+    },
+    TopicEntry {
+        name: "std.csv",
+        aliases: &["csv"],
+        summary: "Strict `@no_alloc` streaming and slice CSV parser (`std/csv.slime`).",
+        body: "Provides `CsvConfig`, `CsvError`, `CsvEvent`, `CsvParser`, `feed_csv_chunk`, `finish_csv_events`, and `parse_csv_slice_events`.",
+    },
+    TopicEntry {
+        name: "std.json",
+        aliases: &["json"],
+        summary: "Strict RFC 8259 `@no_alloc` streaming JSON parser (`std/json.slime`).",
+        body: "Bounded depth (`JSON_MAX_HARD_DEPTH = 64`), record, and string limits. Provides `DuplicateKeyPolicy`, `JsonLimits`, `JsonError`, `JsonEvent`, `JsonParser`, and chunk-safe streaming entry points.",
+    },
+    TopicEntry {
+        name: "std.physics2d",
+        aliases: &["physics2d"],
+        summary: "Deterministic `@no_alloc` 2D physics on `table<Body2D>` (`std/physics2d.slime`).",
+        body: "Provides `Body2D`, `integrate_bodies`, `resolve_collisions` (`for_each_pair_mut`), and `bounce_bounds`.",
+    },
+    TopicEntry {
+        name: "std.ui",
+        aliases: &["ui"],
+        summary: "Zero-GC immediate-mode GPU UI layout (`std/ui.slime`).",
+        body: "Emits flat `table<UiQuad>` instances for a single instanced draw call: `Rect`, `Insets`, `UiQuad`, `UiViewport`, `UiState`, `UiCommand`, `split_row`, `split_col`, `button`, `progress_bar`, `slider`, `toggle`.",
+    },
+    TopicEntry {
+        name: "std.utf8",
+        aliases: &["utf8"],
+        summary: "Chunk-safe `@no_alloc` UTF-8 decoder/encoder and escaping (`std/utf8.slime`).",
+        body: "Zero OS/allocator dependencies. Provides `Utf8Policy`, `Utf8Decoder`, `utf8_encoded_len`, `encode_utf8_scalar`, `ByteSliceIter`, and strict JSON/ASCII escape/unescape helpers.",
+    },
+    TopicEntry {
+        name: "std.verify",
+        aliases: &["verify"],
+        summary: "Bounded finite-state model checker executed purely in `slime-vm` (`std/verify.slime`).",
+        body: "States are packed into `u64` values with zero reflection or runtime dependencies.\n\
+               - Types: `SearchStatus` (`Exhausted`, `MaxStatesReached`, `MaxDepthReached`, `Violation`), `ExploreConfig { action_count: u32, max_depth: u32, max_states: u32 }`, `ExploreResult { status, visited_states, explored_edges, max_depth_seen, failing_state, counterexample: Vec<u32> }`, `HistoryOp { op_kind, arg, result, invoke_time, response_time }`, `RefStep { ok, next_state, output }`, `LinearizeResult { linearizable, truncated, checked_states, witness_order: Vec<u32> }`.\n\
+               - `explore(initial: u64, config: ExploreConfig, step: fn(u64, u32) -> Option<u64>, check: fn(u64) -> bool) -> ExploreResult` (BFS shortest counterexample)\n\
+               - `explore_dfs(initial: u64, config: ExploreConfig, step: fn(u64, u32) -> Option<u64>, check: fn(u64) -> bool) -> ExploreResult` (DFS tracking shallowest discovery depth)\n\
+               - `invariant(initial: u64, config: ExploreConfig, step: fn(u64, u32) -> Option<u64>, pred: fn(u64) -> bool) -> ExploreResult`\n\
+               - `invariant_transition(initial: u64, config: ExploreConfig, step: fn(u64, u32) -> Option<u64>, transition_ok: fn(u64, u32, u64) -> bool) -> ExploreResult`\n\
+               - `linearizable(initial_ref: u64, ops: [HistoryOp], max_states: u32, ref_step: fn(u64, u32, i32) -> RefStep) -> LinearizeResult` (Wing-Gong up to 64 ops; check `truncated` before trusting `false`).\n\
+               - Return `Some(next_state)` from `step(state, action)` when enabled or `None` when disabled.\n\
+               - Embedded in `slime-wasm`/Playground VFS as `use std.verify.{...}`; for standalone CLI runs, include `std/verify.slime` in your package (note: concatenating the file directly also runs its embedded `test` blocks).",
+    },
+];

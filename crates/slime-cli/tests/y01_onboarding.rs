@@ -152,6 +152,16 @@ fn shared_onboarding_catalog_and_starter_inputs_match_cli() {
             expected_src,
             "CLI starter `{id}` drifted from shared onboarding source `{source_rel}`"
         );
+        let fmt_out = Command::new(slime_bin())
+            .args(["fmt", "--check", generated_dir.join(entry).to_str().expect("utf8")])
+            .output()
+            .expect("slime fmt --check");
+        assert!(
+            fmt_out.status.success(),
+            "starter `{id}` entry is not canonically formatted:\n{}{}",
+            String::from_utf8_lossy(&fmt_out.stdout),
+            String::from_utf8_lossy(&fmt_out.stderr)
+        );
 
         let inputs = starter
             .get("inputs")
@@ -288,4 +298,31 @@ fn beginner_book_rust_blood_guides_and_reference_are_checked_in_ci() {
         repo.join("tools/build_book.mjs").is_file(),
         "missing tools/build_book.mjs static offline HTML renderer"
     );
+    let ch1 = fs::read_to_string(repo.join("docs/book/01-first-project.md")).expect("ch1");
+    assert!(
+        !ch1.contains("exits with status `35`"),
+        "01-first-project.md must note stdout 35 / exit 0"
+    );
+    let ch6 = fs::read_to_string(repo.join("docs/book/06-gpu-and-shipping.md")).expect("ch6");
+    assert!(!ch6.contains("dist_web/main.wasm"), "06 must reference my_game.wasm");
+    assert!(!ch6.contains("dist_lib/lib.wasm"), "06 must reference my_lib.wasm");
+    assert!(
+        !ch6.contains("my_game/main.slime --target native --release"),
+        "06 must build my_game with --window"
+    );
+    let ref_md = fs::read_to_string(repo.join("docs/book/reference.md")).expect("reference.md");
+    assert!(
+        !ref_md.contains("all 149 compiler error codes"),
+        "reference.md must disclose uncataloged codes"
+    );
+    for entry in fs::read_dir(repo.join("std")).expect("read std/") {
+        let p = entry.expect("std entry").path();
+        if p.extension().and_then(|e| e.to_str()) == Some("slime") {
+            let mod_name = p.file_stem().and_then(|s| s.to_str()).expect("stem");
+            assert!(
+                ref_md.contains(&format!("`std.{mod_name}`")),
+                "reference.md missing std.{mod_name}"
+            );
+        }
+    }
 }

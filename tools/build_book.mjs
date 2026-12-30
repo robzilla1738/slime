@@ -114,6 +114,15 @@ function renderMarkdown(md) {
       out.push(`<ul>${items.join("")}</ul>`);
       continue;
     }
+    if (/^\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\d+\.\s+/.test(lines[i])) {
+        items.push(`<li>${inline(lines[i].replace(/^\d+\.\s+/, ""))}</li>`);
+        i++;
+      }
+      out.push(`<ol>${items.join("")}</ol>`);
+      continue;
+    }
     if (line.startsWith("> ")) {
       const quote = [];
       while (i < lines.length && lines[i].startsWith("> ")) {
@@ -124,7 +133,7 @@ function renderMarkdown(md) {
       continue;
     }
     const para = [];
-    while (i < lines.length && lines[i].trim() !== "" && !lines[i].startsWith("```") && !lines[i].startsWith("#") && !/^[-*]\s+/.test(lines[i]) && !/^\|.+\|$/.test(lines[i]) && !lines[i].startsWith("> ")) {
+    while (i < lines.length && lines[i].trim() !== "" && !lines[i].startsWith("```") && !lines[i].startsWith("#") && !/^[-*]\s+/.test(lines[i]) && !/^\d+\.\s+/.test(lines[i]) && !/^\|.+\|$/.test(lines[i]) && !lines[i].startsWith("> ")) {
       para.push(inline(lines[i].trim()));
       i++;
     }

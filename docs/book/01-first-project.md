@@ -55,4 +55,4 @@ slime package . --format appdir --out dist    # Linux
 
 ## Exercise
 
-Change `add_scaled` so `add_scaled(3, 4, 5)` returns `35`, update the `test` block to assert `35`, run `slime test . --offline`, and confirm `./dist/hello_slime` exits with status `35` after rebuilding.
+Change `add_scaled` so `add_scaled(3, 4, 5)` returns `35`, update `main` to call `add_scaled(3, 4, 5)` and the `test` block to assert `35`, run `slime test . --offline`, and confirm `./dist/hello_slime` prints `35` (and exits with status `0`) after rebuilding.

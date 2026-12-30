@@ -15,8 +15,9 @@ pub use diagnostic::{
     Diagnostic, DiagnosticBag, ErrorCode, Label, LabelStyle, Severity, Suggestion,
 };
 pub use explain::{
-    find_error_explanation, render_error_catalog_list_json, render_error_explanation_json,
-    ErrorExplanation, ExampleKind, ERROR_CATALOG,
+    find_error_explanation, find_topic_explanation, render_error_catalog_list_json,
+    render_error_explanation_json, render_explain_list_json, render_topic_explanation_json,
+    ErrorExplanation, ExampleKind, TopicEntry, ERROR_CATALOG, TOPICS,
 };
 pub use fix::{
     apply_non_overlapping_edits, levenshtein, nearest_match, skip_non_code,

@@ -165,7 +165,12 @@ fn valid_project_name(name: &str) -> Result<String, String> {
 
 fn valid_rel_path(path: &str) -> Result<String, String> {
     let clean = path.trim();
-    if clean.is_empty() || clean.starts_with('/') || clean.contains('\\') || clean.contains('\0') {
+    if clean.is_empty()
+        || clean.starts_with('/')
+        || clean
+            .chars()
+            .any(|c| matches!(c, '\\' | '"' | '\0' | '\r' | '\n'))
+    {
         return Err(format!("invalid relative path `{path}`"));
     }
     for seg in clean.split('/') {
@@ -174,6 +179,14 @@ fn valid_rel_path(path: &str) -> Result<String, String> {
         }
     }
     Ok(clean.to_owned())
+}
+
+fn valid_semver_field(version: &str) -> bool {
+    let trimmed = version.trim();
+    !trimmed.is_empty()
+        && !version
+            .chars()
+            .any(|c| matches!(c, '"' | '\\' | '\0' | '\r' | '\n'))
 }
 
 fn ignored_for_hash(rel: &str) -> bool {
@@ -204,6 +217,16 @@ fn collect_caps_from_items(items: &[Item], out: &mut BTreeSet<String>) {
                     record_fn(sub, out);
                 }
             }
+            ItemKind::Trait(tr) => {
+                for sub in &tr.items {
+                    record_fn(sub, out);
+                }
+            }
+            ItemKind::Extern(ext) => {
+                for sub in &ext.items {
+                    record_fn(sub, out);
+                }
+            }
             ItemKind::Mod(m) => {
                 if let Some(sub) = &m.body {
                     collect_caps_from_items(sub, out);
@@ -212,6 +235,82 @@ fn collect_caps_from_items(items: &[Item], out: &mut BTreeSet<String>) {
             _ => {}
         }
     }
+}
+
+fn resolve_local_module_path(
+    files: &BTreeMap<String, String>,
+    current_rel: &str,
+    segments: &[String],
+) -> Option<String> {
+    if segments.is_empty() || segments[0] == "std" {
+        return None;
+    }
+    let rel = segments.join("/");
+    let mut candidates = vec![format!("{rel}.slime"), format!("{rel}/mod.slime")];
+    if let Some((parent, _)) = current_rel.rsplit_once('/') {
+        candidates.push(format!("{parent}/{rel}.slime"));
+        candidates.push(format!("{parent}/{rel}/mod.slime"));
+    }
+    candidates.into_iter().find(|c| files.contains_key(c))
+}
+
+fn collect_reachable_refs(
+    items: &[Item],
+    files: &BTreeMap<String, String>,
+    current_rel: &str,
+    queue: &mut Vec<String>,
+) {
+    for item in items {
+        match &item.kind {
+            ItemKind::Mod(m) => {
+                if let Some(sub) = &m.body {
+                    collect_reachable_refs(sub, files, current_rel, queue);
+                } else {
+                    let segs = [m.name.name.clone()];
+                    if let Some(target) = resolve_local_module_path(files, current_rel, &segs) {
+                        queue.push(target);
+                    }
+                }
+            }
+            ItemKind::Use(u) => {
+                let segs: Vec<String> = u.path.segments.iter().map(|s| s.ident.name.clone()).collect();
+                if let Some(target) = resolve_local_module_path(files, current_rel, &segs) {
+                    queue.push(target);
+                } else if segs.len() > 1 {
+                    if let Some(target) =
+                        resolve_local_module_path(files, current_rel, &segs[..segs.len() - 1])
+                    {
+                        queue.push(target);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_reachable_package_caps(
+    entry: &str,
+    files: &BTreeMap<String, String>,
+    edition: Edition,
+) -> BTreeSet<String> {
+    let mut caps = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut queue = vec![entry.to_owned()];
+    let mut sm = slime_diagnostics::SourceMap::new();
+    while let Some(rel) = queue.pop() {
+        if !visited.insert(rel.clone()) || ignored_for_hash(&rel) || !rel.ends_with(".slime") {
+            continue;
+        }
+        let Some(content) = files.get(&rel) else {
+            continue;
+        };
+        let fid = sm.add_file(&rel, content);
+        let parsed = parse_with_edition(fid, content, edition);
+        collect_caps_from_items(&parsed.module.items, &mut caps);
+        collect_reachable_refs(&parsed.module.items, files, &rel, &mut queue);
+    }
+    caps
 }
 
 fn escape_toml(s: &str) -> String {
@@ -256,7 +355,7 @@ pub fn export_project_json(req_json: &str) -> (bool, String) {
         .get("version")
         .and_then(JsonValue::as_str)
         .unwrap_or("0.1.0");
-    if version.trim().is_empty() || version.contains('"') || version.contains('\n') {
+    if !valid_semver_field(version) {
         return error_response("invalid semantic version");
     }
     let edition_str = obj
@@ -301,20 +400,15 @@ pub fn export_project_json(req_json: &str) -> (bool, String) {
     }
 
     let manifest = format!(
-        "[package]\nname = \"{}\"\nversion = \"{version}\"\nedition = \"{edition_str}\"\nentry = \"{entry}\"\n",
-        escape_toml(&name)
+        "[package]\nname = \"{}\"\nversion = \"{}\"\nedition = \"{}\"\nentry = \"{}\"\n",
+        escape_toml(&name),
+        escape_toml(version),
+        escape_toml(edition_str),
+        escape_toml(&entry)
     );
     let sha256 = hash_package_files(&manifest, &files);
 
-    let mut caps = BTreeSet::new();
-    let mut sm = slime_diagnostics::SourceMap::new();
-    for (rel, content) in &files {
-        if rel.ends_with(".slime") && !ignored_for_hash(rel) {
-            let fid = sm.add_file(rel, content);
-            let parsed = parse_with_edition(fid, content, edition);
-            collect_caps_from_items(&parsed.module.items, &mut caps);
-        }
-    }
+    let caps = collect_reachable_package_caps(&entry, &files, edition);
 
     let mut lock_toml = format!(
         "# Auto-generated by slime-pkg. Do not edit manually.\n\
@@ -325,12 +419,13 @@ pub fn export_project_json(req_json: &str) -> (bool, String) {
          type_projection_version = {TYPE_PROJECTION_VERSION}\n\n\
          [[package]]\n\
          name = \"{}\"\n\
-         version = \"{version}\"\n\
+         version = \"{}\"\n\
          source = \"sha256:{sha256}\"\n\
          sha256 = \"{sha256}\"\n\
          dependencies = []\n",
         escape_toml(TOOLCHAIN_VERSION),
-        escape_toml(&name)
+        escape_toml(&name),
+        escape_toml(version)
     );
     if !caps.is_empty() {
         let cap_list: Vec<String> = caps.iter().map(|c| format!("\"{}\"", escape_toml(c))).collect();
@@ -405,5 +500,48 @@ mod tests {
             hasher.update(&data);
             assert_eq!(hasher.finalize_hex().len(), 64);
         }
+    }
+
+    #[test]
+    fn export_rejects_toml_injection_and_matches_pkg_capability_rules() {
+        let bad_entry = r#"{"name":"p","entry":"a\".slime","source":"pub fn main() -> i32 { 0 }"}"#;
+        let (ok, msg) = export_project_json(bad_entry);
+        assert!(!ok, "expected quoted entry rejection: {msg}");
+
+        let bad_ver = "{\"name\":\"p\",\"version\":\"0.1.0\\r\\nevil=1\",\"source\":\"pub fn main() -> i32 { 0 }\"}";
+        let (ok, msg) = export_project_json(bad_ver);
+        assert!(!ok, "expected CR/LF version rejection: {msg}");
+
+        let trait_req = r#"{"name":"p","entry":"main.slime","source":"pub trait Tick { fn now(self) -> f32 uses { Clock } }\npub fn main() -> i32 { 0 }\n"}"#;
+        let (ok, out) = export_project_json(trait_req);
+        assert!(ok, "trait export failed: {out}");
+        assert!(
+            out.contains("capabilities = [\\\"Clock\\\"]"),
+            "missing trait capability: {out}"
+        );
+
+        let ext_req = r#"{"name":"p","entry":"main.slime","source":"extern \"c\" { fn ext_ping() uses { Net } }\npub fn main() -> i32 { 0 }\n"}"#;
+        let (ok, out) = export_project_json(ext_req);
+        assert!(ok, "extern export failed: {out}");
+        assert!(
+            out.contains("capabilities = [\\\"Net\\\"]"),
+            "missing extern capability: {out}"
+        );
+
+        let unused_req = r#"{"name":"p","entry":"main.slime","source":"pub fn main() -> i32 { 0 }\n","files":{"unused_helper.slime":"pub fn r() uses { Fs } {}\n"}}"#;
+        let (ok, out) = export_project_json(unused_req);
+        assert!(ok, "unused helper export failed: {out}");
+        assert!(
+            !out.contains("capabilities ="),
+            "unused unimported file must not leak Fs into capabilities: {out}"
+        );
+
+        let used_req = r#"{"name":"p","entry":"main.slime","source":"use helper.ping\npub fn main() -> i32 { 0 }\n","files":{"helper.slime":"pub fn ping() uses { Fs } {}\n"}}"#;
+        let (ok, out) = export_project_json(used_req);
+        assert!(ok, "imported helper export failed: {out}");
+        assert!(
+            out.contains("capabilities = [\\\"Fs\\\"]"),
+            "imported helper Fs capability missing: {out}"
+        );
     }
 }

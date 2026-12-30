@@ -1,11 +1,10 @@
 # Y01 · Win the first project — Evidence
 
-**Branch:** `v0.1.0/work/Y01-win-the-first-project`  
-**Base integration:** `27485e45b2c7b8d8a1c83612ab609828fb0b2f4c` (merged cleanly after starting from `feee0976fa654c39e08f3872df3560c0b8f779fd`)  
-**Baseline failing proof commit:** `e1ba32c1ed25dd2593d25c1c1b31c3d25c509858`  
-**Implementation commit:** `a96f2827`  
-**Merged verification commit:** `29a59b6d5417357b5a392a598f8afe377d28c9f5` (HEAD prior to adding this evidence file)  
-**Scorecard rows:** `A01`, `A23`, `A24`, `A25`, `A26` (and raised bar feeding `Q05`)
+- **Branch:** `v0.1.0/work/Y01-win-the-first-project`
+- **Base integration:** `27485e45b2c7b8d8a1c83612ab609828fb0b2f4c` (merged cleanly after starting from `feee0976fa654c39e08f3872df3560c0b8f779fd`)
+- **Baseline failing proof commit:** `e1ba32c1ed25dd2593d25c1c1b31c3d25c509858`
+- **Round 1 commits:** implementation `a96f2827`, merge `29a59b6d`, evidence `f7e6eaf8` (PR #82)
+- **Scorecard rows:** `A01`, `A23`, `A24`, `A25`, `A26` (and raised bar feeding `Q05`)
 
 ## Summary of Changes
 
@@ -153,6 +152,58 @@ Y01 made zero edits to lexer, parser, resolver, checker, or HIR/MIR hot paths; t
 
 - `crates/slime-cli/tests/map_explain_e2e.rs::slime_explain_covers_all_compiler_codes_and_topics` and `slime-cli::explain::tests::catalog_covers_all_compiler_error_codes_and_examples_compile` already failed on untouched `feee0976` for **14 pre-existing uncataloged error codes**: `E0426`, `E_CONTRACT_MISMATCH`, `E_CONTRACT_TARGET`, `E_CONTRACT_UNDERAPPROX`, `E_CONTRACT_VERSION`, `E_GPU`, `E_INCONCLUSIVE_AMBIGUOUS_IDENTITY`, `E_INCONCLUSIVE_BROKEN_CAUSAL_EDGE`, `E_INCONCLUSIVE_CORRUPT`, `E_INCONCLUSIVE_FIDELITY_DOWNGRADE`, `E_INCONCLUSIVE_INCOMPATIBLE_VERSION`, `E_INCONCLUSIVE_MISSING_OBSERVATION`, `E_INCONCLUSIVE_OMITTED_DATA`, `E_INCONCLUSIVE_SAMPLED_ONLY`. Y01 preserved exact 149-code parity when migrating `ERROR_CATALOG` to `crates/slime-diagnostics/src/explain.rs` and did not introduce any new uncataloged codes.
 - `site/examples.mjs` remains unchanged to avoid touching unrelated demo wiring; all 16 examples are mirrored in `onboarding/examples/*.slime` and indexed by `onboarding/catalog.json`.
+
+## Round 2 Fixes (`#342` Blind Review)
+
+All findings from `@y01-reviewer`'s Round 1 blind review (`#342`) were fixed with regressions:
+
+1. **Verbatim book commands & exercise (`docs/book/`):**
+   - `06-gpu-and-shipping.md`: updated native game build to `slime build my_game --target native --window --release --out dist_native` (`448,584 B` Mach-O) and size targets to `dist_web/my_game.wasm` (`15,729 B`) and `dist_lib/my_lib.wasm` (`298 B` raw / `234 B` gz-9). All commands executed verbatim.
+   - `01-first-project.md`: clarified exercise updates `main` to call `add_scaled(3, 4, 5)` and `./dist/hello_slime` prints `35` to stdout with exit status `0` (verified verbatim: `CH01_STDOUT=35 EXIT=0`, `33,528 B` Mach-O).
+2. **Locked-project exporter hardening & parity (`crates/slime-wasm/src/export.rs`):**
+   - Rejected `"`, `\r`, `\n`, `\0`, `\` in `valid_rel_path` and `valid_semver_field`; applied `escape_toml` to every string written into `slime.toml` and `slime.lock`.
+   - Matched `slime-pkg/src/trust.rs`: scanned `ItemKind::Trait` and `ItemKind::Extern` in addition to `Fn`/`Impl`/inline `Mod`.
+   - Followed reachable local modules (`mod foo;` and non-`std` `use ...`) starting from `entry` so unimported files (e.g. `unused_helper.slime`) do not pollute `slime.lock` `capabilities`.
+   - Verified via new unit test `export_rejects_toml_injection_and_matches_pkg_capability_rules` and real WASM export -> `slime check --locked --offline` (`tcap` and `uhelp`, both `0 errors`).
+3. **Canonically formatted starters (`onboarding/starters/`):**
+   - Ran `slime fmt` on `onboarding/starters/game/main.slime` and `onboarding/starters/service/src/main.slime` (all 4 starters pass `slime fmt --check`, now enforced in `y01_onboarding.rs`).
+   - Updated the literal mutation anchor in `crates/slime-cli/tests/v007_proof_matrix_e2e.rs:451-454` to match the formatted `if first_stock >= 0i64 { ... }` block.
+4. **Standalone VS Code SDK catalog fallback (`editors/vscode-slime/src/onboarding.js`, `extension.js`):**
+   - Added `resolveExecutablePath` + `realpathSync` fallback to `<sdk>/share/slime/onboarding/catalog.json` when the extension is installed outside the repo in an empty workspace. Verified standalone copy with mock `<sdk>/bin/slime` + `<sdk>/share/slime/onboarding`.
+5. **Polish & shared topics:**
+   - `tools/build_book.mjs`: added `<ol><li>` ordered-list rendering (verified in `01-first-project.html`).
+   - `docs/book/reference.md`: updated error catalog wording to `149 cataloged` (`14 additional compiler error codes are tracked separately as uncataloged`) and listed all 31 `std/*.slime` modules (verified against `std/` in `y01_onboarding.rs`).
+   - Moved `TopicEntry`, `TOPICS`, `find_topic_explanation`, `render_topic_explanation_json`, and `render_explain_list_json` into `crates/slime-diagnostics/src/explain.rs` and wired both `slime-cli` and `slime-wasm` (`engine.explain("ownership")` returns `kind: "topic"`).
+   - Removed trailing whitespace in this README (`git diff --check 27485e45` clean).
+
+### Round 2 Verification (macOS ARM64, `rustc 1.100.1`, `clang 23.1.8`, `node v26.15.1`)
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 \
+  cargo test --locked -p slime-cli --test y01_onboarding --test ticket04_editions --test v007_proof_matrix_e2e --test cli_e2e
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 \
+  cargo test --locked --manifest-path crates/slime-wasm/Cargo.toml
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 \
+  cargo test --locked -p slime-diagnostics
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 \
+  cargo clippy --locked --workspace --all-targets -- -D warnings
+bash tools/build_playground.sh /tmp/y01-r2-site
+node crates/slime-wasm/tests/node_smoke.mjs /tmp/y01-r2-site/engine/slime_wasm.wasm
+node crates/slime-wasm/tests/verify_site.mjs /tmp/y01-r2-site
+node tools/validate_editor.mjs
+bash tools/check_docs_codeblocks.sh
+python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+git diff --check 27485e45
+```
+
+- `slime-cli`: `y01_onboarding` **5/5**, `ticket04_editions` **3/3**, `v007_proof_matrix_e2e` **1/1**, `cli_e2e` **18/18**
+- `slime-wasm`: **14/14** (incl. `export_rejects_toml_injection_and_matches_pkg_capability_rules` and `ownership` topic lookup)
+- `slime-diagnostics`: **17/17 + 9/9 + 7/7**
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings**
+- `slime_wasm.wasm`: **`9,236,966 B` raw** (`2,330,564 B` gz-9 manifest / `2,336,002 B` gz-9 `node_smoke.mjs`)
+- `node_smoke.mjs`: **PASS**; headless Chrome `verify_site.mjs`: **PASS** (`0` console/page/HTTP errors)
+- Real WASM `explain("ownership")` -> `kind: "topic"`; real WASM `exportProject` (`trait_cap`, `unused_helper`) -> `slime check --locked --offline` **0 errors**
+- `validate_editor.mjs`: **PASS**; `check_docs_codeblocks.sh`: **92/92**; `swarm.py verify`: **clean**; `git diff --check 27485e45`: **clean**
 
 ## Open External Check (Human-Only Requirement)
 

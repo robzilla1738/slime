@@ -23,25 +23,53 @@ function execSlime(command, args, cwd) {
   });
 }
 
-function findCatalogRoot(startDir) {
+function resolveExecutablePath(command) {
+  if (!command || typeof command !== "string") return null;
+  if (command.includes(path.sep) || command.includes("/")) {
+    return fs.existsSync(command) ? command : null;
+  }
+  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
+  for (const dir of (process.env.PATH || "").split(path.delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const candidate = path.join(dir, command + ext);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+function findCatalogRoot(startDir, command) {
   const candidates = [];
   if (startDir) candidates.push(startDir);
   candidates.push(path.resolve(__dirname, "../../.."));
   for (const base of candidates) {
     let dir = base;
     for (let i = 0; i < 6; i++) {
-      const cat = path.join(dir, "onboarding/catalog.json");
-      if (fs.existsSync(cat)) return dir;
+      if (fs.existsSync(path.join(dir, "onboarding/catalog.json"))) return dir;
       const parent = path.dirname(dir);
       if (parent === dir) break;
       dir = parent;
     }
   }
+  const exe = resolveExecutablePath(command || "slime");
+  if (exe) {
+    let resolved = exe;
+    try {
+      resolved = fs.realpathSync(exe);
+    } catch {
+      // Keep original path if realpath fails.
+    }
+    const shareRoot = path.resolve(path.dirname(resolved), "..", "share", "slime");
+    if (fs.existsSync(path.join(shareRoot, "onboarding/catalog.json"))) {
+      return shareRoot;
+    }
+  }
   return null;
 }
 
-function loadCatalog(workspaceDir) {
-  const root = findCatalogRoot(workspaceDir);
+function loadCatalog(workspaceDir, command) {
+  const root = findCatalogRoot(workspaceDir, command);
   if (!root) return null;
   const catalog = JSON.parse(fs.readFileSync(path.join(root, "onboarding/catalog.json"), "utf8"));
   return { root, catalog };

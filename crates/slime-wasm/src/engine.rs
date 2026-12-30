@@ -1281,12 +1281,15 @@ fn fmt_f32_json(v: f32) -> String {
 pub fn explain_json(query: &str) -> (bool, String) {
     let trimmed = query.trim();
     if trimmed == "--list" || trimmed.is_empty() {
-        return (true, slime_diagnostics::render_error_catalog_list_json());
+        return (true, slime_diagnostics::render_explain_list_json());
     }
-    match slime_diagnostics::find_error_explanation(trimmed) {
-        Some(entry) => (true, slime_diagnostics::render_error_explanation_json(entry)),
-        None => error_response(&format!(
-            "unknown error code `{trimmed}` (pass a code such as `E0404` or `--list`)"
-        )),
+    if let Some(entry) = slime_diagnostics::find_error_explanation(trimmed) {
+        return (true, slime_diagnostics::render_error_explanation_json(entry));
     }
+    if let Some(topic) = slime_diagnostics::find_topic_explanation(trimmed) {
+        return (true, slime_diagnostics::render_topic_explanation_json(topic));
+    }
+    error_response(&format!(
+        "unknown error code or topic `{trimmed}` (pass a code such as `E0404`, a topic such as `ownership`, or `--list`)"
+    ))
 }

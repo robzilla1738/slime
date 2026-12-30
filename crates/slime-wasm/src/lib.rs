@@ -291,7 +291,16 @@ pub fn main() -> u64 {
     #[test]
     fn explains_error_codes_and_exports_locked_project() {
         let (ok_list, list_json) = explain_json("--list");
-        assert!(ok_list && list_json.contains("\"E0404\""), "list missing E0404: {list_json}");
+        assert!(
+            ok_list && list_json.contains("\"E0404\"") && list_json.contains("\"ownership\""),
+            "list missing E0404 or ownership topic: {list_json}"
+        );
+
+        let (ok_t, t_json) = explain_json("ownership");
+        assert!(
+            ok_t && t_json.contains("\"kind\":\"topic\"") && t_json.contains("\"topic\":\"ownership\""),
+            "topic lookup failed: {t_json}"
+        );
 
         let (ok_e, e_json) = explain_json("e0404");
         assert!(ok_e && e_json.contains("\"code\":\"E0404\"") && e_json.contains("\"fix\":"), "{e_json}");

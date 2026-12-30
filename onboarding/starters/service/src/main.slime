@@ -14,18 +14,13 @@ pub struct ServiceOutcome {
     pub handles_closed: i64,
 }
 
-pub fn handle_request(
-    stock: i64,
-    reserved: i64,
-    ledger_cents: i64,
-    receipts: i64,
-    qty: i64,
-    unit_cents: i64,
-    is_retry: i64,
-    first_stock: i64,
-) -> ServiceOutcome {
+pub fn handle_request(stock: i64, reserved: i64, ledger_cents: i64, receipts: i64, qty: i64, unit_cents: i64, is_retry: i64, first_stock: i64) -> ServiceOutcome {
     if is_retry != 0i64 {
-        let replay_stock = if first_stock >= 0i64 { first_stock } else { stock }
+        let replay_stock = if first_stock >= 0i64 {
+            first_stock
+        } else {
+            stock
+        }
         return ServiceOutcome {
             status: 201i64,
             stock: stock,
@@ -74,7 +69,11 @@ pub fn main() -> i32 {
     let a = handle_request(10i64, 0i64, 0i64, 0i64, 3i64, 1500i64, 0i64, -1i64)
     let b = handle_request(a.stock, a.reserved, a.ledger_cents, 1i64, 2i64, 1500i64, 0i64, -1i64)
     let retry_a = handle_request(b.stock, b.reserved, b.ledger_cents, 2i64, 3i64, 1500i64, 1i64, a.receipt_stock)
-    if retry_a.status == 201i64 && retry_a.stock == 5i64 && retry_a.ledger_cents == 7500i64 && retry_a.receipt_stock == 7i64 { 0 } else { 1 }
+    if retry_a.status == 201i64 && retry_a.stock == 5i64 && retry_a.ledger_cents == 7500i64 && retry_a.receipt_stock == 7i64 {
+        0
+    } else {
+        1
+    }
 }
 
 test "idempotent order A -> B -> retry A" {

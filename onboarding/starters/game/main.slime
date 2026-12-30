@@ -18,8 +18,10 @@ pub struct Particle {
 
 @copy
 struct Varying {
-    @builtin(position) clip_pos: vec4,
-    @location(0) color: vec4,
+    @builtin(position)
+    clip_pos: vec4,
+    @location(0)
+    color: vec4,
 }
 
 @world
@@ -36,10 +38,7 @@ fn fade_color(c: vec4, alpha: f32) -> vec4 {
 @gpu(vertex)
 fn vert(p: RenderInstance, @uniform cam: Camera, @builtin(vertex_index) vi: u32) -> Varying {
     let offset = vec2((vi % 2u32).to_f32() - 0.5, (vi / 2u32).to_f32() - 0.5) * (2.0 * p.radius)
-    Varying {
-        clip_pos: cam.view_proj * vec4(p.pos + offset, 0.0, 1.0),
-        color: p.color,
-    }
+    Varying { clip_pos: cam.view_proj * vec4(p.pos + offset, 0.0, 1.0), color: p.color }
 }
 
 @gpu(fragment)
@@ -85,13 +84,18 @@ pub fn app_init(seed: u32) -> GameWorld {
     world
 }
 
-@no_alloc @export("slime_app_step")
+@no_alloc
+@export("slime_app_step")
 pub fn app_step(mut world: GameWorld, input: u32, dt: f32) {
     tick(mut world, dt)
     let t = world.camera.time
     let mut x = 0.0
-    if (input & 1u32) != 0u32 { x = -90.0 }
-    if (input & 2u32) != 0u32 { x = 90.0 }
+    if input & 1u32 != 0u32 {
+        x = -90.0
+    }
+    if input & 2u32 != 0u32 {
+        x = 90.0
+    }
     let dir = vec2(cos(t * 6.0), sin(t * 6.0))
     let _ = world.particles.try_insert(Particle {
         pos: vec2(x, 0.0),
@@ -101,13 +105,19 @@ pub fn app_step(mut world: GameWorld, input: u32, dt: f32) {
     })
 }
 
-@no_alloc @export("slime_app_render_pack")
+@no_alloc
+@export("slime_app_render_pack")
 pub fn render_pack(world: GameWorld, mut out: [RenderInstance]) -> usize {
     let mut n = 0usize
     for _, p in world.particles {
-        if n == out.len() { break }
+        if n == out.len() {
+            break
+        }
         out[n] = RenderInstance {
-            pos: p.pos, radius: 3.0, kind: 1u32, color: fade_color(p.color, p.life),
+            pos: p.pos,
+            radius: 3.0,
+            kind: 1u32,
+            color: fade_color(p.color, p.life),
         }
         n += 1
     }
@@ -118,7 +128,6 @@ pub fn render_pack(world: GameWorld, mut out: [RenderInstance]) -> usize {
 pub fn dispose(take world: GameWorld) {
     let _ = world.camera.time
 }
-
 
 test "particles advance and expire" {
     let mut world = GameWorld {
