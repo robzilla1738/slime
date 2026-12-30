@@ -576,6 +576,23 @@
   }
  },
  "active": {
+  "B03": {
+   "agent": "b03-builder",
+   "branch": "v0.1.0/work/B03-make-optimizer-changes-independently-che",
+   "since": "2026-12-30T19:08:45Z",
+   "until": "2026-12-31T07:08:45Z",
+   "writes": [
+    "crates/slime-lower/tests/b03_apps_equiv.rs",
+    "crates/slime-lower/tests/b03_llvm_slices.rs",
+    "crates/slime-mir/src/lib.rs",
+    "crates/slime-mir/src/opt",
+    "crates/slime-mir/src/opt_verify",
+    "crates/slime-mir/tests/b03_opt_passes.rs",
+    "crates/slime-mir/tests/b03_planted_faults.rs",
+    "crates/slime-mir/tests/b03_profile_pgo.rs",
+    "docs/v0.1.0/evidence/orders/B03"
+   ]
+  },
   "W05": {
    "agent": "w05-builder",
    "branch": "v0.1.0/work/W05-test-a-whole-system-in-one-process",
