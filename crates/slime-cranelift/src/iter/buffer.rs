@@ -25,11 +25,12 @@ pub(crate) struct Buffer {
     pub(crate) table_id: u32,
     pub(crate) elem: Type,
     pub(crate) data: AlignedBuf,
-    stride: usize,
-    capacity: u32,
+    pub(crate) stride: usize,
+    pub(crate) capacity: u32,
     pub(crate) len: u32,
     pub(crate) shadow_id: u64,
     pub(crate) shadow_epoch: u64,
+    pub(crate) charged_bytes: u64,
 }
 
 impl Buffer {
@@ -52,6 +53,7 @@ impl Buffer {
             len: 0,
             shadow_id: 0,
             shadow_epoch: 0,
+            charged_bytes: 0,
         };
         if let Err(code) = buffer.reserve(capacity, shadow, module) {
             return Err(TrapCode::from_u32(code).unwrap_or(TrapCode::Panic));
@@ -72,6 +74,7 @@ impl Buffer {
             len: self.len,
             shadow_id: self.shadow_id,
             shadow_epoch: self.shadow_epoch,
+            charged_bytes: 0,
         }
     }
 
@@ -417,6 +420,7 @@ pub(crate) fn insert_buffer_tree(
                 HostTable {
                     instance: cur_tbl,
                     elem_ty: cur_ty,
+                    charged_bytes: 0,
                 },
             );
         }

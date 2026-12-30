@@ -2,6 +2,7 @@
 #![allow(missing_docs)]
 
 mod debug;
+mod limits;
 #[path = "runtime/cgu.rs"]
 pub mod cgu;
 pub mod driver;

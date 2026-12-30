@@ -76,16 +76,31 @@ impl<'m> Vm<'m> {
                 } else {
                     self.module.soa_columns_for(&tt.elem_ty)
                 };
-                if cap > 0 {
+                let charged = if cap > 0 {
                     let row_bytes = cols
                         .iter()
-                        .map(|(_, ty)| Self::vm_type_bytes(ty))
+                        .map(|(_, ty)| Self::vm_type_bytes_in(self.module, ty, 0))
                         .fold(0u64, u64::saturating_add)
                         .saturating_add(Self::VM_TABLE_SLOT_BYTES);
-                    self.charge_memory((cap as u64).saturating_mul(row_bytes), span)?;
+                    let total = slime_mir::checked_alloc_bytes(cap as u64, row_bytes)
+                        .map_err(|err| self.alloc_error_to_trap(err, span))?;
+                    self.charge_memory(total, span)?;
+                    total
+                } else {
+                    0
+                };
+                let mut owner = match TableInstance::try_new(table_id.0, sid, cols, cap) {
+                    Ok(owner) => owner,
+                    Err(code) => {
+                        if charged > 0 {
+                            self.release_memory(charged);
+                        }
+                        return Err(self.record_trap(code, TrapOperandKind::Oom, cap as u64, self.max_memory_bytes, "out of memory allocating table", span));
+                    }
+                };
+                if cap > 0 {
                     self.alloc_count += 1;
                 }
-                let mut owner = TableInstance::new(table_id.0, sid, cols, cap);
                 if tt.buffer.is_none() {
                     owner.arena_id = self.next_arena_id;
                     self.next_arena_id = self.next_arena_id.wrapping_add(1).max(1);
@@ -108,15 +123,30 @@ impl<'m> Vm<'m> {
                     _ => None,
                 };
                 let cols = self.module.soa_columns_for(&tt.elem_ty);
-                if cap > 0 {
+                let charged = if cap > 0 {
                     let row_bytes = cols
                         .iter()
-                        .map(|(_, ty)| Self::vm_type_bytes(ty))
+                        .map(|(_, ty)| Self::vm_type_bytes_in(self.module, ty, 0))
                         .fold(0u64, u64::saturating_add);
-                    self.charge_memory((cap as u64).saturating_mul(row_bytes), span)?;
+                    let total = slime_mir::checked_alloc_bytes(cap as u64, row_bytes)
+                        .map_err(|err| self.alloc_error_to_trap(err, span))?;
+                    self.charge_memory(total, span)?;
+                    total
+                } else {
+                    0
+                };
+                let mut owner = match ColumnsInstance::try_new(sid, cols, cap) {
+                    Ok(owner) => owner,
+                    Err(code) => {
+                        if charged > 0 {
+                            self.release_memory(charged);
+                        }
+                        return Err(self.record_trap(code, TrapOperandKind::Oom, cap as u64, self.max_memory_bytes, "out of memory allocating columns", span));
+                    }
+                };
+                if cap > 0 {
                     self.alloc_count += 1;
                 }
-                let mut owner = ColumnsInstance::new(sid, cols, cap);
                 if let Some(trace) = &mut self.collection_trace {
                     owner.collection_id = trace.create(CollectionId::Columns);
                 }
@@ -289,13 +319,13 @@ impl<'m> Vm<'m> {
 
             Rvalue::TableInsert { table, value } => {
                 let val = self.eval_operand(frame_idx, value, span)?;
-                if self.max_memory_bytes != u64::MAX {
+                if self.memory_budget.is_active() {
                     let grow_bytes = self.with_table(frame_idx, table, span, |t| {
                         if t.free_list.is_empty() && t.len() >= t.capacity {
                             let next_cap = t.capacity.saturating_mul(2).max(1);
                             let grow = next_cap.saturating_sub(t.capacity) as u64;
                             let row = Self::vm_cols_row_bytes(&t.columns).saturating_add(Self::VM_TABLE_SLOT_BYTES);
-                            Ok(grow.saturating_mul(row))
+                            grow.checked_mul(row).ok_or(TrapCode::OutOfMemory)
                         } else {
                             Ok(0)
                         }
@@ -385,7 +415,10 @@ impl<'m> Vm<'m> {
     pub(crate) const VM_TABLE_SLOT_BYTES: u64 =
         std::mem::size_of::<u32>() as u64 + std::mem::size_of::<crate::SlotEntry>() as u64;
 
-    pub(crate) fn vm_type_bytes(ty: &Type) -> u64 {
+    pub(crate) fn vm_type_bytes_in(module: &Module, ty: &Type, depth: u32) -> u64 {
+        if depth > 64 {
+            return std::mem::size_of::<Value>() as u64;
+        }
         match ty {
             Type::Unit => 0,
             Type::Bool => 1,
@@ -394,6 +427,38 @@ impl<'m> Vm<'m> {
             Type::Vec3 => 12,
             Type::Vec4 => 16,
             Type::Mat4 => 64,
+            Type::Array(elem, len) => Self::vm_type_bytes_in(module, elem, depth + 1)
+                .max(1)
+                .saturating_mul(*len as u64),
+            Type::Tuple(elems) => elems
+                .iter()
+                .map(|t| Self::vm_type_bytes_in(module, t, depth + 1))
+                .fold(0u64, u64::saturating_add),
+            Type::Struct(sid) => module
+                .structs
+                .get(sid.index())
+                .map_or(std::mem::size_of::<Value>() as u64, |sd| {
+                    sd.fields
+                        .iter()
+                        .map(|f| Self::vm_type_bytes_in(module, &f.ty, depth + 1))
+                        .fold(0u64, u64::saturating_add)
+                }),
+            Type::Enum(eid) => module
+                .enums
+                .get(eid.index())
+                .map_or(std::mem::size_of::<Value>() as u64, |ed| {
+                    ed.variants
+                        .iter()
+                        .map(|v| {
+                            v.payload
+                                .iter()
+                                .map(|t| Self::vm_type_bytes_in(module, t, depth + 1))
+                                .fold(0u64, u64::saturating_add)
+                        })
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(4)
+                }),
             _ => std::mem::size_of::<Value>() as u64,
         }
     }

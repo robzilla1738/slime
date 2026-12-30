@@ -180,6 +180,11 @@ fail:
 
 fn emit_native_try_alloc(out: &mut String) {
     let _ = writeln!(out, "define internal ptr @__slime_try_alloc(i64 %bytes) nounwind #0 {{");
+    let _ = writeln!(out, "  %too_big = icmp ugt i64 %bytes, 9223372036854775807");
+    let _ = writeln!(out, "  br i1 %too_big, label %fail, label %ok");
+    let _ = writeln!(out, "fail:");
+    let _ = writeln!(out, "  ret ptr null");
+    let _ = writeln!(out, "ok:");
     let _ = writeln!(out, "  %sz_is_z = icmp eq i64 %bytes, 0");
     let _ = writeln!(out, "  %sz = select i1 %sz_is_z, i64 8, i64 %bytes");
     let _ = writeln!(out, "  %p = call ptr @malloc(i64 %sz)");
@@ -198,6 +203,9 @@ pub(crate) fn emit_native_allocator(out: &mut String, record: bool) {
     }
     let attrs = if record { "nounwind noinline" } else { "nounwind #0" };
     let _ = writeln!(out, "define internal ptr @__slime_alloc(i64 %bytes) {attrs} {{");
+    let _ = writeln!(out, "  %too_big = icmp ugt i64 %bytes, 9223372036854775807");
+    let _ = writeln!(out, "  br i1 %too_big, label %oom, label %try_m");
+    let _ = writeln!(out, "try_m:");
     let _ = writeln!(out, "  %sz_is_z = icmp eq i64 %bytes, 0");
     let _ = writeln!(out, "  %sz = select i1 %sz_is_z, i64 8, i64 %bytes");
     let _ = writeln!(out, "  %p = call ptr @malloc(i64 %sz)");

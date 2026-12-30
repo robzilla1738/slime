@@ -344,6 +344,7 @@ pub(crate) struct FnEmitter<'a> {
     trap_msgs: Option<&'a mut TrapMsgs>,
     cur_span: Span,
     saved_depth: Option<String>,
+    tracked_stack_bytes: u64,
     // Fixed-size operation scratch belongs in the entry block. An alloca
     // inside a loop would keep growing the stack until function return.
     scratch: String,
