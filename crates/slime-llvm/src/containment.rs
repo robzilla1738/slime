@@ -565,6 +565,8 @@ int __slime_task_run_isolated(
             cl->locks_cap = 0;
         }
         g_slime_landing = l;
+        free(cl->cleanups);
+        free(cl->locks);
         free(cl);
     }
     free(pending);

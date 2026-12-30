@@ -357,7 +357,15 @@ fn containment_shim_sanitizers_and_freestanding_compile_clean() {
 typedef struct Arg {{ uint64_t id; int trapped; int ok; int inner_ran; uint64_t lock_blk[4]; }} Arg;
 static void inner_rel(void *blk, uint64_t tid) {{ (void)tid; ((uint64_t *)blk)[1] = 0; }}
 static void inner_clean(void *p) {{ ((Arg *)p)->inner_ran++; }}
-static void clean_ok(void *p) {{ ((Arg *)p)->ok++; }}
+static void clean_ok(void *p) {{
+    Arg *a = (Arg *)p;
+    a->ok++;
+    /* Push then pop back to len == 0 so backing arrays remain non-NULL on free(cl). */
+    __slime_task_push_cleanup(inner_clean, a);
+    __slime_task_pop_cleanup();
+    __slime_task_push_lock(a->lock_blk, 1, inner_rel);
+    __slime_task_pop_lock(a->lock_blk);
+}}
 static void clean_boom(void *p) {{
     Arg *a = (Arg *)p;
     a->ok++;

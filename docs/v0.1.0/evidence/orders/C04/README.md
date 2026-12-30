@@ -66,6 +66,11 @@
 6. **String-aware `.traps.json` lookup (`crates/slime-llvm/src/containment.rs`):** `slime_json_find_site_fields` skips braces inside quoted strings and decodes backslash escapes.
 7. **Freestanding `TrapSite` stubs (`crates/slime-llvm/src/containment.rs`):** `#else` (`SLIME_FREESTANDING`) emits `__slime_trap_site`, `__slime_set_trap_site_id`, `__slime_frame_push`, `__slime_frame_set_site`, and `__slime_frame_restore` when `uses_trap_site` is true.
 
+## Round 3 Fix (Addressing Final `#1299` Leak)
+
+- **`crates/slime-llvm/src/containment.rs`:** moved `free(cl->cleanups);` and `free(cl->locks);` unconditionally right before `free(cl);` so cleanup callbacks that push and pop back to `len == 0` leak `0` bytes (`free(NULL)` is a C11 no-op when already freed/moved). Added push-then-pop cleanup/lock coverage in `clean_ok` of `crates/slime-llvm/tests/c04_native_containment.rs`.
+- Re-verified on Linux x86-64 (`bx_ysp6rzbp`, `/tmp/c04r3` removed): `slime-llvm --lib` **26/26** (`1.95s`), `c04_native_containment` **4/4** (`2.52s`, ASan+LSan `detect_leaks=1`+UBSan & TSan), `clippy -p slime-llvm --all-targets -- -D warnings` **0 warnings** (`25.80s`).
+
 ## Controls
 
 - **Failing / preserved process-exit controls:**
