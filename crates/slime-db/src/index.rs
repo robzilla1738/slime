@@ -1737,6 +1737,7 @@ impl<'a> IndexBuilder<'a> {
                                 self.record_proj_dep(format!("enum_variants:{}", e.name));
                             }
                         }
+                        slime_syntax::ast::ReflectKind::Block => {}
                     }
                 }
                 self.scope_stack.push(Vec::new());

@@ -1173,6 +1173,8 @@ pub enum ReflectKind {
     Fields,
     /// `T.variants` (enum variants in declaration order).
     Variants,
+    /// `comptime { ... }` pure compile-time block evaluated on `slime-vm`.
+    Block,
 }
 
 /// Entry in a map/event literal (`0 => .Space`).

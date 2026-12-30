@@ -1097,6 +1097,7 @@ fn hash_fields(h: &mut Hasher, hir: &HirModule, fields: &[HirField]) {
 
 fn hash_variant(h: &mut Hasher, hir: &HirModule, v: &HirVariant) {
     h.write_str(&v.name);
+    hash_attrs(h, &v.attrs);
     match &v.kind {
         HirVariantKind::Unit => h.write_u64(0),
         HirVariantKind::Tuple(tys) => {
@@ -2143,6 +2144,7 @@ fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
             h.write_u64(match kind {
                 slime_syntax::ast::ReflectKind::Fields => 0,
                 slime_syntax::ast::ReflectKind::Variants => 1,
+                slime_syntax::ast::ReflectKind::Block => 2,
             });
             hash_block(h, hir, body);
         }

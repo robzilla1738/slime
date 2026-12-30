@@ -1250,7 +1250,13 @@ impl<'a> MirLowerCtx<'a> {
                 kind,
                 body,
                 ..
-            } => self.lower_comptime_for(bc, *binder, target, *kind, body, span),
+            } => {
+                if *kind == slime_syntax::ast::ReflectKind::Block {
+                    self.lower_comptime_block(bc, expr.id, body, span)
+                } else {
+                    self.lower_comptime_for(bc, *binder, target, *kind, body, span)
+                }
+            }
             HirExprKind::Provide { providers, body } => self.lower_provide(bc, providers, body),
             _ => self.unsupported_value(span, "unsupported expression"),
         }
