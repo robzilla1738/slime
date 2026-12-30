@@ -840,6 +840,7 @@ typedef struct {
     short rev;
     size_t n;
     atomic_int started;
+    atomic_int done;
 } win_extra_ctx_t;
 
 static slime_task_poll_t win_zero_rw_fiber(slime_task_frame_t *frame, void *arg) {
@@ -858,6 +859,7 @@ static slime_task_poll_t win_wait_sock_fiber(slime_task_frame_t *frame, void *ar
     win_extra_ctx_t *c = (win_extra_ctx_t *)arg;
     atomic_store_explicit(&c->started, 1, memory_order_release);
     c->rc = slime_task_wait_fd(c->fd, c->events, c->dl, &c->rev);
+    atomic_store_explicit(&c->done, 1, memory_order_release);
     return SLIME_POLL_COMPLETED;
 }
 
@@ -899,14 +901,18 @@ static void run_win_concurrent_and_cancel_tests(slime_io_driver_t driver, const 
     assert(listen(ls, 4) == 0);
     set_nb((int)(intptr_t)ls);
     sc = slime_task_scope_create(pool);
-    win_extra_ctx_t l1 = { .fd = (int)(intptr_t)ls, .events = POLLIN, .dl = UINT64_MAX, .rc = 99 };
-    win_extra_ctx_t l2 = { .fd = (int)(intptr_t)ls, .events = POLLIN, .dl = UINT64_MAX, .rc = 99 };
+    uint64_t ls_dl = slime_monotonic_now_ns() + 2000000000ULL;
+    win_extra_ctx_t l1 = { .fd = (int)(intptr_t)ls, .events = POLLIN, .dl = ls_dl, .rc = 99 };
+    win_extra_ctx_t l2 = { .fd = (int)(intptr_t)ls, .events = POLLIN, .dl = ls_dl, .rc = 99 };
     assert(slime_task_scope_spawn_fiber(sc, 0, "l1", win_wait_sock_fiber, &l1));
     assert(slime_task_scope_spawn_fiber(sc, 0, "l2", win_wait_sock_fiber, &l2));
     for (int k = 0; k < 200 && !(atomic_load_explicit(&l1.started, memory_order_acquire)
         && atomic_load_explicit(&l2.started, memory_order_acquire)); k++) sleep_ms(1);
-    sleep_ms(15);
-    slime_task_cancel_fd((int)(intptr_t)ls);
+    for (int k = 0; k < 100 && !(atomic_load_explicit(&l1.done, memory_order_acquire)
+        && atomic_load_explicit(&l2.done, memory_order_acquire)); k++) {
+        sleep_ms(5);
+        slime_task_cancel_fd((int)(intptr_t)ls);
+    }
     assert(slime_task_scope_join_all(sc, NULL, NULL, NULL) == SLIME_SCOPE_OK);
     assert(l1.rc == -3 && l2.rc == -3);
     slime_task_scope_destroy(sc);
@@ -917,17 +923,23 @@ static void run_win_concurrent_and_cancel_tests(slime_io_driver_t driver, const 
         int cp[2];
         s03_pair(cp);
         sc = slime_task_scope_create(pool);
+        int expect_cancel = (i % 2 == 0);
         win_extra_ctx_t w = {
             .fd = cp[0],
             .events = POLLIN,
-            .dl = (i % 2 == 0) ? UINT64_MAX : (slime_monotonic_now_ns() + 5000000ULL),
+            .dl = slime_monotonic_now_ns() + (expect_cancel ? 2000000000ULL : 5000000ULL),
             .rc = 99
         };
         assert(slime_task_scope_spawn_fiber(sc, 0, "wc", win_wait_sock_fiber, &w));
-        for (int k = 0; k < 200 && !atomic_load_explicit(&w.started, memory_order_acquire); k++) sleep_ms(0);
-        if (i % 2 == 0) slime_task_cancel_fd(cp[0]);
+        for (int k = 0; k < 200 && !atomic_load_explicit(&w.started, memory_order_acquire); k++) sleep_ms(1);
+        if (expect_cancel) {
+            for (int k = 0; k < 100 && !atomic_load_explicit(&w.done, memory_order_acquire); k++) {
+                sleep_ms(1);
+                slime_task_cancel_fd(cp[0]);
+            }
+        }
         assert(slime_task_scope_join_all(sc, NULL, NULL, NULL) == SLIME_SCOPE_OK);
-        assert(w.rc == -3 || w.rc == -2);
+        assert(w.rc == (expect_cancel ? -3 : -2));
         slime_task_scope_destroy(sc);
         s03_close(cp[0]);
         s03_close(cp[1]);
