@@ -54,23 +54,21 @@ impl RecordingBuffer {
 
     /// Appends a recording, evicting oldest entries to remain strictly within caps.
     ///
-    /// Returns `false` if the archive alone exceeds `max_bytes` or `max_archives == 0`.
+    /// Measures the exact encoded `SLMRUN02` byte size (header + frames). Returns `false`
+    /// if the archive cannot be encoded, exceeds `max_bytes`, or `max_archives == 0`.
     pub fn push(&mut self, case: RecordedCase) -> bool {
         if self.max_archives == 0 {
             return false;
         }
-        let approx = case
-            .archive
-            .events
-            .iter()
-            .map(|e| e.to_json().to_compact().len() + 32)
-            .sum::<usize>()
-            .saturating_add(256);
-        if approx > self.max_bytes {
+        let Ok(encoded) = case.archive.encode() else {
+            return false;
+        };
+        let exact_bytes = encoded.len();
+        if exact_bytes > self.max_bytes {
             return false;
         }
         while self.ring.len() >= self.max_archives
-            || self.used_bytes.saturating_add(approx) > self.max_bytes
+            || self.used_bytes.saturating_add(exact_bytes) > self.max_bytes
         {
             if let Some((_, old_bytes)) = self.ring.pop_front() {
                 self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
@@ -78,8 +76,8 @@ impl RecordingBuffer {
                 break;
             }
         }
-        self.used_bytes = self.used_bytes.saturating_add(approx);
-        self.ring.push_back((case, approx));
+        self.used_bytes = self.used_bytes.saturating_add(exact_bytes);
+        self.ring.push_back((case, exact_bytes));
         true
     }
 
@@ -258,9 +256,51 @@ pub fn prove_candidate_against_recordings(
                 detail: format!("incomplete recording: {}", rec.gaps.join(", ")),
             });
         }
-
-        let cand_run = match catch_unwind(AssertUnwindSafe(|| candidate.prove_recording(&decoded)))
+        if rec.per_request.is_empty() {
+            return Err(LiveError::ReplayProofFailed {
+                archive: case.name.clone(),
+                verdict: "inconclusive".to_owned(),
+                error_code: "E_INCONCLUSIVE_EMPTY_ARCHIVE".to_owned(),
+                exit_code: slime_replay::EXIT_INCONCLUSIVE,
+                detail: "recording contains zero requests and cannot prove candidate behavior"
+                    .to_owned(),
+            });
+        }
+        let replied: std::collections::BTreeSet<&str> = decoded
+            .events
+            .iter()
+            .filter(|e| e.kind == RunEventKind::ResponseSent)
+            .map(|e| e.request_id.as_str())
+            .collect();
+        if let Some(missing_rid) = rec
+            .per_request
+            .keys()
+            .find(|rid| !replied.contains(rid.as_str()))
         {
+            return Err(LiveError::ReplayProofFailed {
+                archive: case.name.clone(),
+                verdict: "inconclusive".to_owned(),
+                error_code: "E_INCONCLUSIVE_MISSING_REPLY".to_owned(),
+                exit_code: slime_replay::EXIT_INCONCLUSIVE,
+                detail: format!("request `{missing_rid}` lacks recorded ResponseSent oracle"),
+            });
+        }
+
+        // Strip expected oracle events (`ResponseSent`, `TxCommitIntent`, `TxOutcome`)
+        // before invoking the candidate so expected outputs can never leak back into replay.
+        let mut candidate_input = decoded.clone();
+        candidate_input.events.retain(|e| {
+            !matches!(
+                e.kind,
+                RunEventKind::ResponseSent
+                    | RunEventKind::TxCommitIntent
+                    | RunEventKind::TxOutcome
+            )
+        });
+
+        let cand_run = match catch_unwind(AssertUnwindSafe(|| {
+            candidate.prove_recording(&candidate_input)
+        })) {
             Ok(Ok(run)) => run,
             Ok(Err(e)) => {
                 return Err(LiveError::ReplayProofFailed {

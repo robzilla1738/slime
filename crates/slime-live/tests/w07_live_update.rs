@@ -26,11 +26,14 @@ use slime_mir::{
     verify_all, BinOp, ConstValue, FieldDef, Function, GlobalDef, GlobalId, Module, Operand,
     Rvalue, Span, Statement, StructDef, StructId, Terminator, Type,
 };
-use slime_replay::mini_json::Json;
+use slime_replay::mini_json::{hex_decode, Json};
 use slime_replay::request_proof::{CandidateRun, ProofContract, RequestExecution};
-use slime_replay::request_run::{DbCell, PrestateRow, RequestArchive, StagedWrite, TablePrestate};
+use slime_replay::request_run::{
+    DbCell, PrestateRow, RequestArchive, RequestHeader, StagedWrite, TablePrestate,
+};
 use slime_replay::slimerun::RunEventKind;
 use slime_replay::snapshot::decode_snapshot_bin;
+use slime_live::RecordingBuffer;
 use slime_vm::{Value, Vm};
 
 fn schema_i64(generation: u64) -> StateSchema {
@@ -91,29 +94,137 @@ fn make_req(id: &str, method: &str, path: &str, payload: &str, is_write: bool) -
     }
 }
 
-fn make_replay_candidate(archive: &RequestArchive, bump_status: i64, live_io: bool) -> CandidateRun {
+fn ledger_prestate(bal: i64) -> Vec<TablePrestate> {
+    let mut cols = std::collections::BTreeMap::new();
+    cols.insert("id".to_owned(), DbCell::I64(1));
+    cols.insert("bal".to_owned(), DbCell::I64(bal));
+    vec![TablePrestate {
+        table: "ledger".to_owned(),
+        columns: vec!["id".to_owned(), "bal".to_owned()],
+        pk_column: "id".to_owned(),
+        ddl: None,
+        rows: vec![PrestateRow {
+            pk: "acct".to_owned(),
+            version: 1,
+            cols,
+        }],
+    }]
+}
+
+fn ledger_write(next_bal: i64) -> Vec<StagedWrite> {
+    let mut cols = std::collections::BTreeMap::new();
+    cols.insert("bal".to_owned(), DbCell::I64(next_bal));
+    vec![StagedWrite {
+        table: "ledger".to_owned(),
+        op: "update".to_owned(),
+        pk: "acct".to_owned(),
+        version: 1,
+        cols,
+    }]
+}
+
+fn assert_no_oracle_events(archive: &RequestArchive) -> Result<(), String> {
+    for ev in &archive.events {
+        if matches!(
+            ev.kind,
+            RunEventKind::ResponseSent | RunEventKind::TxCommitIntent | RunEventKind::TxOutcome
+        ) {
+            return Err(format!("oracle event {:?} leaked into candidate archive", ev.kind));
+        }
+    }
+    Ok(())
+}
+
+fn prestate_balance(archive: &RequestArchive) -> Result<i64, String> {
+    let tables = archive.initial_prestate_tables()?;
+    Ok(tables
+        .iter()
+        .find(|t| t.table == "ledger")
+        .and_then(|t| t.rows.iter().find(|r| r.pk == "acct"))
+        .and_then(|r| r.cols.get("bal"))
+        .and_then(DbCell::as_i64)
+        .unwrap_or(0))
+}
+
+fn request_from_event(ev: &slime_replay::request_run::RequestEvent) -> LiveRequest {
+    let method = ev
+        .payload
+        .get("method")
+        .and_then(Json::as_str)
+        .unwrap_or("GET")
+        .to_owned();
+    let path = ev
+        .payload
+        .get("path")
+        .and_then(Json::as_str)
+        .unwrap_or("/")
+        .to_owned();
+    let payload = ev
+        .payload
+        .get("raw_hex")
+        .and_then(Json::as_str)
+        .and_then(|hx| hex_decode(hx).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|raw| raw.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()))
+        .unwrap_or_default();
+    let is_write = method == "POST" || method == "PUT";
+    LiveRequest {
+        request_id: ev.request_id.clone(),
+        method,
+        path,
+        payload,
+        deadline_ns: ev.monotonic_ns.unwrap_or(1_000_000),
+        is_write,
+    }
+}
+
+fn replay_via_handler(
+    prog: &dyn LiveProgram,
+    archive: &RequestArchive,
+    bump_status: i64,
+    live_io: bool,
+) -> Result<CandidateRun, String> {
+    assert_no_oracle_events(archive)?;
+    let init_bal = prestate_balance(archive)?;
+    let mut sim_state = LiveState::new(prog.meta().schema.clone(), 4096, prog.meta().capability_epoch)
+        .map_err(|e| e.to_string())?;
+    if sim_state
+        .schema
+        .fields
+        .iter()
+        .any(|f| f.name == "balance" && f.ty == FieldType::F64)
+    {
+        sim_state
+            .set_field("balance", StateValue::F64(init_bal as f64))
+            .map_err(|e| e.to_string())?;
+    } else {
+        sim_state
+            .set_field("balance", StateValue::I64(init_bal))
+            .map_err(|e| e.to_string())?;
+    }
+
     let mut execs = Vec::new();
     for ev in &archive.events {
-        if ev.kind == RunEventKind::ResponseSent {
-            let status = ev.payload.get("status").and_then(Json::as_i64).unwrap_or(200) + bump_status;
-            let body = ev
-                .payload
-                .get("body")
-                .and_then(Json::as_str)
-                .unwrap_or("")
-                .to_owned();
+        if ev.kind == RunEventKind::RequestStart {
+            let req = request_from_event(ev);
+            let out = prog.handle(&mut sim_state, &req);
+            let (resp, committed) = match out {
+                RequestOutcome::Ok(r) => (r, true),
+                RequestOutcome::AppRejected(r) => (r, false),
+                RequestOutcome::Trap(msg) => return Err(msg),
+            };
             execs.push(RequestExecution {
-                request_id: ev.request_id.clone(),
-                response_status: status,
-                response_body: body,
-                writes: Vec::new(),
-                span: None,
-                callers: Vec::new(),
-                committed: true,
+                request_id: req.request_id,
+                response_status: resp.status + bump_status,
+                response_body: resp.body,
+                writes: resp.writes,
+                span: resp.span,
+                callers: resp.callers,
+                committed,
             });
         }
     }
-    CandidateRun {
+    Ok(CandidateRun {
         requests_executed: execs,
         opened_handles: Vec::new(),
         closed_handles: Vec::new(),
@@ -121,7 +232,7 @@ fn make_replay_candidate(archive: &RequestArchive, bump_status: i64, live_io: bo
         inconclusive_gap: None,
         live_io_attempted: live_io,
         validation_probe_rejected: None,
-    }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -202,6 +313,15 @@ impl LiveProgram for LedgerProgram {
         }
     }
 
+    fn prestate_before_request(&self, state: &LiveState, _req: &LiveRequest) -> Vec<TablePrestate> {
+        let bal = match state.get_field("balance") {
+            Some(StateValue::I64(v)) => *v,
+            Some(StateValue::F64(v)) => v.round() as i64,
+            _ => 0,
+        };
+        ledger_prestate(bal)
+    }
+
     fn handle(&self, state: &mut LiveState, req: &LiveRequest) -> RequestOutcome {
         if matches!(self.fault, FaultKind::PostSwapCanaryTrap) && req.path == "/health" {
             return RequestOutcome::Trap("planted canary trap".to_owned());
@@ -240,8 +360,16 @@ impl LiveProgram for LedgerProgram {
                 if let Err(e) = state.set_field("balance", StateValue::F64(next)) {
                     return RequestOutcome::Trap(e.to_string());
                 }
-                let _ = state.heap.write(0, &(next as i64).to_le_bytes());
-                return RequestOutcome::Ok(LiveResponse::ok(200, format!("{}", next as i64)));
+                let next_i64 = next.round() as i64;
+                let _ = state.heap.write(0, &next_i64.to_le_bytes());
+                return RequestOutcome::Ok(LiveResponse {
+                    status: 200,
+                    body: format!("{next_i64}"),
+                    writes: ledger_write(next_i64),
+                    span: None,
+                    callers: Vec::new(),
+                    committed: true,
+                });
             } else {
                 let cur = match state.get_field("balance") {
                     Some(StateValue::I64(v)) => *v,
@@ -252,7 +380,14 @@ impl LiveProgram for LedgerProgram {
                     return RequestOutcome::Trap(e.to_string());
                 }
                 let _ = state.heap.write(0, &next.to_le_bytes());
-                return RequestOutcome::Ok(LiveResponse::ok(200, format!("{next}")));
+                return RequestOutcome::Ok(LiveResponse {
+                    status: 200,
+                    body: format!("{next}"),
+                    writes: ledger_write(next),
+                    span: None,
+                    callers: Vec::new(),
+                    committed: true,
+                });
             }
         }
         if req.path == "/balance" {
@@ -267,13 +402,16 @@ impl LiveProgram for LedgerProgram {
     }
 
     fn prove_recording(&self, archive: &RequestArchive) -> Result<CandidateRun, String> {
-        match self.fault {
+        let saved_hits = self.trap_counter.load(Ordering::Relaxed);
+        let res = match self.fault {
             FaultKind::ReplayFail => Err("planted offline replay failure".to_owned()),
-            FaultKind::ReplayDiff => Ok(make_replay_candidate(archive, 1, false)),
-            FaultKind::ReplayLiveIo => Ok(make_replay_candidate(archive, 0, true)),
+            FaultKind::ReplayDiff => replay_via_handler(self, archive, 1, false),
+            FaultKind::ReplayLiveIo => replay_via_handler(self, archive, 0, true),
             FaultKind::ReplayPanic => panic!("planted panic during recording replay"),
-            _ => Ok(make_replay_candidate(archive, 0, false)),
-        }
+            _ => replay_via_handler(self, archive, 0, false),
+        };
+        self.trap_counter.store(saved_hits, Ordering::Relaxed);
+        res
     }
 }
 
@@ -408,7 +546,7 @@ fn w07_1000_updates_under_concurrent_load_zero_loss_and_sub_5ms_pause() {
 
     for i in 1..=1_000u64 {
         let base_gen = updater.active_generation().expect("active gen");
-        let next_gen = base_gen + 1;
+        let next_gen = updater.high_water_generation().max(base_gen) + 1;
         let label = format!("rel-{i}");
         let mut plan_migration: Option<MigrationFn> = None;
         let mut post_swap_probe: Option<LiveRequest> = None;
@@ -537,7 +675,8 @@ fn w07_1000_updates_under_concurrent_load_zero_loss_and_sub_5ms_pause() {
     // Re-attempting a quarantined faulted digest must fail closed.
     if let Some(bad_sha) = quarantined_sample {
         let base = updater.active_generation().expect("base");
-        let reuse = Arc::new(LedgerProgram::new_with_epoch(base + 1, "reuse-bad", 1, bad_sha));
+        let reuse_gen = updater.high_water_generation().max(base) + 1;
+        let reuse = Arc::new(LedgerProgram::new_with_epoch(reuse_gen, "reuse-bad", 1, bad_sha));
         let res = updater.update(UpdatePlan::new(base, reuse));
         assert!(matches!(res, Err(LiveError::FaultedVersionRejected { .. })));
     }
@@ -920,19 +1059,38 @@ fn w07_recording_proof_fail_closed_controls() {
             RequestOutcome::Ok(LiveResponse::ok(200, "110"))
         }
         fn prove_recording(&self, archive: &RequestArchive) -> Result<CandidateRun, String> {
+            assert_no_oracle_events(archive)?;
             let mut bad_cols = std::collections::BTreeMap::new();
             bad_cols.insert("bal".to_owned(), DbCell::I64(999));
-            let mut run = make_replay_candidate(archive, 0, false);
-            if let Some(first) = run.requests_executed.first_mut() {
-                first.writes = vec![StagedWrite {
-                    table: "accounts".to_owned(),
-                    op: "update".to_owned(),
-                    pk: "1".to_owned(),
-                    version: 1,
-                    cols: bad_cols,
-                }];
+            let mut execs = Vec::new();
+            for ev in &archive.events {
+                if ev.kind == RunEventKind::RequestStart {
+                    execs.push(RequestExecution {
+                        request_id: ev.request_id.clone(),
+                        response_status: 200,
+                        response_body: "110".to_owned(),
+                        writes: vec![StagedWrite {
+                            table: "accounts".to_owned(),
+                            op: "update".to_owned(),
+                            pk: "1".to_owned(),
+                            version: 1,
+                            cols: bad_cols.clone(),
+                        }],
+                        span: None,
+                        callers: Vec::new(),
+                        committed: true,
+                    });
+                }
             }
-            Ok(run)
+            Ok(CandidateRun {
+                requests_executed: execs,
+                opened_handles: Vec::new(),
+                closed_handles: Vec::new(),
+                ownership_violations: Vec::new(),
+                inconclusive_gap: None,
+                live_io_attempted: false,
+                validation_probe_rejected: None,
+            })
         }
     }
     let bad_sql_prog = Arc::new(WrongSqlWriteProgram(VersionMeta {
@@ -1142,7 +1300,7 @@ fn w07_real_mir_vm_live_update_slmsnp01_and_schema_migration() {
     ));
     let v3_type_mod = Arc::new(build_mir_step_module(
         "mir_v3_type",
-        2,
+        1,
         vec![FieldDef {
             name: "count".to_owned(),
             ty: Type::F64,
@@ -1150,6 +1308,25 @@ fn w07_real_mir_vm_live_update_slmsnp01_and_schema_migration() {
             default_value: None,
         }],
     ));
+    let v3_diff_body_mod = Arc::new(build_mir_step_module(
+        "mir_v1",
+        999,
+        vec![FieldDef {
+            name: "count".to_owned(),
+            ty: Type::I64,
+            span,
+            default_value: None,
+        }],
+    ));
+    // Defect #11: digest ignores tag and hashes actual MIR structure/constants.
+    assert_eq!(
+        VmLiveProgram::module_digest(&v1_mod, "step", "tag-a"),
+        VmLiveProgram::module_digest(&v1_mod, "step", "tag-b")
+    );
+    assert_ne!(
+        VmLiveProgram::module_digest(&v1_mod, "step", "same"),
+        VmLiveProgram::module_digest(&v3_diff_body_mod, "step", "same")
+    );
 
     // 1. Strict slime_replay::schema migration (additive explicit default OK; type change rejected without converter).
     let old_world = Value::Struct {
@@ -1197,6 +1374,23 @@ fn w07_real_mir_vm_live_update_slmsnp01_and_schema_migration() {
         Err(LiveError::MigrationPanicked { .. })
     ));
 
+    // Defect #7: MirWorldConverter returning scalar or wrong field type must be rejected.
+    let scalar_conv: slime_live::MirWorldConverter = Arc::new(|_, _, _| Ok(Value::I64(42)));
+    assert!(matches!(
+        migrate_mir_world(&v1_mod, &v3_type_mod, "World", &old_world, &[], Some(&scalar_conv)),
+        Err(LiveError::MigrationInvalidState(_))
+    ));
+    let wrong_ty_conv: slime_live::MirWorldConverter = Arc::new(|_, _, _| {
+        Ok(Value::Struct {
+            id: StructId(0),
+            fields: vec![Value::I64(41)],
+        })
+    });
+    assert!(matches!(
+        migrate_mir_world(&v1_mod, &v3_type_mod, "World", &old_world, &[], Some(&wrong_ty_conv)),
+        Err(LiveError::MigrationInvalidState(_))
+    ));
+
     // 2. Host VmLiveProgram inside LiveUpdater with real SLMSNP01 snapshot round-trip.
     let make_vm_prog = |generation: u64, tag: &str, m: Arc<Module>| {
         let meta = VersionMeta {
@@ -1238,8 +1432,41 @@ fn w07_real_mir_vm_live_update_slmsnp01_and_schema_migration() {
                 }
             },
         );
-        let prove = Arc::new(|_m: &Module, _h: &str, archive: &RequestArchive| {
-            Ok(make_replay_candidate(archive, 0, false))
+        let prove = Arc::new(|module: &Module, handler: &str, archive: &RequestArchive| {
+            assert_no_oracle_events(archive)?;
+            let mut cur = prestate_balance(archive)?;
+            let mut execs = Vec::new();
+            for ev in &archive.events {
+                if ev.kind == RunEventKind::RequestStart {
+                    let req = request_from_event(ev);
+                    let delta = req.payload.parse::<i64>().unwrap_or(0);
+                    let mut vm = Vm::new(module);
+                    match vm.call_by_name(handler, vec![Value::I64(cur), Value::I64(delta)]) {
+                        Ok(Value::I64(next)) => {
+                            cur = next;
+                            execs.push(RequestExecution {
+                                request_id: req.request_id,
+                                response_status: 200,
+                                response_body: format!("{next}"),
+                                writes: Vec::new(),
+                                span: None,
+                                callers: Vec::new(),
+                                committed: true,
+                            });
+                        }
+                        other => return Err(format!("VM replay returned {other:?}")),
+                    }
+                }
+            }
+            Ok(CandidateRun {
+                requests_executed: execs,
+                opened_handles: Vec::new(),
+                closed_handles: Vec::new(),
+                ownership_violations: Vec::new(),
+                inconclusive_gap: None,
+                live_io_attempted: false,
+                validation_probe_rejected: None,
+            })
         });
         Arc::new(VmLiveProgram::new(meta, m, "step", 0, handle, prove))
     };
@@ -1275,12 +1502,16 @@ fn w07_real_mir_vm_live_update_slmsnp01_and_schema_migration() {
             .serve(&make_req("m-2", "POST", "/step", "5", true))
             .expect("m-2")
             .body,
-        "15"
+        "10"
     );
-    // Roll back from mir-v2 (mult=2) to warm mir-v1 (mult=1) and confirm m-2 is preserved!
+    // Roll back from mir-v2 to warm mir-v1 and confirm m-2 is preserved (5 + 5 = 10 -> +5 = 15)!
     let rb = updater.rollback().expect("rollback mir-v2 -> mir-v1");
     assert_eq!(rb.to_gen, 1);
     assert_eq!(rb.replayed_requests, 1);
+    assert_eq!(
+        updater.active_field("balance").expect("bal"),
+        Some(StateValue::I64(10))
+    );
     assert_eq!(
         updater
             .serve(&make_req("m-3", "POST", "/step", "5", true))
@@ -1288,6 +1519,382 @@ fn w07_real_mir_vm_live_update_slmsnp01_and_schema_migration() {
             .body,
         "15"
     );
+}
+
+#[test]
+fn w07_round2_regressions_all_review_defects() {
+    // Defect #4: min_recordings_for_update == 0 rejected, empty & unreplied archives rejected.
+    let v_zero = Arc::new(LedgerProgram::new(1, "r2-v1", false, FaultKind::None));
+    let s_zero = LiveState::new(v_zero.meta().schema.clone(), 4096, 1).expect("s");
+    assert!(matches!(
+        LiveUpdater::new(
+            LiveConfig {
+                min_recordings_for_update: 0,
+                ..LiveConfig::default()
+            },
+            v_zero,
+            s_zero
+        ),
+        Err(LiveError::InvalidConfig(_))
+    ));
+
+    let (updater, _) = init_updater(
+        LiveConfig {
+            probation_requests: 0,
+            max_rollback_journal: 0,
+            auto_record_live_requests: false,
+            ..LiveConfig::default()
+        },
+        4096,
+        16,
+    );
+    let empty_archive = RequestArchive::new(RequestHeader::default());
+    let mut empty_plan = UpdatePlan::new(
+        1,
+        Arc::new(LedgerProgram::new(2, "r2-empty-rec", false, FaultKind::None)),
+    );
+    empty_plan.extra_recordings = vec![slime_live::RecordedCase {
+        name: "empty".to_owned(),
+        archive: empty_archive,
+        contract: None,
+    }];
+    assert!(matches!(
+        updater.update(empty_plan),
+        Err(LiveError::ReplayProofFailed {
+            error_code,
+            exit_code: 4,
+            ..
+        }) if error_code == "E_INCONCLUSIVE_EMPTY_ARCHIVE"
+    ));
+
+    // Unreplied archive (RequestStart with no ResponseSent) rejected.
+    let mut rec = slime_replay::RequestRecorder::new(
+        slime_replay::RecordPolicy {
+            mode: slime_replay::RecordMode::All,
+            tier: slime_replay::CaptureTier::Complete,
+            capture_unrelated: true,
+            ..slime_replay::RecordPolicy::default()
+        },
+        RequestHeader::default(),
+    )
+    .expect("recorder");
+    rec.record_request_start("u-1", 1, "GET", "/health", b"GET /health HTTP/1.1\r\n\r\n", None, 1);
+    let mut unreplied_plan = UpdatePlan::new(
+        1,
+        Arc::new(LedgerProgram::new(2, "r2-unreplied", false, FaultKind::None)),
+    );
+    unreplied_plan.extra_recordings = vec![slime_live::RecordedCase {
+        name: "unreplied".to_owned(),
+        archive: rec.finish(),
+        contract: None,
+    }];
+    assert!(matches!(
+        updater.update(unreplied_plan),
+        Err(LiveError::ReplayProofFailed {
+            exit_code: 4,
+            ..
+        })
+    ));
+
+    // Defect #1: write probe with max_rollback_journal == 0 marks overflow -> RollbackDenied.
+    let seed_ok = record_live_exchange(
+        "default_v1",
+        1,
+        "handle_request",
+        ledger_prestate(0),
+        &make_req("seed-probe", "GET", "/health", "", false),
+        &LiveResponse::ok(200, "healthy"),
+    )
+    .expect("seed record");
+    assert!(updater.push_recording(seed_ok).expect("push seed"));
+    let v2 = Arc::new(LedgerProgram::new(2, "r2-probe-write", false, FaultKind::None));
+    let mut probe_plan = UpdatePlan::new(1, v2);
+    probe_plan.post_swap_probe = Some(make_req("wp-1", "POST", "/credit", "100", true));
+    updater.update(probe_plan).expect("swap with write probe");
+    assert_eq!(updater.active_field("balance").expect("bal"), Some(StateValue::I64(100)));
+    assert!(matches!(updater.rollback(), Err(LiveError::RollbackDenied { .. })));
+
+    // Defect #10: live_io_attempted (exit 4) IS quarantined.
+    let (up_io, _) = init_updater(LiveConfig::default(), 4096, 16);
+    let io_cand = Arc::new(LedgerProgram::new(2, "r2-live-io", false, FaultKind::ReplayLiveIo));
+    assert!(matches!(
+        up_io.update(UpdatePlan::new(1, io_cand)),
+        Err(LiveError::ReplayProofFailed { exit_code: 4, .. })
+    ));
+    let io_retry = Arc::new(LedgerProgram::new(2, "r2-live-io", false, FaultKind::None));
+    assert!(matches!(
+        up_io.update(UpdatePlan::new(1, io_retry)),
+        Err(LiveError::FaultedVersionRejected { .. })
+    ));
+
+    // Defect #8: high-water generation blocks reusing gen 2 after rolling back to gen 1.
+    let (up_hwm, _) = init_updater(
+        LiveConfig {
+            probation_requests: 0,
+            ..LiveConfig::default()
+        },
+        4096,
+        16,
+    );
+    up_hwm
+        .update(UpdatePlan::new(
+            1,
+            Arc::new(LedgerProgram::new(2, "r2-gen2", false, FaultKind::None)),
+        ))
+        .expect("swap gen 2");
+    up_hwm.rollback().expect("rollback to gen 1");
+    assert!(matches!(
+        up_hwm.update(UpdatePlan::new(
+            1,
+            Arc::new(LedgerProgram::new(2, "r2-gen2-stale", false, FaultKind::None)),
+        )),
+        Err(LiveError::NonMonotonicGeneration { active: 2, attempted: 2 })
+    ));
+
+    // Defect #9: denied fault rollback does NOT quarantine active v2.
+    let (up_q, _) = init_updater(
+        LiveConfig {
+            probation_requests: 0,
+            max_rollback_journal: 1,
+            rollback_on_trap_when_active: true,
+            ..LiveConfig::default()
+        },
+        4096,
+        16,
+    );
+    up_q.update(UpdatePlan::new(
+        1,
+        Arc::new(LedgerProgram::new(2, "r2-no-poison", false, FaultKind::PostSwapLiveTrapOnNth(3))),
+    ))
+    .expect("swap v2");
+    up_q.serve(&make_req("q-1", "POST", "/credit", "1", true)).expect("q-1");
+    up_q.serve(&make_req("q-2", "POST", "/credit", "1", true)).expect("q-2 overflow");
+    assert!(matches!(
+        up_q.serve(&make_req("q-3", "POST", "/credit", "1", true)),
+        Err(LiveError::RollbackDenied { .. })
+    ));
+    assert_eq!(up_q.faulted_digest_count().expect("not quarantined"), 0);
+    assert_eq!(up_q.active_generation().expect("still v2"), 2);
+
+    // Defect #12: RecordingBuffer enforces exact encoded byte size including header.
+    let big_case = record_live_exchange(
+        "schema_long_name",
+        1,
+        "handle_request",
+        Vec::new(),
+        &make_req("sz-1", "GET", "/health", "", false),
+        &LiveResponse::ok(200, "healthy"),
+    )
+    .expect("record");
+    let exact_len = big_case.archive.encode().expect("encode").len();
+    assert!(exact_len > 256);
+    let mut buf = RecordingBuffer::new(10, exact_len - 1);
+    assert!(!buf.push(big_case.clone()));
+    let mut buf_fit = RecordingBuffer::new(10, exact_len);
+    assert!(buf_fit.push(big_case));
+}
+
+#[test]
+fn w07_round2_app_rejected_delta_and_rollback_and_invariant_guards() {
+    // Defect #2: AppRejected on already-committed delta request aborts with DeltaTrap.
+    struct RejectSpecialProgram {
+        meta: VersionMeta,
+        reject_special: bool,
+        negative_on_replay: bool,
+    }
+    impl LiveProgram for RejectSpecialProgram {
+        fn meta(&self) -> &VersionMeta {
+            &self.meta
+        }
+        fn validate_invariant(&self, state: &LiveState) -> Result<(), String> {
+            match state.get_field("balance") {
+                Some(StateValue::I64(v)) if *v >= 0 => Ok(()),
+                other => Err(format!("negative balance {other:?}")),
+            }
+        }
+        fn prestate_before_request(&self, state: &LiveState, _req: &LiveRequest) -> Vec<TablePrestate> {
+            let bal = match state.get_field("balance") {
+                Some(StateValue::I64(v)) => *v,
+                _ => 0,
+            };
+            ledger_prestate(bal)
+        }
+        fn handle(&self, state: &mut LiveState, req: &LiveRequest) -> RequestOutcome {
+            if req.path == "/health" {
+                return RequestOutcome::Ok(LiveResponse::ok(200, "healthy"));
+            }
+            if req.path == "/special" {
+                if self.reject_special {
+                    return RequestOutcome::AppRejected(LiveResponse::ok(400, "unsupported"));
+                }
+                if self.negative_on_replay && state.seq > 0 {
+                    let _ = state.set_field("balance", StateValue::I64(-500));
+                    return RequestOutcome::Ok(LiveResponse::ok(200, "-500"));
+                }
+                let cur = match state.get_field("balance") {
+                    Some(StateValue::I64(v)) => *v,
+                    _ => 0,
+                };
+                let next = cur + 50;
+                let _ = state.set_field("balance", StateValue::I64(next));
+                return RequestOutcome::Ok(LiveResponse {
+                    status: 200,
+                    body: format!("{next}"),
+                    writes: ledger_write(next),
+                    span: None,
+                    callers: Vec::new(),
+                    committed: true,
+                });
+            }
+            RequestOutcome::AppRejected(LiveResponse::ok(404, "missing"))
+        }
+        fn prove_recording(&self, archive: &RequestArchive) -> Result<CandidateRun, String> {
+            replay_via_handler(self, archive, 0, false)
+        }
+    }
+
+    // Part A: Delta catch-up AppRejected -> DeltaTrap (balance stays 50 on v1!).
+    let p1 = Arc::new(RejectSpecialProgram {
+        meta: VersionMeta {
+            version_id: "sp-v1".to_owned(),
+            generation: 1,
+            content_sha256: digest("sp-v1"),
+            schema: schema_i64(1),
+            capability_epoch: 1,
+        },
+        reject_special: false,
+        negative_on_replay: false,
+    });
+    let s1 = LiveState::new(p1.meta().schema.clone(), 4096, 1).expect("s1");
+    let up = Arc::new(LiveUpdater::new(
+        LiveConfig {
+            probation_requests: 0,
+            ..LiveConfig::default()
+        },
+        p1,
+        s1,
+    )
+    .expect("up"));
+    up.serve(&make_req("sp-seed", "GET", "/health", "", false)).expect("seed");
+    let arrived = Arc::new(AtomicBool::new(false));
+    let arrived_m = Arc::clone(&arrived);
+    let arrived_w = Arc::clone(&arrived);
+    let up_w = Arc::clone(&up);
+    let mig: MigrationFn = Arc::new(move |old, ns| {
+        let dl = Instant::now() + Duration::from_millis(200);
+        while !arrived_m.load(Ordering::Acquire) && Instant::now() < dl {
+            thread::sleep(Duration::from_micros(200));
+        }
+        Ok(old.clone_with_schema(ns))
+    });
+    let t = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(5));
+        up_w.serve(&make_req("sp-1", "POST", "/special", "", true)).expect("special ok on v1");
+        arrived_w.store(true, Ordering::Release);
+    });
+    let mut plan = UpdatePlan::new(
+        1,
+        Arc::new(RejectSpecialProgram {
+            meta: VersionMeta {
+                version_id: "sp-v2".to_owned(),
+                generation: 2,
+                content_sha256: digest("sp-v2"),
+                schema: schema_i64(2),
+                capability_epoch: 1,
+            },
+            reject_special: true,
+            negative_on_replay: false,
+        }),
+    );
+    plan.migration = Some(mig);
+    let res = up.update(plan);
+    t.join().expect("join");
+    assert!(matches!(res, Err(LiveError::DeltaTrap { .. })));
+    assert_eq!(up.active_field("balance").expect("bal"), Some(StateValue::I64(50)));
+
+    // Part B: Rollback AppRejected -> RollbackReplayFailed (never silently drops +25!).
+    let rp1 = Arc::new(RejectSpecialProgram {
+        meta: VersionMeta {
+            version_id: "rp-v1".to_owned(),
+            generation: 1,
+            content_sha256: digest("rp-v1"),
+            schema: schema_i64(1),
+            capability_epoch: 1,
+        },
+        reject_special: true,
+        negative_on_replay: false,
+    });
+    let up_r = LiveUpdater::new(
+        LiveConfig {
+            probation_requests: 0,
+            ..LiveConfig::default()
+        },
+        rp1,
+        LiveState::new(schema_i64(1), 4096, 1).expect("sr1"),
+    )
+    .expect("up_r");
+    up_r.serve(&make_req("rp-seed", "GET", "/health", "", false)).expect("seed");
+    up_r.update(UpdatePlan::new(
+        1,
+        Arc::new(RejectSpecialProgram {
+            meta: VersionMeta {
+                version_id: "rp-v2".to_owned(),
+                generation: 2,
+                content_sha256: digest("rp-v2"),
+                schema: schema_i64(2),
+                capability_epoch: 1,
+            },
+            reject_special: false,
+            negative_on_replay: false,
+        }),
+    ))
+    .expect("swap rp-v2");
+    up_r.serve(&make_req("rp-1", "POST", "/special", "", true)).expect("rp-1");
+    assert!(matches!(up_r.rollback(), Err(LiveError::RollbackReplayFailed { .. })));
+    assert_eq!(up_r.active_generation().expect("still v2"), 2);
+    assert_eq!(up_r.active_field("balance").expect("kept 50"), Some(StateValue::I64(50)));
+
+    // Part C: Rollback validate_invariant failure -> RollbackReplayFailed (blocks -500!).
+    let ip1 = Arc::new(RejectSpecialProgram {
+        meta: VersionMeta {
+            version_id: "ip-v1".to_owned(),
+            generation: 1,
+            content_sha256: digest("ip-v1"),
+            schema: schema_i64(1),
+            capability_epoch: 1,
+        },
+        reject_special: false,
+        negative_on_replay: true,
+    });
+    let up_i = LiveUpdater::new(
+        LiveConfig {
+            probation_requests: 0,
+            ..LiveConfig::default()
+        },
+        ip1,
+        LiveState::new(schema_i64(1), 4096, 1).expect("si1"),
+    )
+    .expect("up_i");
+    up_i.serve(&make_req("ip-seed", "GET", "/health", "", false)).expect("seed");
+    up_i.update(UpdatePlan::new(
+        1,
+        Arc::new(RejectSpecialProgram {
+            meta: VersionMeta {
+                version_id: "ip-v2".to_owned(),
+                generation: 2,
+                content_sha256: digest("ip-v2"),
+                schema: schema_i64(2),
+                capability_epoch: 1,
+            },
+            reject_special: false,
+            negative_on_replay: false,
+        }),
+    ))
+    .expect("swap ip-v2");
+    up_i.serve(&make_req("ip-1", "POST", "/special", "", true)).expect("ip-1");
+    assert!(matches!(up_i.rollback(), Err(LiveError::RollbackReplayFailed { .. })));
+    assert_eq!(up_i.active_generation().expect("still v2"), 2);
+    assert_eq!(up_i.active_field("balance").expect("kept 50"), Some(StateValue::I64(50)));
 }
 
 trait LiveStateTestExt {

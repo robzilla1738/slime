@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use slime_mir::{Module, StructDef};
+use slime_mir::{Module, StructDef, Type};
 use slime_replay::request_proof::CandidateRun;
 use slime_replay::request_run::RequestArchive;
 use slime_replay::schema::{apply_schema_plan, validate_schema_transition};
@@ -77,6 +77,72 @@ pub fn restore_vm_for_update<'m>(
     Ok(vm)
 }
 
+fn value_matches_mir_type(val: &Value, ty: &Type, module: &Module) -> bool {
+    match (val, ty) {
+        (Value::Unit, Type::Unit)
+        | (Value::Bool(_), Type::Bool)
+        | (Value::I32(_), Type::I32)
+        | (Value::I64(_), Type::I64)
+        | (Value::U32(_), Type::U32)
+        | (Value::U64(_), Type::U64)
+        | (Value::F32(_), Type::F32)
+        | (Value::F64(_), Type::F64)
+        | (Value::Vec2(_), Type::Vec2)
+        | (Value::Vec3(_), Type::Vec3)
+        | (Value::Vec4(_), Type::Vec4)
+        | (Value::Mat4(_), Type::Mat4)
+        | (Value::Handle(_), Type::Handle(_))
+        | (Value::Table(_), Type::Table(_))
+        | (Value::Columns(_), Type::Columns(_))
+        | (Value::ColumnsView { .. }, Type::ColumnsView { .. })
+        | (Value::Func(_), Type::Func(_)) => true,
+        (Value::Struct { id, fields }, Type::Struct(expected_id)) => {
+            if id != expected_id {
+                return false;
+            }
+            let Some(def) = module.structs.iter().find(|s| s.id == *expected_id) else {
+                return false;
+            };
+            fields.len() == def.fields.len()
+                && fields
+                    .iter()
+                    .zip(&def.fields)
+                    .all(|(fv, fd)| value_matches_mir_type(fv, &fd.ty, module))
+        }
+        (Value::Enum { id, variant, payload }, Type::Enum(expected_id)) => {
+            if id != expected_id {
+                return false;
+            }
+            let Some(def) = module.enums.iter().find(|e| e.id == *expected_id) else {
+                return false;
+            };
+            let Some(vdef) = def.variants.get(*variant as usize) else {
+                return false;
+            };
+            payload.len() == vdef.payload.len()
+                && payload
+                    .iter()
+                    .zip(&vdef.payload)
+                    .all(|(pv, pt)| value_matches_mir_type(pv, pt, module))
+        }
+        (Value::Tuple(elems), Type::Tuple(tys)) => {
+            elems.len() == tys.len()
+                && elems
+                    .iter()
+                    .zip(tys)
+                    .all(|(ev, et)| value_matches_mir_type(ev, et, module))
+        }
+        (Value::Array(elems), Type::Array(elem_ty, len)) => {
+            elems.len() == *len as usize
+                && elems
+                    .iter()
+                    .all(|ev| value_matches_mir_type(ev, elem_ty, module))
+        }
+        (Value::Ref(_), Type::Ref { .. }) | (Value::Slice { .. }, Type::Slice { .. }) => true,
+        _ => false,
+    }
+}
+
 /// Migrates a flat MIR world `Value::Struct` strictly using `slime_replay::schema` for
 /// compatible/additive/explicit-rename changes, or requires `custom_converter` for type changes.
 pub fn migrate_mir_world(
@@ -95,19 +161,51 @@ pub fn migrate_mir_world(
         let old_def_c = old_def.clone();
         let new_def_c = new_def.clone();
         let conv = Arc::clone(conv);
-        return match catch_panic_result(move || conv(&old_cloned, &old_def_c, &new_def_c)) {
-            Ok(v) => Ok(v),
-            Err(Ok(reason)) => Err(LiveError::MigrationFailed {
-                from_gen: 0,
-                to_gen: 0,
-                reason,
-            }),
-            Err(Err(payload)) => Err(LiveError::MigrationPanicked {
-                from_gen: 0,
-                to_gen: 0,
-                payload,
-            }),
+        let converted = match catch_panic_result(move || conv(&old_cloned, &old_def_c, &new_def_c))
+        {
+            Ok(v) => v,
+            Err(Ok(reason)) => {
+                return Err(LiveError::MigrationFailed {
+                    from_gen: 0,
+                    to_gen: 0,
+                    reason,
+                });
+            }
+            Err(Err(payload)) => {
+                return Err(LiveError::MigrationPanicked {
+                    from_gen: 0,
+                    to_gen: 0,
+                    payload,
+                });
+            }
         };
+        let Value::Struct { id, ref fields } = converted else {
+            return Err(LiveError::MigrationInvalidState(format!(
+                "custom MIR converter for `{struct_name}` must return Value::Struct"
+            )));
+        };
+        if id != new_def.id {
+            return Err(LiveError::MigrationInvalidState(format!(
+                "custom MIR converter returned StructId({}) instead of expected StructId({})",
+                id.0, new_def.id.0
+            )));
+        }
+        if fields.len() != new_def.fields.len() {
+            return Err(LiveError::MigrationInvalidState(format!(
+                "custom MIR converter returned {} fields for `{struct_name}`, expected {}",
+                fields.len(),
+                new_def.fields.len()
+            )));
+        }
+        for (fv, fd) in fields.iter().zip(&new_def.fields) {
+            if !value_matches_mir_type(fv, &fd.ty, new_module) {
+                return Err(LiveError::MigrationInvalidState(format!(
+                    "custom MIR converter field `{}` does not match expected type {:?}",
+                    fd.name, fd.ty
+                )));
+            }
+        }
+        return Ok(converted);
     }
 
     let plan = validate_schema_transition(old_def, new_def, explicit_renames)
@@ -183,20 +281,61 @@ impl VmLiveProgram {
         roundtrip_slmsnp01(&snap)
     }
 
-    /// Computes a deterministic SHA-256 digest of a module's name and handler metadata.
-    pub fn module_digest(module: &Module, handler_fn: &str, tag: &str) -> [u8; 32] {
+    /// Computes a deterministic SHA-256 digest of a module's actual MIR structure
+    /// (structs, enums, globals, functions, locals, blocks, statements, and terminators).
+    ///
+    /// The `_tag` label is intentionally ignored so identical code produces the same digest
+    /// while any change to instructions, constants, or signatures produces a distinct digest.
+    pub fn module_digest(module: &Module, handler_fn: &str, _tag: &str) -> [u8; 32] {
         let mut buf = Vec::new();
         buf.extend_from_slice(module.name.as_bytes());
         buf.push(0);
         buf.extend_from_slice(handler_fn.as_bytes());
         buf.push(0);
-        buf.extend_from_slice(tag.as_bytes());
-        buf.push(0);
+        for s in &module.structs {
+            buf.extend_from_slice(b"S:");
+            buf.extend_from_slice(s.name.as_bytes());
+            buf.push(u8::from(s.is_copy));
+            buf.push(u8::from(s.is_world));
+            for f in &s.fields {
+                buf.extend_from_slice(format!("{}:{:?}={:?};", f.name, f.ty, f.default_value).as_bytes());
+            }
+        }
+        for e in &module.enums {
+            buf.extend_from_slice(b"E:");
+            buf.extend_from_slice(e.name.as_bytes());
+            buf.push(u8::from(e.is_copy));
+            for v in &e.variants {
+                buf.extend_from_slice(format!("{}:{:?};", v.name, v.payload).as_bytes());
+            }
+        }
+        for g in &module.globals {
+            buf.extend_from_slice(
+                format!(
+                    "G:{}:{:?}={:?}:{}:{};",
+                    g.name, g.ty, g.init, g.is_param, g.is_mut
+                )
+                .as_bytes(),
+            );
+        }
         for f in &module.functions {
-            buf.extend_from_slice(f.name.as_bytes());
-            buf.push(b':');
-            buf.extend_from_slice(format!("{:?}", f.ret_ty).as_bytes());
-            buf.push(b';');
+            buf.extend_from_slice(
+                format!(
+                    "F:{}:{}:{}:{:?}:{};",
+                    f.name, f.param_count, f.entry_block.0, f.ret_ty, f.locals.len()
+                )
+                .as_bytes(),
+            );
+            for l in &f.locals {
+                buf.extend_from_slice(format!("L:{}:{:?}:{};", l.name, l.ty, l.mutable).as_bytes());
+            }
+            for (bi, blk) in f.blocks.iter().enumerate() {
+                buf.extend_from_slice(format!("B:{bi}:").as_bytes());
+                for stmt in &blk.stmts {
+                    buf.extend_from_slice(format!("{stmt:?};").as_bytes());
+                }
+                buf.extend_from_slice(format!("T:{:?};", blk.terminator).as_bytes());
+            }
         }
         sha256(&buf)
     }

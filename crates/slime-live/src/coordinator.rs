@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -91,6 +92,12 @@ impl LiveConfig {
         if self.max_pause_budget_us == 0 {
             return Err(LiveError::InvalidConfig(
                 "max_pause_budget_us must be > 0".to_owned(),
+            ));
+        }
+        if self.min_recordings_for_update == 0 {
+            return Err(LiveError::InvalidConfig(
+                "min_recordings_for_update must be >= 1 (recording proof cannot be disabled)"
+                    .to_owned(),
             ));
         }
         if self.probation_requests > self.max_rollback_journal {
@@ -401,6 +408,12 @@ struct ActiveView {
     previous: Option<Arc<VersionSlot>>,
 }
 
+/// Bounded FIFO quarantine of faulted candidate SHA-256 digests.
+///
+/// While a digest remains inside the bounded `cap` window (default `4,096`),
+/// re-deploying it fails with [`LiveError::FaultedVersionRejected`]. Once more than
+/// `cap` distinct faulted digests arrive, the oldest digest is evicted so memory stays
+/// strictly bounded across long-lived processes.
 struct FaultedQuarantine {
     cap: usize,
     set: BTreeSet<[u8; 32]>,
@@ -443,6 +456,7 @@ impl FaultedQuarantine {
 /// 4. leaf locks: `recorder_mu`, `faulted_mu`, `metrics_mu`, `audit_mu`.
 pub struct LiveUpdater {
     config: LiveConfig,
+    high_water_gen: AtomicU64,
     swap_mu: Mutex<()>,
     active_view: RwLock<ActiveView>,
     recorder_mu: Mutex<RecordingBuffer>,
@@ -500,6 +514,7 @@ impl LiveUpdater {
             });
         }
 
+        let initial_gen = initial_program.meta().generation;
         let slot = Arc::new(VersionSlot::new(
             initial_program,
             initial_state,
@@ -507,6 +522,7 @@ impl LiveUpdater {
             None,
         ));
         Ok(Self {
+            high_water_gen: AtomicU64::new(initial_gen),
             recorder_mu: Mutex::new(RecordingBuffer::new(
                 config.max_retained_recordings,
                 config.max_retained_recording_bytes,
@@ -530,6 +546,11 @@ impl LiveUpdater {
             .read()
             .map_err(|_| LiveError::InternalPoisoned("active_view"))?;
         Ok(view.active.generation())
+    }
+
+    /// Returns the highest generation ever swapped live (never decreases across rollbacks).
+    pub fn high_water_generation(&self) -> u64 {
+        self.high_water_gen.load(Ordering::SeqCst)
     }
 
     /// Returns the warm previous generation, if retained.
@@ -673,10 +694,9 @@ impl LiveUpdater {
                     }
                     SlotStatus::Active | SlotStatus::Probation { .. } => {
                         let in_probation = matches!(guard.status, SlotStatus::Probation { .. });
-                        let save_ckpt = in_probation
-                            || req.is_write
-                            || self.config.rollback_on_trap_when_active;
-                        let backup = save_ckpt.then(|| guard.state.cow_checkpoint());
+                        // Snapshot unconditionally before every request so even a mutating read
+                        // handler that traps or panics leaves zero partial state corruption.
+                        let backup = Some(guard.state.cow_checkpoint());
                         let prestate = if self.config.auto_record_live_requests {
                             slot.program.prestate_before_request(&guard.state, req)
                         } else {
@@ -871,12 +891,13 @@ impl LiveUpdater {
                 },
             ));
         }
-        if new_meta.generation <= old_meta.generation {
+        let hwm = self.high_water_gen.load(Ordering::SeqCst);
+        if new_meta.generation <= old_meta.generation || new_meta.generation <= hwm {
             return Err(self.reject_pre_swap(
                 old_meta.generation,
                 new_meta.generation,
                 LiveError::NonMonotonicGeneration {
-                    active: old_meta.generation,
+                    active: old_meta.generation.max(hwm),
                     attempted: new_meta.generation,
                 },
             ));
@@ -931,10 +952,15 @@ impl LiveUpdater {
         ) {
             Ok(s) => s,
             Err(err) => {
-                // Quarantine candidate digests that failed actual execution proofs (exit_code == 1).
+                // Quarantine candidate digests that failed execution proofs (`exit_code == 1`)
+                // or attempted forbidden live OS I/O (`E_INCONCLUSIVE_UNSUPPORTED_EFFECT`).
                 if matches!(
-                    err,
-                    LiveError::ReplayProofFailed { exit_code: 1, .. }
+                    &err,
+                    LiveError::ReplayProofFailed {
+                        exit_code,
+                        error_code,
+                        ..
+                    } if *exit_code == 1 || error_code == "E_INCONCLUSIVE_UNSUPPORTED_EFFECT"
                 ) {
                     self.quarantine_digest(new_meta.content_sha256);
                 }
@@ -1061,7 +1087,9 @@ impl LiveUpdater {
                 old_g.tracking_delta = false;
                 let stale_delta = std::mem::take(&mut old_g.delta_ring);
                 drop(old_g);
+                let pause_us = swap_t0.elapsed().as_micros() as u64;
                 drop(stale_delta);
+                self.record_swap_pause(pause_us);
                 continue;
             }
             let tail_count = old_g
@@ -1157,6 +1185,8 @@ impl LiveUpdater {
             drop(old_g);
 
             let cutover_pause_us = swap_t0.elapsed().as_micros() as u64;
+            self.high_water_gen
+                .fetch_max(new_meta.generation, Ordering::SeqCst);
             drop(stale_delta);
             drop(stale_journal);
             self.record_swap_pause(cutover_pause_us);
@@ -1306,7 +1336,6 @@ impl LiveUpdater {
             cur_g.rollback_journal_overflowed = false;
             (orig, j, ov, cur_slot.program.meta().content_sha256)
         };
-        self.quarantine_digest(bad_digest);
 
         if overflowed {
             if let Ok(mut cur_g) = cur_slot.inner.lock() {
@@ -1319,61 +1348,19 @@ impl LiveUpdater {
             });
         }
 
-        // Step 2: Lock warm previous slot, replay committed probation requests, flip Active.
-        let mut replayed = 0usize;
-        {
-            let mut prev_g = prev_slot
-                .inner
-                .lock()
-                .map_err(|_| LiveError::InternalPoisoned("slot.inner"))?;
-            let restore_backup = prev_g.state.cow_checkpoint();
-            for req in &journal {
-                let res = catch_unwind(AssertUnwindSafe(|| {
-                    prev_slot.program.handle(&mut prev_g.state, req)
-                }));
-                match res {
-                    Ok(RequestOutcome::Ok(_)) => {
-                        prev_g.state.seq = prev_g.state.seq.saturating_add(1);
-                        replayed += 1;
-                    }
-                    Ok(RequestOutcome::AppRejected(_)) => {}
-                    Ok(RequestOutcome::Trap(e)) => {
-                        let req_id = req.request_id.clone();
-                        prev_g.state = restore_backup;
-                        drop(prev_g);
-                        if let Ok(mut cur_g) = cur_slot.inner.lock() {
-                            cur_g.status = orig_status;
-                            cur_g.rollback_journal = journal;
-                        }
-                        return Err(LiveError::RollbackReplayFailed {
-                            target_gen: prev_slot.generation(),
-                            request_id: req_id,
-                            reason: e,
-                        });
-                    }
-                    Err(p) => {
-                        let req_id = req.request_id.clone();
-                        prev_g.state = restore_backup;
-                        drop(prev_g);
-                        if let Ok(mut cur_g) = cur_slot.inner.lock() {
-                            cur_g.status = orig_status;
-                            cur_g.rollback_journal = journal;
-                        }
-                        return Err(LiveError::RollbackReplayFailed {
-                            target_gen: prev_slot.generation(),
-                            request_id: req_id,
-                            reason: format!("panic: {}", panic_payload_string(p)),
-                        });
-                    }
+        // Step 2: Lock warm previous slot, replay committed probation requests + verify invariants.
+        let replayed = match self.replay_journal_onto_previous(&prev_slot, &journal) {
+            Ok(count) => count,
+            Err(err) => {
+                if let Ok(mut cur_g) = cur_slot.inner.lock() {
+                    cur_g.status = orig_status;
+                    cur_g.rollback_journal = journal;
                 }
+                return Err(err);
             }
-            prev_g.status = SlotStatus::Active;
-            prev_g.rollback_journal.clear();
-            prev_g.rollback_journal_overflowed = false;
-            prev_g.post_swap_requests = 0;
-        }
+        };
 
-        // Step 3: Publish restored warm slot and clear `previous` (prevents double-rollback reuse).
+        // Step 3: Publish restored warm slot, quarantine faulted digest, and clear `previous`.
         {
             let mut view = self
                 .active_view
@@ -1382,9 +1369,80 @@ impl LiveUpdater {
             view.active = Arc::clone(&prev_slot);
             view.previous = None;
         }
+        self.quarantine_digest(bad_digest);
         let pause_us = rb_t0.elapsed().as_micros() as u64;
-        self.bump_metric(|m| m.rollback_pauses.push(pause_us));
+        self.record_rollback_pause(pause_us, false);
         Ok((pause_us, replayed))
+    }
+
+    fn replay_journal_onto_previous(
+        &self,
+        prev_slot: &Arc<VersionSlot>,
+        journal: &[LiveRequest],
+    ) -> Result<usize, LiveError> {
+        let mut prev_g = prev_slot
+            .inner
+            .lock()
+            .map_err(|_| LiveError::InternalPoisoned("slot.inner"))?;
+        let backup = prev_g.state.cow_checkpoint();
+        let mut replayed = 0usize;
+        for req in journal {
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                prev_slot.program.handle(&mut prev_g.state, req)
+            }));
+            match res {
+                Ok(RequestOutcome::Ok(_)) => {
+                    prev_g.state.seq = prev_g.state.seq.saturating_add(1);
+                    if let Err(err) =
+                        catch_panic_result(|| prev_slot.program.validate_invariant(&prev_g.state))
+                    {
+                        let reason = match err {
+                            Ok(e) => format!("invariant failed: {e}"),
+                            Err(p) => format!("invariant panicked: {p}"),
+                        };
+                        prev_g.state = backup;
+                        return Err(LiveError::RollbackReplayFailed {
+                            target_gen: prev_slot.generation(),
+                            request_id: req.request_id.clone(),
+                            reason,
+                        });
+                    }
+                    replayed += 1;
+                }
+                Ok(RequestOutcome::AppRejected(resp)) => {
+                    prev_g.state = backup;
+                    return Err(LiveError::RollbackReplayFailed {
+                        target_gen: prev_slot.generation(),
+                        request_id: req.request_id.clone(),
+                        reason: format!(
+                            "previous version rejected already-committed request with status {}: {}",
+                            resp.status, resp.body
+                        ),
+                    });
+                }
+                Ok(RequestOutcome::Trap(e)) => {
+                    prev_g.state = backup;
+                    return Err(LiveError::RollbackReplayFailed {
+                        target_gen: prev_slot.generation(),
+                        request_id: req.request_id.clone(),
+                        reason: e,
+                    });
+                }
+                Err(p) => {
+                    prev_g.state = backup;
+                    return Err(LiveError::RollbackReplayFailed {
+                        target_gen: prev_slot.generation(),
+                        request_id: req.request_id.clone(),
+                        reason: format!("panic: {}", panic_payload_string(p)),
+                    });
+                }
+            }
+        }
+        prev_g.status = SlotStatus::Active;
+        prev_g.rollback_journal.clear();
+        prev_g.rollback_journal_overflowed = false;
+        prev_g.post_swap_requests = 0;
+        Ok(replayed)
     }
 
     fn rollback_explicit_locked(&self, allow_discard: bool) -> Result<RollbackOutcome, LiveError> {
@@ -1432,55 +1490,23 @@ impl LiveUpdater {
         let mut used_reverse = false;
         let mut dropped = 0usize;
 
-        {
+        if !overflowed {
+            match self.replay_journal_onto_previous(&prev_slot, &journal) {
+                Ok(count) => replayed = count,
+                Err(err) => {
+                    if let Ok(mut cur_g) = cur_slot.inner.lock() {
+                        cur_g.status = orig_status;
+                        cur_g.rollback_journal = journal;
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
             let mut prev_g = prev_slot
                 .inner
                 .lock()
                 .map_err(|_| LiveError::InternalPoisoned("slot.inner"))?;
-            let backup = prev_g.state.cow_checkpoint();
-
-            if !overflowed {
-                for req in &journal {
-                    let res = catch_unwind(AssertUnwindSafe(|| {
-                        prev_slot.program.handle(&mut prev_g.state, req)
-                    }));
-                    match res {
-                        Ok(RequestOutcome::Ok(_)) => {
-                            prev_g.state.seq = prev_g.state.seq.saturating_add(1);
-                            replayed += 1;
-                        }
-                        Ok(RequestOutcome::AppRejected(_)) => {}
-                        Ok(RequestOutcome::Trap(e)) => {
-                            let req_id = req.request_id.clone();
-                            prev_g.state = backup;
-                            drop(prev_g);
-                            if let Ok(mut cur_g) = cur_slot.inner.lock() {
-                                cur_g.status = orig_status;
-                                cur_g.rollback_journal = journal;
-                            }
-                            return Err(LiveError::RollbackReplayFailed {
-                                target_gen: to_gen,
-                                request_id: req_id,
-                                reason: e,
-                            });
-                        }
-                        Err(p) => {
-                            let req_id = req.request_id.clone();
-                            prev_g.state = backup;
-                            drop(prev_g);
-                            if let Ok(mut cur_g) = cur_slot.inner.lock() {
-                                cur_g.status = orig_status;
-                                cur_g.rollback_journal = journal;
-                            }
-                            return Err(LiveError::RollbackReplayFailed {
-                                target_gen: to_gen,
-                                request_id: req_id,
-                                reason: format!("panic: {}", panic_payload_string(p)),
-                            });
-                        }
-                    }
-                }
-            } else if let (Some(rev), Some(snap)) = (rev_mig, cur_state_snap) {
+            if let (Some(rev), Some(snap)) = (rev_mig, cur_state_snap) {
                 let target_schema = prev_slot.program.meta().schema.clone();
                 let mig_res = catch_panic_result(move || rev(&snap, &target_schema));
                 let reverted = match mig_res {
@@ -1524,6 +1550,23 @@ impl LiveUpdater {
                         actual: reverted.capability_epoch,
                     });
                 }
+                if let Err(err) =
+                    catch_panic_result(|| prev_slot.program.validate_invariant(&reverted))
+                {
+                    let reason = match err {
+                        Ok(e) => e,
+                        Err(p) => format!("panic: {p}"),
+                    };
+                    drop(prev_g);
+                    if let Ok(mut cur_g) = cur_slot.inner.lock() {
+                        cur_g.status = orig_status;
+                        cur_g.rollback_journal_overflowed = true;
+                    }
+                    return Err(LiveError::InvariantFailed {
+                        generation: to_gen,
+                        reason,
+                    });
+                }
                 prev_g.state = reverted;
                 used_reverse = true;
             } else {
@@ -1544,10 +1587,7 @@ impl LiveUpdater {
             view.previous = None;
         }
         let pause_us = rb_t0.elapsed().as_micros() as u64;
-        self.bump_metric(|m| {
-            m.explicit_rollbacks += 1;
-            m.rollback_pauses.push(pause_us);
-        });
+        self.record_rollback_pause(pause_us, true);
         self.push_audit(UpdateAuditEntry {
             kind: "rollback_explicit".to_owned(),
             from_gen,
@@ -1599,13 +1639,9 @@ impl LiveUpdater {
                     return Ok(Some(msg));
                 }
                 if probe.is_write {
-                    g.state.seq = g.state.seq.saturating_add(1);
-                    g.post_swap_requests = g.post_swap_requests.saturating_add(1);
-                    if !g.rollback_journal_overflowed
-                        && g.rollback_journal.len() < self.config.max_rollback_journal
-                    {
-                        g.rollback_journal.push(probe.clone());
-                    }
+                    // Reuse `record_commit_in_slot` so journal cap and overflow flag are enforced
+                    // identically for canary writes (including when `max_rollback_journal == 0`).
+                    self.record_commit_in_slot(&mut g, probe, false);
                 }
                 Ok(None)
             }
@@ -1729,7 +1765,15 @@ impl LiveUpdater {
                 }
                 Ok(())
             }
-            Ok(RequestOutcome::AppRejected(_)) => Ok(()),
+            Ok(RequestOutcome::AppRejected(resp)) => Err(LiveError::DeltaTrap {
+                from_gen,
+                to_gen,
+                request_id: req.request_id.clone(),
+                reason: format!(
+                    "candidate rejected already-committed delta request with status {}: {}",
+                    resp.status, resp.body
+                ),
+            }),
             Ok(RequestOutcome::Trap(reason)) => Err(LiveError::DeltaTrap {
                 from_gen,
                 to_gen,
@@ -1794,6 +1838,18 @@ impl LiveUpdater {
     fn record_swap_pause(&self, pause_us: u64) {
         self.bump_metric(|m| {
             m.swap_pauses.push(pause_us);
+            if pause_us > self.config.max_pause_budget_us {
+                m.swap_pause_violations += 1;
+            }
+        });
+    }
+
+    fn record_rollback_pause(&self, pause_us: u64, explicit: bool) {
+        self.bump_metric(|m| {
+            if explicit {
+                m.explicit_rollbacks += 1;
+            }
+            m.rollback_pauses.push(pause_us);
             if pause_us > self.config.max_pause_budget_us {
                 m.swap_pause_violations += 1;
             }
