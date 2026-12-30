@@ -678,6 +678,22 @@
     "crates/slime-live",
     "docs/v0.1.0/evidence/orders/W07"
    ]
+  },
+  "X10": {
+   "agent": "x10-builder",
+   "branch": "v0.1.0/work/X10-use-slime-as-an-embedded-extension-langu",
+   "since": "2026-12-30T21:30:40Z",
+   "until": "2026-12-31T09:30:40Z",
+   "writes": [
+    "apps/plugin_editor_demo",
+    "crates/slime-interop/src/lib.rs",
+    "crates/slime-interop/src/plugin_host.rs",
+    "crates/slime-interop/tests/x10_plugin_host.rs",
+    "crates/slime-vm/src/embed",
+    "crates/slime-vm/src/lib.rs",
+    "crates/slime-vm/tests/x10_embed_host.rs",
+    "docs/v0.1.0/evidence/orders/X10"
+   ]
   }
  },
  "held": {},
