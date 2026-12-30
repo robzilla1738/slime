@@ -583,25 +583,6 @@
     "runtime/slime-rt-tasks/slime_tasks.c"
    ]
   },
-  "C05": {
-   "agent": "c05-builder",
-   "branch": "v0.1.0/work/C05-prove-your-own-code-one-step-at-a-time",
-   "commit": "8bc4d688df4280ba6fb356da0539001009b5c0e2",
-   "evidence": "docs/v0.1.0/evidence/orders/C05/README.md",
-   "returned": "Round 2 verified all 11 Round 1 defects fixed at 8bc4d688, but caught 2 new critical false-Proved soundness bugs introduced in 66a7ba51 (confirmed with Z3 5.5.0 on exact dumped SMT2): (1) smt.rs:942/1107 inclusive for..= exit guard uses !(var <= end) contradicting var <= end, proving 255u8 == 123u8 non-vacuously (unsat/sat); (2) smt_int.rs:1215-1253 ignores match arm.guard completely, proving unreachable arm 99u64 non-vacuously (unsat/sat).",
-   "since": "2026-12-30T15:40:41Z",
-   "submitted": "2026-12-30T16:55:22Z",
-   "until": "2026-12-31T04:57:31Z",
-   "writes": [
-    "crates/slime-syntax/src/ast.rs",
-    "crates/slime-syntax/src/format/item.rs",
-    "crates/slime-syntax/src/forms/contracts",
-    "crates/slime-syntax/src/forms/item/functions.rs",
-    "crates/slime-syntax/src/incremental/relocate.rs",
-    "crates/slime-verify",
-    "std/verify.slime"
-   ]
-  },
   "T02": {
    "agent": "t02-builder",
    "branch": "v0.1.0/work/T02-keep-recording-fast-and-complete",
@@ -830,6 +811,24 @@
   }
  },
  "review": {
+  "C05": {
+   "agent": "c05-builder",
+   "branch": "v0.1.0/work/C05-prove-your-own-code-one-step-at-a-time",
+   "commit": "6345d0c479103e3e6a8f1f6a5b02fe335bdee771",
+   "evidence": "docs/v0.1.0/evidence/orders/C05/README.md",
+   "returned": "Round 2 verified all 11 Round 1 defects fixed at 8bc4d688, but caught 2 new critical false-Proved soundness bugs introduced in 66a7ba51 (confirmed with Z3 5.5.0 on exact dumped SMT2): (1) smt.rs:942/1107 inclusive for..= exit guard uses !(var <= end) contradicting var <= end, proving 255u8 == 123u8 non-vacuously (unsat/sat); (2) smt_int.rs:1215-1253 ignores match arm.guard completely, proving unreachable arm 99u64 non-vacuously (unsat/sat).",
+   "since": "2026-12-30T15:40:41Z",
+   "submitted": "2026-12-30T17:00:40Z",
+   "writes": [
+    "crates/slime-syntax/src/ast.rs",
+    "crates/slime-syntax/src/format/item.rs",
+    "crates/slime-syntax/src/forms/contracts",
+    "crates/slime-syntax/src/forms/item/functions.rs",
+    "crates/slime-syntax/src/incremental/relocate.rs",
+    "crates/slime-verify",
+    "std/verify.slime"
+   ]
+  },
   "D08": {
    "agent": "d08-builder",
    "branch": "v0.1.0/work/D08-stop-and-restart-like-a-good-citizen",
