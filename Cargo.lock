@@ -907,6 +907,16 @@ name = "slime-io"
 version = "0.0.10"
 
 [[package]]
+name = "slime-live"
+version = "0.0.10"
+dependencies = [
+ "slime-app",
+ "slime-mir",
+ "slime-replay",
+ "slime-vm",
+]
+
+[[package]]
 name = "slime-llvm"
 version = "0.0.10"
 dependencies = [
