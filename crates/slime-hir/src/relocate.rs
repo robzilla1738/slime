@@ -81,6 +81,7 @@ impl Relocator<'_> {
             impl_generics_count: _,
             params,
             ret,
+            opaque_ret_bounds,
             return_from,
             needs: _,
             owner,
@@ -151,6 +152,16 @@ impl Relocator<'_> {
         if let Some(t) = ret {
             if !self.relocate_type(t) {
                 return false;
+            }
+        }
+        if let Some(bounds) = opaque_ret_bounds {
+            for (tid, _, bspan) in bounds {
+                if let Some(id) = tid {
+                    if !self.shift_def_id(id) {
+                        return false;
+                    }
+                }
+                self.shift_span(bspan);
             }
         }
         if let Some(sources) = return_from {

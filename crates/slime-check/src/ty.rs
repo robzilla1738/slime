@@ -753,7 +753,7 @@ impl Ty {
             Self::Array(t, Some(ConstLen::Value(n))) => format!("[{}; {n}]", t.display(hir)),
             Self::Array(t, Some(ConstLen::Param(_, name))) => format!("[{}; {name}]", t.display(hir)),
             Self::Array(t, Some(ConstLen::Expr(e))) => format!("[{}; {}]", t.display(hir), e.display()),
-            Self::Array(t, Some(ConstLen::Infer(v))) => format!("[{}; _c{}]", t.display(hir), v.id),
+            Self::Array(t, Some(ConstLen::Infer(_))) => format!("[{}; _]", t.display(hir)),
             Self::Array(t, None) => format!("[{}; _]", t.display(hir)),
             Self::ConstVal(n) => n.to_string(),
             Self::Slice(t) => format!("[{}]", t.display(hir)),
@@ -783,10 +783,10 @@ impl Ty {
             Self::TypeRef(inner) => inner.display(hir),
             Self::Capability(name) => name.clone(),
             Self::Infer(v) => match v.kind {
-                InferKind::General => format!("_{}", v.id),
+                InferKind::General => "_".to_owned(),
                 InferKind::Int => "{integer}".to_owned(),
                 InferKind::Float => "{float}".to_owned(),
-                InferKind::Const => format!("_c{}", v.id),
+                InferKind::Const => "_".to_owned(),
             },
             Self::Never => "!".to_owned(),
             Self::Error => "{error}".to_owned(),
@@ -1226,7 +1226,13 @@ impl TypeCtx {
                     (None, _) | (_, None) => true,
                     (Some(ConstLen::Value(x)), Some(ConstLen::Value(y))) => x == y,
                     (Some(ConstLen::Param(i, _)), Some(ConstLen::Param(j, _))) => i == j,
-                    (Some(ConstLen::Expr(ea)), Some(ConstLen::Expr(eb))) => ea == eb,
+                    (Some(ConstLen::Expr(ea)), Some(ConstLen::Expr(eb))) => {
+                        slime_hir::const_len_equiv(ea, eb)
+                    }
+                    (Some(ConstLen::Expr(expr)), Some(ConstLen::Param(idx, _)))
+                    | (Some(ConstLen::Param(idx, _)), Some(ConstLen::Expr(expr))) => {
+                        slime_hir::const_len_equiv(expr, &slime_hir::ConstLenExpr::Param(*idx, String::new()))
+                    }
                     (Some(ConstLen::Expr(expr)), Some(ConstLen::Value(n)))
                     | (Some(ConstLen::Value(n)), Some(ConstLen::Expr(expr))) => {
                         matches!(self.eval_const_expr_in_ctx(expr), ConstLen::Value(k) if k == *n)
@@ -1336,9 +1342,11 @@ impl TypeCtx {
     }
 
     fn eval_const_expr_in_ctx(&self, expr: &slime_hir::ConstLenExpr) -> ConstLen {
-        match expr.eval(&|_| None) {
-            Ok(Some(n)) => ConstLen::Value(n),
-            _ => ConstLen::Expr(Box::new(expr.clone())),
+        match slime_hir::normalize_const_len(expr) {
+            Ok(slime_hir::ConstLenExpr::Lit(n)) => ConstLen::Value(n),
+            Ok(slime_hir::ConstLenExpr::Param(idx, name)) => ConstLen::Param(idx, name),
+            Ok(norm) => ConstLen::Expr(Box::new(norm)),
+            Err(_) => ConstLen::Expr(Box::new(expr.clone())),
         }
     }
 

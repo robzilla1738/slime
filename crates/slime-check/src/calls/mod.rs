@@ -373,7 +373,25 @@ impl Checker<'_> {
             }
             satisfied[idx] = true;
             let (ref pname, pmode, ref raw_pty, _, ref pref) = params[idx];
-            let pty = subst_ty(raw_pty, g_vars);
+            let resolved_g_vars: Vec<Ty> = g_vars.iter().map(|v| self.tctx.resolve(v)).collect();
+            let mut pty = subst_ty(raw_pty, &resolved_g_vars);
+            // When a parameter length is a symbolic const expression (`[T; N + 1]`),
+            // solve any single-variable linear constraint from the concrete argument length
+            // so `same_len([1, 2, 3], [4, 5, 6])` infers `N = 2` before unifying.
+            if !g_vars.is_empty() && matches!(self.tctx.resolve(&pty), Ty::Array(_, Some(ConstLen::Expr(_)))) {
+                let probe = self.check_expr(&arg.value, None);
+                if let (Ty::Array(_, Some(ConstLen::Expr(expr))), Ty::Array(_, Some(ConstLen::Value(n)))) =
+                    (self.tctx.resolve(&pty), self.tctx.resolve(&probe))
+                {
+                    if let Some((param_idx, solved)) = slime_hir::solve_linear_const(&expr, n) {
+                        if let Some(var) = g_vars.get(param_idx as usize) {
+                            let _ = self.tctx.unify(var, &Ty::ConstVal(solved));
+                        }
+                    }
+                }
+                let resolved_g_vars: Vec<Ty> = g_vars.iter().map(|v| self.tctx.resolve(v)).collect();
+                pty = subst_ty(raw_pty, &resolved_g_vars);
+            }
             self.check_call_argument(arg, args, pmode, &pty, Some((fn_name, pname)));
             if let Some(pred) = pref {
                 self.check_literal_refinement(pred, &arg.value, pname);

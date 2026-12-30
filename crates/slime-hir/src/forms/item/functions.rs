@@ -1,7 +1,7 @@
 //! Function, generic parameter and struct field lowering.
 
 use crate::forms::prelude::*;
-use super::apply_where_clause;
+use super::apply_where_clause_resolved;
 
 impl<'a> LowerCtx<'a> {
     pub(crate) fn def_attrs(&self, id: DefId) -> ValidatedAttrs {
@@ -9,6 +9,43 @@ impl<'a> LowerCtx<'a> {
             .get(id.0 as usize)
             .map(|d| d.attrs.clone())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn resolve_trait_bound_path(&self, path: &Path) -> (Option<String>, Option<DefId>) {
+        let segs: Vec<String> = path.segments.iter().map(|s| s.ident.name.clone()).collect();
+        match self.resolve_type_path(&segs, path.span) {
+            Resolution::Def(id) => (Some(self.defs[id.0 as usize].name.clone()), Some(id)),
+            _ => {
+                let last = path.segments.last().map(|s| {
+                    self.names
+                        .symbol(s.span, &s.ident.name)
+                        .unwrap_or(&s.ident.name)
+                        .to_owned()
+                });
+                (last, None)
+            }
+        }
+    }
+
+    fn impl_trait_bounds(&self, ty: &TypeExpr) -> Option<Vec<(Option<DefId>, String, Span)>> {
+        let TypeKind::Path(p) = &ty.kind else {
+            return None;
+        };
+        if p.segments.len() != 1 || p.segments[0].ident.name != "impl" || p.segments[0].generics.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(p.segments[0].generics.len());
+        for arg in &p.segments[0].generics {
+            if let GenericArg::Type(bt) = arg {
+                if let TypeKind::Path(bp) = &bt.kind {
+                    let (bname, bid) = self.resolve_trait_bound_path(bp);
+                    if let Some(name) = bname {
+                        out.push((bid, name, bt.span));
+                    }
+                }
+            }
+        }
+        Some(out)
     }
 
     pub(crate) fn lower_generic_params(
@@ -22,26 +59,30 @@ impl<'a> LowerCtx<'a> {
             let idx = base_index + i as u32;
             match gp {
                 GenericParam::Type {
-                    name, bounds, span, ..
+                    name, bounds, default, span,
                 } => {
-                    let bound_names = bounds
-                        .iter()
-                        .filter_map(|b| match &b.kind {
-                            TypeKind::Path(p) => p.segments.last().map(|s| {
-                                self.names.symbol(s.span, &s.ident.name)
-                                    .unwrap_or(&s.ident.name)
-                                    .to_owned()
-                            }),
-                            _ => None,
-                        })
-                        .collect();
+                    let mut bound_names = Vec::new();
+                    let mut bound_ids = Vec::new();
+                    for b in bounds {
+                        if let TypeKind::Path(p) = &b.kind {
+                            let (bname, bid) = self.resolve_trait_bound_path(p);
+                            if let Some(n) = bname {
+                                bound_names.push(n);
+                                bound_ids.push(bid);
+                            }
+                        }
+                    }
+                    let default_ty = default.as_ref().map(|dt| Box::new(self.lower_type(dt)));
                     map.insert(name.name.clone(), (idx, false));
                     out.push(HirGenericParam {
                         index: idx,
                         name: name.name.clone(),
                         bounds: bound_names,
+                        bound_ids,
                         is_const: false,
                         const_ty: None,
+                        default_ty,
+                        default_const: None,
                         span: *span,
                     });
                 }
@@ -66,20 +107,39 @@ impl<'a> LowerCtx<'a> {
                                 .with_primary(ty.span, "expected `usize`"),
                         );
                     }
-                    if let Some(def) = default {
-                        self.diagnostics.push(
-                            Diagnostic::error("default values for const generic parameters are not supported in v0.4")
-                                .with_code("E0320")
-                                .with_primary(def.span, "remove this default value"),
-                        );
-                    }
+                    let default_const = default.as_ref().and_then(|def| {
+                        match self.const_len_expr_from_ast(def) {
+                            Some(expr) => match crate::normalize_const_len(&expr) {
+                                Ok(norm) => Some(norm),
+                                Err(reason) => {
+                                    self.diagnostics.push(
+                                        Diagnostic::error(format!("invalid const generic default: {reason}"))
+                                            .with_code("E0320")
+                                            .with_primary(def.span, reason),
+                                    );
+                                    None
+                                }
+                            },
+                            None => {
+                                self.diagnostics.push(
+                                    Diagnostic::error("const generic default must be a constant integer expression")
+                                        .with_code("E0320")
+                                        .with_primary(def.span, "expected constant expression"),
+                                );
+                                None
+                            }
+                        }
+                    });
                     map.insert(name.name.clone(), (idx, true));
                     out.push(HirGenericParam {
                         index: idx,
                         name: name.name.clone(),
                         bounds: Vec::new(),
+                        bound_ids: Vec::new(),
                         is_const: true,
                         const_ty: Some(Box::new(lowered_ty)),
+                        default_ty: None,
+                        default_const,
                         span: *span,
                     });
                 }
@@ -134,7 +194,7 @@ impl<'a> LowerCtx<'a> {
             self.lower_generic_params(&f.generics, impl_generics.len() as u32);
         let mut generics = impl_generics.to_vec();
         generics.extend(fn_generics);
-        apply_where_clause(&mut generics, f.where_clause.as_ref());
+        apply_where_clause_resolved(self, &mut generics, f.where_clause.as_ref());
         self.type_param_scopes.push(tp_map);
         self.push_scope();
 
@@ -145,7 +205,41 @@ impl<'a> LowerCtx<'a> {
             let ty = p
                 .ty
                 .as_ref()
-                .map(|t| self.lower_type_at(t, true))
+                .map(|t| {
+                    if let Some(impl_bounds) = self.impl_trait_bounds(t) {
+                        let idx = generics.len() as u32;
+                        let name = format!("__impl_{idx}");
+                        let mut bounds = Vec::with_capacity(impl_bounds.len());
+                        let mut bound_ids = Vec::with_capacity(impl_bounds.len());
+                        for (bid, bname, _) in impl_bounds {
+                            bounds.push(bname);
+                            bound_ids.push(bid);
+                        }
+                        generics.push(HirGenericParam {
+                            index: idx,
+                            name: name.clone(),
+                            bounds,
+                            bound_ids,
+                            is_const: false,
+                            const_ty: None,
+                            default_ty: None,
+                            default_const: None,
+                            span: t.span,
+                        });
+                        HirType {
+                            id: self.alloc_hir_id(),
+                            kind: HirTypeKind::Named {
+                                res: Resolution::TypeParam(idx, name.clone()),
+                                name,
+                                args: Vec::new(),
+                            },
+                            attrs: ValidatedAttrs::default(),
+                            span: t.span,
+                        }
+                    } else {
+                        self.lower_type_at(t, true)
+                    }
+                })
                 .or_else(|| {
                     if p.is_self && builtin_owner.is_some() {
                         let target_ast = self.self_builtin_target.last()?.clone()?;
@@ -188,7 +282,24 @@ impl<'a> LowerCtx<'a> {
             });
         }
 
-        let ret = f.ret.as_ref().map(|t| self.lower_type(t));
+        let (ret, opaque_ret_bounds) = match f.ret.as_ref() {
+            Some(t) => {
+                if let Some(bounds) = self.impl_trait_bounds(t) {
+                    (
+                        Some(HirType {
+                            id: self.alloc_hir_id(),
+                            kind: HirTypeKind::Infer,
+                            attrs: ValidatedAttrs::default(),
+                            span: t.span,
+                        }),
+                        Some(bounds),
+                    )
+                } else {
+                    (Some(self.lower_type(t)), None)
+                }
+            }
+            None => (None, None),
+        };
         let return_from = f.from_clause.as_ref().map(|fc| {
             fc.sources
                 .iter()
@@ -228,6 +339,7 @@ impl<'a> LowerCtx<'a> {
             impl_generics_count: impl_generics.len(),
             params,
             ret,
+            opaque_ret_bounds,
             return_from,
             needs,
             owner,

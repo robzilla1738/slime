@@ -24,6 +24,23 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(s) if s == "stored" && self.starts_view_target() => {
                 self.parse_view_type("stored")
             }
+            TokenKind::Impl if self.starts_view_target() => {
+                let impl_span = self.bump().span;
+                let bounds = self.parse_trait_bounds();
+                let end = bounds.last().map_or(impl_span, |b| b.span);
+                let span = impl_span.merge(end);
+                TypeExpr {
+                    kind: TypeKind::Path(Path {
+                        segments: vec![PathSegment {
+                            ident: Ident::new("impl", impl_span),
+                            generics: bounds.into_iter().map(GenericArg::Type).collect(),
+                            span,
+                        }],
+                        span,
+                    }),
+                    span,
+                }
+            }
             TokenKind::Ident(s)
                 if matches!(s.as_str(), "Fn" | "FnMut" | "FnOnce")
                     && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LParen) =>

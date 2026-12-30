@@ -1,7 +1,7 @@
 //! Item-by-item HIR lowering pass.
 
 use crate::forms::prelude::*;
-use super::apply_where_clause;
+use super::apply_where_clause_resolved;
 
 impl<'a> LowerCtx<'a> {
     pub(crate) fn lower_all(&mut self, module: &Module) {
@@ -63,10 +63,13 @@ impl<'a> LowerCtx<'a> {
                     }
                     let target_def = declared.map(|id| self.constructor_def(id));
                     let trait_id = imp.trait_ref.as_ref().and_then(|tr| match &tr.kind {
-                        TypeKind::Path(p) => p
-                            .segments
-                            .first()
-                            .and_then(|s| self.lookup_def(s.span, &s.ident.name)),
+                        TypeKind::Path(p) => {
+                            let path: Vec<_> = p.segments.iter().map(|s| s.ident.name.clone()).collect();
+                            match self.resolve_type_path(&path, p.span) {
+                                Resolution::Def(id) => Some(id),
+                                _ => None,
+                            }
+                        }
                         _ => None,
                     });
                     if let (Some(tdef), Some(tid)) = (target_def, trait_id) {
@@ -196,7 +199,7 @@ impl<'a> LowerCtx<'a> {
                     if let Some(&def_id) = self.symbols.get(&s.name.name) {
                         let attrs = self.def_attrs(def_id);
                         let (mut generics, tp_map) = self.lower_generic_params(&s.generics, 0);
-                        apply_where_clause(&mut generics, s.where_clause.as_ref());
+                        apply_where_clause_resolved(self, &mut generics, s.where_clause.as_ref());
                         self.type_param_scopes.push(tp_map);
                         self.self_type_stack.push(Some(def_id));
                         let fields = match &s.body {
@@ -224,7 +227,7 @@ impl<'a> LowerCtx<'a> {
                     if let Some(&def_id) = self.symbols.get(&e.name.name) {
                         let attrs = self.def_attrs(def_id);
                         let (mut generics, tp_map) = self.lower_generic_params(&e.generics, 0);
-                        apply_where_clause(&mut generics, e.where_clause.as_ref());
+                        apply_where_clause_resolved(self, &mut generics, e.where_clause.as_ref());
                         self.type_param_scopes.push(tp_map);
                         self.self_type_stack.push(Some(def_id));
                         let mut variants = Vec::new();
@@ -279,37 +282,98 @@ impl<'a> LowerCtx<'a> {
                 ItemKind::Trait(t) => {
                     if let Some(&def_id) = self.symbols.get(&t.name.name) {
                         let (mut generics, tp_map) = self.lower_generic_params(&t.generics, 0);
-                        apply_where_clause(&mut generics, t.where_clause.as_ref());
-                        let supertraits = t
-                            .supertraits
-                            .iter()
-                            .filter_map(|st| match &st.kind {
-                                TypeKind::Path(p) => p.segments.last().map(|s| s.ident.name.clone()),
-                                _ => None,
-                            })
-                            .collect();
+                        apply_where_clause_resolved(self, &mut generics, t.where_clause.as_ref());
+                        let mut supertraits = Vec::new();
+                        let mut supertrait_ids = Vec::new();
+                        let mut supertrait_spans = Vec::new();
+                        let mut builtin_supertraits = Vec::new();
+                        for st in &t.supertraits {
+                            if let TypeKind::Path(p) = &st.kind {
+                                let (bname, bid) = self.resolve_trait_bound_path(p);
+                                if let Some(name) = bname {
+                                    supertraits.push(name.clone());
+                                    supertrait_spans.push(st.span);
+                                    if let Some(id) = bid {
+                                        supertrait_ids.push(id);
+                                    } else {
+                                        builtin_supertraits.push(name);
+                                    }
+                                }
+                            }
+                        }
                         self.type_param_scopes.push(tp_map);
                         self.self_type_stack.push(Some(def_id));
                         let mids = trait_method_ids.remove(&def_id).unwrap_or_default();
+                        let mut assoc_types = Vec::new();
+                        let mut assoc_consts = Vec::new();
                         let mut m_idx = 0usize;
                         for ti in &t.items {
-                            if let ItemKind::Fn(f) = &ti.kind {
-                                if let Some(&mid) = mids.get(m_idx) {
-                                    let mattrs = self.def_attrs(mid);
-                                    let hir_fn = self.lower_fn(
-                                        mid,
-                                        f,
-                                        ti.vis,
-                                        mattrs,
-                                        None,
-                                        None,
-                                        Some(def_id),
-                                        &generics,
-                                        ti.span,
-                                    );
-                                    self.fns.insert(mid, hir_fn);
+                            match &ti.kind {
+                                ItemKind::Fn(f) => {
+                                    if let Some(&mid) = mids.get(m_idx) {
+                                        let mattrs = self.def_attrs(mid);
+                                        let hir_fn = self.lower_fn(
+                                            mid,
+                                            f,
+                                            ti.vis,
+                                            mattrs,
+                                            None,
+                                            None,
+                                            Some(def_id),
+                                            &generics,
+                                            ti.span,
+                                        );
+                                        self.fns.insert(mid, hir_fn);
+                                    }
+                                    m_idx += 1;
                                 }
-                                m_idx += 1;
+                                ItemKind::TypeAlias(ta) => {
+                                    let (mut ta_generics, ta_tp) =
+                                        self.lower_generic_params(&ta.generics, generics.len() as u32);
+                                    apply_where_clause_resolved(self, &mut ta_generics, ta.where_clause.as_ref());
+                                    let mut bounds = Vec::new();
+                                    let mut bound_ids = Vec::new();
+                                    for b in &ta.bounds {
+                                        if let TypeKind::Path(p) = &b.kind {
+                                            let (bname, bid) = self.resolve_trait_bound_path(p);
+                                            if let Some(n) = bname {
+                                                bounds.push(n);
+                                                bound_ids.push(bid);
+                                            }
+                                        }
+                                    }
+                                    self.type_param_scopes.push(ta_tp);
+                                    let target = ta.ty.as_ref().map(|ty| self.lower_type(ty));
+                                    self.type_param_scopes.pop();
+                                    assoc_types.push(HirAssocType {
+                                        name: ta.name.name.clone(),
+                                        generics: ta_generics,
+                                        bounds,
+                                        bound_ids,
+                                        target,
+                                        span: ti.span,
+                                    });
+                                }
+                                ItemKind::Const(c) => {
+                                    let ty = self.lower_type(&c.ty);
+                                    let integer = c.value.as_ref().and_then(|v| {
+                                        self.const_len_expr_from_ast(v)
+                                            .and_then(|e| crate::normalize_const_len(&e).ok())
+                                            .and_then(|e| match e {
+                                                ConstLenExpr::Lit(n) => Some(n as i128),
+                                                _ => None,
+                                            })
+                                    });
+                                    let value = c.value.as_ref().map(|v| self.lower_expr(v));
+                                    assoc_consts.push(HirAssocConst {
+                                        name: c.name.name.clone(),
+                                        ty,
+                                        value,
+                                        integer,
+                                        span: ti.span,
+                                    });
+                                }
+                                _ => {}
                             }
                         }
                         self.self_type_stack.pop();
@@ -321,7 +385,12 @@ impl<'a> LowerCtx<'a> {
                                 name: t.name.name.clone(),
                                 generics,
                                 supertraits,
+                                supertrait_ids,
+                                supertrait_spans,
+                                builtin_supertraits,
                                 methods: mids,
+                                assoc_types,
+                                assoc_consts,
                                 span: item.span,
                             },
                         );
@@ -330,7 +399,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 ItemKind::Impl(imp) => {
                     let (mut impl_generics, tp_map) = self.lower_generic_params(&imp.generics, 0);
-                    apply_where_clause(&mut impl_generics, imp.where_clause.as_ref());
+                    apply_where_clause_resolved(self, &mut impl_generics, imp.where_clause.as_ref());
                     self.type_param_scopes.push(tp_map);
                     let target = self.lower_type(&imp.target);
                     let (declared, builtin_owner) = match &target.kind {
@@ -352,6 +421,14 @@ impl<'a> LowerCtx<'a> {
                                 res: Resolution::Def(d),
                                 ..
                             } => Some(d),
+                            HirTypeKind::Named { name, .. } => {
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!("cannot find trait `{name}` in this scope"))
+                                        .with_code("E0211")
+                                        .with_primary(tr.span, "unresolved trait"),
+                                );
+                                None
+                            }
                             _ => None,
                         }
                     });
@@ -366,25 +443,65 @@ impl<'a> LowerCtx<'a> {
                         .unwrap_or_default();
                     impl_cursor += 1;
 
+                    let mut assoc_types = Vec::new();
+                    let mut assoc_consts = Vec::new();
                     let mut m_idx = 0usize;
                     for ii in &imp.items {
-                        if let ItemKind::Fn(f) = &ii.kind {
-                            if let Some(&mid) = mids.get(m_idx) {
-                                let mattrs = self.def_attrs(mid);
-                                let hir_fn = self.lower_fn(
-                                    mid,
-                                    f,
-                                    ii.vis,
-                                    mattrs,
-                                    declared.map(|owner| self.method_owner(owner, trait_id, f)),
-                                    builtin_owner,
-                                    trait_id,
-                                    &impl_generics,
-                                    ii.span,
-                                );
-                                self.fns.insert(mid, hir_fn);
+                        match &ii.kind {
+                            ItemKind::Fn(f) => {
+                                if let Some(&mid) = mids.get(m_idx) {
+                                    let mattrs = self.def_attrs(mid);
+                                    let hir_fn = self.lower_fn(
+                                        mid,
+                                        f,
+                                        ii.vis,
+                                        mattrs,
+                                        declared.map(|owner| self.method_owner(owner, trait_id, f)),
+                                        builtin_owner,
+                                        trait_id,
+                                        &impl_generics,
+                                        ii.span,
+                                    );
+                                    self.fns.insert(mid, hir_fn);
+                                }
+                                m_idx += 1;
                             }
-                            m_idx += 1;
+                            ItemKind::TypeAlias(ta) => {
+                                let (mut ta_generics, ta_tp) =
+                                    self.lower_generic_params(&ta.generics, impl_generics.len() as u32);
+                                apply_where_clause_resolved(self, &mut ta_generics, ta.where_clause.as_ref());
+                                self.type_param_scopes.push(ta_tp);
+                                let target_ty = ta.ty.as_ref().map(|ty| self.lower_type(ty));
+                                self.type_param_scopes.pop();
+                                assoc_types.push(HirAssocType {
+                                    name: ta.name.name.clone(),
+                                    generics: ta_generics,
+                                    bounds: Vec::new(),
+                                    bound_ids: Vec::new(),
+                                    target: target_ty,
+                                    span: ii.span,
+                                });
+                            }
+                            ItemKind::Const(c) => {
+                                let ty = self.lower_type(&c.ty);
+                                let integer = c.value.as_ref().and_then(|v| {
+                                    self.const_len_expr_from_ast(v)
+                                        .and_then(|e| crate::normalize_const_len(&e).ok())
+                                        .and_then(|e| match e {
+                                            ConstLenExpr::Lit(n) => Some(n as i128),
+                                            _ => None,
+                                        })
+                                });
+                                let value = c.value.as_ref().map(|v| self.lower_expr(v));
+                                assoc_consts.push(HirAssocConst {
+                                    name: c.name.name.clone(),
+                                    ty,
+                                    value,
+                                    integer,
+                                    span: ii.span,
+                                });
+                            }
+                            _ => {}
                         }
                     }
 
@@ -395,19 +512,8 @@ impl<'a> LowerCtx<'a> {
                         .trait_ref
                         .as_ref()
                         .and_then(|tr| match &tr.kind {
-                            TypeKind::Path(p) => p.segments.first().map(|s| {
-                                s.generics
-                                    .iter()
-                                    .map(|ga| match ga {
-                                        GenericArg::Type(t) => self.lower_type(t),
-                                        GenericArg::Const(e) => HirType {
-                                            id: self.alloc_hir_id(),
-                                            attrs: Default::default(),
-                                            kind: HirTypeKind::Error,
-                                            span: e.span,
-                                        },
-                                    })
-                                    .collect()
+                            TypeKind::Path(p) => p.segments.last().map(|s| {
+                                self.lower_generic_args(&s.generics, false)
                             }),
                             _ => None,
                         })
@@ -420,6 +526,8 @@ impl<'a> LowerCtx<'a> {
                         target,
                         target_def,
                         methods: mids,
+                        assoc_types,
+                        assoc_consts,
                         span: item.span,
                     });
                     self.items.push(HirItem::Impl(impl_idx));

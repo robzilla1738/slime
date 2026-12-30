@@ -67,7 +67,7 @@ impl Counter for SeqA {
     }
 }
 pub struct StoreA { base: i32 }
-impl iface.Storage for StoreA {
+impl Storage for StoreA {
     fn load(self, idx: i32) -> i32 { self.base + idx }
 }
 pub fn make_seq_a(start: i32) -> SeqA { SeqA { cur: start } }
@@ -92,7 +92,7 @@ impl Counter for SeqB {
     }
 }
 pub struct StoreB { scale: i32 }
-impl iface.Storage for StoreB {
+impl Storage for StoreB {
     fn load(self, idx: i32) -> i32 { self.scale * idx }
 }
 pub fn make_seq_b(start: i32) -> SeqB { SeqB { cur: start } }

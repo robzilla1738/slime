@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) mod coherence;
+
 pub(crate) fn subst_trait_self_sig(sig: &FnSigInfo, trait_id: DefId, replacement: &Ty) -> FnSigInfo {
     let mut out = sig.clone();
     for p in &mut out.params {
@@ -141,6 +143,12 @@ impl Checker<'_> {
             let Some(tr) = self.hir.traits.get(&tid) else {
                 continue;
             };
+            for &sid in &tr.supertrait_ids {
+                if seen.insert(sid) {
+                    let sname = self.hir.traits.get(&sid).map_or("?", |t| t.name.as_str());
+                    out.push((Some(sid), sname.to_owned(), bound_span));
+                }
+            }
             for super_name in &tr.supertraits {
                 if let Some(&sid) = self
                     .hir
@@ -252,24 +260,13 @@ impl Checker<'_> {
                 }
                 let satisfied = match &concrete {
                     _ if builtin_copy => self.copy_proven(&concrete),
-                    Ty::TypeParam(tp_idx, _) => self
-                        .active_type_param_bounds
-                        .get(tp_idx)
-                        .is_some_and(|bounds| {
-                            self.expand_trait_bounds(bounds)
-                                .iter()
-                                .any(|(id, name, _)| id == tid_opt && name == trait_name)
-                        }),
-                    // NaN means a floating-point key does not define a total order.
-                    _ if builtin_ord => matches!(concrete, Ty::Int(_) | Ty::Bool),
-                    Ty::Named(target_def, _) => tid_opt.is_some_and(|tid| {
-                        self.hir.trait_impls_by_pair.contains_key(&(*target_def, tid))
-                    }),
-                    Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Str => matches!(
-                        trait_name.as_str(),
-                        "Ord" | "Eq" | "Copy" | "Clone" | "Hash" | "Default"
+                    _ => coherence::type_satisfies_bound(
+                        self.hir,
+                        &concrete,
+                        *tid_opt,
+                        trait_name,
+                        &self.active_type_param_bounds,
                     ),
-                    _ => false,
                 };
                 if !satisfied {
                     let ty_disp = concrete.display(self.hir);

@@ -10,12 +10,34 @@ pub fn resolve_hir_type(hir: &HirModule, hty: &HirType) -> Ty {
     }
     match &hty.kind {
         HirTypeKind::Named { res, args, .. } => {
-            let lowered_args: Vec<Ty> = args.iter().map(|a| resolve_hir_type(hir, a)).collect();
+            let mut lowered_args: Vec<Ty> = args.iter().map(|a| resolve_hir_type(hir, a)).collect();
             match res {
                 Resolution::Def(def_id) => {
                     if let Some(alias) = hir.type_aliases.get(def_id) {
                         if let Some(target) = &alias.target {
                             return subst_ty(&resolve_hir_type(hir, target), &lowered_args);
+                        }
+                    }
+                    let generics = hir
+                        .structs
+                        .get(def_id)
+                        .map(|s| s.generics.as_slice())
+                        .or_else(|| hir.enums.get(def_id).map(|e| e.generics.as_slice()));
+                    if let Some(gps) = generics {
+                        if lowered_args.len() < gps.len() {
+                            for gp in &gps[lowered_args.len()..] {
+                                if let Some(def_ty) = &gp.default_ty {
+                                    let resolved = subst_ty(&resolve_hir_type(hir, def_ty), &lowered_args);
+                                    lowered_args.push(resolved);
+                                } else if let Some(def_c) = &gp.default_const {
+                                    if let Ok(Some(n)) = def_c.eval(&|idx| match lowered_args.get(idx as usize) {
+                                        Some(Ty::ConstVal(k)) => Some(*k),
+                                        _ => None,
+                                    }) {
+                                        lowered_args.push(Ty::ConstVal(n));
+                                    }
+                                }
+                            }
                         }
                     }
                     Ty::Named(*def_id, lowered_args)
@@ -105,13 +127,21 @@ impl Checker<'_> {
             .map(|gp| {
                 gp.bounds
                     .iter()
-                    .map(|bname| {
-                        let tid = self
-                            .hir
-                            .symbols
-                            .get(bname)
+                    .enumerate()
+                    .map(|(i, bname)| {
+                        let tid = gp
+                            .bound_ids
+                            .get(i)
                             .copied()
-                            .filter(|id| self.hir.traits.contains_key(id));
+                            .flatten()
+                            .filter(|id| self.hir.traits.contains_key(id))
+                            .or_else(|| {
+                                self.hir
+                                    .symbols
+                                    .get(bname)
+                                    .copied()
+                                    .filter(|id| self.hir.traits.contains_key(id))
+                            });
                         (tid, bname.clone(), gp.span)
                     })
                     .collect()
@@ -294,12 +324,17 @@ pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
                     _ => n.clone(),
                 },
                 Some(ConstLen::Expr(expr)) => {
-                    match expr.eval(&|idx| match args.get(idx as usize) {
-                        Some(Ty::ConstVal(k)) => Some(*k),
-                        _ => None,
-                    }) {
-                        Ok(Some(k)) => Some(ConstLen::Value(k)),
-                        _ => Some(ConstLen::Expr(subst_const_expr(expr, args))),
+                    let substituted = subst_const_expr(expr, args);
+                    match slime_hir::normalize_const_len(&substituted) {
+                        Ok(slime_hir::ConstLenExpr::Lit(k)) => Some(ConstLen::Value(k)),
+                        Ok(slime_hir::ConstLenExpr::Param(p, pn)) => match args.get(p as usize) {
+                            Some(Ty::ConstVal(k)) => Some(ConstLen::Value(*k)),
+                            Some(Ty::Infer(v)) => Some(ConstLen::Infer(*v)),
+                            Some(Ty::TypeParam(tp, tpn)) => Some(ConstLen::Param(*tp, tpn.clone())),
+                            _ => Some(ConstLen::Param(p, pn)),
+                        },
+                        Ok(norm) => Some(ConstLen::Expr(Box::new(norm))),
+                        Err(_) => Some(ConstLen::Expr(substituted)),
                     }
                 }
                 other => other.clone(),
