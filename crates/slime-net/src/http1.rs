@@ -526,6 +526,9 @@ impl Http1Response {
         let body_start = head_end.checked_add(4).ok_or(Http1Error::HeaderLimit)?;
         let (body, consumed) = if is_head || matches!(status, 100..=199 | 204 | 304) {
             // RFC 9112 §6.3 rule 1: HEAD and 1xx/204/304 responses never carry a message body.
+            if status == 101 {
+                keep_alive = false;
+            }
             (Vec::new(), body_start)
         } else if chunked {
             match decode_chunked_with_limits(
@@ -551,6 +554,7 @@ impl Http1Response {
             }
             (try_clone_slice(&buf[body_start..end]).ok_or(Http1Error::BodyLimit)?, end)
         } else if eof {
+            keep_alive = false;
             let body = &buf[body_start..];
             if body.len() > cfg.max_body_bytes {
                 return Err(Http1Error::BodyLimit);

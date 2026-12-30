@@ -360,11 +360,16 @@ pub struct HttpClientOptions {
 }
 
 /// Idle keep-alive connection pool limits for [`HttpConnPool`].
+/// `enable_tls_pooling` defaults to `false` because `TlsStream` currently lacks
+/// `poll_ready` in `runtime/slime-rt-tls`, so idle TLS sockets cannot detect
+/// unsolicited late records or `close_notify` before reuse. Enable only for
+/// trusted peers until `TlsStream.poll_ready` lands.
 @copy
 pub struct HttpPoolOptions {
     pub max_idle: usize,
     pub max_idle_per_host: usize,
     pub idle_timeout_ms: u64,
+    pub enable_tls_pooling: bool,
 }
 
 pub struct HttpServerOptions {
@@ -419,7 +424,18 @@ pub fn default_pool_options() -> HttpPoolOptions {
         max_idle: 32usize,
         max_idle_per_host: 8usize,
         idle_timeout_ms: 30000u64,
+        enable_tls_pooling: false,
     }
+}
+
+@no_alloc
+fn ms_to_ns_sat(ms: u64) -> u64 {
+    if ms >= 18446744073709u64 { return 18446744073709551615u64 }
+    ms * 1000000u64
+}
+
+fn deadline_after_ms_sat(ms: u64) -> u64 uses { Clock } {
+    Clock.deadline_after_ns(ms_to_ns_sat(ms))
 }
 
 /// Returns the tighter non-zero timeout between DNS and TCP connect deadlines.
@@ -1278,7 +1294,7 @@ fn try_consume_response(
         Ok(res) => {
             let consumed = res.consumed().to_usize()
             let mut r = finish_parsed_response_binary(take res)?
-            r.trailing_clean = raw_len == consumed
+            r.trailing_clean = !eof && raw_len == consumed
             Ok((Some(r), Vec.new(), false))
         }
         Err(code) => if !eof && code == HTTP_V1_ERR_INCOMPLETE { Ok((None, raw, false)) } else { Err(map_parse_err(code)) },
@@ -1292,7 +1308,7 @@ enum PoolReadOutcome {
 }
 
 fn read_plain_response_outcome(
-    mut stream: TcpStream, max_headers: u32, max_header_bytes: u32, max_body_bytes: u32, read_dl: u64, max_raw: usize, is_head: bool,
+    mut stream: TcpStream, max_headers: u32, max_header_bytes: u32, max_body_bytes: u32, read_dl: u64, max_raw: usize, is_head: bool, is_reused: bool,
 ) -> PoolReadOutcome uses { Net, Http, Clock } {
     let mut raw: Vec<u8> = Vec.new()
     let mut chunk = [0u8; 8192]
@@ -1353,7 +1369,7 @@ fn read_plain_response_outcome(
                 }
             }
             Err(e) => {
-                if raw.len() == 0usize && !have_head && e != IoError.TimedOut && e != IoError.PermissionDenied {
+                if is_reused && raw.len() == 0usize && !have_head && e != IoError.TimedOut && e != IoError.PermissionDenied {
                     return PoolReadOutcome.StaleZero
                 }
                 return PoolReadOutcome.Failed(map_net_err(e))
@@ -1372,7 +1388,7 @@ fn outcome_to_result(take o: PoolReadOutcome) -> Result<RawHttpBinaryResponse, H
 
 fn connect_deadline_ns(dns_timeout_ms: u64, connect_timeout_ms: u64) -> u64 uses { Clock } {
     let eff_ms = effective_connect_timeout_ms(dns_timeout_ms, connect_timeout_ms)
-    if eff_ms == 0u64 { 18446744073709551615u64 } else { Clock.deadline_after_ns(eff_ms * 1000000u64) }
+    if eff_ms == 0u64 { 18446744073709551615u64 } else { deadline_after_ms_sat(eff_ms) }
 }
 
 fn tls_handshake_timeout_ms(dns_timeout_ms: u64, connect_timeout_ms: u64) -> u32 {
@@ -1400,12 +1416,12 @@ fn request_plain_raw(
     u: ParsedUrl, wire: [u8], dns_timeout_ms: u64, connect_timeout_ms: u64, read_timeout_ms: u64, write_timeout_ms: u64, max_headers: u32, max_header_bytes: u32, max_body_bytes: u32, is_head: bool,
 ) -> Result<RawHttpBinaryResponse, HttpError> uses { Net, Http, Clock } {
     let mut stream = connect_plain_stream(u, dns_timeout_ms, connect_timeout_ms)?
-    let write_dl = Clock.deadline_after_ns(write_timeout_ms * 1000000u64)
+    let write_dl = deadline_after_ms_sat(write_timeout_ms)
     let out = match write_all_tcp(mut stream, wire, write_dl) {
         Ok(_) => {
-            let read_dl = Clock.deadline_after_ns(read_timeout_ms * 1000000u64)
+            let read_dl = deadline_after_ms_sat(read_timeout_ms)
             let max_raw = max_raw_bytes(max_header_bytes, max_body_bytes)
-            outcome_to_result(read_plain_response_outcome(mut stream, max_headers, max_header_bytes, max_body_bytes, read_dl, max_raw, is_head))
+            outcome_to_result(read_plain_response_outcome(mut stream, max_headers, max_header_bytes, max_body_bytes, read_dl, max_raw, is_head, false))
         }
         Err(e) => Err(e),
     }
@@ -1414,7 +1430,7 @@ fn request_plain_raw(
 }
 
 fn read_tls_response_outcome(
-    mut tstream: TlsStream, max_headers: u32, max_header_bytes: u32, max_body_bytes: u32, read_dl: u64, max_raw: usize, is_head: bool,
+    mut tstream: TlsStream, max_headers: u32, max_header_bytes: u32, max_body_bytes: u32, read_dl: u64, max_raw: usize, is_head: bool, is_reused: bool,
 ) -> PoolReadOutcome uses { Http, Tls, Clock } {
     let mut raw: Vec<u8> = Vec.new()
     let mut chunk = [0u8; 8192]
@@ -1480,7 +1496,7 @@ fn read_tls_response_outcome(
             }
             Err(code) => {
                 if code == TLS_ERR_TIMEOUT { return PoolReadOutcome.Failed(HttpError.Timeout) }
-                if raw.len() == 0usize && !have_head { return PoolReadOutcome.StaleZero }
+                if is_reused && raw.len() == 0usize && !have_head { return PoolReadOutcome.StaleZero }
                 return PoolReadOutcome.Failed(HttpError.IoError(code))
             }
         }
@@ -1523,12 +1539,12 @@ fn request_tls_raw(
     is_head: bool,
 ) -> Result<RawHttpBinaryResponse, HttpError> uses { Net, Http, Tls, Clock } {
     let mut tstream = connect_tls_stream(u, dns_timeout_ms, connect_timeout_ms, ca_pem_path)?
-    let write_dl = Clock.deadline_after_ns(write_timeout_ms * 1000000u64)
+    let write_dl = deadline_after_ms_sat(write_timeout_ms)
     let out = match write_all_tls(mut tstream, wire, write_dl) {
         Ok(_) => {
-            let read_dl = Clock.deadline_after_ns(read_timeout_ms * 1000000u64)
+            let read_dl = deadline_after_ms_sat(read_timeout_ms)
             let max_raw = max_raw_bytes(max_header_bytes, max_body_bytes)
-            outcome_to_result(read_tls_response_outcome(mut tstream, max_headers, max_header_bytes, max_body_bytes, read_dl, max_raw, is_head))
+            outcome_to_result(read_tls_response_outcome(mut tstream, max_headers, max_header_bytes, max_body_bytes, read_dl, max_raw, is_head, false))
         }
         Err(e) => Err(e),
     }
@@ -1738,12 +1754,12 @@ fn stream_body_tcp<I: ByteChunkIter>(
                 if chunk.len() == 0usize { continue }
                 if chunk.len() > limit - sent { return Err(HttpError.BodyLimit) }
                 let frame = encode_chunk_frame(chunk.as_slice())
-                let dl = Clock.deadline_after_ns(write_timeout_ms * 1000000u64)
+                let dl = deadline_after_ms_sat(write_timeout_ms)
                 write_all_tcp(mut stream, frame.as_slice(), dl)?
                 sent = sent + chunk.len()
             }
             None => {
-                let dl = Clock.deadline_after_ns(write_timeout_ms * 1000000u64)
+                let dl = deadline_after_ms_sat(write_timeout_ms)
                 return write_all_tcp(mut stream, "0\r\n\r\n".as_bytes(), dl)
             }
         }
@@ -1764,12 +1780,12 @@ fn stream_body_tls<I: ByteChunkIter>(
                 if chunk.len() == 0usize { continue }
                 if chunk.len() > limit - sent { return Err(HttpError.BodyLimit) }
                 let frame = encode_chunk_frame(chunk.as_slice())
-                let dl = Clock.deadline_after_ns(write_timeout_ms * 1000000u64)
+                let dl = deadline_after_ms_sat(write_timeout_ms)
                 write_all_tls(mut tstream, frame.as_slice(), dl)?
                 sent = sent + chunk.len()
             }
             None => {
-                let dl = Clock.deadline_after_ns(write_timeout_ms * 1000000u64)
+                let dl = deadline_after_ms_sat(write_timeout_ms)
                 return write_all_tls(mut tstream, "0\r\n\r\n".as_bytes(), dl)
             }
         }
@@ -1810,16 +1826,6 @@ fn tcp_is_idle_healthy(mut stream: TcpStream) -> bool uses { Net } {
         Err(e) => e == IoError.TimedOut,
         Ok(_) => false,
     }
-}
-
-fn count_matching_keys(keys: Vec<String>, target: str) -> usize {
-    let mut count = 0usize
-    let mut i = 0usize
-    while i < keys.len() {
-        if keys[i].as_str() == target { count = count + 1usize }
-        i = i + 1usize
-    }
-    count
 }
 
 fn header_requests_close(eh: str) -> bool {
@@ -1882,12 +1888,12 @@ pub fn request_stream<I: ByteChunkIter>(
     let max_raw = max_raw_bytes(opts.max_header_bytes, opts.max_body_bytes)
     let raw_resp = if u.is_https {
         let mut tstream = connect_tls_stream(ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: String.new() }, opts.dns_timeout_ms, opts.connect_timeout_ms, opts.ca_pem_path.as_str())?
-        let write_dl = Clock.deadline_after_ns(opts.write_timeout_ms * 1000000u64)
+        let write_dl = deadline_after_ms_sat(opts.write_timeout_ms)
         let out = match write_all_tls(mut tstream, head.as_slice(), write_dl) {
             Ok(_) => match stream_body_tls(mut tstream, mut chunks, opts.max_body_bytes, opts.write_timeout_ms) {
                 Ok(_) => {
-                    let read_dl = Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
-                    outcome_to_result(read_tls_response_outcome(mut tstream, opts.max_headers, opts.max_header_bytes, opts.max_body_bytes, read_dl, max_raw, is_head))
+                    let read_dl = deadline_after_ms_sat(opts.read_timeout_ms)
+                    outcome_to_result(read_tls_response_outcome(mut tstream, opts.max_headers, opts.max_header_bytes, opts.max_body_bytes, read_dl, max_raw, is_head, false))
                 }
                 Err(e) => Err(e),
             },
@@ -1897,12 +1903,12 @@ pub fn request_stream<I: ByteChunkIter>(
         out?
     } else {
         let mut stream = connect_plain_stream(ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: String.new() }, opts.dns_timeout_ms, opts.connect_timeout_ms)?
-        let write_dl = Clock.deadline_after_ns(opts.write_timeout_ms * 1000000u64)
+        let write_dl = deadline_after_ms_sat(opts.write_timeout_ms)
         let out = match write_all_tcp(mut stream, head.as_slice(), write_dl) {
             Ok(_) => match stream_body_tcp(mut stream, mut chunks, opts.max_body_bytes, opts.write_timeout_ms) {
                 Ok(_) => {
-                    let read_dl = Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
-                    outcome_to_result(read_plain_response_outcome(mut stream, opts.max_headers, opts.max_header_bytes, opts.max_body_bytes, read_dl, max_raw, is_head))
+                    let read_dl = deadline_after_ms_sat(opts.read_timeout_ms)
+                    outcome_to_result(read_plain_response_outcome(mut stream, opts.max_headers, opts.max_header_bytes, opts.max_body_bytes, read_dl, max_raw, is_head, false))
                 }
                 Err(e) => Err(e),
             },
@@ -2028,6 +2034,7 @@ impl HttpConnPool {
     }
 
     fn take_tls(mut self, key: str) -> Option<TlsStream> uses { Tls, Clock } {
+        if !self.opts.enable_tls_pooling { return None }
         let now = Clock.now_ns()
         let mut i = self.tls_conns.len()
         while i > 0usize {
@@ -2055,29 +2062,39 @@ impl HttpConnPool {
             return
         }
         let _ = self.evict_expired()
-        let per_host = count_matching_keys(self.tcp_keys.clone(), key)
+        let mut per_host = 0usize
+        let mut ki = 0usize
+        while ki < self.tcp_keys.len() {
+            if self.tcp_keys[ki].as_str() == key { per_host = per_host + 1usize }
+            ki = ki + 1usize
+        }
         if self.idle_len() >= self.opts.max_idle || per_host >= self.opts.max_idle_per_host || !tcp_is_idle_healthy(mut s) {
             let _ = s.close()
             return
         }
-        let exp = Clock.deadline_after_ns(self.opts.idle_timeout_ms * 1000000u64)
+        let exp = deadline_after_ms_sat(self.opts.idle_timeout_ms)
         self.tcp_keys.push(String.from(key))
         self.tcp_expires_ns.push(exp)
         self.tcp_conns.push(take s)
     }
 
     fn put_tls(mut self, key: str, take stream: TlsStream, reusable: bool) uses { Net, Tls, Clock } {
-        if !reusable || self.opts.max_idle == 0usize || self.opts.max_idle_per_host == 0usize || self.opts.idle_timeout_ms == 0u64 {
+        if !self.opts.enable_tls_pooling || !reusable || self.opts.max_idle == 0usize || self.opts.max_idle_per_host == 0usize || self.opts.idle_timeout_ms == 0u64 {
             let _ = stream.close()
             return
         }
         let _ = self.evict_expired()
-        let per_host = count_matching_keys(self.tls_keys.clone(), key)
+        let mut per_host = 0usize
+        let mut ki = 0usize
+        while ki < self.tls_keys.len() {
+            if self.tls_keys[ki].as_str() == key { per_host = per_host + 1usize }
+            ki = ki + 1usize
+        }
         if self.idle_len() >= self.opts.max_idle || per_host >= self.opts.max_idle_per_host {
             let _ = stream.close()
             return
         }
-        let exp = Clock.deadline_after_ns(self.opts.idle_timeout_ms * 1000000u64)
+        let exp = deadline_after_ms_sat(self.opts.idle_timeout_ms)
         self.tls_keys.push(String.from(key))
         self.tls_expires_ns.push(exp)
         self.tls_conns.push(take stream)
@@ -2108,7 +2125,7 @@ impl HttpConnPool {
                 Some(s) => s,
                 None => connect_plain_stream(ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: String.new() }, opts.dns_timeout_ms, opts.connect_timeout_ms)?,
             }
-            let write_dl = Clock.deadline_after_ns(opts.write_timeout_ms * 1000000u64)
+            let write_dl = deadline_after_ms_sat(opts.write_timeout_ms)
             let write_res = write_all_tcp(mut stream, wire, write_dl)
             match write_res {
                 Err(e) => {
@@ -2121,10 +2138,10 @@ impl HttpConnPool {
                 }
                 Ok(_) => {}
             }
-            let read_dl = Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
-            match read_plain_response_outcome(mut stream, opts.max_headers, opts.max_header_bytes, opts.max_body_bytes, read_dl, max_raw, is_head) {
+            let read_dl = deadline_after_ms_sat(opts.read_timeout_ms)
+            match read_plain_response_outcome(mut stream, opts.max_headers, opts.max_header_bytes, opts.max_body_bytes, read_dl, max_raw, is_head, reused) {
                 PoolReadOutcome.Ready(resp) => {
-                    self.put_tcp(key, take stream, want_keep && resp.page.keep_alive && resp.trailing_clean)
+                    self.put_tcp(key, take stream, want_keep && resp.page.status != 101u32 && resp.page.keep_alive && resp.trailing_clean)
                     return Ok(resp)
                 }
                 PoolReadOutcome.StaleZero => {
@@ -2163,7 +2180,7 @@ impl HttpConnPool {
                 Some(s) => s,
                 None => connect_tls_stream(ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: String.new() }, opts.dns_timeout_ms, opts.connect_timeout_ms, ca_pem_path)?,
             }
-            let write_dl = Clock.deadline_after_ns(opts.write_timeout_ms * 1000000u64)
+            let write_dl = deadline_after_ms_sat(opts.write_timeout_ms)
             match write_all_tls(mut tstream, wire, write_dl) {
                 Err(e) => {
                     let _ = tstream.close()
@@ -2175,10 +2192,10 @@ impl HttpConnPool {
                 }
                 Ok(_) => {}
             }
-            let read_dl = Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
-            match read_tls_response_outcome(mut tstream, opts.max_headers, opts.max_header_bytes, opts.max_body_bytes, read_dl, max_raw, is_head) {
+            let read_dl = deadline_after_ms_sat(opts.read_timeout_ms)
+            match read_tls_response_outcome(mut tstream, opts.max_headers, opts.max_header_bytes, opts.max_body_bytes, read_dl, max_raw, is_head, reused) {
                 PoolReadOutcome.Ready(resp) => {
-                    self.put_tls(key, take tstream, want_keep && resp.page.keep_alive && resp.trailing_clean)
+                    self.put_tls(key, take tstream, want_keep && resp.page.status != 101u32 && resp.page.keep_alive && resp.trailing_clean)
                     return Ok(resp)
                 }
                 PoolReadOutcome.StaleZero => {
@@ -2283,11 +2300,12 @@ impl HttpConnPool {
         let key = origin_pool_key(u.is_https, u.host.as_str(), u.port, opts.ca_pem_path.as_str())
         let max_raw = max_raw_bytes(opts.max_header_bytes, opts.max_body_bytes)
         let raw_resp = if u.is_https {
+            let mut reused_tls = false
             let mut tstream = match self.take_tls(key.as_str()) {
-                Some(s) => s,
+                Some(s) => { reused_tls = true; s }
                 None => connect_tls_stream(ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: String.new() }, opts.dns_timeout_ms, opts.connect_timeout_ms, opts.ca_pem_path.as_str())?,
             }
-            let write_dl = Clock.deadline_after_ns(opts.write_timeout_ms * 1000000u64)
+            let write_dl = deadline_after_ms_sat(opts.write_timeout_ms)
             match write_all_tls(mut tstream, head.as_slice(), write_dl) {
                 Err(e) => { let _ = tstream.close(); return Err(e) }
                 Ok(_) => {}
@@ -2296,21 +2314,22 @@ impl HttpConnPool {
                 Err(e) => { let _ = tstream.close(); return Err(e) }
                 Ok(_) => {}
             }
-            let read_dl = Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
-            match read_tls_response_outcome(mut tstream, opts.max_headers, opts.max_header_bytes, opts.max_body_bytes, read_dl, max_raw, is_head) {
+            let read_dl = deadline_after_ms_sat(opts.read_timeout_ms)
+            match read_tls_response_outcome(mut tstream, opts.max_headers, opts.max_header_bytes, opts.max_body_bytes, read_dl, max_raw, is_head, reused_tls) {
                 PoolReadOutcome.Ready(r) => {
-                    self.put_tls(key.as_str(), take tstream, want_keep && r.page.keep_alive && r.trailing_clean)
+                    self.put_tls(key.as_str(), take tstream, want_keep && r.page.status != 101u32 && r.page.keep_alive && r.trailing_clean)
                     r
                 }
                 PoolReadOutcome.StaleZero => { let _ = tstream.close(); return Err(HttpError.Malformed) }
                 PoolReadOutcome.Failed(e) => { let _ = tstream.close(); return Err(e) }
             }
         } else {
+            let mut reused_tcp = false
             let mut stream = match self.take_tcp(key.as_str()) {
-                Some(s) => s,
+                Some(s) => { reused_tcp = true; s }
                 None => connect_plain_stream(ParsedUrl { is_https: u.is_https, host: u.host.clone(), port: u.port, path: String.new() }, opts.dns_timeout_ms, opts.connect_timeout_ms)?,
             }
-            let write_dl = Clock.deadline_after_ns(opts.write_timeout_ms * 1000000u64)
+            let write_dl = deadline_after_ms_sat(opts.write_timeout_ms)
             match write_all_tcp(mut stream, head.as_slice(), write_dl) {
                 Err(e) => { let _ = stream.close(); return Err(e) }
                 Ok(_) => {}
@@ -2319,10 +2338,10 @@ impl HttpConnPool {
                 Err(e) => { let _ = stream.close(); return Err(e) }
                 Ok(_) => {}
             }
-            let read_dl = Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
-            match read_plain_response_outcome(mut stream, opts.max_headers, opts.max_header_bytes, opts.max_body_bytes, read_dl, max_raw, is_head) {
+            let read_dl = deadline_after_ms_sat(opts.read_timeout_ms)
+            match read_plain_response_outcome(mut stream, opts.max_headers, opts.max_header_bytes, opts.max_body_bytes, read_dl, max_raw, is_head, reused_tcp) {
                 PoolReadOutcome.Ready(r) => {
-                    self.put_tcp(key.as_str(), take stream, want_keep && r.page.keep_alive && r.trailing_clean)
+                    self.put_tcp(key.as_str(), take stream, want_keep && r.page.status != 101u32 && r.page.keep_alive && r.trailing_clean)
                     r
                 }
                 PoolReadOutcome.StaleZero => { let _ = stream.close(); return Err(HttpError.Malformed) }
@@ -2411,7 +2430,11 @@ test "dns deadline pool key isolation and streaming chunk iterator" {
     }
 
     let po = default_pool_options()
-    assert po.max_idle == 32usize && po.max_idle_per_host == 8usize && po.idle_timeout_ms == 30000u64
+    assert po.max_idle == 32usize && po.max_idle_per_host == 8usize && po.idle_timeout_ms == 30000u64 && !po.enable_tls_pooling
+    assert ms_to_ns_sat(0u64) == 0u64
+    assert ms_to_ns_sat(5u64) == 5000000u64
+    assert ms_to_ns_sat(18446744073709u64) == 18446744073709551615u64
+    assert ms_to_ns_sat(18446744073709551615u64) == 18446744073709551615u64
 }
 
 fn drain_prefix(buf: Vec<u8>, consumed: usize) -> Vec<u8> {
@@ -2440,7 +2463,7 @@ pub fn write_response_to_stream(
     if has_header_ci(extra, "content-length") || has_header_ci(extra, "transfer-encoding") {
         return Err(HttpError.Malformed)
     }
-    let dl = Clock.deadline_after_ns(write_timeout_ms * 1000000u64)
+    let dl = deadline_after_ms_sat(write_timeout_ms)
     let mut hdr = String.from("HTTP/1.1 ")
     let st_s = push_u64_dec(resp.status.to_u64())
     hdr.push_str(st_s.as_str())
@@ -2536,9 +2559,9 @@ fn read_request_until(
 ) -> Result<(Option<HttpServerReq>, Vec<u8>), HttpError> uses { Net, Http, Clock } {
     let max_raw = opts.max_header_bytes.to_usize() + opts.max_body_bytes.to_usize() + (opts.max_body_bytes.to_usize() / 16usize) + 4096usize
     let mut dl = if first_req || leftover.len() > 0usize {
-        Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
+        deadline_after_ms_sat(opts.read_timeout_ms)
     } else {
-        Clock.deadline_after_ns(opts.idle_timeout_ms * 1000000u64)
+        deadline_after_ms_sat(opts.idle_timeout_ms)
     }
     // The initial wait is bounded too, but an idle connection has no
     // request to time out. Start its one upload budget on the first byte.
@@ -2576,7 +2599,7 @@ fn read_request_until(
                         write_error_to_stream(mut stream, 400u32, opts.write_timeout_ms)
                         return Err(HttpError.Malformed)
                     }
-                    let cont_dl = Clock.deadline_after_ns(opts.write_timeout_ms * 1000000u64)
+                    let cont_dl = deadline_after_ms_sat(opts.write_timeout_ms)
                     match write_all_tcp(mut stream, "HTTP/1.1 100 Continue\r\n\r\n".as_bytes(), cont_dl) {
                         Ok(_) => { sent_continue = true }
                         Err(e) => { return Err(e) }
@@ -2660,7 +2683,7 @@ fn read_request_until(
             Ok(n) => {
                 if !started {
                     started = true
-                    dl = Clock.deadline_after_ns(opts.read_timeout_ms * 1000000u64)
+                    dl = deadline_after_ms_sat(opts.read_timeout_ms)
                 }
                 let mut i = 0usize
                 while i < n {
