@@ -492,18 +492,6 @@
     "docs/v0.1.0/evidence/orders/G02"
    ]
   },
-  "G04": {
-   "agent": "g04-builder",
-   "branch": "v0.1.0/work/G04-give-wasm-a-complete-execution-path",
-   "since": "2026-12-30T11:56:52Z",
-   "until": "2026-12-30T23:56:52Z",
-   "writes": [
-    "crates/slime-wasm",
-    "docs/v0.1.0/evidence/orders/G04",
-    "runtime/slime-rt-web",
-    "tools/compute-runtime"
-   ]
-  },
   "G05": {
    "agent": "g05-builder",
    "branch": "v0.1.0/work/G05-make-device-buffers-obey-ownership",
@@ -723,5 +711,20 @@
    "reviewer": "y01-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "G04": {
+   "agent": "g04-builder",
+   "branch": "v0.1.0/work/G04-give-wasm-a-complete-execution-path",
+   "commit": "45413929acd2bf9f7cb5883f6e5d3a7f58a44106",
+   "evidence": "docs/v0.1.0/evidence/orders/G04/README.md",
+   "since": "2026-12-30T11:56:52Z",
+   "submitted": "2026-12-30T12:09:41Z",
+   "writes": [
+    "crates/slime-wasm",
+    "docs/v0.1.0/evidence/orders/G04",
+    "runtime/slime-rt-web",
+    "tools/compute-runtime"
+   ]
+  }
+ }
 }
