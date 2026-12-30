@@ -26,7 +26,9 @@ pub enum StepPoll {
 pub struct ReplayCursor<'a> {
     archive: &'a MulticoreArchive,
     core_id_to_slot: BTreeMap<u32, usize>,
-    res_id_to_slot: BTreeMap<u32, usize>,
+    /// Keyed by `(trusted_sym_id, resource_id)` so trusted `point_id`s cannot collide
+    /// across symbols or with regular runtime resource IDs (`trusted_sym_id == 0`).
+    res_id_to_slot: BTreeMap<(u32, u32), usize>,
     next_core_idx: Vec<usize>,
     next_res_seq: Vec<u64>,
     events_replayed: usize,
@@ -40,7 +42,9 @@ impl<'a> ReplayCursor<'a> {
         for s in &archive.core_streams {
             for ev in &s.events {
                 let next_slot = res_id_to_slot.len();
-                res_id_to_slot.entry(ev.resource_id).or_insert(next_slot);
+                res_id_to_slot
+                    .entry((ev.trusted_sym_id, ev.resource_id))
+                    .or_insert(next_slot);
             }
         }
         let next_core_idx = vec![0usize; archive.core_streams.len()];
@@ -77,13 +81,17 @@ impl<'a> ReplayCursor<'a> {
         self.events_replayed == self.total_events
     }
 
+    pub fn core_id_for_slot(&self, core_slot: usize) -> u32 {
+        self.archive.core_streams[core_slot].core_id
+    }
+
     /// Returns the next event for `core_slot` only when its resource ticket and
     /// explicit producer happens-before dependency are both satisfied.
     pub fn peek_if_ready(&self, core_slot: usize) -> Option<&'a SyncEvent> {
         let stream = &self.archive.core_streams[core_slot];
         let idx = self.next_core_idx[core_slot];
         let ev = stream.events.get(idx)?;
-        let res_slot = *self.res_id_to_slot.get(&ev.resource_id)?;
+        let res_slot = *self.res_id_to_slot.get(&(ev.trusted_sym_id, ev.resource_id))?;
         if self.next_res_seq[res_slot] != ev.resource_seq {
             return None;
         }
@@ -119,7 +127,7 @@ impl<'a> ReplayCursor<'a> {
         if let Some(mismatch) = compare_sync_event(expected, observed) {
             return StepPoll::Diverged(mismatch);
         }
-        let res_slot = self.res_id_to_slot[&ready.resource_id];
+        let res_slot = self.res_id_to_slot[&(ready.trusted_sym_id, ready.resource_id)];
         self.next_core_idx[core_slot] += 1;
         self.next_res_seq[res_slot] = self.next_res_seq[res_slot].saturating_add(1);
         self.events_replayed += 1;
@@ -135,7 +143,7 @@ impl<'a> ReplayCursor<'a> {
         let Some(ev) = self.peek_if_ready(core_slot) else {
             return StepPoll::Wait;
         };
-        let res_slot = self.res_id_to_slot[&ev.resource_id];
+        let res_slot = self.res_id_to_slot[&(ev.trusted_sym_id, ev.resource_id)];
         self.next_core_idx[core_slot] += 1;
         self.next_res_seq[res_slot] = self.next_res_seq[res_slot].saturating_add(1);
         self.events_replayed += 1;
@@ -155,7 +163,7 @@ impl<'a> ReplayCursor<'a> {
                     expected: format!("ready (next res ticket {})", ev.resource_seq),
                     actual: format!(
                         "blocked (res ticket cursor {})",
-                        self.next_res_seq[self.res_id_to_slot[&ev.resource_id]]
+                        self.next_res_seq[self.res_id_to_slot[&(ev.trusted_sym_id, ev.resource_id)]]
                     ),
                     detail: "no recorded core can make forward progress".to_owned(),
                 };
@@ -309,8 +317,22 @@ pub fn compare_outcomes(expected: &RunOutcome, actual: &RunOutcome) -> Option<Re
     None
 }
 
-/// Validates an archive's replay preconditions: structure, completeness, and `trusted` contracts.
+/// Validates an archive's replay preconditions: completeness, structure, and `trusted` contracts.
+///
+/// Coverage is checked before full-graph validation so dropped/partial archives report
+/// [`ReplayVerdict::Inconclusive`] even when a dropped producer left a dangling consumer edge.
 pub fn check_replay_preconditions(archive: &MulticoreArchive) -> Result<(), ReplayVerdict> {
+    if let Some(reason) = archive.header.coverage.inconclusive_reason() {
+        return Err(ReplayVerdict::Inconclusive { reason });
+    }
+    if !archive.is_complete() {
+        return Err(ReplayVerdict::Inconclusive {
+            reason: format!(
+                "dropped {} sync events across core streams",
+                archive.total_dropped_events()
+            ),
+        });
+    }
     if let Err(err) = validate_archive(archive) {
         return Err(ReplayVerdict::Diverged(ReplayMismatch {
             core_id: 0,
@@ -322,17 +344,6 @@ pub fn check_replay_preconditions(archive: &MulticoreArchive) -> Result<(), Repl
             actual: "invalid".to_owned(),
             detail: err.to_string(),
         }));
-    }
-    if let Some(reason) = archive.header.coverage.inconclusive_reason() {
-        return Err(ReplayVerdict::Inconclusive { reason });
-    }
-    if !archive.is_complete() {
-        return Err(ReplayVerdict::Inconclusive {
-            reason: format!(
-                "dropped {} sync events across core streams",
-                archive.total_dropped_events()
-            ),
-        });
     }
     match verify_trusted_contracts(archive) {
         Ok(TrustedCheckResult::Ok) => Ok(()),
@@ -458,10 +469,44 @@ impl ReplayScheduler {
         struct State<'a> {
             cursor: ReplayCursor<'a>,
             pending_slots: VecDeque<usize>,
-            in_flight_res: BTreeSet<u32>,
+            in_flight_res: BTreeSet<(u32, u32)>,
             in_flight: usize,
             abort: Option<ReplayMismatch>,
             done: bool,
+        }
+
+        // Ensures sibling workers wake up and exit cleanly if `on_event` unwinds.
+        struct InFlightGuard<'s, 'a> {
+            shared: &'s (Mutex<State<'a>>, Condvar),
+            res_key: (u32, u32),
+            core_id: u32,
+            core_seq: u64,
+            armed: bool,
+        }
+
+        impl Drop for InFlightGuard<'_, '_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let (lock, cv) = self.shared;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                st.in_flight = st.in_flight.saturating_sub(1);
+                st.in_flight_res.remove(&self.res_key);
+                if st.abort.is_none() {
+                    st.abort = Some(ReplayMismatch {
+                        core_id: self.core_id,
+                        core_seq: self.core_seq,
+                        resource_id: self.res_key.1,
+                        resource_seq: 0,
+                        field: "worker_panic".to_owned(),
+                        expected: "clean return".to_owned(),
+                        actual: "panic".to_owned(),
+                        detail: "replay callback panicked".to_owned(),
+                    });
+                }
+                cv.notify_all();
+            }
         }
 
         let initial_slots: VecDeque<usize> = (0..archive.core_streams.len())
@@ -500,9 +545,10 @@ impl ReplayScheduler {
                                 // Keep `cursor` behind in-flight events so dependent cores and
                                 // subsequent resource tickets only start after `on_event` finishes.
                                 if let Some(ev) = st.cursor.peek_if_ready(slot) {
-                                    if !st.in_flight_res.contains(&ev.resource_id) {
+                                    let res_key = (ev.trusted_sym_id, ev.resource_id);
+                                    if !st.in_flight_res.contains(&res_key) {
                                         let ev_owned = ev.clone();
-                                        st.in_flight_res.insert(ev_owned.resource_id);
+                                        st.in_flight_res.insert(res_key);
                                         picked = Some((slot, ev_owned));
                                         break;
                                     }
@@ -529,11 +575,20 @@ impl ReplayScheduler {
                     };
 
                     let (slot, ev) = next_event;
+                    let res_key = (ev.trusted_sym_id, ev.resource_id);
+                    let mut guard = InFlightGuard {
+                        shared: &shared,
+                        res_key,
+                        core_id: ev.core_id,
+                        core_seq: ev.core_seq,
+                        armed: true,
+                    };
                     let res = on_event(&ev);
+                    guard.armed = false;
                     let (lock, cv) = &shared;
                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                     st.in_flight -= 1;
-                    st.in_flight_res.remove(&ev.resource_id);
+                    st.in_flight_res.remove(&res_key);
                     if let Err(m) = res {
                         if st.abort.is_none() {
                             st.abort = Some(m);

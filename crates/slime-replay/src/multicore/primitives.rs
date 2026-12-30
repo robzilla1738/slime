@@ -121,11 +121,21 @@ impl<T> RecordedChannel<T> {
                 TaskYield::Ready(Ok(()))
             }
             SyncRuntime::Replay(ctx) => {
-                let Some(ev) = ctx.cursor.peek_if_ready(ctx.core_slot) else {
-                    return TaskYield::Wait;
+                let ev = match next_ready_or_eof(ctx, self.resource_id, task_id, SyncKind::ChanTrySend) {
+                    Ok(ev) => ev,
+                    Err(y) => return y,
                 };
                 if let Some(m) = check_op(ev, self.resource_id, task_id, SyncKind::ChanTrySend) {
                     return TaskYield::Diverged(m);
+                }
+                if ev.value != 0 {
+                    return TaskYield::Diverged(mismatch(
+                        ev,
+                        "value",
+                        ev.value.to_string(),
+                        "0".to_owned(),
+                        "unexpected non-zero value on ChanTrySend",
+                    ));
                 }
                 if ev.msg_id != msg_id {
                     return TaskYield::Diverged(mismatch(
@@ -242,11 +252,21 @@ impl<T> RecordedChannel<T> {
                 }
             }
             SyncRuntime::Replay(ctx) => {
-                let Some(ev) = ctx.cursor.peek_if_ready(ctx.core_slot) else {
-                    return TaskYield::Wait;
+                let ev = match next_ready_or_eof(ctx, self.resource_id, task_id, SyncKind::ChanTryRecv) {
+                    Ok(ev) => ev,
+                    Err(y) => return y,
                 };
                 if let Some(m) = check_op(ev, self.resource_id, task_id, SyncKind::ChanTryRecv) {
                     return TaskYield::Diverged(m);
+                }
+                if ev.value != 0 {
+                    return TaskYield::Diverged(mismatch(
+                        ev,
+                        "value",
+                        ev.value.to_string(),
+                        "0".to_owned(),
+                        "unexpected non-zero value on ChanTryRecv",
+                    ));
                 }
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let res = match ev.outcome {
@@ -272,6 +292,15 @@ impl<T> RecordedChannel<T> {
                         ChanRecvStatus::Item { msg_id, value }
                     }
                     SyncOutcome::Empty => {
+                        if ev.msg_id != 0 {
+                            return TaskYield::Diverged(mismatch(
+                                ev,
+                                "msg_id",
+                                ev.msg_id.to_string(),
+                                "0".to_owned(),
+                                "unexpected non-zero msg_id on ChanTryRecv::Empty",
+                            ));
+                        }
                         if g.closed || !g.queue.is_empty() {
                             return TaskYield::Diverged(mismatch(
                                 ev,
@@ -284,6 +313,15 @@ impl<T> RecordedChannel<T> {
                         ChanRecvStatus::Empty
                     }
                     SyncOutcome::Closed => {
+                        if ev.msg_id != 0 {
+                            return TaskYield::Diverged(mismatch(
+                                ev,
+                                "msg_id",
+                                ev.msg_id.to_string(),
+                                "0".to_owned(),
+                                "unexpected non-zero msg_id on ChanTryRecv::Closed",
+                            ));
+                        }
                         if !g.closed || !g.queue.is_empty() {
                             return TaskYield::Diverged(mismatch(
                                 ev,
@@ -331,10 +369,14 @@ impl<T> RecordedChannel<T> {
                 TaskYield::Ready(())
             }
             SyncRuntime::Replay(ctx) => {
-                let Some(ev) = ctx.cursor.peek_if_ready(ctx.core_slot) else {
-                    return TaskYield::Wait;
+                let ev = match next_ready_or_eof(ctx, self.resource_id, task_id, SyncKind::ChanClose) {
+                    Ok(ev) => ev,
+                    Err(y) => return y,
                 };
                 if let Some(m) = check_op(ev, self.resource_id, task_id, SyncKind::ChanClose) {
+                    return TaskYield::Diverged(m);
+                }
+                if let Some(m) = check_exact_ok_zero(ev, "ChanClose") {
                     return TaskYield::Diverged(m);
                 }
                 self.inner.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
@@ -413,10 +455,14 @@ impl<T> RecordedMutex<T> {
                 TaskYield::Ready(out)
             }
             SyncRuntime::Replay(ctx) => {
-                let Some(acq) = ctx.cursor.peek_if_ready(ctx.core_slot) else {
-                    return TaskYield::Wait;
+                let acq = match next_ready_or_eof(ctx, self.resource_id, task_id, SyncKind::LockAcquire) {
+                    Ok(ev) => ev,
+                    Err(y) => return y,
                 };
                 if let Some(m) = check_op(acq, self.resource_id, task_id, SyncKind::LockAcquire) {
+                    return TaskYield::Diverged(m);
+                }
+                if let Some(m) = check_exact_ok_zero(acq, "LockAcquire") {
                     return TaskYield::Diverged(m);
                 }
                 let _ = ctx.cursor.advance_next_ready(ctx.core_slot);
@@ -438,6 +484,9 @@ impl<T> RecordedMutex<T> {
                     });
                 };
                 if let Some(m) = check_op(rel, self.resource_id, task_id, SyncKind::LockRelease) {
+                    return TaskYield::Diverged(m);
+                }
+                if let Some(m) = check_exact_ok_zero(rel, "LockRelease") {
                     return TaskYield::Diverged(m);
                 }
                 let _ = ctx.cursor.advance_next_ready(ctx.core_slot);
@@ -500,10 +549,14 @@ impl RecordedAtomicU64 {
                 TaskYield::Ready(v)
             }
             SyncRuntime::Replay(ctx) => {
-                let Some(ev) = ctx.cursor.peek_if_ready(ctx.core_slot) else {
-                    return TaskYield::Wait;
+                let ev = match next_ready_or_eof(ctx, self.resource_id, task_id, SyncKind::AtomicLoad) {
+                    Ok(ev) => ev,
+                    Err(y) => return y,
                 };
                 if let Some(m) = check_op(ev, self.resource_id, task_id, SyncKind::AtomicLoad) {
+                    return TaskYield::Diverged(m);
+                }
+                if let Some(m) = check_exact_value_outcome(ev, "AtomicLoad") {
                     return TaskYield::Diverged(m);
                 }
                 let v = ev.value;
@@ -545,10 +598,14 @@ impl RecordedAtomicU64 {
                 TaskYield::Ready(())
             }
             SyncRuntime::Replay(ctx) => {
-                let Some(ev) = ctx.cursor.peek_if_ready(ctx.core_slot) else {
-                    return TaskYield::Wait;
+                let ev = match next_ready_or_eof(ctx, self.resource_id, task_id, SyncKind::AtomicStore) {
+                    Ok(ev) => ev,
+                    Err(y) => return y,
                 };
                 if let Some(m) = check_op(ev, self.resource_id, task_id, SyncKind::AtomicStore) {
+                    return TaskYield::Diverged(m);
+                }
+                if let Some(m) = check_exact_value_outcome(ev, "AtomicStore") {
                     return TaskYield::Diverged(m);
                 }
                 if ev.value != val {
@@ -590,10 +647,14 @@ impl RecordedAtomicU64 {
                 TaskYield::Ready(prev)
             }
             SyncRuntime::Replay(ctx) => {
-                let Some(ev) = ctx.cursor.peek_if_ready(ctx.core_slot) else {
-                    return TaskYield::Wait;
+                let ev = match next_ready_or_eof(ctx, self.resource_id, task_id, SyncKind::AtomicRmw) {
+                    Ok(ev) => ev,
+                    Err(y) => return y,
                 };
                 if let Some(m) = check_op(ev, self.resource_id, task_id, SyncKind::AtomicRmw) {
+                    return TaskYield::Diverged(m);
+                }
+                if let Some(m) = check_exact_value_outcome(ev, "AtomicRmw") {
                     return TaskYield::Diverged(m);
                 }
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -684,14 +745,27 @@ impl RecordedBarrier {
                 TaskYield::Ready(my_epoch)
             }
             SyncRuntime::Replay(ctx) => {
-                let Some(ev) = ctx.cursor.peek_if_ready(ctx.core_slot) else {
-                    return TaskYield::Wait;
+                let ev = match next_ready_or_eof(ctx, self.resource_id, task_id, SyncKind::Barrier) {
+                    Ok(ev) => ev,
+                    Err(y) => return y,
                 };
                 if let Some(m) = check_op(ev, self.resource_id, task_id, SyncKind::Barrier) {
                     return TaskYield::Diverged(m);
                 }
+                if let Some(m) = check_exact_value_outcome(ev, "Barrier") {
+                    return TaskYield::Diverged(m);
+                }
                 let epoch = ev.value;
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if epoch != g.epoch {
+                    return TaskYield::Diverged(mismatch(
+                        ev,
+                        "value",
+                        epoch.to_string(),
+                        g.epoch.to_string(),
+                        "barrier epoch differed on replay",
+                    ));
+                }
                 g.arrived += 1;
                 if g.arrived == g.parties {
                     g.arrived = 0;
@@ -746,10 +820,14 @@ impl RecordedClock {
                 TaskYield::Ready(live_now_ns)
             }
             SyncRuntime::Replay(ctx) => {
-                let Some(ev) = ctx.cursor.peek_if_ready(ctx.core_slot) else {
-                    return TaskYield::Wait;
+                let ev = match next_ready_or_eof(ctx, self.resource_id, task_id, SyncKind::ClockRead) {
+                    Ok(ev) => ev,
+                    Err(y) => return y,
                 };
                 if let Some(m) = check_op(ev, self.resource_id, task_id, SyncKind::ClockRead) {
+                    return TaskYield::Diverged(m);
+                }
+                if let Some(m) = check_exact_value_outcome(ev, "ClockRead") {
                     return TaskYield::Diverged(m);
                 }
                 let val = ev.value;
@@ -791,11 +869,21 @@ impl RecordedClock {
                 TaskYield::Ready(expired)
             }
             SyncRuntime::Replay(ctx) => {
-                let Some(ev) = ctx.cursor.peek_if_ready(ctx.core_slot) else {
-                    return TaskYield::Wait;
+                let ev = match next_ready_or_eof(ctx, self.resource_id, task_id, SyncKind::DeadlineCheck) {
+                    Ok(ev) => ev,
+                    Err(y) => return y,
                 };
                 if let Some(m) = check_op(ev, self.resource_id, task_id, SyncKind::DeadlineCheck) {
                     return TaskYield::Diverged(m);
+                }
+                if ev.msg_id != 0 {
+                    return TaskYield::Diverged(mismatch(
+                        ev,
+                        "msg_id",
+                        ev.msg_id.to_string(),
+                        "0".to_owned(),
+                        "unexpected non-zero msg_id on DeadlineCheck",
+                    ));
                 }
                 if ev.value != deadline_ns {
                     return TaskYield::Diverged(mismatch(
@@ -827,6 +915,83 @@ impl RecordedClock {
 }
 
 pub type ReplayClockState = RecordedClock;
+
+fn next_ready_or_eof<'a, T>(
+    ctx: &ReplayContext<'_, 'a>,
+    resource_id: u32,
+    task_id: u32,
+    kind: SyncKind,
+) -> Result<&'a SyncEvent, TaskYield<T>> {
+    if ctx.cursor.is_core_done(ctx.core_slot) {
+        return Err(TaskYield::Diverged(ReplayMismatch {
+            core_id: ctx.cursor.core_id_for_slot(ctx.core_slot),
+            core_seq: 0,
+            resource_id,
+            resource_seq: 0,
+            field: "extra_event".to_owned(),
+            expected: "end_of_stream".to_owned(),
+            actual: format!("task {task_id} {}", kind.as_str()),
+            detail: "replayed core emitted a sync event after its recorded stream ended".to_owned(),
+        }));
+    }
+    match ctx.cursor.peek_if_ready(ctx.core_slot) {
+        Some(ev) => Ok(ev),
+        None => Err(TaskYield::Wait),
+    }
+}
+
+fn check_exact_ok_zero(ev: &SyncEvent, label: &str) -> Option<ReplayMismatch> {
+    if ev.outcome != SyncOutcome::Ok {
+        return Some(mismatch(
+            ev,
+            "outcome",
+            format!("{:?}", ev.outcome),
+            "Ok".to_owned(),
+            &format!("expected SyncOutcome::Ok for {label}"),
+        ));
+    }
+    if ev.msg_id != 0 {
+        return Some(mismatch(
+            ev,
+            "msg_id",
+            ev.msg_id.to_string(),
+            "0".to_owned(),
+            &format!("unexpected non-zero msg_id on {label}"),
+        ));
+    }
+    if ev.value != 0 {
+        return Some(mismatch(
+            ev,
+            "value",
+            ev.value.to_string(),
+            "0".to_owned(),
+            &format!("unexpected non-zero value on {label}"),
+        ));
+    }
+    None
+}
+
+fn check_exact_value_outcome(ev: &SyncEvent, label: &str) -> Option<ReplayMismatch> {
+    if ev.outcome != SyncOutcome::Value(ev.value) {
+        return Some(mismatch(
+            ev,
+            "outcome",
+            format!("{:?}", ev.outcome),
+            format!("Value({})", ev.value),
+            &format!("{label} outcome did not match recorded value"),
+        ));
+    }
+    if ev.msg_id != 0 {
+        return Some(mismatch(
+            ev,
+            "msg_id",
+            ev.msg_id.to_string(),
+            "0".to_owned(),
+            &format!("unexpected non-zero msg_id on {label}"),
+        ));
+    }
+    None
+}
 
 fn check_op(
     ev: &SyncEvent,

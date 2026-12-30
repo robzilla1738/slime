@@ -73,7 +73,7 @@ pub fn validate_archive(archive: &MulticoreArchive) -> Result<(), ReplayError> {
     let complete = archive.is_complete();
     let mut seen_cores = BTreeSet::new();
     let mut event_nodes: BTreeMap<(u32, u64), usize> = BTreeMap::new();
-    let mut by_resource: BTreeMap<u32, Vec<(u64, usize)>> = BTreeMap::new();
+    let mut by_resource: BTreeMap<(u32, u32), Vec<(u64, usize)>> = BTreeMap::new();
     let mut flat_events: Vec<&SyncEvent> = Vec::new();
     let mut total_events = 0usize;
 
@@ -142,6 +142,14 @@ pub fn validate_archive(archive: &MulticoreArchive) -> Result<(), ReplayError> {
                     ),
                 });
             }
+            if complete && ev.outcome == SyncOutcome::Unspecified {
+                return Err(ReplayError::InvalidTape {
+                    reason: format!(
+                        "core {} seq {} in complete archive has SyncOutcome::Unspecified",
+                        ev.core_id, ev.core_seq
+                    ),
+                });
+            }
             if ev.dep_core.is_some() != ev.dep_seq.is_some() {
                 return Err(ReplayError::InvalidTape {
                     reason: format!(
@@ -154,25 +162,27 @@ pub fn validate_archive(archive: &MulticoreArchive) -> Result<(), ReplayError> {
             flat_events.push(ev);
             event_nodes.insert((ev.core_id, ev.core_seq), node_id);
             by_resource
-                .entry(ev.resource_id)
+                .entry((ev.trusted_sym_id, ev.resource_id))
                 .or_default()
                 .push((ev.resource_seq, node_id));
         }
     }
 
-    for (res_id, list) in &mut by_resource {
+    for ((sym_id, res_id), list) in &mut by_resource {
         list.sort_by_key(|&(seq, _)| seq);
         let mut prev_res_seq = 0u64;
         for (idx, &(seq, _)) in list.iter().enumerate() {
             if seq == prev_res_seq {
                 return Err(ReplayError::InvalidTape {
-                    reason: format!("resource {res_id} duplicate resource_seq {seq}"),
+                    reason: format!(
+                        "resource (sym={sym_id}, res={res_id}) duplicate resource_seq {seq}"
+                    ),
                 });
             }
             if complete && seq != (idx as u64) + 1 {
                 return Err(ReplayError::InvalidTape {
                     reason: format!(
-                        "resource {res_id} complete archive has ticket gap at index {idx}: got {seq}"
+                        "resource (sym={sym_id}, res={res_id}) complete archive has ticket gap at index {idx}: got {seq}"
                     ),
                 });
             }
@@ -187,7 +197,8 @@ pub fn validate_archive(archive: &MulticoreArchive) -> Result<(), ReplayError> {
                     reason: format!("core {} seq {} depends on itself", ev.core_id, ev.core_seq),
                 });
             }
-            if !event_nodes.contains_key(&(dc, ds)) {
+            // Dropped/partial recordings may omit a producer whose consumer was still captured.
+            if complete && !event_nodes.contains_key(&(dc, ds)) {
                 return Err(ReplayError::InvalidTape {
                     reason: format!(
                         "core {} seq {} has dangling dep ({dc}, {ds})",
@@ -215,7 +226,7 @@ pub fn validate_archive(archive: &MulticoreArchive) -> Result<(), ReplayError> {
 
 fn check_acyclic(
     streams: &[CoreStream],
-    by_resource: &BTreeMap<u32, Vec<(u64, usize)>>,
+    by_resource: &BTreeMap<(u32, u32), Vec<(u64, usize)>>,
     flat_events: &[&SyncEvent],
     event_nodes: &BTreeMap<(u32, u64), usize>,
 ) -> Result<(), ReplayError> {
@@ -442,19 +453,19 @@ pub fn decode_multicore_bin(bytes: &[u8]) -> Result<MulticoreArchive, ReplayErro
     })?;
     let trusted_manifest = TrustedSyncManifest::from_json(&manifest_json)?;
 
-    let sym_count = c.read_len(MAX_TRUSTED_DECLS)?;
+    let sym_count = c.read_len_bounded(MAX_TRUSTED_DECLS, 4)?;
     let mut trusted_symbols = Vec::with_capacity(sym_count);
     for _ in 0..sym_count {
         trusted_symbols.push(c.read_str(MAX_STRING_LEN)?);
     }
 
-    let core_count = c.read_len(MAX_CORES)?;
+    let core_count = c.read_len_bounded(MAX_CORES, 16)?;
     let mut core_streams = Vec::with_capacity(core_count);
     let mut total_events = 0usize;
     for _ in 0..core_count {
         let core_id = c.read_u32()?;
         let dropped_events = c.read_u64()?;
-        let ev_count = c.read_len(MAX_EVENTS_PER_CORE)?;
+        let ev_count = c.read_len_bounded(MAX_EVENTS_PER_CORE, 55)?;
         total_events = total_events
             .checked_add(ev_count)
             .filter(|&n| n <= MAX_TOTAL_EVENTS)
@@ -508,7 +519,7 @@ pub fn decode_multicore_bin(bytes: &[u8]) -> Result<MulticoreArchive, ReplayErro
         });
     }
 
-    let ext_count = c.read_len(MAX_EXTERNAL_INPUTS)?;
+    let ext_count = c.read_len_bounded(MAX_EXTERNAL_INPUTS, 21)?;
     let mut external_inputs = Vec::with_capacity(ext_count);
     for _ in 0..ext_count {
         let seq = c.read_u64()?;
@@ -533,7 +544,7 @@ pub fn decode_multicore_bin(bytes: &[u8]) -> Result<MulticoreArchive, ReplayErro
         });
     }
 
-    let out_count = c.read_len(MAX_OUTPUTS)?;
+    let out_count = c.read_len_bounded(MAX_OUTPUTS, 8)?;
     let mut outputs = Vec::with_capacity(out_count);
     for _ in 0..out_count {
         outputs.push(NamedOutput {
@@ -786,6 +797,19 @@ impl<'a> Cursor<'a> {
         Ok(len)
     }
 
+    fn read_len_bounded(&mut self, max: usize, min_entry_bytes: usize) -> Result<usize, ReplayError> {
+        let len = self.read_len(max)?;
+        let remaining = self.data.len().saturating_sub(self.pos);
+        if min_entry_bytes > 0 && len > remaining / min_entry_bytes {
+            return Err(ReplayError::InvalidTape {
+                reason: format!(
+                    "SLMMCR01 length {len} cannot fit in {remaining} remaining bytes (min {min_entry_bytes} B/entry)"
+                ),
+            });
+        }
+        Ok(len)
+    }
+
     fn read_bytes(&mut self, max: usize) -> Result<&'a [u8], ReplayError> {
         let len = self.read_len(max)?;
         self.take(len)
@@ -798,5 +822,37 @@ impl<'a> Cursor<'a> {
             .map_err(|e| ReplayError::InvalidTape {
                 reason: format!("invalid UTF-8 in SLMMCR01 string: {e}"),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_rejects_forged_valid_checksum_huge_event_count_before_prealloc() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&SLMMCR01_VERSION.to_le_bytes());
+        body.extend_from_slice(&[0u8; 32]); // build_sha256
+        body.extend_from_slice(&[0u8; 32]); // iface_sha256
+        body.extend_from_slice(&0u32.to_le_bytes()); // target_triple
+        body.extend_from_slice(&0u64.to_le_bytes()); // seed
+        body.extend_from_slice(&1u32.to_le_bytes()); // recorded_cores
+        body.push(0); // fidelity Exact
+        body.push(0); // coverage Complete
+        body.extend_from_slice(&2u32.to_le_bytes()); // manifest len
+        body.extend_from_slice(b"[]");
+        body.extend_from_slice(&0u32.to_le_bytes()); // sym_count
+        body.extend_from_slice(&1u32.to_le_bytes()); // core_count
+        body.extend_from_slice(&0u32.to_le_bytes()); // core_id
+        body.extend_from_slice(&0u64.to_le_bytes()); // dropped
+        body.extend_from_slice(&1_000_000u32.to_le_bytes()); // impossible ev_count
+        let digest = sha256(&body);
+        let mut forged = Vec::with_capacity(8 + body.len() + 32);
+        forged.extend_from_slice(SLMMCR01_MAGIC);
+        forged.extend_from_slice(&body);
+        forged.extend_from_slice(&digest);
+        let err = decode_multicore_bin(&forged).expect_err("must reject impossible length");
+        assert!(err.to_string().contains("cannot fit"));
     }
 }

@@ -680,26 +680,23 @@ fn replay_parallel_kernel(archive: &MulticoreArchive, replay_cores: usize) -> Re
         archive,
         replay_cores,
         |ev| {
-            match (ev.resource_id, ev.kind) {
-                (RES_WORK_CURSOR, SyncKind::AtomicRmw) => {
+            match (ev.resource_id, ev.kind, ev.outcome) {
+                (RES_WORK_CURSOR, SyncKind::AtomicRmw, SyncOutcome::Value(v)) if v == ev.value => {
                     let local = (ev.value + 1).wrapping_mul(37) ^ seed;
                     local_by_task.lock().expect("lock").insert(ev.task_id, local);
                 }
-                (RES_BARRIER, SyncKind::Barrier) => {
+                (RES_BARRIER, SyncKind::Barrier, SyncOutcome::Value(ep)) if ep == ev.value => {
                     let mut map = local_by_task.lock().expect("lock");
                     let v = map.entry(ev.task_id).or_insert(0);
                     *v = v.wrapping_add(ev.value * 13);
                 }
-                (RES_LEDGER_LOCK, SyncKind::LockAcquire) => {
+                (RES_LEDGER_LOCK, SyncKind::LockAcquire, SyncOutcome::Ok) => {
                     let local = *local_by_task.lock().expect("lock").get(&ev.task_id).unwrap_or(&0);
                     let mut s = sum.lock().expect("lock");
                     *s = s.wrapping_add(local);
                 }
-                (RES_LEDGER_LOCK, SyncKind::LockRelease) => {}
-                (99, SyncKind::TaskTrap) => {
-                    let SyncOutcome::Trap(code_raw) = ev.outcome else {
-                        panic!("expected Trap outcome");
-                    };
+                (RES_LEDGER_LOCK, SyncKind::LockRelease, SyncOutcome::Ok) => {}
+                (99, SyncKind::TaskTrap, SyncOutcome::Trap(code_raw)) => {
                     let code = TrapCode::from_u32(code_raw).expect("trap code");
                     *trap.lock().expect("lock") = Some(RecordedTrap {
                         code,
@@ -1187,13 +1184,275 @@ fn recording_speed_retention_alternating_pairs() {
     ratios.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     base_ms_all.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     rec_ms_all.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med_of_meds_pct = (base_ms_all[pairs / 2] / rec_ms_all[pairs / 2].max(1e-9)) * 100.0;
     eprintln!(
-        "W01_SPEED_RETENTION: base_med_ms={:.3} rec_med_ms={:.3} retained_med_pct={:.2} retained_worst_pct={:.2} hot_prefaulted_ns={:.2} hot_warm_ns={:.2}",
+        "W01_SPEED_RETENTION: base_med_ms={:.3} rec_med_ms={:.3} med_ratio_pct={:.2} paired_ratio_med_pct={:.2} paired_ratio_worst_pct={:.2} hot_prefaulted_ns={:.2} hot_warm_ns={:.2}",
         base_ms_all[pairs / 2],
         rec_ms_all[pairs / 2],
+        med_of_meds_pct,
         ratios[pairs / 2] * 100.0,
         ratios[0] * 100.0,
         ns_per_event_prefaulted,
         ns_per_event_warm
     );
+}
+
+#[test]
+fn round2_regressions_all_ten_review_defects() {
+    // 1. Dropped producer referenced by live consumer edge -> encode/decode OK + Inconclusive.
+    let mut c0_drop = CoreRecorder::new(0, 1);
+    let mut c1_keep = CoreRecorder::new(1, 4);
+    let ch_drop = RecordedChannel::new(1, 4);
+    assert_eq!(
+        ch_drop.try_send(&mut SyncRuntime::Record(&mut c0_drop), 1, 10, 1u64),
+        TaskYield::Ready(Ok(()))
+    );
+    // Second send on core 0 is dropped (cap=1), yet consumer on core 1 records dep=(0, 2).
+    assert_eq!(
+        ch_drop.try_send(&mut SyncRuntime::Record(&mut c0_drop), 1, 11, 2u64),
+        TaskYield::Ready(Ok(()))
+    );
+    assert_eq!(
+        ch_drop.try_recv(&mut SyncRuntime::Record(&mut c1_keep), 2),
+        TaskYield::Ready(ChanRecvStatus::Item {
+            msg_id: 10,
+            value: 1u64
+        })
+    );
+    assert_eq!(
+        ch_drop.try_recv(&mut SyncRuntime::Record(&mut c1_keep), 2),
+        TaskYield::Ready(ChanRecvStatus::Item {
+            msg_id: 11,
+            value: 2u64
+        })
+    );
+    let mut darch = record_conflict_server(true, 7);
+    darch.header.recorded_cores = 2;
+    darch.header.coverage = CoverageState::Dropped {
+        dropped_events: 1,
+        reason: "core 0 buffer exhausted".to_owned(),
+    };
+    darch.core_streams = vec![c0_drop.into_core_stream(), c1_keep.into_core_stream()];
+    darch.expected_outcome = RunOutcome::new(Vec::new(), Vec::new(), None);
+    let bin = encode_multicore_bin(&darch).expect("dropped archive encodes");
+    let dec = decode_multicore_bin(&bin).expect("dropped archive decodes");
+    assert!(matches!(
+        ReplayScheduler::run_on_cores(
+            &dec,
+            2,
+            |_| Ok(()),
+            || RunOutcome::new(Vec::new(), Vec::new(), None)
+        ),
+        ReplayVerdict::Inconclusive { .. }
+    ));
+
+    // 2. Complete archive with SyncOutcome::Unspecified rejected (never ExactMatch).
+    let mut unspec = record_conflict_server(true, 5);
+    unspec.core_streams[0].events[0].outcome = SyncOutcome::Unspecified;
+    assert!(validate_archive(&unspec).is_err());
+    assert!(matches!(
+        ReplayScheduler::run_on_cores(&unspec, 1, |_| Ok(()), || unspec.expected_outcome.clone()),
+        ReplayVerdict::Diverged(ref m) if m.field == "archive"
+    ));
+
+    // 3. Panicking on_event in multi-threaded replay unwinds cleanly without deadlock.
+    let panic_arch = record_parallel_kernel(4, false, 99);
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ReplayScheduler::run_on_cores(
+            &panic_arch,
+            4,
+            |ev| {
+                if ev.core_id == 0 && ev.core_seq == 1 {
+                    panic!("deliberate worker panic");
+                }
+                Ok(())
+            },
+            || panic_arch.expected_outcome.clone(),
+        )
+    }));
+    assert!(panic_res.is_err(), "worker panic must propagate without deadlocking");
+
+    // 4 & 5. Cooperative primitives Replay happy path + strict outcome/epoch/EOF checks.
+    let mut coop_rec = MulticoreRecorder::new(2, 16, 123);
+    let ch = RecordedChannel::new(RES_JOB_CH, 2);
+    let mu = RecordedMutex::new(RES_LEDGER_LOCK, 0u64);
+    let atom = RecordedAtomicU64::new(RES_WORK_CURSOR, 0);
+    let clk = RecordedClock::new(RES_CLOCK);
+    {
+        let cores = coop_rec.split_cores();
+        let (c0, c1) = cores.split_at_mut(1);
+        let mut rt0 = SyncRuntime::Record(&mut c0[0]);
+        assert_eq!(ch.try_send(&mut rt0, 1, 77, 42u64), TaskYield::Ready(Ok(())));
+        assert_eq!(mu.with_lock(&mut rt0, 1, |v| { *v = 9; *v }), TaskYield::Ready(9));
+        assert_eq!(atom.store(&mut rt0, 1, 10), TaskYield::Ready(()));
+        assert_eq!(clk.read_now(&mut rt0, 1, 555), TaskYield::Ready(555));
+        assert_eq!(ch.close(&mut rt0, 1), TaskYield::Ready(()));
+        let mut rt1 = SyncRuntime::Record(&mut c1[0]);
+        assert_eq!(
+            ch.try_recv(&mut rt1, 2),
+            TaskYield::Ready(ChanRecvStatus::Item {
+                msg_id: 77,
+                value: 42u64
+            })
+        );
+        assert_eq!(atom.load(&mut rt1, 2), TaskYield::Ready(10));
+        assert_eq!(ch.try_recv(&mut rt1, 2), TaskYield::Ready(ChanRecvStatus::Closed));
+    }
+    let coop_arch = coop_rec.finish(RunOutcome::new(Vec::new(), Vec::new(), None));
+    let ch_r = RecordedChannel::new(RES_JOB_CH, 2);
+    let mu_r = RecordedMutex::new(RES_LEDGER_LOCK, 0u64);
+    let atom_r = RecordedAtomicU64::new(RES_WORK_CURSOR, 0);
+    let clk_r = RecordedClock::new(RES_CLOCK);
+    let mut cursor = slime_replay::multicore::ReplayCursor::new(&coop_arch);
+    {
+        let mut ctx0 = ReplayContext { core_slot: 0, cursor: &mut cursor };
+        let mut rt0 = SyncRuntime::Replay(&mut ctx0);
+        assert_eq!(ch_r.try_send(&mut rt0, 1, 77, 42u64), TaskYield::Ready(Ok(())));
+        assert_eq!(mu_r.with_lock(&mut rt0, 1, |v| { *v = 9; *v }), TaskYield::Ready(9));
+        assert_eq!(atom_r.store(&mut rt0, 1, 10), TaskYield::Ready(()));
+        assert_eq!(clk_r.read_now(&mut rt0, 1, 0), TaskYield::Ready(555));
+        assert_eq!(ch_r.close(&mut rt0, 1), TaskYield::Ready(()));
+        // Extra call after core 0 EOF must return Diverged(extra_event), NOT Wait.
+        assert!(matches!(
+            ch_r.close(&mut rt0, 1),
+            TaskYield::Diverged(ref m) if m.field == "extra_event"
+        ));
+    }
+    {
+        let mut ctx1 = ReplayContext { core_slot: 1, cursor: &mut cursor };
+        let mut rt1 = SyncRuntime::Replay(&mut ctx1);
+        assert_eq!(
+            ch_r.try_recv(&mut rt1, 2),
+            TaskYield::Ready(ChanRecvStatus::Item {
+                msg_id: 77,
+                value: 42u64
+            })
+        );
+        assert_eq!(atom_r.load(&mut rt1, 2), TaskYield::Ready(10));
+        assert_eq!(ch_r.try_recv(&mut rt1, 2), TaskYield::Ready(ChanRecvStatus::Closed));
+    }
+    assert!(cursor.is_all_done());
+
+    // Tampered barrier epoch, ClockRead outcome, and Mutex Unspecified rejected in Replay.
+    let mut bar_rec = MulticoreRecorder::new(1, 4, 1);
+    let b1 = RecordedBarrier::new(RES_BARRIER, 1);
+    assert_eq!(b1.wait(&mut SyncRuntime::Record(&mut bar_rec.split_cores()[0]), 1), TaskYield::Ready(1));
+    let mut bad_bar = bar_rec.finish(RunOutcome::new(Vec::new(), Vec::new(), None));
+    bad_bar.core_streams[0].events[0].value = 999;
+    bad_bar.core_streams[0].events[0].outcome = SyncOutcome::Value(999);
+    let mut b_cur = slime_replay::multicore::ReplayCursor::new(&bad_bar);
+    let mut b_ctx = ReplayContext { core_slot: 0, cursor: &mut b_cur };
+    assert!(matches!(
+        RecordedBarrier::new(RES_BARRIER, 1).wait(&mut SyncRuntime::Replay(&mut b_ctx), 1),
+        TaskYield::Diverged(ref m) if m.field == "value"
+    ));
+
+    let mut clk_rec = MulticoreRecorder::new(1, 2, 1);
+    let _ = RecordedClock::new(RES_CLOCK).read_now(&mut SyncRuntime::Record(&mut clk_rec.split_cores()[0]), 1, 1000);
+    let mut bad_clk1 = clk_rec.finish(RunOutcome::new(Vec::new(), Vec::new(), None));
+    bad_clk1.core_streams[0].events[0].outcome = SyncOutcome::Value(777);
+    let mut c1 = slime_replay::multicore::ReplayCursor::new(&bad_clk1);
+    let mut ctx_c1 = ReplayContext { core_slot: 0, cursor: &mut c1 };
+    assert!(matches!(
+        RecordedClock::new(RES_CLOCK).read_now(&mut SyncRuntime::Replay(&mut ctx_c1), 1, 0),
+        TaskYield::Diverged(ref m) if m.field == "outcome"
+    ));
+
+    let mut mu_rec = MulticoreRecorder::new(1, 4, 1);
+    let _ = RecordedMutex::new(RES_LEDGER_LOCK, 0u64).with_lock(&mut SyncRuntime::Record(&mut mu_rec.split_cores()[0]), 1, |v| { *v = 1; });
+    let mut bad_mu = mu_rec.finish(RunOutcome::new(Vec::new(), Vec::new(), None));
+    bad_mu.core_streams[0].events[0].outcome = SyncOutcome::Unspecified;
+    let mut m_cur = slime_replay::multicore::ReplayCursor::new(&bad_mu);
+    let mut m_ctx = ReplayContext { core_slot: 0, cursor: &mut m_cur };
+    assert!(matches!(
+        RecordedMutex::new(RES_LEDGER_LOCK, 0u64).with_lock(&mut SyncRuntime::Replay(&mut m_ctx), 1, |v| *v),
+        TaskYield::Diverged(ref m) if m.field == "outcome"
+    ));
+
+    // 6. Distinct trusted symbols sharing point_id=1 and colliding with RecordedChannel(1).
+    let two_sym_manifest = TrustedSyncManifest {
+        contracts: vec![
+            TrustedSyncContract {
+                service: "svc:a".to_owned(),
+                symbol: "alpha_sym".to_owned(),
+                mode: TrustedOrderMode::DeclaredSyncPoints {
+                    points: vec![TrustedSyncPointDecl {
+                        point_id: 1,
+                        name: "mod:point;a\t\\x\n".to_owned(),
+                        ordering: TrustedOrderStrength::Mutex,
+                        tracks_msg_id: false,
+                        tracks_outcome: true,
+                        tracks_value: false,
+                    }],
+                },
+                witness: "tests/w01".to_owned(),
+            },
+            TrustedSyncContract {
+                service: "svc:b".to_owned(),
+                symbol: "beta_sym".to_owned(),
+                mode: TrustedOrderMode::DeclaredSyncPoints {
+                    points: vec![TrustedSyncPointDecl {
+                        point_id: 1,
+                        name: "beta_pt".to_owned(),
+                        ordering: TrustedOrderStrength::SeqCst,
+                        tracks_msg_id: false,
+                        tracks_outcome: true,
+                        tracks_value: true,
+                    }],
+                },
+                witness: "tests/w01".to_owned(),
+            },
+        ],
+    };
+    // 7. TSV round-trip with `:`, `;`, `\t`, `\n`, and `\`.
+    let tsv = two_sym_manifest.to_tsv();
+    assert_eq!(TrustedSyncManifest::parse_tsv(&tsv).expect("escaped tsv"), two_sym_manifest);
+
+    let mut ns_rec = MulticoreRecorder::new(2, 8, 55);
+    ns_rec.trusted_manifest = two_sym_manifest;
+    let sa = ns_rec.register_trusted_symbol("alpha_sym");
+    let sb = ns_rec.register_trusted_symbol("beta_sym");
+    {
+        let cores = ns_rec.split_cores();
+        let (c0, c1) = cores.split_at_mut(1);
+        c0[0].record(1, 1, 1, SyncKind::ChanTrySend, SyncOutcome::Ok, 1, 0, None);
+        c0[0].record_trusted(sa, 1, 1, 1, SyncOutcome::Ok, 0, 0, None);
+        c1[0].record_trusted(sb, 2, 1, 1, SyncOutcome::Value(7), 0, 7, None);
+    }
+    let ns_arch = ns_rec.finish(RunOutcome::new(Vec::new(), Vec::new(), None));
+    assert!(validate_archive(&ns_arch).is_ok());
+    assert_eq!(verify_trusted_contracts(&ns_arch).expect("trusted ok"), TrustedCheckResult::Ok);
+    for rc in [1, 4, 64] {
+        assert!(
+            ReplayScheduler::run_on_cores(
+                &ns_arch,
+                rc,
+                |_| Ok(()),
+                || RunOutcome::new(Vec::new(), Vec::new(), None)
+            )
+            .is_exact_match()
+        );
+    }
+    // Wrong SyncKind on DeclaredSyncPoints rejected.
+    let mut bad_kind = ns_arch.clone();
+    bad_kind.core_streams[0].events[1].kind = SyncKind::LockAcquire;
+    assert!(verify_trusted_contracts(&bad_kind).is_err());
+
+    // 8. Expanded inventory audit catches SPSC and process-global symbols.
+    let inv_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(TRUSTED_INVENTORY_PATH);
+    let inv_text = std::fs::read_to_string(&inv_path).expect("read inventory.tsv");
+    let prims = parse_inventory_str(&inv_text).expect("parse inventory.tsv");
+    let missing =
+        verify_inventory_sync_declarations(&prims, &TrustedSyncManifest::default()).expect("audit");
+    for sym in [
+        "slime_audio_ring_pop",
+        "slime_audio_ring_push",
+        "slime_frame_push",
+        "slime_alloc_count",
+        "slime_store_v1_test_reset_fault_counters",
+    ] {
+        assert!(missing.iter().any(|s| s == sym), "expected `{sym}` to be flagged");
+    }
 }

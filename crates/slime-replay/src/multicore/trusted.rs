@@ -312,7 +312,7 @@ impl TrustedSyncManifest {
     /// `service\tsymbol\tmode\tdetail\twitness`
     /// where `detail` is `-` for `pure`/`single_threaded`, free text for `opaque_external`,
     /// or `;`-separated `point_id:name:ordering:msg(0|1):out(0|1):val(0|1)` tuples for
-    /// `declared_sync_points`.
+    /// `declared_sync_points`. Backslash escapes `\`, `\t`, `\n`, `\r`, `:`, and `;`.
     pub fn parse_tsv(text: &str) -> Result<Self, ReplayError> {
         const HEADER: &str = "service\tsymbol\tmode\tdetail\twitness";
         let mut lines = text.lines();
@@ -330,25 +330,29 @@ impl TrustedSyncManifest {
                 continue;
             }
             let line_no = idx + 2;
-            let cols: Vec<&str> = line.split('\t').collect();
-            if cols.len() != 5 {
+            let raw_cols = split_escaped(line, '\t', line_no)?;
+            if raw_cols.len() != 5 {
                 return Err(ReplayError::InvalidTape {
                     reason: format!(
                         "trusted sync manifest line {line_no}: expected 5 columns, got {}",
-                        cols.len()
+                        raw_cols.len()
                     ),
                 });
             }
-            let mode = match cols[2] {
+            let service = unescape_tsv(&raw_cols[0], line_no)?;
+            let symbol = unescape_tsv(&raw_cols[1], line_no)?;
+            let mode_str = unescape_tsv(&raw_cols[2], line_no)?;
+            let witness = unescape_tsv(&raw_cols[4], line_no)?;
+            let mode = match mode_str.as_str() {
                 "pure" => TrustedOrderMode::Pure,
                 "single_threaded" => TrustedOrderMode::SingleThreaded,
                 "opaque_external" => TrustedOrderMode::OpaqueExternal {
-                    reason: cols[3].to_owned(),
+                    reason: unescape_tsv(&raw_cols[3], line_no)?,
                 },
                 "declared_sync_points" => {
                     let mut points = Vec::new();
-                    for spec in cols[3].split(';') {
-                        let fields: Vec<&str> = spec.split(':').collect();
+                    for spec in split_escaped(&raw_cols[3], ';', line_no)? {
+                        let fields = split_escaped(&spec, ':', line_no)?;
                         if fields.len() != 6 {
                             return Err(ReplayError::InvalidTape {
                                 reason: format!(
@@ -364,14 +368,15 @@ impl TrustedSyncManifest {
                                 ),
                             }
                         })?;
-                        let ordering = TrustedOrderStrength::parse(fields[2])?;
+                        let name = unescape_tsv(&fields[1], line_no)?;
+                        let ordering = TrustedOrderStrength::parse(&unescape_tsv(&fields[2], line_no)?)?;
                         points.push(TrustedSyncPointDecl {
                             point_id,
-                            name: fields[1].to_owned(),
+                            name,
                             ordering,
-                            tracks_msg_id: parse_flag(fields[3], line_no, "tracks_msg_id")?,
-                            tracks_outcome: parse_flag(fields[4], line_no, "tracks_outcome")?,
-                            tracks_value: parse_flag(fields[5], line_no, "tracks_value")?,
+                            tracks_msg_id: parse_flag(&fields[3], line_no, "tracks_msg_id")?,
+                            tracks_outcome: parse_flag(&fields[4], line_no, "tracks_outcome")?,
+                            tracks_value: parse_flag(&fields[5], line_no, "tracks_value")?,
                         });
                     }
                     TrustedOrderMode::DeclaredSyncPoints { points }
@@ -385,10 +390,10 @@ impl TrustedSyncManifest {
                 }
             };
             contracts.push(TrustedSyncContract {
-                service: cols[0].to_owned(),
-                symbol: cols[1].to_owned(),
+                service,
+                symbol,
                 mode,
-                witness: cols[4].to_owned(),
+                witness,
             });
         }
         let manifest = Self { contracts };
@@ -403,7 +408,9 @@ impl TrustedSyncManifest {
             let (mode, detail) = match &c.mode {
                 TrustedOrderMode::Pure => ("pure", "-".to_owned()),
                 TrustedOrderMode::SingleThreaded => ("single_threaded", "-".to_owned()),
-                TrustedOrderMode::OpaqueExternal { reason } => ("opaque_external", reason.clone()),
+                TrustedOrderMode::OpaqueExternal { reason } => {
+                    ("opaque_external", escape_tsv(reason, false))
+                }
                 TrustedOrderMode::DeclaredSyncPoints { points } => {
                     let mut buf = String::new();
                     for (i, p) in points.iter().enumerate() {
@@ -414,7 +421,7 @@ impl TrustedSyncManifest {
                             buf,
                             "{}:{}:{}:{}:{}:{}",
                             p.point_id,
-                            p.name,
+                            escape_tsv(&p.name, true),
                             p.ordering.as_str(),
                             u8::from(p.tracks_msg_id),
                             u8::from(p.tracks_outcome),
@@ -424,7 +431,13 @@ impl TrustedSyncManifest {
                     ("declared_sync_points", buf)
                 }
             };
-            let _ = writeln!(out, "{}\t{}\t{mode}\t{detail}\t{}", c.service, c.symbol, c.witness);
+            let _ = writeln!(
+                out,
+                "{}\t{}\t{mode}\t{detail}\t{}",
+                escape_tsv(&c.service, false),
+                escape_tsv(&c.symbol, false),
+                escape_tsv(&c.witness, false)
+            );
         }
         out
     }
@@ -519,6 +532,14 @@ pub fn verify_trusted_contracts(archive: &MulticoreArchive) -> Result<TrustedChe
                     }
                 }
                 TrustedOrderMode::DeclaredSyncPoints { points } => {
+                    if ev.kind != SyncKind::TrustedSyncPoint {
+                        return Err(ReplayError::InvalidTape {
+                            reason: format!(
+                                "trusted symbol `{sym}` emitted {:?} instead of TrustedSyncPoint at core {} seq {}",
+                                ev.kind, ev.core_id, ev.core_seq
+                            ),
+                        });
+                    }
                     let point = points
                         .iter()
                         .find(|p| p.point_id == ev.resource_id)
@@ -571,14 +592,24 @@ pub fn verify_inventory_sync_declarations(
     manifest.validate()?;
     let mut missing = Vec::new();
     for prim in primitives {
-        let lower_threads = prim.threads.to_ascii_lowercase();
+        let lower_threads = prim
+            .threads
+            .to_ascii_lowercase()
+            .replace("zero process-global", "");
         let sync_relevant = prim.service == "slime-rt-tasks"
             || lower_threads.contains("lock")
             || lower_threads.contains("mutex")
             || lower_threads.contains("atomic")
             || lower_threads.contains("channel")
             || lower_threads.contains("barrier")
-            || lower_threads.contains("fiber");
+            || lower_threads.contains("fiber")
+            || lower_threads.contains("spsc")
+            || lower_threads.contains("process-global")
+            || lower_threads.contains("not synchronized")
+            || lower_threads.contains("not thread-local")
+            || lower_threads.contains("must serialize")
+            || lower_threads.contains("concurrent")
+            || lower_threads.contains("mutates handle slot");
         if sync_relevant && manifest.lookup(&prim.symbol).is_none() {
             missing.push(prim.symbol.clone());
         }
@@ -613,4 +644,76 @@ fn parse_flag(raw: &str, line_no: usize, name: &str) -> Result<bool, ReplayError
             reason: format!("trusted sync manifest line {line_no}: invalid {name} `{other}`"),
         }),
     }
+}
+
+fn escape_tsv(raw: &str, escape_point_delims: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            ':' if escape_point_delims => out.push_str("\\:"),
+            ';' if escape_point_delims => out.push_str("\\;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn split_escaped(raw: &str, delim: char, line_no: usize) -> Result<Vec<String>, ReplayError> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let Some(next) = chars.next() else {
+                return Err(ReplayError::InvalidTape {
+                    reason: format!("trusted sync manifest line {line_no}: dangling backslash escape"),
+                });
+            };
+            cur.push('\\');
+            cur.push(next);
+        } else if ch == delim {
+            parts.push(cur);
+            cur = String::new();
+        } else {
+            cur.push(ch);
+        }
+    }
+    parts.push(cur);
+    Ok(parts)
+}
+
+fn unescape_tsv(raw: &str, line_no: usize) -> Result<String, ReplayError> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let Some(next) = chars.next() else {
+                return Err(ReplayError::InvalidTape {
+                    reason: format!("trusted sync manifest line {line_no}: dangling backslash escape"),
+                });
+            };
+            match next {
+                '\\' => out.push('\\'),
+                't' => out.push('\t'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                ':' => out.push(':'),
+                ';' => out.push(';'),
+                other => {
+                    return Err(ReplayError::InvalidTape {
+                        reason: format!(
+                            "trusted sync manifest line {line_no}: unknown escape `\\{other}`"
+                        ),
+                    });
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
 }
