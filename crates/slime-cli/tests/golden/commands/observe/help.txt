@@ -1,0 +1,2 @@
+slime observe <export|profile|verify-isolation> <path> [OPTIONS] [--json]
+                                                 Export OTLP/OpenMetrics/logs, profile 5 views, or verify isolation

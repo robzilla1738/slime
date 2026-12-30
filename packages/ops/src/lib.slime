@@ -1,0 +1,493 @@
+//! Standard service operations primitives (`packages/ops`).
+//!
+//! Pure, capability-free building blocks shared by native processes, small
+//! containers, and request-driven hosts:
+//! - W3C Trace Context (`traceparent`) validation, formatting, and child spans.
+//! - Health and readiness state machine with dependency degradation & drain.
+//! - Restart supervision policy with bounded exponential backoff & breaker.
+//! - Structured JSON log formatting with default sensitive-key redaction.
+//! - OpenMetrics/Prometheus label escaping and bounded cardinality tracking.
+//! - Typed service configuration and explicit host provider validation.
+
+pub const TRACEPARENT_LEN: usize = 55usize
+pub const TRACE_FLAG_SAMPLED: u8 = 1u8
+pub const REDACTED_VALUE: str = "<REDACTED>"
+
+@copy
+pub struct TraceContext {
+    pub trace_hi: u64,
+    pub trace_lo: u64,
+    pub span_id: u64,
+    pub flags: u8,
+}
+
+@copy
+pub enum TraceError {
+    BadLength,
+    BadVersion,
+    BadDelimiter,
+    InvalidHex,
+    ZeroTraceId,
+    ZeroSpanId,
+}
+
+@no_alloc
+fn hex_nibble(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8).to_i32()
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 87u8).to_i32()
+    }
+    -1i32
+}
+
+@no_alloc
+fn hex_char(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+@no_alloc
+fn parse_hex_u64(buf: [u8], start: usize) -> Option<u64> {
+    let mut acc = 0u64
+    let mut i = 0usize
+    while i < 16usize {
+        let n = hex_nibble(buf[start + i])
+        if n < 0i32 {
+            return .None
+        }
+        acc = (acc << 4u32) | n.to_u64()
+        i = i + 1usize
+    }
+    Some(acc)
+}
+
+@no_alloc
+fn parse_hex_u8(buf: [u8], start: usize) -> Option<u8> {
+    let hi = hex_nibble(buf[start])
+    let lo = hex_nibble(buf[start + 1usize])
+    if hi < 0i32 || lo < 0i32 {
+        return .None
+    }
+    Some(((hi << 4u32) | lo).to_u8())
+}
+
+@no_alloc
+fn write_hex_u64(mut out: [u8], start: usize, val: u64) {
+    let mut i = 0usize
+    while i < 16usize {
+        let shift = (15usize - i) * 4usize
+        let nibble = ((val >> shift.to_u32()) & 15u64).to_u8()
+        out[start + i] = hex_char(nibble)
+        i = i + 1usize
+    }
+}
+
+/// Parses a lowercase W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`).
+@no_alloc
+pub fn parse_traceparent(raw: [u8]) -> Result<TraceContext, TraceError> {
+    if raw.len() != TRACEPARENT_LEN {
+        return Err(.BadLength)
+    }
+    if raw[0] != 48u8 || raw[1] != 48u8 {
+        return Err(.BadVersion)
+    }
+    if raw[2] != 45u8 || raw[35] != 45u8 || raw[52] != 45u8 {
+        return Err(.BadDelimiter)
+    }
+    let trace_hi = match parse_hex_u64(raw, 3usize) {
+        .Some(v) => v,
+        .None => return Err(.InvalidHex),
+    }
+    let trace_lo = match parse_hex_u64(raw, 19usize) {
+        .Some(v) => v,
+        .None => return Err(.InvalidHex),
+    }
+    if trace_hi == 0u64 && trace_lo == 0u64 {
+        return Err(.ZeroTraceId)
+    }
+    let span_id = match parse_hex_u64(raw, 36usize) {
+        .Some(v) => v,
+        .None => return Err(.InvalidHex),
+    }
+    if span_id == 0u64 {
+        return Err(.ZeroSpanId)
+    }
+    let flags = match parse_hex_u8(raw, 53usize) {
+        .Some(v) => v,
+        .None => return Err(.InvalidHex),
+    }
+    Ok(TraceContext { trace_hi, trace_lo, span_id, flags })
+}
+
+/// Formats a validated `TraceContext` into a 55-byte W3C `traceparent` buffer.
+@no_alloc
+pub fn format_traceparent(ctx: TraceContext, mut out: [u8]) -> bool {
+    if out.len() < TRACEPARENT_LEN {
+        return false
+    }
+    out[0] = 48u8
+    out[1] = 48u8
+    out[2] = 45u8
+    write_hex_u64(mut out, 3usize, ctx.trace_hi)
+    write_hex_u64(mut out, 19usize, ctx.trace_lo)
+    out[35] = 45u8
+    write_hex_u64(mut out, 36usize, ctx.span_id)
+    out[52] = 45u8
+    out[53] = hex_char((ctx.flags >> 4u32) & 15u8)
+    out[54] = hex_char(ctx.flags & 15u8)
+    true
+}
+
+/// Derives a child span inheriting trace ID and sampling flags.
+@no_alloc
+pub fn child_span(parent: TraceContext, next_span_id: u64) -> Option<TraceContext> {
+    if next_span_id == 0u64 {
+        return .None
+    }
+    Some(TraceContext {
+        trace_hi: parent.trace_hi,
+        trace_lo: parent.trace_lo,
+        span_id: next_span_id,
+        flags: parent.flags,
+    })
+}
+
+@copy
+pub enum ServicePhase {
+    Starting,
+    Ready,
+    Degraded,
+    Draining,
+    Stopping,
+    Failed,
+}
+
+@copy
+pub struct DependencyStatus {
+    pub storage_ready: bool,
+    pub storage_lag_ms: u32,
+    pub storage_lag_limit_ms: u32,
+    pub queue_depth: u32,
+    pub queue_capacity: u32,
+    pub draining: bool,
+    pub stopping: bool,
+}
+
+/// Computes externally visible readiness phase from live dependency signals.
+@no_alloc
+pub fn evaluate_readiness(status: DependencyStatus) -> ServicePhase {
+    if status.stopping {
+        return .Stopping
+    }
+    if status.draining {
+        return .Draining
+    }
+    if !status.storage_ready {
+        return .Failed
+    }
+    if status.storage_lag_limit_ms > 0u32 && status.storage_lag_ms > status.storage_lag_limit_ms {
+        return .Degraded
+    }
+    if status.queue_capacity > 0u32 && status.queue_depth >= status.queue_capacity {
+        return .Degraded
+    }
+    .Ready
+}
+
+/// Returns HTTP status code for `/ready` (200 only when strictly ready).
+@no_alloc
+pub fn readiness_http_status(phase: ServicePhase) -> u32 {
+    match phase {
+        .Ready => 200u32,
+        .Starting | .Degraded | .Draining | .Stopping | .Failed => 503u32,
+    }
+}
+
+/// Returns HTTP status code for `/health` (liveness stays 200 while draining).
+@no_alloc
+pub fn liveness_http_status(phase: ServicePhase) -> u32 {
+    match phase {
+        .Starting | .Ready | .Degraded | .Draining => 200u32,
+        .Stopping | .Failed => 503u32,
+    }
+}
+
+@copy
+pub struct SupervisionPolicy {
+    pub base_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    pub max_restarts_in_window: u32,
+    pub drain_timeout_ms: u64,
+}
+
+@copy
+pub enum RestartDecision {
+    StopClean,
+    RestartAfterMs(u64),
+    CircuitOpen,
+}
+
+/// Decides restart action with bounded exponential backoff and crash-loop breaker.
+@no_alloc
+pub fn decide_restart(
+    policy: SupervisionPolicy,
+    exit_code: i32,
+    restarts_in_window: u32,
+    seed: u64,
+) -> RestartDecision {
+    if exit_code == 0i32 {
+        return .StopClean
+    }
+    if restarts_in_window >= policy.max_restarts_in_window {
+        return .CircuitOpen
+    }
+    let shift = if restarts_in_window > 16u32 { 16u64 } else { restarts_in_window.to_u64() }
+    let mut delay = policy.base_backoff_ms
+    let mut i = 0u64
+    while i < shift {
+        if delay >= policy.max_backoff_ms {
+            delay = policy.max_backoff_ms
+            break
+        }
+        if delay > policy.max_backoff_ms / 2u64 {
+            delay = policy.max_backoff_ms
+            break
+        }
+        delay = delay * 2u64
+        i = i + 1u64
+    }
+    // Deterministic 0..=24% jitter prevents synchronized restart storms.
+    let jitter_pct = ((seed ^ (restarts_in_window.to_u64() * 2654435761u64)) % 25u64)
+    let jitter = (delay * jitter_pct) / 100u64
+    let bounded = if delay + jitter > policy.max_backoff_ms { policy.max_backoff_ms } else { delay + jitter }
+    .RestartAfterMs(bounded)
+}
+
+@copy
+pub enum HostMode {
+    NativeProcess,
+    Container,
+    RequestDriven,
+}
+
+@copy
+pub struct ServiceConfig {
+    pub host_mode: HostMode,
+    pub port: u16,
+    pub queue_capacity: u32,
+    pub request_timeout_ms: u32,
+    pub drain_timeout_ms: u32,
+    pub slow_request_ms: u32,
+    pub max_tenant_cardinality: u32,
+    pub telemetry_redact_default: bool,
+}
+
+@copy
+pub enum ConfigError {
+    BadPort,
+    BadQueueCapacity,
+    BadTimeout,
+    BadDrainTimeout,
+    BadCardinality,
+    RedactionDisabled,
+}
+
+/// Validates baseline service configuration before accepting traffic.
+@no_alloc
+pub fn validate_config(cfg: ServiceConfig) -> Result<(), ConfigError> {
+    if cfg.port == 0u16 {
+        return Err(.BadPort)
+    }
+    if cfg.queue_capacity == 0u32 || cfg.queue_capacity > 65536u32 {
+        return Err(.BadQueueCapacity)
+    }
+    if cfg.request_timeout_ms < 10u32 || cfg.request_timeout_ms > 300000u32 {
+        return Err(.BadTimeout)
+    }
+    if cfg.drain_timeout_ms < 50u32 || cfg.drain_timeout_ms > 300000u32 {
+        return Err(.BadDrainTimeout)
+    }
+    if cfg.max_tenant_cardinality == 0u32 || cfg.max_tenant_cardinality > 10000u32 {
+        return Err(.BadCardinality)
+    }
+    if !cfg.telemetry_redact_default {
+        return Err(.RedactionDisabled)
+    }
+    Ok(())
+}
+
+@no_alloc
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@no_alloc
+fn contains_ci(hay: [u8], needle: str) -> bool {
+    let n = needle.as_bytes()
+    if n.len() == 0usize || hay.len() < n.len() {
+        return false
+    }
+    let last = hay.len() - n.len()
+    let mut i = 0usize
+    while i <= last {
+        let mut ok = true
+        let mut j = 0usize
+        while j < n.len() {
+            if ascii_lower(hay[i + j]) != ascii_lower(n[j]) {
+                ok = false
+                break
+            }
+            j = j + 1usize
+        }
+        if ok {
+            return true
+        }
+        i = i + 1usize
+    }
+    false
+}
+
+/// Identifies mandatory sensitive field names redacted from default telemetry.
+@no_alloc
+pub fn is_sensitive_key(key: str) -> bool {
+    let b = key.as_bytes()
+    contains_ci(b, "authorization")
+        || contains_ci(b, "cookie")
+        || contains_ci(b, "password")
+        || contains_ci(b, "passwd")
+        || contains_ci(b, "passphrase")
+        || contains_ci(b, "secret")
+        || contains_ci(b, "token")
+        || contains_ci(b, "api_key")
+        || contains_ci(b, "api-key")
+        || contains_ci(b, "apikey")
+        || contains_ci(b, "credential")
+        || contains_ci(b, "private_key")
+        || contains_ci(b, "private-key")
+        || contains_ci(b, "card_number")
+        || contains_ci(b, "card-number")
+        || contains_ci(b, "cvv")
+        || contains_ci(b, "cvc")
+        || contains_ci(b, "iban")
+        || contains_ci(b, "ssn")
+        || contains_ci(b, "email")
+}
+
+/// Tracks bounded per-tenant metric cardinality to prevent label explosions.
+@copy
+pub struct MetricBudget {
+    pub used: u32,
+    pub limit: u32,
+    pub overflowed: bool,
+}
+
+@no_alloc
+pub fn admit_tenant_label(mut budget: MetricBudget, already_seen: bool) -> (MetricBudget, bool) {
+    if already_seen {
+        return (budget, true)
+    }
+    if budget.used >= budget.limit {
+        budget.overflowed = true
+        return (budget, false)
+    }
+    budget.used = budget.used + 1u32
+    (budget, true)
+}
+
+test "traceparent roundtrip and rejection" {
+    let raw = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let ctx = match parse_traceparent(raw.as_bytes()) {
+        Ok(v) => v,
+        Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert ctx.flags == 1u8
+    let child = match child_span(ctx, 42u64) {
+        Some(v) => v,
+        None => {
+            assert false
+            return
+        },
+    }
+    let mut buf = [0u8; 55]
+    assert format_traceparent(child, mut buf)
+    match parse_traceparent(buf) {
+        Ok(rt) => { assert rt.span_id == 42u64 },
+        Err(_) => { assert false },
+    }
+
+    let zero_trace = "00-00000000000000000000000000000000-00f067aa0ba902b7-01"
+    match parse_traceparent(zero_trace.as_bytes()) {
+        Err(.ZeroTraceId) => { assert true },
+        _ => { assert false },
+    }
+    let bad_ver = "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    match parse_traceparent(bad_ver.as_bytes()) {
+        Err(.BadVersion) => { assert true },
+        _ => { assert false },
+    }
+}
+
+test "readiness and liveness reflect drain and storage lag" {
+    let ok = DependencyStatus {
+        storage_ready: true,
+        storage_lag_ms: 10u32,
+        storage_lag_limit_ms: 200u32,
+        queue_depth: 2u32,
+        queue_capacity: 64u32,
+        draining: false,
+        stopping: false,
+    }
+    assert readiness_http_status(evaluate_readiness(ok)) == 200u32
+    let slow = DependencyStatus {
+        storage_ready: true,
+        storage_lag_ms: 350u32,
+        storage_lag_limit_ms: 200u32,
+        queue_depth: 2u32,
+        queue_capacity: 64u32,
+        draining: false,
+        stopping: false,
+    }
+    assert readiness_http_status(evaluate_readiness(slow)) == 503u32
+    assert liveness_http_status(evaluate_readiness(slow)) == 200u32
+    let drain = DependencyStatus {
+        storage_ready: true,
+        storage_lag_ms: 0u32,
+        storage_lag_limit_ms: 200u32,
+        queue_depth: 0u32,
+        queue_capacity: 64u32,
+        draining: true,
+        stopping: false,
+    }
+    assert readiness_http_status(evaluate_readiness(drain)) == 503u32
+    assert liveness_http_status(evaluate_readiness(drain)) == 200u32
+}
+
+test "supervision backoff and sensitive key classification" {
+    let p = SupervisionPolicy {
+        base_backoff_ms: 100u64,
+        max_backoff_ms: 1000u64,
+        max_restarts_in_window: 3u32,
+        drain_timeout_ms: 2000u64,
+    }
+    match decide_restart(p, 0i32, 0u32, 7u64) {
+        .StopClean => { assert true },
+        _ => { assert false },
+    }
+    match decide_restart(p, 1i32, 3u32, 7u64) {
+        .CircuitOpen => { assert true },
+        _ => { assert false },
+    }
+    match decide_restart(p, 1i32, 1u32, 7u64) {
+        .RestartAfterMs(ms) => { assert ms >= 200u64 && ms <= 250u64 },
+        _ => { assert false },
+    }
+    assert is_sensitive_key("Authorization")
+    assert is_sensitive_key("x-api-key")
+    assert is_sensitive_key("api_key")
+    assert is_sensitive_key("customer_email")
+    assert !is_sensitive_key("request_id")
+}

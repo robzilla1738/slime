@@ -25,10 +25,49 @@ export async function start(port = 0, delay = 0) {
   const sim = await engine(wasm);
   const seats = [null, null];
   let tick = 0;
+  let draining = false;
+  let requestsTotal = 0;
+  let errorsTotal = 0;
   const won = () => sim.state[6] === 5 || sim.state[7] === 5;
   const full = () => seats.every((s) => s?.stream);
   const http = createServer((req, res) => {
+    requestsTotal++;
+    const tp = req.headers.traceparent;
+    if (typeof tp === "string" && /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/.test(tp)) {
+      res.setHeader("traceparent", tp);
+    }
     const url = new URL(req.url, "http://localhost");
+    if (url.pathname === "/health" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ ok: true, draining }));
+    }
+    if (url.pathname === "/ready" && req.method === "GET") {
+      res.writeHead(draining ? 503 : 200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ ready: !draining, draining }));
+    }
+    if (url.pathname === "/metrics" && req.method === "GET") {
+      const seated = seats.filter((s) => s?.stream).length;
+      const body = [
+        "# HELP slime_relay_requests_total Total HTTP requests handled.",
+        "# TYPE slime_relay_requests_total counter",
+        `slime_relay_requests_total ${requestsTotal}`,
+        "# HELP slime_relay_errors_total Total HTTP 4xx/5xx replies.",
+        "# TYPE slime_relay_errors_total counter",
+        `slime_relay_errors_total ${errorsTotal}`,
+        "# HELP slime_relay_active_seats Connected player seats.",
+        "# TYPE slime_relay_active_seats gauge",
+        `slime_relay_active_seats ${seated}`,
+        "# HELP slime_relay_ticks_total Simulation ticks executed.",
+        "# TYPE slime_relay_ticks_total counter",
+        `slime_relay_ticks_total ${tick}`,
+        "# HELP slime_service_ready Service readiness gauge.",
+        "# TYPE slime_service_ready gauge",
+        `slime_service_ready ${draining ? 0 : 1}`,
+        "# EOF",
+      ].join("\n") + "\n";
+      res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4" });
+      return res.end(body);
+    }
     const asset = assets.get(
       url.pathname === "/" ? "/index.html" : url.pathname,
     );
@@ -45,7 +84,11 @@ export async function start(port = 0, delay = 0) {
       );
       return res.end(gzip ? asset.gzip : asset.data);
     }
-    const reply = (code) => res.writeHead(code).end();
+    const reply = (code) => {
+      if (code >= 400) errorsTotal++;
+      return res.writeHead(code).end();
+    };
+    if (draining) return reply(503);
     const key = url.searchParams.get("key");
     if (!/^[a-f0-9-]{36}$/.test(key || "")) return reply(400);
     let i = seats.findIndex((s) => s?.key === key);
@@ -155,7 +198,11 @@ export async function start(port = 0, delay = 0) {
     url: "http://127.0.0.1:" + http.address().port + "/",
     sim,
     seats,
+    drain() {
+      draining = true;
+    },
     close() {
+      draining = true;
       clearInterval(timer);
       http.closeAllConnections();
       http.close();

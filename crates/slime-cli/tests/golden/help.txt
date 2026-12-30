@@ -129,6 +129,8 @@ Commands:
                                                  --sims N checks N alternative whole-task orders in the VM.
   prove --history PATH --candidate PKG [--expect CONTRACT] [--policy APPROVALS] [--jobs N] [--require-approved] [--json]
                                                  Replay a candidate against saved runs in parallel and gate by cause
+  observe <export|profile|verify-isolation> <path> [OPTIONS] [--json]
+                                                 Export OTLP/OpenMetrics/logs, profile 5 views, or verify isolation
   gpu cost <file|pkg> [--json]                   Estimate GPU pass costs, bottlenecks & savings
   bind <header.h> --out DIR [--name N] [--lib L] [--umbrella] [--json]
     [--rust <crate|rustdoc.json> [--max-workers W] [--max-queue Q] [--allow-unsafe] [--no-default-features]]
