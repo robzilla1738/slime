@@ -269,25 +269,15 @@
    "open": "MISSED TARGET: Frozen 2% check latency: Dispatch 16.67 ms exceeds 15.6468 ms cap; Shop 25.205 ms exceeds 21.4302 ms cap",
    "reviewer": "r19_prep",
    "second": "r18_second_review"
+  },
+  "R19": {
+   "at": "2026-12-30T02:09:05Z",
+   "author": "quartz",
+   "commit": "277f87ad33db70de63874a77c860d5663b1f65c0",
+   "evidence": "docs/v0.1.0/evidence/orders/R19/README.md",
+   "open": "a Mac run of the repaired base. Hosted Mac runners cover most of it",
+   "reviewer": "cedar"
   }
  },
- "review": {
-  "R19": {
-   "agent": "quartz",
-   "branch": "v0.1.0/work/R19-freeze-a-trustworthy-integration-base",
-   "commit": "604bc2c728c33e5fd30f96029dd12948cff898d5",
-   "evidence": "docs/v0.1.0/evidence/orders/R19/README.md",
-   "since": "2026-12-30T02:06:13Z",
-   "submitted": "2026-12-30T02:06:18Z",
-   "writes": [
-    ".gitattributes",
-    "apps/slime_importer/clients/web_client.mjs",
-    "crates",
-    "docs/v0.1.0/baseline.json",
-    "runtime",
-    "tools/ci_result.mjs",
-    "tools/tests/ci_result.test.mjs"
-   ]
-  }
- }
+ "review": {}
 }
