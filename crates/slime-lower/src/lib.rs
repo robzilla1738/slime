@@ -6,6 +6,7 @@
 
 mod app_descriptor;
 pub mod comptime_eval;
+mod comptime_layout;
 pub mod compute_graph;
 pub mod expand;
 mod gpu;

@@ -292,218 +292,70 @@ fn invalidate_comptime_dependents(
     use slime_hir::{HirExpr, HirExprKind, HirStmtKind, Resolution};
     use slime_syntax::ast::ReflectKind;
 
-    fn collect_defs_in_expr(
+    fn walk_expr(
         hir: &HirModule,
         expr: &HirExpr,
+        inside_comptime: bool,
         out: &mut BTreeSet<DefId>,
         seen_fns: &mut BTreeSet<DefId>,
-    ) {
-        match &expr.kind {
-            HirExprKind::Path { res: Resolution::Def(did), .. } => {
-                if out.insert(*did) && seen_fns.insert(*did) {
-                    if let Some(f) = hir.fns.get(did) {
-                        if let Some(fb) = &f.body {
-                            collect_defs_in_block(hir, fb, out, seen_fns);
-                        }
-                    }
-                }
-            }
-            HirExprKind::Call { callee, args, .. } => {
-                collect_defs_in_expr(hir, callee, out, seen_fns);
-                for a in args {
-                    collect_defs_in_expr(hir, &a.value, out, seen_fns);
-                }
-            }
-            HirExprKind::MethodCall { base, args, .. } => {
-                collect_defs_in_expr(hir, base, out, seen_fns);
-                for a in args {
-                    collect_defs_in_expr(hir, &a.value, out, seen_fns);
-                }
-            }
-            HirExprKind::Block(b)
-            | HirExprKind::Loop { body: b, .. }
-            | HirExprKind::ComptimeFor { body: b, .. } => {
-                collect_defs_in_block(hir, b, out, seen_fns);
-            }
-            HirExprKind::If { cond, then_branch, else_branch, .. } => {
-                collect_defs_in_expr(hir, cond, out, seen_fns);
-                collect_defs_in_block(hir, then_branch, out, seen_fns);
-                if let Some(eb) = else_branch {
-                    collect_defs_in_expr(hir, eb, out, seen_fns);
-                }
-            }
-            HirExprKind::While { cond, body, .. } => {
-                collect_defs_in_expr(hir, cond, out, seen_fns);
-                collect_defs_in_block(hir, body, out, seen_fns);
-            }
-            HirExprKind::For { iter, body, .. } => {
-                collect_defs_in_expr(hir, iter, out, seen_fns);
-                collect_defs_in_block(hir, body, out, seen_fns);
-            }
-            HirExprKind::Match { scrutinee, arms } => {
-                collect_defs_in_expr(hir, scrutinee, out, seen_fns);
-                for arm in arms {
-                    if let Some(g) = &arm.guard {
-                        collect_defs_in_expr(hir, g, out, seen_fns);
-                    }
-                    collect_defs_in_expr(hir, &arm.body, out, seen_fns);
-                }
-            }
-            HirExprKind::Binary { lhs, rhs, .. }
-            | HirExprKind::Index { base: lhs, index: rhs }
-            | HirExprKind::ArrayRepeat { value: lhs, count: rhs, .. } => {
-                collect_defs_in_expr(hir, lhs, out, seen_fns);
-                collect_defs_in_expr(hir, rhs, out, seen_fns);
-            }
-            HirExprKind::Unary { expr: inner, .. }
-            | HirExprKind::Field { base: inner, .. }
-            | HirExprKind::FieldProject { base: inner, .. }
-            | HirExprKind::TypeApply { expr: inner, .. }
-            | HirExprKind::Try(inner)
-            | HirExprKind::Closure { body: inner, .. } => {
-                collect_defs_in_expr(hir, inner, out, seen_fns);
-            }
-            HirExprKind::Array(xs) | HirExprKind::Tuple(xs) => {
-                for x in xs {
-                    collect_defs_in_expr(hir, x, out, seen_fns);
-                }
-            }
-            HirExprKind::MapLit(entries) => {
-                for (k, v) in entries {
-                    collect_defs_in_expr(hir, k, out, seen_fns);
-                    collect_defs_in_expr(hir, v, out, seen_fns);
-                }
-            }
-            HirExprKind::StructLit { fields, rest, .. } => {
-                for (_, v, _) in fields {
-                    collect_defs_in_expr(hir, v, out, seen_fns);
-                }
-                if let Some(r) = rest {
-                    collect_defs_in_expr(hir, r, out, seen_fns);
-                }
-            }
-            HirExprKind::EnumShorthand { args: Some(args), .. } => {
-                for a in args {
-                    collect_defs_in_expr(hir, &a.value, out, seen_fns);
-                }
-            }
-            HirExprKind::Return(Some(e)) | HirExprKind::Break { value: Some(e), .. } => {
-                collect_defs_in_expr(hir, e, out, seen_fns);
-            }
-            HirExprKind::Assert { cond, message } => {
-                collect_defs_in_expr(hir, cond, out, seen_fns);
-                if let Some(m) = message {
-                    collect_defs_in_expr(hir, m, out, seen_fns);
-                }
-            }
-            HirExprKind::FormatString { parts } => {
-                for p in parts {
-                    if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
-                        collect_defs_in_expr(hir, inner, out, seen_fns);
-                    }
-                }
-            }
-            HirExprKind::Range { start, end, .. } => {
-                if let Some(s) = start {
-                    collect_defs_in_expr(hir, s, out, seen_fns);
-                }
-                if let Some(e) = end {
-                    collect_defs_in_expr(hir, e, out, seen_fns);
-                }
-            }
-            HirExprKind::Provide { providers, body } => {
-                for p in providers {
-                    collect_defs_in_expr(hir, p, out, seen_fns);
-                }
-                collect_defs_in_block(hir, body, out, seen_fns);
-            }
-            _ => {}
-        }
-    }
-
-    fn collect_defs_in_block(
-        hir: &HirModule,
-        block: &slime_hir::HirBlock,
-        out: &mut BTreeSet<DefId>,
-        seen_fns: &mut BTreeSet<DefId>,
-    ) {
-        for stmt in &block.stmts {
-            match &stmt.kind {
-                HirStmtKind::Let { init, else_branch, .. } => {
-                    collect_defs_in_expr(hir, init, out, seen_fns);
-                    if let Some(eb) = else_branch {
-                        collect_defs_in_block(hir, eb, out, seen_fns);
-                    }
-                }
-                HirStmtKind::Assign { target, value, .. } => {
-                    collect_defs_in_expr(hir, target, out, seen_fns);
-                    collect_defs_in_expr(hir, value, out, seen_fns);
-                }
-                HirStmtKind::Expr { expr, .. } => collect_defs_in_expr(hir, expr, out, seen_fns),
-                HirStmtKind::Defer { body } | HirStmtKind::ErrDefer { body } => {
-                    collect_defs_in_expr(hir, body, out, seen_fns);
-                }
-                HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
-            }
-        }
-        if let Some(tail) = &block.tail {
-            collect_defs_in_expr(hir, tail, out, seen_fns);
-        }
-    }
-
-    fn scan_comptime_blocks_in_expr(
-        hir: &HirModule,
-        expr: &HirExpr,
-        out: &mut BTreeSet<DefId>,
     ) {
         match &expr.kind {
             HirExprKind::ComptimeFor { kind: ReflectKind::Block, body, .. } => {
-                let mut seen = BTreeSet::new();
-                collect_defs_in_block(hir, body, out, &mut seen);
+                walk_block(hir, body, true, out, seen_fns);
+            }
+            HirExprKind::Path { res: Resolution::Def(did), .. } if inside_comptime => {
+                if out.insert(*did) && seen_fns.insert(*did) {
+                    if let Some(fb) = hir.fns.get(did).and_then(|f| f.body.as_ref()) {
+                        walk_block(hir, fb, true, out, seen_fns);
+                    }
+                }
+            }
+            HirExprKind::Call { callee, args, .. } => {
+                walk_expr(hir, callee, inside_comptime, out, seen_fns);
+                for a in args {
+                    walk_expr(hir, &a.value, inside_comptime, out, seen_fns);
+                }
+            }
+            HirExprKind::MethodCall { base, args, .. } => {
+                walk_expr(hir, base, inside_comptime, out, seen_fns);
+                for a in args {
+                    walk_expr(hir, &a.value, inside_comptime, out, seen_fns);
+                }
             }
             HirExprKind::Block(b)
             | HirExprKind::Loop { body: b, .. }
             | HirExprKind::ComptimeFor { body: b, .. } => {
-                scan_comptime_blocks_in_block(hir, b, out);
+                walk_block(hir, b, inside_comptime, out, seen_fns);
             }
             HirExprKind::If { cond, then_branch, else_branch, .. } => {
-                scan_comptime_blocks_in_expr(hir, cond, out);
-                scan_comptime_blocks_in_block(hir, then_branch, out);
+                walk_expr(hir, cond, inside_comptime, out, seen_fns);
+                walk_block(hir, then_branch, inside_comptime, out, seen_fns);
                 if let Some(eb) = else_branch {
-                    scan_comptime_blocks_in_expr(hir, eb, out);
+                    walk_expr(hir, eb, inside_comptime, out, seen_fns);
                 }
             }
             HirExprKind::While { cond, body, .. } => {
-                scan_comptime_blocks_in_expr(hir, cond, out);
-                scan_comptime_blocks_in_block(hir, body, out);
+                walk_expr(hir, cond, inside_comptime, out, seen_fns);
+                walk_block(hir, body, inside_comptime, out, seen_fns);
             }
             HirExprKind::For { iter, body, .. } => {
-                scan_comptime_blocks_in_expr(hir, iter, out);
-                scan_comptime_blocks_in_block(hir, body, out);
+                walk_expr(hir, iter, inside_comptime, out, seen_fns);
+                walk_block(hir, body, inside_comptime, out, seen_fns);
             }
             HirExprKind::Match { scrutinee, arms } => {
-                scan_comptime_blocks_in_expr(hir, scrutinee, out);
+                walk_expr(hir, scrutinee, inside_comptime, out, seen_fns);
                 for arm in arms {
-                    scan_comptime_blocks_in_expr(hir, &arm.body, out);
-                }
-            }
-            HirExprKind::Call { callee, args, .. } => {
-                scan_comptime_blocks_in_expr(hir, callee, out);
-                for a in args {
-                    scan_comptime_blocks_in_expr(hir, &a.value, out);
-                }
-            }
-            HirExprKind::MethodCall { base, args, .. } => {
-                scan_comptime_blocks_in_expr(hir, base, out);
-                for a in args {
-                    scan_comptime_blocks_in_expr(hir, &a.value, out);
+                    if let Some(g) = &arm.guard {
+                        walk_expr(hir, g, inside_comptime, out, seen_fns);
+                    }
+                    walk_expr(hir, &arm.body, inside_comptime, out, seen_fns);
                 }
             }
             HirExprKind::Binary { lhs, rhs, .. }
             | HirExprKind::Index { base: lhs, index: rhs }
             | HirExprKind::ArrayRepeat { value: lhs, count: rhs, .. } => {
-                scan_comptime_blocks_in_expr(hir, lhs, out);
-                scan_comptime_blocks_in_expr(hir, rhs, out);
+                walk_expr(hir, lhs, inside_comptime, out, seen_fns);
+                walk_expr(hir, rhs, inside_comptime, out, seen_fns);
             }
             HirExprKind::Unary { expr: inner, .. }
             | HirExprKind::Field { base: inner, .. }
@@ -513,51 +365,93 @@ fn invalidate_comptime_dependents(
             | HirExprKind::Closure { body: inner, .. }
             | HirExprKind::Return(Some(inner))
             | HirExprKind::Break { value: Some(inner), .. } => {
-                scan_comptime_blocks_in_expr(hir, inner, out);
+                walk_expr(hir, inner, inside_comptime, out, seen_fns);
             }
             HirExprKind::Array(xs) | HirExprKind::Tuple(xs) => {
                 for x in xs {
-                    scan_comptime_blocks_in_expr(hir, x, out);
+                    walk_expr(hir, x, inside_comptime, out, seen_fns);
+                }
+            }
+            HirExprKind::MapLit(entries) => {
+                for (k, v) in entries {
+                    walk_expr(hir, k, inside_comptime, out, seen_fns);
+                    walk_expr(hir, v, inside_comptime, out, seen_fns);
                 }
             }
             HirExprKind::StructLit { fields, rest, .. } => {
                 for (_, v, _) in fields {
-                    scan_comptime_blocks_in_expr(hir, v, out);
+                    walk_expr(hir, v, inside_comptime, out, seen_fns);
                 }
                 if let Some(r) = rest {
-                    scan_comptime_blocks_in_expr(hir, r, out);
+                    walk_expr(hir, r, inside_comptime, out, seen_fns);
                 }
+            }
+            HirExprKind::EnumShorthand { args: Some(args), .. } => {
+                for a in args {
+                    walk_expr(hir, &a.value, inside_comptime, out, seen_fns);
+                }
+            }
+            HirExprKind::Assert { cond, message } => {
+                walk_expr(hir, cond, inside_comptime, out, seen_fns);
+                if let Some(m) = message {
+                    walk_expr(hir, m, inside_comptime, out, seen_fns);
+                }
+            }
+            HirExprKind::FormatString { parts } => {
+                for p in parts {
+                    if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
+                        walk_expr(hir, inner, inside_comptime, out, seen_fns);
+                    }
+                }
+            }
+            HirExprKind::Range { start, end, .. } => {
+                if let Some(s) = start {
+                    walk_expr(hir, s, inside_comptime, out, seen_fns);
+                }
+                if let Some(e) = end {
+                    walk_expr(hir, e, inside_comptime, out, seen_fns);
+                }
+            }
+            HirExprKind::Provide { providers, body } => {
+                for p in providers {
+                    walk_expr(hir, p, inside_comptime, out, seen_fns);
+                }
+                walk_block(hir, body, inside_comptime, out, seen_fns);
             }
             _ => {}
         }
     }
 
-    fn scan_comptime_blocks_in_block(
+    fn walk_block(
         hir: &HirModule,
         block: &slime_hir::HirBlock,
+        inside_comptime: bool,
         out: &mut BTreeSet<DefId>,
+        seen_fns: &mut BTreeSet<DefId>,
     ) {
         for stmt in &block.stmts {
             match &stmt.kind {
                 HirStmtKind::Let { init, else_branch, .. } => {
-                    scan_comptime_blocks_in_expr(hir, init, out);
+                    walk_expr(hir, init, inside_comptime, out, seen_fns);
                     if let Some(eb) = else_branch {
-                        scan_comptime_blocks_in_block(hir, eb, out);
+                        walk_block(hir, eb, inside_comptime, out, seen_fns);
                     }
                 }
                 HirStmtKind::Assign { target, value, .. } => {
-                    scan_comptime_blocks_in_expr(hir, target, out);
-                    scan_comptime_blocks_in_expr(hir, value, out);
+                    walk_expr(hir, target, inside_comptime, out, seen_fns);
+                    walk_expr(hir, value, inside_comptime, out, seen_fns);
                 }
-                HirStmtKind::Expr { expr, .. } => scan_comptime_blocks_in_expr(hir, expr, out),
+                HirStmtKind::Expr { expr, .. } => {
+                    walk_expr(hir, expr, inside_comptime, out, seen_fns);
+                }
                 HirStmtKind::Defer { body } | HirStmtKind::ErrDefer { body } => {
-                    scan_comptime_blocks_in_expr(hir, body, out);
+                    walk_expr(hir, body, inside_comptime, out, seen_fns);
                 }
                 HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
             }
         }
         if let Some(tail) = &block.tail {
-            scan_comptime_blocks_in_expr(hir, tail, out);
+            walk_expr(hir, tail, inside_comptime, out, seen_fns);
         }
     }
 
@@ -571,7 +465,8 @@ fn invalidate_comptime_dependents(
         }
         if let Some(body) = &f.body {
             let mut deps = BTreeSet::new();
-            scan_comptime_blocks_in_block(hir, body, &mut deps);
+            let mut seen = BTreeSet::new();
+            walk_block(hir, body, false, &mut deps, &mut seen);
             if !deps.is_empty() {
                 deps_by_fn.push((id, crate::hash::fn_key(hir, f), deps));
             }

@@ -41,6 +41,8 @@ mod derive;
 mod owned;
 #[path = "comptime.rs"]
 mod comptime;
+#[path = "comptime_block.rs"]
+mod comptime_block;
 #[path = "text/fmt/mod.rs"]
 mod fmt;
 #[path = "text/mod.rs"]
