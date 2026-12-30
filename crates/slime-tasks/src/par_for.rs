@@ -3,19 +3,36 @@
 //! Because the chunk split tree depends solely on `(len, leaf_size)` and NEVER on
 //! `threads`, non-associative IEEE-754 `f32`/`f64` reductions produce the exact same
 //! bit pattern across `1`, `2`, `4`, `8`, and `16` worker threads.
+//!
+//! Parallel scheduling is strictly bounded by [`MAX_PAR_WORKERS`], computes leaf
+//! bounds analytically in `O(log(len / leaf))` time with zero range-table heap
+//! allocations, and collects per-worker results without per-leaf channel nodes.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
 
 const PAR_TARGET_CHUNKS: usize = 256;
 
+/// Hard upper bound on OS worker threads spawned by a single `par_for` / `par_for_reduce`.
+pub const MAX_PAR_WORKERS: usize = 64;
+
+/// Returns the bounded worker count for `requested` threads across `n_leaves` chunks.
+/// Passing `0` detects hardware parallelism (respecting OS affinity and cgroup quotas).
+pub fn effective_worker_count(requested: usize, n_leaves: usize) -> usize {
+    let raw = if requested == 0 {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    } else {
+        requested
+    };
+    raw.clamp(1, MAX_PAR_WORKERS).min(n_leaves.max(1))
+}
+
 /// Partition `0..len` into deterministic leaves of at most `leaf_size` elements,
-/// run `map_leaf` across `threads` scoped workers, and reduce in fixed binary-tree order.
+/// run `map_leaf` across bounded scoped workers, and reduce in fixed binary-tree order.
 ///
-/// Passing `threads == 0` uses detected hardware parallelism (respecting OS affinity
-/// and cgroup quotas). Passing `leaf_size == 0` derives the chunk size from `len` alone
-/// so the binary reduction tree stays independent of `threads`.
+/// Passing `threads == 0` uses detected hardware parallelism (bounded by [`MAX_PAR_WORKERS`]).
+/// Passing `leaf_size == 0` derives the chunk size from `len` alone so the binary
+/// reduction tree stays independent of `threads`.
 pub fn par_for_reduce<T, M, R>(
     threads: usize,
     len: usize,
@@ -37,46 +54,57 @@ where
     } else {
         len.div_ceil(PAR_TARGET_CHUNKS).max(1)
     };
-    let mut ranges = Vec::new();
-    build_tree_ranges(0..len, leaf, &mut ranges);
-
-    let requested = if threads == 0 {
-        std::thread::available_parallelism().map_or(1, usize::from)
-    } else {
-        threads
-    };
-    let workers = requested.min(ranges.len());
+    let n_leaves = leaf_count(len, leaf);
+    let workers = effective_worker_count(threads, n_leaves);
     if workers == 1 {
-        let mut results: Vec<Option<T>> = ranges.into_iter().map(|r| Some(map_leaf(r))).collect();
-        let n = results.len();
-        return reduce_binary(&mut results, 0, n, &reduce);
+        return reduce_inline(0, len, leaf, &map_leaf, &reduce);
     }
 
     let next_idx = AtomicUsize::new(0);
-    let (tx, rx) = mpsc::channel::<(usize, T)>();
+    let per_worker_cap = n_leaves.div_ceil(workers);
+    let mut results: Vec<Option<T>> = (0..n_leaves).map(|_| None).collect();
     std::thread::scope(|s| {
-        for _ in 0..workers {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 0..(workers - 1) {
             let next_idx = &next_idx;
-            let ranges = &ranges;
             let map_leaf = &map_leaf;
-            let tx = tx.clone();
-            s.spawn(move || loop {
-                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                if idx >= ranges.len() {
-                    break;
+            handles.push(s.spawn(move || {
+                let mut local = Vec::with_capacity(per_worker_cap);
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n_leaves {
+                        break;
+                    }
+                    let range = leaf_range(len, leaf, idx);
+                    local.push((idx, map_leaf(range)));
                 }
-                let val = map_leaf(ranges[idx].clone());
-                let _ = tx.send((idx, val));
-            });
+                local
+            }));
         }
-        drop(tx);
-        let mut results: Vec<Option<T>> = (0..ranges.len()).map(|_| None).collect();
-        for (idx, val) in rx {
+        // Main thread participates as one of the `workers` bounded executors.
+        let mut main_local = Vec::with_capacity(per_worker_cap);
+        loop {
+            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+            if idx >= n_leaves {
+                break;
+            }
+            let range = leaf_range(len, leaf, idx);
+            main_local.push((idx, map_leaf(range)));
+        }
+        for (idx, val) in main_local {
             results[idx] = Some(val);
         }
-        let n = results.len();
-        reduce_binary(&mut results, 0, n, &reduce)
-    })
+        for handle in handles {
+            let local = match handle.join() {
+                Ok(items) => items,
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            for (idx, val) in local {
+                results[idx] = Some(val);
+            }
+        }
+    });
+    reduce_binary(&mut results, 0, n_leaves, &reduce)
 }
 
 /// Execute `body(idx)` over `0..len` using the same deterministic chunk-tree partitioning.
@@ -98,18 +126,106 @@ where
     );
 }
 
-fn build_tree_ranges(range: Range<usize>, leaf: usize, out: &mut Vec<Range<usize>>) {
-    let n = range.end - range.start;
+fn reduce_inline<T, M, R>(lo: usize, hi: usize, leaf: usize, map_leaf: &M, reduce: &R) -> T
+where
+    M: Fn(Range<usize>) -> T + Sync,
+    R: Fn(T, T) -> T + Sync,
+{
+    let n = hi - lo;
     if n <= leaf {
-        out.push(range);
-        return;
+        return map_leaf(lo..hi);
     }
-    let mid = range.start + n / 2;
-    build_tree_ranges(range.start..mid, leaf, out);
-    build_tree_ranges(mid..range.end, leaf, out);
+    let mid = lo + n / 2;
+    let left = reduce_inline(lo, mid, leaf, map_leaf, reduce);
+    let right = reduce_inline(mid, hi, leaf, map_leaf, reduce);
+    reduce(left, right)
 }
 
-fn reduce_binary<T>(slots: &mut [Option<T>], lo: usize, hi: usize, reduce: &(impl Fn(T, T) -> T + Sync)) -> T {
+/// Exact number of leaves produced by recursive `mid = lo + n / 2` splitting.
+/// At every tree depth, all subtrees have size `s` or `s + 1`, so tracking
+/// counts for `(s, c_s)` and `(s + 1, c_{s+1})` runs in `O(log(n / leaf))` time
+/// and zero heap allocations.
+fn leaf_count(n: usize, leaf: usize) -> usize {
+    if n <= leaf {
+        return 1;
+    }
+    let mut s = n;
+    let mut c0 = 1usize;
+    let mut c1 = 0usize;
+    let mut total = 0usize;
+    while c0 > 0 || c1 > 0 {
+        let mut next_c0 = 0usize;
+        let mut next_c1 = 0usize;
+        let ns = s / 2;
+        if c0 > 0 {
+            if s <= leaf {
+                total += c0;
+            } else {
+                let left = s / 2;
+                let right = s - left;
+                if left == ns {
+                    next_c0 += c0;
+                } else {
+                    next_c1 += c0;
+                }
+                if right == ns {
+                    next_c0 += c0;
+                } else {
+                    next_c1 += c0;
+                }
+            }
+        }
+        if c1 > 0 {
+            let s1 = s + 1;
+            if s1 <= leaf {
+                total += c1;
+            } else {
+                let left = s1 / 2;
+                let right = s1 - left;
+                if left == ns {
+                    next_c0 += c1;
+                } else {
+                    next_c1 += c1;
+                }
+                if right == ns {
+                    next_c0 += c1;
+                } else {
+                    next_c1 += c1;
+                }
+            }
+        }
+        s = ns;
+        c0 = next_c0;
+        c1 = next_c1;
+    }
+    total
+}
+
+/// Computes the exact range of leaf `target_idx` in `O(log(len / leaf))` time
+/// with zero heap allocations.
+fn leaf_range(len: usize, leaf: usize, mut target_idx: usize) -> Range<usize> {
+    let mut lo = 0usize;
+    let mut n = len;
+    while n > leaf {
+        let left_n = n / 2;
+        let left_leaves = leaf_count(left_n, leaf);
+        if target_idx < left_leaves {
+            n = left_n;
+        } else {
+            target_idx -= left_leaves;
+            lo += left_n;
+            n -= left_n;
+        }
+    }
+    lo..(lo + n)
+}
+
+fn reduce_binary<T>(
+    slots: &mut [Option<T>],
+    lo: usize,
+    hi: usize,
+    reduce: &(impl Fn(T, T) -> T + Sync),
+) -> T {
     if hi - lo == 1 {
         return slots[lo].take().expect("leaf slot populated");
     }
