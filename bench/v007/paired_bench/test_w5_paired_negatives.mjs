@@ -101,7 +101,8 @@ try {
 
   // Also test missing CPU fallback & null gate filtering via source contract.
   const src = readFileSync(RUNNER, "utf8");
-  if (/catch\s*\{\s*return 0;\s*\}/.test(src)) {
+  const cpuFn = src.slice(src.indexOf("function sampleProcessCpuMs("), src.indexOf("async function measureIdleCpu("));
+  if (/catch\s*\{\s*return 0;\s*\}/.test(cpuFn)) {
     failures.push("sampleProcessCpuMs still returns 0 on read failure");
   }
   if (/cpu_ms_per_req\s*\?\?\s*0/.test(src) || /cpu_cores_used\s*\?\?\s*0/.test(src)) {

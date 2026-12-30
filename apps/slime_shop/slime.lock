@@ -24,7 +24,7 @@ origin = "path"
 [[package]]
 name = "slime_shop"
 version = "0.6.0"
-source = "sha256:19fd28d1d57755abc7067829d14d0271ad0fd181987de281fff2f1119c73b7a6"
-sha256 = "19fd28d1d57755abc7067829d14d0271ad0fd181987de281fff2f1119c73b7a6"
+source = "sha256:6257a5e001a5a6561382a5bae906bca41e31fab53679d5370fe5e22d6cc7b26d"
+sha256 = "6257a5e001a5a6561382a5bae906bca41e31fab53679d5370fe5e22d6cc7b26d"
 dependencies = ["shop_catalog", "shop_payments"]
 origin = "path"

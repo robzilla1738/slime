@@ -137,7 +137,7 @@ static bool record_row(sqlite3 *db, record_scan_t *scan, sqlite3_int64 id, bool 
             bool text = type == SQLITE_TEXT;
             const void *p = text ? sqlite3_value_text(v) : sqlite3_value_blob(v);
             int len = sqlite3_value_bytes(v);
-            if ((!p && (len || text || sqlite3_errcode(db) == SQLITE_NOMEM)) ||
+            if (len < 0 || (!p && (len || text || sqlite3_errcode(db) == SQLITE_NOMEM)) ||
                 !buf_reserve(buf, 5u + (size_t)len)) return false;
             uint8_t *cell = buf->data + buf->len;
             cell[0] = text ? SLIME_DB_VAL_TEXT : SLIME_DB_VAL_BLOB;
@@ -628,6 +628,7 @@ static void capture_tx_commit_snapshot(v1_conn_t *conn, v1_tx_t *tx, byte_buf_t 
     const char *reason = "commit_snapshot_version_unavailable";
     if (err == SLIME_DB_OK) {
         tx->intent_schema = schema_ver;
+        tx->intent_user = user_ver;
         reserve_snapshot(conn, batch, conn->queries.commit_hint);
         rc = write_commit_batch(conn, tx, batch, schema_ver, user_ver);
         if (rc == SQLITE_OK) conn->queries.commit_hint = batch->len;

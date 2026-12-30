@@ -107,6 +107,7 @@ int slime_store_v1_begin_immediate(slime_store_handle_t conn_h, uint64_t deadlin
                SLIME_DB_OK, SQLITE_OK, 0u, false, schema_ver, 0ULL, 0ULL, "begin_immediate", NULL, 0u);
 #ifdef SLIME_STORE_RECORDING
     tx->intent_schema = schema_ver;
+    tx->intent_user = 0ULL;
     if (conn->queries.delta_enabled && !conn->record_full()) begin_delta(conn, tx);
     if (schema_rc == SLIME_DB_OK && conn->recorder_cb && conn->queries.delta_enabled &&
         !(conn->record_full && conn->record_full()) &&
@@ -182,7 +183,7 @@ int slime_store_v1_commit(slime_store_handle_t tx_h) {
     byte_buf_t commit_snap = {0};
     capture_tx_commit_snapshot(conn, tx, &commit_snap);
     emit_event(conn, SLIME_STORE_EV_TX_COMMIT_INTENT, SLIME_DB_OP_COMMIT, tx_h, 0ULL,
-               SLIME_DB_OK, SQLITE_OK, 0u, false, tx->schema_version, 0ULL, changes,
+               SLIME_DB_OK, SQLITE_OK, 0u, false, tx->intent_schema, tx->intent_user, changes,
                "commit_intent", commit_snap.data, commit_snap.len);
     release_snapshot(conn, &commit_snap);
 #endif

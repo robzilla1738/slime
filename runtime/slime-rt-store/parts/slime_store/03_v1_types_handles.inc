@@ -133,6 +133,7 @@ struct v1_tx {
     bool versions_valid;
     uint64_t user_version;
     uint64_t intent_schema;
+    uint64_t intent_user;
     size_t change_bytes;
 #endif
 };

@@ -2,8 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::crc::crc32c;
+use crate::inspect::{verify_index_invariants, InspectedStore};
+use crate::migrate::{decode_schema, encode_schema, plan_migration, StructSchema};
 use crate::wal::{decode_wal_frame, encode_wal_frame, StoreError, StoreFs, WalOp};
 
 /// 8-byte magic header for CoW snapshot files (`snapshot.cow`).
@@ -11,6 +14,44 @@ pub const SNAPSHOT_MAGIC: [u8; 8] = *b"SLMSNP01";
 const SNAPSHOT_HEADER_LEN: usize = 32;
 const SNAPSHOT_NAME: &str = "snapshot.cow";
 const WAL_NAME: &str = "wal.log";
+const META_TABLE: &str = "__slime_meta__";
+const IDEMPOTENCY_TABLE: &str = "__slime_idempotency__";
+const INDEXES_TABLE: &str = "__slime_indexes__";
+const INDEX_FWD_TABLE: &str = "__slime_idx__";
+const INDEX_REV_TABLE: &str = "__slime_idx_rev__";
+const SCHEMAS_TABLE: &str = "__slime_schemas__";
+
+/// Explicit durability outcome returned by [`Tx::commit_with_cancel`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitOutcome {
+    /// Transaction frame was durably appended and fsynced at `wal_seq`.
+    Committed(u64),
+    /// Transaction was cancelled before reaching the durability point; zero durable effect.
+    RolledBack,
+    /// Durability could not be confirmed after a sync/rollback failure; reopen and reconcile.
+    Uncertain,
+}
+
+/// Result of an atomic idempotent transaction commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IdempotencyOutcome {
+    /// Fresh idempotency key committed durably alongside the transaction's mutations.
+    Created {
+        /// WAL sequence number of the atomic commit frame.
+        wal_seq: u64,
+        /// Stored receipt bytes.
+        response: Vec<u8>,
+    },
+    /// Prior key with matching payload hash replayed without re-applying mutations.
+    Replayed {
+        /// Original WAL sequence number of the committed receipt.
+        wal_seq: u64,
+        /// Exact original receipt bytes.
+        response: Vec<u8>,
+    },
+    /// Prior key exists with a different payload hash; staged mutations were discarded.
+    Conflict,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct SnapEntry {
@@ -175,7 +216,10 @@ impl<F: StoreFs> Store<F> {
                 cursor += consumed;
                 continue;
             }
-            if seq != durable_seq + 1 {
+            let Some(expected_seq) = durable_seq.checked_add(1) else {
+                break;
+            };
+            if seq != expected_seq {
                 break;
             }
             apply_ops(&mut overlay, &ops);
@@ -310,12 +354,159 @@ impl<F: StoreFs> Store<F> {
         Ok(())
     }
 
+    /// Reads the persisted [`StructSchema`] for `table` from `__slime_schemas__`, if recorded.
+    pub fn table_schema(&self, table: &str) -> Result<Option<StructSchema>, StoreError> {
+        match self.get(SCHEMAS_TABLE, table.as_bytes())? {
+            None => Ok(None),
+            Some(bytes) => decode_schema(&bytes)
+                .map(Some)
+                .ok_or_else(|| StoreError::Corrupt(format!("corrupt schema metadata for `{table}`"))),
+        }
+    }
+
+    /// Looks up a previously committed idempotency receipt `(payload_hash, wal_seq, response)`.
+    pub fn lookup_idempotency(&self, key: &[u8]) -> Result<Option<([u8; 32], u64, Vec<u8>)>, StoreError> {
+        match self.get(IDEMPOTENCY_TABLE, key)? {
+            None => Ok(None),
+            Some(bytes) => decode_idempotency_row(&bytes).map(Some),
+        }
+    }
+
+    /// Lists registered secondary index names for `table` in sorted order.
+    pub fn list_indexes(&self, table: &str) -> Result<Vec<String>, StoreError> {
+        let prefix = format!("{table}\0");
+        let mut out = Vec::new();
+        for (k, _) in self.scan_table(INDEXES_TABLE)? {
+            if let Some(rest) = k.strip_prefix(prefix.as_bytes()) {
+                let name = std::str::from_utf8(rest)
+                    .map_err(|_| StoreError::Corrupt("non-UTF-8 index name".into()))?;
+                out.push(name.to_owned());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns all primary keys matching `(table, index_name, index_key)` in sorted key order.
+    pub fn lookup_index(
+        &self,
+        table: &str,
+        index_name: &str,
+        index_key: &[u8],
+    ) -> Result<Vec<Vec<u8>>, StoreError> {
+        validate_index_ident(table, index_name)?;
+        let prefix = encode_index_fwd_prefix(table, index_name, index_key)?;
+        let mut out = Vec::new();
+        for (k, _) in self.scan_table(INDEX_FWD_TABLE)? {
+            if let Some(pk) = k.strip_prefix(prefix.as_slice()) {
+                out.push(pk.to_vec());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns all live `(primary_key, value)` rows matching `(table, index_name, index_key)`.
+    pub fn lookup_index_rows(
+        &self,
+        table: &str,
+        index_name: &str,
+        index_key: &[u8],
+    ) -> Result<Vec<KeyValue>, StoreError> {
+        let pks = self.lookup_index(table, index_name, index_key)?;
+        let mut out = Vec::with_capacity(pks.len());
+        for pk in pks {
+            let val = self.get(table, &pk)?.ok_or_else(|| {
+                StoreError::Corrupt(format!("dangling index entry in `{table}.{index_name}`"))
+            })?;
+            out.push((pk, val));
+        }
+        Ok(out)
+    }
+
+    /// Verifies that all registered secondary indexes match live primary rows with zero stale/orphan entries.
+    pub fn verify_indexes(&self) -> Result<(), StoreError> {
+        let mut entries = BTreeMap::new();
+        let mut all_keys = std::collections::BTreeSet::new();
+        for k in self.snapshot_index.keys() {
+            all_keys.insert(k.clone());
+        }
+        for (k, v) in &self.overlay {
+            if v.is_some() {
+                all_keys.insert(k.clone());
+            } else {
+                all_keys.remove(k);
+            }
+        }
+        for (t, k) in all_keys {
+            if let Some(v) = self.get(&t, &k)? {
+                entries.insert((t, k), v);
+            }
+        }
+        let insp = InspectedStore {
+            checkpoint_seq: self.checkpoint_seq,
+            durable_seq: self.durable_seq,
+            entries,
+            replayed_frames: self.replayed_frames,
+            discarded_tail_bytes: self.discarded_tail_bytes,
+            orphan_tmp_files: Vec::new(),
+        };
+        verify_index_invariants(&insp)
+    }
+
+    /// Atomically migrates `table` from its stored schema to `new_schema` (or registers it if new),
+    /// rebuilding any returned secondary index keys and updating `schema_version` in one WAL frame.
+    pub fn apply_migration<M, R>(
+        &mut self,
+        table: &str,
+        new_schema: &StructSchema,
+        new_version: u64,
+        mut migrate_value: M,
+        mut index_keys: R,
+    ) -> Result<u64, StoreError>
+    where
+        M: FnMut(&StructSchema, &StructSchema, &[u8]) -> Result<Vec<u8>, StoreError>,
+        R: FnMut(&[u8], &[u8]) -> Vec<(String, Vec<u8>)>,
+    {
+        if table.contains('\0') {
+            return Err(StoreError::InvalidState("table name must not contain NUL".into()));
+        }
+        let old_schema = self.table_schema(table)?;
+        if let Some(ref old) = old_schema {
+            plan_migration(old, new_schema)
+                .map_err(|e| StoreError::SchemaMismatch(e.to_string()))?;
+        }
+        let encoded_new = encode_schema(new_schema)
+            .map_err(|e| StoreError::SchemaMismatch(e.to_string()))?;
+        let existing_rows = self.scan_table(table)?;
+        let registered_indexes = self.list_indexes(table)?;
+
+        let mut tx = self.begin_tx();
+        if let Some(ref old) = old_schema {
+            for (pk, val) in existing_rows {
+                let new_val = migrate_value(old, new_schema, &val)?;
+                if registered_indexes.is_empty() {
+                    tx.put(table.to_owned(), pk, new_val);
+                } else {
+                    let derived = index_keys(&pk, &new_val);
+                    let refs: Vec<(&str, &[u8])> = derived
+                        .iter()
+                        .map(|(n, k)| (n.as_str(), k.as_slice()))
+                        .collect();
+                    tx.put_indexed(table, pk, new_val, &refs)?;
+                }
+            }
+        }
+        tx.put(SCHEMAS_TABLE, table.as_bytes().to_vec(), encoded_new);
+        tx.set_schema_version(new_version);
+        tx.commit()
+    }
+
     /// Begins a read-your-own-writes transaction; dropping without `commit()` rolls back cleanly.
     pub fn begin_tx(&mut self) -> Tx<'_, F> {
         Tx {
             store: self,
             ops: Vec::new(),
             staged: BTreeMap::new(),
+            staged_row_counters: BTreeMap::new(),
             committed: false,
         }
     }
@@ -324,6 +515,21 @@ impl<F: StoreFs> Store<F> {
     pub fn commit_group(&mut self, batches: &[Vec<WalOp>]) -> Result<u64, StoreError> {
         let flat: Vec<WalOp> = batches.iter().flat_map(|b| b.iter().cloned()).collect();
         self.commit_ops(&flat)
+    }
+
+    fn commit_ops_with_counters(
+        &mut self,
+        ops: &[WalOp],
+        counters: &BTreeMap<String, u64>,
+    ) -> Result<u64, StoreError> {
+        let seq = self.commit_ops(ops)?;
+        for (table, &id) in counters {
+            let slot = self.row_counters.entry(table.clone()).or_insert(0);
+            if id > *slot {
+                *slot = id;
+            }
+        }
+        Ok(seq)
     }
 
     fn commit_ops(&mut self, ops: &[WalOp]) -> Result<u64, StoreError> {
@@ -517,6 +723,7 @@ pub struct Tx<'a, F: StoreFs> {
     store: &'a mut Store<F>,
     ops: Vec<WalOp>,
     staged: BTreeMap<(String, Vec<u8>), Option<Vec<u8>>>,
+    staged_row_counters: BTreeMap<String, u64>,
     committed: bool,
 }
 
@@ -550,27 +757,132 @@ impl<F: StoreFs> Tx<'_, F> {
         Ok(self.get(table, key)?.is_some())
     }
 
+    /// Registers a durable secondary index `(table, index_name)` inside this transaction.
+    pub fn create_index(&mut self, table: &str, index_name: &str) -> Result<(), StoreError> {
+        validate_index_ident(table, index_name)?;
+        let reg_key = encode_index_reg_key(table, index_name);
+        self.put(INDEXES_TABLE, reg_key, vec![1u8]);
+        Ok(())
+    }
+
+    /// Drops a secondary index and removes all of its forward/reverse entries atomically.
+    pub fn drop_index(&mut self, table: &str, index_name: &str) -> Result<(), StoreError> {
+        validate_index_ident(table, index_name)?;
+        let prefix = format!("{table}\0{index_name}\0");
+        let fwd_keys: Vec<Vec<u8>> = self
+            .store
+            .scan_table(INDEX_FWD_TABLE)?
+            .into_iter()
+            .filter_map(|(k, _)| k.starts_with(prefix.as_bytes()).then_some(k))
+            .collect();
+        for k in fwd_keys {
+            self.delete(INDEX_FWD_TABLE, k);
+        }
+        let rev_keys: Vec<Vec<u8>> = self
+            .store
+            .scan_table(INDEX_REV_TABLE)?
+            .into_iter()
+            .filter_map(|(k, _)| k.starts_with(prefix.as_bytes()).then_some(k))
+            .collect();
+        for k in rev_keys {
+            self.delete(INDEX_REV_TABLE, k);
+        }
+        self.delete(INDEXES_TABLE, encode_index_reg_key(table, index_name));
+        Ok(())
+    }
+
+    /// Inserts/updates `(table, key) -> value` and replaces its secondary index entries atomically.
+    pub fn put_indexed(
+        &mut self,
+        table: &str,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        indexes: &[(&str, &[u8])],
+    ) -> Result<(), StoreError> {
+        if table.contains('\0') {
+            return Err(StoreError::InvalidState("table name must not contain NUL".into()));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for &(index_name, index_key) in indexes {
+            validate_index_ident(table, index_name)?;
+            if !seen.insert(index_name) {
+                return Err(StoreError::InvalidState(format!(
+                    "duplicate index `{index_name}` in put_indexed"
+                )));
+            }
+            if !self.exists(INDEXES_TABLE, &encode_index_reg_key(table, index_name))? {
+                return Err(StoreError::InvalidState(format!(
+                    "index `{table}.{index_name}` is not registered"
+                )));
+            }
+            let rev_key = encode_index_rev_key(table, index_name, &key);
+            if let Some(prev_idx_key) = self.get(INDEX_REV_TABLE, &rev_key)? {
+                let old_fwd = encode_index_fwd_key(table, index_name, &prev_idx_key, &key)?;
+                self.delete(INDEX_FWD_TABLE, old_fwd);
+            }
+            let new_fwd = encode_index_fwd_key(table, index_name, index_key, &key)?;
+            self.put(INDEX_FWD_TABLE, new_fwd, Vec::new());
+            self.put(INDEX_REV_TABLE, rev_key, index_key.to_vec());
+        }
+        self.put(table.to_owned(), key, value);
+        Ok(())
+    }
+
+    /// Deletes `(table, key)` and removes its secondary index entries for `index_names` atomically.
+    pub fn delete_indexed(
+        &mut self,
+        table: &str,
+        key: Vec<u8>,
+        index_names: &[&str],
+    ) -> Result<(), StoreError> {
+        for &index_name in index_names {
+            validate_index_ident(table, index_name)?;
+            let rev_key = encode_index_rev_key(table, index_name, &key);
+            if let Some(prev_idx_key) = self.get(INDEX_REV_TABLE, &rev_key)? {
+                let old_fwd = encode_index_fwd_key(table, index_name, &prev_idx_key, &key)?;
+                self.delete(INDEX_FWD_TABLE, old_fwd);
+                self.delete(INDEX_REV_TABLE, rev_key);
+            }
+        }
+        self.delete(table.to_owned(), key);
+        Ok(())
+    }
+
+    /// Persists a [`StructSchema`] definition in `__slime_schemas__` atomically with this tx.
+    pub fn set_table_schema(&mut self, schema: &StructSchema) -> Result<(), StoreError> {
+        let encoded = encode_schema(schema)
+            .map_err(|e| StoreError::SchemaMismatch(e.to_string()))?;
+        self.put(SCHEMAS_TABLE, schema.name.as_bytes().to_vec(), encoded);
+        Ok(())
+    }
+
     /// Atomically updates the stored schema version in `__slime_meta__`.
     pub fn set_schema_version(&mut self, version: u64) {
         self.put(
-            "__slime_meta__",
+            META_TABLE,
             b"schema_version".to_vec(),
             version.to_le_bytes().to_vec(),
         );
     }
 
     /// Stages a table row insert using a checked monotonic 8-byte big-endian row ID.
+    /// Row counters advance in the parent [`Store`] only after durable commit succeeds.
     pub fn try_insert_row(
         &mut self,
         table: impl Into<String>,
         value: Vec<u8>,
     ) -> Result<u64, StoreError> {
         let table = table.into();
-        let cur = self.store.row_counters.get(&table).copied().unwrap_or(0);
+        let cur = self
+            .staged_row_counters
+            .get(&table)
+            .copied()
+            .or_else(|| self.store.row_counters.get(&table).copied())
+            .unwrap_or(0);
         let id = cur
             .checked_add(1)
             .ok_or_else(|| StoreError::InvalidState("row ID overflow".into()))?;
-        self.store.row_counters.insert(table.clone(), id);
+        self.staged_row_counters.insert(table.clone(), id);
         let key = id.to_be_bytes().to_vec();
         self.put(table, key, value);
         Ok(id)
@@ -601,11 +913,64 @@ impl<F: StoreFs> Tx<'_, F> {
     /// Durably appends and fsyncs the WAL frame before mutating committed store state.
     pub fn commit(mut self) -> Result<u64, StoreError> {
         let ops = std::mem::take(&mut self.ops);
-        let res = self.store.commit_ops(&ops);
+        let counters = std::mem::take(&mut self.staged_row_counters);
+        let res = self.store.commit_ops_with_counters(&ops, &counters);
         if res.is_ok() {
             self.committed = true;
         }
         res
+    }
+
+    /// Commits only if `cancelled` is false immediately before appending to the WAL.
+    /// Returns [`CommitOutcome::RolledBack`] with zero durable bytes when cancelled pre-commit,
+    /// [`CommitOutcome::Committed`] only after durable fsync, and [`CommitOutcome::Uncertain`]
+    /// if sync and rollback both failed.
+    pub fn commit_with_cancel(self, cancelled: &AtomicBool) -> Result<CommitOutcome, StoreError> {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(CommitOutcome::RolledBack);
+        }
+        match self.commit() {
+            Ok(seq) => Ok(CommitOutcome::Committed(seq)),
+            Err(StoreError::CommitUncertain(_)) => Ok(CommitOutcome::Uncertain),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Atomically commits staged mutations together with an idempotency receipt in `__slime_idempotency__`.
+    /// Re-executing with the same `(key, payload_hash)` discards staged writes and replays the exact
+    /// original receipt; reusing `key` with a different `payload_hash` returns `Conflict`.
+    pub fn commit_idempotent(
+        mut self,
+        key: &[u8],
+        payload_hash: [u8; 32],
+        response: Vec<u8>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<IdempotencyOutcome, StoreError> {
+        if let Some(raw) = self.store.get(IDEMPOTENCY_TABLE, key)? {
+            let (stored_hash, wal_seq, stored_resp) = decode_idempotency_row(&raw)?;
+            if stored_hash == payload_hash {
+                return Ok(IdempotencyOutcome::Replayed {
+                    wal_seq,
+                    response: stored_resp,
+                });
+            }
+            return Ok(IdempotencyOutcome::Conflict);
+        }
+        if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(StoreError::InvalidState("transaction cancelled before commit".into()));
+        }
+        let next_seq = self
+            .store
+            .durable_seq
+            .checked_add(1)
+            .ok_or_else(|| StoreError::InvalidState("WAL sequence overflow".into()))?;
+        let mut receipt_row = Vec::with_capacity(40 + response.len());
+        receipt_row.extend_from_slice(&payload_hash);
+        receipt_row.extend_from_slice(&next_seq.to_le_bytes());
+        receipt_row.extend_from_slice(&response);
+        self.put(IDEMPOTENCY_TABLE, key.to_vec(), receipt_row);
+        let wal_seq = self.commit()?;
+        Ok(IdempotencyOutcome::Created { wal_seq, response })
     }
 
     /// Explicitly discards all staged writes.
@@ -617,8 +982,70 @@ impl<F: StoreFs> Drop for Tx<'_, F> {
         if !self.committed {
             self.ops.clear();
             self.staged.clear();
+            self.staged_row_counters.clear();
         }
     }
+}
+
+fn validate_index_ident(table: &str, index_name: &str) -> Result<(), StoreError> {
+    if table.is_empty() || index_name.is_empty() || table.contains('\0') || index_name.contains('\0') {
+        return Err(StoreError::InvalidState(
+            "table and index names must be non-empty and contain no NUL".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn encode_index_reg_key(table: &str, index_name: &str) -> Vec<u8> {
+    let mut k = Vec::with_capacity(table.len() + 1 + index_name.len());
+    k.extend_from_slice(table.as_bytes());
+    k.push(0);
+    k.extend_from_slice(index_name.as_bytes());
+    k
+}
+
+fn encode_index_rev_key(table: &str, index_name: &str, pk: &[u8]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(table.len() + index_name.len() + 2 + pk.len());
+    k.extend_from_slice(table.as_bytes());
+    k.push(0);
+    k.extend_from_slice(index_name.as_bytes());
+    k.push(0);
+    k.extend_from_slice(pk);
+    k
+}
+
+fn encode_index_fwd_prefix(table: &str, index_name: &str, idx_key: &[u8]) -> Result<Vec<u8>, StoreError> {
+    let iklen = u32::try_from(idx_key.len())
+        .map_err(|_| StoreError::InvalidState("index key exceeds u32::MAX".into()))?;
+    let mut k = Vec::with_capacity(table.len() + index_name.len() + 6 + idx_key.len());
+    k.extend_from_slice(table.as_bytes());
+    k.push(0);
+    k.extend_from_slice(index_name.as_bytes());
+    k.push(0);
+    k.extend_from_slice(&iklen.to_be_bytes());
+    k.extend_from_slice(idx_key);
+    Ok(k)
+}
+
+fn encode_index_fwd_key(
+    table: &str,
+    index_name: &str,
+    idx_key: &[u8],
+    pk: &[u8],
+) -> Result<Vec<u8>, StoreError> {
+    let mut k = encode_index_fwd_prefix(table, index_name, idx_key)?;
+    k.extend_from_slice(pk);
+    Ok(k)
+}
+
+fn decode_idempotency_row(bytes: &[u8]) -> Result<([u8; 32], u64, Vec<u8>), StoreError> {
+    if bytes.len() < 40 {
+        return Err(StoreError::Corrupt("truncated idempotency receipt".into()));
+    }
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&bytes[..32]);
+    let seq = u64::from_le_bytes(bytes[32..40].try_into().expect("8B"));
+    Ok((hash, seq, bytes[40..].to_vec()))
 }
 
 fn apply_ops(overlay: &mut BTreeMap<(String, Vec<u8>), Option<Vec<u8>>>, ops: &[WalOp]) {

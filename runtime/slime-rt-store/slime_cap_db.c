@@ -29,6 +29,7 @@ extern int slime_task_run_blocking_current(
 #endif
 
 static char *dup_cstr(const uint8_t *ptr, uint64_t len) {
+    if (len >= (uint64_t)SIZE_MAX) return NULL;
     if (len > 0 && (!ptr || memchr(ptr, 0, (size_t)len))) return NULL;
     char *s = (char *)malloc((size_t)len + 1u);
     if (!s) return NULL;
