@@ -103,13 +103,15 @@ fn integer_conversion_matrix_on_both_pointer_widths() {
 #[test]
 fn integer_conversions_reject_extra_arguments_and_non_integer_receivers() {
     compile_source("fn f() -> u16 { 7.to_u16() }").expect("inferred integer source");
+    compile_source("fn wide_u() -> u128 { 1i8.to_u128() }").expect("i8 to u128 conversion");
+    compile_source("fn wide_i() -> i128 { 1i8.to_i128() }").expect("i8 to i128 conversion");
     for expr in [
         "1u32.to_i16(3)",
         "1u8.to_i64(false)",
         "1u32.saturating_to_u64(1)",
         "1u32.wrapping_to_u8(2u8)",
         "1.0f32.wrapping_to_i32()",
-        "1i8.to_u128()",
+        "1i8.to_u128(1)",
     ] {
         assert!(
             compile_source(&format!("fn bad() {{ let _ = {expr} }}")).is_err(),
