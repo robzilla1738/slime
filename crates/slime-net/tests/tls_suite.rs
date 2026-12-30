@@ -262,7 +262,7 @@ fn h2_closed_streams_clear_data_and_prune_bounded() {
     let total = MAX_RETAINED_CLOSED_STREAMS + 100;
     for i in 0..total {
         let sid = u32::try_from(i * 2 + 1).expect("stream id");
-        let hdr = srv.encoder.encode(&[(":method", "POST")], false);
+        let hdr = srv.encoder.encode(&[(":method", "POST"), (":scheme", "https"), (":path", "/")], false);
         srv.receive_frame(H2Frame::headers(sid, hdr, false, true))
             .expect("headers");
         srv.receive_frame(H2Frame::data(sid, vec![b'A'; 1024], true))
@@ -290,7 +290,7 @@ fn h2_closed_streams_clear_data_and_prune_bounded() {
 
     // RST_STREAM clears buffered data too, and duplicate RST_STREAM stays bounded.
     let extra = u32::try_from(total * 2 + 1).expect("extra sid");
-    let hdr = srv.encoder.encode(&[(":method", "POST")], false);
+    let hdr = srv.encoder.encode(&[(":method", "POST"), (":scheme", "https"), (":path", "/")], false);
     srv.receive_frame(H2Frame::headers(extra, hdr, false, true))
         .expect("extra headers");
     srv.receive_frame(H2Frame::data(extra, vec![b'B'; 512], false))

@@ -179,7 +179,7 @@ int32_t slime_cap_http_parse_request(
     uint32_t max_header_bytes,
     uint32_t max_body_bytes,
     uint64_t *out_h) {
-    if (!out_h || (raw_len > 0 && !raw)) return SLIME_HTTP_V1_ERR_INVALID_ARG;
+    if (!out_h || (raw_len > 0 && !raw) || raw_len > (uint64_t)SIZE_MAX) return SLIME_HTTP_V1_ERR_INVALID_ARG;
     slime_http_config_v1_t cfg = slime_http_v1_config_default();
     if (max_headers > 0u) cfg.max_headers = (size_t)max_headers;
     if (max_header_bytes > 0u) cfg.max_header_bytes = (size_t)max_header_bytes;
@@ -302,7 +302,7 @@ static int32_t parse_response_impl(
     uint32_t max_body_bytes,
     uint64_t *out_h,
     int eof) {
-    if (!out_h || (raw_len > 0 && !raw)) return SLIME_HTTP_V1_ERR_INVALID_ARG;
+    if (!out_h || (raw_len > 0 && !raw) || raw_len > (uint64_t)SIZE_MAX) return SLIME_HTTP_V1_ERR_INVALID_ARG;
     slime_http_config_v1_t cfg = slime_http_v1_config_default();
     if (max_headers > 0u) cfg.max_headers = (size_t)max_headers;
     if (max_header_bytes > 0u) cfg.max_header_bytes = (size_t)max_header_bytes;
@@ -536,6 +536,7 @@ static int parse_extra_headers(
         const uint8_t *v = colon + 1u;
         size_t vlen = llen - klen - 1u;
         while (vlen > 0u && (*v == ' ' || *v == '\t')) { v++; vlen--; }
+        while (vlen > 0u && (v[vlen - 1u] == ' ' || v[vlen - 1u] == '\t')) { vlen--; }
         out[count].name_ptr = line;
         out[count].name_len = klen;
         out[count].val_ptr = v;
@@ -592,6 +593,7 @@ int32_t slime_cap_http_encode_response(
     cap += (size_t)eh_len;
     if (body_len > SIZE_MAX - cap) return SLIME_HTTP_V1_ERR_LIMIT;
     cap += (size_t)body_len;
+    if (status < 100u || status > 599u) return SLIME_HTTP_V1_ERR_MALFORMED;
     uint32_t flags = keep_alive ? SLIME_HTTP_FLAG_KEEP_ALIVE : 0u;
     for (int attempt = 0; attempt < 4; attempt++) {
         uint8_t *buf = (uint8_t *)malloc(cap);
