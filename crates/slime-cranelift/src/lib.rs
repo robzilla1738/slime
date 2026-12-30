@@ -7,7 +7,14 @@
 #![deny(unsafe_code)]
 
 mod callback;
+mod calls;
+mod conc;
 mod edit;
+mod gpu;
+mod iter;
+mod numeric;
+mod patterns;
+mod text;
 pub mod layout;
 #[cfg(unix)]
 mod net_wait;

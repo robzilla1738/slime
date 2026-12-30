@@ -1,6 +1,10 @@
 //! Typed CFG Mid-Level IR and static safety verification passes for Slime.
 #![allow(missing_docs)]
 
+pub mod borrow;
+pub mod limits;
+pub mod ops;
+pub mod passes;
 pub mod gpu;
 pub mod ir;
 pub mod layout;

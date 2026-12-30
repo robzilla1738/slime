@@ -1,0 +1,951 @@
+use super::*;
+
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn linear_fields_all_moved(
+    module: &Module,
+    ty: &Type,
+    moved: &BTreeSet<Vec<StaticProj>>,
+    prefix: &[StaticProj],
+) -> bool {
+    let is_prefix_moved = |path: &[StaticProj]| {
+        moved.iter().any(|m| m.len() <= path.len() && path[..m.len()] == m[..])
+    };
+    if is_prefix_moved(prefix) {
+        return true;
+    }
+    match ty {
+        Type::Struct(sid) => {
+            if module.linear_structs.contains(sid) {
+                return false;
+            }
+            let Some(def) = module.structs.get(sid.index()) else {
+                return true;
+            };
+            def.fields.iter().enumerate().all(|(i, f)| {
+                if !module.is_type_linear(&f.ty) {
+                    return true;
+                }
+                let mut next = prefix.to_vec();
+                next.push(StaticProj::Field(i as u32));
+                linear_fields_all_moved(module, &f.ty, moved, &next)
+            })
+        }
+        Type::Tuple(elems) => elems.iter().enumerate().all(|(i, e)| {
+            if !module.is_type_linear(e) {
+                return true;
+            }
+            let mut next = prefix.to_vec();
+            next.push(StaticProj::Field(i as u32));
+            linear_fields_all_moved(module, e, moved, &next)
+        }),
+        Type::Enum(eid) => {
+            if module.linear_enums.contains(eid) {
+                return false;
+            }
+            let Some(def) = module.enums.get(eid.index()) else {
+                return true;
+            };
+            let mut matched_variants = BTreeSet::new();
+            for m in moved {
+                if m.len() > prefix.len() && m[..prefix.len()] == prefix[..] {
+                    if let StaticProj::Downcast(v) = m[prefix.len()] {
+                        matched_variants.insert(v);
+                    }
+                }
+            }
+            if matched_variants.is_empty() {
+                return false;
+            }
+            matched_variants.into_iter().all(|v| {
+                let Some(var) = def.variants.get(v as usize) else {
+                    return false;
+                };
+                var.payload.iter().enumerate().all(|(i, p)| {
+                    if !module.is_type_linear(p) {
+                        return true;
+                    }
+                    let mut next = prefix.to_vec();
+                    next.push(StaticProj::Downcast(v));
+                    next.push(StaticProj::Field(i as u32));
+                    linear_fields_all_moved(module, p, moved, &next)
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn is_valid_unpacked_temp(module: &Module, func: &Function, local: LocalId) -> bool {
+    if local.index() < func.param_count {
+        return false;
+    }
+    if !module
+        .unpacked_linear_temps
+        .get(&func.id)
+        .is_some_and(|set| set.contains(&local))
+    {
+        return false;
+    }
+    let mut defs = 0usize;
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            match stmt {
+                Statement::Assign { place, rvalue, .. } => {
+                    if place.is_plain_local() && place.local == local {
+                        defs += 1;
+                    }
+                    if let Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) = rvalue {
+                        if p.is_plain_local() && p.local == local {
+                            return false;
+                        }
+                    }
+                    if let Rvalue::Borrow { mutable: true, place: bp } = rvalue {
+                        if bp.local == local {
+                            return false;
+                        }
+                    }
+                }
+                Statement::Drop { place, .. } if place.is_plain_local() && place.local == local => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        if let Terminator::Call { dst: Some(d), .. } = &block.terminator {
+            if d.is_plain_local() && d.local == local {
+                defs += 1;
+            }
+        }
+    }
+    defs == 1
+}
+
+pub(crate) fn unpacked_shell_fields_moved(
+    module: &Module,
+    ty: &Type,
+    move_state: MoveStateView<'_>,
+) -> bool {
+    match (ty, move_state) {
+        (Type::Struct(sid), MoveStateView::Init) => module.structs.get(sid.index()).is_some_and(|def| {
+            def.fields.iter().all(|f| !module.is_type_linear(&f.ty))
+        }),
+        (Type::Tuple(elems), MoveStateView::Init) => elems.iter().all(|e| !module.is_type_linear(e)),
+        (Type::Enum(_), MoveStateView::Init) => true,
+        (Type::Struct(sid), MoveStateView::PartialMoved(moved)) => {
+            module.structs.get(sid.index()).is_some_and(|def| {
+                def.fields.iter().enumerate().all(|(i, f)| {
+                    !module.is_type_linear(&f.ty)
+                        || linear_fields_all_moved(module, &f.ty, moved, &[StaticProj::Field(i as u32)])
+                })
+            })
+        }
+        (Type::Tuple(elems), MoveStateView::PartialMoved(moved)) => {
+            elems.iter().enumerate().all(|(i, e)| {
+                !module.is_type_linear(e)
+                    || linear_fields_all_moved(module, e, moved, &[StaticProj::Field(i as u32)])
+            })
+        }
+        (Type::Enum(eid), MoveStateView::PartialMoved(moved)) => {
+            module.enums.get(eid.index()).is_some_and(|def| {
+                let mut touched = BTreeSet::new();
+                for m in moved {
+                    if let Some(StaticProj::Downcast(v)) = m.first() {
+                        touched.insert(*v);
+                    }
+                }
+                touched.into_iter().all(|v| {
+                    def.variants.get(v as usize).is_some_and(|var| {
+                        var.payload.iter().enumerate().all(|(i, p)| {
+                            !module.is_type_linear(p)
+                                || linear_fields_all_moved(
+                                    module,
+                                    p,
+                                    moved,
+                                    &[StaticProj::Downcast(v), StaticProj::Field(i as u32)],
+                                )
+                        })
+                    })
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn check_linear_unconsumed(
+    module: &Module,
+    func: &Function,
+    local: LocalId,
+    move_state: MoveStateView<'_>,
+    span: Span,
+    reason: &str,
+    diags: &mut Vec<MirDiagnostic>,
+) {
+    let ty = &func.locals[local.index()].ty;
+    if !module.is_type_linear(ty) {
+        return;
+    }
+    if let MoveStateView::PartialMoved(moved) = move_state {
+        if linear_fields_all_moved(module, ty, moved, &[]) {
+            return;
+        }
+    }
+    if is_valid_unpacked_temp(module, func, local)
+        && unpacked_shell_fields_moved(module, ty, move_state)
+    {
+        return;
+    }
+    diags.push(
+        MirDiagnostic::error(
+            "E_LINEAR_UNCONSUMED",
+            format!(
+                "`@linear` value `{}` of type {:?} is unconsumed when {reason}",
+                func.locals[local.index()].name, ty
+            ),
+            span,
+        )
+        .with_func(&func.name),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_stmt(
+    module: &Module,
+    func: &Function,
+    b: usize,
+    si: usize,
+    stmt: &Statement,
+    state: &mut FlowState,
+    diags: &mut Vec<MirDiagnostic>,
+    plan: Option<&mut DropPlan>,
+) {
+    let err = |code: &'static str, msg: String, span: Span| {
+        MirDiagnostic::error(code, msg, span).with_func(&func.name)
+    };
+    let span = stmt.span();
+
+    match stmt {
+        Statement::Assign {
+            place,
+            rvalue,
+            span,
+        } => {
+            let destination = (!place.projections.contains(&Projection::Deref))
+                .then(|| loan_path(place, state.indices));
+            // Check RHS reads/moves/borrows first.
+            let mut new_borrows: Vec<ActiveBorrow> = Vec::new();
+            let mut is_alloc = false;
+
+            match rvalue {
+                Rvalue::Use(op)
+                | Rvalue::UnaryOp { operand: op, .. }
+                | Rvalue::Cast { operand: op, .. } => check_operand(module, func, op, state, *span, diags),
+                Rvalue::BinaryOp { lhs, rhs, .. } => {
+                    check_operand(module, func, lhs, state, *span, diags);
+                    check_operand(module, func, rhs, state, *span, diags);
+                }
+                Rvalue::Aggregate { operands, .. } => {
+                    for op in operands {
+                        check_operand(module, func, op, state, *span, diags);
+                    }
+                }
+                Rvalue::SliceOffset { base, sub } => {
+                    check_place_initialized(func, base, state, *span, diags);
+                    check_place_initialized(func, sub, state, *span, diags);
+                }
+                Rvalue::FreezeBuffer { table } => {
+                    check_place_initialized(func, table, state, *span, diags);
+                }
+                Rvalue::BufferView { mutable, table: target }
+                | Rvalue::Borrow { mutable, place: target } => {
+                    check_place_initialized(func, target, state, *span, diags);
+                    check_borrow_exclusivity(func, target, *mutable, None, None, state, *span, diags);
+                    if destination.is_some() {
+                        let is_view = matches!(rvalue, Rvalue::BufferView { .. });
+                        new_borrows.push(ActiveBorrow {
+                            borrower: place.local,
+                            borrower_path: Vec::new(),
+                            target: target.clone(),
+                            mutable: *mutable,
+                            is_view,
+                            range: None,
+                            col_fields: None,
+                            span: *span,
+                        });
+                        // Follow inherited origins to the root owner. The new
+                        // borrow's own mutability determines what access it grants
+                        // through every inherited origin; an ancestor's exclusive
+                        // permission must not turn sibling shared reborrows into
+                        // overlapping writers.
+                        state.inherit_loans(place.local, target, *mutable, is_view, &mut new_borrows);
+                    }
+                }
+                Rvalue::Subslice { place: source, start, end, mutable } => {
+                    check_place_initialized(func, source, state, *span, diags);
+                    check_operand(module, func, start, state, *span, diags);
+                    check_operand(module, func, end, state, *span, diags);
+                    let range = BorrowRange {
+                        start: operand_bound(start, state.indices, state.single_def),
+                        end: operand_bound(end, state.indices, state.single_def),
+                    };
+                    check_borrow_exclusivity(func, source, *mutable, Some(range), None, state, *span, diags);
+                    if destination.is_some() {
+                        let inherited: Vec<_> = state.projected_loans(source).map(|(loan, _)| loan).collect();
+                        // A shared slice is a copyable (pointer, length) header. A
+                        // subrange keeps its original storage loans below. For
+                        // external or static storage there may be no local loan
+                        // at all. Rebinding the header cannot mutate that storage.
+                        let shared_header = !*mutable && matches!(
+                            place_type(module, func, source),
+                            Ok((Type::Slice { mutable: false, .. }, _))
+                        );
+                        if inherited.is_empty() && !shared_header {
+                            new_borrows.push(ActiveBorrow {
+                                borrower: place.local,
+                                borrower_path: Vec::new(),
+                                target: source.clone(),
+                                mutable: *mutable,
+                                is_view: true,
+                                range: Some(range),
+                                col_fields: None,
+                                span: *span,
+                            });
+                        } else {
+                            for loan in inherited {
+                                let sub_range = if loan.range.is_some() {
+                                    loan.range
+                                } else {
+                                    Some(range)
+                                };
+                                new_borrows.push(ActiveBorrow {
+                                    borrower: place.local,
+                                    borrower_path: Vec::new(),
+                                    target: loan.target.clone(),
+                                    mutable: *mutable,
+                                    is_view: true,
+                                    range: sub_range,
+                                    col_fields: loan.col_fields.clone(),
+                                    span: *span,
+                                });
+                            }
+                        }
+                    }
+                }
+                Rvalue::EnumTag(p) => {
+                    check_place_initialized(func, p, state, *span, diags);
+                    check_read_exclusivity(func, p, false, state, *span, diags);
+                }
+                Rvalue::Len(p)
+                | Rvalue::TableLen { table: p }
+                | Rvalue::ColumnsLen { columns: p }
+                | Rvalue::ColumnsCap { columns: p }
+                | Rvalue::ColumnsViewLen { view: p } => {
+                    check_place_initialized(func, p, state, *span, diags);
+                    check_read_exclusivity(func, p, true, state, *span, diags);
+                }
+                Rvalue::ReadGlobal(_) | Rvalue::StaticBytes(_) => {}
+                Rvalue::TableNew { capacity, .. } => {
+                    check_operand(module, func, capacity, state, *span, diags);
+                }
+                Rvalue::TableContains { table, handle }
+                | Rvalue::TableGet { table, handle } => {
+                    check_place_initialized(func, table, state, *span, diags);
+                    check_read_exclusivity(func, table, false, state, *span, diags);
+                    check_operand(module, func, handle, state, *span, diags);
+                }
+                Rvalue::TableGetMut { table, handle } => {
+                    check_place_initialized(func, table, state, *span, diags);
+                    check_operand(module, func, handle, state, *span, diags);
+                    check_borrow_exclusivity(func, table, true, None, None, state, *span, diags);
+                    if destination.is_some() {
+                        new_borrows.push(ActiveBorrow {
+                            borrower: place.local,
+                            borrower_path: Vec::new(),
+                            target: table.clone(),
+                            mutable: true,
+                            is_view: false,
+                            range: None,
+                            col_fields: None,
+                            span: *span,
+                        });
+                        state.inherit_loans(place.local, table, true, false, &mut new_borrows);
+                    }
+                }
+                Rvalue::TableInsert { table, value }
+                | Rvalue::TableTryInsert { table, value, .. } => {
+                    check_place_initialized(func, table, state, *span, diags);
+                    check_write_exclusivity(func, table, state, *span, diags);
+                    check_operand(module, func, value, state, *span, diags);
+                }
+                Rvalue::TableGetAt { table, dense_index }
+                | Rvalue::TableHandleAt { table, dense_index }
+                | Rvalue::ColumnsGetAt { columns: table, index: dense_index } => {
+                    check_place_initialized(func, table, state, *span, diags);
+                    check_read_exclusivity(func, table, false, state, *span, diags);
+                    check_operand(module, func, dense_index, state, *span, diags);
+                }
+                Rvalue::ColumnsNew { capacity, .. } => {
+                    check_operand(module, func, capacity, state, *span, diags);
+                }
+                Rvalue::ColumnsTryPush { columns, value, .. } => {
+                    check_place_initialized(func, columns, state, *span, diags);
+                    check_write_exclusivity(func, columns, state, *span, diags);
+                    check_operand(module, func, value, state, *span, diags);
+                }
+                Rvalue::ColumnsProject { columns, fields, mutable } => {
+                    check_place_initialized(func, columns, state, *span, diags);
+                    check_borrow_exclusivity(
+                        func,
+                        columns,
+                        *mutable,
+                        None,
+                        Some(fields.as_slice()),
+                        state,
+                        *span,
+                        diags,
+                    );
+                    if destination.is_some() {
+                        new_borrows.push(ActiveBorrow {
+                            borrower: place.local,
+                            borrower_path: Vec::new(),
+                            target: columns.clone(),
+                            mutable: *mutable,
+                            is_view: true,
+                            range: None,
+                            col_fields: Some(fields.clone()),
+                            span: *span,
+                        });
+                        state.inherit_loans(place.local, columns, *mutable, true, &mut new_borrows);
+                    }
+                }
+                Rvalue::ColumnsViewField { view, field_pos } => {
+                    check_place_initialized(func, view, state, *span, diags);
+                    if destination.is_some() {
+                        if let Ok((Type::ColumnsView { mutable, fields, .. }, _)) = place_type(module, func, view) {
+                            if let Some(&fi) = fields.get(*field_pos as usize) {
+                                let loans = state.borrows_for(view.local).to_vec();
+                                for loan in loans {
+                                    new_borrows.push(ActiveBorrow {
+                                        borrower: place.local,
+                                        borrower_path: Vec::new(),
+                                        target: loan.target,
+                                        mutable,
+                                        is_view: true,
+                                        range: loan.range,
+                                        col_fields: Some(vec![fi]),
+                                        span: *span,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                Rvalue::TableIntoColumns { table: src }
+                | Rvalue::ColumnsIntoTable { columns: src, .. } => {
+                    check_operand(module, func, &Operand::Move(src.clone()), state, *span, diags);
+                }
+                Rvalue::Alloc { count, .. } => {
+                    check_operand(module, func, count, state, *span, diags);
+                    is_alloc = true;
+                }
+            }
+
+            // Keep the owner live through copies, aggregates, and narrower windows of a
+            // borrowed buffer, preserving per-field paths so disjoint tuple/enum halves stay distinct.
+            // Values whose types contain no reference or slice carry no borrow.
+            if destination.is_some()
+                && !state.borrows.is_empty()
+                && matches!(rvalue, Rvalue::Use(_) | Rvalue::Aggregate { .. })
+                && place_type(module, func, place)
+                    .is_ok_and(|(ty, _)| can_hold_borrow(module, &ty, &mut BTreeSet::new()))
+            {
+                match rvalue {
+                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) => {
+                        for (loan, suffix) in state.projected_loans(src) {
+                            let next = ActiveBorrow {
+                                borrower: place.local,
+                                borrower_path: suffix.to_vec(),
+                                ..loan.clone()
+                            };
+                            if !new_borrows.contains(&next) {
+                                new_borrows.push(next);
+                            }
+                        }
+                    }
+                    Rvalue::Aggregate { kind, operands } => {
+                        let variant = match kind {
+                            crate::ir::AggregateKind::Enum { variant, .. } => Some(*variant),
+                            _ => None,
+                        };
+                        for (field_idx, op) in operands.iter().enumerate() {
+                            let (Operand::Copy(src) | Operand::Move(src)) = op else {
+                                continue;
+                            };
+                            for (loan, suffix) in state.projected_loans(src) {
+                                let mut path = Vec::new();
+                                if let Some(v) = variant {
+                                    path.push(StaticProj::Downcast(v));
+                                }
+                                path.push(match kind {
+                                    crate::ir::AggregateKind::Array(_) => StaticProj::Element(field_idx as u32),
+                                    _ => StaticProj::Field(field_idx as u32),
+                                });
+                                path.extend_from_slice(suffix);
+                                let next = ActiveBorrow {
+                                    borrower: place.local,
+                                    borrower_path: path,
+                                    ..loan.clone()
+                                };
+                                if !new_borrows.contains(&next) {
+                                    new_borrows.push(next);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            state.record_sources(&new_borrows);
+            // Now update LHS.
+            if place.is_plain_local() {
+                let l_idx = place.local.index();
+                if module.has_linear_types() && state.moves.owns_storage(l_idx) {
+                    check_linear_unconsumed(
+                        module,
+                        func,
+                        place.local,
+                        state.moves.get(l_idx),
+                        *span,
+                        "overwritten by assignment",
+                        diags,
+                    );
+                }
+                // Overwriting a previously initialized owning local drops the old value deterministically.
+                let needs_drop = module.type_needs_drop(&func.locals[l_idx].ty)
+                    || state.heap_allocs.contains(&place.local);
+                if needs_drop && state.moves.owns_storage(l_idx) {
+                    if let Some(p) = plan {
+                        let mut reads_self = false;
+                        visit_stmt_uses_and_def(stmt, |pl| {
+                            reads_self |= place_mentions_local(pl, place.local);
+                        });
+                        let stage = reads_self.then(|| func.locals[l_idx].ty.clone());
+                        p.before_stmt.insert((b, si), (place.clone(), stage));
+                    }
+                }
+                // Ending previous borrow held by `place.local`.
+                state.remove_borrow(place.local);
+                // Reassigning a bound local widens any live borrow range that referenced its old value.
+                invalidate_bound_local(state, place.local);
+                // Reject writing to a plain local that is currently borrowed by another live ref.
+                check_write_exclusivity(func, place, state, *span, diags);
+                state.moves.set_init(l_idx);
+                if is_alloc {
+                    state.set_heap_alloc(place.local);
+                } else {
+                    state.remove_heap_alloc(place.local);
+                }
+                state.set_borrows(place.local, new_borrows);
+            } else {
+                // Writing through a field/index/deref projection.
+                // Note: writing through `*r = ...` where `r` is a mutable Ref borrows `r` itself,
+                // not conflicting with `r`'s own target borrow!
+                check_write_exclusivity(func, place, state, *span, diags);
+                // Overwriting an owned field must also destroy its old contents.
+                // An earlier move cleared the slot, so cleanup is safe on either
+                // side of a join where only one predecessor moved the field.
+                if let Some(p) = plan {
+                    let already_dropped = si > 0 && matches!(
+                        &func.blocks[b].stmts[si - 1],
+                        Statement::Drop { place: prev, .. } if prev == place
+                    );
+                    if state.moves.owns_storage(place.local.index()) && !already_dropped {
+                        if let Ok((ty, _)) = place_type(module, func, place) {
+                            if module.type_needs_drop(&ty) {
+                                let stage = match rvalue {
+                                    Rvalue::Use(Operand::Move(src)) if src.is_plain_local() && src.local != place.local => None,
+                                    _ => Some(ty),
+                                };
+                                p.before_stmt.insert((b, si), (place.clone(), stage));
+                            }
+                        }
+                    }
+                }
+                // Re-initializing a moved static projection restores it if PartialMoved.
+                if module.has_linear_types() && state.moves.owns_storage(place.local.index()) {
+                    if let Ok((ty, _)) = place_type(module, func, place) {
+                        if module.is_type_linear(&ty) {
+                            let path_moved = static_proj_path(&place.projections).is_some_and(|written| {
+                                matches!(state.moves.get(place.local.index()), MoveStateView::PartialMoved(set)
+                                    if set.iter().any(|m| m.len() <= written.len() && written[..m.len()] == m[..]))
+                            });
+                            if !path_moved {
+                                diags.push(
+                                    MirDiagnostic::error(
+                                        "E_LINEAR_UNCONSUMED",
+                                        format!(
+                                            "`@linear` value at `{}` overwritten without being consumed",
+                                            func.locals[place.local.index()].name
+                                        ),
+                                        *span,
+                                    )
+                                    .with_func(&func.name),
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(written) = destination {
+                    state.write_loans(place.local, &written, new_borrows);
+                }
+                if let Some(written) = static_proj_path(&place.projections) {
+                    state.moves.restore_partial_move(place.local.index(), &written);
+                }
+            }
+        }
+        Statement::WriteGlobal { value, span, .. } => {
+            check_operand(module, func, value, state, *span, diags);
+        }
+        Statement::TableReserve {
+            table,
+            additional,
+            span,
+        } => {
+            check_place_initialized(func, table, state, *span, diags);
+            check_write_exclusivity(func, table, state, *span, diags);
+            check_operand(module, func, additional, state, *span, diags);
+        }
+        Statement::TableSet {
+            table,
+            handle,
+            value,
+            span,
+        } => {
+            check_place_initialized(func, table, state, *span, diags);
+            check_write_exclusivity(func, table, state, *span, diags);
+            check_operand(module, func, handle, state, *span, diags);
+            check_operand(module, func, value, state, *span, diags);
+        }
+        Statement::TableSetAt {
+            table,
+            dense_index,
+            value,
+            span,
+        } => {
+            check_place_initialized(func, table, state, *span, diags);
+            check_write_exclusivity(func, table, state, *span, diags);
+            check_operand(module, func, dense_index, state, *span, diags);
+            check_operand(module, func, value, state, *span, diags);
+        }
+        Statement::TableRemove {
+            table,
+            handle,
+            dst,
+            span,
+        }
+        | Statement::TableSwapRemove {
+            table,
+            handle,
+            dst,
+            span,
+        } => {
+            check_place_initialized(func, table, state, *span, diags);
+            check_write_exclusivity(func, table, state, *span, diags);
+            check_operand(module, func, handle, state, *span, diags);
+            if let Some(d) = dst {
+                if d.is_plain_local() {
+                    invalidate_bound_local(state, d.local);
+                    state.moves.set_init(d.local.index());
+                }
+            }
+        }
+        Statement::TableRetainMut {
+            table,
+            extra_args,
+            span,
+            ..
+        }
+        | Statement::ColumnsRetainMut {
+            columns: table,
+            extra_args,
+            span,
+            ..
+        }
+        | Statement::TableForEachPairMut {
+            table,
+            extra_args,
+            span,
+            ..
+        } => {
+            check_place_initialized(func, table, state, *span, diags);
+            check_write_exclusivity(func, table, state, *span, diags);
+            for ea in extra_args {
+                check_operand(module, func, ea, state, *span, diags);
+                let mut ps = Vec::new();
+                operand_places(ea, &mut ps);
+                for p in ps {
+                    let loans = state.borrows_for(p.local);
+                    if !loans.is_empty() {
+                        for brw in loans {
+                            if state.conflicts(&brw.target, table) {
+                                diags.push(err(
+                                    "E_ALIAS_CONFLICT",
+                                    format!(
+                                        "table callback extra arg `{}` aliases exclusively borrowed table",
+                                        func.locals[p.local.index()].name
+                                    ),
+                                    *span,
+                                ));
+                            }
+                        }
+                    } else if state.conflicts(&p, table) {
+                        diags.push(err(
+                            "E_ALIAS_CONFLICT",
+                            "table callback extra arg aliases exclusively borrowed table".to_string(),
+                            *span,
+                        ));
+                    }
+                }
+            }
+        }
+        Statement::ColumnsReserve { columns, additional, span } => {
+            check_place_initialized(func, columns, state, *span, diags);
+            check_write_exclusivity(func, columns, state, *span, diags);
+            check_operand(module, func, additional, state, *span, diags);
+        }
+        Statement::ColumnsClear { columns, span } => {
+            check_place_initialized(func, columns, state, *span, diags);
+            check_write_exclusivity(func, columns, state, *span, diags);
+        }
+        Statement::ColumnsPush { columns, value, span } => {
+            check_place_initialized(func, columns, state, *span, diags);
+            check_write_exclusivity(func, columns, state, *span, diags);
+            check_operand(module, func, value, state, *span, diags);
+        }
+        Statement::ColumnsSetAt { columns, index, value, span } => {
+            check_place_initialized(func, columns, state, *span, diags);
+            check_write_exclusivity(func, columns, state, *span, diags);
+            check_operand(module, func, index, state, *span, diags);
+            check_operand(module, func, value, state, *span, diags);
+        }
+        Statement::ColumnsPop { columns, dst, span } => {
+            check_place_initialized(func, columns, state, *span, diags);
+            check_write_exclusivity(func, columns, state, *span, diags);
+            if let Some(d) = dst {
+                if d.is_plain_local() {
+                    invalidate_bound_local(state, d.local);
+                    state.moves.set_init(d.local.index());
+                }
+            }
+        }
+        Statement::ColumnsRemove { columns, index, dst, span }
+        | Statement::ColumnsSwapRemove { columns, index, dst, span } => {
+            check_place_initialized(func, columns, state, *span, diags);
+            check_write_exclusivity(func, columns, state, *span, diags);
+            check_operand(module, func, index, state, *span, diags);
+            if let Some(d) = dst {
+                if d.is_plain_local() {
+                    invalidate_bound_local(state, d.local);
+                    state.moves.set_init(d.local.index());
+                }
+            }
+        }
+        Statement::ColumnsWithAt {
+            columns,
+            index,
+            mutable,
+            extra_args,
+            dst,
+            span,
+            ..
+        } => {
+            check_place_initialized(func, columns, state, *span, diags);
+            if *mutable {
+                check_write_exclusivity(func, columns, state, *span, diags);
+            }
+            check_operand(module, func, index, state, *span, diags);
+            for ea in extra_args {
+                check_operand(module, func, ea, state, *span, diags);
+                if *mutable {
+                    let mut ps = Vec::new();
+                    operand_places(ea, &mut ps);
+                    for p in ps {
+                        let loans = state.borrows_for(p.local);
+                        if !loans.is_empty() {
+                            for brw in loans {
+                                if state.conflicts(&brw.target, columns) {
+                                    diags.push(err(
+                                        "E_ALIAS_CONFLICT",
+                                        format!(
+                                            "columns callback extra arg `{}` aliases exclusively borrowed columns",
+                                            func.locals[p.local.index()].name
+                                        ),
+                                        *span,
+                                    ));
+                                }
+                            }
+                        } else if state.conflicts(&p, columns) {
+                            diags.push(err(
+                                "E_ALIAS_CONFLICT",
+                                "columns callback extra arg aliases exclusively borrowed columns".to_string(),
+                                *span,
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(d) = dst {
+                if d.is_plain_local() {
+                    invalidate_bound_local(state, d.local);
+                    state.moves.set_init(d.local.index());
+                }
+            }
+        }
+        Statement::Swap { a, b, span } => {
+            check_place_initialized(func, a, state, *span, diags);
+            check_place_initialized(func, b, state, *span, diags);
+            check_write_exclusivity(func, a, state, *span, diags);
+            check_write_exclusivity(func, b, state, *span, diags);
+            if (a.projections.contains(&Projection::Deref) || b.projections.contains(&Projection::Deref))
+                && place_type(module, func, a).is_ok_and(|(ty, _)| can_hold_borrow(module, &ty, &mut BTreeSet::new()))
+            {
+                diags.push(err("E_ALIAS_CONFLICT", "cannot exchange borrowed views through an inout parameter".into(), *span));
+                return;
+            }
+            if !a.projections.contains(&Projection::Deref) && !b.projections.contains(&Projection::Deref) {
+                // Both sides must snapshot the original loans before either side changes.
+                let contents = |place: &Place| {
+                    state.projected_loans(place)
+                        .filter(|(loan, _)| loan.borrower_path.len() >= place.projections.len())
+                        .map(|(loan, suffix)| ActiveBorrow {
+                            borrower_path: suffix.to_vec(),
+                            ..loan.clone()
+                        })
+                        .collect()
+                };
+                let left = contents(a);
+                let right = contents(b);
+                state.write_loans(a.local, &loan_path(a, state.indices), right);
+                state.write_loans(b.local, &loan_path(b, state.indices), left);
+            }
+        }
+        Statement::TablePairMut {
+            table,
+            handle_a,
+            handle_b,
+            extra_args,
+            span,
+            ..
+        } => {
+            check_place_initialized(func, table, state, *span, diags);
+            check_write_exclusivity(func, table, state, *span, diags);
+            check_operand(module, func, handle_a, state, *span, diags);
+            check_operand(module, func, handle_b, state, *span, diags);
+            for ea in extra_args {
+                check_operand(module, func, ea, state, *span, diags);
+                let mut ps = Vec::new();
+                operand_places(ea, &mut ps);
+                for p in ps {
+                    let loans = state.borrows_for(p.local);
+                    if !loans.is_empty() {
+                        for brw in loans {
+                            if state.conflicts(&brw.target, table) {
+                                diags.push(err(
+                                    "E_ALIAS_CONFLICT",
+                                    format!(
+                                        "table pair_mut extra arg `{}` aliases exclusively borrowed table",
+                                        func.locals[p.local.index()].name
+                                    ),
+                                    *span,
+                                ));
+                            }
+                        }
+                    } else if state.conflicts(&p, table) {
+                        diags.push(err(
+                            "E_ALIAS_CONFLICT",
+                            "table pair_mut extra arg aliases exclusively borrowed table".to_string(),
+                            *span,
+                        ));
+                    }
+                }
+            }
+        }
+        Statement::CapabilityCall {
+            args, dst, span, ..
+        } => {
+            for a in args {
+                check_operand(module, func, a, state, *span, diags);
+            }
+            check_call_arg_aliasing(func, args, state, *span, diags);
+            if let Some(d) = dst {
+                if d.is_plain_local() {
+                    invalidate_bound_local(state, d.local);
+                    state.moves.set_init(d.local.index());
+                }
+            }
+        }
+        Statement::Print { value, span, .. } => {
+            if let Some(v) = value {
+                check_operand(module, func, v, state, *span, diags);
+            }
+        }
+        Statement::Drop { place, span } => {
+            if place.is_plain_local() {
+                if module.has_linear_types() && state.moves.owns_storage(place.local.index()) {
+                    check_linear_unconsumed(
+                        module,
+                        func,
+                        place.local,
+                        state.moves.get(place.local.index()),
+                        *span,
+                        "dropped implicitly",
+                        diags,
+                    );
+                }
+                check_write_exclusivity(func, place, state, *span, diags);
+                invalidate_bound_local(state, place.local);
+                state.moves.set_moved(place.local.index());
+                state.remove_borrow(place.local);
+                state.remove_heap_alloc(place.local);
+            }
+        }
+        Statement::StorageLive { local, .. } => {
+            invalidate_bound_local(state, *local);
+            state.moves.set_uninit(local.index());
+            state.remove_borrow(*local);
+            state.remove_heap_alloc(*local);
+        }
+        Statement::StorageDead { local, span } => {
+            let l_idx = local.index();
+            if module.has_linear_types() && state.moves.owns_storage(l_idx) {
+                check_linear_unconsumed(
+                    module,
+                    func,
+                    *local,
+                    state.moves.get(l_idx),
+                    *span,
+                    "dropped at StorageDead",
+                    diags,
+                );
+            }
+            let needs_drop =
+                module.type_needs_drop(&func.locals[l_idx].ty) || state.heap_allocs.contains(local);
+            if needs_drop && state.moves.owns_storage(l_idx) {
+                if let Some(p) = plan {
+                    p.before_stmt.insert((b, si), (Place::local(*local), None));
+                }
+            }
+            invalidate_bound_local(state, *local);
+            state.moves.set_uninit(l_idx);
+            state.remove_borrow(*local);
+            state.remove_heap_alloc(*local);
+        }
+        Statement::Assert { cond, span, .. } => {
+            check_operand(module, func, cond, state, *span, diags);
+        }
+        Statement::Nop { .. } => {}
+    }
+    let _ = span;
+}

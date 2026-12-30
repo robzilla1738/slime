@@ -1,0 +1,41 @@
+//! Item lowering, registration and symbol resolution.
+
+use crate::forms::prelude::*;
+
+mod constants;
+mod functions;
+mod lower;
+mod registration;
+mod symbols;
+
+pub(super) fn apply_where_clause(generics: &mut [HirGenericParam], where_clause: Option<&slime_syntax::ast::WhereClause>) {
+    let Some(wc) = where_clause else {
+        return;
+    };
+    for pred in &wc.predicates {
+        let slime_syntax::ast::WherePredicate::TypeBound { ty, bounds, .. } = pred else {
+            continue;
+        };
+        let TypeKind::Path(p) = &ty.kind else {
+            continue;
+        };
+        let Some(tp_name) = p.segments.last().filter(|_| p.segments.len() == 1).map(|s| &s.ident.name) else {
+            continue;
+        };
+        let Some(gp) = generics
+            .iter_mut()
+            .find(|g| !g.is_const && &g.name == tp_name)
+        else {
+            continue;
+        };
+        for bound in bounds {
+            if let TypeKind::Path(bp) = &bound.kind {
+                if let Some(seg) = bp.segments.last() {
+                    if !gp.bounds.contains(&seg.ident.name) {
+                        gp.bounds.push(seg.ident.name.clone());
+                    }
+                }
+            }
+        }
+    }
+}
