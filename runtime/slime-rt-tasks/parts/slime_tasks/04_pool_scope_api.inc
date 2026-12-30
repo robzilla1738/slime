@@ -1,10 +1,13 @@
 
-#if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__))
-static st_mutex_t g_io_pools_mu =
+#if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__) || defined(_WIN32))
 #ifdef _WIN32
-    {0};
+static SRWLOCK g_io_pools_mu = SRWLOCK_INIT;
+static void st_io_pools_lock(void) { AcquireSRWLockExclusive(&g_io_pools_mu); }
+static void st_io_pools_unlock(void) { ReleaseSRWLockExclusive(&g_io_pools_mu); }
 #else
-    PTHREAD_MUTEX_INITIALIZER;
+static st_mutex_t g_io_pools_mu = PTHREAD_MUTEX_INITIALIZER;
+static void st_io_pools_lock(void) { st_mutex_lock(&g_io_pools_mu); }
+static void st_io_pools_unlock(void) { st_mutex_unlock(&g_io_pools_mu); }
 #endif
 static slime_task_pool_t *g_io_pools_head = NULL;
 
@@ -14,30 +17,35 @@ static int st_parse_env_io_driver(void) {
     if (strcmp(raw, "io_uring") == 0) return SLIME_IO_DRIVER_IO_URING;
     if (strcmp(raw, "epoll") == 0) return SLIME_IO_DRIVER_EPOLL;
     if (strcmp(raw, "kqueue") == 0) return SLIME_IO_DRIVER_KQUEUE;
-    if (strcmp(raw, "poll") == 0) return SLIME_IO_DRIVER_POLL;
+    if (strcmp(raw, "poll") == 0 || strcmp(raw, "wsapoll") == 0) return SLIME_IO_DRIVER_POLL;
     if (strcmp(raw, "iocp") == 0) return SLIME_IO_DRIVER_IOCP;
     return SLIME_IO_DRIVER_AUTO;
 }
 
 static void st_io_pool_register(slime_task_pool_t *pool) {
-    st_mutex_lock(&g_io_pools_mu);
+    st_io_pools_lock();
     pool->pool_next = g_io_pools_head;
     if (g_io_pools_head) g_io_pools_head->pool_prev = pool;
     g_io_pools_head = pool;
-    st_mutex_unlock(&g_io_pools_mu);
+    st_io_pools_unlock();
 }
 
 static void st_io_pool_unregister(slime_task_pool_t *pool) {
-    st_mutex_lock(&g_io_pools_mu);
+    st_io_pools_lock();
     if (pool->pool_prev) pool->pool_prev->pool_next = pool->pool_next;
     else if (g_io_pools_head == pool) g_io_pools_head = pool->pool_next;
     if (pool->pool_next) pool->pool_next->pool_prev = pool->pool_prev;
     pool->pool_prev = NULL;
     pool->pool_next = NULL;
-    st_mutex_unlock(&g_io_pools_mu);
+    st_io_pools_unlock();
 }
 
+#ifdef _WIN32
+static void st_win_io_stop(slime_task_pool_t *pool);
+static void st_win_io_destroy(slime_task_pool_t *pool);
+#else
 static void st_io_uring_destroy(slime_task_pool_t *pool);
+#endif
 #endif
 
 static void st_blocking_pool_shutdown(slime_task_pool_t *pool);
@@ -77,10 +85,25 @@ slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, v
     if (!pool->deterministic) {
         st_io_pool_register(pool);
     }
+#elif ST_HAS_FIBERS && defined(_WIN32)
+    st_mutex_init(&pool->io_mu);
+    pool->io_driver = st_parse_env_io_driver();
+    pool->iocp = NULL;
+    pool->poll_wake_rd = INVALID_SOCKET;
+    pool->poll_wake_wr = INVALID_SOCKET;
+    pool->aux_wake_rd = INVALID_SOCKET;
+    pool->aux_wake_wr = INVALID_SOCKET;
+    pool->next_poll_wait_id = 1;
+    atomic_init(&pool->reactor_wake_count, 0);
+    atomic_init(&pool->last_wake_latency_ns, 0);
+    atomic_init(&pool->max_wake_latency_ns, 0);
+    if (!pool->deterministic) {
+        st_io_pool_register(pool);
+    }
 #endif
     pool->queues = (st_queue_t *)calloc(pool->num_workers, sizeof(st_queue_t));
     if (!pool->queues) {
-#if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__))
+#if ST_HAS_FIBERS && (defined(__APPLE__) || defined(__linux__) || defined(_WIN32))
         if (!pool->deterministic) st_io_pool_unregister(pool);
         st_mutex_destroy(&pool->io_mu);
 #endif
@@ -161,6 +184,9 @@ void slime_task_pool_destroy(slime_task_pool_t *pool) {
         io_interrupt(pool->io_wake_wr);
         st_thread_join(pool->io_thread);
     }
+#elif ST_HAS_FIBERS && defined(_WIN32)
+    if (!pool->deterministic) st_io_pool_unregister(pool);
+    st_win_io_stop(pool);
 #endif
     st_blocking_pool_shutdown(pool);
     if (pool->workers) {
@@ -177,6 +203,9 @@ void slime_task_pool_destroy(slime_task_pool_t *pool) {
     if (pool->io_timer_fd >= 0) close(pool->io_timer_fd);
     free(pool->io_slots);
     free(pool->io_timers);
+    st_mutex_destroy(&pool->io_mu);
+#elif ST_HAS_FIBERS && defined(_WIN32)
+    st_win_io_destroy(pool);
     st_mutex_destroy(&pool->io_mu);
 #endif
     st_cond_destroy(&pool->blk_cv);

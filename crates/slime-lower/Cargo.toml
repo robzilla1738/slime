@@ -14,12 +14,12 @@ slime-hir = { path = "../slime-hir" }
 slime-interop = { path = "../slime-interop" }
 slime-mir = { path = "../slime-mir" }
 slime-syntax = { path = "../slime-syntax" }
+slime-vm = { path = "../slime-vm" }
 
 [dev-dependencies]
 slime-cranelift = { path = "../slime-cranelift" }
 slime-llvm = { path = "../slime-llvm" }
 slime-replay = { path = "../slime-replay" }
-slime-vm = { path = "../slime-vm" }
 
 [lints]
 workspace = true

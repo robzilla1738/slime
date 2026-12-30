@@ -58,6 +58,45 @@ pub struct ForallParam {
     pub ty: ForallType,
 }
 
+/// Origin map entry linking a compile-time expansion or evaluation back to its declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComptimeOrigin {
+    /// Kind (`"comptime_for"`, `"comptime_block"`, `"derive"`).
+    pub kind: String,
+    /// Human-readable name (e.g. derive name or reflected type name).
+    pub name: String,
+    /// Target type name if applicable.
+    pub target: Option<String>,
+    /// Declaration span blamed for diagnostics.
+    pub decl_span: Span,
+    /// Generated/unrolled span in expanded or lowered source.
+    pub expanded_span: Span,
+    /// Nesting/expansion depth when produced.
+    pub depth: u32,
+    /// Evaluation steps consumed (VM steps or unrolled descriptors).
+    pub steps: u64,
+    /// Estimated peak memory bytes consumed.
+    pub memory_bytes: u64,
+    /// Output size in bytes (expanded source or materialized static bytes).
+    pub output_bytes: u64,
+    /// Content-addressed cache key hex prefix.
+    pub cache_key: String,
+    /// Whether this entry reused a cached result.
+    pub cache_hit: bool,
+}
+
+/// Aggregated compile-time evaluation and expansion counters for a module.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComptimeStats {
+    pub evaluations: u64,
+    pub cache_hits: u64,
+    pub total_steps: u64,
+    pub peak_memory_bytes: u64,
+    pub max_depth: u32,
+    pub total_output_bytes: u64,
+    pub expanded_items: u64,
+}
+
 /// A typed CFG MIR module.
 #[derive(Clone, Debug)]
 pub struct Module {
@@ -122,6 +161,10 @@ pub struct Module {
     pub vtables: Vec<VtableDef>,
     /// Foreign `extern "c"` declarations callable across VM, Cranelift JIT, and native LLVM.
     pub extern_fns: Vec<ExternFnDef>,
+    /// Compile-time origin entries mapping generated/unrolled code to declarations.
+    pub comptime_origins: Vec<ComptimeOrigin>,
+    /// Aggregated compile-time evaluation and expansion metrics.
+    pub comptime_stats: ComptimeStats,
 }
 
 impl Module {
@@ -174,6 +217,8 @@ impl Module {
             fat_ptr_structs: Default::default(),
             vtables: Vec::new(),
             extern_fns: Vec::new(),
+            comptime_origins: Vec::new(),
+            comptime_stats: ComptimeStats::default(),
         }
     }
 

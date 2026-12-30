@@ -923,6 +923,17 @@ impl Checker<'_> {
                 kind,
                 body,
             } => {
+                if *kind == slime_syntax::ast::ReflectKind::Block {
+                    let bty = self.check_block(body, expected);
+                    if matches!(self.tctx.resolve(&bty), Ty::ComptimeField | Ty::ComptimeVariant) {
+                        self.diagnostics.push(
+                            Diagnostic::error("comptime field/variant descriptor cannot escape block")
+                                .with_code("E0313")
+                                .with_primary(expr.span, "descriptor is compile-time only"),
+                        );
+                    }
+                    return bty;
+                }
                 let (target_ty, reflected_parent) = match (&kind, &target.kind) {
                     (
                         slime_syntax::ast::ReflectKind::Fields,
@@ -996,6 +1007,7 @@ impl Checker<'_> {
                         let attr = match k {
                             slime_syntax::ast::ReflectKind::Fields => "fields",
                             slime_syntax::ast::ReflectKind::Variants => "variants",
+                            slime_syntax::ast::ReflectKind::Block => unreachable!(),
                         };
                         self.diagnostics.push(
                             Diagnostic::error(format!(
@@ -1008,6 +1020,7 @@ impl Checker<'_> {
                         match k {
                             slime_syntax::ast::ReflectKind::Fields => Ty::ComptimeField,
                             slime_syntax::ast::ReflectKind::Variants => Ty::ComptimeVariant,
+                            slime_syntax::ast::ReflectKind::Block => unreachable!(),
                         }
                     }
                 };
