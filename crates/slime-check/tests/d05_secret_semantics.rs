@@ -338,3 +338,160 @@ fn d05_refuses_secret_recording_and_io_sinks() {
         assert_has_code(label, "E0338", src);
     }
 }
+
+#[test]
+fn d05_adversarial_bypasses_and_field_precision() {
+    // Field sensitivity: writing a secret into one struct field keeps sibling public field usable,
+    // while reading/comparing the secret field or recording the whole struct is refused.
+    assert_ok(
+        r#"
+struct Packet { secret_byte: u8, pub_len: usize }
+pub fn f(s: Secret<u8>) -> usize {
+    let mut p = Packet { secret_byte: 0u8, pub_len: 4usize }
+    p.secret_byte = s.expose_secret()
+    if p.pub_len == 4usize { p.pub_len } else { 0usize }
+}
+"#,
+    );
+    assert_has_code(
+        "field_secret_eq",
+        "E0335",
+        r#"
+struct Packet { secret_byte: u8, pub_len: usize }
+pub fn f(s: Secret<u8>) -> bool {
+    let mut p = Packet { secret_byte: 0u8, pub_len: 4usize }
+    p.secret_byte = s.expose_secret()
+    p.secret_byte == 0u8
+}
+"#,
+    );
+    assert_has_code(
+        "field_secret_record",
+        "E0338",
+        r#"
+capability Record { fn emit(x: Packet) }
+struct Packet { secret_byte: u8, pub_len: usize }
+pub fn f(s: Secret<u8>) uses { Record } {
+    let mut p = Packet { secret_byte: 0u8, pub_len: 4usize }
+    p.secret_byte = s.expose_secret()
+    Record.emit(p)
+}
+"#,
+    );
+
+    // Element-only slice taint MUST still catch a callee that inspects buf[0].
+    assert_has_code(
+        "elem_only_slice_branch",
+        "E0335",
+        r#"
+fn leaky(buf: [u8]) -> u8 { if buf[0usize] == 0u8 { 1u8 } else { 2u8 } }
+pub fn f(s: Secret<u8>) -> u8 {
+    let mut buf: [u8; 4] = [0u8; 4]
+    buf[0usize] = s.expose_secret()
+    leaky(buf.as_slice())
+}
+"#,
+    );
+
+    // Function creating and returning an exposed secret propagates DIRECT taint.
+    assert_has_code(
+        "created_secret_return_eq",
+        "E0335",
+        "fn leak() -> u8 { Secret.new(7u8).expose_secret() }\npub fn f() -> bool { leak() == 7u8 }",
+    );
+
+    // Mut slice writeback taint propagates to caller reads.
+    assert_has_code(
+        "mut_slice_writeback",
+        "E0335",
+        r#"
+fn write_sec(mut out: [u8], s: Secret<u8>) { out[0usize] = s.expose_secret() }
+pub fn f(s: Secret<u8>) -> bool {
+    let mut buf: [u8; 4] = [0u8; 4]
+    write_sec(mut buf[0usize..4usize], s)
+    buf[0usize] == 1u8
+}
+"#,
+    );
+
+    // Secret string length and early-exit search methods are refused.
+    assert_has_code(
+        "secret_str_len",
+        "E0335",
+        "pub fn f(s: Secret<str>) -> bool { s.expose_secret().len() == 8usize }",
+    );
+    assert_has_code(
+        "secret_str_starts_with",
+        "E0335",
+        "pub fn f(s: Secret<str>) -> bool { s.expose_secret().starts_with(\"sk_\") }",
+    );
+
+    // Unused closure capturing secret with branch is refused immediately.
+    assert_has_code(
+        "unused_closure_leak",
+        "E0336",
+        "pub fn f(s: Secret<bool>) { let _c = || { if s.expose_secret() { 1i32 } else { 0i32 } } }",
+    );
+
+    // Unchecked indirect function pointer call with secret argument is refused.
+    assert_has_code(
+        "indirect_fn_ptr_secret",
+        "E0336",
+        "pub fn f(cb: fn(u8) -> u8, s: Secret<u8>) -> u8 { cb(s.expose_secret()) }",
+    );
+
+    // Variable-time scalar methods wrapping_div and rotate_left with secret shift.
+    assert_has_code(
+        "wrapping_div_secret",
+        "E0336",
+        "pub fn f(a: u64, d: Secret<u64>) -> u64 { a.wrapping_div(d.expose_secret()) }",
+    );
+    assert_has_code(
+        "rotate_left_secret_amt",
+        "E0336",
+        "pub fn f(a: u64, sh: Secret<u32>) -> u64 { a.rotate_left(sh.expose_secret()) }",
+    );
+
+    // Loop-carried backward taint.
+    assert_has_code(
+        "loop_carried_taint",
+        "E0335",
+        r#"
+pub fn f(s: Secret<u8>) -> u8 {
+    let mut x = 0u8
+    for _ in 0usize..2usize {
+        if x == 1u8 { return 1u8 }
+        x = s.expose_secret()
+    }
+    x
+}
+"#,
+    );
+
+    // Option<Secret<u64>> allows matching outer variant tag, forbids comparing inner secret.
+    assert_ok(
+        "pub fn f(o: Option<Secret<u64>>) -> bool { match o { Some(_) => true, None => false } }",
+    );
+    assert_has_code(
+        "option_secret_inner_eq",
+        "E0335",
+        "pub fn f(o: Option<Secret<u64>>, k: u64) -> bool { match o { Some(s) => s.expose_secret() == k, None => false } }",
+    );
+
+    // Key32-shaped wrapper rejects println, ==, and Record.emit.
+    assert_has_code(
+        "key_wrapper_print",
+        "E0332",
+        "struct Key32 { raw: Secret<[u8; 32]> }\npub fn f(k: Key32) { println(k) }",
+    );
+    assert_has_code(
+        "key_wrapper_eq",
+        "E0335",
+        "struct Key32 { raw: Secret<[u8; 32]> }\npub fn f(a: Key32, b: Key32) -> bool { a == b }",
+    );
+    assert_has_code(
+        "key_wrapper_record",
+        "E0338",
+        "capability Record { fn emit(k: Key32) }\nstruct Key32 { raw: Secret<[u8; 32]> }\npub fn f(k: Key32) uses { Record } { Record.emit(k) }",
+    );
+}
