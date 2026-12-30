@@ -1,0 +1,5 @@
+# For a copy on your own computer only. Copy this file to .dev.vars, which git ignores.
+# The real values never go in a file: GO-LIVE.md says where they go.
+GITHUB_ID="local"
+GITHUB_SECRET="local"
+SESSION_KEY="only-for-this-computer"

@@ -1,0 +1,4 @@
+//! What Slime Games runs live in the page: a hundred thousand sparks that
+//! follow the outline of a word, and the liquid metal.
+mod flow
+mod metal

@@ -1,0 +1,176 @@
+//! Liquid metal, poured into a word. The letters arrive as ink on a page.
+//! `settle` raises them the way a drop stands on glass, and `metal` works out
+//! what a mirror of that shape would show in a dark studio: one long light
+//! overhead, a warm glow from the floor. There is no picture of metal in it.
+
+/// Raises the ink into a smooth mound: high in the middle of a stroke, and
+/// falling away fast just past its edge. The page settles on a coarse grid
+/// first, then on finer ones, because a coarse grid carries news across a
+/// letter quickly. `across` is how many places a row of the page has, `gap` how
+/// far apart the grid's places are. A few `turns` at a time, so that the page
+/// it runs on can keep scrolling in between.
+@export("settle")
+@no_alloc
+pub fn settle(ink: [f32], mut high: [f32], across: u32, down: u32, gap: u32, turns: u32) {
+    let far = gap * across
+    let push = (gap * gap).to_f32()
+    let keen = if gap > 2u32 { 1.7 } else { 1.35 }
+    for turn in 0u32..turns {
+        let mut y = gap
+        while y + gap < down {
+            let mut x = gap
+            while x + gap < across {
+                let i = y * across + x
+                let full = ink[i]
+                let sum = high[i - gap] + high[i + gap] + high[i - far] + high[i + far]
+                let rest = (sum + push * full) / (4.0 + push * 0.12 * (1.0 - full))
+                high[i] += (rest - high[i]) * keen
+                x += gap
+            }
+            y += gap
+        }
+    }
+}
+
+/// Fills the places between, ready for the next finer grid.
+@export("spread")
+@no_alloc
+pub fn spread(mut high: [f32], across: u32, down: u32, gap: u32) {
+    let far = gap * across
+    let half = gap / 2u32
+    let mut y = 0u32
+    while y + gap < down {
+        let mut x = 0u32
+        while x + gap < across {
+            let i = y * across + x
+            let a = high[i]
+            let b = high[i + gap]
+            let c = high[i + far]
+            high[i + half] = (a + b) * 0.5
+            high[i + half * across] = (a + c) * 0.5
+            high[i + half * across + half] = (a + b + c + high[i + far + gap]) * 0.25
+            x += gap
+        }
+        y += gap
+    }
+}
+
+@copy
+pub struct Look {
+    /// Pixels across, pixels down, seconds, width over height.
+    size: vec4,
+    /// How molten it is, how far its light splits into colours, how many
+    /// slats its lights have, how bright. All but the last from 0 to 1.
+    melt: vec4,
+    /// Where the word lies in the picture: its corner and its size.
+    word: vec4,
+    /// The metal's own colour, and pixels to one place on the page.
+    tint: vec4,
+    ground: vec4,
+}
+@copy
+struct Sheet { @builtin(position) at: vec4, @location(0) uv: vec2 }
+
+@gpu(vertex)
+pub fn sheet(@builtin(vertex_index) i: u32) -> Sheet {
+    let x = if i == 1u32 { 3.0 } else { -1.0 }
+    let y = if i == 2u32 { 3.0 } else { -1.0 }
+    Sheet { at: vec4(x, y, 0.0, 1.0), uv: vec2(x * 0.5 + 0.5, 0.5 - y * 0.5) }
+}
+
+/// From 0 to 1 as `x` passes `at`, over a distance of `soft` on either side.
+fn past(at: f32, soft: f32, x: f32) -> f32 {
+    let t = clamp((x - at) / (2.0 * soft) + 0.5, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+/// The long light overhead. `v` is how far up the mirror looks, `blur` how much
+/// of the room one pixel has to hold. `slats` cuts it into bars.
+fn lamp(v: f32, slats: f32, blur: f32) -> f32 {
+    let body = past(0.27, 0.015 + blur, v) * (1.0 - past(0.84, 0.10 + blur, v))
+    let core = 0.34 + 0.66 * past(0.52, 0.24, v) + 0.9 * past(0.60, 0.07, v) * (1.0 - past(0.74, 0.07, v))
+    let many = 1.0 + 3.4 * slats
+    // The bars thin out toward the top.
+    let climb = (v - 0.27) / 0.57
+    let phase = many * climb * (0.72 + 0.28 * climb)
+    let wave = 0.5 - 0.5 * cos(6.2831853 * phase)
+    // Bars too fine for a pixel melt into an even light.
+    let seen = clamp(1.25 - blur * many * 4.0, 0.0, 1.0)
+    let bar = past(0.30, 0.16 + blur * many * 2.0, wave)
+    body * core * (1.0 - min(slats * 1.6, 0.97) * seen * (1.0 - bar))
+}
+/// What the mirror shows. `m` is which way it leans: nothing at the middle of a
+/// stroke, one at its rim.
+fn room(m: vec2, slats: f32, split: f32, blur: f32) -> vec3 {
+    let v = 0.0 - m.y * 0.93 - m.x * 0.37
+    let side = m.x * 0.93 - m.y * 0.37
+    // Splitting the light moves its red one way and its blue the other.
+    let b = blur + 0.030 * split
+    let step = 0.050 * split
+    let key = vec3(lamp(v - step, slats, b), lamp(v, slats, b), lamp(v + step, slats, b)) * (0.62 + 0.38 * past(0.0, 0.8, 0.0 - side))
+    // The far wall: a thin window, and the dark under it.
+    let pane = vec3(past(0.075 + step * 0.6, 0.02 + b, v), past(0.075, 0.02 + b, v), past(0.075 - step * 0.6, 0.02 + b, v)) * (1.0 - past(0.17, 0.05 + b, v))
+    let wall = vec3(0.012, 0.016, 0.018) + vec3(0.055, 0.075, 0.082) * past(0.02, 0.35, v) + pane * vec3(0.20, 0.27, 0.28)
+    // The floor, lit from far below: amber on one side, mint on the other.
+    let low = 0.0 - v * 1.02
+    let glow = vec3(lamp(low - step, slats, b), lamp(low, slats, b), lamp(low + step, slats, b))
+    let warm = past(0.0 - 0.05, 0.75, side)
+    let floor = glow * (vec3(1.55, 0.50, 0.10) * warm + vec3(0.10, 0.80, 0.56) * (1.0 - warm)) * 0.85
+    key * vec3(2.5, 2.5, 2.46) + wall + floor
+}
+
+/// A grain too fine to see, which keeps slow changes in the dark from showing steps.
+fn grain(at: vec4) -> f32 {
+    let n = sin(at.x * 12.9898 + at.y * 78.233) * 43758.547
+    (n - floor(n) - 0.5) / 255.0
+}
+
+@gpu(fragment)
+pub fn metal(s: Sheet, @binding(0, 0) @uniform look: Look, @binding(0, 1) page: texture2d<f32>, @binding(0, 2) soft: sampler) -> @location(0) vec4 {
+    let t = look.size.z
+    let melt = look.melt.x
+    let p = vec2(s.uv.x * look.size.w, s.uv.y)
+    // Molten letters sway, and hang a little lower in some places than others.
+    let loose = melt * melt
+    let sway = vec2(sin(p.y * 6.0 + t * 0.5) + 0.4 * sin(p.y * 14.0 - t * 0.7), sin(p.x * 7.0 - t * 0.4) + 0.6 * sin(p.x * 15.0 + p.y * 4.0 + t * 0.3) - 0.8) * (0.011 * loose)
+    let q = clamp((s.uv + sway - look.word.xy) / look.word.zw, vec2(0.003), vec2(0.997))
+    // Each place on the page knows which way the metal slopes, how high it
+    // stands and how near the word is.
+    let k = page.sample_level(soft, q, 0.0)
+    let slope = vec2(k.x, k.y)
+    let cover = clamp(k.z / max(slope.len(), 0.001) * look.tint.w + 0.5, 0.0, 1.0)
+
+    // Which way the surface faces. A slow swell runs under it.
+    let a = p.x * 5.0 + p.y * 3.0 + t * 0.35
+    let b = p.y * 6.0 - p.x * 4.0 - t * 0.28
+    let drift = vec2(cos(a) * 0.6 + sin(b) * 0.5, sin(a) * 0.5 - cos(b) * 0.6) * (0.05 + 0.30 * melt)
+    let up = sqrt(max(k.z, 0.0) * 2.0)
+    let lean = vec3(0.0 - slope.x, 0.0 - slope.y, up * 1.05 + 0.02)
+    let face = lean / lean.len()
+    let m = vec2(face.x, face.y) + drift * face.z
+    let dx = dpdx(m)
+    let dy = dpdy(m)
+
+    let near = max(k.w, 0.0)
+    let under = look.ground.xyz + vec3(0.030, 0.050, 0.044) * near * near
+    // Most of the picture is floor, and costs almost nothing.
+    if cover <= 0.0 { return vec4(under.x + grain(s.at), under.y + grain(s.at), under.z + grain(s.at), 1.0) }
+
+    // Five looks for each pixel, so that no light has a jagged edge.
+    let blur = 0.35 * min(dx.len() + dy.len(), 1.5)
+    let slats = look.melt.z
+    let split = look.melt.y
+    let sum = room(m, slats, split, blur) * 2.0 +
+        room(m + dx * 0.375 + dy * 0.125, slats, split, blur) +
+        room(m - dx * 0.125 + dy * 0.375, slats, split, blur) +
+        room(m - dx * 0.375 - dy * 0.125, slats, split, blur) +
+        room(m + dx * 0.125 - dy * 0.375, slats, split, blur)
+    let edge = 1.0 - face.z
+    let glance = edge * edge * edge
+    let own = look.tint.xyz + (vec3(1.0) - look.tint.xyz) * glance
+    let lit = sum / 6.0 * own * look.melt.w + vec3(0.10, 0.16, 0.15) * glance
+
+    // Bright light rolls off softly instead of turning flat white.
+    let film = vec3(1.0) - vec3(exp(0.0 - lit.x), exp(0.0 - lit.y), exp(0.0 - lit.z))
+    let c = under + (film - under) * cover
+    vec4(c.x + grain(s.at), c.y + grain(s.at), c.z + grain(s.at), 1.0)
+}

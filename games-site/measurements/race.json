@@ -1,0 +1,95 @@
+{
+ "slime": "slime 0.0.8",
+ "slime_commit": "ab8914e51309e19cead2d134a3bddf8e599f2d24",
+ "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+ "rust_flags": [
+  "-C",
+  "opt-level=3",
+  "-C",
+  "codegen-units=1",
+  "-C",
+  "target-cpu=x86-64"
+ ],
+ "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+ "rounds": 40,
+ "jobs": {
+  "particles": {
+   "args": [
+    "100000",
+    "40",
+    "1234567"
+   ],
+   "same_answer": true,
+   "median_ms": {
+    "slime_soa": 5.722,
+    "rust_soa": 5.993,
+    "rust_aos": 11.007
+   },
+   "slime_over": {
+    "rust_soa": {
+     "median": 0.957,
+     "ci95": [
+      0.948,
+      0.969
+     ]
+    },
+    "rust_aos": {
+     "median": 0.519,
+     "ci95": [
+      0.514,
+      0.53
+     ]
+    }
+   }
+  },
+  "retain_filter": {
+   "args": [
+    "50000",
+    "1234567"
+   ],
+   "same_answer": true,
+   "median_ms": {
+    "slime_soa": 0.724,
+    "rust_soa": 0.644,
+    "rust_aos": 0.523
+   },
+   "slime_over": {
+    "rust_soa": {
+     "median": 1.126,
+     "ci95": [
+      1.107,
+      1.133
+     ]
+    },
+    "rust_aos": {
+     "median": 1.382,
+     "ci95": [
+      1.368,
+      1.39
+     ]
+    }
+   }
+  },
+  "dsp": {
+   "args": [
+    "128",
+    "200",
+    "220"
+   ],
+   "same_answer": true,
+   "median_ms": {
+    "slime_native": 0.3,
+    "rust_native": 0.308
+   },
+   "slime_over": {
+    "rust_native": {
+     "median": 0.974,
+     "ci95": [
+      0.96,
+      0.982
+     ]
+    }
+   }
+  }
+ }
+}

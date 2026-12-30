@@ -1,0 +1,18 @@
+{
+  "name": "slime-games",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node tests/page.mjs && node tests/worker.mjs",
+    "db:local": "python3 seed.py sql > .seed.sql && wrangler d1 execute slime-games --local --file worker/schema.sql && wrangler d1 execute slime-games --local --file .seed.sql",
+    "dev": "wrangler dev",
+    "db:live": "python3 seed.py sql > .seed.sql && wrangler d1 execute slime-games --remote --file worker/schema.sql && wrangler d1 execute slime-games --remote --file .seed.sql",
+    "deploy": "wrangler deploy",
+    "check": "node tests/live.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "31.3.0",
+    "miniflare": "5.20261217.1",
+    "wrangler": "4.177.0"
+  }
+}

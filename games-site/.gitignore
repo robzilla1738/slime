@@ -1,0 +1,6 @@
+node_modules/
+.wrangler/
+.dev.vars
+.seed.sql
+# The rest of the repository ignores built WebAssembly. The site serves this one.
+!web/show/show.wasm

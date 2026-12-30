@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Slime Games</title>
+<meta name="claude:search" content="Slime Games, a site for games made with the Slime programming language. The front page opens on a film of Formula Slime, then a weekly board of games people shared, each with buttons to play it and vote. Also a full list, a technology page of measured numbers, and a form to share your own game.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="Play games made with Slime, vote for your favorites and share your own.">
+<meta name="theme-color" content="#060708">
+<link rel="icon" type="image/svg+xml" href="art/s.svg">
+<link rel="preload" href="font/geist.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="film/tall.webp" as="image" media="(max-aspect-ratio: 4/5)">
+<link rel="preload" href="film/wide.webp" as="image" media="not all and (max-aspect-ratio: 4/5)">
+<link rel="stylesheet" href="style.css">
+<link rel="modulepreload" href="store.js"><link rel="modulepreload" href="home.js"><link rel="modulepreload" href="numbers.js"><link rel="modulepreload" href="scenes.js"><link rel="modulepreload" href="live.js">
+</head>
+<body>
+<a class="skip" href="#games">Skip to the list of games</a>
+<div id="edge" aria-hidden="true"></div>
+
+<header id="header"><div class="wrap">
+  <a class="brand" href="#top"><svg viewBox="0 0 16 20.4" aria-hidden="true"><use href="#s-mark"/></svg><span>Slime Games</span></a>
+  <nav id="menu" aria-label="Main">
+    <a href="#games" data-tab="games">Games</a>
+    <a href="#numbers" data-tab="numbers" aria-label="Technology"><span class="long">Technology</span><span class="short">Tech</span></a>
+    <a class="button bright small" href="#share" data-tab="share">Share</a>
+  </nav>
+</div></header>
+
+<main id="main"><div id="view"></div></main>
+
+<footer id="footer"><div class="wrap">
+  <div class="end">
+    <div>
+      <h2>Made a game in Slime?</h2>
+      <p>Pack it into one file with this command, or share a link.</p>
+      <div class="actions"><a class="button bright" href="#share">Share a game</a><a class="button glass" href="https://github.com/robzilla1738/slime#try-slime-from-source" target="_blank" rel="noopener">Get Slime</a></div>
+    </div>
+    <div class="glass-box command"><pre tabindex="0"><code id="command">slime build game.slime --target web --release --bundle-html</code></pre><button class="pill" id="copy">Copy</button></div>
+  </div>
+  <div class="foot">
+    <a class="brand" href="#top" aria-label="Back to the top"><svg viewBox="0 0 16 20.4" aria-hidden="true"><use href="#s-mark"/></svg></a>
+    <a href="#how-it-works">How it works</a>
+    <a href="#source">The code</a>
+    <a href="https://slimelang.org" target="_blank" rel="noopener">slimelang.org</a>
+    <span id="account"></span>
+  </div>
+</div></footer>
+
+<div class="player" id="player" role="dialog" aria-modal="true" aria-labelledby="player-name" hidden>
+  <div class="player-bar">
+    <button class="tool" id="player-close"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg><span>Close</span></button>
+    <b id="player-name"></b>
+    <button class="tool" id="player-full" hidden>Full screen</button>
+  </div>
+  <div class="player-box" id="player-box"></div>
+</div>
+<div class="toast" id="toast" role="status"></div>
+
+<svg width="0" height="0" class="hidden" aria-hidden="true"><defs>
+  <g id="s-mark"><rect x="4" width="8" height="3.6" rx=".7"/><rect y="3.4" width="4" height="5" rx=".7"/><rect x="12" y="3.4" width="4" height="3.5" rx=".7"/><rect x="4" y="8.4" width="8" height="3.5" rx=".7"/><rect x="12" y="11.8" width="4" height="5.2" rx=".7"/><rect y="13.5" width="4" height="3.5" rx=".7"/><rect x="4" y="16.8" width="8" height="3.6" rx=".7"/></g>
+</defs></svg>
+<script type="module" src="app.js"></script>
+</body>
+</html>

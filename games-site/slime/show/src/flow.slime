@@ -1,0 +1,160 @@
+//! Sparks in a wind. The wind runs along lines of equal height on a map: soft
+//! moving hills, with a word standing among them. So sparks that come near a
+//! letter follow its outline. The word arrives as a picture of numbers, the
+//! sparks live in memory the page lends.
+
+/// The map: this many places across and down.
+pub const ACROSS: u32 = 288u32
+pub const DOWN: u32 = 108u32
+
+fn hash(n: u32) -> f32 {
+    let mut h = n.wrapping_mul(747796405u32).wrapping_add(2891336453u32)
+    h = ((h >> ((h >> 28u32) + 4u32)) ^ h).wrapping_mul(277803737u32)
+    ((h >> 22u32) ^ h).to_f32() / 4294967296.0
+}
+
+/// Smooths the word's picture so that its letters become hills.
+@export("soften")
+@no_alloc
+pub fn soften(mut a: [f32], mut b: [f32], times: u32) {
+    for k in 0u32..times {
+        for y in 0u32..DOWN {
+            for x in 0u32..ACROSS {
+                let i = y * ACROSS + x
+                let l = a[if x > 0u32 { i - 1u32 } else { i }]
+                let r = a[if x + 1u32 < ACROSS { i + 1u32 } else { i }]
+                b[i] = a[i] * 0.5 + (l + r) * 0.25
+            }
+        }
+        for y in 0u32..DOWN {
+            for x in 0u32..ACROSS {
+                let i = y * ACROSS + x
+                let u = b[if y > 0u32 { i - ACROSS } else { i }]
+                let d = b[if y + 1u32 < DOWN { i + ACROSS } else { i }]
+                a[i] = b[i] * 0.5 + (u + d) * 0.25
+            }
+        }
+    }
+}
+
+/// Spreads the sparks over the picture. `aspect` is its width over its height.
+@export("scatter")
+@no_alloc
+pub fn scatter(mut at: [vec2], mut speed: [vec2], aspect: f32) {
+    for i in 0u32..at.len().to_u32() {
+        at[i] = vec2(hash(i * 2u32) * aspect, hash(i * 2u32 + 1u32))
+        speed[i] = vec2(0.0)
+    }
+}
+
+/// How high the moving hills are at a place.
+fn hills(x: f32, y: f32, t: f32) -> f32 {
+    sin(x * 1.9 + t * 0.21 + 1.4 * sin(y * 2.7 - t * 0.17)) * 0.075 +
+        sin(y * 5.3 - x * 1.7 + t * 0.31) * 0.026 +
+        sin(x * 6.1 + y * 4.3 - t * 0.43) * 0.013 -
+        y * 0.15
+}
+
+/// Works out the wind for every place on the map. `hand` is where a pointer
+/// is and how hard it stirs.
+@export("wind")
+@no_alloc
+pub fn wind(word: [f32], mut high: [f32], mut gust: [vec2], aspect: f32, t: f32, hand_x: f32, hand_y: f32, stir: f32) {
+    let sx = aspect / (ACROSS - 1u32).to_f32()
+    let sy = 1.0 / (DOWN - 1u32).to_f32()
+    for y in 0u32..DOWN {
+        let v = y.to_f32() * sy
+        for x in 0u32..ACROSS {
+            let i = y * ACROSS + x
+            let u = x.to_f32() * sx
+            let hx = u - hand_x
+            let hy = v - hand_y
+            let near = exp(0.0 - (hx * hx + hy * hy) * 34.0)
+            high[i] = hills(u, v, t) + word[i] * 0.075 + near * stir * 0.12
+        }
+    }
+    for y in 1u32..DOWN - 1u32 {
+        for x in 1u32..ACROSS - 1u32 {
+            let i = y * ACROSS + x
+            let gx = (high[i + 1u32] - high[i - 1u32]) / (2.0 * sx)
+            let gy = (high[i + ACROSS] - high[i - ACROSS]) / (2.0 * sy)
+            // Strong gusts are held back, so that sparks stay on their line.
+            let calm = 1.0 / (1.0 + (gx * gx + gy * gy).sqrt() * 1.6)
+            gust[i] = vec2(0.0 - gy, gx) * calm
+        }
+    }
+}
+
+/// Moves every spark on by `dt` seconds.
+@export("step")
+@no_alloc
+pub fn step(mut at: [vec2], mut speed: [vec2], gust: [vec2], aspect: f32, dt: f32, turn: u32) {
+    let kx = (ACROSS - 1u32).to_f32() / aspect
+    let ky = (DOWN - 1u32).to_f32()
+    let ease = 1.0 - exp(0.0 - dt * 16.0)
+    let n = at.len().to_u32()
+    for i in 0u32..n {
+        let p = at[i]
+        let x = clamp(p.x * kx, 1.0, ACROSS.to_f32() - 3.0)
+        let y = clamp(p.y * ky, 1.0, DOWN.to_f32() - 3.0)
+        let cx = x.trunc_i32().to_u32()
+        let cy = y.trunc_i32().to_u32()
+        let fx = x - cx.to_f32()
+        let fy = y - cy.to_f32()
+        let k = cy * ACROSS + cx
+        let top = gust[k] + (gust[k + 1u32] - gust[k]) * fx
+        let low = gust[k + ACROSS] + (gust[k + ACROSS + 1u32] - gust[k + ACROSS]) * fx
+        let v = speed[i] + (top + (low - top) * fy - speed[i]) * ease
+        speed[i] = v
+        at[i] = p + v * dt
+    }
+    // A few start again somewhere else, so that no place runs empty.
+    let some = n / 260u32
+    let from = (turn * some) % n
+    for k in 0u32..some {
+        let i = (from + k) % n
+        let r = turn.wrapping_mul(7919u32).wrapping_add(i)
+        at[i] = vec2(hash(r.wrapping_mul(2u32)) * aspect, hash(r.wrapping_mul(2u32).wrapping_add(1u32)))
+        speed[i] = vec2(0.0)
+    }
+    for i in 0u32..n {
+        let p = at[i]
+        if p.x < 0.0 || p.x > aspect || p.y < 0.0 || p.y > 1.0 {
+            let r = turn.wrapping_mul(104729u32).wrapping_add(i)
+            at[i] = vec2(hash(r.wrapping_mul(2u32)) * aspect, hash(r.wrapping_mul(2u32).wrapping_add(1u32)))
+            speed[i] = vec2(0.0)
+        }
+    }
+}
+
+// ----------------------------------------------------------------- drawing
+
+@copy
+pub struct Sky {
+    /// Width over height, how big a spark is in pixels, how bright, seconds.
+    shape: vec4,
+    slow: vec4,
+    fast: vec4,
+}
+@copy
+struct Spark { @location(0) at: vec2, @location(1) speed: vec2 }
+@copy
+struct Dot { @builtin(position) at: vec4, @location(0) color: vec4 }
+
+/// A spark is a short streak along the way it goes: two triangles.
+@gpu(vertex)
+pub fn spark(s: Spark, @builtin(vertex_index) i: u32, @binding(0, 0) @uniform sky: Sky) -> Dot {
+    let along = if i == 1u32 || i == 3u32 { 1.0 } else { -1.0 }
+    let side = if i >= 2u32 { 1.0 } else { -1.0 }
+    let v = s.speed.len()
+    let way = if v > 0.0001 { s.speed / v } else { vec2(1.0, 0.0) }
+    let half = sky.shape.y
+    let long = half + min(v * 0.016, 0.0065)
+    let p = s.at + way * (along * long) + vec2(0.0 - way.y, way.x) * (side * half)
+    let k = clamp((v - 0.10) * 3.2, 0.0, 1.0)
+    let c = sky.slow.xyz + (sky.fast.xyz - sky.slow.xyz) * k
+    let glow = sky.shape.z * (0.16 + 0.84 * k)
+    Dot { at: vec4(p.x / sky.shape.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0), color: vec4(c * glow, glow) }
+}
+@gpu(fragment)
+pub fn ember(d: Dot) -> @location(0) vec4 { d.color }
