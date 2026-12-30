@@ -667,6 +667,37 @@
     "crates/slime-vm/src/lib.rs",
     "docs/v0.1.0/evidence/orders/T07"
    ]
+  },
+  "Y04": {
+   "agent": "y04-builder",
+   "branch": "v0.1.0/work/Y04-support-production-data-applications",
+   "since": "2026-12-30T17:18:32Z",
+   "until": "2026-12-31T05:18:32Z",
+   "writes": [
+    ".github/workflows/y04-databases.yml",
+    "crates/slime-check/src/t13_t14_t20_t21.rs",
+    "crates/slime-cli/tests/y04_data_apps.rs",
+    "crates/slime-store/Cargo.toml",
+    "crates/slime-store/src/db_iface.rs",
+    "crates/slime-store/src/lib.rs",
+    "crates/slime-store/src/mysql_wire.rs",
+    "crates/slime-store/src/pg_wire.rs",
+    "crates/slime-store/src/redis_wire.rs",
+    "crates/slime-store/src/schema_file.rs",
+    "crates/slime-store/src/sql_check.rs",
+    "crates/slime-store/src/sqlite_adapter.rs",
+    "crates/slime-store/tests/y04_checked_queries_30.rs",
+    "crates/slime-store/tests/y04_live_servers.rs",
+    "crates/slime-store/tests/y04_proof_first.rs",
+    "crates/slime-store/tests/y04_wire_fault_sweep.rs",
+    "docs/v0.1.0/evidence/orders/Y04",
+    "packages/cache",
+    "packages/db",
+    "packages/db_postgres",
+    "packages/db_sqlite",
+    "packages/object_store",
+    "packages/queue"
+   ]
   }
  },
  "held": {},
