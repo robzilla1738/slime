@@ -309,8 +309,13 @@
    "agent": "heron",
    "branch": "v0.1.0/work/S01-define-task-semantics-once",
    "since": "2026-12-30T05:03:30Z",
-   "until": "2026-12-30T17:03:30Z",
+   "until": "2026-12-30T17:18:39Z",
    "writes": [
+    "crates/slime-check/src/checker/expr.rs",
+    "crates/slime-check/src/t12.rs",
+    "crates/slime-check/src/transfer.rs",
+    "crates/slime-check/tests/s01_task_semantics.rs",
+    "crates/slime-pkg/tests/s01_package_transfer.rs",
     "crates/slime-tasks",
     "docs/v0.0.10-runtime.md"
    ]
