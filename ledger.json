@@ -440,8 +440,9 @@
    "agent": "d03-builder",
    "branch": "v0.1.0/work/D03-loops-and-closures-that-go-anywhere",
    "since": "2026-12-30T10:00:16Z",
-   "until": "2026-12-30T23:31:43Z",
+   "until": "2026-12-30T23:45:09Z",
    "writes": [
+    "contracts/v007_ops.toml",
     "crates/slime-check/examples/conformance_receivers.rs",
     "crates/slime-check/src/calls/methods.rs",
     "crates/slime-check/src/calls/mod.rs",
@@ -537,7 +538,8 @@
     "crates/slime-syntax/src/token.rs",
     "crates/slime-syntax/tests/d03_labels_yield.rs",
     "crates/slime-vm/src/calls/intrinsics.rs",
-    "crates/slime-vm/src/calls/shared.rs"
+    "crates/slime-vm/src/calls/shared.rs",
+    "std/iter.slime"
    ]
   },
   "G01": {
