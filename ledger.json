@@ -618,22 +618,6 @@
     "runtime/slime-rt-store/slime_store.c"
    ]
   },
-  "T03": {
-   "agent": "t03-builder",
-   "branch": "v0.1.0/work/T03-replay-the-failing-decision-offline",
-   "since": "2026-12-30T17:02:57Z",
-   "until": "2026-12-31T05:02:57Z",
-   "writes": [
-    "crates/slime-cli/src/replay.rs",
-    "crates/slime-cli/tests/t03_offline_replay_cli.rs",
-    "crates/slime-replay/src/sim.rs",
-    "crates/slime-replay/src/task_orders.rs",
-    "crates/slime-replay/src/task_orders/offline.rs",
-    "crates/slime-replay/src/task_orders/por.rs",
-    "crates/slime-replay/tests/t03_offline_replay.rs",
-    "docs/v0.1.0/evidence/orders/T03"
-   ]
-  },
   "T07": {
    "agent": "t07-builder",
    "branch": "v0.1.0/work/T07-debug-a-running-system-at-source-level",
@@ -933,5 +917,24 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "T03": {
+   "agent": "t03-builder",
+   "branch": "v0.1.0/work/T03-replay-the-failing-decision-offline",
+   "commit": "f911c0cca1a5b10927774fcf39572f83dec60f02",
+   "evidence": "docs/v0.1.0/evidence/orders/T03/README.md",
+   "since": "2026-12-30T17:02:57Z",
+   "submitted": "2026-12-30T17:19:25Z",
+   "writes": [
+    "crates/slime-cli/src/replay.rs",
+    "crates/slime-cli/tests/t03_offline_replay_cli.rs",
+    "crates/slime-replay/src/sim.rs",
+    "crates/slime-replay/src/task_orders.rs",
+    "crates/slime-replay/src/task_orders/offline.rs",
+    "crates/slime-replay/src/task_orders/por.rs",
+    "crates/slime-replay/tests/t03_offline_replay.rs",
+    "docs/v0.1.0/evidence/orders/T03"
+   ]
+  }
+ }
 }
