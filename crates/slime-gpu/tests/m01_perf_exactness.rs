@@ -241,4 +241,62 @@ fn pure_u32_fixed_point_has_no_fast_math_df32_helpers_and_handles_exp_bounds() {
     assert!(wgsl.contains("if (out_e > 127) { return 0x7f800000u; }"));
     assert!(wgsl.contains("0x10200000u"));
     assert!(wgsl.contains("0x12e00000u"));
+    assert!(wgsl.contains("let quarter = select(0x01000000u, 0x04000000u, carry);"));
+    assert!(wgsl.contains("sh == 64 && (mag.y > 0x80000000u || mag.x != 0u)"));
+}
+
+fn count_spirv_no_contraction(words: &[u32]) -> usize {
+    let mut pos = 5usize;
+    let mut count = 0usize;
+    while pos < words.len() {
+        let len = (words[pos] >> 16) as usize;
+        let op = words[pos] & 0xffff;
+        if len == 0 || pos + len > words.len() {
+            break;
+        }
+        if op == 71 && len >= 3 && words[pos + 2] == 23 {
+            count += 1;
+        }
+        pos += len;
+    }
+    count
+}
+
+#[test]
+fn exact_spirv_emits_no_contraction_and_hlsl_emits_precise() {
+    let lit = |v: f32| GpuExpr::Literal(GpuLiteral::F32(v));
+    let bin = |op, l, r| GpuExpr::Binary {
+        op,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+    };
+    let poly = compute_unary_f32("poly4_nc", |x| {
+        bin(
+            GpuBinaryOp::Add,
+            lit(1.0),
+            bin(
+                GpuBinaryOp::Mul,
+                x.clone(),
+                bin(GpuBinaryOp::Add, lit(0.5), bin(GpuBinaryOp::Mul, x, lit(0.25))),
+            ),
+        )
+    });
+    let exact_b = compile_gpu_module(&poly, &BackendLimits::default(), &CompileOptions::default())
+        .expect("exact poly4 compiles");
+    assert!(
+        count_spirv_no_contraction(&exact_b.shaders.spirv_words) > 0,
+        "exact-mode SPIR-V must decorate float arithmetic with NoContraction"
+    );
+    assert!(
+        exact_b.shaders.hlsl.contains("precise float"),
+        "exact-mode HLSL must mark float computations precise"
+    );
+
+    let fast_b = compile_gpu_module(
+        &poly,
+        &BackendLimits::default(),
+        &CompileOptions::default().with_within_ulps(4),
+    )
+    .expect("within_ulps(4) poly4 compiles");
+    assert_eq!(count_spirv_no_contraction(&fast_b.shaders.spirv_words), 0);
 }

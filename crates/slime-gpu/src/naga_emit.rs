@@ -3682,6 +3682,13 @@ pub fn lower_and_emit(
     } else {
         Vec::new()
     };
+    let is_exact_mode = options
+        .exact_profile
+        .as_ref()
+        .map_or(true, |p| p.precision.max_ulps() == 0);
+    if is_exact_mode {
+        decorate_spirv_no_contraction(&mut spirv_words);
+    }
 
     // Metal has separate buffer, texture and sampler namespaces. Pack the
     // resources actually reached by each entry, including helper calls.
@@ -3814,6 +3821,11 @@ pub fn lower_and_emit(
             .into_iter()
             .map(|r| r.map_err(|e| GpuError::with_context(GpuErrorKind::BackendEmit, "hlsl", e.to_string())))
             .collect::<Result<Vec<_>, _>>()?
+    };
+    let hlsl = if is_exact_mode {
+        mark_hlsl_precise(&hlsl)
+    } else {
+        hlsl
     };
 
     Ok(EmittedShaders {
@@ -3975,6 +3987,195 @@ fn split_top_level_args(inner: &str) -> Vec<&str> {
     }
     args.push(inner[start..].trim());
     args
+}
+
+fn decorate_spirv_no_contraction(words: &mut Vec<u32>) {
+    use spirv::{Decoration, Op};
+    use std::collections::HashSet;
+
+    if words.len() < 5 {
+        return;
+    }
+    let mut pos = 5usize;
+    let mut insert_at: Option<usize> = None;
+    let mut existing = HashSet::new();
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    while pos < words.len() {
+        let header = words[pos];
+        let count = (header >> 16) as usize;
+        if count == 0 || pos + count > words.len() {
+            return;
+        }
+        let Some(op) = Op::from_u32(header & 0xffff) else {
+            return;
+        };
+        let inst = &words[pos..pos + count];
+        if insert_at.is_none()
+            && !matches!(
+                op,
+                Op::Capability
+                    | Op::Extension
+                    | Op::ExtInstImport
+                    | Op::MemoryModel
+                    | Op::EntryPoint
+                    | Op::ExecutionMode
+                    | Op::ExecutionModeId
+                    | Op::String
+                    | Op::SourceExtension
+                    | Op::Source
+                    | Op::SourceContinued
+                    | Op::Name
+                    | Op::MemberName
+                    | Op::ModuleProcessed
+                    | Op::Decorate
+                    | Op::MemberDecorate
+                    | Op::DecorationGroup
+                    | Op::GroupDecorate
+                    | Op::GroupMemberDecorate
+                    | Op::DecorateId
+                    | Op::DecorateString
+                    | Op::MemberDecorateString
+            )
+        {
+            insert_at = Some(pos);
+        }
+        if op == Op::Decorate && inst.len() >= 3 && inst[2] == Decoration::NoContraction as u32 {
+            existing.insert(inst[1]);
+        }
+        if matches!(
+            op,
+            Op::FAdd
+                | Op::FSub
+                | Op::FMul
+                | Op::FDiv
+                | Op::FRem
+                | Op::FMod
+                | Op::VectorTimesScalar
+                | Op::MatrixTimesScalar
+                | Op::VectorTimesMatrix
+                | Op::MatrixTimesVector
+                | Op::MatrixTimesMatrix
+                | Op::Dot
+        ) && inst.len() >= 3
+            && seen.insert(inst[2])
+        {
+            targets.push(inst[2]);
+        }
+        pos += count;
+    }
+    let Some(at) = insert_at else {
+        return;
+    };
+    let mut extra = Vec::with_capacity(targets.len() * 3);
+    for id in targets {
+        if !existing.contains(&id) {
+            extra.push((3u32 << 16) | (Op::Decorate as u32));
+            extra.push(id);
+            extra.push(Decoration::NoContraction as u32);
+        }
+    }
+    if !extra.is_empty() {
+        words.splice(at..at, extra);
+    }
+}
+
+fn hlsl_float_type_prefix(trimmed: &str) -> Option<&'static str> {
+    for ty in [
+        "float4x4", "float4x3", "float4x2", "float3x4", "float3x3", "float3x2", "float2x4",
+        "float2x3", "float2x2", "float4", "float3", "float2", "float",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(ty) {
+            if rest.starts_with(' ') {
+                return Some(ty);
+            }
+        }
+    }
+    None
+}
+
+fn mark_hlsl_precise(hlsl: &str) -> String {
+    let mut out = String::with_capacity(hlsl.len() + 256);
+    let mut in_func = false;
+    let mut cur_ret_ty: Option<&'static str> = None;
+    let mut depth = 0i32;
+    let mut ret_seq = 0u32;
+    for line in hlsl.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let indent = &line[..line.len() - trimmed.len()];
+        let newline = if line.ends_with('\n') { "\n" } else { "" };
+        let body = trimmed.strip_suffix('\n').unwrap_or(trimmed);
+        if depth == 0 {
+            let is_type_block = body.starts_with("struct ")
+                || body.starts_with("cbuffer ")
+                || body.starts_with("tbuffer ");
+            if !is_type_block && !body.starts_with("static ") && body.contains('(') && body.ends_with('{') {
+                in_func = true;
+                cur_ret_ty = hlsl_float_type_prefix(body);
+            }
+            out.push_str(line);
+        } else if in_func && hlsl_float_type_prefix(body).is_some() {
+            let ty = hlsl_float_type_prefix(body).unwrap_or("");
+            // Local float declaration inside a function body (not a `static const`, not a struct field, not a call).
+            let after_ty = body[ty.len()..].trim_start();
+            let ident_end = after_ty
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after_ty.len());
+            let tail = after_ty[ident_end..].trim_start();
+            let is_local_decl = ident_end > 0
+                && !body.starts_with("precise ")
+                && (tail.starts_with('=') || tail.starts_with(';') || tail.starts_with('['));
+            if is_local_decl {
+                out.push_str(indent);
+                out.push_str("precise ");
+                out.push_str(body);
+                out.push_str(newline);
+            } else {
+                out.push_str(line);
+            }
+        } else if let (true, Some(ret_ty), Some(expr)) = (
+            in_func,
+            cur_ret_ty,
+            body.strip_prefix("return ")
+                .and_then(|s| s.strip_suffix(';')),
+        ) {
+            let expr = expr.trim();
+            if expr.contains(['+', '-', '*', '/']) {
+                let tmp = format!("_slime_exact_ret_{ret_seq}");
+                ret_seq += 1;
+                out.push_str(indent);
+                out.push_str("precise ");
+                out.push_str(ret_ty);
+                out.push(' ');
+                out.push_str(&tmp);
+                out.push_str(" = ");
+                out.push_str(expr);
+                out.push(';');
+                out.push_str(newline);
+                out.push_str(indent);
+                out.push_str("return ");
+                out.push_str(&tmp);
+                out.push(';');
+                out.push_str(newline);
+            } else {
+                out.push_str(line);
+            }
+        } else {
+            out.push_str(line);
+        }
+        for ch in body.chars() {
+            if ch == '{' {
+                depth += 1;
+            } else if ch == '}' {
+                depth -= 1;
+                if depth == 0 {
+                    in_func = false;
+                    cur_ret_ty = None;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn rewrite_hlsl_compare_exchange(hlsl: &str, expected: usize) -> Result<String, GpuError> {

@@ -1070,7 +1070,7 @@ fn slime_fx_to_f32_rn(mag: vec2<u32>, frac_bits: i32, extra_exp: i32) -> u32 {
         let eq = rem_hi == half_hi && mag.x == half_lo;
         if (gt || (eq && (sig & 1u) != 0u)) { sig += 1u; }
     } else {
-        return 0u;
+        return select(0u, 1u, sh == 64 && (mag.y > 0x80000000u || mag.x != 0u));
     }
     if (e < -126 && sig < 0x800000u) {
         return sig;
@@ -2250,7 +2250,13 @@ fn slime_tr_check_hypot_74(s: vec3<u32>, carry: bool, q: u32) -> u32 {
         w_ge,
     );
     let d_lo = select(sq.x - w_lo, w_lo - sq.x, w_ge);
-    if (d_hi == 0u && (d_lo < q || (d_lo == q && select(w_rem != 0u, w_rem == 0u, w_ge)))) {
+    let quarter = select(0x01000000u, 0x04000000u, carry);
+    let half_ok = select(
+        w_rem > quarter || (w_rem == quarter && (q & 1u) == 0u),
+        w_rem < quarter || (w_rem == quarter && (q & 1u) == 0u),
+        w_ge,
+    );
+    if (d_hi == 0u && (d_lo < q || (d_lo == q && half_ok))) {
         return 0u;
     }
     return select(1u, 2u, w_ge);
