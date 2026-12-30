@@ -24,6 +24,7 @@ mod spirv;
 pub use spirv::SpirvCombinedSampler;
 pub mod uniformity;
 pub mod validate;
+pub mod wgsl_embeds;
 
 pub use backend::{
     AsyncPollStatus, AsyncReadbackTicket, CompiledPipelineInfo, DispatchMode, GpuBackendDriver,

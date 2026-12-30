@@ -24,7 +24,7 @@ fn main() {
         ("SLIME_TLS_C_GZ", "../../runtime/slime-rt-tls/slime_tls.c"),
         ("SLIME_CAP_TLS_C_GZ", "../../runtime/slime-rt-tls/slime_cap_tls.c"),
     ];
-    // slime-llvm-only driver runtime (28 files) and freestanding wasm math (15 files).
+    // slime-llvm-only driver runtime (28 files), freestanding wasm math (15 files), and IR templates (3 files).
     const PRIVATE_EMBEDS: &[(&str, &str)] = &[
         ("SLIME_RT_H_GZ", "../../runtime/slime-rt-c/slime_rt.h"),
         ("SLIME_RT_C_GZ", "../../runtime/slime-rt-c/slime_rt.c"),
@@ -69,6 +69,9 @@ fn main() {
         ("WASM_MATH_ROUNDF_C_GZ", "src/wasm_math/roundf.c"),
         ("WASM_MATH_ROUND_C_GZ", "src/wasm_math/round.c"),
         ("WASM_MATH_COPYRIGHT_GZ", "src/wasm_math/COPYRIGHT"),
+        ("RETIRE_SLOTS_IR_GZ", "src/retire_slots.ir"),
+        ("RETAIN_PATTERN_IR_GZ", "src/retain_pattern.ir"),
+        ("WASM_HEAP_IR_GZ", "src/wasm_heap.ir"),
     ];
 
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");

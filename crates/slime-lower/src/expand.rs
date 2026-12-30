@@ -21,8 +21,11 @@ use crate::comptime_eval::{
     comptime_error, decode_vm_string, eval_pure_mir, sha256_hex, ComptimeLimits,
 };
 
-/// Pure Slime schema & typed item builder prelude loaded ONLY when a source uses `@derive_fn`.
-pub const DERIVE_PRELUDE: &str = include_str!("derive_prelude.slime");
+/// Returns the pure Slime schema & typed item builder prelude, loaded ONLY when a source uses `@derive_fn`.
+pub fn derive_prelude() -> &'static str {
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| slime_gpu::wgsl_embeds::gunzip_str(crate::lower_embeds::DERIVE_PRELUDE_GZ))
+}
 
 const BUILTIN_DERIVES: &[&str] = &["Clone", "PartialEq"];
 const HYG_PREFIX: &str = "__slime_hyg__";
@@ -223,8 +226,9 @@ fn collect_ident_refs(text: &str) -> Vec<String> {
 /// generated methods never cause chicken-and-egg errors during expansion).
 #[inline(never)]
 fn build_derive_eval_base(source: &str, module: &slime_syntax::ast::Module) -> String {
-    let mut base = String::with_capacity(DERIVE_PRELUDE.len() + source.len() + 64);
-    base.push_str(DERIVE_PRELUDE);
+    let prelude = derive_prelude();
+    let mut base = String::with_capacity(prelude.len() + source.len() + 64);
+    base.push_str(prelude);
     base.push('\n');
     let mut fn_spans: Vec<(String, (usize, usize))> = Vec::new();
     let mut keep_fns: Vec<String> = Vec::new();

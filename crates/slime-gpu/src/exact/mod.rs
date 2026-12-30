@@ -28,8 +28,16 @@ pub use startup_test::{
 };
 pub use type_check::{validate_precision_flow, PrecisionAnnotations};
 
-/// Embedded pure-`u32`/`f32` WGSL source for exact basic binary32 operations.
-pub const BASIC_EXACT_WGSL: &str = include_str!("wgsl/basic_exact.wgsl");
+/// Returns the embedded pure-`u32`/`f32` WGSL source for exact basic binary32 operations.
+pub fn basic_exact_wgsl() -> &'static str {
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| crate::wgsl_embeds::gunzip_str(crate::wgsl_embeds::BASIC_EXACT_WGSL_GZ))
+}
 
-/// Embedded pure-`u32` `vec2<u32>` binary64 + zero-table exact transcendental WGSL source.
-pub const TRANSCENDENTALS_EXACT_WGSL: &str = include_str!("wgsl/transcendentals_exact.wgsl");
+/// Returns the embedded pure-`u32` `vec2<u32>` binary64 + zero-table exact transcendental WGSL source.
+pub fn transcendentals_exact_wgsl() -> &'static str {
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        crate::wgsl_embeds::gunzip_str(crate::wgsl_embeds::TRANSCENDENTALS_EXACT_WGSL_GZ)
+    })
+}

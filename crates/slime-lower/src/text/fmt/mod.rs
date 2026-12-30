@@ -15,9 +15,11 @@ fn float_fmt_template(width: slime_check::PointerWidth) -> &'static slime_mir::M
     static W32: OnceLock<Result<slime_mir::Module, String>> = OnceLock::new();
     let slot = if width == slime_check::PointerWidth::W64 { &W64 } else { &W32 };
     let result = slot.get_or_init(|| {
+        let float_fmt_src =
+            slime_gpu::wgsl_embeds::gunzip_str(crate::lower_embeds::FLOAT_FMT_SLIME_GZ);
         let mut module = crate::compile_to_mir_for_target_with_edition(
             "float_fmt_template",
-            include_str!("../../float_fmt.slime"),
+            &float_fmt_src,
             BuildProfile::Dev,
             width,
             slime_syntax::Edition::V05,

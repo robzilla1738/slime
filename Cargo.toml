@@ -48,6 +48,16 @@ unwrap_used = "warn"
 [profile.dev.package.blake3]
 opt-level = 3
 
-# Give LLVM the whole crate when optimizing the release compiler.
+# Give LLVM the whole crate and cross-crate link when optimizing the release compiler.
 [profile.release]
+lto = "fat"
 codegen-units = 1
+
+# Optimize large third-party codegen/shader/DWARF backends for size while keeping
+# every slime-* crate at opt-level = 3 (with symbols intact).
+[profile.release.package]
+cranelift-assembler-x64 = { opt-level = "z" }
+cranelift-codegen = { opt-level = "z" }
+gimli = { opt-level = "z" }
+naga = { opt-level = "z" }
+regalloc2 = { opt-level = "z" }

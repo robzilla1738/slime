@@ -114,7 +114,10 @@ fail:
 }}
 
 "#, alignment = TrapCode::Alignment as u32, oom = TrapCode::OutOfMemory as u32);
-            out.push_str(&include_str!("../wasm_heap.ir").replace("OOM_CODE", &(TrapCode::OutOfMemory as u32).to_string()));
+            out.push_str(
+                &crate::runtime_embeds::gunzip_str(crate::runtime_embeds::blobs::WASM_HEAP_IR_GZ)
+                    .replace("OOM_CODE", &(TrapCode::OutOfMemory as u32).to_string()),
+            );
             let _ = writeln!(out, r#"
 define internal ptr @__slime_try_alloc(i64 %bytes) nounwind #0 {{
 entry:
