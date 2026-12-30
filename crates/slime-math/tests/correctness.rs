@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use slime_math::{
-    acos, acosf, asin, asinf, atan, atan2, atan2f, atanf, cos, cosf, exp, expf, fma, fmaf, log,
-    log2, log2f, logf, pow, powf, sin, sinf, soft_fma, soft_fmaf, sqrt, sqrtf, tan, tanf,
-    CANON_NAN_F32_BITS, CANON_NAN_F64_BITS,
+    acos, acosf, asin, asinf, atan, atan2, atan2f, atanf, cos, cosf, exp, expf, fma, fmaf, fmod,
+    fmodf, log, log2, log2f, logf, pow, powf, sin, sinf, soft_fma, soft_fmaf, sqrt, sqrtf, tan,
+    tanf, CANON_NAN_F32_BITS, CANON_NAN_F64_BITS,
 };
 
 fn xorshift64(s: &mut u64) -> u64 {
@@ -462,6 +462,7 @@ fn rust_c_native_and_wasm32_bit_exact_sha256_parity() {
             logf(x),
             log2f(x),
             powf(x, y),
+            fmodf(x, y),
             sqrtf(x),
             fmaf(x, y, 0.25),
             soft_fmaf(x, y, 0.25),
@@ -482,6 +483,7 @@ fn rust_c_native_and_wasm32_bit_exact_sha256_parity() {
             log(x),
             log2(x),
             pow(x, y),
+            fmod(x, y),
             sqrt(x),
             fma(x, y, 0.25),
             soft_fma(x, y, 0.25),
@@ -524,6 +526,7 @@ int main(int argc, char **argv) {
         wf(out, __slime_cr_logf(x));
         wf(out, __slime_cr_log2f(x));
         wf(out, __slime_cr_powf(x, y));
+        wf(out, __slime_cr_fmodf(x, y));
         wf(out, __slime_cr_sqrtf(x));
         wf(out, __slime_cr_fmaf(x, y, 0.25f));
         wf(out, __slime_cr_soft_fmaf(x, y, 0.25f));
@@ -543,6 +546,7 @@ int main(int argc, char **argv) {
         wd(out, __slime_cr_log(x));
         wd(out, __slime_cr_log2(x));
         wd(out, __slime_cr_pow(x, y));
+        wd(out, __slime_cr_fmod(x, y));
         wd(out, __slime_cr_sqrt(x));
         wd(out, __slime_cr_fma(x, y, 0.25));
         wd(out, __slime_cr_soft_fma(x, y, 0.25));
@@ -558,6 +562,7 @@ int main(int argc, char **argv) {
         cr_dir.join("slime_math_fma.c"),
         cr_dir.join("slime_math_f32.c"),
         cr_dir.join("slime_math_f64.c"),
+        cr_dir.join("slime_math_fmod.c"),
     ];
     let native_bin = out_dir.join("harness");
     let st = Command::new("clang")
@@ -601,7 +606,7 @@ const dv = new DataView(inp.buffer, inp.byteOffset, inp.byteLength);
 const n32 = dv.getUint32(0, true);
 const n64 = dv.getUint32(4, true);
 let off = 8;
-const out = Buffer.alloc(n32 * 14 * 4 + n64 * 14 * 8);
+const out = Buffer.alloc(n32 * 15 * 4 + n64 * 15 * 8);
 let oo = 0;
 const f32b = new ArrayBuffer(4);
 const f32dv = new DataView(f32b);
@@ -627,6 +632,7 @@ for (let i = 0; i < n32; i++) {
     wf(e.__slime_cr_logf(x));
     wf(e.__slime_cr_log2f(x));
     wf(e.__slime_cr_powf(x, y));
+    wf(e.__slime_cr_fmodf(x, y));
     wf(e.__slime_cr_sqrtf(x));
     wf(e.__slime_cr_fmaf(x, y, 0.25));
     wf(e.__slime_cr_soft_fmaf(x, y, 0.25));
@@ -645,6 +651,7 @@ for (let i = 0; i < n64; i++) {
     wd(e.__slime_cr_log(x));
     wd(e.__slime_cr_log2(x));
     wd(e.__slime_cr_pow(x, y));
+    wd(e.__slime_cr_fmod(x, y));
     wd(e.__slime_cr_sqrt(x));
     wd(e.__slime_cr_fma(x, y, 0.25));
     wd(e.__slime_cr_soft_fma(x, y, 0.25));
@@ -669,8 +676,8 @@ fs.writeFileSync(outPath, out);
         ]);
         for name in [
             "sinf", "cosf", "tanf", "asinf", "acosf", "atanf", "atan2f", "expf", "logf", "log2f",
-            "powf", "sqrtf", "fmaf", "soft_fmaf", "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
-            "exp", "log", "log2", "pow", "sqrt", "fma", "soft_fma",
+            "powf", "fmodf", "sqrtf", "fmaf", "soft_fmaf", "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
+            "exp", "log", "log2", "pow", "fmod", "sqrt", "fma", "soft_fma",
         ] {
             wcmd.arg(format!("-Wl,--export=__slime_cr_{name}"));
         }
@@ -693,11 +700,11 @@ fs.writeFileSync(outPath, out);
             let n32 = f32_x.len();
             let ops = [
                 "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "log2", "pow",
-                "sqrt", "fma", "soft_fma",
+                "fmod", "sqrt", "fma", "soft_fma",
             ];
             for i in 0..n32 {
                 for (oi, op) in ops.iter().enumerate() {
-                    let p = (i * 14 + oi) * 4;
+                    let p = (i * 15 + oi) * 4;
                     let rb = u32::from_le_bytes(rust_bytes[p..p + 4].try_into().expect("4 bytes"));
                     let wb = u32::from_le_bytes(wasm_bytes[p..p + 4].try_into().expect("4 bytes"));
                     if rb != wb {
@@ -709,10 +716,10 @@ fs.writeFileSync(outPath, out);
                     }
                 }
             }
-            let base64 = n32 * 14 * 4;
+            let base64 = n32 * 15 * 4;
             for i in 0..f64_x.len() {
                 for (oi, op) in ops.iter().enumerate() {
-                    let p = base64 + (i * 14 + oi) * 8;
+                    let p = base64 + (i * 15 + oi) * 8;
                     let rb = u64::from_le_bytes(rust_bytes[p..p + 8].try_into().expect("8 bytes"));
                     let wb = u64::from_le_bytes(wasm_bytes[p..p + 8].try_into().expect("8 bytes"));
                     if rb != wb {
@@ -729,7 +736,7 @@ fs.writeFileSync(outPath, out);
         assert_eq!(rust_sha, c_sha);
         assert_eq!(rust_sha, wasm_sha);
         eprintln!(
-            "PARITY OK ({opt}): f32={}x14, f64={}x14, sha256={rust_sha}",
+            "PARITY OK ({opt}): f32={}x15, f64={}x15, sha256={rust_sha}",
             f32_x.len(),
             f64_x.len()
         );

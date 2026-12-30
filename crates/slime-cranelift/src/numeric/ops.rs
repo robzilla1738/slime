@@ -20,6 +20,18 @@ use crate::lower::imports::Helper;
 use crate::lower::*;
 
 impl<'a, 'f> FnLowerer<'a, 'f> {
+    fn emit_canon_nan(&mut self, val: ClValue, ty: &Type) -> ClValue {
+        let is_nan = self.builder.ins().fcmp(FloatCC::Unordered, val, val);
+        let nan = if *ty == Type::F32 {
+            let bits = self.builder.ins().iconst(types::I32, i64::from(slime_math::CANON_NAN_F32_BITS));
+            self.builder.ins().bitcast(types::F32, MemFlagsData::new(), bits)
+        } else {
+            let bits = self.builder.ins().iconst(types::I64, slime_math::CANON_NAN_F64_BITS as i64);
+            self.builder.ins().bitcast(types::F64, MemFlagsData::new(), bits)
+        };
+        self.builder.ins().select(is_nan, nan, val)
+    }
+
     pub(crate) fn eval_binop_into(
         &mut self,
         op: BinOp,
@@ -365,15 +377,19 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 };
                 (res, ty.clone())
             }
-            BinOp::FAdd => (self.builder.ins().fadd(l, r), ty.clone()),
-            BinOp::FSub => (self.builder.ins().fsub(l, r), ty.clone()),
-            BinOp::FMul => (self.builder.ins().fmul(l, r), ty.clone()),
-            BinOp::FDiv => (self.builder.ins().fdiv(l, r), ty.clone()),
+            BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv => {
+                let res = match op {
+                    BinOp::FAdd => self.builder.ins().fadd(l, r),
+                    BinOp::FSub => self.builder.ins().fsub(l, r),
+                    BinOp::FMul => self.builder.ins().fmul(l, r),
+                    _ => self.builder.ins().fdiv(l, r),
+                };
+                (self.emit_canon_nan(res, ty), ty.clone())
+            }
             BinOp::FRem => {
-                let q = self.builder.ins().fdiv(l, r);
-                let t = self.builder.ins().trunc(q);
-                let p = self.builder.ins().fmul(t, r);
-                (self.builder.ins().fsub(l, p), ty.clone())
+                let fref = if *ty == Type::F32 { Helper::F32Fmod } else { Helper::F64Fmod };
+                let call = self.runtime_call(fref, &[l, r])?;
+                (self.builder.inst_results(call)[0], ty.clone())
             }
             BinOp::FMin | BinOp::FMax => {
                 // Cranelift preserves signed-zero ties but propagates NaNs.
@@ -530,25 +546,17 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     UnOp::FNeg => self.builder.ins().fneg(v),
                     UnOp::FSqrt => {
                         let res = self.builder.ins().sqrt(v);
-                        let is_nan = self.builder.ins().fcmp(FloatCC::Unordered, res, res);
-                        let nan = if ty == Type::F32 {
-                            let bits = self
-                                .builder
-                                .ins()
-                                .iconst(types::I32, i64::from(slime_math::CANON_NAN_F32_BITS));
-                            self.builder.ins().bitcast(types::F32, MemFlagsData::new(), bits)
-                        } else {
-                            let bits = self
-                                .builder
-                                .ins()
-                                .iconst(types::I64, slime_math::CANON_NAN_F64_BITS as i64);
-                            self.builder.ins().bitcast(types::F64, MemFlagsData::new(), bits)
-                        };
-                        self.builder.ins().select(is_nan, nan, res)
+                        self.emit_canon_nan(res, &ty)
                     }
                     UnOp::FAbs => self.builder.ins().fabs(v),
-                    UnOp::FFloor => self.builder.ins().floor(v),
-                    UnOp::FCeil => self.builder.ins().ceil(v),
+                    UnOp::FFloor => {
+                        let res = self.builder.ins().floor(v);
+                        self.emit_canon_nan(res, &ty)
+                    }
+                    UnOp::FCeil => {
+                        let res = self.builder.ins().ceil(v);
+                        self.emit_canon_nan(res, &ty)
+                    }
                     UnOp::FExp | UnOp::FLog | UnOp::FLog2 | UnOp::FTan | UnOp::FSin | UnOp::FCos | UnOp::FRound => {
                         let fref = match (op, &ty) {
                             (UnOp::FExp, Type::F32) => Helper::F32Exp,

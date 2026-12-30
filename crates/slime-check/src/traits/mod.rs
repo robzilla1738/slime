@@ -58,6 +58,8 @@ pub(crate) fn subst_trait_self_ty(ty: &Ty, trait_id: DefId, replacement: &Ty) ->
         Ty::Ptr(v) => Ty::Ptr(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::MutPtr(v) => Ty::MutPtr(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Secret(v) => Ty::Secret(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
+        Ty::Wrapping(v) => Ty::Wrapping(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
+        Ty::Saturating(v) => Ty::Saturating(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Chan(v) => Ty::Chan(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Lock(v) => Ty::Lock(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Iter(v) => Ty::Iter(Box::new(subst_trait_self_ty(v, trait_id, replacement))),

@@ -117,6 +117,16 @@ impl MirLowerCtx<'_> {
     }
 }
 
+pub(super) fn scalar_math_pub(
+    bc: &mut BodyCtx,
+    sym: BuiltinSym,
+    ty: Type,
+    args: &[Operand],
+    span: MirSpan,
+) -> Operand {
+    scalar_math(bc, sym, ty, None, args, span)
+}
+
 fn scalar_math(
     bc: &mut BodyCtx,
     sym: BuiltinSym,
