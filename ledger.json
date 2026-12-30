@@ -453,30 +453,6 @@
     "std/result.slime"
    ]
   },
-  "L06": {
-   "agent": "l06-builder",
-   "branch": "v0.1.0/work/L06-make-resource-effects-composable",
-   "since": "2026-12-30T08:28:22Z",
-   "until": "2026-12-30T20:40:46Z",
-   "writes": [
-    "contracts/v007_ops.toml",
-    "crates/slime-check/src/calls/mod.rs",
-    "crates/slime-check/src/console_rewrite.rs",
-    "crates/slime-check/src/effects",
-    "crates/slime-check/src/lib.rs",
-    "crates/slime-check/tests/r18_input_context.rs",
-    "crates/slime-check/tests/t01_frontend.rs",
-    "crates/slime-cli/src/cap_providers.rs",
-    "crates/slime-cli/tests/r14_contracts.rs",
-    "crates/slime-hir/src/attrs.rs",
-    "crates/slime-io/src/grant.rs",
-    "crates/slime-io/src/memory.rs",
-    "crates/slime-lower/src/fixed_clock.rs",
-    "crates/slime-mir/src/passes/no_alloc",
-    "crates/slime-pkg/src/trust.rs",
-    "docs/v0.1.0/evidence/orders/L06/README.md"
-   ]
-  },
   "L07": {
    "agent": "l07-builder",
    "branch": "v0.1.0/work/L07-close-the-value-and-numerics-model",
@@ -618,5 +594,32 @@
    "reviewer": "cedar"
   }
  },
- "review": {}
+ "review": {
+  "L06": {
+   "agent": "l06-builder",
+   "branch": "v0.1.0/work/L06-make-resource-effects-composable",
+   "commit": "cc9f75e8caab59451fa086016ceaab1e029814ba",
+   "evidence": "docs/v0.1.0/evidence/orders/L06/README.md",
+   "since": "2026-12-30T08:28:22Z",
+   "submitted": "2026-12-30T08:40:49Z",
+   "writes": [
+    "contracts/v007_ops.toml",
+    "crates/slime-check/src/calls/mod.rs",
+    "crates/slime-check/src/console_rewrite.rs",
+    "crates/slime-check/src/effects",
+    "crates/slime-check/src/lib.rs",
+    "crates/slime-check/tests/r18_input_context.rs",
+    "crates/slime-check/tests/t01_frontend.rs",
+    "crates/slime-cli/src/cap_providers.rs",
+    "crates/slime-cli/tests/r14_contracts.rs",
+    "crates/slime-hir/src/attrs.rs",
+    "crates/slime-io/src/grant.rs",
+    "crates/slime-io/src/memory.rs",
+    "crates/slime-lower/src/fixed_clock.rs",
+    "crates/slime-mir/src/passes/no_alloc",
+    "crates/slime-pkg/src/trust.rs",
+    "docs/v0.1.0/evidence/orders/L06/README.md"
+   ]
+  }
+ }
 }
