@@ -151,7 +151,7 @@ fn unavailable_capability_never_suggests_adding_an_effect_already_declared() {
     let dir = TempDir::new("unavailable-cap");
     for (cap, source) in [
         ("Chan", "pub fn main() uses { Chan } {}\n"),
-        ("Input", "fn main() uses { Input } {}\n"),
+        ("Mail", "capability Mail { fn send() }\nfn main() uses { Mail } {}\n"),
     ] {
         let file = dir.write(&format!("{cap}.slime"), source);
         let out = slime_in(&dir.0, &["check", file.to_str().expect("utf8 path")]);
