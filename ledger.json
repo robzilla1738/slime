@@ -526,29 +526,6 @@
     "crates/slime-vm/src/calls/shared.rs"
    ]
   },
-  "G01": {
-   "agent": "g01-builder",
-   "branch": "v0.1.0/work/G01-define-one-typed-compute-graph",
-   "since": "2026-12-30T10:58:36Z",
-   "until": "2026-12-30T23:20:36Z",
-   "writes": [
-    "crates/slime-gpu/src",
-    "crates/slime-lower/src/compute_graph.rs",
-    "crates/slime-lower/src/gpu/helpers.rs",
-    "crates/slime-lower/src/gpu/mod.rs",
-    "crates/slime-lower/src/gpu/pointwise.rs",
-    "crates/slime-lower/src/gpu_from_mir",
-    "crates/slime-lower/src/gpu_from_mir.rs",
-    "crates/slime-mir/src/gpu.rs",
-    "crates/slime-mir/src/graph",
-    "crates/slime-mir/src/graph.rs",
-    "crates/slime-mir/src/passes/gpu.rs",
-    "crates/slime-vm/src/compute_graph.rs",
-    "crates/slime-vm/src/gpu/eval.rs",
-    "crates/slime-vm/src/gpu/exec.rs",
-    "docs/spec/03-gpu-and-shaders.md"
-   ]
-  },
   "L08": {
    "agent": "l08-builder",
    "branch": "v0.1.0/work/L08-make-compile-time-code-predictable",
@@ -730,5 +707,31 @@
    "reviewer": "y01-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "G01": {
+   "agent": "g01-builder",
+   "branch": "v0.1.0/work/G01-define-one-typed-compute-graph",
+   "commit": "ac35b6afc47321dc2625b70ea588644be37aaf35",
+   "evidence": "docs/v0.1.0/evidence/orders/G01/README.md",
+   "since": "2026-12-30T10:58:36Z",
+   "submitted": "2026-12-30T11:33:26Z",
+   "writes": [
+    "crates/slime-gpu/src",
+    "crates/slime-lower/src/compute_graph.rs",
+    "crates/slime-lower/src/gpu/helpers.rs",
+    "crates/slime-lower/src/gpu/mod.rs",
+    "crates/slime-lower/src/gpu/pointwise.rs",
+    "crates/slime-lower/src/gpu_from_mir",
+    "crates/slime-lower/src/gpu_from_mir.rs",
+    "crates/slime-mir/src/gpu.rs",
+    "crates/slime-mir/src/graph",
+    "crates/slime-mir/src/graph.rs",
+    "crates/slime-mir/src/passes/gpu.rs",
+    "crates/slime-vm/src/compute_graph.rs",
+    "crates/slime-vm/src/gpu/eval.rs",
+    "crates/slime-vm/src/gpu/exec.rs",
+    "docs/spec/03-gpu-and-shaders.md"
+   ]
+  }
+ }
 }
