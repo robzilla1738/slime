@@ -586,10 +586,12 @@
    "agent": "s03-builder",
    "branch": "v0.1.0/work/S03-make-every-wait-cooperative",
    "since": "2026-12-30T10:59:32Z",
-   "until": "2026-12-30T22:59:32Z",
+   "until": "2026-12-30T23:25:32Z",
    "writes": [
     "crates/slime-io/src/os.rs",
+    "crates/slime-io/tests/s03_dns_deadline.rs",
     "crates/slime-llvm/src/driver.rs",
+    "docs/v0.1.0/evidence/orders/S03",
     "runtime/contracts/run_sanitizers.py",
     "runtime/slime-rt-io",
     "runtime/slime-rt-store/slime_cap_db.c",
