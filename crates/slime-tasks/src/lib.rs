@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod compose;
+pub mod containment;
 pub mod frame;
 pub mod par_for;
 pub mod reference;
@@ -20,6 +21,10 @@ pub use compose::{
     select_recv, spawn_actor, spawn_producer, spawn_result, spawn_result_with_priority,
     ActorHandle, RaceBranch, RacePoll, RaceStep, ScopedHandle, SelectOutcome, SelectResult,
     SelectSet,
+};
+pub use containment::{
+    run_isolated_task, CleanupCallback, CleanupTrapInfo, IsolatedHandle, IsolatedScope,
+    IsolatedTaskCtx, LockPoisonInfo, TaskFailureError, TaskGuardState, TaskOutcome, TrapKind,
 };
 pub use frame::{
     CancelEntry, CancelEvent, CancelFn, EventHook, FrameRef, ParkedWaitKind, RuntimeEvent,

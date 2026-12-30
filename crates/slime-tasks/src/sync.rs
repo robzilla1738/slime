@@ -1572,6 +1572,7 @@ struct LockState<T> {
     next_ticket: u64,
     serving_ticket: u64,
     waiters: VecDeque<(TaskId, u64)>,
+    poisoned: Option<crate::containment::LockPoisonInfo>,
     data: T,
 }
 
@@ -1602,6 +1603,7 @@ impl<T: Send + 'static> Lock<T> {
                 next_ticket: 0,
                 serving_ticket: 0,
                 waiters: VecDeque::new(),
+                poisoned: None,
                 data,
             }),
             wake,
@@ -1702,16 +1704,70 @@ impl<T: Send + 'static> Lock<T> {
         }
     }
 
+    /// Returns poison metadata if a previous owner faulted while holding this lock.
+    pub fn is_poisoned(&self) -> Option<crate::containment::LockPoisonInfo> {
+        self.lock_state().poisoned.clone()
+    }
+
+    /// Clear any recorded poison state and return the previous metadata.
+    pub fn clear_poison(&self) -> Option<crate::containment::LockPoisonInfo> {
+        self.lock_state().poisoned.take()
+    }
+
+    /// Acquire variant that surfaces [`TaskError::LockPoisoned`] instead of
+    /// granting access to state left behind by a faulting owner.
+    pub fn poll_acquire_checked(self: &Arc<Self>, task_id: TaskId) -> Result<bool, TaskError> {
+        {
+            let mut st = self.lock_state();
+            if let Some(info) = st.poisoned.clone() {
+                st.waiters.retain(|&(id, _)| id != task_id);
+                if let Some(wg) = &self.wait_graph {
+                    wg.clear_waiting(task_id);
+                }
+                return Err(TaskError::LockPoisoned(info));
+            }
+        }
+        Ok(self.poll_acquire(task_id))
+    }
+
     pub fn release(&self, task_id: TaskId) -> Result<(), TaskError> {
+        self.release_inner(task_id, None)
+    }
+
+    /// Release ownership, mark the lock poisoned, and wake every waiter so
+    /// subsequent acquirers observe [`TaskError::LockPoisoned`] without deadlocking.
+    pub fn release_poisoned(
+        &self,
+        task_id: TaskId,
+        poison: crate::containment::LockPoisonInfo,
+    ) -> Result<(), TaskError> {
+        self.release_inner(task_id, Some(poison))
+    }
+
+    fn release_inner(
+        &self,
+        task_id: TaskId,
+        poison: Option<crate::containment::LockPoisonInfo>,
+    ) -> Result<(), TaskError> {
         let released_ticket;
-        let next_waiter;
+        let to_wake: Vec<TaskId>;
         {
             let mut st = self.lock_state();
             match st.owner {
                 Some((owner, ticket)) if owner == task_id => {
                     released_ticket = ticket;
                     st.owner = None;
-                    next_waiter = st.waiters.front().map(|&(id, _)| id);
+                    if let Some(info) = poison {
+                        st.poisoned = Some(info);
+                        to_wake = st.waiters.drain(..).map(|(id, _)| id).collect();
+                        if let Some(wg) = &self.wait_graph {
+                            for &wid in &to_wake {
+                                wg.clear_waiting(wid);
+                            }
+                        }
+                    } else {
+                        to_wake = st.waiters.front().map(|&(id, _)| id).into_iter().collect();
+                    }
                     if let Some(wg) = &self.wait_graph {
                         wg.remove_holder(self.id, task_id);
                     }
@@ -1731,8 +1787,10 @@ impl<T: Send + 'static> Lock<T> {
                 ticket: released_ticket,
             });
         }
-        if let (Some(target), Some(w)) = (next_waiter, &self.wake) {
-            w(target);
+        if let Some(w) = &self.wake {
+            for target in to_wake {
+                w(target);
+            }
         }
         Ok(())
     }

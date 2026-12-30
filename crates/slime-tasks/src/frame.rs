@@ -228,6 +228,8 @@ pub enum TaskError {
         /// Current owner, if any.
         owner: Option<TaskId>,
     },
+    /// Lock was released in a poisoned state by a faulting task.
+    LockPoisoned(crate::containment::LockPoisonInfo),
     /// Invalid configuration (e.g. zero channel capacity).
     InvalidConfig(&'static str),
 }
@@ -246,6 +248,7 @@ impl fmt::Display for TaskError {
             Self::NotLockOwner { task_id, owner } => {
                 write!(f, "task {} does not own lock (owner: {owner:?})", task_id.0)
             }
+            Self::LockPoisoned(info) => write!(f, "{info}"),
             Self::InvalidConfig(msg) => write!(f, "invalid config: {msg}"),
         }
     }

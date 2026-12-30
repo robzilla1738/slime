@@ -392,23 +392,14 @@ pub fn compile_native_with_units(
         );
     }
     let uses_trap_site = options.trap_mode == TrapMode::TrapSite || has_sym("__slime_trap_site");
-    if uses_trap_site {
-        shim.push_str(
-            "#include <stdint.h>\n\
-             #include \"slime_rt.h\"\n\
-             void __slime_trap_site(int32_t code, uint32_t site_id, uint64_t v0, uint64_t v1) { slime_trap_site(code, site_id, v0, v1); }\n\
-             void __slime_trap(int32_t code) { slime_trap_site(code, 0xffffffffu, 0, 0); }\n\
-             void __slime_set_trap_site_id(uint32_t site_id) { slime_set_trap_site_id(site_id); }\n\
-             uint32_t __slime_frame_push(uint32_t func_id) { return slime_frame_push(func_id); }\n\
-             void __slime_frame_set_site(uint32_t depth, uint32_t site_id) { slime_frame_set_site(depth, site_id); }\n\
-             void __slime_frame_restore(uint32_t depth) { slime_frame_restore(depth); }\n",
-        );
-    } else if options.trap_mode == TrapMode::TrapCode {
-        shim.push_str(
-            "#include <stdlib.h>\n\
-             #include <stdint.h>\n\
-             void __slime_trap(int32_t code) { _Exit(100 + code); }\n",
-        );
+    let include_containment = uses_tasks
+        || has_sym("__slime_task_run_isolated")
+        || harness_c.is_some_and(|h| h.contains("__slime_task_"));
+    if uses_trap_site || options.trap_mode == TrapMode::TrapCode {
+        shim.push_str(&crate::containment::native_containment_shim_c(
+            uses_trap_site,
+            include_containment,
+        ));
     }
     if let Some(h) = harness_c {
         shim.push('\n');

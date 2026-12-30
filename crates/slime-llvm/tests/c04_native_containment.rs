@@ -1,0 +1,444 @@
+//! End-to-end native LLVM task-trap containment tests (`C04`):
+//! - 1,000 busy tasks across every `TrapCode`, cleanup double-trap, lock-poison
+//!   propagation, exact source line from `.traps.json`, and 999/999 completion.
+//! - `main` trapping directly still exits `100 + trap_code` in `TrapCode` mode.
+//! - Bare-metal `-DSLIME_FREESTANDING` retains `__builtin_trap()`.
+//! - Optional ASan+LSan(`detect_leaks=1`)+UBSan and TSan verification of the
+//!   generated containment runtime on Linux x86-64.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use slime_diagnostics::SourceMap;
+use slime_llvm::containment::native_containment_shim_c;
+use slime_llvm::emit::emit_module_with_trap_sources;
+use slime_llvm::{compile_native, CodegenOptions, OptLevel, Target, TrapMode};
+use slime_mir::*;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("slime_c04_nat_{}_{}", tag, std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn build_module_with_sources() -> (Module, SourceMap, Vec<(TrapCode, u32)>) {
+    let mut sources = SourceMap::new();
+    let src = (1..=300)
+        .map(|n| format!("line_{n}();\n"))
+        .collect::<String>();
+    let fid = sources.add_file("native_worker.slime", src);
+    let line_span = |line: u32| {
+        let start = (1..line)
+            .map(|n| format!("line_{n}();\n").len() as u32)
+            .sum::<u32>();
+        Span::new(fid.0, start, start + 6)
+    };
+
+    let mut m = Module::new("c04_native");
+    let mut ok = Function::new("ok_worker", Type::I64, line_span(1));
+    ok.is_pub = true;
+    let x_lid = ok.add_param("x", Type::I64, false, line_span(1));
+    let ret_lid = ok.add_local("_ret", Type::I64, true, line_span(1));
+    let bb = ok.add_block();
+    ok.block_mut(bb).push(Statement::Assign {
+        place: Place::local(ret_lid),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::CheckedAdd,
+            lhs: Operand::Copy(Place::local(x_lid)),
+            rhs: Operand::Const(ConstValue::I64(41)),
+        },
+        span: line_span(5),
+    });
+    ok.block_mut(bb).set_term(Terminator::Return {
+        value: Operand::Copy(Place::local(ret_lid)),
+        span: line_span(6),
+    });
+    m.add_function(ok);
+
+    let specs = vec![
+        (TrapCode::IntegerOverflow, 11u32, "trap_ovf"),
+        (TrapCode::DivideByZero, 22, "trap_div"),
+        (TrapCode::OutOfBounds, 33, "trap_oob"),
+        (TrapCode::StaleHandle, 44, "trap_stale"),
+        (TrapCode::Panic, 55, "trap_panic"),
+        (TrapCode::AssertFailed, 66, "trap_assert"),
+        (TrapCode::OutOfMemory, 77, "trap_oom"),
+        (TrapCode::Unreachable, 88, "trap_unreach"),
+        (TrapCode::Alignment, 99, "trap_align"),
+        (TrapCode::WrongTable, 110, "trap_wrong"),
+        (TrapCode::InvalidEnumTag, 121, "trap_tag"),
+        (TrapCode::InvalidRefinement, 132, "trap_ref"),
+    ];
+    let mut expected = Vec::new();
+    for (code, line, name) in specs {
+        let mut f = Function::new(name, Type::I64, line_span(line));
+        f.is_pub = true;
+        let b = f.add_block();
+        f.block_mut(b).set_term(Terminator::Trap {
+            code,
+            span: line_span(line),
+        });
+        m.add_function(f);
+        expected.push((code, line));
+    }
+
+    let mut ctrap = Function::new("cleanup_trap_fn", Type::Unit, line_span(205));
+    ctrap.is_pub = true;
+    let cb = ctrap.add_block();
+    ctrap.block_mut(cb).set_term(Terminator::Trap {
+        code: TrapCode::AssertFailed,
+        span: line_span(205),
+    });
+    m.add_function(ctrap);
+
+    let mut main_fn = Function::new("main_oob", Type::I64, line_span(250));
+    main_fn.is_pub = true;
+    let mb = main_fn.add_block();
+    main_fn.block_mut(mb).set_term(Terminator::Trap {
+        code: TrapCode::OutOfBounds,
+        span: line_span(250),
+    });
+    m.add_function(main_fn);
+
+    (m, sources, expected)
+}
+
+#[test]
+fn native_thousand_tasks_contain_every_trap_cleanup_double_trap_and_poison_lock() {
+    let (m, sources, expected) = build_module_with_sources();
+    let opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O3,
+        trap_mode: TrapMode::TrapSite,
+        tree_shake: false,
+        ..Default::default()
+    };
+    let emitted = emit_module_with_trap_sources(&m, &opts, None, Some(&sources)).expect("emit");
+    let traps_json = emitted.trap_table.to_json();
+    let dir = temp_dir("1000");
+    let json_path = dir.join("c04.traps.json");
+    fs::write(&json_path, &traps_json).expect("write traps json");
+
+    let harness = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+extern int64_t ok_worker(int64_t x);
+extern int64_t trap_ovf(void);
+extern int64_t trap_div(void);
+extern int64_t trap_oob(void);
+extern int64_t trap_stale(void);
+extern int64_t trap_panic(void);
+extern int64_t trap_assert(void);
+extern int64_t trap_oom(void);
+extern int64_t trap_unreach(void);
+extern int64_t trap_align(void);
+extern int64_t trap_wrong(void);
+extern int64_t trap_tag(void);
+extern int64_t trap_ref(void);
+extern void cleanup_trap_fn(void);
+
+typedef int64_t (*trap_fn_t)(void);
+typedef struct TaskCtx {
+    int64_t arg;
+    int64_t result;
+    trap_fn_t fault;
+    int use_lock;
+    int cleanup_log[4];
+    int cleanup_len;
+    uint64_t *lock_blk;
+} TaskCtx;
+
+static void record_cleanup_1(void *p) {
+    TaskCtx *c = (TaskCtx *)p;
+    c->cleanup_log[c->cleanup_len++] = 1;
+}
+static void record_cleanup_2_trap(void *p) {
+    TaskCtx *c = (TaskCtx *)p;
+    c->cleanup_log[c->cleanup_len++] = 2;
+    cleanup_trap_fn();
+}
+static void record_cleanup_3(void *p) {
+    TaskCtx *c = (TaskCtx *)p;
+    c->cleanup_log[c->cleanup_len++] = 3;
+}
+static void mock_release(void *blk, uint64_t tid) {
+    (void)tid;
+    uint64_t *hdr = (uint64_t *)blk;
+    hdr[1] = 0; /* holder_tid released */
+}
+
+static void task_entry(void *p) {
+    TaskCtx *c = (TaskCtx *)p;
+    if (c->fault) {
+        __slime_task_push_cleanup(record_cleanup_1, c);
+        __slime_task_push_cleanup(record_cleanup_2_trap, c);
+        __slime_task_push_cleanup(record_cleanup_3, c);
+        if (c->use_lock) {
+            c->lock_blk[1] = 42;
+            __slime_task_push_lock(c->lock_blk, 42, mock_release);
+        }
+        c->result = c->fault();
+        return;
+    }
+    c->result = ok_worker(c->arg);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    FILE *fp = fopen(argv[1], "rb");
+    if (!fp) return 3;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    char *json = (char *)malloc((size_t)sz + 1);
+    if (!json) return 4;
+    if (fread(json, 1, (size_t)sz, fp) != (size_t)sz) { free(json); fclose(fp); return 5; }
+    json[sz] = '\0';
+    fclose(fp);
+    __slime_task_set_traps_json(json);
+
+    trap_fn_t fns[12] = {
+        trap_ovf, trap_div, trap_oob, trap_stale, trap_panic, trap_assert,
+        trap_oom, trap_unreach, trap_align, trap_wrong, trap_tag, trap_ref
+    };
+    int32_t codes[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 13, 15 };
+    uint32_t lines[12] = { 11, 22, 33, 44, 55, 66, 77, 88, 99, 110, 121, 132 };
+
+    for (int k = 0; k < 12; k++) {
+        int fault_idx = (k * 71 + 19) % 1000;
+        uint64_t lock_blk[4] = {0, 0, 0, 0};
+        int ok_count = 0;
+        int fail_count = 0;
+        for (int i = 0; i < 1000; i++) {
+            TaskCtx ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.arg = i;
+            ctx.fault = (i == fault_idx) ? fns[k] : NULL;
+            ctx.use_lock = (i == fault_idx);
+            ctx.lock_blk = lock_blk;
+            SlimeTaskError err;
+            int rc = __slime_task_run_isolated((uint64_t)(i + 1), task_entry, &ctx, NULL, NULL, &err);
+            if (i == fault_idx) {
+                if (rc != 1) { fprintf(stderr, "k=%d expected trap\n", k); return 10; }
+                if (err.trap_code != codes[k]) { fprintf(stderr, "k=%d bad code %d\n", k, err.trap_code); return 11; }
+                if (err.line != lines[k]) { fprintf(stderr, "k=%d bad line %u != %u\n", k, err.line, lines[k]); return 12; }
+                if (err.cleanup_ran != 3 || err.cleanup_trap_code != 6 || err.cleanup_trap_line != 205 || err.cleanup_remaining_ran != 1) {
+                    fprintf(stderr, "k=%d bad cleanup ran=%u code=%d line=%u rem=%u\n",
+                        k, err.cleanup_ran, err.cleanup_trap_code, err.cleanup_trap_line, err.cleanup_remaining_ran);
+                    return 13;
+                }
+                if (ctx.cleanup_log[0] != 3 || ctx.cleanup_log[1] != 2 || ctx.cleanup_log[2] != 1) {
+                    fprintf(stderr, "k=%d bad LIFO order\n", k);
+                    return 14;
+                }
+                if (err.poisoned_locks != 1 || lock_blk[1] != 0 || lock_blk[2] != (uint64_t)(uint32_t)codes[k]) {
+                    fprintf(stderr, "k=%d lock not poisoned\n", k);
+                    return 15;
+                }
+                fail_count++;
+            } else {
+                if (rc != 0 || ctx.result != i + 41) {
+                    fprintf(stderr, "k=%d i=%d sibling corrupted rc=%d res=%lld\n", k, i, rc, (long long)ctx.result);
+                    return 16;
+                }
+                ok_count++;
+            }
+        }
+        if (ok_count != 999 || fail_count != 1) return 17;
+    }
+    __slime_task_set_traps_json(NULL);
+    free(json);
+    printf("NATIVE_1000_OK:12\n");
+    return 0;
+}
+"#;
+    let exe = dir.join("c04_nat");
+    compile_native(&emitted.llvm_ir, &exe, &opts, Some(harness)).expect("compile native");
+    let out = Command::new(&exe).arg(&json_path).output().expect("run native");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("NATIVE_1000_OK:12"),
+        "native failed status={:?} stdout={stdout:?} stderr={stderr:?}",
+        out.status
+    );
+    assert_eq!(expected.len(), 12);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn main_trap_still_exits_100_plus_code_in_trap_code_mode() {
+    let (m, _, _) = build_module_with_sources();
+    let opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O3,
+        trap_mode: TrapMode::TrapCode,
+        tree_shake: false,
+        ..Default::default()
+    };
+    let emitted = emit_module_with_trap_sources(&m, &opts, None, None).expect("emit");
+    let dir = temp_dir("main_exit");
+    let exe = dir.join("main_oob");
+    let harness = r#"
+#include <stdint.h>
+extern int64_t main_oob(void);
+int main(void) { return (int)main_oob(); }
+"#;
+    compile_native(&emitted.llvm_ir, &exe, &opts, Some(harness)).expect("compile main_oob");
+    let out = Command::new(&exe).output().expect("run main_oob");
+    assert_eq!(out.status.code(), Some(103), "main OOB must exit 103");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn containment_shim_sanitizers_and_freestanding_compile_clean() {
+    let shim = native_containment_shim_c(false, true);
+    let dir = temp_dir("san");
+    let shim_c = dir.join("shim.c");
+    fs::write(&shim_c, &shim).expect("write shim");
+
+    // Verify bare-metal freestanding compiles cleanly with zero libc dependency.
+    let bare_obj = dir.join("bare.o");
+    let bare = Command::new("clang")
+        .args(["-c", "-ffreestanding", "-DSLIME_FREESTANDING", "-Wall", "-Wextra", "-Werror"])
+        .arg(&shim_c)
+        .arg("-o")
+        .arg(&bare_obj)
+        .output()
+        .expect("clang bare");
+    assert!(
+        bare.status.success(),
+        "freestanding compile failed: {}",
+        String::from_utf8_lossy(&bare.stderr)
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        let driver_c = dir.join("mt_driver.c");
+        fs::write(
+            &driver_c,
+            format!(
+                r#"#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+{shim}
+typedef struct Arg {{ uint64_t id; int trapped; int ok; }} Arg;
+static void clean_ok(void *p) {{ ((Arg *)p)->ok++; }}
+static void clean_boom(void *p) {{ ((Arg *)p)->ok++; __slime_trap(6); }}
+static void entry(void *p) {{
+    Arg *a = (Arg *)p;
+    __slime_task_push_cleanup(clean_ok, a);
+    if (a->id == 500) {{
+        __slime_task_push_cleanup(clean_boom, a);
+        __slime_trap(3);
+    }}
+}}
+static void *worker(void *p) {{
+    Arg *args = (Arg *)p;
+    for (int i = 0; i < 250; i++) {{
+        SlimeTaskError err;
+        int rc = __slime_task_run_isolated(args[i].id, entry, &args[i], NULL, NULL, &err);
+        args[i].trapped = rc;
+    }}
+    return NULL;
+}}
+int main(void) {{
+    Arg args[1000];
+    for (int i = 0; i < 1000; i++) {{ args[i].id = (uint64_t)i; args[i].trapped = 0; args[i].ok = 0; }}
+    pthread_t th[4];
+    for (int t = 0; t < 4; t++) pthread_create(&th[t], NULL, worker, &args[t * 250]);
+    for (int t = 0; t < 4; t++) pthread_join(th[t], NULL);
+    int fails = 0, oks = 0;
+    for (int i = 0; i < 1000; i++) {{
+        if (i == 500) {{
+            if (args[i].trapped != 1 || args[i].ok != 2) return 10;
+            fails++;
+        }} else {{
+            if (args[i].trapped != 0 || args[i].ok != 1) return 11;
+            oks++;
+        }}
+    }}
+    printf("SAN_1000_OK:%d:%d\n", oks, fails);
+    return 0;
+}}
+"#
+            ),
+        )
+        .expect("write mt_driver");
+
+        let asan_exe = dir.join("mt_asan");
+        let asan_cc = Command::new("clang")
+            .args([
+                "-O1",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+                "-pthread",
+            ])
+            .arg(&driver_c)
+            .arg("-o")
+            .arg(&asan_exe)
+            .output()
+            .expect("clang asan");
+        assert!(
+            asan_cc.status.success(),
+            "asan compile failed: {}",
+            String::from_utf8_lossy(&asan_cc.stderr)
+        );
+        let asan_run = Command::new(&asan_exe)
+            .env("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")
+            .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+            .output()
+            .expect("run asan");
+        assert!(
+            asan_run.status.success()
+                && String::from_utf8_lossy(&asan_run.stdout).contains("SAN_1000_OK:999:1"),
+            "asan failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&asan_run.stdout),
+            String::from_utf8_lossy(&asan_run.stderr)
+        );
+
+        let tsan_exe = dir.join("mt_tsan");
+        let tsan_cc = Command::new("clang")
+            .args([
+                "-O1",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=thread",
+                "-pthread",
+            ])
+            .arg(&driver_c)
+            .arg("-o")
+            .arg(&tsan_exe)
+            .output()
+            .expect("clang tsan");
+        assert!(
+            tsan_cc.status.success(),
+            "tsan compile failed: {}",
+            String::from_utf8_lossy(&tsan_cc.stderr)
+        );
+        let tsan_run = Command::new(&tsan_exe)
+            .env("TSAN_OPTIONS", "halt_on_error=1")
+            .output()
+            .expect("run tsan");
+        assert!(
+            tsan_run.status.success()
+                && String::from_utf8_lossy(&tsan_run.stdout).contains("SAN_1000_OK:999:1"),
+            "tsan failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&tsan_run.stdout),
+            String::from_utf8_lossy(&tsan_run.stderr)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

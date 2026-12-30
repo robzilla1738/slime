@@ -1266,6 +1266,99 @@ export async function loadSlimeWasm(source, options = {}) {
     call(name, ...args) {
       return invoke(exports, wasmMemory, name, args, traps);
     },
+    callIsolated(name, args = [], opts = {}) {
+      const taskId = opts.taskId ?? 0;
+      const cleanups = opts.cleanups ?? [];
+      const heldLocks = opts.heldLocks ?? [];
+      const spGlobal = exports.__stack_pointer;
+      const savedSp = spGlobal instanceof WebAssembly.Global && spGlobal.mutable ? spGlobal.value : null;
+      const resetState = () => {
+        if (savedSp !== null) spGlobal.value = savedSp;
+        if (wasmMemory) {
+          const dv = new DataView(wasmMemory.buffer);
+          const tc = exports.__slime_trap_code;
+          if (tc instanceof WebAssembly.Global && (tc.value >>> 0) + 4 <= wasmMemory.buffer.byteLength) {
+            dv.setUint32(tc.value >>> 0, 0, true);
+          }
+          const sc = exports.__slime_trap_site_id;
+          if (sc instanceof WebAssembly.Global && (sc.value >>> 0) + 4 <= wasmMemory.buffer.byteLength) {
+            dv.setUint32(sc.value >>> 0, TRAP_SITE_NONE, true);
+          }
+          const dc = exports.__slime_frame_depth;
+          if (dc instanceof WebAssembly.Global && (dc.value >>> 0) + 4 <= wasmMemory.buffer.byteLength) {
+            dv.setUint32(dc.value >>> 0, 0, true);
+          }
+        }
+      };
+      const toErr = (e) => ({
+        taskId,
+        code: e instanceof SlimeTrapError ? e.code : 5,
+        trapKind: e instanceof SlimeTrapError ? e.trapKind : "PANIC",
+        file: e instanceof SlimeTrapError ? e.file : "",
+        line: e instanceof SlimeTrapError ? e.line : 0,
+        col: e instanceof SlimeTrapError ? e.col : 0,
+        function: e instanceof SlimeTrapError ? e.function : name,
+        detail: e instanceof SlimeTrapError ? e.detail : String(e?.message ?? e),
+        stackFrames: e instanceof SlimeTrapError ? e.stackFrames : [],
+      });
+
+      let value;
+      let primary = null;
+      try {
+        value = invoke(exports, wasmMemory, name, args, traps);
+      } catch (e) {
+        resetState();
+        primary = toErr(e);
+      }
+
+      let cleanupRan = 0;
+      let cleanupTrap = null;
+      for (let i = cleanups.length - 1; i >= 0; i--) {
+        cleanupRan += 1;
+        const c = cleanups[i];
+        try {
+          if (typeof c === "function") c();
+          else invoke(exports, wasmMemory, c.name, c.args ?? [], traps);
+        } catch (ce) {
+          resetState();
+          if (!cleanupTrap) {
+            cleanupTrap = { ...toErr(ce), remainingCleanupsRan: i };
+          }
+          if (!primary) primary = toErr(ce);
+        }
+      }
+
+      const poisonedLocks = [];
+      if (primary) {
+        for (let i = heldLocks.length - 1; i >= 0; i--) {
+          const lk = heldLocks[i];
+          const lockId = typeof lk === "number" ? lk : lk.id;
+          poisonedLocks.push(lockId);
+          if (
+            lk &&
+            typeof lk === "object" &&
+            (typeof lk.ptr === "number" || typeof lk.ptr === "bigint") &&
+            wasmMemory
+          ) {
+            const rawPtr = typeof lk.ptr === "bigint" ? Number(lk.ptr) : lk.ptr;
+            const off = rawPtr >>> 0;
+            if (off !== 0 && off + 32 <= wasmMemory.buffer.byteLength) {
+              const dv = new DataView(wasmMemory.buffer);
+              dv.setBigUint64(off + 8, 0n, true);
+              dv.setBigUint64(off + 16, BigInt(primary.code || 5), true);
+              const meta = (BigInt(taskId >>> 0) << 32n) | BigInt(primary.line >>> 0);
+              dv.setBigUint64(off + 24, meta, true);
+            }
+          }
+          if (opts.onPoisonLock) opts.onPoisonLock(lockId, primary);
+        }
+        return {
+          ok: false,
+          error: { ...primary, cleanupRan, cleanupTrap, poisonedLocks },
+        };
+      }
+      return { ok: true, value, cleanupRan };
+    },
     /**
      * Attach Canvas/WebGPU bootstrap hooks and start a requestAnimationFrame loop.
      */

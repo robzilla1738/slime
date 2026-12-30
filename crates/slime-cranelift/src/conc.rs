@@ -438,23 +438,34 @@ impl JitHostState {
         }
     }
 
-    fn lock_acquire(&self, handle: u64) -> Result<(SharedLock, TaskId), TrapCode> {
+    fn lock_acquire(&mut self, handle: u64) -> Result<(SharedLock, TaskId), TrapCode> {
         let (lock, notify) = self.sync.lock_entry(handle)?;
         let task = self.task_id();
         if lock.is_owned_by(task) {
             return Err(TrapCode::Panic);
         }
-        let fiber = self.parking_fiber();
+        let on_fiber = self.parking_fiber().is_some();
         let wait_label = format!("Lock.acquire(lock #{handle})");
         loop {
-            if self.task_cancelled() || fiber.is_some_and(|f| f.is_cancelled()) {
+            if self.task_cancelled() || self.parking_fiber().is_some_and(|f| f.is_cancelled()) {
                 return Err(TrapCode::Panic);
             }
-            let seen = if fiber.is_some() { 0 } else { notify.gen() };
-            if lock.poll_acquire(task) {
-                return Ok((lock, task));
+            let seen = if on_fiber { 0 } else { notify.gen() };
+            match lock.poll_acquire_checked(task) {
+                Ok(true) => return Ok((lock, task)),
+                Ok(false) => {}
+                Err(slime_tasks::TaskError::LockPoisoned(info)) => {
+                    self.record_rt_trap_ops(
+                        TrapOperandKind::None,
+                        handle,
+                        0,
+                        Some(info.to_string()),
+                    );
+                    return Err(TrapCode::from_u32(info.trap_code).unwrap_or(TrapCode::Panic));
+                }
+                Err(_) => return Err(TrapCode::Panic),
             }
-            if fiber.is_some() {
+            if on_fiber {
                 self.yield_fiber_wait(&wait_label, false, false);
             } else {
                 notify.wait_since(seen, Duration::from_millis(5));

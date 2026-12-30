@@ -331,9 +331,18 @@ pub(crate) fn emit_conc_helpers(out: &mut String, m: &Module, options: &CodegenO
 
 // Wasm executes tasks inline. An occupied lock here means the current
 // callback would borrow its own payload mutably for a second time.
+// Header layout (32 bytes): { ptr raw_lock (0), i64 holder_tid (8), i64 poison_code (16), i64 poison_meta (24) }.
 fn emit_wasm_lock_acquire(out: &mut String) {
     out.push_str(
-        "  %tp = getelementptr i8, ptr %blk, i64 8
+        "  %pp = getelementptr i8, ptr %blk, i64 16
+  %pcode = load i64, ptr %pp, align 8
+  %poisoned = icmp ne i64 %pcode, 0
+  br i1 %poisoned, label %poison_fail, label %chk_owner
+poison_fail:
+  call void @__slime_trap(i32 5)
+  unreachable
+chk_owner:
+  %tp = getelementptr i8, ptr %blk, i64 8
   %owner = load i64, ptr %tp, align 8
   %busy = icmp ne i64 %owner, 0
   br i1 %busy, label %fail, label %held
@@ -351,7 +360,15 @@ fn emit_lock_acquire(out: &mut String, ret_hdr: &str, workers: &crate::emit::Int
         "  %lk = load ptr, ptr %blk, align 8
   %tid = call i64 @slime_lock_acquire_blocking(ptr %lk)
   %failed = icmp eq i64 %tid, 0
-  br i1 %failed, label %fail, label %held
+  br i1 %failed, label %fail, label %chk_poison
+chk_poison:
+  %pp = getelementptr i8, ptr %blk, i64 16
+  %pcode = load i64, ptr %pp, align 8
+  %poisoned = icmp ne i64 %pcode, 0
+  br i1 %poisoned, label %poison_rel, label %held
+poison_rel:
+  call i1 @slime_lock_release(ptr %lk, i64 %tid)
+  br label %fail
 fail:
 ",
     );
@@ -764,9 +781,9 @@ pub(crate) fn emit_conc_intrinsic(
             let _ = writeln!(out, "  ret void");
         }
         MirIntrinsic::LockNew { elem_ty } => {
-            // Wrapper: { ptr raw_lock (offset 0), i64 holder_tid (offset 8), <payload at pay_off> }.
+            // Wrapper: { ptr raw_lock (0), i64 holder_tid (8), i64 poison_code (16), i64 poison_meta (24), <payload at pay_off> }.
             let (sz, al) = llvm_type_size_align(m, elem_ty, target);
-            let pay_off = slime_mir::align_up(16, al.max(1));
+            let pay_off = slime_mir::align_up(32, al.max(1));
             let total = pay_off.saturating_add(sz);
             let lty = llvm_type(m, elem_ty);
             let _ = writeln!(out, "  %blk = call ptr @__slime_alloc(i64 {total})");
@@ -779,6 +796,10 @@ pub(crate) fn emit_conc_intrinsic(
             }
             let _ = writeln!(out, "  %tp = getelementptr i8, ptr %blk, i64 8");
             let _ = writeln!(out, "  store i64 0, ptr %tp, align 8");
+            let _ = writeln!(out, "  %pp = getelementptr i8, ptr %blk, i64 16");
+            let _ = writeln!(out, "  store i64 0, ptr %pp, align 8");
+            let _ = writeln!(out, "  %pm = getelementptr i8, ptr %blk, i64 24");
+            let _ = writeln!(out, "  store i64 0, ptr %pm, align 8");
             if sz > 0 {
                 let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
                 if abi::indirect(m, elem_ty, options).is_some() {
@@ -816,7 +837,7 @@ pub(crate) fn emit_conc_intrinsic(
         }
         MirIntrinsic::LockWith { elem_ty, callback } => {
             let (_, al) = llvm_type_size_align(m, elem_ty, target);
-            let pay_off = slime_mir::align_up(16, al.max(1));
+            let pay_off = slime_mir::align_up(32, al.max(1));
             let cb_name = &m.functions[callback.index()].name;
             let _ = writeln!(out, "  %blk = inttoptr i64 %p0 to ptr");
             if is_wasm {
@@ -829,6 +850,16 @@ pub(crate) fn emit_conc_intrinsic(
             let dst = if ret_hdr == "void" { "" } else { "%rv = " };
             if use_worker_cb {
                 let _ = writeln!(out, "  {dst}call {ret_hdr} @__slime.worker.{}(ptr %pay, i64 %p1, ptr %worker_failed)", callback.0);
+                let _ = writeln!(out, "  %wfc = load i32, ptr %worker_failed");
+                let _ = writeln!(out, "  %wf_bad = icmp ne i32 %wfc, 0");
+                let _ = writeln!(out, "  br i1 %wf_bad, label %lw_poison, label %lw_release");
+                let _ = writeln!(out, "lw_poison:");
+                let _ = writeln!(out, "  %wfc64 = zext i32 %wfc to i64");
+                let _ = writeln!(out, "  store i64 %wfc64, ptr %pp, align 8");
+                let _ = writeln!(out, "  %pm = getelementptr i8, ptr %blk, i64 24");
+                let _ = writeln!(out, "  store i64 %tid, ptr %pm, align 8");
+                let _ = writeln!(out, "  br label %lw_release");
+                let _ = writeln!(out, "lw_release:");
             } else {
                 let _ = writeln!(out, "  {dst}call {ret_hdr} @{cb_name}(ptr %pay, i64 %p1)");
             }

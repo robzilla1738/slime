@@ -159,6 +159,7 @@ fn link_wasm(
             ] {
                 cmd.arg(format!("-Wl,--export={sym}"));
             }
+            cmd.arg("-Wl,--export-if-defined=__stack_pointer");
         }
     }
 

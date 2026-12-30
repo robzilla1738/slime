@@ -820,6 +820,14 @@ impl<'m> Vm<'m> {
     }
 
     fn unwind_task_locks(&mut self, tid: u32) {
+        self.unwind_task_locks_with_poison(tid, None);
+    }
+
+    fn unwind_task_locks_with_poison(
+        &mut self,
+        tid: u32,
+        poison: Option<(TrapCode, Span, String)>,
+    ) {
         let guards = {
             let Some(sched) = self.scheduler.as_mut() else {
                 return;
@@ -830,7 +838,44 @@ impl<'m> Vm<'m> {
             t.lock_guards.take().map(Vec::from).unwrap_or_default()
         };
         for g in guards.into_iter().rev() {
-            self.release_lock_guard(g);
+            if let Some((code, span, ref msg)) = poison {
+                let lock_id = g.lock_id;
+                let updated = self.heap_cells.remove(&g.heap_id);
+                let waiters = if let Some(lk) = self.locks.get_mut(&lock_id) {
+                    if let Some(val) = updated {
+                        lk.value = val;
+                    }
+                    lk.locked = false;
+                    lk.owner = None;
+                    lk.waiters.drain(..).collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                self.poisoned_locks.insert(
+                    lock_id,
+                    slime_mir::containment::LockPoisonError {
+                        lock_id,
+                        poisoned_by_task: u64::from(tid),
+                        trap_code: code,
+                        source_file: String::new(),
+                        source_line: span.start,
+                        message: msg.clone(),
+                    },
+                );
+                if let Some(sched) = self.scheduler.as_mut() {
+                    for wt in waiters {
+                        let alive = sched
+                            .tasks
+                            .get(&wt)
+                            .is_some_and(|t| !t.terminal && !t.cancelled);
+                        if alive {
+                            sched.commit_outcome(wt, WaitOutcome::LockGranted);
+                        }
+                    }
+                }
+            } else {
+                self.release_lock_guard(g);
+            }
         }
     }
 
@@ -842,7 +887,20 @@ impl<'m> Vm<'m> {
         caps: &mut dyn CapabilityProvider,
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) -> Result<(), VmError> {
-        self.unwind_task_locks(tid);
+        let poison = trap_rc.map(|rc| {
+            let code = u32::try_from(rc)
+                .ok()
+                .and_then(TrapCode::from_u32)
+                .unwrap_or(TrapCode::Panic);
+            let msg = self
+                .last_trap
+                .as_ref()
+                .map(|t| t.detail.clone())
+                .unwrap_or_else(|| code.short_name().to_owned());
+            let eff_span = self.last_trap.as_ref().map_or(span, |t| t.span);
+            (code, eff_span, msg)
+        });
+        self.unwind_task_locks_with_poison(tid, poison);
         let (scope_id_opt, pending_discard) = {
             let sched = self.scheduler.as_mut().expect("sched");
             let task = sched.tasks.get_mut(&tid).expect("task");
@@ -1161,6 +1219,9 @@ impl<'m> Vm<'m> {
                     self.finish_task_in_scope(tid, None, span, caps, tracer)?;
                     return Ok(());
                 }
+                if let Some(poison) = self.poisoned_locks.get(&lock).cloned() {
+                    return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, lock, 0, &poison.to_string(), span));
+                }
                 let can_acquire = {
                     let Some(lk) = self.locks.get_mut(&lock) else {
                         return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, lock, 0, "Lock dropped", span));
@@ -1196,6 +1257,9 @@ impl<'m> Vm<'m> {
                 if cancelled {
                     self.finish_task_in_scope(tid, None, span, caps, tracer)?;
                     return Ok(());
+                }
+                if let Some(poison) = self.poisoned_locks.get(&lock).cloned() {
+                    return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, lock, 0, &poison.to_string(), span));
                 }
                 let can_acquire = {
                     let Some(lk) = self.locks.get_mut(&lock) else {
@@ -1684,8 +1748,16 @@ impl<'m> Vm<'m> {
                 self.write_ref_simple(&rej_ref.into_target(), v, span)?;
                 Value::I32(-3)
             }
-            (WaitPayload::LockAcquire, WaitOutcome::LockGranted) => Value::Unit,
+            (WaitPayload::LockAcquire, WaitOutcome::LockGranted) => {
+                if let Some(poison) = self.poisoned_locks.get(&w.target).cloned() {
+                    return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, w.target, 0, &poison.to_string(), span));
+                }
+                Value::Unit
+            }
             (WaitPayload::LockWith { callback, extra }, WaitOutcome::LockGranted) => {
+                if let Some(poison) = self.poisoned_locks.get(&w.target).cloned() {
+                    return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, w.target, 0, &poison.to_string(), span));
+                }
                 self.enter_lock_with_callback(w.target, callback, extra, dst, w.next, span)?;
                 return Ok(());
             }
@@ -2251,7 +2323,7 @@ impl<'m> Vm<'m> {
                         self.finish_task_in_scope(tid, Some(code as i32), span, caps, tracer)?;
                         return Ok(TaskStepOut::Done);
                     }
-                    self.unwind_task_locks(tid);
+                    self.unwind_task_locks_with_poison(tid, Some((code, span, message.clone())));
                     return Err(VmError::Trap { code, span, message });
                 }
                 Err(e) => return Err(e),
