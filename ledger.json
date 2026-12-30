@@ -632,8 +632,9 @@
    "returned": "Raised bar requires real Windows IOCP driver (02_os_provider.inc:514 is a stub; 07_timers_io_poll.inc uses WSAPoll). PR #86 already merged at 03bd65e1 \u2014 adding Windows IOCP + hosted windows-latest verification.",
    "since": "2026-12-30T10:59:32Z",
    "submitted": "2026-12-30T11:50:58Z",
-   "until": "2026-12-30T23:58:02Z",
+   "until": "2026-12-30T23:59:35Z",
    "writes": [
+    ".github/workflows/s03-windows-iocp.yml",
     "crates/slime-io/src/os.rs",
     "crates/slime-io/tests/s03_dns_deadline.rs",
     "crates/slime-llvm/src/driver.rs",
