@@ -845,3 +845,183 @@ int main(void) {
     assert!(!tout.status.success(), "expected native O3 overflow trap, got {:?}", tout.status);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn l07_float_literal_receivers_checked_neg_and_endianness() {
+    let src = r#"
+pub fn f_lit_bits() -> u32 { 1.5.to_bits() }
+pub fn f_lit_neg_bits() -> u32 { (-1.5).to_bits() }
+pub fn f_lit_i64() -> i64 { 1.5.to_i64() }
+pub fn f_lit_trunc_i64() -> i64 { (-1.75).trunc_i64() }
+pub fn f_lit_clamp_u8() -> u8 { 255.5.clamp_u8() }
+pub fn f_lit_wrap_u8() -> u8 { 257.25.wrap_u8() }
+pub fn f_lit_f64_bits() -> u64 { let y: f64 = 1.5; y.to_bits() }
+pub fn f_lit_str_len() -> usize { 1.5.to_string().len() }
+
+pub fn cneg_i8(a: i8) -> i32 { match a.checked_neg() { Some(v) => v.to_i32(), None => 999 } }
+pub fn cneg_u8(a: u8) -> i32 { match a.checked_neg() { Some(v) => v.to_i32(), None => 999 } }
+pub fn cneg_i16(a: i16) -> i32 { match a.checked_neg() { Some(v) => v.to_i32(), None => 99999 } }
+pub fn cneg_i32(a: i32) -> i64 { match a.checked_neg() { Some(v) => v.to_i64(), None => 9999999999i64 } }
+pub fn cneg_i64(a: i64) -> i64 { match a.checked_neg() { Some(v) => v, None => 777i64 } }
+pub fn cneg_u64(a: u64) -> i32 { match a.checked_neg() { Some(_) => 0, None => -1 } }
+
+pub fn bswap_i8(a: i8) -> i8 { a.swap_bytes() }
+pub fn bswap_u16(a: u16) -> u16 { a.swap_bytes() }
+pub fn bswap_i16(a: i16) -> i16 { a.swap_bytes() }
+pub fn bswap_u32(a: u32) -> u32 { a.swap_bytes() }
+pub fn bswap_i32(a: i32) -> i32 { a.swap_bytes() }
+pub fn bswap_u64(a: u64) -> u64 { a.swap_bytes() }
+pub fn bswap_i64(a: i64) -> i64 { a.swap_bytes() }
+
+pub fn rt_le_u16(a: u16) -> u16 { u16.from_le_bytes(a.to_le_bytes()) }
+pub fn rt_be_u16(a: u16) -> u16 { u16.from_be_bytes(a.to_be_bytes()) }
+pub fn rt_le_i16(a: i16) -> i16 { i16.from_le_bytes(a.to_le_bytes()) }
+pub fn rt_be_i16(a: i16) -> i16 { i16.from_be_bytes(a.to_be_bytes()) }
+pub fn le_to_be_u32(a: u32) -> u32 { u32.from_be_bytes(a.to_le_bytes()) }
+pub fn be_to_le_i32(a: i32) -> i32 { i32.from_le_bytes(a.to_be_bytes()) }
+pub fn le_to_be_u64(a: u64) -> u64 { u64.from_be_bytes(a.to_le_bytes()) }
+pub fn rt_be_i64(a: i64) -> i64 { i64.from_be_bytes(a.to_be_bytes()) }
+pub fn rt_le_i8(a: i8) -> i8 { i8.from_le_bytes(a.to_le_bytes()) }
+pub fn rt_be_u8(a: u8) -> u8 { u8.from_be_bytes(a.to_be_bytes()) }
+pub fn le_u32_byte0(a: u32) -> u8 { let b = a.to_le_bytes(); b[0] }
+pub fn be_u32_byte0(a: u32) -> u8 { let b = a.to_be_bytes(); b[0] }
+pub fn lit_bswap() -> i32 { 0x12345678.swap_bytes() }
+"#;
+    let mut m = compile_to_mir("l07_erg_endian", src).expect("lower");
+    verify_all(&mut m).expect("verify");
+    let mut vm = Vm::new(&m);
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("jit");
+
+    let check_eq = |vm: &mut Vm, jit: &mut LiveSession, name: &str, args: Vec<Value>, want: Value| {
+        assert_eq!(vm.call_by_name(name, args.clone()).expect("vm"), want, "vm {name}");
+        assert_eq!(jit.call_by_name(name, args).expect("jit"), want, "jit {name}");
+    };
+    check_eq(&mut vm, &mut jit, "f_lit_bits", vec![], Value::U32(1.5f32.to_bits()));
+    check_eq(&mut vm, &mut jit, "f_lit_neg_bits", vec![], Value::U32((-1.5f32).to_bits()));
+    check_eq(&mut vm, &mut jit, "f_lit_i64", vec![], Value::I64(1));
+    check_eq(&mut vm, &mut jit, "f_lit_trunc_i64", vec![], Value::I64(-1));
+    check_eq(&mut vm, &mut jit, "f_lit_clamp_u8", vec![], Value::U32(255));
+    check_eq(&mut vm, &mut jit, "f_lit_wrap_u8", vec![], Value::U32(1));
+    check_eq(&mut vm, &mut jit, "f_lit_f64_bits", vec![], Value::U64(1.5f64.to_bits()));
+    check_eq(&mut vm, &mut jit, "f_lit_str_len", vec![], Value::U64(3));
+    check_eq(&mut vm, &mut jit, "lit_bswap", vec![], Value::I32(0x12345678i32.swap_bytes()));
+
+    for a in i8::MIN..=i8::MAX {
+        check_eq(&mut vm, &mut jit, "cneg_i8", vec![Value::I32(a.into())], Value::I32(a.checked_neg().map_or(999, i32::from)));
+        check_eq(&mut vm, &mut jit, "bswap_i8", vec![Value::I32(a.into())], Value::I32(a.swap_bytes().into()));
+        check_eq(&mut vm, &mut jit, "rt_le_i8", vec![Value::I32(a.into())], Value::I32(a.into()));
+    }
+    for a in u8::MIN..=u8::MAX {
+        check_eq(&mut vm, &mut jit, "cneg_u8", vec![Value::U32(a.into())], Value::I32(if a == 0 { 0 } else { 999 }));
+        check_eq(&mut vm, &mut jit, "rt_be_u8", vec![Value::U32(a.into())], Value::U32(a.into()));
+    }
+    for a in [i16::MIN, -2, -1, 0, 1, 0x1234, i16::MAX] {
+        check_eq(&mut vm, &mut jit, "cneg_i16", vec![Value::I32(a.into())], Value::I32(a.checked_neg().map_or(99999, i32::from)));
+        check_eq(&mut vm, &mut jit, "bswap_i16", vec![Value::I32(a.into())], Value::I32(a.swap_bytes().into()));
+        check_eq(&mut vm, &mut jit, "rt_le_i16", vec![Value::I32(a.into())], Value::I32(a.into()));
+        check_eq(&mut vm, &mut jit, "rt_be_i16", vec![Value::I32(a.into())], Value::I32(a.into()));
+    }
+    for a in [0u16, 1, 0x0102, 0xabcd, u16::MAX] {
+        check_eq(&mut vm, &mut jit, "bswap_u16", vec![Value::U32(a.into())], Value::U32(a.swap_bytes().into()));
+        check_eq(&mut vm, &mut jit, "rt_le_u16", vec![Value::U32(a.into())], Value::U32(a.into()));
+        check_eq(&mut vm, &mut jit, "rt_be_u16", vec![Value::U32(a.into())], Value::U32(a.into()));
+    }
+    for a in [i32::MIN, -0x01020304, -1, 0, 1, 0x12345678, i32::MAX] {
+        check_eq(&mut vm, &mut jit, "cneg_i32", vec![Value::I32(a)], Value::I64(a.checked_neg().map_or(9999999999i64, i64::from)));
+        check_eq(&mut vm, &mut jit, "bswap_i32", vec![Value::I32(a)], Value::I32(a.swap_bytes()));
+        check_eq(&mut vm, &mut jit, "be_to_le_i32", vec![Value::I32(a)], Value::I32(a.swap_bytes()));
+    }
+    for a in [0u32, 0x01020304, 0xdeadbeef, u32::MAX] {
+        check_eq(&mut vm, &mut jit, "bswap_u32", vec![Value::U32(a)], Value::U32(a.swap_bytes()));
+        check_eq(&mut vm, &mut jit, "le_to_be_u32", vec![Value::U32(a)], Value::U32(a.swap_bytes()));
+        check_eq(&mut vm, &mut jit, "le_u32_byte0", vec![Value::U32(a)], Value::U32(a.to_le_bytes()[0].into()));
+        check_eq(&mut vm, &mut jit, "be_u32_byte0", vec![Value::U32(a)], Value::U32(a.to_be_bytes()[0].into()));
+    }
+    for a in [i64::MIN, -0x0102030405060708i64, -1, 0, 1, 0x0102030405060708i64, i64::MAX] {
+        check_eq(&mut vm, &mut jit, "cneg_i64", vec![Value::I64(a)], Value::I64(a.checked_neg().unwrap_or(777)));
+        check_eq(&mut vm, &mut jit, "bswap_i64", vec![Value::I64(a)], Value::I64(a.swap_bytes()));
+        check_eq(&mut vm, &mut jit, "rt_be_i64", vec![Value::I64(a)], Value::I64(a));
+    }
+    for a in [0u64, 1, 0x0102030405060708u64, 0xfedcba9876543210u64, u64::MAX] {
+        check_eq(&mut vm, &mut jit, "cneg_u64", vec![Value::U64(a)], Value::I32(if a == 0 { 0 } else { -1 }));
+        check_eq(&mut vm, &mut jit, "bswap_u64", vec![Value::U64(a)], Value::U64(a.swap_bytes()));
+        check_eq(&mut vm, &mut jit, "le_to_be_u64", vec![Value::U64(a)], Value::U64(a.swap_bytes()));
+    }
+
+    let dir = std::env::temp_dir().join(format!("l07-erg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("scratch");
+    let harness = r#"
+#include <stdint.h>
+extern uint32_t f_lit_bits(void), f_lit_neg_bits(void), bswap_u32(uint32_t), le_to_be_u32(uint32_t);
+extern int64_t f_lit_i64(void), f_lit_trunc_i64(void), cneg_i64(int64_t), bswap_i64(int64_t), rt_be_i64(int64_t);
+extern uint64_t f_lit_f64_bits(void), bswap_u64(uint64_t), le_to_be_u64(uint64_t);
+extern uint8_t f_lit_clamp_u8(void), f_lit_wrap_u8(void), le_u32_byte0(uint32_t), be_u32_byte0(uint32_t);
+extern int32_t cneg_i8(int8_t), cneg_u8(uint8_t), be_to_le_i32(int32_t), lit_bswap(void);
+extern int16_t bswap_i16(int16_t), rt_le_i16(int16_t);
+int main(void) {
+    if (f_lit_bits() != 0x3fc00000u) return 1;
+    if (f_lit_neg_bits() != 0xbfc00000u) return 2;
+    if (f_lit_i64() != 1 || f_lit_trunc_i64() != -1) return 3;
+    if (f_lit_clamp_u8() != 255 || f_lit_wrap_u8() != 1) return 4;
+    if (f_lit_f64_bits() != 0x3ff8000000000000ull) return 5;
+    if (cneg_i8(-128) != 999 || cneg_i8(-5) != 5 || cneg_u8(0) != 0 || cneg_u8(1) != 999) return 6;
+    if (cneg_i64(INT64_MIN) != 777 || cneg_i64(-9) != 9) return 7;
+    if (bswap_i16((int16_t)0x1234) != (int16_t)0x3412 || rt_le_i16(-12345) != -12345) return 8;
+    if (bswap_u32(0x01020304u) != 0x04030201u || le_to_be_u32(0xdeadbeefu) != 0xefbeaddeu) return 9;
+    if (be_to_le_i32(-0x01020304) != (int32_t)__builtin_bswap32((uint32_t)(-0x01020304))) return 10;
+    if (bswap_u64(0x0102030405060708ull) != 0x0807060504030201ull) return 11;
+    if (le_to_be_u64(0xfedcba9876543210ull) != 0x1032547698badcfeull) return 12;
+    if (rt_be_i64(INT64_MIN) != INT64_MIN || bswap_i64(INT64_MIN) != 0x80) return 13;
+    if (le_u32_byte0(0x01020304u) != 0x04 || be_u32_byte0(0x01020304u) != 0x01) return 14;
+    if (lit_bswap() != 0x78563412) return 15;
+    return 0;
+}
+"#;
+    let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
+    let ir = emit_module(&m, &opts).expect("native ir");
+    let bin = compile_native(&ir.llvm_ir, &dir.join("erg"), &opts, Some(harness)).expect("link");
+    assert!(Command::new(&bin.path).status().expect("run").success());
+
+    let wasm_js = r#"
+const assert = require('node:assert/strict');
+const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+assert.deepEqual(WebAssembly.Module.imports(m), []);
+const e = new WebAssembly.Instance(m).exports;
+assert.equal(e.f_lit_bits() >>> 0, 0x3fc00000);
+assert.equal(e.f_lit_neg_bits() >>> 0, 0xbfc00000);
+assert.equal(e.f_lit_i64(), 1n);
+assert.equal(e.f_lit_trunc_i64(), -1n);
+assert.equal(e.f_lit_clamp_u8() & 0xff, 255);
+assert.equal(e.f_lit_wrap_u8() & 0xff, 1);
+assert.equal(BigInt.asUintN(64, e.f_lit_f64_bits()), 0x3ff8000000000000n);
+assert.equal(e.cneg_i8(-128), 999);
+assert.equal(e.cneg_i8(-5), 5);
+assert.equal(e.cneg_u8(0), 0);
+assert.equal(e.cneg_u8(1), 999);
+assert.equal(e.cneg_i64(-9223372036854775808n), 777n);
+assert.equal(e.bswap_u32(0x01020304) >>> 0, 0x04030201);
+assert.equal(e.le_to_be_u32(0xdeadbeef | 0) >>> 0, 0xefbeadde);
+assert.equal(BigInt.asUintN(64, e.bswap_u64(0x0102030405060708n)), 0x0807060504030201n);
+assert.equal(BigInt.asUintN(64, e.le_to_be_u64(0xfedcba9876543210n)), 0x1032547698badcfen);
+assert.equal(e.le_u32_byte0(0x01020304) & 0xff, 0x04);
+assert.equal(e.be_u32_byte0(0x01020304) & 0xff, 0x01);
+assert.equal(e.lit_bswap(), 0x78563412);
+"#;
+    let wopts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::Oz,
+        wasm_exports: [
+            "f_lit_bits", "f_lit_neg_bits", "f_lit_i64", "f_lit_trunc_i64",
+            "f_lit_clamp_u8", "f_lit_wrap_u8", "f_lit_f64_bits",
+            "cneg_i8", "cneg_u8", "cneg_i64", "bswap_u32", "le_to_be_u32",
+            "bswap_u64", "le_to_be_u64", "le_u32_byte0", "be_u32_byte0", "lit_bswap",
+        ].map(String::from).to_vec(),
+        ..Default::default()
+    };
+    let wir = emit_module(&m, &wopts).expect("wasm ir");
+    let wasm = compile_wasm(&wir.llvm_ir, &dir.join("erg.wasm"), &wopts).expect("wasm link");
+    let out = Command::new("node").arg("-e").arg(wasm_js).arg(&wasm.path).output().expect("node");
+    assert!(out.status.success(), "wasm erg: {}", String::from_utf8_lossy(&out.stderr));
+    let _ = fs::remove_dir_all(&dir);
+}

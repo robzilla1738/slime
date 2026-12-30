@@ -415,6 +415,27 @@ impl Checker<'_> {
                     }
                     return Ty::Option(Box::new(Ty::Int(ity)));
                 }
+                (Ty::Int(ity), "from_le_bytes" | "from_be_bytes") => {
+                    let bytes = (ity.bits(self.pointer_width) / 8) as usize;
+                    let expected = Ty::Array(
+                        Box::new(Ty::Int(IntTy::U8)),
+                        Some(ConstLen::Value(bytes)),
+                    );
+                    if args.len() != 1 {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!("{method} expects one [u8; {bytes}] argument"))
+                                .with_code("E0309")
+                                .with_primary(call_span, "incorrect argument count"),
+                        );
+                    }
+                    for a in args {
+                        let got = self.check_expr(&a.value, Some(&expected));
+                        if !self.tctx.unify(&got, &expected) {
+                            self.type_mismatch(a.span, &expected, &got);
+                        }
+                    }
+                    return Ty::Int(ity);
+                }
                 (Ty::Float(fty), "from_bits") => {
                     let expected = match fty {
                         FloatTy::F32 => Ty::Int(IntTy::U32),
@@ -894,11 +915,12 @@ impl Checker<'_> {
         }
 
         if integer_receiver && matches!(method,
-            "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem"
+            "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem" | "checked_neg"
             | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg"
-            | "wrapping_shl" | "wrapping_shr" | "rotate_left" | "rotate_right" | "saturating_add" | "saturating_sub" | "saturating_mul")
+            | "wrapping_shl" | "wrapping_shr" | "rotate_left" | "rotate_right" | "saturating_add" | "saturating_sub" | "saturating_mul"
+            | "swap_bytes" | "to_le_bytes" | "to_be_bytes")
         {
-            let arity = usize::from(method != "wrapping_neg");
+            let arity = usize::from(!matches!(method, "wrapping_neg" | "checked_neg" | "swap_bytes" | "to_le_bytes" | "to_be_bytes"));
             if args.len() != arity {
                 self.diagnostics.push(Diagnostic::error(format!("{method} expects {arity} arguments"))
                     .with_code("E0309").with_primary(call_span, "incorrect argument count"));
@@ -913,6 +935,14 @@ impl Checker<'_> {
                 if !self.tctx.unify(&got, &operand) {
                     self.type_mismatch(a.span, &operand, &got);
                 }
+            }
+            if matches!(method, "to_le_bytes" | "to_be_bytes") {
+                let concrete = self.tctx.zonk(&resolved, true);
+                let bytes = match concrete {
+                    Ty::Int(ity) => (ity.bits(self.pointer_width) / 8) as usize,
+                    _ => return Ty::Error,
+                };
+                return Ty::Array(Box::new(Ty::Int(IntTy::U8)), Some(ConstLen::Value(bytes)));
             }
             return if method.starts_with("checked_") { Ty::Option(Box::new(resolved)) } else { resolved };
         }
@@ -974,9 +1004,9 @@ impl Checker<'_> {
             }
         }
 
-        // Use the integer default for lookup only. Later constraints can
+        // Use the numeric default for lookup only. Later constraints can
         // still determine the source width, e.g. for count_ones().
-        let resolved = if integer_receiver && matches!(resolved, Ty::Infer(_)) {
+        let resolved = if (integer_receiver || float_receiver) && matches!(resolved, Ty::Infer(_)) {
             self.tctx.zonk(&resolved, true)
         } else {
             resolved
