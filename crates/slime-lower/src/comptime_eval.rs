@@ -1156,6 +1156,11 @@ pub fn eval_source_fn(
     if hir.diagnostics.has_errors() {
         return Err(hir.diagnostics.into_vec());
     }
+    let resource_hashes = collect_declared_resource_hashes_from_source(
+        source,
+        embed_root,
+        declared_resources,
+    )?;
     let check = slime_check::check_module_tracking_calls(
         &hir,
         width,
@@ -1167,11 +1172,6 @@ pub fn eval_source_fn(
     if check.diagnostics.has_errors() {
         return Err(wrap_effect_diags(check.diagnostics.into_vec()));
     }
-    let resource_hashes = collect_declared_resource_hashes_from_source(
-        source,
-        embed_root,
-        declared_resources,
-    )?;
     let mir = crate::lower_to_mir_with_embed_root(
         "comptime",
         &hir,
@@ -1221,6 +1221,11 @@ pub fn collect_declared_resource_hashes_from_source(
                     walk_expr(&a.value, out);
                 }
             }
+            ExprKind::EnumShorthand { args: Some(args), .. } => {
+                for a in args {
+                    walk_expr(&a.value, out);
+                }
+            }
             ExprKind::MethodCall { base: receiver, args, .. } => {
                 walk_expr(receiver, out);
                 for a in args {
@@ -1229,6 +1234,16 @@ pub fn collect_declared_resource_hashes_from_source(
             }
             ExprKind::Block(b) | ExprKind::Loop { body: b } => walk_block(b, out),
             ExprKind::ComptimeFor { body, .. } => walk_block(body, out),
+            ExprKind::For { iter, body, .. } => {
+                walk_expr(iter, out);
+                walk_block(body, out);
+            }
+            ExprKind::Provide { providers, body } => {
+                for p in providers {
+                    walk_expr(p, out);
+                }
+                walk_block(body, out);
+            }
             ExprKind::If { cond, then_branch, else_branch, .. } => {
                 walk_expr(cond, out);
                 walk_block(then_branch, out);
@@ -1252,17 +1267,48 @@ pub fn collect_declared_resource_hashes_from_source(
                     walk_expr(&arm.body, out);
                 }
             }
-            ExprKind::Binary { lhs, rhs, .. } | ExprKind::Index { base: lhs, index: rhs } => {
+            ExprKind::Binary { lhs, rhs, .. }
+            | ExprKind::Index { base: lhs, index: rhs }
+            | ExprKind::ArrayRepeat { value: lhs, count: rhs } => {
                 walk_expr(lhs, out);
                 walk_expr(rhs, out);
             }
+            ExprKind::Range { start, end, .. } => {
+                if let Some(s) = start {
+                    walk_expr(s, out);
+                }
+                if let Some(e) = end {
+                    walk_expr(e, out);
+                }
+            }
+            ExprKind::Assert { cond, message } => {
+                walk_expr(cond, out);
+                if let Some(m) = message {
+                    walk_expr(m, out);
+                }
+            }
             ExprKind::Unary { expr: inner, .. }
             | ExprKind::Field { base: inner, .. }
+            | ExprKind::FieldProject { base: inner, .. }
+            | ExprKind::TypeApply { expr: inner, .. }
             | ExprKind::Try { expr: inner }
             | ExprKind::Closure { body: inner, .. } => walk_expr(inner, out),
             ExprKind::Array(xs) | ExprKind::Tuple(xs) => {
                 for x in xs {
                     walk_expr(x, out);
+                }
+            }
+            ExprKind::MapLit(entries) => {
+                for entry in entries {
+                    walk_expr(&entry.key, out);
+                    walk_expr(&entry.value, out);
+                }
+            }
+            ExprKind::FormatString { parts } => {
+                for part in parts {
+                    if let slime_syntax::ast::FormatPart::Expr { expr: inner, .. } = part {
+                        walk_expr(inner, out);
+                    }
                 }
             }
             ExprKind::StructLit { fields, rest, .. } => {
@@ -1278,7 +1324,13 @@ pub fn collect_declared_resource_hashes_from_source(
             ExprKind::Return { value: Some(e) } | ExprKind::Break { value: Some(e) } => {
                 walk_expr(e, out);
             }
-            _ => {}
+            ExprKind::Literal(_)
+            | ExprKind::Path(_)
+            | ExprKind::EnumShorthand { args: None, .. }
+            | ExprKind::Break { value: None }
+            | ExprKind::Continue
+            | ExprKind::Return { value: None }
+            | ExprKind::Error => {}
         }
     }
     fn walk_block(b: &Block, out: &mut Vec<(String, SrcSpan)>) {
@@ -1331,12 +1383,16 @@ pub fn collect_declared_resource_hashes_from_source(
             _ => {}
         }
     }
+    fn norm_res(raw: &str) -> String {
+        let s = raw.replace('\\', "/");
+        s.strip_prefix("./").unwrap_or(&s).to_owned()
+    }
     let mut hashes = BTreeMap::new();
     for (raw, span) in found {
-        let normalized = raw.replace('\\', "/");
+        let normalized = norm_res(&raw);
         if let Some(allowed) = declared_resources {
             let norm_allowed: HashSet<String> =
-                allowed.iter().map(|p| p.replace('\\', "/")).collect();
+                allowed.iter().map(|p| norm_res(p)).collect();
             if !norm_allowed.contains(&normalized) {
                 return Err(vec![comptime_error(
                     format!(

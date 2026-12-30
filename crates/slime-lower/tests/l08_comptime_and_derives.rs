@@ -813,3 +813,84 @@ struct RecB { x: u32 }
         e2.origins.iter().map(|o| &o.cache_key).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn typed_templates_and_embed_ast_bypass_guards() {
+    // Typed templates generate repeated field methods & variant tag lines concisely.
+    let tmpl_src = r#"
+@derive_fn
+fn derive_accessors(info: TypeInfo) -> Items {
+    let out = items_new()
+    add_methods_for_fields(take out, info, "get_$name", "$ty", "self.$name")
+}
+
+@derive_fn
+fn derive_tag_sum(info: TypeInfo) -> Items {
+    let mut out = items_new()
+    let lines = lines_for_variants(info, "$index")
+    let mut body = Vec.new()
+    body.push(String.from("let mut total = 0i32"))
+    let mut i = 0usize
+    while i < lines.len() {
+        let idx = lines[i].as_str()
+        body.push("total += {idx}i32")
+        i += 1usize
+    }
+    body.push(String.from("total"))
+    out.items.push(item_fn("sum_tags", true, Vec.new(), "i32", body, ""))
+    out
+}
+
+@derive(derive_accessors)
+@copy
+struct Pair { a: i32, b: i32 }
+
+@derive(derive_tag_sum)
+enum Kind { Zero, One, Two }
+
+pub fn run_templates() -> i32 {
+    let p = Pair { a: 10i32, b: 30i32 }
+    p.get_a() + p.get_b() + sum_tags()
+}
+"#;
+    let (hir, check) = compile_source_for_target_with_edition(tmpl_src, PointerWidth::W64, Edition::V05)
+        .expect("typed templates must compile");
+    let mir = lower_to_mir_with_profile("tmpl", &hir, &check, BuildProfile::Dev).expect("lower");
+    let mut vm = Vm::new(&mir);
+    assert_eq!(vm.call_by_name("run_templates", vec![]).expect("vm"), Value::I32(43));
+
+    // Undeclared embed() hidden inside FormatString, ArrayRepeat, For, or MapLit must fail.
+    let bypasses = [
+        r#"pub fn f() -> usize { let s = "{embed("secret.bin").len()}"
+ s.len() }"#,
+        r#"pub fn f() -> usize { let a = [embed("secret.bin").len(); 1]
+ a[0usize] }"#,
+        r#"pub fn f() -> usize { let mut n = 0usize
+ for b in embed("secret.bin") { n += b.to_u32().to_usize() }
+ n }"#,
+        r#"pub fn f() -> usize { let m = [0 => embed("secret.bin").len()]
+ m.len() }"#,
+    ];
+    for (idx, src) in bypasses.iter().enumerate() {
+        let errs = eval_source_fn(src, "f", PointerWidth::W64, None, None, ComptimeLimits::default())
+            .expect_err(&format!("bypass #{idx} must be blocked"));
+        assert!(
+            errs.iter().any(|d| d.message.contains("slime.toml")),
+            "bypass #{idx} gave unexpected error: {errs:?}"
+        );
+    }
+
+    // `./table.bin` normalizes to `table.bin` when listed in `declared_resources`.
+    let dir = std::env::temp_dir().join(format!("slime_l08_norm_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(dir.join("table.bin"), [7u8, 8u8]).expect("write");
+    let mut declared = BTreeSet::new();
+    declared.insert("table.bin".to_owned());
+    let norm_src = r#"pub fn f() -> u32 { let d = embed("./table.bin")
+ d[0usize].to_u32() + d[1usize].to_u32() }"#;
+    let (v, _) = eval_source_fn(norm_src, "f", PointerWidth::W64, Some(&dir), Some(&declared), ComptimeLimits::default())
+        .expect("normalized ./table.bin should match table.bin");
+    assert_eq!(v, Value::U32(15));
+    let _ = fs::remove_dir_all(&dir);
+}

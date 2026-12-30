@@ -987,6 +987,12 @@ pub fn expand_source(
         if eval_hir.diagnostics.has_errors() {
             return Err(eval_hir.diagnostics.into_vec());
         }
+        let resource_hashes =
+            crate::comptime_eval::collect_declared_resource_hashes_from_source(
+                &full_eval_src,
+                embed_root,
+                declared_resources,
+            )?;
         let eval_check = slime_check::check_module_tracking_calls(
             &eval_hir,
             width,
@@ -1000,12 +1006,6 @@ pub fn expand_source(
                 eval_check.diagnostics.into_vec(),
             ));
         }
-        let resource_hashes =
-            crate::comptime_eval::collect_declared_resource_hashes_from_source(
-                &full_eval_src,
-                embed_root,
-                declared_resources,
-            )?;
         let eval_mir = crate::lower_to_mir_with_embed_root(
             "derive_eval",
             &eval_hir,

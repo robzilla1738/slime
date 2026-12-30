@@ -292,3 +292,74 @@ pub fn item_enum(
         body: Vec.new(),
     }
 }
+
+pub fn lines_for_fields(info: TypeInfo, tmpl: str) -> Vec<String> {
+    let mut out = Vec.new()
+    let mut i = 0usize
+    while i < info.fields.len() {
+        let mut s = tmpl.replace("$name", info.fields[i].name.as_str())
+        s = s.replace("$ty", info.fields[i].ty.as_str())
+        s = s.replace("$elem", info.fields[i].element_ty.as_str())
+        s = s.replace("$key", info.fields[i].key_ty.as_str())
+        s = s.replace("$index", "{info.fields[i].index}")
+        s = s.replace("$offset", "{info.fields[i].offset}")
+        s = s.replace("$size", "{info.fields[i].size}")
+        s = s.replace("$align", "{info.fields[i].align}")
+        s = s.replace("$gpu_offset", "{info.fields[i].gpu_offset}")
+        s = s.replace("$gpu_size", "{info.fields[i].gpu_size}")
+        s = s.replace("$gpu_align", "{info.fields[i].gpu_align}")
+        out.push(s)
+        i += 1usize
+    }
+    out
+}
+
+pub fn lines_for_variants(info: TypeInfo, tmpl: str) -> Vec<String> {
+    let mut out = Vec.new()
+    let mut i = 0usize
+    while i < info.variants.len() {
+        let mut s = tmpl.replace("$name", info.variants[i].name.as_str())
+        s = s.replace("$index", "{info.variants[i].index}")
+        s = s.replace("$field_count", "{info.variants[i].field_count}")
+        out.push(s)
+        i += 1usize
+    }
+    out
+}
+
+pub fn add_methods_for_fields(
+    take out: Items,
+    info: TypeInfo,
+    name_tmpl: str,
+    ret_tmpl: str,
+    body_tmpl: str,
+) -> Items {
+    let mut acc = out
+    let mut i = 0usize
+    while i < info.fields.len() {
+        let mut s_name = name_tmpl.replace("$name", info.fields[i].name.as_str())
+        s_name = s_name.replace("$index", "{info.fields[i].index}")
+        let mut s_ret = ret_tmpl.replace("$ty", info.fields[i].ty.as_str())
+        s_ret = s_ret.replace("$name", info.fields[i].name.as_str())
+        let mut s_body = body_tmpl.replace("$name", info.fields[i].name.as_str())
+        s_body = s_body.replace("$ty", info.fields[i].ty.as_str())
+        s_body = s_body.replace("$index", "{info.fields[i].index}")
+        s_body = s_body.replace("$offset", "{info.fields[i].offset}")
+        s_body = s_body.replace("$gpu_offset", "{info.fields[i].gpu_offset}")
+        let mut ps = Vec.new()
+        ps.push(param("self", ""))
+        let mut body = Vec.new()
+        body.push(s_body)
+        acc.items.push(item_method(
+            info.name.as_str(),
+            s_name.as_str(),
+            true,
+            ps,
+            s_ret.as_str(),
+            body,
+            info.fields[i].name.as_str(),
+        ))
+        i += 1usize
+    }
+    acc
+}
