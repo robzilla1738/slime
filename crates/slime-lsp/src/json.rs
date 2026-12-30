@@ -475,7 +475,12 @@ fn write_json_str(out: &mut String, s: &str) {
 }
 
 /// Builds a [`JsonValue::Object`] concisely from `(key, value)` pairs.
+/// Constructs a [`JsonValue::Object`] from key/value pairs using a shared non-generic helper.
 pub fn obj<const N: usize>(pairs: [(&str, JsonValue); N]) -> JsonValue {
+    obj_from_vec(pairs.into())
+}
+
+fn obj_from_vec(pairs: Vec<(&str, JsonValue)>) -> JsonValue {
     let mut map = BTreeMap::new();
     for (k, v) in pairs {
         map.insert(k.to_string(), v);

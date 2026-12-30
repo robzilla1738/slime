@@ -1074,109 +1074,12 @@ impl LspServer {
                 );
                 parse_json(&json).map_err(|e| e.to_string())
             }
-            "slime/typeAtPoint" => {
-                let off = offset.ok_or_else(|| "missing position or offset".to_owned())?;
-                match self.db.type_at_point(fid, off) {
-                    Some(t) => Ok(obj([
-                        ("label", JsonValue::String(t.label)),
-                        ("type", JsonValue::String(t.type_str)),
-                        ("origin_kind", JsonValue::String(t.origin_kind.to_owned())),
-                        ("is_copy", JsonValue::Bool(t.is_copy)),
-                        ("is_linear", JsonValue::Bool(t.is_linear)),
-                        ("is_mut", JsonValue::Bool(t.is_mut)),
-                        ("declared_uses", JsonValue::Array(t.declared_uses.into_iter().map(JsonValue::String).collect())),
-                        ("inferred_uses", JsonValue::Array(t.inferred_uses.into_iter().map(JsonValue::String).collect())),
-                    ])),
-                    None => Ok(JsonValue::Null),
-                }
-            }
-            "slime/expansionOrigin" => {
-                let off = offset.ok_or_else(|| "missing position or offset".to_owned())?;
-                match self.db.expansion_origins(fid, off) {
-                    Some(o) => Ok(obj([
-                        ("kind", JsonValue::String(o.kind.to_owned())),
-                        ("name", JsonValue::String(o.name)),
-                        ("origin_path", o.origin_path.map_or(JsonValue::Null, JsonValue::String)),
-                        ("generic_params", JsonValue::Array(o.generic_params.into_iter().map(JsonValue::String).collect())),
-                        ("type_args", JsonValue::Array(o.type_args.into_iter().map(JsonValue::String).collect())),
-                        ("chain", JsonValue::Array(o.chain.into_iter().map(JsonValue::String).collect())),
-                    ])),
-                    None => Ok(JsonValue::Null),
-                }
-            }
-            "slime/legalNextCalls" => {
-                let off = offset.unwrap_or(0);
-                let info = self.db.legal_next_calls(fid, off);
-                let calls = info
-                    .calls
-                    .into_iter()
-                    .map(|c| {
-                        obj([
-                            ("label", JsonValue::String(c.label)),
-                            ("callable_now", JsonValue::Bool(c.callable_now)),
-                            ("mutates", JsonValue::Bool(c.mutates)),
-                            ("consumes", JsonValue::Bool(c.consumes)),
-                            ("requires_caps", JsonValue::Array(c.requires_caps.into_iter().map(JsonValue::String).collect())),
-                            ("missing_caps", JsonValue::Array(c.missing_caps.into_iter().map(JsonValue::String).collect())),
-                            ("blocked_reason", c.blocked_reason.map_or(JsonValue::Null, JsonValue::String)),
-                            ("alloc_warning", c.alloc_warning.map_or(JsonValue::Null, JsonValue::String)),
-                        ])
-                    })
-                    .collect();
-                Ok(obj([
-                    ("enclosing_fn", info.enclosing_fn.map_or(JsonValue::Null, JsonValue::String)),
-                    ("available_caps", JsonValue::Array(info.available_caps.into_iter().map(JsonValue::String).collect())),
-                    ("is_no_alloc", JsonValue::Bool(info.is_no_alloc)),
-                    ("is_gpu", JsonValue::Bool(info.is_gpu)),
-                    ("calls", JsonValue::Array(calls)),
-                ]))
-            }
-            "slime/ownerChain" => {
-                let off = offset.ok_or_else(|| "missing position or offset".to_owned())?;
-                match self.db.owner_chain(fid, off) {
-                    Some(c) => Ok(obj([
-                        ("enclosing_fn", c.enclosing_fn.map_or(JsonValue::Null, JsonValue::String)),
-                        ("symbol", JsonValue::String(c.symbol)),
-                        ("mode", JsonValue::String(c.mode)),
-                        ("is_mut", JsonValue::Bool(c.is_mut)),
-                        ("is_copy", JsonValue::Bool(c.is_copy)),
-                        ("is_linear", JsonValue::Bool(c.is_linear)),
-                        ("is_world", JsonValue::Bool(c.is_world)),
-                        ("from_sources", JsonValue::Array(c.from_sources.into_iter().map(JsonValue::String).collect())),
-                        ("return_from", JsonValue::Array(c.return_from.into_iter().map(JsonValue::String).collect())),
-                        ("chain", JsonValue::Array(c.chain.into_iter().map(JsonValue::String).collect())),
-                    ])),
-                    None => Ok(JsonValue::Null),
-                }
-            }
-            "slime/capabilityPaths" => {
-                let paths = self
-                    .db
-                    .capability_paths(fid, offset)
-                    .into_iter()
-                    .map(|cp| {
-                        obj([
-                            ("function", JsonValue::String(cp.function)),
-                            ("capability", JsonValue::String(cp.capability)),
-                            ("declared", JsonValue::Bool(cp.declared)),
-                            ("missing", JsonValue::Bool(cp.missing)),
-                            ("grant_hint", JsonValue::String(cp.grant_hint.to_owned())),
-                            ("path", JsonValue::Array(cp.path.into_iter().map(JsonValue::String).collect())),
-                        ])
-                    })
-                    .collect();
-                Ok(JsonValue::Array(paths))
-            }
-            "slime/affectedTests" => {
-                let info = self.db.minimal_rebuild_and_tests(fid, None);
-                Ok(obj([
-                    ("snapshot_digest", info.snapshot_digest.map_or(JsonValue::Null, JsonValue::String)),
-                    ("direct_callers", JsonValue::Array(info.direct_callers.into_iter().map(JsonValue::String).collect())),
-                    ("affected_tests", JsonValue::Array(info.affected_tests.into_iter().map(JsonValue::String).collect())),
-                    ("all_tests", JsonValue::Array(info.all_tests.into_iter().map(JsonValue::String).collect())),
-                    ("dependent_packages", JsonValue::Array(info.dependent_packages.into_iter().map(JsonValue::String).collect())),
-                ]))
-            }
+            "slime/typeAtPoint"
+            | "slime/expansionOrigin"
+            | "slime/legalNextCalls"
+            | "slime/ownerChain"
+            | "slime/capabilityPaths"
+            | "slime/affectedTests" => unified_query_json(&self.db, fid, method, offset),
             _ => Err(format!("unknown slime query `{method}`")),
         }
     }
@@ -1725,4 +1628,135 @@ fn path_to_file_uri(path: &Path) -> String {
         }
     }
     out
+}
+
+/// Shared schema-v2 JSON serializer for unified T06 queries used by LSP, CLI, and MCP.
+pub fn unified_query_json(
+    db: &SlimeDb,
+    fid: FileId,
+    kind: &str,
+    offset: Option<u32>,
+) -> Result<JsonValue, String> {
+    let j_opt = |v: Option<String>| v.map_or(JsonValue::Null, JsonValue::String);
+    let j_strs = |xs: Vec<String>| JsonValue::Array(xs.into_iter().map(JsonValue::String).collect());
+    let digest = db.snapshot_digest(fid);
+    match kind {
+        "slime/typeAtPoint" | "type-at-point" => {
+            let off = offset.ok_or_else(|| "missing position or offset".to_owned())?;
+            Ok(match db.type_at_point(fid, off) {
+                Some(t) => obj([
+                    ("schema_version", JsonValue::Number(2.0)),
+                    ("snapshot_digest", j_opt(digest)),
+                    ("label", JsonValue::String(t.label)),
+                    ("type", JsonValue::String(t.type_str)),
+                    ("origin_kind", JsonValue::String(t.origin_kind.to_owned())),
+                    ("attrs", j_strs(t.attrs)),
+                    ("declared_uses", j_strs(t.declared_uses)),
+                    ("inferred_uses", j_strs(t.inferred_uses)),
+                    ("is_copy", JsonValue::Bool(t.is_copy)),
+                    ("is_linear", JsonValue::Bool(t.is_linear)),
+                    ("is_mut", JsonValue::Bool(t.is_mut)),
+                ]),
+                None => JsonValue::Null,
+            })
+        }
+        "slime/expansionOrigin" | "expansion-origins" => {
+            let off = offset.ok_or_else(|| "missing position or offset".to_owned())?;
+            Ok(match db.expansion_origins(fid, off) {
+                Some(o) => obj([
+                    ("schema_version", JsonValue::Number(2.0)),
+                    ("snapshot_digest", j_opt(digest)),
+                    ("kind", JsonValue::String(o.kind.to_owned())),
+                    ("name", JsonValue::String(o.name)),
+                    ("origin_path", j_opt(o.origin_path)),
+                    ("generic_params", j_strs(o.generic_params)),
+                    ("type_args", j_strs(o.type_args)),
+                    ("chain", j_strs(o.chain)),
+                ]),
+                None => JsonValue::Null,
+            })
+        }
+        "slime/legalNextCalls" | "legal-next-calls" => {
+            let info = db.legal_next_calls(fid, offset.unwrap_or(0));
+            let calls = info
+                .calls
+                .into_iter()
+                .map(|c| {
+                    obj([
+                        ("label", JsonValue::String(c.label)),
+                        ("detail", j_opt(c.detail)),
+                        ("callable_now", JsonValue::Bool(c.callable_now)),
+                        ("mutates", JsonValue::Bool(c.mutates)),
+                        ("consumes", JsonValue::Bool(c.consumes)),
+                        ("requires_caps", j_strs(c.requires_caps)),
+                        ("missing_caps", j_strs(c.missing_caps)),
+                        ("blocked_reason", j_opt(c.blocked_reason)),
+                        ("alloc_warning", j_opt(c.alloc_warning)),
+                    ])
+                })
+                .collect();
+            Ok(obj([
+                ("schema_version", JsonValue::Number(2.0)),
+                ("snapshot_digest", j_opt(digest)),
+                ("enclosing_fn", j_opt(info.enclosing_fn)),
+                ("available_caps", j_strs(info.available_caps)),
+                ("is_no_alloc", JsonValue::Bool(info.is_no_alloc)),
+                ("is_gpu", JsonValue::Bool(info.is_gpu)),
+                ("calls", JsonValue::Array(calls)),
+            ]))
+        }
+        "slime/ownerChain" | "owner-chain" => {
+            let off = offset.ok_or_else(|| "missing position or offset".to_owned())?;
+            Ok(match db.owner_chain(fid, off) {
+                Some(c) => obj([
+                    ("schema_version", JsonValue::Number(2.0)),
+                    ("snapshot_digest", j_opt(digest)),
+                    ("enclosing_fn", j_opt(c.enclosing_fn)),
+                    ("symbol", JsonValue::String(c.symbol)),
+                    ("mode", JsonValue::String(c.mode)),
+                    ("is_mut", JsonValue::Bool(c.is_mut)),
+                    ("is_copy", JsonValue::Bool(c.is_copy)),
+                    ("is_linear", JsonValue::Bool(c.is_linear)),
+                    ("is_world", JsonValue::Bool(c.is_world)),
+                    ("from_sources", j_strs(c.from_sources)),
+                    ("return_from", j_strs(c.return_from)),
+                    ("chain", j_strs(c.chain)),
+                ]),
+                None => JsonValue::Null,
+            })
+        }
+        "slime/capabilityPaths" | "capability-paths" => {
+            let paths = db
+                .capability_paths(fid, offset)
+                .into_iter()
+                .map(|cp| {
+                    obj([
+                        ("function", JsonValue::String(cp.function)),
+                        ("capability", JsonValue::String(cp.capability)),
+                        ("declared", JsonValue::Bool(cp.declared)),
+                        ("missing", JsonValue::Bool(cp.missing)),
+                        ("grant_hint", JsonValue::String(cp.grant_hint.to_owned())),
+                        ("path", j_strs(cp.path)),
+                    ])
+                })
+                .collect();
+            Ok(obj([
+                ("schema_version", JsonValue::Number(2.0)),
+                ("snapshot_digest", j_opt(digest)),
+                ("paths", JsonValue::Array(paths)),
+            ]))
+        }
+        "slime/affectedTests" | "affected-tests" => {
+            let info = db.minimal_rebuild_and_tests(fid, None);
+            Ok(obj([
+                ("schema_version", JsonValue::Number(2.0)),
+                ("snapshot_digest", j_opt(info.snapshot_digest)),
+                ("direct_callers", j_strs(info.direct_callers)),
+                ("affected_tests", j_strs(info.affected_tests)),
+                ("all_tests", j_strs(info.all_tests)),
+                ("dependent_packages", j_strs(info.dependent_packages)),
+            ]))
+        }
+        _ => Err(format!("unknown slime query `{kind}`")),
+    }
 }

@@ -240,123 +240,13 @@ pub(crate) fn run_code_query_json(
             ])
             .to_json_string())
         }
-        "type-at-point" => {
-            let off = offset.unwrap_or(0);
-            match db.type_at_point(file, off) {
-                Some(t) => {
-                    let span_val = slime_lsp::json::parse_json(&slime_diagnostics::render_span_json(t.span, &full_sm))
-                        .unwrap_or(J::Null);
-                    Ok(obj([
-                        ("schema_version", J::Number(2.0)),
-                        ("snapshot_digest", j_opt_str(digest)),
-                        ("label", J::String(t.label)),
-                        ("type", J::String(t.type_str)),
-                        ("span", span_val),
-                        ("origin_kind", J::String(t.origin_kind.to_owned())),
-                        ("attrs", j_strs(t.attrs)),
-                        ("declared_uses", j_strs(t.declared_uses)),
-                        ("inferred_uses", j_strs(t.inferred_uses)),
-                        ("is_copy", J::Bool(t.is_copy)),
-                        ("is_linear", J::Bool(t.is_linear)),
-                        ("is_mut", J::Bool(t.is_mut)),
-                    ])
-                    .to_json_string())
-                }
-                None => Ok("null".to_owned()),
-            }
-        }
-        "expansion-origins" => {
-            let off = offset.unwrap_or(0);
-            match db.expansion_origins(file, off) {
-                Some(o) => Ok(obj([
-                    ("schema_version", J::Number(2.0)),
-                    ("snapshot_digest", j_opt_str(digest)),
-                    ("kind", J::String(o.kind.to_owned())),
-                    ("name", J::String(o.name)),
-                    ("origin_path", j_opt_str(o.origin_path)),
-                    ("generic_params", j_strs(o.generic_params)),
-                    ("type_args", j_strs(o.type_args)),
-                    ("chain", j_strs(o.chain)),
-                ])
-                .to_json_string()),
-                None => Ok("null".to_owned()),
-            }
-        }
-        "legal-next-calls" => {
-            let off = offset.unwrap_or(0);
-            let info = db.legal_next_calls(file, off);
-            let calls = info
-                .calls
-                .into_iter()
-                .map(|c| {
-                    obj([
-                        ("label", J::String(c.label)),
-                        ("kind", J::String(format!("{:?}", c.kind))),
-                        ("detail", j_opt_str(c.detail)),
-                        ("requires_caps", j_strs(c.requires_caps)),
-                        ("missing_caps", j_strs(c.missing_caps)),
-                        ("callable_now", J::Bool(c.callable_now)),
-                        ("mutates", J::Bool(c.mutates)),
-                        ("consumes", J::Bool(c.consumes)),
-                        ("alloc_warning", j_opt_str(c.alloc_warning)),
-                        ("blocked_reason", j_opt_str(c.blocked_reason)),
-                    ])
-                })
-                .collect();
-            Ok(obj([
-                ("schema_version", J::Number(2.0)),
-                ("snapshot_digest", j_opt_str(digest)),
-                ("enclosing_fn", j_opt_str(info.enclosing_fn)),
-                ("available_caps", j_strs(info.available_caps)),
-                ("is_no_alloc", J::Bool(info.is_no_alloc)),
-                ("is_gpu", J::Bool(info.is_gpu)),
-                ("calls", J::Array(calls)),
-            ])
-            .to_json_string())
-        }
-        "owner-chain" => {
-            let off = offset.unwrap_or(0);
-            match db.owner_chain(file, off) {
-                Some(c) => Ok(obj([
-                    ("schema_version", J::Number(2.0)),
-                    ("snapshot_digest", j_opt_str(digest)),
-                    ("enclosing_fn", j_opt_str(c.enclosing_fn)),
-                    ("symbol", J::String(c.symbol)),
-                    ("mode", J::String(c.mode)),
-                    ("is_mut", J::Bool(c.is_mut)),
-                    ("is_copy", J::Bool(c.is_copy)),
-                    ("is_linear", J::Bool(c.is_linear)),
-                    ("is_world", J::Bool(c.is_world)),
-                    ("from_sources", j_strs(c.from_sources)),
-                    ("return_from", j_strs(c.return_from)),
-                    ("chain", j_strs(c.chain)),
-                ])
-                .to_json_string()),
-                None => Ok("null".to_owned()),
-            }
-        }
-        "capability-paths" => {
-            let paths = db
-                .capability_paths(file, offset)
-                .into_iter()
-                .map(|cp| {
-                    obj([
-                        ("function", J::String(cp.function)),
-                        ("capability", J::String(cp.capability)),
-                        ("declared", J::Bool(cp.declared)),
-                        ("missing", J::Bool(cp.missing)),
-                        ("grant_hint", J::String(cp.grant_hint.to_owned())),
-                        ("path", j_strs(cp.path)),
-                    ])
-                })
-                .collect();
-            Ok(obj([
-                ("schema_version", J::Number(2.0)),
-                ("snapshot_digest", j_opt_str(digest)),
-                ("paths", J::Array(paths)),
-            ])
-            .to_json_string())
-        }
+        "type-at-point"
+        | "expansion-origins"
+        | "legal-next-calls"
+        | "owner-chain"
+        | "capability-paths"
+        | "affected-tests" => slime_lsp::server::unified_query_json(&db, file, query, offset)
+            .map(|v| v.to_json_string()),
         "signature-help" => {
             let off = offset.unwrap_or(0);
             match db.signature_help(file, off) {
@@ -400,18 +290,6 @@ pub(crate) fn run_code_query_json(
                 ("schema_version", J::Number(2.0)),
                 ("snapshot_digest", j_opt_str(digest)),
                 ("hints", J::Array(hints)),
-            ])
-            .to_json_string())
-        }
-        "affected-tests" => {
-            let info = db.minimal_rebuild_and_tests(file, None);
-            Ok(obj([
-                ("schema_version", J::Number(2.0)),
-                ("snapshot_digest", j_opt_str(info.snapshot_digest)),
-                ("direct_callers", j_strs(info.direct_callers)),
-                ("affected_tests", j_strs(info.affected_tests)),
-                ("all_tests", j_strs(info.all_tests)),
-                ("dependent_packages", j_strs(info.dependent_packages)),
             ])
             .to_json_string())
         }

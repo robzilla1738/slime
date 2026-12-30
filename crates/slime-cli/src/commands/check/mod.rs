@@ -165,13 +165,13 @@ fn cmd_check_with_mode(file: &str, locked: bool, offline: bool, json: bool, grou
     }
     let source = read_source(file)?;
     let edition = Manifest::source_edition(Path::new(file))?;
-    let mut db = SlimeDb::new();
-    let rep = db.set_file_with_edition(file, &source, TargetKind::Native, edition);
-    let diags = db.diagnostics(rep.file);
-    let has_errors = diags
-        .iter()
-        .any(|d| d.severity == slime_diagnostics::Severity::Error);
     if json && grouped {
+        let mut db = SlimeDb::new();
+        let rep = db.set_file_with_edition(file, &source, TargetKind::Native, edition);
+        let diags = db.diagnostics(rep.file);
+        let has_errors = diags
+            .iter()
+            .any(|d| d.severity == slime_diagnostics::Severity::Error);
         let digest = db.snapshot_digest(rep.file);
         let next = if has_errors {
             format!("slime fix {file} --plan --json")
@@ -190,9 +190,15 @@ fn cmd_check_with_mode(file: &str, locked: bool, offline: bool, json: bool, grou
                 Some(&next)
             )
         );
-    } else if json {
+        return Ok(if has_errors { 1 } else { 0 });
+    }
+    let diags = SlimeDb::check_once(file, &source, TargetKind::Native, edition);
+    let has_errors = diags
+        .iter()
+        .any(|d| d.severity == slime_diagnostics::Severity::Error);
+    if json {
         let mut sources = SourceMap::new();
-        let _ = sources.add_file_with_id(rep.file, file, source);
+        sources.add_file(file, source);
         slime_hir::register_std_sources(&mut sources);
         println!("{}", render_mapped_diags(&sources, &diags, true));
     } else if !diags.is_empty() {
