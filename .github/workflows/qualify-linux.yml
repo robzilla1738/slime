@@ -51,6 +51,15 @@ jobs:
           node-version: 24
       - name: Verify the pinned candidate
         run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
+      - name: Free disk space
+        run: |
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL
+          df -h
       - name: Install LLVM 23, GTK3, X11, Xvfb, SQLite, and SPIR-V tools
         run: |
           sudo apt-get update

@@ -127,6 +127,15 @@ jobs:
           node-version: 24
       - name: Verify checked-out commit
         run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
+      - name: Free disk space
+        run: |
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL
+          df -h
       - name: Verify the packaged compute runtime against its source
         working-directory: tools/compute-runtime
         run: |
@@ -1092,6 +1101,15 @@ jobs:
           node-version: 24
       - name: Verify checked-out commit
         run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
+      - name: Free disk space
+        run: |
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL
+          df -h
       - name: Install LLVM 23 and cross toolchains
         run: |
           sudo apt-get update
@@ -1160,6 +1178,15 @@ jobs:
           node-version: 24
       - name: Verify checked-out commit
         run: node tools/ci_result.mjs check-commit --expected "$TESTED_COMMIT"
+      - name: Free disk space
+        run: |
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL
+          df -h
       - name: Install packaging and cross tools
         run: |
           sudo apt-get update

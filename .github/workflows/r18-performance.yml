@@ -36,6 +36,15 @@ jobs:
           ref: 8a355dd6a4b15ddf00e624c189879a71a59dd175
           path: target/audit
           persist-credentials: false
+      - name: Free disk space
+        run: |
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL
+          df -h
       - name: Build both compilers with the pinned Rust and LLVM toolchains
         run: |
           set -euo pipefail
