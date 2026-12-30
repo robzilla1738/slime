@@ -18,6 +18,7 @@ struct Config {
 struct Reply {
     status: u32,
     content_type: String,
+    extra_headers: String,
     body: Vec<u8>,
 }
 
@@ -199,6 +200,75 @@ fn join_rel(base: str, name: str) -> String {
     s
 }
 
+fn is_safe_entry_name(name: str) -> bool {
+    let b = name.as_bytes()
+    if b.len() == 0usize || name == "." || name == ".." {
+        return false
+    }
+    let mut i = 0usize
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 0u8 || ch == 47u8 || ch == 92u8 || ch < 32u8 || ch == 127u8 {
+            return false
+        }
+        i = i + 1usize
+    }
+    true
+}
+
+fn is_valid_request_path(raw_path: str) -> bool {
+    let b = raw_path.as_bytes()
+    if b.len() == 0usize || b[0] != 47u8 {
+        return false
+    }
+    let mut i = 0usize
+    while i < b.len() {
+        let ch = b[i]
+        // Reject controls, backslash, query '?', fragment '#', and DEL.
+        if ch <= 32u8 || ch == 127u8 || ch == 92u8 || ch == 63u8 || ch == 35u8 {
+            return false
+        }
+        // Reject consecutive slashes '//'
+        if ch == 47u8 && i + 1usize < b.len() && b[i + 1usize] == 47u8 {
+            return false
+        }
+        // Reject percent-encoded dots or slashes (%2e, %2f, %5c, case-insensitive).
+        if ch == 37u8 {
+            if i + 2usize >= b.len() {
+                return false
+            }
+            let h1 = b[i + 1usize]
+            let h2 = b[i + 2usize]
+            let is_2 = h1 == 50u8
+            let is_5 = h1 == 53u8
+            let is_e = h2 == 69u8 || h2 == 101u8
+            let is_f = h2 == 70u8 || h2 == 102u8
+            let is_c = h2 == 67u8 || h2 == 99u8
+            if (is_2 && (is_e || is_f)) || (is_5 && is_c) {
+                return false
+            }
+        }
+        i = i + 1usize
+    }
+    // Reject '.' and '..' path segments.
+    let mut start = 1usize
+    let mut j = 1usize
+    while j <= b.len() {
+        if j == b.len() || b[j] == 47u8 {
+            let seg_len = j - start
+            if seg_len == 1usize && b[start] == 46u8 {
+                return false
+            }
+            if seg_len == 2usize && b[start] == 46u8 && b[start + 1usize] == 46u8 {
+                return false
+            }
+            start = j + 1usize
+        }
+        j = j + 1usize
+    }
+    true
+}
+
 fn import_dir(conn: DbConn, root: str, rel: String, dl: u64) -> bool uses { Db, Fs } {
     let path = if rel.len() == 0usize {
         String.from(root)
@@ -212,6 +282,9 @@ fn import_dir(conn: DbConn, root: str, rel: String, dl: u64) -> bool uses { Db, 
     let mut ok = true
     for entry in entries {
         let name = entry.as_str()
+        if !is_safe_entry_name(name) {
+            return false
+        }
         let child_rel = join_rel(rel.as_str(), name)
         let child_path = join_path(path.as_str(), name)
         match Fs.read_dir(child_path.as_str()) {
@@ -320,15 +393,35 @@ fn query_log(conn: DbConn, dl: u64) -> Vec<u8> uses { Db } {
 }
 
 fn reply_error(status: u32) -> Reply {
-    Reply { status, content_type: String.from("application/json"), body: str_to_bytes("{\"error\":\"not found\"}") }
+    let msg = if status == 400u32 {
+        "{\"error\":\"bad request\"}"
+    } else if status == 405u32 {
+        "{\"error\":\"method not allowed\"}"
+    } else {
+        "{\"error\":\"not found\"}"
+    }
+    Reply {
+        status,
+        content_type: String.from("application/json"),
+        extra_headers: String.from("X-Content-Type-Options: nosniff\r\nCache-Control: no-store"),
+        body: str_to_bytes(msg),
+    }
 }
 
 fn route(conn: DbConn, method: str, raw_path: str, dl: u64) -> Reply uses { Db } {
     if method != "GET" {
         return reply_error(405u32)
     }
+    if !is_valid_request_path(raw_path) {
+        return reply_error(400u32)
+    }
     if raw_path == "/healthz" {
-        return Reply { status: 200u32, content_type: String.from("application/json"), body: str_to_bytes("{\"ok\":true}") }
+        return Reply {
+            status: 200u32,
+            content_type: String.from("application/json"),
+            extra_headers: String.from("X-Content-Type-Options: nosniff\r\nCache-Control: no-store"),
+            body: str_to_bytes("{\"ok\":true}"),
+        }
     }
     let mut path = String.new()
     let stripped = raw_path.strip_prefix("/")
@@ -337,7 +430,12 @@ fn route(conn: DbConn, method: str, raw_path: str, dl: u64) -> Reply uses { Db }
         None => { path.push_str(raw_path) }
     }
     if path.as_str() == "log/entries.jsonl" {
-        return Reply { status: 200u32, content_type: String.from("text/plain"), body: query_log(conn, dl) }
+        return Reply {
+            status: 200u32,
+            content_type: String.from("text/plain"),
+            extra_headers: String.from("X-Content-Type-Options: nosniff"),
+            body: query_log(conn, dl),
+        }
     }
     let is_content = path.as_str().strip_prefix("content/") != None
     let found = if is_content {
@@ -353,7 +451,12 @@ fn route(conn: DbConn, method: str, raw_path: str, dl: u64) -> Reply uses { Db }
             } else if path.as_str().strip_suffix(".jsonl") != None {
                 ctype = String.from("text/plain")
             }
-            Reply { status: 200u32, content_type: ctype, body }
+            let headers = if path.as_str().strip_prefix("content/sha256/") != None {
+                String.from("X-Content-Type-Options: nosniff\r\nCache-Control: public, max-age=31536000, immutable")
+            } else {
+                String.from("X-Content-Type-Options: nosniff")
+            }
+            Reply { status: 200u32, content_type: ctype, extra_headers: headers, body }
         }
         None => reply_error(404u32),
     }
@@ -383,7 +486,7 @@ fn handle_connection(conn: DbConn, take s: TcpStream, cfg: Config, dl: u64) uses
                     let resp = HttpServerResp {
                         status: reply.status,
                         content_type: reply.content_type,
-                        extra_headers: String.new(),
+                        extra_headers: reply.extra_headers,
                         body: reply.body,
                     }
                     let _ = write_response_to_stream(mut stream, resp, false, 1000u64)

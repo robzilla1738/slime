@@ -140,9 +140,9 @@ int slime_task_ring_decode(const slime_task_ring_t *r, slime_run_event_t **out_e
 
 void slime_record_scrub_secret(uint8_t *buf, size_t buf_len, size_t offset, size_t span_len) {
     if (!buf || offset >= buf_len) return;
-    size_t avail = buf_len - offset;
-    size_t n = (span_len < avail) ? span_len : avail;
-    memset(buf + offset, 0, n);
+    size_t avail = buf_len - offset, n = (span_len < avail) ? span_len : avail;
+    volatile uint8_t *vp = buf + offset;
+    for (size_t i = 0; i < n; i++) vp[i] = 0;
 }
 
 int slime_record_verify_no_leak(const uint8_t *archive, size_t archive_len, const uint8_t *secret, size_t secret_len) {

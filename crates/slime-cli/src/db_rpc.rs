@@ -9,9 +9,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-const SLIME_STORE_H: &str = include_str!("../../../runtime/slime-rt-store/slime_store.h");
-const SLIME_STORE_C: &str = include_str!("../../../runtime/slime-rt-store/slime_store.c");
-const SLIME_CAP_DB_C: &str = include_str!("../../../runtime/slime-rt-store/slime_cap_db.c");
+use crate::runtime_helper::{embeds, gunzip_bytes, hash_win32_compat};
 
 const DB_RPC_MAIN_C: &str = r#"
 #include <stdint.h>
@@ -286,15 +284,15 @@ impl Drop for DbRpcClient {
 }
 
 fn ensure_helper_binary() -> Result<PathBuf, String> {
+    let store_h = gunzip_bytes(embeds::SLIME_STORE_H_GZ);
+    let store_c_bytes = gunzip_bytes(embeds::SLIME_STORE_C_GZ);
+    let cap_db_bytes = gunzip_bytes(embeds::SLIME_CAP_DB_C_GZ);
     let mut h = blake3::Hasher::new();
-    h.update(SLIME_STORE_H.as_bytes());
-    h.update(SLIME_STORE_C.as_bytes());
-    h.update(SLIME_CAP_DB_C.as_bytes());
+    h.update(&store_h);
+    h.update(&store_c_bytes);
+    h.update(&cap_db_bytes);
     h.update(DB_RPC_MAIN_C.as_bytes());
-    for (name, body) in crate::runtime_helper::WIN32_COMPAT {
-        h.update(name.as_bytes());
-        h.update(body.as_bytes());
-    }
+    hash_win32_compat(&mut h);
     let key = &h.finalize().to_hex()[..16];
     let dir = std::env::temp_dir().join(format!("slime_db_rpc_{key}"));
     let bin = dir.join(crate::runtime_helper::helper_name("slime_db_rpc"));
@@ -315,7 +313,7 @@ fn ensure_helper_binary() -> Result<PathBuf, String> {
     if bin.is_file() {
         return Ok(bin);
     }
-    let write_src = |name: &str, body: &str| -> Result<PathBuf, String> {
+    let write_src = |name: &str, body: &[u8]| -> Result<PathBuf, String> {
         let p = dir.join(name);
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -323,10 +321,10 @@ fn ensure_helper_binary() -> Result<PathBuf, String> {
         fs::write(&p, body).map_err(|e| e.to_string())?;
         Ok(p)
     };
-    let _ = write_src("slime_store.h", SLIME_STORE_H)?;
-    let store_c = write_src("slime_store.c", SLIME_STORE_C)?;
-    let cap_c = write_src("slime_cap_db.c", SLIME_CAP_DB_C)?;
-    let main_c = write_src("main.c", DB_RPC_MAIN_C)?;
+    let _ = write_src("slime_store.h", &store_h)?;
+    let store_c = write_src("slime_store.c", &store_c_bytes)?;
+    let cap_c = write_src("slime_cap_db.c", &cap_db_bytes)?;
+    let main_c = write_src("main.c", DB_RPC_MAIN_C.as_bytes())?;
     let tmp_bin = dir.join(format!(
         "slime_db_rpc.{}.tmp{}",
         std::process::id(),

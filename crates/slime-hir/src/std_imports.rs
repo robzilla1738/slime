@@ -62,7 +62,7 @@ impl HirModule {
 pub fn register_std_sources(sources: &mut SourceMap) {
     for (index, module) in slime_stdlib::ALL_MODULES.iter().enumerate() {
         if let Some(file) = std_file_id(index) {
-            sources.add_file_with_id(file, module.path, module.source);
+            sources.add_file_with_id(file, module.path, module.source());
         }
     }
 }
@@ -94,7 +94,7 @@ pub fn resolve_std_module_with_sources(
 ) -> Option<slime_syntax::ParseResult> {
     let (index, module) = std_module(name)?;
     let file = std_file_id(index)?;
-    sources.add_file_with_id(file, module.path, module.source)?;
+    sources.add_file_with_id(file, module.path, module.source())?;
     Some(parse_std_module(file, module))
 }
 
