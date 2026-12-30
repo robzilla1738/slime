@@ -1,4 +1,5 @@
 use super::*;
+use slime_mir::ir::MirIntrinsic;
 
 fn is_trivially_transfer_safe(ty: &Ty) -> bool {
     match ty {
@@ -265,6 +266,13 @@ impl<'a> MirLowerCtx<'a> {
                 map.insert(fid, if fid == func.id { FuncId(u32::MAX) } else { fid });
             }
             let _ = norm.remap_function_ids(FuncId(0), &map);
+            if let Some(intr) = &mut norm.intrinsic {
+                visit_intrinsic_func_ids_mut(intr, |fid| {
+                    if let Some(&mapped) = map.get(fid) {
+                        *fid = mapped;
+                    }
+                });
+            }
             norm.name.clear();
             norm
         };
@@ -275,15 +283,7 @@ impl<'a> MirLowerCtx<'a> {
             })
         });
         if let Some(existing_id) = dup_id {
-            let target = std::iter::once(id).collect();
-            let escaped = (0..self.module.functions.len())
-                .any(|i| i != id.index() && self.module.functions[i].references_any_func(&target));
-            if !escaped {
-                if id.index() + 1 == self.module.functions.len() {
-                    self.module.functions.pop();
-                } else {
-                    self.module.functions[id.index()] = bc.func;
-                }
+            if try_pop_duplicate_fn(&mut self.module.functions, id, bc.func.clone()) {
                 self.specializations.insert(key, existing_id);
                 return existing_id;
             }
@@ -655,5 +655,185 @@ impl<'a> MirLowerCtx<'a> {
             }
         }
         ty
+    }
+}
+
+/// Exhaustively visits every `FuncId` stored inside `MirIntrinsic` (no wildcard arm).
+fn visit_intrinsic_func_ids_mut(
+    intr: &mut MirIntrinsic,
+    mut visit: impl FnMut(&mut FuncId),
+) {
+    match intr {
+        MirIntrinsic::SharedDrop { drop_fn, .. } => {
+            if let Some(fid) = drop_fn {
+                visit(fid);
+            }
+        }
+        MirIntrinsic::LockWith { callback, .. } => visit(callback),
+        MirIntrinsic::TaskScopeRun { tasks, on_cancel } => {
+            for fid in tasks.iter_mut().chain(on_cancel.iter_mut()) {
+                visit(fid);
+            }
+        }
+        MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
+            visit(task_fn);
+            if let Some(fid) = on_cancel {
+                visit(fid);
+            }
+            if let Some(fid) = discard {
+                visit(fid);
+            }
+        }
+        MirIntrinsic::ParForReduce { map_leaf, merge, .. } => {
+            visit(map_leaf);
+            visit(merge);
+        }
+        MirIntrinsic::SharedNew { .. }
+        | MirIntrinsic::SharedClone { .. }
+        | MirIntrinsic::SharedGet { .. }
+        | MirIntrinsic::SharedRefCount { .. }
+        | MirIntrinsic::FatPtrMake { .. }
+        | MirIntrinsic::FatPtrCall { .. }
+        | MirIntrinsic::FatPtrDrop { .. }
+        | MirIntrinsic::AtomicU64New
+        | MirIntrinsic::AtomicU64Load
+        | MirIntrinsic::AtomicU64Store
+        | MirIntrinsic::AtomicU64FetchAdd
+        | MirIntrinsic::AtomicU64CompareExchange
+        | MirIntrinsic::AtomicU64Drop
+        | MirIntrinsic::AtomicBoolNew
+        | MirIntrinsic::AtomicBoolLoad
+        | MirIntrinsic::AtomicBoolStore
+        | MirIntrinsic::AtomicBoolSwap
+        | MirIntrinsic::AtomicBoolDrop
+        | MirIntrinsic::ChanNew { .. }
+        | MirIntrinsic::ChanNewRendezvous { .. }
+        | MirIntrinsic::ChanSend { .. }
+        | MirIntrinsic::ChanTrySendOwned { .. }
+        | MirIntrinsic::ChanRecv { .. }
+        | MirIntrinsic::ChanTryRecv { .. }
+        | MirIntrinsic::ChanRecvState { .. }
+        | MirIntrinsic::ChanRecvWait { .. }
+        | MirIntrinsic::ChanSendWait { .. }
+        | MirIntrinsic::NetWait { .. }
+        | MirIntrinsic::ChanClose
+        | MirIntrinsic::ChanDrop
+        | MirIntrinsic::LockNew { .. }
+        | MirIntrinsic::LockAcquire
+        | MirIntrinsic::LockRelease
+        | MirIntrinsic::LockDrop
+        | MirIntrinsic::TaskScopeNew
+        | MirIntrinsic::TaskScopeSetLimit
+        | MirIntrinsic::TaskScopeJoin
+        | MirIntrinsic::FAsinF32
+        | MirIntrinsic::FAcosF32
+        | MirIntrinsic::FAsinF64
+        | MirIntrinsic::FAcosF64
+        | MirIntrinsic::ExternCall { .. } => {}
+    }
+}
+
+fn try_pop_duplicate_fn(functions: &mut Vec<Function>, id: FuncId, func: Function) -> bool {
+    let target = std::iter::once(id).collect();
+    let escaped = (0..functions.len()).any(|i| {
+        if i == id.index() {
+            return false;
+        }
+        if functions[i].references_any_func(&target) {
+            return true;
+        }
+        let mut hit = false;
+        if let Some(intr) = &mut functions[i].intrinsic {
+            visit_intrinsic_func_ids_mut(intr, |fid| {
+                if *fid == id {
+                    hit = true;
+                }
+            });
+        }
+        hit
+    });
+    if escaped {
+        functions[id.index()] = func;
+        return false;
+    }
+    if id.index() + 1 == functions.len() {
+        functions.pop();
+    } else {
+        functions[id.index()] = func;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_pop_duplicate_fn_preserves_func_referenced_via_any_intrinsic() {
+        let sp = MirSpan::new(0, 0, 1);
+        let other = FuncId(99);
+        let target = FuncId(1);
+        let cases: Vec<(&str, MirIntrinsic)> = vec![
+            (
+                "SharedDrop.drop_fn",
+                MirIntrinsic::SharedDrop { inner_ty: Type::I32, shared_struct: StructId(0), drop_fn: Some(target) },
+            ),
+            (
+                "LockWith.callback",
+                MirIntrinsic::LockWith { elem_ty: Type::I32, callback: target },
+            ),
+            (
+                "TaskScopeRun.tasks",
+                MirIntrinsic::TaskScopeRun { tasks: vec![other, target], on_cancel: vec![] },
+            ),
+            (
+                "TaskScopeRun.on_cancel",
+                MirIntrinsic::TaskScopeRun { tasks: vec![other], on_cancel: vec![target] },
+            ),
+            (
+                "TaskSpawn.task_fn",
+                MirIntrinsic::TaskSpawn { task_fn: target, on_cancel: None, discard: None },
+            ),
+            (
+                "TaskSpawn.on_cancel",
+                MirIntrinsic::TaskSpawn { task_fn: other, on_cancel: Some(target), discard: None },
+            ),
+            (
+                "TaskSpawn.discard",
+                MirIntrinsic::TaskSpawn { task_fn: other, on_cancel: None, discard: Some(target) },
+            ),
+            (
+                "ParForReduce.map_leaf",
+                MirIntrinsic::ParForReduce { elem_ty: Type::I32, map_leaf: target, merge: other },
+            ),
+            (
+                "ParForReduce.merge",
+                MirIntrinsic::ParForReduce { elem_ty: Type::I32, map_leaf: other, merge: target },
+            ),
+        ];
+
+        for (label, intrinsic) in cases {
+            let mut holder = Function::new("holder", Type::Unit, sp);
+            holder.id = FuncId(0);
+            holder.intrinsic = Some(intrinsic);
+            let mut dup = Function::new("dup", Type::Unit, sp);
+            dup.id = target;
+            let mut functions = vec![holder, dup.clone()];
+            assert!(
+                !try_pop_duplicate_fn(&mut functions, target, dup),
+                "duplicate referenced via {label} must not be popped"
+            );
+            assert_eq!(functions.len(), 2, "len changed for {label}");
+        }
+
+        // Control: unreferenced tail slot is safely popped.
+        let mut holder = Function::new("holder", Type::Unit, sp);
+        holder.id = FuncId(0);
+        holder.intrinsic = Some(MirIntrinsic::LockWith { elem_ty: Type::I32, callback: other });
+        let mut dup = Function::new("dup", Type::Unit, sp);
+        dup.id = target;
+        let mut functions = vec![holder, dup.clone()];
+        assert!(try_pop_duplicate_fn(&mut functions, target, dup));
+        assert_eq!(functions.len(), 1);
     }
 }

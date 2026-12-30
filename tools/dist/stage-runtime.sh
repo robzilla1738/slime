@@ -13,6 +13,10 @@ data="${1:?expected share/slime directory}"
 
 stage_io=0 stage_net=0 stage_http=0 stage_tasks=0 stage_record=0
 stage_store=0 stage_app=0 stage_tls=0 stage_desktop=0 stage_clap=0 stage_examples=0
+if [[ -z "$features" || "$features" == ,* || "$features" == *, || "$features" == *,,* ]]; then
+  echo "invalid runtime feature list: '$features' (expected non-empty comma-separated list)" >&2
+  exit 2
+fi
 IFS=',' read -r -a requested <<< "$features"
 for feat in "${requested[@]}"; do
   case "$feat" in
@@ -80,6 +84,11 @@ fi
 
 if (( stage_desktop )); then
   # The installed native app builder also compiles the SDL window adapter.
+  # slime_desktop_v1.h includes ../slime-rt-io/slime_io.h directly.
+  if (( ! stage_io && ! stage_net )); then
+    mkdir -p "$data/runtime/slime-rt-io"
+    cp runtime/slime-rt-io/slime_io.h "$data/runtime/slime-rt-io/"
+  fi
   desktop=runtime/slime-rt-desktop
   mkdir -p "$data/$desktop/fonts"
   cp "$desktop"/slime_*.{c,h,m} "$data/$desktop/"

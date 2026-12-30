@@ -48,16 +48,36 @@ fn stage_runtime_supports_selective_core_features_and_rejects_unknown() {
         assert!(!dir.join(excluded).exists(), "core staging unexpectedly included {excluded}");
     }
 
-    let bad_dir = unique_dir("stage_bad");
-    let bad = Command::new("bash")
+    for bad in ["", ",", "core,", ",core", "core,,io", "nonexistent_feature", "core,bogus"] {
+        let bad_dir = unique_dir("stage_bad");
+        let bad_res = Command::new("bash")
+            .current_dir(&root)
+            .args(["tools/dist/stage-runtime.sh", "--features", bad])
+            .arg(&bad_dir)
+            .output()
+            .expect("run stage-runtime.sh bad");
+        let _ = fs::remove_dir_all(&bad_dir);
+        assert!(!bad_res.status.success(), "feature list {bad:?} must fail loudly");
+    }
+
+    let desk_dir = unique_dir("stage_desktop");
+    let desk = Command::new("bash")
         .current_dir(&root)
-        .args(["tools/dist/stage-runtime.sh", "--features", "nonexistent_feature"])
-        .arg(&bad_dir)
+        .args(["tools/dist/stage-runtime.sh", "--features", "desktop"])
+        .arg(&desk_dir)
         .output()
-        .expect("run stage-runtime.sh bad");
-    assert!(!bad.status.success(), "unknown feature must fail loudly");
+        .expect("stage desktop");
+    assert!(
+        desk.status.success(),
+        "stage-runtime.sh --features desktop failed:\n{}",
+        String::from_utf8_lossy(&desk.stderr)
+    );
+    assert!(
+        desk_dir.join("runtime/slime-rt-io/slime_io.h").is_file(),
+        "desktop staging omitted required header runtime/slime-rt-io/slime_io.h"
+    );
+    let _ = fs::remove_dir_all(&desk_dir);
     let _ = fs::remove_dir_all(&dir);
-    let _ = fs::remove_dir_all(&bad_dir);
 }
 
 #[test]
@@ -106,6 +126,7 @@ pub fn main() -> i32 { answer(41) }
 
     let build = |pkg: &std::path::Path, out: &std::path::Path, extra: &[&str]| {
         let res = Command::new(slime)
+            .env("SLIME_SQLITE_ARCHIVE", "/nonexistent/b01_unused_sqlite.a")
             .args(["build"])
             .arg(pkg)
             .args(["--release", "--out"])

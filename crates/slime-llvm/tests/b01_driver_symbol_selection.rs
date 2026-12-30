@@ -153,3 +153,39 @@ define i32 @main() {
         assert!(!syms.contains(forbidden), "unexpected symbol `{forbidden}` in {syms:?}");
     }
 }
+
+#[test]
+fn driver_does_not_enable_debug_mode_from_string_literal() {
+    let dir = unique_dir("dbg_spoof");
+    let ir = r#"
+@.spoof = private unnamed_addr constant [16 x i8] c"!llvm.dbg.cu = \00", align 1
+define i32 @main() nounwind {
+  ret i32 0
+}
+"#;
+    let out = dir.join("pure_dbg_spoof");
+    let opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O3,
+        trap_mode: TrapMode::TrapCode,
+        ..Default::default()
+    };
+    let artifact = compile_native(ir, &out, &opts, None).expect("compile");
+    assert!(artifact.debug_harness.is_none(), "string literal enabled debug harness");
+    assert!(!out.with_extension("shim.c").exists(), "string literal wrote debug shim.c");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn driver_macos_a11y_without_menu_keeps_window_attachment_symbol() {
+    // Regression: driver.rs enables slime_menu_macos.{h,m} and -DSLIME_HAS_MACOS_MENU
+    // when either menu or a11y is referenced on Apple targets so slime_desktop_v1.c
+    // retains slime_a11y_attach_macos_window(...).
+    let src = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/driver.rs"))
+        .expect("read driver.rs");
+    assert!(
+        src.contains("if is_apple && !is_cross && (uses_desktop_menu || uses_desktop_a11y)"),
+        "driver.rs must keep macOS window-class forwarder enabled for a11y-only apps"
+    );
+}

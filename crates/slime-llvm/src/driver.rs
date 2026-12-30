@@ -243,7 +243,9 @@ pub fn compile_native_with_units(
     options.target_cpu.validate_for_triple(&options.native_triple)?;
     let tmp = unique_temp_dir("slime_native");
     let ll_path = tmp.join("module.ll");
-    let debug = llvm_ir.contains("!llvm.dbg.cu = ");
+    let debug = llvm_ir
+        .lines()
+        .any(|line| line.trim_start().starts_with("!llvm.dbg.cu = "));
     let shim_path = if debug {
         out_path.with_extension("shim.c")
     } else {
@@ -544,7 +546,7 @@ pub fn compile_native_with_units(
             cap_c_srcs.push(d_a11y);
             cap_cflags.push("-DSLIME_HAS_A11Y".to_owned());
         }
-        if is_apple && !is_cross && uses_desktop_menu {
+        if is_apple && !is_cross && (uses_desktop_menu || uses_desktop_a11y) {
             fs::write(
                 desk_dir.join("slime_menu_macos.h"),
                 include_str!("../../../runtime/slime-rt-desktop/slime_menu_macos.h"),
