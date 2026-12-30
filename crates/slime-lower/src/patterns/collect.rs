@@ -409,6 +409,7 @@ pub(crate) fn collect_mut_free_locals_expr(
                     | "fill"
                     | "copy_from"
                     | "sort_by"
+                    | "sort_by_key"
             ) {
                 if let Some(lid) = root_local_in_expr(base) {
                     record_mut_local(lid, bound, out);

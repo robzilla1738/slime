@@ -442,7 +442,7 @@ impl<'a> HirContractScan<'a> {
     ) {
         const ALLOC_METHODS: &[&str] = &[
             "push", "push_str", "insert", "reserve", "clone", "to_string", "collect",
-            "extend", "sort", "sort_by", "format", "into_bytes", "concat",
+            "extend", "sort", "sort_by", "sort_by_key", "format", "into_bytes", "concat",
             "bounded", "rendezvous",
         ];
         const SUSPEND_METHODS: &[&str] = &[
@@ -689,7 +689,7 @@ impl<'a> HirContractScan<'a> {
                 let mutates = matches!(
                     method.as_str(),
                     "push" | "push_str" | "insert" | "reserve" | "pop" | "remove"
-                        | "clear" | "set" | "sort" | "sort_by" | "swap" | "extend" | "retain"
+                        | "clear" | "set" | "sort" | "sort_by" | "sort_by_key" | "swap" | "extend" | "retain"
                 );
                 let receiver_int = matches!(
                     self.check.expr_types.get(&base.id),

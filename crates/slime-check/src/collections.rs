@@ -194,6 +194,15 @@ impl Checker<'_> {
                     Ty::Unit,
                     true,
                 ),
+                "sort_by_key" => (
+                    vec![Ty::Fn {
+                        params: vec![(ParamMode::Read, (**t).clone())],
+                        ret: Box::new(self.tctx.fresh(crate::ty::InferKind::General)),
+                        needs: Vec::new(),
+                    }],
+                    Ty::Unit,
+                    true,
+                ),
                 _ => return None,
             },
             Ty::String if method == "as_str" => (vec![], Ty::Str, false),

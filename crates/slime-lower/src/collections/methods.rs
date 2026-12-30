@@ -154,6 +154,7 @@ impl MirLowerCtx<'_> {
                 | "reserve"
                 | "retain_mut"
                 | "sort_by"
+                | "sort_by_key"
                 | "swap"
                 | "split_at_mut"
                 | "push_str"
@@ -285,6 +286,11 @@ impl MirLowerCtx<'_> {
             "sort_by" => {
                 let view = self.buffer_view(b, rows.at, true, s);
                 self.lower_slice_sort_by(b, Place::local(view), rows.elem, args, s);
+                unit
+            }
+            "sort_by_key" => {
+                let view = self.buffer_view(b, rows.at, true, s);
+                self.lower_slice_sort_by_key(b, Place::local(view), rows.elem, args, s);
                 unit
             }
             "swap" => {
