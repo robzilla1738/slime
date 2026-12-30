@@ -68,6 +68,7 @@ pub fn validate_gpu_module_structural(
     validate_no_recursion(module)?;
     crate::uniformity::validate_barrier_uniformity(module)?;
     crate::uniformity::validate_derivative_uniformity(module)?;
+    crate::exact::validate_precision_flow(module, &module.precision)?;
     Ok(())
 }
 

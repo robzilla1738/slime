@@ -45,18 +45,49 @@ export class SlimeSpscRing {
    * @param {{ capacity?: number, strideBytes?: number, buffer?: SharedArrayBuffer }} [options]
    */
   constructor(options = {}) {
-    const capacity = options.capacity ?? 256;
-    const strideBytes = alignUp8(options.strideBytes ?? 16);
-    if (!isPowerOfTwo(capacity)) {
-      throw new RangeError(`SPSC ring capacity must be a power of two, got ${capacity}`);
-    }
-    if (strideBytes < 8 || strideBytes % 4 !== 0) {
-      throw new RangeError(`SPSC ring strideBytes must be >= 8 and 4-byte aligned, got ${strideBytes}`);
-    }
-    const byteLength = SPSC_HEADER_BYTES + capacity * strideBytes;
-    const buffer = options.buffer ?? new SharedArrayBuffer(byteLength);
-    if (!(buffer instanceof SharedArrayBuffer) || buffer.byteLength < byteLength) {
-      throw new RangeError(`SharedArrayBuffer too small: need ${byteLength} bytes`);
+    let capacity;
+    let strideBytes;
+    let buffer;
+    if (options.buffer !== undefined && options.buffer !== null) {
+      if (!(options.buffer instanceof SharedArrayBuffer) || options.buffer.byteLength < SPSC_HEADER_BYTES) {
+        throw new RangeError(`SharedArrayBuffer too small: need at least ${SPSC_HEADER_BYTES} bytes`);
+      }
+      const ctrl = new Int32Array(options.buffer, 0, 16);
+      if (
+        Atomics.load(ctrl, CTRL_MAGIC) !== SPSC_MAGIC ||
+        Atomics.load(ctrl, CTRL_VERSION) !== SPSC_VERSION
+      ) {
+        throw new Error("Invalid Slime SPSC ring SharedArrayBuffer header");
+      }
+      capacity = Atomics.load(ctrl, CTRL_CAPACITY);
+      strideBytes = Atomics.load(ctrl, CTRL_STRIDE);
+      if (!isPowerOfTwo(capacity)) {
+        throw new RangeError(`SPSC ring capacity must be a power of two, got ${capacity}`);
+      }
+      if (strideBytes < 8 || strideBytes % 4 !== 0) {
+        throw new RangeError(`SPSC ring strideBytes must be >= 8 and 4-byte aligned, got ${strideBytes}`);
+      }
+      if (options.capacity !== undefined && options.capacity !== capacity) {
+        throw new RangeError(`SPSC ring capacity mismatch: option ${options.capacity} != header ${capacity}`);
+      }
+      if (options.strideBytes !== undefined && alignUp8(options.strideBytes) !== strideBytes) {
+        throw new RangeError(`SPSC ring strideBytes mismatch: option ${options.strideBytes} != header ${strideBytes}`);
+      }
+      const byteLength = SPSC_HEADER_BYTES + capacity * strideBytes;
+      if (options.buffer.byteLength < byteLength) {
+        throw new RangeError(`SharedArrayBuffer too small: need ${byteLength} bytes`);
+      }
+      buffer = options.buffer;
+    } else {
+      capacity = options.capacity ?? 256;
+      strideBytes = alignUp8(options.strideBytes ?? 16);
+      if (!isPowerOfTwo(capacity)) {
+        throw new RangeError(`SPSC ring capacity must be a power of two, got ${capacity}`);
+      }
+      if (strideBytes < 8 || strideBytes % 4 !== 0) {
+        throw new RangeError(`SPSC ring strideBytes must be >= 8 and 4-byte aligned, got ${strideBytes}`);
+      }
+      buffer = new SharedArrayBuffer(SPSC_HEADER_BYTES + capacity * strideBytes);
     }
 
     this.buffer = buffer;
@@ -70,7 +101,7 @@ export class SlimeSpscRing {
     this._u32 = new Uint32Array(buffer);
     this._dv = new DataView(buffer);
 
-    if (!options.buffer) {
+    if (options.buffer === undefined || options.buffer === null) {
       Atomics.store(this._ctrl, CTRL_MAGIC, SPSC_MAGIC);
       Atomics.store(this._ctrl, CTRL_VERSION, SPSC_VERSION);
       Atomics.store(this._ctrl, CTRL_CAPACITY, capacity);
@@ -81,11 +112,6 @@ export class SlimeSpscRing {
       Atomics.store(this._ctrl, CTRL_BLOCKS, 0);
       Atomics.store(this._ctrl, CTRL_COMMANDS, 0);
       Atomics.store(this._ctrl, CTRL_FAULT, 0);
-    } else if (
-      Atomics.load(this._ctrl, CTRL_MAGIC) !== SPSC_MAGIC ||
-      Atomics.load(this._ctrl, CTRL_VERSION) !== SPSC_VERSION
-    ) {
-      throw new Error("Invalid Slime SPSC ring SharedArrayBuffer header");
     }
   }
 
