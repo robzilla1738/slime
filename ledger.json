@@ -440,8 +440,9 @@
    "agent": "l06-builder",
    "branch": "v0.1.0/work/L06-make-resource-effects-composable",
    "since": "2026-12-30T08:28:22Z",
-   "until": "2026-12-30T20:28:22Z",
+   "until": "2026-12-30T20:31:57Z",
    "writes": [
+    "crates/slime-check/src/lib.rs",
     "docs/v0.1.0/evidence/orders/L06/README.md"
    ]
   },
