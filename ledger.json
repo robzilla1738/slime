@@ -225,23 +225,7 @@
    "reviewer": "dune"
   }
  },
- "active": {
-  "R19": {
-   "agent": "quartz",
-   "branch": "v0.1.0/work/R19-freeze-a-trustworthy-integration-base",
-   "since": "2026-12-30T00:58:53Z",
-   "until": "2026-12-30T12:58:53Z",
-   "writes": [
-    ".gitattributes",
-    "apps/slime_importer/clients/web_client.mjs",
-    "crates",
-    "docs/v0.1.0/baseline.json",
-    "runtime",
-    "tools/ci_result.mjs",
-    "tools/tests/ci_result.test.mjs"
-   ]
-  }
- },
+ "active": {},
  "held": {},
  "provisional": {
   "E01": {
@@ -287,5 +271,23 @@
    "second": "r18_second_review"
   }
  },
- "review": {}
+ "review": {
+  "R19": {
+   "agent": "quartz",
+   "branch": "v0.1.0/work/R19-freeze-a-trustworthy-integration-base",
+   "commit": "42491cf69b77d46d54c8d7338886ff9a0bb4a8a9",
+   "evidence": "docs/v0.1.0/evidence/orders/R19/README.md",
+   "since": "2026-12-30T00:58:53Z",
+   "submitted": "2026-12-30T01:03:47Z",
+   "writes": [
+    ".gitattributes",
+    "apps/slime_importer/clients/web_client.mjs",
+    "crates",
+    "docs/v0.1.0/baseline.json",
+    "runtime",
+    "tools/ci_result.mjs",
+    "tools/tests/ci_result.test.mjs"
+   ]
+  }
+ }
 }
