@@ -563,30 +563,6 @@
     "packages/dispatch_live"
    ]
   },
-  "M01": {
-   "agent": "m01-builder",
-   "branch": "v0.1.0/work/M01-the-same-answer-on-every-gpu",
-   "since": "2026-12-30T14:10:20Z",
-   "until": "2026-12-31T02:50:18Z",
-   "writes": [
-    "crates/slime-diagnostics/src/explain.rs",
-    "crates/slime-gpu/examples/emit_m01_suite.rs",
-    "crates/slime-gpu/src/error.rs",
-    "crates/slime-gpu/src/exact",
-    "crates/slime-gpu/src/ir.rs",
-    "crates/slime-gpu/src/lib.rs",
-    "crates/slime-gpu/src/naga_emit.rs",
-    "crates/slime-gpu/src/ptx.rs",
-    "crates/slime-gpu/src/validate.rs",
-    "crates/slime-gpu/tests/t22_gpu_core.rs",
-    "crates/slime-lower/src/gpu/mod.rs",
-    "crates/slime-replay/src/lib.rs",
-    "crates/slime-replay/src/slimerun.rs",
-    "crates/slime-vm/src/gpu/eval.rs",
-    "docs/v0.1.0/evidence/orders/M01",
-    "runtime/gpu-tests"
-   ]
-  },
   "P07": {
    "agent": "p07-builder",
    "branch": "v0.1.0/work/P07-make-slime-a-library-for-other-ecosystem",
@@ -875,6 +851,32 @@
     "docs/v0.1.0/evidence/orders/G11",
     "runtime/contracts/check_contracts.py",
     "runtime/slime-rt-clap/slime_clap_shim.c"
+   ]
+  },
+  "M01": {
+   "agent": "m01-builder",
+   "branch": "v0.1.0/work/M01-the-same-answer-on-every-gpu",
+   "commit": "ca6bfbf109371c089700e7ff931b314aa1971ff5",
+   "evidence": "docs/v0.1.0/evidence/orders/M01/README.md",
+   "since": "2026-12-30T14:10:20Z",
+   "submitted": "2026-12-30T14:50:21Z",
+   "writes": [
+    "crates/slime-diagnostics/src/explain.rs",
+    "crates/slime-gpu/examples/emit_m01_suite.rs",
+    "crates/slime-gpu/src/error.rs",
+    "crates/slime-gpu/src/exact",
+    "crates/slime-gpu/src/ir.rs",
+    "crates/slime-gpu/src/lib.rs",
+    "crates/slime-gpu/src/naga_emit.rs",
+    "crates/slime-gpu/src/ptx.rs",
+    "crates/slime-gpu/src/validate.rs",
+    "crates/slime-gpu/tests/t22_gpu_core.rs",
+    "crates/slime-lower/src/gpu/mod.rs",
+    "crates/slime-replay/src/lib.rs",
+    "crates/slime-replay/src/slimerun.rs",
+    "crates/slime-vm/src/gpu/eval.rs",
+    "docs/v0.1.0/evidence/orders/M01",
+    "runtime/gpu-tests"
    ]
   },
   "P05": {
