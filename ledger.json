@@ -527,7 +527,7 @@
    "agent": "l08-builder",
    "branch": "v0.1.0/work/L08-make-compile-time-code-predictable",
    "since": "2026-12-30T10:56:26Z",
-   "until": "2026-12-30T23:54:31Z",
+   "until": "2026-12-31T00:02:54Z",
    "writes": [
     "crates/slime-check/src/checker/access.rs",
     "crates/slime-check/src/checker/expr.rs",
@@ -544,7 +544,9 @@
     "crates/slime-hir/src/hir/items.rs",
     "crates/slime-lower/Cargo.toml",
     "crates/slime-lower/src/comptime.rs",
+    "crates/slime-lower/src/comptime_block.rs",
     "crates/slime-lower/src/comptime_eval.rs",
+    "crates/slime-lower/src/comptime_layout.rs",
     "crates/slime-lower/src/core/expr.rs",
     "crates/slime-lower/src/core/types.rs",
     "crates/slime-lower/src/derive_prelude.slime",
