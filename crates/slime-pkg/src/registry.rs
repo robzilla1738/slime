@@ -70,6 +70,7 @@ struct VerifiedLog {
     status: RegistryLogStatus,
     hashes: Vec<String>,
     entries: Vec<LogEntry>,
+    revoked: BTreeSet<(String, String)>,
 }
 
 /// Canonical lowercase registry package name policy.
@@ -744,6 +745,7 @@ fn verify_log_internal(registry: &Path) -> Result<VerifiedLog, String> {
         },
         hashes,
         entries,
+        revoked,
     })
 }
 
@@ -1026,6 +1028,12 @@ pub fn transfer_registry_owner(
         return Err(format!(
             "key `{old_pk}` is not the current owner of `{name}`"
         ));
+    }
+    if verified.revoked.contains(&(name.to_owned(), old_pk.clone())) {
+        return Err(format!("owner key `{old_pk}` is revoked for `{name}`"));
+    }
+    if verified.revoked.contains(&(name.to_owned(), new_pk.clone())) {
+        return Err(format!("new owner key `{new_pk}` is revoked for `{name}`"));
     }
     let next_seq = verified.status.seq + 1;
     let sig = encode_hex(&old_key.sign(&owner_change_message(name, &old_pk, &new_pk, next_seq)));

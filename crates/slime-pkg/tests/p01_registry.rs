@@ -323,6 +323,9 @@ fn ownership_transfer_revocation_and_log_tamper() {
     let revoked = publish_registry_package(&registry, &pkg_v3, &key_b, &log_key)
         .expect_err("revoked key must not publish");
     assert!(revoked.contains("revoked"), "{revoked}");
+    let transfer_err = transfer_registry_owner(&registry, "owned", &key_b, &key_a, &log_key)
+        .expect_err("revoked owner key must not transfer ownership");
+    assert!(transfer_err.contains("revoked"), "{transfer_err}");
     let status = verify_registry_log(&registry).expect("historical log remains valid");
     assert_eq!(status.owners.get("owned"), Some(&key_b.public_key_hex()));
 
