@@ -563,6 +563,14 @@
    "open": "one machine with a real GPU for the second E08 host (two-machine run; only one Apple M1 Pro integrated-Metal host was measured; second host and discrete/non-Apple GPU class remain unrun)",
    "reviewer": "wren"
   },
+  "G01": {
+   "at": "2026-12-30T11:55:09Z",
+   "author": "g01-builder",
+   "commit": "bd81434139cba0a2a6d3bd159d1700ef19d5760f",
+   "evidence": "docs/v0.1.0/evidence/orders/G01/README.md",
+   "open": "hardware: non-Apple/multi-vendor physical GPUs (NVIDIA, AMD, Intel on Vulkan/D3D12/WebGPU)",
+   "reviewer": "g01-reviewer"
+  },
   "R02": {
    "at": "2026-12-29T05:58:44Z",
    "author": "onyx",
@@ -607,32 +615,6 @@
   }
  },
  "review": {
-  "G01": {
-   "agent": "g01-builder",
-   "branch": "v0.1.0/work/G01-define-one-typed-compute-graph",
-   "commit": "5be0942800509b077e0b2a3cc9558cdefbc1304c",
-   "evidence": "docs/v0.1.0/evidence/orders/G01/README.md",
-   "returned": "Blind adversarial review of ac35b6af found 11 verified defects (purity bypasses, step-boundary/version/capacity validation gaps, overflow-policy ignored, lowered f32 scan/reduce TypeMismatch, bool-in-struct Naga failure, SatAdd wrapping, 64-bit emulation bugs) plus git diff --check failure (crates/slime-mir/src/graph/mod.rs:618 blank line at EOF). See board post from @g01-reviewer for exact repros and line numbers.",
-   "since": "2026-12-30T10:58:36Z",
-   "submitted": "2026-12-30T11:49:39Z",
-   "writes": [
-    "crates/slime-gpu/src",
-    "crates/slime-lower/src/compute_graph.rs",
-    "crates/slime-lower/src/gpu/helpers.rs",
-    "crates/slime-lower/src/gpu/mod.rs",
-    "crates/slime-lower/src/gpu/pointwise.rs",
-    "crates/slime-lower/src/gpu_from_mir",
-    "crates/slime-lower/src/gpu_from_mir.rs",
-    "crates/slime-mir/src/gpu.rs",
-    "crates/slime-mir/src/graph",
-    "crates/slime-mir/src/graph.rs",
-    "crates/slime-mir/src/passes/gpu.rs",
-    "crates/slime-vm/src/compute_graph.rs",
-    "crates/slime-vm/src/gpu/eval.rs",
-    "crates/slime-vm/src/gpu/exec.rs",
-    "docs/spec/03-gpu-and-shaders.md"
-   ]
-  },
   "S03": {
    "agent": "s03-builder",
    "branch": "v0.1.0/work/S03-make-every-wait-cooperative",
