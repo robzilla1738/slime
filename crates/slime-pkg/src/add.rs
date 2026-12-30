@@ -6,11 +6,11 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use crate::ed25519::verify_package_signature;
+use crate::registry::verify_package_release_signature;
 use crate::manifest::{is_safe_git_rev, is_valid_pkg_ident};
 use crate::trust::{build_card_from_resolved, TrustCard};
 use crate::vendor::install_package_to;
-use crate::{hash_package_dir, resolve_package_graph, Lockfile, Manifest, TargetKind};
+use crate::{hash_package_dir, Lockfile, Manifest, TargetKind};
 
 /// Source specification passed to [`add_package`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,8 +65,22 @@ pub(crate) struct IndexEntry {
     pub(crate) version: String,
     pub(crate) path: String,
     pub(crate) sha256: String,
+    pub(crate) native_inputs_sha256: Option<String>,
     pub(crate) ed25519_pubkey: String,
     pub(crate) ed25519_sig: String,
+}
+
+/// Explicit dependency grants supplied when adding or upgrading a package.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AddGrants {
+    /// Explicitly granted capabilities for the dependency.
+    pub capabilities: Vec<String>,
+    /// Explicitly permits foreign/`trusted = true` code in the dependency closure.
+    pub allow_trusted: bool,
+    /// Optional explicit native link allowlist for the dependency.
+    pub allow_links: Option<Vec<String>>,
+    /// Explicitly granted host tools for the dependency.
+    pub allow_host_tools: Vec<String>,
 }
 
 /// Installs a pinned Git or signed static-registry package into `client/.slime/vendor/`,
@@ -76,25 +90,59 @@ pub fn add_package(
     request: &AddRequest,
     target: TargetKind,
 ) -> Result<AddResult, String> {
+    add_package_with_grants(client, request, target, &AddGrants::default())
+}
+
+/// Installs or updates a package with explicit grants, enforcing passive install,
+/// native-input immutability, owner-change approval, and full rollback on failure.
+pub fn add_package_with_grants(
+    client: &Path,
+    request: &AddRequest,
+    target: TargetKind,
+    grants: &AddGrants,
+) -> Result<AddResult, String> {
     let manifest_path = client.join("slime.toml");
     let orig_manifest = fs::read_to_string(&manifest_path)
         .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
-    Manifest::parse(&orig_manifest)?;
+    let parsed_orig_manifest = Manifest::parse(&orig_manifest)?;
 
     let lock_path = client.join("slime.lock");
+    let orig_lock_bytes: Option<Vec<u8>> = if lock_path.is_file() {
+        Some(
+            fs::read(&lock_path)
+                .map_err(|e| format!("failed to read {}: {e}", lock_path.display()))?,
+        )
+    } else {
+        None
+    };
     let prior_lock: Option<Lockfile> = if lock_path.is_file() {
-        Lockfile::load(&lock_path).ok()
+        Some(Lockfile::load(&lock_path)?)
     } else {
         None
     };
     let mut registry_pin = None;
-    let (pkg_name, pkg_ver, git_rev, vendor_dir, sha256, pubkey, sig, dep_toml) = match request {
+    let mut vendor_existed = false;
+    let store_root = client.join(".slime/store/sha256");
+    let pre_store_entries: std::collections::BTreeSet<_> = fs::read_dir(&store_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    let (pkg_name, pkg_ver, git_rev, vendor_dir, sha256, pubkey, sig, base_dep_toml) = match request {
         AddRequest::Git {
             url,
             rev,
             ed25519_pubkey,
             ed25519_sig,
-        } => install_from_git(client, url, rev, ed25519_pubkey.as_deref(), ed25519_sig.as_deref())?,
+        } => install_from_git(
+            client,
+            url,
+            rev,
+            ed25519_pubkey.as_deref(),
+            ed25519_sig.as_deref(),
+            &mut vendor_existed,
+        )?,
         AddRequest::Registry {
             registry,
             name,
@@ -105,7 +153,7 @@ pub fn add_package(
             let prior_pin = prior_lock
                 .as_ref()
                 .and_then(|lf| lf.packages.iter().find(|p| p.name == *name));
-            let (tuple, pin) = install_from_registry(
+            let (tuple, pin, existed) = install_from_registry(
                 client,
                 registry,
                 name,
@@ -114,13 +162,52 @@ pub fn add_package(
                 None,
                 prior_pin,
             )?;
+            vendor_existed = existed;
             registry_pin = pin;
             tuple
         }
     };
 
-    let updated_manifest = upsert_dependency_toml(&orig_manifest, &pkg_name, &dep_toml)?;
-    Manifest::parse(&updated_manifest)?;
+    let rollback = |vendor_dir: &Path, vendor_existed: bool| {
+        let _ = fs::write(&manifest_path, &orig_manifest);
+        match &orig_lock_bytes {
+            Some(bytes) => {
+                let _ = fs::write(&lock_path, bytes);
+            }
+            None => {
+                let _ = fs::remove_file(&lock_path);
+            }
+        }
+        if !vendor_existed {
+            let _ = fs::remove_dir_all(vendor_dir);
+            if let Some(parent) = vendor_dir.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+            let store_entry = store_root.join(&sha256);
+            if let Some(name) = store_entry.file_name() {
+                if !pre_store_entries.contains(name) {
+                    let _ = fs::remove_dir_all(&store_entry);
+                }
+            }
+        }
+    };
+
+    let dep_toml = merge_dep_grants(
+        &base_dep_toml,
+        parsed_orig_manifest.dependencies.get(&pkg_name),
+        grants,
+    );
+    let updated_manifest = match upsert_dependency_toml(&orig_manifest, &pkg_name, &dep_toml) {
+        Ok(m) => m,
+        Err(e) => {
+            rollback(&vendor_dir, vendor_existed);
+            return Err(e);
+        }
+    };
+    if let Err(e) = Manifest::parse(&updated_manifest) {
+        rollback(&vendor_dir, vendor_existed);
+        return Err(e);
+    }
 
     let prior_pins: BTreeMap<String, crate::LockedPackage> = prior_lock
         .as_ref()
@@ -132,11 +219,49 @@ pub fn add_package(
         })
         .unwrap_or_default();
 
-    fs::write(&manifest_path, &updated_manifest)
-        .map_err(|e| format!("failed to write {}: {e}", manifest_path.display()))?;
+    if let Err(e) = fs::write(&manifest_path, &updated_manifest) {
+        rollback(&vendor_dir, vendor_existed);
+        return Err(format!("failed to write {}: {e}", manifest_path.display()));
+    }
 
-    let trust_card = match resolve_package_graph(client, target) {
-        Ok(graph) => {
+    let trust_card = match crate::graph::resolve_with_options(
+        client,
+        target,
+        None,
+        &mut slime_diagnostics::SourceMap::new(),
+        &[],
+        &BTreeMap::new(),
+        None,
+    ) {
+        Ok((graph, _linked)) => {
+            let perm_diags = crate::trust::verify_package_permissions_with_files(&graph, None, None);
+            if !perm_diags.is_empty() {
+                rollback(&vendor_dir, vendor_existed);
+                let msg = perm_diags
+                    .into_iter()
+                    .map(|d| d.message)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(msg);
+            }
+            for (name, prior) in &prior_pins {
+                if let Some(pkg) = graph.packages.get(name) {
+                    if name == &graph.root_name {
+                        continue;
+                    }
+                    let new_native = crate::hash::native_inputs_digest(&pkg.native_inputs);
+                    if prior.native_inputs_sha256 != new_native
+                        && (prior.native_inputs_sha256.is_some() || new_native.is_some())
+                    {
+                        let path = graph.dependency_path(name).join(" -> ");
+                        rollback(&vendor_dir, vendor_existed);
+                        return Err(format!(
+                            "changed native input in dependency `{name}` (path: {path}): lock expects {:?}, candidate has {:?}",
+                            prior.native_inputs_sha256, new_native
+                        ));
+                    }
+                }
+            }
             let mut lockfile = graph.to_lockfile();
             for entry in &mut lockfile.packages {
                 if entry.name == pkg_name {
@@ -148,6 +273,9 @@ pub fn add_package(
                         entry.registry_log_seq = Some(pin.seq);
                         entry.registry_log_hash = Some(pin.hash.clone());
                         entry.registry_log_pubkey = Some(pin.log_pubkey.clone());
+                        entry.owner_pubkey = Some(pin.owner_pubkey.clone());
+                    } else if let Some(pk) = &pubkey {
+                        entry.owner_pubkey = Some(pk.clone());
                     }
                 } else if let Some(prior) = prior_pins.get(&entry.name) {
                     if let (Some(pk), Some(s)) = (&prior.ed25519_pubkey, &prior.ed25519_sig) {
@@ -157,17 +285,26 @@ pub fn add_package(
                     entry.registry_log_seq = prior.registry_log_seq;
                     entry.registry_log_hash = prior.registry_log_hash.clone();
                     entry.registry_log_pubkey = prior.registry_log_pubkey.clone();
+                    entry.owner_pubkey = prior.owner_pubkey.clone();
                 }
             }
             if let Err(err) = lockfile.save(&lock_path) {
-                let _ = fs::write(&manifest_path, &orig_manifest);
+                rollback(&vendor_dir, vendor_existed);
                 return Err(err);
             }
-            let resolved = graph
-                .packages
-                .get(&pkg_name)
-                .ok_or_else(|| format!("added package `{pkg_name}` missing from resolved graph"))?;
-            build_card_from_resolved(&graph, resolved, None)
+            let resolved = match graph.packages.get(&pkg_name) {
+                Some(r) => r,
+                None => {
+                    rollback(&vendor_dir, vendor_existed);
+                    return Err(format!("added package `{pkg_name}` missing from resolved graph"));
+                }
+            };
+            let mut card = build_card_from_resolved(&graph, resolved, None);
+            card.owner_pubkey = registry_pin
+                .as_ref()
+                .map(|p| p.owner_pubkey.clone())
+                .or_else(|| pubkey.clone());
+            card
         }
         Err(diags) => {
             let only_unknown_imports = !diags.is_empty()
@@ -175,7 +312,7 @@ pub fn add_package(
                     .iter()
                     .all(|d| d.message.contains("imports unknown dependency or module"));
             if !only_unknown_imports {
-                let _ = fs::write(&manifest_path, &orig_manifest);
+                rollback(&vendor_dir, vendor_existed);
                 let msg = diags
                     .into_iter()
                     .map(|d| d.message)
@@ -183,17 +320,19 @@ pub fn add_package(
                     .join("; ");
                 return Err(format!("failed to resolve graph after adding `{pkg_name}`: {msg}"));
             }
-            // Client may still have other un-added imports; validate the added package directly
-            // and defer `slime.lock` until the remaining imports are added.
-            eprintln!(
-                "warning: deferred slime.lock update for `{}` ({} unresolved import(s))",
-                client.display(),
-                diags.len()
-            );
-            let dep_graph = match resolve_package_graph(&vendor_dir, target) {
+            // Validate the added package directly even when other client imports are not added yet.
+            let (dep_graph, _) = match crate::graph::resolve_with_options(
+                &vendor_dir,
+                target,
+                None,
+                &mut slime_diagnostics::SourceMap::new(),
+                &[],
+                &BTreeMap::new(),
+                None,
+            ) {
                 Ok(g) => g,
                 Err(dep_diags) => {
-                    let _ = fs::write(&manifest_path, &orig_manifest);
+                    rollback(&vendor_dir, vendor_existed);
                     let msg = dep_diags
                         .into_iter()
                         .map(|d| d.message)
@@ -202,11 +341,121 @@ pub fn add_package(
                     return Err(format!("added package `{pkg_name}` failed to resolve: {msg}"));
                 }
             };
-            let resolved = dep_graph
-                .packages
-                .get(&pkg_name)
-                .ok_or_else(|| format!("added package `{pkg_name}` missing from its own graph"))?;
-            build_card_from_resolved(&dep_graph, resolved, None)
+            let dep_perm = crate::trust::verify_package_permissions_with_files(&dep_graph, None, None);
+            if !dep_perm.is_empty() {
+                rollback(&vendor_dir, vendor_existed);
+                let msg = dep_perm
+                    .into_iter()
+                    .map(|d| d.message)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(msg);
+            }
+            let resolved = match dep_graph.packages.get(&pkg_name) {
+                Some(r) => r,
+                None => {
+                    rollback(&vendor_dir, vendor_existed);
+                    return Err(format!("added package `{pkg_name}` missing from its own graph"));
+                }
+            };
+            let client_name = parsed_orig_manifest
+                .package
+                .as_ref()
+                .map(|m| m.name.as_str())
+                .unwrap_or("<root>");
+            for (name, prior) in &prior_pins {
+                if let Some(pkg) = dep_graph.packages.get(name) {
+                    let new_native = crate::hash::native_inputs_digest(&pkg.native_inputs);
+                    if prior.native_inputs_sha256 != new_native
+                        && (prior.native_inputs_sha256.is_some() || new_native.is_some())
+                    {
+                        rollback(&vendor_dir, vendor_existed);
+                        return Err(format!(
+                            "changed native input in dependency `{name}` (path: {client_name} -> {name}): lock expects {:?}, candidate has {:?}",
+                            prior.native_inputs_sha256, new_native
+                        ));
+                    }
+                }
+            }
+            let parsed_updated = Manifest::parse(&updated_manifest).inspect_err(|_| {
+                rollback(&vendor_dir, vendor_existed);
+            })?;
+            if let Some(edge) = parsed_updated.dependencies.get(&pkg_name) {
+                let mut missing_caps = Vec::new();
+                for cap in dep_graph.transitive_capabilities(&pkg_name) {
+                    if !edge.capabilities.contains(&cap) {
+                        missing_caps.push(cap);
+                    }
+                }
+                if !missing_caps.is_empty() {
+                    rollback(&vendor_dir, vendor_existed);
+                    return Err(format!(
+                        "capability escalation in dependency `{pkg_name}` (path: {client_name} -> {pkg_name}): requires [{}], not granted by `{client_name}`",
+                        missing_caps.join(", ")
+                    ));
+                }
+                let mut missing_tools = Vec::new();
+                for tool in dep_graph.transitive_host_tools(&pkg_name) {
+                    if !edge.allow_host_tools.contains(&tool) {
+                        missing_tools.push(tool);
+                    }
+                }
+                if !missing_tools.is_empty() {
+                    rollback(&vendor_dir, vendor_existed);
+                    return Err(format!(
+                        "host_tools escalation in dependency `{pkg_name}` (path: {client_name} -> {pkg_name}): requires [{}], not granted by `{client_name}`",
+                        missing_tools.join(", ")
+                    ));
+                }
+                if (!dep_graph.trusted_closure(&pkg_name).is_empty()
+                    || !resolved.native_inputs.is_empty())
+                    && !edge.allow_trusted
+                {
+                    rollback(&vendor_dir, vendor_existed);
+                    return Err(format!(
+                        "trusted escalation in dependency `{pkg_name}` (path: {client_name} -> {pkg_name}): declares foreign/trusted code, not granted by `{client_name}` (UNRESTRICTED foreign code may perform any action)"
+                    ));
+                }
+                if let Some(allow_links) = &edge.allow_links {
+                    let missing_links: Vec<String> = dep_graph
+                        .transitive_links(&pkg_name)
+                        .into_iter()
+                        .filter(|l| !allow_links.contains(l))
+                        .collect();
+                    if !missing_links.is_empty() {
+                        rollback(&vendor_dir, vendor_existed);
+                        return Err(format!(
+                            "native link escalation in dependency `{pkg_name}` (path: {client_name} -> {pkg_name}): requires [{}], not allowed by `{client_name}`",
+                            missing_links.join(", ")
+                        ));
+                    }
+                }
+            }
+            if !resolved.install_actions.is_empty() {
+                rollback(&vendor_dir, vendor_existed);
+                return Err(format!(
+                    "undeclared install action in dependency `{pkg_name}` (path: {client_name} -> {pkg_name}): [{}]",
+                    resolved.install_actions.join(", ")
+                ));
+            }
+            if !resolved.symlinks.is_empty() {
+                rollback(&vendor_dir, vendor_existed);
+                return Err(format!(
+                    "symlink not permitted in dependency `{pkg_name}` (path: {client_name} -> {pkg_name}): [{}]",
+                    resolved.symlinks.join(", ")
+                ));
+            }
+            eprintln!(
+                "warning: deferred slime.lock update for `{}` ({} unresolved import(s))",
+                client.display(),
+                diags.len()
+            );
+            let mut card = build_card_from_resolved(&dep_graph, resolved, None);
+            card.owner_pubkey = registry_pin
+                .as_ref()
+                .map(|p| p.owner_pubkey.clone())
+                .or_else(|| pubkey.clone());
+            card
         }
     };
 
@@ -222,6 +471,70 @@ pub fn add_package(
     })
 }
 
+fn merge_dep_grants(
+    base_dep_toml: &str,
+    existing: Option<&crate::DepSpec>,
+    grants: &AddGrants,
+) -> String {
+    let mut caps: Vec<String> = existing.map(|d| d.capabilities.clone()).unwrap_or_default();
+    caps.extend(grants.capabilities.iter().cloned());
+    caps.sort();
+    caps.dedup();
+    let allow_trusted = grants.allow_trusted || existing.is_some_and(|d| d.allow_trusted);
+    let allow_links: Option<Vec<String>> = match &grants.allow_links {
+        Some(list) => {
+            let mut merged = list.clone();
+            merged.sort();
+            merged.dedup();
+            Some(merged)
+        }
+        None => existing.and_then(|d| d.allow_links.clone()),
+    };
+    let mut allow_host_tools: Vec<String> =
+        existing.map(|d| d.allow_host_tools.clone()).unwrap_or_default();
+    allow_host_tools.extend(grants.allow_host_tools.iter().cloned());
+    allow_host_tools.sort();
+    allow_host_tools.dedup();
+
+    let mut extras = Vec::new();
+    if !caps.is_empty() {
+        let vals = caps
+            .iter()
+            .map(|c| format!("\"{}\"", escape_toml(c)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        extras.push(format!("capabilities = [{vals}]"));
+    }
+    if allow_trusted {
+        extras.push("allow_trusted = true".to_owned());
+    }
+    if let Some(links) = allow_links {
+        let vals = links
+            .iter()
+            .map(|l| format!("\"{}\"", escape_toml(l)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        extras.push(format!("allow_links = [{vals}]"));
+    }
+    if !allow_host_tools.is_empty() {
+        let vals = allow_host_tools
+            .iter()
+            .map(|t| format!("\"{}\"", escape_toml(t)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        extras.push(format!("allow_host_tools = [{vals}]"));
+    }
+    if extras.is_empty() {
+        return base_dep_toml.to_owned();
+    }
+    let trimmed = base_dep_toml.trim_end();
+    if let Some(inner) = trimmed.strip_suffix('}') {
+        format!("{}, {} }}", inner.trim_end(), extras.join(", "))
+    } else {
+        base_dep_toml.to_owned()
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn install_from_git(
     client: &Path,
@@ -229,8 +542,9 @@ fn install_from_git(
     rev: &str,
     pubkey: Option<&str>,
     sig: Option<&str>,
+    vendor_existed: &mut bool,
 ) -> Result<(String, String, Option<String>, PathBuf, String, Option<String>, Option<String>, String), String> {
-    if url.is_empty() || url.starts_with('-') {
+    if url.is_empty() || url.starts_with('-') || url.contains("::") {
         return Err(format!("invalid git URL `{url}`"));
     }
     if rev.is_empty() || rev.starts_with('-') {
@@ -266,13 +580,23 @@ fn install_from_git(
             .as_ref()
             .ok_or("git repository does not contain a `[package]` manifest")?;
         let digest = hash_package_dir(&stage)?;
+        let native_sha =
+            crate::hash::native_inputs_digest(&crate::hash::scan_package_safety(&stage)?.native_inputs);
         if let (Some(pk), Some(s)) = (pubkey, sig) {
-            verify_package_signature(pk, &meta.name, &meta.version.to_string(), &digest, s)?;
+            verify_package_release_signature(
+                pk,
+                &meta.name,
+                &meta.version.to_string(),
+                &digest,
+                native_sha.as_deref(),
+                s,
+            )?;
         }
         let vendor_dir = client
             .join(".slime/vendor")
             .join(&meta.name)
             .join(&resolved_rev);
+        *vendor_existed = vendor_dir.exists();
         install_package_to(&stage, &vendor_dir, &manifest, &digest)?;
         let dep_toml = format!(
             "{{ git = \"{}\", rev = \"{resolved_rev}\" }}",
@@ -316,6 +640,12 @@ fn yank_marker(registry: &Path, name: &str, version: &semver::Version) -> PathBu
 /// Withdraw one exact version from a local static index. The empty marker is
 /// published by one exclusive create, without rewriting the index or sources.
 pub fn yank_registry_version(registry: &Path, name: &str, version: &semver::Version) -> Result<(), String> {
+    if crate::registry::is_hardened_registry(registry) {
+        return Err(
+            "hardened log-backed registry requires signed `yank_registry_package` instead of an unsigned `.yanked` marker"
+                .to_owned(),
+        );
+    }
     let index = registry.join("index");
     if !fs::symlink_metadata(&index).is_ok_and(|m| m.is_dir()) {
         return Err(format!("expected local registry index directory at {}", index.display()));
@@ -362,8 +692,15 @@ pub fn restore_registry_package(client: &Path, name: &str) -> Result<PathBuf, St
     let registry = client.join(registry);
     let index_file = registry.join("index").join(format!("{name}.json"));
     if index_file.is_file() {
-        let ((_, _, _, vendor, ..), _) =
-            install_from_registry(client, &registry, name, &version, None, Some(pin), Some(pin))?;
+        let ((_, _, _, vendor, ..), _, _) = install_from_registry(
+            client,
+            &registry,
+            name,
+            &version,
+            None,
+            Some(pin),
+            Some(pin),
+        )?;
         return Ok(vendor);
     }
     crate::vendor::restore_package_from_store(client, pin)
@@ -382,22 +719,31 @@ fn install_from_registry(
     (
         (String, String, Option<String>, PathBuf, String, Option<String>, Option<String>, String),
         Option<crate::registry::RegistryPin>,
+        bool,
     ),
     String,
 > {
     crate::registry::validate_registry_name(name)?;
     let entry = registry_entry(registry, name, version)?;
     let ver_str = version.to_string();
+    let entry_sha = entry.sha256.to_ascii_lowercase();
     if let Some(pin) = locked {
+        let content_source = format!("sha256:{entry_sha}");
+        let legacy_source_match = (pin.source.starts_with("path:")
+            || pin.source.starts_with("git:"))
+            && pin.sha256 == entry_sha;
         if pin.version != ver_str
-            || pin.source != format!("sha256:{}", entry.sha256.to_ascii_lowercase())
-            || pin.git_rev.is_some() || pin.sha256 != entry.sha256.to_ascii_lowercase()
+            || (pin.source != content_source && !legacy_source_match)
+            || pin.git_rev.is_some()
+            || pin.sha256 != entry_sha
+            || pin.native_inputs_sha256.as_deref().map(str::to_ascii_lowercase)
+                != entry.native_inputs_sha256.as_deref().map(str::to_ascii_lowercase)
             || pin.ed25519_pubkey.as_deref() != Some(&entry.ed25519_pubkey.to_ascii_lowercase())
             || pin.ed25519_sig.as_deref() != Some(&entry.ed25519_sig.to_ascii_lowercase())
         {
             return Err(format!("signed lock mismatch for `{name}@{version}`; refusing restore"));
         }
-    } else {
+    } else if !crate::registry::is_hardened_registry(registry) {
         match fs::symlink_metadata(yank_marker(registry, name, version)) {
             Ok(_) => return Err(format!(
                 "registry version `{name}@{version}` was yanked. Select another version or use `slime restore {name}` with an existing signed lock."
@@ -406,8 +752,20 @@ fn install_from_registry(
             Err(e) => return Err(format!("cannot read yank status for `{name}@{version}`: {e}")),
         }
     }
-    let registry_pin =
-        crate::registry::verify_registry_entry(registry, name, &ver_str, &entry.path, prior)?;
+    let registry_pin = crate::registry::verify_registry_entry(
+        registry,
+        name,
+        &ver_str,
+        &entry.path,
+        &entry.ed25519_pubkey,
+        trusted_pubkey_hex,
+        if locked.is_some() { None } else { prior },
+    )?;
+    if locked.is_none() && registry_pin.as_ref().is_some_and(|p| p.yanked) {
+        return Err(format!(
+            "registry version `{name}@{version}` was yanked in the signed public log. Select another version or use `slime restore {name}` with an existing signed lock."
+        ));
+    }
     let rel = Path::new(&entry.path);
     if rel.is_absolute()
         || rel.components().any(|c| {
@@ -447,15 +805,28 @@ fn install_from_registry(
             ));
         }
     }
-    verify_package_signature(
+    let actual_native =
+        crate::hash::native_inputs_digest(&crate::hash::scan_package_safety(&src_dir)?.native_inputs);
+    let expected_native = entry
+        .native_inputs_sha256
+        .as_deref()
+        .map(str::to_ascii_lowercase);
+    if actual_native != expected_native {
+        return Err(format!(
+            "native input SHA-256 mismatch for `{name}@{ver_str}`: index expects {expected_native:?}, package hashes to {actual_native:?}"
+        ));
+    }
+    verify_package_release_signature(
         &entry.ed25519_pubkey,
         name,
         &ver_str,
         &digest,
+        actual_native.as_deref(),
         &entry.ed25519_sig,
     )?;
 
     let vendor_dir = client.join(".slime/vendor").join(name).join(&ver_str);
+    let vendor_existed = vendor_dir.exists();
     install_package_to(&src_dir, &vendor_dir, &manifest, &digest)?;
     let reg_str = registry.display().to_string();
     let dep_toml = format!(
@@ -474,11 +845,13 @@ fn install_from_registry(
             dep_toml,
         ),
         registry_pin,
+        vendor_existed,
     ))
 }
 
 fn run_git(args: &[&str]) -> Result<String, String> {
     let out = Command::new("git")
+        .args(["-c", "protocol.ext.allow=never"])
         .args(args)
         .output()
         .map_err(|e| format!("failed to invoke `git`: {e}"))?;
@@ -575,12 +948,27 @@ pub(crate) fn parse_index_json(input: &str) -> Result<Vec<IndexEntry>, String> {
                 _ => Err(format!("registry index entry missing string field `{k}`")),
             }
         };
+        let version = take_str("version")?;
+        let path = take_str("path")?;
+        let sha256 = take_str("sha256")?;
+        let ed25519_pubkey = take_str("ed25519_pubkey")?;
+        let ed25519_sig = take_str("ed25519_sig")?;
+        let native_inputs_sha256 = match map.remove("native_inputs_sha256") {
+            None => None,
+            Some(JsonVal::Str(s)) => Some(s),
+            Some(_) => {
+                return Err(
+                    "registry index entry field `native_inputs_sha256` must be a string".to_owned(),
+                );
+            }
+        };
         entries.push(IndexEntry {
-            version: take_str("version")?,
-            path: take_str("path")?,
-            sha256: take_str("sha256")?,
-            ed25519_pubkey: take_str("ed25519_pubkey")?,
-            ed25519_sig: take_str("ed25519_sig")?,
+            version,
+            path,
+            sha256,
+            native_inputs_sha256,
+            ed25519_pubkey,
+            ed25519_sig,
         });
     }
     Ok(entries)
@@ -626,6 +1014,9 @@ fn parse_json_val(s: &mut &str) -> Result<JsonVal, String> {
                     return Ok(JsonVal::Obj(map));
                 }
                 let key = parse_json_str(s)?;
+                if map.contains_key(&key) {
+                    return Err(format!("duplicate JSON key `{key}`"));
+                }
                 *s = s.trim_start();
                 let Some(after_colon) = s.strip_prefix(':') else {
                     return Err("expected `:` in JSON object".to_owned());

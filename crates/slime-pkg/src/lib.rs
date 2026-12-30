@@ -18,7 +18,10 @@ mod trust;
 mod upgrade;
 mod vendor;
 
-pub use add::{add_package, restore_registry_package, yank_registry_version, AddRequest, AddResult};
+pub use add::{
+    add_package, add_package_with_grants, restore_registry_package, yank_registry_version,
+    AddGrants, AddRequest, AddResult,
+};
 pub use ed25519::{
     decode_hex_exact, ed25519_verify, encode_hex, package_signature_message, sha512,
     verify_package_signature, Ed25519Keypair,
@@ -37,7 +40,11 @@ pub use graph::{
     resolve_package_graph_with_features, scan_top_level_visibility, ImportDecl, PackageGraph,
     ResolvedPackage,
 };
-pub use hash::{SourceKind, hash_package_dir, hash_package_sources, sha256, sha256_hex, sha256_reader};
+pub use hash::{
+    collect_native_inputs, find_install_actions, find_symlinks, hash_package_dir,
+    hash_package_sources, native_inputs_digest, scan_package_safety, sha256, sha256_hex,
+    sha256_reader, PackageSafetyScan, SourceKind,
+};
 pub use iface::{
     IfaceFn, PackageInterface, ProjectionField, ProjectionVariant, TypeProjection,
     PACKAGE_IFACE_VERSION, TYPE_PROJECTION_VERSION,
@@ -45,7 +52,7 @@ pub use iface::{
 pub use lockfile::{verify_lockfile, verify_lockfile_for_target, LockedPackage, Lockfile, LOCKFILE_VERSION, TOOLCHAIN_VERSION};
 pub use registry::{
     mirror_registry, publish_registry_package, revoke_registry_key, transfer_registry_owner,
-    verify_registry_log, PublishedRelease, RegistryLogStatus,
+    verify_registry_log, yank_registry_package, PublishedRelease, RegistryLogStatus,
 };
 pub use manifest::{BinTarget, DepSource, DepSpec, Edition, EntryKind, FeatureSpec, LibTarget, Manifest, PackageMeta, TargetKind, TestTarget};
 pub use toml::{parse_toml, TomlValue};
