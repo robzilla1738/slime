@@ -581,23 +581,6 @@
     "std/term.slime",
     "std/time.slime"
    ]
-  },
-  "S03": {
-   "agent": "s03-builder",
-   "branch": "v0.1.0/work/S03-make-every-wait-cooperative",
-   "since": "2026-12-30T10:59:32Z",
-   "until": "2026-12-30T23:25:32Z",
-   "writes": [
-    "crates/slime-io/src/os.rs",
-    "crates/slime-io/tests/s03_dns_deadline.rs",
-    "crates/slime-llvm/src/driver.rs",
-    "docs/v0.1.0/evidence/orders/S03",
-    "runtime/contracts/run_sanitizers.py",
-    "runtime/slime-rt-io",
-    "runtime/slime-rt-store/slime_cap_db.c",
-    "runtime/slime-rt-tasks",
-    "runtime/slime-rt-tls"
-   ]
   }
  },
  "held": {},
@@ -720,6 +703,25 @@
     "crates/slime-pkg/src/vendor.rs",
     "crates/slime-pkg/tests/p02_safety.rs",
     "docs/v0.1.0/evidence/orders/P02/README.md"
+   ]
+  },
+  "S03": {
+   "agent": "s03-builder",
+   "branch": "v0.1.0/work/S03-make-every-wait-cooperative",
+   "commit": "b872d0ffc1119cdce922314ce8abb0a78dc6cfe2",
+   "evidence": "docs/v0.1.0/evidence/orders/S03/README.md",
+   "since": "2026-12-30T10:59:32Z",
+   "submitted": "2026-12-30T11:25:35Z",
+   "writes": [
+    "crates/slime-io/src/os.rs",
+    "crates/slime-io/tests/s03_dns_deadline.rs",
+    "crates/slime-llvm/src/driver.rs",
+    "docs/v0.1.0/evidence/orders/S03",
+    "runtime/contracts/run_sanitizers.py",
+    "runtime/slime-rt-io",
+    "runtime/slime-rt-store/slime_cap_db.c",
+    "runtime/slime-rt-tasks",
+    "runtime/slime-rt-tls"
    ]
   }
  }
