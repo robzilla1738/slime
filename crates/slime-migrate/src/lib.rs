@@ -425,9 +425,25 @@ fn translate_crate_inner(
             crate_dir.display()
         )));
     }
-    if let Ok(canon) = fs::canonicalize(crate_dir) {
-        visited.insert(canon);
+    let canon_self = fs::canonicalize(crate_dir).ok();
+    if let Some(ref c) = canon_self {
+        visited.insert(c.clone());
     }
+    let res = translate_crate_with_active(crate_dir, out_dir, opts, visited, depth);
+    if let Some(c) = canon_self {
+        visited.remove(&c);
+    }
+    res
+}
+
+fn translate_crate_with_active(
+    crate_dir: &Path,
+    out_dir: &Path,
+    opts: &MigrateOptions,
+    visited: &mut BTreeSet<PathBuf>,
+    depth: usize,
+) -> Result<CrateReport, MigrateError> {
+    let manifest_path = crate_dir.join("Cargo.toml");
     let manifest = fs::read_to_string(&manifest_path)?;
     let (pkg_name, version, license) = parse_cargo_metadata(&manifest, crate_dir);
     let final_name = opts
@@ -783,7 +799,8 @@ fn plan_cycle_breaks(
         for (idx, item) in lib_file.items.iter().enumerate() {
             if let syn::Item::Impl(imp) = item {
                 if let syn::Type::Path(tp) = imp.self_ty.as_ref() {
-                    if let Some(seg) = tp.path.segments.last() {
+                    if tp.qself.is_none() && tp.path.segments.len() == 1 {
+                        let seg = &tp.path.segments[0];
                         if extracted_names_set.contains(&seg.ident.to_string()) {
                             impl_indices.push(idx);
                         }
@@ -932,14 +949,15 @@ fn parse_local_path_deps(manifest: &str, crate_dir: &Path) -> Vec<(String, PathB
             if let Some((k, v)) = trimmed.split_once('=') {
                 let name = k.trim();
                 let val = v.trim();
-                if val.starts_with('{') && val.contains("path") {
-                    if let Some(pidx) = val.find("path") {
-                        let after = &val[pidx + 4..];
-                        if let Some((_, rhs)) = after.split_once('=') {
-                            if let Some(rel_p) = extract_toml_str(rhs.trim()) {
-                                let full = crate_dir.join(rel_p);
-                                if full.join("Cargo.toml").is_file() {
-                                    deps.push((name.to_owned(), full));
+                if let Some(inner) = val.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                    for entry in inner.split(',') {
+                        if let Some((ek, ev)) = entry.split_once('=') {
+                            if ek.trim() == "path" {
+                                if let Some(rel_p) = extract_toml_str(ev.trim()) {
+                                    let full = crate_dir.join(rel_p);
+                                    if full.join("Cargo.toml").is_file() {
+                                        deps.push((name.to_owned(), full));
+                                    }
                                 }
                             }
                         }

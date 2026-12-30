@@ -15,8 +15,8 @@ pub struct CrateIndex {
     pub method_rets: BTreeMap<(String, String), Option<String>>,
     /// `const` / `static` name -> simplified Slime type (only when unambiguous).
     pub const_types: BTreeMap<String, Option<String>>,
-    /// `(TypeName, CONST_NAME)` -> simplified Slime type.
-    pub assoc_const_types: BTreeMap<(String, String), String>,
+    /// `(TypeName, CONST_NAME)` -> simplified Slime type (only when unambiguous).
+    pub assoc_const_types: BTreeMap<(String, String), Option<String>>,
     /// Struct name -> ordered named fields `(escaped_name, slime_ty)`.
     pub struct_fields: BTreeMap<String, Vec<(String, String)>>,
     /// Named structs that exist unambiguously in this crate.
@@ -110,9 +110,11 @@ impl CrateIndex {
                             ImplItem::Const(mc) => {
                                 let cname = escape_ident(&mc.ident.to_string());
                                 let cty = translate_type(&mc.ty, Some(&target)).text;
-                                self.assoc_const_types
-                                    .entry((target.clone(), cname))
-                                    .or_insert(cty);
+                                insert_unambiguous(
+                                    &mut self.assoc_const_types,
+                                    (target.clone(), cname),
+                                    cty,
+                                );
                             }
                             _ => {}
                         }
@@ -141,12 +143,12 @@ impl CrateIndex {
         self.const_types.get(name)?.as_deref()
     }
 
-    /// Looks up a `Type::CONST` associated constant type.
+    /// Looks up a `Type::CONST` associated constant's unambiguous type.
     pub fn assoc_const_type(&self, ty: &str, name: &str) -> Option<&str> {
         let bare = crate::types::strip_generic_args(ty);
         self.assoc_const_types
-            .get(&(bare.to_owned(), name.to_owned()))
-            .map(String::as_str)
+            .get(&(bare.to_owned(), name.to_owned()))?
+            .as_deref()
     }
 
     /// Looks up a named struct field's Slime type.

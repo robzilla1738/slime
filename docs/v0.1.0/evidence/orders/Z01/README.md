@@ -139,31 +139,31 @@ Consistent with `E09`'s fallback finding and `AGENTS.md`'s no-nerfs rule, Z01 ke
 
 ### Original vs Closure Pass Side-by-Side (Linux x86-64)
 
-| Metric | Original Z01 Baseline | Closure Pass (`v0.1.0/opt-z01-closure`) | Delta |
+| Metric | Original Z01 Baseline | Closure Pass (`v0.1.0/opt-z01-closure`, R2) | Delta |
 | --- | ---: | ---: | ---: |
-| `wrap_mix` parity (`rustc -O` vs Slime release) | `+10.42%` (`5.744 -> 6.343 ms`, MISS) | **`-5.04%`** (`7.667 -> 7.281 ms`, **21-run, PASS**) | **-15.46 pp** |
-| `fib_iter` parity (`rustc -O` vs Slime release) | `-2.22%` (`1.135 -> 1.110 ms`, PASS) | **`-21.41%`** (`0.903 -> 0.710 ms`, **21-run, PASS**) | **-19.19 pp** |
-| `collatz` parity (`rustc -O` vs Slime release, checked overflow preserved) | `+75.70%` (`11.239 -> 19.746 ms`, MISS) | **`-4.82%`** (`4.670 -> 4.444 ms`, **21-run, PASS**) | **-80.52 pp** |
+| `wrap_mix` parity (`rustc -O` vs Slime release) | `+10.42%` (`5.744 -> 6.343 ms`, MISS) | **`+1.32%`** (`6.535 -> 6.621 ms`, **21-run, PASS**) | **-9.10 pp** |
+| `fib_iter` parity (`rustc -O` vs Slime release) | `-2.22%` (`1.135 -> 1.110 ms`, PASS) | **`-14.66%`** (`0.364 -> 0.311 ms`, **21-run, PASS**) | **-12.44 pp** |
+| `collatz` parity (`rustc -O` vs Slime release, checked overflow preserved) | `+75.70%` (`11.239 -> 19.746 ms`, MISS) | **`-1.48%`** (`3.746 -> 3.691 ms`, **21-run, PASS**) | **-77.18 pp** |
 | `slime-syntax` M-clean prod fns (`53` files) | `241 / 329 (73.25%)` | **`291 / 329 (88.45%)`** | **+15.20 pp** |
 | `slime-syntax` M-clean test fns | `42 / 73 (57.53%)` | **`53 / 73 (72.60%)`** | **+15.07 pp** |
 | `slime-syntax` comments preserved | `984 / 984 (100.00%)` | **`984 / 984 (100.00%)`** | exact |
 | `slime-syntax` original `E0202` / `E0212` diags | `3` (`2x E0202`, `1x E0212`) | **`0`** (`2x E0203` revealed) | **-3 (`E0202`/`E0212` gone)** |
-| `SLIME-26` single-file zero `E01xx` | `1,218 / 1,298 (93.84%)`, `767` errs | **`1,312 / 1,342 (97.76%)`, `106` errs** | **+3.92 pp (-86.2% errs)** |
-| `SLIME-26` honest M-clean prod fns | `5,432 / 9,665 (56.20%)` | **`6,044 / 9,992 (60.49%)`** | **+4.29 pp** |
-| `SLIME-26` honest M-clean test fns | `3,015 / 4,917 (61.32%)` | **`3,331 / 5,182 (64.28%)`** | **+2.96 pp** |
+| `SLIME-26` single-file zero `E01xx` | `1,218 / 1,298 (93.84%)`, `767` errs | **`1,322 / 1,342 (98.51%)`, `42` errs** | **+4.67 pp (-94.5% errs)** |
+| `SLIME-26` honest M-clean prod fns | `5,432 / 9,665 (56.20%)` | **`6,043 / 9,992 (60.48%)`** | **+4.28 pp** |
+| `SLIME-26` honest M-clean test fns | `3,015 / 4,917 (61.32%)` | **`3,329 / 5,182 (64.24%)`** | **+2.92 pp** |
 | `SLIME-26` comments preserved | `22,420 / 22,453 (99.85%)` | **`23,316 / 23,349 (99.86%)`** | **+0.01 pp** |
 | `SLIME-26` trusted crates / obligations | `2 / 116` | **`2 / 116`** | exact |
 | `OPEN-100` single-file zero `E01xx` | `1,081 / 1,253 (86.27%)`, `4,296` errs | **`1,207 / 1,254 (96.25%)`, `604` errs** | **+9.98 pp (-85.9% errs)** |
 | `OPEN-100` honest M-clean prod fns | `10,372 / 17,553 (59.09%)` | **`10,840 / 17,553 (61.76%)`** | **+2.67 pp** |
-| `OPEN-100` honest M-clean test fns | `3,909 / 7,376 (53.00%)` | **`4,048 / 7,376 (54.88%)`** | **+1.88 pp** |
+| `OPEN-100` honest M-clean test fns | `3,909 / 7,376 (53.00%)` | **`4,047 / 7,376 (54.87%)`** | **+1.87 pp** |
 | `OPEN-100` comments preserved | `84,930 / 87,139 (97.46%)` | **`84,896 / 87,139 (97.43%)`** | -0.03 pp |
 | `OPEN-100` trusted crates / obligations | `66 / 4,067` | **`66 / 4,067`** | exact (`0` diffs across 100 crates) |
 
-*(Notes: `SLIME-26` closure run uses the exact 26 compiler crates excluding `slime-migrate` at `376ced7f`, which gained +44 `.rs` files since Round 2's base commit `cddde599`. `OPEN-100` uses the exact same 100 permissive-SPDX crate tarballs; `1,254` in the file sweep counts emitted `.slime` files excluding `deps/` and `_crate_root.slime`. `OPEN-100` `M_CFG_ATTR` is `2,227` vs Round 2 JSON's `1,048` because Round 3's `#814` fix flags `#[cfg(...)]` uniformly across `mod`/`const`/`static`/`type`/`trait`/`impl`, so the `+2.67 pp` M-clean gain is measured despite `+1,179` additional honest flags. All 3 parity benchmarks produced `outputs_match: true`, `rust_exit: 0`, `slime_exit: 0`.)*
+*(Notes: Round 2 fixes all 7 `#975` blind review defects plus the `parse_local_path_deps` TOML key nit: `Stmt::Local` always shadows `safe_ref_depth=0`/`"unknown"` for uninferred/uninit/destructuring/Box/call bindings; `try_emit_guarded_branchless_while` generates non-colliding loop temps, rejects untyped `"int"` counters, and guards `(divisor as u128) <= var_max && shift < var_bits`; `translate_crate_inner` pops the active recursion stack on return so diamond local path deps are preserved; `plan_cycle_breaks` requires `tp.qself.is_none() && tp.path.segments.len() == 1` before extracting `impl` blocks; `CrateIndex::assoc_const_types` uses `insert_unambiguous`; and `parse_local_path_deps` matches exact inline TOML key `path`. `SLIME-26` closure run uses the exact 26 compiler crates excluding `slime-migrate` at `376ced7f`, which gained +44 `.rs` files since Round 2's base commit `cddde599`. `OPEN-100` uses the exact same 100 permissive-SPDX crate tarballs; `1,254` in the file sweep counts emitted `.slime` files excluding `deps/` and `_crate_root.slime`. `OPEN-100` `M_CFG_ATTR` is `2,227` vs Round 2 JSON's `1,048` because Round 3's `#814` fix flags `#[cfg(...)]` uniformly across `mod`/`const`/`static`/`type`/`trait`/`impl`, so the `+2.67 pp` M-clean gain is measured despite `+1,179` additional honest flags. All 3 parity benchmarks produced `outputs_match: true`, `rust_exit: 0`, `slime_exit: 0`.)*
 
 ### Verification (Linux x86-64 `boat.dev`)
 
-- `cargo test --release --locked --offline -p slime-migrate`: **51 / 51** passed (`z01_translate_unit` **10/10**, `z01_differential_parity` **3/3**, `z01_round2_regressions` **7/7**, `z01_review_adversarial` **16/16**, `z01_review_round2` **11/11**, new `z01_closure_regressions` **4/4** including exact overflow trap tests on `i64::MAX`, non-Collatz `5*x + 3` affine guard, `E01xx`-free syntax checks, `CrateIndex` + safe-ref vs raw/unsafe deref, extracted-root `unsafe impl` trust propagation, and real `slime-syntax` `E0202`/`E0212` + `984/984` comment checks).
-- `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`: **0 warnings** (and `-p slime-migrate --all-targets -- -D warnings` **0 warnings** after removing unused `shared_index` param).
+- `cargo test --release --locked --offline -p slime-migrate`: **52 / 52** passed (`z01_translate_unit` **10/10**, `z01_differential_parity` **3/3**, `z01_round2_regressions` **7/7**, `z01_review_adversarial` **16/16**, `z01_review_round2` **11/11**, `z01_closure_regressions` **5/5** covering all 7 `#975` Round 2 defects + TOML key nit, exact overflow trap tests on `i64::MAX`, non-Collatz `5*x + 3` affine guard, `E01xx`-free syntax checks, `CrateIndex` + safe-ref vs raw/unsafe deref, extracted-root `unsafe impl` trust propagation, and real `slime-syntax` `E0202`/`E0212` + `984/984` comment checks).
+- `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`: **0 warnings**.
 - `bash tools/check_docs_codeblocks.sh`: **95 / 95** verified (`check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0`).
 - **Remaining honest gaps:** `slime-syntax` now reports `2x E0203` (`item cleanup is not exported by forms`, `item lanes is not exported by forms` because Slime `pub use` imports items rather than child modules); whole-package `slime check` stays `0/26` and `0/100` due to Rust std/core traits (`Display`, `Error`, `IntoIterator`, `From`, etc.), recursive derives (`E0208`), and macro/async/unsafe boundaries; Windows and Linux ARM64 not yet run.

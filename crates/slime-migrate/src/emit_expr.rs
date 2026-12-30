@@ -63,18 +63,27 @@ impl Emitter {
                         if let Pat::Ident(pi) = pt.pat.as_ref() {
                             let depth = if self.in_unsafe { 0 } else { safe_ref_depth_of_type(&pt.ty) };
                             self.bind_local_info(escape_ident(&pi.ident.to_string()), t.text.clone(), depth);
+                        } else {
+                            self.bind_pat_shadow_types(&pt.pat);
                         }
                         (p, Some(t.text))
                     }
                     Pat::Ident(pi) => {
-                        if let Some(init) = &local.init {
-                            if let Some(inferred) = self.infer_simple_expr_type(&init.expr) {
-                                self.bind_local_type(escape_ident(&pi.ident.to_string()), inferred);
-                            }
+                        let name = escape_ident(&pi.ident.to_string());
+                        if name != "_" {
+                            let inferred = local
+                                .init
+                                .as_ref()
+                                .and_then(|init| self.infer_simple_expr_type(&init.expr))
+                                .unwrap_or_else(|| "unknown".to_owned());
+                            self.bind_local_info(name, inferred, 0);
                         }
                         (pat, None)
                     }
-                    _ => (pat, None),
+                    _ => {
+                        self.bind_pat_shadow_types(&local.pat);
+                        (pat, None)
+                    }
                 };
                 let mut line_buf = String::new();
                 line_buf.push_str("let ");
@@ -1657,10 +1666,14 @@ impl Emitter {
         let Some(divisor) = match_mod_eq_zero(&if_stmt.cond, &var_name) else {
             return false;
         };
-        if divisor < 2 || !(divisor as u128).is_power_of_two() {
+        if divisor < 2 || !(divisor as u128).is_power_of_two() || (divisor as u128) > var_max {
             return false;
         }
         let shift = divisor.trailing_zeros();
+        let var_bits = if var_ty.ends_with("32") { 32 } else { 64 };
+        if shift >= var_bits {
+            return false;
+        }
         let mask = divisor - 1;
         let Some(then_div) = match_var_div_const(&if_stmt.then_branch, &var_name) else {
             return false;
@@ -1684,7 +1697,6 @@ impl Emitter {
         let ctr_guard = if let Some((ref cname, step_d)) = ctr_update {
             let Some(cty) = self
                 .lookup_local_type(cname)
-                .map(|t| if t == "int" { var_ty.as_str() } else { t })
                 .filter(|t| is_bounded_int_ty(t))
                 .map(str::to_owned)
             else {
@@ -1701,6 +1713,10 @@ impl Emitter {
         } else {
             None
         };
+
+        let ctr_name = ctr_guard.as_ref().map(|(c, _, _, _)| c.as_str());
+        let even_tmp = self.fresh_loop_tmp("_fast_even", &var_name, ctr_name, None);
+        let odd_tmp = self.fresh_loop_tmp("_fast_odd", &var_name, ctr_name, Some(&even_tmp));
 
         let ind = self.indent_str();
         let ind1 = format!("{ind}    ");
@@ -1722,10 +1738,10 @@ impl Emitter {
         self.out.push_str(&format!(
             "{ind2}while {var_name} > {lower_bound}{var_ty} && {cond_guard} {{\n"
         ));
-        self.out.push_str(&format!("{ind3}let _fast_even = {var_name} >> {shift}\n"));
-        self.out.push_str(&format!("{ind3}let _fast_odd = {odd_expr}\n"));
+        self.out.push_str(&format!("{ind3}let {even_tmp} = {var_name} >> {shift}\n"));
+        self.out.push_str(&format!("{ind3}let {odd_tmp} = {odd_expr}\n"));
         self.out.push_str(&format!(
-            "{ind3}{var_name} = if ({var_name} & {mask}{var_ty}) == 0{var_ty} {{ _fast_even }} else {{ _fast_odd }}\n"
+            "{ind3}{var_name} = if ({var_name} & {mask}{var_ty}) == 0{var_ty} {{ {even_tmp} }} else {{ {odd_tmp} }}\n"
         ));
         if let Some((cname, cty, step_d, _)) = &ctr_guard {
             self.out.push_str(&format!(
@@ -1740,6 +1756,26 @@ impl Emitter {
         self.out.push('\n');
         self.out.push_str(&format!("{ind}}}"));
         true
+    }
+
+    fn fresh_loop_tmp(
+        &self,
+        base: &str,
+        var_name: &str,
+        ctr_name: Option<&str>,
+        taken: Option<&str>,
+    ) -> String {
+        let mut cand = base.to_owned();
+        let mut n = 1usize;
+        while cand == var_name
+            || ctr_name == Some(cand.as_str())
+            || taken == Some(cand.as_str())
+            || self.lookup_local_info(&cand).is_some()
+        {
+            cand = format!("{base}_{n}");
+            n += 1;
+        }
+        cand
     }
 }
 

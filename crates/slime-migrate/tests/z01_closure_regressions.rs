@@ -406,3 +406,162 @@ fn cycle_breaker_and_local_path_deps_clear_e0202_and_e0212_with_exact_comments()
         syn_sc.summary
     );
 }
+
+#[test]
+fn round2_review_fixes_shadow_deref_loop_guards_diamond_deps_impl_path_and_assoc_const() {
+    // 1. All 4 safe-ref shadowing forms MUST reset safe_ref_depth=0 and keep M_DEREF.
+    let shadow_rs = r#"
+pub fn sh_call(r: &i32) -> i32 {
+    let _ = *r;
+    let r = external_get_raw_ptr();
+    *r
+}
+pub fn sh_box(r: &i32) -> i32 {
+    let r = Box::new(42);
+    *r
+}
+pub fn sh_tuple(r: &i32) -> i32 {
+    let (r, _) = (external_get_raw_ptr(), 0);
+    *r
+}
+pub fn sh_uninit(r: &i32) -> i32 {
+    let r;
+    r = external_get_raw_ptr();
+    *r
+}
+"#;
+    let sm = translate_source(shadow_rs, "src/shadow.rs", &MigrateOptions::default()).expect("translate shadow");
+    for fn_name in ["sh_call", "sh_box", "sh_tuple", "sh_uninit"] {
+        let rec = sm.functions.iter().find(|f| f.name == fn_name).expect(fn_name);
+        assert!(
+            rec.diag_codes.contains(&"M_DEREF".to_owned()),
+            "{fn_name} dropped M_DEREF on shadowed binding:\n{}",
+            sm.slime_source
+        );
+    }
+
+    // 2. `_fast_even` loop var collision, untyped `let mut s = 0;` i32 return, and divisor >= bit width.
+    let loop_rs = r#"
+pub fn collide_name(mut _fast_even: i64, mut _fast_odd: i64) -> i64 {
+    while _fast_even > 1 {
+        if _fast_even % 2 == 0 {
+            _fast_even = _fast_even / 2;
+        } else {
+            _fast_even = _fast_even * 3 + 1;
+        }
+        _fast_odd += 1;
+    }
+    _fast_odd
+}
+pub fn collatz_i32_ret(mut n: i64) -> i32 {
+    let mut s = 0;
+    while n > 1 {
+        if n % 2 == 0 {
+            n = n / 2;
+        } else {
+            n = n * 3 + 1;
+        }
+        s += 1;
+    }
+    s
+}
+"#;
+    let lm = translate_source(loop_rs, "src/loops.rs", &MigrateOptions::default()).expect("translate loops");
+    assert!(
+        lm.slime_source.contains("let _fast_even_1 = _fast_even >> 1")
+            && lm.slime_source.contains("let _fast_odd_1 = _fast_even.wrapping_mul(3i64).wrapping_add(1i64)"),
+        "expected non-colliding loop temps:\n{}",
+        lm.slime_source
+    );
+    assert!(
+        !lm.slime_source.contains("s.wrapping_add(1i64)"),
+        "untyped counter `s` must not assume i64 width:\n{}",
+        lm.slime_source
+    );
+    let huge_rs = r#"
+pub fn huge_div(mut n: u32) -> u32 {
+    while n > 1 {
+        if n % 4294967296 == 0 {
+            n = n / 4294967296;
+        } else {
+            n = n * 3 + 1;
+        }
+    }
+    n
+}
+"#;
+    let hm = translate_source(huge_rs, "src/huge.rs", &MigrateOptions::default()).expect("translate huge");
+    assert!(
+        !hm.slime_source.contains("n >> 32") && !hm.slime_source.contains("4294967295u32"),
+        "divisor >= u32 bit width must not emit shift >= 32:\n{}",
+        hm.slime_source
+    );
+    let root = temp_dir("r2_loop_check");
+    let lp = root.join("loops.slime");
+    fs::write(&lp, &lm.slime_source).expect("write loops.slime");
+    let lchk = check_with_slime(&slime_bin(), &lp, false, false);
+    assert!(lchk.check_ok, "loops.slime failed slime check: {}\n{}", lchk.summary, lm.slime_source);
+
+    // 3. Ambiguous assoc const across impls must return None (emit M_AMBIGUOUS_NOT instead of assuming bool).
+    let assoc_rs = r#"
+pub struct Foo;
+impl Foo {
+    pub const X: bool = true;
+}
+mod other {
+    pub struct Foo;
+    impl Foo {
+        pub const X: u32 = 1;
+    }
+}
+pub fn use_x() -> bool {
+    !Foo::X
+}
+"#;
+    let am = translate_source(assoc_rs, "src/assoc.rs", &MigrateOptions::default()).expect("translate assoc");
+    let rec = am.functions.iter().find(|f| f.name == "use_x").expect("use_x");
+    assert!(
+        rec.diag_codes.contains(&"M_AMBIGUOUS_NOT".to_owned()),
+        "ambiguous assoc const must flag M_AMBIGUOUS_NOT:\n{}",
+        am.slime_source
+    );
+
+    // 4. Diamond local path deps (`app -> {dep_a, dep_b}`, `dep_a -> dep_b`),
+    //    single-segment `impl Error` vs `impl other::Error`, and TOML `path` key nit.
+    let dep_b = root.join("dep_b");
+    let dep_a = root.join("dep_a");
+    let app = root.join("diamond_app");
+    let out = root.join("diamond_out");
+    for d in [&dep_b, &dep_a, &app] {
+        fs::create_dir_all(d.join("src")).expect("mkdir");
+    }
+    fs::write(dep_b.join("Cargo.toml"), "[package]\nname = \"dep_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").expect("b toml");
+    fs::write(dep_b.join("src/lib.rs"), "pub fn b_val() -> i32 { 2 }\n").expect("b lib");
+    fs::write(dep_a.join("Cargo.toml"), "[package]\nname = \"dep_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndep_b = { path = \"../dep_b\" }\n").expect("a toml");
+    fs::write(dep_a.join("src/lib.rs"), "pub fn a_val() -> i32 { 1 }\n").expect("a lib");
+    fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = \"diamond_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nnot_a_path = { features = [\"path_fmt\"] }\ndep_a = { path = \"../dep_a\" }\ndep_b = { path = \"../dep_b\" }\n",
+    )
+    .expect("app toml");
+    fs::write(
+        app.join("src/lib.rs"),
+        "mod sub;\nmod other { pub struct Error; }\npub struct Error;\nimpl Error { pub fn kind(&self) -> i32 { 1 } }\nimpl other::Error { pub fn other_kind(&self) -> i32 { 2 } }\n",
+    )
+    .expect("app lib");
+    fs::write(app.join("src/sub.rs"), "use crate::Error;\npub fn ok(_e: Error) -> i32 { 0 }\n").expect("app sub");
+
+    let _rep = translate_crate(&app, &out, &MigrateOptions::default()).expect("translate diamond");
+    let toml = fs::read_to_string(out.join("slime.toml")).expect("read slime.toml");
+    assert!(
+        toml.contains("dep_a = { path = \"deps/dep_a\" }") && toml.contains("dep_b = { path = \"deps/dep_b\" }"),
+        "diamond dep_b missing from slime.toml:\n{toml}"
+    );
+    assert!(out.join("deps/dep_b/slime.toml").is_file(), "diamond deps/dep_b missing");
+    assert!(!toml.contains("not_a_path"), "non-path inline table matched substring `path`:\n{toml}");
+    let root_slime = fs::read_to_string(out.join("src/_crate_root.slime")).expect("read _crate_root");
+    let lib_slime = fs::read_to_string(out.join("src/lib.slime")).expect("read lib.slime");
+    assert!(root_slime.contains("fn kind(self)"), "root impl Error should be extracted:\n{root_slime}");
+    assert!(!root_slime.contains("other_kind") && lib_slime.contains("other_kind"), "`impl other::Error` must stay in lib.slime:\nroot:\n{root_slime}\nlib:\n{lib_slime}");
+    let _ = fs::remove_dir_all(&root);
+}
