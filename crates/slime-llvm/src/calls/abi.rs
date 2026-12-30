@@ -119,12 +119,31 @@ fn argument_type(m: &Module, ty: &Type, opts: &CodegenOptions, stack_slice: bool
 }
 
 pub(crate) fn signature(m: &Module, f: &Function, opts: &CodegenOptions) -> Vec<String> {
+    signature_with_facts(m, f, opts, None)
+}
+
+pub(crate) fn signature_with_facts(
+    m: &Module,
+    f: &Function,
+    opts: &CodegenOptions,
+    facts: Option<&crate::facts::proved::FnFacts>,
+) -> Vec<String> {
     let mut params = Parameters::new(m, opts, &f.ret_ty);
     f.param_locals()
         .iter()
         .enumerate()
         .map(|(i, l)| {
-            let abi = argument_type(m, &l.ty, opts, params.stack_slice(m, &l.ty));
+            let stack_slice = params.stack_slice(m, &l.ty);
+            let mut abi = argument_type(m, &l.ty, opts, stack_slice);
+            if let Some(pf) = facts.and_then(|ff| ff.params.get(i)) {
+                if !stack_slice && !native_slice_ref(&l.ty, opts.target) {
+                    if matches!(l.ty, Type::Ref { .. }) && indirect(m, &l.ty, opts).is_none() {
+                        abi.push_str(&pf.format_ptr_attrs());
+                    } else if matches!(l.ty, Type::I32 | Type::U32 | Type::I64 | Type::U64) {
+                        abi.push_str(&pf.format_scalar_range_attr());
+                    }
+                }
+            }
             format!("{abi} %p{i}")
         })
         .collect()

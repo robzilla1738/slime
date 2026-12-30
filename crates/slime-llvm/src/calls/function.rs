@@ -17,7 +17,9 @@ pub(crate) fn emit_function(
     m: &Module,
     f: &Function,
     options: &CodegenOptions,
-    tbaa: &crate::tbaa::Tbaa,
+    tbaa: &mut crate::tbaa::Tbaa,
+    fn_facts: Option<&crate::facts::proved::FnFacts>,
+    attr_group: usize,
     slice_checks: &mut std::collections::BTreeSet<(u32, u32)>,
     pending_retain_fns: &mut Vec<String>,
     sroa_enum_rets: &std::collections::HashMap<slime_mir::FuncId, (slime_mir::EnumId, u32)>,
@@ -43,7 +45,7 @@ pub(crate) fn emit_function(
         None if ret_lty == "{}" => "void",
         None => &ret_lty,
     };
-    let mut params = abi::signature(m, f, options);
+    let mut params = abi::signature_with_facts(m, f, options, fn_facts);
 
     if let Some(eid) = f.extern_c {
         let ext = &m.extern_fns[eid.index()];
@@ -124,7 +126,7 @@ pub(crate) fn emit_function(
     };
     let _ = writeln!(
         out,
-        "define {}{} @{}({}) nounwind{inline_attr} #0{annotation} {{",
+        "define {}{} @{}({}) nounwind{inline_attr} #{attr_group}{annotation} {{",
         linkage,
         ret_hdr,
         name,
@@ -147,6 +149,13 @@ pub(crate) fn emit_function(
         None
     };
     let f = elided.as_ref().unwrap_or(f);
+    // Register per-parameter `!alias.scope` / `!noalias` metadata nodes on `tbaa`
+    // before borrowing `tbaa` immutably inside `FnEmitter`.
+    if let Some(ff) = fn_facts {
+        ff.install_alias_scopes(tbaa, debug.as_deref_mut());
+    } else {
+        tbaa.clear_active_alias_scopes();
+    }
     let cleanup = worker.map(|w| w.cleanup(m, f));
     let mut em = FnEmitter::new(
         m,
@@ -175,9 +184,11 @@ pub(crate) fn emit_function(
         em.cloned_loop_blocks.extend(plan.blocks.iter().copied());
     }
     for l in &f.locals {
-        let lty = shaped_storage_type(m, &l.ty, em.view_shapes[l.id.index()].as_ref());
+        let shape = em.view_shapes[l.id.index()].as_ref();
+        let lty = shaped_storage_type(m, &l.ty, shape);
         if lty != "{}" {
-            let _ = writeln!(em.out, "  %l{} = alloca {}", l.id.0, lty);
+            let (_, al) = shaped_storage_layout(m, &l.ty, options.target, shape);
+            let _ = writeln!(em.out, "  %l{} = alloca {}, align {}", l.id.0, lty, al.max(1));
         }
     }
     if let Some(info) = &mut debug { info.declare_locals(f, &mut em.out); }
@@ -348,8 +359,11 @@ pub(crate) fn emit_function(
 
     out.push_str(&em.scratch);
     out.push_str(&em.out);
+    let literals = std::mem::take(&mut em.literals);
+    drop(em);
+    tbaa.clear_active_alias_scopes();
     let _ = writeln!(out, "}}");
-    for (bytes, id) in em.literals {
+    for (bytes, id) in literals {
         let n = bytes.len().max(1);
         let (ty, align) = if options.target == Target::Native { ("i8", 1) } else { ("i32", 4) };
         let suffix = if worker.is_some() { ".worker" } else { "" };

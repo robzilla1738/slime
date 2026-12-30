@@ -69,7 +69,7 @@ macro_rules! llvm_simple_binop {
                         BinOp::$fv => {
                             let ff = self.fp_flags();
                             let _ = writeln!(self.out, "  {out} = {}{ff} {lty} {l}, {r}", stringify!($fll));
-                            if self.f.is_fast_math {
+                            if self.f.is_fast_math || self.tbaa.defer_canon_nan() {
                                 out
                             } else {
                                 self.emit_canon_nan_arith(&lty, *lt == Type::F32, &out)
@@ -169,7 +169,9 @@ macro_rules! llvm_simple_unop {
                         UnOp::$fiv => {
                             let width = if *t == Type::F32 { "f32" } else { "f64" };
                             let _ = writeln!(self.out, "  {out} = call {lty} @llvm.{}.{width}({lty} {v})", $fill);
-                            if $fism || ($ficanon && !self.f.is_fast_math) {
+                            if ($fism || ($ficanon && !self.f.is_fast_math))
+                                && !self.tbaa.defer_canon_nan()
+                            {
                                 self.emit_canon_nan_arith(&lty, *t == Type::F32, &out)
                             } else {
                                 out

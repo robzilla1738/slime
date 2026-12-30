@@ -66,7 +66,8 @@ pub(crate) fn emit_module_inner(
         shaken
     };
     let shaken_owned;
-    let m: &Module = if options.profile == BuildProfile::Release {
+    let mut m_owned: Module;
+    let m_base: &Module = if options.profile == BuildProfile::Release {
         let rel_roots = release_roots(module, &explicit_roots);
         if let Err(diags) = check_release_invariants(module, &rel_roots) {
             let msgs: Vec<String> = diags
@@ -85,6 +86,32 @@ pub(crate) fn emit_module_inner(
         &shaken_owned
     } else {
         module
+    };
+    let m: &Module = if sources.is_none()
+        && options.trap_mode != TrapMode::TrapSite
+        && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3 | OptLevel::Oz)
+    {
+        m_owned = m_base.clone();
+        let proved_cfg = slime_mir::passes::proved_opt::ProvedOptConfig {
+            // Dev builds keep MIR shape/trap/nsw counts aligned with `-O0`
+            // (preserving `b03_llvm_slices`); Release builds run the full
+            // fixed-point inliner, proved bounds/overflow pass, and loop versioning.
+            enable_inline: options.profile == BuildProfile::Release
+                && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3),
+            enable_bounds_hoist: options.profile == BuildProfile::Release
+                && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3),
+            enable_loop_versioning: options.profile == BuildProfile::Release
+                && options.opt_level == OptLevel::O3,
+            enable_private_layout: options.app_adapter.is_none()
+                && batches.is_empty()
+                && options.wasm_exports.is_empty()
+                && options.export_aliases.is_empty(),
+            ..slime_mir::passes::proved_opt::ProvedOptConfig::default()
+        };
+        let _ = slime_mir::passes::proved_opt::run_proved_passes(&mut m_owned, &proved_cfg);
+        &m_owned
+    } else {
+        m_base
     };
 
     let backend = match options.target {
@@ -623,6 +650,23 @@ pub(crate) fn emit_module_inner(
     conc::emit_task_decls(&mut out, m, options.target);
     let workers = task_failure::Workers::emit(&mut out, m, options, &addr_taken_fns);
     conc::emit_conc_helpers(&mut out, m, options, &workers);
+    let module_facts = crate::facts::proved::analyze_module(m, options.target);
+    let feat_attr = resolved_cpu.llvm_features_attr();
+    let uwtable = if options.target == Target::Native && triple.contains("windows") {
+        " uwtable(sync)"
+    } else {
+        ""
+    };
+    let base_group_body = if feat_attr.is_empty() {
+        format!("\"target-cpu\"=\"{}\"{uwtable}", resolved_cpu.cpu)
+    } else {
+        format!(
+            "\"target-cpu\"=\"{}\" \"target-features\"=\"{feat_attr}\"{uwtable}",
+            resolved_cpu.cpu
+        )
+    };
+    let (fn_attr_groups, attr_group_ir) = module_facts.assign_attr_groups(m, &base_group_body);
+
     for (fi, func) in m.functions.iter().enumerate() {
         if func.is_pub || func.name == "main" || m.entry_points.contains(&func.id) {
             exported.push(func.name.clone());
@@ -631,13 +675,17 @@ pub(crate) fn emit_module_inner(
         let offset = out.len();
         let force_inline = retain_callbacks.contains(&func.id);
         let specialized = workers.contains(func.id).then_some(&workers);
+        let fn_facts = module_facts.for_fn(func.id);
+        let attr_group = fn_attr_groups.get(&func.id).copied().unwrap_or(0);
         for worker in std::iter::once(None).chain(specialized.map(Some)) {
             emit_function(
                 &mut out,
                 m,
                 func,
                 options,
-                &tbaa,
+                &mut tbaa,
+                fn_facts,
+                attr_group,
                 &mut slice_checks,
                 &mut pending_retain_fns,
                 &sroa_enum_rets,
@@ -829,25 +877,7 @@ define internal i64 @__slime_write(i32 %fd, ptr %buf, i64 %len) nounwind #0 {\n\
         }
         out = out.replace("@write(", "@__slime_write(");
     }
-    let feat_attr = resolved_cpu.llvm_features_attr();
-    let uwtable = if options.target == Target::Native && triple.contains("windows") {
-        " uwtable(sync)"
-    } else {
-        ""
-    };
-    if feat_attr.is_empty() {
-        let _ = writeln!(
-            out,
-            "attributes #0 = {{ \"target-cpu\"=\"{}\"{uwtable} }}",
-            resolved_cpu.cpu
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "attributes #0 = {{ \"target-cpu\"=\"{}\" \"target-features\"=\"{feat_attr}\"{uwtable} }}",
-            resolved_cpu.cpu
-        );
-    }
+    out.push_str(&attr_group_ir);
     Ok(EmittedModule {
         resolved_cpu,
         specializations,
