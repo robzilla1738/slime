@@ -674,10 +674,30 @@ pub fn apply_delta_snapshot(
     if delta.header.schema_sha256 != base.header.schema_sha256 {
         return Err(SnapshotError::SchemaMismatch);
     }
+    if delta.header.capability_epoch != base.header.capability_epoch {
+        return Err(SnapshotError::EpochMismatch {
+            expected: base.header.capability_epoch,
+            found: delta.header.capability_epoch,
+        });
+    }
+    if delta.heap.base_snapshot_id != base.header.snapshot_id {
+        return Err(SnapshotError::BaseMismatch(format!(
+            "delta heap base_snapshot_id {} != base id {}",
+            delta.heap.base_snapshot_id, base.header.snapshot_id
+        )));
+    }
     if delta.heap.total_bytes != base.heap.total_bytes {
         return Err(SnapshotError::BaseMismatch(format!(
             "heap size changed ({} -> {})",
             base.heap.total_bytes, delta.heap.total_bytes
+        )));
+    }
+    let max_total_bytes =
+        (crate::snapshot::MAX_SNAPSHOT_PAGES as u64) * (SNAPSHOT_PAGE_SIZE as u64);
+    if base.heap.total_bytes > max_total_bytes {
+        return Err(SnapshotError::LimitExceeded(format!(
+            "heap total_bytes {} exceeds maximum ({max_total_bytes})",
+            base.heap.total_bytes
         )));
     }
     let merged_heap_pages = merge_dirty_pages(
@@ -699,6 +719,12 @@ pub fn apply_delta_snapshot(
         if g.base_snapshot_id == 0 {
             merged_gpus.push(g.clone());
         } else {
+            if g.base_snapshot_id != base.header.snapshot_id {
+                return Err(SnapshotError::BaseMismatch(format!(
+                    "delta GPU buffer {} base_snapshot_id {} != base id {}",
+                    g.buffer_id, g.base_snapshot_id, base.header.snapshot_id
+                )));
+            }
             let bg = base
                 .gpu_buffers
                 .iter()

@@ -319,6 +319,12 @@ pub(crate) fn validate_dirty_pages(
         )));
     }
     let page_sz = SNAPSHOT_PAGE_SIZE as u64;
+    let max_total_bytes = (MAX_SNAPSHOT_PAGES as u64) * page_sz;
+    if total_bytes > max_total_bytes {
+        return Err(SnapshotError::LimitExceeded(format!(
+            "{label} total_bytes {total_bytes} exceeds MAX_SNAPSHOT_PAGES * SNAPSHOT_PAGE_SIZE ({max_total_bytes})"
+        )));
+    }
     let max_pages = if total_bytes == 0 {
         0
     } else {

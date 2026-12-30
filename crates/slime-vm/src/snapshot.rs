@@ -628,15 +628,68 @@ fn decode_column(cur: &mut Cursor<'_>) -> Result<ColumnData, String> {
     })
 }
 
+/// Validates that an S04 `CompactFrameBuf` snapshot is well-formed without panicking.
+pub fn validate_compact_frame_snapshot(cf: &VmCompactFrameSnapshot) -> Result<(), String> {
+    use crate::conc::parked::{CompactCold, CompactFrameBuf};
+    let buf = CompactFrameBuf {
+        frame_count: cf.frame_count,
+        bytes: cf.bytes.clone().into_boxed_slice(),
+        cold: cf.cold.as_ref().map(|c| {
+            Box::new(CompactCold {
+                values: c.values.clone().into_boxed_slice(),
+                places: c.places.clone().into_boxed_slice(),
+            })
+        }),
+    };
+    buf.try_decode().map(|_| ())
+}
+
+fn validate_frame_against_module(
+    module: &slime_mir::Module,
+    func_id: slime_mir::FuncId,
+    block: slime_mir::BlockId,
+    stmt_idx: usize,
+    ret_block: slime_mir::BlockId,
+    locals_len: usize,
+    label: &str,
+) -> Result<(), String> {
+    let func = module
+        .functions
+        .get(func_id.index())
+        .ok_or_else(|| format!("{label} func_id {func_id:?} out of range"))?;
+    if block.index() >= func.blocks.len() {
+        return Err(format!("{label} block {block:?} out of range for {func_id:?}"));
+    }
+    if ret_block.index() >= func.blocks.len() {
+        return Err(format!(
+            "{label} ret_block {ret_block:?} out of range for {func_id:?}"
+        ));
+    }
+    if stmt_idx > func.blocks[block.index()].stmts.len() {
+        return Err(format!(
+            "{label} stmt_idx {stmt_idx} out of range in {block:?}"
+        ));
+    }
+    if locals_len != func.locals.len() {
+        return Err(format!(
+            "{label} locals len {locals_len} != expected {} for {func_id:?}",
+            func.locals.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Rewrites inline `RefTarget::{Heap, Temp}` IDs inside an S04 `CompactFrameBuf` snapshot
-/// using `CompactFrameBuf::{decode, encode}` so zero wire tags are duplicated.
+/// using fallible `CompactFrameBuf::try_decode` + `encode` so zero wire tags are duplicated.
+/// Note: `table_map` rewrites `TableInstance::table_id` only; `arena_id` and `HandleValue::table_id`
+/// stay untouched in the arena namespace so existing handles remain attached to their table.
 pub fn rebase_compact_frame_snapshot(
     cf: &VmCompactFrameSnapshot,
     heap_map: &std::collections::BTreeMap<u64, u64>,
     temp_map: &std::collections::BTreeMap<u64, u64>,
     shared_map: &std::collections::BTreeMap<u64, u64>,
     table_map: &std::collections::BTreeMap<u32, u32>,
-) -> VmCompactFrameSnapshot {
+) -> Result<VmCompactFrameSnapshot, String> {
     use crate::conc::parked::{CompactCold, CompactFrameBuf};
     use crate::value::RefTarget;
     fn rw_rt(
@@ -674,7 +727,6 @@ pub fn rebase_compact_frame_snapshot(
             Value::Table(t) => {
                 if let Some(&nt) = tbl.get(&t.table_id) {
                     t.table_id = nt;
-                    t.arena_id = nt;
                 }
                 for c in &mut t.columns {
                     if let ColumnData::Generic(vs) = c {
@@ -694,11 +746,7 @@ pub fn rebase_compact_frame_snapshot(
                 }
             }
             Value::ColumnsView { owner, .. } => rw_rt(owner, hm, tm, sm),
-            Value::Handle(h) => {
-                if let Some(&nt) = tbl.get(&h.table_id) {
-                    h.table_id = nt;
-                }
-            }
+            Value::Handle(_) => {}
             Value::Ref(rt) | Value::Slice { target: rt, .. } => rw_rt(rt, hm, tm, sm),
             _ => {}
         }
@@ -713,7 +761,7 @@ pub fn rebase_compact_frame_snapshot(
             })
         }),
     };
-    let mut frames = buf.decode();
+    let mut frames = buf.try_decode()?;
     for fr in &mut frames {
         for val in fr.locals.iter_mut().flatten() {
             rw_val(val, heap_map, temp_map, shared_map, table_map);
@@ -721,14 +769,14 @@ pub fn rebase_compact_frame_snapshot(
     }
     let local_counts: Vec<usize> = frames.iter().map(|f| f.locals.len()).collect();
     let re = CompactFrameBuf::encode(&frames, &local_counts);
-    VmCompactFrameSnapshot {
+    Ok(VmCompactFrameSnapshot {
         frame_count: re.frame_count,
         bytes: re.bytes.to_vec(),
         cold: re.cold.map(|c| VmCompactColdSnapshot {
             values: c.values.to_vec(),
             places: c.places.to_vec(),
         }),
-    }
+    })
 }
 
 /// Outcome of a step-bounded VM execution that can pause cleanly for snapshotting.
@@ -1376,32 +1424,87 @@ impl<'m> crate::vm::Vm<'m> {
             ));
         }
         for fr in &snap.frames {
-            let func = module
-                .functions
-                .get(fr.func_id.index())
-                .ok_or_else(|| format!("frame func_id {:?} out of range", fr.func_id))?;
-            if fr.block.index() >= func.blocks.len() {
-                return Err(format!(
-                    "frame block {:?} out of range for {:?}",
-                    fr.block, fr.func_id
-                ));
-            }
-            if fr.ret_block.index() >= func.blocks.len() {
-                return Err(format!(
-                    "frame ret_block {:?} out of range for {:?}",
-                    fr.ret_block, fr.func_id
-                ));
-            }
-            if fr.stmt_idx > func.blocks[fr.block.index()].stmts.len() {
-                return Err(format!(
-                    "frame stmt_idx {} out of range in {:?}",
-                    fr.stmt_idx, fr.block
-                ));
-            }
+            validate_frame_against_module(
+                module,
+                fr.func_id,
+                fr.block,
+                fr.stmt_idx,
+                fr.ret_block,
+                fr.locals.len(),
+                "frame",
+            )?;
         }
+        let mut validated_saved: std::collections::BTreeMap<u32, CompactFrameBuf> =
+            std::collections::BTreeMap::new();
         if let Some(ref s) = snap.scheduler {
             if !s.tasks.contains_key(&s.root_task) || !s.tasks.contains_key(&s.active_task) {
                 return Err("scheduler missing root_task or active_task".to_owned());
+            }
+            for (&tid, t) in &s.tasks {
+                if t.base_depth > t.top_depth {
+                    return Err(format!(
+                        "task {tid} base_depth {} > top_depth {}",
+                        t.base_depth, t.top_depth
+                    ));
+                }
+                if let Some(ref p) = t.pending_start {
+                    if p.func_id.index() >= module.functions.len() {
+                        return Err(format!(
+                            "task {tid} pending_start.func_id {:?} out of range",
+                            p.func_id
+                        ));
+                    }
+                    if let Some(oc) = p.on_cancel {
+                        if oc.index() >= module.functions.len() {
+                            return Err(format!(
+                                "task {tid} pending_start.on_cancel {oc:?} out of range"
+                            ));
+                        }
+                    }
+                    if let Some(dc) = p.discard {
+                        if dc.index() >= module.functions.len() {
+                            return Err(format!(
+                                "task {tid} pending_start.discard {dc:?} out of range"
+                            ));
+                        }
+                    }
+                }
+                if let Some(ref cf) = t.saved_frames {
+                    let buf = CompactFrameBuf {
+                        frame_count: cf.frame_count,
+                        bytes: cf.bytes.clone().into_boxed_slice(),
+                        cold: cf.cold.as_ref().map(|c| {
+                            Box::new(CompactCold {
+                                values: c.values.clone().into_boxed_slice(),
+                                places: c.places.clone().into_boxed_slice(),
+                            })
+                        }),
+                    };
+                    let decoded = buf
+                        .try_decode()
+                        .map_err(|e| format!("task {tid} invalid saved_frames: {e}"))?;
+                    for (fi, fr) in decoded.iter().enumerate() {
+                        validate_frame_against_module(
+                            module,
+                            fr.func_id,
+                            fr.block,
+                            fr.stmt_idx,
+                            fr.ret_block,
+                            fr.locals.len(),
+                            &format!("task {tid} saved_frame[{fi}]"),
+                        )?;
+                    }
+                    validated_saved.insert(tid, buf);
+                }
+            }
+            for (&sid, sc) in &s.scopes {
+                for &(_, fid, _) in &sc.cleanups {
+                    if fid.index() >= module.functions.len() {
+                        return Err(format!(
+                            "scope {sid} cleanup func_id {fid:?} out of range"
+                        ));
+                    }
+                }
             }
         }
 
@@ -1519,16 +1622,7 @@ impl<'m> crate::vm::Vm<'m> {
                             cancelled: t.cancelled,
                             is_slot_priority: t.is_slot_priority,
                             wait_kind: t.wait_kind,
-                            saved_frames: t.saved_frames.map(|cf| CompactFrameBuf {
-                                frame_count: cf.frame_count,
-                                bytes: cf.bytes.into_boxed_slice(),
-                                cold: cf.cold.map(|c| {
-                                    Box::new(CompactCold {
-                                        values: c.values.into_boxed_slice(),
-                                        places: c.places.into_boxed_slice(),
-                                    })
-                                }),
-                            }),
+                            saved_frames: validated_saved.remove(&tid),
                             wait: t.wait.map(|w| Box::new(restore_wait_state(w))),
                             committed: t.committed.map(|o| Box::new(restore_wait_outcome(o))),
                             pending_start: t.pending_start.map(|p| {

@@ -368,3 +368,79 @@ fn vm_cooperative_multitask_pause_capture_restore_exact_parity() {
     assert!(paused_count > 30, "expected real mid-scheduler pauses, got {paused_count}");
     assert!(saw_parked_frames, "expected at least one snapshot capturing parked CompactFrameBuf");
 }
+
+#[test]
+fn vm_restore_rejects_bad_pending_start_saved_frames_and_truncated_locals() {
+    use slime_vm::{VmCompactFrameSnapshot, VmPendingStartSnapshot};
+
+    let m = build_test_module();
+    let mut caps = NullCapabilities;
+    let mut vm = Vm::new(&m);
+    let VmCallStatus::Paused {
+        resume_active,
+        quantum_end,
+    } = vm
+        .call_by_name_until_step("compute", vec![Value::I64(5)], 5, &mut caps)
+        .expect("pause")
+    else {
+        panic!("expected pause");
+    };
+    let good = vm
+        .capture_exec_snapshot(resume_active, quantum_end)
+        .expect("capture");
+
+    // Truncated frame.locals must be rejected instead of panicking on resume.
+    let mut bad_locals = good.clone();
+    bad_locals.frames[0].locals.clear();
+    assert!(
+        Vm::restore_exec_snapshot(&m, bad_locals).is_err(),
+        "expected truncated frame.locals rejection"
+    );
+
+    // Build a multi-task snapshot with a scheduler to test task-level checks.
+    let m2 = build_test_module();
+    let mut vm2 = Vm::new(&m2);
+    let mut caps2 = NullCapabilities;
+    let VmCallStatus::Paused {
+        resume_active: ra2,
+        quantum_end: qe2,
+    } = vm2
+        .call_by_name_until_step("coord_main", vec![], 5, &mut caps2)
+        .expect("coord pause")
+    else {
+        panic!("expected coord pause");
+    };
+    let good2 = vm2.capture_exec_snapshot(ra2, qe2).expect("coord capture");
+
+    // OOB pending_start.func_id must be rejected.
+    let mut bad_ps = good2.clone();
+    let s = bad_ps.scheduler.as_mut().expect("scheduler");
+    let root = s.root_task;
+    s.tasks.get_mut(&root).expect("root").pending_start = Some(VmPendingStartSnapshot {
+        func_id: FuncId(999),
+        context: 0,
+        on_cancel: None,
+        discard: None,
+    });
+    assert!(
+        Vm::restore_exec_snapshot(&m2, bad_ps).is_err(),
+        "expected OOB pending_start.func_id rejection"
+    );
+
+    // Corrupt saved_frames + invalid base_depth must be rejected without panicking.
+    let mut bad_sf = good2;
+    let s2 = bad_sf.scheduler.as_mut().expect("scheduler");
+    let root2 = s2.root_task;
+    let rt = s2.tasks.get_mut(&root2).expect("root");
+    rt.base_depth = 99;
+    rt.top_depth = 100;
+    rt.saved_frames = Some(VmCompactFrameSnapshot {
+        frame_count: 1,
+        bytes: vec![0xfe],
+        cold: None,
+    });
+    assert!(
+        Vm::restore_exec_snapshot(&m2, bad_sf).is_err(),
+        "expected corrupt saved_frames rejection"
+    );
+}

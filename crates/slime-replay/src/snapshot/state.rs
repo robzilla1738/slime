@@ -732,6 +732,16 @@ impl ExternalEffectRequest {
                     "db effect requires non-empty NUL-free symbolic dsn_key".to_owned(),
                 ));
             }
+            ExternalEffectKind::HttpRequest { method, target, .. }
+                if method.is_empty()
+                    || target.is_empty()
+                    || method.contains('\0')
+                    || target.contains('\0') =>
+            {
+                return Err(SnapshotError::RawHandleForbidden(
+                    "http request effect requires non-empty NUL-free method and target".to_owned(),
+                ));
+            }
             ExternalEffectKind::Custom {
                 capability,
                 operation,
@@ -811,6 +821,18 @@ impl ProgramSnapshot {
                 "full snapshot must have parent_snapshot_id == 0".to_owned(),
             ));
         }
+        if !self.header.is_delta() && self.heap.base_snapshot_id != 0 {
+            return Err(SnapshotError::BaseMismatch(format!(
+                "full snapshot must have heap.base_snapshot_id == 0, got {}",
+                self.heap.base_snapshot_id
+            )));
+        }
+        if self.header.is_delta() && self.heap.base_snapshot_id != self.header.parent_snapshot_id {
+            return Err(SnapshotError::BaseMismatch(format!(
+                "delta heap.base_snapshot_id {} != parent_snapshot_id {}",
+                self.heap.base_snapshot_id, self.header.parent_snapshot_id
+            )));
+        }
         self.heap.validate()?;
         let mut table_ids = BTreeSet::new();
         for t in &self.tables {
@@ -835,6 +857,15 @@ impl ProgramSnapshot {
                 return Err(SnapshotError::BaseMismatch(format!(
                     "full snapshot contains delta GPU buffer {}",
                     g.buffer_id
+                )));
+            }
+            if self.header.is_delta()
+                && g.base_snapshot_id != 0
+                && g.base_snapshot_id != self.header.parent_snapshot_id
+            {
+                return Err(SnapshotError::BaseMismatch(format!(
+                    "delta GPU buffer {} base_snapshot_id {} != parent_snapshot_id {}",
+                    g.buffer_id, g.base_snapshot_id, self.header.parent_snapshot_id
                 )));
             }
         }
@@ -868,10 +899,16 @@ impl ProgramSnapshot {
                         }
                     }
                     RelocTarget::TaskFrame { task_id, .. } => {
+                        let Ok(tid_u32) = u32::try_from(*task_id) else {
+                            return Err(SnapshotError::DanglingReference(format!(
+                                "heap alloc {} task_id {task_id} exceeds u32 range",
+                                obj.alloc_id
+                            )));
+                        };
                         let ok = self
                             .scheduler
                             .as_ref()
-                            .is_some_and(|s| s.tasks.contains_key(&(*task_id as u32)));
+                            .is_some_and(|s| s.tasks.contains_key(&tid_u32));
                         if !ok {
                             return Err(SnapshotError::DanglingReference(format!(
                                 "heap alloc {} references missing task {task_id}",
@@ -897,7 +934,7 @@ impl ProgramSnapshot {
                                     obj.alloc_id
                                 )));
                             }
-                        } else if !self.tables.is_empty() {
+                        } else {
                             return Err(SnapshotError::DanglingReference(format!(
                                 "heap alloc {} references missing table {table_id}",
                                 obj.alloc_id
@@ -958,6 +995,65 @@ impl ProgramSnapshot {
                         )));
                     }
                 }
+                if let Some(ref cf) = t.saved_frames {
+                    crate::snapshot::vm_bridge::validate_compact_frame(cf)?;
+                }
+                if let Some(ref w) = t.wait {
+                    match &w.payload {
+                        PortableWaitPayload::ChanRecv { .. }
+                        | PortableWaitPayload::ChanSend { .. } => {
+                            if !self.chans.contains_key(&w.target) {
+                                return Err(SnapshotError::DanglingReference(format!(
+                                    "task {tid} wait references missing channel {}",
+                                    w.target
+                                )));
+                            }
+                        }
+                        PortableWaitPayload::LockAcquire | PortableWaitPayload::LockWith { .. } => {
+                            if !self.locks.contains_key(&w.target) {
+                                return Err(SnapshotError::DanglingReference(format!(
+                                    "task {tid} wait references missing lock {}",
+                                    w.target
+                                )));
+                            }
+                        }
+                        PortableWaitPayload::NetWait(args) => {
+                            if !self.chans.contains_key(&args.chan) {
+                                return Err(SnapshotError::DanglingReference(format!(
+                                    "task {tid} net wait references missing channel {}",
+                                    args.chan
+                                )));
+                            }
+                        }
+                        PortableWaitPayload::Slot(_) | PortableWaitPayload::Join => {
+                            if !sched.scopes.contains_key(&w.target) {
+                                return Err(SnapshotError::DanglingReference(format!(
+                                    "task {tid} wait references missing scope {}",
+                                    w.target
+                                )));
+                            }
+                        }
+                        PortableWaitPayload::Socket(_) => {}
+                    }
+                }
+                if let Some(ref gs) = t.lock_guards {
+                    for g in gs {
+                        if !self.locks.contains_key(&g.lock_id) {
+                            return Err(SnapshotError::DanglingReference(format!(
+                                "task {tid} lock_guard references missing lock {}",
+                                g.lock_id
+                            )));
+                        }
+                        if !self.heap_cells.contains_key(&g.heap_id)
+                            && !obj_ids.contains(&g.heap_id)
+                        {
+                            return Err(SnapshotError::DanglingReference(format!(
+                                "task {tid} lock_guard references missing heap_id {}",
+                                g.heap_id
+                            )));
+                        }
+                    }
+                }
             }
             for &tid in sched
                 .ready
@@ -1014,38 +1110,6 @@ impl ProgramSnapshot {
                     }
                 }
             }
-            for (&cid, ch) in &self.chans {
-                for &tid in &ch.recv_waiters {
-                    if !sched.tasks.contains_key(&tid) {
-                        return Err(SnapshotError::DanglingReference(format!(
-                            "chan {cid} recv_waiter references missing task {tid}"
-                        )));
-                    }
-                }
-                for &(tid, _) in &ch.send_waiters {
-                    if !sched.tasks.contains_key(&tid) {
-                        return Err(SnapshotError::DanglingReference(format!(
-                            "chan {cid} send_waiter references missing task {tid}"
-                        )));
-                    }
-                }
-            }
-            for (&lid, lk) in &self.locks {
-                if let Some(tid) = lk.owner {
-                    if !sched.tasks.contains_key(&tid) {
-                        return Err(SnapshotError::DanglingReference(format!(
-                            "lock {lid} owner references missing task {tid}"
-                        )));
-                    }
-                }
-                for &tid in &lk.waiters {
-                    if !sched.tasks.contains_key(&tid) {
-                        return Err(SnapshotError::DanglingReference(format!(
-                            "lock {lid} waiter references missing task {tid}"
-                        )));
-                    }
-                }
-            }
             for &(_, tid, kind) in &sched.timers {
                 if kind > 8 || !sched.tasks.contains_key(&tid) {
                     return Err(SnapshotError::DanglingReference(format!(
@@ -1054,13 +1118,51 @@ impl ProgramSnapshot {
                 }
             }
         }
+        // Check channel and lock task references even when scheduler is None.
+        let has_task = |tid: u32| -> bool {
+            self.scheduler
+                .as_ref()
+                .is_some_and(|s| s.tasks.contains_key(&tid))
+        };
+        for (&cid, ch) in &self.chans {
+            for &tid in &ch.recv_waiters {
+                if !has_task(tid) {
+                    return Err(SnapshotError::DanglingReference(format!(
+                        "chan {cid} recv_waiter references missing task {tid}"
+                    )));
+                }
+            }
+            for &(tid, _) in &ch.send_waiters {
+                if !has_task(tid) {
+                    return Err(SnapshotError::DanglingReference(format!(
+                        "chan {cid} send_waiter references missing task {tid}"
+                    )));
+                }
+            }
+        }
+        for (&lid, lk) in &self.locks {
+            if let Some(tid) = lk.owner {
+                if !has_task(tid) {
+                    return Err(SnapshotError::DanglingReference(format!(
+                        "lock {lid} owner references missing task {tid}"
+                    )));
+                }
+            }
+            for &tid in &lk.waiters {
+                if !has_task(tid) {
+                    return Err(SnapshotError::DanglingReference(format!(
+                        "lock {lid} waiter references missing task {tid}"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
     /// Rewrites all logical IDs/pointers in this snapshot using `remap`, rejecting collisions
-    /// and leaving zero dangling internal references.
+    /// (including collisions with surviving unmapped IDs) and leaving zero dangling references.
     pub fn rebase(&self, remap: &IdRemap) -> Result<ProgramSnapshot, SnapshotError> {
-        remap.validate_bijective()?;
+        remap.validate_bijective_against(self)?;
         let mut out = self.clone();
 
         for obj in &mut out.heap.objects {
@@ -1077,12 +1179,13 @@ impl ProgramSnapshot {
                         frame,
                         local,
                     } => {
-                        let nt = u64::from(
-                            *remap
-                                .tasks
-                                .get(&(task_id as u32))
-                                .unwrap_or(&(task_id as u32)),
-                        );
+                        let tid_u32 = u32::try_from(task_id).map_err(|_| {
+                            SnapshotError::DanglingReference(format!(
+                                "heap alloc {} task_id {task_id} exceeds u32 range",
+                                obj.alloc_id
+                            ))
+                        })?;
+                        let nt = u64::from(*remap.tasks.get(&tid_u32).unwrap_or(&tid_u32));
                         RelocTarget::TaskFrame {
                             task_id: nt,
                             frame,
@@ -1110,7 +1213,6 @@ impl ProgramSnapshot {
         for t in &mut out.tables {
             if let Some(&nt) = remap.tables.get(&t.table_id) {
                 t.table_id = nt;
-                t.arena_id = nt;
             }
             for col in &mut t.columns {
                 rewrite_column(col, remap);
@@ -1167,6 +1269,11 @@ impl ProgramSnapshot {
                 rewrite_ref_target(&mut rt, remap);
                 (k, rt)
             })
+            .collect();
+        out.fat_cell_vtables = out
+            .fat_cell_vtables
+            .into_iter()
+            .map(|(k, v)| (*remap.heap_allocs.get(&k).unwrap_or(&k), v))
             .collect();
         out.chans = out
             .chans
@@ -1297,10 +1404,11 @@ impl ProgramSnapshot {
             .counters
             .next_shared_id
             .max(out.shared_cells.keys().copied().max().unwrap_or(0).saturating_add(1));
+        let max_arena = max_arena_id(&out);
         out.counters.next_arena_id = out
             .counters
             .next_arena_id
-            .max(out.tables.iter().map(|t| t.table_id).max().unwrap_or(0).saturating_add(1));
+            .max(max_arena.saturating_add(1));
         out.counters.next_sync_id = out
             .counters
             .next_sync_id
@@ -1320,6 +1428,9 @@ impl ProgramSnapshot {
 }
 
 /// Mapping table used to rewrite all logical pointers/IDs when loading onto a new runtime.
+/// Note: `tables` remaps `TableInstance::table_id` (and `RelocTarget::TableHandle::table_id`);
+/// `TableInstance::arena_id` and `PortableValue::Handle::table_id` stay preserved in the arena
+/// namespace so existing table handles remain attached to their table instance.
 #[derive(Clone, Debug, Default)]
 pub struct IdRemap {
     pub heap_allocs: BTreeMap<u64, u64>,
@@ -1350,6 +1461,29 @@ impl IdRemap {
         Ok(())
     }
 
+    fn check_bijection_on<T: Ord + Copy + std::fmt::Debug>(
+        map: &BTreeMap<T, T>,
+        existing: impl IntoIterator<Item = T>,
+        label: &str,
+    ) -> Result<(), SnapshotError> {
+        Self::check_injective(map, label)?;
+        if map.is_empty() {
+            return Ok(());
+        }
+        let surviving: BTreeSet<T> = existing
+            .into_iter()
+            .filter(|id| !map.contains_key(id))
+            .collect();
+        for dst in map.values() {
+            if surviving.contains(dst) {
+                return Err(SnapshotError::InvalidData(format!(
+                    "{label} remap target {dst:?} collides with surviving unmapped id"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate_bijective(&self) -> Result<(), SnapshotError> {
         Self::check_injective(&self.heap_allocs, "heap_alloc")?;
         Self::check_injective(&self.temps, "temp")?;
@@ -1360,9 +1494,167 @@ impl IdRemap {
         Self::check_injective(&self.locks, "lock")?;
         Self::check_injective(&self.tables, "table")?;
         Self::check_injective(&self.gpu_buffers, "gpu_buffer")?;
+        if self.gpu_buffers.values().any(|&id| id == 0) {
+            return Err(SnapshotError::InvalidData(
+                "gpu_buffer remap target 0 is reserved".to_owned(),
+            ));
+        }
         Self::check_injective(&self.effects, "effect")?;
+        if self
+            .effects
+            .values()
+            .any(|h| h.generation == 0 || h.slot == 0)
+        {
+            return Err(SnapshotError::RawHandleForbidden(
+                "effect remap target cannot have zero generation or slot".to_owned(),
+            ));
+        }
         Ok(())
     }
+
+    pub fn validate_bijective_against(&self, snap: &ProgramSnapshot) -> Result<(), SnapshotError> {
+        self.validate_bijective()?;
+        let heap_ids = snap
+            .heap
+            .objects
+            .iter()
+            .map(|o| o.alloc_id)
+            .chain(snap.heap_cells.keys().copied())
+            .chain(snap.fat_cell_vtables.keys().copied());
+        Self::check_bijection_on(&self.heap_allocs, heap_ids, "heap_alloc")?;
+        Self::check_bijection_on(&self.temps, snap.temp_cells.keys().copied(), "temp")?;
+        Self::check_bijection_on(&self.shared, snap.shared_cells.keys().copied(), "shared")?;
+        let task_ids: BTreeSet<u32> = snap
+            .scheduler
+            .as_ref()
+            .map(|s| {
+                s.tasks
+                    .keys()
+                    .copied()
+                    .chain(s.scopes.values().flat_map(|sc| sc.traps.keys().copied()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self::check_bijection_on(&self.tasks, task_ids, "task")?;
+        let scope_ids = snap.task_scopes.keys().copied().chain(
+            snap.scheduler
+                .iter()
+                .flat_map(|s| s.scopes.keys().copied()),
+        );
+        Self::check_bijection_on(&self.scopes, scope_ids, "scope")?;
+        let chan_ids = snap.chans.keys().copied().chain(
+            snap.scheduler
+                .iter()
+                .flat_map(|s| s.chan_net_waiters.keys().copied()),
+        );
+        Self::check_bijection_on(&self.chans, chan_ids, "chan")?;
+        Self::check_bijection_on(&self.locks, snap.locks.keys().copied(), "lock")?;
+        Self::check_bijection_on(
+            &self.tables,
+            snap.tables.iter().map(|t| t.table_id),
+            "table",
+        )?;
+        Self::check_bijection_on(
+            &self.gpu_buffers,
+            snap.gpu_buffers.iter().map(|g| g.buffer_id),
+            "gpu_buffer",
+        )?;
+        Self::check_bijection_on(
+            &self.effects,
+            snap.effects.iter().map(|e| e.logical_handle),
+            "effect",
+        )?;
+        Ok(())
+    }
+}
+
+fn max_arena_in_value(v: &PortableValue, best: &mut u32) {
+    match v {
+        PortableValue::Table(t) => {
+            *best = (*best).max(t.arena_id);
+            for c in &t.columns {
+                if let PortableColumn::Generic(vs) = c {
+                    for x in vs {
+                        max_arena_in_value(x, best);
+                    }
+                }
+            }
+        }
+        PortableValue::Columns(c) => {
+            for col in &c.columns {
+                if let PortableColumn::Generic(vs) = col {
+                    for x in vs {
+                        max_arena_in_value(x, best);
+                    }
+                }
+            }
+        }
+        PortableValue::Struct { fields, .. }
+        | PortableValue::Enum { payload: fields, .. }
+        | PortableValue::Tuple(fields)
+        | PortableValue::Array(fields) => {
+            for f in fields {
+                max_arena_in_value(f, best);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn max_arena_id(snap: &ProgramSnapshot) -> u32 {
+    let mut best = 0u32;
+    for t in &snap.tables {
+        best = best.max(t.arena_id);
+        for c in &t.columns {
+            if let PortableColumn::Generic(vs) = c {
+                for x in vs {
+                    max_arena_in_value(x, &mut best);
+                }
+            }
+        }
+    }
+    for v in snap
+        .globals
+        .iter()
+        .chain(snap.frames.iter().flat_map(|f| f.locals.iter().flatten()))
+        .chain(snap.temp_cells.values())
+        .chain(snap.heap_cells.values())
+        .chain(snap.shared_cells.values().filter_map(|(_, _, v)| v.as_ref()))
+        .chain(snap.chans.values().flat_map(|c| c.buf.iter()))
+        .chain(snap.chans.values().flat_map(|c| c.send_waiters.iter().map(|(_, v)| v)))
+        .chain(snap.locks.values().map(|l| &l.value))
+    {
+        max_arena_in_value(v, &mut best);
+    }
+    if let Some(ref s) = snap.scheduler {
+        for t in s.tasks.values() {
+            if let Some(ref cf) = t.saved_frames {
+                if let Some(ref c) = cf.cold {
+                    for v in &c.values {
+                        max_arena_in_value(v, &mut best);
+                    }
+                }
+            }
+            if let Some(ref w) = t.wait {
+                if let PortableWaitPayload::Socket(ref args) = w.payload {
+                    for v in &args.call_args {
+                        max_arena_in_value(v, &mut best);
+                    }
+                }
+            }
+            if let Some(
+                PortableWaitOutcome::RecvItem(v)
+                | PortableWaitOutcome::SendClosed(v)
+                | PortableWaitOutcome::SendTimedOut(v)
+                | PortableWaitOutcome::SendCancelled(v)
+                | PortableWaitOutcome::SocketDoneOk(v),
+            ) = &t.committed
+            {
+                max_arena_in_value(v, &mut best);
+            }
+        }
+    }
+    best
 }
 
 fn rewrite_ref_target(rt: &mut PortableRefTarget, remap: &IdRemap) {
@@ -1414,7 +1706,6 @@ fn rewrite_value(v: &mut PortableValue, remap: &IdRemap) {
         PortableValue::Table(t) => {
             if let Some(&nt) = remap.tables.get(&t.table_id) {
                 t.table_id = nt;
-                t.arena_id = nt;
             }
             for col in &mut t.columns {
                 rewrite_column(col, remap);
@@ -1426,11 +1717,7 @@ fn rewrite_value(v: &mut PortableValue, remap: &IdRemap) {
             }
         }
         PortableValue::ColumnsView { owner, .. } => rewrite_ref_target(owner, remap),
-        PortableValue::Handle { table_id, .. } => {
-            if let Some(&nt) = remap.tables.get(table_id) {
-                *table_id = nt;
-            }
-        }
+        PortableValue::Handle { .. } => {}
         PortableValue::Ref(rt) => rewrite_ref_target(rt, remap),
         PortableValue::Slice { target, .. } => rewrite_ref_target(target, remap),
         PortableValue::Unit
@@ -1509,7 +1796,6 @@ pub fn rebind_effects(
     }
     let mut handle_map = BTreeMap::new();
     let mut used = BTreeSet::new();
-    let mut new_effects = Vec::with_capacity(snap.effects.len());
     for req in &snap.effects {
         req.validate()?;
         if req.rebind_policy == RebindPolicy::RejectOnRestore {
@@ -1549,17 +1835,13 @@ pub fn rebind_effects(
             )));
         }
         handle_map.insert(req.logical_handle, fresh);
-        let mut updated = req.clone();
-        updated.logical_handle = fresh;
-        new_effects.push(updated);
     }
     let remap = IdRemap {
         effects: handle_map.clone(),
         ..Default::default()
     };
-    let mut rebound = snap.clone();
-    rebound.effects = new_effects;
-    rebound = rebound.rebase(&remap)?;
+    // Single-pass rebase rewrites both `effects` and heap relocations exactly once (handles swaps/shifts).
+    let mut rebound = snap.rebase(&remap)?;
     rebound.header.capability_epoch = expected;
     Ok((rebound, handle_map))
 }
@@ -1570,10 +1852,15 @@ pub fn scrub_snapshot_secrets(
     heap_page_spans: &[(u32, Vec<(usize, usize)>)],
     effect_spans: &[(usize, Vec<(usize, usize)>)],
 ) {
+    let mut scrubbed_heap = false;
     for (pidx, spans) in heap_page_spans {
         if let Some(dp) = snap.heap.dirty_pages.iter_mut().find(|p| p.page_index == *pidx) {
             scrub_secret_spans(&mut dp.bytes, spans);
+            scrubbed_heap = true;
         }
+    }
+    if scrubbed_heap {
+        snap.heap.content_sha256 = None;
     }
     for (eidx, spans) in effect_spans {
         if let Some(eff) = snap.effects.get_mut(*eidx) {

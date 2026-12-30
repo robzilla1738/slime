@@ -26,7 +26,8 @@ pub use conc::parked::{
     CompactTaskHeader, ParkedWaitKind, VmParkedBytesReport, PARKED_FRAME_BUDGET_BYTES,
 };
 pub use snapshot::{
-    rebase_compact_frame_snapshot, restore_world, snapshot_world, VmCallStatus, VmChanSnapshot,
+    rebase_compact_frame_snapshot, restore_world, snapshot_world, validate_compact_frame_snapshot,
+    VmCallStatus, VmChanSnapshot,
     VmCompactColdSnapshot, VmCompactFrameSnapshot, VmCompactRefSnapshot, VmExecSnapshot,
     VmFrameSnapshot, VmLockGuardSnapshot, VmLockSnapshot, VmNetWaitArgsSnapshot,
     VmPendingStartSnapshot, VmSchedScopeSnapshot, VmSchedulerSnapshot, VmSlotArgsSnapshot,

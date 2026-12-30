@@ -30,9 +30,9 @@ use slime_replay::snapshot::{
     ExternalEffectKind, ExternalEffectRequest, FileOpenMode, GpuBufferFormat, GpuBufferSnapshot,
     HeapObject, HeapReloc, IdRemap, PortableChan, PortableColumn, PortableFrame,
     PortableLock, PortableScheduler, PortableSlotEntry, PortableTable, PortableTask,
-    PortableValue, ProgramSnapshot, RebindPolicy, RelocTarget, RuntimeCounters,
-    SnapshotCoordinator, SnapshotError, SnapshotHeader, TargetArch, FLAG_DELTA, FLAG_PORTABLE,
-    FLAG_SECRETS_SCRUBBED, SNAPSHOT_PAGE_SIZE,
+    PortableCompactFrame, PortableValue, ProgramSnapshot, RebindPolicy, RelocTarget,
+    RuntimeCounters, SnapshotCoordinator, SnapshotError, SnapshotHeader, TargetArch, FLAG_DELTA,
+    FLAG_PORTABLE, FLAG_SECRETS_SCRUBBED, MAX_SNAPSHOT_PAGES, SNAPSHOT_PAGE_SIZE,
 };
 use slime_vm::{NullCapabilities, Value, Vm, VmCallStatus};
 
@@ -960,4 +960,253 @@ fn rebase_rewrites_inline_compact_frame_refs_without_dangling_ids() {
         }
     }
     assert!(saved_bytes.is_some(), "expected a snapshot with parked saved_frames");
+}
+
+#[test]
+fn round2_review_regressions_all_ten_defects() {
+    // 1. rebind_effects swap & upward shift must rewrite effects AND relocations once (no double-rebase).
+    let mut swap_snap = sample_full_snapshot();
+    let h1 = LogicalHandle::new(1, 1).unwrap();
+    let h2 = LogicalHandle::new(1, 2).unwrap();
+    let h3 = LogicalHandle::new(1, 3).unwrap();
+    let e1 = swap_snap.effects[0].clone();
+    let mut e2 = e1.clone();
+    swap_snap.effects[0].logical_handle = h1;
+    swap_snap.effects[0].idempotency_key = "k1".to_owned();
+    e2.logical_handle = h2;
+    e2.idempotency_key = "k2".to_owned();
+    swap_snap.effects.push(e2);
+    swap_snap.heap.objects[0].relocations = vec![
+        HeapReloc {
+            byte_offset: 0,
+            target: RelocTarget::ExternalEffect(h1),
+        },
+        HeapReloc {
+            byte_offset: 8,
+            target: RelocTarget::ExternalEffect(h2),
+        },
+    ];
+    struct SwapRebinder(LogicalHandle, LogicalHandle);
+    impl CapabilityRebinder for SwapRebinder {
+        fn expected_epoch(&self) -> u64 {
+            7
+        }
+        fn rebind(&mut self, req: &ExternalEffectRequest) -> Result<LogicalHandle, SnapshotError> {
+            Ok(if req.idempotency_key == "k1" {
+                self.0
+            } else {
+                self.1
+            })
+        }
+    }
+    let (swapped, _) = rebind_effects(&swap_snap, &mut SwapRebinder(h2, h1)).unwrap();
+    assert_eq!(swapped.effects[0].logical_handle, h2);
+    assert_eq!(swapped.effects[1].logical_handle, h1);
+    assert_eq!(
+        swapped.heap.objects[0].relocations[0].target,
+        RelocTarget::ExternalEffect(h2)
+    );
+    assert_eq!(
+        swapped.heap.objects[0].relocations[1].target,
+        RelocTarget::ExternalEffect(h1)
+    );
+    let (shifted, _) = rebind_effects(&swap_snap, &mut SwapRebinder(h2, h3)).unwrap();
+    assert_eq!(shifted.effects[0].logical_handle, h2);
+    assert_eq!(shifted.effects[1].logical_handle, h3);
+
+    // 2. rebase rejects collision with surviving unmapped ID.
+    let mut bi = sample_full_snapshot();
+    bi.heap_cells.insert(1, PortableValue::U64(111));
+    bi.heap_cells.insert(2, PortableValue::U64(222));
+    let clash = IdRemap {
+        heap_allocs: BTreeMap::from([(1, 2)]),
+        ..Default::default()
+    };
+    assert!(matches!(bi.rebase(&clash), Err(SnapshotError::InvalidData(_))));
+
+    // 3. rebase remaps fat_cell_vtables keys alongside heap_cells.
+    let mut vt = sample_full_snapshot();
+    vt.heap_cells.insert(1, PortableValue::U64(7));
+    vt.fat_cell_vtables.insert(1, 42);
+    let vt_rebased = vt
+        .rebase(&IdRemap {
+            heap_allocs: BTreeMap::from([(1, 99)]),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(vt_rebased.fat_cell_vtables.get(&99), Some(&42));
+    assert!(!vt_rebased.fat_cell_vtables.contains_key(&1));
+
+    // 4. rebase preserves TableInstance::arena_id & HandleValue::table_id and updates next_arena_id.
+    let mut tbl = sample_full_snapshot();
+    tbl.tables[0].table_id = 1;
+    tbl.tables[0].arena_id = 7;
+    let handle_idx = tbl.globals.len();
+    tbl.globals.push(PortableValue::Handle {
+        table_id: 7,
+        slot: 0,
+        gen: 1,
+    });
+    let mut nested = tbl.tables[0].clone();
+    nested.table_id = 2;
+    nested.arena_id = 55;
+    tbl.globals.push(PortableValue::Table(nested));
+    let tbl_rebased = tbl
+        .rebase(&IdRemap {
+            tables: BTreeMap::from([(1, 10)]),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(tbl_rebased.tables[0].table_id, 10);
+    assert_eq!(tbl_rebased.tables[0].arena_id, 7);
+    assert!(matches!(
+        tbl_rebased.globals[handle_idx],
+        PortableValue::Handle { table_id: 7, .. }
+    ));
+    assert!(tbl_rebased.counters.next_arena_id > 55);
+
+    // 5. scrub_snapshot_secrets clears heap.content_sha256 so CowPageHeap::from_full_snapshot succeeds.
+    let mut sec = sample_full_snapshot();
+    sec.heap.dirty_pages[0].bytes[100..108].copy_from_slice(b"SECRET99");
+    scrub_snapshot_secrets(&mut sec, &[(0, vec![(100, 108)])], &[]);
+    assert!(sec.heap.content_sha256.is_none());
+    let _rebuilt = CowPageHeap::from_full_snapshot(&sec.heap).unwrap();
+
+    // 6. Unbounded zero-page allocation DoS (> MAX_SNAPSHOT_PAGES * SNAPSHOT_PAGE_SIZE) rejected.
+    let huge_bytes = (MAX_SNAPSHOT_PAGES as u64 + 1) * (SNAPSHOT_PAGE_SIZE as u64);
+    let mut huge_snap = sample_full_snapshot();
+    huge_snap.heap.total_bytes = huge_bytes;
+    huge_snap.heap.dirty_pages.clear();
+    assert!(matches!(
+        huge_snap.validate(),
+        Err(SnapshotError::LimitExceeded(_))
+    ));
+    let huge_gpu = GpuBufferSnapshot {
+        buffer_id: 1,
+        element_count: huge_bytes / 4,
+        stride_bytes: 4,
+        format: GpuBufferFormat::U32,
+        usage_flags: 1,
+        total_bytes: huge_bytes,
+        math_mode: None,
+        page_size: SNAPSHOT_PAGE_SIZE as u32,
+        base_snapshot_id: 0,
+        dirty_pages: vec![],
+        content_sha256: None,
+    };
+    assert!(matches!(
+        huge_gpu.materialize(),
+        Err(SnapshotError::LimitExceeded(_))
+    ));
+
+    // 7. Corrupt saved_frames.bytes rejected without panicking in validate, decode, and rebase.
+    let mut bad_cf = sample_full_snapshot();
+    bad_cf
+        .scheduler
+        .as_mut()
+        .unwrap()
+        .tasks
+        .get_mut(&1)
+        .unwrap()
+        .saved_frames = Some(PortableCompactFrame {
+        frame_count: 1,
+        bytes: vec![0xff, 0x01],
+        cold: None,
+    });
+    assert!(matches!(bad_cf.validate(), Err(SnapshotError::InvalidData(_))));
+    assert!(matches!(
+        bad_cf.rebase(&IdRemap::default()),
+        Err(SnapshotError::InvalidData(_))
+    ));
+
+    // 8. base_snapshot_id & capability_epoch enforced on full snapshots and delta merges.
+    let mut full_bad_base = sample_full_snapshot();
+    full_bad_base.heap.base_snapshot_id = 42;
+    assert!(matches!(
+        full_bad_base.validate(),
+        Err(SnapshotError::BaseMismatch(_))
+    ));
+    let base = sample_full_snapshot();
+    let mut delta_bad_heap = base.clone();
+    delta_bad_heap.header.snapshot_id = 2;
+    delta_bad_heap.header.parent_snapshot_id = 1;
+    delta_bad_heap.header.flags |= FLAG_DELTA;
+    delta_bad_heap.heap.base_snapshot_id = 999;
+    delta_bad_heap.heap.content_sha256 = None;
+    assert!(matches!(
+        apply_delta_snapshot(&base, &delta_bad_heap),
+        Err(SnapshotError::BaseMismatch(_))
+    ));
+    let mut delta_bad_epoch = base.clone();
+    delta_bad_epoch.header.snapshot_id = 2;
+    delta_bad_epoch.header.parent_snapshot_id = 1;
+    delta_bad_epoch.header.flags |= FLAG_DELTA;
+    delta_bad_epoch.header.capability_epoch = 99;
+    delta_bad_epoch.heap.base_snapshot_id = 1;
+    delta_bad_epoch.heap.content_sha256 = None;
+    assert!(matches!(
+        apply_delta_snapshot(&base, &delta_bad_epoch),
+        Err(SnapshotError::EpochMismatch { .. })
+    ));
+    let mut delta_bad_gpu = base.clone();
+    delta_bad_gpu.header.snapshot_id = 2;
+    delta_bad_gpu.header.parent_snapshot_id = 1;
+    delta_bad_gpu.header.flags |= FLAG_DELTA;
+    delta_bad_gpu.heap.base_snapshot_id = 1;
+    delta_bad_gpu.heap.content_sha256 = None;
+    delta_bad_gpu.gpu_buffers[0].base_snapshot_id = 999;
+    assert!(matches!(
+        apply_delta_snapshot(&base, &delta_bad_gpu),
+        Err(SnapshotError::BaseMismatch(_))
+    ));
+
+    // 9. TaskFrame u64->u32 truncation & empty-tables dangling TableHandle rejected.
+    let mut trunc_tf = sample_full_snapshot();
+    trunc_tf.heap.objects[0].relocations.push(HeapReloc {
+        byte_offset: 48,
+        target: RelocTarget::TaskFrame {
+            task_id: (1u64 << 32) | 1,
+            frame: 0,
+            local: 0,
+        },
+    });
+    assert!(matches!(
+        trunc_tf.validate(),
+        Err(SnapshotError::DanglingReference(_))
+    ));
+    let mut empty_tbl = sample_full_snapshot();
+    empty_tbl.tables.clear();
+    empty_tbl.heap.objects[0].relocations = vec![HeapReloc {
+        byte_offset: 48,
+        target: RelocTarget::TableHandle {
+            table_id: 999,
+            slot: 0,
+            gen: 1,
+        },
+    }];
+    assert!(matches!(
+        empty_tbl.validate(),
+        Err(SnapshotError::DanglingReference(_))
+    ));
+
+    // Minor checks: HttpRequest NUL/empty rejection & chans/locks checked with scheduler=None.
+    let mut bad_http = sample_full_snapshot();
+    bad_http.effects[0].kind = ExternalEffectKind::HttpRequest {
+        method: "GET\0".to_owned(),
+        target: "/ok".to_owned(),
+        request_id: 1,
+        headers_sha256: [0; 32],
+    };
+    assert!(matches!(
+        bad_http.validate(),
+        Err(SnapshotError::RawHandleForbidden(_))
+    ));
+    let mut orphan_waiter = sample_full_snapshot();
+    orphan_waiter.scheduler = None;
+    orphan_waiter.heap.objects[0].relocations.clear();
+    orphan_waiter.chans.get_mut(&5).unwrap().recv_waiters.push(1);
+    assert!(matches!(
+        orphan_waiter.validate(),
+        Err(SnapshotError::DanglingReference(_))
+    ));
 }

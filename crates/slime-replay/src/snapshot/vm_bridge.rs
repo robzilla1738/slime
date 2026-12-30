@@ -249,16 +249,26 @@ pub fn restore_vm<'m>(
             .task_scopes
             .iter()
             .map(|(&k, sc)| {
-                (
+                let limit = sc
+                    .limit
+                    .map(usize::try_from)
+                    .transpose()
+                    .map_err(|_| SnapshotError::LimitExceeded(format!("task_scope {k} limit exceeds usize")))?;
+                let running_limit = sc
+                    .running_limit
+                    .map(usize::try_from)
+                    .transpose()
+                    .map_err(|_| SnapshotError::LimitExceeded(format!("task_scope {k} running_limit exceeds usize")))?;
+                Ok((
                     k,
                     VmTaskScopeSnapshot {
-                        limit: sc.limit.and_then(|n| usize::try_from(n).ok()),
-                        running_limit: sc.running_limit.and_then(|n| usize::try_from(n).ok()),
+                        limit,
+                        running_limit,
                         failed: sc.failed,
                     },
-                )
+                ))
             })
-            .collect(),
+            .collect::<Result<_, SnapshotError>>()?,
         scheduler: snap.scheduler.as_ref().map(p_to_sched).transpose()?,
         virtual_now_ns: snap.counters.virtual_now_ns,
         next_sync_id: snap.counters.next_sync_id,
@@ -298,13 +308,8 @@ pub fn decode_and_restore_vm<'m>(
     Ok((vm, snap, ra, qe))
 }
 
-/// Rewrites inline `RefTarget::{Heap, Temp, Shared}` and `Table` handle IDs inside an S04
-/// `PortableCompactFrame` by delegating to `slime_vm::rebase_compact_frame_snapshot`.
-pub(crate) fn rebase_compact_frame(
-    cf: &PortableCompactFrame,
-    remap: &crate::snapshot::state::IdRemap,
-) -> Result<PortableCompactFrame, SnapshotError> {
-    let vm_cf = VmCompactFrameSnapshot {
+fn p_to_vm_compact(cf: &PortableCompactFrame) -> Result<VmCompactFrameSnapshot, SnapshotError> {
+    Ok(VmCompactFrameSnapshot {
         frame_count: cf.frame_count,
         bytes: cf.bytes.clone(),
         cold: match &cf.cold {
@@ -314,14 +319,30 @@ pub(crate) fn rebase_compact_frame(
             }),
             None => None,
         },
-    };
+    })
+}
+
+/// Validates an S04 `PortableCompactFrame` without panicking.
+pub(crate) fn validate_compact_frame(cf: &PortableCompactFrame) -> Result<(), SnapshotError> {
+    let vm_cf = p_to_vm_compact(cf)?;
+    slime_vm::validate_compact_frame_snapshot(&vm_cf).map_err(SnapshotError::InvalidData)
+}
+
+/// Rewrites inline `RefTarget::{Heap, Temp, Shared}` IDs inside an S04
+/// `PortableCompactFrame` by delegating to `slime_vm::rebase_compact_frame_snapshot`.
+pub(crate) fn rebase_compact_frame(
+    cf: &PortableCompactFrame,
+    remap: &crate::snapshot::state::IdRemap,
+) -> Result<PortableCompactFrame, SnapshotError> {
+    let vm_cf = p_to_vm_compact(cf)?;
     let re = slime_vm::rebase_compact_frame_snapshot(
         &vm_cf,
         &remap.heap_allocs,
         &remap.temps,
         &remap.shared,
         &remap.tables,
-    );
+    )
+    .map_err(SnapshotError::InvalidData)?;
     Ok(PortableCompactFrame {
         frame_count: re.frame_count,
         bytes: re.bytes,
@@ -1154,12 +1175,22 @@ fn p_to_sched(s: &PortableScheduler) -> Result<VmSchedulerSnapshot, SnapshotErro
         .scopes
         .iter()
         .map(|(&sid, sc)| {
-            (
+            let limit = sc
+                .limit
+                .map(usize::try_from)
+                .transpose()
+                .map_err(|_| SnapshotError::LimitExceeded(format!("sched scope {sid} limit exceeds usize")))?;
+            let running_limit = sc
+                .running_limit
+                .map(usize::try_from)
+                .transpose()
+                .map_err(|_| SnapshotError::LimitExceeded(format!("sched scope {sid} running_limit exceeds usize")))?;
+            Ok((
                 sid,
                 VmSchedScopeSnapshot {
                     owner_task: sc.owner_task,
-                    limit: sc.limit.and_then(|n| usize::try_from(n).ok()),
-                    running_limit: sc.running_limit.and_then(|n| usize::try_from(n).ok()),
+                    limit,
+                    running_limit,
                     live: sc.live as usize,
                     admitted: sc.admitted,
                     cancelled: sc.cancelled,
@@ -1170,9 +1201,9 @@ fn p_to_sched(s: &PortableScheduler) -> Result<VmSchedulerSnapshot, SnapshotErro
                     cleanups: sc.cleanups.iter().map(|&(t, f, c)| (t, FuncId(f), c)).collect(),
                     cleanups_run: sc.cleanups_run,
                 },
-            )
+            ))
         })
-        .collect();
+        .collect::<Result<_, SnapshotError>>()?;
     let timers = s
         .timers
         .iter()
