@@ -308,6 +308,28 @@
     "crates/slime-pkg/src/compile.rs",
     "crates/slime-pkg/src/iface.rs"
    ]
+  },
+  "S01": {
+   "agent": "s01-shepherd",
+   "branch": "v0.1.0/work/S01-define-task-semantics-once",
+   "since": "2026-12-30T06:00:49Z",
+   "until": "2026-12-30T18:00:49Z",
+   "writes": [
+    "crates/slime-check/src/checker/expr.rs",
+    "crates/slime-check/src/t12.rs",
+    "crates/slime-check/src/transfer.rs",
+    "crates/slime-check/tests/s01_task_semantics.rs",
+    "crates/slime-pkg/tests/s01_package_transfer.rs",
+    "crates/slime-tasks/src/lib.rs",
+    "crates/slime-tasks/src/reference.rs",
+    "crates/slime-tasks/src/scheduler.rs",
+    "crates/slime-tasks/src/transfer.rs",
+    "crates/slime-tasks/tests/s01_reference.rs",
+    "crates/slime-tasks/tests/s01_runtime.rs",
+    "crates/slime-tasks/tests/s01_transfer_matrix.rs",
+    "docs/v0.0.10-runtime.md",
+    "docs/v0.1.0/evidence/orders/S01/README.md"
+   ]
   }
  },
  "held": {},
