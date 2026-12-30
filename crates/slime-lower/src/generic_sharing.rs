@@ -49,32 +49,29 @@ pub fn report_call_dispatch(module: &Module) -> DispatchReport {
     let mut report = DispatchReport::default();
     for func in &module.functions {
         for block in &func.blocks {
-            match &block.terminator {
-                Terminator::Call { callee, .. } => {
-                    let (kind, callee_name, target_func) = match callee {
-                        Operand::FuncRef(fid) => {
-                            let target = &module.functions[fid.index()];
-                            if matches!(target.intrinsic, Some(MirIntrinsic::FatPtrCall { .. })) {
-                                (CallDispatchKind::Indirect, target.name.clone(), Some(*fid))
-                            } else {
-                                (CallDispatchKind::Direct, target.name.clone(), Some(*fid))
-                            }
+            if let Terminator::Call { callee, .. } = &block.terminator {
+                let (kind, callee_name, target_func) = match callee {
+                    Operand::FuncRef(fid) => {
+                        let target = &module.functions[fid.index()];
+                        if matches!(target.intrinsic, Some(MirIntrinsic::FatPtrCall { .. })) {
+                            (CallDispatchKind::Indirect, target.name.clone(), Some(*fid))
+                        } else {
+                            (CallDispatchKind::Direct, target.name.clone(), Some(*fid))
                         }
-                        _ => (CallDispatchKind::Indirect, "<indirect>".to_owned(), None),
-                    };
-                    match kind {
-                        CallDispatchKind::Direct => report.direct_count += 1,
-                        CallDispatchKind::Indirect => report.indirect_count += 1,
                     }
-                    report.sites.push(CallDispatchSite {
-                        caller: func.name.clone(),
-                        block: block.id.0,
-                        callee_name,
-                        target_func,
-                        kind,
-                    });
+                    _ => (CallDispatchKind::Indirect, "<indirect>".to_owned(), None),
+                };
+                match kind {
+                    CallDispatchKind::Direct => report.direct_count += 1,
+                    CallDispatchKind::Indirect => report.indirect_count += 1,
                 }
-                _ => {}
+                report.sites.push(CallDispatchSite {
+                    caller: func.name.clone(),
+                    block: block.id.0,
+                    callee_name,
+                    target_func,
+                    kind,
+                });
             }
         }
     }

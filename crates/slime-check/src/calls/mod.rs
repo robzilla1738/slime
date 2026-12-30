@@ -136,6 +136,9 @@ impl Checker<'_> {
                 if !g_vars.is_empty() {
                     self.generic_path(call_id, *def_id, call_span, g_vars, segments);
                 }
+                if let Some(bounds) = self.hir.fns.get(def_id).and_then(|f| f.opaque_ret_bounds.as_ref()) {
+                    self.opaque_exprs.insert(call_id, bounds.clone());
+                }
                 return ret;
             }
         }

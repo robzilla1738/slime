@@ -183,6 +183,7 @@ impl Checker<'_> {
         self.temp_row_view_ids.clear();
         self.mut_access_exprs.clear();
         self.move_access_exprs.clear();
+        self.opaque_locals.clear();
         for p in &t.params {
             let ty = self.lower_hir_type(&p.ty);
             let mut visited = HashSet::new();
@@ -354,6 +355,7 @@ impl Checker<'_> {
         self.temp_row_view_ids.clear();
         self.mut_access_exprs.clear();
         self.move_access_exprs.clear();
+        self.opaque_locals.clear();
 
         let saved_moved = self.moved_locals.clone();
         let saved_views = self.borrowed_views.clone();
@@ -602,6 +604,11 @@ impl Checker<'_> {
                     self.record_move(init, &final_ty);
                 }
                 self.bind_pattern(pattern, &final_ty);
+                if let HirPatternKind::Binding { local, subpattern: None, .. } = &pattern.kind {
+                    if let Some(bounds) = self.opaque_exprs.get(&init.id).cloned() {
+                        self.opaque_locals.insert(*local, bounds);
+                    }
+                }
                 if else_branch.is_none()
                     && !matches!(pattern.kind, HirPatternKind::Binding { subpattern: None, .. } | HirPatternKind::Wildcard)
                     && !crate::exhaust::is_irrefutable(self.hir, &self.tctx.zonk(&final_ty, true),

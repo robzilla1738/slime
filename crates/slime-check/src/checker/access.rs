@@ -90,6 +90,9 @@ impl Checker<'_> {
                         self.diagnostics.push(diag);
                     }
                 }
+                if let Some(bounds) = self.opaque_locals.get(lid).cloned() {
+                    self.opaque_exprs.insert(id, bounds);
+                }
                 self.local_types.get(lid).cloned().unwrap_or(Ty::Error)
             }
             Resolution::Def(def_id) => {
@@ -437,6 +440,17 @@ impl Checker<'_> {
 
     pub(crate) fn check_field_access(&mut self, base: &HirExpr, field: &str, field_span: Span) -> Ty {
         let base_ty = self.check_expr(base, None);
+        if let Some(bounds) = self.opaque_exprs.get(&base.id) {
+            let names = bounds.iter().map(|(_, n, _)| n.as_str()).collect::<Vec<_>>().join(" + ");
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "cannot access field `{field}` on opaque return type `impl {names}`"
+                ))
+                .with_code("E0306")
+                .with_primary(field_span, "concrete fields of `impl Trait` are hidden from callers"),
+            );
+            return Ty::Error;
+        }
         let resolved = self.tctx.resolve(&base_ty);
         let (resolved, view_mutability) = match resolved {
             Ty::View(inner) => (self.tctx.resolve(&inner), Some(false)),

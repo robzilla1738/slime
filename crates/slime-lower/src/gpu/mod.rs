@@ -159,6 +159,8 @@ pub fn gpu_diagnostic(err: slime_gpu::GpuError, fallback: Option<Span>) -> Diagn
     diagnostic
 }
 
+type GenericGpuKey = (DefId, Vec<String>, Vec<(usize, GpuGlobalId)>);
+
 struct GpuLowerer<'a> {
     hir: &'a HirModule,
     check: &'a CheckResult,
@@ -166,7 +168,7 @@ struct GpuLowerer<'a> {
     struct_map: HashMap<DefId, GpuStructId>,
     func_map: HashMap<DefId, GpuFuncId>,
     storage_func_map: HashMap<(DefId, Vec<(usize, GpuGlobalId)>), GpuFuncId>,
-    generic_func_map: HashMap<(DefId, Vec<String>, Vec<(usize, GpuGlobalId)>), GpuFuncId>,
+    generic_func_map: HashMap<GenericGpuKey, GpuFuncId>,
     type_args: Vec<Ty>,
     global_by_param: HashMap<LocalId, GpuGlobalId>,
     diagnostics: Vec<Diagnostic>,

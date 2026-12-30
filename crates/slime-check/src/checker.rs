@@ -430,6 +430,8 @@ struct Checker<'a> {
     reflected_types: HashMap<LocalId, Ty>,
     extern_lends: HashMap<(HirId, usize), ExternLend>,
     opaque_returns: HashMap<DefId, Ty>,
+    opaque_exprs: HashMap<HirId, Vec<(Option<DefId>, String, Span)>>,
+    opaque_locals: HashMap<LocalId, Vec<(Option<DefId>, String, Span)>>,
 }
 
 
@@ -511,6 +513,8 @@ impl<'a> Checker<'a> {
             reflected_types: HashMap::new(),
             extern_lends: HashMap::new(),
             opaque_returns: HashMap::new(),
+            opaque_exprs: HashMap::new(),
+            opaque_locals: HashMap::new(),
         }
     }
     pub(crate) fn finish(self) -> CheckResult {

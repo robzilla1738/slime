@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use slime_check::PointerWidth;
@@ -13,13 +14,16 @@ use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptL
 use slime_lower::{compile_source_for_target, lower_to_gpu, lower_to_mir_with_sharing, verify_mir, BuildProfile};
 use slime_vm::{Value, Vm};
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn unique_tmp(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "slime_l04_rt_{label}_{}_{nanos}",
+        "slime_l04_rt_{label}_{}_{nanos}_{seq}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("mkdir");
@@ -233,4 +237,22 @@ fn bad(x: i32) -> impl Val { NoImpl { x: x } }
         errs.iter().any(|d| d.code.is_some_and(|c| c.as_str() == "E0318")),
         "expected E0318 for -> impl Val missing bound, got {errs:?}"
     );
+}
+
+#[test]
+fn opaque_impl_trait_reverse_order_lowers_statically_on_all_backends() {
+    let src = r#"
+trait BaseVal { fn base(self) -> i32 }
+trait ReadVal: BaseVal { fn get(self) -> i32 }
+@export
+pub fn main() -> i32 {
+    let x = make(7i32)
+    x.get() + x.base()
+}
+@copy struct One { v: i32 }
+impl BaseVal for One { fn base(self) -> i32 { self.v + 1i32 } }
+impl ReadVal for One { fn get(self) -> i32 { self.v } }
+fn make(v: i32) -> impl ReadVal { One { v: v } }
+"#;
+    assert_all_cpu_backends_i32("opaque_reverse_order", src, 15);
 }

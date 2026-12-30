@@ -10,11 +10,13 @@ use slime_hir::{DefId, HirGenericParam, HirImpl, HirModule, HirTrait, HirType, H
 use crate::checker::{resolve_hir_type, t10, t12, Checker};
 use crate::ty::{subst_ty, InferKind, Ty, TypeCtx};
 
+type ActiveBounds = HashMap<u32, Vec<(Option<DefId>, String, Span)>>;
+
 /// Instantiates an `impl` block's generic params with fresh disjoint inference variables.
 fn freshen_impl(
     tctx: &mut TypeCtx,
     generics: &[HirGenericParam],
-) -> (Vec<Ty>, HashMap<u32, Vec<(Option<DefId>, String, Span)>>) {
+) -> (Vec<Ty>, ActiveBounds) {
     let mut args = Vec::with_capacity(generics.len());
     let mut bounds = HashMap::new();
     for gp in generics {
@@ -118,7 +120,7 @@ pub(crate) fn find_matching_impl<'a>(
     ty: &Ty,
     trait_id: DefId,
     trait_args: &[Ty],
-    active_bounds: &HashMap<u32, Vec<(Option<DefId>, String, Span)>>,
+    active_bounds: &ActiveBounds,
 ) -> Option<(&'a HirImpl, Vec<Ty>)> {
     let mut visited = HashSet::new();
     find_impl_inner(hir, ty, trait_id, trait_args, active_bounds, &mut visited, 0)
@@ -129,7 +131,7 @@ fn find_impl_inner<'a>(
     ty: &Ty,
     trait_id: DefId,
     trait_args: &[Ty],
-    active_bounds: &HashMap<u32, Vec<(Option<DefId>, String, Span)>>,
+    active_bounds: &ActiveBounds,
     visited: &mut HashSet<(DefId, String)>,
     depth: usize,
 ) -> Option<(&'a HirImpl, Vec<Ty>)> {
@@ -217,7 +219,7 @@ pub(crate) fn type_satisfies_bound(
     ty: &Ty,
     trait_id: Option<DefId>,
     trait_name: &str,
-    active_bounds: &HashMap<u32, Vec<(Option<DefId>, String, Span)>>,
+    active_bounds: &ActiveBounds,
 ) -> bool {
     let mut visited = HashSet::new();
     type_satisfies_bound_inner(hir, ty, trait_id, trait_name, active_bounds, &mut visited, 0)
@@ -228,7 +230,7 @@ fn type_satisfies_bound_inner(
     ty: &Ty,
     trait_id: Option<DefId>,
     trait_name: &str,
-    active_bounds: &HashMap<u32, Vec<(Option<DefId>, String, Span)>>,
+    active_bounds: &ActiveBounds,
     visited: &mut HashSet<(DefId, String)>,
     depth: usize,
 ) -> bool {
@@ -339,7 +341,7 @@ pub(crate) fn resolve_trait_method_impl(
     ty: &Ty,
     trait_id: DefId,
     method: &str,
-    active_bounds: &HashMap<u32, Vec<(Option<DefId>, String, Span)>>,
+    active_bounds: &ActiveBounds,
 ) -> Option<(DefId, Vec<Ty>)> {
     let (imp, impl_args) = find_matching_impl(hir, ty, trait_id, &[], active_bounds)?;
     for &mid in &imp.methods {
@@ -368,7 +370,7 @@ pub(crate) fn resolve_assoc_type(
     trait_id: DefId,
     name: &str,
     gat_args: &[Ty],
-    active_bounds: &HashMap<u32, Vec<(Option<DefId>, String, Span)>>,
+    active_bounds: &ActiveBounds,
 ) -> Option<Ty> {
     if let Some((imp, impl_args)) = find_matching_impl(hir, ty, trait_id, &[], active_bounds) {
         if let Some(assoc) = imp.assoc_types.iter().find(|a| a.name == name) {
@@ -394,7 +396,7 @@ pub(crate) fn resolve_assoc_const(
     ty: &Ty,
     trait_id: DefId,
     name: &str,
-    active_bounds: &HashMap<u32, Vec<(Option<DefId>, String, Span)>>,
+    active_bounds: &ActiveBounds,
 ) -> Option<(Ty, Option<i128>)> {
     if let Some((imp, impl_args)) = find_matching_impl(hir, ty, trait_id, &[], active_bounds) {
         if let Some(ac) = imp.assoc_consts.iter().find(|c| c.name == name) {
@@ -455,7 +457,7 @@ fn validate_impl_against_trait(
 ) {
     let target_ty = resolve_hir_type(hir, &imp.target);
     let target_name = target_ty.display(hir);
-    let mut active_bounds: HashMap<u32, Vec<(Option<DefId>, String, Span)>> = HashMap::new();
+    let mut active_bounds: ActiveBounds = HashMap::new();
     for gp in &imp.generics {
         let bs = gp
             .bounds

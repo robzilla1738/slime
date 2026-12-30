@@ -6,6 +6,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use slime_check::PointerWidth;
@@ -18,13 +19,16 @@ use slime_lower::{
 use slime_mir::MirIntrinsic;
 use slime_vm::{Value, Vm};
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn unique_tmp(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "slime_l04_{label}_{}_{nanos}",
+        "slime_l04_{label}_{}_{nanos}_{seq}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("mkdir");

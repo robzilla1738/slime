@@ -483,4 +483,48 @@ impl A for S { fn a(self) -> i32 { 1 } }
 impl B for S { fn b(self) -> i32 { 2 } }
 pub fn bad() -> i32 { S.K }
 "#, Some("E0317"));
+
+    // Opaque `-> impl Trait` hides concrete fields (direct call and local binding)
+    assert_refuse("opaque_return_hides_field_direct", r#"
+trait ReadVal { fn get(self) -> i32 }
+struct One { v: i32 }
+impl ReadVal for One { fn get(self) -> i32 { self.v } }
+fn make(v: i32) -> impl ReadVal { One { v: v } }
+pub fn bad() -> i32 { make(1).v }
+"#, Some("E0306"));
+
+    assert_refuse("opaque_return_hides_field_local", r#"
+trait ReadVal { fn get(self) -> i32 }
+struct One { v: i32 }
+impl ReadVal for One { fn get(self) -> i32 { self.v } }
+fn make(v: i32) -> impl ReadVal { One { v: v } }
+pub fn bad() -> i32 {
+    let x = make(1)
+    x.v
+}
+"#, Some("E0306"));
+
+    // Opaque `-> impl Trait` hides inherent methods outside declared trait bounds
+    assert_refuse("opaque_return_hides_inherent_method", r#"
+trait ReadVal { fn get(self) -> i32 }
+struct One { v: i32 }
+impl One { fn secret(self) -> i32 { self.v } }
+impl ReadVal for One { fn get(self) -> i32 { self.v } }
+fn make(v: i32) -> impl ReadVal { One { v: v } }
+pub fn bad() -> i32 { make(1).secret() }
+"#, Some("E0310"));
+
+    // Opaque `-> impl Trait` exposes trait methods even when caller precedes producer
+    assert_accept("opaque_return_trait_method_reverse_order", r#"
+trait BaseVal { fn base(self) -> i32 }
+trait ReadVal: BaseVal { fn get(self) -> i32 }
+pub fn call_first() -> i32 {
+    let x = make(7)
+    x.get() + x.base()
+}
+struct One { v: i32 }
+impl BaseVal for One { fn base(self) -> i32 { self.v + 1 } }
+impl ReadVal for One { fn get(self) -> i32 { self.v } }
+fn make(v: i32) -> impl ReadVal { One { v: v } }
+"#);
 }

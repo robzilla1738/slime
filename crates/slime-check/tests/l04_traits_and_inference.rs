@@ -88,8 +88,8 @@ impl Score for Player { fn score(self) -> i32 { self.v + 1 } }
         .iter()
         .find(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0316"))
         .unwrap_or_else(|| panic!("expected E0316 for duplicate impl, got {diags:?}"));
-    let first_impl = src.find("impl Score for Player").unwrap() as u32;
-    let second_impl = src.rfind("impl Score for Player").unwrap() as u32;
+    let first_impl = src.find("impl Score for Player").expect("first impl span") as u32;
+    let second_impl = src.rfind("impl Score for Player").expect("second impl span") as u32;
     assert!(ambig.labels.len() >= 2, "expected both impl spans in labels: {ambig:?}");
     let starts: Vec<u32> = ambig.labels.iter().map(|l| l.span.start).collect();
     assert!(
@@ -113,8 +113,8 @@ impl Ext for Item { fn ext(self) -> i32 { self.v + 2 } }
         .iter()
         .find(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0316"))
         .unwrap_or_else(|| panic!("expected E0316 for overlapping blanket impl, got {diags:?}"));
-    let first = src.find("impl<T: Base> Ext for T").unwrap() as u32;
-    let second = src.find("impl Ext for Item").unwrap() as u32;
+    let first = src.find("impl<T: Base> Ext for T").expect("blanket impl span") as u32;
+    let second = src.find("impl Ext for Item").expect("concrete impl span") as u32;
     let starts: Vec<u32> = ambig.labels.iter().map(|l| l.span.start).collect();
     assert!(
         starts.contains(&first) && starts.contains(&second),
