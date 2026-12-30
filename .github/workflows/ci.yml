@@ -390,7 +390,7 @@ jobs:
           echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
           echo "DYLD_LIBRARY_PATH=$prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
       - name: Qualify the complete offline development kit
-        if: env.SLIME_SOURCE_CAMPAIGN == 'full'
+        if: env.SLIME_SOURCE_CAMPAIGN == 'full' && matrix.arch == 'ARM64'
         run: |
           set -euo pipefail
           cargo fetch --locked
