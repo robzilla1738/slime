@@ -3,23 +3,101 @@
 //! Dense indices never escape to source code as public handles.
 use super::super::*;
 
-pub(crate) fn emit(out: &mut String, m: &Module, id: u32, target: Target, bits: Option<u32>) {
+pub(crate) fn emit_convert(
+    out: &mut String,
+    next_tmp: &mut impl FnMut() -> String,
+    m: &Module,
+    val: &str,
+    ty: &Type,
+    shape: &NarrowShape,
+    load: bool,
+) -> String {
+    let wide = llvm_type(m, ty);
+    let packed = shaped_storage_type(m, ty, Some(shape));
+    if wide == packed {
+        return val.to_owned();
+    }
+    let (src, dst) = if load { (packed, wide) } else { (wide, packed) };
+    match (shape, ty) {
+        (NarrowShape::Bits(_) | NarrowShape::Array(_), Type::Array(elem, n)) => {
+            let Some(inner) = shape.elem_shape(elem) else {
+                return val.to_owned();
+            };
+            let mut array = "zeroinitializer".to_owned();
+            let item_ty = shaped_storage_type(m, elem, (!load).then_some(&inner));
+            for i in 0..*n {
+                let item = next_tmp();
+                let _ = writeln!(out, "  {item} = extractvalue {src} {val}, {i}");
+                let converted = emit_convert(out, next_tmp, m, &item, elem, &inner, load);
+                let next = next_tmp();
+                let _ = writeln!(out, "  {next} = insertvalue {dst} {array}, {item_ty} {converted}, {i}");
+                array = next;
+            }
+            array
+        }
+        (NarrowShape::Tuple(fields), Type::Tuple(elems)) => {
+            let mut tuple = "zeroinitializer".to_owned();
+            for (i, elem) in elems.iter().enumerate() {
+                let item = next_tmp();
+                let _ = writeln!(out, "  {item} = extractvalue {src} {val}, {i}");
+                let field_shape = fields.get(i).and_then(Option::as_ref);
+                let converted = match field_shape {
+                    Some(fs) => emit_convert(out, next_tmp, m, &item, elem, fs, load),
+                    None => item,
+                };
+                let item_ty = shaped_storage_type(m, elem, (!load).then_some(field_shape).flatten());
+                let next = next_tmp();
+                let _ = writeln!(out, "  {next} = insertvalue {dst} {tuple}, {item_ty} {converted}, {i}");
+                tuple = next;
+            }
+            tuple
+        }
+        _ => {
+            let result = next_tmp();
+            let op = if !load {
+                "trunc"
+            } else if ty.is_signed_int() {
+                "sext"
+            } else {
+                "zext"
+            };
+            let _ = writeln!(out, "  {result} = {op} {src} {val} to {dst}");
+            result
+        }
+    }
+}
+
+pub(crate) fn emit(out: &mut String, m: &Module, id: u32, target: Target, shape: Option<&NarrowShape>) {
     let ty = &m.table_types[id as usize].elem_ty;
-    let bits = bits.filter(|_| target == Target::Native);
+    let shape = shape.filter(|_| target == Target::Native);
     let row = llvm_type(m, ty);
-    let stored = storage_type(m, ty, bits);
-    let raw_size = storage_layout(m, ty, target, bits).0;
+    let stored = shaped_storage_type(m, ty, shape);
+    let raw_size = shaped_storage_layout(m, ty, target, shape).0;
     let is_zst = raw_size == 0;
     let size = raw_size;
     let (pack, value, unpack) = if stored == row {
-        (String::new(), "%val", "ret ".to_owned() + &row + " %v")
+        (String::new(), "%val".to_owned(), format!("ret {row} %v"))
+    } else if let Some(shape) = shape {
+        let mut pack_ir = String::new();
+        let mut pack_id = 0usize;
+        let mut next_pack = || {
+            let n = pack_id;
+            pack_id += 1;
+            format!("%pk{n}")
+        };
+        let packed = emit_convert(&mut pack_ir, &mut next_pack, m, "%val", ty, shape, false);
+        let mut unpack_ir = String::new();
+        let mut unpack_id = 0usize;
+        let mut next_unpack = || {
+            let n = unpack_id;
+            unpack_id += 1;
+            format!("%up{n}")
+        };
+        let wide = emit_convert(&mut unpack_ir, &mut next_unpack, m, "%v", ty, shape, true);
+        let _ = write!(unpack_ir, "  ret {row} {wide}");
+        (pack_ir.trim_end().to_owned(), packed, unpack_ir.trim_start().to_owned())
     } else {
-        let extend = if ty == &Type::I32 { "sext" } else { "zext" };
-        (
-            format!("%packed = trunc {row} %val to {stored}"),
-            "%packed",
-            format!("%wide = {extend} {stored} %v to {row}\n  ret {row} %wide"),
-        )
+        (String::new(), "%val".to_owned(), format!("ret {row} %v"))
     };
     if is_zst {
         let _ = writeln!(

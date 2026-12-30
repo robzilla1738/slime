@@ -26,7 +26,7 @@ fn repo_std_dir() -> PathBuf {
 
 #[test]
 fn all_std_modules_parse_format_roundtrip_and_type_check() {
-    assert_eq!(ALL_MODULES.len(), 54, "expected 54 std modules");
+    assert_eq!(ALL_MODULES.len(), 55, "expected 55 std modules");
     assert!(get_module("math").is_some());
     assert!(get_module("utf8").is_some());
     assert!(get_module("io").is_some());
@@ -48,7 +48,7 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
     assert!(get_module("graph").is_some());
     assert!(get_module("nonexistent").is_none());
 
-    assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 10);
+    assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 11);
     assert_eq!(modules_in_layer(StdLayer::Collections).count(), 24);
     assert_eq!(modules_in_layer(StdLayer::TextData).count(), 7);
     assert_eq!(modules_in_layer(StdLayer::Domain).count(), 4);
@@ -109,6 +109,7 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
             "serde.slime",
             "set.slime",
             "sim.slime",
+            "simd.slime",
             "slotmap.slime",
             "smallvec.slime",
             "sql.slime",
@@ -134,10 +135,10 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
     let mut failures = Vec::new();
     for (idx, m) in ALL_MODULES.iter().enumerate() {
         let mut sm = SourceMap::new();
-        let fid = sm.add_file(m.path, m.source);
+        let fid = sm.add_file(m.path, m.source());
 
         // 1. Parse with zero diagnostics.
-        let parsed = parse(fid, m.source);
+        let parsed = parse(fid, m.source());
         if !parsed.diagnostics.is_empty() {
             let rendered = render_diagnostics_human(
                 parsed.diagnostics.as_slice(),
@@ -257,7 +258,7 @@ fn freestanding_io_adversarial_vm_execution_zero_alloc() {
 
 fn check_io(width: PointerWidth) {
     let io = get_module("io").expect("io module");
-    let mir = compile_to_mir_for_target("std_io", io.source, BuildProfile::Dev, width).expect("io compiles to MIR");
+    let mir = compile_to_mir_for_target("std_io", io.source(), BuildProfile::Dev, width).expect("io compiles to MIR");
     let mut vm = Vm::new(&mir);
 
     // 1. Exact i64::MIN parse.
@@ -334,7 +335,7 @@ fn utf8_slice_validation_and_json_escape_vm_execution_zero_alloc() {
 
 fn check_utf8(width: PointerWidth) {
     let utf8 = get_module("utf8").expect("utf8 module");
-    let mir = compile_to_mir_for_target("std_utf8", utf8.source, BuildProfile::Dev, width).expect("utf8 compiles to MIR");
+    let mir = compile_to_mir_for_target("std_utf8", utf8.source(), BuildProfile::Dev, width).expect("utf8 compiles to MIR");
     let mut vm = Vm::new(&mir);
 
     // Valid mixed 1/2/3/4-byte UTF-8: "aé€😀" -> 4 scalars.
@@ -383,7 +384,7 @@ fn check_utf8(width: PointerWidth) {
 fn execute_all_bundled_tests() {
     let mut failures = Vec::new();
     for module in ALL_MODULES {
-        let parsed = parse(slime_diagnostics::FileId(0), module.source);
+        let parsed = parse(slime_diagnostics::FileId(0), module.source());
         assert!(!parsed.diagnostics.has_errors(), "parse {}", module.name);
         let hir = lower_std_module(ModuleId(0), module.name, &parsed.module);
         assert!(!hir.diagnostics.has_errors(), "lower {}", module.name);
@@ -391,7 +392,7 @@ fn execute_all_bundled_tests() {
         assert!(!checked.diagnostics.has_errors(), "check {}", module.name);
         let mir = lower_to_mir(module.name, &hir, &checked).expect("lower bundled module");
         let tests: Vec<_> = mir.functions.iter().filter(|f| f.name.starts_with("__test_")).collect();
-        let expected = module.source.lines().filter(|s| s.trim_start().starts_with("test \"")).count();
+        let expected = module.source().lines().filter(|s| s.trim_start().starts_with("test \"")).count();
         assert!(expected > 0, "no tests in {}", module.name);
         assert_eq!(tests.len(), expected, "missing tests in {}", module.name);
         for f in tests {
@@ -423,7 +424,7 @@ pub fn inline_only() -> i32 {
     removed + moved
 }
 "#;
-    let combined = format!("{}\n{src}", get_module("smallvec").expect("smallvec").source);
+    let combined = format!("{}\n{src}", get_module("smallvec").expect("smallvec").source());
     let mir = compile_to_mir_for_target("std_smallvec_inline", &combined, BuildProfile::Dev, PointerWidth::W64)
         .expect("smallvec compiles");
     let mut vm = Vm::new(&mir);

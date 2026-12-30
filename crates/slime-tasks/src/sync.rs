@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::frame::{EventHook, RuntimeEvent, TaskError, TaskId};
 
@@ -116,6 +116,56 @@ pub struct ChanStats {
 pub type TimerRegisterFn = Arc<dyn Fn(u64, Arc<dyn Fn(u64) + Send + Sync>) -> u64 + Send + Sync>;
 /// Timer cancellation callback invoked when a parked waiter resolves before its deadline.
 pub type TimerCancelFn = Arc<dyn Fn(u64) + Send + Sync>;
+
+/// Generation-counted condition variable shared by multi-channel `select` waiters.
+#[derive(Default)]
+pub struct SelectNotify {
+    gen: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl SelectNotify {
+    /// Allocate a fresh notification handle.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Read the current generation before probing channels so concurrent wakes are never lost.
+    pub fn version(&self) -> u64 {
+        *self.gen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Bump the generation and wake all waiters attached to this handle.
+    pub fn notify(&self) {
+        let mut g = self.gen.lock().unwrap_or_else(|e| e.into_inner());
+        *g = g.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    /// Block until generation advances past `seen` or `deadline_ns` expires.
+    /// Returns `true` when the deadline was reached.
+    pub fn wait_since(&self, seen: u64, deadline_ns: Option<u64>) -> bool {
+        let g = self.gen.lock().unwrap_or_else(|e| e.into_inner());
+        if *g != seen {
+            return false;
+        }
+        match deadline_ns {
+            None => {
+                drop(self.cv.wait(g));
+                false
+            }
+            Some(dl) => {
+                let now = monotonic_now_ns();
+                if now >= dl {
+                    return true;
+                }
+                let dur = std::time::Duration::from_nanos(dl - now);
+                let (_g, res) = self.cv.wait_timeout(g, dur).unwrap_or_else(|e| e.into_inner());
+                res.timed_out()
+            }
+        }
+    }
+}
 
 /// Optional deadline timer hooks bound to a [`crate::TaskPool`].
 #[derive(Clone)]
@@ -449,6 +499,8 @@ impl<T> WaitQueue<T> {
     }
 }
 
+type SelectWaiters = Vec<(u64, Arc<SelectNotify>)>;
+
 struct ChanState<T> {
     buf: VecDeque<T>,
     cap: usize,
@@ -470,6 +522,21 @@ struct ChanState<T> {
     recv_total: u64,
     rejected_full_total: u64,
     rejected_closed_total: u64,
+    /// Lazily allocated only while at least one multi-channel `select` waiter is attached.
+    select_waiters: Option<Box<SelectWaiters>>,
+}
+
+fn snapshot_select_waiters<T>(st: &ChanState<T>) -> Vec<Arc<SelectNotify>> {
+    match st.select_waiters.as_deref() {
+        Some(list) if !list.is_empty() => list.iter().map(|(_, n)| Arc::clone(n)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn notify_selects(waiters: Vec<Arc<SelectNotify>>) {
+    for n in waiters {
+        n.notify();
+    }
 }
 
 impl<T> ChanState<T> {
@@ -535,6 +602,7 @@ impl<T: Send + 'static> Chan<T> {
                 recv_total: 0,
                 rejected_full_total: 0,
                 rejected_closed_total: 0,
+                select_waiters: None,
             }),
             wake,
             wait_graph,
@@ -605,6 +673,41 @@ impl<T: Send + 'static> Chan<T> {
     /// Configured queue capacity (`0` for rendezvous channels).
     pub fn capacity(&self) -> usize {
         self.lock_state().cap
+    }
+
+    /// True if `close` has been called on this channel.
+    pub fn is_closed(&self) -> bool {
+        self.lock_state().closed
+    }
+
+    /// True if a sender is currently parked waiting for rendezvous handoff or buffer space.
+    pub fn has_send_waiter(&self) -> bool {
+        !self.lock_state().send_waiters.is_empty()
+    }
+
+    /// Register a `SelectNotify` woken on item arrival, removal, rendezvous arrival, or close.
+    pub fn attach_select_waiter(&self, token: u64, notify: Arc<SelectNotify>) {
+        let mut st = self.lock_state();
+        let list = st.select_waiters.get_or_insert_with(|| Box::new(Vec::new()));
+        if let Some(entry) = list.iter_mut().find(|(t, _)| *t == token) {
+            entry.1 = notify;
+        } else {
+            list.push((token, notify));
+        }
+    }
+
+    /// Remove a previously attached `SelectNotify` (releases heap storage when last waiter leaves).
+    pub fn detach_select_waiter(&self, token: u64) {
+        let mut st = self.lock_state();
+        let empty = if let Some(list) = st.select_waiters.as_mut() {
+            list.retain(|(t, _)| *t != token);
+            list.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            st.select_waiters = None;
+        }
     }
 
     /// Snapshot of queue length, waiter counts, peaks, and transfer counters.
@@ -697,6 +800,7 @@ impl<T: Send + 'static> Chan<T> {
         let mut cancel_tid = None;
         let mut wake_recv = None;
         let mut cancel_recv_tid = None;
+        let selects;
         {
             let mut st = self.lock_state();
             if let Some(v) = st.buf.pop_front() {
@@ -727,6 +831,7 @@ impl<T: Send + 'static> Chan<T> {
                 if let (Some(wg), Some((sid, _))) = (&self.wait_graph, sender_event) {
                     wg.clear_waiting(sid);
                 }
+                selects = snapshot_select_waiters(&st);
             } else if st.cap == 0 {
                 if let Some(sw) = Self::pop_next_send_waiter(&mut st) {
                     cancel_tid = sw.timer_id;
@@ -742,6 +847,7 @@ impl<T: Send + 'static> Chan<T> {
                         wg.clear_waiting(sw.task_id);
                     }
                     sender_event = Some((sw.task_id, sseq));
+                    selects = snapshot_select_waiters(&st);
                 } else if st.closed {
                     return RecvState::Closed;
                 } else {
@@ -775,6 +881,7 @@ impl<T: Send + 'static> Chan<T> {
         if let (Some(rid), Some(w)) = (wake_recv, &self.wake) {
             w(rid);
         }
+        notify_selects(selects);
         RecvState::Item(item)
     }
 
@@ -784,6 +891,7 @@ impl<T: Send + 'static> Chan<T> {
         let wake_recv: Option<TaskId>;
         let cancel_tid: Option<u64>;
         let seq: u64;
+        let selects;
         {
             let mut st = self.lock_state();
             if st.closed {
@@ -827,6 +935,7 @@ impl<T: Send + 'static> Chan<T> {
                     wake_recv = None;
                 }
             }
+            selects = snapshot_select_waiters(&st);
         }
         self.cancel_timer(cancel_tid);
         if let Some(h) = &self.hook {
@@ -839,6 +948,7 @@ impl<T: Send + 'static> Chan<T> {
         if let (Some(target), Some(w)) = (wake_recv, &self.wake) {
             w(target);
         }
+        notify_selects(selects);
         SendOwnedResult::Ok
     }
 
@@ -856,6 +966,7 @@ impl<T: Send + 'static> Chan<T> {
         let wake_recv: Option<TaskId>;
         let cancel_tid: Option<u64>;
         let seq: u64;
+        let selects;
         {
             let mut st = self.lock_state();
             if cancelled {
@@ -901,6 +1012,7 @@ impl<T: Send + 'static> Chan<T> {
                     }
                     st.note_send_waiters();
                     let need_timer = deadline_ns.is_some();
+                    let rdv_selects = snapshot_select_waiters(&st);
                     self.register_wait_cleanup(task_id);
                     drop(st);
                     if need_timer {
@@ -908,6 +1020,7 @@ impl<T: Send + 'static> Chan<T> {
                             self.attach_send_timer(task_id, tid);
                         }
                     }
+                    notify_selects(rdv_selects);
                     return SendWaitState::Pending;
                 }
             } else if st.buf.len() < st.cap {
@@ -957,6 +1070,7 @@ impl<T: Send + 'static> Chan<T> {
                 }
                 return SendWaitState::Pending;
             }
+            selects = snapshot_select_waiters(&st);
         }
         self.cancel_timer(cancel_tid);
         if let Some(h) = &self.hook {
@@ -969,6 +1083,7 @@ impl<T: Send + 'static> Chan<T> {
         if let (Some(target), Some(w)) = (wake_recv, &self.wake) {
             w(target);
         }
+        notify_selects(selects);
         SendWaitState::Ok
     }
 
@@ -1016,6 +1131,7 @@ impl<T: Send + 'static> Chan<T> {
         let mut cancel_tid = None;
         let mut wake_recv = None;
         let mut wake_recv_cancel = None;
+        let selects;
         {
             let mut st = self.lock_state();
             // Expiry already unlinked the waiter and cleared its wait edge.
@@ -1072,6 +1188,7 @@ impl<T: Send + 'static> Chan<T> {
                         wg.clear_waiting(sid);
                     }
                 }
+                selects = snapshot_select_waiters(&st);
             } else if st.cap == 0 && !st.send_waiters.is_empty() {
                 let sw = Self::pop_next_send_waiter(&mut st).expect("checked non-empty");
                 cancel_tid = sw.timer_id;
@@ -1088,6 +1205,7 @@ impl<T: Send + 'static> Chan<T> {
                     wg.clear_waiting(sw.task_id);
                 }
                 sender_event = Some((sw.task_id, sseq));
+                selects = snapshot_select_waiters(&st);
             } else if st.closed {
                 if let Some(wg) = &self.wait_graph {
                     wg.clear_waiting(task_id);
@@ -1158,6 +1276,7 @@ impl<T: Send + 'static> Chan<T> {
         if let (Some(rid), Some(w)) = (wake_recv, &self.wake) {
             w(rid);
         }
+        notify_selects(selects);
         (RecvWaitState::Item(item), seq)
     }
 
@@ -1372,6 +1491,7 @@ impl<T: Send + 'static> Chan<T> {
     /// Buffered items remain available until drained.
     pub fn close(&self, by_task: Option<TaskId>) {
         let (senders, receivers, seq);
+        let selects;
         let mut cancel_timers = Vec::new();
         {
             let mut st = self.lock_state();
@@ -1406,6 +1526,7 @@ impl<T: Send + 'static> Chan<T> {
                     wg.clear_waiting(id);
                 }
             }
+            selects = snapshot_select_waiters(&st);
         }
         for tid in cancel_timers {
             self.cancel_timer(Some(tid));
@@ -1422,6 +1543,7 @@ impl<T: Send + 'static> Chan<T> {
                 w(id);
             }
         }
+        notify_selects(selects);
     }
 
     /// Current buffered item count.

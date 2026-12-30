@@ -21,13 +21,13 @@ fn source_no_tests_preserves_ast_bytes_and_spans_for_all_std_modules() {
                 module.path
             );
             assert!(
-                (end as usize) <= module.source.len(),
+                (end as usize) <= module.source().len(),
                 "{}: test range {start}..{end} out of bounds",
                 module.path
             );
             assert!(
-                module.source.is_char_boundary(start as usize)
-                    && module.source.is_char_boundary(end as usize),
+                module.source().is_char_boundary(start as usize)
+                    && module.source().is_char_boundary(end as usize),
                 "{}: test range {start}..{end} splits UTF-8",
                 module.path
             );
@@ -37,13 +37,13 @@ fn source_no_tests_preserves_ast_bytes_and_spans_for_all_std_modules() {
         let stripped_src = module.source_no_tests();
         assert_eq!(
             stripped_src.len(),
-            module.source.len(),
+            module.source().len(),
             "{}: byte length mismatch",
             module.path
         );
 
         let orig_newlines: Vec<(usize, u8)> = module
-            .source
+            .source()
             .bytes()
             .enumerate()
             .filter(|&(_, b)| b == b'\n' || b == b'\r')
@@ -60,9 +60,9 @@ fn source_no_tests_preserves_ast_bytes_and_spans_for_all_std_modules() {
         );
 
         let mut sources = SourceMap::new();
-        let file = sources.add_file(module.path, module.source);
+        let file = sources.add_file(module.path, module.source());
 
-        let full = parse_with_edition(file, module.source, module.edition);
+        let full = parse_with_edition(file, module.source(), module.edition);
         assert!(
             !full.diagnostics.has_errors(),
             "{}: full parse failed: {:?}",
@@ -130,7 +130,7 @@ fn source_no_tests_preserves_ast_bytes_and_spans_for_all_std_modules() {
 
     for name in ["utf8", "str", "http"] {
         let module = get_module(name).expect("module exists");
-        let orig_non_ws = module.source.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+        let orig_non_ws = module.source().bytes().filter(|b| !b.is_ascii_whitespace()).count();
         let stripped_non_ws = module
             .source_no_tests()
             .bytes()
@@ -145,15 +145,15 @@ fn source_no_tests_preserves_ast_bytes_and_spans_for_all_std_modules() {
 
 #[test]
 fn empty_test_ranges_borrows_source_without_allocating() {
-    let module = StdModule {
-        name: "empty",
-        path: "std/empty.slime",
-        layer: StdLayer::Freestanding,
-        edition: Edition::V04,
-        source: "pub fn one() -> i32 { 1 }\n",
-        test_ranges: &[],
-    };
+    let module = StdModule::plain(
+        "empty",
+        "std/empty.slime",
+        StdLayer::Freestanding,
+        Edition::V04,
+        "pub fn one() -> i32 { 1 }\n",
+        &[],
+    );
     let stripped = module.source_no_tests();
     assert!(matches!(stripped, Cow::Borrowed(_)));
-    assert!(std::ptr::eq(stripped.as_ref(), module.source));
+    assert!(std::ptr::eq(stripped.as_ref(), module.source()));
 }

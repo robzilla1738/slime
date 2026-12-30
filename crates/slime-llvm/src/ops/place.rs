@@ -6,13 +6,15 @@ impl<'a> FnEmitter<'a> {
     }
 
     pub(crate) fn place_address(&mut self, place: &Place, access: view::Access) -> Result<(String, Type), CodegenError> {
-        self.resolve_place(place, access, &mut None)
+        let (ptr, ty, _) = self.resolve_place_shaped(place, access, &mut None)?;
+        Ok((ptr, ty))
     }
 
-    pub(crate) fn resolve_place(&mut self, place: &Place, access: view::Access, path: &mut Option<view::ArrayPath>) -> Result<(String, Type), CodegenError> {
+    pub(crate) fn resolve_place_shaped(&mut self, place: &Place, access: view::Access, path: &mut Option<view::ArrayPath>) -> Result<(String, Type, Option<NarrowShape>), CodegenError> {
         let mut pending = None;
         let mut ptr = format!("%l{}", place.local.0);
         let mut ty = self.f.locals[place.local.index()].ty.clone();
+        let mut shape = self.view_shapes[place.local.index()].clone();
         let mut downcast: Option<u32> = None;
 
         for (step, proj) in place.projections.iter().enumerate() {
@@ -41,9 +43,10 @@ impl<'a> FnEmitter<'a> {
                             );
                             ptr = next_ptr;
                             ty = s.fields[i].ty.clone();
+                            shape = field_narrow_shape(self.m, sid, i, self.opts.target);
                         }
                         Type::Tuple(ref elems) => {
-                            let qty = llvm_type(self.m, &ty);
+                            let qty = shaped_storage_type(self.m, &ty, shape.as_ref());
                             let next_ptr = self.next_tmp();
                             let _ = writeln!(
                                 self.out,
@@ -52,6 +55,7 @@ impl<'a> FnEmitter<'a> {
                             );
                             ptr = next_ptr;
                             ty = elems[i].clone();
+                            shape = shape.and_then(|s| s.field_shape(i));
                         }
                         Type::Vec2 | Type::Vec3 | Type::Vec4 => {
                             let qty = llvm_type(self.m, &ty);
@@ -63,6 +67,7 @@ impl<'a> FnEmitter<'a> {
                             );
                             ptr = next_ptr;
                             ty = Type::F32;
+                            shape = None;
                         }
                         Type::Enum(eid) => {
                             let variant = downcast.ok_or_else(|| {
@@ -72,6 +77,7 @@ impl<'a> FnEmitter<'a> {
                             let v = &e.variants[variant as usize];
                             if is_zst(self.m, &v.payload[i], self.opts.target) {
                                 ty = v.payload[i].clone();
+                                shape = None;
                                 downcast = None;
                             } else {
                                 let mut off = 0u32;
@@ -96,6 +102,7 @@ impl<'a> FnEmitter<'a> {
                                 );
                                 ptr = fptr;
                                 ty = v.payload[i].clone();
+                                shape = None;
                                 downcast = None;
                             }
                         }
@@ -144,7 +151,7 @@ impl<'a> FnEmitter<'a> {
                                 self.emit_trap(TrapCode::OutOfBounds);
                             }
                             let _ = writeln!(self.out, "{}:", ok);
-                            let qty = storage_type(self.m, &ty, self.place_width(place));
+                            let qty = shaped_storage_type(self.m, &ty, shape.as_ref());
                             let np = self.next_tmp();
                             let _ = writeln!(
                                 self.out,
@@ -152,6 +159,7 @@ impl<'a> FnEmitter<'a> {
                                 np, qty, ptr, idx_i64
                             );
                             ptr = np;
+                            shape = shape.and_then(|s| s.elem_shape(elem));
                             ty = (**elem).clone();
                         }
                         Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => {
@@ -191,12 +199,14 @@ impl<'a> FnEmitter<'a> {
                             );
                             ptr = np;
                             ty = Type::F32;
+                            shape = None;
                         }
                         Type::Slice { ref elem, .. } => {
                             let cache_key = (step == 0
                                 || (step == 1 && matches!(place.projections[0], Projection::Deref)))
                             .then_some(place.local);
-                            let (data_p, len_i64, _) = self.emit_validate_slice(&ptr, elem, self.view_widths[place.local.index()], cache_key);
+                            let elem_shape = shape.as_ref().and_then(|s| s.elem_shape(elem));
+                            let (data_p, len_i64, _) = self.emit_validate_slice(&ptr, elem, elem_shape.as_ref(), cache_key);
                             let skip_oob = self.in_fast_loop
                                 && self.cur_block.is_some_and(|bb| self.fast_loop_sites.contains(&(bb, self.cur_stmt)))
                                 && cache_key.is_some_and(|lid| self.fast_loop_slices.contains_key(&lid));
@@ -235,7 +245,7 @@ impl<'a> FnEmitter<'a> {
                                 }
                             }
                             let adapted = self.m.adapted_slice_elements.contains(elem);
-                            let address = self.index_address(elem, self.view_widths[place.local.index()],
+                            let address = self.index_address(elem, elem_shape.as_ref(),
                                 adapted.then_some(ptr.as_str()), &data_p, &idx_i64);
                             if adapted {
                                 if access == view::Access::Array && self.projects_final_view(place, step)? {
@@ -243,15 +253,18 @@ impl<'a> FnEmitter<'a> {
                                         header: ptr, address: address.clone(), steps: Vec::new(),
                                     });
                                     ptr = address;
+                                    shape = elem_shape;
                                 } else {
                                     let mode = if access == view::Access::Array { view::Access::Read } else { access };
                                     (ptr, pending) = self.view_element(&ptr, &address, elem, mode, step + 1 == place.projections.len());
+                                    shape = None;
                                 }
                             } else {
                                 ptr = address;
                                 if self.needs_foreign_validation(elem) {
                                     self.validate_foreign_value(&ptr, elem);
                                 }
+                                shape = elem_shape;
                             }
                             ty = (**elem).clone();
                         }
@@ -297,33 +310,62 @@ impl<'a> FnEmitter<'a> {
                     }
                     let _ = writeln!(self.out, "{}:", ok);
                     downcast = Some(*variant);
+                    shape = None;
                 }
             }
         }
         if let Some(write) = pending {
-            self.defer_write(write, access, place, &ptr, &ty);
+            self.defer_write(write, access, &ptr, &ty);
         }
-        Ok((ptr, ty))
+        Ok((ptr, ty, shape))
     }
 
-    pub(crate) fn place_width(&self, place: &Place) -> Option<u32> {
-        if self.opts.target != Target::Native { return None; }
-        let Some(last) = place.projections.last() else { return self.view_widths[place.local.index()] };
-        match last {
-            Projection::Field(i) => {
-                let mut base = place.clone();
-                base.projections.pop();
-                let (Type::Struct(sid), _) = place_type(self.m, self.f, &base).ok()? else { return None };
-                field_width(self.m, sid, *i as usize, self.opts.target)
-            }
-            Projection::Index(_) => {
-                let mut base = place.clone();
-                base.projections.pop();
-                self.place_width(&base)
-            }
-            Projection::Deref => self.view_widths[place.local.index()],
-            _ => None,
+    pub(crate) fn place_narrow_shape(&self, place: &Place) -> Option<NarrowShape> {
+        if self.opts.target != Target::Native {
+            return None;
         }
+        // Elements loaded through an adapted foreign view live in wide scratch storage.
+        let mut ty = self.f.locals[place.local.index()].ty.clone();
+        let mut downcast: Option<u32> = None;
+        for proj in &place.projections {
+            match proj {
+                Projection::Deref => {
+                    let Type::Ref { inner, .. } = ty else { return None };
+                    ty = *inner;
+                    downcast = None;
+                }
+                Projection::Field(idx) => {
+                    let i = *idx as usize;
+                    ty = match ty {
+                        Type::Struct(sid) => self.m.structs.get(sid.index())?.fields.get(i)?.ty.clone(),
+                        Type::Tuple(elems) => elems.get(i)?.clone(),
+                        Type::Enum(eid) => self
+                            .m
+                            .enums
+                            .get(eid.index())?
+                            .variants
+                            .get(downcast? as usize)?
+                            .payload
+                            .get(i)?
+                            .clone(),
+                        _ => return None,
+                    };
+                    downcast = None;
+                }
+                Projection::Index(_) => match ty {
+                    Type::Slice { elem, .. } => {
+                        if self.m.adapted_slice_elements.contains(&elem) {
+                            return None;
+                        }
+                        ty = *elem;
+                    }
+                    Type::Array(elem, _) => ty = *elem,
+                    _ => return None,
+                },
+                Projection::Downcast(v) => downcast = Some(*v),
+            }
+        }
+        self.f.project_narrow_shape(self.m, place, self.view_shapes[place.local.index()].clone())
     }
 
     // A foreign view may contain malformed Boolean bytes. Validate only the
@@ -462,27 +504,16 @@ impl<'a> FnEmitter<'a> {
 
     // MIR arithmetic and by-value calls use i32 carriers. Convert at the
     // storage boundary so array views and C slices agree on element stride.
-    pub(crate) fn convert_storage(&mut self, val: &str, ty: &Type, bits: u32, load: bool) -> String {
-        let wide = llvm_type(self.m, ty);
-        let packed = storage_type(self.m, ty, Some(bits));
-        let (src, dst) = if load { (packed, wide) } else { (wide, packed) };
-        if let Type::Array(elem, n) = ty {
-            let mut array = "zeroinitializer".to_owned();
-            let item_ty = storage_type(self.m, elem, (!load).then_some(bits));
-            for i in 0..*n {
-                let item = self.next_tmp();
-                let _ = writeln!(self.out, "  {item} = extractvalue {src} {val}, {i}");
-                let converted = self.convert_storage(&item, elem, bits, load);
-                let next = self.next_tmp();
-                let _ = writeln!(self.out, "  {next} = insertvalue {dst} {array}, {item_ty} {converted}, {i}");
-                array = next;
-            }
-            return array;
-        }
-        let result = self.next_tmp();
-        let op = if !load { "trunc" } else if ty.is_signed_int() { "sext" } else { "zext" };
-        let _ = writeln!(self.out, "  {result} = {op} {src} {val} to {dst}");
-        result
+    pub(crate) fn convert_storage_shape(&mut self, val: &str, ty: &Type, shape: &NarrowShape, load: bool) -> String {
+        let mut tmp = self.tmp;
+        let mut next = || {
+            let id = tmp;
+            tmp += 1;
+            format!("%t{id}")
+        };
+        let out = buffer::emit_convert(&mut self.out, &mut next, self.m, val, ty, shape, load);
+        self.tmp = tmp;
+        out
     }
 
     pub(crate) fn load_local(&mut self, l: LocalId) -> String {
@@ -512,29 +543,34 @@ impl<'a> FnEmitter<'a> {
                 Ok((format!("@{}", target.name), Type::Func(sig_id)))
             }
             Operand::Copy(p) | Operand::Move(p) => {
-                let (ptr, ty) = self.emit_place_ptr(p)?;
+                let (ptr, ty, place_shape) = self.resolve_place_shaped(p, view::Access::Read, &mut None)?;
                 if is_zst(self.m, &ty, self.opts.target) {
                     return Ok(("zeroinitializer".into(), ty));
                 }
-                let width = self.place_width(p).filter(|_| ty.is_int() || matches!(ty, Type::Array(..)));
-                let lty = storage_type(self.m, &ty, width);
+                let shape = place_shape
+                    .filter(|_| ty.is_int_or_int_array() || matches!(&ty, Type::Array(..) | Type::Tuple(_)));
+                let lty = shaped_storage_type(self.m, &ty, shape.as_ref());
                 let t = self.next_tmp();
                 let _ = writeln!(self.out, "  {t} = load {lty}, ptr {ptr}");
-                if let Some(bits) = width {
-                    return Ok((self.convert_storage(&t, &ty, bits, true), ty));
-                }
+                let val = match shape {
+                    Some(ref s) => self.convert_storage_shape(&t, &ty, s, true),
+                    None => t,
+                };
                 if matches!(op, Operand::Move(_)) && self.m.type_needs_drop(&ty) {
-                    let _ = writeln!(self.out, "  store {} zeroinitializer, ptr {}", lty, ptr);
+                    let _ = writeln!(self.out, "  store {lty} zeroinitializer, ptr {ptr}");
                 }
-                Ok((t, ty))
+                Ok((val, ty))
             }
         }
     }
 
     pub(crate) fn store_place(&mut self, place: &Place, ptr: &str, ty: &Type, val: &str) {
-        if let Some(bits) = self.place_width(place).filter(|_| ty.is_int() || matches!(ty, Type::Array(..))) {
-            let v = self.convert_storage(val, ty, bits, false);
-            let lty = storage_type(self.m, ty, Some(bits));
+        if let Some(shape) = self
+            .place_narrow_shape(place)
+            .filter(|_| ty.is_int_or_int_array() || matches!(ty, Type::Array(..) | Type::Tuple(_)))
+        {
+            let v = self.convert_storage_shape(val, ty, &shape, false);
+            let lty = shaped_storage_type(self.m, ty, Some(&shape));
             let _ = writeln!(self.out, "  store {lty} {v}, ptr {ptr}");
         } else {
             self.store_value(ptr, ty, val);

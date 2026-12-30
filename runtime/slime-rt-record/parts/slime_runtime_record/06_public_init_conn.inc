@@ -1,6 +1,47 @@
 
 void slime_runtime_record_note_exit(int code) {
-    if (code != 0) atomic_store_explicit(&s_rec_failed, 1, memory_order_relaxed);
+    pthread_mutex_lock(&s_shutdown_mu);
+    s_exit_code = code;
+    if (code != 0) {
+        atomic_store_explicit(&s_rec_failed, 1, memory_order_relaxed);
+        if (!s_shutdown_noted) {
+            strcpy(s_shutdown_reason, "exit_nonzero");
+        }
+    }
+    pthread_mutex_unlock(&s_shutdown_mu);
+}
+
+void slime_runtime_record_note_lifecycle(
+    const char *reason,
+    const char *signal,
+    int exit_code,
+    uint32_t signal_count,
+    uint32_t reload_count,
+    int timed_out,
+    uint64_t elapsed_ms,
+    uint64_t limit_ms,
+    uint64_t completed_tasks,
+    uint64_t cancelled_tasks) {
+    pthread_mutex_lock(&s_shutdown_mu);
+    if (reason && reason[0] != '\0') {
+        snprintf(s_shutdown_reason, sizeof(s_shutdown_reason), "%s", reason);
+    }
+    if (signal && signal[0] != '\0') {
+        snprintf(s_shutdown_signal, sizeof(s_shutdown_signal), "%s", signal);
+    }
+    s_exit_code = exit_code;
+    s_signal_count = signal_count;
+    s_reload_count = reload_count;
+    s_shutdown_timed_out = timed_out ? 1u : 0u;
+    s_shutdown_elapsed_ms = elapsed_ms;
+    s_shutdown_limit_ms = limit_ms;
+    s_shutdown_completed = completed_tasks;
+    s_shutdown_cancelled = cancelled_tasks;
+    s_shutdown_noted = 1u;
+    pthread_mutex_unlock(&s_shutdown_mu);
+    if (timed_out || (reason && strstr(reason, "_twice") != NULL)) {
+        atomic_store_explicit(&s_rec_failed, 1, memory_order_relaxed);
+    }
 }
 
 void slime_runtime_record_finish(int failed) {
@@ -93,6 +134,19 @@ void slime_runtime_record_init(int argc, char **argv) {
     s_rec_dropped_bytes = 0u;
     s_rec_bytes = 0u;
     s_incomplete_reason[0] = '\0';
+    pthread_mutex_lock(&s_shutdown_mu);
+    strcpy(s_shutdown_reason, "normal");
+    strcpy(s_shutdown_signal, "none");
+    s_exit_code = 0;
+    s_signal_count = 0u;
+    s_reload_count = 0u;
+    s_shutdown_timed_out = 0u;
+    s_shutdown_elapsed_ms = 0u;
+    s_shutdown_limit_ms = 0u;
+    s_shutdown_completed = 0u;
+    s_shutdown_cancelled = 0u;
+    s_shutdown_noted = 0u;
+    pthread_mutex_unlock(&s_shutdown_mu);
     s_active_requests = 0;
     sync_active_requests_locked();
     s_sole_request = NULL;
@@ -113,7 +167,9 @@ void slime_runtime_record_init(int argc, char **argv) {
     s_q_flush_req = s_q_flush_done = 0u;
     s_q_active = 1;
     atomic_fetch_add_explicit(&s_q_epoch, 1u, memory_order_release);
+    init_live_archive_locked();
     if (pthread_create(&s_enc_thread, NULL, encoder_main, NULL) != 0) {
+        close_live_archive(1);
         s_q_active = 0;
         pthread_mutex_unlock(&s_q_mu);
         pthread_mutex_lock(&s_pub_mu);

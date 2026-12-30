@@ -153,6 +153,16 @@ fn slime_exact_add(a: f32, b: f32) -> f32 {
     let bb = bitcast<u32>(b);
     let ea = ba & 0x7f800000u;
     let eb = bb & 0x7f800000u;
+    // Safe band: at least one operand in [2^-96, 2^120) and both < 2^120 (zero/subnormal safe under FTZ).
+    if (ea < 0x7b800000u && eb < 0x7b800000u && (ea >= 0x0f800000u || eb >= 0x0f800000u)) {
+        return a + b;
+    }
+    if ((ba & 0x7fffffffu) == 0u && eb != 0u && eb != 0x7f800000u) {
+        return b;
+    }
+    if ((bb & 0x7fffffffu) == 0u && ea != 0u && ea != 0x7f800000u) {
+        return a;
+    }
     if (ea != 0u && eb != 0u && ea != 0x7f800000u && eb != 0x7f800000u) {
         let r = a + b;
         let er = bitcast<u32>(r) & 0x7f800000u;
@@ -166,15 +176,18 @@ fn slime_exact_add(a: f32, b: f32) -> f32 {
 fn slime_exact_sub(a: f32, b: f32) -> f32 {
     let ba = bitcast<u32>(a);
     let bb = bitcast<u32>(b);
-    if ((ba & 0x7f800000u) == 0x7f800000u && (ba & 0x7fffffu) != 0u) {
-        return slime_ex_f32_from_bits(0x7fc00000u);
-    }
-    if ((bb & 0x7f800000u) == 0x7f800000u && (bb & 0x7fffffu) != 0u) {
-        return slime_ex_f32_from_bits(0x7fc00000u);
-    }
-    let nb = bb ^ 0x80000000u;
     let ea = ba & 0x7f800000u;
-    let eb = nb & 0x7f800000u;
+    let eb = bb & 0x7f800000u;
+    // Safe band: at least one operand in [2^-96, 2^120) and both < 2^120 (zero/subnormal safe under FTZ).
+    if (ea < 0x7b800000u && eb < 0x7b800000u && (ea >= 0x0f800000u || eb >= 0x0f800000u)) {
+        return a - b;
+    }
+    if ((ba & 0x7fffffffu) == 0u && eb != 0u && eb != 0x7f800000u) {
+        return bitcast<f32>(bb ^ 0x80000000u);
+    }
+    if ((bb & 0x7fffffffu) == 0u && ea != 0u && ea != 0x7f800000u) {
+        return a;
+    }
     if (ea != 0u && eb != 0u && ea != 0x7f800000u && eb != 0x7f800000u) {
         let r = a - b;
         let er = bitcast<u32>(r) & 0x7f800000u;
@@ -182,7 +195,7 @@ fn slime_exact_sub(a: f32, b: f32) -> f32 {
             return r;
         }
     }
-    return bitcast<f32>(slime_ex_add_int(ba, nb));
+    return bitcast<f32>(slime_ex_add_int(ba, bb ^ 0x80000000u));
 }
 
 fn slime_ex_mul_int(a: u32, b: u32) -> u32 {
@@ -250,6 +263,16 @@ fn slime_exact_mul(a: f32, b: f32) -> f32 {
     let bb = bitcast<u32>(b);
     let ea = ba & 0x7f800000u;
     let eb = bb & 0x7f800000u;
+    // Safe band [2^-62, 2^62): product is strictly inside [2^-124, 2^124).
+    if (ea >= 0x20800000u && ea < 0x5e800000u && eb >= 0x20800000u && eb < 0x5e800000u) {
+        return a * b;
+    }
+    if ((ba & 0x7fffffffu) == 0u && eb != 0x7f800000u) {
+        return bitcast<f32>((ba ^ bb) & 0x80000000u);
+    }
+    if ((bb & 0x7fffffffu) == 0u && ea != 0x7f800000u) {
+        return bitcast<f32>((ba ^ bb) & 0x80000000u);
+    }
     if (ea != 0u && eb != 0u && ea != 0x7f800000u && eb != 0x7f800000u) {
         let r = a * b;
         let er = bitcast<u32>(r) & 0x7f800000u;
@@ -263,6 +286,40 @@ fn slime_exact_mul(a: f32, b: f32) -> f32 {
 fn slime_exact_div(a: f32, b: f32) -> f32 {
     let ba = bitcast<u32>(a);
     let bb = bitcast<u32>(b);
+    let ea = ba & 0x7f800000u;
+    let eb = bb & 0x7f800000u;
+    if ((ba & 0x7fffffffu) == 0u && eb != 0u && eb != 0x7f800000u) {
+        return bitcast<f32>((ba ^ bb) & 0x80000000u);
+    }
+    // Self-certifying fast path: hardware quotient is only an untrusted hint;
+    // exact 48-bit u32 residual check proves IEEE-754 RN-even bit-for-bit.
+    if (ea != 0u && eb != 0u && ea != 0x7f800000u && eb != 0x7f800000u) {
+        let mx = (ba & 0x7fffffu) | 0x800000u;
+        let my = (bb & 0x7fffffu) | 0x800000u;
+        let extra = select(0u, 1u, mx < my);
+        let exp = i32(ea >> 23u) - i32(eb >> 23u) + 127 - i32(extra);
+        if (exp > 1 && exp < 254) {
+            let num_hi = mx >> (9u - extra);
+            let num_lo = mx << (23u + extra);
+            let hint = bitcast<u32>(a / b);
+            let q = (hint & 0x7fffffu) | 0x800000u;
+            let p = slime_ex_mul24(q, my);
+            let num_ge_p = num_hi > p.y || (num_hi == p.y && num_lo >= p.x);
+            let d_hi = select(
+                p.y - num_hi - select(0u, 1u, p.x < num_lo),
+                num_hi - p.y - select(0u, 1u, num_lo < p.x),
+                num_ge_p,
+            );
+            let d_lo = select(p.x - num_lo, num_lo - p.x, num_ge_p);
+            if (d_hi == 0u && d_lo < my) {
+                let twice = d_lo << 1u;
+                if (twice < my || (twice == my && (q & 1u) == 0u)) {
+                    let sign = (ba ^ bb) & 0x80000000u;
+                    return bitcast<f32>(sign | (u32(exp) << 23u) | (q & 0x7fffffu));
+                }
+            }
+        }
+    }
     let x = ba & 0x7fffffffu;
     let y = bb & 0x7fffffffu;
     let sign = (ba ^ bb) & 0x80000000u;
@@ -366,7 +423,38 @@ fn slime_ex_sqrt_int(a: u32) -> u32 {
 }
 
 fn slime_exact_sqrt(a: f32) -> f32 {
-    return bitcast<f32>(slime_ex_sqrt_int(bitcast<u32>(a)));
+    let ba = bitcast<u32>(a);
+    let ea = ba & 0x7f800000u;
+    // Self-certifying fast path: hardware sqrt is only an untrusted hint;
+    // exact 48-bit u32 check q^2 - q < M <= q^2 + q proves RN-even bit-for-bit.
+    if ((ba & 0x80000000u) == 0u && (ea - 0x00800000u) < 0x7f000000u) {
+        let m = (ba & 0x7fffffu) | 0x800000u;
+        let e = i32(ea >> 23u) - 127;
+        let odd = (e & 1) != 0;
+        let half_e = (e - select(0, 1, odd)) / 2;
+        let m_hi = select(m >> 9u, m >> 8u, odd);
+        let m_lo = select(m << 23u, m << 24u, odd);
+        let hint = bitcast<u32>(sqrt(a));
+        let q = (hint & 0x7fffffu) | 0x800000u;
+        let sq = slime_ex_mul24(q, q);
+        let m_ge_sq = m_hi > sq.y || (m_hi == sq.y && m_lo >= sq.x);
+        let d_hi = select(
+            sq.y - m_hi - select(0u, 1u, sq.x < m_lo),
+            m_hi - sq.y - select(0u, 1u, m_lo < sq.x),
+            m_ge_sq,
+        );
+        let d_lo = select(sq.x - m_lo, m_lo - sq.x, m_ge_sq);
+        if (d_hi == 0u && (d_lo < q || (m_ge_sq && d_lo == q))) {
+            return bitcast<f32>((u32(half_e + 127) << 23u) | (q & 0x7fffffu));
+        }
+    }
+    if ((ba & 0x7fffffffu) == 0u) {
+        return a;
+    }
+    if ((ba & 0x80000000u) != 0u) {
+        return slime_ex_f32_from_bits(0x7fc00000u);
+    }
+    return bitcast<f32>(slime_ex_sqrt_int(ba));
 }
 
 fn slime_ex_fma_int(a: u32, b: u32, c: u32) -> u32 {
@@ -575,6 +663,9 @@ fn slime_exact_div_native_guarded(a: f32, b: f32) -> f32 {
     let bb = bitcast<u32>(b);
     let ea = ba & 0x7f800000u;
     let eb = bb & 0x7f800000u;
+    if ((ba & 0x7fffffffu) == 0u && eb != 0u && eb != 0x7f800000u) {
+        return bitcast<f32>((ba ^ bb) & 0x80000000u);
+    }
     if (ea != 0u && eb != 0u && ea != 0x7f800000u && eb != 0x7f800000u) {
         let r = a / b;
         let er = bitcast<u32>(r) & 0x7f800000u;
@@ -588,12 +679,15 @@ fn slime_exact_div_native_guarded(a: f32, b: f32) -> f32 {
 fn slime_exact_sqrt_native_guarded(a: f32) -> f32 {
     let ba = bitcast<u32>(a);
     let ea = ba & 0x7f800000u;
+    // Positive normal inputs always have sqrt in [2^-63, 2^64) (strictly normal).
     if ((ba & 0x80000000u) == 0u && ea != 0u && ea != 0x7f800000u) {
-        let r = sqrt(a);
-        let er = bitcast<u32>(r) & 0x7f800000u;
-        if (er > 0x00800000u && er < 0x7f800000u) {
-            return r;
-        }
+        return sqrt(a);
     }
-    return slime_exact_sqrt(a);
+    if ((ba & 0x7fffffffu) == 0u) {
+        return a;
+    }
+    if ((ba & 0x80000000u) != 0u) {
+        return slime_ex_f32_from_bits(0x7fc00000u);
+    }
+    return bitcast<f32>(slime_ex_sqrt_int(ba));
 }

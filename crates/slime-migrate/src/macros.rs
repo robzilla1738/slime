@@ -692,19 +692,32 @@ fn find_rep_group(body: &[TokenTree], bindings: &Bindings) -> Option<usize> {
     None
 }
 
-/// Evaluates simple `concat!("a", "b")` literals into a single string literal.
+/// Evaluates simple `concat!("a", "b", stringify!(foo))` expressions into a single string literal.
 pub fn eval_concat_args(tokens: &TokenStream) -> Option<String> {
     let mut out = String::new();
-    for tt in tokens.clone() {
-        match tt {
+    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    let mut i = 0usize;
+    while i < tts.len() {
+        match &tts[i] {
             TokenTree::Literal(lit) => {
                 if let Ok(s) = syn::parse2::<syn::LitStr>(TokenStream::from(TokenTree::Literal(lit.clone()))) {
                     out.push_str(&s.value());
                 } else {
                     out.push_str(&lit.to_string());
                 }
+                i += 1;
             }
-            TokenTree::Punct(p) if p.as_char() == ',' => {}
+            TokenTree::Ident(id)
+                if id == "stringify"
+                    && matches!(tts.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+                    && matches!(tts.get(i + 2), Some(TokenTree::Group(_))) =>
+            {
+                if let Some(TokenTree::Group(g)) = tts.get(i + 2) {
+                    out.push_str(&g.stream().to_string());
+                }
+                i += 3;
+            }
+            TokenTree::Punct(p) if p.as_char() == ',' => i += 1,
             _ => return None,
         }
     }
@@ -933,6 +946,9 @@ pub fn escape_slime_plain_string(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\0' => out.push_str("\\0"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
             c => out.push(c),
         }
     }

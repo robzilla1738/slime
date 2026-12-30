@@ -48,5 +48,8 @@ notify = { version = "8", default-features = false }
 [dev-dependencies]
 spirv = "0.3"
 
+[build-dependencies]
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+
 [lints]
 workspace = true

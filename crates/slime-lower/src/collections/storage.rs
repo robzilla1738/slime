@@ -17,24 +17,35 @@ impl MirLowerCtx<'_> {
     }
 
     pub(crate) fn buffer_type(&mut self, ty: &Ty) -> (ElemTypeId, slime_mir::TableId) {
-        let (elem, narrow_bits) = match ty {
+        let (elem, shape) = match ty {
             Ty::VecList(t) => {
                 // Generic Vec<u8> and Vec<u16> must retain the same packed
                 // layout and table identity as their concrete callers.
                 let elem = slime_check::ty::subst_ty(t, &self.type_args);
-                (self.lower_checked_ty(&elem), narrow_width(Some(&elem)))
+                (
+                    self.lower_checked_ty(&elem),
+                    crate::mir_lower::core::types::ty_storage_shape(&elem),
+                )
             }
-            Ty::String => (Type::U32, Some(8)),
+            Ty::String => (Type::U32, Some(slime_mir::NarrowShape::Bits(8))),
             _ => unreachable!("checked sequence"),
         };
-        let key = (elem.clone(), narrow_bits);
+        let key = (elem.clone(), shape.clone());
         if let Some(&ids) = self.buffer_types.get(&key) {
             return ids;
         }
         let name = format!("Vec<{}>", short_ty_name(&elem));
+        let elem_is_int = elem.is_int();
         let etid = self.module.add_table_type(name.clone(), elem);
+        let narrow_bits = shape
+            .as_ref()
+            .filter(|_| elem_is_int)
+            .and_then(slime_mir::NarrowShape::as_bits);
         self.module.table_types[etid.index()].buffer =
             Some(slime_mir::BufferLayout { narrow_bits });
+        if let Some(s) = shape.filter(|_| narrow_bits.is_none()) {
+            self.module.narrow_buffer_shapes.insert(etid, s);
+        }
         let tid = self.module.add_table(name, etid);
         self.buffer_types.insert(key, (etid, tid));
         (etid, tid)
@@ -50,7 +61,7 @@ impl MirLowerCtx<'_> {
     ) {
         let storage = &self.module.table_types[id.index()];
         let elem = storage.elem_ty.clone();
-        let key = (elem.clone(), storage.buffer.as_ref().and_then(|layout| layout.narrow_bits));
+        let key = (elem.clone(), self.module.buffer_narrow_shape(id));
         let table_id = self.buffer_types[&key].1;
         let n = b.value(Type::U32, Rvalue::TableLen { table: source.clone() }, span);
         b.emit(Statement::Assign {
@@ -80,8 +91,12 @@ impl MirLowerCtx<'_> {
         let tt = &self.module.table_types[id.index()];
         let elem = Box::new(tt.elem_ty.clone());
         let dst = b.new_temp(Type::Slice { elem, mutable }, span);
-        if let Some(bits) = tt.buffer.as_ref().and_then(|buf| buf.narrow_bits) {
-            b.func.narrow_views.insert(dst, bits);
+        if let Some(shape) = self.module.buffer_narrow_shape(id) {
+            let view_shape = match shape {
+                slime_mir::NarrowShape::Bits(_) => shape,
+                other => slime_mir::NarrowShape::Array(Box::new(other)),
+            };
+            crate::mir_lower::core::types::insert_local_shape(&mut b.func, dst, view_shape);
         }
         b.emit(Statement::Assign {
             place: Place::local(dst),

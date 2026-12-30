@@ -1332,3 +1332,49 @@ test "linearizable accepts overlapping FIFO history and rejects stale pop" {
     assert !bad.linearizable
     assert bad.witness_order.is_empty()
 }
+
+// ============================================================================
+// C05 Proof-Ladder Rung & Verdict Types (zero release cost, zero extra tests)
+// ============================================================================
+
+/// Ordered rungs of the C05 verification ladder (`example` -> `random` ->
+/// `bounded_exhaustive` -> `solver`).
+@copy
+pub enum ProofStep {
+    Example,
+    Random,
+    BoundedExhaustive,
+    Solver,
+}
+
+/// Honest outcome reported for a verification ladder run.
+@copy
+pub enum ProofOutcome {
+    Proved,
+    Counterexample,
+    BoundedPass,
+    Unknown,
+    Timeout,
+    SolverUnavailable,
+    Unsupported,
+}
+
+/// Returns `true` only when the solver proved all inputs matching `requires`.
+@no_alloc
+pub fn proof_is_full(step: ProofStep, outcome: ProofOutcome) -> bool {
+    match (step, outcome) {
+        (.Solver, .Proved) => true,
+        _ => false,
+    }
+}
+
+/// Canonical step name matching `slime-verify --json` reports.
+@no_alloc
+pub fn proof_step_name(step: ProofStep) -> str {
+    match step {
+        .Example => "example",
+        .Random => "random",
+        .BoundedExhaustive => "bounded_exhaustive",
+        .Solver => "solver",
+    }
+}

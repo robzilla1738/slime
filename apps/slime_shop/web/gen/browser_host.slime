@@ -1,0 +1,55 @@
+//! Auto-generated Slime boundary declarations from browser_host.d.mts.
+//! Bidirectional companion to `slime build --lib --target web` .d.mts emission.
+
+pub struct BrowserDraft {
+    pub id: String,
+    pub sku: String,
+    pub qty: String,
+}
+
+pub struct OrderQuote {
+    pub sku: f64,
+    pub qty: f64,
+    pub cents: i64,
+    pub inStock: bool,
+}
+
+/// JS host contract: `readDraft`
+pub struct JsCall_readDraft {
+    pub is_async: bool,
+    pub arity: u32,
+}
+pub fn js_contract_readDraft() -> JsCall_readDraft {
+    JsCall_readDraft { is_async: false, arity: 1u32 }
+}
+// Signature: readDraft(key: String) -> BrowserDraft
+
+/// JS host contract: `saveDraft`
+pub struct JsCall_saveDraft {
+    pub is_async: bool,
+    pub arity: u32,
+}
+pub fn js_contract_saveDraft() -> JsCall_saveDraft {
+    JsCall_saveDraft { is_async: false, arity: 2u32 }
+}
+// Signature: saveDraft(key: String, draft: BrowserDraft) -> ()
+
+/// JS host contract (async; bind via JSPI Suspending): `fetchQuote`
+pub struct JsCall_fetchQuote {
+    pub is_async: bool,
+    pub arity: u32,
+}
+pub fn js_contract_fetchQuote() -> JsCall_fetchQuote {
+    JsCall_fetchQuote { is_async: true, arity: 2u32 }
+}
+// Signature: fetchQuote(sku: f64, qty: f64) -> OrderQuote
+
+/// JS host contract: `hashBytes`
+pub struct JsCall_hashBytes {
+    pub is_async: bool,
+    pub arity: u32,
+}
+pub fn js_contract_hashBytes() -> JsCall_hashBytes {
+    JsCall_hashBytes { is_async: false, arity: 1u32 }
+}
+// Signature: hashBytes(data: Vec<u8>) -> String

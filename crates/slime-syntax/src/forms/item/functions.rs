@@ -10,6 +10,7 @@ pub(crate) struct FnSig {
     from_clause: Option<FromClause>,
     needs: Option<NeedsClause>,
     where_clause: Option<WhereClause>,
+    contracts: Vec<crate::forms::contracts::ContractClause>,
 }
 
 impl<'a> Parser<'a> {
@@ -32,6 +33,7 @@ impl<'a> Parser<'a> {
             from_clause: sig.from_clause,
             needs: sig.needs,
             where_clause: sig.where_clause,
+            contracts: sig.contracts,
             body,
         }
     }
@@ -83,6 +85,8 @@ impl<'a> Parser<'a> {
             None
         };
 
+        let contracts = self.parse_contract_clauses();
+
         FnSig {
             name,
             generics,
@@ -91,6 +95,7 @@ impl<'a> Parser<'a> {
             from_clause,
             needs,
             where_clause,
+            contracts,
         }
     }
 

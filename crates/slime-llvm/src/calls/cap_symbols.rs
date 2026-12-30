@@ -85,7 +85,22 @@ pub(crate) fn native_cap_symbol(cap: &str, method: &str) -> Option<&'static str>
         ("Process", "env") => "slime_cap_process_env",
         ("Process", "current_dir") => "slime_cap_process_current_dir",
         ("Process", "install_shutdown_signals") => "slime_cap_process_install_shutdown_signals",
+        ("Process", "install_signals") => "slime_cap_process_install_signals",
         ("Process", "shutdown_requested") => "slime_cap_process_shutdown_requested",
+        ("Process", "poll_signal") => "slime_cap_process_poll_signal",
+        ("Process", "wait_signal") => "slime_cap_process_wait_signal",
+        ("Process", "signal_count") => "slime_cap_process_signal_count",
+        ("Process", "shutdown_count") => "slime_cap_process_shutdown_count",
+        ("Process", "shutdown_escalated") => "slime_cap_process_shutdown_escalated",
+        ("Process", "shutdown_reason") => "slime_cap_process_shutdown_reason",
+        ("Process", "shutdown_phase") => "slime_cap_process_shutdown_phase",
+        ("Process", "set_shutdown_phase") => "slime_cap_process_set_shutdown_phase",
+        ("Process", "mark_stopped") => "slime_cap_process_mark_stopped",
+        ("Process", "child_scope_open") => "slime_cap_process_child_scope_open",
+        ("Process", "child_spawn") => "slime_cap_process_child_spawn",
+        ("Process", "child_wait") => "slime_cap_process_child_wait",
+        ("Process", "child_kill") => "slime_cap_process_child_kill",
+        ("Process", "child_scope_close") => "slime_cap_process_child_scope_close",
         ("Process", "stdin_readline") => "slime_cap_process_stdin_readline",
         ("Process", "exit") => "slime_cap_process_exit",
 
@@ -318,7 +333,32 @@ pub(crate) fn emit_declarations(out: &mut String, m: &Module, target: Target, fa
             "slime_cap_process_arg" => format!("declare i32 @{sym}(i32, ptr, ptr) nounwind"),
             "slime_cap_process_env" => format!("declare i32 @{sym}(ptr, i64, ptr, ptr) nounwind"),
             "slime_cap_process_install_shutdown_signals" => format!("declare void @{sym}() nounwind"),
-            "slime_cap_process_shutdown_requested" => format!("declare i8 @{sym}() nounwind"),
+            "slime_cap_process_install_signals" => format!("declare void @{sym}(i32) nounwind"),
+            "slime_cap_process_shutdown_requested"
+            | "slime_cap_process_shutdown_escalated" => format!("declare i8 @{sym}() nounwind"),
+            "slime_cap_process_poll_signal"
+            | "slime_cap_process_shutdown_count"
+            | "slime_cap_process_shutdown_reason"
+            | "slime_cap_process_shutdown_phase" => format!("declare i32 @{sym}() nounwind"),
+            "slime_cap_process_wait_signal" => format!("declare i32 @{sym}(i64) nounwind"),
+            "slime_cap_process_signal_count" => format!("declare i32 @{sym}(i32) nounwind"),
+            "slime_cap_process_set_shutdown_phase" => format!("declare void @{sym}(i32) nounwind"),
+            "slime_cap_process_mark_stopped" => {
+                format!("declare void @{sym}(i32, i32, i8, i64, i64) nounwind")
+            }
+            "slime_cap_process_child_scope_open" => format!("declare i32 @{sym}(ptr) nounwind"),
+            "slime_cap_process_child_spawn" => {
+                format!("declare i32 @{sym}(i64, ptr, i64, ptr, i64, ptr) nounwind")
+            }
+            "slime_cap_process_child_wait" => {
+                format!("declare i32 @{sym}(i64, i64, i64, ptr) nounwind")
+            }
+            "slime_cap_process_child_kill" => {
+                format!("declare i32 @{sym}(i64, i64, i64) nounwind")
+            }
+            "slime_cap_process_child_scope_close" => {
+                format!("declare i32 @{sym}(i64, i64) nounwind")
+            }
             "slime_cap_process_stdin_readline" | "slime_cap_process_current_dir" => {
                 format!("declare i32 @{sym}(ptr, ptr) nounwind")
             }

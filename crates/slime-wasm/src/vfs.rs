@@ -228,7 +228,7 @@ impl<'a> Resolver<'a> {
     fn find_source_for_key(&self, key: &str) -> Option<(String, String, String)> {
         if let Some(std_name) = key.strip_prefix("std.") {
             let module = slime_stdlib::get_module(std_name)?;
-            return Some((key.to_owned(), module.path.to_owned(), module.source.to_owned()));
+            return Some((key.to_owned(), module.path.to_owned(), module.source().to_owned()));
         }
         let path_slime = format!("{}.slime", key.replace('.', "/"));
         for candidate in [path_slime.as_str(), key] {

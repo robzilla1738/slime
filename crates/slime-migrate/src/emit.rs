@@ -1,9 +1,19 @@
 //! Shared emitter state for translating a parsed Rust AST into readable Slime source text.
 
 use crate::comments::{CommentCursor, SourceComment};
+use crate::index::CrateIndex;
 use crate::keywords::MigrateDiag;
 use crate::safety::SafetyObligation;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Tracks a local binding's simplified Slime type and safe Rust reference depth.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalInfo {
+    /// Simplified Slime type name (e.g. `u32`, `bool`, `str`, `Token`).
+    pub ty: String,
+    /// Number of safe, non-raw Rust `&`/`&mut` reference layers stripped on binding.
+    pub safe_ref_depth: usize,
+}
 
 /// Per-function translation record used for exact coverage reporting.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,8 +64,24 @@ pub struct Emitter {
     pub in_trait: bool,
     /// Type names declared in this module that are marked `view struct`.
     pub view_types: BTreeSet<String>,
-    /// Scoped map of local/parameter names to their simplified Slime type name (for `!`, `as`, `.to_owned()`).
-    pub local_types: Vec<BTreeMap<String, String>>,
+    /// Scoped map of local/parameter names to their simplified Slime type and safe-ref depth.
+    pub local_types: Vec<BTreeMap<String, LocalInfo>>,
+    /// Lightweight same-file/same-crate type index for exact inference and struct update expansion.
+    pub index: CrateIndex,
+    /// Crate-relative module path (e.g. `pkg::foo::bar`) for `module_path!()`.
+    pub module_path: String,
+    /// Rewrites for `crate.<item>` imports to break `crate -> mod -> crate` cycles.
+    pub crate_use_rewrites: BTreeMap<String, String>,
+    /// Top-level item indices in `lib.rs` extracted into `_crate_root.slime` to break cycles.
+    pub skip_root_items: BTreeSet<usize>,
+    /// When set, emit only these top-level item indices (used for `_crate_root.slime`).
+    pub only_items: Option<BTreeSet<usize>>,
+    /// True when emitting inside an `unsafe` block/fn (keeps `M_DEREF` active).
+    pub in_unsafe: bool,
+    /// Set to `true` when `emit_file` emits a `pub mod _crate_root` stub header.
+    pub extra_root_mod: bool,
+    /// Items re-exported from `_crate_root` when extracted from `lib.rs`.
+    pub extra_root_reexports: Vec<String>,
 }
 
 impl Emitter {
@@ -79,6 +105,14 @@ impl Emitter {
             in_trait: false,
             view_types: BTreeSet::new(),
             local_types: vec![BTreeMap::new()],
+            index: CrateIndex::default(),
+            module_path: String::new(),
+            crate_use_rewrites: BTreeMap::new(),
+            skip_root_items: BTreeSet::new(),
+            only_items: None,
+            in_unsafe: false,
+            extra_root_mod: false,
+            extra_root_reexports: Vec::new(),
         }
     }
 
@@ -96,16 +130,37 @@ impl Emitter {
 
     /// Records a binding's simplified Slime type in the active scope.
     pub fn bind_local_type(&mut self, name: impl Into<String>, ty: impl Into<String>) {
+        self.bind_local_info(name, ty, 0);
+    }
+
+    /// Records a binding's simplified Slime type and safe Rust reference depth.
+    pub fn bind_local_info(
+        &mut self,
+        name: impl Into<String>,
+        ty: impl Into<String>,
+        safe_ref_depth: usize,
+    ) {
         if let Some(scope) = self.local_types.last_mut() {
-            scope.insert(name.into(), ty.into());
+            scope.insert(
+                name.into(),
+                LocalInfo {
+                    ty: ty.into(),
+                    safe_ref_depth,
+                },
+            );
         }
     }
 
     /// Looks up a binding's simplified Slime type from innermost to outermost scope.
     pub fn lookup_local_type(&self, name: &str) -> Option<&str> {
+        self.lookup_local_info(name).map(|i| i.ty.as_str())
+    }
+
+    /// Looks up a binding's full local type and safe-reference info.
+    pub fn lookup_local_info(&self, name: &str) -> Option<&LocalInfo> {
         for scope in self.local_types.iter().rev() {
-            if let Some(ty) = scope.get(name) {
-                return Some(ty.as_str());
+            if let Some(info) = scope.get(name) {
+                return Some(info);
             }
         }
         None
