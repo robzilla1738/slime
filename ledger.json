@@ -628,6 +628,34 @@
     "std/zip.slime"
    ]
   },
+  "P04": {
+   "agent": "p04-builder",
+   "branch": "v0.1.0/work/P04-specify-a-durable-foreign-boundary",
+   "since": "2026-12-30T12:37:20Z",
+   "until": "2026-12-31T00:37:20Z",
+   "writes": [
+    "crates/slime-cli/src/handles.rs",
+    "crates/slime-interop/src/abi.rs",
+    "crates/slime-interop/src/audio_abi.rs",
+    "crates/slime-interop/src/bind.rs",
+    "crates/slime-interop/src/c_emit.rs",
+    "crates/slime-interop/src/cost_report.rs",
+    "crates/slime-interop/src/lib.rs",
+    "crates/slime-interop/src/rust_emit.rs",
+    "crates/slime-interop/src/slime_wasm.rs",
+    "crates/slime-interop/src/swift_emit.rs",
+    "crates/slime-interop/src/ts_emit.rs",
+    "crates/slime-interop/src/worklet_emit.rs",
+    "crates/slime-lower/src/app_descriptor.rs",
+    "crates/slime-lower/src/interop_lower.rs",
+    "crates/slime-pkg/src/upgrade.rs",
+    "docs/spec/05-interop-and-budgets.md",
+    "docs/v0.1.0/evidence/orders/P04",
+    "runtime/contracts/gen_slime_binding.py",
+    "runtime/slime-rt-abi",
+    "runtime/slime-rt-bindings"
+   ]
+  },
   "S03": {
    "agent": "s03-builder",
    "branch": "v0.1.0/work/S03-make-every-wait-cooperative",
