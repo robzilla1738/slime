@@ -644,6 +644,12 @@
     "docs/v0.1.0/evidence/orders/V02"
    ]
   },
+  "X02": {
+   "agent": "x02-builder",
+   "branch": "v0.1.0/work/X02-make-notes-a-reference-desktop-app",
+   "since": "2026-12-30T22:02:39Z",
+   "until": "2026-12-31T10:02:39Z"
+  },
   "X04": {
    "agent": "x04-builder",
    "branch": "v0.1.0/work/X04-use-the-same-core-on-phones",
