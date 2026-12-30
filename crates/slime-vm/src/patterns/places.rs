@@ -326,26 +326,26 @@ impl<'m> Vm<'m> {
             };
             hook.wants_write(temporary, &val)
         });
+        let traced_new = trace.then(|| val.clone());
         let old = if trace {
             self.read_ref_target(&rt, span).ok()
         } else {
             None
         };
-        match &rt {
+        let replaced = match &rt {
             RefTarget::Local { frame, local, steps } if steps.is_empty() => {
-                self.frames[*frame].locals[*local as usize] = Some(val.clone());
+                self.frames[*frame].locals[*local as usize].replace(val)
             }
-            _ => {
-                let write_val = val.clone();
-                self.mutate_target(&rt, span, |root, steps| {
-                    if steps.is_empty() {
-                        *root = write_val;
-                        Ok(())
-                    } else {
-                        step_write(root, steps, write_val, span)
-                    }
-                })?;
-            }
+            _ => self.mutate_target(&rt, span, |root, steps| {
+                if steps.is_empty() {
+                    Ok(Some(std::mem::replace(root, val)))
+                } else {
+                    step_replace(root, steps, val, span).map(Some)
+                }
+            })?,
+        };
+        if let Some(prev) = replaced {
+            dismantle_value(prev);
         }
         if let Some(hook) = tracer.as_deref_mut().filter(|_| trace) {
             let target = match &rt {
@@ -387,7 +387,7 @@ impl<'m> Vm<'m> {
                 local_name,
                 field_path,
                 old_value: old,
-                new_value: val,
+                new_value: traced_new.unwrap_or(Value::Unit),
             });
         }
         Ok(())
@@ -460,10 +460,8 @@ impl<'m> Vm<'m> {
                         .ok_or_else(|| VmError::Runtime("reading uninitialized/moved local".into()))?;
                     Ok(val)
                 } else {
-                    let val = self.read_place(frame_idx, p, span)?;
-                    let mut no_trace = None;
-                    self.write_place(frame_idx, p, Value::Unit, span, &mut no_trace)?;
-                    Ok(val)
+                    let rt = self.make_ref_target(frame_idx, p, span)?;
+                    self.take_target_value(&rt, span, "reading uninitialized/moved local")
                 }
             }
         }
@@ -639,7 +637,7 @@ pub(crate) fn step_mut<'a>(
     }
     Ok(cur)
 }
-pub(crate) fn step_write(cur: &mut Value, steps: &[RefStep], val: Value, span: Span) -> Result<(), VmError> {
+pub(crate) fn step_replace(cur: &mut Value, steps: &[RefStep], val: Value, span: Span) -> Result<Value, VmError> {
     if !steps.is_empty() {
         let last = steps[steps.len() - 1];
         if let RefStep::Field(i) = last {
@@ -647,43 +645,43 @@ pub(crate) fn step_write(cur: &mut Value, steps: &[RefStep], val: Value, span: S
             match parent {
                 Value::Vec2(v) => {
                     let f = as_f32(&val, span)?;
-                    *v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
+                    let slot = v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
                         code: TrapCode::OutOfBounds,
                         message: "vec2 OOB".into(),
                         span,
-                    })? = f;
-                    return Ok(());
+                    })?;
+                    return Ok(Value::F32(std::mem::replace(slot, f)));
                 }
                 Value::Vec3(v) => {
                     let f = as_f32(&val, span)?;
-                    *v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
+                    let slot = v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
                         code: TrapCode::OutOfBounds,
                         message: "vec3 OOB".into(),
                         span,
-                    })? = f;
-                    return Ok(());
+                    })?;
+                    return Ok(Value::F32(std::mem::replace(slot, f)));
                 }
                 Value::Vec4(v) => {
                     let f = as_f32(&val, span)?;
-                    *v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
+                    let slot = v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
                         code: TrapCode::OutOfBounds,
                         message: "vec4 OOB".into(),
                         span,
-                    })? = f;
-                    return Ok(());
+                    })?;
+                    return Ok(Value::F32(std::mem::replace(slot, f)));
                 }
                 Value::Mat4(v) => {
                     let f = as_f32(&val, span)?;
-                    *v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
+                    let slot = v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
                         code: TrapCode::OutOfBounds,
                         message: "mat4 OOB".into(),
                         span,
-                    })? = f;
-                    return Ok(());
+                    })?;
+                    return Ok(Value::F32(std::mem::replace(slot, f)));
                 }
                 _ => {
-                    *step_mut(parent, &[last], span)? = val;
-                    return Ok(());
+                    let slot = step_mut(parent, &[last], span)?;
+                    return Ok(std::mem::replace(slot, val));
                 }
             }
         }
@@ -692,47 +690,47 @@ pub(crate) fn step_write(cur: &mut Value, steps: &[RefStep], val: Value, span: S
             match parent {
                 Value::Vec2(v) => {
                     let f = as_f32(&val, span)?;
-                    *v.get_mut(i).ok_or_else(|| VmError::Trap {
+                    let slot = v.get_mut(i).ok_or_else(|| VmError::Trap {
                         code: TrapCode::OutOfBounds,
                         message: "vec2 OOB".into(),
                         span,
-                    })? = f;
-                    return Ok(());
+                    })?;
+                    return Ok(Value::F32(std::mem::replace(slot, f)));
                 }
                 Value::Vec3(v) => {
                     let f = as_f32(&val, span)?;
-                    *v.get_mut(i).ok_or_else(|| VmError::Trap {
+                    let slot = v.get_mut(i).ok_or_else(|| VmError::Trap {
                         code: TrapCode::OutOfBounds,
                         message: "vec3 OOB".into(),
                         span,
-                    })? = f;
-                    return Ok(());
+                    })?;
+                    return Ok(Value::F32(std::mem::replace(slot, f)));
                 }
                 Value::Vec4(v) => {
                     let f = as_f32(&val, span)?;
-                    *v.get_mut(i).ok_or_else(|| VmError::Trap {
+                    let slot = v.get_mut(i).ok_or_else(|| VmError::Trap {
                         code: TrapCode::OutOfBounds,
                         message: "vec4 OOB".into(),
                         span,
-                    })? = f;
-                    return Ok(());
+                    })?;
+                    return Ok(Value::F32(std::mem::replace(slot, f)));
                 }
                 Value::Mat4(v) => {
                     let f = as_f32(&val, span)?;
-                    *v.get_mut(i).ok_or_else(|| VmError::Trap {
+                    let slot = v.get_mut(i).ok_or_else(|| VmError::Trap {
                         code: TrapCode::OutOfBounds,
                         message: "mat4 OOB".into(),
                         span,
-                    })? = f;
-                    return Ok(());
+                    })?;
+                    return Ok(Value::F32(std::mem::replace(slot, f)));
                 }
                 _ => {
-                    *step_mut(parent, &[last], span)? = val;
-                    return Ok(());
+                    let slot = step_mut(parent, &[last], span)?;
+                    return Ok(std::mem::replace(slot, val));
                 }
             }
         }
     }
-    *step_mut(cur, steps, span)? = val;
-    Ok(())
+    let slot = step_mut(cur, steps, span)?;
+    Ok(std::mem::replace(slot, val))
 }

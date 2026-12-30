@@ -308,7 +308,7 @@ pub fn main() {
     println(build_and_drop(200000, true))
 }
 "#;
-    run_backends("deep_box_drop_200k", src, &["jit", "native"], "22\n11\n");
+    run_backends("deep_box_drop_200k", src, &["vm", "jit", "native"], "22\n11\n");
 }
 
 #[test]
@@ -431,7 +431,7 @@ pub fn main() {
     println(build_mutual(100000, true))
 }
 "#;
-    run_backends("deep_mutual_drop", mutual_src, &["jit", "native"], "44\n33\n");
+    run_backends("deep_mutual_drop", mutual_src, &["vm", "jit", "native"], "44\n33\n");
 
     let vec_tree_src = r#"
 struct VNode {
@@ -455,7 +455,7 @@ pub fn main() {
     println(build_vec_chain(100000))
 }
 "#;
-    run_backends("deep_vec_tree_drop", vec_tree_src, &["jit", "native"], "99999\n");
+    run_backends("deep_vec_tree_drop", vec_tree_src, &["vm", "jit", "native"], "99999\n");
 }
 
 #[test]

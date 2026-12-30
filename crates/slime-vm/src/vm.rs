@@ -155,6 +155,38 @@ pub(crate) struct Releases {
     pub(crate) heap_ids: Vec<u64>,
 }
 
+pub(crate) fn dismantle_value(root: Value) {
+    match root {
+        Value::Table(_)
+        | Value::Columns(_)
+        | Value::Struct { .. }
+        | Value::Enum { .. }
+        | Value::Tuple(_)
+        | Value::Array(_) => {}
+        _ => return,
+    }
+    let mut stack = vec![root];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Table(TableInstance { columns, .. })
+            | Value::Columns(ColumnsInstance { columns, .. }) => {
+                for column in columns {
+                    if let ColumnData::Generic(values) = column {
+                        stack.extend(values);
+                    }
+                }
+            }
+            Value::Struct { fields, .. }
+            | Value::Enum { payload: fields, .. }
+            | Value::Tuple(fields)
+            | Value::Array(fields) => {
+                stack.extend(fields);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Releases {
     pub(crate) fn discarded(columns: &[ColumnData], keep: &[bool]) -> Self {
         let mut releases = Self::default();
@@ -163,46 +195,119 @@ impl Releases {
     }
 
     pub(crate) fn visit_columns(&mut self, columns: &[ColumnData], keep: &[bool]) {
-        // Physical columns are separate, but ownership follows logical rows.
-        // Skip primitive-only tables without scanning any rows.
-        let mut fields = columns.iter().filter_map(|column| match column {
-            ColumnData::Generic(values) => Some(values),
-            _ => None,
-        });
-        let Some(first) = fields.next() else { return };
-        for (index, value) in first.iter().enumerate() {
-            if keep.get(index).copied().unwrap_or(false) {
-                continue;
-            }
-            self.visit(value);
-            for field in fields.clone() {
-                self.visit(&field[index]);
+        enum Item<'a> {
+            Val(&'a Value),
+            Collection(Option<CollectionId>),
+        }
+        let mut stack: Vec<Item<'_>> = Vec::new();
+        Self::push_columns(columns, keep, &mut |v| stack.push(Item::Val(v)));
+        while let Some(item) = stack.pop() {
+            match item {
+                Item::Collection(collection_id) => {
+                    self.collections += 1;
+                    if let Some(id) = collection_id {
+                        if self.ids.len() < MAX_COLLECTIONS {
+                            self.ids.push(id);
+                        }
+                    }
+                }
+                Item::Val(value) => match value {
+                    Value::Table(TableInstance { columns, collection_id, .. })
+                    | Value::Columns(ColumnsInstance { columns, collection_id, .. }) => {
+                        stack.push(Item::Collection(*collection_id));
+                        Self::push_columns(columns, &[], &mut |v| stack.push(Item::Val(v)));
+                    }
+                    Value::Ref(RefTarget::Heap { alloc_id, .. }) => self.heap_ids.push(*alloc_id),
+                    Value::Struct { fields, .. }
+                    | Value::Enum { payload: fields, .. }
+                    | Value::Tuple(fields)
+                    | Value::Array(fields) => {
+                        for field in fields.iter().rev() {
+                            stack.push(Item::Val(field));
+                        }
+                    }
+                    _ => {}
+                },
             }
         }
     }
 
-    pub(crate) fn visit(&mut self, value: &Value) {
-        match value {
-            Value::Table(TableInstance { columns, collection_id, .. })
-            | Value::Columns(ColumnsInstance { columns, collection_id, .. }) => {
-                self.visit_columns(columns, &[]);
-                self.collections += 1;
-                if let Some(id) = collection_id {
-                    if self.ids.len() < MAX_COLLECTIONS {
-                        self.ids.push(*id);
+    fn push_columns<'a>(
+        columns: &'a [ColumnData],
+        keep: &[bool],
+        push: &mut impl FnMut(&'a Value),
+    ) {
+        // Physical columns are separate, but ownership follows logical rows.
+        // Skip primitive-only tables without scanning any rows.
+        let fields: Vec<&Vec<Value>> = columns
+            .iter()
+            .filter_map(|column| match column {
+                ColumnData::Generic(values) => Some(values),
+                _ => None,
+            })
+            .collect();
+        let Some(first) = fields.first() else { return };
+        for index in (0..first.len()).rev() {
+            if keep.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            for col in fields.iter().rev() {
+                push(&col[index]);
+            }
+        }
+    }
+
+    /// Iteratively records and dismantles `root` so deep recursive structures
+    /// neither overflow `Releases` traversal nor Rust's recursive `Drop`.
+    pub(crate) fn consume(&mut self, root: Value) {
+        enum Item {
+            Val(Value),
+            Collection(Option<CollectionId>),
+        }
+        let mut stack = vec![Item::Val(root)];
+        while let Some(item) = stack.pop() {
+            match item {
+                Item::Collection(collection_id) => {
+                    self.collections += 1;
+                    if let Some(id) = collection_id {
+                        if self.ids.len() < MAX_COLLECTIONS {
+                            self.ids.push(id);
+                        }
                     }
                 }
+                Item::Val(value) => match value {
+                    Value::Table(TableInstance { columns, collection_id, .. })
+                    | Value::Columns(ColumnsInstance { columns, collection_id, .. }) => {
+                        stack.push(Item::Collection(collection_id));
+                        let mut generic: Vec<Vec<Value>> = columns
+                            .into_iter()
+                            .filter_map(|column| match column {
+                                ColumnData::Generic(values) => Some(values),
+                                _ => None,
+                            })
+                            .collect();
+                        if !generic.is_empty() {
+                            while !generic[0].is_empty() {
+                                for col in generic.iter_mut().rev() {
+                                    if let Some(v) = col.pop() {
+                                        stack.push(Item::Val(v));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Value::Ref(RefTarget::Heap { alloc_id, .. }) => self.heap_ids.push(alloc_id),
+                    Value::Struct { fields, .. }
+                    | Value::Enum { payload: fields, .. }
+                    | Value::Tuple(fields)
+                    | Value::Array(fields) => {
+                        for field in fields.into_iter().rev() {
+                            stack.push(Item::Val(field));
+                        }
+                    }
+                    _ => {}
+                },
             }
-            Value::Ref(RefTarget::Heap { alloc_id, .. }) => self.heap_ids.push(*alloc_id),
-            Value::Struct { fields, .. }
-            | Value::Enum { payload: fields, .. }
-            | Value::Tuple(fields)
-            | Value::Array(fields) => {
-                for field in fields {
-                    self.visit(field);
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -795,7 +900,8 @@ impl<'m> Vm<'m> {
                         new_value: val,
                     });
                 } else {
-                    *g = val;
+                    let prev = std::mem::replace(g, val);
+                    dismantle_value(prev);
                 }
             }
             Statement::Swap { a, b, span } => {
@@ -809,10 +915,10 @@ impl<'m> Vm<'m> {
                     if let Some(val) = self.frames[frame_idx].locals[place.local.index()].take() {
                         self.drop_value(val);
                     }
-                } else if let Ok(val) = self.read_place(frame_idx, place, *span) {
-                    let mut no_trace = None;
-                    let _ = self.write_place(frame_idx, place, Value::Unit, *span, &mut no_trace);
-                    self.drop_value(val);
+                } else if let Ok(rt) = self.make_ref_target(frame_idx, place, *span) {
+                    if let Ok(val) = self.take_target_value(&rt, *span, "dropping uninitialized value") {
+                        self.drop_value(val);
+                    }
                 }
             }
             Statement::StorageLive { local, .. } => {
@@ -993,10 +1099,15 @@ impl<'m> Vm<'m> {
             }
             Terminator::Return { value, span } => {
                 let ret = self.eval_operand(frame_idx, value, *span)?;
-                let popped = self
+                let mut popped = self
                     .frames
                     .pop()
                     .ok_or_else(|| VmError::Runtime("return with empty call stack".into()))?;
+                for slot in popped.locals.iter_mut() {
+                    if let Some(val) = slot.take() {
+                        dismantle_value(val);
+                    }
+                }
                 if !popped.is_boundary {
                     if let Some(caller_idx) = self.frames.len().checked_sub(1) {
                         if let Some(ref d) = popped.dst {
