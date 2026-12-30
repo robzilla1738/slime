@@ -205,6 +205,7 @@ fn primitives_replay_happy_path_and_strict_outcome_checks() {
     let bar = RecordedBarrier::new(4, 2);
     let clk = RecordedClock::new(5);
 
+    let close_done = std::sync::Barrier::new(2);
     std::thread::scope(|scope| {
         let cores = rec.split_cores();
         let (c0, c1) = cores.split_at_mut(1);
@@ -222,6 +223,7 @@ fn primitives_replay_happy_path_and_strict_outcome_checks() {
                 TaskYield::Ready(5 | 6)
             ));
             assert_eq!(ch.close(&mut rt, 1), TaskYield::Ready(()));
+            close_done.wait();
         });
         scope.spawn(|| {
             let mut rt = SyncRuntime::Record(&mut c1[0]);
@@ -242,23 +244,15 @@ fn primitives_replay_happy_path_and_strict_outcome_checks() {
                 }),
                 TaskYield::Ready(1 | 6)
             ));
-            let mut closed_or_empty = false;
-            for _ in 0..10_000 {
-                match ch.try_recv(&mut rt, 2) {
-                    TaskYield::Ready(ChanRecvStatus::Closed) => {
-                        closed_or_empty = true;
-                        break;
-                    }
-                    TaskYield::Ready(ChanRecvStatus::Empty) => {
-                        std::thread::yield_now();
-                    }
-                    other => panic!("unexpected recv before close: {other:?}"),
-                }
-            }
-            assert!(closed_or_empty);
+            close_done.wait();
+            assert_eq!(
+                ch.try_recv(&mut rt, 2),
+                TaskYield::Ready(ChanRecvStatus::Closed)
+            );
         });
     });
     let arch = rec.finish(empty_outcome());
+    assert!(arch.is_complete());
     let bin = encode_multicore_bin(&arch).expect("encode");
     let dec = decode_multicore_bin(&bin).expect("decode");
 
@@ -355,7 +349,7 @@ fn primitives_replay_happy_path_and_strict_outcome_checks() {
                 }
                 5 => match r_ch.try_recv(&mut rt, 2) {
                     TaskYield::Ready(ChanRecvStatus::Closed) => s1 = 6,
-                    TaskYield::Ready(ChanRecvStatus::Empty) | TaskYield::Wait => {}
+                    TaskYield::Wait => {}
                     other => panic!("unexpected replay recv: {other:?}"),
                 },
                 _ => {}
