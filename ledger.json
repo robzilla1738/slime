@@ -642,7 +642,19 @@
    "agent": "m02-builder",
    "branch": "v0.1.0/work/M02-gradients-of-any-function",
    "since": "2026-12-30T22:48:57Z",
-   "until": "2026-12-31T10:48:57Z"
+   "until": "2026-12-31T10:50:32Z",
+   "writes": [
+    "crates/slime-mir/src/autodiff",
+    "crates/slime-mir/src/lib.rs",
+    "crates/slime-stdlib/src/lib.rs",
+    "crates/slime-stdlib/tests/m02_grad_runtime.rs",
+    "crates/slime-stdlib/tests/source_no_tests.rs",
+    "crates/slime-stdlib/tests/stdlib_check.rs",
+    "crates/slime-stdlib/tests/stdlib_dedup_review.rs",
+    "crates/slime-vm/tests/m02_autodiff.rs",
+    "docs/v0.1.0/evidence/orders/M02/README.md",
+    "std/grad.slime"
+   ]
   },
   "X02": {
    "agent": "x02-builder",
