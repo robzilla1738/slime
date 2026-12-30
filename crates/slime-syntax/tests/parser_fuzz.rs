@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, missing_docs)]
 
 use slime_diagnostics::FileId;
-use slime_syntax::{parse, parse_with_edition, Edition};
+use slime_syntax::{format_module, parse, parse_with_edition, Edition};
 
 const TOKENS: &[&str] = &[
     "fn", "struct", "enum", "trait", "impl", "capability", "mod", "use", "pub", "let", "mut",
@@ -55,4 +55,3 @@ fn deterministic_token_soup_fuzz_100k_never_panics() {
     }
 }
 
-use slime_syntax::format_module;

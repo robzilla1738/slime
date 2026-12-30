@@ -118,6 +118,7 @@ fn main() {
         }
     }
 
+    let started = std::time::Instant::now();
     let per_thread = iterations / threads;
     let remainder = iterations % threads;
     let done = Arc::new(AtomicU64::new(0));
@@ -144,7 +145,6 @@ fn main() {
             (tid, checksum)
         }));
     }
-    let started = std::time::Instant::now();
     let mut checksum = 0u64;
     for handle in handles {
         match handle.join() {
@@ -152,7 +152,7 @@ fn main() {
             Err(payload) => {
                 let info = failed.load(Ordering::Relaxed);
                 eprintln!(
-                    "parser_fuzz panic: thread={} iteration={} seed={seed}",
+                    "parser_fuzz panic: thread={} near_iteration={} seed={seed}",
                     info >> 32,
                     info & 0xffff_ffff
                 );

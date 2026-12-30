@@ -8,6 +8,7 @@ use std::fmt;
 use std::str::FromStr;
 
 pub mod ast;
+mod forms;
 mod fmt_spec;
 mod format;
 mod incremental;
