@@ -961,6 +961,15 @@ impl RefState {
                 } else if let Some(outcome) = self.poll_send_axis(id, chan, value, deadline, false)
                 {
                     self.finish_poll_outcome(id, outcome);
+                } else {
+                    self.park(
+                        id,
+                        Wait::Send {
+                            chan,
+                            value,
+                            deadline,
+                        },
+                    );
                 }
             }
             Wait::Recv { chan, deadline } => {
@@ -998,9 +1007,23 @@ impl RefState {
                 }
             }
             Wait::Join(scope) => {
-                if cancel_requested {
+                if !self.scope_complete(scope) {
+                    if cancel_requested {
+                        self.cancel_scope(scope);
+                    }
+                    self.park(id, Wait::Join(scope));
+                } else if cancel_requested {
                     self.tasks.get_mut(&id).expect("task").wait = None;
-                    self.cancel_task_now(id);
+                    let failure = self
+                        .scopes
+                        .get(&scope)
+                        .and_then(|s| s.failures.iter().next().map(|(_, &code)| code));
+                    match failure {
+                        Some(code) => {
+                            self.trap_task(id, code);
+                        }
+                        None => self.cancel_task_now(id),
+                    }
                 } else {
                     self.try_join(id, scope)?;
                 }
@@ -1467,6 +1490,10 @@ impl RefState {
         let Some(lk) = self.locks.get(&lock).cloned() else {
             return Err(RefError::Bound("unknown lock"));
         };
+        if lk.owner.is_some_and(|(owner, _)| owner == id) {
+            self.trap_task(id, 5);
+            return Ok(());
+        }
         if lk.owner.is_none() && lk.waiters.is_empty() {
             let t = self.locks.get_mut(&lock).expect("lock");
             let ticket = t.next_ticket;
@@ -1778,6 +1805,10 @@ impl RefState {
     }
 
     fn request_cancel(&mut self, id: RefTaskId) {
+        let waiting_incomplete_join = self.tasks.get(&id).and_then(|task| match task.wait {
+            Some(Wait::Join(scope)) if !self.scope_complete(scope) => Some(scope),
+            _ => None,
+        });
         let Some(task) = self.tasks.get_mut(&id) else {
             return;
         };
@@ -1785,6 +1816,9 @@ impl RefState {
             return;
         }
         task.cancel_requested = true;
+        if waiting_incomplete_join.is_some() {
+            return;
+        }
         match task.status {
             RefTaskStatus::Parked => {
                 task.status = RefTaskStatus::Runnable;

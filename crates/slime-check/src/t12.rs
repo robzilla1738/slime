@@ -600,27 +600,53 @@ impl Checker<'_> {
                     );
                     continue;
                 }
-                if self.hir.def_is_linear(ty) && !self.cur_fn_has_on_cancel {
-                    self.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "`@linear` handle `{lname}` captured by `spawn` requires `@on_cancel` cleanup"
-                        ))
-                        .with_code("E0423")
-                        .with_primary(*cap_sp, "mark a cleanup handler `@on_cancel` or consume before `tasks`"),
-                    );
-                    continue;
-                }
+                let direct_linear_def = matches!(
+                    ty,
+                    Ty::Named(did, _) if self.hir.def(*did).is_some_and(|d| d.attrs.is_linear)
+                );
                 if let Some(why) = self.check_boundary(ty, Boundary::Scoped, *cap_sp) {
-                    self.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "spawned task cannot capture `{lname}` ({why})"
-                        ))
-                        .with_code("E0422")
-                        .with_primary(*cap_sp, "not safe to share across threads"),
-                    );
+                    if direct_linear_def && !self.cur_fn_has_on_cancel {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`@linear` handle `{lname}` captured by `spawn` requires `@on_cancel` cleanup ({why})"
+                            ))
+                            .with_code("E0423")
+                            .with_primary(*cap_sp, "mark a cleanup handler `@on_cancel` or consume before `tasks`"),
+                        );
+                    } else {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "spawned task cannot capture `{lname}` ({why})"
+                            ))
+                            .with_code("E0422")
+                            .with_primary(*cap_sp, "not safe to share across threads"),
+                        );
+                    }
                     continue;
                 }
-                is_send_handle = matches!(ty, Ty::BuiltinHandle(hk) if hk.is_send());
+                if let Some(linear_why) = self.hir.linear_handle_reason(ty) {
+                    if !self.cur_fn_has_on_cancel {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`@linear` handle `{lname}` captured by `spawn` requires `@on_cancel` cleanup ({linear_why})"
+                            ))
+                            .with_code("E0423")
+                            .with_primary(*cap_sp, "mark a cleanup handler `@on_cancel` or consume before `tasks`"),
+                        );
+                        continue;
+                    }
+                    if self.task_captures.iter().any(|c| c.local == *lid) {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "spawned task cannot share non-Sync handle `{lname}` across tasks ({linear_why})"
+                            ))
+                            .with_code("E0422")
+                            .with_primary(*cap_sp, "move this handle into a single task instead of sharing it"),
+                        );
+                        continue;
+                    }
+                    is_send_handle = true;
+                }
             }
             let sources = self.borrowed_views.get(lid)
                 .map(|info| info.sources.clone()).unwrap_or_default();
@@ -739,7 +765,11 @@ impl Checker<'_> {
         collect_expr_free_locals(&body_expr, &bound, &mut free);
         for (lid, sp) in free {
             if let Some(ty) = self.local_types.get(&lid).map(|t| self.tctx.zonk(t, true)) {
-                if let Some(why) = self.check_boundary(&ty, Boundary::Scoped, sp) {
+                let why = self
+                    .hir
+                    .linear_handle_reason(&ty)
+                    .or_else(|| self.check_boundary(&ty, Boundary::Scoped, sp));
+                if let Some(why) = why {
                     let lname = self.hir.local(lid).map_or("?", |l| l.name.as_str());
                     self.diagnostics.push(
                         Diagnostic::error(format!("`par for` cannot capture `{lname}` ({why})"))
@@ -878,8 +908,14 @@ fn hir_type_has_gpu_buffer(
 
 pub(crate) fn block_contains_spawn(block: &HirBlock) -> bool {
     block.stmts.iter().any(|stmt| match &stmt.kind {
-        HirStmtKind::Expr { expr, .. } | HirStmtKind::Let { init: expr, .. } => expr_contains_spawn(expr),
-        _ => false,
+        HirStmtKind::Expr { expr, .. } => expr_contains_spawn(expr),
+        HirStmtKind::Let {
+            init, else_branch, ..
+        } => expr_contains_spawn(init) || else_branch.as_deref().is_some_and(block_contains_spawn),
+        HirStmtKind::Assign { target, value, .. } => {
+            expr_contains_spawn(target) || expr_contains_spawn(value)
+        }
+        HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => false,
     }) || block.tail.as_deref().is_some_and(expr_contains_spawn)
 }
 
@@ -975,15 +1011,114 @@ fn expr_contains_spawn(expr: &HirExpr) -> bool {
 }
 
 trait HirLinearHelper {
-    fn def_is_linear(&self, ty: &Ty) -> bool;
+    fn linear_handle_reason(&self, ty: &Ty) -> Option<String>;
 }
 
 impl HirLinearHelper for HirModule {
-    fn def_is_linear(&self, ty: &Ty) -> bool {
-        match ty {
-            Ty::Named(did, _) => self.def(*did).is_some_and(|d| d.attrs.is_linear),
-            Ty::BuiltinHandle(_) => true,
-            _ => false,
+    fn linear_handle_reason(&self, ty: &Ty) -> Option<String> {
+        linear_handle_reason_inner(self, ty, &mut HashSet::new())
+    }
+}
+
+fn linear_handle_reason_inner(
+    hir: &HirModule,
+    ty: &Ty,
+    visited: &mut HashSet<slime_hir::DefId>,
+) -> Option<String> {
+    match ty {
+        Ty::WaitEvent(_) => Some("`@linear` handle `WaitEvent` is not Sync".to_owned()),
+        Ty::BuiltinHandle(hk) => Some(format!(
+            "`@linear` handle `{}` is not Sync",
+            hk.name()
+        )),
+        Ty::Option(t)
+        | Ty::Array(t, _)
+        | Ty::Slice(t)
+        | Ty::VecList(t)
+        | Ty::Table(t)
+        | Ty::Columns(t)
+        | Ty::Set(t)
+        | Ty::View(t)
+        | Ty::Owned(t)
+        | Ty::Shared(t)
+        | Ty::Box(t)
+        | Ty::Secret(t)
+        | Ty::Range(t) => linear_handle_reason_inner(hir, t, visited),
+        Ty::Result(a, b) | Ty::Map(a, b) => linear_handle_reason_inner(hir, a, visited)
+            .or_else(|| linear_handle_reason_inner(hir, b, visited)),
+        Ty::Tuple(ts) => ts.iter().enumerate().find_map(|(i, t)| {
+            linear_handle_reason_inner(hir, t, visited)
+                .map(|reason| format!("field {i} of tuple: {reason}"))
+        }),
+        Ty::Named(did, args) => {
+            let name = hir
+                .def(*did)
+                .map(|d| d.name.clone())
+                .or_else(|| hir.structs.get(did).map(|s| s.name.clone()))
+                .or_else(|| hir.enums.get(did).map(|e| e.name.clone()))
+                .unwrap_or_else(|| "?".to_owned());
+            if hir.def(*did).is_some_and(|d| d.attrs.is_linear) {
+                return Some(format!("`@linear` handle `{name}` is not Sync"));
+            }
+            if !visited.insert(*did) {
+                return None;
+            }
+            let found = hir
+                .structs
+                .get(did)
+                .and_then(|s| {
+                    s.fields.iter().find_map(|f| {
+                        linear_handle_reason_inner(
+                            hir,
+                            &subst_ty(&resolve_hir_type(hir, &f.ty), args),
+                            visited,
+                        )
+                        .map(|reason| named_field("field", &s.name, &f.name, reason))
+                    })
+                })
+                .or_else(|| {
+                    hir.enums.get(did).and_then(|e| {
+                        e.variants.iter().find_map(|v| match &v.kind {
+                            slime_hir::HirVariantKind::Unit => None,
+                            slime_hir::HirVariantKind::Tuple(ts) => {
+                                ts.iter().enumerate().find_map(|(i, t)| {
+                                    linear_handle_reason_inner(
+                                        hir,
+                                        &subst_ty(&resolve_hir_type(hir, t), args),
+                                        visited,
+                                    )
+                                    .map(|reason| {
+                                        format!(
+                                            "variant `{}`, field `{i}` of `{}`: {reason}",
+                                            v.name, e.name
+                                        )
+                                    })
+                                })
+                            }
+                            slime_hir::HirVariantKind::Struct(fs) => fs.iter().find_map(|f| {
+                                linear_handle_reason_inner(
+                                    hir,
+                                    &subst_ty(&resolve_hir_type(hir, &f.ty), args),
+                                    visited,
+                                )
+                                .map(|reason| {
+                                    format!(
+                                        "variant `{}`, field `{}` of `{}`: {reason}",
+                                        v.name, f.name, e.name
+                                    )
+                                })
+                            }),
+                        })
+                    })
+                });
+            visited.remove(did);
+            found.or_else(|| {
+                args.iter().enumerate().find_map(|(i, a)| {
+                    linear_handle_reason_inner(hir, a, visited)
+                        .map(|reason| format!("type argument {} of `{name}`: {reason}", i + 1))
+                })
+            })
         }
+        _ => None,
     }
 }

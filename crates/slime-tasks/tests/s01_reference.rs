@@ -940,3 +940,107 @@ fn cancellation_finishes_external_and_blocking_waits() {
     )));
     assert_eq!(returned.classify(), Classification::Terminal);
 }
+
+#[test]
+fn nested_join_waits_for_inner_cleanup_when_outer_sibling_traps() {
+    let mut state = RefState::new(2);
+    state
+        .add_scope(RefScopeId(0), None, None, None)
+        .expect("outer");
+    state
+        .add_task(
+            RefTaskId(1),
+            RefScopeId(0),
+            vec![RefOp::JoinScope(RefScopeId(1))],
+        )
+        .expect("parent");
+    state
+        .add_scope(RefScopeId(1), None, None, Some(RefTaskId(1)))
+        .expect("inner");
+    state
+        .add_task(RefTaskId(2), RefScopeId(1), vec![RefOp::ExternalWait])
+        .expect("inner child");
+    state
+        .set_cleanups(RefTaskId(2), vec!["inner_res".into()])
+        .expect("cleanup");
+    state
+        .add_task(RefTaskId(3), RefScopeId(0), vec![RefOp::Trap(9)])
+        .expect("trapper");
+
+    let joined = state
+        .transition(RefAction::Step(RefTaskId(1)))
+        .expect("parent joins inner");
+    assert_eq!(joined.task_status(RefTaskId(1)), Some(RefTaskStatus::Parked));
+    let child_parked = joined
+        .transition(RefAction::Step(RefTaskId(2)))
+        .expect("inner child parks");
+    let trapped = child_parked
+        .transition(RefAction::Step(RefTaskId(3)))
+        .expect("outer sibling traps");
+
+    // Parent must remain parked while inner child still has pending cleanup.
+    assert_eq!(trapped.task_status(RefTaskId(1)), Some(RefTaskStatus::Parked));
+    assert_eq!(trapped.scope_live(RefScopeId(1)), Some(1));
+    assert!(trapped.scope_live(RefScopeId(0)).unwrap_or(0) >= 1);
+
+    let child_cancelled = trapped
+        .transition(RefAction::Step(RefTaskId(2)))
+        .expect("inner child cancels");
+    assert_eq!(
+        child_cancelled.task_status(RefTaskId(2)),
+        Some(RefTaskStatus::Cancelled)
+    );
+    assert_eq!(child_cancelled.scope_live(RefScopeId(1)), Some(0));
+    assert!(trace_has(&child_cancelled, |e| matches!(
+        e,
+        RefEvent::CancelCleanup { task: RefTaskId(2), resource } if resource == "inner_res"
+    )));
+    assert_eq!(
+        child_cancelled.task_status(RefTaskId(1)),
+        Some(RefTaskStatus::Runnable)
+    );
+
+    let done = child_cancelled
+        .transition(RefAction::Step(RefTaskId(1)))
+        .expect("parent exits after inner cleanup");
+    assert_eq!(done.task_status(RefTaskId(1)), Some(RefTaskStatus::Cancelled));
+    assert_eq!(done.scope_live(RefScopeId(0)), Some(0));
+    assert_eq!(done.classify(), Classification::Terminal);
+}
+
+#[test]
+fn reentrant_lock_traps_panic_5_instead_of_deadlocking() {
+    let mut state = RefState::new(1);
+    state
+        .add_scope(RefScopeId(0), None, None, None)
+        .expect("scope");
+    state.add_lock(RefLockId(0)).expect("lock");
+    state
+        .add_task(
+            RefTaskId(1),
+            RefScopeId(0),
+            vec![RefOp::Lock(RefLockId(0)), RefOp::Lock(RefLockId(0))],
+        )
+        .expect("task");
+
+    let held = state
+        .transition(RefAction::Step(RefTaskId(1)))
+        .expect("acquire lock");
+    assert_eq!(held.lock_owner(RefLockId(0)), Some(RefTaskId(1)));
+    let trapped = held
+        .transition(RefAction::Step(RefTaskId(1)))
+        .expect("reenter lock traps");
+    assert_eq!(
+        trapped.task_status(RefTaskId(1)),
+        Some(RefTaskStatus::Trapped)
+    );
+    assert_eq!(trapped.lock_owner(RefLockId(0)), None);
+    assert!(trace_has(&trapped, |e| matches!(
+        e,
+        RefEvent::Trap {
+            task: RefTaskId(1),
+            code: 5
+        }
+    )));
+    assert_eq!(trapped.classify(), Classification::Terminal);
+}

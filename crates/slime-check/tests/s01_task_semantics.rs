@@ -219,6 +219,41 @@ fn refusals_name_the_blocking_field_and_reject_erased_closures() {
         "E0331",
         "GPU buffer",
     );
+    assert_error(
+        "@!trusted\nstruct P { blocker: Ptr<i32> }\nfn need() -> f32 uses { Clock } { Clock.delta_secs() }\nfn f(p: P) -> i32 { let mut out = 0i32\nwith { Clock: p } { out = { tasks { spawn { let _ = need() } }; 1i32 } }\nout }",
+        "E0425",
+        "blocker",
+    );
+    assert_error(
+        "@!trusted\nstruct P { blocker: Ptr<i32> }\nfn need() -> f32 uses { Clock } { Clock.delta_secs() }\nfn f(p: P, opt: Option<i32>) -> i32 { with { Clock: p } { let Some(v) = opt else { tasks { spawn { let _ = need() } }; return 0i32 }; v } }",
+        "E0425",
+        "blocker",
+    );
+    assert_error(
+        "@!trusted\nstruct P { blocker: Ptr<i32> }\nfn need() -> f32 uses { Clock } { Clock.delta_secs() }\nfn f(p: P) -> i64 { let mut total = 0i64\nwith { Clock: p } { total = par for i in 0usize..4usize { let _ = need(); i.to_i64() } }\ntotal }",
+        "E0425",
+        "blocker",
+    );
+    assert_error(
+        "fn f(file: File) { par for _i in 0usize..4usize { let _x = file } }",
+        "E0422",
+        "File",
+    );
+    assert_error(
+        "struct Holder { keep: i32, fhandle: File }\nfn f(h: Holder) { par for _i in 0usize..4usize { let _x = h.keep } }",
+        "E0422",
+        "fhandle",
+    );
+    assert_error(
+        "struct Holder { keep: i32, fhandle: File }\n@on_cancel\nfn f(h: Holder) { tasks { spawn { let _a = h.keep }; spawn { let _b = h.keep } } }",
+        "E0422",
+        "fhandle",
+    );
+    assert_error(
+        "struct Holder { keep: i32, fhandle: File }\nfn f(h: Holder) { tasks { spawn { let _a = h.keep } } }",
+        "E0423",
+        "fhandle",
+    );
 }
 
 struct TyCase {
