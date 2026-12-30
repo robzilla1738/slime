@@ -390,6 +390,12 @@
     "docs/v0.1.0/evidence/orders/B04/README.md"
    ]
   },
+  "L03": {
+   "agent": "l03-builder",
+   "branch": "v0.1.0/work/L03-make-recursive-structures-ordinary",
+   "since": "2026-12-30T08:21:15Z",
+   "until": "2026-12-30T20:21:15Z"
+  },
   "L07": {
    "agent": "l07-builder",
    "branch": "v0.1.0/work/L07-close-the-value-and-numerics-model",
