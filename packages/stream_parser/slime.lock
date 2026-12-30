@@ -2,17 +2,21 @@
 lock_version = 1
 toolchain = "slime-0.0.10"
 targets = ["native", "web"]
+interface_version = 1
+type_projection_version = 1
 
 [[package]]
 name = "json"
 version = "0.3.0"
-source = "path:std"
+source = "sha256:675da7332a1e30c85b6f8522d708ac805162a4117b8969b43aadd6eb8cd53a61"
 sha256 = "675da7332a1e30c85b6f8522d708ac805162a4117b8969b43aadd6eb8cd53a61"
 dependencies = []
+origin = "path"
 
 [[package]]
 name = "scan"
 version = "0.1.0"
-source = "path:scan"
+source = "sha256:9449d369a9e3891df4e11316e579eefed996b6357b33797c45e9a4a7df71d6b6"
 sha256 = "9449d369a9e3891df4e11316e579eefed996b6357b33797c45e9a4a7df71d6b6"
 dependencies = ["json"]
+origin = "path"

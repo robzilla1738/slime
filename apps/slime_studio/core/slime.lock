@@ -2,10 +2,13 @@
 lock_version = 1
 toolchain = "slime-0.0.10"
 targets = ["native", "web"]
+interface_version = 1
+type_projection_version = 1
 
 [[package]]
 name = "slime_studio_core"
 version = "0.4.0"
-source = "path:slime_studio_core"
+source = "sha256:b4aa26da9ae377731402dfce8484c9836751507c969dbef0b2ed86ca8cb32ddd"
 sha256 = "b4aa26da9ae377731402dfce8484c9836751507c969dbef0b2ed86ca8cb32ddd"
 dependencies = []
+origin = "path"

@@ -51,6 +51,17 @@ pub struct PackageMeta {
     pub trusted: bool,
     /// Native libraries linked via `-l<name>` / dynamic preload (requires `trusted = true`).
     pub links: Vec<String>,
+    /// Raw `[package] slime = "..."` language/compiler requirement, if declared.
+    pub slime_requirement: Option<String>,
+}
+
+/// Activation rules for one named package feature.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FeatureSpec {
+    /// Feature tokens this feature enables (`dep:name`, `dep/feature`, or another feature).
+    pub enables: Vec<String>,
+    /// Other features of this package that cannot be enabled at the same time.
+    pub conflicts: Vec<String>,
 }
 
 /// Dependency origin (local path, versioned vendor cache, pinned Git commit, or static registry).
@@ -74,6 +85,15 @@ pub enum DepSource {
         /// Exact semantic version.
         version: semver::Version,
     },
+    /// Versioned vendor cache selected from a semantic version range.
+    VendorRange(semver::VersionReq),
+    /// Static index registry resolved from a semantic version range.
+    RegistryRange {
+        /// Registry directory path or URL.
+        registry: String,
+        /// Compatible semantic version range.
+        req: semver::VersionReq,
+    },
 }
 
 /// Dependency specification inside `[dependencies]` or `[target.<t>.dependencies]`.
@@ -89,6 +109,12 @@ pub struct DepSpec {
     pub capabilities: Vec<String>,
     /// Explicitly permits this dependency (or its transitive closure) to declare `trusted = true`.
     pub allow_trusted: bool,
+    /// Features requested on this dependency.
+    pub features: Vec<String>,
+    /// Whether this dependency is only active when a feature enables it.
+    pub optional: bool,
+    /// Whether the dependency's `default` feature is enabled by default.
+    pub default_features: bool,
 }
 
 /// `[lib]` target entry.
@@ -146,6 +172,10 @@ pub struct Manifest {
     pub tests: Vec<TestTarget>,
     /// Declared static resource paths.
     pub resources: Vec<PathBuf>,
+    /// Package feature definitions.
+    pub features: BTreeMap<String, FeatureSpec>,
+    /// Root-level dependency overrides (`[overrides]`).
+    pub overrides: BTreeMap<String, DepSpec>,
 }
 
 impl Manifest {
@@ -205,6 +235,8 @@ impl Manifest {
                 "test",
                 "resources",
                 "native",
+                "features",
+                "overrides",
             ],
             "slime.toml",
             &mut warnings,
@@ -240,11 +272,13 @@ impl Manifest {
             if !is_valid_pkg_ident(&name) {
                 return Err(format!("invalid package name `{name}`"));
             }
+            let mut slime_requirement = None;
             if let Some(value) = pkg.get("slime") {
                 let raw = value
                     .as_str()
                     .ok_or_else(|| format!("package `{name}` `slime` version must be a string"))?;
                 check_min_compiler_version(&name, raw)?;
+                slime_requirement = Some(raw.to_owned());
             }
             let version = match pkg.get("version") {
                 Some(value) => value
@@ -330,6 +364,7 @@ impl Manifest {
                 edition,
                 trusted,
                 links,
+                slime_requirement,
             });
         }
 
@@ -421,6 +456,75 @@ impl Manifest {
                     path: PathBuf::from(path),
                 });
             }
+        }
+
+        if let Some(features) = root.get("features").and_then(TomlValue::as_table) {
+            for (feature, value) in features {
+                if !is_valid_feature_name(feature) {
+                    return Err(format!("invalid feature name `{feature}`"));
+                }
+                let spec = match value {
+                    TomlValue::Array(items) => FeatureSpec {
+                        enables: parse_string_array(items, &format!("[features].{feature}"))?,
+                        conflicts: Vec::new(),
+                    },
+                    TomlValue::Table(tbl) => {
+                        warn_unknown_keys(
+                            tbl,
+                            &["enables", "conflicts"],
+                            &format!("[features.{feature}]"),
+                            &mut warnings,
+                        );
+                        let enables = match tbl.get("enables") {
+                            None => Vec::new(),
+                            Some(TomlValue::Array(items)) => parse_string_array(
+                                items,
+                                &format!("[features.{feature}].enables"),
+                            )?,
+                            Some(_) => {
+                                return Err(format!(
+                                    "[features.{feature}].enables must be an array of strings"
+                                ));
+                            }
+                        };
+                        let conflicts = match tbl.get("conflicts") {
+                            None => Vec::new(),
+                            Some(TomlValue::Array(items)) => {
+                                let mut out = parse_string_array(
+                                    items,
+                                    &format!("[features.{feature}].conflicts"),
+                                )?;
+                                for conflict in &out {
+                                    if !is_valid_feature_name(conflict) {
+                                        return Err(format!(
+                                            "invalid conflicting feature name `{conflict}` in `{feature}`"
+                                        ));
+                                    }
+                                }
+                                out.sort();
+                                out.dedup();
+                                out
+                            }
+                            Some(_) => {
+                                return Err(format!(
+                                    "[features.{feature}].conflicts must be an array of strings"
+                                ));
+                            }
+                        };
+                        FeatureSpec { enables, conflicts }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "feature `{feature}` must be an array or table"
+                        ));
+                    }
+                };
+                m.features.insert(feature.clone(), spec);
+            }
+        }
+
+        if let Some(overrides) = root.get("overrides").and_then(TomlValue::as_table) {
+            m.overrides = parse_dep_table(overrides, "[overrides]", &mut warnings)?;
         }
 
         if let Some(res) = root.get("resources").and_then(TomlValue::as_array) {
@@ -551,6 +655,9 @@ fn parse_dep_table(
                 version: None,
                 capabilities: Vec::new(),
                 allow_trusted: false,
+                features: Vec::new(),
+                optional: false,
+                default_features: true,
             },
             TomlValue::Table(sub) => {
                 warn_unknown_keys(
@@ -564,6 +671,10 @@ fn parse_dep_table(
                         "version",
                         "capabilities",
                         "allow_trusted",
+                        "features",
+                        "optional",
+                        "default_features",
+                        "default-features",
                     ],
                     &format!("{section}.{name}"),
                     warnings,
@@ -595,9 +706,6 @@ fn parse_dep_table(
                         (DepSource::Path(PathBuf::from(p)), req)
                     }
                     (None, Some(pin), None, None) if rev.is_none() => {
-                        let v: semver::Version = pin
-                            .parse()
-                            .map_err(|e| format!("invalid vendor pin for `{name}`: {e}"))?;
                         let req = ver_str
                             .map(|s| {
                                 s.parse().map_err(|e| {
@@ -605,7 +713,15 @@ fn parse_dep_table(
                                 })
                             })
                             .transpose()?;
-                        (DepSource::Vendor(v), req)
+                        match pin.parse::<semver::Version>() {
+                            Ok(v) => (DepSource::Vendor(v), req),
+                            Err(_) => {
+                                let range: semver::VersionReq = pin.parse().map_err(|e| {
+                                    format!("invalid vendor pin for `{name}`: {e}")
+                                })?;
+                                (DepSource::VendorRange(range), req)
+                            }
+                        }
                     }
                     (None, None, Some(url), None) if !url.is_empty() => {
                         let r = rev.ok_or_else(|| {
@@ -635,16 +751,32 @@ fn parse_dep_table(
                         let v_raw = ver_str.ok_or_else(|| {
                             format!("registry dependency `{name}` must specify an exact `version`")
                         })?;
-                        let v: semver::Version = v_raw.parse().map_err(|e| {
-                            format!("registry dependency `{name}` needs exact semver version: {e}")
-                        })?;
-                        (
-                            DepSource::Registry {
-                                registry: reg.to_owned(),
-                                version: v.clone(),
-                            },
-                            Some(semver::VersionReq::parse(&format!("={v}")).expect("exact req")),
-                        )
+                        match v_raw.parse::<semver::Version>() {
+                            Ok(v) => (
+                                DepSource::Registry {
+                                    registry: reg.to_owned(),
+                                    version: v.clone(),
+                                },
+                                Some(
+                                    semver::VersionReq::parse(&format!("={v}"))
+                                        .expect("exact req"),
+                                ),
+                            ),
+                            Err(_) => {
+                                let req: semver::VersionReq = v_raw.parse().map_err(|e| {
+                                    format!(
+                                        "registry dependency `{name}` needs a version or range: {e}"
+                                    )
+                                })?;
+                                (
+                                    DepSource::RegistryRange {
+                                        registry: reg.to_owned(),
+                                        req,
+                                    },
+                                    None,
+                                )
+                            }
+                        }
                     }
                     _ => {
                         return Err(format!(
@@ -678,12 +810,53 @@ fn parse_dep_table(
                         format!("dependency `{name}` `allow_trusted` must be a boolean")
                     })?,
                 };
+                let optional = match sub.get("optional") {
+                    None => false,
+                    Some(value) => value.as_bool().ok_or_else(|| {
+                        format!("dependency `{name}` `optional` must be a boolean")
+                    })?,
+                };
+                let default_features = match (sub.get("default_features"), sub.get("default-features")) {
+                    (Some(_), Some(_)) => {
+                        return Err(format!(
+                            "dependency `{name}` must specify only one of `default_features` or `default-features`"
+                        ));
+                    }
+                    (None, None) => true,
+                    (Some(value), None) | (None, Some(value)) => value.as_bool().ok_or_else(|| {
+                        format!("dependency `{name}` `default_features` must be a boolean")
+                    })?,
+                };
+                let mut features = match sub.get("features") {
+                    None => Vec::new(),
+                    Some(TomlValue::Array(items)) => parse_string_array(
+                        items,
+                        &format!("{section}.{name}.features"),
+                    )?,
+                    Some(_) => {
+                        return Err(format!(
+                            "dependency `{name}` `features` must be an array of strings"
+                        ));
+                    }
+                };
+                for feature in &features {
+                    if !is_valid_feature_name(feature) {
+                        return Err(format!(
+                            "dependency `{name}` has invalid feature name `{feature}`"
+                        ));
+                    }
+                }
+                features.sort();
+                features.dedup();
                 DepSpec {
                     name: name.clone(),
                     source,
                     version,
                     capabilities,
                     allow_trusted,
+                    features,
+                    optional,
+                    default_features,
                 }
             }
             _ => return Err(format!("dependency `{name}` must be a path string or table")),
@@ -691,6 +864,25 @@ fn parse_dep_table(
         out.insert(name.clone(), spec);
     }
     Ok(out)
+}
+
+fn parse_string_array(items: &[TomlValue], where_: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let s = item
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("{where_} entries must be non-empty strings"))?;
+        out.push(s.to_owned());
+    }
+    Ok(out)
+}
+
+pub(crate) fn is_valid_feature_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && s.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
 }
 
 pub(crate) fn is_valid_pkg_ident(s: &str) -> bool {

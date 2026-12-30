@@ -2,17 +2,21 @@
 lock_version = 1
 toolchain = "slime-0.0.10"
 targets = ["native", "web"]
+interface_version = 1
+type_projection_version = 1
 
 [[package]]
 name = "liba"
 version = "0.1.0"
-source = "path:liba"
+source = "sha256:0689831c04fce461e2a30ebfed36a07ab532b6ca6160b343242be8636c12db1e"
 sha256 = "0689831c04fce461e2a30ebfed36a07ab532b6ca6160b343242be8636c12db1e"
 dependencies = []
+origin = "path"
 
 [[package]]
 name = "top"
 version = "0.1.0"
-source = "path:top"
+source = "sha256:5af9d35d5c50b6d58a232d4b6484285812f125cf0421cf59c951476f70f1e561"
 sha256 = "5af9d35d5c50b6d58a232d4b6484285812f125cf0421cf59c951476f70f1e561"
 dependencies = ["liba"]
+origin = "path"
