@@ -22,7 +22,7 @@ fn contains_secret_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>)
         Ty::Secret(_) => true,
         Ty::Option(t) | Ty::Array(t, _) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t)
         | Ty::Set(t) | Ty::Slice(t) | Ty::View(t) | Ty::MutView(t) | Ty::Owned(t)
-        | Ty::Shared(t) | Ty::Box(t) | Ty::Chan(t) | Ty::Lock(t)
+        | Ty::Shared(t) | Ty::Weak(t) | Ty::Box(t) | Ty::Chan(t) | Ty::Lock(t)
         | Ty::RecvState(t) | Ty::SendOwnedResult(t) | Ty::RecvWaitResult(t) | Ty::SendWaitResult(t) | Ty::WaitEvent(t) => contains_secret_inner(hir, t, visited),
         Ty::Result(a, b) | Ty::Map(a, b) => {
             contains_secret_inner(hir, a, visited) || contains_secret_inner(hir, b, visited)
@@ -390,6 +390,7 @@ impl Checker<'_> {
             | Ty::MutView(t)
             | Ty::Owned(t)
             | Ty::Shared(t)
+            | Ty::Weak(t)
             | Ty::Box(t)
             | Ty::Secret(t)
             | Ty::Chan(t)

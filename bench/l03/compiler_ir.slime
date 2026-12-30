@@ -1,0 +1,92 @@
+// L03 Raised Bar 5: Compiler IR CFG + const folding + iterative reachability (zero trusted code).
+
+@copy
+struct Inst {
+    op: i32,
+    a: i32,
+    b: i32,
+    val: i32,
+    live: bool,
+}
+
+@copy
+struct Block {
+    first_inst: usize,
+    inst_count: usize,
+    succ0: i32,
+    succ1: i32,
+    reachable: bool,
+}
+
+@copy
+struct FoldKey {
+    op: i32,
+    a: i32,
+    b: i32,
+}
+
+pub fn main() {
+    let nblocks = 4096usize
+    let mut blocks: Vec<Block> = Vec.with_capacity(nblocks)
+    let mut insts: Vec<Inst> = Vec.with_capacity(nblocks * 4usize)
+    let mut bi = 0usize
+    while bi < nblocks {
+        let first = insts.len()
+        insts.push(Inst { op: 0, a: 0, b: 0, val: (bi % 17usize).to_i32(), live: true })
+        insts.push(Inst { op: 0, a: 0, b: 0, val: (bi % 11usize).to_i32(), live: true })
+        insts.push(Inst { op: 1, a: first.to_i32(), b: (first + 1usize).to_i32(), val: 0, live: true })
+        insts.push(Inst { op: 2, a: (first + 2usize).to_i32(), b: (first + 1usize).to_i32(), val: 0, live: true })
+        let s0 = if bi * 2usize + 1usize < nblocks { (bi * 2usize + 1usize).to_i32() } else { -1 }
+        let s1 = if bi * 2usize + 2usize < nblocks { (bi * 2usize + 2usize).to_i32() } else { -1 }
+        blocks.push(Block { first_inst: first, inst_count: 4usize, succ0: s0, succ1: s1, reachable: false })
+        bi += 1usize
+    }
+
+    // Iterative DFS reachability
+    let mut stack: Vec<usize> = Vec.with_capacity(nblocks)
+    stack.push(0usize)
+    let mut reached = 0usize
+    while let Some(b) = stack.pop() {
+        if blocks[b].reachable {
+            continue
+        }
+        blocks[b].reachable = true
+        reached += 1usize
+        if blocks[b].succ0 >= 0 {
+            stack.push(blocks[b].succ0.to_usize())
+        }
+        if blocks[b].succ1 >= 0 {
+            stack.push(blocks[b].succ1.to_usize())
+        }
+    }
+
+    // Constant folding with struct-key GVN map
+    let mut gvn: Map<FoldKey, i32> = Map.with_capacity(2048usize)
+    let mut folded_sum = 0i64
+    let mut pass = 0
+    while pass < 10 {
+        let mut ii = 0usize
+        while ii < insts.len() {
+            let op = insts[ii].op
+            if op == 1 || op == 2 {
+                let va = insts[insts[ii].a.to_usize()].val
+                let vb = insts[insts[ii].b.to_usize()].val
+                let key = FoldKey { op, a: va, b: vb }
+                let res = match gvn.get(key) {
+                    Some(v) => v
+                    None => {
+                        let c = if op == 1 { va + vb } else { va * vb }
+                        gvn.insert(key, c)
+                        c
+                    }
+                }
+                insts[ii].val = res
+                folded_sum += res.to_i64()
+            }
+            ii += 1usize
+        }
+        pass += 1
+    }
+    println(reached)
+    println(folded_sum)
+}

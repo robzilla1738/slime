@@ -85,6 +85,7 @@ fn count_mir_traps_allocs(func: &slime_mir::Function) -> (usize, usize) {
                 | Statement::TableSetAt { .. }
                 | Statement::TableRemove { .. }
                 | Statement::TableSwapRemove { .. }
+                | Statement::TableTake { .. }
                 | Statement::ColumnsSetAt { .. }
                 | Statement::ColumnsRemove { .. }
                 | Statement::ColumnsSwapRemove { .. } => traps += 1,

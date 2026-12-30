@@ -91,12 +91,18 @@ impl MirLowerCtx<'_> {
                             s,
                         ));
                     }
-                    let key = self.collection_arg(b, &entry_args[0].value, s);
-                    let (slot, entry, hash) = map.probe(self, b, key.clone(), s);
+                    let key_local = self.collection_local(b, &entry_args[0].value, s);
+                    let (slot, entry, hash) = map.probe_place(self, b, &Place::local(key_local), s);
+                    let is_copy_key = self.module.is_type_copy(&map.key_ty);
+                    let (owned_key, scalar_key) = if is_copy_key {
+                        (None, Some(Operand::Copy(Place::local(key_local))))
+                    } else {
+                        (Some(key_local), None)
+                    };
                     return Some(self.finish_map_entry(
                         b,
                         &map,
-                        EntryKey { slot, entry, hash, owned_key: None, str_view: None, scalar_key: Some(key) },
+                        EntryKey { slot, entry, hash, owned_key, str_view: None, scalar_key },
                         method,
                         &args[0].value,
                         s,
@@ -122,7 +128,8 @@ impl MirLowerCtx<'_> {
             let entry = Operand::Copy(e_place.clone().field(2));
             let hash = Operand::Copy(e_place.clone().field(4));
             let key_place = e_place.field(3);
-            let (owned_key, scalar_key) = if text_key {
+            let is_owned_key = text_key || !self.module.is_type_copy(&map.key_ty);
+            let (owned_key, scalar_key) = if is_owned_key {
                 let tmp = b.new_temp(self.place_ty(&b.func, &key_place), s);
                 b.emit(Statement::Assign {
                     place: Place::local(tmp),
@@ -650,17 +657,17 @@ impl MirLowerCtx<'_> {
                 if map.is_text_key {
                     return Some(self.text_index_method(b, &map, (at, &source), method, args, s));
                 }
-                let key = self.collection_arg(b, &args[0].value, s);
+                let key_local = self.collection_local(b, &args[0].value, s);
                 if method == "insert" {
                     let value = args.get(1).map(|arg| self.collection_arg(b, &arg.value, s));
-                    let inserted = map.insert(self, b, key, value, s);
+                    let inserted = map.insert_place(self, b, key_local, value, s);
                     return Some(if matches!(source, Ty::Set(_)) {
                         inserted
                     } else {
                         unit
                     });
                 }
-                let (slot, entry, hash) = map.probe(self, b, key.clone(), s);
+                let (slot, entry, hash) = map.probe_place(self, b, &Place::local(key_local), s);
                 if method == "entry" {
                     let Ty::Map(_, _) = source else { unreachable!() };
                     let map_ty = self.place_ty(&b.func, &at);
@@ -677,6 +684,7 @@ impl MirLowerCtx<'_> {
                         },
                         span: s,
                     });
+                    let key = self.read_place_op(&b.func, Place::local(key_local));
                     let entry_ty = self.lower_checked_ty(self.check.expr_types.get(&id)?);
                     let etmp = b.new_temp(entry_ty, s);
                     b.emit(Statement::Assign {
@@ -722,7 +730,7 @@ impl MirLowerCtx<'_> {
                         inner: Box::new(value_ty.clone()),
                     }
                 } else {
-                    value_ty
+                    value_ty.clone()
                 };
                 self.maybe_row(b, payload.clone(), present, s, |this, b| {
                     let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
@@ -736,9 +744,28 @@ impl MirLowerCtx<'_> {
                         });
                         this.read_place_op(&b.func, Place::local(rtmp))
                     } else if let Some(ref keys) = map.keys {
-                        map.erase_index(this, b, slot, method == "swap_remove", s);
-                        keys.remove_and_drop(this, b, i.clone(), true, s);
-                        rows.take_remove(this, b, i, true, s)
+                        if method == "get" {
+                            rows.get(this, b, i, s)
+                        } else {
+                            map.erase_index(this, b, slot, method == "swap_remove", s);
+                            keys.remove_and_drop(this, b, i.clone(), true, s);
+                            rows.take_remove(this, b, i, true, s)
+                        }
+                    } else if !this.module.is_type_copy(&map.key_ty) {
+                        let p = map.value_place(this, b, i.clone(), false, s);
+                        if method == "get" {
+                            Operand::Copy(p)
+                        } else {
+                            let out = b.new_temp(value_ty, s);
+                            b.emit(Statement::Assign {
+                                place: Place::local(out),
+                                rvalue: Rvalue::Use(Operand::Copy(p)),
+                                span: s,
+                            });
+                            map.erase_index(this, b, slot, method == "swap_remove", s);
+                            rows.remove_and_drop(this, b, i, true, s);
+                            Operand::Copy(Place::local(out))
+                        }
                     } else {
                         let row = rows.get(this, b, i.clone(), s);
                         if method != "get" {
@@ -834,7 +861,13 @@ impl MirLowerCtx<'_> {
             };
             let _ = self.insert_text_key_val(b, &map, None, &view, value, s);
         } else {
-            let _ = map.insert(self, b, key_op, value, s);
+            let tmp = b.new_temp(self.operand_ty(&b.func, &key_op), s);
+            b.emit(Statement::Assign {
+                place: Place::local(tmp),
+                rvalue: Rvalue::Use(key_op),
+                span: s,
+            });
+            let _ = map.insert_place(self, b, tmp, value, s);
         }
     }
 
@@ -1101,6 +1134,50 @@ impl MirLowerCtx<'_> {
             };
             let ty = self.module.table_types[id.index()].elem_ty.clone();
             if matches!(source, Ty::Map(..)) {
+                let Type::Tuple(ref fields) = ty else {
+                    unreachable!("map entry")
+                };
+                if !self.module.is_type_copy(&fields[0]) {
+                    let val_mut = binders.get(1).is_some_and(|b| b.0);
+                    let view = self.buffer_view(b, table.clone(), val_mut, span);
+                    if let Some(kb) = binders.first() {
+                        if !matches!(kb.1.kind, HirPatternKind::Wildcard) {
+                            let ref_ty = Type::Ref {
+                                mutable: false,
+                                inner: Box::new(fields[0].clone()),
+                            };
+                            let rtmp = b.new_temp(ref_ty.clone(), span);
+                            b.emit(Statement::Assign {
+                                place: Place::local(rtmp),
+                                rvalue: Rvalue::Borrow {
+                                    mutable: false,
+                                    place: Place::local(view).index(idx).field(0),
+                                },
+                                span,
+                            });
+                            self.bind_pattern_mir(b, Place::local(rtmp), &ref_ty, &kb.1, span);
+                        }
+                    }
+                    if let Some(vb) = binders.get(1) {
+                        if !matches!(vb.1.kind, HirPatternKind::Wildcard) {
+                            let vref_ty = Type::Ref {
+                                mutable: vb.0,
+                                inner: Box::new(fields[1].clone()),
+                            };
+                            let vtmp = b.new_temp(vref_ty.clone(), span);
+                            b.emit(Statement::Assign {
+                                place: Place::local(vtmp),
+                                rvalue: Rvalue::Borrow {
+                                    mutable: vb.0,
+                                    place: Place::local(view).index(idx).field(1),
+                                },
+                                span,
+                            });
+                            self.bind_pattern_mir(b, Place::local(vtmp), &vref_ty, &vb.1, span);
+                        }
+                    }
+                    return None;
+                }
                 let row = b.new_temp(ty.clone(), span);
                 b.emit(Statement::Assign {
                     place: Place::local(row),
@@ -1110,10 +1187,7 @@ impl MirLowerCtx<'_> {
                     },
                     span,
                 });
-                let Type::Tuple(fields) = ty else {
-                    unreachable!("map entry")
-                };
-                for (n, ((_, pat), field_ty)) in binders.iter().zip(&fields).enumerate() {
+                for (n, ((_, pat), field_ty)) in binders.iter().zip(fields).enumerate() {
                     self.bind_pattern_mir(b, Place::local(row).field(n as u32), field_ty, pat, span);
                 }
                 if let Some((

@@ -254,6 +254,10 @@ fn elide_proven_intervals(f: &mut Function) -> bool {
                         invalidate_local(d.local.index(), &bounds, &mut env, &mut preds_cmp);
                     }
                 }
+                Statement::TableTake { table, dst, .. } => {
+                    invalidate_local(table.local.index(), &bounds, &mut env, &mut preds_cmp);
+                    invalidate_local(dst.local.index(), &bounds, &mut env, &mut preds_cmp);
+                }
                 Statement::ColumnsPop { columns, dst, .. }
                 | Statement::ColumnsRemove { columns, dst, .. }
                 | Statement::ColumnsSwapRemove { columns, dst, .. } => {
@@ -502,6 +506,10 @@ fn elide_proven_intervals(f: &mut Function) -> bool {
                     if let Some(d) = dst {
                         reset_local(d.local.index(), &mut env);
                     }
+                }
+                Statement::TableTake { table, dst, .. } => {
+                    reset_local(table.local.index(), &mut env);
+                    reset_local(dst.local.index(), &mut env);
                 }
                 Statement::ColumnsPop { columns, dst, .. }
                 | Statement::ColumnsRemove { columns, dst, .. }

@@ -400,6 +400,7 @@ fn for_each_stmt_written_local(stmt: &Statement, mut f: impl FnMut(LocalId)) {
         Statement::Assign { place, .. } | Statement::Drop { place, .. } => f(place.local),
         Statement::TableRemove { dst: Some(place), .. }
         | Statement::TableSwapRemove { dst: Some(place), .. }
+        | Statement::TableTake { dst: place, .. }
         | Statement::ColumnsPop { dst: Some(place), .. }
         | Statement::ColumnsRemove { dst: Some(place), .. }
         | Statement::ColumnsSwapRemove { dst: Some(place), .. }

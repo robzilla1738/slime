@@ -1,0 +1,34 @@
+//! Real-time @no_alloc DSP kernel returning 256 samples directly from slime-vm.
+//! Zero heap allocations; click "Play Tone" to hear the exact VM-rendered waveform.
+
+pub const TWO_PI: f32 = 6.2831855
+
+@no_alloc
+fn soft_clip(x: f32, drive: f32) -> f32 {
+    let d = x * drive
+    clamp(d / (1.0 + abs(d)), -1.0, 1.0)
+}
+
+@no_alloc
+pub fn render_waveform() -> [f32; 256] {
+    let mut out: [f32; 256] = [0.0; 256]
+    for i in 0i32..256i32 {
+        let t = i.to_f32() / 256.0
+        let fundamental = sin(t * TWO_PI * 4.0) * 0.72
+        let harmonic = sin(t * TWO_PI * 8.0) * 0.24
+        let shimmer = sin(t * TWO_PI * 12.0) * 0.12
+        out[i.to_usize()] = soft_clip(fundamental + harmonic + shimmer, 1.65)
+    }
+    out
+}
+
+test "waveform stays bounded and non-silent" {
+    let w = render_waveform()
+    let mut peak = 0.0
+    for s in w {
+        let a = abs(s)
+        assert a <= 1.0
+        if a > peak { peak = a }
+    }
+    assert peak > 0.4
+}

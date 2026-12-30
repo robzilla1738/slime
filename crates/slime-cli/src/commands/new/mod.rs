@@ -28,11 +28,19 @@ pub fn cmd_new(name: &str, scaffold: Scaffold) -> Result<i32, String> {
         return Err(format!("directory `{name}` already exists"));
     }
     let Scaffold::Project(template) = scaffold else {
-        let root = resource_root().ok_or("missing Dispatch resources, reinstall the matching SDK")?;
+        let root = resource_root().ok_or_else(|| {
+            "missing Dispatch resources: expected `<sdk>/share/slime` alongside the `slime` binary. Reinstall or re-extract the matching Slime SDK archive (keeping `bin/` and `share/slime/` together), or run `slime new <name> --template app|game|lib|service` which requires no external SDK resources.".to_owned()
+        })?;
         let files = include_str!("../../../../../apps/dispatch/example.files");
         let sources = files.lines().map(|rel| {
-            let content = fs::read(root.join(rel))
-                .map_err(|e| format!("missing Dispatch resource {rel}: {e}"))?;
+            let expected = root.join(rel);
+            let content = fs::read(&expected)
+                .map_err(|e| {
+                    format!(
+                        "missing Dispatch resource {rel} (expected at `{}`): {e}. Re-extract the matching Slime SDK archive, or use `slime new <name> --template app|game|lib|service`.",
+                        expected.display()
+                    )
+                })?;
             Ok((dir.join(rel), content))
         }).collect::<Result<Vec<_>, String>>()?;
         fs::create_dir(dir).map_err(|e| format!("cannot create {name}: {e}"))?;

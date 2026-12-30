@@ -304,11 +304,17 @@ impl<'a> FnEmitter<'a> {
                 };
                 let (h, _) = self.eval_operand(handle)?;
                 self.emit_set_site_id(TrapCode::WrongTable, TrapOperandKind::WrongTable, "", "table remove");
+                let tt = &self.m.table_types[etid.index()];
+                let drop_arg = if tt.buffer.is_none() && self.m.type_needs_drop(&tt.elem_ty) {
+                    ", i1 true"
+                } else {
+                    ""
+                };
                 let res = self.next_tmp();
                 let _ = writeln!(
                     self.out,
-                    "  {} = call i1 @__slime_tbl{}_remove(ptr {}, %slime.Handle {})",
-                    res, etid.0, tptr, h
+                    "  {} = call i1 @__slime_tbl{}_remove(ptr {}, %slime.Handle {}{})",
+                    res, etid.0, tptr, h, drop_arg
                 );
                 if let Some(d) = dst {
                     let (dp, dt) = self.emit_place_ptr(d)?;
@@ -323,16 +329,68 @@ impl<'a> FnEmitter<'a> {
                 };
                 let (h, _) = self.eval_operand(handle)?;
                 self.emit_set_site_id(TrapCode::WrongTable, TrapOperandKind::WrongTable, "", "table swap_remove");
+                let tt = &self.m.table_types[etid.index()];
+                let drop_arg = if tt.buffer.is_none() && self.m.type_needs_drop(&tt.elem_ty) {
+                    ", i1 true"
+                } else {
+                    ""
+                };
                 let res = self.next_tmp();
                 let _ = writeln!(
                     self.out,
-                    "  {} = call i1 @__slime_tbl{}_swap_remove(ptr {}, %slime.Handle {})",
-                    res, etid.0, tptr, h
+                    "  {} = call i1 @__slime_tbl{}_swap_remove(ptr {}, %slime.Handle {}{})",
+                    res, etid.0, tptr, h, drop_arg
                 );
                 if let Some(d) = dst {
                     let (dp, dt) = self.emit_place_ptr(d)?;
                     self.store_place(d, &dp, &dt, &res);
                 }
+            }
+            Statement::TableTake {
+                table, handle, swap, dst, ..
+            } => {
+                let (tptr, Type::Table(etid)) = self.emit_place_ptr(table)? else {
+                    return Err(CodegenError::new("TableTake expects Table"));
+                };
+                let (h, _) = self.eval_operand(handle)?;
+                let tt = &self.m.table_types[etid.index()];
+                let elem_ty = &tt.elem_ty;
+                let is_buf = tt.buffer.is_some();
+                self.emit_set_site_id(TrapCode::StaleHandle, TrapOperandKind::Generation, "", "table take");
+                let didx = self.next_tmp();
+                if is_buf {
+                    let _ = writeln!(self.out, "  {didx} = extractvalue %slime.Handle {h}, 1");
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = call i32 @__slime_tbl_resolve(ptr {}, %slime.Handle {})",
+                        didx, tptr, h
+                    );
+                }
+                let row = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = call {} @__slime_tbl{}_read_at(ptr {}, i32 {})",
+                    row,
+                    llvm_type(self.m, elem_ty),
+                    etid.0,
+                    tptr,
+                    didx
+                );
+                let (dp, dt) = self.emit_place_ptr(dst)?;
+                self.store_place(dst, &dp, &dt, &row);
+                let drop_arg = if !is_buf && self.m.type_needs_drop(elem_ty) {
+                    ", i1 false"
+                } else {
+                    ""
+                };
+                let suffix = if *swap { "swap_remove" } else { "remove" };
+                let ignored = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = call i1 @__slime_tbl{}_{}(ptr {}, %slime.Handle {}{})",
+                    ignored, etid.0, suffix, tptr, h, drop_arg
+                );
             }
             Statement::TableRetainMut {
                 table,

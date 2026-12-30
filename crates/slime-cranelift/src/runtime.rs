@@ -775,6 +775,12 @@ impl JitHostState {
             ("slime_rt_shared_get", crate::calls::rt::rt_shared_get as *const u8),
             ("slime_rt_shared_rc", crate::calls::rt::rt_shared_rc as *const u8),
             ("slime_rt_shared_drop_take", crate::calls::rt::rt_shared_drop_take as *const u8),
+            ("slime_rt_weak_downgrade", crate::calls::rt::rt_weak_downgrade as *const u8),
+            ("slime_rt_weak_clone", crate::calls::rt::rt_weak_clone as *const u8),
+            ("slime_rt_weak_upgrade", crate::calls::rt::rt_weak_upgrade as *const u8),
+            ("slime_rt_weak_strong_rc", crate::calls::rt::rt_weak_strong_rc as *const u8),
+            ("slime_rt_weak_weak_rc", crate::calls::rt::rt_weak_weak_rc as *const u8),
+            ("slime_rt_weak_drop", crate::calls::rt::rt_weak_drop as *const u8),
             ("slime_rt_fat_alloc", crate::calls::rt::rt_fat_alloc as *const u8),
             ("slime_rt_fat_resolve", crate::calls::rt::rt_fat_resolve as *const u8),
             ("slime_rt_fat_free", crate::calls::rt::rt_fat_free as *const u8),
@@ -823,7 +829,7 @@ impl JitHostState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&handle)
-            .map(|(rc, _)| rc.load(Ordering::Acquire))
+            .map(|(rc, _, _)| rc.load(Ordering::Acquire))
     }
 }
 

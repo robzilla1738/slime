@@ -388,6 +388,8 @@ pub enum Ty {
     Owned(Box<Ty>),
     /// Atomic refcounted acyclic handle `Shared<T>`.
     Shared(Box<Ty>),
+    /// Non-owning weak handle `Weak<T>` paired with `Shared<T>`.
+    Weak(Box<Ty>),
     /// Borrowed fat-pointer trait object `dyn Trait`.
     DynTrait(DefId),
     /// Owned heap fat-pointer trait object `Box<dyn Trait>`.
@@ -626,6 +628,7 @@ impl Ty {
             BuiltinSym::StrSpan64 => Self::StrSpan64,
             BuiltinSym::Owned => Self::Owned(Box::new(arg0(Self::Error))),
             BuiltinSym::Shared => Self::Shared(Box::new(arg0(Self::Error))),
+            BuiltinSym::Weak => Self::Weak(Box::new(arg0(Self::Error))),
             BuiltinSym::Ptr => Self::Ptr(Box::new(arg0(Self::Error))),
             BuiltinSym::MutPtr => Self::MutPtr(Box::new(arg0(Self::Error))),
             BuiltinSym::Secret => Self::Secret(Box::new(arg0(Self::Error))),
@@ -739,6 +742,7 @@ impl Ty {
             Self::StrSpan64 => "StrSpan64".to_owned(),
             Self::Owned(v) => format!("Owned<{}>", v.display(hir)),
             Self::Shared(t) => format!("Shared<{}>", t.display(hir)),
+            Self::Weak(t) => format!("Weak<{}>", t.display(hir)),
             Self::Box(t) => format!("Box<{}>", t.display(hir)),
             Self::DynTrait(tid) => {
                 let name = hir.traits.get(tid).map_or("?", |t| t.name.as_str());
@@ -907,6 +911,7 @@ impl Ty {
             | Self::Set(_)
             | Self::Owned(_)
             | Self::Shared(_)
+            | Self::Weak(_)
             | Self::Box(_)
             | Self::Secret(_)
             | Self::BigInt
@@ -1134,6 +1139,7 @@ impl TypeCtx {
             | Ty::Set(t)
             | Ty::Owned(t)
             | Ty::Shared(t)
+            | Ty::Weak(t)
             | Ty::Box(t)
             | Ty::Ptr(t)
             | Ty::MutPtr(t)
@@ -1243,6 +1249,7 @@ impl TypeCtx {
             (Ty::Set(a), Ty::Set(b)) => self.unify(a, b),
             (Ty::Owned(a), Ty::Owned(b)) => self.unify(a, b),
             (Ty::Shared(a), Ty::Shared(b)) => self.unify(a, b),
+            (Ty::Weak(a), Ty::Weak(b)) => self.unify(a, b),
             (Ty::Box(a), Ty::Box(b)) => self.unify(a, b),
             (Ty::Ptr(a), Ty::Ptr(b)) => self.unify(a, b),
             (Ty::MutPtr(a), Ty::MutPtr(b)) => self.unify(a, b),
@@ -1426,7 +1433,7 @@ impl TypeCtx {
             },
             Ty::TypeRef(t) | Ty::Option(t) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t)
             | Ty::ColumnsView { elem: t, .. } | Ty::Id(t) | Ty::Set(t) | Ty::Tape(t)
-            | Ty::DiffWitness(t) | Ty::Owned(t) | Ty::Shared(t) | Ty::Box(t) | Ty::Ptr(t)
+            | Ty::DiffWitness(t) | Ty::Owned(t) | Ty::Shared(t) | Ty::Weak(t) | Ty::Box(t) | Ty::Ptr(t)
             | Ty::MutPtr(t) | Ty::Secret(t) | Ty::Wrapping(t) | Ty::Saturating(t) | Ty::Chan(t)
             | Ty::RecvState(t) | Ty::SendOwnedResult(t) | Ty::RecvWaitResult(t)
             | Ty::SendWaitResult(t) | Ty::WaitEvent(t) | Ty::Lock(t) | Ty::Iter(t)

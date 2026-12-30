@@ -1,0 +1,60 @@
+//! Shared CPU + GPU shader compiled live by Naga 24.0 inside slime_wasm.wasm.
+//! Unused struct fields (like debug_tag) are reported as pruned SoA vertex columns.
+
+@copy
+pub struct Particle {
+    pub pos: vec2,
+    pub vel: vec2,
+    pub life: f32 where self >= 0.0,
+    pub color: vec4,
+    pub debug_tag: u32,
+}
+
+@copy
+struct ParticleVarying {
+    @builtin(position) clip_pos: vec4,
+    @location(0) color: vec4,
+    @location(1) uv: vec2,
+}
+
+@copy
+struct FrameUniform {
+    time: f32,
+    scale: f32,
+}
+
+@gpu(vertex)
+fn particle_vert(
+    p: Particle,
+    @uniform frame: FrameUniform,
+    @builtin(vertex_index) vi: u32,
+) -> ParticleVarying {
+    let q = vi % 4u32
+    let ox = if q == 1u32 || q == 3u32 { 1.0 } else { -1.0 }
+    let oy = if q >= 2u32 { 1.0 } else { -1.0 }
+    let drift = vec2(sin(frame.time + p.pos.y * 3.0) * 0.04, 0.0)
+    let center = p.pos + drift + vec2(ox * 0.34, oy) * frame.scale
+    ParticleVarying {
+        clip_pos: vec4(center, 0.0, 1.0),
+        color: vec4(p.color.rgb, clamp(p.color.a * p.life, 0.0, 1.0)),
+        uv: vec2(ox, oy),
+    }
+}
+
+@gpu(fragment)
+fn particle_frag(input: ParticleVarying) -> @location(0) vec4 {
+    let dist = input.uv.len()
+    let glow = clamp(1.0 - dist, 0.0, 1.0)
+    vec4(input.color.rgb, input.color.a * glow * glow)
+}
+
+pub fn main() -> f32 {
+    let p = Particle {
+        pos: vec2(0.0, 0.0),
+        vel: vec2(1.0, 0.0),
+        life: 0.75,
+        color: vec4(0.72, 0.95, 0.36, 1.0),
+        debug_tag: 0u32,
+    }
+    p.life
+}

@@ -435,6 +435,7 @@ impl<'a> MirLowerCtx<'a> {
                         self.lower_checked_ty(&slime_check::resolve_hir_type(self.hir, hty))
                     }
                     BuiltinSym::Shared
+                    | BuiltinSym::Weak
                     | BuiltinSym::Box
                     | BuiltinSym::DynTrait
                     | BuiltinSym::ClosureFn
@@ -741,7 +742,7 @@ impl<'a> MirLowerCtx<'a> {
                 };
                 let val_ty = self.lower_checked_ty(v);
                 let slots_ty = Type::Table(self.buffer_for_elem(collections::slot_type()).0);
-                if text_key || !self.module.is_type_copy(&val_ty) {
+                if text_key || !self.module.is_type_copy(&val_ty) || !self.module.is_type_copy(&key_ty) {
                     Type::Tuple(vec![
                         Type::Table(self.buffer_for_elem(val_ty).0),
                         slots_ty,
@@ -778,6 +779,10 @@ impl<'a> MirLowerCtx<'a> {
             Ty::Shared(inner) => {
                 let it = self.lower_checked_ty(inner);
                 Type::Struct(self.ensure_shared_struct(it))
+            }
+            Ty::Weak(inner) => {
+                let it = self.lower_checked_ty(inner);
+                Type::Struct(self.ensure_weak_struct(it))
             }
             Ty::Box(inner) => {
                 let it = self.lower_checked_ty(inner);

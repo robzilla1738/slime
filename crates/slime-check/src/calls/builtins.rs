@@ -493,6 +493,17 @@ impl Checker<'_> {
                 }
                 Some(Ty::Option(elem.clone()))
             }
+            (Ty::Table(elem), "set") => {
+                if let Some(id_arg) = args.first() {
+                    let it = self.check_expr(&id_arg.value, Some(&Ty::Id(elem.clone())));
+                    let _ = self.tctx.unify(&it, &Ty::Id(elem.clone()));
+                }
+                if let Some(v_arg) = args.get(1) {
+                    let vt = self.check_expr(&v_arg.value, Some(elem));
+                    let _ = self.tctx.unify(&vt, elem);
+                }
+                Some(Ty::Bool)
+            }
             (Ty::Table(elem), "retain_mut") => {
                 if let Some(cb) = args.first() {
                     let exp_cb = Ty::Fn {

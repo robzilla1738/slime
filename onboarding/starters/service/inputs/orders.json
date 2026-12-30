@@ -1,0 +1,29 @@
+{
+  "initial_stock": 10,
+  "requests": [
+    {
+      "id": "A",
+      "qty": 3,
+      "unit_cents": 1500,
+      "is_retry": false
+    },
+    {
+      "id": "B",
+      "qty": 2,
+      "unit_cents": 1500,
+      "is_retry": false
+    },
+    {
+      "id": "A_retry",
+      "qty": 3,
+      "unit_cents": 1500,
+      "is_retry": true
+    }
+  ],
+  "expected": {
+    "stock": 5,
+    "reserved": 0,
+    "ledger_cents": 7500,
+    "receipts": 2
+  }
+}

@@ -1,0 +1,23 @@
+//! Embedded std/ modules (math, color, io, utf8, json, csv, collections, audio, physics2d, ui, verify)
+//! live inside slime_wasm.wasm and resolve cleanly with zero network requests.
+
+use std.math.{lerp, clamp01, smoothstep}
+
+@no_alloc
+pub fn ease_band(x: f32) -> f32 {
+    lerp(10.0, 90.0, smoothstep(0.0, 1.0, clamp01(x)))
+}
+
+pub fn main() -> f32 {
+    ease_band(0.5)
+}
+
+test "smoothstep midpoint maps to exact band center" {
+    let mid = ease_band(0.5)
+    assert mid > 49.9 && mid < 50.1
+}
+
+test "clamps values outside unit range" {
+    assert ease_band(-2.0) == 10.0
+    assert ease_band(3.0) == 90.0
+}

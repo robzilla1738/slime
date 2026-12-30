@@ -547,8 +547,13 @@ impl<'a> MirLowerCtx<'a> {
                     || !self.module.is_type_copy(&inner_ty);
                 if want_ref {
                     let ref_ty = Type::Ref { mutable, inner: Box::new(inner_ty) };
-                    let op = bc.value(ref_ty.clone(), Rvalue::Borrow { mutable, place: elem_place }, span);
-                    return (ref_ty, op, false);
+                    let rtmp = bc.new_temp(ref_ty.clone(), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(rtmp),
+                        rvalue: Rvalue::Borrow { mutable, place: elem_place },
+                        span,
+                    });
+                    return (ref_ty, Operand::Move(Place::local(rtmp)), false);
                 }
                 let op = self.read_place_op(&bc.func, elem_place);
                 return (inner_ty, op, false);

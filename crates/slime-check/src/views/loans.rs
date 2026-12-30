@@ -259,6 +259,7 @@ pub(crate) fn collection_return_loan(
         (Ty::Array(..) | Ty::VecList(_) | Ty::Slice(_), "as_mut_slice")
         | (Ty::VecList(_), "get_mut" | "first_mut" | "last_mut")
         | (Ty::Map(..), "get_mut" | "entry")
+        | (Ty::Box(_), "get_mut")
         | (Ty::MapEntry(..), "or_insert" | "or_insert_with") => Some(true),
         (Ty::Option(_), "as_view")
         | (Ty::Array(..) | Ty::VecList(_) | Ty::Slice(_), "as_slice")
@@ -268,6 +269,7 @@ pub(crate) fn collection_return_loan(
         | (Ty::String | Ty::Str, "trim" | "trim_start" | "trim_end" | "split_once" | "split" | "lines" | "bytes")
         | (Ty::Str | Ty::String, "as_bytes") => Some(false),
         (Ty::VecList(_), "get" | "first" | "last" | "find")
+        | (Ty::Box(_) | Ty::Shared(_), "get")
         | (Ty::Map(..), "get")
             if ret_has_view =>
         {

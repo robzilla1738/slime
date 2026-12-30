@@ -1,0 +1,247 @@
+{
+  "schema_version": 1,
+  "edition": "0.5",
+  "starters": [
+    {
+      "id": "app",
+      "label": "Starter: App",
+      "summary": "Minimal native/web app with deterministic main() and unit test.",
+      "entry": "main.slime",
+      "edition": "0.5",
+      "source": "onboarding/starters/app/main.slime",
+      "extra_files": [],
+      "inputs": [
+        {
+          "path": "inputs/sample.json",
+          "file": "onboarding/starters/app/inputs/sample.json"
+        }
+      ]
+    },
+    {
+      "id": "game",
+      "label": "Starter: Game (CPU+GPU)",
+      "summary": "Unified SoA table<Particle>, @world, @gpu shaders, and @step simulation.",
+      "entry": "main.slime",
+      "edition": "0.5",
+      "source": "onboarding/starters/game/main.slime",
+      "extra_files": [],
+      "inputs": [
+        {
+          "path": "inputs/scene.json",
+          "file": "onboarding/starters/game/inputs/scene.json"
+        }
+      ]
+    },
+    {
+      "id": "lib",
+      "label": "Starter: Library (WASM/C ABI)",
+      "summary": "Embeddable @export math library for TypeScript/WASM and C ABI.",
+      "entry": "lib.slime",
+      "edition": "0.5",
+      "source": "onboarding/starters/lib/lib.slime",
+      "extra_files": [],
+      "inputs": [
+        {
+          "path": "inputs/vectors.json",
+          "file": "onboarding/starters/lib/inputs/vectors.json"
+        }
+      ]
+    },
+    {
+      "id": "service",
+      "label": "Starter: Service (Rewind/Proof)",
+      "summary": "Offline-replayable service with record.toml, order.contract, and sample requests.",
+      "entry": "src/main.slime",
+      "edition": "0.5",
+      "source": "onboarding/starters/service/src/main.slime",
+      "extra_files": [
+        {
+          "path": "record.toml",
+          "file": "onboarding/starters/service/record.toml"
+        },
+        {
+          "path": "order.contract",
+          "file": "onboarding/starters/service/order.contract"
+        }
+      ],
+      "inputs": [
+        {
+          "path": "inputs/orders.json",
+          "file": "onboarding/starters/service/inputs/orders.json"
+        }
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "slimerun_rewind",
+      "label": "Rewind & Prove (.slimerun)",
+      "entry": "main",
+      "edition": "0.5",
+      "default_tab": "rewind",
+      "summary": "Find the duplicate deduction, then check that the edited checkout leaves 6 items in stock.",
+      "source": "onboarding/examples/slimerun_rewind.slime",
+      "inputs": [
+        {
+          "path": "inputs/rewind_checkout.json",
+          "file": "onboarding/inputs/rewind_checkout.json"
+        }
+      ]
+    },
+    {
+      "id": "interp_fmt_v05",
+      "label": "Interpolation & fmt_into",
+      "entry": "main",
+      "edition": "0.5",
+      "default_tab": "output",
+      "summary": "Edition 0.5 string interpolation ({x:.1}, {mask:x}, {mask:b}), @no_alloc fmt_into into stack bytes, and universal println.",
+      "source": "onboarding/examples/interp_fmt_v05.slime",
+      "inputs": []
+    },
+    {
+      "id": "views_owned_v05",
+      "label": "view Structs & Owned.parse",
+      "entry": "main",
+      "edition": "0.5",
+      "default_tab": "output",
+      "summary": "Zero-copy view struct slices, StrSpan offsets, and self-owning Owned.parse(raw, |src| ...) without 'a lifetimes.",
+      "source": "onboarding/examples/views_owned_v05.slime",
+      "inputs": []
+    },
+    {
+      "id": "map_views_v05",
+      "label": "Map views & map[k]",
+      "entry": "main",
+      "edition": "0.5",
+      "default_tab": "output",
+      "summary": "Borrow non-Copy Map entries directly via Option<view V>, map.entry(k).or_insert_with(...), and map[k].",
+      "source": "onboarding/examples/map_views_v05.slime",
+      "inputs": []
+    },
+    {
+      "id": "comptime_codec_v05",
+      "label": "comptime T.fields & [T; N + 1]",
+      "entry": "main",
+      "edition": "0.5",
+      "default_tab": "output",
+      "summary": "Compile-time struct reflection with comptime for f in T.fields, rec.(f) access, and const-generic [T; N + 1] arithmetic.",
+      "source": "onboarding/examples/comptime_codec_v05.slime",
+      "inputs": []
+    },
+    {
+      "id": "hello_slime",
+      "label": "Hello Slime",
+      "entry": "main",
+      "edition": "0.5",
+      "default_tab": "output",
+      "summary": "First-class println, generic trait method calls, non-Copy Vec<T> place indexing, text-keyed Map<String, i32>, and closure variables.",
+      "source": "onboarding/examples/hello_slime.slime",
+      "inputs": []
+    },
+    {
+      "id": "ownership",
+      "label": "Ownership & E0404",
+      "entry": "main",
+      "edition": "0.5",
+      "default_tab": "output",
+      "summary": "Law of Exclusivity catches overlapping mutable borrows at compile time.",
+      "source": "onboarding/examples/ownership.slime",
+      "inputs": []
+    },
+    {
+      "id": "physics",
+      "label": "SoA Table Physics",
+      "entry": "simulate_particles",
+      "edition": "0.5",
+      "default_tab": "output",
+      "summary": "Dense SoA table<T> with refinement types and stable retain_mut compaction.",
+      "source": "onboarding/examples/physics.slime",
+      "inputs": []
+    },
+    {
+      "id": "synth",
+      "label": "@no_alloc DSP Synth",
+      "entry": "render_waveform",
+      "edition": "0.5",
+      "default_tab": "output",
+      "summary": "Real-time @no_alloc PCM waveform synthesis rendered in slime-vm and playable via WebAudio.",
+      "source": "onboarding/examples/synth.slime",
+      "inputs": []
+    },
+    {
+      "id": "gpu",
+      "label": "@gpu Shader Pipeline",
+      "entry": "main",
+      "edition": "0.5",
+      "default_tab": "shaders",
+      "summary": "Unified CPU + GPU structs validated live by Naga 24.0 into WGSL, MSL, HLSL & SPIR-V.",
+      "source": "onboarding/examples/gpu.slime",
+      "inputs": []
+    },
+    {
+      "id": "order_policy",
+      "label": "Order Policy",
+      "entry": "demo_conflict_delta",
+      "edition": "0.5",
+      "default_tab": "tests",
+      "summary": "A shared order policy compiled to WebAssembly. See Byte Ledger for measured sizes.",
+      "source": "onboarding/examples/order_policy.slime",
+      "inputs": [
+        {
+          "path": "inputs/order_policy_cases.json",
+          "file": "onboarding/inputs/order_policy_cases.json"
+        }
+      ]
+    },
+    {
+      "id": "std_tests",
+      "label": "Stdlib & Unit Tests",
+      "entry": "main",
+      "edition": "0.5",
+      "default_tab": "tests",
+      "summary": "Virtual filesystem imports embedded std/ modules (use std.math.*) directly in browser.",
+      "source": "onboarding/examples/std_tests.slime",
+      "inputs": []
+    },
+    {
+      "id": "columns_v04",
+      "label": "v0.4 columns<T> & Captures",
+      "entry": "main",
+      "edition": "0.5",
+      "default_tab": "output",
+      "summary": "Handle-free columns<T>, disjoint project(...) views, and scoped mut local capture in retain_mut.",
+      "source": "onboarding/examples/columns_v04.slime",
+      "inputs": []
+    },
+    {
+      "id": "linear_v04",
+      "label": "v0.4 @linear Handles",
+      "entry": "main",
+      "edition": "0.5",
+      "default_tab": "output",
+      "summary": "Opt-in @linear must-consume types prevent silent transaction leaks across early return or ?.",
+      "source": "onboarding/examples/linear_v04.slime",
+      "inputs": []
+    },
+    {
+      "id": "gpu_compute_v04",
+      "label": "v0.4 @workgroup_var Compute",
+      "entry": "main",
+      "edition": "0.5",
+      "default_tab": "shaders",
+      "summary": "Explicit @workgroup_var shared memory and uniform Gpu.workgroup_barrier() lowered to WGSL, MSL, HLSL & SPIR-V.",
+      "source": "onboarding/examples/gpu_compute_v04.slime",
+      "inputs": []
+    },
+    {
+      "id": "forall_v04",
+      "label": "v0.4 forall & Const Generics",
+      "entry": "main",
+      "edition": "0.5",
+      "default_tab": "tests",
+      "summary": "Seeded forall property tests run live in slime-vm alongside const-generic Ring<T, const N: usize>.",
+      "source": "onboarding/examples/forall_v04.slime",
+      "inputs": []
+    }
+  ]
+}

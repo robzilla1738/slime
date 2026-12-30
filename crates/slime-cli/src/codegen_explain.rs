@@ -713,6 +713,7 @@ fn collect_stmt_traps_and_allocs(
         Statement::TableSetAt { .. } => push_trap("OutOfBounds", "TableSetAt"),
         Statement::TableRemove { .. } => push_trap("StaleHandle", "TableRemove"),
         Statement::TableSwapRemove { .. } => push_trap("StaleHandle", "TableSwapRemove"),
+        Statement::TableTake { .. } => push_trap("StaleHandle", "TableTake"),
         Statement::ColumnsSetAt { .. } => push_trap("OutOfBounds", "ColumnsSetAt"),
         Statement::ColumnsRemove { .. } => push_trap("OutOfBounds", "ColumnsRemove"),
         Statement::ColumnsSwapRemove { .. } => push_trap("OutOfBounds", "ColumnsSwapRemove"),
@@ -766,6 +767,7 @@ fn format_stmt(mir: &MirModule, stmt: &Statement) -> String {
             Rvalue::Cast { kind, .. } => format!("Assign(Cast::{kind:?})"),
             Rvalue::Aggregate { kind, .. } => format!("Assign(Aggregate::{kind:?})"),
             Rvalue::EnumTag(_) => "Assign(EnumTag)".to_owned(),
+            Rvalue::HandleParts(_) => "Assign(HandleParts)".to_owned(),
             Rvalue::StaticBytes(b) => format!("Assign(StaticBytes[{}])", b.len()),
             Rvalue::Subslice { mutable, .. } => {
                 if *mutable { "Assign(SubsliceMut)" } else { "Assign(Subslice)" }.to_owned()
@@ -807,6 +809,8 @@ fn format_stmt(mir: &MirModule, stmt: &Statement) -> String {
         Statement::TableSetAt { .. } => "TableSetAt".to_owned(),
         Statement::TableRemove { .. } => "TableRemove".to_owned(),
         Statement::TableSwapRemove { .. } => "TableSwapRemove".to_owned(),
+        Statement::TableTake { swap: false, .. } => "TableTake".to_owned(),
+        Statement::TableTake { swap: true, .. } => "TableSwapTake".to_owned(),
         Statement::TableRetainMut { callback, .. } => {
             format!("TableRetainMut({})", mir.functions[callback.index()].name)
         }

@@ -114,6 +114,8 @@ pub const SET_SLIME: &str = include_str!("../../../std/set.slime");
 pub const RAND_SLIME: &str = include_str!("../../../std/rand.slime");
 /// Layer 4 accessibility tree validation and programmatic name-based queries (`app.find("Save").click()`).
 pub const A11Y_SLIME: &str = include_str!("../../../std/a11y.slime");
+/// Layer 2 checked generational graph built on `table<T>`, `Id<T>`, `Map<Id<T>, V>`, and `Set<Id<T>>`.
+pub const GRAPH_SLIME: &str = include_str!("../../../std/graph.slime");
 
 /// All bundled Slime standard library modules in canonical order.
 pub const ALL_MODULES: &[StdModule] = &[
@@ -364,6 +366,14 @@ pub const ALL_MODULES: &[StdModule] = &[
         edition: Edition::V04,
         source: A11Y_SLIME,
         source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/a11y.no_tests.slime")),
+    },
+    StdModule {
+        name: "graph",
+        path: "std/graph.slime",
+        layer: StdLayer::Collections,
+        edition: Edition::V04,
+        source: GRAPH_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/graph.no_tests.slime")),
     },
 ];
 

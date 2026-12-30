@@ -580,6 +580,7 @@ impl Checker<'_> {
                     }
                     self.reject_t10_in_restricted_fn(ann, init.span);
                     self.check_ptr_ty_trusted(ann, init.span);
+                    self.validate_collection_keys_in_ty(ann, ty.as_ref().map_or(init.span, |t| t.span));
                     ann.clone()
                 } else {
                     self.reject_t10_in_restricted_fn(&init_ty, init.span);
