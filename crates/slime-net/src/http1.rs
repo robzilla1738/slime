@@ -139,7 +139,7 @@ impl<'a> Http1Request<'a> {
     }
 
     fn parse_inner(buf: &'a [u8], cfg: &Http1Config) -> Result<Self, Http1Error> {
-        let Some(head_end) = find_subslice(buf, b"\r\n\r\n") else {
+        let Some(head_end) = find_crlf_crlf(buf) else {
             if buf.len() > cfg.max_header_bytes {
                 return Err(Http1Error::HeaderLimit);
             }
@@ -170,6 +170,9 @@ impl<'a> Http1Request<'a> {
         }
 
         let mut headers = Vec::new();
+        headers
+            .try_reserve(cfg.max_headers.min(16))
+            .map_err(|_| Http1Error::HeaderLimit)?;
         let mut content_length: Option<usize> = None;
         let mut saw_te = false;
         let mut chunked = false;
@@ -190,34 +193,44 @@ impl<'a> Http1Request<'a> {
                 return Err(Http1Error::Malformed("invalid header name"));
             }
             let val = trim_ows(raw_val);
-            if name.eq_ignore_ascii_case("host") {
-                if saw_host {
-                    return Err(Http1Error::Malformed("duplicate Host header"));
+            match name.len() {
+                4 if name.eq_ignore_ascii_case("host") => {
+                    if saw_host {
+                        return Err(Http1Error::Malformed("duplicate Host header"));
+                    }
+                    saw_host = true;
                 }
-                saw_host = true;
-            } else if name.eq_ignore_ascii_case("content-length") {
-                if content_length.is_some() {
-                    return Err(Http1Error::Malformed("duplicate Content-Length"));
-                }
-                let parsed = parse_strict_decimal(val)
-                    .ok_or(Http1Error::Malformed("invalid Content-Length"))?;
-                if parsed > cfg.max_body_bytes {
-                    return Err(Http1Error::BodyLimit);
-                }
-                content_length = Some(parsed);
-            } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                saw_te = true;
-                parse_transfer_encoding(val, &mut chunked)?;
-            } else if name.eq_ignore_ascii_case("connection") {
-                for tok in val.split(',').map(trim_ows) {
-                    if tok.eq_ignore_ascii_case("close") {
-                        keep_alive = false;
-                    } else if tok.eq_ignore_ascii_case("keep-alive") {
-                        keep_alive = true;
+                10 if name.eq_ignore_ascii_case("connection") => {
+                    for tok in val.split(',').map(trim_ows) {
+                        if tok.eq_ignore_ascii_case("close") {
+                            keep_alive = false;
+                        } else if tok.eq_ignore_ascii_case("keep-alive") {
+                            keep_alive = true;
+                        }
                     }
                 }
+                14 if name.eq_ignore_ascii_case("content-length") => {
+                    if content_length.is_some() {
+                        return Err(Http1Error::Malformed("duplicate Content-Length"));
+                    }
+                    let parsed = parse_strict_decimal(val)
+                        .ok_or(Http1Error::Malformed("invalid Content-Length"))?;
+                    if parsed > cfg.max_body_bytes {
+                        return Err(Http1Error::BodyLimit);
+                    }
+                    content_length = Some(parsed);
+                }
+                17 if name.eq_ignore_ascii_case("transfer-encoding") => {
+                    saw_te = true;
+                    parse_transfer_encoding(val, &mut chunked)?;
+                }
+                _ => {}
             }
-            headers.try_reserve(1).map_err(|_| Http1Error::HeaderLimit)?;
+            if headers.len() == headers.capacity() {
+                headers
+                    .try_reserve(8.min(cfg.max_headers - headers.len()))
+                    .map_err(|_| Http1Error::HeaderLimit)?;
+            }
             headers.push((name, val));
         }
         if saw_te && content_length.is_some() {
@@ -311,7 +324,13 @@ impl Http1Response {
 
     /// Encode this response as HTTP/1.1 wire bytes.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut est = 64usize
+            .saturating_add(self.reason.len())
+            .saturating_add(self.body.len());
+        for (k, v) in &self.headers {
+            est = est.saturating_add(k.len()).saturating_add(v.len()).saturating_add(4);
+        }
+        let mut out = Vec::with_capacity(est);
         out.extend_from_slice(b"HTTP/1.1 ");
         push_radix(&mut out, usize::from(self.status), 10);
         out.push(b' ');
@@ -343,6 +362,18 @@ impl Http1Response {
     }
 
     fn encode_into_fallible(&self, out: &mut Vec<u8>) -> Result<(), Http1Error> {
+        let mut est = 64usize
+            .checked_add(self.reason.len())
+            .and_then(|n| n.checked_add(self.body.len()))
+            .ok_or(Http1Error::BodyLimit)?;
+        for (k, v) in &self.headers {
+            est = est
+                .checked_add(k.len())
+                .and_then(|n| n.checked_add(v.len()))
+                .and_then(|n| n.checked_add(4))
+                .ok_or(Http1Error::BodyLimit)?;
+        }
+        out.try_reserve(est).map_err(|_| Http1Error::BodyLimit)?;
         let push_bytes = |dst: &mut Vec<u8>, bytes: &[u8]| -> Result<(), Http1Error> {
             dst.try_reserve(bytes.len()).map_err(|_| Http1Error::BodyLimit)?;
             dst.extend_from_slice(bytes);
@@ -404,7 +435,7 @@ impl Http1Response {
         is_head: bool,
         eof: bool,
     ) -> Result<(Self, usize), Http1Error> {
-        let Some(head_end) = find_subslice(buf, b"\r\n\r\n") else {
+        let Some(head_end) = find_crlf_crlf(buf) else {
             if buf.len() > cfg.max_header_bytes {
                 return Err(Http1Error::HeaderLimit);
             }
@@ -438,6 +469,9 @@ impl Http1Response {
         let reason = try_string_from_str(sp.next().unwrap_or("")).ok_or(Http1Error::HeaderLimit)?;
 
         let mut headers = Vec::new();
+        headers
+            .try_reserve(cfg.max_headers.min(16))
+            .map_err(|_| Http1Error::HeaderLimit)?;
         let mut content_length = None;
         let mut saw_te = false;
         let mut chunked = false;
@@ -454,27 +488,36 @@ impl Http1Response {
                 return Err(Http1Error::Malformed("invalid header name"));
             }
             let val = trim_ows(v);
-            if k.eq_ignore_ascii_case("content-length") {
-                if content_length.is_some() {
-                    return Err(Http1Error::Malformed("duplicate Content-Length"));
+            match k.len() {
+                10 if k.eq_ignore_ascii_case("connection")
+                    && val.split(',').any(|t| trim_ows(t).eq_ignore_ascii_case("close")) =>
+                {
+                    keep_alive = false;
                 }
-                let n = parse_strict_decimal(val)
-                    .ok_or(Http1Error::Malformed("bad Content-Length"))?;
-                if !is_head && n > cfg.max_body_bytes {
-                    return Err(Http1Error::BodyLimit);
+                14 if k.eq_ignore_ascii_case("content-length") => {
+                    if content_length.is_some() {
+                        return Err(Http1Error::Malformed("duplicate Content-Length"));
+                    }
+                    let n = parse_strict_decimal(val)
+                        .ok_or(Http1Error::Malformed("bad Content-Length"))?;
+                    if !is_head && n > cfg.max_body_bytes {
+                        return Err(Http1Error::BodyLimit);
+                    }
+                    content_length = Some(n);
                 }
-                content_length = Some(n);
-            } else if k.eq_ignore_ascii_case("transfer-encoding") {
-                saw_te = true;
-                parse_transfer_encoding(val, &mut chunked)?;
-            } else if k.eq_ignore_ascii_case("connection")
-                && val.split(',').any(|t| trim_ows(t).eq_ignore_ascii_case("close"))
-            {
-                keep_alive = false;
+                17 if k.eq_ignore_ascii_case("transfer-encoding") => {
+                    saw_te = true;
+                    parse_transfer_encoding(val, &mut chunked)?;
+                }
+                _ => {}
             }
             let k_owned = try_string_from_str(k).ok_or(Http1Error::HeaderLimit)?;
             let v_owned = try_string_from_str(val).ok_or(Http1Error::HeaderLimit)?;
-            headers.try_reserve(1).map_err(|_| Http1Error::HeaderLimit)?;
+            if headers.len() == headers.capacity() {
+                headers
+                    .try_reserve(8.min(cfg.max_headers - headers.len()))
+                    .map_err(|_| Http1Error::HeaderLimit)?;
+            }
             headers.push((k_owned, v_owned));
         }
         if saw_te && content_length.is_some() {
@@ -564,7 +607,7 @@ pub fn decode_chunked_with_limits(
     let mut pos = 0usize;
     let mut out = Vec::new();
     loop {
-        let Some(crlf) = find_subslice(&input[pos..], b"\r\n") else {
+        let Some(crlf) = find_crlf(&input[pos..]) else {
             return Err(Http1Error::Incomplete);
         };
         let size_line = core::str::from_utf8(&input[pos..pos + crlf])
@@ -583,7 +626,7 @@ pub fn decode_chunked_with_limits(
             let mut trailer_count = 0usize;
             let mut trailer_bytes = 0usize;
             loop {
-                let Some(line_end) = find_subslice(&input[pos..], b"\r\n") else {
+                let Some(line_end) = find_crlf(&input[pos..]) else {
                     if input.len().saturating_sub(pos) > max_header_bytes.saturating_sub(trailer_bytes) {
                         return Err(Http1Error::HeaderLimit);
                     }
@@ -904,28 +947,34 @@ fn parse_transfer_encoding(val: &str, chunked: &mut bool) -> Result<(), Http1Err
     Ok(())
 }
 
+const TCHAR_TABLE: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = b'0' as usize;
+    while i <= b'9' as usize {
+        t[i] = true;
+        i += 1;
+    }
+    i = b'A' as usize;
+    while i <= b'Z' as usize {
+        t[i] = true;
+        i += 1;
+    }
+    i = b'a' as usize;
+    while i <= b'z' as usize {
+        t[i] = true;
+        i += 1;
+    }
+    const EXTRA: &[u8] = b"!#$%&'*+-.^_`|~";
+    let mut j = 0;
+    while j < EXTRA.len() {
+        t[EXTRA[j] as usize] = true;
+        j += 1;
+    }
+    t
+};
+
 pub(crate) fn is_valid_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
+    !name.is_empty() && name.bytes().all(|b| TCHAR_TABLE[b as usize])
 }
 
 pub(crate) fn has_ctl_or_nul(s: &str) -> bool {
@@ -946,8 +995,42 @@ fn parse_strict_hex(val: &str) -> Option<usize> {
     usize::from_str_radix(val, 16).ok()
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+fn find_crlf(haystack: &[u8]) -> Option<usize> {
+    let len = haystack.len();
+    if len < 2 {
+        return None;
+    }
+    let mut i = 0;
+    while i + 1 < len {
+        let b1 = haystack[i + 1];
+        if b1 == b'\n' && haystack[i] == b'\r' {
+            return Some(i);
+        }
+        i += if b1 == b'\r' { 1 } else { 2 };
+    }
+    None
+}
+
+fn find_crlf_crlf(haystack: &[u8]) -> Option<usize> {
+    let len = haystack.len();
+    if len < 4 {
+        return None;
+    }
+    let mut i = 0;
+    while i + 3 < len {
+        let b3 = haystack[i + 3];
+        if b3 == b'\n' {
+            if haystack[i] == b'\r' && haystack[i + 1] == b'\n' && haystack[i + 2] == b'\r' {
+                return Some(i);
+            }
+            i += 2;
+        } else if b3 == b'\r' {
+            i += 1;
+        } else {
+            i += 4;
+        }
+    }
+    None
 }
 
 fn try_clone_slice(src: &[u8]) -> Option<Vec<u8>> {

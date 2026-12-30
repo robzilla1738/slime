@@ -153,3 +153,65 @@ Undefined dynamic symbols (`nm -D -u` Linux): `abort`, `bcmp`, `free`, `malloc`,
 - **`TcpStream.peer_addr()`:** deferred due to active claims on `runtime/slime-rt-io/parts/slime_net_v1/06_wait_reactor.inc`, `slime_io_v1.h`, `slime_cap_net.c` (`S04`), and `contracts/v007_ops.toml` / `cap_providers.rs` (`D08`). `bench/v008/cases/w5_peers.py` uses `peer.port()` from `listener.accept(...)`.
 - **Minor non-blocking notes from Round 1:** `slime_cap_tls_tlsstream_alpn` returns `&o->alpn` directly per C ABI contract (valid while caller holds an open handle); `slime_tls_conn_t` `read_timeout_ms`/`write_timeout_ms` and concurrent `read`+`write` rely on caller serialization; `strip_sensitive_headers` drops non-UTF-8 header lines; `ws_parse_server_handshake_borrowed` does not enforce `Host` or 16-byte decoded base64 key length.
 - **Raised-bar items not implemented/executed here:** HTTP/3 and QUIC (client and server) are not implemented in safe Slime; connection pooling, explicit streaming-request body iterator API, and DNS-specific deadline configuration in `std/http.slime` remain follow-on work; **1 billion fuzz runs** NOT executed (`ticket21_http_fuzz` = `1,000,000`, `ticket21_http` = `1,000,000` native parse + `forall`, `ffi_adversarial` = `200,000`, `review_ffi_stress` = `100,000`); C05 trap-freedom proofs and >= leading Rust server throughput across four server tests remain open; `live_https_sites_vm_jit_native_parity` stays `#[ignore]`; Wasm, Windows x86-64, Linux ARM64, macOS x86-64, and full scorecard campaigns (`A01, A02, A03, A05, A06, A07, A08, A09, A19, A22`) remain outside this single-order PR run.
+
+## Closure Pass (`v0.1.0/opt-s05-closure`)
+
+- **Base branch:** `origin/v0.1.0/integration` @ `f60105e5` (merged cleanly with latest integration before PR).
+- **Strict scope:** `std/http.slime`, `crates/slime-net/src/http1.rs`, `crates/slime-net/tests/s05_protocol_fuzz.rs`, and `docs/v0.1.0/evidence/orders/S05/README.md`. Zero edits to `runtime/slime-rt-io/**`, `runtime/slime-rt-tls/**`, `runtime/contracts/check_contracts.py`, `crates/slime-mir/src/trusted/mod.rs`, `tools/ci_perf_baseline.json`, `Cargo.toml`, or `Cargo.lock`. Zero `SLIME_PERF_OVERRIDE` use.
+- **Verification host:** Linux x86-64 `boat.dev` (`--from slime-v010-base`, Ubuntu 24.04, 8 vCPU, 15 GiB RAM, `rustc 1.101.0`, `clang 23.1.8`, `OpenSSL 3.0.13`, `Python 3.12.3`). Zero heavy local macOS builds per `#840`.
+
+### What Closed
+
+1. **`std/http.slime` — DNS deadline field, keep-alive connection pool, and streaming-request iterator:**
+   - Added `dns_timeout_ms: u64` to `HttpClientOptions` (default `5000u64`) and `effective_connect_timeout_ms(dns_timeout_ms, connect_timeout_ms)` threaded into TCP and TLS connect helpers (clamped `u32` TLS handshake timeout).
+   - Added `HttpPoolOptions`, `default_pool_options()` (`max_idle=32`, `max_idle_per_host=8`, `idle_timeout_ms=30000`), and `@linear` `HttpConnPool` (`new`, `with_limits`, `idle_len`, `evict_expired`, `close(take self)`, `request_bytes`, `get_bytes`, `post_bytes`, `head`, `get`, `post`, `request_stream`, `post_stream`).
+     - LIFO reuse, lowercase-host pool keys, **CA-bundle isolation** in TLS keys (`https://<host>:<port>|<ca_pem_path>`), `max_idle` and `max_idle_per_host` caps, idle TTL eviction, `TcpStream.poll_ready(1u32, 0u64)` staleness check on acquire and release, `trailing_clean` guard (`consumed == raw.len()`), `Connection: close` respect, and single transparent retry on stale zero-byte EOF/write error for idempotent methods (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`).
+   - Added `ByteChunkIter` trait, `VecChunkIter`, `encode_chunk_frame`, `build_stream_request_head` (rejecting caller-supplied `Content-Length`/`Transfer-Encoding`), `request_stream`, `post_stream`, and pooled `request_stream`/`post_stream`. Skips empty chunks (never emits premature `0\r\n\r\n`), enforces checked `max_body_bytes` cap (`HttpError.BodyLimit`), refreshes per-chunk write deadline, and rejects non-rewindable `307`/`308` redirects (`HttpError.Malformed`).
+   - Added zero-copy `write_response_to_stream` validating status (`100..=599`), `Content-Type`, and `extra_headers` (rejecting CRLF injection and caller-supplied `Content-Length`/`Transfer-Encoding`), combining header + body into a single `write` for `<= 2 KiB` bodies and issuing zero-copy header + body writes for `> 2 KiB` bodies. Uses `hdr` (not `head`) to avoid `slime-hir` `std_pruning` matching top-level `pub fn head` and pulling the client into server binaries. Bumped server read chunk from `4 KiB` to `16 KiB` and pre-allocated connection buffer (`4 KiB`).
+2. **`crates/slime-net/src/http1.rs` — zero-`unsafe` hot-path optimization:**
+   - Specialized `find_crlf` / `find_crlf_crlf` byte scanners (skipping up to 4 bytes per step when byte `+3` is neither `\r` nor `\n`), `const TCHAR_TABLE: [bool; 256]` lookup, header-length dispatch (`4`/`10`/`14`/`17`) before `eq_ignore_ascii_case`, `try_reserve(min(16, max_headers))` + `+8` growth for headers, and checked upfront capacity reservation in `encode`/`encode_into_fallible`.
+3. **`crates/slime-net/tests/s05_protocol_fuzz.rs` — `1,101,000,000` (1.101B) multi-protocol fuzz campaign:**
+   - Added deterministic seeded grammar + mutation + roundtrip multi-protocol fuzzer covering HTTP/1.1 requests & responses (`is_head` x `eof`), `Http1ConnReader` arbitrary splits, chunked framing/trailers, HTTP/2 frame decode + `H2Connection` state machine, HPACK `decode_int`/Huffman/`HpackDecoder`, WebSocket handshake/`WsFrame`/`WsReassembler`/`WsSession`, TLS record framing/SNI/ALPN, and `RpcEnvelope::decode_binary`.
+   - Default `cargo test` runs `80,000` debug execs (`1.65 s`); `#[ignore]` target runs `1,000,000,000` wire execs in parallel release mode.
+
+### Measured Results (Linux x86-64 `boat.dev`, 8 vCPU, `rustc 1.101.0`)
+
+#### Multi-Protocol Fuzz Campaign (`0` crashes, `0` panics, `0` hangs)
+
+| Command / Target | Threads | Executions | Wall Time | Throughput | Breakdown |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `s05_protocol_fuzz::one_billion_multi_protocol_wire_fuzz --ignored --release` | 8 | **`1,000,000,000`** | `10.519 s` | `95,070,516 exec/s` | `http1_req=250M`, `http1_resp=250M`, `chunked=125M`, `h2_hdr=125M`, `ws_frame=125M`, `tls_hpack_int=125M` |
+| `s05_protocol_fuzz::multi_protocol_fuzz_never_crashes_or_hangs --release` | 8 | **`100,000,000`** | `21.646 s` | `4,619,877 exec/s` | `12.5M` each across 8 families; `valid_hits=1,273,790` |
+| `ticket21_http_fuzz --release` | 1 | **`1,000,000`** | `0.25 s` | — | HTTP/1.1 request + reply + CRLF injection |
+
+#### 4-Test HTTP/1.1 Server Benchmark vs `hyper 1.13.1 + tokio 1.55.1` (median of 3 rounds x 3 s, `err=0`)
+
+| Test | `hyper 1.13.1 + tokio 1.55.1` | `slime-net` (pure safe Rust) | vs `hyper` | `std.http.serve` (Slime native) | vs `hyper` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `GET /plaintext` (32c) | `75,741 req/s` (`p50 285 us`, `p99 2,477 us`) | **`299,798 req/s`** (`p50 89 us`, `p99 274 us`) | **`3.96x`** | **`138,213 req/s`** (`p50 45 us`, `p99 2,055 us`) | **`1.82x`** |
+| `GET /json` (32c, `37 B`) | `70,259 req/s` (`p50 292 us`, `p99 2,686 us`) | **`307,442 req/s`** (`p50 88 us`, `p99 265 us`) | **`4.38x`** | **`133,765 req/s`** (`p50 47 us`, `p99 2,576 us`) | **`1.90x`** |
+| `GET /large` (16c, `64 KiB`) | `31,465 req/s` (`1,966.6 MiB/s`, `p50 318 us`) | **`133,681 req/s`** (`8,355.1 MiB/s`, `p50 104 us`) | **`4.25x`** | `12,896 req/s` (`806.0 MiB/s`, `p50 559 us`) | `0.41x` |
+| `POST /echo` (16c, `4 KiB`) | `61,564 req/s` (`240.5 MiB/s`, `p50 188 us`) | **`283,488 req/s`** (`1,107.4 MiB/s`, `p50 49 us`) | **`4.60x`** | `52,414 req/s` (`204.7 MiB/s`, `p50 144 us`) | `0.85x` |
+
+- **Measured closure-pass deltas:** `slime-net` `plaintext` improved `281,034 -> 299,798..317,440 req/s`, `ticket21_http_fuzz` debug `2.80 s -> 1.87 s` (`1.50x`), and `std.http.serve` `/large` improved `465.9 -> 806.0 MiB/s` (`7,455 -> 12,896 req/s`, **`+73%`**, `p99 10,361 -> 3,995 us`).
+- **Benchmark methodology note:** Standalone temp harness (`/tmp/s05_bench`, zero Slime `Cargo.toml` changes). `bench_slime_net` uses thread-per-connection (`TCP_NODELAY`), whereas `hyper` uses Tokio's multi-threaded epoll runtime and emits a `Date` header; `std.http.serve` uses Slime's cooperative task runtime without `TCP_NODELAY` or bulk `Vec.extend_from_slice`.
+
+#### Verification Matrix (Closure Pass)
+
+- **Standalone Slime native loopback E2E (`s05_e2e`, `496 KiB` release ELF, Python 3.12 + OpenSSL TLS 1.3 peer):** **6/6 PASS** — `pool_reuse` (`accepts=1, reqs=3, 4.0 ms`), `pool_stale_retry` (`accepts=2, reqs=2, 155.7 ms`), `pool_ttl` (`evict_expired()==1, idle_len()==0, 155.1 ms`), `pool_junk` (`idle_len()==0, 5.3 ms`), `stream` (`EmptySkippingIter` + `256 KiB` byte-exact `VecChunkIter` + `BodyLimit` + pool reuse, `accepts=3, reqs=3, 19.7 ms`), `tls_pool` (1 reused TLS 1.3 socket + 1 separate rejected connection for different `ca_pem_path`, `accepts=2, reqs=2, 55.8 ms`).
+- **`slime-net`:** `--no-default-features` check **PASS**; **34/34 tests PASS** (`net_suite` 7 [incl. `H2SPEC 25/25`, `AUTOBAHN_WS 20/20`, `ORDER_SERVICE_MATRIX 39/39`], `review_no_std_adversarial` 4, `s05_proof_first` 6, `s05_protocol_fuzz` 1, `s05_review_adversarial` 7, `ticket21_http_fuzz` 1, `tls_suite` 5, `v007_transport` 3).
+- **`slime-net-ffi` C ABI tests (`-O2` + ASan+UBSan):** **5/5 PASS** (`s05_ffi_proof_first`, `ffi_adversarial` 200k, `review_bugfix_sweep`, `review_ffi_stress`, `s05_review_ffi_adversarial`).
+- **Stdlib & pruning:** `std/http.slime` **4/4**, `std/ws.slime` **2/2**, `apps/slime_shop` **11/11**, `slime-hir::std_pruning` **9/9**. (Note: `slime-stdlib::stdlib_check` ran `4/5` on `f60105e5` due to pre-existing `expected 54 std modules` vs `55`, fixed by PR #131 `ff6491cc` on `origin/v0.1.0/integration`.)
+- **`slime-cli` network E2E suites:** `fix_http_run_and_empty_replies` **3/3** (1 ignored internet), `r06_http_imports` **16/16**, `r08_native_net_wait_progress` **1/1**, `s05_network_e2e` **2/2**, `s05_review_network_e2e` **2/2**, `ticket20_net_security` **6/6**, `ticket21_http` **5/5**, `ticket27_net_wait` **2/2**.
+- **Workspace clippy:** `cargo clippy --offline --locked --workspace --all-targets -- -D warnings` — **0 warnings**.
+
+### Remaining Blocked Items & Concrete Follow-On Scope Plan
+
+- **`TcpStream.peer_addr()`:** blocked on `runtime/slime-rt-io/**` (`D08`/`S04`).
+- **Separate two-phase DNS vs TCP connect deadline:** `HttpClientOptions.dns_timeout_ms` caps the single combined deadline passed to `Net.tcp_connect_host` in pure Slime; giving TCP connect its own fresh budget after DNS finishes requires exposing `Net.resolve_host` in `runtime/slime-rt-io/**` (`D08`/`S04`).
+- **`C05` parser trap-freedom proofs:** `C05` (`01c9feb5`) landed on `origin/v0.1.0/integration`; formal trap-freedom proofs over `std/http.slime` and `crates/slime-net` parsers remain a dedicated follow-on PR.
+- **`std.http.serve` `/large` & `/echo` gap vs `hyper` (`0.41x` / `0.85x`):** closing the remaining copy/syscall overhead requires `TCP_NODELAY` and zero-copy bulk slice read/write/append primitives in `runtime/slime-rt-io/**` (outside this PR's owned paths).
+- **HTTP/3 (RFC 9114) & QUIC (RFC 9000/9001/9002/9204) concrete scope plan (not stubbed or faked):**
+  - **Runtime blockers:** (1) non-blocking `UdpSocket` (send/recv/poll + capability grant) in `runtime/slime-rt-io/**` (`D08`/`S04`); (2) QUIC TLS 1.3 record/key-schedule API (`SSL_provide_quic_data` / OpenSSL 3.5+ or BoringSSL — current Linux sandbox image ships OpenSSL `3.0.13`) in `runtime/slime-rt-tls/**` (`c01-g-tls`).
+  - **Planned modules once unblocked:** `crates/slime-net/src/quic.rs` (varint, packet headers, CRYPTO/STREAM/ACK/flow-control frames, loss detection & congestion control), `crates/slime-net/src/qpack.rs` (RFC 9204 static/dynamic tables), `crates/slime-net/src/http3.rs` (RFC 9114 control/QPACK/request streams, `SETTINGS`, `GOAWAY`), and `std/http.slime` `Alt-Svc`/`h3` negotiation.
+- **Unchanged external/ignored items:** `live_https_sites_vm_jit_native_parity` stays `#[ignore]`; Wasm/Windows/Linux-ARM64/macOS-x86-64 and `A01-A03/A05-A09/A19/A22` scorecard campaigns remain outside this PR; macOS local builds paused per `#840`.
