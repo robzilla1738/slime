@@ -659,6 +659,20 @@
     "runtime/gpu-tests"
    ]
   },
+  "S05": {
+   "agent": "s05-builder",
+   "branch": "v0.1.0/work/S05-finish-the-network-library",
+   "since": "2026-12-30T14:22:07Z",
+   "until": "2026-12-31T02:22:07Z",
+   "writes": [
+    "crates/slime-net",
+    "docs/v0.1.0/evidence/orders/S05",
+    "runtime/slime-rt-io/slime_cap_http.c",
+    "runtime/slime-rt-tls",
+    "std/http.slime",
+    "std/ws.slime"
+   ]
+  },
   "S06": {
    "agent": "s06-builder",
    "branch": "v0.1.0/work/S06-keep-durable-work-observable",
