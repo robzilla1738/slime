@@ -71,13 +71,12 @@ fn control_existing_utf8_basic_graphemes_pass() {
     let src = r#"
 use std.utf8.{text_metrics_slice}
 
-pub fn main() -> i32 {
+pub fn main() {
     let s = "e\u{0301}🇺🇸👨‍👩‍👧‍👦\r\n".as_bytes()
-    let Ok(m) = text_metrics_slice(s, 0usize, s.len()) else { return 1 }
-    if m.byte_len != 38usize { return 2 }
-    if m.scalar_len != 13usize { return 3 }
-    if m.grapheme_len != 4usize { return 4 }
-    0
+    let Ok(m) = text_metrics_slice(s, 0usize, s.len()) else { assert false; return }
+    assert m.byte_len == 38usize
+    assert m.scalar_len == 13usize
+    assert m.grapheme_len == 4usize
 }
 "#;
     let out = run_slime_vm(src, "control");
@@ -97,33 +96,31 @@ fn proof_utf8_uax29_unicode17_gaps() {
     let src = r#"
 use std.utf8.{count_graphemes_slice}
 
-pub fn main() -> i32 {
+pub fn main() {
     // Line 771: ÷ 2701 × 200D ÷ 2701 ÷  (U+2701 is NOT Extended_Pictographic)
     let scissors = "\u{2701}\u{200d}\u{2701}".as_bytes()
-    let Ok(c1) = count_graphemes_slice(scissors, 0usize, scissors.len()) else { return 1 }
-    if c1 != 2usize { return 10 + c1.to_i32() }
+    let Ok(c1) = count_graphemes_slice(scissors, 0usize, scissors.len()) else { assert false; return }
+    assert c1 == 2usize
 
     // Line 774: ÷ 0915 × 094D × 0924 ÷  (GB9c Devanagari KA + VIRAMA + TA)
     let dev = "\u{0915}\u{094d}\u{0924}".as_bytes()
-    let Ok(c2) = count_graphemes_slice(dev, 0usize, dev.len()) else { return 2 }
-    if c2 != 1usize { return 20 + c2.to_i32() }
+    let Ok(c2) = count_graphemes_slice(dev, 0usize, dev.len()) else { assert false; return }
+    assert c2 == 1usize
 
     // Line 785: ÷ 1019 × 1039 × 1018 ÷ 102C × 1037 ÷  (GB9c Myanmar)
     let mya = "\u{1019}\u{1039}\u{1018}\u{102c}\u{1037}".as_bytes()
-    let Ok(c3) = count_graphemes_slice(mya, 0usize, mya.len()) else { return 3 }
-    if c3 != 2usize { return 30 + c3.to_i32() }
+    let Ok(c3) = count_graphemes_slice(mya, 0usize, mya.len()) else { assert false; return }
+    assert c3 == 2usize
 
     // Line 788: ÷ 179F × 17D2 × 178F × 17D2 × 179A × 17B8 ÷  (GB9c Khmer)
     let khm = "\u{179f}\u{17d2}\u{178f}\u{17d2}\u{179a}\u{17b8}".as_bytes()
-    let Ok(c4) = count_graphemes_slice(khm, 0usize, khm.len()) else { return 4 }
-    if c4 != 1usize { return 40 + c4.to_i32() }
+    let Ok(c4) = count_graphemes_slice(khm, 0usize, khm.len()) else { assert false; return }
+    assert c4 == 1usize
 
     // U+0711 SYRIAC LETTER SUPERSCRIPT ALAPH is GCB=Extend (missing on base)
     let syr = "a\u{0711}".as_bytes()
-    let Ok(c5) = count_graphemes_slice(syr, 0usize, syr.len()) else { return 5 }
-    if c5 != 1usize { return 50 + c5.to_i32() }
-
-    0
+    let Ok(c5) = count_graphemes_slice(syr, 0usize, syr.len()) else { assert false; return }
+    assert c5 == 1usize
 }
 "#;
     let out = run_slime_vm(src, "uax29-gaps");

@@ -1,0 +1,1492 @@
+//! Guaranteed linear-time `O(m * n)` regular expression engine (Thompson NFA + Pike VM).
+//! Zero backtracking and zero recursion in parser, compiler, and matcher.
+//! Enforces explicit `RegexLimits` against oversized/pathological patterns (up to 1 MB).
+
+use crate.data_case.{casefold_common}
+use crate.data_props.{
+    is_gc_c,
+    is_gc_l,
+    is_gc_ll,
+    is_gc_lm,
+    is_gc_lo,
+    is_gc_lt,
+    is_gc_lu,
+    is_gc_m,
+    is_gc_n,
+    is_gc_nd,
+    is_gc_p,
+    is_gc_s,
+    is_gc_ws,
+    is_gc_z,
+}
+use crate.decode.{decode_scalars_with_offsets}
+use crate.grapheme.{grapheme_spans}
+
+/// Error kinds returned by `Regex.compile` / `Regex.compile_with_limits`.
+@copy
+pub enum RegexErrorKind {
+    PatternTooLarge,
+    PatternTooComplex,
+    NestingTooDeep,
+    UnclosedGroup,
+    UnexpectedParen,
+    UnclosedClass,
+    InvalidRange,
+    InvalidEscape,
+    InvalidUnicodeProperty,
+    InvalidQuantifier,
+    DanglingQuantifier,
+    InvalidFlag,
+    InvalidUtf8,
+}
+
+/// Regex compilation error carrying byte offset and error kind.
+@copy
+pub struct RegexError {
+    pub offset: usize,
+    pub kind: RegexErrorKind,
+}
+
+/// Explicit resource bounds protecting compilation against crafted patterns.
+@copy
+pub struct RegexLimits {
+    pub max_pattern_bytes: usize,
+    pub max_states: usize,
+    pub max_depth: usize,
+    pub max_captures: usize,
+    pub max_repeat_expansion: usize,
+}
+
+impl RegexLimits {
+    @no_alloc
+    pub fn default_limits() -> RegexLimits {
+        RegexLimits {
+            max_pattern_bytes: 1048576usize,
+            max_states: 65536usize,
+            max_depth: 512usize,
+            max_captures: 32usize,
+            max_repeat_expansion: 4096usize,
+        }
+    }
+}
+
+/// Half-open UTF-8 byte match span `[start..end]`.
+@copy
+pub struct Match {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// A Unicode scalar range `[lo..=hi]`.
+@copy
+struct CharRange {
+    lo: u32,
+    hi: u32,
+}
+
+/// Character class built from explicit ranges and/or named shorthand predicates.
+/// Shorthand bitmask: 1=digit, 2=word, 4=space, 8..=22 = Unicode GC/WS/ASCII properties.
+struct CharClass {
+    negated: bool,
+    case_insensitive: bool,
+    ranges: Vec<CharRange>,
+    props: Vec<u8>,
+}
+
+const PROP_DIGIT: u8 = 1u8
+const PROP_WORD: u8 = 2u8
+const PROP_SPACE: u8 = 3u8
+const PROP_ASCII: u8 = 4u8
+const PROP_GC_L: u8 = 5u8
+const PROP_GC_LU: u8 = 6u8
+const PROP_GC_LL: u8 = 7u8
+const PROP_GC_LT: u8 = 8u8
+const PROP_GC_LM: u8 = 9u8
+const PROP_GC_LO: u8 = 10u8
+const PROP_GC_M: u8 = 11u8
+const PROP_GC_N: u8 = 12u8
+const PROP_GC_ND: u8 = 13u8
+const PROP_GC_P: u8 = 14u8
+const PROP_GC_S: u8 = 15u8
+const PROP_GC_Z: u8 = 16u8
+const PROP_GC_C: u8 = 17u8
+const PROP_WS: u8 = 18u8
+const PROP_NOT_DIGIT: u8 = 19u8
+const PROP_NOT_WORD: u8 = 20u8
+const PROP_NOT_SPACE: u8 = 21u8
+
+const OP_MATCH: u8 = 0u8
+const OP_CHAR: u8 = 1u8
+const OP_ANY: u8 = 2u8
+const OP_CLASS: u8 = 3u8
+const OP_SPLIT: u8 = 4u8
+const OP_JMP: u8 = 5u8
+const OP_SAVE: u8 = 6u8
+const OP_ASSERT: u8 = 7u8
+const OP_GRAPHEME: u8 = 8u8
+
+const ASSERT_LINE_START: u32 = 0u32
+const ASSERT_LINE_END: u32 = 1u32
+const ASSERT_TEXT_START: u32 = 2u32
+const ASSERT_TEXT_END: u32 = 3u32
+const ASSERT_WORD_BOUND: u32 = 4u32
+const ASSERT_NOT_WORD_BOUND: u32 = 5u32
+
+/// Single compiled NFA instruction.
+@copy
+struct Inst {
+    op: u8,
+    flag: u8, // bit0: case_insensitive (Char) or dot_all (Any)
+    a: u32,
+    b: u32,
+}
+
+/// NFA fragment represented as `(start_pc, min_pc, list of patchable jump/split targets)`.
+struct Frag {
+    start: usize,
+    min_pc: usize,
+    outs: Vec<u32>, // encoded as (pc << 1) | is_b
+}
+
+impl Frag {
+    fn clone(self) -> Frag {
+        let mut outs: Vec<u32> = Vec.new()
+        for i in 0usize..self.outs.len() { outs.push(self.outs[i]) }
+        Frag { start: self.start, min_pc: self.min_pc, outs }
+    }
+}
+
+/// Saved parser state for open `(` groups (explicit stack, zero recursion).
+struct GroupFrame {
+    alts: Vec<Frag>,
+    seq: Vec<Frag>,
+    cap_slot: usize, // 0 = non-capturing, else 1..
+    saved_ci: bool,
+    saved_ml: bool,
+    saved_da: bool,
+    start_off: usize,
+}
+
+/// Compiled linear-time regular expression.
+pub struct Regex {
+    insts: Vec<Inst>,
+    classes: Vec<CharClass>,
+    num_caps: usize,
+    is_literal: bool,
+    literal: Vec<u8>,
+    anchored_start: bool,
+}
+
+@no_alloc
+fn is_word_scalar(cp: u32) -> bool {
+    cp == 95u32 ||
+        (cp >= 48u32 && cp <= 57u32) ||
+        (cp >= 65u32 && cp <= 90u32) ||
+        (cp >= 97u32 && cp <= 122u32) ||
+        is_gc_l(cp) ||
+        is_gc_nd(cp)
+}
+
+@no_alloc
+fn match_prop(prop: u8, cp: u32) -> bool {
+    if prop >= 128u8 {
+        return !match_prop(prop - 128u8, cp)
+    }
+    match prop {
+        1u8 => (cp >= 48u32 && cp <= 57u32) || is_gc_nd(cp),
+        2u8 => is_word_scalar(cp),
+        3u8 => is_gc_ws(cp),
+        4u8 => cp <= 127u32,
+        5u8 => is_gc_l(cp),
+        6u8 => is_gc_lu(cp),
+        7u8 => is_gc_ll(cp),
+        8u8 => is_gc_lt(cp),
+        9u8 => is_gc_lm(cp),
+        10u8 => is_gc_lo(cp),
+        11u8 => is_gc_m(cp),
+        12u8 => is_gc_n(cp),
+        13u8 => is_gc_nd(cp),
+        14u8 => is_gc_p(cp),
+        15u8 => is_gc_s(cp),
+        16u8 => is_gc_z(cp),
+        17u8 => is_gc_c(cp),
+        18u8 => is_gc_ws(cp),
+        19u8 => !((cp >= 48u32 && cp <= 57u32) || is_gc_nd(cp)),
+        20u8 => !is_word_scalar(cp),
+        21u8 => !is_gc_ws(cp),
+        _ => false,
+    }
+}
+
+fn match_class(cls: CharClass, cp: u32) -> bool {
+    let mut hit = false
+    let fc = if cls.case_insensitive { casefold_common(cp) } else { cp }
+    for i in 0usize..cls.ranges.len() {
+        let r = cls.ranges[i]
+        if (cp >= r.lo && cp <= r.hi) ||
+            (cls.case_insensitive && (fc >= casefold_common(r.lo) && fc <= casefold_common(r.hi) ||
+                (r.hi - r.lo <= 128u32 && range_matches_ci(r.lo, r.hi, fc))))
+        {
+            hit = true
+            break
+        }
+    }
+    if !hit {
+        for i in 0usize..cls.props.len() {
+            if match_prop(cls.props[i], cp) {
+                hit = true
+                break
+            }
+        }
+    }
+    if cls.negated { !hit } else { hit }
+}
+
+@no_alloc
+fn range_matches_ci(lo: u32, hi: u32, folded_cp: u32) -> bool {
+    let mut c = lo
+    while c <= hi {
+        if casefold_common(c) == folded_cp {
+            return true
+        }
+        c += 1u32
+    }
+    false
+}
+
+@no_alloc
+fn is_hex_val(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_u32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_u32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_u32() }
+    16u32
+}
+
+@no_alloc
+fn is_meta(b: u8) -> bool {
+    b == 46u8 || b == 42u8 || b == 43u8 || b == 63u8 || b == 91u8 || b == 93u8 ||
+        b == 40u8 || b == 41u8 || b == 123u8 || b == 125u8 || b == 124u8 ||
+        b == 94u8 || b == 36u8 || b == 92u8
+}
+
+fn patch_outs(mut insts: Vec<Inst>, outs: [u32], target: usize) {
+    let t = target.to_u32()
+    for i in 0usize..outs.len() {
+        let code = outs[i]
+        let pc = (code >> 1u32).to_usize()
+        let is_b = (code & 1u32) != 0u32
+        if is_b {
+            insts[pc].b = t
+        } else {
+            insts[pc].a = t
+        }
+    }
+}
+
+fn clone_frag_into(
+    mut insts: Vec<Inst>,
+    src: Frag,
+    orig_end: usize,
+    max_states: usize,
+) -> Result<Frag, RegexError> {
+    // Every fragment produced by the iterative compiler occupies `[src.min_pc..orig_end]` contiguously.
+    let base = src.min_pc
+    let len = orig_end - base
+    if insts.len() + len > max_states {
+        return Err(RegexError { offset: 0usize, kind: .PatternTooComplex })
+    }
+    let new_min = insts.len()
+    let delta = (new_min - base).to_u32()
+    let new_start = new_min + (src.start - base)
+    for k in 0usize..len {
+        let mut ins = insts[base + k]
+        if ins.op == OP_JMP {
+            if ins.a != 0xffffffffu32 && ins.a.to_usize() >= base && ins.a.to_usize() < orig_end { ins.a += delta }
+        } else if ins.op == OP_SPLIT {
+            if ins.a != 0xffffffffu32 && ins.a.to_usize() >= base && ins.a.to_usize() < orig_end { ins.a += delta }
+            if ins.b != 0xffffffffu32 && ins.b.to_usize() >= base && ins.b.to_usize() < orig_end { ins.b += delta }
+        } else if ins.op == OP_CHAR || ins.op == OP_ANY || ins.op == OP_CLASS ||
+            ins.op == OP_SAVE || ins.op == OP_ASSERT || ins.op == OP_GRAPHEME
+        {
+            if ins.b != 0xffffffffu32 && ins.b.to_usize() >= base && ins.b.to_usize() < orig_end { ins.b += delta }
+        }
+        insts.push(ins)
+    }
+    let mut new_outs: Vec<u32> = Vec.new()
+    for i in 0usize..src.outs.len() {
+        let code = src.outs[i]
+        let pc = (code >> 1u32) + delta
+        new_outs.push((pc << 1u32) | (code & 1u32))
+    }
+    Ok(Frag { start: new_start, min_pc: new_min, outs: new_outs })
+}
+
+fn concat_frags(mut insts: Vec<Inst>, a: Frag, b: Frag) -> Frag {
+    patch_outs(mut insts, a.outs.as_slice(), b.start)
+    let min_pc = if a.min_pc < b.min_pc { a.min_pc } else { b.min_pc }
+    let mut outs: Vec<u32> = Vec.new()
+    for i in 0usize..b.outs.len() { outs.push(b.outs[i]) }
+    Frag { start: a.start, min_pc, outs }
+}
+
+fn alt_frags(mut insts: Vec<Inst>, alts: Vec<Frag>, max_states: usize, off: usize) -> Result<Frag, RegexError> {
+    if alts.len() == 0usize {
+        if insts.len() >= max_states {
+            return Err(RegexError { offset: off, kind: .PatternTooComplex })
+        }
+        let pc = insts.len()
+        insts.push(Inst { op: OP_JMP, flag: 0u8, a: 0xffffffffu32, b: 0u32 })
+        let mut outs: Vec<u32> = Vec.new()
+        outs.push((pc.to_u32()) << 1u32)
+        return Ok(Frag { start: pc, min_pc: pc, outs })
+    }
+    if alts.len() == 1usize {
+        return Ok(alts[0].clone())
+    }
+    // Fold right-to-left using iterative split nodes (left alternative preferred).
+    let mut cur = alts[alts.len() - 1usize].clone()
+    let mut i = alts.len() - 1usize
+    while i > 0usize {
+        i -= 1usize
+        if insts.len() >= max_states {
+            return Err(RegexError { offset: off, kind: .PatternTooComplex })
+        }
+        let left = alts[i].clone()
+        let sp = insts.len()
+        insts.push(Inst { op: OP_SPLIT, flag: 0u8, a: left.start.to_u32(), b: cur.start.to_u32() })
+        let mut outs: Vec<u32> = Vec.new()
+        for k in 0usize..left.outs.len() { outs.push(left.outs[k]) }
+        for k in 0usize..cur.outs.len() { outs.push(cur.outs[k]) }
+        let min_pc = if left.min_pc < cur.min_pc { left.min_pc } else { cur.min_pc }
+        cur = Frag { start: sp, min_pc, outs }
+    }
+    Ok(cur)
+}
+
+fn reduce_seq(mut insts: Vec<Inst>, seq: Vec<Frag>, max_states: usize, off: usize) -> Result<Frag, RegexError> {
+    if seq.len() == 0usize {
+        if insts.len() >= max_states {
+            return Err(RegexError { offset: off, kind: .PatternTooComplex })
+        }
+        let pc = insts.len()
+        insts.push(Inst { op: OP_JMP, flag: 0u8, a: 0xffffffffu32, b: 0u32 })
+        let mut outs: Vec<u32> = Vec.new()
+        outs.push((pc.to_u32()) << 1u32)
+        return Ok(Frag { start: pc, min_pc: pc, outs })
+    }
+    let mut cur = seq[0].clone()
+    for i in 1usize..seq.len() {
+        cur = concat_frags(mut insts, cur, seq[i].clone())
+    }
+    Ok(cur)
+}
+
+fn decode_utf8_at(bytes: [u8], pos: usize) -> Result<(u32, usize), RegexError> {
+    let b0 = bytes[pos].to_u32()
+    if b0 < 0x80u32 {
+        return Ok((b0, pos + 1usize))
+    }
+    if b0 >= 0xc2u32 && b0 <= 0xdfu32 && pos + 1usize < bytes.len() {
+        let b1 = bytes[pos + 1usize].to_u32()
+        if (b1 & 0xc0u32) == 0x80u32 {
+            return Ok((((b0 & 0x1fu32) << 6u32) | (b1 & 0x3fu32), pos + 2usize))
+        }
+    } else if b0 >= 0xe0u32 && b0 <= 0xefu32 && pos + 2usize < bytes.len() {
+        let b1 = bytes[pos + 1usize].to_u32()
+        let b2 = bytes[pos + 2usize].to_u32()
+        if (b1 & 0xc0u32) == 0x80u32 && (b2 & 0xc0u32) == 0x80u32 {
+            let cp = ((b0 & 0x0fu32) << 12u32) | ((b1 & 0x3fu32) << 6u32) | (b2 & 0x3fu32)
+            if cp >= 0x800u32 && !(cp >= 0xd800u32 && cp <= 0xdfffu32) {
+                return Ok((cp, pos + 3usize))
+            }
+        }
+    } else if b0 >= 0xf0u32 && b0 <= 0xf4u32 && pos + 3usize < bytes.len() {
+        let b1 = bytes[pos + 1usize].to_u32()
+        let b2 = bytes[pos + 2usize].to_u32()
+        let b3 = bytes[pos + 3usize].to_u32()
+        if (b1 & 0xc0u32) == 0x80u32 && (b2 & 0xc0u32) == 0x80u32 && (b3 & 0xc0u32) == 0x80u32 {
+            let cp = ((b0 & 0x07u32) << 18u32) | ((b1 & 0x3fu32) << 12u32) | ((b2 & 0x3fu32) << 6u32) | (b3 & 0x3fu32)
+            if cp >= 0x10000u32 && cp <= 0x10ffffu32 {
+                return Ok((cp, pos + 4usize))
+            }
+        }
+    }
+    Err(RegexError { offset: pos, kind: .InvalidUtf8 })
+}
+
+fn parse_unicode_prop(name: str, off: usize) -> Result<u8, RegexError> {
+    if name == "L" || name == "Letter" { return Ok(PROP_GC_L) }
+    if name == "Lu" || name == "Uppercase_Letter" { return Ok(PROP_GC_LU) }
+    if name == "Ll" || name == "Lowercase_Letter" { return Ok(PROP_GC_LL) }
+    if name == "Lt" || name == "Titlecase_Letter" { return Ok(PROP_GC_LT) }
+    if name == "Lm" || name == "Modifier_Letter" { return Ok(PROP_GC_LM) }
+    if name == "Lo" || name == "Other_Letter" { return Ok(PROP_GC_LO) }
+    if name == "M" || name == "Mark" { return Ok(PROP_GC_M) }
+    if name == "N" || name == "Number" { return Ok(PROP_GC_N) }
+    if name == "Nd" || name == "Decimal_Number" { return Ok(PROP_GC_ND) }
+    if name == "P" || name == "Punctuation" { return Ok(PROP_GC_P) }
+    if name == "S" || name == "Symbol" { return Ok(PROP_GC_S) }
+    if name == "Z" || name == "Separator" { return Ok(PROP_GC_Z) }
+    if name == "C" || name == "Other" { return Ok(PROP_GC_C) }
+    if name == "White_Space" || name == "Space" || name == "WS" { return Ok(PROP_WS) }
+    if name == "ASCII" { return Ok(PROP_ASCII) }
+    Err(RegexError { offset: off, kind: .InvalidUnicodeProperty })
+}
+
+fn parse_hex_escape(bytes: [u8], pos: usize, off: usize, is_unicode: bool) -> Result<(u32, usize), RegexError> {
+    if pos >= bytes.len() {
+        return Err(RegexError { offset: off, kind: .InvalidEscape })
+    }
+    if bytes[pos] == 123u8 {
+        let mut j = pos + 1usize
+        let mut val = 0u32
+        let mut digits = 0usize
+        while j < bytes.len() && bytes[j] != 125u8 {
+            let d = is_hex_val(bytes[j])
+            if d >= 16u32 || digits >= 6usize {
+                return Err(RegexError { offset: off, kind: .InvalidEscape })
+            }
+            val = (val << 4u32) | d
+            digits += 1usize
+            j += 1usize
+        }
+        if j >= bytes.len() || digits == 0usize || val > 0x10ffffu32 || (val >= 0xd800u32 && val <= 0xdfffu32) {
+            return Err(RegexError { offset: off, kind: .InvalidEscape })
+        }
+        return Ok((val, j + 1usize))
+    }
+    let count = if is_unicode { 4usize } else { 2usize }
+    if pos + count > bytes.len() {
+        return Err(RegexError { offset: off, kind: .InvalidEscape })
+    }
+    let mut val = 0u32
+    for k in 0usize..count {
+        let d = is_hex_val(bytes[pos + k])
+        if d >= 16u32 {
+            return Err(RegexError { offset: off, kind: .InvalidEscape })
+        }
+        val = (val << 4u32) | d
+    }
+    if val > 0x10ffffu32 || (val >= 0xd800u32 && val <= 0xdfffu32) {
+        return Err(RegexError { offset: off, kind: .InvalidEscape })
+    }
+    Ok((val, pos + count))
+}
+
+fn parse_char_class(
+    pattern: str,
+    bytes: [u8],
+    start: usize,
+    ci: bool,
+) -> Result<(CharClass, usize), RegexError> {
+    let mut i = start + 1usize
+    let mut negated = false
+    if i < bytes.len() && bytes[i] == 94u8 {
+        negated = true
+        i += 1usize
+    }
+    let mut ranges: Vec<CharRange> = Vec.new()
+    let mut props: Vec<u8> = Vec.new()
+    let mut first = true
+    let mut has_prev = false
+    let mut prev_cp = 0u32
+    let mut closed = false
+    let mut end_pos = start
+    while i < bytes.len() {
+        if bytes[i] == 93u8 && !first {
+            if has_prev {
+                ranges.push(CharRange { lo: prev_cp, hi: prev_cp })
+            }
+            closed = true
+            end_pos = i + 1usize
+            break
+        }
+        first = false
+        if bytes[i] == 45u8 && has_prev && i + 1usize < bytes.len() && bytes[i + 1usize] != 93u8 {
+            i += 1usize
+            let mut end_cp = 0u32
+            if bytes[i] == 92u8 {
+                if i + 1usize >= bytes.len() { return Err(RegexError { offset: i, kind: .InvalidEscape }) }
+                let e = bytes[i + 1usize]
+                if e == 110u8 { end_cp = 10u32; i += 2usize }
+                else if e == 114u8 { end_cp = 13u32; i += 2usize }
+                else if e == 116u8 { end_cp = 9u32; i += 2usize }
+                else if e == 120u8 || e == 117u8 {
+                    let (v, nx) = parse_hex_escape(bytes, i + 2usize, i, e == 117u8)?
+                    end_cp = v
+                    i = nx
+                } else {
+                    let (v, nx) = decode_utf8_at(bytes, i + 1usize)?
+                    end_cp = v
+                    i = nx
+                }
+            } else {
+                let (v, nx) = decode_utf8_at(bytes, i)?
+                end_cp = v
+                i = nx
+            }
+            if end_cp < prev_cp {
+                return Err(RegexError { offset: i, kind: .InvalidRange })
+            }
+            ranges.push(CharRange { lo: prev_cp, hi: end_cp })
+            has_prev = false
+            continue
+        }
+        if has_prev {
+            ranges.push(CharRange { lo: prev_cp, hi: prev_cp })
+            has_prev = false
+        }
+        if bytes[i] == 92u8 {
+            if i + 1usize >= bytes.len() { return Err(RegexError { offset: i, kind: .InvalidEscape }) }
+            let e = bytes[i + 1usize]
+            if e == 100u8 { props.push(PROP_DIGIT); i += 2usize; continue }
+            if e == 68u8 { props.push(PROP_NOT_DIGIT); i += 2usize; continue }
+            if e == 119u8 { props.push(PROP_WORD); i += 2usize; continue }
+            if e == 87u8 { props.push(PROP_NOT_WORD); i += 2usize; continue }
+            if e == 115u8 { props.push(PROP_SPACE); i += 2usize; continue }
+            if e == 83u8 { props.push(PROP_NOT_SPACE); i += 2usize; continue }
+            if e == 112u8 || e == 80u8 {
+                if i + 2usize >= bytes.len() || bytes[i + 2usize] != 123u8 {
+                    return Err(RegexError { offset: i, kind: .InvalidUnicodeProperty })
+                }
+                let ns = i + 3usize
+                let mut ne = ns
+                while ne < bytes.len() && bytes[ne] != 125u8 { ne += 1usize }
+                if ne >= bytes.len() { return Err(RegexError { offset: i, kind: .InvalidUnicodeProperty }) }
+                let pid = parse_unicode_prop(pattern[ns..ne], i)?
+                if e == 112u8 {
+                    props.push(pid)
+                } else {
+                    props.push(pid + 128u8)
+                }
+                i = ne + 1usize
+                continue
+            }
+            if e == 110u8 { prev_cp = 10u32; has_prev = true; i += 2usize; continue }
+            if e == 114u8 { prev_cp = 13u32; has_prev = true; i += 2usize; continue }
+            if e == 116u8 { prev_cp = 9u32; has_prev = true; i += 2usize; continue }
+            if e == 120u8 || e == 117u8 {
+                let (v, nx) = parse_hex_escape(bytes, i + 2usize, i, e == 117u8)?
+                prev_cp = v
+                has_prev = true
+                i = nx
+                continue
+            }
+            let (v, nx) = decode_utf8_at(bytes, i + 1usize)?
+            prev_cp = v
+            has_prev = true
+            i = nx
+            continue
+        }
+        let (v, nx) = decode_utf8_at(bytes, i)?
+        prev_cp = v
+        has_prev = true
+        i = nx
+    }
+    if closed {
+        return Ok((CharClass { negated, case_insensitive: ci, ranges, props }, end_pos))
+    }
+    Err(RegexError { offset: start, kind: .UnclosedClass })
+}
+
+fn parse_repeat(bytes: [u8], start: usize) -> Result<(bool, usize, bool, usize, usize), RegexError> {
+    // Returns (matched_brace, min_val, has_max, max_val, next_pos)
+    let mut i = start + 1usize
+    let mut min_v = 0usize
+    let mut has_min = false
+    while i < bytes.len() && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+        has_min = true
+        if min_v > 1000000usize { return Err(RegexError { offset: start, kind: .InvalidQuantifier }) }
+        min_v = min_v * 10usize + (bytes[i] - 48u8).to_usize()
+        i += 1usize
+    }
+    if !has_min || i >= bytes.len() {
+        return Ok((false, 0usize, false, 0usize, start))
+    }
+    if bytes[i] == 125u8 {
+        return Ok((true, min_v, true, min_v, i + 1usize))
+    }
+    if bytes[i] != 44u8 {
+        return Ok((false, 0usize, false, 0usize, start))
+    }
+    i += 1usize
+    if i >= bytes.len() {
+        return Ok((false, 0usize, false, 0usize, start))
+    }
+    if bytes[i] == 125u8 {
+        return Ok((true, min_v, false, 0usize, i + 1usize))
+    }
+    let mut max_v = 0usize
+    let mut has_digits = false
+    while i < bytes.len() && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+        has_digits = true
+        if max_v > 1000000usize { return Err(RegexError { offset: start, kind: .InvalidQuantifier }) }
+        max_v = max_v * 10usize + (bytes[i] - 48u8).to_usize()
+        i += 1usize
+    }
+    if !has_digits || i >= bytes.len() || bytes[i] != 125u8 {
+        return Ok((false, 0usize, false, 0usize, start))
+    }
+    if max_v < min_v {
+        return Err(RegexError { offset: start, kind: .InvalidQuantifier })
+    }
+    Ok((true, min_v, true, max_v, i + 1usize))
+}
+
+impl Regex {
+    /// Compiles `pattern` using default `RegexLimits` (`max_pattern_bytes = 1 MiB`).
+    pub fn compile(pattern: str) -> Result<Regex, RegexError> {
+        Regex.compile_with_limits(pattern, RegexLimits.default_limits())
+    }
+
+    /// Compiles `pattern` enforcing explicit `limits`, with zero recursion.
+    pub fn compile_with_limits(pattern: str, limits: RegexLimits) -> Result<Regex, RegexError> {
+        let bytes = pattern.as_bytes()
+        if bytes.len() > limits.max_pattern_bytes {
+            return Err(RegexError { offset: limits.max_pattern_bytes, kind: .PatternTooLarge })
+        }
+        // Validate UTF-8 once up front.
+        let mut vi = 0usize
+        let mut has_meta = false
+        while vi < bytes.len() {
+            if is_meta(bytes[vi]) { has_meta = true }
+            let (_, nx) = decode_utf8_at(bytes, vi)?
+            vi = nx
+        }
+        // Fast path for pure literal patterns (handles 1 MB literal in O(n) with 1 state).
+        if !has_meta {
+            let mut lit: Vec<u8> = Vec.new()
+            for i in 0usize..bytes.len() { lit.push(bytes[i]) }
+            return Ok(Regex {
+                insts: Vec.new(),
+                classes: Vec.new(),
+                num_caps: 1usize,
+                is_literal: true,
+                literal: lit,
+                anchored_start: false,
+            })
+        }
+
+        let mut insts: Vec<Inst> = Vec.new()
+        let mut classes: Vec<CharClass> = Vec.new()
+        let mut frames: Vec<GroupFrame> = Vec.new()
+        let mut cur_alts: Vec<Frag> = Vec.new()
+        let mut cur_seq: Vec<Frag> = Vec.new()
+        let mut num_caps = 1usize
+        let mut ci = false
+        let mut ml = false
+        let mut da = false
+        let anchored_start = bytes.len() > 0usize && bytes[0] == 94u8 && !pattern.contains("(?m") && !pattern.contains("|")
+
+        // Reserve outer capture Save(0) at pc 0.
+        insts.push(Inst { op: OP_SAVE, flag: 0u8, a: 0u32, b: 0u32 })
+
+        let mut i = 0usize
+        while i < bytes.len() {
+            let b = bytes[i]
+            if b == 40u8 {
+                if frames.len() >= limits.max_depth {
+                    return Err(RegexError { offset: i, kind: .NestingTooDeep })
+                }
+                let start_off = i
+                let saved_ci = ci
+                let saved_ml = ml
+                let saved_da = da
+                let mut cap_slot = 0usize
+                if i + 1usize < bytes.len() && bytes[i + 1usize] == 63u8 {
+                    i += 2usize
+                    if i >= bytes.len() { return Err(RegexError { offset: start_off, kind: .InvalidFlag }) }
+                    if bytes[i] == 58u8 {
+                        // Non-capturing (?:...)
+                        i += 1usize
+                    } else {
+                        // Inline flags (?ims-ims) or scoped (?ims:...)
+                        let mut neg = false
+                        let mut closed_flags = false
+                        let mut scoped = false
+                        while i < bytes.len() {
+                            let fb = bytes[i]
+                            if fb == 45u8 { neg = true; i += 1usize }
+                            else if fb == 105u8 { ci = !neg; i += 1usize }
+                            else if fb == 109u8 { ml = !neg; i += 1usize }
+                            else if fb == 115u8 { da = !neg; i += 1usize }
+                            else if fb == 41u8 { closed_flags = true; i += 1usize; break }
+                            else if fb == 58u8 { scoped = true; i += 1usize; break }
+                            else { return Err(RegexError { offset: i, kind: .InvalidFlag }) }
+                        }
+                        if closed_flags {
+                            continue
+                        }
+                        if !scoped {
+                            return Err(RegexError { offset: start_off, kind: .UnclosedGroup })
+                        }
+                    }
+                } else {
+                    i += 1usize
+                    if num_caps < limits.max_captures {
+                        cap_slot = num_caps
+                        num_caps += 1usize
+                    }
+                }
+                let frame = GroupFrame {
+                    alts: cur_alts,
+                    seq: cur_seq,
+                    cap_slot,
+                    saved_ci,
+                    saved_ml,
+                    saved_da,
+                    start_off,
+                }
+                frames.push(frame)
+                cur_alts = Vec.new()
+                cur_seq = Vec.new()
+                continue
+            }
+            if b == 41u8 {
+                let Some(frame) = frames.pop() else {
+                    return Err(RegexError { offset: i, kind: .UnexpectedParen })
+                }
+                let last_branch = reduce_seq(mut insts, cur_seq, limits.max_states, i)?
+                cur_alts.push(last_branch)
+                let mut group_frag = alt_frags(mut insts, cur_alts, limits.max_states, i)?
+                if frame.cap_slot > 0usize {
+                    if insts.len() + 2usize > limits.max_states {
+                        return Err(RegexError { offset: i, kind: .PatternTooComplex })
+                    }
+                    let inner_start = group_frag.start
+                    let inner_min = group_frag.min_pc
+                    let open_pc = insts.len()
+                    insts.push(Inst { op: OP_SAVE, flag: 0u8, a: (frame.cap_slot * 2usize).to_u32(), b: inner_start.to_u32() })
+                    let close_pc = insts.len()
+                    insts.push(Inst { op: OP_SAVE, flag: 0u8, a: (frame.cap_slot * 2usize + 1usize).to_u32(), b: 0xffffffffu32 })
+                    patch_outs(mut insts, group_frag.outs.as_slice(), close_pc)
+                    let mut outs: Vec<u32> = Vec.new()
+                    outs.push((close_pc.to_u32() << 1u32) | 1u32)
+                    group_frag = Frag { start: open_pc, min_pc: inner_min, outs }
+                }
+                ci = frame.saved_ci
+                ml = frame.saved_ml
+                da = frame.saved_da
+                cur_alts = frame.alts
+                cur_seq = frame.seq
+                cur_seq.push(group_frag)
+                i += 1usize
+                continue
+            }
+            if b == 124u8 {
+                let branch = reduce_seq(mut insts, cur_seq, limits.max_states, i)?
+                cur_alts.push(branch)
+                cur_seq = Vec.new()
+                i += 1usize
+                continue
+            }
+            if b == 42u8 || b == 43u8 || b == 63u8 || b == 123u8 {
+                let mut is_q = true
+                let mut min_r = 0usize
+                let mut has_max = false
+                let mut max_r = 0usize
+                let mut next_i = i + 1usize
+                if b == 123u8 {
+                    let (ok, mn, hm, mx, nx) = parse_repeat(bytes, i)?
+                    if !ok {
+                        is_q = false
+                    } else {
+                        min_r = mn
+                        has_max = hm
+                        max_r = mx
+                        next_i = nx
+                    }
+                }
+                if is_q {
+                    let Some(atom) = cur_seq.pop() else {
+                        return Err(RegexError { offset: i, kind: .DanglingQuantifier })
+                    }
+                    let mut lazy = false
+                    if next_i < bytes.len() && bytes[next_i] == 63u8 {
+                        lazy = true
+                        next_i += 1usize
+                    }
+                    if b == 42u8 {
+                        if insts.len() >= limits.max_states { return Err(RegexError { offset: i, kind: .PatternTooComplex }) }
+                        let sp = insts.len()
+                        let a_tgt = if lazy { 0xffffffffu32 } else { atom.start.to_u32() }
+                        let b_tgt = if lazy { atom.start.to_u32() } else { 0xffffffffu32 }
+                        insts.push(Inst { op: OP_SPLIT, flag: 0u8, a: a_tgt, b: b_tgt })
+                        patch_outs(mut insts, atom.outs.as_slice(), sp)
+                        let mut outs: Vec<u32> = Vec.new()
+                        outs.push((sp.to_u32() << 1u32) | (if lazy { 0u32 } else { 1u32 }))
+                        cur_seq.push(Frag { start: sp, min_pc: atom.min_pc, outs })
+                    } else if b == 43u8 {
+                        if insts.len() >= limits.max_states { return Err(RegexError { offset: i, kind: .PatternTooComplex }) }
+                        let sp = insts.len()
+                        let a_tgt = if lazy { 0xffffffffu32 } else { atom.start.to_u32() }
+                        let b_tgt = if lazy { atom.start.to_u32() } else { 0xffffffffu32 }
+                        insts.push(Inst { op: OP_SPLIT, flag: 0u8, a: a_tgt, b: b_tgt })
+                        patch_outs(mut insts, atom.outs.as_slice(), sp)
+                        let mut outs: Vec<u32> = Vec.new()
+                        outs.push((sp.to_u32() << 1u32) | (if lazy { 0u32 } else { 1u32 }))
+                        cur_seq.push(Frag { start: atom.start, min_pc: atom.min_pc, outs })
+                    } else if b == 63u8 {
+                        if insts.len() >= limits.max_states { return Err(RegexError { offset: i, kind: .PatternTooComplex }) }
+                        let sp = insts.len()
+                        let a_tgt = if lazy { 0xffffffffu32 } else { atom.start.to_u32() }
+                        let b_tgt = if lazy { atom.start.to_u32() } else { 0xffffffffu32 }
+                        insts.push(Inst { op: OP_SPLIT, flag: 0u8, a: a_tgt, b: b_tgt })
+                        let mut outs: Vec<u32> = Vec.new()
+                        for k in 0usize..atom.outs.len() { outs.push(atom.outs[k]) }
+                        outs.push((sp.to_u32() << 1u32) | (if lazy { 0u32 } else { 1u32 }))
+                        cur_seq.push(Frag { start: sp, min_pc: atom.min_pc, outs })
+                    } else {
+                        // Bounded repetition {m}, {m,}, {m,n}
+                        if min_r > limits.max_repeat_expansion || (has_max && max_r > limits.max_repeat_expansion) {
+                            return Err(RegexError { offset: i, kind: .PatternTooComplex })
+                        }
+                        if min_r == 0usize && has_max && max_r == 0usize {
+                            if insts.len() >= limits.max_states { return Err(RegexError { offset: i, kind: .PatternTooComplex }) }
+                            let jp = insts.len()
+                            insts.push(Inst { op: OP_JMP, flag: 0u8, a: 0xffffffffu32, b: 0u32 })
+                            let mut outs: Vec<u32> = Vec.new()
+                            outs.push((jp.to_u32()) << 1u32)
+                            cur_seq.push(Frag { start: jp, min_pc: jp, outs })
+                        } else {
+                            let mut parts: Vec<Frag> = Vec.new()
+                            let base_atom = atom.clone()
+                            let orig_end = insts.len()
+                            let mut first_used = false
+                            for _ in 0usize..min_r {
+                                if !first_used {
+                                    parts.push(atom.clone())
+                                    first_used = true
+                                } else {
+                                    parts.push(clone_frag_into(mut insts, base_atom.clone(), orig_end, limits.max_states)?)
+                                }
+                            }
+                            if !has_max {
+                                let star_atom = if !first_used {
+                                    first_used = true
+                                    atom.clone()
+                                } else {
+                                    clone_frag_into(mut insts, base_atom.clone(), orig_end, limits.max_states)?
+                                }
+                                if insts.len() >= limits.max_states { return Err(RegexError { offset: i, kind: .PatternTooComplex }) }
+                                let sp = insts.len()
+                                let a_tgt = if lazy { 0xffffffffu32 } else { star_atom.start.to_u32() }
+                                let b_tgt = if lazy { star_atom.start.to_u32() } else { 0xffffffffu32 }
+                                insts.push(Inst { op: OP_SPLIT, flag: 0u8, a: a_tgt, b: b_tgt })
+                                patch_outs(mut insts, star_atom.outs.as_slice(), sp)
+                                let mut outs: Vec<u32> = Vec.new()
+                                outs.push((sp.to_u32() << 1u32) | (if lazy { 0u32 } else { 1u32 }))
+                                parts.push(Frag { start: sp, min_pc: star_atom.min_pc, outs })
+                            } else {
+                                let opt_count = max_r - min_r
+                                for _ in 0usize..opt_count {
+                                    let opt_atom = if !first_used {
+                                        first_used = true
+                                        atom.clone()
+                                    } else {
+                                        clone_frag_into(mut insts, base_atom.clone(), orig_end, limits.max_states)?
+                                    }
+                                    if insts.len() >= limits.max_states { return Err(RegexError { offset: i, kind: .PatternTooComplex }) }
+                                    let sp = insts.len()
+                                    let a_tgt = if lazy { 0xffffffffu32 } else { opt_atom.start.to_u32() }
+                                    let b_tgt = if lazy { opt_atom.start.to_u32() } else { 0xffffffffu32 }
+                                    insts.push(Inst { op: OP_SPLIT, flag: 0u8, a: a_tgt, b: b_tgt })
+                                    let mut outs: Vec<u32> = Vec.new()
+                                    for k in 0usize..opt_atom.outs.len() { outs.push(opt_atom.outs[k]) }
+                                    outs.push((sp.to_u32() << 1u32) | (if lazy { 0u32 } else { 1u32 }))
+                                    parts.push(Frag { start: sp, min_pc: opt_atom.min_pc, outs })
+                                }
+                            }
+                            cur_seq.push(reduce_seq(mut insts, parts, limits.max_states, i)?)
+                        }
+                    }
+                    i = next_i
+                    continue
+                }
+            }
+            if insts.len() >= limits.max_states {
+                return Err(RegexError { offset: i, kind: .PatternTooComplex })
+            }
+            let pc = insts.len()
+            let mut next_i = i + 1usize
+            if b == 46u8 {
+                insts.push(Inst { op: OP_ANY, flag: if da { 1u8 } else { 0u8 }, a: 0u32, b: 0u32 })
+            } else if b == 94u8 {
+                insts.push(Inst { op: OP_ASSERT, flag: 0u8, a: if ml { ASSERT_LINE_START } else { ASSERT_TEXT_START }, b: 0u32 })
+            } else if b == 36u8 {
+                insts.push(Inst { op: OP_ASSERT, flag: 0u8, a: if ml { ASSERT_LINE_END } else { ASSERT_TEXT_END }, b: 0u32 })
+            } else if b == 91u8 {
+                let (cls, nx) = parse_char_class(pattern, bytes, i, ci)?
+                let cidx = classes.len()
+                classes.push(cls)
+                insts.push(Inst { op: OP_CLASS, flag: 0u8, a: cidx.to_u32(), b: 0u32 })
+                next_i = nx
+            } else if b == 92u8 {
+                if i + 1usize >= bytes.len() {
+                    return Err(RegexError { offset: i, kind: .InvalidEscape })
+                }
+                let e = bytes[i + 1usize]
+                if e == 65u8 { insts.push(Inst { op: OP_ASSERT, flag: 0u8, a: ASSERT_TEXT_START, b: 0u32 }); next_i = i + 2usize }
+                else if e == 122u8 { insts.push(Inst { op: OP_ASSERT, flag: 0u8, a: ASSERT_TEXT_END, b: 0u32 }); next_i = i + 2usize }
+                else if e == 98u8 { insts.push(Inst { op: OP_ASSERT, flag: 0u8, a: ASSERT_WORD_BOUND, b: 0u32 }); next_i = i + 2usize }
+                else if e == 66u8 { insts.push(Inst { op: OP_ASSERT, flag: 0u8, a: ASSERT_NOT_WORD_BOUND, b: 0u32 }); next_i = i + 2usize }
+                else if e == 88u8 { insts.push(Inst { op: OP_GRAPHEME, flag: 0u8, a: 0u32, b: 0u32 }); next_i = i + 2usize }
+                else if e == 100u8 || e == 68u8 || e == 119u8 || e == 87u8 || e == 115u8 || e == 83u8 {
+                    let mut props: Vec<u8> = Vec.new()
+                    let pid = if e == 100u8 { PROP_DIGIT }
+                        else if e == 68u8 { PROP_NOT_DIGIT }
+                        else if e == 119u8 { PROP_WORD }
+                        else if e == 87u8 { PROP_NOT_WORD }
+                        else if e == 115u8 { PROP_SPACE }
+                        else { PROP_NOT_SPACE }
+                    props.push(pid)
+                    let cidx = classes.len()
+                    classes.push(CharClass { negated: false, case_insensitive: false, ranges: Vec.new(), props })
+                    insts.push(Inst { op: OP_CLASS, flag: 0u8, a: cidx.to_u32(), b: 0u32 })
+                    next_i = i + 2usize
+                } else if e == 112u8 || e == 80u8 {
+                    if i + 2usize >= bytes.len() || bytes[i + 2usize] != 123u8 {
+                        return Err(RegexError { offset: i, kind: .InvalidUnicodeProperty })
+                    }
+                    let ns = i + 3usize
+                    let mut ne = ns
+                    while ne < bytes.len() && bytes[ne] != 125u8 { ne += 1usize }
+                    if ne >= bytes.len() { return Err(RegexError { offset: i, kind: .InvalidUnicodeProperty }) }
+                    let pid = parse_unicode_prop(pattern[ns..ne], i)?
+                    let mut props: Vec<u8> = Vec.new()
+                    props.push(pid)
+                    let cidx = classes.len()
+                    classes.push(CharClass { negated: e == 80u8, case_insensitive: false, ranges: Vec.new(), props })
+                    insts.push(Inst { op: OP_CLASS, flag: 0u8, a: cidx.to_u32(), b: 0u32 })
+                    next_i = ne + 1usize
+                } else if e == 110u8 { insts.push(Inst { op: OP_CHAR, flag: 0u8, a: 10u32, b: 0u32 }); next_i = i + 2usize }
+                else if e == 114u8 { insts.push(Inst { op: OP_CHAR, flag: 0u8, a: 13u32, b: 0u32 }); next_i = i + 2usize }
+                else if e == 116u8 { insts.push(Inst { op: OP_CHAR, flag: 0u8, a: 9u32, b: 0u32 }); next_i = i + 2usize }
+                else if e == 120u8 || e == 117u8 {
+                    let (v, nx) = parse_hex_escape(bytes, i + 2usize, i, e == 117u8)?
+                    let cp = if ci { casefold_common(v) } else { v }
+                    insts.push(Inst { op: OP_CHAR, flag: if ci { 1u8 } else { 0u8 }, a: cp, b: 0u32 })
+                    next_i = nx
+                } else {
+                    let (v, nx) = decode_utf8_at(bytes, i + 1usize)?
+                    let cp = if ci { casefold_common(v) } else { v }
+                    insts.push(Inst { op: OP_CHAR, flag: if ci { 1u8 } else { 0u8 }, a: cp, b: 0u32 })
+                    next_i = nx
+                }
+            } else {
+                let (v, nx) = decode_utf8_at(bytes, i)?
+                let cp = if ci { casefold_common(v) } else { v }
+                insts.push(Inst { op: OP_CHAR, flag: if ci { 1u8 } else { 0u8 }, a: cp, b: 0u32 })
+                next_i = nx
+            }
+            // Emit explicit jmp out slot? Instead use `.b` as next pc for consuming ops!
+            let mut outs: Vec<u32> = Vec.new()
+            outs.push((pc.to_u32() << 1u32) | 1u32)
+            cur_seq.push(Frag { start: pc, min_pc: pc, outs })
+            i = next_i
+        }
+
+        if frames.len() > 0usize {
+            let unclosed_off = frames[frames.len() - 1usize].start_off
+            return Err(RegexError { offset: unclosed_off, kind: .UnclosedGroup })
+        }
+        let last_branch = reduce_seq(mut insts, cur_seq, limits.max_states, bytes.len())?
+        cur_alts.push(last_branch)
+        let body = alt_frags(mut insts, cur_alts, limits.max_states, bytes.len())?
+        if insts.len() + 2usize > limits.max_states {
+            return Err(RegexError { offset: bytes.len(), kind: .PatternTooComplex })
+        }
+        let save_end = insts.len()
+        insts.push(Inst { op: OP_SAVE, flag: 0u8, a: 1u32, b: 0u32 })
+        let match_pc = insts.len()
+        insts.push(Inst { op: OP_MATCH, flag: 0u8, a: 0u32, b: 0u32 })
+        insts[0].b = body.start.to_u32()
+        patch_outs(mut insts, body.outs.as_slice(), save_end)
+        insts[save_end].b = match_pc.to_u32()
+
+        Ok(Regex {
+            insts,
+            classes,
+            num_caps,
+            is_literal: false,
+            literal: Vec.new(),
+            anchored_start,
+        })
+    }
+
+    /// Returns true if `text` contains a match for this regex.
+    pub fn is_match(self, text: str) -> bool {
+        if self.is_literal {
+            return find_literal_bytes(text.as_bytes(), self.literal.as_slice(), 0usize).is_some()
+        }
+        self.find(text).is_some()
+    }
+
+    /// Finds the leftmost match in `text`.
+    pub fn find(self, text: str) -> Option<Match> {
+        self.find_at(text, 0usize)
+    }
+
+    /// Finds the leftmost match starting at or after byte offset `start`.
+    pub fn find_at(self, text: str, start: usize) -> Option<Match> {
+        if self.is_literal {
+            match find_literal_bytes(text.as_bytes(), self.literal.as_slice(), start) {
+                Some(pos) => return Some(Match { start: pos, end: pos + self.literal.len() }),
+                None => return None,
+            }
+        }
+        let caps = self.captures_at(text, start)
+        if caps.len() >= 2usize {
+            match (caps[0], caps[1]) {
+                (.Some(s), .Some(e)) => return Some(Match { start: s, end: e }),
+                _ => {},
+            }
+        }
+        None
+    }
+
+    /// Finds all non-overlapping matches in `text`.
+    pub fn find_all(self, text: str) -> Vec<Match> {
+        let mut out: Vec<Match> = Vec.new()
+        let mut pos = 0usize
+        let len = text.len()
+        while pos <= len {
+            let Some(m) = self.find_at(text, pos) else { break }
+            out.push(m)
+            if m.end == m.start {
+                if m.end >= len { break }
+                // Advance one UTF-8 scalar to avoid infinite loop on empty matches.
+                let b = text.as_bytes()
+                let mut nx = m.end + 1usize
+                while nx < len && (b[nx] & 0xc0u8) == 0x80u8 { nx += 1usize }
+                pos = nx
+            } else {
+                pos = m.end
+            }
+        }
+        out
+    }
+
+    /// Returns capture group byte spans for the leftmost match (`[0..2]` is full match).
+    /// Returns an empty `Vec` on no match.
+    pub fn captures(self, text: str) -> Vec<Option<usize>> {
+        self.captures_at(text, 0usize)
+    }
+
+    /// Returns capture group byte spans starting at or after byte offset `start`.
+    pub fn captures_at(self, text: str, start: usize) -> Vec<Option<usize>> {
+        if start > text.len() {
+            return Vec.new()
+        }
+        if self.is_literal {
+            match find_literal_bytes(text.as_bytes(), self.literal.as_slice(), start) {
+                Some(pos) => {
+                    let mut out: Vec<Option<usize>> = Vec.new()
+                    out.push(Some(pos))
+                    out.push(Some(pos + self.literal.len()))
+                    return out
+                },
+                None => return Vec.new(),
+            }
+        }
+        let (cps, offs) = decode_scalars_with_offsets(text)
+        let bytes = text.as_bytes()
+        let mut start_cp = 0usize
+        while start_cp < cps.len() && offs[start_cp] < start {
+            start_cp += 1usize
+        }
+        // Build grapheme end map lazily only if regex contains OP_GRAPHEME.
+        let mut has_g = false
+        for i in 0usize..self.insts.len() {
+            if self.insts[i].op == OP_GRAPHEME { has_g = true; break }
+        }
+        let mut g_end_cp: Vec<usize> = Vec.new()
+        if has_g {
+            for _ in 0usize..(cps.len() + 1usize) { g_end_cp.push(0usize) }
+            let gspans = grapheme_spans(text)
+            let mut sc_i = 0usize
+            for gi in 0usize..gspans.len() {
+                let sp = gspans[gi]
+                while sc_i < cps.len() && offs[sc_i] < sp.byte_start { sc_i += 1usize }
+                let s_idx = sc_i
+                while sc_i < cps.len() && offs[sc_i] < sp.byte_end { sc_i += 1usize }
+                g_end_cp[s_idx] = sc_i
+            }
+        }
+        let slots = self.num_caps * 2usize
+        let n_inst = self.insts.len()
+        // Briggs-Torczon generation stamps ensure O(1) dedup per input position -> O(m*n).
+        let mut gen_stamp: Vec<u32> = Vec.new()
+        for _ in 0usize..n_inst { gen_stamp.push(0u32) }
+        let mut cur_gen = 1u32
+        let mut cur_pcs: Vec<usize> = Vec.new()
+        let mut cur_wait: Vec<usize> = Vec.new() // 0 = active, > 0 = deferred \X target scalar index
+        let mut cur_caps: Vec<Vec<usize>> = Vec.new() // stored as byte_off + 1 (0 = unset)
+        let mut next_pcs: Vec<usize> = Vec.new()
+        let mut next_wait: Vec<usize> = Vec.new()
+        let mut next_caps: Vec<Vec<usize>> = Vec.new()
+        let mut best_match: Vec<usize> = Vec.new()
+        let mut found = false
+        let mut eps_stack_pc: Vec<usize> = Vec.new()
+        let mut eps_stack_cap: Vec<Vec<usize>> = Vec.new()
+        let mut empty_caps: Vec<usize> = Vec.new()
+        for _ in 0usize..slots { empty_caps.push(0usize) }
+
+        let mut pos = start_cp
+        loop {
+            let cur_byte = offs[pos]
+            // Expand deferred \X threads arriving at `pos` in-place to preserve leftmost-first priority.
+            if has_g {
+                let mut exp_pcs: Vec<usize> = Vec.new()
+                let mut exp_wait: Vec<usize> = Vec.new()
+                let mut exp_caps: Vec<Vec<usize>> = Vec.new()
+                let mut any_due = false
+                for ti in 0usize..cur_pcs.len() {
+                    if cur_wait[ti] == pos && cur_wait[ti] > 0usize {
+                        any_due = true
+                        break
+                    }
+                }
+                if any_due {
+                    cur_gen += 1u32
+                    for ti in 0usize..cur_pcs.len() {
+                        let w = cur_wait[ti]
+                        if w == pos && w > 0usize {
+                            let pre = exp_pcs.len()
+                            self.add_thread(
+                                cur_pcs[ti],
+                                cur_caps[ti].clone(),
+                                cps.as_slice(),
+                                pos,
+                                cur_byte,
+                                mut gen_stamp,
+                                cur_gen,
+                                mut exp_pcs,
+                                mut exp_caps,
+                                mut eps_stack_pc,
+                                mut eps_stack_cap,
+                            )
+                            for _ in pre..exp_pcs.len() { exp_wait.push(0usize) }
+                        } else if w > 0usize || gen_stamp[cur_pcs[ti]] != cur_gen {
+                            if w == 0usize {
+                                gen_stamp[cur_pcs[ti]] = cur_gen
+                            }
+                            exp_pcs.push(cur_pcs[ti])
+                            exp_wait.push(w)
+                            exp_caps.push(cur_caps[ti].clone())
+                        }
+                    }
+                    cur_pcs = exp_pcs
+                    cur_wait = exp_wait
+                    cur_caps = exp_caps
+                }
+            }
+            // Re-seed start thread unless anchored to start or already matched leftmost start.
+            if !found && (!self.anchored_start || pos == start_cp) {
+                let pre = cur_pcs.len()
+                self.add_thread(
+                    0usize,
+                    empty_caps.clone(),
+                    cps.as_slice(),
+                    pos,
+                    cur_byte,
+                    mut gen_stamp,
+                    cur_gen,
+                    mut cur_pcs,
+                    mut cur_caps,
+                    mut eps_stack_pc,
+                    mut eps_stack_cap,
+                )
+                for _ in pre..cur_pcs.len() { cur_wait.push(0usize) }
+            }
+            cur_gen += 1u32
+            next_pcs.clear()
+            next_wait.clear()
+            next_caps.clear()
+            for ti in 0usize..cur_pcs.len() {
+                if has_g && cur_wait[ti] > pos {
+                    next_pcs.push(cur_pcs[ti])
+                    next_wait.push(cur_wait[ti])
+                    next_caps.push(cur_caps[ti].clone())
+                    continue
+                }
+                let pc = cur_pcs[ti]
+                let ins = self.insts[pc]
+                if ins.op == OP_MATCH {
+                    best_match = cur_caps[ti].clone()
+                    found = true
+                    break
+                }
+                if pos >= cps.len() {
+                    continue
+                }
+                let cp = cps[pos]
+                let next_byte = offs[pos + 1usize]
+                if ins.op == OP_CHAR {
+                    let cmp = if ins.flag != 0u8 { casefold_common(cp) } else { cp }
+                    if cmp == ins.a {
+                        let pre = next_pcs.len()
+                        self.add_thread(
+                            ins.b.to_usize(),
+                            cur_caps[ti].clone(),
+                            cps.as_slice(),
+                            pos + 1usize,
+                            next_byte,
+                            mut gen_stamp,
+                            cur_gen,
+                            mut next_pcs,
+                            mut next_caps,
+                            mut eps_stack_pc,
+                            mut eps_stack_cap,
+                        )
+                        for _ in pre..next_pcs.len() { next_wait.push(0usize) }
+                    }
+                } else if ins.op == OP_ANY {
+                    if ins.flag != 0u8 || cp != 10u32 {
+                        let pre = next_pcs.len()
+                        self.add_thread(
+                            ins.b.to_usize(),
+                            cur_caps[ti].clone(),
+                            cps.as_slice(),
+                            pos + 1usize,
+                            next_byte,
+                            mut gen_stamp,
+                            cur_gen,
+                            mut next_pcs,
+                            mut next_caps,
+                            mut eps_stack_pc,
+                            mut eps_stack_cap,
+                        )
+                        for _ in pre..next_pcs.len() { next_wait.push(0usize) }
+                    }
+                } else if ins.op == OP_CLASS {
+                    let cidx = ins.a.to_usize()
+                    if match_class(self.classes[cidx], cp) {
+                        let pre = next_pcs.len()
+                        self.add_thread(
+                            ins.b.to_usize(),
+                            cur_caps[ti].clone(),
+                            cps.as_slice(),
+                            pos + 1usize,
+                            next_byte,
+                            mut gen_stamp,
+                            cur_gen,
+                            mut next_pcs,
+                            mut next_caps,
+                            mut eps_stack_pc,
+                            mut eps_stack_cap,
+                        )
+                        for _ in pre..next_pcs.len() { next_wait.push(0usize) }
+                    }
+                } else if ins.op == OP_GRAPHEME {
+                    let end_cp = g_end_cp[pos]
+                    if end_cp == pos + 1usize {
+                        let pre = next_pcs.len()
+                        self.add_thread(
+                            ins.b.to_usize(),
+                            cur_caps[ti].clone(),
+                            cps.as_slice(),
+                            pos + 1usize,
+                            next_byte,
+                            mut gen_stamp,
+                            cur_gen,
+                            mut next_pcs,
+                            mut next_caps,
+                            mut eps_stack_pc,
+                            mut eps_stack_cap,
+                        )
+                        for _ in pre..next_pcs.len() { next_wait.push(0usize) }
+                    } else if end_cp > pos + 1usize {
+                        next_pcs.push(ins.b.to_usize())
+                        next_wait.push(end_cp)
+                        next_caps.push(cur_caps[ti].clone())
+                    }
+                }
+            }
+            if pos >= cps.len() {
+                break
+            }
+            if found && next_pcs.len() == 0usize {
+                break
+            }
+            cur_pcs = next_pcs.clone()
+            cur_wait = next_wait.clone()
+            cur_caps = next_caps.clone()
+            pos += 1usize
+        }
+        if !found {
+            return Vec.new()
+        }
+        let mut out: Vec<Option<usize>> = Vec.new()
+        for i in 0usize..best_match.len() {
+            if best_match[i] == 0usize {
+                out.push(None)
+            } else {
+                out.push(Some(best_match[i] - 1usize))
+            }
+        }
+        out
+    }
+
+    fn add_thread(
+        self,
+        start_pc: usize,
+        start_caps: Vec<usize>,
+        cps: [u32],
+        pos: usize,
+        cur_byte: usize,
+        mut gen_stamp: Vec<u32>,
+        gen_val: u32,
+        mut out_pcs: Vec<usize>,
+        mut out_caps: Vec<Vec<usize>>,
+        mut stack_pc: Vec<usize>,
+        mut stack_cap: Vec<Vec<usize>>,
+    ) {
+        stack_pc.clear()
+        stack_cap.clear()
+        stack_pc.push(start_pc)
+        stack_cap.push(start_caps.clone())
+        while stack_pc.len() > 0usize {
+            let Some(pc) = stack_pc.pop() else { break }
+            let Some(caps) = stack_cap.pop() else { break }
+            if pc >= self.insts.len() || gen_stamp[pc] == gen_val {
+                continue
+            }
+            gen_stamp[pc] = gen_val
+            let ins = self.insts[pc]
+            if ins.op == OP_JMP {
+                stack_pc.push(ins.a.to_usize())
+                stack_cap.push(caps)
+            } else if ins.op == OP_SPLIT {
+                // Push b first so a pops first (leftmost-first greedy/lazy priority).
+                stack_pc.push(ins.b.to_usize())
+                stack_cap.push(caps.clone())
+                stack_pc.push(ins.a.to_usize())
+                stack_cap.push(caps)
+            } else if ins.op == OP_SAVE {
+                let mut nc = caps
+                let slot = ins.a.to_usize()
+                if slot < nc.len() {
+                    nc[slot] = cur_byte + 1usize
+                }
+                stack_pc.push(ins.b.to_usize())
+                stack_cap.push(nc)
+            } else if ins.op == OP_ASSERT {
+                let ok = check_assert(ins.a, cps, pos)
+                if ok {
+                    stack_pc.push(ins.b.to_usize())
+                    stack_cap.push(caps)
+                }
+            } else {
+                out_pcs.push(pc)
+                out_caps.push(caps)
+            }
+        }
+    }
+
+    /// Replaces all non-overlapping matches in `text` with `replacement`.
+    pub fn replace_all(self, text: str, replacement: str) -> String {
+        let matches = self.find_all(text)
+        if matches.len() == 0usize {
+            return String.from(text)
+        }
+        let mut out = String.with_capacity(text.len())
+        let mut last = 0usize
+        for i in 0usize..matches.len() {
+            let m = matches[i]
+            out.push_str(text[last..m.start])
+            out.push_str(replacement)
+            last = m.end
+        }
+        out.push_str(text[last..text.len()])
+        out
+    }
+
+    /// Splits `text` on all non-overlapping matches.
+    pub fn split(self, text: str) -> Vec<String> {
+        let matches = self.find_all(text)
+        let mut out: Vec<String> = Vec.new()
+        let mut last = 0usize
+        for i in 0usize..matches.len() {
+            let m = matches[i]
+            out.push(String.from(text[last..m.start]))
+            last = m.end
+        }
+        out.push(String.from(text[last..text.len()]))
+        out
+    }
+}
+
+@no_alloc
+fn check_assert(kind: u32, cps: [u32], pos: usize) -> bool {
+    if kind == ASSERT_TEXT_START {
+        return pos == 0usize
+    }
+    if kind == ASSERT_TEXT_END {
+        return pos == cps.len()
+    }
+    if kind == ASSERT_LINE_START {
+        return pos == 0usize || cps[pos - 1usize] == 10u32
+    }
+    if kind == ASSERT_LINE_END {
+        return pos == cps.len() || cps[pos] == 10u32
+    }
+    let prev_w = pos > 0usize && is_word_scalar(cps[pos - 1usize])
+    let next_w = pos < cps.len() && is_word_scalar(cps[pos])
+    let is_b = prev_w != next_w
+    if kind == ASSERT_WORD_BOUND { is_b } else { !is_b }
+}
+
+/// Linear-time byte substring search (Knuth-Morris-Pratt, guaranteed `O(n + m)` worst-case).
+fn find_literal_bytes(hay: [u8], needle: [u8], start: usize) -> Option<usize> {
+    if start > hay.len() {
+        return None
+    }
+    let m = needle.len()
+    if m == 0usize {
+        return Some(start)
+    }
+    if m > hay.len() - start {
+        return None
+    }
+    if m == 1usize {
+        let target = needle[0]
+        for i in start..hay.len() {
+            if hay[i] == target { return Some(i) }
+        }
+        return None
+    }
+    // Build KMP prefix table in O(m).
+    let mut lps: Vec<usize> = Vec.new()
+    for _ in 0usize..m { lps.push(0usize) }
+    let mut len = 0usize
+    let mut i = 1usize
+    while i < m {
+        if needle[i] == needle[len] {
+            len += 1usize
+            lps[i] = len
+            i += 1usize
+        } else if len > 0usize {
+            len = lps[len - 1usize]
+        } else {
+            lps[i] = 0usize
+            i += 1usize
+        }
+    }
+    let mut hi = start
+    let mut ni = 0usize
+    while hi < hay.len() {
+        if hay[hi] == needle[ni] {
+            hi += 1usize
+            ni += 1usize
+            if ni == m {
+                return Some(hi - m)
+            }
+        } else if ni > 0usize {
+            ni = lps[ni - 1usize]
+        } else {
+            hi += 1usize
+        }
+    }
+    None
+}
