@@ -3,7 +3,9 @@
 //! install the new link inputs and commit the receipt last. A reader spanning
 //! multiple builds must verify its own copies against one receipt.
 mod binary;
+pub(crate) mod build_graph;
 mod previous;
+pub(crate) mod provenance;
 mod rust_wrapper;
 
 use crate::commands::json_escape;
@@ -33,7 +35,7 @@ pub(crate) fn archive(
         ("ar", "rcs")
     };
     std::process::Command::new(tool)
-        .env("ZERO_AR_DATE", "1")
+        .envs(slime_llvm::targets::sanitize_env_for_repro())
         .arg(mode)
         .arg(output)
         .arg(object)

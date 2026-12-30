@@ -22,6 +22,16 @@ pub(crate) fn compile(
             .zip(outputs)
             .map(|(src, obj)| {
                 let mut cmd = Command::new(clang.get_program());
+                for (key, val) in clang.get_envs() {
+                    match val {
+                        Some(v) => {
+                            cmd.env(key, v);
+                        }
+                        None => {
+                            cmd.env_remove(key);
+                        }
+                    }
+                }
                 cmd.args(clang.get_args())
                     .args(["-x", "c", "-std=c11", "-I"])
                     .arg(dir)

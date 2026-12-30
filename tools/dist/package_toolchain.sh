@@ -63,6 +63,7 @@ mkdir -p "${root}/bin" "${data}/runtime" "${data}/skills/slime"
 out_dir="${work}/out"
 bash tools/dist/stage-compiler.sh "$compiler" "$root" "$out_dir" "${SOURCE_DATE_EPOCH:-0}"
 bash tools/dist/stage-runtime.sh "$data"
+python3 -B tools/dist/target_descriptors.py emit --out "${data}/targets.json"
 [ -f LICENSE ] && cp LICENSE "${root}/LICENSE"
 
 tarball="${out_dir}/${name}.tar.gz"

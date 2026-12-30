@@ -234,31 +234,14 @@ pub(super) fn find_windows_accesskit(triple: &str, roots: &[PathBuf]) -> Option<
     None
 }
 
-pub(super) fn triple_arch_os(triple: &str) -> (&str, &str) {
-    let arch = match triple.split('-').next().unwrap_or("") {
-        "arm64" | "aarch64" => "aarch64",
-        "amd64" | "x86_64" => "x86_64",
-        other => other,
-    };
-    let os = if triple.contains("windows") {
-        "windows"
-    } else if triple.contains("apple") || triple.contains("darwin") {
-        "darwin"
-    } else if triple.contains("linux") {
-        "linux"
-    } else {
-        ""
-    };
-    (arch, os)
-}
-
-/// Returns `true` when `triple` targets a different CPU architecture or OS than the host.
-/// Ignores vendor differences (such as `unknown` vs `pc`) on matching arch/OS triples.
+/// Returns `true` when `triple` targets a different CPU architecture, OS, or
+/// libc ABI than the host (ignoring vendor differences like `unknown` vs `pc`).
 pub fn is_cross_triple(triple: &str) -> bool {
     if triple.is_empty() {
         return false;
     }
-    triple_arch_os(triple) != triple_arch_os(crate::emit::host_triple())
+    crate::targets::canonical_arch_os_env(triple)
+        != crate::targets::canonical_arch_os_env(crate::emit::host_triple())
 }
 
 pub(super) fn command_exists(name: &str) -> bool {
@@ -280,19 +263,49 @@ pub(super) fn command_exists(name: &str) -> bool {
 }
 
 pub(super) fn find_cross_gcc(triple: &str, needs_threads: bool) -> Option<(&'static str, bool)> {
-    let (arch, os) = triple_arch_os(triple);
-    match (arch, os) {
-        ("aarch64", "linux") if command_exists("aarch64-linux-gnu-gcc") => {
+    let (arch, os, env) = crate::targets::canonical_arch_os_env(triple);
+    match (arch, os, env) {
+        ("aarch64", "linux", "musl") if command_exists("aarch64-linux-musl-gcc") => {
+            Some(("aarch64-linux-musl-gcc", true))
+        }
+        ("x86_64", "linux", "musl") if command_exists("x86_64-linux-musl-gcc") => {
+            Some(("x86_64-linux-musl-gcc", true))
+        }
+        ("aarch64", "linux", "gnu") if command_exists("aarch64-linux-gnu-gcc") => {
             Some(("aarch64-linux-gnu-gcc", true))
         }
-        ("x86_64", "linux") if command_exists("x86_64-linux-gnu-gcc") => {
+        ("x86_64", "linux", "gnu") if command_exists("x86_64-linux-gnu-gcc") => {
             Some(("x86_64-linux-gnu-gcc", true))
         }
-        ("x86_64", "windows") if triple.contains("gnu") => {
+        ("riscv64", "linux", "musl") if command_exists("riscv64-linux-musl-gcc") => {
+            Some(("riscv64-linux-musl-gcc", true))
+        }
+        ("riscv64", "linux", "gnu") if command_exists("riscv64-linux-gnu-gcc") => {
+            Some(("riscv64-linux-gnu-gcc", true))
+        }
+        ("riscv32", "linux", "gnu") if command_exists("riscv32-linux-gnu-gcc") => {
+            Some(("riscv32-linux-gnu-gcc", true))
+        }
+        ("arm32", "linux", "musl") if command_exists("arm-linux-musleabihf-gcc") => {
+            Some(("arm-linux-musleabihf-gcc", true))
+        }
+        ("arm32", "linux", "eabihf") if command_exists("arm-linux-gnueabihf-gcc") => {
+            Some(("arm-linux-gnueabihf-gcc", true))
+        }
+        ("x86_64", "windows", "gnu") => {
             if needs_threads && command_exists("x86_64-w64-mingw32-gcc-posix") {
                 Some(("x86_64-w64-mingw32-gcc-posix", true))
             } else if command_exists("x86_64-w64-mingw32-gcc") {
                 Some(("x86_64-w64-mingw32-gcc", false))
+            } else {
+                None
+            }
+        }
+        ("aarch64", "windows", "gnu") => {
+            if needs_threads && command_exists("aarch64-w64-mingw32-gcc-posix") {
+                Some(("aarch64-w64-mingw32-gcc-posix", true))
+            } else if command_exists("aarch64-w64-mingw32-gcc") {
+                Some(("aarch64-w64-mingw32-gcc", false))
             } else {
                 None
             }

@@ -494,6 +494,14 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
         }
         Ok(hdr)
     };
+    let trap_sources = if req.debug {
+        None
+    } else {
+        Some(crate::native_output::provenance::sanitize_trap_sources(
+            &sources,
+            pkg_dir_opt.as_deref(),
+        ))
+    };
     let mut emit_build = |options: &CodegenOptions| {
         let batches = compute.as_ref().map_or(&[][..], |c| c.batches.as_slice());
         let mut emitted = slime_llvm::emit::emit_module_with_build_sources(
@@ -503,7 +511,7 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
             batches,
             req.fault_inject,
             req.record.then_some(&sources),
-            Some(&sources),
+            Some(trap_sources.as_ref().unwrap_or(&sources)),
         )
             .map_err(|error| error.to_string())?;
         // Multi-slice cartridges emit the primary object first. A secondary
@@ -789,6 +797,9 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                         .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
                     let obj_out = out_dir.join(format!("lib{stem}.o"));
                     let mut clang_cmd = ProcessCommand::new("clang");
+                    clang_cmd
+                        .envs(slime_llvm::targets::sanitize_env_for_repro())
+                        .args(slime_llvm::targets::repro_c_flags(&out_dir, req.debug));
                     if is_cross_target {
                         clang_cmd.args(["-target", &opts.native_triple]);
                     }
@@ -828,7 +839,12 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     } else {
                         &["-fPIC"]
                     };
-                    let cr_objs = slime_llvm::compile_cr_math_objects(&cr_dir, &lib_ir, None, pic_flags)
+                    let cr_objs = slime_llvm::compile_cr_math_objects(
+                        &cr_dir,
+                        &lib_ir,
+                        is_cross_target.then_some(opts.native_triple.as_str()),
+                        pic_flags,
+                    )
                         .map_err(|e| {
                             let _ = fs::remove_dir_all(&cr_dir);
                             e.to_string()
@@ -914,7 +930,9 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 stem.clone()
             });
 
-            let mut cmd = ProcessCommand::new("clang");
+                    let mut cmd = ProcessCommand::new("clang");
+            cmd.envs(slime_llvm::targets::sanitize_env_for_repro())
+                .args(slime_llvm::targets::repro_c_flags(&out_dir, req.debug));
             if req.debug { cmd.arg("-g"); }
             if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
                 cmd.arg(flag);
@@ -1188,6 +1206,8 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 fs::write(&ll, &ir_final)
                     .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
                 let mut cmd = ProcessCommand::new("clang");
+                cmd.envs(slime_llvm::targets::sanitize_env_for_repro())
+                    .args(slime_llvm::targets::repro_c_flags(&out_dir, req.debug));
                 if is_cross_target {
                     cmd.args(["-target", &opts.native_triple]);
                 }
@@ -1396,6 +1416,89 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
             }
             artifacts.insert(0, path.display().to_string());
         }
+        let prov_triple = if is_web {
+            "wasm32-unknown-unknown"
+        } else {
+            effective_triple
+        };
+        if let Some(desc) = slime_llvm::lookup_target(prov_triple) {
+            let graph_digest = if let Some(ref pkg_dir) = pkg_dir_opt {
+                let graph_path = pkg_dir.join("slime.graph.json");
+                if graph_path.is_file() {
+                    let text = fs::read_to_string(&graph_path)
+                        .map_err(|e| format!("failed to read {}: {e}", graph_path.display()))?;
+                    let graph = crate::native_output::build_graph::WorkspaceGraph::from_json(&text)?;
+                    Some(graph.graph_digest(env!("CARGO_PKG_VERSION"))?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let published_primary = PathBuf::from(&size_rep.artifact);
+            if published_primary.is_file() {
+                let payload = crate::native_output::provenance::UnsignedPayload::from_file(
+                    &published_primary,
+                )
+                .map_err(|e| format!("cannot hash unsigned output: {e}"))?;
+                let features = resolved_cpu_info
+                    .as_ref()
+                    .map(|c| c.features.iter().cloned().collect())
+                    .unwrap_or_default();
+                let link_mode = if native_library || is_web {
+                    slime_llvm::LinkMode::Static
+                } else {
+                    desc.default_link_mode
+                };
+                let recipe = crate::native_output::provenance::RecipeInput {
+                    compiler_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    target: desc,
+                    link_mode,
+                    profile: profile_name.to_owned(),
+                    opt_level: opt.as_flag().to_owned(),
+                    target_cpu: req.target_cpu.as_str().to_owned(),
+                    features,
+                    source_tree_sha256: crate::native_output::provenance::source_tree_sha256(
+                        &sources,
+                        pkg_dir_opt.as_deref(),
+                    ),
+                };
+                let sign_platform = match desc.os {
+                    slime_llvm::targets::Os::Macos | slime_llvm::targets::Os::Ios => "macos",
+                    slime_llvm::targets::Os::Windows => "windows",
+                    _ => "none",
+                };
+                let prov = crate::native_output::provenance::BuildProvenance::new(
+                    recipe,
+                    graph_digest,
+                    payload,
+                    crate::native_output::provenance::SigningVariance::unsigned(
+                        sign_platform,
+                        "project-owner",
+                        "unsigned payload; signing identity belongs to project owner",
+                    ),
+                );
+                let home = std::env::var("HOME").unwrap_or_default();
+                let cwd = std::env::current_dir()
+                    .ok()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let mut forbid = Vec::new();
+                if home.len() >= 4 {
+                    forbid.push(home.as_str());
+                }
+                if cwd.len() >= 4 {
+                    forbid.push(cwd.as_str());
+                }
+                crate::native_output::provenance::write_provenance(
+                    &output.root().join(".slime-native"),
+                    &stem,
+                    &prov,
+                    &forbid,
+                )
+                .map_err(|e| format!("cannot write build provenance: {e}"))?;
+            }
+        }
     }
     let exit_code = i32::from(!all_passed);
     if matches!(mode, BuildMode::Package) {
@@ -1546,10 +1649,10 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
             }
             "--target-triple" => {
                 let value = next_arg(args, &mut i, "--target-triple")?;
-                if value.is_empty()
-                    || !value.contains('-')
-                    || !value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-                {
+                let valid_syntax = !value.is_empty()
+                    && value.contains('-')
+                    && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+                if slime_llvm::lookup_target(&value).is_none() && !valid_syntax {
                     return Err(format!("invalid target triple `{value}`"));
                 }
                 target_triple = Some(value);
@@ -1640,10 +1743,12 @@ fn parse_build(args: &[String]) -> Result<BuildArgs, String> {
         if target != BuildTarget::Native {
             return Err("--target-triple requires --target native".into());
         }
-        if window && slime_llvm::driver::is_cross_triple(triple) {
+        let desc = slime_llvm::resolve_target(triple).map_err(|e| e.message)?;
+        if window && slime_llvm::driver::is_cross_triple(desc.triple) {
             return Err("--window requires the host target triple".into());
         }
-        target_cpu.validate_for_triple(triple).map_err(|e| e.message)?;
+        target_cpu.validate_for_triple(desc.triple).map_err(|e| e.message)?;
+        target_triple = Some(desc.triple.to_owned());
     }
     if native_map && target == BuildTarget::WindowsX86_64Msvc
         && !matches!(target_cpu, slime_llvm::TargetCpu::Generic | slime_llvm::TargetCpu::X86_64V3)
