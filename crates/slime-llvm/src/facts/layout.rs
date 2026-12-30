@@ -15,7 +15,7 @@ pub(crate) fn field_width(m: &Module, id: slime_mir::StructId, i: usize, target:
 
 pub(crate) fn storage_type(m: &Module, ty: &Type, width: Option<u32>) -> String {
     match (width, ty) {
-        (Some(bits), Type::Array(_, n)) => format!("[{n} x i{bits}]"),
+        (Some(bits), Type::Array(elem, n)) if elem.is_int() => format!("[{n} x i{bits}]"),
         (Some(bits), ty) if ty.is_int() => format!("i{bits}"),
         _ => llvm_type(m, ty),
     }
@@ -23,7 +23,7 @@ pub(crate) fn storage_type(m: &Module, ty: &Type, width: Option<u32>) -> String 
 
 pub fn storage_layout(m: &Module, ty: &Type, target: Target, width: Option<u32>) -> (u32, u32) {
     match (width, ty) {
-        (Some(bits), Type::Array(_, n)) => (n.saturating_mul(bits / 8), bits / 8),
+        (Some(bits), Type::Array(elem, n)) if elem.is_int() => (n.saturating_mul(bits / 8), bits / 8),
         (Some(bits), ty) if ty.is_int() => (bits / 8, bits / 8),
         _ => llvm_type_size_align(m, ty, target),
     }

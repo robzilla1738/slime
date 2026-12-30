@@ -426,6 +426,9 @@ impl<'a> MirLowerCtx<'a> {
     pub(crate) fn storage_bits(&self, ty: &HirType) -> Option<u32> {
         match &ty.kind {
             HirTypeKind::Array { elem, .. } => self.lower_scalar_bits(elem),
+            HirTypeKind::Named { res: Resolution::Def(id), .. } => {
+                self.storage_bits(self.hir.type_aliases.get(id)?.target.as_ref()?)
+            }
             _ => self.lower_scalar_bits(ty),
         }
     }
@@ -435,7 +438,7 @@ impl<'a> MirLowerCtx<'a> {
             HirTypeKind::Named { res: Resolution::Builtin(BuiltinSym::U8 | BuiltinSym::I8), .. } => Some(8),
             HirTypeKind::Named { res: Resolution::Builtin(BuiltinSym::U16 | BuiltinSym::I16), .. } => Some(16),
             HirTypeKind::Named { res: Resolution::Def(id), .. } => {
-                self.storage_bits(self.hir.type_aliases.get(id)?.target.as_ref()?)
+                self.lower_scalar_bits(self.hir.type_aliases.get(id)?.target.as_ref()?)
             }
             _ => None,
         }

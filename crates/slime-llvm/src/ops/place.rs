@@ -13,6 +13,7 @@ impl<'a> FnEmitter<'a> {
         let mut pending = None;
         let mut ptr = format!("%l{}", place.local.0);
         let mut ty = self.f.locals[place.local.index()].ty.clone();
+        let mut width = self.view_widths[place.local.index()];
         let mut downcast: Option<u32> = None;
 
         for (step, proj) in place.projections.iter().enumerate() {
@@ -41,6 +42,7 @@ impl<'a> FnEmitter<'a> {
                             );
                             ptr = next_ptr;
                             ty = s.fields[i].ty.clone();
+                            width = field_width(self.m, sid, i, self.opts.target);
                         }
                         Type::Tuple(ref elems) => {
                             let qty = llvm_type(self.m, &ty);
@@ -52,6 +54,7 @@ impl<'a> FnEmitter<'a> {
                             );
                             ptr = next_ptr;
                             ty = elems[i].clone();
+                            width = None;
                         }
                         Type::Vec2 | Type::Vec3 | Type::Vec4 => {
                             let qty = llvm_type(self.m, &ty);
@@ -63,6 +66,7 @@ impl<'a> FnEmitter<'a> {
                             );
                             ptr = next_ptr;
                             ty = Type::F32;
+                            width = None;
                         }
                         Type::Enum(eid) => {
                             let variant = downcast.ok_or_else(|| {
@@ -72,6 +76,7 @@ impl<'a> FnEmitter<'a> {
                             let v = &e.variants[variant as usize];
                             if is_zst(self.m, &v.payload[i], self.opts.target) {
                                 ty = v.payload[i].clone();
+                                width = None;
                                 downcast = None;
                             } else {
                                 let mut off = 0u32;
@@ -96,6 +101,7 @@ impl<'a> FnEmitter<'a> {
                                 );
                                 ptr = fptr;
                                 ty = v.payload[i].clone();
+                                width = None;
                                 downcast = None;
                             }
                         }
@@ -144,7 +150,7 @@ impl<'a> FnEmitter<'a> {
                                 self.emit_trap(TrapCode::OutOfBounds);
                             }
                             let _ = writeln!(self.out, "{}:", ok);
-                            let qty = storage_type(self.m, &ty, self.place_width(place));
+                            let qty = storage_type(self.m, &ty, width);
                             let np = self.next_tmp();
                             let _ = writeln!(
                                 self.out,
@@ -152,6 +158,9 @@ impl<'a> FnEmitter<'a> {
                                 np, qty, ptr, idx_i64
                             );
                             ptr = np;
+                            if !elem.is_int() {
+                                width = None;
+                            }
                             ty = (**elem).clone();
                         }
                         Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => {
@@ -191,12 +200,13 @@ impl<'a> FnEmitter<'a> {
                             );
                             ptr = np;
                             ty = Type::F32;
+                            width = None;
                         }
                         Type::Slice { ref elem, .. } => {
                             let cache_key = (step == 0
                                 || (step == 1 && matches!(place.projections[0], Projection::Deref)))
                             .then_some(place.local);
-                            let (data_p, len_i64, _) = self.emit_validate_slice(&ptr, elem, self.view_widths[place.local.index()], cache_key);
+                            let (data_p, len_i64, _) = self.emit_validate_slice(&ptr, elem, width, cache_key);
                             let skip_oob = self.in_fast_loop
                                 && self.cur_block.is_some_and(|bb| self.fast_loop_sites.contains(&(bb, self.cur_stmt)))
                                 && cache_key.is_some_and(|lid| self.fast_loop_slices.contains_key(&lid));
@@ -235,7 +245,7 @@ impl<'a> FnEmitter<'a> {
                                 }
                             }
                             let adapted = self.m.adapted_slice_elements.contains(elem);
-                            let address = self.index_address(elem, self.view_widths[place.local.index()],
+                            let address = self.index_address(elem, width,
                                 adapted.then_some(ptr.as_str()), &data_p, &idx_i64);
                             if adapted {
                                 if access == view::Access::Array && self.projects_final_view(place, step)? {
@@ -252,6 +262,9 @@ impl<'a> FnEmitter<'a> {
                                 if self.needs_foreign_validation(elem) {
                                     self.validate_foreign_value(&ptr, elem);
                                 }
+                            }
+                            if !elem.is_int() {
+                                width = None;
                             }
                             ty = (**elem).clone();
                         }
@@ -297,6 +310,7 @@ impl<'a> FnEmitter<'a> {
                     }
                     let _ = writeln!(self.out, "{}:", ok);
                     downcast = Some(*variant);
+                    width = None;
                 }
             }
         }
@@ -516,7 +530,7 @@ impl<'a> FnEmitter<'a> {
                 if is_zst(self.m, &ty, self.opts.target) {
                     return Ok(("zeroinitializer".into(), ty));
                 }
-                let width = self.place_width(p).filter(|_| ty.is_int() || matches!(ty, Type::Array(..)));
+                let width = self.place_width(p).filter(|_| ty.is_int() || matches!(&ty, Type::Array(elem, _) if elem.is_int()));
                 let lty = storage_type(self.m, &ty, width);
                 let t = self.next_tmp();
                 let _ = writeln!(self.out, "  {t} = load {lty}, ptr {ptr}");
@@ -532,7 +546,7 @@ impl<'a> FnEmitter<'a> {
     }
 
     pub(crate) fn store_place(&mut self, place: &Place, ptr: &str, ty: &Type, val: &str) {
-        if let Some(bits) = self.place_width(place).filter(|_| ty.is_int() || matches!(ty, Type::Array(..))) {
+        if let Some(bits) = self.place_width(place).filter(|_| ty.is_int() || matches!(&ty, Type::Array(elem, _) if elem.is_int())) {
             let v = self.convert_storage(val, ty, bits, false);
             let lty = storage_type(self.m, ty, Some(bits));
             let _ = writeln!(self.out, "  store {lty} {v}, ptr {ptr}");
