@@ -8,8 +8,8 @@ type_projection_version = 1
 [[package]]
 name = "crypto"
 version = "0.1.0"
-source = "sha256:0162ec01a77a6bacd32ae23217e6fc603cba8c2b69e990585f81cc78e87297bd"
-sha256 = "0162ec01a77a6bacd32ae23217e6fc603cba8c2b69e990585f81cc78e87297bd"
+source = "sha256:a16683587d4aaa23889dd07924424aec2317983a4a51f1000a799e0c1a691574"
+sha256 = "a16683587d4aaa23889dd07924424aec2317983a4a51f1000a799e0c1a691574"
 dependencies = []
 origin = "path"
 
