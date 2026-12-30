@@ -35,6 +35,14 @@ pub enum GpuErrorKind {
     HostMapConflict,
     /// Device buffer allocation exceeds the configured memory budget or generation space (`E_GPU_OOM`).
     OutOfMemory,
+    /// Requested backend, target, or GPU capability is unavailable (`E_GPU_UNSUPPORTED`).
+    Unsupported,
+    /// Driver reported a queue execution, command-buffer, or fence fault (`E_GPU_QUEUE_FAULT`).
+    QueueFault,
+    /// Compute kernel contains an unsynchronized shared-memory or non-atomic storage data race (`E_GPU_DATA_RACE`).
+    DataRace,
+    /// Shader binary, reflection table, or binding layout failed verification (`E_GPU_SHADER_INVALID`).
+    ShaderInvalid,
 }
 
 impl GpuErrorKind {
@@ -50,6 +58,10 @@ impl GpuErrorKind {
             Self::DeviceLost => Some("E_GPU_DEVICE_LOST"),
             Self::HostMapConflict => Some("E_GPU_HOST_MAP"),
             Self::OutOfMemory => Some("E_GPU_OOM"),
+            Self::Unsupported => Some("E_GPU_UNSUPPORTED"),
+            Self::QueueFault => Some("E_GPU_QUEUE_FAULT"),
+            Self::DataRace => Some("E_GPU_DATA_RACE"),
+            Self::ShaderInvalid => Some("E_GPU_SHADER_INVALID"),
             Self::Layout
             | Self::Validation
             | Self::Lowering

@@ -29,6 +29,8 @@ pub enum GpuScalar {
     I32,
     /// Unsigned 32-bit integer (`u32`).
     U32,
+    /// IEEE-754 binary16 float (`f16`; checked `HALF_FLOAT` feature or `f32` quantized fallback).
+    F16,
     /// IEEE-754 binary32 float (`f32`).
     F32,
 }
@@ -40,7 +42,16 @@ impl GpuScalar {
             Self::Bool => "bool",
             Self::I32 => "i32",
             Self::U32 => "u32",
+            Self::F16 => "f16",
             Self::F32 => "f32",
+        }
+    }
+
+    /// Storage size in bytes for this scalar type.
+    pub const fn byte_size(self) -> u32 {
+        match self {
+            Self::F16 => 2,
+            Self::Bool | Self::I32 | Self::U32 | Self::F32 => 4,
         }
     }
 }
@@ -106,9 +117,26 @@ pub enum GpuType {
         /// Depth-comparison sampler.
         comparison: bool,
     },
+    /// Atomic scalar (`atomic<u32>`, `atomic<i32>`, or checked `atomic<f32>`).
+    Atomic(GpuScalar),
 }
 
-/// Shapes of texture a shader can sample.
+/// Texel storage format for readable/writable storage textures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuStorageFormat {
+    /// `r32uint`
+    R32Uint,
+    /// `r32sint`
+    R32Sint,
+    /// `r32float`
+    R32Float,
+    /// `rgba8unorm`
+    Rgba8Unorm,
+    /// `rgba32float`
+    Rgba32Float,
+}
+
+/// Shapes of texture a shader can sample or store into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GpuTextureKind {
     /// `texture_2d<f32>`
@@ -117,6 +145,15 @@ pub enum GpuTextureKind {
     FloatCube,
     /// `texture_depth_2d`
     Depth2d,
+    /// `texture_storage_2d<format, access>`
+    Storage2d {
+        /// Underlying texel format.
+        format: GpuStorageFormat,
+        /// Allow shader loads from this storage texture.
+        read: bool,
+        /// Allow shader stores into this storage texture.
+        write: bool,
+    },
 }
 
 /// How a [`GpuExpr::Sample`] chooses its mip level.
@@ -145,9 +182,21 @@ impl GpuType {
     pub fn u32() -> Self {
         Self::Scalar(GpuScalar::U32)
     }
+    /// `f16`.
+    pub fn f16() -> Self {
+        Self::Scalar(GpuScalar::F16)
+    }
     /// `f32`.
     pub fn f32() -> Self {
         Self::Scalar(GpuScalar::F32)
+    }
+    /// `atomic<u32>`.
+    pub fn atomic_u32() -> Self {
+        Self::Atomic(GpuScalar::U32)
+    }
+    /// `atomic<i32>`.
+    pub fn atomic_i32() -> Self {
+        Self::Atomic(GpuScalar::I32)
     }
     /// `vec2` (`2 × f32`).
     pub fn vec2() -> Self {
@@ -292,6 +341,14 @@ pub enum GpuBuiltin {
     WorkgroupId,
     /// `@builtin(num_workgroups)` (`vec3<u32>`).
     NumWorkgroups,
+    /// `@builtin(subgroup_size)` (`u32`, requires `SUBGROUPS`).
+    SubgroupSize,
+    /// `@builtin(subgroup_invocation_id)` (`u32`, requires `SUBGROUPS`).
+    SubgroupInvocationId,
+    /// `@builtin(subgroup_id)` (`u32`, requires `SUBGROUPS`).
+    SubgroupId,
+    /// `@builtin(num_subgroups)` (`u32`, requires `SUBGROUPS`).
+    NumSubgroups,
 }
 
 /// Interface annotation on a shader struct field, parameter, or return value.
@@ -338,6 +395,8 @@ pub enum GpuLiteral {
     U32(u32),
     /// Single-precision float literal.
     F32(f32),
+    /// IEEE-754 binary16 literal stored as raw bits.
+    F16(u16),
 }
 
 /// Module-level constant declaration.
@@ -369,6 +428,86 @@ pub enum GpuBarrier {
     Storage,
     /// Synchronizes both workgroup shared memory and storage buffer memory.
     All,
+    /// Synchronizes invocations within the current subgroup (`SUBGROUPS`).
+    Subgroup,
+}
+
+/// Atomic read-modify-write operation on an [`GpuType::Atomic`] place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuAtomicOp {
+    /// Atomic load.
+    Load,
+    /// Atomic store.
+    Store,
+    /// Atomic addition returning previous value.
+    Add,
+    /// Atomic subtraction returning previous value.
+    Sub,
+    /// Atomic bitwise AND returning previous value.
+    And,
+    /// Atomic bitwise OR returning previous value.
+    Or,
+    /// Atomic bitwise XOR returning previous value.
+    Xor,
+    /// Atomic minimum returning previous value.
+    Min,
+    /// Atomic maximum returning previous value.
+    Max,
+    /// Atomic unconditional exchange returning previous value.
+    Exchange,
+    /// Atomic compare-and-exchange returning previous value.
+    CompareExchange,
+}
+
+/// Subgroup collective reduction/scan operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuSubgroupOp {
+    /// Logical all lanes true.
+    All,
+    /// Logical any lane true.
+    Any,
+    /// Arithmetic sum.
+    Add,
+    /// Arithmetic product.
+    Mul,
+    /// Minimum.
+    Min,
+    /// Maximum.
+    Max,
+    /// Bitwise AND.
+    And,
+    /// Bitwise OR.
+    Or,
+    /// Bitwise XOR.
+    Xor,
+}
+
+/// Subgroup collective mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuCollectiveOp {
+    /// Full-subgroup reduction.
+    Reduce,
+    /// Inclusive prefix scan across subgroup lanes.
+    InclusiveScan,
+    /// Exclusive prefix scan across subgroup lanes.
+    ExclusiveScan,
+}
+
+/// Subgroup gather/shuffle mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuShuffleMode {
+    /// Broadcast from lowest active lane.
+    BroadcastFirst,
+    /// Broadcast from uniform lane index.
+    Broadcast,
+    /// Shuffle from arbitrary lane index.
+    Shuffle,
+    /// Shuffle from `lane + delta`.
+    ShuffleDown,
+    /// Shuffle from `lane - delta`.
+    ShuffleUp,
+    /// Shuffle from `lane ^ mask`.
+    ShuffleXor,
 }
 
 /// Resource buffer address space for `@uniform`, `@storage`, handle, or `@workgroup_var` bindings.
@@ -885,6 +1024,75 @@ pub enum GpuStmt {
     },
     /// Side-effect/discarded expression (e.g. void helper call).
     Expr(GpuExpr),
+    /// Atomic operation on a [`GpuType::Atomic`] place in storage or workgroup memory.
+    Atomic {
+        /// Target atomic element place.
+        target: GpuPlace,
+        /// Atomic operation kind.
+        op: GpuAtomicOp,
+        /// Value operand (unused for `Load`).
+        value: GpuExpr,
+        /// Expected comparison operand for `CompareExchange`.
+        compare: Option<GpuExpr>,
+        /// Optional mutable local receiving the previous atomic value.
+        result_local: Option<u32>,
+    },
+    /// Write a texel into a writable storage texture (`textureStore`).
+    TextureStore {
+        /// Storage texture global expression.
+        texture: GpuExpr,
+        /// Integer 2D coordinate (`vec2<i32>` or `vec2<u32>`).
+        coord: GpuExpr,
+        /// Texel value (`vec4<f32|i32|u32>`).
+        value: GpuExpr,
+    },
+    /// Subgroup ballot storing `vec4<u32>` mask into `result_local`.
+    SubgroupBallot {
+        /// Optional boolean predicate (all active lanes if `None`).
+        predicate: Option<GpuExpr>,
+        /// Mutable `vec4<u32>` local receiving ballot bits.
+        result_local: u32,
+    },
+    /// Subgroup collective reduction or prefix scan storing result into `result_local`.
+    SubgroupCollective {
+        /// Reduction/scan operator.
+        op: GpuSubgroupOp,
+        /// Reduce, inclusive scan, or exclusive scan.
+        collective: GpuCollectiveOp,
+        /// Per-lane input value.
+        value: GpuExpr,
+        /// Mutable local receiving the result.
+        result_local: u32,
+    },
+    /// Subgroup broadcast/shuffle storing result into `result_local`.
+    SubgroupShuffle {
+        /// Gather/shuffle mode.
+        mode: GpuShuffleMode,
+        /// Per-lane source value.
+        value: GpuExpr,
+        /// Lane index, delta, or XOR mask (unused for `BroadcastFirst`).
+        lane_or_mask: Option<GpuExpr>,
+        /// Mutable local receiving the gathered value.
+        result_local: u32,
+    },
+    /// Hardware matrix-unit multiply-accumulate `dst = a * b + c` over `m x n x k` tile
+    /// (lowers to native `simdgroup_matrix` / cooperative matrix when enabled, or tiled `f32` fallback).
+    MatrixUnitMulAdd {
+        /// Destination storage/workgroup matrix slice.
+        dst: GpuPlace,
+        /// Left operand matrix slice (`m x k`).
+        a: GpuPlace,
+        /// Right operand matrix slice (`k x n`).
+        b: GpuPlace,
+        /// Accumulator operand matrix slice (`m x n`).
+        c: GpuPlace,
+        /// Tile rows.
+        m: u32,
+        /// Tile columns.
+        n: u32,
+        /// Inner reduction dimension.
+        k: u32,
+    },
 }
 
 impl GpuStmt {
@@ -960,6 +1168,8 @@ pub struct GpuModule {
     pub storage_params: std::collections::BTreeMap<(u32, u32), GpuAddressSpace>,
     /// Optional `@binding(group, slot)` override flag for diagnostics and manifests.
     pub binding_overrides: std::collections::BTreeMap<u32, (u32, u32)>,
+    /// Explicit modern GPU features required by this module (unioned with inferred IR features).
+    pub required_features: crate::capabilities::GpuFeatureFlags,
 }
 
 impl GpuModule {

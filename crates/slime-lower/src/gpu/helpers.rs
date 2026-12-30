@@ -130,6 +130,37 @@ pub(crate) fn remap_param_to_local(stmts: &mut [GpuStmt], param_idx: u32, local_
                 remap_param_to_local(body, param_idx, local_id);
             }
             GpuStmt::Return(Some(e)) => remap_expr_param_to_local(e, param_idx, local_id),
+            GpuStmt::Atomic { target, value, compare, .. } => {
+                remap_place_param_to_local(target, param_idx, local_id);
+                remap_expr_param_to_local(value, param_idx, local_id);
+                if let Some(c) = compare {
+                    remap_expr_param_to_local(c, param_idx, local_id);
+                }
+            }
+            GpuStmt::TextureStore { texture, coord, value } => {
+                remap_expr_param_to_local(texture, param_idx, local_id);
+                remap_expr_param_to_local(coord, param_idx, local_id);
+                remap_expr_param_to_local(value, param_idx, local_id);
+            }
+            GpuStmt::SubgroupBallot { predicate, .. } => {
+                if let Some(p) = predicate {
+                    remap_expr_param_to_local(p, param_idx, local_id);
+                }
+            }
+            GpuStmt::SubgroupCollective { value, .. } => {
+                remap_expr_param_to_local(value, param_idx, local_id);
+            }
+            GpuStmt::SubgroupShuffle { value, lane_or_mask, .. } => {
+                remap_expr_param_to_local(value, param_idx, local_id);
+                if let Some(l) = lane_or_mask {
+                    remap_expr_param_to_local(l, param_idx, local_id);
+                }
+            }
+            GpuStmt::MatrixUnitMulAdd { dst, a, b, c, .. } => {
+                for place in [dst, a, b, c] {
+                    remap_place_param_to_local(place, param_idx, local_id);
+                }
+            }
             GpuStmt::Return(None)
             | GpuStmt::Break
             | GpuStmt::Continue
@@ -260,6 +291,43 @@ pub(crate) fn remap_params_stmt(stmt: &mut GpuStmt, map: &HashMap<u32, u32>) {
             }
         }
         GpuStmt::Return(Some(e)) => remap_params_expr(e, map),
+        GpuStmt::Atomic { target, value, compare, .. } => {
+            for p in &mut target.projections {
+                if let GpuPlaceProj::Index(e) = p {
+                    remap_params_expr(e, map);
+                }
+            }
+            remap_params_expr(value, map);
+            if let Some(c) = compare {
+                remap_params_expr(c, map);
+            }
+        }
+        GpuStmt::TextureStore { texture, coord, value } => {
+            remap_params_expr(texture, map);
+            remap_params_expr(coord, map);
+            remap_params_expr(value, map);
+        }
+        GpuStmt::SubgroupBallot { predicate, .. } => {
+            if let Some(p) = predicate {
+                remap_params_expr(p, map);
+            }
+        }
+        GpuStmt::SubgroupCollective { value, .. } => remap_params_expr(value, map),
+        GpuStmt::SubgroupShuffle { value, lane_or_mask, .. } => {
+            remap_params_expr(value, map);
+            if let Some(l) = lane_or_mask {
+                remap_params_expr(l, map);
+            }
+        }
+        GpuStmt::MatrixUnitMulAdd { dst, a, b, c, .. } => {
+            for place in [dst, a, b, c] {
+                for p in &mut place.projections {
+                    if let GpuPlaceProj::Index(e) = p {
+                        remap_params_expr(e, map);
+                    }
+                }
+            }
+        }
         GpuStmt::Return(None)
             | GpuStmt::Break
             | GpuStmt::Continue
