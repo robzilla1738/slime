@@ -1,5 +1,36 @@
 //! Zero-glue capability RPC (`Http.serve` / `Cap.Remote`) with `.slime.iface.json` SHA-256
 //! compatibility handshake over binary wire (`SRPC`), JSON, HTTP/1.1, HTTP/2, or loopback.
+//!
+//! `S08` adds the versioned `SRP2` distributed RPC engine under [`protocol`], [`transport`],
+//! [`recording`], and [`fault_proxy`].
+
+/// Deterministic TCP fault-injection proxy mirroring W05's network fault classes.
+pub mod fault_proxy;
+/// Versioned `SRP2` wire protocol, TLV schema evolution, deadlines, cancellation, and fencing.
+pub mod protocol;
+/// Unified cross-machine trace recording (`SLMDRP01`) and offline deterministic replay.
+pub mod recording;
+/// Durable idempotency store, local/remote endpoint switcher, TCP server/client, and streaming.
+pub mod transport;
+
+pub use fault_proxy::{FaultProxy, FaultProxyConfig, FaultStats, InterceptAction, ProxyFault};
+pub use protocol::{
+    check_schema_compat, now_unix_ms, CancellationToken, Deadline, FrameKind, IdempotencyClass,
+    LinkStage, OwnershipLedger, OwnershipRecord, OwnershipTransfer, RpcV2Error, RpcV2Request,
+    RpcV2Response, SchemaVersion, StreamFrame, TraceContext, VersionedMessage,
+    FEATURE_OPTIONAL_MASK, FEATURE_OPT_OWNERSHIP, FEATURE_OPT_TRACE, FEATURE_REQUIRED_MASK,
+    MAX_FRAME_BYTES, PROTOCOL_V2_MAGIC, PROTOCOL_V2_VERSION,
+};
+pub use recording::{
+    verify_and_replay_offline, NodeTraceLog, ReplayVerdict, TraceCollector, TraceEvent,
+    TraceEventKind, UnifiedRecording, MAX_RECORDING_BYTES, MAX_RECORDING_EVENTS, RECORDING_MAGIC,
+    RECORDING_VERSION,
+};
+pub use transport::{
+    CallContext, ClientConfig, DedupLookup, HandlerDecisionMeta, HandlerOutput, IdempotencyStore,
+    PendingDedupGuard, ProviderEndpoint, RetryPolicy, RpcV2Client, RpcV2Server, StreamHandler,
+    TcpRpcServer, UnaryHandler,
+};
 
 use std::collections::BTreeMap;
 use std::fmt;
