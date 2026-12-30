@@ -1475,3 +1475,130 @@ int main(void) {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[test]
+fn round1_review_regressions_post_rewrite_nonex_std_paths_stripped_and_drop() {
+    let Some(rustdoc) = nightly_rustdoc() else {
+        eprintln!("SKIP: nightly rustdoc not installed");
+        return;
+    };
+    let tmp = TmpDir::new("p05_r1_review");
+    let src = tmp.0.join("lib.rs");
+    fs::write(
+        &src,
+        r#"
+#![allow(dead_code)]
+
+// Defect #1: &mut UnitEnum postlude with every pointer-returning shim arm.
+#[derive(Clone, Copy)]
+pub enum Mode { A, B }
+pub struct Tok(pub i32);
+pub fn mut_mode_str(m: &mut Mode) -> std::string::String { *m = Mode::B; "ok".into() }
+pub fn mut_mode_vec(m: &mut Mode) -> std::vec::Vec<i32> { *m = Mode::B; vec![1, 2] }
+pub fn mut_mode_opt_tok(m: &mut Mode) -> std::option::Option<Tok> { *m = Mode::B; Some(Tok(7)) }
+pub fn mut_mode_opt_str(m: &mut Mode) -> std::option::Option<std::string::String> { *m = Mode::B; Some("s".into()) }
+pub fn mut_mode_res_tok_i32(m: &mut Mode) -> std::result::Result<Tok, i32> { *m = Mode::B; Ok(Tok(9)) }
+pub fn mut_mode_res_i32_tok(m: &mut Mode) -> std::result::Result<i32, Tok> { *m = Mode::B; Ok(3) }
+pub fn mut_mode_res_tok_tok(m: &mut Mode) -> std::result::Result<Tok, Tok> { *m = Mode::B; Ok(Tok(1)) }
+pub fn mut_mode_res_str_i32(m: &mut Mode) -> std::result::Result<std::string::String, i32> { *m = Mode::B; Ok("ok".into()) }
+pub fn mut_mode_res_i32_str(m: &mut Mode) -> std::result::Result<i32, std::string::String> { *m = Mode::B; Err("no".into()) }
+
+// Defect #2: #[non_exhaustive] struct must be @linear Handle, #[non_exhaustive] enum skipped.
+#[non_exhaustive]
+pub struct NonExStruct { pub x: i32 }
+impl NonExStruct {
+    pub fn make(x: i32) -> Self { Self { x } }
+}
+pub fn take_nonex(n: NonExStruct) -> i32 { n.x }
+#[non_exhaustive]
+pub enum NonExEnum { One, Two }
+
+// Defect #3: local types shadowing stdlib short names must NOT be misclassified.
+pub struct String(pub i32);
+pub struct Vec(pub i32);
+pub struct Option(pub i32);
+pub struct Result(pub i32);
+pub fn take_fake_std(s: String, v: Vec, o: Option, r: Result) -> i32 { s.0 + v.0 + o.0 + r.0 }
+
+// Defect #4: custom fake::Iterator must NOT be wrapped as std::iter::Iterator.
+pub mod fake {
+    pub trait Iterator { fn next_fake(&mut self) -> i32; }
+}
+pub struct NotStdIter(pub i32);
+impl fake::Iterator for NotStdIter {
+    fn next_fake(&mut self) -> i32 { self.0 }
+}
+
+// Defect #5: enum with #[doc(hidden)] variant (has_stripped_variants: true) must be skipped.
+pub enum HiddenVarEnum {
+    Vis,
+    #[doc(hidden)]
+    Secret,
+}
+pub fn make_hidden() -> HiddenVarEnum { HiddenVarEnum::Secret }
+
+// Low note: struct implementing Drop must be @linear Handle, NOT @copy ValueStruct.
+pub struct HasDrop { pub x: i32 }
+impl Drop for HasDrop {
+    fn drop(&mut self) {}
+}
+pub fn take_has_drop(h: HasDrop) -> i32 { h.x }
+"#,
+    )
+    .expect("write lib.rs");
+    assert!(
+        Command::new(&rustdoc)
+            .args(["--edition=2021", "--crate-type=lib", "--crate-name=r1_rev"])
+            .arg(&src)
+            .args(["-Z", "unstable-options", "--output-format", "json", "-o"])
+            .arg(&tmp.0)
+            .status()
+            .expect("rustdoc")
+            .success()
+    );
+    let json = fs::read_to_string(tmp.0.join("r1_rev.json")).expect("read json");
+    let bound = bind_rust_crate_from_json(&json, &RustBindOptions::default()).expect("bind");
+
+    assert!(bound.slime_lib.contains("@linear\npub struct NonExStruct"), "{}", bound.slime_lib);
+    assert!(bound.slime_lib.contains("@linear\npub struct HasDrop"), "{}", bound.slime_lib);
+    assert!(!bound.slime_lib.contains("pub enum NonExEnum"), "{}", bound.slime_lib);
+    assert!(!bound.slime_lib.contains("pub enum HiddenVarEnum"), "{}", bound.slime_lib);
+    assert!(bound.report.skipped.iter().any(|s| s.name == "NonExEnum" && s.code == slime_interop::R_BIND_EXTERN_TYPE), "{:?}", bound.report.skipped);
+    assert!(bound.report.skipped.iter().any(|s| s.name == "HiddenVarEnum" && s.code == slime_interop::R_BIND_EXTERN_TYPE), "{:?}", bound.report.skipped);
+    assert!(bound.report.skipped.iter().any(|s| s.name.contains("NotStdIter") && s.name.contains("Iterator") && s.code == slime_interop::R_BIND_TRAIT_FEATURE), "{:?}", bound.report.skipped);
+    assert_eq!(bound.report.wrapped_iterators, 0, "{}", bound.slime_lib);
+    assert!(!bound.shim_lib_rs.contains("Iterator::next("), "{}", bound.shim_lib_rs);
+    assert!(bound.shim_lib_rs.contains("r1_rev::String(p0_s_f0)"), "{}", bound.shim_lib_rs);
+    assert!(bound.shim_lib_rs.contains("r1_rev::Vec(p1_v_f0)"), "{}", bound.shim_lib_rs);
+    assert!(bound.shim_lib_rs.contains("r1_rev::Option(p2_o_f0)"), "{}", bound.shim_lib_rs);
+    assert!(bound.shim_lib_rs.contains("r1_rev::Result(p3_r_f0)"), "{}", bound.shim_lib_rs);
+    assert!(!bound.shim_lib_rs.contains("spawn_async_task_with_wake(fut, 0,"), "{}", bound.shim_lib_rs);
+
+    let rustc_bin = rustc();
+    let rlib = tmp.0.join("libr1_rev.rlib");
+    assert!(
+        Command::new(&rustc_bin)
+            .args(["--edition=2021", "--crate-type=lib", "--crate-name=r1_rev", "-o"])
+            .arg(&rlib)
+            .arg(&src)
+            .status()
+            .expect("rustc r1_rev")
+            .success()
+    );
+    let shim_rs = tmp.0.join("shim.rs");
+    fs::write(&shim_rs, &bound.shim_lib_rs).expect("write shim");
+    let shim_out = Command::new(&rustc_bin)
+        .args(["--edition=2021", "--crate-type=staticlib", "--crate-name=r1_rev_slime_shim", "--extern"])
+        .arg(format!("r1_rev={}", rlib.display()))
+        .arg("-o")
+        .arg(tmp.0.join("libr1_rev_slime_shim.a"))
+        .arg(&shim_rs)
+        .output()
+        .expect("rustc shim");
+    assert!(
+        shim_out.status.success(),
+        "r1_rev shim failed rustc:\n{}\n---SHIM---\n{}",
+        String::from_utf8_lossy(&shim_out.stderr),
+        bound.shim_lib_rs
+    );
+}

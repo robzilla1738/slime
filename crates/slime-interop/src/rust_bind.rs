@@ -1167,7 +1167,7 @@ fn emit_shim_preamble(
     let _ = writeln!(out, "use std::collections::VecDeque;");
     let _ = writeln!(out, "use std::mem::ManuallyDrop;");
     let _ = writeln!(out, "use std::panic::{{catch_unwind, AssertUnwindSafe}};");
-    let _ = writeln!(out, "use std::sync::atomic::{{AtomicU8, AtomicU32, Ordering}};");
+    let _ = writeln!(out, "use std::sync::atomic::{{AtomicU8, AtomicU32, AtomicU64, Ordering}};");
     let _ = writeln!(out, "use std::sync::{{Arc, Condvar, Mutex, OnceLock}};");
     let _ = writeln!(out, "use std::thread;");
     let _ = writeln!(out);
@@ -1203,6 +1203,7 @@ fn emit_shim_preamble(
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "static WAKE_HOOK: Mutex<(SlimeWakeFn, usize)> = Mutex::new((None, 0));");
+    let _ = writeln!(out, "static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);");
     let _ = writeln!(
         out,
         "#[no_mangle] pub extern \"C\" fn slime_{prefix}_set_wake_hook(on_wake: SlimeWakeFn, hook_ctx: *mut core::ffi::c_void) {{"
@@ -1471,7 +1472,7 @@ fn emit_shim_preamble(
         "pub fn spawn_async_task<F>(fut: F, cancel: Option<*const SlimeCancelToken>, on_done: SlimeCompletionFn, user_data: *mut core::ffi::c_void) -> Result<(), i32>"
     );
     let _ = writeln!(out, "where F: Future<Output = Vec<u8>> + Send + 'static {{");
-    let _ = writeln!(out, "    spawn_async_task_with_wake(fut, 0, cancel, on_done, None, user_data)");
+    let _ = writeln!(out, "    spawn_async_task_with_wake(fut, NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed), cancel, on_done, None, user_data)");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 }
@@ -1504,16 +1505,106 @@ struct BindCtx<'a> {
     visited_items: BTreeSet<ItemKey>,
 }
 
+const STD_STRING: &[&[&str]] = &[
+    &["alloc", "string", "String"],
+    &["std", "string", "String"],
+];
+const STD_VEC: &[&[&str]] = &[
+    &["alloc", "vec", "Vec"],
+    &["std", "vec", "Vec"],
+];
+const STD_OPTION: &[&[&str]] = &[
+    &["core", "option", "Option"],
+    &["std", "option", "Option"],
+];
+const STD_RESULT: &[&[&str]] = &[
+    &["core", "result", "Result"],
+    &["std", "result", "Result"],
+];
+const STD_ITERATOR: &[&[&str]] = &[
+    &["core", "iter", "traits", "iterator", "Iterator"],
+    &["core", "iter", "Iterator"],
+    &["std", "iter", "traits", "iterator", "Iterator"],
+    &["std", "iter", "Iterator"],
+];
+const STD_FUTURE: &[&[&str]] = &[
+    &["core", "future", "future", "Future"],
+    &["core", "future", "Future"],
+    &["std", "future", "future", "Future"],
+    &["std", "future", "Future"],
+];
+const STD_DROP: &[&[&str]] = &[
+    &["core", "ops", "drop", "Drop"],
+    &["core", "ops", "Drop"],
+    &["std", "ops", "drop", "Drop"],
+    &["std", "ops", "Drop"],
+];
+const STD_FN_TRAIT: &[&[&str]] = &[
+    &["core", "ops", "function", "Fn"],
+    &["core", "ops", "function", "FnMut"],
+    &["core", "ops", "function", "FnOnce"],
+    &["core", "ops", "Fn"],
+    &["core", "ops", "FnMut"],
+    &["core", "ops", "FnOnce"],
+    &["std", "ops", "function", "Fn"],
+    &["std", "ops", "function", "FnMut"],
+    &["std", "ops", "function", "FnOnce"],
+    &["std", "ops", "Fn"],
+    &["std", "ops", "FnMut"],
+    &["std", "ops", "FnOnce"],
+];
+
+fn is_std_item(doc: &CrateDoc, id: &str, canonical_paths: &[&[&str]]) -> bool {
+    let Some(pinfo) = doc.paths.as_ref().and_then(|m| m.get(id)) else {
+        return false;
+    };
+    let Some(cid) = pinfo.get("crate_id").and_then(Json::as_id) else {
+        return false;
+    };
+    let Some(ext) = doc.external_crates.get(&cid).map(String::as_str) else {
+        return false;
+    };
+    if !matches!(ext, "core" | "alloc" | "std") {
+        return false;
+    }
+    let Some(raw_segs) = pinfo.get("path").and_then(Json::as_array) else {
+        return false;
+    };
+    let Some(segs) = raw_segs.iter().map(Json::as_str).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    segs.first().copied() == Some(ext)
+        && canonical_paths.contains(&segs.as_slice())
+}
+
 fn is_non_exhaustive(item: &Json) -> bool {
     let Some(attrs) = item.get("attrs").and_then(Json::as_array) else {
         return false;
     };
     attrs.iter().any(|attr| {
         if let Some(s) = attr.as_str().or_else(|| attr.get("other").and_then(Json::as_str)) {
-            return s.trim() == "#[non_exhaustive]";
+            let trimmed = s.trim();
+            return trimmed == "non_exhaustive" || trimmed == "#[non_exhaustive]";
         }
         attr.get("non_exhaustive").is_some()
     })
+}
+
+fn enum_skip_reason(item: &Json, e: &Json) -> Option<&'static str> {
+    if e.get("has_stripped_variants")
+        .and_then(Json::as_bool)
+        .unwrap_or(false)
+    {
+        return Some(
+            "enum has stripped (`#[doc(hidden)]`) variants and cannot be matched exhaustively across FFI",
+        );
+    }
+    if is_non_exhaustive(item) {
+        return Some(
+            "`#[non_exhaustive]` enum is open for future variants and requires explicit binding glue",
+        );
+    }
+    None
 }
 
 fn infer_cargo_package_name(
@@ -2119,7 +2210,9 @@ impl BindCtx<'_> {
                 self.handles.insert(slime_name);
             }
         } else if let Some(e) = inner.get("enum") {
-            if !has_any_non_synthetic_generic_params(e.get("generics")) {
+            if !has_any_non_synthetic_generic_params(e.get("generics"))
+                && enum_skip_reason(item, e).is_none()
+            {
                 let slime_name = self.alloc_slime_name(key, mod_path, export_name);
                 let rust_path = rust_item_path(&prefix, mod_path, None, export_name);
                 self.item_rust_paths.insert(key.clone(), rust_path);
@@ -2246,10 +2339,25 @@ impl BindCtx<'_> {
         if is_non_exhaustive(item) {
             return false;
         }
+        let doc = &self.crates[crate_idx];
+        let index = &doc.index;
+        if s.get("impls").and_then(Json::as_array).is_some_and(|impls| {
+            impls.iter().any(|iid| {
+                iid.as_id()
+                    .and_then(|id| index.get(&id))
+                    .and_then(|it| it.get("inner"))
+                    .and_then(|i| i.get("impl"))
+                    .and_then(|imp| imp.get("trait"))
+                    .and_then(|tr| tr.get("id"))
+                    .and_then(Json::as_id)
+                    .is_some_and(|tid| is_std_item(doc, &tid, STD_DROP))
+            })
+        }) {
+            return false;
+        }
         let Some(kind) = s.get("kind") else {
             return false;
         };
-        let index = &self.crates[crate_idx].index;
         if let Some(plain) = kind.get("plain") {
             if plain
                 .get("has_stripped_fields")
@@ -2311,7 +2419,7 @@ impl BindCtx<'_> {
         if let Some(s) = inner.get("struct") {
             self.process_struct(key, export_name, s, mod_path);
         } else if let Some(e) = inner.get("enum") {
-            self.process_enum(key, export_name, e, mod_path);
+            self.process_enum(key, item, export_name, e, mod_path);
         } else if let Some(t) = inner.get("trait") {
             self.process_trait(key.crate_idx, export_name, t);
         } else if let Some(f) = inner.get("function") {
@@ -2504,7 +2612,11 @@ impl BindCtx<'_> {
         self.process_impls(&owner, s.get("impls").and_then(Json::as_array), mod_path);
     }
 
-    fn process_enum(&mut self, key: &ItemKey, name: &str, e: &Json, mod_path: &[String]) {
+    fn process_enum(&mut self, key: &ItemKey, item: &Json, name: &str, e: &Json, mod_path: &[String]) {
+        if let Some(reason) = enum_skip_reason(item, e) {
+            self.skip(name, "enum", R_BIND_EXTERN_TYPE, reason);
+            return;
+        }
         if has_const_generic_params(e.get("generics")) {
             self.skip(
                 name,
@@ -2756,7 +2868,11 @@ impl BindCtx<'_> {
             }
             if let Some(tr) = imp.get("trait").and_then(Json::as_obj) {
                 let path = tr.get("path").and_then(Json::as_str).unwrap_or("");
-                if path == "Iterator" || path.ends_with("::Iterator") {
+                let is_std_iter = tr
+                    .get("id")
+                    .and_then(Json::as_id)
+                    .is_some_and(|tid| is_std_item(&self.crates[crate_idx], &tid, STD_ITERATOR));
+                if is_std_iter {
                     self.emit_iterator_wrapper(crate_idx, owner, imp, mod_path);
                 } else {
                     self.skip(
@@ -3270,7 +3386,13 @@ impl BindCtx<'_> {
                     continue;
                 };
                 let path = tb.get("path").and_then(Json::as_str).unwrap_or("");
-                if is_return && (path == "Iterator" || path.ends_with("::Iterator")) {
+                let tid = tb.get("id").and_then(Json::as_id);
+                let doc = &self.crates[crate_idx];
+                if is_return
+                    && tid
+                        .as_deref()
+                        .is_some_and(|id| is_std_item(doc, id, STD_ITERATOR))
+                {
                     let raw_item = extract_assoc_eq(tb, "Item").ok_or((
                         R_BIND_OPAQUE_IMPL_TRAIT,
                         "`impl Iterator` missing concrete `Item` associated type".to_owned(),
@@ -3278,7 +3400,11 @@ impl BindCtx<'_> {
                     let item_ty = self.map_type(crate_idx, raw_item, owner, false)?;
                     return Ok(MappedType::Iterator(Box::new(item_ty)));
                 }
-                if is_return && (path == "Future" || path.ends_with("::Future")) {
+                if is_return
+                    && tid
+                        .as_deref()
+                        .is_some_and(|id| is_std_item(doc, id, STD_FUTURE))
+                {
                     let raw_out = extract_assoc_eq(tb, "Output").ok_or((
                         R_BIND_OPAQUE_IMPL_TRAIT,
                         "`impl Future` missing concrete `Output` associated type".to_owned(),
@@ -3286,10 +3412,9 @@ impl BindCtx<'_> {
                     let out_ty = self.map_type(crate_idx, raw_out, owner, true)?;
                     return Ok(MappedType::Future(Box::new(out_ty)));
                 }
-                if matches!(path, "Fn" | "FnMut" | "FnOnce")
-                    || path.ends_with("::Fn")
-                    || path.ends_with("::FnMut")
-                    || path.ends_with("::FnOnce")
+                if tid
+                    .as_deref()
+                    .is_some_and(|id| is_std_item(doc, id, STD_FN_TRAIT))
                 {
                     return Err((R_BIND_CLOSURE_PARAM, format!("`impl {path}` closure requires manual callback bridge")));
                 }
@@ -3330,9 +3455,12 @@ impl BindCtx<'_> {
                 .and_then(|a| a.get("angle_bracketed"))
                 .and_then(|ab| ab.get("args"))
                 .and_then(Json::as_array);
-            match short {
-                "String" => return Ok(MappedType::OwnedString),
-                "Vec" => {
+            if let Some(id) = rp.get("id").and_then(Json::as_id) {
+                let doc = &self.crates[crate_idx];
+                if is_std_item(doc, &id, STD_STRING) {
+                    return Ok(MappedType::OwnedString);
+                }
+                if is_std_item(doc, &id, STD_VEC) {
                     let elem = args
                         .and_then(|a| a.first())
                         .and_then(|a| a.get("type"))
@@ -3340,7 +3468,7 @@ impl BindCtx<'_> {
                     let mapped = self.map_type(crate_idx, elem, owner, is_return)?;
                     return Ok(MappedType::Vec { elem: Box::new(mapped) });
                 }
-                "Option" => {
+                if is_std_item(doc, &id, STD_OPTION) {
                     let inner = args
                         .and_then(|a| a.first())
                         .and_then(|a| a.get("type"))
@@ -3348,7 +3476,7 @@ impl BindCtx<'_> {
                     let mapped = self.map_type(crate_idx, inner, owner, is_return)?;
                     return Ok(MappedType::Option(Box::new(mapped)));
                 }
-                "Result" => {
+                if is_std_item(doc, &id, STD_RESULT) {
                     let ok = args
                         .and_then(|a| a.first())
                         .and_then(|a| a.get("type"))
@@ -3361,9 +3489,6 @@ impl BindCtx<'_> {
                     let err_m = self.map_type(crate_idx, err, owner, is_return)?;
                     return Ok(MappedType::Result(Box::new(ok_m), Box::new(err_m)));
                 }
-                _ => {}
-            }
-            if let Some(id) = rp.get("id").and_then(Json::as_id) {
                 let candidate = resolve_target_id(self.crates, self.dep_by_name, crate_idx, &id)
                     .unwrap_or(ItemKey {
                         crate_idx,
@@ -5004,12 +5129,8 @@ impl BindCtx<'_> {
         // 3. Handle return (`Box::into_raw(Box::new(v))` with panic-safe `out_status`).
         if let MappedType::Handle { .. } = ret {
             c_params.push(CAbiParam { name: "out_status".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
-            let pre_ptr = pre.replace("return e", "{ unsafe { out_status.write(e); } return core::ptr::null_mut(); }")
-                .replace("return SLIME_ABI_ERR_NULL_PTR;", "{ unsafe { out_status.write(SLIME_ABI_ERR_NULL_PTR); } return core::ptr::null_mut(); }")
-                .replace("return SLIME_ABI_ERR_INVALID_ALIGN;", "{ unsafe { out_status.write(SLIME_ABI_ERR_INVALID_ALIGN); } return core::ptr::null_mut(); }")
-                .replace("return SLIME_ABI_ERR_INVALID_ARG", "{ unsafe { out_status.write(SLIME_ABI_ERR_INVALID_ARG); } return core::ptr::null_mut(); }")
-                .replace("return SLIME_ABI_ERR_INVALID_UTF8", "{ unsafe { out_status.write(SLIME_ABI_ERR_INVALID_UTF8); } return core::ptr::null_mut(); }");
-            let post_ptr = post.replace("return SLIME_ABI_ERR_INVALID_ARG", "{ unsafe { out_status.write(SLIME_ABI_ERR_INVALID_ARG); } return core::ptr::null_mut(); }");
+            let pre_ptr = rewrite_pre_err_to_null(&pre, "out_status");
+            let post_ptr = rewrite_pre_err_to_null(&post, "out_status");
             let rust_sig = join_rust_params(&c_params);
             let rust_code = format!(
                 "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> *mut core::ffi::c_void {{\n\
@@ -5029,13 +5150,14 @@ impl BindCtx<'_> {
             c_params.push(CAbiParam { name: "out_len".to_owned(), slime_ty: "MutPtr<usize>".to_owned(), rust_ty: "*mut usize".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
             c_params.push(CAbiParam { name: "out_status".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
             let pre_ptr = rewrite_pre_err_to_null(&pre, "out_status");
+            let post_ptr = rewrite_pre_err_to_null(&post, "out_status");
             let rust_sig = join_rust_params(&c_params);
             let rust_code = format!(
                 "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> *mut u8 {{\n\
                  \x20   if out_status.is_null() || out_len.is_null() {{ return core::ptr::null_mut(); }}\n\
                  {pre_ptr}\
                  \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
-                 \x20       Ok(v) => {{\n{post}            let __b = {box_expr};\n            let __len = __b.len();\n            unsafe {{ out_len.write(__len); out_status.write(SLIME_ABI_OK); }}\n            if __len == 0 {{ core::ptr::null_mut() }} else {{ Box::into_raw(__b) as *mut u8 }}\n        }}\n\
+                 \x20       Ok(v) => {{\n{post_ptr}            let __b = {box_expr};\n            let __len = __b.len();\n            unsafe {{ out_len.write(__len); out_status.write(SLIME_ABI_OK); }}\n            if __len == 0 {{ core::ptr::null_mut() }} else {{ Box::into_raw(__b) as *mut u8 }}\n        }}\n\
                  \x20       Err(_) => {{ unsafe {{ out_len.write(0); out_status.write(SLIME_ABI_ERR_PANIC); }} core::ptr::null_mut() }}\n\
                  \x20   }}\n\
                  }}"
@@ -5070,14 +5192,15 @@ impl BindCtx<'_> {
             if matches!(inner.as_ref(), MappedType::Handle { .. }) {
                 c_params.push(CAbiParam { name: "out_status".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
                 let pre_ptr = rewrite_pre_err_to_null(&pre, "out_status");
+                let post_ptr = rewrite_pre_err_to_null(&post, "out_status");
                 let rust_sig = join_rust_params(&c_params);
                 let rust_code = format!(
                     "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> *mut core::ffi::c_void {{\n\
                      \x20   if out_status.is_null() {{ return core::ptr::null_mut(); }}\n\
                      {pre_ptr}\
                      \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
-                     \x20       Ok(Some(__v)) => {{\n{post}            unsafe {{ out_status.write(1); }}\n            Box::into_raw(Box::new(__v)) as *mut core::ffi::c_void\n        }}\n\
-                     \x20       Ok(None) => {{\n{post}            unsafe {{ out_status.write(0); }}\n            core::ptr::null_mut()\n        }}\n\
+                     \x20       Ok(Some(__v)) => {{\n{post_ptr}            unsafe {{ out_status.write(1); }}\n            Box::into_raw(Box::new(__v)) as *mut core::ffi::c_void\n        }}\n\
+                     \x20       Ok(None) => {{\n{post_ptr}            unsafe {{ out_status.write(0); }}\n            core::ptr::null_mut()\n        }}\n\
                      \x20       Err(_) => {{ unsafe {{ out_status.write(SLIME_ABI_ERR_PANIC); }} core::ptr::null_mut() }}\n\
                      \x20   }}\n\
                      }}"
@@ -5089,14 +5212,15 @@ impl BindCtx<'_> {
                 c_params.push(CAbiParam { name: "out_len".to_owned(), slime_ty: "MutPtr<usize>".to_owned(), rust_ty: "*mut usize".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
                 c_params.push(CAbiParam { name: "out_status".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
                 let pre_ptr = rewrite_pre_err_to_null(&pre, "out_status");
+                let post_ptr = rewrite_pre_err_to_null(&post, "out_status");
                 let rust_sig = join_rust_params(&c_params);
                 let rust_code = format!(
                     "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> *mut u8 {{\n\
                      \x20   if out_status.is_null() || out_is_some.is_null() || out_len.is_null() {{ return core::ptr::null_mut(); }}\n\
                      {pre_ptr}\
                      \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
-                     \x20       Ok(Some(v)) => {{\n{post}            let __b = {box_expr};\n            let __len = __b.len();\n            unsafe {{ out_is_some.write(1); out_len.write(__len); out_status.write(SLIME_ABI_OK); }}\n            if __len == 0 {{ core::ptr::null_mut() }} else {{ Box::into_raw(__b) as *mut u8 }}\n        }}\n\
-                     \x20       Ok(None) => {{\n{post}            unsafe {{ out_is_some.write(0); out_len.write(0); out_status.write(SLIME_ABI_OK); }}\n            core::ptr::null_mut()\n        }}\n\
+                     \x20       Ok(Some(v)) => {{\n{post_ptr}            let __b = {box_expr};\n            let __len = __b.len();\n            unsafe {{ out_is_some.write(1); out_len.write(__len); out_status.write(SLIME_ABI_OK); }}\n            if __len == 0 {{ core::ptr::null_mut() }} else {{ Box::into_raw(__b) as *mut u8 }}\n        }}\n\
+                     \x20       Ok(None) => {{\n{post_ptr}            unsafe {{ out_is_some.write(0); out_len.write(0); out_status.write(SLIME_ABI_OK); }}\n            core::ptr::null_mut()\n        }}\n\
                      \x20       Err(_) => {{ unsafe {{ out_is_some.write(0); out_len.write(0); out_status.write(SLIME_ABI_ERR_PANIC); }} core::ptr::null_mut() }}\n\
                      \x20   }}\n\
                      }}"
@@ -5147,18 +5271,19 @@ impl BindCtx<'_> {
                 self.emit_encode_value_checked(err, "__e", &mut err_out, 0)?;
                 let nc_check = if nc.is_empty() { String::new() } else { format!(" || {}", nc.join(" || ")) };
                 let pre_ptr = rewrite_pre_err_to_null(&pre, "out_is_ok");
+                let post_ptr = rewrite_pre_err_to_null(&post, "out_is_ok");
                 let rust_sig = join_rust_params(&c_params);
                 let rust_code = format!(
                     "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> *mut core::ffi::c_void {{\n\
                      \x20   if out_is_ok.is_null(){nc_check} {{ return core::ptr::null_mut(); }}\n\
                      {pre_ptr}\
                      \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
-                     \x20       Ok(Ok(__v)) => {{\n{post}            unsafe {{ out_is_ok.write(1); }}\n            Box::into_raw(Box::new(__v)) as *mut core::ffi::c_void\n        }}\n\
-                     \x20       Ok(Err(__e)) => {{\n{post}            unsafe {{ out_is_ok.write(0); }}\n            {}\n            core::ptr::null_mut()\n        }}\n\
+                     \x20       Ok(Ok(__v)) => {{\n{post_ptr}            unsafe {{ out_is_ok.write(1); }}\n            Box::into_raw(Box::new(__v)) as *mut core::ffi::c_void\n        }}\n\
+                     \x20       Ok(Err(__e)) => {{\n{post_ptr}            unsafe {{ out_is_ok.write(0); }}\n            {}\n            core::ptr::null_mut()\n        }}\n\
                      \x20       Err(_) => {{ unsafe {{ out_is_ok.write(SLIME_ABI_ERR_PANIC); }} core::ptr::null_mut() }}\n\
                      \x20   }}\n\
                      }}",
-                    err_w.join("\n            ").replace("return SLIME_ABI_ERR_INVALID_ARG", "{ unsafe { out_is_ok.write(SLIME_ABI_ERR_INVALID_ARG); } return core::ptr::null_mut(); }")
+                    rewrite_pre_err_to_null(&err_w.join("\n            "), "out_is_ok")
                 );
                 return Ok(BuiltShim { c_params, slime_ret: "MutPtr<u8>", ret_pointer_kind: Some(PointerKind::MutPtr), rust_code, free_helpers: Vec::new() });
             }
@@ -5170,32 +5295,34 @@ impl BindCtx<'_> {
                 self.emit_encode_value_checked(ok, "__v", &mut ok_out, 0)?;
                 let nc_check = if nc.is_empty() { String::new() } else { format!(" || {}", nc.join(" || ")) };
                 let pre_ptr = rewrite_pre_err_to_null(&pre, "out_is_ok");
+                let post_ptr = rewrite_pre_err_to_null(&post, "out_is_ok");
                 let rust_sig = join_rust_params(&c_params);
                 let rust_code = format!(
                     "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> *mut core::ffi::c_void {{\n\
                      \x20   if out_is_ok.is_null(){nc_check} {{ return core::ptr::null_mut(); }}\n\
                      {pre_ptr}\
                      \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
-                     \x20       Ok(Ok(__v)) => {{\n{post}            unsafe {{ out_is_ok.write(1); }}\n            {}\n            core::ptr::null_mut()\n        }}\n\
-                     \x20       Ok(Err(__e)) => {{\n{post}            unsafe {{ out_is_ok.write(0); }}\n            Box::into_raw(Box::new(__e)) as *mut core::ffi::c_void\n        }}\n\
+                     \x20       Ok(Ok(__v)) => {{\n{post_ptr}            unsafe {{ out_is_ok.write(1); }}\n            {}\n            core::ptr::null_mut()\n        }}\n\
+                     \x20       Ok(Err(__e)) => {{\n{post_ptr}            unsafe {{ out_is_ok.write(0); }}\n            Box::into_raw(Box::new(__e)) as *mut core::ffi::c_void\n        }}\n\
                      \x20       Err(_) => {{ unsafe {{ out_is_ok.write(SLIME_ABI_ERR_PANIC); }} core::ptr::null_mut() }}\n\
                      \x20   }}\n\
                      }}",
-                    ok_w.join("\n            ").replace("return SLIME_ABI_ERR_INVALID_ARG", "{ unsafe { out_is_ok.write(SLIME_ABI_ERR_INVALID_ARG); } return core::ptr::null_mut(); }")
+                    rewrite_pre_err_to_null(&ok_w.join("\n            "), "out_is_ok")
                 );
                 return Ok(BuiltShim { c_params, slime_ret: "MutPtr<u8>", ret_pointer_kind: Some(PointerKind::MutPtr), rust_code, free_helpers: Vec::new() });
             }
             if ok_handle && err_handle {
                 c_params.push(CAbiParam { name: "out_is_ok".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
                 let pre_ptr = rewrite_pre_err_to_null(&pre, "out_is_ok");
+                let post_ptr = rewrite_pre_err_to_null(&post, "out_is_ok");
                 let rust_sig = join_rust_params(&c_params);
                 let rust_code = format!(
                     "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> *mut core::ffi::c_void {{\n\
                      \x20   if out_is_ok.is_null() {{ return core::ptr::null_mut(); }}\n\
                      {pre_ptr}\
                      \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
-                     \x20       Ok(Ok(__v)) => {{\n{post}            unsafe {{ out_is_ok.write(1); }}\n            Box::into_raw(Box::new(__v)) as *mut core::ffi::c_void\n        }}\n\
-                     \x20       Ok(Err(__e)) => {{\n{post}            unsafe {{ out_is_ok.write(0); }}\n            Box::into_raw(Box::new(__e)) as *mut core::ffi::c_void\n        }}\n\
+                     \x20       Ok(Ok(__v)) => {{\n{post_ptr}            unsafe {{ out_is_ok.write(1); }}\n            Box::into_raw(Box::new(__v)) as *mut core::ffi::c_void\n        }}\n\
+                     \x20       Ok(Err(__e)) => {{\n{post_ptr}            unsafe {{ out_is_ok.write(0); }}\n            Box::into_raw(Box::new(__e)) as *mut core::ffi::c_void\n        }}\n\
                      \x20       Err(_) => {{ unsafe {{ out_is_ok.write(SLIME_ABI_ERR_PANIC); }} core::ptr::null_mut() }}\n\
                      \x20   }}\n\
                      }}"
@@ -5212,18 +5339,19 @@ impl BindCtx<'_> {
                 self.emit_encode_value_checked(err, "__e", &mut err_out, 0)?;
                 let nc_check = if nc.is_empty() { String::new() } else { format!(" || {}", nc.join(" || ")) };
                 let pre_ptr = rewrite_pre_err_to_null(&pre, "out_status");
+                let post_ptr = rewrite_pre_err_to_null(&post, "out_status");
                 let rust_sig = join_rust_params(&c_params);
                 let rust_code = format!(
                     "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> *mut u8 {{\n\
                      \x20   if out_status.is_null() || out_is_ok.is_null() || out_len.is_null(){nc_check} {{ return core::ptr::null_mut(); }}\n\
                      {pre_ptr}\
                      \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
-                     \x20       Ok(Ok(v)) => {{\n{post}            let __b = {box_expr};\n            let __len = __b.len();\n            unsafe {{ out_is_ok.write(1); out_len.write(__len); out_status.write(SLIME_ABI_OK); }}\n            if __len == 0 {{ core::ptr::null_mut() }} else {{ Box::into_raw(__b) as *mut u8 }}\n        }}\n\
-                     \x20       Ok(Err(__e)) => {{\n{post}            unsafe {{ out_is_ok.write(0); out_len.write(0); out_status.write(SLIME_ABI_OK); }}\n            {}\n            core::ptr::null_mut()\n        }}\n\
+                     \x20       Ok(Ok(v)) => {{\n{post_ptr}            let __b = {box_expr};\n            let __len = __b.len();\n            unsafe {{ out_is_ok.write(1); out_len.write(__len); out_status.write(SLIME_ABI_OK); }}\n            if __len == 0 {{ core::ptr::null_mut() }} else {{ Box::into_raw(__b) as *mut u8 }}\n        }}\n\
+                     \x20       Ok(Err(__e)) => {{\n{post_ptr}            unsafe {{ out_is_ok.write(0); out_len.write(0); out_status.write(SLIME_ABI_OK); }}\n            {}\n            core::ptr::null_mut()\n        }}\n\
                      \x20       Err(_) => {{ unsafe {{ out_is_ok.write(0); out_len.write(0); out_status.write(SLIME_ABI_ERR_PANIC); }} core::ptr::null_mut() }}\n\
                      \x20   }}\n\
                      }}",
-                    err_w.join("\n            ").replace("return SLIME_ABI_ERR_INVALID_ARG", "{ unsafe { out_status.write(SLIME_ABI_ERR_INVALID_ARG); } return core::ptr::null_mut(); }")
+                    rewrite_pre_err_to_null(&err_w.join("\n            "), "out_status")
                 );
                 return Ok(BuiltShim { c_params, slime_ret: "MutPtr<u8>", ret_pointer_kind: Some(PointerKind::MutPtr), rust_code, free_helpers: vec![helper] });
             }
@@ -5237,18 +5365,19 @@ impl BindCtx<'_> {
                 self.emit_encode_value_checked(ok, "__v", &mut ok_out, 0)?;
                 let nc_check = if nc.is_empty() { String::new() } else { format!(" || {}", nc.join(" || ")) };
                 let pre_ptr = rewrite_pre_err_to_null(&pre, "out_status");
+                let post_ptr = rewrite_pre_err_to_null(&post, "out_status");
                 let rust_sig = join_rust_params(&c_params);
                 let rust_code = format!(
                     "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> *mut u8 {{\n\
                      \x20   if out_status.is_null() || out_is_ok.is_null() || out_len.is_null(){nc_check} {{ return core::ptr::null_mut(); }}\n\
                      {pre_ptr}\
                      \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
-                     \x20       Ok(Ok(__v)) => {{\n{post}            unsafe {{ out_is_ok.write(1); out_len.write(0); out_status.write(SLIME_ABI_OK); }}\n            {}\n            core::ptr::null_mut()\n        }}\n\
-                     \x20       Ok(Err(v)) => {{\n{post}            let __b = {box_expr};\n            let __len = __b.len();\n            unsafe {{ out_is_ok.write(0); out_len.write(__len); out_status.write(SLIME_ABI_OK); }}\n            if __len == 0 {{ core::ptr::null_mut() }} else {{ Box::into_raw(__b) as *mut u8 }}\n        }}\n\
+                     \x20       Ok(Ok(__v)) => {{\n{post_ptr}            unsafe {{ out_is_ok.write(1); out_len.write(0); out_status.write(SLIME_ABI_OK); }}\n            {}\n            core::ptr::null_mut()\n        }}\n\
+                     \x20       Ok(Err(v)) => {{\n{post_ptr}            let __b = {box_expr};\n            let __len = __b.len();\n            unsafe {{ out_is_ok.write(0); out_len.write(__len); out_status.write(SLIME_ABI_OK); }}\n            if __len == 0 {{ core::ptr::null_mut() }} else {{ Box::into_raw(__b) as *mut u8 }}\n        }}\n\
                      \x20       Err(_) => {{ unsafe {{ out_is_ok.write(0); out_len.write(0); out_status.write(SLIME_ABI_ERR_PANIC); }} core::ptr::null_mut() }}\n\
                      \x20   }}\n\
                      }}",
-                    ok_w.join("\n            ").replace("return SLIME_ABI_ERR_INVALID_ARG", "{ unsafe { out_status.write(SLIME_ABI_ERR_INVALID_ARG); } return core::ptr::null_mut(); }")
+                    rewrite_pre_err_to_null(&ok_w.join("\n            "), "out_status")
                 );
                 return Ok(BuiltShim { c_params, slime_ret: "MutPtr<u8>", ret_pointer_kind: Some(PointerKind::MutPtr), rust_code, free_helpers: vec![helper] });
             }
@@ -5270,7 +5399,7 @@ fn join_rust_params(params: &[CAbiParam]) -> String {
 }
 
 fn rewrite_pre_err_to_null(pre: &str, status_ptr: &str) -> String {
-    pre.replace("return e", &format!("{{ unsafe {{ {status_ptr}.write(e); }} return core::ptr::null_mut(); }}"))
+    pre.replace("return e ", &format!("{{ unsafe {{ {status_ptr}.write(e); }} return core::ptr::null_mut(); }} "))
         .replace("return SLIME_ABI_ERR_NULL_PTR;", &format!("{{ unsafe {{ {status_ptr}.write(SLIME_ABI_ERR_NULL_PTR); }} return core::ptr::null_mut(); }}"))
         .replace("return SLIME_ABI_ERR_INVALID_ALIGN;", &format!("{{ unsafe {{ {status_ptr}.write(SLIME_ABI_ERR_INVALID_ALIGN); }} return core::ptr::null_mut(); }}"))
         .replace("return SLIME_ABI_ERR_INVALID_ARG", &format!("{{ unsafe {{ {status_ptr}.write(SLIME_ABI_ERR_INVALID_ARG); }} return core::ptr::null_mut(); }}"))

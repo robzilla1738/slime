@@ -821,4 +821,55 @@ fn slime_bind_rust_cli_generates_checkable_package_and_honest_report() {
         Command::new(slime_bin()).args(["check"]).arg(&out_dir),
         "slime check bound output",
     );
+
+    // Defect #6: --no-default-features must be forwarded to cargo +nightly rustdoc,
+    // and dep discovery warnings must prevent wrapped_complete status.
+    let nf_crate = tmp.0.join("nf_crate");
+    let nf_out = tmp.0.join("nf_bound");
+    let bad_dep = tmp.0.join("bad_dep");
+    fs::create_dir_all(nf_crate.join("src")).expect("mkdir nf_crate");
+    fs::create_dir_all(bad_dep.join("src")).expect("mkdir bad_dep");
+    fs::write(
+        bad_dep.join("Cargo.toml"),
+        "[package]\nname = \"bad_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write bad_dep Cargo.toml");
+    fs::write(
+        bad_dep.join("src/lib.rs"),
+        "#[cfg(doc)]\ncompile_error!(\"doc boom\");\npub struct Ext;\n",
+    )
+    .expect("write bad_dep lib.rs");
+    fs::write(
+        nf_crate.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"nf_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\ndefault = [\"bad\"]\nbad = []\n\n[dependencies]\nbad_dep = {{ path = \"{}\" }}\n",
+            bad_dep.display().to_string().replace('\\', "/")
+        ),
+    )
+    .expect("write nf_crate Cargo.toml");
+    fs::write(
+        nf_crate.join("src/lib.rs"),
+        "#[cfg(feature = \"bad\")]\ncompile_error!(\"default feature enabled!\");\npub use bad_dep::Ext;\npub fn add1(x: i32) -> i32 { x + 1 }\n",
+    )
+    .expect("write nf_crate lib.rs");
+    let nf_json = run_ok(
+        Command::new(slime_bin())
+            .args(["bind", "--rust"])
+            .arg(&nf_crate)
+            .args(["--no-default-features", "--out"])
+            .arg(&nf_out)
+            .args(["--json"]),
+        "slime bind --rust --no-default-features",
+    );
+    assert!(nf_json.contains("\"wrapped_functions\":1"), "{nf_json}");
+    assert!(nf_json.contains("\"dep_warnings\":1"), "{nf_json}");
+    assert!(nf_json.contains("\"status\":\"wrapped_with_diagnostics\""), "{nf_json}");
+    let nf_report = fs::read_to_string(nf_out.join("report.json")).expect("read nf report.json");
+    assert!(nf_report.contains("\"<dep_discovery>\""), "{nf_report}");
+    assert!(nf_report.contains("\"status\": \"wrapped_with_diagnostics\""), "{nf_report}");
+    assert!(
+        fs::read_to_string(nf_out.join("shim/Cargo.toml"))
+            .expect("read shim Cargo.toml")
+            .contains("default-features = false")
+    );
 }

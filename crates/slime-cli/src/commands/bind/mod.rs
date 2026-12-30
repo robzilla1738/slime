@@ -137,11 +137,16 @@ fn run_rust(a: &BindArgs) -> Result<i32, String> {
             return Err(format!("expected a rustdoc `.json` file, crate directory, or `Cargo.toml`, got `{}`", input.display()));
         }
         let target_dir = out_dir.join(".rustdoc_target");
-        let cmd_out = Command::new("cargo")
+        let mut rd_cmd = Command::new("cargo");
+        rd_cmd
             .args(["+nightly", "rustdoc", "--offline", "--manifest-path"])
             .arg(&manifest)
             .arg("--target-dir")
-            .arg(&target_dir)
+            .arg(&target_dir);
+        if !a.default_features {
+            rd_cmd.arg("--no-default-features");
+        }
+        let cmd_out = rd_cmd
             .args(["--lib", "--", "-Z", "unstable-options", "--output-format", "json"])
             .output()
             .map_err(|e| format!("failed to run cargo +nightly rustdoc: {e}"))?;
@@ -219,6 +224,9 @@ fn run_rust(a: &BindArgs) -> Result<i32, String> {
             code: slime_interop::R_BIND_EXTERN_TYPE.to_owned(),
             reason: warn.clone(),
         });
+    }
+    if !dep_warnings.is_empty() && bound.report.status == "wrapped_complete" {
+        bound.report.status = "wrapped_with_diagnostics".to_owned();
     }
 
     let shim_src_dir = out_dir.join("shim/src");

@@ -175,6 +175,7 @@ fn duplicate_renamed_reexports_and_external_error_shadowing() {
     "1": { "crate_id": 0, "path": ["dep", "Error"], "kind": "struct" },
     "2": { "crate_id": 0, "path": ["dep", "fail_std"], "kind": "function" },
     "3": { "crate_id": 0, "path": ["dep", "dup_fn"], "kind": "function" },
+    "88": { "crate_id": 1, "path": ["std", "result", "Result"], "kind": "enum" },
     "99": { "crate_id": 1, "path": ["std", "io", "Error"], "kind": "struct" }
   },
   "index": {
