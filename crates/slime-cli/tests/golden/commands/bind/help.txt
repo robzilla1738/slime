@@ -1,2 +1,3 @@
 slime bind <header.h> --out DIR [--name N] [--lib L] [--umbrella] [--json]
-                                                 Generate safe Slime FFI bindings from C11 header
+    [--rust <crate|rustdoc.json> [--max-workers W] [--max-queue Q] [--allow-unsafe] [--no-default-features]]
+                                                 Generate safe Slime FFI bindings from C11 header or Rust crate
