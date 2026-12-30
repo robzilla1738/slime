@@ -402,6 +402,8 @@ pub(crate) struct VmTaskScope {
 }
 
 /// Deterministic MIR Reference Oracle interpreter.
+pub(crate) type SharedCell = (Arc<AtomicU64>, Arc<AtomicU64>, Option<Value>);
+
 pub struct Vm<'m> {
     pub module: &'m Module,
     // The public module reference can be replaced. Only reuse preflight for
@@ -422,7 +424,7 @@ pub struct Vm<'m> {
     pub(crate) next_temp_id: u64,
     pub(crate) heap_cells: HashMap<u64, Value>,
     pub(crate) next_heap_id: u64,
-    pub(crate) shared_cells: HashMap<u64, (Arc<AtomicU64>, Arc<AtomicU64>, Option<Value>)>,
+    pub(crate) shared_cells: HashMap<u64, SharedCell>,
     pub(crate) next_shared_id: u64,
     pub(crate) borrowed_fat_refs: HashMap<u64, RefTarget>,
     pub(crate) next_fat_ref_id: u64,
