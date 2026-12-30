@@ -98,8 +98,7 @@ pub struct MemoryBudgetStats {
 /// Token returned by [`MemoryBudget::enter_scope`] and consumed by [`MemoryBudget::leave_scope`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryScopeToken {
-    prev_limit: u64,
-    depth: usize,
+    id: u64,
 }
 
 /// Instance-owned, zero-global memory budget with monotonic nested scopes and
@@ -112,7 +111,8 @@ pub struct MemoryBudget {
     failed_allocs: u64,
     fail_on_alloc: u64,
     alloc_seq: u64,
-    scopes: Vec<u64>,
+    next_scope_id: u64,
+    scopes: Vec<(u64, u64)>,
 }
 
 impl Default for MemoryBudget {
@@ -130,6 +130,7 @@ impl MemoryBudget {
             failed_allocs: 0,
             fail_on_alloc: 0,
             alloc_seq: 0,
+            next_scope_id: 1,
             scopes: Vec::new(),
         }
     }
@@ -164,25 +165,35 @@ impl MemoryBudget {
         self.alloc_seq = 0;
     }
 
+    /// Restore serialized limit and live byte usage on snapshot restore.
+    pub fn restore(&mut self, limit_bytes: u64, used_bytes: u64) {
+        self.limit_bytes = limit_bytes;
+        self.used_bytes = used_bytes;
+        if used_bytes > self.peak_bytes {
+            self.peak_bytes = used_bytes;
+        }
+        self.scopes.clear();
+    }
+
     /// Push a scoped byte budget relative to currently live bytes.
     /// A nested scope can tighten but never loosen an enclosing active limit.
     pub fn enter_scope(&mut self, budget_bytes: u64) -> MemoryScopeToken {
         let prev_limit = self.limit_bytes;
         let scoped_abs = self.used_bytes.saturating_add(budget_bytes);
         self.limit_bytes = prev_limit.min(scoped_abs);
-        let depth = self.scopes.len();
-        self.scopes.push(prev_limit);
-        MemoryScopeToken { prev_limit, depth }
+        let id = self.next_scope_id;
+        self.next_scope_id = self.next_scope_id.wrapping_add(1).max(1);
+        self.scopes.push((id, prev_limit));
+        MemoryScopeToken { id }
     }
 
     /// Restore the enclosing scope's limit while retaining live bytes that escaped.
+    /// Leaving a stale or already-closed token is a safe no-op.
     pub fn leave_scope(&mut self, token: MemoryScopeToken) {
-        if self.scopes.len() > token.depth {
-            let restored = self.scopes[token.depth];
-            self.scopes.truncate(token.depth);
+        if let Some(pos) = self.scopes.iter().position(|&(sid, _)| sid == token.id) {
+            let restored = self.scopes[pos].1;
+            self.scopes.truncate(pos);
             self.limit_bytes = restored;
-        } else {
-            self.limit_bytes = token.prev_limit;
         }
     }
 
@@ -598,6 +609,13 @@ mod tests {
         assert!(budget.try_charge(10).is_err());
         budget.leave_scope(deeper);
         budget.leave_scope(inner);
+        assert_eq!(budget.limit_bytes(), 100);
+        // Double-leaving a stale token must not clobber an unrelated new scope.
+        let fresh = budget.enter_scope(15);
+        assert_eq!(budget.limit_bytes(), 80);
+        budget.leave_scope(inner);
+        assert_eq!(budget.limit_bytes(), 80);
+        budget.leave_scope(fresh);
         assert_eq!(budget.limit_bytes(), 100);
         assert_eq!(budget.used_bytes(), 65);
         assert!(budget.try_charge(35).is_ok());

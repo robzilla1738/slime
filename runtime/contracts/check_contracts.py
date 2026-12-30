@@ -32,8 +32,8 @@ INVENTORY_HEADER = (
     "id\tservice\ttier\tsymbol\townership\terrors\tthreads\twrapper_checks\tproof_or_test\twitness"
 )
 CORE_BUDGET_LINES = 8_000
-CORE_RATCHET_LINES = 4_126
-FULL_RUNTIME_RATCHET_LINES = 46_887
+CORE_RATCHET_LINES = 4_151
+FULL_RUNTIME_RATCHET_LINES = 46_966
 RUNTIME_SOURCE_EXTS = (".c", ".h", ".m", ".mm", ".cpp", ".cc", ".cxx", ".hpp")
 KEYWORD_WITNESSES = {
     "return", "unsafe", "fn", "if", "else", "static", "void", "int",

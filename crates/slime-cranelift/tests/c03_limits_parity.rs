@@ -387,3 +387,292 @@ fn nested_memory_scopes_and_exhaustive_fault_injection_vm_and_cranelift() {
     assert_eq!(vm.call_by_name("make_two_tables", vec![Value::U32(8)]).expect("vm two tables"), Value::U32(0));
     assert_eq!(jit.call_by_name("make_two_tables", vec![Value::U32(8)]).expect("jit two tables"), Value::U32(0));
 }
+
+#[test]
+fn round2_table_insert_columns_push_reserve_rollback_drop_and_snapshot_budget() {
+    let mut m = Module::new("c03_r2_budget");
+    let elem = m.add_table_type("u64_col", Type::U64);
+    m.tables.push(TableDef {
+        id: TableId(0),
+        name: "t0".into(),
+        elem_type: elem,
+    });
+    // f0: insert_n(n) -> inserts n u64s into a fresh table and drops it
+    let mut f_ins = Function::new("insert_n", Type::U32, sp());
+    f_ins.is_pub = true;
+    let n = f_ins.add_param("n", Type::U32, false, sp());
+    let tbl = f_ins.add_local("tbl", Type::Table(TableId(0)), true, sp());
+    let i = f_ins.add_local("i", Type::U32, true, sp());
+    let cond = f_ins.add_local("cond", Type::Bool, false, sp());
+    let h = f_ins.add_local("h", Type::Handle(TableId(0)), false, sp());
+    let e0 = f_ins.add_block();
+    let lp = f_ins.add_block();
+    let bd = f_ins.add_block();
+    let dn = f_ins.add_block();
+    f_ins.entry_block = e0;
+    f_ins.block_mut(e0).push(Statement::Assign {
+        place: Place::local(tbl),
+        rvalue: Rvalue::TableNew {
+            table_id: TableId(0),
+            capacity: Operand::Const(ConstValue::U32(0)),
+        },
+        span: sp(),
+    });
+    f_ins.block_mut(e0).push(Statement::Assign {
+        place: Place::local(i),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+        span: sp(),
+    });
+    f_ins.block_mut(e0).set_term(Terminator::Goto { target: lp, span: sp() });
+    f_ins.block_mut(lp).push(Statement::Assign {
+        place: Place::local(cond),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::Lt,
+            lhs: Operand::copy_local(i),
+            rhs: Operand::copy_local(n),
+        },
+        span: sp(),
+    });
+    f_ins.block_mut(lp).set_term(Terminator::Branch {
+        cond: Operand::copy_local(cond),
+        then_block: bd,
+        else_block: dn,
+        span: sp(),
+    });
+    f_ins.block_mut(bd).push(Statement::Assign {
+        place: Place::local(h),
+        rvalue: Rvalue::TableInsert {
+            table: Place::local(tbl),
+            value: Operand::Const(ConstValue::U64(7)),
+        },
+        span: sp(),
+    });
+    f_ins.block_mut(bd).push(Statement::Assign {
+        place: Place::local(i),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::CheckedAdd,
+            lhs: Operand::copy_local(i),
+            rhs: Operand::Const(ConstValue::U32(1)),
+        },
+        span: sp(),
+    });
+    f_ins.block_mut(bd).set_term(Terminator::Goto { target: lp, span: sp() });
+    f_ins.block_mut(dn).push(Statement::Drop { place: Place::local(tbl), span: sp() });
+    f_ins.block_mut(dn).set_term(Terminator::Return {
+        value: Operand::copy_local(i),
+        span: sp(),
+    });
+    let f0 = m.add_function(f_ins);
+
+    // f1: col_push_n(n) -> pushes n u64s into columns and drops it
+    let mut f_cp = Function::new("col_push_n", Type::U32, sp());
+    f_cp.is_pub = true;
+    let cn = f_cp.add_param("n", Type::U32, false, sp());
+    let col = f_cp.add_local("col", Type::Columns(elem), true, sp());
+    let ci = f_cp.add_local("i", Type::U32, true, sp());
+    let ccond = f_cp.add_local("cond", Type::Bool, false, sp());
+    let ce = f_cp.add_block();
+    let clp = f_cp.add_block();
+    let cbd = f_cp.add_block();
+    let cdn = f_cp.add_block();
+    f_cp.entry_block = ce;
+    f_cp.block_mut(ce).push(Statement::Assign {
+        place: Place::local(col),
+        rvalue: Rvalue::ColumnsNew {
+            elem_type: elem,
+            capacity: Operand::Const(ConstValue::U32(0)),
+        },
+        span: sp(),
+    });
+    f_cp.block_mut(ce).push(Statement::Assign {
+        place: Place::local(ci),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+        span: sp(),
+    });
+    f_cp.block_mut(ce).set_term(Terminator::Goto { target: clp, span: sp() });
+    f_cp.block_mut(clp).push(Statement::Assign {
+        place: Place::local(ccond),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::Lt,
+            lhs: Operand::copy_local(ci),
+            rhs: Operand::copy_local(cn),
+        },
+        span: sp(),
+    });
+    f_cp.block_mut(clp).set_term(Terminator::Branch {
+        cond: Operand::copy_local(ccond),
+        then_block: cbd,
+        else_block: cdn,
+        span: sp(),
+    });
+    f_cp.block_mut(cbd).push(Statement::ColumnsPush {
+        columns: Place::local(col),
+        value: Operand::Const(ConstValue::U64(9)),
+        span: sp(),
+    });
+    f_cp.block_mut(cbd).push(Statement::Assign {
+        place: Place::local(ci),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::CheckedAdd,
+            lhs: Operand::copy_local(ci),
+            rhs: Operand::Const(ConstValue::U32(1)),
+        },
+        span: sp(),
+    });
+    f_cp.block_mut(cbd).set_term(Terminator::Goto { target: clp, span: sp() });
+    f_cp.block_mut(cdn).push(Statement::Drop { place: Place::local(col), span: sp() });
+    f_cp.block_mut(cdn).set_term(Terminator::Return {
+        value: Operand::copy_local(ci),
+        span: sp(),
+    });
+    m.add_function(f_cp);
+
+    // f2: col_reserve_100_then_1() -> verifies doubled growth charge (200 * 8 = 1600 B)
+    let mut f_cr = Function::new("col_reserve_double", Type::U64, sp());
+    f_cr.is_pub = true;
+    let c2 = f_cr.add_local("col", Type::Columns(elem), true, sp());
+    let ci2 = f_cr.add_local("i", Type::U32, true, sp());
+    let cc2 = f_cr.add_local("cond", Type::Bool, false, sp());
+    let e2 = f_cr.add_block();
+    let l2 = f_cr.add_block();
+    let b2 = f_cr.add_block();
+    let d2 = f_cr.add_block();
+    f_cr.entry_block = e2;
+    f_cr.block_mut(e2).push(Statement::Assign {
+        place: Place::local(c2),
+        rvalue: Rvalue::ColumnsNew {
+            elem_type: elem,
+            capacity: Operand::Const(ConstValue::U32(100)),
+        },
+        span: sp(),
+    });
+    f_cr.block_mut(e2).push(Statement::Assign {
+        place: Place::local(ci2),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+        span: sp(),
+    });
+    f_cr.block_mut(e2).set_term(Terminator::Goto { target: l2, span: sp() });
+    f_cr.block_mut(l2).push(Statement::Assign {
+        place: Place::local(cc2),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::Lt,
+            lhs: Operand::copy_local(ci2),
+            rhs: Operand::Const(ConstValue::U32(100)),
+        },
+        span: sp(),
+    });
+    f_cr.block_mut(l2).set_term(Terminator::Branch {
+        cond: Operand::copy_local(cc2),
+        then_block: b2,
+        else_block: d2,
+        span: sp(),
+    });
+    f_cr.block_mut(b2).push(Statement::ColumnsPush {
+        columns: Place::local(c2),
+        value: Operand::Const(ConstValue::U64(1)),
+        span: sp(),
+    });
+    f_cr.block_mut(b2).push(Statement::Assign {
+        place: Place::local(ci2),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::CheckedAdd,
+            lhs: Operand::copy_local(ci2),
+            rhs: Operand::Const(ConstValue::U32(1)),
+        },
+        span: sp(),
+    });
+    f_cr.block_mut(b2).set_term(Terminator::Goto { target: l2, span: sp() });
+    f_cr.block_mut(d2).push(Statement::ColumnsReserve {
+        columns: Place::local(c2),
+        additional: Operand::Const(ConstValue::U32(1)),
+        span: sp(),
+    });
+    f_cr.block_mut(d2).push(Statement::Drop { place: Place::local(c2), span: sp() });
+    f_cr.block_mut(d2).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::U64(1)),
+        span: sp(),
+    });
+    m.add_function(f_cr);
+
+    // f3: alloc_drop_table(cap)
+    let mut f_dt = Function::new("alloc_drop_table", Type::U32, sp());
+    f_dt.is_pub = true;
+    let dcap = f_dt.add_param("cap", Type::U32, false, sp());
+    let dt = f_dt.add_local("t", Type::Table(TableId(0)), true, sp());
+    let db = f_dt.add_block();
+    f_dt.entry_block = db;
+    f_dt.block_mut(db).push(Statement::Assign {
+        place: Place::local(dt),
+        rvalue: Rvalue::TableNew {
+            table_id: TableId(0),
+            capacity: Operand::copy_local(dcap),
+        },
+        span: sp(),
+    });
+    f_dt.block_mut(db).push(Statement::Drop { place: Place::local(dt), span: sp() });
+    f_dt.block_mut(db).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::U32(0)),
+        span: sp(),
+    });
+    m.add_function(f_dt);
+    m.entry_points.push(f0);
+
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("jit");
+    let tok = jit.enter_memory_scope(128);
+    assert!(matches!(
+        jit.call_by_name("insert_n", vec![Value::U32(1000)]),
+        Err(CraneliftError::Trap { code: TrapCode::OutOfMemory, .. })
+    ));
+    assert!(matches!(
+        jit.call_by_name("col_push_n", vec![Value::U32(1000)]),
+        Err(CraneliftError::Trap { code: TrapCode::OutOfMemory, .. })
+    ));
+    jit.leave_memory_scope(tok);
+
+    // Failed TableNew(u32::MAX) must roll back budget on both VM and Cranelift.
+    let mut vm = Vm::with_config(&m, VmConfig::default());
+    let vtok = vm.enter_memory_scope(u64::MAX - 1);
+    assert!(matches!(
+        vm.call_by_name("alloc_drop_table", vec![Value::U32(u32::MAX)]),
+        Err(VmError::Trap { code: TrapCode::OutOfMemory, .. })
+    ));
+    assert_eq!(vm.memory_budget_stats().used_bytes, 0);
+    assert_eq!(vm.reserved_bytes(), 0);
+    vm.leave_memory_scope(vtok);
+
+    let jtok = jit.enter_memory_scope(u64::MAX - 1);
+    assert!(matches!(
+        jit.call_by_name("alloc_drop_table", vec![Value::U32(u32::MAX)]),
+        Err(CraneliftError::Trap { code: TrapCode::OutOfMemory, .. })
+    ));
+    assert_eq!(jit.memory_budget_stats().used_bytes, 0);
+    jit.leave_memory_scope(jtok);
+
+    // Repeated alloc+drop within a 4096 B scope must release memory on Drop.
+    let jtok2 = jit.enter_memory_scope(4096);
+    for _ in 0..10 {
+        assert_eq!(
+            jit.call_by_name("alloc_drop_table", vec![Value::U32(32)]).expect("alloc drop"),
+            Value::U32(0)
+        );
+    }
+    assert_eq!(jit.memory_budget_stats().used_bytes, 0);
+    jit.leave_memory_scope(jtok2);
+
+    // Columns reserve doubling from 100 -> 200 u64s (1600 B) must fail inside 1200 B scope.
+    let jtok3 = jit.enter_memory_scope(1200);
+    assert!(matches!(
+        jit.call_by_name("col_reserve_double", vec![]),
+        Err(CraneliftError::Trap { code: TrapCode::OutOfMemory, .. })
+    ));
+    jit.leave_memory_scope(jtok3);
+
+    // VM snapshot restore must preserve active memory limit and used bytes.
+    let vtok2 = vm.enter_memory_scope(64);
+    assert!(vm.try_alloc_bytes(16, sp()).is_ok());
+    let snap = vm.capture_exec_snapshot(false, 0).expect("capture");
+    let restored = Vm::restore_exec_snapshot(&m, snap).expect("restore");
+    assert_eq!(restored.memory_budget_stats().limit_bytes, 64);
+    assert_eq!(restored.memory_budget_stats().used_bytes, 16);
+    vm.leave_memory_scope(vtok2);
+}

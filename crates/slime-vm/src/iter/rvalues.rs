@@ -76,7 +76,7 @@ impl<'m> Vm<'m> {
                 } else {
                     self.module.soa_columns_for(&tt.elem_ty)
                 };
-                if cap > 0 {
+                let charged = if cap > 0 {
                     let row_bytes = cols
                         .iter()
                         .map(|(_, ty)| Self::vm_type_bytes_in(self.module, ty, 0))
@@ -85,10 +85,22 @@ impl<'m> Vm<'m> {
                     let total = slime_mir::checked_alloc_bytes(cap as u64, row_bytes)
                         .map_err(|err| self.alloc_error_to_trap(err, span))?;
                     self.charge_memory(total, span)?;
+                    total
+                } else {
+                    0
+                };
+                let mut owner = match TableInstance::try_new(table_id.0, sid, cols, cap) {
+                    Ok(owner) => owner,
+                    Err(code) => {
+                        if charged > 0 {
+                            self.release_memory(charged);
+                        }
+                        return Err(self.record_trap(code, TrapOperandKind::Oom, cap as u64, self.max_memory_bytes, "out of memory allocating table", span));
+                    }
+                };
+                if cap > 0 {
                     self.alloc_count += 1;
                 }
-                let mut owner = TableInstance::try_new(table_id.0, sid, cols, cap)
-                    .map_err(|code| self.record_trap(code, TrapOperandKind::Oom, cap as u64, self.max_memory_bytes, "out of memory allocating table", span))?;
                 if tt.buffer.is_none() {
                     owner.arena_id = self.next_arena_id;
                     self.next_arena_id = self.next_arena_id.wrapping_add(1).max(1);
@@ -111,7 +123,7 @@ impl<'m> Vm<'m> {
                     _ => None,
                 };
                 let cols = self.module.soa_columns_for(&tt.elem_ty);
-                if cap > 0 {
+                let charged = if cap > 0 {
                     let row_bytes = cols
                         .iter()
                         .map(|(_, ty)| Self::vm_type_bytes_in(self.module, ty, 0))
@@ -119,10 +131,22 @@ impl<'m> Vm<'m> {
                     let total = slime_mir::checked_alloc_bytes(cap as u64, row_bytes)
                         .map_err(|err| self.alloc_error_to_trap(err, span))?;
                     self.charge_memory(total, span)?;
+                    total
+                } else {
+                    0
+                };
+                let mut owner = match ColumnsInstance::try_new(sid, cols, cap) {
+                    Ok(owner) => owner,
+                    Err(code) => {
+                        if charged > 0 {
+                            self.release_memory(charged);
+                        }
+                        return Err(self.record_trap(code, TrapOperandKind::Oom, cap as u64, self.max_memory_bytes, "out of memory allocating columns", span));
+                    }
+                };
+                if cap > 0 {
                     self.alloc_count += 1;
                 }
-                let mut owner = ColumnsInstance::try_new(sid, cols, cap)
-                    .map_err(|code| self.record_trap(code, TrapOperandKind::Oom, cap as u64, self.max_memory_bytes, "out of memory allocating columns", span))?;
                 if let Some(trace) = &mut self.collection_trace {
                     owner.collection_id = trace.create(CollectionId::Columns);
                 }

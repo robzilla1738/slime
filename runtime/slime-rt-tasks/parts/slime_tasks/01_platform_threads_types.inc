@@ -306,6 +306,7 @@ struct slime_task_pool_t {
     _Atomic size_t fiber_cache_count;
     _Atomic size_t fiber_cache_cap;
     size_t fiber_stack_bytes;
+    bool fiber_stack_explicit;
 
     st_task_entry_t *inline_slots[ST_INLINE_SLOTS];
     st_task_entry_t **slots; /* bucket heads for live tasks, guarded by mu */

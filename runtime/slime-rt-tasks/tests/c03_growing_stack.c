@@ -51,7 +51,7 @@ static slime_task_poll_t rec_step(slime_task_frame_t *f, void *ctx) {
     return SLIME_POLL_COMPLETED;
 }
 
-static int run_in_child(int target, bool capture_trace) {
+static int run_in_child_mode(int target, bool capture_trace, size_t explicit_stack) {
     int fds[2] = {-1, -1};
     if (capture_trace) {
         assert(pipe(fds) == 0);
@@ -65,6 +65,9 @@ static int run_in_child(int target, bool capture_trace) {
             close(fds[1]);
         }
         slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
+        if (explicit_stack > 0) {
+            assert(slime_task_pool_set_stack_size(pool, explicit_stack));
+        }
         slime_task_scope_t *scope = slime_task_scope_create(pool);
         RecArg arg = { target, 0 };
         slime_task_id_t tid = slime_task_scope_spawn_fiber(
@@ -95,6 +98,30 @@ static int run_in_child(int target, bool capture_trace) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
 }
 
+static int run_in_child(int target, bool capture_trace) {
+    return run_in_child_mode(target, capture_trace, 0u);
+}
+
+static void test_default_7mib_grows_and_shrinks_on_release(void) {
+    slime_task_pool_t *pool = slime_task_pool_create(1, NULL, NULL);
+    assert(pool);
+    slime_task_scope_t *scope = slime_task_scope_create(pool);
+    RecArg arg = { 1792, 0 }; /* 1792 * 4 KiB = ~7 MiB */
+    assert(slime_task_scope_spawn_fiber(scope, 0, "c03_7m.slime:1", rec_step, &arg) != 0);
+    assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(arg.done == 1);
+#if !defined(ST_SANITIZER_ASAN) && !defined(ST_SANITIZER_TSAN)
+    st_fiber_t *cached = atomic_load_explicit(&pool->queues[0].spare_fiber, memory_order_acquire);
+    assert(cached != NULL);
+    assert(cached->stack_committed == 256u * 1024u);
+    size_t res_b = st_fiber_resident_bytes(cached);
+    assert(res_b <= 512u * 1024u);
+#endif
+    slime_task_scope_destroy(scope);
+    slime_task_pool_destroy(pool);
+    puts("PASS default_7mib_grows_and_shrinks_on_release");
+}
+
 int main(void) {
     /* Control: 16 * 4 KiB = 64 KiB fits in initial 256 KiB stack. */
     assert(run_in_child(16, false) == 0);
@@ -114,9 +141,15 @@ int main(void) {
     int ovf_rc = run_in_child(4096, true);
     assert(ovf_rc != 0);
     puts("PASS control_16mib_guard_overflow_trace");
+
+    int exp_rc = run_in_child_mode(320, true, 256u * 1024u);
+    assert(exp_rc != 0);
+    puts("PASS explicit_256k_cap_stays_fixed");
 #else
     puts("SKIP control_16mib_guard_overflow_trace (sanitizer build)");
+    puts("SKIP explicit_256k_cap_stays_fixed (sanitizer build)");
 #endif
+    test_default_7mib_grows_and_shrinks_on_release();
     return 0;
 }
 #else

@@ -539,6 +539,12 @@ impl<'m> Vm<'m> {
         }
     }
 
+    #[inline(never)]
+    pub(crate) fn release_memory(&mut self, bytes: u64) {
+        self.memory_budget.release(bytes);
+        self.reserved_bytes = self.memory_budget.used_bytes();
+    }
+
     /// Start tracking collection identity before replay. Enabling twice
     /// must never erase evidence already gathered by the caller.
     pub fn trace_collections(&mut self) {

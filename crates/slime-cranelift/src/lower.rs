@@ -357,6 +357,7 @@ pub(crate) fn compile_body_with_osr(
         builder.ins().brif(bad, stk_fail, &[], stk_ok, &[]);
 
         builder.switch_to_block(stk_fail);
+        builder.ins().store(MemFlagsData::new(), saved_depth, ctx_ptr, CTX_CALL_DEPTH_OFF);
         let oom_code = builder.ins().iconst(types::I32, TrapCode::OutOfMemory as i64);
         let f = builder.ins().iconst(types::I32, mir_func.span.file as i64);
         let s = builder.ins().iconst(types::I32, mir_func.span.start as i64);

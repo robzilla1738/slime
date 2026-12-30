@@ -25,9 +25,8 @@ pub(crate) fn function_frame_bytes(m: &Module, f: &Function, target: Target) -> 
 }
 
 /// Returns `true` when `f` needs a cumulative stack-byte guard in addition to call depth.
-pub(crate) fn needs_stack_guard(plan: &CallDepthPlan, frame_bytes: u64, f: &Function) -> bool {
-    frame_bytes > DEFAULT_MAX_STACK_BYTES
-        || (plan.needs_check(f.id) && frame_bytes >= STACK_FRAME_TRACK_THRESHOLD_BYTES)
+pub(crate) fn needs_stack_guard(_plan: &CallDepthPlan, frame_bytes: u64, _f: &Function) -> bool {
+    frame_bytes >= STACK_FRAME_TRACK_THRESHOLD_BYTES
 }
 
 /// Emit thread-local (native) or global (wasm32) depth and stack-byte counters

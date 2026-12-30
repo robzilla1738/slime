@@ -34,6 +34,41 @@ static SLIME_TLS uint32_t g_frame_sites[SLIME_MAX_FRAMES];
 static SLIME_TLS uint32_t g_last_site_id = SLIME_TRAP_SITE_NONE;
 
 #ifndef SLIME_FREESTANDING
+typedef struct SlimeFrameSave {
+    uint32_t depth;
+    uint32_t last_site_id;
+    uint32_t funcs[SLIME_MAX_FRAMES];
+    uint32_t sites[SLIME_MAX_FRAMES];
+} SlimeFrameSave;
+
+void slime_rt_swap_frame_tls(void **save_to, void **load_from) {
+    if (!save_to && load_from && *load_from) { free(*load_from); *load_from = 0; return; }
+    if (save_to) {
+        if (g_frame_depth == 0 && g_last_site_id == SLIME_TRAP_SITE_NONE) {
+            if (*save_to) { free(*save_to); *save_to = 0; }
+        } else {
+            SlimeFrameSave *s = (SlimeFrameSave *)*save_to;
+            if (!s) s = (SlimeFrameSave *)malloc(sizeof(*s));
+            if (s) {
+                uint32_t n = g_frame_depth < SLIME_MAX_FRAMES ? g_frame_depth : SLIME_MAX_FRAMES;
+                s->depth = g_frame_depth; s->last_site_id = g_last_site_id;
+                if (n > 0) { memcpy(s->funcs, g_frame_funcs, n * sizeof(uint32_t)); memcpy(s->sites, g_frame_sites, n * sizeof(uint32_t)); }
+                *save_to = s;
+            }
+        }
+    }
+    if (load_from && *load_from) {
+        SlimeFrameSave *s = (SlimeFrameSave *)*load_from;
+        uint32_t n = s->depth < SLIME_MAX_FRAMES ? s->depth : SLIME_MAX_FRAMES;
+        g_frame_depth = s->depth; g_last_site_id = s->last_site_id;
+        if (n > 0) { memcpy(g_frame_funcs, s->funcs, n * sizeof(uint32_t)); memcpy(g_frame_sites, s->sites, n * sizeof(uint32_t)); }
+    } else {
+        g_frame_depth = 0; g_last_site_id = SLIME_TRAP_SITE_NONE;
+    }
+}
+#endif
+
+#ifndef SLIME_FREESTANDING
 static char *g_trap_json = 0;
 static int   g_trap_json_owned = 0;
 

@@ -274,3 +274,122 @@ fn collections_ir_uses_checked_mul_grow_slots_rollback_and_ptrdiff_guard() {
     assert!(em.llvm_ir.contains("gs_oom_free_s:"));
     assert!(em.llvm_ir.contains("@llvm.umul.with.overflow.i64"));
 }
+
+#[test]
+fn acyclic_dag_10x1mib_traps_oom_not_sigsegv_at_o0() {
+    let mut m = Module::new("c03_dag_10x1mib");
+    let big_arr = Type::Array(Box::new(Type::U64), 128 * 1024); // 1 MiB
+    for i in 0..10u32 {
+        let mut f = Function::new(format!("dag_{i}"), Type::I32, sp());
+        f.is_pub = i == 0;
+        let buf = f.add_local("buf", big_arr.clone(), true, sp());
+        let i0 = f.add_local("i0", Type::U32, false, sp());
+        let entry = f.add_block();
+        f.entry_block = entry;
+        f.block_mut(entry).push(Statement::Assign {
+            place: Place::local(i0),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+            span: sp(),
+        });
+        let mut idx0 = Place::local(buf);
+        idx0.projections.push(slime_mir::Projection::Index(i0));
+        f.block_mut(entry).push(Statement::Assign {
+            place: idx0,
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(i as u64 + 1))),
+            span: sp(),
+        });
+        if i + 1 < 10 {
+            let sub = f.add_local("sub", Type::I32, false, sp());
+            let done = f.add_block();
+            f.block_mut(entry).set_term(Terminator::Call {
+                callee: Operand::FuncRef(slime_mir::FuncId(i + 1)),
+                args: vec![],
+                dst: Some(Place::local(sub)),
+                next: done,
+                span: sp(),
+            });
+            f.block_mut(done).set_term(Terminator::Return {
+                value: Operand::copy_local(sub),
+                span: sp(),
+            });
+        } else {
+            f.block_mut(entry).set_term(Terminator::Return {
+                value: Operand::Const(ConstValue::I32(1)),
+                span: sp(),
+            });
+        }
+        let fid = m.add_function(f);
+        if i == 0 {
+            m.entry_points.push(fid);
+        }
+    }
+    let opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O0,
+        trap_mode: TrapMode::TrapCode,
+        tree_shake: false,
+        ..Default::default()
+    };
+    let em = emit_module(&m, &opts).expect("emit dag");
+    let harness = r#"
+extern int32_t dag_0(void);
+int main(void) { return dag_0() == 1 ? 0 : 2; }
+"#;
+    let bin = std::env::temp_dir().join(format!("slime_c03_dag10_{}", std::process::id()));
+    compile_native(&em.llvm_ir, &bin, &opts, Some(harness)).expect("compile dag");
+    let status = Command::new(&bin).status().expect("run dag");
+    let _ = std::fs::remove_file(&bin);
+    assert_eq!(
+        status.code(),
+        Some(100 + TrapCode::OutOfMemory as i32),
+        "10x1 MiB acyclic DAG must trap OutOfMemory (107), not SIGSEGV, got {status:?}"
+    );
+}
+
+#[test]
+fn task_worker_failure_trap_code_avoids_frame_restore_symbol() {
+    let mut m = Module::new("c03_worker_trap_code");
+    let mut spawn = Function::new("spawn_wrapper", Type::I32, sp());
+    spawn.is_pub = true;
+    spawn.intrinsic = Some(slime_mir::MirIntrinsic::TaskSpawn {
+        task_fn: slime_mir::FuncId(1),
+        is_scoped: false,
+    });
+    let sb = spawn.add_block();
+    spawn.entry_block = sb;
+    spawn.block_mut(sb).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::I32(0)),
+        span: sp(),
+    });
+    let mut worker = Function::new("worker", Type::I32, sp());
+    let wb = worker.add_block();
+    let wtrap = worker.add_block();
+    worker.entry_block = wb;
+    worker.block_mut(wb).set_term(Terminator::Branch {
+        cond: Operand::Const(ConstValue::Bool(true)),
+        then_block: wtrap,
+        else_block: wtrap,
+        span: sp(),
+    });
+    worker.block_mut(wtrap).set_term(Terminator::Trap {
+        code: TrapCode::Panic,
+        span: sp(),
+    });
+    let f0 = m.add_function(spawn);
+    m.add_function(worker);
+    m.entry_points.push(f0);
+
+    let opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O2,
+        trap_mode: TrapMode::TrapCode,
+        tree_shake: false,
+        ..Default::default()
+    };
+    let em = emit_module(&m, &opts).expect("emit worker");
+    assert!(
+        !em.llvm_ir.contains("__slime_frame_restore"),
+        "TrapMode::TrapCode task worker must not emit __slime_frame_restore:\n{}",
+        em.llvm_ir
+    );
+}
