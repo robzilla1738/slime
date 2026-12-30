@@ -202,27 +202,29 @@ def parseClauses : List SExpr → Option (Option String × Option (List Effect) 
       pure (some p, some es, body)
   | _ => none
 
-def parseFunc : SExpr → Option Func
+def parseFunc (fuel : Nat) : SExpr → Option Func
   | .list (.atom "pub" :: .atom "fn" :: .atom name :: .list params :: .atom "->" :: ret :: rest) => do
       let ps ← params.mapM parseParam
       let rt ← parseTy ret
       let (fromP, uses, bodySx) ← parseClauses rest
-      let body ← parseExprFuel 256 bodySx
+      let body ← parseExprFuel fuel bodySx
       pure { name := name, params := ps, ret := rt, body := body,
              uses := uses, isPublic := true, fromParam := fromP }
   | .list (.atom "fn" :: .atom name :: .list params :: .atom "->" :: ret :: rest) => do
       let ps ← params.mapM parseParam
       let rt ← parseTy ret
       let (fromP, uses, bodySx) ← parseClauses rest
-      let body ← parseExprFuel 256 bodySx
+      let body ← parseExprFuel fuel bodySx
       pure { name := name, params := ps, ret := rt, body := body,
              uses := uses, isPublic := false, fromParam := fromP }
   | _ => none
 
 def parseCoreProgram (src : String) : Option CoreSlimeCheck.Program := do
-  match ← parseSExpr src with
-  | .list (.atom "program" :: funcs) =>
-      let fs ← funcs.mapM parseFunc
+  let toks := tokenize src
+  let fuel := toks.length * 4 + 16
+  match ← parseSExprFuel fuel toks with
+  | (.list (.atom "program" :: funcs), []) =>
+      let fs ← funcs.mapM (parseFunc fuel)
       pure { funcs := fs }
   | _ => none
 
@@ -281,8 +283,11 @@ def parseStmt (s : String) : Option Stmt :=
   | ["read", v] => do pure (.readVar (← parseNat? v))
   | ["write", v, path] => do pure (.writeOwner (← parseNat? v) (← parsePath path))
   | ["writeView", v] => do pure (.writeView (← parseNat? v))
-  | ["writeOut", isParam, src] => do
-      pure (.writeDerefOut (← parseBool? isParam) (← parseNat? src))
+  | ["writeOut", slot, src] => do
+      let localSlot ←
+        if slot == "-" then pure none
+        else (parseNat? slot).map some
+      pure (.writeDerefOut localSlot (← parseNat? src))
   | ["store", cont, vw] => do pure (.storeView (← parseNat? cont) (← parseNat? vw))
   | ["load", dst, cont] => do pure (.loadView (← parseNat? dst) (← parseNat? cont))
   | ["tableRemove", t] => do pure (.tableRemove (← parseNat? t))
@@ -334,7 +339,32 @@ def runSelfTest : IO UInt32 := do
          .borrow 2 0 [] true none (some [1]), .writeView 1, .readVar 2]).isSome),
     ("deref_out_escape_rejected",
       (checkProgram (initCheck 1)
-        [.alloc 0 1 false, .borrow 1 0 [] false none none, .writeDerefOut true 1]).isNone),
+        [.alloc 0 1 false, .borrow 1 0 [] false none none, .writeDerefOut none 1]).isNone),
+    ("deref_out_local_slot_loan_propagated",
+      (checkProgram (initCheck 1)
+        [.alloc 0 1 false, .alloc 2 2 false, .borrow 1 0 [] false none none,
+         .writeDerefOut (some 2) 1, .drop 1, .writeOwner 0 []]).isNone),
+    ("linear_scope_exit_high_var",
+      match checkProgram (initCheck 0) [.alloc 32 0 true] with
+      | some cs => !checkScopeExit cs [32]
+      | none => false),
+    ("call_two_mut_same_buf_rejected",
+      (checkCoreProgram { funcs := [
+        { name := "two",
+          params := [{ name := "a", ty := .buf, mode := .mut }, { name := "b", ty := .buf, mode := .mut }],
+          ret := .int, uses := none, isPublic := false, fromParam := none,
+          body := .doE [.push (.var "a") (.intLit 1), .push (.var "b") (.intLit 2), .intLit 0] },
+        { name := "probe", params := [], ret := .int, uses := none, isPublic := false, fromParam := none,
+          body := .letE "v" true .bufNew (.call "two" [.var "v", .var "v"]) }
+      ] }).contains .C0202),
+    ("shadowed_from_escape_rejected",
+      (checkCoreProgram { funcs := [
+        { name := "f", params := [{ name := "v", ty := .buf, mode := .read }],
+          ret := .view, uses := none, isPublic := false, fromParam := some "v",
+          body := .letE "v" false .bufNew (.view (.var "v")) },
+        { name := "probe", params := [], ret := .int, uses := none, isPublic := false, fromParam := none,
+          body := .letE "a" false .bufNew (.letE "w" false (.call "f" [.var "a"]) (.len (.var "w"))) }
+      ] }).contains .C0203),
     ("table_remove_live_view_rejected",
       (checkProgram (initCheck 0)
         [.alloc 0 0 false, .borrow 1 0 [] false none none, .tableRemove 0]).isNone),
@@ -379,6 +409,26 @@ def processCoreBatch (stdin : IO.FS.Stream) : IO UInt32 := do
   IO.println (String.intercalate "\n" out.toList)
   pure 0
 
+def stmtVars : Stmt → List Var
+  | .alloc v _ _ => [v]
+  | .move src dst => [src, dst]
+  | .drop v => [v]
+  | .consumeLinear v => [v]
+  | .borrow dst owner _ _ _ _ => [dst, owner]
+  | .borrowFromView dst src _ _ => [dst, src]
+  | .reassignView dst owner _ _ => [dst, owner]
+  | .readVar v => [v]
+  | .writeOwner v _ => [v]
+  | .writeView v => [v]
+  | .writeDerefOut none src => [src]
+  | .writeDerefOut (some slot) src => [slot, src]
+  | .storeView c v => [c, v]
+  | .loadView dst c => [dst, c]
+  | .tableRemove t => [t]
+  | .columnsPop c d => [c, d]
+  | .makeClosure d cap _ _ => [d, cap]
+  | .callClosure f => [f]
+
 def processStmtBatch (stdin : IO.FS.Stream) : IO UInt32 := do
   let data ← stdin.readToEnd
   let lines := data.splitOn "\n"
@@ -391,8 +441,9 @@ def processStmtBatch (stdin : IO.FS.Stream) : IO UInt32 := do
         | some pr, some stmts =>
             match checkProgram (initCheck pr) stmts with
             | some cs =>
-                -- Also check scope-exit linearity over variables 0..31 by default.
-                if checkScopeExit cs (List.range 32) then
+                -- Check scope-exit linearity over ALL variable IDs referenced in `stmts` (no fixed cap).
+                let allVars := stmts.flatMap stmtVars
+                if checkScopeExit cs allVars then
                   out := out.push s!"{id}\tOK"
                 else
                   out := out.push s!"{id}\tREJECT\tLINEAR_UNCONSUMED"

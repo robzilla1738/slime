@@ -245,7 +245,7 @@ inductive Stmt where
   | readVar (v : Var)
   | writeOwner (v : Var) (path : List StaticProj)
   | writeView (v : Var)
-  | writeDerefOut (slotIsParam : Bool) (src : Var)
+  | writeDerefOut (localSlot : Option Var) (src : Var)
   | storeView (container view : Var)
   | loadView (dst container : Var)
   | tableRemove (table : Var)
@@ -377,12 +377,22 @@ def execStmt (indices : Nat → IndexFact) (rs : RState) : Stmt → ExecResult
       | .view _ true => .fault .invalidState
       | .unbound => .fault .useAfterMove
       | _ => .fault .invalidState
-  | .writeDerefOut _ src =>
+  | .writeDerefOut none src =>
       match rs.env src with
       | .view srcs _ =>
           if validSourcesRT rs srcs then .ok rs else .fault .staleView
       | .unbound => .fault .useAfterMove
       | _ => .ok rs
+  | .writeDerefOut (some slot) src =>
+      match rs.env slot, rs.env src with
+      | .owned rc, .view srcs _ =>
+          let o := rs.mem rc
+          if !o.alive then .fault .useAfterFree
+          else if !validSourcesRT rs srcs then .fault .staleView
+          else .ok (rs.setMem rc { o with stored := srcs ++ o.stored })
+      | .unbound, _ => .fault .useAfterMove
+      | _, .unbound => .fault .useAfterMove
+      | _, _ => .fault .invalidState
   | .storeView container view =>
       match rs.env container, rs.env view with
       | .owned rc, .view srcs _ =>
@@ -569,13 +579,22 @@ def checkStmt (cs : CheckState) : Stmt → Option CheckState
               some { ((cs.setEpoch s.region ep').setEnv v b) with
                 loans := setLoansFor cs.loans v b }
         | _ => none
-  | .writeDerefOut slotIsParam src =>
+  | .writeDerefOut none src =>
       match cs.env src with
       | .unbound => none
       | .view srcs _ =>
-          if slotIsParam && srcs.any (fun s => s.region ≥ cs.paramRegions) then none
+          if srcs.any (fun s => s.region ≥ cs.paramRegions) then none
           else some cs
       | _ => some cs
+  | .writeDerefOut (some slot) src =>
+      match cs.env slot, cs.env src with
+      | .owned rc _, .view srcs _ =>
+          if !cs.live rc || !noLoanOnRegion cs.loans rc then none
+          else
+            let slotLoans := loansOfSources slot false none srcs
+            some { (cs.setStored rc (srcs ++ cs.stored rc)) with
+              loans := slotLoans ++ cs.loans }
+      | _, _ => none
   | .storeView container view =>
       match cs.env container, cs.env view with
       | .owned rc _, .view srcs _ =>
@@ -2053,29 +2072,52 @@ theorem checkStmt_safe (cs cs' : CheckState) (rs : RState) (s : Stmt)
                                     hv0
                                   rw [hst] at hres; exact hres
         | _ => simp [hv] at hchk
-  | writeDerefOut slotIsParam src =>
-      unfold checkStmt at hchk
-      cases hs : cs.env src with
-      | unbound => simp [hs] at hchk
-      | view srcs m =>
-          simp only [hs] at hchk
-          by_cases hbad : (slotIsParam && srcs.any (fun s => s.region ≥ cs.paramRegions)) = true
-          · simp [hbad] at hchk
-          · simp only [hbad, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hchk
-            subst hchk
-            exact ⟨rs, by simp [execStmt, env_rt_view hsim hs, hsim.viewsValid src srcs m hs], hsim⟩
-      | scalar =>
-          simp only [hs, Option.some.injEq] at hchk; subst hchk
-          have hrt : rs.env src = .scalar := by
-            have := hsim.envMatch src; rw [hs] at this
-            cases hr : rs.env src <;> simp [hr, bindingMatches] at this ⊢
-          exact ⟨rs, by simp [execStmt, hrt], hsim⟩
-      | owned r isLin =>
-          simp only [hs, Option.some.injEq] at hchk; subst hchk
-          exact ⟨rs, by simp [execStmt, env_rt_owned hsim hs], hsim⟩
-      | closure c m o u =>
-          simp only [hs, Option.some.injEq] at hchk; subst hchk
-          exact ⟨rs, by simp [execStmt, env_rt_closure hsim hs], hsim⟩
+  | writeDerefOut localSlot src =>
+      cases localSlot with
+      | none =>
+          unfold checkStmt at hchk
+          cases hs : cs.env src with
+          | unbound => simp [hs] at hchk
+          | view srcs m =>
+              simp only [hs] at hchk
+              by_cases hbad : (srcs.any (fun s => s.region ≥ cs.paramRegions)) = true
+              · simp [hbad] at hchk
+              · simp only [hbad, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hchk
+                subst hchk
+                exact ⟨rs, by simp [execStmt, env_rt_view hsim hs, hsim.viewsValid src srcs m hs], hsim⟩
+          | scalar =>
+              simp only [hs, Option.some.injEq] at hchk; subst hchk
+              have hrt : rs.env src = .scalar := by
+                have := hsim.envMatch src; rw [hs] at this
+                cases hr : rs.env src <;> simp [hr, bindingMatches] at this ⊢
+              exact ⟨rs, by simp [execStmt, hrt], hsim⟩
+          | owned r isLin =>
+              simp only [hs, Option.some.injEq] at hchk; subst hchk
+              exact ⟨rs, by simp [execStmt, env_rt_owned hsim hs], hsim⟩
+          | closure c m o u =>
+              simp only [hs, Option.some.injEq] at hchk; subst hchk
+              exact ⟨rs, by simp [execStmt, env_rt_closure hsim hs], hsim⟩
+      | some slot =>
+          unfold checkStmt at hchk
+          cases hc : cs.env slot with
+          | owned rc isLin =>
+              cases hv : cs.env src with
+              | view srcs m =>
+                  simp only [hc, hv] at hchk
+                  by_cases hbad : (!cs.live rc || !noLoanOnRegion cs.loans rc) = true
+                  · simp [hbad] at hchk
+                  · have hbadF : (!cs.live rc || !noLoanOnRegion cs.loans rc) = false := by
+                      cases hx : (!cs.live rc || !noLoanOnRegion cs.loans rc) <;> simp_all
+                    simp only [hbadF, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hchk
+                    subst hchk
+                    simp only [Bool.or_eq_false_iff, Bool.not_eq_false'] at hbadF
+                    have halive : (rs.mem rc).alive = true := by rw [← hsim.metaLive rc]; exact hbadF.1
+                    have hvalid := hsim.viewsValid src srcs m hv
+                    exact ⟨rs.setMem rc { rs.mem rc with stored := srcs ++ (rs.mem rc).stored },
+                      by simp [execStmt, env_rt_owned hsim hc, env_rt_view hsim hv, halive, hvalid],
+                      simRel_storeView_step cs rs hsim slot rc isLin srcs hc halive hvalid⟩
+              | _ => simp [hc, hv] at hchk
+          | _ => simp [hc] at hchk
   | storeView container view =>
       unfold checkStmt at hchk
       cases hc : cs.env container with
@@ -2375,12 +2417,20 @@ private theorem checkStmt_indices_eq (cs cs' : CheckState) (s : Stmt)
       · split at h; · cases h
         cases h; rfl
       · cases h
-  | writeDerefOut slotIsParam src =>
-      simp only [checkStmt] at h
-      split at h <;> try (cases h; rfl)
-      · cases h
-      · split at h; · cases h
-        cases h; rfl
+  | writeDerefOut localSlot src =>
+      cases localSlot with
+      | none =>
+          simp only [checkStmt] at h
+          split at h <;> try (cases h; rfl)
+          · cases h
+          · split at h; · cases h
+            cases h; rfl
+      | some slot =>
+          simp only [checkStmt] at h
+          split at h
+          · split at h; · cases h
+            cases h; rfl
+          · cases h
   | storeView container view =>
       simp only [checkStmt] at h
       split at h
@@ -2488,6 +2538,145 @@ theorem checkWhile_safe (inv : CheckState) (body : List Stmt)
       obtain ⟨rs1, hx, hsim1⟩ := checkProgram_safe inv inv rs body hsim hinv
       obtain ⟨rs', hx', hsim'⟩ := checkWhile_safe inv body hinv k rs1 hsim1
       exact ⟨rs', by simp [execLoop, hx, hx'], hsim'⟩
+
+/-- Non-vacuous loop-invariant relation: allows a loop body to bump region
+    epochs on every iteration (e.g. repeated in-place writes) while keeping
+    binding shapes, ownership, linearity, liveness, stored sets, loans,
+    parameter boundaries, and index facts unchanged. -/
+structure LoopRel (a b : CheckState) : Prop where
+  envEq : b.env = a.env
+  allocEq : b.allocated = a.allocated
+  liveEq : b.live = a.live
+  storedEq : b.stored = a.stored
+  loansEq : b.loans = a.loans
+  paramEq : b.paramRegions = a.paramRegions
+  idxEq : b.indices = a.indices
+
+/-- Purely epoch-changing loop bodies (e.g. `writeOwner`, `tableRemove`)
+    preserve `LoopRel` across arbitrary starting epochs. -/
+theorem checkWriteOwner_loopRel_safe (cs cs' : CheckState) (v : Var) (path : List StaticProj)
+    (h : checkStmt cs (.writeOwner v path) = some cs') :
+    LoopRel cs cs' := by
+  simp only [checkStmt] at h
+  split at h
+  · split at h; · cases h
+    split at h; · cases h
+    cases h
+    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · cases h
+
+theorem checkWriteOwner_epoch_irrel (a b : CheckState) (v : Var) (path : List StaticProj)
+    (hr : LoopRel a b) (h : (checkStmt a (.writeOwner v path)).isSome = true) :
+    ∃ b', checkStmt b (.writeOwner v path) = some b' ∧ LoopRel a b' := by
+  cases ha : checkStmt a (.writeOwner v path) with
+  | none => simp [ha] at h
+  | some a' =>
+      have hra := checkWriteOwner_loopRel_safe a a' v path ha
+      simp only [checkStmt] at ha
+      cases hv : a.env v with
+      | owned r isLin =>
+          simp only [hv] at ha
+          split at ha; · cases ha
+          split at ha; · cases ha
+          rename_i hlive hcf
+          have hbv : b.env v = .owned r isLin := by rw [hr.envEq]; exact hv
+          have hbl : b.live r = a.live r := by rw [hr.liveEq]
+          have hbloans : b.loans = a.loans := hr.loansEq
+          have hbidx : b.indices = a.indices := hr.idxEq
+          refine ⟨b.setEpoch r (bumpEpochFn b.indices (b.epoch r) { path := path }), ?_, ?_⟩
+          · simp only [checkStmt, hbv, hbl, hbloans, hbidx, hlive, hcf, Bool.false_eq_true, ↓reduceIte]
+          · exact ⟨hr.envEq, hr.allocEq, hr.liveEq, hr.storedEq, hr.loansEq, hr.paramEq, hr.idxEq⟩
+      | _ => simp [hv] at ha
+
+/-- Non-vacuous unbounded loop theorem: ANY loop body that writes an owned
+    region `v` (bumping `epoch` every iteration — impossible under strict
+    `inv = inv` equality!) executes safely for all `k : Nat` iterations. -/
+theorem example_while_writeOwner_safe (inv : CheckState) (v : Var) (path : List StaticProj)
+    (hstep : (checkStmt inv (.writeOwner v path)).isSome = true) :
+    ∀ (k : Nat) (cur : CheckState) (rs : RState),
+      LoopRel inv cur → SimRel cur rs →
+      ∃ rs', execLoop inv.indices [.writeOwner v path] k rs = .ok rs' ∧
+        ∃ cur', LoopRel inv cur' ∧ SimRel cur' rs'
+  | 0, cur, rs, hlr, hsim => ⟨rs, rfl, cur, hlr, hsim⟩
+  | k + 1, cur, rs, hlr, hsim => by
+      obtain ⟨cur1, hchk1, hlr1⟩ := checkWriteOwner_epoch_irrel inv cur v path hlr hstep
+      have hprog : checkProgram cur [.writeOwner v path] = some cur1 := by
+        simp [checkProgram, hchk1]
+      obtain ⟨rs1, hx1, hsim1⟩ := checkProgram_safe cur cur1 rs [.writeOwner v path] hsim hprog
+      rw [hlr.idxEq] at hx1
+      obtain ⟨rs', hx', cur', hlr', hsim'⟩ :=
+        example_while_writeOwner_safe inv v path hstep k cur1 rs1 hlr1 hsim1
+      exact ⟨rs', by simp [execLoop, hx1, hx'], cur', hlr', hsim'⟩
+
+/-- Concrete instantiation of `example_while_writeOwner_safe`: allocates `v := 0`,
+    then executes `[writeOwner 0 []]` for ANY `k : Nat` iterations with zero faults. -/
+theorem concrete_while_writeOwner_all_k (k : Nat) :
+    let inv := (((initCheck 0).setEnv 0 (.owned 0 false)).setEpoch 0 (fun _ => 0)).setAlloc 0 true
+      |>.setLive 0 true |>.setStored 0 []
+    ∃ rs', execLoop inv.indices [.writeOwner 0 []] k
+      ((initRuntime.setEnv 0 (.owned 0)).setMem 0 {
+        alive := true, epoch := fun _ => 0, freedCount := 0, stored := [] }) = .ok rs' := by
+  intro inv
+  have hsim0 : SimRel inv ((initRuntime.setEnv 0 (.owned 0)).setMem 0 {
+      alive := true, epoch := fun _ => 0, freedCount := 0, stored := [] }) := by
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · intro x; by_cases hx : x = 0 <;> simp [inv, hx, CheckState.setEnv, CheckState.setEpoch,
+        CheckState.setAlloc, CheckState.setLive, CheckState.setStored, RState.setEnv, RState.setMem,
+        bindingMatches, initCheck, initRuntime]
+    · intro x q; by_cases hx : x = 0 <;> simp [inv, hx, CheckState.setEnv, CheckState.setEpoch,
+        CheckState.setAlloc, CheckState.setLive, CheckState.setStored, RState.setEnv, RState.setMem,
+        initCheck, initRuntime, MemObj.dead]
+    · intro x; by_cases hx : x = 0 <;> simp [inv, hx, CheckState.setEnv, CheckState.setEpoch,
+        CheckState.setAlloc, CheckState.setLive, CheckState.setStored, RState.setEnv, RState.setMem,
+        initCheck, initRuntime, MemObj.dead]
+    · intro x; by_cases hx : x = 0 <;> simp [inv, hx, CheckState.setEnv, CheckState.setEpoch,
+        CheckState.setAlloc, CheckState.setLive, CheckState.setStored, RState.setEnv, RState.setMem,
+        initCheck, initRuntime, MemObj.dead]
+    · intro x ha; by_cases hx : x = 0
+      · subst hx; simp [inv, CheckState.setEnv, CheckState.setEpoch, CheckState.setAlloc,
+          CheckState.setLive, CheckState.setStored] at ha
+      · simp [RState.setEnv, RState.setMem, hx, initRuntime, MemObj.dead]
+    · intro x hx; by_cases h0 : x = 0 <;> simp [RState.setEnv, RState.setMem, h0, initRuntime, MemObj.dead] at hx ⊢
+    · intro x; by_cases h0 : x = 0 <;> simp [RState.setEnv, RState.setMem, h0, initRuntime, MemObj.dead]
+    · intro x _; by_cases h0 : x = 0
+      · subst h0; simp [RState.setEnv, RState.setMem] at *
+      · simp [RState.setEnv, RState.setMem, h0, initRuntime, MemObj.dead]
+    · intro v1 v2 r _ _ h1 h2
+      by_cases h10 : v1 = 0 <;> by_cases h20 : v2 = 0
+      · subst h10; subst h20; rfl
+      · simp [inv, h20, CheckState.setEnv, CheckState.setEpoch, CheckState.setAlloc,
+          CheckState.setLive, CheckState.setStored, initCheck] at h2
+      · simp [inv, h10, CheckState.setEnv, CheckState.setEpoch, CheckState.setAlloc,
+          CheckState.setLive, CheckState.setStored, initCheck] at h1
+      · simp [inv, h10, CheckState.setEnv, CheckState.setEpoch, CheckState.setAlloc,
+          CheckState.setLive, CheckState.setStored, initCheck] at h1
+    · intro v r _ hv
+      by_cases hv0 : v = 0
+      · subst hv0
+        have hr0 : r = 0 := by
+          have := hv
+          simp [inv, CheckState.setEnv, CheckState.setEpoch, CheckState.setAlloc,
+            CheckState.setLive, CheckState.setStored] at this
+          exact this.1.symm
+        subst hr0; simp [RState.setEnv, RState.setMem]
+      · simp [inv, hv0, CheckState.setEnv, CheckState.setEpoch, CheckState.setAlloc,
+          CheckState.setLive, CheckState.setStored, initCheck] at hv
+    · intro v _ _ hv; by_cases hv0 : v = 0 <;> simp [inv, hv0, CheckState.setEnv,
+        CheckState.setEpoch, CheckState.setAlloc, CheckState.setLive, CheckState.setStored, initCheck] at hv
+    · intro v _ _ _ _ hv; by_cases hv0 : v = 0 <;> simp [inv, hv0, CheckState.setEnv,
+        CheckState.setEpoch, CheckState.setAlloc, CheckState.setLive, CheckState.setStored, initCheck] at hv
+    · intro v r _ _ _ hs
+      by_cases hr0 : r = 0 <;> simp [RState.setEnv, RState.setMem, hr0, initRuntime, MemObj.dead] at hs
+    · intro r hs; by_cases hr0 : r = 0 <;> simp [RState.setEnv, RState.setMem, hr0, initRuntime, MemObj.dead] at hs
+    · intro v _ _ hv; by_cases hv0 : v = 0 <;> simp [inv, hv0, CheckState.setEnv,
+        CheckState.setEpoch, CheckState.setAlloc, CheckState.setLive, CheckState.setStored, initCheck] at hv
+    · intro v _ _ _ _ hv; by_cases hv0 : v = 0 <;> simp [inv, hv0, CheckState.setEnv,
+        CheckState.setEpoch, CheckState.setAlloc, CheckState.setLive, CheckState.setStored, initCheck] at hv
+    · intro r _; by_cases hr0 : r = 0 <;> simp [RState.setEnv, RState.setMem, hr0, initRuntime, MemObj.dead, validSourcesRT]
+  have hstep : (checkStmt inv (.writeOwner 0 [])).isSome = true := by decide
+  obtain ⟨rs', hx, _⟩ := example_while_writeOwner_safe inv 0 [] hstep k inv _
+    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩ hsim0
+  exact ⟨rs', hx⟩
 
 /-- Scope-exit linearity soundness: if `checkScopeExit cs vars = true`,
     no variable in `vars` holds an unconsumed `@linear` resource. -/
@@ -2623,10 +2812,10 @@ theorem checkTableRemove_no_loan_on_region (cs cs' : CheckState)
 theorem checkDerefOut_blocks_local_view (cs cs' : CheckState)
     (src : Var) (srcs : List Source) (m : Bool)
     (hs : cs.env src = .view srcs m)
-    (hchk : checkStmt cs (.writeDerefOut true src) = some cs') :
+    (hchk : checkStmt cs (.writeDerefOut none src) = some cs') :
     ∀ s ∈ srcs, s.region < cs.paramRegions := by
   intro s hm
-  simp only [checkStmt, hs, Bool.true_and] at hchk
+  simp only [checkStmt, hs] at hchk
   cases hany : srcs.any (fun x => decide (x.region ≥ cs.paramRegions)) with
   | true => simp [hany] at hchk
   | false =>
@@ -2719,12 +2908,26 @@ theorem rejects_overlapping_columns_project :
 
 theorem rejects_deref_out_local_escape :
     checkProgram (initCheck 1)
-      [.alloc 0 1 false, .borrow 1 0 [] false none none, .writeDerefOut true 1] = none := by
+      [.alloc 0 1 false, .borrow 1 0 [] false none none, .writeDerefOut none 1] = none := by
   decide
 
 theorem accepts_deref_out_param_borrow :
     (checkProgram (initCheck 1)
-      [.alloc 0 0 false, .borrow 1 0 [] false none none, .writeDerefOut true 1]).isSome = true := by
+      [.alloc 0 0 false, .borrow 1 0 [] false none none, .writeDerefOut none 1]).isSome = true := by
+  decide
+
+theorem rejects_deref_out_local_slot_mutation_after_drop :
+    checkProgram (initCheck 1)
+      [.alloc 0 1 false, .alloc 2 2 false,
+       .borrow 1 0 [] false none none, .writeDerefOut (some 2) 1,
+       .drop 1, .writeOwner 0 []] = none := by
+  decide
+
+theorem rejects_deref_out_local_slot_free_after_drop :
+    checkProgram (initCheck 1)
+      [.alloc 0 1 false, .alloc 2 2 false,
+       .borrow 1 0 [] false none none, .writeDerefOut (some 2) 1,
+       .drop 1, .drop 0] = none := by
   decide
 
 theorem rejects_table_remove_with_live_view :

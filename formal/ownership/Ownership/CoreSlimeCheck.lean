@@ -1,15 +1,16 @@
 /-!
 # Ownership.CoreSlimeCheck — Pure static checker for H03 Core Slime programs
 
-Directly mirrors `formal/semantics/core_check.py` (rules R2 moves, R3 views/loans/
-`from` returns, R4 mutability/exclusivity/owner-read-during-`mview`, R5 effects,
-R7 scoped tasks captures & `max >= 1`) in pure Lean 4 (zero `partial`, zero
-`unsafe`, zero `sorry`, zero external packages).
+Faithful, pure Lean 4 implementation of `formal/semantics/core_check.py` (rules
+R2 moves, R3 views/loans/`from` returns, R4 mutability/exclusivity/call-borrow
+aliasing/owner-read-during-`mview`, R5 effects, R7 scoped task captures &
+`max >= 1`) with unique binding IDs (`bid : Nat`), path-insensitive `ifE` move
+and loan tracking, exact `expr_max_nid` pre-order spans, and full signature /
+ownership-form checks (`C0100`–`C0402`).
 
-Includes:
-- An S-expression parser over exact `.core` files (`formal/semantics/tests/`).
-- Proven negative theorems for representative H03 reject cases.
-- Proven positive checks for representative H03 hand cases.
+Zero `partial`, zero `unsafe`, zero `sorry`, zero external packages.
+Note: `CoreSlimeCheck` is checked differentially against H03's `core_check.py`
+(not yet linked by a Lean theorem to `formal/semantics/lean/Eval.lean`).
 -/
 
 namespace Slime.Ownership.CoreSlimeCheck
@@ -79,18 +80,18 @@ def Program.findFunc (p : Program) (name : String) : Option Func :=
 
 inductive DiagCode where
   | C0100 -- type mismatch / unsupported type
-  | C0101 -- unknown name or function
+  | C0101 -- unknown name or function / missing probe / duplicate fn
   | C0102 -- wrong argument count
   | C0103 -- mutation through immutable or non-mut place
   | C0104 -- ownership form error
   | C0105 -- bad signature
   | C0201 -- use of moved value
-  | C0202 -- overlapping loan / mutation / move / direct read during mview
+  | C0202 -- overlapping loan / mutation / move / direct read during mview / call alias
   | C0203 -- invalid returned view / view escape
   | C0301 -- public boundary missing effect declaration
   | C0302 -- declared uses misses transitive effect
   | C0303 -- unsupported effect declaration (e.g. Fs)
-  | C0401 -- invalid task capture/mutation of outer binding
+  | C0401 -- invalid task capture/mutation/move of outer binding
   | C0402 -- tasks(max: <= 0)
   deriving Repr, BEq, DecidableEq
 
@@ -101,67 +102,9 @@ def DiagCode.toString : DiagCode → String
   | .C0301 => "C0301" | .C0302 => "C0302" | .C0303 => "C0303"
   | .C0401 => "C0401" | .C0402 => "C0402"
 
-/-- Binding metadata in the Core Slime static checker (mirrors `core_check.py`). -/
-structure Binding where
-  ty : Ty
-  mutable : Bool
-  owns : Bool
-  writable : Bool
-  isParam : Bool
-  isReadBufParam : Bool
-  moved : Bool
-  loanTarget : Option String := none
-  loanExclusive : Bool := false
-  deriving Repr
-
-/-- Source-order loan interval `[start, stop]` mirroring `CORE-SLIME.md` R3/R4. -/
-structure LoanInterval where
-  owner : String
-  holder : String
-  exclusive : Bool
-  start : Nat
-  stop : Nat
-  deriving Repr
-
-def LoanInterval.overlaps (a b : LoanInterval) : Bool :=
-  decide (a.start ≤ b.stop ∧ b.start ≤ a.stop)
-
-def LoanInterval.activeAt (l : LoanInterval) (pos : Nat) : Bool :=
-  decide (l.start ≤ pos ∧ pos ≤ l.stop)
-
 -- ---------------------------------------------------------------------------
--- Source-order last-use & loan-event collector (structural recursion on Expr!)
+-- Effect checking (R5: C0301, C0302, C0303) — matches core_check.py verbatim
 
-structure Event where
-  pos : Nat
-  owner : String
-  kind : String -- "write" | "move" | "read" | "call_read"
-  holder : Option String := none
-  deriving Repr
-
-structure ScanState where
-  counter : Nat := 0
-  lastUse : List (String × Nat) := []
-  deriving Repr
-
-def bumpPos (st : ScanState) : Nat × ScanState :=
-  (st.counter, { st with counter := st.counter + 1 })
-
-def recordUse (st : ScanState) (name : String) (pos : Nat) : ScanState :=
-  let rest := st.lastUse.filter (fun p => p.1 != name)
-  { st with lastUse := (name, pos) :: rest }
-
-def lookupUse (lastUse : List (String × Nat)) (name : String) : Option Nat :=
-  (lastUse.find? (fun p => p.1 == name)).map Prod.snd
-
-def mergeUse (a b : List (String × Nat)) : List (String × Nat) :=
-  b.foldl (init := a) (fun acc (k, v) =>
-    match acc.find? (fun p => p.1 == k) with
-    | none => (k, v) :: acc
-    | some (_, old) =>
-        if v > old then (k, v) :: acc.filter (fun p => p.1 != k) else acc)
-
-/-- Compute direct effect mentions in an expression (structurally recursive). -/
 def directEffects : Expr → List Effect
   | .clock => [.clock]
   | .doE es => goList es
@@ -174,8 +117,6 @@ def directEffects : Expr → List Effect
   | .set t i v => directEffects t ++ directEffects i ++ directEffects v
   | .push t v => directEffects t ++ directEffects v
   | .clear t => directEffects t
-  | .view t => directEffects t
-  | .mview t => directEffects t
   | .move t => directEffects t
   | .call _ args => goList args
   | .tasks _ spawns => goList spawns
@@ -197,8 +138,6 @@ def directCalls : Expr → List String
   | .set t i v => directCalls t ++ directCalls i ++ directCalls v
   | .push t v => directCalls t ++ directCalls v
   | .clear t => directCalls t
-  | .view t => directCalls t
-  | .mview t => directCalls t
   | .move t => directCalls t
   | .tasks _ spawns => goList spawns
   | _ => []
@@ -224,495 +163,804 @@ def transitiveEffects (prog : Program) : Nat → List Func → List (String × L
           | none => [])
         (f.name, dedupEffects (directEffects f.body ++ decl ++ calleeEffs)))
 
-/-- Check a single function's effects (R5: C0301, C0302, C0303). -/
 def checkFuncEffects (effMap : List (String × List Effect)) (f : Func) : List DiagCode :=
-  let unsupported :=
+  let hasUnsupported :=
     match f.uses with
-    | some us => if us.contains .fs then [.C0303] else []
-    | none => []
-  let req :=
-    match effMap.find? (fun p => p.1 == f.name) with
-    | some (_, es) => es
-    | none => []
-  let needClock := req.contains .clock
-  let missing :=
+    | some us => us.contains .fs
+    | none => false
+  if hasUnsupported then [.C0303]
+  else
+    let req :=
+      match effMap.find? (fun p => p.1 == f.name) with
+      | some (_, es) => es
+      | none => []
     match f.uses with
     | some us =>
-        if needClock && !us.contains .clock then
-          [if f.isPublic && f.name != "probe" then .C0301 else .C0302]
-        else []
+        if req.any (fun e => !us.contains e) then [.C0302] else []
     | none =>
-        if f.isPublic && f.name != "probe" && needClock then [.C0301] else []
-  unsupported ++ missing
+        if f.name != "probe" && f.isPublic && !req.isEmpty then [.C0301] else []
 
 -- ---------------------------------------------------------------------------
--- Core Slime type/move/loan/task checker (structural recursion on Expr!)
+-- Unique-bid bindings, loans, events (mirrors core_check.py line-for-line)
 
-structure LoanEvent where
-  holder : String
-  owner : String
+structure Binding where
+  bid : Nat
+  name : String
+  ty : Ty
+  mutable : Bool
+  owned : Bool
+  writable : Bool
+  depth : Nat
+  holderOwnerBid : Option Nat := none
+  holderLoanExcl : Bool := false
+  deriving Repr
+
+inductive EventKind where
+  | mutate
+  | mutBorrow
+  | sharedBorrow
+  | move
+  | read
+  deriving Repr, BEq, DecidableEq
+
+structure Loan where
+  ownerBid : Nat
+  holderBid : Nat
   exclusive : Bool
   start : Nat
   deriving Repr
 
-/-- Action affecting an owner at a program point. -/
-structure OwnerAct where
-  owner : String
+structure Event where
+  evId : Nat
   pos : Nat
-  isWrite : Bool -- true = write/move/mview/mut; false = direct owner read
-  holder : Option String := none -- if performed through a view holder
+  kind : EventKind
+  ownerBid : Nat
+  excludeHolderBid : Option Nat := none
+  endPos : Option Nat := none
   deriving Repr
 
 structure Ctx where
   prog : Program
-  env : List (String × Binding)
-  pos : Nat := 0
-  inTask : Bool := false
-  outerNames : List String := []
+  -- Lexical scope stack (innermost head); each entry maps name -> Binding.
+  scopes : List (String × Binding) := []
+  nextBid : Nat := 0
+  nextPos : Nat := 0
+  nextEvId : Nat := 0
+  bindings : List Binding := []
+  uses : List (Nat × Nat) := []      -- (bid, usePos)
+  loans : List Loan := []
+  events : List Event := []
   errors : List DiagCode := []
-  -- Per-holder recorded use positions (extended to task-join end if inside `tasks`)
-  uses : List (String × Nat) := []
-  loans : List (String × String × Bool × Nat) := [] -- (holder, owner, excl, start)
-  acts : List OwnerAct := []
   deriving Repr
 
 def Ctx.err (c : Ctx) (code : DiagCode) : Ctx :=
   { c with errors := code :: c.errors }
 
 def Ctx.lookup (c : Ctx) (x : String) : Option Binding :=
-  (c.env.find? (fun p => p.1 == x)).map Prod.snd
+  (c.scopes.find? (fun p => p.1 == x)).map Prod.snd
 
-def Ctx.setBind (c : Ctx) (x : String) (b : Binding) : Ctx :=
-  { c with env := (x, b) :: c.env.filter (fun p => p.1 != x) }
+def Ctx.allocBid (c : Ctx) : Nat × Ctx :=
+  (c.nextBid, { c with nextBid := c.nextBid + 1 })
 
-def Ctx.noteUse (c : Ctx) (x : String) (pos : Nat) : Ctx :=
-  let prev := (c.uses.find? (fun p => p.1 == x)).map Prod.snd |>.getD 0
-  let p' := if pos > prev then pos else prev
-  { c with uses := (x, p') :: c.uses.filter (fun p => p.1 != x) }
+def Ctx.bumpPos (c : Ctx) : Nat × Ctx :=
+  (c.nextPos, { c with nextPos := c.nextPos + 1 })
 
-def Ctx.addLoan (c : Ctx) (holder owner : String) (excl : Bool) (start : Nat) : Ctx :=
-  { c with loans := (holder, owner, excl, start) :: c.loans }
+def Ctx.pushBinding (c : Ctx) (b : Binding) : Ctx :=
+  { c with scopes := (b.name, b) :: c.scopes, bindings := b :: c.bindings }
 
-def Ctx.addAct (c : Ctx) (owner : String) (pos : Nat) (isWrite : Bool)
-    (holder : Option String := none) : Ctx :=
-  { c with acts := { owner := owner, pos := pos, isWrite := isWrite, holder := holder } :: c.acts }
+def Ctx.noteUse (c : Ctx) (bid pos : Nat) : Ctx :=
+  { c with uses := (bid, pos) :: c.uses }
 
-def Ctx.nextPos (c : Ctx) : Nat × Ctx :=
-  (c.pos, { c with pos := c.pos + 1 })
+def Ctx.addLoan (c : Ctx) (ownerBid holderBid : Nat) (excl : Bool) (start : Nat) : Ctx :=
+  { c with loans := { ownerBid := ownerBid, holderBid := holderBid, exclusive := excl, start := start } :: c.loans }
 
-/-- Collect all variable names referenced inside an expression (used for task loan extension). -/
-def freeVars : Expr → List String
-  | .var x => [x]
-  | .doE es => goList es
-  | .letE x _ init body => freeVars init ++ (freeVars body).filter (fun y => y != x)
-  | .ifE c t e => freeVars c ++ freeVars t ++ freeVars e
-  | .assertE c => freeVars c
-  | .bin _ l r => freeVars l ++ freeVars r
-  | .len t => freeVars t
-  | .get t i => freeVars t ++ freeVars i
-  | .set t i v => freeVars t ++ freeVars i ++ freeVars v
-  | .push t v => freeVars t ++ freeVars v
-  | .clear t => freeVars t
-  | .view t => freeVars t
-  | .mview t => freeVars t
-  | .move t => freeVars t
-  | .call _ args => goList args
-  | .tasks _ spawns => goList spawns
-  | _ => []
-where
-  goList : List Expr → List String
-    | [] => []
-    | e :: rest => freeVars e ++ goList rest
+def Ctx.addEvent (c : Ctx) (pos : Nat) (kind : EventKind) (ownerBid : Nat)
+    (excludeHolderBid : Option Nat := none) (endPos : Option Nat := none) : Ctx :=
+  { c with
+    events := { evId := c.nextEvId, pos := pos, kind := kind, ownerBid := ownerBid,
+                excludeHolderBid := excludeHolderBid, endPos := endPos } :: c.events
+    nextEvId := c.nextEvId + 1 }
 
-def isCopyTy : Ty → Bool
-  | .int | .boolean | .unit => true
-  | .buf | .view | .mview => false
-
-def isViewTy : Ty → Bool
-  | .view | .mview => true
+/-- Check if an expression produces a freshly owned or moved `Buf` (core_check.py:312). -/
+def producesOwned (prog : Program) : Expr → Bool
+  | .move _ => true
+  | .bufNew => true
+  | .call name _ =>
+      match prog.findFunc name with
+      | some f => f.ret == .buf
+      | none => false
+  | .letE _ _ _ body => producesOwned prog body
+  | .doE es => goLast es
+  | .ifE _ t e => producesOwned prog t && producesOwned prog e
   | _ => false
-
-def checkExpr (c : Ctx) : Expr → Ctx × Option (Ty × Option (String × Bool))
-  | .intLit _ =>
-      let (_, c1) := c.nextPos
-      (c1, some (.int, none))
-  | .boolLit _ =>
-      let (_, c1) := c.nextPos
-      (c1, some (.boolean, none))
-  | .clock =>
-      let (_, c1) := c.nextPos
-      (c1, some (.int, none))
-  | .bufNew =>
-      let (_, c1) := c.nextPos
-      (c1, some (.buf, none))
-  | .var x =>
-      let (p, c1) := c.nextPos
-      match c1.lookup x with
-      | none => (c1.err .C0101, none)
-      | some b =>
-          if b.moved then (c1.err .C0201, some (b.ty, none))
-          else
-            let c2 := c1.noteUse x p
-            let c3 := if b.ty == .buf then c2.addAct x p false else c2
-            let info := match b.loanTarget with
-              | some o => some (o, b.loanExclusive)
-              | none => if b.ty == .buf then some (x, false) else none
-            (c3, some (b.ty, info))
-  | .doE es => checkDo c es
-  | .letE x mutFlag init body =>
-      let (c1, initRes) := checkExpr c init
-      let (p, c2) := c1.nextPos
-      let (ty, loanInfo, c3) :=
-        match initRes with
-        | none => (Ty.unit, none, c2)
-        | some (t, li) =>
-            let cMove := match init, t with
-              | .var _, .buf => c2.err .C0104
-              | _, _ => c2
-            (t, li, cMove)
-      let owns := ty == .buf
-      let writable := owns && mutFlag
-      let isMView := ty == .mview
-      let cMView := if isMView && !mutFlag then c3.err .C0103 else c3
-      let (lt, le, cLoan) := match init, ty, loanInfo with
-        | .view (.var o), .view, _ => (some o, false, cMView.addLoan x o false p)
-        | .mview (.var o), .mview, _ => (some o, true, cMView.addLoan x o true p)
-        | .call _ _, .view, some (o, _) => (some o, false, cMView.addLoan x o false p)
-        | .var _, .view, some (o, _) => (some o, false, cMView.addLoan x o false p)
-        | _, .view, some (o, ex) => (some o, ex, cMView.addLoan x o ex p)
-        | _, _, _ => (none, false, cMView)
-      let b : Binding := {
-        ty := ty, mutable := mutFlag, owns := owns, writable := writable,
-        isParam := false, isReadBufParam := false, moved := false,
-        loanTarget := lt, loanExclusive := le
-      }
-      let prevEnv := cLoan.env
-      let cBody := cLoan.setBind x b
-      let (c4, res) := checkExpr cBody body
-      let c5 := { c4 with env := prevEnv }
-      (c5, res)
-  | .ifE cond t e =>
-      let (c1, cres) := checkExpr c cond
-      let c2 := match cres with
-        | some (.boolean, _) => c1
-        | none => c1
-        | _ => c1.err .C0100
-      let savedEnv := c2.env
-      let (c3, tres) := checkExpr c2 t
-      let c3' := { c3 with env := savedEnv }
-      let (c4, eres) := checkExpr c3' e
-      let c5 := match tres, eres with
-        | some (tt, _), some (et, _) => if tt == et then c4 else c4.err .C0100
-        | _, _ => c4
-      (c5, tres)
-  | .assertE cond =>
-      let (c1, cres) := checkExpr c cond
-      let c2 := match cres with
-        | some (.boolean, _) => c1
-        | none => c1
-        | _ => c1.err .C0100
-      (c2, some (.unit, none))
-  | .bin op l r =>
-      let (c1, lres) := checkExpr c l
-      let (c2, rres) := checkExpr c1 r
-      let c3 := match lres, rres with
-        | some (.int, _), some (.int, _) => c2
-        | none, _ | _, none => c2
-        | _, _ => c2.err .C0100
-      let rt := match op with
-        | .eq | .lt | .le => Ty.boolean
-        | _ => Ty.int
-      (c3, some (rt, none))
-  | .len target =>
-      let (p, c0) := c.nextPos
-      let (c1, tres) := checkExpr c0 target
-      let c2 := match target, tres with
-        | .var x, some (.buf, _) => c1.addAct x p false
-        | .var x, some (.view, _) | .var x, some (.mview, _) => c1.noteUse x p
-        | _, some (.buf, _) | _, some (.view, _) | _, some (.mview, _) => c1
-        | _, none => c1
-        | _, _ => c1.err .C0100
-      (c2, some (.int, none))
-  | .get target index =>
-      let (p, c0) := c.nextPos
-      let (c1, tres) := checkExpr c0 target
-      let (c2, ires) := checkExpr c1 index
-      let c3 := match ires with
-        | some (.int, _) | none => c2
-        | _ => c2.err .C0100
-      let c4 := match target, tres with
-        | .var x, some (.buf, _) => c3.addAct x p false
-        | .var x, some (.view, _) | .var x, some (.mview, _) =>
-            (c3.noteUse x p).noteUse x (if c3.pos > 0 then c3.pos - 1 else p)
-        | _, some (.buf, _) | _, some (.view, _) | _, some (.mview, _) => c3
-        | _, none => c3
-        | _, _ => c3.err .C0100
-      (c4, some (.int, none))
-  | .set target index value =>
-      let (p, c0) := c.nextPos
-      let (c1, ires) := checkExpr c0 index
-      let (c2, vres) := checkExpr c1 value
-      let c3 := match ires, vres with
-        | some (.int, _), some (.int, _) | none, _ | _, none => c2
-        | _, _ => c2.err .C0100
-      let c4 := match target with
-        | .var x =>
-            match c3.lookup x with
-            | none => c3.err .C0101
-            | some b =>
-                if b.moved then c3.err .C0201
-                else if c3.inTask && c3.outerNames.contains x then c3.err .C0401
-                else
-                  match b.ty with
-                  | .buf =>
-                      if !(b.mutable && b.writable) then c3.err .C0103
-                      else c3.addAct x p true
-                  | .mview =>
-                      if !b.mutable then c3.err .C0103
-                      else (c3.noteUse x p).noteUse x (if c3.pos > 0 then c3.pos - 1 else p)
-                  | .view => c3.err .C0202
-                  | _ => c3.err .C0100
-        | _ => c3.err .C0100
-      (c4, some (.unit, none))
-  | .push target value =>
-      let (p, c0) := c.nextPos
-      let (c1, vres) := checkExpr c0 value
-      let c2 := match vres with
-        | some (.int, _) | none => c1
-        | _ => c1.err .C0100
-      let c3 := match target with
-        | .var x =>
-            match c2.lookup x with
-            | none => c2.err .C0101
-            | some b =>
-                if b.moved then c2.err .C0201
-                else if c2.inTask && c2.outerNames.contains x then c2.err .C0401
-                else if b.ty != .buf then c2.err .C0100
-                else if !(b.mutable && b.writable) then c2.err .C0103
-                else c2.addAct x p true
-        | _ => c2.err .C0100
-      (c3, some (.unit, none))
-  | .clear target =>
-      let (p, c0) := c.nextPos
-      let c1 := match target with
-        | .var x =>
-            match c0.lookup x with
-            | none => c0.err .C0101
-            | some b =>
-                if b.moved then c0.err .C0201
-                else if c0.inTask && c0.outerNames.contains x then c0.err .C0401
-                else if b.ty != .buf then c0.err .C0100
-                else if !(b.mutable && b.writable) then c0.err .C0103
-                else c0.addAct x p true
-        | _ => c0.err .C0100
-      (c1, some (.unit, none))
-  | .view target =>
-      let (p, c0) := c.nextPos
-      match target with
-      | .var x =>
-          match c0.lookup x with
-          | none => (c0.err .C0101, none)
-          | some b =>
-              if b.moved then (c0.err .C0201, none)
-              else if b.ty != .buf then (c0.err .C0100, none)
-              else
-                let c1 := c0.addAct x p false
-                (c1, some (.view, some (x, false)))
-      | _ => (c0.err .C0104, none)
-  | .mview target =>
-      let (p, c0) := c.nextPos
-      match target with
-      | .var x =>
-          match c0.lookup x with
-          | none => (c0.err .C0101, none)
-          | some b =>
-              if b.moved then (c0.err .C0201, none)
-              else if c0.inTask && c0.outerNames.contains x then (c0.err .C0401, none)
-              else if b.ty != .buf then (c0.err .C0100, none)
-              else if !(b.mutable && b.writable) then (c0.err .C0103, none)
-              else
-                let c1 := c0.addAct x p true
-                (c1, some (.mview, some (x, true)))
-      | _ => (c0.err .C0104, none)
-  | .move target =>
-      let (p, c0) := c.nextPos
-      match target with
-      | .var x =>
-          match c0.lookup x with
-          | none => (c0.err .C0101, none)
-          | some b =>
-              if b.moved then (c0.err .C0201, none)
-              else if c0.inTask && c0.outerNames.contains x then (c0.err .C0401, none)
-              else if b.ty != .buf then (c0.err .C0104, none)
-              else if !b.owns then (c0.err .C0104, none)
-              else
-                let c1 := (c0.setBind x { b with moved := true }).addAct x p true
-                (c1, some (.buf, none))
-      | _ => (c0.err .C0104, none)
-  | .call name args =>
-      let (p, c0) := c.nextPos
-      match c0.prog.findFunc name with
-      | none => (c0.err .C0101, none)
-      | some f =>
-          if f.params.length != args.length then (c0.err .C0102, some (f.ret, none))
-          else
-            let (c1, fromOwner) := checkArgs c0 f.params args f.fromParam p
-            let li := if f.ret == .view || f.ret == .mview then
-              fromOwner.map (fun o => (o, f.ret == .mview))
-            else none
-            (c1, some (f.ret, li))
-  | .tasks limit spawns =>
-      let c0 := match limit with
-        | some n => if n ≤ 0 then c.err .C0402 else c
-        | none => c
-      let outer := c0.env.map Prod.fst
-      let (c1, _) := checkSpawns { c0 with inTask := true, outerNames := outer } spawns
-      let joinPos := c1.pos
-      let c2 := spawns.foldl (init := { c1 with inTask := c0.inTask, outerNames := c0.outerNames })
-        (fun acc sp =>
-          (freeVars sp).foldl (init := acc) (fun a v => a.noteUse v joinPos))
-      (c2, some (.int, none))
 where
-  checkDo (c : Ctx) : List Expr → Ctx × Option (Ty × Option (String × Bool))
-    | [] => (c, some (.unit, none))
-    | [x] => checkExpr c x
-    | x :: rest =>
-        let (c1, _) := checkExpr c x
-        checkDo c1 rest
-  checkArgs (c : Ctx) (ps : List Param) (as : List Expr)
-      (fromParam : Option String) (callPos : Nat) : Ctx × Option String :=
-    match ps, as with
-    | [], [] => (c, none)
-    | p :: prest, a :: arest =>
-        let (c1, found) :=
-          match p.mode with
-          | .read =>
-              let (ca, ares) := checkExpr c a
-              let ca' := match a, ares with
-                | .var x, some (.buf, _) =>
-                    if fromParam == some p.name then ca.noteUse x callPos else ca.addAct x callPos false
-                | .var x, some (.view, _) | .var x, some (.mview, _) => ca.noteUse x callPos
-                | _, _ => ca
-              let ca'' := match ares with
-                | some (t, _) =>
-                    if t == p.ty || (p.ty == Ty.view && t == Ty.mview) then ca' else ca'.err .C0100
-                | none => ca'
-              let srcOwner := if fromParam == some p.name then
-                match a with
-                | .var x =>
-                    match ca''.lookup x with
-                    | some b => b.loanTarget.orElse (fun _ => some x)
-                    | none => some x
-                | _ => none
-              else none
-              (ca'', srcOwner)
-          | .mut =>
-              match a with
-              | .var x =>
-                  match c.lookup x with
-                  | none => (c.err .C0101, none)
-                  | some b =>
-                      if b.moved then (c.err .C0201, none)
-                      else if c.inTask && c.outerNames.contains x then (c.err .C0401, none)
-                      else if b.ty != p.ty then (c.err .C0100, none)
-                      else if !(b.mutable && b.writable) then (c.err .C0103, none)
-                      else ((c.noteUse x callPos).addAct x callPos true, if fromParam == some p.name then some x else none)
-              | _ => (c.err .C0103, none)
-          | .take =>
-              let (ca, ares) := checkExpr c a
-              let ca' := match a, ares with
-                | .move _, some (.buf, _) => ca
-                | _, some (.buf, _) =>
-                    match a with
-                    | .bufNew | .call _ _ => ca
-                    | _ => ca.err .C0104
-                | _, some (t, _) => if t == p.ty then ca else ca.err .C0100
-                | _, none => ca
-              (ca', none)
-        let (c2, foundRest) := checkArgs c1 prest arest fromParam callPos
-        (c2, found.orElse (fun _ => foundRest))
-    | _, _ => (c.err .C0102, none)
-  checkSpawns (c : Ctx) : List Expr → Ctx × Unit
-    | [] => (c, ())
-    | sp :: rest =>
-        -- Check outer `MView` capture (C0401)
-        let c0 := (freeVars sp).foldl (init := c) (fun acc v =>
-          match acc.lookup v with
-          | some b => if b.ty == .mview && acc.outerNames.contains v then acc.err .C0401 else acc
-          | none => acc)
-        let (c1, res) := checkExpr c0 sp
-        let c2 := match res with
-          | some (.int, _) | none => c1
+  goLast : List Expr → Bool
+    | [] => false
+    | [last] => producesOwned prog last
+    | _ :: rest => goLast rest
+
+def exprSize : Expr → Nat
+  | .doE es => 1 + goList es
+  | .letE _ _ init body => 1 + exprSize init + exprSize body
+  | .ifE c t e => 1 + exprSize c + exprSize t + exprSize e
+  | .assertE c => 1 + exprSize c
+  | .bin _ l r => 1 + exprSize l + exprSize r
+  | .len t => 1 + exprSize t
+  | .get t i => 1 + exprSize t + exprSize i
+  | .set t i v => 1 + exprSize t + exprSize i + exprSize v
+  | .push t v => 1 + exprSize t + exprSize v
+  | .clear t => 1 + exprSize t
+  | .view t => 1 + exprSize t
+  | .mview t => 1 + exprSize t
+  | .move t => 1 + exprSize t
+  | .call _ args => 1 + goList args
+  | .tasks _ spawns => 1 + goList spawns
+  | _ => 1
+where
+  goList : List Expr → Nat
+    | [] => 0
+    | e :: rest => exprSize e + goList rest
+
+def isCallRetView (prog : Program) : Expr → Option Func
+  | .call name _ =>
+      match prog.findFunc name with
+      | some f => if f.ret == .view then some f else none
+      | none => none
+  | _ => none
+
+/-- Compute list of parameter names for a function. -/
+def paramIndex (ps : List Param) (name : String) : Option Nat :=
+  let rec go (i : Nat) : List Param → Option Nat
+    | [] => none
+    | p :: rest => if p.name == name then some i else go (i + 1) rest
+  go 0 ps
+
+/-- Resolve a `Var` expression to its active `Binding` (without mutating context). -/
+def argVarBinding (c : Ctx) : Expr → Option Binding
+  | .var x => c.lookup x
+  | _ => none
+
+/-- Exact `core_check.py` type/ownership/loan checker over an `Expr`.
+    Returns `(updatedCtx, inferredTy, exprStartPos, exprMaxPos, optResolvedVarBid)`.
+    Note: `scopes` is restored on leaving `letE`, while `bindings`, `uses`,
+    `loans`, `events`, and `errors` accumulate path-insensitively — matching
+    `core_check.py` verbatim! -/
+private def checkDoHelper (go : Ctx → Nat → Bool → Bool → Expr → Ctx × Option Ty × Nat × Nat × Option Binding)
+    (c : Ctx) (depth : Nat) (consuming : Bool) (es : List Expr) (maxAcc : Nat) :
+    Ctx × Option Ty × Nat :=
+  match es with
+  | [] => (c, none, maxAcc)
+  | [last] =>
+      let (c1, ty, _, m, _) := go c depth consuming false last
+      (c1, ty, max maxAcc m)
+  | x :: rest =>
+      let (c1, ty, _, m, _) := go c depth false false x
+      let c2 := match ty with
+        | some .buf | some .view | some .mview => c1.err .C0104
+        | _ => c1
+      checkDoHelper go c2 depth consuming rest (max maxAcc m)
+
+private def checkMutTargetHelper (c : Ctx) (opNid depth : Nat) (target : Expr) :
+    Ctx × Option Binding × Nat :=
+  match target with
+  | .var x =>
+      let (tnid, c1) := c.bumpPos
+      match c1.lookup x with
+      | none => (c1.err .C0101, none, tnid)
+      | some b =>
+          let c2 := c1.noteUse b.bid tnid
+          if b.ty != .buf then (c2.err .C0100, none, tnid)
+          else if b.depth < depth then (c2.err .C0401, none, tnid)
+          else if !(b.mutable && b.writable) then (c2.err .C0103, none, tnid)
+          else (c2, some b, tnid)
+  | _ => (c.err .C0104, none, opNid)
+
+private def checkSetHelper (go : Ctx → Nat → Bool → Bool → Expr → Ctx × Option Ty × Nat × Nat × Option Binding)
+    (c : Ctx) (setNid depth : Nat) (target index value : Expr) :
+    Ctx × Option Ty × Nat × Nat × Option Binding :=
+  match target with
+  | .var x =>
+      let (tnid, c1) := c.bumpPos
+      match c1.lookup x with
+      | none => (c1.err .C0101, none, setNid, tnid, none)
+      | some b =>
+          let c2 := c1.noteUse b.bid tnid
+          let (c3, ity, _, im, _) := go c2 depth false false index
+          let c4 := match ity with
+            | some .int | none => c3
+            | _ => c3.err .C0100
+          let (c5, vty, _, vm, _) := go c4 depth false false value
+          let c6 := match vty with
+            | some .int | none => c5
+            | _ => c5.err .C0100
+          let maxP := max setNid (max tnid (max im vm))
+          if b.depth < depth then (c6.err .C0401, none, setNid, maxP, none)
+          else
+            match b.ty with
+            | .buf =>
+                if !(b.mutable && b.writable) then (c6.err .C0103, none, setNid, maxP, none)
+                else (c6.addEvent setNid .mutate b.bid, some .unit, setNid, maxP, none)
+            | .mview =>
+                if !b.mutable then (c6.err .C0103, none, setNid, maxP, none)
+                else
+                  match b.holderOwnerBid with
+                  | none => (c6.err .C0104, none, setNid, maxP, none)
+                  | some ownerBid =>
+                      let c7 := c6.noteUse b.bid maxP
+                      let c8 := c7.addEvent setNid .mutate ownerBid (some b.bid)
+                      (c8, some .unit, setNid, maxP, none)
+            | _ => (c6.err .C0100, some .unit, setNid, maxP, none)
+  | _ => (c.err .C0104, none, setNid, setNid, none)
+
+private def checkUnknownArgsHelper (go : Ctx → Nat → Bool → Bool → Expr → Ctx × Option Ty × Nat × Nat × Option Binding)
+    (c : Ctx) (depth : Nat) (args : List Expr) (maxAcc : Nat) : Ctx × Nat :=
+  match args with
+  | [] => (c, maxAcc)
+  | a :: rest =>
+      let (c1, _, _, m, _) := go c depth false false a
+      checkUnknownArgsHelper go c1 depth rest (max maxAcc m)
+
+private def checkArgsHelper (go : Ctx → Nat → Bool → Bool → Expr → Ctx × Option Ty × Nat × Nat × Option Binding)
+    (c : Ctx) (depth : Nat) (ps : List Param) (as : List Expr) (maxAcc : Nat)
+    (borrows : List (Nat × EventKind × Nat)) (viewUses : List Nat) :
+    Ctx × Nat × List (Nat × EventKind × Nat) × List Nat :=
+  match ps, as with
+  | [], [] => (c, maxAcc, borrows, viewUses)
+  | p :: prest, a :: arest =>
+      match p.mode with
+      | .read =>
+          if p.ty == .buf then
+            let c0 := match a with | .var _ => c | _ => c.err .C0104
+            let (c1, ty, ap, am, ab) := go c0 depth false false a
+            let c2 := match ty with | some .buf | none => c1 | _ => c1.err .C0100
+            let bs' := match a, ab with
+              | .var _, some b => (ap, EventKind.sharedBorrow, b.bid) :: borrows
+              | _, _ => borrows
+            checkArgsHelper go c2 depth prest arest (max maxAcc am) bs' viewUses
+          else
+            let (c1, ty, _, am, ab) := go c depth false false a
+            let c2 := match ty with
+              | some t => if t == p.ty then c1 else c1.err .C0100
+              | none => c1
+            let c3 := match p.ty, a with
+              | .view, .var _ => c2
+              | .view, _ => c2.err .C0104
+              | _, _ => c2
+            let vu' := match p.ty, a, ab with
+              | .view, .var _, some b => b.bid :: viewUses
+              | _, _, _ => viewUses
+            checkArgsHelper go c3 depth prest arest (max maxAcc am) borrows vu'
+      | .mut =>
+          match a with
+          | .var x =>
+              let (anid, c0) := c.bumpPos
+              match c0.lookup x with
+              | none => checkArgsHelper go (c0.err .C0101) depth prest arest (max maxAcc anid) borrows viewUses
+              | some b =>
+                  let c1 := c0.noteUse b.bid anid
+                  let c2 := if b.ty != .buf then c1.err .C0100 else c1
+                  let c3 := if b.depth < depth then c2.err .C0401 else c2
+                  let c4 := if !(b.mutable && b.writable) then c3.err .C0103 else c3
+                  checkArgsHelper go c4 depth prest arest (max maxAcc anid)
+                    ((anid, EventKind.mutBorrow, b.bid) :: borrows) viewUses
+          | _ => checkArgsHelper go (c.err .C0104) depth prest arest maxAcc borrows viewUses
+      | .take =>
+          let (c1, ty, _, am, _) := go c depth true false a
+          let c2 := match a with
+            | .var _ => c1.err .C0104
+            | .move _ => c1
+            | .call _ _ | .bufNew => c1
+            | _ => c1.err .C0104
+          let c3 := match ty with
+            | some t => if t == .buf then c2 else c2.err .C0100
+            | none => c2
+          checkArgsHelper go c3 depth prest arest (max maxAcc am) borrows viewUses
+  | _, _ => (c.err .C0102, maxAcc, borrows, viewUses)
+
+private def checkCallHelper (go : Ctx → Nat → Bool → Bool → Expr → Ctx × Option Ty × Nat × Nat × Option Binding)
+    (c : Ctx) (callNid depth : Nat) (loanInit : Bool) (name : String) (args : List Expr) :
+    Ctx × Option Ty × Nat × Nat × Option Binding :=
+  match c.prog.findFunc name with
+  | none =>
+      let (c1, maxP) := checkUnknownArgsHelper go c depth args callNid
+      (c1.err .C0101, none, callNid, maxP, none)
+  | some f =>
+      if args.length != f.params.length then
+        (c.err .C0102, none, callNid, callNid, none)
+      else
+        let c0 := if f.ret == .view && !loanInit then c.err .C0104 else c
+        let (c1, maxP, callBorrows, viewUses) := checkArgsHelper go c0 depth f.params args callNid [] []
+        let c2 := callBorrows.foldl (init := c1) (fun acc (pos, kind, obid) =>
+          acc.addEvent pos kind obid none (some maxP))
+        let c3 := viewUses.foldl (init := c2) (fun acc bid => acc.noteUse bid maxP)
+        (c3, some f.ret, callNid, maxP, none)
+
+private def finishGeneralLetHelper (go : Ctx → Nat → Bool → Bool → Expr → Ctx × Option Ty × Nat × Nat × Option Binding)
+    (c1 : Ctx) (letNid depth : Nat) (consuming : Bool)
+    (x : String) (mutFlag : Bool) (init body : Expr)
+    (savedScopes : List (String × Binding))
+    (ty : Option Ty) (im : Nat) (initBind : Option Binding) :
+    Ctx × Option Ty × Nat × Nat × Option Binding :=
+  match ty with
+  | none => (c1, none, letNid, max letNid im, none)
+  | some .buf =>
+      if !producesOwned c1.prog init then (c1.err .C0104, none, letNid, max letNid im, none)
+      else
+        let (nbid, c2) := c1.allocBid
+        let nb : Binding := {
+          bid := nbid, name := x, ty := .buf, mutable := mutFlag,
+          owned := true, writable := mutFlag, depth := depth
+        }
+        let (c3, bty, _, bm, _) := go (c2.pushBinding nb) depth consuming false body
+        ({ c3 with scopes := savedScopes }, bty, letNid, max letNid (max im bm), none)
+  | some .int | some .boolean | some .unit =>
+      let t := ty.getD .unit
+      let (nbid, c2) := c1.allocBid
+      let nb : Binding := {
+        bid := nbid, name := x, ty := t, mutable := mutFlag,
+        owned := false, writable := false, depth := depth
+      }
+      let (c3, bty, _, bm, _) := go (c2.pushBinding nb) depth consuming false body
+      ({ c3 with scopes := savedScopes }, bty, letNid, max letNid (max im bm), none)
+  | some .view =>
+      match init, initBind with
+      | .var _, some src =>
+          match src.holderOwnerBid with
+          | none => (c1.err .C0104, none, letNid, max letNid im, none)
+          | some ownerBid =>
+              let (nbid, c2) := c1.allocBid
+              let nb : Binding := {
+                bid := nbid, name := x, ty := .view, mutable := mutFlag,
+                owned := false, writable := false, depth := depth,
+                holderOwnerBid := some ownerBid, holderLoanExcl := false
+              }
+              let c3 := (c2.pushBinding nb).addLoan ownerBid nbid false letNid
+              let (c4, bty, _, bm, _) := go c3 depth consuming false body
+              ({ c4 with scopes := savedScopes }, bty, letNid, max letNid (max im bm), none)
+      | _, _ => (c1.err .C0104, none, letNid, max letNid im, none)
+  | some .mview => (c1.err .C0104, none, letNid, max letNid im, none)
+
+private def checkGeneralLetHelper (go : Ctx → Nat → Bool → Bool → Expr → Ctx × Option Ty × Nat × Nat × Option Binding)
+    (c : Ctx) (letNid depth : Nat) (consuming : Bool)
+    (x : String) (mutFlag : Bool) (init body : Expr)
+    (savedScopes : List (String × Binding)) :
+    Ctx × Option Ty × Nat × Nat × Option Binding :=
+  let (c1, ty, _, im, initBind) := go c depth true false init
+  match init, initBind with
+  | .var _, some sb =>
+      if sb.ty == .buf then (c1.err .C0104, none, letNid, max letNid im, none)
+      else finishGeneralLetHelper go c1 letNid depth consuming x mutFlag init body savedScopes ty im initBind
+  | _, _ =>
+      finishGeneralLetHelper go c1 letNid depth consuming x mutFlag init body savedScopes ty im initBind
+
+private def checkViewCallLetHelper (go : Ctx → Nat → Bool → Bool → Expr → Ctx × Option Ty × Nat × Nat × Option Binding)
+    (c : Ctx) (letNid depth : Nat) (consuming : Bool)
+    (x : String) (mutFlag : Bool) (sig : Func) (fname : String) (args : List Expr)
+    (body : Expr) (savedScopes : List (String × Binding)) :
+    Ctx × Option Ty × Nat × Nat × Option Binding :=
+  match sig.fromParam with
+  | none => (c.err .C0203, none, letNid, letNid, none)
+  | some fp =>
+      match paramIndex sig.params fp with
+      | none => (c.err .C0203, none, letNid, letNid, none)
+      | some idx =>
+          match args[idx]? with
+          | some (.var _) =>
+              let (callNid, c0) := c.bumpPos
+              let (c1, cty, _, cm, _) := checkCallHelper go c0 callNid depth true fname args
+              let c2 := match cty with
+                | some .view | none => c1
+                | _ => c1.err .C0100
+              match args[idx]? with
+              | some (.var argName) =>
+                  match c2.lookup argName with
+                  | none => (c2, none, letNid, max letNid cm, none)
+                  | some owner =>
+                      match owner.ty with
+                      | .buf =>
+                          let c3 := if owner.depth < depth then c2.err .C0401 else c2
+                          let (nbid, c4) := c3.allocBid
+                          let nb : Binding := {
+                            bid := nbid, name := x, ty := .view, mutable := mutFlag,
+                            owned := false, writable := false, depth := depth,
+                            holderOwnerBid := some owner.bid, holderLoanExcl := false
+                          }
+                          let c5 := (c4.pushBinding nb).addLoan owner.bid nbid false letNid
+                          let (c6, bty, _, bm, _) := go c5 depth consuming false body
+                          ({ c6 with scopes := savedScopes }, bty, letNid, max letNid (max cm bm), none)
+                      | .view =>
+                          match owner.holderOwnerBid with
+                          | none => (c2.err .C0203, none, letNid, max letNid cm, none)
+                          | some rootBid =>
+                              let (nbid, c3) := c2.allocBid
+                              let nb : Binding := {
+                                bid := nbid, name := x, ty := .view, mutable := mutFlag,
+                                owned := false, writable := false, depth := depth,
+                                holderOwnerBid := some rootBid, holderLoanExcl := false
+                              }
+                              let c4 := (c3.pushBinding nb).addLoan rootBid nbid false letNid
+                              let (c5, bty, _, bm, _) := go c4 depth consuming false body
+                              ({ c5 with scopes := savedScopes }, bty, letNid, max letNid (max cm bm), none)
+                      | _ => (c2.err .C0203, none, letNid, max letNid cm, none)
+              | _ => (c2.err .C0203, none, letNid, max letNid cm, none)
+          | _ => (c.err .C0203, none, letNid, letNid, none)
+
+private def checkLetHelper (go : Ctx → Nat → Bool → Bool → Expr → Ctx × Option Ty × Nat × Nat × Option Binding)
+    (c : Ctx) (letNid depth : Nat) (consuming : Bool)
+    (x : String) (mutFlag : Bool) (init body : Expr) :
+    Ctx × Option Ty × Nat × Nat × Option Binding :=
+  let savedScopes := c.scopes
+  match init with
+  | .view target =>
+      let (_, c1) := c.bumpPos
+      match target with
+      | .var o =>
+          let (onid, c2) := c1.bumpPos
+          match c2.lookup o with
+          | none => (c2.err .C0101, none, letNid, onid, none)
+          | some b =>
+              let c3 := c2.noteUse b.bid onid
+              let c4 := if b.ty != .buf then c3.err .C0100 else c3
+              let (nbid, c5) := c4.allocBid
+              let nb : Binding := {
+                bid := nbid, name := x, ty := .view, mutable := mutFlag,
+                owned := false, writable := false, depth := depth,
+                holderOwnerBid := some b.bid, holderLoanExcl := false
+              }
+              let c6 := (c5.pushBinding nb).addLoan b.bid nbid false letNid
+              let c7 := c6.addEvent letNid .sharedBorrow b.bid
+              let (c8, bty, _, bm, _) := go c7 depth consuming false body
+              ({ c8 with scopes := savedScopes }, bty, letNid, max letNid (max onid bm), none)
+      | _ => (c1.err .C0104, none, letNid, letNid, none)
+  | .mview target =>
+      let (_, c1) := c.bumpPos
+      match target with
+      | .var o =>
+          let (onid, c2) := c1.bumpPos
+          match c2.lookup o with
+          | none => (c2.err .C0101, none, letNid, onid, none)
+          | some b =>
+              let c3 := c2.noteUse b.bid onid
+              let c4 := if b.ty != .buf then c3.err .C0100 else c3
+              let c5 := if !(b.mutable && b.writable) then c4.err .C0103 else c4
+              let c6 := if b.depth < depth then c5.err .C0401 else c5
+              let c7 := if !mutFlag then c6.err .C0103 else c6
+              let (nbid, c8) := c7.allocBid
+              let nb : Binding := {
+                bid := nbid, name := x, ty := .mview, mutable := mutFlag,
+                owned := false, writable := false, depth := depth,
+                holderOwnerBid := some b.bid, holderLoanExcl := true
+              }
+              let c9 := (c8.pushBinding nb).addLoan b.bid nbid true letNid
+              let c10 := c9.addEvent letNid .mutBorrow b.bid (some nbid)
+              let (c11, bty, _, bm, _) := go c10 depth consuming false body
+              ({ c11 with scopes := savedScopes }, bty, letNid, max letNid (max onid bm), none)
+      | _ => (c1.err .C0104, none, letNid, letNid, none)
+  | .call fname args =>
+      match c.prog.findFunc fname with
+      | some sig =>
+          if sig.ret == .view then
+            checkViewCallLetHelper go c letNid depth consuming x mutFlag sig fname args body savedScopes
+          else
+            checkGeneralLetHelper go c letNid depth consuming x mutFlag init body savedScopes
+      | none => checkGeneralLetHelper go c letNid depth consuming x mutFlag init body savedScopes
+  | .move _ =>
+      let (c1, ty, _, im, _) := go c depth true false init
+      let c2 := match ty with
+        | some .buf | none => c1
+        | _ => c1.err .C0100
+      match ty with
+      | some .buf =>
+          let (nbid, c3) := c2.allocBid
+          let nb : Binding := {
+            bid := nbid, name := x, ty := .buf, mutable := mutFlag,
+            owned := true, writable := mutFlag, depth := depth
+          }
+          let (c4, bty, _, bm, _) := go (c3.pushBinding nb) depth consuming false body
+          ({ c4 with scopes := savedScopes }, bty, letNid, max letNid (max im bm), none)
+      | _ => (c2, none, letNid, max letNid im, none)
+  | _ => checkGeneralLetHelper go c letNid depth consuming x mutFlag init body savedScopes
+
+private def checkSpawnsHelper (go : Ctx → Nat → Bool → Bool → Expr → Ctx × Option Ty × Nat × Nat × Option Binding)
+    (c : Ctx) (depth : Nat) (spawns : List Expr) (maxAcc : Nat) : Ctx × Nat :=
+  match spawns with
+  | [] => (c, maxAcc)
+  | sp :: rest =>
+      let (c1, ty, _, sm, _) := go c (depth + 1) false false sp
+      let c2 := match ty with
+        | some .int | none => c1
+        | _ => c1.err .C0100
+      checkSpawnsHelper go c2 depth rest (max maxAcc sm)
+
+def checkExprFuel : Nat → Ctx → Nat → Bool → Bool → Expr →
+    Ctx × Option Ty × Nat × Nat × Option Binding
+  | 0, c, _, _, _, _ => (c.err .C0100, none, c.nextPos, c.nextPos, none)
+  | fuel + 1, c, depth, consuming, loanInit, e =>
+    let go := checkExprFuel fuel
+    let (nid, c0) := c.bumpPos
+    match e with
+    | .intLit _ => (c0, some .int, nid, nid, none)
+    | .boolLit _ => (c0, some .boolean, nid, nid, none)
+    | .clock => (c0, some .int, nid, nid, none)
+    | .bufNew => (c0, some .buf, nid, nid, none)
+    | .var x =>
+        match c0.lookup x with
+        | none => (c0.err .C0101, none, nid, nid, none)
+        | some b =>
+            let c1 := c0.noteUse b.bid nid
+            let c2 := if b.depth < depth && b.ty == .mview then c1.err .C0401 else c1
+            (c2, some b.ty, nid, nid, some b)
+    | .doE es =>
+        match es with
+        | [] => (c0.err .C0100, none, nid, nid, none)
+        | _ =>
+            let (c1, lastTy, maxP) := checkDoHelper go c0 depth consuming es nid
+            (c1, lastTy, nid, maxP, none)
+    | .letE x mutFlag init body => checkLetHelper go c0 nid depth consuming x mutFlag init body
+    | .ifE cond t e' =>
+        let (c1, cty, _, cm, _) := go c0 depth false false cond
+        let c2 := match cty with
+          | some .boolean | none => c1
           | _ => c1.err .C0100
-        checkSpawns c2 rest
+        let (c3, tty, _, tm, _) := go c2 depth consuming false t
+        let (c4, ety, _, em, _) := go c3 depth consuming false e'
+        let maxP := max nid (max cm (max tm em))
+        match tty, ety with
+        | some tt, some et =>
+            if tt != et then (c4.err .C0100, none, nid, maxP, none)
+            else (c4, some tt, nid, maxP, none)
+        | some tt, none => (c4, some tt, nid, maxP, none)
+        | none, ety' => (c4, ety', nid, maxP, none)
+    | .assertE cond =>
+        let (c1, cty, _, cm, _) := go c0 depth false false cond
+        let c2 := match cty with
+          | some .boolean | none => c1
+          | _ => c1.err .C0100
+        (c2, some .unit, nid, max nid cm, none)
+    | .bin op l r =>
+        let (c1, lty, _, lm, _) := go c0 depth false false l
+        let (c2, rty, _, rm, _) := go c1 depth false false r
+        let c3 := match lty with
+          | some .int | none => c2
+          | _ => c2.err .C0100
+        let c4 := match rty with
+          | some .int | none => c3
+          | _ => c3.err .C0100
+        let rt := match op with
+          | .eq | .lt | .le => Ty.boolean
+          | _ => Ty.int
+        (c4, some rt, nid, max nid (max lm rm), none)
+    | .len target =>
+        let (c1, tty, _, tm, tb) := go c0 depth false false target
+        let maxP := max nid tm
+        let c2 := match tty with
+          | some .buf | some .view | some .mview | none => c1
+          | _ => c1.err .C0100
+        let c3 := match target, tb with
+          | .var _, some b =>
+              if b.ty == .buf then c2.addEvent nid .read b.bid
+              else if b.ty == .mview then c2.noteUse b.bid maxP
+              else c2
+          | _, _ => c2
+        (c3, some .int, nid, maxP, none)
+    | .get target index =>
+        let (c1, tty, _, tm, tb) := go c0 depth false false target
+        let c2 := match tty with
+          | some .buf | some .view | some .mview | none => c1
+          | _ => c1.err .C0100
+        let (c3, ity, _, im, _) := go c2 depth false false index
+        let c4 := match ity with
+          | some .int | none => c3
+          | _ => c3.err .C0100
+        let maxP := max nid (max tm im)
+        let c5 := match target, tb with
+          | .var _, some b =>
+              if b.ty == .buf then c4.addEvent nid .read b.bid
+              else if b.ty == .mview then c4.noteUse b.bid maxP
+              else c4
+          | _, _ => c4
+        (c5, some .int, nid, maxP, none)
+    | .set target index value => checkSetHelper go c0 nid depth target index value
+    | .push target value =>
+        let (c1, ob, tm) := checkMutTargetHelper c0 nid depth target
+        let c2 := match ob with
+          | some b => c1.addEvent nid .mutate b.bid
+          | none => c1
+        let (c3, vty, _, vm, _) := go c2 depth false false value
+        let c4 := match vty with
+          | some .int | none => c3
+          | _ => c3.err .C0100
+        (c4, some .unit, nid, max nid (max tm vm), none)
+    | .clear target =>
+        let (c1, ob, tm) := checkMutTargetHelper c0 nid depth target
+        let c2 := match ob with
+          | some b => c1.addEvent nid .mutate b.bid
+          | none => c1
+        (c2, some .unit, nid, max nid tm, none)
+    | .view _ => (c0.err .C0104, some .view, nid, nid, none)
+    | .mview _ => (c0.err .C0104, some .mview, nid, nid, none)
+    | .move target =>
+        let c1 := if !consuming then c0.err .C0104 else c0
+        match target with
+        | .var x =>
+            let (tnid, c2) := c1.bumpPos
+            match c2.lookup x with
+            | none => (c2.err .C0101, none, nid, tnid, none)
+            | some b =>
+                let c3 := c2.noteUse b.bid tnid
+                if b.ty != .buf then (c3.err .C0104, none, nid, tnid, none)
+                else if !b.owned then (c3.err .C0104, none, nid, tnid, none)
+                else
+                  let c4 := if b.depth < depth then c3.err .C0401 else c3
+                  let c5 := c4.addEvent tnid .move b.bid
+                  (c5, some .buf, nid, tnid, none)
+        | _ => (c1.err .C0104, none, nid, nid, none)
+    | .call name args => checkCallHelper go c0 nid depth loanInit name args
+    | .tasks limit spawns =>
+        let c1 := match limit with
+          | some n => if n < 1 then c0.err .C0402 else c0
+          | none => c0
+        let (c2, maxP) := checkSpawnsHelper go c1 depth spawns nid
+        (c2, some .int, nid, maxP, none)
 
-/-- Validate loan exclusivity and owner actions across source-order intervals (R3/R4). -/
-def checkLoans (c : Ctx) : List DiagCode :=
-  let intervals : List LoanInterval := c.loans.filterMap (fun (h, o, excl, st) =>
-    match (c.uses.find? (fun p => p.1 == h)).map Prod.snd with
-    | none => none
-    | some stop =>
-        if stop ≥ st then some { owner := o, holder := h, exclusive := excl, start := st, stop := stop }
-        else none)
-  let rec pairErrs : List LoanInterval → List DiagCode
-    | [] => []
-    | a :: rest =>
-        let hits := rest.filterMap (fun b =>
-          if a.owner == b.owner && a.holder != b.holder &&
-             (a.exclusive || b.exclusive) && a.overlaps b then
-            some DiagCode.C0202
-          else none)
-        hits ++ pairErrs rest
-  let actErrs := c.acts.filterMap (fun act =>
-    if intervals.any (fun l =>
-        l.owner == act.owner && l.activeAt act.pos &&
-        (act.isWrite || l.exclusive) &&
-        (act.holder != some l.holder)) then
-      some DiagCode.C0202
-    else none)
-  pairErrs intervals ++ actErrs
+def checkExpr (c : Ctx) (depth : Nat) (consuming : Bool) (loanInit : Bool) (e : Expr) :
+    Ctx × Option Ty × Nat × Nat × Option Binding :=
+  checkExprFuel (exprSize e * 2 + 16) c depth consuming loanInit e
 
-/-- Check return-view escape contract (R3: C0203). -/
-def checkReturnView (f : Func) (res : Option (Ty × Option (String × Bool))) : List DiagCode :=
-  if !isViewTy f.ret then []
-  else
-    match f.fromParam, res with
-    | none, _ => [.C0203]
-    | some fp, some (_, some (target, _)) =>
-        if target == fp then [] else [.C0203]
-    | some _, _ => [.C0203]
+-- ---------------------------------------------------------------------------
+-- Post checks (matches core_check.py:818-917 verbatim!)
 
-/-- Check one function completely. -/
-def checkFunc (prog : Program) (effMap : List (String × List Effect)) (f : Func) : List DiagCode :=
-  let env := f.params.map (fun p =>
-    let isOwned := p.mode == .take && p.ty == .buf
-    let isWritable := (p.mode == .mut || p.mode == .take) && p.ty == .buf
-    let isReadBuf := p.mode == .read && p.ty == .buf
-    (p.name, {
-      ty := p.ty
-      mutable := p.mode == .mut || p.mode == .take
-      owns := isOwned
-      writable := isWritable
-      isParam := true
-      isReadBufParam := isReadBuf
-      moved := false
-      loanTarget := if p.ty == Ty.view || p.ty == Ty.mview then some p.name else none
-      loanExclusive := p.ty == Ty.mview
-    }))
-  let (cEnd, res) := checkExpr { prog := prog, env := env } f.body
-  let retTypeErr := match res with
-    | some (t, _) => if t == f.ret || (f.ret == .view && t == .mview) then [] else [.C0100]
+def postChecks (c : Ctx) : List DiagCode :=
+  -- 1. Use after move (strictly later `usePos > movePos` for same `bid`).
+  let uamErrs := c.bindings.flatMap (fun b =>
+    let moves := c.events.filterMap (fun ev =>
+      if ev.kind == .move && ev.ownerBid == b.bid then some ev.pos else none)
+    match moves.foldl (init := none) (fun acc p =>
+      match acc with | none => some p | some m => some (min m p)) with
     | none => []
-  checkFuncEffects effMap f ++ cEnd.errors.reverse ++ checkLoans cEnd ++
-    checkReturnView f res ++ retTypeErr
+    | some firstMove =>
+        let lateUses := c.uses.filter (fun (ub, up) => ub == b.bid && firstMove < up)
+        if lateUses.isEmpty then [] else [DiagCode.C0201])
+  -- 2. Call-borrow conflicts with sibling/nested accesses on the same `bid`.
+  let callAliasErrs := c.events.flatMap (fun loan =>
+    match loan.endPos with
+    | none => []
+    | some lend =>
+        if c.events.any (fun access =>
+          access.evId != loan.evId &&
+          access.ownerBid == loan.ownerBid &&
+          loan.pos ≤ access.pos && access.pos ≤ lend &&
+          (loan.kind == .mutBorrow ||
+           access.kind == .mutBorrow || access.kind == .mutate || access.kind == .move))
+        then [DiagCode.C0202]
+        else [])
+  -- 3. Loan exclusivity and move/mutation/read conflicts per owner `bid`.
+  let loanErrs := c.bindings.flatMap (fun b =>
+    let intervals : List (Nat × Nat × Bool × Nat) :=
+      c.loans.filterMap (fun l =>
+        if l.ownerBid != b.bid then none
+        else
+          let maxUse := c.uses.foldl (init := none) (fun acc (ub, up) =>
+            if ub == l.holderBid then
+              match acc with | none => some up | some m => some (max m up)
+            else acc)
+          match maxUse with
+          | none => none
+          | some endP => if endP ≥ l.start then some (l.start, endP, l.exclusive, l.holderBid) else none)
+    let rec pairErrs : List (Nat × Nat × Bool × Nat) → List DiagCode
+      | [] => []
+      | (s1, e1, k1, _) :: rest =>
+          let hits := rest.filterMap (fun (s2, e2, k2, _) =>
+            if s1 ≤ e2 && s2 ≤ e1 && (k1 || k2) then some DiagCode.C0202 else none)
+          hits ++ pairErrs rest
+    let evErrs := c.events.flatMap (fun ev =>
+      if ev.ownerBid != b.bid then []
+      else
+        intervals.flatMap (fun (s, endP, excl, holderBid) =>
+          let callStartConflict :=
+            match ev.endPos with
+            | some evEnd => ev.pos < s && s ≤ evEnd && (ev.kind == .mutBorrow || excl)
+            | none => false
+          let inside := s ≤ ev.pos && ev.pos ≤ endP
+          let insideConflict :=
+            if !inside then false
+            else
+              match ev.kind with
+              | .mutate => ev.excludeHolderBid != some holderBid
+              | .move => true
+              | .mutBorrow => ev.excludeHolderBid != some holderBid
+              | .sharedBorrow => excl
+              | .read => excl
+          if callStartConflict || insideConflict then [DiagCode.C0202] else []))
+    pairErrs intervals ++ evErrs)
+  uamErrs ++ callAliasErrs ++ loanErrs
+
+-- ---------------------------------------------------------------------------
+-- Function & program checking (matches core_check.py:225-307, 941-954)
+
+def checkFunc (prog : Program) (effMap : List (String × List Effect)) (f : Func) : List DiagCode :=
+  let sigRetErr := if f.ret == .mview then [.C0105] else []
+  let sigParamErrs := f.params.flatMap (fun p =>
+    match p.mode with
+    | .read => if p.ty == .mview || p.ty == .unit then [.C0105] else []
+    | .mut | .take => if p.ty != .buf then [.C0105] else [])
+  let fromSigErr :=
+    if f.ret == .view then
+      match f.fromParam with
+      | none => [.C0203]
+      | some fp =>
+          match f.params.find? (fun p => p.name == fp) with
+          | none => [.C0203]
+          | some p => if p.ty != .buf && p.ty != .view then [.C0203] else []
+    else []
+  let probeSigErr :=
+    if f.name == "probe" then
+      (if !f.params.isEmpty then [.C0105] else []) ++
+      (if f.ret != .int then [.C0105] else [])
+    else []
+  -- Bind parameters with unique IDs.
+  let cInit := f.params.foldl (init := ({ prog := prog } : Ctx)) (fun acc p =>
+    let (bid, acc1) := acc.allocBid
+    let owned := p.mode == .take
+    let mutable := p.mode == .mut
+    let writable := p.mode == .mut && p.ty == .buf
+    acc1.pushBinding {
+      bid := bid, name := p.name, ty := p.ty,
+      mutable := mutable, owned := owned, writable := writable, depth := 0
+    })
+  let cBody :=
+    if f.ret == .view then
+      -- Matches core_check.py:265-297: body must be directly `Var` or `View (Var)` of `from` param.
+      match f.fromParam.bind (fun fp => f.params.find? (fun p => p.name == fp)) with
+      | none => cInit
+      | some fp =>
+          match f.body with
+          | .var x =>
+              let (vnid, c1) := cInit.bumpPos
+              match c1.lookup x with
+              | none => c1.err .C0101
+              | some b =>
+                  let c2 := c1.noteUse b.bid vnid
+                  let c3 := if x != fp.name then c2.err .C0203 else c2
+                  if b.ty != .view then c3.err .C0100 else c3
+          | .view (.var x) =>
+              let (_, c1) := cInit.bumpPos
+              let (tnid, c2) := c1.bumpPos
+              let c3 := if x != fp.name then c2.err .C0203 else c2
+              let c4 := match c3.lookup x with
+                | none => c3.err .C0101
+                | some b =>
+                    let c3' := c3.noteUse b.bid tnid
+                    if b.ty != .buf then c3'.err .C0100 else c3'
+              if fp.ty != .buf then c4.err .C0203 else c4
+          | _ => cInit.err .C0203
+    else
+      let (c1, ty, _, _, _) := checkExpr cInit 0 (f.ret == .buf) false f.body
+      let c2 := match ty with
+        | some t => if t == f.ret then c1 else c1.err .C0100
+        | none => c1
+      if f.ret == .buf && ty == some .buf && !producesOwned prog f.body then
+        c2.err .C0104
+      else c2
+  sigRetErr ++ sigParamErrs ++ fromSigErr ++ probeSigErr ++
+    cBody.errors.reverse ++ postChecks cBody ++ checkFuncEffects effMap f
+
+def hasDuplicateName : List String → List Func → Bool
+  | _, [] => false
+  | seen, f :: rest =>
+      if seen.contains f.name then true else hasDuplicateName (f.name :: seen) rest
 
 /-- Check an entire Core Slime program. Returns `[]` iff accepted. -/
 def checkCoreProgram (prog : Program) : List DiagCode :=
-  let effMap := transitiveEffects prog (prog.funcs.length + 1) prog.funcs
-  prog.funcs.flatMap (checkFunc prog effMap)
+  let dupErr := if hasDuplicateName [] prog.funcs then [DiagCode.C0101] else []
+  if !prog.funcs.any (fun f => f.name == "probe") then
+    dupErr ++ [DiagCode.C0101]
+  else
+    let effMap := transitiveEffects prog (prog.funcs.length + 1) prog.funcs
+    dupErr ++ prog.funcs.flatMap (checkFunc prog effMap)
 
 -- ---------------------------------------------------------------------------
--- Built-in proved controls matching H03 `tests/reject` and `tests/hand`
+-- Built-in proved controls (H03 hand/reject + Round 2 blind adversarial cases)
 
 def progMviewOverlap : Program :=
   { funcs := [{
@@ -758,18 +1006,74 @@ def progTasksOuterHelper : Program :=
           (.tasks none [.call "sum_buf" [.var "v"], .call "sum_buf" [.var "v"]]) }
     ] }
 
-theorem rejects_mview_overlap : (checkCoreProgram progMviewOverlap).contains .C0202 = true := by
-  decide
+theorem rejects_mview_overlap :
+    (checkCoreProgram progMviewOverlap).contains .C0202 = true := by decide
 
 theorem rejects_read_owner_mview :
-    (checkCoreProgram progReadOwnerDuringMview).contains .C0202 = true := by
-  decide
+    (checkCoreProgram progReadOwnerDuringMview).contains .C0202 = true := by decide
 
 theorem rejects_task_mutate_outer :
-    (checkCoreProgram progTaskMutateOuter).contains .C0401 = true := by
-  decide
+    (checkCoreProgram progTaskMutateOuter).contains .C0401 = true := by decide
 
-theorem accepts_tasks_outer_helper : checkCoreProgram progTasksOuterHelper = [] := by
-  decide
+theorem accepts_tasks_outer_helper :
+    (checkCoreProgram progTasksOuterHelper).isEmpty = true := by decide
+
+-- Round 2 blind adversarial regressions (c02-reviewer #254)
+theorem rejects_call_two_mut_same_buf :
+    (checkCoreProgram { funcs := [
+      { name := "two",
+        params := [{ name := "a", ty := .buf, mode := .mut }, { name := "b", ty := .buf, mode := .mut }],
+        ret := .int, uses := none, isPublic := false, fromParam := none,
+        body := .doE [.push (.var "a") (.intLit 1), .push (.var "b") (.intLit 2), .intLit 0] },
+      { name := "probe", params := [], ret := .int, uses := none, isPublic := false, fromParam := none,
+        body := .letE "v" true .bufNew (.call "two" [.var "v", .var "v"]) }
+    ] }).contains .C0202 = true := by decide
+
+theorem rejects_shadowed_from_view_escape :
+    (checkCoreProgram { funcs := [
+      { name := "f", params := [{ name := "v", ty := .buf, mode := .read }],
+        ret := .view, uses := none, isPublic := false, fromParam := some "v",
+        body := .letE "v" false .bufNew (.view (.var "v")) },
+      { name := "probe", params := [], ret := .int, uses := none, isPublic := false, fromParam := none,
+        body := .letE "a" false .bufNew (.letE "w" false (.call "f" [.var "a"]) (.len (.var "w"))) }
+    ] }).contains .C0203 = true := by decide
+
+theorem rejects_if_then_move_use_after :
+    (checkCoreProgram { funcs := [
+      { name := "consume", params := [{ name := "x", ty := .buf, mode := .take }],
+        ret := .int, uses := none, isPublic := false, fromParam := none,
+        body := .len (.var "x") },
+      { name := "probe", params := [], ret := .int, uses := none, isPublic := false, fromParam := none,
+        body := .letE "v" false .bufNew
+          (.doE [.ifE (.boolLit true) (.call "consume" [.move (.var "v")]) (.intLit 0),
+                 .len (.var "v")]) }
+    ] }).contains .C0201 = true := by decide
+
+theorem accepts_shadowed_view_binding :
+    (checkCoreProgram { funcs := [{
+      name := "probe", params := [], ret := .int, uses := none, isPublic := false, fromParam := none,
+      body := .letE "a" true .bufNew
+        (.letE "b" true .bufNew
+          (.letE "w" false (.view (.var "a"))
+            (.letE "r" false (.len (.var "w"))
+              (.letE "w" false (.view (.var "b"))
+                (.doE [.push (.var "a") (.intLit 1),
+                       .bin .add (.var "r") (.len (.var "w"))])))))
+    }] }).isEmpty = true := by decide
+
+theorem rejects_missing_probe :
+    (checkCoreProgram { funcs := [{
+      name := "helper", params := [], ret := .int, uses := none, isPublic := false, fromParam := none,
+      body := .intLit 1
+    }] }).contains .C0101 = true := by decide
+
+theorem rejects_mview_return_sig :
+    (checkCoreProgram { funcs := [
+      { name := "bad", params := [{ name := "v", ty := .buf, mode := .mut }],
+        ret := .mview, uses := none, isPublic := false, fromParam := none,
+        body := .mview (.var "v") },
+      { name := "probe", params := [], ret := .int, uses := none, isPublic := false, fromParam := none,
+        body := .intLit 0 }
+    ] }).contains .C0105 = true := by decide
 
 end Slime.Ownership.CoreSlimeCheck

@@ -41,7 +41,7 @@ echo "lake_version=$(lake --version)"
 python3 - "$DIR" <<'PY'
 import pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
-pat = re.compile(r"\b(sorry|admit|axiom|unsafe|partial|native_decide|implemented_by|extern|sorryAx|panic!|unreachable!)\b")
+pat = re.compile(r"\b(sorry|admit|axiom|opaque|noncomputable|unsafe|partial|native_decide|implemented_by|extern|ofReduceBool|trustCompiler|sorryAx|panic!|unreachable!|elab|macro|run_cmd|meta|set_option)\b")
 def strip_comments(src: str) -> str:
     out = []
     i = 0
@@ -69,8 +69,6 @@ def strip_comments(src: str) -> str:
 files = sorted(list(root.glob("*.lean")) + list((root / "Ownership").glob("*.lean")))
 hits = []
 for f in files:
-    if f.name == "lakefile.lean":
-        continue
     code = strip_comments(f.read_text(encoding="utf-8"))
     for lineno, line in enumerate(code.splitlines(), 1):
         for m in pat.finditer(line):
@@ -105,7 +103,7 @@ import pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
 out_path = pathlib.Path(sys.argv[2])
 ns_re = re.compile(r"^\s*namespace\s+([A-Za-z0-9_.]+)\s*$", re.M)
-thm_re = re.compile(r"^theorem\s+([A-Za-z0-9_']+)\b", re.M)
+thm_re = re.compile(r"^\s*(?:@\[[^\]]*\]\s*)*(?:theorem|lemma)\s+([A-Za-z0-9_']+)\b", re.M)
 theorems = []
 for f in sorted((root / "Ownership").glob("*.lean")):
     text = f.read_text(encoding="utf-8")
@@ -212,3 +210,21 @@ def main : IO UInt32 := do
   return 0
 LEAN
 LEAN_PATH="$DIR/.lake/build/lib/lean" lean --run "$TMP_DIR/mutants.lean"
+
+# 7. Real proof-mutation check: removing `noLoanOnRegion` from `Safety.checkStmt.drop`
+#    in a temp copy MUST fail to type-check `Ownership/Safety.lean`.
+MUT_SAFETY="$TMP_DIR/Safety_mutant.lean"
+python3 - "$DIR/Ownership/Safety.lean" "$MUT_SAFETY" <<'PY'
+import pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+old = "if !cs.live r || !noLoanOnRegion cs.loans r then none"
+new = "if !cs.live r then none"
+if src.count(old) < 1:
+    sys.exit("ERROR: mutation anchor not found in Ownership/Safety.lean")
+pathlib.Path(sys.argv[2]).write_text(src.replace(old, new, 1), encoding="utf-8")
+PY
+if LEAN_PATH="$DIR/.lake/build/lib/lean" lean "$MUT_SAFETY" -o "$TMP_DIR/Safety_mutant.olean" >/dev/null 2>&1; then
+  echo "FAIL: mutated Safety.lean (removed drop live-loan guard) unexpectedly type-checked!" >&2
+  exit 1
+fi
+echo "PASS: real proof-mutation control (removed drop live-loan guard fails Lean kernel check)."

@@ -239,9 +239,10 @@ theorem tableGet_ok_sound (t : TableState) (hinv : TableInv t) (h : IdHandle) (d
   · have hb : (h.tableTag != t.tag) = true := by simp [htag]
     simp [hb] at hget
 
-/-- ABA prevention: after inserting into a previously removed slot, the old
-    handle's generation strictly lags behind the new handle's generation, so
-    dereferencing the old handle always traps `GENERATION` (never aliases the new row). -/
+/-- ABA prevention: removing a slot via `removeSlotMeta` (the exact update
+    applied to `oldHandle.slot` by `tableRemove`) and then calling
+    `tableInsertIntoSlot` strictly advances the handle's generation, so
+    dereferencing `oldHandle` always traps `GENERATION`. -/
 theorem remove_then_reinsert_old_id_traps (t : TableState) (oldHandle : IdHandle)
     (m : SlotMeta) (hTag : oldHandle.tableTag = t.tag)
     (hs : t.slots[oldHandle.slot]? = some m)
@@ -292,8 +293,10 @@ theorem distinct_live_handles_disjoint_dense (t : TableState) (hinv : TableInv t
   have hseq : a.slot = b.slot := Option.some.inj hrevB
   exact hslot hseq
 
-/-- L02 Round 2 defect #6: `table.remove` / `table.swap_remove` must be refused
-    while an active view loan targets the table. -/
+/-- Guard model for L02 Round 2 defect #6 (`table.remove` / `table.swap_remove`
+    refused while an active view loan targets the table). For the static loan
+    checker proof connecting `cs.loans` directly to `tableRemove`, see
+    `Slime.Ownership.Safety.checkTableRemove_no_loan_on_region`. -/
 def tableRemoveChecked (loansOnTable : Bool) (t : TableState) (h : IdHandle) :
     TableResult TableState :=
   if loansOnTable then .trap .exclusivity else tableRemove t h

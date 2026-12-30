@@ -78,6 +78,7 @@ def compare_h03_fixtures(bin_path: pathlib.Path) -> dict:
 
     lean_out = run_batch(bin_path, "core-batch", batch)
     mismatches = []
+    code_mismatches = []
     parse_errors = []
     for name, kind, py_errs, exp_codes in meta:
         status, detail = lean_out.get(name, ("MISSING", ""))
@@ -86,13 +87,22 @@ def compare_h03_fixtures(bin_path: pathlib.Path) -> dict:
             continue
         py_ok = len(py_errs) == 0
         lean_ok = status == "OK"
+        lean_codes = [c for c in detail.split(",") if c]
         if py_ok != lean_ok:
             mismatches.append({
                 "case": name,
                 "kind": kind,
                 "python_codes": py_errs,
                 "lean_status": status,
-                "lean_codes": detail,
+                "lean_codes": lean_codes,
+                "expected_codes": exp_codes,
+            })
+        elif not py_ok and sorted(set(py_errs)) != sorted(set(lean_codes)):
+            code_mismatches.append({
+                "case": name,
+                "kind": kind,
+                "python_codes": sorted(set(py_errs)),
+                "lean_codes": sorted(set(lean_codes)),
                 "expected_codes": exp_codes,
             })
     return {
@@ -101,7 +111,9 @@ def compare_h03_fixtures(bin_path: pathlib.Path) -> dict:
         "reject": sum(1 for _, k, _, _ in meta if k == "reject"),
         "parse_errors": parse_errors,
         "disagreements": len(mismatches),
+        "code_disagreements": len(code_mismatches),
         "mismatch_details": mismatches,
+        "code_mismatch_details": code_mismatches,
     }
 
 
@@ -507,6 +519,7 @@ def main() -> int:
     ok = (
         not hf["parse_errors"]
         and hf["disagreements"] == 0
+        and hf["code_disagreements"] == 0
         and ha["parse_errors"] == 0
         and ha["disagreements"] == 0
         and ha["lean_rejected"] == 0
