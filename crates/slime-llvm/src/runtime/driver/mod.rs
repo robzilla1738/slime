@@ -453,8 +453,9 @@ pub fn compile_native_with_units(
         .map_err(|e| CodegenError::new(format!("failed to write {}: {}", ll_path.display(), e)))?;
 
     let windows_target = is_windows_triple(&options.native_triple);
+    let windows_msvc = windows_target && options.native_triple.contains("msvc");
     let mut compat_include: Option<PathBuf> = None;
-    if windows_target {
+    if windows_msvc {
         let compat_dir = tmp.join("win32-compat");
         fs::create_dir_all(compat_dir.join("sys"))
             .and_then(|_| fs::create_dir_all(compat_dir.join("netinet")))
@@ -743,9 +744,11 @@ pub fn compile_native_with_units(
     let is_win = is_windows_triple(triple);
     let is_msvc = is_win && triple.contains("msvc");
     if is_win {
-        cap_cflags.push("-D_CRT_SECURE_NO_WARNINGS".to_owned());
-        if let Some(dir) = &compat_include {
-            cap_cflags.push(format!("-I{}", dir.display()));
+        if is_msvc {
+            cap_cflags.push("-D_CRT_SECURE_NO_WARNINGS".to_owned());
+            if let Some(dir) = &compat_include {
+                cap_cflags.push(format!("-I{}", dir.display()));
+            }
         }
         if uses_cap_tls && find_openssl_prefix().is_none() {
             cap_cflags.push("-DSLIME_USE_SCHANNEL".to_owned());
