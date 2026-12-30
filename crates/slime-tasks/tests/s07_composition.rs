@@ -25,9 +25,9 @@ fn cancellation_tree_propagates_and_unwinds_lifo() {
             0,
             move |frame| {
                 let l1 = Arc::clone(&log_c);
-                frame.register_on_cancel(1, "first", Box::new(move |_| l1.lock().unwrap().push((depth, 1))));
+                frame.register_on_cancel(1, "first", Box::new(move |_| l1.lock().expect("log lock").push((depth, 1))));
                 let l2 = Arc::clone(&log_c);
-                frame.register_on_cancel(2, "second", Box::new(move |_| l2.lock().unwrap().push((depth, 2))));
+                frame.register_on_cancel(2, "second", Box::new(move |_| l2.lock().expect("log lock").push((depth, 2))));
             },
             Box::new(move |frame| {
                 if frame.cancelled {
@@ -67,12 +67,12 @@ fn cancellation_tree_propagates_and_unwinds_lifo() {
     drop(child);
     drop(root);
 
-    let entries = log.lock().unwrap().clone();
+    let entries = log.lock().expect("log lock").clone();
     assert_eq!(entries.len(), 8);
     // Every depth unwinds slot 2 before slot 1 (LIFO).
     for depth in 0..4 {
-        let pos2 = entries.iter().position(|&x| x == (depth, 2)).unwrap();
-        let pos1 = entries.iter().position(|&x| x == (depth, 1)).unwrap();
+        let pos2 = entries.iter().position(|&x| x == (depth, 2)).expect("slot 2 entry");
+        let pos1 = entries.iter().position(|&x| x == (depth, 1)).expect("slot 1 entry");
         assert!(pos2 < pos1, "depth {depth} did not unwind LIFO: {entries:?}");
     }
     assert_eq!(pool.stats().live, 0);
@@ -85,10 +85,10 @@ fn deep_cancellation_tree_iterative_no_overflow() {
     let pool = TaskPool::new(ScheduleMode::Deterministic, None);
     let mut chain = vec![pool.scope()];
     for _ in 0..200 {
-        let next = chain.last().unwrap().child_scope();
+        let next = chain.last().expect("parent scope").child_scope();
         chain.push(next);
     }
-    let deepest = chain.last().unwrap();
+    let deepest = chain.last().expect("deepest scope");
     let cleaned = Arc::new(AtomicBool::new(false));
     let c = Arc::clone(&cleaned);
     deepest.spawn(
@@ -99,7 +99,7 @@ fn deep_cancellation_tree_iterative_no_overflow() {
         Box::new(|frame| if frame.cancelled { TaskPoll::Cancelled } else { TaskPoll::Pending }),
     );
     chain[0].cancel_all();
-    assert!(chain.last().unwrap().is_cancelled());
+    assert!(chain.last().expect("deepest scope").is_cancelled());
     while let Some(mut s) = chain.pop() {
         s.join_all().expect("cancelled join ok");
     }
@@ -214,8 +214,8 @@ fn race_cancels_losers_runs_cleanup_and_handles_deadlines() {
 #[test]
 fn select_handles_ready_wait_rendezvous_close_cancel_and_timeout() {
     let pool = TaskPool::new(ScheduleMode::WorkStealing { threads: 2 }, None);
-    let c0: Arc<Chan<u64>> = Chan::new(2, "c0").unwrap();
-    let c1: Arc<Chan<u64>> = Chan::new(2, "c1").unwrap();
+    let c0: Arc<Chan<u64>> = Chan::new(2, "c0").expect("chan c0");
+    let c1: Arc<Chan<u64>> = Chan::new(2, "c1").expect("chan c1");
 
     // Deterministic tie-break: lowest index wins when both ready.
     assert!(matches!(c0.try_send_owned(10), SendOwnedResult::Ok));
@@ -231,14 +231,14 @@ fn select_handles_ready_wait_rendezvous_close_cancel_and_timeout() {
         let _ = c1_send.try_send_owned(99);
     });
     assert_eq!(select_recv(&[Arc::clone(&c0), Arc::clone(&c1)], Some(monotonic_now_ns() + 2_000_000_000), None), SelectOutcome::Ready(1, 99));
-    h.join().unwrap();
+    h.join().expect("sender thread");
 
     // All closed returns AllClosed.
     c1.close(None);
     assert_eq!(select_recv(&[Arc::clone(&c0), Arc::clone(&c1)], None, None), SelectOutcome::AllClosed);
 
     // Timeout and cancel token.
-    let c2: Arc<Chan<u64>> = Chan::new(1, "c2").unwrap();
+    let c2: Arc<Chan<u64>> = Chan::new(1, "c2").expect("chan c2");
     assert_eq!(
         select_recv(&[Arc::clone(&c2)], Some(monotonic_now_ns() + 20_000_000), None),
         SelectOutcome::TimedOut
@@ -252,7 +252,7 @@ fn select_handles_ready_wait_rendezvous_close_cancel_and_timeout() {
         ch_wake.close(None);
     });
     let out = select_recv(&[Arc::clone(&c2)], Some(monotonic_now_ns() + 2_000_000_000), Some(&cancel));
-    ht.join().unwrap();
+    ht.join().expect("cancel thread");
     assert!(matches!(out, SelectOutcome::Cancelled | SelectOutcome::AllClosed));
 
     // Rendezvous sender arriving mid-wait wakes select_recv immediately.
@@ -282,8 +282,8 @@ fn select_handles_ready_wait_rendezvous_close_cancel_and_timeout() {
     assert_eq!(got, SelectOutcome::Ready(0, 777));
 
     // Heterogeneous SelectSet across Chan<u64> and Chan<String>.
-    let ci: Arc<Chan<u64>> = Chan::new(1, "ci").unwrap();
-    let cs: Arc<Chan<String>> = Chan::new(1, "cs").unwrap();
+    let ci: Arc<Chan<u64>> = Chan::new(1, "ci").expect("chan ci");
+    let cs: Arc<Chan<String>> = Chan::new(1, "cs").expect("chan cs");
     let _ = cs.try_send_owned("hello".into());
     let mut got_i = None;
     let mut got_s = None;
@@ -327,7 +327,7 @@ fn bounded_crawler_streaming_build_graph_and_actor() {
         })
         .expect("crawler wave ok");
         let mut next = Vec::new();
-        let mut vis = visited.lock().unwrap();
+        let mut vis = visited.lock().expect("visited lock");
         for edges in batches {
             for target in edges {
                 if vis.insert(target) {
@@ -337,15 +337,15 @@ fn bounded_crawler_streaming_build_graph_and_actor() {
         }
         frontier = next;
     }
-    assert_eq!(visited.lock().unwrap().len(), 6);
+    assert_eq!(visited.lock().expect("visited lock").len(), 6);
     assert!(peak.load(Ordering::Acquire) <= 2, "exceeded max_in_flight=2");
     drop(scope);
 
     // 2. Streaming build graph pipeline: source -> compile -> link -> artifact sink.
     let mut pscope = pool.scope();
-    let ch_src = Chan::with_runtime(2, "src", pool.wake_callback(), Some(pool.ctx().wait_graph()), None).unwrap();
-    let ch_obj = Chan::with_runtime(2, "obj", pool.wake_callback(), Some(pool.ctx().wait_graph()), None).unwrap();
-    let ch_bin = Chan::with_runtime(2, "bin", pool.wake_callback(), Some(pool.ctx().wait_graph()), None).unwrap();
+    let ch_src = Chan::with_runtime(2, "src", pool.wake_callback(), Some(pool.ctx().wait_graph()), None).expect("ch_src");
+    let ch_obj = Chan::with_runtime(2, "obj", pool.wake_callback(), Some(pool.ctx().wait_graph()), None).expect("ch_obj");
+    let ch_bin = Chan::with_runtime(2, "bin", pool.wake_callback(), Some(pool.ctx().wait_graph()), None).expect("ch_bin");
     let mut idx = 0u64;
     spawn_producer(&pscope, Arc::clone(&ch_src), move |_| {
         if idx < 100 {
@@ -383,7 +383,7 @@ fn bounded_crawler_streaming_build_graph_and_actor() {
             Ok(())
         },
         move |final_state| {
-            *stopped_c.lock().unwrap() = Some(final_state);
+            *stopped_c.lock().expect("stopped lock") = Some(final_state);
         },
     )
     .expect("spawn actor");
@@ -402,7 +402,7 @@ fn bounded_crawler_streaming_build_graph_and_actor() {
     }
     actor.close();
     ascope.join_all().expect("actor clean drain");
-    assert_eq!(stopped.lock().unwrap().clone(), Some((1..=20u64).collect()));
+    assert_eq!(stopped.lock().expect("stopped lock").clone(), Some((1..=20u64).collect()));
     assert_eq!(pool.stats().live, 0);
 }
 
@@ -424,6 +424,14 @@ fn par_for_disjoint_and_par_map_match_serial() {
 
         let mapped = par_map(threads, &data, 128, |i, &x| x.wrapping_mul(2654435761) ^ (i as u64));
         assert_eq!(mapped, serial, "par_map mismatch on threads={threads}");
+
+        let mapped_auto = par_map(threads, &data, 0, |i, &x| x.wrapping_mul(2654435761) ^ (i as u64));
+        assert_eq!(mapped_auto, serial, "par_map(auto) mismatch on threads={threads}");
+    }
+    for n in [1usize, 2, 3, 5, 7, 17] {
+        let small: Vec<u64> = (0..n as u64).collect();
+        let want: Vec<u64> = small.iter().enumerate().map(|(i, &x)| x * 11 + i as u64).collect();
+        assert_eq!(par_map(4, &small, 0, |i, &x| x * 11 + i as u64), want);
     }
     data.clear();
     par_for_disjoint(4, &mut data, 0, |_, _| panic!("must not run"));

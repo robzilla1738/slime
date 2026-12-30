@@ -206,10 +206,43 @@ where
     } else {
         len.div_ceil(PAR_TARGET_CHUNKS).max(1)
     };
-    let n_leaves = leaf_count(len, leaf);
+    let n_leaves = if leaf_size > 0 { leaf_count(len, leaf) } else { len.min(threads.clamp(1, MAX_PAR_WORKERS)) };
     let workers = effective_worker_count(threads, n_leaves);
     if workers == 1 {
         return items.iter().enumerate().map(|(i, x)| f(i, x)).collect();
+    }
+    if leaf_size == 0 {
+        let q = len / workers;
+        let r = len % workers;
+        let split = |w: usize| (w * q + w.min(r))..((w + 1) * q + (w + 1).min(r));
+        let mut out = Vec::with_capacity(len);
+        let mut rest: Vec<Vec<R>> = Vec::with_capacity(workers - 1);
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers - 1);
+            for w in 1..workers {
+                let range = split(w);
+                let lo = range.start;
+                let slice = &items[range];
+                let f = &f;
+                handles.push(s.spawn(move || {
+                    let mut buf = Vec::with_capacity(slice.len());
+                    buf.extend(slice.iter().enumerate().map(|(off, x)| f(lo + off, x)));
+                    buf
+                }));
+            }
+            let r0 = split(0);
+            out.extend(items[r0].iter().enumerate().map(|(off, x)| f(off, x)));
+            for handle in handles {
+                match handle.join() {
+                    Ok(buf) => rest.push(buf),
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
+            }
+        });
+        for mut buf in rest {
+            out.append(&mut buf);
+        }
+        return out;
     }
     let next_idx = AtomicUsize::new(0);
     let mut leaves: Vec<Option<Vec<R>>> = (0..n_leaves).map(|_| None).collect();
@@ -261,11 +294,14 @@ where
             }
         }
     });
-    let mut out = Vec::with_capacity(len);
-    for slot in leaves {
-        if let Some(mut chunk) = slot {
-            out.append(&mut chunk);
-        }
+    let mut out = if let Some(mut first) = leaves[0].take() {
+        first.reserve(len - first.len());
+        first
+    } else {
+        Vec::with_capacity(len)
+    };
+    for mut chunk in leaves.into_iter().skip(1).flatten() {
+        out.append(&mut chunk);
     }
     out
 }

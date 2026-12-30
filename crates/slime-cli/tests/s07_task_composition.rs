@@ -147,7 +147,7 @@ pub fn main() -> i32 uses { Net, Clock } {
                         match res_ch.recv_wait(dl) {
                             RecvWaitResult.Item(mask) => {
                                 for target in 0u8..6u8 {
-                                    let bit = 1u64 << target.to_u64()
+                                    let bit = 1u64 << target.to_u32()
                                     if (mask.to_u64() & bit) != 0u64 {
                                         let prev = visited.load()
                                         if (prev & bit) == 0u64 {
@@ -195,7 +195,7 @@ pub fn main() -> i32 uses { Net, Clock } {
         assert_eq!(code, Some(0), "{backend} crawler failed: stdout={stdout:?} stderr={stderr:?}");
         assert_eq!(stdout.lines().next(), Some("crawled=6 mask=63"), "{backend}: {stdout:?}");
     }
-    let _ = fs::remove_dir_all(path.parent().unwrap());
+    let _ = fs::remove_dir_all(path.parent().expect("temp dir parent"));
 }
 
 #[test]
@@ -280,7 +280,7 @@ pub fn main() -> i32 uses { Clock } {
         assert_eq!(code, Some(0), "{backend} build graph failed: stdout={stdout:?} stderr={stderr:?}");
         assert_eq!(stdout.lines().next(), Some("build=64 sum=6688"), "{backend}: {stdout:?}");
     }
-    let _ = fs::remove_dir_all(path.parent().unwrap());
+    let _ = fs::remove_dir_all(path.parent().expect("temp dir parent"));
 }
 
 #[test]
@@ -339,5 +339,5 @@ pub fn main() {
         assert_ne!(code, Some(0), "{backend} cancel tree unexpectedly succeeded: stdout={stdout:?}");
         assert!(!stdout.contains("should_not_reach"), "{backend} continued past trapped tree");
     }
-    let _ = fs::remove_dir_all(path.parent().unwrap());
+    let _ = fs::remove_dir_all(path.parent().expect("temp dir parent"));
 }

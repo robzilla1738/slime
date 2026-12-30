@@ -499,6 +499,8 @@ impl<T> WaitQueue<T> {
     }
 }
 
+type SelectWaiters = Vec<(u64, Arc<SelectNotify>)>;
+
 struct ChanState<T> {
     buf: VecDeque<T>,
     cap: usize,
@@ -521,7 +523,7 @@ struct ChanState<T> {
     rejected_full_total: u64,
     rejected_closed_total: u64,
     /// Lazily allocated only while at least one multi-channel `select` waiter is attached.
-    select_waiters: Option<Box<Vec<(u64, Arc<SelectNotify>)>>>,
+    select_waiters: Option<Box<SelectWaiters>>,
 }
 
 fn snapshot_select_waiters<T>(st: &ChanState<T>) -> Vec<Arc<SelectNotify>> {

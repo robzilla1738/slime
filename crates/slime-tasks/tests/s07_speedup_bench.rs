@@ -39,7 +39,8 @@ fn even_work_disjoint_and_map_scale_on_4_cores() {
     let mut map_t1 = Vec::new();
     let mut map_t4 = Vec::new();
 
-    for _ in 0..5 {
+    // 1 warmup iteration + 7 measured samples (printing raw samples for transparency).
+    for iter in 0..8 {
         let mut buf1 = base.clone();
         let s = Instant::now();
         par_for_disjoint(1, &mut buf1, 0, |_, chunk| {
@@ -47,7 +48,7 @@ fn even_work_disjoint_and_map_scale_on_4_cores() {
                 *v = mix_kernel(*v, rounds);
             }
         });
-        t1_samples.push(s.elapsed().as_secs_f64() * 1000.0);
+        let dt1 = s.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(buf1, serial);
         black_box(&buf1);
 
@@ -58,19 +59,26 @@ fn even_work_disjoint_and_map_scale_on_4_cores() {
                 *v = mix_kernel(*v, rounds);
             }
         });
-        t4_samples.push(s.elapsed().as_secs_f64() * 1000.0);
+        let dt4 = s.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(buf4, serial);
         black_box(&buf4);
 
         let s = Instant::now();
         let m1 = par_map(1, &base, 0, |_, &v| mix_kernel(v, rounds));
-        map_t1.push(s.elapsed().as_secs_f64() * 1000.0);
+        let dm1 = s.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(m1, serial);
 
         let s = Instant::now();
         let m4 = par_map(4, &base, 0, |_, &v| mix_kernel(v, rounds));
-        map_t4.push(s.elapsed().as_secs_f64() * 1000.0);
+        let dm4 = s.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(m4, serial);
+
+        if iter > 0 {
+            t1_samples.push(dt1);
+            t4_samples.push(dt4);
+            map_t1.push(dm1);
+            map_t4.push(dm4);
+        }
     }
 
     let d1 = median_ms(&mut t1_samples);
@@ -80,7 +88,7 @@ fn even_work_disjoint_and_map_scale_on_4_cores() {
     let disjoint_speedup = d1 / d4;
     let map_speedup = m1 / m4;
     eprintln!(
-        "[s07-bench] par_for_disjoint 1c={d1:.3}ms 4c={d4:.3}ms speedup={disjoint_speedup:.2}x | par_map 1c={m1:.3}ms 4c={m4:.3}ms speedup={map_speedup:.2}x"
+        "[s07-bench] par_for_disjoint 1c={d1:.3}ms 4c={d4:.3}ms speedup={disjoint_speedup:.2}x (4c samples={t4_samples:.2?}) | par_map 1c={m1:.3}ms 4c={m4:.3}ms speedup={map_speedup:.2}x (4c samples={map_t4:.2?})"
     );
     let avail = std::thread::available_parallelism().map_or(1, usize::from);
     if !cfg!(debug_assertions) && avail >= 4 {

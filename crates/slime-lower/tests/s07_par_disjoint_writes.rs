@@ -1,5 +1,6 @@
 //! S07 tests for `par for` with proved separate writes across VM, JIT, native, and Wasm32.
 
+#[allow(dead_code)]
 #[path = "support/t11_t12_parity.rs"]
 mod support;
 
