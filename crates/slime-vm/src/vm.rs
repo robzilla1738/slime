@@ -422,7 +422,7 @@ pub struct Vm<'m> {
     pub(crate) next_temp_id: u64,
     pub(crate) heap_cells: HashMap<u64, Value>,
     pub(crate) next_heap_id: u64,
-    pub(crate) shared_cells: HashMap<u64, (Arc<AtomicU64>, Value)>,
+    pub(crate) shared_cells: HashMap<u64, (Arc<AtomicU64>, Arc<AtomicU64>, Option<Value>)>,
     pub(crate) next_shared_id: u64,
     pub(crate) borrowed_fat_refs: HashMap<u64, RefTarget>,
     pub(crate) next_fat_ref_id: u64,
@@ -576,7 +576,7 @@ impl<'m> Vm<'m> {
     ) -> Result<Result<Value, ParkRequest>, VmError> {
         let (dst, next, span) = site;
         match intr {
-            intr @ (MirIntrinsic::ExternCall { .. } | MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } | MirIntrinsic::FatPtrMake { .. } | MirIntrinsic::SharedClone { .. } | MirIntrinsic::SharedDrop { .. } | MirIntrinsic::SharedGet { .. } | MirIntrinsic::SharedNew { .. } | MirIntrinsic::SharedRefCount { .. }) => self.exec_calls_intrinsic(intr, args, span, caps, tracer).map(Ok),
+            intr @ (MirIntrinsic::ExternCall { .. } | MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } | MirIntrinsic::FatPtrMake { .. } | MirIntrinsic::SharedClone { .. } | MirIntrinsic::SharedDrop { .. } | MirIntrinsic::SharedGet { .. } | MirIntrinsic::SharedNew { .. } | MirIntrinsic::SharedRefCount { .. } | MirIntrinsic::WeakClone { .. } | MirIntrinsic::WeakDowngrade { .. } | MirIntrinsic::WeakDrop { .. } | MirIntrinsic::WeakStrongCount { .. } | MirIntrinsic::WeakUpgrade { .. } | MirIntrinsic::WeakWeakCount { .. }) => self.exec_calls_intrinsic(intr, args, span, caps, tracer).map(Ok),
             intr @ (MirIntrinsic::AtomicBoolDrop | MirIntrinsic::AtomicBoolLoad | MirIntrinsic::AtomicBoolNew | MirIntrinsic::AtomicBoolStore | MirIntrinsic::AtomicBoolSwap | MirIntrinsic::AtomicU64CompareExchange | MirIntrinsic::AtomicU64Drop | MirIntrinsic::AtomicU64FetchAdd | MirIntrinsic::AtomicU64Load | MirIntrinsic::AtomicU64New | MirIntrinsic::AtomicU64Store | MirIntrinsic::ChanClose | MirIntrinsic::ChanDrop | MirIntrinsic::ChanNew { .. } | MirIntrinsic::ChanNewRendezvous { .. } | MirIntrinsic::ChanRecv { .. } | MirIntrinsic::ChanRecvState { .. } | MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSend { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::ChanTryRecv { .. } | MirIntrinsic::ChanTrySendOwned { .. } | MirIntrinsic::LockAcquire | MirIntrinsic::LockDrop | MirIntrinsic::LockNew { .. } | MirIntrinsic::LockRelease | MirIntrinsic::LockWith { .. } | MirIntrinsic::NetWait { .. } | MirIntrinsic::ParForReduce { .. } | MirIntrinsic::TaskScopeJoin | MirIntrinsic::TaskScopeNew | MirIntrinsic::TaskScopeRun { .. } | MirIntrinsic::TaskScopeSetLimit | MirIntrinsic::TaskSpawn { .. }) => self.exec_conc_intrinsic(intr, args, dst, next, span, caps, tracer),
             intr @ (MirIntrinsic::FAcosF32 | MirIntrinsic::FAcosF64 | MirIntrinsic::FAsinF32 | MirIntrinsic::FAsinF64) => self.exec_numeric_intrinsic(intr, args, span, caps, tracer).map(Ok),
         }
@@ -1225,6 +1225,17 @@ impl<'m> Vm<'m> {
                 match v {
                     Value::Enum { variant, .. } => Ok(Value::U32(variant)),
                     _ => Err(VmError::Runtime("EnumTag on non-enum".into())),
+                }
+            }
+            Rvalue::HandleParts(op) => {
+                let v = self.eval_operand(frame_idx, op, span)?;
+                match v {
+                    Value::Handle(h) => Ok(Value::Tuple(vec![
+                        Value::U32(h.table_id),
+                        Value::U32(h.slot),
+                        Value::U32(h.gen),
+                    ])),
+                    _ => Err(VmError::Runtime("HandleParts on non-handle".into())),
                 }
             }
             Rvalue::StaticBytes(bytes) => Ok(Value::Slice {

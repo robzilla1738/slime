@@ -514,9 +514,11 @@ pub fn main() {
             .args(["--backend", backend])
             .output()
             .expect("run pair_mut alias");
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            !out.status.success(),
-            "pair_mut_alias [{backend}] unexpectedly succeeded"
+            !out.status.success() && (stderr.contains("AliasedPairMut") || stderr.contains("aliased") || stderr.contains("trap")),
+            "pair_mut_alias [{backend}] expected AliasedPairMut trap, status={:?}, stderr={stderr}",
+            out.status
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -560,4 +562,337 @@ pub fn main() {
 }
 "#;
     run_backends("weak_shared", src, &["vm", "jit", "native"], "42\n");
+}
+
+#[test]
+fn box_nested_inplace_edit_zero_alloc_and_methods() {
+    let src = r#"
+struct Node {
+    val: i32,
+    next: Option<Box<Node>>,
+}
+
+fn edit_root_val(mut r: Box<Node>, v: i32) {
+    r.val = v
+}
+
+pub fn main() {
+    let mut b: Box<Node> = Box.new(Node {
+        val: 1,
+        next: Some(Box.new(Node { val: 2, next: None })),
+    })
+    b.val = 10
+    {
+        let mut mv = b.get_mut()
+        mv.val = 15
+    }
+    assert b.val == 15
+    b.set(Node { val: 25, next: None })
+    assert b.val == 25
+    let inner = b.into_inner()
+    assert inner.val == 25
+
+    let mut c: Box<Node> = Box.new(Node { val: 3, next: None })
+    edit_root_val(mut c, 99)
+    assert c.val == 99
+    println("ok")
+}
+"#;
+    run_backends("box_methods", src, &["vm", "jit", "native"], "ok\n");
+
+    let (dir, file) = fixture_file("box_zero_alloc_ir", src);
+    let out_dir = dir.join("out");
+    let out = Command::new(slime_bin())
+        .args(["build", "--target", "native", "--emit-llvm"])
+        .arg(&file)
+        .args(["--out"])
+        .arg(&out_dir)
+        .output()
+        .expect("build --emit-llvm");
+    let mut ir = String::new();
+    if let Ok(entries) = std::fs::read_dir(&out_dir) {
+        for e in entries.flatten() {
+            if e.path().extension().and_then(|s| s.to_str()) == Some("ll") {
+                ir.push_str(&std::fs::read_to_string(e.path()).unwrap_or_default());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "emit-llvm failed: {}", String::from_utf8_lossy(&out.stderr));
+    let fn_start = ir.find("@edit_root_val(").expect("edit_root_val in IR");
+    let fn_body = &ir[fn_start..];
+    let fn_end = fn_body.find("\n}\n").expect("end of edit_root_val");
+    let body = &fn_body[..fn_end];
+    assert!(
+        !body.contains("@__slime_alloc") && !body.contains("_insert("),
+        "edit_root_val unexpectedly allocated or inserted:\n{body}"
+    );
+}
+
+#[test]
+fn box_overlapping_mutation_and_escaping_view_rejected() {
+    let escape_src = r#"
+struct Node { val: i32, next: Option<Box<Node>> }
+fn leak() -> view Node {
+    let b: Box<Node> = Box.new(Node { val: 1, next: None })
+    b.get()
+}
+pub fn main() {}
+"#;
+    assert_check_fails_with("box_escape_view", escape_src, "E0409");
+
+    let overlap_src = r#"
+struct Node { val: i32, next: Option<Box<Node>> }
+pub fn main() {
+    let mut b: Box<Node> = Box.new(Node { val: 1, next: None })
+    let v = b.get()
+    b.val = 2
+    println(v.val)
+}
+"#;
+    assert_check_fails_with("box_overlap_mut", overlap_src, "E0409");
+}
+
+#[test]
+fn weak_shared_lifecycle_drop_and_counts() {
+    let src = r#"
+fn make_dead_weak() -> Weak<i32> {
+    let s = Shared.new(77)
+    s.downgrade()
+}
+
+fn check_upgrade_in_scope(w: Weak<i32>) {
+    match w.upgrade() {
+        Some(s2) => {
+            assert s2.get() == 77
+            assert w.strong_count() == 2u64
+        }
+        None => { assert false }
+    }
+}
+
+fn check_expired() -> i32 {
+    let s = Shared.new(77)
+    let w = s.downgrade()
+    let w2 = w.clone()
+    assert w.strong_count() == 1u64
+    assert w.weak_count() == 2u64
+    check_upgrade_in_scope(w)
+    assert w.strong_count() == 1u64
+    assert w2.weak_count() == 2u64
+    let dead = make_dead_weak()
+    assert dead.strong_count() == 0u64
+    assert dead.weak_count() == 1u64
+    match dead.upgrade() {
+        Some(_) => { assert false }
+        None => { assert true }
+    }
+    77
+}
+
+pub fn main() {
+    let v = check_expired()
+    assert v == 77
+    println("ok")
+}
+"#;
+    run_backends("weak_lifecycle", src, &["vm", "jit", "native"], "ok\n");
+}
+
+#[test]
+fn map_and_set_id_keys_distinguish_generations() {
+    let src = r#"
+@copy
+struct Node { val: i32 }
+
+@copy
+struct EdgeKey {
+    from: Id<Node>,
+    to: Id<Node>,
+}
+
+pub fn main() {
+    let mut t: table<Node> = table.new()
+    let a = t.insert(Node { val: 1 })
+    let b = t.insert(Node { val: 2 })
+    let mut labels: Map<Id<Node>, i32> = Map.new()
+    labels.insert(a, 100)
+    labels.insert(b, 200)
+    assert labels.get(a) == Some(100)
+    assert labels.get(b) == Some(200)
+
+    let mut seen: Set<Id<Node>> = Set.new()
+    assert seen.insert(a)
+    assert !seen.insert(a)
+    assert seen.contains(a)
+    assert !seen.contains(b)
+
+    let mut edges: Map<EdgeKey, i32> = Map.new()
+    edges.insert(EdgeKey { from: a, to: b }, 55)
+    assert edges.get(EdgeKey { from: a, to: b }) == Some(55)
+    assert edges.get(EdgeKey { from: b, to: a }) == None
+
+    let _ = t.remove(a)
+    let a2 = t.insert(Node { val: 3 })
+    assert labels.get(a2) == None
+    assert labels.get(a) == Some(100)
+    assert !seen.contains(a2)
+    println("ok")
+}
+"#;
+    run_backends("id_keys_gen", src, &["vm", "jit", "native"], "ok\n");
+}
+
+#[test]
+fn arena_escaping_handle_rejected_e0409_and_bundled_allowed() {
+    let leak = r#"
+@copy struct Node { val: i32 }
+fn bad() -> Id<Node> {
+    let mut arena: table<Node> = table.new()
+    arena.insert(Node { val: 1 })
+}
+pub fn main() {}
+"#;
+    assert_check_fails_with("arena_leak", leak, "E0409");
+
+    let leak_local = r#"
+@copy struct Node { val: i32 }
+fn bad() -> Option<Id<Node>> {
+    let mut arena: table<Node> = table.new()
+    let id = arena.insert(Node { val: 1 })
+    Some(id)
+}
+pub fn main() {}
+"#;
+    assert_check_fails_with("arena_leak_opt", leak_local, "E0409");
+
+    let ok_src = r#"
+@copy struct Node { val: i32 }
+struct Tree {
+    nodes: table<Node>,
+    root: Id<Node>,
+}
+fn add_node(mut arena: table<Node>, v: i32) -> Id<Node> {
+    arena.insert(Node { val: v })
+}
+fn make_tree() -> Tree {
+    let mut nodes: table<Node> = table.new()
+    let root = add_node(mut nodes, 42)
+    Tree { nodes: nodes, root: root }
+}
+pub fn main() {
+    let tr = make_tree()
+    match tr.nodes.get(tr.root) {
+        Some(n) => println(n.val)
+        None => println(-1)
+    }
+}
+"#;
+    run_backends("arena_bundle_ok", ok_src, &["vm", "jit", "native"], "42\n");
+}
+
+#[test]
+fn proof_tree_editor_graph_and_dom_on_all_backends() {
+    let src = r#"
+enum Tree {
+    Leaf(i32),
+    Branch(i32, Box<Tree>, Box<Tree>),
+}
+
+fn tree_sum(take root: Tree) -> i32 {
+    let mut total = 0
+    let mut stack: Vec<Tree> = Vec.new()
+    stack.push(root)
+    while stack.len() > 0usize {
+        match stack.pop() {
+            Some(node) => {
+                match node {
+                    Tree.Leaf(v) => { total += v }
+                    Tree.Branch(v, l, r) => {
+                        total += v
+                        stack.push(l.into_inner())
+                        stack.push(r.into_inner())
+                    }
+                }
+            }
+            None => break
+        }
+    }
+    total
+}
+
+@copy
+struct DomNode {
+    tag: i32,
+    first_child: Option<Id<DomNode>>,
+    next_sibling: Option<Id<DomNode>>,
+}
+
+@copy
+struct AttrKey {
+    node: Id<DomNode>,
+    attr: i32,
+}
+
+fn proof_dom() -> i32 {
+    let mut dom: table<DomNode> = table.new()
+    let root = dom.insert(DomNode { tag: 1, first_child: None, next_sibling: None })
+    let c1 = dom.insert(DomNode { tag: 2, first_child: None, next_sibling: None })
+    let c2 = dom.insert(DomNode { tag: 3, first_child: None, next_sibling: Some(c1) })
+    let _ = dom.set(root, DomNode { tag: 1, first_child: Some(c2), next_sibling: None })
+
+    let mut attrs: Map<AttrKey, String> = Map.new()
+    attrs.insert(AttrKey { node: c1, attr: 7 }, String.from("btn"))
+    attrs.insert(AttrKey { node: c2, attr: 7 }, String.from("hdr"))
+
+    let mut sum = 0
+    let mut stack: Vec<Id<DomNode>> = Vec.new()
+    stack.push(root)
+    while stack.len() > 0usize {
+        match stack.pop() {
+            Some(id) => {
+                match dom.get(id) {
+                    Some(n) => {
+                        sum += n.tag
+                        match n.first_child {
+                            Some(ch) => { stack.push(ch) }
+                            None => {}
+                        }
+                        match n.next_sibling {
+                            Some(sib) => { stack.push(sib) }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => break
+        }
+    }
+    match attrs.get(AttrKey { node: c1, attr: 7 }) {
+        Some(s) => { assert s.as_str() == "btn" }
+        None => { assert false }
+    }
+    assert dom.pair_mut(c1, c2, |mut a, mut b| { a.tag += b.tag }) != None
+    match dom.get(c1) {
+        Some(n) => assert n.tag == 5
+        None => assert false
+    }
+    let _ = dom.remove(c2)
+    assert dom.get(c2) == None
+    sum
+}
+
+pub fn main() {
+    let t = Tree.Branch(
+        10,
+        Box.new(Tree.Leaf(2)),
+        Box.new(Tree.Branch(3, Box.new(Tree.Leaf(4)), Box.new(Tree.Leaf(5)))),
+    )
+    assert tree_sum(t) == 24
+    assert proof_dom() == 6
+    println("ok")
+}
+"#;
+    run_backends("tree_dom_proof", src, &["vm", "jit", "native"], "ok\n");
 }

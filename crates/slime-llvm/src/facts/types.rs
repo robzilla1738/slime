@@ -486,6 +486,7 @@ pub(crate) fn collect_funcrefs_in_rvalue(rv: &Rvalue, out: &mut std::collections
         }
         Rvalue::Borrow { .. }
         | Rvalue::EnumTag(_)
+        | Rvalue::HandleParts(_)
         | Rvalue::StaticBytes(_)
         | Rvalue::Len(_)
         | Rvalue::SliceOffset { .. }

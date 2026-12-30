@@ -1463,7 +1463,7 @@ impl<'a> MirContractScan<'a> {
                     self.note_trap(TrapCode::IntegerOverflow, span);
                 }
             }
-            Rvalue::Cast { operand, .. } => self.note_operand(operand, span),
+            Rvalue::Cast { operand, .. } | Rvalue::HandleParts(operand) => self.note_operand(operand, span),
             Rvalue::Aggregate { operands, .. } => {
                 for operand in operands {
                     self.note_operand(operand, span);
@@ -1964,6 +1964,12 @@ fn mir_direct_contract(module: &Module, func: &Function) -> FunctionContract {
             | MirIntrinsic::SharedGet { .. }
             | MirIntrinsic::SharedRefCount { .. }
             | MirIntrinsic::SharedDrop { .. }
+            | MirIntrinsic::WeakDowngrade { .. }
+            | MirIntrinsic::WeakClone { .. }
+            | MirIntrinsic::WeakUpgrade { .. }
+            | MirIntrinsic::WeakStrongCount { .. }
+            | MirIntrinsic::WeakWeakCount { .. }
+            | MirIntrinsic::WeakDrop { .. }
             | MirIntrinsic::FatPtrMake { owned: true, .. }
             | MirIntrinsic::AtomicU64New
             | MirIntrinsic::AtomicBoolNew

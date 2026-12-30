@@ -305,7 +305,7 @@ impl OrderedIndex {
         };
         let key_ty = fields[0].clone();
         if let Some(val_ty) = fields.get(1) {
-            if is_text_key || !ctx.module.is_type_copy(val_ty) {
+            if is_text_key || !ctx.module.is_type_copy(val_ty) || !ctx.module.is_type_copy(&key_ty) {
                 return Self {
                     rows: Rows::new_buffer(ctx, val_ty.clone(), at.clone().field(0)),
                     slots: Rows::new_buffer(ctx, slot_type(), at.clone().field(1)),
@@ -452,6 +452,19 @@ impl OrderedIndex {
                     .collect();
                 for (i, fty) in fields.iter().enumerate() {
                     Self::hash_into(ctx, b, h, &place.clone().field(i as u32), fty, s);
+                }
+            }
+            Type::Handle(_) => {
+                let parts = b.value(
+                    Type::Tuple(vec![Type::U32, Type::U32, Type::U32]),
+                    Rvalue::HandleParts(Operand::Copy(place.clone())),
+                    s,
+                );
+                let (Operand::Copy(pp) | Operand::Move(pp)) = parts else {
+                    unreachable!("handle parts temp");
+                };
+                for idx in 0..3u32 {
+                    Self::mix_u32(b, h, Operand::Copy(pp.clone().field(idx)), s);
                 }
             }
             Type::Enum(eid) => {

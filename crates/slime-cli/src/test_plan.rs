@@ -888,6 +888,7 @@ fn classify(f: &slime_mir::Function, module: Option<&Module>) -> Result<Body, &'
                         | Rvalue::StaticBytes(_)
                         | Rvalue::Borrow { .. }
                         | Rvalue::EnumTag(_)
+                        | Rvalue::HandleParts(_)
                         | Rvalue::Subslice { .. }
                         | Rvalue::SliceOffset { .. }
                         | Rvalue::Len(_)

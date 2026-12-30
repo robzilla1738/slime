@@ -132,6 +132,7 @@ pub(crate) fn returns_only_declared_loans(module: &Module, func: &Function) -> b
                     let rv_origin = match rvalue {
                         Rvalue::StaticBytes(_)
                         | Rvalue::EnumTag(_)
+                        | Rvalue::HandleParts(_)
                         | Rvalue::Len(_)
                         | Rvalue::SliceOffset { .. }
                         | Rvalue::BinaryOp { .. }
@@ -448,7 +449,13 @@ pub(crate) fn verify_function(module: &Module, func: &Function, diags: &mut Vec<
             | crate::ir::MirIntrinsic::SharedClone { shared_struct }
             | crate::ir::MirIntrinsic::SharedGet { shared_struct, .. }
             | crate::ir::MirIntrinsic::SharedRefCount { shared_struct }
-            | crate::ir::MirIntrinsic::SharedDrop { shared_struct, .. } => {
+            | crate::ir::MirIntrinsic::SharedDrop { shared_struct, .. }
+            | crate::ir::MirIntrinsic::WeakDowngrade { weak_struct: shared_struct, .. }
+            | crate::ir::MirIntrinsic::WeakClone { weak_struct: shared_struct }
+            | crate::ir::MirIntrinsic::WeakUpgrade { weak_struct: shared_struct }
+            | crate::ir::MirIntrinsic::WeakStrongCount { weak_struct: shared_struct }
+            | crate::ir::MirIntrinsic::WeakWeakCount { weak_struct: shared_struct }
+            | crate::ir::MirIntrinsic::WeakDrop { weak_struct: shared_struct } => {
                 if !module.shared_structs.contains_key(shared_struct) {
                     diags.push(err(
                         "E_BAD_SHARED",

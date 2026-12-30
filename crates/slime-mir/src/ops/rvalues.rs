@@ -170,6 +170,8 @@ pub enum Rvalue {
     TableGetMut { table: Place, handle: Operand },
     TableGetAt { table: Place, dense_index: Operand },
     TableHandleAt { table: Place, dense_index: Operand },
+    /// Extract `(table_id, slot, generation)` from a generational `Handle(table_id)` as `(u32, u32, u32)`.
+    HandleParts(Operand),
     /// Allocates a new handle-free SoA columns store (counts as an allocation site for `@no_alloc`).
     ColumnsNew { elem_type: ElemTypeId, capacity: Operand },
     ColumnsLen { columns: Place },

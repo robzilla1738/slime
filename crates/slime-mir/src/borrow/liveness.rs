@@ -304,6 +304,7 @@ pub(crate) fn visit_stmt_uses_and_def<'a>(
                 Rvalue::Borrow { place: bp, .. } | Rvalue::EnumTag(bp) | Rvalue::Len(bp) => {
                     on_read(bp)
                 }
+                Rvalue::HandleParts(op) => visit_op_places(op, &mut on_read),
                 Rvalue::BinaryOp { lhs, rhs, .. } => {
                     visit_op_places(lhs, &mut on_read);
                     visit_op_places(rhs, &mut on_read);

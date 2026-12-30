@@ -279,6 +279,7 @@ fn fmt_rvalue(module: &Module, rv: &Rvalue) -> String {
             format!("{label}({})", fmt_ops(module, operands))
         }
         Rvalue::EnumTag(p) => format!("discriminant({})", fmt_place(p)),
+        Rvalue::HandleParts(op) => format!("handle_parts({})", fmt_op(module, op)),
         Rvalue::StaticBytes(bytes) => format!("static_bytes({} B)", bytes.len()),
         Rvalue::Subslice {
             place,

@@ -277,7 +277,15 @@ pub(crate) fn emit_int_abs(bc: &mut BodyCtx, ty: Type, source: Option<&Ty>, x: O
 pub(crate) fn enum_tag_is(bc: &mut BodyCtx, value: Operand, expected: u32, span: MirSpan) -> Operand {
     let place = match value {
         Operand::Copy(place) | Operand::Move(place) => place,
-        _ => unreachable!("enum values are always stored in places"),
+        other => {
+            let tmp = bc.new_temp(Type::Unit, span);
+            bc.emit(Statement::Assign {
+                place: Place::local(tmp),
+                rvalue: Rvalue::Use(other),
+                span,
+            });
+            Place::local(tmp)
+        }
     };
     let lhs = bc.value(Type::U32, Rvalue::EnumTag(place), span);
     bc.value(Type::Bool, Rvalue::BinaryOp {

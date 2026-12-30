@@ -3,7 +3,7 @@ use super::*;
 
 fn is_supported_collection_key(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) -> bool {
     match ty {
-        Ty::Bool | Ty::Char | Ty::Int(_) | Ty::String | Ty::Str | Ty::Infer(_) | Ty::Error => true,
+        Ty::Bool | Ty::Char | Ty::Int(_) | Ty::String | Ty::Str | Ty::Id(_) | Ty::Infer(_) | Ty::Error => true,
         Ty::Tuple(elems) => elems
             .iter()
             .all(|elem| is_supported_collection_key(hir, elem, visited)),

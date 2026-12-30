@@ -139,6 +139,48 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             }
         }
 
+        MirIntrinsic::WeakDowngrade { .. } => {
+            let s_ptr = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 0);
+            let h = self.fb.ins().load(types::I64, MemFlagsData::new(), s_ptr, 0);
+            let st = self.call_helper(Helper::WeakDowngrade, &[self.ctx_ptr, h, self.ret_ptr])?;
+            emit_stub_check_status(self.fb, st);
+        }
+
+        MirIntrinsic::WeakClone { .. } => {
+            let s_ptr = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 0);
+            let h = self.fb.ins().load(types::I64, MemFlagsData::new(), s_ptr, 0);
+            let st = self.call_helper(Helper::WeakClone, &[self.ctx_ptr, h, self.ret_ptr])?;
+            emit_stub_check_status(self.fb, st);
+        }
+
+        MirIntrinsic::WeakUpgrade { .. } => {
+            let s_ptr = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 0);
+            let h = self.fb.ins().load(types::I64, MemFlagsData::new(), s_ptr, 0);
+            let st = self.call_helper(Helper::WeakUpgrade, &[self.ctx_ptr, h, self.ret_ptr])?;
+            emit_stub_check_status(self.fb, st);
+        }
+
+        MirIntrinsic::WeakStrongCount { .. } => {
+            let s_ptr = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 0);
+            let h = self.fb.ins().load(types::I64, MemFlagsData::new(), s_ptr, 0);
+            let st = self.call_helper(Helper::WeakStrongRc, &[self.ctx_ptr, h, self.ret_ptr])?;
+            emit_stub_check_status(self.fb, st);
+        }
+
+        MirIntrinsic::WeakWeakCount { .. } => {
+            let s_ptr = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 0);
+            let h = self.fb.ins().load(types::I64, MemFlagsData::new(), s_ptr, 0);
+            let st = self.call_helper(Helper::WeakWeakRc, &[self.ctx_ptr, h, self.ret_ptr])?;
+            emit_stub_check_status(self.fb, st);
+        }
+
+        MirIntrinsic::WeakDrop { .. } => {
+            let s_ptr = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 0);
+            let h = self.fb.ins().load(types::I64, MemFlagsData::new(), s_ptr, 0);
+            let st = self.call_helper(Helper::WeakDrop, &[self.ctx_ptr, h])?;
+            emit_stub_check_status(self.fb, st);
+        }
+
         MirIntrinsic::FatPtrMake {
             vtable,
             data_ty,

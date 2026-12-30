@@ -896,6 +896,7 @@ fn callback_is_table_pure(cb: &Function) -> bool {
                         | Rvalue::Cast { .. }
                         | Rvalue::Aggregate { .. }
                         | Rvalue::EnumTag(_)
+                        | Rvalue::HandleParts(_)
                         | Rvalue::Len(_)
                         | Rvalue::Borrow { .. }
                         | Rvalue::Subslice { .. }
@@ -969,6 +970,7 @@ pub(crate) fn dirty_columns(m: &Module, cb: &Function, elem_ty: &Type, col_count
                             op_is_safe(op)
                         }
                         Rvalue::BinaryOp { lhs, rhs, .. } => op_is_safe(lhs) && op_is_safe(rhs),
+                        Rvalue::HandleParts(op) => op_is_safe(op),
                         Rvalue::Aggregate { operands, .. } => operands.iter().all(op_is_safe),
                         Rvalue::EnumTag(p) | Rvalue::Len(p) => is_pure_field_read(p),
                         Rvalue::Borrow { place: p, .. }

@@ -766,6 +766,7 @@ fn format_stmt(mir: &MirModule, stmt: &Statement) -> String {
             Rvalue::Cast { kind, .. } => format!("Assign(Cast::{kind:?})"),
             Rvalue::Aggregate { kind, .. } => format!("Assign(Aggregate::{kind:?})"),
             Rvalue::EnumTag(_) => "Assign(EnumTag)".to_owned(),
+            Rvalue::HandleParts(_) => "Assign(HandleParts)".to_owned(),
             Rvalue::StaticBytes(b) => format!("Assign(StaticBytes[{}])", b.len()),
             Rvalue::Subslice { mutable, .. } => {
                 if *mutable { "Assign(SubsliceMut)" } else { "Assign(Subslice)" }.to_owned()

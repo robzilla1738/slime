@@ -333,7 +333,7 @@ pub(crate) struct JitSyncState {
     scopes: Mutex<HashMap<u64, Arc<ScopeRuntime>>>,
     task_waits: Mutex<HashMap<TaskId, Arc<TaskWaitSlot>>>,
     pub(crate) next_shared_id: AtomicU64,
-    pub(crate) shared_cells: Mutex<HashMap<u64, (Arc<AtomicU64>, AlignedBuf)>>,
+    pub(crate) shared_cells: Mutex<HashMap<u64, (Arc<AtomicU64>, Arc<AtomicU64>, Option<AlignedBuf>)>>,
 }
 
 impl JitSyncState {

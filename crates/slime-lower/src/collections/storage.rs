@@ -191,7 +191,7 @@ impl MirLowerCtx<'_> {
             let cap = pow2_cap(b, min_slots, s);
             let slots = Self::dense_storage(b, self.buffer_for_elem(slot_type()), cap.clone(), s);
             let operands = if let Some(val_ty) = fields.get(1) {
-                if text_key || !self.module.is_type_copy(val_ty) {
+                if text_key || !self.module.is_type_copy(val_ty) || !self.module.is_type_copy(&fields[0]) {
                     let values = Self::dense_storage(b, self.buffer_for_elem(val_ty.clone()), capacity.clone(), s);
                     let keys = Self::dense_storage(b, self.buffer_for_elem(fields[0].clone()), capacity, s);
                     vec![values, slots, keys]
@@ -289,7 +289,7 @@ impl MirLowerCtx<'_> {
             return true;
         }
         match ty {
-            Type::Unit => true,
+            Type::Unit | Type::Handle(_) => true,
             Type::Table(id) => self
                 .module
                 .table_types

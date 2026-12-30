@@ -91,6 +91,7 @@ pub(crate) fn analyze_slow_loop_outline(
                             }
                         }
                         Rvalue::EnumTag(p) | Rvalue::Len(p) => collect_locals_in_place(p, &mut rhs_uses),
+                        Rvalue::HandleParts(op) => collect_locals_in_operand(op, &mut rhs_uses),
                         _ => return None,
                     }
                     for u in rhs_uses {
@@ -218,6 +219,9 @@ pub(crate) fn analyze_slow_loop_outline(
                         Rvalue::SliceOffset { base, sub } => {
                             collect_locals_in_place(base, &mut read_outside);
                             collect_locals_in_place(sub, &mut read_outside);
+                        }
+                        Rvalue::HandleParts(op) => {
+                            collect_locals_in_operand(op, &mut read_outside);
                         }
                         Rvalue::Borrow { place: p, .. }
                         | Rvalue::EnumTag(p)

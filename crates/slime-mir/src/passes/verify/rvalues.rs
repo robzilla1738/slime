@@ -139,6 +139,14 @@ pub(crate) fn rvalue_type(module: &Module, func: &Function, rv: &Rvalue, span: c
                 Err(format!("EnumTag expects Enum, got {:?}", ty))
             }
         }
+        Rvalue::HandleParts(op) => {
+            let ty = operand_type(module, func, op)?;
+            if matches!(ty, Type::Handle(_)) {
+                Ok(Type::Tuple(vec![Type::U32, Type::U32, Type::U32]))
+            } else {
+                Err(format!("HandleParts expects Handle, got {:?}", ty))
+            }
+        }
         Rvalue::StaticBytes(bytes) => {
             if bytes.len() > u32::MAX as usize {
                 return Err("static bytes exceed the slice length limit".into());

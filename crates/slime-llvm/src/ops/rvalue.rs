@@ -255,6 +255,22 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "{}:", ok);
                 Ok(tv)
             }
+            Rvalue::HandleParts(op) => {
+                let (h, _) = self.eval_operand(op)?;
+                let t0 = self.next_tmp();
+                let t1 = self.next_tmp();
+                let t2 = self.next_tmp();
+                let a0 = self.next_tmp();
+                let a1 = self.next_tmp();
+                let a2 = self.next_tmp();
+                let _ = writeln!(self.out, "  {t0} = extractvalue %slime.Handle {h}, 0");
+                let _ = writeln!(self.out, "  {t1} = extractvalue %slime.Handle {h}, 1");
+                let _ = writeln!(self.out, "  {t2} = extractvalue %slime.Handle {h}, 2");
+                let _ = writeln!(self.out, "  {a0} = insertvalue {{ i32, i32, i32 }} undef, i32 {t0}, 0");
+                let _ = writeln!(self.out, "  {a1} = insertvalue {{ i32, i32, i32 }} {a0}, i32 {t1}, 1");
+                let _ = writeln!(self.out, "  {a2} = insertvalue {{ i32, i32, i32 }} {a1}, i32 {t2}, 2");
+                Ok(a2)
+            }
             Rvalue::StaticBytes(bytes) => {
                 let next = self.literals.len();
                 let id = self.literals.entry(bytes.clone()).or_insert(next);

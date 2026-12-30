@@ -27,7 +27,7 @@ impl<'m> Vm<'m> {
                 self.next_shared_id += 1;
                 self.alloc_count += 1;
                 self.shared_cells
-                    .insert(id, (Arc::new(AtomicU64::new(1)), val));
+                    .insert(id, (Arc::new(AtomicU64::new(1)), Arc::new(AtomicU64::new(1)), Some(val)));
                 Ok(Value::Struct {
                     id: shared_struct,
                     fields: vec![Value::U64(id)],
@@ -40,7 +40,7 @@ impl<'m> Vm<'m> {
                         .ok_or_else(|| VmError::Runtime("SharedClone expects 1 argument".into()))?,
                     "Shared",
                 )?;
-                let Some((rc, _)) = self.shared_cells.get(&h) else {
+                let Some((rc, _, _)) = self.shared_cells.get(&h) else {
                     return Err(self.record_trap(
                         TrapCode::StaleHandle,
                         TrapOperandKind::None,
@@ -63,7 +63,7 @@ impl<'m> Vm<'m> {
                         .ok_or_else(|| VmError::Runtime("SharedGet expects 1 argument".into()))?,
                     "Shared",
                 )?;
-                let Some((_, val)) = self.shared_cells.get(&h) else {
+                let Some((_, _, Some(val))) = self.shared_cells.get(&h) else {
                     return Err(self.record_trap(
                         TrapCode::StaleHandle,
                         TrapOperandKind::None,
@@ -86,7 +86,7 @@ impl<'m> Vm<'m> {
                 let rc = self
                     .shared_cells
                     .get(&h)
-                    .map_or(0, |(c, _)| c.load(Ordering::Acquire));
+                    .map_or(0, |(c, _, _)| c.load(Ordering::Acquire));
                 Ok(Value::U64(rc))
             }
 
@@ -96,7 +96,7 @@ impl<'m> Vm<'m> {
                         .ok_or_else(|| VmError::Runtime("SharedDrop expects 1 argument".into()))?,
                     "Shared",
                 )?;
-                let Some((rc, _)) = self.shared_cells.get(&h) else {
+                let Some((rc, _, _)) = self.shared_cells.get(&h) else {
                     return Err(self.record_trap(
                         TrapCode::StaleHandle,
                         TrapOperandKind::None,
@@ -107,9 +107,12 @@ impl<'m> Vm<'m> {
                     ));
                 };
                 if rc.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    let (_, val) = self.shared_cells.remove(&h).ok_or_else(|| {
-                        VmError::Runtime("Shared<T> slot vanished during drop".into())
-                    })?;
+                    let (val, wc) = {
+                        let Some((_, wc, slot)) = self.shared_cells.get_mut(&h) else {
+                            return Err(VmError::Runtime("Shared<T> slot vanished during drop".into()));
+                        };
+                        (slot.take().ok_or_else(|| VmError::Runtime("Shared<T> payload already dropped".into()))?, Arc::clone(wc))
+                    };
                     if let Some(df) = drop_fn {
                         if matches!(
                             self.module.functions[df.index()]
@@ -136,7 +139,136 @@ impl<'m> Vm<'m> {
                         } else {
                             let _ = self.run_nested_call(df, vec![val], span, caps, tracer)?;
                         }
+                    } else {
+                        dismantle_value(val);
                     }
+                    if wc.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        self.shared_cells.remove(&h);
+                        self.free_count += 1;
+                        self.drop_count += 1;
+                    }
+                }
+                Ok(Value::Unit)
+            }
+
+            MirIntrinsic::WeakDowngrade { weak_struct, .. } => {
+                let h = Self::extract_carrier_u64(
+                    args.first()
+                        .ok_or_else(|| VmError::Runtime("WeakDowngrade expects 1 argument".into()))?,
+                    "Shared",
+                )?;
+                let Some((_, wc, _)) = self.shared_cells.get(&h) else {
+                    return Err(self.record_trap(
+                        TrapCode::StaleHandle,
+                        TrapOperandKind::None,
+                        h,
+                        0,
+                        "Weak downgrade on dropped Shared<T>",
+                        span,
+                    ));
+                };
+                wc.fetch_add(1, Ordering::Relaxed);
+                Ok(Value::Struct {
+                    id: weak_struct,
+                    fields: vec![Value::U64(h)],
+                })
+            }
+
+            MirIntrinsic::WeakClone { weak_struct } => {
+                let h = Self::extract_carrier_u64(
+                    args.first()
+                        .ok_or_else(|| VmError::Runtime("WeakClone expects 1 argument".into()))?,
+                    "Weak",
+                )?;
+                let Some((_, wc, _)) = self.shared_cells.get(&h) else {
+                    return Err(self.record_trap(
+                        TrapCode::StaleHandle,
+                        TrapOperandKind::None,
+                        h,
+                        0,
+                        "Weak<T> clone on dropped handle",
+                        span,
+                    ));
+                };
+                wc.fetch_add(1, Ordering::Relaxed);
+                Ok(Value::Struct {
+                    id: weak_struct,
+                    fields: vec![Value::U64(h)],
+                })
+            }
+
+            MirIntrinsic::WeakUpgrade { .. } => {
+                let h = Self::extract_carrier_u64(
+                    args.first()
+                        .ok_or_else(|| VmError::Runtime("WeakUpgrade expects 1 argument".into()))?,
+                    "Weak",
+                )?;
+                let upgraded = match self.shared_cells.get(&h) {
+                    Some((rc, _, Some(_))) => {
+                        let mut cur = rc.load(Ordering::Acquire);
+                        loop {
+                            if cur == 0 {
+                                break 0;
+                            }
+                            match rc.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                                Ok(_) => break h,
+                                Err(next) => cur = next,
+                            }
+                        }
+                    }
+                    _ => 0,
+                };
+                Ok(Value::U64(upgraded))
+            }
+
+            MirIntrinsic::WeakStrongCount { .. } => {
+                let h = Self::extract_carrier_u64(
+                    args.first()
+                        .ok_or_else(|| VmError::Runtime("WeakStrongCount expects 1 argument".into()))?,
+                    "Weak",
+                )?;
+                let rc = self
+                    .shared_cells
+                    .get(&h)
+                    .map_or(0, |(c, _, _)| c.load(Ordering::Acquire));
+                Ok(Value::U64(rc))
+            }
+
+            MirIntrinsic::WeakWeakCount { .. } => {
+                let h = Self::extract_carrier_u64(
+                    args.first()
+                        .ok_or_else(|| VmError::Runtime("WeakWeakCount expects 1 argument".into()))?,
+                    "Weak",
+                )?;
+                let wc = self
+                    .shared_cells
+                    .get(&h)
+                    .map_or(0, |(rc, wc, _)| {
+                        let s = rc.load(Ordering::Acquire);
+                        let w = wc.load(Ordering::Acquire);
+                        if s > 0 { w.saturating_sub(1) } else { w }
+                    });
+                Ok(Value::U64(wc))
+            }
+
+            MirIntrinsic::WeakDrop { .. } => {
+                let h = Self::extract_carrier_u64(
+                    args.first()
+                        .ok_or_else(|| VmError::Runtime("WeakDrop expects 1 argument".into()))?,
+                    "Weak",
+                )?;
+                let Some((_, wc, _)) = self.shared_cells.get(&h) else {
+                    return Err(self.record_trap(
+                        TrapCode::StaleHandle,
+                        TrapOperandKind::None,
+                        h,
+                        0,
+                        "Weak<T> double-drop",
+                        span,
+                    ));
+                };
+                if wc.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    self.shared_cells.remove(&h);
                     self.free_count += 1;
                     self.drop_count += 1;
                 }

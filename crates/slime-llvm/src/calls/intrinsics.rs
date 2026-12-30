@@ -114,11 +114,13 @@ pub(crate) fn emit_intrinsic_function(
         }
         MirIntrinsic::SharedNew { inner_ty, .. } => {
             let (sz, al) = llvm_type_size_align(m, inner_ty, target);
-            let pay_off = slime_mir::align_up(8, al.max(1));
+            let pay_off = slime_mir::align_up(16, al.max(1));
             let total = pay_off.saturating_add(sz);
             let lty = llvm_type(m, inner_ty);
             let _ = writeln!(out, "  %blk = call ptr @__slime_alloc(i64 {total})");
             let _ = writeln!(out, "  store i64 1, ptr %blk, align 8");
+            let _ = writeln!(out, "  %wptr = getelementptr i8, ptr %blk, i64 8");
+            let _ = writeln!(out, "  store i64 1, ptr %wptr, align 8");
             if sz > 0 {
                 let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
                 if abi::indirect(m, inner_ty, options).is_some() {
@@ -149,7 +151,7 @@ pub(crate) fn emit_intrinsic_function(
                 let _ = writeln!(out, "  ret void");
             } else {
                 let (_, al) = llvm_type_size_align(m, inner_ty, target);
-                let pay_off = slime_mir::align_up(8, al.max(1));
+                let pay_off = slime_mir::align_up(16, al.max(1));
                 let lty = llvm_type(m, inner_ty);
                 let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
                 let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
@@ -170,7 +172,7 @@ pub(crate) fn emit_intrinsic_function(
         }
         MirIntrinsic::SharedDrop { inner_ty, drop_fn, .. } => {
             let (_, al) = llvm_type_size_align(m, inner_ty, target);
-            let pay_off = slime_mir::align_up(8, al.max(1));
+            let pay_off = slime_mir::align_up(16, al.max(1));
             let lty = llvm_type(m, inner_ty);
             let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
             let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
@@ -182,8 +184,8 @@ pub(crate) fn emit_intrinsic_function(
                 let _ = writeln!(out, "  %prev = atomicrmw sub ptr %blk, i64 1 acq_rel, align 8");
             }
             let _ = writeln!(out, "  %last = icmp eq i64 %prev, 1");
-            let _ = writeln!(out, "  br i1 %last, label %free_blk, label %done");
-            let _ = writeln!(out, "free_blk:");
+            let _ = writeln!(out, "  br i1 %last, label %drop_pay, label %done");
+            let _ = writeln!(out, "drop_pay:");
             if let Some(df) = *drop_fn {
                 let df_fn = &m.functions[df.index()];
                 let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
@@ -196,6 +198,114 @@ pub(crate) fn emit_intrinsic_function(
                     let _ = writeln!(out, "  call void @{}({lty} %pval)", df_fn.name);
                 }
             }
+            let _ = writeln!(out, "  %wptr = getelementptr i8, ptr %blk, i64 8");
+            if is_wasm {
+                let _ = writeln!(out, "  %wprev = load i64, ptr %wptr, align 8");
+                let _ = writeln!(out, "  %wnext = sub i64 %wprev, 1");
+                let _ = writeln!(out, "  store i64 %wnext, ptr %wptr, align 8");
+            } else {
+                let _ = writeln!(out, "  %wprev = atomicrmw sub ptr %wptr, i64 1 acq_rel, align 8");
+            }
+            let _ = writeln!(out, "  %wlast = icmp eq i64 %wprev, 1");
+            let _ = writeln!(out, "  br i1 %wlast, label %free_blk, label %done");
+            let _ = writeln!(out, "free_blk:");
+            let _ = writeln!(out, "  call void @__slime_free(ptr %blk)");
+            let _ = writeln!(out, "  br label %done");
+            let _ = writeln!(out, "done:");
+            let _ = writeln!(out, "  ret void");
+        }
+        MirIntrinsic::WeakDowngrade { .. } | MirIntrinsic::WeakClone { .. } => {
+            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
+            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            let _ = writeln!(out, "  %wptr = getelementptr i8, ptr %blk, i64 8");
+            if is_wasm {
+                let _ = writeln!(out, "  %w0 = load i64, ptr %wptr, align 8");
+                let _ = writeln!(out, "  %w1 = add i64 %w0, 1");
+                let _ = writeln!(out, "  store i64 %w1, ptr %wptr, align 8");
+            } else {
+                let _ = writeln!(out, "  %wold = atomicrmw add ptr %wptr, i64 1 monotonic, align 8");
+            }
+            let _ = writeln!(out, "  %res = insertvalue {ret_hdr} undef, i64 %h, 0");
+            let _ = writeln!(out, "  ret {ret_hdr} %res");
+        }
+        MirIntrinsic::WeakUpgrade { .. } => {
+            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
+            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  %s0 = load i64, ptr %blk, align 8");
+                let _ = writeln!(out, "  %dead = icmp eq i64 %s0, 0");
+                let _ = writeln!(out, "  br i1 %dead, label %none, label %win");
+                let _ = writeln!(out, "win:");
+                let _ = writeln!(out, "  %s1 = add i64 %s0, 1");
+                let _ = writeln!(out, "  store i64 %s1, ptr %blk, align 8");
+                let _ = writeln!(out, "  ret i64 %h");
+                let _ = writeln!(out, "none:");
+                let _ = writeln!(out, "  ret i64 0");
+            } else {
+                let _ = writeln!(out, "  br label %entry");
+                let _ = writeln!(out, "entry:");
+                let _ = writeln!(out, "  %s_init = load atomic i64, ptr %blk monotonic, align 8");
+                let _ = writeln!(out, "  br label %loop");
+                let _ = writeln!(out, "loop:");
+                let _ = writeln!(out, "  %cur = phi i64 [ %s_init, %entry ], [ %old, %retry ]");
+                let _ = writeln!(out, "  %dead = icmp eq i64 %cur, 0");
+                let _ = writeln!(out, "  br i1 %dead, label %none, label %try_inc");
+                let _ = writeln!(out, "try_inc:");
+                let _ = writeln!(out, "  %next = add i64 %cur, 1");
+                let _ = writeln!(out, "  %cx = cmpxchg ptr %blk, i64 %cur, i64 %next acq_rel monotonic, align 8");
+                let _ = writeln!(out, "  %old = extractvalue {{ i64, i1 }} %cx, 0");
+                let _ = writeln!(out, "  %ok = extractvalue {{ i64, i1 }} %cx, 1");
+                let _ = writeln!(out, "  br i1 %ok, label %win, label %retry");
+                let _ = writeln!(out, "retry:");
+                let _ = writeln!(out, "  br label %loop");
+                let _ = writeln!(out, "win:");
+                let _ = writeln!(out, "  ret i64 %h");
+                let _ = writeln!(out, "none:");
+                let _ = writeln!(out, "  ret i64 0");
+            }
+        }
+        MirIntrinsic::WeakStrongCount { .. } => {
+            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
+            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  %rc = load i64, ptr %blk, align 8");
+            } else {
+                let _ = writeln!(out, "  %rc = load atomic i64, ptr %blk acquire, align 8");
+            }
+            let _ = writeln!(out, "  ret i64 %rc");
+        }
+        MirIntrinsic::WeakWeakCount { .. } => {
+            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
+            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            let _ = writeln!(out, "  %wptr = getelementptr i8, ptr %blk, i64 8");
+            if is_wasm {
+                let _ = writeln!(out, "  %sc = load i64, ptr %blk, align 8");
+                let _ = writeln!(out, "  %wc = load i64, ptr %wptr, align 8");
+            } else {
+                let _ = writeln!(out, "  %sc = load atomic i64, ptr %blk acquire, align 8");
+                let _ = writeln!(out, "  %wc = load atomic i64, ptr %wptr acquire, align 8");
+            }
+            let _ = writeln!(out, "  %has_s = icmp ugt i64 %sc, 0");
+            let _ = writeln!(out, "  %has_w = icmp ugt i64 %wc, 0");
+            let _ = writeln!(out, "  %sub = and i1 %has_s, %has_w");
+            let _ = writeln!(out, "  %wm1 = sub i64 %wc, 1");
+            let _ = writeln!(out, "  %res = select i1 %sub, i64 %wm1, i64 %wc");
+            let _ = writeln!(out, "  ret i64 %res");
+        }
+        MirIntrinsic::WeakDrop { .. } => {
+            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
+            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            let _ = writeln!(out, "  %wptr = getelementptr i8, ptr %blk, i64 8");
+            if is_wasm {
+                let _ = writeln!(out, "  %prev = load i64, ptr %wptr, align 8");
+                let _ = writeln!(out, "  %next = sub i64 %prev, 1");
+                let _ = writeln!(out, "  store i64 %next, ptr %wptr, align 8");
+            } else {
+                let _ = writeln!(out, "  %prev = atomicrmw sub ptr %wptr, i64 1 acq_rel, align 8");
+            }
+            let _ = writeln!(out, "  %last = icmp eq i64 %prev, 1");
+            let _ = writeln!(out, "  br i1 %last, label %free_blk, label %done");
+            let _ = writeln!(out, "free_blk:");
             let _ = writeln!(out, "  call void @__slime_free(ptr %blk)");
             let _ = writeln!(out, "  br label %done");
             let _ = writeln!(out, "done:");

@@ -600,6 +600,9 @@ pub(crate) fn check_stmt(
                     check_place_initialized(func, p, state, *span, diags);
                     check_read_exclusivity(func, p, false, state, *span, diags);
                 }
+                Rvalue::HandleParts(op) => {
+                    check_operand(module, func, op, state, *span, diags);
+                }
                 Rvalue::Len(p)
                 | Rvalue::TableLen { table: p }
                 | Rvalue::ColumnsLen { columns: p }

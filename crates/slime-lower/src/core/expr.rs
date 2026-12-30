@@ -735,6 +735,16 @@ impl<'a> MirLowerCtx<'a> {
                             span,
                         });
                         place = Place::local(tmp);
+                    } else if matches!(ty, Type::Table(id) if self.module.table_types[id.index()].buffer.is_some()) {
+                        let span = Self::mir_span(projected.span);
+                        let view = self.buffer_view(bc, place, mutable, span);
+                        let idx0 = bc.new_temp(Type::U32, span);
+                        bc.emit(Statement::Assign {
+                            place: Place::local(idx0),
+                            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+                            span,
+                        });
+                        place = Place::local(view).index(idx0).field(i);
                     } else {
                         place = vectors::lane(place, &ty, i, bc, Self::mir_span(expr.span));
                     }
@@ -794,7 +804,7 @@ impl<'a> MirLowerCtx<'a> {
 
     pub(crate) fn field_idx_for_ty(&self, ty: &Ty, field: &str) -> Option<usize> {
         match ty {
-            Ty::View(inner) | Ty::MutView(inner) => self.field_idx_for_ty(inner, field),
+            Ty::View(inner) | Ty::MutView(inner) | Ty::Box(inner) => self.field_idx_for_ty(inner, field),
             Ty::Named(did, _) => {
                 self.hir.structs.get(did)?.fields.iter().position(|f| f.name == field)
             }

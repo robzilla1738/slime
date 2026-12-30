@@ -295,6 +295,7 @@ pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
         Ty::Set(t) => Ty::Set(Box::new(subst_ty(t, args))),
         Ty::Owned(v) => Ty::Owned(Box::new(subst_ty(v, args))),
         Ty::Shared(t) => Ty::Shared(Box::new(subst_ty(t, args))),
+        Ty::Weak(t) => Ty::Weak(Box::new(subst_ty(t, args))),
         Ty::Box(t) => Ty::Box(Box::new(subst_ty(t, args))),
         Ty::Ptr(t) => Ty::Ptr(Box::new(subst_ty(t, args))),
         Ty::MutPtr(t) => Ty::MutPtr(Box::new(subst_ty(t, args))),

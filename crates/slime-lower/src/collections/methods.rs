@@ -738,9 +738,13 @@ impl MirLowerCtx<'_> {
                         });
                         this.read_place_op(&b.func, Place::local(rtmp))
                     } else if let Some(ref keys) = map.keys {
-                        map.erase_index(this, b, slot, method == "swap_remove", s);
-                        keys.remove_and_drop(this, b, i.clone(), true, s);
-                        rows.take_remove(this, b, i, true, s)
+                        if method == "get" {
+                            rows.get(this, b, i, s)
+                        } else {
+                            map.erase_index(this, b, slot, method == "swap_remove", s);
+                            keys.remove_and_drop(this, b, i.clone(), true, s);
+                            rows.take_remove(this, b, i, true, s)
+                        }
                     } else if !this.module.is_type_copy(&map.key_ty) {
                         let p = map.value_place(this, b, i.clone(), false, s);
                         if method == "get" {

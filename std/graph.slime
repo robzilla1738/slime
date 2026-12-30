@@ -1,0 +1,235 @@
+//! Checked generational graph built on `table<T>`, `Id<T>`, `Map<Id<T>, V>`,
+//! and `Set<Id<T>>`. Zero `trusted` code, compact copyable handles, and
+//! iterative traversal suitable for arbitrarily deep graphs.
+
+@copy
+pub struct GNode {
+    pub label: i32,
+    pub first_out: Option<Id<GEdge>>,
+}
+
+@copy
+pub struct GEdge {
+    pub from: Id<GNode>,
+    pub to: Id<GNode>,
+    pub weight: i32,
+    pub next_out: Option<Id<GEdge>>,
+}
+
+pub struct Graph {
+    pub nodes: table<GNode>,
+    pub edges: table<GEdge>,
+    pub node_ids: Vec<Id<GNode>>,
+}
+
+impl Graph {
+    pub fn new() -> Graph {
+        Graph {
+            nodes: table.new(),
+            edges: table.new(),
+            node_ids: Vec.new(),
+        }
+    }
+
+    pub fn node_count(self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn edge_count(self) -> usize {
+        self.edges.len()
+    }
+
+    pub fn add_node(mut self, label: i32) -> Id<GNode> {
+        let id = self.nodes.insert(GNode { label: label, first_out: None })
+        self.node_ids.push(id)
+        id
+    }
+
+    pub fn has_node(self, id: Id<GNode>) -> bool {
+        match self.nodes.get(id) {
+            Some(_) => true
+            None => false
+        }
+    }
+
+    pub fn node_label(self, id: Id<GNode>) -> Option<i32> {
+        match self.nodes.get(id) {
+            Some(n) => Some(n.label)
+            None => None
+        }
+    }
+
+    pub fn remove_node(mut self, id: Id<GNode>) -> Option<GNode> {
+        self.nodes.remove(id)
+    }
+
+    pub fn add_edge(mut self, from: Id<GNode>, to: Id<GNode>, weight: i32) -> Option<Id<GEdge>> {
+        let src = match self.nodes.get(from) {
+            Some(n) => n
+            None => return None
+        }
+        match self.nodes.get(to) {
+            Some(_) => {}
+            None => return None
+        }
+        let eid = self.edges.insert(GEdge {
+            from: from,
+            to: to,
+            weight: weight,
+            next_out: src.first_out,
+        })
+        let _ = self.nodes.set(from, GNode { label: src.label, first_out: Some(eid) })
+        Some(eid)
+    }
+
+    pub fn out_degree(self, id: Id<GNode>) -> usize {
+        let mut cur = match self.nodes.get(id) {
+            Some(n) => n.first_out
+            None => return 0usize
+        }
+        let mut count = 0usize
+        while true {
+            match cur {
+                Some(eid) => {
+                    match self.edges.get(eid) {
+                        Some(e) => {
+                            count += 1usize
+                            cur = e.next_out
+                        }
+                        None => return count
+                    }
+                }
+                None => return count
+            }
+        }
+        count
+    }
+
+    /// Iterative BFS reachability count from `start` using `Set<Id<GNode>>`.
+    pub fn reachable_count(self, start: Id<GNode>) -> usize {
+        if !self.has_node(start) {
+            return 0usize
+        }
+        let mut seen: Set<Id<GNode>> = Set.new()
+        let mut stack: Vec<Id<GNode>> = Vec.new()
+        let _ = seen.insert(start)
+        stack.push(start)
+        while stack.len() > 0usize {
+            let cur_id = match stack.pop() {
+                Some(x) => x
+                None => break
+            }
+            let mut e_opt = match self.nodes.get(cur_id) {
+                Some(n) => n.first_out
+                None => None
+            }
+            while true {
+                match e_opt {
+                    Some(eid) => {
+                        match self.edges.get(eid) {
+                            Some(e) => {
+                                if self.has_node(e.to) && seen.insert(e.to) {
+                                    stack.push(e.to)
+                                }
+                                e_opt = e.next_out
+                            }
+                            None => break
+                        }
+                    }
+                    None => break
+                }
+            }
+        }
+        seen.len()
+    }
+
+    /// Iterative 3-color DFS cycle detection (`1` = visiting, `2` = done).
+    pub fn has_cycle(self) -> bool {
+        let mut color: Map<Id<GNode>, i32> = Map.new()
+        let mut work_id: Vec<Id<GNode>> = Vec.new()
+        let mut work_exit: Vec<bool> = Vec.new()
+        let mut i = 0usize
+        while i < self.node_ids.len() {
+            let seed = self.node_ids[i]
+            i += 1usize
+            if !self.has_node(seed) || color.contains_key(seed) {
+                continue
+            }
+            work_id.push(seed)
+            work_exit.push(false)
+            while work_id.len() > 0usize {
+                let u = match work_id.pop() {
+                    Some(x) => x
+                    None => break
+                }
+                let exiting = match work_exit.pop() {
+                    Some(b) => b
+                    None => break
+                }
+                if exiting {
+                    color.insert(u, 2)
+                    continue
+                }
+                if color.get(u) == Some(2) {
+                    continue
+                }
+                color.insert(u, 1)
+                work_id.push(u)
+                work_exit.push(true)
+                let mut e_opt = match self.nodes.get(u) {
+                    Some(n) => n.first_out
+                    None => None
+                }
+                while true {
+                    match e_opt {
+                        Some(eid) => {
+                            match self.edges.get(eid) {
+                                Some(e) => {
+                                    if self.has_node(e.to) {
+                                        let st = color.get(e.to)
+                                        if st == Some(1) {
+                                            return true
+                                        }
+                                        if st == None {
+                                            work_id.push(e.to)
+                                            work_exit.push(false)
+                                        }
+                                    }
+                                    e_opt = e.next_out
+                                }
+                                None => break
+                            }
+                        }
+                        None => break
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+test "graph nodes edges bfs cycle and stale handles" {
+    let mut g = Graph.new()
+    let a = g.add_node(1)
+    let b = g.add_node(2)
+    let c = g.add_node(3)
+    let d = g.add_node(4)
+    assert g.node_count() == 4usize
+    let _ = g.add_edge(a, b, 1)
+    let _ = g.add_edge(b, c, 2)
+    let _ = g.add_edge(a, c, 3)
+    assert g.edge_count() == 3usize
+    assert g.out_degree(a) == 2usize
+    assert g.reachable_count(a) == 3usize
+    assert !g.has_cycle()
+    let _ = g.add_edge(c, a, 4)
+    assert g.has_cycle()
+    match g.remove_node(c) {
+        Some(n) => { assert n.label == 3 }
+        None => { assert false }
+    }
+    assert !g.has_node(c)
+    assert !g.has_cycle()
+    assert g.node_label(d) == Some(4)
+}
