@@ -278,9 +278,10 @@
    "agent": "wren",
    "branch": "v0.1.0/work/L01-publish-one-semantic-contract-per-functi",
    "since": "2026-12-30T04:59:56Z",
-   "until": "2026-12-30T17:07:52Z",
+   "until": "2026-12-30T17:12:11Z",
    "writes": [
     "crates/slime-check/Cargo.toml",
+    "crates/slime-check/src/checker.rs",
     "crates/slime-check/src/lib.rs",
     "crates/slime-check/src/output.rs",
     "crates/slime-lower/src/lib.rs",
