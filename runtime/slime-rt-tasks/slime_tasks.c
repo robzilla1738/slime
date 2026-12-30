@@ -32,7 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(SLIME_RECORD_HEAP) && !defined(_WIN32)
+#if defined(SLIME_RECORD_HEAP)
 extern _Atomic uint8_t slime_record_enabled;
 extern void slime_runtime_record_tls_flush(void);
 #define SLIME_REC_TLS_FLUSH() do { \
@@ -348,6 +348,7 @@ static VOID WINAPI st_fiber_trampoline(void *arg) {
     for (;;) {
         f->result = f->step(f->frame, f->task_ctx);
         f->done = true;
+        SLIME_REC_TLS_FLUSH();
         SwitchToFiber(f->worker_fiber);
     }
 }
@@ -496,6 +497,7 @@ static void st_fiber_trampoline(void) {
     st_fiber_t *f = st_get_cur_fiber();
     f->result = f->step(f->frame, f->task_ctx);
     f->done = true;
+    SLIME_REC_TLS_FLUSH();
     st_fiber_swap(&f->ctx, &f->worker_ctx);
 }
 
@@ -4974,6 +4976,7 @@ int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_re
             break;
         }
         st_mutex_unlock(&pool->io_mu);
+        SLIME_REC_TLS_FLUSH();
         st_fiber_swap(&fib->ctx, &fib->worker_ctx);
         st_mutex_lock(&pool->io_mu);
     }
@@ -5061,6 +5064,7 @@ int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
             break;
         }
         st_mutex_unlock(&pool->io_mu);
+        SLIME_REC_TLS_FLUSH();
         st_fiber_swap(&fib->ctx, &fib->worker_ctx);
         st_mutex_lock(&pool->io_mu);
     }
