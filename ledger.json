@@ -474,6 +474,28 @@
     "docs/v0.1.0/evidence/orders/D07"
    ]
   },
+  "G02": {
+   "agent": "g02-builder",
+   "branch": "v0.1.0/work/G02-turn-ownership-into-layout-intelligence",
+   "commit": "5ec4e28d069268312837c7f1fdd6dbfe28bb23d8",
+   "evidence": "docs/v0.1.0/evidence/orders/G02/README.md",
+   "returned": "Round 1 blind adversarial review reproduced 13/15 failing assertions in crates/slime-mir/tests/g02_review_layout_adversarial.rs across layout.rs and layout_facts.rs: (1) compute_descriptor_digest and check_external_layout_stability omit field ty (f32->i32 passes Ok with identical digest); (2) describe_layout hides nested struct internal padding (Inner reorder passes Ok with padding_bytes=0 and identical digest); (3) Column { flattened_vecs: true } ignores flattening (2 fields instead of 3); (4) Row upload accounting reports 12 B instead of 32 B contiguous stride when one field is cold; (5) derive_layout_observability misses field borrows (&mut r.x), ColumnsSetAt/TableSetAt/ColumnsPop, and Handle locals when elem_type_id=None; (6) derive_nonalias_facts misses indirect/transitive extern calls (fn_escapes_local checks caller extern_c) and columns aliasing via Assign (c_alias = c); (7) derive_range_facts emits false proves_inbounds=true on AssertGuard after *p=999 ref mutation, unscoped ModuloBound after reassignment, unsigned [0,255] for narrowed signed Array<I32,4>, and unscoped BranchGuard applying to else branch. Controls, slime-lower (2/2), and slime-llvm (3/3 incl. 300-op Model/VM/LLVM O2/O3 fuzz) passed.",
+   "since": "2026-12-30T11:59:01Z",
+   "submitted": "2026-12-30T12:23:00Z",
+   "until": "2026-12-31T00:30:42Z",
+   "writes": [
+    "crates/slime-llvm/src/ops/module.rs",
+    "crates/slime-llvm/src/runtime/columns.rs",
+    "crates/slime-llvm/src/runtime/table_retain.rs",
+    "crates/slime-lower/src/compute_graph.rs",
+    "crates/slime-mir/src/graph/mod.rs",
+    "crates/slime-mir/src/graph/validate.rs",
+    "crates/slime-mir/src/layout.rs",
+    "crates/slime-mir/src/layout_facts.rs",
+    "crates/slime-mir/src/lib.rs",
+    "docs/v0.1.0/evidence/orders/G02"
+   ]
+  },
   "L08": {
    "agent": "l08-builder",
    "branch": "v0.1.0/work/L08-make-compile-time-code-predictable",
@@ -617,26 +639,6 @@
   }
  },
  "review": {
-  "G02": {
-   "agent": "g02-builder",
-   "branch": "v0.1.0/work/G02-turn-ownership-into-layout-intelligence",
-   "commit": "5ec4e28d069268312837c7f1fdd6dbfe28bb23d8",
-   "evidence": "docs/v0.1.0/evidence/orders/G02/README.md",
-   "since": "2026-12-30T11:59:01Z",
-   "submitted": "2026-12-30T12:23:00Z",
-   "writes": [
-    "crates/slime-llvm/src/ops/module.rs",
-    "crates/slime-llvm/src/runtime/columns.rs",
-    "crates/slime-llvm/src/runtime/table_retain.rs",
-    "crates/slime-lower/src/compute_graph.rs",
-    "crates/slime-mir/src/graph/mod.rs",
-    "crates/slime-mir/src/graph/validate.rs",
-    "crates/slime-mir/src/layout.rs",
-    "crates/slime-mir/src/layout_facts.rs",
-    "crates/slime-mir/src/lib.rs",
-    "docs/v0.1.0/evidence/orders/G02"
-   ]
-  },
   "G05": {
    "agent": "g05-builder",
    "branch": "v0.1.0/work/G05-make-device-buffers-obey-ownership",
