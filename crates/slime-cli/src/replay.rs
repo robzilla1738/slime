@@ -7,11 +7,17 @@ use std::fs;
 use std::path::Path;
 
 use slime_mir::{Module as MirModule, StructDef, Type as MirType};
+use slime_replay::task_orders::offline::{
+    decode_bundle_bin, ReplayDivergence, ReplayMatchMode, OFFLINE_BUNDLE_MAGIC,
+};
+use slime_replay::task_orders::por::replay_bundle_on_vm;
 use slime_replay::{
     decode_tape_bin, decode_tape_json, CheckpointStore, DeterminismProfile, Tape, TapeHeader,
+    EXIT_DIFF_FOR_REVIEW, EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_PASS,
 };
 use slime_vm::{
-    restore_world, snapshot_world, NullCapabilities, Value, VecWriteTracer, Vm, WriteEvent,
+    restore_world, snapshot_world, NullCapabilities, Value, VecWriteTracer, Vm, WorldSnapshot,
+    WriteEvent,
 };
 
 use crate::commands::{compile_verified_mir, json_escape, read_source, value_to_json};
@@ -580,6 +586,9 @@ fn load_tape(path: &str, mir: &MirModule, input_ty: &MirType) -> Result<Tape<Val
         return decode_tape_bin(&bytes).map_err(|e| format!("invalid binary tape: {e}"));
     }
     let text = std::str::from_utf8(&bytes).map_err(|e| format!("invalid utf-8 tape `{path}`: {e}"))?;
+    if text.contains("\"header\"") && text.contains("\"inputs\"") {
+        return decode_tape_json(text).map_err(|e| format!("invalid JSON tape `{path}`: {e}"));
+    }
     if let Ok(t) = decode_tape_json(text) {
         return Ok(t);
     }
@@ -633,7 +642,9 @@ fn run_prefix_with_checkpoints(
         if next_tick.is_multiple_of(10) || next_tick == tape.len() {
             let snap = snapshot_world(&cur)
                 .map_err(|e| format!("snapshot failed at tick {next_tick}: {e:?}"))?;
-            let _ = store.insert(next_tick, snap, false);
+            store
+                .insert(next_tick, snap, false)
+                .map_err(|e| format!("checkpoint insert failed at tick {next_tick}: {e}"))?;
         }
         states.push(cur.clone());
     }
@@ -721,8 +732,235 @@ fn load_and_branch(req: &BranchRequest<'_>) -> Result<BranchBundle, String> {
     })
 }
 
+fn hex_sha256(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn format_divergences_json(divs: &[ReplayDivergence]) -> String {
+    let mut out = String::from("[");
+    for (i, d) in divs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match d {
+            ReplayDivergence::ChangedRequest {
+                expected_seq,
+                expected_task_id,
+                got_task_id,
+                expected_cap,
+                expected_method,
+                got_cap,
+                got_method,
+                reason,
+                expected_args_sha256,
+                got_args_sha256,
+                changed_arg_index,
+            } => {
+                let idx_json = changed_arg_index
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "null".to_owned());
+                let _ = write!(
+                    out,
+                    "{{\"kind\":\"changed_request\",\"expected_seq\":{expected_seq},\"expected_task_id\":{expected_task_id},\"got_task_id\":{got_task_id},\"expected\":\"{}.{}\",\"got\":\"{}.{}\",\"reason\":\"{}\",\"expected_args_sha256\":\"{}\",\"got_args_sha256\":\"{}\",\"changed_arg_index\":{idx_json}}}",
+                    json_escape(expected_cap),
+                    json_escape(expected_method),
+                    json_escape(got_cap),
+                    json_escape(got_method),
+                    json_escape(reason),
+                    hex_sha256(expected_args_sha256),
+                    hex_sha256(got_args_sha256)
+                );
+            }
+            ReplayDivergence::UnrecordedEffect {
+                task_id,
+                cap,
+                method,
+                args_sha256,
+            } => {
+                let _ = write!(
+                    out,
+                    "{{\"kind\":\"unrecorded_effect\",\"task_id\":{task_id},\"effect\":\"{}.{}\",\"args_sha256\":\"{}\"}}",
+                    json_escape(cap),
+                    json_escape(method),
+                    hex_sha256(args_sha256)
+                );
+            }
+            ReplayDivergence::SkippedEffect {
+                seq,
+                task_id,
+                cap,
+                method,
+            } => {
+                let _ = write!(
+                    out,
+                    "{{\"kind\":\"skipped_effect\",\"seq\":{seq},\"task_id\":{task_id},\"effect\":\"{}.{}\"}}",
+                    json_escape(cap),
+                    json_escape(method)
+                );
+            }
+            ReplayDivergence::CausalOrderViolation {
+                seq,
+                missing_dep,
+                cap,
+                method,
+            } => {
+                let _ = write!(
+                    out,
+                    "{{\"kind\":\"causal_order_violation\",\"seq\":{seq},\"missing_dep\":{missing_dep},\"effect\":\"{}.{}\"}}",
+                    json_escape(cap),
+                    json_escape(method)
+                );
+            }
+            ReplayDivergence::ForbiddenInternalInjection { cap, method } => {
+                let _ = write!(
+                    out,
+                    "{{\"kind\":\"forbidden_internal_injection\",\"effect\":\"{}.{}\"}}",
+                    json_escape(cap),
+                    json_escape(method)
+                );
+            }
+        }
+    }
+    out.push(']');
+    out
+}
+
+fn cmd_replay_offline_bundle(req: ReplayRequest<'_>, bytes: &[u8]) -> Result<i32, String> {
+    let mut bundle = decode_bundle_bin(bytes).map_err(|e| format!("invalid offline bundle `{}`: {e}", req.tape))?;
+    let resume_cp = match req.tick {
+        Some(cp_id) => {
+            let cp = bundle
+                .checkpoints
+                .iter()
+                .find(|c| c.id == cp_id)
+                .ok_or_else(|| format!("checkpoint id {cp_id} not found in offline bundle `{}`", req.tape))?;
+            if let Some(wb) = &cp.world_bytes {
+                let world = restore_world(&WorldSnapshot { bytes: wb.clone() })
+                    .map_err(|e| format!("failed to restore checkpoint {cp_id} world: {e}"))?;
+                let mut new_args = vec![slime_replay::task_orders::offline::ReplayValue::from_vm(&world)
+                    .map_err(|e| format!("checkpoint world not portable: {e}"))?];
+                new_args.extend(bundle.entry_args.iter().cloned());
+                bundle.entry_args = new_args;
+            }
+            Some(cp_id)
+        }
+        None => {
+            if let Some(wb) = &bundle.initial_world_bytes {
+                let world = restore_world(&WorldSnapshot { bytes: wb.clone() })
+                    .map_err(|e| format!("failed to restore initial world: {e}"))?;
+                let mut new_args = vec![slime_replay::task_orders::offline::ReplayValue::from_vm(&world)
+                    .map_err(|e| format!("initial world not portable: {e}"))?];
+                new_args.extend(bundle.entry_args.iter().cloned());
+                bundle.entry_args = new_args;
+            }
+            None
+        }
+    };
+
+    let src = read_source(req.file)?;
+    let mir = compile_verified_mir(req.file, &src)?;
+    if mir.func_by_name(&bundle.entry_fn).is_none() {
+        return Err(format!("entry function `{}` not found in `{}`", bundle.entry_fn, req.file));
+    }
+    let mut vm = Vm::new(&mir);
+    let result = replay_bundle_on_vm(&mut vm, &bundle, ReplayMatchMode::StrictOrder, resume_cp)
+        .map_err(|e| format!("offline replay failed: {e}"))?;
+    let hr = &result.host_report;
+
+    let (verdict, exit_code) = if hr.incomplete_reason.is_some() {
+        ("inconclusive", EXIT_INCONCLUSIVE)
+    } else if hr.has_divergences() {
+        ("changed_request", EXIT_DIFF_FOR_REVIEW)
+    } else if result.reproduced_failing_seq {
+        ("reproduced_failure", EXIT_FAIL)
+    } else if result.trap_message.is_some() {
+        ("unexpected_failure", EXIT_FAIL)
+    } else if bundle.failing_seq.is_some() {
+        ("unexpected_pass", EXIT_DIFF_FOR_REVIEW)
+    } else {
+        ("ok", EXIT_PASS)
+    };
+
+    if req.json {
+        let failing_json = bundle
+            .failing_seq
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "null".to_owned());
+        let trap_json = result
+            .trap_message
+            .as_deref()
+            .map(|m| format!("\"{}\"", json_escape(m)))
+            .unwrap_or_else(|| "null".to_owned());
+        let incomplete_json = hr
+            .incomplete_reason
+            .as_deref()
+            .map(|m| format!("\"{}\"", json_escape(m)))
+            .unwrap_or_else(|| "null".to_owned());
+        let bound_reason_json = result
+            .bound
+            .bound_reason
+            .as_deref()
+            .map(|m| format!("\"{}\"", json_escape(m)))
+            .unwrap_or_else(|| "null".to_owned());
+        println!(
+            "{{\"format\":\"SLMOFF01\",\"scenario\":\"{}\",\"file\":\"{}\",\"bundle\":\"{}\",\"verdict\":\"{verdict}\",\"reproduced_failing_seq\":{},\"expected_failing_seq\":{failing_json},\"trap\":{trap_json},\"incomplete_reason\":{incomplete_json},\"live_writes\":{},\"live_reads\":{},\"denied_calls\":{},\"effects_replayed\":{},\"receipts_replayed\":{},\"checkpoints\":{},\"causal_links\":{},\"concurrent_pairs\":{},\"divergences\":{},\"native_interleavings_missing\":{},\"exhaustive\":{},\"coverage_claim\":\"{}\",\"bound\":{{\"max_executions\":{},\"max_depth\":{},\"max_steps_per_exec\":{},\"explored\":{},\"pruned_independent\":{},\"unfair_skipped\":{},\"hit_bound\":{},\"reason\":{bound_reason_json}}}}}",
+            json_escape(&bundle.scenario),
+            json_escape(req.file),
+            json_escape(req.tape),
+            result.reproduced_failing_seq,
+            hr.live_writes,
+            hr.live_reads,
+            hr.denied_calls,
+            hr.effects_replayed,
+            hr.receipts_replayed,
+            bundle.checkpoints.len(),
+            result.causal.links.len(),
+            result.causal.concurrent_pair_count,
+            format_divergences_json(&hr.divergences),
+            hr.native_interleavings_missing,
+            result.exhaustive,
+            json_escape(hr.coverage_claim),
+            result.bound.max_executions,
+            result.bound.max_depth,
+            result.bound.max_steps_per_exec,
+            result.bound.explored,
+            result.bound.pruned_independent,
+            result.bound.unfair_skipped,
+            result.bound.hit_bound
+        );
+    } else {
+        println!(
+            "offline replay [{}] {}: verdict={verdict} (replayed {} effects, {} receipts, live_writes={}, denied={}, checkpoints={}, coverage={})",
+            bundle.scenario,
+            req.file,
+            hr.effects_replayed,
+            hr.receipts_replayed,
+            hr.live_writes,
+            hr.denied_calls,
+            bundle.checkpoints.len(),
+            hr.coverage_claim
+        );
+        if let Some(msg) = &result.trap_message {
+            println!("  trap: {msg}");
+        }
+        if !hr.divergences.is_empty() {
+            println!("  divergences: {}", hr.divergences.len());
+        }
+    }
+    Ok(exit_code)
+}
+
 /// `slime replay <file> --tape <tape> [--tick N] [--init FN] [--step FN] [--params FN] [--json]`
 pub fn cmd_replay(req: ReplayRequest<'_>) -> Result<i32, String> {
+    if let Ok(raw) = fs::read(req.tape) {
+        if raw.starts_with(OFFLINE_BUNDLE_MAGIC) {
+            return cmd_replay_offline_bundle(req, &raw);
+        }
+    }
     let src = read_source(req.file)?;
     let mir = compile_verified_mir(req.file, &src)?;
     let spec = resolve_entry_spec(&mir, req.init_fn, req.step_fn, req.params_fn, false)?;
