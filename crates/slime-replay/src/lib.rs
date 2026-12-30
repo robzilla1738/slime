@@ -6,6 +6,7 @@
 pub mod clock;
 pub mod codec;
 pub mod error;
+pub mod identity;
 pub mod mini_json;
 pub mod native_lifecycle;
 pub mod policy;
@@ -27,6 +28,15 @@ pub mod vm_trace;
 
 pub use codec::{decode_tape_bin, decode_tape_json, encode_tape_bin, encode_tape_json};
 pub use error::ReplayError;
+pub use identity::{
+    decode_identity_trace_bin, decode_identity_trace_json, encode_identity_trace_bin,
+    encode_identity_trace_json, link_execution_traces, resolve_blame, BlameAttribution,
+    CausalEdge, CausalEdgeKind, CoverageManifest, DataClass, EventIdentity, ExecutionEngine,
+    IdentityError, IdentityEvent, IdentityTrace, InconclusiveReason, LinkedEventPair,
+    ObservationVerdict, OmissionReason, OperationIdentity, Precision, ResourceFamily,
+    ResourceIdentity, SpanIdentity, TaskIdentity, EXEC_IDENTITY_MAGIC, EXEC_IDENTITY_VERSION,
+    MAX_IDENTITY_BYTES, MAX_IDENTITY_EVENTS,
+};
 pub use prop::{
     decode_replay_token, encode_replay_token, generate_args, generate_value, mutate_value,
     render_regression_test, render_regression_test_typed, shrink_args, shrink_value, BranchEdge, CorpusEntry,

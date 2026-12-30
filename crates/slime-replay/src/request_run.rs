@@ -630,6 +630,12 @@ impl RequestArchive {
     /// Decode `SLMRUN02`. If a crash truncated/corrupted a trailing frame, recover all
     /// intact preceding frames and mark `truncated_tail = true` + `torn_at_byte`.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > MAX_SLMRUN02_BYTES {
+            return Err(format!(
+                "SLMRUN02 archive ({} bytes) exceeds byte limit {MAX_SLMRUN02_BYTES}",
+                bytes.len()
+            ));
+        }
         if bytes.len() < 8 + 4 + 8 || !bytes.starts_with(SLMRUN02_MAGIC) {
             return Err("invalid SLMRUN02 magic or truncated header".to_owned());
         }
@@ -793,6 +799,12 @@ impl RequestArchive {
         let mut replies = BTreeSet::new();
         let mut open_handles = BTreeSet::new();
 
+        if self.header.format_version != SLMRUN02_VERSION {
+            gaps.push(format!(
+                "incompatible_version:{}",
+                self.header.format_version
+            ));
+        }
         if self.truncated_tail {
             gaps.push(format!(
                 "crash_truncated@byte:{}",
@@ -913,20 +925,7 @@ impl RequestArchive {
             per_request.insert(req, status.to_owned());
         }
 
-        let has_blocking_gap = self.truncated_tail
-            || gaps.iter().any(|g| {
-                g.starts_with("ambiguous_commit")
-                    || g.starts_with("incomplete_request")
-                    || g.starts_with("ring_overflow")
-                    || g.starts_with("byte_limit")
-                    || g.starts_with("missing_input")
-                    || g.starts_with("redaction")
-                    || g.starts_with("unknown_schema")
-                    || g.starts_with("unsupported_effect")
-                    || g.starts_with("unrecorded_schedule")
-                    || g.starts_with("crash_truncated")
-            })
-            || !self.header.complete;
+        let has_blocking_gap = self.truncated_tail || !self.header.complete || !gaps.is_empty();
 
         ReconcileReport {
             complete: !has_blocking_gap,

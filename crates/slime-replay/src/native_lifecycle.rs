@@ -29,6 +29,7 @@ impl Lifecycle {
                 Json::Arr(self.violations.iter().map(Json::s).collect()),
             ),
             ("complete", Json::Bool(true)),
+            ("valid", Json::Bool(self.valid())),
             ("scope", Json::s("NetConn,DbConn,DbStmt,DbTx")),
         ])
     }
@@ -78,7 +79,7 @@ pub fn inspect(archive: &RequestArchive, expected: &[&str]) -> Result<Lifecycle,
             if *last >= handle.generation || !live.insert((kind, handle)) {
                 violations.push(format!("reused {kind} {} at {}", handle.label(), event.seq));
             }
-            *last = handle.generation;
+            *last = (*last).max(handle.generation);
         } else {
             closed += 1;
             if !live.remove(&(kind, handle)) {
@@ -111,8 +112,16 @@ pub fn check_atomicity(
     capture: &RequestArchive,
     changed: &BTreeSet<String>,
 ) -> Result<Option<String>, String> {
+    let reconciliation = capture.reconcile();
+    if !reconciliation.complete || !reconciliation.gaps.is_empty() {
+        return Err(format!(
+            "incomplete recording for atomicity check: {:?}",
+            reconciliation.gaps
+        ));
+    }
     let mut active = None;
     let mut transactions = BTreeMap::new();
+    let mut tx_generations: BTreeMap<u32, u32> = BTreeMap::new();
     let mut committed = BTreeSet::new();
     let mut received = BTreeSet::new();
     for event in &capture.events {
@@ -136,13 +145,19 @@ pub fn check_atomicity(
                     if current != rid {
                         return Err(format!("transaction outside request {current}"));
                     }
-                    transactions.insert(
-                        event.handle.ok_or("missing transaction handle")?,
-                        (rid, false),
-                    );
+                    let handle = event.handle.ok_or("missing transaction handle")?;
+                    let last = tx_generations.entry(handle.slot).or_insert(0);
+                    if *last >= handle.generation || transactions.contains_key(&handle) {
+                        return Err(format!("reused transaction handle {}", handle.label()));
+                    }
+                    *last = handle.generation;
+                    transactions.insert(handle, (rid, false));
                 }
             }
-            RunEventKind::TxCommitIntent | RunEventKind::TxOutcome if active.is_some() => {
+            RunEventKind::TxCommitIntent | RunEventKind::TxOutcome => {
+                if active.is_none() {
+                    return Err(format!("transaction event outside active request for {rid}"));
+                }
                 let handle = event.handle.ok_or("missing transaction handle")?;
                 let (owner, intent) = transactions
                     .get_mut(&handle)

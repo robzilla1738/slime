@@ -200,6 +200,15 @@ pub fn apply_schema_plan(
     new_def: &StructDef,
     plan: &SchemaPlan,
 ) -> Result<Value, ReplayError> {
+    let expected_new = struct_schema_hash(new_def);
+    if plan.new_hash != expected_new {
+        return Err(ReplayError::SchemaIncompatible {
+            reason: format!(
+                "schema plan target hash 0x{:016x} does not match `{}` (0x{:016x})",
+                plan.new_hash, new_def.name, expected_new
+            ),
+        });
+    }
     let Value::Struct { fields: old_fields, .. } = old_world else {
         return Err(ReplayError::SchemaIncompatible {
             reason: "expected flat Value::Struct for schema transition".into(),
@@ -216,10 +225,20 @@ pub fn apply_schema_plan(
                     .ok_or_else(|| ReplayError::SchemaIncompatible {
                         reason: format!("old field index {} out of bounds", old_idx),
                     })?;
-                new_fields[*new_idx] = val.clone();
+                let slot = new_fields
+                    .get_mut(*new_idx)
+                    .ok_or_else(|| ReplayError::SchemaIncompatible {
+                        reason: format!("new field index {} out of bounds", new_idx),
+                    })?;
+                *slot = val.clone();
             }
             FieldAction::Default { new_idx, value, .. } => {
-                new_fields[*new_idx] = value.clone();
+                let slot = new_fields
+                    .get_mut(*new_idx)
+                    .ok_or_else(|| ReplayError::SchemaIncompatible {
+                        reason: format!("new field index {} out of bounds", new_idx),
+                    })?;
+                *slot = value.clone();
             }
             FieldAction::Drop { .. } => {}
         }
