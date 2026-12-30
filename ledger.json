@@ -602,6 +602,28 @@
     "runtime/slime-rt-clap/slime_clap_shim.c"
    ]
   },
+  "M01": {
+   "agent": "m01-builder",
+   "branch": "v0.1.0/work/M01-the-same-answer-on-every-gpu",
+   "since": "2026-12-30T14:10:20Z",
+   "until": "2026-12-31T02:10:20Z",
+   "writes": [
+    "crates/slime-diagnostics/src/explain.rs",
+    "crates/slime-gpu/src/error.rs",
+    "crates/slime-gpu/src/exact",
+    "crates/slime-gpu/src/ir.rs",
+    "crates/slime-gpu/src/lib.rs",
+    "crates/slime-gpu/src/naga_emit.rs",
+    "crates/slime-gpu/src/ptx.rs",
+    "crates/slime-gpu/src/validate.rs",
+    "crates/slime-lower/src/gpu/mod.rs",
+    "crates/slime-replay/src/lib.rs",
+    "crates/slime-replay/src/slimerun.rs",
+    "crates/slime-vm/src/gpu/eval.rs",
+    "docs/v0.1.0/evidence/orders/M01",
+    "runtime/gpu-tests"
+   ]
+  },
   "P05": {
    "agent": "p05-builder",
    "branch": "v0.1.0/work/P05-replace-one-rust-module-with-slime",
