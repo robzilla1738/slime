@@ -1,6 +1,6 @@
 //! LSP 3.17 JSON-RPC request/notification server backed by [`slime_db::SlimeDb`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -28,6 +28,9 @@ pub struct LspServer {
     single_buffer: bool,
     target: TargetKind,
     buffer: slime_pkg::BufferSession,
+    // Bounded set of request IDs cancelled via `$/cancelRequest`.
+    cancelled_ids: BTreeSet<String>,
+    cancelled_order: VecDeque<String>,
     initialized: bool,
     shutdown_requested: bool,
 }
@@ -49,6 +52,8 @@ impl LspServer {
             single_buffer: false,
             target: TargetKind::Native,
             buffer: slime_pkg::BufferSession::default(),
+            cancelled_ids: BTreeSet::new(),
+            cancelled_order: VecDeque::new(),
             initialized: false,
             shutdown_requested: false,
         }
@@ -110,6 +115,31 @@ impl LspServer {
 
         if method == "exit" {
             return (Vec::new(), true);
+        }
+
+        if method == "$/cancelRequest" {
+            if let Some(key) = params.and_then(|p| p.get("id")).and_then(cancel_id_key) {
+                if self.cancelled_ids.insert(key.clone()) {
+                    self.cancelled_order.push_back(key);
+                    if self.cancelled_order.len() > 1024 {
+                        if let Some(old) = self.cancelled_order.pop_front() {
+                            self.cancelled_ids.remove(&old);
+                        }
+                    }
+                }
+            }
+            return (Vec::new(), false);
+        }
+
+        if let Some(ref req_id) = id {
+            if let Some(key) = cancel_id_key(req_id) {
+                if self.cancelled_ids.remove(&key) {
+                    return (
+                        vec![rpc_error(req_id.clone(), -32800, "Request cancelled")],
+                        false,
+                    );
+                }
+            }
         }
 
         if !self.initialized && method != "initialize" {
@@ -912,6 +942,14 @@ fn document_version(td: &JsonValue) -> Result<Option<i32>, ()> {
         None => Ok(None),
         Some(JsonValue::Number(n)) if f64::from(*n as i32) == *n => Ok(Some(*n as i32)),
         _ => Err(()),
+    }
+}
+
+fn cancel_id_key(id: &JsonValue) -> Option<String> {
+    match id {
+        JsonValue::Number(n) => Some(format!("n:{n}")),
+        JsonValue::String(s) => Some(format!("s:{s}")),
+        _ => None,
     }
 }
 

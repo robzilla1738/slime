@@ -207,6 +207,156 @@ impl ExternArgMode {
     }
 }
 
+/// Exhaustively visits every [`FuncId`] stored inside `MirIntrinsic` (no wildcard arm).
+fn visit_intrinsic_func_ids(intr: &MirIntrinsic, visit: &mut impl FnMut(FuncId)) {
+    match intr {
+        MirIntrinsic::SharedDrop { drop_fn, .. } => {
+            if let Some(fid) = drop_fn {
+                visit(*fid);
+            }
+        }
+        MirIntrinsic::LockWith { callback, .. } => visit(*callback),
+        MirIntrinsic::TaskScopeRun { tasks, on_cancel } => {
+            for fid in tasks.iter().chain(on_cancel.iter()) {
+                visit(*fid);
+            }
+        }
+        MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
+            visit(*task_fn);
+            if let Some(fid) = on_cancel {
+                visit(*fid);
+            }
+            if let Some(fid) = discard {
+                visit(*fid);
+            }
+        }
+        MirIntrinsic::ParForReduce { map_leaf, merge, .. } => {
+            visit(*map_leaf);
+            visit(*merge);
+        }
+        MirIntrinsic::SharedNew { .. }
+        | MirIntrinsic::SharedClone { .. }
+        | MirIntrinsic::SharedGet { .. }
+        | MirIntrinsic::SharedRefCount { .. }
+        | MirIntrinsic::FatPtrMake { .. }
+        | MirIntrinsic::FatPtrCall { .. }
+        | MirIntrinsic::FatPtrDrop { .. }
+        | MirIntrinsic::AtomicU64New
+        | MirIntrinsic::AtomicU64Load
+        | MirIntrinsic::AtomicU64Store
+        | MirIntrinsic::AtomicU64FetchAdd
+        | MirIntrinsic::AtomicU64CompareExchange
+        | MirIntrinsic::AtomicU64Drop
+        | MirIntrinsic::AtomicBoolNew
+        | MirIntrinsic::AtomicBoolLoad
+        | MirIntrinsic::AtomicBoolStore
+        | MirIntrinsic::AtomicBoolSwap
+        | MirIntrinsic::AtomicBoolDrop
+        | MirIntrinsic::ChanNew { .. }
+        | MirIntrinsic::ChanNewRendezvous { .. }
+        | MirIntrinsic::ChanSend { .. }
+        | MirIntrinsic::ChanTrySendOwned { .. }
+        | MirIntrinsic::ChanRecv { .. }
+        | MirIntrinsic::ChanTryRecv { .. }
+        | MirIntrinsic::ChanRecvState { .. }
+        | MirIntrinsic::ChanRecvWait { .. }
+        | MirIntrinsic::ChanSendWait { .. }
+        | MirIntrinsic::NetWait { .. }
+        | MirIntrinsic::ChanClose
+        | MirIntrinsic::ChanDrop
+        | MirIntrinsic::LockNew { .. }
+        | MirIntrinsic::LockAcquire
+        | MirIntrinsic::LockRelease
+        | MirIntrinsic::LockDrop
+        | MirIntrinsic::TaskScopeNew
+        | MirIntrinsic::TaskScopeSetLimit
+        | MirIntrinsic::TaskScopeJoin
+        | MirIntrinsic::FAsinF32
+        | MirIntrinsic::FAcosF32
+        | MirIntrinsic::FAsinF64
+        | MirIntrinsic::FAcosF64
+        | MirIntrinsic::ExternCall { .. } => {}
+    }
+}
+
+/// Exhaustively rewrites every [`FuncId`] stored inside `MirIntrinsic` (no wildcard arm).
+fn visit_intrinsic_func_ids_mut(
+    intr: &mut MirIntrinsic,
+    map: &mut impl FnMut(&FuncId) -> Option<FuncId>,
+) -> Option<()> {
+    match intr {
+        MirIntrinsic::SharedDrop { drop_fn, .. } => {
+            if let Some(fid) = drop_fn {
+                *fid = map(fid)?;
+            }
+        }
+        MirIntrinsic::LockWith { callback, .. } => {
+            *callback = map(callback)?;
+        }
+        MirIntrinsic::TaskScopeRun { tasks, on_cancel } => {
+            for fid in tasks.iter_mut().chain(on_cancel.iter_mut()) {
+                *fid = map(fid)?;
+            }
+        }
+        MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
+            *task_fn = map(task_fn)?;
+            if let Some(fid) = on_cancel {
+                *fid = map(fid)?;
+            }
+            if let Some(fid) = discard {
+                *fid = map(fid)?;
+            }
+        }
+        MirIntrinsic::ParForReduce { map_leaf, merge, .. } => {
+            *map_leaf = map(map_leaf)?;
+            *merge = map(merge)?;
+        }
+        MirIntrinsic::SharedNew { .. }
+        | MirIntrinsic::SharedClone { .. }
+        | MirIntrinsic::SharedGet { .. }
+        | MirIntrinsic::SharedRefCount { .. }
+        | MirIntrinsic::FatPtrMake { .. }
+        | MirIntrinsic::FatPtrCall { .. }
+        | MirIntrinsic::FatPtrDrop { .. }
+        | MirIntrinsic::AtomicU64New
+        | MirIntrinsic::AtomicU64Load
+        | MirIntrinsic::AtomicU64Store
+        | MirIntrinsic::AtomicU64FetchAdd
+        | MirIntrinsic::AtomicU64CompareExchange
+        | MirIntrinsic::AtomicU64Drop
+        | MirIntrinsic::AtomicBoolNew
+        | MirIntrinsic::AtomicBoolLoad
+        | MirIntrinsic::AtomicBoolStore
+        | MirIntrinsic::AtomicBoolSwap
+        | MirIntrinsic::AtomicBoolDrop
+        | MirIntrinsic::ChanNew { .. }
+        | MirIntrinsic::ChanNewRendezvous { .. }
+        | MirIntrinsic::ChanSend { .. }
+        | MirIntrinsic::ChanTrySendOwned { .. }
+        | MirIntrinsic::ChanRecv { .. }
+        | MirIntrinsic::ChanTryRecv { .. }
+        | MirIntrinsic::ChanRecvState { .. }
+        | MirIntrinsic::ChanRecvWait { .. }
+        | MirIntrinsic::ChanSendWait { .. }
+        | MirIntrinsic::NetWait { .. }
+        | MirIntrinsic::ChanClose
+        | MirIntrinsic::ChanDrop
+        | MirIntrinsic::LockNew { .. }
+        | MirIntrinsic::LockAcquire
+        | MirIntrinsic::LockRelease
+        | MirIntrinsic::LockDrop
+        | MirIntrinsic::TaskScopeNew
+        | MirIntrinsic::TaskScopeSetLimit
+        | MirIntrinsic::TaskScopeJoin
+        | MirIntrinsic::FAsinF32
+        | MirIntrinsic::FAcosF32
+        | MirIntrinsic::FAsinF64
+        | MirIntrinsic::FAcosF64
+        | MirIntrinsic::ExternCall { .. } => {}
+    }
+    Some(())
+}
+
 #[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Function {
     pub id: FuncId,
@@ -257,6 +407,9 @@ impl Function {
         let blank = Span::synthetic();
         self.span = blank;
         self.lexical_scopes.clear();
+        for fact in &mut self.carried_transfer {
+            fact.span = blank;
+        }
         for local in &mut self.locals {
             local.span = blank;
         }
@@ -299,6 +452,9 @@ impl Function {
         if old == new {
             return true;
         }
+        if self.has_embedded_dbg_offset() {
+            return false;
+        }
         let ok = |span: Span| -> bool {
             if span.is_synthetic() {
                 return true;
@@ -310,6 +466,7 @@ impl Function {
                 && new.start.checked_add(span.end - old.start).is_some()
         };
         if !ok(self.span)
+            || !self.carried_transfer.iter().all(|f| ok(f.span))
             || !self.lexical_scopes.iter().all(|&s| ok(s))
             || !self.locals.iter().all(|l| ok(l.span))
         {
@@ -324,6 +481,21 @@ impl Function {
             }
         }
         true
+    }
+
+    fn has_embedded_dbg_offset(&self) -> bool {
+        // `dbg(expr)` bakes `dbg@<byte_offset>: ` into StaticBytes, so moving
+        // the function changes its runtime output and must re-lower cleanly.
+        self.blocks.iter().flat_map(|b| &b.stmts).any(|stmt| {
+            matches!(
+                stmt,
+                Statement::Assign { rvalue: Rvalue::StaticBytes(bytes), .. }
+                    if bytes
+                        .strip_prefix(b"dbg@")
+                        .and_then(|rest| rest.strip_suffix(b": "))
+                        .is_some_and(|digits| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit))
+            )
+        })
     }
 
     /// Relocate every source location in place after a byte-identical move.
@@ -357,6 +529,9 @@ impl Function {
         }
         if old == new {
             return true;
+        }
+        if self.has_embedded_dbg_offset() {
+            return false;
         }
         let old_start = old.start;
         let old_end = old.end;
@@ -412,6 +587,20 @@ impl Function {
         if !shift_one(&mut self.span) {
             return false;
         }
+        let mut fail_fact = None;
+        for (i, fact) in self.carried_transfer.iter_mut().enumerate() {
+            if !shift_one(&mut fact.span) {
+                fail_fact = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = fail_fact {
+            for fact in self.carried_transfer[..i].iter_mut().rev() {
+                undo_one(&mut fact.span);
+            }
+            undo_one(&mut self.span);
+            return false;
+        }
         let mut fail_scope = None;
         for (i, s) in self.lexical_scopes.iter_mut().enumerate() {
             if !shift_one(s) {
@@ -422,6 +611,9 @@ impl Function {
         if let Some(i) = fail_scope {
             for s in self.lexical_scopes[..i].iter_mut().rev() {
                 undo_one(s);
+            }
+            for fact in self.carried_transfer.iter_mut().rev() {
+                undo_one(&mut fact.span);
             }
             undo_one(&mut self.span);
             return false;
@@ -439,6 +631,9 @@ impl Function {
             }
             for s in self.lexical_scopes.iter_mut().rev() {
                 undo_one(s);
+            }
+            for fact in self.carried_transfer.iter_mut().rev() {
+                undo_one(&mut fact.span);
             }
             undo_one(&mut self.span);
             return false;
@@ -476,6 +671,9 @@ impl Function {
             }
             for s in self.lexical_scopes.iter_mut().rev() {
                 undo_one(s);
+            }
+            for fact in self.carried_transfer.iter_mut().rev() {
+                undo_one(&mut fact.span);
             }
             undo_one(&mut self.span);
             return false;
@@ -517,6 +715,132 @@ impl Function {
         }
         self.visit_func_ids_mut(|id| (!targets.contains(id)).then_some(*id))
             .is_none()
+    }
+
+    /// Visits every [`FuncId`] referenced by `call_cleanup`, `intrinsic`, statements, or terminators.
+    pub fn visit_func_ids(&self, mut visit: impl FnMut(FuncId)) {
+        fn operand(value: &Operand, visit: &mut impl FnMut(FuncId)) {
+            if let Operand::FuncRef(id) = value {
+                visit(*id);
+            }
+        }
+        fn operands(values: &[Operand], visit: &mut impl FnMut(FuncId)) {
+            for value in values {
+                operand(value, visit);
+            }
+        }
+        for (_, drop_fn) in self.call_cleanup.values().flatten() {
+            visit(*drop_fn);
+        }
+        if let Some(intr) = &self.intrinsic {
+            visit_intrinsic_func_ids(intr, &mut visit);
+        }
+        for block in &self.blocks {
+            for statement in &block.stmts {
+                match statement {
+                    Statement::Assign { rvalue, .. } => match rvalue {
+                        Rvalue::Use(op)
+                        | Rvalue::UnaryOp { operand: op, .. }
+                        | Rvalue::Cast { operand: op, .. }
+                        | Rvalue::TableNew { capacity: op, .. }
+                        | Rvalue::Alloc { count: op, .. }
+                        | Rvalue::TableContains { handle: op, .. }
+                        | Rvalue::TableInsert { value: op, .. }
+                        | Rvalue::TableTryInsert { value: op, .. }
+                        | Rvalue::TableGet { handle: op, .. }
+                        | Rvalue::TableGetMut { handle: op, .. }
+                        | Rvalue::TableGetAt { dense_index: op, .. }
+                        | Rvalue::TableHandleAt { dense_index: op, .. }
+                        | Rvalue::ColumnsNew { capacity: op, .. }
+                        | Rvalue::ColumnsGetAt { index: op, .. }
+                        | Rvalue::ColumnsTryPush { value: op, .. } => operand(op, &mut visit),
+                        Rvalue::BinaryOp { lhs, rhs, .. } => {
+                            operand(lhs, &mut visit);
+                            operand(rhs, &mut visit);
+                        }
+                        Rvalue::Aggregate { operands: values, .. } => operands(values, &mut visit),
+                        Rvalue::Subslice { start, end, .. } => {
+                            operand(start, &mut visit);
+                            operand(end, &mut visit);
+                        }
+                        Rvalue::Borrow { .. }
+                        | Rvalue::EnumTag(_)
+                        | Rvalue::StaticBytes(_)
+                        | Rvalue::Len(_)
+                        | Rvalue::SliceOffset { .. }
+                        | Rvalue::ReadGlobal(_)
+                        | Rvalue::TableLen { .. }
+                        | Rvalue::BufferView { .. }
+                        | Rvalue::FreezeBuffer { .. }
+                        | Rvalue::ColumnsLen { .. }
+                        | Rvalue::ColumnsCap { .. }
+                        | Rvalue::ColumnsProject { .. }
+                        | Rvalue::ColumnsViewLen { .. }
+                        | Rvalue::ColumnsViewField { .. }
+                        | Rvalue::TableIntoColumns { .. }
+                        | Rvalue::ColumnsIntoTable { .. } => {}
+                    },
+                    Statement::WriteGlobal { value, .. }
+                    | Statement::TableReserve { additional: value, .. }
+                    | Statement::TableRemove { handle: value, .. }
+                    | Statement::TableSwapRemove { handle: value, .. }
+                    | Statement::ColumnsReserve { additional: value, .. }
+                    | Statement::ColumnsPush { value, .. }
+                    | Statement::ColumnsRemove { index: value, .. }
+                    | Statement::ColumnsSwapRemove { index: value, .. }
+                    | Statement::Assert { cond: value, .. } => operand(value, &mut visit),
+                    Statement::TableSet { handle: a, value: b, .. }
+                    | Statement::TableSetAt { dense_index: a, value: b, .. }
+                    | Statement::ColumnsSetAt { index: a, value: b, .. } => {
+                        operand(a, &mut visit);
+                        operand(b, &mut visit);
+                    }
+                    Statement::TableRetainMut { callback, extra_args, .. }
+                    | Statement::ColumnsRetainMut { callback, extra_args, .. }
+                    | Statement::TableForEachPairMut { callback, extra_args, .. } => {
+                        visit(*callback);
+                        operands(extra_args, &mut visit);
+                    }
+                    Statement::ColumnsWithAt { index, callback, extra_args, .. } => {
+                        operand(index, &mut visit);
+                        visit(*callback);
+                        operands(extra_args, &mut visit);
+                    }
+                    Statement::TablePairMut {
+                        callback,
+                        handle_a,
+                        handle_b,
+                        extra_args,
+                        ..
+                    } => {
+                        visit(*callback);
+                        operand(handle_a, &mut visit);
+                        operand(handle_b, &mut visit);
+                        operands(extra_args, &mut visit);
+                    }
+                    Statement::CapabilityCall { args, .. } => operands(args, &mut visit),
+                    Statement::Print { value: Some(op), .. } => operand(op, &mut visit),
+                    Statement::Print { value: None, .. }
+                    | Statement::Swap { .. }
+                    | Statement::ColumnsClear { .. }
+                    | Statement::ColumnsPop { .. }
+                    | Statement::Drop { .. }
+                    | Statement::StorageLive { .. }
+                    | Statement::StorageDead { .. }
+                    | Statement::Nop { .. } => {}
+                }
+            }
+            match &block.terminator {
+                Terminator::Branch { cond, .. }
+                | Terminator::SwitchInt { discr: cond, .. }
+                | Terminator::Return { value: cond, .. } => operand(cond, &mut visit),
+                Terminator::Call { callee, args, .. } => {
+                    operand(callee, &mut visit);
+                    operands(args, &mut visit);
+                }
+                Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
+            }
+        }
     }
 
     fn visit_func_ids_mut(
@@ -571,6 +895,9 @@ impl Function {
         }
         for (_, drop_fn) in self.call_cleanup.values_mut().flatten() {
             *drop_fn = map(drop_fn)?;
+        }
+        if let Some(intr) = &mut self.intrinsic {
+            visit_intrinsic_func_ids_mut(intr, &mut map)?;
         }
         for block in &mut self.blocks {
             for statement in &mut block.stmts {
