@@ -36,7 +36,14 @@ pub fn translate_type(ty: &Type, self_ty_name: Option<&str>) -> MappedType {
     match ty {
         Type::Path(tp) => {
             if let Some(qself) = &tp.qself {
-                let inner = translate_type(&qself.ty, self_ty_name).text;
+                let inner = match qself.ty.as_ref() {
+                    Type::Slice(_) | Type::Array(_) => "Vec".to_owned(),
+                    Type::Infer(_) => "Self".to_owned(),
+                    _ => {
+                        let raw = translate_type(&qself.ty, self_ty_name).text;
+                        strip_generic_args(&raw).to_owned()
+                    }
+                };
                 let rest: Vec<String> = tp
                     .path
                     .segments
@@ -133,8 +140,10 @@ pub fn translate_type(ty: &Type, self_ty_name: Option<&str>) -> MappedType {
         }
         Type::ImplTrait(it) => {
             let bounds = format_trait_bounds(&it.bounds, self_ty_name);
-            let primary = bounds.split(" + ").next().unwrap_or("()");
-            let rendered = if bounds.contains(" + ") {
+            let rendered = if bounds.is_empty() {
+                "()".to_owned()
+            } else if bounds.contains(" + ") {
+                let primary = bounds.split(" + ").next().unwrap_or("()");
                 format!("{primary} /* + {} */", bounds.strip_prefix(primary).unwrap_or("").trim_start_matches(" + "))
             } else {
                 bounds.clone()
@@ -239,7 +248,12 @@ pub fn translate_type_path(path: &Path, self_ty_name: Option<&str>) -> MappedTyp
             continue;
         }
         let escaped = if name == "Self" {
-            self_ty_name.unwrap_or("Self").to_owned()
+            match self_ty_name {
+                Some(s) if idx + 1 < segs.len() && s.starts_with('[') => "Vec".to_owned(),
+                Some(s) if idx + 1 < segs.len() && s.starts_with('(') => "Self".to_owned(),
+                Some(s) => s.to_owned(),
+                None => "Self".to_owned(),
+            }
         } else {
             escape_path_seg(&name)
         };
@@ -320,9 +334,19 @@ pub fn translate_path_args(
             if items.is_empty() {
                 (String::new(), note)
             } else if is_type_pos {
-                (format!("<{}>", items.join(", ")), note)
+                let joined = items.join(", ");
+                if joined.ends_with('>') {
+                    (format!("<{joined} >"), note)
+                } else {
+                    (format!("<{joined}>"), note)
+                }
             } else {
-                (format!(".<{}>", items.join(", ")), note)
+                let joined = items.join(", ");
+                if joined.ends_with('>') {
+                    (format!(".<{joined} >"), note)
+                } else {
+                    (format!(".<{joined}>"), note)
+                }
             }
         }
         PathArguments::Parenthesized(p) => {
@@ -414,7 +438,11 @@ pub fn format_trait_bounds(
 
 /// Strips trailing generic arguments (`Foo<T>` -> `Foo`) for use in expression positions.
 pub fn strip_generic_args(ty: &str) -> &str {
-    ty.split('<').next().unwrap_or(ty).trim()
+    let trimmed = ty.trim();
+    if trimmed.starts_with('(') || trimmed.starts_with('[') {
+        return trimmed;
+    }
+    trimmed.split('<').next().unwrap_or(trimmed).trim()
 }
 
 /// Translates a Rust expression path (`::` -> `.`, normalizes `Option::Some`/`None`/`Result::Ok`/`Err`).

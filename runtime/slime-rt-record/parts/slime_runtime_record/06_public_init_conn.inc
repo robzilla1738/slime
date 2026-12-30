@@ -12,36 +12,19 @@ void slime_runtime_record_note_exit(int code) {
 }
 
 void slime_runtime_record_note_lifecycle(
-    const char *reason,
-    const char *signal,
-    int exit_code,
-    uint32_t signal_count,
-    uint32_t reload_count,
-    int timed_out,
-    uint64_t elapsed_ms,
-    uint64_t limit_ms,
-    uint64_t completed_tasks,
-    uint64_t cancelled_tasks) {
+    const char *reason, const char *signal, int exit_code, uint32_t signal_count,
+    uint32_t reload_count, int timed_out, uint64_t elapsed_ms, uint64_t limit_ms,
+    uint64_t completed_tasks, uint64_t cancelled_tasks) {
     pthread_mutex_lock(&s_shutdown_mu);
-    if (reason && reason[0] != '\0') {
-        snprintf(s_shutdown_reason, sizeof(s_shutdown_reason), "%s", reason);
-    }
-    if (signal && signal[0] != '\0') {
-        snprintf(s_shutdown_signal, sizeof(s_shutdown_signal), "%s", signal);
-    }
-    s_exit_code = exit_code;
-    s_signal_count = signal_count;
-    s_reload_count = reload_count;
-    s_shutdown_timed_out = timed_out ? 1u : 0u;
-    s_shutdown_elapsed_ms = elapsed_ms;
-    s_shutdown_limit_ms = limit_ms;
-    s_shutdown_completed = completed_tasks;
-    s_shutdown_cancelled = cancelled_tasks;
-    s_shutdown_noted = 1u;
+    if (reason && reason[0]) snprintf(s_shutdown_reason, sizeof(s_shutdown_reason), "%s", reason);
+    if (signal && signal[0]) snprintf(s_shutdown_signal, sizeof(s_shutdown_signal), "%s", signal);
+    s_exit_code = exit_code; s_signal_count = signal_count; s_reload_count = reload_count;
+    s_shutdown_timed_out = timed_out ? 1u : 0u; s_shutdown_elapsed_ms = elapsed_ms;
+    s_shutdown_limit_ms = limit_ms; s_shutdown_completed = completed_tasks;
+    s_shutdown_cancelled = cancelled_tasks; s_shutdown_noted = 1u;
     pthread_mutex_unlock(&s_shutdown_mu);
-    if (timed_out || (reason && strstr(reason, "_twice") != NULL)) {
+    if (timed_out || (reason && strstr(reason, "_twice")))
         atomic_store_explicit(&s_rec_failed, 1, memory_order_relaxed);
-    }
 }
 
 void slime_runtime_record_finish(int failed) {
@@ -95,6 +78,7 @@ void slime_runtime_record_init(int argc, char **argv) {
     }
     s_frame_budget = SLIME_REC_MAX_BYTES;
     s_event_budget = SIZE_MAX;
+    s_rec_tier = 0; s_mm_backp = -1; s_ring_bytes = 0u; s_sample_every = 1u; s_compress_content = 1; s_ring_ev_seen = 0u;
     pthread_mutex_lock(&s_pub_mu);
     memset(s_public_labels, 0, sizeof(s_public_labels));
     memset(s_public_labels_cold, 0, sizeof(s_public_labels_cold));
@@ -156,7 +140,17 @@ void slime_runtime_record_init(int argc, char **argv) {
     memset(s_pending, 0, sizeof(s_pending));
 
     rec_sync_queue_limits(s_frame_budget);
+    size_t out_len = strlen(out);
+    int want_ring = s_rec_tier == 1 || s_ring_bytes > 0u ||
+        (out_len >= 10u && memcmp(out + out_len - 10u, ".slimering", 10u) == 0);
+    if (want_ring && !mm_ring_open(out, s_ring_bytes ? s_ring_bytes : (32u * 1024u * 1024u))) {
+        s_rec_enabled = 0;
+        fputs("slime: recording disabled, mmap ring open failed\n", stderr);
+        pthread_mutex_unlock(&s_life_mu);
+        return;
+    }
     pthread_mutex_lock(&s_q_mu);
+    if (s_mm_base) s_q_watermark_bytes = REC_SLAB_BYTES;
     s_q_free = NULL;
     s_q_cur = NULL;
     s_q_head = s_q_tail = NULL;
@@ -169,6 +163,7 @@ void slime_runtime_record_init(int argc, char **argv) {
     atomic_fetch_add_explicit(&s_q_epoch, 1u, memory_order_release);
     init_live_archive_locked();
     if (pthread_create(&s_enc_thread, NULL, encoder_main, NULL) != 0) {
+        mm_ring_close();
         close_live_archive(1);
         s_q_active = 0;
         pthread_mutex_unlock(&s_q_mu);
@@ -189,7 +184,7 @@ void slime_runtime_record_init(int argc, char **argv) {
 
     atomic_store_explicit(&slime_record_enabled, 1, memory_order_seq_cst);
     atomic_store_explicit(&slime_record_events_active, 1, memory_order_seq_cst);
-    sync_heap_active_locked(1, 0, 0);
+    sync_heap_active_locked(s_rec_tier == 0, 0, 0);
     pthread_once(&s_atexit_once, register_atexit_once);
     pthread_mutex_unlock(&s_life_mu);
 }

@@ -137,17 +137,28 @@ static void enc_heap_invalidate_locked(void) {
     heap_clear_locked();
 }
 
+static void heap_update_windows_locked(uint64_t delta, uint64_t live_or_peak, uint64_t add_live) {
+    for (size_t k = s_window_count; k > 0u; --k) {
+        heap_win_t *w = &s_win_state[k - 1u];
+        if (delta > UINT64_MAX - w->new_live) {
+            s_heap_windows[k - 1u]->heap_overflow = 1;
+            retire_window_locked(s_heap_windows[k - 1u]);
+            continue;
+        }
+        uint64_t cur = add_live ? (w->new_live += delta) : (w->new_live + delta);
+        if (w->new_peak < cur) w->new_peak = cur;
+        if (w->peak < live_or_peak) w->peak = live_or_peak;
+    }
+}
+
 static void enc_alloc(const void *ptr, uint64_t bytes) {
     if (!s_rec_enabled || recording_full() || s_heap_invalid) return;
     if (!ptr || bytes > UINT64_MAX - s_heap_live) { enc_heap_invalidate_locked(); return; }
     if (!s_heap_tab || (s_heap_used + 1u) * 2u > s_heap_cap) {
         if (!heap_grow_locked()) { enc_heap_invalidate_locked(); return; }
     }
-    size_t mask = s_heap_cap - 1u;
-    size_t i = heap_hash(ptr) & mask;
+    size_t mask = s_heap_cap - 1u, i = heap_hash(ptr) & mask;
     while (s_heap_tab[i].ptr) {
-        /* Reuse of an outstanding address means a free escaped the observer.
-         * Never guess its size or keep reporting after metadata loss. */
         if (s_heap_tab[i].ptr == ptr) { enc_heap_invalidate_locked(); return; }
         i = (i + 1u) & mask;
     }
@@ -156,60 +167,25 @@ static void enc_alloc(const void *ptr, uint64_t bytes) {
     s_heap_live += bytes;
     s_global_alloc_count++;
     s_global_alloc_bytes = u128_add(s_global_alloc_bytes, bytes);
-    if (s_window_count == 1u) {
-        heap_win_t *w = &s_win_state[0];
-        if (bytes > UINT64_MAX - w->new_live) {
-            s_heap_windows[0]->heap_overflow = 1;
-            retire_window_locked(s_heap_windows[0]);
-        } else {
-            w->new_live += bytes;
-            if (w->new_peak < w->new_live) w->new_peak = w->new_live;
-            if (w->peak < s_heap_live) w->peak = s_heap_live;
-        }
-    } else if (s_window_count > 1u) {
-        for (size_t k = s_window_count; k > 0u; --k) {
-            heap_win_t *w = &s_win_state[k - 1u];
-            if (bytes > UINT64_MAX - w->new_live) {
-                s_heap_windows[k - 1u]->heap_overflow = 1;
-                retire_window_locked(s_heap_windows[k - 1u]);
-                continue;
-            }
-            w->new_live += bytes;
-            if (w->new_peak < w->new_live) w->new_peak = w->new_live;
-            if (w->peak < s_heap_live) w->peak = s_heap_live;
-        }
-    }
+    heap_update_windows_locked(bytes, s_heap_live, 1u);
 }
 
 static void enc_free(const void *ptr) {
     if (!s_rec_enabled || recording_full() || s_heap_invalid || !s_heap_tab || !ptr) return;
-    size_t mask = s_heap_cap - 1u;
-    size_t i = heap_hash(ptr) & mask;
+    size_t mask = s_heap_cap - 1u, i = heap_hash(ptr) & mask;
     while (s_heap_tab[i].ptr && s_heap_tab[i].ptr != ptr) i = (i + 1u) & mask;
-    if (s_heap_tab[i].ptr) {
-        uint64_t bytes = s_heap_tab[i].bytes;
-        uint64_t birth = s_heap_tab[i].birth_epoch;
-        s_heap_live -= bytes;
-        if (s_window_count == 1u) {
-            if (birth >= s_win_state[0].start_epoch) s_win_state[0].new_live -= bytes;
-        } else if (s_window_count > 1u) {
-            for (size_t k = s_window_count; k > 0u; --k) {
-                heap_win_t *w = &s_win_state[k - 1u];
-                if (birth >= w->start_epoch) w->new_live -= bytes;
-            }
-        }
-        /* Backward-shift deletion avoids tombstones and keeps probes short. */
-        size_t hole = i;
-        for (size_t j = (hole + 1u) & mask; s_heap_tab[j].ptr; j = (j + 1u) & mask) {
-            size_t ideal = heap_hash(s_heap_tab[j].ptr) & mask;
-            if (((j - ideal) & mask) >= ((j - hole) & mask)) {
-                s_heap_tab[hole] = s_heap_tab[j];
-                hole = j;
-            }
-        }
-        s_heap_tab[hole].ptr = NULL;
-        s_heap_used--;
+    if (!s_heap_tab[i].ptr) return;
+    uint64_t bytes = s_heap_tab[i].bytes, birth = s_heap_tab[i].birth_epoch;
+    s_heap_live -= bytes;
+    for (size_t k = s_window_count; k > 0u; --k)
+        if (birth >= s_win_state[k - 1u].start_epoch) s_win_state[k - 1u].new_live -= bytes;
+    size_t hole = i;
+    for (size_t j = (hole + 1u) & mask; s_heap_tab[j].ptr; j = (j + 1u) & mask) {
+        size_t ideal = heap_hash(s_heap_tab[j].ptr) & mask;
+        if (((j - ideal) & mask) >= ((j - hole) & mask)) { s_heap_tab[hole] = s_heap_tab[j]; hole = j; }
     }
+    s_heap_tab[hole].ptr = NULL;
+    s_heap_used--;
 }
 
 static void enc_http_copy_batch(uint64_t ops, uint64_t bytes) {
@@ -220,41 +196,13 @@ static void enc_http_copy_batch(uint64_t ops, uint64_t bytes) {
 
 static void enc_heap_batch(const rec_heap_summary_t *sum, const rec_live_slot_t *live, size_t cnt) {
     if (!s_rec_enabled || recording_full() || s_heap_invalid) return;
-    if (sum->peak_over_entry > UINT64_MAX - s_heap_live) {
-        enc_heap_invalidate_locked();
-        return;
-    }
-    uint64_t peak_live = s_heap_live + sum->peak_over_entry;
-    if (s_window_count == 1u) {
-        heap_win_t *w = &s_win_state[0];
-        if (sum->peak_over_entry > UINT64_MAX - w->new_live) {
-            s_heap_windows[0]->heap_overflow = 1;
-            retire_window_locked(s_heap_windows[0]);
-        } else {
-            uint64_t peak_new = w->new_live + sum->peak_over_entry;
-            if (w->new_peak < peak_new) w->new_peak = peak_new;
-            if (w->peak < peak_live) w->peak = peak_live;
-        }
-    } else if (s_window_count > 1u) {
-        for (size_t k = s_window_count; k > 0u; --k) {
-            heap_win_t *w = &s_win_state[k - 1u];
-            if (sum->peak_over_entry > UINT64_MAX - w->new_live) {
-                s_heap_windows[k - 1u]->heap_overflow = 1;
-                retire_window_locked(s_heap_windows[k - 1u]);
-                continue;
-            }
-            uint64_t peak_new = w->new_live + sum->peak_over_entry;
-            if (w->new_peak < peak_new) w->new_peak = peak_new;
-            if (w->peak < peak_live) w->peak = peak_live;
-        }
-    }
+    if (sum->peak_over_entry > UINT64_MAX - s_heap_live) { enc_heap_invalidate_locked(); return; }
+    heap_update_windows_locked(sum->peak_over_entry, s_heap_live + sum->peak_over_entry, 0u);
     s_global_alloc_count += sum->transient_allocs;
     s_global_alloc_bytes = u128_add128(
         s_global_alloc_bytes,
         (rec_u128_t){sum->transient_bytes_hi, sum->transient_bytes_lo});
-    for (size_t i = 0u; i < cnt; i++) {
-        enc_alloc((const void *)(uintptr_t)live[i].ptr, live[i].bytes);
-    }
+    for (size_t i = 0u; i < cnt; i++) enc_alloc((const void *)(uintptr_t)live[i].ptr, live[i].bytes);
 }
 
 void slime_runtime_record_tls_flush(void) {
@@ -308,57 +256,43 @@ void slime_runtime_record_alloc(const void *ptr, uint64_t bytes) {
     if (t->local_peak < t->local_live) t->local_peak = t->local_live;
 }
 
+static inline int rec_tls_cancel_free(rec_tls_t *t, uint64_t epoch, uint64_t p) {
+    if (!t || t->epoch != epoch || t->live_n == 0u) return 0;
+    size_t mask = REC_TLS_LIVE_CAP - 1u, i = rec_ptr_hash(p) & mask;
+    while (t->live[i].ptr && t->live[i].ptr != p) i = (i + 1u) & mask;
+    if (t->live[i].ptr != p) return 0;
+    uint64_t bytes = t->live[i].bytes;
+    size_t hole = i;
+    for (size_t j = (hole + 1u) & mask; t->live[j].ptr; j = (j + 1u) & mask) {
+        size_t ideal = rec_ptr_hash(t->live[j].ptr) & mask;
+        if (((j - ideal) & mask) >= ((j - hole) & mask)) { t->live[hole] = t->live[j]; hole = j; }
+    }
+    t->live[hole].ptr = 0u;
+    t->live_mask[hole >> 6] &= ~(1ULL << (hole & 63u));
+    t->live_n--;
+    t->local_live -= bytes;
+    t->transient_allocs++;
+    t->transient_bytes = u128_add(t->transient_bytes, bytes);
+    return 1;
+}
+
 void slime_runtime_record_free_release(void *ptr) {
     if (!ptr) return;
-    if (!atomic_load_explicit(&slime_record_heap_active, memory_order_relaxed)) {
-        free(ptr);
-        return;
-    }
+    if (!atomic_load_explicit(&slime_record_heap_active, memory_order_relaxed)) { free(ptr); return; }
     uint64_t epoch = atomic_load_explicit(&s_q_epoch, memory_order_acquire);
-    rec_tls_t *t = s_tls_ptr;
     uint64_t p = (uint64_t)(uintptr_t)ptr;
-    if (t && t->epoch == epoch && t->live_n != 0u) {
-        size_t mask = REC_TLS_LIVE_CAP - 1u;
-        size_t i = rec_ptr_hash(p) & mask;
-        while (t->live[i].ptr && t->live[i].ptr != p) i = (i + 1u) & mask;
-        if (t->live[i].ptr == p) {
-            uint64_t bytes = t->live[i].bytes;
-            size_t hole = i;
-            for (size_t j = (hole + 1u) & mask; t->live[j].ptr; j = (j + 1u) & mask) {
-                size_t ideal = rec_ptr_hash(t->live[j].ptr) & mask;
-                if (((j - ideal) & mask) >= ((j - hole) & mask)) {
-                    t->live[hole] = t->live[j];
-                    hole = j;
-                }
-            }
-            t->live[hole].ptr = 0u;
-            t->live_mask[hole >> 6] &= ~(1ULL << (hole & 63u));
-            t->live_n--;
-            t->local_live -= bytes;
-            t->transient_allocs++;
-            t->transient_bytes = u128_add(t->transient_bytes, bytes);
-            free(ptr);
-            return;
-        }
-    }
-    t = rec_tls_ensure(epoch);
+    if (rec_tls_cancel_free(s_tls_ptr, epoch, p)) { free(ptr); return; }
+    rec_tls_t *t = rec_tls_ensure(epoch);
     if (t && !t->raw) t->raw = (uint8_t *)malloc(REC_TLS_RAW_BYTES);
-    /* Stage REC_OP_FREE directly into t->raw after any pending TLS heap batch
-     * so causal order and peak_live_bytes stay exact without acquiring s_q_mu;
-     * libc free() waits in free_q[] until t->raw is flushed to s_q_cur. */
+    /* Stage REC_OP_FREE before libc free() can reuse the address across threads. */
     if (t && t->raw && t->free_n < REC_TLS_FREE_CAP &&
         rec_stage_heap_in_tls_extra(t, sizeof(rec_ev_hdr_t))) {
-        rec_ev_hdr_t h = {
-            .op = REC_OP_FREE, .flags = 0u, .event_kind = 0u,
-            .len1 = 0u, .len2 = 0u, .pad = 0u,
-            .handle = p, .ns = 0u,
-        };
+        rec_ev_hdr_t h = {.op = REC_OP_FREE, .handle = p};
         memcpy(t->raw + t->raw_used, &h, sizeof(h));
         t->raw_used += sizeof(h);
         t->free_q[t->free_n++] = ptr;
-        if (t->free_n == REC_TLS_FREE_CAP) {
+        if (t->free_n == REC_TLS_FREE_CAP)
             rec_enqueue(REC_OP_NONE, 0u, 0u, 0u, 0u, NULL, NULL, 0u, NULL, 0u);
-        }
         return;
     }
     rec_enqueue(REC_OP_FREE, 0u, 0u, p, 0u, NULL, NULL, 0u, NULL, 0u);
@@ -368,32 +302,7 @@ void slime_runtime_record_free_release(void *ptr) {
 void slime_runtime_record_free(const void *ptr) {
     if (!ptr || !atomic_load_explicit(&slime_record_heap_active, memory_order_relaxed)) return;
     uint64_t epoch = atomic_load_explicit(&s_q_epoch, memory_order_acquire);
-    rec_tls_t *t = s_tls_ptr;
     uint64_t p = (uint64_t)(uintptr_t)ptr;
-    if (t && t->epoch == epoch && t->live_n != 0u) {
-        size_t mask = REC_TLS_LIVE_CAP - 1u;
-        size_t i = rec_ptr_hash(p) & mask;
-        while (t->live[i].ptr && t->live[i].ptr != p) i = (i + 1u) & mask;
-        if (t->live[i].ptr == p) {
-            uint64_t bytes = t->live[i].bytes;
-            size_t hole = i;
-            for (size_t j = (hole + 1u) & mask; t->live[j].ptr; j = (j + 1u) & mask) {
-                size_t ideal = rec_ptr_hash(t->live[j].ptr) & mask;
-                if (((j - ideal) & mask) >= ((j - hole) & mask)) {
-                    t->live[hole] = t->live[j];
-                    hole = j;
-                }
-            }
-            t->live[hole].ptr = 0u;
-            t->live_mask[hole >> 6] &= ~(1ULL << (hole & 63u));
-            t->live_n--;
-            t->local_live -= bytes;
-            t->transient_allocs++;
-            t->transient_bytes = u128_add(t->transient_bytes, bytes);
-            return;
-        }
-    }
-    /* Not in this thread's live set: flush TLS + enqueue REC_OP_FREE strictly
-     * before libc free() can hand this address to another thread. */
+    if (rec_tls_cancel_free(s_tls_ptr, epoch, p)) return;
     rec_enqueue(REC_OP_FREE, 0u, 0u, p, 0u, NULL, NULL, 0u, NULL, 0u);
 }

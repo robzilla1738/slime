@@ -69,7 +69,7 @@ async function launchBrowser(name, browserType, explicitPath) {
     const fallback = name === "firefox"
       ? findCachedBrowser("firefox-", ["firefox/Nightly.app/Contents/MacOS/firefox", "firefox/firefox"])
       : name === "webkit"
-        ? findCachedBrowser("webkit-", ["Playwright.app/Contents/MacOS/Playwright", "pw_run.sh"])
+        ? findCachedBrowser("webkit-", ["pw_run.sh", "Playwright.app/Contents/MacOS/Playwright"])
         : findCachedBrowser("chromium-", ["chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing", "chrome-linux/chrome"]);
     if (!fallback) throw err;
     return browserType.launch({ headless: true, executablePath: fallback });

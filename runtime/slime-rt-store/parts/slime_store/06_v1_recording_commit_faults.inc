@@ -558,33 +558,34 @@ static int write_commit_batch(v1_conn_t *conn, const v1_tx_t *tx, byte_buf_t *ba
     if (!buf_push(batch, "SLMB", 4u) || !buf_push_u32_le(batch, 0u)) {
         return batch->truncated ? SQLITE_TOOBIG : SQLITE_NOMEM;
     }
-    /* Snapshot unique table names before serialize_table_slmp, which may evict active scan slots. */
+    /* Snapshot unique table names (zero heap alloc for common <=8-table tx). */
+    const char *stk[RECORD_SCAN_SLOTS]; char bufs[RECORD_SCAN_SLOTS][64]; size_t ns = 0;
     str_list_t names = {0};
-    for (size_t i = 0; i < RECORD_SCAN_SLOTS; ++i) {
-        if ((tx->captured_mask & (uint8_t)(1u << i)) && conn->queries.scans[i].table &&
-            !str_list_add_unique(&names, conn->queries.scans[i].table)) {
-            str_list_free(&names);
-            return SQLITE_NOMEM;
-        }
-    }
-    for (size_t i = 0; i < tx->captured_tables.count; ++i) {
-        if (!str_list_add_unique(&names, tx->captured_tables.items[i])) {
-            str_list_free(&names);
-            return SQLITE_NOMEM;
-        }
+    for (size_t i = 0; i < RECORD_SCAN_SLOTS + tx->captured_tables.count; ++i) {
+        bool scan = i < RECORD_SCAN_SLOTS;
+        const char *t = scan ? ((tx->captured_mask & (uint8_t)(1u << i)) ? conn->queries.scans[i].table : NULL) : tx->captured_tables.items[i - RECORD_SCAN_SLOTS];
+        if (!t) continue;
+        bool dup = str_list_contains(&names, t);
+        for (size_t j = 0; !dup && j < ns; ++j) dup = !strcmp(stk[j], t) || ascii_eq_ci(stk[j], t);
+        if (dup) continue;
+        size_t tl = strlen(t);
+        if (ns < RECORD_SCAN_SLOTS && (!scan || tl < 64u)) {
+            stk[ns] = scan ? (memcpy(bufs[ns], t, tl + 1u), bufs[ns]) : t; ns++;
+        } else if (!str_list_add_unique(&names, t)) { str_list_free(&names); return SQLITE_NOMEM; }
     }
     int rc = SQLITE_OK;
-    for (size_t i = 0; i < names.count; ++i) {
+    for (size_t i = 0; i < ns + names.count; ++i) {
+        const char *t = i < ns ? stk[i] : names.items[i - ns];
         size_t pos = batch->len;
         if (!buf_push_u32_le(batch, 0)) { rc = batch->truncated ? SQLITE_TOOBIG : SQLITE_NOMEM; break; }
         uint32_t rows;
-        rc = serialize_table_slmp(conn, names.items[i], NULL, 0, schema_ver, user_ver, batch, &rows);
+        rc = serialize_table_slmp(conn, t, NULL, 0, schema_ver, user_ver, batch, &rows);
         if (rc != SQLITE_OK) break;
         size_t len = batch->len - pos - 4;
         if (len > UINT32_MAX) { rc = SQLITE_TOOBIG; break; }
         write_u32_le(batch->data + pos, (uint32_t)len);
     }
-    uint32_t emitted = (uint32_t)names.count;
+    uint32_t emitted = (uint32_t)(ns + names.count);
     str_list_free(&names);
     if (rc == SQLITE_OK) write_u32_le(batch->data + 4u, emitted);
     return rc;

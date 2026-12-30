@@ -87,57 +87,113 @@ fn build_release_links_recorder_only_with_record_flag() {
     let bin_on = out_on.join(format!("app{}", std::env::consts::EXE_SUFFIX));
     assert!(bin_on.is_file(), "missing {}", bin_on.display());
 
-    // Default --release must contain zero recorder/checkpoint symbols.
+    // Pure programs link zero recorder/checkpoint bytes even with --record.
+    let bin_pure_off_len = fs::metadata(&bin_off).expect("meta off").len();
+    let bin_pure_on_len = fs::metadata(&bin_on).expect("meta on").len();
+    assert_eq!(
+        bin_pure_off_len, bin_pure_on_len,
+        "pure app --record unexpectedly changed binary size ({bin_pure_off_len} vs {bin_pure_on_len})"
+    );
     #[cfg(not(target_os = "windows"))]
     {
-        let nm_off = Command::new("nm").arg(&bin_off).output().expect("nm off");
+        for (label, bin) in [("default --release", &bin_off), ("pure --release --record", &bin_on)] {
+            let nm = Command::new("nm").arg(bin).output().expect("nm pure");
+            assert!(nm.status.success());
+            let syms = String::from_utf8_lossy(&nm.stdout);
+            for forbidden in ["slime_record_", "slime_slimerun_", "slime_ckpt_"] {
+                assert!(
+                    !syms.contains(forbidden),
+                    "{label} unexpectedly linked `{forbidden}`:\n{syms}"
+                );
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let has = |bytes: &[u8], needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        for (label, bin) in [("default --release", &bin_off), ("pure --release --record", &bin_on)] {
+            let bytes = fs::read(bin).expect("read pure binary");
+            assert!(
+                !has(&bytes, b"slime: recording disabled"),
+                "{label} unexpectedly linked recorder runtime"
+            );
+        }
+    }
+
+    // Effectful programs omit recorder symbols by default and link them with --record.
+    let eff_src = dir.path().join("app_eff.slime");
+    fs::write(
+        &eff_src,
+        "pub fn main() -> i32 uses { Clock } { if Clock.now_ns() == 0u64 { 1 } else { 0 } }\n",
+    )
+    .expect("write eff_src");
+    let eff_off = dir.path().join("eff_off");
+    let eff_on = dir.path().join("eff_on");
+    for (rec, out) in [(false, &eff_off), (true, &eff_on)] {
+        let mut cmd = Command::new(slime_bin());
+        cmd.args([
+            "build",
+            eff_src.to_str().expect("utf8 eff_src"),
+            "--target",
+            "native",
+            "--release",
+            "--out",
+            out.to_str().expect("utf8 eff out"),
+        ]);
+        if rec {
+            cmd.arg("--record");
+        }
+        let st = cmd.output().expect("build eff");
+        assert!(
+            st.status.success(),
+            "build eff (record={rec}) failed:\n{}{}",
+            String::from_utf8_lossy(&st.stdout),
+            String::from_utf8_lossy(&st.stderr)
+        );
+    }
+    let eff_bin_off = eff_off.join(format!("app_eff{}", std::env::consts::EXE_SUFFIX));
+    let eff_bin_on = eff_on.join(format!("app_eff{}", std::env::consts::EXE_SUFFIX));
+    #[cfg(not(target_os = "windows"))]
+    {
+        let nm_off = Command::new("nm").arg(&eff_bin_off).output().expect("nm eff off");
         assert!(nm_off.status.success());
         let syms_off = String::from_utf8_lossy(&nm_off.stdout);
         for forbidden in ["slime_record_", "slime_slimerun_", "slime_ckpt_"] {
             assert!(
                 !syms_off.contains(forbidden),
-                "default --release unexpectedly linked `{forbidden}`:\n{syms_off}"
+                "effectful --release unexpectedly linked `{forbidden}`:\n{syms_off}"
             );
         }
-    }
-
-    // Opt-in --release --record must link C11 recorder and checkpoint symbols.
-    #[cfg(not(target_os = "windows"))]
-    {
-        let nm_on = Command::new("nm").arg(&bin_on).output().expect("nm on");
+        let nm_on = Command::new("nm").arg(&eff_bin_on).output().expect("nm eff on");
         assert!(nm_on.status.success());
         let syms_on = String::from_utf8_lossy(&nm_on.stdout);
         for expected in ["slime_record_cap", "slime_ckpt_snapshot"] {
             assert!(
                 syms_on.contains(expected),
-                "--release --record missing `{expected}`:\n{syms_on}"
+                "effectful --release --record missing `{expected}`:\n{syms_on}"
             );
         }
     }
-
     #[cfg(target_os = "windows")]
     {
-        // PE executables carry no COFF symbol table for nm. The recorder runtime
-        // is still directly observable through its archive/path string literals;
-        // the driver's /include flags make the checkpoint symbol a hard link
-        // requirement, so a successful --record link proves both entry points
-        // resolved into the image.
         let has = |bytes: &[u8], needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
-        let off_bytes = fs::read(&bin_off).expect("read default binary");
+        let off_bytes = fs::read(&eff_bin_off).expect("read eff off");
         assert!(
             !has(&off_bytes, b"slime: recording disabled"),
-            "default --release unexpectedly linked recorder runtime"
+            "effectful --release unexpectedly linked recorder runtime"
         );
-        let on_bytes = fs::read(&bin_on).expect("read record binary");
+        let on_bytes = fs::read(&eff_bin_on).expect("read eff on");
         assert!(
             has(&on_bytes, b"slime: recording disabled"),
-            "--release --record missing recorder runtime"
+            "effectful --release --record missing recorder runtime"
         );
     }
 
-    // Both binaries still execute cleanly with identical exit status.
+    // All binaries still execute cleanly with identical exit status.
     assert!(Command::new(&bin_off).status().expect("run off").success());
     assert!(Command::new(&bin_on).status().expect("run on").success());
+    assert!(Command::new(&eff_bin_off).status().expect("run eff off").success());
+    assert!(Command::new(&eff_bin_on).status().expect("run eff on").success());
 
     // Non-native target rejects --record clearly.
     let bad = Command::new(slime_bin())

@@ -1324,6 +1324,8 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 } else {
                     (emitted.llvm_ir, "int main(void) { return 0; }\n".to_owned())
                 };
+                let record_active =
+                    req.record && slime_llvm::driver::should_enable_recording(&ir_for_link, Some(&harness));
                 let harness = inject_native_runtime_init(harness, &ir_for_link, req.record);
                 let published = publication.as_ref().expect("native staging directory").root().join(&exe_name);
                 let compiled = compile_native_with_units(
@@ -1332,7 +1334,7 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 ).map_err(|e| if pkg_links.is_empty() { e.to_string() } else { format!("native link failed:\n{e}") })?;
                 if req.release
                     && !req.debug
-                    && !req.record
+                    && !record_active
                     && !req.no_strip
                     && !slime_llvm::driver::ir_referenced_symbols(&ir_for_link)
                         .contains("slime_cap_db_barrier")
