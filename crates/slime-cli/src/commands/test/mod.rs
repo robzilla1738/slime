@@ -144,6 +144,7 @@ pub(crate) struct TestProgram {
     // Valid across TestProgram::patch because closed_leaf and patch_release
     // never alter StaticBytes literals, is_step flags, or parking intrinsics.
     vm_cache: Option<slime_vm::VmImageCache>,
+    jit_suite: crate::jit_tests::PreparedJitSuite,
     pub(crate) pending_empty: Option<(u64, usize)>,
     ast_names: Vec<(String, Option<u64>)>,
     pub(crate) gpu: Option<slime_gpu::GpuModule>,
@@ -224,7 +225,7 @@ fn compile_tests(
         slime_hir::register_std_sources(&mut sources);
         (names, mir, gpu, Vec::new())
     };
-    Ok(TestProgram { bodies: Default::default(), vm_cache: None, pending_empty: None, mir, sources, lockfile, inputs, ast_names, gpu, _loaded_libs })
+    Ok(TestProgram { bodies: Default::default(), vm_cache: None, jit_suite: Default::default(), pending_empty: None, mir, sources, lockfile, inputs, ast_names, gpu, _loaded_libs })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -247,7 +248,7 @@ fn run_tests(
     total_start: Instant,
     summary: &mut String,
 ) -> Result<i32, String> {
-    let TestProgram { bodies, vm_cache, pending_empty, inputs, ast_names, mir, sources, lockfile, gpu, _loaded_libs } = program;
+    let TestProgram { bodies, vm_cache, jit_suite, pending_empty, inputs, ast_names, mir, sources, lockfile, gpu, _loaded_libs } = program;
     let (ast_names, mir, sources, lockfile, _loaded_libs) = (&*ast_names, &*mir, &*sources, &*lockfile, &*_loaded_libs);
     let mut tests = Vec::new();
     let mut budgets = Vec::new();
@@ -301,15 +302,19 @@ fn run_tests(
     let effective_verify = backend == TestBackend::Jit && jit_opts.verify_memory;
 
     use crate::test_plan::{Mode, Plan};
-    let can_plan = sims == 0 && plan != Mode::Full && backend == TestBackend::Vm
-        && !gpu_oracle && filter.is_empty() && save_run.is_none();
+    let plan_backend_tag = match (backend, effective_verify) {
+        (TestBackend::Vm, _) => "vm-v2",
+        (TestBackend::Jit, false) => "jit-v2",
+        (TestBackend::Jit, true) => "jit-verify-v2",
+    };
+    let can_plan = sims == 0 && plan != Mode::Full && !gpu_oracle && filter.is_empty() && save_run.is_none();
     // Opening the store invalidates prior verdicts before execution. An
     // empty watched suite executes nothing, so defer eviction to publication.
     let mut cache = if can_plan && tests.is_empty() && !inputs.files.is_empty() {
         *pending_empty = Some((seed, fuzz_cases));
         None
     } else if can_plan {
-        match Plan::open(file, seed, fuzz_cases) {
+        match Plan::open_for_backend(file, seed, fuzz_cases, plan_backend_tag) {
             Ok(mut store) => {
                 store.functions = std::mem::take(bodies);
                 Some(store)
@@ -338,23 +343,30 @@ fn run_tests(
         return Err("--jobs > 1 requires a module without foreign calls".into());
     }
     let jit_compile_ms = std::cell::Cell::new(None);
-    let jit = std::cell::LazyCell::new(|| {
-        let start = Instant::now();
-        let compiled = {
-            #[cfg(any(unix, windows))]
-            {
-                let mut mir_jit = mir.clone();
-                crate::ffi_links::assign_mir_extern_libs(&mut mir_jit, _loaded_libs);
-                crate::jit_tests::compile(&mir_jit, &tests, jit_opts)
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                crate::jit_tests::compile(mir, &tests, jit_opts)
-            }
-        };
-        jit_compile_ms.set(Some(start.elapsed().as_secs_f64() * 1000.0));
-        compiled
-    });
+    let jit_cell = std::cell::OnceCell::new();
+    let mut ensure_jit = || -> &Result<crate::jit_tests::Compiled, String> {
+        jit_cell.get_or_init(|| {
+            let start = Instant::now();
+            let compiled = {
+                #[cfg(any(unix, windows))]
+                {
+                    let mut mir_jit = mir.clone();
+                    crate::ffi_links::assign_mir_extern_libs(&mut mir_jit, _loaded_libs);
+                    jit_suite
+                        .prepare_or_update(&mir_jit, &tests, jit_opts.clone())
+                        .map(|(compiled, _)| compiled)
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    jit_suite
+                        .prepare_or_update(mir, &tests, jit_opts.clone())
+                        .map(|(compiled, _)| compiled)
+                }
+            };
+            jit_compile_ms.set(Some(start.elapsed().as_secs_f64() * 1000.0));
+            compiled
+        })
+    };
     let mut batch = std::collections::VecDeque::new();
     let mut run_ms = 0.0f64;
     for (i, (test_name, fn_name, fid)) in tests.iter().enumerate() {
@@ -372,13 +384,26 @@ fn run_tests(
         let is_jit = backend == TestBackend::Jit && !mir.forall_tests.contains_key(fn_name);
         let releases = (!is_jit).then(|| mir.release_tests.get(fn_name)).flatten()
             .map(|text| slime_replay::releases::ReleaseGuard::decode(text)).transpose();
-        let (err_msg, mut extra_json) = if is_jit {
+        let (err_msg, mut extra_json) = if let Err(message) = &releases {
+            (Some(message.clone()), String::new())
+        } else if reuse {
+            reused += 1;
+            (None, String::new())
+        } else if is_jit {
             if batch.is_empty() {
-                let count = tests[i..].iter().take(jobs)
-                    .take_while(|(_, name, _)| !mir.forall_tests.contains_key(name)).count();
-                let _ = &*jit;
+                let mut count = 0usize;
+                for (j, (_, name, _)) in tests[i..].iter().take(jobs).enumerate() {
+                    if mir.forall_tests.contains_key(name) {
+                        break;
+                    }
+                    if j > 0 && plan == Mode::Reuse {
+                        break;
+                    }
+                    count += 1;
+                }
+                let jit_res = ensure_jit();
                 let batch_start = Instant::now();
-                batch = crate::jit_tests::batch(&jit, &image, sources, &tests[i..i + count])?;
+                batch = crate::jit_tests::batch(jit_res, &image, sources, &tests[i..i + count])?;
                 run_ms += batch_start.elapsed().as_secs_f64() * 1000.0;
             }
             let result = batch.pop_front().ok_or("missing JIT test result")?;
@@ -389,11 +414,6 @@ fn run_tests(
             test_trap = result.trap;
             test_output = result.stdout;
             (result.message, String::new())
-        } else if let Err(message) = &releases {
-            (Some(message.clone()), String::new())
-        } else if reuse {
-            reused += 1;
-            (None, String::new())
         } else if let Some(params) = mir.forall_tests.get(fn_name) {
             let outcome = crate::prop_test::run_forall_test(
                 &image, sources, file, test_name, fn_name, params, fuzz_cases, seed, max_steps,

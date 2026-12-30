@@ -1201,7 +1201,7 @@ impl<'m> Vm<'m> {
 
 
 
-    fn capture_missing_trap(&mut self, err: &VmError) {
+    pub(crate) fn capture_missing_trap(&mut self, err: &VmError) {
         if self.last_trap.is_some() {
             return;
         }

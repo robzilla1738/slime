@@ -7,7 +7,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     name: r##"run"##,
     about: r##"Execute a function (default main on the VM). Recording is off by default."##,
     help: &[
-        HelpBlock { order: 36, text: r##"  run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|native] [--jit-verify] [--json]
+        HelpBlock { order: 36, text: r##"  run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|tiered|native] [--jit-verify] [--json]
                  [--record off|failed|all] [--record-policy TOML] [--record-out PATH]
                  [--record-clock] [--save-run [PATH]] [--no-record]
     Execute a function (default main on the VM). Recording is off by default.
@@ -35,7 +35,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     options: &[
         OptionSpec { flags: &[r##"--fn"##], value: Some(r##"F"##), help: r##"Optional entrypoint function name"## },
         OptionSpec { flags: &[r##"--arg"##], value: Some(r##"T:V"##), help: r##"Typed positional argument (repeatable)"## },
-        OptionSpec { flags: &[r##"--backend"##], value: Some(r##"vm|jit|native"##), help: r##"Execution backend"## },
+        OptionSpec { flags: &[r##"--backend"##], value: Some(r##"vm|jit|tiered|native"##), help: r##"Execution backend"## },
         OptionSpec { flags: &[r##"--jit-verify"##], value: None, help: r##"Enable Cranelift shadow verifier (jit only)"## },
         OptionSpec { flags: &[r##"--save-run"##], value: Some(r##"PATH"##), help: r##"Save .slimerun recording on crash"## },
         OptionSpec { flags: &[r##"--record"##], value: Some(r##"MODE"##), help: r##"Recording mode off|failed|all"## },
@@ -340,6 +340,29 @@ pub fn cmd_run(
                 }
             }
         }
+        RunBackend::Tiered => {
+            let mut host_caps = crate::cap_providers::HostCapabilities::from_config(&run_io_cfg)?;
+            let mut session =
+                TieredSession::new_verified(mir.clone(), TieredOptions::default())
+                    .map_err(|e| e.to_string())?;
+            match session.call_by_name_with_caps(&target_name, vals, &mut host_caps) {
+                Ok(v) => {
+                    finish_run(&host_caps, &v)?;
+                    let stdout = session.take_stdout();
+                    if let Some(code) = handle_main_result(&v, &stdout)? {
+                        return Ok(code);
+                    }
+                    ("tiered", format_value(&v), value_to_json(&v), stdout)
+                }
+                Err(e) => {
+                    let stdout = session.take_stdout();
+                    if !json && !stdout.is_empty() {
+                        print!("{stdout}");
+                    }
+                    return Err(format_trap_spans(&e.to_string(), &sources));
+                }
+            }
+        }
         RunBackend::Jit => {
             let mut jit_opts = JitOptions {
                 verify_mode: VerifyMode::Full,
@@ -612,8 +635,9 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                 backend = match b.as_str() {
                     "vm" => RunBackend::Vm,
                     "jit" => RunBackend::Jit,
+                    "tiered" => RunBackend::Tiered,
                     "native" => RunBackend::Native,
-                    _ => return Err(format!("unknown backend `{b}` (expected vm|jit|native)")),
+                    _ => return Err(format!("unknown backend `{b}` (expected vm|jit|tiered|native)")),
                 };
             }
             "--jit-verify" => jit_verify = true,
