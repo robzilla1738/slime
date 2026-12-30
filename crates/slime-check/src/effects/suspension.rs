@@ -640,15 +640,15 @@ impl<'h> WalkCtx<'_, 'h> {
                     if let Some(cap) = sym.capability_name() {
                         let is_ctor = super::builtin_cap_spec(cap)
                             .is_some_and(|spec| spec.provider_ctors.contains(&method.as_str()));
-                        if !is_ctor {
-                            if !(cap == "Clock" && method == "delta_secs" && self.fixed_clock) {
-                                if !self.provided_caps.contains(cap) {
-                                    row.note_cap(cap.to_owned(), self.chain.clone(), expr.span);
-                                }
-                                let (class, reason) = classify_cap_op(cap, method);
-                                if class != ExecutionClass::RealTimeSafe {
-                                    row.note_suspend(class, reason, self.chain.clone(), expr.span);
-                                }
+                        if !is_ctor
+                            && !(cap == "Clock" && method == "delta_secs" && self.fixed_clock)
+                        {
+                            if !self.provided_caps.contains(cap) {
+                                row.note_cap(cap.to_owned(), self.chain.clone(), expr.span);
+                            }
+                            let (class, reason) = classify_cap_op(cap, method);
+                            if class != ExecutionClass::RealTimeSafe {
+                                row.note_suspend(class, reason, self.chain.clone(), expr.span);
                             }
                         }
                         return;

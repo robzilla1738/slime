@@ -49,43 +49,60 @@ fn fs_grant_narrows_to_readonly_subdir_and_blocks_escape_and_widening() {
     assert_eq!(&buf[..n], b"hello");
     os_fs.close_file(fh).expect("close");
     assert_eq!(
-        os_fs.open_file("public.txt", write_mode).unwrap_err().kind,
+        os_fs
+            .open_file("public.txt", write_mode)
+            .expect_err("read-only grant must deny write")
+            .kind,
         IoErrorKind::PermissionDenied
     );
     assert_eq!(
-        os_fs.open_file("../secret.txt", read_mode).unwrap_err().kind,
+        os_fs
+            .open_file("../secret.txt", read_mode)
+            .expect_err("relative escape must be rejected")
+            .kind,
         IoErrorKind::PathEscape
     );
     assert_eq!(
-        os_fs.open_file("/etc/passwd", read_mode).unwrap_err().kind,
+        os_fs
+            .open_file("/etc/passwd", read_mode)
+            .expect_err("absolute escape must be rejected")
+            .kind,
         IoErrorKind::PathEscape
     );
 
     // Widening read-only -> read-write must fail loudly.
     assert_eq!(
-        ro_sub.narrow(".", false).unwrap_err().kind,
+        ro_sub
+            .narrow(".", false)
+            .expect_err("cannot widen read-only grant")
+            .kind,
         IoErrorKind::PermissionDenied
     );
     // Denied -> Rooted must fail loudly.
     assert_eq!(
-        FsGrant::Denied.narrow("sub", true).unwrap_err().kind,
+        FsGrant::Denied
+            .narrow("sub", true)
+            .expect_err("cannot narrow denied grant")
+            .kind,
         IoErrorKind::PermissionDenied
     );
     // Raising byte/handle limits must fail loudly.
     assert_eq!(
         rw.narrow_with_limits("sub", false, 32 * 1024 * 1024, 64)
-            .unwrap_err()
+            .expect_err("cannot raise max_file_bytes")
             .kind,
         IoErrorKind::PermissionDenied
     );
     assert_eq!(
         rw.narrow_with_limits("sub", false, 1024, 128)
-            .unwrap_err()
+            .expect_err("cannot raise max_open_handles")
             .kind,
         IoErrorKind::PermissionDenied
     );
     assert_eq!(
-        rw.narrow("../outside", true).unwrap_err().kind,
+        rw.narrow("../outside", true)
+            .expect_err("cannot escape parent root")
+            .kind,
         IoErrorKind::PathEscape
     );
 
@@ -93,11 +110,15 @@ fn fs_grant_narrows_to_readonly_subdir_and_blocks_escape_and_widening() {
     let mem_grant = FsGrant::rooted_rw("/").narrow("docs", true).expect("mem narrow");
     let mut mem = MemFs::with_grant(mem_grant);
     assert_eq!(
-        mem.write("a.txt", b"x").unwrap_err().kind,
+        mem.write("a.txt", b"x")
+            .expect_err("read-only mem grant must deny write")
+            .kind,
         IoErrorKind::PermissionDenied
     );
     assert_eq!(
-        mem.read("../secret.txt").unwrap_err().kind,
+        mem.read("../secret.txt")
+            .expect_err("mem grant must block parent escape")
+            .kind,
         IoErrorKind::PathEscape
     );
 
@@ -106,7 +127,9 @@ fn fs_grant_narrows_to_readonly_subdir_and_blocks_escape_and_widening() {
         let link = sub.join("escape_link");
         let _ = std::os::unix::fs::symlink(root.join("secret.txt"), &link);
         assert_eq!(
-            rw.narrow("sub/escape_link", true).unwrap_err().kind,
+            rw.narrow("sub/escape_link", true)
+                .expect_err("symlink escape must be rejected")
+                .kind,
             IoErrorKind::PathEscape
         );
     }
@@ -122,25 +145,40 @@ fn net_grant_narrows_monotonically_and_rejects_widening() {
         .expect("narrow to single loopback port");
     assert!(narrow.check_bind(SocketAddr::loopback(8080)).is_ok());
     assert_eq!(
-        narrow.check_bind(SocketAddr::loopback(9090)).unwrap_err().kind,
+        narrow
+            .check_bind(SocketAddr::loopback(9090))
+            .expect_err("ungranted port must be denied")
+            .kind,
         IoErrorKind::PermissionDenied
     );
 
     // Widening rules, DNS, or max_connections must fail loudly.
     assert_eq!(
-        parent.narrow("connect:example.com:443", 4, false).unwrap_err().kind,
+        parent
+            .narrow("connect:example.com:443", 4, false)
+            .expect_err("cannot widen Net rules")
+            .kind,
         IoErrorKind::PermissionDenied
     );
     assert_eq!(
-        parent.narrow("127.0.0.1:8080", 4, true).unwrap_err().kind,
+        parent
+            .narrow("127.0.0.1:8080", 4, true)
+            .expect_err("cannot enable DNS")
+            .kind,
         IoErrorKind::PermissionDenied
     );
     assert_eq!(
-        parent.narrow("127.0.0.1:8080", 32, false).unwrap_err().kind,
+        parent
+            .narrow("127.0.0.1:8080", 32, false)
+            .expect_err("cannot raise max_connections")
+            .kind,
         IoErrorKind::PermissionDenied
     );
     assert_eq!(
-        narrow.narrow("loopback", 2, false).unwrap_err().kind,
+        narrow
+            .narrow("loopback", 2, false)
+            .expect_err("cannot widen exact port to loopback")
+            .kind,
         IoErrorKind::PermissionDenied
     );
 }

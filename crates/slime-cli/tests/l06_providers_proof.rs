@@ -128,7 +128,7 @@ fn one_parser_works_over_memory_file_network_and_replay() {
         let _ = denied_fs.read("cfg.env")?;
         Ok(0)
     })
-    .unwrap_err();
+    .expect_err("denied grant must return PermissionDenied");
     assert_eq!(err.kind, IoErrorKind::PermissionDenied);
 
     // 6. Loopback in-memory network stream agrees identically.
