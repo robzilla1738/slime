@@ -635,6 +635,24 @@
     "runtime/slime_runtime_contracts.h"
    ]
   },
+  "S05": {
+   "agent": "s05-builder",
+   "branch": "v0.1.0/work/S05-finish-the-network-library",
+   "commit": "2105eb615ebc930d4148c4197e6c5a0b67619708",
+   "evidence": "docs/v0.1.0/evidence/orders/S05/README.md",
+   "returned": "8 independently reproduced defects (HTTP/1.1 ConnReader HTTP/1.0 expects_continue, HTTP/2 validate_h2_headers + 1xx response + idle even RST_STREAM, std/http chunked_ready terminating extension hang + HEAD TE identity,chunked + NBSP-only Host 200 + invalid TE Expect:100 sends 100+504, TLS embedded NUL SNI accepted)",
+   "since": "2026-12-30T14:22:07Z",
+   "submitted": "2026-12-30T15:02:53Z",
+   "until": "2026-12-31T03:12:53Z",
+   "writes": [
+    "crates/slime-net",
+    "docs/v0.1.0/evidence/orders/S05",
+    "runtime/slime-rt-io/slime_cap_http.c",
+    "runtime/slime-rt-tls",
+    "std/http.slime",
+    "std/ws.slime"
+   ]
+  },
   "T02": {
    "agent": "t02-builder",
    "branch": "v0.1.0/work/T02-keep-recording-fast-and-complete",
@@ -879,22 +897,6 @@
     "crates/slime-vm/src/gpu/eval.rs",
     "docs/v0.1.0/evidence/orders/M01",
     "runtime/gpu-tests"
-   ]
-  },
-  "S05": {
-   "agent": "s05-builder",
-   "branch": "v0.1.0/work/S05-finish-the-network-library",
-   "commit": "2105eb615ebc930d4148c4197e6c5a0b67619708",
-   "evidence": "docs/v0.1.0/evidence/orders/S05/README.md",
-   "since": "2026-12-30T14:22:07Z",
-   "submitted": "2026-12-30T15:02:53Z",
-   "writes": [
-    "crates/slime-net",
-    "docs/v0.1.0/evidence/orders/S05",
-    "runtime/slime-rt-io/slime_cap_http.c",
-    "runtime/slime-rt-tls",
-    "std/http.slime",
-    "std/ws.slime"
    ]
   },
   "V03": {
