@@ -473,20 +473,6 @@
     "formal/semantics/tests/test_library.py"
    ]
   },
-  "T01": {
-   "agent": "t01-builder",
-   "branch": "v0.1.0/work/T01-give-execution-stable-identities",
-   "since": "2026-12-30T06:44:55Z",
-   "until": "2026-12-30T18:55:33Z",
-   "writes": [
-    "crates/slime-replay/src/identity.rs",
-    "crates/slime-replay/src/native_lifecycle.rs",
-    "crates/slime-replay/src/request_run.rs",
-    "crates/slime-replay/src/schema.rs",
-    "crates/slime-replay/src/slimerun.rs",
-    "docs/v0.1.0/evidence/orders/T01/README.md"
-   ]
-  },
   "T08": {
    "agent": "t08-builder",
    "branch": "v0.1.0/work/T08-generate-and-shrink-language-tests",
@@ -556,5 +542,22 @@
    "reviewer": "cedar"
   }
  },
- "review": {}
+ "review": {
+  "T01": {
+   "agent": "t01-builder",
+   "branch": "v0.1.0/work/T01-give-execution-stable-identities",
+   "commit": "9aeeb0bc1b32dded700a586e7354a83259d04e03",
+   "evidence": "docs/v0.1.0/evidence/orders/T01/README.md",
+   "since": "2026-12-30T06:44:55Z",
+   "submitted": "2026-12-30T06:55:41Z",
+   "writes": [
+    "crates/slime-replay/src/identity.rs",
+    "crates/slime-replay/src/native_lifecycle.rs",
+    "crates/slime-replay/src/request_run.rs",
+    "crates/slime-replay/src/schema.rs",
+    "crates/slime-replay/src/slimerun.rs",
+    "docs/v0.1.0/evidence/orders/T01/README.md"
+   ]
+  }
+ }
 }
