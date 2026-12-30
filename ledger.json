@@ -390,6 +390,12 @@
     "docs/v0.1.0/evidence/orders/B04/README.md"
    ]
   },
+  "D03": {
+   "agent": "d03-builder",
+   "branch": "v0.1.0/work/D03-loops-and-closures-that-go-anywhere",
+   "since": "2026-12-30T08:21:21Z",
+   "until": "2026-12-30T20:21:21Z"
+  },
   "L03": {
    "agent": "l03-builder",
    "branch": "v0.1.0/work/L03-make-recursive-structures-ordinary",
