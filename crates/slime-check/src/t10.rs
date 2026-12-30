@@ -378,24 +378,202 @@ pub(super) fn find_op_trait_method(
     Some((trait_id, cand.fn_id))
 }
 
-/// Finds a `From` impl converting `src_ty` -> `dst_ty` (`impl From for Dst { fn from(e: Src) -> Dst }`).
-pub(super) fn find_from_impl(hir: &HirModule, dst_ty: &Ty, src_ty: &Ty) -> Option<DefId> {
-    let Ty::Named(dst_id, _) = dst_ty else { return None };
-    let from_trait_id = hir.traits.values().find(|t| t.name == "From")?.def_id;
-    let cands = hir.all_trait_impl_methods.get(&(*dst_id, "from".to_owned()))?;
-    for c in cands {
-        if c.trait_id != from_trait_id {
-            continue;
-        }
-        let Some(f) = hir.fns.get(&c.fn_id) else { continue };
-        let Some(p0) = f.params.first() else { continue };
-        let Some(pty) = p0.ty.as_ref() else { continue };
-        let resolved_param = resolve_hir_type(hir, pty);
-        if resolved_param == *src_ty {
-            return Some(c.fn_id);
+/// Outcome of resolving a canonical one-hop `From` conversion for `?`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum FromResolution {
+    Unique {
+        trait_id: DefId,
+        fn_id: DefId,
+        impl_args: Vec<Ty>,
+    },
+    Ambiguous(Vec<(DefId, DefId, slime_diagnostics::Span)>),
+    None,
+}
+
+/// Returns the leaf declaration name of a possibly `slime-pkg`-mangled symbol.
+fn trait_leaf_name(name: &str) -> &str {
+    if let Some(rest) = name.strip_prefix("__pkg_") {
+        if let Some((_, leaf)) = rest.rsplit_once("__") {
+            return leaf;
         }
     }
-    None
+    if let Some(rest) = name.strip_prefix("__module_") {
+        if let Some((pkg_len_s, after_pkg_len)) = rest.split_once('_') {
+            if let Ok(pkg_len) = pkg_len_s.parse::<usize>() {
+                if let Some(mut tail) = after_pkg_len
+                    .get(pkg_len..)
+                    .and_then(|s| s.strip_prefix('_'))
+                {
+                    while let Some((seg_len_s, after_len)) = tail.split_once('_') {
+                        let Ok(seg_len) = seg_len_s.parse::<usize>() else {
+                            break;
+                        };
+                        let Some(seg) = after_len.get(..seg_len) else {
+                            break;
+                        };
+                        if seg_len == after_len.len() {
+                            return seg;
+                        }
+                        let Some(next) = after_len.get(seg_len..).and_then(|s| s.strip_prefix('_'))
+                        else {
+                            break;
+                        };
+                        tail = next;
+                    }
+                }
+            }
+        }
+    }
+    name
+}
+
+fn is_from_trait(hir: &HirModule, tr: &slime_hir::HirTrait) -> bool {
+    trait_leaf_name(&tr.name) == "From"
+        && tr.methods.iter().any(|mid| {
+            hir.fns
+                .get(mid)
+                .is_some_and(|m| m.name == "from" && m.params.len() == 1)
+        })
+}
+
+/// Resolves a canonical, coherent, one-hop `From` conversion `src_ty -> dst_ty`.
+///
+/// Inspects every `From` trait (including `slime-pkg`-mangled cross-package traits)
+/// in deterministic `DefId` order, instantiates generic `impl` parameters, checks
+/// non-transitive generic bounds, and reports ambiguity instead of picking arbitrarily.
+pub(super) fn resolve_from_impl(
+    hir: &HirModule,
+    dst_ty: &Ty,
+    src_ty: &Ty,
+    active_bounds: &crate::checker::traits::coherence::ActiveBounds,
+) -> FromResolution {
+    if matches!(dst_ty, Ty::Error | Ty::Never | Ty::Infer(_))
+        || matches!(src_ty, Ty::Error | Ty::Never | Ty::Infer(_))
+    {
+        return FromResolution::None;
+    }
+    let mut from_traits: Vec<DefId> = hir
+        .traits
+        .values()
+        .filter(|tr| is_from_trait(hir, tr))
+        .map(|tr| tr.def_id)
+        .collect();
+    from_traits.sort_by_key(|id| id.0);
+    if from_traits.is_empty() {
+        return FromResolution::None;
+    }
+
+    let mut matches: Vec<(DefId, DefId, Vec<Ty>, slime_diagnostics::Span)> = Vec::new();
+    for imp in &hir.impls {
+        let Some(tid) = imp.trait_id else { continue };
+        if !from_traits.contains(&tid) {
+            continue;
+        }
+        let Some(from_fn_id) = imp
+            .methods
+            .iter()
+            .copied()
+            .find(|mid| hir.fns.get(mid).is_some_and(|f| f.name == "from"))
+        else {
+            continue;
+        };
+        let Some(from_fn) = hir.fns.get(&from_fn_id) else { continue };
+        let Some(p0) = from_fn.params.first() else { continue };
+        let Some(pty) = p0.ty.as_ref() else { continue };
+
+        let mut tctx = crate::ty::TypeCtx::new();
+        let mut fresh_args = Vec::with_capacity(imp.generics.len());
+        for gp in &imp.generics {
+            let kind = if gp.is_const {
+                InferKind::Const
+            } else {
+                InferKind::General
+            };
+            fresh_args.push(tctx.fresh(kind));
+        }
+
+        let target = subst_ty(&resolve_hir_type(hir, &imp.target), &fresh_args);
+        if matches!(target, Ty::Error) || !tctx.unify(&target, dst_ty) {
+            continue;
+        }
+        if let Some(arg0) = imp.trait_args.first() {
+            let trait_src = subst_ty(&resolve_hir_type(hir, arg0), &fresh_args);
+            if matches!(trait_src, Ty::Error) || !tctx.unify(&trait_src, src_ty) {
+                continue;
+            }
+        }
+        let param_ty = subst_ty(&resolve_hir_type(hir, pty), &fresh_args);
+        if matches!(param_ty, Ty::Error) || !tctx.unify(&param_ty, src_ty) {
+            continue;
+        }
+        let resolved_ret = match from_fn.ret.as_ref() {
+            Some(ret_ty) => subst_ty(&resolve_hir_type(hir, ret_ty), &fresh_args),
+            None => Ty::Unit,
+        };
+        if matches!(resolved_ret, Ty::Error) || !tctx.unify(&resolved_ret, dst_ty) {
+            continue;
+        }
+        let concrete_args: Vec<Ty> = fresh_args.iter().map(|a| tctx.zonk(a, true)).collect();
+        if concrete_args
+            .iter()
+            .any(|a| matches!(a, Ty::Error | Ty::Infer(_)))
+        {
+            continue;
+        }
+        let mut bounds_ok = true;
+        for (gp, arg_ty) in imp.generics.iter().zip(&concrete_args) {
+            if gp.is_const {
+                continue;
+            }
+            for (bi, bname) in gp.bounds.iter().enumerate() {
+                let bid = gp
+                    .bound_ids
+                    .get(bi)
+                    .copied()
+                    .flatten()
+                    .or_else(|| {
+                        hir.symbols
+                            .get(bname)
+                            .copied()
+                            .filter(|id| hir.traits.contains_key(id))
+                    });
+                if !crate::checker::traits::coherence::type_satisfies_bound(
+                    hir,
+                    arg_ty,
+                    bid,
+                    bname,
+                    active_bounds,
+                ) {
+                    bounds_ok = false;
+                    break;
+                }
+            }
+            if !bounds_ok {
+                break;
+            }
+        }
+        if bounds_ok && !matches.iter().any(|(t, f, _, _)| *t == tid && *f == from_fn_id) {
+            matches.push((tid, from_fn_id, concrete_args, imp.span));
+        }
+    }
+
+    match matches.len() {
+        0 => FromResolution::None,
+        1 => {
+            let (trait_id, fn_id, impl_args, _) = matches.remove(0);
+            FromResolution::Unique {
+                trait_id,
+                fn_id,
+                impl_args,
+            }
+        }
+        _ => FromResolution::Ambiguous(
+            matches
+                .into_iter()
+                .map(|(tid, fid, _, sp)| (tid, fid, sp))
+                .collect(),
+        ),
+    }
 }
 
 impl Checker<'_> {
