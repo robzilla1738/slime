@@ -2,8 +2,8 @@
 
 - Author: `pine`
 - Branch: `v0.1.0/work/P01-make-dependency-resolution-reproducible`
-- Base: `v0.1.0/integration` at `277f87ad33db70de63874a77c860d5663b1f65c0`, merged into this branch at `2068593a` (previous base `4cc90f0b` was merged at `913851e4`)
-- Tested code commit: `9f7c6521b8c36aa31bf00e90b44b51e79d5e736d` (merge of `277f87ad` at `2068593a` plus the Windows CI fixes); P01 commits: `f8e428fa85a8ed1860a682534ef3a71131176201` (implementation), `0c2bf82c` (registry transfer guard, Slime registry fixture/smoke), `df2eb3eb` (tracked lockfiles rewritten to the canonical content-addressed format), `9f7c6521` (existing diagnostic codes and archived fixture); failing proof `3ac350bb`; this evidence file is added in the following documentation commit
+- Base: `v0.1.0/integration` at `3d0dca12b504af23994f5f674a8b4f2900856fd9`, merged into this branch at `b4871aa1` (previous bases `4cc90f0b` merged at `913851e4` and `277f87ad` merged at `2068593a`)
+- Tested code commit: `b4871aa1fc7f684c797a0fed5ce2d9cb29745858` (merge of `3d0dca12`, including previous merge `2068593a` and Windows CI fixes `9f7c6521`); P01 commits: `f8e428fa85a8ed1860a682534ef3a71131176201` (implementation), `0c2bf82c` (registry transfer guard, Slime registry fixture/smoke), `df2eb3eb` (tracked lockfiles rewritten to the canonical content-addressed format), `9f7c6521` (existing diagnostic codes and archived fixture); failing proof `3ac350bb`; this evidence file is added in the following documentation commit
 - Host: macOS 27.3.1 ARM64, Apple M5 Max
 - Tools: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0f 2026-11-05)`, Homebrew `clang 23.1.8`, `node v26.15.1`, `Python 3.15.3`, `git 2.56.1`
 - PR: https://github.com/robzilla1738/slime/pull/50
@@ -70,6 +70,18 @@ CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 SLIME_ENFORCE_TIMING=0 R13_ATTACK_
 ```
 
 Result: `R13_ATTACK_OK files=1170 edits=100000 seed=0x123456789abcdef0` in 294 s.
+
+After merging the final R19 base `3d0dca12` at `b4871aa1`:
+
+```sh
+git diff --check 3d0dca12...HEAD
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --locked -p slime-pkg
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo clippy --locked -p slime-pkg --all-targets -- -D warnings
+```
+
+Results: `git diff --check` clean; full `slime-pkg` suite passed (`p01_resolution` 11,
+`p01_registry` 2, `pkg_suite` 15, `modules` 19, `t23_pkg_trust` 4, `upgrade` 8,
+`source_roots` 1, `constant_imports` 1, `cpu_gpu` 1, unit 3); strict Clippy clean.
 
 Regression checks for existing lockfiles, upgrades, vendor and registry behavior:
 
@@ -146,7 +158,8 @@ jobs for Linux x86-64, macOS ARM64, macOS x86-64 and Windows x86-64 on PR #50. T
 rebuild a copied vendor tree offline with the same lock bytes and graph and exercise
 the same attack checks on each host. Linked CI runs:
 
-- CI run on final code `9f7c6521`: https://github.com/robzilla1738/slime/actions/runs/52669187202
+- CI runs before the final R19 base merge tested code `9f7c6521`: https://github.com/robzilla1738/slime/actions/runs/52669187202
+- Final base merge `b4871aa1` was revalidated locally as recorded above; a fresh hosted CI run starts on the pushed commit. Earlier hosted CI checks on `9f7c6521` remain linked in PR #50.
 - The earlier run on `2068593a` (https://github.com/robzilla1738/slime/actions/runs/52661936849) exposed three Windows failures, all fixed in `9f7c6521`: two `slime-cli` explain catalog checks rejected the new `E0216`/`E0217` codes (reused existing resolution code `E0213` and manifest code `E0201`), and the R13 repository attack sequence shifted because two extra fixture `.slime` files were tracked (fixture is now shipped as `fixture_registry.tar.gz`, removing those `.slime` files; the full 100k-edit attack passes locally on the final tree).
 - Linux x86-64: hosted job on `9f7c6521` pending/in progress in PR #50 checks (full 22-gate CI suite including workspace tests and `tools/ci.sh`).
 - Windows x86-64: hosted job on `9f7c6521` pending/in progress in PR #50 checks (workspace tests, wasm and COFF).
@@ -162,7 +175,7 @@ Local full workspace/wasm/gate results:
 
 ## Costs and limits
 
-- Git diff at `9f7c6521`: 5265 added / 318 removed lines over 36 files,
+- Git diff at `b4871aa1` against `3d0dca12`: 5265 added / 318 removed lines over 36 files,
   including 20 tracked lockfiles rewritten to the canonical format. New tests
   `p01_resolution.rs` (757 lines), `p01_registry.rs` (357 lines), `registry.rs`
   (1185 lines), Slime server `server.slime` (523 lines), fixture archive 1,302 B.
