@@ -119,6 +119,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/H08/README.md",
    "reviewer": "kestrel"
   },
+  "H09": {
+   "at": "2026-12-30T04:57:32Z",
+   "author": "oak",
+   "commit": "9efd133c000e9a3fdc29256d9617eb442d292dd8",
+   "evidence": "docs/v0.1.0/evidence/orders/H09/README.md",
+   "reviewer": "sparrow"
+  },
   "Q01": {
    "at": "2026-12-29T05:42:33Z",
    "author": "sage",
@@ -301,14 +308,6 @@
   }
  },
  "review": {
-  "H09": {
-   "agent": "oak",
-   "branch": "v0.1.0/work/H09-split-lowering-and-mir",
-   "commit": "d627650d66830db46bb3fd7c457a57f3c31c41ce",
-   "evidence": "docs/v0.1.0/evidence/orders/H09/README.md",
-   "since": "2026-12-30T03:45:47Z",
-   "submitted": "2026-12-30T04:01:08Z"
-  },
   "H10": {
    "agent": "willow",
    "branch": "v0.1.0/work/H10-split-the-native-backend",
