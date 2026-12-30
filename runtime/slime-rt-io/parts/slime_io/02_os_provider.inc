@@ -356,8 +356,9 @@ static slime_io_err_t os_reactor_poll(void *ctx, uint64_t timeout_ms, slime_reac
     int wait_ms = (timeout_ms > (uint64_t)INT_MAX) ? INT_MAX : (int)timeout_ms;
     uint64_t now = os_clock_now_ns(o);
     for (size_t i = 0; i < o->timer_count; i++) {
-        uint64_t rem = (o->timers[i].deadline_ns > now)
-            ? (o->timers[i].deadline_ns - now + 999999ULL) / 1000000ULL : 0;
+        if (o->timers[i].deadline_ns <= now) { wait_ms = 0; break; }
+        uint64_t d = o->timers[i].deadline_ns - now;
+        uint64_t rem = (d > UINT64_MAX - 999999ULL) ? (uint64_t)INT_MAX : (d + 999999ULL) / 1000000ULL;
         if (rem < (uint64_t)wait_ms) wait_ms = (int)rem;
     }
     int n = epoll_wait(o->reactor_fd, evs, cap, wait_ms);
@@ -410,7 +411,8 @@ static uint64_t os_clock_timer_add(void *ctx, uint64_t deadline_ns) {
     o->timer_count++;
 #if defined(SLIME_USE_KQUEUE)
     uint64_t now = os_clock_now_ns(ctx);
-    intptr_t ms = (deadline_ns > now) ? (intptr_t)((deadline_ns - now + 999999ULL) / 1000000ULL) : 1;
+    uint64_t d = (deadline_ns > now) ? (deadline_ns - now) : 0;
+    intptr_t ms = (d == 0) ? 1 : (d > (uint64_t)INT_MAX * 1000000ULL ? (intptr_t)INT_MAX : (intptr_t)((d + 999999ULL) / 1000000ULL));
     struct kevent kev;
     EV_SET(&kev, (uintptr_t)id, EVFILT_TIMER, EV_ADD | EV_ONESHOT, 0, ms, (void *)(uintptr_t)id);
     (void)kevent(o->reactor_fd, &kev, 1, NULL, 0, NULL);

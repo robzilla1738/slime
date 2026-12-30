@@ -199,7 +199,9 @@ impl<'a> LowerCtx<'a> {
 
     pub(crate) fn register_std_binding(&mut self, name: &str, def_id: DefId, span: Span) {
         match self.symbols.get(name).copied() {
-            Some(prev) if prev == def_id => {}
+            Some(prev) if prev == def_id => {
+                self.std_bindings.push((name.to_owned(), span));
+            }
             Some(prev) => {
                 let prev_span = self.defs.get(prev.0 as usize).map(|d| d.span);
                 let mut diag = Diagnostic::error(format!(

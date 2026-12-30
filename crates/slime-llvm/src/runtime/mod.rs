@@ -6,4 +6,3 @@ pub(crate) mod print;
 pub(crate) mod slice_checks;
 pub(crate) mod table_retain;
 pub(crate) mod tables;
-pub(crate) mod tables_drop;
