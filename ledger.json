@@ -289,12 +289,6 @@
   }
  },
  "active": {
-  "B01": {
-   "agent": "aspen",
-   "branch": "v0.1.0/work/B01-keep-unused-features-out-of-the-artifact",
-   "since": "2026-12-30T05:42:50Z",
-   "until": "2026-12-30T17:42:50Z"
-  },
   "S01": {
    "agent": "heron",
    "branch": "v0.1.0/work/S01-define-task-semantics-once",
