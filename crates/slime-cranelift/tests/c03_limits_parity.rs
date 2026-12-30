@@ -401,7 +401,7 @@ fn round2_table_insert_columns_push_reserve_rollback_drop_and_snapshot_budget() 
     let mut f_ins = Function::new("insert_n", Type::U32, sp());
     f_ins.is_pub = true;
     let n = f_ins.add_param("n", Type::U32, false, sp());
-    let tbl = f_ins.add_local("tbl", Type::Table(TableId(0)), true, sp());
+    let tbl = f_ins.add_local("tbl", Type::Table(elem), true, sp());
     let i = f_ins.add_local("i", Type::U32, true, sp());
     let cond = f_ins.add_local("cond", Type::Bool, false, sp());
     let h = f_ins.add_local("h", Type::Handle(TableId(0)), false, sp());
@@ -423,7 +423,7 @@ fn round2_table_insert_columns_push_reserve_rollback_drop_and_snapshot_budget() 
         rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
         span: sp(),
     });
-    f_ins.block_mut(e0).set_term(Terminator::Goto { target: lp, span: sp() });
+    f_ins.block_mut(e0).set_term(Terminator::Goto(lp));
     f_ins.block_mut(lp).push(Statement::Assign {
         place: Place::local(cond),
         rvalue: Rvalue::BinaryOp {
@@ -456,7 +456,7 @@ fn round2_table_insert_columns_push_reserve_rollback_drop_and_snapshot_budget() 
         },
         span: sp(),
     });
-    f_ins.block_mut(bd).set_term(Terminator::Goto { target: lp, span: sp() });
+    f_ins.block_mut(bd).set_term(Terminator::Goto(lp));
     f_ins.block_mut(dn).push(Statement::Drop { place: Place::local(tbl), span: sp() });
     f_ins.block_mut(dn).set_term(Terminator::Return {
         value: Operand::copy_local(i),
@@ -489,7 +489,7 @@ fn round2_table_insert_columns_push_reserve_rollback_drop_and_snapshot_budget() 
         rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
         span: sp(),
     });
-    f_cp.block_mut(ce).set_term(Terminator::Goto { target: clp, span: sp() });
+    f_cp.block_mut(ce).set_term(Terminator::Goto(clp));
     f_cp.block_mut(clp).push(Statement::Assign {
         place: Place::local(ccond),
         rvalue: Rvalue::BinaryOp {
@@ -519,7 +519,7 @@ fn round2_table_insert_columns_push_reserve_rollback_drop_and_snapshot_budget() 
         },
         span: sp(),
     });
-    f_cp.block_mut(cbd).set_term(Terminator::Goto { target: clp, span: sp() });
+    f_cp.block_mut(cbd).set_term(Terminator::Goto(clp));
     f_cp.block_mut(cdn).push(Statement::Drop { place: Place::local(col), span: sp() });
     f_cp.block_mut(cdn).set_term(Terminator::Return {
         value: Operand::copy_local(ci),
@@ -551,7 +551,7 @@ fn round2_table_insert_columns_push_reserve_rollback_drop_and_snapshot_budget() 
         rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
         span: sp(),
     });
-    f_cr.block_mut(e2).set_term(Terminator::Goto { target: l2, span: sp() });
+    f_cr.block_mut(e2).set_term(Terminator::Goto(l2));
     f_cr.block_mut(l2).push(Statement::Assign {
         place: Place::local(cc2),
         rvalue: Rvalue::BinaryOp {
@@ -581,7 +581,7 @@ fn round2_table_insert_columns_push_reserve_rollback_drop_and_snapshot_budget() 
         },
         span: sp(),
     });
-    f_cr.block_mut(b2).set_term(Terminator::Goto { target: l2, span: sp() });
+    f_cr.block_mut(b2).set_term(Terminator::Goto(l2));
     f_cr.block_mut(d2).push(Statement::ColumnsReserve {
         columns: Place::local(c2),
         additional: Operand::Const(ConstValue::U32(1)),
@@ -598,7 +598,7 @@ fn round2_table_insert_columns_push_reserve_rollback_drop_and_snapshot_budget() 
     let mut f_dt = Function::new("alloc_drop_table", Type::U32, sp());
     f_dt.is_pub = true;
     let dcap = f_dt.add_param("cap", Type::U32, false, sp());
-    let dt = f_dt.add_local("t", Type::Table(TableId(0)), true, sp());
+    let dt = f_dt.add_local("t", Type::Table(elem), true, sp());
     let db = f_dt.add_block();
     f_dt.entry_block = db;
     f_dt.block_mut(db).push(Statement::Assign {

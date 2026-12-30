@@ -2,13 +2,15 @@
 
 use std::fmt::Write as _;
 
-use slime_mir::limits::{
-    CallDepthPlan, DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_STACK_BYTES,
-    STACK_FRAME_TRACK_THRESHOLD_BYTES,
-};
+use slime_mir::limits::{CallDepthPlan, DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_STACK_BYTES};
 use slime_mir::{Function, Module, TrapCode, Type};
 
 use crate::emit::{llvm_type_size_align, Target, TrapMode};
+
+/// Native/Wasm32 stack-tracking threshold (`8 KiB`): even at `DEFAULT_MAX_CALL_DEPTH = 512`,
+/// frames below `8 KiB` total `< 4 MiB < DEFAULT_MAX_STACK_BYTES (6 MiB)`, so small app
+/// functions pay zero code-size or compile-time overhead while big frames stay guarded.
+const LLVM_STACK_FRAME_TRACK_THRESHOLD_BYTES: u64 = 8192;
 
 /// Compute conservative alloca byte footprint for a MIR function on `target`.
 pub(crate) fn function_frame_bytes(m: &Module, f: &Function, target: Target) -> u64 {
@@ -26,7 +28,7 @@ pub(crate) fn function_frame_bytes(m: &Module, f: &Function, target: Target) -> 
 
 /// Returns `true` when `f` needs a cumulative stack-byte guard in addition to call depth.
 pub(crate) fn needs_stack_guard(_plan: &CallDepthPlan, frame_bytes: u64, _f: &Function) -> bool {
-    frame_bytes >= STACK_FRAME_TRACK_THRESHOLD_BYTES
+    frame_bytes >= LLVM_STACK_FRAME_TRACK_THRESHOLD_BYTES
 }
 
 /// Emit thread-local (native) or global (wasm32) depth and stack-byte counters

@@ -71,7 +71,7 @@ int main(void) {
     assert(slime_task_pool_step_specific(pool, tb));
     assert(arg_b.before == 0u && arg_b.after == 0u && arg_b.bad == 0);
     uint64_t msg = 1;
-    assert(slime_chan_send(ch, &msg, 0) == 0);
+    assert(slime_chan_try_send(ch, &msg) == 0);
     assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
     assert(arg_a.before == 0u && arg_a.after == 300u && arg_a.bad == 0);
 

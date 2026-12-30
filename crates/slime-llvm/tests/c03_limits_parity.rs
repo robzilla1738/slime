@@ -353,7 +353,8 @@ fn task_worker_failure_trap_code_avoids_frame_restore_symbol() {
     spawn.is_pub = true;
     spawn.intrinsic = Some(slime_mir::MirIntrinsic::TaskSpawn {
         task_fn: slime_mir::FuncId(1),
-        is_scoped: false,
+        on_cancel: None,
+        discard: None,
     });
     let sb = spawn.add_block();
     spawn.entry_block = sb;
