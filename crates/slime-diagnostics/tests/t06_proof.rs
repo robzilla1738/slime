@@ -217,3 +217,51 @@ fn utf16_pos_and_offset_roundtrip_surrogate_pairs_and_clamp_oob() {
     assert_eq!(sf.utf16_pos((rocket_off + 2) as u32), (0, 3));
     assert_eq!(sf.utf16_pos((src.len() + 99) as u32), sf.utf16_pos(src.len() as u32));
 }
+
+#[test]
+fn round2_binop_cast_not_safe_comment_skipped_and_cap_causes_split() {
+    // Unverified binary-op numeric casts must never claim `safe: true` before compile-checking.
+    let src = "fn f(a: i64, b: i32) -> i32 { a + b }\n";
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file("binop.slime", src);
+    let st = src.find("a + b").expect("expr");
+    let mut diags = vec![Diagnostic::error("type mismatch: expected `i32`, found `i64`")
+        .with_code("E0301")
+        .with_primary(Span::new(fid, st as u32, (st + 5) as u32), "expected `i32`")];
+    synthesize_suggestions(&mut diags, &sm, &FixContext::default());
+    assert!(
+        diags[0].suggestions.iter().all(|s| !s.is_safe()),
+        "blind binary-op cast must not claim safe: {:?}",
+        diags[0].suggestions
+    );
+
+    // Trailing comment inside span must not emit `(b // keep).to_i32()`.
+    let csrc = "fn f(a: i32, b: i64) -> i32 { a + b // keep\n}\n";
+    let cfid = sm.add_file("comment.slime", csrc);
+    let cst = csrc.find("a + b // keep").expect("expr");
+    let mut cdiags = vec![Diagnostic::error("type mismatch: expected `i32`, found `i64`")
+        .with_code("E0301")
+        .with_primary(Span::new(cfid, cst as u32, (cst + 13) as u32), "expected `i32`")];
+    synthesize_suggestions(&mut cdiags, &sm, &FixContext::default());
+    assert!(
+        cdiags[0].suggestions.is_empty(),
+        "must not synthesize cast over trailing comment: {:?}",
+        cdiags[0].suggestions
+    );
+
+    // Distinct functions missing the same capability must not collapse into one cause group.
+    let cap_src = "fn alpha() { Clock.now() }\nfn beta() { Clock.now() }\n";
+    let cap_fid = sm.add_file("causes.slime", cap_src);
+    let a = cap_src.find("Clock.now()").expect("alpha") as u32;
+    let b = cap_src.rfind("Clock.now()").expect("beta") as u32;
+    let cap_diags = vec![
+        Diagnostic::error("missing capability `Clock` required by this call")
+            .with_code("E0315")
+            .with_primary(Span::new(cap_fid, a, a + 11), "needs Clock"),
+        Diagnostic::error("missing capability `Clock` required by this call")
+            .with_code("E0315")
+            .with_primary(Span::new(cap_fid, b, b + 11), "needs Clock"),
+    ];
+    let groups = slime_diagnostics::group_diagnostics_by_cause(&cap_diags, &sm);
+    assert_eq!(groups.len(), 2, "distinct functions must stay separate: {groups:?}");
+}

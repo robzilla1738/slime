@@ -281,6 +281,20 @@ impl SlimeDb {
             .or_else(|| std_source_map().get(file))
     }
 
+    /// Returns a combined source map containing all loaded user files and embedded std sources.
+    pub fn full_source_map(&self) -> SourceMap {
+        let mut sm = SourceMap::new();
+        for sf in self.source_map().files() {
+            if !sf.name().is_empty() {
+                let _ = sm.add_file_with_id(sf.id(), sf.name().to_owned(), sf.source().to_owned());
+            }
+        }
+        for sf in std_source_map().files() {
+            let _ = sm.add_file_with_id(sf.id(), sf.name().to_owned(), sf.source().to_owned());
+        }
+        sm
+    }
+
     /// Computes a deterministic SHA-256 snapshot digest shared by CLI, LSP, and MCP.
     pub fn snapshot_digest(&self, file: FileId) -> Option<String> {
         let src = self.source(file)?;
@@ -521,7 +535,7 @@ impl SlimeDb {
         }
         let span = if occ.is_def {
             let name = def_name_for_occ(hir, occ)?;
-            narrow_item_span_to_ident(src, hir.edition, occ.span, name)?
+            narrow_item_span_to_ident(src, hir.edition, occ.span, name, occ.target_local.is_some())?
         } else {
             occ.span
         };
@@ -608,8 +622,14 @@ impl SlimeDb {
                 }
             }
             for o in local_occs {
+                let edit_span = if o.is_def {
+                    narrow_item_span_to_ident(src, hir.edition, o.span, &target.placeholder, true)
+                        .unwrap_or(o.span)
+                } else {
+                    o.span
+                };
                 let slice = src
-                    .get(o.span.start as usize..o.span.end as usize)
+                    .get(edit_span.start as usize..edit_span.end as usize)
                     .ok_or_else(|| "occurrence span out of UTF-8 bounds".to_owned())?;
                 if slice != target.placeholder {
                     return Err(format!(
@@ -617,11 +637,11 @@ impl SlimeDb {
                         target.placeholder
                     ));
                 }
-                if seen_spans.insert((file.0, o.span.start, o.span.end)) {
+                if seen_spans.insert((file.0, edit_span.start, edit_span.end)) {
                     edits.push(PlannedEdit {
                         file,
                         path: path.clone(),
-                        span: o.span,
+                        span: edit_span,
                         expected_old_text: target.placeholder.clone(),
                         new_text: new_name.to_owned(),
                     });
@@ -720,7 +740,9 @@ impl SlimeDb {
                 }
                 let edit_span = self
                     .hir(loc.file)
-                    .and_then(|lhir| narrow_item_span_to_ident(lsrc, lhir.edition, loc.span, &target.placeholder))
+                    .and_then(|lhir| {
+                        narrow_item_span_to_ident(lsrc, lhir.edition, loc.span, &target.placeholder, false)
+                    })
                     .unwrap_or(loc.span);
                 let Some(slice) = lsrc.get(edit_span.start as usize..edit_span.end as usize) else {
                     return Err("occurrence span out of UTF-8 bounds".to_owned());
@@ -918,8 +940,10 @@ impl SlimeDb {
                 let mut mutates = false;
                 let mut consumes = false;
                 let mut detail = item.detail.clone();
+                let mut is_user_sym = false;
                 if let Some(h) = hir {
                     if let Some(&did) = h.symbols.get(&item.label) {
+                        is_user_sym = !h.is_std_def(did);
                         if let Some(f) = h.fns.get(&did) {
                             let mut cap_set: BTreeSet<String> = f.needs.iter().cloned().collect();
                             if let Some(inferred) = check.and_then(|c| c.inferred_caps.get(&did)) {
@@ -934,7 +958,7 @@ impl SlimeDb {
                         }
                     }
                 }
-                if requires_caps.is_empty() {
+                if !is_user_sym && requires_caps.is_empty() {
                     let b_hits = query_builtins(&format!(".{}", item.label));
                     if let Some(entry) = b_hits.first() {
                         if !entry.cap.is_empty() {
@@ -1171,6 +1195,29 @@ impl SlimeDb {
         }
     }
 
+    /// Computes affected callers and tests scoped to the declaration at `offset` when provided.
+    pub fn minimal_rebuild_and_tests_at(
+        &self,
+        file: FileId,
+        offset: Option<u32>,
+    ) -> MinimalRebuildInfo {
+        let changed = offset.and_then(|off| {
+            let idx = self.file_index(file)?;
+            let key = occurrence_at_in_index(idx, off)
+                .filter(|o| !o.key.is_empty())
+                .map(|o| o.key.clone())
+                .or_else(|| {
+                    let hir = self.hir(file)?;
+                    let f = find_enclosing_hir_fn(hir, off)?;
+                    Some(crate::hash::fn_key(hir, f))
+                })?;
+            let mut set = BTreeSet::new();
+            set.insert(key);
+            Some(set)
+        });
+        self.minimal_rebuild_and_tests(file, changed.as_ref())
+    }
+
     /// Returns active call signature help at `offset`.
     pub fn signature_help(&self, file: FileId, offset: u32) -> Option<SignatureHelpInfo> {
         let src = self.source(file)?;
@@ -1292,28 +1339,32 @@ impl SlimeDb {
         if before_errors == 0 {
             return false;
         }
+        let before_codes: BTreeSet<Option<&str>> = before
+            .iter()
+            .filter(|d| d.is_error())
+            .map(|d| d.code.map(slime_diagnostics::ErrorCode::as_str))
+            .collect();
         let (candidate, applied) = apply_non_overlapping_edits(src, std::slice::from_ref(suggestion));
         if applied.is_empty() || candidate == src {
             return false;
         }
-        let after = if let Some(ws) = self.workspace() {
-            if let Some(pkg_name) = ws.path_to_pkg.get(path) {
-                slime_pkg::check_linked_entry(pkg_name, file, target, |dep| {
-                    let pkg = ws.packages.get(dep)?;
-                    let id = self.file_id(&canonical_path_string(&pkg.entry_file))?;
-                    let text = if id == file { candidate.as_str() } else { self.source(id)? };
-                    Some((pkg.snapshot(), text))
-                })
-                .map(|le| le.diagnostics)
-                .unwrap_or_else(|| SlimeDb::check_once(path, &candidate, target, edition))
-            } else {
-                SlimeDb::check_once(path, &candidate, target, edition)
-            }
-        } else {
-            SlimeDb::check_once(path, &candidate, target, edition)
-        };
+        let after = self
+            .linked_entry_with_override(file, Some(candidate.as_str()))
+            .map(|le| le.diagnostics)
+            .unwrap_or_else(|| SlimeDb::check_once(path, &candidate, target, edition));
         let after_errors = after.iter().filter(|d| d.is_error()).count();
-        after_errors < before_errors
+        let introduces_new_code = after
+            .iter()
+            .filter(|d| d.is_error())
+            .any(|d| !before_codes.contains(&d.code.map(slime_diagnostics::ErrorCode::as_str)));
+        if introduces_new_code {
+            return false;
+        }
+        if before_errors == 1 {
+            after_errors == 0
+        } else {
+            after_errors < before_errors
+        }
     }
 
     fn resolve_cross_pkg_target(
@@ -1425,6 +1476,11 @@ fn collect_ws_symbols(
 }
 
 fn def_name_for_occ<'a>(hir: &'a HirModule, occ: &'a SymbolOccurrence) -> Option<&'a str> {
+    if let Some(lid) = occ.target_local {
+        if let Some(info) = hir.local(lid) {
+            return Some(info.name.as_str());
+        }
+    }
     if let Some(did) = occ.target_def {
         if let Some(info) = hir.def(did) {
             return Some(info.name.as_str());
@@ -1438,6 +1494,7 @@ fn narrow_item_span_to_ident(
     edition: slime_syntax::Edition,
     span: Span,
     name: &str,
+    is_local: bool,
 ) -> Option<Span> {
     let text = src.get(span.start as usize..span.end as usize)?;
     if text == name && is_single_ident(text, edition) {
@@ -1455,8 +1512,9 @@ fn narrow_item_span_to_ident(
             | TokenKind::Const
             | TokenKind::Mod
             | TokenKind::Let => after_decl_kw = true,
+            TokenKind::Mut | TokenKind::Take if is_local => after_decl_kw = true,
             TokenKind::Ident(s) if s == "capability" || s == "effect" => after_decl_kw = true,
-            TokenKind::Ident(s) if after_decl_kw && s == name => {
+            TokenKind::Ident(s) if (after_decl_kw || is_local) && s == name => {
                 return Some(Span::new(
                     span.file,
                     span.start.checked_add(tok.span.start)?,
@@ -1798,58 +1856,11 @@ fn find_active_call(src: &str, offset: u32) -> Option<(String, usize)> {
     let mut stack: Vec<(Option<String>, usize)> = Vec::new();
     let mut i = 0usize;
     while i < end {
+        if let Some(next) = slime_diagnostics::skip_non_code(&bytes[..end], i) {
+            i = next.min(end);
+            continue;
+        }
         let b = bytes[i];
-        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            i += 2;
-            while i < end && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            let mut depth = 1usize;
-            while i < end && depth > 0 {
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if b == b'"' {
-            i += 1;
-            while i < end {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(end);
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if b == b'\'' {
-            i += 1;
-            if bytes.get(i) == Some(&b'\\') {
-                i = (i + 2).min(end);
-            } else {
-                while i < end && bytes[i] != b'\'' && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            if bytes.get(i) == Some(&b'\'') {
-                i += 1;
-            }
-            continue;
-        }
         match b {
             b'(' => {
                 let mut name_end = i;

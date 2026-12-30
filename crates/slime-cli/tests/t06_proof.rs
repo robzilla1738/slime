@@ -222,3 +222,54 @@ fn mcp_slime_query_and_stale_slime_fix() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn round2_pkg_grouped_digest_matches_query_and_affected_tests_honors_offset() {
+    let dir = std::env::temp_dir().join(format!("slime_t06_r2_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).expect("mkdir src");
+    fs::write(
+        dir.join("slime.toml"),
+        "[package]\nname = \"r2pkg\"\nversion = \"0.1.0\"\n[lib]\npath = \"src/lib.slime\"\n",
+    )
+    .expect("manifest");
+    let lib = dir.join("src/lib.slime");
+    let src = "fn wrap(x: i32) -> i32 { x + 1 }\ntest \"t_wrap\" { wrap(1) == 2 }\ntest \"t_indep\" { 1 == 1 }\n";
+    fs::write(&lib, src).expect("lib");
+    let pkg = dir.to_str().expect("pkg");
+    let f = lib.to_str().expect("file");
+
+    let chk = Command::new(slime_bin())
+        .args(["check", pkg, "--grouped", "--json"])
+        .output()
+        .expect("check pkg grouped");
+    let qry = Command::new(slime_bin())
+        .args(["query", pkg, "diagnostics-grouped", "--json"])
+        .output()
+        .expect("query pkg grouped");
+    assert!(chk.status.success() && qry.status.success());
+    let chk_val = slime_lsp::json::parse_json(&String::from_utf8_lossy(&chk.stdout)).expect("parse chk");
+    let qry_val = slime_lsp::json::parse_json(&String::from_utf8_lossy(&qry.stdout)).expect("parse qry");
+    let chk_digest = chk_val.get("snapshot_digest").and_then(slime_lsp::json::JsonValue::as_str);
+    let qry_digest = qry_val.get("snapshot_digest").and_then(slime_lsp::json::JsonValue::as_str);
+    assert!(chk_digest.is_some(), "pkg check --grouped missing snapshot_digest: {chk_val:?}");
+    assert_eq!(chk_digest, qry_digest, "digest mismatch between check --grouped and query");
+
+    let wrap_off = src.find("wrap(x").expect("wrap").to_string();
+    let aff = Command::new(slime_bin())
+        .args(["query", f, "affected-tests", "--offset", &wrap_off, "--json"])
+        .output()
+        .expect("affected-tests");
+    assert!(aff.status.success());
+    let aff_val = slime_lsp::json::parse_json(&String::from_utf8_lossy(&aff.stdout)).expect("parse aff");
+    let tests: Vec<&str> = aff_val
+        .get("affected_tests")
+        .and_then(slime_lsp::json::JsonValue::as_array)
+        .expect("affected_tests")
+        .iter()
+        .filter_map(slime_lsp::json::JsonValue::as_str)
+        .collect();
+    assert_eq!(tests, vec!["t_wrap"], "expected only t_wrap for offset in wrap: {aff_val:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

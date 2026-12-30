@@ -95,15 +95,7 @@ pub(crate) fn run_code_query_json(
     let _ = &mut db;
     let src = db.source(file).unwrap_or("");
     let digest = db.snapshot_digest(file);
-    let mut full_sm = SourceMap::new();
-    for sf in db.source_map().files() {
-        if !sf.name().is_empty() {
-            let _ = full_sm.add_file_with_id(sf.id(), sf.name().to_owned(), sf.source().to_owned());
-        }
-    }
-    for sf in slime_db::std_source_map().files() {
-        let _ = full_sm.add_file_with_id(sf.id(), sf.name().to_owned(), sf.source().to_owned());
-    }
+    let full_sm = db.full_source_map();
 
     let j_opt_str = |v: Option<String>| v.map_or(J::Null, J::String);
     let j_strs = |xs: Vec<String>| J::Array(xs.into_iter().map(J::String).collect());
@@ -170,6 +162,12 @@ pub(crate) fn run_code_query_json(
             let new_name = text_arg.ok_or_else(|| "rename requires `--name NEW`".to_owned())?;
             let plan = db.plan_rename(file, off, new_name)?;
             if let Some(expected) = expect_sha256 {
+                if plan.file_sha256.len() > 1 {
+                    return Err(format!(
+                        "`--expect-sha256` requires a single target file (rename touches {} files)",
+                        plan.file_sha256.len()
+                    ));
+                }
                 let norm = expected.to_ascii_lowercase();
                 for (fpath, actual) in &plan.file_sha256 {
                     if actual != &norm {

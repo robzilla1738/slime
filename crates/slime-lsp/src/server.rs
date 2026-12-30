@@ -1053,15 +1053,7 @@ impl LspServer {
             "slime/diagnosticsGrouped" => {
                 let diags = self.diagnostics_for_uri(uri, fid);
                 let digest = self.db.snapshot_digest(fid);
-                let mut sm = slime_diagnostics::SourceMap::new();
-                for sf in self.db.source_map().files() {
-                    if !sf.name().is_empty() {
-                        let _ = sm.add_file_with_id(sf.id(), sf.name().to_owned(), sf.source().to_owned());
-                    }
-                }
-                for sf in slime_db::std_source_map().files() {
-                    let _ = sm.add_file_with_id(sf.id(), sf.name().to_owned(), sf.source().to_owned());
-                }
+                let sm = self.db.full_source_map();
                 let json = slime_diagnostics::render_diagnostics_grouped_json(
                     &diags,
                     &sm,
@@ -1150,8 +1142,10 @@ impl LspServer {
                     sugg.span.file
                 };
                 let verified = self.db.verify_fix_compiles(target_fid, sugg);
-                // Safe quickfixes offered to editors must compile/reduce errors before advertising as preferred.
-                if sugg.is_safe() && !verified {
+                let is_operand_cast = sugg.message.starts_with("convert right operand to `")
+                    || sugg.message.starts_with("convert left operand to `");
+                // Safe quickfixes and binary-op numeric casts must compile cleanly before offer.
+                if (sugg.is_safe() || is_operand_cast) && !verified {
                     continue;
                 }
                 let target_uri = self
@@ -1188,7 +1182,7 @@ impl LspServer {
                 actions.push(obj([
                     ("title", JsonValue::String(sugg.message.clone())),
                     ("kind", JsonValue::String("quickfix".to_string())),
-                    ("isPreferred", JsonValue::Bool(sugg.is_safe() && verified)),
+                    ("isPreferred", JsonValue::Bool((sugg.is_safe() || is_operand_cast) && verified)),
                     ("diagnostics", JsonValue::Array(vec![lsp_diag.clone()])),
                     (
                         "edit",
@@ -1747,7 +1741,7 @@ pub fn unified_query_json(
             ]))
         }
         "slime/affectedTests" | "affected-tests" => {
-            let info = db.minimal_rebuild_and_tests(fid, None);
+            let info = db.minimal_rebuild_and_tests_at(fid, offset);
             Ok(obj([
                 ("schema_version", JsonValue::Number(2.0)),
                 ("snapshot_digest", j_opt(info.snapshot_digest)),

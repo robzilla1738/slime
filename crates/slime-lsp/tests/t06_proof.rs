@@ -616,3 +616,95 @@ fn signature_help_inlay_hints_and_verified_code_actions() {
         "expected verified lhs cast `a.to_i32() + b`: {actions:?}"
     );
 }
+
+#[test]
+fn round2_local_decl_rename_raw_string_sighelp_pure_user_builtin_and_verify_new_code() {
+    let mut server = LspServer::new();
+    init(&mut server, None);
+
+    // 1. Rename starting from `let` and `mut` parameter declaration sites.
+    let uri = "file:///t06_r2_local.slime";
+    let src = "fn f(mut n: i32) -> i32 { let total = n + 1\n n = total\n n }\n";
+    let _ = did_open(&mut server, uri, 1.0, src);
+    for (needle, new_name) in [("total", "sum"), ("n:", "val")] {
+        let off = src.find(needle).expect("needle");
+        let (l, c) = offset_to_lsp_pos(src, off);
+        let pos = obj([("line", JsonValue::Number(l as f64)), ("character", JsonValue::Number(c as f64))]);
+        let prep = rpc_call(
+            &mut server,
+            40.0,
+            "textDocument/prepareRename",
+            obj([("textDocument", obj([("uri", JsonValue::String(uri.to_owned()))])), ("position", pos.clone())]),
+        );
+        assert!(prep.get("result").is_some_and(|v| !matches!(v, JsonValue::Null)), "prepareRename {needle}: {prep:?}");
+        let ren = rpc_call(
+            &mut server,
+            41.0,
+            "textDocument/rename",
+            obj([
+                ("textDocument", obj([("uri", JsonValue::String(uri.to_owned()))])),
+                ("position", pos),
+                ("newName", JsonValue::String(new_name.to_owned())),
+            ]),
+        );
+        assert!(ren.get("result").and_then(|r| r.get("changes")).is_some(), "rename {needle}: {ren:?}");
+    }
+
+    // 2. Pure user fn named `read` must not be blocked by `.read` Fs builtin fallback.
+    let pure_uri = "file:///t06_r2_pure.slime";
+    let pure_src = "fn read() -> i32 { 42 }\nfn caller() -> i32 { read() }\n";
+    let _ = did_open(&mut server, pure_uri, 1.0, pure_src);
+    let call_off = pure_src.find("read()").expect("call");
+    let (pl, pc) = offset_to_lsp_pos(pure_src, call_off);
+    let legal = rpc_call(
+        &mut server,
+        42.0,
+        "slime/legalNextCalls",
+        obj([
+            ("textDocument", obj([("uri", JsonValue::String(pure_uri.to_owned()))])),
+            ("position", obj([("line", JsonValue::Number(pl as f64)), ("character", JsonValue::Number(pc as f64))])),
+        ]),
+    );
+    let read_entry = legal
+        .get("result")
+        .and_then(|r| r.get("calls"))
+        .and_then(JsonValue::as_array)
+        .and_then(|a| a.iter().find(|c| c.get("label").and_then(JsonValue::as_str) == Some("read")))
+        .expect("read in legalNextCalls");
+    assert!(matches!(read_entry.get("callable_now"), Some(JsonValue::Bool(true))), "{read_entry:?}");
+    assert!(matches!(read_entry.get("mutates"), Some(JsonValue::Bool(false))), "{read_entry:?}");
+
+    // 3. signatureHelp skips raw strings containing commas and quotes.
+    let raw_uri = "file:///t06_r2_raw.slime";
+    let raw_src = "fn take3(a: str, b: i32, c: i32) -> i32 { b + c }\nfn m() -> i32 { take3(r#\"a, \"x, y\"\"#, 2, 3) }\n";
+    let _ = did_open(&mut server, raw_uri, 1.0, raw_src);
+    let arg2 = raw_src.find(", 2, 3").expect("arg2") + 2;
+    let (rl, rc) = offset_to_lsp_pos(raw_src, arg2);
+    let sig = rpc_call(
+        &mut server,
+        43.0,
+        "textDocument/signatureHelp",
+        obj([
+            ("textDocument", obj([("uri", JsonValue::String(raw_uri.to_owned()))])),
+            ("position", obj([("line", JsonValue::Number(rl as f64)), ("character", JsonValue::Number(rc as f64))])),
+        ]),
+    );
+    assert_eq!(
+        sig.get("result").and_then(|r| r.get("activeParameter")).and_then(JsonValue::as_u64),
+        Some(1),
+        "raw string commas must not advance activeParameter: {sig:?}"
+    );
+
+    // 4. verify_fix_compiles rejects replacing 2 E0211 errors with 1 brand-new E0301 error.
+    let mut db = slime_db::SlimeDb::new();
+    let bad_src = "fn f() -> i32 { missing_one + missing_two }\n";
+    let fid = db.set_file("v.slime", bad_src).file;
+    let st = bad_src.find("missing_one").expect("span") as u32;
+    let en = bad_src.find(" }").expect("end") as u32;
+    let bogus = slime_diagnostics::Suggestion::safe(
+        "swap to wrong type",
+        slime_diagnostics::Span::new(fid, st, en),
+        "\"oops\"",
+    );
+    assert!(!db.verify_fix_compiles(fid, &bogus), "must reject edit introducing new error code E0301");
+}

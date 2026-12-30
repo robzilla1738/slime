@@ -963,26 +963,29 @@ fn wrap_for_method(snippet: &str) -> String {
     }
 }
 
-fn numeric_conversion_suggestion(span: Span, snippet: &str, expected: &str) -> Suggestion {
+fn numeric_conversion_suggestion(span: Span, snippet: &str, expected: &str) -> Option<Suggestion> {
     let t = snippet.trim();
+    if t.contains('\n') || t.contains("//") || t.contains("/*") {
+        return None;
+    }
     if is_float_type(expected) && is_simple_int_literal(t) {
         let repl = format!("{t}.0");
-        return Suggestion::safe(
+        return Some(Suggestion::safe(
             format!("write floating-point literal `{repl}`"),
             span,
             repl,
-        );
+        ));
     }
     if is_int_type(expected) && is_simple_int_literal(t) {
         let repl = match expected {
             "i32" => t.to_owned(),
             other => format!("{t}{other}"),
         };
-        return Suggestion::safe(
+        return Some(Suggestion::safe(
             format!("annotate integer literal as `{expected}`"),
             span,
             repl,
-        );
+        ));
     }
     if is_int_type(expected) && is_simple_float_literal(t) {
         if let Some(int_part) = t.split('.').next().filter(|p| !p.is_empty()) {
@@ -990,23 +993,26 @@ fn numeric_conversion_suggestion(span: Span, snippet: &str, expected: &str) -> S
                 "i32" => int_part.to_owned(),
                 other => format!("{int_part}{other}"),
             };
-            return Suggestion::needs_review(
+            return Some(Suggestion::needs_review(
                 format!("truncate float literal to `{expected}`"),
                 span,
                 suffixed,
-            );
+            ));
         }
     }
     let recv = wrap_for_method(t);
     let repl = format!("{recv}.to_{expected}()");
-    Suggestion::safe(
+    Some(Suggestion::safe(
         format!("convert value to `{expected}` with `.to_{expected}()`"),
         span,
         repl,
-    )
+    ))
 }
 
 fn split_single_top_level_binop(snippet: &str) -> Option<(&str, &str, &str, &str, &str)> {
+    if snippet.contains('\n') || snippet.contains("//") || snippet.contains("/*") {
+        return None;
+    }
     let bytes = snippet.as_bytes();
     let mut i = 0usize;
     let mut paren = 0usize;
@@ -1078,6 +1084,9 @@ fn fix_e0301(span: Span, file: &SourceFile, msg: &str, _ctx: &FixContext) -> Vec
         return Vec::new();
     };
     if is_numeric_type(expected) && is_numeric_type(found) && expected != found {
+        if snippet.contains('\n') || snippet.contains("//") || snippet.contains("/*") {
+            return Vec::new();
+        }
         if let Some((lhs, ws_before, op, ws_after, rhs)) = split_single_top_level_binop(snippet) {
             let rhs_repl = format!(
                 "{lhs}{ws_before}{op}{ws_after}{}.to_{expected}()",
@@ -1087,8 +1096,9 @@ fn fix_e0301(span: Span, file: &SourceFile, msg: &str, _ctx: &FixContext) -> Vec
                 "{}.to_{expected}(){ws_before}{op}{ws_after}{rhs}",
                 wrap_for_method(lhs)
             );
+            // Operand types are unknown here; mark both needs_review until compile-verified.
             return vec![
-                Suggestion::safe(
+                Suggestion::needs_review(
                     format!("convert right operand to `{expected}` with `.to_{expected}()`"),
                     span,
                     rhs_repl,
@@ -1100,7 +1110,9 @@ fn fix_e0301(span: Span, file: &SourceFile, msg: &str, _ctx: &FixContext) -> Vec
                 ),
             ];
         }
-        return vec![numeric_conversion_suggestion(span, snippet, expected)];
+        return numeric_conversion_suggestion(span, snippet, expected)
+            .into_iter()
+            .collect();
     }
     if expected == "String" && found == "str" {
         return vec![Suggestion::safe(
@@ -1223,7 +1235,9 @@ fn fix_e0302(span: Span, file: &SourceFile, msg: &str) -> Vec<Suggestion> {
     }
     if let Some((expected, found)) = parse_expected_found(msg) {
         if is_numeric_type(expected) && is_numeric_type(found) && expected != found {
-            return vec![numeric_conversion_suggestion(span, snippet, expected)];
+            return numeric_conversion_suggestion(span, snippet, expected)
+                .into_iter()
+                .collect();
         }
     }
     // Common `cannot apply \`+\` to \`i32\` and \`f32\`` pattern.
@@ -1232,7 +1246,9 @@ fn fix_e0302(span: Span, file: &SourceFile, msg: &str) -> Vec<Suggestion> {
         .filter(|t| is_numeric_type(t))
         .collect();
     if tys.len() == 2 && tys[0] != tys[1] {
-        return vec![numeric_conversion_suggestion(span, snippet, tys[0])];
+        return numeric_conversion_suggestion(span, snippet, tys[0])
+            .into_iter()
+            .collect();
     }
     Vec::new()
 }
@@ -1933,7 +1949,8 @@ fn is_ident_byte(b: u8) -> bool {
 
 /// If `bytes[i]` starts a comment, raw string, char literal, or string literal,
 /// returns the byte index immediately after that non-code token.
-fn skip_non_code(bytes: &[u8], mut i: usize) -> Option<usize> {
+/// Advances past a line comment, nested block comment, raw string, char literal, or string literal.
+pub fn skip_non_code(bytes: &[u8], mut i: usize) -> Option<usize> {
     let b = *bytes.get(i)?;
     if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
         i += 2;

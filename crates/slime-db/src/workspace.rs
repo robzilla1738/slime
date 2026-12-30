@@ -101,10 +101,6 @@ impl LoadedPackage {
     pub fn snapshot_digest(&self) -> &str {
         &self.snapshot.sha256
     }
-
-    pub(crate) fn snapshot(&self) -> &ResolvedPackage {
-        &self.snapshot
-    }
 }
 
 /// Multi-package workspace graph stored inside [`SlimeDb`].
@@ -596,10 +592,25 @@ impl SlimeDb {
         if package.single_file_pkg && package.deps.is_empty() && self.check_result(file)?.embed_requests.is_empty() {
             return None;
         }
+        self.linked_entry_with_override(file, None)
+    }
+
+    // Single instantiation of `slime_pkg::check_linked_entry` shared with `verify_fix_compiles`.
+    pub(crate) fn linked_entry_with_override(
+        &self,
+        file: FileId,
+        override_text: Option<&str>,
+    ) -> Option<slime_pkg::LinkedEntry> {
+        let ws = self.workspace()?;
+        let name = ws.path_to_pkg.get(self.file_path(file)?)?;
         slime_pkg::check_linked_entry(name, file, ws.target, |dep| {
             let pkg = ws.packages.get(dep)?;
             let id = self.file_id(&canonical_path_string(&pkg.entry_file))?;
-            Some((&pkg.snapshot, self.source(id)?))
+            let text = match override_text {
+                Some(candidate) if id == file => candidate,
+                _ => self.source(id)?,
+            };
+            Some((&pkg.snapshot, text))
         })
     }
 

@@ -385,6 +385,15 @@ impl Diagnostic {
         }
         if matches!(code, "E0315" | "E_MISSING_CAPABILITY") {
             if let Some(cap) = backtick_after(&self.message, "capability `") {
+                if let Some(fn_name) = backtick_after(&self.message, "function `") {
+                    return format!("{file_label}:{rule}:cap:{cap}:fn:{fn_name}");
+                }
+                if let Some(sugg) = self.suggestions.first() {
+                    return format!("{file_label}:{rule}:cap:{cap}:fn_at:{}", sugg.span.start);
+                }
+                if let Some(sp) = self.primary_span() {
+                    return format!("{file_label}:{rule}:cap:{cap}:at:{}", sp.start);
+                }
                 return format!("{file_label}:{rule}:cap:{cap}");
             }
         }

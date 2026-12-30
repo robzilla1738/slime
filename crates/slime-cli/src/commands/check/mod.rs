@@ -112,6 +112,20 @@ pub(crate) fn lockfile_update_note(lock_path: &Path, next: &slime_pkg::Lockfile)
     }
 }
 
+fn pkg_snapshot_digest(pkg_dir: &Path) -> Option<String> {
+    let mut db = SlimeDb::new();
+    let _ = db.load_workspace(pkg_dir, TargetKind::Native).ok()?;
+    let ws = db.workspace()?;
+    let canon_dir = pkg_dir.canonicalize().unwrap_or_else(|_| pkg_dir.to_path_buf());
+    let (_, pkg) = ws
+        .packages
+        .iter()
+        .find(|(_, p)| p.root == canon_dir)
+        .or_else(|| ws.packages.iter().next())?;
+    let fid = db.file_id(&pkg.entry_file.to_string_lossy())?;
+    db.snapshot_digest(fid)
+}
+
 fn cmd_check_with_mode(file: &str, locked: bool, offline: bool, json: bool, grouped: bool) -> Result<i32, String> {
     if let Some(pkg_dir) = resolve_package_dir(file) {
         let opts = CompilePkgOptions {
@@ -132,12 +146,13 @@ fn cmd_check_with_mode(file: &str, locked: bool, offline: bool, json: bool, grou
                 }
                 let report = check.render(&sources, json);
                 if json && grouped {
+                    let digest = pkg_snapshot_digest(&pkg_dir);
                     let next = if check.diagnostics.iter().any(Diagnostic::is_error) {
                         format!("slime fix {file} --plan --json")
                     } else {
                         "ok".to_owned()
                     };
-                    println!("{}", slime_diagnostics::render_diagnostics_grouped_json(&check.diagnostics, &sources, None, Some(&next)));
+                    println!("{}", slime_diagnostics::render_diagnostics_grouped_json(&check.diagnostics, &sources, digest.as_deref(), Some(&next)));
                 } else if json {
                     println!("{report}");
                 } else {
@@ -152,8 +167,9 @@ fn cmd_check_with_mode(file: &str, locked: bool, offline: bool, json: bool, grou
             }
             Err(diags) => {
                 if json && grouped {
+                    let digest = pkg_snapshot_digest(&pkg_dir);
                     let next = format!("slime fix {file} --plan --json");
-                    println!("{}", slime_diagnostics::render_diagnostics_grouped_json(&diags, &sources, None, Some(&next)));
+                    println!("{}", slime_diagnostics::render_diagnostics_grouped_json(&diags, &sources, digest.as_deref(), Some(&next)));
                 } else if json {
                     println!("{}", render_mapped_diags(&sources, &diags, true));
                 } else {
