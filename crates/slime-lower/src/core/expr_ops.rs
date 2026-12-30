@@ -783,6 +783,51 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 _ => {}
             }
+            if let Ty::Named(did, _) = t.as_ref() {
+                if !self.hir.enums.contains_key(did) && !self.hir.traits.is_empty() {
+                    let mut ac_found = None;
+                    for imp in &self.hir.impls {
+                        let Some(tid) = imp.trait_id else { continue };
+                        if imp.target_def != Some(*did) {
+                            continue;
+                        }
+                        if let Some(ac) = imp.assoc_consts.iter().find(|c| c.name == field) {
+                            ac_found = Some(ac.clone());
+                            break;
+                        }
+                        if let Some(tr) = self.hir.traits.get(&tid) {
+                            if let Some(ac) = tr.assoc_consts.iter().find(|c| c.name == field) {
+                                ac_found = Some(ac.clone());
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(ac) = ac_found {
+                        if let Some(n) = ac.integer {
+                            let cty = slime_check::resolve_hir_type(self.hir, &ac.ty);
+                            let cv = match cty {
+                                Ty::Int(IntTy::I8 | IntTy::I16 | IntTy::I32) => ConstValue::I32(n as i32),
+                                Ty::Int(IntTy::I64) => ConstValue::I64(n as i64),
+                                Ty::Int(IntTy::U8 | IntTy::U16 | IntTy::U32) => ConstValue::U32(n as u32),
+                                Ty::Int(IntTy::U64) => ConstValue::U64(n as u64),
+                                Ty::Int(IntTy::Usize) => match self.check.pointer_width {
+                                    PointerWidth::W32 => ConstValue::U32(n as u32),
+                                    PointerWidth::W64 => ConstValue::U64(n as u64),
+                                },
+                                Ty::Int(IntTy::Isize) => match self.check.pointer_width {
+                                    PointerWidth::W32 => ConstValue::I32(n as i32),
+                                    PointerWidth::W64 => ConstValue::I64(n as i64),
+                                },
+                                _ => ConstValue::I32(n as i32),
+                            };
+                            return Operand::Const(cv);
+                        }
+                        if let Some(val_expr) = ac.value {
+                            return self.lower_expr(bc, &val_expr);
+                        }
+                    }
+                }
+            }
         }
         let bty_chk = self
             .check

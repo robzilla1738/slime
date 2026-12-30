@@ -914,11 +914,20 @@ impl<'a> MirLowerCtx<'a> {
 
     pub(crate) fn build_fn_header(&mut self, hir: &HirModule, f: &HirFn, id: FuncId) -> Function {
         let fn_name = mir_registered_name(hir, f);
-        let ret_ty = f
-            .ret
-            .as_ref()
-            .map(|r| self.lower_hir_type(r))
-            .unwrap_or(Type::Unit);
+        let ret_ty = if let Some(conc) = self
+            .check
+            .opaque_returns
+            .as_deref()
+            .and_then(|m| m.get(&f.def_id))
+            .cloned()
+        {
+            self.lower_checked_ty(&conc)
+        } else {
+            f.ret
+                .as_ref()
+                .map(|r| self.lower_hir_type(r))
+                .unwrap_or(Type::Unit)
+        };
         let mut mfn = Function::new(fn_name, ret_ty, Self::mir_span(f.span));
         mfn.id = id;
         mfn.is_pub = f.vis.is_pub() || f.attrs.export.is_some();

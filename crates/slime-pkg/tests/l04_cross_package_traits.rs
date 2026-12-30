@@ -157,6 +157,19 @@ pub fn main() -> i32 {
     let out = vm.call_by_name("main", vec![]).expect("vm run");
     // sa.load(3)=8 -> 8+16=24; sb.load(3)=12 -> 12+24=36; g=60; c=(1+2)+(10+20)=33; total=93
     assert_eq!(out, slime_vm::Value::I32(93));
+
+    // Also verify TargetKind::Web compiles and executes identically via VM.
+    let wcompiled = compile_package(
+        &root.join("app"),
+        &CompilePkgOptions {
+            target: TargetKind::Web,
+            ..CompilePkgOptions::default()
+        },
+    )
+    .expect("web cross-pkg build");
+    let mut wvm = slime_vm::Vm::new(&wcompiled.mir);
+    assert_eq!(wvm.call_by_name("main", vec![]).expect("web vm run"), slime_vm::Value::I32(93));
+
     let _ = fs::remove_dir_all(&root);
 }
 

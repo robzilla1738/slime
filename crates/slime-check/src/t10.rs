@@ -305,7 +305,6 @@ fn hir_type_mentions_self(hty: &slime_hir::HirType, trait_id: DefId) -> bool {
 
 /// Checks whether coercing `concrete_ty` to `dyn Trait` / `Box<dyn Trait>` violates
 /// a `Send` or `Sync` supertrait bound on `trait_id` (`E0425`).
-#[allow(dead_code)]
 pub(super) fn check_trait_object_transfer(
     hir: &HirModule,
     concrete_ty: &Ty,
