@@ -341,10 +341,28 @@ pub fn cmd_run(
             }
         }
         RunBackend::Tiered => {
+            let mut jit_options = JitOptions {
+                verify_mode: VerifyMode::Full,
+                ..JitOptions::default()
+            };
+            if jit_verify {
+                jit_options = jit_options.with_verify(true);
+            }
+            #[cfg(any(unix, windows))]
+            let mut mir_tiered = mir.clone();
+            #[cfg(not(any(unix, windows)))]
+            let mir_tiered = mir.clone();
+            #[cfg(any(unix, windows))]
+            crate::ffi_links::assign_mir_extern_libs(&mut mir_tiered, &_loaded_libs);
             let mut host_caps = crate::cap_providers::HostCapabilities::from_config(&run_io_cfg)?;
-            let mut session =
-                TieredSession::new_verified(mir.clone(), TieredOptions::default())
-                    .map_err(|e| e.to_string())?;
+            let mut session = TieredSession::new_verified(
+                mir_tiered,
+                TieredOptions {
+                    jit_options,
+                    ..TieredOptions::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
             match session.call_by_name_with_caps(&target_name, vals, &mut host_caps) {
                 Ok(v) => {
                     finish_run(&host_caps, &v)?;

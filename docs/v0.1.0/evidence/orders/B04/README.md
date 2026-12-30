@@ -120,6 +120,18 @@ cargo build --locked --offline --release -p slime-cli
 SLIME_CACHE_DIR=/tmp/b04_shop_cache2 ./target/release/slime test /tmp/b04_shop_rel2 --reuse --no-record --json
 ```
 
+## Round 2 review fixes (after PR #76 return)
+
+Independent blind review (`b04_review_tiered_adversarial.rs`) returned `ca2501b3` for 4 defects (plus 4 non-blocking notes). All 8 were fixed cleanly:
+
+1. **`ContentCodeCache` `type_intern` ID soundness (blocker):** `CachedCodeEntry` now stores `interned_types: Arc<[(Type, u32)]>` (normalized via `normalize_interned_types`). `ContentCodeCache::get_if` + `apply_cached_types` validate ID compatibility and atomically populate missing suffix entries in `host.type_pool`/`host.type_intern` across `LiveSession::new_with_cache`, `LiveSession::stage_epoch_refs`, `TieredSession::compile_batch`, `TieredSession::compile_one_for_module`, and `TieredSession::ensure_osr_entry`. Workers in `compile_batch` now fail explicitly instead of falling back to `unwrap_or(0)` when a type is missing from `type_snapshot`.
+2. **Telemetry fix:** removed the bogus `self.stats.osr_entries += 1` increment in `TieredSession::run_jit_call_synced` (only `run_osr_synced` increments `osr_entries`).
+3. **Transactional `TieredSession::hot_swap_function` & `extern_fns` guard:** `compile_one_for_module` now compiles against `next` *before* mutating `self.module`, `self.host.module`, `self.vm_cache`, `self.dispatch`, `self.slot_owners`, or `self.stats.generation`. `reachable_graph_jit_safe`, `compile_batch`, `compile_one_for_module`, and `ensure_osr_entry` all reject modules with non-empty `extern_fns`.
+4. **Shadow-verifier parity:** added shared `TieredSession::retire_shadow_and_check` across `run_jit_call_isolated`, `run_jit_call_synced`, and `run_osr_synced`, calling `check_buf_canary` on aggregate + return buffers and surfacing `JIT_VERIFY_TRAP_CODE` / canary errors via `CraneliftError::VerifyFault` instead of collapsing to `TrapCode::Panic`.
+5. **Non-blocking polish:** wired `--jit-verify` and `assign_mir_extern_libs` into `RunBackend::Tiered` (`commands/run/mod.rs`), hashed full `&callee.intrinsic` in `cache.rs`, reported trailing-newline mismatches in `snapshot_test.rs::format_line_diff`, and verified unmutated baseline tests pass before counting kills in `mutation_test.rs::run_mutation_suite` (`MutationReport::baseline_failed`).
+
+Verified on macOS ARM64 (`b04_dev_engine` **7/7** incl. new `round2_shared_cache_type_intern_isolation_stats_and_tx_swap`, `95k start=10.415ms`, `steady ratio=0.999x`, `95k swap=1.49ms / 0.19ms`, `100k edits=0 diffs`; all `slime-cranelift` regressions green; `slime-cli` unit tests + `b04_test_cache` green; workspace `clippy --all-targets -- -D warnings` 0 warnings; `check_docs_codeblocks.sh` 71/71; `swarm.py verify` clean).
+
 ## Scorecard applicability and open gaps
 
 Applicable rows from `docs/v0.1.0/work/B04.md`: `A01`, `A03`, `A08`, `A15`, `A16`, `A17`, `A18`, `A19`, `A27`, `A29`.

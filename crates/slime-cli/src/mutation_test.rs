@@ -24,6 +24,7 @@ pub(crate) struct MutationReport {
     pub(crate) killed: usize,
     pub(crate) survived: usize,
     pub(crate) timed_out: usize,
+    pub(crate) baseline_failed: bool,
     pub(crate) survivors: Vec<MutantInfo>,
 }
 
@@ -185,6 +186,26 @@ pub(crate) fn run_mutation_suite(
 ) -> MutationReport {
     let mutants = generate_mutants(module, max_mutants);
     let total = mutants.len();
+    // Verify unmutated tests pass before attributing failures to planted faults.
+    let base_image = VmImage::new(module);
+    for &tid in tests {
+        let mut vm = base_image.instantiate();
+        vm.config = VmConfig {
+            max_steps,
+            ..VmConfig::default()
+        };
+        let mut caps = NullCapabilities;
+        if vm.call(tid, Vec::new(), &mut caps, None).is_err() {
+            return MutationReport {
+                total,
+                killed: 0,
+                survived: 0,
+                timed_out: 0,
+                baseline_failed: true,
+                survivors: Vec::new(),
+            };
+        }
+    }
     let mut killed = 0usize;
     let mut survived = 0usize;
     let mut timed_out = 0usize;
@@ -228,6 +249,7 @@ pub(crate) fn run_mutation_suite(
         killed,
         survived,
         timed_out,
+        baseline_failed: false,
         survivors,
     }
 }
@@ -257,6 +279,7 @@ test "checks add_one" {
             .map(|f| f.id)
             .collect();
         let report = run_mutation_suite(&mir, &tests, 32, 10_000);
+        assert!(!report.baseline_failed, "unmutated baseline must pass");
         assert!(report.total >= 2, "expected mutants for both functions: {report:?}");
         assert!(report.killed >= 1, "add_one mutant must be killed: {report:?}");
         assert!(
@@ -266,5 +289,26 @@ test "checks add_one" {
         assert_eq!(report.survived, report.survivors.len());
         assert_eq!(report.killed + report.survived + report.timed_out, report.total);
         assert!(report.kill_ratio() > 0.0 && report.kill_ratio() < 1.0);
+
+        let mut failing_mir = slime_lower::compile_to_mir(
+            "mut_base_fail",
+            r#"
+fn add_one(x: i32) -> i32 { x + 1 }
+test "broken baseline" {
+    assert add_one(4) == 99
+}
+"#,
+        )
+        .expect("compile failing");
+        slime_lower::verify_mir(&mut failing_mir).expect("verify failing");
+        let ftests: Vec<FuncId> = failing_mir
+            .functions
+            .iter()
+            .filter(|f| f.name.starts_with("__test_"))
+            .map(|f| f.id)
+            .collect();
+        let bad_report = run_mutation_suite(&failing_mir, &ftests, 8, 10_000);
+        assert!(bad_report.baseline_failed);
+        assert_eq!(bad_report.killed, 0);
     }
 }

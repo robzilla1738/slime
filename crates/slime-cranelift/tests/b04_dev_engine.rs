@@ -1132,3 +1132,204 @@ fn hundred_thousand_random_edits_match_clean_build() {
         patched.active_module_count()
     );
 }
+
+struct EchoCapProvider {
+    seen: Option<Value>,
+}
+
+impl CapabilityProvider for EchoCapProvider {
+    fn call(&mut self, _cap: &str, _method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+        self.seen = args.first().cloned();
+        Ok(Value::I64(1))
+    }
+}
+
+fn build_cap_type_module(include_triple_first: bool) -> (Module, slime_mir::FuncId, Option<slime_mir::FuncId>) {
+    let sp = Span::synthetic();
+    let mut m = Module::new("cap_types");
+    let pair_id = m.add_struct(StructDef {
+        id: StructId(0),
+        name: "PairI32".into(),
+        fields: vec![
+            FieldDef { name: "a".into(), ty: Type::I32, span: sp, default_value: None },
+            FieldDef { name: "b".into(), ty: Type::I32, span: sp, default_value: None },
+        ],
+        is_copy: true,
+        is_world: false,
+        span: sp,
+    });
+    let triple_id = m.add_struct(StructDef {
+        id: StructId(1),
+        name: "TripleI64".into(),
+        fields: vec![
+            FieldDef { name: "x".into(), ty: Type::I64, span: sp, default_value: None },
+            FieldDef { name: "y".into(), ty: Type::I64, span: sp, default_value: None },
+            FieldDef { name: "z".into(), ty: Type::I64, span: sp, default_value: None },
+        ],
+        is_copy: true,
+        is_world: false,
+        span: sp,
+    });
+
+    let mut triple_fid = None;
+    if include_triple_first {
+        let mut ft = Function::new("send_triple", Type::I64, sp);
+        ft.needs.insert("Echo");
+        let t = ft.add_param("t", Type::Struct(triple_id), false, sp);
+        let r = ft.add_local("r", Type::I64, false, sp);
+        let bb = ft.add_block();
+        ft.block_mut(bb).push(Statement::CapabilityCall {
+            cap: "Echo".into(),
+            method: "take".into(),
+            args: vec![Operand::copy_local(t)],
+            dst: Some(Place::local(r)),
+            span: sp,
+        });
+        ft.block_mut(bb).set_term(Terminator::Return {
+            value: Operand::copy_local(r),
+            span: sp,
+        });
+        triple_fid = Some(m.add_function(ft));
+    }
+
+    let mut fp = Function::new("send_pair", Type::I64, sp);
+    fp.needs.insert("Echo");
+    let p = fp.add_param("p", Type::Struct(pair_id), false, sp);
+    let r = fp.add_local("r", Type::I64, false, sp);
+    let bb = fp.add_block();
+    fp.block_mut(bb).push(Statement::CapabilityCall {
+        cap: "Echo".into(),
+        method: "take".into(),
+        args: vec![Operand::copy_local(p)],
+        dst: Some(Place::local(r)),
+        span: sp,
+    });
+    fp.block_mut(bb).set_term(Terminator::Return {
+        value: Operand::copy_local(r),
+        span: sp,
+    });
+    let pair_fid = m.add_function(fp);
+    slime_mir::verify_all(&mut m).expect("verify cap_types");
+    (m, pair_fid, triple_fid)
+}
+
+#[test]
+fn round2_shared_cache_type_intern_isolation_stats_and_tx_swap() {
+    // 1. Cross-session type_intern isolation (PairI32 vs TripleI64) + empty type_pool hit.
+    let cache = Arc::new(ContentCodeCache::default());
+    let (m1, pair_id_1, _) = build_cap_type_module(false);
+    let (m2, pair_id_2, triple_id_2) = build_cap_type_module(true);
+    let triple_id_2 = triple_id_2.expect("triple_id_2");
+    let pair_val = Value::Struct {
+        id: StructId(0),
+        fields: vec![Value::I32(11), Value::I32(22)],
+    };
+    let triple_val = Value::Struct {
+        id: StructId(1),
+        fields: vec![Value::I64(101), Value::I64(202), Value::I64(303)],
+    };
+
+    let mut s1 = TieredSession::new_verified(
+        m1.clone(),
+        TieredOptions {
+            call_threshold: 1,
+            osr_threshold: 0,
+            cache: Arc::clone(&cache),
+            ..TieredOptions::default()
+        },
+    )
+    .expect("s1");
+    let mut cap1 = EchoCapProvider { seen: None };
+    assert_eq!(s1.call(pair_id_1, vec![pair_val.clone()], &mut cap1).expect("s1 pair"), Value::I64(1));
+    assert_eq!(cap1.seen, Some(pair_val.clone()));
+
+    // Identical module with fresh empty type_pool hits cache and still populates type_pool.
+    let mut s_same = TieredSession::new_verified(
+        m1.clone(),
+        TieredOptions {
+            call_threshold: 1,
+            osr_threshold: 0,
+            cache: Arc::clone(&cache),
+            ..TieredOptions::default()
+        },
+    )
+    .expect("s_same");
+    let mut cap_same = EchoCapProvider { seen: None };
+    assert_eq!(s_same.compile_reachable(pair_id_1).expect("s_same compile"), 0);
+    assert_eq!(s_same.call(pair_id_1, vec![pair_val.clone()], &mut cap_same).expect("s_same pair"), Value::I64(1));
+    assert_eq!(cap_same.seen, Some(pair_val.clone()));
+
+    // Different interning order: s2 interns TripleI64 -> 0 before looking up send_pair.
+    let mut s2 = TieredSession::new_verified(
+        m2.clone(),
+        TieredOptions {
+            call_threshold: 1,
+            osr_threshold: 0,
+            cache: Arc::clone(&cache),
+            ..TieredOptions::default()
+        },
+    )
+    .expect("s2");
+    let mut cap2 = EchoCapProvider { seen: None };
+    assert_eq!(s2.call(triple_id_2, vec![triple_val.clone()], &mut cap2).expect("s2 triple"), Value::I64(1));
+    assert_eq!(cap2.seen, Some(triple_val.clone()));
+    assert_eq!(s2.call(pair_id_2, vec![pair_val.clone()], &mut cap2).expect("s2 pair"), Value::I64(1));
+    assert_eq!(cap2.seen, Some(pair_val.clone()), "type_intern collision corrupted PairI32");
+
+    // Ordinary full-function JIT call must NOT increment osr_entries.
+    assert_eq!(s1.stats().osr_entries, 0, "full JIT call incremented osr_entries: {:?}", s1.stats());
+    assert!(s1.stats().jit_calls >= 1);
+
+    // LiveSession::new_with_cache + hot_swap_function must not corrupt type_pool either.
+    let live_cache = Arc::new(ContentCodeCache::default());
+    let mut l1 = LiveSession::new_with_cache(m1.clone(), JitOptions::default(), Arc::clone(&live_cache)).expect("l1");
+    let mut lcap = EchoCapProvider { seen: None };
+    assert_eq!(l1.call_by_name_with_caps("send_pair", vec![pair_val.clone()], &mut lcap).expect("l1"), Value::I64(1));
+    assert_eq!(lcap.seen, Some(pair_val.clone()));
+
+    let mut l2 = LiveSession::new_with_cache(m2.clone(), JitOptions::default(), Arc::clone(&live_cache)).expect("l2");
+    assert_eq!(l2.call_by_name_with_caps("send_triple", vec![triple_val.clone()], &mut lcap).expect("l2 triple"), Value::I64(1));
+    assert_eq!(lcap.seen, Some(triple_val));
+    let pair_cand = m2.functions[pair_id_2.index()].clone();
+    l2.hot_swap_function(pair_cand).expect("l2 swap");
+    assert_eq!(l2.call_by_name_with_caps("send_pair", vec![pair_val.clone()], &mut lcap).expect("l2 pair"), Value::I64(1));
+    assert_eq!(lcap.seen, Some(pair_val), "LiveSession cache hit corrupted PairI32");
+
+    // 2. Transactional TieredSession::hot_swap_function on compile failure (extern_fns/invalid).
+    let mut m_tx = build_sized_module(2, 4);
+    slime_mir::verify_all(&mut m_tx).expect("verify m_tx");
+    let mut ts = TieredSession::new_verified(
+        m_tx.clone(),
+        TieredOptions {
+            call_threshold: 1,
+            osr_threshold: 0,
+            ..TieredOptions::default()
+        },
+    )
+    .expect("ts");
+    let before_val = ts.call_by_name("fn_0", vec![Value::I32(10)]).expect("before swap");
+    let before_gen = ts.stats().generation;
+    let mut bad_fn = m_tx.functions[0].clone();
+    bad_fn.blocks[0].stmts.push(Statement::Assign {
+        place: Place::local(slime_mir::LocalId(0)),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::Bool(true))),
+        span: Span::synthetic(),
+    });
+    assert!(ts.hot_swap_function(bad_fn).is_err());
+    assert_eq!(ts.stats().generation, before_gen);
+    assert!(ts.is_compiled(slime_mir::FuncId(0)));
+    assert_eq!(ts.call_by_name("fn_0", vec![Value::I32(10)]).expect("after failed swap"), before_val);
+
+    // 3. extern_fns guard: compile_reachable must refuse modules with extern_fns.
+    let mut m_ext = build_sized_module(1, 2);
+    m_ext.extern_fns.push(slime_mir::ExternFnDef {
+        id: slime_mir::ExternFnId(0),
+        symbol: "fake_sym".into(),
+        library: None,
+        params: vec![],
+        param_is_mut_ptr: vec![],
+        ret: Type::Unit,
+    });
+    let mut ts_ext = TieredSession::new_verified(m_ext, TieredOptions::default()).expect("ts_ext");
+    assert!(ts_ext.compile_reachable(slime_mir::FuncId(0)).is_err());
+}

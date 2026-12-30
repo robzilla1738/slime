@@ -16,6 +16,7 @@ use slime_mir::{
     StructId, Terminator, Type, VtableId,
 };
 
+use crate::runtime::JitHostState;
 use crate::trampoline::PinnedCodeGen;
 
 const CACHE_SCHEMA: &str = "slime-jit-content-v1";
@@ -42,6 +43,10 @@ pub struct CachedCodeEntry {
     pub pinned: Arc<PinnedCodeGen>,
     /// Finalized entry address for the compiled function matching [`crate::trampoline::JitFn`].
     pub code_ptr: usize,
+    /// Exact `(Type, intern_id)` bindings embedded in the compiled machine code,
+    /// sorted by ID and deduplicated. Cache hits must validate and populate these
+    /// slots on the caller's `JitHostState` before invoking `code_ptr`.
+    pub interned_types: Arc<[(Type, u32)]>,
 }
 
 struct CacheInner {
@@ -89,14 +94,27 @@ impl ContentCodeCache {
 
     /// Looks up finalized code matching `key`, recording a hit or miss.
     pub fn get(&self, key: &blake3::Hash) -> Option<CachedCodeEntry> {
+        self.get_if(key, |_| true)
+    }
+
+    /// Looks up finalized code matching `key` that also satisfies `accept`
+    /// (for example, validating session-local `type_intern` ID compatibility).
+    /// Increments `hits` only when `accept` returns `true`, otherwise `misses`.
+    pub fn get_if<F: FnOnce(&CachedCodeEntry) -> bool>(
+        &self,
+        key: &blake3::Hash,
+        accept: F,
+    ) -> Option<CachedCodeEntry> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = inner.map.get(key).cloned() {
-            inner.hits += 1;
-            Some(entry)
-        } else {
-            inner.misses += 1;
-            None
+        if let Some(entry) = inner.map.get(key) {
+            if accept(entry) {
+                let cloned = entry.clone();
+                inner.hits += 1;
+                return Some(cloned);
+            }
         }
+        inner.misses += 1;
+        None
     }
 
     /// Inserts finalized code under `key`, evicting oldest entries past capacity.
@@ -398,7 +416,7 @@ pub fn function_content_hash(
                 &callee.name,
                 callee.param_count,
                 &callee.ret_ty,
-                callee.intrinsic.is_some(),
+                &callee.intrinsic,
                 callee.extern_c,
             )
                 .hash(&mut w);
@@ -468,6 +486,40 @@ pub(crate) fn direct_callees(func: &slime_mir::Function) -> Vec<FuncId> {
         }
     }
     out
+}
+
+/// Validates that every `(ty, id)` embedded in a cached function is compatible
+/// with `host`'s intern table (no ID conflicts and no sparse gaps in `type_pool`),
+/// populating missing suffix entries atomically on success.
+pub(crate) fn apply_cached_types(host: &mut JitHostState, bindings: &[(Type, u32)]) -> bool {
+    let mut next_id = host.type_pool.len() as u32;
+    let mut to_push = Vec::new();
+    for (ty, id) in bindings {
+        let idx = *id as usize;
+        if let Some(&existing) = host.type_intern.get(ty) {
+            if existing != *id || host.type_pool.get(idx) != Some(ty) {
+                return false;
+            }
+            continue;
+        }
+        if idx < host.type_pool.len() || *id != next_id {
+            return false;
+        }
+        next_id += 1;
+        to_push.push((ty.clone(), *id));
+    }
+    for (ty, id) in to_push {
+        host.type_pool.push(ty.clone());
+        host.type_intern.insert(ty, id);
+    }
+    true
+}
+
+/// Deduplicates and sorts `(Type, id)` bindings captured while compiling one function.
+pub(crate) fn normalize_interned_types(mut raw: Vec<(Type, u32)>) -> Arc<[(Type, u32)]> {
+    raw.sort_by_key(|(_, id)| *id);
+    raw.dedup_by_key(|(_, id)| *id);
+    Arc::from(raw)
 }
 
 /// Suppress unused-import warning when `GlobalId` is only referenced in type paths.

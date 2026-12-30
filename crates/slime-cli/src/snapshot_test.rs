@@ -138,6 +138,13 @@ fn format_line_diff(expected: &str, actual: &str) -> String {
             }
         }
     }
+    if expected.ends_with('\n') != actual.ends_with('\n') {
+        out.push_str(&format!(
+            "\\ trailing newline differs (expected={}, actual={})\n",
+            expected.ends_with('\n'),
+            actual.ends_with('\n')
+        ));
+    }
     out
 }
 
@@ -167,6 +174,12 @@ mod tests {
                 assert!(diff.contains("-2: world") && diff.contains("+2: slime"), "{diff}");
             }
             other => panic!("expected mismatch, got {other:?}"),
+        }
+        match store.verify("greeting", "hello\nworld\n", SnapshotMode::Check) {
+            Ok(SnapshotOutcome::Mismatch { diff, .. }) => {
+                assert!(diff.contains("trailing newline differs"), "{diff}");
+            }
+            other => panic!("expected trailing-newline mismatch, got {other:?}"),
         }
         assert!(store.verify("../escape", "x", SnapshotMode::Update).is_err());
         let snap_path = dir.join("greeting.snap");

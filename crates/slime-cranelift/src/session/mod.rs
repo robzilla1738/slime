@@ -529,20 +529,27 @@ impl LiveSession {
 
         let func_count = module_arc.functions.len();
         let mut cl_fids = Vec::with_capacity(func_count);
+        let mut fn_interned: Vec<std::sync::Arc<[(Type, u32)]>> = Vec::with_capacity(func_count);
         for func in &module_arc.functions {
+            let mut used_types = Vec::new();
             let cl_fid = crate::lower::compile_body(
                 jit,
                 &imports,
                 &mut fb_ctx,
                 &module_arc,
                 func,
-                &mut |ty| host.intern_type(ty),
+                &mut |ty| {
+                    let id = host.intern_type(ty);
+                    used_types.push((ty.clone(), id));
+                    id
+                },
                 &mut literals,
                 0,
                 options.verify_memory,
             )
             .map_err(CraneliftError::Compile)?;
             cl_fids.push(cl_fid);
+            fn_interned.push(crate::cache::normalize_interned_types(used_types));
         }
 
         jit.finalize_definitions()
@@ -564,7 +571,7 @@ impl LiveSession {
         };
         if module_arc.extern_fns.is_empty() {
             if let Some(cache) = &content_cache {
-                for i in 0..func_count {
+                for (i, interned) in fn_interned.iter().enumerate().take(func_count) {
                     let fid = FuncId(i as u32);
                     let key = crate::cache::function_content_hash(
                         &module_arc,
@@ -579,6 +586,7 @@ impl LiveSession {
                         crate::cache::CachedCodeEntry {
                             pinned: Arc::clone(&pinned),
                             code_ptr: dispatch.load(fid),
+                            interned_types: Arc::clone(interned),
                         },
                     );
                 }
@@ -1257,7 +1265,9 @@ impl LiveSession {
                                 0,
                                 None,
                             );
-                            if let Some(cached) = cache.get(&key) {
+                            if let Some(cached) = cache.get_if(&key, |entry| {
+                                crate::cache::apply_cached_types(&mut self.host, &entry.interned_types)
+                            }) {
                                 let idx = push_dedup_bundle(&mut modules, cached.pinned);
                                 owners.push(idx);
                                 dispatch.store(id, cached.code_ptr as *const u8);
@@ -1300,31 +1310,38 @@ impl LiveSession {
             let imports = RuntimeImports::lazy();
             let mut slots = Vec::with_capacity(pending.len());
             for (id, edit, key) in pending {
+                let mut used_types = Vec::new();
                 let body = crate::lower::compile_body(
                     jit,
                     &imports,
                     &mut self.fb_ctx,
                     next,
                     &edit.body,
-                    &mut |ty| self.host.intern_type(ty),
+                    &mut |ty| {
+                        let tid = self.host.intern_type(ty);
+                        used_types.push((ty.clone(), tid));
+                        tid
+                    },
                     &mut literals,
                     edit.words.len(),
                     self.options.verify_memory,
                 )
                 .map_err(CraneliftError::Compile)?;
                 stats.rebuilt_funcs.push(id);
-                slots.push((id, body, key));
+                slots.push((id, body, key, crate::cache::normalize_interned_types(used_types)));
             }
             jit.finalize_definitions()
                 .map_err(|e| CraneliftError::Compile(format!("finalize_definitions failed: {e}")))?;
             let finalized: Vec<_> = slots
                 .into_iter()
-                .map(|(id, body, key)| (id, jit.get_finalized_function(body), key))
+                .map(|(id, body, key, interned)| {
+                    (id, jit.get_finalized_function(body), key, interned)
+                })
                 .collect();
             let pinned = Arc::new(PinnedCodeGen::new(owner, generation, literals));
             let bundle_idx = modules.len();
             modules.push(Arc::clone(&pinned));
-            for (id, code_ptr, key) in finalized {
+            for (id, code_ptr, key, interned_types) in finalized {
                 owners[id.index()] = bundle_idx;
                 dispatch.store(id, code_ptr);
                 // Store non-edit entries only when `edit_words == 0` so content keys match direct callers.
@@ -1335,6 +1352,7 @@ impl LiveSession {
                             crate::cache::CachedCodeEntry {
                                 pinned: Arc::clone(&pinned),
                                 code_ptr: code_ptr as usize,
+                                interned_types,
                             },
                         );
                     }

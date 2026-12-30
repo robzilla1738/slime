@@ -25,7 +25,10 @@ use slime_vm::{
     VmTrapDetail,
 };
 
-use crate::cache::{direct_callees, function_content_hash, CachedCodeEntry, ContentCodeCache};
+use crate::cache::{
+    apply_cached_types, direct_callees, function_content_hash, normalize_interned_types,
+    CachedCodeEntry, ContentCodeCache,
+};
 use crate::layout::{encode_direct_arg, is_direct_arg_type, type_size_abi, unmarshal_value};
 use crate::lower::RuntimeImports;
 use crate::runtime::JitHostState;
@@ -33,8 +36,9 @@ use crate::session::{
     build_host_isa, finalize_jit_trap, new_jit_module, verify_module_with_mode_reusing,
     CraneliftError, JitOptions, SwapReport,
 };
+use crate::shadow::JIT_VERIFY_TRAP_CODE;
 use crate::trampoline::{
-    call_dispatch, read_trap_capture, with_scoped_host, DispatchTable, PinnedCodeGen,
+    call_dispatch, read_trap_capture, with_scoped_host, AlignedBuf, DispatchTable, PinnedCodeGen,
     TrapCapture,
 };
 
@@ -472,28 +476,41 @@ impl TieredSession {
         let verify_time = verify_start.elapsed();
         let func_name = next.functions[fid.index()].name.clone();
 
+        // Stage compilation against `next` before mutating session state so any
+        // compilation error leaves the active module, dispatch slots, and caches intact.
         let compile_start = Instant::now();
+        let was_compiled = self.dispatch.load(fid) != 0;
+        let staged = if was_compiled {
+            Some(self.compile_one_for_module(&next, fid)?)
+        } else {
+            None
+        };
+        let compile_time = compile_start.elapsed();
+        let swap_start = Instant::now();
         let next_arc = Arc::new(next);
         self.module = Arc::clone(&next_arc);
         self.host.module = next_arc;
         self.vm_cache = VmImageCache::new(&self.module);
-        // Clear stale entries targeting `fid` (and recompile `fid` immediately only if already hot).
-        let was_compiled = self.dispatch.load(fid) != 0;
-        self.dispatch.store(fid, std::ptr::null());
-        self.slot_owners[fid.index()] = None;
         self.osr_entries.retain(|(id, _, _), _| *id != fid);
         self.loop_counts.retain(|(id, _), _| *id != fid);
         self.osr_blocked.retain(|(id, _)| *id != fid);
         self.ineligible[fid.index()] = false;
         self.fast_eligible.fill(None);
-        let mut reused_code = false;
-        if was_compiled {
-            let before_hits = self.stats.cache_hits;
-            let compiled = self.compile_batch(&[fid])?;
-            reused_code = compiled == 0 || self.stats.cache_hits > before_hits;
-        }
-        let compile_time = compile_start.elapsed();
-        let swap_start = Instant::now();
+        let reused_code = if let Some((pinned, code_ptr, cache_hit)) = staged {
+            let owner_idx = push_dedup(&mut self.modules, pinned);
+            self.slot_owners[fid.index()] = Some(owner_idx);
+            self.dispatch.store(fid, code_ptr as *const u8);
+            if cache_hit {
+                self.stats.cache_hits += 1;
+            } else {
+                self.stats.compiled_functions += 1;
+            }
+            cache_hit
+        } else {
+            self.dispatch.store(fid, std::ptr::null());
+            self.slot_owners[fid.index()] = None;
+            false
+        };
         self.stats.generation += 1;
         Ok(SwapReport {
             func_id: fid,
@@ -568,6 +585,9 @@ impl TieredSession {
     }
 
     fn reachable_graph_jit_safe(&self, root: FuncId) -> bool {
+        if !self.module.extern_fns.is_empty() {
+            return false;
+        }
         let mut seen = HashSet::new();
         let mut queue = VecDeque::new();
         queue.push_back(root);
@@ -707,15 +727,15 @@ impl TieredSession {
             res
         });
         self.host.caps_slot = caps_slot;
-        if self.host.shadow_enabled() {
-            self.host
-                .shadow
-                .retire_heap_many(&agg_shadow_ids, crate::shadow::RetireReason::ScopeExit);
-            self.host.retire_epoch_literals();
-        }
+        let can_st = self.retire_shadow_and_check(&agg_bufs, &ret_buf, &agg_shadow_ids);
         drop(agg_bufs);
         let _ = self.host.end_invocation();
         self.stdout = std::mem::take(&mut self.host.stdout);
+        if status == JIT_VERIFY_TRAP_CODE || can_st != 0 {
+            if let Some(err) = self.host.shadow.take_error() {
+                return Err(VmError::Runtime(CraneliftError::VerifyFault(Box::new(err)).to_string()));
+            }
+        }
         if status != 0 {
             let code = TrapCode::from_u32(status).unwrap_or(TrapCode::Panic);
             let err = finalize_jit_trap(&mut self.host, &self.module, code, capture);
@@ -793,9 +813,9 @@ impl TieredSession {
         out.into_iter().collect()
     }
 
-    fn pre_intern_types(&mut self, func_ids: &[FuncId]) {
+    fn pre_intern_types(host: &mut JitHostState, module: &Module, func_ids: &[FuncId]) {
         for &fid in func_ids {
-            let Some(func) = self.module.functions.get(fid.index()) else {
+            let Some(func) = module.functions.get(fid.index()) else {
                 continue;
             };
             for bb in &func.blocks {
@@ -805,17 +825,17 @@ impl TieredSession {
                             rvalue: Rvalue::Alloc { ty, .. },
                             ..
                         } => {
-                            self.host.intern_type(ty);
+                            host.intern_type(ty);
                         }
                         Statement::CapabilityCall { args, dst, .. } => {
                             for a in args {
-                                if let Ok(ty) = crate::lower::operand_type(&self.module, func, a) {
-                                    self.host.intern_type(&ty);
+                                if let Ok(ty) = crate::lower::operand_type(module, func, a) {
+                                    host.intern_type(&ty);
                                 }
                             }
                             if let Some(p) = dst {
-                                if let Ok(ty) = crate::lower::place_ty(&self.module, func, p) {
-                                    self.host.intern_type(&ty);
+                                if let Ok(ty) = crate::lower::place_ty(module, func, p) {
+                                    host.intern_type(&ty);
                                 }
                             }
                         }
@@ -826,7 +846,98 @@ impl TieredSession {
         }
     }
 
+    fn retire_shadow_and_check(
+        &mut self,
+        agg_bufs: &[AlignedBuf],
+        ret_buf: &AlignedBuf,
+        agg_shadow_ids: &[u64],
+    ) -> u32 {
+        let mut can_st = 0;
+        if self.host.shadow_enabled() {
+            let ep = self.host.shadow.current_epoch();
+            for buf in agg_bufs {
+                let st = self.host.check_buf_canary(buf, ep);
+                if can_st == 0 {
+                    can_st = st;
+                }
+            }
+            let st = self.host.check_buf_canary(ret_buf, ep);
+            if can_st == 0 {
+                can_st = st;
+            }
+            self.host
+                .shadow
+                .retire_heap_many(agg_shadow_ids, crate::shadow::RetireReason::ScopeExit);
+            self.host.retire_epoch_literals();
+        }
+        can_st
+    }
+
+    fn compile_one_for_module(
+        &mut self,
+        module: &Module,
+        fid: FuncId,
+    ) -> Result<(Arc<PinnedCodeGen>, usize, bool), CraneliftError> {
+        if !module.extern_fns.is_empty() {
+            return Err(CraneliftError::Compile(
+                "extern \"c\" functions are not supported by tiered JIT compilation".into(),
+            ));
+        }
+        let opt = self.options.jit_options.opt_level;
+        let verify_mem = self.options.jit_options.verify_memory;
+        let key = function_content_hash(module, fid, opt, verify_mem, 0, None);
+        if let Some(entry) = self
+            .options
+            .cache
+            .get_if(&key, |e| apply_cached_types(&mut self.host, &e.interned_types))
+        {
+            return Ok((entry.pinned, entry.code_ptr, true));
+        }
+        Self::pre_intern_types(&mut self.host, module, &[fid]);
+        let mut owner = new_jit_module(self.isa.clone());
+        let jit = owner.building();
+        let imports = RuntimeImports::lazy();
+        let mut fb_ctx = FunctionBuilderContext::new();
+        let mut literals = Vec::new();
+        let mut used_types = Vec::new();
+        let func = &module.functions[fid.index()];
+        let cl_fid = crate::lower::compile_body(
+            jit,
+            &imports,
+            &mut fb_ctx,
+            module,
+            func,
+            &mut |ty| {
+                let id = self.host.intern_type(ty);
+                used_types.push((ty.clone(), id));
+                id
+            },
+            &mut literals,
+            0,
+            verify_mem,
+        )
+        .map_err(CraneliftError::Compile)?;
+        jit.finalize_definitions()
+            .map_err(|e| CraneliftError::Compile(format!("finalize_definitions failed: {e}")))?;
+        let code_ptr = jit.get_finalized_function(cl_fid) as usize;
+        let pinned = Arc::new(PinnedCodeGen::new(owner, 0, literals));
+        self.options.cache.insert(
+            key,
+            CachedCodeEntry {
+                pinned: Arc::clone(&pinned),
+                code_ptr,
+                interned_types: normalize_interned_types(used_types),
+            },
+        );
+        Ok((pinned, code_ptr, false))
+    }
+
     fn compile_batch(&mut self, targets: &[FuncId]) -> Result<usize, CraneliftError> {
+        if !self.module.extern_fns.is_empty() {
+            return Err(CraneliftError::Compile(
+                "extern \"c\" functions are not supported by tiered JIT compilation".into(),
+            ));
+        }
         let opt = self.options.jit_options.opt_level;
         let verify_mem = self.options.jit_options.verify_memory;
         let mut misses = Vec::new();
@@ -835,7 +946,11 @@ impl TieredSession {
                 continue;
             }
             let key = function_content_hash(&self.module, fid, opt, verify_mem, 0, None);
-            if let Some(entry) = self.options.cache.get(&key) {
+            if let Some(entry) = self
+                .options
+                .cache
+                .get_if(&key, |e| apply_cached_types(&mut self.host, &e.interned_types))
+            {
                 let owner_idx = push_dedup(&mut self.modules, entry.pinned);
                 self.slot_owners[fid.index()] = Some(owner_idx);
                 self.dispatch.store(fid, entry.code_ptr as *const u8);
@@ -850,14 +965,14 @@ impl TieredSession {
 
         // Pre-intern all types required by runtime helpers so workers compile lock-free.
         let miss_fids: Vec<FuncId> = misses.iter().map(|(fid, _)| *fid).collect();
-        self.pre_intern_types(&miss_fids);
+        Self::pre_intern_types(&mut self.host, &self.module, &miss_fids);
         let type_snapshot: HashMap<Type, u32> = self.host.type_intern.clone();
         let module = Arc::clone(&self.module);
         let isa = self.isa.clone();
         let workers = self.options.compile_threads.max(1).min(misses.len());
         let chunk_size = misses.len().div_ceil(workers);
 
-        type CompiledEntry = (FuncId, blake3::Hash, Arc<PinnedCodeGen>, usize);
+        type CompiledEntry = (FuncId, blake3::Hash, Arc<PinnedCodeGen>, usize, Arc<[(Type, u32)]>);
         let compiled_chunks: Vec<Result<Vec<CompiledEntry>, String>> =
             std::thread::scope(|scope| {
                 let mut handles = Vec::new();
@@ -874,29 +989,54 @@ impl TieredSession {
                         let mut slots = Vec::with_capacity(chunk.len());
                         for &(fid, key) in chunk {
                             let func = &mod_ref.functions[fid.index()];
+                            let mut used_types = Vec::new();
+                            let mut missing_type: Option<Type> = None;
                             let cl_fid = crate::lower::compile_body(
                                 jit,
                                 &imports,
                                 &mut fb_ctx,
                                 &mod_ref,
                                 func,
-                                &mut |ty| type_map.get(ty).copied().unwrap_or(0),
+                                &mut |ty| {
+                                    if let Some(&id) = type_map.get(ty) {
+                                        used_types.push((ty.clone(), id));
+                                        id
+                                    } else {
+                                        missing_type.get_or_insert_with(|| ty.clone());
+                                        0
+                                    }
+                                },
                                 &mut literals,
                                 0,
                                 verify_mem,
                             )?;
-                            slots.push((fid, key, cl_fid));
+                            if let Some(ty) = missing_type {
+                                return Err(format!(
+                                    "tiered compiler missed pre-interned type `{ty:?}` in `{}`",
+                                    func.name
+                                ));
+                            }
+                            slots.push((fid, key, cl_fid, normalize_interned_types(used_types)));
                         }
                         jit.finalize_definitions()
                             .map_err(|e| format!("finalize_definitions failed: {e}"))?;
                         let ptrs: Vec<_> = slots
                             .into_iter()
-                            .map(|(fid, key, cl_fid)| (fid, key, jit.get_finalized_function(cl_fid) as usize))
+                            .map(|(fid, key, cl_fid, interned)| {
+                                (
+                                    fid,
+                                    key,
+                                    jit.get_finalized_function(cl_fid) as usize,
+                                    interned,
+                                )
+                            })
                             .collect();
                         let pinned = Arc::new(PinnedCodeGen::new(owner, 0, literals));
                         Ok(ptrs
                             .into_iter()
-                            .map(|(fid, key, ptr)| (fid, key, Arc::clone(&pinned), ptr))
+                            .map(|(fid, key, ptr, interned)| {
+                                (fid, key, Arc::clone(&pinned), ptr, interned)
+                            })
                             .collect())
                     }));
                 }
@@ -909,12 +1049,13 @@ impl TieredSession {
         let mut compiled_count = 0usize;
         for chunk_res in compiled_chunks {
             let entries = chunk_res.map_err(CraneliftError::Compile)?;
-            for (fid, key, pinned, code_ptr) in entries {
+            for (fid, key, pinned, code_ptr, interned_types) in entries {
                 self.options.cache.insert(
                     key,
                     CachedCodeEntry {
                         pinned: Arc::clone(&pinned),
                         code_ptr,
+                        interned_types,
                     },
                 );
                 let owner_idx = push_dedup(&mut self.modules, pinned);
@@ -933,6 +1074,11 @@ impl TieredSession {
         header: BlockId,
         present: &[bool],
     ) -> Result<(), CraneliftError> {
+        if !self.module.extern_fns.is_empty() {
+            return Err(CraneliftError::Compile(
+                "extern \"c\" functions are not supported by tiered OSR".into(),
+            ));
+        }
         let key_tuple = (func_id, header, present.to_vec());
         if self.osr_entries.contains_key(&key_tuple) {
             return Ok(());
@@ -945,16 +1091,21 @@ impl TieredSession {
         let verify_mem = self.options.jit_options.verify_memory;
         let content_key =
             function_content_hash(&self.module, func_id, opt, verify_mem, 0, Some((header, present)));
-        let (pinned, code_ptr) = if let Some(entry) = self.options.cache.get(&content_key) {
+        let (pinned, code_ptr) = if let Some(entry) = self
+            .options
+            .cache
+            .get_if(&content_key, |e| apply_cached_types(&mut self.host, &e.interned_types))
+        {
             self.stats.cache_hits += 1;
             (entry.pinned, entry.code_ptr)
         } else {
-            self.pre_intern_types(&[func_id]);
+            Self::pre_intern_types(&mut self.host, &self.module, &[func_id]);
             let mut owner = new_jit_module(self.isa.clone());
             let jit = owner.building();
             let imports = RuntimeImports::lazy();
             let mut fb_ctx = FunctionBuilderContext::new();
             let mut literals = Vec::new();
+            let mut used_types = Vec::new();
             let func = &self.module.functions[func_id.index()];
             let cl_fid = crate::lower::compile_body_with_osr(
                 jit,
@@ -962,7 +1113,11 @@ impl TieredSession {
                 &mut fb_ctx,
                 &self.module,
                 func,
-                &mut |ty| self.host.intern_type(ty),
+                &mut |ty| {
+                    let id = self.host.intern_type(ty);
+                    used_types.push((ty.clone(), id));
+                    id
+                },
                 &mut literals,
                 0,
                 verify_mem,
@@ -978,6 +1133,7 @@ impl TieredSession {
                 CachedCodeEntry {
                     pinned: Arc::clone(&pinned),
                     code_ptr,
+                    interned_types: normalize_interned_types(used_types),
                 },
             );
             self.stats.compiled_functions += 1;
@@ -1124,16 +1280,15 @@ impl TieredSession {
             res
         });
         self.host.caps_slot = caps_slot;
-        if self.host.shadow_enabled() {
-            self.host
-                .shadow
-                .retire_heap_many(&agg_shadow_ids, crate::shadow::RetireReason::ScopeExit);
-            self.host.retire_epoch_literals();
-        }
+        let can_st = self.retire_shadow_and_check(&agg_bufs, &ret_buf, &agg_shadow_ids);
         drop(agg_bufs);
         let _ = self.host.end_invocation();
-        self.stats.osr_entries += 1;
         self.sync_host_to_vm(vm);
+        if status == JIT_VERIFY_TRAP_CODE || can_st != 0 {
+            if let Some(err) = self.host.shadow.take_error() {
+                return Err(VmError::Runtime(CraneliftError::VerifyFault(Box::new(err)).to_string()));
+            }
+        }
         if status != 0 {
             let code = TrapCode::from_u32(status).unwrap_or(TrapCode::Panic);
             let err = finalize_jit_trap(&mut self.host, &self.module, code, capture);
@@ -1267,16 +1422,18 @@ impl TieredSession {
             res
         });
         self.host.caps_slot = caps_slot;
-        if self.host.shadow_enabled() {
-            self.host
-                .shadow
-                .retire_heap_many(&agg_shadow_ids, crate::shadow::RetireReason::ScopeExit);
-            self.host.retire_epoch_literals();
-        }
+        let can_st = self.retire_shadow_and_check(&agg_bufs, &ret_buf, &agg_shadow_ids);
         drop(agg_bufs);
         let _ = self.host.end_invocation();
         self.stats.osr_entries += 1;
         self.sync_host_to_vm(vm);
+        if status == JIT_VERIFY_TRAP_CODE || can_st != 0 {
+            if let Some(err) = self.host.shadow.take_error() {
+                return Err(OsrFailure::Trap(VmError::Runtime(
+                    CraneliftError::VerifyFault(Box::new(err)).to_string(),
+                )));
+            }
+        }
         if status != 0 {
             let code = TrapCode::from_u32(status).unwrap_or(TrapCode::Panic);
             let err = finalize_jit_trap(&mut self.host, &self.module, code, capture);
