@@ -18,6 +18,8 @@ pub mod ir;
 pub mod layout;
 pub mod layout_facts;
 pub mod no_alloc;
+pub mod opt;
+pub mod opt_verify;
 pub mod ownership;
 pub mod release;
 pub mod semantics;
