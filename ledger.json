@@ -693,20 +693,6 @@
     "runtime/slime-rt-store/slime_store.c"
    ]
   },
-  "W04": {
-   "agent": "w04-builder",
-   "branch": "v0.1.0/work/W04-snapshot-a-running-program",
-   "since": "2026-12-30T15:48:17Z",
-   "until": "2026-12-31T03:48:17Z",
-   "writes": [
-    "crates/slime-replay/src/identity.rs",
-    "crates/slime-replay/src/snapshot",
-    "crates/slime-vm/src/conc/scheduler.rs",
-    "crates/slime-vm/src/lib.rs",
-    "crates/slime-vm/src/snapshot.rs",
-    "runtime/slime-rt-checkpoint"
-   ]
-  },
   "Y02": {
    "agent": "y02-builder",
    "branch": "v0.1.0/work/Y02-offer-a-full-web-application-stack",
@@ -921,6 +907,22 @@
    "writes": [
     "docs/v0.1.0/evidence/orders/D09/README.md",
     "packages/media"
+   ]
+  },
+  "W04": {
+   "agent": "w04-builder",
+   "branch": "v0.1.0/work/W04-snapshot-a-running-program",
+   "commit": "8999b09a14cff2bf60432193099b46695a8c7484",
+   "evidence": "docs/v0.1.0/evidence/orders/W04/README.md",
+   "since": "2026-12-30T15:48:17Z",
+   "submitted": "2026-12-30T16:16:46Z",
+   "writes": [
+    "crates/slime-replay/src/identity.rs",
+    "crates/slime-replay/src/snapshot",
+    "crates/slime-vm/src/conc/scheduler.rs",
+    "crates/slime-vm/src/lib.rs",
+    "crates/slime-vm/src/snapshot.rs",
+    "runtime/slime-rt-checkpoint"
    ]
   }
  }
