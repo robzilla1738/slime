@@ -323,7 +323,7 @@
    "agent": "d02-builder",
    "branch": "v0.1.0/work/D02-make-everyday-syntax-effortless",
    "since": "2026-12-30T07:05:46Z",
-   "until": "2026-12-30T19:05:46Z",
+   "until": "2026-12-30T19:13:13Z",
    "writes": [
     "crates/slime-check/examples/conformance_receivers.rs",
     "crates/slime-check/src/checker.rs",
@@ -354,6 +354,7 @@
     "crates/slime-hir/src/method_names.rs",
     "crates/slime-hir/src/relocate.rs",
     "crates/slime-hir/src/relower.rs",
+    "crates/slime-hir/src/std_imports.rs",
     "crates/slime-lower/src/calls/method.rs",
     "crates/slime-lower/src/core/bodies.rs",
     "crates/slime-lower/src/core/caps.rs",
