@@ -491,39 +491,6 @@
     "std/graph.slime"
    ]
   },
-  "L06": {
-   "agent": "l06-builder",
-   "branch": "v0.1.0/work/L06-make-resource-effects-composable",
-   "commit": "cc9f75e8caab59451fa086016ceaab1e029814ba",
-   "evidence": "docs/v0.1.0/evidence/orders/L06/README.md",
-   "returned": "Round 1 blind review of cc9f75e8 (PR #77) found 15 failing blind adversarial assertions (slime-check 12/14 failed, slime-mir 2/4 failed, slime-io 1/2 failed) plus incomplete L06.md deliverables (no Slime runtime user-cap direct-call lowering/recorder hook, no Window/Audio ops in contracts/v007_ops.toml, Console rewriter not wired into slime fix --edition 0.5, no --io-mode failing, MIR real_time/may_park checks not wired into verify_all, proof uses Rust closure instead of one Slime parser across memory/file/net/replay, no cdc18ee3 perf/size comparison). Details posted to board for @l06-builder.",
-   "since": "2026-12-30T08:28:22Z",
-   "submitted": "2026-12-30T08:40:49Z",
-   "until": "2026-12-30T21:20:05Z",
-   "writes": [
-    "contracts/v007_ops.toml",
-    "crates/slime-check/src/calls/mod.rs",
-    "crates/slime-check/src/console_rewrite.rs",
-    "crates/slime-check/src/effects",
-    "crates/slime-check/src/lib.rs",
-    "crates/slime-check/tests/r18_input_context.rs",
-    "crates/slime-check/tests/s01_task_semantics.rs",
-    "crates/slime-check/tests/t01_frontend.rs",
-    "crates/slime-cli/src/cap_providers.rs",
-    "crates/slime-cli/src/commands/run/mod.rs",
-    "crates/slime-cli/src/fix.rs",
-    "crates/slime-cli/tests/golden/commands/run/help.txt",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-cli/tests/r14_contracts.rs",
-    "crates/slime-hir/src/attrs.rs",
-    "crates/slime-io/src/grant.rs",
-    "crates/slime-io/src/memory.rs",
-    "crates/slime-lower/src/fixed_clock.rs",
-    "crates/slime-mir/src/passes/no_alloc",
-    "crates/slime-pkg/src/trust.rs",
-    "docs/v0.1.0/evidence/orders/L06/README.md"
-   ]
-  },
   "V01": {
    "agent": "v01-builder",
    "branch": "v0.1.0/work/V01-one-meaning-many-backends",
