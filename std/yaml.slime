@@ -1,0 +1,321 @@
+//! Layer 2 (Collections) streaming safe-subset YAML 1.2 parser, writer, and
+//! `T.fields` struct codec (`L10`). Supports block mappings, block sequences,
+//! single/double-quoted and plain scalars, comments, `---`/`...` markers,
+//! strict tab-indent rejection, alias-bomb rejection (`&`/`*`), explicit size,
+//! depth, and entry limits, and exact `(byte_offset, line, column)` errors.
+
+@copy
+pub struct YamlLimits {
+    pub max_bytes: usize,
+    pub max_depth: usize,
+    pub max_entries: usize,
+}
+
+impl YamlLimits {
+    pub fn strict_default() -> YamlLimits {
+        YamlLimits { max_bytes: 1048576usize, max_depth: 32usize, max_entries: 16384usize }
+    }
+}
+
+@copy
+pub enum YamlErrorKind {
+    Syntax,
+    TabIndent,
+    Unterminated,
+    InvalidEscape,
+    AliasForbidden,
+    DepthExceeded,
+    LimitExceeded,
+    UnsupportedField,
+}
+
+@copy
+pub struct YamlError {
+    pub byte_offset: usize,
+    pub line: usize,
+    pub column: usize,
+    pub kind: YamlErrorKind,
+}
+
+@copy
+pub enum YamlEventKind {
+    DocStart,
+    DocEnd,
+    MapEntry,
+    SeqItem,
+}
+
+pub struct YamlEvent {
+    pub kind: YamlEventKind,
+    pub indent: usize,
+    pub key: String,
+    pub value: String,
+}
+
+fn yaml_err(src: str, offset: usize, kind: YamlErrorKind) -> YamlError {
+    let b = src.as_bytes()
+    let lim = if offset < b.len() { offset } else { b.len() }
+    let mut line = 1usize
+    let mut col = 1usize
+    for i in 0usize..lim {
+        if b[i] == 10u8 { line += 1usize; col = 1usize } else { col += 1usize }
+    }
+    YamlError { byte_offset: lim, line, column: col, kind }
+}
+
+fn yaml_trim_end(src: str, start: usize, end: usize) -> usize {
+    let b = src.as_bytes()
+    let mut e = end
+    while e > start && (b[e - 1usize] == 32u8 || b[e - 1usize] == 9u8 || b[e - 1usize] == 13u8) {
+        e -= 1usize
+    }
+    e
+}
+
+fn yaml_push_scalar(mut out: String, src: str, i: usize, end: usize) -> usize {
+    let b = src.as_bytes()
+    let mut j = i + 1usize
+    while j < end && (b[j] & 0xc0u8) == 0x80u8 { j += 1usize }
+    out.push_str(src[i..j])
+    j
+}
+
+fn yaml_unquote_double(src: str, start: usize, end: usize) -> Result<(String, usize), YamlError> {
+    let b = src.as_bytes()
+    let mut i = start + 1usize
+    let mut out = String.new()
+    while i < end {
+        let c = b[i]
+        if c == 34u8 { return Ok((out, i + 1usize)) }
+        if c == 92u8 {
+            i += 1usize
+            if i >= end { return Err(yaml_err(src, i, .Unterminated)) }
+            let e = b[i]
+            i += 1usize
+            if e == 110u8 { out.push_str("\n") }
+            else if e == 114u8 { out.push_str("\r") }
+            else if e == 116u8 { out.push_str("\t") }
+            else if e == 34u8 { out.push_str("\"") }
+            else if e == 92u8 { out.push_str("\\") }
+            else { return Err(yaml_err(src, i - 1usize, .InvalidEscape)) }
+        } else {
+            i = yaml_push_scalar(mut out, src, i, end)
+        }
+    }
+    Err(yaml_err(src, start, .Unterminated))
+}
+
+fn yaml_unquote_single(src: str, start: usize, end: usize) -> Result<(String, usize), YamlError> {
+    let b = src.as_bytes()
+    let mut i = start + 1usize
+    let mut out = String.new()
+    while i < end {
+        let c = b[i]
+        if c == 39u8 {
+            if i + 1usize < end && b[i + 1usize] == 39u8 {
+                out.push_str("'")
+                i += 2usize
+            } else {
+                return Ok((out, i + 1usize))
+            }
+        } else {
+            i = yaml_push_scalar(mut out, src, i, end)
+        }
+    }
+    Err(yaml_err(src, start, .Unterminated))
+}
+
+fn yaml_parse_scalar(src: str, start: usize, end: usize) -> Result<String, YamlError> {
+    let b = src.as_bytes()
+    let mut i = start
+    while i < end && (b[i] == 32u8 || b[i] == 9u8) { i += 1usize }
+    if i >= end { return Ok(String.new()) }
+    if b[i] == 38u8 || b[i] == 42u8 {
+        return Err(yaml_err(src, i, .AliasForbidden))
+    }
+    if b[i] == 34u8 {
+        let (s, after) = yaml_unquote_double(src, i, end)?
+        let mut j = after
+        while j < end && (b[j] == 32u8 || b[j] == 9u8) { j += 1usize }
+        if j < end && b[j] != 35u8 { return Err(yaml_err(src, j, .Syntax)) }
+        return Ok(s)
+    }
+    if b[i] == 39u8 {
+        let (s, after) = yaml_unquote_single(src, i, end)?
+        let mut j = after
+        while j < end && (b[j] == 32u8 || b[j] == 9u8) { j += 1usize }
+        if j < end && b[j] != 35u8 { return Err(yaml_err(src, j, .Syntax)) }
+        return Ok(s)
+    }
+    // Strip trailing comment preceded by whitespace.
+    let mut lim = end
+    let mut j = i
+    while j < end {
+        if b[j] == 35u8 && (j == i || b[j - 1usize] == 32u8 || b[j - 1usize] == 9u8) {
+            lim = j
+            break
+        }
+        j += 1usize
+    }
+    lim = yaml_trim_end(src, i, lim)
+    Ok(String.from(src[i..lim]))
+}
+
+/// Parses a safe YAML 1.2 block document into ordered structural events.
+/// Rejects anchors/aliases (`&`/`*`) to prevent billion-laughs expansion attacks.
+pub fn parse_yaml(src: str, limits: YamlLimits) -> Result<Vec<YamlEvent>, YamlError> {
+    if src.len() > limits.max_bytes { return Err(yaml_err(src, 0usize, .LimitExceeded)) }
+    let b = src.as_bytes()
+    let n = b.len()
+    let mut events: Vec<YamlEvent> = Vec.new()
+    let mut i = 0usize
+    while i < n {
+        let line_start = i
+        let mut line_end = i
+        while line_end < n && b[line_end] != 10u8 { line_end += 1usize }
+        let content_end = yaml_trim_end(src, line_start, line_end)
+        i = if line_end < n { line_end + 1usize } else { n }
+        let mut indent = 0usize
+        let mut p = line_start
+        while p < content_end {
+            if b[p] == 32u8 { indent += 1usize; p += 1usize }
+            else if b[p] == 9u8 { return Err(yaml_err(src, p, .TabIndent)) }
+            else { break }
+        }
+        if p >= content_end || b[p] == 35u8 { continue }
+        if indent / 2usize > limits.max_depth {
+            return Err(yaml_err(src, p, .DepthExceeded))
+        }
+        if events.len() >= limits.max_entries {
+            return Err(yaml_err(src, p, .LimitExceeded))
+        }
+        let line = src[p..content_end]
+        if line == "---" {
+            events.push(YamlEvent { kind: .DocStart, indent: 0usize, key: String.new(), value: String.new() })
+            continue
+        }
+        if line == "..." {
+            events.push(YamlEvent { kind: .DocEnd, indent: 0usize, key: String.new(), value: String.new() })
+            continue
+        }
+        if b[p] == 45u8 && (p + 1usize == content_end || b[p + 1usize] == 32u8) {
+            let val = yaml_parse_scalar(src, if p + 1usize < content_end { p + 2usize } else { content_end }, content_end)?
+            events.push(YamlEvent { kind: .SeqItem, indent, key: String.new(), value: val })
+            continue
+        }
+        if b[p] == 38u8 || b[p] == 42u8 {
+            return Err(yaml_err(src, p, .AliasForbidden))
+        }
+        // Find mapping colon outside quotes
+        let mut colon = content_end
+        let mut in_dq = false
+        let mut in_sq = false
+        let mut esc = false
+        let mut j = p
+        while j < content_end {
+            let c = b[j]
+            if in_dq {
+                if esc { esc = false }
+                else if c == 92u8 { esc = true }
+                else if c == 34u8 { in_dq = false }
+            } else if in_sq {
+                if c == 39u8 { in_sq = false }
+            } else if c == 34u8 {
+                in_dq = true
+            } else if c == 39u8 {
+                in_sq = true
+            } else if c == 58u8 && (j + 1usize == content_end || b[j + 1usize] == 32u8) {
+                colon = j
+                break
+            }
+            j += 1usize
+        }
+        if colon == content_end {
+            return Err(yaml_err(src, p, .Syntax))
+        }
+        let key = yaml_parse_scalar(src, p, colon)?
+        let val = yaml_parse_scalar(src, colon + 1usize, content_end)?
+        events.push(YamlEvent { kind: .MapEntry, indent, key, value: val })
+    }
+    Ok(events)
+}
+
+fn push_yaml_quoted(mut out: String, s: str) {
+    out.push_str("\"")
+    let b = s.as_bytes()
+    let n = b.len()
+    let mut i = 0usize
+    while i < n {
+        let c = b[i]
+        if c == 34u8 { out.push_str("\\\""); i += 1usize }
+        else if c == 92u8 { out.push_str("\\\\"); i += 1usize }
+        else if c == 10u8 { out.push_str("\\n"); i += 1usize }
+        else if c == 13u8 { out.push_str("\\r"); i += 1usize }
+        else if c == 9u8 { out.push_str("\\t"); i += 1usize }
+        else { i = yaml_push_scalar(mut out, s, i, n) }
+    }
+    out.push_str("\"")
+}
+
+fn push_yaml_u64(mut out: String, v: u64) {
+    let digits = "0123456789"
+    let mut scale = 1u64
+    while scale <= v / 10u64 { scale *= 10u64 }
+    while scale > 0u64 {
+        let d = ((v / scale) % 10u64).to_usize()
+        out.push_str(digits[d..(d + 1usize)])
+        scale /= 10u64
+    }
+}
+
+fn push_yaml_i64(mut out: String, v: i64) {
+    if v < 0i64 {
+        out.push_str("-")
+        push_yaml_u64(mut out, 0i64.wrapping_sub(v.wrapping_add(1i64)).to_u64().wrapping_add(1u64))
+    } else {
+        push_yaml_u64(mut out, v.to_u64())
+    }
+}
+
+/// Encodes a flat struct as YAML mapping lines via `comptime for f in T.fields`.
+pub fn yaml_encode_struct<T>(val: T) -> Result<String, YamlErrorKind> {
+    let mut out = String.new()
+    comptime for f in T.fields {
+        out.push_str(f.name)
+        out.push_str(": ")
+        if f.ty == "bool" {
+            out.push_str(if val.(f) { "true" } else { "false" })
+        } else if f.ty == "i32" || f.ty == "i64" || f.ty == "i16" || f.ty == "i8" {
+            push_yaml_i64(mut out, val.(f).to_i64())
+        } else if f.ty == "u32" || f.ty == "u64" || f.ty == "u16" || f.ty == "u8" {
+            push_yaml_u64(mut out, val.(f).to_u64())
+        } else if f.ty == "String" {
+            push_yaml_quoted(mut out, val.(f).as_str())
+        } else {
+            return Err(.UnsupportedField)
+        }
+        out.push_str("\n")
+    }
+    Ok(out)
+}
+
+struct YamlCfg {
+    title: String,
+    retries: i32,
+    enabled: bool,
+}
+
+test "yaml parses mappings and sequences, rejects tabs and alias bombs" {
+    let cfg = YamlCfg { title: String.from("demo: v1"), retries: 3i32, enabled: true }
+    let Ok(doc) = yaml_encode_struct(cfg) else { assert false; return }
+    let Ok(evs) = parse_yaml(doc.as_str(), YamlLimits.strict_default()) else { assert false; return }
+    assert evs.len() == 3usize && evs[0].key == "title" && evs[0].value == "demo: v1"
+    match parse_yaml("a: &x \"boom\"\nb: *x\n", YamlLimits.strict_default()) {
+        Err(e) => { assert e.kind == .AliasForbidden && e.line == 1usize },
+        _ => { assert false },
+    }
+    match parse_yaml("\ta: 1\n", YamlLimits.strict_default()) {
+        Err(e) => { assert e.kind == .TabIndent && e.column == 1usize },
+        _ => { assert false },
+    }
+}
