@@ -496,6 +496,7 @@ pub fn relower_module(
         in_self_builtin_expansion: false,
         next_hir_id: old_hir_start,
         pending_std_uses: Vec::new(),
+        std_bindings: Vec::new(),
         has_local_std_mod: false,
         std_module: hir.std_module.as_deref(),
         diagnostics: DiagnosticBag::new(),
@@ -601,6 +602,7 @@ pub fn relower_module(
             local_delta: i64::from(local_base),
             def_remap: None,
             added_names: &HashSet::new(),
+            min_start: None,
         };
         for l in &mut ctx.locals {
             l.id.0 += local_base;
@@ -624,6 +626,7 @@ pub fn relower_module(
         local_delta: 0,
         def_remap: Some(remap),
         added_names: &added_names,
+        min_start: None,
     });
     let suffix_reloc = crate::relocate::Relocator {
         byte_delta: edit.byte_delta,
@@ -631,6 +634,7 @@ pub fn relower_module(
         local_delta,
         def_remap: def_remap.as_ref(),
         added_names: &added_names,
+        min_start: None,
     };
 
     let mut unchanged_ranges = Vec::with_capacity(hir.items.len() - edit.old_items.len());

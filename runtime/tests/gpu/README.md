@@ -1,4 +1,4 @@
-# Slime M01 GPU Exactness Verification Kit (`runtime/gpu-tests/`)
+# Slime M01 GPU Exactness Verification Kit (`runtime/tests/gpu/`)
 
 Reproducible cross-vendor test and benchmark harness for verifying bit-for-bit IEEE-754 binary32 equality and measuring the exactness cost ratio (`exact / fast`) per operation and across 30 real Slime-compiled compute kernels.
 
@@ -33,7 +33,7 @@ Software drivers (Mesa Lavapipe, SwiftShader, Microsoft WARP) are smoke checks o
 cargo run --locked --release -p slime-gpu --example emit_m01_suite -- target/m01-fixtures
 xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -ffp-contract=off -fno-fast-math \
   -framework Foundation -framework Metal \
-  runtime/gpu-tests/exhaustive_metal.m -o target/m01_exhaustive_metal
+  runtime/tests/gpu/exhaustive_metal.m -o target/m01_exhaustive_metal
 ./target/m01_exhaustive_metal target/m01-fixtures
 ```
 
@@ -42,7 +42,7 @@ xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -ffp-contract=off -fno-fast-mat
 ```sh
 cargo run --locked --release -p slime-gpu --example emit_m01_suite -- target/m01-fixtures
 cc -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -fno-fast-math \
-  -Iruntime/gpu-tests runtime/gpu-tests/exhaustive_vulkan.c -lvulkan -lm -o target/m01_exhaustive_vulkan
+  -Iruntime/tests/gpu runtime/tests/gpu/exhaustive_vulkan.c -lvulkan -lm -o target/m01_exhaustive_vulkan
 ./target/m01_exhaustive_vulkan target/m01-fixtures
 ```
 
@@ -50,7 +50,7 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -fno-fast-math \
 
 ```sh
 cargo run --locked --release -p slime-gpu --example emit_m01_suite -- target/m01-fixtures
-node runtime/gpu-tests/exhaustive_webgpu.mjs target/m01-fixtures
+node runtime/tests/gpu/exhaustive_webgpu.mjs target/m01-fixtures
 ```
 
 ## Proof certificate discipline

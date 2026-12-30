@@ -1,12 +1,16 @@
 //! Work-stealing and deterministic pin-free resumable task scheduler with structured scopes.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use crate::frame::{EventHook, RuntimeEvent, TaskError, TaskFrame, TaskId, TaskPoll, TaskTrap};
+use crate::frame::{
+    EventHook, RuntimeEvent, TaskError, TaskFrame, TaskId, TaskPoll, TaskPriority, TaskTrap,
+};
 use crate::sync::{monotonic_now_ns, DeadlockReport, TimerHooks, WaitGraph, WakeFn};
+
+const FAIR_PRIORITY_BURST: u32 = 16;
 
 /// Execution policy for a [`TaskPool`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +22,32 @@ pub enum ScheduleMode {
     },
     /// Deterministic single-thread scheduler suitable for `.slimerun` replay and `Sim`.
     Deterministic,
+    /// Deterministic single-thread scheduler using a fixed `seed` to select among ready tasks.
+    Seeded {
+        /// Reproducible PRNG seed; equal seeds and spawns yield identical run order.
+        seed: u64,
+    },
+}
+
+/// Snapshot of scheduler residency, queue, and memory counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolStats {
+    /// Tasks currently queued and ready to run.
+    pub ready: usize,
+    /// Tasks currently parked on channels, locks, timers, or external events.
+    pub parked: usize,
+    /// Tasks currently executing on a worker.
+    pub running: usize,
+    /// Non-parked live tasks (`ready + running`).
+    pub runnable: usize,
+    /// Total unfinished tasks (`runnable + parked`).
+    pub live: usize,
+    /// Reserved heap backing estimate (entry metadata + frame buffers).
+    pub reserved_bytes: usize,
+    /// Committed bytes currently owned by live task descriptors and frame buffers.
+    pub committed_bytes: usize,
+    /// Total task polls executed since pool creation.
+    pub total_switches: u64,
 }
 
 /// Boxed resumable step closure executed without holding scheduler locks.
@@ -37,6 +67,7 @@ const TASK_SHARDS: usize = 32;
 struct ReadyTask {
     id: TaskId,
     scope_id: u64,
+    priority: TaskPriority,
     cancel_flag: Arc<AtomicBool>,
     frame: TaskFrame,
     step: Option<StepFn>,
@@ -44,11 +75,110 @@ struct ReadyTask {
 
 struct TaskEntry {
     scope_id: u64,
+    priority: TaskPriority,
     status: TaskStatus,
     woken: bool,
     cancel_flag: Arc<AtomicBool>,
     frame: Option<TaskFrame>,
     step: Option<StepFn>,
+}
+
+#[derive(Default)]
+struct WorkerQueues {
+    lanes: [VecDeque<ReadyTask>; TaskPriority::COUNT],
+    fair_burst: u32,
+}
+
+impl WorkerQueues {
+    fn total_len(&self) -> usize {
+        self.lanes.iter().map(VecDeque::len).sum()
+    }
+
+    fn push_back(&mut self, task: ReadyTask) {
+        self.lanes[task.priority.index()].push_back(task);
+    }
+
+    fn lane_order(&self) -> [TaskPriority; TaskPriority::COUNT] {
+        // Every FAIR_PRIORITY_BURST higher-priority steps, check lower lanes first so Low never starves.
+        if self.fair_burst >= FAIR_PRIORITY_BURST {
+            [TaskPriority::Low, TaskPriority::Normal, TaskPriority::High]
+        } else {
+            [TaskPriority::High, TaskPriority::Normal, TaskPriority::Low]
+        }
+    }
+
+    fn note_pop(&mut self, prio: TaskPriority) {
+        if prio == TaskPriority::Low || self.fair_burst >= FAIR_PRIORITY_BURST {
+            self.fair_burst = 0;
+        } else {
+            self.fair_burst = self.fair_burst.saturating_add(1);
+        }
+    }
+
+    fn pop_fair(&mut self) -> Option<ReadyTask> {
+        for prio in self.lane_order() {
+            if let Some(t) = self.lanes[prio.index()].pop_front() {
+                self.note_pop(prio);
+                return Some(t);
+            }
+        }
+        self.fair_burst = 0;
+        None
+    }
+
+    fn pop_steal(&mut self) -> Option<ReadyTask> {
+        for lane in &mut self.lanes {
+            if let Some(t) = lane.pop_back() {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    fn pop_seeded(&mut self, rng: &mut u64) -> Option<ReadyTask> {
+        // Pick reproducibly among ready tasks in the chosen lane while enforcing fairness burst.
+        let prio = self
+            .lane_order()
+            .into_iter()
+            .find(|&p| !self.lanes[p.index()].is_empty())?;
+        self.note_pop(prio);
+        let lane = &mut self.lanes[prio.index()];
+        let n = lane.len();
+        if n == 1 {
+            return lane.pop_front();
+        }
+        let mut x = if *rng == 0 { 0x9e37_79b9_7f4a_7c15 } else { *rng };
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *rng = x;
+        let idx = (x.wrapping_mul(0x2545_f491_4f6c_dd1d) as usize) % n;
+        lane.remove(idx)
+    }
+
+    fn remove_task(&mut self, task_id: TaskId) -> Option<ReadyTask> {
+        for lane in &mut self.lanes {
+            if let Some(pos) = lane.iter().position(|t| t.id == task_id) {
+                return lane.remove(pos);
+            }
+        }
+        None
+    }
+
+    fn take_scoped(&mut self, scope_id: u64) -> Option<ReadyTask> {
+        for lane in &mut self.lanes {
+            if let Some(pos) = lane.iter().position(|t| t.scope_id == scope_id) {
+                return lane.remove(pos);
+            }
+        }
+        None
+    }
+
+    fn has_scoped(&self, scope_id: u64) -> bool {
+        self.lanes
+            .iter()
+            .any(|lane| lane.iter().any(|t| t.scope_id == scope_id))
+    }
 }
 
 struct ScopeState {
@@ -69,13 +199,21 @@ struct PoolShared {
     next_timer_id: AtomicU64,
     cancel_seq: AtomicU64,
     shutdown: AtomicBool,
-    queues: Vec<Mutex<VecDeque<ReadyTask>>>,
+    queues: Vec<Mutex<WorkerQueues>>,
     queue_lens: Vec<AtomicUsize>,
     next_worker: AtomicU64,
-    tasks: Vec<Mutex<BTreeMap<u64, TaskEntry>>>,
+    tasks: Vec<Mutex<HashMap<u64, TaskEntry>>>,
     scopes: Mutex<BTreeMap<u64, ScopeState>>,
     timers: Mutex<BTreeMap<(u64, u64), Timer>>,
-    timer_index: Mutex<std::collections::HashMap<u64, u64>>,
+    timer_index: Mutex<HashMap<u64, u64>>,
+    ready_count: AtomicUsize,
+    parked_count: AtomicUsize,
+    running_count: AtomicUsize,
+    live_count: AtomicUsize,
+    frame_bytes_live: AtomicUsize,
+    total_switches: AtomicU64,
+    seeded: bool,
+    rng_state: Mutex<Option<u64>>,
     notify_gen: AtomicU64,
     waiters: AtomicUsize,
     idle_workers: AtomicUsize,
@@ -87,7 +225,7 @@ struct PoolShared {
 }
 
 impl PoolShared {
-    fn task_shard(&self, id: TaskId) -> &Mutex<BTreeMap<u64, TaskEntry>> {
+    fn task_shard(&self, id: TaskId) -> &Mutex<HashMap<u64, TaskEntry>> {
         &self.tasks[(id.0 as usize) & (TASK_SHARDS - 1)]
     }
 
@@ -96,7 +234,8 @@ impl PoolShared {
         {
             let mut q = self.queues[idx].lock().unwrap_or_else(|e| e.into_inner());
             q.push_back(task);
-            self.queue_lens[idx].store(q.len(), Ordering::Release);
+            self.ready_count.fetch_add(1, Ordering::Relaxed);
+            self.queue_lens[idx].store(q.total_len(), Ordering::Release);
         }
         self.wake_all();
     }
@@ -107,7 +246,8 @@ impl PoolShared {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             q.push_back(task);
-            let len = q.len();
+            self.ready_count.fetch_add(1, Ordering::Relaxed);
+            let len = q.total_len();
             self.queue_lens[worker_idx].store(len, Ordering::Release);
             len
         };
@@ -221,9 +361,9 @@ impl PoolShared {
     fn take_scoped(&self, scope_id: u64) -> Option<(ReadyTask, usize)> {
         for (index, queue) in self.queues.iter().enumerate() {
             let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = q.iter().position(|task| task.scope_id == scope_id) {
-                let task = q.remove(pos)?;
-                self.queue_lens[index].store(q.len(), Ordering::Release);
+            if let Some(task) = q.take_scoped(scope_id) {
+                self.queue_lens[index].store(q.total_len(), Ordering::Release);
+                self.ready_count.fetch_sub(1, Ordering::Relaxed);
                 return Some((task, index));
             }
         }
@@ -234,8 +374,21 @@ impl PoolShared {
         let mut local = self.queues[worker_idx]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let task = local.pop_front()?;
-        self.queue_lens[worker_idx].store(local.len(), Ordering::Release);
+        let task = if self.seeded {
+            if let Ok(mut rng) = self.rng_state.lock() {
+                if let Some(ref mut state) = *rng {
+                    local.pop_seeded(state)
+                } else {
+                    local.pop_fair()
+                }
+            } else {
+                local.pop_fair()
+            }
+        } else {
+            local.pop_fair()
+        }?;
+        self.queue_lens[worker_idx].store(local.total_len(), Ordering::Release);
+        self.ready_count.fetch_sub(1, Ordering::Relaxed);
         Some(task)
     }
 
@@ -243,13 +396,17 @@ impl PoolShared {
         if let Some(task) = self.pop_local_queue(worker_idx) {
             return Some(task);
         }
-        // Work stealing: scan siblings and steal from the back of their deque.
+        self.steal_task(worker_idx)
+    }
+
+    fn steal_task(&self, worker_idx: usize) -> Option<ReadyTask> {
         let n = self.queues.len();
         for off in 1..n {
             let victim = (worker_idx + off) % n;
             let mut vq = self.queues[victim].lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(task) = vq.pop_back() {
-                self.queue_lens[victim].store(vq.len(), Ordering::Release);
+            if let Some(task) = vq.pop_steal() {
+                self.queue_lens[victim].store(vq.total_len(), Ordering::Release);
+                self.ready_count.fetch_sub(1, Ordering::Relaxed);
                 return Some(task);
             }
         }
@@ -266,11 +423,13 @@ impl PoolShared {
                 TaskStatus::Parked => {
                     entry.status = TaskStatus::Ready;
                     entry.woken = false;
+                    self.parked_count.fetch_sub(1, Ordering::Relaxed);
                     let frame = entry.frame.take().unwrap_or_else(|| TaskFrame::new(id, 0));
                     let step = entry.step.take();
                     Some(ReadyTask {
                         id,
                         scope_id: entry.scope_id,
+                        priority: entry.priority,
                         cancel_flag: Arc::clone(&entry.cancel_flag),
                         frame,
                         step,
@@ -312,12 +471,14 @@ impl PoolShared {
                     }
                     if entry.status == TaskStatus::Parked {
                         entry.status = TaskStatus::Ready;
+                        self.parked_count.fetch_sub(1, Ordering::Relaxed);
                         let mut frame = entry.frame.take().unwrap_or_else(|| TaskFrame::new(id, 0));
                         frame.cancelled = true;
                         let step = entry.step.take();
                         ready.push(ReadyTask {
                             id,
                             scope_id: entry.scope_id,
+                            priority: entry.priority,
                             cancel_flag: Arc::clone(&entry.cancel_flag),
                             frame,
                             step,
@@ -343,11 +504,14 @@ impl PoolShared {
         let ReadyTask {
             id,
             scope_id,
+            priority,
             cancel_flag,
             mut frame,
             mut step,
         } = task;
 
+        self.running_count.fetch_add(1, Ordering::Relaxed);
+        self.total_switches.fetch_add(1, Ordering::Relaxed);
         let poll = if !frame.resumable && (frame.cancelled || cancel_flag.load(Ordering::Acquire)) {
             TaskPoll::Cancelled
         } else if let Some(ref mut f) = step {
@@ -355,11 +519,13 @@ impl PoolShared {
         } else {
             TaskPoll::Completed
         };
+        self.running_count.fetch_sub(1, Ordering::Relaxed);
 
         match poll {
             TaskPoll::Yielded => Some(ReadyTask {
                 id,
                 scope_id,
+                priority,
                 cancel_flag,
                 frame,
                 step,
@@ -377,6 +543,7 @@ impl PoolShared {
                             Some(ReadyTask {
                                 id,
                                 scope_id,
+                                priority,
                                 cancel_flag,
                                 frame,
                                 step,
@@ -385,6 +552,7 @@ impl PoolShared {
                             entry.frame = Some(frame);
                             entry.step = step;
                             entry.status = TaskStatus::Parked;
+                            self.parked_count.fetch_add(1, Ordering::Relaxed);
                             None
                         }
                     } else {
@@ -437,6 +605,7 @@ impl PoolShared {
         trap: Option<TaskTrap>,
     ) {
         self.wait_graph.remove_task(id);
+        self.live_count.fetch_sub(1, Ordering::Relaxed);
         {
             let mut tasks = self.task_shard(id).lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = tasks.get_mut(&id.0) {
@@ -502,13 +671,16 @@ pub struct TaskPool {
 impl TaskPool {
     /// Create a new task pool using `mode` and an optional T14 event recorder hook.
     pub fn new(mode: ScheduleMode, hook: Option<EventHook>) -> Self {
-        let (num_queues, deterministic) = match mode {
-            ScheduleMode::WorkStealing { threads } => (threads.max(1), false),
-            ScheduleMode::Deterministic => (1, true),
+        let (num_queues, deterministic, rng_seed) = match mode {
+            ScheduleMode::WorkStealing { threads } => (threads.max(1), false, None),
+            ScheduleMode::Deterministic => (1, true, None),
+            ScheduleMode::Seeded { seed } => (1, true, Some(seed)),
         };
-        let queues = (0..num_queues).map(|_| Mutex::new(VecDeque::new())).collect();
+        let queues = (0..num_queues)
+            .map(|_| Mutex::new(WorkerQueues::default()))
+            .collect();
         let queue_lens = (0..num_queues).map(|_| AtomicUsize::new(0)).collect();
-        let tasks = (0..TASK_SHARDS).map(|_| Mutex::new(BTreeMap::new())).collect();
+        let tasks = (0..TASK_SHARDS).map(|_| Mutex::new(HashMap::new())).collect();
         let shared = Arc::new(PoolShared {
             next_task_id: AtomicU64::new(1),
             next_scope_id: AtomicU64::new(1),
@@ -520,8 +692,16 @@ impl TaskPool {
             next_worker: AtomicU64::new(0),
             tasks,
             scopes: Mutex::new(BTreeMap::new()),
-            timers: Mutex::new(std::collections::BTreeMap::new()),
-            timer_index: Mutex::new(std::collections::HashMap::new()),
+            timers: Mutex::new(BTreeMap::new()),
+            timer_index: Mutex::new(HashMap::new()),
+            ready_count: AtomicUsize::new(0),
+            parked_count: AtomicUsize::new(0),
+            running_count: AtomicUsize::new(0),
+            live_count: AtomicUsize::new(0),
+            frame_bytes_live: AtomicUsize::new(0),
+            total_switches: AtomicU64::new(0),
+            seeded: rng_seed.is_some(),
+            rng_state: Mutex::new(rng_seed),
             notify_gen: AtomicU64::new(0),
             waiters: AtomicUsize::new(0),
             idle_workers: AtomicUsize::new(0),
@@ -670,10 +850,10 @@ impl TaskPool {
     pub fn step_specific(&self, task_id: TaskId) -> bool {
         let removed = {
             let mut q = self.shared.queues[0].lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = q.iter().position(|t| t.id == task_id) {
-                let task = q.remove(pos);
-                self.shared.queue_lens[0].store(q.len(), Ordering::Release);
-                task
+            if let Some(task) = q.remove_task(task_id) {
+                self.shared.queue_lens[0].store(q.total_len(), Ordering::Release);
+                self.shared.ready_count.fetch_sub(1, Ordering::Relaxed);
+                Some(task)
             } else {
                 None
             }
@@ -682,6 +862,28 @@ impl TaskPool {
             self.shared.run_one(task, 0)
         } else {
             false
+        }
+    }
+
+    /// Return a lock-free snapshot of scheduler counters and memory usage.
+    pub fn stats(&self) -> PoolStats {
+        let ready = self.shared.ready_count.load(Ordering::Relaxed);
+        let parked = self.shared.parked_count.load(Ordering::Relaxed);
+        let running = self.shared.running_count.load(Ordering::Relaxed);
+        let live = self.shared.live_count.load(Ordering::Relaxed);
+        let frame_bytes = self.shared.frame_bytes_live.load(Ordering::Relaxed);
+        let committed = live
+            .saturating_mul(std::mem::size_of::<TaskEntry>())
+            .saturating_add(frame_bytes);
+        PoolStats {
+            ready,
+            parked,
+            running,
+            runnable: ready.saturating_add(running),
+            live,
+            reserved_bytes: committed,
+            committed_bytes: committed,
+            total_switches: self.shared.total_switches.load(Ordering::Relaxed),
         }
     }
 
@@ -736,17 +938,7 @@ impl TaskPool {
 
     /// Number of currently parked tasks across the pool.
     pub fn parked_count(&self) -> usize {
-        self.shared
-            .tasks
-            .iter()
-            .map(|shard| {
-                let tasks = shard.lock().unwrap_or_else(|e| e.into_inner());
-                tasks
-                    .values()
-                    .filter(|e| e.status == TaskStatus::Parked)
-                    .count()
-            })
-            .sum()
+        self.shared.parked_count.load(Ordering::Relaxed)
     }
 }
 
@@ -773,16 +965,28 @@ pub struct TaskScope {
 }
 
 impl TaskScope {
-    /// Allocate a fresh [`TaskId`] and spawn a resumable task inside this scope.
+    /// Allocate a fresh [`TaskId`] and spawn a resumable task inside this scope at `Normal` priority.
     pub fn spawn(
         &self,
         frame_bytes: usize,
         setup: impl FnOnce(&mut TaskFrame),
         step: StepFn,
     ) -> TaskId {
+        self.spawn_with_priority(frame_bytes, TaskPriority::Normal, setup, step)
+    }
+
+    /// Allocate a fresh [`TaskId`] and spawn a resumable task at the given [`TaskPriority`].
+    pub fn spawn_with_priority(
+        &self,
+        frame_bytes: usize,
+        priority: TaskPriority,
+        setup: impl FnOnce(&mut TaskFrame),
+        step: StepFn,
+    ) -> TaskId {
         let id = TaskId(self.shared.next_task_id.fetch_add(1, Ordering::Relaxed));
         let mut frame = TaskFrame::new(id, frame_bytes);
         setup(&mut frame);
+        let retained_bytes = frame.bytes.len();
         let sites = frame.call_sites().to_vec();
         if !sites.is_empty() {
             self.shared.wait_graph.set_call_sites(id, sites);
@@ -796,6 +1000,7 @@ impl TaskScope {
                 id.0,
                 TaskEntry {
                     scope_id: self.id,
+                    priority,
                     status: TaskStatus::Ready,
                     woken: false,
                     cancel_flag: Arc::clone(&cancel_flag),
@@ -804,6 +1009,10 @@ impl TaskScope {
                 },
             );
         }
+        self.shared.live_count.fetch_add(1, Ordering::Relaxed);
+        self.shared
+            .frame_bytes_live
+            .fetch_add(retained_bytes, Ordering::Relaxed);
         {
             let mut scopes = self.shared.scopes.lock().unwrap_or_else(|e| e.into_inner());
             let scope = scopes.get_mut(&self.id).expect("live task scope");
@@ -821,6 +1030,7 @@ impl TaskScope {
             ReadyTask {
                 id,
                 scope_id: self.id,
+                priority,
                 cancel_flag,
                 frame,
                 step: Some(step),
@@ -854,8 +1064,7 @@ impl TaskScope {
             queue
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .any(|task| task.scope_id == self.id)
+                .has_scoped(self.id)
         })
     }
 
@@ -907,7 +1116,7 @@ impl TaskScope {
                 }
                 since = std::time::Instant::now();
                 let ready = shared.queues.iter().any(|queue| {
-                    queue.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|t| t.scope_id == id)
+                    queue.lock().unwrap_or_else(|e| e.into_inner()).has_scoped(id)
                 });
                 if !ready { continue; }
                 let worker = std::thread::Builder::new().name("slime-scope".into())
@@ -992,10 +1201,18 @@ impl Drop for TaskScope {
         // Release the scope lock before taking any task shard locks.
         let scope = self.shared.scopes.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
         if let Some(scope) = scope {
+            let mut freed_bytes = 0usize;
             for id in scope.tasks {
                 let entry = self.shared.task_shard(id).lock().unwrap_or_else(|e| e.into_inner()).remove(&id.0);
-                drop(entry);
+                if let Some(e) = entry {
+                    if let Some(f) = e.frame {
+                        freed_bytes = freed_bytes.saturating_add(f.bytes.len());
+                    }
+                }
             }
+            self.shared
+                .frame_bytes_live
+                .fetch_sub(freed_bytes, Ordering::Relaxed);
         }
     }
 }

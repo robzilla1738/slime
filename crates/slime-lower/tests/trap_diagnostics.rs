@@ -985,25 +985,24 @@ int main(int argc, char **argv) {
     compile_wasm(&wasm_em.llvm_ir, &wasm_path, &wasm_opts).expect("compile multifile wasm");
     let wasm_sidecar = write_trap_sidecar(&wasm_path, &wasm_em.trap_table).expect("write multifile sidecar");
 
-    let mut jit = LiveSession::new(
-        m.clone(),
-        JitOptions {
-            opt_level: "none",
-            ..JitOptions::default()
-        },
-    )
-    .expect("create multifile JIT");
-
     for (name, expect) in [
         ("outer", "boom panic"),
         ("trig_unreach", "entered unreachable code"),
         ("trig_cap", "capability call `Clock.delta_ms` failed"),
         ("trig_enum_tag", "invalid enum tag 0 (expected 1)"),
-        ("trig_stale_handle", "stale handle (table 0, slot 0, got gen 1, expected gen 2)"),
-        ("trig_aliased_pair", "aliased mutable pair (table 0, slot 0)"),
-        ("trig_wrong_table", "handle belongs to table 1, expected table 0"),
+        ("trig_stale_handle", "stale handle (table 1, slot 0, got gen 1, expected gen 2)"),
+        ("trig_aliased_pair", "aliased mutable pair (table 1, slot 0)"),
+        ("trig_wrong_table", "handle belongs to table 2, expected table 1"),
     ] {
         let mut vm = Vm::new(&m);
+        let mut jit = LiveSession::new(
+            m.clone(),
+            JitOptions {
+                opt_level: "none",
+                ..JitOptions::default()
+            },
+        )
+        .expect("create multifile JIT");
         let fid = m.func_by_name(name).expect("multifile function").id;
         assert!(vm.call(fid, vec![], &mut NullCapabilities, None).is_err());
         let vm_rep = vm.format_last_trap_with(|s| resolve_span(&sources, s)).expect("VM report");

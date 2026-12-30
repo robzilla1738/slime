@@ -26,7 +26,7 @@ impl<'m> Vm<'m> {
                     let expected_gen = handle
                         .and_then(|h| tbl.slots.get(h.slot as usize))
                         .map_or(0, |e| e.gen);
-                    Ok(Err((code, tbl.table_id, tbl.len(), expected_gen)))
+                    Ok(Err((code, tbl.arena_id, tbl.len(), expected_gen)))
                 }
             }
         })?;
@@ -57,7 +57,7 @@ impl<'m> Vm<'m> {
                     let expected_gen = handle
                         .and_then(|h| tbl.slots.get(h.slot as usize))
                         .map_or(0, |e| e.gen);
-                    Ok(Err((code, tbl.table_id, tbl.len(), expected_gen)))
+                    Ok(Err((code, tbl.arena_id, tbl.len(), expected_gen)))
                 }
             }
         })?;

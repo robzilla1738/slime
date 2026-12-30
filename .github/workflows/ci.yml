@@ -24,9 +24,10 @@ env:
     ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/release/') || (startsWith(github.ref, 'refs/heads/v') && endsWith(github.ref, '/integration')) || startsWith(github.event.head_commit.message, 'release: ')))) && 'full' || 'smoke' }}
 
 concurrency:
-  # Every commit keeps its own complete result; never cancel a run mid-flight.
-  group: ci-${{ github.workflow }}-${{ github.sha }}
-  cancel-in-progress: false
+  # Cancel superseded PR and non-main/non-release branch runs; keep main,
+  # release, tag, and manual dispatch commits isolated and uncancelled.
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/tags/')) && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/tags/')) }}
 
 jobs:
   linux:

@@ -23,6 +23,7 @@ pub mod secret;
 pub mod sim;
 pub mod slimerun;
 pub mod smt;
+pub mod snapshot;
 pub mod tape;
 mod table_history;
 pub mod task_orders;

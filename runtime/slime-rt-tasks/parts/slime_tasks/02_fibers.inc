@@ -55,7 +55,8 @@
     st_cond_t blk_cv;
     bool blk_stop;
     size_t max_admission;
-    size_t active_cpu;
+    _Atomic size_t active_cpu_atomic;
+    _Atomic uint32_t blk_engaged;
     size_t cpu_waiters;
     size_t active_blocking;
     size_t blk_helper_count;
@@ -78,6 +79,7 @@ struct st_fiber_t {
     void *worker_fiber;
     slime_task_id_t tid;
     slime_task_pool_t *pool;
+    size_t stack_bytes;
     slime_task_frame_t *frame;
     slime_task_step_fn step;
     void *task_ctx;
@@ -103,30 +105,94 @@ static VOID WINAPI st_fiber_trampoline(void *arg) {
     }
 }
 
-static st_fiber_t *st_fiber_acquire(st_queue_t *worker) {
+static void st_fiber_free(st_fiber_t *f);
+
+static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool, size_t widx) {
+    st_queue_t *worker = &pool->queues[widx];
+    size_t want_stack = pool->fiber_stack_bytes ? pool->fiber_stack_bytes : (256u * 1024u);
+    size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
     st_fiber_t *f = atomic_exchange_explicit(&worker->spare_fiber, NULL, memory_order_acquire);
+    if (f) {
+        atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+    } else if (cache_cap > 1u) {
+        st_mutex_lock(&worker->mu);
+        if (worker->extra_fibers_len > 0u) {
+            f = worker->extra_fibers[--worker->extra_fibers_len];
+            atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+        }
+        st_mutex_unlock(&worker->mu);
+    }
+    if (f && f->stack_bytes != want_stack) {
+        st_fiber_free(f);
+        f = NULL;
+    }
     if (!f) {
+        size_t stack_sz = want_stack;
         f = (st_fiber_t *)calloc(1, sizeof(st_fiber_t));
         if (!f) return NULL;
-        f->handle = CreateFiberEx(0, 256u * 1024u, FIBER_FLAG_FLOAT_SWITCH, st_fiber_trampoline, f);
+        f->handle = CreateFiberEx(0, stack_sz, FIBER_FLAG_FLOAT_SWITCH, st_fiber_trampoline, f);
         if (!f->handle) {
             free(f);
             return NULL;
         }
+        f->pool = pool;
+        f->stack_bytes = stack_sz;
+        atomic_fetch_add_explicit(&pool->reserved_stack_bytes, stack_sz, memory_order_relaxed);
     }
     f->done = false;
     f->result = SLIME_POLL_COMPLETED;
     return f;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((noinline)) void st_fiber_free(st_fiber_t *f) {
+#else
 static void st_fiber_free(st_fiber_t *f) {
+#endif
     if (!f) return;
+    if (f->pool) {
+        atomic_fetch_sub_explicit(&f->pool->reserved_stack_bytes, f->stack_bytes, memory_order_relaxed);
+    }
     DeleteFiber(f->handle);
     free(f);
 }
 
-static void st_fiber_release(st_queue_t *worker, st_fiber_t *f) {
+static void st_fiber_release(slime_task_pool_t *pool, size_t widx, st_fiber_t *f) {
+    if (!f) return;
+    st_queue_t *worker = &pool->queues[widx];
+    size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
+    if (cache_cap == 0u) {
+        st_fiber_free(f);
+        return;
+    }
     st_fiber_t *old = atomic_exchange_explicit(&worker->spare_fiber, f, memory_order_acq_rel);
+    if (!old) {
+        atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+        return;
+    }
+    if (cache_cap > 1u) {
+        bool stored = false;
+        st_mutex_lock(&worker->mu);
+        size_t max_extra = cache_cap - 1u;
+        if (worker->extra_fibers_len < max_extra) {
+            if (worker->extra_fibers_len == worker->extra_fibers_cap) {
+                size_t nc = worker->extra_fibers_cap ? worker->extra_fibers_cap * 2u : 4u;
+                if (nc > max_extra) nc = max_extra;
+                st_fiber_t **grown = (st_fiber_t **)realloc(worker->extra_fibers, nc * sizeof(*grown));
+                if (grown) {
+                    worker->extra_fibers = grown;
+                    worker->extra_fibers_cap = nc;
+                }
+            }
+            if (worker->extra_fibers_len < worker->extra_fibers_cap) {
+                worker->extra_fibers[worker->extra_fibers_len++] = old;
+                atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+                stored = true;
+            }
+        }
+        st_mutex_unlock(&worker->mu);
+        if (stored) return;
+    }
     st_fiber_free(old);
 }
 
@@ -183,6 +249,7 @@ struct st_fiber_t {
     st_fiber_ctx_t worker_ctx;
     void *map_base;
     size_t map_size;
+    size_t guard_bytes;
     uintptr_t stack_top;
     slime_task_id_t tid;
     slime_task_pool_t *pool;
@@ -200,6 +267,140 @@ struct st_fiber_t {
 };
 
 static _Thread_local st_fiber_t *st_cur_fiber = NULL;
+
+#if !defined(ST_SANITIZER_ASAN) && !defined(ST_SANITIZER_TSAN)
+#include <signal.h>
+static pthread_once_t st_guard_once = PTHREAD_ONCE_INIT;
+static pthread_key_t st_altstack_key;
+static struct sigaction st_prev_sigsegv;
+static struct sigaction st_prev_sigbus;
+static _Atomic uint8_t st_guard_installed = 0;
+
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((noinline)) char *st_append_str(char *dst, const char *end, const char *s) {
+#else
+static char *st_append_str(char *dst, const char *end, const char *s) {
+#endif
+    if (!s) return dst;
+    while (*s && dst < end) *dst++ = *s++;
+    return dst;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((noinline)) char *st_append_u64(char *dst, const char *end, uint64_t v) {
+#else
+static char *st_append_u64(char *dst, const char *end, uint64_t v) {
+#endif
+    char tmp[24];
+    size_t n = 0;
+    if (v == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (v > 0 && n < sizeof(tmp)) {
+            tmp[n++] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+    }
+    while (n > 0 && dst < end) *dst++ = tmp[--n];
+    return dst;
+}
+
+static void st_chain_signal(const struct sigaction *prev, int sig, siginfo_t *info, void *uc) {
+    if (prev && (prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction) {
+        prev->sa_sigaction(sig, info, uc);
+        return;
+    }
+    if (prev && prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN && prev->sa_handler != NULL) {
+        prev->sa_handler(sig);
+        return;
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void st_guard_sigaction(int sig, siginfo_t *info, void *uc) {
+    st_fiber_t *f = st_cur_fiber;
+    if (f && f->map_base && f->guard_bytes > 0 && info) {
+        uintptr_t addr = (uintptr_t)info->si_addr;
+        uintptr_t base = (uintptr_t)f->map_base;
+        if (addr >= base && addr < base + f->guard_bytes) {
+            char msg[320];
+            char *p = msg;
+            char *end = msg + sizeof(msg) - 1;
+            const char *site = (f->frame && f->frame->call_site && f->frame->call_site[0])
+                ? f->frame->call_site : "<unknown>";
+            size_t stack_sz = f->map_size > f->guard_bytes ? (f->map_size - f->guard_bytes) : 0;
+            p = st_append_str(p, end, "slime task stack overflow: task=");
+            p = st_append_u64(p, end, f->tid);
+            p = st_append_str(p, end, " call_site=");
+            p = st_append_str(p, end, site);
+            p = st_append_str(p, end, " stack_bytes=");
+            p = st_append_u64(p, end, (uint64_t)stack_sz);
+            p = st_append_str(p, end, " guard_bytes=");
+            p = st_append_u64(p, end, (uint64_t)f->guard_bytes);
+            if (p < end) *p++ = '\n';
+            ssize_t ignored = write(STDERR_FILENO, msg, (size_t)(p - msg));
+            (void)ignored;
+            _exit(134);
+        }
+    }
+    st_chain_signal(sig == SIGBUS ? &st_prev_sigbus : &st_prev_sigsegv, sig, info, uc);
+}
+
+static void st_altstack_free(void *ptr) {
+    if (!ptr) return;
+    stack_t cur;
+    if (sigaltstack(NULL, &cur) == 0 && cur.ss_sp == ptr && !(cur.ss_flags & SS_DISABLE)) {
+        stack_t dis;
+        memset(&dis, 0, sizeof(dis));
+        dis.ss_flags = SS_DISABLE;
+        (void)sigaltstack(&dis, NULL);
+    }
+    free(ptr);
+}
+
+static void st_guard_init_once(void) {
+    if (pthread_key_create(&st_altstack_key, st_altstack_free) != 0) {
+        return;
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = st_guard_sigaction;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGSEGV, &sa, &st_prev_sigsegv);
+    (void)sigaction(SIGBUS, &sa, &st_prev_sigbus);
+    atomic_store_explicit(&st_guard_installed, 1, memory_order_release);
+}
+
+static void st_ensure_guard_altstack(void) {
+    (void)pthread_once(&st_guard_once, st_guard_init_once);
+    if (!atomic_load_explicit(&st_guard_installed, memory_order_acquire)) {
+        return;
+    }
+    if (pthread_getspecific(st_altstack_key) != NULL) {
+        return;
+    }
+    stack_t cur;
+    if (sigaltstack(NULL, &cur) == 0 && !(cur.ss_flags & SS_DISABLE) && cur.ss_size >= (size_t)SIGSTKSZ) {
+        return;
+    }
+    size_t sz = (size_t)SIGSTKSZ < 32768u ? 32768u : (size_t)SIGSTKSZ;
+    void *mem = malloc(sz);
+    if (!mem) return;
+    stack_t ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp = mem;
+    ss.ss_size = sz;
+    if (sigaltstack(&ss, NULL) == 0) {
+        (void)pthread_setspecific(st_altstack_key, mem);
+    } else {
+        free(mem);
+    }
+}
+#else
+static void st_ensure_guard_altstack(void) {}
+#endif
 
 static __attribute__((noinline)) st_fiber_t *st_get_cur_fiber(void) {
     st_fiber_t *p = st_cur_fiber;
@@ -308,12 +509,71 @@ static void st_fiber_trampoline(void) {
 #endif
 }
 
-static st_fiber_t *st_fiber_acquire(st_queue_t *worker) {
+static size_t st_fiber_resident_bytes(const st_fiber_t *f) {
+    if (!f || !f->map_base || f->map_size <= f->guard_bytes) {
+        return 0;
+    }
+#if defined(__linux__) || defined(__APPLE__)
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t page = (ps > 0) ? (size_t)ps : 4096u;
+    size_t stack_sz = f->map_size - f->guard_bytes;
+    size_t pages = (stack_sz + page - 1u) / page;
+    unsigned char vec_buf[256];
+    unsigned char *vec = pages <= sizeof(vec_buf) ? vec_buf : (unsigned char *)malloc(pages);
+    if (!vec) return 0;
+    size_t resident = 0;
+#if defined(__APPLE__)
+    int rc = mincore((caddr_t)((uintptr_t)f->map_base + f->guard_bytes), stack_sz, (char *)vec);
+#else
+    int rc = mincore((void *)((uintptr_t)f->map_base + f->guard_bytes), stack_sz, vec);
+#endif
+    if (rc == 0) {
+        for (size_t i = 0; i < pages; i++) {
+            if (vec[i] & 1u) resident += page;
+        }
+    }
+    if (vec != vec_buf) free(vec);
+    return resident;
+#else
+    return 0;
+#endif
+}
+
+static size_t st_align_stack_size(size_t requested) {
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t page = (ps > 0) ? (size_t)ps : 4096u;
+    if (requested == 0u || requested > SIZE_MAX - (2u * page - 1u)) return 0u;
+    size_t min_sz = page * 4u;
+    if (min_sz < 65536u) min_sz = 65536u;
+    size_t sz = requested < min_sz ? min_sz : requested;
+    return (sz + page - 1u) & ~(page - 1u);
+}
+
+static void st_fiber_free(st_fiber_t *f);
+
+static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool, size_t widx) {
+    st_queue_t *worker = &pool->queues[widx];
+    size_t want_stack = pool->fiber_stack_bytes ? pool->fiber_stack_bytes : (256u * 1024u);
+    size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
     st_fiber_t *f = atomic_exchange_explicit(&worker->spare_fiber, NULL, memory_order_acquire);
+    if (f) {
+        atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+    } else if (cache_cap > 1u) {
+        st_mutex_lock(&worker->mu);
+        if (worker->extra_fibers_len > 0u) {
+            f = worker->extra_fibers[--worker->extra_fibers_len];
+            atomic_fetch_sub_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+        }
+        st_mutex_unlock(&worker->mu);
+    }
+    if (f && f->map_size - f->guard_bytes != want_stack) {
+        st_fiber_free(f);
+        f = NULL;
+    }
     if (!f) {
         long ps = sysconf(_SC_PAGESIZE);
         size_t guard = (ps > 0) ? (size_t)ps : 4096u;
-        size_t stack_sz = 256u * 1024u;
+        size_t stack_sz = want_stack;
         size_t total = guard + stack_sz;
         void *base = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (base == MAP_FAILED) {
@@ -330,10 +590,14 @@ static st_fiber_t *st_fiber_acquire(st_queue_t *worker) {
         }
         f->map_base = base;
         f->map_size = total;
+        f->guard_bytes = guard;
+        f->pool = pool;
         f->stack_top = ((uintptr_t)base + total) & ~(uintptr_t)15u;
+        atomic_fetch_add_explicit(&pool->reserved_stack_bytes, total, memory_order_relaxed);
 #if defined(ST_SANITIZER_TSAN)
         f->tsan_fiber = __tsan_create_fiber(0);
         if (!f->tsan_fiber) {
+            atomic_fetch_sub_explicit(&pool->reserved_stack_bytes, total, memory_order_relaxed);
             munmap(base, total);
             free(f);
             return NULL;
@@ -343,10 +607,8 @@ static st_fiber_t *st_fiber_acquire(st_queue_t *worker) {
     memset(&f->ctx, 0, sizeof(f->ctx));
 #if defined(ST_SANITIZER_ASAN)
     memset(&f->worker_ctx, 0, sizeof(f->worker_ctx));
-    long ps = sysconf(_SC_PAGESIZE);
-    size_t guard = (ps > 0) ? (size_t)ps : 4096u;
-    f->ctx.san_stack_bottom = (const void *)((uintptr_t)f->map_base + guard);
-    f->ctx.san_stack_size = f->map_size - guard;
+    f->ctx.san_stack_bottom = (const void *)((uintptr_t)f->map_base + f->guard_bytes);
+    f->ctx.san_stack_size = f->map_size - f->guard_bytes;
 #endif
 #if defined(__aarch64__)
     f->ctx.r[11] = (uint64_t)(uintptr_t)st_fiber_trampoline;
@@ -362,7 +624,11 @@ static st_fiber_t *st_fiber_acquire(st_queue_t *worker) {
     return f;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((noinline)) void st_fiber_free(st_fiber_t *f) {
+#else
 static void st_fiber_free(st_fiber_t *f) {
+#endif
     if (!f) {
         return;
     }
@@ -373,13 +639,50 @@ static void st_fiber_free(st_fiber_t *f) {
     }
 #endif
     if (f->map_base) {
+        if (f->pool) {
+            atomic_fetch_sub_explicit(&f->pool->reserved_stack_bytes, f->map_size, memory_order_relaxed);
+        }
         munmap(f->map_base, f->map_size);
     }
     free(f);
 }
 
-static void st_fiber_release(st_queue_t *worker, st_fiber_t *f) {
+static void st_fiber_release(slime_task_pool_t *pool, size_t widx, st_fiber_t *f) {
+    if (!f) return;
+    st_queue_t *worker = &pool->queues[widx];
+    size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
+    if (cache_cap == 0u) {
+        st_fiber_free(f);
+        return;
+    }
     st_fiber_t *old = atomic_exchange_explicit(&worker->spare_fiber, f, memory_order_acq_rel);
+    if (!old) {
+        atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+        return;
+    }
+    if (cache_cap > 1u) {
+        bool stored = false;
+        st_mutex_lock(&worker->mu);
+        size_t max_extra = cache_cap - 1u;
+        if (worker->extra_fibers_len < max_extra) {
+            if (worker->extra_fibers_len == worker->extra_fibers_cap) {
+                size_t nc = worker->extra_fibers_cap ? worker->extra_fibers_cap * 2u : 4u;
+                if (nc > max_extra) nc = max_extra;
+                st_fiber_t **grown = (st_fiber_t **)realloc(worker->extra_fibers, nc * sizeof(*grown));
+                if (grown) {
+                    worker->extra_fibers = grown;
+                    worker->extra_fibers_cap = nc;
+                }
+            }
+            if (worker->extra_fibers_len < worker->extra_fibers_cap) {
+                worker->extra_fibers[worker->extra_fibers_len++] = old;
+                atomic_fetch_add_explicit(&pool->fiber_cache_count, 1, memory_order_relaxed);
+                stored = true;
+            }
+        }
+        st_mutex_unlock(&worker->mu);
+        if (stored) return;
+    }
     st_fiber_free(old);
 }
 #else

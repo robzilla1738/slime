@@ -453,7 +453,7 @@ fn checked_shift_span(span: &mut Span, delta: i64) -> bool {
 /// A malformed old span or missing binding forces a fresh index.
 pub(super) fn restore_same_bindings(
     index: &mut FileIndex,
-    new: &HirModule,
+    _new: &HirModule,
     old_range: std::ops::Range<u32>,
     byte_delta: i64,
     local_delta: i64,
@@ -477,6 +477,7 @@ pub(super) fn restore_same_bindings(
         sorted_spans = merged;
     }
     remove_sorted_spans(&mut index.symbols, &sorted_spans, |s| s.span);
+    let has_unowned = index.navigation.has_unowned();
     let declarations = &mut index.navigation.declarations;
     remove_sorted_spans(declarations, &sorted_spans, |d| d.span());
     if byte_delta != 0 {
@@ -496,24 +497,35 @@ pub(super) fn restore_same_bindings(
             symbol.selection_span = updated;
         }
     }
-    for declaration in declarations {
-        if !declaration.relative {
-            return None;
+    if byte_delta == 0 && local_delta == 0 && preserved.is_empty() && !has_unowned {
+        return Some(());
+    }
+    if has_unowned {
+        return None;
+    }
+    if !preserved.is_empty() {
+        for &(old, updated) in preserved {
+            let di = declarations.partition_point(|d| d.base < old.start);
+            let d = declarations.get_mut(di).filter(|d| d.span() == old)?;
+            d.projected.take();
+            d.rebase(updated)?;
         }
-        declaration.projected.take();
-        if let Some(f) = new.fns.get(&declaration.id) {
-            if f.local_ids.len() != declaration.locals.len() {
+    }
+    if byte_delta != 0 || local_delta != 0 {
+        let start = declarations.partition_point(|d| d.base < old_range.end);
+        for declaration in &mut declarations[start..] {
+            if !declaration.relative {
                 return None;
             }
-            declaration.rebase(f.span)?;
-            declaration.locals = f.local_ids.clone();
-        } else if declaration.base >= old_range.end {
-            let mut shifted = declaration.span();
-            if !checked_shift_span(&mut shifted, byte_delta) {
-                return None;
+            declaration.projected.take();
+            if byte_delta != 0 {
+                let mut shifted = declaration.span();
+                if !checked_shift_span(&mut shifted, byte_delta) {
+                    return None;
+                }
+                declaration.rebase(shifted)?;
             }
-            declaration.rebase(shifted)?;
-            if !declaration.locals.is_empty() {
+            if local_delta != 0 && !declaration.locals.is_empty() {
                 declaration.locals = checked_shift(declaration.locals.start, local_delta)?
                     ..checked_shift(declaration.locals.end, local_delta)?;
             }

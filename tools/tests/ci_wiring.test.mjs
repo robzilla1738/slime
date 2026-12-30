@@ -82,10 +82,10 @@ test('manual Linux qualification pins the candidate and does not publish a relea
   assert.ok(!/gh release|softprops\/action-gh-release|npm publish|cargo publish/.test(qualify));
 });
 
-test('CI runs are never cancelled and dependent jobs still report their commit and exit status', () => {
+test('CI cancels superseded PR and non-main branch runs while preserving main, release, tag, and manual runs', () => {
   const ci = read('.github/workflows/ci.yml');
-  matches(ci, /cancel-in-progress: false/);
-  matches(ci, /group: ci-\$\{\{ github\.workflow \}\}-\$\{\{ github\.sha \}\}/);
+  matches(ci, /group: ci-\$\{\{ github\.workflow \}\}-\$\{\{ github\.event_name == 'pull_request' && format\('pr-\{0\}', github\.event\.pull_request\.number\) \|\| \(github\.event_name == 'push' && github\.ref != 'refs\/heads\/main' && !startsWith\(github\.ref, 'refs\/heads\/release\/'\) && !startsWith\(github\.ref, 'refs\/tags\/'\)\) && github\.ref \|\| github\.sha \}\}/);
+  matches(ci, /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \|\| \(github\.event_name == 'push' && github\.ref != 'refs\/heads\/main' && !startsWith\(github\.ref, 'refs\/heads\/release\/'\) && !startsWith\(github\.ref, 'refs\/tags\/'\)\) \}\}/);
   matches(jobBlock(ci, 'desktop-package'), /g\+\+-mingw-w64-x86-64/);
   const wasm = jobBlock(ci, 'wasm-determinism');
   matches(wasm, /if: always\(\)/, 'wasm-determinism must run after failed dependencies');

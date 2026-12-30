@@ -4,9 +4,9 @@
     uint64_t deadline_ns,
     uint32_t *out_events) {
     if (!net || !out_events) return SLIME_IO_ERR_INVALID_INPUT;
-    if (!net->streams || !slime_handle_valid(stream)) return SLIME_IO_ERR_STALE_HANDLE;
+    if (!slime_handle_valid(stream)) return SLIME_IO_ERR_STALE_HANDLE;
     int fd = -1;
-    net_slot_t *s = slot_acquire(net->streams, net->max_conns, stream, &fd, NULL);
+    net_slot_t *s = slot_acquire(&net->streams, net->chunk_base_size, stream, &fd, NULL);
     if (!s) return SLIME_IO_ERR_STALE_HANDLE;
     short pe = 0;
     if (interest & (SLIME_READY_READ | SLIME_READY_HUP)) pe |= POLLIN;
@@ -29,10 +29,10 @@
 
 slime_io_err_t slime_net_v1_tcp_shutdown_write(slime_net_v1_t *net, uint64_t stream) {
     if (!net) return SLIME_IO_ERR_INVALID_INPUT;
-    if (!net->streams || !slime_handle_valid(stream)) return SLIME_IO_ERR_STALE_HANDLE;
+    if (!slime_handle_valid(stream)) return SLIME_IO_ERR_STALE_HANDLE;
     uint32_t slot = slime_handle_slot(stream);
-    if (slot > net->max_conns) return SLIME_IO_ERR_STALE_HANDLE;
-    net_slot_t *s = &net->streams[slot - 1u];
+    net_slot_t *s = slot_table_at(&net->streams, net->chunk_base_size, (size_t)(slot - 1u));
+    if (!s) return SLIME_IO_ERR_STALE_HANDLE;
     pthread_mutex_lock(&s->mu);
     if (!s->used || s->exhausted || s->gen != slime_handle_gen(stream)) {
         pthread_mutex_unlock(&s->mu);
@@ -46,10 +46,10 @@ slime_io_err_t slime_net_v1_tcp_shutdown_write(slime_net_v1_t *net, uint64_t str
 
 static slime_io_err_t close_stream_internal(slime_net_v1_t *net, uint64_t stream, int send_rst) {
     if (!net) return SLIME_IO_ERR_INVALID_INPUT;
-    if (!net->streams || !slime_handle_valid(stream)) return SLIME_IO_ERR_STALE_HANDLE;
+    if (!slime_handle_valid(stream)) return SLIME_IO_ERR_STALE_HANDLE;
     uint32_t slot = slime_handle_slot(stream);
-    if (slot > net->max_conns) return SLIME_IO_ERR_STALE_HANDLE;
-    net_slot_t *s = &net->streams[slot - 1u];
+    net_slot_t *s = slot_table_at(&net->streams, net->chunk_base_size, (size_t)(slot - 1u));
+    if (!s) return SLIME_IO_ERR_STALE_HANDLE;
     pthread_mutex_lock(&net->mu);
     pthread_mutex_lock(&s->mu);
     if (!s->used || s->exhausted || s->gen != slime_handle_gen(stream)) {
@@ -109,10 +109,10 @@ slime_io_err_t slime_net_v1_tcp_close(slime_net_v1_t *net, uint64_t stream) {
 
 slime_io_err_t slime_net_v1_listener_close(slime_net_v1_t *net, uint64_t listener) {
     if (!net) return SLIME_IO_ERR_INVALID_INPUT;
-    if (!net->listeners || !slime_handle_valid(listener)) return SLIME_IO_ERR_STALE_HANDLE;
+    if (!slime_handle_valid(listener)) return SLIME_IO_ERR_STALE_HANDLE;
     uint32_t slot = slime_handle_slot(listener);
-    if (slot > net->max_conns) return SLIME_IO_ERR_STALE_HANDLE;
-    net_slot_t *l = &net->listeners[slot - 1u];
+    net_slot_t *l = slot_table_at(&net->listeners, net->chunk_base_size, (size_t)(slot - 1u));
+    if (!l) return SLIME_IO_ERR_STALE_HANDLE;
     pthread_mutex_lock(&net->mu);
     pthread_mutex_lock(&l->mu);
     if (!l->used || l->exhausted || l->gen != slime_handle_gen(listener)) {

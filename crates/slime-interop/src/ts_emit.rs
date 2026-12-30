@@ -142,6 +142,59 @@ pub fn emit_ts_declarations(
     }
 
     // Loader options & module interface.
+    let _ = writeln!(out, "export interface SlimeAbiError {{");
+    let _ = writeln!(out, "  code: number;");
+    let _ = writeln!(out, "  trapCode: number;");
+    let _ = writeln!(out, "  domain: number;");
+    let _ = writeln!(out, "  requiredLen: bigint;");
+    let _ = writeln!(out, "  message: string;");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "export interface SlimeCallerBuffer {{");
+    let _ = writeln!(out, "  ptr: number;");
+    let _ = writeln!(out, "  cap: number;");
+    let _ = writeln!(out, "  len: number;");
+    let _ = writeln!(out, "  align: number;");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "export interface SlimeOwnedBuffer {{");
+    let _ = writeln!(out, "  ptr: number;");
+    let _ = writeln!(out, "  len: number;");
+    let _ = writeln!(out, "  cap: number;");
+    let _ = writeln!(out, "  align: number;");
+    let _ = writeln!(out, "  flags?: number;");
+    let _ = writeln!(out, "  ownerId: bigint;");
+    let _ = writeln!(out, "  freed: boolean;");
+    let _ = writeln!(out, "  vtable?: number;");
+    let _ = writeln!(out, "  ctx?: number;");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "export interface SlimeCallback {{");
+    let _ = writeln!(out, "  fn: (...args: unknown[]) => unknown;");
+    let _ = writeln!(out, "  dropCtx?: () => void;");
+    let _ = writeln!(out, "  threadSafe?: boolean;");
+    let _ = writeln!(out, "  reentrant?: boolean;");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "export interface SlimeCancelToken {{");
+    let _ = writeln!(out, "  readonly signal: AbortSignal;");
+    let _ = writeln!(out, "  readonly cancelled: boolean;");
+    let _ = writeln!(out, "  cancel(): void;");
+    let _ = writeln!(out, "  throwIfCancelled(): void;");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "export interface SlimeAsyncCompletion {{");
+    let _ = writeln!(out, "  onComplete: (err: SlimeAbiError | null, result: Uint8Array) => void;");
+    let _ = writeln!(out, "  dropCtx?: () => void;");
+    let _ = writeln!(out, "  cancel?: SlimeCancelToken | null;");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "export interface SlimeRetainedBuffer<T extends ArrayBufferView> {{");
+    let _ = writeln!(out, "  readonly active: boolean;");
+    let _ = writeln!(out, "  readonly generation: number;");
+    let _ = writeln!(out, "  readonly view: T;");
+    let _ = writeln!(out, "  release(): void;");
+    let _ = writeln!(out, "  [Symbol.dispose](): void;");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "export declare function createCancelToken(signal?: AbortSignal): SlimeCancelToken;");
+    let _ = writeln!(out, "export declare function retainBuffer<T extends ArrayBufferView>(mem: SlimeLinearMemory, view: T, onRelease?: () => void): SlimeRetainedBuffer<T>;");
+    let _ = writeln!(out, "export declare function checkThreadAffinity(expectedOwner: symbol): void;");
+    let _ = writeln!(out, "export declare const threadAffinityOwner: symbol;");
+    let _ = writeln!(out);
     let _ = writeln!(out, "export interface SlimeLoadOptions {{");
     let _ = writeln!(out, "  initialPages?: number;");
     let _ = writeln!(out, "  maximumPages?: number;");
@@ -202,6 +255,7 @@ pub fn emit_ts_declarations(
     let _ = writeln!(out, "  readonly rawBytes: Uint8Array;");
     let _ = writeln!(out, "  readonly exports: WebAssembly.Exports;");
     let _ = writeln!(out, "  readonly memory: SlimeLinearMemory | null;");
+    let _ = writeln!(out, "  readonly callbacks: {{ readonly invoke: (id: number, ...args: unknown[]) => unknown; readonly drop: (id: number) => void; }};");
     let _ = writeln!(out, "  measure(level?: number): Promise<SlimeByteSizes>;");
     for f in &module.functions {
         if let Some(doc) = &f.doc {
@@ -274,7 +328,7 @@ fn emit_wrapper(
 ) -> Result<String, AbiError> {
     let slime = passing.is_some();
     let layout_of = |ty: &AbiType| if slime {
-        Ok(slime_wasm::layout(module, ty))
+        slime_wasm::checked_layout(module, ty)
     } else {
         module.layout_of(ty, options.target)
     };
@@ -300,6 +354,204 @@ fn emit_wrapper(
         "const _DISPOSE = typeof Symbol.dispose === \"symbol\" ? Symbol.dispose : Symbol.for(\"Symbol.dispose\");"
     );
     let _ = writeln!(out, "const _textEncoder = new TextEncoder();");
+    let _ = writeln!(out, "const _utf8Decoder = new TextDecoder(\"utf-8\", {{ fatal: true, ignoreBOM: true }});");
+    out.push_str(r#"export const threadAffinityOwner = Symbol("slime.threadAffinity");
+let _activeThreadOwner = threadAffinityOwner;
+export function checkThreadAffinity(expectedOwner) {
+  if (expectedOwner !== _activeThreadOwner) {
+    throw new SlimeTrapError(SLIME_TRAP.EXCLUSIVITY, "thread affinity violation");
+  }
+}
+export function createCancelToken(externalSignal) {
+  const controller = new AbortController();
+  if (externalSignal && typeof AbortSignal === "function" && externalSignal instanceof AbortSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", () => controller.abort(), { once: true });
+    }
+  }
+  return {
+    get signal() { return controller.signal; },
+    get cancelled() { return controller.signal.aborted; },
+    cancel() { if (!controller.signal.aborted) controller.abort(); },
+    throwIfCancelled() {
+      if (controller.signal.aborted) {
+        throw new SlimeTrapError(SLIME_TRAP.PANIC, "operation cancelled");
+      }
+    },
+  };
+}
+export function retainBuffer(mem, view, onRelease) {
+  const startGen = mem ? mem.generation : 0;
+  let active = true;
+  const check = () => {
+    if (!active) throw new SlimeTrapError(SLIME_TRAP.GENERATION, "retained buffer already released");
+    if (mem && mem.generation !== startGen) {
+      throw new SlimeTrapError(SLIME_TRAP.GENERATION, "WASM linear memory grew while buffer retained");
+    }
+  };
+  return {
+    get active() { return active; },
+    get generation() { return startGen; },
+    get view() { check(); return view; },
+    release() {
+      if (!active) return;
+      active = false;
+      if (typeof onRelease === "function") onRelease();
+    },
+    [_DISPOSE]() { this.release(); },
+  };
+}
+class _CallbackTable {
+  #next = 1;
+  #slots = new Map();
+  register(cb, once = false) {
+    const id = this.#next++;
+    let dropped = false;
+    let activeDepth = 0;
+    const drop = () => {
+      if (dropped) return;
+      dropped = true;
+      this.#slots.delete(id);
+      if (typeof cb.dropCtx === "function") cb.dropCtx();
+    };
+    this.#slots.set(id, {
+      cb,
+      invoke: (...args) => {
+        if (dropped) throw new SlimeTrapError(SLIME_TRAP.GENERATION, "callback already dropped");
+        if (activeDepth > 0 && !cb.reentrant) {
+          throw new SlimeTrapError(SLIME_TRAP.EXCLUSIVITY, "reentrant callback rejected");
+        }
+        activeDepth++;
+        try { return cb.fn(...args); } finally { activeDepth--; if (once) drop(); }
+      },
+      drop,
+    });
+    return id;
+  }
+  invoke(id, ...args) {
+    const slot = this.#slots.get(id);
+    if (!slot) throw new SlimeTrapError(SLIME_TRAP.GENERATION, "unknown callback handle");
+    return slot.invoke(...args);
+  }
+  drop(id) {
+    const slot = this.#slots.get(id);
+    if (slot) slot.drop();
+  }
+}
+const _handleFinalizers = typeof FinalizationRegistry === "function"
+  ? new FinalizationRegistry((entry) => {
+      if (!entry.state.disposed) {
+        entry.state.disposed = true;
+        if (typeof entry.destroy === "function") entry.destroy(entry.id);
+      }
+    })
+  : null;
+/* Stores a JS callback table ID in SlimeCallback.fn (dispatched via module.callbacks). */
+function _writeCallbackEnv(mem, ptr, cb, callbacks) {
+  const id = cb && typeof cb === "object" && typeof cb.fn === "function" ? callbacks.register(cb) : 0;
+  const flags = (cb?.threadSafe ? 1 : 0) | (cb?.reentrant ? 2 : 0);
+  const dv = mem.view;
+  dv.setUint32(ptr, id, true);
+  dv.setUint32(ptr + 4, 0, true);
+  dv.setUint32(ptr + 8, 0, true);
+  dv.setUint32(ptr + 12, flags, true);
+  return id;
+}
+function _writeCompletionEnv(mem, ptr, comp, callbacks) {
+  const dv = mem.view;
+  const cancelled = comp?.cancel?.signal?.aborted || comp?.cancel?.cancelled;
+  const id = comp && typeof comp.onComplete === "function"
+    ? callbacks.register({ fn: comp.onComplete, dropCtx: comp.dropCtx, threadSafe: true, reentrant: false }, true)
+    : 0;
+  dv.setUint32(ptr, id, true);
+  dv.setUint32(ptr + 4, cancelled ? 1 : 0, true);
+  return id;
+}
+function _writeCallerBufEnv(mem, ptr, buf) {
+  const dv = mem.view;
+  dv.setUint32(ptr, (buf?.ptr ?? 0) >>> 0, true);
+  dv.setUint32(ptr + 4, (buf?.cap ?? 0) >>> 0, true);
+  dv.setUint32(ptr + 8, (buf?.len ?? 0) >>> 0, true);
+  dv.setUint32(ptr + 12, (buf?.align ?? 1) >>> 0, true);
+}
+function _readCallerBufEnv(mem, ptr) {
+  const dv = mem.view;
+  return {
+    ptr: dv.getUint32(ptr, true),
+    cap: dv.getUint32(ptr + 4, true),
+    len: dv.getUint32(ptr + 8, true),
+    align: dv.getUint32(ptr + 12, true),
+  };
+}
+function _writeOwnedBufEnv(mem, ptr, buf) {
+  const dv = mem.view;
+  const flags = buf?.flags !== undefined ? (buf.flags >>> 0) : (buf?.freed ? 1 : 0);
+  dv.setUint32(ptr, (buf?.ptr ?? 0) >>> 0, true);
+  dv.setUint32(ptr + 4, (buf?.len ?? 0) >>> 0, true);
+  dv.setUint32(ptr + 8, (buf?.cap ?? 0) >>> 0, true);
+  dv.setUint32(ptr + 12, (buf?.align ?? 1) >>> 0, true);
+  dv.setUint32(ptr + 16, flags, true);
+  dv.setUint32(ptr + 20, 0, true);
+  dv.setBigUint64(ptr + 24, BigInt(buf?.ownerId ?? 0), true);
+  dv.setUint32(ptr + 32, (buf?.vtable ?? 0) >>> 0, true);
+  dv.setUint32(ptr + 36, (buf?.ctx ?? 0) >>> 0, true);
+}
+function _readOwnedBufEnv(mem, ptr) {
+  const dv = mem.view;
+  const flags = dv.getUint32(ptr + 16, true);
+  return {
+    ptr: dv.getUint32(ptr, true),
+    len: dv.getUint32(ptr + 4, true),
+    cap: dv.getUint32(ptr + 8, true),
+    align: dv.getUint32(ptr + 12, true),
+    flags,
+    ownerId: dv.getBigUint64(ptr + 24, true),
+    freed: (flags & 1) !== 0,
+    vtable: dv.getUint32(ptr + 32, true),
+    ctx: dv.getUint32(ptr + 36, true),
+  };
+}
+function _writeAbiErrorEnv(mem, ptr, err, scratch = null) {
+  const msg = typeof err?.message === "string" && err.message.length > 0 ? err.message : "";
+  let msgPtr = 0;
+  let msgLen = 0;
+  if (msg.length > 0) {
+    if (!scratch) throw new TypeError("AbiError.message requires a scratch allocator");
+    const encoded = _textEncoder.encode(msg);
+    msgLen = encoded.byteLength;
+    msgPtr = mem.slabAlloc(msgLen, 1);
+    scratch.push([msgPtr, msgLen, 1]);
+    mem.writeBytes(msgPtr, encoded);
+  }
+  const dv = mem.view;
+  dv.setInt32(ptr, err?.code ?? 0, true);
+  dv.setInt32(ptr + 4, err?.trapCode ?? 0, true);
+  dv.setUint32(ptr + 8, (err?.domain ?? 0) >>> 0, true);
+  dv.setUint32(ptr + 12, 0, true);
+  dv.setBigUint64(ptr + 16, BigInt(err?.requiredLen ?? 0), true);
+  dv.setUint32(ptr + 24, msgPtr >>> 0, true);
+  dv.setUint32(ptr + 28, msgLen >>> 0, true);
+}
+function _readAbiErrorEnv(mem, ptr) {
+  const dv = mem.view;
+  const msgPtr = dv.getUint32(ptr + 24, true);
+  const msgLen = dv.getUint32(ptr + 28, true);
+  let message = "";
+  if (msgPtr !== 0 && msgLen > 0) {
+    mem.checkRange(msgPtr, msgLen);
+    message = _utf8Decoder.decode(new Uint8Array(mem.buffer, msgPtr, msgLen));
+  }
+  return {
+    code: dv.getInt32(ptr, true),
+    trapCode: dv.getInt32(ptr + 4, true),
+    domain: dv.getUint32(ptr + 8, true),
+    requiredLen: dv.getBigUint64(ptr + 16, true),
+    message,
+  };
+}
+"#);
     if slime && module.functions.iter().any(|f| matches!(f.ret, AbiType::Str)) {
         out.push_str(r#"const _textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function _readStr(mem, header) {
@@ -334,24 +586,30 @@ function _readStr(mem, header) {
         let _ = writeln!(out);
     }
 
-    // Emit opaque handle classes with idempotent dispose() and use-after-dispose checks.
+    // Emit opaque handle classes with idempotent dispose(), FinalizationRegistry backup,
+    // and use-after-dispose checks.
     for h in &module.handles {
         let _ = writeln!(out, "export class {} {{", h.name);
         let _ = writeln!(out, "  #id;");
         let _ = writeln!(out, "  #destroy;");
-        let _ = writeln!(out, "  #disposed = false;");
+        let _ = writeln!(out, "  #state;");
+        let _ = writeln!(out, "  #owner = _activeThreadOwner;");
         let _ = writeln!(out, "  constructor(id, destroy) {{");
         let _ = writeln!(out, "    this.#id = id >>> 0;");
         let _ = writeln!(out, "    this.#destroy = destroy;");
+        let _ = writeln!(out, "    this.#state = {{ disposed: false }};");
+        let _ = writeln!(out, "    if (_handleFinalizers) _handleFinalizers.register(this, {{ id: this.#id, destroy, state: this.#state }}, this);");
         let _ = writeln!(out, "  }}");
         let _ = writeln!(out, "  get id() {{");
-        let _ = writeln!(out, "    if (this.#disposed) throw new Error(\"{} handle used after dispose\");", h.name);
+        let _ = writeln!(out, "    checkThreadAffinity(this.#owner);");
+        let _ = writeln!(out, "    if (this.#state.disposed) throw new Error(\"{} handle used after dispose\");", h.name);
         let _ = writeln!(out, "    return this.#id;");
         let _ = writeln!(out, "  }}");
-        let _ = writeln!(out, "  get disposed() {{ return this.#disposed; }}");
+        let _ = writeln!(out, "  get disposed() {{ return this.#state.disposed; }}");
         let _ = writeln!(out, "  dispose() {{");
-        let _ = writeln!(out, "    if (this.#disposed) return;");
-        let _ = writeln!(out, "    this.#disposed = true;");
+        let _ = writeln!(out, "    if (this.#state.disposed) return;");
+        let _ = writeln!(out, "    this.#state.disposed = true;");
+        let _ = writeln!(out, "    if (_handleFinalizers) _handleFinalizers.unregister(this);");
         let _ = writeln!(out, "    if (typeof this.#destroy === \"function\") this.#destroy(this.#id);");
         let _ = writeln!(out, "  }}");
         let _ = writeln!(out, "  [_DISPOSE]() {{ this.dispose(); }}");
@@ -573,6 +831,7 @@ function _read_{m}(mem, ptr, handles) {{
     );
     let _ = writeln!(out, "  const host = await loadSlimeWasm(source, options);");
     let _ = writeln!(out, "  const {{ exports, memory: mem }} = host;");
+    let _ = writeln!(out, "  const _callbacks = new _CallbackTable();");
     // Slime returns the actual record by sret. The JS handle owns that storage
     // until disposal and may only be borrowed by this particular instance.
     if slime && !module.handles.is_empty() {
@@ -613,6 +872,7 @@ function _read_{m}(mem, ptr, handles) {{
     let _ = writeln!(out, "    rawBytes: host.rawBytes,");
     let _ = writeln!(out, "    exports,");
     let _ = writeln!(out, "    memory: mem,");
+    let _ = writeln!(out, "    callbacks: {{ invoke: (id, ...args) => _callbacks.invoke(id, ...args), drop: (id) => _callbacks.drop(id) }},");
     let _ = writeln!(out, "    measure: (level = 9) => host.measure(level),");
     let _ = writeln!(out, "    mountWebGPU: (canvas, gpuOpts) => host.mountWebGPU(canvas, gpuOpts),");
 
@@ -656,6 +916,7 @@ function _read_{m}(mem, ptr, handles) {{
 
         let _ = writeln!(out, "      if (!mem) throw new SlimeTrapError(SLIME_TRAP.OOM, \"WASM module exports no linear memory\");");
         let _ = writeln!(out, "      const _scratch = [];");
+        let _ = writeln!(out, "      const _cbDrops = [];");
         let _ = writeln!(out, "      try {{");
 
         let mut taken = Vec::new();
@@ -716,31 +977,54 @@ function _read_{m}(mem, ptr, handles) {{
                     let el = layout_of(elem)?;
                     let _ = writeln!(out, "        const _len{pi} = {}.length;", p.name);
                     let _ = writeln!(out, "        let _ptr{pi} = 0;");
+                    if typed_array_ctor(elem).is_some() {
+                        let _ = writeln!(out, "        let _copied{pi} = false;");
+                    }
                     let _ = writeln!(out, "        if (_len{pi} > 0) {{");
-                    let _ = writeln!(out, "          const _bytes{pi} = _len{pi} * {};", el.size);
-                    let _ = writeln!(
-                        out,
-                        "          _ptr{pi} = mem.slabAlloc(_bytes{pi}, {});",
-                        el.align.max(1)
-                    );
-                    let _ = writeln!(
-                        out,
-                        "          _scratch.push([_ptr{pi}, _bytes{pi}, {}]);",
-                        el.align.max(1)
-                    );
                     if let Some(ta) = typed_array_ctor(elem) {
-                        let _ = writeln!(out, "          if ({} instanceof {ta}) {{", p.name);
                         let _ = writeln!(
                             out,
-                            "            new Uint8Array(mem.buffer, _ptr{pi}, _bytes{pi}).set(new Uint8Array({}.buffer, {}.byteOffset, _bytes{pi}));",
+                            "          if ({} instanceof {ta} && {}.buffer === mem.buffer && ({}.byteOffset % {}) === 0) {{",
+                            p.name, p.name, p.name, el.align.max(1)
+                        );
+                        let _ = writeln!(out, "            _ptr{pi} = {}.byteOffset;", p.name);
+                        let _ = writeln!(out, "          }} else {{");
+                        let _ = writeln!(out, "            const _bytes{pi} = _len{pi} * {};", el.size);
+                        let _ = writeln!(
+                            out,
+                            "            _ptr{pi} = mem.slabAlloc(_bytes{pi}, {});",
+                            el.align.max(1)
+                        );
+                        let _ = writeln!(
+                            out,
+                            "            _scratch.push([_ptr{pi}, _bytes{pi}, {}]);",
+                            el.align.max(1)
+                        );
+                        let _ = writeln!(out, "            _copied{pi} = true;");
+                        let _ = writeln!(out, "            if ({} instanceof {ta}) {{", p.name);
+                        let _ = writeln!(
+                            out,
+                            "              new Uint8Array(mem.buffer, _ptr{pi}, _bytes{pi}).set(new Uint8Array({}.buffer, {}.byteOffset, _bytes{pi}));",
                             p.name, p.name
                         );
-                        let _ = writeln!(out, "          }} else {{");
-                        let _ = writeln!(out, "            const dv = mem.view;");
+                        let _ = writeln!(out, "            }} else {{");
+                        let _ = writeln!(out, "              const dv = mem.view;");
                         let wexpr = emit_write_expr(module, elem, &format!("_ptr{pi} + _i * {}", el.size), &format!("{}[_i]", p.name), options.target)?;
-                        let _ = writeln!(out, "            for (let _i = 0; _i < _len{pi}; _i++) {{ {wexpr}; }}");
+                        let _ = writeln!(out, "              for (let _i = 0; _i < _len{pi}; _i++) {{ {wexpr}; }}");
+                        let _ = writeln!(out, "            }}");
                         let _ = writeln!(out, "          }}");
                     } else {
+                        let _ = writeln!(out, "          const _bytes{pi} = _len{pi} * {};", el.size);
+                        let _ = writeln!(
+                            out,
+                            "          _ptr{pi} = mem.slabAlloc(_bytes{pi}, {});",
+                            el.align.max(1)
+                        );
+                        let _ = writeln!(
+                            out,
+                            "          _scratch.push([_ptr{pi}, _bytes{pi}, {}]);",
+                            el.align.max(1)
+                        );
                         let _ = writeln!(out, "          const dv = mem.view;");
                         let wexpr = emit_write_expr(module, elem, &format!("_ptr{pi} + _i * {}", el.size), &format!("{}[_i]", p.name), options.target)?;
                         let _ = writeln!(out, "          for (let _i = 0; _i < _len{pi}; _i++) {{ {wexpr}; }}");
@@ -759,8 +1043,8 @@ function _read_{m}(mem, ptr, handles) {{
 
                     if *mutable {
                         let mut wb = String::new();
-                        let _ = writeln!(wb, "        if (_len{pi} > 0) {{");
                         if let Some(ta) = typed_array_ctor(elem) {
+                            let _ = writeln!(wb, "        if (_copied{pi} && _len{pi} > 0) {{");
                             let _ = writeln!(wb, "          if ({} instanceof {ta}) {{", p.name);
                             let _ = writeln!(
                                 wb,
@@ -773,6 +1057,7 @@ function _read_{m}(mem, ptr, handles) {{
                             let _ = writeln!(wb, "            for (let _i = 0; _i < _len{pi}; _i++) {{ {}[_i] = {rexpr}; }}", p.name);
                             let _ = writeln!(wb, "          }}");
                         } else {
+                            let _ = writeln!(wb, "        if (_len{pi} > 0) {{");
                             let _ = writeln!(wb, "          const dv = mem.view;");
                             let rexpr = emit_read_expr(module, elem, &format!("_ptr{pi} + _i * {}", el.size), options.target)?;
                             let _ = writeln!(wb, "          for (let _i = 0; _i < _len{pi}; _i++) {{ {}[_i] = {rexpr}; }}", p.name);
@@ -795,20 +1080,21 @@ function _read_{m}(mem, ptr, handles) {{
                 }
                 t if t.is_indirect_wasm() || mode(pi) != Passing::Value => {
                     let pl = layout_of(t)?;
-                    let _ = writeln!(
-                        out,
-                        "        const _p{pi} = mem.slabAlloc({}, {});",
-                        pl.size.max(1),
-                        pl.align.max(1)
-                    );
-                    let _ = writeln!(
-                        out,
-                        "        _scratch.push([_p{pi}, {}, {}]);",
-                        pl.size.max(1),
-                        pl.align.max(1)
-                    );
-                    let wexpr = emit_write_expr(module, t, &format!("_p{pi}"), &p.name, options.target)?;
-                    let _ = writeln!(out, "        {{ const dv = mem.view; {wexpr}; }}");
+                    let _ = writeln!(out, "        const _p{pi} = mem.slabAlloc({}, {});", pl.size.max(1), pl.align.max(1));
+                    let _ = writeln!(out, "        _scratch.push([_p{pi}, {}, {}]);", pl.size.max(1), pl.align.max(1));
+                    if matches!(t, AbiType::Callback { .. }) {
+                        let wexpr = emit_write_expr(module, t, &format!("_p{pi}"), &p.name, options.target)?;
+                        let _ = writeln!(out, "        const _cbId{pi} = {wexpr};");
+                        let _ = writeln!(out, "        if (_cbId{pi} !== 0) _cbDrops.push(_cbId{pi});");
+                    } else if matches!(t, AbiType::AsyncCompletion { .. }) {
+                        let wexpr = emit_write_expr(module, t, &format!("_p{pi}"), &p.name, options.target)?;
+                        let _ = writeln!(out, "        {wexpr};");
+                    } else if matches!(t, AbiType::AbiError) {
+                        let _ = writeln!(out, "        _writeAbiErrorEnv(mem, _p{pi}, {}, _scratch);", p.name);
+                    } else {
+                        let wexpr = emit_write_expr(module, t, &format!("_p{pi}"), &p.name, options.target)?;
+                        let _ = writeln!(out, "        {{ const dv = mem.view; {wexpr}; }}");
+                    }
                     if slime && mode(pi) == Passing::Value {
                         let mut lanes = Vec::new();
                         slime_wasm::lanes(module, t, 0, &mut lanes);
@@ -875,6 +1161,7 @@ function _read_{m}(mem, ptr, handles) {{
             let _ = writeln!(out, "        {ret_stmt}");
         }
         let _ = writeln!(out, "      }} finally {{");
+        let _ = writeln!(out, "        for (let _c = _cbDrops.length - 1; _c >= 0; _c--) _callbacks.drop(_cbDrops[_c]);");
         for name in &taken {
             let _ = writeln!(out, "        if (_live.get({name})?.taken) {name}.dispose();");
         }
@@ -916,6 +1203,7 @@ fn unmarshal_scalar_ret(call: &str, ty: &AbiType, module: &ExportModule) -> Stri
         AbiType::U8 | AbiType::U16 | AbiType::U32 | AbiType::Usize => {
             format!("return ({call}) >>> 0;")
         }
+        AbiType::U64 => format!("return BigInt.asUintN(64, {call});"),
         AbiType::Handle(id) => {
             let hname = &module.handles[id.0].name;
             format!("return handles.{hname}(({call}) >>> 0);")
@@ -982,14 +1270,20 @@ fn emit_write_expr(
                 detail: format!("nested fat pointer {ty:?} inside indirect aggregate"),
             });
         }
-        AbiType::Callback { .. }
-        | AbiType::AsyncCompletion { .. }
-        | AbiType::CallerBuffer
-        | AbiType::OwnedBuffer
-        | AbiType::AbiError => {
-            return Err(AbiError::InvalidSliceElement {
-                detail: format!("ABI v1 boundary envelope {ty:?} is not yet supported in JS wrappers"),
-            });
+        AbiType::Callback { .. } => {
+            format!("_writeCallbackEnv(mem, {ptr_expr}, {val_expr}, _callbacks)")
+        }
+        AbiType::AsyncCompletion { .. } => {
+            format!("_writeCompletionEnv(mem, {ptr_expr}, {val_expr}, _callbacks)")
+        }
+        AbiType::CallerBuffer => {
+            format!("_writeCallerBufEnv(mem, {ptr_expr}, {val_expr})")
+        }
+        AbiType::OwnedBuffer => {
+            format!("_writeOwnedBufEnv(mem, {ptr_expr}, {val_expr})")
+        }
+        AbiType::AbiError => {
+            format!("_writeAbiErrorEnv(mem, {ptr_expr}, {val_expr})")
         }
     })
 }
@@ -1041,14 +1335,17 @@ fn emit_read_expr(
                 detail: format!("nested fat pointer {ty:?} inside indirect aggregate"),
             });
         }
-        AbiType::Callback { .. }
-        | AbiType::AsyncCompletion { .. }
-        | AbiType::CallerBuffer
-        | AbiType::OwnedBuffer
-        | AbiType::AbiError => {
-            return Err(AbiError::InvalidSliceElement {
-                detail: format!("ABI v1 boundary envelope {ty:?} is not yet supported in JS wrappers"),
-            });
+        AbiType::CallerBuffer => {
+            format!("_readCallerBufEnv(mem, {ptr_expr})")
+        }
+        AbiType::AbiError => {
+            format!("_readAbiErrorEnv(mem, {ptr_expr})")
+        }
+        AbiType::OwnedBuffer => {
+            format!("_readOwnedBufEnv(mem, {ptr_expr})")
+        }
+        AbiType::Callback { .. } | AbiType::AsyncCompletion { .. } => {
+            format!("({{ ptr: dv.getUint32({ptr_expr}, true) }})")
         }
     })
 }

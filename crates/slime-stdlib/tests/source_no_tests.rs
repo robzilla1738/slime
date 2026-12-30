@@ -9,7 +9,7 @@ use slime_syntax::{parse_with_edition, Edition};
 
 #[test]
 fn source_no_tests_preserves_ast_bytes_and_spans_for_all_std_modules() {
-    assert_eq!(ALL_MODULES.len(), 54, "expected 54 std modules");
+    assert_eq!(ALL_MODULES.len(), 55, "expected 55 std modules");
 
     for module in ALL_MODULES {
         let mut prev_end = 0u32;

@@ -189,6 +189,8 @@ pub const ZIP_SLIME: &str = include_str!("../../../std/zip.slime");
 pub const ARROW_SLIME: &str = include_str!("../../../std/arrow.slime");
 /// Layer 2 streaming Apache Parquet binary reader and writer.
 pub const PARQUET_SLIME: &str = include_str!("../../../std/parquet.slime");
+/// Layer 1 freestanding `@no_alloc` arbitrary-lane-count SIMD vectors, masks, and shuffles.
+pub const SIMD_SLIME: &str = include_str!("../../../std/simd.slime");
 
 include!(concat!(env!("OUT_DIR"), "/test_ranges.rs"));
 
@@ -625,6 +627,14 @@ pub const ALL_MODULES: &[StdModule] = &[
         edition: Edition::V04,
         source: PARQUET_SLIME,
         test_ranges: PARQUET_TEST_RANGES,
+    },
+    StdModule {
+        name: "simd",
+        path: "std/simd.slime",
+        layer: StdLayer::Freestanding,
+        edition: Edition::V04,
+        source: SIMD_SLIME,
+        test_ranges: SIMD_TEST_RANGES,
     },
 ];
 

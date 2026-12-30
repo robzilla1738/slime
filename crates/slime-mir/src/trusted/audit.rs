@@ -43,6 +43,7 @@ pub struct TrustedAuditReport {
     pub dependency_count: usize,
     pub trusted_primitives: Vec<TrustedAuditEntry>,
     pub unregistered_externs: Vec<String>,
+    pub declassifications: Vec<String>,
 }
 
 impl TrustedAuditReport {
@@ -56,6 +57,11 @@ impl TrustedAuditReport {
 
     pub fn with_warning(mut self, warning: String) -> Self {
         self.analysis_warning = Some(warning);
+        self
+    }
+
+    pub fn with_declassifications(mut self, declassifications: Vec<String>) -> Self {
+        self.declassifications = declassifications;
         self
     }
 }
@@ -130,6 +136,7 @@ pub fn audit_from_symbols(
         dependency_count: matched.len(),
         trusted_primitives: matched,
         unregistered_externs: unknown.into_iter().collect(),
+        declassifications: Vec::new(),
     })
 }
 
@@ -595,6 +602,16 @@ pub fn format_trusted_human(report: &TrustedAuditReport) -> String {
             entry.reasons.join("; ")
         );
     }
+    if !report.declassifications.is_empty() {
+        let _ = writeln!(
+            out,
+            "Secret declassifications ({}):",
+            report.declassifications.len()
+        );
+        for site in &report.declassifications {
+            let _ = writeln!(out, "  [declassify] {site}");
+        }
+    }
     if !report.unregistered_externs.is_empty() {
         let _ = writeln!(
             out,
@@ -660,6 +677,14 @@ pub fn format_trusted_json(report: &TrustedAuditReport) -> String {
             out.push_str(", ");
         }
         let _ = write!(out, "\"{}\"", json_escape(u));
+    }
+    out.push_str("],\n");
+    out.push_str("  \"declassifications\": [");
+    for (i, d) in report.declassifications.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "\"{}\"", json_escape(d));
     }
     out.push_str("]\n}\n");
     out

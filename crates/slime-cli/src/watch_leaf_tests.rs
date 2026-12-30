@@ -70,6 +70,8 @@ fn comment_then_leaf_matches_rebuilt_mir_and_locations() {
         report: CheckReport::Package(crate::commands::PackageCheck::new(&pkg)),
         package: Some(pkg.mir),
         overlay: None,
+        watch_db: None,
+        watch_fallback: None,
     };
     for (prefix, price) in [
         ("", 2),
@@ -140,6 +142,8 @@ fn plain_check_discards_superseded_diagnostics_before_printing() {
             report: CheckReport::File(text),
             calls: Default::default(),
             overlay: None,
+            watch_db: None,
+            watch_fallback: None,
         })
     };
     run(

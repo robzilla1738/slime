@@ -7,7 +7,7 @@
  *
  * Build:
  *   cc -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -fno-fast-math \
- *      -Iruntime/gpu-tests runtime/gpu-tests/exhaustive_vulkan.c -lvulkan -lm \
+ *      -Iruntime/tests/gpu runtime/tests/gpu/exhaustive_vulkan.c -lvulkan -lm \
  *      -o target/m01_exhaustive_vulkan
  */
 #define _POSIX_C_SOURCE 200809L
