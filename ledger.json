@@ -450,7 +450,7 @@
    "agent": "l06-builder",
    "branch": "v0.1.0/work/L06-make-resource-effects-composable",
    "since": "2026-12-30T09:50:59Z",
-   "until": "2026-12-30T22:34:09Z",
+   "until": "2026-12-30T22:34:32Z",
    "writes": [
     "contracts/v007_ops.toml",
     "crates/slime-check/src/calls/mod.rs",
@@ -473,6 +473,7 @@
     "crates/slime-lower/src/calls/specialize.rs",
     "crates/slime-lower/src/core/bodies.rs",
     "crates/slime-lower/src/fixed_clock.rs",
+    "crates/slime-lower/src/lib.rs",
     "crates/slime-mir/src/lib.rs",
     "crates/slime-mir/src/ops/function.rs",
     "crates/slime-mir/src/passes/no_alloc/mod.rs",
