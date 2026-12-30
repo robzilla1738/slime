@@ -229,3 +229,26 @@ git diff --check origin/v0.1.0/integration
 - `c05_closure_regressions`: **4 passed; 0 failed** (`26.15s` serial; `split_cents` uses `cfg.smt.timeout_ms = 20_000` on `Z3 4.8.12`, plus ghost assertions, ring overflow boundary, `probe_dist0` evaluator + mutated `erase_index` non-proof).
 - Emitted `control_fail_binary_search_dup_bug.slime` replay: `FAILED (0.17 ms): AssertFailed: assertion failed` (exit 1).
 - Static checks: zero Rust `unsafe`, zero Rust `.unwrap()`, zero `SLIME_PERF_OVERRIDE`, zero local home-directory paths.
+
+### Closure Wave 1 — Round 2 Fixes (Addressing `#1337`)
+
+1. **P0 `smt_int.rs` Euclidean `div`/`mod` guard & vacuity axioms:** Guarded injected paired `div`/`mod` Euclidean identities with `(and (>= {ae} 0) (> {be} 0))` (exact for truncated-toward-zero `/` and `%`, never contradicting negative divisors or dividends; previously `(distinct {be} 0)` made `a < b` globally `unsat`). Saved `orig_qf_axioms` before injection and passed `&orig_qf_axioms` to the `qf_vac` fallback so injected lemmas can never fake vacuity.
+2. **P2 `eval.rs` wrapping ghost assertions:** Updated `ContractRenderCtx::render_expr` to emit `({l}).wrapping_add({r})`, `({l}).wrapping_sub({r})`, and `({l}).wrapping_mul({r})` instead of trapping `+`/`-`/`*`.
+3. **Contention per-VC cap (`smt_int.rs`):** Raised `verify_vcs_individually` per-VC caps (main QF/full and deferred `pending_sum_ovf` QF/full) from `budget.min(3_000)` to `budget.min(6_000)` (still strictly bounded by remaining `rem_ms()`).
+4. **Regression tests (`crates/slime-verify/tests/c05_closure_regressions.rs`):** Added `round1_review_regressions_divmod_soundness_and_wrapping_ghost_emit` covering `unsound_split_p0` (`a < b`, `d = a - b`, paired `div`/`mod`, false `out.len() == 999999usize`), `signed_divmod_neg` (`a == -5i64 && b == -2i64`), and `wrap_bug` (`wrapping_add`/`wrapping_sub`/`wrapping_mul` assertion text).
+
+Verification on Linux x86-64 (`bx_ysp6rzbp`, `Ubuntu 24.04`, `rustc 1.101.0`, **`Z3 version 4.8.12 - 64 bit`**; zero local Mac builds per `#840`):
+
+```sh
+cargo test --locked --offline -p slime-verify -- --test-threads=1
+cargo clippy --locked --offline -p slime-verify --all-targets -- -D warnings
+cargo build --locked --offline --release -p slime-verify
+target/release/slime test <emitted_wrap_bug_test>
+```
+
+- `c05_closure_regressions`: **5 passed; 0 failed** (`30.69s`, incl. `split_cents`, `ring_overflow_boundary`, and `round1_review_regressions_divmod_soundness_and_wrapping_ghost_emit`).
+- `c05_review_adversarial`: **13 passed; 0 failed** (`0.44s`).
+- `c05_verification_suite`: **5 passed; 0 failed** (`24.89s`).
+- `cargo clippy --locked --offline -p slime-verify --all-targets -- -D warnings`: **0 warnings**.
+- `cargo build --locked --offline --release -p slime-verify`: **succeeded** (`26.53s`).
+- Live `slime test` on emitted `wrap_bug` (`arg_a = 0u64`): emitted `assert ((_out) == ((arg_a).wrapping_add(1u64)))` -> `FAILED (9.94 ms): AssertFailed: assertion failed` (exit 1). Workspace `clippy` and `check_docs_codeblocks.sh` (`95/95`) are unchanged from Round 1 `1d629028` because Round 2 modifies only `crates/slime-verify` and this README. (Both Boat sandboxes were deleted per `#1347` after `task-818` completed, so the optional standalone `u64::MAX` shell replay was not run.)

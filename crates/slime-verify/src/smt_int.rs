@@ -401,12 +401,16 @@ fn verify_vcs_individually(
             mods.push((name, a_e, b_e));
         }
     }
+    // Keep the unmutated QF axioms for vacuity checking; only inject Euclidean identities
+    // guarded by `ae >= 0 && be > 0` (exact for truncated-toward-zero div/mod without ever
+    // contradicting negative divisors or negative dividends).
+    let orig_qf_axioms = qf_axioms.clone();
     let mut replaced_divmod: BTreeSet<String> = BTreeSet::new();
     for (qn, ae, be) in &divs {
         for (rn, ae2, be2) in &mods {
             if ae == ae2 && be == be2 {
                 qf_axioms.push(format!(
-                    "(=> (distinct {be} 0) (and (= {ae} (+ (* {be} {qn}) {rn})) (>= {rn} 0) (< {rn} {be})))"
+                    "(=> (and (>= {ae} 0) (> {be} 0)) (and (= {ae} (+ (* {be} {qn}) {rn})) (>= {rn} 0) (< {rn} {be})))"
                 ));
                 replaced_divmod.insert(qn.clone());
                 replaced_divmod.insert(rn.clone());
@@ -414,7 +418,7 @@ fn verify_vcs_individually(
         }
     }
     // Dropping `(div ...)`/`(mod ...)` once the equivalent Euclidean identity is asserted
-    // eliminates Z3 4.8.12 nonlinear `div`/`mod` timeouts (strictly weaker if divisor is 0).
+    // eliminates Z3 4.8.12 nonlinear `div`/`mod` timeouts (strictly weaker outside `ae >= 0, be > 0`).
     let qf_axioms_clean: Vec<String> = qf_axioms
         .iter()
         .filter(|a| {
@@ -462,7 +466,7 @@ fn verify_vcs_individually(
                 && !weak_form.contains("exists")
             {
                 let qf_script = render_custom(&qf_decls, &qf_axioms_clean, &qf_pres, &weak_form);
-                if matches!(run_z3_raw(z3_path, &qf_script, budget.min(3_000)), Z3RawStatus::Unsat) {
+                if matches!(run_z3_raw(z3_path, &qf_script, budget.min(6_000)), Z3RawStatus::Unsat) {
                     continue;
                 }
             }
@@ -476,7 +480,7 @@ fn verify_vcs_individually(
             });
         }
         let one_script = q.render(std::slice::from_ref(&q.vcs[idx]));
-        match run_z3_raw(z3_path, &one_script, b2.min(3_000)) {
+        match run_z3_raw(z3_path, &one_script, b2.min(6_000)) {
             Z3RawStatus::Unsat => {
                 if let Some((hyp, s_term, rhs)) = parse_imp_sum_eq(formula) {
                     proved_sum_eqs.insert((hyp, s_term, rhs));
@@ -503,7 +507,7 @@ fn verify_vcs_individually(
         }
         if let Some(weak_form) = weaken_imp_qf(&subst) {
             let qf_script = render_custom(&qf_decls, &qf_axioms_clean, &qf_pres, &weak_form);
-            if matches!(run_z3_raw(z3_path, &qf_script, budget.min(3_000)), Z3RawStatus::Unsat) {
+            if matches!(run_z3_raw(z3_path, &qf_script, budget.min(6_000)), Z3RawStatus::Unsat) {
                 continue;
             }
         }
@@ -515,7 +519,7 @@ fn verify_vcs_individually(
             });
         }
         let one_script = q.render(std::slice::from_ref(&q.vcs[idx]));
-        if !matches!(run_z3_raw(z3_path, &one_script, b2.min(3_000)), Z3RawStatus::Unsat) {
+        if !matches!(run_z3_raw(z3_path, &one_script, b2.min(6_000)), Z3RawStatus::Unsat) {
             return None;
         }
     }
@@ -544,8 +548,8 @@ fn verify_vcs_individually(
                 }) =>
             {
                 // Preconditions do not mention ghost functions or quantifiers;
-                // conservative loop/array/sum axioms cannot make satisfiable parameter preconditions unsat.
-                let qf_vac = render_custom_check(&qf_decls, &qf_axioms, &qf_pres);
+                // use unmutated original QF axioms so injected lemmas can never fake vacuity.
+                let qf_vac = render_custom_check(&qf_decls, &orig_qf_axioms, &qf_pres);
                 let b_qf = rem_ms().min(1_500);
                 if b_qf == 0 {
                     return Some(SmtOutcome::Timeout {

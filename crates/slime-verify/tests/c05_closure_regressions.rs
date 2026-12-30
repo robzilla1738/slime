@@ -355,3 +355,76 @@ fn f(slots: [(u32, u32, u32)], pos: usize) -> usize
         "mutated erase_index missing slots[hole].0 = 0 must NOT prove, got {rep:?}"
     );
 }
+
+#[test]
+fn round1_review_regressions_divmod_soundness_and_wrapping_ghost_emit() {
+    // 1. P0 regression: negative `a - b` in paired `div`/`mod` bindings must NEVER turn
+    // a satisfiable function with a false postcondition into `Proved` (vacuous or not).
+    let p0_src = "\
+fn unsound_split_p0(a: u64, b: u64, total: u64, people: u64) -> Vec<u64>
+    requires a < b && people > 0u64
+    ensures |out| out.len() == 999999usize
+{
+    let d = a - b
+    let q = total / d
+    let r = total % d
+    let mut out: Vec<u64> = Vec.new()
+    out.push(q + r)
+    out
+}
+";
+    let mut cfg = LadderConfig::default();
+    cfg.smt.timeout_ms = 20_000;
+    let p0_rep = verify_function_source(p0_src, "unsound_split_p0", None, None, &cfg)
+        .expect("lowers");
+    assert!(
+        !p0_rep.verdict.is_proved(),
+        "unsound_split_p0 must NEVER prove, got {p0_rep:?}"
+    );
+
+    // Signed negative divisor & negative dividend variants (exact Euclidean `0 <= r < b` is false).
+    let signed_src = "\
+fn signed_divmod_neg(a: i64, b: i64) -> i64
+    requires a == -5i64 && b == -2i64
+    ensures |out| out == 999i64
+{
+    let q = a / b
+    let r = a % b
+    q + r
+}
+";
+    let signed_rep = verify_function_source(signed_src, "signed_divmod_neg", None, None, &cfg)
+        .expect("lowers");
+    assert!(
+        !signed_rep.verdict.is_proved(),
+        "signed_divmod_neg must NEVER prove, got {signed_rep:?}"
+    );
+
+    // 2. P2 regression: wrapping ops in `PostconditionViolated` ghost assertions must emit
+    // `.wrapping_add/sub/mul(...)` instead of trapping `+`/`-`/`*`.
+    let wrap_src = "\
+fn wrap_bug(a: u64) -> u64
+    ensures |out| out == a.wrapping_add(1u64) && out == a.wrapping_sub(0u64) && out == a.wrapping_mul(1u64)
+{
+    a
+}
+";
+    let wrap_rep = verify_function_source(wrap_src, "wrap_bug", None, None, &cfg)
+        .expect("lowers");
+    match wrap_rep.verdict {
+        Verdict::Counterexample {
+            kind,
+            replay_confirmed,
+            emitted_test,
+            ..
+        } => {
+            assert_eq!(kind, FailureKind::PostconditionViolated);
+            assert!(replay_confirmed);
+            assert!(emitted_test.contains(".wrapping_add("), "{emitted_test}");
+            assert!(emitted_test.contains(".wrapping_sub("), "{emitted_test}");
+            assert!(emitted_test.contains(".wrapping_mul("), "{emitted_test}");
+            assert!(!emitted_test.contains(") + (1u64)"), "{emitted_test}");
+        }
+        other => panic!("expected PostconditionViolated Counterexample, got {other:?}"),
+    }
+}

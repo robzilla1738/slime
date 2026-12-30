@@ -2283,9 +2283,12 @@ impl<'a> ContractRenderCtx<'a> {
                 let r = self.render_expr(rhs, in_old)?;
                 Ok(match op {
                     VBinOp::Implies => format!("(!({l}) || ({r}))"),
-                    VBinOp::Add | VBinOp::WrappingAdd => format!("(({l}) + ({r}))"),
-                    VBinOp::Sub | VBinOp::WrappingSub => format!("(({l}) - ({r}))"),
-                    VBinOp::Mul | VBinOp::WrappingMul => format!("(({l}) * ({r}))"),
+                    VBinOp::Add => format!("(({l}) + ({r}))"),
+                    VBinOp::Sub => format!("(({l}) - ({r}))"),
+                    VBinOp::Mul => format!("(({l}) * ({r}))"),
+                    VBinOp::WrappingAdd => format!("({l}).wrapping_add({r})"),
+                    VBinOp::WrappingSub => format!("({l}).wrapping_sub({r})"),
+                    VBinOp::WrappingMul => format!("({l}).wrapping_mul({r})"),
                     VBinOp::Div => format!("(({l}) / ({r}))"),
                     VBinOp::Rem => format!("(({l}) % ({r}))"),
                     VBinOp::BitAnd => format!("(({l}) & ({r}))"),
