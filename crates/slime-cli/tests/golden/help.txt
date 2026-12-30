@@ -90,6 +90,13 @@ Commands:
   size --asset FILE|- [--budget-bytes N] [--gzip-budget-bytes N] [--json]
                                                  Measure complete files using portable level-9 gzip
   size <binary> --why [--source FILE] [--target native|web] [--json]
+  size <binary> --attribution [--source FILE] [--bundle-dir DIR] [--manifest FILE]
+                [--target native|web|component] [--opt size|speed] [--json]
+                                                 Reconcile all shipped bytes, paths, and tradeoffs
+  size <binary> --diff-causes OLD [--source FILE] [--old-source FILE]
+                [--bundle-dir DIR] [--old-bundle-dir DIR] [--markdown]
+                [--max-growth-bytes N] [--max-growth-pct P] [--json]
+                                                 Show PR size delta grouped by ownership cause
   inspect layout <file|pkg> --type NAME [--target native|web] [--json]
   query <file|pkg> explain-allocation [--fn NAME] [--offset N] [--json]
   inspect draw <file> [--json]                   Inspect SoA draw bindings & Naga shaders

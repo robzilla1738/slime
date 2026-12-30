@@ -1,0 +1,3843 @@
+{
+  "artifact": "/tmp/b05/extra/shop_nostrip/main",
+  "blake3": "882a68ad83f3d8c056264eee975f623f342159eb157972ac2e4def7945b7d861",
+  "build_only_bytes": 0,
+  "class_totals": {
+    "application": 67840,
+    "asset": 10676,
+    "container_overhead": 26886,
+    "debug_payload": 36496,
+    "dynamic_library": 0,
+    "font": 0,
+    "host_glue": 28,
+    "private_dependency": 6702,
+    "release_runtime": 18323,
+    "shader": 0,
+    "unassigned": 689
+  },
+  "companions": [],
+  "component_core_modules": 0,
+  "component_nested": 0,
+  "compression": {
+    "algorithm": "miniz_oxide-gzip-9",
+    "gzip_bytes": 74967,
+    "raw_bytes": 167640
+  },
+  "debug_sections": [
+    ".debug_abbrev",
+    ".debug_aranges",
+    ".debug_info",
+    ".debug_line",
+    ".debug_ranges",
+    ".debug_str",
+    ".strtab",
+    ".symtab"
+  ],
+  "debug_sidecar_bytes": 0,
+  "dynamic_libs": [
+    "libm.so.6",
+    "libsqlite3.so.0",
+    "libc.so.6",
+    "ld-linux-x86-64.so.2"
+  ],
+  "embedded_assets": [],
+  "first_run_download_bytes": 0,
+  "first_run_downloads": [],
+  "format": "elf",
+  "function_bytes": {
+    "_RINvMNtCs94eATGASGt5_4core3stre10split_oncecECsfsHANX8zjUj_9slime_net": 117,
+    "_RINvMNtCs94eATGASGt5_4core3stre5splitReECsfsHANX8zjUj_9slime_net": 86,
+    "_RINvMsx_NtNtCs94eATGASGt5_4core3str7patternNtB6_14TwoWaySearcher4nextNtB6_9MatchOnlyECsfsHANX8zjUj_9slime_net": 369,
+    "_RINvNtCs94eATGASGt5_4core3ptr9drop_glueNtNtCsfsHANX8zjUj_9slime_net5http112Http1RequestECsckD36cH1OyL_13slime_net_ffi": 30,
+    "_RINvNtCs94eATGASGt5_4core5slice20copy_from_slice_implhECsfsHANX8zjUj_9slime_net": 32,
+    "_RNvCs3G7pDRQHpOl_7___rustc17rust_begin_unwind": 7,
+    "_RNvCsckD36cH1OyL_13slime_net_ffi16try_bytes_to_vec": 132,
+    "_RNvMNtCs94eATGASGt5_4core3stre20eq_ignore_ascii_case": 251,
+    "_RNvMNtNtCs94eATGASGt5_4core4char7methodsc8to_digit": 32,
+    "_RNvMs0_NtCshFfFXSTVTi9_5alloc5allocNtB5_6Global18alloc_impl_runtime": 28,
+    "_RNvMs5_NtCshFfFXSTVTi9_5alloc7raw_vecNtB5_11RawVecInner11try_reserveCsfsHANX8zjUj_9slime_net": 26,
+    "_RNvMs6_NtCshFfFXSTVTi9_5alloc7raw_vecNtB5_11RawVecInner10deallocateCsfsHANX8zjUj_9slime_net": 69,
+    "_RNvMs7_NtCshFfFXSTVTi9_5alloc7raw_vecINtB5_6RawVecTReBN_EE8grow_oneCsfsHANX8zjUj_9slime_net": 38,
+    "_RNvMs8_NtCshFfFXSTVTi9_5alloc7raw_vecNtB5_11RawVecInner11finish_growCsfsHANX8zjUj_9slime_net": 188,
+    "_RNvMs8_NtCshFfFXSTVTi9_5alloc7raw_vecNtB5_11RawVecInner14grow_amortizedCsfsHANX8zjUj_9slime_net": 131,
+    "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VecTReBF_EE11try_reserveCsfsHANX8zjUj_9slime_net": 19,
+    "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VechE11try_reserveCsfsHANX8zjUj_9slime_net": 18,
+    "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VechE15append_elementsCsfsHANX8zjUj_9slime_net": 72,
+    "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VechE17try_reserve_exactCsfsHANX8zjUj_9slime_net": 113,
+    "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VechE7reserveCsfsHANX8zjUj_9slime_net": 49,
+    "_RNvMsf_NtNtCs94eATGASGt5_4core3str4iterINtB5_13SplitInternalcE4nextCsfsHANX8zjUj_9slime_net": 97,
+    "_RNvMsf_NtNtCs94eATGASGt5_4core3str4iterINtB5_13SplitInternalcE7get_endCsfsHANX8zjUj_9slime_net": 39,
+    "_RNvMsv_NtCs94eATGASGt5_4core3numj27from_ascii_bytes_radix_impl": 244,
+    "_RNvNtCs94eATGASGt5_4core3str16slice_error_fail": 9,
+    "_RNvNtCs94eATGASGt5_4core3str19slice_error_fail_rt": 345,
+    "_RNvNtCs94eATGASGt5_4core6option13unwrap_failed": 9,
+    "_RNvNtCs94eATGASGt5_4core9panicking18panic_bounds_check": 9,
+    "_RNvNtCs94eATGASGt5_4core9panicking18panic_nounwind_fmt": 9,
+    "_RNvNtCs94eATGASGt5_4core9panicking5panic": 9,
+    "_RNvNtCsfsHANX8zjUj_9slime_net5http114find_crlf_crlf": 133,
+    "_RNvNtCsfsHANX8zjUj_9slime_net5http114has_ctl_or_nul": 51,
+    "_RNvNtCsfsHANX8zjUj_9slime_net5http120is_valid_header_name": 38,
+    "_RNvNtCsfsHANX8zjUj_9slime_net5http120parse_strict_decimal": 77,
+    "_RNvNtCsfsHANX8zjUj_9slime_net5http123parse_transfer_encoding": 285,
+    "_RNvNtCsfsHANX8zjUj_9slime_net5http126decode_chunked_with_limits": 1308,
+    "_RNvNtCsfsHANX8zjUj_9slime_net5http18trim_ows": 177,
+    "_RNvNtCsfsHANX8zjUj_9slime_net5http19find_crlf": 77,
+    "_RNvNtCshFfFXSTVTi9_5alloc7raw_vec12handle_error": 19,
+    "_RNvNtNtCs94eATGASGt5_4core3str8converts9from_utf8": 503,
+    "_RNvNtNtCs94eATGASGt5_4core5slice5index16slice_index_fail": 9,
+    "_RNvNtNtCs94eATGASGt5_4core5slice6memchr6memchr": 233,
+    "_RNvNvNtCs94eATGASGt5_4core5slice20copy_from_slice_impl17len_mismatch_fail": 9,
+    "_RNvXs0_NtNtNtCs94eATGASGt5_4core4iter8adapters3mapINtB5_3MapINtNtNtBb_3str4iter5SplitcENvNtCsfsHANX8zjUj_9slime_net5http18trim_owsENtNtNtB9_6traits8iterator8Iterator4nextB1r_": 28,
+    "_RNvXs2_NtNtCshFfFXSTVTi9_5alloc3vec11spec_extendINtB7_3VechEINtB5_10SpecExtendRhINtNtNtCs94eATGASGt5_4core5slice4iter4IterhEE11spec_extendCsfsHANX8zjUj_9slime_net": 8,
+    "_RNvXs4_NtCshFfFXSTVTi9_5alloc7raw_vecINtB5_6RawVecTReBN_EENtNtNtCs94eATGASGt5_4core3ops4drop4Drop4dropCsfsHANX8zjUj_9slime_net": 11,
+    "_RNvXs4_NtCshFfFXSTVTi9_5alloc7raw_vecINtB5_6RawVechENtNtNtCs94eATGASGt5_4core3ops4drop4Drop4dropCsfsHANX8zjUj_9slime_net": 11,
+    "_RNvXs5_NtNtCs94eATGASGt5_4core5slice5indexINtNtNtB9_3ops5range9RangeFromjEINtB5_10SliceIndexShE5indexCsfsHANX8zjUj_9slime_net": 27,
+    "_RNvXsY_NtNtCs94eATGASGt5_4core3str4iterINtB5_5SplitReENtNtNtNtB9_4iter6traits8iterator8Iterator4nextCsfsHANX8zjUj_9slime_net": 598,
+    "_RNvXs_NtNtCs94eATGASGt5_4core3str6traitseNtNtB8_3cmp9PartialEq2eq": 34,
+    "_RNvXs_NtNtCs94eATGASGt5_4core3str7patternNtB4_12CharSearcherNtB4_8Searcher10next_match": 197,
+    "__slime_cgu___push_u64_dec_mono_0": 341,
+    "__slime_cgu___slime_alloc": 37,
+    "__slime_cgu___slime_chk_slice_1_1": 30,
+    "__slime_cgu___slime_chk_slice_4_4": 54,
+    "__slime_cgu___slime_eprintln_raw": 92,
+    "__slime_cgu___slime_free": 10,
+    "__slime_cgu___slime_print_nl": 17,
+    "__slime_cgu___slime_print_raw": 71,
+    "__slime_cgu___slime_print_u64": 121,
+    "__slime_cgu___slime_tbl0_handle_at": 11,
+    "__slime_cgu___slime_tbl0_insert": 61,
+    "__slime_cgu___slime_tbl0_new": 78,
+    "__slime_cgu___slime_tbl0_reserve": 211,
+    "__slime_cgu___slime_tbl0_write_at": 9,
+    "__slime_cgu___slime_trap_report": 20,
+    "__slime_cgu_apply_checkout_in_tx": 7939,
+    "__slime_cgu_ascii_eq_slice": 195,
+    "__slime_cgu_client_disconnected": 72,
+    "__slime_cgu_count_receipts": 161,
+    "__slime_cgu_decode_utf8_strict": 1330,
+    "__slime_cgu_err_reply": 526,
+    "__slime_cgu_exec_sql": 72,
+    "__slime_cgu_execute_checkout": 1581,
+    "__slime_cgu_init_schema": 191,
+    "__slime_cgu_is_ws": 24,
+    "__slime_cgu_log_event": 1536,
+    "__slime_cgu_metrics_json": 1648,
+    "__slime_cgu_parse_cli": 7768,
+    "__slime_cgu_parse_order_path_id": 197,
+    "__slime_cgu_parse_order_strict": 1280,
+    "__slime_cgu_parse_timeout_ns": 275,
+    "__slime_cgu_parse_u32_str": 110,
+    "__slime_cgu_pause_at": 658,
+    "__slime_cgu_prepare_checkout": 231,
+    "__slime_cgu_push_i64_dec": 89,
+    "__slime_cgu_query_order_reply": 1862,
+    "__slime_cgu_query_state_reply": 1801,
+    "__slime_cgu_read_and_handle_conn": 5549,
+    "__slime_cgu_receipt_json": 1778,
+    "__slime_cgu_route_request": 5358,
+    "__slime_cgu_send_http_reply": 1008,
+    "__slime_cgu_serve": 1861,
+    "__slime_cgu_std__http__deadline_after_ms_sat": 41,
+    "__slime_cgu_std__http__has_header_ci": 529,
+    "__slime_cgu_std__http__is_tchar": 51,
+    "__slime_cgu_std__http__map_net_err": 47,
+    "__slime_cgu_std__http__ms_to_ns_sat": 32,
+    "__slime_cgu_std__http__push_u64_dec": 930,
+    "__slime_cgu_std__http__to_lower_ascii": 13,
+    "__slime_cgu_std__http__validate_extra_headers_str": 500,
+    "__slime_cgu_std__http__write_all_tcp": 213,
+    "__slime_cgu_str_to_bytes": 269,
+    "__slime_trap": 9,
+    "__slime_user_main": 23,
+    "_start": 38,
+    "acquire_rows": 43,
+    "acquire_stmt_and_conn": 513,
+    "add_ip_rule": 123,
+    "add_loopback_rules": 234,
+    "all_zero": 23,
+    "alloc_http_slot": 259,
+    "alloc_net_slot": 369,
+    "alloc_net_tables": 269,
+    "arm_op_deadline": 57,
+    "bridge_signal_wake_hook": 11,
+    "buf_push": 148,
+    "buf_push_u8": 22,
+    "canon_parent_path": 351,
+    "cap_net": 29,
+    "check_bind_index": 61,
+    "check_cancel_or_deadline": 86,
+    "close_stream_internal": 450,
+    "col_meta_release": 90,
+    "destroy_slot_table": 142,
+    "dup_cstr": 101,
+    "exec_pragma_checked": 149,
+    "finalize_stmt_inner": 150,
+    "finalize_tx_stmts_locked": 195,
+    "find_header_end": 102,
+    "free_req": 122,
+    "free_rules": 54,
+    "from_ss": 86,
+    "handle_abort_close": 71,
+    "handle_acquire": 206,
+    "handle_alloc": 405,
+    "handle_begin_close": 267,
+    "handle_begin_close_child": 411,
+    "handle_finish_close": 118,
+    "handle_release": 90,
+    "handle_release_locked": 62,
+    "hook_lock": 13,
+    "init_net": 161,
+    "install_lock": 13,
+    "jmember_cmp": 93,
+    "jparse_string_decoded": 657,
+    "jparse_value": 1685,
+    "jskip_ws": 52,
+    "listen_ss": 596,
+    "lookup_http_locked": 83,
+    "main": 44,
+    "map_net_errno": 79,
+    "map_sqlite_err": 138,
+    "mark_stopped_impl": 264,
+    "net_create_with_grant_impl": 1141,
+    "net_now_ns": 44,
+    "net_waiters_notify_close_locked": 29,
+    "normalize_hostname_c": 393,
+    "on_platform_signal": 66,
+    "parse_bracketed_or_v4": 168,
+    "parse_hex4": 142,
+    "parse_ipv4_strict": 228,
+    "parse_ipv6_strict": 139,
+    "parse_port_strict": 78,
+    "push_rule": 109,
+    "query_sqlite_column_name": 67,
+    "query_u64_pragma": 166,
+    "reactor_detach_fd_locked": 34,
+    "record_signal_async_safe": 125,
+    "record_sqlite_err": 122,
+    "release_stmt_and_conn": 64,
+    "row_destroy": 109,
+    "rows_free_inner": 100,
+    "rules_match_ip": 135,
+    "run_server": 210,
+    "set_conn_err": 102,
+    "set_nonblock": 44,
+    "skip_ws": 111,
+    "slime_busy_cb": 137,
+    "slime_cap_clock_now_ns": 44,
+    "slime_cap_db_canon_json": 216,
+    "slime_cap_db_dbconn_begin_tx": 41,
+    "slime_cap_db_dbconn_close": 5,
+    "slime_cap_db_dbconn_prepare": 90,
+    "slime_cap_db_dbrows_cell_bytes_ptr": 70,
+    "slime_cap_db_dbrows_cell_i64": 5,
+    "slime_cap_db_dbrows_free": 5,
+    "slime_cap_db_dbrows_row_count": 29,
+    "slime_cap_db_dbstmt_bind_blob": 5,
+    "slime_cap_db_dbstmt_bind_i64": 5,
+    "slime_cap_db_dbstmt_exec": 5,
+    "slime_cap_db_dbstmt_finalize": 5,
+    "slime_cap_db_dbstmt_query": 41,
+    "slime_cap_db_dbtx_commit": 5,
+    "slime_cap_db_dbtx_rollback": 5,
+    "slime_cap_db_free_buf": 5,
+    "slime_cap_db_open": 492,
+    "slime_cap_http_httpreq_body": 101,
+    "slime_cap_http_httpreq_chunked": 62,
+    "slime_cap_http_httpreq_consumed": 58,
+    "slime_cap_http_httpreq_free": 104,
+    "slime_cap_http_httpreq_header": 268,
+    "slime_cap_http_httpreq_method": 101,
+    "slime_cap_http_httpreq_path": 101,
+    "slime_cap_http_parse_request": 1089,
+    "slime_cap_net_tcp_listen": 95,
+    "slime_cap_net_tcplistener_accept": 112,
+    "slime_cap_net_tcplistener_close": 21,
+    "slime_cap_net_tcplistener_local_addr": 90,
+    "slime_cap_net_tcpstream_close": 21,
+    "slime_cap_net_tcpstream_read": 89,
+    "slime_cap_net_tcpstream_shutdown_write": 21,
+    "slime_cap_net_tcpstream_write": 89,
+    "slime_cap_process_arg": 88,
+    "slime_cap_process_arg_count": 7,
+    "slime_cap_process_env": 176,
+    "slime_cap_process_exit": 59,
+    "slime_cap_process_free_buf": 5,
+    "slime_cap_process_init": 21,
+    "slime_cap_process_install_shutdown_signals": 7,
+    "slime_cap_process_install_signals": 31,
+    "slime_cap_process_shutdown_requested": 5,
+    "slime_cap_process_stdin_readline": 160,
+    "slime_http_v1_config_default": 41,
+    "slime_http_v1_parse_request": 3071,
+    "slime_lifecycle_exit_code": 36,
+    "slime_lifecycle_exit_reason": 81,
+    "slime_lifecycle_has_wake_signal": 31,
+    "slime_lifecycle_install": 334,
+    "slime_lifecycle_mark_stopped": 5,
+    "slime_lifecycle_now_ns": 44,
+    "slime_lifecycle_phase": 7,
+    "slime_lifecycle_reason_name": 32,
+    "slime_lifecycle_shutdown_requested": 12,
+    "slime_lifecycle_signal_name": 32,
+    "slime_lifecycle_snapshot": 216,
+    "slime_lifecycle_wake_fd": 7,
+    "slime_net_v1_create_denied": 123,
+    "slime_net_v1_create_with_grant_dynamic": 11,
+    "slime_net_v1_listener_close": 391,
+    "slime_net_v1_set_signal_wake_fd": 7,
+    "slime_net_v1_set_signal_wake_hook": 8,
+    "slime_net_v1_tcp_accept": 718,
+    "slime_net_v1_tcp_close": 7,
+    "slime_net_v1_tcp_listen": 63,
+    "slime_net_v1_tcp_local_addr": 230,
+    "slime_net_v1_tcp_read": 386,
+    "slime_net_v1_tcp_shutdown_write": 172,
+    "slime_net_v1_tcp_write": 418,
+    "slime_progress_cb": 56,
+    "slime_store_v1_begin_immediate": 506,
+    "slime_store_v1_bind_blob": 266,
+    "slime_store_v1_bind_i64": 179,
+    "slime_store_v1_canon_json": 241,
+    "slime_store_v1_close": 223,
+    "slime_store_v1_commit": 494,
+    "slime_store_v1_finalize": 154,
+    "slime_store_v1_monotonic_now_ns": 44,
+    "slime_store_v1_open": 813,
+    "slime_store_v1_prepare": 622,
+    "slime_store_v1_query_owned": 2293,
+    "slime_store_v1_rollback": 220,
+    "slime_store_v1_rows_cell_bytes": 164,
+    "slime_store_v1_rows_cell_i64": 132,
+    "slime_store_v1_rows_free": 53,
+    "slime_store_v1_rows_row_count": 74,
+    "slime_store_v1_stmt_exec": 261,
+    "slot_acquire": 144,
+    "slot_release": 169,
+    "slot_table_at": 107,
+    "slot_table_grow_locked": 251,
+    "split_grant_host_port": 232,
+    "std__http__is_valid_header_value": 84,
+    "std__http__status_reason_str": 283,
+    "std__http__write_response_to_stream": 3979,
+    "unpack_addr": 47,
+    "valid_utf8": 306,
+    "wait_fd_closing": 406,
+    "wake_signal_waiters": 85,
+    "write_canon_str": 300
+  },
+  "loader": "/lib64/ld-linux-x86-64.so.2",
+  "primary_raw_bytes": 167640,
+  "schema_version": 1,
+  "shipped_sidecar_bytes": 0,
+  "shipped_total_bytes": 167640,
+  "source_paths": [
+    {
+      "bytes": 7939,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn",
+        "route_request",
+        "execute_checkout",
+        "apply_checkout_in_tx"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_apply_checkout_in_tx"
+    },
+    {
+      "bytes": 7768,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "parse_cli"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_parse_cli"
+    },
+    {
+      "bytes": 5549,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_read_and_handle_conn"
+    },
+    {
+      "bytes": 5358,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn",
+        "route_request"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_route_request"
+    },
+    {
+      "bytes": 3979,
+      "class": "private_dependency",
+      "path": [
+        "std__http__write_response_to_stream"
+      ],
+      "reason": "dependency symbol reachable from entry",
+      "root_export": "std__http__write_response_to_stream",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "std__http__write_response_to_stream"
+    },
+    {
+      "bytes": 3071,
+      "class": "release_runtime",
+      "path": [
+        "slime_http_v1_parse_request"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_http_v1_parse_request",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_http_v1_parse_request"
+    },
+    {
+      "bytes": 2293,
+      "class": "release_runtime",
+      "path": [
+        "slime_store_v1_query_owned"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_store_v1_query_owned",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_store_v1_query_owned"
+    },
+    {
+      "bytes": 1862,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn",
+        "route_request",
+        "query_order_reply"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_query_order_reply"
+    },
+    {
+      "bytes": 1861,
+      "class": "application",
+      "path": [
+        "main",
+        "serve"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_serve"
+    },
+    {
+      "bytes": 1801,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn",
+        "route_request",
+        "query_state_reply"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_query_state_reply"
+    },
+    {
+      "bytes": 1778,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn",
+        "route_request",
+        "execute_checkout",
+        "apply_checkout_in_tx",
+        "receipt_json"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_receipt_json"
+    },
+    {
+      "bytes": 1685,
+      "class": "application",
+      "path": [
+        "jparse_value"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "jparse_value",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "jparse_value"
+    },
+    {
+      "bytes": 1648,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn",
+        "route_request",
+        "metrics_json"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_metrics_json"
+    },
+    {
+      "bytes": 1581,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn",
+        "route_request",
+        "execute_checkout"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_execute_checkout"
+    },
+    {
+      "bytes": 1536,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "log_event"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_log_event"
+    },
+    {
+      "bytes": 1330,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn",
+        "route_request",
+        "decode_utf8_strict"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_decode_utf8_strict"
+    },
+    {
+      "bytes": 1308,
+      "class": "application",
+      "path": [
+        "_RNvNtCsfsHANX8zjUj_9slime_net5http126decode_chunked_with_limits"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNtCsfsHANX8zjUj_9slime_net5http126decode_chunked_with_limits",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNtCsfsHANX8zjUj_9slime_net5http126decode_chunked_with_limits"
+    },
+    {
+      "bytes": 1280,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn",
+        "route_request",
+        "parse_order_strict"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_parse_order_strict"
+    },
+    {
+      "bytes": 1141,
+      "class": "application",
+      "path": [
+        "net_create_with_grant_impl"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "net_create_with_grant_impl",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "net_create_with_grant_impl"
+    },
+    {
+      "bytes": 1089,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_http_parse_request"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_http_parse_request",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_http_parse_request"
+    },
+    {
+      "bytes": 1008,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn",
+        "send_http_reply"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_send_http_reply"
+    },
+    {
+      "bytes": 930,
+      "class": "private_dependency",
+      "path": [
+        "std__http__write_response_to_stream",
+        "std__http__push_u64_dec"
+      ],
+      "reason": "dependency symbol reachable from entry",
+      "root_export": "std__http__write_response_to_stream",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_std__http__push_u64_dec"
+    },
+    {
+      "bytes": 813,
+      "class": "release_runtime",
+      "path": [
+        "slime_store_v1_open"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_store_v1_open",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_store_v1_open"
+    },
+    {
+      "bytes": 718,
+      "class": "release_runtime",
+      "path": [
+        "slime_net_v1_tcp_accept"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_net_v1_tcp_accept",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_net_v1_tcp_accept"
+    },
+    {
+      "bytes": 658,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "init_schema",
+        "pause_at"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_pause_at"
+    },
+    {
+      "bytes": 657,
+      "class": "application",
+      "path": [
+        "jparse_string_decoded"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "jparse_string_decoded",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "jparse_string_decoded"
+    },
+    {
+      "bytes": 622,
+      "class": "release_runtime",
+      "path": [
+        "slime_store_v1_prepare"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_store_v1_prepare",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_store_v1_prepare"
+    },
+    {
+      "bytes": 598,
+      "class": "application",
+      "path": [
+        "_RNvXsY_NtNtCs94eATGASGt5_4core3str4iterINtB5_5SplitReENtNtNtNtB9_4iter6traits8iterator8Iterator4nextCsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvXsY_NtNtCs94eATGASGt5_4core3str4iterINtB5_5SplitReENtNtNtNtB9_4iter6traits8iterator8Iterator4nextCsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvXsY_NtNtCs94eATGASGt5_4core3str4iterINtB5_5SplitReENtNtNtNtB9_4iter6traits8iterator8Iterator4nextCsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 596,
+      "class": "application",
+      "path": [
+        "listen_ss"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "listen_ss",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "listen_ss"
+    },
+    {
+      "bytes": 529,
+      "class": "private_dependency",
+      "path": [
+        "std__http__write_response_to_stream",
+        "std__http__has_header_ci"
+      ],
+      "reason": "dependency symbol reachable from entry",
+      "root_export": "std__http__write_response_to_stream",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_std__http__has_header_ci"
+    },
+    {
+      "bytes": 526,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn",
+        "err_reply"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_err_reply"
+    },
+    {
+      "bytes": 513,
+      "class": "application",
+      "path": [
+        "acquire_stmt_and_conn"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "acquire_stmt_and_conn",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "acquire_stmt_and_conn"
+    },
+    {
+      "bytes": 506,
+      "class": "release_runtime",
+      "path": [
+        "slime_store_v1_begin_immediate"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_store_v1_begin_immediate",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_store_v1_begin_immediate"
+    },
+    {
+      "bytes": 503,
+      "class": "application",
+      "path": [
+        "_RNvNtNtCs94eATGASGt5_4core3str8converts9from_utf8"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNtNtCs94eATGASGt5_4core3str8converts9from_utf8",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNtNtCs94eATGASGt5_4core3str8converts9from_utf8"
+    },
+    {
+      "bytes": 500,
+      "class": "private_dependency",
+      "path": [
+        "std__http__write_response_to_stream",
+        "std__http__validate_extra_headers_str"
+      ],
+      "reason": "dependency symbol reachable from entry",
+      "root_export": "std__http__write_response_to_stream",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_std__http__validate_extra_headers_str"
+    },
+    {
+      "bytes": 494,
+      "class": "release_runtime",
+      "path": [
+        "slime_store_v1_commit"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_store_v1_commit",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_store_v1_commit"
+    },
+    {
+      "bytes": 492,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_db_open"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_db_open",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_db_open"
+    },
+    {
+      "bytes": 450,
+      "class": "application",
+      "path": [
+        "close_stream_internal"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "close_stream_internal",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "close_stream_internal"
+    },
+    {
+      "bytes": 418,
+      "class": "release_runtime",
+      "path": [
+        "slime_net_v1_tcp_write"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_net_v1_tcp_write",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_net_v1_tcp_write"
+    },
+    {
+      "bytes": 411,
+      "class": "application",
+      "path": [
+        "handle_begin_close_child"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "handle_begin_close_child",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "handle_begin_close_child"
+    },
+    {
+      "bytes": 406,
+      "class": "application",
+      "path": [
+        "wait_fd_closing"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "wait_fd_closing",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "wait_fd_closing"
+    },
+    {
+      "bytes": 405,
+      "class": "application",
+      "path": [
+        "handle_alloc"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "handle_alloc",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "handle_alloc"
+    },
+    {
+      "bytes": 393,
+      "class": "application",
+      "path": [
+        "normalize_hostname_c"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "normalize_hostname_c",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "normalize_hostname_c"
+    },
+    {
+      "bytes": 391,
+      "class": "release_runtime",
+      "path": [
+        "slime_net_v1_listener_close"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_net_v1_listener_close",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_net_v1_listener_close"
+    },
+    {
+      "bytes": 386,
+      "class": "release_runtime",
+      "path": [
+        "slime_net_v1_tcp_read"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_net_v1_tcp_read",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_net_v1_tcp_read"
+    },
+    {
+      "bytes": 369,
+      "class": "application",
+      "path": [
+        "_RINvMsx_NtNtCs94eATGASGt5_4core3str7patternNtB6_14TwoWaySearcher4nextNtB6_9MatchOnlyECsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RINvMsx_NtNtCs94eATGASGt5_4core3str7patternNtB6_14TwoWaySearcher4nextNtB6_9MatchOnlyECsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RINvMsx_NtNtCs94eATGASGt5_4core3str7patternNtB6_14TwoWaySearcher4nextNtB6_9MatchOnlyECsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 369,
+      "class": "application",
+      "path": [
+        "alloc_net_slot"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "alloc_net_slot",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "alloc_net_slot"
+    },
+    {
+      "bytes": 351,
+      "class": "application",
+      "path": [
+        "canon_parent_path"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "canon_parent_path",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "canon_parent_path"
+    },
+    {
+      "bytes": 345,
+      "class": "application",
+      "path": [
+        "_RNvNtCs94eATGASGt5_4core3str19slice_error_fail_rt"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNtCs94eATGASGt5_4core3str19slice_error_fail_rt",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNtCs94eATGASGt5_4core3str19slice_error_fail_rt"
+    },
+    {
+      "bytes": 341,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "log_event",
+        "__push_u64_dec_mono_0"
+      ],
+      "reason": "generic specialization reachable from entry",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": "push_u64_dec",
+      "symbol": "__slime_cgu___push_u64_dec_mono_0"
+    },
+    {
+      "bytes": 334,
+      "class": "release_runtime",
+      "path": [
+        "slime_lifecycle_install"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_lifecycle_install",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_lifecycle_install"
+    },
+    {
+      "bytes": 306,
+      "class": "application",
+      "path": [
+        "valid_utf8"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "valid_utf8",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "valid_utf8"
+    },
+    {
+      "bytes": 300,
+      "class": "application",
+      "path": [
+        "write_canon_str"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "write_canon_str",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "write_canon_str"
+    },
+    {
+      "bytes": 285,
+      "class": "application",
+      "path": [
+        "_RNvNtCsfsHANX8zjUj_9slime_net5http123parse_transfer_encoding"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNtCsfsHANX8zjUj_9slime_net5http123parse_transfer_encoding",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNtCsfsHANX8zjUj_9slime_net5http123parse_transfer_encoding"
+    },
+    {
+      "bytes": 283,
+      "class": "private_dependency",
+      "path": [
+        "std__http__status_reason_str"
+      ],
+      "reason": "dependency symbol reachable from entry",
+      "root_export": "std__http__status_reason_str",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "std__http__status_reason_str"
+    },
+    {
+      "bytes": 275,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "parse_cli",
+        "parse_timeout_ns"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_parse_timeout_ns"
+    },
+    {
+      "bytes": 269,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn",
+        "err_reply",
+        "str_to_bytes"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_str_to_bytes"
+    },
+    {
+      "bytes": 269,
+      "class": "application",
+      "path": [
+        "alloc_net_tables"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "alloc_net_tables",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "alloc_net_tables"
+    },
+    {
+      "bytes": 268,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_http_httpreq_header"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_http_httpreq_header",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_http_httpreq_header"
+    },
+    {
+      "bytes": 267,
+      "class": "application",
+      "path": [
+        "handle_begin_close"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "handle_begin_close",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "handle_begin_close"
+    },
+    {
+      "bytes": 266,
+      "class": "release_runtime",
+      "path": [
+        "slime_store_v1_bind_blob"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_store_v1_bind_blob",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_store_v1_bind_blob"
+    },
+    {
+      "bytes": 264,
+      "class": "application",
+      "path": [
+        "mark_stopped_impl"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "mark_stopped_impl",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "mark_stopped_impl"
+    },
+    {
+      "bytes": 261,
+      "class": "release_runtime",
+      "path": [
+        "slime_store_v1_stmt_exec"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_store_v1_stmt_exec",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_store_v1_stmt_exec"
+    },
+    {
+      "bytes": 259,
+      "class": "application",
+      "path": [
+        "alloc_http_slot"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "alloc_http_slot",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "alloc_http_slot"
+    },
+    {
+      "bytes": 251,
+      "class": "application",
+      "path": [
+        "_RNvMNtCs94eATGASGt5_4core3stre20eq_ignore_ascii_case"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvMNtCs94eATGASGt5_4core3stre20eq_ignore_ascii_case",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvMNtCs94eATGASGt5_4core3stre20eq_ignore_ascii_case"
+    },
+    {
+      "bytes": 251,
+      "class": "application",
+      "path": [
+        "slot_table_grow_locked"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "slot_table_grow_locked",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slot_table_grow_locked"
+    },
+    {
+      "bytes": 244,
+      "class": "application",
+      "path": [
+        "_RNvMsv_NtCs94eATGASGt5_4core3numj27from_ascii_bytes_radix_impl"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvMsv_NtCs94eATGASGt5_4core3numj27from_ascii_bytes_radix_impl",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvMsv_NtCs94eATGASGt5_4core3numj27from_ascii_bytes_radix_impl"
+    },
+    {
+      "bytes": 241,
+      "class": "release_runtime",
+      "path": [
+        "slime_store_v1_canon_json"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_store_v1_canon_json",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_store_v1_canon_json"
+    },
+    {
+      "bytes": 234,
+      "class": "application",
+      "path": [
+        "add_loopback_rules"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "add_loopback_rules",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "add_loopback_rules"
+    },
+    {
+      "bytes": 233,
+      "class": "application",
+      "path": [
+        "_RNvNtNtCs94eATGASGt5_4core5slice6memchr6memchr"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNtNtCs94eATGASGt5_4core5slice6memchr6memchr",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNtNtCs94eATGASGt5_4core5slice6memchr6memchr"
+    },
+    {
+      "bytes": 232,
+      "class": "application",
+      "path": [
+        "split_grant_host_port"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "split_grant_host_port",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "split_grant_host_port"
+    },
+    {
+      "bytes": 231,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "prepare_checkout"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_prepare_checkout"
+    },
+    {
+      "bytes": 230,
+      "class": "release_runtime",
+      "path": [
+        "slime_net_v1_tcp_local_addr"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_net_v1_tcp_local_addr",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_net_v1_tcp_local_addr"
+    },
+    {
+      "bytes": 228,
+      "class": "application",
+      "path": [
+        "parse_ipv4_strict"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "parse_ipv4_strict",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "parse_ipv4_strict"
+    },
+    {
+      "bytes": 223,
+      "class": "release_runtime",
+      "path": [
+        "slime_store_v1_close"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_store_v1_close",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_store_v1_close"
+    },
+    {
+      "bytes": 220,
+      "class": "release_runtime",
+      "path": [
+        "slime_store_v1_rollback"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_store_v1_rollback",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_store_v1_rollback"
+    },
+    {
+      "bytes": 216,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_db_canon_json"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_db_canon_json",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_db_canon_json"
+    },
+    {
+      "bytes": 216,
+      "class": "release_runtime",
+      "path": [
+        "slime_lifecycle_snapshot"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_lifecycle_snapshot",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_lifecycle_snapshot"
+    },
+    {
+      "bytes": 213,
+      "class": "private_dependency",
+      "path": [
+        "std__http__write_response_to_stream",
+        "std__http__write_all_tcp"
+      ],
+      "reason": "dependency symbol reachable from entry",
+      "root_export": "std__http__write_response_to_stream",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_std__http__write_all_tcp"
+    },
+    {
+      "bytes": 211,
+      "class": "release_runtime",
+      "path": [
+        "__slime_cgu___slime_tbl0_reserve"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_cgu___slime_tbl0_reserve",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu___slime_tbl0_reserve"
+    },
+    {
+      "bytes": 210,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "run_server"
+    },
+    {
+      "bytes": 206,
+      "class": "application",
+      "path": [
+        "handle_acquire"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "handle_acquire",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "handle_acquire"
+    },
+    {
+      "bytes": 197,
+      "class": "application",
+      "path": [
+        "_RNvXs_NtNtCs94eATGASGt5_4core3str7patternNtB4_12CharSearcherNtB4_8Searcher10next_match"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvXs_NtNtCs94eATGASGt5_4core3str7patternNtB4_12CharSearcherNtB4_8Searcher10next_match",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvXs_NtNtCs94eATGASGt5_4core3str7patternNtB4_12CharSearcherNtB4_8Searcher10next_match"
+    },
+    {
+      "bytes": 197,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn",
+        "route_request",
+        "parse_order_path_id"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_parse_order_path_id"
+    },
+    {
+      "bytes": 195,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn",
+        "route_request",
+        "parse_order_strict",
+        "ascii_eq_slice"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_ascii_eq_slice"
+    },
+    {
+      "bytes": 195,
+      "class": "application",
+      "path": [
+        "finalize_tx_stmts_locked"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "finalize_tx_stmts_locked",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "finalize_tx_stmts_locked"
+    },
+    {
+      "bytes": 191,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "init_schema"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_init_schema"
+    },
+    {
+      "bytes": 188,
+      "class": "application",
+      "path": [
+        "_RNvMs8_NtCshFfFXSTVTi9_5alloc7raw_vecNtB5_11RawVecInner11finish_growCsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvMs8_NtCshFfFXSTVTi9_5alloc7raw_vecNtB5_11RawVecInner11finish_growCsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvMs8_NtCshFfFXSTVTi9_5alloc7raw_vecNtB5_11RawVecInner11finish_growCsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 179,
+      "class": "release_runtime",
+      "path": [
+        "slime_store_v1_bind_i64"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_store_v1_bind_i64",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_store_v1_bind_i64"
+    },
+    {
+      "bytes": 177,
+      "class": "application",
+      "path": [
+        "_RNvNtCsfsHANX8zjUj_9slime_net5http18trim_ows"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNtCsfsHANX8zjUj_9slime_net5http18trim_ows",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNtCsfsHANX8zjUj_9slime_net5http18trim_ows"
+    },
+    {
+      "bytes": 176,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_process_env"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_process_env",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_process_env"
+    },
+    {
+      "bytes": 172,
+      "class": "release_runtime",
+      "path": [
+        "slime_net_v1_tcp_shutdown_write"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_net_v1_tcp_shutdown_write",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_net_v1_tcp_shutdown_write"
+    },
+    {
+      "bytes": 169,
+      "class": "application",
+      "path": [
+        "slot_release"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "slot_release",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slot_release"
+    },
+    {
+      "bytes": 168,
+      "class": "application",
+      "path": [
+        "parse_bracketed_or_v4"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "parse_bracketed_or_v4",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "parse_bracketed_or_v4"
+    },
+    {
+      "bytes": 166,
+      "class": "application",
+      "path": [
+        "query_u64_pragma"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "query_u64_pragma",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "query_u64_pragma"
+    },
+    {
+      "bytes": 164,
+      "class": "release_runtime",
+      "path": [
+        "slime_store_v1_rows_cell_bytes"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_store_v1_rows_cell_bytes",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_store_v1_rows_cell_bytes"
+    },
+    {
+      "bytes": 161,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "count_receipts"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_count_receipts"
+    },
+    {
+      "bytes": 161,
+      "class": "application",
+      "path": [
+        "init_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "init_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "init_net"
+    },
+    {
+      "bytes": 160,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_process_stdin_readline"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_process_stdin_readline",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_process_stdin_readline"
+    },
+    {
+      "bytes": 154,
+      "class": "release_runtime",
+      "path": [
+        "slime_store_v1_finalize"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_store_v1_finalize",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_store_v1_finalize"
+    },
+    {
+      "bytes": 150,
+      "class": "application",
+      "path": [
+        "finalize_stmt_inner"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "finalize_stmt_inner",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "finalize_stmt_inner"
+    },
+    {
+      "bytes": 149,
+      "class": "application",
+      "path": [
+        "exec_pragma_checked"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "exec_pragma_checked",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "exec_pragma_checked"
+    },
+    {
+      "bytes": 148,
+      "class": "application",
+      "path": [
+        "buf_push"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "buf_push",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "buf_push"
+    },
+    {
+      "bytes": 144,
+      "class": "application",
+      "path": [
+        "slot_acquire"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "slot_acquire",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slot_acquire"
+    },
+    {
+      "bytes": 142,
+      "class": "application",
+      "path": [
+        "destroy_slot_table"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "destroy_slot_table",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "destroy_slot_table"
+    },
+    {
+      "bytes": 142,
+      "class": "application",
+      "path": [
+        "parse_hex4"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "parse_hex4",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "parse_hex4"
+    },
+    {
+      "bytes": 139,
+      "class": "application",
+      "path": [
+        "parse_ipv6_strict"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "parse_ipv6_strict",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "parse_ipv6_strict"
+    },
+    {
+      "bytes": 138,
+      "class": "application",
+      "path": [
+        "map_sqlite_err"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "map_sqlite_err",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "map_sqlite_err"
+    },
+    {
+      "bytes": 137,
+      "class": "release_runtime",
+      "path": [
+        "slime_busy_cb"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_busy_cb",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_busy_cb"
+    },
+    {
+      "bytes": 135,
+      "class": "application",
+      "path": [
+        "rules_match_ip"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "rules_match_ip",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "rules_match_ip"
+    },
+    {
+      "bytes": 133,
+      "class": "application",
+      "path": [
+        "_RNvNtCsfsHANX8zjUj_9slime_net5http114find_crlf_crlf"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNtCsfsHANX8zjUj_9slime_net5http114find_crlf_crlf",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNtCsfsHANX8zjUj_9slime_net5http114find_crlf_crlf"
+    },
+    {
+      "bytes": 132,
+      "class": "application",
+      "path": [
+        "_RNvCsckD36cH1OyL_13slime_net_ffi16try_bytes_to_vec"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvCsckD36cH1OyL_13slime_net_ffi16try_bytes_to_vec",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvCsckD36cH1OyL_13slime_net_ffi16try_bytes_to_vec"
+    },
+    {
+      "bytes": 132,
+      "class": "release_runtime",
+      "path": [
+        "slime_store_v1_rows_cell_i64"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_store_v1_rows_cell_i64",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_store_v1_rows_cell_i64"
+    },
+    {
+      "bytes": 131,
+      "class": "application",
+      "path": [
+        "_RNvMs8_NtCshFfFXSTVTi9_5alloc7raw_vecNtB5_11RawVecInner14grow_amortizedCsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvMs8_NtCshFfFXSTVTi9_5alloc7raw_vecNtB5_11RawVecInner14grow_amortizedCsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvMs8_NtCshFfFXSTVTi9_5alloc7raw_vecNtB5_11RawVecInner14grow_amortizedCsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 125,
+      "class": "application",
+      "path": [
+        "record_signal_async_safe"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "record_signal_async_safe",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "record_signal_async_safe"
+    },
+    {
+      "bytes": 123,
+      "class": "application",
+      "path": [
+        "add_ip_rule"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "add_ip_rule",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "add_ip_rule"
+    },
+    {
+      "bytes": 123,
+      "class": "release_runtime",
+      "path": [
+        "slime_net_v1_create_denied"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_net_v1_create_denied",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_net_v1_create_denied"
+    },
+    {
+      "bytes": 122,
+      "class": "application",
+      "path": [
+        "free_req"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "free_req",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "free_req"
+    },
+    {
+      "bytes": 122,
+      "class": "application",
+      "path": [
+        "record_sqlite_err"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "record_sqlite_err",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "record_sqlite_err"
+    },
+    {
+      "bytes": 121,
+      "class": "release_runtime",
+      "path": [
+        "__slime_cgu___slime_print_u64"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_cgu___slime_print_u64",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu___slime_print_u64"
+    },
+    {
+      "bytes": 118,
+      "class": "application",
+      "path": [
+        "handle_finish_close"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "handle_finish_close",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "handle_finish_close"
+    },
+    {
+      "bytes": 117,
+      "class": "application",
+      "path": [
+        "_RINvMNtCs94eATGASGt5_4core3stre10split_oncecECsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RINvMNtCs94eATGASGt5_4core3stre10split_oncecECsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RINvMNtCs94eATGASGt5_4core3stre10split_oncecECsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 113,
+      "class": "application",
+      "path": [
+        "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VechE17try_reserve_exactCsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VechE17try_reserve_exactCsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VechE17try_reserve_exactCsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 112,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_net_tcplistener_accept"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_net_tcplistener_accept",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_net_tcplistener_accept"
+    },
+    {
+      "bytes": 111,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn",
+        "route_request",
+        "parse_order_strict",
+        "skip_ws"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "skip_ws"
+    },
+    {
+      "bytes": 110,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "parse_cli",
+        "parse_u32_str"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_parse_u32_str"
+    },
+    {
+      "bytes": 109,
+      "class": "application",
+      "path": [
+        "push_rule"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "push_rule",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "push_rule"
+    },
+    {
+      "bytes": 109,
+      "class": "application",
+      "path": [
+        "row_destroy"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "row_destroy",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "row_destroy"
+    },
+    {
+      "bytes": 107,
+      "class": "application",
+      "path": [
+        "slot_table_at"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "slot_table_at",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slot_table_at"
+    },
+    {
+      "bytes": 104,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_http_httpreq_free"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_http_httpreq_free",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_http_httpreq_free"
+    },
+    {
+      "bytes": 102,
+      "class": "application",
+      "path": [
+        "find_header_end"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "find_header_end",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "find_header_end"
+    },
+    {
+      "bytes": 102,
+      "class": "application",
+      "path": [
+        "set_conn_err"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "set_conn_err",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "set_conn_err"
+    },
+    {
+      "bytes": 101,
+      "class": "application",
+      "path": [
+        "dup_cstr"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "dup_cstr",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "dup_cstr"
+    },
+    {
+      "bytes": 101,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_http_httpreq_body"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_http_httpreq_body",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_http_httpreq_body"
+    },
+    {
+      "bytes": 101,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_http_httpreq_method"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_http_httpreq_method",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_http_httpreq_method"
+    },
+    {
+      "bytes": 101,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_http_httpreq_path"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_http_httpreq_path",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_http_httpreq_path"
+    },
+    {
+      "bytes": 100,
+      "class": "application",
+      "path": [
+        "rows_free_inner"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "rows_free_inner",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "rows_free_inner"
+    },
+    {
+      "bytes": 97,
+      "class": "application",
+      "path": [
+        "_RNvMsf_NtNtCs94eATGASGt5_4core3str4iterINtB5_13SplitInternalcE4nextCsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvMsf_NtNtCs94eATGASGt5_4core3str4iterINtB5_13SplitInternalcE4nextCsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvMsf_NtNtCs94eATGASGt5_4core3str4iterINtB5_13SplitInternalcE4nextCsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 95,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_net_tcp_listen"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_net_tcp_listen",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_net_tcp_listen"
+    },
+    {
+      "bytes": 93,
+      "class": "application",
+      "path": [
+        "jmember_cmp"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "jmember_cmp",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "jmember_cmp"
+    },
+    {
+      "bytes": 92,
+      "class": "release_runtime",
+      "path": [
+        "__slime_cgu___slime_eprintln_raw"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_cgu___slime_eprintln_raw",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu___slime_eprintln_raw"
+    },
+    {
+      "bytes": 90,
+      "class": "application",
+      "path": [
+        "col_meta_release"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "col_meta_release",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "col_meta_release"
+    },
+    {
+      "bytes": 90,
+      "class": "application",
+      "path": [
+        "handle_release"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "handle_release",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "handle_release"
+    },
+    {
+      "bytes": 90,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_db_dbconn_prepare"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_db_dbconn_prepare",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_db_dbconn_prepare"
+    },
+    {
+      "bytes": 90,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_net_tcplistener_local_addr"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_net_tcplistener_local_addr",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_net_tcplistener_local_addr"
+    },
+    {
+      "bytes": 89,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn",
+        "route_request",
+        "query_state_reply",
+        "push_i64_dec"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_push_i64_dec"
+    },
+    {
+      "bytes": 89,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_net_tcpstream_read"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_net_tcpstream_read",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_net_tcpstream_read"
+    },
+    {
+      "bytes": 89,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_net_tcpstream_write"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_net_tcpstream_write",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_net_tcpstream_write"
+    },
+    {
+      "bytes": 88,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_process_arg"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_process_arg",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_process_arg"
+    },
+    {
+      "bytes": 86,
+      "class": "application",
+      "path": [
+        "_RINvMNtCs94eATGASGt5_4core3stre5splitReECsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RINvMNtCs94eATGASGt5_4core3stre5splitReECsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RINvMNtCs94eATGASGt5_4core3stre5splitReECsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 86,
+      "class": "application",
+      "path": [
+        "check_cancel_or_deadline"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "check_cancel_or_deadline",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "check_cancel_or_deadline"
+    },
+    {
+      "bytes": 86,
+      "class": "application",
+      "path": [
+        "from_ss"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "from_ss",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "from_ss"
+    },
+    {
+      "bytes": 85,
+      "class": "application",
+      "path": [
+        "wake_signal_waiters"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "wake_signal_waiters",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "wake_signal_waiters"
+    },
+    {
+      "bytes": 84,
+      "class": "private_dependency",
+      "path": [
+        "std__http__is_valid_header_value"
+      ],
+      "reason": "dependency symbol reachable from entry",
+      "root_export": "std__http__is_valid_header_value",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "std__http__is_valid_header_value"
+    },
+    {
+      "bytes": 83,
+      "class": "application",
+      "path": [
+        "lookup_http_locked"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "lookup_http_locked",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "lookup_http_locked"
+    },
+    {
+      "bytes": 81,
+      "class": "release_runtime",
+      "path": [
+        "slime_lifecycle_exit_reason"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_lifecycle_exit_reason",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_lifecycle_exit_reason"
+    },
+    {
+      "bytes": 79,
+      "class": "application",
+      "path": [
+        "map_net_errno"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "map_net_errno",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "map_net_errno"
+    },
+    {
+      "bytes": 78,
+      "class": "release_runtime",
+      "path": [
+        "__slime_cgu___slime_tbl0_new"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_cgu___slime_tbl0_new",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu___slime_tbl0_new"
+    },
+    {
+      "bytes": 78,
+      "class": "application",
+      "path": [
+        "parse_port_strict"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "parse_port_strict",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "parse_port_strict"
+    },
+    {
+      "bytes": 77,
+      "class": "application",
+      "path": [
+        "_RNvNtCsfsHANX8zjUj_9slime_net5http120parse_strict_decimal"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNtCsfsHANX8zjUj_9slime_net5http120parse_strict_decimal",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNtCsfsHANX8zjUj_9slime_net5http120parse_strict_decimal"
+    },
+    {
+      "bytes": 77,
+      "class": "application",
+      "path": [
+        "_RNvNtCsfsHANX8zjUj_9slime_net5http19find_crlf"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNtCsfsHANX8zjUj_9slime_net5http19find_crlf",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNtCsfsHANX8zjUj_9slime_net5http19find_crlf"
+    },
+    {
+      "bytes": 74,
+      "class": "release_runtime",
+      "path": [
+        "slime_store_v1_rows_row_count"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_store_v1_rows_row_count",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_store_v1_rows_row_count"
+    },
+    {
+      "bytes": 72,
+      "class": "application",
+      "path": [
+        "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VechE15append_elementsCsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VechE15append_elementsCsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VechE15append_elementsCsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 72,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn",
+        "route_request",
+        "execute_checkout",
+        "apply_checkout_in_tx",
+        "client_disconnected"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_client_disconnected"
+    },
+    {
+      "bytes": 72,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "init_schema",
+        "exec_sql"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_exec_sql"
+    },
+    {
+      "bytes": 71,
+      "class": "release_runtime",
+      "path": [
+        "__slime_cgu___slime_print_raw"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_cgu___slime_print_raw",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu___slime_print_raw"
+    },
+    {
+      "bytes": 71,
+      "class": "application",
+      "path": [
+        "handle_abort_close"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "handle_abort_close",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "handle_abort_close"
+    },
+    {
+      "bytes": 70,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_db_dbrows_cell_bytes_ptr"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_db_dbrows_cell_bytes_ptr",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_db_dbrows_cell_bytes_ptr"
+    },
+    {
+      "bytes": 69,
+      "class": "application",
+      "path": [
+        "_RNvMs6_NtCshFfFXSTVTi9_5alloc7raw_vecNtB5_11RawVecInner10deallocateCsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvMs6_NtCshFfFXSTVTi9_5alloc7raw_vecNtB5_11RawVecInner10deallocateCsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvMs6_NtCshFfFXSTVTi9_5alloc7raw_vecNtB5_11RawVecInner10deallocateCsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 67,
+      "class": "application",
+      "path": [
+        "query_sqlite_column_name"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "query_sqlite_column_name",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "query_sqlite_column_name"
+    },
+    {
+      "bytes": 66,
+      "class": "application",
+      "path": [
+        "on_platform_signal"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "on_platform_signal",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "on_platform_signal"
+    },
+    {
+      "bytes": 64,
+      "class": "application",
+      "path": [
+        "release_stmt_and_conn"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "release_stmt_and_conn",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "release_stmt_and_conn"
+    },
+    {
+      "bytes": 63,
+      "class": "release_runtime",
+      "path": [
+        "slime_net_v1_tcp_listen"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_net_v1_tcp_listen",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_net_v1_tcp_listen"
+    },
+    {
+      "bytes": 62,
+      "class": "application",
+      "path": [
+        "handle_release_locked"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "handle_release_locked",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "handle_release_locked"
+    },
+    {
+      "bytes": 62,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_http_httpreq_chunked"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_http_httpreq_chunked",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_http_httpreq_chunked"
+    },
+    {
+      "bytes": 61,
+      "class": "release_runtime",
+      "path": [
+        "__slime_cgu___slime_tbl0_insert"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_cgu___slime_tbl0_insert",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu___slime_tbl0_insert"
+    },
+    {
+      "bytes": 61,
+      "class": "application",
+      "path": [
+        "check_bind_index"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "check_bind_index",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "check_bind_index"
+    },
+    {
+      "bytes": 59,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_process_exit"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_process_exit",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_process_exit"
+    },
+    {
+      "bytes": 58,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_http_httpreq_consumed"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_http_httpreq_consumed",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_http_httpreq_consumed"
+    },
+    {
+      "bytes": 57,
+      "class": "application",
+      "path": [
+        "arm_op_deadline"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "arm_op_deadline",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "arm_op_deadline"
+    },
+    {
+      "bytes": 56,
+      "class": "release_runtime",
+      "path": [
+        "slime_progress_cb"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_progress_cb",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_progress_cb"
+    },
+    {
+      "bytes": 54,
+      "class": "release_runtime",
+      "path": [
+        "__slime_cgu___slime_chk_slice_4_4"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_cgu___slime_chk_slice_4_4",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu___slime_chk_slice_4_4"
+    },
+    {
+      "bytes": 54,
+      "class": "application",
+      "path": [
+        "free_rules"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "free_rules",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "free_rules"
+    },
+    {
+      "bytes": 53,
+      "class": "release_runtime",
+      "path": [
+        "slime_store_v1_rows_free"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_store_v1_rows_free",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_store_v1_rows_free"
+    },
+    {
+      "bytes": 52,
+      "class": "application",
+      "path": [
+        "jskip_ws"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "jskip_ws",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "jskip_ws"
+    },
+    {
+      "bytes": 51,
+      "class": "application",
+      "path": [
+        "_RNvNtCsfsHANX8zjUj_9slime_net5http114has_ctl_or_nul"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNtCsfsHANX8zjUj_9slime_net5http114has_ctl_or_nul",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNtCsfsHANX8zjUj_9slime_net5http114has_ctl_or_nul"
+    },
+    {
+      "bytes": 51,
+      "class": "private_dependency",
+      "path": [
+        "std__http__write_response_to_stream",
+        "std__http__validate_extra_headers_str",
+        "std__http__is_tchar"
+      ],
+      "reason": "dependency symbol reachable from entry",
+      "root_export": "std__http__write_response_to_stream",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_std__http__is_tchar"
+    },
+    {
+      "bytes": 49,
+      "class": "application",
+      "path": [
+        "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VechE7reserveCsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VechE7reserveCsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VechE7reserveCsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 47,
+      "class": "private_dependency",
+      "path": [
+        "std__http__write_response_to_stream",
+        "std__http__write_all_tcp",
+        "std__http__map_net_err"
+      ],
+      "reason": "dependency symbol reachable from entry",
+      "root_export": "std__http__write_response_to_stream",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_std__http__map_net_err"
+    },
+    {
+      "bytes": 47,
+      "class": "application",
+      "path": [
+        "unpack_addr"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "unpack_addr",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "unpack_addr"
+    },
+    {
+      "bytes": 44,
+      "class": "application",
+      "path": [
+        "main"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "main"
+    },
+    {
+      "bytes": 44,
+      "class": "application",
+      "path": [
+        "net_now_ns"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "net_now_ns",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "net_now_ns"
+    },
+    {
+      "bytes": 44,
+      "class": "application",
+      "path": [
+        "set_nonblock"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "set_nonblock",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "set_nonblock"
+    },
+    {
+      "bytes": 44,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_clock_now_ns"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_clock_now_ns",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_clock_now_ns"
+    },
+    {
+      "bytes": 44,
+      "class": "release_runtime",
+      "path": [
+        "slime_lifecycle_now_ns"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_lifecycle_now_ns",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_lifecycle_now_ns"
+    },
+    {
+      "bytes": 44,
+      "class": "release_runtime",
+      "path": [
+        "slime_store_v1_monotonic_now_ns"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_store_v1_monotonic_now_ns",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_store_v1_monotonic_now_ns"
+    },
+    {
+      "bytes": 43,
+      "class": "application",
+      "path": [
+        "acquire_rows"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "acquire_rows",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "acquire_rows"
+    },
+    {
+      "bytes": 41,
+      "class": "private_dependency",
+      "path": [
+        "std__http__write_response_to_stream",
+        "std__http__deadline_after_ms_sat"
+      ],
+      "reason": "dependency symbol reachable from entry",
+      "root_export": "std__http__write_response_to_stream",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_std__http__deadline_after_ms_sat"
+    },
+    {
+      "bytes": 41,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_db_dbconn_begin_tx"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_db_dbconn_begin_tx",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_db_dbconn_begin_tx"
+    },
+    {
+      "bytes": 41,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_db_dbstmt_query"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_db_dbstmt_query",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_db_dbstmt_query"
+    },
+    {
+      "bytes": 41,
+      "class": "release_runtime",
+      "path": [
+        "slime_http_v1_config_default"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_http_v1_config_default",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_http_v1_config_default"
+    },
+    {
+      "bytes": 39,
+      "class": "application",
+      "path": [
+        "_RNvMsf_NtNtCs94eATGASGt5_4core3str4iterINtB5_13SplitInternalcE7get_endCsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvMsf_NtNtCs94eATGASGt5_4core3str4iterINtB5_13SplitInternalcE7get_endCsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvMsf_NtNtCs94eATGASGt5_4core3str4iterINtB5_13SplitInternalcE7get_endCsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 38,
+      "class": "application",
+      "path": [
+        "_RNvMs7_NtCshFfFXSTVTi9_5alloc7raw_vecINtB5_6RawVecTReBN_EE8grow_oneCsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvMs7_NtCshFfFXSTVTi9_5alloc7raw_vecINtB5_6RawVecTReBN_EE8grow_oneCsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvMs7_NtCshFfFXSTVTi9_5alloc7raw_vecINtB5_6RawVecTReBN_EE8grow_oneCsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 38,
+      "class": "application",
+      "path": [
+        "_RNvNtCsfsHANX8zjUj_9slime_net5http120is_valid_header_name"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNtCsfsHANX8zjUj_9slime_net5http120is_valid_header_name",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNtCsfsHANX8zjUj_9slime_net5http120is_valid_header_name"
+    },
+    {
+      "bytes": 38,
+      "class": "container_overhead",
+      "path": [
+        "_start"
+      ],
+      "reason": "CRT startup/teardown stub",
+      "root_export": "_start",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_start"
+    },
+    {
+      "bytes": 37,
+      "class": "release_runtime",
+      "path": [
+        "__slime_cgu___slime_alloc"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_cgu___slime_alloc",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu___slime_alloc"
+    },
+    {
+      "bytes": 36,
+      "class": "release_runtime",
+      "path": [
+        "slime_lifecycle_exit_code"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_lifecycle_exit_code",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_lifecycle_exit_code"
+    },
+    {
+      "bytes": 34,
+      "class": "application",
+      "path": [
+        "_RNvXs_NtNtCs94eATGASGt5_4core3str6traitseNtNtB8_3cmp9PartialEq2eq"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvXs_NtNtCs94eATGASGt5_4core3str6traitseNtNtB8_3cmp9PartialEq2eq",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvXs_NtNtCs94eATGASGt5_4core3str6traitseNtNtB8_3cmp9PartialEq2eq"
+    },
+    {
+      "bytes": 34,
+      "class": "application",
+      "path": [
+        "reactor_detach_fd_locked"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "reactor_detach_fd_locked",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "reactor_detach_fd_locked"
+    },
+    {
+      "bytes": 32,
+      "class": "application",
+      "path": [
+        "_RINvNtCs94eATGASGt5_4core5slice20copy_from_slice_implhECsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RINvNtCs94eATGASGt5_4core5slice20copy_from_slice_implhECsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RINvNtCs94eATGASGt5_4core5slice20copy_from_slice_implhECsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 32,
+      "class": "application",
+      "path": [
+        "_RNvMNtNtCs94eATGASGt5_4core4char7methodsc8to_digit"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvMNtNtCs94eATGASGt5_4core4char7methodsc8to_digit",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvMNtNtCs94eATGASGt5_4core4char7methodsc8to_digit"
+    },
+    {
+      "bytes": 32,
+      "class": "private_dependency",
+      "path": [
+        "std__http__write_response_to_stream",
+        "std__http__deadline_after_ms_sat",
+        "std__http__ms_to_ns_sat"
+      ],
+      "reason": "dependency symbol reachable from entry",
+      "root_export": "std__http__write_response_to_stream",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_std__http__ms_to_ns_sat"
+    },
+    {
+      "bytes": 32,
+      "class": "release_runtime",
+      "path": [
+        "slime_lifecycle_reason_name"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_lifecycle_reason_name",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_lifecycle_reason_name"
+    },
+    {
+      "bytes": 32,
+      "class": "release_runtime",
+      "path": [
+        "slime_lifecycle_signal_name"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_lifecycle_signal_name",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_lifecycle_signal_name"
+    },
+    {
+      "bytes": 31,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_process_install_signals"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_process_install_signals",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_process_install_signals"
+    },
+    {
+      "bytes": 31,
+      "class": "release_runtime",
+      "path": [
+        "slime_lifecycle_has_wake_signal"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_lifecycle_has_wake_signal",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_lifecycle_has_wake_signal"
+    },
+    {
+      "bytes": 30,
+      "class": "application",
+      "path": [
+        "_RINvNtCs94eATGASGt5_4core3ptr9drop_glueNtNtCsfsHANX8zjUj_9slime_net5http112Http1RequestECsckD36cH1OyL_13slime_net_ffi"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RINvNtCs94eATGASGt5_4core3ptr9drop_glueNtNtCsfsHANX8zjUj_9slime_net5http112Http1RequestECsckD36cH1OyL_13slime_net_ffi",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RINvNtCs94eATGASGt5_4core3ptr9drop_glueNtNtCsfsHANX8zjUj_9slime_net5http112Http1RequestECsckD36cH1OyL_13slime_net_ffi"
+    },
+    {
+      "bytes": 30,
+      "class": "release_runtime",
+      "path": [
+        "__slime_cgu___slime_chk_slice_1_1"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_cgu___slime_chk_slice_1_1",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu___slime_chk_slice_1_1"
+    },
+    {
+      "bytes": 29,
+      "class": "application",
+      "path": [
+        "cap_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "cap_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "cap_net"
+    },
+    {
+      "bytes": 29,
+      "class": "application",
+      "path": [
+        "net_waiters_notify_close_locked"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "net_waiters_notify_close_locked",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "net_waiters_notify_close_locked"
+    },
+    {
+      "bytes": 29,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_db_dbrows_row_count"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_db_dbrows_row_count",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_db_dbrows_row_count"
+    },
+    {
+      "bytes": 28,
+      "class": "application",
+      "path": [
+        "_RNvMs0_NtCshFfFXSTVTi9_5alloc5allocNtB5_6Global18alloc_impl_runtime"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvMs0_NtCshFfFXSTVTi9_5alloc5allocNtB5_6Global18alloc_impl_runtime",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvMs0_NtCshFfFXSTVTi9_5alloc5allocNtB5_6Global18alloc_impl_runtime"
+    },
+    {
+      "bytes": 28,
+      "class": "application",
+      "path": [
+        "_RNvXs0_NtNtNtCs94eATGASGt5_4core4iter8adapters3mapINtB5_3MapINtNtNtBb_3str4iter5SplitcENvNtCsfsHANX8zjUj_9slime_net5http18trim_owsENtNtNtB9_6traits8iterator8Iterator4nextB1r_"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvXs0_NtNtNtCs94eATGASGt5_4core4iter8adapters3mapINtB5_3MapINtNtNtBb_3str4iter5SplitcENvNtCsfsHANX8zjUj_9slime_net5http18trim_owsENtNtNtB9_6traits8iterator8Iterator4nextB1r_",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvXs0_NtNtNtCs94eATGASGt5_4core4iter8adapters3mapINtB5_3MapINtNtNtBb_3str4iter5SplitcENvNtCsfsHANX8zjUj_9slime_net5http18trim_owsENtNtNtB9_6traits8iterator8Iterator4nextB1r_"
+    },
+    {
+      "bytes": 27,
+      "class": "application",
+      "path": [
+        "_RNvXs5_NtNtCs94eATGASGt5_4core5slice5indexINtNtNtB9_3ops5range9RangeFromjEINtB5_10SliceIndexShE5indexCsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvXs5_NtNtCs94eATGASGt5_4core5slice5indexINtNtNtB9_3ops5range9RangeFromjEINtB5_10SliceIndexShE5indexCsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvXs5_NtNtCs94eATGASGt5_4core5slice5indexINtNtNtB9_3ops5range9RangeFromjEINtB5_10SliceIndexShE5indexCsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 26,
+      "class": "application",
+      "path": [
+        "_RNvMs5_NtCshFfFXSTVTi9_5alloc7raw_vecNtB5_11RawVecInner11try_reserveCsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvMs5_NtCshFfFXSTVTi9_5alloc7raw_vecNtB5_11RawVecInner11try_reserveCsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvMs5_NtCshFfFXSTVTi9_5alloc7raw_vecNtB5_11RawVecInner11try_reserveCsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 24,
+      "class": "application",
+      "path": [
+        "main",
+        "serve",
+        "run_server",
+        "read_and_handle_conn",
+        "route_request",
+        "parse_order_strict",
+        "skip_ws",
+        "is_ws"
+      ],
+      "reason": "reachable application function",
+      "root_export": "main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_is_ws"
+    },
+    {
+      "bytes": 23,
+      "class": "release_runtime",
+      "path": [
+        "__slime_user_main"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_user_main",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_user_main"
+    },
+    {
+      "bytes": 23,
+      "class": "application",
+      "path": [
+        "all_zero"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "all_zero",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "all_zero"
+    },
+    {
+      "bytes": 22,
+      "class": "application",
+      "path": [
+        "buf_push_u8"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "buf_push_u8",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "buf_push_u8"
+    },
+    {
+      "bytes": 21,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_net_tcplistener_close"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_net_tcplistener_close",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_net_tcplistener_close"
+    },
+    {
+      "bytes": 21,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_net_tcpstream_close"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_net_tcpstream_close",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_net_tcpstream_close"
+    },
+    {
+      "bytes": 21,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_net_tcpstream_shutdown_write"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_net_tcpstream_shutdown_write",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_net_tcpstream_shutdown_write"
+    },
+    {
+      "bytes": 21,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_process_init"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_process_init",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_process_init"
+    },
+    {
+      "bytes": 20,
+      "class": "release_runtime",
+      "path": [
+        "__slime_cgu___slime_trap_report"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_cgu___slime_trap_report",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu___slime_trap_report"
+    },
+    {
+      "bytes": 19,
+      "class": "application",
+      "path": [
+        "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VecTReBF_EE11try_reserveCsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VecTReBF_EE11try_reserveCsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VecTReBF_EE11try_reserveCsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 19,
+      "class": "application",
+      "path": [
+        "_RNvNtCshFfFXSTVTi9_5alloc7raw_vec12handle_error"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNtCshFfFXSTVTi9_5alloc7raw_vec12handle_error",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNtCshFfFXSTVTi9_5alloc7raw_vec12handle_error"
+    },
+    {
+      "bytes": 18,
+      "class": "application",
+      "path": [
+        "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VechE11try_reserveCsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VechE11try_reserveCsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvMs_NtCshFfFXSTVTi9_5alloc3vecINtB4_3VechE11try_reserveCsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 17,
+      "class": "release_runtime",
+      "path": [
+        "__slime_cgu___slime_print_nl"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_cgu___slime_print_nl",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu___slime_print_nl"
+    },
+    {
+      "bytes": 13,
+      "class": "private_dependency",
+      "path": [
+        "std__http__write_response_to_stream",
+        "std__http__has_header_ci",
+        "std__http__to_lower_ascii"
+      ],
+      "reason": "dependency symbol reachable from entry",
+      "root_export": "std__http__write_response_to_stream",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu_std__http__to_lower_ascii"
+    },
+    {
+      "bytes": 13,
+      "class": "application",
+      "path": [
+        "hook_lock"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "hook_lock",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "hook_lock"
+    },
+    {
+      "bytes": 13,
+      "class": "application",
+      "path": [
+        "install_lock"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "install_lock",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "install_lock"
+    },
+    {
+      "bytes": 12,
+      "class": "release_runtime",
+      "path": [
+        "slime_lifecycle_shutdown_requested"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_lifecycle_shutdown_requested",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_lifecycle_shutdown_requested"
+    },
+    {
+      "bytes": 11,
+      "class": "application",
+      "path": [
+        "_RNvXs4_NtCshFfFXSTVTi9_5alloc7raw_vecINtB5_6RawVecTReBN_EENtNtNtCs94eATGASGt5_4core3ops4drop4Drop4dropCsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvXs4_NtCshFfFXSTVTi9_5alloc7raw_vecINtB5_6RawVecTReBN_EENtNtNtCs94eATGASGt5_4core3ops4drop4Drop4dropCsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvXs4_NtCshFfFXSTVTi9_5alloc7raw_vecINtB5_6RawVecTReBN_EENtNtNtCs94eATGASGt5_4core3ops4drop4Drop4dropCsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 11,
+      "class": "application",
+      "path": [
+        "_RNvXs4_NtCshFfFXSTVTi9_5alloc7raw_vecINtB5_6RawVechENtNtNtCs94eATGASGt5_4core3ops4drop4Drop4dropCsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvXs4_NtCshFfFXSTVTi9_5alloc7raw_vecINtB5_6RawVechENtNtNtCs94eATGASGt5_4core3ops4drop4Drop4dropCsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvXs4_NtCshFfFXSTVTi9_5alloc7raw_vecINtB5_6RawVechENtNtNtCs94eATGASGt5_4core3ops4drop4Drop4dropCsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 11,
+      "class": "release_runtime",
+      "path": [
+        "__slime_cgu___slime_tbl0_handle_at"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_cgu___slime_tbl0_handle_at",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu___slime_tbl0_handle_at"
+    },
+    {
+      "bytes": 11,
+      "class": "application",
+      "path": [
+        "bridge_signal_wake_hook"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "bridge_signal_wake_hook",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "bridge_signal_wake_hook"
+    },
+    {
+      "bytes": 11,
+      "class": "release_runtime",
+      "path": [
+        "slime_net_v1_create_with_grant_dynamic"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_net_v1_create_with_grant_dynamic",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_net_v1_create_with_grant_dynamic"
+    },
+    {
+      "bytes": 10,
+      "class": "release_runtime",
+      "path": [
+        "__slime_cgu___slime_free"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_cgu___slime_free",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu___slime_free"
+    },
+    {
+      "bytes": 9,
+      "class": "application",
+      "path": [
+        "_RNvNtCs94eATGASGt5_4core3str16slice_error_fail"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNtCs94eATGASGt5_4core3str16slice_error_fail",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNtCs94eATGASGt5_4core3str16slice_error_fail"
+    },
+    {
+      "bytes": 9,
+      "class": "application",
+      "path": [
+        "_RNvNtCs94eATGASGt5_4core6option13unwrap_failed"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNtCs94eATGASGt5_4core6option13unwrap_failed",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNtCs94eATGASGt5_4core6option13unwrap_failed"
+    },
+    {
+      "bytes": 9,
+      "class": "application",
+      "path": [
+        "_RNvNtCs94eATGASGt5_4core9panicking18panic_bounds_check"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNtCs94eATGASGt5_4core9panicking18panic_bounds_check",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNtCs94eATGASGt5_4core9panicking18panic_bounds_check"
+    },
+    {
+      "bytes": 9,
+      "class": "application",
+      "path": [
+        "_RNvNtCs94eATGASGt5_4core9panicking18panic_nounwind_fmt"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNtCs94eATGASGt5_4core9panicking18panic_nounwind_fmt",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNtCs94eATGASGt5_4core9panicking18panic_nounwind_fmt"
+    },
+    {
+      "bytes": 9,
+      "class": "application",
+      "path": [
+        "_RNvNtCs94eATGASGt5_4core9panicking5panic"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNtCs94eATGASGt5_4core9panicking5panic",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNtCs94eATGASGt5_4core9panicking5panic"
+    },
+    {
+      "bytes": 9,
+      "class": "application",
+      "path": [
+        "_RNvNtNtCs94eATGASGt5_4core5slice5index16slice_index_fail"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNtNtCs94eATGASGt5_4core5slice5index16slice_index_fail",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNtNtCs94eATGASGt5_4core5slice5index16slice_index_fail"
+    },
+    {
+      "bytes": 9,
+      "class": "application",
+      "path": [
+        "_RNvNvNtCs94eATGASGt5_4core5slice20copy_from_slice_impl17len_mismatch_fail"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvNvNtCs94eATGASGt5_4core5slice20copy_from_slice_impl17len_mismatch_fail",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvNvNtCs94eATGASGt5_4core5slice20copy_from_slice_impl17len_mismatch_fail"
+    },
+    {
+      "bytes": 9,
+      "class": "release_runtime",
+      "path": [
+        "__slime_cgu___slime_tbl0_write_at"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_cgu___slime_tbl0_write_at",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_cgu___slime_tbl0_write_at"
+    },
+    {
+      "bytes": 9,
+      "class": "release_runtime",
+      "path": [
+        "__slime_trap"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "__slime_trap",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "__slime_trap"
+    },
+    {
+      "bytes": 8,
+      "class": "application",
+      "path": [
+        "_RNvXs2_NtNtCshFfFXSTVTi9_5alloc3vec11spec_extendINtB7_3VechEINtB5_10SpecExtendRhINtNtNtCs94eATGASGt5_4core5slice4iter4IterhEE11spec_extendCsfsHANX8zjUj_9slime_net"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvXs2_NtNtCshFfFXSTVTi9_5alloc3vec11spec_extendINtB7_3VechEINtB5_10SpecExtendRhINtNtNtCs94eATGASGt5_4core5slice4iter4IterhEE11spec_extendCsfsHANX8zjUj_9slime_net",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvXs2_NtNtCshFfFXSTVTi9_5alloc3vec11spec_extendINtB7_3VechEINtB5_10SpecExtendRhINtNtNtCs94eATGASGt5_4core5slice4iter4IterhEE11spec_extendCsfsHANX8zjUj_9slime_net"
+    },
+    {
+      "bytes": 8,
+      "class": "release_runtime",
+      "path": [
+        "slime_net_v1_set_signal_wake_hook"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_net_v1_set_signal_wake_hook",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_net_v1_set_signal_wake_hook"
+    },
+    {
+      "bytes": 7,
+      "class": "application",
+      "path": [
+        "_RNvCs3G7pDRQHpOl_7___rustc17rust_begin_unwind"
+      ],
+      "reason": "symbol present without source graph",
+      "root_export": "_RNvCs3G7pDRQHpOl_7___rustc17rust_begin_unwind",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "_RNvCs3G7pDRQHpOl_7___rustc17rust_begin_unwind"
+    },
+    {
+      "bytes": 7,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_process_arg_count"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_process_arg_count",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_process_arg_count"
+    },
+    {
+      "bytes": 7,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_process_install_shutdown_signals"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_process_install_shutdown_signals",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_process_install_shutdown_signals"
+    },
+    {
+      "bytes": 7,
+      "class": "release_runtime",
+      "path": [
+        "slime_lifecycle_phase"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_lifecycle_phase",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_lifecycle_phase"
+    },
+    {
+      "bytes": 7,
+      "class": "release_runtime",
+      "path": [
+        "slime_lifecycle_wake_fd"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_lifecycle_wake_fd",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_lifecycle_wake_fd"
+    },
+    {
+      "bytes": 7,
+      "class": "release_runtime",
+      "path": [
+        "slime_net_v1_set_signal_wake_fd"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_net_v1_set_signal_wake_fd",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_net_v1_set_signal_wake_fd"
+    },
+    {
+      "bytes": 7,
+      "class": "release_runtime",
+      "path": [
+        "slime_net_v1_tcp_close"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_net_v1_tcp_close",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_net_v1_tcp_close"
+    },
+    {
+      "bytes": 5,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_db_dbconn_close"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_db_dbconn_close",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_db_dbconn_close"
+    },
+    {
+      "bytes": 5,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_db_dbrows_cell_i64"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_db_dbrows_cell_i64",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_db_dbrows_cell_i64"
+    },
+    {
+      "bytes": 5,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_db_dbrows_free"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_db_dbrows_free",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_db_dbrows_free"
+    },
+    {
+      "bytes": 5,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_db_dbstmt_bind_blob"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_db_dbstmt_bind_blob",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_db_dbstmt_bind_blob"
+    },
+    {
+      "bytes": 5,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_db_dbstmt_bind_i64"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_db_dbstmt_bind_i64",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_db_dbstmt_bind_i64"
+    },
+    {
+      "bytes": 5,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_db_dbstmt_exec"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_db_dbstmt_exec",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_db_dbstmt_exec"
+    },
+    {
+      "bytes": 5,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_db_dbstmt_finalize"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_db_dbstmt_finalize",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_db_dbstmt_finalize"
+    },
+    {
+      "bytes": 5,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_db_dbtx_commit"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_db_dbtx_commit",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_db_dbtx_commit"
+    },
+    {
+      "bytes": 5,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_db_dbtx_rollback"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_db_dbtx_rollback",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_db_dbtx_rollback"
+    },
+    {
+      "bytes": 5,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_db_free_buf"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_db_free_buf",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_db_free_buf"
+    },
+    {
+      "bytes": 5,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_process_free_buf"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_process_free_buf",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_process_free_buf"
+    },
+    {
+      "bytes": 5,
+      "class": "release_runtime",
+      "path": [
+        "slime_cap_process_shutdown_requested"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_cap_process_shutdown_requested",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_cap_process_shutdown_requested"
+    },
+    {
+      "bytes": 5,
+      "class": "release_runtime",
+      "path": [
+        "slime_lifecycle_mark_stopped"
+      ],
+      "reason": "linked runtime/capability symbol",
+      "root_export": "slime_lifecycle_mark_stopped",
+      "specialization_args": [],
+      "specialization_template": null,
+      "symbol": "slime_lifecycle_mark_stopped"
+    }
+  ],
+  "tradeoffs": [
+    {
+      "detail": "-Oz minimizes code size (avoids aggressive loop unrolling and inlining); may trade throughput on tight loops vs --opt speed (-O3).",
+      "topic": "optimization_profile"
+    },
+    {
+      "detail": "Identical phantom generic specializations are deduplicated during lowering; LLVM/LLD ICF and shared __slime_trap paths reduce per-call overhead.",
+      "topic": "sharing_and_merging"
+    },
+    {
+      "detail": "DT_NEEDED/LC_LOAD_DYLIB keep the executable small by relying on OS-provided libraries; total runtime footprint depends on the loader and those libraries.",
+      "topic": "dynamic_linking"
+    },
+    {
+      "detail": "Debug sections/sidecars improve stack traces and source mapping without speeding execution; keep shipping artifacts stripped and store sidecars separately.",
+      "topic": "debug_payload"
+    }
+  ],
+  "unassigned_bytes": 689
+}

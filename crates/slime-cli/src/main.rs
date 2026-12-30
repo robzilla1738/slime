@@ -29,6 +29,7 @@ mod mutation_test;
 mod native_output;
 mod net_tls_rpc;
 mod runtime_helper;
+mod size_attribution;
 mod package;
 mod native_reuse;
 mod native_values;
