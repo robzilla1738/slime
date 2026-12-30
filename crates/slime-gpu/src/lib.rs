@@ -2,21 +2,37 @@
 //! zero-copy SoA binding manifest generator, and Naga multi-backend emitter
 //! targeting **WGSL**, **GLSL ES**, **SPIR-V**, **MSL**, and **HLSL**.
 
+pub mod backend;
+pub mod capabilities;
 pub mod cost;
 pub mod error;
 pub mod exclusivity;
 mod glsl_es;
 pub use glsl_es::{GlslEsBinding, GlslEsEntry, GlslEsShader};
+pub mod hash;
 mod compute;
 pub mod ir;
 pub mod layout;
 pub mod naga_emit;
+pub mod native_rt;
+pub mod ptx;
+pub mod race_check;
+pub mod reflection;
 pub mod resources;
 mod spirv;
 pub use spirv::SpirvCombinedSampler;
 pub mod uniformity;
 pub mod validate;
 
+pub use backend::{
+    AsyncPollStatus, AsyncReadbackTicket, CompiledPipelineInfo, DispatchMode, GpuBackendDriver,
+    GpuExecutionSession, TimingSample,
+};
+pub use capabilities::{
+    portable_fallback_for, required_features_for_module, resolve_feature_plan, FeatureFallback,
+    FeaturePlan, FeatureRequest, GpuBackendKind, GpuDeviceClass, GpuDeviceInfo, GpuDeviceLimits,
+    GpuFeatureFlags,
+};
 pub use cost::{
     analyze_gpu_cost, GpuBottleneckKind, GpuCostConfig, GpuCostReport, GpuPassCost,
 };
@@ -25,12 +41,14 @@ pub use exclusivity::{
     validate_entry_access, DirtyMask, GpuAccessMode, GpuBindingExclusivity, GpuDispatchPlan,
     GpuDispatchSpec, GpuHazardKind, GpuResourceBinding, GpuResourceHazard, GpuResourceTarget,
 };
+pub use hash::{sha256_bytes, sha256_hex, sha256_u32_le_hex};
 pub use ir::{
-    GpuAddressSpace, GpuBarrier, GpuBinaryOp, GpuBuiltin, GpuConst, GpuConstId, GpuExpr, GpuFuncId,
-    GpuFunction, GpuGlobalId, GpuGlobalVar, GpuIoBinding, GpuLiteral, GpuMathFn, GpuModule,
-    GpuParam, GpuPlace, GpuPlaceProj, GpuPlaceRoot, GpuReturn, GpuScalar, GpuSoaVertexColumn,
-    GpuSampleMode, GpuSpan, GpuStage, GpuStmt, GpuStructDef, GpuStructField, GpuStructId,
-    GpuTextureKind, GpuType, GpuUnaryOp, GpuVecSize, PointwiseDispatch,
+    GpuAddressSpace, GpuAtomicOp, GpuBarrier, GpuBinaryOp, GpuBuiltin, GpuCollectiveOp, GpuConst,
+    GpuConstId, GpuExpr, GpuFuncId, GpuFunction, GpuGlobalId, GpuGlobalVar, GpuIoBinding,
+    GpuLiteral, GpuMathFn, GpuModule, GpuParam, GpuPlace, GpuPlaceProj, GpuPlaceRoot, GpuReturn,
+    GpuSampleMode, GpuScalar, GpuShuffleMode, GpuSoaVertexColumn, GpuSpan, GpuStage, GpuStmt,
+    GpuStorageFormat, GpuStructDef, GpuStructField, GpuStructId, GpuSubgroupOp, GpuTextureKind,
+    GpuType, GpuUnaryOp, GpuVecSize, PointwiseDispatch,
 };
 pub use layout::{
     align_up, build_binding_manifest, compute_struct_layout, compute_type_layout, BindingManifest,
@@ -39,6 +57,12 @@ pub use layout::{
     VertexColumnEntry,
 };
 pub use naga_emit::{lower_and_emit, CompileOptions, EmittedShaders};
+pub use native_rt::NativeGpuDriver;
+pub use ptx::emit_ptx;
+pub use race_check::validate_compute_races;
+pub use reflection::{
+    validate_bundle_reflection, validate_ptx_text, validate_spirv_words, ShaderReflectionRecord,
+};
 pub use resources::{
     BufferDesc, BufferUsage, ByteSpan, CancelReport, CompletionReport, CpuMutationReadiness,
     DeviceBufferHandle, DeviceEpoch, DeviceLossReport, DeviceRecoveryReport, EncoderId,
@@ -47,7 +71,9 @@ pub use resources::{
     SubresourceSpan, TransferKind,
 };
 pub use uniformity::{validate_barrier_uniformity, validate_derivative_uniformity};
-pub use validate::{validate_gpu_module, validate_stage_link, BackendLimits};
+pub use validate::{
+    validate_gpu_module, validate_gpu_module_structural, validate_stage_link, BackendLimits,
+};
 
 /// End-to-end compilation result combining shader outputs and zero-copy binding metadata.
 #[derive(Clone, Debug)]
@@ -77,9 +103,15 @@ pub fn compile_gpu_module(
     validate_gpu_module(module, limits)?;
     let mut manifest = build_binding_manifest(module)?;
     let shaders = lower_and_emit(module, options)?;
-    let wgsl = naga::front::wgsl::parse_str(&shaders.wgsl).map_err(|error|
+    // Naga 24's WGSL parser does not recognize `enable subgroups;` (which we prepend
+    // for spec-compliant browser WebGPU/Tint compilers).
+    let wgsl_for_naga = shaders
+        .wgsl
+        .strip_prefix("enable subgroups;\n")
+        .unwrap_or(&shaders.wgsl);
+    let wgsl = naga::front::wgsl::parse_str(wgsl_for_naga).map_err(|error|
         GpuError::with_context(GpuErrorKind::WgslRoundTrip, &module.name,
-            error.emit_to_string(&shaders.wgsl)))?;
+            error.emit_to_string(wgsl_for_naga)))?;
     let count = manifest.entry_points.len();
     if wgsl.entry_points.len() != count || shaders.msl_entry_names.len() != count
         || shaders.hlsl_entry_names.len() != count {
