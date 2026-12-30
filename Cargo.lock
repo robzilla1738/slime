@@ -1018,6 +1018,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "slime-verify"
+version = "0.0.10"
+dependencies = [
+ "slime-diagnostics",
+ "slime-syntax",
+]
+
+[[package]]
 name = "slime-vm"
 version = "0.0.10"
 dependencies = [

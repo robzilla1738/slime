@@ -1,0 +1,458 @@
+//! Typed HTTP route matching, strict percent-decoding, query parsing, and
+//! traversal-proof static-asset path validation.
+
+pub struct KeyValue {
+    pub key: String,
+    pub value: String,
+}
+
+@copy
+pub enum WebError {
+    BadEncoding,
+    TooManyFields,
+    PayloadTooLarge,
+    InvalidBoundary,
+    MalformedMultipart,
+    InvalidFilename,
+    UnsupportedMediaType,
+    MissingField,
+    BadRequest,
+}
+
+@copy
+pub enum RouteMethod {
+    Get,
+    Post,
+    Put,
+    Delete,
+    Patch,
+    Head,
+    Options,
+}
+
+impl RouteMethod {
+    pub fn from_str(raw: str) -> Option<RouteMethod> {
+        if raw == "GET" { return Some(.Get) }
+        if raw == "POST" { return Some(.Post) }
+        if raw == "PUT" { return Some(.Put) }
+        if raw == "DELETE" { return Some(.Delete) }
+        if raw == "PATCH" { return Some(.Patch) }
+        if raw == "HEAD" { return Some(.Head) }
+        if raw == "OPTIONS" { return Some(.Options) }
+        None
+    }
+
+    pub fn as_str(self) -> str {
+        match self {
+            .Get => "GET",
+            .Post => "POST",
+            .Put => "PUT",
+            .Delete => "DELETE",
+            .Patch => "PATCH",
+            .Head => "HEAD",
+            .Options => "OPTIONS",
+        }
+    }
+}
+
+pub struct RouteParam {
+    pub name: String,
+    pub value: String,
+    pub u32_value: u32,
+    pub is_u32: bool,
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return Some(b - 87u8) }
+    None
+}
+
+fn decode_utf8_strict(b: [u8]) -> Option<String> {
+    let mut out = String.new()
+    let mut i = 0usize
+    while i < b.len() {
+        let c0 = b[i]
+        if c0 < 128u8 {
+            let _ = out.push_scalar(c0.to_u32())
+            i = i + 1usize
+        } else if c0 >= 194u8 && c0 <= 223u8 {
+            if i + 1usize >= b.len() { return None }
+            let c1 = b[i + 1usize]
+            if (c1 & 192u8) != 128u8 { return None }
+            let cp = ((c0 & 31u8).to_u32() << 6u32) | (c1 & 63u8).to_u32()
+            let _ = out.push_scalar(cp)
+            i = i + 2usize
+        } else if c0 >= 224u8 && c0 <= 239u8 {
+            if i + 2usize >= b.len() { return None }
+            let c1 = b[i + 1usize]
+            let c2 = b[i + 2usize]
+            if (c1 & 192u8) != 128u8 || (c2 & 192u8) != 128u8 { return None }
+            if c0 == 224u8 && c1 < 160u8 { return None }
+            if c0 == 237u8 && c1 >= 160u8 { return None }
+            let cp = ((c0 & 15u8).to_u32() << 12u32) |
+                ((c1 & 63u8).to_u32() << 6u32) |
+                (c2 & 63u8).to_u32()
+            let _ = out.push_scalar(cp)
+            i = i + 3usize
+        } else if c0 >= 240u8 && c0 <= 244u8 {
+            if i + 3usize >= b.len() { return None }
+            let c1 = b[i + 1usize]
+            let c2 = b[i + 2usize]
+            let c3 = b[i + 3usize]
+            if (c1 & 192u8) != 128u8 || (c2 & 192u8) != 128u8 || (c3 & 192u8) != 128u8 { return None }
+            if c0 == 240u8 && c1 < 144u8 { return None }
+            if c0 == 244u8 && c1 >= 144u8 { return None }
+            let cp = ((c0 & 7u8).to_u32() << 18u32) |
+                ((c1 & 63u8).to_u32() << 12u32) |
+                ((c2 & 63u8).to_u32() << 6u32) |
+                (c3 & 63u8).to_u32()
+            let _ = out.push_scalar(cp)
+            i = i + 4usize
+        } else {
+            return None
+        }
+    }
+    Some(out)
+}
+
+/// Decodes `%XX` strictly (rejects malformed `%`, NUL, C0 controls, DEL, invalid UTF-8).
+/// When `plus_as_space` is true, `+` decodes to ASCII space (form/query context).
+pub fn decode_percent_bytes(raw: [u8], plus_as_space: bool) -> Option<String> {
+    let mut out: Vec<u8> = Vec.with_capacity(raw.len())
+    let mut i = 0usize
+    while i < raw.len() {
+        let c = raw[i]
+        if c == 37u8 {
+            if i + 2usize >= raw.len() { return None }
+            let Some(hi) = hex_val(raw[i + 1usize]) else { return None }
+            let Some(lo) = hex_val(raw[i + 2usize]) else { return None }
+            let decoded = (hi << 4u8) | lo
+            if decoded == 0u8 { return None }
+            out.push(decoded)
+            i = i + 3usize
+        } else if plus_as_space && c == 43u8 {
+            out.push(32u8)
+            i = i + 1usize
+        } else if c == 0u8 {
+            return None
+        } else {
+            out.push(c)
+            i = i + 1usize
+        }
+    }
+    decode_utf8_strict(out.as_slice())
+}
+
+pub fn decode_percent_strict(raw: str) -> Option<String> {
+    decode_percent_bytes(raw.as_bytes(), false)
+}
+
+/// Splits request target into `(path_bytes, query_bytes)`, dropping any `#fragment`.
+pub fn split_target(target: str) -> (String, String) {
+    let b = target.as_bytes()
+    let mut q = b.len()
+    let mut f = b.len()
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] == 35u8 {
+            f = i
+            break
+        }
+        if b[i] == 63u8 && q == b.len() {
+            q = i
+        }
+        i = i + 1usize
+    }
+    let path_end = if q < f { q } else { f }
+    let path = match decode_utf8_strict(b[0usize..path_end]) {
+        Some(s) => s,
+        None => String.new(),
+    }
+    let query = if q < f {
+        match decode_utf8_strict(b[(q + 1usize)..f]) {
+            Some(s) => s,
+            None => String.new(),
+        }
+    } else {
+        String.new()
+    }
+    (path, query)
+}
+
+fn is_valid_slug(s: [u8]) -> bool {
+    if s.len() == 0usize || s.len() > 64usize { return false }
+    let first = s[0]
+    let first_ok = (first >= 97u8 && first <= 122u8) || (first >= 48u8 && first <= 57u8)
+    if !first_ok { return false }
+    let mut i = 1usize
+    while i < s.len() {
+        let c = s[i]
+        let ok = (c >= 97u8 && c <= 122u8) ||
+            (c >= 48u8 && c <= 57u8) ||
+            c == 45u8 ||
+            c == 95u8
+        if !ok { return false }
+        i = i + 1usize
+    }
+    true
+}
+
+pub fn parse_u32_strict(s: str) -> Option<u32> {
+    let b = s.as_bytes()
+    if b.len() == 0usize || b.len() > 10usize { return None }
+    if b.len() > 1usize && b[0] == 48u8 { return None }
+    let mut acc = 0u64
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+        if acc > 4294967295u64 { return None }
+        i = i + 1usize
+    }
+    Some(acc.to_u32())
+}
+
+fn slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i = 0usize
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1usize
+    }
+    true
+}
+
+fn split_segments(path: [u8]) -> Vec<String> {
+    let mut segs: Vec<String> = Vec.new()
+    if path.len() == 0usize { return segs }
+    let mut i = 0usize
+    if path[0] == 47u8 { i = 1usize }
+    while i < path.len() {
+        let start = i
+        while i < path.len() && path[i] != 47u8 {
+            i = i + 1usize
+        }
+        let seg_str = match decode_utf8_strict(path[start..i]) {
+            Some(s) => s,
+            None => String.new(),
+        }
+        segs.push(seg_str)
+        if i < path.len() && path[i] == 47u8 {
+            i = i + 1usize
+        }
+    }
+    segs
+}
+
+fn has_control_or_sep(s: [u8]) -> bool {
+    let mut i = 0usize
+    while i < s.len() {
+        let c = s[i]
+        if c < 32u8 || c == 127u8 || c == 47u8 || c == 92u8 { return true }
+        i = i + 1usize
+    }
+    false
+}
+
+/// Matches a typed route pattern against a request target (ignoring `?query` and `#frag`).
+/// Supported param segments:
+/// - `:name:u32` — canonical unsigned 32-bit decimal integer (no leading zero/plus)
+/// - `:name:slug` — `[a-z0-9][a-z0-9_-]{0,63}`
+/// - `:name:str` or `:name` — strictly decoded non-empty UTF-8 segment without `/` `\` controls
+pub fn match_route(pattern: str, raw_target: str) -> Option<Vec<RouteParam>> {
+    let (path_str, _q) = split_target(raw_target)
+    let pb = path_str.as_bytes()
+    if pb.len() == 0usize || pb[0] != 47u8 { return None }
+    let pat_b = pattern.as_bytes()
+    if pat_b.len() == 0usize || pat_b[0] != 47u8 { return None }
+    // Root route exact match.
+    if pat_b.len() == 1usize {
+        if pb.len() == 1usize { return Some(Vec.new()) }
+        return None
+    }
+    let pat_segs = split_segments(pat_b)
+    let path_segs = split_segments(pb)
+    if pat_segs.len() != path_segs.len() { return None }
+    let mut params: Vec<RouteParam> = Vec.new()
+    let mut i = 0usize
+    while i < pat_segs.len() {
+        let p_str = pat_segs[i].clone()
+        let p = p_str.as_bytes()
+        let r_str = path_segs[i].clone()
+        let raw_seg = r_str.as_bytes()
+        if raw_seg.len() == 0usize { return None }
+        if p.len() > 0usize && p[0] == 58u8 {
+            // Reject encoded slashes/backslashes/NUL/traversal inside dynamic params.
+            let Some(decoded) = decode_percent_bytes(raw_seg, false) else { return None }
+            let db = decoded.as_bytes()
+            if db.len() == 0usize || has_control_or_sep(db) { return None }
+            if slice_eq(db, ".".as_bytes()) || slice_eq(db, "..".as_bytes()) { return None }
+            let mut colon = 1usize
+            while colon < p.len() && p[colon] != 58u8 {
+                colon = colon + 1usize
+            }
+            if colon == 1usize { return None }
+            let Some(name) = decode_utf8_strict(p[1usize..colon]) else { return None }
+            let kind_bytes = if colon < p.len() { p[(colon + 1usize)..p.len()] } else { "str".as_bytes() }
+            if slice_eq(kind_bytes, "u32".as_bytes()) {
+                let Some(val) = parse_u32_strict(decoded.as_str()) else { return None }
+                params.push(RouteParam { name, value: decoded, u32_value: val, is_u32: true })
+            } else if slice_eq(kind_bytes, "slug".as_bytes()) {
+                if !is_valid_slug(db) { return None }
+                params.push(RouteParam { name, value: decoded, u32_value: 0u32, is_u32: false })
+            } else if slice_eq(kind_bytes, "str".as_bytes()) {
+                params.push(RouteParam { name, value: decoded, u32_value: 0u32, is_u32: false })
+            } else {
+                return None
+            }
+        } else {
+            if !slice_eq(p, raw_seg) { return None }
+        }
+        i = i + 1usize
+    }
+    Some(params)
+}
+
+pub fn find_param(params: [RouteParam], name: str) -> Option<String> {
+    let mut i = 0usize
+    while i < params.len() {
+        if params[i].name.as_str() == name {
+            return Some(params[i].value.clone())
+        }
+        i = i + 1usize
+    }
+    None
+}
+
+pub fn find_param_u32(params: [RouteParam], name: str) -> Option<u32> {
+    let mut i = 0usize
+    while i < params.len() {
+        if params[i].name.as_str() == name && params[i].is_u32 {
+            return Some(params[i].u32_value)
+        }
+        i = i + 1usize
+    }
+    None
+}
+
+/// Parses `key=value&...` query or form body strictly with bounded size and field count.
+pub fn parse_kv_pairs(raw: [u8], max_bytes: usize, max_fields: usize) -> Result<Vec<KeyValue>, WebError> {
+    if raw.len() > max_bytes { return Err(.PayloadTooLarge) }
+    let mut out: Vec<KeyValue> = Vec.new()
+    if raw.len() == 0usize { return Ok(out) }
+    let mut pos = 0usize
+    while pos < raw.len() {
+        if out.len() >= max_fields { return Err(.TooManyFields) }
+        let mut amp = pos
+        while amp < raw.len() && raw[amp] != 38u8 {
+            amp = amp + 1usize
+        }
+        if amp > pos {
+            let mut eq = pos
+            while eq < amp && raw[eq] != 61u8 {
+                eq = eq + 1usize
+            }
+            let Some(k) = decode_percent_bytes(raw[pos..eq], true) else { return Err(.BadEncoding) }
+            let v = if eq < amp {
+                match decode_percent_bytes(raw[(eq + 1usize)..amp], true) {
+                    Some(s) => s,
+                    None => { return Err(.BadEncoding) }
+                }
+            } else {
+                String.new()
+            }
+            out.push(KeyValue { key: k, value: v })
+        }
+        if amp == raw.len() { break }
+        pos = amp + 1usize
+    }
+    Ok(out)
+}
+
+pub fn parse_query_params(raw_target: str, max_params: usize) -> Result<Vec<KeyValue>, WebError> {
+    let b = raw_target.as_bytes()
+    let mut q = b.len()
+    let mut f = b.len()
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] == 35u8 {
+            f = i
+            break
+        }
+        if b[i] == 63u8 && q == b.len() {
+            q = i
+        }
+        i = i + 1usize
+    }
+    if q >= f { return Ok(Vec.new()) }
+    parse_kv_pairs(b[(q + 1usize)..f], 8192usize, max_params)
+}
+
+pub fn get_kv(pairs: [KeyValue], key: str) -> Option<String> {
+    let mut i = 0usize
+    while i < pairs.len() {
+        if pairs[i].key.as_str() == key {
+            return Some(pairs[i].value.clone())
+        }
+        i = i + 1usize
+    }
+    None
+}
+
+/// Returns the normalized safe relative asset path, rejecting traversal (`..`, `%2e%2e`),
+/// encoded slashes/backslashes, absolute paths, dotfiles, controls, and empty segments.
+pub fn safe_static_path(raw: str) -> Option<String> {
+    let rb = raw.as_bytes()
+    if rb.len() == 0usize || rb.len() > 256usize { return None }
+    // Check raw bytes first for backslash, NUL, or encoded separators/dots smuggling.
+    let mut ri = 0usize
+    while ri < rb.len() {
+        let c = rb[ri]
+        if c < 32u8 || c == 127u8 || c == 92u8 { return None }
+        ri = ri + 1usize
+    }
+    let Some(decoded) = decode_percent_bytes(rb, false) else { return None }
+    let b = decoded.as_bytes()
+    if b.len() == 0usize || b[0] == 47u8 || b[b.len() - 1usize] == 47u8 { return None }
+    // Also reject raw encoded slash/backslash when decoded count changes slashes.
+    let mut raw_slashes = 0usize
+    let mut k = 0usize
+    while k < rb.len() {
+        if rb[k] == 47u8 { raw_slashes = raw_slashes + 1usize }
+        k = k + 1usize
+    }
+    let mut dec_slashes = 0usize
+    let mut j = 0usize
+    while j < b.len() {
+        let c = b[j]
+        if c < 32u8 || c == 127u8 || c == 92u8 || c == 58u8 { return None }
+        if c == 47u8 { dec_slashes = dec_slashes + 1usize }
+        j = j + 1usize
+    }
+    if raw_slashes != dec_slashes { return None }
+    let segs = split_segments(b)
+    if segs.len() == 0usize { return None }
+    let mut s = 0usize
+    while s < segs.len() {
+        let seg_str = segs[s].clone()
+        let sb = seg_str.as_bytes()
+        if sb.len() == 0usize || sb[0] == 46u8 { return None }
+        let mut ci = 0usize
+        while ci < sb.len() {
+            let c = sb[ci]
+            let ok = (c >= 65u8 && c <= 90u8) ||
+                (c >= 97u8 && c <= 122u8) ||
+                (c >= 48u8 && c <= 57u8) ||
+                c == 45u8 ||
+                c == 95u8 ||
+                c == 46u8
+            if !ok { return None }
+            ci = ci + 1usize
+        }
+        s = s + 1usize
+    }
+    Some(decoded)
+}

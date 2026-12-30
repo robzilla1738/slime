@@ -1,0 +1,494 @@
+//! Context-aware HTML, attribute, URL, JS/JSON, header, and SSE escaping plus
+//! composable SSR `HtmlBuf` component helpers.
+
+/// Trusted HTML fragment. Construct only via escaping builders in this module.
+pub struct HtmlChunk {
+    pub html: String,
+}
+
+impl HtmlChunk {
+    pub fn as_str(self) -> str from self {
+        self.html.as_str()
+    }
+
+    pub fn into_string(take self) -> String {
+        self.html
+    }
+}
+
+fn push_ascii_byte(mut out: String, b: u8) {
+    let _ = out.push_scalar(b.to_u32())
+}
+
+fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn hex_digit_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+fn push_hex_u16_escape(mut out: String, val: u32) {
+    out.push_str("\\u")
+    push_ascii_byte(mut out, hex_digit_lower(((val >> 12u32) & 0xfu32).to_u8()))
+    push_ascii_byte(mut out, hex_digit_lower(((val >> 8u32) & 0xfu32).to_u8()))
+    push_ascii_byte(mut out, hex_digit_lower(((val >> 4u32) & 0xfu32).to_u8()))
+    push_ascii_byte(mut out, hex_digit_lower((val & 0xfu32).to_u8()))
+}
+
+fn append_utf8_char(mut out: String, b: [u8], i: usize) -> usize {
+    let c0 = b[i]
+    if c0 < 128u8 {
+        push_ascii_byte(mut out, c0)
+        return i + 1usize
+    }
+    let mut end = i + 1usize
+    while end < b.len() && (b[end] & 0xc0u8) == 0x80u8 {
+        end = end + 1usize
+    }
+    let slice_len = end - i
+    if slice_len == 2usize && c0 >= 194u8 && c0 <= 223u8 {
+        let cp = ((c0 & 31u8).to_u32() << 6u32) | (b[i + 1usize] & 63u8).to_u32()
+        let _ = out.push_scalar(cp)
+    } else if slice_len == 3usize && c0 >= 224u8 && c0 <= 239u8 {
+        let cp = ((c0 & 15u8).to_u32() << 12u32) |
+            ((b[i + 1usize] & 63u8).to_u32() << 6u32) |
+            (b[i + 2usize] & 63u8).to_u32()
+        let _ = out.push_scalar(cp)
+    } else if slice_len == 4usize && c0 >= 240u8 && c0 <= 244u8 {
+        let cp = ((c0 & 7u8).to_u32() << 18u32) |
+            ((b[i + 1usize] & 63u8).to_u32() << 12u32) |
+            ((b[i + 2usize] & 63u8).to_u32() << 6u32) |
+            (b[i + 3usize] & 63u8).to_u32()
+        let _ = out.push_scalar(cp)
+    } else {
+        let _ = out.push_scalar(0xfffdu32)
+    }
+    end
+}
+
+/// Escapes untrusted text for HTML body context (`&`, `<`, `>`, `"`, `'`, strips NUL).
+pub fn escape_html_text(src: str) -> String {
+    let b = src.as_bytes()
+    let mut out = String.with_capacity(b.len())
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c == 38u8 {
+            out.push_str("&amp;")
+            i = i + 1usize
+        } else if c == 60u8 {
+            out.push_str("&lt;")
+            i = i + 1usize
+        } else if c == 62u8 {
+            out.push_str("&gt;")
+            i = i + 1usize
+        } else if c == 34u8 {
+            out.push_str("&quot;")
+            i = i + 1usize
+        } else if c == 39u8 {
+            out.push_str("&#39;")
+            i = i + 1usize
+        } else if c == 0u8 {
+            let _ = out.push_scalar(0xfffdu32)
+            i = i + 1usize
+        } else {
+            i = append_utf8_char(mut out, b, i)
+        }
+    }
+    out
+}
+
+/// Escapes untrusted text for double-quoted HTML attributes, replacing C0/DEL controls.
+pub fn escape_html_attr(src: str) -> String {
+    let b = src.as_bytes()
+    let mut out = String.with_capacity(b.len())
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c == 38u8 {
+            out.push_str("&amp;")
+            i = i + 1usize
+        } else if c == 60u8 {
+            out.push_str("&lt;")
+            i = i + 1usize
+        } else if c == 62u8 {
+            out.push_str("&gt;")
+            i = i + 1usize
+        } else if c == 34u8 {
+            out.push_str("&quot;")
+            i = i + 1usize
+        } else if c == 39u8 {
+            out.push_str("&#39;")
+            i = i + 1usize
+        } else if c == 96u8 {
+            out.push_str("&#96;")
+            i = i + 1usize
+        } else if c < 32u8 || c == 127u8 {
+            let _ = out.push_scalar(32u32)
+            i = i + 1usize
+        } else {
+            i = append_utf8_char(mut out, b, i)
+        }
+    }
+    out
+}
+
+/// Escapes a string for safe embedding inside inline `<script>` JS literals or JSON.
+/// Prevents `</script>`, `<!--`, quote breakout, and JS line separators U+2028/U+2029.
+pub fn escape_js_string(src: str) -> String {
+    let b = src.as_bytes()
+    let mut out = String.with_capacity(b.len())
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 {
+            out.push_str("\\\\")
+            i = i + 1usize
+        } else if c == 34u8 {
+            out.push_str("\\\"")
+            i = i + 1usize
+        } else if c == 39u8 {
+            out.push_str("\\u0027")
+            i = i + 1usize
+        } else if c == 60u8 {
+            out.push_str("\\u003c")
+            i = i + 1usize
+        } else if c == 62u8 {
+            out.push_str("\\u003e")
+            i = i + 1usize
+        } else if c == 38u8 {
+            out.push_str("\\u0026")
+            i = i + 1usize
+        } else if c == 47u8 {
+            out.push_str("\\/")
+            i = i + 1usize
+        } else if c == 10u8 {
+            out.push_str("\\n")
+            i = i + 1usize
+        } else if c == 13u8 {
+            out.push_str("\\r")
+            i = i + 1usize
+        } else if c == 9u8 {
+            out.push_str("\\t")
+            i = i + 1usize
+        } else if c < 32u8 || c == 127u8 {
+            push_hex_u16_escape(mut out, c.to_u32())
+            i = i + 1usize
+        } else if c == 0xe2u8 && i + 2usize < b.len() && b[i + 1usize] == 0x80u8 && b[i + 2usize] == 0xa8u8 {
+            out.push_str("\\u2028")
+            i = i + 3usize
+        } else if c == 0xe2u8 && i + 2usize < b.len() && b[i + 1usize] == 0x80u8 && b[i + 2usize] == 0xa9u8 {
+            out.push_str("\\u2029")
+            i = i + 3usize
+        } else {
+            i = append_utf8_char(mut out, b, i)
+        }
+    }
+    out
+}
+
+/// Escapes raw JSON bytes before embedding inside `<script type="application/json">`.
+pub fn escape_inline_json(json: str) -> String {
+    let b = json.as_bytes()
+    let mut out = String.with_capacity(b.len())
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c == 60u8 {
+            out.push_str("\\u003c")
+            i = i + 1usize
+        } else if c == 62u8 {
+            out.push_str("\\u003e")
+            i = i + 1usize
+        } else if c == 38u8 {
+            out.push_str("\\u0026")
+            i = i + 1usize
+        } else if c == 0xe2u8 && i + 2usize < b.len() && b[i + 1usize] == 0x80u8 && b[i + 2usize] == 0xa8u8 {
+            out.push_str("\\u2028")
+            i = i + 3usize
+        } else if c == 0xe2u8 && i + 2usize < b.len() && b[i + 1usize] == 0x80u8 && b[i + 2usize] == 0xa9u8 {
+            out.push_str("\\u2029")
+            i = i + 3usize
+        } else {
+            i = append_utf8_char(mut out, b, i)
+        }
+    }
+    out
+}
+
+fn starts_with_ci(b: [u8], prefix: [u8]) -> bool {
+    if b.len() < prefix.len() { return false }
+    let mut i = 0usize
+    while i < prefix.len() {
+        if to_lower_ascii(b[i]) != to_lower_ascii(prefix[i]) { return false }
+        i = i + 1usize
+    }
+    true
+}
+
+/// Rejects control characters, backslashes, whitespace-obfuscated schemes,
+/// and non-allowlisted schemes in HTML URL attributes (`href`, `src`, `action`).
+pub fn sanitize_url(raw: str) -> Option<String> {
+    let b = raw.as_bytes()
+    if b.len() == 0usize { return None }
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c <= 32u8 || c == 127u8 || c == 92u8 { return None }
+        i = i + 1usize
+    }
+    // Check relative URLs first (disallowing protocol-relative `//`).
+    if b[0] == 47u8 {
+        if b.len() >= 2usize && b[1] == 47u8 { return None }
+        return Some(String.from(raw))
+    }
+    if b[0] == 35u8 || b[0] == 63u8 {
+        return Some(String.from(raw))
+    }
+    if b[0] == 46u8 {
+        if b.len() == 1usize || (b.len() >= 2usize && b[1] == 47u8) {
+            return Some(String.from(raw))
+        }
+        if b.len() >= 2usize && b[1] == 46u8 && (b.len() == 2usize || b[2] == 47u8) {
+            return Some(String.from(raw))
+        }
+    }
+    if starts_with_ci(b, "http://".as_bytes()) ||
+        starts_with_ci(b, "https://".as_bytes()) ||
+        starts_with_ci(b, "mailto:".as_bytes())
+    {
+        return Some(String.from(raw))
+    }
+    // Allow plain relative path segments with no colon before `/`, `?`, or `#`.
+    let mut k = 0usize
+    while k < b.len() && b[k] != 47u8 && b[k] != 63u8 && b[k] != 35u8 {
+        if b[k] == 58u8 || b[k] == 38u8 { return None }
+        k = k + 1usize
+    }
+    Some(String.from(raw))
+}
+
+/// Validates a redirect target strictly as a same-origin relative path (`/foo`).
+/// Blocks open redirects (`https://evil.test`, `//evil.test`, `/\evil.test`, CRLF).
+pub fn sanitize_redirect(target: str) -> String {
+    let b = target.as_bytes()
+    if b.len() == 0usize || b[0] != 47u8 {
+        return String.from("/")
+    }
+    if b.len() >= 2usize && (b[1] == 47u8 || b[1] == 92u8) {
+        return String.from("/")
+    }
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c <= 32u8 || c == 127u8 || c == 92u8 {
+            return String.from("/")
+        }
+        i = i + 1usize
+    }
+    String.from(target)
+}
+
+/// Validates an HTTP header value, rejecting CR, LF, NUL, DEL, and C0 controls (except HTAB).
+pub fn sanitize_header_value(val: str) -> Option<String> {
+    let b = val.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if (c < 32u8 && c != 9u8) || c == 127u8 { return None }
+        i = i + 1usize
+    }
+    Some(String.from(val))
+}
+
+fn is_safe_tag_or_attr_name(name: str) -> bool {
+    let b = name.as_bytes()
+    if b.len() == 0usize { return false }
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        let ok = (c >= 97u8 && c <= 122u8) ||
+            (c >= 48u8 && c <= 57u8) ||
+            c == 45u8
+        if !ok { return false }
+        i = i + 1usize
+    }
+    true
+}
+
+fn is_forbidden_attr(name: str) -> bool {
+    let nb = name.as_bytes()
+    if nb.len() >= 2usize && nb[0] == 111u8 && nb[1] == 110u8 {
+        return true
+    }
+    name == "srcdoc"
+}
+
+/// Escaping-by-default HTML builder for SSR templates and components.
+pub struct HtmlBuf {
+    pub out: String,
+}
+
+impl HtmlBuf {
+    pub fn new() -> HtmlBuf {
+        HtmlBuf { out: String.new() }
+    }
+
+    pub fn text(mut self, untrusted: str) {
+        let escaped = escape_html_text(untrusted)
+        self.out.push_str(escaped.as_str())
+    }
+
+    pub fn chunk(mut self, trusted: HtmlChunk) {
+        self.out.push_str(trusted.html.as_str())
+    }
+
+    pub fn open_raw(mut self, tag: str) {
+        if !is_safe_tag_or_attr_name(tag) { return }
+        self.out.push_str("<")
+        self.out.push_str(tag)
+    }
+
+    pub fn attr(mut self, name: str, untrusted_val: str) {
+        if !is_safe_tag_or_attr_name(name) || is_forbidden_attr(name) { return }
+        self.out.push_str(" ")
+        self.out.push_str(name)
+        self.out.push_str("=\"")
+        let escaped = escape_html_attr(untrusted_val)
+        self.out.push_str(escaped.as_str())
+        self.out.push_str("\"")
+    }
+
+    pub fn attr_bool(mut self, name: str, on: bool) {
+        if !on || !is_safe_tag_or_attr_name(name) || is_forbidden_attr(name) { return }
+        self.out.push_str(" ")
+        self.out.push_str(name)
+    }
+
+    pub fn attr_url(mut self, name: str, raw_url: str) {
+        if !is_safe_tag_or_attr_name(name) || is_forbidden_attr(name) { return }
+        match sanitize_url(raw_url) {
+            Some(clean) => {
+                self.out.push_str(" ")
+                self.out.push_str(name)
+                self.out.push_str("=\"")
+                let escaped = escape_html_attr(clean.as_str())
+                self.out.push_str(escaped.as_str())
+                self.out.push_str("\"")
+            }
+            None => {}
+        }
+    }
+
+    pub fn finish_open(mut self) {
+        self.out.push_str(">")
+    }
+
+    pub fn close(mut self, tag: str) {
+        if !is_safe_tag_or_attr_name(tag) { return }
+        self.out.push_str("</")
+        self.out.push_str(tag)
+        self.out.push_str(">")
+    }
+
+    /// Emits a JSON data block safe against `</script>` breakout for SSR hydration.
+    pub fn json_script(mut self, id: str, raw_json: str) {
+        self.out.push_str("<script type=\"application/json\" id=\"")
+        let eid = escape_html_attr(id)
+        self.out.push_str(eid.as_str())
+        self.out.push_str("\">")
+        let safe = escape_inline_json(raw_json)
+        self.out.push_str(safe.as_str())
+        self.out.push_str("</script>")
+    }
+
+    pub fn finish(take self) -> HtmlChunk {
+        HtmlChunk { html: self.out }
+    }
+}
+
+/// Encodes one Server-Sent Event safely, splitting `data` lines and stripping
+/// CR/LF/NUL from `id` and `event` so untrusted text cannot inject forged events.
+pub fn encode_sse_event(id: str, event: str, data: str) -> String {
+    let mut out = String.new()
+    let ib = id.as_bytes()
+    if ib.len() > 0usize {
+        out.push_str("id: ")
+        let mut i = 0usize
+        while i < ib.len() {
+            if ib[i] != 10u8 && ib[i] != 13u8 && ib[i] != 0u8 {
+                i = append_utf8_char(mut out, ib, i)
+            } else {
+                i = i + 1usize
+            }
+        }
+        out.push_str("\n")
+    }
+    let eb = event.as_bytes()
+    if eb.len() > 0usize {
+        out.push_str("event: ")
+        let mut i = 0usize
+        while i < eb.len() {
+            if eb[i] != 10u8 && eb[i] != 13u8 && eb[i] != 0u8 {
+                i = append_utf8_char(mut out, eb, i)
+            } else {
+                i = i + 1usize
+            }
+        }
+        out.push_str("\n")
+    }
+    let db = data.as_bytes()
+    out.push_str("data: ")
+    let mut i = 0usize
+    while i < db.len() {
+        let c = db[i]
+        if c == 13u8 {
+            out.push_str("\ndata: ")
+            if i + 1usize < db.len() && db[i + 1usize] == 10u8 {
+                i = i + 2usize
+            } else {
+                i = i + 1usize
+            }
+        } else if c == 10u8 {
+            out.push_str("\ndata: ")
+            i = i + 1usize
+        } else if c == 0u8 {
+            i = i + 1usize
+        } else {
+            i = append_utf8_char(mut out, db, i)
+        }
+    }
+    out.push_str("\n\n")
+    out
+}
+
+/// Formats one HTTP/1.1 chunked-transfer-encoding chunk (`<hex>\r\n<bytes>\r\n`).
+pub fn format_http_chunk(payload: [u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.with_capacity(payload.len() + 24usize)
+    let mut n = payload.len()
+    if n == 0usize {
+        return out
+    }
+    let mut rev: Vec<u8> = Vec.new()
+    while n > 0usize {
+        let d = (n % 16usize).to_u8()
+        rev.push(hex_digit_lower(d))
+        n = n / 16usize
+    }
+    let mut r = rev.len()
+    while r > 0usize {
+        r = r - 1usize
+        out.push(rev[r])
+    }
+    out.push(13u8)
+    out.push(10u8)
+    let mut i = 0usize
+    while i < payload.len() {
+        out.push(payload[i])
+        i = i + 1usize
+    }
+    out.push(13u8)
+    out.push(10u8)
+    out
+}

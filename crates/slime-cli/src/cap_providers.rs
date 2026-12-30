@@ -2256,11 +2256,16 @@ fn call_process_os(method: &str, args: &[Value]) -> Result<Value, TrapCode> {
                 None => opt_none(),
             },
         ),
-        // SIGINT/SIGTERM atomic shutdown flag is implemented in the native C11 runtime
-        // (`slime_cap_process.c`); `slime-cli` enforces `#![forbid(unsafe_code)]`, so VM/JIT
-        // host runs always observe `shutdown_requested() == false`.
-        "install_shutdown_signals" => Ok(Value::Unit),
-        "shutdown_requested" => Ok(Value::Bool(false)),
+        // Typed POSIX/Windows signal delivery runs in the native C11 runtime
+        // (`runtime/slime-rt-io/lifecycle/slime_lifecycle.c`); `slime-cli` enforces
+        // `#![forbid(unsafe_code)]`, so VM/JIT runs expose safe lifecycle defaults
+        // without installing OS signal handlers (see `slime_io::lifecycle`).
+        "install_shutdown_signals" | "install_signals" | "set_shutdown_phase" | "mark_stopped" => {
+            Ok(Value::Unit)
+        }
+        "shutdown_requested" | "shutdown_escalated" => Ok(Value::Bool(false)),
+        "poll_signal" | "wait_signal" | "signal_count" | "shutdown_count" | "shutdown_reason"
+        | "shutdown_phase" => Ok(Value::U32(0)),
         "stdin_readline" => {
             let mut line = String::new();
             Ok(match std::io::stdin().read_line(&mut line) {
@@ -2295,11 +2300,16 @@ fn call_process_mem(args_cap: &MemArgs, env_cap: &MemEnv, method: &str, args: &[
             })
         }
         "current_dir" => Ok(opt_none()),
-        // SIGINT/SIGTERM atomic shutdown flag is implemented in the native C11 runtime
-        // (`slime_cap_process.c`); `slime-cli` enforces `#![forbid(unsafe_code)]`, so VM/JIT
-        // host runs always observe `shutdown_requested() == false`.
-        "install_shutdown_signals" => Ok(Value::Unit),
-        "shutdown_requested" => Ok(Value::Bool(false)),
+        // Typed POSIX/Windows signal delivery runs in the native C11 runtime
+        // (`runtime/slime-rt-io/lifecycle/slime_lifecycle.c`); `slime-cli` enforces
+        // `#![forbid(unsafe_code)]`, so VM/JIT runs expose safe lifecycle defaults
+        // without installing OS signal handlers (see `slime_io::lifecycle`).
+        "install_shutdown_signals" | "install_signals" | "set_shutdown_phase" | "mark_stopped" => {
+            Ok(Value::Unit)
+        }
+        "shutdown_requested" | "shutdown_escalated" => Ok(Value::Bool(false)),
+        "poll_signal" | "wait_signal" | "signal_count" | "shutdown_count" | "shutdown_reason"
+        | "shutdown_phase" => Ok(Value::U32(0)),
         "stdin_readline" => Ok(opt_none()),
         "exit" => Err(TrapCode::Panic),
         _ => Err(TrapCode::MissingCapability),
