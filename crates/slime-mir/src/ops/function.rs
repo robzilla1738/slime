@@ -219,6 +219,10 @@ pub struct Function {
     pub is_render: bool,
     pub needs: CapabilitySet,
     pub param_count: usize,
+    /// Source parameter modes marked `take`, parallel to `locals[..param_count]`.
+    pub param_takes: Vec<bool>,
+    /// Send/Sync obligations carried across type erasure from the checked source signature.
+    pub carried_transfer: Vec<crate::semantics::Fact<crate::semantics::TransferObligation>>,
     /// Original lexical block ranges, retained across CFG lowering for debuggers.
     pub lexical_scopes: Vec<Span>,
     /// Lexical cleanup glue for resources represented as ordinary scalar handles
@@ -650,6 +654,8 @@ impl Function {
             is_render: false,
             needs: CapabilitySet::new(),
             param_count: 0,
+            param_takes: Vec::new(),
+            carried_transfer: Vec::new(),
             lexical_scopes: Vec::new(),
             narrow_views: Default::default(),
             call_cleanup: Default::default(),

@@ -1297,6 +1297,8 @@ mod tests {
             is_render: false,
             needs: CapabilitySet::default(),
             param_count: 1,
+            param_takes: vec![],
+            carried_transfer: vec![],
             lexical_scopes: vec![],
             narrow_views: Default::default(),
             call_cleanup: Default::default(),

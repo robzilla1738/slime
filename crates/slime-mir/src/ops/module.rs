@@ -62,6 +62,12 @@ pub struct ForallParam {
 #[derive(Clone, Debug)]
 pub struct Module {
     pub name: String,
+    /// Target label selected for this compiled artifact (`native` or `web`).
+    pub target: Option<String>,
+    /// Target labels declared by the package manifest (`["native", "web"]` by default).
+    pub declared_targets: Option<Vec<String>>,
+    /// Source-level nominal Send/Sync statuses preserved across type erasure for contract checks.
+    pub carried_type_transfer: Vec<crate::semantics::Fact<crate::semantics::TypeTransferFact>>,
     /// Secret<T> erases to its payload. Value recorders must therefore redact
     /// the whole module until per-value provenance survives lowering.
     pub contains_secrets: bool,
@@ -136,6 +142,9 @@ impl Module {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            target: None,
+            declared_targets: None,
+            carried_type_transfer: Vec::new(),
             contains_secrets: false,
             embedded_assets: Default::default(),
             structs: Vec::new(),
