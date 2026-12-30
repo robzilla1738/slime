@@ -602,25 +602,6 @@
     "std/verify.slime"
    ]
   },
-  "S07": {
-   "agent": "s07-builder",
-   "branch": "v0.1.0/work/S07-make-task-composition-natural",
-   "commit": "65bc73a625e08d8ac3515569d0adbcd4f961192f",
-   "evidence": "docs/v0.1.0/evidence/orders/S07/README.md",
-   "returned": "Round 2 (65bc73a6, PR #129) fixed ALL 7 Round 1 defects (s07_review_adversarial 13/13, t12_parity_part2 24/24, contracts_v007_sync 4/4, s07_task_composition 3/3, s07_composition 8/8, s07_par_disjoint_writes 3/3, and 6/7 s07_review_par_writes_adversarial). HOWEVER, once format_string stopped aborting early, disjoint_write_vec_string_and_assert_format_map_enum exposed a P0 silent handle-corruption / UAF / StaleHandle bug on Cranelift JIT: rt_par_for_reduce (crates/slime-cranelift/src/conc/scope.rs:745-757) spawns a fresh empty child JitHost per leaf and drops it on return, so writing String (or any HandleValue-bearing element) in par for i in 0..n { out[i] = \"updated\" } writes child-local handles into parent buffer out and drops the child host. Reproduced: n=16 VM=112 (allocs=34 frees=34), LLVM -O0 ASan+UBSan=112, Wasm32=112, Cranelift JIT=256 (16*16 for \"a\", \"updated\", and \"abcdefghijklmno\"; out[0]==\"updated\" is false; same for mut [String] param); n=10 JIT sum_len=100 (10*10) and len0/eq0 trap StaleHandle; n=5 JIT sum_len=25 (5*5) and len0/eq0 trap StaleHandle. Serial Vec<String> and par for Vec<Pair> pass all 4 backends (112). Fix in Round 3 (either support safe parent-owned HandleValue alloc/drop across rt_par_for_reduce workers or reject HandleValue-bearing disjoint-write element types with E0422 in t12.rs).",
-   "since": "2026-12-30T15:50:49Z",
-   "submitted": "2026-12-30T16:40:07Z",
-   "until": "2026-12-31T04:45:29Z",
-   "writes": [
-    "crates/slime-check/src/t12.rs",
-    "crates/slime-cranelift/src/conc/scope.rs",
-    "crates/slime-lower/src/conc/env.rs",
-    "crates/slime-lower/src/conc/par.rs",
-    "crates/slime-mir/src/passes/verify/mod.rs",
-    "crates/slime-tasks",
-    "docs/v0.1.0/evidence/orders/S07"
-   ]
-  },
   "T02": {
    "agent": "t02-builder",
    "branch": "v0.1.0/work/T02-keep-recording-fast-and-complete",
@@ -887,6 +868,24 @@
    "writes": [
     "docs/v0.1.0/evidence/orders/D09/README.md",
     "packages/media"
+   ]
+  },
+  "S07": {
+   "agent": "s07-builder",
+   "branch": "v0.1.0/work/S07-make-task-composition-natural",
+   "commit": "f765919792b28fa67ee982e461085677d9c49e2f",
+   "evidence": "docs/v0.1.0/evidence/orders/S07/README.md",
+   "returned": "Round 2 (65bc73a6, PR #129) fixed ALL 7 Round 1 defects (s07_review_adversarial 13/13, t12_parity_part2 24/24, contracts_v007_sync 4/4, s07_task_composition 3/3, s07_composition 8/8, s07_par_disjoint_writes 3/3, and 6/7 s07_review_par_writes_adversarial). HOWEVER, once format_string stopped aborting early, disjoint_write_vec_string_and_assert_format_map_enum exposed a P0 silent handle-corruption / UAF / StaleHandle bug on Cranelift JIT: rt_par_for_reduce (crates/slime-cranelift/src/conc/scope.rs:745-757) spawns a fresh empty child JitHost per leaf and drops it on return, so writing String (or any HandleValue-bearing element) in par for i in 0..n { out[i] = \"updated\" } writes child-local handles into parent buffer out and drops the child host. Reproduced: n=16 VM=112 (allocs=34 frees=34), LLVM -O0 ASan+UBSan=112, Wasm32=112, Cranelift JIT=256 (16*16 for \"a\", \"updated\", and \"abcdefghijklmno\"; out[0]==\"updated\" is false; same for mut [String] param); n=10 JIT sum_len=100 (10*10) and len0/eq0 trap StaleHandle; n=5 JIT sum_len=25 (5*5) and len0/eq0 trap StaleHandle. Serial Vec<String> and par for Vec<Pair> pass all 4 backends (112). Fix in Round 3 (either support safe parent-owned HandleValue alloc/drop across rt_par_for_reduce workers or reject HandleValue-bearing disjoint-write element types with E0422 in t12.rs).",
+   "since": "2026-12-30T15:50:49Z",
+   "submitted": "2026-12-30T16:53:14Z",
+   "writes": [
+    "crates/slime-check/src/t12.rs",
+    "crates/slime-cranelift/src/conc/scope.rs",
+    "crates/slime-lower/src/conc/env.rs",
+    "crates/slime-lower/src/conc/par.rs",
+    "crates/slime-mir/src/passes/verify/mod.rs",
+    "crates/slime-tasks",
+    "docs/v0.1.0/evidence/orders/S07"
    ]
   },
   "Y02": {
