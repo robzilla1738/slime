@@ -353,8 +353,8 @@ fn format_sqlite_literal(v: &DbValue) -> Result<String, DbErr> {
             }
         }
         DbValue::Text(s) => {
-            if s.bytes().any(|b| b == 0) {
-                // Use CAST(X'...' AS TEXT) so embedded NULs never truncate inside sqlite3 CLI.
+            if s.bytes().any(|b| b == 0 || b == b'\r') {
+                // Use CAST(X'...' AS TEXT) so embedded NULs never truncate and `\r` is not stripped by sqlite3 stdin.
                 let hex = bytes_to_hex(s.as_bytes());
                 return Ok(format!("CAST(X'{hex}' AS TEXT)"));
             }

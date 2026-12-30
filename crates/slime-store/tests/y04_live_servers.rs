@@ -185,16 +185,31 @@ fn live_sqlite_full_lifecycle_streaming_cancel_pool_and_zero_db_replay() {
         assert_eq!(rows[1].values[2], DbValue::Null);
         assert_eq!(rows[1].values[3], DbValue::Bytes(Vec::new()));
 
-        // Round 3: blank lines, CRLF, and error/sentinel-like lines inside quoted TEXT stay intact.
+        // Round 3/4: blank lines, bound CRLF (through format_sqlite_literal), and error/sentinel-like lines stay intact.
+        p_check
+            .exec("INSERT INTO y04_types (id, flag, note, raw, score) VALUES (?, ?, ?, ?, ?)", &[
+                DbValue::I64(3),
+                DbValue::Bool(true),
+                DbValue::Text("a\r\nb\r\nc".into()),
+                DbValue::Bytes(vec![0x0d, 0x0a]),
+                DbValue::Null,
+            ])
+            .expect("insert bound CRLF row");
+        let crlf_row = p_check
+            .query("SELECT note, raw FROM y04_types WHERE id = ?", &[DbValue::I64(3)])
+            .expect("select bound CRLF row");
+        assert_eq!(crlf_row[0].values[0], DbValue::Text("a\r\nb\r\nc".into()));
+        assert_eq!(crlf_row[0].values[1], DbValue::Bytes(vec![0x0d, 0x0a]));
+
         let tricky_rows = p_check
-            .query("SELECT 'top\n\nbottom', 'ok\nError: not an error\nend', 'top\n__SLIME_SQLITE_END_SENTINEL__', CAST(X'610D0A620D0A63' AS TEXT)", &[])
-            .expect("multiline blank, CRLF, and sentinel-like text");
+            .query("SELECT 'top\n\nbottom', 'ok\nError: not an error\nend', 'top\n__SLIME_SQLITE_END_SENTINEL__', ?", &[DbValue::Text("a\r\nb\r\nc".into())])
+            .expect("multiline blank, bound CRLF, and sentinel-like text");
         assert_eq!(tricky_rows[0].values[0], DbValue::Text("top\n\nbottom".into()));
         assert_eq!(tricky_rows[0].values[1], DbValue::Text("ok\nError: not an error\nend".into()));
         assert_eq!(tricky_rows[0].values[2], DbValue::Text("top\n__SLIME_SQLITE_END_SENTINEL__".into()));
         assert_eq!(tricky_rows[0].values[3], DbValue::Text("a\r\nb\r\nc".into()));
         let mut tricky_cur = p_check
-            .query_stream("SELECT 'top\n\nbottom', CAST(X'610D0A620D0A63' AS TEXT)", &[], 1, CancelToken::new())
+            .query_stream("SELECT 'top\n\nbottom', note FROM y04_types WHERE id = ?", &[DbValue::I64(3)], 1, CancelToken::new())
             .expect("stream tricky");
         let tsr = tricky_cur.next_row().expect("tsr").expect("some");
         assert_eq!(tsr.values[0], DbValue::Text("top\n\nbottom".into()));
