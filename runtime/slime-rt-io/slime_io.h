@@ -172,7 +172,6 @@ uint64_t slime_fnv1a64(const void *data, size_t len);
 void slime_rng_seed(slime_rng_t *rng, uint64_t seed);
 uint64_t slime_rng_next_u64(slime_rng_t *rng);
 double slime_rng_next_f64(slime_rng_t *rng);
-void slime_rng_fill_bytes(slime_rng_t *rng, uint8_t *dst, size_t len);
 
 /* Reactor event flags */
 #define SLIME_EV_READ  1u
@@ -230,14 +229,4 @@ void slime_io_free_names(char **names, size_t count);
 /* Real OS provider (kqueue on macOS, io_uring/epoll on Linux, IOCP on Windows). */
 slime_io_err_t slime_io_os_init(slime_io_t *io);
 const char *slime_io_os_reactor_name(const slime_io_t *io);
-
-/* Zero-syscall deterministic in-memory provider (Fs.Memory, Net.Loopback, Clock.Fixed, Random.Seeded). */
-slime_io_err_t slime_io_mem_init(slime_io_t *io, uint64_t rng_seed, uint64_t unix_epoch_ms);
-#ifndef SLIME_IO_NO_RECORD
-void slime_io_mem_set_sink(slime_io_t *io, slime_record_sink_fn sink, void *sink_ctx);
-#endif
-void slime_io_mem_fs_inject_fault(slime_io_t *io, const char *path, slime_io_err_t err);
-size_t slime_io_mem_fs_power_loss(slime_io_t *io);
-void slime_io_mem_clock_advance_ns(slime_io_t *io, uint64_t delta_ns);
-void slime_io_mem_net_add_dns(slime_io_t *io, const char *host, const uint8_t ip[4]);
 void slime_io_destroy(slime_io_t *io);

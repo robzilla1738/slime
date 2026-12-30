@@ -162,6 +162,15 @@ typedef struct slime_task_pool_stats_t {
     uint64_t max_wake_latency_ns;
     size_t approx_bytes;
     const char *io_driver;
+    size_t ready_count;
+    size_t running_count;
+    size_t runnable_count;
+    size_t live_tasks;
+    size_t reserved_bytes;
+    size_t committed_bytes;
+    size_t fiber_cache_count;
+    size_t fiber_cache_cap;
+    size_t stack_bytes;
 } slime_task_pool_stats_t;
 
 typedef int (*slime_blocking_fn)(void *ctx);
@@ -174,6 +183,8 @@ bool slime_task_pool_configure_admission(
     size_t max_admission,
     size_t max_helpers,
     size_t max_queue);
+bool slime_task_pool_set_stack_size(slime_task_pool_t *pool, size_t stack_bytes);
+bool slime_task_pool_configure_fiber_cache(slime_task_pool_t *pool, size_t max_per_worker);
 void slime_task_pool_get_stats(slime_task_pool_t *pool, slime_task_pool_stats_t *out);
 
 /* Wake every fiber currently parked on `fd` with result -3 so a closing
@@ -346,8 +357,6 @@ int slime_chan_send_wait_blocking(
     const void *item,
     uint64_t deadline_ns,
     void *out_rejected);
-/* Returns true if an unaccepted payload was removed and copied to out_rejected. */
-bool slime_chan_cancel_send_waiter(slime_chan_t *chan, slime_task_id_t task_id, void *out_rejected);
 /* Returns true if a rendezvous handoff had already committed and was copied to out_item. */
 bool slime_chan_cancel_recv_waiter(slime_chan_t *chan, slime_task_id_t task_id, void *out_item);
 size_t slime_chan_expire_waiters(slime_chan_t *chan, uint64_t now_ns);
