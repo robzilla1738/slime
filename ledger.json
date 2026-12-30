@@ -419,7 +419,7 @@
    "agent": "d03-builder",
    "branch": "v0.1.0/work/D03-loops-and-closures-that-go-anywhere",
    "since": "2026-12-30T10:00:16Z",
-   "until": "2026-12-30T22:57:51Z",
+   "until": "2026-12-30T23:00:28Z",
    "writes": [
     "crates/slime-check/src/calls/methods.rs",
     "crates/slime-check/src/calls/mod.rs",
@@ -462,6 +462,7 @@
     "crates/slime-hir/src/forms/expression/mod.rs",
     "crates/slime-hir/src/forms/item/functions.rs",
     "crates/slime-hir/src/forms/item/mod.rs",
+    "crates/slime-hir/src/forms/item/registration.rs",
     "crates/slime-hir/src/hir/expr.rs",
     "crates/slime-hir/src/hir/items.rs",
     "crates/slime-hir/src/method_names.rs",
