@@ -593,6 +593,43 @@
     "docs/v0.1.0/evidence/orders/B03"
    ]
   },
+  "C04": {
+   "agent": "c04-builder",
+   "branch": "v0.1.0/work/C04-contain-a-failure-to-the-task-that-faile",
+   "since": "2026-12-30T19:10:00Z",
+   "until": "2026-12-31T07:10:00Z",
+   "writes": [
+    "crates/slime-cranelift/src/conc.rs",
+    "crates/slime-cranelift/src/conc/locks.rs",
+    "crates/slime-cranelift/src/conc/scope.rs",
+    "crates/slime-cranelift/src/containment.rs",
+    "crates/slime-cranelift/src/lib.rs",
+    "crates/slime-cranelift/tests/c04_jit_containment.rs",
+    "crates/slime-llvm/src/containment.rs",
+    "crates/slime-llvm/src/driver.rs",
+    "crates/slime-llvm/src/lib.rs",
+    "crates/slime-llvm/src/limits/mod.rs",
+    "crates/slime-llvm/src/ops/traps.rs",
+    "crates/slime-llvm/src/runtime/conc.rs",
+    "crates/slime-llvm/src/runtime/driver/wasm.rs",
+    "crates/slime-llvm/tests/c04_native_containment.rs",
+    "crates/slime-llvm/tests/c04_wasm_containment.rs",
+    "crates/slime-mir/src/containment",
+    "crates/slime-tasks/src/containment",
+    "crates/slime-tasks/src/frame.rs",
+    "crates/slime-tasks/src/lib.rs",
+    "crates/slime-tasks/src/sync.rs",
+    "crates/slime-tasks/tests/c04_containment.rs",
+    "crates/slime-vm/src/conc/intrinsics.rs",
+    "crates/slime-vm/src/conc/scheduler.rs",
+    "crates/slime-vm/src/containment.rs",
+    "crates/slime-vm/src/lib.rs",
+    "crates/slime-vm/src/vm.rs",
+    "crates/slime-vm/tests/c04_vm_containment.rs",
+    "docs/v0.1.0/evidence/orders/C04",
+    "runtime/slime-rt-web/slime_host.mjs"
+   ]
+  },
   "W05": {
    "agent": "w05-builder",
    "branch": "v0.1.0/work/W05-test-a-whole-system-in-one-process",
