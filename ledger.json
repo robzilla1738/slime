@@ -660,6 +660,23 @@
     "docs/v0.1.0/evidence/orders/W02"
    ]
   },
+  "W05": {
+   "agent": "w05-builder",
+   "branch": "v0.1.0/work/W05-test-a-whole-system-in-one-process",
+   "commit": "be6905e4cbd3ca828239f161cc2106475bd82e3b",
+   "evidence": "docs/v0.1.0/evidence/orders/W05/README.md",
+   "returned": "Round 1 blind adversarial review (be6905e4, PR #148): 16/19 blind tests in w05_review_adversarial.rs failed live on Linux x86-64 boat.dev \u2014 self-reported NonAtomicSnapshotNoSyncDir flag leaving all 7 WAL frames (315B) intact on disk; bounded_soak_oracle disabling log-divergence & idempotency checks (missed 6/11 NonIdempotentRetry); mark_seen_req folding dedup_max over unapplied req_id=1 hole (519 vs 1519); SimDisk unsynced rename+remove losing durable source 'a' (2 repros); WakeupReorder shuffling seq only (0/60 reorders); SimNetwork dup-of-corrupt lying corrupted=false, partial frag silent truncation with dropped=0, dup bypassing partial_fragment_bytes; World queue overflow leaking network.in_flight=4; World::restore leaking future edge_coverage; NodeClock::new i64 wrap; VmServiceAdapter module-name-only sha256 collision & Net::send u64->u32 truncation; W05WLD01 permille clamp, >256B path encode/decode mismatch, shrink invariant drift (inv_A->inv_B); search_world common-feature spam flooding corpus & stale sort; plus InstallSnapshot term-mismatch stale-log retention and NetFlap missing from sample_auto_fault.",
+   "since": "2026-12-30T17:49:04Z",
+   "submitted": "2026-12-30T18:13:43Z",
+   "until": "2026-12-31T06:22:39Z",
+   "writes": [
+    "crates/slime-replay/src/sim.rs",
+    "crates/slime-replay/src/world",
+    "crates/slime-replay/tests/w05_world_sim.rs",
+    "docs/v0.1.0/evidence/orders/W05",
+    "std/sim.slime"
+   ]
+  },
   "X07": {
    "agent": "x07-builder",
    "branch": "v0.1.0/work/X07-ship-an-audio-processor-across-hosts",
@@ -927,21 +944,6 @@
   }
  },
  "review": {
-  "W05": {
-   "agent": "w05-builder",
-   "branch": "v0.1.0/work/W05-test-a-whole-system-in-one-process",
-   "commit": "be6905e4cbd3ca828239f161cc2106475bd82e3b",
-   "evidence": "docs/v0.1.0/evidence/orders/W05/README.md",
-   "since": "2026-12-30T17:49:04Z",
-   "submitted": "2026-12-30T18:13:43Z",
-   "writes": [
-    "crates/slime-replay/src/sim.rs",
-    "crates/slime-replay/src/world",
-    "crates/slime-replay/tests/w05_world_sim.rs",
-    "docs/v0.1.0/evidence/orders/W05",
-    "std/sim.slime"
-   ]
-  },
   "Y04": {
    "agent": "y04-builder",
    "branch": "v0.1.0/work/Y04-support-production-data-applications",
