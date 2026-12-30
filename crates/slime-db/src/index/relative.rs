@@ -269,8 +269,8 @@ impl Navigation {
         has_preserved: bool,
         byte_delta: i64,
         old_end: u32,
-        file: FileId,
     ) -> bool {
+        let file = FileId(hir.id.0);
         if has_preserved || self.has_unowned || self.definitions.len() != hir.defs.len() {
             return false;
         }

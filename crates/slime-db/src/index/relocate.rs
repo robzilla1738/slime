@@ -506,12 +506,9 @@ pub(super) fn restore_same_bindings(
     if !preserved.is_empty() {
         for &(old, updated) in preserved {
             let di = declarations.partition_point(|d| d.base < old.start);
-            if let Some(d) = declarations.get_mut(di).filter(|d| d.span() == old) {
-                d.projected.take();
-                d.rebase(updated)?;
-            } else {
-                return None;
-            }
+            let d = declarations.get_mut(di).filter(|d| d.span() == old)?;
+            d.projected.take();
+            d.rebase(updated)?;
         }
     }
     if byte_delta != 0 || local_delta != 0 {

@@ -377,7 +377,6 @@ impl FileIndex {
         Self::insert_rev_edges_for(&mut previous, &inserted_keys);
 
         let _ = insert_sorted_tail(&mut previous.symbols, kept_symbols, cmp_symbol);
-        let file = FileId(hir.id.0);
         if !previous.navigation.finish_incremental(
             hir,
             kept_declarations,
@@ -385,7 +384,6 @@ impl FileIndex {
             !preserved.is_empty(),
             byte_delta,
             old_range_end,
-            file,
         ) {
             previous.navigation.finish(hir);
         }

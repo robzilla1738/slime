@@ -18,17 +18,17 @@ use slime_hir::{
 use slime_syntax::ast::Visibility;
 
 /// Checks `def_id` in isolation and splices its type maps into `previous`.
-/// Returns `Ok(updated)` on clean match, or `Err(previous)` untouched on fallback.
+/// Returns `true` on clean match, or `false` leaving `previous` untouched on fallback.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_check_single_pure_fn(
     hir: &HirModule,
-    mut previous: CheckResult,
+    previous: &mut CheckResult,
     def_id: DefId,
     old_range: (u32, u32),
     has_generic_fns: bool,
     has_hir_linear: bool,
     changed_sigs: bool,
-) -> Result<CheckResult, CheckResult> {
+) -> bool {
     if changed_sigs
         || has_generic_fns
         || has_hir_linear
@@ -47,10 +47,10 @@ pub(crate) fn try_check_single_pure_fn(
             .is_some_and(|c| !c.is_empty())
         || previous.shader_only.contains(&def_id)
     {
-        return Err(previous);
+        return false;
     }
     let Some(f) = hir.fns.get(&def_id) else {
-        return Err(previous);
+        return false;
     };
     if f.from_std
         || f.name == "main"
@@ -78,18 +78,18 @@ pub(crate) fn try_check_single_pure_fn(
         || f.node_ids.end - f.node_ids.start > 512
         || (f.node_ids.start, f.node_ids.end) != old_range
     {
-        return Err(previous);
+        return false;
     }
     let Some(body) = &f.body else {
-        return Err(previous);
+        return false;
     };
     if !params_and_ret_pure(f) || !block_is_pure(body) {
-        return Err(previous);
+        return false;
     }
     let local_start = f.local_ids.start as usize;
     let local_end = f.local_ids.end as usize;
     let Some(locals_slice) = hir.locals.get(local_start..local_end) else {
-        return Err(previous);
+        return false;
     };
     let hir_base = f.node_ids.start;
     let local_base = f.local_ids.start;
@@ -102,7 +102,7 @@ pub(crate) fn try_check_single_pure_fn(
     let mut mini_locals = Vec::with_capacity(locals_slice.len());
     for l in locals_slice {
         let Some(new_id) = l.id.0.checked_sub(local_base) else {
-            return Err(previous);
+            return false;
         };
         let mut lc = l.clone();
         lc.id = LocalId(new_id);
@@ -179,7 +179,7 @@ pub(crate) fn try_check_single_pure_fn(
         || mini.extern_lends.as_deref().is_some_and(|m| !m.is_empty())
         || mini.opaque_returns.as_deref().is_some_and(|m| !m.is_empty())
     {
-        return Err(previous);
+        return false;
     }
     let (s, e) = old_range;
     for id in s..e {
@@ -210,7 +210,7 @@ pub(crate) fn try_check_single_pure_fn(
         previous.call_trait_ids.insert(HirId(id.0 + hir_base), tid);
     }
     previous.inferred_caps.remove(&def_id);
-    Ok(previous)
+    true
 }
 
 fn type_is_builtin_pure(ty: &HirType) -> bool {
@@ -231,17 +231,17 @@ fn params_and_ret_pure(f: &HirFn) -> bool {
             && p.refinement.is_none()
             && p.from_sources.is_empty()
             && p.ty.as_ref().is_some_and(type_is_builtin_pure)
-    }) && f.ret.as_ref().is_none_or(type_is_builtin_pure)
+    }) && f.ret.as_ref().map_or(true, type_is_builtin_pure)
 }
 
 fn pat_is_pure(pat: &HirPattern) -> bool {
     match &pat.kind {
         HirPatternKind::Wildcard | HirPatternKind::Literal { .. } => true,
         HirPatternKind::Binding { subpattern, .. } => {
-            subpattern.as_deref().is_none_or(pat_is_pure)
+            subpattern.as_deref().map_or(true, pat_is_pure)
         }
         HirPatternKind::Range { start, end, .. } => {
-            start.as_deref().is_none_or(pat_is_pure) && end.as_deref().is_none_or(pat_is_pure)
+            start.as_deref().map_or(true, pat_is_pure) && end.as_deref().map_or(true, pat_is_pure)
         }
         HirPatternKind::Tuple(ps) | HirPatternKind::Or(ps) => ps.iter().all(pat_is_pure),
         HirPatternKind::Path(..)
@@ -258,9 +258,9 @@ fn block_is_pure(block: &HirBlock) -> bool {
         HirStmtKind::Let { pattern, ty, from_sources, init, else_branch, .. } => {
             from_sources.is_empty()
                 && pat_is_pure(pattern)
-                && ty.as_deref().is_none_or(type_is_builtin_pure)
+                && ty.as_deref().map_or(true, type_is_builtin_pure)
                 && expr_is_pure(init)
-                && else_branch.as_deref().is_none_or(block_is_pure)
+                && else_branch.as_deref().map_or(true, block_is_pure)
         }
         HirStmtKind::Assign { target, value, .. } => expr_is_pure(target) && expr_is_pure(value),
         HirStmtKind::Expr { expr, .. } => expr_is_pure(expr),
@@ -268,7 +268,7 @@ fn block_is_pure(block: &HirBlock) -> bool {
         | HirStmtKind::ErrDefer { .. }
         | HirStmtKind::WorkgroupVar { .. }
         | HirStmtKind::Item => false,
-    }) && block.tail.as_deref().is_none_or(expr_is_pure)
+    }) && block.tail.as_deref().map_or(true, expr_is_pure)
 }
 
 fn expr_is_pure(expr: &HirExpr) -> bool {
@@ -284,22 +284,22 @@ fn expr_is_pure(expr: &HirExpr) -> bool {
         HirExprKind::If { cond, then_branch, else_branch } => {
             expr_is_pure(cond)
                 && block_is_pure(then_branch)
-                && else_branch.as_deref().is_none_or(expr_is_pure)
+                && else_branch.as_deref().map_or(true, expr_is_pure)
         }
         HirExprKind::While { cond, body, .. } => expr_is_pure(cond) && block_is_pure(body),
         HirExprKind::Match { scrutinee, arms } => {
             expr_is_pure(scrutinee)
                 && arms.iter().all(|a| {
                     pat_is_pure(&a.pattern)
-                        && a.guard.as_ref().is_none_or(expr_is_pure)
+                        && a.guard.as_ref().map_or(true, expr_is_pure)
                         && expr_is_pure(&a.body)
                 })
         }
         HirExprKind::Break { value, .. } | HirExprKind::Return(value) => {
-            value.as_deref().is_none_or(expr_is_pure)
+            value.as_deref().map_or(true, expr_is_pure)
         }
         HirExprKind::Range { start, end, .. } => {
-            start.as_deref().is_none_or(expr_is_pure) && end.as_deref().is_none_or(expr_is_pure)
+            start.as_deref().map_or(true, expr_is_pure) && end.as_deref().map_or(true, expr_is_pure)
         }
         HirExprKind::FormatString { parts } => parts.iter().all(|p| match p {
             HirFormatPart::Literal(_) => true,

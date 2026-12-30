@@ -1398,7 +1398,7 @@ impl SlimeDb {
                 let mir_ok = old
                     .verified
                     .as_ref()
-                    .is_none_or(|m| can_shift_mir_spans_from(m, fid, old_end, delta));
+                    .map_or(true, |m| can_shift_mir_spans_from(m, fid, old_end, delta));
                 diags_ok
                     && mir_ok
                     && old.index.shift_spans_from(fid, old_end, delta)
@@ -1752,66 +1752,61 @@ impl SlimeDb {
                                                 .all(|d| !diag_overlaps_range(d, &range))
                                         })
                                     });
-                                let mini_res = if signatures.is_empty()
+                                let mini_ok = signatures.is_empty()
                                     && old_check_clean_for_mini
                                     && summary.changed_defs.len() == 1
                                     && rechecked_ids.len() == 1
                                     && rechecked_ids[0] == summary.changed_defs[0]
                                     && old_rechecked_ranges.len() == 1
                                     && summary.hir_delta == 0
-                                {
-                                    crate::mini_check::try_check_single_pure_fn(
+                                    && crate::mini_check::try_check_single_pure_fn(
                                         &hir,
-                                        old_check_for_owned,
+                                        &mut old_check_for_owned,
                                         summary.changed_defs[0],
                                         old_rechecked_ranges[0],
                                         old_has_generic_fns,
                                         old_has_hir_linear,
                                         !signatures.is_empty(),
-                                    )
+                                    );
+                                if mini_ok {
+                                    OwnedCheckOutcome::Clean(old_check_for_owned)
                                 } else {
-                                    Err(old_check_for_owned)
-                                };
-                                match mini_res {
-                                    Ok(res) => OwnedCheckOutcome::Clean(res),
-                                    Err(old_check_for_owned) => {
-                                        match slime_check::check_module_same_bindings_owned(
-                                            &hir,
-                                            old_check_for_owned,
-                                            sig_cache,
-                                            &summary.changed_defs,
-                                            &rechecked_ids,
-                                            !signatures.is_empty(),
-                                            &reuse.ranges,
-                                            &old_rechecked_ranges,
-                                            summary.hir_delta,
-                                        ) {
-                                            OwnedCheckOutcome::Clean(mut res) => {
-                                                if let Some(diags) = saved_untouched_diags {
-                                                    if !direct_fast {
-                                                        res.diagnostics.extend(diags);
-                                                    }
+                                    match slime_check::check_module_same_bindings_owned(
+                                        &hir,
+                                        old_check_for_owned,
+                                        sig_cache,
+                                        &summary.changed_defs,
+                                        &rechecked_ids,
+                                        !signatures.is_empty(),
+                                        &reuse.ranges,
+                                        &old_rechecked_ranges,
+                                        summary.hir_delta,
+                                    ) {
+                                        OwnedCheckOutcome::Clean(mut res) => {
+                                            if let Some(diags) = saved_untouched_diags {
+                                                if !direct_fast {
+                                                    res.diagnostics.extend(diags);
                                                 }
-                                                OwnedCheckOutcome::Clean(res)
                                             }
-                                            OwnedCheckOutcome::WithErrors {
-                                                mut current,
+                                            OwnedCheckOutcome::Clean(res)
+                                        }
+                                        OwnedCheckOutcome::WithErrors {
+                                            mut current,
+                                            previous,
+                                        } => {
+                                            if let Some(diags) = saved_untouched_diags {
+                                                current.diagnostics.extend(diags);
+                                            }
+                                            OwnedCheckOutcome::WithErrors { current, previous }
+                                        }
+                                        OwnedCheckOutcome::Fallback(previous) => {
+                                            old_check_sigs = None;
+                                            try_check_module_incremental_owned(
+                                                &hir,
                                                 previous,
-                                            } => {
-                                                if let Some(diags) = saved_untouched_diags {
-                                                    current.diagnostics.extend(diags);
-                                                }
-                                                OwnedCheckOutcome::WithErrors { current, previous }
-                                            }
-                                            OwnedCheckOutcome::Fallback(previous) => {
-                                                old_check_sigs = None;
-                                                try_check_module_incremental_owned(
-                                                    &hir,
-                                                    previous,
-                                                    &reuse.ranges,
-                                                    None,
-                                                )
-                                            }
+                                                &reuse.ranges,
+                                                None,
+                                            )
                                         }
                                     }
                                 }
