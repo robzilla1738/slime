@@ -474,6 +474,17 @@
     "runtime/slime-rt-c"
    ]
   },
+  "D05": {
+   "agent": "d05-builder",
+   "branch": "v0.1.0/work/D05-safe-cryptography-by-default",
+   "since": "2026-12-30T12:36:41Z",
+   "until": "2026-12-31T00:36:41Z",
+   "writes": [
+    "crates/slime-check/src/checker/incremental.rs",
+    "crates/slime-check/src/secret",
+    "std/crypto"
+   ]
+  },
   "D07": {
    "agent": "d07-builder",
    "branch": "v0.1.0/work/D07-let-types-clean-up-after-themselves",
