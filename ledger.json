@@ -226,6 +226,12 @@
   }
  },
  "active": {
+  "H13": {
+   "agent": "birch",
+   "branch": "v0.1.0/work/H13-split-the-command-line-tool",
+   "since": "2026-12-30T01:11:05Z",
+   "until": "2026-12-30T13:11:05Z"
+  },
   "H14": {
    "agent": "larch",
    "branch": "v0.1.0/work/H14-split-the-c-runtimes-and-set-their-edge",
