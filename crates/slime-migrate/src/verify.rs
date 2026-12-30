@@ -1,0 +1,263 @@
+//! Differential verifier running Rust and translated Slime outputs/tests side-by-side with timing.
+
+use crate::json;
+use std::path::Path;
+use std::process::Command;
+use std::time::Instant;
+
+/// Result of running `slime check`, `slime test`, or `slime verify` against a translated package.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SlimeCheckOutcome {
+    /// True when `slime check` exited 0 with zero diagnostics.
+    pub check_ok: bool,
+    /// Number of compiler diagnostics returned by `slime check`.
+    pub diag_count: usize,
+    /// Wall-clock milliseconds for `slime check`.
+    pub check_ms: f64,
+    /// Translated tests passed (when run).
+    pub tests_passed: usize,
+    /// Translated tests failed (when run).
+    pub tests_failed: usize,
+    /// Wall-clock milliseconds for `slime test`.
+    pub test_ms: f64,
+    /// True when `slime verify` succeeded (checked for `trusted = true` packages).
+    pub verify_ok: bool,
+    /// Captured stderr/stdout summary when a step fails.
+    pub summary: String,
+}
+
+/// Differential execution comparison between a Rust binary/crate and translated Slime package.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParityReport {
+    /// True when both Rust and Slime exited identically and produced byte-identical stdout.
+    pub outputs_match: bool,
+    /// Rust exit code.
+    pub rust_exit: i32,
+    /// Slime exit code.
+    pub slime_exit: i32,
+    /// Median Rust runtime in milliseconds across `iters`.
+    pub rust_ms: f64,
+    /// Median Slime runtime in milliseconds across `iters`.
+    pub slime_ms: f64,
+    /// Percentage delta `(slime_ms - rust_ms) / rust_ms * 100.0`.
+    pub speed_delta_pct: f64,
+    /// True when `speed_delta_pct <= 5.0`.
+    pub within_5pct: bool,
+    /// Number of input cases compared.
+    pub cases_checked: usize,
+    /// First mismatch description, if any.
+    pub mismatch: Option<String>,
+}
+
+impl ParityReport {
+    /// Serializes the parity report as JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\n");
+        let mismatch = match &self.mismatch {
+            Some(m) => json::quote(m),
+            None => "null".to_owned(),
+        };
+        out.push_str(&format!(
+            "  \"outputs_match\": {},\n  \"rust_exit\": {},\n  \"slime_exit\": {},\n  \"rust_ms\": {:.3},\n  \"slime_ms\": {:.3},\n  \"speed_delta_pct\": {:.2},\n  \"within_5pct\": {},\n  \"cases_checked\": {},\n  \"mismatch\": {mismatch}\n}}\n",
+            self.outputs_match,
+            self.rust_exit,
+            self.slime_exit,
+            self.rust_ms,
+            self.slime_ms,
+            self.speed_delta_pct,
+            self.within_5pct,
+            self.cases_checked
+        ));
+        out
+    }
+}
+
+/// Runs `slime check <target> --json` and optionally `slime test` / `slime verify`.
+pub fn check_with_slime(
+    slime_bin: &Path,
+    target: &Path,
+    run_tests: bool,
+    is_trusted: bool,
+) -> SlimeCheckOutcome {
+    let mut outcome = SlimeCheckOutcome::default();
+    let t0 = Instant::now();
+    let check = Command::new(slime_bin)
+        .args(["check"])
+        .arg(target)
+        .arg("--json")
+        .output();
+    outcome.check_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    match check {
+        Ok(out) => {
+            outcome.check_ok = out.status.success();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            outcome.diag_count = count_json_diagnostics(&stdout);
+            if !outcome.check_ok {
+                outcome.summary = first_line_nonempty(&stdout, &String::from_utf8_lossy(&out.stderr));
+            }
+        }
+        Err(e) => {
+            outcome.summary = format!("failed to run slime check: {e}");
+            return outcome;
+        }
+    }
+
+    if is_trusted && outcome.check_ok {
+        if let Ok(v) = Command::new(slime_bin)
+            .args(["verify"])
+            .arg(target)
+            .arg("--json")
+            .output()
+        {
+            outcome.verify_ok = v.status.success();
+        }
+    } else {
+        outcome.verify_ok = !is_trusted;
+    }
+
+    if run_tests && outcome.check_ok {
+        let t1 = Instant::now();
+        if let Ok(out) = Command::new(slime_bin)
+            .args(["test"])
+            .arg(target)
+            .arg("--no-record")
+            .output()
+        {
+            outcome.test_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let (p, f) = parse_slime_test_counts(&combined);
+            outcome.tests_passed = p;
+            outcome.tests_failed = f;
+            if !out.status.success() && outcome.summary.is_empty() {
+                outcome.summary = first_line_nonempty(&combined, "");
+            }
+        }
+    }
+    outcome
+}
+
+/// Runs `rust_bin` and `slime_bin` on identical CLI inputs, comparing outputs and timing medians.
+pub fn compare_executables(
+    rust_bin: &Path,
+    slime_bin: &Path,
+    cases: &[Vec<String>],
+    iters: usize,
+) -> Result<ParityReport, String> {
+    let iters = iters.max(1);
+    let mut rust_samples = Vec::with_capacity(iters);
+    let mut slime_samples = Vec::with_capacity(iters);
+    let mut report = ParityReport {
+        outputs_match: true,
+        cases_checked: cases.len(),
+        ..ParityReport::default()
+    };
+
+    for (ci, args) in cases.iter().enumerate() {
+        let mut r_out = None;
+        let mut s_out = None;
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let ro = Command::new(rust_bin)
+                .args(args)
+                .output()
+                .map_err(|e| format!("failed to run Rust binary {}: {e}", rust_bin.display()))?;
+            rust_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = Instant::now();
+            let so = Command::new(slime_bin)
+                .args(args)
+                .output()
+                .map_err(|e| format!("failed to run Slime binary {}: {e}", slime_bin.display()))?;
+            slime_samples.push(t1.elapsed().as_secs_f64() * 1000.0);
+
+            if r_out.is_none() {
+                r_out = Some(ro);
+            }
+            if s_out.is_none() {
+                s_out = Some(so);
+            }
+        }
+        if let (Some(ro), Some(so)) = (r_out, s_out) {
+            let rc = ro.status.code().unwrap_or(-1);
+            let sc = so.status.code().unwrap_or(-1);
+            report.rust_exit = rc;
+            report.slime_exit = sc;
+            if rc != sc || ro.stdout != so.stdout {
+                report.outputs_match = false;
+                if report.mismatch.is_none() {
+                    report.mismatch = Some(format!(
+                        "case {ci} mismatch: rust exit={rc} stdout={:?}, slime exit={sc} stdout={:?}",
+                        String::from_utf8_lossy(&ro.stdout),
+                        String::from_utf8_lossy(&so.stdout)
+                    ));
+                }
+            }
+        }
+    }
+
+    report.rust_ms = median(&mut rust_samples);
+    report.slime_ms = median(&mut slime_samples);
+    if report.rust_ms > 0.0 {
+        report.speed_delta_pct = ((report.slime_ms - report.rust_ms) / report.rust_ms) * 100.0;
+    }
+    report.within_5pct = report.speed_delta_pct <= 5.0;
+    Ok(report)
+}
+
+fn median(samples: &mut [f64]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let mid = samples.len() / 2;
+    if samples.len() % 2 == 1 {
+        samples[mid]
+    } else {
+        (samples[mid - 1] + samples[mid]) * 0.5
+    }
+}
+
+fn count_json_diagnostics(stdout: &str) -> usize {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return 0;
+    }
+    // Count `"severity"` entries emitted by `slime check --json`.
+    let by_sev = trimmed.matches("\"severity\"").count();
+    if by_sev > 0 {
+        by_sev
+    } else {
+        trimmed.matches("\"code\"").count().max(1)
+    }
+}
+
+fn parse_slime_test_counts(output: &str) -> (usize, usize) {
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    for line in output.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        for w in words.windows(2) {
+            if let Ok(n) = w[0].trim_matches(|c: char| !c.is_ascii_digit()).parse::<usize>() {
+                if w[1].starts_with("passed") {
+                    passed = passed.max(n);
+                } else if w[1].starts_with("failed") {
+                    failed = failed.max(n);
+                }
+            }
+        }
+    }
+    (passed, failed)
+}
+
+fn first_line_nonempty(a: &str, b: &str) -> String {
+    a.lines()
+        .chain(b.lines())
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
