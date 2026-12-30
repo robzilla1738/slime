@@ -2,10 +2,10 @@
 
 - **Order:** V05 (`docs/v0.1.0/work/V05.md`)
 - **Scorecard rows:** `A01`, `A17`, `A18`, `A27`, `A28` (plus tracked `B02` disclosed variable-length trivia gap at `crates/slime-syntax/src/incremental.rs:286`)
-- **Integration base:** `01b73af4d08c24ca608cc21090a5cee312e30c0b` (merged latest `origin/v0.1.0/integration` at `3e1939cf4b8422309f9dc7159cebfd6213c44b56` incl. `L08`, `D10`, `S03`, `P04`, `opt-stdlib-dedup`, `G03`, `C01`)
+- **Integration base:** `01b73af4d08c24ca608cc21090a5cee312e30c0b` (Round 1 merged `3e1939cf`, Round 2 merged `71b29391`, Round 3 benchmarked on `cddde599` and finalized on `6fea81c6` incl. `L08`, `D10`, `S03`, `P04`, `opt-stdlib-dedup`, `G03`, `C01`, `D07`, `S06`, `P05`, hotfix PR #113, `G11`, `M01` — zero V05 file overlap between `cddde599` and `6fea81c6`)
 - **Proof-first commit:** `dd9cf4cf`
-- **Benchmarked Linux commit (equal-length 18-char checkouts):** `5586c547f4142a6e953f022f1d97b6db94e2b1b2` (short: `5586c547`; exact code before clippy syntax-only `.is_none_or` -> `.map_or(true, ...)` fixes)
-- **Final code commit:** `18a647fe` (plus this evidence commit)
+- **Benchmarked Linux commits (equal-length 18-char checkouts):** Round 1 `5586c547f4142a6e953f022f1d97b6db94e2b1b2` (short: `5586c547`); Round 3 `34e54529` vs `cddde599` (`slime-h` vs `slime-b`)
+- **Code commits:** Round 1 `18a647fe`, Round 2 `2aa45e00` / `64ebfbd7`, Round 3 `882e7e3b` / `34e54529` (plus this evidence commit)
 - **Hosts & toolchains:**
   - macOS ARM64: Apple M5 Max (18 cores), `rustc 1.100.1`, `node v26.15.1`
   - Linux x86-64 (`boat.dev --from slime-v010-base`, `large`, 8 vCPU AMD EPYC / 15 GiB RAM, sandbox deleted): `rustc 1.101.0`, `clang 23.1.8`, `node v24.22.1`, `Python 3.12.3`
@@ -137,4 +137,67 @@ Round 2 verification (macOS ARM64, merged latest `origin/v0.1.0/integration`):
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: 0 warnings.
 - `slime-db::v05_proof_first` **6/6**, `incremental_trials` **2/2**, `editor_identity` **19/19**, `b02_incremental_soundness` **2/2**, `l08_comptime_invalidation` **2/2**, `l08_review_db_adversarial` **3/3**.
 - `slime-cli::v05_watch_proof` **4/4**, `slime-cli` watch unit tests **30/30**, `bench/v06/check-watch.mjs 40 5` PASS (`startup 54.04 ms`, `comment p50 6.71 ms`, `leaf p50 6.12 ms`, `signature-break 2.96 ms`, `signature-repair 8.72 ms`, `standaloneChecks: 4`).
-- `bash tools/check_docs_codeblocks.sh`, `python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration`, and `git diff --check` clean; zero `/Users/` hits.
+- `bash tools/check_docs_codeblocks.sh`, `python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration`, and `git diff --check` clean; zero host home-directory paths.
+
+## Round 3 fixes and verification (responding to `#680` / `#681`)
+
+Code changes (`882e7e3b`, merged `origin/v0.1.0/integration` @ `cddde599` into `34e54529`):
+1. **Fast path 1d atomicity (`crates/slime-db/src/db.rs`, `crates/slime-db/src/index.rs`, `crates/slime-db/src/index/relative.rs`):** added read-only `Navigation::can_shift_spans_from` and `FileIndex::can_shift_spans_from` and checked `old.index.can_shift_spans_from(fid, old_end, delta)` before mutating `old.hir` via `shift_hir_spans_from`.
+2. **Watch hot-path overhead (`crates/slime-db/src/db.rs`, `crates/slime-cli/src/test_watch.rs`):** exposed `pub fn has_diagnostics` and added `SlimeDb::set_file_for_watch` (`populate_reused = false`) to skip cloning thousands of discarded `reused_defs` strings; `WatchDb::apply_edit` now skips `diagnostics()` when `!has_diagnostics()` and skips `check_unresolved_imports` when `hir.imports.is_empty()`.
+3. **`mini_check` pure scalar callee stubs (`crates/slime-db/src/mini_check.rs`):** extended `try_check_single_pure_fn` to stub up to 16 direct non-generic pure scalar free-function callees with disjoint `HirId`s / `LocalId`s, guarded by `hir.array_const_exprs.is_empty()`, callee `inferred_caps` empty, and `!shader_only.contains(&cid)`. Added regression `mini_check_callee_stub_matches_cold_check` in `crates/slime-db/tests/v05_proof_first.rs`.
+4. **1,000,000 randomized differential edits (`crates/slime-db/tests/v05_proof_first.rs`):** added ignored test `v05_1m_random_edits_differential` (`SLIME_V05_DIFF_EDITS`, default `1_000_000`) comparing diagnostics JSON, verified MIR functions, document symbols, hover, and `goto_definition` against a fresh `SlimeDb::new()` on every edit across parallel workers.
+
+### Round 3 macOS ARM64 (`M5 Max`, `rustc 1.100.1`, `node v26.15.1`)
+
+| Benchmark / Suite | Result |
+|---|---|
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | 0 warnings |
+| `slime-db::v05_proof_first` | **7/7** PASS |
+| `slime-db::incremental_trials` / `b02_incremental_soundness` / `l08_comptime_invalidation` / `l08_review_db_adversarial` | **2/2**, **2/2**, **2/2**, **3/3** PASS |
+| `slime-db::editor_identity` (release) | **19/19** PASS |
+| `slime-cli::v05_watch_proof` / `slime-cli` watch unit tests | **4/4**, **30/30** PASS |
+| `bench/v06/check-watch.mjs target/release/slime 40 5` | PASS (`startup 33.17 ms`, `comment p50 4.50 ms`, `leaf p50 4.80 ms`, `signature-break 2.63 ms`, `signature-repair 12.14 ms`, `standaloneChecks 4`) |
+| `v05_1m_random_edits_differential` (16 workers, release) | **`total_edits=1000000 diffs=0 elapsed_s=82.37 edits_per_sec=12141`** |
+| `v05_4m_workspace_benchmark` (`3,999,712` lines, 16 pkgs × 250k, 4 workers) | `cold_4w_ms=5456.86 ms`, `rss 14,083,211,264 -> 14,895,497,216 B`, `leaf` `(p50,p95,p99,max)=(4.24, 5.63, 6.80, 6.80) ms`, `body` `(4.04, 6.24, 26.08, 26.08) ms` (both `<50 ms`!) |
+| `v05_external_watch_p99_95k` (raw `fs::write`+wait under load avg `15.35–23.70`, `disk0 ~3,225 tps`) | `startup_ms=604.05 ms`, `non_leaf` `(248.75, 502.09, 798.10, 1216.67) ms`, `leaf` `(218.85, 744.22, 3059.73, 3961.82) ms` |
+| Split 95k watch probe (30 edits each, same loaded macOS host) | `non_leaf`: `write=(184.91, 261.52, 275.52, 275.52)`, `wait=(5.07, 8.23, 8.68, 8.68) ms`, `patch=(3.33, 4.42, 4.44, 4.44) ms`; `leaf`: `write=(210.23, 277.65, 283.36, 283.36)`, `wait=(5.08, 5.43, 5.48, 5.48) ms`, `patch=(3.32, 3.58, 3.73, 3.73) ms` (`<10 ms` p99/max!) |
+
+### Round 3 Linux x86-64 (`boat.dev`, `bx_nxan8hvx`, `rustc 1.101.0`, Ubuntu `clang 18.1.3`, `node v24.22.1`, deleted)
+
+This second shared `large` VM (8 vCPU AMD EPYC / 15 GiB RAM) ran roughly ~1.8–2× slower overall than the Round 1 VM (`v05_1m_cold` `workers=1: 10,742.63 ms` vs `5,833.94 ms`; `workers=4: 5,449.74 ms` vs `2,988.36 ms`; `v05_4m` `cold_4w_ms: 20,825.45 ms` vs `14,466.31 ms`).
+
+| Benchmark / Suite | Result |
+|---|---|
+| `v05_proof_first` (release) / `v05_watch_proof` (release) / `watch` unit tests | **7/7**, **4/4**, **31/31** PASS |
+| `bench/v06/check-watch.mjs target/release/slime 40 5` | PASS (`startup 26.47 ms`, `comment p50/p95=1.77/2.25 ms`, `leaf p50/p95=2.45/3.33 ms`, `signature-break 1.79 ms`, `signature-repair 3.51 ms`, `standaloneChecks 4`) |
+| `v05_external_watch_p99_95k` (`95,002` lines, 200 edits each) | `startup_ms=804.30 ms`; `non_leaf` `(7.33, 14.09, 15.65, 18.74) ms`; `leaf` `(7.58, 13.92, 17.00, 17.38) ms` — `non_leaf` dropped from `1.91× leaf` (Round 1) to `0.97× leaf` |
+| Split 95k watch probe (200 edits each, warmed) | `non_leaf`: `write=(0.43, 1.23, 2.1, 2.44)`, `wait=(4.47, 10.7, 15.6, 15.81)`, `total=(4.87, 11.82, 16.53, 16.97)`, `patch=(3.92, 9.55, 14.45, 14.71) ms`; `leaf`: `write=(0.7, 2.16, 3.6, 3.95)`, `wait=(9.05, 16.09, 20.99, 24.56)`, `total=(10.01, 17.52, 23.37, 25.64)`, `patch=(8.14, 14.45, 19.02, 23.01) ms` (shared VM throttled ~1.8× between `non_leaf` and `leaf`, reflected equally in `write`) |
+| `v05_1m_cold` / `v05_1m_edits` (`taskset -c 0-3`) | `workers=1: 10,742.63 ms`, `workers=4: 5,449.74 ms`; `core_leaf=(54.10, 81.02, 81.02) ms`, `body=(34.82, 108.31, 108.31) ms`, `app_leaf=(19.24, 29.91, 29.91) ms` |
+| `v05_4m_workspace_benchmark` (`3,999,712` lines, 16 pkgs, `taskset -c 0-3`) | `cold_4w_ms=20,825.45 ms`, `rss 11,685,699,584 -> 12,410,208,256 B`, `leaf=(25.46, 52.96, 62.13, 62.13) ms`, `body=(28.26, 38.87, 146.79, 146.79) ms` |
+| Paired 18-char `ci_perf_guard.py` (`slime-b` `cddde599` vs `slime-h` `34e54529`, no `SLIME_PERF_OVERRIDE`) | **`ci_perf_guard: OK`**: `compiler_bytes 42,230,056 -> 42,421,344` (**`+0.453%`**); binaries `hello 14,512`, `dispatch 125,760`, `shop 158,560`, `order_service 322,696` (all `+0 B`); caches `hello 0`, `dispatch 36,134`, `order_service 190,086` (`+0 B`), `shop 51,225 -> 51,224` (**`-1 B`**); single-shot `check_ms` `hello 2.15->1.83`, `dispatch 16.6->19.23`, `shop 32.82->17.48`, `order_service 66.05->61.46`; `release_build_ms` `hello 165.67->186.94`, `dispatch 2931.12->2939.23`, `shop 1915.29->1811.96`, `order_service 5389.38->4769.06` |
+| 5-round interleaved check on `bx_nxan8hvx` (reflects VM jitter on unchanged cold-check path) | `hello`: `check 2.73->2.75 (+0.73%)`, `build 166.39->174.99 (+5.17%)`; `dispatch`: `check 20.09->18.28 (-9.01%)`, `build 1792.86->1640.39 (-8.50%)`; `shop`: `check 23.12->22.81 (-1.34%)`, `build 1736.60->1837.25 (+5.80%)`; `order_service`: `check 45.40->51.34 (+13.08%)`, `build 4445.35->4803.66 (+8.06%)` |
+
+Round 3 commands:
+
+```bash
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo clippy --locked --workspace --all-targets -- -D warnings
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-db --test v05_proof_first -- --nocapture
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-cli --test v05_watch_proof -- --nocapture
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-cli --bin slime watch -- --nocapture
+SLIME_V05_DIFF_EDITS=1000000 cargo test --release --locked -p slime-db --test v05_proof_first v05_1m_random_edits_differential -- --ignored --nocapture
+cargo test --release --locked -p slime-db --test v05_proof_first v05_4m_workspace_benchmark -- --ignored --nocapture
+cargo test --release --locked -p slime-cli --test v05_watch_proof v05_external_watch_p99_95k -- --ignored --nocapture
+node bench/v06/check-watch.mjs target/release/slime 40 5
+python3 tools/ci_perf_guard.py --slime target/release/slime --out base_perf.json
+python3 tools/ci_perf_guard.py --slime target/release/slime --baseline base_perf.json --max-growth-pct 2 --out head_perf_cmp.json
+bash tools/check_docs_codeblocks.sh
+python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+git diff --check origin/v0.1.0/integration...HEAD
+```
+
+Updated status of Round 2 disclosures for coordinator `--missed` / `--second`:
+- **High-volume differential campaign:** CLOSED on macOS ARM64 (`1,000,000` randomized edits, `diffs=0`, `82.37 s`, `12,141 edits/sec`).
+- **`v05_4m` `body` p99 `<50 ms`:** PASSED on macOS ARM64 (`M5 Max`, 4 workers): `leaf p99 = 6.80 ms`, `body p99 = 26.08 ms` (`cold_4w = 5.46 s`). Shared Linux VM `bx_nxan8hvx` ran ~1.8–2× slower (Round 1 fast Linux VM: `leaf p99 = 40.18 ms`, `body p95 = 18.75 ms`, single outlier `73.77 ms`).
+- **`ext_watch_95k` p99 `<10 ms`:** On macOS ARM64 (split probe under heavy disk load), `wait_ms` p99/max was `8.68 ms` (`non_leaf`) / `5.48 ms` (`leaf`) and `patch_ms` p99/max was `4.44 ms` / `3.73 ms`, while contended APFS `fs::write` added `185–283 ms`. On Linux, Round 3 cut `non_leaf` from `1.91× leaf` to `0.97× leaf`; quiet dedicated Linux hardware timing remains open (`Round 1` fast VM `leaf p99` was `11.51 ms` before Round 3's `set_file_for_watch` / `mini_check` callee cuts).
+- **`A28` `v05_1m_cold` 4-core `<2 s`:** PASSED on M5 Max (`1,458.72 ms`, `3.05×`), `2,988.36 ms` on 4 pinned Linux AMD EPYC vCPUs (Round 1 fast VM; `5,449.74 ms` on throttled `bx_nxan8hvx`). Physical 1-to-64-core scaling and `1 s` moonshot remain open.
+- **Still open / out of scope:** multi-package non-leaf `slime check --watch` (still cold fallback until cross-package `SlimeDb` resolution exists), Windows, Linux-ARM64, external 4M-line watch run, quiet dedicated Linux hardware rerun, `A17` warm-daemon CLI / ownership-fixture campaigns, and `A18` Studio / W7 / CI-minutes campaigns.
