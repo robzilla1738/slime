@@ -95,6 +95,37 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    pub(super) fn resolve_container_elem_taint(&self, expr: &HirExpr) -> Taint {
+        match &expr.kind {
+            HirExprKind::Index { base, index }
+                if matches!(&index.kind, HirExprKind::Range { .. }) =>
+            {
+                self.resolve_container_elem_taint(base)
+            }
+            HirExprKind::MethodCall { base, method, .. }
+                if matches!(
+                    method.as_str(),
+                    "as_slice" | "as_mut_slice" | "slice" | "clone" | "to_vec" | "split_at"
+                ) =>
+            {
+                self.resolve_container_elem_taint(base)
+            }
+            _ => match place_root_and_field(expr) {
+                Some((root, Some(field))) => self
+                    .field_taint
+                    .get(&(root, field))
+                    .copied()
+                    .unwrap_or_default(),
+                Some((root, None)) => self
+                    .field_taint
+                    .get(&(root, "[]".to_owned()))
+                    .copied()
+                    .unwrap_or_default(),
+                None => Taint::PUBLIC,
+            },
+        }
+    }
+
     pub(super) fn restore_after_closure(
         &mut self,
         saved_locals: HashMap<LocalId, Taint>,
@@ -653,25 +684,17 @@ impl<'a> Analyzer<'a> {
                         span: index.span,
                     });
                 }
-                let tail_taint = match &index.kind {
+                let elem_taint = self.resolve_container_elem_taint(base);
+                match &index.kind {
                     HirExprKind::Range { .. } => {
-                        let elem_taint = place_root_local(base)
-                            .and_then(|root| self.field_taint.get(&(root, "[]".to_owned())).copied())
-                            .unwrap_or_default();
                         if elem_taint.any() {
                             Taint::CONTAINS
                         } else {
                             bt
                         }
                     }
-                    _ => {
-                        let elem_taint = place_root_local(base)
-                            .and_then(|root| self.field_taint.get(&(root, "[]".to_owned())).copied())
-                            .unwrap_or_default();
-                        bt.join(elem_taint)
-                    }
-                };
-                tail_taint
+                    _ => bt.join(elem_taint),
+                }
             }
             HirExprKind::Block(b) => self.eval_block(b),
             HirExprKind::If {

@@ -341,7 +341,17 @@ impl<'a> MirLowerCtx<'a> {
                 if matches!(inner.as_ref(), Ty::Secret(_)) && args.len() == 1 =>
             {
                 self.module.contains_secrets = true;
-                Some(self.lower_expr(bc, &args[0].value))
+                let raw = self.lower_expr(bc, &args[0].value);
+                let sp = MirSpan::new(args[0].span.file.0, args[0].span.start, args[0].span.end);
+                Some(bc.value(
+                    Type::U32,
+                    Rvalue::BinaryOp {
+                        op: slime_mir::BinOp::BitAnd,
+                        lhs: raw,
+                        rhs: Operand::Const(ConstValue::U32(1)),
+                    },
+                    sp,
+                ))
             }
             (Ty::TypeRef(inner), "declassify_ciphertext")
                 if matches!(inner.as_ref(), Ty::Secret(_)) && args.len() == 1 =>

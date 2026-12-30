@@ -6,7 +6,10 @@ use slime_hir::{BuiltinSym, DefId, HirCallArg, HirExpr, HirExprKind, Resolution}
 use crate::ty::{HandleKind, Ty};
 
 use super::analyzer::Analyzer;
-use super::{cap_prefix_name, is_recording_or_io_cap, place_root_local, FnSummary, SinkInfo, Taint};
+use super::{
+    cap_prefix_name, is_recording_or_io_cap, place_root_and_field, place_root_local, FnSummary,
+    SinkInfo, Taint,
+};
 
 impl Analyzer<'_> {
     pub(super) fn eval_call(&mut self, call_span: Span, callee: &HirExpr, args: &[HirCallArg]) -> Taint {
@@ -43,10 +46,7 @@ impl Analyzer<'_> {
                         return Taint::DIRECT;
                     }
                     if field == "declassify_ct_bit" {
-                        for a in args {
-                            let _ = self.eval_expr(&a.value);
-                        }
-                        return Taint::PUBLIC;
+                        return self.eval_declassify_ct_bit(call_span, args);
                     }
                     if field == "declassify_ciphertext" {
                         return self.eval_declassify_ciphertext(call_span, args);
@@ -213,7 +213,7 @@ impl Analyzer<'_> {
                 return Taint::DIRECT;
             }
             if method == "declassify_ct_bit" {
-                return Taint::PUBLIC;
+                return self.eval_declassify_ct_bit(call_span, args);
             }
             if method == "declassify_ciphertext" {
                 return self.eval_declassify_ciphertext(call_span, args);
@@ -302,7 +302,7 @@ impl Analyzer<'_> {
         }
 
         // Indexing / slicing methods on slices, Vec, Array, Table, String, str.
-        if matches!(method, "get" | "get_mut" | "set" | "slice" | "split_at" | "swap" | "remove" | "insert")
+        if matches!(method, "get" | "get_mut" | "set" | "slice" | "split_at" | "swap" | "remove" | "insert" | "insert_str")
             && matches!(
                 &base_ty,
                 Some(
@@ -318,7 +318,7 @@ impl Analyzer<'_> {
                 )
             )
         {
-            let index_count = if matches!(method, "set" | "insert") { 1 } else { args.len() };
+            let index_count = if matches!(method, "set" | "insert" | "insert_str") { 1 } else { args.len() };
             for (a, &t) in args.iter().zip(&arg_taints).take(index_count) {
                 if t.any() {
                     self.emit(SinkInfo {
@@ -330,26 +330,31 @@ impl Analyzer<'_> {
                     });
                 }
             }
-            if matches!(method, "set" | "insert") {
+            if matches!(method, "set" | "insert" | "insert_str") {
                 if let (Some(root), Some(&vt)) = (place_root_local(base), arg_taints.get(1)) {
                     if vt.any() {
-                        let fe = self.field_taint.entry((root, "[]".to_owned())).or_default();
-                        *fe = fe.join(vt);
-                        let le = self.locals.entry(root).or_default();
-                        *le = le.join(Taint::CONTAINS);
+                        if matches!(&base_ty, Some(Ty::String)) {
+                            let le = self.locals.entry(root).or_default();
+                            *le = le.join(vt);
+                        } else {
+                            let fe = self.field_taint.entry((root, "[]".to_owned())).or_default();
+                            *fe = fe.join(vt);
+                            let le = self.locals.entry(root).or_default();
+                            *le = le.join(Taint::CONTAINS);
+                        }
                     }
                 }
             }
             return base_taint;
         }
 
-        // Mutating collection methods propagate element taint into `(root, "[]")` and aggregate `CONTAINS`.
+        // Mutating collection/string methods propagate taint into elements or whole String.
         if matches!(
             method,
-            "push" | "push_back" | "push_front" | "fill" | "extend" | "extend_from_slice" | "append" | "resize"
+            "push" | "push_str" | "push_char" | "push_back" | "push_front" | "fill" | "extend" | "extend_from_slice" | "append" | "resize"
         ) && matches!(
             &base_ty,
-            Some(Ty::VecList(_) | Ty::Slice(_) | Ty::Array(_, _) | Ty::Table(_) | Ty::Columns(_))
+            Some(Ty::String | Ty::VecList(_) | Ty::Slice(_) | Ty::Array(_, _) | Ty::Table(_) | Ty::Columns(_))
         ) {
             let mut elem_t = Taint::PUBLIC;
             for &t in &arg_taints {
@@ -357,10 +362,15 @@ impl Analyzer<'_> {
             }
             if let Some(root) = place_root_local(base) {
                 if elem_t.any() {
-                    let fe = self.field_taint.entry((root, "[]".to_owned())).or_default();
-                    *fe = fe.join(elem_t);
-                    let le = self.locals.entry(root).or_default();
-                    *le = le.join(Taint::CONTAINS);
+                    if matches!(&base_ty, Some(Ty::String)) {
+                        let le = self.locals.entry(root).or_default();
+                        *le = le.join(elem_t);
+                    } else {
+                        let fe = self.field_taint.entry((root, "[]".to_owned())).or_default();
+                        *fe = fe.join(elem_t);
+                        let le = self.locals.entry(root).or_default();
+                        *le = le.join(Taint::CONTAINS);
+                    }
                 }
             }
             return Taint::PUBLIC;
@@ -524,6 +534,23 @@ impl Analyzer<'_> {
         out
     }
 
+    fn eval_declassify_ct_bit(&mut self, call_span: Span, args: &[HirCallArg]) -> Taint {
+        for a in args {
+            let _ = self.eval_expr(&a.value);
+        }
+        if self.branch_depth > 0 {
+            self.emit(SinkInfo {
+                code: "E0336",
+                message: "cannot call `Secret.declassify_ct_bit` inside a conditional branch or loop".to_owned(),
+                label: "conditional declassification is forbidden",
+                help: "call `Secret.declassify_ct_bit` unconditionally on a 1-bit constant-time verdict (`& 1u8` enforced at runtime)",
+                span: call_span,
+            });
+            return Taint::DIRECT;
+        }
+        Taint::PUBLIC
+    }
+
     fn eval_declassify_ciphertext(&mut self, call_span: Span, args: &[HirCallArg]) -> Taint {
         if self.branch_depth > 0 {
             self.emit(SinkInfo {
@@ -533,13 +560,34 @@ impl Analyzer<'_> {
                 help: "call `Secret.declassify_ciphertext` unconditionally on the completed ciphertext buffer",
                 span: call_span,
             });
-            return Taint::PUBLIC;
+            return Taint::DIRECT;
         }
         if let Some(a) = args.first() {
             let _ = self.eval_expr(&a.value);
-            if let Some(root) = place_root_local(&a.value) {
-                self.locals.remove(&root);
-                self.field_taint.retain(|(loc, _), _| *loc != root);
+            let mut target = &a.value;
+            loop {
+                match &target.kind {
+                    HirExprKind::Index { base, index }
+                        if matches!(&index.kind, HirExprKind::Range { .. }) =>
+                    {
+                        target = base;
+                    }
+                    HirExprKind::MethodCall { base, method, .. }
+                        if matches!(method.as_str(), "as_slice" | "as_mut_slice") =>
+                    {
+                        target = base;
+                    }
+                    _ => break,
+                }
+            }
+            if let Some((root, opt_field)) = place_root_and_field(target) {
+                if let Some(field) = opt_field {
+                    // Only clear the targeted field/element; preserve sibling secret fields and whole-struct taint.
+                    self.field_taint.remove(&(root, field));
+                } else {
+                    self.locals.remove(&root);
+                    self.field_taint.retain(|(loc, _), _| *loc != root);
+                }
             }
         }
         Taint::PUBLIC

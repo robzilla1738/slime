@@ -9,7 +9,7 @@ tracked as open on D05 (`money: an outside cryptography audit`).
 
 | Component | Path | Backing Implementation | Audit Status |
 | --- | --- | --- | --- |
-| Native C provider | `std/crypto/native/slime_crypto_openssl.c` | OpenSSL `libcrypto` (EVP / `EVP_MAC` / `EVP_KDF` / `RAND_bytes` / `CRYPTO_memcmp` / `OPENSSL_cleanse`) | Calls long-audited OpenSSL; Slime wrapper awaits outside audit |
+| Native C provider | `std/crypto_native/slime_crypto_openssl.c` | OpenSSL `libcrypto` (EVP / `EVP_MAC` / `EVP_KDF` / `RAND_bytes` / `CRYPTO_memcmp` / `OPENSSL_cleanse`) | Calls long-audited OpenSSL; Slime wrapper awaits outside audit |
 | Pure Slime library | `std/crypto/src/lib.slime` | Portable `@no_alloc` RFC/FIPS implementations (5x26-bit Poly1305, 16-limb `i64` Curve25519/Edwards25519) | Cross-checked vs OpenSSL vectors; awaits outside audit (NOT claimed formally verified) |
 | Static secret checker | `crates/slime-check/src/secret/` | Post-typecheck HIR taint and interprocedural constant-time analyzer | Unit/adversarial tested; awaits outside review |
 
@@ -46,9 +46,11 @@ parameters, caller-selected tag truncation, and early-exit equality.
 1. **Pure Slime declassification boundary**: `crates/slime-check/src/secret/`
    enforces strict zero-bypass rules (`E0335`–`E0338`) without name-based or
    path-based escapes. Two typed, greppable explicit boundary methods exist on
-   `Secret`: `Secret.declassify_ct_bit(bit: u8) -> u8` (for 1-bit constant-time
-   verification verdicts) and `Secret.declassify_ciphertext(buf: [u8]) -> ()`
-   (allowed only at top-level unconditional control flow, `branch_depth == 0`).
+   `Secret`: `Secret.declassify_ct_bit(bit: u8) -> u8` (enforced at
+   `branch_depth == 0`, masked with `& 1u8` at runtime in MIR lowering so at
+   most 1 bit is ever returned) and `Secret.declassify_ciphertext(buf: [u8]) -> ()`
+   (allowed only at top-level unconditional control flow, `branch_depth == 0`,
+   clearing only the targeted field/buffer without touching sibling secret fields).
    `std/crypto/src/lib.slime` invokes them at exactly 3 audited sites:
    `hmac_sha256_verify_ct`, `aead_open_ct` (verdict bit only; plaintext `out_pt`
    stays tainted), and `aead_seal_into` (completed ciphertext `out`).

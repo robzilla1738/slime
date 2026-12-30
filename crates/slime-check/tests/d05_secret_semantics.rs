@@ -704,3 +704,84 @@ pub fn f(flag: bool, s: Secret<u8>) {
 "#,
     );
 }
+
+#[test]
+fn d05_round3_field_declassify_inline_slice_and_string_push() {
+    // Defect #1: declassify_ciphertext(p.ct) must NOT clear sibling secret fields.
+    assert_has_code(
+        "declassify_ciphertext_keeps_sibling_secret",
+        "E0335",
+        r#"
+view struct Packet { secret: i32, ct: [u8] }
+pub fn f(mut p: Packet, s: Secret<i32>) -> bool {
+    p.secret = s.expose_secret()
+    Secret.declassify_ciphertext(p.ct)
+    p.secret == 42i32
+}
+"#,
+    );
+
+    // Defect #2: declassify_ct_bit inside a branch or loop is refused with E0336.
+    assert_has_code(
+        "conditional_declassify_ct_bit_refused",
+        "E0336",
+        r#"
+pub fn f(flag: bool, s: Secret<u8>) -> bool {
+    let mut out: u8 = 0u8
+    if flag {
+        out = Secret.declassify_ct_bit(s.expose_secret())
+    }
+    out == 1u8
+}
+"#,
+    );
+
+    // Defect #3: Inline a.as_slice()[0] and a[0..2][0] preserve DIRECT element taint.
+    assert_has_code(
+        "inline_as_slice_index_branch",
+        "E0336",
+        r#"
+pub fn f(s: Secret<bool>) -> i32 {
+    let mut a: [bool; 4] = [false; 4]
+    a[0usize] = s.expose_secret()
+    if a.as_slice()[0usize] { 1i32 } else { 0i32 }
+}
+"#,
+    );
+    assert_has_code(
+        "inline_as_slice_index_div",
+        "E0336",
+        r#"
+pub fn f(s: Secret<u32>) -> u32 {
+    let mut a: [u32; 4] = [1u32; 4]
+    a[0usize] = s.expose_secret()
+    100u32 / a.as_slice()[0usize]
+}
+"#,
+    );
+    assert_has_code(
+        "inline_range_index_div",
+        "E0336",
+        r#"
+pub fn f(s: Secret<u32>) -> u32 {
+    let mut a: [u32; 4] = [1u32; 4]
+    a[0usize] = s.expose_secret()
+    100u32 / a[0usize..2usize][0usize]
+}
+"#,
+    );
+
+    // Defect #4: String.push_str propagates secret taint into subsequent Record.emit.
+    assert_has_code(
+        "string_push_str_record",
+        "E0338",
+        r#"
+capability Record { fn emit(s: str) }
+pub fn f(s: Secret<str>) uses { Record } {
+    let mut buf = String.from("tok=")
+    buf.push_str(s.expose_secret())
+    Record.emit(buf.as_str())
+}
+"#,
+    );
+}
