@@ -248,7 +248,17 @@
    "agent": "pine",
    "branch": "v0.1.0/work/P01-make-dependency-resolution-reproducible",
    "since": "2026-12-30T00:45:27Z",
-   "until": "2026-12-30T12:45:27Z"
+   "until": "2026-12-30T12:53:14Z",
+   "writes": [
+    "crates/slime-pkg/src/add.rs",
+    "crates/slime-pkg/src/compile.rs",
+    "crates/slime-pkg/src/graph.rs",
+    "crates/slime-pkg/src/lockfile.rs",
+    "crates/slime-pkg/src/manifest.rs",
+    "crates/slime-pkg/src/registry.rs",
+    "crates/slime-pkg/src/upgrade.rs",
+    "crates/slime-pkg/src/vendor.rs"
+   ]
   }
  },
  "held": {},
