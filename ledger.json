@@ -225,7 +225,14 @@
    "reviewer": "dune"
   }
  },
- "active": {},
+ "active": {
+  "P01": {
+   "agent": "pine",
+   "branch": "v0.1.0/work/P01-make-dependency-resolution-reproducible",
+   "since": "2026-12-30T00:45:27Z",
+   "until": "2026-12-30T12:45:27Z"
+  }
+ },
  "held": {},
  "provisional": {
   "E01": {
