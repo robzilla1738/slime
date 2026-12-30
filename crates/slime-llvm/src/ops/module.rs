@@ -594,6 +594,25 @@ pub(crate) fn emit_module_inner(
             trap_table.add_func(func.name.clone(), file, func.span.file, line, col)
         })
         .collect();
+    let depth_plan = slime_mir::analyze_call_depth(m, &explicit_roots, slime_mir::DEFAULT_MAX_CALL_DEPTH);
+    let func_frame_bytes: Vec<u64> = m
+        .functions
+        .iter()
+        .map(|func| crate::limits::function_frame_bytes(m, func, options.target))
+        .collect();
+    let func_track_stack: Vec<bool> = m
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(fi, func)| crate::limits::needs_stack_guard(&depth_plan, func_frame_bytes[fi], func))
+        .collect();
+    crate::limits::emit_depth_globals(
+        &mut out,
+        options.target,
+        options.trap_mode,
+        depth_plan.any_checked(),
+        func_track_stack.iter().any(|&v| v),
+    );
     let mut exported = Vec::new();
     let mut specializations = std::collections::BTreeMap::new();
     let mut slice_checks = std::collections::BTreeSet::new();
@@ -631,6 +650,9 @@ pub(crate) fn emit_module_inner(
                 &workers,
                 fault_inject,
                 record_files,
+                &depth_plan,
+                func_frame_bytes[fi],
+                func_track_stack[fi],
             )?;
         }
         if let Some(start) = start {

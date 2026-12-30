@@ -129,7 +129,7 @@ impl Default for JitOptions {
         Self {
             opt_level: "speed",
             verify_mode: VerifyMode::Structural,
-            max_call_depth: 512,
+            max_call_depth: crate::limits::DEFAULT_MAX_CALL_DEPTH,
             verify_memory: env_verify_memory(),
         }
     }
@@ -648,6 +648,26 @@ impl LiveSession {
     /// Returns whether Cranelift shadow & epoch memory verification is enabled.
     pub fn verify_memory(&self) -> bool {
         self.options.verify_memory
+    }
+
+    /// Enter a scoped memory budget relative to currently charged host bytes (`C03`).
+    pub fn enter_memory_scope(&mut self, budget_bytes: u64) -> crate::limits::MemoryScopeToken {
+        self.host.memory_budget.enter_scope(budget_bytes)
+    }
+
+    /// Leave a scoped memory budget, restoring the enclosing limit (`C03`).
+    pub fn leave_memory_scope(&mut self, token: crate::limits::MemoryScopeToken) {
+        self.host.memory_budget.leave_scope(token);
+    }
+
+    /// Fail the `nth` (`>= 1`) host allocation charge deterministically (`0` disables).
+    pub fn set_alloc_fail_on(&mut self, nth: u64) {
+        self.host.memory_budget.set_fail_on_alloc(nth);
+    }
+
+    /// Snapshot current host memory budget counters.
+    pub fn memory_budget_stats(&self) -> crate::limits::MemoryBudgetStats {
+        self.host.memory_budget.stats()
     }
 
     /// Returns the current monotonic shadow memory verifier epoch.

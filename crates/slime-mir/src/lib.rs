@@ -4,6 +4,12 @@
 pub mod borrow;
 pub mod cleanup;
 pub mod limits;
+pub use limits::{
+    analyze_call_depth, checked_alloc_bytes, AllocError, AllocErrorKind, CallDepthPlan,
+    MemoryBudget, MemoryBudgetStats, MemoryScopeToken, DEFAULT_MAX_CALL_DEPTH,
+    DEFAULT_MAX_STACK_BYTES, DEFAULT_TASK_STACK_INITIAL_BYTES, DEFAULT_TASK_STACK_MAX_BYTES,
+    STACK_FRAME_TRACK_THRESHOLD_BYTES, UNLIMITED_MEMORY_BYTES,
+};
 pub mod ops;
 pub mod passes;
 pub mod gpu;

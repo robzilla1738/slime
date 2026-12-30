@@ -275,7 +275,22 @@ pub(crate) extern "C" fn rt_columns_new(
         let Ok((sid, col_specs, elem_ty)) = cols_elem_spec(&host.module, elem_type_id) else {
             return err_code(TrapCode::Panic);
         };
-        let instance = ColumnsInstance::new(sid, col_specs, cap);
+        if cap > 0 && host.memory_budget.is_active() {
+            let row = col_specs
+                .iter()
+                .map(|(_, ty)| type_size_abi(&host.module, ty).unwrap_or(8) as u64)
+                .fold(0u64, u64::saturating_add);
+            let Ok(bytes) = crate::limits::checked_alloc_bytes(cap as u64, row) else {
+                return err_code(TrapCode::OutOfMemory);
+            };
+            if let Err(code) = crate::limits::charge_host_memory(&mut host.memory_budget, bytes) {
+                return err_code(code);
+            }
+        }
+        let instance = match ColumnsInstance::try_new(sid, col_specs, cap) {
+            Ok(inst) => inst,
+            Err(code) => return err_code(code),
+        };
         let id = host.next_columns_handle;
         host.next_columns_handle += 1;
         if cap > 0 {
@@ -348,6 +363,15 @@ pub(crate) extern "C" fn rt_columns_reserve(
         };
         let mut can_st = 0;
         let res = cols.flush_dirty(&module, &host.tables, &host.buffers, &host.columns).and_then(|()| {
+            if host.memory_budget.is_active() && additional > 0 {
+                let needed = cols.instance.len().checked_add(additional).ok_or(TrapCode::IntegerOverflow)?;
+                if needed > cols.instance.capacity {
+                    let grow = (needed - cols.instance.capacity) as u64;
+                    let row = type_size_abi(&module, &cols.elem_ty).unwrap_or(8) as u64;
+                    let bytes = crate::limits::checked_alloc_bytes(grow, row).map_err(|_| TrapCode::OutOfMemory)?;
+                    crate::limits::charge_host_memory(&mut host.memory_budget, bytes)?;
+                }
+            }
             can_st = cols.invalidate_bufs(&mut host.shadow, &module, RetireReason::Realloc);
             cols.instance.reserve(additional)
         });

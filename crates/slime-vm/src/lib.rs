@@ -8,6 +8,7 @@ mod conc;
 pub mod ffi;
 mod gpu;
 pub mod gpu_oracle;
+pub mod limits;
 mod iter;
 mod numeric;
 mod ops;

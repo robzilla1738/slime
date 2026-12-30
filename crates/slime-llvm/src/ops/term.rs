@@ -137,7 +137,7 @@ impl<'a> FnEmitter<'a> {
                     None if ret_lty == "{}" => "void",
                     None => &ret_lty,
                 };
-                if self.outline_ctx.is_none() {
+                if self.outline_ctx.is_none() && self.opts.trap_mode == TrapMode::TrapSite {
                     if let Some(depth) = self.saved_depth.clone() {
                         let site_id = self.register_site(TrapCode::Panic, TrapOperandKind::None, "", "");
                         let _ = writeln!(self.out, "  call void @__slime_frame_set_site(i32 {depth}, i32 {site_id})");
@@ -239,9 +239,12 @@ impl<'a> FnEmitter<'a> {
                         let _ = writeln!(self.out, "  ret {out_ty} {cur}");
                     }
                 } else {
-                    if let Some(ref depth) = self.saved_depth {
-                        let _ = writeln!(self.out, "  call void @__slime_frame_restore(i32 {depth})");
-                    }
+                    crate::limits::emit_return_restore(
+                        &mut self.out,
+                        self.opts.trap_mode,
+                        self.saved_depth.as_deref(),
+                        self.tracked_stack_bytes,
+                    );
                     if ret_lty == "{}" {
                         let _ = writeln!(self.out, "  ret void");
                     } else if let Some(&(eid, words)) = self.sroa_enum_rets.get(&self.f.id) {

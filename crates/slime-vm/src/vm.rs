@@ -53,7 +53,7 @@ impl Default for VmConfig {
     fn default() -> Self {
         Self {
             max_steps: 10_000_000,
-            max_call_depth: 512,
+            max_call_depth: slime_mir::DEFAULT_MAX_CALL_DEPTH as usize,
         }
     }
 }
@@ -419,6 +419,7 @@ pub struct Vm<'m> {
     pub drop_count: u64,
     pub(crate) max_memory_bytes: u64,
     pub(crate) reserved_bytes: u64,
+    pub(crate) memory_budget: slime_mir::MemoryBudget,
     pub(crate) collection_trace: Option<Box<CollectionTrace>>,
     pub(crate) frames: Vec<Frame>,
     pub(crate) literals: LiteralPool,
@@ -477,6 +478,7 @@ impl<'m> Vm<'m> {
             drop_count: 0,
             max_memory_bytes: u64::MAX,
             reserved_bytes: 0,
+            memory_budget: slime_mir::MemoryBudget::unlimited(),
             collection_trace: None,
             frames: Vec::new(),
             temp_cells: HashMap::new(),
@@ -515,6 +517,7 @@ impl<'m> Vm<'m> {
     /// Bounds reserved VM allocation bytes (used by compile-time evaluation).
     pub fn set_max_memory_bytes(&mut self, limit: u64) {
         self.max_memory_bytes = limit;
+        self.memory_budget.set_limit(limit);
     }
 
     /// Reserved allocation bytes charged while a memory limit is active.
@@ -524,22 +527,16 @@ impl<'m> Vm<'m> {
 
     #[inline(never)]
     pub(crate) fn charge_memory(&mut self, bytes: u64, span: Span) -> Result<(), VmError> {
-        if self.max_memory_bytes == u64::MAX || bytes == 0 {
+        if !self.memory_budget.is_active() {
             return Ok(());
         }
-        let next = self.reserved_bytes.saturating_add(bytes);
-        if next > self.max_memory_bytes {
-            return Err(self.record_trap(
-                TrapCode::OutOfMemory,
-                TrapOperandKind::None,
-                next,
-                self.max_memory_bytes,
-                "VM memory budget exceeded",
-                span,
-            ));
+        match self.memory_budget.try_charge(bytes) {
+            Ok(()) => {
+                self.reserved_bytes = self.memory_budget.used_bytes();
+                Ok(())
+            }
+            Err(err) => Err(self.alloc_error_to_trap(err, span)),
         }
-        self.reserved_bytes = next;
-        Ok(())
     }
 
     /// Start tracking collection identity before replay. Enabling twice
@@ -1299,13 +1296,42 @@ impl<'m> Vm<'m> {
                 .ok_or_else(|| VmError::Runtime(format!("invalid global {:?}", gid))),
             Rvalue::Alloc { ty, count } => {
                 let n = as_u32(&self.eval_operand(frame_idx, count, span)?, span)?;
-                let elem_bytes = Self::vm_type_bytes(ty).max(1);
-                self.charge_memory((n as u64).saturating_mul(elem_bytes), span)?;
+                let elem_bytes = Self::vm_type_bytes_in(self.module, ty, 0).max(1);
+                let total = slime_mir::checked_alloc_bytes(n as u64, elem_bytes)
+                    .map_err(|err| self.alloc_error_to_trap(err, span))?;
+                // Prevent lazy OS virtual-overcommit from succeeding and OOM-killing
+                // the process during element initialization on impossible requests.
+                if total > (1u64 << 40) {
+                    return Err(self.record_trap(
+                        TrapCode::OutOfMemory,
+                        TrapOperandKind::Oom,
+                        total,
+                        self.max_memory_bytes,
+                        "allocation exceeds addressable VM limit",
+                        span,
+                    ));
+                }
+                self.charge_memory(total, span)?;
                 self.alloc_count += 1;
                 let init = if n <= 1 {
                     default_value(self.module, ty)
                 } else {
-                    Value::Array(vec![default_value(self.module, ty); n as usize])
+                    let len = n as usize;
+                    let mut elems = Vec::new();
+                    elems.try_reserve_exact(len).map_err(|_| {
+                        self.memory_budget.release(total);
+                        self.reserved_bytes = self.memory_budget.used_bytes();
+                        self.record_trap(
+                            TrapCode::OutOfMemory,
+                            TrapOperandKind::Oom,
+                            total,
+                            self.max_memory_bytes,
+                            "out of memory allocating array",
+                            span,
+                        )
+                    })?;
+                    elems.resize_with(len, || default_value(self.module, ty));
+                    Value::Array(elems)
                 };
                 let id = self.next_heap_id;
                 self.next_heap_id += 1;

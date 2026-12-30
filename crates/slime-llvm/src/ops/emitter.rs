@@ -57,6 +57,7 @@ impl<'a> FnEmitter<'a> {
             trap_msgs,
             cur_span: f.span,
             saved_depth: None,
+            tracked_stack_bytes: 0,
             scratch: String::new(),
             out: String::new(),
             tmp: 0,

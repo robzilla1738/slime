@@ -106,6 +106,8 @@ pub struct JitHostState {
     pub(crate) pending_trap_ops: Option<(TrapOperandKind, u64, u64, Option<String>)>,
     /// Structured metadata for the most recent trap raised on this session.
     pub(crate) last_trap: Option<crate::session::JitTrapDetail>,
+    /// Instance-owned nested scope memory budget and N-th-allocation fault hook (`C03`).
+    pub(crate) memory_budget: crate::limits::MemoryBudget,
 }
 
 impl JitHostState {
@@ -157,6 +159,7 @@ impl JitHostState {
             frame_stack: Vec::new(),
             pending_trap_ops: None,
             last_trap: None,
+            memory_budget: crate::limits::MemoryBudget::unlimited(),
         })
     }
 

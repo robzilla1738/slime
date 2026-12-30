@@ -27,10 +27,15 @@ static uint64_t g_live_bytes = 0;
 #define SLIME_MAX_FRAMES 512u
 #define SLIME_TRAP_SITE_NONE 0xffffffffu
 
-static uint32_t g_frame_depth = 0;
-static uint32_t g_frame_funcs[SLIME_MAX_FRAMES];
-static uint32_t g_frame_sites[SLIME_MAX_FRAMES];
-static uint32_t g_last_site_id = SLIME_TRAP_SITE_NONE;
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(SLIME_FREESTANDING)
+#define SLIME_TLS _Thread_local
+#else
+#define SLIME_TLS
+#endif
+static SLIME_TLS uint32_t g_frame_depth = 0;
+static SLIME_TLS uint32_t g_frame_funcs[SLIME_MAX_FRAMES];
+static SLIME_TLS uint32_t g_frame_sites[SLIME_MAX_FRAMES];
+static SLIME_TLS uint32_t g_last_site_id = SLIME_TRAP_SITE_NONE;
 
 #ifndef SLIME_FREESTANDING
 static char *g_trap_json = 0;
@@ -308,27 +313,12 @@ static const char *default_operand_kind(int32_t code) {
 #define SLIME_FLOAT_TEXT_CAP (DBL_MAX_10_EXP + 10)
 
 static void format_float_operand(double v, char *buf, size_t cap) {
-    if (v != v) {
-        snprintf(buf, cap, "NaN");
-        return;
-    }
-    if (v > 1e308 && v == v * 2.0) {
-        snprintf(buf, cap, "inf");
-        return;
-    }
-    if (v < -1e308 && v == v * 2.0) {
-        snprintf(buf, cap, "-inf");
-        return;
-    }
-    if (v == 0.0) {
-        snprintf(buf, cap, "0");
-        return;
-    }
+    if (v != v) { snprintf(buf, cap, "NaN"); return; }
+    if (v > 1e308 && v == v * 2.0) { snprintf(buf, cap, "inf"); return; }
+    if (v < -1e308 && v == v * 2.0) { snprintf(buf, cap, "-inf"); return; }
+    if (v == 0.0) { snprintf(buf, cap, "0"); return; }
     double av = v < 0.0 ? -v : v;
-    if (av < 1e15 && (double)(int64_t)v == v) {
-        snprintf(buf, cap, "%lld", (long long)(int64_t)v);
-        return;
-    }
+    if (av < 1e15 && (double)(int64_t)v == v) { snprintf(buf, cap, "%lld", (long long)(int64_t)v); return; }
     snprintf(buf, cap, "%.6f", v);
     size_t n = strlen(buf);
     while (n > 0 && buf[n - 1] == '0') buf[--n] = '\0';

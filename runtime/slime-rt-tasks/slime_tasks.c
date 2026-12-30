@@ -577,6 +577,7 @@ struct st_fiber_t {
     void *map_base;
     size_t map_size;
     size_t guard_bytes;
+    size_t stack_committed;
     uintptr_t stack_top;
     slime_task_id_t tid;
     slime_task_pool_t *pool;
@@ -650,19 +651,32 @@ static void st_guard_sigaction(int sig, siginfo_t *info, void *uc) {
     if (f && f->map_base && f->guard_bytes > 0 && info) {
         uintptr_t addr = (uintptr_t)info->si_addr;
         uintptr_t base = (uintptr_t)f->map_base;
+        size_t stack_max = f->map_size > f->guard_bytes ? (f->map_size - f->guard_bytes) : 0;
+        if (addr >= base + f->guard_bytes && addr < base + f->map_size - f->stack_committed) {
+            size_t next = f->stack_committed;
+            while (next < stack_max && addr < base + f->map_size - next) {
+                next = (next > stack_max / 2u) ? stack_max : (next * 2u);
+            }
+            if (next > f->stack_committed) {
+                uintptr_t new_lo = base + f->map_size - next;
+                if (mprotect((void *)new_lo, next - f->stack_committed, PROT_READ | PROT_WRITE) == 0) {
+                    f->stack_committed = next;
+                    return;
+                }
+            }
+        }
         if (addr >= base && addr < base + f->guard_bytes) {
             char msg[320];
             char *p = msg;
             char *end = msg + sizeof(msg) - 1;
             const char *site = (f->frame && f->frame->call_site && f->frame->call_site[0])
                 ? f->frame->call_site : "<unknown>";
-            size_t stack_sz = f->map_size > f->guard_bytes ? (f->map_size - f->guard_bytes) : 0;
             p = st_append_str(p, end, "slime task stack overflow: task=");
             p = st_append_u64(p, end, f->tid);
             p = st_append_str(p, end, " call_site=");
             p = st_append_str(p, end, site);
             p = st_append_str(p, end, " stack_bytes=");
-            p = st_append_u64(p, end, (uint64_t)stack_sz);
+            p = st_append_u64(p, end, (uint64_t)stack_max);
             p = st_append_str(p, end, " guard_bytes=");
             p = st_append_u64(p, end, (uint64_t)f->guard_bytes);
             if (p < end) *p++ = '\n';
@@ -881,6 +895,7 @@ static void st_fiber_free(st_fiber_t *f);
 static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool, size_t widx) {
     st_queue_t *worker = &pool->queues[widx];
     size_t want_stack = pool->fiber_stack_bytes ? pool->fiber_stack_bytes : (256u * 1024u);
+    size_t want_max = (want_stack == 256u * 1024u) ? (8u * 1024u * 1024u) : want_stack;
     size_t cache_cap = atomic_load_explicit(&pool->fiber_cache_cap, memory_order_relaxed);
     st_fiber_t *f = atomic_exchange_explicit(&worker->spare_fiber, NULL, memory_order_acquire);
     if (f) {
@@ -893,15 +908,15 @@ static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool, size_t widx) {
         }
         st_mutex_unlock(&worker->mu);
     }
-    if (f && f->map_size - f->guard_bytes != want_stack) {
+    if (f && f->map_size - f->guard_bytes != want_max) {
         st_fiber_free(f);
         f = NULL;
     }
     if (!f) {
         long ps = sysconf(_SC_PAGESIZE);
         size_t guard = (ps > 0) ? (size_t)ps : 4096u;
-        size_t stack_sz = want_stack;
-        size_t total = guard + stack_sz;
+        size_t total = guard + want_max;
+#if defined(ST_SANITIZER_ASAN) || defined(ST_SANITIZER_TSAN)
         void *base = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (base == MAP_FAILED) {
             return NULL;
@@ -910,6 +925,18 @@ static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool, size_t widx) {
             munmap(base, total);
             return NULL;
         }
+        size_t init_commit = want_max;
+#else
+        void *base = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) {
+            return NULL;
+        }
+        if (mprotect((void *)((uintptr_t)base + total - want_stack), want_stack, PROT_READ | PROT_WRITE) != 0) {
+            munmap(base, total);
+            return NULL;
+        }
+        size_t init_commit = want_stack;
+#endif
         f = (st_fiber_t *)calloc(1, sizeof(st_fiber_t));
         if (!f) {
             munmap(base, total);
@@ -918,6 +945,7 @@ static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool, size_t widx) {
         f->map_base = base;
         f->map_size = total;
         f->guard_bytes = guard;
+        f->stack_committed = init_commit;
         f->pool = pool;
         f->stack_top = ((uintptr_t)base + total) & ~(uintptr_t)15u;
         atomic_fetch_add_explicit(&pool->reserved_stack_bytes, total, memory_order_relaxed);

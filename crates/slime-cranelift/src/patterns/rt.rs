@@ -37,8 +37,14 @@ pub(crate) extern "C" fn rt_alloc(ctx: *mut JitContext, type_idx: u32, count: u3
             };
             (bytes as usize).max(1)
         };
+        if let Err(code) = crate::limits::charge_host_memory(&mut host.memory_budget, total as u64) {
+            return err_code(code);
+        }
         let guard_id = host.shadow.next_guard_id();
-        let mut buf = AlignedBuf::new_zeroed_for(total, guard_id);
+        let Some(mut buf) = AlignedBuf::try_new_zeroed_for(total, guard_id) else {
+            host.memory_budget.release(total as u64);
+            return err_code(TrapCode::OutOfMemory);
+        };
         {
             let bytes = buf.as_bytes_mut();
             if count <= 1 {
