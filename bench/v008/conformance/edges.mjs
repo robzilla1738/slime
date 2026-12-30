@@ -16,10 +16,10 @@ const values = [
   ["checked", 0, 5], ["divide", 2, 6], ["lookup", 1, 11], ["child", 1, 2],
 ];
 const traps = [
-  ["checked", -1, "AssertFailed", 6],
-  ["divide", 0, "DivideByZero", 2],
-  ["lookup", 2, "OutOfBounds", 3],
-  ["child", 0, "Panic", 5],
+  ["checked", -1, "AssertFailed", 6, 66, 5],
+  ["divide", 0, "DivideByZero", 2, 71, 32],
+  ["lookup", 2, "OutOfBounds", 3, 74, 30],
+  ["child", 0, "Panic", 5, 81, 5],
 ];
 
 // One mutation of the exact passing module per negative case.
@@ -93,13 +93,13 @@ export async function runEdges({ out, run, bin, identify }) {
       assert.equal(result, expected, JSON.stringify({ backend, fn, x, actual, expected }));
     observations.push({ fn, x, actual });
   }
-  for (const [fn, x, category, code] of traps) {
+  for (const [fn, x, category, code, line, col] of traps) {
     const actual = {};
     for (const backend of ["vm", "jit", "native"]) {
       const { stderr } = await refusal(invoke(backend, fn, x));
-      const prefix = backend === "native" ? "native trap code " + code + " (Some(" + category + "))"
-        : "trap " + category + " (" + code + ")";
+      const prefix = (backend === "vm" ? "vm trap " : "trap ") + category + " (" + code + ")";
       assert(stderr.includes(prefix), stderr);
+      assert(stderr.includes(`${file}:${line}:${col}`), stderr);
       if (fn === "child" && backend !== "native") assert(stderr.includes("AssertFailed (6)"), stderr);
       actual[backend] = stderr.trim();
     }

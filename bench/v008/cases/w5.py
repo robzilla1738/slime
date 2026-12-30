@@ -26,6 +26,7 @@ def build(slime, work, broken):
         src = src.replace(needle, "stmt_ins_ord.bind_i64(2i32, cents + 1i64)")
     source = project / "main.slime"
     source.write_text(src)
+    (project / "slime.toml").write_text('[package]\nname = "main"\nedition = "0.4"\n')
     subprocess.run([slime, "build", source, "--backend", "native", "--release",
                     "--record-runtime", "-o", project], stdout=subprocess.DEVNULL, check=True)
     return project / "main"
