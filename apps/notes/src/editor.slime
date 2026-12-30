@@ -8,8 +8,6 @@ use std.ui.{
     UiTheme,
     detect_text_direction,
     rgba_u32,
-    utf8_clamp_boundary,
-    utf8_next_boundary,
 }
 
 const LINE_HEIGHT: f32 = 20.0
@@ -33,53 +31,59 @@ fn column_x(win: DesktopWindow, line: str, col: usize, flags: u32) -> f32 uses {
     if flags == 0u32 { prefix } else { win.text_width(line, FONT_PX, flags) - prefix }
 }
 
-// Locate the nearest insertion point without splitting a UTF-8 scalar.
-fn column_at(win: DesktopWindow, line: str, x: f32) -> usize uses { Desktop } {
+// Locate the nearest insertion point using precomputed grapheme boundaries.
+fn column_at_bounds(win: DesktopWindow, line: str, start: usize, bounds: Vec<usize>, x: f32) -> usize uses { Desktop } {
     let flags = line_flags(line)
     let width = win.text_width(line, FONT_PX, flags)
     let distance = if flags == 0u32 { x } else { width - x }
-    if distance <= 0.0 { return 0usize }
+    if distance <= 0.0 || bounds.len() <= 1usize { return 0usize }
     if distance >= width { return line.len() }
     let mut lo = 0usize
-    let mut hi = line.len()
+    let mut hi = bounds.len() - 1usize
     let mut left = 0.0
     let mut right = width
-    while utf8_next_boundary(line, lo) < hi {
-        let mid = utf8_clamp_boundary(line, lo + (hi - lo) / 2usize)
-        let split = max(mid, utf8_next_boundary(line, lo))
+    while lo + 1usize < hi {
+        let mid = lo + (hi - lo) / 2usize
+        let split = bounds[mid] - start
         let at = win.text_width(line[0usize..split], FONT_PX, flags)
         if at < distance {
-            lo = split
+            lo = mid
             left = at
         } else {
-            hi = split
+            hi = mid
             right = at
         }
     }
-    if distance - left < right - distance { lo } else { hi }
+    let idx = if distance - left < right - distance { lo } else { hi }
+    bounds[idx] - start
 }
 
-pub fn place_cursor(
+pub fn line_range_at(text: str, rect: Rect, point: vec2, offset_y: f32) -> (usize, usize) {
+    let py = clamp(point.y, rect.y, rect.y + max(0.0, rect.h - 1.0))
+    let mut start = 0usize
+    let mut end = line_end(text, start)
+    let mut y = py - rect.y + offset_y
+    while y >= LINE_HEIGHT && end < text.len() {
+        start = end + 1usize
+        end = line_end(text, start)
+        y = y - LINE_HEIGHT
+    }
+    (start, end)
+}
+
+pub fn place_cursor_line(
     win: DesktopWindow,
     mut state: TextBoxState,
     rect: Rect,
     point: vec2,
-    offset_y: f32,
+    start: usize,
+    end: usize,
+    bounds: Vec<usize>,
+    extend: bool,
 ) uses { Desktop } {
-    if !rect.contains(point) { return }
-    let _ = state.cancel_preedit()
-    let s = state.text.as_str()
-    let mut start = 0usize
-    let mut end = line_end(s, start)
-    let mut y = point.y - rect.y + offset_y
-    while y >= LINE_HEIGHT && end < s.len() {
-        start = end + 1usize
-        end = line_end(s, start)
-        y = y - LINE_HEIGHT
-    }
-    let col = column_at(win, s[start..end], point.x - rect.x + state.scroll_x)
-    state.cursor = start + col
-    state.anchor = state.cursor
+    let px = clamp(point.x, rect.x, rect.x + rect.w)
+    let col = column_at_bounds(win, state.text.as_str()[start..end], start, bounds, px - rect.x + state.scroll_x)
+    state.set_cursor_at(start + col, extend)
 }
 
 pub fn draw_editor(

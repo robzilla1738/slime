@@ -75,10 +75,20 @@ typedef int slime_fd_t;
 
 #define MAX_WINDOWS   8u
 #define MAX_FILES     16u
+#define MAX_GRANTS    64u
 #define MAX_IMAGES    64u
 #define MAX_CLIPS     16u
 #define MAX_FONTS     16u
 #define MAX_REC_BYTES (16u * 1024u * 1024u)
+#define SLIME_DESKTOP_GRANT_MAGIC    0x474D4C53u /* "SLMG" */
+#define SLIME_DESKTOP_RECOVERY_MAGIC 0x524D4C53u /* "SLMR" */
+#define GRANT_READ  1u
+#define GRANT_WRITE 2u
+#define FILE_KIND_NORMAL       0
+#define FILE_KIND_GRANT_REVOKE 1
+#define FILE_KIND_RECOVERY     2
+
+typedef struct { uint64_t id; uint32_t mode; int active; char *name; char *path; } grant_entry_t;
 
 typedef struct {
     int32_t x, y, w, h;
@@ -113,6 +123,9 @@ typedef struct {
     uint8_t        *pending;
     size_t          pending_len;
     size_t          pending_cap;
+    uint64_t        grant_id;
+    int             revoked;
+    int             special_kind;
 } file_slot_t;
 
 typedef struct {
@@ -163,9 +176,17 @@ struct slime_desktop_v1 {
     size_t   rec_cap;
 
     slime_desktop_event_t *queue;
-    size_t   q_head;
-    size_t   q_len;
-    size_t   q_cap;
+    size_t   q_head, q_len, q_cap;
+    uint32_t q_high_water, q_coalesced, q_rejected;
+    char    *pending_drop_path;
+    char    *state_dir;
+    char    *app_id;
+    grant_entry_t grants[MAX_GRANTS];
+    uint64_t next_grant_id;
+    int      has_recovery;
+    char    *recovery_name;
+    uint8_t *recovery_data;
+    size_t   recovery_len;
 
     char    *clipboard;
     size_t   clipboard_len;
@@ -271,12 +292,19 @@ static uint32_t fnv1a_32(const uint8_t *p, size_t n) {
     return h;
 }
 
+static const char *path_basename(const char *path) {
+    const char *slash = strrchr(path, '/');
+    const char *bslash = strrchr(path, '\\');
+    const char *base = slash;
+    if (bslash && (!base || bslash > base)) base = bslash;
+    return base ? base + 1 : path;
+}
+
 static char *dup_cstr(const char *s) {
     if (!s) return NULL;
     size_t n = strlen(s);
     char *out = (char *)malloc(n + 1u);
-    if (!out) return NULL;
-    memcpy(out, s, n + 1u);
+    if (out) memcpy(out, s, n + 1u);
     return out;
 }
 

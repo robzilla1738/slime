@@ -213,6 +213,9 @@ slime_io_err_t slime_desktop_set_scale(slime_desktop_v1_t *ctx, uint64_t win, fl
         }
     }
 #endif
+#if defined(SLIME_HAS_A11Y)
+    if (w->a11y) (void)slime_a11y_set_root_bounds(w->a11y, 0.0, 0.0, (double)w->logical_w, (double)w->logical_h);
+#endif
     return SLIME_IO_OK;
 }
 
@@ -221,14 +224,17 @@ float slime_desktop_get_refresh_hz(const slime_desktop_v1_t *ctx, uint64_t win) 
     return w ? w->refresh_hz : 60.0f;
 }
 
-slime_io_err_t slime_desktop_get_stats(
-    const slime_desktop_v1_t *ctx,
-    uint64_t win,
-    slime_desktop_stats_t *out_stats
-) {
+slime_io_err_t slime_desktop_get_stats(const slime_desktop_v1_t *ctx, uint64_t win, slime_desktop_stats_t *out_stats) {
     win_slot_t *w = get_win((slime_desktop_v1_t *)ctx, win);
     if (!w || !out_stats) return w ? SLIME_IO_ERR_INVALID_INPUT : SLIME_IO_ERR_STALE_HANDLE;
     *out_stats = w->stats;
+    out_stats->queue_depth = (uint32_t)ctx->q_len;
+    out_stats->queue_capacity = SLIME_DESKTOP_QUEUE_MAX;
+    out_stats->queue_high_water = ctx->q_high_water;
+    out_stats->queue_coalesced = ctx->q_coalesced;
+    out_stats->queue_rejected = ctx->q_rejected;
+    out_stats->active_grants = grant_count_active(ctx);
+    out_stats->has_recovery = ctx->has_recovery ? 1u : 0u;
     return SLIME_IO_OK;
 }
 
@@ -243,6 +249,8 @@ slime_io_err_t slime_desktop_next_event(
     win_slot_t *w = get_win(ctx, win);
     if (!w) return SLIME_IO_ERR_STALE_HANDLE;
     memset(out_ev, 0, sizeof(*out_ev));
+    free(ctx->pending_drop_path);
+    ctx->pending_drop_path = NULL;
     if (queue_pop(ctx, out_ev)) {
         w->stats.events_delivered++;
         record_event_if_on(ctx, out_ev);
@@ -267,7 +275,7 @@ slime_io_err_t slime_desktop_next_event(
             got = SDL_WaitEventTimeout(&sev, timeout_ms) ? 1 : 0;
         }
         while (got) {
-            translate_sdl_event(w, &sev, out_ev);
+            translate_sdl_event(ctx, w, &sev, out_ev);
             if (sev.type == SDL_EVENT_TEXT_INPUT && sev.text.text && sev.text.text[out_ev->text_len]) {
                 slime_io_err_t err = queue_text_tail(ctx, out_ev, sev.text.text + out_ev->text_len);
                 if (err != SLIME_IO_OK) return err;

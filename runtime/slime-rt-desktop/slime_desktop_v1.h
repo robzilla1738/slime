@@ -47,6 +47,7 @@ extern "C" {
 #define SLIME_DESKTOP_A11Y_MULTILINE (1u << 5)
 
 #define SLIME_DESKTOP_TEXT_MAX 128u
+#define SLIME_DESKTOP_QUEUE_MAX 4096u
 #define SLIME_DESKTOP_RECORD_MAGIC 0x444D4C53u /* "SLMD" little-endian */
 /* Supported clipboard text size in UTF-8 bytes (excluding the NUL terminator). */
 #define SLIME_DESKTOP_CLIPBOARD_MAX (64u * 1024u * 1024u)
@@ -171,15 +172,19 @@ typedef struct {
     uint64_t resize_events;
     uint64_t last_dt_ns;
     int      software_renderer;
+    uint32_t queue_depth;
+    uint32_t queue_capacity;
+    uint32_t queue_high_water;
+    uint32_t queue_coalesced;
+    uint32_t queue_rejected;
+    uint32_t active_grants;
+    uint32_t has_recovery;
 } slime_desktop_stats_t;
 
 /* --- Provider lifecycle (denied by default; zero ambient access) --- */
 slime_io_err_t slime_desktop_create_denied(slime_desktop_v1_t **out_ctx);
 slime_io_err_t slime_desktop_create_headless(uint32_t options, slime_desktop_v1_t **out_ctx);
-slime_io_err_t slime_desktop_create_replay(
-    const uint8_t *record_bytes,
-    size_t record_len,
-    slime_desktop_v1_t **out_ctx);
+slime_io_err_t slime_desktop_create_replay(const uint8_t *record_bytes, size_t record_len, slime_desktop_v1_t **out_ctx);
 slime_io_err_t slime_desktop_create_sdl(uint32_t options, slime_desktop_v1_t **out_ctx);
 void           slime_desktop_destroy(slime_desktop_v1_t *ctx);
 
@@ -190,270 +195,71 @@ int                     slime_desktop_is_software(const slime_desktop_v1_t *ctx,
 /* --- Deterministic event/clipboard/picker recording & replay --- */
 slime_io_err_t slime_desktop_record_start(slime_desktop_v1_t *ctx);
 slime_io_err_t slime_desktop_record_stop(slime_desktop_v1_t *ctx);
-slime_io_err_t slime_desktop_record_bytes(
-    const slime_desktop_v1_t *ctx,
-    const uint8_t **out_ptr,
-    size_t *out_len);
-slime_io_err_t slime_desktop_replay_push_event(
-    slime_desktop_v1_t *ctx,
-    const slime_desktop_event_t *ev);
-slime_io_err_t slime_desktop_replay_queue_open_file(
-    slime_desktop_v1_t *ctx,
-    const char *display_name,
-    const uint8_t *data,
-    size_t len);
-slime_io_err_t slime_desktop_replay_queue_save_file(
-    slime_desktop_v1_t *ctx,
-    const char *display_name);
-slime_io_err_t slime_desktop_replay_last_saved(
-    const slime_desktop_v1_t *ctx,
-    const uint8_t **out_ptr,
-    size_t *out_len);
+slime_io_err_t slime_desktop_record_bytes(const slime_desktop_v1_t *ctx, const uint8_t **out_ptr, size_t *out_len);
+slime_io_err_t slime_desktop_replay_push_event(slime_desktop_v1_t *ctx, const slime_desktop_event_t *ev);
+slime_io_err_t slime_desktop_replay_queue_open_file(slime_desktop_v1_t *ctx, const char *display_name, const uint8_t *data, size_t len);
+slime_io_err_t slime_desktop_replay_queue_save_file(slime_desktop_v1_t *ctx, const char *display_name);
+slime_io_err_t slime_desktop_replay_last_saved(const slime_desktop_v1_t *ctx, const uint8_t **out_ptr, size_t *out_len);
 
 /* --- Window lifecycle & events (logical generation-tagged handles) --- */
-slime_io_err_t slime_desktop_open(
-    slime_desktop_v1_t *ctx,
-    const char *title_utf8,
-    uint32_t width,
-    uint32_t height,
-    uint32_t flags,
-    uint64_t *out_win);
+slime_io_err_t slime_desktop_open(slime_desktop_v1_t *ctx, const char *title_utf8, uint32_t width, uint32_t height, uint32_t flags, uint64_t *out_win);
 slime_io_err_t slime_desktop_close(slime_desktop_v1_t *ctx, uint64_t win);
 slime_io_err_t slime_desktop_set_title(slime_desktop_v1_t *ctx, uint64_t win, const char *title_utf8);
-slime_io_err_t slime_desktop_get_size(
-    const slime_desktop_v1_t *ctx,
-    uint64_t win,
-    uint32_t *out_logical_w,
-    uint32_t *out_logical_h,
-    uint32_t *out_pixel_w,
-    uint32_t *out_pixel_h,
-    float *out_scale);
+slime_io_err_t slime_desktop_get_size(const slime_desktop_v1_t *ctx, uint64_t win, uint32_t *out_logical_w, uint32_t *out_logical_h, uint32_t *out_pixel_w, uint32_t *out_pixel_h, float *out_scale);
 slime_io_err_t slime_desktop_set_scale(slime_desktop_v1_t *ctx, uint64_t win, float scale);
 float          slime_desktop_get_refresh_hz(const slime_desktop_v1_t *ctx, uint64_t win);
-slime_io_err_t slime_desktop_get_stats(
-    const slime_desktop_v1_t *ctx,
-    uint64_t win,
-    slime_desktop_stats_t *out_stats);
+slime_io_err_t slime_desktop_get_stats(const slime_desktop_v1_t *ctx, uint64_t win, slime_desktop_stats_t *out_stats);
 
 /* Blocks/sleeps until an event arrives or timeout_ms expires (<0 waits indefinitely, 0 polls). */
-slime_io_err_t slime_desktop_next_event(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    int32_t timeout_ms,
-    slime_desktop_event_t *out_ev);
-slime_io_err_t slime_desktop_text_input_start(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    float x,
-    float y,
-    float w,
-    float h);
+slime_io_err_t slime_desktop_next_event(slime_desktop_v1_t *ctx, uint64_t win, int32_t timeout_ms, slime_desktop_event_t *out_ev);
+slime_io_err_t slime_desktop_text_input_start(slime_desktop_v1_t *ctx, uint64_t win, float x, float y, float w, float h);
 slime_io_err_t slime_desktop_text_input_stop(slime_desktop_v1_t *ctx, uint64_t win);
 
 /* --- Frame pacing (real refresh-rate dt_ns & sleep/vsync pacing) --- */
-slime_io_err_t slime_desktop_begin_frame(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    uint64_t *out_dt_ns);
+slime_io_err_t slime_desktop_begin_frame(slime_desktop_v1_t *ctx, uint64_t win, uint64_t *out_dt_ns);
 slime_io_err_t slime_desktop_end_frame(slime_desktop_v1_t *ctx, uint64_t win);
 
-/* --- Clipboard ---
- * Source text must be complete, valid UTF-8 and at most SLIME_DESKTOP_CLIPBOARD_MAX
- * bytes. On SLIME_IO_ERR_LIMIT_EXCEEDED for a short output buffer, *out_len is
- * the required text byte length (excluding NUL); the destination is untouched
- * until the call succeeds with at least *out_len + 1 bytes. Text above the
- * supported limit or invalid UTF-8 returns SLIME_IO_ERR_LIMIT_EXCEEDED or
- * SLIME_IO_ERR_INVALID_INPUT without a partial write. */
-slime_io_err_t slime_desktop_clipboard_get(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    char *dst_utf8,
-    size_t dst_cap,
-    size_t *out_len);
-slime_io_err_t slime_desktop_clipboard_set(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    const char *text_utf8,
-    size_t text_len);
+/* --- Clipboard (complete UTF-8 <= SLIME_DESKTOP_CLIPBOARD_MAX; short dst leaves dst untouched) --- */
+slime_io_err_t slime_desktop_clipboard_get(slime_desktop_v1_t *ctx, uint64_t win, char *dst_utf8, size_t dst_cap, size_t *out_len);
+slime_io_err_t slime_desktop_clipboard_set(slime_desktop_v1_t *ctx, uint64_t win, const char *text_utf8, size_t text_len);
 
 /* --- Single-file capability picker (grants ONLY the picked file, no ambient Fs) --- */
-slime_io_err_t slime_desktop_open_file_dialog(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    const char *default_name,
-    const char *filter_spec,
-    uint64_t *out_file,
-    char *name_buf,
-    size_t name_cap,
-    size_t *out_name_len);
-slime_io_err_t slime_desktop_save_file_dialog(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    const char *default_name,
-    const char *filter_spec,
-    uint64_t *out_file,
-    char *name_buf,
-    size_t name_cap,
-    size_t *out_name_len);
-slime_io_err_t slime_desktop_file_read(
-    slime_desktop_v1_t *ctx,
-    uint64_t file_handle,
-    uint64_t offset,
-    uint8_t *dst,
-    size_t cap,
-    size_t *out_read);
-slime_io_err_t slime_desktop_file_write(
-    slime_desktop_v1_t *ctx,
-    uint64_t file_handle,
-    const uint8_t *src,
-    size_t len,
-    size_t *out_written);
+slime_io_err_t slime_desktop_open_file_dialog(slime_desktop_v1_t *ctx, uint64_t win, const char *default_name, const char *filter_spec, uint64_t *out_file, char *name_buf, size_t name_cap, size_t *out_name_len);
+slime_io_err_t slime_desktop_save_file_dialog(slime_desktop_v1_t *ctx, uint64_t win, const char *default_name, const char *filter_spec, uint64_t *out_file, char *name_buf, size_t name_cap, size_t *out_name_len);
+slime_io_err_t slime_desktop_file_read(slime_desktop_v1_t *ctx, uint64_t file_handle, uint64_t offset, uint8_t *dst, size_t cap, size_t *out_read);
+slime_io_err_t slime_desktop_file_write(slime_desktop_v1_t *ctx, uint64_t file_handle, const uint8_t *src, size_t len, size_t *out_written);
 slime_io_err_t slime_desktop_file_close(slime_desktop_v1_t *ctx, uint64_t file_handle);
 /* Full display basename of a granted file, valid until the handle closes. */
-slime_io_err_t slime_desktop_file_display_name(
-    const slime_desktop_v1_t *ctx,
-    uint64_t file_handle,
-    const char **out_name,
-    size_t *out_len);
+slime_io_err_t slime_desktop_file_display_name(const slime_desktop_v1_t *ctx, uint64_t file_handle, const char **out_name, size_t *out_len);
 
 #if defined(SLIME_DESKTOP_TEST_HOOKS)
 /* Test-only direct path grant (production builds expose only picker grants). */
-slime_io_err_t slime_desktop_test_grant_path(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    int is_save,
-    const char *path,
-    uint64_t *out_file,
-    char *name_buf,
-    size_t name_cap,
-    size_t *out_name_len);
+slime_io_err_t slime_desktop_test_grant_path(slime_desktop_v1_t *ctx, uint64_t win, int is_save, const char *path, uint64_t *out_file, char *name_buf, size_t name_cap, size_t *out_name_len);
 #endif
 
 /* --- Stage B: GPU + software 2D drawing & shaped text (HiDPI-scaled) --- */
 slime_io_err_t slime_desktop_clear(slime_desktop_v1_t *ctx, uint64_t win, slime_rgba_t color);
-slime_io_err_t slime_desktop_fill_rect(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    float x,
-    float y,
-    float w,
-    float h,
-    float radius,
-    slime_rgba_t color);
-slime_io_err_t slime_desktop_stroke_rect(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    float x,
-    float y,
-    float w,
-    float h,
-    float thickness,
-    float radius,
-    slime_rgba_t color);
-slime_io_err_t slime_desktop_draw_line(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    float x0,
-    float y0,
-    float x1,
-    float y1,
-    float thickness,
-    slime_rgba_t color);
-slime_io_err_t slime_desktop_fill_triangle(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    float x0,
-    float y0,
-    float x1,
-    float y1,
-    float x2,
-    float y2,
-    slime_rgba_t color);
-slime_io_err_t slime_desktop_fill_circle(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    float cx,
-    float cy,
-    float radius,
-    slime_rgba_t color);
-
-slime_io_err_t slime_desktop_image_create(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    const uint8_t *rgba_pixels,
-    uint32_t width,
-    uint32_t height,
-    uint64_t *out_image);
-slime_io_err_t slime_desktop_image_destroy(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    uint64_t image);
-slime_io_err_t slime_desktop_draw_image(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    uint64_t image,
-    float dx,
-    float dy,
-    float dw,
-    float dh);
-
-slime_io_err_t slime_desktop_push_clip(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    float x,
-    float y,
-    float w,
-    float h);
+slime_io_err_t slime_desktop_fill_rect(slime_desktop_v1_t *ctx, uint64_t win, float x, float y, float w, float h, float radius, slime_rgba_t color);
+slime_io_err_t slime_desktop_stroke_rect(slime_desktop_v1_t *ctx, uint64_t win, float x, float y, float w, float h, float thickness, float radius, slime_rgba_t color);
+slime_io_err_t slime_desktop_draw_line(slime_desktop_v1_t *ctx, uint64_t win, float x0, float y0, float x1, float y1, float thickness, slime_rgba_t color);
+slime_io_err_t slime_desktop_fill_triangle(slime_desktop_v1_t *ctx, uint64_t win, float x0, float y0, float x1, float y1, float x2, float y2, slime_rgba_t color);
+slime_io_err_t slime_desktop_fill_circle(slime_desktop_v1_t *ctx, uint64_t win, float cx, float cy, float radius, slime_rgba_t color);
+slime_io_err_t slime_desktop_image_create(slime_desktop_v1_t *ctx, uint64_t win, const uint8_t *rgba_pixels, uint32_t width, uint32_t height, uint64_t *out_image);
+slime_io_err_t slime_desktop_image_destroy(slime_desktop_v1_t *ctx, uint64_t win, uint64_t image);
+slime_io_err_t slime_desktop_draw_image(slime_desktop_v1_t *ctx, uint64_t win, uint64_t image, float dx, float dy, float dw, float dh);
+slime_io_err_t slime_desktop_push_clip(slime_desktop_v1_t *ctx, uint64_t win, float x, float y, float w, float h);
 slime_io_err_t slime_desktop_pop_clip(slime_desktop_v1_t *ctx, uint64_t win);
-
-slime_io_err_t slime_desktop_load_font_memory(
-    slime_desktop_v1_t *ctx,
-    const uint8_t *ttf_bytes,
-    size_t len);
-slime_io_err_t slime_desktop_draw_text(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    const char *text_utf8,
-    size_t text_len,
-    float x,
-    float y,
-    float font_px,
-    slime_rgba_t color,
-    uint32_t flags);
-slime_io_err_t slime_desktop_measure_text(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    const char *text_utf8,
-    size_t text_len,
-    float font_px,
-    uint32_t flags,
-    float *out_w,
-    float *out_h);
-
+slime_io_err_t slime_desktop_load_font_memory(slime_desktop_v1_t *ctx, const uint8_t *ttf_bytes, size_t len);
+slime_io_err_t slime_desktop_draw_text(slime_desktop_v1_t *ctx, uint64_t win, const char *text_utf8, size_t text_len, float x, float y, float font_px, slime_rgba_t color, uint32_t flags);
+slime_io_err_t slime_desktop_measure_text(slime_desktop_v1_t *ctx, uint64_t win, const char *text_utf8, size_t text_len, float font_px, uint32_t flags, float *out_w, float *out_h);
 /* Captures the current physical framebuffer as tightly packed RGBA8888 bytes. */
-slime_io_err_t slime_desktop_capture_rgba(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    uint32_t *out_pixel_w,
-    uint32_t *out_pixel_h,
-    uint8_t *dst_rgba,
-    size_t dst_cap,
-    size_t *out_needed);
+slime_io_err_t slime_desktop_capture_rgba(slime_desktop_v1_t *ctx, uint64_t win, uint32_t *out_pixel_w, uint32_t *out_pixel_h, uint8_t *dst_rgba, size_t dst_cap, size_t *out_needed);
 
 /* --- Stage D: Accessibility tree hook (AccessKit C when SLIME_HAS_ACCESSKIT) --- */
-slime_io_err_t slime_desktop_a11y_commit(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    const slime_desktop_a11y_node_t *nodes,
-    size_t count,
-    uint64_t focus_id);
+slime_io_err_t slime_desktop_a11y_commit(slime_desktop_v1_t *ctx, uint64_t win, const slime_desktop_a11y_node_t *nodes, size_t count, uint64_t focus_id);
 
 /* --- Stage F: Native menu bar hook (NSMenu on macOS; std/ui draws on Linux/Windows) --- */
-slime_io_err_t slime_desktop_menu_set(
-    slime_desktop_v1_t *ctx,
-    uint64_t win,
-    const slime_desktop_menu_item_t *items,
-    size_t count);
+slime_io_err_t slime_desktop_menu_set(slime_desktop_v1_t *ctx, uint64_t win, const slime_desktop_menu_item_t *items, size_t count);
 
 #ifdef __cplusplus
 }

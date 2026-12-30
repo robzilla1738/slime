@@ -2,65 +2,92 @@
 /* ---------- SDL3 / SDL3_ttf helpers ---------- */
 
 #if defined(SLIME_HAS_SDL3_TTF)
+static int is_rtl_cp(uint32_t cp) {
+    return (cp >= 0x0590u && cp <= 0x07BFu) || (cp >= 0x08A0u && cp <= 0x08FFu) ||
+           (cp >= 0xFB1Du && cp <= 0xFDFFu) || (cp >= 0xFE70u && cp <= 0xFEFFu);
+}
+
 static int has_rtl_codepoint(const char *s, size_t n) {
-    for (size_t i = 0; i + 1 < n; i++) {
-        uint8_t b0 = (uint8_t)s[i], b1 = (uint8_t)s[i + 1];
-        if ((b0 == 0xD8u || b0 == 0xD9u || b0 == 0xDAu || b0 == 0xDBu) && (b1 & 0xC0u) == 0x80u) {
-            return 1; /* U+0600..U+06FF Arabic */
+    for (size_t i = 0; i < n; ) {
+        uint8_t b0 = (uint8_t)s[i];
+        uint32_t cp = b0;
+        size_t step = 1u;
+        if ((b0 & 0xE0u) == 0xC0u && i + 1u < n) {
+            cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)((uint8_t)s[i + 1u] & 0x3Fu); step = 2u;
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2u < n) {
+            cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)((uint8_t)s[i + 1u] & 0x3Fu) << 6) | (uint32_t)((uint8_t)s[i + 2u] & 0x3Fu); step = 3u;
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3u < n) {
+            step = 4u; cp = 0u;
         }
+        if (is_rtl_cp(cp)) return 1;
+        i += step;
     }
     return 0;
 }
 
-static TTF_Font *open_fallback(const char *path, float ptsize) {
-    return path ? TTF_OpenFont(path, ptsize) : NULL;
+static TTF_Font *open_first_fallback(const char *const *paths, size_t n, float ptsize) {
+    for (size_t i = 0; i < n; i++) {
+        TTF_Font *f = paths[i] ? TTF_OpenFont(paths[i], ptsize) : NULL;
+        if (f) return f;
+    }
+    return NULL;
+}
+
+static void close_font_entry(font_entry_t *e) {
+    if (e->primary) TTF_CloseFont(e->primary);
+    if (e->fb_arabic) TTF_CloseFont(e->fb_arabic);
+    if (e->fb_cjk) TTF_CloseFont(e->fb_cjk);
+    if (e->fb_emoji) TTF_CloseFont(e->fb_emoji);
+    memset(e, 0, sizeof(*e));
 }
 
 static font_entry_t *get_font(slime_desktop_v1_t *ctx, float font_px, float scale, uint32_t flags) {
-    if (!ctx->ttf_ready) {
-        if (!TTF_Init()) return NULL;
-        ctx->ttf_ready = 1;
-    }
+    if (!ctx->ttf_ready) { if (!TTF_Init()) return NULL; ctx->ttf_ready = 1; }
     float phys = font_px * scale;
     if (phys < 4.0f) phys = 4.0f;
     int q = (int)(phys * 2.0f + 0.5f);
     int rtl = (flags & SLIME_DESKTOP_TEXT_RTL) != 0;
     for (size_t i = 0; i < ctx->font_count; i++) {
-        if (ctx->fonts[i].phys_px_q == q && ctx->fonts[i].rtl == rtl) {
-            return &ctx->fonts[i];
-        }
+        if (ctx->fonts[i].phys_px_q == q && ctx->fonts[i].rtl == rtl) return &ctx->fonts[i];
     }
-    if (ctx->font_count >= MAX_FONTS) return &ctx->fonts[0];
+    if (ctx->font_count >= MAX_FONTS) {
+        close_font_entry(&ctx->fonts[0]);
+        memmove(&ctx->fonts[0], &ctx->fonts[1], (MAX_FONTS - 1u) * sizeof(ctx->fonts[0]));
+        ctx->font_count = MAX_FONTS - 1u;
+    }
     TTF_Font *primary = NULL;
     if (ctx->font_mem && ctx->font_mem_len > 0) {
         SDL_IOStream *io = SDL_IOFromConstMem(ctx->font_mem, ctx->font_mem_len);
         if (io) primary = TTF_OpenFontIO(io, true, phys);
     }
-    if (!primary) primary = TTF_OpenFont("runtime/slime-rt-desktop/fonts/DejaVuSans.ttf", phys);
-    if (!primary) primary = TTF_OpenFont("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", phys);
-    if (!primary) primary = TTF_OpenFont("/System/Library/Fonts/Supplemental/Arial.ttf", phys);
-    if (!primary) primary = TTF_OpenFont("C:\\Windows\\Fonts\\segoeui.ttf", phys);
+    static const char *const k_primary[] = {
+        "runtime/slime-rt-desktop/fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "C:\\Windows\\Fonts\\segoeui.ttf"
+    };
+    if (!primary) primary = open_first_fallback(k_primary, sizeof(k_primary) / sizeof(k_primary[0]), phys);
     if (!primary) return NULL;
     if (rtl) (void)TTF_SetFontDirection(primary, TTF_DIRECTION_RTL);
-
     font_entry_t *e = &ctx->fonts[ctx->font_count++];
     memset(e, 0, sizeof(*e));
-    e->phys_px_q = q;
-    e->rtl = rtl;
-    e->primary = primary;
+    e->phys_px_q = q; e->rtl = rtl; e->primary = primary;
 #if defined(__APPLE__)
-    e->fb_arabic = open_fallback("/System/Library/Fonts/GeezaPro.ttc", phys);
-    e->fb_cjk = open_fallback("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", phys);
-    e->fb_emoji = open_fallback("/System/Library/Fonts/Apple Color Emoji.ttc", phys);
+    static const char *const k_ar[] = {"/System/Library/Fonts/GeezaPro.ttc"};
+    static const char *const k_cjk[] = {"/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", "/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/STHeiti Light.ttc"};
+    static const char *const k_em[] = {"/System/Library/Fonts/Apple Color Emoji.ttc"};
 #elif defined(_WIN32)
-    e->fb_arabic = open_fallback("C:\\Windows\\Fonts\\arial.ttf", phys);
-    e->fb_cjk = open_fallback("C:\\Windows\\Fonts\\meiryo.ttc", phys);
-    e->fb_emoji = open_fallback("C:\\Windows\\Fonts\\seguiemj.ttf", phys);
+    static const char *const k_ar[] = {"C:\\Windows\\Fonts\\arial.ttf"};
+    static const char *const k_cjk[] = {"C:\\Windows\\Fonts\\msyh.ttc", "C:\\Windows\\Fonts\\meiryo.ttc"};
+    static const char *const k_em[] = {"C:\\Windows\\Fonts\\seguiemj.ttf"};
 #else
-    e->fb_arabic = open_fallback("/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf", phys);
-    e->fb_cjk = open_fallback("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", phys);
-    e->fb_emoji = open_fallback("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf", phys);
+    static const char *const k_ar[] = {"/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf"};
+    static const char *const k_cjk[] = {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"};
+    static const char *const k_em[] = {"/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"};
 #endif
+    e->fb_arabic = open_first_fallback(k_ar, sizeof(k_ar) / sizeof(k_ar[0]), phys);
+    e->fb_cjk = open_first_fallback(k_cjk, sizeof(k_cjk) / sizeof(k_cjk[0]), phys);
+    e->fb_emoji = open_first_fallback(k_em, sizeof(k_em) / sizeof(k_em[0]), phys);
     if (e->fb_arabic) (void)TTF_AddFallbackFont(primary, e->fb_arabic);
     if (e->fb_cjk) (void)TTF_AddFallbackFont(primary, e->fb_cjk);
     if (e->fb_emoji) (void)TTF_AddFallbackFont(primary, e->fb_emoji);
@@ -78,28 +105,36 @@ static uint32_t sdl_mods(SDL_Keymod m) {
     return out;
 }
 
-/* A committed string can exceed the fixed v1 event payload. Copy it before
- * polling SDL again, keeping each queued record independently valid UTF-8. */
+/* Pre-checks bounded queue capacity before pushing any UTF-8 tail chunk. */
 static slime_io_err_t queue_text_tail(
     slime_desktop_v1_t *ctx, const slime_desktop_event_t *first, const char *tail
 ) {
-    size_t remaining = strlen(tail);
+    size_t remaining = strlen(tail), chunks = 0u;
+    const char *scan = tail;
+    char tmp[SLIME_DESKTOP_TEXT_MAX];
+    while (remaining > 0u) {
+        size_t n = copy_str_utf8(tmp, sizeof(tmp), scan, remaining);
+        if (n == 0u) return SLIME_IO_ERR_INVALID_INPUT;
+        chunks++; remaining -= n; scan += n;
+    }
+    if (!queue_room(ctx, chunks)) { ctx->q_rejected++; return SLIME_IO_ERR_LIMIT_EXCEEDED; }
+    remaining = strlen(tail);
     size_t queued = ctx->q_len;
     while (remaining > 0u) {
         slime_desktop_event_t chunk = *first;
         size_t n = copy_str_utf8(chunk.text, sizeof(chunk.text), tail, remaining);
         chunk.text_len = (uint32_t)n;
-        if (n == 0u || queue_push(ctx, &chunk) != 0) {
+        int rc = (n == 0u) ? -1 : queue_push(ctx, &chunk);
+        if (rc != 0) {
             ctx->q_len = queued;
-            return n == 0u ? SLIME_IO_ERR_INVALID_INPUT : SLIME_IO_ERR_NO_SPACE;
+            return n == 0u ? SLIME_IO_ERR_INVALID_INPUT : (rc == -2 ? SLIME_IO_ERR_LIMIT_EXCEEDED : SLIME_IO_ERR_NO_SPACE);
         }
-        remaining -= n;
-        tail += n;
+        remaining -= n; tail += n;
     }
     return SLIME_IO_OK;
 }
 
-static void translate_sdl_event(win_slot_t *w, const SDL_Event *sev, slime_desktop_event_t *out) {
+static void translate_sdl_event(slime_desktop_v1_t *ctx, win_slot_t *w, const SDL_Event *sev, slime_desktop_event_t *out) {
     memset(out, 0, sizeof(*out));
     out->scale = w->scale;
     out->width = w->logical_w;
@@ -152,16 +187,16 @@ static void translate_sdl_event(win_slot_t *w, const SDL_Event *sev, slime_deskt
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             out->kind = SLIME_DESKTOP_EV_MOUSE_DOWN;
-            out->x = sev->button.x;
-            out->y = sev->button.y;
+            out->x = sev->button.x; out->y = sev->button.y;
             out->button = (uint32_t)sev->button.button;
+            out->modifiers = sdl_mods(SDL_GetModState());
             w->stats.pointer_events++;
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP:
             out->kind = SLIME_DESKTOP_EV_MOUSE_UP;
-            out->x = sev->button.x;
-            out->y = sev->button.y;
+            out->x = sev->button.x; out->y = sev->button.y;
             out->button = (uint32_t)sev->button.button;
+            out->modifiers = sdl_mods(SDL_GetModState());
             w->stats.pointer_events++;
             break;
         case SDL_EVENT_MOUSE_WHEEL:
@@ -226,9 +261,10 @@ static void translate_sdl_event(win_slot_t *w, const SDL_Event *sev, slime_deskt
             break;
         case SDL_EVENT_DROP_FILE:
             out->kind = SLIME_DESKTOP_EV_DROP_FILE;
-            if (sev->drop.data) {
-                const char *base = strrchr(sev->drop.data, '/');
-                base = base ? base + 1 : sev->drop.data;
+            if (sev->drop.data && sev->drop.data[0]) {
+                free(ctx->pending_drop_path);
+                ctx->pending_drop_path = dup_cstr(sev->drop.data);
+                const char *base = path_basename(sev->drop.data);
                 out->text_len = (uint32_t)copy_str_utf8(out->text, sizeof(out->text), base, strlen(base));
             }
             break;

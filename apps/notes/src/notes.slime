@@ -2,10 +2,20 @@
 //! Every control carries a required non-empty `name` and `UiRole` so Stage D
 //! accessibility (`app.find("Save").click()`) and Orca navigate it directly.
 
+pub mod grapheme
+use grapheme.{
+    advance_graphemes,
+    grapheme_count_between,
+    grapheme_next_boundary,
+    grapheme_prev_boundary,
+    line_end_at,
+    line_start_at,
+}
 use std.ui.{
     ConfirmChoice,
     ConfirmState,
     ContextMenuState,
+    Insets,
     KeyModifiers,
     MenuDef,
     MenuItem,
@@ -14,9 +24,12 @@ use std.ui.{
     ScrollState,
     TextAction,
     TextBoxState,
+    TextDirection,
     ThemeMode,
     UiFrame,
     UiKey,
+    UiNode,
+    UiRole,
     UiTheme,
 }
 
@@ -24,15 +37,29 @@ pub const ID_MENU_BAR: u32 = 1u32
 pub const ID_OPEN_BTN: u32 = 10u32
 pub const ID_SAVE_BTN: u32 = 11u32
 pub const ID_THEME_CHK: u32 = 12u32
+pub const ID_GRANTS_BTN: u32 = 14u32
 pub const ID_NOTE_EDITOR: u32 = 20u32
 pub const ID_EDITOR_SCROLL: u32 = 21u32
 pub const ID_STATUS_LABEL: u32 = 30u32
 pub const ID_CONTEXT_MENU: u32 = 40u32
 pub const ID_DIALOG: u32 = 50u32
+pub const ID_DIALOG_OK_BTN: u32 = 51u32
 pub const ID_CONFIRM_DIALOG: u32 = 60u32
 pub const ID_CONFIRM_SAVE_BTN: u32 = 61u32
 pub const ID_CONFIRM_DISCARD_BTN: u32 = 62u32
 pub const ID_CONFIRM_CANCEL_BTN: u32 = 63u32
+pub const ID_GRANTS_DIALOG: u32 = 70u32
+pub const ID_GRANTS_REVOKE_ALL_BTN: u32 = 71u32
+pub const ID_GRANTS_CLOSE_BTN: u32 = 72u32
+pub const ID_GRANTS_LIST: u32 = 73u32
+pub const ID_GRANTS_REVOKE_BASE: u32 = 80u32
+pub const MAX_VISIBLE_GRANTS: usize = 16usize
+
+pub struct GrantEntry {
+    pub id: u64,
+    pub scope: String,
+    pub name: String,
+}
 
 @copy
 pub enum PendingAction {
@@ -40,11 +67,13 @@ pub enum PendingAction {
     New,
     Open,
     Close,
+    Recover,
 }
 
 pub const MENU_FILE_NEW: u32 = 101u32
 pub const MENU_FILE_OPEN: u32 = 102u32
 pub const MENU_FILE_SAVE: u32 = 103u32
+pub const MENU_FILE_GRANTS: u32 = 104u32
 pub const MENU_EDIT_UNDO: u32 = 201u32
 pub const MENU_EDIT_REDO: u32 = 202u32
 pub const MENU_EDIT_CUT: u32 = 203u32
@@ -75,6 +104,19 @@ pub struct NotesApp {
     pub has_pending_open: bool,
     pub pending_open_name: String,
     pub pending_open_text: String,
+    pub selecting: bool,
+    pub grants_open: bool,
+    pub grants: Vec<GrantEntry>,
+    pub pending_grants_refresh: bool,
+    pub pending_revoke_id: u64,
+    pub pending_revoke_all: bool,
+    pub pending_recovery_save: bool,
+    pub pending_recovery_clear: bool,
+    pub has_recovery_offer: bool,
+    pub recovery_name: String,
+    pub recovery_text: String,
+    pub was_modal: bool,
+    pub focus_before_modal: u32,
 }
 
 impl NotesApp {
@@ -101,7 +143,71 @@ impl NotesApp {
             has_pending_open: false,
             pending_open_name: String.new(),
             pending_open_text: String.new(),
+            selecting: false,
+            grants_open: false,
+            grants: Vec.new(),
+            pending_grants_refresh: false,
+            pending_revoke_id: 0u64,
+            pending_revoke_all: false,
+            pending_recovery_save: false,
+            pending_recovery_clear: false,
+            has_recovery_offer: false,
+            recovery_name: String.new(),
+            recovery_text: String.new(),
+            was_modal: false,
+            focus_before_modal: ID_NOTE_EDITOR,
         }
+    }
+
+    pub fn is_modal(self) -> bool {
+        self.confirm.open || self.dialog.open || self.grants_open
+    }
+
+    pub fn open_grants(mut self) {
+        if self.confirm.open || self.dialog.open {
+            return
+        }
+        self.grants_open = true
+        self.pending_grants_refresh = true
+        self.status = String.from("File grants")
+    }
+
+    pub fn close_grants(mut self) {
+        self.grants_open = false
+        self.status = String.from("Ready")
+    }
+
+    pub fn request_revoke_grant(mut self, id: u64) {
+        if id > 0u64 {
+            self.pending_revoke_id = id
+            self.status = String.from("Revoking grant")
+        }
+    }
+
+    pub fn request_revoke_all_grants(mut self) {
+        self.pending_revoke_all = true
+        self.status = String.from("Revoking all grants")
+    }
+
+    pub fn offer_recovery(mut self, name: str, body: str) {
+        self.has_recovery_offer = true
+        self.recovery_name = String.from(name)
+        self.recovery_text = String.from(body)
+        self.pending_action = PendingAction.Recover
+        self.confirm.ask(
+            "Recover unsaved note",
+            "An unsaved draft was found after an unexpected exit.",
+            "Recover",
+            "Discard",
+            "Cancel",
+        )
+        self.status = String.from("Recovery draft available")
+    }
+
+    fn clear_recovery_offer(mut self) {
+        self.has_recovery_offer = false
+        self.recovery_name = String.new()
+        self.recovery_text = String.new()
     }
 
     pub fn clear_pending_open(mut self) {
@@ -146,10 +252,12 @@ impl NotesApp {
         self.dirty = false
         self.pending_open = false
         self.pending_save = false
+        self.pending_recovery_clear = true
         self.confirm.close()
         self.pending_action = PendingAction.None
         self.after_save = PendingAction.None
         self.clear_pending_open()
+        self.clear_recovery_offer()
         self.status = String.from("New note")
     }
 
@@ -223,6 +331,7 @@ impl NotesApp {
                 self.pending_action = PendingAction.None
                 self.confirm.close()
                 self.clear_pending_open()
+                self.clear_recovery_offer()
                 self.status = String.from("Cancelled")
             },
             ConfirmChoice.Secondary => {
@@ -237,7 +346,13 @@ impl NotesApp {
                     },
                     PendingAction.Close => {
                         self.close_approved = true
+                        self.pending_recovery_clear = true
                         self.status = String.from("Closed")
+                    },
+                    PendingAction.Recover => {
+                        self.clear_recovery_offer()
+                        self.pending_recovery_clear = true
+                        self.status = String.from("Recovery discarded")
                     },
                     PendingAction.None => {},
                 }
@@ -246,10 +361,26 @@ impl NotesApp {
                 self.confirm.close()
                 let act = self.pending_action
                 self.pending_action = PendingAction.None
-                self.after_save = act
-                self.pending_save = true
-                frame.request_save_file("Save note", self.filename.as_str(), "*.txt")
-                self.status = String.from("Saving")
+                match act {
+                    PendingAction.Recover => {
+                        if self.has_recovery_offer {
+                            let name = self.recovery_name.clone()
+                            let body = self.recovery_text.clone()
+                            self.clear_recovery_offer()
+                            self.editor.set_text(body.as_str())
+                            self.filename = name
+                            self.saved_text = String.new()
+                            self.dirty = true
+                            self.status = String.from("Recovered draft (unsaved)")
+                        }
+                    },
+                    _ => {
+                        self.after_save = act
+                        self.pending_save = true
+                        frame.request_save_file("Save note", self.filename.as_str(), "*.txt")
+                        self.status = String.from("Saving")
+                    },
+                }
             },
             ConfirmChoice.None => {},
         }
@@ -268,6 +399,7 @@ impl NotesApp {
                 self.close_approved = true
                 self.status = String.from("Saved")
             },
+            PendingAction.Recover => {},
             PendingAction.None => {},
         }
     }
@@ -305,6 +437,7 @@ impl NotesApp {
         file_items.push(MenuItem.new(MENU_FILE_NEW, "New", "Ctrl+N"))
         file_items.push(MenuItem.new(MENU_FILE_OPEN, "Open", "Ctrl+O"))
         file_items.push(MenuItem.new(MENU_FILE_SAVE, "Save", "Ctrl+S"))
+        file_items.push(MenuItem.new(MENU_FILE_GRANTS, "Manage Grants", ""))
 
         let mut edit_items: Vec<MenuItem> = Vec.new()
         edit_items.push(MenuItem.new(MENU_EDIT_UNDO, "Undo", "Ctrl+Z"))
@@ -334,6 +467,8 @@ impl NotesApp {
             self.request_open(mut frame)
         } else if action_id == MENU_FILE_SAVE {
             self.request_save(mut frame)
+        } else if action_id == MENU_FILE_GRANTS {
+            self.open_grants()
         } else if action_id == MENU_EDIT_UNDO {
             if self.editor.undo() {
                 self.dirty = true
@@ -375,8 +510,11 @@ impl NotesApp {
         self.saved_text = String.from(content)
         self.dirty = false
         self.pending_open = false
+        self.pending_recovery_clear = true
+        self.pending_grants_refresh = true
         self.confirm.close()
         self.clear_pending_open()
+        self.clear_recovery_offer()
         self.status = String.from("Opened")
     }
 
@@ -386,9 +524,212 @@ impl NotesApp {
         self.saved_text = out.clone()
         self.dirty = false
         self.pending_save = false
+        self.pending_recovery_clear = true
+        self.pending_grants_refresh = true
         self.confirm.close()
         self.status = String.from("Saved")
         out
+    }
+
+    fn handle_grapheme_key(mut self, mut frame: UiFrame, view_h: f32) {
+        if frame.focused_id != ID_NOTE_EDITOR || frame.key_consumed || self.ctx_menu.open ||
+            self.open_menu >= 0 || self.editor.preedit.len() > 0usize || frame.mods.command() {
+            return
+        }
+        let ext = frame.mods.shift
+        let s = self.editor.text.as_str()
+        let cur = self.editor.cursor
+        let (lo, hi) = self.editor.selection_range()
+        let has_sel = self.editor.has_selection()
+        match frame.key {
+            UiKey.Backspace => {
+                let changed = if has_sel {
+                    self.editor.delete_range(lo, hi)
+                } else {
+                    let prev = grapheme_prev_boundary(s, cur)
+                    self.editor.delete_range(prev, cur)
+                }
+                if changed {
+                    self.dirty = true
+                    self.status = String.from("Editing")
+                }
+                frame.key_consumed = true
+            },
+            UiKey.Delete => {
+                let changed = if has_sel {
+                    self.editor.delete_range(lo, hi)
+                } else {
+                    let next = grapheme_next_boundary(s, cur)
+                    self.editor.delete_range(cur, next)
+                }
+                if changed {
+                    self.dirty = true
+                    self.status = String.from("Editing")
+                }
+                frame.key_consumed = true
+            },
+            UiKey.Left | UiKey.Right => {
+                let is_left = match frame.key { UiKey.Left => true, _ => false }
+                let rtl = match self.editor.direction() { TextDirection.Rtl => true, _ => false }
+                let go_prev = if rtl { !is_left } else { is_left }
+                let target = if !ext && has_sel {
+                    if go_prev { lo } else { hi }
+                } else if go_prev {
+                    grapheme_prev_boundary(s, cur)
+                } else {
+                    grapheme_next_boundary(s, cur)
+                }
+                self.editor.set_cursor_at(target, ext)
+                frame.key_consumed = true
+            },
+            UiKey.Up | UiKey.Down | UiKey.PageUp | UiKey.PageDown => {
+                let go_up = match frame.key { UiKey.Up | UiKey.PageUp => true, _ => false }
+                let paged = match frame.key { UiKey.PageUp | UiKey.PageDown => true, _ => false }
+                let steps = if paged { max(1usize, (view_h / 20.0).floor().trunc_i32().to_usize()) } else { 1usize }
+                let mut pos = cur
+                let col = grapheme_count_between(s, line_start_at(s, pos), pos)
+                let mut rem = steps
+                while rem > 0usize {
+                    let ls = line_start_at(s, pos)
+                    let le = line_end_at(s, pos)
+                    if go_up {
+                        if ls == 0usize { pos = 0usize; break }
+                        let pe = ls - 1usize
+                        let ps = line_start_at(s, pe)
+                        pos = advance_graphemes(s, ps, pe, col)
+                    } else {
+                        if le >= s.len() { pos = s.len(); break }
+                        let ns = le + 1usize
+                        let ne = line_end_at(s, ns)
+                        pos = advance_graphemes(s, ns, ne, col)
+                    }
+                    rem = rem - 1usize
+                }
+                self.editor.set_cursor_at(pos, ext)
+                frame.key_consumed = true
+            },
+            _ => {},
+        }
+    }
+
+    fn render_grants_dialog(mut self, mut frame: UiFrame, width: f32, height: f32) {
+        if !self.grants_open || self.confirm.open || self.dialog.open {
+            return
+        }
+        let th = frame.theme
+        let w = min(500.0, max(300.0, width - 40.0))
+        let h = min(380.0, max(200.0, height - 40.0))
+        let box_r = Rect { x: (width - w) * 0.5, y: (height - h) * 0.5, w, h }
+        frame.draw_box(box_r, th.menu_bg, th.border_focus, 8.0, 2.0)
+        frame.draw_text(Rect { x: box_r.x + 16.0, y: box_r.y + 12.0, w: w - 32.0, h: 26.0 }, "File grants", th.text, 16.0)
+        let mut summary = String.new()
+        let n = self.grants.len()
+        if n == 0usize {
+            summary.push_str("No active file grants")
+        } else {
+            summary.push_str(n.to_string().as_str())
+            summary.push_str(if n == 1usize { " active grant" } else { " active grants" })
+        }
+        frame.nodes.push(UiNode {
+            id: ID_GRANTS_DIALOG,
+            parent_id: 0u32,
+            name: String.from("File grants"),
+            role: UiRole.Dialog,
+            bounds: box_r,
+            value: summary.clone(),
+            focused: false,
+            checked: false,
+            selected: false,
+            expanded: true,
+            enabled: true,
+            text_sel_start: -1,
+            text_sel_end: -1,
+        })
+        frame.focus_order.clear()
+        let esc_key = match frame.key { UiKey.Escape => true, _ => false }
+        if !frame.key_consumed && esc_key {
+            frame.key_consumed = true
+            self.close_grants()
+            return
+        }
+        let list_r = Rect { x: box_r.x + 16.0, y: box_r.y + 46.0, w: w - 32.0, h: max(40.0, h - 102.0) }
+        frame.draw_box(list_r, th.surface, th.border, 4.0, 1.0)
+        frame.nodes.push(UiNode {
+            id: ID_GRANTS_LIST,
+            parent_id: ID_GRANTS_DIALOG,
+            name: String.from("Granted files"),
+            role: UiRole.List,
+            bounds: list_r,
+            value: summary.clone(),
+            focused: false,
+            checked: false,
+            selected: false,
+            expanded: false,
+            enabled: true,
+            text_sel_start: -1,
+            text_sel_end: -1,
+        })
+        let vis = min(n, MAX_VISIBLE_GRANTS)
+        if vis == 0usize {
+            frame.draw_text(list_r.inset(Insets { left: 10.0, top: 10.0, right: 10.0, bottom: 6.0 }), "No persistent file grants.", th.text_muted, 13.0)
+        }
+        let mut i = 0usize
+        while i < vis {
+            let row_y = list_r.y + 4.0 + i.to_f32() * 32.0
+            let row_r = Rect { x: list_r.x + 6.0, y: row_y, w: max(80.0, list_r.w - 96.0), h: 28.0 }
+            let scope_label = if self.grants[i].scope.as_str() == "readwrite" {
+                "Read+Write"
+            } else if self.grants[i].scope.as_str() == "write" {
+                "Write"
+            } else {
+                "Read"
+            }
+            let mut row_txt = self.grants[i].name.clone()
+            row_txt.push_str(" — ")
+            row_txt.push_str(scope_label)
+            frame.draw_text(row_r.inset(Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 }), row_txt.as_str(), th.text, 13.0)
+            frame.nodes.push(UiNode {
+                id: 100u32 + i.to_u32(),
+                parent_id: ID_GRANTS_LIST,
+                name: self.grants[i].name.clone(),
+                role: UiRole.ListItem,
+                bounds: row_r,
+                value: String.from(scope_label),
+                focused: false,
+                checked: false,
+                selected: false,
+                expanded: false,
+                enabled: true,
+                text_sel_start: -1,
+                text_sel_end: -1,
+            })
+            let mut rev_name = String.from("Revoke ")
+            rev_name.push_str(self.grants[i].name.as_str())
+            let rev_r = Rect { x: list_r.x + list_r.w - 84.0, y: row_y, w: 78.0, h: 26.0 }
+            if frame.button(ID_GRANTS_REVOKE_BASE + i.to_u32(), rev_name.as_str(), rev_r, "Revoke") {
+                let gid = self.grants[i].id
+                self.request_revoke_grant(gid)
+            }
+            i = i + 1usize
+        }
+        let btn_y = box_r.y + h - 42.0
+        let rev_all_r = Rect { x: box_r.x + w - 216.0, y: btn_y, w: 96.0, h: 30.0 }
+        let close_r = Rect { x: box_r.x + w - 112.0, y: btn_y, w: 96.0, h: 30.0 }
+        if frame.button(ID_GRANTS_REVOKE_ALL_BTN, "Revoke All", rev_all_r, "Revoke All") {
+            self.request_revoke_all_grants()
+        }
+        if frame.button(ID_GRANTS_CLOSE_BTN, "Close", close_r, "Close") {
+            self.close_grants()
+        }
+        let mut focus_ok = false
+        let mut fi = 0usize
+        while fi < frame.focus_order.len() {
+            if frame.focus_order[fi] == frame.focused_id { focus_ok = true }
+            fi = fi + 1usize
+        }
+        if !focus_ok && frame.focus_order.len() > 0usize {
+            frame.focused_id = frame.focus_order[frame.focus_order.len() - 1usize]
+        }
     }
 
     pub fn render(mut self, mut frame: UiFrame, width: f32, height: f32) {
@@ -397,7 +738,11 @@ impl NotesApp {
         let bg = frame.theme.bg
         frame.clear(bg)
 
-        let modal = self.confirm.open
+        let modal = self.is_modal()
+        if modal && !self.was_modal {
+            self.focus_before_modal = frame.focused_id
+            self.selecting = false
+        }
         let saved_key = frame.key
         let saved_mods = frame.mods
         let saved_text_input = frame.text_input.clone()
@@ -452,12 +797,18 @@ impl NotesApp {
             self.dark_mode = dark
             self.status = if dark { String.from("Dark theme") } else { String.from("Light theme") }
         }
+        if frame.button(ID_GRANTS_BTN, "Grants", Rect { x: 326.0, y: bar_y, w: 80.0, h: bar_h }, "Grants") {
+            self.open_grants()
+        }
 
         let status_h = 26.0
         let ed_y = bar_y + bar_h + 10.0
         let ed_h = max(60.0, height - ed_y - status_h - 14.0)
         let ed_r = Rect { x: 12.0, y: ed_y, w: max(120.0, width - 24.0), h: ed_h }
-        let _ = frame.scroll_panel(ID_EDITOR_SCROLL, "Editor scroll", ed_r, self.scroll.content_height, mut self.scroll)
+        let _ = frame.scroll_region(ID_EDITOR_SCROLL, "Editor scroll", ed_r, self.scroll.content_height, mut self.scroll)
+        if !modal {
+            self.handle_grapheme_key(mut frame, ed_h)
+        }
         let (act, cmd) = frame.text_box_layout(ID_NOTE_EDITOR, "Note", ed_r, mut self.editor)
         self.editor_draw = cmd
         frame.end_scroll_panel()
@@ -509,8 +860,6 @@ impl NotesApp {
             self.apply_menu_action(MENU_EDIT_SELECT_ALL, mut frame)
         }
 
-        let _ = frame.message_box(ID_DIALOG, Rect { x: 0.0, y: 0.0, w: width, h: height }, mut self.dialog, "OK")
-
         if modal {
             frame.key = saved_key
             frame.mods = saved_mods
@@ -518,6 +867,7 @@ impl NotesApp {
             frame.pointer_pressed = saved_pointer_pressed
             frame.right_pressed = saved_right_pressed
         }
+        let _ = frame.message_box(ID_DIALOG, Rect { x: 0.0, y: 0.0, w: width, h: height }, mut self.dialog, "OK")
         let dialog_choice = frame.confirm_dialog(
             ID_CONFIRM_DIALOG,
             Rect { x: 0.0, y: 0.0, w: width, h: height },
@@ -533,6 +883,12 @@ impl NotesApp {
             ConfirmChoice.None => {},
             _ => self.resolve_confirm(choice, mut frame),
         }
+        self.render_grants_dialog(mut frame, width, height)
+        let now_modal = self.is_modal()
+        if self.was_modal && !now_modal {
+            frame.focused_id = if self.focus_before_modal != 0u32 { self.focus_before_modal } else { ID_NOTE_EDITOR }
+        }
+        self.was_modal = now_modal
         frame.finish_frame()
     }
 }
@@ -686,4 +1042,82 @@ test "notes pastes 4095 4096 4097 byte text ending in a multibyte scalar" {
         assert app.editor.text.as_str() == src.as_str()
         k = k + 1usize
     }
+}
+
+test "notes grapheme nav, modal focus trap, grants dialog, and recovery preserve dirty state" {
+    let mut app = NotesApp.new()
+    let mut frame = UiFrame.new(UiTheme.light())
+    let no_mod = KeyModifiers.none()
+    let shift = KeyModifiers { shift: true, ctrl: false, alt: false, super_key: false }
+
+    // Grapheme movement and backspace over combining mark, flag, and ZWJ emoji.
+    app.editor.set_text("a\u{0301}🇺🇸👨\u{200d}👩\u{200d}👧\u{200d}👦")
+    frame.focused_id = ID_NOTE_EDITOR
+    frame.key = UiKey.Backspace
+    frame.mods = no_mod
+    app.render(mut frame, 800.0, 600.0)
+    assert app.editor.text.as_str() == "a\u{0301}🇺🇸"
+    assert app.dirty
+    frame.key = UiKey.Left
+    frame.mods = shift
+    app.render(mut frame, 800.0, 600.0)
+    assert app.editor.selected_text().as_str() == "🇺🇸"
+    frame.key = UiKey.Delete
+    frame.mods = no_mod
+    app.render(mut frame, 800.0, 600.0)
+    assert app.editor.text.as_str() == "a\u{0301}"
+
+    // Focus order excludes phantom scroll wrapper.
+    frame.key = UiKey.None
+    app.render(mut frame, 800.0, 600.0)
+    let mut saw_scroll = false
+    let mut saw_grants = false
+    let mut fi = 0usize
+    while fi < frame.focus_order.len() {
+        if frame.focus_order[fi] == ID_EDITOR_SCROLL { saw_scroll = true }
+        if frame.focus_order[fi] == ID_GRANTS_BTN { saw_grants = true }
+        fi = fi + 1usize
+    }
+    assert !saw_scroll && saw_grants
+
+    // Modal confirm dialog traps Tab strictly inside Save/Discard/Cancel.
+    app.offer_recovery("crash.txt", "unsaved draft")
+    frame.key = UiKey.Tab
+    app.render(mut frame, 800.0, 600.0)
+    assert frame.focus_order.len() == 3usize
+    assert frame.focused_id == ID_CONFIRM_DISCARD_BTN
+    app.choose_confirm(ConfirmChoice.Primary)
+    frame.key = UiKey.None
+    app.render(mut frame, 800.0, 600.0)
+    assert app.filename.as_str() == "crash.txt"
+    assert app.editor.text.as_str() == "unsaved draft"
+    assert app.dirty
+
+    // Grants dialog exposes scoped items, revoke button, and traps focus.
+    app.grants.push(GrantEntry { id: 7u64, scope: String.from("readwrite"), name: String.from("crash.txt") })
+    app.open_grants()
+    frame.key = UiKey.None
+    app.render(mut frame, 800.0, 600.0)
+    assert app.grants_open
+    assert frame.focus_order.len() == 3usize
+    let mut saw_revoke = false
+    let mut ni = 0usize
+    while ni < frame.nodes.len() {
+        if frame.nodes[ni].name.as_str() == "Revoke crash.txt" { saw_revoke = true }
+        ni = ni + 1usize
+    }
+    assert saw_revoke
+    frame.key = UiKey.Escape
+    app.render(mut frame, 800.0, 600.0)
+    assert !app.grants_open
+
+    // Message box blocks background typing and traps focus on OK.
+    app.dialog.show("Open failed", "Invalid UTF-8")
+    frame.focused_id = ID_NOTE_EDITOR
+    frame.key = UiKey.Char
+    frame.text_input = String.from("Z")
+    app.render(mut frame, 800.0, 600.0)
+    assert app.editor.text.as_str() == "unsaved draft"
+    assert frame.focus_order.len() == 1usize
+    assert frame.focused_id == ID_DIALOG_OK_BTN
 }
