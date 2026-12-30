@@ -291,27 +291,81 @@ pub fn analyze_field_usage(module: &Module, elem_ty: &Type, funcs: &[&Function])
                             widen_all(&mut fields, &mut whole_row_escape);
                         }
                     }
-                    Statement::Drop { place, .. }
-                    | Statement::TableReserve { table: place, .. }
-                    | Statement::TableSet { table: place, .. }
-                    | Statement::TableSetAt { table: place, .. }
-                    | Statement::TableRemove { table: place, .. }
-                    | Statement::TableSwapRemove { table: place, .. }
-                    | Statement::TableTake { table: place, .. }
-                    | Statement::TableRetainMut { table: place, .. }
-                    | Statement::TablePairMut { table: place, .. }
-                    | Statement::TableForEachPairMut { table: place, .. }
-                    | Statement::ColumnsReserve { columns: place, .. }
-                    | Statement::ColumnsClear { columns: place, .. }
-                    | Statement::ColumnsPush { columns: place, .. }
-                    | Statement::ColumnsSetAt { columns: place, .. }
-                    | Statement::ColumnsPop { columns: place, .. }
-                    | Statement::ColumnsRemove { columns: place, .. }
-                    | Statement::ColumnsSwapRemove { columns: place, .. }
-                    | Statement::ColumnsRetainMut { columns: place, .. }
-                    | Statement::ColumnsWithAt { columns: place, .. } => {
+                    Statement::Drop { place, .. } => {
                         if place.local == row_local {
                             widen_all(&mut fields, &mut whole_row_escape);
+                        }
+                    }
+                    Statement::TableReserve { table: place, additional: op, .. }
+                    | Statement::TableRemove { table: place, handle: op, .. }
+                    | Statement::TableSwapRemove { table: place, handle: op, .. }
+                    | Statement::TableTake { table: place, handle: op, .. }
+                    | Statement::ColumnsReserve { columns: place, additional: op, .. }
+                    | Statement::ColumnsPush { columns: place, value: op, .. }
+                    | Statement::ColumnsRemove { columns: place, index: op, .. }
+                    | Statement::ColumnsSwapRemove { columns: place, index: op, .. } => {
+                        if place.local == row_local {
+                            widen_all(&mut fields, &mut whole_row_escape);
+                        }
+                        touch_read_op(op, &mut fields, &mut whole_row_escape);
+                        let dst = match stmt {
+                            Statement::TableRemove { dst, .. }
+                            | Statement::TableSwapRemove { dst, .. }
+                            | Statement::ColumnsRemove { dst, .. }
+                            | Statement::ColumnsSwapRemove { dst, .. } => dst.as_ref(),
+                            Statement::TableTake { dst, .. } => Some(dst),
+                            _ => None,
+                        };
+                        if dst.is_some_and(|p| p.local == row_local) {
+                            widen_all(&mut fields, &mut whole_row_escape);
+                        }
+                    }
+                    Statement::TableSet { table: place, handle: a, value: b, .. }
+                    | Statement::TableSetAt { table: place, dense_index: a, value: b, .. }
+                    | Statement::ColumnsSetAt { columns: place, index: a, value: b, .. } => {
+                        if place.local == row_local {
+                            widen_all(&mut fields, &mut whole_row_escape);
+                        }
+                        touch_read_op(a, &mut fields, &mut whole_row_escape);
+                        touch_read_op(b, &mut fields, &mut whole_row_escape);
+                    }
+                    Statement::ColumnsClear { columns: place, .. } => {
+                        if place.local == row_local {
+                            widen_all(&mut fields, &mut whole_row_escape);
+                        }
+                    }
+                    Statement::ColumnsPop { columns: place, dst, .. } => {
+                        if place.local == row_local || dst.as_ref().is_some_and(|p| p.local == row_local) {
+                            widen_all(&mut fields, &mut whole_row_escape);
+                        }
+                    }
+                    Statement::TableRetainMut { table: place, extra_args, .. }
+                    | Statement::TableForEachPairMut { table: place, extra_args, .. }
+                    | Statement::ColumnsRetainMut { columns: place, extra_args, .. } => {
+                        if place.local == row_local {
+                            widen_all(&mut fields, &mut whole_row_escape);
+                        }
+                        for op in extra_args {
+                            touch_read_op(op, &mut fields, &mut whole_row_escape);
+                        }
+                    }
+                    Statement::TablePairMut { table: place, handle_a, handle_b, extra_args, .. } => {
+                        if place.local == row_local {
+                            widen_all(&mut fields, &mut whole_row_escape);
+                        }
+                        touch_read_op(handle_a, &mut fields, &mut whole_row_escape);
+                        touch_read_op(handle_b, &mut fields, &mut whole_row_escape);
+                        for op in extra_args {
+                            touch_read_op(op, &mut fields, &mut whole_row_escape);
+                        }
+                    }
+                    Statement::ColumnsWithAt { columns: place, index, extra_args, dst, .. } => {
+                        if place.local == row_local || dst.as_ref().is_some_and(|p| p.local == row_local) {
+                            widen_all(&mut fields, &mut whole_row_escape);
+                        }
+                        touch_read_op(index, &mut fields, &mut whole_row_escape);
+                        for op in extra_args {
+                            touch_read_op(op, &mut fields, &mut whole_row_escape);
                         }
                     }
                     Statement::CapabilityCall { args, dst, .. } => {
@@ -609,7 +663,6 @@ fn const_int(op: &Operand) -> Option<i128> {
 /// narrow fields, and explicit `Assert`/`Branch` bounds checks in `func`.
 pub fn derive_range_facts(module: &Module, func: &Function) -> Vec<RangeFact> {
     let mut facts = Vec::new();
-    let mut cond_bounds: BTreeMap<LocalId, (String, LocalId, i128, bool)> = BTreeMap::new();
 
     for local in &func.locals {
         if let Type::Struct(sid) = local.ty {
@@ -639,9 +692,17 @@ pub fn derive_range_facts(module: &Module, func: &Function) -> Vec<RangeFact> {
     }
 
     for bb in &func.blocks {
+        let mut cond_bounds: BTreeMap<LocalId, (String, LocalId, i128, bool)> = BTreeMap::new();
+        let invalidate = |map: &mut BTreeMap<LocalId, (String, LocalId, i128, bool)>, lid: LocalId| {
+            map.retain(|&cond, (_, target, _, _)| cond != lid && *target != lid);
+        };
         for stmt in &bb.stmts {
             match stmt {
-                Statement::Assign { place, rvalue, span } if place.is_plain_local() => {
+                Statement::Assign { place, rvalue, span } => {
+                    invalidate(&mut cond_bounds, place.local);
+                    if !place.is_plain_local() {
+                        continue;
+                    }
                     let lid = place.local;
                     let name = func.locals.get(lid.index()).map_or_else(|| format!("l{}", lid.0), |l| l.name.clone());
                     let is_unsigned = func.locals.get(lid.index()).is_some_and(|l| l.ty.is_unsigned_int());
@@ -689,6 +750,10 @@ pub fn derive_range_facts(module: &Module, func: &Function) -> Vec<RangeFact> {
                             let strict = matches!(rvalue, Rvalue::BinaryOp { op: BinOp::Lt, .. });
                             if let (Operand::Copy(p) | Operand::Move(p), Some(bound)) = (lhs, const_int(rhs)) {
                                 if p.is_plain_local() {
+                                    let target_unsigned = func.locals.get(p.local.index()).is_some_and(|l| l.ty.is_unsigned_int());
+                                    if strict && target_unsigned && bound <= 0 {
+                                        continue;
+                                    }
                                     let max = if strict { bound - 1 } else { bound };
                                     let sname = func.locals.get(p.local.index()).map_or_else(|| format!("l{}", p.local.0), |l| l.name.clone());
                                     cond_bounds.insert(lid, (sname, p.local, max, strict));
@@ -697,6 +762,23 @@ pub fn derive_range_facts(module: &Module, func: &Function) -> Vec<RangeFact> {
                         }
                         _ => {}
                     }
+                }
+                Statement::Swap { a, b, .. } => {
+                    invalidate(&mut cond_bounds, a.local);
+                    invalidate(&mut cond_bounds, b.local);
+                }
+                Statement::StorageLive { local, .. } | Statement::StorageDead { local, .. } => {
+                    invalidate(&mut cond_bounds, *local);
+                }
+                Statement::CapabilityCall { dst: Some(p), .. }
+                | Statement::TableRemove { dst: Some(p), .. }
+                | Statement::TableSwapRemove { dst: Some(p), .. }
+                | Statement::TableTake { dst: p, .. }
+                | Statement::ColumnsPop { dst: Some(p), .. }
+                | Statement::ColumnsRemove { dst: Some(p), .. }
+                | Statement::ColumnsSwapRemove { dst: Some(p), .. }
+                | Statement::ColumnsWithAt { dst: Some(p), .. } => {
+                    invalidate(&mut cond_bounds, p.local);
                 }
                 Statement::Assert { cond: Operand::Copy(p) | Operand::Move(p), span, .. } => {
                     if let Some((sname, target, max, inbounds)) = cond_bounds.get(&p.local) {

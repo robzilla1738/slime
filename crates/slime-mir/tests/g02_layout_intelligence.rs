@@ -347,6 +347,18 @@ fn cold_unused_field_adds_zero_steady_upload_and_catches_lost_updates() {
     // Uploading cold unused field fails!
     let wasted = usage.validate_upload_plan(&desc, &[false, false, true, true]).expect_err("cold upload");
     assert_eq!(wasted[0].code, "E_LAYOUT_UNUSED_UPLOAD");
+
+    // Reading a field inside ColumnsPush must mark that field read (never falsely cold).
+    let mut cb_push = cb.clone();
+    let out_cols = cb_push.add_local("out_cols", Type::Columns(etid), false, sp());
+    cb_push.blocks[0].stmts.push(Statement::ColumnsPush {
+        columns: Place::local(out_cols),
+        value: Operand::Copy(Place::local(p).deref().field(3)),
+        span: sp(),
+    });
+    let push_usage = analyze_field_usage(&m, &Type::Struct(sid), &[&cb_push]);
+    assert!(push_usage.fields[3].read, "ColumnsPush value read must keep field hot");
+    assert!(!push_usage.cold_unused_fields().contains(&3));
 }
 
 #[test]
@@ -407,6 +419,30 @@ fn nonalias_range_facts_and_stable_slot_validation_are_conservative_and_exact() 
     assert!(facts.ranges.iter().any(|r| r.subject == "idx" && r.min == 0 && r.max == 15 && r.proves_inbounds && r.origin == RangeOrigin::ModuloBound));
     assert!(facts.ranges.iter().any(|r| r.subject == "idx" && r.max == 15 && r.origin == RangeOrigin::AssertGuard));
     assert!(facts.ranges.iter().any(|r| r.subject == "part.life" && r.min == 0 && r.max == 65535 && r.origin == RangeOrigin::NarrowField));
+
+    // Reassigning idx before Assert invalidates the stale cond_bounds entry.
+    let mut f_reassigned = f.clone();
+    let assert_pos = f_reassigned.blocks[0]
+        .stmts
+        .iter()
+        .position(|s| matches!(s, Statement::Assert { .. }))
+        .expect("assert");
+    f_reassigned.blocks[0].stmts.insert(
+        assert_pos,
+        Statement::Assign {
+            place: Place::local(idx),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(99))),
+            span: sp(),
+        },
+    );
+    let reassigned_facts = derive_layout_facts(&m, &f_reassigned);
+    assert!(
+        !reassigned_facts
+            .ranges
+            .iter()
+            .any(|r| r.subject == "idx" && r.origin == RangeOrigin::AssertGuard),
+        "reassigned idx must not inherit stale AssertGuard"
+    );
 
     // Escaping borrow suppresses DistinctColumnBuffers!
     let mut f_esc = f.clone();

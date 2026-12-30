@@ -835,7 +835,11 @@ fn build_bitmask_compactor_fn(
     // and zero-sized columns never dereference their null buffer.
     let emit_row = |s: &mut String, prefix: &str, src: &str, dst: Option<&str>| {
         for (ci, (cty, orig_ty, sz)) in col_meta.iter().enumerate() {
-            if *sz == 0 || (dst.is_none() && !touched.get(ci).copied().unwrap_or(true)) {
+            if *sz == 0
+                || (dst.is_none()
+                    && !touched.get(ci).copied().unwrap_or(true)
+                    && !dirty.get(ci).copied().unwrap_or(true))
+            {
                 continue;
             }
             let ctbaa = tbaa.col_suffix(ci, orig_ty);
