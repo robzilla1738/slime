@@ -287,3 +287,164 @@ where
     }
     Ok(converted)
 }
+
+fn encode_sql_value(buf: &mut Vec<u8>, v: &SqlValue) -> Result<(), MigrationError> {
+    match v {
+        SqlValue::Null => buf.push(0),
+        SqlValue::Bool(b) => {
+            buf.push(1);
+            buf.push(u8::from(*b));
+        }
+        SqlValue::I64(i) => {
+            buf.push(2);
+            buf.extend_from_slice(&i.to_le_bytes());
+        }
+        SqlValue::F64(f) => {
+            buf.push(3);
+            buf.extend_from_slice(&f.to_bits().to_le_bytes());
+        }
+        SqlValue::Text(s) => {
+            let len = u32::try_from(s.len()).map_err(|_| MigrationError::InvalidDefault {
+                field: "text".into(),
+            })?;
+            buf.push(4);
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        SqlValue::Bytes(b) => {
+            let len = u32::try_from(b.len()).map_err(|_| MigrationError::InvalidDefault {
+                field: "bytes".into(),
+            })?;
+            buf.push(5);
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(b);
+        }
+    }
+    Ok(())
+}
+
+fn decode_sql_value(cur: &mut &[u8]) -> Option<SqlValue> {
+    let tag = *cur.first()?;
+    *cur = &cur[1..];
+    match tag {
+        0 => Some(SqlValue::Null),
+        1 => {
+            let b = *cur.first()?;
+            *cur = &cur[1..];
+            Some(SqlValue::Bool(b != 0))
+        }
+        2 => {
+            let bytes = cur.get(..8)?.try_into().ok()?;
+            *cur = &cur[8..];
+            Some(SqlValue::I64(i64::from_le_bytes(bytes)))
+        }
+        3 => {
+            let bytes = cur.get(..8)?.try_into().ok()?;
+            *cur = &cur[8..];
+            Some(SqlValue::F64(f64::from_bits(u64::from_le_bytes(bytes))))
+        }
+        4 => {
+            let len = u32::from_le_bytes(cur.get(..4)?.try_into().ok()?) as usize;
+            *cur = &cur[4..];
+            let s = std::str::from_utf8(cur.get(..len)?).ok()?.to_owned();
+            *cur = &cur[len..];
+            Some(SqlValue::Text(s))
+        }
+        5 => {
+            let len = u32::from_le_bytes(cur.get(..4)?.try_into().ok()?) as usize;
+            *cur = &cur[4..];
+            let b = cur.get(..len)?.to_vec();
+            *cur = &cur[len..];
+            Some(SqlValue::Bytes(b))
+        }
+        _ => None,
+    }
+}
+
+/// Serializes a [`StructSchema`] deterministically for persistence in `__slime_schemas__`.
+pub fn encode_schema(schema: &StructSchema) -> Result<Vec<u8>, MigrationError> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"SLMSCH01");
+    let nlen = u16::try_from(schema.name.len()).map_err(|_| MigrationError::InvalidDefault {
+        field: schema.name.clone(),
+    })?;
+    buf.extend_from_slice(&nlen.to_le_bytes());
+    buf.extend_from_slice(schema.name.as_bytes());
+    let fcount = u32::try_from(schema.fields.len()).map_err(|_| MigrationError::InvalidDefault {
+        field: schema.name.clone(),
+    })?;
+    buf.extend_from_slice(&fcount.to_le_bytes());
+    for f in &schema.fields {
+        let flen = u16::try_from(f.name.len()).map_err(|_| MigrationError::InvalidDefault {
+            field: f.name.clone(),
+        })?;
+        buf.extend_from_slice(&flen.to_le_bytes());
+        buf.extend_from_slice(f.name.as_bytes());
+        let ty_tag = match f.ty {
+            FieldType::Bool => 1u8,
+            FieldType::I64 => 2u8,
+            FieldType::F64 => 3u8,
+            FieldType::Text => 4u8,
+            FieldType::Bytes => 5u8,
+        };
+        buf.push(ty_tag);
+        buf.push(u8::from(f.nullable));
+        match &f.default_val {
+            None => buf.push(0),
+            Some(v) => {
+                buf.push(1);
+                encode_sql_value(&mut buf, v)?;
+            }
+        }
+    }
+    Ok(buf)
+}
+
+/// Decodes a [`StructSchema`] previously written by [`encode_schema`].
+pub fn decode_schema(bytes: &[u8]) -> Option<StructSchema> {
+    if bytes.len() < 14 || &bytes[..8] != b"SLMSCH01" {
+        return None;
+    }
+    let mut cur = &bytes[8..];
+    let nlen = u16::from_le_bytes(cur.get(..2)?.try_into().ok()?) as usize;
+    cur = &cur[2..];
+    let name = std::str::from_utf8(cur.get(..nlen)?).ok()?.to_owned();
+    cur = &cur[nlen..];
+    let fcount = u32::from_le_bytes(cur.get(..4)?.try_into().ok()?) as usize;
+    cur = &cur[4..];
+    let mut fields = Vec::with_capacity(fcount.min(256));
+    for _ in 0..fcount {
+        let flen = u16::from_le_bytes(cur.get(..2)?.try_into().ok()?) as usize;
+        cur = &cur[2..];
+        let fname = std::str::from_utf8(cur.get(..flen)?).ok()?.to_owned();
+        cur = &cur[flen..];
+        let ty = match *cur.first()? {
+            1 => FieldType::Bool,
+            2 => FieldType::I64,
+            3 => FieldType::F64,
+            4 => FieldType::Text,
+            5 => FieldType::Bytes,
+            _ => return None,
+        };
+        cur = &cur[1..];
+        let nullable = *cur.first()? != 0;
+        cur = &cur[1..];
+        let has_def = *cur.first()?;
+        cur = &cur[1..];
+        let default_val = match has_def {
+            0 => None,
+            1 => Some(decode_sql_value(&mut cur)?),
+            _ => return None,
+        };
+        fields.push(SchemaField {
+            name: fname,
+            ty,
+            nullable,
+            default_val,
+        });
+    }
+    if !cur.is_empty() {
+        return None;
+    }
+    Some(StructSchema { name, fields })
+}
