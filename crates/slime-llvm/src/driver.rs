@@ -430,12 +430,12 @@ pub fn compile_native_with_units(
         }
         stage_c("slime_net_v1.c", include_str!("../../../runtime/slime-rt-io/slime_net_v1.c"))?;
         stage_c("slime_cap_net.c", include_str!("../../../runtime/slime-rt-io/slime_cap_net.c"))?;
-        if uses_tasks {
-            cap_cflags.push("-DSLIME_HAS_TASKS".to_owned());
-        }
         if record_enabled {
             cap_cflags.push("-DSLIME_STORE_RECORDING".to_owned());
         }
+    }
+    if uses_tasks && (uses_cap_fs || uses_cap_net || uses_cap_db || uses_cap_tls) {
+        cap_cflags.push("-DSLIME_HAS_TASKS".to_owned());
     }
     if uses_cap_http || uses_cap_ws {
         stage_c("slime_http_v1.h", include_str!("../../../runtime/slime-rt-io/slime_http_v1.h"))?;
