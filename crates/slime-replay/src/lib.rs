@@ -5,6 +5,7 @@
 
 pub mod clock;
 pub mod codec;
+pub mod compact_ring;
 pub mod error;
 pub mod identity;
 pub mod lang_gen;
@@ -57,7 +58,15 @@ pub use sim::{
     decode_sim_schedule_from_slimerun, generate_sim_schedule, run_sim_schedule,
     shrink_sim_to_slimerun, PlantedBug, SimEvent, SimViolation,
 };
-pub use policy::{RecordMode, RecordPolicy, REDACTED_MARKER};
+pub use compact_ring::{
+    recover_ring, CompactRingWriter, RecoveredRing, RingHeader, RING_DATA_OFFSET,
+    RING_FLAG_COMPLETE, RING_FLAG_CRASH_DUMP, RING_FLAG_WRAPPED, RING_HEADER_SLOT_BYTES,
+    RING_RECORD_HEADER_BYTES, SLMRNG01_MAGIC, SLMRNG01_VERSION,
+};
+pub use policy::{
+    BackpressurePolicy, CaptureTier, RecordMode, RecordPolicy, RetentionPolicy, REDACTED_MARKER,
+    TRUNCATED_SUFFIX,
+};
 pub use request_proof::{
     emit_offline_regression_test, judge_request_proof, minimize_request_archive,
     preserve_contract_causal_requests, rewind_archive, CandidateRun, DiagnosisReport, MemDb,
@@ -65,8 +74,10 @@ pub use request_proof::{
     EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_PASS,
 };
 pub use request_run::{
-    DbCell, PrestateRow, ReconcileReport, RequestArchive, RequestEvent, RequestHeader,
-    RequestRecorder, SpanRef, StagedWrite, TablePrestate, SLMRUN02_MAGIC, SLMRUN02_VERSION,
+    compress_bytes, decompress_bytes, handoff_workers_ordered, CompactIdTable, DbCell,
+    PrestateRow, ReconcileReport, RecordingCounters, RequestArchive, RequestEvent, RequestHeader,
+    RequestRecorder, SpanRef, StagedWrite, TablePrestate, UncoveredRange, WorkerEventBuffer,
+    SLMCMP01_MAGIC, SLMRUN02_MAGIC, SLMRUN02_VERSION,
 };
 pub use slimerun::{
     decode_slimerun_bin, encode_slimerun_bin, encode_slimerun_json, slimerun_from_tape,

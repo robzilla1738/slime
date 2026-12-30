@@ -15,13 +15,10 @@
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
-/* SQLite distributions can omit the hook. Keep the full snapshot path
- * linkable even on Linux with a minimal SQLite library. */
-#if defined(SLIME_STORE_RECORDING) && defined(__linux__) && defined(__GNUC__)
+/* Weak-link preupdate hooks so minimal SQLite builds stay linkable. */
+#if defined(SLIME_STORE_RECORDING) && (defined(__linux__) || defined(__APPLE__)) && defined(__GNUC__)
 #define SLIME_PREUPDATE 1
-#ifndef SQLITE_ENABLE_PREUPDATE_HOOK
 #define SQLITE_ENABLE_PREUPDATE_HOOK 1
-#endif
 #endif
 #include <sqlite3.h>
 #ifdef SLIME_PREUPDATE
@@ -29,6 +26,9 @@
 #pragma weak sqlite3_preupdate_old
 #pragma weak sqlite3_preupdate_new
 #pragma weak sqlite3_preupdate_count
+#ifdef __APPLE__
+extern void *sqlite3_preupdate_hook(sqlite3*,void(*)(void*,sqlite3*,int,char const*,char const*,sqlite3_int64,sqlite3_int64),void*); extern int sqlite3_preupdate_old(sqlite3*,int,sqlite3_value**); extern int sqlite3_preupdate_new(sqlite3*,int,sqlite3_value**); extern int sqlite3_preupdate_count(sqlite3*);
+#endif
 #endif
 #include <stdatomic.h>
 #include <stdio.h>

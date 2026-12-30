@@ -10,6 +10,7 @@ use slime_diagnostics::SourceMap;
 use slime_lower::BuildProfile;
 use slime_mir::{Module as MirModule, TrapCode};
 use slime_pkg::{compile_package_with_sources, sha256, CompilePkgOptions, TargetKind};
+use slime_replay::compact_ring::{recover_ring, RING_FLAG_CRASH_DUMP, SLMRNG01_MAGIC};
 use slime_replay::mini_json::Json;
 use slime_replay::policy::{RecordMode, RecordPolicy};
 use slime_replay::request_proof::{
@@ -27,7 +28,7 @@ use crate::commands::{compile_verified_mir, read_source, resolve_package_dir};
 
 pub(crate) fn is_slimerun02_file(path: &str) -> bool {
     fs::read(path)
-        .map(|b| RequestArchive::is_slimerun02(&b))
+        .map(|b| RequestArchive::is_slimerun02(&b) || b.starts_with(SLMRNG01_MAGIC))
         .unwrap_or(false)
 }
 
@@ -1113,6 +1114,23 @@ pub(crate) fn rewind_render(
     } else {
         bytes.as_slice()
     };
+    if recording.starts_with(SLMRNG01_MAGIC) {
+        let rec = recover_ring(recording)?;
+        let archive = rec.to_request_archive();
+        let mut report = rewind_archive(&archive, path, request, at, step_back);
+        report.confidence_scope = Json::obj([
+            ("format", Json::s("SLMRNG01")),
+            ("live_io", Json::Bool(false)),
+            ("events", Json::Uint(rec.events.len() as u64)),
+            ("corrupt_tail_bytes", Json::Uint(rec.corrupt_tail_bytes)),
+            ("recovered_header_slot", Json::Uint(u64::from(rec.recovered_header_slot))),
+            ("crash_dump", Json::Bool((rec.header.flags & RING_FLAG_CRASH_DUMP) != 0)),
+        ]);
+        return Ok((
+            report.exit_code,
+            if json { report.to_json_string() } else { report.render_human() },
+        ));
+    }
     if !RequestArchive::is_slimerun02(recording) {
         // Backward-compatible read-only rewind over v0.0.6 SLMRUN01 archives.
         let (archive, session, meta) = super::load_slimerun_session(path)?;
@@ -1216,16 +1234,20 @@ pub(crate) fn prove_recording_render(
     emit_test_opt: Option<&str>,
     json: bool,
 ) -> Result<(i32, String), String> {
-    let archive = match RequestArchive::decode(run) {
-        Ok(a) => a,
-        Err(e) if e.contains("format_version") || e.contains("schema") => {
-            let r = unknown_schema_report("prove", archive_path, e);
-            return Ok((
-                r.exit_code,
-                if json { r.to_json_string() } else { r.render_human() },
-            ));
+    let archive = if run.starts_with(SLMRNG01_MAGIC) {
+        recover_ring(run)?.to_request_archive()
+    } else {
+        match RequestArchive::decode(run) {
+            Ok(a) => a,
+            Err(e) if e.contains("format_version") || e.contains("schema") => {
+                let r = unknown_schema_report("prove", archive_path, e);
+                return Ok((
+                    r.exit_code,
+                    if json { r.to_json_string() } else { r.render_human() },
+                ));
+            }
+            Err(e) => return Err(e),
         }
-        Err(e) => return Err(e),
     };
 
     // Snapshot all read-only evidence files BEFORE loading contract or running candidate checks.

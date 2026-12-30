@@ -178,8 +178,8 @@ static int32_t sandbox_handler(
         return SLIME_ABI_OK;
     }
     if (op == 7u) {
-        /* Adversarial escape probe: try openat, socket, connect, execve, chmod. */
-        int res[5];
+        /* Adversarial escape probe: try openat, socket, connect, execve, chmod, bind. */
+        int res[6];
         errno = 0;
         int f = openat(AT_FDCWD, (const char *)req_ptr, O_RDONLY);
         res[0] = (f >= 0) ? 0 : errno;
@@ -188,26 +188,37 @@ static int32_t sandbox_handler(
         errno = 0;
         int s = socket(AF_INET, SOCK_STREAM, 0);
         res[1] = (s >= 0) ? 0 : errno;
-        if (s >= 0) close(s);
 
+        int target_fd = (s >= 0) ? s : 0;
         errno = 0;
         struct sockaddr_in addr;
         memset(&addr, 0, sizeof(addr));
         addr.sin_family = AF_INET;
         addr.sin_port = htons(9u);
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        int c = connect(0, (struct sockaddr *)&addr, sizeof(addr));
+        addr.sin_addr.s_addr = htonl(0x7f000001u); /* INADDR_LOOPBACK (127.0.0.1) */
+        int c = connect(target_fd, (struct sockaddr *)&addr, sizeof(addr));
         res[2] = (c == 0) ? 0 : errno;
 
+#ifdef __APPLE__
+        char true_bin[] = "/usr/bin/true";
+#else
+        char true_bin[] = "/bin/true";
+#endif
         errno = 0;
-        char *const argv[] = { "/bin/true", NULL };
+        char *const argv[] = { true_bin, NULL };
         char *const envp[] = { NULL };
-        int e = execve("/bin/true", argv, envp);
+        int e = execve(true_bin, argv, envp);
         res[3] = (e == 0) ? 0 : errno;
 
         errno = 0;
         int m = chmod((const char *)req_ptr, 0777);
         res[4] = (m == 0) ? 0 : errno;
+
+        errno = 0;
+        addr.sin_port = 0u;
+        int b = bind(target_fd, (struct sockaddr *)&addr, sizeof(addr));
+        res[5] = (b == 0) ? 0 : errno;
+        if (s >= 0) close(s);
 
         if (sizeof(res) > resp_cap) return SLIME_ABI_ERR_BUFFER_TOO_SMALL;
         memcpy(resp_buf, res, sizeof(res));
@@ -312,15 +323,21 @@ static void test_sandbox_isolation(void) {
 #else
     assert(sb.applied_confinement != 0u);
 #endif
-    int probe_res[5] = { 0, 0, 0, 0, 0 };
+    int probe_res[6] = { 0, 0, 0, 0, 0, 0 };
     assert(slime_sandbox_call(&sb, 7u, (const uint8_t *)probe_path, strlen(probe_path) + 1u,
                               (uint8_t *)probe_res, sizeof(probe_res), &out_len, NULL, &err) == SLIME_ABI_OK);
     assert(out_len == sizeof(probe_res));
     assert(probe_res[0] == EACCES || probe_res[0] == EPERM);
+#ifdef __APPLE__
+    /* Seatbelt `(deny network*)` permits bare socket() creation and denies connect()/bind(). */
+    assert(probe_res[1] == 0 || probe_res[1] == EPERM || probe_res[1] == EACCES);
+#else
     assert(probe_res[1] == EPERM || probe_res[1] == EACCES);
+#endif
     assert(probe_res[2] == EPERM || probe_res[2] == EACCES);
     assert(probe_res[3] == EPERM || probe_res[3] == EACCES);
     assert(probe_res[4] == EACCES || probe_res[4] == EPERM);
+    assert(probe_res[5] == EPERM || probe_res[5] == EACCES);
     struct stat pst;
     assert(stat(probe_path, &pst) == 0 && (pst.st_mode & 0777) == 0600);
     assert(slime_sandbox_destroy(&sb, &err) == SLIME_ABI_OK);
