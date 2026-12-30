@@ -248,12 +248,6 @@
     "crates/slime-db/src/db.rs",
     "tools/ci.sh"
    ]
-  },
-  "H15": {
-   "agent": "alder",
-   "branch": "v0.1.0/work/H15-hunt-for-bugs-without-pause",
-   "since": "2026-12-30T03:45:56Z",
-   "until": "2026-12-30T15:45:56Z"
   }
  },
  "held": {},
@@ -341,6 +335,14 @@
    "evidence": "docs/v0.1.0/evidence/orders/H13/README.md",
    "since": "2026-12-30T03:46:03Z",
    "submitted": "2026-12-30T03:50:39Z"
+  },
+  "H15": {
+   "agent": "alder",
+   "branch": "v0.1.0/work/H15-hunt-for-bugs-without-pause",
+   "commit": "59dc7a688d91f4c60e1f251fc7453c5135203033",
+   "evidence": "docs/v0.1.0/evidence/orders/H15/README.md",
+   "since": "2026-12-30T03:45:56Z",
+   "submitted": "2026-12-30T03:52:13Z"
   },
   "P01": {
    "agent": "pine",
