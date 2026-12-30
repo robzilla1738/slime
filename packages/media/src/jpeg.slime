@@ -282,6 +282,16 @@ fn clamp_u8_i32(v: i32) -> u8 {
     if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
 }
 
+fn clamp_u8_f32(v: f32) -> u8 {
+    if !(v > 0.0f32) {
+        return 0u8
+    }
+    if v >= 255.0f32 {
+        return 255u8
+    }
+    (v + 0.5f32).trunc_i32().to_u8()
+}
+
 /// Fast separable AAN 8x8 IDCT writing directly into `plane` with DC-only & zero-row shortcuts.
 fn idct_8x8_aan_write(
     coeffs: [i32; 64],
@@ -353,7 +363,7 @@ fn idct_8x8_aan_write(
     if !any_non_dc_row {
         let mut x = 0usize
         while x < 8usize {
-            let v = clamp_u8_i32((ws[x] + 128.0f32).round().trunc_i32())
+            let v = clamp_u8_f32(ws[x] + 128.0f32)
             let mut y = 0usize
             while y < 8usize {
                 plane[(base_y + y) * cw + base_x + x] = v
@@ -394,14 +404,14 @@ fn idct_8x8_aan_write(
         let t5 = ot11 - t6
         let t4 = ot10 - t5
         let col = base_x + x
-        plane[base_y * cw + col] = clamp_u8_i32((t0 + t7 + 128.0f32).round().trunc_i32())
-        plane[(base_y + 7usize) * cw + col] = clamp_u8_i32((t0 - t7 + 128.0f32).round().trunc_i32())
-        plane[(base_y + 1usize) * cw + col] = clamp_u8_i32((t1 + t6 + 128.0f32).round().trunc_i32())
-        plane[(base_y + 6usize) * cw + col] = clamp_u8_i32((t1 - t6 + 128.0f32).round().trunc_i32())
-        plane[(base_y + 2usize) * cw + col] = clamp_u8_i32((t2 + t5 + 128.0f32).round().trunc_i32())
-        plane[(base_y + 5usize) * cw + col] = clamp_u8_i32((t2 - t5 + 128.0f32).round().trunc_i32())
-        plane[(base_y + 3usize) * cw + col] = clamp_u8_i32((t3 + t4 + 128.0f32).round().trunc_i32())
-        plane[(base_y + 4usize) * cw + col] = clamp_u8_i32((t3 - t4 + 128.0f32).round().trunc_i32())
+        plane[base_y * cw + col] = clamp_u8_f32(t0 + t7 + 128.0f32)
+        plane[(base_y + 7usize) * cw + col] = clamp_u8_f32(t0 - t7 + 128.0f32)
+        plane[(base_y + 1usize) * cw + col] = clamp_u8_f32(t1 + t6 + 128.0f32)
+        plane[(base_y + 6usize) * cw + col] = clamp_u8_f32(t1 - t6 + 128.0f32)
+        plane[(base_y + 2usize) * cw + col] = clamp_u8_f32(t2 + t5 + 128.0f32)
+        plane[(base_y + 5usize) * cw + col] = clamp_u8_f32(t2 - t5 + 128.0f32)
+        plane[(base_y + 3usize) * cw + col] = clamp_u8_f32(t3 + t4 + 128.0f32)
+        plane[(base_y + 4usize) * cw + col] = clamp_u8_f32(t3 - t4 + 128.0f32)
         x += 1usize
     }
 }
@@ -760,6 +770,7 @@ fn decode_progressive_scan(
                             if !got { sym = decode_huff_slow(mut br, data, ac_huff[ta])?.to_u32() }
                             let mut r = (sym >> 4u32).to_usize()
                             let s = sym & 0x0fu32
+                            let is_zrl = s == 0u32 && r == 15usize
                             let mut new_val = 0i32
                             if s == 1u32 {
                                 let sign = br.read_bit(data)?
@@ -800,7 +811,7 @@ fn decode_progressive_scan(
                                 }
                                 k += 1usize
                             }
-                            if s == 1u32 && !placed {
+                            if (s == 1u32 || is_zrl) && !placed {
                                 return Err(media_err(.InvalidData, br.pos, 586u32))
                             }
                         }
@@ -1101,6 +1112,7 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
     let mut saw_sof = false
     let mut is_progressive = false
     let mut saw_sos = false
+    let mut saw_eoi = false
     let mut dri = 0usize
     let mut is_adobe_rgb = false
     let mut max_h = 1usize
@@ -1136,6 +1148,7 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
         }
         if marker == 0xd9u8 {
             if saw_sof && is_progressive && saw_sos {
+                saw_eoi = true
                 break
             }
             return Err(media_err(.InvalidData, pos - 1usize, 556u32))
@@ -1379,6 +1392,9 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
     if is_progressive {
         if !saw_sos {
             return Err(media_err(.InvalidHeader, pos, 570u32))
+        }
+        if !saw_eoi {
+            return Err(media_err(.Truncated, pos, 580u32))
         }
         c = 0usize
         while c < nf {

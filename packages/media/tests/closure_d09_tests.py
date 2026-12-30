@@ -98,7 +98,14 @@ def test_opus_interleaved(cli: str, tmp: Path) -> None:
     r = run_cli(cli, tmp, ["opus-probe", "fakecont.opus"])
     assert r.returncode == 0 and r.stdout.strip() == b"OK ch=2 sr=48000 pages=4 pkts=3", (r.stdout, r.stderr)
 
-    print("PASS opus interleaved serial filtering (5/5)")
+    # 6. Non-BOS page (hdr_type=0x00) starting with "OpusHead" must not hijack BOS OpusHead
+    fake_head = b"OpusHead" + bytes([1, 1, 0, 0]) + struct.pack("<I", 24000) + b"\x00\x00\x00"
+    fake_non_bos = make_ogg_page(fake_head, [len(fake_head)], serial=200, seq=0, hdr_type=0x00)
+    (tmp / "fakenonbos.opus").write_bytes(fake_non_bos + s1_head + s1_tags + s1_aud0 + s1_aud1)
+    r = run_cli(cli, tmp, ["opus-probe", "fakenonbos.opus"])
+    assert r.returncode == 0 and r.stdout.strip() == b"OK ch=2 sr=48000 pages=4 pkts=3", (r.stdout, r.stderr)
+
+    print("PASS opus interleaved serial filtering (6/6)")
 
 
 def test_svg_closure(cli: str, tmp: Path) -> None:
@@ -159,6 +166,14 @@ def test_svg_closure(cli: str, tmp: Path) -> None:
         (tmp / f"bad_st_{nm}.svg").write_text(f'<svg width="10" height="10"><rect width="10" height="10" style="{st}"/></svg>')
         expect_err(cli, tmp, ["svg-render", f"bad_st_{nm}.svg", "x"], "SecurityViolation", f"svg style {nm}")
 
+    # Duplicate normalized style attrs must not shadow an unsafe style
+    for nm, attrs in [
+        ("dup_ns", 'svg:style="fill: url(http://evil)" style="fill: red"'),
+        ("dup_case", 'STYLE="fill: url(http://evil)" style="fill: red"'),
+    ]:
+        (tmp / f"bad_st_{nm}.svg").write_text(f'<svg width="10" height="10"><rect width="10" height="10" {attrs}/></svg>')
+        expect_err(cli, tmp, ["svg-render", f"bad_st_{nm}.svg", "x"], "SecurityViolation", f"svg style {nm}")
+
     # 4. SVG arcs A/a (semicircle, sweep direction, compact 01 flags, zero-radius fallback, huge radius)
     (tmp / "arc.svg").write_text(
         '<svg width="64" height="64">'
@@ -197,9 +212,9 @@ def test_svg_closure(cli: str, tmp: Path) -> None:
     assert px_at(px, 64, 20, 52) == (0, 0, 255, 255), px_at(px, 64, 20, 52)
     assert px_at(px, 64, 20, 34) == (255, 255, 255, 255), px_at(px, 64, 20, 34)
 
-    for nm, tf in [("x90", "skewX(90)"), ("y90", "skewY(90)")]:
+    for nm, tf in [("x90", "skewX(90)"), ("y90", "skewY(90)"), ("x2e38", "skewX(2e38)"), ("y2e38", "skewY(2e38)")]:
         (tmp / f"skew_{nm}.svg").write_text(f'<svg width="10" height="10"><rect width="4" height="4" transform="{tf}"/></svg>')
-        expect_err(cli, tmp, ["svg-render", f"skew_{nm}.svg", "x"], "InvalidData", f"svg singular {tf}")
+        expect_err(cli, tmp, ["svg-render", f"skew_{nm}.svg", "x"], "InvalidData", f"svg singular/nan {tf}")
 
     print("PASS svg closure (rect rx/ry, style + 12 XSS blocks, arcs A/a, skewX/skewY + singular guard)")
 
@@ -284,7 +299,75 @@ def test_progressive_jpeg(cli: str, tmp: Path) -> None:
         (tmp / f"badp_{nm}.jpg").write_bytes(b"\xff\xd8" + payload)
         expect_err(cli, tmp, ["jpeg-decode", f"badp_{nm}.jpg", "x"], want, f"prog jpeg {nm}")
 
-    print(f"PASS progressive jpeg ({len(cases)} PIL diff + {len(bad_jpegs)} malformed scans)")
+    # Truncating progressive JPEG right on intermediate SOS marker boundaries (no EOI) must return Truncated
+    im_cut = make_smooth(25, 19)
+    full_p = tmp / "cut_full.jpg"
+    im_cut.save(full_p, format="JPEG", quality=90, progressive=True)
+    full_b = full_p.read_bytes()
+    cuts = []
+    idx = 2
+    while idx + 1 < len(full_b):
+        if full_b[idx] == 0xFF and full_b[idx + 1] == 0xDA:
+            if idx > 10:
+                cuts.append(idx)
+            idx += 2
+            continue
+        idx += 1
+    assert len(cuts) >= 2, f"expected multiple SOS markers, got {cuts}"
+    for ci, cpos in enumerate(cuts):
+        fn = f"cut_{cpos}.jpg"
+        (tmp / fn).write_bytes(full_b[:cpos])
+        want_err = "InvalidHeader" if ci == 0 else "Truncated"
+        expect_err(cli, tmp, ["jpeg-decode", fn, "x"], want_err, f"prog jpeg cut@{cpos}")
+
+    # Extreme 16-bit DQT + al=13 progressive DC/AC must clamp cleanly (zero rc=101 IntegerOverflow trap)
+    dqt16_max = b"\xff\xdb\x00\x83\x10" + b"\xff\xff" * 64
+    dht_dc_11 = b"\xff\xc4\x00\x14\x00" + bytes([1] + [0] * 15) + bytes([11])
+    dht_ac_10 = b"\xff\xc4\x00\x14\x10" + bytes([1] + [0] * 15) + bytes([10])
+    # 1-bit huff '0' -> cat 11, then 11 ones (+2047) packed into bytes
+    dc_scan_bits = b"\x7f\xf8"
+    (tmp / "ovf_dc_prog.jpg").write_bytes(
+        b"\xff\xd8" + dqt16_max + dht_dc_11 + sof2_1 + b"\xff\xda\x00\x08\x01\x01\x00\x00\x00\x0d" + dc_scan_bits + b"\xff\xd9"
+    )
+    r = run_cli(cli, tmp, ["jpeg-decode", "ovf_dc_prog.jpg", "ovf_dc.rgba"])
+    assert r.returncode == 0, (r.returncode, r.stderr)
+    # 63x AC coeff s=10 (+1023), al=13
+    bits = []
+    for _ in range(63):
+        bits.extend([0] + [1] * 10)
+    while len(bits) % 8 != 0:
+        bits.append(1)
+    ac_data = bytearray()
+    for i in range(0, len(bits), 8):
+        v = 0
+        for b in bits[i : i + 8]:
+            v = (v << 1) | b
+        ac_data.append(v)
+        if v == 0xFF:
+            ac_data.append(0x00)
+    (tmp / "ovf_ac_prog.jpg").write_bytes(
+        b"\xff\xd8" + dqt16_max + dht_ac_10 + sof2_1 + b"\xff\xda\x00\x08\x01\x01\x00\x01\x3f\x0d" + bytes(ac_data) + b"\xff\xd9"
+    )
+    r = run_cli(cli, tmp, ["jpeg-decode", "ovf_ac_prog.jpg", "ovf_ac.rgba"])
+    assert r.returncode == 0, (r.returncode, r.stderr)
+
+    # AC refinement ZRL (0xF0) overflowing ss=60..se=63 must reject InvalidData
+    dht_ac_zrl = b"\xff\xc4\x00\x14\x10" + bytes([1] + [0] * 15) + b"\xf0"
+    (tmp / "refine_zrl_ovf.jpg").write_bytes(
+        b"\xff\xd8" + dqt + dht_ac_zrl + sof2_1 + b"\xff\xda\x00\x08\x01\x01\x00\x3c\x3f\x10\x00\xff\xd9"
+    )
+    expect_err(cli, tmp, ["jpeg-decode", "refine_zrl_ovf.jpg", "x"], "InvalidData", "prog jpeg refine zrl ovf")
+
+    # Baseline 16-bit DQT=65535 DC=+2047 must also clamp cleanly (zero rc=101 trap)
+    sof0_1 = b"\xff\xc0\x00\x0b\x08\x00\x08\x00\x08\x01\x01\x11\x00"
+    dht_ac_eob = b"\xff\xc4\x00\x14\x10" + bytes([1] + [0] * 15) + b"\x00"
+    (tmp / "ovf_dc_base.jpg").write_bytes(
+        b"\xff\xd8" + dqt16_max + dht_dc_11 + dht_ac_eob + sof0_1 + b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x7f\xf0\xff\xd9"
+    )
+    r = run_cli(cli, tmp, ["jpeg-decode", "ovf_dc_base.jpg", "ovf_base.rgba"])
+    assert r.returncode == 0, (r.returncode, r.stderr)
+
+    print(f"PASS progressive jpeg ({len(cases)} PIL diff + {len(bad_jpegs)} malformed + {len(cuts)} EOI cuts + 3 f32 clamp + ZRL ovf)")
 
 
 def main() -> int:

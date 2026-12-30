@@ -250,7 +250,8 @@ pub fn probe_opus_ogg(data: [u8], limits: MediaLimits) -> Result<OpusStreamInfo,
         let pser = read_u32_le(data, pos + 14usize)?
         let body_start = pos + hdr_len
         if !head_latched {
-            if nsegs == 0usize || (data[pos + 5usize] & 0x01u8) != 0u8 ||
+            let hdr_type = data[pos + 5usize]
+            if nsegs == 0usize || (hdr_type & 0x02u8) == 0u8 || (hdr_type & 0x01u8) != 0u8 ||
                 !match_bytes8(data[body_start..page_end], 0usize, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8)
             {
                 pos = page_end

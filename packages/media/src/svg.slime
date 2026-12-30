@@ -307,14 +307,14 @@ fn parse_transform(s: str, base: Affine2d) -> Result<Affine2d, MediaError> {
         } else if name == "skewX" && args.len() == 1usize {
             let rad = args[0usize] * 3.141592653589793f32 / 180.0f32
             let cs = cos(rad)
-            if abs(cs) <= 0.000001f32 {
+            if !(abs(cs) > 0.000001f32) {
                 return Err(media_err(.InvalidData, name_start, 824u32))
             }
             m = Affine2d { a: 1.0f32, b: 0.0f32, c: sin(rad) / cs, d: 1.0f32, e: 0.0f32, f: 0.0f32 }
         } else if name == "skewY" && args.len() == 1usize {
             let rad = args[0usize] * 3.141592653589793f32 / 180.0f32
             let cs = cos(rad)
-            if abs(cs) <= 0.000001f32 {
+            if !(abs(cs) > 0.000001f32) {
                 return Err(media_err(.InvalidData, name_start, 824u32))
             }
             m = Affine2d { a: 1.0f32, b: sin(rad) / cs, c: 0.0f32, d: 1.0f32, e: 0.0f32, f: 0.0f32 }
@@ -523,7 +523,7 @@ fn parse_inline_style(style_str: str, base: StyleState) -> Result<StyleState, Me
 
 fn apply_style_attrs(attrs: [(String, String)], base: StyleState) -> Result<StyleState, MediaError> {
     let mut st = base
-    let mut style_attr: Option<String> = None
+    let mut style_attrs: Vec<String> = Vec.new()
     let mut i = 0usize
     while i < attrs.len() {
         let k_low = normalize_tag_local_lower(attrs[i].0.as_str())
@@ -534,7 +534,10 @@ fn apply_style_attrs(attrs: [(String, String)], base: StyleState) -> Result<Styl
                 return Err(media_err(.SecurityViolation, 0usize, 830u32))
             }
         } else if k == "style" {
-            style_attr = Some(String.from(v))
+            if has_forbidden_css(v) {
+                return Err(media_err(.SecurityViolation, 0usize, 831u32))
+            }
+            style_attrs.push(String.from(v))
         } else if k == "transform" {
             st.transform = parse_transform(v, st.transform)?
         } else {
@@ -542,8 +545,10 @@ fn apply_style_attrs(attrs: [(String, String)], base: StyleState) -> Result<Styl
         }
         i += 1usize
     }
-    if let Some(ss) = style_attr {
-        st = parse_inline_style(ss.as_str(), st)?
+    let mut si = 0usize
+    while si < style_attrs.len() {
+        st = parse_inline_style(style_attrs[si].as_str(), st)?
+        si += 1usize
     }
     Ok(st)
 }

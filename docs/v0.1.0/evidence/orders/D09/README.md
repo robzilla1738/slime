@@ -224,6 +224,25 @@ Observed results:
   - `FUZZ_OK iters=1000000 accepted=330` (seed `2026`, `0` traps)
 - `tools/check_docs_codeblocks.sh`: `OK: verified 95 slime code blocks (check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0)`
 
+### Round 2 Review Fixes (addressing `#1191` on PR #155)
+
+1. **`jpeg.slime` (`idct_8x8_aan_write` P0 `rc=101` trap):** added NaN-safe `clamp_u8_f32` (clamps `[0.0, 255.0]` before `.trunc_i32()`) at all 9 sites (DC-only fast path and 8 butterfly row outputs). Verified extreme 16-bit `DQT=65535` + `al=13` progressive DC/AC and baseline DC decode cleanly (`rc=0`, zero traps).
+2. **`svg.slime` (`apply_style_attrs` P0 `SecurityViolation` bypass):** validated `has_forbidden_css(v)` immediately for every attribute whose normalized local lowercase name is `"style"` and accumulated all benign `style` attributes in order (prevents `svg:style`/`STYLE` shadowing by a trailing `style`).
+3. **`jpeg.slime` (`decode_jpeg` P1 missing `EOI`):** tracked `saw_eoi` and returned `Err(Truncated, pos, 580)` when `is_progressive && !saw_eoi`. Verified all 10 `SOS` boundary cuts on a `25x19` progressive JPEG (`cuts[0]` -> `InvalidHeader`, `cuts[1..]` -> `Truncated`).
+4. **`opus.slime` (`probe_opus_ogg` non-BOS `OpusHead` hijack):** required BOS bit `(hdr_type & 0x02u8) != 0u8` and `(hdr_type & 0x01u8) == 0u8` when latching `OpusHead` per RFC 7845 §3; updated `round2_regressions.py` `p0` synthetic fixture to set BOS `0x02`.
+5. **`svg.slime` (`parse_transform` `NaN` skew bypass):** changed both `skewX` and `skewY` checks to `if !(abs(cs) > 0.000001f32)`. *(Note: `1e38f32 * PI = 3.1415927e38f32` stays finite in IEEE-754 `f32`, whereas `2e38f32 * PI` overflows to `+Inf` -> `cos(+Inf) = NaN` and is rejected with `InvalidData code=824`.)*
+6. **`jpeg.slime` (non-blocking AC refinement `ZRL`):** rejected `ZRL` (`0xF0`) in AC refinement when fewer than 16 zero slots remain before `se` (`InvalidData code=586`).
+
+Round 2 verification in isolated `/tmp/d09r2/` on `HELD_FOR_REUSE:bx_euj9qbq6` (`/tmp/d09r2` deleted after; `/home/user/slime` untouched; zero local Mac builds per `#840`):
+
+- `slime check`: `media` (`0 errors`), `media_cli` (`0 errors`), `--locked media_cli` (`0 errors`, `packages/media/tests/cli/slime.lock` updated)
+- `media_cli` ELF: `1,071,608 B` (`933,039 B` code, 8 LLVM units)
+- `gpu.slime --gpu-oracle --json`: `passed: 8, failed: 0` (`7.400 ms`)
+- `round2_regressions.py`: **`ALL 21 ROUND-2 REGRESSION CHECKS PASSED`**
+- `closure_d09_tests.py`: **`ALL D09 CLOSURE REGRESSION TESTS PASSED`** (`6/6` Opus, SVG `rx/ry` + safe `style` + `12` CSS XSS + `dup_ns`/`dup_case` + arcs + `skewX/skewY` `90`/`2e38`, `12/12` progressive JPEGs `prog_vs_base_MAE=0.0000` + `9` malformed + `10` EOI cuts + `3` `f32` clamp + `ZRL` ovf)
+- `differential.py`: **`ALL D09 DIFFERENTIAL TESTS PASSED`**, `FUZZ_OK iters=1000000 accepted=331`, `BENCH 512x512 (avg 10 runs): PNG slime=14.26ms pil/libpng=5.12ms (2.79x); JPEG slime=8.92ms pil/turbo=2.29ms (3.89x)`
+- Extra fuzz (`seed 2026`): `FUZZ_OK iters=1000000 accepted=330` (`0` traps)
+
 ### Before vs After Benchmark (512x512 textured, avg 10 runs, Linux x86-64 `bx_euj9qbq6`)
 
 | Format | Before (`b7bd3fd4`) | After | Speedup | PIL/libpng/libjpeg-turbo | Before vs PIL | After vs PIL |
