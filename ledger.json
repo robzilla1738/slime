@@ -510,6 +510,29 @@
    "branch": "v0.1.0/work/L09-complete-the-everyday-library",
    "since": "2026-12-30T10:55:58Z",
    "until": "2026-12-30T22:55:58Z"
+  },
+  "P02": {
+   "agent": "p02-builder",
+   "branch": "v0.1.0/work/P02-make-packages-safe-to-adopt",
+   "since": "2026-12-30T10:58:13Z",
+   "until": "2026-12-30T22:58:13Z",
+   "writes": [
+    "crates/slime-cli/src/upgrade.rs",
+    "crates/slime-cli/src/v05_cli.rs",
+    "crates/slime-pkg/src/add.rs",
+    "crates/slime-pkg/src/compile.rs",
+    "crates/slime-pkg/src/graph.rs",
+    "crates/slime-pkg/src/hash.rs",
+    "crates/slime-pkg/src/lib.rs",
+    "crates/slime-pkg/src/lockfile.rs",
+    "crates/slime-pkg/src/manifest.rs",
+    "crates/slime-pkg/src/registry.rs",
+    "crates/slime-pkg/src/trust.rs",
+    "crates/slime-pkg/src/upgrade.rs",
+    "crates/slime-pkg/src/vendor.rs",
+    "crates/slime-pkg/tests/p02_safety.rs",
+    "docs/v0.1.0/evidence/orders/P02/README.md"
+   ]
   }
  },
  "held": {},
