@@ -43,6 +43,8 @@ pub enum IntTy {
     I32,
     /// `i64`
     I64,
+    /// `i128`
+    I128,
     /// `isize`
     Isize,
     /// `u8`
@@ -53,6 +55,8 @@ pub enum IntTy {
     U32,
     /// `u64`
     U64,
+    /// `u128`
+    U128,
     /// `usize`
     Usize,
 }
@@ -91,6 +95,7 @@ impl IntTy {
                 slime_hir::PointerWidth::W64 => 64,
             },
             IntTy::I64 | IntTy::U64 => 64,
+            IntTy::I128 | IntTy::U128 => 128,
         }
     }
 
@@ -101,18 +106,20 @@ impl IntTy {
             Self::I16 => "i16",
             Self::I32 => "i32",
             Self::I64 => "i64",
+            Self::I128 => "i128",
             Self::Isize => "isize",
             Self::U8 => "u8",
             Self::U16 => "u16",
             Self::U32 => "u32",
             Self::U64 => "u64",
+            Self::U128 => "u128",
             Self::Usize => "usize",
         }
     }
 
     /// Returns `true` if this integer type is signed.
     pub const fn is_signed(self) -> bool {
-        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::Isize)
+        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::I128 | Self::Isize)
     }
 
     /// Parses an integer literal suffix.
@@ -122,11 +129,13 @@ impl IntTy {
             "i16" => Self::I16,
             "i32" => Self::I32,
             "i64" => Self::I64,
+            "i128" => Self::I128,
             "isize" => Self::Isize,
             "u8" => Self::U8,
             "u16" => Self::U16,
             "u32" => Self::U32,
             "u64" => Self::U64,
+            "u128" => Self::U128,
             "usize" => Self::Usize,
             _ => return None,
         })
@@ -472,6 +481,14 @@ pub enum Ty {
     Tuple(Vec<Ty>),
     /// Range `start..end` / `start..=end`.
     Range(Box<Ty>),
+    /// Explicit modular wrapping integer wrapper `Wrapping<T>`.
+    Wrapping(Box<Ty>),
+    /// Explicit clamping saturating integer wrapper `Saturating<T>`.
+    Saturating(Box<Ty>),
+    /// Exact base-10 fixed-scale money type `Decimal`.
+    Decimal,
+    /// Arbitrary-precision signed integer `BigInt`.
+    BigInt,
     /// Function/closure signature.
     Fn {
         /// Parameter modes and types.
@@ -563,11 +580,13 @@ impl Ty {
             BuiltinSym::I16 => Self::Int(IntTy::I16),
             BuiltinSym::I32 => Self::Int(IntTy::I32),
             BuiltinSym::I64 => Self::Int(IntTy::I64),
+            BuiltinSym::I128 => Self::Int(IntTy::I128),
             BuiltinSym::Isize => Self::Int(IntTy::Isize),
             BuiltinSym::U8 => Self::Int(IntTy::U8),
             BuiltinSym::U16 => Self::Int(IntTy::U16),
             BuiltinSym::U32 => Self::Int(IntTy::U32),
             BuiltinSym::U64 => Self::Int(IntTy::U64),
+            BuiltinSym::U128 => Self::Int(IntTy::U128),
             BuiltinSym::Usize => Self::Int(IntTy::Usize),
             BuiltinSym::F16 => Self::Float(FloatTy::F16),
             BuiltinSym::Bf16 => Self::Float(FloatTy::Bf16),
@@ -610,6 +629,10 @@ impl Ty {
             BuiltinSym::Ptr => Self::Ptr(Box::new(arg0(Self::Error))),
             BuiltinSym::MutPtr => Self::MutPtr(Box::new(arg0(Self::Error))),
             BuiltinSym::Secret => Self::Secret(Box::new(arg0(Self::Error))),
+            BuiltinSym::Wrapping => Self::Wrapping(Box::new(arg0(Self::Error))),
+            BuiltinSym::Saturating => Self::Saturating(Box::new(arg0(Self::Error))),
+            BuiltinSym::Decimal => Self::Decimal,
+            BuiltinSym::BigInt => Self::BigInt,
             BuiltinSym::Stored => arg0(Self::Error),
             BuiltinSym::Chan => Self::Chan(Box::new(arg0(Self::Error))),
             BuiltinSym::RecvState => Self::RecvState(Box::new(arg0(Self::Error))),
@@ -733,6 +756,10 @@ impl Ty {
             Self::Ptr(t) => format!("Ptr<{}>", t.display(hir)),
             Self::MutPtr(t) => format!("MutPtr<{}>", t.display(hir)),
             Self::Secret(t) => format!("Secret<{}>", t.display(hir)),
+            Self::Wrapping(t) => format!("Wrapping<{}>", t.display(hir)),
+            Self::Saturating(t) => format!("Saturating<{}>", t.display(hir)),
+            Self::Decimal => "Decimal".to_owned(),
+            Self::BigInt => "BigInt".to_owned(),
             Self::Chan(t) => format!("Chan<{}>", t.display(hir)),
             Self::RecvState(t) => format!("RecvState<{}>", t.display(hir)),
             Self::SendOwnedResult(t) => format!("SendOwnedResult<{}>", t.display(hir)),
@@ -842,8 +869,11 @@ impl Ty {
             | Self::ComptimeVariant
             | Self::Ptr(_)
             | Self::MutPtr(_)
+            | Self::Decimal
             | Self::Error => true,
             Self::Option(t)
+            | Self::Wrapping(t)
+            | Self::Saturating(t)
             | Self::RecvState(t)
             | Self::SendOwnedResult(t)
             | Self::RecvWaitResult(t)
@@ -879,6 +909,7 @@ impl Ty {
             | Self::Shared(_)
             | Self::Box(_)
             | Self::Secret(_)
+            | Self::BigInt
             | Self::Chan(_)
             | Self::BuiltinHandle(_)
             | Self::WaitEvent(_)
@@ -1107,6 +1138,8 @@ impl TypeCtx {
             | Ty::Ptr(t)
             | Ty::MutPtr(t)
             | Ty::Secret(t)
+            | Ty::Wrapping(t)
+            | Ty::Saturating(t)
             | Ty::Chan(t)
             | Ty::RecvState(t)
             | Ty::SendOwnedResult(t)
@@ -1214,6 +1247,8 @@ impl TypeCtx {
             (Ty::Ptr(a), Ty::Ptr(b)) => self.unify(a, b),
             (Ty::MutPtr(a), Ty::MutPtr(b)) => self.unify(a, b),
             (Ty::Secret(a), Ty::Secret(b)) => self.unify(a, b),
+            (Ty::Wrapping(a), Ty::Wrapping(b)) => self.unify(a, b),
+            (Ty::Saturating(a), Ty::Saturating(b)) => self.unify(a, b),
             (Ty::Chan(a), Ty::Chan(b)) => self.unify(a, b),
             (Ty::RecvState(a), Ty::RecvState(b)) => self.unify(a, b),
             (Ty::SendOwnedResult(a), Ty::SendOwnedResult(b)) => self.unify(a, b),
@@ -1405,6 +1440,8 @@ impl TypeCtx {
             | Ty::Ptr(t)
             | Ty::MutPtr(t)
             | Ty::Secret(t)
+            | Ty::Wrapping(t)
+            | Ty::Saturating(t)
             | Ty::Chan(t)
             | Ty::RecvState(t)
             | Ty::SendOwnedResult(t)
@@ -1461,11 +1498,13 @@ pub fn builtin_method_owner(ty: &Ty) -> Option<(BuiltinSym, Vec<Ty>)> {
                 IntTy::I16 => BuiltinSym::I16,
                 IntTy::I32 => BuiltinSym::I32,
                 IntTy::I64 => BuiltinSym::I64,
+                IntTy::I128 => BuiltinSym::I128,
                 IntTy::Isize => BuiltinSym::Isize,
                 IntTy::U8 => BuiltinSym::U8,
                 IntTy::U16 => BuiltinSym::U16,
                 IntTy::U32 => BuiltinSym::U32,
                 IntTy::U64 => BuiltinSym::U64,
+                IntTy::U128 => BuiltinSym::U128,
                 IntTy::Usize => BuiltinSym::Usize,
             },
             Vec::new(),

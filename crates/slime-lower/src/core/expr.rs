@@ -567,6 +567,19 @@ impl<'a> MirLowerCtx<'a> {
                                     _ => return,
                                 };
                                 self.half_binary(bc, is_bf16, bop, cur_op, rhs, span)
+                            } else if let Some(signed) = numeric::wide128::is_wide128_ty(source_ty) {
+                                let Some(bop) = numeric::wide128_methods::assign_to_binary(*other) else { return };
+                                self.w128_binary(bc, bop, cur_op, rhs, signed, span)
+                            } else if let Some((is_wrap, inner_ty)) = numeric::wide128::unwrap_wrapper_ty(source_ty) {
+                                let Some(bop) = numeric::wide128_methods::assign_to_binary(*other) else { return };
+                                let inner_ty = inner_ty.clone();
+                                self.lower_wrapper_binary(bc, is_wrap, &inner_ty, bop, (cur_op, rhs), span)
+                            } else if matches!(source_ty, Some(Ty::Decimal)) {
+                                let Some(bop) = numeric::wide128_methods::assign_to_binary(*other) else { return };
+                                self.lower_decimal_binary(bc, bop, cur_op, rhs, span)
+                            } else if matches!(source_ty, Some(Ty::BigInt)) {
+                                let Some(bop) = numeric::wide128_methods::assign_to_binary(*other) else { return };
+                                let rp = self.materialize_place(bc, value, false, span); let lp = place.clone(); self.lower_bigint_binary_p(bc, bop, &lp, &rp, span)
                             } else if let (Some(Ty::Vec(..)), Type::Array(elem, n)) = (source_ty, &cur_ty) {
                                 let bop = assign_op_to_binop(*other, elem, elem);
                                 vectors::binary(bc, *elem.clone(), *n, bop, (cur_op, cur_ty), (rhs, rhs_ty), span)
@@ -843,6 +856,7 @@ impl<'a> MirLowerCtx<'a> {
                         IntTy::U16 => ConstValue::U32(u16::try_from(n).ok()?.into()),
                         IntTy::U32 | IntTy::Usize => ConstValue::U32(u32::try_from(n).ok()?),
                         IntTy::U64 => ConstValue::U64(u64::try_from(n).ok()?),
+                        IntTy::I128 | IntTy::U128 => return None,
                     })
                 });
                 value.unwrap_or_else(|| {
@@ -1089,6 +1103,17 @@ impl<'a> MirLowerCtx<'a> {
                     self.copy_str_to_string(bc, &Place::local(sp), span)
                 } else {
                     slice
+                }
+            }
+            HirExprKind::Literal(lit @ Literal::Int { text, base, suffix }) => {
+                let ty = self.check.expr_types.get(&expr.id).cloned().unwrap_or(Ty::Error);
+                if matches!(ty, Ty::Int(IntTy::I128 | IntTy::U128))
+                    || matches!(suffix.as_deref(), Some("i128" | "u128"))
+                {
+                    let bits = u128::from_str_radix(&text.replace('_', ""), base.radix()).unwrap_or(0);
+                    self.w128_const(bc, bits, span)
+                } else {
+                    Operand::Const(self.lower_literal(lit, expr.id, expr.span, false))
                 }
             }
             HirExprKind::Literal(lit) => {

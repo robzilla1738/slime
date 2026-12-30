@@ -266,7 +266,15 @@ impl<'a> MirLowerCtx<'a> {
                 return v;
             }
         }
-        if let (UnaryOp::Neg, HirExprKind::Literal(lit @ Literal::Int { .. })) = (op, &inner.kind) {
+        if let (UnaryOp::Neg, HirExprKind::Literal(lit @ Literal::Int { text, base, suffix })) = (op, &inner.kind) {
+            let ty = self.check.expr_types.get(&inner.id).cloned().unwrap_or(Ty::Error);
+            if matches!(ty, Ty::Int(IntTy::I128 | IntTy::U128))
+                || matches!(suffix.as_deref(), Some("i128" | "u128"))
+            {
+                let mag = u128::from_str_radix(&text.replace('_', ""), base.radix()).unwrap_or(0);
+                let bits = 0u128.wrapping_sub(mag);
+                return self.w128_const(bc, bits, span);
+            }
             return Operand::Const(self.lower_literal(lit, inner.id, expr.span, true));
         }
         let operand = self.lower_expr(bc, inner);
@@ -275,6 +283,27 @@ impl<'a> MirLowerCtx<'a> {
             if let Some(is_bf16) = numeric::half_float::is_half_ty(source) {
                 return self.half_neg(bc, is_bf16, operand, span);
             }
+            if let Some(signed) = numeric::wide128::is_wide128_ty(source) {
+                return self.w128_neg(bc, operand, signed, span);
+            }
+            if let Some((is_wrap, inner_ty)) = numeric::wide128::unwrap_wrapper_ty(source) {
+                let inner_ty = inner_ty.clone();
+                return self.lower_wrapper_neg(bc, is_wrap, &inner_ty, operand, span);
+            }
+            if matches!(source, Some(Ty::Decimal)) {
+                return self.lower_decimal_method(bc, "neg", operand, &[], span).expect("neg");
+            }
+            if matches!(source, Some(Ty::BigInt)) {
+                let ip = self.materialize_place(bc, inner, false, span);
+                return self.lower_bigint_method_p(bc, "neg", &ip, &[], span).expect("neg");
+            }
+        }
+        if *op == UnaryOp::BitNot && numeric::wide128::is_wide128_ty(source).is_some() {
+            let sid = self.ensure_wide128_struct();
+            let (lo, hi) = numeric::wide128::unpack_w128(self, bc, sid, operand, span);
+            let nlo = bc.value(Type::U64, Rvalue::UnaryOp { op: UnOp::BitNot, operand: lo }, span);
+            let nhi = bc.value(Type::U64, Rvalue::UnaryOp { op: UnOp::BitNot, operand: hi }, span);
+            return numeric::wide128::pack_w128(bc, sid, nlo, nhi, span);
         }
         let ty = self.operand_ty(&bc.func, &operand);
         let uop = match op {
@@ -482,6 +511,11 @@ impl<'a> MirLowerCtx<'a> {
                 span,
             );
         }
+        if matches!(l_chk.as_ref(), Some(Ty::BigInt)) {
+            let lp = self.materialize_place(bc, lhs, false, span);
+            let rp = self.materialize_place(bc, rhs, false, span);
+            return self.lower_bigint_binary_p(bc, *op, &lp, &rp, span);
+        }
         let l = self.lower_expr(bc, lhs);
         let r = self.lower_expr(bc, rhs);
         if let Some(is_bf16) = numeric::half_float::is_half_ty(l_chk.as_ref()) {
@@ -500,6 +534,16 @@ impl<'a> MirLowerCtx<'a> {
                 _ => return self.unsupported_value(span, "unsupported operator on half float"),
             };
             return self.half_binary(bc, is_bf16, bop, l, r, span);
+        }
+        if let Some(signed) = numeric::wide128::is_wide128_ty(l_chk.as_ref()) {
+            return self.w128_binary(bc, *op, l, r, signed, span);
+        }
+        if let Some((is_wrap, inner_ty)) = numeric::wide128::unwrap_wrapper_ty(l_chk.as_ref()) {
+            let inner_ty = inner_ty.clone();
+            return self.lower_wrapper_binary(bc, is_wrap, &inner_ty, *op, (l, r), span);
+        }
+        if matches!(l_chk.as_ref(), Some(Ty::Decimal)) {
+            return self.lower_decimal_binary(bc, *op, l, r, span);
         }
         let lty = self.operand_ty(&bc.func, &l);
         let rty = self.operand_ty(&bc.func, &r);

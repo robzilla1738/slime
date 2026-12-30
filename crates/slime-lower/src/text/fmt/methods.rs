@@ -794,6 +794,33 @@ impl MirLowerCtx<'_> {
                     sink.push_slice(bc, &Place::local(view), span);
                 }
             }
+            Ty::Wrapping(inner) | Ty::Saturating(inner) => {
+                self.emit_fmt_place(bc, place, inner, spec, sink, span, depth + 1);
+            }
+            Ty::Decimal => {
+                let (etid, _) = self.buffer_type(&Ty::String);
+                let s_op = self.dec_to_string(bc, Operand::Copy(place.clone()), span);
+                let buf = bc.value_local(s_op, Type::Table(etid), span);
+                let view = self.buffer_view(bc, Place::local(buf), false, span);
+                sink.push_slice(bc, &Place::local(view), span);
+                bc.emit(Statement::Drop { place: Place::local(buf), span });
+            }
+            Ty::BigInt => {
+                let (etid, _) = self.buffer_type(&Ty::String);
+                let s_op = self.bi_to_string(bc, Operand::Copy(place.clone()), span);
+                let buf = bc.value_local(s_op, Type::Table(etid), span);
+                let view = self.buffer_view(bc, Place::local(buf), false, span);
+                sink.push_slice(bc, &Place::local(view), span);
+                bc.emit(Statement::Drop { place: Place::local(buf), span });
+            }
+            Ty::Int(it @ (IntTy::I128 | IntTy::U128)) => {
+                let (etid, _) = self.buffer_type(&Ty::String);
+                let s_op = self.w128_to_string(bc, Operand::Copy(place.clone()), *it == IntTy::I128, span);
+                let buf = bc.value_local(s_op, Type::Table(etid), span);
+                let view = self.buffer_view(bc, Place::local(buf), false, span);
+                sink.push_slice(bc, &Place::local(view), span);
+                bc.emit(Statement::Drop { place: Place::local(buf), span });
+            }
             Ty::Int(it) => {
                 let val = Operand::Copy(place.clone());
                 let is_64 = matches!(it, IntTy::I64 | IntTy::U64)

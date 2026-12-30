@@ -615,6 +615,28 @@ impl MirLowerCtx<'_> {
                 bc.emit(Statement::Assign { place: Place::local(parsed), rvalue: Rvalue::Use(Operand::Const(ConstValue::Bool(false))), span });
                 bc.jumps(ok_bb);
             }
+            Ty::Int(it @ (IntTy::I128 | IntTy::U128)) => {
+                let b = self.bi_from_str(bc, Operand::Copy(view.clone()), span);
+                let b_ty = self.operand_ty(&bc.func, &b);
+                let b_tmp = bc.value_local(b, b_ty, span);
+                let b_tag = bc.value(Type::U32, Rvalue::EnumTag(Place::local(b_tmp)), span);
+                let b_ok = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Eq, lhs: b_tag, rhs: Operand::Const(ConstValue::U32(1)) }, span);
+                let conv_bb = bc.func.add_block();
+                bc.fork(b_ok, conv_bb, err_bb, span);
+                bc.cur_block = conv_bb;
+                let bi_val = self.read_place_op(&bc.func, Place::local(b_tmp).downcast(1).field(0));
+                let w_opt = self.bi_to_u128_opt(bc, bi_val, *it == IntTy::I128, span);
+                let w_ty = self.operand_ty(&bc.func, &w_opt);
+                let w_tmp = bc.value_local(w_opt, w_ty, span);
+                let w_tag = bc.value(Type::U32, Rvalue::EnumTag(Place::local(w_tmp)), span);
+                let w_ok = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Eq, lhs: w_tag, rhs: Operand::Const(ConstValue::U32(1)) }, span);
+                let set_bb = bc.func.add_block();
+                bc.fork(w_ok, set_bb, err_bb, span);
+                bc.cur_block = set_bb;
+                let w_val = self.read_place_op(&bc.func, Place::local(w_tmp).downcast(1).field(0));
+                bc.emit(Statement::Assign { place: Place::local(parsed), rvalue: Rvalue::Use(w_val), span });
+                bc.jumps(ok_bb);
+            }
             Ty::Int(it) => {
                 let len = bc.value(Type::U32, Rvalue::Len(view.clone()), span);
                 let empty = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Eq, lhs: len.clone(), rhs: Operand::Const(ConstValue::U32(0)) }, span);
@@ -684,7 +706,7 @@ impl MirLowerCtx<'_> {
                     IntTy::I8 | IntTy::U8 => 8,
                     IntTy::I16 | IntTy::U16 => 16,
                     IntTy::I32 | IntTy::U32 => 32,
-                    IntTy::I64 | IntTy::U64 => 64,
+                    IntTy::I64 | IntTy::U64 | IntTy::I128 | IntTy::U128 => 64,
                     IntTy::Isize | IntTy::Usize => {
                         if self.check.pointer_width == PointerWidth::W64 { 64 } else { 32 }
                     }

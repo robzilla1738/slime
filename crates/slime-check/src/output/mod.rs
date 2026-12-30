@@ -84,6 +84,8 @@ fn unprintable(hir: &HirModule, ty: &Ty, active: &mut HashSet<DefId>) -> Option<
         | Ty::StrSpan
         | Ty::ByteSpan
         | Ty::StrSpan64
+        | Ty::Decimal
+        | Ty::BigInt
         | Ty::IoError
         | Ty::DbError
         | Ty::FmtError
@@ -96,6 +98,8 @@ fn unprintable(hir: &HirModule, ty: &Ty, active: &mut HashSet<DefId>) -> Option<
         Ty::View(t)
         | Ty::MutView(t)
         | Ty::Option(t)
+        | Ty::Wrapping(t)
+        | Ty::Saturating(t)
         | Ty::Array(t, _)
         | Ty::Slice(t)
         | Ty::VecList(t) => child(t),

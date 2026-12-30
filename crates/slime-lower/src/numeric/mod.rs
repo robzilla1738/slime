@@ -1,8 +1,12 @@
 //! Preserve the declared bit width when MIR uses a wider carrier.
 use super::*;
+pub(crate) mod bigint;
+pub(crate) mod decimal;
 pub(crate) mod half_float;
 pub(crate) mod int_methods;
 pub(crate) mod ops;
+pub(crate) mod wide128;
+pub(crate) mod wide128_methods;
 
 fn word(n: u32) -> Operand {
     Operand::Const(ConstValue::U32(n))

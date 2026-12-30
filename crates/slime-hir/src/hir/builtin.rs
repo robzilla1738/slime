@@ -58,6 +58,8 @@ pub enum BuiltinSym {
     I32,
     /// `i64`
     I64,
+    /// `i128`
+    I128,
     /// `isize`
     Isize,
     /// `u8`
@@ -68,6 +70,8 @@ pub enum BuiltinSym {
     U32,
     /// `u64`
     U64,
+    /// `u128`
+    U128,
     /// `usize`
     Usize,
     /// `f16` (IEEE-754 binary16)
@@ -164,6 +168,14 @@ pub enum BuiltinSym {
     MutPtr,
     /// `Secret<T>` (redacted value disallowed in `print`/`println`/`fmt_into`/interpolation).
     Secret,
+    /// `Wrapping<T>` explicit modular integer wrapper.
+    Wrapping,
+    /// `Saturating<T>` explicit clamping integer wrapper.
+    Saturating,
+    /// `Decimal` exact base-10 fixed-scale money type (`i128` mantissa, scale `0..=38`).
+    Decimal,
+    /// `BigInt` arbitrary-precision signed integer.
+    BigInt,
     /// Contextual `stored table<T>` / `stored Map<K, V>` persistence marker.
     Stored,
     /// `Chan<T>` bounded MPMC channel handle.
@@ -403,11 +415,13 @@ impl BuiltinSym {
             "i16" => Self::I16,
             "i32" => Self::I32,
             "i64" => Self::I64,
+            "i128" => Self::I128,
             "isize" => Self::Isize,
             "u8" => Self::U8,
             "u16" => Self::U16,
             "u32" => Self::U32,
             "u64" => Self::U64,
+            "u128" => Self::U128,
             "usize" => Self::Usize,
             "f16" => Self::F16,
             "bf16" => Self::Bf16,
@@ -463,6 +477,10 @@ impl BuiltinSym {
             "Ptr" => Self::Ptr,
             "MutPtr" => Self::MutPtr,
             "Secret" => Self::Secret,
+            "Wrapping" => Self::Wrapping,
+            "Saturating" => Self::Saturating,
+            "Decimal" => Self::Decimal,
+            "BigInt" => Self::BigInt,
             "Chan" => Self::Chan,
             "RecvState" => Self::RecvState,
             "SendOwnedResult" => Self::SendOwnedResult,

@@ -98,20 +98,8 @@ impl<'a> MirLowerCtx<'a> {
         if matches!(self.check.expr_types.get(&base.id), Some(Ty::Range(_))) && matches!(method, "rev" | "step_by") {
             return self.adapt_range(bc, base, args.first().map(|a| &a.value), span);
         }
-        if method == "try_from" && args.len() == 1 {
-            if let Some(Ty::Option(dst)) = self.check.expr_types.get(&call_hir_id).cloned() {
-                if matches!(*dst, Ty::Int(_)) && matches!(self.check.expr_types.get(&base.id), Some(Ty::TypeRef(_))) {
-                    return self.try_integer(bc, &args[0].value, &dst, span);
-                }
-            }
-        }
-        if matches!(method, "from_le_bytes" | "from_be_bytes")
-            && args.len() == 1
-            && matches!(self.check.expr_types.get(&base.id), Some(Ty::TypeRef(_)))
-        {
-            if let Some(Ty::Int(dst)) = self.check.expr_types.get(&call_hir_id).cloned() {
-                return self.lower_from_bytes(bc, dst, &args[0].value, method == "from_be_bytes", span);
-            }
+        if let Some(value) = self.lower_numeric_static(bc, base, method, args, call_hir_id, span) {
+            return value;
         }
         if method == "from_bits"
             && args.len() == 1
@@ -1165,12 +1153,8 @@ impl<'a> MirLowerCtx<'a> {
         // Vector, wrapping, saturating, checked, math, and Option/Result instance methods.
         // Share comparison semantics and left-to-right evaluation with the
         // free functions, including when a later argument mutates the receiver.
-        if let Some(is_bf16) = numeric::half_float::is_half_ty(self.check.expr_types.get(&base.id)) {
-            let recv = self.lower_expr(bc, base);
-            if let Some(value) = self.lower_half_method(bc, is_bf16, method, recv, args, span) {
-                return value;
-            }
-            return self.unsupported_value(span, &format!("unsupported half-float method `{method}`"));
+        if let Some(value) = self.lower_numeric_instance(bc, base, method, args, span) {
+            return value;
         }
         if matches!(self.check.expr_types.get(&base.id), Some(Ty::Int(_) | Ty::Float(_))) {
             if let Some(sym @ (BuiltinSym::FnMin | BuiltinSym::FnMax | BuiltinSym::FnClamp
@@ -1189,6 +1173,9 @@ impl<'a> MirLowerCtx<'a> {
         }
         if rty.is_int() && args.is_empty() {
             if let Some((dst, mode)) = IntTy::conversion(method) {
+                if matches!(dst, IntTy::I128 | IntTy::U128) {
+                    return self.w128_from_scalar(bc, recv, rty, dst == IntTy::I128, mode, span);
+                }
                 let target = self.lower_checked_ty(&Ty::Int(dst));
                 return numeric::integer_cast(bc, recv, rty, target, dst, mode, span);
             }

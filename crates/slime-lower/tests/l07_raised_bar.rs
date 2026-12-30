@@ -2,11 +2,11 @@
 use std::fs;
 use std::process::Command;
 
-use slime_cranelift::{JitOptions, LiveSession};
+use slime_cranelift::{CraneliftError, JitOptions, LiveSession};
 use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
 use slime_lower::compile_to_mir;
-use slime_mir::verify_all;
-use slime_vm::{Value, Vm};
+use slime_mir::{verify_all, TrapCode};
+use slime_vm::{Value, Vm, VmError};
 
 #[test]
 fn l07_half_floats_f16_bf16_exhaustive_all_65536_across_all_backends() {
@@ -221,5 +221,301 @@ for (let i = 0; i < 65536; i++) {
     let wasm = compile_wasm(&wir.llvm_ir, &dir.join("half.wasm"), &wopts).expect("wasm link");
     let out = Command::new("node").arg("-e").arg(wasm_js).arg(&wasm.path).output().expect("node");
     assert!(out.status.success(), "wasm half: {}", String::from_utf8_lossy(&out.stderr));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn l07_wrapping_and_saturating_types_exhaustive_8bit_and_wide_across_backends() {
+    let src = r#"
+pub fn wadd_i8(a: i8, b: i8) -> i8 { (Wrapping.new(a) + Wrapping.new(b)).value() }
+pub fn wsub_i8(a: i8, b: i8) -> i8 { (Wrapping.new(a) - Wrapping.new(b)).value() }
+pub fn wmul_i8(a: i8, b: i8) -> i8 { (Wrapping.new(a) * Wrapping.new(b)).value() }
+pub fn wneg_i8(a: i8) -> i8 { (-Wrapping.new(a)).value() }
+pub fn wshl_u8(a: u8, k: u32) -> u8 { (Wrapping.new(a) << k).value() }
+pub fn sadd_i8(a: i8, b: i8) -> i8 { (Saturating.new(a) + Saturating.new(b)).value() }
+pub fn ssub_i8(a: i8, b: i8) -> i8 { (Saturating.new(a) - Saturating.new(b)).value() }
+pub fn smul_i8(a: i8, b: i8) -> i8 { (Saturating.new(a) * Saturating.new(b)).value() }
+pub fn sneg_i8(a: i8) -> i8 { (-Saturating.new(a)).value() }
+pub fn sadd_u8(a: u8, b: u8) -> u8 { (Saturating.new(a) + Saturating.new(b)).value() }
+pub fn ssub_u8(a: u8, b: u8) -> u8 { (Saturating.new(a) - Saturating.new(b)).value() }
+pub fn sneg_u8(a: u8) -> u8 { (-Saturating.new(a)).value() }
+pub fn w_compound() -> i32 {
+    let mut x: Wrapping<i32> = Wrapping.new(2147483647);
+    x += Wrapping.new(1);
+    x.value()
+}
+pub fn s_compound() -> u8 {
+    let mut x: Saturating<u8> = Saturating.new(250);
+    x += Saturating.new(20);
+    x.value()
+}
+pub fn w128_wrap_check() -> bool {
+    let mx: i128 = 170141183460469231731687303715884105727i128;
+    let mn: i128 = -170141183460469231731687303715884105728i128;
+    (Wrapping.new(mx) + Wrapping.new(1i128)).value() == mn
+        && (-Wrapping.new(mn)).value() == mn
+        && (Saturating.new(mx) + Saturating.new(10i128)).value() == mx
+        && (-Saturating.new(mn)).value() == mx
+}
+"#;
+    let mut m = compile_to_mir("l07_wrap_sat", src).expect("lower");
+    verify_all(&mut m).expect("verify");
+    let mut vm = Vm::new(&m);
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("jit");
+    for (name, want) in [
+        ("w_compound", Value::I32(i32::MIN)),
+        ("s_compound", Value::U32(255)),
+        ("w128_wrap_check", Value::Bool(true)),
+    ] {
+        assert_eq!(vm.call_by_name(name, vec![]).expect("vm"), want, "vm {name}");
+        assert_eq!(jit.call_by_name(name, vec![]).expect("jit"), want, "jit {name}");
+    }
+    assert_eq!(vm.call_by_name("wneg_i8", vec![Value::I32(-128)]).expect("vm"), Value::I32(-128));
+    assert_eq!(vm.call_by_name("sneg_i8", vec![Value::I32(-128)]).expect("vm"), Value::I32(127));
+    assert_eq!(vm.call_by_name("sneg_u8", vec![Value::U32(5)]).expect("vm"), Value::U32(0));
+    assert_eq!(vm.call_by_name("wshl_u8", vec![Value::U32(1), Value::U32(8)]).expect("vm"), Value::U32(1));
+
+    let dir = std::env::temp_dir().join(format!("l07-ws-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("scratch");
+    let harness = r#"
+#include <stdint.h>
+extern int8_t wadd_i8(int8_t,int8_t), wsub_i8(int8_t,int8_t), wmul_i8(int8_t,int8_t), wneg_i8(int8_t);
+extern int8_t sadd_i8(int8_t,int8_t), ssub_i8(int8_t,int8_t), smul_i8(int8_t,int8_t), sneg_i8(int8_t);
+extern uint8_t sadd_u8(uint8_t,uint8_t), ssub_u8(uint8_t,uint8_t), sneg_u8(uint8_t);
+extern int32_t w_compound(void);
+extern uint8_t s_compound(void);
+extern uint8_t w128_wrap_check(void);
+static int8_t ci8(int32_t x) { return x < -128 ? -128 : (x > 127 ? 127 : (int8_t)x); }
+static uint8_t cu8(int32_t x) { return x < 0 ? 0 : (x > 255 ? 255 : (uint8_t)x); }
+int main(void) {
+    for (int a = -128; a <= 127; a++) {
+        int8_t ia = (int8_t)a;
+        if (wneg_i8(ia) != (int8_t)(0u - (uint8_t)ia)) return 1;
+        if (sneg_i8(ia) != ci8(-a)) return 2;
+        for (int b = -128; b <= 127; b++) {
+            int8_t ib = (int8_t)b;
+            if (wadd_i8(ia,ib) != (int8_t)((uint8_t)ia + (uint8_t)ib)) return 3;
+            if (wsub_i8(ia,ib) != (int8_t)((uint8_t)ia - (uint8_t)ib)) return 4;
+            if (wmul_i8(ia,ib) != (int8_t)((uint8_t)ia * (uint8_t)ib)) return 5;
+            if (sadd_i8(ia,ib) != ci8(a + b)) return 6;
+            if (ssub_i8(ia,ib) != ci8(a - b)) return 7;
+            if (smul_i8(ia,ib) != ci8(a * b)) return 8;
+        }
+    }
+    for (int a = 0; a <= 255; a++) {
+        if (sneg_u8((uint8_t)a) != 0) return 9;
+        for (int b = 0; b <= 255; b++) {
+            if (sadd_u8((uint8_t)a, (uint8_t)b) != cu8(a + b)) return 10;
+            if (ssub_u8((uint8_t)a, (uint8_t)b) != cu8(a - b)) return 11;
+        }
+    }
+    if (w_compound() != INT32_MIN || s_compound() != 255 || !w128_wrap_check()) return 12;
+    return 0;
+}
+"#;
+    let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
+    let ir = emit_module(&m, &opts).expect("native ir");
+    let bin = compile_native(&ir.llvm_ir, &dir.join("ws"), &opts, Some(harness)).expect("link");
+    assert!(Command::new(&bin.path).status().expect("run").success());
+
+    let wasm_js = r#"
+const assert = require('node:assert/strict');
+const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+assert.deepEqual(WebAssembly.Module.imports(m), []);
+const e = new WebAssembly.Instance(m).exports;
+assert.equal(e.w_compound(), -2147483648);
+assert.equal(e.s_compound() & 0xff, 255);
+assert.equal(e.w128_wrap_check(), 1);
+"#;
+    let wopts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::Oz,
+        wasm_exports: ["w_compound", "s_compound", "w128_wrap_check"].map(String::from).to_vec(),
+        ..Default::default()
+    };
+    let wir = emit_module(&m, &wopts).expect("wasm ir");
+    let wasm = compile_wasm(&wir.llvm_ir, &dir.join("ws.wasm"), &wopts).expect("wasm link");
+    let out = Command::new("node").arg("-e").arg(wasm_js).arg(&wasm.path).output().expect("node");
+    assert!(out.status.success(), "wasm ws: {}", String::from_utf8_lossy(&out.stderr));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn l07_i128_u128_decimal_and_bigint_parity_and_traps_across_all_backends() {
+    let bi_src = r#"
+pub fn i128_suite() -> bool {
+    let mn: i128 = -170141183460469231731687303715884105728i128;
+    let mx: i128 = 170141183460469231731687303715884105727i128;
+    let umx: u128 = 340282366920938463463374607431768211455u128;
+    let a: i128 = 1_000_000_000_000_000_000_000i128;
+    let b: i128 = -7_000_000_000_000_000_000i128;
+    let ok_arith = (a + b) == 993_000_000_000_000_000_000i128
+        && (mx - 1i128) + 1i128 == mx
+        && (a / (-3i128)) * (-3i128) + (a % (-3i128)) == a
+        && (-7i128) / 2i128 == -3i128 && (-7i128) % 2i128 == -1i128
+        && mn.checked_neg().is_none()
+        && mn.checked_div(-1i128).is_none()
+        && mn.checked_rem(-1i128).is_none()
+        && mx.checked_add(1i128).is_none()
+        && umx.checked_add(1u128).is_none()
+        && (1u128 << 127u32) == (1u128.rotate_right(1u32))
+        && (-1i128 >> 100u32) == -1i128
+        && mx.count_ones() == 127u32
+        && (1u128).leading_zeros() == 127u32
+        && (1u128 << 127u32).trailing_zeros() == 127u32
+        && u128.from_be_bytes((0x0102030405060708090a0b0c0d0e0f10u128).to_be_bytes()) == 0x0102030405060708090a0b0c0d0e0f10u128
+        && (0x0102030405060708090a0b0c0d0e0f10u128).swap_bytes() == 0x100f0e0d0c0b0a090807060504030201u128
+        && i128.from_le_bytes(mn.to_le_bytes()) == mn
+        && mx.to_string() == "170141183460469231731687303715884105727"
+        && mn.to_string() == "-170141183460469231731687303715884105728"
+        && umx.to_string() == "340282366920938463463374607431768211455";
+    let ok_cast = (-1i32).wrapping_to_u128() == umx
+        && (-1i32).saturating_to_u128() == 0u128
+        && umx.saturating_to_i128() == mx
+        && umx.wrapping_to_i128() == -1i128
+        && i128.try_from(42u64).unwrap() == 42i128
+        && u128.try_from(-1i64).is_none();
+    ok_arith && ok_cast
+}
+
+pub fn i128_overflow_trap() -> i128 {
+    let mx: i128 = 170141183460469231731687303715884105727i128;
+    mx + 1i128
+}
+
+pub fn i128_div0_trap() -> i128 { 1i128 / 0i128 }
+
+pub fn decimal_suite() -> bool {
+    let p1 = Decimal.from_str("0.1").unwrap();
+    let p2 = Decimal.from_str("0.2").unwrap();
+    let p3 = Decimal.from_str("0.3").unwrap();
+    let exact_add = (p1 + p2) == p3 && (p1 + p2).to_string() == "0.3";
+    let eq_scales = Decimal.from_str("1.50").unwrap() == Decimal.from_str("1.5").unwrap()
+        && Decimal.from_str("-0.00").unwrap() == Decimal.from_i64(0i64)
+        && Decimal.from_str("1.500").unwrap().normalize().scale() == 1u32;
+    let price = Decimal.from_str("19.99").unwrap();
+    let qty = Decimal.from_str("3").unwrap();
+    let tax = Decimal.from_str("0.0825").unwrap();
+    let sub = price * qty;
+    let total = sub + (sub * tax);
+    let r_even = total.round_to(2u32, 0u32).unwrap();
+    let half_25 = Decimal.from_str("2.50").unwrap();
+    let half_35 = Decimal.from_str("3.50").unwrap();
+    let half_25_hi = Decimal.from_str("2.500001").unwrap();
+    let ok_round = half_25.round_to(0u32, 0u32).unwrap() == Decimal.from_i64(2i64)
+        && half_35.round_to(0u32, 0u32).unwrap() == Decimal.from_i64(4i64)
+        && half_25.round_to(0u32, 1u32).unwrap() == Decimal.from_i64(3i64)
+        && half_25.round_to(0u32, 2u32).unwrap() == Decimal.from_i64(2i64)
+        && half_25_hi.round_to(0u32, 0u32).unwrap() == Decimal.from_i64(3i64)
+        && r_even.to_string() == "64.92";
+    let ok_div = Decimal.from_i64(1i64).checked_div(Decimal.from_i64(3i64), 6u32, 0u32).unwrap().to_string() == "0.333333"
+        && Decimal.from_i64(1i64).checked_div(Decimal.from_i64(0i64), 2u32, 0u32).is_none();
+    let ok_rej = Decimal.from_str("").is_none()
+        && Decimal.from_str("abc").is_none()
+        && Decimal.from_str("1.2.3").is_none()
+        && Decimal.from_scaled(1i128, 39u32).is_none();
+    exact_add && eq_scales && ok_round && ok_div && ok_rej
+}
+
+pub fn decimal_overflow_trap() -> Decimal {
+    let huge = Decimal.from_scaled(170141183460469231731687303715884105727i128, 0u32).unwrap();
+    huge + Decimal.from_i64(1i64)
+}
+
+pub fn bigint_suite() -> bool {
+    let a = BigInt.from_str("1234567890123456789012345678901234567890").unwrap();
+    let b = BigInt.from_str("9876543210987654321098765432109876543210").unwrap();
+    let prod = a.clone().mul(b.clone());
+    let q = prod.clone().div(a.clone());
+    let r = prod.clone().rem(a);
+    let neg1 = BigInt.from_i64(-1i64);
+    let neg5 = BigInt.from_i64(-5i64);
+    let ok_mul = prod.to_string() == "12193263113702179522618503273386678859448712086533622923332237463801111263526900"
+        && q == b
+        && r == BigInt.from_i64(0i64);
+    let ok_bits = neg1.clone().shr(1u32) == neg1
+        && neg5.clone().shr(1u32) == BigInt.from_i64(-3i64)
+        && BigInt.from_i64(1i64).shl(100u32).to_u128().unwrap() == (1u128 << 100u32)
+        && neg5.clone().bitand(BigInt.from_i64(7i64)) == BigInt.from_i64(3i64)
+        && neg5.clone().bitor(BigInt.from_i64(2i64)) == BigInt.from_i64(-5i64)
+        && neg5.bitxor(BigInt.from_i64(-1i64)) == BigInt.from_i64(4i64);
+    let mut acc = BigInt.from_i64(10i64);
+    acc += BigInt.from_i64(5i64);
+    let ok_conv = BigInt.from_i64(-1i64).to_u128().is_none()
+        && acc == BigInt.from_i64(15i64)
+        && BigInt.from_str("").is_none()
+        && BigInt.from_str("12a").is_none()
+        && BigInt.from_u128(340282366920938463463374607431768211455u128).to_i128().is_none();
+    ok_mul && ok_bits && ok_conv
+}
+
+pub fn bigint_div0_trap() -> i64 {
+    let q = BigInt.from_i64(1i64).div(BigInt.from_i64(0i64));
+    q.to_i64().unwrap()
+}
+"#;
+    let mut m = compile_to_mir("l07_rb_wide", bi_src).expect("lower");
+    verify_all(&mut m).expect("verify");
+    let mut vm = Vm::new(&m);
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("jit");
+
+    for name in ["i128_suite", "decimal_suite", "bigint_suite"] {
+        assert_eq!(vm.call_by_name(name, vec![]).expect("vm"), Value::Bool(true), "vm {name}");
+        assert_eq!(jit.call_by_name(name, vec![]).expect("jit"), Value::Bool(true), "jit {name}");
+    }
+    for (name, want_code) in [
+        ("i128_overflow_trap", TrapCode::IntegerOverflow),
+        ("i128_div0_trap", TrapCode::DivideByZero),
+        ("decimal_overflow_trap", TrapCode::IntegerOverflow),
+        ("bigint_div0_trap", TrapCode::DivideByZero),
+    ] {
+        assert!(
+            matches!(vm.call_by_name(name, vec![]), Err(VmError::Trap { code, .. }) if code == want_code),
+            "vm trap {name}"
+        );
+        assert!(
+            matches!(jit.call_by_name(name, vec![]), Err(CraneliftError::Trap { code, .. }) if code == want_code),
+            "jit trap {name}"
+        );
+    }
+
+    let dir = std::env::temp_dir().join(format!("l07-wide-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("scratch");
+    let harness = r#"
+#include <stdint.h>
+extern uint8_t i128_suite(void), decimal_suite(void), bigint_suite(void);
+int main(void) {
+    if (!i128_suite()) return 1;
+    if (!decimal_suite()) return 2;
+    if (!bigint_suite()) return 3;
+    return 0;
+}
+"#;
+    let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
+    let ir = emit_module(&m, &opts).expect("native ir");
+    let bin = compile_native(&ir.llvm_ir, &dir.join("wide"), &opts, Some(harness)).expect("link");
+    assert!(Command::new(&bin.path).status().expect("run").success());
+
+    let wasm_js = r#"
+const assert = require('node:assert/strict');
+const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+assert.deepEqual(WebAssembly.Module.imports(m), []);
+const e = new WebAssembly.Instance(m).exports;
+assert.equal(e.i128_suite(), 1);
+assert.equal(e.decimal_suite(), 1);
+assert.equal(e.bigint_suite(), 1);
+"#;
+    let wopts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::Oz,
+        wasm_exports: ["i128_suite", "decimal_suite", "bigint_suite"].map(String::from).to_vec(),
+        ..Default::default()
+    };
+    let wir = emit_module(&m, &wopts).expect("wasm ir");
+    let wasm = compile_wasm(&wir.llvm_ir, &dir.join("wide.wasm"), &wopts).expect("wasm link");
+    let out = Command::new("node").arg("-e").arg(wasm_js).arg(&wasm.path).output().expect("node");
+    assert!(out.status.success(), "wasm wide: {}", String::from_utf8_lossy(&out.stderr));
     let _ = fs::remove_dir_all(&dir);
 }
