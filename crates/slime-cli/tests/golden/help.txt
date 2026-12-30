@@ -110,7 +110,7 @@ Commands:
                                                  Verify a scalar regression test against both revisions
   open <file.slimerun> [--json]                  Inspect a `.slimerun` timeline summary
   query <file.slimerun> <events|tasks|value|last-write> [--at STEP|crash] [--target SPEC] [--json]
-  dap [<file.slimerun>]                          Run Content-Length stdio DAP server
+  dap [<file.slimerun>] [--live <file|pkg> [--fn F] [--arg T:V]... [--capture|--no-capture] [--gpu-kernel ENTRY] [--workgroups X,Y,Z] [--dwarf PATH] [--optimized]]  Run Content-Length stdio DAP server
   diff BASE CANDIDATE --case FILE [--prefix FILE | --reduce FILE | --keep-baseline FILE] [--json]
                                                  Compare ordered VM observations
   rewind <file.slimerun> [--request ID] [--at EVENT|commit] [--step-back N] [--json]

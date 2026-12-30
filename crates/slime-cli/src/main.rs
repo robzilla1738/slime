@@ -22,6 +22,7 @@ mod ffi_links;
 mod fix;
 mod guide;
 mod handles;
+mod live_debug;
 mod map;
 mod mcp;
 mod mutation_test;

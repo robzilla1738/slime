@@ -445,7 +445,9 @@ impl AccessEpoch {
 }
 
 
+pub mod debugger;
 mod exec;
 mod eval;
+pub use debugger::*;
 pub use exec::*;
 pub use eval::*;
