@@ -39,7 +39,7 @@ impl<'a> FnEmitter<'a> {
         val
     }
 
-    fn emit_canon_nan(&mut self, lty: &str, is_f32: bool, val: &str) -> String {
+    pub(crate) fn emit_canon_nan_arith(&mut self, lty: &str, is_f32: bool, val: &str) -> String {
         let bits = self.next_tmp();
         let abs_bits = self.next_tmp();
         let is_nan = self.next_tmp();
@@ -66,37 +66,13 @@ impl<'a> FnEmitter<'a> {
         let lty = llvm_type(self.m, lt);
         let signed = lt.is_signed_int();
         let out = self.next_tmp();
-        Ok(match op {
-            BinOp::CheckedAdd => {
-                let intr = format!("llvm.{}add.with.overflow.{}", if signed { "s" } else { "u" }, lty);
-                let kind = match (signed, lty.as_str()) {
-                    (true, "i32") => TrapOperandKind::AddI32,
-                    (true, _) => TrapOperandKind::AddI64,
-                    (false, "i32") => TrapOperandKind::AddU32,
-                    (false, _) => TrapOperandKind::AddU64,
-                };
-                return Ok(self.emit_ovf_binop(&intr, &lty, l, r, kind, signed));
-            }
-            BinOp::CheckedSub => {
-                let intr = format!("llvm.{}sub.with.overflow.{}", if signed { "s" } else { "u" }, lty);
-                let kind = match (signed, lty.as_str()) {
-                    (true, "i32") => TrapOperandKind::SubI32,
-                    (true, _) => TrapOperandKind::SubI64,
-                    (false, "i32") => TrapOperandKind::SubU32,
-                    (false, _) => TrapOperandKind::SubU64,
-                };
-                return Ok(self.emit_ovf_binop(&intr, &lty, l, r, kind, signed));
-            }
-            BinOp::CheckedMul => {
-                let intr = format!("llvm.{}mul.with.overflow.{}", if signed { "s" } else { "u" }, lty);
-                let kind = match (signed, lty.as_str()) {
-                    (true, "i32") => TrapOperandKind::MulI32,
-                    (true, _) => TrapOperandKind::MulI64,
-                    (false, "i32") => TrapOperandKind::MulU32,
-                    (false, _) => TrapOperandKind::MulU64,
-                };
-                return Ok(self.emit_ovf_binop(&intr, &lty, l, r, kind, signed));
-            }
+        Ok(slime_mir::dispatch_binop!(
+            op,
+            simple => {
+                return self
+                    .emit_simple_binop(op, lt, l, r)
+                    .ok_or_else(|| CodegenError::new(format!("invalid simple binop {op:?} on {lt:?}")));
+            },
             BinOp::CheckedDiv | BinOp::CheckedRem => {
                 let is_z = self.next_tmp();
                 let bad_z = self.next_lbl("div0");
@@ -163,28 +139,6 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = {} {} {}, {}", out, insn, lty, l, r);
                 out
             }
-            BinOp::WrapAdd => {
-                let _ = writeln!(self.out, "  {} = add {} {}, {}", out, lty, l, r);
-                out
-            }
-            BinOp::WrapSub => {
-                let _ = writeln!(self.out, "  {} = sub {} {}, {}", out, lty, l, r);
-                out
-            }
-            BinOp::WrapMul => {
-                let _ = writeln!(self.out, "  {} = mul {} {}, {}", out, lty, l, r);
-                out
-            }
-            BinOp::SatAdd => {
-                let intr = format!("llvm.{}add.sat.{}", if signed { "s" } else { "u" }, lty);
-                let _ = writeln!(self.out, "  {} = call {} @{}({} {}, {} {})", out, lty, intr, lty, l, lty, r);
-                out
-            }
-            BinOp::SatSub => {
-                let intr = format!("llvm.{}sub.sat.{}", if signed { "s" } else { "u" }, lty);
-                let _ = writeln!(self.out, "  {} = call {} @{}({} {}, {} {})", out, lty, intr, lty, l, lty, r);
-                out
-            }
             BinOp::SatMul => {
                 let intr = format!("llvm.{}mul.with.overflow.{}", if signed { "s" } else { "u" }, lty);
                 let pair = self.next_tmp();
@@ -206,18 +160,6 @@ impl<'a> FnEmitter<'a> {
                 } else {
                     let _ = writeln!(self.out, "  {} = select i1 {}, {} -1, {} {}", out, ovf, lty, lty, val);
                 }
-                out
-            }
-            BinOp::BitAnd => {
-                let _ = writeln!(self.out, "  {} = and {} {}, {}", out, lty, l, r);
-                out
-            }
-            BinOp::BitOr => {
-                let _ = writeln!(self.out, "  {} = or {} {}, {}", out, lty, l, r);
-                out
-            }
-            BinOp::BitXor => {
-                let _ = writeln!(self.out, "  {} = xor {} {}, {}", out, lty, l, r);
                 out
             }
             BinOp::Shl | BinOp::Shr => {
@@ -254,41 +196,6 @@ impl<'a> FnEmitter<'a> {
                     _ => unreachable!(),
                 };
                 let _ = writeln!(self.out, "  {} = {} {} {}, {}", out, insn, lty, l, sh_amt);
-                out
-            }
-            BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv => {
-                let insn = match op {
-                    BinOp::FAdd => "fadd",
-                    BinOp::FSub => "fsub",
-                    BinOp::FMul => "fmul",
-                    _ => "fdiv",
-                };
-                let ff = self.fp_flags();
-                let _ = writeln!(self.out, "  {out} = {insn}{ff} {lty} {l}, {r}");
-                if self.f.is_fast_math { out } else { self.emit_canon_nan(&lty, *lt == Type::F32, &out) }
-            }
-            BinOp::FAtan2 => {
-                let ff = self.fp_flags();
-                let symbol = math_symbol(self.opts.target, "atan2", *lt == Type::F32);
-                let _ = writeln!(self.out, "  {out} = call{ff} {lty} @{symbol}({lty} {l}, {lty} {r})");
-                out
-            }
-            BinOp::FPow => {
-                let ff = self.fp_flags();
-                let symbol = math_symbol(self.opts.target, "pow", *lt == Type::F32);
-                let _ = writeln!(
-                    self.out,
-                    "  {out} = call{ff} {lty} @{symbol}({lty} {l}, {lty} {r})"
-                );
-                out
-            }
-            BinOp::FRem => {
-                let ff = self.fp_flags();
-                let symbol = math_symbol(self.opts.target, "fmod", *lt == Type::F32);
-                let _ = writeln!(
-                    self.out,
-                    "  {out} = call{ff} {lty} @{symbol}({lty} {l}, {lty} {r})"
-                );
                 out
             }
             BinOp::FMin | BinOp::FMax => {
@@ -500,42 +407,8 @@ impl<'a> FnEmitter<'a> {
                 let p = if op == BinOp::Eq { "eq" } else { "ne" };
                 let _ = writeln!(self.out, "  {} = icmp {} {} {}, {}", out, p, lty, l, r);
                 out
-            }
-            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                if lt.is_float() {
-                    let p = match op {
-                        BinOp::Lt => "olt",
-                        BinOp::Le => "ole",
-                        BinOp::Gt => "ogt",
-                        BinOp::Ge => "oge",
-                        _ => unreachable!(),
-                    };
-                    let _ = writeln!(self.out, "  {} = fcmp {} {} {}, {}", out, p, lty, l, r);
-                } else {
-                    let p = match (op, signed) {
-                        (BinOp::Lt, true) => "slt",
-                        (BinOp::Lt, false) => "ult",
-                        (BinOp::Le, true) => "sle",
-                        (BinOp::Le, false) => "ule",
-                        (BinOp::Gt, true) => "sgt",
-                        (BinOp::Gt, false) => "ugt",
-                        (BinOp::Ge, true) => "sge",
-                        (BinOp::Ge, false) => "uge",
-                        _ => unreachable!(),
-                    };
-                    let _ = writeln!(self.out, "  {} = icmp {} {} {}, {}", out, p, lty, l, r);
-                }
-                out
-            }
-            BinOp::And => {
-                let _ = writeln!(self.out, "  {} = and i1 {}, {}", out, l, r);
-                out
-            }
-            BinOp::Or => {
-                let _ = writeln!(self.out, "  {} = or i1 {}, {}", out, l, r);
-                out
-            }
-        })
+            },
+        ))
     }
 
     pub(crate) fn ext_f32(&mut self, lty: &str, vec: &str, idx: usize) -> String {
@@ -558,92 +431,13 @@ impl<'a> FnEmitter<'a> {
     pub(crate) fn emit_unop(&mut self, op: UnOp, t: &Type, v: &str) -> Result<String, CodegenError> {
         let lty = llvm_type(self.m, t);
         let out = self.next_tmp();
-        Ok(match op {
-            UnOp::CheckedNeg => {
-                let min_v = if *t == Type::I32 {
-                    "-2147483648"
-                } else {
-                    "-9223372036854775808"
-                };
-                let is_min = self.next_tmp();
-                let bad = self.next_lbl("neg_ovf");
-                let ok = self.next_lbl("neg_ok");
-                let _ = writeln!(self.out, "  {} = icmp eq {} {}, {}", is_min, lty, v, min_v);
-                let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}{}", is_min, bad, ok, self.tbaa.cold_trap_true());
-                let _ = writeln!(self.out, "{}:", bad);
-                if self.opts.trap_mode == TrapMode::TrapSite {
-                    let kind = if *t == Type::I32 {
-                        TrapOperandKind::NegOverflowI32
-                    } else {
-                        TrapOperandKind::NegOverflowI64
-                    };
-                    let v0 = self.as_i64_operand(v, &lty, true);
-                    self.emit_trap_ops(TrapCode::IntegerOverflow, kind, &v0, "0", "", "");
-                } else {
-                    self.emit_trap(TrapCode::IntegerOverflow);
-                }
-                let _ = writeln!(self.out, "{}:", ok);
-                let _ = writeln!(self.out, "  {} = sub {} 0, {}", out, lty, v);
-                out
-            }
-            UnOp::WrapNeg => {
-                let _ = writeln!(self.out, "  {} = sub {} 0, {}", out, lty, v);
-                out
-            }
-            UnOp::FSqrt | UnOp::FAbs | UnOp::FFloor | UnOp::FCeil => {
-                let name = match op {
-                    UnOp::FSqrt => "sqrt",
-                    UnOp::FAbs => "fabs",
-                    UnOp::FFloor => "floor",
-                    _ => "ceil",
-                };
-                let width = if *t == Type::F32 { "f32" } else { "f64" };
-                let _ = writeln!(self.out, "  {out} = call {lty} @llvm.{name}.{width}({lty} {v})");
-                if op == UnOp::FSqrt || (!self.f.is_fast_math && matches!(op, UnOp::FFloor | UnOp::FCeil)) {
-                    self.emit_canon_nan(&lty, *t == Type::F32, &out)
-                } else {
-                    out
-                }
-            }
-            UnOp::FExp | UnOp::FLog | UnOp::FLog2 | UnOp::FTan | UnOp::FSin | UnOp::FCos | UnOp::FRound => {
-                let name = match op {
-                    UnOp::FSin => "sin",
-                    UnOp::FCos => "cos",
-                    UnOp::FRound => "round",
-                    UnOp::FExp => "exp",
-                    UnOp::FLog => "log",
-                    UnOp::FLog2 => "log2",
-                    _ => "tan",
-                };
-                let symbol = math_symbol(self.opts.target, name, *t == Type::F32);
-                let _ = writeln!(self.out, "  {out} = call {lty} @{symbol}({lty} {v})");
-                if op == UnOp::FRound {
-                    self.emit_canon_nan(&lty, *t == Type::F32, &out)
-                } else {
-                    out
-                }
-            }
-            UnOp::FNeg => {
-                let _ = writeln!(self.out, "  {} = fneg{} {} {}", out, self.fp_flags(), lty, v);
-                out
-            }
-            UnOp::Not => {
-                let _ = writeln!(self.out, "  {} = xor i1 {}, true", out, v);
-                out
-            }
-            UnOp::CountOnes | UnOp::LeadingZeros | UnOp::TrailingZeros => {
-                let (name, extra) = match op {
-                    UnOp::CountOnes => ("ctpop", ""),
-                    UnOp::LeadingZeros => ("ctlz", ", i1 false"),
-                    _ => ("cttz", ", i1 false"),
-                };
-                let _ = writeln!(self.out, "  {out} = call {lty} @llvm.{name}.{lty}({lty} {v}{extra})");
-                out
-            }
-            UnOp::BitNot => {
-                let _ = writeln!(self.out, "  {} = xor {} {}, -1", out, lty, v);
-                out
-            }
+        Ok(slime_mir::dispatch_unop!(
+            op,
+            simple => {
+                return self
+                    .emit_simple_unop(op, t, v)
+                    .ok_or_else(|| CodegenError::new(format!("invalid simple unop {op:?} on {t:?}")));
+            },
             UnOp::VecNeg => {
                 let n = t.vec_len().ok_or_else(|| CodegenError::new("expected vector type"))?;
                 let mut acc = "undef".to_string();
@@ -700,8 +494,8 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "{}:", l_done);
                 let _ = writeln!(self.out, "  {} = phi {} [ zeroinitializer, %{} ], [ {}, %{} ]", out, lty, l_z, acc, l_nz);
                 out
-            }
-        })
+            },
+        ))
     }
 
     /// Exact IEEE-754 power-of-two scale fold for checked float->signed-int casts:
@@ -793,122 +587,13 @@ impl<'a> FnEmitter<'a> {
 
     pub(crate) fn emit_cast(&mut self, kind: CastKind, v: &str) -> Result<String, CodegenError> {
         let out = self.next_tmp();
-        Ok(match kind {
-            CastKind::I32ToI64 => {
-                let _ = writeln!(self.out, "  {} = sext i32 {} to i64", out, v);
-                out
-            }
-            CastKind::I64ToI32Trunc => {
-                let _ = writeln!(self.out, "  {} = trunc i64 {} to i32", out, v);
-                out
-            }
-            CastKind::I64ToI32Checked => {
-                let lo = self.next_tmp();
-                let hi = self.next_tmp();
-                let bad = self.next_tmp();
-                let bl = self.next_lbl("cast_bad");
-                let ok = self.next_lbl("cast_ok");
-                let _ = writeln!(self.out, "  {} = icmp slt i64 {}, -2147483648", lo, v);
-                let _ = writeln!(self.out, "  {} = icmp sgt i64 {}, 2147483647", hi, v);
-                let _ = writeln!(self.out, "  {} = or i1 {}, {}", bad, lo, hi);
-                let _ = writeln!(
-                    self.out,
-                    "  br i1 {}, label %{}, label %{}{}",
-                    bad, bl, ok, self.tbaa.cold_trap_true()
-                );
-                let _ = writeln!(self.out, "{}:", bl);
-                if self.opts.trap_mode == TrapMode::TrapSite {
-                    self.emit_trap_ops(TrapCode::IntegerOverflow, TrapOperandKind::CastI64, v, "0", "", "");
-                } else {
-                    self.emit_trap(TrapCode::IntegerOverflow);
-                }
-                let _ = writeln!(self.out, "{}:", ok);
-                let _ = writeln!(self.out, "  {} = trunc i64 {} to i32", out, v);
-                out
-            }
-            CastKind::U32ToU64 | CastKind::U32ToI64 => {
-                let _ = writeln!(self.out, "  {} = zext i32 {} to i64", out, v);
-                out
-            }
-            CastKind::U64ToU32Checked => {
-                let bad = self.next_tmp();
-                let bl = self.next_lbl("cast_bad");
-                let ok = self.next_lbl("cast_ok");
-                let _ = writeln!(self.out, "  {} = icmp ugt i64 {}, 4294967295", bad, v);
-                let _ = writeln!(
-                    self.out,
-                    "  br i1 {}, label %{}, label %{}{}",
-                    bad, bl, ok, self.tbaa.cold_trap_true()
-                );
-                let _ = writeln!(self.out, "{}:", bl);
-                if self.opts.trap_mode == TrapMode::TrapSite {
-                    self.emit_trap_ops(TrapCode::IntegerOverflow, TrapOperandKind::CastU64, v, "0", "", "");
-                } else {
-                    self.emit_trap(TrapCode::IntegerOverflow);
-                }
-                let _ = writeln!(self.out, "{}:", ok);
-                let _ = writeln!(self.out, "  {} = trunc i64 {} to i32", out, v);
-                out
-            }
-            CastKind::I32ToU32Checked | CastKind::U32ToI32Checked
-            | CastKind::I64ToU64Checked | CastKind::U64ToI64Checked => {
-                let bits = if matches!(kind, CastKind::I64ToU64Checked | CastKind::U64ToI64Checked) { 64 } else { 32 };
-                let bad = self.next_tmp();
-                let bl = self.next_lbl("cast_bad");
-                let ok = self.next_lbl("cast_ok");
-                let _ = writeln!(self.out, "  {} = icmp slt i{bits} {}, 0", bad, v);
-                let _ = writeln!(
-                    self.out,
-                    "  br i1 {}, label %{}, label %{}{}",
-                    bad, bl, ok, self.tbaa.cold_trap_true()
-                );
-                let _ = writeln!(self.out, "{}:", bl);
-                if self.opts.trap_mode == TrapMode::TrapSite {
-                    let (op_kind, lty, signed) = match kind {
-                        CastKind::I32ToU32Checked => (TrapOperandKind::CastI64, "i32", true),
-                        CastKind::I64ToU64Checked => (TrapOperandKind::CastI64, "i64", true),
-                        CastKind::U32ToI32Checked => (TrapOperandKind::CastU64, "i32", false),
-                        _ => (TrapOperandKind::CastU64, "i64", false),
-                    };
-                    let v0 = self.as_i64_operand(v, lty, signed);
-                    self.emit_trap_ops(TrapCode::IntegerOverflow, op_kind, &v0, "0", "", "");
-                } else {
-                    self.emit_trap(TrapCode::IntegerOverflow);
-                }
-                let _ = writeln!(self.out, "{}:", ok);
-                v.to_string()
-            }
-            CastKind::I32ToU32Wrap | CastKind::U32ToI32Wrap => v.to_string(),
-            CastKind::I32ToF32 => {
-                let _ = writeln!(self.out, "  {} = sitofp i32 {} to float", out, v);
-                out
-            }
-            CastKind::I32ToF64 => {
-                let _ = writeln!(self.out, "  {} = sitofp i32 {} to double", out, v);
-                out
-            }
-            CastKind::I64ToF32 | CastKind::I64ToF64 | CastKind::U64ToF32 | CastKind::U64ToF64 => {
-                let op = if matches!(kind, CastKind::I64ToF32 | CastKind::I64ToF64) { "sitofp" } else { "uitofp" };
-                let dest = if matches!(kind, CastKind::I64ToF32 | CastKind::U64ToF32) { "float" } else { "double" };
-                let _ = writeln!(self.out, "  {out} = {op} i64 {v} to {dest}");
-                out
-            }
-            CastKind::U32ToF32 => {
-                let _ = writeln!(self.out, "  {} = uitofp i32 {} to float", out, v);
-                out
-            }
-            CastKind::U32ToF64 => {
-                let _ = writeln!(self.out, "  {} = uitofp i32 {} to double", out, v);
-                out
-            }
-            CastKind::F32ToF64 => {
-                let _ = writeln!(self.out, "  {} = fpext float {} to double", out, v);
-                out
-            }
-            CastKind::F64ToF32 => {
-                let _ = writeln!(self.out, "  {} = fptrunc double {} to float", out, v);
-                out
-            }
+        Ok(slime_mir::dispatch_cast!(
+            kind,
+            simple => {
+                return self
+                    .emit_simple_cast(kind, v)
+                    .ok_or_else(|| CodegenError::new(format!("invalid simple cast {kind:?}")));
+            },
             CastKind::F32ToU32Checked | CastKind::F64ToU32Checked => {
                 let ty = if kind == CastKind::F32ToU32Checked { "float" } else { "double" };
                 let nonnegative = self.next_tmp();
@@ -1002,26 +687,7 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  {out} = fptosi {fty} {v} to {ity}");
                 }
                 out
-            }
-            CastKind::I64ToU64Wrap | CastKind::U64ToI64Wrap => v.to_string(),
-            CastKind::F32ToBits | CastKind::F64ToBits => {
-                let (from, to) = if kind == CastKind::F32ToBits { ("float", "i32") } else { ("double", "i64") };
-                let _ = writeln!(self.out, "  {out} = bitcast {from} {v} to {to}");
-                out
-            }
-            CastKind::BitsToF32 | CastKind::BitsToF64 => {
-                let (from, to) = if kind == CastKind::BitsToF32 { ("i32", "float") } else { ("i64", "double") };
-                let _ = writeln!(self.out, "  {out} = bitcast {from} {v} to {to}");
-                out
-            }
-            CastKind::BoolToU32 => {
-                let _ = writeln!(self.out, "  {} = zext i1 {} to i32", out, v);
-                out
-            }
-            CastKind::U32ToBool => {
-                let _ = writeln!(self.out, "  {} = icmp ne i32 {}, 0", out, v);
-                out
-            }
-        })
+            },
+        ))
     }
 }

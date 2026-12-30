@@ -87,21 +87,16 @@ pub(crate) fn emit_module_inner(
         module
     };
 
-    let uses_tasks = conc::module_uses_tasks(m);
-    if options.target == Target::Wasm32 && uses_tasks {
-        for f in &m.functions {
-            if matches!(
-                f.intrinsic,
-                Some(
-                    slime_mir::MirIntrinsic::ChanRecvWait { .. }
-                        | slime_mir::MirIntrinsic::ChanSendWait { .. }
-                )
-            ) {
-                return Err(CodegenError::new(
-                    "[E0426] Chan.recv_wait / Chan.send_wait require parked-task resumption, which is unavailable on freestanding wasm32 (use Chan.recv_state / Chan.try_send_owned instead)",
-                ));
-            }
-        }
+    let backend = match options.target {
+        Target::Native => slime_mir::BackendKind::LlvmNative,
+        Target::Wasm32 => slime_mir::BackendKind::LlvmWasm32,
+    };
+    if let Err(diags) = slime_mir::ops::check_module_backend_ops(m, backend) {
+        let msgs: Vec<String> = diags
+            .into_iter()
+            .map(|d| format!("[{}] {}", d.code, d.message))
+            .collect();
+        return Err(CodegenError::new(msgs.join("\n")));
     }
     let uses_tables = module_uses_tables(m);
     let uses_columns = module_uses_columns(m);

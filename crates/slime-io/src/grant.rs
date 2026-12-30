@@ -50,6 +50,91 @@ impl FsGrant {
             max_open_handles: 64,
         }
     }
+
+    /// Monotonically narrows this grant to a subdirectory and/or stricter read-only mode.
+    ///
+    /// Rejects widening (`Denied` -> `Rooted`, `readonly: true -> false`), absolute paths,
+    /// `..` traversal, and symlink escapes outside the parent root.
+    pub fn narrow(&self, sub_path: &str, readonly: bool) -> IoResult<Self> {
+        let (max_bytes, max_handles) = match self {
+            Self::Denied => {
+                return Err(IoError::new(
+                    IoErrorKind::PermissionDenied,
+                    "cannot narrow denied Fs grant",
+                ));
+            }
+            Self::Rooted {
+                max_file_bytes,
+                max_open_handles,
+                ..
+            } => (*max_file_bytes, *max_open_handles),
+        };
+        self.narrow_with_limits(sub_path, readonly, max_bytes, max_handles)
+    }
+
+    /// Monotonically narrows this grant with explicit byte and open-handle caps.
+    pub fn narrow_with_limits(
+        &self,
+        sub_path: &str,
+        readonly: bool,
+        max_file_bytes: usize,
+        max_open_handles: usize,
+    ) -> IoResult<Self> {
+        let Self::Rooted {
+            root,
+            readonly: parent_ro,
+            max_file_bytes: parent_bytes,
+            max_open_handles: parent_handles,
+        } = self
+        else {
+            return Err(IoError::new(
+                IoErrorKind::PermissionDenied,
+                "cannot narrow denied Fs grant",
+            ));
+        };
+        if *parent_ro && !readonly {
+            return Err(IoError::new(
+                IoErrorKind::PermissionDenied,
+                "cannot widen read-only Fs grant to read-write",
+            ));
+        }
+        if !readonly
+            && *parent_bytes > 0
+            && (max_file_bytes == 0 || max_file_bytes > *parent_bytes)
+        {
+            return Err(IoError::new(
+                IoErrorKind::PermissionDenied,
+                "cannot raise max_file_bytes beyond parent Fs grant",
+            ));
+        }
+        if max_open_handles > *parent_handles {
+            return Err(IoError::new(
+                IoErrorKind::PermissionDenied,
+                "cannot raise max_open_handles beyond parent Fs grant",
+            ));
+        }
+        let next_root = if let Ok(canon_root) = std::fs::canonicalize(root) {
+            if sub_path.is_empty() || sub_path == "." {
+                canon_root
+            } else {
+                resolve_os_rooted_path(&canon_root, sub_path)?
+            }
+        } else {
+            let parts = validate_rooted_relative(sub_path)?;
+            let mut next = root.clone();
+            for seg in parts {
+                next.push(seg);
+            }
+            next
+        };
+        let effective_ro = *parent_ro || readonly;
+        Ok(Self::Rooted {
+            root: next_root,
+            readonly: effective_ro,
+            max_file_bytes: if effective_ro { 0 } else { max_file_bytes },
+            max_open_handles,
+        })
+    }
 }
 
 /// Validates a relative path strictly inside a logical root, rejecting empty/NUL,
@@ -491,6 +576,60 @@ impl NetGrant {
                 format!("Net connect denied for {normalized_host}:{port}"),
             ))
         }
+    }
+
+    /// Monotonically narrows this network grant to a subset of already-granted
+    /// rules, connection cap, and DNS permission.
+    pub fn narrow(
+        &self,
+        spec: &str,
+        max_connections: usize,
+        allow_dns: bool,
+    ) -> IoResult<Self> {
+        if allow_dns && !self.allow_dns {
+            return Err(IoError::new(
+                IoErrorKind::PermissionDenied,
+                "cannot widen Net grant to enable DNS",
+            ));
+        }
+        if max_connections > self.max_connections {
+            return Err(IoError::new(
+                IoErrorKind::PermissionDenied,
+                "cannot raise max_connections beyond parent Net grant",
+            ));
+        }
+        let child = Self::parse(spec, max_connections)?;
+        for rule in &child.listen_rules {
+            if !self.listen_rules.iter().any(|parent| rule_subset_of(rule, parent)) {
+                return Err(IoError::new(
+                    IoErrorKind::PermissionDenied,
+                    format!("cannot widen Net listen grant for {:?}:{:?}", rule.host, rule.port),
+                ));
+            }
+        }
+        for rule in &child.connect_rules {
+            if !self.connect_rules.iter().any(|parent| rule_subset_of(rule, parent)) {
+                return Err(IoError::new(
+                    IoErrorKind::PermissionDenied,
+                    format!("cannot widen Net connect grant for {:?}:{:?}", rule.host, rule.port),
+                ));
+            }
+        }
+        Ok(Self {
+            allow_dns: self.allow_dns && allow_dns,
+            ..child
+        })
+    }
+}
+
+fn rule_subset_of(child: &NetRule, parent: &NetRule) -> bool {
+    if child.host != parent.host {
+        return false;
+    }
+    match (child.port, parent.port) {
+        (_, PortSpec::Any) => true,
+        (PortSpec::Exact(cp), PortSpec::Exact(pp)) => cp == pp,
+        (PortSpec::Any, PortSpec::Exact(_)) => false,
     }
 }
 

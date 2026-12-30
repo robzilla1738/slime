@@ -28,8 +28,10 @@ fn input_key_names_are_checked_in_library_code() {
                 let source = format!("fn read() -> bool uses {{ Input }} {{ Input.{method}(.{key}) }}");
                 assert_eq!(errors(&source, edition), Vec::<String>::new(), "{source}");
                 let app = format!("{source}\nfn main() -> bool uses {{ Input }} {{ read() }}");
-                let codes = errors(&app, edition);
-                assert!(!codes.is_empty() && codes.iter().all(|c| c == "E0315"), "{app}: {codes:?}");
+                assert_eq!(errors(&app, edition), Vec::<String>::new(), "{app}");
+                let missing = format!("{source}\nfn main() -> bool {{ read() }}");
+                let codes = errors(&missing, edition);
+                assert!(!codes.is_empty() && codes.iter().all(|c| c == "E0315"), "{missing}: {codes:?}");
             }
         }
     }

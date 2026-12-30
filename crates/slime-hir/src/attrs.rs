@@ -55,6 +55,12 @@ pub struct ValidatedAttrs {
     pub is_params: bool,
     /// `@no_alloc` transitive zero-allocation contract.
     pub is_no_alloc: bool,
+    /// `@real_time` transitive zero-allocation, non-parking, non-blocking contract.
+    pub is_real_time: bool,
+    /// `@may_park` permits cooperative task parking but forbids OS worker-thread blocking.
+    pub is_may_park: bool,
+    /// `@worker_blocking` marks synchronous OS-thread blocking work.
+    pub is_worker_blocking: bool,
     /// `@specialize` opt-in dedicated monomorphized copy bypassing layout sharing.
     pub is_specialize: bool,
     /// `@fast_math` opt-in relaxed floating-point contraction/reassociation.
@@ -163,6 +169,19 @@ fn validate_for_site(
             "no_alloc" => {
                 require_no_args(attr, diagnostics);
                 out.is_no_alloc = true;
+            }
+            "real_time" => {
+                require_no_args(attr, diagnostics);
+                out.is_real_time = true;
+                out.is_no_alloc = true;
+            }
+            "may_park" => {
+                require_no_args(attr, diagnostics);
+                out.is_may_park = true;
+            }
+            "worker_blocking" => {
+                require_no_args(attr, diagnostics);
+                out.is_worker_blocking = true;
             }
             "specialize" => {
                 require_no_args(attr, diagnostics);
@@ -416,6 +435,22 @@ fn validate_for_site(
                         .with_primary(attr.name.span, "unrecognized module attribute"),
                 );
             }
+        }
+    }
+
+    if let Some(first) = attrs.first() {
+        if out.is_real_time && (out.is_may_park || out.is_worker_blocking) {
+            diagnostics.push(
+                Diagnostic::error("`@real_time` cannot be combined with `@may_park` or `@worker_blocking`")
+                    .with_code("E0203")
+                    .with_primary(first.span, "conflicting execution-class attributes"),
+            );
+        } else if out.is_may_park && out.is_worker_blocking {
+            diagnostics.push(
+                Diagnostic::error("`@may_park` cannot be combined with `@worker_blocking`")
+                    .with_code("E0203")
+                    .with_primary(first.span, "conflicting execution-class attributes"),
+            );
         }
     }
 

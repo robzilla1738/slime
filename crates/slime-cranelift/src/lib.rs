@@ -14,6 +14,7 @@ mod edit;
 mod gpu;
 mod iter;
 mod numeric;
+mod ops;
 mod patterns;
 mod text;
 pub mod layout;

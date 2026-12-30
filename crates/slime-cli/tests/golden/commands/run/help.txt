@@ -1,4 +1,4 @@
-slime run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|native] [--jit-verify] [--json]
+slime run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|tiered|native] [--jit-verify] [--json]
                  [--record off|failed|all] [--record-policy TOML] [--record-out PATH]
                  [--record-clock] [--save-run [PATH]] [--no-record]
     Execute a function (default main on the VM). Recording is off by default.
@@ -7,7 +7,7 @@ slime run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|native] [--jit-ve
       --grant-fs-ro               Make the preceding --grant-fs read-only
       --grant-net SPEC            Allow loopback, 127.0.0.1:PORT, listen:IP:PORT|*, or connect:HOST:PORT|* (repeatable)
       --grant-db PATH             Allow one database, a directory ending in / or :memory:
-      --io-mode os|memory|recorded   OS by default. Memory and replay require VM or JIT.
+      --io-mode os|memory|recorded|failing  OS by default. Non-OS modes require VM or JIT.
       --record-io PATH            Save provider responses for offline replay (VM or JIT)
       --replay-io PATH            Supply the transcript for --io-mode recorded
     Examples

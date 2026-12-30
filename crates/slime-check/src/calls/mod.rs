@@ -104,7 +104,15 @@ impl Checker<'_> {
             self.check_extern_def(*def_id, call_span);
             if let Some(sig) = self.fn_sigs.get(def_id).cloned() {
                 self.record_call_edge(*def_id);
-                self.require_callee_caps(*def_id, &sig.needs, call_span);
+                let instantiated = self
+                    .hir
+                    .fns
+                    .get(def_id)
+                    .map(|hfn| effects::providers::instantiate_effect_params(self, hfn, args));
+                match instantiated {
+                    Some((caps, true)) => self.require_call_caps(&caps, call_span, Some(*def_id)),
+                    _ => self.require_callee_caps(*def_id, &sig.needs, call_span),
+                }
                 let g_vars: Vec<Ty> = (0..sig.num_generics)
                     .map(|i| {
                         type_args

@@ -48,13 +48,16 @@ class Verdicts(unittest.TestCase):
         for phrase in ("duplicate gap", "missing owner", "observed"):
             self.assertTrue(any(phrase in message for message in errors), errors)
 
-    def verify_one(self, table, row_id):
+    def verify_one(self, table, row_id, gap_backend):
         row = next(row for row in table["rows"] if row["id"] == row_id)
         argv = ["verify.py", "--slime", sys.executable, "--row", row_id]
 
         def observe(_slime, _program, backend, _work):
             status = row["cells"][backend]["status"]
-            return status, "build" if status != "works" else "works", ""
+            if status == "works":
+                return status, "works", ""
+            stage = "build" if backend == gap_backend else "run"
+            return status, stage, ""
 
         with (patch.object(sys, "argv", argv), patch.object(verify, "load_table", return_value=table),
               patch.object(verify, "validate", return_value=[]), patch.object(verify, "observe", observe),
@@ -64,11 +67,11 @@ class Verdicts(unittest.TestCase):
     def test_unowned_build_failure_cannot_match_even_when_status_matches(self):
         table = verify.load_table()
         gap = table["gaps"].pop(0)
-        code, log = self.verify_one(table, gap["row"])
+        code, log = self.verify_one(table, gap["row"], gap["backend"])
         self.assertNotEqual(code, 0, log)
         self.assertIn("missing gap", log)
         table["gaps"].append(gap)
-        code, log = self.verify_one(table, gap["row"])
+        code, log = self.verify_one(table, gap["row"], gap["backend"])
         self.assertEqual(code, 0, log)
 
     def test_short_circuited_calls_are_not_evidence(self):

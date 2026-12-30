@@ -518,102 +518,90 @@ pub(crate) fn type_name(module: &Module, ty: &Type) -> String {
 }
 
 pub(crate) fn check_binop(module: &Module, op: BinOp, lt: &Type, rt: &Type) -> Result<Type, String> {
+    use crate::ops::table::{binop_type_rule, BinOpTypeRule};
     let mismatch = |expected: &str| Err(format!(
         "{op:?} expects {expected}, got {} and {}",
         type_name(module, lt), type_name(module, rt),
     ));
-    match op {
-        BinOp::CheckedAdd
-        | BinOp::CheckedSub
-        | BinOp::CheckedMul
-        | BinOp::CheckedDiv
-        | BinOp::CheckedRem
-        | BinOp::WrapAdd
-        | BinOp::WrapSub
-        | BinOp::WrapMul
-        | BinOp::SatAdd
-        | BinOp::SatSub
-        | BinOp::SatMul
-        | BinOp::BitAnd
-        | BinOp::BitOr
-        | BinOp::BitXor => {
+    match binop_type_rule(op) {
+        BinOpTypeRule::MatchingInt => {
             if lt == rt && lt.is_int() {
                 Ok(lt.clone())
             } else {
                 mismatch("matching integer operands")
             }
         }
-        BinOp::Shl | BinOp::Shr => {
+        BinOpTypeRule::IntU32 => {
             if lt.is_int() && *rt == Type::U32 {
                 Ok(lt.clone())
             } else {
                 mismatch("(int, U32)")
             }
         }
-        BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv | BinOp::FRem | BinOp::FMin | BinOp::FMax | BinOp::FPow | BinOp::FAtan2 => {
+        BinOpTypeRule::MatchingFloat => {
             if lt == rt && lt.is_float() {
                 Ok(lt.clone())
             } else {
                 mismatch("matching float operands")
             }
         }
-        BinOp::VecAdd | BinOp::VecSub | BinOp::VecMul | BinOp::VecDiv => {
+        BinOpTypeRule::MatchingVec => {
             if lt == rt && lt.is_vec() {
                 Ok(lt.clone())
             } else {
                 mismatch("matching vec operands")
             }
         }
-        BinOp::VecScale => {
+        BinOpTypeRule::VecScale => {
             if lt.is_vec() && *rt == Type::F32 {
                 Ok(lt.clone())
             } else {
                 mismatch("(VecN, F32)")
             }
         }
-        BinOp::VecDot => {
+        BinOpTypeRule::VecDot => {
             if lt == rt && lt.is_vec() {
                 Ok(Type::F32)
             } else {
                 mismatch("matching vec operands")
             }
         }
-        BinOp::VecCross => {
+        BinOpTypeRule::VecCross => {
             if *lt == Type::Vec3 && *rt == Type::Vec3 {
                 Ok(Type::Vec3)
             } else {
                 mismatch("(Vec3, Vec3)")
             }
         }
-        BinOp::MatVecMul => {
+        BinOpTypeRule::MatVecMul => {
             if *lt == Type::Mat4 && *rt == Type::Vec4 {
                 Ok(Type::Vec4)
             } else {
                 mismatch("(Mat4, Vec4)")
             }
         }
-        BinOp::MatMul => {
+        BinOpTypeRule::MatMul => {
             if *lt == Type::Mat4 && *rt == Type::Mat4 {
                 Ok(Type::Mat4)
             } else {
                 mismatch("(Mat4, Mat4)")
             }
         }
-        BinOp::Eq | BinOp::Ne => {
+        BinOpTypeRule::EqComparable => {
             if lt == rt && lt.is_scalar_comparable() {
                 Ok(Type::Bool)
             } else {
                 mismatch("two matching comparable values")
             }
         }
-        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+        BinOpTypeRule::OrderedScalar => {
             if lt == rt && lt.is_ordered_scalar() {
                 Ok(Type::Bool)
             } else {
                 mismatch("two matching numbers")
             }
         }
-        BinOp::And | BinOp::Or => {
+        BinOpTypeRule::BoolBool => {
             if *lt == Type::Bool && *rt == Type::Bool {
                 Ok(Type::Bool)
             } else {
@@ -624,51 +612,51 @@ pub(crate) fn check_binop(module: &Module, op: BinOp, lt: &Type, rt: &Type) -> R
 }
 
 pub(crate) fn check_unop(module: &Module, op: UnOp, t: &Type) -> Result<Type, String> {
-    match op {
-        UnOp::CheckedNeg | UnOp::WrapNeg => {
-            if t.is_signed_int() || (op == UnOp::WrapNeg && t.is_int()) {
+    use crate::ops::table::{unop_type_rule, UnOpTypeRule};
+    match unop_type_rule(op) {
+        UnOpTypeRule::SignedInt => {
+            if t.is_signed_int() {
                 Ok(t.clone())
             } else {
                 Err(format!("{:?} expects integer type, got {}", op, type_name(module, t)))
             }
         }
-        UnOp::FNeg | UnOp::FExp | UnOp::FLog | UnOp::FLog2 | UnOp::FTan
-        | UnOp::FAbs | UnOp::FSqrt | UnOp::FFloor | UnOp::FCeil | UnOp::FRound | UnOp::FSin | UnOp::FCos => {
+        UnOpTypeRule::Int => {
+            if t.is_int() {
+                Ok(t.clone())
+            } else {
+                Err(format!("{:?} expects integer, got {}", op, type_name(module, t)))
+            }
+        }
+        UnOpTypeRule::Float => {
             if t.is_float() {
                 Ok(t.clone())
             } else {
                 Err(format!("{op:?} expects float, got {}", type_name(module, t)))
             }
         }
-        UnOp::Not => {
+        UnOpTypeRule::Bool => {
             if *t == Type::Bool {
                 Ok(Type::Bool)
             } else {
                 Err(format!("`!` expects `bool`, got {}", type_name(module, t)))
             }
         }
-        UnOp::CountOnes | UnOp::LeadingZeros | UnOp::TrailingZeros => {
+        UnOpTypeRule::UnsignedInt => {
             if t.is_unsigned_int() {
                 Ok(t.clone())
             } else {
                 Err(format!("{op:?} expects unsigned bits, got {}", type_name(module, t)))
             }
         }
-        UnOp::BitNot => {
-            if t.is_int() {
-                Ok(t.clone())
-            } else {
-                Err(format!("BitNot expects integer, got {}", type_name(module, t)))
-            }
-        }
-        UnOp::VecNeg | UnOp::VecNormalize => {
+        UnOpTypeRule::VecSame => {
             if t.is_vec() {
                 Ok(t.clone())
             } else {
                 Err(format!("{:?} expects VecN, got {}", op, type_name(module, t)))
             }
         }
-        UnOp::VecLen => {
+        UnOpTypeRule::VecToF32 => {
             if t.is_vec() {
                 Ok(Type::F32)
             } else {
@@ -679,39 +667,7 @@ pub(crate) fn check_unop(module: &Module, op: UnOp, t: &Type) -> Result<Type, St
 }
 
 pub(crate) fn check_cast(module: &Module, kind: CastKind, t: &Type) -> Result<Type, String> {
-    let (src, dst) = match kind {
-        CastKind::I32ToI64 => (Type::I32, Type::I64),
-        CastKind::I64ToI32Checked | CastKind::I64ToI32Trunc => (Type::I64, Type::I32),
-        CastKind::U32ToI64 => (Type::U32, Type::I64),
-        CastKind::U32ToU64 => (Type::U32, Type::U64),
-        CastKind::I64ToU64Checked => (Type::I64, Type::U64),
-        CastKind::U64ToI64Checked => (Type::U64, Type::I64),
-        CastKind::U64ToU32Checked => (Type::U64, Type::U32),
-        CastKind::I32ToU32Checked | CastKind::I32ToU32Wrap => (Type::I32, Type::U32),
-        CastKind::U32ToI32Checked | CastKind::U32ToI32Wrap => (Type::U32, Type::I32),
-        CastKind::I32ToF32 => (Type::I32, Type::F32),
-        CastKind::I32ToF64 => (Type::I32, Type::F64),
-        CastKind::I64ToF32 => (Type::I64, Type::F32),
-        CastKind::U64ToF32 => (Type::U64, Type::F32),
-        CastKind::U64ToF64 => (Type::U64, Type::F64),
-        CastKind::I64ToF64 => (Type::I64, Type::F64),
-        CastKind::U32ToF32 => (Type::U32, Type::F32),
-        CastKind::U32ToF64 => (Type::U32, Type::F64),
-        CastKind::F32ToF64 => (Type::F32, Type::F64),
-        CastKind::F64ToF32 => (Type::F64, Type::F32),
-        CastKind::F32ToU32Checked => (Type::F32, Type::U32),
-        CastKind::F64ToU32Checked => (Type::F64, Type::U32),
-        CastKind::F32ToI32Checked => (Type::F32, Type::I32),
-        CastKind::F64ToI64Checked => (Type::F64, Type::I64),
-        CastKind::I64ToU64Wrap => (Type::I64, Type::U64),
-        CastKind::U64ToI64Wrap => (Type::U64, Type::I64),
-        CastKind::F32ToBits => (Type::F32, Type::U32),
-        CastKind::F64ToBits => (Type::F64, Type::U64),
-        CastKind::BitsToF32 => (Type::U32, Type::F32),
-        CastKind::BitsToF64 => (Type::U64, Type::F64),
-        CastKind::BoolToU32 => (Type::Bool, Type::U32),
-        CastKind::U32ToBool => (Type::U32, Type::Bool),
-    };
+    let (src, dst) = crate::ops::table::cast_type_rule(kind);
     if *t == src {
         Ok(dst)
     } else {

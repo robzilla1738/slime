@@ -517,7 +517,8 @@ impl LiveSession {
         let mut host = JitHostState::new_with_verify(Arc::clone(&module_arc), options.verify_memory)
             .map_err(CraneliftError::Compile)?;
 
-        let owner = new_jit_module_with_externs(isa.clone(), &module_arc)?;
+        let used_externs = collect_referenced_externs(&module_arc);
+        let owner = new_jit_module_with_externs(isa.clone(), &module_arc, &used_externs)?;
         #[cfg(any(unix, windows))]
         let (mut owner, extern_libs) = owner;
         #[cfg(not(any(unix, windows)))]
@@ -531,6 +532,19 @@ impl LiveSession {
         let mut cl_fids = Vec::with_capacity(func_count);
         let mut fn_interned: Vec<std::sync::Arc<[(Type, u32)]>> = Vec::with_capacity(func_count);
         for func in &module_arc.functions {
+            let unused_extern = func
+                .extern_c
+                .is_some_and(|eid| !used_externs.contains(&eid))
+                || matches!(
+                    &func.intrinsic,
+                    Some(slime_mir::MirIntrinsic::ExternCall { extern_id, .. })
+                        if !used_externs.contains(extern_id)
+                );
+            if unused_extern {
+                cl_fids.push(None);
+                fn_interned.push(std::sync::Arc::from([]));
+                continue;
+            }
             let mut used_types = Vec::new();
             let cl_fid = crate::lower::compile_body(
                 jit,
@@ -548,7 +562,7 @@ impl LiveSession {
                 options.verify_memory,
             )
             .map_err(CraneliftError::Compile)?;
-            cl_fids.push(cl_fid);
+            cl_fids.push(Some(cl_fid));
             fn_interned.push(crate::cache::normalize_interned_types(used_types));
         }
 
@@ -557,7 +571,7 @@ impl LiveSession {
 
         let dispatch = DispatchTable::new(func_count);
         for (i, cl_fid) in cl_fids.into_iter().enumerate() {
-            let code_ptr = jit.get_finalized_function(cl_fid);
+            let code_ptr = cl_fid.map_or(std::ptr::null(), |fid| jit.get_finalized_function(fid));
             dispatch.store(FuncId(i as u32), code_ptr);
         }
 
@@ -1524,6 +1538,20 @@ fn invoke_on_host(
         .functions
         .get(func_id.index())
         .ok_or_else(|| CraneliftError::FunctionNotFound(format!("{:?}", func_id)))?;
+    if epoch.dispatch.load(func_id) == 0 {
+        if let Some(eid) = func.extern_c {
+            if let Some(ext) = module.extern_fns.iter().find(|e| e.id == eid) {
+                return Err(CraneliftError::Compile(format!(
+                    "E_JIT_SHARED_LIBRARY: extern \"c\" symbol `{}` requires a shared library path for Cranelift JIT",
+                    ext.symbol
+                )));
+            }
+        }
+        return Err(CraneliftError::Compile(format!(
+            "function `{}` was not compiled for Cranelift JIT",
+            func.name
+        )));
+    }
     if args.len() != func.param_count {
         return Err(CraneliftError::Compile(format!(
             "function `{}` expects {} args, got {}",
@@ -1758,10 +1786,28 @@ pub(crate) fn build_host_isa(options: &JitOptions) -> Result<OwnedTargetIsa, Cra
         .map_err(|e| CraneliftError::Compile(format!("ISA finish failed: {}", e)))
 }
 
+fn collect_referenced_externs(module: &Module) -> std::collections::HashSet<slime_mir::ExternFnId> {
+    let reachable = slime_mir::ops::collect_reachable_functions(module);
+    let mut used = std::collections::HashSet::new();
+    for f in &module.functions {
+        if !reachable.contains(&f.id) {
+            continue;
+        }
+        if let Some(eid) = f.extern_c {
+            used.insert(eid);
+        }
+        if let Some(slime_mir::MirIntrinsic::ExternCall { extern_id, .. }) = &f.intrinsic {
+            used.insert(*extern_id);
+        }
+    }
+    used
+}
+
 #[cfg(any(unix, windows))]
 fn new_jit_module_with_externs(
     isa: OwnedTargetIsa,
     module: &Module,
+    used_externs: &std::collections::HashSet<slime_mir::ExternFnId>,
 ) -> Result<(OwnedJitModule, Vec<crate::trampoline::DynamicLib>), CraneliftError> {
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     builder.symbol_lookup_fn(Box::new(|symbol| {
@@ -1770,15 +1816,6 @@ fn new_jit_module_with_externs(
             .find(|(name, _)| *name == symbol)
             .map(|(_, ptr)| *ptr)
     }));
-    let mut used_externs = std::collections::HashSet::new();
-    for f in &module.functions {
-        if let Some(eid) = f.extern_c {
-            used_externs.insert(eid);
-        }
-        if let Some(slime_mir::MirIntrinsic::ExternCall { extern_id, .. }) = &f.intrinsic {
-            used_externs.insert(*extern_id);
-        }
-    }
     let mut libs: Vec<(String, crate::trampoline::DynamicLib)> = Vec::new();
     for ext in &module.extern_fns {
         if !used_externs.contains(&ext.id) {
@@ -1786,7 +1823,7 @@ fn new_jit_module_with_externs(
         }
         let lib_path = ext.library.as_deref().ok_or_else(|| {
             CraneliftError::Compile(format!(
-                "extern \"c\" symbol `{}` requires a shared library path for Cranelift JIT",
+                "E_JIT_SHARED_LIBRARY: extern \"c\" symbol `{}` requires a shared library path for Cranelift JIT",
                 ext.symbol
             ))
         })?;
@@ -1813,9 +1850,10 @@ fn new_jit_module_with_externs(
 #[cfg(not(any(unix, windows)))]
 fn new_jit_module_with_externs(
     isa: OwnedTargetIsa,
-    module: &Module,
+    _module: &Module,
+    used_externs: &std::collections::HashSet<slime_mir::ExternFnId>,
 ) -> Result<(OwnedJitModule, Vec<()>), CraneliftError> {
-    if !module.extern_fns.is_empty() {
+    if !used_externs.is_empty() {
         return Err(CraneliftError::Compile(
             "dynamic extern \"c\" loading in Cranelift JIT is not supported on this target".into(),
         ));

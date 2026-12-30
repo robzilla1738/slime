@@ -16,7 +16,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
       --grant-fs-ro               Make the preceding --grant-fs read-only
       --grant-net SPEC            Allow loopback, 127.0.0.1:PORT, listen:IP:PORT|*, or connect:HOST:PORT|* (repeatable)
       --grant-db PATH             Allow one database, a directory ending in / or :memory:
-      --io-mode os|memory|recorded   OS by default. Memory and replay require VM or JIT.
+      --io-mode os|memory|recorded|failing  OS by default. Non-OS modes require VM or JIT.
       --record-io PATH            Save provider responses for offline replay (VM or JIT)
       --replay-io PATH            Supply the transcript for --io-mode recorded
     Examples
@@ -43,7 +43,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--record-out"##], value: Some(r##"PATH"##), help: r##"Recording output path"## },
         OptionSpec { flags: &[r##"--record-clock"##], value: None, help: r##"Record VM clock reads"## },
         OptionSpec { flags: &[r##"--no-record"##], value: None, help: r##"Disable automatic crash recording"## },
-        OptionSpec { flags: &[r##"--io-mode"##], value: Some(r##"os|memory|recorded"##), help: r##"Provider I/O mode"## },
+        OptionSpec { flags: &[r##"--io-mode"##], value: Some(r##"os|memory|recorded|failing"##), help: r##"Provider I/O mode"## },
         OptionSpec { flags: &[r##"--grant-fs"##], value: Some(r##"DIR"##), help: r##"Read-write filesystem grant"## },
         OptionSpec { flags: &[r##"--grant-fs-ro"##], value: None, help: r##"Make preceding filesystem grant read-only"## },
         OptionSpec { flags: &[r##"--grant-net"##], value: Some(r##"SPEC"##), help: r##"Network grant (repeatable)"## },
@@ -74,19 +74,28 @@ pub fn cmd_run(
     no_record: bool,
     json: bool,
 ) -> Result<i32, String> {
+    let user_cap_mode = if io_cfg.mode == crate::cap_providers::IoMode::Recorded {
+        slime_lower::UserCapIoMode::Replay
+    } else if io_cfg.record_io.is_some() {
+        slime_lower::UserCapIoMode::Record
+    } else {
+        slime_lower::UserCapIoMode::Direct
+    };
     let mut sources = SourceMap::new();
     let (lockfile, mir, _loaded_libs, native_links, source_bytes) = if let Some(pkg_dir) = resolve_package_dir(file) {
-        let pkg = compile_package_with_sources(
-            &pkg_dir,
-            &CompilePkgOptions {
-                target: TargetKind::Native,
-                profile: BuildProfile::Dev,
-                locked: false,
-                offline: false,
-                ..Default::default()
-            },
-            &mut sources,
-        )
+        let pkg = slime_lower::with_user_cap_io_mode(user_cap_mode, || {
+            compile_package_with_sources(
+                &pkg_dir,
+                &CompilePkgOptions {
+                    target: TargetKind::Native,
+                    profile: BuildProfile::Dev,
+                    locked: false,
+                    offline: false,
+                    ..Default::default()
+                },
+                &mut sources,
+            )
+        })
         .map_err(|diags| render_mapped_diags(&sources, &diags, json))?;
         if !pkg.graph.warnings.is_empty() {
             eprint!("{}", render_mapped_diags(&sources, &pkg.graph.warnings, false));
@@ -100,7 +109,9 @@ pub fn cmd_run(
         (Some(pkg.lockfile), pkg.mir, libs, links, bytes)
     } else {
         let source = read_source(file)?;
-        let mir = compile_verified_mir(file, &source)?;
+        let mir = slime_lower::with_user_cap_io_mode(user_cap_mode, || {
+            compile_verified_mir(file, &source)
+        })?;
         let bytes = source.as_bytes().to_vec();
         sources.add_file(file, source);
         slime_hir::register_std_sources(&mut sources);
@@ -687,7 +698,8 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                     "os" => crate::cap_providers::IoMode::Os,
                     "memory" => crate::cap_providers::IoMode::Memory,
                     "recorded" => crate::cap_providers::IoMode::Recorded,
-                    _ => return Err(format!("invalid `--io-mode` `{m}` (expected os|memory|recorded)")),
+                    "failing" => crate::cap_providers::IoMode::Failing,
+                    _ => return Err(format!("invalid `--io-mode` `{m}` (expected os|memory|recorded|failing)")),
                 };
             }
             "--grant-fs" => {
@@ -728,7 +740,11 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     if io_cfg.replay_io.is_some() && io_cfg.mode != crate::cap_providers::IoMode::Recorded {
         return Err("--replay-io requires --io-mode recorded".into());
     }
-    if io_cfg.mode == crate::cap_providers::IoMode::Recorded && io_cfg.record_io.is_some() {
+    if matches!(
+        io_cfg.mode,
+        crate::cap_providers::IoMode::Recorded | crate::cap_providers::IoMode::Failing
+    ) && io_cfg.record_io.is_some()
+    {
         return Err("--record-io requires --io-mode os or memory".into());
     }
     if io_cfg.mode != crate::cap_providers::IoMode::Recorded && !io_cfg.net_grant.is_empty() {

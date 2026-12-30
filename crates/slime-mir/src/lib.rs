@@ -52,15 +52,39 @@ pub use types::{
 };
 pub use verify::{place_type, verify_module};
 
+fn check_execution_classes(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
+    let rt: Vec<FuncId> = module
+        .functions
+        .iter()
+        .filter(|f| f.is_real_time)
+        .map(|f| f.id)
+        .collect();
+    let park: Vec<FuncId> = module
+        .functions
+        .iter()
+        .filter(|f| f.is_may_park)
+        .map(|f| f.id)
+        .collect();
+    if !rt.is_empty() {
+        no_alloc::check_real_time_roots(module, &rt)?;
+    }
+    if !park.is_empty() {
+        no_alloc::check_may_park_roots(module, &park)?;
+    }
+    Ok(())
+}
+
 /// Runs all static safety and verification passes in canonical order:
 /// 1. `verify_module` (types, CFG, capabilities, `@copy`, `@world`, non-escaping borrows)
 /// 2. `check_and_insert_drops` (move tracking, Law of Exclusivity, deterministic RAII drops)
-/// 3. `check_no_alloc` (transitive `@no_alloc` call-graph closure)
-/// 4. `check_gpu` (`@gpu` purity, recursion, type legality, std140/std430 layouts)
+/// 3. `check_no_alloc` (transitive `@no_alloc` / `@real_time` call-graph closure)
+/// 4. `check_execution_classes` (`@real_time` and `@may_park` suspension verification)
+/// 5. `check_gpu` (`@gpu` purity, recursion, type legality, std140/std430 layouts)
 pub fn verify_all(module: &mut Module) -> Result<(OwnershipReport, GpuReport), Vec<MirDiagnostic>> {
     verify_module(module)?;
     let own = check_and_insert_drops(module)?;
     check_no_alloc(module)?;
+    check_execution_classes(module)?;
     let gpu = check_gpu(module)?;
     Ok((own, gpu))
 }
@@ -75,6 +99,7 @@ pub fn verify_all_reusing(
     verify::verify_module_reusing(module, reused)?;
     let own = ownership::check_and_insert_drops_reusing(module, reused)?;
     check_no_alloc(module)?;
+    check_execution_classes(module)?;
     let gpu = check_gpu(module)?;
     Ok((own, gpu))
 }

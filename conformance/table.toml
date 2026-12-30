@@ -972,7 +972,7 @@ program = "conformance/cases/feature/verify_std_verify.slime"
 status = "works"
 [rows.cells.wasm]
 program = "conformance/cases/feature/verify_std_verify.slime"
-status = "refused:E0611"
+status = "works"
 
 [[rows]]
 id = "feature.sim_std_sim"
@@ -1099,7 +1099,7 @@ program = "conformance/cases/feature/tooling_extern_c.slime"
 status = "works"
 [rows.cells.jit]
 program = "conformance/cases/feature/tooling_extern_c.slime"
-status = "refused:E_JIT_SHARED_LIBRARY"
+status = "works"
 [rows.cells.native]
 program = "conformance/cases/feature/tooling_extern_c.slime"
 status = "works"
@@ -2668,7 +2668,7 @@ spec = ["02#2.4", "04#1"]
 description = "Chan capability operation, contract id 408."
 [rows.cells.vm]
 program = "conformance/cases/op/408_chan_recv_wait.slime"
-status = "refused:E0426"
+status = "works"
 [rows.cells.jit]
 program = "conformance/cases/op/408_chan_recv_wait.slime"
 status = "works"
@@ -2689,7 +2689,7 @@ spec = ["02#2.4", "04#1"]
 description = "Chan capability operation, contract id 409."
 [rows.cells.vm]
 program = "conformance/cases/op/409_chan_send_wait.slime"
-status = "refused:E0426"
+status = "works"
 [rows.cells.jit]
 program = "conformance/cases/op/409_chan_send_wait.slime"
 status = "works"
@@ -21874,47 +21874,6 @@ program = "conformance/cases/library/builtin__builtin.fmt_into.free.slime"
 status = "works"
 
 # Cells where check passes but build or execution fails, with an owner.
-[[gaps]]
-row = "feature.verify_std_verify"
-backend = "wasm"
-observed = "refused:E0611"
-owner = "V01"
-reason = "check passed; build failed"
-
-[[gaps]]
-row = "feature.tooling_extern_c"
-backend = "jit"
-observed = "refused:E_JIT_SHARED_LIBRARY"
-owner = "V01"
-reason = "check passed; build failed"
-
-[[gaps]]
-row = "library.op.408"
-backend = "vm"
-observed = "refused:E0426"
-owner = "V01"
-reason = "check passed; run failed"
-
-[[gaps]]
-row = "library.op.408"
-backend = "wasm"
-observed = "refused:E0426"
-owner = "V01"
-reason = "check passed; build failed"
-
-[[gaps]]
-row = "library.op.409"
-backend = "vm"
-observed = "refused:E0426"
-owner = "V01"
-reason = "check passed; run failed"
-
-[[gaps]]
-row = "library.op.409"
-backend = "wasm"
-observed = "refused:E0426"
-owner = "V01"
-reason = "check passed; build failed"
 
 [[gaps]]
 row = "library.op.708"
@@ -21950,10 +21909,3 @@ backend = "native"
 observed = "refused:TRAP_6"
 owner = "X02"
 reason = "headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile"
-
-[[gaps]]
-row = "library.builtin.builtin.dbg.free"
-backend = "wasm"
-observed = "refused:E_RELEASE_DEV_CAP"
-owner = "V01"
-reason = "check passes in dev profile; release web build rejects dbg with E_RELEASE_DEV_CAP"

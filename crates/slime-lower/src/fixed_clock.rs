@@ -3,6 +3,37 @@ use super::*;
 
 const CLOCK_PARAM: &str = "$fixed_clock_delta";
 
+#[derive(Clone)]
+struct UserCapBinding {
+    func: FuncId,
+    cap: String,
+    prov_local: LocalId,
+    prov_def: DefId,
+}
+
+thread_local! {
+    static USER_CAP_STACK: std::cell::RefCell<Vec<UserCapBinding>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(super) fn lookup_user_cap(func: FuncId, cap: &str) -> Option<(LocalId, DefId)> {
+    USER_CAP_STACK.with(|stack| {
+        stack
+            .borrow()
+            .iter()
+            .rev()
+            .find(|b| b.func == func && b.cap == cap)
+            .map(|b| (b.prov_local, b.prov_def))
+    })
+}
+
+struct UserCapGuard(usize);
+impl Drop for UserCapGuard {
+    fn drop(&mut self) {
+        USER_CAP_STACK.with(|stack| stack.borrow_mut().truncate(self.0));
+    }
+}
+
 pub(super) fn add_clock_param(bc: &mut BodyCtx, span: MirSpan) {
     let delta = bc.func.add_param(CLOCK_PARAM, Type::F32, false, span);
     bc.func.needs.caps.remove("Clock");
@@ -15,14 +46,34 @@ pub(super) fn has_clock_param(function: &Function) -> bool {
 
 impl MirLowerCtx<'_> {
     pub(super) fn function_needs(&self, function: &HirFn) -> CapabilitySet {
-        let mut needs = CapabilitySet::from_names(function.needs.iter().cloned());
+        let generic_names: std::collections::HashSet<&str> = function
+            .generics
+            .iter()
+            .filter(|g| !g.is_const)
+            .map(|g| g.name.as_str())
+            .collect();
+        let mut needs = CapabilitySet::from_names(
+            function
+                .needs
+                .iter()
+                .filter(|cap| !generic_names.contains(cap.as_str()))
+                .cloned(),
+        );
         if !function.vis.is_pub() {
             if let Some(inferred) = self.check.inferred_caps.get(&function.def_id) {
-                needs.caps.extend(inferred.iter().cloned());
+                needs.caps.extend(
+                    inferred
+                        .iter()
+                        .filter(|cap| !generic_names.contains(cap.as_str()))
+                        .cloned(),
+                );
             }
         }
-        if function.body.as_ref().is_some_and(block_uses_host_replay) {
-            needs.insert("Replay");
+        if let Some(body) = function.body.as_ref() {
+            collect_provided_caps_block_full(body, &mut needs);
+            if block_uses_host_replay(body) {
+                needs.insert("Replay");
+            }
         }
         needs
     }
@@ -61,39 +112,233 @@ impl MirLowerCtx<'_> {
         body: &HirBlock,
     ) -> Operand {
         let previous_clock = bc.fixed_clock;
+        let mut next_clock = previous_clock;
+        let mut pending_caps: Vec<UserCapBinding> = Vec::new();
+        // Evaluate every provider expression against the outer scope before activating bindings.
         for provider in providers {
-            let explicit_clock = clock_binding(provider);
-            let provider = explicit_clock.unwrap_or(provider);
-            if let Some(delta) = fixed_delta(provider) {
+            let explicit = cap_binding(provider);
+            let explicit_clock = explicit.and_then(|(name, val)| (name == "Clock").then_some(val));
+            let val_expr = explicit.map_or(provider, |(_, val)| val);
+            if let Some(delta) = fixed_delta(val_expr) {
                 let span = Self::mir_span(delta.span);
                 let value = self.lower_expr_coerced(bc, delta, &Type::F32, span);
                 // Snapshot the evaluated value even if the scope later writes
                 // to the local used to construct this provider.
-                bc.fixed_clock = Some(bc.value_local(value, Type::F32, span));
-            } else if bc.fixed_clock.is_some()
-                && (explicit_clock.is_some() || extract_cap_name(provider).as_deref() == Some("Clock"))
+                next_clock = Some(bc.value_local(value, Type::F32, span));
+            } else if previous_clock.is_some()
+                && (explicit_clock.is_some()
+                    || extract_cap_name(val_expr).as_deref() == Some("Clock"))
             {
-                bc.fixed_clock = previous_clock;
-                return self.unsupported_value(Self::mir_span(provider.span), "cannot replace Clock.Fixed with this provider");
+                return self.unsupported_value(
+                    Self::mir_span(provider.span),
+                    "cannot replace Clock.Fixed with this provider",
+                );
+            } else if let Some((cap_name, val)) = explicit {
+                if self.hir.capabilities.contains_key(cap_name) {
+                    let prov_ty_chk = self
+                        .check
+                        .expr_types
+                        .get(&val.id)
+                        .map(|t| slime_check::ty::subst_ty(t, &self.type_args));
+                    let prov_def = prov_ty_chk.as_ref().and_then(|t| match t {
+                        Ty::Named(did, _) => Some(*did),
+                        Ty::TypeRef(inner) => match inner.as_ref() {
+                            Ty::Named(did, _) => Some(*did),
+                            _ => None,
+                        },
+                        _ => None,
+                    });
+                    if let Some(prov_def) = prov_def {
+                        let span = Self::mir_span(val.span);
+                        let prov_ty = prov_ty_chk
+                            .as_ref()
+                            .map(|t| self.lower_checked_ty(t))
+                            .unwrap_or(Type::Unit);
+                        let lowered = self.lower_expr(bc, val);
+                        let prov_local = bc.value_local(lowered, prov_ty, span);
+                        bc.func.locals[prov_local.index()].mutable = true;
+                        pending_caps.push(UserCapBinding {
+                            func: bc.func.id,
+                            cap: cap_name.to_owned(),
+                            prov_local,
+                            prov_def,
+                        });
+                    }
+                }
+            } else if let HirExprKind::MethodCall {
+                base, method, args, ..
+            } = &val_expr.kind
+            {
+                if method == "Virtual"
+                    && args.len() == 2
+                    && matches!(
+                        &base.kind,
+                        HirExprKind::Path {
+                            res: Resolution::Builtin(sym),
+                            ..
+                        } if sym.capability_name() == Some("Window")
+                    )
+                {
+                    let w_arg = args
+                        .iter()
+                        .find(|a| a.label.as_deref() == Some("width"))
+                        .unwrap_or(&args[0]);
+                    let h_arg = args
+                        .iter()
+                        .find(|a| a.label.as_deref() == Some("height"))
+                        .unwrap_or(&args[1]);
+                    let span = Self::mir_span(val_expr.span);
+                    let w = self.lower_expr_coerced(bc, &w_arg.value, &Type::U32, span);
+                    let h = self.lower_expr_coerced(bc, &h_arg.value, &Type::U32, span);
+                    bc.emit(Statement::CapabilityCall {
+                        cap: "Window".to_owned(),
+                        method: "open".to_owned(),
+                        args: vec![w, h],
+                        dst: None,
+                        span,
+                    });
+                }
             }
         }
+        bc.fixed_clock = next_clock;
+        let saved_len = USER_CAP_STACK.with(|stack| {
+            let mut s = stack.borrow_mut();
+            let len = s.len();
+            s.extend(pending_caps);
+            len
+        });
+        let _guard = UserCapGuard(saved_len);
         let result = self.lower_block(bc, body).unwrap_or(Operand::Const(ConstValue::Unit));
+        drop(_guard);
         bc.fixed_clock = previous_clock;
         result
     }
 }
 
-fn clock_binding(provider: &HirExpr) -> Option<&HirExpr> {
+fn cap_binding(provider: &HirExpr) -> Option<(&str, &HirExpr)> {
     let HirExprKind::Call { callee, args, .. } = &provider.kind else {
         return None;
     };
     let [arg] = args.as_slice() else { return None };
-    if matches!(arg.label.as_deref(), Some("provide" | "provide_dyn"))
-        && matches!(&callee.kind, HirExprKind::Path { segments, .. } if segments.first().is_some_and(|name| name == "Clock"))
-    {
-        return Some(&arg.value);
+    if matches!(arg.label.as_deref(), Some("provide" | "provide_dyn")) {
+        if let HirExprKind::Path { segments, .. } = &callee.kind {
+            return segments.first().map(|name| (name.as_str(), &arg.value));
+        }
     }
     None
+}
+
+fn collect_provided_caps_block_full(block: &HirBlock, caps: &mut CapabilitySet) {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            HirStmtKind::Let {
+                init, else_branch, ..
+            } => {
+                collect_provided_caps_expr_full(init, caps);
+                if let Some(eb) = else_branch {
+                    collect_provided_caps_block_full(eb, caps);
+                }
+            }
+            HirStmtKind::Assign { target, value, .. } => {
+                collect_provided_caps_expr_full(target, caps);
+                collect_provided_caps_expr_full(value, caps);
+            }
+            HirStmtKind::Expr { expr, .. }
+            | HirStmtKind::Defer { body: expr }
+            | HirStmtKind::ErrDefer { body: expr } => collect_provided_caps_expr_full(expr, caps),
+            HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_provided_caps_expr_full(tail, caps);
+    }
+}
+
+fn collect_provided_caps_expr_full(expr: &HirExpr, caps: &mut CapabilitySet) {
+    match &expr.kind {
+        HirExprKind::Provide { providers, body } => {
+            for p in providers {
+                if let Some((name, _)) = cap_binding(p) {
+                    caps.insert(name);
+                } else if let Some(name) = extract_cap_name(p) {
+                    caps.insert(name);
+                }
+            }
+            collect_provided_caps_block_full(body, caps);
+        }
+        HirExprKind::Block(b) | HirExprKind::Loop(b) | HirExprKind::ComptimeFor { body: b, .. } => {
+            collect_provided_caps_block_full(b, caps);
+        }
+        HirExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_provided_caps_expr_full(cond, caps);
+            collect_provided_caps_block_full(then_branch, caps);
+            if let Some(eb) = else_branch {
+                collect_provided_caps_expr_full(eb, caps);
+            }
+        }
+        HirExprKind::While { cond, body } => {
+            collect_provided_caps_expr_full(cond, caps);
+            collect_provided_caps_block_full(body, caps);
+        }
+        HirExprKind::For { iter, body, .. } => {
+            collect_provided_caps_expr_full(iter, caps);
+            collect_provided_caps_block_full(body, caps);
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_provided_caps_expr_full(scrutinee, caps);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_provided_caps_expr_full(g, caps);
+                }
+                collect_provided_caps_expr_full(&a.body, caps);
+            }
+        }
+        HirExprKind::Call { callee, args, .. } => {
+            collect_provided_caps_expr_full(callee, caps);
+            for a in args {
+                collect_provided_caps_expr_full(&a.value, caps);
+            }
+        }
+        HirExprKind::MethodCall { base, args, .. } => {
+            collect_provided_caps_expr_full(base, caps);
+            for a in args {
+                collect_provided_caps_expr_full(&a.value, caps);
+            }
+        }
+        HirExprKind::Binary { lhs, rhs, .. }
+        | HirExprKind::Index {
+            base: lhs,
+            index: rhs,
+        } => {
+            collect_provided_caps_expr_full(lhs, caps);
+            collect_provided_caps_expr_full(rhs, caps);
+        }
+        HirExprKind::Unary { expr: e, .. }
+        | HirExprKind::Try(e)
+        | HirExprKind::Field { base: e, .. }
+        | HirExprKind::FieldProject { base: e, .. }
+        | HirExprKind::TypeApply { expr: e, .. }
+        | HirExprKind::Return(Some(e))
+        | HirExprKind::Break(Some(e)) => collect_provided_caps_expr_full(e, caps),
+        HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+            for e in es {
+                collect_provided_caps_expr_full(e, caps);
+            }
+        }
+        HirExprKind::StructLit { fields, rest, .. } => {
+            for (_, e, _) in fields {
+                collect_provided_caps_expr_full(e, caps);
+            }
+            if let Some(r) = rest {
+                collect_provided_caps_expr_full(r, caps);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn fixed_delta(provider: &HirExpr) -> Option<&HirExpr> {

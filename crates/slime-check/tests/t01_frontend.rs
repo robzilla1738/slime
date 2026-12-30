@@ -165,11 +165,6 @@ fn capability_typos_providers_arity_and_user_caps() {
 #[test]
 fn rejects_unimplemented_capability_providers_in_main_and_tests() {
     let cases = [
-        "enum Key { Space }\nfn read() -> bool uses { Input } { Input.held(Key.Space) }\nfn main() -> bool { with { Input.Scripted([]) } { read() } }",
-        "enum Key { Space }\nfn read() -> bool uses { Input } { Input.held(Key.Space) }\nfn main() -> bool { read() }",
-        "enum Key { Space }\nfn read() -> bool uses { Input } { Input.held(Key.Space) }\ntest \"input\" { let _ = read() }",
-        "fn w() uses { Window } {}\nfn main() { with { Window.Virtual(width: 800, height: 600) } { w() } }",
-        "fn a() uses { Audio } {}\ntest \"audio\" { with { Audio.Capture } { a() } }",
         "capability Mail { fn send() -> bool }\nfn main() -> bool uses { Mail } { Mail.send() }",
         "capability Mail { fn send() -> bool }\ntest \"mail\" uses { Mail } { let _ = Mail.send() }",
         "capability Mail { fn send() -> bool }\nfn main() uses { Mail } {}",
@@ -183,7 +178,29 @@ fn rejects_unimplemented_capability_providers_in_main_and_tests() {
         );
     }
 
-    // Clock, Fs, Net, Random, Env, Args, and Gpu are now runtime_active.
+    // L06 activates Input, Window, and Audio alongside Clock, Fs, Net, Random, Env, Args, and Gpu.
+    let newly_active_ok = [
+        "enum Key { Space }\nfn read() -> bool uses { Input } { Input.held(Key.Space) }\nfn main() -> bool { with { Input.Scripted([]) } { read() } }",
+        "fn w() uses { Window } {}\nfn main() { with { Window.Virtual(width: 800, height: 600) } { w() } }",
+        "fn a() uses { Audio } {}\ntest \"audio\" { with { Audio.Capture } { a() } }",
+    ];
+    for src in newly_active_ok {
+        assert!(check_errors(src).is_empty(), "expected active cap to check:\n{src}\ngot {:?}", check_errors(src));
+    }
+
+    // Missing `uses { Input }` (or `with { Input.Scripted(...) }`) still fails E0315.
+    for src in [
+        "enum Key { Space }\nfn read() -> bool uses { Input } { Input.held(Key.Space) }\nfn main() -> bool { read() }",
+        "enum Key { Space }\nfn read() -> bool uses { Input } { Input.held(Key.Space) }\ntest \"input\" { let _ = read() }",
+    ] {
+        let errs = check_errors(src);
+        assert!(
+            errs.iter().any(|d| d.code.map(|c| c.as_str()) == Some("E0315")),
+            "expected E0315 missing Input:\n{src}\ngot {errs:?}"
+        );
+    }
+
+    // Clock, Fs, Net, Random, Env, Args, and Gpu remain runtime_active.
     let active_ok = "fn main() -> f32 { with { Clock.Fixed(dt: 0.5) } { Clock.delta_secs() } }\ntest \"clock\" { with { Clock.Fixed(dt: 0.5) } { let _ = Clock.delta_secs() } }";
     assert!(check_errors(active_ok).is_empty(), "{:?}", check_errors(active_ok));
 

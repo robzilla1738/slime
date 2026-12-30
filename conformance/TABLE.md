@@ -6,10 +6,10 @@ Do not edit by hand. Each cell names a runnable program under
 (`E<code>` compiler diagnostic or `TRAP_<n>` standardized runtime trap code).
 
 - Rows: 1048 (70 features, 978 library operations)
-- Cells: 4192 (3856 works, 336 refused)
+- Cells: 4192 (3860 works, 332 refused)
 - Backends: vm, jit, native, wasm
 - Spec rules linked: 77
-- Recorded gaps: 12
+- Recorded gaps: 5
 
 ## Language features
 
@@ -676,7 +676,7 @@ Spec: `04#2.2`, `04#2`, `00#2`.
 | vm | `works` | `conformance/cases/feature/verify_std_verify.slime` |
 | jit | `works` | `conformance/cases/feature/verify_std_verify.slime` |
 | native | `works` | `conformance/cases/feature/verify_std_verify.slime` |
-| wasm | `refused:E0611` | `conformance/cases/feature/verify_std_verify.slime` |
+| wasm | `works` | `conformance/cases/feature/verify_std_verify.slime` |
 
 ### `feature.sim_std_sim` — Deterministic simulation types std.sim
 
@@ -765,7 +765,7 @@ Spec: `05#foreign-imports-extern-c-slime-bind-links`.
 | Backend | Status | Program |
 | --- | --- | --- |
 | vm | `works` | `conformance/cases/feature/tooling_extern_c.slime` |
-| jit | `refused:E_JIT_SHARED_LIBRARY` | `conformance/cases/feature/tooling_extern_c.slime` |
+| jit | `works` | `conformance/cases/feature/tooling_extern_c.slime` |
 | native | `works` | `conformance/cases/feature/tooling_extern_c.slime` |
 | wasm | `works` | `conformance/cases/feature/tooling_extern_c.slime` |
 
@@ -1820,7 +1820,7 @@ Contract: `contracts/v007_ops.toml#ops[408]`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `refused:E0426` | `conformance/cases/op/408_chan_recv_wait.slime` |
+| vm | `works` | `conformance/cases/op/408_chan_recv_wait.slime` |
 | jit | `works` | `conformance/cases/op/408_chan_recv_wait.slime` |
 | native | `works` | `conformance/cases/op/408_chan_recv_wait.slime` |
 | wasm | `refused:E0426` | `conformance/cases/op/408_chan_recv_wait.slime` |
@@ -1834,7 +1834,7 @@ Contract: `contracts/v007_ops.toml#ops[409]`.
 
 | Backend | Status | Program |
 | --- | --- | --- |
-| vm | `refused:E0426` | `conformance/cases/op/409_chan_send_wait.slime` |
+| vm | `works` | `conformance/cases/op/409_chan_send_wait.slime` |
 | jit | `works` | `conformance/cases/op/409_chan_send_wait.slime` |
 | native | `works` | `conformance/cases/op/409_chan_send_wait.slime` |
 | wasm | `refused:E0426` | `conformance/cases/op/409_chan_send_wait.slime` |
@@ -14627,15 +14627,8 @@ Cells where `slime check` passes but building or running the program fails.
 
 | Row | Backend | Observed | Owner | Reason |
 | --- | --- | --- | --- | --- |
-| `feature.verify_std_verify` | wasm | `refused:E0611` | V01 | check passed; build failed |
-| `feature.tooling_extern_c` | jit | `refused:E_JIT_SHARED_LIBRARY` | V01 | check passed; build failed |
-| `library.op.408` | vm | `refused:E0426` | V01 | check passed; run failed |
-| `library.op.408` | wasm | `refused:E0426` | V01 | check passed; build failed |
-| `library.op.409` | vm | `refused:E0426` | V01 | check passed; run failed |
-| `library.op.409` | wasm | `refused:E0426` | V01 | check passed; build failed |
 | `library.op.708` | native | `refused:TRAP_6` | X02 | headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile |
 | `library.op.709` | native | `refused:TRAP_6` | X02 | headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile |
 | `library.op.710` | native | `refused:TRAP_6` | X02 | headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile |
 | `library.op.711` | native | `refused:TRAP_6` | X02 | headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile |
 | `library.op.712` | native | `refused:TRAP_6` | X02 | headless native Desktop file dialog returns IoError.Cancelled; needs replay fixture to exercise PickedFile |
-| `library.builtin.builtin.dbg.free` | wasm | `refused:E_RELEASE_DEV_CAP` | V01 | check passes in dev profile; release web build rejects dbg with E_RELEASE_DEV_CAP |

@@ -27,6 +27,45 @@ pub use mir_lower::generic_sharing::{
     DispatchReport, SizeLedger, SizeLedgerEntry,
 };
 
+/// Controls how calls to user-declared capabilities bound by `with { Cap: p }`
+/// lower to MIR (default `Direct`: zero-cost direct calls, zero host dispatch).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UserCapIoMode {
+    /// Emit direct static calls to the concrete provider's methods (zero overhead).
+    #[default]
+    Direct,
+    /// Emit direct calls plus a `RecordCap` hook so calls are replayable offline.
+    Record,
+    /// Replace calls with `Statement::CapabilityCall` for offline transcript replay.
+    Replay,
+}
+
+thread_local! {
+    static USER_CAP_IO_MODE: std::cell::Cell<UserCapIoMode> =
+        const { std::cell::Cell::new(UserCapIoMode::Direct) };
+}
+
+/// Runs `f` with the selected [`UserCapIoMode`], restoring the previous mode on exit.
+pub fn with_user_cap_io_mode<R>(mode: UserCapIoMode, f: impl FnOnce() -> R) -> R {
+    struct ModeGuard(UserCapIoMode);
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            USER_CAP_IO_MODE.with(|m| m.set(self.0));
+        }
+    }
+    let prev = USER_CAP_IO_MODE.with(|m| {
+        let old = m.get();
+        m.set(mode);
+        old
+    });
+    let _guard = ModeGuard(prev);
+    f()
+}
+
+pub(crate) fn current_user_cap_io_mode() -> UserCapIoMode {
+    USER_CAP_IO_MODE.with(std::cell::Cell::get)
+}
+
 use slime_check::{CheckResult, PointerWidth};
 use slime_diagnostics::{Diagnostic, FileId};
 use slime_hir::{lower_module_for_target, HirModule, ModuleId};
