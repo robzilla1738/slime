@@ -112,6 +112,13 @@ git diff --check c9441bbd..HEAD
   - `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`: **0 warnings** (22.86s)
   - `bash tools/check_docs_codeblocks.sh`: **95/95 OK**
 
+## Round 3 Fix (Addressing `#1038` Single Remaining Defect)
+
+- **GPU barrier stepping cursor (`crates/slime-debug/src/live_dap.rs`):** added `call_cursor: u64` (exact `step_one()` call count) alongside `step_cursor` (last `stmt_index`), advancing `call_cursor` on every `step_one()` / `continue_run()` iteration including `KernelStepOutcome::Barrier`, so repeated `slime/inspectKernel { "step": true }` calls advance cleanly past barriers to completion.
+- **Chained condition guard (`crates/slime-debug/src/live_dap.rs`):** rejected unquoted comparison/boolean operators inside `rhs` (e.g., `x == 1==2` returns `verified: false`).
+- **Regression (`crates/slime-debug/tests/t07_debugger.rs`):** `round3_gpu_step_advances_past_barrier_and_rejects_chained_condition` steps a 2-lane `GpuBarrier::Storage` kernel to completion via `step: true` and checks `x == 1==2` returns `verified: false`.
+- **Verified (`bx_ptwuzuxc`, `--from slime-v010-base`, deleted after verification; zero local Mac builds per `#840`):** `slime-debug` (`debug_and_prove` **8/8**, `t07_debugger` **8/8**, doc-tests **0 warnings**), `slime-cli --test t07_live_debugger` **10/10** (2.33s), `cargo clippy --locked --offline -p slime-debug -p slime-cli --all-targets -- -D warnings` **0 warnings**, `bash tools/check_docs_codeblocks.sh` **95/95 OK**.
+
 ## Costs and Remaining Risks / Open Items
 
 - **Costs:** `Cargo.lock` adds 4 internal workspace dependency edges on `slime-debug` (0 external crates). `slime-cli` test binaries compile cleanly with zero warnings; `t07_live_debugger` runs in `1.05s`.
