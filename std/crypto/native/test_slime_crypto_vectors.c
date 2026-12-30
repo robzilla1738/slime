@@ -155,10 +155,17 @@ static void test_hmac_hkdf(void) {
         "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d"
         "9d201395faa4b61a96c8");
 
-    /* Over-length HKDF expansion rejected (> 255 * 32). */
+    /* Over-length HKDF expansion rejected (> 255 * 32) without writing past caller buffer. */
     uint8_t big[SLIME_CRYPTO_HKDF_MAX_LEN + 1];
     CHECK(slime_crypto_hkdf_expand(prk, NULL, 0, big, sizeof(big)) == SLIME_CRYPTO_ERR_LENGTH,
           "hkdf rejects >8160");
+    uint8_t tiny[16];
+    memset(tiny, 0x5a, sizeof(tiny));
+    CHECK(slime_crypto_hkdf_expand(prk, NULL, 0, tiny, SLIME_CRYPTO_HKDF_MAX_LEN + 1) == SLIME_CRYPTO_ERR_LENGTH,
+          "hkdf rejects >8160 on small buffer");
+    CHECK(slime_crypto_hkdf_expand(prk, NULL, 0, tiny, SIZE_MAX) == SLIME_CRYPTO_ERR_LENGTH,
+          "hkdf rejects SIZE_MAX without OOB write");
+    CHECK(tiny[0] == 0x5a && tiny[15] == 0x5a, "hkdf over-length leaves small buffer untouched");
 }
 
 static void test_chacha20_poly1305(void) {
@@ -244,11 +251,17 @@ static void test_chacha20_poly1305(void) {
     CHECK(slime_crypto_aead_open(key, nonce, aad, 12, sealed, 16, NULL, 0, &empty_len) == SLIME_CRYPTO_OK && empty_len == 0,
           "aead empty open");
 
-    /* Overlap rejected. */
+    /* Overlap rejected (incl. nonce overlapping output). */
     CHECK(slime_crypto_aead_seal(key, nonce, NULL, 0, sealed, 16, sealed, sizeof(sealed), &out_len) == SLIME_CRYPTO_ERR_INVAL,
           "aead seal rejects overlap");
     CHECK(slime_crypto_aead_open(key, nonce, NULL, 0, sealed, 32, sealed, sizeof(sealed), &out_len) == SLIME_CRYPTO_ERR_INVAL,
           "aead open rejects overlap");
+    uint8_t nbuf[64];
+    memset(nbuf, 0x11, sizeof(nbuf));
+    CHECK(slime_crypto_aead_seal(key, nbuf, NULL, 0, (const uint8_t *)"abcd", 4, nbuf + 4, 32, &out_len) == SLIME_CRYPTO_ERR_INVAL,
+          "aead seal rejects nonce overlap");
+    CHECK(slime_crypto_aead_open(key, nbuf, NULL, 0, sealed, 32, nbuf + 4, 16, &out_len) == SLIME_CRYPTO_ERR_INVAL,
+          "aead open rejects nonce overlap");
 }
 
 static void test_x25519(void) {
@@ -399,6 +412,20 @@ static void test_ed25519(void) {
     memcpy(bad_r_sig, id_pt, 32);
     CHECK(slime_crypto_ed25519_verify(pk, m3, 2, bad_r_sig) == SLIME_CRYPTO_ERR_BAD_SIG,
           "ed25519 rejects small-order R");
+    static const char *EXTRA_SMALL_ORDER[3] = {
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    };
+    for (size_t i = 0; i < 3; i++) {
+        uint8_t so[32], forged[64];
+        from_hex(EXTRA_SMALL_ORDER[i], so, 32);
+        memset(forged, 0, 64);
+        memcpy(forged, so, 32);
+        uint8_t fm[1] = { (uint8_t)(4 + i) };
+        CHECK(slime_crypto_ed25519_verify(so, fm, 1, forged) == SLIME_CRYPTO_ERR_BAD_SIG,
+              "ed25519 rejects canonical order-8 and order-2 -0 small-order encodings");
+    }
 }
 
 static void test_ct_zero_rng_nonce(void) {

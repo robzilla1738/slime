@@ -32,25 +32,59 @@ impl Analyzer<'_> {
                 }
                 return Taint::PUBLIC;
             }
-            // Also check static type methods like `Secret.new(...)` invoked as `Call(Field(...))`
+            // Also check static type methods like `Secret.new(...)`, `Secret.declassify_ct_bit(...)`,
+            // and `Secret.declassify_ciphertext(...)` invoked as `Call(Field(...))`.
             if let Some(Ty::TypeRef(inner)) = self.expr_ty(base.id) {
-                if matches!(inner.as_ref(), Ty::Secret(_)) && field == "new" {
-                    for a in args {
-                        let _ = self.eval_expr(&a.value);
+                if matches!(inner.as_ref(), Ty::Secret(_)) {
+                    if field == "new" {
+                        for a in args {
+                            let _ = self.eval_expr(&a.value);
+                        }
+                        return Taint::DIRECT;
                     }
-                    return Taint::DIRECT;
+                    if field == "declassify_ct_bit" {
+                        for a in args {
+                            let _ = self.eval_expr(&a.value);
+                        }
+                        return Taint::PUBLIC;
+                    }
+                    if field == "declassify_ciphertext" {
+                        return self.eval_declassify_ciphertext(call_span, args);
+                    }
                 }
             }
         }
 
         let arg_taints: Vec<Taint> = args.iter().map(|a| self.eval_expr(&a.value)).collect();
 
-        // Check direct function calls via DefId (and handle enum/tuple-struct constructors).
+        // Check direct function calls via DefId (and handle extern "c" + enum/tuple-struct constructors).
         if let HirExprKind::Path {
             res: Resolution::Def(fid),
             ..
         } = &callee.kind
         {
+            if self.hir.def(*fid).is_some_and(|d| d.kind == slime_hir::DefKind::ExternFn) {
+                let name = self
+                    .hir
+                    .fns
+                    .get(fid)
+                    .map(|f| f.name.as_str())
+                    .unwrap_or("extern");
+                for (a, &t) in args.iter().zip(&arg_taints) {
+                    if t.any() {
+                        self.emit(SinkInfo {
+                            code: "E0336",
+                            message: format!(
+                                "cannot pass secret value to `extern \"c\"` function `{name}` whose constant-time behavior cannot be checked"
+                            ),
+                            label: "secret passed to unchecked extern function",
+                            help: "keep secret handling inside checked constant-time Slime code or audited `std/crypto` wrappers",
+                            span: a.span,
+                        });
+                    }
+                }
+                return Taint::PUBLIC;
+            }
             if let Some(summary) = self.summaries.get(fid).cloned() {
                 let name = self
                     .hir
@@ -85,16 +119,20 @@ impl Analyzer<'_> {
         } = &callee.kind
         {
             if let Some(closure) = self.closures.get(loc).cloned() {
-                let saved = self.locals.clone();
+                let saved_locals = self.locals.clone();
+                let saved_fields = self.field_taint.clone();
+                let saved_types = self.local_types.clone();
                 for (k, v) in closure.captured_locals {
                     let entry = self.locals.entry(k).or_default();
                     *entry = entry.join(v);
                 }
+                self.branch_depth += 1;
                 for ((_, p, _), &at) in closure.params.iter().zip(&arg_taints) {
                     self.bind_pattern(p, at);
                 }
                 let t = self.eval_expr(&closure.body);
-                self.locals = saved;
+                self.branch_depth -= 1;
+                self.restore_after_closure(saved_locals, saved_fields, saved_types);
                 return t;
             }
         }
@@ -168,11 +206,18 @@ impl Analyzer<'_> {
             }
         }
 
-        // `Secret.new(v)` and `.expose_secret()`
-        if matches!(&base_ty, Some(Ty::TypeRef(inner)) if matches!(inner.as_ref(), Ty::Secret(_)))
-            && method == "new"
-        {
-            return Taint::DIRECT;
+        // `Secret.new(v)`, `Secret.declassify_ct_bit(v)`, `Secret.declassify_ciphertext(buf)`,
+        // and `.expose_secret()`
+        if matches!(&base_ty, Some(Ty::TypeRef(inner)) if matches!(inner.as_ref(), Ty::Secret(_))) {
+            if method == "new" {
+                return Taint::DIRECT;
+            }
+            if method == "declassify_ct_bit" {
+                return Taint::PUBLIC;
+            }
+            if method == "declassify_ciphertext" {
+                return self.eval_declassify_ciphertext(call_span, args);
+            }
         }
         if matches!(&base_ty, Some(Ty::Secret(_))) && method == "expose_secret" {
             return Taint::DIRECT;
@@ -257,7 +302,7 @@ impl Analyzer<'_> {
         }
 
         // Indexing / slicing methods on slices, Vec, Array, Table, String, str.
-        if matches!(method, "get" | "get_mut" | "slice" | "split_at" | "swap" | "remove" | "insert")
+        if matches!(method, "get" | "get_mut" | "set" | "slice" | "split_at" | "swap" | "remove" | "insert")
             && matches!(
                 &base_ty,
                 Some(
@@ -273,7 +318,8 @@ impl Analyzer<'_> {
                 )
             )
         {
-            for (a, &t) in args.iter().zip(&arg_taints) {
+            let index_count = if matches!(method, "set" | "insert") { 1 } else { args.len() };
+            for (a, &t) in args.iter().zip(&arg_taints).take(index_count) {
                 if t.any() {
                     self.emit(SinkInfo {
                         code: "E0337",
@@ -284,7 +330,81 @@ impl Analyzer<'_> {
                     });
                 }
             }
+            if matches!(method, "set" | "insert") {
+                if let (Some(root), Some(&vt)) = (place_root_local(base), arg_taints.get(1)) {
+                    if vt.any() {
+                        let fe = self.field_taint.entry((root, "[]".to_owned())).or_default();
+                        *fe = fe.join(vt);
+                        let le = self.locals.entry(root).or_default();
+                        *le = le.join(Taint::CONTAINS);
+                    }
+                }
+            }
             return base_taint;
+        }
+
+        // Mutating collection methods propagate element taint into `(root, "[]")` and aggregate `CONTAINS`.
+        if matches!(
+            method,
+            "push" | "push_back" | "push_front" | "fill" | "extend" | "extend_from_slice" | "append" | "resize"
+        ) && matches!(
+            &base_ty,
+            Some(Ty::VecList(_) | Ty::Slice(_) | Ty::Array(_, _) | Ty::Table(_) | Ty::Columns(_))
+        ) {
+            let mut elem_t = Taint::PUBLIC;
+            for &t in &arg_taints {
+                elem_t = elem_t.join(t);
+            }
+            if let Some(root) = place_root_local(base) {
+                if elem_t.any() {
+                    let fe = self.field_taint.entry((root, "[]".to_owned())).or_default();
+                    *fe = fe.join(elem_t);
+                    let le = self.locals.entry(root).or_default();
+                    *le = le.join(Taint::CONTAINS);
+                }
+            }
+            return Taint::PUBLIC;
+        }
+
+        // Option / Result methods that branch on the discriminant of a directly tainted value.
+        if matches!(&base_ty, Some(Ty::Option(_) | Ty::Result(_, _)))
+            && matches!(
+                method,
+                "unwrap"
+                    | "expect"
+                    | "unwrap_or"
+                    | "unwrap_or_else"
+                    | "unwrap_or_default"
+                    | "is_some"
+                    | "is_none"
+                    | "is_ok"
+                    | "is_err"
+                    | "ok"
+                    | "err"
+                    | "map"
+                    | "and_then"
+                    | "or_else"
+                    | "filter"
+                    | "flatten"
+                    | "transpose"
+            )
+        {
+            if base_taint.direct {
+                self.emit(SinkInfo {
+                    code: "E0336",
+                    message: format!(
+                        "method `.{method}` branches on a secret `Option`/`Result` value"
+                    ),
+                    label: "secret-dependent branch via Option/Result method",
+                    help: "handle secret presence/results with branchless masking instead of `.unwrap*`/`.is_*`/combinators",
+                    span: call_span,
+                });
+            }
+            let mut out = base_taint;
+            for &t in &arg_taints {
+                out = out.join(t);
+            }
+            return out;
         }
 
         // Early-exit comparison/search methods.
@@ -391,7 +511,7 @@ impl Analyzer<'_> {
             if matches!(&base_ty, Some(Ty::Array(_, _))) {
                 return Taint::PUBLIC;
             }
-            if matches!(&base_ty, Some(Ty::Slice(_))) && !base_taint.direct {
+            if matches!(&base_ty, Some(Ty::Slice(_) | Ty::VecList(_))) && !base_taint.direct {
                 return Taint::PUBLIC;
             }
         }
@@ -402,6 +522,27 @@ impl Analyzer<'_> {
             out = out.join(t);
         }
         out
+    }
+
+    fn eval_declassify_ciphertext(&mut self, call_span: Span, args: &[HirCallArg]) -> Taint {
+        if self.branch_depth > 0 {
+            self.emit(SinkInfo {
+                code: "E0336",
+                message: "cannot call `Secret.declassify_ciphertext` inside a conditional branch or loop".to_owned(),
+                label: "conditional declassification is forbidden",
+                help: "call `Secret.declassify_ciphertext` unconditionally on the completed ciphertext buffer",
+                span: call_span,
+            });
+            return Taint::PUBLIC;
+        }
+        if let Some(a) = args.first() {
+            let _ = self.eval_expr(&a.value);
+            if let Some(root) = place_root_local(&a.value) {
+                self.locals.remove(&root);
+                self.field_taint.retain(|(loc, _), _| *loc != root);
+            }
+        }
+        Taint::PUBLIC
     }
 
     fn apply_summary(
@@ -416,7 +557,10 @@ impl Analyzer<'_> {
         for (i, (a, &at)) in args.iter().zip(arg_taints).enumerate() {
             if at.any() {
                 let use_elem = !at.direct
-                    && matches!(self.expr_ty(a.value.id), Some(Ty::Slice(_) | Ty::Array(_, _)));
+                    && matches!(
+                        self.expr_ty(a.value.id),
+                        Some(Ty::Slice(_) | Ty::Array(_, _) | Ty::VecList(_))
+                    );
                 let sinks = if use_elem {
                     summary.param_elem_sinks.get(i)
                 } else {
@@ -427,7 +571,11 @@ impl Analyzer<'_> {
                         self.emit_call_sink(call_span, a.span, callee, sink);
                     }
                 }
-                if summary.param_to_ret.get(i).copied().unwrap_or(false) {
+                if use_elem {
+                    if let Some(&er) = summary.param_elem_ret.get(i) {
+                        out = out.join(er);
+                    }
+                } else if summary.param_to_ret.get(i).copied().unwrap_or(false) {
                     out = out.join(at);
                 }
             }
@@ -438,7 +586,7 @@ impl Analyzer<'_> {
             let Some(dst_loc) = place_root_local(&dst_arg.value) else { continue };
             let is_buf_slice = matches!(
                 self.expr_ty(dst_arg.value.id),
-                Some(Ty::Slice(_) | Ty::Array(_, _))
+                Some(Ty::Slice(_) | Ty::Array(_, _) | Ty::VecList(_))
             );
             for (src_j, &flows) in row.iter().enumerate() {
                 if flows {
@@ -484,7 +632,8 @@ impl Analyzer<'_> {
                 } else {
                     args.get(i).and_then(|a| self.expr_ty(a.value.id))
                 };
-                let use_elem = !at.direct && matches!(arg_ty, Some(Ty::Slice(_) | Ty::Array(_, _)));
+                let use_elem = !at.direct
+                    && matches!(arg_ty, Some(Ty::Slice(_) | Ty::Array(_, _) | Ty::VecList(_)));
                 let sinks = if use_elem {
                     summary.param_elem_sinks.get(i)
                 } else {
@@ -495,7 +644,11 @@ impl Analyzer<'_> {
                         self.emit_call_sink(call_span, aspan, callee, sink);
                     }
                 }
-                if summary.param_to_ret.get(i).copied().unwrap_or(false) {
+                if use_elem {
+                    if let Some(&er) = summary.param_elem_ret.get(i) {
+                        out = out.join(er);
+                    }
+                } else if summary.param_to_ret.get(i).copied().unwrap_or(false) {
                     out = out.join(at);
                 }
             }
@@ -513,12 +666,25 @@ impl Analyzer<'_> {
             let Some(dst_loc) = dst_expr.and_then(place_root_local) else {
                 continue;
             };
+            let is_buf_slice = dst_expr.is_some_and(|e| {
+                matches!(
+                    self.expr_ty(e.id),
+                    Some(Ty::Slice(_) | Ty::Array(_, _) | Ty::VecList(_))
+                )
+            });
             for (src_j, &flows) in row.iter().enumerate() {
                 if flows {
                     if let Some(&(_, src_t)) = full_args.get(src_j) {
                         if src_t.any() {
-                            let entry = self.locals.entry(dst_loc).or_default();
-                            *entry = entry.join(src_t);
+                            if is_buf_slice {
+                                let fe = self.field_taint.entry((dst_loc, "[]".to_owned())).or_default();
+                                *fe = fe.join(src_t);
+                                let entry = self.locals.entry(dst_loc).or_default();
+                                *entry = entry.join(Taint::CONTAINS);
+                            } else {
+                                let entry = self.locals.entry(dst_loc).or_default();
+                                *entry = entry.join(src_t);
+                            }
                         }
                     }
                 }

@@ -337,6 +337,19 @@ impl<'a> MirLowerCtx<'a> {
                 self.module.contains_secrets = true;
                 Some(self.lower_expr(bc, &args[0].value))
             }
+            (Ty::TypeRef(inner), "declassify_ct_bit")
+                if matches!(inner.as_ref(), Ty::Secret(_)) && args.len() == 1 =>
+            {
+                self.module.contains_secrets = true;
+                Some(self.lower_expr(bc, &args[0].value))
+            }
+            (Ty::TypeRef(inner), "declassify_ciphertext")
+                if matches!(inner.as_ref(), Ty::Secret(_)) && args.len() == 1 =>
+            {
+                self.module.contains_secrets = true;
+                let _ = self.lower_expr(bc, &args[0].value);
+                Some(Operand::Const(ConstValue::Unit))
+            }
             (Ty::Secret(_), "expose_secret") if args.is_empty() => {
                 self.module.contains_secrets = true;
                 Some(self.lower_expr(bc, base))

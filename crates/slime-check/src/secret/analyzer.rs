@@ -35,10 +35,90 @@ pub(super) struct Analyzer<'a> {
     pub(super) ret_taint: Taint,
     pub(super) param_sinks_hit: Vec<SinkInfo>,
     pub(super) active_param: Option<usize>,
+    pub(super) branch_depth: u32,
     pub(super) enclosing_fn_name: &'a str,
 }
 
 impl<'a> Analyzer<'a> {
+    pub(super) fn copy_fields_from(&mut self, src: LocalId, dst: LocalId) {
+        if src == dst {
+            return;
+        }
+        let entries: Vec<(String, Taint)> = self
+            .field_taint
+            .iter()
+            .filter(|((loc, _), t)| *loc == src && t.any())
+            .map(|((_, field), &t)| (field.clone(), t))
+            .collect();
+        for (field, t) in entries {
+            let entry = self.field_taint.entry((dst, field)).or_default();
+            *entry = entry.join(t);
+        }
+    }
+
+    pub(super) fn copy_elem_taint_from(&mut self, src: LocalId, dst: LocalId) {
+        if src == dst {
+            return;
+        }
+        if let Some(&t) = self.field_taint.get(&(src, "[]".to_owned())) {
+            if t.any() {
+                let entry = self.field_taint.entry((dst, "[]".to_owned())).or_default();
+                *entry = entry.join(t);
+            }
+        }
+    }
+
+    pub(super) fn propagate_container_fields(&mut self, dst: LocalId, init: &HirExpr) {
+        if let Some((src, None)) = place_root_and_field(init) {
+            self.copy_fields_from(src, dst);
+            return;
+        }
+        match &init.kind {
+            HirExprKind::Index { base, index }
+                if matches!(&index.kind, HirExprKind::Range { .. }) =>
+            {
+                if let Some(src) = place_root_local(base) {
+                    self.copy_elem_taint_from(src, dst);
+                }
+            }
+            HirExprKind::MethodCall { base, method, .. }
+                if matches!(
+                    method.as_str(),
+                    "as_slice" | "as_mut_slice" | "slice" | "clone" | "to_vec" | "split_at"
+                ) =>
+            {
+                if let Some(src) = place_root_local(base) {
+                    self.copy_elem_taint_from(src, dst);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn restore_after_closure(
+        &mut self,
+        saved_locals: HashMap<LocalId, Taint>,
+        saved_fields: HashMap<(LocalId, String), Taint>,
+        saved_types: HashMap<LocalId, Ty>,
+    ) {
+        let mut merged_locals = saved_locals;
+        for (loc, t) in std::mem::take(&mut self.locals) {
+            if saved_types.contains_key(&loc) && t.any() {
+                let entry = merged_locals.entry(loc).or_default();
+                *entry = entry.join(t);
+            }
+        }
+        let mut merged_fields = saved_fields;
+        for ((loc, field), t) in std::mem::take(&mut self.field_taint) {
+            if saved_types.contains_key(&loc) && t.any() {
+                let entry = merged_fields.entry((loc, field)).or_default();
+                *entry = entry.join(t);
+            }
+        }
+        self.locals = merged_locals;
+        self.field_taint = merged_fields;
+        self.local_types = saved_types;
+    }
     pub(super) fn expr_ty(&self, id: HirId) -> Option<&Ty> {
         self.expr_types.get(&id)
     }
@@ -97,12 +177,13 @@ impl<'a> Analyzer<'a> {
     pub(super) fn eval_block_fixed(&mut self, block: &HirBlock) -> Taint {
         for _ in 0..8 {
             let before = self.locals.clone();
+            let before_fields = self.field_taint.clone();
             let before_ret = self.ret_taint;
             // Suppress diagnostics during non-final convergence passes; emit only once stable.
             let saved_diags = self.diagnostics.take();
             let _ = self.eval_block(block);
             self.diagnostics = saved_diags;
-            if self.locals == before && self.ret_taint == before_ret {
+            if self.locals == before && self.field_taint == before_fields && self.ret_taint == before_ret {
                 break;
             }
         }
@@ -139,6 +220,8 @@ impl<'a> Analyzer<'a> {
                     }
                     let saved_locals = self.locals.clone();
                     let saved_fields = self.field_taint.clone();
+                    let saved_types = self.local_types.clone();
+                    self.branch_depth += 1;
                     for (_, p, pty) in params {
                         if let Some(ht) = pty {
                             let resolved = resolve_hir_type(self.hir, ht);
@@ -146,8 +229,8 @@ impl<'a> Analyzer<'a> {
                         }
                     }
                     let _ = self.eval_expr(body);
-                    self.locals = saved_locals;
-                    self.field_taint = saved_fields;
+                    self.branch_depth -= 1;
+                    self.restore_after_closure(saved_locals, saved_fields, saved_types);
                     return;
                 }
                 let mut init_taint = self.eval_expr(init);
@@ -162,6 +245,9 @@ impl<'a> Analyzer<'a> {
                 {
                     self.local_types.insert(*local, et.clone());
                 }
+                if let HirPatternKind::Binding { local, .. } = &pattern.kind {
+                    self.propagate_container_fields(*local, init);
+                }
                 self.bind_pattern(pattern, init_taint);
                 if let Some(eb) = else_branch {
                     if init_taint.direct {
@@ -173,7 +259,9 @@ impl<'a> Analyzer<'a> {
                             span: init.span,
                         });
                     }
+                    self.branch_depth += 1;
                     let _ = self.eval_block(eb);
+                    self.branch_depth -= 1;
                 }
             }
             HirStmtKind::Assign { target, op, value } => {
@@ -213,6 +301,9 @@ impl<'a> Analyzer<'a> {
                             let entry = self.locals.entry(root).or_default();
                             *entry = entry.join(Taint::CONTAINS);
                         } else {
+                            if matches!(op, AssignOp::Assign) {
+                                self.propagate_container_fields(root, value);
+                            }
                             let entry = self.locals.entry(root).or_default();
                             *entry = entry.join(combined);
                         }
@@ -234,6 +325,7 @@ impl<'a> Analyzer<'a> {
             HirPatternKind::Binding {
                 local, subpattern, ..
             } => {
+                self.local_types.entry(*local).or_insert(Ty::Error);
                 if taint.any() {
                     let entry = self.locals.entry(*local).or_default();
                     *entry = entry.join(taint);
@@ -597,11 +689,13 @@ impl<'a> Analyzer<'a> {
                         span: cond.span,
                     });
                 }
+                self.branch_depth += 1;
                 let tt = self.eval_block(then_branch);
                 let et = else_branch
                     .as_ref()
                     .map(|e| self.eval_expr(e))
                     .unwrap_or(Taint::PUBLIC);
+                self.branch_depth -= 1;
                 tt.join(et)
             }
             HirExprKind::Match { scrutinee, arms } => {
@@ -616,9 +710,11 @@ impl<'a> Analyzer<'a> {
                     });
                 }
                 let mut out = Taint::PUBLIC;
+                self.branch_depth += 1;
                 for arm in arms {
                     out = out.join(self.eval_match_arm(arm, st));
                 }
+                self.branch_depth -= 1;
                 out
             }
             HirExprKind::For {
@@ -642,7 +738,10 @@ impl<'a> Analyzer<'a> {
                 for (_, p) in binders {
                     self.bind_pattern(p, binder_taint);
                 }
-                self.eval_block(body)
+                self.branch_depth += 1;
+                let bt = self.eval_block(body);
+                self.branch_depth -= 1;
+                bt
             }
             HirExprKind::While { cond, body, .. } => {
                 let ct = self.eval_expr(cond);
@@ -655,9 +754,17 @@ impl<'a> Analyzer<'a> {
                         span: cond.span,
                     });
                 }
-                self.eval_block(body)
+                self.branch_depth += 1;
+                let bt = self.eval_block(body);
+                self.branch_depth -= 1;
+                bt
             }
-            HirExprKind::Loop { body, .. } => self.eval_block(body),
+            HirExprKind::Loop { body, .. } => {
+                self.branch_depth += 1;
+                let bt = self.eval_block(body);
+                self.branch_depth -= 1;
+                bt
+            }
             HirExprKind::Break { value, .. } => value
                 .as_ref()
                 .map(|v| self.eval_expr(v))
@@ -688,7 +795,10 @@ impl<'a> Analyzer<'a> {
                 Taint::PUBLIC
             }
             HirExprKind::Closure { params, body, .. } => {
-                let saved = self.locals.clone();
+                let saved_locals = self.locals.clone();
+                let saved_fields = self.field_taint.clone();
+                let saved_types = self.local_types.clone();
+                self.branch_depth += 1;
                 for (_, p, pty) in params {
                     if let Some(ht) = pty {
                         let resolved = resolve_hir_type(self.hir, ht);
@@ -696,7 +806,8 @@ impl<'a> Analyzer<'a> {
                     }
                 }
                 let t = self.eval_expr(body);
-                self.locals = saved;
+                self.branch_depth -= 1;
+                self.restore_after_closure(saved_locals, saved_fields, saved_types);
                 t
             }
             HirExprKind::Provide { providers, body } => {
@@ -706,12 +817,13 @@ impl<'a> Analyzer<'a> {
                 self.eval_block(body)
             }
             HirExprKind::FormatString { parts } => {
+                let mut t = Taint::PUBLIC;
                 for part in parts {
                     if let HirFormatPart::Expr { expr: inner, .. } = part {
-                        let _ = self.eval_expr(inner);
+                        t = t.join(self.eval_expr(inner));
                     }
                 }
-                Taint::PUBLIC
+                t
             }
             HirExprKind::ComptimeFor { body, .. } => self.eval_block(body),
             HirExprKind::Call { callee, args, .. } => self.eval_call(expr.span, callee, args),

@@ -43,30 +43,41 @@ parameters, caller-selected tag truncation, and early-exit equality.
 
 ## 4. Known Limitations & Audit Focus Areas
 
-1. **Pure Slime declassification seam**: `crates/slime-check/src/secret/` enforces
-   strict zero-bypass rules (`E0335`–`E0338`) without name-based or path-based
-   escapes. Adding a dedicated language-level `@declassify` / `Secret.declassify_ct_bit`
-   primitive awaits `slime-hir`/`slime-lower` availability (currently owned by `L08`).
-   Until then, `Key32`/`SecretKey32` wrap `Secret<[u8; 32]>` and expose `*_ct`
-   branchless bit-returning APIs alongside `*_raw` byte-slice APIs used by KAT suites.
-2. **Zero-on-drop lowering**: `Secret<T>` zeroization on scope exit in MIR/LLVM
-   is not yet implemented; native callers must invoke `slime_crypto_zero`.
-3. **Pure Slime `ct_zero_bytes`**: LLVM dead-store elimination may remove a pure
+1. **Pure Slime declassification boundary**: `crates/slime-check/src/secret/`
+   enforces strict zero-bypass rules (`E0335`–`E0338`) without name-based or
+   path-based escapes. Two typed, greppable explicit boundary methods exist on
+   `Secret`: `Secret.declassify_ct_bit(bit: u8) -> u8` (for 1-bit constant-time
+   verification verdicts) and `Secret.declassify_ciphertext(buf: [u8]) -> ()`
+   (allowed only at top-level unconditional control flow, `branch_depth == 0`).
+   `std/crypto/src/lib.slime` invokes them at exactly 3 audited sites:
+   `hmac_sha256_verify_ct`, `aead_open_ct` (verdict bit only; plaintext `out_pt`
+   stays tainted), and `aead_seal_into` (completed ciphertext `out`).
+2. **Non-`@copy` `NonceGen` and `SMALL_ORDER[10]` parity**: `NonceGen` is
+   non-`@copy` to prevent accidental counter duplication by value copy, and
+   both `slime_crypto_openssl.c` and `std/crypto/src/lib.slime` explicitly
+   reject the same 10 small-order/sign-malleable encodings with `y < p`
+   (including order-8 `26e8..05` / `26e8..85` and order-2 `-0` `ec..ff`) plus
+   all `y >= p`.
+3. **Zero-on-drop lowering & `slime-replay` `Secret`**: `Secret<T>` zeroization
+   on scope exit in MIR/LLVM is not yet implemented; native callers must invoke
+   `slime_crypto_zero`. Separately, `crates/slime-replay/src/secret.rs:7` derives
+   `PartialEq, Eq` and lacks zeroize-on-drop (tracked as follow-up for `W06`).
+4. **Pure Slime `ct_zero_bytes`**: LLVM dead-store elimination may remove a pure
    Slime zeroing loop when the buffer is dead afterward; native code must call
    `slime_crypto_zero` (`OPENSSL_cleanse`).
-4. **Pure Slime `ed_unpack_neg` / `ed25519_verify`**: Public-key verification
+5. **Pure Slime `ed_unpack_neg` / `ed25519_verify`**: Public-key verification
    operates on public inputs (`pk`, `msg`, `sig`) and uses early returns on invalid
    encodings; signing (`ed25519_sign`) and X25519 (`x25519_public_key`) are branchless.
-5. **Variable-length inputs**: `ct_eq_bytes` leaks whether `a.len() == b.len()`,
+6. **Variable-length inputs**: `ct_eq_bytes` leaks whether `a.len() == b.len()`,
    and `hmac_sha256`/`aead_*`/`sha*` leak message/AAD length (standard).
-6. **Hardware/OS coverage**: Local timing runs cover macOS ARM64 (Apple M5 Max)
+7. **Hardware/OS coverage**: Local timing runs cover macOS ARM64 (Apple M5 Max)
    and Linux x86-64 (`boat.dev`). Windows x86-64, Linux ARM64, macOS x86-64,
    Cortex-M, RISC-V, and Wasm JIT timing runs remain for dedicated hardware.
-7. **Microarchitectural noise & higher-order dudect**: Current harness checks
+8. **Microarchitectural noise & higher-order dudect**: Current harness checks
    1st-order cropped Welch's t-test (`|t| < 4.5`) on 1M samples; an outside audit
    should extend to power/EM, cache-line, speculative-execution, and higher-order
    statistical testing plus full Wycheproof vector suites.
-8. **Side-channel resistance of `slime_crypto_openssl.c` `ed25519_verify` /
+9. **Side-channel resistance of `slime_crypto_openssl.c` `ed25519_verify` /
    `OPENSSL_cleanse` / OpenSSL internal heap allocations**: `EVP_MAC_fetch` and
    `EVP_KDF_fetch` allocate per call inside OpenSSL; audit should check whether
    long-running services should cache immutable `EVP_MAC`/`EVP_KDF` handles.

@@ -495,3 +495,212 @@ pub fn f(s: Secret<u8>) -> u8 {
         "capability Record { fn emit(k: Key32) }\nstruct Key32 { raw: Secret<[u8; 32]> }\npub fn f(k: Key32) uses { Record } { Record.emit(k) }",
     );
 }
+
+#[test]
+fn d05_round2_soundness_and_declassify_regressions() {
+    // Defect #6: FormatString preserves taint and Console.eprintln rejects exposed secrets.
+    assert_has_code(
+        "format_string_record",
+        "E0338",
+        r#"
+capability Record { fn emit(s: str) }
+pub fn f(s: Secret<i32>) uses { Record } {
+    let raw = s.expose_secret()
+    let msg = "tok={raw}"
+    Record.emit(msg)
+}
+"#,
+    );
+    assert_has_code(
+        "format_string_eq",
+        "E0335",
+        r#"
+pub fn f(s: Secret<i32>) -> bool {
+    let raw = s.expose_secret()
+    let msg = "tok={raw}"
+    msg == "tok=42"
+}
+"#,
+    );
+    assert_has_code(
+        "console_eprintln_exposed",
+        "E0338",
+        "pub fn f(s: Secret<str>) uses { Console } { Console.eprintln(s.expose_secret()) }",
+    );
+
+    // Defect #7: Struct copy preserves field_taint.
+    assert_has_code(
+        "struct_copy_field_eq",
+        "E0335",
+        r#"
+struct Packet { a: u8, b: usize }
+pub fn f(s: Secret<u8>) -> bool {
+    let mut p = Packet { a: 0u8, b: 4usize }
+    p.a = s.expose_secret()
+    let q = p
+    q.a == 0u8
+}
+"#,
+    );
+    assert_ok(
+        r#"
+struct Packet { a: u8, b: usize }
+pub fn f(s: Secret<u8>) -> usize {
+    let mut p = Packet { a: 0u8, b: 4usize }
+    p.a = s.expose_secret()
+    let q = p
+    if q.b == 4usize { q.b } else { 0usize }
+}
+"#,
+    );
+
+    // Defect #8: Array copy and slice range preserve DIRECT element taint.
+    assert_has_code(
+        "array_copy_div",
+        "E0336",
+        r#"
+pub fn f(s: Secret<u32>) -> u32 {
+    let mut a: [u32; 4] = [1u32; 4]
+    a[0usize] = s.expose_secret()
+    let b = a
+    100u32 / b[0usize]
+}
+"#,
+    );
+    assert_has_code(
+        "slice_range_div",
+        "E0336",
+        r#"
+pub fn f(s: Secret<u32>) -> u32 {
+    let mut a: [u32; 4] = [1u32; 4]
+    a[0usize] = s.expose_secret()
+    let sl = a[0usize..2usize]
+    100u32 / sl[0usize]
+}
+"#,
+    );
+
+    // Defect #9: Interprocedural slice element return preserves DIRECT taint.
+    assert_has_code(
+        "interproc_slice_elem_ret_div",
+        "E0336",
+        r#"
+fn first_u32(xs: [u32]) -> u32 { xs[0usize] }
+pub fn f(s: Secret<u32>) -> u32 {
+    let mut a: [u32; 4] = [1u32; 4]
+    a[0usize] = s.expose_secret()
+    100u32 / first_u32(a.as_slice())
+}
+"#,
+    );
+
+    // Defect #10: Vec.push propagates element taint into index reads and Record.emit.
+    assert_has_code(
+        "vec_push_eq",
+        "E0335",
+        r#"
+pub fn f(s: Secret<u8>) -> bool {
+    let mut v: Vec<u8> = Vec.new()
+    v.push(s.expose_secret())
+    v[0usize] == 0x42u8
+}
+"#,
+    );
+    assert_has_code(
+        "vec_push_branch",
+        "E0336",
+        r#"
+pub fn f(s: Secret<bool>) -> i32 {
+    let mut v: Vec<bool> = Vec.new()
+    v.push(s.expose_secret())
+    if v[0usize] { 1i32 } else { 0i32 }
+}
+"#,
+    );
+    assert_has_code(
+        "vec_push_record",
+        "E0338",
+        r#"
+capability Record { fn emit(v: Vec<u8>) }
+pub fn f(s: Secret<u8>) uses { Record } {
+    let mut v: Vec<u8> = Vec.new()
+    v.push(s.expose_secret())
+    Record.emit(v)
+}
+"#,
+    );
+
+    // Defect #11: Closure mutating captured local propagates taint back to caller.
+    assert_has_code(
+        "closure_mut_capture_eq",
+        "E0335",
+        r#"
+pub fn f(s: Secret<u8>) -> bool {
+    let mut out = 0u8
+    let mut cl = || { out = s.expose_secret() }
+    cl()
+    out == 7u8
+}
+"#,
+    );
+
+    // Defect #12: Option/Result branching methods on directly tainted values are refused.
+    assert_has_code(
+        "option_unwrap_or_secret",
+        "E0336",
+        "pub fn f(s: Secret<Option<i32>>) -> i32 { s.expose_secret().unwrap_or(0i32) }",
+    );
+    assert_has_code(
+        "option_is_some_secret",
+        "E0336",
+        "pub fn f(s: Secret<Option<i32>>) -> bool { s.expose_secret().is_some() }",
+    );
+
+    // Defect #13: Bodyless extern "c" functions refuse secret arguments.
+    assert_has_code(
+        "extern_c_secret_arg",
+        "E0336",
+        r#"
+extern "c" fn sink_secret(x: u64)
+pub fn f(s: Secret<u64>) {
+    sink_secret(s.expose_secret())
+}
+"#,
+    );
+
+    // Defect #14: Explicit Secret.declassify_ct_bit / Secret.declassify_ciphertext seam.
+    assert_ok(
+        r#"
+struct Key32 { raw: Secret<[u8; 32]> }
+fn seal_ct(key: Key32, mut out: [u8]) -> usize {
+    out[0usize] = key.raw.expose_secret()[0usize] ^ 0x5au8
+    Secret.declassify_ciphertext(out)
+    1usize
+}
+fn verify_ct(key: Key32, b: u8) -> u8 {
+    let eq = 1u8 ^ ((key.raw.expose_secret()[0usize] ^ b) & 1u8)
+    Secret.declassify_ct_bit(eq)
+}
+pub fn f(mut file: File, key: Key32) -> i32 uses { Fs } {
+    let mut ct: [u8; 4] = [0u8; 4]
+    let _ = seal_ct(key, mut ct[0usize..4usize])
+    let _ = file.write(ct.as_slice())
+    let ok = verify_ct(key, 0u8)
+    if ok == 1u8 { 1i32 } else { 0i32 }
+}
+"#,
+    );
+    assert_has_code(
+        "conditional_declassify_refused",
+        "E0336",
+        r#"
+pub fn f(flag: bool, s: Secret<u8>) {
+    let mut out: [u8; 4] = [0u8; 4]
+    out[0usize] = s.expose_secret()
+    if flag {
+        Secret.declassify_ciphertext(out.as_slice())
+    }
+}
+"#,
+    );
+}

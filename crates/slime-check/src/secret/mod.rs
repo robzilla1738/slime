@@ -50,8 +50,10 @@ pub(super) struct FnSummary {
     pub(super) returns_taint: Taint,
     /// `param_sinks[i]` records distinct secret-sensitive sink codes reached by parameter `i`.
     pub(super) param_sinks: Vec<Vec<SinkInfo>>,
-    /// `param_elem_sinks[i]` records sinks reached when only elements of a slice/array parameter are secret.
+    /// `param_elem_sinks[i]` records sinks reached when only elements of a slice/array/vec parameter are secret.
     pub(super) param_elem_sinks: Vec<Vec<SinkInfo>>,
+    /// `param_elem_ret[i]` records return taint when only elements of a slice/array/vec parameter are secret.
+    pub(super) param_elem_ret: Vec<Taint>,
     /// `param_to_mut[i][j]` is true when taint on parameter `j` flows into `mut` parameter `i`.
     pub(super) param_to_mut: Vec<Vec<bool>>,
 }
@@ -63,6 +65,7 @@ impl FnSummary {
             returns_taint: Taint::PUBLIC,
             param_sinks: vec![Vec::new(); arity],
             param_elem_sinks: vec![Vec::new(); arity],
+            param_elem_ret: vec![Taint::PUBLIC; arity],
             param_to_mut: vec![vec![false; arity]; arity],
         }
     }
@@ -96,6 +99,13 @@ impl FnSummary {
                     dst.push(sink.clone());
                     changed = true;
                 }
+            }
+        }
+        for (dst, src) in self.param_elem_ret.iter_mut().zip(&other.param_elem_ret) {
+            let joined = dst.join(*src);
+            if joined != *dst {
+                *dst = joined;
+                changed = true;
             }
         }
         for (dst_row, src_row) in self.param_to_mut.iter_mut().zip(&other.param_to_mut) {
@@ -286,6 +296,7 @@ pub(crate) fn check_module_secrets(hir: &HirModule, result: &mut CheckResult) {
                     ret_taint: Taint::PUBLIC,
                     param_sinks_hit: Vec::new(),
                     active_param: None,
+                    branch_depth: 0,
                     enclosing_fn_name: f.name.as_str(),
                 };
                 let pub_out = pub_analyzer.eval_block_fixed(body).join(pub_analyzer.ret_taint);
@@ -313,6 +324,7 @@ pub(crate) fn check_module_secrets(hir: &HirModule, result: &mut CheckResult) {
                     ret_taint: Taint::PUBLIC,
                     param_sinks_hit: Vec::new(),
                     active_param: Some(idx),
+                    branch_depth: 0,
                     enclosing_fn_name: f.name.as_str(),
                 };
                 let tail = analyzer.eval_block_fixed(body);
@@ -330,7 +342,7 @@ pub(crate) fn check_module_secrets(hir: &HirModule, result: &mut CheckResult) {
                 }
                 if matches!(
                     base_local_types.get(&param.local),
-                    Some(Ty::Slice(_) | Ty::Array(_, _))
+                    Some(Ty::Slice(_) | Ty::Array(_, _) | Ty::VecList(_))
                 ) {
                     let mut elocals = HashMap::new();
                     elocals.insert(param.local, Taint::CONTAINS);
@@ -349,9 +361,15 @@ pub(crate) fn check_module_secrets(hir: &HirModule, result: &mut CheckResult) {
                         ret_taint: Taint::PUBLIC,
                         param_sinks_hit: Vec::new(),
                         active_param: Some(idx),
+                        branch_depth: 0,
                         enclosing_fn_name: f.name.as_str(),
                     };
-                    let _ = ean.eval_block_fixed(body);
+                    let eret = ean.eval_block_fixed(body).join(ean.ret_taint);
+                    let joined_eret = next.param_elem_ret[idx].join(eret);
+                    if joined_eret != next.param_elem_ret[idx] {
+                        next.param_elem_ret[idx] = joined_eret;
+                        any_changed = true;
+                    }
                     for sink in ean.param_sinks_hit {
                         if !next.param_elem_sinks[idx].iter().any(|s| s.code == sink.code)
                             && next.param_elem_sinks[idx].len() < 4
@@ -410,6 +428,7 @@ pub(crate) fn check_module_secrets(hir: &HirModule, result: &mut CheckResult) {
             ret_taint: Taint::PUBLIC,
             param_sinks_hit: Vec::new(),
             active_param: None,
+            branch_depth: 0,
             enclosing_fn_name: f.name.as_str(),
         };
         let _ = analyzer.eval_block_fixed(body);
@@ -430,6 +449,7 @@ pub(crate) fn check_module_secrets(hir: &HirModule, result: &mut CheckResult) {
             ret_taint: Taint::PUBLIC,
             param_sinks_hit: Vec::new(),
             active_param: None,
+            branch_depth: 0,
             enclosing_fn_name: t.name.as_str(),
         };
         let _ = analyzer.eval_block_fixed(&t.body);
@@ -483,6 +503,7 @@ pub(super) fn is_recording_or_io_cap(name: &str) -> bool {
         "Record"
             | "Trace"
             | "Log"
+            | "Console"
             | "Replay"
             | "Store"
             | "Audit"
