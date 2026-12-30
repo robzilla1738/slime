@@ -426,7 +426,7 @@
    "agent": "d03-builder",
    "branch": "v0.1.0/work/D03-loops-and-closures-that-go-anywhere",
    "since": "2026-12-30T10:00:16Z",
-   "until": "2026-12-30T23:30:16Z",
+   "until": "2026-12-30T23:31:20Z",
    "writes": [
     "crates/slime-check/examples/conformance_receivers.rs",
     "crates/slime-check/src/calls/methods.rs",
@@ -460,6 +460,7 @@
     "crates/slime-check/src/views/return_loans.rs",
     "crates/slime-check/src/views/storage.rs",
     "crates/slime-check/src/views/walk.rs",
+    "crates/slime-check/tests/d03_proof.rs",
     "crates/slime-cli/src/upgrade.rs",
     "crates/slime-cranelift/src/calls/intrinsics.rs",
     "crates/slime-cranelift/src/calls/rt.rs",
@@ -496,6 +497,9 @@
     "crates/slime-lower/src/patterns/control.rs",
     "crates/slime-lower/src/sort.rs",
     "crates/slime-lower/src/t10.rs",
+    "crates/slime-lower/tests/d03_full_parity.rs",
+    "crates/slime-lower/tests/d03_iter_fusion_40.rs",
+    "crates/slime-lower/tests/d03_proof.rs",
     "crates/slime-pkg/src/trust.rs",
     "crates/slime-syntax/src/ast.rs",
     "crates/slime-syntax/src/format/ty.rs",
@@ -507,6 +511,7 @@
     "crates/slime-syntax/src/lexer.rs",
     "crates/slime-syntax/src/parser.rs",
     "crates/slime-syntax/src/token.rs",
+    "crates/slime-syntax/tests/d03_labels_yield.rs",
     "crates/slime-vm/src/calls/intrinsics.rs",
     "crates/slime-vm/src/calls/shared.rs"
    ]
