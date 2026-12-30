@@ -936,7 +936,12 @@ fn type_is_ffi_direct(module: &ExportModule, ty: &AbiType) -> bool {
         | AbiType::Result { .. }
         | AbiType::Str
         | AbiType::Slice { .. }
-        | AbiType::Handle(_) => false,
+        | AbiType::Handle(_)
+        | AbiType::Callback { .. }
+        | AbiType::AsyncCompletion { .. }
+        | AbiType::CallerBuffer
+        | AbiType::OwnedBuffer
+        | AbiType::AbiError => false,
     }
 }
 
@@ -1040,6 +1045,11 @@ fn rs_type_name(module: &ExportModule, ty: &AbiType) -> String {
         AbiType::Result { ok, err } => {
             format!("Result<{}, {}>", rs_type_name(module, ok), rs_type_name(module, err))
         }
+        AbiType::Callback { .. }
+        | AbiType::AsyncCompletion { .. }
+        | AbiType::CallerBuffer
+        | AbiType::OwnedBuffer
+        | AbiType::AbiError => rs_ffi_type(module, ty),
     }
 }
 
@@ -1098,9 +1108,17 @@ fn rs_ffi_type_inner(module: &ExportModule, ty: &AbiType) -> String {
         AbiType::Str | AbiType::Slice { .. } => {
             format!("Slime{}", module.mangle_type_name(ty))
         }
-        AbiType::Array(_, _) | AbiType::Tuple(_) | AbiType::Option(_) | AbiType::Result { .. } => {
+        AbiType::Array(_, _)
+        | AbiType::Tuple(_)
+        | AbiType::Option(_)
+        | AbiType::Result { .. }
+        | AbiType::Callback { .. }
+        | AbiType::AsyncCompletion { .. } => {
             format!("Slime{}", module.mangle_type_name(ty))
         }
+        AbiType::CallerBuffer => "SlimeCallerBuffer".to_owned(),
+        AbiType::OwnedBuffer => "SlimeOwnedBuffer".to_owned(),
+        AbiType::AbiError => "SlimeAbiError".to_owned(),
     }
 }
 

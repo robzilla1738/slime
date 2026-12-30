@@ -104,15 +104,24 @@ class Types:
                 name = node.get("name")
                 if not name:
                     return
-                rid = None
-                is_enum = False
-                for child in node.get("inner", []) or []:
-                    if not isinstance(child, dict):
-                        continue
-                    if child.get("kind") == "RecordType":
-                        rid = child.get("decl", {}).get("id")
-                    elif child.get("kind") == "EnumType":
-                        is_enum = True
+                def unwrap_type(node_obj: dict) -> tuple[str | None, bool]:
+                    rid_inner = None
+                    enum_inner = False
+                    for child in node_obj.get("inner", []) or []:
+                        if not isinstance(child, dict):
+                            continue
+                        ck = child.get("kind")
+                        if ck == "RecordType":
+                            rid_inner = child.get("decl", {}).get("id")
+                        elif ck == "EnumType":
+                            enum_inner = True
+                        elif ck in ("ElaboratedType", "AttributedType", "ParenType"):
+                            sub_rid, sub_enum = unwrap_type(child)
+                            rid_inner = rid_inner or sub_rid
+                            enum_inner = enum_inner or sub_enum
+                    return rid_inner, enum_inner
+
+                rid, is_enum = unwrap_type(node)
                 self.typedefs[name] = {
                     "type": node.get("type", {}).get("qualType", ""),
                     "record_id": rid,
@@ -204,10 +213,6 @@ def _map_type(types: Types, qt: str, depth: int = 0) -> str:
         raise RuntimeError(f"type nesting too deep: {qt}")
     if re.search(r"\(\s*\*\s*\)", qt):
         return "Ptr<u8>"
-    if qt.startswith("const "):
-        qt = qt[6:].strip()
-    if qt.endswith(" const"):
-        qt = qt[:-6].strip()
     arr = re.match(r"^(.*)\[(\d+)\]$", qt)
     if arr:
         inner = _map_type(types, arr.group(1), depth + 1)
@@ -216,11 +221,18 @@ def _map_type(types: Types, qt: str, depth: int = 0) -> str:
         star = qt.rfind("*")
         pointee = qt[:star].strip()
         const = pointee.startswith("const ") or pointee.endswith(" const")
-        pointee = pointee.replace("const", "").strip().lstrip("*").strip()
+        if pointee.startswith("const "):
+            pointee = pointee[6:].strip()
+        if pointee.endswith(" const"):
+            pointee = pointee[:-6].strip()
         inner = _map_type(types, pointee, depth + 1)
         if inner == "()":
             inner = "u8"
         return f"{'Ptr' if const else 'MutPtr'}<{inner}>"
+    if qt.startswith("const "):
+        qt = qt[6:].strip()
+    if qt.endswith(" const"):
+        qt = qt[:-6].strip()
     qt = re.sub(r"^_Atomic\s*\((.*)\)$", r"\1", qt)
     qt = re.sub(r"\b(volatile|restrict|__restrict)\b", "", qt).strip()
     if qt in BUILTIN:
@@ -230,7 +242,7 @@ def _map_type(types: Types, qt: str, depth: int = 0) -> str:
         if m.group(1) == "enum":
             return "i32"
         for tn, td in types.typedefs.items():
-            if td.get("type") == qt and td.get("record_id") in types.records:
+            if td.get("type") == qt:
                 return tn
         return m.group(2)
     if qt in types.typedefs:
@@ -316,7 +328,7 @@ def generate(root: pathlib.Path, contract_path: pathlib.Path) -> tuple[str, str]
         if m:
             if m.group(1) == "struct":
                 for tn, td in types.typedefs.items():
-                    if td.get("type") == qt and td.get("record_id") in types.records:
+                    if td.get("type") == qt:
                         out.add(tn)
                         return
                 out.add(m.group(2))
@@ -380,6 +392,9 @@ def generate(root: pathlib.Path, contract_path: pathlib.Path) -> tuple[str, str]
     for name in sorted(needed):
         rec = _record_for_name(types, name)
         if rec is None:
+            if name in types.typedefs and not types.typedefs[name].get("enum"):
+                out.append(f"// opaque C struct {name}")
+                out.append(f"pub struct {name} {{}}")
             continue
         if name in by_value:
             out.append("@copy")
