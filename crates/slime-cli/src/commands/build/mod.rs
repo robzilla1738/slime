@@ -1330,9 +1330,11 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     &ir_for_link, &bin_out, &opts, Some(&harness), req.record, &pkg_links, &published,
                     units.as_ref().map(|u| u as &dyn NativeUnits),
                 ).map_err(|e| if pkg_links.is_empty() { e.to_string() } else { format!("native link failed:\n{e}") })?;
+                let record_active =
+                    req.record && slime_llvm::driver::ir_uses_recordable_effect(&ir_for_link);
                 if req.release
                     && !req.debug
-                    && !req.record
+                    && !record_active
                     && !req.no_strip
                     && !slime_llvm::driver::ir_referenced_symbols(&ir_for_link)
                         .contains("slime_cap_db_barrier")
