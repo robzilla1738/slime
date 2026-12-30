@@ -172,7 +172,7 @@ fn validate_for_site(
                 require_no_args(attr, diagnostics);
                 out.is_no_alloc = true;
             }
-            "real_time" => {
+            "real_time" | "realtime" => {
                 require_no_args(attr, diagnostics);
                 out.is_real_time = true;
                 out.is_no_alloc = true;
