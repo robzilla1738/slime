@@ -650,7 +650,25 @@ pub(crate) fn emit_module_inner(
     conc::emit_task_decls(&mut out, m, options.target);
     let workers = task_failure::Workers::emit(&mut out, m, options, &addr_taken_fns);
     conc::emit_conc_helpers(&mut out, m, options, &workers);
-    let module_facts = crate::facts::proved::analyze_module(m, options.target, &explicit_roots);
+    // Resolve extra external roots on the post-shake/post-opt module `m` so
+    // `FuncId`s are never stale after `tree_shake` remapping.
+    let mut extra_exports: Vec<slime_mir::FuncId> = options
+        .wasm_exports
+        .iter()
+        .chain(batches.iter().map(|b| &b.function))
+        .chain(options.export_aliases.iter().map(|(name, _)| name))
+        .filter_map(|name| m.func_by_name(name).map(|f| f.id))
+        .collect();
+    if let Some(ref adapter) = options.app_adapter {
+        for mir_name in adapter.required_mir_fns() {
+            if let Some(f) = m.func_by_name(mir_name) {
+                if !extra_exports.contains(&f.id) {
+                    extra_exports.push(f.id);
+                }
+            }
+        }
+    }
+    let module_facts = crate::facts::proved::analyze_module(m, options.target, &extra_exports);
     let feat_attr = resolved_cpu.llvm_features_attr();
     let uwtable = if options.target == Target::Native && triple.contains("windows") {
         " uwtable(sync)"
