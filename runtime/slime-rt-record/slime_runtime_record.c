@@ -1095,7 +1095,7 @@ static rec_label_t s_public_labels[64];
 static rec_label_t s_public_labels_cold[64];
 
 static int parse_policy(const char *p) {
-    memset(s_public_labels, 0, sizeof(s_public_labels));
+    memset(s_public_labels, 0, sizeof(s_public_labels)); s_mm_backp = -1;
     enum { MODE, BYTES, EVENTS, RETAINED, UNRELATED, SHARE, ALLOW, TARGET, DENY, TIER, RINGB, SAMPLE, COMP, BACKP };
     static const char *const keys[] = {
         "mode", "max_bytes", "max_ring_events", "max_retained", "capture_unrelated",
@@ -1824,6 +1824,10 @@ static void mm_ring_write_rec(uint8_t tag, uint16_t kind, uint64_t fseq, uint64_
         s_mm_rp = s_mm_meta_n ? s_mm_meta[s_mm_meta_h].start : s_mm_wp + wskip; evicted = 1;
     }
     if (evicted) {
+        if (!s_mm_meta_n && wskip) {
+            if (wskip >= 4u) put_u32_le(s_mm_base + 256u + phys, UINT32_MAX); else memset(s_mm_base + 256u + phys, 0, (size_t)wskip);
+            s_mm_wp += wskip; wskip = 0u;
+        }
         s_mm_fseq = s_mm_meta_n ? s_mm_meta[s_mm_meta_h].fseq : 0u;
         atomic_thread_fence(memory_order_release); mm_write_hdr_raw(s_mm_base, s_mm_flags, ++s_mm_gen); (void)msync(s_mm_base, 256u, MS_SYNC);
     }

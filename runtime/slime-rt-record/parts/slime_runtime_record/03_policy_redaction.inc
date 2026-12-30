@@ -267,7 +267,7 @@ static rec_label_t s_public_labels[64];
 static rec_label_t s_public_labels_cold[64];
 
 static int parse_policy(const char *p) {
-    memset(s_public_labels, 0, sizeof(s_public_labels));
+    memset(s_public_labels, 0, sizeof(s_public_labels)); s_mm_backp = -1;
     enum { MODE, BYTES, EVENTS, RETAINED, UNRELATED, SHARE, ALLOW, TARGET, DENY, TIER, RINGB, SAMPLE, COMP, BACKP };
     static const char *const keys[] = {
         "mode", "max_bytes", "max_ring_events", "max_retained", "capture_unrelated",
