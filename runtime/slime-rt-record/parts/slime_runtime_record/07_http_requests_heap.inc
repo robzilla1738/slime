@@ -49,7 +49,7 @@ static int record_request_locked(rec_conn_t *head, rec_conn_t *c,
     json_buf frame = {0};
     begin_event(&frame, SLIME_EV_REQUEST_START, "RequestStart", handle, 1, ns);
     int pipeline_ok = 0, priv = 0;
-    build_request_payload(&frame, rx, hlen, clen, exact, c->req_id, &pipeline_ok, &priv, NULL);
+    build_request_payload(&frame, rx, hlen, clen, exact, c->req_id, &pipeline_ok, &priv);
     c->pipeline_ok = pipeline_ok;
     c->private_target = priv;
     if (!c->req_id[0]) c->pipeline_ok = 0;
@@ -135,11 +135,8 @@ static void enc_net_read(uint64_t handle, const uint8_t *buf, size_t n, uint64_t
         if (c && c->next) http_gap_locked("ambiguous_pipeline_disconnect");
         if (c && c->req_emitted && !c->resp_emitted && !c->peer_eof) {
             c->peer_eof = 1;
-            if (recording_full()) { drop_unbuilt_frame_locked(); return; }
-            json_buf frame = {0};
-            begin_event(&frame, SLIME_EV_CLIENT_DISCONNECT, "ClientDisconnect", handle, 1, ns);
-            json_text(&frame, "{\"reason\":\"peer_write_eof\"}");
-            finish_handle_event_locked(&frame, SLIME_EV_CLIENT_DISCONNECT, c->req_id);
+            emit_static_event_locked(SLIME_EV_CLIENT_DISCONNECT, "ClientDisconnect", handle, ns,
+                                     "{\"reason\":\"peer_write_eof\"}", c->req_id);
         }
         return;
     }
@@ -157,14 +154,10 @@ static void enc_net_read(uint64_t handle, const uint8_t *buf, size_t n, uint64_t
     if (c->rx_overflow) {
         c->req_emitted = 1;
         c->reusable = 0;
-        s_rec_complete = 0;
-        atomic_fetch_add_explicit(&s_rec_dropped_events, 1u, memory_order_relaxed);
-        strncpy(s_incomplete_reason, "http_rx_limit_exceeded", sizeof(s_incomplete_reason) - 1u);
-        if (recording_full()) { drop_unbuilt_frame_locked(); return; }
-        json_buf frame = {0};
-        begin_event(&frame, SLIME_EV_RECORD_GAP, "RecordGap", handle, 1, ns);
-        json_text(&frame, "{\"gap_kind\":\"http_rx_limit_exceeded\",\"required_field\":\"body\"}");
-        finish_handle_event_locked(&frame, SLIME_EV_RECORD_GAP, "");
+        mark_incomplete_locked("http_rx_limit_exceeded", 1);
+        add_drops(1u, 0u);
+        emit_static_event_locked(SLIME_EV_RECORD_GAP, "RecordGap", handle, ns,
+                                 "{\"gap_kind\":\"http_rx_limit_exceeded\",\"required_field\":\"body\"}", "");
         return;
     }
     consume_requests_locked(c, ns);
@@ -178,8 +171,7 @@ void slime_runtime_record_net_read(uint64_t handle, const uint8_t *buf, size_t n
 }
 
 static void record_response_locked(rec_conn_t *c, const uint8_t *tx,
-                                   size_t hlen, size_t clen, int exact,
-                                   const json_buf *pre_body, rec_notes_t *pre_notes, uint64_t ns) {
+                                   size_t hlen, size_t clen, int exact, uint64_t ns) {
     uint64_t handle = c->handle;
     int status = 0;
     const uint8_t *sp = memchr(tx, ' ', hlen);
@@ -196,7 +188,8 @@ static void record_response_locked(rec_conn_t *c, const uint8_t *tx,
         pthread_mutex_lock(&s_heap_mu);
         if (!full && exact && status >= 200 && status <= 599) {
             snap = conn_heap_snap_locked(c);
-            save_retired_snap_locked(c, &snap);
+            c->has_retired_snap = 1;
+            c->retired_snap = snap;
         }
         retire_window_locked(c);
         pthread_mutex_unlock(&s_heap_mu);
@@ -207,34 +200,21 @@ static void record_response_locked(rec_conn_t *c, const uint8_t *tx,
         drop_unbuilt_frame_locked();
     } else {
         begin_event(&frame, SLIME_EV_RESPONSE_SENT, "ResponseSent", handle, 1, ns);
-        json_buf *mem = &frame;
-        json_text(mem, "{\"status\":");
-        json_int(mem, status);
-        json_text(mem, ",\"body\":");
-        int hide = c->private_target || denies_field("path");
-        if (pre_body && !hide) {
-            if (pre_notes) notes_commit_locked(pre_notes);
-            json_bytes(mem, pre_body->data, pre_body->len);
-        } else {
-            write_redacted_body_locked(mem, tx + hlen, clen, hide);
-        }
+        json_kv_i(&frame, "{\"status\":", status);
+        json_text(&frame, ",\"body\":");
+        write_redacted_body_locked(&frame, tx + hlen, clen, c->private_target || denies_field("path"));
 #ifdef SLIME_RECORD_HEAP
         if (exact && status >= 200 && status <= 599)
-            write_heap_snap(mem, &snap);
+            write_heap_snap(&frame, &snap);
 #endif
-        json_char(mem, '}');
+        json_char(&frame, '}');
     }
     c->resp_emitted = 1;
     if (!exact || status < 200 || status > 599 || !c->req_emitted) {
         c->reusable = 0;
         http_gap_locked("ambiguous_response_framing");
     }
-    if (c->active) {
-        c->active = 0;
-        --s_active_requests;
-        sync_active_requests_locked();
-        if (s_sole_request == c->req_id) s_sole_request = NULL;
-    }
+    dec_active_request_locked(c);
     if (!full) finish_handle_event_locked(&frame, SLIME_EV_RESPONSE_SENT, c->req_id);
 }
 
@@ -278,7 +258,7 @@ static void consume_responses_locked(rec_conn_t *head, uint64_t ns) {
         pos += hlen + clen;
         if (!head->next && pos < head->tx_len) exact = 0;
         if (head->pipelined && (hlen < 9 || memcmp(tx, "HTTP/1.1 ", 9))) exact = 0;
-        record_response_locked(head, tx, hlen, clen, exact, NULL, NULL, ns);
+        record_response_locked(head, tx, hlen, clen, exact, ns);
         if (!head->reusable || !head->next) break;
         advance_response_locked(head);
     }
@@ -295,7 +275,7 @@ static void enc_net_write(uint64_t handle, const uint8_t *buf, size_t n, uint64_
     }
     size_t hlen = whole_http_header(c, buf, n, 1);
     if (hlen) {
-        record_response_locked(c, buf, hlen, n - hlen, 1, NULL, NULL, ns);
+        record_response_locked(c, buf, hlen, n - hlen, 1, ns);
         return;
     }
     conn_append_buf_locked(&c->tx, &c->tx_len, &c->tx_cap, &c->tx_overflow, buf, n);
@@ -303,9 +283,8 @@ static void enc_net_write(uint64_t handle, const uint8_t *buf, size_t n, uint64_
         c->resp_emitted = 1;
         c->reusable = 0;
         end_request_locked(c);
-        s_rec_complete = 0;
-        atomic_fetch_add_explicit(&s_rec_dropped_events, 1u, memory_order_relaxed);
-        strncpy(s_incomplete_reason, "http_tx_limit_exceeded", sizeof(s_incomplete_reason) - 1u);
+        mark_incomplete_locked("http_tx_limit_exceeded", 1);
+        add_drops(1u, 0u);
         return;
     }
     consume_responses_locked(c, ns);
@@ -324,22 +303,11 @@ static void enc_net_close(uint64_t handle, uint64_t ns) {
     const char *rid = c ? c->req_id : "";
     if (c && (c->overlapping_tail || (c->pipelined && c->active)))
         http_gap_locked("incomplete_http_pipeline");
-    if (c && c->req_emitted && !c->resp_emitted) {
-        if (recording_full()) drop_unbuilt_frame_locked();
-        else {
-            json_buf frame = {0};
-            begin_event(&frame, SLIME_EV_CLIENT_DISCONNECT, "ClientDisconnect", handle, 1, ns);
-            json_text(&frame, "{\"reason\":\"close_before_response\"}");
-            finish_handle_event_locked(&frame, SLIME_EV_CLIENT_DISCONNECT, rid);
-        }
-    }
-    if (recording_full()) drop_unbuilt_frame_locked();
-    else {
-        json_buf frame = {0};
-        begin_event(&frame, SLIME_EV_HANDLE_CLOSE, "HandleClose", handle, 1, ns);
-        json_text(&frame, "{\"handle_kind\":\"NetConn\"}");
-        finish_handle_event_locked(&frame, SLIME_EV_HANDLE_CLOSE, rid);
-    }
+    if (c && c->req_emitted && !c->resp_emitted)
+        emit_static_event_locked(SLIME_EV_CLIENT_DISCONNECT, "ClientDisconnect", handle, ns,
+                                 "{\"reason\":\"close_before_response\"}", rid);
+    emit_static_event_locked(SLIME_EV_HANDLE_CLOSE, "HandleClose", handle, ns,
+                             "{\"handle_kind\":\"NetConn\"}", rid);
     if (c) {
         end_request_locked(c);
         while (c->next) {
