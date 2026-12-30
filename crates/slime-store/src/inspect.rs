@@ -198,3 +198,73 @@ pub fn inspect_bytes(
         orphan_tmp_files: Vec::new(),
     })
 }
+
+/// Independently verifies secondary index tables (`__slime_indexes__`, `__slime_idx__`,
+/// `__slime_idx_rev__`) against live primary rows inside an [`InspectedStore`].
+pub fn verify_index_invariants(inspected: &InspectedStore) -> Result<(), StoreError> {
+    let mut registered = std::collections::BTreeSet::new();
+    for (table, key) in inspected.entries.keys() {
+        if table == "__slime_indexes__" {
+            let s = std::str::from_utf8(key)
+                .map_err(|_| StoreError::Corrupt("inspector: non-UTF-8 index registry key".into()))?;
+            let (t, idx) = s
+                .split_once('\0')
+                .ok_or_else(|| StoreError::Corrupt("inspector: malformed index registry key".into()))?;
+            registered.insert((t.to_owned(), idx.to_owned()));
+        }
+    }
+
+    let mut expected_fwd = std::collections::BTreeSet::new();
+    for ((table, rev_key), idx_key) in &inspected.entries {
+        if table != "__slime_idx_rev__" {
+            continue;
+        }
+        let Some(p1) = rev_key.iter().position(|&b| b == 0) else {
+            return Err(StoreError::Corrupt("inspector: malformed reverse index key (no table NUL)".into()));
+        };
+        let rest = &rev_key[p1 + 1..];
+        let Some(p2) = rest.iter().position(|&b| b == 0) else {
+            return Err(StoreError::Corrupt("inspector: malformed reverse index key (no index NUL)".into()));
+        };
+        let tbl = std::str::from_utf8(&rev_key[..p1])
+            .map_err(|_| StoreError::Corrupt("inspector: non-UTF-8 reverse index table".into()))?;
+        let idx = std::str::from_utf8(&rest[..p2])
+            .map_err(|_| StoreError::Corrupt("inspector: non-UTF-8 reverse index name".into()))?;
+        let pk = &rest[p2 + 1..];
+        if !registered.contains(&(tbl.to_owned(), idx.to_owned())) {
+            return Err(StoreError::Corrupt(format!(
+                "inspector: orphan reverse index entry for unregistered `{tbl}.{idx}`"
+            )));
+        }
+        if !inspected.entries.contains_key(&(tbl.to_owned(), pk.to_vec())) {
+            return Err(StoreError::Corrupt(format!(
+                "inspector: dangling reverse index entry in `{tbl}.{idx}` without primary row"
+            )));
+        }
+        let mut fwd = Vec::with_capacity(tbl.len() + idx.len() + 6 + idx_key.len() + pk.len());
+        fwd.extend_from_slice(tbl.as_bytes());
+        fwd.push(0);
+        fwd.extend_from_slice(idx.as_bytes());
+        fwd.push(0);
+        let iklen = u32::try_from(idx_key.len())
+            .map_err(|_| StoreError::Corrupt("inspector: index key overflow".into()))?;
+        fwd.extend_from_slice(&iklen.to_be_bytes());
+        fwd.extend_from_slice(idx_key);
+        fwd.extend_from_slice(pk);
+        if !inspected.entries.contains_key(&("__slime_idx__".to_owned(), fwd.clone())) {
+            return Err(StoreError::Corrupt(format!(
+                "inspector: missing forward index entry in `{tbl}.{idx}`"
+            )));
+        }
+        expected_fwd.insert(fwd);
+    }
+
+    for (table, fwd_key) in inspected.entries.keys() {
+        if table == "__slime_idx__" && !expected_fwd.contains(fwd_key) {
+            return Err(StoreError::Corrupt(
+                "inspector: stale or orphan forward index entry in `__slime_idx__`".into(),
+            ));
+        }
+    }
+    Ok(())
+}
