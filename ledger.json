@@ -618,6 +618,26 @@
   }
  },
  "active": {
+  "B05": {
+   "agent": "b05-builder",
+   "branch": "v0.1.0/work/B05-make-binary-ownership-visible",
+   "commit": "9549fe4dcda4e7ccdd65bbe3069f6264c0951ff9",
+   "evidence": "docs/v0.1.0/evidence/orders/B05/README.md",
+   "returned": "6 empirically reproduced defects on PR #168 (9549fe4d): (1) P0 u64->i64 wraparound bypasses --max-growth-bytes 0 + json_u64 saturates 1e30, (2) P1 silent drops in --manifest wrong JSON type and parse_attribution_json first_run_downloads filter_map, (3) P1 non-recursive --bundle-dir drops nested subdirs, (4) P1 inspect_html_bundle drops font/shader/asset on minified single-line and indented HTML, (5) P1 tools/size_attribution.py diff --fail-on-unaccounted silently ignores raw binaries, (6) P2 loader_changed omitted from JSON diff.",
+   "since": "2026-12-30T20:11:26Z",
+   "submitted": "2026-12-30T20:37:23Z",
+   "until": "2026-12-31T08:47:58Z",
+   "writes": [
+    "crates/slime-cli/src/commands/size/mod.rs",
+    "crates/slime-cli/src/main.rs",
+    "crates/slime-cli/src/size_attribution",
+    "crates/slime-cli/tests/b05_size_attribution.rs",
+    "crates/slime-cli/tests/golden/commands/size/help.txt",
+    "crates/slime-cli/tests/golden/help.txt",
+    "docs/v0.1.0/evidence/orders/B05",
+    "tools/size_attribution.py"
+   ]
+  },
   "V02": {
    "agent": "v02-builder",
    "branch": "v0.1.0/work/V02-beat-c-where-the-compiler-knows-more",
@@ -902,24 +922,6 @@
   }
  },
  "review": {
-  "B05": {
-   "agent": "b05-builder",
-   "branch": "v0.1.0/work/B05-make-binary-ownership-visible",
-   "commit": "9549fe4dcda4e7ccdd65bbe3069f6264c0951ff9",
-   "evidence": "docs/v0.1.0/evidence/orders/B05/README.md",
-   "since": "2026-12-30T20:11:26Z",
-   "submitted": "2026-12-30T20:37:23Z",
-   "writes": [
-    "crates/slime-cli/src/commands/size/mod.rs",
-    "crates/slime-cli/src/main.rs",
-    "crates/slime-cli/src/size_attribution",
-    "crates/slime-cli/tests/b05_size_attribution.rs",
-    "crates/slime-cli/tests/golden/commands/size/help.txt",
-    "crates/slime-cli/tests/golden/help.txt",
-    "docs/v0.1.0/evidence/orders/B05",
-    "tools/size_attribution.py"
-   ]
-  },
   "X01": {
    "agent": "x01-builder",
    "branch": "v0.1.0/work/X01-run-professional-text-tools-on-real-inpu",
