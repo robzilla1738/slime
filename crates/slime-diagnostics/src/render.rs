@@ -483,6 +483,90 @@ pub fn render_diagnostics_json(diagnostics: &[Diagnostic], sources: &SourceMap) 
     out
 }
 
+/// Renders a single source span using the unified CLI/LSP/agent span schema.
+pub fn render_span_json(span: Span, sources: &SourceMap) -> String {
+    let mut out = String::new();
+    write_span_json(&mut out, span, sources);
+    out
+}
+
+/// Renders diagnostics grouped by shared root cause using unified schema v2.
+pub fn render_diagnostics_grouped_json(
+    diagnostics: &[Diagnostic],
+    sources: &SourceMap,
+    snapshot_digest: Option<&str>,
+    next_step: Option<&str>,
+) -> String {
+    let groups = crate::diagnostic::group_diagnostics_by_cause(diagnostics, sources);
+    let errors = diagnostics.iter().filter(|d| d.is_error()).count();
+    let warnings = diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Warning)
+        .count();
+    let mut out = String::from("{\"schema_version\":2,\"snapshot_digest\":");
+    match snapshot_digest {
+        Some(digest) => write_json_str(&mut out, digest),
+        None => out.push_str("null"),
+    }
+    let _ = write!(
+        out,
+        ",\"ok\":{},\"diagnostic_count\":{},\"error_count\":{},\"warning_count\":{},\"cause_group_count\":{},\"next_step\":",
+        errors == 0,
+        diagnostics.len(),
+        errors,
+        warnings,
+        groups.len()
+    );
+    match next_step {
+        Some(step) => write_json_str(&mut out, step),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"cause_groups\":[");
+    for (gi, group) in groups.iter().enumerate() {
+        if gi > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        write_json_field_str(&mut out, "cause_key", &group.cause_key, false);
+        out.push(',');
+        write_json_field_str(&mut out, "rule", group.rule, false);
+        out.push_str(",\"code\":");
+        match group.code {
+            Some(code) => write_json_str(&mut out, code.as_str()),
+            None => out.push_str("null"),
+        }
+        out.push(',');
+        write_json_field_str(&mut out, "primary_message", &group.primary.message, false);
+        out.push_str(",\"primary_span\":");
+        match group.primary.primary_span() {
+            Some(span) => write_span_json(&mut out, span, sources),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"diagnostic_indices\":[");
+        for (ii, idx) in group.indices.iter().enumerate() {
+            if ii > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{idx}");
+        }
+        out.push_str("],\"primary_fix\":");
+        match group.primary.suggestions.first() {
+            Some(sugg) => write_suggestion_json(&mut out, sugg, sources),
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
+    out.push_str("],\"diagnostics\":[");
+    for (i, diag) in diagnostics.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_diagnostic_json(&mut out, diag, sources);
+    }
+    out.push_str("]}");
+    out
+}
+
 fn write_diagnostic_json(out: &mut String, diag: &Diagnostic, sources: &SourceMap) {
     out.push_str("{\"schema_version\":1,");
     write_json_field_str(out, "severity", diag.severity.as_str(), false);
@@ -492,6 +576,10 @@ fn write_diagnostic_json(out: &mut String, diag: &Diagnostic, sources: &SourceMa
         Some(code) => write_json_str(out, code.as_str()),
         None => out.push_str("null"),
     }
+    out.push(',');
+    write_json_field_str(out, "rule", diag.rule(), false);
+    out.push(',');
+    write_json_field_str(out, "cause_key", &diag.cause_key(sources), false);
     out.push(',');
     write_json_field_str(out, "message", &diag.message, false);
 
@@ -539,26 +627,30 @@ fn write_diagnostic_json(out: &mut String, diag: &Diagnostic, sources: &SourceMa
         if i > 0 {
             out.push(',');
         }
-        out.push('{');
-        write_json_field_str(out, "message", &sugg.message, false);
-        out.push_str(",\"file\":");
-        match sources.get(sugg.span.file) {
-            Some(file) => write_json_str(out, file.name()),
-            None => out.push_str("null"),
-        }
-        let _ = write!(out, ",\"byte_range\":[{},{}]", sugg.span.start, sugg.span.end);
-        out.push_str(",\"span\":");
-        write_span_json(out, sugg.span, sources);
-        out.push(',');
-        write_json_field_str(out, "replacement", &sugg.replacement, false);
-        out.push(',');
-        write_json_field_str(out, "applicability", sugg.applicability.as_str(), false);
-        out.push(',');
-        write_json_field_str(out, "tier", sugg.applicability.tier().as_str(), false);
-        let _ = write!(out, ",\"safe\":{}", sugg.is_safe());
-        out.push('}');
+        write_suggestion_json(out, sugg, sources);
     }
     out.push_str("]}");
+}
+
+fn write_suggestion_json(out: &mut String, sugg: &Suggestion, sources: &SourceMap) {
+    out.push('{');
+    write_json_field_str(out, "message", &sugg.message, false);
+    out.push_str(",\"file\":");
+    match sources.get(sugg.span.file) {
+        Some(file) => write_json_str(out, file.name()),
+        None => out.push_str("null"),
+    }
+    let _ = write!(out, ",\"byte_range\":[{},{}]", sugg.span.start, sugg.span.end);
+    out.push_str(",\"span\":");
+    write_span_json(out, sugg.span, sources);
+    out.push(',');
+    write_json_field_str(out, "replacement", &sugg.replacement, false);
+    out.push(',');
+    write_json_field_str(out, "applicability", sugg.applicability.as_str(), false);
+    out.push(',');
+    write_json_field_str(out, "tier", sugg.applicability.tier().as_str(), false);
+    let _ = write!(out, ",\"safe\":{}", sugg.is_safe());
+    out.push('}');
 }
 
 fn write_span_json(out: &mut String, span: Span, sources: &SourceMap) {

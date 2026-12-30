@@ -101,6 +101,10 @@ impl LoadedPackage {
     pub fn snapshot_digest(&self) -> &str {
         &self.snapshot.sha256
     }
+
+    pub(crate) fn snapshot(&self) -> &ResolvedPackage {
+        &self.snapshot
+    }
 }
 
 /// Multi-package workspace graph stored inside [`SlimeDb`].

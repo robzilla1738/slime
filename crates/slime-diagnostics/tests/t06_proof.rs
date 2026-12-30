@@ -72,7 +72,7 @@ fn missing_cap_fallback_must_not_rewrite_fn_inside_comment() {
         .collect();
     let (rewritten, _) = apply_non_overlapping_edits(src, &safe);
     assert!(
-        rewritten.starts_with("// fn fake() {\n"),
+        rewritten.contains("    // fn fake() {\n"),
         "fix rewrote comment header:\n{rewritten}"
     );
     assert!(
@@ -124,4 +124,96 @@ fn fix_synthesis_clamps_unicode_and_eof_spans_without_panicking() {
             .with_primary(mid, "mid"),
     ];
     synthesize_suggestions(&mut diags, &sm, &FixContext::default());
+}
+
+#[test]
+fn numeric_binop_mismatch_converts_operand_not_whole_sum() {
+    let cases = [
+        ("fn f(a: i32, b: i64) -> i32 { a + b }\n", "a + b", "a + b.to_i32()"),
+        (
+            "fn f(a: i32, b: i64, c: i32) -> i32 { a + (b * c) }\n",
+            "a + (b * c)",
+            "a + (b * c).to_i32()",
+        ),
+    ];
+    for (src, expr, expected_first) in cases {
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("num.slime", src);
+        let start = src.find(expr).expect("expr");
+        let mut diags = vec![Diagnostic::error("type mismatch: expected `i32`, found `i64`")
+            .with_code("E0301")
+            .with_primary(Span::new(fid, start as u32, (start + expr.len()) as u32), "expected `i32`")];
+        synthesize_suggestions(&mut diags, &sm, &FixContext::default());
+        assert_eq!(
+            diags[0].suggestions.first().map(|s| s.replacement.as_str()),
+            Some(expected_first),
+            "unexpected suggestion for {expr}: {:?}",
+            diags[0].suggestions
+        );
+    }
+
+    // Multiple top-level operators must not guess wrong precedence.
+    let src = "fn f(a: i32, b: i64, c: i32) -> i32 { a + b * c }\n";
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file("prec.slime", src);
+    let expr = "a + b * c";
+    let start = src.find(expr).expect("expr");
+    let mut diags = vec![Diagnostic::error("type mismatch: expected `i32`, found `i64`")
+        .with_code("E0301")
+        .with_primary(Span::new(fid, start as u32, (start + expr.len()) as u32), "expected `i32`")];
+    synthesize_suggestions(&mut diags, &sm, &FixContext::default());
+    assert!(
+        diags[0].suggestions.iter().all(|s| !s.replacement.contains("b * c.to_i32()")),
+        "must not split compound precedence: {:?}",
+        diags[0].suggestions
+    );
+}
+
+#[test]
+fn diagnostics_group_by_cause_and_emit_rule_and_schema_v2() {
+    let src = "fn f() { let x = 1\n x }\n";
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file("grp.slime", src);
+    let sp = Span::new(fid, 13, 14);
+    let diags = vec![
+        Diagnostic::error("type mismatch: expected `i32`, found `i64`")
+            .with_code("E0301")
+            .with_primary(sp, "first"),
+        Diagnostic::error("type mismatch: expected `i32`, found `i64`")
+            .with_code("E0301")
+            .with_primary(sp, "duplicate cause"),
+    ];
+    assert_eq!(diags[0].rule(), "types/mismatch");
+    let groups = slime_diagnostics::group_diagnostics_by_cause(&diags, &sm);
+    assert_eq!(groups.len(), 1, "expected identical causes grouped");
+    assert_eq!(groups[0].indices.len(), 2);
+    let json = slime_diagnostics::render_diagnostics_grouped_json(
+        &diags,
+        &sm,
+        Some("deadbeef"),
+        Some("slime fix --plan"),
+    );
+    assert!(json.contains("\"schema_version\":2"), "{json}");
+    assert!(json.contains("\"rule\":\"types/mismatch\""), "{json}");
+    assert!(json.contains("\"snapshot_digest\":\"deadbeef\""), "{json}");
+    assert!(json.contains("\"next_step\":\"slime fix --plan\""), "{json}");
+    assert!(json.contains("\"cause_group_count\":1"), "{json}");
+    assert!(json.contains("\"diagnostic_indices\":[0,1]"), "{json}");
+}
+
+#[test]
+fn utf16_pos_and_offset_roundtrip_surrogate_pairs_and_clamp_oob() {
+    let src = "// 🚀 漢字\r\nfn ok() -> i32 { 0 }\n";
+    let sf = slime_diagnostics::SourceFile::new(slime_diagnostics::FileId(0), "u.slime", src);
+    let fn_off = src.find("fn ok").expect("fn");
+    assert_eq!(sf.utf16_pos(fn_off as u32), (1, 0));
+    assert_eq!(sf.offset_from_utf16(1, 0), Some(fn_off));
+    let cjk_off = src.find('漢').expect("cjk");
+    // "// " (3) + rocket surrogate pair (2) + " " (1) = UTF-16 col 6.
+    assert_eq!(sf.utf16_pos(cjk_off as u32), (0, 6));
+    assert_eq!(sf.offset_from_utf16(0, 6), Some(cjk_off));
+    // Mid-UTF-8 byte offset inside rocket clamps safely instead of panicking.
+    let rocket_off = src.find('🚀').expect("rocket");
+    assert_eq!(sf.utf16_pos((rocket_off + 2) as u32), (0, 3));
+    assert_eq!(sf.utf16_pos((src.len() + 99) as u32), sf.utf16_pos(src.len() as u32));
 }

@@ -286,6 +286,39 @@ impl SourceFile {
     pub fn span_line_cols(&self, span: Span) -> (LineCol, LineCol) {
         (self.line_col(span.start), self.line_col(span.end))
     }
+
+    /// Converts a byte offset into a 0-based `(line, utf16_col)` position (LSP 3.17).
+    /// Out-of-bounds and mid-UTF-8 offsets clamp safely to a character boundary.
+    pub fn utf16_pos(&self, byte_offset: u32) -> (usize, usize) {
+        let clamped = self.clamp_offset(byte_offset);
+        let lc = self.line_col(clamped as u32);
+        let line_start = self.line_byte_range(lc.line).map_or(0, |(start, _)| start);
+        let end = clamped.max(line_start).min(self.source.len());
+        let prefix = self.source.get(line_start..end).unwrap_or("");
+        let col_utf16: usize = prefix
+            .chars()
+            .filter(|&c| c != '\r')
+            .map(char::len_utf16)
+            .sum();
+        (lc.line.saturating_sub(1), col_utf16)
+    }
+
+    /// Converts a 0-based `(line, utf16_col)` position into a UTF-8 byte offset.
+    /// Returns `None` if `target_line` is out of range or `target_utf16` splits a surrogate pair.
+    pub fn offset_from_utf16(&self, target_line: usize, target_utf16: usize) -> Option<usize> {
+        let (start, _) = self.line_byte_range(target_line.checked_add(1)?)?;
+        let mut col = 0usize;
+        for (rel, ch) in self.source[start..].char_indices() {
+            if col == target_utf16 || matches!(ch, '\r' | '\n') {
+                return Some(start + rel);
+            }
+            col += ch.len_utf16();
+            if col > target_utf16 {
+                return None;
+            }
+        }
+        Some(self.source.len())
+    }
 }
 
 fn compute_line_starts(source: &str) -> Vec<u32> {

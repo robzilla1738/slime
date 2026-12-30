@@ -14,7 +14,7 @@ use slime_syntax::Edition;
 use crate::commands::{fmt_path, json_escape, read_source, resolve_package_dir};
 use crate::context::{gather_context, render_json as render_context_json};
 use crate::explain::explain_query_json;
-use crate::fix::{check_source_full, fix_path, render_json as render_fix_json};
+use crate::fix::{check_source_full, render_json as render_fix_json};
 use crate::guide::render_guide;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -247,7 +247,8 @@ pub(crate) fn tool_fix(args: &JsonValue) -> Result<(String, bool), String> {
         None | Some("") => None,
         Some(raw) => Some(Edition::parse(raw)?),
     };
-    let reports = fix_path(path, plan, edition)?;
+    let expect_sha256 = args.get("expect_sha256").and_then(JsonValue::as_str);
+    let reports = crate::fix::fix_path_checked(path, plan, edition, expect_sha256)?;
     let remaining: usize = reports.iter().map(|r| r.errors_after).sum();
     Ok((render_fix_json(&reports, plan, edition), remaining > 0))
 }
@@ -288,6 +289,27 @@ pub(crate) fn tool_fmt(args: &JsonValue) -> Result<(String, bool), String> {
 pub(crate) fn tool_query_slimerun(args: &JsonValue) -> Result<(String, bool), String> {
     let path = req_str(args, "path")?;
     let kind = req_str(args, "kind")?;
+    if !path.ends_with(".slimerun") {
+        let offset = args
+            .get("offset")
+            .and_then(JsonValue::as_usize)
+            .map(|o| o as u32);
+        let text_arg = args
+            .get("name")
+            .or_else(|| args.get("target"))
+            .and_then(JsonValue::as_str);
+        let expect_sha256 = args.get("expect_sha256").and_then(JsonValue::as_str);
+        let apply = opt_bool(args, "apply");
+        let out = crate::commands::query::run_code_query_json(
+            path,
+            kind,
+            offset,
+            text_arg,
+            expect_sha256,
+            apply,
+        )?;
+        return Ok((out, false));
+    }
     let at = args.get("at").and_then(JsonValue::as_str);
     let target = args.get("target").and_then(JsonValue::as_str);
     Ok((

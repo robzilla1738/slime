@@ -204,6 +204,38 @@ pub(super) fn describe(
             && other.key.starts_with("test:")
             && callers.is_some_and(|keys| keys.contains(&other.key))
     });
+    let rebuild = db.minimal_rebuild_and_tests(item.file, Some(&std::collections::BTreeSet::from([item.key.clone()])));
+    let cap_paths: Vec<Json> = db
+        .capability_paths(item.file, Some(item.byte_start as u32))
+        .into_iter()
+        .map(|cp| {
+            obj([
+                ("capability", text(&cp.capability)),
+                ("declared", Json::Bool(cp.declared)),
+                ("missing", Json::Bool(cp.missing)),
+                ("grant_hint", text(cp.grant_hint)),
+                ("path", strings(&cp.path)),
+            ])
+        })
+        .collect();
+    let owner = db.owner_chain(item.file, item.byte_start as u32).map_or(Json::Null, |oc| {
+        obj([
+            ("mode", text(&oc.mode)),
+            ("is_copy", Json::Bool(oc.is_copy)),
+            ("is_linear", Json::Bool(oc.is_linear)),
+            ("is_world", Json::Bool(oc.is_world)),
+            ("from_sources", strings(&oc.from_sources)),
+            ("return_from", strings(&oc.return_from)),
+            ("chain", strings(&oc.chain)),
+        ])
+    });
+    let next_step = if db.diagnostics(item.file).iter().any(slime_diagnostics::Diagnostic::is_error) {
+        format!("slime fix {} --plan --json", item.file_path)
+    } else if !rebuild.affected_tests.is_empty() {
+        format!("slime test {}", item.file_path)
+    } else {
+        "ok".to_owned()
+    };
     obj([
         (
             "package",
@@ -213,6 +245,10 @@ pub(super) fn describe(
         (
             "source_sha256",
             text(&slime_pkg::sha256_hex(src.as_bytes())),
+        ),
+        (
+            "snapshot_digest",
+            db.snapshot_digest(item.file).as_deref().map_or(Json::Null, text),
         ),
         (
             "graph_blake3",
@@ -225,6 +261,10 @@ pub(super) fn describe(
         ("signature", text(&item.signature)),
         ("attributes", strings(&item.attributes)),
         ("function", function(db, item, linked).unwrap_or(Json::Null)),
+        ("affected_tests", strings(&rebuild.affected_tests)),
+        ("capability_paths", Json::Array(cap_paths)),
+        ("owner_chain", owner),
+        ("next_step", text(&next_step)),
         (
             "docs",
             if item.docs.is_empty() {
