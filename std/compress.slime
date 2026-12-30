@@ -15,34 +15,41 @@ pub enum CompressError {
     ChecksumMismatch,
     LengthMismatch,
     UnsupportedMethod,
+    OutputLimitExceeded,
 }
 
-/// IEEE CRC-32 checksum. O(n), `@no_alloc`.
+/// Incremental IEEE CRC-32 update (`@no_alloc`). Start with `crc = 0u32`.
 @no_alloc
-pub fn crc32(data: [u8]) -> u32 {
-    let mut crc = 0xffffffffu32
+pub fn crc32_update(crc: u32, data: [u8]) -> u32 {
+    let mut c = crc ^ 0xffffffffu32
     let mut i = 0usize
     while i < data.len() {
-        crc = crc ^ data[i].to_u32()
+        c = c ^ data[i].to_u32()
         let mut b = 0u32
         while b < 8u32 {
-            if (crc & 1u32) != 0u32 {
-                crc = (crc >> 1u32) ^ 0xedb88320u32
+            if (c & 1u32) != 0u32 {
+                c = (c >> 1u32) ^ 0xedb88320u32
             } else {
-                crc = crc >> 1u32
+                c = c >> 1u32
             }
             b += 1u32
         }
         i += 1usize
     }
-    crc ^ 0xffffffffu32
+    c ^ 0xffffffffu32
 }
 
-/// RFC 1950 Adler-32 checksum. O(n), `@no_alloc`.
+/// IEEE CRC-32 checksum. O(n), `@no_alloc`.
 @no_alloc
-pub fn adler32(data: [u8]) -> u32 {
-    let mut s1 = 1u32
-    let mut s2 = 0u32
+pub fn crc32(data: [u8]) -> u32 {
+    crc32_update(0u32, data)
+}
+
+/// Incremental RFC 1950 Adler-32 update (`@no_alloc`). Start with `sum = 1u32`.
+@no_alloc
+pub fn adler32_update(sum: u32, data: [u8]) -> u32 {
+    let mut s1 = sum & 0xffffu32
+    let mut s2 = (sum >> 16u32) & 0xffffu32
     let mut i = 0usize
     while i < data.len() {
         s1 = (s1 + data[i].to_u32()) % 65521u32
@@ -50,6 +57,12 @@ pub fn adler32(data: [u8]) -> u32 {
         i += 1usize
     }
     (s2 << 16u32) | s1
+}
+
+/// RFC 1950 Adler-32 checksum. O(n), `@no_alloc`.
+@no_alloc
+pub fn adler32(data: [u8]) -> u32 {
+    adler32_update(1u32, data)
 }
 
 struct BitWriter {
@@ -325,7 +338,7 @@ fn decode_huff(mut br: BitReader, tbl: HuffTable) -> Result<u32, CompressError> 
     Err(CompressError.InvalidBlock)
 }
 
-fn decode_huff_data(mut br: BitReader, ll: HuffTable, dist_tbl: HuffTable, mut out: Vec<u8>) -> Result<(), CompressError> {
+fn decode_huff_data(mut br: BitReader, ll: HuffTable, dist_tbl: HuffTable, mut out: Vec<u8>, max_out: usize) -> Result<(), CompressError> {
     let len_base: [usize; 29] = [
         3usize, 4usize, 5usize, 6usize, 7usize, 8usize, 9usize, 10usize,
         11usize, 13usize, 15usize, 17usize, 19usize, 23usize, 27usize, 31usize,
@@ -353,6 +366,7 @@ fn decode_huff_data(mut br: BitReader, ll: HuffTable, dist_tbl: HuffTable, mut o
     while true {
         let sym = decode_huff(mut br, ll)?
         if sym < 256u32 {
+            if out.len() >= max_out { return Err(CompressError.OutputLimitExceeded) }
             out.push(sym.to_u8())
         } else if sym == 256u32 {
             return Ok(())
@@ -367,6 +381,9 @@ fn decode_huff_data(mut br: BitReader, ll: HuffTable, dist_tbl: HuffTable, mut o
             if dist == 0usize || dist > out.len() {
                 return Err(CompressError.InvalidDistance)
             }
+            if max_out.saturating_sub(out.len()) < length {
+                return Err(CompressError.OutputLimitExceeded)
+            }
             let mut k = 0usize
             while k < length {
                 let b = out[out.len() - dist]
@@ -380,8 +397,8 @@ fn decode_huff_data(mut br: BitReader, ll: HuffTable, dist_tbl: HuffTable, mut o
     Ok(())
 }
 
-/// Decompresses a raw RFC 1951 DEFLATE stream (stored, fixed, and dynamic blocks).
-pub fn deflate_decompress(data: [u8]) -> Result<Vec<u8>, CompressError> {
+/// Decompresses a raw RFC 1951 DEFLATE stream enforcing an explicit `max_output_bytes` cap.
+pub fn deflate_decompress_limited(data: [u8], max_output_bytes: usize) -> Result<Vec<u8>, CompressError> {
     let mut br = BitReader.new(data)
     let mut out: Vec<u8> = Vec.new()
     let mut done = false
@@ -395,6 +412,9 @@ pub fn deflate_decompress(data: [u8]) -> Result<Vec<u8>, CompressError> {
             let nlen = br.read_bits(16u32)?
             if (len ^ 0xffffu32) != nlen {
                 return Err(CompressError.InvalidBlock)
+            }
+            if max_output_bytes.saturating_sub(out.len()) < len.to_usize() {
+                return Err(CompressError.OutputLimitExceeded)
             }
             let mut i = 0u32
             while i < len {
@@ -417,7 +437,7 @@ pub fn deflate_decompress(data: [u8]) -> Result<Vec<u8>, CompressError> {
             }
             let ll = build_huff(ll_lens.as_slice())?
             let dt = build_huff(d_lens.as_slice())?
-            decode_huff_data(mut br, ll, dt, mut out)?
+            decode_huff_data(mut br, ll, dt, mut out, max_output_bytes)?
         } else if btype == 2u32 {
             let hlit = br.read_bits(5u32)?.to_usize() + 257usize
             let hdist = br.read_bits(5u32)?.to_usize() + 1usize
@@ -465,7 +485,7 @@ pub fn deflate_decompress(data: [u8]) -> Result<Vec<u8>, CompressError> {
             }
             let ll = build_huff(lens.as_slice()[0usize..hlit])?
             let dt = build_huff(lens.as_slice()[hlit..total])?
-            decode_huff_data(mut br, ll, dt, mut out)?
+            decode_huff_data(mut br, ll, dt, mut out, max_output_bytes)?
         } else {
             return Err(CompressError.InvalidBlock)
         }
@@ -474,6 +494,11 @@ pub fn deflate_decompress(data: [u8]) -> Result<Vec<u8>, CompressError> {
         return Err(CompressError.InvalidBlock)
     }
     Ok(out)
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE stream (stored, fixed, and dynamic blocks).
+pub fn deflate_decompress(data: [u8]) -> Result<Vec<u8>, CompressError> {
+    deflate_decompress_limited(data, 67108864usize)
 }
 
 /// RFC 1950 zlib compression (compatible with host `zlib.decompress`).
@@ -492,8 +517,8 @@ pub fn zlib_compress(data: [u8]) -> Vec<u8> {
     out
 }
 
-/// RFC 1950 zlib decompression with header and Adler-32 verification.
-pub fn zlib_decompress(data: [u8]) -> Result<Vec<u8>, CompressError> {
+/// RFC 1950 zlib decompression with header, Adler-32, and output-size verification.
+pub fn zlib_decompress_limited(data: [u8], max_output_bytes: usize) -> Result<Vec<u8>, CompressError> {
     if data.len() < 6usize {
         return Err(CompressError.Truncated)
     }
@@ -506,7 +531,7 @@ pub fn zlib_decompress(data: [u8]) -> Result<Vec<u8>, CompressError> {
         return Err(CompressError.UnsupportedMethod)
     }
     let n = data.len()
-    let out = deflate_decompress(data[2usize..n - 4usize])?
+    let out = deflate_decompress_limited(data[2usize..n - 4usize], max_output_bytes)?
     let want = (data[n - 4usize].to_u32() << 24u32) |
         (data[n - 3usize].to_u32() << 16u32) |
         (data[n - 2usize].to_u32() << 8u32) |
@@ -515,6 +540,11 @@ pub fn zlib_decompress(data: [u8]) -> Result<Vec<u8>, CompressError> {
         return Err(CompressError.ChecksumMismatch)
     }
     Ok(out)
+}
+
+/// RFC 1950 zlib decompression with header and Adler-32 verification.
+pub fn zlib_decompress(data: [u8]) -> Result<Vec<u8>, CompressError> {
+    zlib_decompress_limited(data, 67108864usize)
 }
 
 /// RFC 1952 gzip compression (compatible with host `gzip.decompress`).
@@ -539,8 +569,8 @@ pub fn gzip_compress(data: [u8]) -> Vec<u8> {
     out
 }
 
-/// RFC 1952 gzip decompression with header, CRC-32, and ISIZE verification.
-pub fn gzip_decompress(data: [u8]) -> Result<Vec<u8>, CompressError> {
+/// RFC 1952 gzip decompression with header, CRC-32, ISIZE, and output-size verification.
+pub fn gzip_decompress_limited(data: [u8], max_output_bytes: usize) -> Result<Vec<u8>, CompressError> {
     if data.len() < 18usize {
         return Err(CompressError.Truncated)
     }
@@ -578,7 +608,7 @@ pub fn gzip_decompress(data: [u8]) -> Result<Vec<u8>, CompressError> {
         return Err(CompressError.Truncated)
     }
     let n = data.len()
-    let out = deflate_decompress(data[pos..n - 8usize])?
+    let out = deflate_decompress_limited(data[pos..n - 8usize], max_output_bytes)?
     let want_crc = data[n - 8usize].to_u32() |
         (data[n - 7usize].to_u32() << 8u32) |
         (data[n - 6usize].to_u32() << 16u32) |
@@ -594,6 +624,93 @@ pub fn gzip_decompress(data: [u8]) -> Result<Vec<u8>, CompressError> {
         return Err(CompressError.LengthMismatch)
     }
     Ok(out)
+}
+
+/// RFC 1952 gzip decompression with header, CRC-32, and ISIZE verification.
+pub fn gzip_decompress(data: [u8]) -> Result<Vec<u8>, CompressError> {
+    gzip_decompress_limited(data, 67108864usize)
+}
+
+/// Chunk-safe incremental zlib stream decoder with an explicit `max_output_bytes` cap.
+/// Feeds arbitrary chunk splits into a bounded buffer and yields verified output once complete.
+pub struct ZlibStreamDecoder {
+    input: Vec<u8>,
+    pub max_input_bytes: usize,
+    pub max_output_bytes: usize,
+}
+
+impl ZlibStreamDecoder {
+    pub fn new(max_input_bytes: usize, max_output_bytes: usize) -> ZlibStreamDecoder {
+        ZlibStreamDecoder { input: Vec.new(), max_input_bytes, max_output_bytes }
+    }
+
+    pub fn feed(mut self, chunk: [u8]) -> Result<(), CompressError> {
+        if self.max_input_bytes.saturating_sub(self.input.len()) < chunk.len() {
+            return Err(CompressError.OutputLimitExceeded)
+        }
+        for i in 0usize..chunk.len() {
+            self.input.push(chunk[i])
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<Vec<u8>, CompressError> {
+        zlib_decompress_limited(self.input.as_slice(), self.max_output_bytes)
+    }
+}
+
+/// Chunk-safe incremental gzip stream decoder with explicit input and output caps.
+pub struct GzipStreamDecoder {
+    input: Vec<u8>,
+    pub max_input_bytes: usize,
+    pub max_output_bytes: usize,
+}
+
+impl GzipStreamDecoder {
+    pub fn new(max_input_bytes: usize, max_output_bytes: usize) -> GzipStreamDecoder {
+        GzipStreamDecoder { input: Vec.new(), max_input_bytes, max_output_bytes }
+    }
+
+    pub fn feed(mut self, chunk: [u8]) -> Result<(), CompressError> {
+        if self.max_input_bytes.saturating_sub(self.input.len()) < chunk.len() {
+            return Err(CompressError.OutputLimitExceeded)
+        }
+        for i in 0usize..chunk.len() {
+            self.input.push(chunk[i])
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<Vec<u8>, CompressError> {
+        gzip_decompress_limited(self.input.as_slice(), self.max_output_bytes)
+    }
+}
+
+test "compress rejects decompression bombs and agrees across incremental checksums" {
+    let sample = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".as_bytes()
+    let z = zlib_compress(sample)
+    match zlib_decompress_limited(z.as_slice(), 16usize) {
+        Err(.OutputLimitExceeded) => {},
+        _ => { assert false },
+    }
+    let g = gzip_compress(sample)
+    match gzip_decompress_limited(g.as_slice(), 16usize) {
+        Err(.OutputLimitExceeded) => {},
+        _ => { assert false },
+    }
+    let mut c = 0u32
+    c = crc32_update(c, "1234".as_bytes())
+    c = crc32_update(c, "56789".as_bytes())
+    assert c == 0xcbf43926u32
+    let mut a = 1u32
+    a = adler32_update(a, "Wiki".as_bytes())
+    a = adler32_update(a, "pedia".as_bytes())
+    assert a == 0x11e60398u32
+    let mut zd = ZlibStreamDecoder.new(1024usize, 128usize)
+    assert zd.feed(z.as_slice()[0usize..3usize]).is_ok()
+    assert zd.feed(z.as_slice()[3usize..z.len()]).is_ok()
+    let Ok(out) = zd.finish() else { assert false; return }
+    assert out.len() == sample.len()
 }
 
 test "crc32 adler32 zlib and gzip roundtrip" {

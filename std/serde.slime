@@ -170,6 +170,20 @@ impl JsonDecimal {
 const MAX_JSON_DEPTH: usize = 64usize
 const MAX_JSON_BYTES: usize = 1048576usize
 
+/// Explicit resource bounds for `std.serde` JSON decoding and encoding (`L10`).
+/// `max_depth` is clamped to the recursive stack cap (`64`).
+@copy
+pub struct JsonCodecLimits {
+    pub max_bytes: usize,
+    pub max_depth: usize,
+}
+
+impl JsonCodecLimits {
+    pub fn default() -> JsonCodecLimits {
+        JsonCodecLimits { max_bytes: MAX_JSON_BYTES, max_depth: MAX_JSON_DEPTH }
+    }
+}
+
 pub enum JsonEncodeError {
     NonFinite,
     UnsupportedField,
@@ -1549,8 +1563,8 @@ fn decode_object<T>(src: str, mut out: T, apply: bool, mut error: JsonDecodeErro
     Ok(())
 }
 
-fn check_json_limits(src: str, mut error: JsonDecodeError) -> Result<(), FmtError> {
-    if src.len() > MAX_JSON_BYTES {
+fn check_json_limits_cfg(src: str, limits: JsonCodecLimits, mut error: JsonDecodeError) -> Result<(), FmtError> {
+    if src.len() > limits.max_bytes {
         error.kind = .SizeLimit
         return Err(FmtError.BufferTooSmall)
     }
@@ -1567,7 +1581,7 @@ fn check_json_limits(src: str, mut error: JsonDecodeError) -> Result<(), FmtErro
             in_str = true
         } else if b == 123u8 || b == 91u8 {
             depth += 1usize
-            if depth > MAX_JSON_DEPTH {
+            if depth > limits.max_depth || depth > MAX_JSON_DEPTH {
                 error.kind = .DepthLimit
                 error.byte_offset = i
                 return Err(FmtError.BufferTooSmall)
@@ -1579,8 +1593,12 @@ fn check_json_limits(src: str, mut error: JsonDecodeError) -> Result<(), FmtErro
     Ok(())
 }
 
-fn decode_passes<T>(src: str, mut out: T, mut error: JsonDecodeError, root: str, strict: bool) -> Result<(), FmtError> {
-    check_json_limits(src, mut error)?
+fn check_json_limits(src: str, mut error: JsonDecodeError) -> Result<(), FmtError> {
+    check_json_limits_cfg(src, JsonCodecLimits.default(), mut error)
+}
+
+fn decode_passes_cfg<T>(src: str, mut out: T, limits: JsonCodecLimits, mut error: JsonDecodeError, root: str, strict: bool) -> Result<(), FmtError> {
+    check_json_limits_cfg(src, limits, mut error)?
     let obj = trim_json(src)
     error.byte_offset = skip_ws(src)
     decode_object(obj, mut out, false, mut error, root, 1usize, strict)?
@@ -1588,9 +1606,13 @@ fn decode_passes<T>(src: str, mut out: T, mut error: JsonDecodeError, root: str,
     decode_object(obj, mut out, true, mut error, root, 1usize, strict)
 }
 
-fn decode_value<T>(src: str, strict: bool) -> Result<T, JsonDecodeError> {
+fn decode_passes<T>(src: str, mut out: T, mut error: JsonDecodeError, root: str, strict: bool) -> Result<(), FmtError> {
+    decode_passes_cfg(src, mut out, JsonCodecLimits.default(), mut error, root, strict)
+}
+
+fn decode_value_cfg<T>(src: str, limits: JsonCodecLimits, strict: bool) -> Result<T, JsonDecodeError> {
     let mut error = new_decode_error(src)
-    if let Err(_) = check_json_limits(src, mut error) {
+    if let Err(_) = check_json_limits_cfg(src, limits, mut error) {
         finalize_error(src, mut error)
         return Err(error)
     }
@@ -1604,6 +1626,89 @@ fn decode_value<T>(src: str, strict: bool) -> Result<T, JsonDecodeError> {
         return Err(error)
     }
     Ok(value)
+}
+
+fn decode_value<T>(src: str, strict: bool) -> Result<T, JsonDecodeError> {
+    decode_value_cfg.<T>(src, JsonCodecLimits.default(), strict)
+}
+
+/// Construct a value using explicit `JsonCodecLimits`.
+pub fn try_json_decode_with_limits<T>(src: str, limits: JsonCodecLimits) -> Result<T, JsonDecodeError> {
+    decode_value_cfg.<T>(src, limits, false)
+}
+
+/// Strict variant of `try_json_decode_with_limits`.
+pub fn try_json_decode_strict_with_limits<T>(src: str, limits: JsonCodecLimits) -> Result<T, JsonDecodeError> {
+    decode_value_cfg.<T>(src, limits, true)
+}
+
+/// Lossless standard Base64 encoding of a binary body into an owned JSON-safe `String`.
+pub fn encode_base64_str(src: [u8]) -> String {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let mut out = String.with_capacity(((src.len() + 2usize) / 3usize) * 4usize)
+    let mut i = 0usize
+    while i < src.len() {
+        let a = src[i].to_usize()
+        let has_b = i + 1usize < src.len()
+        let has_c = i + 2usize < src.len()
+        let b = if has_b { src[i + 1usize].to_usize() } else { 0usize }
+        let c = if has_c { src[i + 2usize].to_usize() } else { 0usize }
+        let i0 = a >> 2u32
+        let i1 = ((a & 3usize) << 4u32) | (b >> 4u32)
+        let i2 = ((b & 15usize) << 2u32) | (c >> 6u32)
+        let i3 = c & 63usize
+        out.push_str(alpha[i0..(i0 + 1usize)])
+        out.push_str(alpha[i1..(i1 + 1usize)])
+        if has_b { out.push_str(alpha[i2..(i2 + 1usize)]) } else { out.push_str("=") }
+        if has_c { out.push_str(alpha[i3..(i3 + 1usize)]) } else { out.push_str("=") }
+        i += 3usize
+    }
+    out
+}
+
+fn b64_val(b: u8) -> i32 {
+    if b >= 65u8 && b <= 90u8 { return (b - 65u8).to_i32() }
+    if b >= 97u8 && b <= 122u8 { return (b - 71u8).to_i32() }
+    if b >= 48u8 && b <= 57u8 { return (b + 4u8).to_i32() }
+    if b == 43u8 { return 62i32 }
+    if b == 47u8 { return 63i32 }
+    -1i32
+}
+
+/// Strict lossless standard Base64 decoder enforcing `max_bytes` output limit.
+pub fn decode_base64_bytes(src: str, max_bytes: usize) -> Result<Vec<u8>, FmtError> {
+    let b = src.as_bytes()
+    let n = b.len()
+    if (n & 3usize) != 0usize { return Err(FmtError.BufferTooSmall) }
+    let mut out: Vec<u8> = Vec.new()
+    let mut i = 0usize
+    while i < n {
+        let last = i + 4usize == n
+        let c0 = b64_val(b[i])
+        let c1 = b64_val(b[i + 1usize])
+        if c0 < 0i32 || c1 < 0i32 { return Err(FmtError.BufferTooSmall) }
+        let p2 = b[i + 2usize] == 61u8
+        let p3 = b[i + 3usize] == 61u8
+        if (p2 || p3) && !last { return Err(FmtError.BufferTooSmall) }
+        if p2 && !p3 { return Err(FmtError.BufferTooSmall) }
+        let c2 = if p2 { 0i32 } else { b64_val(b[i + 2usize]) }
+        let c3 = if p3 { 0i32 } else { b64_val(b[i + 3usize]) }
+        if c2 < 0i32 || c3 < 0i32 { return Err(FmtError.BufferTooSmall) }
+        if p2 && (c1 & 15i32) != 0i32 { return Err(FmtError.BufferTooSmall) }
+        if !p2 && p3 && (c2 & 3i32) != 0i32 { return Err(FmtError.BufferTooSmall) }
+        if out.len() >= max_bytes { return Err(FmtError.BufferTooSmall) }
+        out.push(((c0 << 2u32) | (c1 >> 4u32)).to_u8())
+        if !p2 {
+            if out.len() >= max_bytes { return Err(FmtError.BufferTooSmall) }
+            out.push((((c1 & 15i32) << 4u32) | (c2 >> 2u32)).to_u8())
+        }
+        if !p3 {
+            if out.len() >= max_bytes { return Err(FmtError.BufferTooSmall) }
+            out.push((((c2 & 3i32) << 6u32) | c3).to_u8())
+        }
+        i += 4usize
+    }
+    Ok(out)
 }
 
 /// Construct a fresh record, list, map, enum, or scalar from JSON in one pass.
@@ -1707,4 +1812,11 @@ test "serde comptime eq hash json sql" {
     let mut empty = SerdeRow { id: 0i32, active: false, label: String.from("") }
     let Ok(_) = sql_scan_into(["42", "true", "hat"], mut empty) else { assert false; return }
     assert empty.id == 42i32 && empty.active && empty.label == "hat"
+    let raw = [0u8, 255u8, 128u8, 1u8]
+    let b64 = encode_base64_str(raw)
+    assert b64 == "AP+AAQ=="
+    let Ok(back) = decode_base64_bytes(b64.as_str(), 16usize) else { assert false; return }
+    assert back.len() == 4usize && back[0] == 0u8 && back[1] == 255u8 && back[2] == 128u8 && back[3] == 1u8
+    let lim = JsonCodecLimits { max_bytes: 16usize, max_depth: 4usize }
+    assert try_json_decode_with_limits.<SerdeRow>(encoded.as_str(), lim).is_err()
 }
