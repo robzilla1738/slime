@@ -60,6 +60,55 @@ fn wasm32_rejects_parked_chan_waits_with_table_code_e0426() {
             err.message
         );
     }
+
+    // Both parked wait intrinsics emit the exact same [E0426] refusal; deduplicate lines.
+    let span = Span::synthetic();
+    let mut both = Module::new("v01_llvm_both_waits");
+    for (id, name, intr) in [
+        (0, "chan_recv_wait", MirIntrinsic::ChanRecvWait { elem_ty: Type::I32 }),
+        (1, "chan_send_wait", MirIntrinsic::ChanSendWait { elem_ty: Type::I32 }),
+    ] {
+        let mut stub = Function::new(name, Type::I32, span);
+        stub.id = FuncId(id);
+        stub.intrinsic = Some(intr);
+        let sb = stub.add_block();
+        stub.block_mut(sb).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::I32(0)),
+            span,
+        });
+        both.functions.push(stub);
+    }
+    let mut main = Function::new("main", Type::I32, span);
+    main.id = FuncId(2);
+    main.is_pub = true;
+    let b0 = main.add_block();
+    let b1 = main.add_block();
+    let b2 = main.add_block();
+    main.block_mut(b0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(FuncId(0)),
+        args: vec![],
+        dst: None,
+        next: b1,
+        span,
+    });
+    main.block_mut(b1).set_term(Terminator::Call {
+        callee: Operand::FuncRef(FuncId(1)),
+        args: vec![],
+        dst: None,
+        next: b2,
+        span,
+    });
+    main.block_mut(b2).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::I32(0)),
+        span,
+    });
+    both.functions.push(main);
+    both.entry_points.push(FuncId(2));
+    verify_module(&both).expect("verify");
+    let err = emit_module(&both, &CodegenOptions { target: Target::Wasm32, ..Default::default() })
+        .expect_err("wasm32 must refuse both parked waits");
+    assert_eq!(err.message.lines().count(), 1, "expected deduplicated refusal, got: {}", err.message);
+    assert!(err.message.starts_with("[E0426] "), "unexpected refusal: {}", err.message);
 }
 
 #[test]

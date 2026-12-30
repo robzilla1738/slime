@@ -1,6 +1,6 @@
-Content-Length: 185
+Content-Length: 254
 
-{"seq":1,"type":"response","request_seq":1,"success":true,"command":"initialize","body":{"supportsConfigurationDoneRequest":true,"supportsStepBack":true,"supportsDataBreakpoints":true}}Content-Length: 56
+{"seq":1,"type":"response","request_seq":1,"success":true,"command":"initialize","body":{"supportsConfigurationDoneRequest":true,"supportsStepBack":true,"supportsDataBreakpoints":true,"supportsExceptionInfoRequest":true,"supportsEvaluateForHovers":true}}Content-Length: 56
 
 {"seq":2,"type":"event","event":"initialized","body":{}}Content-Length: 87
 

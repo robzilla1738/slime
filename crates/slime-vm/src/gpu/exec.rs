@@ -333,7 +333,7 @@ fn run_single_stage(
     fiber.ret_val.checked_return(module, &module.functions[entry_idx])
 }
 
-fn build_compute_params(
+pub(super) fn build_compute_params(
     module: &GpuModule,
     func: &GpuFunction,
     lid: [u32; 3],
@@ -460,6 +460,12 @@ pub(super) struct ExecCtx<'a, 'm> {
     pub(super) storage_bindings: HashMap<u32, GpuGlobalId>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FiberStep {
+    Continue,
+    Yield(FiberYield),
+}
+
 impl<'a, 'm> ExecCtx<'a, 'm> {
     pub(super) fn tick(&mut self) -> Result<(), OracleError> {
         *self.steps += 1;
@@ -473,14 +479,23 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
     }
 
     pub(super) fn run_fiber(&mut self, fiber: &mut Fiber<'m>) -> Result<FiberYield, OracleError> {
+        loop {
+            match self.step_fiber(fiber)? {
+                FiberStep::Continue => {}
+                FiberStep::Yield(y) => return Ok(y),
+            }
+        }
+    }
+
+    pub(super) fn step_fiber(&mut self, fiber: &mut Fiber<'m>) -> Result<FiberStep, OracleError> {
         if fiber.done {
-            return Ok(FiberYield::Done);
+            return Ok(FiberStep::Yield(FiberYield::Done));
         }
         loop {
             self.tick()?;
             let Some(top) = fiber.cursors.pop() else {
                 fiber.done = true;
-                return Ok(FiberYield::Done);
+                return Ok(FiberStep::Yield(FiberYield::Done));
             };
             match top {
                 Cursor::Seq { stmts, idx } => {
@@ -589,16 +604,16 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                             fiber.cursors.clear();
                             fiber.returned = true;
                             fiber.done = true;
-                            return Ok(FiberYield::Done);
+                            return Ok(FiberStep::Yield(FiberYield::Done));
                         }
                         GpuStmt::Discard => {
                             fiber.discarded = true;
                             fiber.cursors.clear();
                             fiber.done = true;
-                            return Ok(FiberYield::Done);
+                            return Ok(FiberStep::Yield(FiberYield::Done));
                         }
                         GpuStmt::Barrier { barrier: b, .. } | GpuStmt::Expr(GpuExpr::Barrier(b)) => {
-                            return Ok(FiberYield::Barrier(*b));
+                            return Ok(FiberStep::Yield(FiberYield::Barrier(*b)));
                         }
                         GpuStmt::Expr(e) => {
                             let _ = self.eval(e, &mut fiber.params, &mut fiber.locals)?;
@@ -799,6 +814,7 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                             ));
                         }
                     }
+                    return Ok(FiberStep::Continue);
                 }
                 Cursor::Loop {
                     body,
