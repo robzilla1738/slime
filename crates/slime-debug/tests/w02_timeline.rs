@@ -1222,7 +1222,13 @@ fn w02_round2_regressions_scrub_wasm_identity_origin_and_oob() {
             opt_level: "dev".to_owned(),
             build_id: "b".to_owned(),
             fidelity: ReplayFidelity::Exact,
-            covered_families: Default::default(),
+            covered_families: [
+                "chan_send".to_owned(),
+                "cap_call".to_owned(),
+                "tx_outcome".to_owned(),
+            ]
+            .into_iter()
+            .collect(),
             omitted_families: Default::default(),
             sampled_families: Default::default(),
             dropped_events: 0,
