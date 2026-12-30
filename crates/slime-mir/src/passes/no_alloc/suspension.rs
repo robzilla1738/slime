@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::ir::{Function, MirIntrinsic, Module, Statement};
+use crate::ir::{Function, MirIntrinsic, Module, Rvalue, Statement};
 use crate::span::{MirDiagnostic, Span};
 use crate::types::FuncId;
 
@@ -96,7 +96,11 @@ fn classify_intrinsic(func: &Function) -> Option<(ExecutionClass, &'static str)>
         MirIntrinsic::TaskSpawn { .. } => Some((ExecutionClass::MayPark, "TaskSpawn")),
         MirIntrinsic::ParForReduce { .. } => Some((ExecutionClass::MayPark, "ParForReduce")),
         MirIntrinsic::LockAcquire => Some((ExecutionClass::WorkerBlocking, "LockAcquire")),
+        MirIntrinsic::LockRelease => Some((ExecutionClass::WorkerBlocking, "LockRelease")),
         MirIntrinsic::LockWith { .. } => Some((ExecutionClass::WorkerBlocking, "LockWith")),
+        MirIntrinsic::LockDrop => Some((ExecutionClass::WorkerBlocking, "LockDrop")),
+        MirIntrinsic::ChanClose => Some((ExecutionClass::WorkerBlocking, "ChanClose")),
+        MirIntrinsic::ChanDrop => Some((ExecutionClass::WorkerBlocking, "ChanDrop")),
         MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } => {
             Some((ExecutionClass::Unknown, "IndirectCall"))
         }
@@ -110,8 +114,6 @@ fn classify_intrinsic(func: &Function) -> Option<(ExecutionClass, &'static str)>
         | MirIntrinsic::ChanTrySendOwned { .. }
         | MirIntrinsic::ChanTryRecv { .. }
         | MirIntrinsic::ChanRecvState { .. }
-        | MirIntrinsic::ChanClose
-        | MirIntrinsic::LockRelease
         | MirIntrinsic::FAsinF32
         | MirIntrinsic::FAcosF32
         | MirIntrinsic::FAsinF64
@@ -191,11 +193,21 @@ pub fn suspension_paths(module: &Module, root: &Function) -> Vec<SuspensionPath>
             reason,
             span: f.span,
         });
-        let attr_site = (f.is_worker_blocking && fid != root.id).then_some(Site {
-            class: ExecutionClass::WorkerBlocking,
-            reason: "WorkerBlocking",
-            span: f.span,
-        });
+        let attr_site = if f.is_worker_blocking && fid != root.id {
+            Some(Site {
+                class: ExecutionClass::WorkerBlocking,
+                reason: "WorkerBlocking",
+                span: f.span,
+            })
+        } else if f.is_may_park && fid != root.id {
+            Some(Site {
+                class: ExecutionClass::MayPark,
+                reason: "MayPark",
+                span: f.span,
+            })
+        } else {
+            None
+        };
         let indirect_sites = indirect.into_iter().map(|span| Site {
             class: ExecutionClass::Unknown,
             reason: "IndirectCall",
@@ -223,8 +235,139 @@ pub fn suspension_paths(module: &Module, root: &Function) -> Vec<SuspensionPath>
     paths
 }
 
-/// Classifies `root` across its transitive MIR call graph, including both
-/// allocation freedom and parking/blocking/indirect behavior.
+/// Real-time hazard outside parking/blocking (heap-freeing drop, hidden mutable global init).
+struct RealTimeExtraPath {
+    code: &'static str,
+    detail: String,
+    hops: Vec<(FuncId, Span)>,
+}
+
+struct DfsFrame {
+    fid: FuncId,
+    edges: Vec<(FuncId, Span)>,
+    next_idx: usize,
+}
+
+fn find_call_cycle(module: &Module, root: &Function) -> Option<Vec<(FuncId, Span)>> {
+    let mut state: HashMap<FuncId, u8> = HashMap::new();
+    let mut path: Vec<(FuncId, Span)> = vec![(root.id, root.span)];
+    let (direct, _) = callees_of(root);
+    state.insert(root.id, 1);
+    let mut stack = vec![DfsFrame {
+        fid: root.id,
+        edges: direct,
+        next_idx: 0,
+    }];
+
+    while let Some(frame) = stack.last_mut() {
+        if frame.next_idx >= frame.edges.len() {
+            state.insert(frame.fid, 2);
+            stack.pop();
+            path.pop();
+            continue;
+        }
+        let (callee, call_span) = frame.edges[frame.next_idx];
+        frame.next_idx += 1;
+        match state.get(&callee).copied().unwrap_or(0) {
+            1 => {
+                let start = path.iter().position(|(id, _)| *id == callee).unwrap_or(0);
+                let mut cyc = path[start..].to_vec();
+                cyc.push((callee, call_span));
+                return Some(cyc);
+            }
+            2 => continue,
+            _ => {
+                let Some(f) = module.functions.get(callee.index()) else {
+                    continue;
+                };
+                state.insert(callee, 1);
+                path.push((callee, call_span));
+                let (next_edges, _) = callees_of(f);
+                stack.push(DfsFrame {
+                    fid: callee,
+                    edges: next_edges,
+                    next_idx: 0,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn real_time_extra_paths(module: &Module, root: &Function) -> Vec<RealTimeExtraPath> {
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    let mut parent: HashMap<FuncId, (FuncId, Span)> = HashMap::new();
+    let mut queue = VecDeque::new();
+    visited.insert(root.id);
+    queue.push_back(root.id);
+
+    while let Some(fid) = queue.pop_front() {
+        let Some(f) = module.functions.get(fid.index()) else {
+            continue;
+        };
+        let mut push_extra = |code: &'static str, detail: String, span: Span| {
+            out.push(RealTimeExtraPath {
+                code,
+                detail,
+                hops: build_hops(&parent, root, fid, span),
+            });
+        };
+        match f.intrinsic.as_ref() {
+            Some(MirIntrinsic::AtomicU64Drop) => {
+                push_extra("E_ALLOC_IN_REAL_TIME", "AtomicU64Drop".to_owned(), f.span);
+            }
+            Some(MirIntrinsic::AtomicBoolDrop) => {
+                push_extra("E_ALLOC_IN_REAL_TIME", "AtomicBoolDrop".to_owned(), f.span);
+            }
+            _ => {}
+        }
+        for block in &f.blocks {
+            for stmt in &block.stmts {
+                match stmt {
+                    Statement::WriteGlobal { global, span, .. } => {
+                        let gname = module
+                            .globals
+                            .get(global.index())
+                            .map_or("?", |g| g.name.as_str());
+                        push_extra(
+                            "E_HIDDEN_INIT_IN_REAL_TIME",
+                            format!("mutable global write `{gname}`"),
+                            *span,
+                        );
+                    }
+                    Statement::Assign {
+                        rvalue: Rvalue::ReadGlobal(global),
+                        span,
+                        ..
+                    } => {
+                        let g = module.globals.get(global.index());
+                        if g.is_none_or(|def| def.is_mut) {
+                            let gname = g.map_or("?", |def| def.name.as_str());
+                            push_extra(
+                                "E_HIDDEN_INIT_IN_REAL_TIME",
+                                format!("mutable global read `{gname}`"),
+                                *span,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let (direct, _) = callees_of(f);
+        for (callee, span) in direct {
+            if visited.insert(callee) {
+                parent.insert(callee, (fid, span));
+                queue.push_back(callee);
+            }
+        }
+    }
+    out
+}
+
+/// Classifies `root` across its transitive MIR call graph, including allocation
+/// freedom, parking/blocking/indirect behavior, recursion, and hidden mutable-global init.
 pub fn classify_function_execution(
     module: &Module,
     root: &Function,
@@ -237,9 +380,14 @@ pub fn classify_function_execution(
         .unwrap_or(ExecutionClass::RealTimeSafe);
     if worst == ExecutionClass::RealTimeSafe
         && module.functions.iter().any(|f| f.id == root.id)
-        && !super::allocation_paths(module, root).is_empty()
     {
-        worst = ExecutionClass::WorkerBlocking;
+        if !super::allocation_paths(module, root).is_empty()
+            || !real_time_extra_paths(module, root).is_empty()
+        {
+            worst = ExecutionClass::WorkerBlocking;
+        } else if find_call_cycle(module, root).is_some() {
+            worst = ExecutionClass::Unknown;
+        }
     }
     (worst, paths)
 }
@@ -252,13 +400,49 @@ fn format_path(module: &Module, hops: &[(FuncId, Span)]) -> String {
 }
 
 /// Verifies every function in `roots` is strictly real-time safe (no allocation,
-/// no task parking, no worker-thread blocking, and no unverified indirect calls).
+/// no heap-freeing sync drops, no hidden mutable-global initialization, no
+/// unbounded recursion, no task parking, no worker-thread blocking, and no
+/// unverified indirect or foreign calls).
 pub fn check_real_time_roots(module: &Module, roots: &[FuncId]) -> Result<(), Vec<MirDiagnostic>> {
     let mut diags = Vec::new();
     for &rid in roots {
         let Some(root) = module.functions.get(rid.index()) else {
             continue;
         };
+        if let Some(cycle) = find_call_cycle(module, root) {
+            let path = format_path(module, &cycle);
+            let span = cycle.last().map_or(root.span, |&(_, sp)| sp);
+            let mut d = MirDiagnostic::error(
+                "E_RECURSION_IN_REAL_TIME",
+                format!(
+                    "@real_time function `{}` reaches unbounded recursion cycle: {path}",
+                    root.name
+                ),
+                span,
+            )
+            .with_func(&root.name);
+            d = d.with_note(format!("recursion cycle: {path}"));
+            diags.push(d);
+        }
+        for site in real_time_extra_paths(module, root) {
+            let Some(&(_, span)) = site.hops.last() else {
+                continue;
+            };
+            let path = format_path(module, &site.hops);
+            let mut d = MirDiagnostic::error(
+                site.code,
+                format!(
+                    "@real_time function `{}` reaches {} via shortest path: {path}",
+                    root.name, site.detail
+                ),
+                span,
+            )
+            .with_func(&root.name);
+            if site.hops.len() > 1 {
+                d = d.with_note(format!("shortest call path: {path}"));
+            }
+            diags.push(d);
+        }
         for site in super::allocation_paths(module, root) {
             if site.kind == "IndirectCall" || site.kind == "ProviderCall" || site.kind == "ForeignCall" {
                 continue;
