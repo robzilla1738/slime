@@ -41,34 +41,292 @@ pub struct CSharpPackageFiles {
 }
 
 fn validate_cs_type(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError> {
-    match ty {
-        AbiType::Void
-        | AbiType::Bool
-        | AbiType::I8
-        | AbiType::U8
-        | AbiType::I16
-        | AbiType::U16
-        | AbiType::I32
-        | AbiType::U32
-        | AbiType::I64
-        | AbiType::U64
-        | AbiType::Isize
-        | AbiType::Usize
-        | AbiType::F32
-        | AbiType::F64
-        | AbiType::Str
-        | AbiType::Handle(_) => Ok(()),
-        AbiType::Enum(id) if module.enums[id.0].is_unit_only() => Ok(()),
-        AbiType::Struct(id) => {
-            for f in &module.structs[id.0].fields {
-                validate_cs_type(module, &f.ty)?;
+    fn check(module: &ExportModule, ty: &AbiType, visiting: &mut Vec<(u8, usize)>) -> Result<(), AbiError> {
+        match ty {
+            AbiType::Void
+            | AbiType::Bool
+            | AbiType::I8
+            | AbiType::U8
+            | AbiType::I16
+            | AbiType::U16
+            | AbiType::I32
+            | AbiType::U32
+            | AbiType::I64
+            | AbiType::U64
+            | AbiType::Isize
+            | AbiType::Usize
+            | AbiType::F32
+            | AbiType::F64
+            | AbiType::Vec2
+            | AbiType::Vec3
+            | AbiType::Vec4
+            | AbiType::Mat4
+            | AbiType::Str
+            | AbiType::Handle(_)
+            | AbiType::CallerBuffer
+            | AbiType::OwnedBuffer
+            | AbiType::AbiError => Ok(()),
+            AbiType::Enum(id) => {
+                if module.enums[id.0].is_unit_only() {
+                    return Ok(());
+                }
+                if visiting.contains(&(1, id.0)) {
+                    return Err(AbiError::CyclicType {
+                        name: module.enums[id.0].name.clone(),
+                    });
+                }
+                visiting.push((1, id.0));
+                for v in &module.enums[id.0].variants {
+                    if let Some(p) = &v.payload {
+                        check(module, p, visiting)?;
+                    }
+                }
+                visiting.pop();
+                Ok(())
             }
-            Ok(())
+            AbiType::Struct(id) => {
+                if visiting.contains(&(0, id.0)) {
+                    return Err(AbiError::CyclicType {
+                        name: module.structs[id.0].name.clone(),
+                    });
+                }
+                visiting.push((0, id.0));
+                for f in &module.structs[id.0].fields {
+                    check(module, &f.ty, visiting)?;
+                }
+                visiting.pop();
+                Ok(())
+            }
+            AbiType::Slice { elem, .. } | AbiType::Array(elem, _) => check(module, elem, visiting),
+            AbiType::Option(inner) => {
+                if matches!(inner.as_ref(), AbiType::Void) {
+                    return Err(AbiError::InvalidSliceElement {
+                        detail: "C# emitter does not support Option<Void>".to_owned(),
+                    });
+                }
+                check(module, inner, visiting)
+            }
+            AbiType::Tuple(elems) => {
+                if elems.is_empty() {
+                    return Err(AbiError::InvalidSliceElement {
+                        detail: "C# emitter does not support empty Tuple".to_owned(),
+                    });
+                }
+                for e in elems {
+                    check(module, e, visiting)?;
+                }
+                Ok(())
+            }
+            AbiType::Result { ok, err } => {
+                check(module, ok, visiting)?;
+                check(module, err, visiting)
+            }
+            AbiType::Callback { params, ret, .. } => {
+                for p in params {
+                    check(module, p, visiting)?;
+                }
+                check(module, ret, visiting)
+            }
+            AbiType::AsyncCompletion { result } => check(module, result, visiting),
         }
-        AbiType::Slice { elem, .. } => validate_cs_type(module, elem),
-        other => Err(AbiError::InvalidSliceElement {
-            detail: format!("C# emitter does not yet support ABI type {other:?}"),
-        }),
+    }
+    check(module, ty, &mut Vec::new())
+}
+
+fn collect_all_cs_slices(module: &ExportModule) -> BTreeSet<String> {
+    fn visit(ty: &AbiType, out: &mut BTreeSet<String>, module: &ExportModule) {
+        match ty {
+            AbiType::Slice { elem, .. } => {
+                visit(elem, out, module);
+                out.insert(format!("Slime{}", module.mangle_type_name(ty)));
+            }
+            AbiType::Array(inner, _) | AbiType::Option(inner) => visit(inner, out, module),
+            AbiType::Tuple(elems) => {
+                for e in elems {
+                    visit(e, out, module);
+                }
+            }
+            AbiType::Result { ok, err } => {
+                visit(ok, out, module);
+                visit(err, out, module);
+            }
+            AbiType::Callback { params, ret, .. } => {
+                for p in params {
+                    visit(p, out, module);
+                }
+                visit(ret, out, module);
+            }
+            AbiType::AsyncCompletion { result } => visit(result, out, module),
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    for s in &module.structs {
+        for f in &s.fields {
+            visit(&f.ty, &mut out, module);
+        }
+    }
+    for e in &module.enums {
+        for v in &e.variants {
+            if let Some(p) = &v.payload {
+                visit(p, &mut out, module);
+            }
+        }
+    }
+    for f in &module.functions {
+        for p in &f.params {
+            visit(&p.ty, &mut out, module);
+        }
+        visit(&f.ret, &mut out, module);
+    }
+    out
+}
+
+fn emit_cs_type_deps(
+    module: &ExportModule,
+    ty: &AbiType,
+    emitted: &mut BTreeSet<String>,
+    out: &mut String,
+) {
+    match ty {
+        AbiType::Struct(id) => {
+            let s = &module.structs[id.0];
+            if !emitted.insert(format!("S:{}", s.name)) {
+                return;
+            }
+            for f in &s.fields {
+                emit_cs_type_deps(module, &f.ty, emitted, out);
+            }
+            out.push_str("[StructLayout(LayoutKind.Sequential)]\n");
+            let _ = writeln!(out, "public struct {} {{", cs_ident(&s.name));
+            for f in &s.fields {
+                let _ = writeln!(out, "    public {} {};", cs_type(module, &f.ty), cs_ident(&to_pascal_case(&f.name)));
+            }
+            out.push_str("}\n\n");
+        }
+        AbiType::Enum(id) => {
+            let e = &module.enums[id.0];
+            if e.is_unit_only() || !emitted.insert(format!("E:{}", e.name)) {
+                return;
+            }
+            for v in &e.variants {
+                if let Some(p) = &v.payload {
+                    emit_cs_type_deps(module, p, emitted, out);
+                }
+            }
+            let ename = cs_ident(&e.name);
+            for v in &e.variants {
+                let _ = writeln!(out, "public static class {}_{}Tag {{ public const int Value = {}; }}", e.name, v.name, v.tag);
+            }
+            let has_payload = e.variants.iter().any(|v| v.payload.is_some());
+            if has_payload {
+                out.push_str("[StructLayout(LayoutKind.Explicit)]\n");
+                let _ = writeln!(out, "public struct {ename}_Payload {{");
+                for v in &e.variants {
+                    if let Some(p) = &v.payload {
+                        let _ = writeln!(out, "    [FieldOffset(0)] public {} {};", cs_type(module, p), cs_ident(&v.name));
+                    }
+                }
+                out.push_str("}\n\n");
+                out.push_str("[StructLayout(LayoutKind.Sequential)]\n");
+                let _ = writeln!(out, "public struct {ename} {{ public int Tag; public {ename}_Payload Payload; }}\n");
+            } else {
+                out.push_str("[StructLayout(LayoutKind.Sequential)]\n");
+                let _ = writeln!(out, "public struct {ename} {{ public int Tag; }}\n");
+            }
+        }
+        AbiType::Array(inner, len) => {
+            let name = format!("Slime{}", module.mangle_type_name(ty));
+            if !emitted.insert(format!("H:{name}")) {
+                return;
+            }
+            emit_cs_type_deps(module, inner, emitted, out);
+            out.push_str("[StructLayout(LayoutKind.Sequential)]\n");
+            let _ = writeln!(out, "public struct {name} {{");
+            let ety = cs_type(module, inner);
+            for i in 0..*len {
+                let _ = writeln!(out, "    public {ety} E{i};");
+            }
+            out.push_str("}\n\n");
+        }
+        AbiType::Tuple(elems) => {
+            let name = format!("Slime{}", module.mangle_type_name(ty));
+            if !emitted.insert(format!("H:{name}")) {
+                return;
+            }
+            for e in elems {
+                emit_cs_type_deps(module, e, emitted, out);
+            }
+            out.push_str("[StructLayout(LayoutKind.Sequential)]\n");
+            let _ = writeln!(out, "public struct {name} {{");
+            for (i, e) in elems.iter().enumerate() {
+                let _ = writeln!(out, "    public {} Item{i};", cs_type(module, e));
+            }
+            out.push_str("}\n\n");
+        }
+        AbiType::Option(inner) => {
+            let name = format!("Slime{}", module.mangle_type_name(ty));
+            if !emitted.insert(format!("H:{name}")) {
+                return;
+            }
+            emit_cs_type_deps(module, inner, emitted, out);
+            out.push_str("[StructLayout(LayoutKind.Sequential)]\n");
+            let _ = writeln!(out, "public struct {name} {{ public byte IsSome; public {} Value; }}\n", cs_type(module, inner));
+        }
+        AbiType::Result { ok, err } => {
+            let name = format!("Slime{}", module.mangle_type_name(ty));
+            if !emitted.insert(format!("H:{name}")) {
+                return;
+            }
+            emit_cs_type_deps(module, ok, emitted, out);
+            emit_cs_type_deps(module, err, emitted, out);
+            let has_ok = !matches!(ok.as_ref(), AbiType::Void);
+            let has_err = !matches!(err.as_ref(), AbiType::Void);
+            if has_ok || has_err {
+                out.push_str("[StructLayout(LayoutKind.Explicit)]\n");
+                let _ = writeln!(out, "public struct {name}_Payload {{");
+                if has_ok {
+                    let _ = writeln!(out, "    [FieldOffset(0)] public {} Ok;", cs_type(module, ok));
+                }
+                if has_err {
+                    let _ = writeln!(out, "    [FieldOffset(0)] public {} Err;", cs_type(module, err));
+                }
+                out.push_str("}\n\n");
+                out.push_str("[StructLayout(LayoutKind.Sequential)]\n");
+                let _ = writeln!(out, "public struct {name} {{ public byte IsOk; public {name}_Payload Payload; }}\n");
+            } else {
+                out.push_str("[StructLayout(LayoutKind.Sequential)]\n");
+                let _ = writeln!(out, "public struct {name} {{ public byte IsOk; }}\n");
+            }
+        }
+        AbiType::Callback { params, ret, .. } => {
+            let name = format!("Slime{}", module.mangle_type_name(ty));
+            if !emitted.insert(format!("H:{name}")) {
+                return;
+            }
+            for p in params {
+                emit_cs_type_deps(module, p, emitted, out);
+            }
+            emit_cs_type_deps(module, ret, emitted, out);
+            let mut dparams = vec!["IntPtr userData".to_owned()];
+            for (i, p) in params.iter().enumerate() {
+                dparams.push(format!("{} arg{i}", cs_type(module, p)));
+            }
+            let _ = writeln!(out, "[UnmanagedFunctionPointer(CallingConvention.Cdecl)]\npublic delegate {} {name}Fn({});", cs_type(module, ret), dparams.join(", "));
+            out.push_str("[StructLayout(LayoutKind.Sequential)]\n");
+            let _ = writeln!(out, "public struct {name} {{ public IntPtr Fn; public IntPtr UserData; public IntPtr DropCtx; public uint Flags; public uint Reserved; }}\n");
+        }
+        AbiType::AsyncCompletion { result } => {
+            let name = format!("Slime{}", module.mangle_type_name(ty));
+            if !emitted.insert(format!("H:{name}")) {
+                return;
+            }
+            emit_cs_type_deps(module, result, emitted, out);
+            let _ = writeln!(out, "[UnmanagedFunctionPointer(CallingConvention.Cdecl)]\npublic delegate void {name}Fn(IntPtr userData, IntPtr err, IntPtr resultPtr, nuint resultLen);");
+            out.push_str("[StructLayout(LayoutKind.Sequential)]\n");
+            let _ = writeln!(out, "public struct {name} {{ public IntPtr OnComplete; public IntPtr UserData; public IntPtr DropCtx; public IntPtr Cancel; public uint State; public uint Reserved; }}\n");
+        }
+        _ => {}
     }
 }
 
@@ -107,6 +365,18 @@ pub fn emit_csharp_package(
 ) -> Result<CSharpPackageFiles, AbiError> {
     module.validate()?;
     validate_c_names(module)?;
+    for s in &module.structs {
+        for f in &s.fields {
+            validate_cs_type(module, &f.ty)?;
+        }
+    }
+    for e in &module.enums {
+        for v in &e.variants {
+            if let Some(p) = &v.payload {
+                validate_cs_type(module, p)?;
+            }
+        }
+    }
     for f in &module.functions {
         for p in &f.params {
             validate_cs_type(module, &p.ty)?;
@@ -200,28 +470,76 @@ pub fn emit_csharp_package(
          \x20       }\n\
          \x20   }\n\
          \x20   ~SlimeRetainedBuffer() => Dispose();\n\
+         }\n\n\
+         [StructLayout(LayoutKind.Sequential)]\n\
+         public struct SlimeVec2 { public float X; public float Y; }\n\n\
+         [StructLayout(LayoutKind.Sequential)]\n\
+         public struct SlimeVec3 { public float X; public float Y; public float Z; }\n\n\
+         [StructLayout(LayoutKind.Sequential)]\n\
+         public struct SlimeVec4 { public float X; public float Y; public float Z; public float W; }\n\n\
+         [StructLayout(LayoutKind.Sequential)]\n\
+         public struct SlimeMat4 { public unsafe fixed float Cols[16]; }\n\n\
+         [StructLayout(LayoutKind.Sequential)]\n\
+         public struct SlimeAbiError { public int Code; public int TrapCode; public uint Domain; public uint Reserved; public ulong RequiredLen; public SlimeStr Message; }\n\n\
+         [StructLayout(LayoutKind.Sequential)]\n\
+         public struct SlimeCallerBuffer { public IntPtr Ptr; public nuint Cap; public nuint Len; public nuint Align; }\n\n\
+         [StructLayout(LayoutKind.Sequential)]\n\
+         public struct SlimeAllocProvenance { public ulong OwnerId; public IntPtr Vtable; public IntPtr Ctx; }\n\n\
+         [StructLayout(LayoutKind.Sequential)]\n\
+         public struct SlimeOwnedBuffer { public IntPtr Ptr; public nuint Len; public nuint Cap; public nuint Align; public uint Flags; public uint Reserved; public SlimeAllocProvenance Provenance; }\n\n\
+         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]\n\
+         public delegate void SlimeDropCtxFn(IntPtr userData);\n\n\
+         public sealed class SlimeCallbackPin : IDisposable\n\
+         {\n\
+         \x20   private readonly GCHandle _fnPin;\n\
+         \x20   private readonly GCHandle _dropPin;\n\
+         \x20   private int _disposed;\n\
+         \x20   public IntPtr FnPtr { get; }\n\
+         \x20   public IntPtr DropPtr { get; }\n\
+         \x20   public SlimeCallbackPin(Delegate fn, SlimeDropCtxFn? dropCtx = null)\n\
+         \x20   {\n\
+         \x20       _fnPin = GCHandle.Alloc(fn);\n\
+         \x20       FnPtr = Marshal.GetFunctionPointerForDelegate(fn);\n\
+         \x20       if (dropCtx != null) { _dropPin = GCHandle.Alloc(dropCtx); DropPtr = Marshal.GetFunctionPointerForDelegate(dropCtx); }\n\
+         \x20   }\n\
+         \x20   public void Dispose()\n\
+         \x20   {\n\
+         \x20       if (Interlocked.Exchange(ref _disposed, 1) == 0)\n\
+         \x20       {\n\
+         \x20           if (_fnPin.IsAllocated) _fnPin.Free();\n\
+         \x20           if (_dropPin.IsAllocated) _dropPin.Free();\n\
+         \x20           GC.SuppressFinalize(this);\n\
+         \x20       }\n\
+         \x20   }\n\
+         \x20   ~SlimeCallbackPin() => Dispose();\n\
          }\n\n",
     );
 
-    for s in &module.structs {
-        cs.push_str("[StructLayout(LayoutKind.Sequential)]\n");
-        let _ = writeln!(cs, "public struct {} {{", cs_ident(&s.name));
-        for f in &s.fields {
-            let _ = writeln!(cs, "    public {} {};", cs_type(module, &f.ty), cs_ident(&to_pascal_case(&f.name)));
+    for e in &module.enums {
+        if e.is_unit_only() {
+            let _ = writeln!(cs, "public enum {} : int {{", cs_ident(&e.name));
+            for v in &e.variants {
+                let _ = writeln!(cs, "    {} = {},", cs_ident(&v.name), v.tag);
+            }
+            cs.push_str("}\n\n");
         }
-        cs.push_str("}\n\n");
     }
 
-    let mut emitted_slices = BTreeSet::new();
-    for f in &module.functions {
-        for p in &f.params {
-            if matches!(p.ty, AbiType::Slice { .. }) {
-                let sname = format!("Slime{}", module.mangle_type_name(&p.ty));
-                if emitted_slices.insert(sname.clone()) {
-                    let _ = writeln!(cs, "[StructLayout(LayoutKind.Sequential)]\npublic struct {sname} {{ public IntPtr Ptr; public nuint Len; }}\n");
-                }
-            }
+    for sname in collect_all_cs_slices(module) {
+        let _ = writeln!(cs, "[StructLayout(LayoutKind.Sequential)]\npublic struct {sname} {{ public IntPtr Ptr; public nuint Len; }}\n");
+    }
+
+    let mut emitted_types = BTreeSet::new();
+    for i in 0..module.structs.len() {
+        emit_cs_type_deps(module, &AbiType::Struct(crate::abi::StructId(i)), &mut emitted_types, &mut cs);
+    }
+    for (i, e) in module.enums.iter().enumerate() {
+        if !e.is_unit_only() {
+            emit_cs_type_deps(module, &AbiType::Enum(crate::abi::EnumId(i)), &mut emitted_types, &mut cs);
         }
+    }
+    for ty in module.collect_helper_types() {
+        emit_cs_type_deps(module, &ty, &mut emitted_types, &mut cs);
     }
 
     for h in &module.handles {
@@ -315,7 +633,15 @@ fn cs_type(module: &ExportModule, ty: &AbiType) -> String {
         AbiType::I16 => "short".to_owned(),
         AbiType::U16 => "ushort".to_owned(),
         AbiType::I32 => "int".to_owned(),
-        AbiType::U32 | AbiType::Enum(_) | AbiType::Handle(_) => "uint".to_owned(),
+        AbiType::U32 | AbiType::Handle(_) => "uint".to_owned(),
+        AbiType::Enum(id) => cs_ident(&module.enums[id.0].name),
+        AbiType::Vec2 => "SlimeVec2".to_owned(),
+        AbiType::Vec3 => "SlimeVec3".to_owned(),
+        AbiType::Vec4 => "SlimeVec4".to_owned(),
+        AbiType::Mat4 => "SlimeMat4".to_owned(),
+        AbiType::CallerBuffer => "SlimeCallerBuffer".to_owned(),
+        AbiType::OwnedBuffer => "SlimeOwnedBuffer".to_owned(),
+        AbiType::AbiError => "SlimeAbiError".to_owned(),
         AbiType::I64 => "long".to_owned(),
         AbiType::U64 => "ulong".to_owned(),
         AbiType::Isize => "nint".to_owned(),
@@ -324,7 +650,12 @@ fn cs_type(module: &ExportModule, ty: &AbiType) -> String {
         AbiType::F64 => "double".to_owned(),
         AbiType::Str => "SlimeStr".to_owned(),
         AbiType::Struct(id) => cs_ident(&module.structs[id.0].name),
-        AbiType::Slice { .. } => format!("Slime{}", module.mangle_type_name(ty)),
-        _ => "IntPtr".to_owned(),
+        AbiType::Slice { .. }
+        | AbiType::Array(..)
+        | AbiType::Tuple(_)
+        | AbiType::Option(_)
+        | AbiType::Result { .. }
+        | AbiType::Callback { .. }
+        | AbiType::AsyncCompletion { .. } => format!("Slime{}", module.mangle_type_name(ty)),
     }
 }

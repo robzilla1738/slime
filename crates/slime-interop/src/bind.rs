@@ -378,6 +378,8 @@ pub struct BoundHeader {
     pub functions: Vec<BoundFunc>,
     /// Detected `@linear` handle wrapper pairs.
     pub linear_handles: Vec<LinearHandlePair>,
+    /// Parsed variadic C declarations (fixed prefix + return type) available for trampoline generation.
+    pub variadics: Vec<BoundFunc>,
     /// Skipped variadic or unsupported declarations.
     pub skipped: Vec<SkippedDecl>,
 }
@@ -612,6 +614,7 @@ fn parse_clang_ast_json_with_siblings(
     let mut enums_list: Vec<BoundEnum> = Vec::new();
     let mut seen_enum_variants: BTreeSet<String> = BTreeSet::new();
     let mut funcs_map: BTreeMap<String, BoundFunc> = BTreeMap::new();
+    let mut variadics_map: BTreeMap<String, BoundFunc> = BTreeMap::new();
     let mut skipped: Vec<SkippedDecl> = Vec::new();
     let mut skipped_names: BTreeSet<String> = BTreeSet::new();
     let mut last_file: Option<String> = None;
@@ -795,9 +798,18 @@ fn parse_clang_ast_json_with_siblings(
                         .and_then(Json::as_str)
                         .is_some_and(|qt| qt.contains("..."));
                 if is_variadic {
+                    let fn_qt = node
+                        .get("type")
+                        .and_then(|t| t.get("qualType"))
+                        .and_then(Json::as_str)
+                        .unwrap_or("int ()");
+                    let ret_qt = extract_return_qual_type(fn_qt);
+                    let ret_raw = parse_c_type_with_width(ret_qt, None, long_is_64);
+                    let ret = resolve_scalar_typedefs(ret_raw, &raw_typedefs, 0, long_is_64);
+                    let params = extract_fn_params(node, &raw_typedefs, long_is_64);
                     if skipped_names.insert(name.to_owned()) {
-                        let fixed = extract_fn_params(node, &raw_typedefs, long_is_64)
-                            .into_iter()
+                        let fixed = params
+                            .iter()
                             .map(|p| format!("{}: {}", p.name, p.ty.to_slime()))
                             .collect::<Vec<_>>()
                             .join(", ");
@@ -811,6 +823,17 @@ fn parse_clang_ast_json_with_siblings(
                             reason,
                         });
                     }
+                    let (has_mut_ptr, has_callback, fidelity, fidelity_reason) =
+                        classify_fn_fidelity(&params, &ret);
+                    variadics_map.entry(name.to_owned()).or_insert(BoundFunc {
+                        name: name.to_owned(),
+                        params,
+                        ret,
+                        has_callback,
+                        has_mut_ptr,
+                        fidelity,
+                        fidelity_reason,
+                    });
                     continue;
                 }
                 let fn_qt = node
@@ -905,6 +928,7 @@ fn parse_clang_ast_json_with_siblings(
     typedef_list.retain(|td| !structs_map.contains_key(&td.name));
 
     let functions: Vec<BoundFunc> = funcs_map.into_values().collect();
+    let variadics: Vec<BoundFunc> = variadics_map.into_values().collect();
     let linear_handles = detect_linear_handles(&functions, &raw_typedefs, &structs_map, long_is_64);
     let capability_name = format!("{}Cap", to_pascal_case(package_name));
 
@@ -918,6 +942,7 @@ fn parse_clang_ast_json_with_siblings(
         constants: Vec::new(),
         functions,
         linear_handles,
+        variadics,
         skipped,
     })
 }
@@ -2684,13 +2709,164 @@ fn ctype_to_c_scalar(ty: &CType) -> Option<&'static str> {
     })
 }
 
+/// Fixed-arity trampoline specification for a variadic C declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VariadicWrapperSpec {
+    /// Original variadic C function symbol present in `bound.variadics`.
+    pub c_symbol: String,
+    /// Generated fixed-arity wrapper function name.
+    pub wrapper_name: String,
+    /// Concrete C types supplied for the variadic `...` tail arguments.
+    pub extra_args: Vec<CType>,
+}
+
+fn is_clean_c_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else { return false };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn ctype_to_c_decl(ty: &CType) -> Result<String, BindError> {
+    match ty {
+        CType::Void => Ok("void".to_owned()),
+        CType::Bool => Ok("_Bool".to_owned()),
+        CType::I8 => Ok("int8_t".to_owned()),
+        CType::U8 => Ok("uint8_t".to_owned()),
+        CType::I16 => Ok("int16_t".to_owned()),
+        CType::U16 => Ok("uint16_t".to_owned()),
+        CType::I32 => Ok("int32_t".to_owned()),
+        CType::U32 => Ok("uint32_t".to_owned()),
+        CType::I64 => Ok("int64_t".to_owned()),
+        CType::U64 => Ok("uint64_t".to_owned()),
+        CType::ISize => Ok("ptrdiff_t".to_owned()),
+        CType::USize => Ok("size_t".to_owned()),
+        CType::F32 => Ok("float".to_owned()),
+        CType::F64 => Ok("double".to_owned()),
+        CType::Named(name) if is_clean_c_ident(name) => Ok(name.clone()),
+        CType::Ptr { const_pointee, pointee } => {
+            let inner = ctype_to_c_decl(pointee)?;
+            let qual = if *const_pointee { "const " } else { "" };
+            Ok(format!("{qual}{inner} *"))
+        }
+        other => Err(BindError::Io(format!(
+            "unsupported variadic trampoline type: {other:?}"
+        ))),
+    }
+}
+
+/// Generates callable fixed-arity C11 trampoline wrappers and matching Slime
+/// `extern "c"` declarations for variadic C functions declared in `bound`.
+pub fn emit_variadic_trampolines(
+    bound: &BoundHeader,
+    header_include: &str,
+    specs: &[VariadicWrapperSpec],
+) -> Result<(String, String), BindError> {
+    if header_include.is_empty()
+        || header_include.contains('"')
+        || header_include.contains('\n')
+        || header_include.contains('\r')
+    {
+        return Err(BindError::Io(format!("invalid header include `{header_include}`")));
+    }
+    let mut c_out = String::new();
+    let _ = writeln!(c_out, "/* Generated fixed-arity C11 trampolines for variadic declarations. */");
+    let _ = writeln!(c_out, "#include \"{header_include}\"");
+    c_out.push_str("#include <stddef.h>\n#include <stdint.h>\n\n");
+
+    let mut slime_out = String::from("extern \"c\" {\n");
+    let mut used = BTreeSet::new();
+    for f in &bound.functions {
+        used.insert(f.name.clone());
+    }
+
+    for spec in specs {
+        if !is_clean_c_ident(&spec.wrapper_name) {
+            return Err(BindError::Io(format!(
+                "invalid wrapper identifier `{}`",
+                spec.wrapper_name
+            )));
+        }
+        if !used.insert(spec.wrapper_name.clone()) {
+            return Err(BindError::Io(format!(
+                "wrapper name `{}` collides with an existing symbol",
+                spec.wrapper_name
+            )));
+        }
+        let decl = bound
+            .variadics
+            .iter()
+            .find(|v| v.name == spec.c_symbol)
+            .ok_or_else(|| {
+                BindError::Io(format!("variadic symbol `{}` not found in header", spec.c_symbol))
+            })?;
+        let ret_c = ctype_to_c_decl(&decl.ret)?;
+        let ret_slime = decl.ret.to_slime();
+        let mut c_params = Vec::new();
+        let mut c_call_args = Vec::new();
+        let mut s_params = Vec::new();
+        for (i, p) in decl.params.iter().enumerate() {
+            if matches!(p.ty, CType::Void) {
+                return Err(BindError::Io(format!(
+                    "void fixed parameter in variadic `{}`",
+                    spec.c_symbol
+                )));
+            }
+            let pname = format!("p{i}");
+            c_params.push(format!("{} {pname}", ctype_to_c_decl(&p.ty)?));
+            c_call_args.push(pname.clone());
+            s_params.push(format!("{pname}: {}", p.ty.to_slime()));
+        }
+        for (i, ty) in spec.extra_args.iter().enumerate() {
+            if matches!(ty, CType::Void) {
+                return Err(BindError::Io(format!(
+                    "void variadic argument in wrapper `{}`",
+                    spec.wrapper_name
+                )));
+            }
+            let vname = format!("v{i}");
+            c_params.push(format!("{} {vname}", ctype_to_c_decl(ty)?));
+            // Apply explicit C11 default argument promotions for `...`.
+            let promoted = match ty {
+                CType::F32 => format!("(double){vname}"),
+                CType::Bool | CType::I8 | CType::U8 | CType::I16 | CType::U16 => {
+                    format!("(int){vname}")
+                }
+                _ => vname.clone(),
+            };
+            c_call_args.push(promoted);
+            s_params.push(format!("{vname}: {}", ty.to_slime()));
+        }
+        let c_sig = if c_params.is_empty() {
+            "void".to_owned()
+        } else {
+            c_params.join(", ")
+        };
+        let _ = writeln!(c_out, "{ret_c} {}({c_sig}) {{", spec.wrapper_name);
+        if matches!(decl.ret, CType::Void) {
+            let _ = writeln!(c_out, "    {}({});", decl.name, c_call_args.join(", "));
+        } else {
+            let _ = writeln!(c_out, "    return {}({});", decl.name, c_call_args.join(", "));
+        }
+        c_out.push_str("}\n\n");
+        let _ = writeln!(
+            slime_out,
+            "    pub fn {}({}) -> {ret_slime}",
+            spec.wrapper_name,
+            s_params.join(", ")
+        );
+    }
+    slime_out.push_str("}\n");
+    Ok((c_out, slime_out))
+}
+
 /// Renders explicit diagnostics for every skipped variadic C function.
 pub fn format_variadic_wrapper_notes(bound: &BoundHeader) -> String {
     let mut out = String::new();
     for sk in bound.skipped.iter().filter(|s| s.reason.contains("variadic")) {
         let _ = writeln!(
             out,
-            "variadic `{}`: {} — provide a fixed-arity C trampoline before calling from Slime",
+            "variadic `{}`: {} — use `emit_variadic_trampolines` to generate typed fixed-arity C wrappers",
             sk.name, sk.reason
         );
     }

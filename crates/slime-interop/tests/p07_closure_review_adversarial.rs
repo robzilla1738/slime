@@ -525,10 +525,16 @@ fn adv_kotlin_rejections_cycles_and_mock_jni_leak_audit() {
                 no_alloc: true,
             }],
         };
-        assert!(
-            emit_kotlin_package(&bm, &KotlinEmitOptions::default()).is_err(),
-            "DEFECT: kotlin_emit accepted unsupported nested field type {bad:?}"
-        );
+        if matches!(bad, AbiType::Enum(_) | AbiType::Tuple(_) | AbiType::Option(_) | AbiType::Result { .. }) {
+            let ok_pkg = emit_kotlin_package(&bm, &KotlinEmitOptions::default())
+                .unwrap_or_else(|e| panic!("kotlin_emit should support nested {bad:?}: {e}"));
+            assert!(ok_pkg.java_jni_src.contains("public static final class Bad"));
+        } else {
+            assert!(
+                emit_kotlin_package(&bm, &KotlinEmitOptions::default()).is_err(),
+                "DEFECT: kotlin_emit accepted unsupported nested field type {bad:?}"
+            );
+        }
     }
 
     // 2. Reject cyclic structs without stack overflow.
