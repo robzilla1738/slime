@@ -1396,104 +1396,6 @@ impl TypeCtx {
     }
 }
 
-fn subst_const_expr(expr: &slime_hir::ConstLenExpr, args: &[Ty]) -> Box<slime_hir::ConstLenExpr> {
-    use slime_hir::ConstLenExpr;
-    Box::new(match expr {
-        ConstLenExpr::Lit(n) => ConstLenExpr::Lit(*n),
-        ConstLenExpr::Param(idx, name) => match args.get(*idx as usize) {
-            Some(Ty::ConstVal(k)) => ConstLenExpr::Lit(*k),
-            Some(Ty::TypeParam(p, pn)) => ConstLenExpr::Param(*p, pn.clone()),
-            _ => ConstLenExpr::Param(*idx, name.clone()),
-        },
-        ConstLenExpr::Binary { op, lhs, rhs } => ConstLenExpr::Binary {
-            op: *op,
-            lhs: subst_const_expr(lhs, args),
-            rhs: subst_const_expr(rhs, args),
-        },
-    })
-}
-
-/// Substitutes generic type parameters `TypeParam(idx, _)` using `args`.
-pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
-    match ty {
-        Ty::TypeParam(idx, _) => args.get(*idx as usize).cloned().unwrap_or_else(|| ty.clone()),
-        Ty::TypeRef(t) => Ty::TypeRef(Box::new(subst_ty(t, args))),
-        Ty::Option(t) => Ty::Option(Box::new(subst_ty(t, args))),
-        Ty::Result(t, e) => Ty::Result(Box::new(subst_ty(t, args)), Box::new(subst_ty(e, args))),
-        Ty::VecList(t) => Ty::VecList(Box::new(subst_ty(t, args))),
-        Ty::Table(t) => Ty::Table(Box::new(subst_ty(t, args))),
-        Ty::Columns(t) => Ty::Columns(Box::new(subst_ty(t, args))),
-        Ty::ColumnsView { elem, fields } => Ty::ColumnsView {
-            elem: Box::new(subst_ty(elem, args)),
-            fields: fields.clone(),
-        },
-        Ty::Id(t) => Ty::Id(Box::new(subst_ty(t, args))),
-        Ty::Map(k, v) => Ty::Map(Box::new(subst_ty(k, args)), Box::new(subst_ty(v, args))),
-        Ty::MapEntry(k, v) => Ty::MapEntry(Box::new(subst_ty(k, args)), Box::new(subst_ty(v, args))),
-        Ty::Set(t) => Ty::Set(Box::new(subst_ty(t, args))),
-        Ty::Owned(v) => Ty::Owned(Box::new(subst_ty(v, args))),
-        Ty::Shared(t) => Ty::Shared(Box::new(subst_ty(t, args))),
-        Ty::Box(t) => Ty::Box(Box::new(subst_ty(t, args))),
-        Ty::Ptr(t) => Ty::Ptr(Box::new(subst_ty(t, args))),
-        Ty::MutPtr(t) => Ty::MutPtr(Box::new(subst_ty(t, args))),
-        Ty::Secret(t) => Ty::Secret(Box::new(subst_ty(t, args))),
-        Ty::Chan(t) => Ty::Chan(Box::new(subst_ty(t, args))),
-        Ty::RecvState(t) => Ty::RecvState(Box::new(subst_ty(t, args))),
-        Ty::SendOwnedResult(t) => Ty::SendOwnedResult(Box::new(subst_ty(t, args))),
-        Ty::RecvWaitResult(t) => Ty::RecvWaitResult(Box::new(subst_ty(t, args))),
-        Ty::SendWaitResult(t) => Ty::SendWaitResult(Box::new(subst_ty(t, args))),
-        Ty::WaitEvent(t) => Ty::WaitEvent(Box::new(subst_ty(t, args))),
-        Ty::Lock(t) => Ty::Lock(Box::new(subst_ty(t, args))),
-        Ty::Iter(e) => Ty::Iter(Box::new(subst_ty(e, args))),
-        Ty::Closure { kind, params, ret } => Ty::Closure {
-            kind: *kind,
-            params: params.iter().map(|(m, t)| (*m, subst_ty(t, args))).collect(),
-            ret: Box::new(subst_ty(ret, args)),
-        },
-        Ty::Tape(i) => Ty::Tape(Box::new(subst_ty(i, args))),
-        Ty::Run(w, i) => Ty::Run(Box::new(subst_ty(w, args)), Box::new(subst_ty(i, args))),
-        Ty::Branch(w, i, p) => Ty::Branch(
-            Box::new(subst_ty(w, args)),
-            Box::new(subst_ty(i, args)),
-            Box::new(subst_ty(p, args)),
-        ),
-        Ty::DiffWitness(t) => Ty::DiffWitness(Box::new(subst_ty(t, args))),
-        Ty::Array(t, n) => {
-            let len = match n {
-                Some(ConstLen::Param(idx, _)) => match args.get(*idx as usize) {
-                    Some(Ty::ConstVal(k)) => Some(ConstLen::Value(*k)),
-                    Some(Ty::Infer(v)) => Some(ConstLen::Infer(*v)),
-                    Some(Ty::TypeParam(p, pn)) => Some(ConstLen::Param(*p, pn.clone())),
-                    Some(Ty::Error) => None,
-                    _ => n.clone(),
-                },
-                Some(ConstLen::Expr(expr)) => {
-                    match expr.eval(&|idx| match args.get(idx as usize) {
-                        Some(Ty::ConstVal(k)) => Some(*k),
-                        _ => None,
-                    }) {
-                        Ok(Some(k)) => Some(ConstLen::Value(k)),
-                        _ => Some(ConstLen::Expr(subst_const_expr(expr, args))),
-                    }
-                }
-                other => other.clone(),
-            };
-            Ty::Array(Box::new(subst_ty(t, args)), len)
-        }
-        Ty::Slice(t) => Ty::Slice(Box::new(subst_ty(t, args))),
-        Ty::View(t) => Ty::View(Box::new(subst_ty(t, args))),
-        Ty::MutView(t) => Ty::MutView(Box::new(subst_ty(t, args))),
-        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| subst_ty(t, args)).collect()),
-        Ty::Range(t) => Ty::Range(Box::new(subst_ty(t, args))),
-        Ty::Named(id, inner) => Ty::Named(*id, inner.iter().map(|t| subst_ty(t, args)).collect()),
-        Ty::Fn { params, ret, needs } => Ty::Fn {
-            params: params.iter().map(|(m, t)| (*m, subst_ty(t, args))).collect(),
-            ret: Box::new(subst_ty(ret, args)),
-            needs: needs.clone(),
-        },
-        other => other.clone(),
-    }
-}
 
 /// Maps a semantic type (unwrapping `view`/`mut` wrappers) to its built-in method owner symbol
 /// and generic type arguments, matching `std/` inherent `impl` blocks.
@@ -1537,3 +1439,5 @@ pub fn builtin_method_owner(ty: &Ty) -> Option<(BuiltinSym, Vec<Ty>)> {
         _ => return None,
     })
 }
+
+pub use crate::checker::generics::subst_ty;
