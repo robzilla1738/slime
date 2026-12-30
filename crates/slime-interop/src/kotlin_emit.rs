@@ -40,6 +40,60 @@ pub struct KotlinPackageFiles {
     pub jni_c_src: String,
 }
 
+fn validate_jni_type(ty: &AbiType) -> Result<(), AbiError> {
+    match ty {
+        AbiType::Void
+        | AbiType::Bool
+        | AbiType::I8
+        | AbiType::U8
+        | AbiType::I16
+        | AbiType::U16
+        | AbiType::I32
+        | AbiType::U32
+        | AbiType::I64
+        | AbiType::U64
+        | AbiType::Isize
+        | AbiType::Usize
+        | AbiType::F32
+        | AbiType::F64
+        | AbiType::Str
+        | AbiType::Handle(_) => Ok(()),
+        AbiType::Slice { elem, .. } => match elem.as_ref() {
+            AbiType::I8
+            | AbiType::U8
+            | AbiType::Bool
+            | AbiType::I16
+            | AbiType::U16
+            | AbiType::I32
+            | AbiType::U32
+            | AbiType::I64
+            | AbiType::U64
+            | AbiType::F32
+            | AbiType::F64 => Ok(()),
+            other => Err(AbiError::InvalidSliceElement {
+                detail: format!("Kotlin/JNI emitter does not yet support slice element {other:?}"),
+            }),
+        },
+        other => Err(AbiError::InvalidSliceElement {
+            detail: format!("Kotlin/JNI emitter does not yet support ABI type {other:?}"),
+        }),
+    }
+}
+
+fn jni_mangle_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '_' => out.push_str("_1"),
+            ';' => out.push_str("_2"),
+            '[' => out.push_str("_3"),
+            '.' | '/' => out.push('_'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Emits a typed Kotlin/JVM + zero-copy JNI package for `module`.
 pub fn emit_kotlin_package(
     module: &ExportModule,
@@ -47,10 +101,17 @@ pub fn emit_kotlin_package(
 ) -> Result<KotlinPackageFiles, AbiError> {
     module.validate()?;
     validate_c_names(module)?;
+    for f in &module.functions {
+        for p in &f.params {
+            validate_jni_type(&p.ty)?;
+        }
+        validate_jni_type(&f.ret)?;
+    }
 
     let pkg = &options.jvm_package;
-    let jni_pkg = pkg.replace('.', "_");
+    let jni_pkg = jni_mangle_segment(pkg);
     let mod_pascal = to_pascal_case(&module.name);
+    let jni_cls = jni_mangle_segment(&format!("{mod_pascal}Jni"));
     let lib = if options.lib_name.is_empty() {
         module.name.as_str()
     } else {
@@ -161,6 +222,7 @@ pub fn emit_kotlin_package(
     java.push_str("            return buffer;\n        }\n");
     java.push_str("        @Override public void close() {\n");
     java.push_str("            if (active.compareAndSet(true, false) && onRelease != null) { onRelease.run(); onRelease = null; }\n        }\n    }\n");
+    java.push_str("    public static native long directBufferAddress(ByteBuffer buf);\n");
     for f in &module.functions {
         let params: Vec<String> = f
             .params
@@ -172,26 +234,63 @@ pub fn emit_kotlin_package(
     }
     java.push_str("}\n");
 
-    let mut jni_c = String::with_capacity(2048);
+    let mut jni_c = String::with_capacity(3072);
     let _ = writeln!(jni_c, "/* Generated C11 JNI bridge for module `{}`. Zero-copy via GetDirectBufferAddress. */", module.name);
     jni_c.push_str("#include <jni.h>\n#include <stddef.h>\n#include <stdint.h>\n");
     let _ = writeln!(jni_c, "#include \"{}.h\"\n", module.name);
+    jni_c.push_str(
+        "static void slime_jni_throw_iae(JNIEnv *env, const char *msg) {\n\
+         \x20   jclass ex = (*env)->FindClass(env, \"java/lang/IllegalArgumentException\");\n\
+         \x20   if (ex) (*env)->ThrowNew(env, ex, msg);\n\
+         }\n\n\
+         static jbyteArray slime_jni_utf8_bytes(JNIEnv *env, jstring s) {\n\
+         \x20   if (!s) return NULL;\n\
+         \x20   jclass sc = (*env)->FindClass(env, \"java/lang/String\");\n\
+         \x20   jmethodID mid = (*env)->GetMethodID(env, sc, \"getBytes\", \"(Ljava/lang/String;)[B\");\n\
+         \x20   jstring cs = (*env)->NewStringUTF(env, \"UTF-8\");\n\
+         \x20   jbyteArray arr = (jbyteArray)(*env)->CallObjectMethod(env, s, mid, cs);\n\
+         \x20   (*env)->DeleteLocalRef(env, cs);\n\
+         \x20   (*env)->DeleteLocalRef(env, sc);\n\
+         \x20   return arr;\n\
+         }\n\n",
+    );
+    let addr_jname = format!("Java_{jni_pkg}_{jni_cls}_directBufferAddress");
+    let _ = writeln!(
+        jni_c,
+        "JNIEXPORT jlong JNICALL {addr_jname}(JNIEnv *env, jclass cls, jobject buf) {{\n\
+         \x20   (void)cls;\n\
+         \x20   if (!buf) return 0;\n\
+         \x20   void *p = (*env)->GetDirectBufferAddress(env, buf);\n\
+         \x20   if (!p) {{ slime_jni_throw_iae(env, \"direct ByteBuffer required\"); return 0; }}\n\
+         \x20   return (jlong)(uintptr_t)p;\n\
+         }}\n"
+    );
+
     for f in &module.functions {
-        let jname = format!("Java_{jni_pkg}_{mod_pascal}Jni_{}", f.name.replace('_', "_1"));
+        let jname = format!("Java_{jni_pkg}_{jni_cls}_{}", jni_mangle_segment(&f.name));
         let mut c_params = vec!["JNIEnv *env".to_owned(), "jclass cls".to_owned()];
         for p in &f.params {
             c_params.push(format!("{} {}", jni_c_type(&p.ty), p.name));
         }
         let jret = jni_c_type(&f.ret);
+        let default_ret = if matches!(f.ret, AbiType::Void) { "" } else { " 0" };
         let _ = writeln!(jni_c, "JNIEXPORT {jret} JNICALL {jname}({}) {{", c_params.join(", "));
         jni_c.push_str("    (void)env; (void)cls;\n");
         let mut call_args = Vec::new();
+        let mut str_cleanups = Vec::new();
         for p in &f.params {
             match &p.ty {
                 AbiType::Slice { elem, mutable } => {
                     let sname = format!("Slime{}", module.mangle_type_name(&p.ty));
-                    let _ = writeln!(jni_c, "    void *_ptr_{} = {name} ? (*env)->GetDirectBufferAddress(env, {name}) : NULL;", p.name, name = p.name);
-                    let _ = writeln!(jni_c, "    jlong _cap_{} = {name} ? (*env)->GetDirectBufferCapacity(env, {name}) : 0;", p.name, name = p.name);
+                    let _ = writeln!(jni_c, "    void *_ptr_{} = NULL;", p.name);
+                    let _ = writeln!(jni_c, "    jlong _cap_{} = 0;", p.name);
+                    let _ = writeln!(jni_c, "    if ({name}) {{", name = p.name);
+                    let _ = writeln!(jni_c, "        _ptr_{} = (*env)->GetDirectBufferAddress(env, {name});", p.name, name = p.name);
+                    let _ = writeln!(jni_c, "        _cap_{} = (*env)->GetDirectBufferCapacity(env, {name});", p.name, name = p.name);
+                    let _ = writeln!(jni_c, "        if (!_ptr_{} || _cap_{} < 0) {{", p.name, p.name);
+                    let _ = writeln!(jni_c, "            slime_jni_throw_iae(env, \"zero-copy Slime slice requires a direct ByteBuffer\");");
+                    let _ = writeln!(jni_c, "            return{default_ret};");
+                    jni_c.push_str("        }\n    }\n");
                     let esz = elem_size_hint(elem);
                     let _ = writeln!(jni_c, "    size_t _len_{} = _cap_{} > 0 ? (size_t)_cap_{} / {esz}u : 0u;", p.name, p.name, p.name);
                     let cast = if *mutable { "" } else { "const " };
@@ -199,9 +298,11 @@ pub fn emit_kotlin_package(
                     call_args.push(format!("_slice_{}", p.name));
                 }
                 AbiType::Str => {
-                    let _ = writeln!(jni_c, "    const char *_s_{} = {name} ? (*env)->GetStringUTFChars(env, {name}, NULL) : NULL;", p.name, name = p.name);
-                    let _ = writeln!(jni_c, "    jsize _sl_{} = {name} ? (*env)->GetStringUTFLength(env, {name}) : 0;", p.name, name = p.name);
-                    call_args.push(format!("(SlimeStr){{ _s_{}, (size_t)_sl_{} }}", p.name, p.name));
+                    let _ = writeln!(jni_c, "    jbyteArray _sarr_{} = slime_jni_utf8_bytes(env, {name});", p.name, name = p.name);
+                    let _ = writeln!(jni_c, "    jsize _sl_{} = _sarr_{} ? (*env)->GetArrayLength(env, _sarr_{}) : 0;", p.name, p.name, p.name);
+                    let _ = writeln!(jni_c, "    jbyte *_s_{} = _sarr_{} ? (*env)->GetByteArrayElements(env, _sarr_{}, NULL) : NULL;", p.name, p.name, p.name);
+                    call_args.push(format!("(SlimeStr){{ (const char *)_s_{}, (size_t)_sl_{} }}", p.name, p.name));
+                    str_cleanups.push(p.name.clone());
                 }
                 _ => call_args.push(p.name.clone()),
             }
@@ -209,17 +310,15 @@ pub fn emit_kotlin_package(
         let call = format!("{}({})", f.export_symbol, call_args.join(", "));
         if matches!(f.ret, AbiType::Void) {
             let _ = writeln!(jni_c, "    {call};");
-            for p in &f.params {
-                if matches!(p.ty, AbiType::Str) {
-                    let _ = writeln!(jni_c, "    if ({name} && _s_{name}) (*env)->ReleaseStringUTFChars(env, {name}, _s_{name});", name = p.name);
-                }
+            for name in &str_cleanups {
+                let _ = writeln!(jni_c, "    if (_sarr_{name} && _s_{name}) (*env)->ReleaseByteArrayElements(env, _sarr_{name}, _s_{name}, JNI_ABORT);");
+                let _ = writeln!(jni_c, "    if (_sarr_{name}) (*env)->DeleteLocalRef(env, _sarr_{name});");
             }
         } else {
             let _ = writeln!(jni_c, "    {jret} _ret = ({jret})({call});");
-            for p in &f.params {
-                if matches!(p.ty, AbiType::Str) {
-                    let _ = writeln!(jni_c, "    if ({name} && _s_{name}) (*env)->ReleaseStringUTFChars(env, {name}, _s_{name});", name = p.name);
-                }
+            for name in &str_cleanups {
+                let _ = writeln!(jni_c, "    if (_sarr_{name} && _s_{name}) (*env)->ReleaseByteArrayElements(env, _sarr_{name}, _s_{name}, JNI_ABORT);");
+                let _ = writeln!(jni_c, "    if (_sarr_{name}) (*env)->DeleteLocalRef(env, _sarr_{name});");
             }
             jni_c.push_str("    return _ret;\n");
         }
@@ -245,7 +344,7 @@ fn kt_type(ty: &AbiType) -> &'static str {
         AbiType::F32 => "Float",
         AbiType::F64 => "Double",
         AbiType::Str => "String",
-        AbiType::Slice { .. } | AbiType::CallerBuffer | AbiType::OwnedBuffer => "ByteBuffer",
+        AbiType::Slice { .. } => "ByteBuffer",
         _ => "Long",
     }
 }
@@ -261,7 +360,7 @@ fn java_type(ty: &AbiType) -> &'static str {
         AbiType::F32 => "float",
         AbiType::F64 => "double",
         AbiType::Str => "String",
-        AbiType::Slice { .. } | AbiType::CallerBuffer | AbiType::OwnedBuffer => "ByteBuffer",
+        AbiType::Slice { .. } => "ByteBuffer",
         _ => "long",
     }
 }
@@ -277,7 +376,7 @@ fn jni_c_type(ty: &AbiType) -> &'static str {
         AbiType::F32 => "jfloat",
         AbiType::F64 => "jdouble",
         AbiType::Str => "jstring",
-        AbiType::Slice { .. } | AbiType::CallerBuffer | AbiType::OwnedBuffer => "jobject",
+        AbiType::Slice { .. } => "jobject",
         _ => "jlong",
     }
 }

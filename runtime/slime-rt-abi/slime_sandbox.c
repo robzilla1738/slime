@@ -12,6 +12,7 @@
 #if !defined(_WIN32) && !defined(SLIME_FREESTANDING)
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -152,6 +153,23 @@ static void apply_limits(const SlimeSandboxLimits *lim) {
     }
 }
 
+static void close_inherited_fds(int keep_fd) {
+    struct rlimit rl;
+    long max_fd = 1024;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        if (rl.rlim_cur > 0 && rl.rlim_cur < 65536) {
+            max_fd = (long)rl.rlim_cur;
+        } else if (rl.rlim_cur >= 65536) {
+            max_fd = 65536;
+        }
+    }
+    for (int fd = 3; fd < (int)max_fd; fd++) {
+        if (fd != keep_fd) {
+            close(fd);
+        }
+    }
+}
+
 static void child_loop(
     int fd,
     uint32_t max_frame,
@@ -159,6 +177,7 @@ static void child_loop(
     SlimeSandboxHandlerFn handler,
     void *ctx) {
     (void)setpgid(0, 0);
+    close_inherited_fds(fd);
     apply_limits(limits);
     uint8_t *req_buf = (uint8_t *)malloc(max_frame);
     uint8_t *resp_buf = (uint8_t *)malloc(max_frame);
@@ -215,7 +234,9 @@ static void child_loop(
 
 static void kill_and_reap(SlimeSandbox *sb) {
     if (sb->child_pid > 0) {
-        (void)kill(sb->child_pid, SIGKILL);
+        if (kill(-sb->child_pid, SIGKILL) != 0 && errno == ESRCH) {
+            (void)kill(sb->child_pid, SIGKILL);
+        }
         int wstatus = 0;
         while (waitpid(sb->child_pid, &wstatus, 0) < 0 && errno == EINTR) {
         }
@@ -268,6 +289,8 @@ int32_t slime_sandbox_spawn(
         child_loop(fds[1], max_frame, limits, handler, handler_ctx);
     }
     close(fds[1]);
+    (void)setpgid(pid, pid);
+    (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
 #ifdef SO_NOSIGPIPE
     int one = 1;
     (void)setsockopt(fds[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
@@ -299,6 +322,10 @@ int32_t slime_sandbox_call(
     if (!sb || sb->closed || sb->child_crashed || sb->fd < 0) {
         set_sb_err(out_err, SLIME_ABI_ERR_STALE_HANDLE, 0u, "sandbox not running");
         return SLIME_ABI_ERR_STALE_HANDLE;
+    }
+    if (op == SLIME_SANDBOX_OP_SHUTDOWN) {
+        set_sb_err(out_err, SLIME_ABI_ERR_INVALID_ARG, 0u, "reserved shutdown opcode");
+        return SLIME_ABI_ERR_INVALID_ARG;
     }
     if (cancel && slime_cancel_token_is_cancelled(cancel)) {
         set_sb_err(out_err, SLIME_ABI_ERR_CANCELLED, 0u, "sandbox call cancelled");
@@ -431,7 +458,9 @@ int32_t slime_sandbox_destroy(SlimeSandbox *sb, SlimeAbiError *out_err) {
                 nanosleep(&ts, NULL);
             }
             if (!waited) {
-                (void)kill(sb->child_pid, SIGKILL);
+                if (kill(-sb->child_pid, SIGKILL) != 0 && errno == ESRCH) {
+                    (void)kill(sb->child_pid, SIGKILL);
+                }
                 while (waitpid(sb->child_pid, &wstatus, 0) < 0 && errno == EINTR) {
                 }
             }

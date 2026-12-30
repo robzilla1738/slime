@@ -14,11 +14,15 @@ use std::process::Command;
 
 use slime_interop::{
     bind_cpp_header, bind_header, emit_c_header, emit_conformance_c_header,
-    emit_ecosystem_package, emit_mjs_wrapper, emit_ownership_debug_shim, emit_sandbox_shim,
-    emit_ts_declarations, emit_union_accessors, fnv1a64, format_variadic_wrapper_notes,
-    million_array_expected_sum, shared_conformance_vectors, AbiField, AbiFunc, AbiParam,
-    AbiStruct, AbiType, BindOptions, BudgetDecl, CEmitOptions, CppBindOptions, Ecosystem,
-    ExportModule, SandboxPolicy, StructId, TsEmitOptions, MILLION_ELEM_LEN,
+    emit_csharp_package, emit_ecosystem_package, emit_go_package, emit_kotlin_package,
+    emit_mjs_wrapper, emit_ownership_debug_shim, emit_python_package, emit_sandbox_shim,
+    emit_swift_wrapper, emit_ts_declarations, emit_union_accessors, emit_wit_interface,
+    fnv1a64, format_variadic_wrapper_notes, million_array_expected_sum, parse_cpp_ast_summary,
+    shared_conformance_vectors, AbiEnum, AbiEnumVariant, AbiField, AbiFunc, AbiParam, AbiStruct,
+    AbiType, BindOptions, BudgetDecl, CEmitOptions, CppBindOptions, CSharpEmitOptions,
+    Ecosystem, EnumId, ExportModule, GoEmitOptions, HandleId, KotlinEmitOptions, OpaqueHandle,
+    Passing, PythonEmitOptions, SandboxPolicy, StructId, SwiftEmitOptions, TsEmitOptions,
+    WitEmitOptions, MILLION_ELEM_LEN,
 };
 
 struct CleanDir(PathBuf);
@@ -198,9 +202,14 @@ fn p07_emit_all_8_ecosystems_and_run_every_available_host() {
     let expected_sum = million_array_expected_sum();
     let expected_fnv = fnv1a64(b"slime-p07-ok");
 
+    let mut kotlin_mod = m.clone();
+    kotlin_mod.structs.clear();
+    kotlin_mod.functions.retain(|f| !matches!(f.ret, AbiType::Struct(_)));
+    assert!(emit_ecosystem_package(&m, Ecosystem::Kotlin, &dir.0.join("kotlin_rejected")).is_err());
     for eco in Ecosystem::ALL {
         let sub = dir.0.join(eco.slug());
-        let files = emit_ecosystem_package(&m, eco, &sub).expect("emit ecosystem");
+        let src_mod = if eco == Ecosystem::Kotlin { &kotlin_mod } else { &m };
+        let files = emit_ecosystem_package(src_mod, eco, &sub).expect("emit ecosystem");
         assert!(files.iter().any(|f| f == "conformance_vectors.json"));
         assert!(files.iter().any(|f| f == "slime_p07_conformance.h"));
     }
@@ -276,14 +285,14 @@ int main() {
         assert!(out.contains("CPP_OK"));
     }
 
-    // 2. Python 3 live execution (zero-copy 1M elements, forced gc.collect() during callback, cancellation, weakref.finalize).
+    // 2. Python 3 live execution (zero-copy 1M elements, forced gc.collect() inside C callback, itemsize mismatch rejection).
     if has_tool("python3") {
         let py_dir = dir.0.join("python");
         let py_test = format!(
             r#"
 import ctypes, gc, sys
 sys.path.insert(0, r"{py_dir}")
-from slime_p07core import P07coreClient, CancelToken, RetainedBuffer, ThreadAffinity, buffer_address
+from slime_p07core import P07coreClient, CancelToken, RetainedBuffer, ThreadAffinity, SlimeError, buffer_address
 
 client = P07coreClient(r"{shared_lib}")
 buf = (ctypes.c_float * 4)(1.0, 2.0, 3.0, 4.0)
@@ -298,17 +307,32 @@ addr = buffer_address(big)
 got = client.million_sum(big, addr)
 assert got == {expected_sum}, f"python sum={{got}}"
 
+# Reject itemsize mismatch (bytearray has itemsize=1 vs c_int32=4) rather than 4x overread.
+try:
+    client.million_sum(bytearray(40), 0)
+    raise AssertionError("expected SlimeError for itemsize mismatch")
+except SlimeError:
+    pass
+
 raw = bytearray(b"slime-p07-ok")
 assert client.stream_decode(raw) == {expected_fnv}
 
+# Run gc.collect() *inside* a C-invoked callback frame while a retained buffer is alive.
+gc_in_cb = [0]
+cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
+def _cb(v):
+    gc.collect()
+    gc_in_cb[0] = v + 1
+    return gc_in_cb[0]
+c_cb = cb_type(_cb)
 tok = CancelToken()
 assert not tok.is_cancelled
-tok.cancel()
-assert tok.is_cancelled
-gc.collect()
 rel = [0]
 with RetainedBuffer(big, lambda: rel.__setitem__(0, rel[0] + 1)) as rb:
+    assert c_cb(41) == 42 and gc_in_cb[0] == 42
     assert rb.active and rb.address == addr
+    tok.cancel()
+assert tok.is_cancelled
 assert rel[0] == 1
 ThreadAffinity().check()
 print("PYTHON_OK")
@@ -320,7 +344,7 @@ print("PYTHON_OK")
         assert!(out.contains("PYTHON_OK"));
     }
 
-    // 3. Node 26 / TS lifecycle + memory.grow() epoch + FinalizationRegistry + external AbortSignal.
+    // 3. Node 26 / TS lifecycle + real WebAssembly.Memory + memory.grow() epoch + external AbortSignal.
     if has_tool("node") {
         let node_dir = dir.0.join("node");
         let host_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/slime-rt-web/slime_host.mjs");
@@ -337,12 +361,19 @@ ac.abort();
 assert.equal(tok.cancelled, true);
 assert.throws(() => tok.throwIfCancelled());
 
-const mem = {{ generation: 1 }};
-const view = new Float32Array(4);
+const wasmMem = new WebAssembly.Memory({{ initial: 1, maximum: 4 }});
+const mem = {{
+  generation: 0,
+  get buffer() {{ return wasmMem.buffer; }},
+  grow(pages) {{ const prev = wasmMem.grow(pages); this.generation++; return prev; }},
+}};
+const view = new Float32Array(mem.buffer, 0, 4);
+view.set([1, 2, 3, 4]);
 let relCount = 0;
 const rb = retainBuffer(mem, view, () => {{ relCount++; }});
 assert.equal(rb.view, view);
-mem.generation = 2; // simulate memory.grow()
+assert.equal(rb.view[3], 4);
+mem.grow(1); // real WebAssembly.Memory.grow() detaches ArrayBuffer
 assert.throws(() => rb.view, /memory grew/);
 rb.release();
 rb.release();
@@ -486,21 +517,21 @@ using Slime.P07core;
 class Program {{
     static unsafe void Main() {{
         float[] buf = [1f, 2f, 3f, 4f];
+        var srSpan = P07core.ScaleAndSumSpan(buf, 2.0f);
+        if ((ulong)srSpan.Sum != 20) throw new Exception("span scale sum mismatch");
         fixed (float* p = buf) {{
-            var sr = P07coreNative.ScaleAndSum(new SlimeMutSlice_F32 {{ Ptr = (IntPtr)p, Len = 4 }}, 2.0f);
+            var sr = P07coreNative.ScaleAndSum(new SlimeMutSlice_F32 {{ Ptr = (IntPtr)p, Len = 4 }}, 1.0f);
             if ((ulong)sr.Sum != 20) throw new Exception("scale sum mismatch");
         }}
         int[] big = new int[{MILLION_ELEM_LEN}];
         for (int i = 0; i < big.Length; i++) big[i] = i % 7;
         fixed (int* bp = big) {{
-            ulong got = P07coreNative.MillionSum(new SlimeSlice_I32 {{ Ptr = (IntPtr)bp, Len = (nuint)big.Length }}, (ulong)bp);
+            ulong got = P07core.MillionSumSpan(big, (ulong)bp);
             if (got != {expected_sum}UL) throw new Exception($"million mismatch: {{got}}");
         }}
         byte[] raw = System.Text.Encoding.UTF8.GetBytes("slime-p07-ok");
-        fixed (byte* rp = raw) {{
-            ulong h = P07coreNative.StreamDecode(new SlimeSlice_U8 {{ Ptr = (IntPtr)rp, Len = (nuint)raw.Length }});
-            if (h != {expected_fnv}UL) throw new Exception("fnv mismatch");
-        }}
+        ulong h = P07core.StreamDecodeSpan(raw);
+        if (h != {expected_fnv}UL) throw new Exception("fnv mismatch");
         var tok = new SlimeCancelToken(); tok.Cancel();
         if (!tok.IsCancelled) throw new Exception("cancel mismatch");
         int rel = 0;
@@ -578,8 +609,16 @@ public class Run {{
         ByteBuffer db = ByteBuffer.allocateDirect({MILLION_ELEM_LEN} * 4).order(ByteOrder.nativeOrder());
         IntBuffer ib = db.asIntBuffer();
         for (int i = 0; i < {MILLION_ELEM_LEN}; i++) ib.put(i, i % 7);
-        long got = P07coreJni.million_sum(db, 0L);
+        long addr = P07coreJni.directBufferAddress(db);
+        if (addr == 0L) throw new RuntimeException("directBufferAddress returned 0");
+        long got = P07coreJni.million_sum(db, addr);
         if (got != {expected_sum}L) throw new RuntimeException("jni sum=" + got);
+        try {{
+            P07coreJni.million_sum(ByteBuffer.allocate(16), 0L);
+            throw new RuntimeException("expected IllegalArgumentException for non-direct buffer");
+        }} catch (IllegalArgumentException ok) {{
+            // expected
+        }}
         byte[] raw = "slime-p07-ok".getBytes(java.nio.charset.StandardCharsets.UTF_8);
         ByteBuffer sb = ByteBuffer.allocateDirect(raw.length);
         sb.put(raw);
@@ -618,6 +657,8 @@ fn p07_abi_v1_ts_envelopes_compile_and_run_in_node() {
         return;
     }
     let dir = CleanDir::new("ts_abi_v1");
+    let host_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/slime-rt-web/slime_host.mjs");
+    fs::copy(&host_src, dir.0.join("slime_host.mjs")).expect("copy host");
     let m = ExportModule {
         name: "cbmod".to_owned(),
         doc: None,
@@ -626,11 +667,177 @@ fn p07_abi_v1_ts_envelopes_compile_and_run_in_node() {
         structs: vec![],
         enums: vec![],
         handles: vec![],
+        functions: vec![
+            AbiFunc {
+                name: "run_cb".to_owned(),
+                export_symbol: "slime_run_cb".to_owned(),
+                doc: None,
+                params: vec![
+                    AbiParam {
+                        name: "cb".to_owned(),
+                        ty: AbiType::Callback {
+                            params: vec![AbiType::U32],
+                            ret: Box::new(AbiType::I32),
+                            thread_safe: true,
+                            reentrant: false,
+                        },
+                    },
+                    AbiParam {
+                        name: "done".to_owned(),
+                        ty: AbiType::AsyncCompletion { result: Box::new(AbiType::U64) },
+                    },
+                    AbiParam { name: "buf".to_owned(), ty: AbiType::CallerBuffer },
+                    AbiParam { name: "owned".to_owned(), ty: AbiType::OwnedBuffer },
+                    AbiParam { name: "err".to_owned(), ty: AbiType::AbiError },
+                ],
+                ret: AbiType::I32,
+                no_alloc: false,
+            },
+            AbiFunc {
+                name: "echo_owned".to_owned(),
+                export_symbol: "slime_echo_owned".to_owned(),
+                doc: None,
+                params: vec![AbiParam { name: "owned".to_owned(), ty: AbiType::OwnedBuffer }],
+                ret: AbiType::OwnedBuffer,
+                no_alloc: true,
+            },
+            AbiFunc {
+                name: "echo_err".to_owned(),
+                export_symbol: "slime_echo_err".to_owned(),
+                doc: None,
+                params: vec![AbiParam { name: "err".to_owned(), ty: AbiType::AbiError }],
+                ret: AbiType::AbiError,
+                no_alloc: true,
+            },
+        ],
+    };
+    let dts = emit_ts_declarations(&m, &TsEmitOptions::default()).expect("dts");
+    let mjs = emit_mjs_wrapper(&m, &TsEmitOptions::default()).expect("mjs");
+    assert!(dts.contains("AbortSignal"));
+    assert!(mjs.contains("AbortSignal"));
+    assert!(mjs.contains("FinalizationRegistry"));
+    assert!(mjs.contains("_CallbackTable"));
+    fs::write(dir.0.join("cbmod.mjs"), mjs).expect("write cbmod.mjs");
+    run_cmd(Command::new("node").args(["--check", &dir.0.join("cbmod.mjs").to_string_lossy()]), "node --check");
+
+    // Compile a real minimal WebAssembly module with exported memory and echo functions
+    // and exercise OwnedBuffer, AbiError (UTF-8 message), Callback, and AsyncCompletion live.
+    let run_mjs = format!(
+        r#"
+import assert from "node:assert/strict";
+import {{ loadCbmod }} from "{dir}/cbmod.mjs";
+
+// Minimal valid WASM binary exporting:
+// - memory (1 page)
+// - slime_run_cb(cb, done, buf, owned, err) -> i32 (stores cbId & doneId at addr 0,4; returns 42)
+// - slime_echo_owned(ret, arg) (copies 40 bytes from arg to ret)
+// - slime_echo_err(ret, arg) (copies 32 bytes from arg to ret)
+const wasmBytes = new Uint8Array([
+  0x00,0x61,0x73,0x6d, 0x01,0x00,0x00,0x00,
+  // Type section (id=1): 3 types (1 + 9 + 5 + 5 = 20 bytes)
+  0x01, 0x14, 0x03,
+    0x60, 0x05, 0x7f,0x7f,0x7f,0x7f,0x7f, 0x01, 0x7f, // t0: (5xi32)->i32
+    0x60, 0x02, 0x7f,0x7f, 0x00,                      // t1: (2xi32)->()
+    0x60, 0x02, 0x7f,0x7f, 0x00,                      // t2: (2xi32)->()
+  // Function section (id=3): 3 funcs
+  0x03, 0x04, 0x03, 0x00, 0x01, 0x02,
+  // Memory section (id=5): 1 mem, min=1 page
+  0x05, 0x03, 0x01, 0x00, 0x01,
+  // Export section (id=7): memory + 3 funcs
+  0x07, 0x3d, 0x04,
+    0x06, 0x6d,0x65,0x6d,0x6f,0x72,0x79, 0x02, 0x00,
+    0x0c, 0x73,0x6c,0x69,0x6d,0x65,0x5f,0x72,0x75,0x6e,0x5f,0x63,0x62, 0x00, 0x00,
+    0x10, 0x73,0x6c,0x69,0x6d,0x65,0x5f,0x65,0x63,0x68,0x6f,0x5f,0x6f,0x77,0x6e,0x65,0x64, 0x00, 0x01,
+    0x0e, 0x73,0x6c,0x69,0x6d,0x65,0x5f,0x65,0x63,0x68,0x6f,0x5f,0x65,0x72,0x72, 0x00, 0x02,
+  // Code section (id=10): 3 bodies
+  0x0a, 0x34, 0x03,
+    // f0: slime_run_cb: store i32.load(cb) at 0, i32.load(done) at 4, return 42
+    0x18, 0x00,
+      0x41,0x00, 0x20,0x00, 0x28,0x02,0x00, 0x36,0x02,0x00,
+      0x41,0x04, 0x20,0x01, 0x28,0x02,0x00, 0x36,0x02,0x00,
+      0x41,0x2a,
+    0x0b,
+    // f1: slime_echo_owned: memory.copy(ret, arg, 40)
+    0x0c, 0x00,
+      0x20,0x00, 0x20,0x01, 0x41,0x28, 0xfc,0x0a,0x00,0x00,
+    0x0b,
+    // f2: slime_echo_err: memory.copy(ret, arg, 32)
+    0x0c, 0x00,
+      0x20,0x00, 0x20,0x01, 0x41,0x20, 0xfc,0x0a,0x00,0x00,
+    0x0b,
+]);
+
+const mod = await loadCbmod(wasmBytes);
+const owned = mod.echo_owned({{
+  ptr: 0x100, len: 12, cap: 32, align: 8, flags: 1, ownerId: 0x0102030405060708n, freed: true, vtable: 0x200, ctx: 0x300,
+}});
+assert.equal(owned.ptr, 0x100);
+assert.equal(owned.len, 12);
+assert.equal(owned.cap, 32);
+assert.equal(owned.align, 8);
+assert.equal(owned.flags, 1);
+assert.equal(owned.freed, true);
+assert.equal(owned.ownerId, 0x0102030405060708n);
+assert.equal(owned.vtable, 0x200);
+assert.equal(owned.ctx, 0x300);
+
+const err = mod.echo_err({{ code: -7, trapCode: 3, domain: 2, requiredLen: 99n, message: "érror-ok" }});
+assert.equal(err.code, -7);
+assert.equal(err.trapCode, 3);
+assert.equal(err.domain, 2);
+assert.equal(err.requiredLen, 99n);
+assert.equal(err.message, "érror-ok");
+
+let syncDropped = 0;
+let asyncDropped = 0;
+let asyncPayload = null;
+const rc = mod.run_cb(
+  {{ fn: () => 7, dropCtx: () => {{ syncDropped++; }}, threadSafe: true, reentrant: false }},
+  {{ onComplete: (_e, bytes) => {{ asyncPayload = bytes; }}, dropCtx: () => {{ asyncDropped++; }} }},
+  {{ ptr: 0, cap: 0, len: 0, align: 1 }},
+  owned,
+  err,
+);
+assert.equal(rc, 42);
+assert.equal(syncDropped, 1, "sync callback must drop in finally");
+assert.equal(asyncDropped, 0, "async completion must outlive sync call");
+const cbId = mod.memory.view.getUint32(0, true);
+const doneId = mod.memory.view.getUint32(4, true);
+assert.throws(() => mod.callbacks.invoke(cbId), /already dropped|unknown callback/);
+mod.callbacks.invoke(doneId, null, new Uint8Array([9, 8]));
+assert.deepEqual(asyncPayload, new Uint8Array([9, 8]));
+assert.equal(asyncDropped, 1, "async completion drops once after invoke");
+assert.throws(() => mod.callbacks.invoke(doneId, null, new Uint8Array()), /already dropped|unknown callback/);
+console.log("TS_ABI_V1_OK");
+"#,
+        dir = dir.0.display()
+    );
+    fs::write(dir.0.join("run_cb.mjs"), run_mjs).expect("write run_cb.mjs");
+    let out = run_cmd(Command::new("node").arg(dir.0.join("run_cb.mjs")), "node cbmod e2e");
+    assert!(out.contains("TS_ABI_V1_OK"), "stdout={out}");
+}
+
+#[test]
+fn p07_round2_regressions_all_emitters() {
+    let dir = CleanDir::new("r2_reg");
+
+    // 1. Swift ABI v1 envelopes typecheck + invalid handle alignment rejected.
+    let env_mod = ExportModule {
+        name: "p07env".to_owned(),
+        doc: None,
+        budget: BudgetDecl::default(),
+        c_name_spans: Default::default(),
+        structs: vec![],
+        enums: vec![],
+        handles: vec![OpaqueHandle { name: "Sess".to_owned(), doc: None, destroy_symbol: "sess_drop".to_owned() }],
         functions: vec![AbiFunc {
-            name: "run_cb".to_owned(),
-            export_symbol: "slime_run_cb".to_owned(),
+            name: "env_call".to_owned(),
+            export_symbol: "slime_env_call".to_owned(),
             doc: None,
             params: vec![
+                AbiParam { name: "err".to_owned(), ty: AbiType::AbiError },
+                AbiParam { name: "cbuf".to_owned(), ty: AbiType::CallerBuffer },
+                AbiParam { name: "obuf".to_owned(), ty: AbiType::OwnedBuffer },
                 AbiParam {
                     name: "cb".to_owned(),
                     ty: AbiType::Callback {
@@ -644,22 +851,269 @@ fn p07_abi_v1_ts_envelopes_compile_and_run_in_node() {
                     name: "done".to_owned(),
                     ty: AbiType::AsyncCompletion { result: Box::new(AbiType::U64) },
                 },
-                AbiParam { name: "buf".to_owned(), ty: AbiType::CallerBuffer },
-                AbiParam { name: "owned".to_owned(), ty: AbiType::OwnedBuffer },
-                AbiParam { name: "err".to_owned(), ty: AbiType::AbiError },
             ],
             ret: AbiType::I32,
             no_alloc: false,
         }],
     };
-    let dts = emit_ts_declarations(&m, &TsEmitOptions::default()).expect("dts");
-    let mjs = emit_mjs_wrapper(&m, &TsEmitOptions::default()).expect("mjs");
-    assert!(dts.contains("AbortSignal"));
-    assert!(mjs.contains("AbortSignal"));
-    assert!(mjs.contains("FinalizationRegistry"));
-    assert!(mjs.contains("_CallbackTable"));
-    fs::write(dir.0.join("cbmod.mjs"), mjs).expect("p07 test");
-    run_cmd(Command::new("node").args(["--check", &dir.0.join("cbmod.mjs").to_string_lossy()]), "node --check");
+    assert!(emit_swift_wrapper(&env_mod, &SwiftEmitOptions::default(), |_, _| Passing::Value, |_| Some((5, 4))).is_err());
+    assert!(emit_swift_wrapper(&env_mod, &SwiftEmitOptions::default(), |_, _| Passing::Value, |_| Some((8, 3))).is_err());
+    assert!(emit_swift_wrapper(&env_mod, &SwiftEmitOptions::default(), |_, _| Passing::Value, |_| Some((8, 8))).is_ok());
+    let mut env_c_mod = env_mod.clone();
+    env_c_mod.handles.clear();
+    if has_tool("swiftc") {
+        let sw_dir = dir.0.join("swift_env");
+        fs::create_dir_all(&sw_dir).expect("mkdir swift_env");
+        let rt_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/slime-rt-abi");
+        fs::copy(rt_dir.join("slime_abi_v1.h"), sw_dir.join("slime_abi_v1.h")).expect("copy abi h");
+        let c_hdr = emit_c_header(&env_c_mod, &CEmitOptions::default()).expect("env c header");
+        fs::write(sw_dir.join("p07env.h"), c_hdr).expect("write env h");
+        fs::write(
+            sw_dir.join("module.modulemap"),
+            "module SlimeEnvC {\n    header \"p07env.h\"\n    export *\n}\n",
+        )
+        .expect("write modulemap");
+        let sw = emit_swift_wrapper(
+            &env_c_mod,
+            &SwiftEmitOptions { c_module_name: "SlimeEnvC".to_owned(), ..SwiftEmitOptions::default() },
+            |_, _| Passing::Value,
+            |_| None,
+        )
+        .expect("env swift");
+        fs::write(sw_dir.join("P07env.swift"), sw).expect("write env swift");
+        run_cmd(
+            Command::new("swiftc")
+                .args(["-typecheck", "-I"])
+                .arg(&sw_dir)
+                .arg(sw_dir.join("P07env.swift")),
+            "swiftc -typecheck ABI v1 envelopes",
+        );
+    }
+
+    // 2. Python forward-ref struct import + unsupported ABI type Err + keyword escaping.
+    let fwd_mod = ExportModule {
+        name: "pyfwd".to_owned(),
+        doc: None,
+        budget: BudgetDecl::default(),
+        c_name_spans: Default::default(),
+        structs: vec![
+            AbiStruct {
+                name: "Outer".to_owned(),
+                doc: None,
+                fields: vec![AbiField { name: "inner".to_owned(), doc: None, ty: AbiType::Struct(StructId(1)) }],
+            },
+            AbiStruct {
+                name: "Inner".to_owned(),
+                doc: None,
+                fields: vec![AbiField { name: "from".to_owned(), doc: None, ty: AbiType::I32 }],
+            },
+        ],
+        enums: vec![],
+        handles: vec![],
+        functions: vec![],
+    };
+    let py_fwd = emit_python_package(&fwd_mod, &PythonEmitOptions::default()).expect("py fwd");
+    if has_tool("python3") {
+        let pf = dir.0.join("pyfwd.py");
+        fs::write(&pf, &py_fwd.native_py).expect("write pyfwd.py");
+        run_cmd(
+            Command::new("python3").args(["-c", &format!("import importlib.util; s=importlib.util.spec_from_file_location('pyfwd', r'{}'); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); assert m.Outer._fields_[0][1] is m.Inner", pf.display())]),
+            "python forward-ref struct",
+        );
+    }
+    let bad_res_mod = ExportModule {
+        name: "badty".to_owned(),
+        doc: None,
+        budget: BudgetDecl::default(),
+        c_name_spans: Default::default(),
+        structs: vec![],
+        enums: vec![AbiEnum {
+            name: "Payload".to_owned(),
+            doc: None,
+            variants: vec![AbiEnumVariant { name: "Num".to_owned(), tag: 1, payload: Some(AbiType::I32) }],
+        }],
+        handles: vec![],
+        functions: vec![AbiFunc {
+            name: "eval_payload".to_owned(),
+            export_symbol: "slime_eval_payload".to_owned(),
+            doc: None,
+            params: vec![AbiParam { name: "p".to_owned(), ty: AbiType::Enum(EnumId(0)) }],
+            ret: AbiType::Result { ok: Box::new(AbiType::I32), err: Box::new(AbiType::Void) },
+            no_alloc: true,
+        }],
+    };
+    assert!(emit_python_package(&bad_res_mod, &PythonEmitOptions::default()).is_err());
+    assert!(emit_go_package(&bad_res_mod, &GoEmitOptions::default()).is_err());
+    assert!(emit_kotlin_package(&bad_res_mod, &KotlinEmitOptions::default()).is_err());
+    assert!(emit_csharp_package(&bad_res_mod, &CSharpEmitOptions::default()).is_err());
+
+    // 3. Go returning Handle passes `go vet`.
+    let go_hmod = ExportModule {
+        name: "goh".to_owned(),
+        doc: None,
+        budget: BudgetDecl::default(),
+        c_name_spans: Default::default(),
+        structs: vec![],
+        enums: vec![],
+        handles: vec![OpaqueHandle { name: "Sess".to_owned(), doc: None, destroy_symbol: "sess_drop".to_owned() }],
+        functions: vec![AbiFunc {
+            name: "open_sess".to_owned(),
+            export_symbol: "slime_open_sess".to_owned(),
+            doc: None,
+            params: vec![],
+            ret: AbiType::Handle(HandleId(0)),
+            no_alloc: true,
+        }],
+    };
+    let go_pkg = emit_go_package(&go_hmod, &GoEmitOptions::default()).expect("go handle");
+    assert!(go_pkg.go_src.contains("return newSess(_ret)"), "go={}", go_pkg.go_src);
+    if has_tool("go") {
+        let gdir = dir.0.join("go_h");
+        fs::create_dir_all(&gdir).expect("mkdir go_h");
+        let ch = emit_c_header(&go_hmod, &CEmitOptions::default()).expect("goh c hdr");
+        let rt_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/slime-rt-abi");
+        fs::copy(rt_dir.join("slime_abi_v1.h"), gdir.join("slime_abi_v1.h")).expect("copy abi h");
+        fs::write(gdir.join("goh.h"), ch).expect("write goh.h");
+        fs::write(gdir.join("go.mod"), go_pkg.go_mod).expect("write go.mod");
+        fs::write(gdir.join("goh.go"), go_pkg.go_src).expect("write goh.go");
+        run_cmd(Command::new("go").current_dir(&gdir).args(["vet", "./..."]), "go vet handle return");
+    }
+
+    // 4. Kotlin JNI `_1` escaping + C# XML escaping & keyword escaping.
+    let mut kt_mod = core_module();
+    kt_mod.structs.clear();
+    kt_mod.functions.retain(|f| !matches!(f.ret, AbiType::Struct(_)));
+    let kt_pkg = emit_kotlin_package(
+        &kt_mod,
+        &KotlinEmitOptions { jvm_package: "com.my_pkg".to_owned(), ..KotlinEmitOptions::default() },
+    )
+    .expect("kotlin my_pkg");
+    assert!(kt_pkg.jni_c_src.contains("Java_com_my_1pkg_P07coreJni_"), "jni={}", kt_pkg.jni_c_src);
+    let cs_pkg = emit_csharp_package(
+        &core_module(),
+        &CSharpEmitOptions { version: "1.0.0<beta>&1".to_owned(), ..CSharpEmitOptions::default() },
+    )
+    .expect("cs xml");
+    assert!(cs_pkg.csproj.contains("1.0.0&lt;beta&gt;&amp;1"));
+    assert!(cs_pkg.cs_src.contains("ScaleAndSumSpan"));
+
+    // 5. WIT result forms, keyword `%type`, empty tuple Err, kebab collision Err.
+    let wit_ok_mod = ExportModule {
+        name: "witok".to_owned(),
+        doc: None,
+        budget: BudgetDecl::default(),
+        c_name_spans: Default::default(),
+        structs: vec![],
+        enums: vec![],
+        handles: vec![],
+        functions: vec![
+            AbiFunc {
+                name: "unit_res".to_owned(),
+                export_symbol: "w1".to_owned(),
+                doc: None,
+                params: vec![AbiParam { name: "type".to_owned(), ty: AbiType::I32 }],
+                ret: AbiType::Result { ok: Box::new(AbiType::Void), err: Box::new(AbiType::Void) },
+                no_alloc: true,
+            },
+            AbiFunc {
+                name: "ok_res".to_owned(),
+                export_symbol: "w2".to_owned(),
+                doc: None,
+                params: vec![],
+                ret: AbiType::Result { ok: Box::new(AbiType::I32), err: Box::new(AbiType::Void) },
+                no_alloc: true,
+            },
+            AbiFunc {
+                name: "err_res".to_owned(),
+                export_symbol: "w3".to_owned(),
+                doc: None,
+                params: vec![],
+                ret: AbiType::Result { ok: Box::new(AbiType::Void), err: Box::new(AbiType::I32) },
+                no_alloc: true,
+            },
+        ],
+    };
+    let wit = emit_wit_interface(&wit_ok_mod, &WitEmitOptions::default()).expect("wit");
+    assert!(wit.contains("-> result;"), "wit={wit}");
+    assert!(wit.contains("-> result<s32>;"), "wit={wit}");
+    assert!(wit.contains("-> result<_, s32>;"), "wit={wit}");
+    assert!(wit.contains("%type: s32"), "wit={wit}");
+    let wit_empty_tuple = ExportModule {
+        name: "witbad1".to_owned(),
+        doc: None,
+        budget: BudgetDecl::default(),
+        c_name_spans: Default::default(),
+        structs: vec![],
+        enums: vec![],
+        handles: vec![],
+        functions: vec![AbiFunc {
+            name: "f".to_owned(),
+            export_symbol: "f".to_owned(),
+            doc: None,
+            params: vec![AbiParam { name: "t".to_owned(), ty: AbiType::Tuple(vec![]) }],
+            ret: AbiType::Void,
+            no_alloc: true,
+        }],
+    };
+    assert!(emit_wit_interface(&wit_empty_tuple, &WitEmitOptions::default()).is_err());
+    let wit_collide = ExportModule {
+        name: "witbad2".to_owned(),
+        doc: None,
+        budget: BudgetDecl::default(),
+        c_name_spans: Default::default(),
+        structs: vec![],
+        enums: vec![],
+        handles: vec![],
+        functions: vec![
+            AbiFunc { name: "foo_bar".to_owned(), export_symbol: "f1".to_owned(), doc: None, params: vec![], ret: AbiType::Void, no_alloc: true },
+            AbiFunc { name: "fooBar".to_owned(), export_symbol: "f2".to_owned(), doc: None, params: vec![], ret: AbiType::Void, no_alloc: true },
+        ],
+    };
+    assert!(emit_wit_interface(&wit_collide, &WitEmitOptions::default()).is_err());
+
+    // 6. C++ bind regressions: invalid JSON rejected, sub/api.hpp no leak, std::map comma split, no `const const`, real try/catch, OS EXT.
+    assert!(parse_cpp_ast_summary("not valid json {{{", Path::new("api.hpp"), "api", "c++17").is_err());
+    let ast_fixture = r#"{
+      "kind": "TranslationUnitDecl",
+      "inner": [
+        { "kind": "CXXRecordDecl", "name": "Leaked", "loc": { "file": "sub/api.hpp" } },
+        { "kind": "CXXRecordDecl", "name": "Real", "loc": { "file": "api.hpp" },
+          "inner": [
+            { "kind": "CXXMethodDecl", "name": "put", "type": { "qualType": "void (const std::map<int, int> &)" } }
+          ]
+        }
+      ]
+    }"#;
+    let parsed = parse_cpp_ast_summary(ast_fixture, Path::new("api.hpp"), "api", "c++17").expect("parse cpp");
+    assert_eq!(parsed.classes.len(), 1);
+    assert_eq!(parsed.classes[0].name, "Real");
+    assert_eq!(parsed.classes[0].methods[0].params.len(), 1);
+    assert!(parsed.c_shim_cpp.contains("try {") && parsed.c_shim_cpp.contains("catch (...)"));
+    assert!(!parsed.c_shim_cpp.contains("const const"));
+    assert!(parsed.slime_source.contains("extern \"c\""));
+    assert!(parsed.build_script_sh.contains("Darwin) EXT=dylib"));
+
+    // 7. c_sandbox rejects invalid C name and emits dispatch switch; union accessors & `__` guard compile.
+    let mut bad_sb = core_module();
+    bad_sb.name = "bad-mod".to_owned();
+    assert!(emit_sandbox_shim(&bad_sb, &SandboxPolicy::default()).is_err());
+    let ok_sb = emit_sandbox_shim(&core_module(), &SandboxPolicy::default()).expect("ok sandbox shim");
+    assert!(ok_sb.contains("slime_p07core_sandbox_dispatch") && ok_sb.contains("switch (op)"));
+
+    let u_hdr = dir.0.join("u_test.h");
+    fs::write(&u_hdr, "typedef struct H H;\nunion U { int i; float f; };\nvoid h_drop(int tag, H *h);\nint h_out(H **out);\n").expect("write u_test.h");
+    let u_bound = bind_header(&BindOptions::new(&u_hdr, "a__b", dir.0.join("u_pkg"))).expect("bind u_test");
+    let u_acc = emit_union_accessors(&u_bound.header);
+    assert!(u_acc.contains("slime_union_U_get_i") && u_acc.contains("memcpy"), "u_acc={u_acc}");
+    let u_file = dir.0.join("u_acc.h");
+    fs::write(&u_file, u_acc).expect("write u_acc.h");
+    run_cmd(
+        Command::new("clang").args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"]).arg(&u_file),
+        "compile union accessors C11",
+    );
+    let dbg_shim = emit_ownership_debug_shim(&u_bound.header, "u_test.h");
+    assert!(dbg_shim.contains("SLIME_OWN_DBG_A_B_H"), "guard={dbg_shim}");
+    assert!(dbg_shim.contains("slime_dbg_begin_") && dbg_shim.contains("slime_dbg_end_"));
 }
 
 #[test]
@@ -690,7 +1144,7 @@ template struct Box<int>;
     let bound = bind_cpp_header(&opts).expect("bind_cpp_header");
     assert!(bound.classes.iter().any(|c| c.name == "Widget"), "classes={:?}", bound.classes);
     assert!(bound.c_shim_cpp.contains("noexcept"));
-    assert!(bound.c_shim_cpp.contains("may_throw"));
+    assert!(bound.c_shim_cpp.contains("try {") && bound.c_shim_cpp.contains("catch (...)"));
     assert!(bound.build_script_sh.contains("clang++"));
 
     // Real C11 compile check of emit_ownership_debug_shim and emit_sandbox_shim.
@@ -725,7 +1179,7 @@ template struct Box<int>;
 
 #[test]
 fn p07_direct_call_cost_parity_probe() {
-    // Measures direct C call vs thin Slime-style wrapper call cost on real installed zlib crc32.
+    // Measures direct C call vs a `noinline` C wrapper call (NOT a Slime-imported extern "c" call).
     let dir = CleanDir::new("cost");
     let c_src = r#"
 #include <stdio.h>

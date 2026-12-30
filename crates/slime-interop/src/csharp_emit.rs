@@ -1,9 +1,10 @@
 //! Typed C# / .NET cartridge emitter (`<Mod>.csproj` and `<Mod>.cs`).
 //!
-//! Uses P/Invoke (`DllImport`) with zero-copy `Span<T>` / `fixed` pinning for
-//! large arrays, `CancellationToken` bridging, `GCHandle` callback retention,
-//! `ThreadAffinity`, `RetainedBuffer`, and `IDisposable` + finalizer teardown.
+//! Uses P/Invoke (`DllImport`) with zero-copy `Span<T>` / `ReadOnlySpan<T>` / `fixed`
+//! wrapper methods for large arrays, `GCHandle` retention, `SlimeCancelToken`,
+//! `SlimeThreadAffinity`, and `IDisposable` + finalizer teardown.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::abi::{to_pascal_case, AbiError, AbiType, ExportModule};
@@ -39,6 +40,66 @@ pub struct CSharpPackageFiles {
     pub cs_src: String,
 }
 
+fn validate_cs_type(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError> {
+    match ty {
+        AbiType::Void
+        | AbiType::Bool
+        | AbiType::I8
+        | AbiType::U8
+        | AbiType::I16
+        | AbiType::U16
+        | AbiType::I32
+        | AbiType::U32
+        | AbiType::I64
+        | AbiType::U64
+        | AbiType::Isize
+        | AbiType::Usize
+        | AbiType::F32
+        | AbiType::F64
+        | AbiType::Str
+        | AbiType::Handle(_) => Ok(()),
+        AbiType::Enum(id) if module.enums[id.0].is_unit_only() => Ok(()),
+        AbiType::Struct(id) => {
+            for f in &module.structs[id.0].fields {
+                validate_cs_type(module, &f.ty)?;
+            }
+            Ok(())
+        }
+        AbiType::Slice { elem, .. } => validate_cs_type(module, elem),
+        other => Err(AbiError::InvalidSliceElement {
+            detail: format!("C# emitter does not yet support ABI type {other:?}"),
+        }),
+    }
+}
+
+fn cs_ident(raw: &str) -> String {
+    if matches!(
+        raw,
+        "abstract" | "as" | "base" | "bool" | "break" | "byte" | "case" | "catch" | "char"
+            | "checked" | "class" | "const" | "continue" | "decimal" | "default" | "delegate"
+            | "do" | "double" | "else" | "enum" | "event" | "explicit" | "extern" | "false"
+            | "finally" | "fixed" | "float" | "for" | "foreach" | "goto" | "if" | "implicit"
+            | "in" | "int" | "interface" | "internal" | "is" | "lock" | "long" | "namespace"
+            | "new" | "null" | "object" | "operator" | "out" | "override" | "params" | "private"
+            | "protected" | "public" | "readonly" | "ref" | "return" | "sbyte" | "sealed"
+            | "short" | "sizeof" | "stackalloc" | "static" | "string" | "struct" | "switch"
+            | "this" | "throw" | "true" | "try" | "typeof" | "uint" | "ulong" | "unchecked"
+            | "unsafe" | "ushort" | "using" | "virtual" | "void" | "volatile" | "while"
+    ) {
+        format!("@{raw}")
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 /// Emits a typed C#/.NET package with zero-copy `Span<T>` P/Invoke bindings.
 pub fn emit_csharp_package(
     module: &ExportModule,
@@ -46,6 +107,12 @@ pub fn emit_csharp_package(
 ) -> Result<CSharpPackageFiles, AbiError> {
     module.validate()?;
     validate_c_names(module)?;
+    for f in &module.functions {
+        for p in &f.params {
+            validate_cs_type(module, &p.ty)?;
+        }
+        validate_cs_type(module, &f.ret)?;
+    }
 
     let mod_pascal = to_pascal_case(&module.name);
     let lib = if options.lib_name.is_empty() {
@@ -64,7 +131,8 @@ pub fn emit_csharp_package(
          \x20   <Version>{}</Version>\n\
          \x20 </PropertyGroup>\n\
          </Project>\n",
-        options.target_framework, options.version
+        xml_escape(&options.target_framework),
+        xml_escape(&options.version)
     );
 
     let mut cs = String::with_capacity(6144);
@@ -137,14 +205,14 @@ pub fn emit_csharp_package(
 
     for s in &module.structs {
         cs.push_str("[StructLayout(LayoutKind.Sequential)]\n");
-        let _ = writeln!(cs, "public struct {} {{", s.name);
+        let _ = writeln!(cs, "public struct {} {{", cs_ident(&s.name));
         for f in &s.fields {
-            let _ = writeln!(cs, "    public {} {};", cs_type(module, &f.ty), to_pascal_case(&f.name));
+            let _ = writeln!(cs, "    public {} {};", cs_type(module, &f.ty), cs_ident(&to_pascal_case(&f.name)));
         }
         cs.push_str("}\n\n");
     }
 
-    let mut emitted_slices = std::collections::BTreeSet::new();
+    let mut emitted_slices = BTreeSet::new();
     for f in &module.functions {
         for p in &f.params {
             if matches!(p.ty, AbiType::Slice { .. }) {
@@ -157,29 +225,82 @@ pub fn emit_csharp_package(
     }
 
     for h in &module.handles {
-        let _ = writeln!(cs, "public sealed class {} : IDisposable {{", h.name);
+        let hname = cs_ident(&h.name);
+        let _ = writeln!(cs, "public sealed class {hname} : IDisposable {{");
         cs.push_str("    private uint _raw;\n    private readonly Action<uint> _destroy;\n    private readonly SlimeThreadAffinity _affinity = new();\n    private int _disposed;\n");
-        let _ = writeln!(cs, "    internal {}(uint raw, Action<uint> destroy) {{ _raw = raw; _destroy = destroy; }}", h.name);
+        let _ = writeln!(cs, "    internal {hname}(uint raw, Action<uint> destroy) {{ _raw = raw; _destroy = destroy; }}");
         cs.push_str("    internal uint Raw { get { _affinity.Check(); if (Volatile.Read(ref _disposed) != 0) throw new SlimeException(9, \"handle disposed\"); return _raw; } }\n");
         cs.push_str("    public void Dispose() { if (Interlocked.Exchange(ref _disposed, 1) == 0) { _destroy(_raw); GC.SuppressFinalize(this); } }\n");
-        let _ = writeln!(cs, "    ~{}() => Dispose();\n}}\n", h.name);
+        let _ = writeln!(cs, "    ~{hname}() => Dispose();\n}}\n");
     }
 
     let _ = writeln!(cs, "public static class {mod_pascal}Native {{");
     let _ = writeln!(cs, "    private const string LibName = \"{lib}\";");
     for f in &module.functions {
-        let ret = cs_ret_type(module, &f.ret);
+        let ret = cs_type(module, &f.ret);
         let params: Vec<String> = f
             .params
             .iter()
-            .map(|p| format!("{} {}", cs_param_type(module, &p.ty), p.name))
+            .map(|p| format!("{} {}", cs_type(module, &p.ty), cs_ident(&p.name)))
             .collect();
         let _ = writeln!(
             cs,
             "    [DllImport(LibName, EntryPoint = \"{}\", CallingConvention = CallingConvention.Cdecl)]",
             f.export_symbol
         );
-        let _ = writeln!(cs, "    public static extern {ret} {}({});", to_pascal_case(&f.name), params.join(", "));
+        let _ = writeln!(cs, "    public static extern {ret} {}({});", cs_ident(&to_pascal_case(&f.name)), params.join(", "));
+    }
+    cs.push_str("}\n\n");
+
+    // Emit safe Span<T>/ReadOnlySpan<T> wrapper methods pinning buffers zero-copy.
+    let _ = writeln!(cs, "public static class {mod_pascal} {{");
+    for f in &module.functions {
+        if !f.params.iter().any(|p| matches!(p.ty, AbiType::Slice { .. })) {
+            continue;
+        }
+        let ret = cs_type(module, &f.ret);
+        let fname = cs_ident(&to_pascal_case(&f.name));
+        let params: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| match &p.ty {
+                AbiType::Slice { elem, mutable: true } => {
+                    format!("Span<{}> {}", cs_type(module, elem), cs_ident(&p.name))
+                }
+                AbiType::Slice { elem, mutable: false } => {
+                    format!("ReadOnlySpan<{}> {}", cs_type(module, elem), cs_ident(&p.name))
+                }
+                other => format!("{} {}", cs_type(module, other), cs_ident(&p.name)),
+            })
+            .collect();
+        let _ = writeln!(cs, "    public static unsafe {ret} {fname}Span({}) {{", params.join(", "));
+        let mut indent = "        ".to_owned();
+        let mut close_braces = 0usize;
+        let mut call_args = Vec::new();
+        for (i, p) in f.params.iter().enumerate() {
+            let pname = cs_ident(&p.name);
+            if let AbiType::Slice { elem, .. } = &p.ty {
+                let ety = cs_type(module, elem);
+                let sname = format!("Slime{}", module.mangle_type_name(&p.ty));
+                let _ = writeln!(cs, "{indent}fixed ({ety}* _p{i} = {pname}) {{");
+                indent.push_str("    ");
+                close_braces += 1;
+                call_args.push(format!("new {sname} {{ Ptr = (IntPtr)_p{i}, Len = (nuint){pname}.Length }}"));
+            } else {
+                call_args.push(pname);
+            }
+        }
+        let call = format!("{mod_pascal}Native.{fname}({})", call_args.join(", "));
+        if matches!(f.ret, AbiType::Void) {
+            let _ = writeln!(cs, "{indent}{call};");
+        } else {
+            let _ = writeln!(cs, "{indent}return {call};");
+        }
+        for _ in 0..close_braces {
+            indent.truncate(indent.len() - 4);
+            let _ = writeln!(cs, "{indent}}}");
+        }
+        cs.push_str("    }\n");
     }
     cs.push_str("}\n");
 
@@ -189,9 +310,8 @@ pub fn emit_csharp_package(
 fn cs_type(module: &ExportModule, ty: &AbiType) -> String {
     match ty {
         AbiType::Void => "void".to_owned(),
-        AbiType::Bool => "byte".to_owned(),
+        AbiType::Bool | AbiType::U8 => "byte".to_owned(),
         AbiType::I8 => "sbyte".to_owned(),
-        AbiType::U8 => "byte".to_owned(),
         AbiType::I16 => "short".to_owned(),
         AbiType::U16 => "ushort".to_owned(),
         AbiType::I32 => "int".to_owned(),
@@ -203,16 +323,8 @@ fn cs_type(module: &ExportModule, ty: &AbiType) -> String {
         AbiType::F32 => "float".to_owned(),
         AbiType::F64 => "double".to_owned(),
         AbiType::Str => "SlimeStr".to_owned(),
-        AbiType::Struct(id) => module.structs[id.0].name.clone(),
+        AbiType::Struct(id) => cs_ident(&module.structs[id.0].name),
         AbiType::Slice { .. } => format!("Slime{}", module.mangle_type_name(ty)),
         _ => "IntPtr".to_owned(),
     }
-}
-
-fn cs_param_type(module: &ExportModule, ty: &AbiType) -> String {
-    cs_type(module, ty)
-}
-
-fn cs_ret_type(module: &ExportModule, ty: &AbiType) -> String {
-    cs_type(module, ty)
 }

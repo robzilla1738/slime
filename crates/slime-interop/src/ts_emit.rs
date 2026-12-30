@@ -160,8 +160,11 @@ pub fn emit_ts_declarations(
     let _ = writeln!(out, "  len: number;");
     let _ = writeln!(out, "  cap: number;");
     let _ = writeln!(out, "  align: number;");
+    let _ = writeln!(out, "  flags?: number;");
     let _ = writeln!(out, "  ownerId: bigint;");
     let _ = writeln!(out, "  freed: boolean;");
+    let _ = writeln!(out, "  vtable?: number;");
+    let _ = writeln!(out, "  ctx?: number;");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out, "export interface SlimeCallback {{");
     let _ = writeln!(out, "  fn: (...args: unknown[]) => unknown;");
@@ -252,6 +255,7 @@ pub fn emit_ts_declarations(
     let _ = writeln!(out, "  readonly rawBytes: Uint8Array;");
     let _ = writeln!(out, "  readonly exports: WebAssembly.Exports;");
     let _ = writeln!(out, "  readonly memory: SlimeLinearMemory | null;");
+    let _ = writeln!(out, "  readonly callbacks: {{ readonly invoke: (id: number, ...args: unknown[]) => unknown; readonly drop: (id: number) => void; }};");
     let _ = writeln!(out, "  measure(level?: number): Promise<SlimeByteSizes>;");
     for f in &module.functions {
         if let Some(doc) = &f.doc {
@@ -350,6 +354,7 @@ fn emit_wrapper(
         "const _DISPOSE = typeof Symbol.dispose === \"symbol\" ? Symbol.dispose : Symbol.for(\"Symbol.dispose\");"
     );
     let _ = writeln!(out, "const _textEncoder = new TextEncoder();");
+    let _ = writeln!(out, "const _utf8Decoder = new TextDecoder(\"utf-8\", {{ fatal: true, ignoreBOM: true }});");
     out.push_str(r#"export const threadAffinityOwner = Symbol("slime.threadAffinity");
 let _activeThreadOwner = threadAffinityOwner;
 export function checkThreadAffinity(expectedOwner) {
@@ -401,10 +406,16 @@ export function retainBuffer(mem, view, onRelease) {
 class _CallbackTable {
   #next = 1;
   #slots = new Map();
-  register(cb) {
+  register(cb, once = false) {
     const id = this.#next++;
     let dropped = false;
     let activeDepth = 0;
+    const drop = () => {
+      if (dropped) return;
+      dropped = true;
+      this.#slots.delete(id);
+      if (typeof cb.dropCtx === "function") cb.dropCtx();
+    };
     this.#slots.set(id, {
       cb,
       invoke: (...args) => {
@@ -413,14 +424,9 @@ class _CallbackTable {
           throw new SlimeTrapError(SLIME_TRAP.EXCLUSIVITY, "reentrant callback rejected");
         }
         activeDepth++;
-        try { return cb.fn(...args); } finally { activeDepth--; }
+        try { return cb.fn(...args); } finally { activeDepth--; if (once) drop(); }
       },
-      drop: () => {
-        if (dropped) return;
-        dropped = true;
-        this.#slots.delete(id);
-        if (typeof cb.dropCtx === "function") cb.dropCtx();
-      },
+      drop,
     });
     return id;
   }
@@ -442,6 +448,7 @@ const _handleFinalizers = typeof FinalizationRegistry === "function"
       }
     })
   : null;
+/* Stores a JS callback table ID in SlimeCallback.fn (dispatched via module.callbacks). */
 function _writeCallbackEnv(mem, ptr, cb, callbacks) {
   const id = cb && typeof cb === "object" && typeof cb.fn === "function" ? callbacks.register(cb) : 0;
   const flags = (cb?.threadSafe ? 1 : 0) | (cb?.reentrant ? 2 : 0);
@@ -456,7 +463,7 @@ function _writeCompletionEnv(mem, ptr, comp, callbacks) {
   const dv = mem.view;
   const cancelled = comp?.cancel?.signal?.aborted || comp?.cancel?.cancelled;
   const id = comp && typeof comp.onComplete === "function"
-    ? callbacks.register({ fn: comp.onComplete, dropCtx: comp.dropCtx, threadSafe: true, reentrant: false })
+    ? callbacks.register({ fn: comp.onComplete, dropCtx: comp.dropCtx, threadSafe: true, reentrant: false }, true)
     : 0;
   dv.setUint32(ptr, id, true);
   dv.setUint32(ptr + 4, cancelled ? 1 : 0, true);
@@ -480,29 +487,68 @@ function _readCallerBufEnv(mem, ptr) {
 }
 function _writeOwnedBufEnv(mem, ptr, buf) {
   const dv = mem.view;
+  const flags = buf?.flags !== undefined ? (buf.flags >>> 0) : (buf?.freed ? 1 : 0);
   dv.setUint32(ptr, (buf?.ptr ?? 0) >>> 0, true);
   dv.setUint32(ptr + 4, (buf?.len ?? 0) >>> 0, true);
   dv.setUint32(ptr + 8, (buf?.cap ?? 0) >>> 0, true);
   dv.setUint32(ptr + 12, (buf?.align ?? 1) >>> 0, true);
-  dv.setUint32(ptr + 16, buf?.freed ? 1 : 0, true);
+  dv.setUint32(ptr + 16, flags, true);
+  dv.setUint32(ptr + 20, 0, true);
   dv.setBigUint64(ptr + 24, BigInt(buf?.ownerId ?? 0), true);
+  dv.setUint32(ptr + 32, (buf?.vtable ?? 0) >>> 0, true);
+  dv.setUint32(ptr + 36, (buf?.ctx ?? 0) >>> 0, true);
 }
-function _writeAbiErrorEnv(mem, ptr, err) {
+function _readOwnedBufEnv(mem, ptr) {
+  const dv = mem.view;
+  const flags = dv.getUint32(ptr + 16, true);
+  return {
+    ptr: dv.getUint32(ptr, true),
+    len: dv.getUint32(ptr + 4, true),
+    cap: dv.getUint32(ptr + 8, true),
+    align: dv.getUint32(ptr + 12, true),
+    flags,
+    ownerId: dv.getBigUint64(ptr + 24, true),
+    freed: (flags & 1) !== 0,
+    vtable: dv.getUint32(ptr + 32, true),
+    ctx: dv.getUint32(ptr + 36, true),
+  };
+}
+function _writeAbiErrorEnv(mem, ptr, err, scratch = null) {
+  const msg = typeof err?.message === "string" && err.message.length > 0 ? err.message : "";
+  let msgPtr = 0;
+  let msgLen = 0;
+  if (msg.length > 0) {
+    if (!scratch) throw new TypeError("AbiError.message requires a scratch allocator");
+    const encoded = _textEncoder.encode(msg);
+    msgLen = encoded.byteLength;
+    msgPtr = mem.slabAlloc(msgLen, 1);
+    scratch.push([msgPtr, msgLen, 1]);
+    mem.writeBytes(msgPtr, encoded);
+  }
   const dv = mem.view;
   dv.setInt32(ptr, err?.code ?? 0, true);
   dv.setInt32(ptr + 4, err?.trapCode ?? 0, true);
   dv.setUint32(ptr + 8, (err?.domain ?? 0) >>> 0, true);
   dv.setUint32(ptr + 12, 0, true);
   dv.setBigUint64(ptr + 16, BigInt(err?.requiredLen ?? 0), true);
+  dv.setUint32(ptr + 24, msgPtr >>> 0, true);
+  dv.setUint32(ptr + 28, msgLen >>> 0, true);
 }
 function _readAbiErrorEnv(mem, ptr) {
   const dv = mem.view;
+  const msgPtr = dv.getUint32(ptr + 24, true);
+  const msgLen = dv.getUint32(ptr + 28, true);
+  let message = "";
+  if (msgPtr !== 0 && msgLen > 0) {
+    mem.checkRange(msgPtr, msgLen);
+    message = _utf8Decoder.decode(new Uint8Array(mem.buffer, msgPtr, msgLen));
+  }
   return {
     code: dv.getInt32(ptr, true),
     trapCode: dv.getInt32(ptr + 4, true),
     domain: dv.getUint32(ptr + 8, true),
     requiredLen: dv.getBigUint64(ptr + 16, true),
-    message: "",
+    message,
   };
 }
 "#);
@@ -826,6 +872,7 @@ function _read_{m}(mem, ptr, handles) {{
     let _ = writeln!(out, "    rawBytes: host.rawBytes,");
     let _ = writeln!(out, "    exports,");
     let _ = writeln!(out, "    memory: mem,");
+    let _ = writeln!(out, "    callbacks: {{ invoke: (id, ...args) => _callbacks.invoke(id, ...args), drop: (id) => _callbacks.drop(id) }},");
     let _ = writeln!(out, "    measure: (level = 9) => host.measure(level),");
     let _ = writeln!(out, "    mountWebGPU: (canvas, gpuOpts) => host.mountWebGPU(canvas, gpuOpts),");
 
@@ -1011,10 +1058,15 @@ function _read_{m}(mem, ptr, handles) {{
                     let pl = layout_of(t)?;
                     let _ = writeln!(out, "        const _p{pi} = mem.slabAlloc({}, {});", pl.size.max(1), pl.align.max(1));
                     let _ = writeln!(out, "        _scratch.push([_p{pi}, {}, {}]);", pl.size.max(1), pl.align.max(1));
-                    if matches!(t, AbiType::Callback { .. } | AbiType::AsyncCompletion { .. }) {
+                    if matches!(t, AbiType::Callback { .. }) {
                         let wexpr = emit_write_expr(module, t, &format!("_p{pi}"), &p.name, options.target)?;
                         let _ = writeln!(out, "        const _cbId{pi} = {wexpr};");
                         let _ = writeln!(out, "        if (_cbId{pi} !== 0) _cbDrops.push(_cbId{pi});");
+                    } else if matches!(t, AbiType::AsyncCompletion { .. }) {
+                        let wexpr = emit_write_expr(module, t, &format!("_p{pi}"), &p.name, options.target)?;
+                        let _ = writeln!(out, "        {wexpr};");
+                    } else if matches!(t, AbiType::AbiError) {
+                        let _ = writeln!(out, "        _writeAbiErrorEnv(mem, _p{pi}, {}, _scratch);", p.name);
                     } else {
                         let wexpr = emit_write_expr(module, t, &format!("_p{pi}"), &p.name, options.target)?;
                         let _ = writeln!(out, "        {{ const dv = mem.view; {wexpr}; }}");
@@ -1264,7 +1316,10 @@ fn emit_read_expr(
         AbiType::AbiError => {
             format!("_readAbiErrorEnv(mem, {ptr_expr})")
         }
-        AbiType::Callback { .. } | AbiType::AsyncCompletion { .. } | AbiType::OwnedBuffer => {
+        AbiType::OwnedBuffer => {
+            format!("_readOwnedBufEnv(mem, {ptr_expr})")
+        }
+        AbiType::Callback { .. } | AbiType::AsyncCompletion { .. } => {
             format!("({{ ptr: dv.getUint32({ptr_expr}, true) }})")
         }
     })

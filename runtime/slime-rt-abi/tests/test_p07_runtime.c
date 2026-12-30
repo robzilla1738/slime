@@ -7,6 +7,7 @@
 #include "../slime_sandbox.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -147,6 +148,31 @@ static int32_t sandbox_handler(
         *out_resp_len = 64;
         return SLIME_ABI_OK;
     }
+    if (op == 5u) {
+        /* Attempt to read an inherited FD number passed in req_ptr. */
+        int leaked_fd = -1;
+        assert(req_len == sizeof(leaked_fd));
+        memcpy(&leaked_fd, req_ptr, sizeof(leaked_fd));
+        uint8_t byte = 0;
+        ssize_t n = read(leaked_fd, &byte, 1);
+        resp_buf[0] = (n < 0 && errno == EBADF) ? 1u : 0u;
+        *out_resp_len = 1u;
+        return SLIME_ABI_OK;
+    }
+    if (op == 6u) {
+        /* Spawn a grandchild that hangs, write its PID back, then hang. */
+        pid_t gc = fork();
+        if (gc == 0) {
+            for (;;) {
+                struct timespec ts = { 0, 50000000L };
+                nanosleep(&ts, NULL);
+            }
+        }
+        int32_t gcpid = (int32_t)gc;
+        memcpy(resp_buf, &gcpid, sizeof(gcpid));
+        *out_resp_len = sizeof(gcpid);
+        return SLIME_ABI_OK;
+    }
     return SLIME_ABI_ERR_USER;
 }
 
@@ -184,6 +210,47 @@ static void test_sandbox_isolation(void) {
     SlimeSandboxLimits short_lim = { 0, 5u, 0, 120u, 4096u };
     assert(slime_sandbox_spawn(&sb, &short_lim, sandbox_handler, NULL, &err) == SLIME_ABI_OK);
     assert(slime_sandbox_call(&sb, 3u, NULL, 0u, out, sizeof(out), &out_len, NULL, &err) == SLIME_ABI_ERR_CANCELLED);
+    assert(slime_sandbox_destroy(&sb, &err) == SLIME_ABI_OK);
+
+    /* Reserved shutdown opcode rejected without killing worker. */
+    assert(slime_sandbox_spawn(&sb, &lim, sandbox_handler, NULL, &err) == SLIME_ABI_OK);
+    assert(slime_sandbox_call(&sb, SLIME_SANDBOX_OP_SHUTDOWN, NULL, 0u, out, sizeof(out), &out_len, NULL, &err) == SLIME_ABI_ERR_INVALID_ARG);
+    assert(slime_sandbox_call(&sb, 1u, msg, 5u, out, sizeof(out), &out_len, NULL, &err) == SLIME_ABI_OK);
+    assert(out_len == 5u && memcmp(out, "emils", 5u) == 0);
+    assert(slime_sandbox_destroy(&sb, &err) == SLIME_ABI_OK);
+
+    /* Inherited parent pipe FD must be closed in sandbox child. */
+    int secret_pipe[2] = { -1, -1 };
+    assert(pipe(secret_pipe) == 0);
+    const char secret[] = "TOP_SECRET_123";
+    assert(write(secret_pipe[1], secret, sizeof(secret) - 1) == (ssize_t)(sizeof(secret) - 1));
+    assert(slime_sandbox_spawn(&sb, &lim, sandbox_handler, NULL, &err) == SLIME_ABI_OK);
+    int leaked_fd = secret_pipe[0];
+    assert(slime_sandbox_call(&sb, 5u, (const uint8_t *)&leaked_fd, sizeof(leaked_fd), out, sizeof(out), &out_len, NULL, &err) == SLIME_ABI_OK);
+    assert(out_len == 1u && out[0] == 1u);
+    assert(slime_sandbox_destroy(&sb, &err) == SLIME_ABI_OK);
+    close(secret_pipe[0]);
+    close(secret_pipe[1]);
+
+    /* Grandchild spawned in sandbox process group is killed on timeout kill_and_reap. */
+    SlimeSandboxLimits gc_lim = { 0, 5u, 0, 500u, 4096u };
+    assert(slime_sandbox_spawn(&sb, &gc_lim, sandbox_handler, NULL, &err) == SLIME_ABI_OK);
+    int32_t gcpid = -1;
+    int32_t gc_rc = slime_sandbox_call(&sb, 6u, NULL, 0u, (uint8_t *)&gcpid, sizeof(gcpid), &out_len, NULL, &err);
+    assert(gc_rc == SLIME_ABI_OK);
+    assert(out_len == sizeof(gcpid) && gcpid > 0);
+    assert(kill((pid_t)gcpid, 0) == 0);
+    assert(slime_sandbox_call(&sb, 3u, NULL, 0u, out, sizeof(out), &out_len, NULL, &err) == SLIME_ABI_ERR_CANCELLED);
+    int dead = 0;
+    for (int i = 0; i < 40; i++) {
+        if (kill((pid_t)gcpid, 0) != 0 && errno == ESRCH) {
+            dead = 1;
+            break;
+        }
+        struct timespec ts = { 0, 10000000L };
+        nanosleep(&ts, NULL);
+    }
+    assert(dead == 1);
     assert(slime_sandbox_destroy(&sb, &err) == SLIME_ABI_OK);
 }
 

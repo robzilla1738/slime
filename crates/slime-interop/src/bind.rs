@@ -2508,14 +2508,23 @@ fn collect_umbrella_siblings(
     out
 }
 
+/// Validates strict RFC 8259 JSON syntax (reused by `cpp_bind`).
+pub(crate) fn validate_json(src: &str) -> Result<(), String> {
+    Json::parse(src).map(|_| ())
+}
+
 /// Emits a C11 debug-build ownership-checker shim wired to `slime_ownership_debug.h`
 /// for the proposed ownership notes on every bound function in `bound`.
 pub fn emit_ownership_debug_shim(bound: &BoundHeader, include_header: &str) -> String {
     let mut out = String::new();
-    let guard = format!(
-        "SLIME_OWN_DBG_{}_H",
-        bound.package_name.to_ascii_uppercase().replace('-', "_")
-    );
+    let mut raw_guard = bound
+        .package_name
+        .to_ascii_uppercase()
+        .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+    while raw_guard.contains("__") {
+        raw_guard = raw_guard.replace("__", "_");
+    }
+    let guard = format!("SLIME_OWN_DBG_{}_H", raw_guard.trim_matches('_'));
     let _ = writeln!(out, "/* Generated debug ownership shim for `{}`. */", bound.package_name);
     let _ = writeln!(out, "#ifndef {guard}");
     let _ = writeln!(out, "#define {guard}");
@@ -2524,6 +2533,11 @@ pub fn emit_ownership_debug_shim(bound: &BoundHeader, include_header: &str) -> S
     out.push('\n');
     for f in &bound.functions {
         let is_dtor = bound.linear_handles.iter().any(|h| h.destructor == f.name);
+        let dtor_handle_ty = bound
+            .linear_handles
+            .iter()
+            .find(|h| h.destructor == f.name)
+            .map(|h| h.handle_type.as_str());
         let is_ctor = bound
             .linear_handles
             .iter()
@@ -2533,28 +2547,40 @@ pub fn emit_ownership_debug_shim(bound: &BoundHeader, include_header: &str) -> S
         }
         let note = propose_ownership_note(f, &bound.linear_handles);
         let _ = writeln!(out, "/* ownership: {note} */");
-        let _ = writeln!(out, "/* debug wrapper stub metadata for `{}` (params={}) */", f.name, f.params.len());
-        let mut params = vec!["SlimeOwnerTracker *tracker".to_owned(), "SlimeAbiError *out_err".to_owned()];
+        let mut sig_params = vec!["SlimeOwnerTracker *tracker".to_owned(), "SlimeAbiError *out_err".to_owned()];
         for (i, p) in f.params.iter().enumerate() {
             if matches!(p.ty, CType::Ptr { .. }) {
-                params.push(format!("const void *arg_{i}"));
+                sig_params.push(format!("const void *arg_{i}"));
             }
         }
         if matches!(f.ret, CType::Ptr { .. }) {
-            params.push("const void *ret_ptr".to_owned());
+            sig_params.push("const void *ret_ptr".to_owned());
         }
         let _ = writeln!(
             out,
-            "static inline int32_t slime_dbg_check_{}({}) {{",
+            "static inline int32_t slime_dbg_begin_{}({}) {{",
             sanitize_ident(&f.name),
-            params.join(", ")
+            sig_params.join(", ")
         );
         out.push_str("    uint64_t tid = slime_owner_current_thread_id();\n");
         out.push_str("    int32_t rc = SLIME_ABI_OK;\n");
+        let mut dtor_consumed = false;
         for (i, p) in f.params.iter().enumerate() {
+            let matches_dtor_ty = dtor_handle_ty.is_some_and(|ht| {
+                matches!(&p.ty, CType::Ptr { pointee, const_pointee: false }
+                    if matches!(pointee.as_ref(), CType::Named(n) if n == ht))
+            });
             match &p.ty {
-                CType::Ptr { const_pointee: false, .. } if i == 0 && is_dtor => {
+                CType::Ptr { const_pointee: false, .. } if is_dtor && !dtor_consumed && (i == 0 || matches_dtor_ty) => {
+                    dtor_consumed = true;
                     let _ = writeln!(out, "    rc = slime_owner_consume(tracker, arg_{i}, 0u, tid, out_err);");
+                    out.push_str("    if (rc != SLIME_ABI_OK) return rc;\n");
+                }
+                CType::Ptr { pointee, const_pointee: false }
+                    if is_ctor && matches!(pointee.as_ref(), CType::Ptr { .. }) =>
+                {
+                    let _ = writeln!(out, "    /* owned_out_transfer: register *arg_{i} via slime_dbg_end_{} */", sanitize_ident(&f.name));
+                    let _ = writeln!(out, "    rc = slime_owner_borrow_begin(tracker, arg_{i}, 0u, 1, 0, tid, out_err);");
                     out.push_str("    if (rc != SLIME_ABI_OK) return rc;\n");
                 }
                 CType::Ptr { const_pointee, .. } => {
@@ -2564,10 +2590,6 @@ pub fn emit_ownership_debug_shim(bound: &BoundHeader, include_header: &str) -> S
                         "    rc = slime_owner_borrow_begin(tracker, arg_{i}, 0u, {mut_flag}, 1, tid, out_err);"
                     );
                     out.push_str("    if (rc != SLIME_ABI_OK) return rc;\n");
-                    let _ = writeln!(
-                        out,
-                        "    (void)slime_owner_borrow_end(tracker, arg_{i}, {mut_flag}, tid, NULL);"
-                    );
                 }
                 _ => {}
             }
@@ -2578,29 +2600,88 @@ pub fn emit_ownership_debug_shim(bound: &BoundHeader, include_header: &str) -> S
             out.push_str("        if (rc != SLIME_ABI_OK) return rc;\n");
             out.push_str("    }\n");
         }
-        out.push_str("    return rc;\n}\n\n");
+        out.push_str("    return rc;\n}\n");
+        let _ = writeln!(
+            out,
+            "static inline void slime_dbg_end_{}({}) {{",
+            sanitize_ident(&f.name),
+            sig_params.join(", ")
+        );
+        out.push_str("    (void)tracker;\n");
+        out.push_str("    (void)out_err;\n");
+        out.push_str("    uint64_t tid = slime_owner_current_thread_id();\n");
+        out.push_str("    (void)tid;\n");
+        let mut dtor_skipped = false;
+        for (i, p) in f.params.iter().enumerate() {
+            let matches_dtor_ty = dtor_handle_ty.is_some_and(|ht| {
+                matches!(&p.ty, CType::Ptr { pointee, const_pointee: false }
+                    if matches!(pointee.as_ref(), CType::Named(n) if n == ht))
+            });
+            if matches!(&p.ty, CType::Ptr { const_pointee: false, .. }) && is_dtor && !dtor_skipped && (i == 0 || matches_dtor_ty) {
+                dtor_skipped = true;
+                let _ = writeln!(out, "    (void)arg_{i};");
+                continue;
+            }
+            if let CType::Ptr { pointee, const_pointee } = &p.ty {
+                let mut_flag = if *const_pointee { 0 } else { 1 };
+                let _ = writeln!(out, "    (void)slime_owner_borrow_end(tracker, arg_{i}, {mut_flag}, tid, NULL);");
+                if is_ctor && !*const_pointee && matches!(pointee.as_ref(), CType::Ptr { .. }) {
+                    let _ = writeln!(out, "    if (arg_{i}) {{ void *const *out_p = (void *const *)arg_{i}; if (*out_p) (void)slime_owner_acquire(tracker, *out_p, 0u, tid, NULL); }}");
+                }
+            }
+        }
+        if matches!(f.ret, CType::Ptr { .. }) {
+            out.push_str("    (void)ret_ptr;\n");
+        }
+        out.push_str("}\n\n");
     }
     let _ = writeln!(out, "#endif /* {guard} */");
     out
 }
 
-/// Emits C11 typed accessor helpers documenting and bounds-checking bound unions.
+/// Emits C11 strict-aliasing-safe (`memcpy`) typed accessor helpers for bound unions.
 pub fn emit_union_accessors(bound: &BoundHeader) -> String {
-    let mut out = String::new();
+    let mut out = String::from("#include <string.h>\n#include <stdint.h>\n\n");
     for st in bound.structs.iter().filter(|s| s.is_union && !s.is_opaque) {
         let size = st.layout.as_ref().map_or(1, |l| l.size.max(1));
         let align = st.layout.as_ref().map_or(1, |l| l.align.max(1));
+        let uname = sanitize_ident(&st.name);
         let _ = writeln!(out, "/* union `{}`: size={size}, align={align} */", st.name);
         for f in &st.fields {
-            let _ = writeln!(
-                out,
-                "/* variant `{}`: slime type `{}` (offset 0) */",
-                f.name,
-                f.ty.to_slime()
-            );
+            if let Some(c_ty) = ctype_to_c_scalar(&f.ty) {
+                let fname = sanitize_ident(&f.name);
+                let _ = writeln!(
+                    out,
+                    "static inline {c_ty} slime_union_{uname}_get_{fname}(const unsigned char bytes[{size}]) {{\n\
+                     \x20   {c_ty} v; memcpy(&v, bytes, sizeof(v) <= {size}u ? sizeof(v) : {size}u); return v;\n\
+                     }}\n\
+                     static inline void slime_union_{uname}_set_{fname}(unsigned char bytes[{size}], {c_ty} v) {{\n\
+                     \x20   if (sizeof(v) <= {size}u) memcpy(bytes, &v, sizeof(v));\n\
+                     }}"
+                );
+            }
         }
     }
     out
+}
+
+fn ctype_to_c_scalar(ty: &CType) -> Option<&'static str> {
+    Some(match ty {
+        CType::Bool => "uint8_t",
+        CType::I8 => "int8_t",
+        CType::U8 => "uint8_t",
+        CType::I16 => "int16_t",
+        CType::U16 => "uint16_t",
+        CType::I32 => "int32_t",
+        CType::U32 => "uint32_t",
+        CType::I64 => "int64_t",
+        CType::U64 => "uint64_t",
+        CType::F32 => "float",
+        CType::F64 => "double",
+        CType::ISize => "ptrdiff_t",
+        CType::USize => "size_t",
+        _ => return None,
+    })
 }
 
 /// Renders explicit diagnostics for every skipped variadic C function.

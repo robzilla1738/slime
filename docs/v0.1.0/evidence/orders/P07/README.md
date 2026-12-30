@@ -1,7 +1,7 @@
 # P07 — Make Slime a library for other ecosystems
 
 **Agent:** `p07-builder`
-**Base:** `v0.1.0/integration` at `bb4571bf4be0959c679b98d840d0baf14eb8f17e` (merged latest `origin/v0.1.0/integration` at `3e1939cf4b8422309f9dc7159cebfd6213c44b56`, including `opt-stdlib-dedup`, `G03`, and `C01`)
+**Base:** `v0.1.0/integration` at `bb4571bf4be0959c679b98d840d0baf14eb8f17e` (merged latest `origin/v0.1.0/integration` at `3782d51a252614b444c7e8deb9d1a4a8e3266633`, including `opt-stdlib-dedup`, `G03`, `C01`, `G06`, `D04`, and `D05`)
 **Work branch:** `v0.1.0/work/P07-make-slime-a-library-for-other-ecosystem`
 **Proof-first failing commit:** `1293b664`
 **Hosts / toolchains:**
@@ -12,8 +12,8 @@
 
 1. **C11/C++17 debug ownership checker & POSIX out-of-process sandbox (`runtime/slime-rt-abi/`):**
    - `slime_ownership_debug.{h,c}` (563 non-test lines): instance-owned, zero-global-state, freestanding-safe (`-DSLIME_FREESTANDING`) ownership annotation validator for `owned_ret`, `owned_out_transfer`, `owned_consumed`, `borrowed_in`, `borrowed_out_or_mut`, and `callback_borrowed`. Detects double-consume, consume-of-borrowed/untracked, borrow-after-consume, conflicting shared/mutable borrows, consume-while-borrowed, type-tag mismatch, NULL transfer, thread-affinity violations, capacity growth overflow, and live pointer leaks on teardown.
-   - `slime_sandbox.{h,c}` (570 non-test lines): POSIX `fork()` + `socketpair(AF_UNIX, SOCK_STREAM)` worker sandbox enforcing `RLIMIT_CORE=0`, `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NOFILE`, bounded frame sizes (`SLIME_SANDBOX_MAX_FRAME_BYTES = 16 MiB`), `poll()` deadlines, `SlimeCancelToken` cancellation, oversized response draining with `required_len`, and crash (`SIGSEGV`/`_exit`) / hang containment without crashing the host. Non-POSIX/freestanding builds return `SLIME_ABI_ERR_INVALID_ARG` cleanly.
-   - **Total added non-test C/H lines:** `+1,133` lines in `runtime/slime-rt-abi/` (core `runtime/slime-rt-c/` untouched at `4,126` lines). See Disclosed Open Items regarding post-`C01` `FULL_RUNTIME_RATCHET_LINES` (`42,009 -> 43,142`) queued behind `G06`.
+   - `slime_sandbox.{h,c}` (604 non-test lines): POSIX `fork()` + `socketpair(AF_UNIX, SOCK_STREAM)` worker sandbox enforcing `RLIMIT_CORE=0`, `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NOFILE`, inherited-FD closing (`3..max_fd`), `FD_CLOEXEC` on parent socket, process-group `setpgid` + `kill(-child_pid, SIGKILL)` containment, rejection of reserved `SLIME_SANDBOX_OP_SHUTDOWN` (`0xffffffffu`), bounded frame sizes (`SLIME_SANDBOX_MAX_FRAME_BYTES = 16 MiB`), `poll()` deadlines, `SlimeCancelToken` cancellation, oversized response draining with `required_len`, and crash (`SIGSEGV`/`_exit`) / hang containment without crashing the host. Non-POSIX/freestanding builds return `SLIME_ABI_ERR_INVALID_ARG` cleanly. Security boundary: process isolation, FD hygiene, rlimits, and crash/timeout containment only (no seccomp/Landlock/`sandbox-exec` filesystem or network confinement).
+   - **Total added non-test C/H lines:** `+1,167` lines in `runtime/slime-rt-abi/` (`563 + 604`; core `runtime/slime-rt-c/` untouched at `4,126` lines). See Disclosed Open Items regarding post-`C01`/`G06` `FULL_RUNTIME_RATCHET_LINES`.
 
 2. **Umbrella C header binding, debug ownership shims, union & variadic metadata (`crates/slime-interop/src/bind.rs`, `crates/slime-cli/src/commands/bind/mod.rs`):**
    - Added `BindOptions::include_umbrella_siblings` and CLI flag `--umbrella` (updating `crates/slime-cli/tests/golden/commands/bind/help.txt`) plus automatic same-directory expansion when an umbrella header itself yields zero `FunctionDecl`s (strictly requiring `canon_cand.parent() == Some(hdr_dir)` so subdirectory headers like `sub/api.h` never leak).
@@ -54,16 +54,31 @@ Observed pre-fix result: **`4 passed; 7 failed`**:
 - Passing controls: `control_bind_simple_sqlite3_works`, `control_emit_ts_and_swift_for_scalar_module`, `defect_bind_openssl_and_libpng_probe`, `defect_slime_wasm_layout_overflow_silently_saturates` (caught by `module.validate()`).
 - Failing baseline proofs (7/7 failed): `defect_bind_sdl3_umbrella_header_yields_zero_functions` (`0` functions), `defect_bind_stdio_system_header_yields_zero_functions` (`0` functions), `defect_ts_wrapper_lacks_abi_v1_callbacks_and_lifecycle_models`, `defect_swift_wrapper_lacks_abi_v1_envelopes_and_lifecycle_models`, `defect_cpp_header_lacks_mut_view_cancel_and_retention`, `defect_missing_p07_runtime_ownership_debug_and_sandbox_files`, `defect_target_abi_exposed`.
 
-## Post-fix verification commands & results
+## Round 2 review fixes (all 11 `#607` defect groups)
+
+1. **`runtime/slime-rt-abi/slime_sandbox.{h,c}`:** rejected reserved `SLIME_SANDBOX_OP_SHUTDOWN` with `SLIME_ABI_ERR_INVALID_ARG` without killing the worker; added `close_inherited_fds(fd)` in child and `FD_CLOEXEC` on parent `fds[0]`; called `setpgid(pid, pid)` in parent (eliminating fork race) and `kill(-sb->child_pid, SIGKILL)` in `kill_and_reap` / destroy fallback (killing grandchild processes); documented security boundary (no seccomp/Landlock/`sandbox-exec`). Added regressions in `runtime/slime-rt-abi/tests/test_p07_runtime.c`.
+2. **`crates/slime-interop/src/swift_emit.rs`:** reused `validate_native_handles(module, &record_layout)?`; added `init(cValue:)`/`cValue` on `SlimeAbiError`, `SlimeCallerBuffer`, `SlimeOwnedBuffer`, `Callback`, and `AsyncCompletion`; pinned UTF-8 `SlimeAbiError.message` via `withUnsafeBufferPointer` for Swift->C calls; passed `raw` (not `&raw`) for value handles when `!native_records` while preserving `&state.raw` for inline C-backed `MutRef` structs. Verified via `swiftc -typecheck` on all 5 ABI v1 envelopes and `interop_e2e` 10/10.
+3. **`crates/slime-interop/src/ts_emit.rs`:** fixed `_writeOwnedBufEnv`/`_readOwnedBufEnv` at exact `wasm32` offsets (`0,4,8,12,16,20,24,32,36`); fixed `_writeAbiErrorEnv`/`_readAbiErrorEnv` UTF-8 `SlimeStr` message at offsets `24`/`28` (using `_utf8Decoder`); exposed `callbacks: { invoke, drop }`; kept `AsyncCompletion` live past synchronous return and auto-dropped once on completion. Verified live in Node 26 against a minimal real WebAssembly module echoing `OwnedBuffer` + UTF-8 `AbiError`, plus real `WebAssembly.Memory.grow()`.
+4. **`crates/slime-interop/src/python_emit.rs`:** added `validate_py_type` (explicit `Err` for `Result`/`Option`/`Tuple`/payload `Enum`/`Callback`/`AsyncCompletion`), `topo_sort_structs` (using `AbiError::CyclicType`), `py_ident` keyword escaping, lock-guarded `close()`, removed `mv.tobytes()` copy from `buffer_address`, and checked `memoryview.itemsize == ctypes.sizeof(elem_ct)` computing `mv.nbytes // _esz` (rejects `bytearray(40)` mismatch instead of 4x overread). Verified live with `gc.collect()` *inside* a C-invoked `CFUNCTYPE` callback and forward-ref struct import.
+5. **`crates/slime-interop/src/go_emit.rs`:** added `validate_go_type` (explicit `Err` for unsupported ABI types), `go_ident` keyword escaping, `new<Handle>(_ret)` return conversion, and conditional `"unsafe"` import. Verified with `go vet ./...` on a `Handle`-returning module.
+6. **`crates/slime-interop/src/kotlin_emit.rs`:** added `validate_jni_type` (explicit `Err` for `Struct`/payload `Enum`/`Option`/`Result`/`Callback`), full JNI `_1`/`_2`/`_3` segment escaping, `directBufferAddress` helper, `IllegalArgumentException` on non-direct `ByteBuffer`, and RFC 3629 UTF-8 (`String.getBytes("UTF-8")` + `GetByteArrayElements`). Verified live in OpenJDK 21 with non-zero `directBufferAddress` and non-direct `IllegalArgumentException`.
+7. **`crates/slime-interop/src/csharp_emit.rs`:** added `validate_cs_type` (explicit `Err` for unsupported ABI types), `@` keyword escaping, `.csproj` XML escaping, and safe `Span<T>`/`ReadOnlySpan<T>`/`fixed` wrapper methods (`<Mod>.<Fn>Span`). Verified live on .NET 10.
+8. **`crates/slime-interop/src/wit_emit.rs`:** fixed `Result` arms (`result`, `result<ok>`, `result<_, err>`, `result<ok, err>`), rejected empty tuple and `Void` value type, escaped WIT keywords with `%`, and rejected kebab-case collisions (`foo_bar` vs `fooBar`).
+9. **`crates/slime-interop/src/cpp_bind.rs`:** reused `crate::bind::validate_json` (rejects invalid JSON), fixed `cpp_header_matches` (strictly rejects `sub/api.hpp` when targeting `api.hpp`, handles `./api.hpp`), fixed `"kind"`/`"file"` flush order and closing-brace `flush_pending` before `cur_class = None`, added `split_top_level_commas` (`const std::map<int, int> &`), stripped duplicate `const ` prefix, emitted executable `try`/`catch (...)` `extern "C"` wrappers + `extern "c"` Slime declarations + OS-aware `EXT` (`dylib`/`dll`/`so`).
+10. **`crates/slime-interop/src/c_sandbox.rs`, `bind.rs`, `crates/slime-cli/src/commands/bind/mod.rs`:** added `validate_c_names` + `Slime<mod>DispatchTable` / `switch (op)` dispatch function; emitted real C11 `memcpy`-based `emit_union_accessors`; collapsed `__` in `emit_ownership_debug_shim` header guard (`SLIME_OWN_DBG_A_B_H`), split into `-Wall -Wextra -Werror`-clean `slime_dbg_begin_*`/`slime_dbg_end_*` handling `owned_out_transfer` and non-arg-0 destructors; guarded `--umbrella` grandparent include push against `""` and `"/"`.
+11. **Honest test & evidence upgrades (`crates/slime-interop/tests/p07_ecosystems_e2e.rs`):** upgraded Node `WebAssembly.Memory.grow()`, live `cbmod.mjs` WASM echo execution, Python in-callback `gc.collect()` + `bytearray(40)` mismatch, C# `Span<T>` wrappers, JVM non-zero `directBufferAddress` + `IllegalArgumentException`, and added `p07_round2_regressions_all_emitters` covering items 2–10. Note: `p07_direct_call_cost_parity_probe` explicitly labels itself as measuring a `noinline` C wrapper vs direct C call (not a Slime-imported `extern "c"` call site).
+
+## Post-fix verification commands & results (Round 2)
 
 ### macOS ARM64 (`rustc 1.100.1`, Homebrew Clang `23.1.8`, Swift `6.4.4`, Node `26.15.1`, Python `3.15.3`, Go `1.27.5`, .NET `10.0.403`, OpenJDK `21`)
 
 ```sh
-clang -std=c11 -O2 -Wall -Wextra -Werror -pedantic -pthread runtime/slime-rt-abi/slime_abi_v1.c runtime/slime-rt-abi/slime_ownership_debug.c runtime/slime-rt-abi/slime_sandbox.c runtime/slime-rt-abi/tests/test_p07_runtime.c -o /tmp/p07_mac/rt_o2 && /tmp/p07_mac/rt_o2
-clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -pthread -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all runtime/slime-rt-abi/slime_abi_v1.c runtime/slime-rt-abi/slime_ownership_debug.c runtime/slime-rt-abi/slime_sandbox.c runtime/slime-rt-abi/tests/test_p07_runtime.c -o /tmp/p07_mac/rt_asan && /tmp/p07_mac/rt_asan
-clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -pthread -fsanitize=thread runtime/slime-rt-abi/slime_abi_v1.c runtime/slime-rt-abi/slime_ownership_debug.c runtime/slime-rt-abi/slime_sandbox.c runtime/slime-rt-abi/tests/test_p07_runtime.c -o /tmp/p07_mac/rt_tsan && /tmp/p07_mac/rt_tsan
-clang -std=c11 -Os -Wall -Wextra -Werror -pedantic -DSLIME_FREESTANDING -ffreestanding -c runtime/slime-rt-abi/slime_ownership_debug.c -o /tmp/p07_mac/own_fs.o
-clang -std=c11 -Os -Wall -Wextra -Werror -pedantic -DSLIME_FREESTANDING -ffreestanding -c runtime/slime-rt-abi/slime_sandbox.c -o /tmp/p07_mac/sb_fs.o
+clang -std=c11 -O2 -Wall -Wextra -Werror runtime/slime-rt-abi/slime_abi_v1.c runtime/slime-rt-abi/slime_ownership_debug.c runtime/slime-rt-abi/slime_sandbox.c runtime/slime-rt-abi/tests/test_p07_runtime.c -lpthread -o /tmp/p07_mac/t_o2 && /tmp/p07_mac/t_o2
+clang -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror runtime/slime-rt-abi/slime_abi_v1.c runtime/slime-rt-abi/slime_ownership_debug.c runtime/slime-rt-abi/slime_sandbox.c runtime/slime-rt-abi/tests/test_p07_runtime.c -lpthread -o /tmp/p07_mac/t_asan && /tmp/p07_mac/t_asan
+clang -std=c11 -O1 -g -fsanitize=thread -fno-omit-frame-pointer -Wall -Wextra -Werror runtime/slime-rt-abi/slime_abi_v1.c runtime/slime-rt-abi/slime_ownership_debug.c runtime/slime-rt-abi/slime_sandbox.c runtime/slime-rt-abi/tests/test_p07_runtime.c -lpthread -o /tmp/p07_mac/t_tsan && /tmp/p07_mac/t_tsan
+clang -std=c11 -O2 -ffreestanding -fno-builtin -DSLIME_FREESTANDING -Wall -Wextra -Werror -c runtime/slime-rt-abi/slime_ownership_debug.c -o /tmp/p07_mac/own_fs.o
+clang -std=c11 -O2 -ffreestanding -fno-builtin -DSLIME_FREESTANDING -Wall -Wextra -Werror -c runtime/slime-rt-abi/slime_sandbox.c -o /tmp/p07_mac/sb_fs.o
+nm -u /tmp/p07_mac/own_fs.o /tmp/p07_mac/sb_fs.o
 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo build --locked --release -p slime-cli
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-interop --no-fail-fast
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-cli --test t13_bind_audit --test t13b_cli_links_e2e --test cli_registry_contract --no-fail-fast
@@ -74,30 +89,36 @@ git diff --check
 ```
 
 Observed results:
-- C11 runtime (`-O2`, ASan+UBSan, TSan): `PASS: P07 runtime ownership_debug + sandbox suite` (0 warnings, 0 races, 0 leaks); freestanding `nm -u` empty on both `slime_ownership_debug.o` and `slime_sandbox.o` (excluding `slime_abi_*` references).
-- `slime-interop`: **ALL** test binaries green — `p07_proof_first` **11/11**, `p07_ecosystems_e2e` **4/4** (live **C++17**, **C++20**, **Python 3.15.3**, **Node 26**, **Swift 6.4.4**, **Go 1.27.5 cgo**, **C# / .NET 10.0.403**, and **JVM/JNI OpenJDK 21** verifying exact zero-copy pointer identity on `1,000,000`-element arrays, streaming FNV-1a decoder, buffer scale/sum, cancellation, memory-growth epoch check, `RetainedBuffer`, `ThreadAffinity`, and destructor-once / GC), `p04_foreign_boundary` **4/4**, `p04_proof_first` **13/13**, `p04_review_abi_adversarial` **10/10**, `p04_review_bind_adversarial` **2/2**, `bind_and_audit` **5/5**, `cost_report_tests` **7/7**, `interop_e2e` **10/10**, `l11_cost_visibility` **4/4**, `t13_live_c_libs` **3/3**.
+- C11 runtime (`-O2`, ASan+UBSan, TSan; `gc_lim = 500 ms` for TSan grandchild fork): `PASS: P07 runtime ownership_debug + sandbox suite` (0 warnings, 0 races, 0 leaks); freestanding `nm -u` references only `_slime_abi_error_make` and `_slime_abi_error_ok`.
+- `slime-interop`: **ALL** test binaries green — `p07_proof_first` **11/11**, `p07_ecosystems_e2e` **5/5** (live **C++17**, **C++20**, **Python 3.15.3**, **Node 26**, **Swift 6.4.4**, **Go 1.27.5 cgo**, **C# / .NET 10.0.403**, and **JVM/JNI OpenJDK 21**), `interop_e2e` **10/10**, `p04_foreign_boundary` **4/4**, `p04_proof_first` **13/13**, `p04_review_abi_adversarial` **10/10**, `p04_review_bind_adversarial` **2/2**, `t13_live_c_libs` **3/3**, `bind_and_audit` **5/5**, `cost_report_tests` **7/7**, `l11_cost_visibility` **4/4**.
 - `slime-cli`: `t13_bind_audit` **1/1**, `t13b_cli_links_e2e` **5/5**, `cli_registry_contract` **3/3**.
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings, 0 errors**.
 - `bash tools/check_docs_codeblocks.sh`: **OK: verified 95 slime code blocks** (`check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0`).
 - `swarm.py verify --against origin/v0.1.0/integration` and `git diff --check`: clean.
 
-### Linux x86-64 (`boat.dev --from slime-v010-base`, Ubuntu Clang `23.1.8`, kernel `7.0.0-44-generic`)
+### Linux x86-64 (`boat.dev --from slime-v010-base`, Ubuntu Clang `23.1.8`)
 
 ```sh
-clang -std=c11 -O2 -Wall -Wextra -Werror -pedantic -pthread runtime/slime-rt-abi/slime_abi_v1.c runtime/slime-rt-abi/slime_ownership_debug.c runtime/slime-rt-abi/slime_sandbox.c runtime/slime-rt-abi/tests/test_p07_runtime.c -o /tmp/p07/rt_o2 && /tmp/p07/rt_o2
-clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -pthread -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all runtime/slime-rt-abi/slime_abi_v1.c runtime/slime-rt-abi/slime_ownership_debug.c runtime/slime-rt-abi/slime_sandbox.c runtime/slime-rt-abi/tests/test_p07_runtime.c -o /tmp/p07/rt_asan && /tmp/p07/rt_asan
-clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -pthread -fsanitize=thread runtime/slime-rt-abi/slime_abi_v1.c runtime/slime-rt-abi/slime_ownership_debug.c runtime/slime-rt-abi/slime_sandbox.c runtime/slime-rt-abi/tests/test_p07_runtime.c -o /tmp/p07/rt_tsan && /tmp/p07/rt_tsan
-clang -std=c11 -Os -Wall -Wextra -Werror -pedantic -DSLIME_FREESTANDING -ffreestanding -c runtime/slime-rt-abi/slime_ownership_debug.c -o /tmp/p07/own_fs.o
-clang -std=c11 -Os -Wall -Wextra -Werror -pedantic -DSLIME_FREESTANDING -ffreestanding -c runtime/slime-rt-abi/slime_sandbox.c -o /tmp/p07/sb_fs.o
-clang --target=wasm32-unknown-unknown -std=c11 -Os -Wall -Wextra -Werror -pedantic -DSLIME_FREESTANDING -ffreestanding -c runtime/slime-rt-abi/slime_ownership_debug.c -o /tmp/p07/own_w32.o
-clang --target=wasm32-unknown-unknown -std=c11 -Os -Wall -Wextra -Werror -pedantic -DSLIME_FREESTANDING -ffreestanding -c runtime/slime-rt-abi/slime_sandbox.c -o /tmp/p07/sb_w32.o
+clang -std=c11 -O2 -Wall -Wextra -Werror slime_abi_v1.c slime_ownership_debug.c slime_sandbox.c tests/test_p07_runtime.c -lpthread -o /tmp/p07/t_o2 && /tmp/p07/t_o2
+clang -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror slime_abi_v1.c slime_ownership_debug.c slime_sandbox.c tests/test_p07_runtime.c -lpthread -o /tmp/p07/t_asan && /tmp/p07/t_asan
+clang -std=c11 -O1 -g -fsanitize=thread -fno-omit-frame-pointer -Wall -Wextra -Werror slime_abi_v1.c slime_ownership_debug.c slime_sandbox.c tests/test_p07_runtime.c -lpthread -o /tmp/p07/t_tsan && /tmp/p07/t_tsan
+clang -std=c11 -O2 -ffreestanding -fno-builtin -DSLIME_FREESTANDING -Wall -Wextra -Werror -c slime_ownership_debug.c -o /tmp/p07/own_fs.o
+clang -std=c11 -O2 -ffreestanding -fno-builtin -DSLIME_FREESTANDING -Wall -Wextra -Werror -c slime_sandbox.c -o /tmp/p07/sb_fs.o
+nm -u /tmp/p07/own_fs.o /tmp/p07/sb_fs.o
+clang --target=wasm32-unknown-unknown -std=c11 -O2 -ffreestanding -fno-builtin -DSLIME_FREESTANDING -Wall -Wextra -Werror -c slime_ownership_debug.c -o /tmp/p07/own_w.o
+clang --target=wasm32-unknown-unknown -std=c11 -O2 -ffreestanding -fno-builtin -DSLIME_FREESTANDING -Wall -Wextra -Werror -c slime_sandbox.c -o /tmp/p07/sb_w.o
+llvm-nm -u /tmp/p07/own_w.o /tmp/p07/sb_w.o
 ```
 
-Observed results:
-- Initial Linux glibc run caught `usleep` undeclared under strict `-std=c11` + `_POSIX_C_SOURCE 200809L` in `test_p07_runtime.c` (replaced with `nanosleep`).
-- Re-run after fix (`bx_pmgvqypv`, deleted): `-O2`, ASan+UBSan, TSan all `PASS: P07 runtime ownership_debug + sandbox suite`; `OWN_FS_NM=` empty, `SB_FS_NM=` empty, `LINUX_WASM32=OK`. First sandbox (`bx_7g6mnjzn`) and second sandbox (`bx_pmgvqypv`) both deleted (`boat list` verified zero P07 sandboxes left).
+Observed results (sandbox `bx_tw8tycxt`, deleted; `boat list` verified zero P07 sandboxes):
+- `-O2`, ASan+UBSan, TSan: all `PASS: P07 runtime ownership_debug + sandbox suite`.
+- Linux x86-64 freestanding `nm -u`: only `slime_abi_error_make` and `slime_abi_error_ok`.
+- Linux `wasm32-unknown-unknown` freestanding `llvm-nm -u`: only `__indirect_function_table`, `__stack_pointer`, `slime_abi_error_make`, `slime_abi_error_ok` (zero libc imports).
+- Earlier Round 1 sandboxes `bx_7g6mnjzn` and `bx_pmgvqypv` also deleted.
 
-## Direct vs thin wrapper call-cost parity (macOS ARM64, 2M iterations, `-O2`)
+## Direct C vs `noinline` C wrapper call-cost probe (macOS ARM64, 2M iterations, `-O2`)
+
+Note: this probe measures a direct C call vs a `noinline` C wrapper (`slime_wrap_crc32`), **not** a Slime-compiled `extern "c"` call site.
 
 | Library / Symbol | Direct C | Thin wrapper (`noinline`) | Ratio |
 | --- | ---: | ---: | ---: |
@@ -138,7 +159,10 @@ No `SLIME_PERF_OVERRIDE` was used.
 
 ## Disclosed open items (honest gaps)
 
-- **Post-`C01` full-runtime ratchet (`check_contracts.py`):** `python3 runtime/contracts/check_contracts.py --trusted-only` reports `full runtime C lines (43142) grew past ratchet (42009)` because P07 adds `+1,133` non-test lines under `runtime/slime-rt-abi/` (`slime_ownership_debug.{h,c}` 563 + `slime_sandbox.{h,c}` 570; core `runtime/slime-rt-c/` stays untouched at `4,126`). `runtime/contracts/check_contracts.py` and `crates/slime-mir/src/trusted/mod.rs` are currently held by `G06` (`#590`), so P07 leaves them untouched pending `G06` merge and coordinator ratchet update.
+- **Post-`C01`/`G06` full-runtime ratchet (`check_contracts.py`):** P07 adds `+1,167` non-test lines under `runtime/slime-rt-abi/` (`slime_ownership_debug.{h,c}` `563` + `slime_sandbox.{h,c}` `604`; core `runtime/slime-rt-c/` stays untouched at `4,126`). `G06` merged at `ecfcb32e` (`43,958`), and `runtime/contracts/check_contracts.py` + `crates/slime-mir/src/trusted/mod.rs` are currently held by `S04` (PR #110, bumping to `45,078`), so P07 leaves both files untouched pending coordinator ratchet slot.
+- **Sandbox confinement & ownership tracker thread affinity:** `slime_sandbox.c` provides process isolation, inherited-FD closing, POSIX rlimits, and process-group crash/timeout containment only — it does **not** install OS filesystem or network confinement (`seccomp`, Landlock, or `sandbox-exec`). In `slime_ownership_debug.c`, `slime_owner_consume` cross-thread rejection requires calling `slime_owner_tracker_set_thread_affinity` explicitly.
+- **Emitter type-coverage boundaries:** `python_emit.rs`, `go_emit.rs`, `kotlin_emit.rs`, and `csharp_emit.rs` explicitly return `Err` for ABI types they do not yet marshal (`Result`/`Option`/`Tuple`/payload `Enum`/`Callback`/`AsyncCompletion`, plus `Struct` in `kotlin_emit.rs`) rather than emitting silent ABI corruption; full WASM-to-JS callback trampolines remain dispatched via `module.callbacks.{invoke,drop}`.
+- **Direct call-cost probe:** `p07_direct_call_cost_parity_probe` measures a `noinline` C wrapper vs direct C call (not a Slime-compiled `extern "c"` call site).
 - **Bundled standalone C compiler:** vendoring TinyCC/Clang inside Slime distributions requires owner approval for external source/binaries; `slime bind` currently uses host `clang`/`clang++`.
 - **Three large open-source C++ repositories:** not vendored offline; `bind_cpp_header` and zero-copy C++17/20 container views (`std::string_view`, `std::vector`, `std::span`) are verified on a representative C++17 header and live dual-mode C++17/C++20 execution.
 - **`kotlinc` compiler execution:** `kotlinc` is not installed on this macOS host; Kotlin `.kt` and `build.gradle.kts` are generated and verified structurally, while the companion JNI C bridge + Java facade (`P07coreJni.java` + `p07core_jni.c`) executed live via `openjdk@21` `javac`/`java` with zero-copy `ByteBuffer.allocateDirect` on `1,000,000` elements.

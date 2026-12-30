@@ -2,11 +2,13 @@
 //!
 //! Uses `ctypes` over the generated C ABI (`slime_abi_v1.h`) with:
 //! - Zero-copy buffer protocol (`memoryview` / `ctypes` / NumPy `__array_interface__`)
-//!   for contiguous primitive arrays (including 1,000,000+ element arrays).
+//!   with strict element `itemsize` validation (prevents buffer overreads).
+//! - Topological struct emission preventing forward-reference `NameError`.
 //! - Callback retention table preventing GC collection during native calls.
 //! - Thread-safe `CancelToken`, `RetainedBuffer`, `ThreadAffinity`, and
 //!   `weakref.finalize` + `with`-block deterministic handle teardown.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use crate::abi::{to_pascal_case, AbiError, AbiType, ExportModule};
@@ -41,6 +43,96 @@ pub struct PythonPackageFiles {
     pub native_py: String,
 }
 
+fn validate_py_type(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError> {
+    match ty {
+        AbiType::Void
+        | AbiType::Bool
+        | AbiType::I8
+        | AbiType::U8
+        | AbiType::I16
+        | AbiType::U16
+        | AbiType::I32
+        | AbiType::U32
+        | AbiType::I64
+        | AbiType::U64
+        | AbiType::Isize
+        | AbiType::Usize
+        | AbiType::F32
+        | AbiType::F64
+        | AbiType::Vec2
+        | AbiType::Vec3
+        | AbiType::Vec4
+        | AbiType::Mat4
+        | AbiType::Str
+        | AbiType::Handle(_)
+        | AbiType::CallerBuffer
+        | AbiType::OwnedBuffer
+        | AbiType::AbiError => Ok(()),
+        AbiType::Struct(id) => {
+            for f in &module.structs[id.0].fields {
+                validate_py_type(module, &f.ty)?;
+            }
+            Ok(())
+        }
+        AbiType::Enum(id) if module.enums[id.0].is_unit_only() => Ok(()),
+        AbiType::Slice { elem, .. } | AbiType::Array(elem, _) => validate_py_type(module, elem),
+        other => Err(AbiError::InvalidSliceElement {
+            detail: format!("Python emitter does not yet support ABI type {other:?}"),
+        }),
+    }
+}
+
+fn topo_sort_structs(module: &ExportModule) -> Result<Vec<usize>, AbiError> {
+    fn visit(
+        idx: usize,
+        module: &ExportModule,
+        state: &mut [u8],
+        out: &mut Vec<usize>,
+    ) -> Result<(), AbiError> {
+        if state[idx] == 2 {
+            return Ok(());
+        }
+        if state[idx] == 1 {
+            return Err(AbiError::CyclicType {
+                name: module.structs[idx].name.clone(),
+            });
+        }
+        state[idx] = 1;
+        for f in &module.structs[idx].fields {
+            let mut cur = &f.ty;
+            while let AbiType::Array(inner, _) = cur {
+                cur = inner;
+            }
+            if let AbiType::Struct(dep) = cur {
+                visit(dep.0, module, state, out)?;
+            }
+        }
+        state[idx] = 2;
+        out.push(idx);
+        Ok(())
+    }
+    let mut state = vec![0u8; module.structs.len()];
+    let mut out = Vec::with_capacity(module.structs.len());
+    for i in 0..module.structs.len() {
+        visit(i, module, &mut state, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn py_ident(raw: &str) -> String {
+    if matches!(
+        raw,
+        "False" | "None" | "True" | "and" | "as" | "assert" | "async" | "await" | "break"
+            | "class" | "continue" | "def" | "del" | "elif" | "else" | "except" | "finally"
+            | "for" | "from" | "global" | "if" | "import" | "in" | "is" | "lambda" | "nonlocal"
+            | "not" | "or" | "pass" | "raise" | "return" | "try" | "while" | "with" | "yield"
+    ) {
+        format!("{raw}_")
+    } else {
+        raw.to_owned()
+    }
+}
+
 /// Emits a zero-dependency installable Python 3.11+ package for `module`.
 pub fn emit_python_package(
     module: &ExportModule,
@@ -48,6 +140,13 @@ pub fn emit_python_package(
 ) -> Result<PythonPackageFiles, AbiError> {
     module.validate()?;
     validate_c_names(module)?;
+    for f in &module.functions {
+        for p in &f.params {
+            validate_py_type(module, &p.ty)?;
+        }
+        validate_py_type(module, &f.ret)?;
+    }
+    let struct_order = topo_sort_structs(module)?;
 
     let pkg = format!("slime_{}", module.name.replace('-', "_"));
     let lib = if options.lib_name.is_empty() {
@@ -81,7 +180,6 @@ pub fn emit_python_package(
          import sys\n\
          import threading\n\
          import weakref\n\
-         from dataclasses import dataclass\n\
          from pathlib import Path\n\
          from typing import Any, Callable, Optional\n\n\
          class SlimeError(RuntimeError):\n\
@@ -209,8 +307,7 @@ pub fn emit_python_package(
          \x20   if not mv.readonly:\n\
          \x20       arr = (ctypes.c_char * mv.nbytes).from_buffer(mv)\n\
          \x20       return ctypes.addressof(arr)\n\
-         \x20   raw = mv.tobytes()\n\
-         \x20   raise SlimeError(1, f\"read-only non-ctypes buffer ({len(raw)} bytes) requires writable/array backing for zero-copy\")\n\n\
+         \x20   raise SlimeError(1, f\"read-only non-ctypes buffer ({mv.nbytes} bytes) requires writable/array backing for zero-copy\")\n\n\
          def load_library(path: Optional[str | Path] = None) -> ctypes.CDLL:\n\
          \x20   if path is not None:\n\
          \x20       return ctypes.CDLL(str(path))\n\
@@ -219,18 +316,21 @@ pub fn emit_python_package(
     );
     let _ = writeln!(native, "    return ctypes.CDLL(f\"{{prefix}}{lib}{{ext}}\")\n");
 
-    // Emit structs.
-    for s in &module.structs {
-        let _ = writeln!(native, "class {}(ctypes.Structure):", s.name);
+    let mut struct_sizes: HashMap<usize, usize> = HashMap::new();
+    for sidx in struct_order {
+        let s = &module.structs[sidx];
+        let _ = writeln!(native, "class {}(ctypes.Structure):", py_ident(&s.name));
         native.push_str("    _fields_ = [\n");
+        let mut sz = 0usize;
         for f in &s.fields {
-            let _ = writeln!(native, "        (\"{}\", {}),", f.name, py_ctype(module, &f.ty));
+            let _ = writeln!(native, "        (\"{}\", {}),", py_ident(&f.name), py_ctype(module, &f.ty));
+            sz = sz.saturating_add(py_elem_size(&f.ty, &struct_sizes));
         }
+        struct_sizes.insert(sidx, sz.max(1));
         native.push_str("    ]\n\n");
     }
 
-    // Emit slice descriptors.
-    let mut emitted_slices = std::collections::BTreeSet::new();
+    let mut emitted_slices = BTreeSet::new();
     for f in &module.functions {
         for p in &f.params {
             if let AbiType::Slice { elem, mutable } = &p.ty {
@@ -248,10 +348,11 @@ pub fn emit_python_package(
         }
     }
 
-    // Emit opaque handles with weakref.finalize backup + idempotent close().
     for h in &module.handles {
-        let _ = writeln!(native, "class {}:", h.name);
-        let _ = writeln!(native, "    def __init__(self, raw: int, destroy: Callable[[int], None]) -> None:");
+        let hname = py_ident(&h.name);
+        let _ = writeln!(native, "class {hname}:");
+        native.push_str("    def __init__(self, raw: int, destroy: Callable[[int], None]) -> None:\n");
+        native.push_str("        self._lock = threading.Lock()\n");
         native.push_str("        self._raw = raw\n");
         native.push_str("        self._destroy = destroy\n");
         native.push_str("        self._closed = False\n");
@@ -263,16 +364,19 @@ pub fn emit_python_package(
         native.push_str("    @property\n");
         native.push_str("    def raw(self) -> int:\n");
         native.push_str("        self._affinity.check()\n");
-        native.push_str("        if self._closed:\n");
-        let _ = writeln!(native, "            raise SlimeError(9, \"{} handle used after close\")", h.name);
-        native.push_str("        return self._raw\n");
+        native.push_str("        with self._lock:\n");
+        native.push_str("            if self._closed:\n");
+        let _ = writeln!(native, "                raise SlimeError(9, \"{hname} handle used after close\")");
+        native.push_str("            return self._raw\n");
         native.push_str("    def close(self) -> None:\n");
-        native.push_str("        if self._closed:\n");
-        native.push_str("            return\n");
-        native.push_str("        self._closed = True\n");
-        native.push_str("        self._finalizer.detach()\n");
-        native.push_str("        self._destroy(self._raw)\n");
-        let _ = writeln!(native, "    def __enter__(self) -> {}:\n        return self", h.name);
+        native.push_str("        with self._lock:\n");
+        native.push_str("            if self._closed:\n");
+        native.push_str("                return\n");
+        native.push_str("            self._closed = True\n");
+        native.push_str("            self._finalizer.detach()\n");
+        native.push_str("            raw = self._raw\n");
+        native.push_str("        self._destroy(raw)\n");
+        let _ = writeln!(native, "    def __enter__(self) -> {hname}:\n        return self");
         native.push_str("    def __exit__(self, *_: Any) -> None:\n        self.close()\n\n");
     }
 
@@ -289,37 +393,43 @@ pub fn emit_python_package(
     }
     native.push('\n');
     for f in &module.functions {
-        let params: Vec<String> = f.params.iter().map(|p| format!("{}: Any", p.name)).collect();
+        let fname = py_ident(&f.name);
+        let params: Vec<String> = f.params.iter().map(|p| format!("{}: Any", py_ident(&p.name))).collect();
         let sig = if params.is_empty() {
             "self".to_owned()
         } else {
             format!("self, {}", params.join(", "))
         };
-        let _ = writeln!(native, "    def {}(self_or_unused) -> Any:", f.name);
-        // Replace placeholder signature cleanly.
-        native.truncate(native.len() - format!("    def {}(self_or_unused) -> Any:\n", f.name).len());
-        let _ = writeln!(native, "    def {}({sig}) -> Any:", f.name);
+        let _ = writeln!(native, "    def {fname}({sig}) -> Any:");
         let mut call_args = Vec::new();
         for p in &f.params {
+            let pname = py_ident(&p.name);
             match &p.ty {
                 AbiType::Slice { elem, mutable } => {
                     let sname = format!("Slime{}", module.mangle_type_name(&p.ty));
-                    let _ = writeln!(native, "        _mv_{} = memoryview({})", p.name, p.name);
-                    let _ = writeln!(native, "        _addr_{} = buffer_address(_mv_{})", p.name, p.name);
+                    let elem_ct = py_ctype(module, elem);
+                    let _ = writeln!(native, "        _mv_{pname} = memoryview({pname})");
+                    let _ = writeln!(native, "        _esz_{pname} = ctypes.sizeof({elem_ct})");
+                    let _ = writeln!(native, "        if _mv_{pname}.itemsize != _esz_{pname}:");
+                    let _ = writeln!(
+                        native,
+                        "            raise SlimeError(1, f\"slice element size mismatch: expected {{_esz_{pname}}} bytes, got {{_mv_{pname}.itemsize}}\")"
+                    );
+                    let _ = writeln!(native, "        _addr_{pname} = buffer_address(_mv_{pname})");
                     let ptr_expr = if *mutable {
-                        format!("ctypes.cast(_addr_{}, ctypes.POINTER({})) if _addr_{} else None", p.name, py_ctype(module, elem), p.name)
+                        format!("ctypes.cast(_addr_{pname}, ctypes.POINTER({elem_ct})) if _addr_{pname} else None")
                     } else {
-                        format!("ctypes.c_void_p(_addr_{})", p.name)
+                        format!("ctypes.c_void_p(_addr_{pname})")
                     };
-                    call_args.push(format!("{sname}({ptr_expr}, len(_mv_{}))", p.name));
+                    call_args.push(format!("{sname}({ptr_expr}, _mv_{pname}.nbytes // _esz_{pname})"));
                 }
                 AbiType::Str => {
-                    let _ = writeln!(native, "        _sb_{} = {}.encode(\"utf-8\") if isinstance({}, str) else bytes({})", p.name, p.name, p.name, p.name);
-                    let _ = writeln!(native, "        _buf_{} = ctypes.create_string_buffer(_sb_{}, len(_sb_{}))", p.name, p.name, p.name);
-                    call_args.push(format!("SlimeStr(ctypes.addressof(_buf_{}) if len(_sb_{}) else None, len(_sb_{}))", p.name, p.name, p.name));
+                    let _ = writeln!(native, "        _sb_{pname} = {pname}.encode(\"utf-8\") if isinstance({pname}, str) else bytes({pname})");
+                    let _ = writeln!(native, "        _buf_{pname} = ctypes.create_string_buffer(_sb_{pname}, len(_sb_{pname}))");
+                    call_args.push(format!("SlimeStr(ctypes.addressof(_buf_{pname}) if len(_sb_{pname}) else None, len(_sb_{pname}))"));
                 }
-                AbiType::Handle(_) => call_args.push(format!("{}.raw", p.name)),
-                _ => call_args.push(p.name.clone()),
+                AbiType::Handle(_) => call_args.push(format!("{pname}.raw")),
+                _ => call_args.push(pname),
             }
         }
         let call = format!("self._lib.{}({})", f.export_symbol, call_args.join(", "));
@@ -365,15 +475,26 @@ pub fn emit_python_package(
     })
 }
 
+fn py_elem_size(ty: &AbiType, struct_sizes: &HashMap<usize, usize>) -> usize {
+    match ty {
+        AbiType::Bool | AbiType::I8 | AbiType::U8 => 1,
+        AbiType::I16 | AbiType::U16 => 2,
+        AbiType::I32 | AbiType::U32 | AbiType::F32 | AbiType::Enum(_) | AbiType::Handle(_) => 4,
+        AbiType::I64 | AbiType::U64 | AbiType::Isize | AbiType::Usize | AbiType::F64 => 8,
+        AbiType::Struct(id) => struct_sizes.get(&id.0).copied().unwrap_or(1),
+        AbiType::Array(elem, len) => py_elem_size(elem, struct_sizes).saturating_mul(*len),
+        _ => 8,
+    }
+}
+
 fn py_ctype(module: &ExportModule, ty: &AbiType) -> String {
     match ty {
-        AbiType::Bool => "ctypes.c_uint8".to_owned(),
+        AbiType::Bool | AbiType::U8 => "ctypes.c_uint8".to_owned(),
         AbiType::I8 => "ctypes.c_int8".to_owned(),
-        AbiType::U8 => "ctypes.c_uint8".to_owned(),
         AbiType::I16 => "ctypes.c_int16".to_owned(),
         AbiType::U16 => "ctypes.c_uint16".to_owned(),
         AbiType::I32 => "ctypes.c_int32".to_owned(),
-        AbiType::U32 => "ctypes.c_uint32".to_owned(),
+        AbiType::U32 | AbiType::Enum(_) | AbiType::Handle(_) => "ctypes.c_uint32".to_owned(),
         AbiType::I64 => "ctypes.c_int64".to_owned(),
         AbiType::U64 => "ctypes.c_uint64".to_owned(),
         AbiType::Isize => "ctypes.c_ssize_t".to_owned(),
@@ -385,8 +506,7 @@ fn py_ctype(module: &ExportModule, ty: &AbiType) -> String {
         AbiType::Vec4 => "(ctypes.c_float * 4)".to_owned(),
         AbiType::Mat4 => "(ctypes.c_float * 16)".to_owned(),
         AbiType::Str => "SlimeStr".to_owned(),
-        AbiType::Struct(id) => module.structs[id.0].name.clone(),
-        AbiType::Enum(_) | AbiType::Handle(_) => "ctypes.c_uint32".to_owned(),
+        AbiType::Struct(id) => py_ident(&module.structs[id.0].name),
         AbiType::Array(elem, len) => format!("({} * {len})", py_ctype(module, elem)),
         AbiType::CallerBuffer => "SlimeCallerBuffer".to_owned(),
         AbiType::OwnedBuffer => "SlimeOwnedBuffer".to_owned(),

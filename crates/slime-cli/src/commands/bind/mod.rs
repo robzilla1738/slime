@@ -74,7 +74,9 @@ fn run_umbrella(a: &BindArgs) -> Result<i32, String> {
     opts.link_lib = a.lib.clone();
     opts.include_umbrella_siblings = true;
     if let Some(grand) = std::path::Path::new(&a.header).parent().and_then(|p| p.parent()) {
-        opts.include_dirs.push(grand.to_path_buf());
+        if !grand.as_os_str().is_empty() && grand != std::path::Path::new("/") {
+            opts.include_dirs.push(grand.to_path_buf());
+        }
     }
     let res = bind_header_to_package(&opts).map_err(|e| e.to_string())?;
     let audit = &res.audit;

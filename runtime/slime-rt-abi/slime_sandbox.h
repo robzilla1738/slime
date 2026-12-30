@@ -3,8 +3,13 @@
  *
  * Runs risky or untrusted C library calls in an isolated child process over an
  * AF_UNIX SOCK_STREAM socketpair with POSIX resource limits (`RLIMIT_AS`,
- * `RLIMIT_CPU`, `RLIMIT_NOFILE`, `RLIMIT_CORE=0`), bounded frame lengths,
- * timeout enforcement, cancellation support, and crash containment.
+ * `RLIMIT_CPU`, `RLIMIT_NOFILE`, `RLIMIT_CORE=0`), inherited-FD closing,
+ * bounded frame lengths, timeout enforcement, cancellation support, and
+ * process-group crash containment.
+ *
+ * Security boundary note: provides process isolation, FD hygiene, rlimits,
+ * and timeout/crash containment only. It does not apply OS filesystem or
+ * network confinement (seccomp / sandbox-exec / Landlock).
  */
 
 #ifndef SLIME_SANDBOX_H

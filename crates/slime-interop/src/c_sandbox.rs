@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 
 use crate::abi::{AbiError, ExportModule};
+use crate::c_emit::validate_c_names;
 
 /// Hard upper bound for a single IPC sandbox frame (16 MiB, matching `slime_sandbox.h`).
 pub const SANDBOX_MAX_FRAME_BYTES: u32 = 16 * 1024 * 1024;
@@ -61,9 +62,11 @@ pub fn emit_sandbox_shim(
     policy: &SandboxPolicy,
 ) -> Result<String, AbiError> {
     module.validate()?;
+    validate_c_names(module)?;
     policy.validate()?;
 
     let mut out = String::new();
+    let mod_upper = module.name.to_ascii_uppercase();
     let _ = writeln!(out, "/* Generated sandbox RPC shim for `{}`. */", module.name);
     out.push_str("#include \"slime_sandbox.h\"\n#include <stddef.h>\n#include <stdint.h>\n\n");
     let _ = writeln!(out, "static inline SlimeSandboxLimits slime_{}_sandbox_limits(void) {{", module.name);
@@ -77,11 +80,42 @@ pub fn emit_sandbox_shim(
     for (idx, f) in module.functions.iter().enumerate() {
         let _ = writeln!(
             out,
-            "#define SLIME_{}_OP_{} {}u",
-            module.name.to_ascii_uppercase(),
+            "#define SLIME_{mod_upper}_OP_{} {}u",
             f.name.to_ascii_uppercase(),
             idx + 1
         );
     }
+    out.push('\n');
+    let _ = writeln!(
+        out,
+        "typedef int32_t (*Slime{}OpFn)(void *ctx, const uint8_t *req_ptr, size_t req_len, uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len);",
+        module.name
+    );
+    let _ = writeln!(out, "typedef struct Slime{}DispatchTable {{", module.name);
+    let _ = writeln!(out, "    void *ctx;");
+    for f in &module.functions {
+        let _ = writeln!(out, "    Slime{}OpFn op_{};", module.name, f.name);
+    }
+    let _ = writeln!(out, "}} Slime{}DispatchTable;\n", module.name);
+    let _ = writeln!(
+        out,
+        "static inline int32_t slime_{}_sandbox_dispatch(\n\
+         \x20   void *raw_ctx, uint32_t op, const uint8_t *req_ptr, size_t req_len,\n\
+         \x20   uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len) {{",
+        module.name
+    );
+    let _ = writeln!(out, "    Slime{}DispatchTable *tbl = (Slime{}DispatchTable *)raw_ctx;", module.name, module.name);
+    out.push_str("    if (!tbl) return SLIME_ABI_ERR_NULL_PTR;\n");
+    out.push_str("    switch (op) {\n");
+    for f in &module.functions {
+        let op_macro = format!("SLIME_{mod_upper}_OP_{}", f.name.to_ascii_uppercase());
+        let _ = writeln!(out, "    case {op_macro}:");
+        let _ = writeln!(
+            out,
+            "        return tbl->op_{} ? tbl->op_{}(tbl->ctx, req_ptr, req_len, resp_buf, resp_cap, out_resp_len) : SLIME_ABI_ERR_INVALID_ARG;",
+            f.name, f.name
+        );
+    }
+    out.push_str("    default: return SLIME_ABI_ERR_INVALID_ARG;\n    }\n}\n");
     Ok(out)
 }

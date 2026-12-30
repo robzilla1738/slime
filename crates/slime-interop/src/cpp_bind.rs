@@ -7,6 +7,7 @@
 //! lowering across an `extern "C"` exception-contained shim.
 
 use std::fmt::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -123,7 +124,29 @@ pub fn bind_cpp_header(opts: &CppBindOptions) -> Result<CppBoundHeader, BindErro
     parse_cpp_ast_summary(&json, &opts.header, &opts.package_name, &opts.std)
 }
 
-/// Parses `clang++ -ast-dump=json` text lines for classes, template instantiations,
+fn cpp_header_matches(file: &str, target: &Path) -> bool {
+    let cand = Path::new(file);
+    let cand_has_dir = cand
+        .parent()
+        .is_some_and(|p| !p.as_os_str().is_empty() && p != Path::new("."));
+    let target_has_dir = target
+        .parent()
+        .is_some_and(|p| !p.as_os_str().is_empty() && p != Path::new("."));
+    if !cand_has_dir && !target_has_dir {
+        return cand.file_name() == target.file_name();
+    }
+    if cand == target {
+        return true;
+    }
+    if let Ok(canon) = fs::canonicalize(cand) {
+        if canon == target {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses `clang++ -ast-dump=json` output strictly for classes, template instantiations,
 /// methods, functions, `noexcept`, and standard container view parameters.
 pub fn parse_cpp_ast_summary(
     ast_json: &str,
@@ -131,15 +154,11 @@ pub fn parse_cpp_ast_summary(
     package_name: &str,
     std_ver: &str,
 ) -> Result<CppBoundHeader, BindError> {
-    let target_name = header_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
+    crate::bind::validate_json(ast_json).map_err(BindError::InvalidAstJson)?;
+    let target_key = fs::canonicalize(header_path).unwrap_or_else(|_| header_path.to_path_buf());
     let mut classes: Vec<CppClass> = Vec::new();
     let mut functions: Vec<CppMethod> = Vec::new();
 
-    // Lightweight structural line scanner avoids duplicating the full JSON DOM;
-    // recognizes top-level clang++ AST records belonging to `header_path`.
     let mut in_target = false;
     let mut cur_class: Option<usize> = None;
     let mut pending_kind: Option<String> = None;
@@ -203,10 +222,6 @@ pub fn parse_cpp_ast_summary(
 
     for raw_line in ast_json.lines() {
         let line = raw_line.trim();
-        if line.contains("\"file\":") {
-            let matches = line.contains(target_name) && !target_name.is_empty();
-            in_target = matches;
-        }
         if let Some(k) = extract_str_field(line, "\"kind\":") {
             if matches!(
                 k,
@@ -227,6 +242,9 @@ pub fn parse_cpp_ast_summary(
                 pending_kind = Some(k.to_owned());
                 pending_depth = brace_depth;
             }
+        }
+        if let Some(f) = extract_str_field(line, "\"file\":") {
+            in_target = cpp_header_matches(f, &target_key);
         }
         if pending_kind.is_some() {
             if pending_name.is_none() {
@@ -249,6 +267,18 @@ pub fn parse_cpp_ast_summary(
             } else if ch == b'}' {
                 brace_depth = brace_depth.saturating_sub(1);
                 if cur_class.is_some() && brace_depth < class_depth {
+                    flush_pending(
+                        &mut pending_kind,
+                        &mut pending_name,
+                        &mut pending_qual,
+                        &mut pending_noexcept,
+                        in_target,
+                        &mut cur_class,
+                        pending_depth,
+                        &mut class_depth,
+                        &mut classes,
+                        &mut functions,
+                    );
                     cur_class = None;
                 }
             }
@@ -268,55 +298,74 @@ pub fn parse_cpp_ast_summary(
     );
 
     let header_file = header_path.to_string_lossy();
+    let pkg = sanitize_cpp_ident(package_name);
     let mut shim = String::new();
-    let _ = writeln!(shim, "// Generated exception-safe C++ -> C shim for `{}`.", package_name);
+    let _ = writeln!(shim, "// Generated exception-safe C++ -> C shim for `{package_name}`.");
     let _ = writeln!(shim, "#include \"{header_file}\"");
-    shim.push_str("#include \"slime_abi_v1.h\"\n#include <stdexcept>\n#include <string_view>\n#include <vector>\n\n");
+    shim.push_str("#include \"slime_abi_v1.h\"\n#include <cstddef>\n#include <cstdint>\n#include <stdexcept>\n#include <string_view>\n#include <vector>\n\n");
     shim.push_str("extern \"C\" {\n");
     for cls in &classes {
+        let cname = sanitize_cpp_ident(&cls.name);
         let _ = writeln!(shim, "// class `{}` (template_inst={})", cls.name, cls.is_template_inst);
+        let _ = writeln!(shim, "void slime_{pkg}_{cname}_destroy(void *ptr) noexcept {{ delete static_cast<{} *>(ptr); }}", cls.name);
         for m in &cls.methods {
-            let tag = if m.is_noexcept { "noexcept" } else { "may_throw -> SLIME_ABI_ERR_PANIC" };
-            let _ = writeln!(shim, "// method `{}::{}` -> {} [{tag}]", cls.name, m.name, m.ret_type);
+            let mname = sanitize_cpp_ident(&m.name);
+            let sym = format!("slime_{pkg}_{cname}_{mname}");
+            let is_scalar = is_c_scalar(&m.ret_type);
+            let c_args = build_shim_params(&m.params, Some("void *self"));
+            let call_args = build_shim_call_args(&m.params);
+            let call_expr = format!("static_cast<{} *>(self)->{}({call_args})", cls.name, m.name);
+            emit_shim_wrapper(&mut shim, &sym, &c_args, &m.ret_type, &call_expr, m.is_noexcept, is_scalar);
         }
     }
     for f in &functions {
-        let tag = if f.is_noexcept { "noexcept" } else { "may_throw -> SLIME_ABI_ERR_PANIC" };
-        let _ = writeln!(shim, "// function `{}` -> {} [{tag}]", f.name, f.ret_type);
+        let fname = sanitize_cpp_ident(&f.name);
+        let sym = format!("slime_{pkg}_{fname}");
+        let is_scalar = is_c_scalar(&f.ret_type);
+        let c_args = build_shim_params(&f.params, None);
+        let call_args = build_shim_call_args(&f.params);
+        let call_expr = format!("{}({call_args})", f.name);
+        emit_shim_wrapper(&mut shim, &sym, &c_args, &f.ret_type, &call_expr, f.is_noexcept, is_scalar);
     }
     shim.push_str("} // extern \"C\"\n");
 
     let mut slime = String::new();
     let _ = writeln!(slime, "// Generated Slime facade for C++ header `{header_file}`.");
     for cls in &classes {
-        let _ = writeln!(slime, "// C++ class `{}` (template_inst={})", cls.name, cls.is_template_inst);
         let safe_name = sanitize_cpp_ident(&cls.name);
         let _ = writeln!(slime, "pub struct {safe_name}Handle {{}}");
+    }
+    slime.push_str("\nextern \"c\" {\n");
+    for cls in &classes {
+        let cname = sanitize_cpp_ident(&cls.name);
+        let _ = writeln!(slime, "    pub fn slime_{pkg}_{cname}_destroy(ptr: MutPtr<{cname}Handle>)");
         for m in &cls.methods {
+            let mname = sanitize_cpp_ident(&m.name);
             let zc = m.params.iter().filter(|p| p.zero_copy_view).count();
-            let _ = writeln!(
-                slime,
-                "// method `{}`: ret=`{}`, noexcept={}, zero_copy_views={zc}",
-                m.name, m.ret_type, m.is_noexcept
-            );
+            let _ = writeln!(slime, "    // noexcept={}, zero_copy_views={zc}", m.is_noexcept);
+            let _ = writeln!(slime, "    pub fn slime_{pkg}_{cname}_{mname}(self_ptr: MutPtr<{cname}Handle>) -> i32");
         }
     }
     for f in &functions {
+        let fname = sanitize_cpp_ident(&f.name);
         let zc = f.params.iter().filter(|p| p.zero_copy_view).count();
-        let _ = writeln!(
-            slime,
-            "// fn `{}`: ret=`{}`, noexcept={}, zero_copy_views={zc}",
-            f.name, f.ret_type, f.is_noexcept
-        );
+        let _ = writeln!(slime, "    // noexcept={}, zero_copy_views={zc}", f.is_noexcept);
+        let _ = writeln!(slime, "    pub fn slime_{pkg}_{fname}() -> i32");
     }
+    slime.push_str("}\n");
 
     let build_script_sh = format!(
         "#!/usr/bin/env bash\n\
          set -euo pipefail\n\
          # One-step dual-side C++ + Slime ABI v1 build for `{package_name}`.\n\
+         case \"$(uname -s)\" in\n\
+           Darwin) EXT=dylib ;;\n\
+           MINGW*|MSYS*|CYGWIN*) EXT=dll ;;\n\
+           *) EXT=so ;;\n\
+         esac\n\
          clang++ -std={std_ver} -O2 -Wall -Wextra -Werror -fPIC -c {package_name}_shim.cpp -o {package_name}_shim.o\n\
          clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC -c slime_abi_v1.c -o slime_abi_v1.o\n\
-         clang++ -std={std_ver} -O2 -shared {package_name}_shim.o slime_abi_v1.o -o lib{package_name}.so\n"
+         clang++ -std={std_ver} -O2 -shared {package_name}_shim.o slime_abi_v1.o -o lib{package_name}.$EXT\n"
     );
 
     Ok(CppBoundHeader {
@@ -330,12 +379,114 @@ pub fn parse_cpp_ast_summary(
     })
 }
 
+fn is_c_scalar(ty: &str) -> bool {
+    matches!(
+        ty.trim(),
+        "void" | "bool" | "char" | "short" | "int" | "long" | "float" | "double"
+            | "int8_t" | "uint8_t" | "int16_t" | "uint16_t" | "int32_t" | "uint32_t"
+            | "int64_t" | "uint64_t" | "size_t"
+    )
+}
+
+fn build_shim_params(params: &[CppParam], self_param: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(s) = self_param {
+        parts.push(s.to_owned());
+    }
+    for p in params {
+        if is_c_scalar(&p.qual_type) {
+            parts.push(format!("{} {}", p.qual_type, p.name));
+        } else if p.qual_type.contains("string_view") {
+            parts.push(format!("const char *{}_ptr, size_t {}_len", p.name, p.name));
+        } else {
+            parts.push(format!("const void *{}", p.name));
+        }
+    }
+    parts.join(", ")
+}
+
+fn build_shim_call_args(params: &[CppParam]) -> String {
+    params
+        .iter()
+        .map(|p| {
+            if is_c_scalar(&p.qual_type) {
+                p.name.clone()
+            } else if p.qual_type.contains("string_view") {
+                format!("std::string_view({}_ptr, {}_len)", p.name, p.name)
+            } else {
+                let base = p.qual_type.trim_end_matches('&').trim();
+                let base = base.strip_prefix("const ").unwrap_or(base).trim();
+                format!("*static_cast<const {base} *>({})", p.name)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn emit_shim_wrapper(
+    out: &mut String,
+    sym: &str,
+    c_args: &str,
+    ret_ty: &str,
+    call_expr: &str,
+    is_noexcept: bool,
+    is_scalar: bool,
+) {
+    let ret_out = if is_scalar && ret_ty.trim() != "void" {
+        format!(", {ret_ty} *out_val")
+    } else {
+        String::new()
+    };
+    let _ = writeln!(out, "int32_t {sym}({c_args}{ret_out}) noexcept {{");
+    let body = if is_scalar && ret_ty.trim() != "void" {
+        format!("if (!out_val) return SLIME_ABI_ERR_NULL_PTR; *out_val = {call_expr}; return SLIME_ABI_OK;")
+    } else if ret_ty.trim() == "void" {
+        format!("{call_expr}; return SLIME_ABI_OK;")
+    } else {
+        format!("(void)({call_expr}); return SLIME_ABI_OK;")
+    };
+    if is_noexcept {
+        let _ = writeln!(out, "    {body}");
+    } else {
+        let _ = writeln!(out, "    try {{ {body} }} catch (...) {{ return SLIME_ABI_ERR_PANIC; }}");
+    }
+    out.push_str("}\n");
+}
+
 fn extract_str_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let idx = line.find(key)?;
     let rest = line[idx + key.len()..].trim_start();
     let rest = rest.strip_prefix('"')?;
     let end = rest.find('"')?;
     Some(&rest[..end])
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '<' => angle += 1,
+            '>' => angle = angle.saturating_sub(1),
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            ',' if angle == 0 && paren == 0 && bracket == 0 => {
+                parts.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
 }
 
 fn split_cpp_fn_sig(qt: &str) -> (String, Vec<CppParam>, bool) {
@@ -348,12 +499,11 @@ fn split_cpp_fn_sig(qt: &str) -> (String, Vec<CppParam>, bool) {
     let arg_str = qt[open + 1..close].trim();
     let mut params = Vec::new();
     if !arg_str.is_empty() && arg_str != "void" {
-        for (i, part) in arg_str.split(',').enumerate() {
-            let pty = part.trim();
-            let zc = is_zero_copy_cpp_container(pty);
+        for (i, part) in split_top_level_commas(arg_str).into_iter().enumerate() {
+            let zc = is_zero_copy_cpp_container(part);
             params.push(CppParam {
                 name: format!("arg{i}"),
-                qual_type: pty.to_owned(),
+                qual_type: part.to_owned(),
                 zero_copy_view: zc,
             });
         }

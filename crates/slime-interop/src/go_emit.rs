@@ -39,6 +39,52 @@ pub struct GoPackageFiles {
     pub go_src: String,
 }
 
+fn validate_go_type(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError> {
+    match ty {
+        AbiType::Void
+        | AbiType::Bool
+        | AbiType::I8
+        | AbiType::U8
+        | AbiType::I16
+        | AbiType::U16
+        | AbiType::I32
+        | AbiType::U32
+        | AbiType::I64
+        | AbiType::U64
+        | AbiType::Isize
+        | AbiType::Usize
+        | AbiType::F32
+        | AbiType::F64
+        | AbiType::Str
+        | AbiType::Handle(_) => Ok(()),
+        AbiType::Enum(id) if module.enums[id.0].is_unit_only() => Ok(()),
+        AbiType::Struct(id) => {
+            for f in &module.structs[id.0].fields {
+                validate_go_type(module, &f.ty)?;
+            }
+            Ok(())
+        }
+        AbiType::Slice { elem, .. } => validate_go_type(module, elem),
+        other => Err(AbiError::InvalidSliceElement {
+            detail: format!("Go cgo emitter does not yet support ABI type {other:?}"),
+        }),
+    }
+}
+
+fn go_ident(raw: &str) -> String {
+    if matches!(
+        raw,
+        "break" | "case" | "chan" | "const" | "continue" | "default" | "defer" | "else"
+            | "fallthrough" | "for" | "func" | "go" | "goto" | "if" | "import" | "interface"
+            | "map" | "package" | "range" | "return" | "select" | "struct" | "switch" | "type"
+            | "var"
+    ) {
+        format!("{raw}_")
+    } else {
+        raw.to_owned()
+    }
+}
+
 /// Emits a typed Go cgo package with zero-copy slice pointers and lifecycle guards.
 pub fn emit_go_package(
     module: &ExportModule,
@@ -46,6 +92,12 @@ pub fn emit_go_package(
 ) -> Result<GoPackageFiles, AbiError> {
     module.validate()?;
     validate_c_names(module)?;
+    for f in &module.functions {
+        for p in &f.params {
+            validate_go_type(module, &p.ty)?;
+        }
+        validate_go_type(module, &f.ret)?;
+    }
 
     let pkg = module.name.replace('-', "_");
     let lib = if options.lib_name.is_empty() {
@@ -63,7 +115,14 @@ pub fn emit_go_package(
     let _ = writeln!(go, "#cgo LDFLAGS: -L. -l{lib}");
     let _ = writeln!(go, "#include \"{}.h\"", module.name);
     let _ = writeln!(go, "*/");
-    go.push_str(
+    let uses_unsafe = module.functions.iter().any(|f| {
+        f.params
+            .iter()
+            .any(|p| matches!(p.ty, AbiType::Slice { .. } | AbiType::Str))
+    });
+    let unsafe_import = if uses_unsafe { "    \"unsafe\"\n" } else { "" };
+    let _ = writeln!(
+        go,
         "import \"C\"\n\n\
          import (\n\
          \x20   \"context\"\n\
@@ -71,9 +130,11 @@ pub fn emit_go_package(
          \x20   \"runtime\"\n\
          \x20   \"sync\"\n\
          \x20   \"sync/atomic\"\n\
-         \x20   \"unsafe\"\n\
-         )\n\n\
-         type CancelToken struct {\n\
+         {unsafe_import}\
+         )\n"
+    );
+    go.push_str(
+        "type CancelToken struct {\n\
          \x20   cancelled atomic.Uint32\n\
          }\n\n\
          func (t *CancelToken) Cancel() { t.cancelled.Store(1) }\n\
@@ -164,7 +225,7 @@ pub fn emit_go_package(
         let params: Vec<String> = f
             .params
             .iter()
-            .map(|p| format!("{} {}", p.name, go_type(module, &p.ty)))
+            .map(|p| format!("{} {}", go_ident(&p.name), go_type(module, &p.ty)))
             .collect();
         let ret = if matches!(f.ret, AbiType::Void) {
             String::new()
@@ -175,27 +236,27 @@ pub fn emit_go_package(
         let mut call_args = Vec::new();
         let mut keep_alive = Vec::new();
         for p in &f.params {
+            let pname = go_ident(&p.name);
             match &p.ty {
-                AbiType::Slice { elem, mutable } => {
-                    let _ = mutable;
+                AbiType::Slice { elem, mutable: _ } => {
                     let sname = format!("C.Slime{}", module.mangle_type_name(&p.ty));
                     let c_elem = go_c_elem(elem);
-                    let ptr_cast = format!("(*C.{c_elem})(unsafe.Pointer(unsafe.SliceData({})))", p.name);
-                    let _ = writeln!(go, "    var _s_{} {sname}", p.name);
-                    let _ = writeln!(go, "    if len({}) > 0 {{ _s_{}.ptr = {ptr_cast}; _s_{}.len = C.size_t(len({})) }}", p.name, p.name, p.name, p.name);
-                    keep_alive.push(p.name.clone());
-                    call_args.push(format!("_s_{}", p.name));
+                    let ptr_cast = format!("(*C.{c_elem})(unsafe.Pointer(unsafe.SliceData({pname})))");
+                    let _ = writeln!(go, "    var _s_{pname} {sname}");
+                    let _ = writeln!(go, "    if len({pname}) > 0 {{ _s_{pname}.ptr = {ptr_cast}; _s_{pname}.len = C.size_t(len({pname})) }}");
+                    keep_alive.push(pname.clone());
+                    call_args.push(format!("_s_{pname}"));
                 }
                 AbiType::Str => {
-                    let _ = writeln!(go, "    _b_{} := []byte({})", p.name, p.name);
-                    let _ = writeln!(go, "    var _st_{} C.SlimeStr", p.name);
-                    let _ = writeln!(go, "    if len(_b_{}) > 0 {{ _st_{}.ptr = (*C.char)(unsafe.Pointer(unsafe.SliceData(_b_{}))); _st_{}.len = C.size_t(len(_b_{})) }}", p.name, p.name, p.name, p.name, p.name);
-                    keep_alive.push(format!("_b_{}", p.name));
-                    call_args.push(format!("_st_{}", p.name));
+                    let _ = writeln!(go, "    _b_{pname} := []byte({pname})");
+                    let _ = writeln!(go, "    var _st_{pname} C.SlimeStr");
+                    let _ = writeln!(go, "    if len(_b_{pname}) > 0 {{ _st_{pname}.ptr = (*C.char)(unsafe.Pointer(unsafe.SliceData(_b_{pname}))); _st_{pname}.len = C.size_t(len(_b_{pname})) }}");
+                    keep_alive.push(format!("_b_{pname}"));
+                    call_args.push(format!("_st_{pname}"));
                 }
-                AbiType::Handle(_) => call_args.push(format!("{}.raw", p.name)),
-                AbiType::Struct(id) => call_args.push(format!("*(*C.{})(unsafe.Pointer(&{}))", module.structs[id.0].name, p.name)),
-                _ => call_args.push(format!("{}({})", go_c_type(&p.ty), p.name)),
+                AbiType::Handle(_) => call_args.push(format!("{pname}.raw")),
+                AbiType::Struct(id) => call_args.push(format!("*(*C.{})(unsafe.Pointer(&{pname}))", module.structs[id.0].name)),
+                _ => call_args.push(format!("{}({pname})", go_c_type(&p.ty))),
             }
         }
         let call = format!("C.{}({})", f.export_symbol, call_args.join(", "));
@@ -213,6 +274,10 @@ pub fn emit_go_package(
                 AbiType::Struct(id) => {
                     let sn = &module.structs[id.0].name;
                     let _ = writeln!(go, "    return *(*{sn})(unsafe.Pointer(&_ret))");
+                }
+                AbiType::Handle(id) => {
+                    let hn = &module.handles[id.0].name;
+                    let _ = writeln!(go, "    return new{hn}(_ret)");
                 }
                 AbiType::Bool => go.push_str("    return _ret != 0\n"),
                 other => {
