@@ -32,8 +32,8 @@ origin = "path"
 [[package]]
 name = "shop_web_server"
 version = "0.1.0"
-source = "sha256:c102eb77bdd2f5bdddebf5d9896183c553c50f8dfc3d0662cac7f057311d549f"
-sha256 = "c102eb77bdd2f5bdddebf5d9896183c553c50f8dfc3d0662cac7f057311d549f"
+source = "sha256:d7834056ae0799d845cc963f26cff1ab37b75c3522e01d8908801cafb821bf86"
+sha256 = "d7834056ae0799d845cc963f26cff1ab37b75c3522e01d8908801cafb821bf86"
 dependencies = ["crypto", "shop_catalog", "shop_payments", "shop_web_shared", "web"]
 capabilities = ["Clock", "Console", "Db", "Fs", "Http", "Net", "Process", "Ws"]
 origin = "path"
@@ -49,7 +49,7 @@ origin = "path"
 [[package]]
 name = "web"
 version = "0.1.0"
-source = "sha256:9764b61ece49b815e4d383f019b35faa0a701baf37a6a2101688554e7c73b8f1"
-sha256 = "9764b61ece49b815e4d383f019b35faa0a701baf37a6a2101688554e7c73b8f1"
+source = "sha256:923d022be207d65459b4bc6fc45c96709cbd7efc4fd127e719989c03f7c23be6"
+sha256 = "923d022be207d65459b4bc6fc45c96709cbd7efc4fd127e719989c03f7c23be6"
 dependencies = ["crypto"]
 origin = "path"

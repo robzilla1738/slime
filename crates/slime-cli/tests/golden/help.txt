@@ -33,6 +33,8 @@ Commands:
                                                  Audit v0.2/v0.3 compatibility and v0.4 upgrades
   upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]
                                                  Check package changes and consumers (exit 3 on breakage)
+  expand <file> [--target native|web] [--origins] [--sizes] [--json] [--out FILE]
+                                                 Expand @derive_fn derivations into standalone source
   fmt <file|dir|slime.toml> [--check] [--json]   Format file or package canonically (or verify)
   run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|tiered|native] [--jit-verify] [--json]
                  [--record off|failed|all] [--record-policy TOML] [--record-out PATH]
