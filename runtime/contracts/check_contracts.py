@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import gzip
+import io
 import json
 import pathlib
 import re
@@ -23,6 +25,145 @@ from contract_parser import (  # noqa: E402
     service_probe_source,
 )
 import gen_slime_binding  # noqa: E402
+import gen_trusted_wrappers  # noqa: E402
+
+DEFAULT_INVENTORY = pathlib.Path("crates/slime-mir/src/trusted/inventory.tsv")
+INVENTORY_HEADER = (
+    "id\tservice\ttier\tsymbol\townership\terrors\tthreads\twrapper_checks\tproof_or_test\twitness"
+)
+CORE_BUDGET_LINES = 8_000
+CORE_RATCHET_LINES = 4_201
+FULL_RUNTIME_RATCHET_LINES = 38_747
+
+
+def _count_service_c_lines(directory: pathlib.Path, *, skip_generated: bool) -> int:
+    total = 0
+    if not directory.is_dir():
+        return 0
+    for path in directory.rglob("*"):
+        if not path.is_file() or path.suffix not in (".c", ".h", ".m"):
+            continue
+        rel = path.relative_to(directory).parts
+        if any(seg in ("parts", "tests", "contracts", "tools", "clap") for seg in rel):
+            continue
+        if path.name.startswith(("test_", "bench_")) or "interop_server" in path.name:
+            continue
+        if skip_generated and path.name == "slime_trusted_wrappers.h":
+            continue
+        total += path.read_bytes().count(b"\n")
+    return total
+
+
+def _budget_errors(root: pathlib.Path) -> list[str]:
+    errors: list[str] = []
+    runtime = root / "runtime"
+    core_lines = _count_service_c_lines(runtime / "slime-rt-c", skip_generated=True)
+    if core_lines >= CORE_BUDGET_LINES:
+        errors.append(
+            f"core runtime/slime-rt-c C lines ({core_lines}) reached budget ({CORE_BUDGET_LINES})"
+        )
+    if core_lines > CORE_RATCHET_LINES:
+        errors.append(
+            f"core runtime/slime-rt-c C lines ({core_lines}) grew past ratchet ({CORE_RATCHET_LINES})"
+        )
+    full_lines = sum(
+        _count_service_c_lines(d, skip_generated=True)
+        for d in sorted(runtime.iterdir())
+        if d.is_dir() and d.name not in ("contracts", "tools", "slime-rt-web", "slime-rt-bindings", "win32-compat")
+    )
+    if full_lines > FULL_RUNTIME_RATCHET_LINES:
+        errors.append(
+            f"full runtime C lines ({full_lines}) grew past ratchet ({FULL_RUNTIME_RATCHET_LINES})"
+        )
+    return errors
+
+
+def _inventory_errors(
+    root: pathlib.Path,
+    inventory_path: pathlib.Path,
+    contracts: list[dict],
+    *,
+    trusted_only: bool,
+) -> list[str]:
+    errors: list[str] = []
+    if not inventory_path.is_file():
+        return [f"trusted inventory missing: {inventory_path}"]
+    lines = [ln for ln in inventory_path.read_text(encoding="utf-8").splitlines() if ln]
+    if not lines or lines[0] != INVENTORY_HEADER:
+        return [f"trusted inventory has invalid header: {inventory_path}"]
+
+    rows: dict[str, dict[str, str]] = {}
+    cols = INVENTORY_HEADER.split("\t")
+    file_cache: dict[str, str] = {}
+    for line_no, raw in enumerate(lines[1:], start=2):
+        parts = raw.split("\t")
+        if len(parts) != 10:
+            errors.append(f"inventory line {line_no}: expected 10 columns, got {len(parts)}")
+            continue
+        if any(not p.strip() for p in parts):
+            errors.append(f"inventory line {line_no}: empty field")
+            continue
+        row = dict(zip(cols, parts))
+        if row["id"] in rows:
+            errors.append(f"inventory line {line_no}: duplicate id {row['id']}")
+            continue
+        rows[row["id"]] = row
+        proof_rel = row["proof_or_test"]
+        proof_path = root / proof_rel
+        if not proof_path.is_file():
+            errors.append(f"inventory {row['id']}: proof_or_test missing: {proof_rel}")
+        else:
+            if proof_rel not in file_cache:
+                file_cache[proof_rel] = proof_path.read_text(encoding="utf-8", errors="ignore")
+            if row["witness"] not in file_cache[proof_rel]:
+                errors.append(
+                    f"inventory {row['id']}: witness {row['witness']!r} not found in {proof_rel}"
+                )
+
+    expected_contracts = [
+        e for e in contracts if not trusted_only or e["service"] == "slime-rt-c"
+    ]
+    for e in expected_contracts:
+        rid = f"{e['service']}:{e['symbol']}"
+        if rid not in rows:
+            errors.append(f"inventory missing contract entry: {rid}")
+
+    prim_text = (root / "runtime/slime-rt-c/slime_primitives.h").read_text(encoding="utf-8")
+    for p in gen_trusted_wrappers.parse_prim_decls(prim_text):
+        rid = f"slime-rt-c:{p['symbol']}"
+        if rid not in rows:
+            errors.append(f"inventory missing slime_primitives.h entry: {rid}")
+
+    for m in re.finditer(r'@slime-obligation\(id="([^"]+)"', prim_text):
+        rid = f"obligation:{m.group(1)}"
+        if rid not in rows:
+            errors.append(f"inventory missing obligation entry: {rid}")
+
+    if inventory_path.resolve() == (root / DEFAULT_INVENTORY).resolve():
+        gz_path = inventory_path.with_name(inventory_path.name + ".gz")
+        buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=buf, mode="wb", filename="", mtime=0, compresslevel=9) as gf:
+            gf.write(inventory_path.read_bytes())
+        if not gz_path.is_file():
+            errors.append(f"compressed trusted inventory missing: {gz_path.relative_to(root)}")
+        elif gz_path.read_bytes() != buf.getvalue():
+            errors.append(f"compressed trusted inventory stale: {gz_path.relative_to(root)}")
+
+    return errors
+
+
+def _wrapper_errors(root: pathlib.Path) -> list[str]:
+    errors: list[str] = []
+    wanted = {
+        root / "runtime/slime-rt-c/slime_trusted_wrappers.h": gen_trusted_wrappers.generate_c_header(root),
+        root / "runtime/slime-rt-c/slime_trusted_wrappers.slime": gen_trusted_wrappers.generate_slime_wrappers(root),
+    }
+    for path, content in wanted.items():
+        if not path.is_file():
+            errors.append(f"generated trusted wrapper missing: {path.relative_to(root)}")
+        elif path.read_text(encoding="utf-8") != content:
+            errors.append(f"generated trusted wrapper stale: {path.relative_to(root)}")
+    return errors
 
 
 def _ownership_errors(entries: list[dict]) -> list[str]:
@@ -101,14 +242,17 @@ def validate(
     root: pathlib.Path,
     contract_path: pathlib.Path | None = None,
     binding_dir: pathlib.Path | None = None,
+    inventory_path: pathlib.Path | None = None,
     *,
     run_clang: bool = True,
     check_binding: bool = True,
     check_amalgamation: bool = True,
+    trusted_only: bool = False,
 ) -> list[str]:
     root = root.resolve()
     contract_path = contract_path or root / "runtime/slime_runtime_contracts.h"
     binding_dir = binding_dir or root / "runtime/slime-rt-bindings"
+    inventory_path = inventory_path or root / DEFAULT_INVENTORY
     errors: list[str] = []
     try:
         entries = parse_contracts(contract_path.read_text(encoding="utf-8"))
@@ -125,6 +269,24 @@ def validate(
         seen.add(key)
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", e["symbol"]):
             errors.append(f"invalid symbol name {e['symbol']!r}")
+
+    if trusted_only:
+        core_entries = [e for e in entries if e["service"] == "slime-rt-c"]
+        errors.extend(_ownership_errors(core_entries))
+        errors.extend(_error_and_thread_errors(core_entries))
+        if run_clang:
+            errors.extend(_clang_errors(root, core_entries))
+        if check_amalgamation:
+            tool = root / "runtime/tools/amalgamate.py"
+            proc = subprocess.run(
+                [sys.executable, str(tool), "--check"], capture_output=True, text=True
+            )
+            if proc.returncode != 0:
+                errors.append((proc.stderr or proc.stdout).strip())
+        errors.extend(_inventory_errors(root, inventory_path, entries, trusted_only=True))
+        errors.extend(_wrapper_errors(root))
+        errors.extend(_budget_errors(root))
+        return errors
 
     exported = scan_exported_functions(root)
     contract_keys = seen
@@ -164,6 +326,10 @@ def validate(
                     errors.append(f"generated Slime binding missing: {path}")
                 elif path.read_text(encoding="utf-8") != text:
                     errors.append(f"generated Slime binding is stale: {path}")
+
+    errors.extend(_inventory_errors(root, inventory_path, entries, trusted_only=False))
+    errors.extend(_wrapper_errors(root))
+    errors.extend(_budget_errors(root))
     return errors
 
 
@@ -172,18 +338,34 @@ def main() -> int:
     parser.add_argument("--root", type=pathlib.Path, default=HERE.parents[1])
     parser.add_argument("--contract", type=pathlib.Path)
     parser.add_argument("--binding-dir", type=pathlib.Path)
+    parser.add_argument("--inventory", type=pathlib.Path)
+    parser.add_argument("--trusted-only", action="store_true")
     args = parser.parse_args()
-    errors = validate(args.root, args.contract, args.binding_dir)
+    errors = validate(
+        args.root,
+        args.contract,
+        args.binding_dir,
+        args.inventory,
+        trusted_only=args.trusted_only,
+    )
     if errors:
         for err in errors:
             print(f"FAIL: {err}", file=sys.stderr)
         print(f"contracts FAILED: {len(errors)} issue(s)", file=sys.stderr)
         return 1
     entries = parse_contracts((args.contract or args.root / "runtime/slime_runtime_contracts.h").read_text(encoding="utf-8"))
-    print(
-        f"contracts OK: {len(entries)} exported functions across {len({e['service'] for e in entries})} services; "
-        "ownership/errors/threads complete; C declarations compile; amalgamations and Slime binding fresh"
-    )
+    core_lines = _count_service_c_lines(args.root.resolve() / "runtime/slime-rt-c", skip_generated=True)
+    if args.trusted_only:
+        print(
+            f"trusted contracts OK: slime-rt-c ({core_lines} / {CORE_BUDGET_LINES} lines), "
+            "inventory & witnesses verified, generated wrappers fresh"
+        )
+    else:
+        print(
+            f"contracts OK: {len(entries)} exported functions across {len({e['service'] for e in entries})} services; "
+            f"slime-rt-c {core_lines} / {CORE_BUDGET_LINES} lines; ownership/errors/threads complete; "
+            "C declarations compile; amalgamations, Slime binding, inventory and wrappers fresh"
+        )
     return 0
 
 

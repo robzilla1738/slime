@@ -160,6 +160,93 @@ pub(crate) fn cmd_verify(
     Ok(if report.passed(strict) { 0 } else { 1 })
 }
 
+pub(crate) fn cmd_audit_trusted(target: Option<&str>, json: bool) -> Result<i32, String> {
+    let path = target.unwrap_or(".");
+    let report = audit_trusted_target(path)?;
+    if json {
+        print!("{}", slime_mir::trusted::format_trusted_json(&report));
+    } else {
+        print!("{}", slime_mir::trusted::format_trusted_human(&report));
+    }
+    Ok(0)
+}
+
+fn load_trusted_inventory() -> Result<Vec<slime_mir::trusted::TrustedPrimitive>, String> {
+    use std::io::Read as _;
+    const PACKED: &[u8] = include_bytes!("../../slime-mir/src/trusted/inventory.tsv.gz");
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(PACKED)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("failed to decompress trusted inventory: {e}"))?;
+    slime_mir::trusted::parse_inventory_str(&text)
+}
+
+fn audit_trusted_target(path: &str) -> Result<slime_mir::trusted::TrustedAuditReport, String> {
+    let inventory = load_trusted_inventory()?;
+    if let Some(pkg_dir) = resolve_package_dir(path) {
+        let mut sources = SourceMap::new();
+        match compile_package_with_sources(
+            &pkg_dir,
+            &CompilePkgOptions {
+                target: TargetKind::Native,
+                profile: BuildProfile::Dev,
+                locked: false,
+                offline: true,
+                ..Default::default()
+            },
+            &mut sources,
+        ) {
+            Ok(pkg) => {
+                return slime_mir::trusted::audit_mir_module(path, &pkg.mir, &inventory);
+            }
+            Err(_) => {
+                let (report, _) = audit_target_with_links(path)?;
+                let mut sym_reasons = std::collections::BTreeMap::new();
+                for pkg in &report.trusted_packages {
+                    for sym in &pkg.symbols {
+                        sym_reasons
+                            .entry(sym.name.clone())
+                            .or_insert_with(BTreeSet::new)
+                            .insert(format!("pkg:{} -> extern \"c\" {}", pkg.name, sym.name));
+                    }
+                }
+                return slime_mir::trusted::audit_from_symbols(
+                    path,
+                    "ast_fallback",
+                    &inventory,
+                    sym_reasons,
+                    BTreeSet::new(),
+                );
+            }
+        }
+    }
+
+    let src = read_source(path)?;
+    match compile_verified_mir(path, &src) {
+        Ok(mir) => slime_mir::trusted::audit_mir_module(path, &mir, &inventory),
+        Err(_) => {
+            let mut syms = Vec::new();
+            let mut caps = BTreeSet::new();
+            let edition = slime_pkg::Manifest::source_edition(Path::new(path))?;
+            scan_source_audit(&src, edition, &mut syms, &mut caps);
+            let mut sym_reasons = std::collections::BTreeMap::new();
+            for sym in syms {
+                sym_reasons
+                    .entry(sym.name.clone())
+                    .or_insert_with(BTreeSet::new)
+                    .insert(format!("file:{path} -> extern \"c\" {}", sym.name));
+            }
+            slime_mir::trusted::audit_from_symbols(
+                path,
+                "ast_fallback",
+                &inventory,
+                sym_reasons,
+                BTreeSet::new(),
+            )
+        }
+    }
+}
+
 pub(crate) fn cmd_audit(target: Option<&str>, json: bool) -> Result<i32, String> {
     let path = target.unwrap_or(".");
     let (report, links) = audit_target_with_links(path)?;

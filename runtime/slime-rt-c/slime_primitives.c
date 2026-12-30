@@ -736,145 +736,44 @@ int slime_prim_order_valid_cas(SlimeMemOrder success, SlimeMemOrder failure) {
 }
 
 #if defined(__GNUC__) || defined(__clang__)
-SlimePrimStatus slime_prim_atomic_load_u32(const uint32_t *ptr, SlimeMemOrder order, uint32_t *out) {
-    if (!ptr || !out) {
-        return SLIME_PRIM_ERR_NULL_PTR;
-    }
-    if ((((uintptr_t)ptr) & (sizeof(uint32_t) - 1)) != 0) {
-        return SLIME_PRIM_ERR_INVALID_ALIGN;
-    }
-    if (!slime_prim_order_valid_load(order)) {
-        return SLIME_PRIM_ERR_BAD_ORDER;
-    }
-    *out = __atomic_load_n(ptr, slime_prim_to_builtin_order(order));
-    return SLIME_PRIM_OK;
+#define SLIME_PRIM_DEF_ATOMICS(sfx, ty) \
+SlimePrimStatus slime_prim_atomic_load_##sfx(const ty *ptr, SlimeMemOrder order, ty *out) { \
+    if (!ptr || !out) return SLIME_PRIM_ERR_NULL_PTR; \
+    if ((((uintptr_t)ptr) & (sizeof(ty) - 1)) != 0) return SLIME_PRIM_ERR_INVALID_ALIGN; \
+    if (!slime_prim_order_valid_load(order)) return SLIME_PRIM_ERR_BAD_ORDER; \
+    *out = __atomic_load_n(ptr, slime_prim_to_builtin_order(order)); \
+    return SLIME_PRIM_OK; \
+} \
+SlimePrimStatus slime_prim_atomic_store_##sfx(ty *ptr, ty val, SlimeMemOrder order) { \
+    if (!ptr) return SLIME_PRIM_ERR_NULL_PTR; \
+    if ((((uintptr_t)ptr) & (sizeof(ty) - 1)) != 0) return SLIME_PRIM_ERR_INVALID_ALIGN; \
+    if (!slime_prim_order_valid_store(order)) return SLIME_PRIM_ERR_BAD_ORDER; \
+    __atomic_store_n(ptr, val, slime_prim_to_builtin_order(order)); \
+    return SLIME_PRIM_OK; \
+} \
+SlimePrimStatus slime_prim_atomic_fetch_add_##sfx(ty *ptr, ty delta, SlimeMemOrder order, ty *out_prev) { \
+    if (!ptr || !out_prev) return SLIME_PRIM_ERR_NULL_PTR; \
+    if ((((uintptr_t)ptr) & (sizeof(ty) - 1)) != 0) return SLIME_PRIM_ERR_INVALID_ALIGN; \
+    if (!slime_prim_order_valid_rmw(order)) return SLIME_PRIM_ERR_BAD_ORDER; \
+    *out_prev = __atomic_fetch_add(ptr, delta, slime_prim_to_builtin_order(order)); \
+    return SLIME_PRIM_OK; \
+} \
+SlimePrimStatus slime_prim_atomic_cas_##sfx( \
+    ty *ptr, ty *expected, ty desired, SlimeMemOrder success, SlimeMemOrder failure, int *out_ok \
+) { \
+    if (!ptr || !expected || !out_ok) return SLIME_PRIM_ERR_NULL_PTR; \
+    if ((((uintptr_t)ptr) & (sizeof(ty) - 1)) != 0) return SLIME_PRIM_ERR_INVALID_ALIGN; \
+    if (!slime_prim_order_valid_cas(success, failure)) return SLIME_PRIM_ERR_BAD_ORDER; \
+    *out_ok = __atomic_compare_exchange_n( \
+        ptr, expected, desired, 0, \
+        slime_prim_to_builtin_order(success), slime_prim_to_builtin_order(failure) \
+    ) ? 1 : 0; \
+    return SLIME_PRIM_OK; \
 }
 
-SlimePrimStatus slime_prim_atomic_store_u32(uint32_t *ptr, uint32_t val, SlimeMemOrder order) {
-    if (!ptr) {
-        return SLIME_PRIM_ERR_NULL_PTR;
-    }
-    if ((((uintptr_t)ptr) & (sizeof(uint32_t) - 1)) != 0) {
-        return SLIME_PRIM_ERR_INVALID_ALIGN;
-    }
-    if (!slime_prim_order_valid_store(order)) {
-        return SLIME_PRIM_ERR_BAD_ORDER;
-    }
-    __atomic_store_n(ptr, val, slime_prim_to_builtin_order(order));
-    return SLIME_PRIM_OK;
-}
-
-SlimePrimStatus slime_prim_atomic_fetch_add_u32(uint32_t *ptr, uint32_t delta, SlimeMemOrder order, uint32_t *out_prev) {
-    if (!ptr || !out_prev) {
-        return SLIME_PRIM_ERR_NULL_PTR;
-    }
-    if ((((uintptr_t)ptr) & (sizeof(uint32_t) - 1)) != 0) {
-        return SLIME_PRIM_ERR_INVALID_ALIGN;
-    }
-    if (!slime_prim_order_valid_rmw(order)) {
-        return SLIME_PRIM_ERR_BAD_ORDER;
-    }
-    *out_prev = __atomic_fetch_add(ptr, delta, slime_prim_to_builtin_order(order));
-    return SLIME_PRIM_OK;
-}
-
-SlimePrimStatus slime_prim_atomic_cas_u32(
-    uint32_t *ptr,
-    uint32_t *expected,
-    uint32_t desired,
-    SlimeMemOrder success,
-    SlimeMemOrder failure,
-    int *out_ok
-) {
-    if (!ptr || !expected || !out_ok) {
-        return SLIME_PRIM_ERR_NULL_PTR;
-    }
-    if ((((uintptr_t)ptr) & (sizeof(uint32_t) - 1)) != 0) {
-        return SLIME_PRIM_ERR_INVALID_ALIGN;
-    }
-    if (!slime_prim_order_valid_cas(success, failure)) {
-        return SLIME_PRIM_ERR_BAD_ORDER;
-    }
-    *out_ok = __atomic_compare_exchange_n(
-        ptr,
-        expected,
-        desired,
-        0,
-        slime_prim_to_builtin_order(success),
-        slime_prim_to_builtin_order(failure)
-    ) ? 1 : 0;
-    return SLIME_PRIM_OK;
-}
-
-SlimePrimStatus slime_prim_atomic_load_u64(const uint64_t *ptr, SlimeMemOrder order, uint64_t *out) {
-    if (!ptr || !out) {
-        return SLIME_PRIM_ERR_NULL_PTR;
-    }
-    if ((((uintptr_t)ptr) & (sizeof(uint64_t) - 1)) != 0) {
-        return SLIME_PRIM_ERR_INVALID_ALIGN;
-    }
-    if (!slime_prim_order_valid_load(order)) {
-        return SLIME_PRIM_ERR_BAD_ORDER;
-    }
-    *out = __atomic_load_n(ptr, slime_prim_to_builtin_order(order));
-    return SLIME_PRIM_OK;
-}
-
-SlimePrimStatus slime_prim_atomic_store_u64(uint64_t *ptr, uint64_t val, SlimeMemOrder order) {
-    if (!ptr) {
-        return SLIME_PRIM_ERR_NULL_PTR;
-    }
-    if ((((uintptr_t)ptr) & (sizeof(uint64_t) - 1)) != 0) {
-        return SLIME_PRIM_ERR_INVALID_ALIGN;
-    }
-    if (!slime_prim_order_valid_store(order)) {
-        return SLIME_PRIM_ERR_BAD_ORDER;
-    }
-    __atomic_store_n(ptr, val, slime_prim_to_builtin_order(order));
-    return SLIME_PRIM_OK;
-}
-
-SlimePrimStatus slime_prim_atomic_fetch_add_u64(uint64_t *ptr, uint64_t delta, SlimeMemOrder order, uint64_t *out_prev) {
-    if (!ptr || !out_prev) {
-        return SLIME_PRIM_ERR_NULL_PTR;
-    }
-    if ((((uintptr_t)ptr) & (sizeof(uint64_t) - 1)) != 0) {
-        return SLIME_PRIM_ERR_INVALID_ALIGN;
-    }
-    if (!slime_prim_order_valid_rmw(order)) {
-        return SLIME_PRIM_ERR_BAD_ORDER;
-    }
-    *out_prev = __atomic_fetch_add(ptr, delta, slime_prim_to_builtin_order(order));
-    return SLIME_PRIM_OK;
-}
-
-SlimePrimStatus slime_prim_atomic_cas_u64(
-    uint64_t *ptr,
-    uint64_t *expected,
-    uint64_t desired,
-    SlimeMemOrder success,
-    SlimeMemOrder failure,
-    int *out_ok
-) {
-    if (!ptr || !expected || !out_ok) {
-        return SLIME_PRIM_ERR_NULL_PTR;
-    }
-    if ((((uintptr_t)ptr) & (sizeof(uint64_t) - 1)) != 0) {
-        return SLIME_PRIM_ERR_INVALID_ALIGN;
-    }
-    if (!slime_prim_order_valid_cas(success, failure)) {
-        return SLIME_PRIM_ERR_BAD_ORDER;
-    }
-    *out_ok = __atomic_compare_exchange_n(
-        ptr,
-        expected,
-        desired,
-        0,
-        slime_prim_to_builtin_order(success),
-        slime_prim_to_builtin_order(failure)
-    ) ? 1 : 0;
-    return SLIME_PRIM_OK;
-}
+SLIME_PRIM_DEF_ATOMICS(u32, uint32_t)
+SLIME_PRIM_DEF_ATOMICS(u64, uint64_t)
+#undef SLIME_PRIM_DEF_ATOMICS
 
 SlimePrimStatus slime_prim_atomic_thread_fence(SlimeMemOrder order) {
     if (!slime_prim_order_valid_rmw(order)) {
@@ -1192,89 +1091,26 @@ SlimePrimStatus slime_prim_mmio_init(SlimeMmioRegion *region, volatile void *bas
     return SLIME_PRIM_OK;
 }
 
-SlimePrimStatus slime_prim_mmio_read_u8(const SlimeMmioRegion *region, size_t offset, uint8_t *out) {
-    if (!out) {
-        return SLIME_PRIM_ERR_NULL_PTR;
-    }
-    SlimePrimStatus st = slime_prim_mmio_check(region, offset, sizeof(uint8_t));
-    if (st != SLIME_PRIM_OK) {
-        return st;
-    }
-    *out = *(const volatile uint8_t *)(region->base + offset);
-    return SLIME_PRIM_OK;
+#define SLIME_PRIM_DEF_MMIO(sfx, ty) \
+SlimePrimStatus slime_prim_mmio_read_##sfx(const SlimeMmioRegion *region, size_t offset, ty *out) { \
+    if (!out) return SLIME_PRIM_ERR_NULL_PTR; \
+    SlimePrimStatus st = slime_prim_mmio_check(region, offset, sizeof(ty)); \
+    if (st != SLIME_PRIM_OK) return st; \
+    *out = *(const volatile ty *)(const void *)(region->base + offset); \
+    return SLIME_PRIM_OK; \
+} \
+SlimePrimStatus slime_prim_mmio_write_##sfx(SlimeMmioRegion *region, size_t offset, ty val) { \
+    SlimePrimStatus st = slime_prim_mmio_check(region, offset, sizeof(ty)); \
+    if (st != SLIME_PRIM_OK) return st; \
+    *(volatile ty *)(void *)(region->base + offset) = val; \
+    return SLIME_PRIM_OK; \
 }
 
-SlimePrimStatus slime_prim_mmio_write_u8(SlimeMmioRegion *region, size_t offset, uint8_t val) {
-    SlimePrimStatus st = slime_prim_mmio_check(region, offset, sizeof(uint8_t));
-    if (st != SLIME_PRIM_OK) {
-        return st;
-    }
-    *(volatile uint8_t *)(region->base + offset) = val;
-    return SLIME_PRIM_OK;
-}
-
-SlimePrimStatus slime_prim_mmio_read_u16(const SlimeMmioRegion *region, size_t offset, uint16_t *out) {
-    if (!out) {
-        return SLIME_PRIM_ERR_NULL_PTR;
-    }
-    SlimePrimStatus st = slime_prim_mmio_check(region, offset, sizeof(uint16_t));
-    if (st != SLIME_PRIM_OK) {
-        return st;
-    }
-    *out = *(const volatile uint16_t *)(const void *)(region->base + offset);
-    return SLIME_PRIM_OK;
-}
-
-SlimePrimStatus slime_prim_mmio_write_u16(SlimeMmioRegion *region, size_t offset, uint16_t val) {
-    SlimePrimStatus st = slime_prim_mmio_check(region, offset, sizeof(uint16_t));
-    if (st != SLIME_PRIM_OK) {
-        return st;
-    }
-    *(volatile uint16_t *)(void *)(region->base + offset) = val;
-    return SLIME_PRIM_OK;
-}
-
-SlimePrimStatus slime_prim_mmio_read_u32(const SlimeMmioRegion *region, size_t offset, uint32_t *out) {
-    if (!out) {
-        return SLIME_PRIM_ERR_NULL_PTR;
-    }
-    SlimePrimStatus st = slime_prim_mmio_check(region, offset, sizeof(uint32_t));
-    if (st != SLIME_PRIM_OK) {
-        return st;
-    }
-    *out = *(const volatile uint32_t *)(const void *)(region->base + offset);
-    return SLIME_PRIM_OK;
-}
-
-SlimePrimStatus slime_prim_mmio_write_u32(SlimeMmioRegion *region, size_t offset, uint32_t val) {
-    SlimePrimStatus st = slime_prim_mmio_check(region, offset, sizeof(uint32_t));
-    if (st != SLIME_PRIM_OK) {
-        return st;
-    }
-    *(volatile uint32_t *)(void *)(region->base + offset) = val;
-    return SLIME_PRIM_OK;
-}
-
-SlimePrimStatus slime_prim_mmio_read_u64(const SlimeMmioRegion *region, size_t offset, uint64_t *out) {
-    if (!out) {
-        return SLIME_PRIM_ERR_NULL_PTR;
-    }
-    SlimePrimStatus st = slime_prim_mmio_check(region, offset, sizeof(uint64_t));
-    if (st != SLIME_PRIM_OK) {
-        return st;
-    }
-    *out = *(const volatile uint64_t *)(const void *)(region->base + offset);
-    return SLIME_PRIM_OK;
-}
-
-SlimePrimStatus slime_prim_mmio_write_u64(SlimeMmioRegion *region, size_t offset, uint64_t val) {
-    SlimePrimStatus st = slime_prim_mmio_check(region, offset, sizeof(uint64_t));
-    if (st != SLIME_PRIM_OK) {
-        return st;
-    }
-    *(volatile uint64_t *)(void *)(region->base + offset) = val;
-    return SLIME_PRIM_OK;
-}
+SLIME_PRIM_DEF_MMIO(u8, uint8_t)
+SLIME_PRIM_DEF_MMIO(u16, uint16_t)
+SLIME_PRIM_DEF_MMIO(u32, uint32_t)
+SLIME_PRIM_DEF_MMIO(u64, uint64_t)
+#undef SLIME_PRIM_DEF_MMIO
 
 /* ----- Checked bit fields ----- */
 

@@ -58,7 +58,7 @@ fn control_audit_json_and_slime_rt_self_test() {
     let root = repo_root();
     let fixture = root.join("crates/slime-cli/tests/golden/commands/audit/fixtures/ok.slime");
     let out = Command::new(slime_bin())
-        .args(["audit", fixture.to_str().unwrap(), "--json"])
+        .args(["audit", fixture.to_str().expect("utf-8 path"), "--json"])
         .output()
         .expect("run slime audit");
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -111,7 +111,7 @@ fn c01_audit_trusted_flag_reports_exact_program_dependencies() {
     let root = repo_root();
     let fixture = root.join("crates/slime-cli/tests/golden/commands/audit/fixtures/ok.slime");
     let out = Command::new(slime_bin())
-        .args(["audit", "--trusted", "--json", fixture.to_str().unwrap()])
+        .args(["audit", "--trusted", "--json", fixture.to_str().expect("utf-8 path")])
         .output()
         .expect("run slime audit --trusted");
     assert!(

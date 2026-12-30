@@ -1,0 +1,267 @@
+// Pure safe Slime implementations of core runtime validation, geometry,
+// bitfield, memory-ordering, DMA transition, and trap metadata logic.
+// Mirrors runtime/slime-rt-c/{slime_rt,slime_primitives}.{h,c} without raw
+// pointers, global mutable state, or libc dependencies.
+
+@copy
+pub struct ByteRange {
+    base: u64
+    len: u64
+}
+
+@copy
+pub struct SplitRange {
+    left: ByteRange
+    right: ByteRange
+}
+
+pub fn is_pow2(align: u64) -> bool {
+    if align == 0u64 {
+        return false
+    }
+    return (align & (align - 1u64)) == 0u64
+}
+
+pub fn align_up_checked(value: u64, align: u64) -> Option<u64> {
+    if !is_pow2(align) {
+        return None
+    }
+    let mask = align - 1u64
+    let max_u64 = 18446744073709551615u64
+    if value > max_u64 - mask {
+        return None
+    }
+    return Some((value + mask) & (max_u64 ^ mask))
+}
+
+pub fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    let max_u64 = 18446744073709551615u64
+    if a > max_u64 - b {
+        return None
+    }
+    return Some(a + b)
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 {
+        return Some(0u64)
+    }
+    let max_u64 = 18446744073709551615u64
+    if b > max_u64 / a {
+        return None
+    }
+    return Some(a * b)
+}
+
+pub fn range_valid(base: u64, len: u64) -> bool {
+    if len > 0u64 && base == 0u64 {
+        return false
+    }
+    let max_u64 = 18446744073709551615u64
+    return len <= max_u64 - base
+}
+
+pub fn ranges_disjoint(a: ByteRange, b: ByteRange) -> Option<bool> {
+    let max_u64 = 18446744073709551615u64
+    if a.len > max_u64 - a.base || b.len > max_u64 - b.base {
+        return None
+    }
+    if a.len == 0u64 || b.len == 0u64 {
+        return Some(true)
+    }
+    let a_end = a.base + a.len
+    let b_end = b.base + b.len
+    return Some(a_end <= b.base || b_end <= a.base)
+}
+
+pub fn split_range(src: ByteRange, at: u64) -> Option<SplitRange> {
+    let max_u64 = 18446744073709551615u64
+    if src.len > max_u64 - src.base || at > src.len {
+        return None
+    }
+    let left = ByteRange { base: src.base, len: at }
+    let right = ByteRange { base: src.base + at, len: src.len - at }
+    return Some(SplitRange { left: left, right: right })
+}
+
+pub fn bitfield_get_u64(word: u64, shift: u32, width: u32) -> Option<u64> {
+    if width == 0u32 || width > 64u32 || shift > 64u32 - width {
+        return None
+    }
+    let max_u64 = 18446744073709551615u64
+    let mask = if width == 64u32 { max_u64 } else { (1u64 << width) - 1u64 }
+    return Some((word >> shift) & mask)
+}
+
+pub fn bitfield_set_u64(word: u64, shift: u32, width: u32, value: u64) -> Option<u64> {
+    if width == 0u32 || width > 64u32 || shift > 64u32 - width {
+        return None
+    }
+    let max_u64 = 18446744073709551615u64
+    let mask = if width == 64u32 { max_u64 } else { (1u64 << width) - 1u64 }
+    if (value & (max_u64 ^ mask)) != 0u64 {
+        return None
+    }
+    let cleared = word & (max_u64 ^ (mask << shift))
+    return Some(cleared | ((value & mask) << shift))
+}
+
+// Memory ordering codes match SlimeMemOrder:
+// 0=Relaxed, 1=Acquire, 2=Release, 3=AcqRel, 4=SeqCst.
+pub fn order_valid_load(order: u32) -> bool {
+    return order == 0u32 || order == 1u32 || order == 4u32
+}
+
+pub fn order_valid_store(order: u32) -> bool {
+    return order == 0u32 || order == 2u32 || order == 4u32
+}
+
+pub fn order_valid_rmw(order: u32) -> bool {
+    return order <= 4u32
+}
+
+fn order_rank(order: u32) -> u32 {
+    if order == 0u32 { return 0u32 }
+    if order == 1u32 || order == 2u32 { return 1u32 }
+    if order == 3u32 { return 2u32 }
+    return 3u32
+}
+
+pub fn order_valid_cas(success: u32, failure: u32) -> bool {
+    if !order_valid_rmw(success) || !order_valid_load(failure) {
+        return false
+    }
+    if success == 2u32 && failure == 1u32 {
+        return false
+    }
+    return order_rank(failure) <= order_rank(success)
+}
+
+// DMA states match SlimeDmaState:
+// 0=IDLE, 1=CPU_OWNED, 2=DEVICE_SUBMITTED, 3=DEVICE_COMPLETE,
+// 4=DEVICE_CANCELLED, 5=RECLAIMED.
+// Events: 0=prepare, 1=submit, 2=complete, 3=cancel, 4=reclaim.
+pub fn dma_next_state(current: u32, event: u32) -> Option<u32> {
+    if event == 0u32 && (current == 0u32 || current == 5u32) {
+        return Some(1u32)
+    }
+    if event == 1u32 && current == 1u32 {
+        return Some(2u32)
+    }
+    if event == 2u32 && current == 2u32 {
+        return Some(3u32)
+    }
+    if event == 3u32 && current == 2u32 {
+        return Some(4u32)
+    }
+    if event == 4u32 && (current == 1u32 || current == 3u32 || current == 4u32) {
+        return Some(5u32)
+    }
+    return None
+}
+
+// Exact match with slime_trap_name(int32_t) in runtime/slime-rt-c/slime_rt.c.
+pub fn trap_name(code: i32) -> str {
+    return match code {
+        0 => "OK",
+        1 => "OVERFLOW",
+        2 => "DIV_ZERO",
+        3 => "BOUNDS",
+        4 => "GENERATION",
+        5 => "PANIC",
+        6 => "ASSERT",
+        7 => "OOM",
+        8 => "UNREACHABLE",
+        9 => "EXCLUSIVITY",
+        10 => "ALIGNMENT",
+        11 => "WRONG_TABLE",
+        12 => "GENERATION_EXHAUSTED",
+        13 => "INVALID_ENUM_TAG",
+        14 => "MISSING_CAPABILITY",
+        15 => "INVALID_REFINEMENT",
+        16 => "ALLOCATION_IN_NO_ALLOC",
+        17 => "WORLD_CONSTRAINT",
+        _ => "UNKNOWN",
+    }
+}
+
+pub fn default_trap_message(code: i32) -> str {
+    return match code {
+        1 => "integer overflow",
+        2 => "division by zero",
+        3 => "index out of bounds",
+        4 => "stale generational handle",
+        5 => "panic",
+        6 => "assertion failed",
+        7 => "out of memory",
+        8 => "entered unreachable code",
+        9 => "aliased mutable pair access",
+        10 => "unaligned memory access",
+        11 => "handle belongs to a different table",
+        12 => "table slot generation exhausted",
+        13 => "invalid enum discriminant",
+        14 => "missing capability handler",
+        15 => "refinement predicate failed",
+        16 => "allocation in @no_alloc function",
+        17 => "world constraint violated",
+        _ => "unknown trap",
+    }
+}
+
+// Matches slime_prim_status_trap_code(SlimePrimStatus) in slime_primitives.c.
+pub fn prim_status_trap_code(status: u32) -> i32 {
+    return match status {
+        0u32 => 0,
+        3u32 | 18u32 => 10,
+        4u32 => 1,
+        5u32 | 19u32 => 3,
+        6u32 => 7,
+        10u32 | 17u32 => 4,
+        11u32 => 11,
+        12u32 | 14u32 | 15u32 => 9,
+        20u32 => 13,
+        _ => 6,
+    }
+}
+
+test "align and checked arithmetic" {
+    assert(is_pow2(1u64))
+    assert(is_pow2(64u64))
+    assert(!is_pow2(0u64))
+    assert(!is_pow2(12u64))
+    assert(align_up_checked(17u64, 16u64) == Some(32u64))
+    assert(align_up_checked(18446744073709551615u64, 16u64) == None)
+    assert(align_up_checked(16u64, 6u64) == None)
+    assert(checked_mul_u64(0u64, 18446744073709551615u64) == Some(0u64))
+    assert(checked_mul_u64(18446744073709551615u64, 2u64) == None)
+    assert(checked_add_u64(18446744073709551615u64, 1u64) == None)
+}
+
+test "ranges bitfields orders dma and traps" {
+    let a = ByteRange { base: 100u64, len: 16u64 }
+    let b = ByteRange { base: 116u64, len: 16u64 }
+    let c = ByteRange { base: 110u64, len: 16u64 }
+    assert(range_valid(100u64, 16u64))
+    assert(!range_valid(0u64, 4u64))
+    assert(range_valid(0u64, 0u64))
+    assert(ranges_disjoint(a, b) == Some(true))
+    assert(ranges_disjoint(a, c) == Some(false))
+    assert(split_range(a, 17u64) == None)
+    assert(bitfield_get_u64(0x1234u64, 4u32, 8u32) == Some(0x23u64))
+    assert(bitfield_get_u64(0x1234u64, 60u32, 8u32) == None)
+    assert(bitfield_set_u64(0u64, 4u32, 4u32, 16u64) == None)
+    assert(bitfield_set_u64(0u64, 4u32, 4u32, 0xau64) == Some(0xa0u64))
+    assert(order_valid_load(1u32))
+    assert(!order_valid_load(2u32))
+    assert(order_valid_store(2u32))
+    assert(!order_valid_store(1u32))
+    assert(order_valid_cas(3u32, 1u32))
+    assert(!order_valid_cas(2u32, 1u32))
+    assert(dma_next_state(0u32, 0u32) == Some(1u32))
+    assert(dma_next_state(2u32, 0u32) == None)
+    assert(dma_next_state(4u32, 4u32) == Some(5u32))
+    assert(trap_name(4) == "GENERATION")
+    assert(default_trap_message(10) == "unaligned memory access")
+    assert(prim_status_trap_code(18u32) == 10)
+    assert(prim_status_trap_code(20u32) == 13)
+}
