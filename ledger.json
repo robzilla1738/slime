@@ -254,6 +254,12 @@
     "tools/ci.sh"
    ]
   },
+  "H15": {
+   "agent": "alder",
+   "branch": "v0.1.0/work/H15-hunt-for-bugs-without-pause",
+   "since": "2026-12-30T01:11:42Z",
+   "until": "2026-12-30T13:11:42Z"
+  },
   "P01": {
    "agent": "pine",
    "branch": "v0.1.0/work/P01-make-dependency-resolution-reproducible",
