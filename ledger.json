@@ -679,28 +679,6 @@
     "runtime/slime-rt-abi",
     "runtime/slime-rt-bindings"
    ]
-  },
-  "S03": {
-   "agent": "s03-builder",
-   "branch": "v0.1.0/work/S03-make-every-wait-cooperative",
-   "commit": "53965b7846c39ef78956c3ceab85f5b9aa47eb64",
-   "evidence": "docs/v0.1.0/evidence/orders/S03/README.md",
-   "returned": "Raised bar requires real Windows IOCP driver (02_os_provider.inc:514 is a stub; 07_timers_io_poll.inc uses WSAPoll). PR #86 already merged at 03bd65e1 \u2014 adding Windows IOCP + hosted windows-latest verification.",
-   "since": "2026-12-30T10:59:32Z",
-   "submitted": "2026-12-30T11:50:58Z",
-   "until": "2026-12-30T23:59:35Z",
-   "writes": [
-    ".github/workflows/s03-windows-iocp.yml",
-    "crates/slime-io/src/os.rs",
-    "crates/slime-io/tests/s03_dns_deadline.rs",
-    "crates/slime-llvm/src/driver.rs",
-    "docs/v0.1.0/evidence/orders/S03",
-    "runtime/contracts/run_sanitizers.py",
-    "runtime/slime-rt-io",
-    "runtime/slime-rt-store/slime_cap_db.c",
-    "runtime/slime-rt-tasks",
-    "runtime/slime-rt-tls"
-   ]
   }
  },
  "held": {},
@@ -780,5 +758,27 @@
    "reviewer": "y01-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "S03": {
+   "agent": "s03-builder",
+   "branch": "v0.1.0/work/S03-make-every-wait-cooperative",
+   "commit": "7f8c11dbd1b555fd55574573ee997f82af6afaef",
+   "evidence": "docs/v0.1.0/evidence/orders/S03/README.md",
+   "returned": "Raised bar requires real Windows IOCP driver (02_os_provider.inc:514 is a stub; 07_timers_io_poll.inc uses WSAPoll). PR #86 already merged at 03bd65e1 \u2014 adding Windows IOCP + hosted windows-latest verification.",
+   "since": "2026-12-30T10:59:32Z",
+   "submitted": "2026-12-30T12:46:38Z",
+   "writes": [
+    ".github/workflows/s03-windows-iocp.yml",
+    "crates/slime-io/src/os.rs",
+    "crates/slime-io/tests/s03_dns_deadline.rs",
+    "crates/slime-llvm/src/driver.rs",
+    "docs/v0.1.0/evidence/orders/S03",
+    "runtime/contracts/run_sanitizers.py",
+    "runtime/slime-rt-io",
+    "runtime/slime-rt-store/slime_cap_db.c",
+    "runtime/slime-rt-tasks",
+    "runtime/slime-rt-tls"
+   ]
+  }
+ }
 }
