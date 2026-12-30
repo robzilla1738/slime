@@ -157,9 +157,7 @@ pub fn compare_executables(
     };
 
     for (ci, args) in cases.iter().enumerate() {
-        let mut r_out = None;
-        let mut s_out = None;
-        for _ in 0..iters {
+        for iter_idx in 0..iters {
             let t0 = Instant::now();
             let ro = Command::new(rust_bin)
                 .args(args)
@@ -174,25 +172,19 @@ pub fn compare_executables(
                 .map_err(|e| format!("failed to run Slime binary {}: {e}", slime_bin.display()))?;
             slime_samples.push(t1.elapsed().as_secs_f64() * 1000.0);
 
-            if r_out.is_none() {
-                r_out = Some(ro);
-            }
-            if s_out.is_none() {
-                s_out = Some(so);
-            }
-        }
-        if let (Some(ro), Some(so)) = (r_out, s_out) {
             let rc = ro.status.code().unwrap_or(-1);
             let sc = so.status.code().unwrap_or(-1);
             report.rust_exit = rc;
             report.slime_exit = sc;
-            if rc != sc || ro.stdout != so.stdout {
+            if rc != sc || ro.stdout != so.stdout || ro.stderr != so.stderr {
                 report.outputs_match = false;
                 if report.mismatch.is_none() {
                     report.mismatch = Some(format!(
-                        "case {ci} mismatch: rust exit={rc} stdout={:?}, slime exit={sc} stdout={:?}",
+                        "case {ci} iter {iter_idx} mismatch: rust exit={rc} stdout={:?} stderr={:?}, slime exit={sc} stdout={:?} stderr={:?}",
                         String::from_utf8_lossy(&ro.stdout),
-                        String::from_utf8_lossy(&so.stdout)
+                        String::from_utf8_lossy(&ro.stderr),
+                        String::from_utf8_lossy(&so.stdout),
+                        String::from_utf8_lossy(&so.stderr),
                     ));
                 }
             }

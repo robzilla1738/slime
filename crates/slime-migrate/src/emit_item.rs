@@ -19,14 +19,18 @@ use syn::{
 impl Emitter {
     /// Emits a full parsed Rust file, preserving inner docs, comments, and item ordering.
     pub fn emit_file(&mut self, file: &syn::File) {
-        let inner_docs = self.comments.take_inner_docs();
-        self.emit_comment_list(&inner_docs);
-        if !inner_docs.is_empty() && !file.items.is_empty() {
-            self.out.push('\n');
+        if let Some(first) = file.items.first() {
+            let first_line = item_start_line(first);
+            self.flush_comments_before(first_line, true);
+            if !self.out.is_empty() && !self.out.ends_with("\n\n") {
+                self.out.push('\n');
+            }
         }
-        for item in &file.items {
-            let line = item_start_line(item);
-            self.flush_comments_before(line, false);
+        for (idx, item) in file.items.iter().enumerate() {
+            if idx > 0 {
+                let line = item_start_line(item);
+                self.flush_comments_before(line, false);
+            }
             self.emit_item(item);
         }
         self.flush_eof_comments();
@@ -100,13 +104,34 @@ impl Emitter {
                     .map(|n| n.value().to_ascii_lowercase())
                     .unwrap_or_else(|| "c".to_owned());
                 for fi in &fm.items {
-                    if let syn::ForeignItem::Fn(ff) = fi {
-                        self.emit_doc_attrs(&ff.attrs);
-                        self.write_indent();
-                        self.out.push_str(&format!("extern \"{abi}\" "));
-                        self.emit_fn_sig(&ff.sig, false);
-                        self.out.push('\n');
-                        self.flag("M_EXTERN_FN", line, format!("extern fn `{}` requires `trusted = true` boundary", ff.sig.ident));
+                    match fi {
+                        syn::ForeignItem::Fn(ff) => {
+                            self.emit_doc_attrs(&ff.attrs);
+                            self.write_indent();
+                            self.out.push_str(&format!("extern \"{abi}\" "));
+                            let _ = self.emit_fn_sig(&ff.sig, false);
+                            self.out.push('\n');
+                            self.flag("M_EXTERN_FN", line, format!("extern fn `{}` requires `trusted = true` boundary", ff.sig.ident));
+                        }
+                        syn::ForeignItem::Static(fs) => {
+                            self.emit_doc_attrs(&fs.attrs);
+                            let name = escape_ident(&fs.ident.to_string());
+                            let ty = translate_type(&fs.ty, None).text;
+                            let mut_kw = if matches!(fs.mutability, syn::StaticMutability::Mut(_)) { "mut " } else { "" };
+                            self.write_indent();
+                            self.out.push_str(&format!("// extern \"{abi}\" static {mut_kw}{name}: {ty}\n"));
+                            self.flag("M_EXTERN_STATIC", line, format!("extern static `{name}` requires `trusted = true` C shim"));
+                        }
+                        syn::ForeignItem::Type(ft) => {
+                            self.emit_doc_attrs(&ft.attrs);
+                            let name = escape_ident(&ft.ident.to_string());
+                            self.write_indent();
+                            self.out.push_str(&format!("// extern \"{abi}\" type {name}\n"));
+                            self.flag("M_EXTERN_ITEM", line, format!("extern type `{name}` requires opaque handle wrapper"));
+                        }
+                        _ => {
+                            self.flag("M_EXTERN_ITEM", line, "unhandled foreign item in extern block");
+                        }
                     }
                 }
             }
@@ -225,6 +250,11 @@ impl Emitter {
                 }
             }
         }
+        if let Some(cfg_txt) = non_test_cfg_attr(&is.attrs) {
+            self.flag("M_CFG_ATTR", line, format!("conditional `{cfg_txt}` requires manual target selection"));
+            self.write_indent();
+            self.out.push_str(&format!("// {cfg_txt}\n"));
+        }
         if emit_copy {
             self.write_indent();
             self.out.push_str("@copy\n");
@@ -250,7 +280,7 @@ impl Emitter {
                 self.indent += 1;
                 for f in &named.named {
                     let fline = f.colon_token.as_ref().map_or(line, |t| t.span.start().line);
-                    self.flush_comments_before(fline, false);
+                    self.flush_comments_before(first_token_line(f, fline), false);
                     self.emit_doc_attrs(&f.attrs);
                     self.write_indent();
                     self.emit_vis(&f.vis);
@@ -290,11 +320,11 @@ impl Emitter {
         }
 
         if emit_default_impl {
-            self.emit_default_impl_for_struct(&sname, &is.fields);
+            self.emit_default_impl_for_struct(&sname, &is.generics, &is.fields);
         }
     }
 
-    fn emit_default_impl_for_struct(&mut self, sname: &str, fields: &Fields) {
+    fn emit_default_impl_for_struct(&mut self, sname: &str, generics: &syn::Generics, fields: &Fields) {
         let Fields::Named(named) = fields else {
             return;
         };
@@ -311,12 +341,15 @@ impl Emitter {
             };
             inits.push(format!("{fname}: {def}"));
         }
+        let gen_decl = translate_generic_params(generics, Some(sname));
+        let gen_args = strip_bounds_from_generics(generics, sname);
+        let wc = translate_where_clause(generics.where_clause.as_ref(), Some(sname));
         self.out.push('\n');
         self.write_indent();
-        self.out.push_str(&format!("impl {sname} {{\n"));
+        self.out.push_str(&format!("impl{gen_decl} {sname}{gen_args}{wc} {{\n"));
         self.indent += 1;
         self.write_indent();
-        self.out.push_str(&format!("pub fn default() -> {sname} {{\n"));
+        self.out.push_str(&format!("pub fn default() -> {sname}{gen_args} {{\n"));
         self.indent += 1;
         self.write_indent();
         self.out.push_str(&format!("{sname} {{ {} }}\n", inits.join(", ")));
@@ -374,6 +407,16 @@ impl Emitter {
             self.out.push_str(&format!("@derive({})\n", slime_derives.join(", ")));
         }
 
+        if let Some(cfg_txt) = non_test_cfg_attr(&ie.attrs) {
+            self.flag("M_CFG_ATTR", line, format!("conditional `{cfg_txt}` requires manual target selection"));
+            self.write_indent();
+            self.out.push_str(&format!("// {cfg_txt}\n"));
+        }
+        if has_lt {
+            self.flag("M_VIEW_ENUM", line, format!("enum `{ename}` carries borrowed views; Slime has no `view enum` syntax yet"));
+            self.write_indent();
+            self.out.push_str("// view enum: borrowed fields require manual arena/owned conversion in Slime\n");
+        }
         self.write_indent();
         self.emit_vis(&ie.vis);
         let gens = translate_generic_params(&ie.generics, Some(&ename));
@@ -382,7 +425,7 @@ impl Emitter {
         self.indent += 1;
         for v in &ie.variants {
             let vline = v.ident.span().start().line;
-            self.flush_comments_before(vline, false);
+            self.flush_comments_before(first_token_line(v, vline), false);
             self.emit_doc_attrs(&v.attrs);
             self.write_indent();
             let vname = escape_ident(&v.ident.to_string());
@@ -405,20 +448,44 @@ impl Emitter {
                     self.out.push_str(&format!("{vname}({}),\n", tys.join(", ")));
                 }
                 Fields::Named(n) => {
-                    let fields: Vec<String> = n
-                        .named
-                        .iter()
-                        .map(|f| {
+                    let has_field_docs = n.named.iter().any(|f| {
+                        f.attrs.iter().any(|a| a.path().is_ident("doc"))
+                    });
+                    if has_field_docs {
+                        self.out.push_str(&format!("{vname} {{\n"));
+                        self.indent += 1;
+                        for f in &n.named {
+                            let fline = f.colon_token.as_ref().map_or(vline, |t| t.span.start().line);
+                            self.flush_comments_before(first_token_line(f, fline), false);
+                            self.emit_doc_attrs(&f.attrs);
                             let fnm = f
                                 .ident
                                 .as_ref()
                                 .map(|i| escape_ident(&i.to_string()))
                                 .unwrap_or_default();
                             let fty = translate_type(&f.ty, Some(&ename)).text;
-                            format!("{fnm}: {fty}")
-                        })
-                        .collect();
-                    self.out.push_str(&format!("{vname} {{ {} }},\n", fields.join(", ")));
+                            self.write_indent();
+                            self.out.push_str(&format!("{fnm}: {fty},\n"));
+                        }
+                        self.indent = self.indent.saturating_sub(1);
+                        self.write_indent();
+                        self.out.push_str("},\n");
+                    } else {
+                        let fields: Vec<String> = n
+                            .named
+                            .iter()
+                            .map(|f| {
+                                let fnm = f
+                                    .ident
+                                    .as_ref()
+                                    .map(|i| escape_ident(&i.to_string()))
+                                    .unwrap_or_default();
+                                let fty = translate_type(&f.ty, Some(&ename)).text;
+                                format!("{fnm}: {fty}")
+                            })
+                            .collect();
+                        self.out.push_str(&format!("{vname} {{ {} }},\n", fields.join(", ")));
+                    }
                 }
             }
         }
@@ -531,7 +598,7 @@ impl Emitter {
             match ii {
                 ImplItem::Fn(mf) => {
                     let fline = mf.sig.fn_token.span.start().line;
-                    self.flush_comments_before(fline, false);
+                    self.flush_comments_before(first_token_line(mf, fline), false);
                     let qname = format!("{}.{}", target.text, mf.sig.ident);
                     self.emit_method(mf, &qname);
                     if idx + 1 < total_items {
@@ -573,6 +640,12 @@ impl Emitter {
         let is_test = has_test_attr(&mf.attrs) || self.in_test_context;
         self.emit_doc_attrs(&mf.attrs);
         self.begin_fn(qname.to_owned());
+        self.push_type_scope();
+        if let Some(cfg_txt) = non_test_cfg_attr(&mf.attrs) {
+            self.flag("M_CFG_ATTR", line, format!("conditional `{cfg_txt}` requires manual target selection"));
+            self.write_indent();
+            self.out.push_str(&format!("// {cfg_txt}\n"));
+        }
         if mf.sig.unsafety.is_some() {
             let ob = obligation_for_unsafe_fn(&mf.sig, qname, &mut self.obligation_counter);
             self.emit_obligations(vec![ob]);
@@ -587,6 +660,7 @@ impl Emitter {
         self.out.push(' ');
         self.emit_block_with_prelude(&mf.block, &by_val_mut);
         self.out.push('\n');
+        self.pop_type_scope();
         self.end_fn(qname.to_owned(), line, is_test);
     }
 
@@ -601,8 +675,28 @@ impl Emitter {
         let should_panic = has_attr_name(&func.attrs, "should_panic");
         self.emit_doc_attrs(&func.attrs);
         self.begin_fn(qname.clone());
+        self.push_type_scope();
+
+        if let Some(cfg_txt) = non_test_cfg_attr(&func.attrs) {
+            self.flag("M_CFG_ATTR", line, format!("conditional `{cfg_txt}` requires manual target selection"));
+            self.write_indent();
+            self.out.push_str(&format!("// {cfg_txt}\n"));
+        }
+        if func.sig.unsafety.is_some() {
+            let ob = obligation_for_unsafe_fn(&func.sig, &qname, &mut self.obligation_counter);
+            self.emit_obligations(vec![ob]);
+            self.flag("M_UNSAFE", line, "unsafe fn converted to trusted obligation");
+        }
+        if func.sig.asyncness.is_some() {
+            self.flag("M_ASYNC", line, "async fn requires Slime task/channel rewrite");
+        }
 
         if is_test {
+            if !matches!(func.sig.output, ReturnType::Default) {
+                self.flag("M_TEST_RESULT", line, "Rust test returns `Result`; assert `Ok(_)` explicitly in Slime test");
+                self.write_indent();
+                self.out.push_str("// Rust test returned Result; assert Ok(_) explicitly\n");
+            }
             if should_panic {
                 self.flag("M_SHOULD_PANIC", line, "`#[should_panic]` test needs manual trap expectation");
                 self.write_indent();
@@ -612,24 +706,18 @@ impl Emitter {
             self.out.push_str(&format!("test \"{raw_name}\" "));
             self.emit_block(&func.block);
             self.out.push('\n');
+            self.pop_type_scope();
             self.end_fn(qname, line, true);
             return;
         }
 
-        if func.sig.unsafety.is_some() {
-            let ob = obligation_for_unsafe_fn(&func.sig, &qname, &mut self.obligation_counter);
-            self.emit_obligations(vec![ob]);
-            self.flag("M_UNSAFE", line, "unsafe fn converted to trusted obligation");
-        }
-        if func.sig.asyncness.is_some() {
-            self.flag("M_ASYNC", line, "async fn requires Slime task/channel rewrite");
-        }
         self.write_indent();
         self.emit_vis(&func.vis);
         let by_val_mut = self.emit_fn_sig(&func.sig, true);
         self.out.push(' ');
         self.emit_block_with_prelude(&func.block, &by_val_mut);
         self.out.push('\n');
+        self.pop_type_scope();
         self.end_fn(qname, line, self.in_test_context);
     }
 
@@ -667,6 +755,9 @@ impl Emitter {
                     let mapped = translate_type(&pt.ty, self_ty);
                     if let Some((code, msg)) = mapped.note {
                         self.flag(code, line, msg);
+                    }
+                    if pname != "_" && !pname.contains('(') {
+                        self.bind_local_type(pname.clone(), mapped.text.clone());
                     }
                     let mode_prefix = match pt.ty.as_ref() {
                         syn::Type::Reference(tr) if tr.mutability.is_some() => "mut ",
@@ -727,6 +818,10 @@ impl Emitter {
                             }
                             self.out.push_str(&val);
                             self.out.push('\n');
+                            let mut iter = attr.to_token_stream().into_iter();
+                            let start_line = iter.next().map_or(0, |t| t.span().start().line);
+                            let end_line = iter.last().map_or(start_line, |t| t.span().end().line);
+                            let _ = self.comments.consume_doc_in_range(start_line, end_line);
                         }
                     }
                 }
@@ -872,18 +967,43 @@ fn fields_have_borrowed(fields: &Fields) -> bool {
     fields.iter().any(|f| is_borrowed_type(&f.ty))
 }
 
+fn non_test_cfg_attr(attrs: &[Attribute]) -> Option<String> {
+    for a in attrs {
+        if a.path().is_ident("cfg") {
+            let txt = a.to_token_stream().to_string();
+            if txt != "cfg (test)" && txt != "cfg(test)" {
+                return Some(format!("#[{txt}]"));
+            }
+        }
+    }
+    None
+}
+
+fn strip_bounds_from_generics(generics: &syn::Generics, self_ty_name: &str) -> String {
+    let mut parts = Vec::new();
+    for gp in &generics.params {
+        match gp {
+            syn::GenericParam::Lifetime(_) => {}
+            syn::GenericParam::Type(tp) => parts.push(escape_ident(&tp.ident.to_string())),
+            syn::GenericParam::Const(cp) => parts.push(escape_ident(&cp.ident.to_string())),
+        }
+    }
+    let _ = self_ty_name;
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", parts.join(", "))
+    }
+}
+
 fn fields_block_slime_derive(fields: &Fields, owner_name: &str) -> bool {
+    const BLOCKED: &[&str] = &["Box", "HashMap", "BTreeMap", "HashSet", "BTreeSet", "Rc", "Arc"];
     fields.iter().any(|f| {
         let s = f.ty.to_token_stream().to_string();
-        s.contains("Box")
-            || s.contains("HashMap")
-            || s.contains("BTreeMap")
-            || s.contains("HashSet")
-            || s.contains("BTreeSet")
-            || s.contains("Rc")
-            || s.contains("Arc")
-            || s.contains('*')
-            || contains_ident_token(&s, owner_name)
+        if s.contains('*') || contains_ident_token(&s, owner_name) {
+            return true;
+        }
+        BLOCKED.iter().any(|b| contains_ident_token(&s, b))
     })
 }
 
@@ -929,9 +1049,13 @@ fn truncate_one_line(s: &str, max: usize) -> String {
     }
 }
 
-fn item_start_line(item: &Item) -> usize {
-    item.to_token_stream()
+fn first_token_line<T: ToTokens>(node: &T, fallback: usize) -> usize {
+    node.to_token_stream()
         .into_iter()
         .next()
-        .map_or(0, |t| t.span().start().line)
+        .map_or(fallback, |t| t.span().start().line)
+}
+
+fn item_start_line(item: &Item) -> usize {
+    first_token_line(item, 0)
 }

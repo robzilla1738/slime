@@ -13,6 +13,8 @@ pub struct FnBorrowPlan {
     pub returns_view: bool,
     /// True if the signature contains non-static named lifetimes that Slime cannot express directly.
     pub has_complex_lifetime: bool,
+    /// True if a borrowed return derives from a destructured parameter pattern (e.g. `(a, _b): (&'a str, &'a str)`).
+    pub destructured_param: bool,
 }
 
 /// Returns `true` when `generics` contains at least one lifetime parameter (`struct Foo<'a>`).
@@ -42,37 +44,58 @@ pub fn analyze_fn_borrows(sig: &Signature) -> FnBorrowPlan {
             from_sources: Vec::new(),
             returns_view: ret_has_view_ty,
             has_complex_lifetime: false,
+            destructured_param: false,
         };
     }
 
-    let mut params: Vec<(String, BTreeSet<String>, bool, bool)> = Vec::new();
+    struct ParamBorrowInfo {
+        names: Vec<String>,
+        lifetimes: BTreeSet<String>,
+        has_ref: bool,
+        is_view: bool,
+        destructured: bool,
+    }
+    let mut params: Vec<ParamBorrowInfo> = Vec::new();
     let mut has_self_ref = false;
     for arg in &sig.inputs {
         match arg {
             FnArg::Receiver(r) => {
                 if r.reference.is_some() {
                     has_self_ref = true;
-                    let mut lts = BTreeSet::new();
+                    let mut lifetimes = BTreeSet::new();
                     if let Some(lt) = &r.lifetime() {
-                        lts.insert(lt.ident.to_string());
+                        lifetimes.insert(lt.ident.to_string());
                     }
-                    params.push(("self".to_owned(), lts, true, true));
+                    params.push(ParamBorrowInfo {
+                        names: vec!["self".to_owned()],
+                        lifetimes,
+                        has_ref: true,
+                        is_view: true,
+                        destructured: false,
+                    });
                 }
             }
             FnArg::Typed(pt) => {
-                let name = param_binding_name(&pt.pat);
-                let mut lts = BTreeSet::new();
+                let (names, destructured) = param_binding_names(&pt.pat);
+                let mut lifetimes = BTreeSet::new();
                 let mut has_ref = false;
                 let mut is_view = false;
-                collect_input_borrows(&pt.ty, &mut lts, &mut has_ref, &mut is_view);
-                if let Some(name) = name {
-                    params.push((name, lts, has_ref, is_view));
+                collect_input_borrows(&pt.ty, &mut lifetimes, &mut has_ref, &mut is_view);
+                if !names.is_empty() {
+                    params.push(ParamBorrowInfo {
+                        names,
+                        lifetimes,
+                        has_ref,
+                        is_view,
+                        destructured,
+                    });
                 }
             }
         }
     }
 
     let mut sources: Vec<String> = Vec::new();
+    let mut destructured_param = false;
     let push_unique = |out: &mut Vec<String>, name: &str| {
         if !out.iter().any(|s| s == name) {
             out.push(name.to_owned());
@@ -80,9 +103,14 @@ pub fn analyze_fn_borrows(sig: &Signature) -> FnBorrowPlan {
     };
 
     if !ret_lifetimes.is_empty() {
-        for (name, lts, _, _) in &params {
-            if lts.iter().any(|lt| ret_lifetimes.contains(lt)) {
-                push_unique(&mut sources, name);
+        for p in &params {
+            if p.lifetimes.iter().any(|lt| ret_lifetimes.contains(lt)) {
+                if p.destructured {
+                    destructured_param = true;
+                }
+                for n in &p.names {
+                    push_unique(&mut sources, n);
+                }
             }
         }
     }
@@ -92,35 +120,62 @@ pub fn analyze_fn_borrows(sig: &Signature) -> FnBorrowPlan {
         if has_self_ref {
             push_unique(&mut sources, "self");
         } else {
-            let ref_params: Vec<&str> = params
-                .iter()
-                .filter(|(_, _, has_ref, is_view)| *has_ref || *is_view)
-                .map(|(n, _, _, _)| n.as_str())
-                .collect();
-            if ref_params.len() == 1 {
-                push_unique(&mut sources, ref_params[0]);
-            } else {
-                for n in ref_params {
+            for p in params.iter().filter(|p| p.has_ref || p.is_view) {
+                if p.destructured {
+                    destructured_param = true;
+                }
+                for n in &p.names {
                     push_unique(&mut sources, n);
                 }
             }
         }
     }
 
-    let has_complex_lifetime = ret_lifetimes.len() > 1 || sources.len() > 3;
+    let has_complex_lifetime = ret_lifetimes.len() > 1 || sources.len() > 3 || destructured_param;
     FnBorrowPlan {
         from_sources: sources,
         returns_view: ret_has_view_ty,
         has_complex_lifetime,
+        destructured_param,
     }
 }
 
-fn param_binding_name(pat: &Pat) -> Option<String> {
+fn param_binding_names(pat: &Pat) -> (Vec<String>, bool) {
     match pat {
-        Pat::Ident(pi) if pi.ident != "_" => Some(crate::keywords::escape_ident(&pi.ident.to_string())),
-        Pat::Reference(pr) => param_binding_name(&pr.pat),
-        Pat::Type(pt) => param_binding_name(&pt.pat),
-        _ => None,
+        Pat::Ident(pi) if pi.ident != "_" => {
+            (vec![crate::keywords::escape_ident(&pi.ident.to_string())], false)
+        }
+        Pat::Reference(pr) => param_binding_names(&pr.pat),
+        Pat::Type(pt) => param_binding_names(&pt.pat),
+        Pat::Tuple(pt) => {
+            let mut out = Vec::new();
+            for elem in &pt.elems {
+                out.extend(param_binding_names(elem).0);
+            }
+            (out, true)
+        }
+        Pat::TupleStruct(pts) => {
+            let mut out = Vec::new();
+            for elem in &pts.elems {
+                out.extend(param_binding_names(elem).0);
+            }
+            (out, true)
+        }
+        Pat::Struct(ps) => {
+            let mut out = Vec::new();
+            for fp in &ps.fields {
+                out.extend(param_binding_names(&fp.pat).0);
+            }
+            (out, true)
+        }
+        Pat::Slice(ps) => {
+            let mut out = Vec::new();
+            for elem in &ps.elems {
+                out.extend(param_binding_names(elem).0);
+            }
+            (out, true)
+        }
+        _ => (Vec::new(), false),
     }
 }
 

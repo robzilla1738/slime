@@ -3,7 +3,7 @@
 use crate::comments::{CommentCursor, SourceComment};
 use crate::keywords::MigrateDiag;
 use crate::safety::SafetyObligation;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Per-function translation record used for exact coverage reporting.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +32,8 @@ pub struct Emitter {
     pub diagnostics: Vec<MigrateDiag>,
     /// Collected `unsafe` / FFI safety obligations.
     pub obligations: Vec<SafetyObligation>,
+    /// Pending obligations emitted inside sub-expressions, flushed immediately above the enclosing stmt.
+    pub pending_obligations: Vec<SafetyObligation>,
     /// Per-function translation outcomes.
     pub fn_records: Vec<FnRecord>,
     /// Names of local `macro_rules!` expanded out of the AST.
@@ -52,6 +54,8 @@ pub struct Emitter {
     pub in_trait: bool,
     /// Type names declared in this module that are marked `view struct`.
     pub view_types: BTreeSet<String>,
+    /// Scoped map of local/parameter names to their simplified Slime type name (for `!`, `as`, `.to_owned()`).
+    pub local_types: Vec<BTreeMap<String, String>>,
 }
 
 impl Emitter {
@@ -63,6 +67,7 @@ impl Emitter {
             comments: CommentCursor::scan(src),
             diagnostics: Vec::new(),
             obligations: Vec::new(),
+            pending_obligations: Vec::new(),
             fn_records: Vec::new(),
             macros_expanded: 0,
             uses_trusted: false,
@@ -73,7 +78,37 @@ impl Emitter {
             in_test_context,
             in_trait: false,
             view_types: BTreeSet::new(),
+            local_types: vec![BTreeMap::new()],
         }
+    }
+
+    /// Pushes a new local-type scope for a function or block.
+    pub fn push_type_scope(&mut self) {
+        self.local_types.push(BTreeMap::new());
+    }
+
+    /// Pops the innermost local-type scope.
+    pub fn pop_type_scope(&mut self) {
+        if self.local_types.len() > 1 {
+            self.local_types.pop();
+        }
+    }
+
+    /// Records a binding's simplified Slime type in the active scope.
+    pub fn bind_local_type(&mut self, name: impl Into<String>, ty: impl Into<String>) {
+        if let Some(scope) = self.local_types.last_mut() {
+            scope.insert(name.into(), ty.into());
+        }
+    }
+
+    /// Looks up a binding's simplified Slime type from innermost to outermost scope.
+    pub fn lookup_local_type(&self, name: &str) -> Option<&str> {
+        for scope in self.local_types.iter().rev() {
+            if let Some(ty) = scope.get(name) {
+                return Some(ty.as_str());
+            }
+        }
+        None
     }
 
     /// Returns the indentation prefix string for the current depth.
@@ -113,13 +148,17 @@ impl Emitter {
             return;
         }
         let trailing = self.comments.take_trailing(line);
+        let count = trailing.len();
         for c in trailing {
             self.out.push(' ');
             self.out.push_str(&c.text);
         }
+        if count > 0 {
+            self.comments.record_emitted(count);
+        }
     }
 
-    /// Emits a list of preserved comments at the current indentation.
+    /// Emits a list of preserved comments at the current indentation, counting only written comments.
     pub fn emit_comment_list(&mut self, comments: &[SourceComment]) {
         for c in comments {
             for part in c.text.lines() {
@@ -127,6 +166,9 @@ impl Emitter {
                 self.out.push_str(part);
                 self.out.push('\n');
             }
+        }
+        if !comments.is_empty() {
+            self.comments.record_emitted(comments.len());
         }
     }
 
@@ -176,5 +218,21 @@ impl Emitter {
             self.out.push_str(&ob.to_slime_comment(&indent));
             self.obligations.push(ob);
         }
+    }
+
+    /// Formats any buffered sub-expression safety obligations as leading comment lines.
+    pub fn drain_pending_obligations(&mut self) -> String {
+        if self.pending_obligations.is_empty() {
+            return String::new();
+        }
+        let obs = std::mem::take(&mut self.pending_obligations);
+        let indent = self.indent_str();
+        let mut prefix = String::new();
+        self.uses_trusted = true;
+        for ob in obs {
+            prefix.push_str(&ob.to_slime_comment(&indent));
+            self.obligations.push(ob);
+        }
+        prefix
     }
 }

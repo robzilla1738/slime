@@ -183,9 +183,14 @@ pub struct CrateReport {
 
 impl CrateReport {
     /// Percentage of production functions translated cleanly without manual-review flags.
+    /// Returns `0.0` when `parse_errors > 0` and no functions were parsed.
     pub fn clean_prod_pct(&self) -> f64 {
         if self.prod_fns_total == 0 {
-            100.0
+            if self.parse_errors > 0 {
+                0.0
+            } else {
+                100.0
+            }
         } else {
             (self.prod_fns_clean as f64 / self.prod_fns_total as f64) * 100.0
         }
@@ -315,10 +320,15 @@ fn translate_source_with_macros(
     })?;
 
     let mut macros_expanded = 0usize;
-    if opts.expand_macros {
-        macros.collect_from_file(&file);
-        macros_expanded = macros.expand_file_items(&mut file);
-    }
+    let file_macros = if opts.expand_macros {
+        let scoped = macros.for_file(&file);
+        macros_expanded = scoped.expand_file_items(&mut file);
+        let _ = scoped;
+        macros_expanded
+    } else {
+        0
+    };
+    let _ = file_macros;
 
     let mut emitter = Emitter::new(source, in_test_file);
     emitter.macros_expanded = macros_expanded;
@@ -382,7 +392,8 @@ pub fn translate_crate(
     }
     rs_files.sort();
 
-    // Pass 1: collect crate-local `macro_rules!` across all files so cross-file expansions work.
+    // Pass 1: collect only `#[macro_export] macro_rules!` across files so private same-name
+    // macros in sibling modules never overwrite each other.
     let mut macros = MacroTable::default();
     let mut cached_sources = Vec::with_capacity(rs_files.len());
     for path in &rs_files {
@@ -394,7 +405,7 @@ pub fn translate_crate(
         let src = fs::read_to_string(path)?;
         if opts.expand_macros {
             if let Ok(parsed) = syn::parse_file(&src) {
-                macros.collect_from_file(&parsed);
+                macros.collect_exported_from_file(&parsed);
             }
         }
         cached_sources.push((rel, src));
@@ -519,12 +530,16 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Extracts `(name, version, license)` from a Cargo.toml without pulling a TOML crate.
+/// Extracts `(name, version, license)` from `Cargo.toml`, inheriting real values from an
+/// enclosing `[workspace.package]` when `version.workspace = true` / `license.workspace = true`.
+/// Never fabricates defaults when metadata is absent.
 pub fn parse_cargo_metadata(manifest: &str, crate_dir: &Path) -> (String, String, String) {
     let mut in_pkg = false;
     let mut name = None;
     let mut version = None;
     let mut license = None;
+    let mut inherit_version = false;
+    let mut inherit_license = false;
     for line in manifest.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
@@ -537,18 +552,31 @@ pub fn parse_cargo_metadata(manifest: &str, crate_dir: &Path) -> (String, String
         if let Some((k, v)) = trimmed.split_once('=') {
             let k = k.trim();
             let v = v.trim();
-            if let Some(s) = extract_toml_str(v) {
+            if k == "version.workspace" && v == "true" {
+                inherit_version = true;
+            } else if k == "license.workspace" && v == "true" {
+                inherit_license = true;
+            } else if let Some(s) = extract_toml_str(v) {
                 match k {
                     "name" => name = Some(s),
                     "version" => version = Some(s),
                     "license" => license = Some(s),
                     _ => {}
                 }
-            } else if k == "version" && v.contains("workspace") {
-                version = Some("0.0.10".to_owned());
-            } else if k == "license" && v.contains("workspace") {
-                license = Some("MIT OR Apache-2.0".to_owned());
+            } else if k == "version" && v.contains("workspace") && v.contains("true") {
+                inherit_version = true;
+            } else if k == "license" && v.contains("workspace") && v.contains("true") {
+                inherit_license = true;
             }
+        }
+    }
+    if (inherit_version && version.is_none()) || (inherit_license && license.is_none()) {
+        let (ws_ver, ws_lic) = read_workspace_package_metadata(crate_dir);
+        if inherit_version && version.is_none() {
+            version = ws_ver;
+        }
+        if inherit_license && license.is_none() {
+            license = ws_lic;
         }
     }
     let fallback_name = crate_dir
@@ -558,9 +586,47 @@ pub fn parse_cargo_metadata(manifest: &str, crate_dir: &Path) -> (String, String
         .to_owned();
     (
         name.unwrap_or(fallback_name),
-        version.unwrap_or_else(|| "0.1.0".to_owned()),
+        version.unwrap_or_else(|| "unknown".to_owned()),
         license.unwrap_or_else(|| "unknown".to_owned()),
     )
+}
+
+fn read_workspace_package_metadata(crate_dir: &Path) -> (Option<String>, Option<String>) {
+    let mut dir = crate_dir.parent();
+    while let Some(cur) = dir {
+        let cand = cur.join("Cargo.toml");
+        if cand.is_file() {
+            if let Ok(txt) = fs::read_to_string(&cand) {
+                if txt.contains("[workspace.package]") {
+                    let mut in_ws_pkg = false;
+                    let mut ver = None;
+                    let mut lic = None;
+                    for line in txt.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                            in_ws_pkg = trimmed == "[workspace.package]";
+                            continue;
+                        }
+                        if !in_ws_pkg {
+                            continue;
+                        }
+                        if let Some((k, v)) = trimmed.split_once('=') {
+                            if let Some(s) = extract_toml_str(v.trim()) {
+                                match k.trim() {
+                                    "version" => ver = Some(s),
+                                    "license" => lic = Some(s),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    return (ver, lic);
+                }
+            }
+        }
+        dir = cur.parent();
+    }
+    (None, None)
 }
 
 fn extract_toml_str(v: &str) -> Option<String> {

@@ -25,6 +25,7 @@ impl Emitter {
 
     /// Renders a block `{ ... }`, shadowing any by-value Rust `mut` parameters locally.
     pub fn emit_block_with_prelude(&mut self, block: &Block, by_val_mut: &[String]) {
+        self.push_type_scope();
         self.out.push_str("{\n");
         self.indent += 1;
         for name in by_val_mut {
@@ -34,14 +35,15 @@ impl Emitter {
         let len = block.stmts.len();
         for (i, stmt) in block.stmts.iter().enumerate() {
             let line = stmt_start_line(stmt);
-            self.flush_comments_before(line, false);
+            self.flush_comments_before(line, true);
             self.emit_stmt(stmt, i + 1 == len);
         }
         let end_line = block.brace_token.span.close().start().line;
-        self.flush_comments_before(end_line, false);
+        self.flush_comments_before(end_line, true);
         self.indent = self.indent.saturating_sub(1);
         self.write_indent();
         self.out.push('}');
+        self.pop_type_scope();
     }
 
     /// Renders a single statement inside a block.
@@ -49,7 +51,6 @@ impl Emitter {
         match stmt {
             Stmt::Local(local) => {
                 let line = local.let_token.span.start().line;
-                self.write_indent();
                 let pat = self.render_pat(&local.pat);
                 let (lhs, ty_ann) = match &local.pat {
                     Pat::Type(pt) => {
@@ -58,35 +59,55 @@ impl Emitter {
                         if let Some((code, msg)) = t.note {
                             self.flag(code, line, msg);
                         }
+                        if let Pat::Ident(pi) = pt.pat.as_ref() {
+                            self.bind_local_type(escape_ident(&pi.ident.to_string()), t.text.clone());
+                        }
                         (p, Some(t.text))
+                    }
+                    Pat::Ident(pi) => {
+                        if let Some(init) = &local.init {
+                            if let Some(inferred) = self.infer_simple_expr_type(&init.expr) {
+                                self.bind_local_type(escape_ident(&pi.ident.to_string()), inferred);
+                            }
+                        }
+                        (pat, None)
                     }
                     _ => (pat, None),
                 };
-                self.out.push_str("let ");
-                self.out.push_str(&lhs);
+                let mut line_buf = String::new();
+                line_buf.push_str("let ");
+                line_buf.push_str(&lhs);
                 if let Some(ty) = ty_ann {
-                    self.out.push_str(": ");
-                    self.out.push_str(&ty);
+                    line_buf.push_str(": ");
+                    line_buf.push_str(&ty);
                 }
                 if let Some(init) = &local.init {
-                    self.out.push_str(" = ");
+                    line_buf.push_str(" = ");
                     let val = self.render_expr(&init.expr);
-                    self.out.push_str(&val);
+                    line_buf.push_str(&val);
                     if let Some((_, diverge)) = &init.diverge {
-                        self.out.push_str(" else ");
+                        line_buf.push_str(" else ");
                         if let Expr::Block(eb) = diverge.as_ref() {
+                            let saved = std::mem::take(&mut self.out);
                             self.emit_block(&eb.block);
+                            line_buf.push_str(&std::mem::replace(&mut self.out, saved));
                         } else {
                             let d = self.render_expr(diverge);
-                            self.out.push_str("{ ");
-                            self.out.push_str(&d);
-                            self.out.push_str(" }");
+                            line_buf.push_str("{ ");
+                            line_buf.push_str(&d);
+                            line_buf.push_str(" }");
                         }
                     }
                 } else {
                     self.flag("M_UNINIT_LET", line, "uninitialized `let` binding needs an explicit initializer in Slime");
-                    self.out.push_str(" = /* uninitialized */ ()");
+                    line_buf.push_str(" = /* uninitialized */ ()");
                 }
+                let ob_prefix = self.drain_pending_obligations();
+                if !ob_prefix.is_empty() {
+                    self.out.push_str(&ob_prefix);
+                }
+                self.write_indent();
+                self.out.push_str(&line_buf);
                 self.flush_trailing_comment(line);
                 self.out.push('\n');
             }
@@ -97,11 +118,18 @@ impl Emitter {
                     let obs = analyze_unsafe_block(&eu.block, &owner, &mut self.obligation_counter);
                     self.emit_obligations(obs);
                     self.flag("M_UNSAFE", line, "unsafe block converted to trusted obligation comments");
-                    self.emit_block_stmts_inline(&eu.block);
+                    self.write_indent();
+                    self.emit_block(&eu.block);
+                    self.flush_trailing_comment(line);
+                    self.out.push('\n');
                     return;
                 }
-                self.write_indent();
                 let rendered = self.render_expr(expr);
+                let ob_prefix = self.drain_pending_obligations();
+                if !ob_prefix.is_empty() {
+                    self.out.push_str(&ob_prefix);
+                }
+                self.write_indent();
                 self.out.push_str(&rendered);
                 if is_last && semi.is_some() && !is_void_like_stmt(expr) {
                     self.out.push(';');
@@ -123,12 +151,114 @@ impl Emitter {
         }
     }
 
-    fn emit_block_stmts_inline(&mut self, block: &Block) {
-        let len = block.stmts.len();
-        for (i, stmt) in block.stmts.iter().enumerate() {
-            let line = stmt_start_line(stmt);
-            self.flush_comments_before(line, false);
-            self.emit_stmt(stmt, i + 1 == len);
+    fn infer_simple_expr_type(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Lit(el) => match &el.lit {
+                Lit::Bool(_) => Some("bool".to_owned()),
+                Lit::Char(_) => Some("char".to_owned()),
+                Lit::Str(_) => Some("str".to_owned()),
+                Lit::Byte(_) => Some("u8".to_owned()),
+                Lit::Int(li) => {
+                    let suf = li.suffix();
+                    if suf.is_empty() {
+                        Some("int".to_owned())
+                    } else {
+                        Some(suf.to_owned())
+                    }
+                }
+                Lit::Float(lf) => {
+                    let suf = lf.suffix();
+                    if suf.is_empty() {
+                        Some("f64".to_owned())
+                    } else {
+                        Some(suf.to_owned())
+                    }
+                }
+                _ => None,
+            },
+            Expr::Path(ep) => {
+                if ep.qself.is_none() && ep.path.segments.len() == 1 {
+                    let name = escape_ident(&ep.path.segments[0].ident.to_string());
+                    return self.lookup_local_type(&name).map(str::to_owned);
+                }
+                None
+            }
+            Expr::Reference(er) => self.infer_simple_expr_type(&er.expr),
+            Expr::Paren(ep) => self.infer_simple_expr_type(&ep.expr),
+            Expr::Group(eg) => self.infer_simple_expr_type(&eg.expr),
+            Expr::Cast(ec) => Some(translate_type(&ec.ty, self.self_ty_name.as_deref()).text),
+            Expr::Unary(eu) => match eu.op {
+                UnOp::Not(_) => match self.classify_not_operand(&eu.expr) {
+                    NotKind::Bool => Some("bool".to_owned()),
+                    NotKind::Int => self.infer_simple_expr_type(&eu.expr),
+                    NotKind::Unknown => None,
+                },
+                UnOp::Neg(_) => self.infer_simple_expr_type(&eu.expr),
+                _ => None,
+            },
+            Expr::Binary(eb) => match eb.op {
+                BinOp::Eq(_)
+                | BinOp::Ne(_)
+                | BinOp::Lt(_)
+                | BinOp::Le(_)
+                | BinOp::Gt(_)
+                | BinOp::Ge(_)
+                | BinOp::And(_)
+                | BinOp::Or(_) => Some("bool".to_owned()),
+                BinOp::BitAnd(_) | BinOp::BitOr(_) | BinOp::BitXor(_) => {
+                    let lt = self.infer_simple_expr_type(&eb.left);
+                    let rt = self.infer_simple_expr_type(&eb.right);
+                    if lt.as_deref() == Some("bool") || rt.as_deref() == Some("bool") {
+                        Some("bool".to_owned())
+                    } else {
+                        unify_int_type(lt, rt)
+                    }
+                }
+                BinOp::Shl(_) | BinOp::Shr(_) => {
+                    self.infer_simple_expr_type(&eb.left).filter(|t| is_int_ty_name(t))
+                }
+                _ => {
+                    let lt = self.infer_simple_expr_type(&eb.left);
+                    let rt = self.infer_simple_expr_type(&eb.right);
+                    unify_int_type(lt.clone(), rt.clone())
+                        .or_else(|| if lt == rt { lt } else { None })
+                }
+            },
+            Expr::MethodCall(mc) => {
+                let m = mc.method.to_string();
+                if matches!(m.as_str(), "is_empty" | "is_some" | "is_none" | "is_ok" | "is_err" | "starts_with" | "ends_with" | "contains" | "contains_key" | "is_ascii" | "is_ascii_digit" | "is_whitespace") {
+                    Some("bool".to_owned())
+                } else if m == "to_string" {
+                    Some("String".to_owned())
+                } else if m == "as_str" {
+                    Some("str".to_owned())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn infer_range_elem_type(&self, expr: &Expr) -> Option<String> {
+        let Expr::Range(er) = expr else {
+            return None;
+        };
+        let st = er.start.as_deref().and_then(|e| self.infer_simple_expr_type(e));
+        let en = er.end.as_deref().and_then(|e| self.infer_simple_expr_type(e));
+        match (st, en) {
+            (Some(a), Some(b)) => unify_int_type(Some(a), Some(b)),
+            (Some(a), None) if is_int_ty_name(&a) => Some(a),
+            (None, Some(b)) if is_int_ty_name(&b) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn classify_not_operand(&self, expr: &Expr) -> NotKind {
+        match self.infer_simple_expr_type(expr).as_deref() {
+            Some("bool") => NotKind::Bool,
+            Some(t) if is_int_ty_name(t) => NotKind::Int,
+            _ => NotKind::Unknown,
         }
     }
 
@@ -202,10 +332,13 @@ impl Emitter {
                 match eu.op {
                     UnOp::Not(_) => {
                         let inner = self.render_expr(&eu.expr);
-                        if looks_integer_not(&eu.expr) {
-                            format!("~{inner}")
-                        } else {
-                            format!("!{inner}")
+                        match self.classify_not_operand(&eu.expr) {
+                            NotKind::Int => format!("~{inner}"),
+                            NotKind::Bool => format!("!{inner}"),
+                            NotKind::Unknown => {
+                                self.flag("M_AMBIGUOUS_NOT", line, "cannot prove `!` operand is bool vs int; verify `!` vs `~`");
+                                format!("!{inner}")
+                            }
                         }
                     }
                     UnOp::Neg(_) => format!("-{}", self.render_expr(&eu.expr)),
@@ -342,6 +475,14 @@ impl Emitter {
             Expr::If(ei) => self.render_if_expr(ei),
             Expr::Match(em) => self.render_match_expr(em),
             Expr::Block(eb) => {
+                if let Some(label) = &eb.label {
+                    let line = label.name.apostrophe.start().line;
+                    self.flag("M_LABELED_BLOCK", line, format!("labeled block `'{} : {{ ... }}` is not supported directly in Slime", label.name.ident));
+                    let saved = std::mem::take(&mut self.out);
+                    self.emit_block(&eb.block);
+                    let blk = std::mem::replace(&mut self.out, saved);
+                    return format!("'{}: {blk}", label.name.ident);
+                }
                 let saved = std::mem::take(&mut self.out);
                 self.emit_block(&eb.block);
                 std::mem::replace(&mut self.out, saved)
@@ -351,17 +492,14 @@ impl Emitter {
                 let owner = self.current_fn.clone().unwrap_or_else(|| "expr".to_owned());
                 let obs = analyze_unsafe_block(&eu.block, &owner, &mut self.obligation_counter);
                 self.flag("M_UNSAFE", line, "unsafe expression converted to trusted obligation comments");
-                let mut prefix = String::new();
-                let indent = self.indent_str();
                 self.uses_trusted = true;
-                for ob in obs {
-                    prefix.push_str(&ob.to_slime_comment(&indent));
-                    self.obligations.push(ob);
-                }
-                let saved = std::mem::take(&mut self.out);
+                let saved_pending = std::mem::take(&mut self.pending_obligations);
+                let saved_out = std::mem::take(&mut self.out);
                 self.emit_block(&eu.block);
-                let blk = std::mem::replace(&mut self.out, saved);
-                format!("{prefix}{indent}{blk}")
+                let blk = std::mem::replace(&mut self.out, saved_out);
+                self.pending_obligations = saved_pending;
+                self.pending_obligations.extend(obs);
+                blk
             }
             Expr::Loop(el) => {
                 let label = el
@@ -394,9 +532,14 @@ impl Emitter {
                     .unwrap_or_default();
                 let pat = self.render_pat(&ef.pat);
                 let iter = self.render_for_iter(&ef.expr);
+                self.push_type_scope();
+                if let (Pat::Ident(pi), Some(elem_ty)) = (ef.pat.as_ref(), self.infer_range_elem_type(&ef.expr)) {
+                    self.bind_local_type(escape_ident(&pi.ident.to_string()), elem_ty);
+                }
                 let saved = std::mem::take(&mut self.out);
                 self.emit_block(&ef.body);
                 let blk = std::mem::replace(&mut self.out, saved);
+                self.pop_type_scope();
                 format!("{label}for {pat} in {iter} {blk}")
             }
             Expr::Let(el) => {
@@ -518,9 +661,23 @@ impl Emitter {
         }
     }
 
+    fn render_call_args(&mut self, raw_args: &syn::punctuated::Punctuated<Expr, syn::Token![,]>) -> Vec<String> {
+        raw_args
+            .iter()
+            .map(|arg| {
+                if let Expr::Reference(er) = arg {
+                    if er.mutability.is_some() {
+                        return format!("mut {}", self.render_expr(&er.expr));
+                    }
+                }
+                self.render_expr(arg)
+            })
+            .collect()
+    }
+
     fn render_call(&mut self, ec: &syn::ExprCall) -> String {
         let line = ec.paren_token.span.open().start().line;
-        let args: Vec<String> = ec.args.iter().map(|a| self.render_expr(a)).collect();
+        let args = self.render_call_args(&ec.args);
 
         if let Expr::Path(ep) = ec.func.as_ref() {
             let segs: Vec<String> = ep.path.segments.iter().map(|s| s.ident.to_string()).collect();
@@ -590,7 +747,7 @@ impl Emitter {
         let line = emc.method.span().start().line;
         let method = emc.method.to_string();
         let recv = self.render_expr(&emc.receiver);
-        let args: Vec<String> = emc.args.iter().map(|a| self.render_expr(a)).collect();
+        let args = self.render_call_args(&emc.args);
         let targs = match &emc.turbofish {
             Some(tf) => {
                 let (rendered, note) = translate_path_args(
@@ -606,11 +763,23 @@ impl Emitter {
             None => String::new(),
         };
 
-        // Direct idiomatic method rewrites for everyday Rust -> Slime.
+        // Direct idiomatic method rewrites for everyday Rust -> Slime (only when type-sound!).
         if args.is_empty() && targs.is_empty() {
             match method.as_str() {
-                "to_owned" | "into_string" => return format!("{recv}.to_string()"),
-                "copied" | "cloned" => return recv,
+                "to_owned" => {
+                    let is_text = matches!(
+                        self.infer_simple_expr_type(&emc.receiver).as_deref(),
+                        Some("str" | "String")
+                    );
+                    if is_text {
+                        return format!("{recv}.to_string()");
+                    }
+                    self.flag("M_TO_OWNED", line, "`to_owned()` on non-str/unknown receiver needs manual Slime conversion");
+                }
+                "into_string" => return format!("{recv}.to_string()"),
+                "copied" | "cloned" => {
+                    self.flag("M_CLONED_COPIED", line, format!("`.{method}()` requires verifying iterator/Option ownership semantics"));
+                }
                 "into_boxed_str" => return format!("{recv}.to_string()"),
                 "deref" => return recv,
                 "as_mut" => return format!("{recv}.get_mut()"),
@@ -636,16 +805,28 @@ impl Emitter {
             inner
         };
         let target = translate_type(ty, self.self_ty_name.as_deref()).text;
+        let src_ty = self.infer_simple_expr_type(expr);
         match target.as_str() {
             "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
             | "u128" | "usize" | "f32" | "f64" | "char" => {
-                if matches!(expr, Expr::Lit(el) if matches!(el.lit, Lit::Float(_))) && target == "i32" {
-                    format!("{wrapped}.trunc_i32()")
-                } else if matches!(expr, Expr::Lit(el) if matches!(el.lit, Lit::Float(_))) && target == "i64" {
-                    format!("{wrapped}.trunc_i64()")
-                } else {
-                    format!("{wrapped}.to_{target}()")
+                let is_float_src = matches!(src_ty.as_deref(), Some("f32" | "f64"));
+                if is_float_src && target == "i32" {
+                    self.flag("M_LOSSY_CAST", line, "float-to-int `as i32` truncates in Rust; `.trunc_i32()` traps if out of range");
+                    return format!("{wrapped}.trunc_i32()");
                 }
+                if is_float_src && target == "i64" {
+                    self.flag("M_LOSSY_CAST", line, "float-to-int `as i64` truncates in Rust; `.trunc_i64()` traps if out of range");
+                    return format!("{wrapped}.trunc_i64()");
+                }
+                let widening_safe = src_ty.as_deref().is_some_and(|s| is_widening_cast_safe(s, &target));
+                if !widening_safe {
+                    self.flag(
+                        "M_LOSSY_CAST",
+                        line,
+                        format!("Rust `as {target}` may wrap/truncate, whereas Slime `.to_{target}()` traps on overflow"),
+                    );
+                }
+                format!("{wrapped}.to_{target}()")
             }
             _ if target.starts_with("Ptr<") || target.starts_with("MutPtr<") => {
                 self.flag("M_RAW_PTR", line, "raw pointer cast requires `trusted = true` boundary");
@@ -669,22 +850,31 @@ impl Emitter {
         match name.as_str() {
             "format" => {
                 if let Some((fmt, pos, named)) = parse_format_macro_args(&mac.tokens) {
-                    return render_slime_format_string(&fmt, &pos, &named, |e| self.render_expr(e));
+                    let formatted = render_slime_format_string(&fmt, &pos, &named, |e| self.render_expr(e));
+                    for (code, msg) in formatted.flags {
+                        self.flag(code, line, msg);
+                    }
+                    return formatted.text;
                 }
                 self.flag("M_MACRO_ARGS", line, "could not parse `format!` arguments");
                 format!("format({})", mac.tokens)
             }
             "println" | "print" | "eprintln" | "eprint" => {
-                let target = if name.starts_with('e') { "eprintln" } else { name.as_str() };
+                if name == "eprint" {
+                    self.flag("M_EPRINT", line, "Slime has `eprintln` (with newline), not `eprint`");
+                }
                 if mac.tokens.is_empty() {
-                    return format!("{target}(\"\")");
+                    return format!("{name}(\"\")");
                 }
                 if let Some((fmt, pos, named)) = parse_format_macro_args(&mac.tokens) {
-                    let s = render_slime_format_string(&fmt, &pos, &named, |e| self.render_expr(e));
-                    return format!("{target}({s})");
+                    let formatted = render_slime_format_string(&fmt, &pos, &named, |e| self.render_expr(e));
+                    for (code, msg) in formatted.flags {
+                        self.flag(code, line, msg);
+                    }
+                    return format!("{name}({})", formatted.text);
                 }
                 self.flag("M_MACRO_ARGS", line, format!("could not parse `{name}!` arguments"));
-                format!("{target}({})", mac.tokens)
+                format!("{name}({})", mac.tokens)
             }
             "vec" => {
                 let raw = mac.tokens.to_string();
@@ -783,7 +973,11 @@ impl Emitter {
                 let msg = if mac.tokens.is_empty() {
                     escape_slime_plain_string(&name)
                 } else if let Some((fmt, pos, named)) = parse_format_macro_args(&mac.tokens) {
-                    render_slime_format_string(&fmt, &pos, &named, |e| self.render_expr(e))
+                    let formatted = render_slime_format_string(&fmt, &pos, &named, |e| self.render_expr(e));
+                    for (code, msg) in formatted.flags {
+                        self.flag(code, line, msg);
+                    }
+                    formatted.text
                 } else {
                     escape_slime_plain_string(&mac.tokens.to_string())
                 };
@@ -795,8 +989,11 @@ impl Emitter {
                     let suffix = if name == "writeln" { "\\n" } else { "" };
                     if let Some((fmt, pos, named)) = parse_format_macro_args(&w.rest) {
                         let fmt_with_nl = format!("{fmt}{suffix}");
-                        let s = render_slime_format_string(&fmt_with_nl, &pos, &named, |e| self.render_expr(e));
-                        return format!("{dst}.push_str({s})");
+                        let formatted = render_slime_format_string(&fmt_with_nl, &pos, &named, |e| self.render_expr(e));
+                        for (code, msg) in formatted.flags {
+                            self.flag(code, line, msg);
+                        }
+                        return format!("{dst}.push_str({})", formatted.text);
                     }
                 }
                 self.flag("M_MACRO_UNEXPANDED", line, format!("`{name}!` needs explicit formatter call"));
@@ -844,6 +1041,9 @@ impl Emitter {
                     '\r' => "'\\r'".to_owned(),
                     '\t' => "'\\t'".to_owned(),
                     '\0' => "'\\0'".to_owned(),
+                    other if (other as u32) < 0x20 || other == '\x7f' => {
+                        format!("'\\x{:02x}'", other as u32)
+                    }
                     other => format!("'{other}'"),
                 }
             }
@@ -1021,16 +1221,56 @@ impl syn::parse::Parse for WriteArgs {
     }
 }
 
-fn looks_integer_not(expr: &Expr) -> bool {
-    match expr {
-        Expr::Lit(el) => matches!(el.lit, Lit::Int(_)),
-        Expr::Paren(p) => looks_integer_not(&p.expr),
-        Expr::Binary(b) => matches!(
-            b.op,
-            BinOp::BitAnd(_) | BinOp::BitOr(_) | BinOp::BitXor(_) | BinOp::Shl(_) | BinOp::Shr(_)
-        ),
-        _ => false,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotKind {
+    Bool,
+    Int,
+    Unknown,
+}
+
+fn is_int_ty_name(t: &str) -> bool {
+    matches!(
+        t,
+        "int"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+    )
+}
+
+fn unify_int_type(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(x), Some(y)) if x == y && is_int_ty_name(&x) => Some(x),
+        (Some(x), Some(y)) if x == "int" && is_int_ty_name(&y) => Some(y),
+        (Some(x), Some(y)) if is_int_ty_name(&x) && y == "int" => Some(x),
+        _ => None,
     }
+}
+
+fn is_widening_cast_safe(src: &str, dst: &str) -> bool {
+    if src == dst {
+        return true;
+    }
+    matches!(
+        (src, dst),
+        ("u8", "u16" | "u32" | "u64" | "u128" | "usize" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
+            | ("u16", "u32" | "u64" | "u128" | "usize" | "i32" | "i64" | "i128" | "f32" | "f64")
+            | ("u32", "u64" | "u128" | "f64")
+            | ("i8", "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
+            | ("i16", "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
+            | ("i32", "i64" | "i128" | "f64")
+            | ("f32", "f64")
+            | ("bool", "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize")
+    )
 }
 
 fn is_plain_ident_or_field(expr: &Expr) -> bool {

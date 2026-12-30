@@ -29,10 +29,15 @@ pub struct SourceComment {
 }
 
 /// Cursor that emits preserved comments in source order aligned with `proc_macro2` line numbers.
+///
+/// Tracks `emitted_count` strictly when comments are actually written into output text,
+/// never when entries are skipped.
 #[derive(Clone, Debug, Default)]
 pub struct CommentCursor {
     comments: Vec<SourceComment>,
+    consumed: Vec<bool>,
     next: usize,
+    emitted_count: usize,
 }
 
 impl CommentCursor {
@@ -159,7 +164,13 @@ impl CommentCursor {
             }
         }
 
-        Self { comments, next: 0 }
+        let consumed = vec![false; comments.len()];
+        Self {
+            comments,
+            consumed,
+            next: 0,
+            emitted_count: 0,
+        }
     }
 
     /// Total number of comments discovered in the source file.
@@ -167,15 +178,59 @@ impl CommentCursor {
         self.comments.len()
     }
 
-    /// Number of comments emitted so far.
+    /// Exact number of comments actually written into emitted Slime text.
     pub fn emitted(&self) -> usize {
-        self.next
+        self.emitted_count
+    }
+
+    /// Records `count` comments as genuinely written into the output buffer.
+    pub fn record_emitted(&mut self, count: usize) {
+        self.emitted_count = (self.emitted_count + count).min(self.comments.len());
+    }
+
+    fn advance_consumed(&mut self) {
+        while self.next < self.comments.len() && self.consumed[self.next] {
+            self.next += 1;
+        }
+    }
+
+    /// Marks a scanned doc comment within `start_line..=end_line` as already emitted via
+    /// `#[doc]` attributes so it is never re-emitted inside an item body or at EOF.
+    pub fn consume_doc_in_range(&mut self, start_line: usize, end_line: usize) -> bool {
+        if start_line == 0 {
+            return false;
+        }
+        let max_end = end_line.max(start_line);
+        let mut idx = self.next;
+        while let Some(c) = self.comments.get(idx) {
+            if c.line > max_end {
+                break;
+            }
+            if !self.consumed[idx]
+                && matches!(c.kind, CommentKind::OuterDoc | CommentKind::InnerDoc)
+                && c.line >= start_line
+                && c.end_line <= max_end
+            {
+                self.consumed[idx] = true;
+                self.emitted_count = (self.emitted_count + 1).min(self.comments.len());
+                if idx == self.next {
+                    self.advance_consumed();
+                }
+                return true;
+            }
+            idx += 1;
+        }
+        false
     }
 
     /// Drains all inner doc comments (`//!` / `/*!`) before the first item.
     pub fn take_inner_docs(&mut self) -> Vec<SourceComment> {
         let mut out = Vec::new();
         while let Some(c) = self.comments.get(self.next) {
+            if self.consumed[self.next] {
+                self.next += 1;
+                continue;
+            }
             if c.kind == CommentKind::InnerDoc {
                 out.push(c.clone());
                 self.next += 1;
@@ -186,11 +241,16 @@ impl CommentCursor {
         out
     }
 
-    /// Drains all non-doc comments (and optionally doc comments) whose start line is strictly before `line`
-    /// or equal to `line` when `include_same_line` is true.
+    /// Drains comments whose start line is strictly before `line`.
+    /// When `include_doc` is true, doc comments are returned so orphan/inner docs are preserved verbatim.
+    /// When `include_doc` is false, doc comments are NOT counted as emitted.
     pub fn take_before(&mut self, line: usize, include_doc: bool) -> Vec<SourceComment> {
         let mut out = Vec::new();
         while let Some(c) = self.comments.get(self.next) {
+            if self.consumed[self.next] {
+                self.next += 1;
+                continue;
+            }
             if c.line >= line {
                 break;
             }
@@ -206,6 +266,10 @@ impl CommentCursor {
     pub fn take_trailing(&mut self, line: usize) -> Vec<SourceComment> {
         let mut out = Vec::new();
         while let Some(c) = self.comments.get(self.next) {
+            if self.consumed[self.next] {
+                self.next += 1;
+                continue;
+            }
             if c.line == line && !c.leading {
                 out.push(c.clone());
                 self.next += 1;
@@ -216,11 +280,11 @@ impl CommentCursor {
         out
     }
 
-    /// Drains all remaining comments at end of file.
+    /// Drains all remaining comments at end of file (including orphan doc comments).
     pub fn take_remaining(&mut self) -> Vec<SourceComment> {
         let mut out = Vec::new();
         while let Some(c) = self.comments.get(self.next) {
-            if !matches!(c.kind, CommentKind::OuterDoc | CommentKind::InnerDoc) {
+            if !self.consumed[self.next] {
                 out.push(c.clone());
             }
             self.next += 1;
@@ -297,7 +361,6 @@ fn skip_char_lit(bytes: &[u8], start: usize) -> usize {
         }
         return i.min(bytes.len());
     }
-    // Single UTF-8 scalar or closing quote
     if i < bytes.len() {
         let step = utf8_char_len(bytes[i]);
         i = (i + step).min(bytes.len());
@@ -321,7 +384,6 @@ fn skip_char_or_lifetime(bytes: &[u8], start: usize) -> Option<usize> {
     if i + step < bytes.len() && bytes[i + step] == b'\'' {
         return Some(i + step + 1);
     }
-    // Lifetime or loop label `'ident` — consume identifier so we don't confuse quotes.
     if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
         return Some(skip_ident(bytes, i));
     }

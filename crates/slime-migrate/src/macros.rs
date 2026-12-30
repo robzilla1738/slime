@@ -8,10 +8,11 @@ use syn::{Expr, File, Item, ItemMacro, Macro};
 const MAX_EXPAND_DEPTH: usize = 16;
 const MAX_EXPANDED_TOKENS: usize = 200_000;
 
-/// Collected crate-local `macro_rules!` definitions keyed by macro name.
+/// Collected `macro_rules!` definitions with `#[macro_export]` entries separated from file-local ones.
 #[derive(Clone, Debug, Default)]
 pub struct MacroTable {
-    rules: BTreeMap<String, Vec<MacroRule>>,
+    exported: BTreeMap<String, Vec<MacroRule>>,
+    local: BTreeMap<String, Vec<MacroRule>>,
 }
 
 #[derive(Clone, Debug)]
@@ -49,19 +50,34 @@ struct Bindings {
 }
 
 impl MacroTable {
-    /// Collects all `macro_rules!` items declared in `file`.
-    pub fn collect_from_file(&mut self, file: &File) {
-        self.collect_from_items(&file.items);
+    /// Collects only `#[macro_export] macro_rules!` items for safe cross-file sharing.
+    pub fn collect_exported_from_file(&mut self, file: &File) {
+        self.collect_from_items(&file.items, true);
     }
 
-    /// Collects all `macro_rules!` items from a slice of items, recursing into inline modules.
-    pub fn collect_from_items(&mut self, items: &[Item]) {
+    /// Collects all `macro_rules!` items declared in `file` into the active file-local table.
+    pub fn collect_from_file(&mut self, file: &File) {
+        self.collect_from_items(&file.items, false);
+    }
+
+    /// Returns a file-scoped clone containing crate-wide `#[macro_export]` macros plus `file`'s own definitions.
+    pub fn for_file(&self, file: &File) -> Self {
+        let mut scoped = Self {
+            exported: self.exported.clone(),
+            local: BTreeMap::new(),
+        };
+        scoped.collect_from_file(file);
+        scoped
+    }
+
+    /// Collects `macro_rules!` items from a slice of items, recursing into inline modules.
+    fn collect_from_items(&mut self, items: &[Item], exported_only: bool) {
         for item in items {
             match item {
-                Item::Macro(im) => self.register_item_macro(im),
+                Item::Macro(im) => self.register_item_macro(im, exported_only),
                 Item::Mod(m) => {
                     if let Some((_, sub)) = &m.content {
-                        self.collect_from_items(sub);
+                        self.collect_from_items(sub, exported_only);
                     }
                 }
                 _ => {}
@@ -69,22 +85,30 @@ impl MacroTable {
         }
     }
 
-    fn register_item_macro(&mut self, im: &ItemMacro) {
+    fn register_item_macro(&mut self, im: &ItemMacro, exported_only: bool) {
         let Some(name) = im.ident.as_ref() else {
             return;
         };
         if !im.mac.path.is_ident("macro_rules") {
             return;
         }
+        let is_exported = im.attrs.iter().any(|a| a.path().is_ident("macro_export"));
+        if exported_only && !is_exported {
+            return;
+        }
         let rules = parse_macro_rules(&im.mac.tokens);
         if !rules.is_empty() {
-            self.rules.insert(name.to_string(), rules);
+            if exported_only {
+                self.exported.insert(name.to_string(), rules);
+            } else {
+                self.local.insert(name.to_string(), rules);
+            }
         }
     }
 
-    /// Returns `true` if `name` has a collected declarative macro definition.
+    /// Returns `true` if `name` has a collected declarative macro definition in scope.
     pub fn contains(&self, name: &str) -> bool {
-        self.rules.contains_key(name)
+        self.local.contains_key(name) || self.exported.contains_key(name)
     }
 
     /// Expands a declarative macro invocation into a Rust `TokenStream`, if it matches a rule.
@@ -93,7 +117,7 @@ impl MacroTable {
             return None;
         }
         let name = mac.path.segments.last()?.ident.to_string();
-        let rules = self.rules.get(&name)?;
+        let rules = self.local.get(&name).or_else(|| self.exported.get(&name))?;
         let input: Vec<TokenTree> = mac.tokens.clone().into_iter().collect();
         for rule in rules {
             let mut bindings = Bindings::default();
@@ -108,9 +132,9 @@ impl MacroTable {
         None
     }
 
-    /// Expands top-level and impl-level declarative macro invocations into real Rust items.
+    /// Expands top-level, impl-level, statement-level, and expression-level declarative macro invocations.
     pub fn expand_file_items(&self, file: &mut File) -> usize {
-        if self.rules.is_empty() {
+        if self.local.is_empty() && self.exported.is_empty() {
             return 0;
         }
         let mut count = 0usize;
@@ -188,7 +212,42 @@ struct ExprMacroExpander<'a> {
     expanded: &'a mut usize,
 }
 
+struct StmtsWrapper(Vec<syn::Stmt>);
+
+impl syn::parse::Parse for StmtsWrapper {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let mut out = Vec::new();
+        while !input.is_empty() {
+            out.push(input.parse()?);
+        }
+        Ok(Self(out))
+    }
+}
+
 impl VisitMut for ExprMacroExpander<'_> {
+    fn visit_block_mut(&mut self, block: &mut syn::Block) {
+        let mut out = Vec::with_capacity(block.stmts.len());
+        for stmt in block.stmts.drain(..) {
+            if let syn::Stmt::Macro(sm) = &stmt {
+                if let Some(ts) = self.table.expand(&sm.mac, 0) {
+                    if let Ok(parsed) = syn::parse2::<StmtsWrapper>(ts.clone()) {
+                        *self.expanded += 1;
+                        out.extend(parsed.0);
+                        continue;
+                    }
+                    if let Ok(expr) = syn::parse2::<Expr>(ts) {
+                        *self.expanded += 1;
+                        out.push(syn::Stmt::Expr(expr, sm.semi_token));
+                        continue;
+                    }
+                }
+            }
+            out.push(stmt);
+        }
+        block.stmts = out;
+        visit_mut::visit_block_mut(self, block);
+    }
+
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
         if let Expr::Macro(em) = expr {
             if let Some(ts) = self.table.expand(&em.mac, 0) {
@@ -696,17 +755,29 @@ impl syn::parse::Parse for MacroArg {
     }
 }
 
+/// Result of lowering a Rust format string into Slime Edition 0.5 interpolation.
+#[derive(Clone, Debug)]
+pub struct FormattedString {
+    /// Rendered Slime string literal text.
+    pub text: String,
+    /// Review diagnostic codes triggered (e.g. `M_FORMAT_SPEC`, `M_FORMAT_DUP_ARG`).
+    pub flags: Vec<(&'static str, String)>,
+}
+
 /// Converts a Rust literal string + args into Slime Edition 0.5 interpolated string literal text.
 pub fn render_slime_format_string<F>(
     fmt: &str,
     pos_args: &[Expr],
     named_args: &[(String, Expr)],
     mut render_expr: F,
-) -> String
+) -> FormattedString
 where
     F: FnMut(&Expr) -> String,
 {
     let mut out = String::from("\"");
+    let mut flags = Vec::new();
+    let mut seen_pos = std::collections::BTreeSet::new();
+    let mut seen_named = std::collections::BTreeSet::new();
     let chars: Vec<char> = fmt.chars().collect();
     let mut i = 0usize;
     let mut next_pos = 0usize;
@@ -738,23 +809,45 @@ where
                 };
                 let expr_str = if name_part.is_empty() {
                     if let Some(expr) = pos_args.get(next_pos) {
+                        seen_pos.insert(next_pos);
                         next_pos += 1;
                         render_expr(expr)
                     } else {
                         String::new()
                     }
                 } else if let Ok(idx) = name_part.parse::<usize>() {
-                    pos_args.get(idx).map(&mut render_expr).unwrap_or_default()
+                    if let Some(expr) = pos_args.get(idx) {
+                        if !seen_pos.insert(idx) && !matches!(expr, Expr::Path(_) | Expr::Lit(_)) {
+                            flags.push((
+                                "M_FORMAT_DUP_ARG",
+                                format!("format arg `{{{idx}}}` repeated with non-trivial expression; bind to a `let` first"),
+                            ));
+                        }
+                        render_expr(expr)
+                    } else {
+                        String::new()
+                    }
                 } else if let Some((_, expr)) = named_args.iter().find(|(k, _)| k == name_part) {
+                    if !seen_named.insert(name_part.to_owned()) && !matches!(expr, Expr::Path(_) | Expr::Lit(_)) {
+                        flags.push((
+                            "M_FORMAT_DUP_ARG",
+                            format!("format arg `{{{name_part}}}` repeated with non-trivial expression; bind to a `let` first"),
+                        ));
+                    }
                     render_expr(expr)
                 } else {
                     crate::keywords::escape_ident(name_part)
                 };
                 let slime_spec = match spec_part {
-                    None | Some("?") | Some("#?") | Some("p") => "",
-                    Some(s) if s == "x" || s == "X" || s == "b" => s,
-                    Some(s) if s.starts_with('.') && s[1..].chars().all(|c| c.is_ascii_digit()) => s,
-                    Some(_) => "",
+                    None | Some("") => "",
+                    Some(s) if is_slime_fmt_spec(s) => s,
+                    Some(s) => {
+                        flags.push((
+                            "M_FORMAT_SPEC",
+                            format!("format specifier `:{s}` is not directly equivalent in Slime"),
+                        ));
+                        ""
+                    }
                 };
                 out.push('{');
                 out.push_str(&expr_str);
@@ -796,7 +889,34 @@ where
         }
     }
     out.push('"');
-    out
+    FormattedString { text: out, flags }
+}
+
+fn is_slime_fmt_spec(s: &str) -> bool {
+    let mut rest = s;
+    // Optional align/fill (`<`, `>`, `^`), optional `+`, optional `0`, optional width digits,
+    // optional `.precision`, optional radix `x`/`X`/`b`.
+    if let Some(after) = rest.strip_prefix(['<', '>', '^']) {
+        rest = after;
+    } else if rest.len() >= 2 && matches!(rest.as_bytes()[1], b'<' | b'>' | b'^') {
+        rest = &rest[2..];
+    }
+    if let Some(after) = rest.strip_prefix('+') {
+        rest = after;
+    }
+    if let Some(after) = rest.strip_prefix('0') {
+        rest = after;
+    }
+    let width_end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    rest = &rest[width_end..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let prec_end = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if prec_end == 0 {
+            return false;
+        }
+        rest = &after_dot[prec_end..];
+    }
+    matches!(rest, "" | "x" | "X" | "b")
 }
 
 /// Escapes a plain Rust string literal for Slime Edition 0.5 (`{` -> `{{`, `}` -> `}}`).

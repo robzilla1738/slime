@@ -2,7 +2,7 @@
 
 use quote::ToTokens;
 use syn::visit::{self, Visit};
-use syn::{Expr, ExprCall, ExprMethodCall, ExprUnary, ExprUnsafe, ItemExternCrate, ItemForeignMod, ItemImpl, ItemStatic, ItemTrait, UnOp};
+use syn::{ExprCall, ExprMethodCall, ExprUnary, ExprUnsafe, ItemExternCrate, ItemForeignMod, ItemImpl, ItemStatic, ItemTrait, UnOp};
 
 /// Machine-readable safety obligation derived from Rust `unsafe` or FFI code.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,16 +174,46 @@ pub fn obligations_for_foreign_mod(fm: &ItemForeignMod, counter: &mut usize) -> 
         .map(|n| n.value())
         .unwrap_or_else(|| "C".to_owned());
     for item in &fm.items {
-        if let syn::ForeignItem::Fn(f) = item {
-            *counter += 1;
-            out.push(SafetyObligation {
-                id: format!("ffi_{}", *counter),
-                kind: "ffi_call".to_owned(),
-                line: f.sig.fn_token.span.start().line,
-                owner: f.sig.ident.to_string(),
-                expr: format!("extern \"{abi}\" fn {}", f.sig.ident),
-                duty: "ensure C ABI layout, pointer validity, lifetime, and error contract match foreign symbol".to_owned(),
-            });
+        match item {
+            syn::ForeignItem::Fn(f) => {
+                *counter += 1;
+                out.push(SafetyObligation {
+                    id: format!("ffi_{}", *counter),
+                    kind: "ffi_call".to_owned(),
+                    line: f.sig.fn_token.span.start().line,
+                    owner: f.sig.ident.to_string(),
+                    expr: format!("extern \"{abi}\" fn {}", f.sig.ident),
+                    duty: "ensure C ABI layout, pointer validity, lifetime, and error contract match foreign symbol".to_owned(),
+                });
+            }
+            syn::ForeignItem::Static(st) => {
+                *counter += 1;
+                let mut_kw = if matches!(st.mutability, syn::StaticMutability::Mut(_)) {
+                    "mut "
+                } else {
+                    ""
+                };
+                out.push(SafetyObligation {
+                    id: format!("ffi_static_{}", *counter),
+                    kind: "static_mut".to_owned(),
+                    line: st.static_token.span.start().line,
+                    owner: st.ident.to_string(),
+                    expr: format!("extern \"{abi}\" static {mut_kw}{}", st.ident),
+                    duty: "foreign static must obey aliasing, initialization, and thread-safety invariants across FFI".to_owned(),
+                });
+            }
+            syn::ForeignItem::Type(ty) => {
+                *counter += 1;
+                out.push(SafetyObligation {
+                    id: format!("ffi_type_{}", *counter),
+                    kind: "ffi_call".to_owned(),
+                    line: ty.type_token.span.start().line,
+                    owner: ty.ident.to_string(),
+                    expr: format!("extern \"{abi}\" type {}", ty.ident),
+                    duty: "opaque foreign type must only be manipulated behind valid foreign pointers".to_owned(),
+                });
+            }
+            _ => {}
         }
     }
     out
@@ -265,6 +295,13 @@ impl<'ast> Visit<'ast> for UnsafeVisitor<'_> {
                 node.to_token_stream().to_string(),
                 "all bytes of the value must be fully initialized before reading",
             );
+        } else if is_ptr_free_fn(&callee) {
+            self.push(
+                "pointer_mem_op",
+                node.paren_token.span.open().start().line,
+                node.to_token_stream().to_string(),
+                "raw pointer read/write/copy/drop requires valid, aligned, properly initialized memory and non-overlap where mandated",
+            );
         }
         visit::visit_expr_call(self, node);
     }
@@ -272,9 +309,7 @@ impl<'ast> Visit<'ast> for UnsafeVisitor<'_> {
     fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
         let m = node.method.to_string();
         match m.as_str() {
-            "add" | "sub" | "offset" | "wrapping_add" | "wrapping_offset" | "byte_add" | "byte_sub"
-                if looks_like_ptr(&node.receiver) =>
-            {
+            "add" | "sub" | "offset" | "offset_from" | "wrapping_add" | "wrapping_offset" | "byte_add" | "byte_sub" => {
                 self.push(
                     "pointer_arithmetic",
                     node.method.span().start().line,
@@ -298,9 +333,9 @@ impl<'ast> Visit<'ast> for UnsafeVisitor<'_> {
                     "storage must be fully initialized before assume_init",
                 );
             }
-            "read" | "write" | "copy_to" | "copy_from" | "copy_from_nonoverlapping"
-                if looks_like_ptr(&node.receiver) =>
-            {
+            "read" | "read_volatile" | "read_unaligned" | "write" | "write_volatile"
+            | "write_unaligned" | "copy_to" | "copy_to_nonoverlapping" | "copy_from"
+            | "copy_from_nonoverlapping" | "replace" | "swap" => {
                 self.push(
                     "pointer_mem_op",
                     node.method.span().start().line,
@@ -336,7 +371,25 @@ impl<'ast> Visit<'ast> for UnsafeVisitor<'_> {
     }
 }
 
-fn looks_like_ptr(expr: &Expr) -> bool {
-    let s = expr.to_token_stream().to_string();
-    s.contains("ptr") || s.contains("as_ptr") || s.contains("as_mut_ptr") || s.contains("raw")
+fn is_ptr_free_fn(callee_no_ws: &str) -> bool {
+    let last = callee_no_ws.rsplit("::").next().unwrap_or(callee_no_ws);
+    if !matches!(
+        last,
+        "read"
+            | "write"
+            | "copy"
+            | "copy_nonoverlapping"
+            | "replace"
+            | "swap"
+            | "swap_nonoverlapping"
+            | "drop_in_place"
+            | "read_volatile"
+            | "write_volatile"
+            | "read_unaligned"
+            | "write_unaligned"
+            | "write_bytes"
+    ) {
+        return false;
+    }
+    callee_no_ws.contains("ptr::") || matches!(last, "copy_nonoverlapping" | "swap_nonoverlapping" | "drop_in_place" | "read_volatile" | "write_volatile" | "read_unaligned" | "write_unaligned" | "write_bytes")
 }
