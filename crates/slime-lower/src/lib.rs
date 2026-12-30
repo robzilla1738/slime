@@ -76,9 +76,18 @@ pub(crate) fn current_user_cap_io_mode() -> UserCapIoMode {
     USER_CAP_IO_MODE.with(std::cell::Cell::get)
 }
 
+#[derive(Clone, Default)]
+struct DeclaredResources {
+    default: Option<std::collections::BTreeSet<String>>,
+    by_file: Vec<(FileId, std::collections::BTreeSet<String>)>,
+}
+
 thread_local! {
-    static DECLARED_RESOURCES: std::cell::RefCell<Option<std::collections::BTreeSet<String>>> =
-        const { std::cell::RefCell::new(None) };
+    static DECLARED_RESOURCES: std::cell::RefCell<DeclaredResources> =
+        const { std::cell::RefCell::new(DeclaredResources {
+            default: None,
+            by_file: Vec::new(),
+        }) };
 }
 
 /// Runs `f` with the manifest-declared `resources` allowlist active for `comptime { ... }`
@@ -87,19 +96,39 @@ pub fn with_declared_resources<R>(
     resources: Option<std::collections::BTreeSet<String>>,
     f: impl FnOnce() -> R,
 ) -> R {
-    struct Guard(Option<std::collections::BTreeSet<String>>);
+    with_declared_resources_by_file(Vec::new(), resources, f)
+}
+
+/// Runs `f` with per-file (per-package) `resources` allowlists active for `comptime { ... }`
+/// evaluations, falling back to `default` for files without an explicit entry.
+pub fn with_declared_resources_by_file<R>(
+    by_file: Vec<(FileId, std::collections::BTreeSet<String>)>,
+    default: Option<std::collections::BTreeSet<String>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Guard(DeclaredResources);
     impl Drop for Guard {
         fn drop(&mut self) {
-            DECLARED_RESOURCES.with(|r| *r.borrow_mut() = self.0.take());
+            DECLARED_RESOURCES.with(|r| *r.borrow_mut() = std::mem::take(&mut self.0));
         }
     }
-    let prev = DECLARED_RESOURCES.with(|r| std::mem::replace(&mut *r.borrow_mut(), resources));
+    let next = DeclaredResources { default, by_file };
+    let prev = DECLARED_RESOURCES.with(|r| std::mem::replace(&mut *r.borrow_mut(), next));
     let _guard = Guard(prev);
     f()
 }
 
-pub(crate) fn current_declared_resources() -> Option<std::collections::BTreeSet<String>> {
-    DECLARED_RESOURCES.with(|r| r.borrow().clone())
+pub(crate) fn current_declared_resources_for(
+    file: FileId,
+) -> Option<std::collections::BTreeSet<String>> {
+    DECLARED_RESOURCES.with(|r| {
+        let g = r.borrow();
+        g.by_file
+            .iter()
+            .find(|(fid, _)| *fid == file)
+            .map(|(_, s)| s.clone())
+            .or_else(|| g.default.clone())
+    })
 }
 
 use slime_check::{CheckResult, PointerWidth};

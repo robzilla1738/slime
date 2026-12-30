@@ -8,14 +8,13 @@
 //!   target pointer width, argument bytes, and declared resource hashes),
 //! - bit-exact [`Value`] inspection and formatting (IEEE-754 float bit patterns preserved).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
 use slime_check::PointerWidth;
 use slime_diagnostics::{Diagnostic, FileId, Span as SrcSpan};
 use slime_mir::{
-    ConstValue, FuncId, Function, MirIntrinsic, Module, Operand, Place, Projection, Rvalue,
-    Statement, Terminator, Type,
+    ConstValue, FuncId, MirIntrinsic, Module, Operand, Rvalue, Statement, Terminator, Type,
 };
 use slime_vm::{ColumnData, NullCapabilities, TableInstance, Value, Vm, VmConfig, VmError};
 
@@ -84,8 +83,7 @@ pub struct ComptimeCacheStats {
 
 #[derive(Default)]
 struct EvalCache {
-    entries: HashMap<String, CachedEntry>,
-    order: VecDeque<String>,
+    entries: Vec<(String, CachedEntry)>,
     hits: u64,
     misses: u64,
 }
@@ -115,7 +113,6 @@ pub fn comptime_cache_stats() -> ComptimeCacheStats {
 pub fn clear_comptime_cache() {
     let mut guard = cache().lock().unwrap_or_else(|p| p.into_inner());
     guard.entries.clear();
-    guard.order.clear();
     guard.hits = 0;
     guard.misses = 0;
 }
@@ -125,23 +122,31 @@ pub use crate::comptime_layout::{compute_decl_layout, sha256_hex, DeclLayout, Fi
 /// Collects the transitive closure of reachable `FuncId`s starting from `entry`.
 #[inline(never)]
 pub fn reachable_funcs(module: &Module, entry: FuncId) -> Vec<FuncId> {
-    let mut seen = HashSet::new();
-    let mut queue = VecDeque::new();
-    seen.insert(entry);
-    queue.push_back(entry);
-    let mut out = Vec::new();
-    while let Some(fid) = queue.pop_front() {
-        out.push(fid);
+    let mut out = vec![entry];
+    let mut cursor = 0;
+    while cursor < out.len() {
+        let fid = out[cursor];
+        cursor += 1;
         let Some(func) = module.functions.get(fid.index()) else {
             continue;
         };
         let mut push = |target: FuncId| {
-            if seen.insert(target) {
-                queue.push_back(target);
+            if !out.contains(&target) {
+                out.push(target);
             }
         };
         if let Some(intr) = &func.intrinsic {
             match intr {
+                MirIntrinsic::FatPtrMake { vtable, .. } => {
+                    if let Some(vt) = module.vtables.get(vtable.index()) {
+                        for &m in &vt.methods {
+                            push(m);
+                        }
+                        if let Some(d) = vt.drop_fn {
+                            push(d);
+                        }
+                    }
+                }
                 MirIntrinsic::SharedDrop { drop_fn: Some(d), .. } => push(*d),
                 MirIntrinsic::LockWith { callback, .. } => push(*callback),
                 MirIntrinsic::TaskScopeRun { tasks, on_cancel } => {
@@ -302,9 +307,30 @@ pub fn verify_pure_closure(
                 )));
             }
         }
+        if func.blocks.is_empty() && func.intrinsic.is_none() && func.extern_c.is_none() {
+            return Err(Box::new(comptime_error(
+                format!("comptime function `{}` has no lowered body", func.name),
+                blame_span,
+                vec![format!("trace: {} -> {}", module.name, func.name)],
+            )));
+        }
         for block in &func.blocks {
             for stmt in &block.stmts {
                 match stmt {
+                    Statement::Assign { rvalue: Rvalue::ReadGlobal(gid), .. } => {
+                        if let Some(g) = module.globals.get(gid.index()) {
+                            if g.is_mut || g.is_param {
+                                return Err(Box::new(comptime_error(
+                                    format!(
+                                        "comptime evaluation forbids reading mutable or parameter global `{}` in `{}`",
+                                        g.name, func.name
+                                    ),
+                                    blame_span,
+                                    vec![format!("trace: {} -> {} -> {}", module.name, func.name, g.name)],
+                                )));
+                            }
+                        }
+                    }
                     Statement::CapabilityCall { cap, method, .. } => {
                         return Err(Box::new(comptime_error(
                             format!("comptime evaluation forbids capability effect `{cap}.{method}` in `{}`", func.name),
@@ -334,555 +360,7 @@ pub fn verify_pure_closure(
     Ok(reachable)
 }
 
-/// Computes a deterministic, span-independent SHA-256 cache key over the reachable
-/// pure closure of `entry`, target pointer width, and declared resource hashes.
-#[inline(never)]
-pub fn comptime_cache_key(
-    module: &Module,
-    entry: FuncId,
-    reachable: &[FuncId],
-    width: PointerWidth,
-    resource_hashes: &BTreeMap<String, String>,
-) -> String {
-    let mut h = Sha256::new();
-    h.update_str("slime-comptime-v1");
-    h.update_u64(u64::from(COMPTIME_EVAL_VERSION));
-    h.update_u64(match width {
-        PointerWidth::W32 => 32,
-        PointerWidth::W64 => 64,
-    });
-    // Canonicalize reachable functions by name so unrelated source ordering
-    // never disturbs the cache key.
-    let mut by_name: BTreeMap<&str, &Function> = BTreeMap::new();
-    for fid in reachable {
-        if let Some(f) = module.functions.get(fid.index()) {
-            by_name.insert(f.name.as_str(), f);
-        }
-    }
-    let sorted_funcs: Vec<&Function> = by_name.into_values().collect();
-    // Collect only structs/enums/table_types referenced by reachable functions so
-    // adding/removing/reordering unrelated declarations never alters the cache key.
-    let mut used_structs = BTreeMap::new();
-    let mut used_enums = BTreeMap::new();
-    let mut used_tables = BTreeMap::new();
-    let mut record_ty = |ty: &Type| {
-        fn walk(
-            t: &Type,
-            m: &Module,
-            ss: &mut BTreeMap<String, usize>,
-            es: &mut BTreeMap<String, usize>,
-            ts: &mut BTreeMap<String, usize>,
-        ) {
-            match t {
-                Type::Struct(id) => {
-                    if let Some(s) = m.structs.get(id.index()) {
-                        if ss.insert(s.name.clone(), id.index()).is_none() {
-                            for f in &s.fields {
-                                walk(&f.ty, m, ss, es, ts);
-                            }
-                        }
-                    }
-                }
-                Type::Enum(id) => {
-                    if let Some(e) = m.enums.get(id.index()) {
-                        if es.insert(e.name.clone(), id.index()).is_none() {
-                            for v in &e.variants {
-                                for p in &v.payload {
-                                    walk(p, m, ss, es, ts);
-                                }
-                            }
-                        }
-                    }
-                }
-                Type::Table(id) | Type::Columns(id) => {
-                    if let Some(tb) = m.table_types.get(id.index()) {
-                        let k = type_key_by_name(m, &tb.elem_ty);
-                        if ts.insert(k, id.index()).is_none() {
-                            walk(&tb.elem_ty, m, ss, es, ts);
-                        }
-                    }
-                }
-                Type::ColumnsView { elem_type, .. } => {
-                    if let Some(tb) = m.table_types.get(elem_type.index()) {
-                        let k = type_key_by_name(m, &tb.elem_ty);
-                        if ts.insert(k, elem_type.index()).is_none() {
-                            walk(&tb.elem_ty, m, ss, es, ts);
-                        }
-                    }
-                }
-                Type::Tuple(xs) => {
-                    for x in xs {
-                        walk(x, m, ss, es, ts);
-                    }
-                }
-                Type::Array(x, _) | Type::Ref { inner: x, .. } | Type::Slice { elem: x, .. } => {
-                    walk(x, m, ss, es, ts);
-                }
-                _ => {}
-            }
-        }
-        walk(ty, module, &mut used_structs, &mut used_enums, &mut used_tables);
-    };
-    for func in &sorted_funcs {
-        record_ty(&func.ret_ty);
-        for loc in &func.locals {
-            record_ty(&loc.ty);
-        }
-    }
-    h.update_u64(used_structs.len() as u64);
-    for (name, idx) in used_structs {
-        let s = &module.structs[idx];
-        h.update_str(&name);
-        h.update_u64(s.fields.len() as u64);
-        for f in &s.fields {
-            h.update_str(&f.name);
-            h.update_str(&type_key_by_name(module, &f.ty));
-        }
-    }
-    h.update_u64(used_enums.len() as u64);
-    for (name, idx) in used_enums {
-        let e = &module.enums[idx];
-        h.update_str(&name);
-        h.update_u64(e.variants.len() as u64);
-        for v in &e.variants {
-            h.update_str(&v.name);
-            h.update_u64(v.payload.len() as u64);
-            for p in &v.payload {
-                h.update_str(&type_key_by_name(module, p));
-            }
-        }
-    }
-    h.update_u64(used_tables.len() as u64);
-    for key in used_tables.keys() {
-        h.update_str(key);
-    }
-    let entry_name = module
-        .functions
-        .get(entry.index())
-        .map(|f| f.name.as_str())
-        .unwrap_or("");
-    h.update_str(entry_name);
-    h.update_u64(sorted_funcs.len() as u64);
-    for func in sorted_funcs {
-        hash_function_canonical(&mut h, module, func);
-    }
-    h.update_u64(resource_hashes.len() as u64);
-    for (path, digest) in resource_hashes {
-        h.update_str(path);
-        h.update_str(digest);
-    }
-    h.finish_hex()
-}
-
-#[inline(never)]
-fn type_key_by_name(module: &Module, ty: &Type) -> String {
-    match ty {
-        Type::Unit => "()".to_owned(),
-        Type::Bool => "b".to_owned(),
-        Type::I32 => "i32".to_owned(),
-        Type::I64 => "i64".to_owned(),
-        Type::U32 => "u32".to_owned(),
-        Type::U64 => "u64".to_owned(),
-        Type::F32 => "f32".to_owned(),
-        Type::F64 => "f64".to_owned(),
-        Type::Vec2 => "v2".to_owned(),
-        Type::Vec3 => "v3".to_owned(),
-        Type::Vec4 => "v4".to_owned(),
-        Type::Mat4 => "m4".to_owned(),
-        Type::Struct(id) => module
-            .structs
-            .get(id.index())
-            .map(|s| format!("S:{}", s.name))
-            .unwrap_or_else(|| format!("S#{}", id.index())),
-        Type::Enum(id) => module
-            .enums
-            .get(id.index())
-            .map(|e| format!("E:{}", e.name))
-            .unwrap_or_else(|| format!("E#{}", id.index())),
-        Type::Table(id) => module
-            .table_types
-            .get(id.index())
-            .map(|t| format!("T:{}", type_key_by_name(module, &t.elem_ty)))
-            .unwrap_or_else(|| format!("T#{}", id.index())),
-        Type::Columns(id) => module
-            .table_types
-            .get(id.index())
-            .map(|t| format!("C:{}", type_key_by_name(module, &t.elem_ty)))
-            .unwrap_or_else(|| format!("C#{}", id.index())),
-        Type::Tuple(xs) => format!(
-            "({})",
-            xs.iter()
-                .map(|x| type_key_by_name(module, x))
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        Type::Array(x, n) => format!("[{};{n}]", type_key_by_name(module, x)),
-        Type::Ref { mutable, inner } => {
-            format!("&{}{}", if *mutable { "m" } else { "" }, type_key_by_name(module, inner))
-        }
-        Type::Slice { mutable, elem } => {
-            format!("&{}[{}]", if *mutable { "m" } else { "" }, type_key_by_name(module, elem))
-        }
-        Type::Handle(id) => format!("H#{}", id.0),
-        Type::ColumnsView { mutable, elem_type, fields } => {
-            format!("CV{}{}:{}", if *mutable { "m" } else { "" }, elem_type.0, fields.len())
-        }
-        Type::Func(id) => format!("F#{}", id.0),
-    }
-}
-
-fn hash_pure_intrinsic(h: &mut Sha256, module: &Module, intr: Option<&MirIntrinsic>) {
-    let Some(intr) = intr else {
-        h.update_u64(0);
-        return;
-    };
-    let (tag, ty): (u64, Option<&Type>) = match intr {
-        MirIntrinsic::SharedNew { inner_ty, .. } => (1, Some(inner_ty)),
-        MirIntrinsic::SharedClone { .. } => (2, None),
-        MirIntrinsic::SharedGet { inner_ty, .. } => (3, Some(inner_ty)),
-        MirIntrinsic::SharedRefCount { .. } => (4, None),
-        MirIntrinsic::SharedDrop { inner_ty, .. } => (5, Some(inner_ty)),
-        MirIntrinsic::WeakDowngrade { .. } => (6, None),
-        MirIntrinsic::WeakClone { .. } => (7, None),
-        MirIntrinsic::WeakUpgrade { .. } => (8, None),
-        MirIntrinsic::WeakStrongCount { .. } => (9, None),
-        MirIntrinsic::WeakWeakCount { .. } => (10, None),
-        MirIntrinsic::WeakDrop { .. } => (11, None),
-        MirIntrinsic::FatPtrMake { data_ty, .. } => (12, Some(data_ty)),
-        MirIntrinsic::FatPtrCall { .. } => (13, None),
-        MirIntrinsic::FatPtrDrop { .. } => (14, None),
-        MirIntrinsic::FAsinF32 => (15, None),
-        MirIntrinsic::FAcosF32 => (16, None),
-        MirIntrinsic::FAsinF64 => (17, None),
-        MirIntrinsic::FAcosF64 => (18, None),
-        _ => (255, None),
-    };
-    h.update_u64(tag);
-    if let Some(t) = ty {
-        h.update_str(&type_key_by_name(module, t));
-    }
-}
-
-#[inline(never)]
-fn hash_function_canonical(h: &mut Sha256, module: &Module, func: &Function) {
-    h.update_str(&func.name);
-    h.update_str(&type_key_by_name(module, &func.ret_ty));
-    let nparams = func.param_count.min(func.locals.len());
-    h.update_u64(nparams as u64);
-    for p in &func.locals[..nparams] {
-        h.update_str(&type_key_by_name(module, &p.ty));
-    }
-    hash_pure_intrinsic(h, module, func.intrinsic.as_ref());
-    h.update_u64(func.blocks.len() as u64);
-    for block in &func.blocks {
-        h.update_u64(block.stmts.len() as u64);
-        for stmt in &block.stmts {
-            hash_stmt_canonical(h, module, stmt);
-        }
-        hash_term_canonical(h, module, &block.terminator);
-    }
-}
-
-#[inline(never)]
-fn hash_operand_canonical(h: &mut Sha256, module: &Module, op: &Operand) {
-    match op {
-        Operand::Copy(p) => {
-            h.update_u64(1);
-            hash_place(h, p);
-        }
-        Operand::Move(p) => {
-            h.update_u64(2);
-            hash_place(h, p);
-        }
-        Operand::FuncRef(fid) => {
-            h.update_u64(4);
-            let name = module
-                .functions
-                .get(fid.index())
-                .map(|f| f.name.as_str())
-                .unwrap_or("");
-            h.update_str(name);
-        }
-        Operand::Const(c) => {
-            h.update_u64(3);
-            match c {
-                ConstValue::Unit => h.update_u64(0),
-                ConstValue::Bool(b) => {
-                    h.update_u64(1);
-                    h.update_u64(u64::from(*b));
-                }
-                ConstValue::I32(v) => {
-                    h.update_u64(2);
-                    h.update(&v.to_le_bytes());
-                }
-                ConstValue::I64(v) => {
-                    h.update_u64(3);
-                    h.update(&v.to_le_bytes());
-                }
-                ConstValue::U32(v) => {
-                    h.update_u64(4);
-                    h.update(&v.to_le_bytes());
-                }
-                ConstValue::U64(v) => {
-                    h.update_u64(5);
-                    h.update(&v.to_le_bytes());
-                }
-                ConstValue::F32(v) => {
-                    h.update_u64(6);
-                    h.update(&v.to_bits().to_le_bytes());
-                }
-                ConstValue::F64(v) => {
-                    h.update_u64(7);
-                    h.update(&v.to_bits().to_le_bytes());
-                }
-                ConstValue::Vec2(vs) => {
-                    h.update_u64(8);
-                    for v in vs { h.update(&v.to_bits().to_le_bytes()); }
-                }
-                ConstValue::Vec3(vs) => {
-                    h.update_u64(9);
-                    for v in vs { h.update(&v.to_bits().to_le_bytes()); }
-                }
-                ConstValue::Vec4(vs) => {
-                    h.update_u64(10);
-                    for v in vs { h.update(&v.to_bits().to_le_bytes()); }
-                }
-                ConstValue::Mat4(vs) => {
-                    h.update_u64(11);
-                    for v in vs { h.update(&v.to_bits().to_le_bytes()); }
-                }
-            }
-        }
-    }
-}
-
-fn hash_place(h: &mut Sha256, place: &Place) {
-    h.update_u64(place.local.index() as u64);
-    h.update_u64(place.projections.len() as u64);
-    for p in &place.projections {
-        match p {
-            Projection::Field(i) => {
-                h.update_u64(1);
-                h.update_u64(u64::from(*i));
-            }
-            Projection::Index(loc) => {
-                h.update_u64(2);
-                h.update_u64(loc.index() as u64);
-            }
-            Projection::Downcast(v) => {
-                h.update_u64(3);
-                h.update_u64(u64::from(*v));
-            }
-            Projection::Deref => h.update_u64(4),
-        }
-    }
-}
-
-#[inline(never)]
-fn hash_rvalue_canonical(h: &mut Sha256, module: &Module, rv: &Rvalue) {
-    match rv {
-        Rvalue::Use(op) => {
-            h.update_u64(1);
-            hash_operand_canonical(h, module, op);
-        }
-        Rvalue::BinaryOp { op, lhs, rhs } => {
-            h.update_u64(2);
-            h.update_u64(*op as u64);
-            hash_operand_canonical(h, module, lhs);
-            hash_operand_canonical(h, module, rhs);
-        }
-        Rvalue::StaticBytes(bytes) => {
-            h.update_u64(3);
-            h.update_u64(bytes.len() as u64);
-            h.update(bytes);
-        }
-        Rvalue::Aggregate { kind, operands } => {
-            h.update_u64(4);
-            let k = match kind {
-                slime_mir::AggregateKind::Struct(id) => module
-                    .structs
-                    .get(id.index())
-                    .map(|s| format!("S:{}", s.name))
-                    .unwrap_or_else(|| format!("S#{}", id.index())),
-                slime_mir::AggregateKind::Enum { enum_id, variant } => module
-                    .enums
-                    .get(enum_id.index())
-                    .map(|e| format!("E:{}:{variant}", e.name))
-                    .unwrap_or_else(|| format!("E#{}:{variant}", enum_id.index())),
-                slime_mir::AggregateKind::Array(ty) => format!("A:{}", type_key_by_name(module, ty)),
-                slime_mir::AggregateKind::Tuple => "()".to_owned(),
-                slime_mir::AggregateKind::Vec2 => "v2".to_owned(),
-                slime_mir::AggregateKind::Vec3 => "v3".to_owned(),
-                slime_mir::AggregateKind::Vec4 => "v4".to_owned(),
-                slime_mir::AggregateKind::Mat4 => "m4".to_owned(),
-            };
-            h.update_str(&k);
-            h.update_u64(operands.len() as u64);
-            for op in operands {
-                hash_operand_canonical(h, module, op);
-            }
-        }
-        Rvalue::UnaryOp { op, operand } => {
-            h.update_u64(5);
-            h.update_u64(*op as u64);
-            hash_operand_canonical(h, module, operand);
-        }
-        Rvalue::Cast { kind, operand } => {
-            h.update_u64(6);
-            h.update_u64(*kind as u64);
-            hash_operand_canonical(h, module, operand);
-        }
-        Rvalue::Borrow { mutable, place } => {
-            h.update_u64(7 + u64::from(*mutable));
-            hash_place(h, place);
-        }
-        Rvalue::EnumTag(p) => {
-            h.update_u64(9);
-            hash_place(h, p);
-        }
-        Rvalue::Len(p) => {
-            h.update_u64(10);
-            hash_place(h, p);
-        }
-        Rvalue::Subslice { place, start, end, mutable } => {
-            h.update_u64(11 + u64::from(*mutable));
-            hash_place(h, place);
-            hash_operand_canonical(h, module, start);
-            hash_operand_canonical(h, module, end);
-        }
-        Rvalue::TableNew { table_id, capacity } => {
-            h.update_u64(13);
-            h.update_u64(u64::from(table_id.0));
-            hash_operand_canonical(h, module, capacity);
-        }
-        Rvalue::TableInsert { table, value } => {
-            h.update_u64(14);
-            hash_place(h, table);
-            hash_operand_canonical(h, module, value);
-        }
-        Rvalue::TableLen { table } => {
-            h.update_u64(15);
-            hash_place(h, table);
-        }
-        other => {
-            h.update_u64(255);
-            h.update_u64(hash_discriminant(&std::mem::discriminant(other)));
-        }
-    }
-}
-
-fn hash_discriminant<T: std::hash::Hash>(d: &T) -> u64 {
-    use std::hash::Hasher as _;
-    struct Fnv(u64);
-    impl std::hash::Hasher for Fnv {
-        fn finish(&self) -> u64 { self.0 }
-        fn write(&mut self, bytes: &[u8]) {
-            for &b in bytes {
-                self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x100000001b3);
-            }
-        }
-    }
-    let mut f = Fnv(0xcbf29ce484222325);
-    d.hash(&mut f);
-    f.finish()
-}
-
-#[inline(never)]
-fn hash_stmt_canonical(h: &mut Sha256, module: &Module, stmt: &Statement) {
-    match stmt {
-        Statement::Assign { place, rvalue, .. } => {
-            h.update_u64(1);
-            hash_place(h, place);
-            hash_rvalue_canonical(h, module, rvalue);
-        }
-        Statement::Assert { cond, code, .. } => {
-            h.update_u64(2);
-            hash_operand_canonical(h, module, cond);
-            h.update_u64(*code as u64);
-        }
-        Statement::Nop { .. } | Statement::StorageLive { .. } | Statement::StorageDead { .. } => {
-            h.update_u64(0);
-        }
-        Statement::TableSet { table, handle, value, .. } => {
-            h.update_u64(3);
-            hash_place(h, table);
-            hash_operand_canonical(h, module, handle);
-            hash_operand_canonical(h, module, value);
-        }
-        Statement::TableSetAt { table, dense_index, value, .. } => {
-            h.update_u64(4);
-            hash_place(h, table);
-            hash_operand_canonical(h, module, dense_index);
-            hash_operand_canonical(h, module, value);
-        }
-        Statement::TableReserve { table, additional, .. } => {
-            h.update_u64(5);
-            hash_place(h, table);
-            hash_operand_canonical(h, module, additional);
-        }
-        Statement::Swap { a, b, .. } => {
-            h.update_u64(6);
-            hash_place(h, a);
-            hash_place(h, b);
-        }
-        Statement::Drop { place, .. } => {
-            h.update_u64(7);
-            hash_place(h, place);
-        }
-        other => {
-            h.update_u64(255);
-            h.update_u64(hash_discriminant(&std::mem::discriminant(other)));
-        }
-    }
-}
-
-#[inline(never)]
-fn hash_term_canonical(h: &mut Sha256, module: &Module, term: &Terminator) {
-    match term {
-        Terminator::Goto(b) => {
-            h.update_u64(1);
-            h.update_u64(b.index() as u64);
-        }
-        Terminator::Branch { cond, then_block, else_block, .. } => {
-            h.update_u64(2);
-            hash_operand_canonical(h, module, cond);
-            h.update_u64(then_block.index() as u64);
-            h.update_u64(else_block.index() as u64);
-        }
-        Terminator::SwitchInt { discr, targets, otherwise, .. } => {
-            h.update_u64(3);
-            hash_operand_canonical(h, module, discr);
-            h.update_u64(targets.len() as u64);
-            for (val, b) in targets {
-                h.update_u64(*val);
-                h.update_u64(b.index() as u64);
-            }
-            h.update_u64(otherwise.index() as u64);
-        }
-        Terminator::Call { callee, args, dst, next, .. } => {
-            h.update_u64(4);
-            hash_operand_canonical(h, module, callee);
-            h.update_u64(args.len() as u64);
-            for a in args {
-                hash_operand_canonical(h, module, a);
-            }
-            h.update_u64(u64::from(dst.is_some()));
-            if let Some(d) = dst {
-                hash_place(h, d);
-            }
-            h.update_u64(next.index() as u64);
-        }
-        Terminator::Return { value, .. } => {
-            h.update_u64(5);
-            hash_operand_canonical(h, module, value);
-        }
-        Terminator::Trap { code, .. } => {
-            h.update_u64(6);
-            h.update_u64(*code as u64);
-        }
-        Terminator::Unreachable { .. } => h.update_u64(7),
-    }
-}
+pub use crate::comptime_layout::comptime_cache_key;
 
 /// Estimates retained heap/value bytes for enforcing [`ComptimeLimits::max_memory_bytes`].
 pub fn estimate_value_bytes(val: &Value) -> u64 {
@@ -965,8 +443,9 @@ pub fn eval_pure_mir(
         let mut guard = cache().lock().unwrap_or_else(|p| p.into_inner());
         let found = guard
             .entries
-            .get(&key)
-            .map(|hit| (hit.value.clone(), hit.steps, hit.memory_bytes));
+            .iter()
+            .find(|(k, _)| k == &key)
+            .map(|(_, hit)| (hit.value.clone(), hit.steps, hit.memory_bytes));
         if found.is_some() {
             guard.hits = guard.hits.saturating_add(1);
         } else {
@@ -994,12 +473,15 @@ pub fn eval_pure_mir(
             max_call_depth: limits.max_depth,
         },
     );
+    vm.set_max_memory_bytes(limits.max_memory_bytes);
     let mut caps = NullCapabilities;
     let res = vm.call_by_name_with_caps(entry_name, vec![], &mut caps, None);
     let steps = vm.steps;
     match res {
         Ok(value) => {
-            let mem = estimate_value_bytes(&value).saturating_add(vm.alloc_count.saturating_mul(64));
+            let mem = vm
+                .reserved_bytes()
+                .max(estimate_value_bytes(&value).saturating_add(vm.alloc_count.saturating_mul(64)));
             if mem > limits.max_memory_bytes {
                 let mut trace = trace_prefix.to_vec();
                 trace.push(format!(
@@ -1018,19 +500,16 @@ pub fn eval_pure_mir(
             {
                 let mut guard = cache().lock().unwrap_or_else(|p| p.into_inner());
                 if guard.entries.len() >= MAX_CACHE_ENTRIES {
-                    if let Some(old) = guard.order.pop_front() {
-                        guard.entries.remove(&old);
-                    }
+                    guard.entries.remove(0);
                 }
-                guard.order.push_back(key.clone());
-                guard.entries.insert(
+                guard.entries.push((
                     key.clone(),
                     CachedEntry {
                         value: value.clone(),
                         steps,
                         memory_bytes: mem,
                     },
-                );
+                ));
             }
             Ok((
                 value,
@@ -1059,6 +538,12 @@ pub fn eval_pure_mir(
                 }
             }
             let msg = match err {
+                VmError::Trap { code: slime_mir::TrapCode::OutOfMemory, message, .. } => {
+                    format!(
+                        "comptime evaluation exceeded memory budget ({} B limit): {message} (steps={steps})",
+                        limits.max_memory_bytes
+                    )
+                }
                 VmError::Trap { message, code, .. } => {
                     format!("comptime evaluation trapped ({code:?}): {message} (steps={steps})")
                 }
@@ -1324,6 +809,8 @@ pub fn collect_declared_resource_hashes_from_source(
                     walk_expr(target, out);
                     walk_expr(value, out);
                 }
+                StmtKind::Defer { body } | StmtKind::ErrDefer { body } => walk_expr(body, out),
+                StmtKind::Item(it) => walk_item(it, out),
                 _ => {}
             }
         }
@@ -1331,80 +818,94 @@ pub fn collect_declared_resource_hashes_from_source(
             walk_expr(tail, out);
         }
     }
-    if !source.contains("embed(") {
+    fn walk_item(item: &slime_syntax::ast::Item, out: &mut Vec<(String, SrcSpan)>) {
+        match &item.kind {
+            ItemKind::Fn(f) => {
+                if let Some(b) = &f.body {
+                    walk_block(b, out);
+                }
+            }
+            ItemKind::Impl(imp) => {
+                for sub in &imp.items {
+                    walk_item(sub, out);
+                }
+            }
+            ItemKind::Trait(tr) => {
+                for sub in &tr.items {
+                    walk_item(sub, out);
+                }
+            }
+            ItemKind::Const(c) => {
+                if let Some(v) = &c.value {
+                    walk_expr(v, out);
+                }
+            }
+            ItemKind::Test(t) => walk_block(&t.body, out),
+            _ => {}
+        }
+    }
+    if !source.contains("embed") {
         return Ok(BTreeMap::new());
     }
     let parsed = slime_syntax::parse_with_edition(FileId(0), source, slime_syntax::Edition::V05);
     let mut found = Vec::new();
     for item in &parsed.module.items {
-        match &item.kind {
-            ItemKind::Fn(f) => {
-                if let Some(b) = &f.body {
-                    walk_block(b, &mut found);
-                }
-            }
-            ItemKind::Impl(imp) => {
-                for sub in &imp.items {
-                    if let ItemKind::Fn(f) = &sub.kind {
-                        if let Some(b) = &f.body {
-                            walk_block(b, &mut found);
-                        }
-                    }
-                }
-            }
-            ItemKind::Const(c) => {
-                if let Some(v) = &c.value {
-                    walk_expr(v, &mut found);
-                }
-            }
-            _ => {}
-        }
-    }
-    fn norm_res(raw: &str) -> String {
-        let s = raw.replace('\\', "/");
-        s.strip_prefix("./").unwrap_or(&s).to_owned()
+        walk_item(item, &mut found);
     }
     let mut hashes = BTreeMap::new();
     for (raw, span) in found {
-        let normalized = norm_res(&raw);
-        if let Some(allowed) = declared_resources {
-            let norm_allowed: HashSet<String> =
-                allowed.iter().map(|p| norm_res(p)).collect();
-            if !norm_allowed.contains(&normalized) {
-                return Err(vec![comptime_error(
-                    format!(
-                        "comptime read of `{normalized}` is not listed in `slime.toml` `resources`"
-                    ),
-                    span,
-                    vec!["no ambient filesystem access allowed in comptime".to_owned()],
-                )]);
-            }
-        } else {
-            return Err(vec![comptime_error(
-                format!(
-                    "comptime read of `{normalized}` requires declaring it in `slime.toml` `resources`"
-                ),
-                span,
-                vec!["no ambient filesystem access allowed in comptime".to_owned()],
-            )]);
-        }
-        let path = slime_check::validate_embed_path(&raw, embed_root).map_err(|e| {
-            vec![comptime_error(
-                format!("invalid comptime resource `{normalized}`: {e}"),
-                span,
-                vec![],
-            )]
-        })?;
-        let bytes = std::fs::read(&path).map_err(|e| {
-            vec![comptime_error(
-                format!("cannot read comptime resource `{normalized}`: {e}"),
-                span,
-                vec![],
-            )]
-        })?;
-        hashes.insert(normalized, sha256_hex(&bytes));
+        let (norm, digest) =
+            read_declared_resource(&raw, span, embed_root, declared_resources)
+                .map_err(|d| vec![*d])?;
+        hashes.insert(norm, digest);
     }
     Ok(hashes)
+}
+
+pub(crate) fn norm_resource_path(raw: &str) -> String {
+    let s = raw.replace('\\', "/");
+    s.strip_prefix("./").unwrap_or(&s).to_owned()
+}
+
+#[inline(never)]
+pub(crate) fn read_declared_resource(
+    raw: &str,
+    span: SrcSpan,
+    embed_root: Option<&std::path::Path>,
+    declared_resources: Option<&std::collections::BTreeSet<String>>,
+) -> Result<(String, String), Box<Diagnostic>> {
+    let normalized = norm_resource_path(raw);
+    let allowed = declared_resources
+        .is_some_and(|set| set.iter().any(|p| norm_resource_path(p) == normalized));
+    if !allowed {
+        let msg = if declared_resources.is_some() {
+            format!("comptime read of `{normalized}` is not listed in `slime.toml` `resources`")
+        } else {
+            format!(
+                "comptime read of `{normalized}` requires declaring it in `slime.toml` `resources`"
+            )
+        };
+        return Err(Box::new(comptime_error(
+            msg,
+            span,
+            vec!["no ambient filesystem access allowed in comptime".to_owned()],
+        )));
+    }
+    let path = slime_check::validate_embed_path(raw, embed_root).map_err(|e| {
+        Box::new(comptime_error(
+            format!("invalid comptime resource `{normalized}`: {e}"),
+            span,
+            vec![],
+        ))
+    })?;
+    let bytes = std::fs::read(&path).map_err(|e| {
+        Box::new(comptime_error(
+            format!("cannot read comptime resource `{normalized}`: {e}"),
+            span,
+            vec![],
+        ))
+    })?;
+    Ok((normalized, sha256_hex(&bytes)))
 }
 
 /// Formats a pure [`Value`] back into exact Slime literal source text (preserving IEEE-754

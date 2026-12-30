@@ -894,3 +894,315 @@ pub fn run_templates() -> i32 {
     assert_eq!(v, Value::U32(15));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn round2_embed_whitespace_and_test_defer_bypasses_blocked() {
+    let dir = std::env::temp_dir().join(format!("slime_l08_r2_ws_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(dir.join("secret.txt"), "top-secret-data").expect("write");
+    let cases = [
+        "pub fn f() -> usize { embed (\"secret.txt\").len() }",
+        "pub fn f() -> usize { embed\t(\"secret.txt\").len() }",
+        "pub fn f() -> usize { defer { let _ = embed (\"secret.txt\").len() }\n 0usize }",
+        "pub fn f() -> usize { 0usize }\ntest \"t\" { let _ = embed (\"secret.txt\").len() }",
+    ];
+    for (i, src) in cases.iter().enumerate() {
+        let errs = eval_source_fn(src, "f", PointerWidth::W64, Some(&dir), None, ComptimeLimits::default())
+            .expect_err(&format!("case #{i} must be rejected"));
+        assert!(
+            errs.iter().any(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0313") && d.message.contains("slime.toml")),
+            "case #{i} gave unexpected diags: {errs:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn round2_cache_key_exhaustive_rvalue_and_table_order_invariant() {
+    use std::collections::BTreeMap;
+    use slime_lower::comptime_eval::{comptime_cache_key, reachable_funcs};
+    use slime_mir::{
+        AggregateKind, ConstValue, Function, Operand, Place, Rvalue, Statement, Terminator, Type,
+    };
+
+    // Distinct TableGetAt indices must yield distinct cache keys.
+    let make_get_at = |idx: u32| {
+        let mut m = slime_mir::Module::new("m");
+        let et = m.add_table_type("i32", Type::I32);
+        let tid = m.add_table("t", et);
+        let mut f = Function::new("f", Type::I32, slime_mir::Span::synthetic());
+        let b = f.add_block();
+        f.entry_block = b;
+        let tbl = f.add_local("t", Type::Table(et), true, slime_mir::Span::synthetic());
+        let out = f.add_local("o", Type::I32, false, slime_mir::Span::synthetic());
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(tbl),
+            rvalue: Rvalue::TableNew {
+                table_id: tid,
+                capacity: Operand::Const(ConstValue::U32(4)),
+            },
+            span: slime_mir::Span::synthetic(),
+        });
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::TableGetAt {
+                table: Place::local(tbl),
+                dense_index: Operand::Const(ConstValue::U32(idx)),
+            },
+            span: slime_mir::Span::synthetic(),
+        });
+        f.block_mut(b).set_term(Terminator::Return {
+            value: Operand::Move(Place::local(out)),
+            span: slime_mir::Span::synthetic(),
+        });
+        let fid = m.add_function(f);
+        let reach = reachable_funcs(&m, fid);
+        comptime_cache_key(&m, fid, &reach, PointerWidth::W64, &BTreeMap::new())
+    };
+    assert_ne!(make_get_at(0), make_get_at(1), "TableGetAt(0) vs TableGetAt(1) must not collide");
+
+    // Distinct ColumnsProject field lists must yield distinct cache keys.
+    let make_proj = |fields: Vec<u32>| {
+        let mut m = slime_mir::Module::new("m");
+        let sid = m.add_struct(slime_mir::StructDef {
+            id: slime_mir::StructId(0),
+            name: "Pair".into(),
+            fields: vec![
+                slime_mir::FieldDef {
+                    name: "a".into(),
+                    ty: Type::I32,
+                    span: slime_mir::Span::synthetic(),
+                    default_value: None,
+                },
+                slime_mir::FieldDef {
+                    name: "b".into(),
+                    ty: Type::I32,
+                    span: slime_mir::Span::synthetic(),
+                    default_value: None,
+                },
+            ],
+            is_copy: true,
+            is_world: false,
+            span: slime_mir::Span::synthetic(),
+        });
+        let et = m.add_table_type("Pair", Type::Struct(sid));
+        let mut f = Function::new("f", Type::Unit, slime_mir::Span::synthetic());
+        let b = f.add_block();
+        f.entry_block = b;
+        let cols = f.add_local("c", Type::Columns(et), true, slime_mir::Span::synthetic());
+        let view = f.add_local(
+            "v",
+            Type::ColumnsView { mutable: false, elem_type: et, fields: fields.clone() },
+            false,
+            slime_mir::Span::synthetic(),
+        );
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(cols),
+            rvalue: Rvalue::ColumnsNew {
+                elem_type: et,
+                capacity: Operand::Const(ConstValue::U32(0)),
+            },
+            span: slime_mir::Span::synthetic(),
+        });
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(view),
+            rvalue: Rvalue::ColumnsProject { columns: Place::local(cols), fields, mutable: false },
+            span: slime_mir::Span::synthetic(),
+        });
+        f.block_mut(b).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::Unit),
+            span: slime_mir::Span::synthetic(),
+        });
+        let fid = m.add_function(f);
+        let reach = reachable_funcs(&m, fid);
+        comptime_cache_key(&m, fid, &reach, PointerWidth::W64, &BTreeMap::new())
+    };
+    assert_ne!(make_proj(vec![0]), make_proj(vec![1]));
+
+    // Adding unrelated table declarations before `Alpha` must not change `make()`'s key.
+    let base_src = r#"
+struct Alpha { x: i32 }
+pub fn make() -> usize {
+    let mut v = Vec.new()
+    v.push(Alpha { x: 1i32 })
+    v.len()
+}
+"#;
+    let shifted_src = r#"
+struct UnrelatedTableHolder { v: Vec<f64>, w: Vec<bool>, s: String }
+struct Alpha { x: i32 }
+pub fn make() -> usize {
+    let mut v = Vec.new()
+    v.push(Alpha { x: 1i32 })
+    v.len()
+}
+"#;
+    let key_for = |src: &str| {
+        let (h, c) = compile_source_for_target_with_edition(src, PointerWidth::W64, Edition::V05)
+            .expect("compile");
+        let m = lower_to_mir_with_profile("k", &h, &c, BuildProfile::Dev).expect("mir");
+        let fid = slime_mir::FuncId(m.functions.iter().position(|f| f.name == "make").expect("make fn") as u32);
+        let reach = reachable_funcs(&m, fid);
+        let _ = AggregateKind::Tuple;
+        comptime_cache_key(&m, fid, &reach, PointerWidth::W64, &BTreeMap::new())
+    };
+    assert_eq!(
+        key_for(base_src),
+        key_for(shifted_src),
+        "unrelated table declarations must not shift cache key"
+    );
+}
+
+#[test]
+fn round2_hygiene_preserves_string_literals_and_whitespace_derive_detection() {
+    use slime_lower::expand::source_may_use_custom_derives;
+    assert!(source_may_use_custom_derives("@derive (MyCustom)\nstruct S {}"));
+    assert!(source_may_use_custom_derives("derive\nfn foo(info: TypeInfo) -> Items { items_new() }"));
+
+    let src = r#"
+@derive_fn
+fn lit_gen(info: TypeInfo) -> Items {
+    let mut out = items_new()
+    let mut body = Vec.new()
+    body.push(String.from("let __slime_hyg__acc__ = String.from(\"__slime_hyg__acc__\")"))
+    body.push(String.from("let s = __slime_hyg__acc__"))
+    body.push(String.from("if s == String.from(\"__slime_hyg__acc__\") {{ 11i32 }} else {{ 1i32 }}"))
+    out.items.push(item_fn("lit_check", true, Vec.new(), "i32", body, ""))
+    out
+}
+
+@derive (lit_gen)
+struct Marker {
+    @custom_tag
+    v: i32,
+}
+
+pub fn run() -> i32 {
+    lit_check()
+}
+"#;
+    let expanded = expand_source(
+        src,
+        PointerWidth::W64,
+        Edition::V05,
+        None,
+        None,
+        ComptimeLimits::default(),
+    )
+    .expect("expand");
+    assert!(!expanded.source.contains("\"{__slime_hyg__acc__}\"") && expanded.source.contains("\"__slime_hyg__acc__\""));
+    let (h, c) = compile_source_for_target_with_edition(&expanded.source, PointerWidth::W64, Edition::V05)
+        .expect("compile");
+    let m = lower_to_mir_with_profile("hyg", &h, &c, BuildProfile::Dev).expect("mir");
+    let mut vm = Vm::new(&m);
+    assert_eq!(vm.call_by_name("run", vec![]).expect("vm"), Value::I32(11));
+
+    // Custom field attrs are preserved in FieldInfo.attrs.
+    let attr_src = r#"
+@derive_fn
+fn attr_gen(info: TypeInfo) -> Items {
+    let mut out = items_new()
+    let has_tag = info.fields[0usize].attrs.len()
+    let mut body = Vec.new()
+    body.push(String.from("{has_tag}usize"))
+    out.items.push(item_fn("tag_count", true, Vec.new(), "usize", body, ""))
+    out
+}
+
+@derive(attr_gen)
+struct Tagged {
+    @custom_tag
+    x: i32,
+}
+"#;
+    let exp_attr = expand_source(
+        attr_src,
+        PointerWidth::W64,
+        Edition::V05,
+        None,
+        None,
+        ComptimeLimits::default(),
+    )
+    .expect("expand attr_gen");
+    let (ha, ca) = compile_source_for_target_with_edition(&exp_attr.source, PointerWidth::W64, Edition::V05)
+        .expect("compile attr_gen");
+    let ma = lower_to_mir_with_profile("attrs", &ha, &ca, BuildProfile::Dev).expect("mir");
+    let mut vma = Vm::new(&ma);
+    assert_eq!(vma.call_by_name("tag_count", vec![]).expect("vm"), Value::U64(1));
+}
+
+#[test]
+fn round2_memory_budget_enforced_on_with_capacity() {
+    let src = r#"
+pub fn f() -> usize {
+    let v: Vec<u64> = Vec.with_capacity(4_000_000usize)
+    v.len()
+}
+"#;
+    let errs = eval_source_fn(src, "f", PointerWidth::W64, None, None, ComptimeLimits::default())
+        .expect_err("32 MiB reservation must exceed 16 MiB comptime budget");
+    assert!(
+        errs.iter().any(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0313")
+            && d.message.contains("memory budget")),
+        "expected E0313 memory budget error, got: {errs:?}"
+    );
+}
+
+#[test]
+fn round2_dyn_trait_purity_and_evaluation_no_panic() {
+    let pure_src = r#"
+trait Calc {
+    fn apply(self, x: i32) -> i32;
+}
+struct Double {}
+impl Calc for Double {
+    fn apply(self, x: i32) -> i32 { x * 2i32 }
+}
+fn run_calc(c: dyn Calc, x: i32) -> i32 {
+    c.apply(x)
+}
+pub fn main() -> i32 {
+    comptime {
+        let d = Double {}
+        run_calc(d, 21i32)
+    }
+}
+"#;
+    let (hp, cp) = compile_source_for_target_with_edition(pure_src, PointerWidth::W64, Edition::V05)
+        .expect("pure dyn trait should check");
+    let mp = lower_to_mir_with_profile("dyn_pure", &hp, &cp, BuildProfile::Dev)
+        .expect("pure dyn trait must evaluate without panic");
+    let mut vm = Vm::new(&mp);
+    assert_eq!(vm.call_by_name("main", vec![]).expect("vm"), Value::I32(42));
+
+    let effect_src = r#"
+trait Doer {
+    fn run(self) -> i32;
+}
+struct Noisy {}
+impl Doer for Noisy {
+    fn run(self) -> i32 {
+        println("ESCAPED_PRINT")
+        1i32
+    }
+}
+fn call_doer(d: dyn Doer) -> i32 {
+    d.run()
+}
+pub fn main() -> i32 {
+    comptime {
+        let n = Noisy {}
+        call_doer(n)
+    }
+}
+"#;
+    let (he, ce) = compile_source_for_target_with_edition(effect_src, PointerWidth::W64, Edition::V05)
+        .expect("effectful dyn trait type checks before comptime eval");
+    let errs = lower_to_mir_with_profile("dyn_effect", &he, &ce, BuildProfile::Dev)
+        .expect_err("effectful dyn trait inside comptime must be rejected with E0313");
+    assert!(
+        errs.iter().any(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0313")),
+        "expected E0313 for effectful dyn trait, got: {errs:?}"
+    );
+}

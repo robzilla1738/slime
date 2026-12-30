@@ -249,3 +249,52 @@ pub fn computed() -> i32 {
     let mut vm = Vm::new(&mir);
     assert_eq!(vm.call_by_name("computed", vec![]).expect("vm"), Value::I32(14));
 }
+
+#[test]
+fn round2_method_call_embed_enforces_declared_resources() {
+    let dir = std::env::temp_dir().join(format!("slime_l08_r2_meth_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(dir.join("secret.txt"), "hidden-bytes").expect("write");
+    let src = r#"
+struct Reader {}
+impl Reader {
+    fn read_secret(self) -> usize {
+        embed("secret.txt").len()
+    }
+}
+pub fn main() -> usize {
+    comptime {
+        let r = Reader {}
+        r.read_secret()
+    }
+}
+"#;
+    let parsed = parse_with_edition(FileId(0), src, Edition::V05);
+    let hir = lower_module_for_target(ModuleId(0), &parsed.module, PointerWidth::W64);
+    let check = slime_check::check_module_tracking_calls(
+        &hir,
+        PointerWidth::W64,
+        Edition::V05,
+        Some(dir.clone()),
+        false,
+        None,
+    );
+    assert!(!check.diagnostics.has_errors(), "{:?}", check.diagnostics);
+    let errs = with_declared_resources(None, || {
+        slime_lower::lower_to_mir_with_embed_root(
+            "l08_meth",
+            &hir,
+            &check,
+            BuildProfile::Dev,
+            Some(dir.clone()),
+        )
+    })
+    .expect_err("method call invoking undeclared embed must fail with E0313");
+    assert!(
+        errs.iter().any(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0313")
+            && d.message.contains("slime.toml")),
+        "unexpected diags: {errs:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

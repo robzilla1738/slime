@@ -29,17 +29,8 @@ impl MirLowerCtx<'_> {
         let checked_ty = slime_check::ty::subst_ty(&checked_ty, &self.type_args);
         let mir_ty = self.lower_checked_ty(&checked_ty);
 
-        // Reject runtime local captures and collect declared resource hashes from reachable embeds.
-        let mut resource_hashes = std::collections::BTreeMap::new();
-        let mut seen_fns = std::collections::HashSet::new();
-        let declared = crate::current_declared_resources();
-        if let Err(diag) = self.validate_comptime_block_hir(
-            body,
-            &bc.locals,
-            declared.as_ref(),
-            &mut resource_hashes,
-            &mut seen_fns,
-        ) {
+        // Reject runtime local captures before lowering the comptime block.
+        if let Err(diag) = self.validate_comptime_block_hir(body, &bc.locals) {
             self.diagnostics.push(*diag);
             return Operand::Const(ConstValue::Unit);
         }
@@ -58,7 +49,10 @@ impl MirLowerCtx<'_> {
 
         let prev_diags = self.diagnostics.len();
         let ret_op = self.lower_block_with_root(&mut sub_bc, body, None, true);
-        if self.diagnostics.len() > prev_diags {
+        let has_non_embed_diag = self.diagnostics[prev_diags..]
+            .iter()
+            .any(|d| d.code.as_ref().map(|c| c.as_str()) != Some("E0333"));
+        if has_non_embed_diag {
             self.comptime_trace.pop();
             self.comptime_depth -= 1;
             return Operand::Const(ConstValue::Unit);
@@ -70,14 +64,20 @@ impl MirLowerCtx<'_> {
             });
         }
 
-        // Ensure forward-declared pure callees have MIR bodies before VM evaluation.
-        let mut ensured = std::collections::HashSet::new();
+        // Ensure forward-declared pure callees (including vtable targets) have MIR bodies.
+        let mut ensured: Vec<FuncId> = Vec::new();
         loop {
             let probe_id = self.module.add_function(sub_bc.func);
             let missing: Vec<(DefId, FuncId)> =
                 crate::comptime_eval::reachable_funcs(&self.module, probe_id)
                     .into_iter()
-                    .filter(|&fid| fid != probe_id && ensured.insert(fid))
+                    .filter(|&fid| {
+                        if fid == probe_id || ensured.contains(&fid) {
+                            return false;
+                        }
+                        ensured.push(fid);
+                        true
+                    })
                     .filter(|&fid| {
                         self.module.functions.get(fid.index()).is_some_and(|f| {
                             f.blocks.is_empty() && f.intrinsic.is_none() && f.extern_c.is_none()
@@ -105,7 +105,23 @@ impl MirLowerCtx<'_> {
             self.comptime_fuel_used = saved_fuel;
         }
 
-        self.module.add_function(sub_bc.func);
+        let probe_id = self.module.add_function(sub_bc.func);
+        let reachable = crate::comptime_eval::reachable_funcs(&self.module, probe_id);
+        let mut resource_hashes = std::collections::BTreeMap::new();
+        if let Err(diag) = self.validate_reachable_embeds(&reachable, &mut resource_hashes) {
+            self.diagnostics.truncate(prev_diags);
+            self.module.functions.pop();
+            self.comptime_trace.pop();
+            self.comptime_depth -= 1;
+            self.diagnostics.push(*diag);
+            return Operand::Const(ConstValue::Unit);
+        }
+        if self.diagnostics.len() > prev_diags {
+            self.module.functions.pop();
+            self.comptime_trace.pop();
+            self.comptime_depth -= 1;
+            return Operand::Const(ConstValue::Unit);
+        }
         let eval_res = crate::comptime_eval::eval_pure_mir(
             &self.module,
             &synth_name,
@@ -173,79 +189,69 @@ impl MirLowerCtx<'_> {
     }
 
     #[inline(never)]
+    fn validate_reachable_embeds(
+        &self,
+        reachable: &[FuncId],
+        resource_hashes: &mut std::collections::BTreeMap<String, String>,
+    ) -> Result<(), Box<Diagnostic>> {
+        for &fid in reachable {
+            let Some(func) = self.module.functions.get(fid.index()) else {
+                continue;
+            };
+            for block in &func.blocks {
+                for stmt in &block.stmts {
+                    let Some((raw, arg_span)) = self.embed_sites.get(&stmt.span()) else {
+                        continue;
+                    };
+                    let declared = crate::current_declared_resources_for(arg_span.file);
+                    let root = self
+                        .hir
+                        .source_roots
+                        .get(&arg_span.file)
+                        .or(self.embed_root.as_ref())
+                        .map(std::path::PathBuf::as_path);
+                    let (norm, digest) = crate::comptime_eval::read_declared_resource(
+                        raw,
+                        *arg_span,
+                        root,
+                        declared.as_ref(),
+                    )?;
+                    resource_hashes.insert(norm, digest);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
     fn validate_comptime_block_hir(
         &self,
         block: &HirBlock,
         outer_locals: &HashMap<HirLocalId, LocalId>,
-        declared_resources: Option<&std::collections::BTreeSet<String>>,
-        resource_hashes: &mut std::collections::BTreeMap<String, String>,
-        seen_fns: &mut std::collections::HashSet<DefId>,
     ) -> Result<(), Box<Diagnostic>> {
         for stmt in &block.stmts {
             match &stmt.kind {
                 HirStmtKind::Let { init, else_branch, .. } => {
-                    self.validate_comptime_expr_hir(
-                        init,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
+                    self.validate_comptime_expr_hir(init, outer_locals)?;
                     if let Some(eb) = else_branch {
-                        self.validate_comptime_block_hir(
-                            eb,
-                            outer_locals,
-                            declared_resources,
-                            resource_hashes,
-                            seen_fns,
-                        )?;
+                        self.validate_comptime_block_hir(eb, outer_locals)?;
                     }
                 }
                 HirStmtKind::Assign { target, value, .. } => {
-                    self.validate_comptime_expr_hir(
-                        target,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
-                    self.validate_comptime_expr_hir(
-                        value,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
+                    self.validate_comptime_expr_hir(target, outer_locals)?;
+                    self.validate_comptime_expr_hir(value, outer_locals)?;
                 }
                 HirStmtKind::Expr { expr, .. } => {
-                    self.validate_comptime_expr_hir(
-                        expr,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
+                    self.validate_comptime_expr_hir(expr, outer_locals)?;
                 }
                 HirStmtKind::Defer { body } | HirStmtKind::ErrDefer { body } => {
-                    self.validate_comptime_expr_hir(
-                        body,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
+                    self.validate_comptime_expr_hir(body, outer_locals)?;
                 }
                 HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
             }
         }
         if let Some(tail) = &block.tail {
-            self.validate_comptime_expr_hir(
-                tail,
-                outer_locals,
-                declared_resources,
-                resource_hashes,
-                seen_fns,
-            )?;
+            self.validate_comptime_expr_hir(tail, outer_locals)?;
         }
         Ok(())
     }
@@ -255,14 +261,7 @@ impl MirLowerCtx<'_> {
         &self,
         expr: &HirExpr,
         outer_locals: &HashMap<HirLocalId, LocalId>,
-        declared_resources: Option<&std::collections::BTreeSet<String>>,
-        resource_hashes: &mut std::collections::BTreeMap<String, String>,
-        seen_fns: &mut std::collections::HashSet<DefId>,
     ) -> Result<(), Box<Diagnostic>> {
-        fn norm_res(raw: &str) -> String {
-            let s = raw.replace('\\', "/");
-            s.strip_prefix("./").unwrap_or(&s).to_owned()
-        }
         match &expr.kind {
             HirExprKind::Path { res: Resolution::Local(lid), segments, .. } => {
                 if outer_locals.contains_key(lid) && !self.comptime_bindings.contains_key(lid) {
@@ -274,252 +273,55 @@ impl MirLowerCtx<'_> {
                     )));
                 }
             }
-            HirExprKind::Path { res: Resolution::Def(did), .. } => {
-                if seen_fns.insert(*did) {
-                    if let Some(f) = self.hir.fns.get(did) {
-                        if let Some(fb) = &f.body {
-                            let empty = HashMap::new();
-                            self.validate_comptime_block_hir(
-                                fb,
-                                &empty,
-                                declared_resources,
-                                resource_hashes,
-                                seen_fns,
-                            )?;
-                        }
-                    }
-                }
-            }
             HirExprKind::Call { callee, args, .. } => {
-                if matches!(
-                    &callee.kind,
-                    HirExprKind::Path { res: Resolution::Builtin(BuiltinSym::FnEmbed), .. }
-                ) {
-                    if let Some(arg) = args.first() {
-                        if let HirExprKind::Literal(
-                            Literal::String(raw) | Literal::RawString { value: raw, .. },
-                        ) = &arg.value.kind
-                        {
-                            let normalized = norm_res(raw);
-                            let allowed = declared_resources.is_some_and(|set| {
-                                set.iter().any(|p| norm_res(p) == normalized)
-                            });
-                            if !allowed {
-                                let msg = if declared_resources.is_some() {
-                                    format!(
-                                        "comptime read of `{normalized}` is not listed in `slime.toml` `resources`"
-                                    )
-                                } else {
-                                    format!(
-                                        "comptime read of `{normalized}` requires declaring it in `slime.toml` `resources`"
-                                    )
-        };
-                                return Err(Box::new(crate::comptime_eval::comptime_error(
-                                    msg,
-                                    arg.span,
-                                    vec!["no ambient filesystem access allowed in comptime".to_owned()],
-                                )));
-                            }
-                            let root = self
-                                .hir
-                                .source_roots
-                                .get(&arg.span.file)
-                                .or(self.embed_root.as_ref())
-                                .map(std::path::PathBuf::as_path);
-                            let path = slime_check::validate_embed_path(raw, root).map_err(|e| {
-                                Box::new(crate::comptime_eval::comptime_error(
-                                    format!("invalid comptime resource `{normalized}`: {e}"),
-                                    arg.span,
-                                    vec![],
-                                ))
-                            })?;
-                            let bytes = std::fs::read(&path).map_err(|e| {
-                                Box::new(crate::comptime_eval::comptime_error(
-                                    format!("cannot read comptime resource `{normalized}`: {e}"),
-                                    arg.span,
-                                    vec![],
-                                ))
-                            })?;
-                            resource_hashes.insert(
-                                normalized,
-                                crate::comptime_eval::sha256_hex(&bytes),
-                            );
-                        }
-                    }
-                }
-                self.validate_comptime_expr_hir(
-                    callee,
-                    outer_locals,
-                    declared_resources,
-                    resource_hashes,
-                    seen_fns,
-                )?;
+                self.validate_comptime_expr_hir(callee, outer_locals)?;
                 for a in args {
-                    self.validate_comptime_expr_hir(
-                        &a.value,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
+                    self.validate_comptime_expr_hir(&a.value, outer_locals)?;
                 }
             }
             HirExprKind::MethodCall { base, args, .. } => {
-                self.validate_comptime_expr_hir(
-                    base,
-                    outer_locals,
-                    declared_resources,
-                    resource_hashes,
-                    seen_fns,
-                )?;
+                self.validate_comptime_expr_hir(base, outer_locals)?;
                 for a in args {
-                    self.validate_comptime_expr_hir(
-                        &a.value,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
+                    self.validate_comptime_expr_hir(&a.value, outer_locals)?;
                 }
             }
-            HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => {
-                self.validate_comptime_block_hir(
-                    b,
-                    outer_locals,
-                    declared_resources,
-                    resource_hashes,
-                    seen_fns,
-                )?;
-            }
-            HirExprKind::ComptimeFor { body: b, .. } => {
-                self.validate_comptime_block_hir(
-                    b,
-                    outer_locals,
-                    declared_resources,
-                    resource_hashes,
-                    seen_fns,
-                )?;
+            HirExprKind::Block(b)
+            | HirExprKind::Loop { body: b, .. }
+            | HirExprKind::ComptimeFor { body: b, .. } => {
+                self.validate_comptime_block_hir(b, outer_locals)?;
             }
             HirExprKind::If { cond, then_branch, else_branch, .. } => {
-                self.validate_comptime_expr_hir(
-                    cond,
-                    outer_locals,
-                    declared_resources,
-                    resource_hashes,
-                    seen_fns,
-                )?;
-                self.validate_comptime_block_hir(
-                    then_branch,
-                    outer_locals,
-                    declared_resources,
-                    resource_hashes,
-                    seen_fns,
-                )?;
+                self.validate_comptime_expr_hir(cond, outer_locals)?;
+                self.validate_comptime_block_hir(then_branch, outer_locals)?;
                 if let Some(eb) = else_branch {
-                    self.validate_comptime_expr_hir(
-                        eb,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
+                    self.validate_comptime_expr_hir(eb, outer_locals)?;
                 }
             }
-            HirExprKind::While { cond, body, .. } => {
-                self.validate_comptime_expr_hir(
-                    cond,
-                    outer_locals,
-                    declared_resources,
-                    resource_hashes,
-                    seen_fns,
-                )?;
-                self.validate_comptime_block_hir(
-                    body,
-                    outer_locals,
-                    declared_resources,
-                    resource_hashes,
-                    seen_fns,
-                )?;
-            }
-            HirExprKind::For { iter, body, .. } => {
-                self.validate_comptime_expr_hir(
-                    iter,
-                    outer_locals,
-                    declared_resources,
-                    resource_hashes,
-                    seen_fns,
-                )?;
-                self.validate_comptime_block_hir(
-                    body,
-                    outer_locals,
-                    declared_resources,
-                    resource_hashes,
-                    seen_fns,
-                )?;
+            HirExprKind::While { cond, body, .. } | HirExprKind::For { iter: cond, body, .. } => {
+                self.validate_comptime_expr_hir(cond, outer_locals)?;
+                self.validate_comptime_block_hir(body, outer_locals)?;
             }
             HirExprKind::Match { scrutinee, arms } => {
-                self.validate_comptime_expr_hir(
-                    scrutinee,
-                    outer_locals,
-                    declared_resources,
-                    resource_hashes,
-                    seen_fns,
-                )?;
+                self.validate_comptime_expr_hir(scrutinee, outer_locals)?;
                 for arm in arms {
                     if let Some(g) = &arm.guard {
-                        self.validate_comptime_expr_hir(
-                            g,
-                            outer_locals,
-                            declared_resources,
-                            resource_hashes,
-                            seen_fns,
-                        )?;
+                        self.validate_comptime_expr_hir(g, outer_locals)?;
                     }
-                    self.validate_comptime_expr_hir(
-                        &arm.body,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
+                    self.validate_comptime_expr_hir(&arm.body, outer_locals)?;
                 }
             }
             HirExprKind::Binary { lhs, rhs, .. }
             | HirExprKind::Index { base: lhs, index: rhs }
             | HirExprKind::ArrayRepeat { value: lhs, count: rhs, .. } => {
-                self.validate_comptime_expr_hir(
-                    lhs,
-                    outer_locals,
-                    declared_resources,
-                    resource_hashes,
-                    seen_fns,
-                )?;
-                self.validate_comptime_expr_hir(
-                    rhs,
-                    outer_locals,
-                    declared_resources,
-                    resource_hashes,
-                    seen_fns,
-                )?;
+                self.validate_comptime_expr_hir(lhs, outer_locals)?;
+                self.validate_comptime_expr_hir(rhs, outer_locals)?;
             }
             HirExprKind::Range { start, end, .. } => {
                 if let Some(s) = start {
-                    self.validate_comptime_expr_hir(
-                        s,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
+                    self.validate_comptime_expr_hir(s, outer_locals)?;
                 }
                 if let Some(e) = end {
-                    self.validate_comptime_expr_hir(
-                        e,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
+                    self.validate_comptime_expr_hir(e, outer_locals)?;
                 }
             }
             HirExprKind::Unary { expr: inner, .. }
@@ -527,132 +329,53 @@ impl MirLowerCtx<'_> {
             | HirExprKind::FieldProject { base: inner, .. }
             | HirExprKind::TypeApply { expr: inner, .. }
             | HirExprKind::Try(inner)
-            | HirExprKind::Closure { body: inner, .. } => {
-                self.validate_comptime_expr_hir(
-                    inner,
-                    outer_locals,
-                    declared_resources,
-                    resource_hashes,
-                    seen_fns,
-                )?;
+            | HirExprKind::Closure { body: inner, .. }
+            | HirExprKind::Return(Some(inner))
+            | HirExprKind::Break { value: Some(inner), .. } => {
+                self.validate_comptime_expr_hir(inner, outer_locals)?;
             }
             HirExprKind::Array(xs) | HirExprKind::Tuple(xs) => {
                 for x in xs {
-                    self.validate_comptime_expr_hir(
-                        x,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
+                    self.validate_comptime_expr_hir(x, outer_locals)?;
                 }
             }
             HirExprKind::MapLit(entries) => {
                 for (k, v) in entries {
-                    self.validate_comptime_expr_hir(
-                        k,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
-                    self.validate_comptime_expr_hir(
-                        v,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
+                    self.validate_comptime_expr_hir(k, outer_locals)?;
+                    self.validate_comptime_expr_hir(v, outer_locals)?;
                 }
             }
             HirExprKind::StructLit { fields, rest, .. } => {
                 for (_, v, _) in fields {
-                    self.validate_comptime_expr_hir(
-                        v,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
+                    self.validate_comptime_expr_hir(v, outer_locals)?;
                 }
                 if let Some(r) = rest {
-                    self.validate_comptime_expr_hir(
-                        r,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
+                    self.validate_comptime_expr_hir(r, outer_locals)?;
                 }
             }
             HirExprKind::EnumShorthand { args: Some(args), .. } => {
                 for a in args {
-                    self.validate_comptime_expr_hir(
-                        &a.value,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
+                    self.validate_comptime_expr_hir(&a.value, outer_locals)?;
                 }
             }
-            HirExprKind::Return(Some(e)) | HirExprKind::Break { value: Some(e), .. } => {
-                self.validate_comptime_expr_hir(
-                    e,
-                    outer_locals,
-                    declared_resources,
-                    resource_hashes,
-                    seen_fns,
-                )?;
-            }
             HirExprKind::Assert { cond, message } => {
-                self.validate_comptime_expr_hir(
-                    cond,
-                    outer_locals,
-                    declared_resources,
-                    resource_hashes,
-                    seen_fns,
-                )?;
+                self.validate_comptime_expr_hir(cond, outer_locals)?;
                 if let Some(m) = message {
-                    self.validate_comptime_expr_hir(
-                        m,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
+                    self.validate_comptime_expr_hir(m, outer_locals)?;
                 }
             }
             HirExprKind::FormatString { parts } => {
                 for p in parts {
                     if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
-                        self.validate_comptime_expr_hir(
-                            inner,
-                            outer_locals,
-                            declared_resources,
-                            resource_hashes,
-                            seen_fns,
-                        )?;
+                        self.validate_comptime_expr_hir(inner, outer_locals)?;
                     }
                 }
             }
             HirExprKind::Provide { providers, body } => {
                 for p in providers {
-                    self.validate_comptime_expr_hir(
-                        p,
-                        outer_locals,
-                        declared_resources,
-                        resource_hashes,
-                        seen_fns,
-                    )?;
+                    self.validate_comptime_expr_hir(p, outer_locals)?;
                 }
-                self.validate_comptime_block_hir(
-                    body,
-                    outer_locals,
-                    declared_resources,
-                    resource_hashes,
-                    seen_fns,
-                )?;
+                self.validate_comptime_block_hir(body, outer_locals)?;
             }
             _ => {}
         }

@@ -84,9 +84,9 @@ impl Sha256 {
         self.update(&v.to_le_bytes());
     }
 
-    /// Finalizes the digest and returns lowercase hex.
+    /// Finalizes the digest and returns raw 32-byte SHA-256 output.
     #[inline(never)]
-    pub fn finish_hex(mut self) -> String {
+    pub fn finish_bytes(mut self) -> [u8; 32] {
         let bit_len = self.total_len.wrapping_mul(8);
         self.update(&[0x80]);
         let zeros = [0u8; 64];
@@ -95,13 +95,22 @@ impl Sha256 {
         }
         self.update(&zeros[..56 - self.buf_len]);
         self.update(&bit_len.to_be_bytes());
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    /// Finalizes the digest and returns lowercase hex.
+    #[inline(never)]
+    pub fn finish_hex(self) -> String {
         const HEX: &[u8; 16] = b"0123456789abcdef";
+        let bytes = self.finish_bytes();
         let mut out = String::with_capacity(64);
-        for word in self.state {
-            for b in word.to_be_bytes() {
-                out.push(HEX[(b >> 4) as usize] as char);
-                out.push(HEX[(b & 0x0f) as usize] as char);
-            }
+        for b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
         }
         out
     }
@@ -334,4 +343,824 @@ pub fn compute_decl_layout(
         }
     }
     out
+}
+
+use std::collections::BTreeMap;
+use slime_mir::{
+    ConstValue, FuncId, Function, MirIntrinsic, Module, Operand, Place, Projection, Rvalue,
+    Statement, Terminator, Type,
+};
+use crate::comptime_eval::COMPTIME_EVAL_VERSION;
+
+/// Computes a deterministic, span-independent SHA-256 cache key over the reachable
+/// pure closure of `entry`, target pointer width, and declared resource hashes.
+#[inline(never)]
+pub fn comptime_cache_key(
+    module: &Module,
+    entry: FuncId,
+    reachable: &[FuncId],
+    width: PointerWidth,
+    resource_hashes: &BTreeMap<String, String>,
+) -> String {
+    let mut h = Sha256::new();
+    h.update_str("slime-comptime-v1");
+    h.update_u64(u64::from(COMPTIME_EVAL_VERSION));
+    h.update_u64(match width {
+        PointerWidth::W32 => 32,
+        PointerWidth::W64 => 64,
+    });
+    // Canonicalize reachable functions by name so unrelated source ordering
+    // never disturbs the cache key.
+    let mut sorted_funcs: Vec<&Function> = reachable
+        .iter()
+        .filter_map(|fid| module.functions.get(fid.index()))
+        .collect();
+    let mut i = 1;
+    while i < sorted_funcs.len() {
+        let mut j = i;
+        while j > 0 && sorted_funcs[j - 1].name > sorted_funcs[j].name {
+            sorted_funcs.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+    let mut dedup_funcs: Vec<&Function> = Vec::with_capacity(sorted_funcs.len());
+    for f in sorted_funcs {
+        if dedup_funcs.last().is_some_and(|p| p.name == f.name) {
+            *dedup_funcs.last_mut().expect("last") = f;
+        } else {
+            dedup_funcs.push(f);
+        }
+    }
+    let sorted_funcs = dedup_funcs;
+    // Collect only structs/enums/table_types referenced by reachable functions so
+    // adding/removing/reordering unrelated declarations never alters the cache key.
+    let mut used_structs: Vec<(&str, usize)> = Vec::new();
+    let mut used_enums: Vec<(&str, usize)> = Vec::new();
+    let mut used_tables: Vec<[u8; 32]> = Vec::new();
+    let mut record_ty = |ty: &Type| {
+        fn walk<'a>(
+            t: &Type,
+            m: &'a Module,
+            ss: &mut Vec<(&'a str, usize)>,
+            es: &mut Vec<(&'a str, usize)>,
+            ts: &mut Vec<[u8; 32]>,
+        ) {
+            match t {
+                Type::Struct(id) => {
+                    if let Some(s) = m.structs.get(id.index()) {
+                        if !ss.iter().any(|(n, _)| *n == s.name) {
+                            ss.push((s.name.as_str(), id.index()));
+                            for f in &s.fields {
+                                walk(&f.ty, m, ss, es, ts);
+                            }
+                        }
+                    }
+                }
+                Type::Enum(id) => {
+                    if let Some(e) = m.enums.get(id.index()) {
+                        if !es.iter().any(|(n, _)| *n == e.name) {
+                            es.push((e.name.as_str(), id.index()));
+                            for v in &e.variants {
+                                for p in &v.payload {
+                                    walk(p, m, ss, es, ts);
+                                }
+                            }
+                        }
+                    }
+                }
+                Type::Table(id) | Type::Columns(id) => {
+                    if let Some(tb) = m.table_types.get(id.index()) {
+                        let mut th = Sha256::new();
+                        hash_type_key(&mut th, m, &tb.elem_ty);
+                        let d = th.finish_bytes();
+                        if !ts.contains(&d) {
+                            ts.push(d);
+                            walk(&tb.elem_ty, m, ss, es, ts);
+                        }
+                    }
+                }
+                Type::ColumnsView { elem_type, .. } => {
+                    if let Some(tb) = m.table_types.get(elem_type.index()) {
+                        let mut th = Sha256::new();
+                        hash_type_key(&mut th, m, &tb.elem_ty);
+                        let d = th.finish_bytes();
+                        if !ts.contains(&d) {
+                            ts.push(d);
+                            walk(&tb.elem_ty, m, ss, es, ts);
+                        }
+                    }
+                }
+                Type::Tuple(xs) => {
+                    for x in xs {
+                        walk(x, m, ss, es, ts);
+                    }
+                }
+                Type::Array(x, _) | Type::Ref { inner: x, .. } | Type::Slice { elem: x, .. } => {
+                    walk(x, m, ss, es, ts);
+                }
+                _ => {}
+            }
+        }
+        walk(ty, module, &mut used_structs, &mut used_enums, &mut used_tables);
+    };
+    for func in &sorted_funcs {
+        record_ty(&func.ret_ty);
+        for loc in &func.locals {
+            record_ty(&loc.ty);
+        }
+    }
+    let mut i = 1;
+    while i < used_structs.len() {
+        let mut j = i;
+        while j > 0 && used_structs[j - 1].0 > used_structs[j].0 {
+            used_structs.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+    let mut i = 1;
+    while i < used_enums.len() {
+        let mut j = i;
+        while j > 0 && used_enums[j - 1].0 > used_enums[j].0 {
+            used_enums.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+    let mut i = 1;
+    while i < used_tables.len() {
+        let mut j = i;
+        while j > 0 && used_tables[j - 1] > used_tables[j] {
+            used_tables.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+    h.update_u64(used_structs.len() as u64);
+    for (name, idx) in used_structs {
+        let s = &module.structs[idx];
+        h.update_str(name);
+        h.update_u64(s.fields.len() as u64);
+        for f in &s.fields {
+            h.update_str(&f.name);
+            hash_type_key(&mut h, module, &f.ty);
+        }
+    }
+    h.update_u64(used_enums.len() as u64);
+    for (name, idx) in used_enums {
+        let e = &module.enums[idx];
+        h.update_str(name);
+        h.update_u64(e.variants.len() as u64);
+        for v in &e.variants {
+            h.update_str(&v.name);
+            h.update_u64(v.payload.len() as u64);
+            for p in &v.payload {
+                hash_type_key(&mut h, module, p);
+            }
+        }
+    }
+    h.update_u64(used_tables.len() as u64);
+    for digest in used_tables {
+        h.update(&digest);
+    }
+    let entry_name = module
+        .functions
+        .get(entry.index())
+        .map(|f| f.name.as_str())
+        .unwrap_or("");
+    h.update_str(entry_name);
+    h.update_u64(sorted_funcs.len() as u64);
+    for func in sorted_funcs {
+        hash_function_canonical(&mut h, module, func);
+    }
+    h.update_u64(resource_hashes.len() as u64);
+    for (path, digest) in resource_hashes {
+        h.update_str(path);
+        h.update_str(digest);
+    }
+    h.finish_hex()
+}
+
+#[inline(never)]
+fn hash_type_key(h: &mut Sha256, module: &Module, ty: &Type) {
+    match ty {
+        Type::Unit => h.update_u64(1),
+        Type::Bool => h.update_u64(2),
+        Type::I32 => h.update_u64(3),
+        Type::I64 => h.update_u64(4),
+        Type::U32 => h.update_u64(5),
+        Type::U64 => h.update_u64(6),
+        Type::F32 => h.update_u64(7),
+        Type::F64 => h.update_u64(8),
+        Type::Vec2 => h.update_u64(9),
+        Type::Vec3 => h.update_u64(10),
+        Type::Vec4 => h.update_u64(11),
+        Type::Mat4 => h.update_u64(12),
+        Type::Struct(id) => {
+            h.update_u64(13);
+            if let Some(s) = module.structs.get(id.index()) {
+                h.update_str(&s.name);
+            } else {
+                h.update_u64(u64::from(id.0));
+            }
+        }
+        Type::Enum(id) => {
+            h.update_u64(14);
+            hash_enum_key(h, module, *id);
+        }
+        Type::Table(id) => {
+            h.update_u64(15);
+            hash_table_elem_key(h, module, *id);
+        }
+        Type::Columns(id) => {
+            h.update_u64(16);
+            hash_table_elem_key(h, module, *id);
+        }
+        Type::Tuple(xs) => {
+            h.update_u64(17);
+            h.update_u64(xs.len() as u64);
+            for x in xs {
+                hash_type_key(h, module, x);
+            }
+        }
+        Type::Array(x, n) => {
+            h.update_u64(18);
+            h.update_u64(*n as u64);
+            hash_type_key(h, module, x);
+        }
+        Type::Ref { mutable, inner } => {
+            h.update_u64(19 + u64::from(*mutable));
+            hash_type_key(h, module, inner);
+        }
+        Type::Slice { mutable, elem } => {
+            h.update_u64(21 + u64::from(*mutable));
+            hash_type_key(h, module, elem);
+        }
+        Type::Handle(id) => {
+            h.update_u64(23);
+            hash_table_key(h, module, *id);
+        }
+        Type::ColumnsView { mutable, elem_type, fields } => {
+            h.update_u64(24 + u64::from(*mutable));
+            hash_table_elem_key(h, module, *elem_type);
+            h.update_u64(fields.len() as u64);
+            for &f in fields {
+                h.update_u64(u64::from(f));
+            }
+        }
+        Type::Func(id) => {
+            h.update_u64(26);
+            h.update_u64(u64::from(id.0));
+        }
+    }
+}
+
+fn hash_pure_intrinsic(h: &mut Sha256, module: &Module, intr: Option<&MirIntrinsic>) {
+    let Some(intr) = intr else {
+        h.update_u64(0);
+        return;
+    };
+    let (tag, ty): (u64, Option<&Type>) = match intr {
+        MirIntrinsic::SharedNew { inner_ty, .. } => (1, Some(inner_ty)),
+        MirIntrinsic::SharedClone { .. } => (2, None),
+        MirIntrinsic::SharedGet { inner_ty, .. } => (3, Some(inner_ty)),
+        MirIntrinsic::SharedRefCount { .. } => (4, None),
+        MirIntrinsic::SharedDrop { inner_ty, .. } => (5, Some(inner_ty)),
+        MirIntrinsic::WeakDowngrade { .. } => (6, None),
+        MirIntrinsic::WeakClone { .. } => (7, None),
+        MirIntrinsic::WeakUpgrade { .. } => (8, None),
+        MirIntrinsic::WeakStrongCount { .. } => (9, None),
+        MirIntrinsic::WeakWeakCount { .. } => (10, None),
+        MirIntrinsic::WeakDrop { .. } => (11, None),
+        MirIntrinsic::FatPtrMake { data_ty, vtable, .. } => {
+            h.update_u64(12);
+            hash_type_key(h, module, data_ty);
+            if let Some(vt) = module.vtables.get(vtable.index()) {
+                hash_type_key(h, module, &vt.concrete_ty);
+                hash_opt_fn_name(h, module, vt.drop_fn);
+                h.update_u64(vt.methods.len() as u64);
+                for &m in &vt.methods {
+                    hash_fn_name(h, module, m);
+                }
+            }
+            return;
+        }
+        MirIntrinsic::FatPtrCall { .. } => (13, None),
+        MirIntrinsic::FatPtrDrop { .. } => (14, None),
+        MirIntrinsic::FAsinF32 => (15, None),
+        MirIntrinsic::FAcosF32 => (16, None),
+        MirIntrinsic::FAsinF64 => (17, None),
+        MirIntrinsic::FAcosF64 => (18, None),
+        _ => (255, None),
+    };
+    h.update_u64(tag);
+    if let Some(t) = ty {
+        hash_type_key(h, module, t);
+    }
+}
+
+#[inline(never)]
+fn hash_function_canonical(h: &mut Sha256, module: &Module, func: &Function) {
+    h.update_str(&func.name);
+    hash_type_key(h, module, &func.ret_ty);
+    let nparams = func.param_count.min(func.locals.len());
+    h.update_u64(nparams as u64);
+    for p in &func.locals[..nparams] {
+        hash_type_key(h, module, &p.ty);
+    }
+    hash_pure_intrinsic(h, module, func.intrinsic.as_ref());
+    h.update_u64(func.blocks.len() as u64);
+    for block in &func.blocks {
+        h.update_u64(block.stmts.len() as u64);
+        for stmt in &block.stmts {
+            hash_stmt_canonical(h, module, stmt);
+        }
+        hash_term_canonical(h, module, &block.terminator);
+    }
+}
+
+#[inline(never)]
+fn hash_operand_canonical(h: &mut Sha256, module: &Module, op: &Operand) {
+    match op {
+        Operand::Copy(p) => {
+            h.update_u64(1);
+            hash_place(h, p);
+        }
+        Operand::Move(p) => {
+            h.update_u64(2);
+            hash_place(h, p);
+        }
+        Operand::FuncRef(fid) => {
+            h.update_u64(4);
+            let name = module
+                .functions
+                .get(fid.index())
+                .map(|f| f.name.as_str())
+                .unwrap_or("");
+            h.update_str(name);
+        }
+        Operand::Const(c) => {
+            h.update_u64(3);
+            match c {
+                ConstValue::Unit => h.update_u64(0),
+                ConstValue::Bool(b) => {
+                    h.update_u64(1);
+                    h.update_u64(u64::from(*b));
+                }
+                ConstValue::I32(v) => {
+                    h.update_u64(2);
+                    h.update(&v.to_le_bytes());
+                }
+                ConstValue::I64(v) => {
+                    h.update_u64(3);
+                    h.update(&v.to_le_bytes());
+                }
+                ConstValue::U32(v) => {
+                    h.update_u64(4);
+                    h.update(&v.to_le_bytes());
+                }
+                ConstValue::U64(v) => {
+                    h.update_u64(5);
+                    h.update(&v.to_le_bytes());
+                }
+                ConstValue::F32(v) => {
+                    h.update_u64(6);
+                    h.update(&v.to_bits().to_le_bytes());
+                }
+                ConstValue::F64(v) => {
+                    h.update_u64(7);
+                    h.update(&v.to_bits().to_le_bytes());
+                }
+                ConstValue::Vec2(vs) => {
+                    h.update_u64(8);
+                    for v in vs { h.update(&v.to_bits().to_le_bytes()); }
+                }
+                ConstValue::Vec3(vs) => {
+                    h.update_u64(9);
+                    for v in vs { h.update(&v.to_bits().to_le_bytes()); }
+                }
+                ConstValue::Vec4(vs) => {
+                    h.update_u64(10);
+                    for v in vs { h.update(&v.to_bits().to_le_bytes()); }
+                }
+                ConstValue::Mat4(vs) => {
+                    h.update_u64(11);
+                    for v in vs { h.update(&v.to_bits().to_le_bytes()); }
+                }
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn hash_place(h: &mut Sha256, place: &Place) {
+    h.update_u64(place.local.index() as u64);
+    h.update_u64(place.projections.len() as u64);
+    for p in &place.projections {
+        match p {
+            Projection::Field(i) => {
+                h.update_u64(1);
+                h.update_u64(u64::from(*i));
+            }
+            Projection::Index(loc) => {
+                h.update_u64(2);
+                h.update_u64(loc.index() as u64);
+            }
+            Projection::Downcast(v) => {
+                h.update_u64(3);
+                h.update_u64(u64::from(*v));
+            }
+            Projection::Deref => h.update_u64(4),
+        }
+    }
+}
+
+#[inline(never)]
+fn hash_fn_name(h: &mut Sha256, module: &Module, fid: FuncId) {
+    let name = module.functions.get(fid.index()).map(|f| f.name.as_str()).unwrap_or("");
+    h.update_str(name);
+}
+
+#[inline(never)]
+fn hash_opt_fn_name(h: &mut Sha256, module: &Module, fid: Option<FuncId>) {
+    h.update_u64(u64::from(fid.is_some()));
+    if let Some(id) = fid {
+        hash_fn_name(h, module, id);
+    }
+}
+
+#[inline(never)]
+fn hash_opt_place(h: &mut Sha256, place: Option<&Place>) {
+    h.update_u64(u64::from(place.is_some()));
+    if let Some(p) = place {
+        hash_place(h, p);
+    }
+}
+
+#[inline(never)]
+fn hash_ops(h: &mut Sha256, module: &Module, ops: &[Operand]) {
+    h.update_u64(ops.len() as u64);
+    for op in ops {
+        hash_operand_canonical(h, module, op);
+    }
+}
+
+#[inline(never)]
+fn hash_table_elem_key(h: &mut Sha256, module: &Module, elem_type: slime_mir::ElemTypeId) {
+    if let Some(tb) = module.table_types.get(elem_type.index()) {
+        hash_type_key(h, module, &tb.elem_ty);
+    } else {
+        h.update_u64(0xFFFF_0000 | u64::from(elem_type.0));
+    }
+}
+
+#[inline(never)]
+fn hash_table_key(h: &mut Sha256, module: &Module, table_id: slime_mir::TableId) {
+    if let Some(t) = module.tables.get(table_id.index()) {
+        hash_table_elem_key(h, module, t.elem_type);
+    } else {
+        h.update_u64(0xFFFE_0000 | u64::from(table_id.0));
+    }
+}
+
+#[inline(never)]
+fn hash_enum_key(h: &mut Sha256, module: &Module, enum_id: slime_mir::EnumId) {
+    if let Some(e) = module.enums.get(enum_id.index()) {
+        h.update_str(&e.name);
+    } else {
+        h.update_u64(0xFFFD_0000 | u64::from(enum_id.0));
+    }
+}
+
+#[inline(never)]
+fn hash_place_op(h: &mut Sha256, module: &Module, tag: u64, place: &Place, op: &Operand) {
+    h.update_u64(tag);
+    hash_place(h, place);
+    hash_operand_canonical(h, module, op);
+}
+
+#[inline(never)]
+fn hash_place_cb(h: &mut Sha256, module: &Module, tag: u64, place: &Place, cb: FuncId, extra: &[Operand]) {
+    h.update_u64(tag);
+    hash_place(h, place);
+    hash_fn_name(h, module, cb);
+    hash_ops(h, module, extra);
+}
+
+#[inline(never)]
+fn hash_rvalue_canonical(h: &mut Sha256, module: &Module, rv: &Rvalue) {
+    match rv {
+        Rvalue::Use(op) | Rvalue::HandleParts(op) => {
+            h.update_u64(if matches!(rv, Rvalue::Use(_)) { 1 } else { 27 });
+            hash_operand_canonical(h, module, op);
+        }
+        Rvalue::BinaryOp { op, lhs, rhs } => {
+            h.update_u64(2);
+            h.update_u64(*op as u64);
+            hash_operand_canonical(h, module, lhs);
+            hash_operand_canonical(h, module, rhs);
+        }
+        Rvalue::StaticBytes(bytes) => {
+            h.update_u64(3);
+            h.update_u64(bytes.len() as u64);
+            h.update(bytes);
+        }
+        Rvalue::Aggregate { kind, operands } => {
+            h.update_u64(4);
+            match kind {
+                slime_mir::AggregateKind::Struct(id) => {
+                    h.update_u64(1);
+                    hash_type_key(h, module, &Type::Struct(*id));
+                }
+                slime_mir::AggregateKind::Enum { enum_id, variant } => {
+                    h.update_u64(2);
+                    h.update_u64(u64::from(*variant));
+                    hash_enum_key(h, module, *enum_id);
+                }
+                slime_mir::AggregateKind::Array(ty) => {
+                    h.update_u64(3);
+                    hash_type_key(h, module, ty);
+                }
+                slime_mir::AggregateKind::Tuple => h.update_u64(4),
+                slime_mir::AggregateKind::Vec2 => h.update_u64(5),
+                slime_mir::AggregateKind::Vec3 => h.update_u64(6),
+                slime_mir::AggregateKind::Vec4 => h.update_u64(7),
+                slime_mir::AggregateKind::Mat4 => h.update_u64(8),
+            }
+            hash_ops(h, module, operands);
+        }
+        Rvalue::UnaryOp { op, operand } => {
+            h.update_u64(5);
+            h.update_u64(*op as u64);
+            hash_operand_canonical(h, module, operand);
+        }
+        Rvalue::Cast { kind, operand } => {
+            h.update_u64(6);
+            h.update_u64(*kind as u64);
+            hash_operand_canonical(h, module, operand);
+        }
+        Rvalue::Borrow { mutable, place }
+        | Rvalue::BufferView { table: place, mutable } => {
+            let base = if matches!(rv, Rvalue::Borrow { .. }) { 7 } else { 18 };
+            h.update_u64(base + u64::from(*mutable));
+            hash_place(h, place);
+        }
+        Rvalue::EnumTag(p)
+        | Rvalue::Len(p)
+        | Rvalue::TableLen { table: p }
+        | Rvalue::FreezeBuffer { table: p }
+        | Rvalue::ColumnsLen { columns: p }
+        | Rvalue::ColumnsCap { columns: p }
+        | Rvalue::ColumnsViewLen { view: p }
+        | Rvalue::TableIntoColumns { table: p } => {
+            let tag = match rv {
+                Rvalue::EnumTag(_) => 9,
+                Rvalue::Len(_) => 10,
+                Rvalue::TableLen { .. } => 15,
+                Rvalue::FreezeBuffer { .. } => 20,
+                Rvalue::ColumnsLen { .. } => 29,
+                Rvalue::ColumnsCap { .. } => 30,
+                Rvalue::ColumnsViewLen { .. } => 35,
+                _ => 37,
+            };
+            h.update_u64(tag);
+            hash_place(h, p);
+        }
+        Rvalue::Subslice { place, start, end, mutable } => {
+            h.update_u64(11 + u64::from(*mutable));
+            hash_place(h, place);
+            hash_operand_canonical(h, module, start);
+            hash_operand_canonical(h, module, end);
+        }
+        Rvalue::TableNew { table_id, capacity } => {
+            h.update_u64(13);
+            hash_table_key(h, module, *table_id);
+            hash_operand_canonical(h, module, capacity);
+        }
+        Rvalue::ColumnsIntoTable { columns, table_id } => {
+            h.update_u64(38);
+            hash_place(h, columns);
+            hash_table_key(h, module, *table_id);
+        }
+        Rvalue::TableInsert { table, value: op }
+        | Rvalue::TableContains { table, handle: op }
+        | Rvalue::TableGet { table, handle: op }
+        | Rvalue::TableGetMut { table, handle: op }
+        | Rvalue::TableGetAt { table, dense_index: op }
+        | Rvalue::TableHandleAt { table, dense_index: op }
+        | Rvalue::ColumnsGetAt { columns: table, index: op } => {
+            let tag = match rv {
+                Rvalue::TableInsert { .. } => 14,
+                Rvalue::TableContains { .. } => 21,
+                Rvalue::TableGet { .. } => 23,
+                Rvalue::TableGetMut { .. } => 24,
+                Rvalue::TableGetAt { .. } => 25,
+                Rvalue::TableHandleAt { .. } => 26,
+                _ => 32,
+            };
+            hash_place_op(h, module, tag, table, op);
+        }
+        Rvalue::SliceOffset { base, sub } => {
+            h.update_u64(16);
+            hash_place(h, base);
+            hash_place(h, sub);
+        }
+        Rvalue::ReadGlobal(gid) => {
+            h.update_u64(17);
+            if let Some(g) = module.globals.get(gid.index()) {
+                h.update_str(&g.name);
+                hash_type_key(h, module, &g.ty);
+                hash_operand_canonical(h, module, &Operand::Const(g.init.clone()));
+            }
+        }
+        Rvalue::TableTryInsert { table, value, result_enum }
+        | Rvalue::ColumnsTryPush { columns: table, value, result_enum } => {
+            let tag = if matches!(rv, Rvalue::TableTryInsert { .. }) { 22 } else { 31 };
+            hash_place_op(h, module, tag, table, value);
+            hash_enum_key(h, module, *result_enum);
+        }
+        Rvalue::ColumnsNew { elem_type, capacity } => {
+            h.update_u64(28);
+            hash_table_elem_key(h, module, *elem_type);
+            hash_operand_canonical(h, module, capacity);
+        }
+        Rvalue::ColumnsProject { columns, fields, mutable } => {
+            h.update_u64(33 + u64::from(*mutable));
+            hash_place(h, columns);
+            h.update_u64(fields.len() as u64);
+            for &f in fields {
+                h.update_u64(u64::from(f));
+            }
+        }
+        Rvalue::ColumnsViewField { view, field_pos } => {
+            h.update_u64(36);
+            hash_place(h, view);
+            h.update_u64(u64::from(*field_pos));
+        }
+        Rvalue::Alloc { ty, count } => {
+            h.update_u64(39);
+            hash_type_key(h, module, ty);
+            hash_operand_canonical(h, module, count);
+        }
+    }
+}
+
+#[inline(never)]
+fn hash_stmt_canonical(h: &mut Sha256, module: &Module, stmt: &Statement) {
+    match stmt {
+        Statement::Assign { place, rvalue, .. } => {
+            h.update_u64(1);
+            hash_place(h, place);
+            hash_rvalue_canonical(h, module, rvalue);
+        }
+        Statement::Assert { cond, code, .. } => {
+            h.update_u64(2);
+            hash_operand_canonical(h, module, cond);
+            h.update_u64(*code as u64);
+        }
+        Statement::Nop { .. } | Statement::StorageLive { .. } | Statement::StorageDead { .. } => {
+            h.update_u64(0);
+        }
+        Statement::TableSet { table, handle: idx, value, .. }
+        | Statement::TableSetAt { table, dense_index: idx, value, .. }
+        | Statement::ColumnsSetAt { columns: table, index: idx, value, .. } => {
+            let tag = match stmt {
+                Statement::TableSet { .. } => 3,
+                Statement::TableSetAt { .. } => 4,
+                _ => 19,
+            };
+            hash_place_op(h, module, tag, table, idx);
+            hash_operand_canonical(h, module, value);
+        }
+        Statement::TableReserve { table, additional: op, .. }
+        | Statement::ColumnsReserve { columns: table, additional: op, .. }
+        | Statement::ColumnsPush { columns: table, value: op, .. } => {
+            let tag = match stmt {
+                Statement::TableReserve { .. } => 5,
+                Statement::ColumnsReserve { .. } => 16,
+                _ => 18,
+            };
+            hash_place_op(h, module, tag, table, op);
+        }
+        Statement::Swap { a, b, .. } => {
+            h.update_u64(6);
+            hash_place(h, a);
+            hash_place(h, b);
+        }
+        Statement::Drop { place, .. } | Statement::ColumnsClear { columns: place, .. } => {
+            h.update_u64(if matches!(stmt, Statement::Drop { .. }) { 7 } else { 17 });
+            hash_place(h, place);
+        }
+        Statement::WriteGlobal { global, value, .. } => {
+            h.update_u64(8);
+            h.update_u64(u64::from(global.0));
+            hash_operand_canonical(h, module, value);
+        }
+        Statement::TableRemove { table, handle: idx, dst, .. }
+        | Statement::TableSwapRemove { table, handle: idx, dst, .. }
+        | Statement::ColumnsRemove { columns: table, index: idx, dst, .. }
+        | Statement::ColumnsSwapRemove { columns: table, index: idx, dst, .. } => {
+            let tag = match stmt {
+                Statement::TableRemove { .. } => 9,
+                Statement::TableSwapRemove { .. } => 10,
+                Statement::ColumnsRemove { .. } => 21,
+                _ => 22,
+            };
+            hash_place_op(h, module, tag, table, idx);
+            hash_opt_place(h, dst.as_ref());
+        }
+        Statement::TableTake { table, handle, swap, dst, .. } => {
+            hash_place_op(h, module, 11 + u64::from(*swap), table, handle);
+            hash_place(h, dst);
+        }
+        Statement::TableRetainMut { table, callback, extra_args, .. }
+        | Statement::TableForEachPairMut { table, callback, extra_args, .. }
+        | Statement::ColumnsRetainMut { columns: table, callback, extra_args, .. } => {
+            let tag = match stmt {
+                Statement::TableRetainMut { .. } => 13,
+                Statement::TableForEachPairMut { .. } => 15,
+                _ => 23,
+            };
+            hash_place_cb(h, module, tag, table, *callback, extra_args);
+        }
+        Statement::TablePairMut { table, handle_a, handle_b, callback, extra_args, .. } => {
+            hash_place_cb(h, module, 14, table, *callback, extra_args);
+            hash_operand_canonical(h, module, handle_a);
+            hash_operand_canonical(h, module, handle_b);
+        }
+        Statement::ColumnsPop { columns, dst, .. } => {
+            h.update_u64(20);
+            hash_place(h, columns);
+            hash_opt_place(h, dst.as_ref());
+        }
+        Statement::ColumnsWithAt { columns, index, mutable, callback, extra_args, dst, .. } => {
+            hash_place_cb(h, module, 24 + u64::from(*mutable), columns, *callback, extra_args);
+            hash_operand_canonical(h, module, index);
+            hash_opt_place(h, dst.as_ref());
+        }
+        Statement::CapabilityCall { cap, method, args, dst, .. } => {
+            h.update_u64(26);
+            h.update_str(cap);
+            h.update_str(method);
+            hash_ops(h, module, args);
+            hash_opt_place(h, dst.as_ref());
+        }
+        Statement::Print { format, value, newline, .. } => {
+            h.update_u64(27 + u64::from(*newline));
+            h.update_u64(*format as u64);
+            h.update_u64(u64::from(value.is_some()));
+            if let Some(v) = value {
+                hash_operand_canonical(h, module, v);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn hash_term_canonical(h: &mut Sha256, module: &Module, term: &Terminator) {
+    match term {
+        Terminator::Goto(b) => {
+            h.update_u64(1);
+            h.update_u64(b.index() as u64);
+        }
+        Terminator::Branch { cond, then_block, else_block, .. } => {
+            h.update_u64(2);
+            hash_operand_canonical(h, module, cond);
+            h.update_u64(then_block.index() as u64);
+            h.update_u64(else_block.index() as u64);
+        }
+        Terminator::SwitchInt { discr, targets, otherwise, .. } => {
+            h.update_u64(3);
+            hash_operand_canonical(h, module, discr);
+            h.update_u64(targets.len() as u64);
+            for (val, b) in targets {
+                h.update_u64(*val);
+                h.update_u64(b.index() as u64);
+            }
+            h.update_u64(otherwise.index() as u64);
+        }
+        Terminator::Call { callee, args, dst, next, .. } => {
+            h.update_u64(4);
+            hash_operand_canonical(h, module, callee);
+            h.update_u64(args.len() as u64);
+            for a in args {
+                hash_operand_canonical(h, module, a);
+            }
+            h.update_u64(u64::from(dst.is_some()));
+            if let Some(d) = dst {
+                hash_place(h, d);
+            }
+            h.update_u64(next.index() as u64);
+        }
+        Terminator::Return { value, .. } => {
+            h.update_u64(5);
+            hash_operand_canonical(h, module, value);
+        }
+        Terminator::Trap { code, .. } => {
+            h.update_u64(6);
+            h.update_u64(*code as u64);
+        }
+        Terminator::Unreachable { .. } => h.update_u64(7),
+    }
 }

@@ -317,7 +317,16 @@ fn invalidate_comptime_dependents(
                     walk_expr(hir, &a.value, inside_comptime, out, seen_fns);
                 }
             }
-            HirExprKind::MethodCall { base, args, .. } => {
+            HirExprKind::MethodCall { base, method, args, .. } => {
+                if inside_comptime {
+                    for (&did, f) in &hir.fns {
+                        if f.owner.is_some() && f.name == *method && out.insert(did) && seen_fns.insert(did) {
+                            if let Some(fb) = &f.body {
+                                walk_block(hir, fb, true, out, seen_fns);
+                            }
+                        }
+                    }
+                }
                 walk_expr(hir, base, inside_comptime, out, seen_fns);
                 for a in args {
                     walk_expr(hir, &a.value, inside_comptime, out, seen_fns);

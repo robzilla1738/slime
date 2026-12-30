@@ -610,15 +610,28 @@ fn compile_graph_inner(
         names::present(&graph, &mut diagnostics);
         remap_pkg_diagnostics(&expanded_map, diagnostics)
     };
-    let declared_resources: std::collections::BTreeSet<String> = graph.packages[&graph.root_name]
-        .manifest
-        .resources
-        .iter()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .collect();
-    let mut mir = slime_lower::with_declared_resources(Some(declared_resources), || {
-        lower_to_mir_with_profile(&graph.root_name, &hir, &check, options.profile)
-    })
+    let normalize_resources = |pkg: &crate::ResolvedPackage| -> std::collections::BTreeSet<String> {
+        pkg.manifest
+            .resources
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect()
+    };
+    let root_resources = normalize_resources(&graph.packages[&graph.root_name]);
+    let mut resources_by_file = Vec::new();
+    for (pkg_name, files) in &package_files {
+        if let Some(pkg) = graph.packages.get(pkg_name) {
+            let set = normalize_resources(pkg);
+            for &fid in files {
+                resources_by_file.push((fid, set.clone()));
+            }
+        }
+    }
+    let mut mir = slime_lower::with_declared_resources_by_file(
+        resources_by_file,
+        Some(root_resources),
+        || lower_to_mir_with_profile(&graph.root_name, &hir, &check, options.profile),
+    )
     .map_err(present)?;
     mir.target = Some(graph.target.as_str().to_owned());
     let root_targets = graph.packages[&graph.root_name]

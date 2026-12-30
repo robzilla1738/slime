@@ -262,3 +262,130 @@ path = "src/main.slime"
         "unexpected errs: {errs:#?}"
     );
 }
+
+#[test]
+fn round2_dependency_package_uses_own_declared_resources_and_whitespace_blocked() {
+    let root = TempPkg::new("dep_res_root");
+    root.write(
+        "dep/slime.toml",
+        r#"
+resources = ["dep_table.bin"]
+
+[package]
+name = "dep"
+version = "0.1.0"
+edition = "0.5"
+"#,
+    );
+    root.write("dep/dep_table.bin", "ABC");
+    root.write(
+        "dep/src/lib.slime",
+        r#"
+pub fn dep_len() -> usize {
+    comptime {
+        embed("dep_table.bin").len()
+    }
+}
+"#,
+    );
+    root.write(
+        "slime.toml",
+        r#"
+[package]
+name = "app"
+version = "0.1.0"
+edition = "0.5"
+
+[dependencies]
+dep = { path = "dep" }
+
+[[bin]]
+name = "app"
+path = "src/main.slime"
+"#,
+    );
+    root.write(
+        "src/main.slime",
+        r#"
+use dep.dep_len
+
+pub fn main() -> usize {
+    dep_len()
+}
+"#,
+    );
+    let compiled = compile_package(root.path(), &CompilePkgOptions::default())
+        .expect("dependency package must use its own declared resources");
+    let mut vm = Vm::new(&compiled.mir);
+    assert_eq!(vm.call_by_name("main", vec![]).expect("vm"), Value::U64(3));
+
+    // Root listing `dep_table.bin` must NOT grant access to `dep` when `dep` omits it.
+    root.write(
+        "dep/slime.toml",
+        r#"
+[package]
+name = "dep"
+version = "0.1.0"
+edition = "0.5"
+"#,
+    );
+    root.write(
+        "slime.toml",
+        r#"
+resources = ["dep_table.bin"]
+
+[package]
+name = "app"
+version = "0.1.0"
+edition = "0.5"
+
+[dependencies]
+dep = { path = "dep" }
+
+[[bin]]
+name = "app"
+path = "src/main.slime"
+"#,
+    );
+    let denied = compile_package(root.path(), &CompilePkgOptions::default())
+        .expect_err("root resources must not leak into dependency package");
+    assert!(
+        denied.iter().any(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0313")
+            && d.message.contains("slime.toml")),
+        "unexpected denied errs: {denied:#?}"
+    );
+
+    // Whitespace before `(` in `embed ("secret.txt")` must still be rejected by slime-pkg.
+    let ws = TempPkg::new("ws_res");
+    ws.write(
+        "slime.toml",
+        r#"
+[package]
+name = "ws_pkg"
+version = "0.1.0"
+edition = "0.5"
+
+[[bin]]
+name = "ws_pkg"
+path = "src/main.slime"
+"#,
+    );
+    ws.write("secret.txt", "nope");
+    ws.write(
+        "src/main.slime",
+        r#"
+pub fn main() -> usize {
+    comptime {
+        embed ("secret.txt").len()
+    }
+}
+"#,
+    );
+    let ws_errs = compile_package(ws.path(), &CompilePkgOptions::default())
+        .expect_err("whitespace embed bypass must be rejected");
+    assert!(
+        ws_errs.iter().any(|d| d.code.as_ref().map(|c| c.as_str()) == Some("E0313")
+            && d.message.contains("slime.toml")),
+        "unexpected ws errs: {ws_errs:#?}"
+    );
+}

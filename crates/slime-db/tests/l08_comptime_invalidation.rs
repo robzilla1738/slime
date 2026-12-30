@@ -83,3 +83,42 @@ pub fn computed() -> i32 {
         slime_vm::Value::I32(21)
     );
 }
+
+#[test]
+fn round2_comptime_method_edit_invalidates_caller() {
+    let src_v1 = r#"
+@copy
+struct Calc {}
+impl Calc {
+    fn factor(self) -> i32 { 7i32 }
+}
+pub fn computed() -> i32 {
+    comptime {
+        let c = Calc {}
+        c.factor() * 3i32
+    }
+}
+"#;
+    let src_v2 = src_v1.replace("7i32", "11i32");
+    let mut db = SlimeDb::new();
+    let r1 = db.set_file_with_edition(
+        "m.slime",
+        src_v1,
+        slime_pkg::TargetKind::Native,
+        Edition::V05,
+    );
+    assert!(db.diagnostics(r1.file).is_empty(), "{:?}", db.diagnostics(r1.file));
+    let mut vm1 = slime_vm::Vm::new(db.verified_mir(r1.file).expect("mir1"));
+    assert_eq!(vm1.call_by_name("computed", vec![]).expect("vm1"), slime_vm::Value::I32(21));
+
+    let r2 = db.set_file_with_edition(
+        "m.slime",
+        &src_v2,
+        slime_pkg::TargetKind::Native,
+        Edition::V05,
+    );
+    assert!(db.diagnostics(r2.file).is_empty(), "{:?}", db.diagnostics(r2.file));
+    assert!(r2.rechecked_defs.iter().any(|n| n == "fn:computed"), "{r2:?}");
+    let mut vm2 = slime_vm::Vm::new(db.verified_mir(r2.file).expect("mir2"));
+    assert_eq!(vm2.call_by_name("computed", vec![]).expect("vm2"), slime_vm::Value::I32(33));
+}

@@ -77,6 +77,12 @@ impl<'m> Vm<'m> {
                     self.module.soa_columns_for(&tt.elem_ty)
                 };
                 if cap > 0 {
+                    let row_bytes = cols
+                        .iter()
+                        .map(|(_, ty)| Self::vm_type_bytes(ty))
+                        .fold(0u64, u64::saturating_add)
+                        .saturating_add(Self::VM_TABLE_SLOT_BYTES);
+                    self.charge_memory((cap as u64).saturating_mul(row_bytes), span)?;
                     self.alloc_count += 1;
                 }
                 let mut owner = TableInstance::new(table_id.0, sid, cols, cap);
@@ -103,6 +109,11 @@ impl<'m> Vm<'m> {
                 };
                 let cols = self.module.soa_columns_for(&tt.elem_ty);
                 if cap > 0 {
+                    let row_bytes = cols
+                        .iter()
+                        .map(|(_, ty)| Self::vm_type_bytes(ty))
+                        .fold(0u64, u64::saturating_add);
+                    self.charge_memory((cap as u64).saturating_mul(row_bytes), span)?;
                     self.alloc_count += 1;
                 }
                 let mut owner = ColumnsInstance::new(sid, cols, cap);
@@ -278,6 +289,19 @@ impl<'m> Vm<'m> {
 
             Rvalue::TableInsert { table, value } => {
                 let val = self.eval_operand(frame_idx, value, span)?;
+                if self.max_memory_bytes != u64::MAX {
+                    let grow_bytes = self.with_table(frame_idx, table, span, |t| {
+                        if t.free_list.is_empty() && t.len() >= t.capacity {
+                            let next_cap = t.capacity.saturating_mul(2).max(1);
+                            let grow = next_cap.saturating_sub(t.capacity) as u64;
+                            let row = Self::vm_cols_row_bytes(&t.columns).saturating_add(Self::VM_TABLE_SLOT_BYTES);
+                            Ok(grow.saturating_mul(row))
+                        } else {
+                            Ok(0)
+                        }
+                    })?;
+                    self.charge_memory(grow_bytes, span)?;
+                }
                 let (h, did_alloc) =
                     self.with_table_mut(frame_idx, table, span, |t| t.insert(val))?;
                 if did_alloc {
@@ -354,5 +378,38 @@ impl<'m> Vm<'m> {
 
             _ => unreachable!("rvalue routed to wrong operation group"),
         }
+    }
+}
+
+impl<'m> Vm<'m> {
+    pub(crate) const VM_TABLE_SLOT_BYTES: u64 =
+        std::mem::size_of::<u32>() as u64 + std::mem::size_of::<crate::SlotEntry>() as u64;
+
+    pub(crate) fn vm_type_bytes(ty: &Type) -> u64 {
+        match ty {
+            Type::Unit => 0,
+            Type::Bool => 1,
+            Type::I32 | Type::U32 | Type::F32 => 4,
+            Type::I64 | Type::U64 | Type::F64 | Type::Vec2 => 8,
+            Type::Vec3 => 12,
+            Type::Vec4 => 16,
+            Type::Mat4 => 64,
+            _ => std::mem::size_of::<Value>() as u64,
+        }
+    }
+
+    pub(crate) fn vm_cols_row_bytes(cols: &[ColumnData]) -> u64 {
+        cols.iter()
+            .map(|c| match c {
+                ColumnData::Unit(_) => 0,
+                ColumnData::Bool(_) => 1,
+                ColumnData::I32(_) | ColumnData::U32(_) | ColumnData::F32(_) => 4,
+                ColumnData::I64(_) | ColumnData::U64(_) | ColumnData::F64(_) | ColumnData::Vec2(_) => 8,
+                ColumnData::Vec3(_) => 12,
+                ColumnData::Vec4(_) => 16,
+                ColumnData::Mat4(_) => 64,
+                ColumnData::Generic(_) => std::mem::size_of::<Value>() as u64,
+            })
+            .fold(0u64, u64::saturating_add)
     }
 }

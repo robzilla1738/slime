@@ -47,6 +47,7 @@ impl<'a> MirLowerCtx<'a> {
             math_stubs: HashMap::new(),
             extern_call_stubs: HashMap::new(),
             embed_root: None,
+            embed_sites: HashMap::new(),
             in_std_fn: false,
         }
     }

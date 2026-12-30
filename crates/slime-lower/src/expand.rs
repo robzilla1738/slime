@@ -6,7 +6,7 @@
 //! deterministic declaration ordering, SHA-256 content-addressed caching,
 //! hygienic local renaming, and declaration-blaming diagnostic remapping.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use slime_check::PointerWidth;
@@ -75,13 +75,13 @@ pub struct ExpandedSource {
     /// Aggregated expansion counters.
     pub stats: ComptimeStats,
     /// Target type field/variant names and declaration spans for blame resolution.
-    pub target_fields: BTreeMap<String, Vec<(String, Span)>>,
+    pub target_fields: Vec<(String, Vec<(String, Span)>)>,
 }
 
 /// Fast byte check avoiding any parsing/allocation on ordinary files.
 #[inline]
 pub fn source_may_use_custom_derives(source: &str) -> bool {
-    source.contains("@derive_fn") || source.contains("@derive(") || source.contains("derive fn")
+    source.contains("@derive") || (source.contains("derive") && source.contains("fn"))
 }
 
 fn has_attr(attrs: &[Attribute], name: &str) -> bool {
@@ -198,18 +198,21 @@ fn strip_custom_derives_from_source(source: &str, edition: Edition) -> String {
 }
 
 #[inline(never)]
-fn collect_ident_refs(text: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
+fn collect_ident_refs(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     for ch in text.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
             cur.push(ch);
         } else if !cur.is_empty() {
-            out.insert(std::mem::take(&mut cur));
+            if !out.contains(&cur) {
+                out.push(cur.clone());
+            }
+            cur.clear();
         }
     }
-    if !cur.is_empty() {
-        out.insert(cur);
+    if !cur.is_empty() && !out.contains(&cur) {
+        out.push(cur);
     }
     out
 }
@@ -223,26 +226,26 @@ fn build_derive_eval_base(source: &str, module: &slime_syntax::ast::Module) -> S
     let mut base = String::with_capacity(DERIVE_PRELUDE.len() + source.len() + 64);
     base.push_str(DERIVE_PRELUDE);
     base.push('\n');
-    let mut fn_spans: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    let mut keep_fns: HashSet<String> = HashSet::new();
+    let mut fn_spans: Vec<(String, (usize, usize))> = Vec::new();
+    let mut keep_fns: Vec<String> = Vec::new();
     let mut queue: Vec<String> = Vec::new();
     for item in &module.items {
         if let ItemKind::Fn(f) = &item.kind {
             let s = item.span.start as usize;
             let e = item.span.end as usize;
-            fn_spans.insert(f.name.name.clone(), (s, e));
-            if has_attr(&item.attrs, "derive_fn")
-                && keep_fns.insert(f.name.name.clone())
-            {
+            fn_spans.push((f.name.name.clone(), (s, e)));
+            if has_attr(&item.attrs, "derive_fn") && !keep_fns.contains(&f.name.name) {
+                keep_fns.push(f.name.name.clone());
                 queue.push(f.name.name.clone());
             }
         }
     }
     while let Some(name) = queue.pop() {
-        if let Some(&(s, e)) = fn_spans.get(&name) {
+        if let Some((_, &(s, e))) = fn_spans.iter().find(|(k, _)| k == &name).map(|(k, v)| (k, v)) {
             if let Some(body_txt) = source.get(s..e) {
                 for tok in collect_ident_refs(body_txt) {
-                    if fn_spans.contains_key(&tok) && keep_fns.insert(tok.clone()) {
+                    if fn_spans.iter().any(|(k, _)| k == &tok) && !keep_fns.contains(&tok) {
+                        keep_fns.push(tok.clone());
                         queue.push(tok);
                     }
                 }
@@ -429,11 +432,21 @@ fn build_type_info_expr(
     };
     let item_attrs = collect_ast_attr_names(&ast_item.attrs);
     if let Some((&did, s)) = hir.structs.iter().find(|(_, s)| s.name == target_name) {
+        let ast_fields = match &ast_item.kind {
+            ItemKind::Struct(si) => match &si.body {
+                slime_syntax::ast::StructBody::Named(fs) => fs.as_slice(),
+                _ => &[],
+            },
+            _ => &[],
+        };
         let layout = crate::comptime_eval::compute_decl_layout(hir, did, width);
         let mut fields_code = String::from("let mut _fs = Vec.new()\n");
         for (idx, f) in s.fields.iter().enumerate() {
             let fty = slime_check::resolve_hir_type(hir, &f.ty);
-            let attrs = collect_hir_attrs(&f.attrs);
+            let attrs = ast_fields
+                .get(idx)
+                .map(|af| collect_ast_attr_names(&af.attrs))
+                .unwrap_or_else(|| collect_hir_attrs(&f.attrs));
             let fl = layout.fields.get(idx).cloned().unwrap_or_default();
             let _ = writeln!(
                 fields_code,
@@ -586,43 +599,51 @@ struct DecodedItem {
     body: Vec<String>,
 }
 
+fn field_str(module: &slime_mir::Module, val: &Value, name: &str) -> Result<String, String> {
+    decode_vm_string(struct_field(module, val, name)?)
+}
+
+fn field_strs(module: &slime_mir::Module, val: &Value, name: &str) -> Result<Vec<String>, String> {
+    decode_vec_strings(struct_field(module, val, name)?)
+}
+
 #[inline(never)]
 fn decode_items(module: &slime_mir::Module, val: &Value) -> Result<Vec<DecodedItem>, String> {
     let raw_items = decode_vec_values(struct_field(module, val, "items")?)?;
     let mut out = Vec::with_capacity(raw_items.len());
     for item in raw_items {
-        let kind = decode_vm_string(struct_field(module, &item, "kind")?)?;
-        let target = decode_vm_string(struct_field(module, &item, "target")?)?;
-        let name = decode_vm_string(struct_field(module, &item, "name")?)?;
-        let ret_ty = decode_vm_string(struct_field(module, &item, "ret_ty")?)?;
+        let kind = field_str(module, &item, "kind")?;
+        let target = field_str(module, &item, "target")?;
+        let name = field_str(module, &item, "name")?;
+        let ret_ty = field_str(module, &item, "ret_ty")?;
         let is_pub = decode_bool(struct_field(module, &item, "is_pub")?)?;
-        let origin_raw = decode_vm_string(struct_field(module, &item, "origin_field")?)?;
+        let origin_raw = field_str(module, &item, "origin_field")?;
         let origin_field = (!origin_raw.is_empty()).then_some(origin_raw);
-        let attrs = decode_vec_strings(struct_field(module, &item, "attrs")?)?;
-        let body = decode_vec_strings(struct_field(module, &item, "body")?)?;
+        let attrs = field_strs(module, &item, "attrs")?;
+        let body = field_strs(module, &item, "body")?;
         let mut params = Vec::new();
         for p in decode_vec_values(struct_field(module, &item, "params")?)? {
             params.push((
-                decode_vm_string(struct_field(module, &p, "mode")?)?,
-                decode_vm_string(struct_field(module, &p, "name")?)?,
-                decode_vm_string(struct_field(module, &p, "ty")?)?,
+                field_str(module, &p, "mode")?,
+                field_str(module, &p, "name")?,
+                field_str(module, &p, "ty")?,
             ));
         }
         let mut fields = Vec::new();
         for f in decode_vec_values(struct_field(module, &item, "fields")?)? {
             fields.push((
-                decode_vm_string(struct_field(module, &f, "name")?)?,
-                decode_vm_string(struct_field(module, &f, "ty")?)?,
+                field_str(module, &f, "name")?,
+                field_str(module, &f, "ty")?,
                 decode_bool(struct_field(module, &f, "is_pub")?)?,
-                decode_vec_strings(struct_field(module, &f, "attrs")?)?,
+                field_strs(module, &f, "attrs")?,
             ));
         }
         let mut variants = Vec::new();
         for v in decode_vec_values(struct_field(module, &item, "variants")?)? {
             variants.push((
-                decode_vm_string(struct_field(module, &v, "name")?)?,
-                decode_vm_string(struct_field(module, &v, "payload")?)?,
-                decode_vec_strings(struct_field(module, &v, "attrs")?)?,
+                field_str(module, &v, "name")?,
+                field_str(module, &v, "payload")?,
+                field_strs(module, &v, "attrs")?,
             ));
         }
         out.push(DecodedItem {
@@ -642,29 +663,164 @@ fn decode_items(module: &slime_mir::Module, val: &Value) -> Result<Vec<DecodedIt
     Ok(out)
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_dot_ident(haystack: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let hb = haystack.as_bytes();
+    let needle = format!(".{name}");
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(&needle) {
+        let end = start + rel + needle.len();
+        if end == hb.len() || !is_ident_byte(hb[end]) {
+            return true;
+        }
+        start += rel + 1;
+    }
+    false
+}
+
 #[inline(never)]
 fn apply_hygiene(text: &str, tag: &str) -> String {
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pos) = rest.find(HYG_PREFIX) {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + HYG_PREFIX.len()..];
-        if let Some(end) = after.find("__") {
-            let ident = &after[..end];
-            if !ident.is_empty()
-                && ident
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                let _ = write!(out, "_h_{tag}_{ident}");
-                rest = &after[end + 2..];
+    let mut i = 0;
+    // Track string interpolation braces so literals stay verbatim while `{expr}` rewrites.
+    let mut interp_braces: Vec<usize> = Vec::new();
+    let mut in_string = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\\' && i + 1 < bytes.len() {
+                let ch_len = text[i + 1..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&text[i..i + 1 + ch_len]);
+                i += 1 + ch_len;
+            } else if b == b'"' {
+                out.push('"');
+                i += 1;
+                in_string = false;
+            } else if b == b'{' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                out.push_str("{{");
+                i += 2;
+            } else if b == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                out.push_str("}}");
+                i += 2;
+            } else if b == b'{' {
+                out.push('{');
+                i += 1;
+                interp_braces.push(1);
+                in_string = false;
+            } else {
+                let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&text[i..i + ch_len]);
+                i += ch_len;
+            }
+            continue;
+        }
+        if let Some(depth) = interp_braces.last_mut() {
+            if b == b'{' {
+                *depth += 1;
+            } else if b == b'}' {
+                *depth -= 1;
+                if *depth == 0 {
+                    interp_braces.pop();
+                    out.push('}');
+                    i += 1;
+                    in_string = true;
+                    continue;
+                }
+            }
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let end = text[i..].find('\n').map_or(bytes.len(), |n| i + n + 1);
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        if b == b'r' && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] == b'#' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                let hashes = j - (i + 1);
+                let start = i;
+                i = j + 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        let mut k = 0;
+                        while k < hashes && i + 1 + k < bytes.len() && bytes[i + 1 + k] == b'#' {
+                            k += 1;
+                        }
+                        if k == hashes {
+                            i += 1 + hashes;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                out.push_str(&text[start..i]);
                 continue;
             }
         }
-        out.push_str(HYG_PREFIX);
-        rest = after;
+        if b == b'"' {
+            out.push('"');
+            i += 1;
+            in_string = true;
+            continue;
+        }
+        if b == b'\'' {
+            let start = i;
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'\\' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            if i < bytes.len() && bytes[i] == b'\'' {
+                i += 1;
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        if text[i..].starts_with(HYG_PREFIX) && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+            let after = &text[i + HYG_PREFIX.len()..];
+            if let Some(end) = after.find("__") {
+                let ident = &after[..end];
+                if !ident.is_empty() && ident.bytes().all(is_ident_byte) {
+                    let _ = write!(out, "_h_{tag}_{ident}");
+                    i += HYG_PREFIX.len() + end + 2;
+                    continue;
+                }
+            }
+        }
+        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
     }
-    out.push_str(rest);
     out
 }
 
@@ -757,24 +913,24 @@ fn render_item(item: &DecodedItem, tag: &str) -> Result<String, String> {
 }
 
 #[inline(never)]
-fn collect_existing_symbols(module: &slime_syntax::ast::Module) -> (HashSet<String>, HashSet<(String, String)>) {
-    let mut tops = HashSet::new();
-    let mut methods = HashSet::new();
+fn collect_existing_symbols(module: &slime_syntax::ast::Module) -> (Vec<String>, Vec<(String, String)>) {
+    let mut tops = Vec::new();
+    let mut methods = Vec::new();
     for item in &module.items {
         if matches!(item.kind, ItemKind::Fn(_)) && has_attr(&item.attrs, "derive_fn") {
             continue;
         }
         match &item.kind {
-            ItemKind::Fn(f) => { tops.insert(f.name.name.clone()); }
-            ItemKind::Struct(s) => { tops.insert(s.name.name.clone()); }
-            ItemKind::Enum(e) => { tops.insert(e.name.name.clone()); }
-            ItemKind::Const(c) => { tops.insert(c.name.name.clone()); }
+            ItemKind::Fn(f) => { tops.push(f.name.name.clone()); }
+            ItemKind::Struct(s) => { tops.push(s.name.name.clone()); }
+            ItemKind::Enum(e) => { tops.push(e.name.name.clone()); }
+            ItemKind::Const(c) => { tops.push(c.name.name.clone()); }
             ItemKind::Impl(imp) => {
                 if let slime_syntax::ast::TypeKind::Path(p) = &imp.target.kind {
                     if let Some(last) = p.segments.last() {
                         for m in &imp.items {
                             if let ItemKind::Fn(f) = &m.kind {
-                                methods.insert((last.ident.name.clone(), f.name.name.clone()));
+                                methods.push((last.ident.name.clone(), f.name.name.clone()));
                             }
                         }
                     }
@@ -787,8 +943,8 @@ fn collect_existing_symbols(module: &slime_syntax::ast::Module) -> (HashSet<Stri
 }
 
 #[inline(never)]
-fn collect_target_field_spans(module: &slime_syntax::ast::Module) -> BTreeMap<String, Vec<(String, Span)>> {
-    let mut map = BTreeMap::new();
+fn collect_target_field_spans(module: &slime_syntax::ast::Module) -> Vec<(String, Vec<(String, Span)>)> {
+    let mut map = Vec::new();
     for item in &module.items {
         match &item.kind {
             ItemKind::Struct(s) => {
@@ -799,7 +955,7 @@ fn collect_target_field_spans(module: &slime_syntax::ast::Module) -> BTreeMap<St
                         .collect(),
                     _ => Vec::new(),
                 };
-                map.insert(s.name.name.clone(), fields);
+                map.push((s.name.name.clone(), fields));
             }
             ItemKind::Enum(e) => {
                 let fields = e
@@ -807,7 +963,7 @@ fn collect_target_field_spans(module: &slime_syntax::ast::Module) -> BTreeMap<St
                     .iter()
                     .map(|v| (v.name.name.clone(), v.span))
                     .collect();
-                map.insert(e.name.name.clone(), fields);
+                map.push((e.name.name.clone(), fields));
             }
             _ => {}
         }
@@ -851,14 +1007,14 @@ pub fn expand_source(
             expanded: false,
             origins: Vec::new(),
             stats: ComptimeStats::default(),
-            target_fields: BTreeMap::new(),
+            target_fields: Vec::new(),
         });
     }
     let parsed = parse_with_edition(FileId(0), source, edition);
     if parsed.diagnostics.has_errors() {
         return Err(parsed.diagnostics.into_vec());
     }
-    let mut derive_fns: BTreeMap<String, Span> = BTreeMap::new();
+    let mut derive_fns: Vec<(String, Span)> = Vec::new();
     for item in &parsed.module.items {
         if let ItemKind::Fn(f) = &item.kind {
             if has_attr(&item.attrs, "derive_fn") {
@@ -876,7 +1032,7 @@ pub fn expand_source(
                         vec![],
                     )]);
                 }
-                derive_fns.insert(f.name.name.clone(), item.span);
+                derive_fns.push((f.name.name.clone(), item.span));
             }
         }
     }
@@ -902,7 +1058,7 @@ pub fn expand_source(
             expanded: false,
             origins: Vec::new(),
             stats: ComptimeStats::default(),
-            target_fields: BTreeMap::new(),
+            target_fields: Vec::new(),
         });
     }
 
@@ -921,7 +1077,7 @@ pub fn expand_source(
 
     let mut origins = Vec::new();
     let mut stats = ComptimeStats::default();
-    let mut visited_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut visited_pairs: Vec<(String, String)> = Vec::new();
     let mut pending: Vec<(String, String, Span, Span, u32, Vec<String>)> = initial_targets
         .into_iter()
         .map(|(t, d, ds, aspan)| (t, d, ds, aspan, 0, Vec::new()))
@@ -931,7 +1087,7 @@ pub fn expand_source(
 
     while let Some((target_name, derive_name, decl_span, attr_span, depth, mut trace_chain)) = pending.first().cloned() {
         pending.remove(0);
-        if !derive_fns.contains_key(&derive_name) {
+        if !derive_fns.iter().any(|(k, _)| k == &derive_name) {
             return Err(vec![comptime_error(
                 format!("unknown derive `{derive_name}` on `{target_name}`"),
                 attr_span,
@@ -939,7 +1095,8 @@ pub fn expand_source(
             )]);
         }
         let step_label = format!("derive({derive_name}) on {target_name}");
-        if !visited_pairs.insert((target_name.clone(), derive_name.clone())) {
+        let pair = (target_name.clone(), derive_name.clone());
+        if visited_pairs.contains(&pair) {
             let mut trace = trace_chain.clone();
             trace.push(step_label);
             return Err(vec![comptime_error(
@@ -948,6 +1105,7 @@ pub fn expand_source(
                 trace,
             )]);
         }
+        visited_pairs.push(pair);
         if depth as usize >= limits.max_depth {
             let mut trace = trace_chain.clone();
             trace.push(step_label);
@@ -977,28 +1135,30 @@ pub fn expand_source(
             )]);
         };
 
+        #[inline(never)]
+        fn parse_lower(
+            src: &str,
+            width: PointerWidth,
+            edition: Edition,
+        ) -> Result<HirModule, Vec<Diagnostic>> {
+            let p = parse_with_edition(FileId(0), src, edition);
+            if p.diagnostics.has_errors() {
+                return Err(p.diagnostics.into_vec());
+            }
+            let h = slime_hir::lower_module_for_target(slime_hir::ModuleId(0), &p.module, width);
+            if h.diagnostics.has_errors() {
+                return Err(h.diagnostics.into_vec());
+            }
+            Ok(h)
+        }
         // Compile the derive evaluation unit (`prelude` + types + `@derive_fn` + entry).
-        let base_parsed = parse_with_edition(FileId(0), &eval_base, edition);
-        if base_parsed.diagnostics.has_errors() {
-            return Err(base_parsed.diagnostics.into_vec());
-        }
-        let base_hir = slime_hir::lower_module_for_target(slime_hir::ModuleId(0), &base_parsed.module, width);
-        if base_hir.diagnostics.has_errors() {
-            return Err(base_hir.diagnostics.into_vec());
-        }
+        let base_hir = parse_lower(&eval_base, width, edition)?;
         let type_info_expr = match build_type_info_expr(&base_hir, &target_name, ast_item, width) {
             Some(expr) => expr,
             None => {
                 // Re-run HIR with any newly derived type definitions merged in.
                 let merged_src = format!("{eval_base}\n{generated_types_src}");
-                let mp = parse_with_edition(FileId(0), &merged_src, edition);
-                if mp.diagnostics.has_errors() {
-                    return Err(mp.diagnostics.into_vec());
-                }
-                let mhir = slime_hir::lower_module_for_target(slime_hir::ModuleId(0), &mp.module, width);
-                if mhir.diagnostics.has_errors() {
-                    return Err(mhir.diagnostics.into_vec());
-                }
+                let mhir = parse_lower(&merged_src, width, edition)?;
                 match build_type_info_expr(&mhir, &target_name, ast_item, width) {
                     Some(expr) => expr,
                     None => {
@@ -1015,14 +1175,7 @@ pub fn expand_source(
         let full_eval_src = format!(
             "{eval_base}\npub fn {entry_name}() -> Items {{\n    let _info = {type_info_expr}\n    {derive_name}(_info)\n}}\n"
         );
-        let eval_parsed = parse_with_edition(FileId(0), &full_eval_src, edition);
-        if eval_parsed.diagnostics.has_errors() {
-            return Err(eval_parsed.diagnostics.into_vec());
-        }
-        let eval_hir = slime_hir::lower_module_for_target(slime_hir::ModuleId(0), &eval_parsed.module, width);
-        if eval_hir.diagnostics.has_errors() {
-            return Err(eval_hir.diagnostics.into_vec());
-        }
+        let eval_hir = parse_lower(&full_eval_src, width, edition)?;
         let resource_hashes =
             crate::comptime_eval::collect_declared_resource_hashes_from_source(
                 &full_eval_src,
@@ -1079,7 +1232,7 @@ pub fn expand_source(
             // Collision / hygiene check against user-declared symbols.
             match item.kind.as_str() {
                 "fn" | "struct" | "enum" | "const" => {
-                    if !top_symbols.insert(item.name.clone()) {
+                    if top_symbols.contains(&item.name) {
                         return Err(vec![comptime_error(
                             format!(
                                 "derive `{derive_name}` on `{target_name}` generated duplicate item `{}`",
@@ -1089,18 +1242,21 @@ pub fn expand_source(
                             trace_chain.clone(),
                         )]);
                     }
+                    top_symbols.push(item.name.clone());
                 }
-                "impl_method"
-                    if !method_symbols.insert((item.target.clone(), item.name.clone())) =>
-                {
-                    return Err(vec![comptime_error(
-                        format!(
-                            "derive `{derive_name}` on `{target_name}` generated duplicate method `{}.{}`",
-                            item.target, item.name
-                        ),
-                        attr_span,
-                        trace_chain.clone(),
-                    )]);
+                "impl_method" => {
+                    let mp = (item.target.clone(), item.name.clone());
+                    if method_symbols.contains(&mp) {
+                        return Err(vec![comptime_error(
+                            format!(
+                                "derive `{derive_name}` on `{target_name}` generated duplicate method `{}.{}`",
+                                item.target, item.name
+                            ),
+                            attr_span,
+                            trace_chain.clone(),
+                        )]);
+                    }
+                    method_symbols.push(mp);
                 }
                 _ => {}
             }
@@ -1182,7 +1338,9 @@ pub fn expand_source(
 
             let field_span = item.origin_field.as_ref().and_then(|fname| {
                 target_fields
-                    .get(&target_name)?
+                    .iter()
+                    .find(|(t, _)| t == &target_name)?
+                    .1
                     .iter()
                     .find(|(n, _)| n == fname)
                     .map(|(_, s)| *s)
@@ -1244,14 +1402,18 @@ pub fn remap_expanded_diagnostics(
             };
             // Prefer explicit `origin_field`, or match any target field name named in the error.
             let blamed_field_span = origin.field_span.or_else(|| {
-                expanded.target_fields.get(&origin.target_type).and_then(|fs| {
-                    fs.iter()
-                        .find(|(fname, _)| {
-                            d.message.contains(&format!("`{fname}`"))
-                                || d.message.contains(&format!(".{fname}"))
-                        })
-                        .map(|(_, s)| *s)
-                })
+                expanded
+                    .target_fields
+                    .iter()
+                    .find(|(t, _)| t == &origin.target_type)
+                    .and_then(|(_, fs)| {
+                        fs.iter()
+                            .find(|(fname, _)| {
+                                d.message.contains(&format!("`{fname}`"))
+                                    || contains_dot_ident(&d.message, fname)
+                            })
+                            .map(|(_, s)| *s)
+                    })
             });
             let blame = blamed_field_span.unwrap_or(origin.attr_span);
             let mut remapped = Diagnostic::error(d.message.clone());

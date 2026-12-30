@@ -1214,6 +1214,7 @@ pub(crate) struct MirLowerCtx<'a> {
     math_stubs: HashMap<(BuiltinSym, bool, bool), FuncId>,
     extern_call_stubs: HashMap<(slime_mir::ExternFnId, Vec<slime_mir::ExternArgMode>), FuncId>,
     embed_root: Option<std::path::PathBuf>,
+    embed_sites: HashMap<MirSpan, (String, SrcSpan)>,
     in_std_fn: bool,
 }
 
