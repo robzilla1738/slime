@@ -1,0 +1,552 @@
+//! Full Unicode 17.0.0 UAX #14 Line Breaking Algorithm (LB1-LB31) and width-aware wrapping.
+
+use crate.data_linebreak.{is_ext_pict_unassigned, is_gc_mn_mc, is_gc_pf, is_gc_pi, raw_lb_class}
+use crate.data_width.{is_eaw_halfwidth, is_eaw_wide_or_full}
+use crate.decode.{decode_scalars_with_offsets}
+use crate.width.{AmbiguousWidth, display_width_ambiguous}
+
+const LB_XX: u8 = 0u8
+const LB_AI: u8 = 1u8
+const LB_AK: u8 = 2u8
+const LB_AL: u8 = 3u8
+const LB_AP: u8 = 4u8
+const LB_AS: u8 = 5u8
+const LB_B2: u8 = 6u8
+const LB_BA: u8 = 7u8
+const LB_BB: u8 = 8u8
+const LB_BK: u8 = 9u8
+const LB_CB: u8 = 10u8
+const LB_CJ: u8 = 11u8
+const LB_CL: u8 = 12u8
+const LB_CM: u8 = 13u8
+const LB_CP: u8 = 14u8
+const LB_CR: u8 = 15u8
+const LB_EB: u8 = 16u8
+const LB_EM: u8 = 17u8
+const LB_EX: u8 = 18u8
+const LB_GL: u8 = 19u8
+const LB_H2: u8 = 20u8
+const LB_H3: u8 = 21u8
+const LB_HH: u8 = 22u8
+const LB_HL: u8 = 23u8
+const LB_HY: u8 = 24u8
+const LB_ID: u8 = 25u8
+const LB_IN: u8 = 26u8
+const LB_IS: u8 = 27u8
+const LB_JL: u8 = 28u8
+const LB_JT: u8 = 29u8
+const LB_JV: u8 = 30u8
+const LB_LF: u8 = 31u8
+const LB_NL: u8 = 32u8
+const LB_NS: u8 = 33u8
+const LB_NU: u8 = 34u8
+const LB_OP: u8 = 35u8
+const LB_PO: u8 = 36u8
+const LB_PR: u8 = 37u8
+const LB_QU: u8 = 38u8
+const LB_RI: u8 = 39u8
+const LB_SA: u8 = 40u8
+const LB_SG: u8 = 41u8
+const LB_SP: u8 = 42u8
+const LB_SY: u8 = 43u8
+const LB_VF: u8 = 44u8
+const LB_VI: u8 = 45u8
+const LB_WJ: u8 = 46u8
+const LB_ZW: u8 = 47u8
+const LB_ZWJ: u8 = 48u8
+
+/// Kind of UAX #14 line break opportunity.
+@copy
+pub enum BreakKind {
+    Allowed,
+    Mandatory,
+}
+
+/// A line break opportunity at a UTF-8 byte offset within the input string.
+@copy
+pub struct LineBreak {
+    pub byte_offset: usize,
+    pub kind: BreakKind,
+}
+
+/// Returns the resolved UAX #14 Line_Break class code (after LB1) for `cp`.
+@no_alloc
+pub fn linebreak_class(cp: u32) -> u8 {
+    let c = raw_lb_class(cp)
+    // LB1: assign default classes for AI, SG, XX, SA, CJ.
+    if c == LB_AI || c == LB_SG || c == LB_XX { return LB_AL }
+    if c == LB_SA {
+        if is_gc_mn_mc(cp) { return LB_CM }
+        return LB_AL
+    }
+    if c == LB_CJ { return LB_NS }
+    c
+}
+
+@no_alloc
+fn is_hard_break(c: u8) -> bool {
+    c == LB_BK || c == LB_CR || c == LB_LF || c == LB_NL
+}
+
+@no_alloc
+fn is_sp_or_zw_or_hard(c: u8) -> bool {
+    is_hard_break(c) || c == LB_SP || c == LB_ZW
+}
+
+@no_alloc
+fn is_ea_fwh(cp: u32) -> bool {
+    is_eaw_wide_or_full(cp) || is_eaw_halfwidth(cp)
+}
+
+@no_alloc
+fn is_aksara(c: u8, cp: u32) -> bool {
+    c == LB_AK || cp == 0x25ccu32
+}
+
+@no_alloc
+fn is_aksara_or_as(c: u8, cp: u32) -> bool {
+    c == LB_AK || c == LB_AS || cp == 0x25ccu32
+}
+
+/// Helper: scans backward over SP* from index `idx` (exclusive), returning index or `usize::MAX` (flag `found`).
+@no_alloc
+fn skip_back_sp(eff: [u8], before: usize) -> (bool, usize) {
+    let mut k = before
+    while k > 0usize {
+        k -= 1usize
+        if eff[k] != LB_SP {
+            return (true, k)
+        }
+    }
+    (false, 0usize)
+}
+
+@no_alloc
+fn skip_cm_back(raw: [u8], idx: usize) -> usize {
+    let mut k = idx
+    while k > 0usize && (raw[k] == LB_CM || raw[k] == LB_ZWJ) && !is_sp_or_zw_or_hard(raw[k - 1usize]) {
+        k -= 1usize
+    }
+    k
+}
+
+@no_alloc
+fn prev_base(raw: [u8], idx: usize) -> (bool, usize) {
+    let b = skip_cm_back(raw, idx)
+    if b == 0usize {
+        return (false, 0usize)
+    }
+    (true, skip_cm_back(raw, b - 1usize))
+}
+
+/// Computes UAX #14 break decision between `i - 1` and `i` over effective classes `eff`
+/// (after LB1 & LB9/LB10), raw classes `raw`, and scalars `cps`.
+/// Returns `0` = no break, `1` = allowed, `2` = mandatory.
+@no_alloc
+fn lb_break_at(cps: [u32], raw: [u8], eff: [u8], i: usize, ri_odd: bool) -> u8 {
+    let prev = eff[i - 1usize]
+    let next = eff[i]
+    let prev_raw = raw[i - 1usize]
+    let prev_cp = cps[i - 1usize]
+    let next_cp = cps[i]
+
+    // LB4: BK !
+    if prev == LB_BK { return 2u8 }
+    // LB5: CR x LF; CR !; LF !; NL !
+    if prev == LB_CR && next == LB_LF { return 0u8 }
+    if prev == LB_CR || prev == LB_LF || prev == LB_NL { return 2u8 }
+    // LB6: x (BK | CR | LF | NL)
+    if is_hard_break(next) { return 0u8 }
+    // LB7: x SP; x ZW
+    if next == LB_SP || next == LB_ZW { return 0u8 }
+    // LB8: ZW SP* ÷
+    if prev == LB_ZW { return 1u8 }
+    if prev == LB_SP {
+        let (ok, k) = skip_back_sp(eff, i - 1usize)
+        if ok && eff[k] == LB_ZW { return 1u8 }
+    }
+    // LB8a: ZWJ x
+    if prev_raw == LB_ZWJ { return 0u8 }
+    // LB9: X (CM | ZWJ)* -> X already applied in `eff`; preserve non-break before CM/ZWJ
+    // when preceding raw char is not BK/CR/LF/NL/SP/ZW.
+    if (raw[i] == LB_CM || raw[i] == LB_ZWJ) && !is_sp_or_zw_or_hard(prev_raw) {
+        return 0u8
+    }
+    // LB11: x WJ; WJ x
+    if next == LB_WJ || prev == LB_WJ { return 0u8 }
+    // LB12: GL x
+    if prev == LB_GL { return 0u8 }
+    // LB12a: [^SP BA HY HH] x GL
+    if next == LB_GL && prev != LB_SP && prev != LB_BA && prev != LB_HY && prev != LB_HH {
+        return 0u8
+    }
+    // LB13: x CL; x CP; x EX; x SY
+    if next == LB_CL || next == LB_CP || next == LB_EX || next == LB_SY { return 0u8 }
+    // LB14: OP SP* x
+    if prev == LB_OP { return 0u8 }
+    if prev == LB_SP {
+        let (ok, k) = skip_back_sp(eff, i - 1usize)
+        if ok && eff[k] == LB_OP { return 0u8 }
+    }
+    // LB15a: (sot | BK | CR | LF | NL | OP | QU | GL | SP | ZW) [\p{Pi}&QU] SP* x
+    {
+        let mut qidx = i - 1usize
+        if eff[qidx] == LB_SP {
+            let (ok, k) = skip_back_sp(eff, qidx)
+            if ok { qidx = k } else { qidx = i }
+        }
+        if qidx < i && eff[qidx] == LB_QU && is_gc_pi(cps[qidx]) {
+            let (okp, pk) = prev_base(raw, qidx)
+            if !okp {
+                return 0u8
+            }
+            let b = eff[pk]
+            if b == LB_BK || b == LB_CR || b == LB_LF || b == LB_NL ||
+                b == LB_OP || b == LB_QU || b == LB_GL || b == LB_SP || b == LB_ZW
+            {
+                return 0u8
+            }
+        }
+    }
+    // LB15b: x [\p{Pf}&QU] (SP | GL | WJ | CL | QU | CP | EX | IS | SY | BK | CR | LF | NL | ZW | eot)
+    if next == LB_QU && is_gc_pf(next_cp) {
+        let mut j = i + 1usize
+        while j < eff.len() && (raw[j] == LB_CM || raw[j] == LB_ZWJ) {
+            j += 1usize
+        }
+        if j >= eff.len() {
+            return 0u8
+        }
+        let a = eff[j]
+        if a == LB_SP || a == LB_GL || a == LB_WJ || a == LB_CL || a == LB_QU ||
+            a == LB_CP || a == LB_EX || a == LB_IS || a == LB_SY || a == LB_BK ||
+            a == LB_CR || a == LB_LF || a == LB_NL || a == LB_ZW
+        {
+            return 0u8
+        }
+    }
+    // LB15c: SP ÷ IS NU
+    if prev == LB_SP && next == LB_IS {
+        let mut j = i + 1usize
+        while j < eff.len() && (raw[j] == LB_CM || raw[j] == LB_ZWJ) {
+            j += 1usize
+        }
+        if j < eff.len() && eff[j] == LB_NU {
+            return 1u8
+        }
+    }
+    // LB15d: x IS
+    if next == LB_IS { return 0u8 }
+    // LB16: (CL | CP) SP* x NS
+    if next == LB_NS {
+        let mut k = i - 1usize
+        if eff[k] == LB_SP {
+            let (ok, kk) = skip_back_sp(eff, k)
+            if ok { k = kk } else { k = i }
+        }
+        if k < i && (eff[k] == LB_CL || eff[k] == LB_CP) {
+            return 0u8
+        }
+    }
+    // LB17: B2 SP* x B2
+    if next == LB_B2 {
+        let mut k = i - 1usize
+        if eff[k] == LB_SP {
+            let (ok, kk) = skip_back_sp(eff, k)
+            if ok { k = kk } else { k = i }
+        }
+        if k < i && eff[k] == LB_B2 {
+            return 0u8
+        }
+    }
+    // LB18: SP ÷
+    if prev == LB_SP { return 1u8 }
+    // LB19: x [QU - \p{Pi}] ; [QU - \p{Pf}] x
+    if next == LB_QU && !is_gc_pi(next_cp) { return 0u8 }
+    if prev == LB_QU && !is_gc_pf(prev_cp) { return 0u8 }
+    // LB19a: [^EastAsian] x QU; x QU (eot|[^EastAsian]); QU x [^EastAsian]; (sot|[^EastAsian]) QU x
+    if next == LB_QU {
+        if !is_ea_fwh(prev_cp) { return 0u8 }
+        let mut j = i + 1usize
+        while j < eff.len() && (raw[j] == LB_CM || raw[j] == LB_ZWJ) { j += 1usize }
+        if j >= eff.len() || !is_ea_fwh(cps[j]) { return 0u8 }
+    }
+    if prev == LB_QU {
+        if !is_ea_fwh(next_cp) { return 0u8 }
+        let (okp, pk) = prev_base(raw, i - 1usize)
+        if !okp || !is_ea_fwh(cps[pk]) { return 0u8 }
+    }
+    // LB20: ÷ CB ; CB ÷
+    if prev == LB_CB || next == LB_CB { return 1u8 }
+    // LB20a: (sot | BK | CR | LF | NL | SP | ZW | CB | GL) (HY | HH) x (AL | HL)
+    if (prev == LB_HY || prev == LB_HH) && (next == LB_AL || next == LB_HL) {
+        let (okp, pk) = prev_base(raw, i - 1usize)
+        if !okp { return 0u8 }
+        let b = eff[pk]
+        if b == LB_BK || b == LB_CR || b == LB_LF || b == LB_NL ||
+            b == LB_SP || b == LB_ZW || b == LB_CB || b == LB_GL
+        {
+            return 0u8
+        }
+    }
+    // LB21: x BA; x HH; x HY; x NS; BB x
+    if next == LB_BA || next == LB_HH || next == LB_HY || next == LB_NS || prev == LB_BB {
+        return 0u8
+    }
+    // LB21a: HL (HY | HH) x [^HL]
+    if (prev == LB_HY || prev == LB_HH) && next != LB_HL {
+        let (okp, pk) = prev_base(raw, i - 1usize)
+        if okp && eff[pk] == LB_HL {
+            return 0u8
+        }
+    }
+    // LB21b: SY x HL
+    if prev == LB_SY && next == LB_HL { return 0u8 }
+    // LB22: x IN
+    if next == LB_IN { return 0u8 }
+    // LB23: (AL | HL) x NU; NU x (AL | HL)
+    if (prev == LB_AL || prev == LB_HL) && next == LB_NU { return 0u8 }
+    if prev == LB_NU && (next == LB_AL || next == LB_HL) { return 0u8 }
+    // LB23a: PR x (ID | EB | EM); (ID | EB | EM) x PO
+    if prev == LB_PR && (next == LB_ID || next == LB_EB || next == LB_EM) { return 0u8 }
+    if (prev == LB_ID || prev == LB_EB || prev == LB_EM) && next == LB_PO { return 0u8 }
+    // LB24: (PR | PO) x (AL | HL); (AL | HL) x (PR | PO)
+    if (prev == LB_PR || prev == LB_PO) && (next == LB_AL || next == LB_HL) { return 0u8 }
+    if (prev == LB_AL || prev == LB_HL) && (next == LB_PR || next == LB_PO) { return 0u8 }
+    // LB25: numeric expressions (exact Unicode 17.0.0 UAX #14 LB25 rules).
+    if prev == LB_NU && (next == LB_NU || next == LB_SY || next == LB_IS || next == LB_CL || next == LB_CP || next == LB_PR || next == LB_PO) {
+        return 0u8
+    }
+    if prev == LB_PR || prev == LB_PO {
+        if next == LB_NU { return 0u8 }
+        if next == LB_OP || next == LB_HY {
+            let mut j = i + 1usize
+            while j < eff.len() && (raw[j] == LB_CM || raw[j] == LB_ZWJ) { j += 1usize }
+            if j < eff.len() && eff[j] == LB_NU { return 0u8 }
+        }
+    }
+    if (prev == LB_OP || prev == LB_HY || prev == LB_IS) && next == LB_NU { return 0u8 }
+    if prev == LB_SY || prev == LB_IS {
+        if next == LB_NU || next == LB_SY || next == LB_IS || next == LB_CL || next == LB_CP || next == LB_PR || next == LB_PO {
+            let (mut okp, mut pk) = prev_base(raw, i - 1usize)
+            while okp && (eff[pk] == LB_SY || eff[pk] == LB_IS) {
+                let (o2, p2) = prev_base(raw, pk)
+                okp = o2
+                pk = p2
+            }
+            if okp && eff[pk] == LB_NU { return 0u8 }
+        }
+    }
+    if (prev == LB_CL || prev == LB_CP) && (next == LB_PR || next == LB_PO) {
+        let (mut okp, mut pk) = prev_base(raw, i - 1usize)
+        while okp && (eff[pk] == LB_SY || eff[pk] == LB_IS) {
+            let (o2, p2) = prev_base(raw, pk)
+            okp = o2
+            pk = p2
+        }
+        if okp && eff[pk] == LB_NU { return 0u8 }
+    }
+    // LB26: Hangul syllables
+    if prev == LB_JL && (next == LB_JL || next == LB_JV || next == LB_H2 || next == LB_H3) { return 0u8 }
+    if (prev == LB_JV || prev == LB_H2) && (next == LB_JV || next == LB_JT) { return 0u8 }
+    if (prev == LB_JT || prev == LB_H3) && next == LB_JT { return 0u8 }
+    // LB27: Hangul with PR/PO
+    if (prev == LB_JL || prev == LB_JV || prev == LB_JT || prev == LB_H2 || prev == LB_H3) && next == LB_PO { return 0u8 }
+    if prev == LB_PR && (next == LB_JL || next == LB_JV || next == LB_JT || next == LB_H2 || next == LB_H3) { return 0u8 }
+    // LB28: (AL | HL) x (AL | HL)
+    if (prev == LB_AL || prev == LB_HL) && (next == LB_AL || next == LB_HL) { return 0u8 }
+    // LB28a: Aksara (Indic/Brahmic orthographic syllables)
+    if prev == LB_AP && is_aksara_or_as(next, next_cp) { return 0u8 }
+    if is_aksara_or_as(prev, prev_cp) && (next == LB_VF || next == LB_VI) { return 0u8 }
+    if prev == LB_VI && is_aksara(next, next_cp) {
+        let (okp, pk) = prev_base(raw, i - 1usize)
+        if okp && is_aksara_or_as(eff[pk], cps[pk]) { return 0u8 }
+    }
+    if is_aksara_or_as(prev, prev_cp) && is_aksara_or_as(next, next_cp) {
+        let mut j = i + 1usize
+        while j < eff.len() && (raw[j] == LB_CM || raw[j] == LB_ZWJ) { j += 1usize }
+        if j < eff.len() && eff[j] == LB_VF { return 0u8 }
+    }
+    // LB29: IS x (AL | HL)
+    if prev == LB_IS && (next == LB_AL || next == LB_HL) { return 0u8 }
+    // LB30: (AL | HL | NU) x [OP - F/W/H]; [CP - F/W/H] x (AL | HL | NU)
+    if (prev == LB_AL || prev == LB_HL || prev == LB_NU) && next == LB_OP && !is_ea_fwh(next_cp) { return 0u8 }
+    if prev == LB_CP && !is_ea_fwh(prev_cp) && (next == LB_AL || next == LB_HL || next == LB_NU) { return 0u8 }
+    // LB30a: pair RI symbols using running `ri_odd` parity (ignoring CM/ZWJ attached to RI) -> O(1).
+    if prev == LB_RI && next == LB_RI {
+        if ri_odd { return 0u8 }
+    }
+    // LB30b: EB x EM; [ExtPict & Cn] x EM
+    if next == LB_EM && (prev == LB_EB || is_ext_pict_unassigned(prev_cp)) { return 0u8 }
+    // LB31: ALL ÷ ALL
+    1u8
+}
+
+/// Computes UAX #14 line break opportunities for `s`, returning UTF-8 byte offsets.
+/// Does not emit a leading break at offset 0; emits the mandatory/final opportunity at `s.len()` when non-empty.
+pub fn line_breaks(s: str) -> Vec<LineBreak> {
+    let (cps, offsets) = decode_scalars_with_offsets(s)
+    let n = cps.len()
+    let mut out: Vec<LineBreak> = Vec.new()
+    if n == 0usize {
+        return out
+    }
+    let mut raw: Vec<u8> = Vec.new()
+    let mut eff: Vec<u8> = Vec.new()
+    for i in 0usize..n {
+        let cp = cps[i]
+        let rc = linebreak_class(cp)
+        raw.push(rc)
+        if i == 0usize {
+            // LB10: leading CM or ZWJ behaves as AL.
+            eff.push(if rc == LB_CM || rc == LB_ZWJ { LB_AL } else { rc })
+        } else if (rc == LB_CM || rc == LB_ZWJ) && !is_sp_or_zw_or_hard(raw[i - 1usize]) {
+            let pe = eff[i - 1usize]
+            eff.push(pe)
+        } else if rc == LB_CM || rc == LB_ZWJ {
+            eff.push(LB_AL)
+        } else {
+            eff.push(rc)
+        }
+    }
+    // Note: keep eff_cp synced with LB9? LB15a/b, LB19a, LB28a, LB30, LB30b check base cp;
+    // build base_cps aligned with eff.
+    let mut base_cps: Vec<u32> = Vec.new()
+    for i in 0usize..n {
+        if i > 0usize && (raw[i] == LB_CM || raw[i] == LB_ZWJ) && !is_sp_or_zw_or_hard(raw[i - 1usize]) {
+            let pb = base_cps[i - 1usize]
+            base_cps.push(pb)
+        } else {
+            base_cps.push(cps[i])
+        }
+    }
+    let mut ri_odd = eff[0] == LB_RI
+    for i in 1usize..n {
+        let dec = lb_break_at(base_cps.as_slice(), raw.as_slice(), eff.as_slice(), i, ri_odd)
+        if dec == 1u8 {
+            out.push(LineBreak { byte_offset: offsets[i], kind: .Allowed })
+        } else if dec == 2u8 {
+            out.push(LineBreak { byte_offset: offsets[i], kind: .Mandatory })
+        }
+        if raw[i] != LB_CM && raw[i] != LB_ZWJ {
+            ri_odd = if eff[i] == LB_RI { !ri_odd } else { false }
+        }
+    }
+    let last_eff = eff[n - 1usize]
+    let final_kind = if is_hard_break(last_eff) { BreakKind.Mandatory } else { BreakKind.Allowed }
+    out.push(LineBreak { byte_offset: s.len(), kind: final_kind })
+    out
+}
+
+/// Returns break decisions aligned to scalar boundaries `[0..=cps.len()]`:
+/// `0` = no break, `1` = allowed, `2` = mandatory. (Index 0 is always `0`, index `n` is `1`.)
+pub fn line_break_flags(cps: [u32]) -> Vec<u8> {
+    let n = cps.len()
+    let mut flags: Vec<u8> = Vec.new()
+    if n == 0usize {
+        flags.push(1u8)
+        return flags
+    }
+    let mut raw: Vec<u8> = Vec.new()
+    let mut eff: Vec<u8> = Vec.new()
+    let mut base_cps: Vec<u32> = Vec.new()
+    for i in 0usize..n {
+        let cp = cps[i]
+        let rc = linebreak_class(cp)
+        raw.push(rc)
+        if i == 0usize {
+            eff.push(if rc == LB_CM || rc == LB_ZWJ { LB_AL } else { rc })
+            base_cps.push(cp)
+        } else if (rc == LB_CM || rc == LB_ZWJ) && !is_sp_or_zw_or_hard(raw[i - 1usize]) {
+            let pe = eff[i - 1usize]
+            let pb = base_cps[i - 1usize]
+            eff.push(pe)
+            base_cps.push(pb)
+        } else if rc == LB_CM || rc == LB_ZWJ {
+            eff.push(LB_AL)
+            base_cps.push(cp)
+        } else {
+            eff.push(rc)
+            base_cps.push(cp)
+        }
+    }
+    flags.push(0u8) // LB2: never break at start of text
+    let mut ri_odd = eff[0] == LB_RI
+    for i in 1usize..n {
+        flags.push(lb_break_at(base_cps.as_slice(), raw.as_slice(), eff.as_slice(), i, ri_odd))
+        if raw[i] != LB_CM && raw[i] != LB_ZWJ {
+            ri_odd = if eff[i] == LB_RI { !ri_odd } else { false }
+        }
+    }
+    flags.push(1u8) // LB3: always break at end of text
+    flags
+}
+
+fn trim_trailing_line_end(seg: str) -> str from seg {
+    let b = seg.as_bytes()
+    let mut end = b.len()
+    while end > 0usize {
+        let last = b[end - 1usize]
+        if last == 10u8 || last == 11u8 || last == 12u8 || last == 13u8 || last == 32u8 {
+            end -= 1usize
+        } else if end >= 2usize && b[end - 2usize] == 0xc2u8 && last == 0x85u8 {
+            // U+0085 NEL
+            end -= 2usize
+        } else if end >= 3usize && b[end - 3usize] == 0xe2u8 && b[end - 2usize] == 0x80u8 && (last == 0xa8u8 || last == 0xa9u8) {
+            // U+2028 LS, U+2029 PS
+            end -= 3usize
+        } else {
+            break
+        }
+    }
+    seg[0usize..end]
+}
+
+/// Wraps `s` into lines targeting at most `max_width` display columns using UAX #14 break opportunities.
+pub fn wrap_lines_ambiguous(s: str, max_width: usize, amb: AmbiguousWidth) -> Vec<String> {
+    let mut lines: Vec<String> = Vec.new()
+    if s.len() == 0usize {
+        return lines
+    }
+    let breaks = line_breaks(s)
+    let mut line_start = 0usize
+    let mut last_fit_end = 0usize
+    let mut has_fit = false
+    for i in 0usize..breaks.len() {
+        let br = breaks[i]
+        let cand = s[line_start..br.byte_offset]
+        let trimmed = trim_trailing_line_end(cand)
+        let w = display_width_ambiguous(trimmed, amb)
+        if br.kind == .Mandatory {
+            if w > max_width && has_fit && last_fit_end > line_start {
+                lines.push(String.from(trim_trailing_line_end(s[line_start..last_fit_end])))
+                line_start = last_fit_end
+                has_fit = false
+            }
+            lines.push(String.from(trim_trailing_line_end(s[line_start..br.byte_offset])))
+            line_start = br.byte_offset
+            has_fit = false
+        } else if w <= max_width {
+            last_fit_end = br.byte_offset
+            has_fit = true
+        } else if has_fit && last_fit_end > line_start {
+            lines.push(String.from(trim_trailing_line_end(s[line_start..last_fit_end])))
+            line_start = last_fit_end
+            last_fit_end = br.byte_offset
+            has_fit = display_width_ambiguous(trim_trailing_line_end(s[line_start..br.byte_offset]), amb) <= max_width
+        } else {
+            lines.push(String.from(trim_trailing_line_end(cand)))
+            line_start = br.byte_offset
+            has_fit = false
+        }
+    }
+    if line_start < s.len() {
+        lines.push(String.from(trim_trailing_line_end(s[line_start..s.len()])))
+    }
+    lines
+}
+
+/// Wraps `s` into lines targeting at most `max_width` display columns (Ambiguous = width 1).
+pub fn wrap_lines(s: str, max_width: usize) -> Vec<String> {
+    wrap_lines_ambiguous(s, max_width, .Narrow)
+}
