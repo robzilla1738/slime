@@ -226,12 +226,6 @@
   }
  },
  "active": {
-  "H09": {
-   "agent": "oak",
-   "branch": "v0.1.0/work/H09-split-lowering-and-mir",
-   "since": "2026-12-30T03:45:47Z",
-   "until": "2026-12-30T15:45:47Z"
-  },
   "H14": {
    "agent": "larch",
    "branch": "v0.1.0/work/H14-split-the-c-runtimes-and-set-their-edge",
@@ -348,6 +342,14 @@
    "evidence": "docs/v0.1.0/evidence/orders/H08/README.md",
    "since": "2026-12-30T03:45:44Z",
    "submitted": "2026-12-30T03:48:21Z"
+  },
+  "H09": {
+   "agent": "oak",
+   "branch": "v0.1.0/work/H09-split-lowering-and-mir",
+   "commit": "d627650d66830db46bb3fd7c457a57f3c31c41ce",
+   "evidence": "docs/v0.1.0/evidence/orders/H09/README.md",
+   "since": "2026-12-30T03:45:47Z",
+   "submitted": "2026-12-30T04:01:08Z"
   },
   "H10": {
    "agent": "willow",
