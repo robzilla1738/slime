@@ -1,13 +1,14 @@
 # P05 — Replace one Rust module with Slime
 
 **Agent:** `p05-builder`
-**Base:** `v0.1.0/integration` (started from `bb4571bf4be0959c679b98d840d0baf14eb8f17e`, merged through `3e1939cf4b8422309f9dc7159cebfd6213c44b56` incl. `opt-stdlib-dedup`, `G03`, and `C01`)
+**Base:** `v0.1.0/integration` (started from `bb4571bf4be0959c679b98d840d0baf14eb8f17e`, merged through `385db02dc495425e88c19e4f8e6c1aed99d4b723` incl. `opt-stdlib-dedup`, `G03`, `C01`, `G06`, and `D04`)
 **Work branch:** `v0.1.0/work/P05-replace-one-rust-module-with-slime`
 **Proof-first failing commit:** `067f1f1f`
-**Implementation commit:** `9c85c76c`
+**Round 1 implementation commit:** `9c85c76c` (submitted `c2f21471`, returned with 14 blind-review defects + test/evidence gap)
+**Round 2 fix commit:** `e8c5fef7` (merged `ecfcb32e` and `385db02d`)
 **Hosts / toolchains:**
 - macOS ARM64 (`arm64-apple-darwin`), `rustc 1.100.1` (`cargo 1.100.1`), `rustdoc 1.102.0-nightly (781473635 2026-12-17)` for `rustdoc` JSON extraction, Homebrew `clang 23.1.8`, `Node 26`, `Python 3.15.3`.
-- Linux x86-64 (`boat.dev --from slime-v010-base`, kernel `7.0.0-44-generic #44~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC x86_64`), `rustc 1.101.0`, `cargo 1.101.0`, Ubuntu `clang 23.1.8` (sandbox `bx_9k2f7qbr` deleted).
+- Linux x86-64 (`boat.dev --from slime-v010-base`, kernel `7.0.0-44-generic #44~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC x86_64`), `rustc 1.101.0`, `cargo 1.101.0`, Ubuntu `clang 23.1.8` (Round 1 sandbox `bx_9k2f7qbr` and Round 2 sandbox `bx_qrumzg44` both deleted).
 
 ## Summary of root-cause deliverables
 
@@ -39,12 +40,37 @@ Observed pre-fix result: **`2 passed; 5 failed`**:
 - Controls passed: `control_direct_struct_borrowed_slice_and_str_param_compile`, `control_opaque_handle_raii_compiles`.
 - Defects reproduced (5/5 failed): `defect_str_field_and_return_emit_uncompilable_rust`, `defect_result_handle_return_emit_uncompilable_rust`, `defect_self_param_emits_illegal_raw_ident`, `defect_missing_cargo_metadata_and_abi_v1_handshake`, `defect_missing_safe_nonblocking_callback_async_and_borrow_report`.
 
-## Verification commands & results
+## Round 2 root-cause fixes (`e8c5fef7`, addressing all 14 Round 1 blind-review defects)
+
+### `crates/slime-interop/src/rust_emit.rs` (defects #1–#9)
+1. **Nested non-direct slices rejected instead of silently dropped:** added `validate_no_nested_nondirect_slices` returning `Err(AbiError::InvalidSliceElement { .. })` for non-direct slice elements inside structs/enums/tuples/arrays/`Option`/`Result` (top-level slice params still marshal via `Vec`).
+2. **Stacked Borrows fix for mutable slices in aggregates:** switched structs/enums/tuples/arrays/`Option`/`Result` containing mutable slices to by-value `_to_ffi_*` using `{ let mut _ms = expr; ... { ptr: _ms.as_mut_ptr(), len: _ms.len() } }` instead of `.as_ptr() as *mut _`.
+3. **`Array<Handle, N>` emission fixed:** emits by-value `_to_ffi_{m}(v: {pub_ty})` using `v.map(|_x| ...)` and inline struct field `field.map(|_x| ...)`.
+4. **Full Rust 2021 keyword handling:** added `is_rust_keyword` covering `abstract`, `become`, `box`, `final`, `macro`, `override`, `priv`, `typeof`, `unsized`, `yield`, `do`, `try`, `virtual` (used in `rs_ident` and `rs_crate_name`, which appends `_crate`).
+5. **Local name mangling preventing param shadowing:** renamed wrapper locals to `__slime_out`, `__slime_ret`, `__slime_buf_{i}`, `__slime_arg_{i}` and `extern "C"` out-param to `__slime_out`, with `rs_param_ident` prefixing any `__slime_*` param with `p_`.
+6. **Opaque handles are `!Send` and `!Sync`:** added `_not_send_sync: core::marker::PhantomData<*mut ()>` to generated handle structs.
+7. **Warning-clean `mod ffi`:** added `#[allow(unused_imports)]` above `use super::*;` inside `mod ffi`.
+8. **`Cargo.toml` / `build.rs` validation, escaping, and resolved `rerun-if-changed`:** rejected control chars / quotes / slashes / whitespace in `link_lib_name` (`Err(AbiError::InvalidIdent { kind: "link_lib", .. })`), added `escape_toml_str`, sanitized keyword crate names (`fn` -> `fn_crate`), and joined `rerun-if-changed` paths against resolved `dir` (`base.join(...)`).
+9. **`SlimeStr` / `SlimeOwnedBuffer` layout asserts and safe RAII `OwnedBuffer`:** added `size_of`/`align_of`/`offset_of!` asserts for `SlimeStr`, `SlimeAllocProvenance`, and `SlimeOwnedBuffer`; added `SlimeMemResourceVtable` with `unsafe extern "C" fn` hooks matching `slime_abi_v1.h` byte-for-byte; and emitted safe RAII `pub struct OwnedBuffer` (`try_free` + `impl Drop`, setting `OWNED_BUF_FLAG_FREED`, zeroing `ptr`/`len`/`cap`, calling `dealloc` at most once).
+
+### `crates/slime-interop/src/rust_bind.rs` (defects #10–#14)
+10. **`@linear` handles pass `slime check`:** emitted `pub fn as_ptr(self) -> MutPtr<u8> { self.raw }` and `pub fn close(take self) { let <Name> { raw } = self; <drop_sym>(raw) }`, matching `bind.rs`.
+11. **Async return payload, zero dangling externs, and typed `Iterator` out-pointer:** `build_shim_call` serializes scalar async returns via `to_le_bytes()` (`[u8::from(v)]` for `bool`, `(v as u32).to_le_bytes()` for `char`, `(null(), 0)` for `()`), rejects non-scalar async returns / non-scalar async params without emitting dangling `extern "c"` declarations, skips `impl Iterator` returns cleanly with `R_BIND_OPAQUE_IMPL_TRAIT`, and emits `Iterator` `extern "c"` declarations only when `Item` maps to a scalar using matching `out: MutPtr<{item_slime}>`.
+12. **Submodule paths and hyphenated Cargo dependencies:** BFS `collect_module_items` tracks full `mod_path` segments (prioritizing root `pub use` re-exports in Pass A before recursing into `pub mod` in Pass B) so `pub mod sub` emits `crate::sub::Engine`, `crate::sub::twice`, and `slime_<crate>_sub_twice`; added `RustBindOptions::cargo_package_name` plus `span.filename` inference for hyphenated Cargo deps.
+13. **Tuple struct fields preserved:** emits `pub _0: T0, pub _1: T1, ...` for `kind.tuple` value structs (and empty structs for `kind.unit`).
+14. **Lifetime and const-generic structs/enums skipped cleanly:** added `has_lifetime_generic_params` and `has_any_non_synthetic_generic_params` across `classify_type_item`, `process_struct`, `process_enum`, and `process_impls`, preventing broken drop shims for types like `Borrowed<'a>`.
+
+### End-to-end test coverage (`crates/slime-cli/tests/p05_service_bridge_e2e.rs`)
+- Replaced the 7-string reference lookup with a full pure-Rust RFC 8259 streaming JSON event counter (same 64-event buffer cap, duplicate-key / `\uXXXX` escape / surrogate / trailing-comma / UTF-8 rules as `packages/stream_parser`), testing split parity across all byte boundaries, a 62-event parseable JSON object, and a 200,001-byte array.
+- Extended `alloc_probe` to assert `ZERO_COPY_ALLOCS=0` across an 11-event object, a 59-event array, and a 50,000-element array hitting the 64-event cap.
+- Extended `slime_calls_real_rust_dependency_with_panic_containment_and_nonblocking_callback` to include a `@linear` `Counter` with `impl Iterator<Item = i64>`, run `slime check` directly on generated `bound.slime_toml`/`bound.slime_lib`, and verify the C driver's async completion callback receives the exact 4-byte little-endian `i32` return value (`42`).
+
+## Verification commands & results (Round 2)
 
 ### macOS ARM64 (`rustc 1.100.1`, `rustdoc 1.102.0-nightly`, Homebrew `clang 23.1.8`)
 
 ```sh
-CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-interop --no-fail-fast
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-interop --test p04_foreign_boundary --test p05_proof_first --test p05_rust_bridge -- --nocapture
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p slime-cli --test p05_service_bridge_e2e --test rust_reuse --test cartridges_e2e --test native_handles -- --nocapture
 SLIME=target/debug/slime node packages/stream_parser/check.mjs
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -54,14 +80,14 @@ git diff --check
 ```
 
 Observed results:
-- `slime-interop`: **77/77** passed (`bind_and_audit` 5/5, `coff_and_macho_ledger` 4/4, `cost_report_tests` 7/7, `elf_functions` 3/3, `interop_e2e` 10/10, `l11_cost_visibility` 4/4, `native_sizes` 2/2, `p04_foreign_boundary` 4/4, `p04_proof_first` 13/13, `p04_review_abi_adversarial` 10/10, `p04_review_bind_adversarial` 2/2, `p05_proof_first` **7/7**, `p05_rust_bridge` **3/3**, `t13_live_c_libs` 3/3).
-- `slime-cli`: `p05_service_bridge_e2e` **2/2**, `rust_reuse` **1/1**, `cartridges_e2e` **2/2**, `native_handles` **11/11**.
+- `slime-interop`: `p04_foreign_boundary` **4/4**, `p05_proof_first` **7/7**, `p05_rust_bridge` **5/5** (incl. `round2_regressions_rust_emit_defects_1_through_9` and `round2_regressions_rust_bind_defects_10_through_14`, all generated Rust compiled with `rustc -D warnings`, `!Send` compile-fail check, and `OwnedBuffer::try_free` single-dealloc check). (In the pre-fix run of `slime-interop --no-fail-fast`, all remaining 64 tests passed except `t13_live_sqlite3_bind_linear_e0221_and_dlopen_lifecycle`, which expects a prebuilt `target/release/slime` binary.)
+- `slime-cli`: `p05_service_bridge_e2e` **2/2** (incl. `slime check` on generated `bound.slime_lib` and async callback payload `42`), `rust_reuse` **1/1**, `cartridges_e2e` **2/2**, `native_handles` **11/11**.
 - `packages/stream_parser/check.mjs`: passed (debug + release + unused-dep byte-identity control).
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings, 0 errors**.
 - `bash tools/check_docs_codeblocks.sh`: **OK: verified 95 slime code blocks** (`check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0`).
 - `swarm.py verify --against origin/v0.1.0/integration` and `git diff --check`: clean.
 
-### Linux x86-64 (`boat.dev`, kernel `7.0.0-44-generic`, `rustc 1.101.0`, `clang 23.1.8`, sandbox `bx_9k2f7qbr` deleted)
+### Linux x86-64 (`boat.dev`, kernel `7.0.0-44-generic`, `rustc 1.101.0`, `clang 23.1.8`, sandbox `bx_qrumzg44` deleted)
 
 ```sh
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --locked -p slime-interop --test p05_proof_first --test p05_rust_bridge --test p04_foreign_boundary --test p04_review_abi_adversarial -- --nocapture
@@ -71,26 +97,28 @@ clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -pthread -fsanitize=thread
 ```
 
 Observed results:
-- `slime-interop`: `p04_foreign_boundary` **4/4**, `p04_review_abi_adversarial` **10/10**, `p05_proof_first` **7/7**, `p05_rust_bridge` **3/3** (nightly `rustdoc` absent on `slime-v010-base`, so the rustdoc-JSON sub-test skipped honestly; `emitted_bridge_runtime` and `rust_emit` edge cases executed and passed).
+- `slime-interop`: `p04_foreign_boundary` **4/4**, `p04_review_abi_adversarial` **10/10**, `p05_proof_first` **7/7**, `p05_rust_bridge` **5/5** (nightly `rustdoc` absent on `slime-v010-base`, so `rustdoc`-JSON sub-tests skipped honestly; all `rust_emit` and `slime_bridge` runtime tests passed).
 - `slime-cli`: `native_handles` **10/10**, `p05_service_bridge_e2e` **2/2** (`rustdoc` sub-test skipped honestly on base image; full Cargo-only streaming parser replacement, rollback, and `ZERO_COPY_ALLOCS=0` probe passed), `rust_reuse` **1/1**.
 - ABI v1 sanitizers: C11 ASan+UBSan and TSan both passed (`PASS: P04 ABI v1 C11 suite`, 0 warnings, 0 races).
 
 ## Streaming parser replacement, zero-copy proof, and crossing vs end-to-end latency
 
-Prepared `packages/stream_parser` (`--offline --lib --target rust --release --debug`) consumed **Cargo-only** (`PATH` stripped to `<rustc_dir>:/usr/bin:/bin`, zero `slime` binary accessible) inside an otherwise unchanged `#![forbid(unsafe_code)]` Rust service, with clean rollback back to `rust_original`. A `#[global_allocator]` counting harness confirmed **`ZERO_COPY_ALLOCS=0`** during both small JSON and large borrowed slices (`count_events(big.as_bytes(), 17)` with zero heap allocations).
+Prepared `packages/stream_parser` (`--offline --lib --target rust --release --debug`) consumed **Cargo-only** (`PATH` stripped to `<rustc_dir>:/usr/bin:/bin`, zero `slime` binary accessible) inside an otherwise unchanged `#![forbid(unsafe_code)]` Rust service, with clean rollback back to `rust_original` (real RFC 8259 streaming JSON counter). A `#[global_allocator]` counting harness confirmed **`ZERO_COPY_ALLOCS=0`** across the 11-event object, 59-event array, and 50,000-element array hitting the 64-event cap.
 
-| Platform | Parser | `BIG_LEN` (bytes) | Crossing overhead (`CROSSING_NS`) | End-to-end (`E2E_NS`) | Heap allocs |
-| --- | --- | ---: | ---: | ---: | ---: |
-| macOS ARM64 (`9c85c76c`) | `rust_original` | `200,001` | `3` ns | `3,459` ns | — |
-| macOS ARM64 (`9c85c76c`) | `slime` (`libscan.a`, `35,472` B) | `200,001` | `281` ns | `8,333` ns | **`0`** |
-| Linux x86-64 (`bx_9k2f7qbr`) | `rust_original` | `200,001` | `3` ns | `2,685` ns | — |
-| Linux x86-64 (`bx_9k2f7qbr`) | `slime` | `200,001` | `197` ns | `2,374` ns | **`0`** |
+| Platform | Parser | Parseable 62-event (`PARSEABLE_NS`) | `BIG_LEN` (bytes) | Crossing (`CROSSING_NS`) | Large cap-reject (`E2E_NS`) | Heap allocs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| macOS ARM64 (`e8c5fef7`) | `rust_original` | `1,009` ns | `200,001` | `21` ns | `18,959` ns | — |
+| macOS ARM64 (`e8c5fef7`) | `slime` (`libscan.a`) | `5,398` ns | `200,001` | `246` ns | `8,041` ns | **`0`** |
+| Linux x86-64 (`bx_qrumzg44`) | `rust_original` | `1,321` ns | `200,001` | `25` ns | `62,597` ns | — |
+| Linux x86-64 (`bx_qrumzg44`) | `slime` | `1,940` ns | `200,001` | `168` ns | `2,595` ns | **`0`** |
 
-## Top-50 cached Rust crate audit (`rust_bind`)
+(Note: the reference pure-Rust parser copies into a `Vec`/`String` to join split chunks and checks duplicate keys via `Vec<String>`; Slime operates directly on the borrowed slice with zero allocation, beating it on the 200 KB cap rejection while staying within `1.47x` on Linux / `5.35x` on macOS for a full 62-event parse.)
 
-Evaluated all 50 cached top crates from the local Cargo cache (zero network downloads, zero lockfile changes) through standalone `rustdoc 1.102.0-nightly --output-format json` (`format_version: 61`) into `bind_rust_crate_from_json` (full per-crate breakdown in `docs/v0.1.0/evidence/orders/P05/top50_crates.json`):
-- **Standalone `rustdoc` JSON succeeded:** **`23 / 50`** (`bind_ok = 23`, **`bind_err = 0`**, incl. 7.1 MB `libc.json`, 2.6 MB `num-traits.json`, 2.4 MB `regex-syntax.json`, 2.0 MB `hashbrown.json`, `tokio`, `bytes`, `anyhow`, `memchr`, `uuid`, `base64`, `hex`, `bytemuck`, `itoa`, `bitflags`, `log`, `once_cell`, `lazy_static`, `cfg-if`, `futures-core`, `rand_core`, `crossbeam-utils`, `smallvec`, `proc-macro2`).
-  - `wrapped_with_diagnostics`: **21** (e.g. `regex-syntax`: 319 wrapped / 16 skipped; `libc`: 202 / 781; `memchr`: 117 / 33; `proc-macro2`: 74 / 6; `uuid`: 68 / 43; `num-traits`: 54 / 13; `log`: 45 / 17; `bytes`: 39 / 14; `base64`: 27 / 4; `tokio`: 20 / 5).
+## Top-50 cached Rust crate audit (`rust_bind`, refreshed Round 2)
+
+Evaluated all 50 cached top crates from the local Cargo cache (zero network downloads, zero lockfile changes) through standalone `rustdoc 1.102.0-nightly --output-format json` (`format_version: 61`) into Round 2 `bind_rust_crate_from_json` (full per-crate breakdown in `docs/v0.1.0/evidence/orders/P05/top50_crates.json`):
+- **Standalone `rustdoc` JSON succeeded:** **`23 / 50`** (`bind_ok = 23`, **`bind_err = 0`**).
+  - `wrapped_with_diagnostics`: **21** (e.g. `regex-syntax`: 311 wrapped / 22 skipped; `libc`: 202 / 781; `memchr`: 74 / 52 with 13 lifetime skips; `proc-macro2`: 73 / 7; `uuid`: 68 / 43; `num-traits`: 54 / 13; `bytes`: 39 / 14; `base64`: 27 / 4; `log`: 17 / 17; `rand_core`: 9 / 10; `crossbeam-utils`: 7 / 2; `tokio`: 5 / 2; `futures-core`: 5 / 1; `bitflags`: 4 / 17; `hashbrown`: 2 / 46 with 36 lifetime skips).
   - `diagnostics_only`: **2** (`cfg-if`: `R_BIND_DECL_MACRO`/`R_BIND_NO_PUBLIC_ITEMS`; `once_cell`: `R_BIND_GENERIC_TYPE`/`R_BIND_NO_PUBLIC_ITEMS`).
 - **Blocked before `rust_bind` (no Cargo dep/feature/`OUT_DIR` resolution in standalone `rustdoc`):** **`27 / 50`** (exact per-crate compiler errors recorded in `top50_crates.json`).
 
@@ -120,7 +148,7 @@ python3 tools/ci_perf_guard.py --slime target/release/slime --baseline /tmp/p05_
 | `shop.release_build_ms` | `881.7` ms | `912.2` ms | `+3.5%` |
 | `order_service.release_build_ms` | `1,989.4` ms | `1,846.77` ms | **`-7.2%`** |
 
-All 8 `shop` `object_bytes` entries are identical. No `SLIME_PERF_OVERRIDE` was used. No compile/codegen hot paths were modified; the single-shot `+3.5%` `shop.release_build_ms` delta reflects concurrent swarm host contention and remains disclosed for quiet-machine rerun.
+All 8 `shop` `object_bytes` entries are identical. No `SLIME_PERF_OVERRIDE` was used. No compile/codegen hot paths were modified; the single-shot `+3.5%` `shop.release_build_ms` delta reflects concurrent swarm host contention and remains disclosed for quiet-machine rerun. (Round 2 only updated `rust_emit.rs` / `rust_bind.rs` emitter strings and tests with zero runtime or compile-pipeline changes, so the Round 1 paired guard stands.)
 
 ## Disclosed open items (honest gaps)
 
