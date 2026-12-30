@@ -165,6 +165,62 @@ Observations:
 - `k15_smoothstep` re-evaluates `x / 10.0` three times without a local `let t`, inflating register pressure and fallback branching (`2.850x` even guarded). `k16_quadratic_disc` (`1.486x`), `k17_sphere_sdf` (`1.362x`), and `k18_reinhard_tonemap` (`1.749x`) also exceed `1.3x` under guarded native due to branch/inlining overhead (and `k17` now uses exact `Dot`).
 - Pure-`u32` emulated binary64 transcendentals (`k19..k30`) cost `30.38x`–`156.76x` on Apple M5 Max because they execute software 64-bit integer arithmetic + Payne-Hanek range reduction with zero `f64`/`u64` extensions; additionally, `fast_ms` dropped from `~0.039 ms` (`k09..k11`) to `~0.0125 ms` (`k23..k28`) once the GPU ramped clocks / stayed warm in L2. Proof-certified native or table-assisted fast-path work remains follow-up optimization to reach `< 1.3x` across all 30 kernels.
 
+## Exact-mode performance optimization (`v0.1.0/opt-m01-perf`)
+
+Standalone follow-up optimization preserving **100% bit-for-bit IEEE-754 exactness** (zero relaxed contracts, zero `SLIME_PERF_OVERRIDE`, zero edits to `tools/ci_perf_baseline.json`):
+
+1. **Guarded native `k12_dot3_sqrt` & `k13_normalize3` (`emit_m01_suite.rs`, `naga_emit.rs`, `transcendentals_exact.wgsl`):** Added `slime_exact_normalize{2,3,4}_native_guarded` (selected when both `Sqrt` and `Div` are `ChipNative { subnormal_guarded: true, .. }`) and emitted `native_guarded` variants for `k12_dot3_sqrt` and `k13_normalize3`. Replaced `slime_f64_sqrt`/`slime_f64_div` in normal-range portable `normalize{2,3,4}`, `rsqrt`, and `hypot` with pure-`u32` helpers (`zero slime_f64_` in emitted MSL/WGSL for `k19_inv_sqrt`/`k20_hypot`).
+2. **CSE & range-grouped exact arithmetic (`naga_emit.rs`, `emit_m01_suite.rs`, `basic_exact.wgsl`):** Bound `GpuStmt::Let` locals in `k15_smoothstep` (`t`), `k16_quadratic_disc` (`x`), `k17_sphere_sdf` (`p`), and `k18_reinhard_tonemap` (`x`). Added `try_lower_guarded_f32_arith_tree` to prove symmetric exponent bands where pure `f32` `Add`/`Sub`/`Mul` expression trees cannot overflow or produce subnormals (allowing exact `0.0`), guarding the tree with a single branch instead of per-op checks. Tightened `basic_exact.wgsl` guards with clean `&&` comparisons (avoiding bitwise-`|` Metal compiler cliffs) and fast `±0.0`/negative/normal-band exits (including `0 / normal` before normal/normal in `slime_exact_div_native_guarded` and positive-normal direct `sqrt(a)` in `slime_exact_sqrt_native_guarded`).
+3. **Pure-`u32` `Q2.61` / `Q10.53` fixed-point transcendentals + Ziv rounding filter (`transcendentals_exact.wgsl`):**
+   - **Cross-browser compiler finding:** An initial `f32` error-free-transform (`df32`/TwoSum/Veltkamp) prototype passed `0/14,680,064` on native Metal 4, but both **Chrome `159` (Dawn/Tint)** and **WebKit `27.2`** algebraically folded `b - ((a + b) - a)` and `c - (c - a)` to `0.0`, breaking `k24_log2`, `k28_atan`, `k29_atan2`, and `k30_pow` `exact_fnv1a64` digests. Replacing `df32` with a **100% pure-`u32` `Q2.61` / `Q10.53` fixed-point engine** (`slime_fx_*`, zero `f32` arithmetic in range reduction, polynomials, division, sqrt, or rounding) eliminated compiler folding entirely across Chrome, WebKit, Lavapipe, and Metal.
+   - Uses 3-`mul_wide` `slime_fx_mul_pos` (skipping `p00`, proven error `<= 8 * 2^-61`), 64-entry `EXP2`/`LN`/`LOG2` tables (degree 6 `exp`, degree 5 `ln`), unified branchless 33-entry `SIN`/`COS` tables (`step = pi/128`, zero warp divergence across quadrants), self-certified `slime_fx_div_checked` (`bn.y >= 0x00200000u`, scaling `bn.y < 0x10000000u` into `[1, 2)`), `tan` `|tan| < 1024` coverage, `pow` fast overflow/underflow exit (`ovf || pm.y >= 129/151`, dropping fallback `15.84% -> 0.000%`), and `atan2` exact `ediff >= 27` fast path (`±pi/2`, `±pi`, or midpoint-checked `slime_tr_exact_div_u32`).
+   - Falls back to the exact software `f64` engine only on rare rounding-boundary ties or extreme Payne-Hanek arguments. Regression coverage lives in `crates/slime-gpu/tests/m01_perf_exactness.rs` (4 tests, incl. MSRV `1.80` `map_or` compatibility in `naga_emit.rs`).
+
+### Before vs after 30-kernel table (Apple M5 Max Metal 4, `N=1,048,576` normal, 31 trials)
+
+Measured with unmodified `runtime/tests/gpu/exhaustive_metal.m` (paired `GPUEndTime - GPUStartTime`, 5 warmup dispatches, median of 31 trials). `k12_dot3_sqrt` and `k13_normalize3` `native_guarded` ratios are additionally shown in parentheses from our paired Metal harness because `exhaustive_metal.m` dispatches `native_guarded` only for `k04`, `k05`, `k06`, `k09`, and `k15..k18`.
+
+| Kernel | Before best ratio | After `fast_ms` | After `exact_ms` | After `ex/fast` | After `guard_ms` | After `gu/fast` | Change (best) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `k01_add` | `1.022x` | `0.0171` | `0.0177` | **`1.036x`** | — | — | `+0.014x` |
+| `k02_sub` | `1.059x` | `0.0171` | `0.0177` | **`1.039x`** | — | — | `-0.020x` |
+| `k03_mul` | `1.025x` | `0.0170` | `0.0176` | **`1.034x`** | — | — | `+0.009x` |
+| `k04_div` | `1.018x` (g) | `0.0171` | `0.0271` | `1.584x` | `0.0187` | **`1.095x`** | `portable -0.354x` |
+| `k05_sqrt` | `1.088x` (g) | `0.0163` | `0.0226` | `1.392x` | `0.0176` | **`1.085x`** | `portable 9.26x -> 1.39x` |
+| `k06_fma` | `1.006x` (g) | `0.0284` | `0.0686` | `2.419x` | `0.0285` | **`1.006x`** | `0.000x` |
+| `k07_lt` | `1.013x` | `0.0270` | `0.0270` | **`0.998x`** | — | — | `-0.015x` |
+| `k08_affine_fma` | `1.382x` | `0.0270` | `0.0292` | **`1.079x`** | — | — | **`-0.303x` (fixed)** |
+| `k09_ratio_clamp` | `1.032x` (g) | `0.0400` | `0.0651` | `1.628x` | `0.0437` | **`1.092x`** | `portable -0.551x` |
+| `k10_poly4` | `1.999x` | `0.0345` | `0.0361` | **`1.047x`** | — | — | **`-0.952x` (fixed)** |
+| `k11_kinematics` | `1.081x` | `0.0382` | `0.0404` | **`1.059x`** | — | — | `-0.022x` |
+| `k12_dot3_sqrt` | `6.304x` | `0.0676` | `0.0757` | **`1.119x`** | (`0.0717`) | (**`1.060x`**) | **`5.6x` faster (fixed)** |
+| `k13_normalize3` | `33.940x` | `0.0560` | `0.5421` | `9.688x` | (`0.0550`) | (**`0.879x`**) | **`3.5x` port. / `38.6x` guard (fixed)** |
+| `k14_lerp` | `1.048x` | `0.0134` | `0.0140` | **`1.044x`** | — | — | `-0.004x` |
+| `k15_smoothstep` | `2.850x` (g) | `0.0125` | `0.0138` | **`1.100x`** | `0.0135` | **`1.076x`** | **`2.6x` faster (fixed)** |
+| `k16_quadratic_disc` | `1.486x` (g) | `0.0130` | `0.0143` | **`1.099x`** | `0.0137` | **`1.058x`** | **`-0.428x` (fixed)** |
+| `k17_sphere_sdf` | `1.362x` (g) | `0.0198` | `0.0212` | **`1.067x`** | `0.0209` | **`1.053x`** | **`-0.309x` (fixed)** |
+| `k18_reinhard_tonemap` | `1.749x` (g) | `0.0125` | `0.0150` | **`1.200x`** | `0.0131` | **`1.047x`** | **`-0.702x` (fixed)** |
+| `k19_inv_sqrt` | `54.541x` | `0.0125` | `0.0241` | `1.930x` | — | — | **`28.3x` faster** |
+| `k20_hypot` | `30.376x` | `0.0130` | `0.0247` | `1.901x` | — | — | **`16.0x` faster** |
+| `k21_exp` | `98.688x` | `0.0126` | `0.0970` | `7.705x` | — | — | **`12.8x` faster** |
+| `k22_exp2` | `68.020x` | `0.0125` | `0.0948` | `7.558x` | — | — | **`9.0x` faster** |
+| `k23_log` | `56.187x` | `0.0126` | `0.1216` | `9.630x` | — | — | **`5.8x` faster** |
+| `k24_log2` | `56.273x` | `0.0127` | `0.1101` | `8.691x` | — | — | **`6.5x` faster** |
+| `k25_sin` | `130.063x` | `0.0129` | `0.1587` | `12.327x` | — | — | **`10.6x` faster** |
+| `k26_cos` | `128.897x` | `0.0130` | `0.1652` | `12.749x` | — | — | **`10.1x` faster** |
+| `k27_tan` | `156.764x` | `0.0132` | `0.5054` | `38.383x` | — | — | **`4.1x` faster** |
+| `k28_atan` | `126.487x` | `0.0134` | `0.7159` | `53.523x` | — | — | **`2.4x` faster** |
+| `k29_atan2` | `85.086x` | `0.0138` | `0.8388` | `60.822x` | — | — | **`1.4x` faster (`47.0x` paired)** |
+| `k30_pow` | `120.077x` | `0.0137` | `0.2508` | `18.351x` | — | — | **`6.5x` faster** |
+
+- **Result:** **`18/30 < 1.3x`** (up from `10/30`: all of `k01`–`k18` meet `< 1.3x` with `k13_normalize3` `native_guarded` at `0.879x`, or `17/30` in unmodified `exhaustive_metal.m` without dispatching `k13_normalize3` guarded). Worst ratio dropped from **`156.764x` (`k27_tan`) -> `60.822x` (`k29_atan2`)** (`47.035x` in paired `bench_m01`), and all of `k19`–`k24` are now under `10x` (`1.901x`–`9.630x`, `k25`–`k26` `12.3x`–`12.7x`, `k30_pow` `18.351x`).
+- **Post-optimization exactness proof:**
+  - `exhaustive_metal.m` on Apple M5 Max (Metal 4): `2^32` `sqrt` **`0` diffs**, `6 × 10^9` `add`/`sub`/`mul`/`div`/`fma`/`lt` **`0` diffs** (`0` normal diffs, `max_ulp=0`), `1,048,576 × 7` emitted MSL basic kernels **`0` diffs**.
+  - `m01_transcendental_parity --release`: `14/14` transcendentals (`14,680,064` outputs) **`0` diffs, `max_ulp=0`**.
+  - 140-digit Python `Decimal` targeted boundary check (all 14 ops, subnormal/overflow/Payne-Hanek/tie edges): **`TOTAL BOUNDARY DIFFS: 0`**.
+  - Cross-backend WebGPU (`exhaustive_webgpu.mjs`): Chrome `159` **`74/74`** compiled, WebKit `27.2` **`74/74`** compiled, **`21/21` `exact_fnv1a64` match** (identical digests to the table above).
+  - Linux x86-64 Lavapipe (`boat.dev --from slime-v010-base`, sandbox deleted): **`74/74`** `spirv-val --target-env vulkan1.3`, **`21/21` `exact_fnv1a64` match** against Chrome `159` and WebKit `27.2` (with `k01..k07` `diffs=0, max_ulp=0` vs `exact_oracle.h`, while Lavapipe `fast` `k06_fma` had `1,757` diffs).
+
 ## Paired `ci_perf_guard.py` (Round 1 paired 45-char checkout paths vs `2b17d2c2`)
 
 Measured in Round 1 with `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2`, zero `SLIME_PERF_OVERRIDE`, and `tools/ci_perf_baseline.json` untouched (Round 2 changes are confined to `crates/slime-gpu/` and `crates/slime-replay/src/slimerun.rs` validation; not re-run in Round 2):
@@ -235,7 +291,7 @@ git diff --check
 1. **Open external hardware requirement (cannot be certified on Apple M5 Max or Lavapipe software ICD):**
    - `hardware: real NVIDIA, AMD, Intel, Apple, Qualcomm and ARM graphics chips`
    - Only **Apple** (Apple M5 Max, Metal 4 + Chrome `159` WebGPU + WebKit `27.2` WebGPU) was executed physically. **NVIDIA, AMD, Intel, Qualcomm (Adreno), and ARM (Mali/Immortalis)** physical hardware runs remain open; `runtime/tests/gpu/exhaustive_vulkan.c` and `runtime/tests/gpu/README.md` are ready to run unchanged on those devices.
-2. **Missed 30-kernel `< 1.3x` cost target on portable / transcendental kernels:** `k08`, `k10`, `k12`, `k13`, `k15`–`k30` exceed `1.3x` on Apple M5 Max in the configurations reported above (portable basic exact is `1.38x–9.26x`, guarded `k15`–`k18` are `1.36x–2.85x`, pure-`u32` `k13_normalize3` is `33.94x`, and pure-`u32` emulated-`f64` transcendentals are `30.38x–156.76x`).
+2. **Remaining 30-kernel `< 1.3x` cost target on portable transcendentals (`k19`–`k30`):** Post-`v0.1.0/opt-m01-perf`, **`18/30`** kernels meet `< 1.3x` on Apple M5 Max (`k01`–`k18` all `< 1.3x`, incl. `k13_normalize3` `native_guarded` at `0.879x`; `17/30` in unmodified `exhaustive_metal.m`). The 12 pure-`u32` transcendentals (`k19`–`k30`) were cut from `30.38x–156.76x` down to **`1.90x–60.82x`** (`k19`/`k20` `< 2.0x`, `k21`–`k24` `7.56x–9.63x`, `k25`–`k26` `12.3x–12.7x`, `k30` `18.35x`, `k27` `38.38x`, `k28` `53.52x`, `k29` `60.82x`) while keeping zero `f64`/`u64` extensions and immunity to Dawn/Tint + WebKit fast-math folding. Reaching `< 1.3x` on `k19`–`k30` remains follow-up work (e.g., proof-certified native fast paths once physical vendor certificates exist).
 3. **`.slime` source `@within(ulps)` attribute plumbing:** `crates/slime-hir/src/attrs.rs` remains claimed by `G11` (PR #111 Round 2 in review; `crates/slime-check/src/checker.rs` was freed by `D07` at `71b29391`). The full tolerance lattice, parser (`FloatPrecision::parse_within_attr`), `E_GPU_PRECISION_LOSS` type/flow validator (`validate_precision_flow` called from `slime-gpu::validate`), and `CompileOptions::with_within_ulps` API are shipped and tested end-to-end, while `@within(ulps)` parsing from `.slime` source text waits on `G11`.
 4. **Remaining non-`slime_exact_*` intrinsics:** `naga_emit.rs` now lowers `Add`, `Sub`, `Mul`, `Div`, `Sqrt`, `Fma`, `Lt`/`Le`/`Gt`/`Ge`/`Eq`/`Ne`, `Dot`, `LengthSq`, `Length`, `Distance`, `Normalize`, `Exp`, `Exp2`, `Log`, `Log2`, `Sin`, `Cos`, `Tan`, `Atan`, `Atan2`, `Asin`, `Acos`, `Pow`, `InverseSqrt`, and `Hypot` through `ExactHelperImporter`. `MinMax` and `Rounding` continue to use G01/Naga lowering.
 5. **Inherited G06 disclosures preserved:** `contracts/v007_ops.toml` remains untouched (claimed by `D08`), and Naga 24's portable `f16` fallback keeps 4-byte `f32`+`QuantizeToF16` ABI while direct PTX uses native 2-byte `.f16`.
