@@ -2,6 +2,7 @@
 #![allow(missing_docs)]
 
 pub mod borrow;
+pub mod cleanup;
 pub mod limits;
 pub mod ops;
 pub mod passes;
@@ -97,6 +98,10 @@ fn check_execution_classes(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
 pub fn verify_all(module: &mut Module) -> Result<(OwnershipReport, GpuReport), Vec<MirDiagnostic>> {
     verify_module(module)?;
     let own = check_and_insert_drops(module)?;
+    if !module.user_drops.is_empty() {
+        let drops = module.user_drops.clone();
+        cleanup::lower_user_drops(module, &drops);
+    }
     check_no_alloc(module)?;
     check_execution_classes(module)?;
     let gpu = check_gpu(module)?;
@@ -112,6 +117,10 @@ pub fn verify_all_reusing(
 ) -> Result<(OwnershipReport, GpuReport), Vec<MirDiagnostic>> {
     verify::verify_module_reusing(module, reused)?;
     let own = ownership::check_and_insert_drops_reusing(module, reused)?;
+    if !module.user_drops.is_empty() {
+        let drops = module.user_drops.clone();
+        cleanup::lower_user_drops(module, &drops);
+    }
     check_no_alloc(module)?;
     check_execution_classes(module)?;
     let gpu = check_gpu(module)?;

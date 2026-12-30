@@ -27,6 +27,9 @@ impl<'m> Vm<'m> {
         self.push_frame(fid, args, None, BlockId(0), true, span)?;
         let result = self.run_until_depth(base_depth, caps, tracer);
         if result.is_err() {
+            // Run `call_cleanup` entries on caller frames above `base_depth` LIFO,
+            // preserving the original trap diagnostics and cumulative step budget.
+            self.run_call_cleanups_down_to(base_depth, caps, tracer);
             // A trap bypasses Return and callback writeback. Discard this
             // invocation's frames and scratch cells, preserving the caller's
             // references, cumulative step budget and observable writes.
@@ -34,6 +37,130 @@ impl<'m> Vm<'m> {
             self.temp_cells.retain(|&id, _| id < first_temp);
         }
         result
+    }
+
+    pub(crate) fn run_call_cleanups_down_to(
+        &mut self,
+        target_depth: usize,
+        caps: &mut dyn CapabilityProvider,
+        tracer: &mut Option<&mut dyn WriteTraceHook>,
+    ) {
+        let saved_trap = self.last_trap.clone();
+        let mut is_trapping_frame = true;
+        while self.frames.len() > target_depth {
+            let frame_idx = self.frames.len() - 1;
+            let (fid, blk, stmt_idx) = (
+                self.frames[frame_idx].func_id,
+                self.frames[frame_idx].block,
+                self.frames[frame_idx].stmt_idx,
+            );
+            if is_trapping_frame && !self.module.user_drops.stmt_trap_cleanup.is_empty() && stmt_idx > 0 {
+                let trap_si = stmt_idx - 1;
+                let stmt_entries = self
+                    .module
+                    .user_drops
+                    .stmt_trap_cleanup
+                    .get(&(fid, blk, trap_si))
+                    .cloned();
+                if let Some(entries) = stmt_entries {
+                    for (place, drop_fid) in entries {
+                        let Some(val_opt) = self.frames[frame_idx].locals.get(place.local.index())
+                        else {
+                            continue;
+                        };
+                        if val_opt.is_none() {
+                            continue;
+                        }
+                        let mut steps = Vec::with_capacity(place.projections.len());
+                        let mut supported = true;
+                        for proj in &place.projections {
+                            match proj {
+                                Projection::Field(i) => steps.push(RefStep::Field(*i)),
+                                Projection::Downcast(v) => steps.push(RefStep::Downcast(*v)),
+                                Projection::Index(idx_lid) => {
+                                    let idx = self.frames[frame_idx]
+                                        .locals
+                                        .get(idx_lid.index())
+                                        .and_then(|v| v.as_ref())
+                                        .and_then(|v| match v {
+                                            Value::U32(n) => Some(*n as usize),
+                                            Value::I32(n) if *n >= 0 => Some(*n as usize),
+                                            Value::U64(n) => usize::try_from(*n).ok(),
+                                            Value::I64(n) if *n >= 0 => usize::try_from(*n).ok(),
+                                            _ => None,
+                                        });
+                                    if let Some(i) = idx {
+                                        steps.push(RefStep::Index(i));
+                                    } else {
+                                        supported = false;
+                                        break;
+                                    }
+                                }
+                                Projection::Deref => {
+                                    supported = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !supported {
+                            continue;
+                        }
+                        let arg = Value::Ref(RefTarget::Local {
+                            frame: frame_idx,
+                            local: place.local.0,
+                            steps,
+                        });
+                        let _ = self.run_nested_call(
+                            drop_fid,
+                            vec![arg],
+                            Span::synthetic(),
+                            caps,
+                            tracer,
+                        );
+                    }
+                }
+            }
+            is_trapping_frame = false;
+            let entries = self
+                .module
+                .functions
+                .get(fid.index())
+                .and_then(|f| f.call_cleanup.get(&blk))
+                .cloned();
+            if let Some(entries) = entries {
+                for (local, drop_fid) in entries {
+                    let Some(val_opt) = self.frames[frame_idx].locals.get(local.index()) else {
+                        continue;
+                    };
+                    if val_opt.is_none() {
+                        continue;
+                    }
+                    let is_intrinsic = self
+                        .module
+                        .functions
+                        .get(drop_fid.index())
+                        .is_some_and(|f| f.intrinsic.is_some());
+                    let arg = if is_intrinsic {
+                        val_opt.clone().unwrap_or(Value::Unit)
+                    } else {
+                        Value::Ref(RefTarget::Local {
+                            frame: frame_idx,
+                            local: local.0,
+                            steps: Vec::new(),
+                        })
+                    };
+                    let _ = self.run_nested_call(drop_fid, vec![arg], Span::synthetic(), caps, tracer);
+                }
+            }
+            if let Some(mut popped) = self.frames.pop() {
+                for slot in popped.locals.iter_mut() {
+                    if let Some(val) = slot.take() {
+                        dismantle_value(val);
+                    }
+                }
+            }
+        }
+        self.last_trap = saved_trap;
     }
     /// Run whole tasks in controlled order with no external capability provider.
     /// A default schedule follows the ordinary VM order. Advance it only after

@@ -157,6 +157,47 @@ pub(crate) fn drop_places_for_state(
     }
 }
 
+pub(crate) fn drop_places_for_projected_dst(
+    module: &Module,
+    ty: &Type,
+    dst: &Place,
+    view: MoveStateView<'_>,
+) -> Vec<Place> {
+    if !module.type_needs_drop(ty) {
+        return Vec::new();
+    }
+    match view {
+        MoveStateView::Init | MoveStateView::PartialUnknown => vec![dst.clone()],
+        MoveStateView::Uninit | MoveStateView::Moved | MoveStateView::MaybeMoved => Vec::new(),
+        MoveStateView::PartialMoved(moved) => {
+            if let Some(mut prefix) = static_proj_path(&dst.projections) {
+                let mut out = Vec::new();
+                collect_live_drop_places(module, ty, dst, &mut prefix, moved, &mut out);
+                out
+            } else {
+                let static_prefix: Vec<StaticProj> = dst
+                    .projections
+                    .iter()
+                    .take_while(|p| !matches!(p, Projection::Index(_) | Projection::Deref))
+                    .filter_map(|p| match p {
+                        Projection::Field(i) => Some(StaticProj::Field(*i)),
+                        Projection::Downcast(v) => Some(StaticProj::Downcast(*v)),
+                        _ => None,
+                    })
+                    .collect();
+                if moved
+                    .iter()
+                    .any(|m| m.len() <= static_prefix.len() && static_prefix.starts_with(m))
+                {
+                    Vec::new()
+                } else {
+                    vec![dst.clone()]
+                }
+            }
+        }
+    }
+}
+
 fn collect_moved_diff_drops(
     module: &Module,
     ty: &Type,
