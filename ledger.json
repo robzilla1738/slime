@@ -282,20 +282,6 @@
   }
  },
  "active": {
-  "H14": {
-   "agent": "larch",
-   "branch": "v0.1.0/work/H14-split-the-c-runtimes-and-set-their-edge",
-   "since": "2026-12-30T03:45:50Z",
-   "until": "2026-12-30T17:29:38Z",
-   "writes": [
-    ".github/workflows/ci.yml",
-    "crates/slime-check/src/checker/incremental.rs",
-    "crates/slime-db/src/db.rs",
-    "crates/slime-db/tests/h14_incremental_literal_coercion.rs",
-    "runtime",
-    "tools/ci.sh"
-   ]
-  },
   "L01": {
    "agent": "wren",
    "branch": "v0.1.0/work/L01-publish-one-semantic-contract-per-functi",
@@ -382,5 +368,22 @@
    "reviewer": "cedar"
   }
  },
- "review": {}
+ "review": {
+  "H14": {
+   "agent": "larch",
+   "branch": "v0.1.0/work/H14-split-the-c-runtimes-and-set-their-edge",
+   "commit": "6bc34677acd85d5b4f6e8e4b9a838f4dd8dd754b",
+   "evidence": "docs/v0.1.0/evidence/orders/H14/README.md",
+   "since": "2026-12-30T03:45:50Z",
+   "submitted": "2026-12-30T05:30:16Z",
+   "writes": [
+    ".github/workflows/ci.yml",
+    "crates/slime-check/src/checker/incremental.rs",
+    "crates/slime-db/src/db.rs",
+    "crates/slime-db/tests/h14_incremental_literal_coercion.rs",
+    "runtime",
+    "tools/ci.sh"
+   ]
+  }
+ }
 }
