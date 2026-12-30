@@ -1,0 +1,2 @@
+slime diff BASE CANDIDATE --case FILE [--prefix FILE | --reduce FILE | --keep-baseline FILE] [--json]
+                                                 Compare ordered VM observations

@@ -23,114 +23,6 @@ enum Framing {
     ContentLength,
 }
 
-type ToolHandler = fn(&JsonValue) -> Result<(String, bool), String>;
-
-struct ToolSpec {
-    name: &'static str,
-    description: &'static str,
-    schema_json: &'static str,
-    handler: ToolHandler,
-}
-
-const TOOLS: &[ToolSpec] = &[
-    ToolSpec {
-        name: "slime_check",
-        description: "Parse, resolve, type-check, and verify a Slime file or package.",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#,
-        handler: tool_check,
-    },
-    ToolSpec {
-        name: "slime_fix",
-        description: "Apply verified non-overlapping safe autofixes (or dry-run with plan=true).",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"plan":{"type":"boolean"},"edition":{"type":"string"}},"required":["path"]}"#,
-        handler: tool_fix,
-    },
-    ToolSpec {
-        name: "slime_context",
-        description: "Return token-budgeted context for a built-in (Map, Vec.push, Fs.read_bytes, .split) or project symbol/file:line. Set compile_target for exact API facts.",
-        schema_json: r#"{"type":"object","properties":{"target":{"type":"string"},"path":{"type":"string"},"tokens":{"type":"integer"},"compile_target":{"type":"string","enum":["native","web"]}},"required":["target"]}"#,
-        handler: tool_context,
-    },
-    ToolSpec {
-        name: "slime_explain",
-        description: "Explain a Slime error code (failing + fixed examples) or language/stdlib topic.",
-        schema_json: r#"{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}"#,
-        handler: tool_explain,
-    },
-    ToolSpec {
-        name: "slime_guide",
-        description: "Read the embedded Slime Agent Guide (SKILL.md), optionally filtered by section or --list.",
-        schema_json: r#"{"type":"object","properties":{"section":{"type":"string"},"list":{"type":"boolean"}}}"#,
-        handler: tool_guide,
-    },
-    ToolSpec {
-        name: "slime_fmt",
-        description: "Format a Slime file, directory, or package canonically (or verify with check=true).",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"check":{"type":"boolean"}},"required":["path"]}"#,
-        handler: tool_fmt,
-    },
-    ToolSpec {
-        name: "slime_query",
-        description: "Query a recorded .slimerun session (events, tasks, value, last-write).",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"kind":{"type":"string"},"at":{"type":"string"},"target":{"type":"string"}},"required":["path","kind"]}"#,
-        handler: tool_query_slimerun,
-    },
-    ToolSpec {
-        name: "slime_inspect_case",
-        description: "Read .slimecase or SLMRUN02 provenance and event order without executing a candidate or exposing payloads.",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#,
-        handler: |args| Ok((crate::portable_case::inspect_json(req_str(args, "path")?)?,false)),
-    },
-    ToolSpec {
-        name: "slime_rewind",
-        description: "Rewind a recorded .slimerun session offline using checkpoint restore and step-back.",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"request":{"type":"string"},"at":{"type":"string"},"step_back":{"type":"integer","minimum":0}},"required":["path"]}"#,
-        handler: tool_rewind,
-    },
-    ToolSpec {
-        name: "slime_prove",
-        description: "Check a candidate offline against a .slimerun recording, retained .slimecase or generated .slime companion test. Refuses live I/O self-grants and contract edits.",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"candidate":{"type":"string"},"source":{"type":"string"},"original":{"type":"string"},"expect":{"type":"string"},"emit_test":{"type":"string"},"sims":{"type":"integer","minimum":0},"continue_sim":{"type":"boolean"}},"required":["path"]}"#,
-        handler: tool_prove,
-    },
-    ToolSpec {
-        name: "slime_test_plan",
-        description: "Run tests with dependency/reuse planning (`slime test --plan --json`).",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"offline":{"type":"boolean"}},"required":["path"]}"#,
-        handler: tool_test_plan,
-    },
-    ToolSpec {
-        name: "slime_keep",
-        description: "Emit a scalar regression that fails on the original and passes on the candidate.",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"name":{"type":"string"},"source":{"type":"string"},"original":{"type":"string"},"expect":{"type":"string"},"out":{"type":"string"},"sims":{"type":"integer","minimum":0},"continue_sim":{"type":"boolean"}},"required":["path","name","source","expect"]}"#,
-        handler: tool_keep,
-    },
-    ToolSpec {
-        name: "slime_gpu_cost",
-        description: "Analyze static @gpu pass costs, bottleneck rankings, and occupancy estimates.",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#,
-        handler: tool_gpu_cost,
-    },
-    ToolSpec {
-        name: "slime_diff",
-        description: "Compare ordered VM observations across two Slime files or packages. Reports the first difference, unapproved changes and missing coverage.",
-        schema_json: r#"{"type":"object","properties":{"base":{"type":"string"},"candidate":{"type":"string"},"case":{"type":"string"}},"required":["base","candidate","case"],"additionalProperties":false}"#,
-        handler: tool_diff,
-    },
-    ToolSpec {
-        name: "slime_ci_plan",
-        description: "Preview CI checks for local changes since a Git revision. Always reports a shadow plan. Does not skip or run jobs.",
-        schema_json: r#"{"type":"object","properties":{"base":{"type":"string"}},"required":["base"],"additionalProperties":false}"#,
-        handler: tool_ci_plan,
-    },
-    ToolSpec {
-        name: "slime_audit",
-        description: "Audit trusted FFI packages, extern \"c\" symbols, raw pointers, and replay fidelity.",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"}}}"#,
-        handler: tool_audit,
-    },
-];
-
 /// Runs the `slime mcp` stdio server until EOF.
 pub(crate) fn cmd_mcp() -> Result<i32, String> {
     let stdin = io::stdin();
@@ -260,8 +152,8 @@ fn handle_message(raw: &str) -> Option<String> {
         )),
         "ping" => Some(rpc_ok(&id, "{}")),
         "tools/list" => {
-            let tools: Vec<String> = TOOLS
-                .iter()
+            let tools: Vec<String> = crate::cli::agent_tools()
+                .into_iter()
                 .map(|t| {
                     format!(
                         r#"{{"name":"{}","description":"{}","inputSchema":{}}}"#,
@@ -282,10 +174,10 @@ fn handle_message(raw: &str) -> Option<String> {
             };
             let empty_args = JsonValue::Object(BTreeMap::new());
             let args = p.get("arguments").unwrap_or(&empty_args);
-            let Some(spec) = TOOLS.iter().find(|t| t.name == name) else {
+            let Some(tool) = crate::cli::agent_tools().into_iter().find(|t| t.name == name) else {
                 return Some(rpc_err(&id, -32602, &format!("unknown tool `{name}`")));
             };
-            let (text, is_error) = match (spec.handler)(args) {
+            let (text, is_error) = match (tool.handler)(args) {
                 Ok(res) => res,
                 Err(msg) => (format!(r#"{{"error":"{}"}}"#, json_escape(&msg)), true),
             };
@@ -311,7 +203,7 @@ fn opt_bool(args: &JsonValue, key: &str) -> bool {
     matches!(args.get(key), Some(JsonValue::Bool(true)))
 }
 
-fn tool_check(args: &JsonValue) -> Result<(String, bool), String> {
+pub(crate) fn tool_check(args: &JsonValue) -> Result<(String, bool), String> {
     let path = req_str(args, "path")?;
     if let Some(pkg_dir) = resolve_package_dir(path) {
         let mut sources = slime_diagnostics::SourceMap::new();
@@ -348,7 +240,7 @@ fn tool_check(args: &JsonValue) -> Result<(String, bool), String> {
     }
 }
 
-fn tool_fix(args: &JsonValue) -> Result<(String, bool), String> {
+pub(crate) fn tool_fix(args: &JsonValue) -> Result<(String, bool), String> {
     let path = req_str(args, "path")?;
     let plan = opt_bool(args, "plan");
     let edition = match args.get("edition").and_then(JsonValue::as_str) {
@@ -360,7 +252,7 @@ fn tool_fix(args: &JsonValue) -> Result<(String, bool), String> {
     Ok((render_fix_json(&reports, plan, edition), remaining > 0))
 }
 
-fn tool_context(args: &JsonValue) -> Result<(String, bool), String> {
+pub(crate) fn tool_context(args: &JsonValue) -> Result<(String, bool), String> {
     let target = req_str(args, "target")?;
     let path = args.get("path").and_then(JsonValue::as_str);
     let tokens = args
@@ -374,18 +266,18 @@ fn tool_context(args: &JsonValue) -> Result<(String, bool), String> {
     Ok((render_context_json(&report), false))
 }
 
-fn tool_explain(args: &JsonValue) -> Result<(String, bool), String> {
+pub(crate) fn tool_explain(args: &JsonValue) -> Result<(String, bool), String> {
     let query = req_str(args, "query")?;
     Ok((explain_query_json(query)?, false))
 }
 
-fn tool_guide(args: &JsonValue) -> Result<(String, bool), String> {
+pub(crate) fn tool_guide(args: &JsonValue) -> Result<(String, bool), String> {
     let section = args.get("section").and_then(JsonValue::as_str);
     let list = opt_bool(args, "list");
     Ok((render_guide(section, list, true)?, false))
 }
 
-fn tool_fmt(args: &JsonValue) -> Result<(String, bool), String> {
+pub(crate) fn tool_fmt(args: &JsonValue) -> Result<(String, bool), String> {
     let path = req_str(args, "path")?;
     let check = opt_bool(args, "check");
     let rep = fmt_path(path, check)?;
@@ -393,7 +285,7 @@ fn tool_fmt(args: &JsonValue) -> Result<(String, bool), String> {
     Ok((rep.to_json(check), is_err))
 }
 
-fn tool_query_slimerun(args: &JsonValue) -> Result<(String, bool), String> {
+pub(crate) fn tool_query_slimerun(args: &JsonValue) -> Result<(String, bool), String> {
     let path = req_str(args, "path")?;
     let kind = req_str(args, "kind")?;
     let at = args.get("at").and_then(JsonValue::as_str);
@@ -456,7 +348,7 @@ fn check_mcp_refusals(args: &JsonValue) -> Option<(String, bool)> {
     None
 }
 
-fn tool_rewind(args: &JsonValue) -> Result<(String, bool), String> {
+pub(crate) fn tool_rewind(args: &JsonValue) -> Result<(String, bool), String> {
     if let Some(refused) = check_mcp_refusals(args) {
         return Ok(refused);
     }
@@ -468,7 +360,7 @@ fn tool_rewind(args: &JsonValue) -> Result<(String, bool), String> {
     Ok((text, code != 0))
 }
 
-fn tool_prove(args: &JsonValue) -> Result<(String, bool), String> {
+pub(crate) fn tool_prove(args: &JsonValue) -> Result<(String, bool), String> {
     if let Some(refused) = check_mcp_refusals(args) {
         return Ok(refused);
     }
@@ -510,7 +402,7 @@ fn tool_prove(args: &JsonValue) -> Result<(String, bool), String> {
     Ok((text, code != 0))
 }
 
-fn tool_test_plan(args: &JsonValue) -> Result<(String, bool), String> {
+pub(crate) fn tool_test_plan(args: &JsonValue) -> Result<(String, bool), String> {
     if let Some(refused) = check_mcp_refusals(args) {
         return Ok(refused);
     }
@@ -523,24 +415,28 @@ fn tool_test_plan(args: &JsonValue) -> Result<(String, bool), String> {
     Ok((text, code != 0))
 }
 
-fn tool_keep(args: &JsonValue) -> Result<(String, bool), String> {
+pub(crate) fn tool_keep(args: &JsonValue) -> Result<(String, bool), String> {
     let name = req_str(args, "name")?;
     let out = args.get("out").and_then(JsonValue::as_str);
     Ok((crate::v05_cli::keep_slimerun_render(replay_input(args)?, simulation_count(args)?, name, out, true)?, false))
 }
 
-fn tool_gpu_cost(args: &JsonValue) -> Result<(String, bool), String> {
+pub(crate) fn tool_gpu_cost(args: &JsonValue) -> Result<(String, bool), String> {
     let path = req_str(args, "path")?;
     Ok((crate::v05_cli::gpu_cost_render(path, true)?, false))
 }
 
-fn tool_audit(args: &JsonValue) -> Result<(String, bool), String> {
+pub(crate) fn tool_inspect_case(args: &JsonValue) -> Result<(String, bool), String> {
+    Ok((crate::portable_case::inspect_json(req_str(args, "path")?)?, false))
+}
+
+pub(crate) fn tool_audit(args: &JsonValue) -> Result<(String, bool), String> {
     let path = args.get("path").and_then(JsonValue::as_str).unwrap_or(".");
     let report = crate::v05_cli::audit_target(path)?;
     Ok((slime_interop::audit::format_audit_json(&report), false))
 }
 
-fn tool_diff(args: &JsonValue) -> Result<(String, bool), String> {
+pub(crate) fn tool_diff(args: &JsonValue) -> Result<(String, bool), String> {
     let request = crate::behavior_diff::DiffArgs::parse(&[
         req_str(args, "base")?.into(),
         req_str(args, "candidate")?.into(),
@@ -552,7 +448,7 @@ fn tool_diff(args: &JsonValue) -> Result<(String, bool), String> {
     Ok((report, code != 0))
 }
 
-fn tool_ci_plan(args: &JsonValue) -> Result<(String, bool), String> {
+pub(crate) fn tool_ci_plan(args: &JsonValue) -> Result<(String, bool), String> {
     let request = crate::ci::CiArgs::parse(&[
         "--plan".into(), "--base".into(), req_str(args, "base")?.into(), "--json".into(),
     ])?;

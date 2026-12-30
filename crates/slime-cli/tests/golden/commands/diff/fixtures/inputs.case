@@ -1,0 +1,6 @@
+case v1 changes
+init start
+watch state.value
+step first add u64:0
+step next add u64:1
+step reset clear

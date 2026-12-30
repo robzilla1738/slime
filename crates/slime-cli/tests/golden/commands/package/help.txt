@@ -1,0 +1,5 @@
+slime package [file|pkg] [--format deb|appimage|appdir|nsis|app|all] [--name NAME]
+                     [--id ID] [--version VER] [--description DESC] [--categories LIST]
+                     [--icon PATH] [--binary PATH] [--include PATH]... [--triple TRIPLE]
+                     [--no-window] [--out DIR] [--sign-cmd CMD] [--json]
+                                                 Package a desktop app (.deb, AppImage, NSIS, .app)

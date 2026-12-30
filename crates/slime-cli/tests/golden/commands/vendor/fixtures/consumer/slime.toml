@@ -1,0 +1,4 @@
+[package]
+name = "client"
+[dependencies]
+math = { vendor = "1.0.0" }

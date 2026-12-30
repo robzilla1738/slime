@@ -1,0 +1,1 @@
+{"schema_version":1,"mode":"audit","path":"ok.slime","kind":"file","compatible":true,"diagnostics":[],"findings":[],"size_delta":null}

@@ -1,0 +1,1 @@
+slime query <file|pkg> explain-allocation [--fn NAME] [--offset N] [--json]

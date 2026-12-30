@@ -1,0 +1,1 @@
+slime yank NAME@VERSION --registry DIR               Withdraw a local registry version from new adds
