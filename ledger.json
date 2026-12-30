@@ -520,6 +520,39 @@
   }
  },
  "active": {
+  "C06": {
+   "agent": "c06-builder",
+   "branch": "v0.1.0/work/C06-assume-attackers-are-reading-this",
+   "commit": "9cfa6c6061aa06bc9da7b097f5df45433f70946c",
+   "evidence": "docs/v0.1.0/evidence/orders/C06/README.md",
+   "returned": "Round 1 blind adversarial review (9cfa6c60) found 6 security/accuracy defects: (1) slime audit --trusted panics on non-ASCII UTF-8 (v05_cli.rs:462) and misses 3/4 valid compiling Secret declassify/expose_secret sites (format string interpolation, space/comment around dot); (2) slime-pkg advisory/upgrade bypasses (prerelease 0.1.0-rc.1 bypasses <0.1.0, non-semver lockfile pkg silently skipped, unverified domain field in sig envelope, invalid JSON +5 accepted, raw ANSI/CR emitted in human output); (3) sign_release.py accepts duplicate JSON keys, newline in --tag, symlinked escaping assets, duplicate asset basenames, and lacks --tag pin on verify, plus ed25519.rs package_signature_message newline splice ambiguity; (4) sbom.py silently omits dotfiles, symlinks, and top-level std/ files (e.g. std/slime.toml); (5) hash.rs skips top-level symlink named target/.git/.slime before is_symlink check, ignores top-level dot FIFOs, and swallows entry.file_type errors; (6) promises.md falsely claims volatile writes+compiler fence for slime-replay::Secret<T> Drop (uses fill+black_box, leaves Vec/String spare capacity, scrub_secret_spans lacks black_box). Also re-sync d2bf0d13 (native/crypto_openssl/).",
+   "since": "2026-12-30T14:21:18Z",
+   "submitted": "2026-12-30T14:44:18Z",
+   "until": "2026-12-31T02:54:11Z",
+   "writes": [
+    ".github/workflows/release.yml",
+    "README.md",
+    "SECURITY.md",
+    "apps/package_registry/server.slime",
+    "apps/package_registry/slime.lock",
+    "crates/slime-cli/src/commands/upgrade",
+    "crates/slime-cli/src/v05_cli.rs",
+    "crates/slime-cli/tests/golden/commands/upgrade",
+    "crates/slime-cli/tests/golden/help.txt",
+    "crates/slime-mir/src/trusted/audit.rs",
+    "crates/slime-pkg/src/advisory.rs",
+    "crates/slime-pkg/src/hash.rs",
+    "crates/slime-pkg/src/lib.rs",
+    "crates/slime-pkg/src/registry.rs",
+    "crates/slime-pkg/src/trust.rs",
+    "crates/slime-replay/src/secret.rs",
+    "docs/security",
+    "docs/v0.1.0/evidence/orders/C06",
+    "runtime/slime-rt-io/slime_cap_fs.c",
+    "runtime/slime-rt-record/slime_record.c",
+    "tools/redteam"
+   ]
+  },
   "D08": {
    "agent": "d08-builder",
    "branch": "v0.1.0/work/D08-stop-and-restart-like-a-good-citizen",
@@ -831,37 +864,6 @@
   }
  },
  "review": {
-  "C06": {
-   "agent": "c06-builder",
-   "branch": "v0.1.0/work/C06-assume-attackers-are-reading-this",
-   "commit": "9cfa6c6061aa06bc9da7b097f5df45433f70946c",
-   "evidence": "docs/v0.1.0/evidence/orders/C06/README.md",
-   "since": "2026-12-30T14:21:18Z",
-   "submitted": "2026-12-30T14:44:18Z",
-   "writes": [
-    ".github/workflows/release.yml",
-    "README.md",
-    "SECURITY.md",
-    "apps/package_registry/server.slime",
-    "apps/package_registry/slime.lock",
-    "crates/slime-cli/src/commands/upgrade",
-    "crates/slime-cli/src/v05_cli.rs",
-    "crates/slime-cli/tests/golden/commands/upgrade",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-mir/src/trusted/audit.rs",
-    "crates/slime-pkg/src/advisory.rs",
-    "crates/slime-pkg/src/hash.rs",
-    "crates/slime-pkg/src/lib.rs",
-    "crates/slime-pkg/src/registry.rs",
-    "crates/slime-pkg/src/trust.rs",
-    "crates/slime-replay/src/secret.rs",
-    "docs/security",
-    "docs/v0.1.0/evidence/orders/C06",
-    "runtime/slime-rt-io/slime_cap_fs.c",
-    "runtime/slime-rt-record/slime_record.c",
-    "tools/redteam"
-   ]
-  },
   "M01": {
    "agent": "m01-builder",
    "branch": "v0.1.0/work/M01-the-same-answer-on-every-gpu",
