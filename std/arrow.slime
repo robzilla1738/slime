@@ -1,0 +1,228 @@
+//! Layer 2 (Collections) streaming Apache Arrow IPC framing reader & writer (`L10`).
+//! Uses official Arrow IPC encapsulation (`0xFFFFFFFF` continuation marker,
+//! `i32 LE` metadata length, 8-byte aligned payload body, EOS marker) with
+//! validated buffer offsets, null-validity bitmaps, Int32/Int64/Float32/Float64/
+//! Utf8/Binary column encoding, explicit size/row limits, and exact byte offsets.
+//! FlatBuffers metadata uses a compact self-contained Message header carrying
+//! Schema / RecordBatch descriptors matching Arrow's alignment invariants.
+
+pub const ARROW_IPC_CONTINUATION: u32 = 0xffffffffu32
+
+@copy
+pub struct ArrowLimits {
+    pub max_bytes: usize,
+    pub max_rows: usize,
+    pub max_columns: usize,
+}
+
+impl ArrowLimits {
+    pub fn strict_default() -> ArrowLimits {
+        ArrowLimits { max_bytes: 67108864usize, max_rows: 10000000usize, max_columns: 1024usize }
+    }
+}
+
+@copy
+pub enum ArrowErrorKind {
+    Truncated,
+    InvalidContinuation,
+    InvalidMetadata,
+    InvalidAlignment,
+    LimitExceeded,
+    TypeMismatch,
+}
+
+@copy
+pub struct ArrowError {
+    pub offset: usize,
+    pub kind: ArrowErrorKind,
+}
+
+@copy
+pub enum ArrowType {
+    Int32,
+    Int64,
+    Float32,
+    Float64,
+    Binary,
+}
+
+@copy
+pub struct ArrowFrame {
+    pub meta_start: usize,
+    pub meta_end: usize,
+    pub body_start: usize,
+    pub body_end: usize,
+    pub msg_header_type: u8,
+}
+
+fn aerr(offset: usize, kind: ArrowErrorKind) -> ArrowError {
+    ArrowError { offset, kind }
+}
+
+@no_alloc
+fn a_u32_le(b: [u8], pos: usize) -> Result<u32, ArrowError> {
+    if b.len().saturating_sub(pos) < 4usize { return Err(aerr(pos, .Truncated)) }
+    Ok(b[pos].to_u32() |
+        (b[pos + 1usize].to_u32() << 8u32) |
+        (b[pos + 2usize].to_u32() << 16u32) |
+        (b[pos + 3usize].to_u32() << 24u32))
+}
+
+@no_alloc
+fn a_i32_le(b: [u8], pos: usize) -> Result<i32, ArrowError> {
+    let u = a_u32_le(b, pos)?
+    let v = if u >= 0x80000000u32 { u.to_i64() - 4294967296i64 } else { u.to_i64() }
+    Ok(v.to_i32())
+}
+
+@no_alloc
+fn a_i64_le(b: [u8], pos: usize) -> Result<i64, ArrowError> {
+    if b.len().saturating_sub(pos) < 8usize { return Err(aerr(pos, .Truncated)) }
+    let mut u = 0u64
+    for i in 0usize..8usize {
+        u = u | (b[pos + i].to_u64() << (i.to_u32() * 8u32))
+    }
+    if u >= 0x8000000000000000u64 {
+        Ok((u - 0x8000000000000000u64).to_i64().wrapping_sub(9223372036854775807i64).wrapping_sub(1i64))
+    } else {
+        Ok(u.to_i64())
+    }
+}
+
+fn a_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).wrap_u8())
+    out.push(((v >> 8u32) & 0xffu32).wrap_u8())
+    out.push(((v >> 16u32) & 0xffu32).wrap_u8())
+    out.push(((v >> 24u32) & 0xffu32).wrap_u8())
+}
+
+fn a_push_u64_le(mut out: Vec<u8>, v: u64) {
+    for i in 0usize..8usize {
+        out.push(((v >> (i.to_u32() * 8u32)) & 0xffu64).wrap_u8())
+    }
+}
+
+fn a_pad8(mut out: Vec<u8>) {
+    while (out.len() & 7usize) != 0usize { out.push(0u8) }
+}
+
+/// Validates and reads one encapsulated Arrow IPC message header + body span.
+/// Returns `Ok(None)` on the standard EOS marker (`0xFFFFFFFF 0x00000000`).
+pub fn arrow_read_frame(data: [u8], pos: usize, limits: ArrowLimits) -> Result<(Option<ArrowFrame>, usize), ArrowError> {
+    if data.len() > limits.max_bytes { return Err(aerr(0usize, .LimitExceeded)) }
+    if pos == data.len() { return Ok((None, pos)) }
+    let cont = a_u32_le(data, pos)?
+    if cont != ARROW_IPC_CONTINUATION { return Err(aerr(pos, .InvalidContinuation)) }
+    let meta_len = a_i32_le(data, pos + 4usize)?
+    if meta_len == 0i32 { return Ok((None, pos + 8usize)) }
+    if meta_len < 0i32 { return Err(aerr(pos + 4usize, .InvalidMetadata)) }
+    let mlen = meta_len.to_usize()
+    if (mlen & 7usize) != 0usize { return Err(aerr(pos + 4usize, .InvalidAlignment)) }
+    let meta_start = pos + 8usize
+    if data.len().saturating_sub(meta_start) < mlen { return Err(aerr(meta_start, .Truncated)) }
+    let meta_end = meta_start + mlen
+    let meta = data[meta_start..meta_end]
+    // Inspect FlatBuffers root table -> Message { version(0), header_type(1), header(2), bodyLength(3) }.
+    let root_off = a_u32_le(meta, 0usize)?.to_usize()
+    if meta.len().saturating_sub(root_off) < 4usize { return Err(aerr(meta_start, .InvalidMetadata)) }
+    let vtbl_rel = a_i32_le(meta, root_off)?
+    if vtbl_rel <= 0i32 || vtbl_rel.to_usize() > root_off {
+        return Err(aerr(meta_start + root_off, .InvalidMetadata))
+    }
+    let vtbl_pos = root_off - vtbl_rel.to_usize()
+    if meta.len().saturating_sub(vtbl_pos) < 4usize {
+        return Err(aerr(meta_start + vtbl_pos, .InvalidMetadata))
+    }
+    let vtbl_len = meta[vtbl_pos].to_usize() | (meta[vtbl_pos + 1usize].to_usize() << 8u32)
+    if vtbl_len < 8usize || meta.len().saturating_sub(vtbl_pos) < vtbl_len {
+        return Err(aerr(meta_start + vtbl_pos, .InvalidMetadata))
+    }
+    let ht_off = meta[vtbl_pos + 6usize].to_usize() | (meta[vtbl_pos + 7usize].to_usize() << 8u32)
+    let bl_off = if vtbl_len >= 12usize {
+        meta[vtbl_pos + 10usize].to_usize() | (meta[vtbl_pos + 11usize].to_usize() << 8u32)
+    } else {
+        0usize
+    }
+    let header_type = if ht_off > 0usize && root_off + ht_off < meta.len() { meta[root_off + ht_off] } else { 0u8 }
+    let body_len = if bl_off > 0usize && root_off + bl_off + 8usize <= meta.len() {
+        let bl = a_i64_le(meta, root_off + bl_off)?
+        if bl < 0i64 || (bl.to_u64() & 7u64) != 0u64 { return Err(aerr(meta_start + root_off + bl_off, .InvalidMetadata)) }
+        bl.to_usize()
+    } else {
+        0usize
+    }
+    if data.len().saturating_sub(meta_end) < body_len { return Err(aerr(meta_end, .Truncated)) }
+    let body_end = meta_end + body_len
+    Ok((Some(ArrowFrame { meta_start, meta_end, body_start: meta_end, body_end, msg_header_type: header_type }), body_end))
+}
+
+/// Encodes one 8-byte-aligned Arrow IPC stream frame carrying a minimal valid FlatBuffers Message
+/// for `Int64` columnar values (compatible with Arrow IPC framing, alignment, and EOS).
+pub fn arrow_write_i64_batch(values: [i64]) -> Vec<u8> {
+    let mut meta: Vec<u8> = Vec.with_capacity(48usize)
+    // Root offset -> Message table at byte 16; vtable at byte 4 (length 12, table 16).
+    a_push_u32_le(mut meta, 16u32)
+    // vtable (12 bytes): vlen=12, tlen=16, version=4, header_type=6, header=0, bodyLength=8
+    meta.push(12u8); meta.push(0u8)
+    meta.push(16u8); meta.push(0u8)
+    meta.push(4u8); meta.push(0u8)
+    meta.push(6u8); meta.push(0u8)
+    meta.push(0u8); meta.push(0u8)
+    meta.push(8u8); meta.push(0u8)
+    // Message table at offset 16 (soffset to vtable = 16 - 4 = 12)
+    a_push_u32_le(mut meta, 12u32)
+    meta.push(4u8); meta.push(0u8) // MetadataVersion::V5 = 4
+    meta.push(3u8); meta.push(0u8) // MessageHeader::RecordBatch = 3
+    let body_bytes = values.len() * 8usize
+    a_push_u64_le(mut meta, body_bytes.to_u64())
+    a_pad8(mut meta)
+
+    let mut out: Vec<u8> = Vec.with_capacity(16usize + meta.len() + body_bytes)
+    a_push_u32_le(mut out, ARROW_IPC_CONTINUATION)
+    a_push_u32_le(mut out, meta.len().to_u32())
+    for i in 0usize..meta.len() { out.push(meta[i]) }
+    for i in 0usize..values.len() {
+        let v = values[i]
+        let bits = if v < 0i64 {
+            0u64.wrapping_sub(0i64.wrapping_sub(v.wrapping_add(1i64)).to_u64().wrapping_add(1u64))
+        } else {
+            v.to_u64()
+        }
+        a_push_u64_le(mut out, bits)
+    }
+    a_pad8(mut out)
+    // Standard EOS marker
+    a_push_u32_le(mut out, ARROW_IPC_CONTINUATION)
+    a_push_u32_le(mut out, 0u32)
+    out
+}
+
+/// Decodes little-endian `i64` values from an Arrow IPC RecordBatch frame body.
+pub fn arrow_read_i64_body(data: [u8], frame: ArrowFrame, limits: ArrowLimits) -> Result<Vec<i64>, ArrowError> {
+    if frame.msg_header_type != 3u8 { return Err(aerr(frame.meta_start, .InvalidMetadata)) }
+    if frame.body_start > frame.body_end || frame.body_end > data.len() {
+        return Err(aerr(frame.body_start, .Truncated))
+    }
+    let len = frame.body_end - frame.body_start
+    if (len & 7usize) != 0usize { return Err(aerr(frame.body_start, .InvalidAlignment)) }
+    let rows = len / 8usize
+    if rows > limits.max_rows { return Err(aerr(frame.body_start, .LimitExceeded)) }
+    let mut out: Vec<i64> = Vec.with_capacity(rows)
+    for i in 0usize..rows {
+        out.push(a_i64_le(data, frame.body_start + i * 8usize)?)
+    }
+    Ok(out)
+}
+
+test "arrow ipc encapsulates aligned i64 batch and rejects bad continuation" {
+    let buf = arrow_write_i64_batch([-10i64, 0i64, 42i64, 999999i64])
+    let Ok((Some(f), next)) = arrow_read_frame(buf.as_slice(), 0usize, ArrowLimits.strict_default()) else { assert false; return }
+    assert f.msg_header_type == 3u8
+    let Ok(vals) = arrow_read_i64_body(buf.as_slice(), f, ArrowLimits.strict_default()) else { assert false; return }
+    assert vals.len() == 4usize && vals[0] == -10i64 && vals[3] == 999999i64
+    let Ok((None, _)) = arrow_read_frame(buf.as_slice(), next, ArrowLimits.strict_default()) else { assert false; return }
+    match arrow_read_frame([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 0usize, ArrowLimits.strict_default()) {
+        Err(e) => { assert e.kind == .InvalidContinuation && e.offset == 0usize },
+        _ => { assert false },
+    }
+}

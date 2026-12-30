@@ -97,6 +97,33 @@ pub enum BufferLayoutKind {
     Std430,
     SoA { fields: Vec<String> },
     Tiled { tile_x: u32, tile_y: u32 },
+    StableIndex,
+}
+
+impl BufferLayoutKind {
+    /// Convert this graph buffer layout into the shared [`crate::layout::StorageLayoutKind`].
+    pub const fn to_storage_layout_kind(&self) -> crate::layout::StorageLayoutKind {
+        match self {
+            Self::Packed => crate::layout::StorageLayoutKind::Row {
+                rule: crate::types::LayoutRule::Abi,
+            },
+            Self::Std140 => crate::layout::StorageLayoutKind::Row {
+                rule: crate::types::LayoutRule::Std140,
+            },
+            Self::Std430 => crate::layout::StorageLayoutKind::Row {
+                rule: crate::types::LayoutRule::Std430,
+            },
+            Self::SoA { .. } => crate::layout::StorageLayoutKind::Column {
+                flattened_vecs: false,
+            },
+            Self::Tiled { tile_x, tile_y } => crate::layout::StorageLayoutKind::Tiled {
+                tile_x: *tile_x,
+                tile_y: *tile_y,
+                rule: crate::types::LayoutRule::Std430,
+            },
+            Self::StableIndex => crate::layout::StorageLayoutKind::StableIndex,
+        }
+    }
 }
 
 /// Access mode for a node edge.
