@@ -612,9 +612,12 @@
    "agent": "t02-builder",
    "branch": "v0.1.0/work/T02-keep-recording-fast-and-complete",
    "since": "2026-12-30T14:42:24Z",
-   "until": "2026-12-31T05:36:54Z",
+   "until": "2026-12-31T05:55:56Z",
    "writes": [
     "crates/slime-cli/src/v05_cli/request.rs",
+    "crates/slime-cli/tests/t02_recording_e2e.rs",
+    "crates/slime-cli/tests/t14b_cli_record_e2e.rs",
+    "crates/slime-llvm/src/driver.rs",
     "crates/slime-replay/src/compact_ring.rs",
     "crates/slime-replay/src/lib.rs",
     "crates/slime-replay/src/policy.rs",
