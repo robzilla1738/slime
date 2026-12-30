@@ -1,0 +1,205 @@
+//! Grapheme- and display-width-aware padding and truncation utilities.
+//! Never splits a UTF-8 sequence or an extended grapheme cluster.
+
+use crate.grapheme.{grapheme_count, grapheme_spans}
+use crate.width.{AmbiguousWidth, display_width_ambiguous, grapheme_width_ambiguous}
+
+fn repeat_fill_to_width(fill: str, needed: usize, amb: AmbiguousWidth, mut out: String) {
+    if needed == 0usize {
+        return
+    }
+    let unit = if fill.len() == 0usize { " " } else { fill }
+    let unit_spans = grapheme_spans(unit)
+    if unit_spans.len() == 0usize {
+        return
+    }
+    let mut written = 0usize
+    let mut idx = 0usize
+    while written < needed {
+        let sp = unit_spans[idx]
+        let g = unit[sp.byte_start..sp.byte_end]
+        let gw = grapheme_width_ambiguous(g, amb)
+        if gw == 0usize {
+            // Avoid an infinite loop on zero-width fill strings.
+            out.push_str(" ")
+            written += 1usize
+            continue
+        }
+        if written + gw > needed {
+            break
+        }
+        out.push_str(g)
+        written += gw
+        idx += 1usize
+        if idx >= unit_spans.len() {
+            idx = 0usize
+        }
+    }
+    while written < needed {
+        out.push_str(" ")
+        written += 1usize
+    }
+}
+
+fn repeat_fill_graphemes(fill: str, needed: usize, mut out: String) {
+    if needed == 0usize {
+        return
+    }
+    let unit = if fill.len() == 0usize { " " } else { fill }
+    let spans = grapheme_spans(unit)
+    if spans.len() == 0usize {
+        return
+    }
+    let mut idx = 0usize
+    for _ in 0usize..needed {
+        let sp = spans[idx]
+        out.push_str(unit[sp.byte_start..sp.byte_end])
+        idx += 1usize
+        if idx >= spans.len() {
+            idx = 0usize
+        }
+    }
+}
+
+/// Left-pads `s` with `fill` up to `target_width` display columns.
+pub fn pad_left_width_ambiguous(s: str, target_width: usize, fill: str, amb: AmbiguousWidth) -> String {
+    let cur = display_width_ambiguous(s, amb)
+    if cur >= target_width {
+        return String.from(s)
+    }
+    let mut out = String.with_capacity(s.len() + (target_width - cur))
+    repeat_fill_to_width(fill, target_width - cur, amb, mut out)
+    out.push_str(s)
+    out
+}
+
+/// Left-pads `s` with `fill` up to `target_width` display columns (Ambiguous = width 1).
+pub fn pad_left_width(s: str, target_width: usize, fill: str) -> String {
+    pad_left_width_ambiguous(s, target_width, fill, .Narrow)
+}
+
+/// Right-pads `s` with `fill` up to `target_width` display columns.
+pub fn pad_right_width_ambiguous(s: str, target_width: usize, fill: str, amb: AmbiguousWidth) -> String {
+    let cur = display_width_ambiguous(s, amb)
+    if cur >= target_width {
+        return String.from(s)
+    }
+    let mut out = String.with_capacity(s.len() + (target_width - cur))
+    out.push_str(s)
+    repeat_fill_to_width(fill, target_width - cur, amb, mut out)
+    out
+}
+
+/// Right-pads `s` with `fill` up to `target_width` display columns (Ambiguous = width 1).
+pub fn pad_right_width(s: str, target_width: usize, fill: str) -> String {
+    pad_right_width_ambiguous(s, target_width, fill, .Narrow)
+}
+
+/// Center-pads `s` with `fill` up to `target_width` display columns (extra column goes right).
+pub fn pad_center_width_ambiguous(s: str, target_width: usize, fill: str, amb: AmbiguousWidth) -> String {
+    let cur = display_width_ambiguous(s, amb)
+    if cur >= target_width {
+        return String.from(s)
+    }
+    let total = target_width - cur
+    let left = total / 2usize
+    let right = total - left
+    let mut out = String.with_capacity(s.len() + total)
+    repeat_fill_to_width(fill, left, amb, mut out)
+    out.push_str(s)
+    repeat_fill_to_width(fill, right, amb, mut out)
+    out
+}
+
+/// Center-pads `s` with `fill` up to `target_width` display columns (Ambiguous = width 1).
+pub fn pad_center_width(s: str, target_width: usize, fill: str) -> String {
+    pad_center_width_ambiguous(s, target_width, fill, .Narrow)
+}
+
+/// Left-pads `s` with `fill` up to `target_len` extended grapheme clusters.
+pub fn pad_left_graphemes(s: str, target_len: usize, fill: str) -> String {
+    let cur = grapheme_count(s)
+    if cur >= target_len {
+        return String.from(s)
+    }
+    let mut out = String.with_capacity(s.len() + (target_len - cur))
+    repeat_fill_graphemes(fill, target_len - cur, mut out)
+    out.push_str(s)
+    out
+}
+
+/// Right-pads `s` with `fill` up to `target_len` extended grapheme clusters.
+pub fn pad_right_graphemes(s: str, target_len: usize, fill: str) -> String {
+    let cur = grapheme_count(s)
+    if cur >= target_len {
+        return String.from(s)
+    }
+    let mut out = String.with_capacity(s.len() + (target_len - cur))
+    out.push_str(s)
+    repeat_fill_graphemes(fill, target_len - cur, mut out)
+    out
+}
+
+/// Center-pads `s` with `fill` up to `target_len` extended grapheme clusters.
+pub fn pad_center_graphemes(s: str, target_len: usize, fill: str) -> String {
+    let cur = grapheme_count(s)
+    if cur >= target_len {
+        return String.from(s)
+    }
+    let total = target_len - cur
+    let left = total / 2usize
+    let right = total - left
+    let mut out = String.with_capacity(s.len() + total)
+    repeat_fill_graphemes(fill, left, mut out)
+    out.push_str(s)
+    repeat_fill_graphemes(fill, right, mut out)
+    out
+}
+
+/// Truncates `s` to at most `max_width` display columns without splitting any grapheme cluster.
+pub fn truncate_width_ambiguous(s: str, max_width: usize, amb: AmbiguousWidth) -> String {
+    let spans = grapheme_spans(s)
+    let mut used = 0usize
+    let mut end_byte = 0usize
+    for i in 0usize..spans.len() {
+        let sp = spans[i]
+        let gw = grapheme_width_ambiguous(s[sp.byte_start..sp.byte_end], amb)
+        if used + gw > max_width {
+            break
+        }
+        used += gw
+        end_byte = sp.byte_end
+    }
+    String.from(s[0usize..end_byte])
+}
+
+/// Truncates `s` to at most `max_width` display columns (Ambiguous = width 1).
+pub fn truncate_width(s: str, max_width: usize) -> String {
+    truncate_width_ambiguous(s, max_width, .Narrow)
+}
+
+/// Truncates `s` to at most `max_width` display columns, appending `ellipsis` when truncated.
+pub fn truncate_width_ellipsis(s: str, max_width: usize, ellipsis: str) -> String {
+    if display_width_ambiguous(s, .Narrow) <= max_width {
+        return String.from(s)
+    }
+    let ew = display_width_ambiguous(ellipsis, .Narrow)
+    if ew >= max_width {
+        return truncate_width_ambiguous(ellipsis, max_width, .Narrow)
+    }
+    let mut out = truncate_width_ambiguous(s, max_width - ew, .Narrow)
+    out.push_str(ellipsis)
+    out
+}
+
+/// Truncates `s` to at most `max_graphemes` extended grapheme clusters.
+pub fn truncate_graphemes(s: str, max_graphemes: usize) -> String {
+    let spans = grapheme_spans(s)
+    if spans.len() <= max_graphemes {
+        return String.from(s)
+    }
+    if max_graphemes == 0usize {
+        return String.new()
+    }
+    String.from(s[0usize..spans[max_graphemes - 1usize].byte_end])
+}

@@ -337,9 +337,44 @@ fn route_tls(conn: DbConn, method: str, path: str, body: [u8], chunked: bool, dl
     }
 }
 
-fn handle_tls_conn(conn: DbConn, take tls_in: TlsStream, mut m: Metrics) uses { Db, Tls, Http, Clock } {
+fn parse_timeout_ns(s: str) -> Option<u64> {
+    let b = s.as_bytes()
+    if b.len() == 0usize { return None }
+    let mut secs: u64 = 0u64
+    let mut frac_ns: u64 = 0u64
+    let mut scale: u64 = 100000000u64
+    let mut seen_dot = false
+    let mut seen_digit = false
+    let mut i = 0usize
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 46u8 {
+            if seen_dot { return None }
+            seen_dot = true
+        } else if ch >= 48u8 && ch <= 57u8 {
+            seen_digit = true
+            let d = (ch - 48u8).to_u64()
+            if !seen_dot {
+                if secs > 3600u64 { return None }
+                secs = secs * 10u64 + d
+            } else if scale > 0u64 {
+                frac_ns = frac_ns + d * scale
+                scale = scale / 10u64
+            }
+        } else {
+            return None
+        }
+        i = i + 1usize
+    }
+    if !seen_digit { return None }
+    let total = secs * 1000000000u64 + frac_ns
+    if total == 0u64 { return None }
+    Some(total)
+}
+
+fn handle_tls_conn(conn: DbConn, take tls_in: TlsStream, timeout_ns: u64, mut m: Metrics) uses { Db, Tls, Http, Clock } {
     let mut tls = tls_in
-    let dl = Clock.deadline_after_ns(DEFAULT_TIMEOUT_NS)
+    let dl = Clock.deadline_after_ns(timeout_ns)
     let mut raw: Vec<u8> = Vec.new()
     let max_raw = (MAX_HEADER_BYTES + MAX_BODY_BYTES + 16u32).to_usize()
     let mut responded = false
@@ -401,6 +436,7 @@ fn serve() -> i32 uses { Process, Console, Clock, Net, Tls, Http, Db } {
     let mut cert_path = String.new()
     let mut key_path = String.new()
     let mut port = 0u32
+    let mut timeout_ns = DEFAULT_TIMEOUT_NS
     let mut i = 1u32
     while i < argc {
         let flag = Process.arg(i)
@@ -414,7 +450,13 @@ fn serve() -> i32 uses { Process, Console, Clock, Net, Tls, Http, Db } {
                 _ => { return 2i32 }
             }
             i = i + 2u32
-        } else if (flag == "--timeout" || flag == "--stop" || flag == "--recovery-stop") && i + 1u32 < argc {
+        } else if flag == "--timeout" && i + 1u32 < argc {
+            match parse_timeout_ns(Process.arg(i + 1u32).as_str()) {
+                Some(ns) => { timeout_ns = ns }
+                None => { return 2i32 }
+            }
+            i = i + 2u32
+        } else if (flag == "--stop" || flag == "--recovery-stop") && i + 1u32 < argc {
             i = i + 2u32
         } else { return 2i32 }
     }
@@ -443,7 +485,7 @@ fn serve() -> i32 uses { Process, Console, Clock, Net, Tls, Http, Db } {
                                             let (tcp, _peer) = pair
                                             m.accepted = m.accepted + 1u64
                                             match tls_ctx.accept(tcp, 3000u32) {
-                                                Ok(tls) => { handle_tls_conn(conn, take tls, mut m) }
+                                                Ok(tls) => { handle_tls_conn(conn, take tls, timeout_ns, mut m) }
                                                 Err(_) => { m.abandoned = m.abandoned + 1u64 }
                                             }
                                         }

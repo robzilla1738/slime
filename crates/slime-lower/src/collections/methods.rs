@@ -823,9 +823,19 @@ impl MirLowerCtx<'_> {
         b.cur_block = update;
         let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
         if let Some(tmp) = owned_key_tmp {
+            if slime_mir::cleanup::type_has_user_drop(&self.module, &self.module.user_drops, &key_rows.elem) {
+                if let Operand::Copy(p) | Operand::Move(p) = key_rows.get(self, b, i.clone(), s) {
+                    b.emit(Statement::Drop { place: p, span: s });
+                }
+            }
             key_rows.set(b, i.clone(), Operand::move_local(tmp), s);
         }
         if let (Some(_), Some(val)) = (&map.keys, value.as_ref()) {
+            if slime_mir::cleanup::type_has_user_drop(&self.module, &self.module.user_drops, &map.rows.elem) {
+                if let Operand::Copy(p) | Operand::Move(p) = map.rows.get(self, b, i.clone(), s) {
+                    b.emit(Statement::Drop { place: p, span: s });
+                }
+            }
             map.rows.set(b, i, val.clone(), s);
         }
         b.jumps(done);

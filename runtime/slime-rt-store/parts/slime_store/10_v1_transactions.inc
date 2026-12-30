@@ -182,7 +182,7 @@ int slime_store_v1_commit(slime_store_handle_t tx_h) {
     byte_buf_t commit_snap = {0};
     capture_tx_commit_snapshot(conn, tx, &commit_snap);
     emit_event(conn, SLIME_STORE_EV_TX_COMMIT_INTENT, SLIME_DB_OP_COMMIT, tx_h, 0ULL,
-               SLIME_DB_OK, SQLITE_OK, 0u, false, tx->schema_version, 0ULL, changes,
+               SLIME_DB_OK, SQLITE_OK, 0u, false, tx->intent_schema, tx->user_version, changes,
                "commit_intent", commit_snap.data, commit_snap.len);
     release_snapshot(conn, &commit_snap);
 #endif

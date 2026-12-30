@@ -128,9 +128,15 @@ pub(super) fn abi_param_ty(module: &Module, mode: ParamMode, mut inner: Type) ->
     }
 }
 
-/// Registers or returns the `LocalId` in `bc`'s current scope if its type carries `T10` ownership.
+/// Registers `local` in `bc`'s current scope if its type carries `T10` or user `Drop` ownership.
 pub(super) fn track_owned_local(module: &Module, bc: &mut BodyCtx, local: LocalId) {
     let ty = &bc.func.locals[local.index()].ty;
+    if slime_mir::cleanup::type_has_user_drop(module, &module.user_drops, ty) {
+        if let Some((_, drops)) = bc.scope_drop_locals.last_mut() {
+            drops.push(local);
+        }
+        return;
+    }
     if !t10_owned_contains(module, ty) {
         return;
     }
@@ -493,7 +499,9 @@ impl<'a> MirLowerCtx<'a> {
 
     /// Creates a shared drop helper `fn(p: &T) -> Unit` if `T` owns any `T10` resources.
     pub(super) fn ensure_t10_drop_fn(&mut self, ty: &Type) -> Option<FuncId> {
-        if !t10_owned_contains(&self.module, ty) {
+        let has_user_drop =
+            slime_mir::cleanup::type_has_user_drop(&self.module, &self.module.user_drops, ty);
+        if !t10_owned_contains(&self.module, ty) && !has_user_drop {
             return None;
         }
         if let Some(&fid) = self.t10.drop_fns.get(ty) {
@@ -502,7 +510,15 @@ impl<'a> MirLowerCtx<'a> {
         let idx = self.t10.drop_fns.len();
         let sp = MirSpan::new(0, 0, 0);
         let mut f = Function::new(format!("__t10_drop_{idx}"), Type::Unit, sp);
-        let p_ml = f.add_param("p", Type::Ref { mutable: false, inner: Box::new(ty.clone()) }, true, sp);
+        let p_ml = f.add_param(
+            "p",
+            Type::Ref {
+                mutable: has_user_drop,
+                inner: Box::new(ty.clone()),
+            },
+            true,
+            sp,
+        );
         let bb = f.add_block();
         f.entry_block = bb;
         let fid = self.module.add_function(f);
@@ -550,6 +566,10 @@ impl<'a> MirLowerCtx<'a> {
 
     /// Emits `SharedDrop` / `FatPtrDrop` recursively for any `T10` resources stored at `place`.
     pub(super) fn emit_t10_drop_place(&mut self, bc: &mut BodyCtx, place: Place, ty: &Type, span: MirSpan) {
+        if slime_mir::cleanup::type_has_user_drop(&self.module, &self.module.user_drops, ty) {
+            bc.emit(Statement::Drop { place, span });
+            return;
+        }
         if !t10_owned_contains(&self.module, ty) {
             return;
         }
