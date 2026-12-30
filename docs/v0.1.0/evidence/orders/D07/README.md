@@ -5,7 +5,7 @@
 Added user-written deterministic type cleanup (`impl Drop for T { fn drop(mut self) [uses { ... }] { ... } }`) across syntax, type/effect/contract checking, MIR ownership/lowering, `slime-lower`, `slime-vm`, and `slime-cli` incremental native reuse, plus the tracked L05 review `#332` fix rejecting non-linear double-moves through `errdefer`.
 
 - **Branch:** `v0.1.0/work/D07-let-types-clean-up-after-themselves`
-- **Base:** `origin/v0.1.0/integration` (`9b0c4cab` initial; cleanly merged through `3e1939cf`)
+- **Base:** `origin/v0.1.0/integration` (`9b0c4cab` initial; cleanly merged through `ecfcb32e` incl. `G06`)
 - **Zero-cost when unused:** O(1) early returns in `slime-check::cleanup` and `slime-mir::cleanup` emit zero glue functions, blocks, or instructions when a module declares no `impl Drop`.
 - **Host / toolchain (macOS ARM64):** `Darwin 27.3.0 arm64`, `rustc 1.100.1 (20ddd0171 2026-11-25)`, `Apple clang version 21.0.0 (clang-2100.5.3.3)`, Node `v26.15.1`
 - **Host / toolchain (Linux x86-64, `boat.dev` `--from slime-v010-base`):** `Linux 7.0.0-44-generic x86_64`, `Ubuntu clang version 23.1.8`, `rustc 1.101.0 (4fe83d837 2026-12-22)`
@@ -17,6 +17,27 @@ Added user-written deterministic type cleanup (`impl Drop for T { fn drop(mut se
 - `68e07dff` — 3-pass read-only snapshot-before-rewrite ordering in `crates/slime-mir/src/cleanup/mod.rs` preventing double-drop on asserts and self-referential `call_cleanup`
 - `6263e379` — Phase 2 `Module::user_drops` registry, `verify_all` lowering, `borrow/places.rs` move-out guard, `shake.rs` liveness, `generic_sharing.rs` layout-dedup protection & `FuncId` remapping, `generic_structs.rs` generic `impl<T> Drop` monomorphization, `t10.rs` `Shared<Guard>`/`Box<dyn Trait>` drop wiring, `TableRetainMut` lowering for `Table<Guard>`, glue capability propagation (incl. `__t10_drop_*`), `slime-vm` `call_cleanup` unwinding on callee & worker-task traps, and cross-backend E2E suite (`crates/slime-lower/tests/d07_user_drop_e2e.rs`)
 - `51e07350` — `#[derive(Hash)]` on `DropRegistry`, hash `user_drops` in `crates/slime-cli/src/native_reuse.rs`, and `clippy::type_complexity` type aliases in `crates/slime-mir/src/cleanup/mod.rs`
+- `cbed23eb` — Round 2 root-cause fixes for all 8 independent review defects + regression tests
+- `1394fdd6` — Merge `origin/v0.1.0/integration` (`ecfcb32e`, incl. `G06`)
+- Final Round 2 clippy & evidence commit — clean `unnecessary_cast` (`slime-check/src/cleanup/mod.rs`) and `int_plus_one` (`slime-lower/src/patterns/control.rs`) lints + Round 2 evidence
+
+## Round 2 Review Fixes
+
+All 8 defects and double-check items returned from Round 1 review were fixed at root cause with regression tests:
+
+1. **`table<Row>` / `columns<Row>` double-drop (`StaleHandle` on Cranelift JIT):** added `skip_collection_drops: bool` to `ensure_glue_fn` / `emit_drop_child` (`crates/slime-mir/src/cleanup/mod.rs`) with `_row` cache key so `TableRetainMut` / `ColumnsWithAt` row callbacks run user destructors without freeing raw nested `Table`/`Columns`/`String` handles that the outer `TableRetainMut(false)` / `Columns` `Statement::Drop` releases once.
+2. **`Map.insert` overwrite skipped `Drop::drop`:** in `crates/slime-lower/src/collections/{mod,methods}.rs`, dropped overwritten elements (and user-`Drop` keys) before `set(...)` when `type_has_user_drop` holds; guarded `Statement::TableSetAt` in `crates/slime-llvm/src/ops/stmt.rs` with `!type_has_user_drop` so LLVM never double-frees raw handles already freed by the user drop glue.
+3. **Lexical block scope exit delayed user `Drop` until function exit:** added `scope_drop_locals: Vec<(usize, Vec<LocalId>)>` to `BodyCtx` (`crates/slime-lower/src/mir_lower.rs`, `core/bodies.rs`, `calls/specialize.rs`, `t10.rs`, `core/expr.rs`, `patterns/match_lower.rs`, `patterns/control.rs`). User-`Drop` locals route into `scope_drop_locals` instead of `owned_scopes` (preserving path-sensitive conditional/partial moves via `borrow/checks.rs` `StorageDead` lowering), emit `StorageDead` in reverse order on block/match-arm exit (after `defer` cleanups and after materializing any returned local), and emit `StorageDead` for exited inner loop scopes on `break`/`continue`. Wildcard `let _ = Tok(...)` follows Slime's documented block-scope retention rule (`core/expr.rs`).
+4. **Non-`assert` VM traps (`div_zero`, `bounds`) leaked live `Drop` locals in the trapping frame:** added `DropRegistry::stmt_trap_cleanup` (`crates/slime-mir/src/cleanup/mod.rs`), `stmt_may_trap` + `RvalueTrapCheck`, coordinate relocation across Pass 3 splits, `FuncId`/owner remapping in `shake.rs` and `generic_sharing.rs`, and trapping-frame lookup at `stmt_idx - 1` in `crates/slime-vm/src/calls/invoke.rs`.
+5. **Partial-move `assert` cleanup skipped surviving projected fields:** widened `AssertSite`/`AssertLiveSite`/`SplitKind::Assert` from `LocalId` to full `Place` and removed `.filter(|p| p.is_plain_local())` in `crates/slime-mir/src/cleanup/mod.rs`.
+6. **`is_drop_trait_name` hijacked user traits ending in `__Drop`:** tightened `crates/slime-syntax/src/forms/cleanup/mod.rs` to match canonical `Drop` or package/module-mangled `__pkg_*__Drop` / `__module_*__Drop`.
+7. **Specialized `impl Drop for Wrap<i32>` ignored generic arguments:** added uniform distinct-type-parameter validation (`check_drop_target_args` in `crates/slime-check/src/cleanup/mod.rs` returning `E0320`, and `drop_impl_target_def` in `crates/slime-lower/src/core/types.rs` reused by `generic_structs.rs`) so invalid specialized `Drop` impls fail cleanly without polluting `Wrap<String>`.
+8. **`slime-check` gaps:** expanded `reject_try_expr` and `scan_hir_expr_drops` (`ArrayRepeat`, `FormatString`, `ComptimeFor`, `Range`, `MapLit`, `EnumShorthand`, `Assert`), made `check_pattern_move_out_ty` recursive across `Binding { subpattern }`, `Tuple`, `Slice`, `Or`, `TupleStruct`, `Struct`, and `EnumShorthand`, and wired `check_cleanup_partial_moves` directly inside `crates/slime-check/src/checker/items.rs` while `self.move_access_exprs` is populated so partial field moves inside `defer`/`errdefer` fail with `E0407` in `slime-check`.
+
+**Double-checks completed:**
+- Expanded `propagate_glue_capabilities` in `crates/slime-mir/src/cleanup/mod.rs` to include `ColumnsRetainMut`, `TablePairMut`, and `TableForEachPairMut`.
+- Verified `crates/slime-cranelift/src/lower.rs` (`emit_table_action_at` zeroes handles before `DropTable`/`DropColumns`/`DropHeapPtr`) and `crates/slime-llvm/src/calls/task_failure.rs` against `call_cleanup`; added `d07_round2_non_assert_traps_partial_assert_and_callee_string_drop` proving a `Holder { id, s: String }` live across a trapping callee drops LIFO once on VM and Cranelift JIT (`with_verify(true)`).
+- Confirmed `x = pass_through(take x)` self-overwrite is intentionally rejected with `E0407` in Slime (distinct from legal conditional moves, partial-and-reinit, and partial-only moves).
 
 ## Destruction Order Contract
 
@@ -52,7 +73,53 @@ Observed on baseline (`60809331`): `1 passed; 3 failed`:
 
 ## Verification Commands and Observed Results
 
-### macOS ARM64 (`rustc 1.100.1`, `Apple clang 21.0.0`, `node v26.15.1`)
+### Round 2 macOS ARM64 (`rustc 1.100.1`, `Apple clang 21.0.0`, `node v26.15.1`)
+
+```bash
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
+cargo test --locked -p slime-syntax -p slime-check -p slime-mir -p slime-vm --no-fail-fast
+cargo test --locked -p slime-lower --test d07_user_drop_e2e --test e2e --test expressive_v04 --test task_borrow_failure --test scoped_collections --test d01_collections --test columns_gpu --no-fail-fast
+cargo test --locked -p slime-cranelift --lib --no-fail-fast
+cargo test --locked -p slime-tasks
+cargo test --locked -p slime-llvm --test differential
+cargo test --locked -p slime-cli --bin slime native_reuse
+```
+
+- Regression batch total (merged tree `1394fdd6`): **755 passed; 0 failed across 117 test suites** (incl. `slime-check::d07_cleanup_proof` **5/5**, `slime-mir::d07_cleanup_proof` **4/4**, `slime-lower::d07_user_drop_e2e` **15/15** with `JitOptions::default().with_verify(true)`, `d01_collections` **23/23**, `e2e` **17/17**, `expressive_v04` **6/6**, `scoped_collections` **9/9**, `task_borrow_failure` **8/8**, `columns_gpu` **1/1**, `slime-cranelift --lib` **19/19**, `slime-llvm::differential` **15/15**, `slime-cli --bin slime native_reuse` **1/1**).
+- Round 2 tests added:
+  - `slime-check::d07_cleanup_proof::d07_round2_trait_name_generic_drop_and_check_gaps`
+  - `slime-lower::d07_user_drop_e2e::d07_round2_table_and_columns_with_string_and_drop`
+  - `slime-lower::d07_user_drop_e2e::d07_round2_map_insert_overwrite_and_clear`
+  - `slime-lower::d07_user_drop_e2e::d07_round2_lexical_block_scope_drops`
+  - `slime-lower::d07_user_drop_e2e::d07_round2_non_assert_traps_partial_assert_and_callee_string_drop`
+
+### Round 2 Linux x86-64 & Sanitizers (`boat.dev --from slime-v010-base`, sandbox deleted)
+
+```bash
+cargo test --locked -p slime-check --test d07_cleanup_proof
+cargo test --locked -p slime-mir --test d07_cleanup_proof
+cargo test --locked -p slime-lower --test d07_user_drop_e2e -- --skip d07_wasm32
+```
+
+- `slime-check::d07_cleanup_proof`: **5/5 passed**
+- `slime-mir::d07_cleanup_proof`: **4/4 passed**
+- `slime-lower::d07_user_drop_e2e`: **14/14 passed** (skipped `d07_wasm32` — base image provides `/usr/bin/wasm-ld-23`, not `wasm-ld-18`; Wasm32 Node.js passed on macOS ARM64).
+- Round 2 emitted LLVM IR (`clang-23` `-O1 -g`, ASan+LSan+UBSan and TSan):
+  - `tbl_col_str` (`119,420 B` IR, `glue_hits=23`): ASan+LSan+UBSan **CLEAN**, TSan **CLEAN**, output `1,2,90,3,4,91,50,5,`
+  - `map_ow` (`344,577 B` IR, `glue_hits=20`): ASan+LSan+UBSan **CLEAN**, TSan **CLEAN**, output `3,5,4,90,13,15,14,91,`
+  - `scopes` (`80,415 B` IR, `glue_hits=38`): ASan+LSan+UBSan **CLEAN**, TSan **CLEAN**, output `2,8,1,90,7,3,91,43,42,41,98,92,93,40,4,6,5,94,20,21,95,31,30,96,97,32,11,9,`
+  - `shared_and_str` (`26,574 B` IR, `glue_hits=2`): ASan+LSan+UBSan **CLEAN**, TSan **CLEAN**, output `1,2,42,`
+- Sandbox deleted and confirmed absent (`No sandboxes.`).
+
+- Round 2 final quality gates (after fixing 2 `clippy::unnecessary_cast` and 2 `clippy::int_plus_one` lints):
+  - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings, exit 0**
+  - `slime-check::d07_cleanup_proof`: **5/5 passed**
+  - `slime-lower::d07_user_drop_e2e`: **15/15 passed**
+  - `bash tools/check_docs_codeblocks.sh`: **OK: verified 95 slime code blocks**
+  - `swarm.py verify --against origin/v0.1.0/integration`: **clean**
+  - `git diff --check origin/v0.1.0/integration...HEAD`: **clean**
+
+### Round 1 Baseline macOS ARM64 (`rustc 1.100.1`, `Apple clang 21.0.0`, `node v26.15.1`)
 
 ```bash
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2

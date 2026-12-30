@@ -858,7 +858,7 @@ fn check_pattern_move_out_ty(
         }
         if let Some(e) = checker.hir.enums.get(did) {
             let vopt = match res {
-                Some(Resolution::Variant(_, vi)) => e.variants.get(*vi as usize),
+                Some(Resolution::Variant(_, vi)) => e.variants.get(*vi),
                 _ => variant_name.and_then(|vn| e.variants.iter().find(|v| v.name == vn)),
             };
             if let Some(v) = vopt {
@@ -890,7 +890,7 @@ fn check_pattern_move_out_ty(
         }
         if let Some(e) = checker.hir.enums.get(did) {
             let vopt = match res {
-                Some(Resolution::Variant(_, vi)) => e.variants.get(*vi as usize),
+                Some(Resolution::Variant(_, vi)) => e.variants.get(*vi),
                 _ => variant_name.and_then(|vn| e.variants.iter().find(|v| v.name == vn)),
             };
             if let Some(HirVariantKind::Struct(fs)) = vopt.map(|v| &v.kind) {

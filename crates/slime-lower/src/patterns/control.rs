@@ -102,7 +102,7 @@ impl<'a> MirLowerCtx<'a> {
                     .scope_drop_locals
                     .iter()
                     .rev()
-                    .take_while(|(loop_len, _)| *loop_len >= idx + 1)
+                    .take_while(|(loop_len, _)| *loop_len > idx)
                     .flat_map(|(_, locals)| locals.iter().rev().copied())
                     .collect();
                 for ml in scope_drops {
@@ -144,7 +144,7 @@ impl<'a> MirLowerCtx<'a> {
                     .scope_drop_locals
                     .iter()
                     .rev()
-                    .take_while(|(loop_len, _)| *loop_len >= idx + 1)
+                    .take_while(|(loop_len, _)| *loop_len > idx)
                     .flat_map(|(_, locals)| locals.iter().rev().copied())
                     .collect();
                 for ml in scope_drops {
