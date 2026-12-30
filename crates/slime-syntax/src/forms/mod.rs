@@ -9,6 +9,7 @@ pub(crate) mod pattern;
 pub(crate) mod statement;
 pub(crate) mod everyday;
 pub(crate) mod expression;
+pub mod cleanup;
 
 #[allow(unused_imports)]
 pub(crate) mod prelude {

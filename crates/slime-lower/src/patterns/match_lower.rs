@@ -57,6 +57,7 @@ impl<'a> MirLowerCtx<'a> {
             let defer_move = !borrowed && arm.guard.is_some() && self.module.is_type_linear(&sc_ty);
             let saved = defer_move.then(|| (bc.locals.clone(), bc.is_ref_param.clone()));
             bc.owned_scopes.push(Vec::new());
+            bc.scope_drop_locals.push((bc.loop_stack.len(), Vec::new()));
             if borrowed || defer_move {
                 self.bind_pattern_by_ref(bc, scrutinee_place.clone(), &sc_ty, &arm.pattern, span);
             } else {
@@ -70,6 +71,7 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 if bc.terminated {
                     bc.owned_scopes.pop();
+                    bc.scope_drop_locals.pop();
                     bc.cur_block = next_bb;
                     bc.terminated = false;
                     continue;
@@ -98,10 +100,16 @@ impl<'a> MirLowerCtx<'a> {
                     });
                 }
                 self.emit_pop_owned_scope(bc, span);
+                if let Some((_, drops)) = bc.scope_drop_locals.pop() {
+                    for ml in drops.into_iter().rev() {
+                        bc.emit(Statement::StorageDead { local: ml, span });
+                    }
+                }
                 bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(join_bb));
                 any_open = true;
             } else {
                 bc.owned_scopes.pop();
+                bc.scope_drop_locals.pop();
             }
             bc.cur_block = next_bb;
             bc.terminated = false;

@@ -48,6 +48,19 @@ pub fn infer_hir_contracts_with_check(
             );
         }
         scan.finish(&caps.get(&did).cloned().unwrap_or_default());
+        for (target_def, drop_fn, _) in
+            crate::checker::cleanup::collect_hir_drop_callees_with_targets(hir, f)
+        {
+            scan.calls.push((drop_fn, f.span));
+            let tname = hir.def(target_def).map(|d| d.name.as_str()).unwrap_or("type");
+            push_fact(
+                &mut scan.contract.effects,
+                format!("cleanup:{tname}::drop"),
+                f.span,
+                Certainty::Proven,
+                FactOrigin::Body,
+            );
+        }
         calls.insert(did, (scan.calls, scan.unknown_call));
         contracts.insert(did, scan.contract);
     }

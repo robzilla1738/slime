@@ -2110,6 +2110,7 @@ impl<'m> Vm<'m> {
                             continue;
                         }
                         Err(VmError::Trap { code, .. }) if tid != root_tid => {
+                            self.run_call_cleanups_down_to(base_depth, caps, tracer);
                             self.frames.truncate(base_depth);
                             self.finish_task_in_scope(tid, Some(code as i32), Span::synthetic(), caps, tracer)?;
                             return Ok(None);
@@ -2144,6 +2145,7 @@ impl<'m> Vm<'m> {
                 }
                 Err(VmError::Trap { code, span, message }) => {
                     if tid != root_tid {
+                        self.run_call_cleanups_down_to(base_depth, caps, tracer);
                         self.frames.truncate(base_depth);
                         self.finish_task_in_scope(tid, Some(code as i32), span, caps, tracer)?;
                         return Ok(None);
