@@ -80,3 +80,37 @@ fn dns_resolution_respects_caller_deadline() {
     }
     assert!(finished.load(Ordering::Acquire), "stalled resolver should finish cleanly");
 }
+
+#[test]
+fn panicking_resolvers_do_not_poison_dns_pool() {
+    let grant = NetGrant::parse("connect:panic.example.com:443", 16).expect("grant");
+    let mut net = OsNet::with_grant(grant);
+    let mut clock = OsClock::new();
+
+    for _ in 0..4 {
+        let (res, _) = net.connect_tcp_host_with_resolver_timed(
+            "panic.example.com",
+            443,
+            Deadline::after(&mut clock, 500_000_000),
+            &mut clock,
+            |_, _| panic!("intentional DNS resolver panic"),
+        );
+        assert_eq!(res.expect_err("panicking resolver should fail").kind, IoErrorKind::Io);
+    }
+
+    // Subsequent call must still run on a live worker and return PermissionDenied (not TimedOut).
+    let start = Instant::now();
+    let (res, ips) = net.connect_tcp_host_with_resolver_timed(
+        "panic.example.com",
+        443,
+        Deadline::after(&mut clock, 500_000_000),
+        &mut clock,
+        |_, _| Ok(vec![IpAddr::from([127, 0, 0, 1])]),
+    );
+    assert_eq!(
+        res.expect_err("post-panic lookup should run and reject loopback").kind,
+        IoErrorKind::PermissionDenied
+    );
+    assert_eq!(ips, Some(vec![IpAddr::from([127, 0, 0, 1])]));
+    assert!(start.elapsed() < Duration::from_millis(250));
+}

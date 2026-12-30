@@ -225,6 +225,11 @@ int slime_task_wait_fd_closing(
  * -1 error, 1 caller is not on a threaded fiber. */
 int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
                         size_t count, uint64_t deadline_ns);
+/* Same as slime_task_wait_fds, checking `*closing != 0` under the reactor lock
+ * so a concurrent close that sets `*closing = 1` before calling
+ * slime_task_cancel_fd cannot miss waking this waiter. */
+int slime_task_wait_fds_closing(const int *fds, const short *events, short *out_revents,
+                                size_t count, uint64_t deadline_ns, const void *closing);
 slime_task_id_t slime_task_scope_spawn(
     slime_task_scope_t *scope,
     uint32_t frame_bytes,

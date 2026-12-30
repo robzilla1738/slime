@@ -603,20 +603,36 @@ impl DnsPool {
         if st.workers < DNS_MAX_WORKERS && st.workers < want {
             let spawned = thread::Builder::new()
                 .name("slime-dns".to_owned())
-                .spawn(move || loop {
-                    let next = {
-                        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        while guard.queue.is_empty() {
-                            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                .spawn(move || {
+                    struct WorkerGuard(&'static DnsPool);
+                    impl Drop for WorkerGuard {
+                        fn drop(&mut self) {
+                            let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.workers = guard.workers.saturating_sub(1);
                         }
-                        guard.active += 1;
-                        guard.queue.pop_front()
-                    };
-                    if let Some(work) = next {
-                        work();
                     }
-                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.active -= 1;
+                    struct ActiveGuard(&'static DnsPool);
+                    impl Drop for ActiveGuard {
+                        fn drop(&mut self) {
+                            let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.active = guard.active.saturating_sub(1);
+                        }
+                    }
+                    let _worker_guard = WorkerGuard(self);
+                    loop {
+                        let next = {
+                            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            while guard.queue.is_empty() {
+                                guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            guard.active += 1;
+                            guard.queue.pop_front()
+                        };
+                        let _active_guard = ActiveGuard(self);
+                        if let Some(work) = next {
+                            work();
+                        }
+                    }
                 });
             if spawned.is_ok() {
                 st.workers += 1;

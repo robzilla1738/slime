@@ -38,6 +38,8 @@ extern int slime_task_wait_fd_closing(
     int fd, short events, uint64_t deadline_ns, short *out_revents, const void *closing);
 extern int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
                                size_t count, uint64_t deadline_ns);
+extern int slime_task_wait_fds_closing(const int *fds, const short *events, short *out_revents,
+                                       size_t count, uint64_t deadline_ns, const void *closing);
 extern void slime_task_cancel_fd(int fd);
 extern int slime_task_run_blocking_current(
     int (*fn)(void *ctx), void *ctx, void (*destroy)(void *ctx), uint64_t deadline_ns, int *out_rc);
@@ -51,6 +53,7 @@ static void init_net(void) {
     slime_net_v1_set_wait_hook(slime_task_wait_fd);
     slime_net_v1_set_wait_closing_hook(slime_task_wait_fd_closing);
     slime_net_v1_set_wait_many_hook(slime_task_wait_fds);
+    slime_net_v1_set_wait_many_closing_hook(slime_task_wait_fds_closing);
     slime_net_v1_set_cancel_fd_hook(slime_task_cancel_fd);
     slime_net_v1_set_blocking_hook(slime_task_run_blocking_current);
 #endif

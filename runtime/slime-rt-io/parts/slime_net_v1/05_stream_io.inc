@@ -63,17 +63,18 @@ static slime_io_err_t close_stream_internal(slime_net_v1_t *net, uint64_t stream
         (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, &lin, (socklen_t)sizeof(lin));
     }
     int wake_rfd = -1;
+    pthread_mutex_lock(&net->reactor_mu);
     if (s->watched_events != 0 && s->watched_fd == fd) {
-        pthread_mutex_lock(&net->reactor_mu);
         reactor_detach_fd_locked(net, fd, s->watched_events);
-        wake_rfd = net->reactor_fd;
-        pthread_mutex_unlock(&net->reactor_mu);
     }
+    wake_rfd = net->reactor_fd;
+    pthread_mutex_unlock(&net->reactor_mu);
     s->watched_events = 0;
     s->watched_fd = -1;
     s->used = 0;
     atomic_store_explicit(&s->want_write, 0, memory_order_relaxed);
     atomic_store_explicit(&s->closing, 1, memory_order_release);
+    int notify_waiters = net_waiters_notify_close_locked(net);
     int defer_close = (s->in_flight > 0);
     if (!defer_close) {
         s->fd = -1;
@@ -84,17 +85,17 @@ static slime_io_err_t close_stream_internal(slime_net_v1_t *net, uint64_t stream
     }
     pthread_mutex_unlock(&s->mu);
     pthread_mutex_unlock(&net->mu);
-    if (defer_close) {
-        /* Wake parked readers/writers (both cooperative hook and raw poll(2))
-         * without closing or reusing the OS descriptor until the final ref drops. */
-        (void)shutdown(fd, SHUT_RDWR);
+    if (defer_close || notify_waiters) {
+        /* Wake parked readers/writers and slime_net_v1_wait without closing or
+         * reusing the OS descriptor until the final in-flight ref drops. */
+        if (defer_close) (void)shutdown(fd, SHUT_RDWR);
         slime_net_cancel_fd_fn ch = atomic_load_explicit(&g_cancel_fd_hook, memory_order_acquire);
         if (ch) {
             ch(fd);
             if (wake_rfd >= 0) ch(wake_rfd);
         }
-        return SLIME_IO_OK;
     }
+    if (defer_close) return SLIME_IO_OK;
     return (close(fd) == 0) ? SLIME_IO_OK : map_net_errno(errno);
 }
 
@@ -124,13 +125,14 @@ slime_io_err_t slime_net_v1_listener_close(slime_net_v1_t *net, uint64_t listene
     pthread_mutex_lock(&net->reactor_mu);
     if (net->reactor_listener_handle == listener) {
         reactor_detach_fd_locked(net, fd, SLIME_EV_READ);
-        wake_rfd = net->reactor_fd;
         net->reactor_listener_handle = 0;
         net->reactor_listener_fd = -1;
     }
+    wake_rfd = net->reactor_fd;
     pthread_mutex_unlock(&net->reactor_mu);
     l->used = 0;
     atomic_store_explicit(&l->closing, 1, memory_order_release);
+    int notify_waiters = net_waiters_notify_close_locked(net);
     int defer_close = (l->in_flight > 0);
     if (!defer_close) {
         l->fd = -1;
@@ -141,13 +143,13 @@ slime_io_err_t slime_net_v1_listener_close(slime_net_v1_t *net, uint64_t listene
     }
     pthread_mutex_unlock(&l->mu);
     pthread_mutex_unlock(&net->mu);
-    if (defer_close) {
+    if (defer_close || notify_waiters) {
         slime_net_cancel_fd_fn ch = atomic_load_explicit(&g_cancel_fd_hook, memory_order_acquire);
         if (ch) {
             ch(fd);
             if (wake_rfd >= 0) ch(wake_rfd);
         }
-        return SLIME_IO_OK;
     }
+    if (defer_close) return SLIME_IO_OK;
     return (close(fd) == 0) ? SLIME_IO_OK : map_net_errno(errno);
 }

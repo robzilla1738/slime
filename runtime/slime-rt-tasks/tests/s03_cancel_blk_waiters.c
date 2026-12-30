@@ -137,6 +137,37 @@ static int test_blk_recv_buf_skip_cancelled(slime_task_pool_t *pool) {
     return 0;
 }
 
+/* #199: recv_wait checks readiness/closed BEFORE cancelled. A cancelled parked
+ * rendezvous receiver that wakes while a sender is parked on blk_send_head must
+ * retry and receive the item (rc == 1) rather than returning -3. */
+static int test_blk_recv_cancelled_with_parked_sender(slime_task_pool_t *pool) {
+    slime_chan_t *ch = slime_chan_create_rendezvous(pool, sizeof(int), "blk_recv_rdv_send");
+    slime_task_scope_t *s_recv = slime_task_scope_create(pool);
+    slime_task_scope_t *s_send = slime_task_scope_create(pool);
+    chan_op_t r1 = { .ch = ch, .value = 0, .rc = 99 };
+    chan_op_t s1 = { .ch = ch, .value = 789, .rc = 99, .rejected = -1 };
+
+    slime_task_id_t tr = slime_task_scope_spawn_fiber(s_recv, 0, "r1", fiber_recv, &r1);
+    assert(tr && slime_task_pool_step_specific(pool, tr));
+    slime_task_scope_cancel_all(s_recv);
+    slime_task_id_t ts = slime_task_scope_spawn_fiber(s_send, 0, "s1", fiber_send, &s1);
+    assert(ts && slime_task_pool_step_specific(pool, ts));
+    (void)slime_task_pool_step_specific(pool, tr);
+    (void)slime_task_pool_step_specific(pool, ts);
+    assert(slime_task_scope_join_all(s_recv, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(slime_task_scope_join_all(s_send, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    slime_task_scope_destroy(s_recv);
+    slime_task_scope_destroy(s_send);
+    slime_chan_destroy(ch);
+
+    if (r1.rc != 1 || r1.value != 789 || s1.rc != 1) {
+        fprintf(stderr, "FAIL blk_recv cancelled with parked sender: r1=(%d,%d) s1=%d\n",
+                r1.rc, r1.value, s1.rc);
+        return 1;
+    }
+    return 0;
+}
+
 int main(void) {
     slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
     assert(pool);
@@ -145,6 +176,7 @@ int main(void) {
     failed |= test_blk_send_skip_cancelled(pool);
     failed |= test_blk_recv_skip_cancelled(pool);
     failed |= test_blk_recv_buf_skip_cancelled(pool);
+    failed |= test_blk_recv_cancelled_with_parked_sender(pool);
     slime_task_pool_destroy(pool);
     if (failed) return 1;
     puts("PASS s03_cancel_blk_waiters");

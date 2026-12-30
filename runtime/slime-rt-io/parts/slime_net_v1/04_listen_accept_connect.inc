@@ -477,6 +477,7 @@ static void net_dns_pool_shutdown(void) {
 }
 
 static int net_dns_run_fallback(net_dns_job_t *job, uint64_t deadline_ns) {
+    /* Consumes the runner ref (caller keeps its own ref from refs = 2). */
     pthread_mutex_lock(&g_dns_mu);
     if (!g_dns_atexit) {
         g_dns_atexit = 1;
@@ -485,9 +486,9 @@ static int net_dns_run_fallback(net_dns_job_t *job, uint64_t deadline_ns) {
     if (g_dns_stop || g_dns_qlen >= NET_DNS_MAX_QUEUE) {
         int err = g_dns_stop ? -1 : -3;
         pthread_mutex_unlock(&g_dns_mu);
+        net_dns_job_unref(job);
         return err;
     }
-    atomic_fetch_add_explicit(&job->refs, 1, memory_order_relaxed);
     if (g_dns_tail) g_dns_tail->next = job;
     else g_dns_head = job;
     g_dns_tail = job;
@@ -499,9 +500,17 @@ static int net_dns_run_fallback(net_dns_job_t *job, uint64_t deadline_ns) {
     }
     int no_workers = (g_dns_workers == 0);
     if (no_workers) {
-        g_dns_head = NULL;
-        g_dns_tail = NULL;
-        g_dns_qlen = 0;
+        net_dns_job_t *prev = NULL;
+        for (net_dns_job_t *cur = g_dns_head; cur; prev = cur, cur = cur->next) {
+            if (cur == job) {
+                if (prev) prev->next = cur->next;
+                else g_dns_head = cur->next;
+                if (g_dns_tail == cur) g_dns_tail = prev;
+                cur->next = NULL;
+                if (g_dns_qlen > 0) g_dns_qlen--;
+                break;
+            }
+        }
         pthread_mutex_unlock(&g_dns_mu);
         net_dns_job_unref(job);
         return -1;

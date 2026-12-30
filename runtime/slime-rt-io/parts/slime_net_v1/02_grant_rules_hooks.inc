@@ -88,10 +88,17 @@ typedef struct {
     int watched_fd;
 } net_slot_t;
 
+typedef struct net_waiter {
+    _Atomic uint8_t closed;
+    struct net_waiter *prev;
+    struct net_waiter *next;
+} net_waiter_t;
+
 struct slime_net_v1 {
     pthread_mutex_t mu;
     pthread_mutex_t reactor_mu;
     _Atomic uint8_t reactor_busy;
+    net_waiter_t *waiters_head;
     int reactor_fd;
     const void *reactor_chan_ptr;
     int reactor_chan_fd;
@@ -269,6 +276,7 @@ static int alloc_net_slot(net_slot_t *arr, size_t cap, size_t *hint, int fd, uin
 static _Atomic(slime_net_wait_fn) g_wait_hook = NULL;
 static _Atomic(slime_net_wait_closing_fn) g_wait_closing_hook = NULL;
 static _Atomic(slime_net_wait_many_fn) g_wait_many_hook = NULL;
+static _Atomic(slime_net_wait_many_closing_fn) g_wait_many_closing_hook = NULL;
 static _Atomic(slime_net_cancel_fd_fn) g_cancel_fd_hook = NULL;
 static _Atomic(slime_net_blocking_fn) g_blocking_hook = NULL;
 static _Atomic(slime_net_dns_fn) g_dns_hook = NULL;
@@ -283,6 +291,35 @@ void slime_net_v1_set_wait_closing_hook(slime_net_wait_closing_fn hook) {
 
 void slime_net_v1_set_wait_many_hook(slime_net_wait_many_fn hook) {
     atomic_store_explicit(&g_wait_many_hook, hook, memory_order_release);
+}
+
+void slime_net_v1_set_wait_many_closing_hook(slime_net_wait_many_closing_fn hook) {
+    atomic_store_explicit(&g_wait_many_closing_hook, hook, memory_order_release);
+}
+
+static void net_waiter_add_locked(slime_net_v1_t *net, net_waiter_t *w) {
+    atomic_init(&w->closed, 0);
+    w->prev = NULL;
+    w->next = net->waiters_head;
+    if (net->waiters_head) net->waiters_head->prev = w;
+    net->waiters_head = w;
+}
+
+static void net_waiter_remove_locked(slime_net_v1_t *net, net_waiter_t *w) {
+    if (w->prev) w->prev->next = w->next;
+    else if (net->waiters_head == w) net->waiters_head = w->next;
+    if (w->next) w->next->prev = w->prev;
+    w->prev = NULL;
+    w->next = NULL;
+}
+
+static int net_waiters_notify_close_locked(slime_net_v1_t *net) {
+    int any = 0;
+    for (net_waiter_t *w = net->waiters_head; w; w = w->next) {
+        atomic_store_explicit(&w->closed, 1, memory_order_release);
+        any = 1;
+    }
+    return any;
 }
 
 void slime_net_v1_set_cancel_fd_hook(slime_net_cancel_fd_fn hook) {

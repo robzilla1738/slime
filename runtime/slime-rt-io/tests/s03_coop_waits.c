@@ -272,7 +272,10 @@ static slime_task_poll_t chan_dl_fiber(slime_task_frame_t *frame, void *arg) {
 static void run_driver_contract(slime_io_driver_t driver, const char *expected_name) {
     /* Readiness + owned-buffer read/write + cancel/timeout + channel deadline */
     slime_task_pool_t *pool = slime_task_pool_create(1, NULL, NULL);
+    slime_task_pool_stats_t init_st;
+    slime_task_pool_get_stats(pool, &init_st);
     assert(pool != NULL);
+    /* get_stats must not start the IO poller thread; set_io_driver must still succeed. */
     assert(slime_task_pool_set_io_driver(pool, driver));
     const char *actual = slime_task_pool_io_driver(pool);
     assert(strcmp(actual, expected_name) == 0);
@@ -399,7 +402,11 @@ static void run_driver_contract(slime_io_driver_t driver, const char *expected_n
             assert(slime_net_v1_tcp_write(net, dc, (const uint8_t *)"DECOY", 5, UINT64_MAX, &dwn) == SLIME_IO_OK);
             assert(slime_task_scope_join_all(sc, NULL, NULL, NULL) == SLIME_SCOPE_OK);
             int leaked = (rc.rc == SLIME_IO_OK && rc.n == 5 && memcmp(rc.buf, "DECOY", 5) == 0);
-            assert(!leaked && rc.rc == SLIME_IO_ERR_CLOSED);
+            if (leaked || (rc.rc != SLIME_IO_ERR_CLOSED && rc.rc != SLIME_IO_ERR_STALE_HANDLE)) {
+                fprintf(stderr, "FAIL close/reuse driver=%s nw=%zu iter=%d rc=%u n=%zu leaked=%d\n",
+                        expected_name, nw, iter, (unsigned)rc.rc, rc.n, leaked);
+                abort();
+            }
             slime_task_scope_destroy(sc);
             (void)slime_net_v1_tcp_close(net, dc);
             (void)slime_net_v1_tcp_close(net, ds);
@@ -423,7 +430,7 @@ static void run_dns_and_blocking_tests(slime_io_driver_t driver) {
     assert(slime_net_v1_create_with_grant("connect:slow.example.com:443,loopback", 32, &net) == SLIME_IO_OK);
     slime_task_pool_t *pool = slime_task_pool_create(1, NULL, NULL);
     assert(slime_task_pool_set_io_driver(pool, driver));
-    assert(slime_task_pool_configure_admission(pool, 2, 2, 4));
+    assert(slime_task_pool_configure_admission(pool, 3, 2, 4));
     slime_task_scope_t *scope = slime_task_scope_create(pool);
 
     dns_ctx_t dc = { .net = net, .dl = slime_monotonic_now_ns() + 40000000ULL };
@@ -479,7 +486,149 @@ static void run_dns_and_blocking_tests(slime_io_driver_t driver) {
 
     slime_task_scope_destroy(scope);
     slime_task_pool_destroy(pool);
+
+    /* Standalone fallback DNS pool (no blocking hook) with finite deadline: must time out with 0 leaks. */
+    slime_net_v1_set_blocking_hook(NULL);
+    slime_net_v1_set_dns_hook(stalled_dns_hook);
+    atomic_store_explicit(&g_dns_finished, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_dns_delay_ms, 200u, memory_order_relaxed);
+    uint64_t fb_stream = 0;
+    uint64_t fb_t0 = slime_monotonic_now_ns();
+    slime_io_err_t fb_rc = slime_net_v1_tcp_connect_host(
+        net, "slow.example.com", 16, 443, fb_t0 + 30000000ULL, &fb_stream);
+    uint64_t fb_ms = (slime_monotonic_now_ns() - fb_t0) / 1000000ULL;
+    assert(fb_rc == SLIME_IO_ERR_TIMED_OUT && fb_ms < 180);
+    for (int i = 0; i < 100 && atomic_load_explicit(&g_dns_finished, memory_order_acquire) < 1; i++) sleep_ms(10);
+    assert(atomic_load_explicit(&g_dns_finished, memory_order_acquire) == 1);
+    slime_net_v1_set_dns_hook(NULL);
+    slime_net_v1_set_blocking_hook(slime_task_run_blocking_current);
+
+    /* Shared admission on 2-worker pool with max_admission=2: blocking capped at 1 so >=1 CPU progresses. */
+    slime_task_pool_t *ap = slime_task_pool_create(2, NULL, NULL);
+    assert(slime_task_pool_set_io_driver(ap, driver));
+    assert(slime_task_pool_configure_admission(ap, 2, 2, 8));
+    slime_task_scope_t *asc = slime_task_scope_create(ap);
+    atomic_int aran = 0, afreed = 0;
+    blk_fiber_ctx_t ablk[2];
+    memset(ablk, 0, sizeof(ablk));
+    for (int i = 0; i < 2; i++) {
+        ablk[i].pool = ap;
+        ablk[i].ms = 100u;
+        ablk[i].dl = slime_monotonic_now_ns() + 2000000000ULL;
+        ablk[i].ran = &aran;
+        ablk[i].freed = &afreed;
+        assert(slime_task_scope_spawn_fiber(asc, 0, "adm_blk", blk_fiber, &ablk[i]));
+    }
+    timer_ctx_t atmr = { .sleep_ns = 15000000ULL };
+    assert(slime_task_scope_spawn_fiber(asc, 0, "adm_tmr", timer_fiber, &atmr));
+    sleep_ms(30);
+    slime_task_pool_stats_t amid;
+    slime_task_pool_get_stats(ap, &amid);
+    assert(amid.active_blocking <= 1 && amid.helper_count <= 1);
+    assert(slime_task_scope_join_all(asc, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(atomic_load_explicit(&atmr.fired, memory_order_acquire) && atmr.elapsed_ms < 120);
+    assert(atomic_load_explicit(&afreed, memory_order_acquire) == 2);
+    slime_task_scope_destroy(asc);
+    slime_task_pool_destroy(ap);
+
     slime_net_v1_destroy(net);
+}
+
+typedef struct {
+    slime_net_v1_t *net;
+    uint64_t listener;
+    uint64_t stream;
+    atomic_int started;
+    atomic_int done;
+    slime_io_err_t rc;
+    uint32_t kind;
+} wait_close_ctx_t;
+
+static slime_task_poll_t wait_close_fiber(slime_task_frame_t *frame, void *arg) {
+    (void)frame;
+    wait_close_ctx_t *c = (wait_close_ctx_t *)arg;
+    uint64_t out_s = 0;
+    uint64_t conns[1] = { c->stream };
+    atomic_store_explicit(&c->started, 1, memory_order_release);
+    c->rc = slime_net_v1_wait(
+        c->net, c->listener, c->stream ? conns : NULL, c->stream ? 1 : 0,
+        NULL, UINT64_MAX, &c->kind, &out_s, NULL, 0, NULL, NULL);
+    atomic_store_explicit(&c->done, 1, memory_order_release);
+    return SLIME_POLL_COMPLETED;
+}
+
+static void run_wait_close_races(slime_io_driver_t driver) {
+    slime_net_v1_t *net = NULL;
+    assert(slime_net_v1_create_loopback(32, &net) == SLIME_IO_OK);
+    slime_task_pool_t *pool = slime_task_pool_create(2, NULL, NULL);
+    assert(slime_task_pool_set_io_driver(pool, driver));
+    for (int i = 0; i < 25; i++) {
+        slime_sockaddr_t bound = { {127, 0, 0, 1}, 0 };
+        uint64_t l = 0;
+        assert(slime_net_v1_tcp_listen(net, bound, &l, &bound) == SLIME_IO_OK);
+        slime_task_scope_t *sc = slime_task_scope_create(pool);
+        wait_close_ctx_t w = { .net = net, .listener = l };
+        assert(slime_task_scope_spawn_fiber(sc, 0, "wl", wait_close_fiber, &w));
+        for (int k = 0; k < 200 && !atomic_load_explicit(&w.started, memory_order_acquire); k++) sleep_ms(0);
+        if (i >= 20) sleep_ms(10);
+        assert(slime_net_v1_listener_close(net, l) == SLIME_IO_OK);
+        assert(slime_task_scope_join_all(sc, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+        assert(atomic_load_explicit(&w.done, memory_order_acquire));
+        slime_task_scope_destroy(sc);
+    }
+    for (int i = 0; i < 25; i++) {
+        slime_sockaddr_t bound = { {127, 0, 0, 1}, 0 };
+        uint64_t l = 0, cli = 0, srv = 0;
+        assert(slime_net_v1_tcp_listen(net, bound, &l, &bound) == SLIME_IO_OK);
+        assert(slime_net_v1_tcp_connect(net, bound, slime_monotonic_now_ns() + 1000000000ULL, &cli) == SLIME_IO_OK);
+        assert(slime_net_v1_tcp_accept(net, l, slime_monotonic_now_ns() + 1000000000ULL, &srv, NULL) == SLIME_IO_OK);
+        slime_task_scope_t *sc = slime_task_scope_create(pool);
+        wait_close_ctx_t w = { .net = net, .stream = srv };
+        assert(slime_task_scope_spawn_fiber(sc, 0, "ws", wait_close_fiber, &w));
+        for (int k = 0; k < 200 && !atomic_load_explicit(&w.started, memory_order_acquire); k++) sleep_ms(0);
+        if (i >= 20) sleep_ms(10);
+        assert(slime_net_v1_tcp_close(net, srv) == SLIME_IO_OK);
+        assert(slime_task_scope_join_all(sc, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+        assert(atomic_load_explicit(&w.done, memory_order_acquire));
+        slime_task_scope_destroy(sc);
+        assert(slime_net_v1_tcp_close(net, cli) == SLIME_IO_OK);
+        assert(slime_net_v1_listener_close(net, l) == SLIME_IO_OK);
+    }
+    /* Two concurrent waiters: exercises poll fallback wait_many_closing_hook
+     * and ensures closing stream 2 does not wake waiter 1 on stream 1. */
+    {
+        slime_sockaddr_t bound = { {127, 0, 0, 1}, 0 };
+        uint64_t l = 0, c1 = 0, s1 = 0, c2 = 0, s2 = 0;
+        assert(slime_net_v1_tcp_listen(net, bound, &l, &bound) == SLIME_IO_OK);
+        assert(slime_net_v1_tcp_connect(net, bound, slime_monotonic_now_ns() + 1000000000ULL, &c1) == SLIME_IO_OK);
+        assert(slime_net_v1_tcp_accept(net, l, slime_monotonic_now_ns() + 1000000000ULL, &s1, NULL) == SLIME_IO_OK);
+        assert(slime_net_v1_tcp_connect(net, bound, slime_monotonic_now_ns() + 1000000000ULL, &c2) == SLIME_IO_OK);
+        assert(slime_net_v1_tcp_accept(net, l, slime_monotonic_now_ns() + 1000000000ULL, &s2, NULL) == SLIME_IO_OK);
+        slime_task_scope_t *sc = slime_task_scope_create(pool);
+        wait_close_ctx_t w1 = { .net = net, .stream = s1 };
+        wait_close_ctx_t w2 = { .net = net, .stream = s2 };
+        assert(slime_task_scope_spawn_fiber(sc, 0, "w1", wait_close_fiber, &w1));
+        assert(slime_task_scope_spawn_fiber(sc, 0, "w2", wait_close_fiber, &w2));
+        for (int k = 0; k < 200 && !(atomic_load_explicit(&w1.started, memory_order_acquire)
+            && atomic_load_explicit(&w2.started, memory_order_acquire)); k++) sleep_ms(1);
+        sleep_ms(15);
+        assert(slime_net_v1_tcp_close(net, s2) == SLIME_IO_OK);
+        for (int k = 0; k < 100 && !atomic_load_explicit(&w2.done, memory_order_acquire); k++) sleep_ms(2);
+        assert(atomic_load_explicit(&w2.done, memory_order_acquire));
+        sleep_ms(15);
+        assert(!atomic_load_explicit(&w1.done, memory_order_acquire));
+        assert(slime_net_v1_tcp_close(net, s1) == SLIME_IO_OK);
+        assert(slime_task_scope_join_all(sc, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+        assert(atomic_load_explicit(&w1.done, memory_order_acquire));
+        slime_task_scope_destroy(sc);
+        assert(slime_net_v1_tcp_close(net, c1) == SLIME_IO_OK);
+        assert(slime_net_v1_tcp_close(net, c2) == SLIME_IO_OK);
+        assert(slime_net_v1_listener_close(net, l) == SLIME_IO_OK);
+    }
+    assert(slime_net_v1_live_listeners(net) == 0 && slime_net_v1_live_streams(net) == 0);
+    slime_task_pool_destroy(pool);
+    slime_net_v1_destroy(net);
+    printf("[wait close races] listener+stream (25x each + 2-waiter, UINT64_MAX): PASS\n");
 }
 
 /* ---------- Small-request throughput benchmark: fast vs poll ---------- */
@@ -609,6 +758,7 @@ int main(int argc, char **argv) {
     slime_net_v1_set_wait_hook(slime_task_wait_fd);
     slime_net_v1_set_wait_closing_hook(slime_task_wait_fd_closing);
     slime_net_v1_set_wait_many_hook(slime_task_wait_fds);
+    slime_net_v1_set_wait_many_closing_hook(slime_task_wait_fds_closing);
     slime_net_v1_set_cancel_fd_hook(slime_task_cancel_fd);
     slime_net_v1_set_blocking_hook(slime_task_run_blocking_current);
 
@@ -621,6 +771,7 @@ int main(int argc, char **argv) {
     run_driver_contract(SLIME_IO_DRIVER_KQUEUE, "kqueue");
     run_driver_contract(SLIME_IO_DRIVER_POLL, "poll");
     run_dns_and_blocking_tests(SLIME_IO_DRIVER_KQUEUE);
+    run_wait_close_races(SLIME_IO_DRIVER_KQUEUE);
     if (do_bench) {
         double fast = run_bench(SLIME_IO_DRIVER_KQUEUE, "kqueue");
         double basic = run_bench(SLIME_IO_DRIVER_POLL, "poll");
@@ -637,6 +788,7 @@ int main(int argc, char **argv) {
     run_driver_contract(SLIME_IO_DRIVER_EPOLL, "epoll");
     run_driver_contract(SLIME_IO_DRIVER_POLL, "poll");
     run_dns_and_blocking_tests(has_uring ? SLIME_IO_DRIVER_IO_URING : SLIME_IO_DRIVER_EPOLL);
+    run_wait_close_races(has_uring ? SLIME_IO_DRIVER_IO_URING : SLIME_IO_DRIVER_EPOLL);
     if (do_bench) {
         double basic = run_bench(SLIME_IO_DRIVER_POLL, "poll");
         double ep = run_bench(SLIME_IO_DRIVER_EPOLL, "epoll");

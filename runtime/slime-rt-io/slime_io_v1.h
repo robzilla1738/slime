@@ -104,7 +104,11 @@ void slime_net_v1_set_dns_hook(slime_net_dns_fn hook);
 typedef int (*slime_net_wait_many_fn)(const int *fds, const short *events,
                                       short *out_revents, size_t count,
                                       uint64_t deadline_ns);
+typedef int (*slime_net_wait_many_closing_fn)(const int *fds, const short *events,
+                                              short *out_revents, size_t count,
+                                              uint64_t deadline_ns, const void *closing);
 void slime_net_v1_set_wait_many_hook(slime_net_wait_many_fn hook);
+void slime_net_v1_set_wait_many_closing_hook(slime_net_wait_many_closing_fn hook);
 size_t slime_net_v1_live_listeners(const slime_net_v1_t *net);
 size_t slime_net_v1_live_streams(const slime_net_v1_t *net);
 

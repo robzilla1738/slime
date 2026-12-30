@@ -610,7 +610,7 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
                     st_mutex_unlock(&chan->mu);
                     return -2;
                 }
-                if (chan->len > 0) {
+                if (chan->len > 0 || (chan->cap == 0 && (chan->blk_send_head || chan->sw_len > 0))) {
                     blk_unlink(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len, &node);
                     st_mutex_unlock(&chan->mu);
                     goto recv_retry;

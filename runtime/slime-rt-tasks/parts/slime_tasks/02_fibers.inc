@@ -29,6 +29,8 @@
     st_cond_t blk_cv;
     bool blk_stop;
     size_t max_admission;
+    size_t active_cpu;
+    size_t cpu_waiters;
     size_t active_blocking;
     size_t blk_helper_count;
     size_t blk_helper_cap;

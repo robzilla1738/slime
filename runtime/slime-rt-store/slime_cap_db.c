@@ -106,6 +106,7 @@ static _Atomic uint64_t s_barrier_conn = 0;
 #ifdef SLIME_HAS_TASKS
 typedef struct {
     _Atomic int refs;
+    _Atomic uint8_t abandoned;
     int kind; /* 0 open, 1 begin_tx, 2 query, 3 exec, 4 commit, 5 rollback */
     char *path;
     uint64_t h_in;
@@ -118,6 +119,12 @@ typedef struct {
 static void db_blk_unref(void *ptr) {
     db_blk_job_t *j = (db_blk_job_t *)ptr;
     if (atomic_fetch_sub_explicit(&j->refs, 1, memory_order_acq_rel) == 1) {
+        if (atomic_load_explicit(&j->abandoned, memory_order_acquire)
+            && j->rc == SLIME_DB_OK && j->h_out != 0) {
+            if (j->kind == 0) (void)slime_store_v1_close(j->h_out);
+            else if (j->kind == 1) (void)slime_store_v1_rollback(j->h_out);
+            else if (j->kind == 2) (void)slime_store_v1_rows_free(j->h_out);
+        }
         free(j->path);
         free(j);
     }
@@ -141,6 +148,7 @@ static int db_blk_dispatch(
     db_blk_job_t *j = (db_blk_job_t *)calloc(1, sizeof(*j));
     if (!j) { free(path); return SLIME_DB_ERR_OTHER; }
     atomic_init(&j->refs, 2);
+    atomic_init(&j->abandoned, 0);
     j->kind = kind;
     j->path = path;
     j->h_in = h_in;
@@ -149,6 +157,7 @@ static int db_blk_dispatch(
     uint64_t wait_dl = (kind == 4 || kind == 5 || dl == 0) ? UINT64_MAX : dl;
     int brc = slime_task_run_blocking_current(db_blk_run, j, db_blk_unref, wait_dl, &out_rc);
     if (brc != 0) {
+        atomic_store_explicit(&j->abandoned, 1, memory_order_release);
         db_blk_unref(j);
         if (brc == -2) return SLIME_DB_ERR_TIMED_OUT;
         if (brc == -3) return SLIME_DB_ERR_BUSY;
