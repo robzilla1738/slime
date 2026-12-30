@@ -274,6 +274,70 @@ pub struct RustBoundCrate {
     pub report: RustBindReport,
 }
 
+/// Parameter passing mode preserved from `rustdoc` JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassMode {
+    ByValue,
+    Ref,
+    MutRef,
+}
+
+#[derive(Clone, Debug)]
+struct ParamSpec {
+    name: String,
+    ty: MappedType,
+    pass: PassMode,
+}
+
+#[derive(Clone, Debug)]
+struct StructFieldSpec {
+    rust_name: String,
+    ty: MappedType,
+}
+
+#[derive(Clone, Debug)]
+enum StructLayout {
+    Plain(Vec<StructFieldSpec>),
+    Tuple(Vec<StructFieldSpec>),
+    Unit,
+}
+
+#[derive(Clone, Debug)]
+struct EnumVariantSpec {
+    rust_name: String,
+    fields: Vec<MappedType>,
+}
+
+#[derive(Clone, Debug)]
+struct EnumLayout {
+    variants: Vec<EnumVariantSpec>,
+    is_unit_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum FreeHelper {
+    Bytes,
+    Vec(&'static str),
+}
+
+impl FreeHelper {
+    fn symbol(&self, prefix: &str) -> String {
+        match self {
+            FreeHelper::Bytes => format!("slime_{prefix}_bytes_free"),
+            FreeHelper::Vec(ty) => format!("slime_{prefix}_vec_{ty}_free"),
+        }
+    }
+}
+
+/// Result of offline transitive dependency `rustdoc` JSON discovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DepDiscovery {
+    /// Loaded dependency `rustdoc` JSON payloads keyed by sanitized crate ident.
+    pub jsons: BTreeMap<String, String>,
+    /// Explicit failure reasons for any dependency whose `rustdoc` JSON could not be loaded.
+    pub warnings: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 enum MappedType {
     Unit,
@@ -285,9 +349,9 @@ enum MappedType {
     Array { elem: Box<MappedType>, len: usize },
     Option(Box<MappedType>),
     Result(Box<MappedType>, Box<MappedType>),
-    Handle(String),
-    ValueStruct(String),
-    Enum(String),
+    Handle { slime: String, key: Option<ItemKey> },
+    ValueStruct { slime: String, key: Option<ItemKey> },
+    Enum { slime: String, key: Option<ItemKey> },
     Iterator(Box<MappedType>),
     Future(Box<MappedType>),
 }
@@ -309,7 +373,9 @@ impl MappedType {
             MappedType::Array { elem, len } => format!("[{}; {len}]", elem.slime_name()),
             MappedType::Option(inner) => format!("Option<{}>", inner.slime_name()),
             MappedType::Result(ok, err) => format!("Result<{}, {}>", ok.slime_name(), err.slime_name()),
-            MappedType::Handle(n) | MappedType::ValueStruct(n) | MappedType::Enum(n) => n.clone(),
+            MappedType::Handle { slime, .. }
+            | MappedType::ValueStruct { slime, .. }
+            | MappedType::Enum { slime, .. } => slime.clone(),
             MappedType::Iterator(item) => format!("Iter_{}", sanitize_ident(&item.slime_name())),
             MappedType::Future(out) => format!("Async_{}", sanitize_ident(&out.slime_name())),
         }
@@ -317,7 +383,7 @@ impl MappedType {
 
     fn is_abi_direct(&self) -> bool {
         match self {
-            MappedType::Unit | MappedType::Scalar { .. } | MappedType::ValueStruct(_) => true,
+            MappedType::Unit | MappedType::Scalar { .. } | MappedType::ValueStruct { .. } => true,
             MappedType::Array { elem, .. } => elem.is_abi_direct(),
             _ => false,
         }
@@ -476,16 +542,35 @@ fn parse_crate_doc(label: &str, json_str: &str) -> Result<CrateDoc, RustBindErro
 }
 
 /// Discovers and generates offline dependency `rustdoc` JSON payloads for cross-crate
-/// `pub use` re-exports referenced by `root_json`, using `cargo metadata --offline` and
-/// `cargo +nightly rustdoc --offline` under `manifest_path`/`target_dir`.
+/// `pub use` re-exports referenced by `root_json`, surfacing any dependency failure explicitly.
 pub fn discover_dep_rustdoc_jsons(
     root_json: &str,
     manifest_path: &Path,
     target_dir: &Path,
 ) -> Result<BTreeMap<String, String>, RustBindError> {
+    let disc = discover_dep_rustdoc_jsons_detailed(root_json, manifest_path, target_dir)?;
+    if disc.jsons.is_empty() && !disc.warnings.is_empty() {
+        return Err(RustBindError {
+            message: format!(
+                "failed to discover dependency rustdoc JSON: {}",
+                disc.warnings.join("; ")
+            ),
+        });
+    }
+    Ok(disc.jsons)
+}
+
+/// Like [`discover_dep_rustdoc_jsons`], returning both loaded JSON payloads and explicit
+/// per-dependency failure reasons so callers never silently swallow stderr or missing metadata.
+pub fn discover_dep_rustdoc_jsons_detailed(
+    root_json: &str,
+    manifest_path: &Path,
+    target_dir: &Path,
+) -> Result<DepDiscovery, RustBindError> {
     const MAX_DEP_CRATES: usize = 64;
     let root_doc = parse_crate_doc("root", root_json)?;
     let mut out = BTreeMap::new();
+    let mut warnings = Vec::new();
     let mut visited = BTreeSet::new();
     visited.insert(sanitize_crate_key(&root_doc.name));
     let mut queue = VecDeque::new();
@@ -495,12 +580,15 @@ pub fn discover_dep_rustdoc_jsons(
         }
     }
     if queue.is_empty() {
-        return Ok(out);
+        return Ok(DepDiscovery { jsons: out, warnings });
     }
     let mut pkg_specs: Option<HashMap<String, String>> = None;
     let doc_dir = target_dir.join("doc");
     while let Some(crate_name) = queue.pop_front() {
         if out.len() >= MAX_DEP_CRATES {
+            warnings.push(format!(
+                "dependency discovery cap ({MAX_DEP_CRATES}) reached before `{crate_name}`"
+            ));
             break;
         }
         let crate_key = sanitize_crate_key(&crate_name);
@@ -509,17 +597,32 @@ pub fn discover_dep_rustdoc_jsons(
         }
         let json_path = doc_dir.join(format!("{crate_key}.json"));
         let raw_json = if json_path.is_file() {
-            std::fs::read_to_string(&json_path).ok()
+            match std::fs::read_to_string(&json_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    warnings.push(format!(
+                        "failed to read cached rustdoc JSON `{}` for `{crate_key}`: {e}",
+                        json_path.display()
+                    ));
+                    continue;
+                }
+            }
         } else {
             if pkg_specs.is_none() {
                 pkg_specs = Some(cargo_metadata_crate_specs(manifest_path)?);
             }
             let spec = pkg_specs
                 .as_ref()
-                .and_then(|m| m.get(&crate_key))
+                .and_then(|m| m.get(&crate_key).or_else(|| m.get(&crate_name)))
                 .cloned();
-            let Some(spec) = spec else { continue };
-            let out = Command::new("cargo")
+            let Some(spec) = spec else {
+                warnings.push(format!(
+                    "dependency `{crate_name}` (`{crate_key}`) not found in cargo metadata for `{}`",
+                    manifest_path.display()
+                ));
+                continue;
+            };
+            let cmd_out = Command::new("cargo")
                 .args(["+nightly", "rustdoc", "--offline", "--manifest-path"])
                 .arg(manifest_path)
                 .arg("--target-dir")
@@ -529,14 +632,35 @@ pub fn discover_dep_rustdoc_jsons(
                 .map_err(|e| RustBindError {
                     message: format!("failed to run cargo +nightly rustdoc for `{spec}`: {e}"),
                 })?;
-            if !out.status.success() {
+            if !cmd_out.status.success() {
+                let stderr = String::from_utf8_lossy(&cmd_out.stderr);
+                let excerpt: String = stderr.trim().chars().take(400).collect();
+                warnings.push(format!(
+                    "cargo +nightly rustdoc --offline -p `{spec}` failed ({}): {excerpt}",
+                    cmd_out.status
+                ));
                 continue;
             }
-            std::fs::read_to_string(&json_path).ok()
+            match std::fs::read_to_string(&json_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    warnings.push(format!(
+                        "cargo +nightly rustdoc -p `{spec}` succeeded but `{}` unreadable: {e}",
+                        json_path.display()
+                    ));
+                    continue;
+                }
+            }
         };
-        let Some(raw_json) = raw_json else { continue };
-        let Ok(dep_doc) = parse_crate_doc(&crate_key, &raw_json) else {
-            continue;
+        let dep_doc = match parse_crate_doc(&crate_key, &raw_json) {
+            Ok(d) => d,
+            Err(e) => {
+                warnings.push(format!(
+                    "failed to parse dependency rustdoc JSON for `{crate_key}`: {}",
+                    e.message
+                ));
+                continue;
+            }
         };
         for next_dep in referenced_external_reexport_crates(&dep_doc) {
             if visited.insert(sanitize_crate_key(&next_dep)) {
@@ -545,7 +669,7 @@ pub fn discover_dep_rustdoc_jsons(
         }
         out.insert(crate_key, raw_json);
     }
-    Ok(out)
+    Ok(DepDiscovery { jsons: out, warnings })
 }
 
 fn referenced_external_reexport_crates(doc: &CrateDoc) -> BTreeSet<String> {
@@ -573,24 +697,36 @@ fn referenced_external_reexport_crates(doc: &CrateDoc) -> BTreeSet<String> {
                 continue;
             }
             if let Some(use_obj) = child.get("inner").and_then(|i| i.get("use")) {
-                let Some(tid) = use_obj.get("id").and_then(Json::as_id) else {
-                    continue;
-                };
-                if let Some(target) = doc.index.get(&tid) {
-                    if !is_doc_hidden(target)
-                        && target.get("inner").and_then(|i| i.get("module")).is_some()
-                        && visited.insert(tid.clone())
-                    {
-                        queue.push_back(tid);
+                let mut cur_tid = use_obj.get("id").and_then(Json::as_id);
+                let mut seen_hops = BTreeSet::new();
+                while let Some(tid) = cur_tid {
+                    if !seen_hops.insert(tid.clone()) {
+                        break;
                     }
-                    continue;
-                }
-                if let Some(cid) = pmap.get(&tid).and_then(|p| p.get("crate_id")).and_then(Json::as_id) {
-                    if let Some(cname) = doc.external_crates.get(&cid) {
-                        if !is_stdlib_crate(cname) {
-                            deps.insert(cname.clone());
+                    if let Some(target) = doc.index.get(&tid) {
+                        if is_doc_hidden(target) {
+                            break;
+                        }
+                        if target.get("inner").and_then(|i| i.get("module")).is_some() {
+                            if visited.insert(tid.clone()) {
+                                queue.push_back(tid);
+                            }
+                            break;
+                        }
+                        if let Some(next_use) = target.get("inner").and_then(|i| i.get("use")) {
+                            cur_tid = next_use.get("id").and_then(Json::as_id);
+                            continue;
+                        }
+                        break;
+                    }
+                    if let Some(cid) = pmap.get(&tid).and_then(|p| p.get("crate_id")).and_then(Json::as_id) {
+                        if let Some(cname) = doc.external_crates.get(&cid) {
+                            if !is_stdlib_crate(cname) {
+                                deps.insert(cname.clone());
+                            }
                         }
                     }
+                    break;
                 }
             } else if child.get("inner").and_then(|i| i.get("module")).is_some()
                 && visited.insert(id.clone())
@@ -752,6 +888,10 @@ pub fn bind_rust_crate_from_json(
         handle_ids: BTreeSet::new(),
         enum_ids: BTreeSet::new(),
         item_slime_names: BTreeMap::new(),
+        item_rust_paths: BTreeMap::new(),
+        struct_layouts: BTreeMap::new(),
+        enum_layouts: BTreeMap::new(),
+        used_free_helpers: BTreeSet::new(),
         used_slime_names: BTreeSet::new(),
         used_c_syms: BTreeSet::new(),
         emitted_struct_defs: Vec::new(),
@@ -790,6 +930,16 @@ pub fn bind_rust_crate_from_json(
         }
     }
 
+    // Pass 1.5: resolve field/variant layouts once all local and re-exported type keys are registered.
+    for entry in &top_items {
+        if let Some(item) = crates
+            .get(entry.key.crate_idx)
+            .and_then(|d| d.index.get(&entry.key.id))
+        {
+            ctx.populate_type_layout(&entry.key, item);
+        }
+    }
+
     // Pass 2: emit structs, enums, traits, methods, free functions.
     for entry in &top_items {
         if let Some(item) = crates
@@ -798,6 +948,50 @@ pub fn bind_rust_crate_from_json(
         {
             ctx.process_item(&entry.key, item, &entry.mod_path, &entry.export_name);
         }
+    }
+
+    // Emit shared owned-buffer free helpers only when actually referenced by String/Vec returns.
+    let prefix = sanitize_ident(&ctx.report.crate_name);
+    let helpers: Vec<FreeHelper> = ctx.used_free_helpers.iter().cloned().collect();
+    for helper in helpers {
+        let sym = helper.symbol(&prefix);
+        ctx.emitted_fns
+            .push(format!("extern \"c\" fn {sym}(ptr: MutPtr<u8>, len: usize)\n"));
+        match helper {
+            FreeHelper::Bytes => {
+                ctx.emitted_shims.push(format!(
+                    "#[no_mangle] pub extern \"C\" fn {sym}(ptr: *mut u8, len: usize) {{\n    if ptr.is_null() || len == 0 {{ return; }}\n    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {{ drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len))); }}));\n}}"
+                ));
+            }
+            FreeHelper::Vec(ty) => {
+                ctx.emitted_shims.push(format!(
+                    "#[no_mangle] pub extern \"C\" fn {sym}(ptr: *mut u8, len: usize) {{\n    if ptr.is_null() || len == 0 || (ptr as usize) % core::mem::align_of::<{ty}>() != 0 {{ return; }}\n    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {{ drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr as *mut {ty}, len))); }}));\n}}"
+                ));
+            }
+        }
+        ctx.audit_symbols.push(AuditSymbol {
+            name: sym,
+            params: vec![
+                AuditParam {
+                    name: "ptr".to_owned(),
+                    ty: "MutPtr<u8>".to_owned(),
+                    pointer_kind: Some(PointerKind::MutPtr),
+                },
+                AuditParam {
+                    name: "len".to_owned(),
+                    ty: "usize".to_owned(),
+                    pointer_kind: None,
+                },
+            ],
+            ret_ty: "()".to_owned(),
+            ret_pointer_kind: None,
+            raw_ptr_count: 1,
+            has_mut_ptr: true,
+            has_callback: false,
+            capability: Some("RustFfi".to_owned()),
+            fidelity: AuditFidelity::BoundaryTainted,
+            reason: "frees owned Rust buffer returned by generated shim".to_owned(),
+        });
     }
 
     for miss in unresolved_uses {
@@ -911,7 +1105,6 @@ pub fn bind_rust_crate_from_json(
         options.max_workers, options.max_queue
     );
 
-    let prefix = sanitize_ident(&ctx.report.crate_name);
     let mut shim_lib_rs = String::with_capacity(4096);
     emit_shim_preamble(
         &mut shim_lib_rs,
@@ -964,21 +1157,27 @@ fn emit_shim_preamble(
     );
     let _ = writeln!(
         out,
-        "//! zero-copy slice validation, cancellation, and a bounded scheduler adapter."
+        "//! zero-copy slice validation, cancellation, and a non-blocking waker executor."
     );
-    let _ = writeln!(out, "#![allow(non_camel_case_types, non_snake_case, dead_code)]");
+    let _ = writeln!(out, "#![allow(non_camel_case_types, non_snake_case, dead_code, unreachable_patterns)]");
     let _ = writeln!(out);
+    let _ = writeln!(out, "use core::future::Future;");
+    let _ = writeln!(out, "use core::pin::Pin;");
+    let _ = writeln!(out, "use core::task::{{Context, Poll, RawWaker, RawWakerVTable, Waker}};");
     let _ = writeln!(out, "use std::collections::VecDeque;");
+    let _ = writeln!(out, "use std::mem::ManuallyDrop;");
     let _ = writeln!(out, "use std::panic::{{catch_unwind, AssertUnwindSafe}};");
-    let _ = writeln!(out, "use std::sync::atomic::{{AtomicU32, Ordering}};");
+    let _ = writeln!(out, "use std::sync::atomic::{{AtomicU8, AtomicU32, Ordering}};");
     let _ = writeln!(out, "use std::sync::{{Arc, Condvar, Mutex, OnceLock}};");
     let _ = writeln!(out, "use std::thread;");
     let _ = writeln!(out);
     let _ = writeln!(out, "pub const SLIME_ABI_VERSION: u32 = {SLIME_ABI_VERSION};");
     let _ = writeln!(out, "pub const SLIME_ABI_OK: i32 = 0;");
+    let _ = writeln!(out, "pub const SLIME_ABI_ERR_INVALID_ARG: i32 = 1;");
     let _ = writeln!(out, "pub const SLIME_ABI_ERR_NULL_PTR: i32 = 2;");
     let _ = writeln!(out, "pub const SLIME_ABI_ERR_INVALID_ALIGN: i32 = 3;");
     let _ = writeln!(out, "pub const SLIME_ABI_ERR_OVERFLOW: i32 = 4;");
+    let _ = writeln!(out, "pub const SLIME_ABI_ERR_BUFFER_TOO_SMALL: i32 = 5;");
     let _ = writeln!(out, "pub const SLIME_ABI_ERR_INVALID_UTF8: i32 = 6;");
     let _ = writeln!(out, "pub const SLIME_ABI_ERR_CANCELLED: i32 = 13;");
     let _ = writeln!(out, "pub const SLIME_ABI_ERR_OOM: i32 = 15;");
@@ -994,6 +1193,25 @@ fn emit_shim_preamble(
         out,
         "pub type SlimeCompletionFn = Option<extern \"C\" fn(*mut core::ffi::c_void, i32, *const u8, usize)>;"
     );
+    let _ = writeln!(
+        out,
+        "/// S04-compatible parked-task wake notification `(hook_ctx, task_id)`."
+    );
+    let _ = writeln!(
+        out,
+        "pub type SlimeWakeFn = Option<extern \"C\" fn(*mut core::ffi::c_void, u64)>;"
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "static WAKE_HOOK: Mutex<(SlimeWakeFn, usize)> = Mutex::new((None, 0));");
+    let _ = writeln!(
+        out,
+        "#[no_mangle] pub extern \"C\" fn slime_{prefix}_set_wake_hook(on_wake: SlimeWakeFn, hook_ctx: *mut core::ffi::c_void) {{"
+    );
+    let _ = writeln!(
+        out,
+        "    *WAKE_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = (on_wake, hook_ctx as usize);"
+    );
+    let _ = writeln!(out, "}}");
     let _ = writeln!(out);
     let _ = writeln!(
         out,
@@ -1041,10 +1259,26 @@ fn emit_shim_preamble(
     let _ = writeln!(out, "    Ok(core::slice::from_raw_parts_mut(ptr, len))");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
+    let _ = writeln!(out, "const TASK_QUEUED: u8 = 1;");
+    let _ = writeln!(out, "const TASK_POLLING: u8 = 2;");
+    let _ = writeln!(out, "const TASK_NOTIFIED: u8 = 4;");
+    let _ = writeln!(out, "const TASK_DONE: u8 = 8;");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "struct AsyncTask {{");
+    let _ = writeln!(out, "    state: AtomicU8,");
+    let _ = writeln!(out, "    task_id: u64,");
+    let _ = writeln!(out, "    cancel_addr: usize,");
+    let _ = writeln!(out, "    on_done: SlimeCompletionFn,");
+    let _ = writeln!(out, "    on_wake: SlimeWakeFn,");
+    let _ = writeln!(out, "    user_data: usize,");
+    let _ = writeln!(out, "    fut: Mutex<Option<Pin<Box<dyn Future<Output = Vec<u8>> + Send + 'static>>>>,");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "struct BridgeState {{ q: VecDeque<Box<dyn FnOnce() + Send + 'static>>, closed: bool }}"
+        "enum BridgeJob {{ Closure(Box<dyn FnOnce() + Send + 'static>), Task(Arc<AsyncTask>) }}"
     );
+    let _ = writeln!(out, "struct BridgeState {{ q: VecDeque<BridgeJob>, closed: bool }}");
     let _ = writeln!(
         out,
         "fn scheduler() -> &'static Arc<(Mutex<BridgeState>, Condvar)> {{"
@@ -1064,7 +1298,10 @@ fn emit_shim_preamble(
     let _ = writeln!(out, "                    while g.q.is_empty() && !g.closed {{ g = cv.wait(g).unwrap_or_else(|e| e.into_inner()); }}");
     let _ = writeln!(out, "                    match g.q.pop_front() {{ Some(j) => j, None => return }}");
     let _ = writeln!(out, "                }};");
-    let _ = writeln!(out, "                let _ = catch_unwind(AssertUnwindSafe(job));");
+    let _ = writeln!(out, "                match job {{");
+    let _ = writeln!(out, "                    BridgeJob::Closure(f) => {{ let _ = catch_unwind(AssertUnwindSafe(f)); }}");
+    let _ = writeln!(out, "                    BridgeJob::Task(t) => run_async_task(t),");
+    let _ = writeln!(out, "                }}");
     let _ = writeln!(out, "            }});");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "        pair");
@@ -1077,36 +1314,164 @@ fn emit_shim_preamble(
         out,
         "    if g.closed || g.q.len() >= {max_queue} {{ return Err(SLIME_ABI_ERR_OOM); }}"
     );
-    let _ = writeln!(out, "    g.q.push_back(Box::new(job));");
+    let _ = writeln!(out, "    g.q.push_back(BridgeJob::Closure(Box::new(job)));");
+    let _ = writeln!(out, "    drop(g);");
     let _ = writeln!(out, "    cv.notify_one();");
     let _ = writeln!(out, "    Ok(())");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
-    let _ = writeln!(out, "/// Drives a future to completion strictly on a bounded bridge worker thread.");
-    let _ = writeln!(out, "pub fn poll_on_worker<F: core::future::Future>(fut: F, cancel: Option<*const SlimeCancelToken>) -> Option<F::Output> {{");
-    let _ = writeln!(out, "    use core::task::{{Context, Poll, RawWaker, RawWakerVTable, Waker}};");
-    let _ = writeln!(out, "    struct Notify {{ lock: Mutex<bool>, cv: Condvar }}");
-    let _ = writeln!(out, "    unsafe fn clone_w(p: *const ()) -> RawWaker {{ Arc::increment_strong_count(p as *const Notify); RawWaker::new(p, &VTABLE) }}");
-    let _ = writeln!(out, "    unsafe fn wake_w(p: *const ()) {{ let n = Arc::from_raw(p as *const Notify); *n.lock.lock().unwrap_or_else(|e| e.into_inner()) = true; n.cv.notify_one(); }}");
-    let _ = writeln!(out, "    unsafe fn wake_ref(p: *const ()) {{ let n = &*(p as *const Notify); *n.lock.lock().unwrap_or_else(|e| e.into_inner()) = true; n.cv.notify_one(); }}");
-    let _ = writeln!(out, "    unsafe fn drop_w(p: *const ()) {{ drop(Arc::from_raw(p as *const Notify)); }}");
-    let _ = writeln!(out, "    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_w, wake_w, wake_ref, drop_w);");
-    let _ = writeln!(out, "    let notify = Arc::new(Notify {{ lock: Mutex::new(false), cv: Condvar::new() }});");
-    let _ = writeln!(out, "    let raw_p = Arc::into_raw(Arc::clone(&notify)) as *const ();");
-    let _ = writeln!(out, "    let waker = unsafe {{ Waker::from_raw(RawWaker::new(raw_p, &VTABLE)) }};");
-    let _ = writeln!(out, "    let mut cx = Context::from_waker(&waker);");
-    let _ = writeln!(out, "    let mut pinned = Box::pin(fut);");
+    let _ = writeln!(out, "fn is_cancelled(cancel_addr: usize) -> bool {{");
+    let _ = writeln!(
+        out,
+        "    cancel_addr != 0 && unsafe {{ (*(cancel_addr as *const SlimeCancelToken)).cancelled.load(Ordering::Acquire) != 0 }}"
+    );
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "fn enqueue_ready_task(task: Arc<AsyncTask>) {{");
+    let _ = writeln!(out, "    let (lock, cv) = &**scheduler();");
+    let _ = writeln!(out, "    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());");
+    let _ = writeln!(out, "    if g.closed {{ return; }}");
+    let _ = writeln!(out, "    g.q.push_back(BridgeJob::Task(task));");
+    let _ = writeln!(out, "    drop(g);");
+    let _ = writeln!(out, "    cv.notify_one();");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "fn notify_wake_hook(task: &AsyncTask) {{");
+    let _ = writeln!(out, "    if let Some(wake) = task.on_wake {{");
+    let _ = writeln!(
+        out,
+        "        let _ = catch_unwind(AssertUnwindSafe(|| wake(task.user_data as *mut core::ffi::c_void, task.task_id)));"
+    );
+    let _ = writeln!(out, "        return;");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    let (hook, ctx) = *WAKE_HOOK.lock().unwrap_or_else(|e| e.into_inner());");
+    let _ = writeln!(out, "    if let Some(wake) = hook {{");
+    let _ = writeln!(
+        out,
+        "        let _ = catch_unwind(AssertUnwindSafe(|| wake(ctx as *mut core::ffi::c_void, task.task_id)));"
+    );
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "fn wake_async_task(task: &Arc<AsyncTask>) {{");
     let _ = writeln!(out, "    loop {{");
-    let _ = writeln!(out, "        if let Some(c) = cancel {{ if !c.is_null() && unsafe {{ (*c).cancelled.load(Ordering::Acquire) != 0 }} {{ return None; }} }}");
-    let _ = writeln!(out, "        match pinned.as_mut().poll(&mut cx) {{");
-    let _ = writeln!(out, "            Poll::Ready(out) => return Some(out),");
-    let _ = writeln!(out, "            Poll::Pending => {{");
-    let _ = writeln!(out, "                let mut g = notify.lock.lock().unwrap_or_else(|e| e.into_inner());");
-    let _ = writeln!(out, "                if !*g {{ let (ng, _) = notify.cv.wait_timeout(g, std::time::Duration::from_millis(5)).unwrap_or_else(|e| e.into_inner()); g = ng; }}");
-    let _ = writeln!(out, "                *g = false;");
+    let _ = writeln!(out, "        let cur = task.state.load(Ordering::Acquire);");
+    let _ = writeln!(out, "        if cur & TASK_DONE != 0 {{ return; }}");
+    let _ = writeln!(out, "        if cur & TASK_POLLING != 0 {{");
+    let _ = writeln!(
+        out,
+        "            if task.state.compare_exchange_weak(cur, cur | TASK_NOTIFIED, Ordering::AcqRel, Ordering::Acquire).is_ok() {{ return; }}"
+    );
+    let _ = writeln!(out, "            continue;");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "        if cur & TASK_QUEUED != 0 {{ return; }}");
+    let _ = writeln!(
+        out,
+        "        if task.state.compare_exchange_weak(cur, cur | TASK_QUEUED, Ordering::AcqRel, Ordering::Acquire).is_ok() {{"
+    );
+    let _ = writeln!(out, "            notify_wake_hook(task);");
+    let _ = writeln!(out, "            enqueue_ready_task(Arc::clone(task));");
+    let _ = writeln!(out, "            return;");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "unsafe fn clone_task_waker(p: *const ()) -> RawWaker {{ Arc::increment_strong_count(p as *const AsyncTask); RawWaker::new(p, &TASK_WAKER_VTABLE) }}");
+    let _ = writeln!(out, "unsafe fn wake_task_by_val(p: *const ()) {{ let t = Arc::from_raw(p as *const AsyncTask); wake_async_task(&t); }}");
+    let _ = writeln!(out, "unsafe fn wake_task_by_ref(p: *const ()) {{ let t = ManuallyDrop::new(Arc::from_raw(p as *const AsyncTask)); wake_async_task(&t); }}");
+    let _ = writeln!(out, "unsafe fn drop_task_waker(p: *const ()) {{ drop(Arc::from_raw(p as *const AsyncTask)); }}");
+    let _ = writeln!(
+        out,
+        "static TASK_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(clone_task_waker, wake_task_by_val, wake_task_by_ref, drop_task_waker);"
+    );
+    let _ = writeln!(out, "fn finish_async_task(task: &Arc<AsyncTask>, status: i32, bytes: &[u8]) {{");
+    let _ = writeln!(out, "    let prev = task.state.fetch_or(TASK_DONE, Ordering::AcqRel);");
+    let _ = writeln!(
+        out,
+        "    task.state.fetch_and(!(TASK_POLLING | TASK_QUEUED | TASK_NOTIFIED), Ordering::AcqRel);"
+    );
+    let _ = writeln!(out, "    if prev & TASK_DONE != 0 {{ return; }}");
+    let _ = writeln!(out, "    *task.fut.lock().unwrap_or_else(|e| e.into_inner()) = None;");
+    let _ = writeln!(out, "    let ptr = if bytes.is_empty() {{ core::ptr::null() }} else {{ bytes.as_ptr() }};");
+    let _ = writeln!(out, "    if let Some(cb) = task.on_done {{");
+    let _ = writeln!(
+        out,
+        "        let _ = catch_unwind(AssertUnwindSafe(|| cb(task.user_data as *mut core::ffi::c_void, status, ptr, bytes.len())));"
+    );
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "fn run_async_task(task: Arc<AsyncTask>) {{");
+    let _ = writeln!(out, "    loop {{");
+    let _ = writeln!(out, "        let cur = task.state.load(Ordering::Acquire);");
+    let _ = writeln!(out, "        if cur & TASK_DONE != 0 {{ return; }}");
+    let _ = writeln!(out, "        let next = (cur & !(TASK_QUEUED | TASK_NOTIFIED)) | TASK_POLLING;");
+    let _ = writeln!(
+        out,
+        "        if task.state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire).is_ok() {{ break; }}"
+    );
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    if is_cancelled(task.cancel_addr) {{ finish_async_task(&task, SLIME_ABI_ERR_CANCELLED, &[]); return; }}");
+    let _ = writeln!(out, "    let raw_w = Arc::into_raw(Arc::clone(&task)) as *const ();");
+    let _ = writeln!(out, "    let waker = unsafe {{ Waker::from_raw(RawWaker::new(raw_w, &TASK_WAKER_VTABLE)) }};");
+    let _ = writeln!(out, "    let mut cx = Context::from_waker(&waker);");
+    let _ = writeln!(out, "    let poll_res = {{");
+    let _ = writeln!(out, "        let mut g = task.fut.lock().unwrap_or_else(|e| e.into_inner());");
+    let _ = writeln!(out, "        let Some(fut) = g.as_mut() else {{ drop(g); task.state.fetch_and(!TASK_POLLING, Ordering::AcqRel); return; }};");
+    let _ = writeln!(out, "        catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(&mut cx)))");
+    let _ = writeln!(out, "    }};");
+    let _ = writeln!(out, "    match poll_res {{");
+    let _ = writeln!(out, "        Ok(Poll::Ready(bytes)) => finish_async_task(&task, SLIME_ABI_OK, &bytes),");
+    let _ = writeln!(out, "        Err(_) => finish_async_task(&task, SLIME_ABI_ERR_PANIC, &[]),");
+    let _ = writeln!(out, "        Ok(Poll::Pending) => {{");
+    let _ = writeln!(out, "            if is_cancelled(task.cancel_addr) {{ finish_async_task(&task, SLIME_ABI_ERR_CANCELLED, &[]); return; }}");
+    let _ = writeln!(out, "            let mut cur = task.state.load(Ordering::Acquire);");
+    let _ = writeln!(out, "            loop {{");
+    let _ = writeln!(out, "                if cur & TASK_DONE != 0 {{ return; }}");
+    let _ = writeln!(out, "                if cur & TASK_NOTIFIED != 0 {{");
+    let _ = writeln!(out, "                    let next = (cur & !(TASK_POLLING | TASK_NOTIFIED)) | TASK_QUEUED;");
+    let _ = writeln!(out, "                    if task.state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire).is_ok() {{");
+    let _ = writeln!(out, "                        notify_wake_hook(&task);");
+    let _ = writeln!(out, "                        enqueue_ready_task(Arc::clone(&task));");
+    let _ = writeln!(out, "                        return;");
+    let _ = writeln!(out, "                    }}");
+    let _ = writeln!(out, "                }} else {{");
+    let _ = writeln!(out, "                    let next = cur & !TASK_POLLING;");
+    let _ = writeln!(out, "                    if task.state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire).is_ok() {{ return; }}");
+    let _ = writeln!(out, "                }}");
+    let _ = writeln!(out, "                cur = task.state.load(Ordering::Acquire);");
     let _ = writeln!(out, "            }}");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(
+        out,
+        "/// Parks pending futures on the heap without holding any OS worker thread (zero starvation)."
+    );
+    let _ = writeln!(
+        out,
+        "pub fn spawn_async_task_with_wake<F>(fut: F, task_id: u64, cancel: Option<*const SlimeCancelToken>, on_done: SlimeCompletionFn, on_wake: SlimeWakeFn, user_data: *mut core::ffi::c_void) -> Result<(), i32>"
+    );
+    let _ = writeln!(out, "where F: Future<Output = Vec<u8>> + Send + 'static {{");
+    let _ = writeln!(out, "    let cancel_addr = cancel.map_or(0, |p| p as usize);");
+    let _ = writeln!(out, "    if is_cancelled(cancel_addr) {{ return Err(SLIME_ABI_ERR_CANCELLED); }}");
+    let _ = writeln!(out, "    let task = Arc::new(AsyncTask {{");
+    let _ = writeln!(out, "        state: AtomicU8::new(TASK_QUEUED),");
+    let _ = writeln!(out, "        task_id, cancel_addr, on_done, on_wake, user_data: user_data as usize,");
+    let _ = writeln!(out, "        fut: Mutex::new(Some(Box::pin(fut))),");
+    let _ = writeln!(out, "    }});");
+    let _ = writeln!(out, "    let (lock, cv) = &**scheduler();");
+    let _ = writeln!(out, "    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());");
+    let _ = writeln!(
+        out,
+        "    if g.closed || g.q.len() >= {max_queue} {{ return Err(SLIME_ABI_ERR_OOM); }}"
+    );
+    let _ = writeln!(out, "    g.q.push_back(BridgeJob::Task(task));");
+    let _ = writeln!(out, "    drop(g);");
+    let _ = writeln!(out, "    cv.notify_one();");
+    let _ = writeln!(out, "    Ok(())");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(
+        out,
+        "pub fn spawn_async_task<F>(fut: F, cancel: Option<*const SlimeCancelToken>, on_done: SlimeCompletionFn, user_data: *mut core::ffi::c_void) -> Result<(), i32>"
+    );
+    let _ = writeln!(out, "where F: Future<Output = Vec<u8>> + Send + 'static {{");
+    let _ = writeln!(out, "    spawn_async_task_with_wake(fut, 0, cancel, on_done, None, user_data)");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 }
@@ -1123,6 +1488,10 @@ struct BindCtx<'a> {
     handle_ids: BTreeSet<ItemKey>,
     enum_ids: BTreeSet<ItemKey>,
     item_slime_names: BTreeMap<ItemKey, String>,
+    item_rust_paths: BTreeMap<ItemKey, String>,
+    struct_layouts: BTreeMap<ItemKey, StructLayout>,
+    enum_layouts: BTreeMap<ItemKey, EnumLayout>,
+    used_free_helpers: BTreeSet<FreeHelper>,
     used_slime_names: BTreeSet<String>,
     used_c_syms: BTreeSet<String>,
     emitted_struct_defs: Vec<String>,
@@ -1133,6 +1502,18 @@ struct BindCtx<'a> {
     audit_symbols: Vec<AuditSymbol>,
     report: RustBindReport,
     visited_items: BTreeSet<ItemKey>,
+}
+
+fn is_non_exhaustive(item: &Json) -> bool {
+    let Some(attrs) = item.get("attrs").and_then(Json::as_array) else {
+        return false;
+    };
+    attrs.iter().any(|attr| {
+        if let Some(s) = attr.as_str().or_else(|| attr.get("other").and_then(Json::as_str)) {
+            return s.trim() == "#[non_exhaustive]";
+        }
+        attr.get("non_exhaustive").is_some()
+    })
 }
 
 fn infer_cargo_package_name(
@@ -1720,6 +2101,7 @@ impl BindCtx<'_> {
             return;
         };
         let index = &self.crates[key.crate_idx].index;
+        let prefix = sanitize_ident(&self.crate_name);
         if let Some(s) = inner.get("struct") {
             if has_any_non_synthetic_generic_params(s.get("generics"))
                 || is_unsized_struct(index, s)
@@ -1727,7 +2109,9 @@ impl BindCtx<'_> {
                 return;
             }
             let slime_name = self.alloc_slime_name(key, mod_path, export_name);
-            if self.struct_is_copy_value(key.crate_idx, s) {
+            let rust_path = rust_item_path(&prefix, mod_path, None, export_name);
+            self.item_rust_paths.insert(key.clone(), rust_path);
+            if self.struct_is_copy_value(key.crate_idx, item, s) {
                 self.value_struct_ids.insert(key.clone());
                 self.value_structs.insert(slime_name);
             } else {
@@ -1737,13 +2121,131 @@ impl BindCtx<'_> {
         } else if let Some(e) = inner.get("enum") {
             if !has_any_non_synthetic_generic_params(e.get("generics")) {
                 let slime_name = self.alloc_slime_name(key, mod_path, export_name);
+                let rust_path = rust_item_path(&prefix, mod_path, None, export_name);
+                self.item_rust_paths.insert(key.clone(), rust_path);
                 self.enum_ids.insert(key.clone());
                 self.enums.insert(slime_name);
             }
         }
     }
 
-    fn struct_is_copy_value(&self, crate_idx: usize, s: &Json) -> bool {
+    fn populate_type_layout(&mut self, key: &ItemKey, item: &Json) {
+        let Some(inner) = item.get("inner") else {
+            return;
+        };
+        let index = &self.crates[key.crate_idx].index;
+        if self.value_struct_ids.contains(key) {
+            let Some(s) = inner.get("struct") else { return };
+            let Some(kind) = s.get("kind") else { return };
+            let layout = if let Some(fields) = kind
+                .get("plain")
+                .and_then(|p| p.get("fields"))
+                .and_then(Json::as_array)
+            {
+                let mut out = Vec::with_capacity(fields.len());
+                for fid in fields {
+                    let Some(fi) = fid.as_id().and_then(|id| index.get(&id)) else { return };
+                    let fname = fi.get("name").and_then(Json::as_str).unwrap_or("field");
+                    let Some(ty) = fi
+                        .get("inner")
+                        .and_then(|i| i.get("struct_field"))
+                        .and_then(|ty| self.map_type_dry(key.crate_idx, ty))
+                    else {
+                        return;
+                    };
+                    out.push(StructFieldSpec {
+                        rust_name: rust_ident(fname),
+                        ty,
+                    });
+                }
+                StructLayout::Plain(out)
+            } else if let Some(fields) = kind.get("tuple").and_then(Json::as_array) {
+                let mut out = Vec::with_capacity(fields.len());
+                for (idx, fid) in fields.iter().enumerate() {
+                    let Some(fi) = fid.as_id().and_then(|id| index.get(&id)) else { return };
+                    let Some(ty) = fi
+                        .get("inner")
+                        .and_then(|i| i.get("struct_field"))
+                        .and_then(|ty| self.map_type_dry(key.crate_idx, ty))
+                    else {
+                        return;
+                    };
+                    out.push(StructFieldSpec {
+                        rust_name: idx.to_string(),
+                        ty,
+                    });
+                }
+                StructLayout::Tuple(out)
+            } else if kind.get("unit").is_some() {
+                StructLayout::Unit
+            } else {
+                return;
+            };
+            self.struct_layouts.insert(key.clone(), layout);
+        } else if self.enum_ids.contains(key) {
+            let Some(e) = inner.get("enum") else { return };
+            let Some(variants) = e.get("variants").and_then(Json::as_array) else { return };
+            let mut out = Vec::with_capacity(variants.len());
+            let mut is_unit_only = true;
+            for vid in variants {
+                let Some(vi) = vid.as_id().and_then(|id| index.get(&id)) else { return };
+                if is_doc_hidden(vi) {
+                    return;
+                }
+                let vname = vi.get("name").and_then(Json::as_str).unwrap_or("Variant");
+                let Some(vinner) = vi.get("inner").and_then(|i| i.get("variant")) else { return };
+                let kind = vinner.get("kind");
+                if kind.and_then(|k| k.get("plain")).is_some()
+                    || kind.and_then(Json::as_str) == Some("plain")
+                {
+                    out.push(EnumVariantSpec {
+                        rust_name: rust_ident(vname),
+                        fields: Vec::new(),
+                    });
+                } else if let Some(fields) = kind.and_then(|k| k.get("tuple")).and_then(Json::as_array) {
+                    let mut payload = Vec::with_capacity(fields.len());
+                    for fid in fields {
+                        let Some(mapped) = fid
+                            .as_id()
+                            .and_then(|id| index.get(&id))
+                            .and_then(|fi| fi.get("inner"))
+                            .and_then(|i| i.get("struct_field"))
+                            .and_then(|ty| self.map_type_dry(key.crate_idx, ty))
+                        else {
+                            return;
+                        };
+                        if !is_enum_variant_payload_storable(&mapped) {
+                            return;
+                        }
+                        payload.push(mapped);
+                    }
+                    if !payload.is_empty() {
+                        is_unit_only = false;
+                    }
+                    out.push(EnumVariantSpec {
+                        rust_name: rust_ident(vname),
+                        fields: payload,
+                    });
+                } else {
+                    return;
+                }
+            }
+            if !out.is_empty() {
+                self.enum_layouts.insert(
+                    key.clone(),
+                    EnumLayout {
+                        variants: out,
+                        is_unit_only,
+                    },
+                );
+            }
+        }
+    }
+
+    fn struct_is_copy_value(&self, crate_idx: usize, item: &Json, s: &Json) -> bool {
+        if is_non_exhaustive(item) {
+            return false;
+        }
         let Some(kind) = s.get("kind") else {
             return false;
         };
@@ -1766,6 +2268,7 @@ impl BindCtx<'_> {
                 let Some(id) = fid.as_id() else { return false };
                 let Some(fi) = index.get(&id) else { return false };
                 is_public(fi)
+                    && !is_doc_hidden(fi)
                     && fi
                         .get("inner")
                         .and_then(|i| i.get("struct_field"))
@@ -1781,6 +2284,7 @@ impl BindCtx<'_> {
                 let Some(id) = fid.as_id() else { return false };
                 let Some(fi) = index.get(&id) else { return false };
                 is_public(fi)
+                    && !is_doc_hidden(fi)
                     && fi
                         .get("inner")
                         .and_then(|i| i.get("struct_field"))
@@ -1825,6 +2329,55 @@ impl BindCtx<'_> {
                 "macro",
                 R_BIND_DECL_MACRO,
                 "declarative macro expands at Rust compile time and cannot be called across runtime FFI",
+            );
+        } else if inner.get("constant").is_some() {
+            self.skip(
+                export_name,
+                "const",
+                R_BIND_EXTERN_TYPE,
+                "public const item requires explicit constant export",
+            );
+        } else if inner.get("static").is_some() {
+            self.skip(
+                export_name,
+                "static",
+                R_BIND_EXTERN_TYPE,
+                "public static item cannot cross the C ABI without an explicit getter or ownership rule",
+            );
+        } else if inner.get("type_alias").is_some() {
+            self.skip(
+                export_name,
+                "type_alias",
+                R_BIND_EXTERN_TYPE,
+                "public type alias requires expansion or an explicit binding rule",
+            );
+        } else if inner.get("union").is_some() {
+            self.skip(
+                export_name,
+                "union",
+                R_BIND_EXTERN_TYPE,
+                "Rust union has untagged layout and requires explicit safe accessor glue",
+            );
+        } else if inner.get("trait_alias").is_some() {
+            self.skip(
+                export_name,
+                "trait_alias",
+                R_BIND_TRAIT_FEATURE,
+                "trait alias requires callback/vtable adapter bridging across FFI",
+            );
+        } else if inner.get("extern_crate").is_some() {
+            self.skip(
+                export_name,
+                "extern_crate",
+                R_BIND_EXTERN_TYPE,
+                "re-exported extern crate requires explicit crate binding",
+            );
+        } else {
+            self.skip(
+                export_name,
+                "item",
+                R_BIND_EXTERN_TYPE,
+                "unsupported rustdoc item kind requires explicit binding glue",
             );
         }
     }
@@ -2066,8 +2619,34 @@ impl BindCtx<'_> {
             );
             return;
         }
+        if has_const_generic_params(t.get("generics")) {
+            self.skip(
+                name,
+                "trait",
+                R_BIND_CONST_GENERIC,
+                "trait has const generic parameters requiring explicit specialization",
+            );
+            return;
+        }
+        if has_lifetime_generic_params(t.get("generics")) {
+            self.skip(
+                name,
+                "trait",
+                R_BIND_LIFETIME_RETURN,
+                "trait has lifetime parameters that cannot cross the C ABI without explicit erasure",
+            );
+            return;
+        }
+        if has_generic_type_params(t.get("generics")) {
+            self.skip(
+                name,
+                "trait",
+                R_BIND_GENERIC_TYPE,
+                "generic trait requires concrete type arguments before FFI adapter generation",
+            );
+            return;
+        }
         let index = &self.crates[crate_idx].index;
-        let mut method_names = Vec::new();
         if let Some(items) = t.get("items").and_then(Json::as_array) {
             for iid in items {
                 let Some(mi) = iid.as_id().and_then(|id| index.get(&id)) else {
@@ -2090,6 +2669,13 @@ impl BindCtx<'_> {
                         );
                         return;
                     }
+                    self.skip(
+                        &format!("{name}::{mname}"),
+                        "trait",
+                        R_BIND_TRAIT_FEATURE,
+                        "trait associated type requires explicit concrete adapter binding",
+                    );
+                    return;
                 } else if minner.get("assoc_const").is_some() {
                     self.skip(
                         &format!("{name}::{mname}"),
@@ -2098,22 +2684,58 @@ impl BindCtx<'_> {
                         "trait associated constant requires explicit binding",
                     );
                     return;
-                } else if minner.get("function").is_some() {
-                    method_names.push(mname.to_owned());
+                } else if let Some(f) = minner.get("function") {
+                    let is_unsafe = f
+                        .get("header")
+                        .and_then(|h| h.get("is_unsafe"))
+                        .and_then(Json::as_bool)
+                        .unwrap_or(false);
+                    if is_unsafe && !self.options.allow_unsafe {
+                        self.skip(
+                            &format!("{name}::{mname}"),
+                            "trait",
+                            R_BIND_UNSAFE_ITEM,
+                            "trait has unsafe method requiring explicit allow_unsafe opt-in",
+                        );
+                        return;
+                    }
+                    if has_hrtb(f.get("generics")) {
+                        self.skip(
+                            &format!("{name}::{mname}"),
+                            "trait",
+                            R_BIND_HRTB,
+                            "trait method uses higher-ranked trait bounds (for<'a>)",
+                        );
+                        return;
+                    }
+                    if has_const_generic_params(f.get("generics")) {
+                        self.skip(
+                            &format!("{name}::{mname}"),
+                            "trait",
+                            R_BIND_CONST_GENERIC,
+                            "trait method has const generic parameters",
+                        );
+                        return;
+                    }
+                    if has_generic_type_params(f.get("generics")) {
+                        self.skip(
+                            &format!("{name}::{mname}"),
+                            "trait",
+                            R_BIND_GENERIC_FN,
+                            "trait method is generic and not object-safe across FFI",
+                        );
+                        return;
+                    }
                 }
             }
         }
-        let mut def = format!(
-            "// Trait contract `{name}` (methods: {})\n",
-            if method_names.is_empty() {
-                "marker".to_owned()
-            } else {
-                method_names.join(", ")
-            }
+        // Slime does not yet pass dynamic vtables/callbacks across extern "c", so do NOT fake-count comment-only traits.
+        self.skip(
+            name,
+            "trait",
+            R_BIND_TRAIT_FEATURE,
+            "trait requires explicit host callback/vtable adapter across FFI (not auto-wrapped)",
         );
-        let _ = writeln!(def, "// Explicit adapter required to pass host trait impls across FFI.");
-        self.emitted_trait_defs.push(def);
-        self.report.wrapped_traits += 1;
     }
 
     fn process_impls(&mut self, owner: &OwnerInfo<'_>, impls: Option<&Vec<Json>>, mod_path: &[String]) {
@@ -2135,11 +2757,24 @@ impl BindCtx<'_> {
             if let Some(tr) = imp.get("trait").and_then(Json::as_obj) {
                 let path = tr.get("path").and_then(Json::as_str).unwrap_or("");
                 if path == "Iterator" || path.ends_with("::Iterator") {
-                    self.emit_iterator_wrapper(crate_idx, owner.export_name, imp, mod_path);
+                    self.emit_iterator_wrapper(crate_idx, owner, imp, mod_path);
+                } else {
+                    self.skip(
+                        &format!("{} as {path}", owner.export_name),
+                        "trait_impl",
+                        R_BIND_TRAIT_FEATURE,
+                        format!("trait impl `{path}` requires explicit trait adapter bridging"),
+                    );
                 }
                 continue;
             }
             if has_any_non_synthetic_generic_params(imp.get("generics")) {
+                self.skip(
+                    &format!("{}::<...>", owner.export_name),
+                    "generic_impl",
+                    R_BIND_GENERIC_TYPE,
+                    "generic inherent impl block requires concrete monomorphization",
+                );
                 continue;
             }
             if let Some(items) = imp.get("items").and_then(Json::as_array) {
@@ -2154,19 +2789,52 @@ impl BindCtx<'_> {
                     };
                     if let Some(f) = m_item.get("inner").and_then(|i| i.get("function")) {
                         self.process_function(crate_idx, mname, Some(owner), f, mod_path);
+                    } else if m_item
+                        .get("inner")
+                        .and_then(|i| i.get("assoc_const"))
+                        .is_some()
+                    {
+                        self.skip(
+                            &format!("{}::{mname}", owner.export_name),
+                            "const",
+                            R_BIND_EXTERN_TYPE,
+                            "associated constant requires explicit constant export",
+                        );
+                    } else if m_item
+                        .get("inner")
+                        .and_then(|i| i.get("assoc_type"))
+                        .is_some()
+                    {
+                        self.skip(
+                            &format!("{}::{mname}", owner.export_name),
+                            "type_alias",
+                            R_BIND_EXTERN_TYPE,
+                            "associated type requires concrete binding rule",
+                        );
                     }
                 }
             }
         }
     }
 
-    fn emit_iterator_wrapper(&mut self, crate_idx: usize, owner: &str, imp: &Json, mod_path: &[String]) {
+    fn emit_iterator_wrapper(
+        &mut self,
+        crate_idx: usize,
+        owner: &OwnerInfo<'_>,
+        imp: &Json,
+        mod_path: &[String],
+    ) {
         let prefix = sanitize_ident(&self.crate_name);
-        let next_sym = sym_with_mod(&prefix, mod_path, Some(owner), "next");
-        let batch_sym = sym_with_mod(&prefix, mod_path, Some(owner), "next_batch");
-        let rust_owner = rust_item_path(&prefix, mod_path, None, owner);
+        let owner_name = owner.export_name;
+        let next_sym = sym_with_mod(&prefix, mod_path, Some(owner_name), "next");
+        let batch_sym = sym_with_mod(&prefix, mod_path, Some(owner_name), "next_batch");
+        let rust_owner = self
+            .item_rust_paths
+            .get(owner.key)
+            .cloned()
+            .unwrap_or_else(|| rust_item_path(&prefix, mod_path, None, owner_name));
         let index = &self.crates[crate_idx].index;
-        let mut scalar_item: Option<(String, String, bool)> = None;
+        let mut scalar_item: Option<(String, String, String)> = None;
         if let Some(items) = imp.get("items").and_then(Json::as_array) {
             for iid in items {
                 let Some(mi) = iid.as_id().and_then(|id| index.get(&id)) else {
@@ -2174,18 +2842,22 @@ impl BindCtx<'_> {
                 };
                 if mi.get("name").and_then(Json::as_str) == Some("Item") {
                     if let Some(ty) = mi.get("inner").and_then(|i| i.get("assoc_type")).and_then(|a| a.get("type")) {
-                        if let Some(MappedType::Scalar { slime, rust }) = self.map_type_dry(crate_idx, ty) {
-                            let is_char = rust == "char";
-                            let c_rust = if is_char { "u32".to_owned() } else { rust };
-                            scalar_item = Some((slime, c_rust, is_char));
+                        if let Some(MappedType::Scalar { rust, .. }) = self.map_type_dry(crate_idx, ty) {
+                            let c_ty = scalar_c_out_type(&rust).to_owned();
+                            let conv = match rust.as_str() {
+                                "char" => "v as u32".to_owned(),
+                                "bool" => "u8::from(v)".to_owned(),
+                                _ => "v".to_owned(),
+                            };
+                            scalar_item = Some((c_ty.clone(), c_ty, conv));
                         }
                     }
                 }
             }
         }
-        let Some((item_slime, ir, is_char)) = scalar_item else {
+        let Some((item_slime, ir, write_val)) = scalar_item else {
             self.skip(
-                &format!("{owner}::next"),
+                &format!("{owner_name}::next"),
                 "iterator",
                 R_BIND_EXTERN_TYPE,
                 "Iterator::Item is not a scalar ABI v1 type and requires manual element marshaling",
@@ -2194,26 +2866,27 @@ impl BindCtx<'_> {
         };
         let next_sym = self.alloc_c_sym(next_sym);
         let batch_sym = self.alloc_c_sym(batch_sym);
-        let write_val = if is_char { "v as u32" } else { "v" };
-        let mut def = format!("// Pull-based Iterator adapter for `{owner}` (next + zero-per-element-hop batch)\n");
+        let mut def = format!("// Pull-based Iterator adapter for `{owner_name}` (next + zero-per-element-hop batch)\n");
         let _ = writeln!(def, "extern \"c\" fn {next_sym}(it: MutPtr<u8>, out: MutPtr<{item_slime}>) -> i32");
         let _ = writeln!(def, "extern \"c\" fn {batch_sym}(it: MutPtr<u8>, out_ptr: MutPtr<{item_slime}>, cap: usize) -> usize");
         self.emitted_fns.push(def);
         self.emitted_shims.push(format!(
-            "#[no_mangle] pub extern \"C\" fn {next_sym}(it: *mut {rust_owner}, out: *mut {ir}) -> i32 {{\n\
+            "#[no_mangle] pub extern \"C\" fn {next_sym}(it: *mut core::ffi::c_void, out: *mut {ir}) -> i32 {{\n\
              \x20   if it.is_null() || out.is_null() {{ return SLIME_ABI_ERR_NULL_PTR; }}\n\
-             \x20   match catch_unwind(AssertUnwindSafe(|| unsafe {{ Iterator::next(&mut *it) }})) {{\n\
+             \x20   if (it as usize) % core::mem::align_of::<{rust_owner}>() != 0 || (out as usize) % core::mem::align_of::<{ir}>() != 0 {{ return SLIME_ABI_ERR_INVALID_ALIGN; }}\n\
+             \x20   match catch_unwind(AssertUnwindSafe(|| unsafe {{ Iterator::next(&mut *(it as *mut {rust_owner})) }})) {{\n\
              \x20       Ok(Some(v)) => {{ unsafe {{ out.write({write_val}); }} 1 }}\n\
              \x20       Ok(None) => 0,\n\
              \x20       Err(_) => SLIME_ABI_ERR_PANIC,\n\
              \x20   }}\n\
              }}\n\
-             #[no_mangle] pub extern \"C\" fn {batch_sym}(it: *mut {rust_owner}, out: *mut {ir}, cap: usize) -> usize {{\n\
+             #[no_mangle] pub extern \"C\" fn {batch_sym}(it: *mut core::ffi::c_void, out: *mut {ir}, cap: usize) -> usize {{\n\
              \x20   if it.is_null() || out.is_null() || cap == 0 {{ return 0; }}\n\
+             \x20   if (it as usize) % core::mem::align_of::<{rust_owner}>() != 0 || (out as usize) % core::mem::align_of::<{ir}>() != 0 {{ return 0; }}\n\
              \x20   catch_unwind(AssertUnwindSafe(|| {{\n\
              \x20       let mut n = 0usize;\n\
              \x20       while n < cap {{\n\
-             \x20           match unsafe {{ Iterator::next(&mut *it) }} {{\n\
+             \x20           match unsafe {{ Iterator::next(&mut *(it as *mut {rust_owner})) }} {{\n\
              \x20               Some(v) => {{ unsafe {{ out.add(n).write({write_val}); }} n += 1; }}\n\
              \x20               None => break,\n\
              \x20           }}\n\
@@ -2222,6 +2895,38 @@ impl BindCtx<'_> {
              \x20   }})).unwrap_or(0)\n\
              }}"
         ));
+        for (sym, ret_ty, params) in [
+            (
+                next_sym,
+                "i32",
+                vec![
+                    AuditParam { name: "it".to_owned(), ty: "MutPtr<u8>".to_owned(), pointer_kind: Some(PointerKind::MutPtr) },
+                    AuditParam { name: "out".to_owned(), ty: format!("MutPtr<{item_slime}>"), pointer_kind: Some(PointerKind::MutPtr) },
+                ],
+            ),
+            (
+                batch_sym,
+                "usize",
+                vec![
+                    AuditParam { name: "it".to_owned(), ty: "MutPtr<u8>".to_owned(), pointer_kind: Some(PointerKind::MutPtr) },
+                    AuditParam { name: "out_ptr".to_owned(), ty: format!("MutPtr<{item_slime}>"), pointer_kind: Some(PointerKind::MutPtr) },
+                    AuditParam { name: "cap".to_owned(), ty: "usize".to_owned(), pointer_kind: None },
+                ],
+            ),
+        ] {
+            self.audit_symbols.push(AuditSymbol {
+                name: sym,
+                params,
+                ret_ty: ret_ty.to_owned(),
+                ret_pointer_kind: None,
+                raw_ptr_count: 2,
+                has_mut_ptr: true,
+                has_callback: false,
+                capability: Some("RustFfi".to_owned()),
+                fidelity: AuditFidelity::BoundaryTainted,
+                reason: "advances opaque mutable Rust Iterator via MutPtr".to_owned(),
+            });
+        }
         self.report.wrapped_iterators += 1;
     }
 
@@ -2234,6 +2939,7 @@ impl BindCtx<'_> {
         mod_path: &[String],
     ) {
         let owner_name = owner.map(|o| o.export_name);
+        let item_kind = if owner_name.is_some() { "method" } else { "function" };
         let qual = match owner_name {
             Some(o) => format!("{o}::{name}"),
             None => name.to_owned(),
@@ -2250,7 +2956,7 @@ impl BindCtx<'_> {
         if is_unsafe && !self.options.allow_unsafe {
             self.skip(
                 &qual,
-                if owner_name.is_some() { "method" } else { "function" },
+                item_kind,
                 R_BIND_UNSAFE_ITEM,
                 "unsafe function requires explicit allow_unsafe opt-in and audit review",
             );
@@ -2259,7 +2965,7 @@ impl BindCtx<'_> {
         if has_hrtb(f.get("generics")) {
             self.skip(
                 &qual,
-                if owner_name.is_some() { "method" } else { "function" },
+                item_kind,
                 R_BIND_HRTB,
                 "function uses higher-ranked trait bounds (for<'a>)",
             );
@@ -2268,7 +2974,7 @@ impl BindCtx<'_> {
         if has_const_generic_params(f.get("generics")) {
             self.skip(
                 &qual,
-                if owner_name.is_some() { "method" } else { "function" },
+                item_kind,
                 R_BIND_CONST_GENERIC,
                 "function has const generic parameters",
             );
@@ -2277,7 +2983,7 @@ impl BindCtx<'_> {
         if has_generic_type_params(f.get("generics")) {
             self.skip(
                 &qual,
-                if owner_name.is_some() { "method" } else { "function" },
+                item_kind,
                 R_BIND_GENERIC_FN,
                 "generic function requires explicit monomorphization list",
             );
@@ -2291,7 +2997,7 @@ impl BindCtx<'_> {
         {
             self.skip(
                 &qual,
-                if owner_name.is_some() { "method" } else { "function" },
+                item_kind,
                 R_BIND_C_VARIADIC,
                 "C variadic signature requires fixed-arity wrapper",
             );
@@ -2299,45 +3005,24 @@ impl BindCtx<'_> {
         }
 
         let mut mapped_params = Vec::new();
-        let mut audit_params = Vec::new();
-        let mut raw_ptr_count = 0usize;
-        let mut has_mut_ptr = false;
         let inputs = sig.get("inputs").and_then(Json::as_array);
         if let Some(inputs) = inputs {
-            for entry in inputs {
+            for (idx, entry) in inputs.iter().enumerate() {
                 let Some(pair) = entry.as_array() else { continue };
                 if pair.len() != 2 {
                     continue;
                 }
                 let pname = pair[0].as_str().unwrap_or("arg");
-                match self.map_type(crate_idx, &pair[1], owner, false) {
-                    Ok(mt) => {
-                        let pk = match &mt {
-                            MappedType::Str | MappedType::Slice { mutable: false, .. } => {
-                                raw_ptr_count += 1;
-                                Some(PointerKind::ConstPtr)
-                            }
-                            MappedType::Slice { mutable: true, .. } | MappedType::Handle(_) => {
-                                raw_ptr_count += 1;
-                                has_mut_ptr = true;
-                                Some(PointerKind::MutPtr)
-                            }
-                            _ => None,
-                        };
-                        audit_params.push(AuditParam {
-                            name: pname.to_owned(),
-                            ty: mt.slime_name(),
-                            pointer_kind: pk,
+                match self.map_param_type(crate_idx, &pair[1], owner) {
+                    Ok((mt, pass)) => {
+                        mapped_params.push(ParamSpec {
+                            name: sanitize_param_ident(pname, idx),
+                            ty: mt,
+                            pass,
                         });
-                        mapped_params.push((sanitize_ident(pname), mt));
                     }
                     Err((code, reason)) => {
-                        self.skip(
-                            &qual,
-                            if owner_name.is_some() { "method" } else { "function" },
-                            code,
-                            reason,
-                        );
+                        self.skip(&qual, item_kind, code, reason);
                         return;
                     }
                 }
@@ -2349,12 +3034,7 @@ impl BindCtx<'_> {
             Some(out_ty) => match self.map_type(crate_idx, out_ty, owner, true) {
                 Ok(mt) => mt,
                 Err((code, reason)) => {
-                    self.skip(
-                        &qual,
-                        if owner_name.is_some() { "method" } else { "function" },
-                        code,
-                        reason,
-                    );
+                    self.skip(&qual, item_kind, code, reason);
                     return;
                 }
             },
@@ -2364,88 +3044,100 @@ impl BindCtx<'_> {
         let raw_sym = sym_with_mod(&prefix, mod_path, owner_name, name);
         let is_iter = matches!(ret_mapped, MappedType::Iterator(_));
         let is_future = is_async || matches!(ret_mapped, MappedType::Future(_));
-        let mut def = String::new();
-        let params_slime = mapped_params
-            .iter()
-            .map(|(n, t)| format!("{n}: {}", t.slime_name()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sym = if is_future {
-            let Some(code) = build_shim_call(&prefix, mod_path, owner_name, name, &mapped_params, &ret_mapped, true) else {
-                self.skip(
-                    &qual,
-                    if owner_name.is_some() { "method" } else { "function" },
-                    R_BIND_EXTERN_TYPE,
-                    "async function requires Send scalar arguments and unit/scalar return (borrowed args or compound return need explicit trampoline)",
-                );
-                return;
-            };
-            let sym_start = self.alloc_c_sym(format!("{raw_sym}_start"));
-            let _ = writeln!(def, "// Async parked-task bridge (S04 model) with cooperative CancelToken");
-            let _ = writeln!(
-                def,
-                "extern \"c\" fn {sym_start}({params_slime}{}cancel: Ptr<u8>, on_done: Ptr<u8>, user_data: MutPtr<u8>) -> i32",
-                if params_slime.is_empty() { "" } else { ", " }
-            );
-            self.emitted_shims.push(code.replace("__SYM___start", &sym_start));
-            self.report.wrapped_async_fns += 1;
-            sym_start
-        } else if is_iter {
+        if is_iter {
             self.skip(
                 &qual,
-                if owner_name.is_some() { "method" } else { "function" },
+                item_kind,
                 R_BIND_OPAQUE_IMPL_TRAIT,
                 "function returning `impl Iterator` requires an explicit boxed iterator shim",
             );
             return;
-        } else {
-            let sym = self.alloc_c_sym(raw_sym);
-            let shim_call = build_shim_call(&prefix, mod_path, owner_name, name, &mapped_params, &ret_mapped, false);
-            if let Some(code) = shim_call {
-                // Match the generated panic-contained C shim signature exactly.
-                let mut abi_params: Vec<String> = Vec::new();
-                for (n, t) in &mapped_params {
-                    match t {
-                        MappedType::Str => {
-                            abi_params.push(format!("{n}_ptr: Ptr<u8>"));
-                            abi_params.push(format!("{n}_len: usize"));
-                        }
-                        MappedType::Slice { elem, mutable: false } => {
-                            abi_params.push(format!("{n}_ptr: Ptr<{}>", elem.slime_name()));
-                            abi_params.push(format!("{n}_len: usize"));
-                        }
-                        _ => abi_params.push(format!("{n}: {}", t.slime_name())),
-                    }
-                }
-                if !matches!(ret_mapped, MappedType::Unit) {
-                    abi_params.push(format!("out_val: MutPtr<{}>", ret_mapped.slime_name()));
-                }
-                let _ = writeln!(def, "extern \"c\" fn {sym}({}) -> i32", abi_params.join(", "));
-                self.emitted_shims.push(code.replace("__SYM__", &sym));
-            } else {
-                let _ = writeln!(
-                    def,
-                    "// requires manual C trampoline for compound return/param types\n// extern \"c\" fn {sym}({params_slime}) -> {}",
-                    ret_mapped.slime_name()
-                );
+        }
+        let target_path = match owner {
+            Some(o) => {
+                let owner_path = self
+                    .item_rust_paths
+                    .get(o.key)
+                    .cloned()
+                    .unwrap_or_else(|| rust_item_path(&prefix, mod_path, None, o.export_name));
+                format!("{owner_path}::{}", rust_ident(name))
             }
-            if owner_name.is_some() {
-                self.report.wrapped_methods += 1;
-            } else {
-                self.report.wrapped_functions += 1;
+            None => {
+                let mut parts = Vec::with_capacity(mod_path.len() + 2);
+                parts.push(prefix.clone());
+                for seg in mod_path {
+                    parts.push(rust_ident(seg));
+                }
+                parts.push(rust_ident(name));
+                parts.join("::")
             }
-            sym
         };
+
+        let built = self.build_shim_call(&target_path, &mapped_params, &ret_mapped, is_future, is_unsafe);
+        let built = match built {
+            Ok(b) => b,
+            Err((code, reason)) => {
+                self.skip(&qual, item_kind, code, reason);
+                return;
+            }
+        };
+
+        let sym = if is_future {
+            self.alloc_c_sym(format!("{raw_sym}_start"))
+        } else {
+            self.alloc_c_sym(raw_sym)
+        };
+        let mut def = String::new();
+        if is_future {
+            let _ = writeln!(def, "// Async parked-task bridge (non-blocking waker executor; S04 wake hook)");
+        }
+        let slime_params = built
+            .c_params
+            .iter()
+            .map(|p| format!("{}: {}", p.name, p.slime_ty))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(def, "extern \"c\" fn {sym}({slime_params}) -> {}", built.slime_ret);
         self.emitted_fns.push(def);
+        self.emitted_shims.push(built.rust_code.replace("__SYM__", &sym));
+        for h in built.free_helpers {
+            self.used_free_helpers.insert(h);
+        }
+        if is_future {
+            self.report.wrapped_async_fns += 1;
+        } else if owner_name.is_some() {
+            self.report.wrapped_methods += 1;
+        } else {
+            self.report.wrapped_functions += 1;
+        }
+
+        let audit_params: Vec<AuditParam> = built
+            .c_params
+            .iter()
+            .map(|p| AuditParam {
+                name: p.name.clone(),
+                ty: p.slime_ty.clone(),
+                pointer_kind: p.pointer_kind,
+            })
+            .collect();
+        let raw_ptr_count = audit_params
+            .iter()
+            .filter(|p| p.pointer_kind.is_some())
+            .count()
+            + usize::from(built.ret_pointer_kind.is_some());
+        let has_mut_ptr = audit_params
+            .iter()
+            .any(|p| p.pointer_kind == Some(PointerKind::MutPtr))
+            || built.ret_pointer_kind == Some(PointerKind::MutPtr);
         let fidelity = if has_mut_ptr || is_future {
             AuditFidelity::BoundaryTainted
         } else {
             AuditFidelity::ValueLogged
         };
         let reason = if is_future {
-            "async completion crosses host scheduler boundary".to_owned()
+            "async completion crosses non-blocking waker executor boundary".to_owned()
         } else if has_mut_ptr {
-            "passes MutPtr or mutable opaque Rust handle".to_owned()
+            "passes MutPtr or opaque Rust handle across boundary".to_owned()
         } else if raw_ptr_count > 0 {
             "zero-copy borrowed const slice/str across Rust boundary".to_owned()
         } else {
@@ -2454,8 +3146,8 @@ impl BindCtx<'_> {
         self.audit_symbols.push(AuditSymbol {
             name: sym,
             params: audit_params,
-            ret_ty: ret_mapped.slime_name(),
-            ret_pointer_kind: None,
+            ret_ty: built.slime_ret.to_owned(),
+            ret_pointer_kind: built.ret_pointer_kind,
             raw_ptr_count,
             has_mut_ptr,
             has_callback: is_future,
@@ -2463,6 +3155,28 @@ impl BindCtx<'_> {
             fidelity,
             reason,
         });
+    }
+
+    fn map_param_type(
+        &self,
+        crate_idx: usize,
+        ty: &Json,
+        owner: Option<&OwnerInfo<'_>>,
+    ) -> Result<(MappedType, PassMode), (&'static str, String)> {
+        if let Some(br) = ty.get("borrowed_ref") {
+            let is_mut = br.get("is_mutable").and_then(Json::as_bool).unwrap_or(false);
+            let inner = br
+                .get("type")
+                .ok_or((R_BIND_EXTERN_TYPE, "borrowed_ref missing type".to_owned()))?;
+            let mt = match self.map_type(crate_idx, inner, owner, false)? {
+                MappedType::Slice { elem, .. } => MappedType::Slice { elem, mutable: is_mut },
+                other => other,
+            };
+            let pass = if is_mut { PassMode::MutRef } else { PassMode::Ref };
+            return Ok((mt, pass));
+        }
+        let mt = self.map_type(crate_idx, ty, owner, false)?;
+        Ok((mt, PassMode::ByValue))
     }
 
     fn map_type_dry(&self, crate_idx: usize, ty: &Json) -> Option<MappedType> {
@@ -2525,6 +3239,12 @@ impl BindCtx<'_> {
                     format!("borrowed return with explicit lifetime `{}` cannot cross C ABI safely", lt.unwrap_or("")),
                 ));
             }
+            if is_return {
+                return Err((
+                    R_BIND_LIFETIME_RETURN,
+                    "borrowed reference return cannot cross C ABI without an explicit lifetime rule".to_owned(),
+                ));
+            }
             let inner = br.get("type").ok_or((R_BIND_EXTERN_TYPE, "borrowed_ref missing type".to_owned()))?;
             if inner.get("primitive").and_then(Json::as_str) == Some("str") {
                 return Ok(MappedType::Str);
@@ -2551,15 +3271,19 @@ impl BindCtx<'_> {
                 };
                 let path = tb.get("path").and_then(Json::as_str).unwrap_or("");
                 if is_return && (path == "Iterator" || path.ends_with("::Iterator")) {
-                    let item_ty = extract_assoc_eq(tb, "Item")
-                        .and_then(|t| self.map_type(crate_idx, t, owner, false).ok())
-                        .unwrap_or(MappedType::Scalar { slime: "u8".into(), rust: "u8".into() });
+                    let raw_item = extract_assoc_eq(tb, "Item").ok_or((
+                        R_BIND_OPAQUE_IMPL_TRAIT,
+                        "`impl Iterator` missing concrete `Item` associated type".to_owned(),
+                    ))?;
+                    let item_ty = self.map_type(crate_idx, raw_item, owner, false)?;
                     return Ok(MappedType::Iterator(Box::new(item_ty)));
                 }
                 if is_return && (path == "Future" || path.ends_with("::Future")) {
-                    let out_ty = extract_assoc_eq(tb, "Output")
-                        .and_then(|t| self.map_type(crate_idx, t, owner, true).ok())
-                        .unwrap_or(MappedType::Unit);
+                    let raw_out = extract_assoc_eq(tb, "Output").ok_or((
+                        R_BIND_OPAQUE_IMPL_TRAIT,
+                        "`impl Future` missing concrete `Output` associated type".to_owned(),
+                    ))?;
+                    let out_ty = self.map_type(crate_idx, raw_out, owner, true)?;
                     return Ok(MappedType::Future(Box::new(out_ty)));
                 }
                 if matches!(path, "Fn" | "FnMut" | "FnOnce")
@@ -2579,12 +3303,21 @@ impl BindCtx<'_> {
             if g == "Self" {
                 if let Some(o) = owner {
                     if self.value_struct_ids.contains(o.key) {
-                        return Ok(MappedType::ValueStruct(o.slime_name.to_owned()));
+                        return Ok(MappedType::ValueStruct {
+                            slime: o.slime_name.to_owned(),
+                            key: Some(o.key.clone()),
+                        });
                     }
                     if self.enum_ids.contains(o.key) {
-                        return Ok(MappedType::Enum(o.slime_name.to_owned()));
+                        return Ok(MappedType::Enum {
+                            slime: o.slime_name.to_owned(),
+                            key: Some(o.key.clone()),
+                        });
                     }
-                    return Ok(MappedType::Handle(o.slime_name.to_owned()));
+                    return Ok(MappedType::Handle {
+                        slime: o.slime_name.to_owned(),
+                        key: Some(o.key.clone()),
+                    });
                 }
             }
             return Err((R_BIND_GENERIC_FN, format!("unresolved generic type parameter `{g}`")));
@@ -2638,17 +3371,24 @@ impl BindCtx<'_> {
                     });
                 if let Some(sn) = self.item_slime_names.get(&candidate) {
                     if self.value_struct_ids.contains(&candidate) {
-                        return Ok(MappedType::ValueStruct(sn.clone()));
+                        return Ok(MappedType::ValueStruct {
+                            slime: sn.clone(),
+                            key: Some(candidate),
+                        });
                     }
                     if self.enum_ids.contains(&candidate) {
-                        return Ok(MappedType::Enum(sn.clone()));
+                        return Ok(MappedType::Enum {
+                            slime: sn.clone(),
+                            key: Some(candidate),
+                        });
                     }
                     if self.handle_ids.contains(&candidate) {
-                        return Ok(MappedType::Handle(sn.clone()));
+                        return Ok(MappedType::Handle {
+                            slime: sn.clone(),
+                            key: Some(candidate),
+                        });
                     }
                 }
-                // Check external path info before falling back to short names so e.g.
-                // `std::io::Error` is never misbound to a crate's own `Error` type.
                 let doc = &self.crates[crate_idx];
                 if let Some(pinfo) = doc.paths.as_ref().and_then(|m| m.get(&id)) {
                     let kind = pinfo.get("kind").and_then(Json::as_str).unwrap_or("type");
@@ -2662,13 +3402,13 @@ impl BindCtx<'_> {
                 }
             } else {
                 if self.value_structs.contains(short) {
-                    return Ok(MappedType::ValueStruct(short.to_owned()));
+                    return Ok(MappedType::ValueStruct { slime: short.to_owned(), key: None });
                 }
                 if self.enums.contains(short) {
-                    return Ok(MappedType::Enum(short.to_owned()));
+                    return Ok(MappedType::Enum { slime: short.to_owned(), key: None });
                 }
                 if self.handles.contains(short) {
-                    return Ok(MappedType::Handle(short.to_owned()));
+                    return Ok(MappedType::Handle { slime: short.to_owned(), key: None });
                 }
             }
             return Err((
@@ -2680,140 +3420,1861 @@ impl BindCtx<'_> {
     }
 }
 
-fn build_shim_call(
-    prefix: &str,
-    mod_path: &[String],
-    owner: Option<&str>,
-    name: &str,
-    params: &[(String, MappedType)],
-    ret: &MappedType,
-    is_async: bool,
-) -> Option<String> {
-    let target = rust_item_path(prefix, mod_path, owner, name);
-    // Build real zero-stub extern "C" shim when all arguments are scalars / borrowed slices / str.
-    let mut c_params = Vec::new();
-    let mut prelude = Vec::new();
-    let mut call_args = Vec::new();
-    for (pname, ty) in params {
-        match ty {
-            MappedType::Scalar { rust, .. } if rust != "bool" && rust != "char" => {
-                c_params.push(format!("{pname}: {rust}"));
-                call_args.push(pname.clone());
-            }
-            MappedType::Scalar { rust, .. } if rust == "bool" => {
-                c_params.push(format!("{pname}: u8"));
-                call_args.push(format!("{pname} != 0"));
-            }
-            MappedType::Str => {
-                c_params.push(format!("{pname}_ptr: *const u8, {pname}_len: usize"));
-                prelude.push(format!(
-                    "let {pname} = match unsafe {{ borrow_str({pname}_ptr, {pname}_len) }} {{ Ok(s) => s, Err(e) => return e }};"
-                ));
-                call_args.push(pname.clone());
-            }
-            MappedType::Slice { elem, mutable: false } => {
-                if let MappedType::Scalar { rust, .. } = &**elem {
-                    if rust != "bool" && rust != "char" {
-                        c_params.push(format!("{pname}_ptr: *const {rust}, {pname}_len: usize"));
-                        prelude.push(format!(
-                            "let {pname} = match unsafe {{ borrow_slice({pname}_ptr, {pname}_len) }} {{ Ok(s) => s, Err(e) => return e }};"
-                        ));
-                        call_args.push(pname.clone());
-                        continue;
-                    }
-                }
-                return None;
-            }
-            _ => return None,
-        }
+struct CAbiParam {
+    name: String,
+    slime_ty: String,
+    rust_ty: String,
+    pointer_kind: Option<PointerKind>,
+}
+
+struct BuiltShim {
+    c_params: Vec<CAbiParam>,
+    slime_ret: &'static str,
+    ret_pointer_kind: Option<PointerKind>,
+    rust_code: String,
+    free_helpers: Vec<FreeHelper>,
+}
+
+struct EncodeOut<'a> {
+    params: &'a mut Vec<CAbiParam>,
+    null_checks: &'a mut Vec<String>,
+    writes: &'a mut Vec<String>,
+    prefix: &'a str,
+    slot: usize,
+}
+
+struct DecodeState<'a> {
+    bytes: &'a str,
+    off: &'a str,
+    err_ret: &'a str,
+    stmts: &'a mut Vec<String>,
+    seq: usize,
+}
+
+struct FlatField {
+    rust_access: String,
+    scalar_rust: String,
+    is_unit_enum: bool,
+}
+
+fn scalar_c_param_type(rust: &str) -> &'static str {
+    match rust {
+        "bool" | "u8" | "u16" | "u32" | "char" => "u32",
+        "i8" | "i16" | "i32" => "i32",
+        "i64" => "i64",
+        "u64" => "u64",
+        "isize" => "isize",
+        "usize" => "usize",
+        "f32" => "f32",
+        "f64" => "f64",
+        _ => "u32",
     }
-    if is_async {
-        for (_, ty) in params {
-            if !matches!(ty, MappedType::Scalar { .. }) {
-                // Borrowed pointers cannot safely outlive an async submission without copy/pin.
-                return None;
-            }
-        }
-        let ok_arm = match ret {
-            MappedType::Unit => {
-                "Ok(Some(())) => cb(ud_addr as *mut core::ffi::c_void, SLIME_ABI_OK, core::ptr::null(), 0),".to_owned()
-            }
-            MappedType::Scalar { rust, .. } if rust == "bool" => {
-                "Ok(Some(v)) => { let __b = [u8::from(v)]; cb(ud_addr as *mut core::ffi::c_void, SLIME_ABI_OK, __b.as_ptr(), __b.len()); }".to_owned()
-            }
-            MappedType::Scalar { rust, .. } if rust == "char" => {
-                "Ok(Some(v)) => { let __b = (v as u32).to_le_bytes(); cb(ud_addr as *mut core::ffi::c_void, SLIME_ABI_OK, __b.as_ptr(), __b.len()); }".to_owned()
-            }
-            MappedType::Scalar { .. } => {
-                "Ok(Some(v)) => { let __b = v.to_le_bytes(); cb(ud_addr as *mut core::ffi::c_void, SLIME_ABI_OK, __b.as_ptr(), __b.len()); }".to_owned()
-            }
-            _ => return None,
-        };
-        c_params.push("cancel: *const SlimeCancelToken".to_owned());
-        c_params.push("on_done: SlimeCompletionFn".to_owned());
-        c_params.push("user_data: *mut core::ffi::c_void".to_owned());
-        let call = format!("{target}({})", call_args.join(", "));
-        return Some(format!(
-            "#[no_mangle] pub extern \"C\" fn __SYM___start({}) -> i32 {{\n\
-             \x20   let c_addr = cancel as usize;\n\
-             \x20   let ud_addr = user_data as usize;\n\
-             \x20   if c_addr != 0 && unsafe {{ (*(c_addr as *const SlimeCancelToken)).cancelled.load(Ordering::Acquire) != 0 }} {{ return SLIME_ABI_ERR_CANCELLED; }}\n\
-             \x20   match catch_unwind(AssertUnwindSafe(|| submit_bounded(move || {{\n\
-             \x20       let c_ptr = (c_addr != 0).then_some(c_addr as *const SlimeCancelToken);\n\
-             \x20       let out = catch_unwind(AssertUnwindSafe(|| poll_on_worker({call}, c_ptr)));\n\
-             \x20       if let Some(cb) = on_done {{\n\
-             \x20           match out {{\n\
-             \x20               {ok_arm}\n\
-             \x20               Ok(None) => cb(ud_addr as *mut core::ffi::c_void, SLIME_ABI_ERR_CANCELLED, core::ptr::null(), 0),\n\
-             \x20               Err(_) => cb(ud_addr as *mut core::ffi::c_void, SLIME_ABI_ERR_PANIC, core::ptr::null(), 0),\n\
-             \x20           }}\n\
-             \x20       }}\n\
-             \x20   }}))) {{ Ok(Ok(())) => SLIME_ABI_OK, Ok(Err(e)) => e, Err(_) => SLIME_ABI_ERR_PANIC }}\n\
-             }}",
-            c_params.join(", ")
-        ));
+}
+
+fn scalar_c_out_type(rust: &str) -> &'static str {
+    match rust {
+        "bool" | "u8" => "u8",
+        "char" | "u32" => "u32",
+        "i8" => "i8",
+        "u16" => "u16",
+        "i16" => "i16",
+        "i32" => "i32",
+        "i64" => "i64",
+        "u64" => "u64",
+        "isize" => "isize",
+        "usize" => "usize",
+        "f32" => "f32",
+        "f64" => "f64",
+        _ => "u32",
     }
-    match ret {
-        MappedType::Scalar { rust, .. } if rust != "bool" && rust != "char" => {
-            c_params.push(format!("out_val: *mut {rust}"));
-            let pre = if prelude.is_empty() {
-                String::new()
-            } else {
-                format!("    {}\n", prelude.join("\n    "))
-            };
-            Some(format!(
-                "#[no_mangle] pub extern \"C\" fn __SYM__({}) -> i32 {{\n\
-                 \x20   if out_val.is_null() {{ return SLIME_ABI_ERR_NULL_PTR; }}\n\
-                 {pre}\
-                 \x20   match catch_unwind(AssertUnwindSafe(|| {target}({}))) {{\n\
-                 \x20       Ok(v) => {{ unsafe {{ out_val.write(v); }} SLIME_ABI_OK }}\n\
-                 \x20       Err(_) => SLIME_ABI_ERR_PANIC,\n\
-                 \x20   }}\n\
-                 }}",
-                c_params.join(", "),
-                call_args.join(", ")
-            ))
+}
+
+fn scalar_decode_expr(rust: &str, src: &str, err_ret: &str) -> String {
+    match rust {
+        "bool" => format!("{src} != 0"),
+        "char" => format!("match char::from_u32({src}) {{ Some(c) => c, None => return {err_ret} }}"),
+        "u8" | "u16" | "i8" | "i16" => {
+            format!("match {rust}::try_from({src}) {{ Ok(v) => v, Err(_) => return {err_ret} }}")
         }
-        MappedType::Unit => {
-            let pre = if prelude.is_empty() {
-                String::new()
-            } else {
-                format!("    {}\n", prelude.join("\n    "))
-            };
-            Some(format!(
-                "#[no_mangle] pub extern \"C\" fn __SYM__({}) -> i32 {{\n\
-                 {pre}\
-                 \x20   match catch_unwind(AssertUnwindSafe(|| {target}({}))) {{\n\
-                 \x20       Ok(()) => SLIME_ABI_OK,\n\
-                 \x20       Err(_) => SLIME_ABI_ERR_PANIC,\n\
-                 \x20   }}\n\
-                 }}",
-                c_params.join(", "),
-                call_args.join(", ")
-            ))
-        }
+        _ => src.to_owned(),
+    }
+}
+
+fn scalar_encode_expr(rust: &str, src: &str) -> String {
+    match rust {
+        "bool" => format!("u8::from({src})"),
+        "char" => format!("{src} as u32"),
+        _ => src.to_owned(),
+    }
+}
+
+fn scalar_to_le_expr(rust: &str, src: &str) -> String {
+    match rust {
+        "bool" => format!("[u8::from({src})]"),
+        "char" => format!("({src} as u32).to_le_bytes()"),
+        _ => format!("{src}.to_le_bytes()"),
+    }
+}
+
+fn scalar_from_le_expr(rust: &str, slice_expr: &str, err_ret: &str) -> String {
+    match rust {
+        "bool" => format!(
+            "match {slice_expr}[0] {{ 0 => false, 1 => true, _ => return {err_ret} }}"
+        ),
+        "char" => format!(
+            "match char::from_u32(u32::from_le_bytes({slice_expr}.try_into().unwrap())) {{ Some(c) => c, None => return {err_ret} }}"
+        ),
+        _ => format!("{rust}::from_le_bytes({slice_expr}.try_into().unwrap())"),
+    }
+}
+
+fn scalar_byte_len_expr(rust: &str) -> String {
+    match rust {
+        "bool" | "u8" | "i8" => "1".to_owned(),
+        "u16" | "i16" => "2".to_owned(),
+        "u32" | "i32" | "f32" | "char" => "4".to_owned(),
+        "u64" | "i64" | "f64" => "8".to_owned(),
+        "usize" | "isize" => format!("core::mem::size_of::<{rust}>()"),
+        _ => "4".to_owned(),
+    }
+}
+
+fn vec_free_helper(elem_rust: &str) -> FreeHelper {
+    match elem_rust {
+        "bool" | "u8" => FreeHelper::Bytes,
+        "char" => FreeHelper::Vec("u32"),
+        "i8" => FreeHelper::Vec("i8"),
+        "u16" => FreeHelper::Vec("u16"),
+        "i16" => FreeHelper::Vec("i16"),
+        "u32" => FreeHelper::Vec("u32"),
+        "i32" => FreeHelper::Vec("i32"),
+        "u64" => FreeHelper::Vec("u64"),
+        "i64" => FreeHelper::Vec("i64"),
+        "usize" => FreeHelper::Vec("usize"),
+        "isize" => FreeHelper::Vec("isize"),
+        "f32" => FreeHelper::Vec("f32"),
+        "f64" => FreeHelper::Vec("f64"),
+        _ => FreeHelper::Bytes,
+    }
+}
+
+fn is_supported_scalar_vec_elem(ty: &MappedType) -> Option<&str> {
+    match ty {
+        MappedType::Scalar { rust, .. } => Some(rust.as_str()),
         _ => None,
     }
+}
+
+fn is_direct_borrow_numeric(rust: &str) -> bool {
+    !matches!(rust, "bool" | "char")
+}
+
+struct LoweredArg {
+    c_params: Vec<CAbiParam>,
+    prelude: String,
+    expr: String,
+    postlude: String,
+}
+
+impl BindCtx<'_> {
+    fn rust_type_path(&self, key: &Option<ItemKey>, fallback_slime: &str) -> Result<String, (&'static str, String)> {
+        if let Some(k) = key {
+            if let Some(p) = self.item_rust_paths.get(k) {
+                return Ok(p.clone());
+            }
+        }
+        Err((
+            R_BIND_EXTERN_TYPE,
+            format!("missing canonical Rust path for `{fallback_slime}`"),
+        ))
+    }
+
+    fn flatten_value_fields(
+        &self,
+        ty: &MappedType,
+        access: &str,
+        suffix: &str,
+        depth: usize,
+        out: &mut Vec<FlatField>,
+    ) -> Result<(), (&'static str, String)> {
+        const MAX_DEPTH: usize = 8;
+        const MAX_FIELDS: usize = 16;
+        if depth > MAX_DEPTH || out.len() >= MAX_FIELDS {
+            return Err((
+                R_BIND_EXTERN_TYPE,
+                "value struct nesting/field count exceeds ABI flat-projection limit (16)".to_owned(),
+            ));
+        }
+        match ty {
+            MappedType::Unit => Ok(()),
+            MappedType::Scalar { rust, .. } => {
+                out.push(FlatField {
+                    rust_access: access.to_owned(),
+                    scalar_rust: rust.clone(),
+                    is_unit_enum: false,
+                });
+                Ok(())
+            }
+            MappedType::Enum { key, slime } => {
+                let k = key.as_ref().ok_or((
+                    R_BIND_EXTERN_TYPE,
+                    format!("missing enum layout for `{slime}`"),
+                ))?;
+                let el = self.enum_layouts.get(k).ok_or((
+                    R_BIND_EXTERN_TYPE,
+                    format!("enum `{slime}` layout unavailable"),
+                ))?;
+                if !el.is_unit_only {
+                    return Err((
+                        R_BIND_EXTERN_TYPE,
+                        format!("nested payload enum `{slime}` inside value struct requires manual glue"),
+                    ));
+                }
+                out.push(FlatField {
+                    rust_access: access.to_owned(),
+                    scalar_rust: "i32".to_owned(),
+                    is_unit_enum: true,
+                });
+                Ok(())
+            }
+            MappedType::Array { elem, len } => {
+                if *len > 8 || out.len() + *len > MAX_FIELDS {
+                    return Err((
+                        R_BIND_EXTERN_TYPE,
+                        "fixed-size array field exceeds ABI flat-projection limit".to_owned(),
+                    ));
+                }
+                for i in 0..*len {
+                    self.flatten_value_fields(elem, &format!("{access}[{i}]"), &format!("{suffix}_{i}"), depth + 1, out)?;
+                }
+                Ok(())
+            }
+            MappedType::ValueStruct { key, slime } => {
+                let k = key.as_ref().ok_or((
+                    R_BIND_EXTERN_TYPE,
+                    format!("missing struct layout for `{slime}`"),
+                ))?;
+                let layout = self.struct_layouts.get(k).ok_or((
+                    R_BIND_EXTERN_TYPE,
+                    format!("value struct `{slime}` layout unavailable"),
+                ))?;
+                match layout {
+                    StructLayout::Unit => Ok(()),
+                    StructLayout::Plain(fields) | StructLayout::Tuple(fields) => {
+                        for (i, f) in fields.iter().enumerate() {
+                            self.flatten_value_fields(
+                                &f.ty,
+                                &format!("{access}.{}", f.rust_name),
+                                &format!("{suffix}_{i}"),
+                                depth + 1,
+                                out,
+                            )?;
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            _ => Err((
+                R_BIND_EXTERN_TYPE,
+                "field type is not flat value-representable".to_owned(),
+            )),
+        }
+    }
+
+    fn construct_value_expr(
+        &self,
+        ty: &MappedType,
+        prefix: &str,
+        err_ret: &str,
+        depth: usize,
+        slot: &mut usize,
+    ) -> Result<(Vec<CAbiParam>, String, String), (&'static str, String)> {
+        const MAX_DEPTH: usize = 8;
+        if depth > MAX_DEPTH || *slot > 16 {
+            return Err((R_BIND_EXTERN_TYPE, "value struct exceeds ABI flat-projection limit (16)".to_owned()));
+        }
+        match ty {
+            MappedType::Unit => Ok((Vec::new(), String::new(), "()".to_owned())),
+            MappedType::Scalar { rust, .. } => {
+                let pname = format!("{prefix}_f{}", *slot);
+                *slot += 1;
+                let c_ty = scalar_c_param_type(rust);
+                let dec = scalar_decode_expr(rust, &pname, err_ret);
+                Ok((
+                    vec![CAbiParam {
+                        name: pname,
+                        slime_ty: c_ty.to_owned(),
+                        rust_ty: c_ty.to_owned(),
+                        pointer_kind: None,
+                    }],
+                    String::new(),
+                    dec,
+                ))
+            }
+            MappedType::Enum { key, slime } => {
+                let k = key.as_ref().ok_or((R_BIND_EXTERN_TYPE, format!("missing enum `{slime}`")))?;
+                let el = self.enum_layouts.get(k).ok_or((R_BIND_EXTERN_TYPE, format!("enum `{slime}` layout unavailable")))?;
+                if !el.is_unit_only {
+                    return Err((R_BIND_EXTERN_TYPE, format!("payload enum `{slime}` cannot be flattened inline")));
+                }
+                let rpath = self.rust_type_path(key, slime)?;
+                let pname = format!("{prefix}_f{}", *slot);
+                *slot += 1;
+                let arms = el
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| format!("{i}i32 => {rpath}::{}", v.rust_name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let expr = format!("match {pname} {{ {arms}, _ => return {err_ret} }}");
+                Ok((
+                    vec![CAbiParam {
+                        name: pname,
+                        slime_ty: "i32".to_owned(),
+                        rust_ty: "i32".to_owned(),
+                        pointer_kind: None,
+                    }],
+                    String::new(),
+                    expr,
+                ))
+            }
+            MappedType::Array { elem, len } => {
+                if *len > 8 {
+                    return Err((R_BIND_EXTERN_TYPE, "array length exceeds ABI flat-projection limit (8)".to_owned()));
+                }
+                let mut params = Vec::new();
+                let mut pre = String::new();
+                let mut elems = Vec::with_capacity(*len);
+                for _ in 0..*len {
+                    let (ps, p, e) = self.construct_value_expr(elem, prefix, err_ret, depth + 1, slot)?;
+                    params.extend(ps);
+                    pre.push_str(&p);
+                    elems.push(e);
+                }
+                Ok((params, pre, format!("[{}]", elems.join(", "))))
+            }
+            MappedType::ValueStruct { key, slime } => {
+                let rpath = self.rust_type_path(key, slime)?;
+                let k = key.as_ref().ok_or((R_BIND_EXTERN_TYPE, format!("missing struct `{slime}`")))?;
+                let layout = self.struct_layouts.get(k).ok_or((R_BIND_EXTERN_TYPE, format!("struct `{slime}` layout unavailable")))?;
+                match layout {
+                    StructLayout::Unit => Ok((Vec::new(), String::new(), rpath)),
+                    StructLayout::Plain(fields) => {
+                        let mut params = Vec::new();
+                        let mut pre = String::new();
+                        let mut inits = Vec::with_capacity(fields.len());
+                        for f in fields {
+                            let (ps, p, e) = self.construct_value_expr(&f.ty, prefix, err_ret, depth + 1, slot)?;
+                            params.extend(ps);
+                            pre.push_str(&p);
+                            inits.push(format!("{}: {e}", f.rust_name));
+                        }
+                        Ok((params, pre, format!("{rpath} {{ {} }}", inits.join(", "))))
+                    }
+                    StructLayout::Tuple(fields) => {
+                        let mut params = Vec::new();
+                        let mut pre = String::new();
+                        let mut inits = Vec::with_capacity(fields.len());
+                        for f in fields {
+                            let (ps, p, e) = self.construct_value_expr(&f.ty, prefix, err_ret, depth + 1, slot)?;
+                            params.extend(ps);
+                            pre.push_str(&p);
+                            inits.push(e);
+                        }
+                        Ok((params, pre, format!("{rpath}({})", inits.join(", "))))
+                    }
+                }
+            }
+            _ => Err((R_BIND_EXTERN_TYPE, "field type cannot be reconstructed from flat ABI scalars".to_owned())),
+        }
+    }
+
+    fn emit_encode_value_checked(
+        &self,
+        ty: &MappedType,
+        val_expr: &str,
+        out: &mut EncodeOut<'_>,
+        depth: usize,
+    ) -> Result<(), (&'static str, String)> {
+        if depth > 8 || out.slot > 16 {
+            return Err((R_BIND_EXTERN_TYPE, "value return exceeds ABI flat-projection limit (16)".to_owned()));
+        }
+        match ty {
+            MappedType::Unit => Ok(()),
+            MappedType::Scalar { rust, .. } => {
+                let pname = format!("{}_{}", out.prefix, out.slot);
+                out.slot += 1;
+                let out_ty = scalar_c_out_type(rust);
+                out.params.push(CAbiParam {
+                    name: pname.clone(),
+                    slime_ty: format!("MutPtr<{out_ty}>"),
+                    rust_ty: format!("*mut {out_ty}"),
+                    pointer_kind: Some(PointerKind::MutPtr),
+                });
+                out.null_checks.push(format!("{pname}.is_null()"));
+                out.writes.push(format!(
+                    "unsafe {{ {pname}.write({}); }}",
+                    scalar_encode_expr(rust, val_expr)
+                ));
+                Ok(())
+            }
+            MappedType::Enum { key, slime } => {
+                let k = key.as_ref().ok_or((R_BIND_EXTERN_TYPE, format!("missing enum `{slime}`")))?;
+                let el = self.enum_layouts.get(k).ok_or((R_BIND_EXTERN_TYPE, format!("enum `{slime}` layout unavailable")))?;
+                if !el.is_unit_only {
+                    return Err((R_BIND_EXTERN_TYPE, format!("payload enum `{slime}` cannot be flattened inline")));
+                }
+                let rpath = self.rust_type_path(key, slime)?;
+                let pname = format!("{}_{}", out.prefix, out.slot);
+                out.slot += 1;
+                let arms = el
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .map(|(vi, v)| format!("{rpath}::{} => {vi}i32", v.rust_name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.params.push(CAbiParam {
+                    name: pname.clone(),
+                    slime_ty: "MutPtr<i32>".to_owned(),
+                    rust_ty: "*mut i32".to_owned(),
+                    pointer_kind: Some(PointerKind::MutPtr),
+                });
+                out.null_checks.push(format!("{pname}.is_null()"));
+                out.writes.push(format!(
+                    "let __tag = match {val_expr} {{ {arms}, _ => return SLIME_ABI_ERR_INVALID_ARG }}; unsafe {{ {pname}.write(__tag); }}"
+                ));
+                Ok(())
+            }
+            MappedType::Array { elem, len } => {
+                if *len > 8 {
+                    return Err((R_BIND_EXTERN_TYPE, "array return exceeds ABI flat-projection limit (8)".to_owned()));
+                }
+                for i in 0..*len {
+                    self.emit_encode_value_checked(elem, &format!("{val_expr}[{i}]"), out, depth + 1)?;
+                }
+                Ok(())
+            }
+            MappedType::ValueStruct { key, slime } => {
+                let k = key.as_ref().ok_or((R_BIND_EXTERN_TYPE, format!("missing struct `{slime}`")))?;
+                let layout = self.struct_layouts.get(k).ok_or((R_BIND_EXTERN_TYPE, format!("struct `{slime}` layout unavailable")))?;
+                match layout {
+                    StructLayout::Unit => Ok(()),
+                    StructLayout::Plain(fields) | StructLayout::Tuple(fields) => {
+                        for f in fields {
+                            self.emit_encode_value_checked(&f.ty, &format!("{val_expr}.{}", f.rust_name), out, depth + 1)?;
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            _ => Err((R_BIND_EXTERN_TYPE, "return field type is not flat value-representable".to_owned())),
+        }
+    }
+
+    fn emit_le_encode_stmts(
+        &self,
+        ty: &MappedType,
+        val_expr: &str,
+        buf_ident: &str,
+        depth: usize,
+        out: &mut Vec<String>,
+    ) -> Result<(), (&'static str, String)> {
+        if depth > 8 {
+            return Err((R_BIND_EXTERN_TYPE, "enum payload nesting depth exceeded".to_owned()));
+        }
+        match ty {
+            MappedType::Unit => Ok(()),
+            MappedType::Scalar { rust, .. } => {
+                out.push(format!("{buf_ident}.extend_from_slice(&{});", scalar_to_le_expr(rust, val_expr)));
+                Ok(())
+            }
+            MappedType::Enum { key, slime } => {
+                let k = key.as_ref().ok_or((R_BIND_EXTERN_TYPE, format!("missing enum `{slime}`")))?;
+                let el = self.enum_layouts.get(k).ok_or((R_BIND_EXTERN_TYPE, format!("enum `{slime}` layout unavailable")))?;
+                if !el.is_unit_only {
+                    return Err((R_BIND_EXTERN_TYPE, format!("nested payload enum `{slime}` not yet auto-encoded")));
+                }
+                let rpath = self.rust_type_path(key, slime)?;
+                let arms = el
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .map(|(vi, v)| format!("{rpath}::{} => {vi}i32", v.rust_name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push(format!(
+                    "{buf_ident}.extend_from_slice(&(match {val_expr} {{ {arms}, _ => return SLIME_ABI_ERR_INVALID_ARG }}).to_le_bytes());"
+                ));
+                Ok(())
+            }
+            MappedType::Array { elem, len } => {
+                if *len > 8 {
+                    return Err((R_BIND_EXTERN_TYPE, "array payload length exceeds 8".to_owned()));
+                }
+                for i in 0..*len {
+                    self.emit_le_encode_stmts(elem, &format!("{val_expr}[{i}]"), buf_ident, depth + 1, out)?;
+                }
+                Ok(())
+            }
+            MappedType::ValueStruct { key, slime } => {
+                let k = key.as_ref().ok_or((R_BIND_EXTERN_TYPE, format!("missing struct `{slime}`")))?;
+                let layout = self.struct_layouts.get(k).ok_or((R_BIND_EXTERN_TYPE, format!("struct `{slime}` layout unavailable")))?;
+                match layout {
+                    StructLayout::Unit => Ok(()),
+                    StructLayout::Plain(fields) | StructLayout::Tuple(fields) => {
+                        for f in fields {
+                            self.emit_le_encode_stmts(&f.ty, &format!("{val_expr}.{}", f.rust_name), buf_ident, depth + 1, out)?;
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            _ => Err((R_BIND_EXTERN_TYPE, "payload field type is not LE-serializable".to_owned())),
+        }
+    }
+
+    fn emit_le_decode_expr(
+        &self,
+        ty: &MappedType,
+        dec: &mut DecodeState<'_>,
+        depth: usize,
+    ) -> Result<String, (&'static str, String)> {
+        if depth > 8 {
+            return Err((R_BIND_EXTERN_TYPE, "enum payload nesting depth exceeded".to_owned()));
+        }
+        let (bytes_ident, off_ident, err_ret) = (dec.bytes, dec.off, dec.err_ret);
+        match ty {
+            MappedType::Unit => Ok("()".to_owned()),
+            MappedType::Scalar { rust, .. } => {
+                let len_expr = scalar_byte_len_expr(rust);
+                let tmp = format!("__dec_{}", dec.seq);
+                dec.seq += 1;
+                dec.stmts.push(format!(
+                    "let {tmp}_end = match {off_ident}.checked_add({len_expr}) {{ Some(e) if e <= {bytes_ident}.len() => e, _ => return {err_ret} }};"
+                ));
+                let slice = format!("{bytes_ident}[{off_ident}..{tmp}_end]");
+                dec.stmts.push(format!("let {tmp} = {};", scalar_from_le_expr(rust, &slice, err_ret)));
+                dec.stmts.push(format!("{off_ident} = {tmp}_end;"));
+                Ok(tmp)
+            }
+            MappedType::Enum { key, slime } => {
+                let k = key.as_ref().ok_or((R_BIND_EXTERN_TYPE, format!("missing enum `{slime}`")))?;
+                let el = self.enum_layouts.get(k).ok_or((R_BIND_EXTERN_TYPE, format!("enum `{slime}` layout unavailable")))?;
+                if !el.is_unit_only {
+                    return Err((R_BIND_EXTERN_TYPE, format!("nested payload enum `{slime}` not yet auto-decoded")));
+                }
+                let rpath = self.rust_type_path(key, slime)?;
+                let tmp = format!("__dec_{}", dec.seq);
+                dec.seq += 1;
+                dec.stmts.push(format!(
+                    "let {tmp}_end = match {off_ident}.checked_add(4) {{ Some(e) if e <= {bytes_ident}.len() => e, _ => return {err_ret} }};"
+                ));
+                dec.stmts.push(format!(
+                    "let {tmp}_tag = i32::from_le_bytes({bytes_ident}[{off_ident}..{tmp}_end].try_into().unwrap());"
+                ));
+                dec.stmts.push(format!("{off_ident} = {tmp}_end;"));
+                let arms = el
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .map(|(vi, v)| format!("{vi}i32 => {rpath}::{}", v.rust_name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                dec.stmts.push(format!("let {tmp} = match {tmp}_tag {{ {arms}, _ => return {err_ret} }};"));
+                Ok(tmp)
+            }
+            MappedType::Array { elem, len } => {
+                if *len > 8 {
+                    return Err((R_BIND_EXTERN_TYPE, "array payload length exceeds 8".to_owned()));
+                }
+                let mut items = Vec::with_capacity(*len);
+                for _ in 0..*len {
+                    items.push(self.emit_le_decode_expr(elem, dec, depth + 1)?);
+                }
+                Ok(format!("[{}]", items.join(", ")))
+            }
+            MappedType::ValueStruct { key, slime } => {
+                let rpath = self.rust_type_path(key, slime)?;
+                let k = key.as_ref().ok_or((R_BIND_EXTERN_TYPE, format!("missing struct `{slime}`")))?;
+                let layout = self.struct_layouts.get(k).ok_or((R_BIND_EXTERN_TYPE, format!("struct `{slime}` layout unavailable")))?;
+                match layout {
+                    StructLayout::Unit => Ok(rpath),
+                    StructLayout::Plain(fields) => {
+                        let mut inits = Vec::with_capacity(fields.len());
+                        for f in fields {
+                            let e = self.emit_le_decode_expr(&f.ty, dec, depth + 1)?;
+                            inits.push(format!("{}: {e}", f.rust_name));
+                        }
+                        Ok(format!("{rpath} {{ {} }}", inits.join(", ")))
+                    }
+                    StructLayout::Tuple(fields) => {
+                        let mut inits = Vec::with_capacity(fields.len());
+                        for f in fields {
+                            let e = self.emit_le_decode_expr(&f.ty, dec, depth + 1)?;
+                            inits.push(e);
+                        }
+                        Ok(format!("{rpath}({})", inits.join(", ")))
+                    }
+                }
+            }
+            _ => Err((R_BIND_EXTERN_TYPE, "payload field type is not LE-deserializable".to_owned())),
+        }
+    }
+
+    fn lower_sync_param(&self, p: &ParamSpec) -> Result<LoweredArg, (&'static str, String)> {
+        let pname = &p.name;
+        let err_ret = "SLIME_ABI_ERR_INVALID_ARG";
+        match &p.ty {
+            MappedType::Unit => Ok(LoweredArg {
+                c_params: Vec::new(),
+                prelude: String::new(),
+                expr: match p.pass {
+                    PassMode::ByValue => "()".to_owned(),
+                    PassMode::Ref => "&()".to_owned(),
+                    PassMode::MutRef => "&mut ()".to_owned(),
+                },
+                postlude: String::new(),
+            }),
+            MappedType::Scalar { rust, .. } => {
+                if p.pass == PassMode::MutRef {
+                    let out_ty = scalar_c_out_type(rust);
+                    let expr = match rust.as_str() {
+                        "bool" => format!("&mut {pname}_tmp"),
+                        "char" => format!("&mut {pname}_tmp"),
+                        _ => format!("unsafe {{ &mut *{pname} }}"),
+                    };
+                    let pre = match rust.as_str() {
+                        "bool" => format!(
+                            "if {pname}.is_null() {{ return SLIME_ABI_ERR_NULL_PTR; }} let mut {pname}_tmp = unsafe {{ *{pname} != 0 }};"
+                        ),
+                        "char" => format!(
+                            "if {pname}.is_null() {{ return SLIME_ABI_ERR_NULL_PTR; }} if ({pname} as usize) % core::mem::align_of::<u32>() != 0 {{ return SLIME_ABI_ERR_INVALID_ALIGN; }} let mut {pname}_tmp = match char::from_u32(unsafe {{ *{pname} }}) {{ Some(c) => c, None => return SLIME_ABI_ERR_INVALID_UTF8 }};"
+                        ),
+                        _ => format!(
+                            "if {pname}.is_null() {{ return SLIME_ABI_ERR_NULL_PTR; }} if ({pname} as usize) % core::mem::align_of::<{out_ty}>() != 0 {{ return SLIME_ABI_ERR_INVALID_ALIGN; }}"
+                        ),
+                    };
+                    let post = match rust.as_str() {
+                        "bool" => format!("unsafe {{ {pname}.write(u8::from({pname}_tmp)); }}"),
+                        "char" => format!("unsafe {{ {pname}.write({pname}_tmp as u32); }}"),
+                        _ => String::new(),
+                    };
+                    return Ok(LoweredArg {
+                        c_params: vec![CAbiParam {
+                            name: pname.clone(),
+                            slime_ty: format!("MutPtr<{out_ty}>"),
+                            rust_ty: format!("*mut {out_ty}"),
+                            pointer_kind: Some(PointerKind::MutPtr),
+                        }],
+                        prelude: pre,
+                        expr,
+                        postlude: post,
+                    });
+                }
+                let c_ty = scalar_c_param_type(rust);
+                let dec_err = if rust == "char" { "SLIME_ABI_ERR_INVALID_UTF8" } else { err_ret };
+                let dec = scalar_decode_expr(rust, pname, dec_err);
+                let (pre, expr) = if p.pass == PassMode::Ref {
+                    (format!("let {pname}_v = {dec};"), format!("&{pname}_v"))
+                } else {
+                    (format!("let {pname}_v = {dec};"), format!("{pname}_v"))
+                };
+                Ok(LoweredArg {
+                    c_params: vec![CAbiParam {
+                        name: pname.clone(),
+                        slime_ty: c_ty.to_owned(),
+                        rust_ty: c_ty.to_owned(),
+                        pointer_kind: None,
+                    }],
+                    prelude: pre,
+                    expr,
+                    postlude: String::new(),
+                })
+            }
+            MappedType::Str => Ok(LoweredArg {
+                c_params: vec![
+                    CAbiParam {
+                        name: format!("{pname}_ptr"),
+                        slime_ty: "Ptr<u8>".to_owned(),
+                        rust_ty: "*const u8".to_owned(),
+                        pointer_kind: Some(PointerKind::ConstPtr),
+                    },
+                    CAbiParam {
+                        name: format!("{pname}_len"),
+                        slime_ty: "usize".to_owned(),
+                        rust_ty: "usize".to_owned(),
+                        pointer_kind: None,
+                    },
+                ],
+                prelude: format!(
+                    "let {pname} = match unsafe {{ borrow_str({pname}_ptr, {pname}_len) }} {{ Ok(s) => s, Err(e) => return e }};"
+                ),
+                expr: pname.clone(),
+                postlude: String::new(),
+            }),
+            MappedType::OwnedString => {
+                if p.pass == PassMode::MutRef {
+                    return Err((
+                        R_BIND_EXTERN_TYPE,
+                        "`&mut String` parameter requires explicit growable buffer glue".to_owned(),
+                    ));
+                }
+                let expr = if p.pass == PassMode::Ref {
+                    format!("&{pname}_own")
+                } else {
+                    format!("{pname}_own")
+                };
+                Ok(LoweredArg {
+                    c_params: vec![
+                        CAbiParam {
+                            name: format!("{pname}_ptr"),
+                            slime_ty: "Ptr<u8>".to_owned(),
+                            rust_ty: "*const u8".to_owned(),
+                            pointer_kind: Some(PointerKind::ConstPtr),
+                        },
+                        CAbiParam {
+                            name: format!("{pname}_len"),
+                            slime_ty: "usize".to_owned(),
+                            rust_ty: "usize".to_owned(),
+                            pointer_kind: None,
+                        },
+                    ],
+                    prelude: format!(
+                        "let {pname}_own = match unsafe {{ borrow_str({pname}_ptr, {pname}_len) }} {{ Ok(s) => s.to_owned(), Err(e) => return e }};"
+                    ),
+                    expr,
+                    postlude: String::new(),
+                })
+            }
+            MappedType::Slice { elem, mutable } => {
+                let Some(rust) = is_supported_scalar_vec_elem(elem) else {
+                    return Err((
+                        R_BIND_EXTERN_TYPE,
+                        "slice of non-scalar elements requires manual element marshaling".to_owned(),
+                    ));
+                };
+                let c_elem = scalar_c_out_type(rust);
+                let ptr_slime = if *mutable {
+                    format!("MutPtr<{c_elem}>")
+                } else {
+                    format!("Ptr<{c_elem}>")
+                };
+                let ptr_rust = if *mutable {
+                    format!("*mut {c_elem}")
+                } else {
+                    format!("*const {c_elem}")
+                };
+                let pk = if *mutable { PointerKind::MutPtr } else { PointerKind::ConstPtr };
+                let c_params = vec![
+                    CAbiParam {
+                        name: format!("{pname}_ptr"),
+                        slime_ty: ptr_slime,
+                        rust_ty: ptr_rust,
+                        pointer_kind: Some(pk),
+                    },
+                    CAbiParam {
+                        name: format!("{pname}_len"),
+                        slime_ty: "usize".to_owned(),
+                        rust_ty: "usize".to_owned(),
+                        pointer_kind: None,
+                    },
+                ];
+                if is_direct_borrow_numeric(rust) {
+                    let helper = if *mutable { "borrow_mut_slice" } else { "borrow_slice" };
+                    Ok(LoweredArg {
+                        c_params,
+                        prelude: format!(
+                            "let {pname} = match unsafe {{ {helper}({pname}_ptr, {pname}_len) }} {{ Ok(s) => s, Err(e) => return e }};"
+                        ),
+                        expr: pname.clone(),
+                        postlude: String::new(),
+                    })
+                } else if rust == "bool" {
+                    let helper = if *mutable { "borrow_mut_slice" } else { "borrow_slice" };
+                    let pre = format!(
+                        "let {pname}_raw = match unsafe {{ {helper}({pname}_ptr, {pname}_len) }} {{ Ok(s) => s, Err(e) => return e }};\n    \
+                         let mut {pname}_vec = Vec::with_capacity({pname}_raw.len());\n    \
+                         for &b in {pname}_raw.iter() {{ match b {{ 0 => {pname}_vec.push(false), 1 => {pname}_vec.push(true), _ => return SLIME_ABI_ERR_INVALID_ARG }} }}"
+                    );
+                    let post = if *mutable {
+                        format!(
+                            "for (dst, &src) in {pname}_raw.iter_mut().zip({pname}_vec.iter()) {{ *dst = u8::from(src); }}"
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let expr = if *mutable {
+                        format!("&mut {pname}_vec[..]")
+                    } else {
+                        format!("&{pname}_vec[..]")
+                    };
+                    Ok(LoweredArg { c_params, prelude: pre, expr, postlude: post })
+                } else {
+                    let helper = if *mutable { "borrow_mut_slice" } else { "borrow_slice" };
+                    let pre = format!(
+                        "let {pname}_raw = match unsafe {{ {helper}({pname}_ptr, {pname}_len) }} {{ Ok(s) => s, Err(e) => return e }};\n    \
+                         let mut {pname}_vec = Vec::with_capacity({pname}_raw.len());\n    \
+                         for &u in {pname}_raw.iter() {{ match char::from_u32(u) {{ Some(c) => {pname}_vec.push(c), None => return SLIME_ABI_ERR_INVALID_UTF8 }} }}"
+                    );
+                    let post = if *mutable {
+                        format!(
+                            "for (dst, &src) in {pname}_raw.iter_mut().zip({pname}_vec.iter()) {{ *dst = src as u32; }}"
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let expr = if *mutable {
+                        format!("&mut {pname}_vec[..]")
+                    } else {
+                        format!("&{pname}_vec[..]")
+                    };
+                    Ok(LoweredArg { c_params, prelude: pre, expr, postlude: post })
+                }
+            }
+            MappedType::Vec { elem } => {
+                if p.pass == PassMode::MutRef {
+                    return Err((
+                        R_BIND_EXTERN_TYPE,
+                        "`&mut Vec<T>` parameter requires explicit growable buffer glue".to_owned(),
+                    ));
+                }
+                let Some(rust) = is_supported_scalar_vec_elem(elem) else {
+                    return Err((
+                        R_BIND_EXTERN_TYPE,
+                        "Vec of non-scalar elements requires manual element marshaling".to_owned(),
+                    ));
+                };
+                let c_elem = scalar_c_out_type(rust);
+                let c_params = vec![
+                    CAbiParam {
+                        name: format!("{pname}_ptr"),
+                        slime_ty: format!("Ptr<{c_elem}>"),
+                        rust_ty: format!("*const {c_elem}"),
+                        pointer_kind: Some(PointerKind::ConstPtr),
+                    },
+                    CAbiParam {
+                        name: format!("{pname}_len"),
+                        slime_ty: "usize".to_owned(),
+                        rust_ty: "usize".to_owned(),
+                        pointer_kind: None,
+                    },
+                ];
+                let pre = if is_direct_borrow_numeric(rust) {
+                    format!(
+                        "let {pname}_vec = match unsafe {{ borrow_slice({pname}_ptr, {pname}_len) }} {{ Ok(s) => s.to_vec(), Err(e) => return e }};"
+                    )
+                } else if rust == "bool" {
+                    format!(
+                        "let {pname}_raw = match unsafe {{ borrow_slice({pname}_ptr, {pname}_len) }} {{ Ok(s) => s, Err(e) => return e }};\n    \
+                         let mut {pname}_vec = Vec::with_capacity({pname}_raw.len());\n    \
+                         for &b in {pname}_raw.iter() {{ match b {{ 0 => {pname}_vec.push(false), 1 => {pname}_vec.push(true), _ => return SLIME_ABI_ERR_INVALID_ARG }} }}"
+                    )
+                } else {
+                    format!(
+                        "let {pname}_raw = match unsafe {{ borrow_slice({pname}_ptr, {pname}_len) }} {{ Ok(s) => s, Err(e) => return e }};\n    \
+                         let mut {pname}_vec = Vec::with_capacity({pname}_raw.len());\n    \
+                         for &u in {pname}_raw.iter() {{ match char::from_u32(u) {{ Some(c) => {pname}_vec.push(c), None => return SLIME_ABI_ERR_INVALID_UTF8 }} }}"
+                    )
+                };
+                let expr = if p.pass == PassMode::Ref {
+                    format!("&{pname}_vec")
+                } else {
+                    format!("{pname}_vec")
+                };
+                Ok(LoweredArg { c_params, prelude: pre, expr, postlude: String::new() })
+            }
+            MappedType::Array { elem, len } => {
+                if p.pass == PassMode::MutRef {
+                    return Err((R_BIND_EXTERN_TYPE, "`&mut [T; N]` parameter requires manual glue".to_owned()));
+                }
+                let mut slot = 0usize;
+                let (c_params, pre, ctor) = self.construct_value_expr(&p.ty, pname, err_ret, 0, &mut slot)?;
+                let _ = (elem, len);
+                let expr = if p.pass == PassMode::Ref {
+                    format!("&{pname}_val")
+                } else {
+                    format!("{pname}_val")
+                };
+                Ok(LoweredArg {
+                    c_params,
+                    prelude: format!("{pre}let {pname}_val = {ctor};"),
+                    expr,
+                    postlude: String::new(),
+                })
+            }
+            MappedType::Handle { key, slime } => {
+                let rpath = self.rust_type_path(key, slime)?;
+                let pre = format!(
+                    "if {pname}.is_null() {{ return SLIME_ABI_ERR_NULL_PTR; }}\n    \
+                     if ({pname} as usize) % core::mem::align_of::<{rpath}>() != 0 {{ return SLIME_ABI_ERR_INVALID_ALIGN; }}"
+                );
+                let expr = match p.pass {
+                    PassMode::Ref => format!("unsafe {{ &*({pname} as *const {rpath}) }}"),
+                    PassMode::MutRef => format!("unsafe {{ &mut *({pname} as *mut {rpath}) }}"),
+                    PassMode::ByValue => format!("*unsafe {{ Box::from_raw({pname} as *mut {rpath}) }}"),
+                };
+                Ok(LoweredArg {
+                    c_params: vec![CAbiParam {
+                        name: pname.clone(),
+                        slime_ty: "MutPtr<u8>".to_owned(),
+                        rust_ty: "*mut core::ffi::c_void".to_owned(),
+                        pointer_kind: Some(PointerKind::MutPtr),
+                    }],
+                    prelude: pre,
+                    expr,
+                    postlude: String::new(),
+                })
+            }
+            MappedType::ValueStruct { .. } => {
+                if p.pass == PassMode::MutRef {
+                    let mut flat = Vec::new();
+                    self.flatten_value_fields(&p.ty, &format!("{pname}_val"), "", 0, &mut flat)?;
+                    if flat.iter().any(|f| f.is_unit_enum) {
+                        return Err((
+                            R_BIND_EXTERN_TYPE,
+                            "mutable value struct containing unit enum field requires explicit glue".to_owned(),
+                        ));
+                    }
+                    let mut c_params = Vec::with_capacity(flat.len());
+                    let mut pre_lines = Vec::with_capacity(flat.len() * 2 + 1);
+                    let mut post_lines = Vec::with_capacity(flat.len());
+                    let mut decode_vars = Vec::with_capacity(flat.len());
+                    for (i, f) in flat.iter().enumerate() {
+                        let fp = format!("{pname}_f{i}");
+                        let out_ty = scalar_c_out_type(&f.scalar_rust);
+                        c_params.push(CAbiParam {
+                            name: fp.clone(),
+                            slime_ty: format!("MutPtr<{out_ty}>"),
+                            rust_ty: format!("*mut {out_ty}"),
+                            pointer_kind: Some(PointerKind::MutPtr),
+                        });
+                        pre_lines.push(format!(
+                            "if {fp}.is_null() {{ return SLIME_ABI_ERR_NULL_PTR; }} if ({fp} as usize) % core::mem::align_of::<{out_ty}>() != 0 {{ return SLIME_ABI_ERR_INVALID_ALIGN; }}"
+                        ));
+                        let raw_read = format!("unsafe {{ *{fp} }}");
+                        let dec = match f.scalar_rust.as_str() {
+                            "bool" => format!("({raw_read} != 0)"),
+                            "char" => format!("match char::from_u32({raw_read}) {{ Some(c) => c, None => return SLIME_ABI_ERR_INVALID_UTF8 }}"),
+                            _ => raw_read,
+                        };
+                        decode_vars.push((fp.clone(), dec));
+                        post_lines.push(format!(
+                            "unsafe {{ {fp}.write({}); }}",
+                            scalar_encode_expr(&f.scalar_rust, &f.rust_access)
+                        ));
+                    }
+                    let mut ctor_slot = 0usize;
+                    let mut re_pre = String::new();
+                    let ctor = self.construct_value_from_vars(&p.ty, &decode_vars, 0, &mut ctor_slot, &mut re_pre)?;
+                    pre_lines.push(re_pre);
+                    pre_lines.push(format!("let mut {pname}_val = {ctor};"));
+                    return Ok(LoweredArg {
+                        c_params,
+                        prelude: pre_lines.join("\n    "),
+                        expr: format!("&mut {pname}_val"),
+                        postlude: post_lines.join("\n    "),
+                    });
+                }
+                let mut slot = 0usize;
+                let (c_params, pre, ctor) = self.construct_value_expr(&p.ty, pname, err_ret, 0, &mut slot)?;
+                let expr = if p.pass == PassMode::Ref {
+                    format!("&{pname}_val")
+                } else {
+                    format!("{pname}_val")
+                };
+                Ok(LoweredArg {
+                    c_params,
+                    prelude: format!("{pre}let {pname}_val = {ctor};"),
+                    expr,
+                    postlude: String::new(),
+                })
+            }
+            MappedType::Enum { key, slime } => {
+                let k = key.as_ref().ok_or((R_BIND_EXTERN_TYPE, format!("missing enum `{slime}`")))?;
+                let el = self.enum_layouts.get(k).ok_or((R_BIND_EXTERN_TYPE, format!("enum `{slime}` layout unavailable")))?;
+                let rpath = self.rust_type_path(key, slime)?;
+                if el.is_unit_only {
+                    if p.pass == PassMode::MutRef {
+                        let dec_arms = el
+                            .variants
+                            .iter()
+                            .enumerate()
+                            .map(|(vi, v)| format!("{vi}i32 => {rpath}::{}", v.rust_name))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let enc_arms = el
+                            .variants
+                            .iter()
+                            .enumerate()
+                            .map(|(vi, v)| format!("{rpath}::{} => {vi}i32", v.rust_name))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Ok(LoweredArg {
+                            c_params: vec![CAbiParam {
+                                name: pname.clone(),
+                                slime_ty: "MutPtr<i32>".to_owned(),
+                                rust_ty: "*mut i32".to_owned(),
+                                pointer_kind: Some(PointerKind::MutPtr),
+                            }],
+                            prelude: format!(
+                                "if {pname}.is_null() {{ return SLIME_ABI_ERR_NULL_PTR; }}\n    \
+                                 if ({pname} as usize) % core::mem::align_of::<i32>() != 0 {{ return SLIME_ABI_ERR_INVALID_ALIGN; }}\n    \
+                                 let mut {pname}_val = match unsafe {{ *{pname} }} {{ {dec_arms}, _ => return {err_ret} }};"
+                            ),
+                            expr: format!("&mut {pname}_val"),
+                            postlude: format!(
+                                "let __wb_tag = match {pname}_val {{ {enc_arms}, _ => return {err_ret} }}; unsafe {{ {pname}.write(__wb_tag); }}"
+                            ),
+                        });
+                    }
+                    let arms = el
+                        .variants
+                        .iter()
+                        .enumerate()
+                        .map(|(vi, v)| format!("{vi}i32 => {rpath}::{}", v.rust_name))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let expr = if p.pass == PassMode::Ref {
+                        format!("&{pname}_val")
+                    } else {
+                        format!("{pname}_val")
+                    };
+                    return Ok(LoweredArg {
+                        c_params: vec![CAbiParam {
+                            name: pname.clone(),
+                            slime_ty: "i32".to_owned(),
+                            rust_ty: "i32".to_owned(),
+                            pointer_kind: None,
+                        }],
+                        prelude: format!(
+                            "let {pname}_val = match {pname} {{ {arms}, _ => return {err_ret} }};"
+                        ),
+                        expr,
+                        postlude: String::new(),
+                    });
+                }
+                if p.pass == PassMode::MutRef {
+                    return Err((R_BIND_EXTERN_TYPE, format!("`&mut {slime}` payload enum parameter requires manual glue")));
+                }
+                let mut arms = Vec::with_capacity(el.variants.len());
+                for (vi, v) in el.variants.iter().enumerate() {
+                    if v.fields.is_empty() {
+                        arms.push(format!("{vi}i32 => {{ if {pname}_bytes.len() != 0 {{ return {err_ret}; }} {rpath}::{} }}", v.rust_name));
+                    } else {
+                        let mut stmts = vec![format!("let mut {pname}_off = 0usize;")];
+                        let bytes_id = format!("{pname}_bytes");
+                        let off_id = format!("{pname}_off");
+                        let mut dec = DecodeState { bytes: &bytes_id, off: &off_id, err_ret, stmts: &mut stmts, seq: 0 };
+                        let mut ctor_fields = Vec::with_capacity(v.fields.len());
+                        for ft in &v.fields {
+                            let e = self.emit_le_decode_expr(ft, &mut dec, 0)?;
+                            ctor_fields.push(e);
+                        }
+                        stmts.push(format!("if {pname}_off != {pname}_bytes.len() {{ return {err_ret}; }}"));
+                        arms.push(format!(
+                            "{vi}i32 => {{ {} {rpath}::{}({}) }}",
+                            stmts.join(" "),
+                            v.rust_name,
+                            ctor_fields.join(", ")
+                        ));
+                    }
+                }
+                let expr = if p.pass == PassMode::Ref {
+                    format!("&{pname}_val")
+                } else {
+                    format!("{pname}_val")
+                };
+                Ok(LoweredArg {
+                    c_params: vec![
+                        CAbiParam {
+                            name: format!("{pname}_tag"),
+                            slime_ty: "i32".to_owned(),
+                            rust_ty: "i32".to_owned(),
+                            pointer_kind: None,
+                        },
+                        CAbiParam {
+                            name: format!("{pname}_ptr"),
+                            slime_ty: "Ptr<u8>".to_owned(),
+                            rust_ty: "*const u8".to_owned(),
+                            pointer_kind: Some(PointerKind::ConstPtr),
+                        },
+                        CAbiParam {
+                            name: format!("{pname}_len"),
+                            slime_ty: "usize".to_owned(),
+                            rust_ty: "usize".to_owned(),
+                            pointer_kind: None,
+                        },
+                    ],
+                    prelude: format!(
+                        "let {pname}_bytes = match unsafe {{ borrow_slice({pname}_ptr, {pname}_len) }} {{ Ok(b) => b, Err(e) => return e }};\n    \
+                         let {pname}_val = match {pname}_tag {{ {}, _ => return {err_ret} }};",
+                        arms.join(", ")
+                    ),
+                    expr,
+                    postlude: String::new(),
+                })
+            }
+            MappedType::Option(inner) => {
+                if p.pass == PassMode::MutRef || matches!(inner.as_ref(), MappedType::Slice { mutable: true, .. }) {
+                    return Err((R_BIND_EXTERN_TYPE, "mutable Option parameter requires explicit glue".to_owned()));
+                }
+                let inner_spec = ParamSpec {
+                    name: format!("{pname}_inner"),
+                    ty: (**inner).clone(),
+                    pass: PassMode::ByValue,
+                };
+                let lowered = self.lower_sync_param(&inner_spec)?;
+                if !lowered.postlude.is_empty() {
+                    return Err((R_BIND_EXTERN_TYPE, "Option parameter with writeback requires explicit glue".to_owned()));
+                }
+                let mut c_params = vec![CAbiParam {
+                    name: format!("{pname}_is_some"),
+                    slime_ty: "u32".to_owned(),
+                    rust_ty: "u32".to_owned(),
+                    pointer_kind: None,
+                }];
+                c_params.extend(lowered.c_params);
+                let expr = if p.pass == PassMode::Ref {
+                    format!("&{pname}_opt")
+                } else {
+                    format!("{pname}_opt")
+                };
+                Ok(LoweredArg {
+                    c_params,
+                    prelude: format!(
+                        "let {pname}_opt = if {pname}_is_some != 0 {{ {} Some({}) }} else {{ None }};",
+                        lowered.prelude, lowered.expr
+                    ),
+                    expr,
+                    postlude: String::new(),
+                })
+            }
+            MappedType::Result(ok, err) => {
+                if p.pass == PassMode::MutRef
+                    || matches!(ok.as_ref(), MappedType::Slice { mutable: true, .. })
+                    || matches!(err.as_ref(), MappedType::Slice { mutable: true, .. })
+                {
+                    return Err((R_BIND_EXTERN_TYPE, "mutable Result parameter requires explicit glue".to_owned()));
+                }
+                let ok_l = self.lower_sync_param(&ParamSpec {
+                    name: format!("{pname}_ok"),
+                    ty: (**ok).clone(),
+                    pass: PassMode::ByValue,
+                })?;
+                let err_l = self.lower_sync_param(&ParamSpec {
+                    name: format!("{pname}_err"),
+                    ty: (**err).clone(),
+                    pass: PassMode::ByValue,
+                })?;
+                let mut c_params = vec![CAbiParam {
+                    name: format!("{pname}_is_ok"),
+                    slime_ty: "u32".to_owned(),
+                    rust_ty: "u32".to_owned(),
+                    pointer_kind: None,
+                }];
+                c_params.extend(ok_l.c_params);
+                c_params.extend(err_l.c_params);
+                let expr = if p.pass == PassMode::Ref {
+                    format!("&{pname}_res")
+                } else {
+                    format!("{pname}_res")
+                };
+                Ok(LoweredArg {
+                    c_params,
+                    prelude: format!(
+                        "let {pname}_res = if {pname}_is_ok != 0 {{ {} Ok({}) }} else {{ {} Err({}) }};",
+                        ok_l.prelude, ok_l.expr, err_l.prelude, err_l.expr
+                    ),
+                    expr,
+                    postlude: String::new(),
+                })
+            }
+            _ => Err((
+                R_BIND_EXTERN_TYPE,
+                "parameter type requires explicit C trampoline".to_owned(),
+            )),
+        }
+    }
+
+    fn construct_value_from_vars(
+        &self,
+        ty: &MappedType,
+        vars: &[(String, String)],
+        depth: usize,
+        slot: &mut usize,
+        pre: &mut String,
+    ) -> Result<String, (&'static str, String)> {
+        if depth > 8 {
+            return Err((R_BIND_EXTERN_TYPE, "value struct nesting depth exceeded".to_owned()));
+        }
+        match ty {
+            MappedType::Unit => Ok("()".to_owned()),
+            MappedType::Scalar { .. } => {
+                let (name, dec) = vars.get(*slot).ok_or((R_BIND_EXTERN_TYPE, "slot underflow".to_owned()))?;
+                *slot += 1;
+                let vname = format!("{name}_dv");
+                let _ = writeln!(pre, "let {vname} = {dec};");
+                Ok(vname)
+            }
+            MappedType::Enum { key, slime } => {
+                let k = key.as_ref().ok_or((R_BIND_EXTERN_TYPE, format!("missing enum `{slime}`")))?;
+                let el = self.enum_layouts.get(k).ok_or((R_BIND_EXTERN_TYPE, format!("enum `{slime}` layout unavailable")))?;
+                let rpath = self.rust_type_path(key, slime)?;
+                let (name, dec) = vars.get(*slot).ok_or((R_BIND_EXTERN_TYPE, "slot underflow".to_owned()))?;
+                *slot += 1;
+                let arms = el
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .map(|(vi, v)| format!("{vi}i32 => {rpath}::{}", v.rust_name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let vname = format!("{name}_ev");
+                let _ = writeln!(pre, "let {vname} = match {dec} {{ {arms}, _ => return SLIME_ABI_ERR_INVALID_ARG }};");
+                Ok(vname)
+            }
+            MappedType::Array { elem, len } => {
+                let mut items = Vec::with_capacity(*len);
+                for _ in 0..*len {
+                    items.push(self.construct_value_from_vars(elem, vars, depth + 1, slot, pre)?);
+                }
+                Ok(format!("[{}]", items.join(", ")))
+            }
+            MappedType::ValueStruct { key, slime } => {
+                let rpath = self.rust_type_path(key, slime)?;
+                let k = key.as_ref().ok_or((R_BIND_EXTERN_TYPE, format!("missing struct `{slime}`")))?;
+                let layout = self.struct_layouts.get(k).ok_or((R_BIND_EXTERN_TYPE, format!("struct `{slime}` layout unavailable")))?;
+                match layout {
+                    StructLayout::Unit => Ok(rpath),
+                    StructLayout::Plain(fields) => {
+                        let mut inits = Vec::with_capacity(fields.len());
+                        for f in fields {
+                            let e = self.construct_value_from_vars(&f.ty, vars, depth + 1, slot, pre)?;
+                            inits.push(format!("{}: {e}", f.rust_name));
+                        }
+                        Ok(format!("{rpath} {{ {} }}", inits.join(", ")))
+                    }
+                    StructLayout::Tuple(fields) => {
+                        let mut inits = Vec::with_capacity(fields.len());
+                        for f in fields {
+                            inits.push(self.construct_value_from_vars(&f.ty, vars, depth + 1, slot, pre)?);
+                        }
+                        Ok(format!("{rpath}({})", inits.join(", ")))
+                    }
+                }
+            }
+            _ => Err((R_BIND_EXTERN_TYPE, "mutable struct field not value-reconstructible".to_owned())),
+        }
+    }
+
+    fn is_flat_value_ret(&self, ty: &MappedType) -> bool {
+        let mut out_params = Vec::new();
+        let mut nc = Vec::new();
+        let mut wr = Vec::new();
+        let mut out = EncodeOut { params: &mut out_params, null_checks: &mut nc, writes: &mut wr, prefix: "out", slot: 0 };
+        self.emit_encode_value_checked(ty, "__v", &mut out, 0).is_ok()
+    }
+
+    fn owned_buf_info(&self, ty: &MappedType) -> Option<(FreeHelper, String)> {
+        match ty {
+            MappedType::OwnedString => Some((FreeHelper::Bytes, "v.into_bytes().into_boxed_slice()".to_owned())),
+            MappedType::Vec { elem } => {
+                let rust = is_supported_scalar_vec_elem(elem)?;
+                let conv = match rust {
+                    "bool" => "v.into_iter().map(u8::from).collect::<Vec<u8>>().into_boxed_slice()".to_owned(),
+                    "char" => "v.into_iter().map(|c| c as u32).collect::<Vec<u32>>().into_boxed_slice()".to_owned(),
+                    _ => "v.into_boxed_slice()".to_owned(),
+                };
+                Some((vec_free_helper(rust), conv))
+            }
+            _ => None,
+        }
+    }
+
+    fn emit_async_serialize(&self, ty: &MappedType, val: &str) -> Result<String, (&'static str, String)> {
+        match ty {
+            MappedType::Unit => Ok("Vec::new()".to_owned()),
+            MappedType::Scalar { rust, .. } => match rust.as_str() {
+                "bool" => Ok(format!("vec![u8::from({val})]")),
+                "char" => Ok(format!("({val} as u32).to_le_bytes().to_vec()")),
+                _ => Ok(format!("{val}.to_le_bytes().to_vec()")),
+            },
+            MappedType::OwnedString => Ok(format!("{val}.into_bytes()")),
+            MappedType::Vec { elem } => {
+                let Some(rust) = is_supported_scalar_vec_elem(elem) else {
+                    return Err((R_BIND_EXTERN_TYPE, "async Vec return requires scalar element type".to_owned()));
+                };
+                Ok(format!(
+                    "{{ let mut __b = Vec::new(); for __e in {val} {{ __b.extend_from_slice(&{}); }} __b }}",
+                    scalar_to_le_expr(rust, "__e")
+                ))
+            }
+            MappedType::Enum { key, slime } => {
+                let k = key.as_ref().ok_or((R_BIND_EXTERN_TYPE, format!("missing enum `{slime}`")))?;
+                let el = self.enum_layouts.get(k).ok_or((R_BIND_EXTERN_TYPE, format!("enum `{slime}` layout unavailable")))?;
+                if !el.is_unit_only {
+                    return Err((R_BIND_EXTERN_TYPE, format!("async payload enum `{slime}` return requires explicit trampoline")));
+                }
+                let rpath = self.rust_type_path(key, slime)?;
+                let arms = el
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .map(|(vi, v)| format!("{rpath}::{} => {vi}i32", v.rust_name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Ok(format!(
+                    "(match {val} {{ {arms}, _ => -1i32 }}).to_le_bytes().to_vec()"
+                ))
+            }
+            MappedType::ValueStruct { .. } => {
+                let mut stmts = vec!["let mut __b = Vec::new();".to_owned()];
+                self.emit_le_encode_stmts(ty, val, "__b", 0, &mut stmts)?;
+                stmts.push("__b".to_owned());
+                Ok(format!("{{ {} }}", stmts.join(" ")))
+            }
+            MappedType::Option(inner) => match inner.as_ref() {
+                MappedType::Unit | MappedType::Scalar { .. } | MappedType::ValueStruct { .. } => {
+                    let mut stmts = vec!["let mut __b = vec![1u8];".to_owned()];
+                    self.emit_le_encode_stmts(inner, "__v", "__b", 0, &mut stmts)?;
+                    stmts.push("__b".to_owned());
+                    Ok(format!("match {val} {{ Some(__v) => {{ {} }}, None => vec![0u8] }}", stmts.join(" ")))
+                }
+                _ => Err((R_BIND_EXTERN_TYPE, "async Option return requires unit/scalar/value inner type".to_owned())),
+            },
+            MappedType::Result(ok, err) => match (ok.as_ref(), err.as_ref()) {
+                (
+                    MappedType::Unit | MappedType::Scalar { .. } | MappedType::ValueStruct { .. },
+                    MappedType::Unit | MappedType::Scalar { .. } | MappedType::ValueStruct { .. },
+                ) => {
+                    let mut ok_s = vec!["let mut __b = vec![1u8];".to_owned()];
+                    self.emit_le_encode_stmts(ok, "__v", "__b", 0, &mut ok_s)?;
+                    ok_s.push("__b".to_owned());
+                    let mut err_s = vec!["let mut __b = vec![0u8];".to_owned()];
+                    self.emit_le_encode_stmts(err, "__e", "__b", 0, &mut err_s)?;
+                    err_s.push("__b".to_owned());
+                    Ok(format!(
+                        "match {val} {{ Ok(__v) => {{ {} }}, Err(__e) => {{ {} }} }}",
+                        ok_s.join(" "),
+                        err_s.join(" ")
+                    ))
+                }
+                _ => Err((R_BIND_EXTERN_TYPE, "async Result return requires unit/scalar/value Ok and Err types".to_owned())),
+            },
+            _ => Err((
+                R_BIND_EXTERN_TYPE,
+                "async return type requires explicit serialization trampoline".to_owned(),
+            )),
+        }
+    }
+
+    fn build_shim_call(
+        &self,
+        target: &str,
+        params: &[ParamSpec],
+        ret: &MappedType,
+        is_async: bool,
+        is_unsafe: bool,
+    ) -> Result<BuiltShim, (&'static str, String)> {
+        let wrap_call = |call: String| {
+            if is_unsafe {
+                format!("unsafe {{ {call} }}")
+            } else {
+                call
+            }
+        };
+        if is_async {
+            let eff_ret = match ret {
+                MappedType::Future(inner) => inner.as_ref(),
+                other => other,
+            };
+            let mut c_params = Vec::new();
+            let mut preludes = Vec::new();
+            let mut call_args = Vec::new();
+            for p in params {
+                if p.pass != PassMode::ByValue {
+                    return Err((
+                        R_BIND_EXTERN_TYPE,
+                        "async function with borrowed reference parameter requires explicit copy/pin trampoline".to_owned(),
+                    ));
+                }
+                match &p.ty {
+                    MappedType::Scalar { .. } | MappedType::ValueStruct { .. } => {
+                        let lowered = self.lower_sync_param(p)?;
+                        c_params.extend(lowered.c_params);
+                        if !lowered.prelude.is_empty() {
+                            preludes.push(lowered.prelude);
+                        }
+                        call_args.push(lowered.expr);
+                    }
+                    MappedType::Enum { key, slime } => {
+                        let k = key.as_ref().ok_or((R_BIND_EXTERN_TYPE, format!("missing enum `{slime}`")))?;
+                        let el = self.enum_layouts.get(k).ok_or((R_BIND_EXTERN_TYPE, format!("enum `{slime}` unavailable")))?;
+                        if !el.is_unit_only {
+                            return Err((
+                                R_BIND_EXTERN_TYPE,
+                                "async function with payload enum parameter requires explicit trampoline".to_owned(),
+                            ));
+                        }
+                        let lowered = self.lower_sync_param(p)?;
+                        c_params.extend(lowered.c_params);
+                        if !lowered.prelude.is_empty() {
+                            preludes.push(lowered.prelude);
+                        }
+                        call_args.push(lowered.expr);
+                    }
+                    _ => {
+                        return Err((
+                            R_BIND_EXTERN_TYPE,
+                            "async function requires Send value arguments (borrowed args or handles need explicit trampoline)".to_owned(),
+                        ));
+                    }
+                }
+            }
+            let ser = self.emit_async_serialize(eff_ret, "__out")?;
+            c_params.push(CAbiParam {
+                name: "cancel".to_owned(),
+                slime_ty: "Ptr<u8>".to_owned(),
+                rust_ty: "*const SlimeCancelToken".to_owned(),
+                pointer_kind: Some(PointerKind::ConstPtr),
+            });
+            c_params.push(CAbiParam {
+                name: "on_done".to_owned(),
+                slime_ty: "Ptr<u8>".to_owned(),
+                rust_ty: "SlimeCompletionFn".to_owned(),
+                pointer_kind: Some(PointerKind::ConstPtr),
+            });
+            c_params.push(CAbiParam {
+                name: "user_data".to_owned(),
+                slime_ty: "MutPtr<u8>".to_owned(),
+                rust_ty: "*mut core::ffi::c_void".to_owned(),
+                pointer_kind: Some(PointerKind::MutPtr),
+            });
+            let rust_sig = c_params
+                .iter()
+                .map(|p| format!("{}: {}", p.name, p.rust_ty))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let pre = if preludes.is_empty() {
+                String::new()
+            } else {
+                format!("    {}\n", preludes.join("\n    "))
+            };
+            let raw_call = wrap_call(format!("{target}({})", call_args.join(", ")));
+            let rust_code = format!(
+                "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> i32 {{\n\
+                 {pre}\
+                 \x20   let c_ptr = (!cancel.is_null()).then_some(cancel);\n\
+                 \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
+                 \x20       Ok(fut) => match spawn_async_task(async move {{ let __out = fut.await; {ser} }}, c_ptr, on_done, user_data) {{\n\
+                 \x20           Ok(()) => SLIME_ABI_OK,\n\
+                 \x20           Err(e) => e,\n\
+                 \x20       }},\n\
+                 \x20       Err(_) => SLIME_ABI_ERR_PANIC,\n\
+                 \x20   }}\n\
+                 }}"
+            );
+            return Ok(BuiltShim {
+                c_params,
+                slime_ret: "i32",
+                ret_pointer_kind: None,
+                rust_code,
+                free_helpers: Vec::new(),
+            });
+        }
+
+        let mut c_params = Vec::new();
+        let mut preludes = Vec::new();
+        let mut postludes = Vec::new();
+        let mut call_args = Vec::new();
+        for p in params {
+            let lowered = self.lower_sync_param(p)?;
+            c_params.extend(lowered.c_params);
+            if !lowered.prelude.is_empty() {
+                preludes.push(lowered.prelude);
+            }
+            if !lowered.postlude.is_empty() {
+                postludes.push(lowered.postlude);
+            }
+            call_args.push(lowered.expr);
+        }
+        let pre = if preludes.is_empty() {
+            String::new()
+        } else {
+            format!("    {}\n", preludes.join("\n    "))
+        };
+        let post = if postludes.is_empty() {
+            String::new()
+        } else {
+            format!("            {}\n", postludes.join("\n            "))
+        };
+        let raw_call = wrap_call(format!("{target}({})", call_args.join(", ")));
+
+        // 1. Flat value returns (Unit, Scalar, ValueStruct, unit Enum, Array of flat values).
+        if matches!(ret, MappedType::Unit) {
+            let rust_sig = join_rust_params(&c_params);
+            let rust_code = format!(
+                "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> i32 {{\n\
+                 {pre}\
+                 \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
+                 \x20       Ok(()) => {{\n{post}            SLIME_ABI_OK\n        }}\n\
+                 \x20       Err(_) => SLIME_ABI_ERR_PANIC,\n\
+                 \x20   }}\n\
+                 }}"
+            );
+            return Ok(BuiltShim { c_params, slime_ret: "i32", ret_pointer_kind: None, rust_code, free_helpers: Vec::new() });
+        }
+        if self.is_flat_value_ret(ret) {
+            let mut null_checks = Vec::new();
+            let mut writes = Vec::new();
+            let mut out = EncodeOut { params: &mut c_params, null_checks: &mut null_checks, writes: &mut writes, prefix: "out_val", slot: 0 };
+            self.emit_encode_value_checked(ret, "__val", &mut out, 0)?;
+            let nc = if null_checks.is_empty() {
+                String::new()
+            } else {
+                format!("    if {} {{ return SLIME_ABI_ERR_NULL_PTR; }}\n", null_checks.join(" || "))
+            };
+            let wr = writes.join("\n            ");
+            let rust_sig = join_rust_params(&c_params);
+            let rust_code = format!(
+                "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> i32 {{\n\
+                 {nc}{pre}\
+                 \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
+                 \x20       Ok(__val) => {{\n{post}            {wr}\n            SLIME_ABI_OK\n        }}\n\
+                 \x20       Err(_) => SLIME_ABI_ERR_PANIC,\n\
+                 \x20   }}\n\
+                 }}"
+            );
+            return Ok(BuiltShim { c_params, slime_ret: "i32", ret_pointer_kind: None, rust_code, free_helpers: Vec::new() });
+        }
+
+        // 2. Payload Enum return (canonical LE buffer encoding).
+        if let MappedType::Enum { key, slime } = ret {
+            let k = key.as_ref().ok_or((R_BIND_EXTERN_TYPE, format!("missing enum `{slime}`")))?;
+            let el = self.enum_layouts.get(k).ok_or((R_BIND_EXTERN_TYPE, format!("enum `{slime}` layout unavailable")))?;
+            let rpath = self.rust_type_path(key, slime)?;
+            let mut arms = Vec::with_capacity(el.variants.len());
+            for (vi, v) in el.variants.iter().enumerate() {
+                if v.fields.is_empty() {
+                    arms.push(format!("{rpath}::{} => ({vi}i32, Vec::new())", v.rust_name));
+                } else {
+                    let binds = (0..v.fields.len()).map(|i| format!("__ev{i}")).collect::<Vec<_>>();
+                    let mut stmts = vec!["let mut __eb = Vec::new();".to_owned()];
+                    for (i, ft) in v.fields.iter().enumerate() {
+                        self.emit_le_encode_stmts(ft, &binds[i], "__eb", 0, &mut stmts)?;
+                    }
+                    arms.push(format!(
+                        "{rpath}::{}({}) => {{ {} ({vi}i32, __eb) }}",
+                        v.rust_name,
+                        binds.join(", "),
+                        stmts.join(" ")
+                    ));
+                }
+            }
+            c_params.push(CAbiParam { name: "out_tag".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+            c_params.push(CAbiParam { name: "out_buf".to_owned(), slime_ty: "MutPtr<u8>".to_owned(), rust_ty: "*mut u8".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+            c_params.push(CAbiParam { name: "out_cap".to_owned(), slime_ty: "usize".to_owned(), rust_ty: "usize".to_owned(), pointer_kind: None });
+            c_params.push(CAbiParam { name: "out_len".to_owned(), slime_ty: "MutPtr<usize>".to_owned(), rust_ty: "*mut usize".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+            let rust_sig = join_rust_params(&c_params);
+            let rust_code = format!(
+                "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> i32 {{\n\
+                 \x20   if out_tag.is_null() || out_len.is_null() {{ return SLIME_ABI_ERR_NULL_PTR; }}\n\
+                 {pre}\
+                 \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
+                 \x20       Ok(__val) => {{\n\
+                 {post}            let (__tag, __bytes) = match __val {{ {}, _ => return SLIME_ABI_ERR_INVALID_ARG }};\n\
+                 \x20           unsafe {{ out_tag.write(__tag); out_len.write(__bytes.len()); }}\n\
+                 \x20           if !__bytes.is_empty() {{\n\
+                 \x20               if __bytes.len() > out_cap {{ return SLIME_ABI_ERR_BUFFER_TOO_SMALL; }}\n\
+                 \x20               if out_buf.is_null() {{ return SLIME_ABI_ERR_NULL_PTR; }}\n\
+                 \x20               unsafe {{ core::ptr::copy_nonoverlapping(__bytes.as_ptr(), out_buf, __bytes.len()); }}\n\
+                 \x20           }}\n\
+                 \x20           SLIME_ABI_OK\n\
+                 \x20       }}\n\
+                 \x20       Err(_) => SLIME_ABI_ERR_PANIC,\n\
+                 \x20   }}\n\
+                 }}",
+                arms.join(", ")
+            );
+            return Ok(BuiltShim { c_params, slime_ret: "i32", ret_pointer_kind: None, rust_code, free_helpers: Vec::new() });
+        }
+
+        // 3. Handle return (`Box::into_raw(Box::new(v))` with panic-safe `out_status`).
+        if let MappedType::Handle { .. } = ret {
+            c_params.push(CAbiParam { name: "out_status".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+            let pre_ptr = pre.replace("return e", "{ unsafe { out_status.write(e); } return core::ptr::null_mut(); }")
+                .replace("return SLIME_ABI_ERR_NULL_PTR;", "{ unsafe { out_status.write(SLIME_ABI_ERR_NULL_PTR); } return core::ptr::null_mut(); }")
+                .replace("return SLIME_ABI_ERR_INVALID_ALIGN;", "{ unsafe { out_status.write(SLIME_ABI_ERR_INVALID_ALIGN); } return core::ptr::null_mut(); }")
+                .replace("return SLIME_ABI_ERR_INVALID_ARG", "{ unsafe { out_status.write(SLIME_ABI_ERR_INVALID_ARG); } return core::ptr::null_mut(); }")
+                .replace("return SLIME_ABI_ERR_INVALID_UTF8", "{ unsafe { out_status.write(SLIME_ABI_ERR_INVALID_UTF8); } return core::ptr::null_mut(); }");
+            let post_ptr = post.replace("return SLIME_ABI_ERR_INVALID_ARG", "{ unsafe { out_status.write(SLIME_ABI_ERR_INVALID_ARG); } return core::ptr::null_mut(); }");
+            let rust_sig = join_rust_params(&c_params);
+            let rust_code = format!(
+                "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> *mut core::ffi::c_void {{\n\
+                 \x20   if out_status.is_null() {{ return core::ptr::null_mut(); }}\n\
+                 {pre_ptr}\
+                 \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
+                 \x20       Ok(__val) => {{\n{post_ptr}            unsafe {{ out_status.write(SLIME_ABI_OK); }}\n            Box::into_raw(Box::new(__val)) as *mut core::ffi::c_void\n        }}\n\
+                 \x20       Err(_) => {{ unsafe {{ out_status.write(SLIME_ABI_ERR_PANIC); }} core::ptr::null_mut() }}\n\
+                 \x20   }}\n\
+                 }}"
+            );
+            return Ok(BuiltShim { c_params, slime_ret: "MutPtr<u8>", ret_pointer_kind: Some(PointerKind::MutPtr), rust_code, free_helpers: Vec::new() });
+        }
+
+        // 4. Owned String / Vec<scalar> buffer return (freed via emitted `*_free(ptr, len)`).
+        if let Some((helper, box_expr)) = self.owned_buf_info(ret) {
+            c_params.push(CAbiParam { name: "out_len".to_owned(), slime_ty: "MutPtr<usize>".to_owned(), rust_ty: "*mut usize".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+            c_params.push(CAbiParam { name: "out_status".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+            let pre_ptr = rewrite_pre_err_to_null(&pre, "out_status");
+            let rust_sig = join_rust_params(&c_params);
+            let rust_code = format!(
+                "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> *mut u8 {{\n\
+                 \x20   if out_status.is_null() || out_len.is_null() {{ return core::ptr::null_mut(); }}\n\
+                 {pre_ptr}\
+                 \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
+                 \x20       Ok(v) => {{\n{post}            let __b = {box_expr};\n            let __len = __b.len();\n            unsafe {{ out_len.write(__len); out_status.write(SLIME_ABI_OK); }}\n            if __len == 0 {{ core::ptr::null_mut() }} else {{ Box::into_raw(__b) as *mut u8 }}\n        }}\n\
+                 \x20       Err(_) => {{ unsafe {{ out_len.write(0); out_status.write(SLIME_ABI_ERR_PANIC); }} core::ptr::null_mut() }}\n\
+                 \x20   }}\n\
+                 }}"
+            );
+            return Ok(BuiltShim { c_params, slime_ret: "MutPtr<u8>", ret_pointer_kind: Some(PointerKind::MutPtr), rust_code, free_helpers: vec![helper] });
+        }
+
+        // 5. Option<T> return.
+        if let MappedType::Option(inner) = ret {
+            if self.is_flat_value_ret(inner) {
+                c_params.push(CAbiParam { name: "out_is_some".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+                let mut null_checks = vec!["out_is_some.is_null()".to_owned()];
+                let mut writes = Vec::new();
+                let mut out = EncodeOut { params: &mut c_params, null_checks: &mut null_checks, writes: &mut writes, prefix: "out_val", slot: 0 };
+                self.emit_encode_value_checked(inner, "__v", &mut out, 0)?;
+                let rust_sig = join_rust_params(&c_params);
+                let rust_code = format!(
+                    "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> i32 {{\n\
+                     \x20   if {} {{ return SLIME_ABI_ERR_NULL_PTR; }}\n\
+                     {pre}\
+                     \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
+                     \x20       Ok(Some(__v)) => {{\n{post}            unsafe {{ out_is_some.write(1); }}\n            {}\n            SLIME_ABI_OK\n        }}\n\
+                     \x20       Ok(None) => {{\n{post}            unsafe {{ out_is_some.write(0); }}\n            SLIME_ABI_OK\n        }}\n\
+                     \x20       Err(_) => SLIME_ABI_ERR_PANIC,\n\
+                     \x20   }}\n\
+                     }}",
+                    null_checks.join(" || "),
+                    writes.join("\n            ")
+                );
+                return Ok(BuiltShim { c_params, slime_ret: "i32", ret_pointer_kind: None, rust_code, free_helpers: Vec::new() });
+            }
+            if matches!(inner.as_ref(), MappedType::Handle { .. }) {
+                c_params.push(CAbiParam { name: "out_status".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+                let pre_ptr = rewrite_pre_err_to_null(&pre, "out_status");
+                let rust_sig = join_rust_params(&c_params);
+                let rust_code = format!(
+                    "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> *mut core::ffi::c_void {{\n\
+                     \x20   if out_status.is_null() {{ return core::ptr::null_mut(); }}\n\
+                     {pre_ptr}\
+                     \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
+                     \x20       Ok(Some(__v)) => {{\n{post}            unsafe {{ out_status.write(1); }}\n            Box::into_raw(Box::new(__v)) as *mut core::ffi::c_void\n        }}\n\
+                     \x20       Ok(None) => {{\n{post}            unsafe {{ out_status.write(0); }}\n            core::ptr::null_mut()\n        }}\n\
+                     \x20       Err(_) => {{ unsafe {{ out_status.write(SLIME_ABI_ERR_PANIC); }} core::ptr::null_mut() }}\n\
+                     \x20   }}\n\
+                     }}"
+                );
+                return Ok(BuiltShim { c_params, slime_ret: "MutPtr<u8>", ret_pointer_kind: Some(PointerKind::MutPtr), rust_code, free_helpers: Vec::new() });
+            }
+            if let Some((helper, box_expr)) = self.owned_buf_info(inner) {
+                c_params.push(CAbiParam { name: "out_is_some".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+                c_params.push(CAbiParam { name: "out_len".to_owned(), slime_ty: "MutPtr<usize>".to_owned(), rust_ty: "*mut usize".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+                c_params.push(CAbiParam { name: "out_status".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+                let pre_ptr = rewrite_pre_err_to_null(&pre, "out_status");
+                let rust_sig = join_rust_params(&c_params);
+                let rust_code = format!(
+                    "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> *mut u8 {{\n\
+                     \x20   if out_status.is_null() || out_is_some.is_null() || out_len.is_null() {{ return core::ptr::null_mut(); }}\n\
+                     {pre_ptr}\
+                     \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
+                     \x20       Ok(Some(v)) => {{\n{post}            let __b = {box_expr};\n            let __len = __b.len();\n            unsafe {{ out_is_some.write(1); out_len.write(__len); out_status.write(SLIME_ABI_OK); }}\n            if __len == 0 {{ core::ptr::null_mut() }} else {{ Box::into_raw(__b) as *mut u8 }}\n        }}\n\
+                     \x20       Ok(None) => {{\n{post}            unsafe {{ out_is_some.write(0); out_len.write(0); out_status.write(SLIME_ABI_OK); }}\n            core::ptr::null_mut()\n        }}\n\
+                     \x20       Err(_) => {{ unsafe {{ out_is_some.write(0); out_len.write(0); out_status.write(SLIME_ABI_ERR_PANIC); }} core::ptr::null_mut() }}\n\
+                     \x20   }}\n\
+                     }}"
+                );
+                return Ok(BuiltShim { c_params, slime_ret: "MutPtr<u8>", ret_pointer_kind: Some(PointerKind::MutPtr), rust_code, free_helpers: vec![helper] });
+            }
+        }
+
+        // 6. Result<T, E> return.
+        if let MappedType::Result(ok, err) = ret {
+            let ok_flat = self.is_flat_value_ret(ok);
+            let err_flat = self.is_flat_value_ret(err);
+            let ok_handle = matches!(ok.as_ref(), MappedType::Handle { .. });
+            let err_handle = matches!(err.as_ref(), MappedType::Handle { .. });
+            let ok_buf = self.owned_buf_info(ok);
+            let err_buf = self.owned_buf_info(err);
+
+            if ok_flat && err_flat {
+                c_params.push(CAbiParam { name: "out_is_ok".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+                let mut nc = vec!["out_is_ok.is_null()".to_owned()];
+                let (mut ok_w, mut err_w) = (Vec::new(), Vec::new());
+                let mut ok_out = EncodeOut { params: &mut c_params, null_checks: &mut nc, writes: &mut ok_w, prefix: "out_ok", slot: 0 };
+                self.emit_encode_value_checked(ok, "__v", &mut ok_out, 0)?;
+                let mut err_out = EncodeOut { params: &mut c_params, null_checks: &mut nc, writes: &mut err_w, prefix: "out_err", slot: 0 };
+                self.emit_encode_value_checked(err, "__e", &mut err_out, 0)?;
+                let rust_sig = join_rust_params(&c_params);
+                let rust_code = format!(
+                    "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> i32 {{\n\
+                     \x20   if {} {{ return SLIME_ABI_ERR_NULL_PTR; }}\n\
+                     {pre}\
+                     \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
+                     \x20       Ok(Ok(__v)) => {{\n{post}            unsafe {{ out_is_ok.write(1); }}\n            {}\n            SLIME_ABI_OK\n        }}\n\
+                     \x20       Ok(Err(__e)) => {{\n{post}            unsafe {{ out_is_ok.write(0); }}\n            {}\n            SLIME_ABI_OK\n        }}\n\
+                     \x20       Err(_) => SLIME_ABI_ERR_PANIC,\n\
+                     \x20   }}\n\
+                     }}",
+                    nc.join(" || "),
+                    ok_w.join("\n            "),
+                    err_w.join("\n            ")
+                );
+                return Ok(BuiltShim { c_params, slime_ret: "i32", ret_pointer_kind: None, rust_code, free_helpers: Vec::new() });
+            }
+            if ok_handle && err_flat {
+                c_params.push(CAbiParam { name: "out_is_ok".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+                let mut nc = Vec::new();
+                let mut err_w = Vec::new();
+                let mut err_out = EncodeOut { params: &mut c_params, null_checks: &mut nc, writes: &mut err_w, prefix: "out_err", slot: 0 };
+                self.emit_encode_value_checked(err, "__e", &mut err_out, 0)?;
+                let nc_check = if nc.is_empty() { String::new() } else { format!(" || {}", nc.join(" || ")) };
+                let pre_ptr = rewrite_pre_err_to_null(&pre, "out_is_ok");
+                let rust_sig = join_rust_params(&c_params);
+                let rust_code = format!(
+                    "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> *mut core::ffi::c_void {{\n\
+                     \x20   if out_is_ok.is_null(){nc_check} {{ return core::ptr::null_mut(); }}\n\
+                     {pre_ptr}\
+                     \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
+                     \x20       Ok(Ok(__v)) => {{\n{post}            unsafe {{ out_is_ok.write(1); }}\n            Box::into_raw(Box::new(__v)) as *mut core::ffi::c_void\n        }}\n\
+                     \x20       Ok(Err(__e)) => {{\n{post}            unsafe {{ out_is_ok.write(0); }}\n            {}\n            core::ptr::null_mut()\n        }}\n\
+                     \x20       Err(_) => {{ unsafe {{ out_is_ok.write(SLIME_ABI_ERR_PANIC); }} core::ptr::null_mut() }}\n\
+                     \x20   }}\n\
+                     }}",
+                    err_w.join("\n            ").replace("return SLIME_ABI_ERR_INVALID_ARG", "{ unsafe { out_is_ok.write(SLIME_ABI_ERR_INVALID_ARG); } return core::ptr::null_mut(); }")
+                );
+                return Ok(BuiltShim { c_params, slime_ret: "MutPtr<u8>", ret_pointer_kind: Some(PointerKind::MutPtr), rust_code, free_helpers: Vec::new() });
+            }
+            if ok_flat && err_handle {
+                c_params.push(CAbiParam { name: "out_is_ok".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+                let mut nc = Vec::new();
+                let mut ok_w = Vec::new();
+                let mut ok_out = EncodeOut { params: &mut c_params, null_checks: &mut nc, writes: &mut ok_w, prefix: "out_ok", slot: 0 };
+                self.emit_encode_value_checked(ok, "__v", &mut ok_out, 0)?;
+                let nc_check = if nc.is_empty() { String::new() } else { format!(" || {}", nc.join(" || ")) };
+                let pre_ptr = rewrite_pre_err_to_null(&pre, "out_is_ok");
+                let rust_sig = join_rust_params(&c_params);
+                let rust_code = format!(
+                    "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> *mut core::ffi::c_void {{\n\
+                     \x20   if out_is_ok.is_null(){nc_check} {{ return core::ptr::null_mut(); }}\n\
+                     {pre_ptr}\
+                     \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
+                     \x20       Ok(Ok(__v)) => {{\n{post}            unsafe {{ out_is_ok.write(1); }}\n            {}\n            core::ptr::null_mut()\n        }}\n\
+                     \x20       Ok(Err(__e)) => {{\n{post}            unsafe {{ out_is_ok.write(0); }}\n            Box::into_raw(Box::new(__e)) as *mut core::ffi::c_void\n        }}\n\
+                     \x20       Err(_) => {{ unsafe {{ out_is_ok.write(SLIME_ABI_ERR_PANIC); }} core::ptr::null_mut() }}\n\
+                     \x20   }}\n\
+                     }}",
+                    ok_w.join("\n            ").replace("return SLIME_ABI_ERR_INVALID_ARG", "{ unsafe { out_is_ok.write(SLIME_ABI_ERR_INVALID_ARG); } return core::ptr::null_mut(); }")
+                );
+                return Ok(BuiltShim { c_params, slime_ret: "MutPtr<u8>", ret_pointer_kind: Some(PointerKind::MutPtr), rust_code, free_helpers: Vec::new() });
+            }
+            if ok_handle && err_handle {
+                c_params.push(CAbiParam { name: "out_is_ok".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+                let pre_ptr = rewrite_pre_err_to_null(&pre, "out_is_ok");
+                let rust_sig = join_rust_params(&c_params);
+                let rust_code = format!(
+                    "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> *mut core::ffi::c_void {{\n\
+                     \x20   if out_is_ok.is_null() {{ return core::ptr::null_mut(); }}\n\
+                     {pre_ptr}\
+                     \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
+                     \x20       Ok(Ok(__v)) => {{\n{post}            unsafe {{ out_is_ok.write(1); }}\n            Box::into_raw(Box::new(__v)) as *mut core::ffi::c_void\n        }}\n\
+                     \x20       Ok(Err(__e)) => {{\n{post}            unsafe {{ out_is_ok.write(0); }}\n            Box::into_raw(Box::new(__e)) as *mut core::ffi::c_void\n        }}\n\
+                     \x20       Err(_) => {{ unsafe {{ out_is_ok.write(SLIME_ABI_ERR_PANIC); }} core::ptr::null_mut() }}\n\
+                     \x20   }}\n\
+                     }}"
+                );
+                return Ok(BuiltShim { c_params, slime_ret: "MutPtr<u8>", ret_pointer_kind: Some(PointerKind::MutPtr), rust_code, free_helpers: Vec::new() });
+            }
+            if let (Some((helper, box_expr)), true) = (ok_buf.clone(), err_flat) {
+                c_params.push(CAbiParam { name: "out_is_ok".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+                c_params.push(CAbiParam { name: "out_len".to_owned(), slime_ty: "MutPtr<usize>".to_owned(), rust_ty: "*mut usize".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+                c_params.push(CAbiParam { name: "out_status".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+                let mut nc = Vec::new();
+                let mut err_w = Vec::new();
+                let mut err_out = EncodeOut { params: &mut c_params, null_checks: &mut nc, writes: &mut err_w, prefix: "out_err", slot: 0 };
+                self.emit_encode_value_checked(err, "__e", &mut err_out, 0)?;
+                let nc_check = if nc.is_empty() { String::new() } else { format!(" || {}", nc.join(" || ")) };
+                let pre_ptr = rewrite_pre_err_to_null(&pre, "out_status");
+                let rust_sig = join_rust_params(&c_params);
+                let rust_code = format!(
+                    "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> *mut u8 {{\n\
+                     \x20   if out_status.is_null() || out_is_ok.is_null() || out_len.is_null(){nc_check} {{ return core::ptr::null_mut(); }}\n\
+                     {pre_ptr}\
+                     \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
+                     \x20       Ok(Ok(v)) => {{\n{post}            let __b = {box_expr};\n            let __len = __b.len();\n            unsafe {{ out_is_ok.write(1); out_len.write(__len); out_status.write(SLIME_ABI_OK); }}\n            if __len == 0 {{ core::ptr::null_mut() }} else {{ Box::into_raw(__b) as *mut u8 }}\n        }}\n\
+                     \x20       Ok(Err(__e)) => {{\n{post}            unsafe {{ out_is_ok.write(0); out_len.write(0); out_status.write(SLIME_ABI_OK); }}\n            {}\n            core::ptr::null_mut()\n        }}\n\
+                     \x20       Err(_) => {{ unsafe {{ out_is_ok.write(0); out_len.write(0); out_status.write(SLIME_ABI_ERR_PANIC); }} core::ptr::null_mut() }}\n\
+                     \x20   }}\n\
+                     }}",
+                    err_w.join("\n            ").replace("return SLIME_ABI_ERR_INVALID_ARG", "{ unsafe { out_status.write(SLIME_ABI_ERR_INVALID_ARG); } return core::ptr::null_mut(); }")
+                );
+                return Ok(BuiltShim { c_params, slime_ret: "MutPtr<u8>", ret_pointer_kind: Some(PointerKind::MutPtr), rust_code, free_helpers: vec![helper] });
+            }
+            if let (true, Some((helper, box_expr))) = (ok_flat, err_buf) {
+                c_params.push(CAbiParam { name: "out_is_ok".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+                c_params.push(CAbiParam { name: "out_len".to_owned(), slime_ty: "MutPtr<usize>".to_owned(), rust_ty: "*mut usize".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+                c_params.push(CAbiParam { name: "out_status".to_owned(), slime_ty: "MutPtr<i32>".to_owned(), rust_ty: "*mut i32".to_owned(), pointer_kind: Some(PointerKind::MutPtr) });
+                let mut nc = Vec::new();
+                let mut ok_w = Vec::new();
+                let mut ok_out = EncodeOut { params: &mut c_params, null_checks: &mut nc, writes: &mut ok_w, prefix: "out_ok", slot: 0 };
+                self.emit_encode_value_checked(ok, "__v", &mut ok_out, 0)?;
+                let nc_check = if nc.is_empty() { String::new() } else { format!(" || {}", nc.join(" || ")) };
+                let pre_ptr = rewrite_pre_err_to_null(&pre, "out_status");
+                let rust_sig = join_rust_params(&c_params);
+                let rust_code = format!(
+                    "#[no_mangle] pub extern \"C\" fn __SYM__({rust_sig}) -> *mut u8 {{\n\
+                     \x20   if out_status.is_null() || out_is_ok.is_null() || out_len.is_null(){nc_check} {{ return core::ptr::null_mut(); }}\n\
+                     {pre_ptr}\
+                     \x20   match catch_unwind(AssertUnwindSafe(|| {raw_call})) {{\n\
+                     \x20       Ok(Ok(__v)) => {{\n{post}            unsafe {{ out_is_ok.write(1); out_len.write(0); out_status.write(SLIME_ABI_OK); }}\n            {}\n            core::ptr::null_mut()\n        }}\n\
+                     \x20       Ok(Err(v)) => {{\n{post}            let __b = {box_expr};\n            let __len = __b.len();\n            unsafe {{ out_is_ok.write(0); out_len.write(__len); out_status.write(SLIME_ABI_OK); }}\n            if __len == 0 {{ core::ptr::null_mut() }} else {{ Box::into_raw(__b) as *mut u8 }}\n        }}\n\
+                     \x20       Err(_) => {{ unsafe {{ out_is_ok.write(0); out_len.write(0); out_status.write(SLIME_ABI_ERR_PANIC); }} core::ptr::null_mut() }}\n\
+                     \x20   }}\n\
+                     }}",
+                    ok_w.join("\n            ").replace("return SLIME_ABI_ERR_INVALID_ARG", "{ unsafe { out_status.write(SLIME_ABI_ERR_INVALID_ARG); } return core::ptr::null_mut(); }")
+                );
+                return Ok(BuiltShim { c_params, slime_ret: "MutPtr<u8>", ret_pointer_kind: Some(PointerKind::MutPtr), rust_code, free_helpers: vec![helper] });
+            }
+        }
+
+        Err((
+            R_BIND_EXTERN_TYPE,
+            format!("return type `{}` requires explicit C trampoline", ret.slime_name()),
+        ))
+    }
+}
+
+fn join_rust_params(params: &[CAbiParam]) -> String {
+    params
+        .iter()
+        .map(|p| format!("{}: {}", p.name, p.rust_ty))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn rewrite_pre_err_to_null(pre: &str, status_ptr: &str) -> String {
+    pre.replace("return e", &format!("{{ unsafe {{ {status_ptr}.write(e); }} return core::ptr::null_mut(); }}"))
+        .replace("return SLIME_ABI_ERR_NULL_PTR;", &format!("{{ unsafe {{ {status_ptr}.write(SLIME_ABI_ERR_NULL_PTR); }} return core::ptr::null_mut(); }}"))
+        .replace("return SLIME_ABI_ERR_INVALID_ALIGN;", &format!("{{ unsafe {{ {status_ptr}.write(SLIME_ABI_ERR_INVALID_ALIGN); }} return core::ptr::null_mut(); }}"))
+        .replace("return SLIME_ABI_ERR_INVALID_ARG", &format!("{{ unsafe {{ {status_ptr}.write(SLIME_ABI_ERR_INVALID_ARG); }} return core::ptr::null_mut(); }}"))
+        .replace("return SLIME_ABI_ERR_INVALID_UTF8", &format!("{{ unsafe {{ {status_ptr}.write(SLIME_ABI_ERR_INVALID_UTF8); }} return core::ptr::null_mut(); }}"))
 }
 
 fn has_generic_type_params(generics: Option<&Json>) -> bool {
@@ -2837,9 +5298,9 @@ fn is_enum_variant_payload_storable(t: &MappedType) -> bool {
     match t {
         MappedType::Unit
         | MappedType::Scalar { .. }
-        | MappedType::ValueStruct(_)
-        | MappedType::Enum(_)
-        | MappedType::Handle(_) => true,
+        | MappedType::ValueStruct { .. }
+        | MappedType::Enum { .. }
+        | MappedType::Handle { .. } => true,
         MappedType::Array { elem, .. } | MappedType::Option(elem) => {
             is_enum_variant_payload_storable(elem)
         }
@@ -2944,6 +5405,82 @@ fn extract_assoc_eq<'a>(tb: &'a Json, name: &str) -> Option<&'a Json> {
     None
 }
 
+fn is_rust_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "as" | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "async"
+            | "await"
+            | "dyn"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "macro"
+            | "override"
+            | "priv"
+            | "try"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "yield"
+            | "gen"
+    )
+}
+
+fn rust_ident(name: &str) -> String {
+    if matches!(name, "self" | "Self" | "super" | "crate") {
+        format!("{name}_")
+    } else if is_rust_keyword(name) {
+        format!("r#{name}")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn sanitize_param_ident(name: &str, idx: usize) -> String {
+    let base = sanitize_ident(name);
+    if base == "_" || base.starts_with("out_") || matches!(base.as_str(), "cancel" | "on_done" | "user_data") {
+        format!("p{idx}")
+    } else {
+        format!("p{idx}_{base}")
+    }
+}
+
 fn sanitize_ident(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 1);
     for ch in name.chars() {
@@ -2959,7 +5496,7 @@ fn sanitize_ident(name: &str) -> String {
     if out.as_bytes()[0].is_ascii_digit() {
         out.insert(0, '_');
     }
-    if matches!(out.as_str(), "self" | "Self" | "super" | "crate") {
+    if is_rust_keyword(&out) {
         out.push('_');
     }
     out

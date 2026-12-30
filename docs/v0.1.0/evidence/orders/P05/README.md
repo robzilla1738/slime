@@ -218,7 +218,49 @@ Key crate upgrades from cross-crate `pub use`:
 
 ## Disclosed open items (honest gaps)
 
-- **Top-50 crate wrapping depth:** all **`50/50`** top cached crates resolve via offline `cargo +nightly rustdoc` with transitive cross-crate `pub use` discovery, bind cleanly (`bind_err = 0`), pass `slime check` (`50/50`), and pass `cargo +nightly check --offline` (`50/50`), with **`47/50`** emitting wrapped runtime APIs (`0` `wrapped_complete` + `47` `wrapped_with_diagnostics`; `3,088` wrapped / `4,132` skipped total) and **`3/50`** honestly `diagnostics_only` (strictly compile-time-macro-only crates: `serde_derive`, `cfg-if`, `thiserror`, each reporting exact `R_BIND_PROC_MACRO` / `R_BIND_DECL_MACRO` diagnostics). Remaining `R_BIND_*` skips represent features requiring manual glue (generics, lifetimes, unsafe/raw-ptr, GATs, HRTBs, compound returns, borrowed enum payloads, `!Sized` DSTs, stdlib/external types such as `typenum` size markers via `hybrid_array`).
-- **Direct `slime-tasks` S04 integration:** `crates/slime-tasks/src/{frame,lib,scheduler,sync}.rs` is actively held by `S04` (PR #110); `rust_emit`/`rust_bind` match S04's cooperative cancellation and parked-completion model via `slime_bridge` without modifying locked S04 files.
-- **CLI flag wiring for `rust_bind`:** `crates/slime-cli/src/commands/bind/mod.rs` and `crates/slime-cli/src/v05_cli.rs` are actively held by `P07` / `C01`, so `rust_bind` ships as a public `slime-interop` library API ready to wire into `slime bind` once unlocked.
-- **Unrun environments / full campaigns:** `rustdoc` JSON sub-tests on Linux `boat.dev` (no nightly `rustdoc` in `slime-v010-base`), Windows MSVC / Linux ARM64 cross-runs, quiet-host `ci_perf_guard.py` timing rerun, and full scorecard campaigns (`A01`–`A03`, `A15`, `A16`, `A19`, `A21`, `A24`–`A26`, `A42`).
+- **Top-50 crate wrapping depth:** refreshed honestly on Linux x86-64 (`boat.dev`, `rustdoc 1.103.0-nightly`) with zero fake stubs or comment-only traits (see **Real callable shims & non-blocking async executor** below). Remaining `R_BIND_*` skips represent features requiring manual glue (generics, lifetimes, unsafe/raw-ptr, GATs, HRTBs, traits/trait-impls without Slime callback vtables, `const`/`static`/`type_alias`/`union`, borrowed enum payloads, `!Sized` DSTs, and `typenum`'s `>256`-depth JSON AST surfaced explicitly as a dependency warning on `sha2`/`digest`).
+- **S04 / S07 direct `slime-tasks` integration:** generated standalone shims stay zero-dependency and expose `SlimeWakeFn`, `slime_<prefix>_set_wake_hook`, and `spawn_async_task_with_wake` matching `slime-tasks`'s `TaskPool::waker()` (`Arc<dyn Fn(TaskId) + Send + Sync>`) contract; full direct `TaskPool` foreign-wait-kind registration remains optional follow-up so `slime-vm`/`slime-replay` snapshot formats stay unchanged.
+- **Unrun environments / full campaigns:** Windows MSVC / Linux ARM64 cross-runs, quiet-host `ci_perf_guard.py` timing rerun, and full scorecard campaigns (`A01`–`A03`, `A15`, `A16`, `A19`, `A21`, `A24`–`A26`, `A42`).
+
+## Real callable shims, honest accounting, CLI `--rust`, and non-blocking async (`v0.1.0/opt-p05-real-shims`)
+
+Follow-up PR resolving all engineering gaps exposed by `p05-auditor` (`#908`) on `v0.1.0/integration` (`42ea7c81`):
+
+1. **Honest accounting (zero fake wrapped counts):**
+   - Removed `// requires manual C trampoline` and `// Trait contract` fake wrapped counts and stopped pushing unemitted symbols into `audit_symbols`.
+   - Added explicit per-item `R_BIND_*` diagnostics for `const`, `static`, `type_alias`, `union`, `trait_alias`, `extern_crate`, non-`Iterator` trait impls, generic inherent impls, associated constants/types, generic/lifetime/const-generic/unsafe traits and trait methods, and missing/unmapped `impl Iterator<Item = ...>` / `impl Future<Output = ...>` (no silent `u8`/`Unit` fallback).
+   - `discover_dep_rustdoc_jsons_detailed` records every missing spec, non-zero exit + stderr excerpt, unreadable file, and JSON parse error; `discover_dep_rustdoc_jsons` fails loudly when all candidates fail.
+
+2. **Real callable `extern "C"` shims (`crates/slime-interop/src/rust_bind.rs`):**
+   - Added `PassMode::{ByValue, Ref, MutRef}`, `item_rust_paths`, `struct_layouts`, `enum_layouts`, `rust_ident`, `sanitize_param_ident`, and shared owned-buffer free helpers (`*_bytes_free`, `*_vec_<T>_free`).
+   - Direct scalar params match Slime LLVM ABI (`bool`/`u8`/`u16`/`char` -> `u32`, `i8`/`i16` -> `i32`, validated via `!= 0` / `char::from_u32` / `try_from`); scalar out-params use `MutPtr<u8>` for `bool`/`u8` and `MutPtr<u32>` for `char`/`u32` (fixing `bool`/`u8` mismatch and `Iterator<Item = bool>`).
+   - Real callable shims emitted and executed for `&mut [T]` (incl. `bool`/`char`), `@copy` `ValueStruct` (`ByValue`/`&self`/`&mut self`/return, flattened up to 16 scalar slots, `#[non_exhaustive]` treated as opaque `@linear` handle), unit and payload `Enum` (LE-encoded buffers with `BUFFER_TOO_SMALL`), `@linear` `Handle` (`Box::into_raw` return / `&*ptr` / `&mut *ptr` / `*Box::from_raw`), `Option<T>`, `Result<T, E>` (incl. `Handle`/value/`String`/`Vec` variants), owned `String`/`Vec<T>` returns with free helpers, and `impl Future<Output = T>` (unwrapping `MappedType::Future`).
+
+3. **Non-blocking waker-driven async executor + S04 wake hook:**
+   - Replaced blocking 5 ms `Condvar::wait_timeout` `poll_on_worker` loop with an atomic 4-state (`QUEUED`/`POLLING`/`NOTIFIED`/`DONE`) `std::task::Waker` executor that parks pending futures on the heap with zero OS worker threads held.
+   - Exposed `SlimeWakeFn`, `slime_<prefix>_set_wake_hook`, and `spawn_async_task_with_wake` matching `slime-tasks` `TaskPool::waker()`.
+   - Live probe (`max_workers = 2`, 12 genuinely pending futures + `fast_ping`): completes `fast_ping` cleanly without starvation and wakes all 12 futures.
+
+4. **CLI & portability:**
+   - Wired `slime bind --rust <crate_dir|Cargo.toml|rustdoc.json> --out DIR [--name N] [--lib L] [--max-workers W] [--max-queue Q] [--allow-unsafe] [--no-default-features] [--json]` in `crates/slime-cli/src/commands/bind/mod.rs` (plus golden help files).
+   - Replaced hardcoded `nightly-aarch64-apple-darwin` fallbacks in `p05_rust_bridge.rs` and `p05_service_bridge_e2e.rs` with `rustup which --toolchain nightly rustdoc`.
+
+5. **Refreshed Top-50 cached Rust crate audit (`boat.dev`, Linux x86-64, `rustdoc 1.103.0-nightly`):**
+
+| Metric | Prior audit (`376ced7f`, `#908`) | Real-shims (`v0.1.0/opt-p05-real-shims`) | Delta |
+| --- | ---: | ---: | ---: |
+| `rustdoc_ok` / `bind_ok` | `50 / 50` | **`50 / 50`** | `0` |
+| `slime_check_ok` / `shim_check_ok` | `50 / 50` | **`50 / 50`** | `0` |
+| Crates emitting non-drop shims | `7 / 50` | **`31 / 50`** | **`+24`** |
+| `wrapped_with_diagnostics` / `diagnostics_only` | `45 / 5` | **`41 / 9`** | honest (zero fake traits/stubs) |
+| **`real_callable_fn_shims`** | **`15`** | **`1,529`** | **`+1,514` (`101.9x`)** |
+| `drop_shims` | `835` | **`871`** | `+36` |
+| `iter_shims` (`next` + `next_batch`) | `6` | **`6`** | `0` |
+| `async_shims` | `0` | **`0`** | `0` (verified on synthetic `async`/`impl Future`) |
+| `trait_shims` (comment-only removed) | `318` (fake) | **`0`** | **`-318` honest** |
+| `fake_stubs_or_comments` | `1,871` (`1,553` stubs + `318` traits) | **`0`** | **`-1,871` (`0` fake)** |
+| `slime_missing_shims` / `audit_missing_shims` | `1,553` | **`0 / 0`** | **`-1,553` exact bijection** |
+| Full `staticlib`+`cdylib` builds (`syn`, `serde`, `serde_json`, `rand`, `futures`, `clap`) | — | **`6 / 6 OK`** | — |
+| `dep_warnings` surfaced explicitly | swallowed | **`2`** (`typenum` JSON depth `>256` on `sha2`/`digest`) | honest |
+
+Top callable crates (all `slime check` + `cargo +nightly check --offline` OK, `0` stubs): `time` (`309`), `clap` (`176`, deps `anstyle`, `clap_builder`), `chrono` (`175`), `regex-syntax` (`168`), `reqwest` (`92`, deps `form_urlencoded`, `http`, `url`), `memchr` (`77`), `aho-corasick` (`72`), `proc-macro2` (`59`), `hyper` (`49`), `uuid` (`42`), `regex` (`41` + `4` iter), `http` (`41`), `tracing` (`37`), `bytes` (`30`), `futures` (`19`, 7 deps), `url` (`18`), `base64` (`15`), `libc` (`15`), `rayon` (`14`), `serde_json` (`14`), `rand` (`12` + `2` iter, dep `rand_core`). `serde@1.0.230` resolves `serde_core` cleanly (`warns=0`, `2` drop shims, `0` fake traits).

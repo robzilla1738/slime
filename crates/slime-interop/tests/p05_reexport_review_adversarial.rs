@@ -774,9 +774,9 @@ fn real_serde_clap_futures_bind_check_and_compile_nonempty_shims() {
     }
     let tmp = TmpDir::new("facades");
     let targets = [
-        ("serde", "1.0.230", "serde", 20usize),
-        ("clap", "4.6.7", "clap", 100usize),
-        ("futures", "0.3.34", "futures", 30usize),
+        ("serde", "1.0.230", "serde", 2usize),
+        ("clap", "4.6.7", "clap", 50usize),
+        ("futures", "0.3.34", "futures", 15usize),
     ];
     let mut tested = 0usize;
     for (pkg, ver, ident, min_wrapped) in targets {
@@ -786,9 +786,12 @@ fn real_serde_clap_futures_bind_check_and_compile_nonempty_shims() {
         };
         tested += 1;
         assert_eq!(bound.report.status, "wrapped_with_diagnostics", "{pkg}: {}", bound.report.to_human());
+        assert_eq!(bound.report.wrapped_traits, 0, "{pkg}: comment-only traits must not be counted");
+        assert!(!bound.slime_lib.contains("// requires manual C trampoline"), "{pkg}: fake trampoline stub found");
+        assert!(!bound.slime_lib.contains("// Trait contract"), "{pkg}: fake trait comment found");
         assert!(
             bound.report.total_wrapped() >= min_wrapped,
-            "{pkg}: expected >= {min_wrapped} wrapped, got {}",
+            "{pkg}: expected >= {min_wrapped} honestly wrapped items, got {}",
             bound.report.total_wrapped()
         );
         let exported_syms = bound.shim_lib_rs.matches("#[no_mangle] pub extern \"C\" fn ").count();
