@@ -1,0 +1,1 @@
+{"schema_version":1,"dry_run":true,"breaking":false,"changes":0,"status":"no baseline provided","trust_card":{"schema_version":1,"name":"helper_pkg","version":"1.0.0","trusted":false,"direct_capabilities":[],"transitive_capabilities":[],"trusted_modules":[],"extern_c_symbols":0,"links":[],"forall_test_count":0,"source_bytes":26,"mir_instructions":0}}

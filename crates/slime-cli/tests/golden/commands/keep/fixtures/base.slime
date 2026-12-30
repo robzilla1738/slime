@@ -1,0 +1,2 @@
+fn debit(n:u32) -> u32 { n - 1u32 }
+pub fn main() -> u32 { debit(0u32) }

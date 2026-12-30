@@ -1,0 +1,1 @@
+slime fmt <file|dir|slime.toml> [--check] [--json]   Format file or package canonically (or verify)

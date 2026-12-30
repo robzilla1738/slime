@@ -1,0 +1,1 @@
+slime mcp                                            Run zero-dep stdio MCP server (JSON-RPC 2.0)

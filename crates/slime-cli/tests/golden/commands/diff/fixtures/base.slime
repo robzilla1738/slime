@@ -1,0 +1,4 @@
+pub struct Counter { value: u64 }
+pub fn start() -> Counter { Counter { value: 1u64 } }
+pub fn add(mut c: Counter, n: u64) { c.value += n }
+pub fn clear(mut c: Counter) { c.value = 0u64 }

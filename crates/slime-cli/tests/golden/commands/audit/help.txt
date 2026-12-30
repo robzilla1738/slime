@@ -1,0 +1,1 @@
+slime audit [<file|pkg>] [--json]                    Audit `trusted` FFI packages and replay fidelity

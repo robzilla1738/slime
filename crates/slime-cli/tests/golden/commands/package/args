@@ -1,0 +1,15 @@
+package
+fake.sh
+--format
+appdir
+--binary
+fake.sh
+--out
+.
+--name
+demo
+--version
+1.0.0
+--triple
+x86_64-unknown-linux-gnu
+--json

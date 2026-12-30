@@ -2,11 +2,14 @@
 lock_version = 1
 toolchain = "slime-0.0.10"
 targets = ["native", "web"]
+interface_version = 1
+type_projection_version = 1
 
 [[package]]
 name = "notes"
 version = "0.1.0"
-source = "path:notes"
+source = "sha256:e8bcfcd3f6747755a95aba5c40cb73afa8649f573d023a454a79f08658abc1ab"
 sha256 = "e8bcfcd3f6747755a95aba5c40cb73afa8649f573d023a454a79f08658abc1ab"
 dependencies = []
 capabilities = ["Desktop", "Process", "Stdio"]
+origin = "path"

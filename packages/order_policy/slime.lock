@@ -2,10 +2,13 @@
 lock_version = 1
 toolchain = "slime-0.0.10"
 targets = ["native", "web"]
+interface_version = 1
+type_projection_version = 1
 
 [[package]]
 name = "order_policy"
 version = "0.1.0"
-source = "path:order_policy"
+source = "sha256:e8f662facfac62dd09dd27e733eb134b4c5f116a0a08301b4eeba8a3e6c03974"
 sha256 = "e8f662facfac62dd09dd27e733eb134b4c5f116a0a08301b4eeba8a3e6c03974"
 dependencies = []
+origin = "path"

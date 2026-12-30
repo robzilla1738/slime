@@ -61,12 +61,12 @@ pub struct AddResult {
 }
 
 #[derive(Clone, Debug)]
-struct IndexEntry {
-    version: String,
-    path: String,
-    sha256: String,
-    ed25519_pubkey: String,
-    ed25519_sig: String,
+pub(crate) struct IndexEntry {
+    pub(crate) version: String,
+    pub(crate) path: String,
+    pub(crate) sha256: String,
+    pub(crate) ed25519_pubkey: String,
+    pub(crate) ed25519_sig: String,
 }
 
 /// Installs a pinned Git or signed static-registry package into `client/.slime/vendor/`,
@@ -81,6 +81,13 @@ pub fn add_package(
         .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
     Manifest::parse(&orig_manifest)?;
 
+    let lock_path = client.join("slime.lock");
+    let prior_lock: Option<Lockfile> = if lock_path.is_file() {
+        Lockfile::load(&lock_path).ok()
+    } else {
+        None
+    };
+    let mut registry_pin = None;
     let (pkg_name, pkg_ver, git_rev, vendor_dir, sha256, pubkey, sig, dep_toml) = match request {
         AddRequest::Git {
             url,
@@ -93,25 +100,37 @@ pub fn add_package(
             name,
             version,
             trusted_pubkey_hex,
-        } => install_from_registry(client, registry, name, version, trusted_pubkey_hex.as_deref(), None)?,
+        } => {
+            crate::registry::validate_registry_name(name)?;
+            let prior_pin = prior_lock
+                .as_ref()
+                .and_then(|lf| lf.packages.iter().find(|p| p.name == *name));
+            let (tuple, pin) = install_from_registry(
+                client,
+                registry,
+                name,
+                version,
+                trusted_pubkey_hex.as_deref(),
+                None,
+                prior_pin,
+            )?;
+            registry_pin = pin;
+            tuple
+        }
     };
 
     let updated_manifest = upsert_dependency_toml(&orig_manifest, &pkg_name, &dep_toml)?;
     Manifest::parse(&updated_manifest)?;
 
-    let lock_path = client.join("slime.lock");
-    let prior_sigs: BTreeMap<String, (String, String)> = if lock_path.is_file() {
-        Lockfile::load(&lock_path)
-            .map(|lf| {
-                lf.packages
-                    .into_iter()
-                    .filter_map(|p| Some((p.name, (p.ed25519_pubkey?, p.ed25519_sig?))))
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        BTreeMap::new()
-    };
+    let prior_pins: BTreeMap<String, crate::LockedPackage> = prior_lock
+        .as_ref()
+        .map(|lf| {
+            lf.packages
+                .iter()
+                .map(|p| (p.name.clone(), p.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
 
     fs::write(&manifest_path, &updated_manifest)
         .map_err(|e| format!("failed to write {}: {e}", manifest_path.display()))?;
@@ -125,9 +144,19 @@ pub fn add_package(
                         entry.ed25519_pubkey = Some(pk.clone());
                         entry.ed25519_sig = Some(s.clone());
                     }
-                } else if let Some((pk, s)) = prior_sigs.get(&entry.name) {
-                    entry.ed25519_pubkey = Some(pk.clone());
-                    entry.ed25519_sig = Some(s.clone());
+                    if let Some(pin) = &registry_pin {
+                        entry.registry_log_seq = Some(pin.seq);
+                        entry.registry_log_hash = Some(pin.hash.clone());
+                        entry.registry_log_pubkey = Some(pin.log_pubkey.clone());
+                    }
+                } else if let Some(prior) = prior_pins.get(&entry.name) {
+                    if let (Some(pk), Some(s)) = (&prior.ed25519_pubkey, &prior.ed25519_sig) {
+                        entry.ed25519_pubkey = Some(pk.clone());
+                        entry.ed25519_sig = Some(s.clone());
+                    }
+                    entry.registry_log_seq = prior.registry_log_seq;
+                    entry.registry_log_hash = prior.registry_log_hash.clone();
+                    entry.registry_log_pubkey = prior.registry_log_pubkey.clone();
                 }
             }
             if let Err(err) = lockfile.save(&lock_path) {
@@ -301,21 +330,43 @@ pub fn yank_registry_version(registry: &Path, name: &str, version: &semver::Vers
     }
 }
 
-/// Rehydrate an exact signed dependency from a local registry. Never change
-/// the client's dependency declarations, grants or lockfile.
+/// Rehydrate a signed dependency (exact pin or version range) from a local
+/// registry. Never change the client's dependency declarations, grants or lockfile.
 pub fn restore_registry_package(client: &Path, name: &str) -> Result<PathBuf, String> {
     let manifest = Manifest::load(&client.join("slime.toml"))?;
-    let Some(crate::DepSource::Registry { registry, version }) =
-        manifest.dependencies.get(name).map(|dep| &dep.source)
-    else {
-        return Err(format!("expected direct registry dependency `{name}` in slime.toml"));
+    let (registry, version) = match manifest.dependencies.get(name).map(|dep| &dep.source) {
+        Some(crate::DepSource::Registry { registry, version }) => {
+            (registry.clone(), version.clone())
+        }
+        Some(crate::DepSource::RegistryRange { registry, req }) => {
+            let lock = Lockfile::load(&client.join("slime.lock"))?;
+            let pin = lock.packages.iter().find(|p| p.name == name)
+                .ok_or_else(|| format!("missing signed lock entry for `{name}`"))?;
+            let version: semver::Version = pin.version.parse().map_err(|e| {
+                format!("locked version for `{name}` is not valid semver: {e}")
+            })?;
+            if !req.matches(&version) {
+                return Err(format!(
+                    "signed lock version `{version}` for `{name}` does not satisfy manifest range `{req}`"
+                ));
+            }
+            (registry.clone(), version)
+        }
+        _ => {
+            return Err(format!("expected direct registry dependency `{name}` in slime.toml"));
+        }
     };
     let lock = Lockfile::load(&client.join("slime.lock"))?;
     let pin = lock.packages.iter().find(|p| p.name == name)
         .ok_or_else(|| format!("missing signed lock entry for `{name}`"))?;
     let registry = client.join(registry);
-    let (_, _, _, vendor, ..) = install_from_registry(client, &registry, name, version, None, Some(pin))?;
-    Ok(vendor)
+    let index_file = registry.join("index").join(format!("{name}.json"));
+    if index_file.is_file() {
+        let ((_, _, _, vendor, ..), _) =
+            install_from_registry(client, &registry, name, &version, None, Some(pin), Some(pin))?;
+        return Ok(vendor);
+    }
+    crate::vendor::restore_package_from_store(client, pin)
 }
 
 #[allow(clippy::type_complexity)]
@@ -326,11 +377,20 @@ fn install_from_registry(
     version: &semver::Version,
     trusted_pubkey_hex: Option<&str>,
     locked: Option<&crate::LockedPackage>,
-) -> Result<(String, String, Option<String>, PathBuf, String, Option<String>, Option<String>, String), String> {
+    prior: Option<&crate::LockedPackage>,
+) -> Result<
+    (
+        (String, String, Option<String>, PathBuf, String, Option<String>, Option<String>, String),
+        Option<crate::registry::RegistryPin>,
+    ),
+    String,
+> {
+    crate::registry::validate_registry_name(name)?;
     let entry = registry_entry(registry, name, version)?;
     let ver_str = version.to_string();
     if let Some(pin) = locked {
-        if pin.version != ver_str || pin.source != format!("path:{ver_str}")
+        if pin.version != ver_str
+            || pin.source != format!("sha256:{}", entry.sha256.to_ascii_lowercase())
             || pin.git_rev.is_some() || pin.sha256 != entry.sha256.to_ascii_lowercase()
             || pin.ed25519_pubkey.as_deref() != Some(&entry.ed25519_pubkey.to_ascii_lowercase())
             || pin.ed25519_sig.as_deref() != Some(&entry.ed25519_sig.to_ascii_lowercase())
@@ -346,6 +406,8 @@ fn install_from_registry(
             Err(e) => return Err(format!("cannot read yank status for `{name}@{version}`: {e}")),
         }
     }
+    let registry_pin =
+        crate::registry::verify_registry_entry(registry, name, &ver_str, &entry.path, prior)?;
     let rel = Path::new(&entry.path);
     if rel.is_absolute()
         || rel.components().any(|c| {
@@ -401,14 +463,17 @@ fn install_from_registry(
         escape_toml(&reg_str)
     );
     Ok((
-        name.to_owned(),
-        ver_str,
-        None,
-        vendor_dir,
-        digest,
-        Some(entry.ed25519_pubkey.to_ascii_lowercase()),
-        Some(entry.ed25519_sig.to_ascii_lowercase()),
-        dep_toml,
+        (
+            name.to_owned(),
+            ver_str,
+            None,
+            vendor_dir,
+            digest,
+            Some(entry.ed25519_pubkey.to_ascii_lowercase()),
+            Some(entry.ed25519_sig.to_ascii_lowercase()),
+            dep_toml,
+        ),
+        registry_pin,
     ))
 }
 
@@ -484,7 +549,7 @@ enum JsonVal {
     Other,
 }
 
-fn parse_index_json(input: &str) -> Result<Vec<IndexEntry>, String> {
+pub(crate) fn parse_index_json(input: &str) -> Result<Vec<IndexEntry>, String> {
     let mut cur = input;
     let root = parse_json_val(&mut cur)?;
     cur = cur.trim_start();
