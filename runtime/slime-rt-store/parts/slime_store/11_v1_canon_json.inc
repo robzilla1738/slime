@@ -67,26 +67,38 @@ static int parse_hex4(jparser_t *p, uint32_t *out_val) {
     return 0;
 }
 
+static const char j_esc_raw[] = "\"\\\b\f\n\r\t";
+static const char j_esc_sym[] = "\"\\bfnrt";
+
 static bool write_canon_str(byte_buf_t *out, const uint8_t *s, size_t len) {
     if (!buf_push_u8(out, '"')) return false;
     static const char hex[] = "0123456789abcdef";
     for (size_t i = 0u; i < len; ++i) {
         uint8_t c = s[i];
-        if (c == '"') { if (!buf_push(out, "\\\"", 2u)) return false; }
-        else if (c == '\\') { if (!buf_push(out, "\\\\", 2u)) return false; }
-        else if (c == '\b') { if (!buf_push(out, "\\b", 2u)) return false; }
-        else if (c == '\f') { if (!buf_push(out, "\\f", 2u)) return false; }
-        else if (c == '\n') { if (!buf_push(out, "\\n", 2u)) return false; }
-        else if (c == '\r') { if (!buf_push(out, "\\r", 2u)) return false; }
-        else if (c == '\t') { if (!buf_push(out, "\\t", 2u)) return false; }
-        else if (c < 0x20u) {
-            char esc[6] = { '\\', 'u', '0', '0', hex[(c >> 4) & 0xf], hex[c & 0xf] };
-            if (!buf_push(out, esc, 6u)) return false;
-        } else {
-            if (!buf_push_u8(out, c)) return false;
+        const char *m = (c != '\0') ? strchr(j_esc_raw, (int)c) : NULL;
+        if (m) {
+            char esc[2] = { '\\', j_esc_sym[m - j_esc_raw] };
+            if (!buf_push(out, esc, 2u)) return false;
+        } else if (c < 0x20u) {
+            char uesc[6] = { '\\', 'u', '0', '0', hex[(c >> 4) & 0xf], hex[c & 0xf] };
+            if (!buf_push(out, uesc, 6u)) return false;
+        } else if (!buf_push_u8(out, c)) {
+            return false;
         }
     }
     return buf_push_u8(out, '"');
+}
+
+static bool jparse_digits(jparser_t *p, bool require_one) {
+    size_t start = p->pos;
+    while (p->pos < p->len && p->src[p->pos] >= '0' && p->src[p->pos] <= '9') p->pos++;
+    return !require_one || p->pos > start;
+}
+
+static int jparse_literal(jparser_t *p, byte_buf_t *out, const char *lit, size_t n) {
+    if (p->pos + n > p->len || memcmp(p->src + p->pos, lit, n) != 0) return SLIME_DB_ERR_INVALID_SQL;
+    p->pos += n;
+    return buf_push(out, lit, n) ? SLIME_DB_OK : SLIME_DB_ERR_OTHER;
 }
 
 static int jparse_string_decoded(jparser_t *p, byte_buf_t *decoded) {
@@ -99,13 +111,10 @@ static int jparse_string_decoded(jparser_t *p, byte_buf_t *decoded) {
         if (c == '\\') {
             if (p->pos >= p->len) return SLIME_DB_ERR_INVALID_SQL;
             char e = p->src[p->pos++];
+            const char *m = (e != '\0') ? strchr(j_esc_sym, (int)e) : NULL;
             uint8_t ch;
-            if (e == '"' || e == '\\' || e == '/') ch = (uint8_t)e;
-            else if (e == 'b') ch = '\b';
-            else if (e == 'f') ch = '\f';
-            else if (e == 'n') ch = '\n';
-            else if (e == 'r') ch = '\r';
-            else if (e == 't') ch = '\t';
+            if (m) ch = (uint8_t)j_esc_raw[m - j_esc_sym];
+            else if (e == '/') ch = '/';
             else if (e == 'u') {
                 uint32_t hi = 0u;
                 if (parse_hex4(p, &hi) != 0) return SLIME_DB_ERR_INVALID_SQL;
@@ -254,18 +263,9 @@ static int jparse_value(jparser_t *p, byte_buf_t *out) {
         p->depth--;
         return buf_push_u8(out, ']') ? SLIME_DB_OK : SLIME_DB_ERR_OTHER;
     }
-    if (c == 't' && p->pos + 4u <= p->len && memcmp(p->src + p->pos, "true", 4u) == 0) {
-        p->pos += 4u;
-        return buf_push(out, "true", 4u) ? SLIME_DB_OK : SLIME_DB_ERR_OTHER;
-    }
-    if (c == 'f' && p->pos + 5u <= p->len && memcmp(p->src + p->pos, "false", 5u) == 0) {
-        p->pos += 5u;
-        return buf_push(out, "false", 5u) ? SLIME_DB_OK : SLIME_DB_ERR_OTHER;
-    }
-    if (c == 'n' && p->pos + 4u <= p->len && memcmp(p->src + p->pos, "null", 4u) == 0) {
-        p->pos += 4u;
-        return buf_push(out, "null", 4u) ? SLIME_DB_OK : SLIME_DB_ERR_OTHER;
-    }
+    if (c == 't') return jparse_literal(p, out, "true", 4u);
+    if (c == 'f') return jparse_literal(p, out, "false", 5u);
+    if (c == 'n') return jparse_literal(p, out, "null", 4u);
     if (c == '-' || (c >= '0' && c <= '9')) {
         size_t start = p->pos;
         if (p->src[p->pos] == '-') p->pos++;
@@ -276,24 +276,18 @@ static int jparse_value(jparser_t *p, byte_buf_t *out) {
                 return SLIME_DB_ERR_INVALID_SQL; /* leading zero */
             }
         } else if (p->src[p->pos] >= '1' && p->src[p->pos] <= '9') {
-            while (p->pos < p->len && p->src[p->pos] >= '0' && p->src[p->pos] <= '9') p->pos++;
+            jparse_digits(p, false);
         } else {
             return SLIME_DB_ERR_INVALID_SQL;
         }
         if (p->pos < p->len && p->src[p->pos] == '.') {
             p->pos++;
-            if (p->pos >= p->len || p->src[p->pos] < '0' || p->src[p->pos] > '9') {
-                return SLIME_DB_ERR_INVALID_SQL;
-            }
-            while (p->pos < p->len && p->src[p->pos] >= '0' && p->src[p->pos] <= '9') p->pos++;
+            if (!jparse_digits(p, true)) return SLIME_DB_ERR_INVALID_SQL;
         }
         if (p->pos < p->len && (p->src[p->pos] == 'e' || p->src[p->pos] == 'E')) {
             p->pos++;
             if (p->pos < p->len && (p->src[p->pos] == '+' || p->src[p->pos] == '-')) p->pos++;
-            if (p->pos >= p->len || p->src[p->pos] < '0' || p->src[p->pos] > '9') {
-                return SLIME_DB_ERR_INVALID_SQL;
-            }
-            while (p->pos < p->len && p->src[p->pos] >= '0' && p->src[p->pos] <= '9') p->pos++;
+            if (!jparse_digits(p, true)) return SLIME_DB_ERR_INVALID_SQL;
         }
         return buf_push(out, p->src + start, p->pos - start) ? SLIME_DB_OK : SLIME_DB_ERR_OTHER;
     }

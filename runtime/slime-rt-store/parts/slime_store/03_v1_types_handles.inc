@@ -232,22 +232,36 @@ static void sleep_ns(uint64_t ns) {
     nanosleep(&req, NULL);
 }
 
-static slime_store_handle_t pack_handle(uint32_t gen, uint32_t slot) {
-    return ((uint64_t)gen << 32) | (uint64_t)slot;
-}
-
-static uint32_t handle_slot(slime_store_handle_t h) {
-    return (uint32_t)(h & 0xffffffffULL);
-}
-
-static uint32_t handle_gen(slime_store_handle_t h) {
-    return (uint32_t)(h >> 32);
-}
+static uint32_t handle_slot(slime_store_handle_t h) { return (uint32_t)(h & 0xffffffffULL); }
+static uint32_t handle_gen(slime_store_handle_t h) { return (uint32_t)(h >> 32); }
 
 static int stale_err_for_kind(uint8_t kind) {
     if (kind == HK_STMT) return SLIME_DB_ERR_FINALIZED_HANDLE;
     if (kind == HK_TX) return SLIME_DB_ERR_TX_ALREADY_CLOSED;
     return SLIME_DB_ERR_STALE_HANDLE;
+}
+
+static int handle_lookup_locked(slime_store_handle_t h, handle_kind_t expected, handle_slot_t **out_slot) {
+    uint32_t slot = handle_slot(h);
+    uint32_t gen = handle_gen(h);
+    if (h == SLIME_STORE_HANDLE_INVALID || slot == 0u || gen == 0u || slot >= g_slot_cap) {
+        return stale_err_for_kind((uint8_t)expected);
+    }
+    handle_slot_t *e = &g_slots[slot];
+    if (e->kind != (uint8_t)expected || e->gen != gen || e->closing || !e->ptr) {
+        uint8_t lk = e->kind != HK_NONE ? e->kind : e->last_kind;
+        return stale_err_for_kind(lk != HK_NONE ? lk : (uint8_t)expected);
+    }
+    *out_slot = e;
+    return SLIME_DB_OK;
+}
+
+static void handle_release_locked(slime_store_handle_t h) {
+    uint32_t slot = handle_slot(h);
+    if (slot > 0u && slot < g_slot_cap && g_slots[slot].in_flight > 0u) {
+        g_slots[slot].in_flight -= 1u;
+        if (g_slots[slot].closing && g_slots[slot].in_flight == 0u) pthread_cond_broadcast(&g_handles_cond);
+    }
 }
 
 static int handle_alloc(handle_kind_t kind, void *ptr, slime_store_handle_t *out_h) {
@@ -276,90 +290,55 @@ static int handle_alloc(handle_kind_t kind, void *ptr, slime_store_handle_t *out
             return SLIME_DB_ERR_OTHER;
         }
         uint32_t start = g_slot_cap == 0u ? 1u : g_slot_cap;
-        memset(grown + start, 0, (size_t)(new_cap - start) * sizeof(handle_slot_t));
-        if (g_slot_cap == 0u) {
-            memset(grown, 0, sizeof(handle_slot_t));
-        }
-        for (uint32_t i = start; i < new_cap; ++i) {
-            grown[i].gen = 1u;
-        }
+        memset(grown + g_slot_cap, 0, (size_t)(new_cap - g_slot_cap) * sizeof(handle_slot_t));
+        for (uint32_t i = start; i < new_cap; ++i) grown[i].gen = 1u;
         g_slots = grown;
         g_slot_cap = new_cap;
         chosen = start;
     }
-    if (g_slots[chosen].gen == 0u) {
-        g_slots[chosen].gen = 1u;
-    }
-    g_slots[chosen].ptr = ptr;
-    g_slots[chosen].kind = (uint8_t)kind;
-    g_slots[chosen].last_kind = (uint8_t)kind;
-    g_slots[chosen].in_flight = 0u;
-    g_slots[chosen].closing = false;
-    *out_h = pack_handle(g_slots[chosen].gen, chosen);
+    handle_slot_t *e = &g_slots[chosen];
+    if (e->gen == 0u) e->gen = 1u;
+    e->ptr = ptr;
+    e->kind = (uint8_t)kind;
+    e->last_kind = (uint8_t)kind;
+    e->in_flight = 0u;
+    e->closing = false;
+    *out_h = ((uint64_t)e->gen << 32) | (uint64_t)chosen;
     pthread_mutex_unlock(&g_handles_mu);
     return SLIME_DB_OK;
 }
 
 static int handle_acquire(slime_store_handle_t h, handle_kind_t expected, void **out_ptr) {
-    uint32_t slot = handle_slot(h);
-    uint32_t gen = handle_gen(h);
-    if (h == SLIME_STORE_HANDLE_INVALID || slot == 0u || gen == 0u) {
-        return stale_err_for_kind((uint8_t)expected);
-    }
     pthread_mutex_lock(&g_handles_mu);
-    if (slot >= g_slot_cap) {
-        pthread_mutex_unlock(&g_handles_mu);
-        return stale_err_for_kind((uint8_t)expected);
+    handle_slot_t *e = NULL;
+    int rc = handle_lookup_locked(h, expected, &e);
+    if (rc == SLIME_DB_OK) {
+        e->in_flight += 1u;
+        *out_ptr = e->ptr;
     }
-    handle_slot_t *e = &g_slots[slot];
-    if (e->kind != (uint8_t)expected || e->gen != gen || e->closing || !e->ptr) {
-        uint8_t lk = e->kind != HK_NONE ? e->kind : e->last_kind;
-        pthread_mutex_unlock(&g_handles_mu);
-        return stale_err_for_kind(lk != HK_NONE ? lk : (uint8_t)expected);
-    }
-    e->in_flight += 1u;
-    *out_ptr = e->ptr;
     pthread_mutex_unlock(&g_handles_mu);
-    return SLIME_DB_OK;
+    return rc;
 }
 
 static void handle_release(slime_store_handle_t h) {
-    uint32_t slot = handle_slot(h);
     pthread_mutex_lock(&g_handles_mu);
-    if (slot > 0u && slot < g_slot_cap && g_slots[slot].in_flight > 0u) {
-        g_slots[slot].in_flight -= 1u;
-        if (g_slots[slot].closing && g_slots[slot].in_flight == 0u) {
-            pthread_cond_broadcast(&g_handles_cond);
-        }
-    }
+    handle_release_locked(h);
     pthread_mutex_unlock(&g_handles_mu);
 }
 
 static int handle_begin_close(slime_store_handle_t h, handle_kind_t expected, void **out_ptr) {
-    uint32_t slot = handle_slot(h);
-    uint32_t gen = handle_gen(h);
-    if (h == SLIME_STORE_HANDLE_INVALID || slot == 0u || gen == 0u) {
-        return stale_err_for_kind((uint8_t)expected);
-    }
     pthread_mutex_lock(&g_handles_mu);
-    if (slot >= g_slot_cap) {
-        pthread_mutex_unlock(&g_handles_mu);
-        return stale_err_for_kind((uint8_t)expected);
+    handle_slot_t *e = NULL;
+    int rc = handle_lookup_locked(h, expected, &e);
+    if (rc == SLIME_DB_OK) {
+        uint32_t slot = handle_slot(h);
+        e->closing = true;
+        void *ptr = e->ptr;
+        while (g_slots[slot].in_flight > 0u) pthread_cond_wait(&g_handles_cond, &g_handles_mu);
+        *out_ptr = ptr;
     }
-    handle_slot_t *e = &g_slots[slot];
-    if (e->kind != (uint8_t)expected || e->gen != gen || e->closing || !e->ptr) {
-        uint8_t lk = e->kind != HK_NONE ? e->kind : e->last_kind;
-        pthread_mutex_unlock(&g_handles_mu);
-        return stale_err_for_kind(lk != HK_NONE ? lk : (uint8_t)expected);
-    }
-    e->closing = true;
-    void *ptr = e->ptr;
-    while (g_slots[slot].in_flight > 0u) {
-        pthread_cond_wait(&g_handles_cond, &g_handles_mu);
-    }
-    *out_ptr = ptr;
     pthread_mutex_unlock(&g_handles_mu);
-    return SLIME_DB_OK;
+    return rc;
 }
 
 /* Atomically pins the owning connection BEFORE marking a child stmt/tx closing.
@@ -371,44 +350,28 @@ static int handle_begin_close_child(
     slime_store_handle_t *out_conn_h,
     v1_conn_t **out_conn
 ) {
-    uint32_t cslot = handle_slot(child_h);
-    uint32_t cgen = handle_gen(child_h);
-    if (child_h == SLIME_STORE_HANDLE_INVALID || cslot == 0u || cgen == 0u) {
-        return stale_err_for_kind((uint8_t)expected);
-    }
     pthread_mutex_lock(&g_handles_mu);
-    if (cslot >= g_slot_cap) {
+    handle_slot_t *ce = NULL;
+    int rc = handle_lookup_locked(child_h, expected, &ce);
+    if (rc != SLIME_DB_OK) {
         pthread_mutex_unlock(&g_handles_mu);
-        return stale_err_for_kind((uint8_t)expected);
-    }
-    handle_slot_t *ce = &g_slots[cslot];
-    if (ce->kind != (uint8_t)expected || ce->gen != cgen || ce->closing || !ce->ptr) {
-        uint8_t lk = ce->kind != HK_NONE ? ce->kind : ce->last_kind;
-        pthread_mutex_unlock(&g_handles_mu);
-        return stale_err_for_kind(lk != HK_NONE ? lk : (uint8_t)expected);
+        return rc;
     }
     void *child_ptr = ce->ptr;
     slime_store_handle_t conn_h = expected == HK_STMT
         ? ((v1_stmt_t *)child_ptr)->conn_h
         : ((v1_tx_t *)child_ptr)->conn_h;
-    uint32_t pslot = handle_slot(conn_h);
-    uint32_t pgen = handle_gen(conn_h);
-    if (conn_h == SLIME_STORE_HANDLE_INVALID || pslot == 0u || pgen == 0u || pslot >= g_slot_cap) {
-        pthread_mutex_unlock(&g_handles_mu);
-        return SLIME_DB_ERR_STALE_HANDLE;
-    }
-    handle_slot_t *pe = &g_slots[pslot];
-    if (pe->kind != HK_CONN || pe->gen != pgen || pe->closing || !pe->ptr) {
+    handle_slot_t *pe = NULL;
+    if (handle_lookup_locked(conn_h, HK_CONN, &pe) != SLIME_DB_OK) {
         pthread_mutex_unlock(&g_handles_mu);
         return SLIME_DB_ERR_STALE_HANDLE;
     }
     /* Pin parent connection and claim child teardown in one critical section. */
+    uint32_t cslot = handle_slot(child_h);
     pe->in_flight += 1u;
     ce->closing = true;
     v1_conn_t *conn_ptr = (v1_conn_t *)pe->ptr;
-    while (g_slots[cslot].in_flight > 0u) {
-        pthread_cond_wait(&g_handles_cond, &g_handles_mu);
-    }
+    while (g_slots[cslot].in_flight > 0u) pthread_cond_wait(&g_handles_cond, &g_handles_mu);
     *out_child = child_ptr;
     *out_conn_h = conn_h;
     *out_conn = conn_ptr;
