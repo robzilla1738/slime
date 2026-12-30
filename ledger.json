@@ -643,6 +643,17 @@
     "docs/v0.1.0/evidence/orders/W05",
     "std/sim.slime"
    ]
+  },
+  "W06": {
+   "agent": "w06-builder",
+   "branch": "v0.1.0/work/W06-keep-secrets-out-of-recordings",
+   "since": "2026-12-30T18:51:11Z",
+   "until": "2026-12-31T06:51:11Z",
+   "writes": [
+    "crates/slime-replay/src/privacy",
+    "crates/slime-replay/tests/w06_recording_privacy.rs",
+    "docs/v0.1.0/evidence/orders/W06"
+   ]
   }
  },
  "held": {},
