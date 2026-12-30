@@ -385,6 +385,11 @@ pub struct FencingCheck {
     pub current_owner: u32,
 }
 
+@copy
+pub enum OwnershipError {
+    EpochExhausted,
+}
+
 impl OwnershipToken {
     @no_alloc
     pub fn mint(resource_id: u64, owner_node: u32, lease_until_ms: u64) -> OwnershipToken {
@@ -396,14 +401,17 @@ impl OwnershipToken {
         take self,
         new_owner: u32,
         next_lease_until_ms: u64,
-    ) -> OwnershipToken {
+    ) -> Result<OwnershipToken, OwnershipError> {
         let OwnershipToken { resource_id, epoch, owner_node: _, lease_until_ms: _ } = self
-        OwnershipToken {
+        if epoch == 18446744073709551615u64 {
+            return Err(.EpochExhausted)
+        }
+        Ok(OwnershipToken {
             resource_id,
-            epoch: epoch.saturating_add(1u64),
+            epoch: epoch + 1u64,
             owner_node: new_owner,
             lease_until_ms: next_lease_until_ms,
-        }
+        })
     }
 
     @no_alloc
@@ -638,10 +646,24 @@ test "linear ownership transfer, dedup window expiry, and stream monotonicity" {
     let tok = OwnershipToken.mint(7u64, 1u32, 500u64)
     assert tok.verify_fence(1u64, 1u32, 100u64)
     assert !tok.verify_fence(1u64, 2u32, 100u64)
-    let moved = tok.transfer_to(2u32, 900u64)
+    let moved = tok.transfer_to(2u32, 900u64)?
     assert moved.verify_fence(2u64, 2u32, 600u64)
     assert !moved.verify_fence(1u64, 1u32, 600u64)
     assert moved.release() == 2u64
+
+    let maxed = OwnershipToken {
+        resource_id: 8u64,
+        epoch: 18446744073709551615u64,
+        owner_node: 1u32,
+        lease_until_ms: 900u64,
+    }
+    match maxed.transfer_to(2u32, 1000u64) {
+        Err(.EpochExhausted) => { assert true },
+        Ok(t) => {
+            let _ = t.release()
+            assert false
+        },
+    }
 
     let mut dedup = DedupRing16.new(1000u64)
     dedup.record(11u64, 22u64, 100u64, 1u32, 1750i64)

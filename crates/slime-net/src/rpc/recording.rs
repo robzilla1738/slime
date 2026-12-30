@@ -13,6 +13,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::crypto::sha256;
+
 use super::protocol::{
     fnv1a_32, now_unix_ms, push_bytes, push_opt_string, Cursor, OwnershipLedger, OwnershipTransfer,
     RpcV2Error,
@@ -242,8 +244,8 @@ impl TraceCollector {
     /// Create a collector bound to `node_id` using the current OS process ID.
     pub fn new(node_id: u32) -> Self {
         let pid = std::process::id();
-        // Mix node_id and pid into span IDs so independent processes and restarts never collide.
-        let span_base = (u64::from(node_id) << 48) | ((u64::from(pid & 0xFFFF)) << 32) | 1;
+        // Mix node_id and full 22-bit Linux PID into span IDs so processes and restarts never collide.
+        let span_base = (u64::from(node_id) << 56) | (u64::from(pid & 0x00FF_FFFF) << 32) | 1;
         Self {
             node_id,
             process_id: pid,
@@ -541,9 +543,30 @@ pub fn verify_and_replay_offline(
         traces.insert(ev.trace_id);
     }
 
-    // 2. Check every non-root `parent_span_id` exists, shares `trace_id`, and forms a DAG.
+    // 2. Check every non-root `parent_span_id` exists, is consistent per `span_id`,
+    //    shares `trace_id`, and forms a DAG.
     let mut span_parent: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut child_recv_by_parent: BTreeSet<u64> = BTreeSet::new();
+    let mut client_recv_spans: BTreeSet<u64> = BTreeSet::new();
+    let mut server_send_digests_by_parent: BTreeMap<u64, BTreeSet<[u8; 32]>> = BTreeMap::new();
+    let mut handler_decision_spans: BTreeSet<u64> = BTreeSet::new();
+    let mut call_spans: BTreeSet<u64> = BTreeSet::new();
+    let mut error_spans: BTreeSet<u64> = BTreeSet::new();
     for ev in &recording.events {
+        match span_parent.get(&ev.span_id).copied() {
+            Some(prev) if prev != ev.parent_span_id => {
+                return ReplayVerdict::Inconclusive {
+                    reason: format!(
+                        "conflicting parent_span_id for span {}: {prev} vs {}",
+                        ev.span_id, ev.parent_span_id
+                    ),
+                };
+            }
+            None => {
+                span_parent.insert(ev.span_id, ev.parent_span_id);
+            }
+            _ => {}
+        }
         if ev.parent_span_id != 0 {
             let Some(&parent_trace) = span_trace.get(&ev.parent_span_id) else {
                 return ReplayVerdict::Inconclusive {
@@ -566,29 +589,96 @@ pub fn verify_and_replay_offline(
                     reason: format!("self-referential span cycle on {}", ev.span_id),
                 };
             }
-            span_parent.insert(ev.span_id, ev.parent_span_id);
+        }
+        match ev.kind {
+            TraceEventKind::ClientCall | TraceEventKind::ClientRetry => {
+                call_spans.insert(ev.span_id);
+            }
+            TraceEventKind::ServerRecv => {
+                if ev.parent_span_id != 0 {
+                    child_recv_by_parent.insert(ev.parent_span_id);
+                }
+            }
+            TraceEventKind::HandlerDecision => {
+                handler_decision_spans.insert(ev.span_id);
+            }
+            TraceEventKind::ServerSend => {
+                if ev.parent_span_id != 0 {
+                    server_send_digests_by_parent
+                        .entry(ev.parent_span_id)
+                        .or_default()
+                        .insert(ev.result_digest);
+                }
+            }
+            TraceEventKind::ClientRecv => {
+                client_recv_spans.insert(ev.span_id);
+            }
+            TraceEventKind::Error => {
+                error_spans.insert(ev.span_id);
+            }
+            _ => {}
         }
     }
-    if has_span_cycle(&span_parent) {
+    let non_root_parents: BTreeMap<u64, u64> = span_parent
+        .iter()
+        .filter_map(|(&s, &p)| if p != 0 { Some((s, p)) } else { None })
+        .collect();
+    if has_span_cycle(&non_root_parents) {
         return ReplayVerdict::Inconclusive {
             reason: "causal cycle detected in span parent links".into(),
         };
     }
+    // Every outbound call that completed with ClientRecv (or wasn't terminated by Error)
+    // must have a matching downstream ServerRecv span so dropped leaf-node logs fail closed.
+    for &span in &call_spans {
+        let has_downstream = child_recv_by_parent.contains(&span);
+        if !has_downstream && (client_recv_spans.contains(&span) || !error_spans.contains(&span)) {
+            return ReplayVerdict::Inconclusive {
+                reason: format!("missing downstream ServerRecv for caller span {span}"),
+            };
+        }
+    }
 
-    // 3. Replay decisions and ownership transfers strictly in causal order.
+    // 3. Replay decisions, durability checks, reply-digest links, and ownership transfers.
     let mut ledger = OwnershipLedger::new();
     let mut committed_keys: BTreeMap<String, [u8; 32]> = BTreeMap::new();
-    let mut decisions_checked = 0usize;
     for (idx, ev) in recording.events.iter().enumerate() {
         match ev.kind {
             TraceEventKind::WalCommit => {
                 if let Some(key) = &ev.idempotency_key {
-                    committed_keys.insert(key.clone(), ev.result_digest);
+                    if let Some(prev) = committed_keys.get(key) {
+                        if prev != &ev.result_digest {
+                            return ReplayVerdict::Diverged {
+                                event_index: idx,
+                                expected: hex8(prev),
+                                observed: hex8(&ev.result_digest),
+                            };
+                        }
+                    } else {
+                        committed_keys.insert(key.clone(), ev.result_digest);
+                    }
+                    if ev.detail == "committed" && !handler_decision_spans.contains(&ev.span_id) {
+                        return ReplayVerdict::Inconclusive {
+                            reason: format!(
+                                "WalCommit for key `{key}` lacks HandlerDecision in span {}",
+                                ev.span_id
+                            ),
+                        };
+                    }
                 }
             }
             TraceEventKind::ServerSend => {
                 if let Some(key) = &ev.idempotency_key {
                     if ev.detail == "committed" || ev.detail == "replayed" {
+                        if ev.detail == "committed" && !handler_decision_spans.contains(&ev.span_id)
+                        {
+                            return ReplayVerdict::Inconclusive {
+                                reason: format!(
+                                    "ServerSend commit for key `{key}` lacks HandlerDecision in span {}",
+                                    ev.span_id
+                                ),
+                            };
+                        }
                         match committed_keys.get(key) {
                             Some(digest) if digest == &ev.result_digest => {}
                             Some(digest) => {
@@ -609,27 +699,58 @@ pub fn verify_and_replay_offline(
                     }
                 }
             }
-            TraceEventKind::OwnershipTransfer => {
-                if !ev.replay_input.is_empty() {
-                    let tx = match OwnershipTransfer::decode(&ev.replay_input) {
-                        Ok(tx) => tx,
-                        Err(e) => {
-                            return ReplayVerdict::Inconclusive {
-                                reason: format!("corrupt OwnershipTransfer replay payload: {e}"),
-                            };
-                        }
-                    };
-                    if let Err(e) = ledger.apply_transfer(&tx, ev.timestamp_ms.saturating_sub(1)) {
+            TraceEventKind::ClientRecv => {
+                match server_send_digests_by_parent.get(&ev.span_id) {
+                    Some(digests) if digests.contains(&ev.result_digest) => {}
+                    Some(_) => {
                         return ReplayVerdict::Diverged {
                             event_index: idx,
-                            expected: "valid ownership transfer".into(),
-                            observed: e.to_string(),
+                            expected: "matching ServerSend result_digest".into(),
+                            observed: hex8(&ev.result_digest),
+                        };
+                    }
+                    None => {
+                        return ReplayVerdict::Inconclusive {
+                            reason: format!(
+                                "ClientRecv on span {} lacks matching downstream ServerSend",
+                                ev.span_id
+                            ),
                         };
                     }
                 }
             }
+            TraceEventKind::OwnershipTransfer => {
+                if ev.replay_input.is_empty() {
+                    return ReplayVerdict::Inconclusive {
+                        reason: format!(
+                            "empty OwnershipTransfer replay_input at index {idx}"
+                        ),
+                    };
+                }
+                if sha256(&ev.replay_input) != ev.result_digest {
+                    return ReplayVerdict::Diverged {
+                        event_index: idx,
+                        expected: hex8(&sha256(&ev.replay_input)),
+                        observed: hex8(&ev.result_digest),
+                    };
+                }
+                let tx = match OwnershipTransfer::decode(&ev.replay_input) {
+                    Ok(tx) => tx,
+                    Err(e) => {
+                        return ReplayVerdict::Inconclusive {
+                            reason: format!("corrupt OwnershipTransfer replay payload: {e}"),
+                        };
+                    }
+                };
+                if let Err(e) = ledger.apply_transfer(&tx, ev.timestamp_ms.saturating_sub(1)) {
+                    return ReplayVerdict::Diverged {
+                        event_index: idx,
+                        expected: "valid ownership transfer".into(),
+                        observed: e.to_string(),
+                    };
+                }
+            }
             TraceEventKind::HandlerDecision => {
-                decisions_checked += 1;
                 let Some(observed) = oracle(ev) else {
                     return ReplayVerdict::Inconclusive {
                         reason: format!(
@@ -649,7 +770,6 @@ pub fn verify_and_replay_offline(
             _ => {}
         }
     }
-    let _ = decisions_checked;
     ReplayVerdict::ExactMatch {
         events_replayed: recording.events.len(),
         spans_verified: span_trace.len(),

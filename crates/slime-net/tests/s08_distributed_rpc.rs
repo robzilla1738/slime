@@ -1382,3 +1382,348 @@ fn ownership_transfer_double_spend_prevention_and_recording_tamper_checks() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn r2_regressions_all_eight_round1_review_defects() {
+    use slime_net::rpc::protocol::{read_frame, write_frame};
+    use slime_net::rpc::{FrameKind, RpcV2Request, RpcV2Response};
+    use std::net::TcpListener;
+
+    // 1. Linux EAGAIN / 50ms poll timeout must NOT abort a healthy 120ms RPC,
+    //    and ClientConfig::io_timeout MUST abort a stalled RPC before RPC deadline.
+    let dir = temp_dir("r2_defects");
+    let tc_w = TraceCollector::new(3);
+    let mut srv = RpcV2Server::new(SchemaVersion::new(2, 0)).with_trace_collector(tc_w.clone());
+    srv.register_unary(
+        "slow.op",
+        Arc::new(|_ctx, msg| {
+            let ms = msg.get_u64(TAG_DELAY_MS)?.unwrap_or(0);
+            thread::sleep(Duration::from_millis(ms));
+            Ok(HandlerOutput::plain(VersionedMessage::new(SchemaVersion::new(2, 0))))
+        }),
+    );
+    srv.register_stream(
+        "empty.stream",
+        Arc::new(|_ctx, _msg, _emit| Ok(())),
+    );
+    let mut tcp = TcpRpcServer::bind("127.0.0.1:0".parse().expect("addr"), Arc::new(srv)).expect("bind");
+    let slow_client = RpcV2Client::connect(
+        ProviderEndpoint::Remote(tcp.local_addr()),
+        ClientConfig {
+            retry_policy: RetryPolicy { max_attempts: 1, base_backoff_ms: 5, max_backoff_ms: 5 },
+            io_timeout: Duration::from_millis(1_000),
+            trace: None,
+        },
+    );
+    let mut m_ok = VersionedMessage::new(SchemaVersion::new(2, 0));
+    m_ok.set_u64(TAG_DELAY_MS, 120);
+    assert!(slow_client
+        .call(
+            "slow.op",
+            0,
+            IdempotencyClass::IdempotentRead,
+            None,
+            None,
+            Deadline::after(now_unix_ms(), 3_000),
+            &CancellationToken::new(),
+            TraceContext::root(0xD1, 1),
+            m_ok,
+        )
+        .expect("healthy 120ms RPC must succeed past 50ms poll")
+        .result
+        .is_ok());
+
+    let short_io_client = RpcV2Client::connect(
+        ProviderEndpoint::Remote(tcp.local_addr()),
+        ClientConfig {
+            retry_policy: RetryPolicy { max_attempts: 1, base_backoff_ms: 5, max_backoff_ms: 5 },
+            io_timeout: Duration::from_millis(150),
+            trace: None,
+        },
+    );
+    let mut m_stall = VersionedMessage::new(SchemaVersion::new(2, 0));
+    m_stall.set_u64(TAG_DELAY_MS, 450);
+    let t0 = Instant::now();
+    let io_err = short_io_client
+        .call(
+            "slow.op",
+            0,
+            IdempotencyClass::IdempotentRead,
+            None,
+            None,
+            Deadline::after(now_unix_ms(), 5_000),
+            &CancellationToken::new(),
+            TraceContext::root(0xD2, 1),
+            m_stall,
+        )
+        .expect_err("io_timeout must fire before 5s RPC deadline");
+    assert!(
+        matches!(
+            &io_err,
+            RpcV2Error::RetryExhausted { attempts: 1, last_error }
+                if matches!(last_error.as_ref(), RpcV2Error::LinkLost { .. })
+        ),
+        "got {io_err:?}"
+    );
+    assert!(t0.elapsed() < Duration::from_millis(400), "took {:?}", t0.elapsed());
+
+    // 8. Pre-cancelled empty stream returns Cancelled (not Ok(())).
+    let precancel = CancellationToken::new();
+    precancel.cancel();
+    let st_err = slow_client.call_stream(
+        "empty.stream",
+        0,
+        Deadline::after(now_unix_ms(), 2_000),
+        precancel,
+        TraceContext::root(0xD3, 1),
+        VersionedMessage::new(SchemaVersion::new(2, 0)),
+    );
+    assert_eq!(st_err, Err(RpcV2Error::Cancelled));
+    tcp.shutdown();
+
+    // 2. verify_and_replay_offline fails closed on all 6 Round 1 review attacks.
+    let tc_c = TraceCollector::new(1);
+    let tc_w2 = TraceCollector::new(3);
+    let w2 = build_worker_server(&dir.join("w2"), SchemaVersion::new(2, 0), 60_000, tc_w2.clone(), None, None);
+    let _ = run_order_workflow(ProviderEndpoint::Local(w2), tc_c.clone(), 0xD4);
+    let good = UnifiedRecording::merge(&[tc_c.snapshot(), tc_w2.snapshot()]);
+    assert!(matches!(
+        verify_and_replay_offline(&good, offline_order_oracle),
+        ReplayVerdict::ExactMatch { .. }
+    ));
+
+    // A: dropped downstream worker log.
+    let only_client = UnifiedRecording::merge(&[tc_c.snapshot()]);
+    assert!(matches!(
+        verify_and_replay_offline(&only_client, offline_order_oracle),
+        ReplayVerdict::Inconclusive { .. }
+    ));
+    // B: deleted HandlerDecision.
+    let mut no_dec = good.clone();
+    no_dec.events.retain(|e| e.kind != TraceEventKind::HandlerDecision);
+    assert!(matches!(
+        verify_and_replay_offline(&no_dec, offline_order_oracle),
+        ReplayVerdict::Inconclusive { .. }
+    ));
+    // C: empty OwnershipTransfer.replay_input.
+    let mut empty_own = good.clone();
+    empty_own.events.push(TraceEvent {
+        node_id: 3,
+        process_id: 99,
+        trace_id: 0xD4,
+        span_id: 9999,
+        parent_span_id: 0,
+        causal_seq: 9999,
+        timestamp_ms: now_unix_ms(),
+        kind: TraceEventKind::OwnershipTransfer,
+        method: "ownership.transfer".into(),
+        idempotency_key: None,
+        payload_sha256: [0u8; 32],
+        result_digest: sha256(&[]),
+        replay_input: Vec::new(),
+        detail: "empty".into(),
+    });
+    assert!(matches!(
+        verify_and_replay_offline(&empty_own, offline_order_oracle),
+        ReplayVerdict::Inconclusive { .. }
+    ));
+    // D: conflicting parent_span_id for same span_id.
+    let mut bad_parent = good.clone();
+    let target_span = good.events.iter().find(|e| e.kind == TraceEventKind::ServerRecv).expect("srv").span_id;
+    bad_parent.events.push(TraceEvent {
+        node_id: 3,
+        process_id: std::process::id(),
+        trace_id: 0xD4,
+        span_id: target_span,
+        parent_span_id: 777_777,
+        causal_seq: 8888,
+        timestamp_ms: now_unix_ms(),
+        kind: TraceEventKind::Error,
+        method: "worker.apply_order".into(),
+        idempotency_key: None,
+        payload_sha256: [0u8; 32],
+        result_digest: [0u8; 32],
+        replay_input: Vec::new(),
+        detail: "conflict".into(),
+    });
+    assert!(matches!(
+        verify_and_replay_offline(&bad_parent, offline_order_oracle),
+        ReplayVerdict::Inconclusive { .. }
+    ));
+    // E: conflicting duplicate WalCommit digest for same idempotency_key.
+    let mut dup_wal = good.clone();
+    let mut evil_wal = good.events.iter().find(|e| e.kind == TraceEventKind::WalCommit).expect("wal").clone();
+    evil_wal.causal_seq = 7777;
+    evil_wal.result_digest[0] ^= 0xAA;
+    dup_wal.events.push(evil_wal);
+    assert!(matches!(
+        verify_and_replay_offline(&dup_wal, offline_order_oracle),
+        ReplayVerdict::Diverged { .. }
+    ));
+    // F: tampered ClientRecv.result_digest mismatching ServerSend.
+    let mut bad_recv = good.clone();
+    bad_recv
+        .events
+        .iter_mut()
+        .find(|e| e.kind == TraceEventKind::ClientRecv)
+        .expect("recv")
+        .result_digest[0] ^= 0x55;
+    assert!(matches!(
+        verify_and_replay_offline(&bad_recv, offline_order_oracle),
+        ReplayVerdict::Diverged { .. }
+    ));
+
+    // 3. client_created_ms == 0 MUST hit compaction cutoff (Expired).
+    let store = IdempotencyStore::open(dir.join("cutoff"), 1, 16).expect("store");
+    let g = match store.begin("old-k", [1u8; 32], 100, 100).expect("begin") {
+        slime_net::rpc::DedupLookup::Execute(g) => g,
+        _ => panic!("expected Execute"),
+    };
+    store.commit(g, b"ok".to_vec(), 100).expect("commit");
+    assert_eq!(store.compact(200).expect("compact"), 1);
+    assert!(matches!(
+        store.begin("zero-ts", [2u8; 32], 0, 200).expect("begin zero"),
+        slime_net::rpc::DedupLookup::Expired
+    ));
+
+    // 4. Failed handler must NOT burn ownership epoch.
+    let mut ledger = OwnershipLedger::new();
+    let lease = now_unix_ms() + 30_000;
+    ledger.mint(88, 2, lease).expect("mint");
+    let w3 = build_worker_server(&dir.join("own_rb"), SchemaVersion::new(2, 0), 60_000, TraceCollector::new(3), None, Some(ledger));
+    let c3 = RpcV2Client::connect(ProviderEndpoint::Local(w3), ClientConfig::default());
+    let tx88 = OwnershipTransfer {
+        resource_id: 88,
+        epoch: 2,
+        from_node: 2,
+        to_node: 3,
+        lease_expires_ms: lease + 30_000,
+        payload: b"p".to_vec(),
+    };
+    let mut bad_csv = VersionedMessage::new(SchemaVersion::new(2, 0));
+    bad_csv.set_string(TAG_CSV, "not-valid-csv");
+    assert!(c3
+        .call(
+            "worker.apply_order",
+            FEATURE_OPT_OWNERSHIP,
+            IdempotencyClass::IdempotentWrite,
+            Some("rb-bad".into()),
+            Some(tx88.clone()),
+            Deadline::after(now_unix_ms(), 2_000),
+            &CancellationToken::new(),
+            TraceContext::root(0xD5, 1),
+            bad_csv,
+        )
+        .expect("resp")
+        .result
+        .is_err());
+    let mut good_csv = VersionedMessage::new(SchemaVersion::new(2, 0));
+    good_csv.set_string(TAG_CSV, "1,50");
+    assert!(c3
+        .call(
+            "worker.apply_order",
+            FEATURE_OPT_OWNERSHIP,
+            IdempotencyClass::IdempotentWrite,
+            Some("rb-good".into()),
+            Some(tx88),
+            Deadline::after(now_unix_ms(), 2_000),
+            &CancellationToken::new(),
+            TraceContext::root(0xD6, 1),
+            good_csv,
+        )
+        .expect("resp")
+        .result
+        .is_ok());
+
+    // 5. epoch = u64::MAX must reject overflow instead of saturating/repeating.
+    let max_snap_tx = OwnershipTransfer {
+        resource_id: 99,
+        epoch: u64::MAX,
+        from_node: 1,
+        to_node: 2,
+        lease_expires_ms: lease,
+        payload: Vec::new(),
+    };
+    let mut max_bytes = Vec::new();
+    max_bytes.extend_from_slice(&1u32.to_be_bytes());
+    max_bytes.extend_from_slice(&99u64.to_be_bytes());
+    max_bytes.extend_from_slice(&u64::MAX.to_be_bytes());
+    max_bytes.extend_from_slice(&1u32.to_be_bytes());
+    max_bytes.extend_from_slice(&lease.to_be_bytes());
+    let crc = {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in &max_bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3u64);
+        }
+        ((h >> 32) ^ h) as u32
+    };
+    let mut sown = b"SOWN".to_vec();
+    sown.extend_from_slice(&(max_bytes.len() as u32).to_be_bytes());
+    sown.extend_from_slice(&crc.to_be_bytes());
+    sown.extend_from_slice(&max_bytes);
+    let mut max_ledger = OwnershipLedger::decode(&sown).expect("decode u64::MAX ledger");
+    assert!(matches!(
+        max_ledger.apply_transfer(&max_snap_tx, now_unix_ms()),
+        Err(RpcV2Error::OwnershipFenced { .. })
+    ));
+
+    // 6. Client rejects spoofed Ok response with mismatched server_version.major or request_id=0.
+    for (spoof_id, spoof_major) in [(1u64, 9u16), (0u64, 2u16)] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind spoof");
+        let addr = listener.local_addr().expect("addr");
+        let th = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let (FrameKind::UnaryRequest, body) = read_frame(&mut sock).expect("read").expect("frame") else {
+                panic!("expected UnaryRequest");
+            };
+            let _ = RpcV2Request::decode_body(&body).expect("decode req");
+            let resp = RpcV2Response {
+                request_id: spoof_id,
+                server_version: SchemaVersion::new(spoof_major, 0),
+                replayed: false,
+                result: Ok(VersionedMessage::new(SchemaVersion::new(spoof_major, 0))),
+            };
+            write_frame(&mut sock, FrameKind::UnaryResponse, &resp.encode_body()).expect("write");
+        });
+        let spoof_cli = RpcV2Client::connect(
+            ProviderEndpoint::Remote(addr),
+            ClientConfig {
+                retry_policy: RetryPolicy { max_attempts: 1, base_backoff_ms: 5, max_backoff_ms: 5 },
+                io_timeout: Duration::from_millis(500),
+                trace: None,
+            },
+        );
+        let err = spoof_cli
+            .call(
+                "x",
+                0,
+                IdempotencyClass::IdempotentRead,
+                None,
+                None,
+                Deadline::after(now_unix_ms(), 2_000),
+                &CancellationToken::new(),
+                TraceContext::root(1, 1),
+                VersionedMessage::new(SchemaVersion::new(2, 0)),
+            )
+            .expect_err("must reject spoofed response");
+        assert!(
+            matches!(err, RpcV2Error::SchemaIncompatible { .. } | RpcV2Error::Protocol(_)),
+            "got {err:?}"
+        );
+        th.join().expect("join spoof");
+    }
+
+    // 7. Duplicate TLV tags rejected on decode.
+    let mut dup_tlv = Vec::new();
+    dup_tlv.extend_from_slice(&2u16.to_be_bytes());
+    dup_tlv.extend_from_slice(&0u16.to_be_bytes());
+    dup_tlv.extend_from_slice(&2u32.to_be_bytes());
+    for val in [b"legit", b"evil!"] {
+        dup_tlv.extend_from_slice(&1u16.to_be_bytes());
+        dup_tlv.extend_from_slice(&(val.len() as u32).to_be_bytes());
+        dup_tlv.extend_from_slice(val);
+    }
+    assert!(VersionedMessage::decode(&dup_tlv).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}

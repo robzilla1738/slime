@@ -9,15 +9,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::crypto::sha256;
 
 use super::protocol::{
-    check_schema_compat, decode_cancel_body, encode_cancel_body, now_unix_ms, push_bytes,
-    read_frame, write_frame, CancellationToken, Cursor, Deadline, FrameKind, IdempotencyClass,
-    LinkStage, OwnershipLedger, OwnershipTransfer, RpcV2Error, RpcV2Request, RpcV2Response,
-    SchemaVersion, StreamFrame, TraceContext, VersionedMessage, fnv1a_32,
+    check_schema_compat, decode_cancel_body, encode_cancel_body, fnv1a_32, now_unix_ms,
+    push_bytes, read_frame_poll, write_frame, CancellationToken, Cursor, Deadline, FrameKind,
+    FramePoll, IdempotencyClass, LinkStage, OwnershipLedger, OwnershipTransfer, RpcV2Error,
+    RpcV2Request, RpcV2Response, SchemaVersion, StreamFrame, TraceContext, VersionedMessage,
 };
 use super::recording::{TraceCollector, TraceEventKind};
 
@@ -172,10 +172,7 @@ impl IdempotencyStore {
             }
             return Ok(DedupLookup::Conflict);
         }
-        if guard.compacted_cutoff_ms > 0
-            && client_created_ms > 0
-            && client_created_ms < guard.compacted_cutoff_ms
-        {
+        if guard.compacted_cutoff_ms > 0 && client_created_ms < guard.compacted_cutoff_ms {
             return Ok(DedupLookup::Expired);
         }
         guard.pending.insert(key.to_owned());
@@ -201,14 +198,18 @@ impl IdempotencyStore {
             .inner
             .lock()
             .map_err(|_| RpcV2Error::Protocol("idempotency store mutex poisoned".into()))?;
-        inner
+        let start_len = inner.wal_file.stream_position().ok();
+        let write_res = inner
             .wal_file
             .write_all(&frame)
-            .map_err(|e| RpcV2Error::Protocol(format!("write dedup.wal: {e}")))?;
-        inner
-            .wal_file
-            .sync_all()
-            .map_err(|e| RpcV2Error::Protocol(format!("sync dedup.wal: {e}")))?;
+            .and_then(|()| inner.wal_file.sync_all());
+        if let Err(e) = write_res {
+            if let Some(len) = start_len {
+                let _ = inner.wal_file.set_len(len);
+                let _ = inner.wal_file.seek(SeekFrom::End(0));
+            }
+            return Err(RpcV2Error::Protocol(format!("write/sync dedup.wal: {e}")));
+        }
         inner.entries.insert(
             key.clone(),
             DedupEntry {
@@ -732,33 +733,103 @@ impl RpcV2Server {
             _ => None,
         };
 
+        // Validate ownership transfer without advancing epoch or persisting before handler & WAL commit succeed.
         if let (Some(tx), Some(ledger_arc)) = (&req.ownership, &self.ownership_ledger) {
-            let apply_res = ledger_arc
+            let check_res = ledger_arc
+                .lock()
+                .map_err(|_| RpcV2Error::Protocol("ownership ledger poisoned".into()))
+                .and_then(|ledger| ledger.validate_transfer(tx, now));
+            if let Err(e) = check_res {
+                return finish_err(e);
+            }
+        }
+
+        let ctx = CallContext {
+            trace: child_trace,
+            deadline,
+            cancel: cancel.clone(),
+            ownership: req.ownership.as_ref(),
+            idempotency_key: req.idempotency_key.as_deref(),
+        };
+        let out = match handler(&ctx, &req.message) {
+            Ok(out) => out,
+            Err(e) => return finish_err(e),
+        };
+        let encoded_msg = out.message.encode();
+        let resp_digest = sha256(&encoded_msg);
+
+        // Advance ownership in memory before WAL commit (rolling back if WAL commit fails),
+        // then persist the ownership snapshot atomically.
+        let applied_ownership = if let (Some(tx), Some(ledger_arc)) =
+            (&req.ownership, &self.ownership_ledger)
+        {
+            let res = ledger_arc
                 .lock()
                 .map_err(|_| RpcV2Error::Protocol("ownership ledger poisoned".into()))
                 .and_then(|mut ledger| {
-                    let rec = ledger.apply_transfer(tx, now)?;
-                    if let Some(path) = &self.ownership_snapshot_path {
+                    let prev = ledger.get(tx.resource_id);
+                    ledger.apply_transfer(tx, now_unix_ms())?;
+                    Ok(prev)
+                });
+            match res {
+                Ok(prev) => Some((tx, ledger_arc, prev)),
+                Err(e) => return finish_err(e),
+            }
+        } else {
+            None
+        };
+
+        if let (Some(store), Some(guard)) = (&self.dedup, dedup_guard) {
+            if let Err(e) = store.commit(guard, encoded_msg, now_unix_ms()) {
+                if let Some((tx, ledger_arc, prev)) = applied_ownership {
+                    if let Ok(mut ledger) = ledger_arc.lock() {
+                        ledger.restore_entry(tx.resource_id, prev);
+                    }
+                }
+                return finish_err(e);
+            }
+            if let Some(tc) = &self.trace {
+                tc.record(
+                    child_trace.trace_id,
+                    child_trace.span_id,
+                    child_trace.parent_span_id,
+                    TraceEventKind::WalCommit,
+                    &req.method,
+                    req.idempotency_key.as_deref(),
+                    payload_hash,
+                    resp_digest,
+                    Vec::new(),
+                    "committed",
+                );
+            }
+        }
+
+        if let Some((tx, ledger_arc, prev)) = applied_ownership {
+            if let Some(path) = &self.ownership_snapshot_path {
+                let persist_res = ledger_arc
+                    .lock()
+                    .map_err(|_| RpcV2Error::Protocol("ownership ledger poisoned".into()))
+                    .and_then(|mut ledger| {
                         let tmp = path.with_extension("sown.tmp");
-                        let mut f = File::create(&tmp).map_err(|e| {
-                            RpcV2Error::Protocol(format!("create ownership tmp: {e}"))
-                        })?;
-                        f.write_all(&ledger.encode())
-                            .map_err(|e| RpcV2Error::Protocol(format!("write ownership tmp: {e}")))?;
-                        f.sync_all()
-                            .map_err(|e| RpcV2Error::Protocol(format!("sync ownership tmp: {e}")))?;
-                        drop(f);
-                        fs::rename(&tmp, path).map_err(|e| {
-                            RpcV2Error::Protocol(format!("rename ownership snap: {e}"))
-                        })?;
+                        let snap = ledger.encode();
+                        let write_res = File::create(&tmp).and_then(|mut f| {
+                            f.write_all(&snap)?;
+                            f.sync_all()
+                        });
+                        if let Err(e) = write_res.and_then(|()| fs::rename(&tmp, path)) {
+                            ledger.restore_entry(tx.resource_id, prev);
+                            return Err(RpcV2Error::Protocol(format!(
+                                "persist ownership snap: {e}"
+                            )));
+                        }
                         if let Some(parent) = path.parent() {
                             sync_dir(parent);
                         }
-                    }
-                    Ok(rec)
-                });
-            if let Err(e) = apply_res {
-                return finish_err(e);
+                        Ok(())
+                    });
+                if let Err(e) = persist_res {
+                    return finish_err(e);
+                }
             }
             if let Some(tc) = &self.trace {
                 let encoded = tx.encode();
@@ -777,20 +848,6 @@ impl RpcV2Server {
             }
         }
 
-        let ctx = CallContext {
-            trace: child_trace,
-            deadline,
-            cancel: cancel.clone(),
-            ownership: req.ownership.as_ref(),
-            idempotency_key: req.idempotency_key.as_deref(),
-        };
-        let out = match handler(&ctx, &req.message) {
-            Ok(out) => out,
-            Err(e) => return finish_err(e),
-        };
-        let encoded_msg = out.message.encode();
-        let resp_digest = sha256(&encoded_msg);
-
         if let (Some(tc), Some(meta)) = (&self.trace, &out.decision) {
             tc.record(
                 child_trace.trace_id,
@@ -804,26 +861,6 @@ impl RpcV2Server {
                 meta.replay_input.clone(),
                 meta.detail.clone(),
             );
-        }
-
-        if let (Some(store), Some(guard)) = (&self.dedup, dedup_guard) {
-            if let Err(e) = store.commit(guard, encoded_msg, now_unix_ms()) {
-                return finish_err(e);
-            }
-            if let Some(tc) = &self.trace {
-                tc.record(
-                    child_trace.trace_id,
-                    child_trace.span_id,
-                    child_trace.parent_span_id,
-                    TraceEventKind::WalCommit,
-                    &req.method,
-                    req.idempotency_key.as_deref(),
-                    payload_hash,
-                    resp_digest,
-                    Vec::new(),
-                    "committed",
-                );
-            }
         }
 
         if let Some(tc) = &self.trace {
@@ -902,6 +939,9 @@ impl RpcV2Server {
                 deadline_ms: req.deadline_ms,
                 observed_ms: now,
             });
+        }
+        if cancel.is_cancelled() {
+            return Err(RpcV2Error::Cancelled);
         }
         let Some(handler) = self.stream_handlers.get(&req.method) else {
             return Err(RpcV2Error::Remote {
@@ -1039,17 +1079,11 @@ fn serve_connection(stream: TcpStream, server: Arc<RpcV2Server>, stop: Arc<Atomi
     let mut workers = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
-        let frame = match read_frame(&mut reader) {
-            Ok(Some(f)) => f,
-            Ok(None) => break,
-            Err(RpcV2Error::LinkLost { detail, .. })
-                if detail.contains("timed out") || detail.contains("WouldBlock") =>
-            {
-                continue;
-            }
-            Err(_) => break,
+        let (kind, body) = match read_frame_poll(&mut reader, None, None, None) {
+            Ok(FramePoll::Frame(k, b)) => (k, b),
+            Ok(FramePoll::WouldBlock) => continue,
+            Ok(FramePoll::Eof) | Err(_) => break,
         };
-        let (kind, body) = frame;
         match kind {
             FrameKind::Cancel => {
                 if let Ok(req_id) = decode_cancel_body(&body) {
@@ -1093,6 +1127,15 @@ fn serve_connection(stream: TcpStream, server: Arc<RpcV2Server>, stop: Arc<Atomi
             }
             FrameKind::StreamOpen => {
                 let Ok(req) = RpcV2Request::decode_body(&body) else {
+                    let end = StreamFrame {
+                        request_id: 0,
+                        seq: 0,
+                        item: None,
+                        error: Some(RpcV2Error::CorruptFrame("invalid StreamOpen body")),
+                    };
+                    if let Ok(mut w) = writer.lock() {
+                        let _ = write_frame(&mut *w, FrameKind::StreamEnd, &end.encode_body());
+                    }
                     continue;
                 };
                 let req_id = req.request_id;
@@ -1142,9 +1185,13 @@ fn serve_connection(stream: TcpStream, server: Arc<RpcV2Server>, stop: Arc<Atomi
             _ => {}
         }
     }
-    if let Ok(map) = active.lock() {
-        for tok in map.values() {
-            tok.cancel();
+    // Only cancel active handlers on server stop (or explicit Cancel frame), NOT on clean
+    // client write-half EOF (half-close), so in-flight reordered/slow requests finish replying.
+    if stop.load(Ordering::Relaxed) {
+        if let Ok(map) = active.lock() {
+            for tok in map.values() {
+                tok.cancel();
+            }
         }
     }
     for h in workers {
@@ -1306,7 +1353,9 @@ impl RpcV2Client {
             };
 
             match attempt_res {
-                Ok(resp) => match &resp.result {
+                Ok(resp) => {
+                    validate_response_header(&req, &resp)?;
+                    match &resp.result {
                     Ok(ok_msg) => {
                         if let Some(tc) = &self.cfg.trace {
                             tc.record(
@@ -1339,7 +1388,8 @@ impl RpcV2Client {
                         }
                     }
                     Err(_) => return Ok(resp),
-                },
+                    }
+                }
                 Err(err) => {
                     if let Some(tc) = &self.cfg.trace {
                         tc.record(
@@ -1500,17 +1550,23 @@ impl RpcV2Client {
         match &self.endpoint {
             ProviderEndpoint::Local(server) => server.dispatch_stream(&req, cancel, &mut on_item),
             ProviderEndpoint::Remote(addr) => {
-                let mut stream = TcpStream::connect_timeout(addr, self.cfg.io_timeout).map_err(
+                let connect_timeout = self
+                    .cfg
+                    .io_timeout
+                    .min(Duration::from_millis(deadline.remaining_ms(now).max(1)));
+                let mut stream = TcpStream::connect_timeout(addr, connect_timeout).map_err(
                     |e| RpcV2Error::LinkLost {
                         stage: LinkStage::BeforeSend,
                         detail: format!("connect failed: {e}"),
                     },
                 )?;
                 let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(Some(self.cfg.io_timeout));
+                let poll_timeout = self.cfg.io_timeout.min(Duration::from_millis(50));
+                let _ = stream.set_read_timeout(Some(poll_timeout));
                 let _ = stream.set_write_timeout(Some(self.cfg.io_timeout));
                 write_frame(&mut stream, FrameKind::StreamOpen, &req.encode_body())?;
                 let mut expected_seq = 0u64;
+                let mut io_deadline = Instant::now() + self.cfg.io_timeout;
                 loop {
                     if cancel.is_cancelled() {
                         let _ = write_frame(
@@ -1546,15 +1602,40 @@ impl RpcV2Client {
                             observed_ms: t,
                         });
                     }
-                    let Some((kind, body)) = read_frame(&mut stream)? else {
+                    if Instant::now() >= io_deadline {
+                        let _ = write_frame(
+                            &mut stream,
+                            FrameKind::Cancel,
+                            &encode_cancel_body(req_id),
+                        );
                         return Err(RpcV2Error::LinkLost {
                             stage: LinkStage::InFlightOrAfterCommit,
-                            detail: "stream closed before StreamEnd".into(),
+                            detail: "stream io_timeout exceeded".into(),
                         });
+                    }
+                    let (kind, body) = match read_frame_poll(
+                        &mut stream,
+                        Some(io_deadline),
+                        Some(deadline),
+                        Some(&cancel),
+                    )? {
+                        FramePoll::Frame(k, b) => (k, b),
+                        FramePoll::WouldBlock => continue,
+                        FramePoll::Eof => {
+                            return Err(RpcV2Error::LinkLost {
+                                stage: LinkStage::InFlightOrAfterCommit,
+                                detail: "stream closed before StreamEnd".into(),
+                            });
+                        }
                     };
+                    io_deadline = Instant::now() + self.cfg.io_timeout;
                     let sf = StreamFrame::decode_body(&body)?;
                     if sf.request_id != req_id {
-                        return Err(RpcV2Error::Protocol("stream request_id mismatch".into()));
+                        let allow_zero =
+                            sf.request_id == 0 && matches!(sf.error, Some(RpcV2Error::CorruptFrame(_)));
+                        if !allow_zero {
+                            return Err(RpcV2Error::Protocol("stream request_id mismatch".into()));
+                        }
                     }
                     if sf.seq != expected_seq {
                         return Err(RpcV2Error::Protocol(format!(
@@ -1593,6 +1674,27 @@ impl RpcV2Client {
     }
 }
 
+fn validate_response_header(req: &RpcV2Request, resp: &RpcV2Response) -> Result<(), RpcV2Error> {
+    if resp.request_id != req.request_id {
+        let allow_zero =
+            resp.request_id == 0 && matches!(resp.result, Err(RpcV2Error::CorruptFrame(_)));
+        if !allow_zero {
+            return Err(RpcV2Error::Protocol("response request_id mismatch".into()));
+        }
+    }
+    if resp.result.is_ok() && resp.server_version.major != req.message.version.major {
+        return Err(RpcV2Error::SchemaIncompatible {
+            local: req.message.version,
+            remote: resp.server_version,
+            reason: format!(
+                "server major version mismatch: client={} server={}",
+                req.message.version, resp.server_version
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn round_trip_tcp(
     addr: SocketAddr,
     req: &RpcV2Request,
@@ -1600,7 +1702,8 @@ fn round_trip_tcp(
     io_timeout: Duration,
     deadline: Deadline,
 ) -> Result<RpcV2Response, RpcV2Error> {
-    let mut stream = TcpStream::connect_timeout(&addr, io_timeout).map_err(|e| RpcV2Error::LinkLost {
+    let connect_timeout = io_timeout.min(Duration::from_millis(deadline.remaining_ms(now_unix_ms()).max(1)));
+    let mut stream = TcpStream::connect_timeout(&addr, connect_timeout).map_err(|e| RpcV2Error::LinkLost {
         stage: LinkStage::BeforeSend,
         detail: format!("connect failed: {e}"),
     })?;
@@ -1609,6 +1712,7 @@ fn round_trip_tcp(
     let _ = stream.set_read_timeout(Some(poll_timeout));
     let _ = stream.set_write_timeout(Some(io_timeout));
     write_frame(&mut stream, FrameKind::UnaryRequest, &req.encode_body())?;
+    let io_deadline = Instant::now() + io_timeout;
     loop {
         if cancel.is_cancelled() {
             let _ = write_frame(
@@ -1630,30 +1734,35 @@ fn round_trip_tcp(
                 observed_ms: now,
             });
         }
-        match read_frame(&mut stream) {
-            Ok(Some((FrameKind::UnaryResponse, body))) => {
+        if Instant::now() >= io_deadline {
+            let _ = write_frame(
+                &mut stream,
+                FrameKind::Cancel,
+                &encode_cancel_body(req.request_id),
+            );
+            return Err(RpcV2Error::LinkLost {
+                stage: LinkStage::InFlightOrAfterCommit,
+                detail: "io_timeout exceeded".into(),
+            });
+        }
+        match read_frame_poll(&mut stream, Some(io_deadline), Some(deadline), Some(cancel)) {
+            Ok(FramePoll::Frame(FrameKind::UnaryResponse, body)) => {
                 let resp = RpcV2Response::decode_body(&body)?;
-                if resp.request_id != 0 && resp.request_id != req.request_id {
-                    return Err(RpcV2Error::Protocol("response request_id mismatch".into()));
-                }
+                validate_response_header(req, &resp)?;
                 return Ok(resp);
             }
-            Ok(Some(_)) => {
+            Ok(FramePoll::Frame(_, _)) => {
                 return Err(RpcV2Error::Protocol(
                     "unexpected frame kind waiting for UnaryResponse".into(),
                 ));
             }
-            Ok(None) => {
+            Ok(FramePoll::Eof) => {
                 return Err(RpcV2Error::LinkLost {
                     stage: LinkStage::InFlightOrAfterCommit,
                     detail: "connection closed before response".into(),
                 });
             }
-            Err(RpcV2Error::LinkLost { detail, .. })
-                if detail.contains("timed out") || detail.contains("WouldBlock") =>
-            {
-                continue;
-            }
+            Ok(FramePoll::WouldBlock) => continue,
             Err(e) => return Err(e),
         }
     }

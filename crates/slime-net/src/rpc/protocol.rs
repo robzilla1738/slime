@@ -1,12 +1,12 @@
 //! Versioned `SRP2` capability RPC wire protocol, TLV schema evolution,
 //! deadlines, cancellation, trace context propagation, and ownership fencing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// 4-byte binary wire magic prefix for `SRPC` v2 frames.
 pub const PROTOCOL_V2_MAGIC: [u8; 4] = *b"SRP2";
@@ -189,8 +189,12 @@ impl VersionedMessage {
             return Err(RpcV2Error::CorruptFrame("TLV field count exceeds frame size"));
         }
         let mut fields = Vec::with_capacity(count);
+        let mut seen = BTreeSet::new();
         for _ in 0..count {
             let tag = cur.take_u16()?;
+            if !seen.insert(tag) {
+                return Err(RpcV2Error::CorruptFrame("duplicate TLV field tag"));
+            }
             let val = cur.take_bytes()?.to_vec();
             fields.push((tag, val));
         }
@@ -439,15 +443,15 @@ impl OwnershipLedger {
         Ok(rec)
     }
 
-    /// Atomically validate and apply an explicit ownership transfer.
+    /// Validate an explicit ownership transfer without mutating the ledger.
     ///
-    /// Rejects stale epochs, non-monotonic jumps, wrong `from_node` (double-transfer),
+    /// Rejects stale epochs, non-monotonic jumps, `u64::MAX` overflow, wrong `from_node`,
     /// and zero/expired leases.
-    pub fn apply_transfer(
-        &mut self,
+    pub fn validate_transfer(
+        &self,
         tx: &OwnershipTransfer,
         now_ms: u64,
-    ) -> Result<OwnershipRecord, RpcV2Error> {
+    ) -> Result<(), RpcV2Error> {
         if tx.lease_expires_ms <= now_ms {
             return Err(RpcV2Error::OwnershipFenced {
                 resource_id: tx.resource_id,
@@ -468,7 +472,14 @@ impl OwnershipLedger {
                 }
             }
             Some(cur) => {
-                let expected = cur.epoch.saturating_add(1);
+                let Some(expected) = cur.epoch.checked_add(1) else {
+                    return Err(RpcV2Error::OwnershipFenced {
+                        resource_id: tx.resource_id,
+                        expected_epoch: cur.epoch,
+                        got_epoch: tx.epoch,
+                        owner: cur.owner_node,
+                    });
+                };
                 if tx.epoch != expected || tx.from_node != cur.owner_node {
                     return Err(RpcV2Error::OwnershipFenced {
                         resource_id: tx.resource_id,
@@ -479,6 +490,19 @@ impl OwnershipLedger {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Atomically validate and apply an explicit ownership transfer.
+    ///
+    /// Rejects stale epochs, non-monotonic jumps, `u64::MAX` saturation, wrong `from_node`
+    /// (double-transfer), and zero/expired leases.
+    pub fn apply_transfer(
+        &mut self,
+        tx: &OwnershipTransfer,
+        now_ms: u64,
+    ) -> Result<OwnershipRecord, RpcV2Error> {
+        self.validate_transfer(tx, now_ms)?;
         let updated = OwnershipRecord {
             epoch: tx.epoch,
             owner_node: tx.to_node,
@@ -486,6 +510,18 @@ impl OwnershipLedger {
         };
         self.entries.insert(tx.resource_id, updated);
         Ok(updated)
+    }
+
+    /// Restore a resource entry to `prev` (used to roll back when a downstream commit fails).
+    pub(crate) fn restore_entry(&mut self, resource_id: u64, prev: Option<OwnershipRecord>) {
+        match prev {
+            Some(rec) => {
+                self.entries.insert(resource_id, rec);
+            }
+            None => {
+                self.entries.remove(&resource_id);
+            }
+        }
     }
 
     /// Verify that `node_id` currently owns `resource_id` at `epoch` with an active lease.
@@ -1039,16 +1075,30 @@ pub fn write_frame<W: Write>(writer: &mut W, kind: FrameKind, body: &[u8]) -> Re
     })
 }
 
-/// Read and checksum-verify one outer `SRP2` frame from a blocking stream.
-///
-/// Returns `Ok(None)` on a clean EOF before any header byte arrives.
-pub fn read_frame<R: Read>(reader: &mut R) -> Result<Option<(FrameKind, Vec<u8>)>, RpcV2Error> {
+/// Outcome of polling for one outer `SRP2` frame without losing timeout classification.
+pub(crate) enum FramePoll {
+    Frame(FrameKind, Vec<u8>),
+    Eof,
+    WouldBlock,
+}
+
+/// Poll for one outer `SRP2` frame, preserving `WouldBlock`/`TimedOut` structurally across OSes
+/// (including Linux `EAGAIN`, `os error 11`).
+pub(crate) fn read_frame_poll<R: Read>(
+    reader: &mut R,
+    io_deadline: Option<Instant>,
+    rpc_deadline: Option<Deadline>,
+    cancel: Option<&CancellationToken>,
+) -> Result<FramePoll, RpcV2Error> {
     let mut first = [0u8; 1];
     loop {
         match reader.read(&mut first) {
-            Ok(0) => return Ok(None),
+            Ok(0) => return Ok(FramePoll::Eof),
             Ok(_) => break,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                return Ok(FramePoll::WouldBlock);
+            }
             Err(e) => {
                 return Err(RpcV2Error::LinkLost {
                     stage: LinkStage::InFlightOrAfterCommit,
@@ -1059,7 +1109,7 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<Option<(FrameKind, Vec<u8>)
     }
     let mut header = [0u8; 12];
     header[0] = first[0];
-    read_exact_retry(reader, &mut header[1..])?;
+    read_exact_until(reader, &mut header[1..], io_deadline, rpc_deadline, cancel)?;
     if header[0..4] != PROTOCOL_V2_MAGIC {
         return Err(RpcV2Error::CorruptFrame("bad SRP2 magic"));
     }
@@ -1069,13 +1119,79 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<Option<(FrameKind, Vec<u8>)
     }
     let expected_crc = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
     let mut framed_body = vec![0u8; body_len];
-    read_exact_retry(reader, &mut framed_body)?;
+    read_exact_until(reader, &mut framed_body, io_deadline, rpc_deadline, cancel)?;
     if fnv1a_32(&framed_body) != expected_crc {
         return Err(RpcV2Error::CorruptFrame("SRP2 frame checksum mismatch"));
     }
     let kind = FrameKind::from_u8(framed_body[0])?;
     framed_body.remove(0);
-    Ok(Some((kind, framed_body)))
+    Ok(FramePoll::Frame(kind, framed_body))
+}
+
+/// Read and checksum-verify one outer `SRP2` frame from a blocking stream.
+///
+/// Returns `Ok(None)` on a clean EOF before any header byte arrives.
+pub fn read_frame<R: Read>(reader: &mut R) -> Result<Option<(FrameKind, Vec<u8>)>, RpcV2Error> {
+    match read_frame_poll(reader, None, None, None)? {
+        FramePoll::Frame(k, b) => Ok(Some((k, b))),
+        FramePoll::Eof => Ok(None),
+        FramePoll::WouldBlock => Err(RpcV2Error::LinkLost {
+            stage: LinkStage::InFlightOrAfterCommit,
+            detail: "read timed out".into(),
+        }),
+    }
+}
+
+fn read_exact_until<R: Read>(
+    reader: &mut R,
+    mut dst: &mut [u8],
+    io_deadline: Option<Instant>,
+    rpc_deadline: Option<Deadline>,
+    cancel: Option<&CancellationToken>,
+) -> Result<(), RpcV2Error> {
+    while !dst.is_empty() {
+        match reader.read(dst) {
+            Ok(0) => {
+                return Err(RpcV2Error::LinkLost {
+                    stage: LinkStage::InFlightOrAfterCommit,
+                    detail: "unexpected EOF mid-frame".into(),
+                });
+            }
+            Ok(n) => {
+                let tmp = dst;
+                dst = &mut tmp[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(RpcV2Error::Cancelled);
+                }
+                if let Some(dl) = rpc_deadline {
+                    let now = now_unix_ms();
+                    if dl.is_expired(now) {
+                        return Err(RpcV2Error::DeadlineExceeded {
+                            deadline_ms: dl.deadline_ms,
+                            observed_ms: now,
+                        });
+                    }
+                }
+                if io_deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Err(RpcV2Error::LinkLost {
+                        stage: LinkStage::InFlightOrAfterCommit,
+                        detail: "read io_timeout exceeded mid-frame".into(),
+                    });
+                }
+                continue;
+            }
+            Err(e) => {
+                return Err(RpcV2Error::LinkLost {
+                    stage: LinkStage::InFlightOrAfterCommit,
+                    detail: format!("read failed: {e}"),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Read raw outer `SRP2` wire bytes (header + body) without discarding the header.

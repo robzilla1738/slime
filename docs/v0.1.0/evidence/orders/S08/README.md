@@ -76,12 +76,27 @@ bash tools/check_docs_codeblocks.sh
 
 | Check | Result |
 | --- | --- |
-| `packages/rpc/src/lib.slime` | **3/3 passed** (`96.87 ms`) |
-| `slime-net` `--no-default-features` | **OK** (`0.46 s`, zero warnings) |
-| `slime-net` full suite (10 test binaries + doc-tests) | **45/45 passed, 1 ignored (`1B` fuzz)** (`s08_distributed_rpc` **6/6** in `0.51 s`–`0.60 s`) |
-| `slime-replay::s08_w05_split_order` | **1/1 passed** (`0.00 s`) |
-| Workspace `clippy --locked --offline --workspace --all-targets -- -D warnings` | **0 warnings, 0 errors** (`19.31 s`) |
+| `packages/rpc/src/lib.slime` | **3/3 passed** (`295.79 ms`) |
+| `slime-net` `--no-default-features` | **OK** (`0.73 s`, zero warnings) |
+| `slime-net` full suite (10 test binaries + doc-tests) | **46/46 passed, 1 ignored (`1B` fuzz)** (`s08_distributed_rpc` **7/7** in `0.86 s`–`0.97 s`) |
+| `SIGKILL` + `fault_storm` 5× stress loops | **10/10 passed** (`SIGKILL_AND_STORM_5X_OK`) |
+| `slime-replay::s08_w05_split_order` | **1/1 passed** |
+| Workspace `clippy --locked --offline --workspace --all-targets -- -D warnings` | **0 warnings, 0 errors** (`52.65 s`) |
 | `bash tools/check_docs_codeblocks.sh` | **OK: verified 95 slime code blocks** (`check=11, run=47, compile_fail=37, ignore=0`) |
+
+### Round 2 root-cause fixes (review `#1225`)
+
+All 8 Round 1 defects (plus TCP half-close and 3 non-blocking hygiene notes) were fixed at root cause and locked in `r2_regressions_all_eight_round1_review_defects`:
+
+1. **Structured TCP timeout polling & `io_timeout` enforcement (`protocol.rs`, `transport.rs`):** added `FramePoll` + `read_frame_poll` matching `io::ErrorKind::WouldBlock | TimedOut` directly (fixing Linux `EAGAIN` `"Resource temporarily unavailable (os error 11)"` aborting healthy `120 ms` RPCs at `50 ms`), enforced `io_deadline = Instant::now() + io_timeout` separately from RPC `deadline` in `round_trip_tcp` and `call_stream_with` (clamping `connect_timeout`), kept `serve_connection` alive across idle polls, and stopped cancelling active handlers on clean write-half EOF (cancel only on `stop` or explicit `Cancel`).
+2. **Fail-closed `verify_and_replay_offline` (`recording.rs`):** enforced downstream `ServerRecv` coverage for outbound calls (unless terminated by `Error` without `ClientRecv`), required `HandlerDecision` in-span for every `"committed"` `WalCommit`/`ServerSend`, rejected empty or digest-mismatched `OwnershipTransfer.replay_input`, rejected conflicting `parent_span_id` per `span_id`, rejected conflicting duplicate `WalCommit` digests per key, and cross-checked `ClientRecv.result_digest` against downstream `ServerSend.result_digest`.
+3. **Compaction cutoff (`transport.rs`):** removed `client_created_ms > 0` bypass so `client_created_ms == 0` hits `compacted_cutoff_ms` -> `Expired` (matching `packages/rpc/src/lib.slime`).
+4. **Ownership rollback (`transport.rs`):** validated transfer before `handler`, advanced in-memory before `store.commit` (rolling back on commit failure), and persisted `ownership.snap` only after commit (rolling back on persist error) so failed handlers never burn epochs.
+5. **Checked `epoch` overflow (`protocol.rs`, `packages/rpc/src/lib.slime`):** replaced `saturating_add(1)` with `checked_add(1)` in `OwnershipLedger::validate_transfer` and returned `Result<OwnershipToken, OwnershipError::EpochExhausted>` from `OwnershipToken::transfer_to` (explicitly releasing `@linear` value in test).
+6. **Strict response header validation (`transport.rs`):** `validate_response_header` rejects `Ok` responses with mismatched `server_version.major` and restricts `request_id == 0` strictly to `Err(RpcV2Error::CorruptFrame(_))` on both unary and streaming paths.
+7. **Duplicate TLV rejection (`protocol.rs`):** `VersionedMessage::decode` rejects duplicate tags.
+8. **Pre-cancelled empty stream (`transport.rs`):** `dispatch_stream` checks `cancel.is_cancelled()` before calling the handler.
+9. **Hygiene:** `serve_connection` replies with `StreamEnd(CorruptFrame)` on invalid `StreamOpen`; `IdempotencyStore::commit` rewinds `dedup.wal` on failed `write_all`/`sync_all`; `TraceCollector::new` mixes the full 22-bit Linux PID (`pid & 0x00FF_FFFF`) into `span_id`.
 
 ### Real bugs caught during development
 
