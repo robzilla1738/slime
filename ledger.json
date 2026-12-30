@@ -335,9 +335,10 @@
    "agent": "b02-builder",
    "branch": "v0.1.0/work/B02-make-builds-scale-with-the-edit",
    "since": "2026-12-30T06:49:08Z",
-   "until": "2026-12-30T19:31:10Z",
+   "until": "2026-12-30T19:33:01Z",
    "writes": [
     "crates/slime-cli/src/native_reuse.rs",
+    "crates/slime-hir/src/relower.rs",
     "crates/slime-llvm/src/runtime/cgu.rs",
     "crates/slime-lower/src/mir_lower.rs",
     "crates/slime-lsp/src/server.rs",
