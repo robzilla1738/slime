@@ -26,7 +26,9 @@ use crate::audit::{
     PointerKind,
 };
 
+mod mono;
 mod traits;
+use mono::{collect_trait_ext_dep_crates, validate_cargo_features, MonoContext, MonoStructSpec};
 use traits::{
     async_type_contains_handle, try_monomorphize_generics, try_resolve_impl_trait_param,
 };
@@ -690,6 +692,7 @@ pub fn discover_dep_rustdoc_jsons_detailed(
 
 fn referenced_external_reexport_crates(doc: &CrateDoc) -> BTreeSet<String> {
     let mut deps = BTreeSet::new();
+    collect_trait_ext_dep_crates(doc, &mut deps);
     let Some(pmap) = &doc.paths else { return deps };
     let mut queue = VecDeque::new();
     let mut visited = BTreeSet::new();
@@ -852,6 +855,17 @@ pub fn bind_rust_crate_from_json(
     json_str: &str,
     options: &RustBindOptions,
 ) -> Result<RustBoundCrate, RustBindError> {
+    bind_rust_crate_from_json_with_features(json_str, options, &[])
+}
+
+/// Like [`bind_rust_crate_from_json`], enabling explicit Cargo features on the target crate
+/// in the generated shim `Cargo.toml` without changing [`RustBindOptions`].
+pub fn bind_rust_crate_from_json_with_features(
+    json_str: &str,
+    options: &RustBindOptions,
+    features: &[&str],
+) -> Result<RustBoundCrate, RustBindError> {
+    validate_cargo_features(features)?;
     if options.max_workers == 0 || options.max_workers > 64 {
         return Err(RustBindError {
             message: "max_workers must be in 1..=64".to_owned(),
@@ -905,6 +919,10 @@ pub fn bind_rust_crate_from_json(
         enum_ids: BTreeSet::new(),
         item_slime_names: BTreeMap::new(),
         item_rust_paths: BTreeMap::new(),
+        mono_structs: Vec::new(),
+        mono_active: None,
+        used_ext_deps: BTreeMap::new(),
+        ext_handle_items: Vec::new(),
         struct_layouts: BTreeMap::new(),
         enum_layouts: BTreeMap::new(),
         used_free_helpers: BTreeSet::new(),
@@ -958,6 +976,11 @@ pub fn bind_rust_crate_from_json(
         }
     }
 
+    // Pass 1.8: register concrete monomorphizations of array-backed generic structs and
+    // dependency handle types referenced directly by concrete primitive trait impls.
+    ctx.discover_mono_structs(&top_items);
+    ctx.discover_ext_dep_handles(&top_items);
+
     // Pass 2: emit structs, enums, traits, methods, free functions.
     for entry in &top_items {
         if let Some(item) = crates
@@ -967,6 +990,8 @@ pub fn bind_rust_crate_from_json(
             ctx.process_item(&entry.key, item, &entry.mod_path, &entry.export_name);
         }
     }
+    ctx.emit_mono_structs();
+    ctx.emit_ext_dep_handles();
 
     // Emit shared owned-buffer free helpers only when actually referenced by String/Vec returns.
     let prefix = sanitize_ident(&ctx.report.crate_name);
@@ -1087,21 +1112,19 @@ pub fn bind_rust_crate_from_json(
         })?;
     let cargo_pkg = infer_cargo_package_name(options, root_item, &crate_name, &crate_version);
     let rust_dep_ident = sanitize_ident(&ctx.report.crate_name);
-    let dep_line = match (cargo_pkg.replace('-', "_") == rust_dep_ident, options.default_features) {
-        (true, true) => format!("{cargo_pkg} = \"={}\"", ctx.report.crate_version),
-        (true, false) => format!(
-            "{cargo_pkg} = {{ version = \"={}\", default-features = false }}",
-            ctx.report.crate_version
-        ),
-        (false, true) => format!(
-            "{rust_dep_ident} = {{ package = \"{cargo_pkg}\", version = \"={}\" }}",
-            ctx.report.crate_version
-        ),
-        (false, false) => format!(
-            "{rust_dep_ident} = {{ package = \"{cargo_pkg}\", version = \"={}\", default-features = false }}",
-            ctx.report.crate_version
-        ),
-    };
+    let dep_line = format_cargo_dep_line(
+        &rust_dep_ident,
+        &cargo_pkg,
+        &ctx.report.crate_version,
+        options.default_features,
+        features,
+    );
+    let mut dep_lines = vec![dep_line];
+    for (dep_ident, (dep_pkg, dep_ver)) in &ctx.used_ext_deps {
+        if dep_ident != &rust_dep_ident {
+            dep_lines.push(format_cargo_dep_line(dep_ident, dep_pkg, dep_ver, true, &[]));
+        }
+    }
     let shim_cargo_toml = format!(
         "[package]\n\
          name = \"{shim_lib}\"\n\
@@ -1114,13 +1137,15 @@ pub fn bind_rust_crate_from_json(
          path = \"src/lib.rs\"\n\
          \n\
          [dependencies]\n\
-         {dep_line}\n\
+         {}\n\
          \n\
          [package.metadata.slime_bridge]\n\
          abi_version = {SLIME_ABI_VERSION}\n\
          max_workers = {}\n\
          max_queue = {}\n",
-        options.max_workers, options.max_queue
+        dep_lines.join("\n"),
+        options.max_workers,
+        options.max_queue
     );
 
     let mut shim_lib_rs = String::with_capacity(4096);
@@ -1530,6 +1555,10 @@ struct BindCtx<'a> {
     enum_ids: BTreeSet<ItemKey>,
     item_slime_names: BTreeMap<ItemKey, String>,
     item_rust_paths: BTreeMap<ItemKey, String>,
+    mono_structs: Vec<MonoStructSpec>,
+    mono_active: Option<MonoContext>,
+    used_ext_deps: BTreeMap<String, (String, String)>,
+    ext_handle_items: Vec<ItemKey>,
     struct_layouts: BTreeMap<ItemKey, StructLayout>,
     enum_layouts: BTreeMap<ItemKey, EnumLayout>,
     used_free_helpers: BTreeSet<FreeHelper>,
@@ -1646,6 +1675,37 @@ fn enum_skip_reason(item: &Json, e: &Json) -> Option<&'static str> {
         );
     }
     None
+}
+
+fn format_cargo_dep_line(
+    rust_dep_ident: &str,
+    cargo_pkg: &str,
+    version: &str,
+    default_features: bool,
+    features: &[&str],
+) -> String {
+    let renamed = cargo_pkg.replace('-', "_") != rust_dep_ident;
+    if !renamed && default_features && features.is_empty() {
+        return format!("{cargo_pkg} = \"={version}\"");
+    }
+    let lhs = if renamed { rust_dep_ident } else { cargo_pkg };
+    let mut parts = Vec::new();
+    if renamed {
+        parts.push(format!("package = \"{cargo_pkg}\""));
+    }
+    parts.push(format!("version = \"={version}\""));
+    if !default_features {
+        parts.push("default-features = false".to_owned());
+    }
+    if !features.is_empty() {
+        let flist = features
+            .iter()
+            .map(|f| format!("\"{f}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("features = [{flist}]"));
+    }
+    format!("{lhs} = {{ {} }}", parts.join(", "))
 }
 
 fn infer_cargo_package_name(
@@ -2959,6 +3019,7 @@ impl BindCtx<'_> {
         if self.emit_trait_vtable_bridge(key, name, t, mod_path) {
             return;
         }
+        let _ = self.emit_primitive_trait_impl_shims(key, name, t, mod_path);
         self.skip(
             name,
             "trait",
@@ -3639,7 +3700,17 @@ impl BindCtx<'_> {
             }
             return Err((R_BIND_GENERIC_FN, format!("unresolved generic type parameter `{g}`")));
         }
+        if let Some(mc) = &self.mono_active {
+            if let Some(mt) = mc.resolve_assoc_item(ty) {
+                return Ok(mt);
+            }
+        }
         if let Some(rp) = ty.get("resolved_path") {
+            if let Some(mc) = &self.mono_active {
+                if let Some(mt) = mc.resolve_self_struct(crate_idx, rp) {
+                    return Ok(mt);
+                }
+            }
             let path = rp.get("path").and_then(Json::as_str).unwrap_or("");
             let short = path.rsplit("::").next().unwrap_or(path);
             let args = rp
