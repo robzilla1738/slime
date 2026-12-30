@@ -56,7 +56,12 @@ pub(crate) fn prefers_int_solver(f: &VFunction) -> bool {
             }
             VExprKind::Match { scrutinee, arms } => {
                 walk_expr(scrutinee, f, has_quant);
-                for a in arms { walk_expr(&a.body, f, has_quant); }
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        walk_expr(g, f, has_quant);
+                    }
+                    walk_expr(&a.body, f, has_quant);
+                }
             }
             _ => {}
         }
@@ -1217,6 +1222,10 @@ impl<'a> IntEnc<'a> {
                 let mut unmatched = "true".to_owned();
                 let mut enc_arms: Vec<(String, Sym)> = Vec::with_capacity(arms.len());
                 for arm in arms {
+                    if arm.guard.is_some() {
+                        // Fall back cleanly to QF_BV, which gates arm guards and guard traps soundly.
+                        return Err(());
+                    }
                     let mut aenv = env.clone();
                     let pc = match (&arm.pattern, &sv) {
                         (VPattern::Wildcard, _) => "true".to_owned(),

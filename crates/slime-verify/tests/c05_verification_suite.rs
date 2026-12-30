@@ -333,4 +333,15 @@ fn round2_soundness_scoping_emission_and_validation_regressions() {
             "unparseable pre_traps sat must return Unknown (never Proved), got {smt_out:?}"
         );
     }
+
+    // 9. Inclusive `for` exit guard (`n == 255u8`) and guarded `match` under `smt_int` must never falsely prove.
+    let inc_false = "fn inc_post_false(a: u64, n: u8) -> u8 requires a == 1234567u64 && n == 255u8 invariant true ensures |out| out == 123u8 { let mut x = 0u8\n for i in 0u8..=n { x = i }\n x }";
+    let guard_false = "fn smt_int_guard_bug(x: u64) -> u64 requires x == 987654u64 ensures |out| out == 99u64 { let _ = (x * 2u64) / 2u64\n match Some(x) { Some(v) if v == 1u64 => 99u64, _ => 0u64, } }";
+    for (name, src) in [("inc_post_false", inc_false), ("smt_int_guard_bug", guard_false)] {
+        let rep = verify_function_source(src, name, None, None, &LadderConfig::default()).expect("lowers");
+        assert!(
+            !matches!(rep.verdict, Verdict::Proved { vacuous_precondition: false, .. }),
+            "{name} must never return non-vacuous Proved, got {rep:?}"
+        );
+    }
 }

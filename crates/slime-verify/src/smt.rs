@@ -181,8 +181,28 @@ pub fn verify_with_smt(program: &VProgram, cfg: &SmtConfig) -> SmtOutcome {
             } else {
                 let vacuous_script = encoded.render_vacuity_check();
                 let vac_budget = rem_ms().min(2_000);
-                vac_budget > 0
-                    && matches!(run_z3(&z3_path, &vacuous_script, vac_budget), Z3Run::Unsat)
+                if vac_budget == 0 {
+                    return SmtOutcome::Timeout {
+                        limit_ms: cfg.timeout_ms,
+                        query: vacuous_script,
+                    };
+                }
+                match run_z3(&z3_path, &vacuous_script, vac_budget) {
+                    Z3Run::Unsat => true,
+                    Z3Run::Sat(_) => false,
+                    Z3Run::Timeout => {
+                        return SmtOutcome::Timeout {
+                            limit_ms: cfg.timeout_ms,
+                            query: vacuous_script,
+                        };
+                    }
+                    Z3Run::Unknown(reason) => {
+                        return SmtOutcome::Unknown {
+                            reason: format!("vacuity check unknown: {reason}"),
+                            query: vacuous_script,
+                        };
+                    }
+                }
             };
             SmtOutcome::Proved {
                 vacuous_precondition: vacuous,
@@ -1291,8 +1311,24 @@ impl<'a> Encoder<'a> {
             .enc_expr(cond, &exit_env, &state.old_env, &entry_active, &mut exit_traps)?
             .as_scalar()?;
         // Restrict ONLY the post-loop continuation path condition (never global axioms!).
-        // Also check exit_hyp and exit_guard traps on exit!
-        let post_cond = and_bool(&exit_hyp, &format!("(not {exit_guard})"));
+        // For inclusive `for var in lo..=hi`, `var` stops at `end` without incrementing past MAX,
+        // so exit uses `>=` (`bvuge`/`bvsge`) rather than `!(var <= end)`.
+        let post_cond = if let Some((iv, ev)) = inclusive_stop {
+            if let (Some(SymVal::Scalar(isym)), Some(SymVal::Scalar(esym))) =
+                (exit_env.get(iv), exit_env.get(ev))
+            {
+                let cmp = if matches!(state.var_tys.get(iv), Some(Ty::Int { signed: true, .. })) {
+                    "bvsge"
+                } else {
+                    "bvuge"
+                };
+                and_bool(&exit_hyp, &format!("({cmp} {isym} {esym})"))
+            } else {
+                and_bool(&exit_hyp, &format!("(not {exit_guard})"))
+            }
+        } else {
+            and_bool(&exit_hyp, &format!("(not {exit_guard})"))
+        };
         let post_active = and_bool(&entry_active, &post_cond);
         for (k, d, c) in exit_traps {
             self.vcs.push(Vc {
