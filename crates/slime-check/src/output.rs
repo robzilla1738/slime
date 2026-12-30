@@ -262,31 +262,61 @@ pub fn transfer_obligations_for_hir_fn(
         (String, TransferRequirement),
         slime_diagnostics::Span,
     > = std::collections::BTreeMap::new();
-    let mut subjects: Vec<(String, Option<&HirType>, slime_diagnostics::Span)> = f
+    let mut subjects: Vec<(String, Option<Ty>, slime_diagnostics::Span)> = f
         .params
         .iter()
-        .map(|p| (format!("param:{}", p.name), p.ty.as_ref(), p.span))
+        .map(|p| {
+            let ty = p.ty.as_ref().map(|t| resolve_hir_type(hir, t)).or_else(|| {
+                p.is_self.then_some(()).and_then(|()| {
+                    f.owner.map(|owner| Ty::Named(owner, Vec::new()))
+                })
+            });
+            (format!("param:{}", p.name), ty, p.span)
+        })
         .collect();
-    subjects.push(("return".to_owned(), f.ret.as_ref(), f.span));
+    subjects.push((
+        "return".to_owned(),
+        f.ret.as_ref().map(|t| resolve_hir_type(hir, t)),
+        f.span,
+    ));
     for (subject, ty, span) in subjects {
-        let Some(hir_ty) = ty else {
+        let Some(mut ty) = ty else {
             continue;
         };
-        let mut ty = resolve_hir_type(hir, hir_ty);
         if !type_args.is_empty() {
             ty = subst_ty(&ty, type_args);
         }
         let display = ty.display(hir);
         for requirement in [TransferRequirement::Send, TransferRequirement::Sync] {
+            let boundary = match requirement {
+                TransferRequirement::Send => super::t12::Boundary::Transfer,
+                TransferRequirement::Sync => super::t12::Boundary::Scoped,
+            };
+            if matches!(ty, Ty::Error | Ty::Infer(_)) {
+                push_fact(
+                    &mut facts,
+                    TransferObligation {
+                        subject: subject.clone(),
+                        requirement,
+                        status: TransferStatus::Unknown,
+                        detail: display.clone(),
+                    },
+                    span,
+                    Certainty::Unknown,
+                    FactOrigin::Unknown,
+                );
+                continue;
+            }
             let mut required = Vec::new();
             let error = super::t12::transfer_error(
                 hir,
                 &ty,
-                super::t12::Boundary::Transfer,
+                boundary,
                 &mut HashSet::new(),
-                &mut |index, _| {
-                    if !required.contains(&index) {
-                        required.push(index);
+                &mut |index, req_boundary| {
+                    let entry = (index, req_boundary);
+                    if !required.contains(&entry) {
+                        required.push(entry);
                     }
                 },
             );
@@ -317,12 +347,34 @@ pub fn transfer_obligations_for_hir_fn(
                     FactOrigin::Body,
                 );
             } else {
-                for index in required {
+                let escalated_to_send = requirement == TransferRequirement::Sync
+                    && required
+                        .iter()
+                        .any(|&(_, req_boundary)| req_boundary == super::t12::Boundary::Transfer);
+                if escalated_to_send {
+                    push_fact(
+                        &mut facts,
+                        TransferObligation {
+                            subject: subject.clone(),
+                            requirement,
+                            status: TransferStatus::Required,
+                            detail: display.clone(),
+                        },
+                        span,
+                        Certainty::Inferred,
+                        FactOrigin::Body,
+                    );
+                }
+                for (index, req_boundary) in required {
+                    let req = match req_boundary {
+                        super::t12::Boundary::Transfer => TransferRequirement::Send,
+                        super::t12::Boundary::Scoped => TransferRequirement::Sync,
+                    };
                     let generic = f.generics.iter().find(|generic| generic.index == index);
                     let name = generic
                         .map_or_else(|| format!("T{index}"), |generic| generic.name.clone());
                     let generic_span = generic.map_or(span, |generic| generic.span);
-                    let key = (name, requirement);
+                    let key = (name, req);
                     required_seen
                         .entry(key)
                         .and_modify(|existing| {
@@ -356,19 +408,23 @@ pub fn transfer_obligations_for_hir_fn(
 
 fn infer_type_transfer(hir: &HirModule) -> Vec<Fact<TypeTransferFact>> {
     let mut facts = Vec::new();
-    for (&did, s) in &hir.structs {
-        let args: Vec<Ty> = s
-            .generics
+    let mut record = |did: DefId, name: &str, generics: &[slime_hir::HirGenericParam], span: slime_diagnostics::Span| {
+        let args: Vec<Ty> = generics
             .iter()
+            .filter(|generic| !generic.is_const)
             .map(|generic| Ty::TypeParam(generic.index, generic.name.clone()))
             .collect();
         let ty = Ty::Named(did, args);
         for requirement in [TransferRequirement::Send, TransferRequirement::Sync] {
+            let boundary = match requirement {
+                TransferRequirement::Send => super::t12::Boundary::Transfer,
+                TransferRequirement::Sync => super::t12::Boundary::Scoped,
+            };
             let mut required = Vec::new();
             let error = super::t12::transfer_error(
                 hir,
                 &ty,
-                super::t12::Boundary::Transfer,
+                boundary,
                 &mut HashSet::new(),
                 &mut |index, _| {
                     if !required.contains(&index) {
@@ -386,55 +442,21 @@ fn infer_type_transfer(hir: &HirModule) -> Vec<Fact<TypeTransferFact>> {
             push_fact(
                 &mut facts,
                 TypeTransferFact {
-                    name: s.name.clone(),
+                    name: name.to_owned(),
                     requirement,
                     status,
                 },
-                s.span,
+                span,
                 Certainty::Proven,
                 FactOrigin::Declared,
             );
         }
+    };
+    for (&did, s) in &hir.structs {
+        record(did, &s.name, &s.generics, s.span);
     }
     for (&did, e) in &hir.enums {
-        let args: Vec<Ty> = e
-            .generics
-            .iter()
-            .map(|generic| Ty::TypeParam(generic.index, generic.name.clone()))
-            .collect();
-        let ty = Ty::Named(did, args);
-        for requirement in [TransferRequirement::Send, TransferRequirement::Sync] {
-            let mut required = Vec::new();
-            let error = super::t12::transfer_error(
-                hir,
-                &ty,
-                super::t12::Boundary::Transfer,
-                &mut HashSet::new(),
-                &mut |index, _| {
-                    if !required.contains(&index) {
-                        required.push(index);
-                    }
-                },
-            );
-            let status = if error.is_some() {
-                TransferStatus::Violated
-            } else if required.is_empty() {
-                TransferStatus::Satisfied
-            } else {
-                TransferStatus::Required
-            };
-            push_fact(
-                &mut facts,
-                TypeTransferFact {
-                    name: e.name.clone(),
-                    requirement,
-                    status,
-                },
-                e.span,
-                Certainty::Proven,
-                FactOrigin::Declared,
-            );
-        }
+        record(did, &e.name, &e.generics, e.span);
     }
     facts.sort();
     facts.dedup();
@@ -502,15 +524,6 @@ impl<'a> HirContractScan<'a> {
                     format!("param:{}", param.name),
                     param.span,
                     Certainty::Proven,
-                    FactOrigin::Declared,
-                );
-            }
-            if param.mode == ParamMode::Mut {
-                push_fact(
-                    &mut scan.contract.writes,
-                    format!("param:{}", param.name),
-                    param.span,
-                    Certainty::Inferred,
                     FactOrigin::Declared,
                 );
             }
@@ -750,6 +763,35 @@ impl<'a> HirContractScan<'a> {
                     self.expr(target, AccessMode::Write);
                     if !matches!(op, AssignOp::Assign) {
                         self.expr(target, AccessMode::Read);
+                        if matches!(self.check.expr_types.get(&target.id), Some(Ty::Int(_))) {
+                            if matches!(
+                                op,
+                                AssignOp::AddAssign
+                                    | AssignOp::SubAssign
+                                    | AssignOp::MulAssign
+                                    | AssignOp::DivAssign
+                                    | AssignOp::RemAssign
+                                    | AssignOp::ShlAssign
+                                    | AssignOp::ShrAssign
+                            ) {
+                                push_fact(
+                                    &mut self.contract.trap_behavior,
+                                    "IntegerOverflow".to_owned(),
+                                    statement.span,
+                                    Certainty::Proven,
+                                    FactOrigin::Body,
+                                );
+                            }
+                            if matches!(op, AssignOp::DivAssign | AssignOp::RemAssign) {
+                                push_fact(
+                                    &mut self.contract.trap_behavior,
+                                    "DivideByZero".to_owned(),
+                                    statement.span,
+                                    Certainty::Proven,
+                                    FactOrigin::Body,
+                                );
+                            }
+                        }
                     }
                     self.expr(value, AccessMode::Read);
                 }
@@ -1061,26 +1103,35 @@ impl<'a> HirContractScan<'a> {
                         AccessMode::Read
                     },
                 );
-                if receiver_int
-                    && matches!(
-                        method.as_str(),
-                        "checked_mul" | "checked_div" | "checked_rem"
-                    )
-                {
-                    push_fact(
-                        &mut self.contract.trap_behavior,
-                        "IntegerOverflow".to_owned(),
-                        *method_span,
-                        Certainty::Proven,
-                        FactOrigin::Body,
-                    );
-                    push_fact(
-                        &mut self.contract.trap_behavior,
-                        "DivideByZero".to_owned(),
-                        *method_span,
-                        Certainty::Proven,
-                        FactOrigin::Body,
-                    );
+                if receiver_int {
+                    match method.as_str() {
+                        "checked_add" | "checked_sub" | "checked_mul" | "checked_neg" => {
+                            push_fact(
+                                &mut self.contract.trap_behavior,
+                                "IntegerOverflow".to_owned(),
+                                *method_span,
+                                Certainty::Proven,
+                                FactOrigin::Body,
+                            );
+                        }
+                        "checked_div" | "checked_rem" => {
+                            push_fact(
+                                &mut self.contract.trap_behavior,
+                                "IntegerOverflow".to_owned(),
+                                *method_span,
+                                Certainty::Proven,
+                                FactOrigin::Body,
+                            );
+                            push_fact(
+                                &mut self.contract.trap_behavior,
+                                "DivideByZero".to_owned(),
+                                *method_span,
+                                Certainty::Proven,
+                                FactOrigin::Body,
+                            );
+                        }
+                        _ => {}
+                    }
                 }
                 self.method_effect(method, *method_span, capability_call);
                 for arg in args {

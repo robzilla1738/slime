@@ -143,6 +143,7 @@ impl Key {
         }
         fields!(
             name,
+            target,
             contains_secrets,
             embedded_assets,
             structs,

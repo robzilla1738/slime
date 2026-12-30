@@ -112,14 +112,16 @@ struct Pair { a: i32, b: i32 }
 struct User { score: i32 }
 fn eat(take x: Pair) {}
 fn edit(mut p: Pair, take q: Pair) -> i32 { p.a = 1i32
-p.b = 2i32
+p.b += 2i32
 eat(take q)
 0i32 }
 fn keep(u: User) -> view User { u }
 "#;
     let contracts = infer_hir_contracts(&hir_of(src));
     let edit = contract(&contracts, "edit");
-    assert!(edit.reads.iter().any(|fact| fact.value == "param:p.a"));
+    // Plain assignment writes `param:p.a` without reading it; compound `+=` reads and writes `param:p.b`.
+    assert!(!edit.reads.iter().any(|fact| fact.value == "param:p.a"));
+    assert!(edit.reads.iter().any(|fact| fact.value == "param:p.b"));
     assert!(edit.writes.iter().any(|fact| {
         fact.value == "param:p.a" && fact.certainty == Certainty::Proven
     }));
@@ -390,18 +392,37 @@ pub fn maybe_wait(ch: Chan<i32>) -> i32 { let _ = ch.recv()
     let standalone = compile_package(&dep, &CompilePkgOptions::default()).expect("standalone dep");
     assert_eq!(standalone.interfaces["mathpkg"], compiled.interfaces["mathpkg"]);
 
-    // Independent MIR verification of the published contract and one-fact mutations.
-    let mir_touch = compiled
-        .mir
+    // Independent MIR verification of the UNMUTATED PUBLISHED HIR contracts
+    // for every public function in `mathpkg`, plus one-fact mutations on them.
+    for fn_name in ["pure_add", "touch", "assert_pos", "maybe_wait"] {
+        let published = iface
+            .functions
+            .iter()
+            .find(|f| f.name == fn_name)
+            .unwrap_or_else(|| panic!("missing published contract for {fn_name}"))
+            .contract
+            .clone();
+        verify_semantic_contracts(&compiled.mir, std::slice::from_ref(&published))
+            .unwrap_or_else(|errs| panic!("published HIR contract for `{fn_name}` failed MIR verify: {errs:?}"));
+    }
+
+    let touch_published = touch.contract.clone();
+    let assert_published = iface
         .functions
         .iter()
-        .find(|f| f.name == "touch" || f.name.ends_with("__touch"))
-        .expect("touch MIR");
-    let touch_mir = infer_mir_contract(&compiled.mir, mir_touch);
-    verify_semantic_contracts(&compiled.mir, std::slice::from_ref(&touch_mir))
-        .expect("unmutated MIR contract verifies");
+        .find(|f| f.name == "assert_pos")
+        .expect("assert_pos published")
+        .contract
+        .clone();
+    let pure_published = iface
+        .functions
+        .iter()
+        .find(|f| f.name == "pure_add")
+        .expect("pure_add published")
+        .contract
+        .clone();
 
-    let mut mutated = touch_mir.clone();
+    let mut mutated = touch_published.clone();
     mutated.allocation.value = AllocationFact::MayAlloc;
     mutated.allocation.certainty = Certainty::Proven;
     let errors = verify_semantic_contracts(&compiled.mir, std::slice::from_ref(&mutated))
@@ -411,7 +432,7 @@ pub fn maybe_wait(ch: Chan<i32>) -> i32 { let _ = ch.recv()
         "{errors:?}"
     );
 
-    let mut mutated = touch_mir.clone();
+    let mut mutated = touch_published.clone();
     mutated.effects.retain(|fact| fact.value != "Clock");
     let errors = verify_semantic_contracts(&compiled.mir, std::slice::from_ref(&mutated))
         .expect_err("removed effect must reject");
@@ -420,10 +441,10 @@ pub fn maybe_wait(ch: Chan<i32>) -> i32 { let _ = ch.recv()
         "{errors:?}"
     );
 
-    let mut mutated = touch_mir.clone();
+    let mut mutated = touch_published.clone();
     mutated.effects.push(slime_mir::semantics::Fact::proven(
         "Ghost".to_owned(),
-        touch_mir.allocation.span,
+        touch_published.allocation.span,
         FactOrigin::Declared,
     ));
     let errors = verify_semantic_contracts(&compiled.mir, std::slice::from_ref(&mutated))
@@ -433,34 +454,46 @@ pub fn maybe_wait(ch: Chan<i32>) -> i32 { let _ = ch.recv()
         "{errors:?}"
     );
 
-    let mut mutated = touch_mir.clone();
+    let mut mutated = touch_published.clone();
     mutated.possible_suspension.value = SuspensionFact::MaySuspend;
     mutated.possible_suspension.certainty = Certainty::Proven;
     let errors = verify_semantic_contracts(&compiled.mir, std::slice::from_ref(&mutated))
         .expect_err("mutated suspension must reject");
     assert!(errors.iter().any(|e| e.code == "E_CONTRACT_MISMATCH"), "{errors:?}");
 
-    let mut mutated = touch_mir.clone();
+    let mut mutated = touch_published.clone();
     mutated.trap_behavior.push(slime_mir::semantics::Fact::proven(
         "Panic".to_owned(),
-        touch_mir.allocation.span,
+        touch_published.allocation.span,
         FactOrigin::Body,
     ));
     let errors = verify_semantic_contracts(&compiled.mir, std::slice::from_ref(&mutated))
         .expect_err("invented trap must reject");
     assert!(errors.iter().any(|e| e.code == "E_CONTRACT_MISMATCH"), "{errors:?}");
 
-    let mut mutated = touch_mir.clone();
+    let mut mutated = assert_published.clone();
+    mutated.trap_behavior.retain(|fact| fact.value != "AssertFailed");
+    let errors = verify_semantic_contracts(&compiled.mir, std::slice::from_ref(&mutated))
+        .expect_err("removed AssertFailed trap must reject");
+    assert!(errors.iter().any(|e| e.code == "E_CONTRACT_UNDERAPPROX"), "{errors:?}");
+
+    let mut mutated = pure_published.clone();
+    mutated.trap_behavior.retain(|fact| fact.value != "IntegerOverflow");
+    let errors = verify_semantic_contracts(&compiled.mir, std::slice::from_ref(&mutated))
+        .expect_err("removed IntegerOverflow trap must reject");
+    assert!(errors.iter().any(|e| e.code == "E_CONTRACT_UNDERAPPROX"), "{errors:?}");
+
+    let mut mutated = touch_published.clone();
     mutated.reads.push(slime_mir::semantics::Fact::proven(
         "param:ghost".to_owned(),
-        touch_mir.allocation.span,
+        touch_published.allocation.span,
         FactOrigin::Body,
     ));
     let errors = verify_semantic_contracts(&compiled.mir, std::slice::from_ref(&mutated))
         .expect_err("invented read must reject");
     assert!(errors.iter().any(|e| e.code == "E_CONTRACT_MISMATCH"), "{errors:?}");
 
-    let mut mutated = touch_mir.clone();
+    let mut mutated = touch_published.clone();
     for fact in &mut mutated.transfer_obligations {
         if fact.value.subject == "param:x" && fact.value.requirement == TransferRequirement::Send {
             fact.value.status = TransferStatus::Violated;
@@ -470,15 +503,34 @@ pub fn maybe_wait(ch: Chan<i32>) -> i32 { let _ = ch.recv()
         .expect_err("mutated transfer status must reject");
     assert!(errors.iter().any(|e| e.code == "E_CONTRACT_MISMATCH"), "{errors:?}");
 
+    let mut mutated = touch_published.clone();
+    for fact in &mut mutated.target_availability {
+        if fact.value.target == "native" {
+            fact.value.available = false;
+        }
+    }
+    let errors = verify_semantic_contracts(&compiled.mir, std::slice::from_ref(&mutated))
+        .expect_err("mutated target availability must reject");
+    assert!(errors.iter().any(|e| e.code == "E_CONTRACT_MISMATCH"), "{errors:?}");
+
+    let mut mutated = touch_published.clone();
+    for fact in &mut mutated.target_availability {
+        if fact.value.target == "web" {
+            fact.value.available = true;
+        }
+    }
+    let errors = verify_semantic_contracts(&compiled.mir, std::slice::from_ref(&mutated))
+        .expect_err("enabling unavailable web target must reject");
+    assert!(errors.iter().any(|e| e.code == "E_CONTRACT_MISMATCH"), "{errors:?}");
+
+    let mut mutated = touch_published.clone();
+    mutated.version = 999;
+    let errors = verify_semantic_contracts(&compiled.mir, std::slice::from_ref(&mutated))
+        .expect_err("mutated contract version must reject");
+    assert!(errors.iter().any(|e| e.code == "E_CONTRACT_VERSION"), "{errors:?}");
+
     // Trap fact and unknown facts on other functions.
-    let assert_mir = compiled
-        .mir
-        .functions
-        .iter()
-        .find(|f| f.name == "assert_pos" || f.name.ends_with("__assert_pos"))
-        .map(|f| infer_mir_contract(&compiled.mir, f))
-        .expect("assert MIR");
-    assert!(assert_mir.trap_behavior.iter().any(|f| f.value == "AssertFailed"));
+    assert!(assert_published.trap_behavior.iter().any(|f| f.value == "AssertFailed"));
     let wait_mir = compiled
         .mir
         .functions
@@ -588,9 +640,232 @@ fn audio_callback_contract_declares_no_allocation_or_suspension() {
         mir_contract.possible_suspension.value,
         SuspensionFact::NoSuspend
     );
-    verify_semantic_contracts(&compiled.mir, std::slice::from_ref(&mir_contract))
-        .expect("render MIR contract verifies");
+    verify_semantic_contracts(&compiled.mir, std::slice::from_ref(&render.contract))
+        .expect("published render HIR contract verifies against MIR");
     let _ = fs::remove_dir_all(pkg.parent().expect("case dir"));
+}
+
+#[test]
+fn non_send_holder_survives_erasure_and_specialization_and_package_type_isolation() {
+    let case = "holder_erasure";
+    let dep = package(
+        case,
+        "dep",
+        "1.0.0",
+        "trusted = true",
+        r#"
+pub struct Holder { p: Ptr<i32> }
+pub struct Pair { a: i32, b: i32 }
+pub fn publish<T>(ch: Chan<T>, item: T) { let _ = ch.send(item) }
+pub fn take_holder(h: Holder) -> i32 { 0i32 }
+pub fn edit_pair(mut p: Pair, take q: Pair) -> i32 {
+p.a = 1i32
+p.b += 2i32
+0i32
+}
+pub fn call_via_fn(f: fn(i32) -> i32, x: i32) -> i32 { f(x) }
+pub fn wrap_indirect(f: fn(i32) -> i32, x: i32) -> i32 { call_via_fn(f, x) }
+pub fn take_gen<T>(take x: T) -> i32 { 0i32 }
+pub fn call_take_gen(take h: Holder) -> i32 { take_gen(take h) }
+"#,
+    );
+    let app = package(
+        case,
+        "app",
+        "1.0.0",
+        "trusted = true\n[dependencies]\ndep = { path = \"../dep\", allow_trusted = true }",
+        r#"
+use dep.{take_holder, edit_pair, wrap_indirect}
+pub struct AppOnly { p: Ptr<i32> }
+pub fn run(h: dep.Holder, mut p: dep.Pair, take p2: dep.Pair, f: fn(i32) -> i32) -> i32 {
+wrap_indirect(f, edit_pair(mut p, take p2) + take_holder(h))
+}
+"#,
+    );
+    let compiled_dep = compile_package(&dep, &CompilePkgOptions::default()).expect("compile dep");
+    let dep_iface = &compiled_dep.interfaces["dep"];
+
+    // Specialization with concrete non-Send struct `Holder { p: Ptr<i32> }` must be Violated (never Satisfied).
+    let publish = dep_iface
+        .functions
+        .iter()
+        .find(|f| f.name == "publish")
+        .expect("publish contract")
+        .contract
+        .clone();
+    let mut sub = BTreeMap::new();
+    sub.insert("T".to_owned(), "Holder".to_owned());
+    let spec_holder = publish.specialize("publish_holder", &sub);
+    assert!(spec_holder.transfer_obligations.iter().any(|fact| {
+        fact.value.requirement == TransferRequirement::Send
+            && fact.value.status == TransferStatus::Violated
+    }), "{:?}", spec_holder.transfer_obligations);
+    assert!(spec_holder.transfer_obligations.iter().all(|fact| {
+        !(fact.value.detail.contains("Holder")
+            && fact.value.status == TransferStatus::Satisfied)
+    }), "{:?}", spec_holder.transfer_obligations);
+
+    // Wrapped non-Send Holder and Sync vs Send distinction for `str` / `view i32`.
+    let mut opt_holder = BTreeMap::new();
+    opt_holder.insert("T".to_owned(), "Option<Holder>".to_owned());
+    let spec_opt_holder = publish.specialize("publish_opt_holder", &opt_holder);
+    assert!(spec_opt_holder.transfer_obligations.iter().any(|fact| {
+        fact.value.requirement == TransferRequirement::Send
+            && fact.value.status == TransferStatus::Violated
+    }));
+    let mut str_sub = BTreeMap::new();
+    str_sub.insert("T".to_owned(), "str".to_owned());
+    let spec_str = publish.specialize("publish_str", &str_sub);
+    assert!(spec_str.transfer_obligations.iter().any(|fact| {
+        fact.value.requirement == TransferRequirement::Send
+            && fact.value.status == TransferStatus::Violated
+    }));
+    assert!(spec_str.transfer_obligations.iter().any(|fact| {
+        fact.value.requirement == TransferRequirement::Sync
+            && fact.value.status == TransferStatus::Violated
+    }), "Chan<str> requires Send even for Sync");
+
+    // Unknown concrete type remains Unknown (never Satisfied).
+    let mut unknown_sub = BTreeMap::new();
+    unknown_sub.insert("T".to_owned(), "UnknownExternal".to_owned());
+    let spec_unknown = publish.specialize("publish_unknown", &unknown_sub);
+    assert!(spec_unknown.transfer_obligations.iter().any(|fact| {
+        fact.value.detail == "UnknownExternal"
+            && fact.value.status == TransferStatus::Unknown
+    }), "{:?}", spec_unknown.transfer_obligations);
+
+    // Non-Send Holder carried across MIR type erasure (`Ptr<i32>` -> `Type::U64`).
+    let take_holder = dep_iface
+        .functions
+        .iter()
+        .find(|f| f.name == "take_holder")
+        .expect("take_holder contract")
+        .contract
+        .clone();
+    assert!(take_holder.transfer_obligations.iter().any(|fact| {
+        fact.value.subject == "param:h"
+            && fact.value.requirement == TransferRequirement::Send
+            && fact.value.status == TransferStatus::Violated
+    }));
+    verify_semantic_contracts(&compiled_dep.mir, std::slice::from_ref(&take_holder))
+        .expect("published take_holder contract verifies against erased MIR");
+    let mut forged = take_holder.clone();
+    for fact in &mut forged.transfer_obligations {
+        if fact.value.subject == "param:h" && fact.value.requirement == TransferRequirement::Send {
+            fact.value.status = TransferStatus::Satisfied;
+        }
+    }
+    assert!(
+        verify_semantic_contracts(&compiled_dep.mir, std::slice::from_ref(&forged)).is_err(),
+        "forging Satisfied for erased non-Send Holder must fail MIR verification"
+    );
+
+    // Disjointness, field reads/writes, `take` consumption, and indirect call unknowns.
+    let edit_pair = dep_iface
+        .functions
+        .iter()
+        .find(|f| f.name == "edit_pair")
+        .expect("edit_pair published")
+        .contract
+        .clone();
+    verify_semantic_contracts(&compiled_dep.mir, std::slice::from_ref(&edit_pair))
+        .unwrap_or_else(|errs| panic!("published `edit_pair` failed MIR verify: {errs:?}"));
+    let mut drop_disjoint = edit_pair.clone();
+    drop_disjoint.disjointness.clear();
+    assert!(
+        verify_semantic_contracts(&compiled_dep.mir, std::slice::from_ref(&drop_disjoint))
+            .is_err(),
+        "dropping disjointness fact must fail MIR verification"
+    );
+    let mut drop_consumed = edit_pair.clone();
+    drop_consumed.consumed.clear();
+    assert!(
+        verify_semantic_contracts(&compiled_dep.mir, std::slice::from_ref(&drop_consumed))
+            .is_err(),
+        "dropping `take` consumed fact must fail MIR verification"
+    );
+    for fn_name in ["call_via_fn", "wrap_indirect"] {
+        let published = dep_iface
+            .functions
+            .iter()
+            .find(|f| f.name == fn_name)
+            .unwrap_or_else(|| panic!("missing {fn_name}"))
+            .contract
+            .clone();
+        assert_eq!(published.allocation.value, AllocationFact::Unknown, "{fn_name}");
+        assert_eq!(published.possible_suspension.value, SuspensionFact::Unknown, "{fn_name}");
+        assert!(
+            published
+                .trap_behavior
+                .iter()
+                .any(|f| f.value == "unknown" && f.certainty == Certainty::Unknown),
+            "{fn_name}: {:?}",
+            published.trap_behavior
+        );
+    }
+
+    // `app` defining `AppOnly` must not pollute `dep`'s published interface across the package boundary.
+    let compiled_app = compile_package(&app, &CompilePkgOptions::default()).expect("compile app");
+    assert_eq!(compiled_dep.interfaces["dep"], compiled_app.interfaces["dep"]);
+    let app_dep_holder = compiled_app.interfaces["dep"]
+        .functions
+        .iter()
+        .find(|f| f.name == "take_holder")
+        .expect("app dep take_holder")
+        .contract
+        .clone();
+    verify_semantic_contracts(&compiled_app.mir, std::slice::from_ref(&app_dep_holder))
+        .expect("demangled dep contract still verifies against compiled app MIR");
+
+    // `erase_wrapper("Secret")` must not touch `MySecret<i32>` and must keep `Violated` on `Secret<Ptr<i32>>`.
+    let mut my_secret = take_holder.clone();
+    my_secret.transfer_obligations.push(slime_mir::semantics::Fact::proven(
+        slime_mir::semantics::TransferObligation {
+            subject: "param:s".to_owned(),
+            requirement: TransferRequirement::Send,
+            status: TransferStatus::Satisfied,
+            detail: "MySecret<i32>".to_owned(),
+        },
+        take_holder.allocation.span,
+        FactOrigin::Body,
+    ));
+    my_secret.transfer_obligations.push(slime_mir::semantics::Fact::proven(
+        slime_mir::semantics::TransferObligation {
+            subject: "param:bad".to_owned(),
+            requirement: TransferRequirement::Send,
+            status: TransferStatus::Violated,
+            detail: "Secret<Ptr<i32>>".to_owned(),
+        },
+        take_holder.allocation.span,
+        FactOrigin::Body,
+    ));
+    let erased = my_secret.erase_wrapper("Secret");
+    assert!(erased
+        .transfer_obligations
+        .iter()
+        .any(|fact| fact.value.detail == "MySecret<i32>"));
+    assert!(erased.transfer_obligations.iter().any(|fact| {
+        fact.value.subject == "param:bad"
+            && fact.value.status == TransferStatus::Violated
+            && fact.value.detail == "Ptr<i32>"
+    }));
+
+    // Specialized generic function preserves `param_takes` and `carried_transfer` (populated in `mir_lower.rs`).
+    let take_gen_mono = compiled_dep
+        .mir
+        .functions
+        .iter()
+        .find(|f| f.name.starts_with("__take_gen_mono_"))
+        .expect("take_gen monomorphized MIR");
+    assert_eq!(take_gen_mono.param_takes, vec![true]);
+    assert!(take_gen_mono.carried_transfer.iter().any(|fact| {
+        fact.value.subject == "param:x"
+            && fact.value.requirement == TransferRequirement::Send
+            && fact.value.status == TransferStatus::Violated
+    }), "{:?}", take_gen_mono.carried_transfer);
+
+    let _ = fs::remove_dir_all(dep.parent().expect("case dir"));
+    let _ = app;
 }
 
 #[test]

@@ -904,15 +904,24 @@ impl FunctionContract {
             fact.value = substitute_words(&fact.value, substitutions);
             fact.origin = FactOrigin::Specialization;
         }
+        let type_transfer = out.type_transfer.clone();
         for fact in &mut out.transfer_obligations {
-            let subject = substitute_words(&fact.value.subject, substitutions);
-            let detail = substitute_words(&fact.value.detail, substitutions);
-            let status = if fact.value.status == TransferStatus::Required {
-                let concrete = detail
-                    .strip_prefix("param:")
-                    .or_else(|| subject.strip_prefix("type_param:"))
-                    .unwrap_or(&detail);
-                match out.type_status(concrete, fact.value.requirement) {
+            let orig_subject = fact.value.subject.clone();
+            let orig_detail = fact.value.detail.clone();
+            let subject = substitute_words(&orig_subject, substitutions);
+            let detail = substitute_words(&orig_detail, substitutions);
+            let status = if fact.value.status == TransferStatus::Required
+                && (subject != orig_subject || detail != orig_detail)
+            {
+                let concrete = if !detail.is_empty() && !detail.starts_with("param:") {
+                    detail.as_str()
+                } else {
+                    subject
+                        .strip_prefix("type_param:")
+                        .or_else(|| subject.strip_prefix("param:"))
+                        .unwrap_or(detail.as_str())
+                };
+                match type_transfer_status(&type_transfer, concrete, fact.value.requirement) {
                     Some(status) => status,
                     None => TransferStatus::Unknown,
                 }
@@ -931,72 +940,6 @@ impl FunctionContract {
         out
     }
 
-    /// Resolve a substituted source type spelling against retained nominal
-    /// transfer facts and recursively parsed built-in type forms.
-    fn type_status(&self, text: &str, requirement: TransferRequirement) -> Option<TransferStatus> {
-        let t = text.trim();
-        if t.is_empty() {
-            return None;
-        }
-        if let Some(fact) = self
-            .type_transfer
-            .iter()
-            .find(|fact| fact.value.name == t && fact.value.requirement == requirement)
-        {
-            return Some(fact.value.status);
-        }
-        if matches!(t, "()" | "bool" | "char" | "i8" | "i16" | "i32" | "i64" | "isize"
-            | "u8" | "u16" | "u32" | "u64" | "usize" | "f32" | "f64" | "String"
-            | "StrSpan" | "ByteSpan" | "StrSpan64") {
-            return Some(TransferStatus::Satisfied);
-        }
-        if t == "str"
-            || t.starts_with("view ")
-            || t.starts_with("mut ")
-            || t.starts_with("dyn ")
-            || t.starts_with("fn(")
-            || t.starts_with("&")
-            || t.contains("Ptr<")
-            || t.contains("FnMut")
-            || t.contains("FnOnce")
-            || t.starts_with("Box<dyn")
-        {
-            return Some(TransferStatus::Violated);
-        }
-        for container in [
-            "Option", "Result", "Vec", "Table", "Columns", "Set", "Owned", "Shared", "Box",
-            "Secret", "Chan", "Lock", "Id", "Iter",
-        ] {
-            if let Some(inner) = strip_type_call(t, container) {
-                let mut worst = TransferStatus::Satisfied;
-                for part in split_top_level(inner) {
-                    let status = self.type_status(part, requirement)?;
-                    worst = combine_status(worst, status);
-                }
-                return Some(worst);
-            }
-        }
-        if t.starts_with('[') && t.ends_with(']') {
-            let inside = &t[1..t.len() - 1];
-            if let Some((elem, _)) = split_once_top_level(inside, ';') {
-                return self.type_status(elem, requirement);
-            }
-            return Some(TransferStatus::Violated);
-        }
-        if t.starts_with('(') && t.ends_with(')') {
-            let mut worst = TransferStatus::Satisfied;
-            for part in split_top_level(&t[1..t.len() - 1]) {
-                if part.trim().is_empty() {
-                    continue;
-                }
-                let status = self.type_status(part, requirement)?;
-                worst = combine_status(worst, status);
-            }
-            return Some(worst);
-        }
-        None
-    }
-
     /// Remove an erasing wrapper such as `Secret<...>` from fact details while
     /// retaining the obligation and its requirement.
     pub fn erase_wrapper(&self, wrapper: &str) -> Self {
@@ -1011,10 +954,154 @@ impl FunctionContract {
     }
 }
 
+/// Resolve a substituted source type spelling against retained nominal
+/// transfer facts and recursively parsed built-in type forms.
+fn type_transfer_status(
+    type_transfer: &[Fact<TypeTransferFact>],
+    text: &str,
+    requirement: TransferRequirement,
+) -> Option<TransferStatus> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(fact) = type_transfer
+        .iter()
+        .find(|fact| fact.value.name == t && fact.value.requirement == requirement)
+    {
+        return Some(fact.value.status);
+    }
+    if matches!(t, "()" | "bool" | "char" | "i8" | "i16" | "i32" | "i64" | "isize"
+        | "u8" | "u16" | "u32" | "u64" | "usize" | "f32" | "f64" | "String"
+        | "StrSpan" | "ByteSpan" | "StrSpan64" | "AtomicU64" | "AtomicBool"
+        | "IoError" | "DbError" | "FmtError") {
+        return Some(TransferStatus::Satisfied);
+    }
+    if t.starts_with("mut ")
+        || t.starts_with("&mut ")
+        || t.starts_with("Ptr<")
+        || t.starts_with("MutPtr<")
+        || t.starts_with("FnMut")
+        || t.starts_with("FnOnce")
+        || t.starts_with("fn(")
+        || t.starts_with("Box<dyn")
+        || t.starts_with("ColumnsView")
+        || t.starts_with("MapEntry")
+        || t.starts_with("WaitEvent")
+    {
+        return Some(TransferStatus::Violated);
+    }
+    if t == "str" || t.starts_with("dyn ") {
+        return Some(match requirement {
+            TransferRequirement::Send => TransferStatus::Violated,
+            TransferRequirement::Sync => TransferStatus::Satisfied,
+        });
+    }
+    if let Some(inner) = t.strip_prefix("view ").or_else(|| t.strip_prefix('&')) {
+        return match requirement {
+            TransferRequirement::Send => Some(TransferStatus::Violated),
+            TransferRequirement::Sync => type_transfer_status(type_transfer, inner, requirement),
+        };
+    }
+    for container in [
+        "Option", "Result", "Vec", "Map", "Table", "Columns", "Set", "Owned", "Shared", "Box",
+        "Secret", "Id", "Iter",
+    ] {
+        if let Some(inner) = strip_type_call(t, container) {
+            let mut worst = TransferStatus::Satisfied;
+            for part in split_top_level(inner) {
+                let status = type_transfer_status(type_transfer, part, requirement)?;
+                worst = combine_status(worst, status);
+            }
+            return Some(worst);
+        }
+    }
+    for container in ["Chan", "Lock"] {
+        if let Some(inner) = strip_type_call(t, container) {
+            let mut worst = TransferStatus::Satisfied;
+            for part in split_top_level(inner) {
+                let status =
+                    type_transfer_status(type_transfer, part, TransferRequirement::Send)?;
+                worst = combine_status(worst, status);
+            }
+            return Some(worst);
+        }
+    }
+    if t.starts_with('[') && t.ends_with(']') {
+        let inside = &t[1..t.len() - 1];
+        if let Some((elem, _)) = split_once_top_level(inside, ';') {
+            return type_transfer_status(type_transfer, elem, requirement);
+        }
+        return match requirement {
+            TransferRequirement::Send => Some(TransferStatus::Violated),
+            TransferRequirement::Sync => type_transfer_status(type_transfer, inside, requirement),
+        };
+    }
+    if t.starts_with('(') && t.ends_with(')') {
+        let mut worst = TransferStatus::Satisfied;
+        for part in split_top_level(&t[1..t.len() - 1]) {
+            if part.trim().is_empty() {
+                continue;
+            }
+            let status = type_transfer_status(type_transfer, part, requirement)?;
+            worst = combine_status(worst, status);
+        }
+        return Some(worst);
+    }
+    None
+}
+
+fn strip_pkg_mangle_words(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if is_ident_byte(bytes[idx]) {
+            let start = idx;
+            while idx < bytes.len() && is_ident_byte(bytes[idx]) {
+                idx += 1;
+            }
+            let word = &text[start..idx];
+            if let Some(rest) = word.strip_prefix("__pkg_") {
+                if let Some((_, item)) = rest.split_once("__") {
+                    out.push_str(item);
+                    continue;
+                }
+            }
+            out.push_str(word);
+        } else {
+            let ch = text[idx..].chars().next().expect("valid utf-8 boundary");
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
 fn substitute_words(text: &str, substitutions: &BTreeMap<String, String>) -> String {
-    let mut out = text.to_owned();
-    for (from, to) in substitutions {
-        out = out.replace(from, to);
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if is_ident_byte(bytes[idx]) {
+            let start = idx;
+            while idx < bytes.len() && is_ident_byte(bytes[idx]) {
+                idx += 1;
+            }
+            let word = &text[start..idx];
+            match substitutions.get(word) {
+                Some(replacement) => out.push_str(replacement),
+                None => out.push_str(word),
+            }
+        } else {
+            let ch = text[idx..].chars().next().expect("valid utf-8 boundary");
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
     }
     out
 }
@@ -1024,6 +1111,13 @@ fn erase_type_wrapper(text: &str, wrapper: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(pos) = rest.find(&prefix) {
+        let before_is_ident = pos > 0 && is_ident_byte(rest.as_bytes()[pos - 1]);
+        if before_is_ident {
+            let split = pos + prefix.len();
+            out.push_str(&rest[..split]);
+            rest = &rest[split..];
+            continue;
+        }
         out.push_str(&rest[..pos]);
         let after = &rest[pos + prefix.len()..];
         let mut depth = 1usize;
@@ -1163,430 +1257,473 @@ fn push_unique_fact<T: PartialEq>(facts: &mut Vec<Fact<T>>, fact: Fact<T>) {
     }
 }
 
-fn place_label(func: &Function, place: &Place) -> String {
-    let name = func
-        .locals
-        .get(place.local.index())
-        .map(|decl| {
-            if decl.name.is_empty() || decl.name == "_" {
-                format!("{}#{}", if decl.is_temporary { "temp" } else { "local" }, place.local.0)
-            } else {
-                decl.name.clone()
-            }
-        })
-        .unwrap_or_else(|| format!("local#{}", place.local.0));
-    let mut label = if place.local.index() < func.param_count {
-        format!("param:{name}")
-    } else {
-        format!("local:{name}")
-    };
-    for projection in &place.projections {
-        match projection {
-            Projection::Field(index) => label.push_str(&format!(".f{index}")),
-            Projection::Index(local) => label.push_str(&format!("[local#{}]", local.0)),
-            Projection::Deref => label.push('*'),
-            Projection::Downcast(variant) => label.push_str(&format!(".variant{variant}")),
+struct MirContractScan<'a> {
+    module: &'a Module,
+    func: &'a Function,
+    contract: FunctionContract,
+    field_accesses: BTreeMap<String, BTreeMap<String, Span>>,
+}
+
+impl<'a> MirContractScan<'a> {
+    fn place_label(&mut self, place: &Place, span: Span) -> Option<String> {
+        if place.local.index() >= self.func.param_count {
+            return None;
         }
-    }
-    label
-}
-
-fn note_read(contract: &mut FunctionContract, func: &Function, place: &Place, span: Span) {
-    push_unique_fact(
-        &mut contract.reads,
-        Fact::proven(place_label(func, place), span, FactOrigin::Body),
-    );
-}
-
-fn note_write(contract: &mut FunctionContract, func: &Function, place: &Place, span: Span) {
-    push_unique_fact(
-        &mut contract.writes,
-        Fact::proven(place_label(func, place), span, FactOrigin::Body),
-    );
-}
-
-fn note_consumed(contract: &mut FunctionContract, func: &Function, place: &Place, span: Span) {
-    push_unique_fact(
-        &mut contract.consumed,
-        Fact::proven(place_label(func, place), span, FactOrigin::Body),
-    );
-}
-
-fn note_trap(contract: &mut FunctionContract, code: TrapCode, span: Span) {
-    push_unique_fact(
-        &mut contract.trap_behavior,
-        Fact::proven(code.as_str().to_owned(), span, FactOrigin::Body),
-    );
-}
-
-fn note_operand(
-    contract: &mut FunctionContract,
-    func: &Function,
-    operand: &Operand,
-    span: Span,
-) {
-    match operand {
-        Operand::Copy(place) => note_read(contract, func, place, span),
-        Operand::Move(place) => {
-            note_read(contract, func, place, span);
-            note_consumed(contract, func, place, span);
-        }
-        Operand::Const(_) | Operand::FuncRef(_) => {}
-    }
-}
-
-fn note_rvalue(
-    contract: &mut FunctionContract,
-    func: &Function,
-    rvalue: &Rvalue,
-    span: Span,
-) {
-    match rvalue {
-        Rvalue::Use(operand) => note_operand(contract, func, operand, span),
-        Rvalue::Borrow { place, .. } => note_read(contract, func, place, span),
-        Rvalue::BinaryOp { op, lhs, rhs } => {
-            note_operand(contract, func, lhs, span);
-            note_operand(contract, func, rhs, span);
-            match op {
-                crate::ir::BinOp::CheckedAdd
-                | crate::ir::BinOp::CheckedSub
-                | crate::ir::BinOp::CheckedMul
-                | crate::ir::BinOp::CheckedDiv
-                | crate::ir::BinOp::CheckedRem => {
-                    note_trap(contract, TrapCode::IntegerOverflow, span)
+        let decl = self.func.locals.get(place.local.index())?;
+        let name = if decl.name.is_empty() || decl.name == "_" {
+            format!("local#{}", place.local.0)
+        } else {
+            decl.name.clone()
+        };
+        let root = format!("param:{name}");
+        let mut label = root.clone();
+        let mut cur_ty = &decl.ty;
+        for projection in &place.projections {
+            match projection {
+                Projection::Deref => {
+                    if let Type::Ref { inner, .. } = cur_ty {
+                        cur_ty = inner;
+                    }
                 }
-                _ => {}
-            }
-            match op {
-                crate::ir::BinOp::CheckedDiv | crate::ir::BinOp::CheckedRem => {
-                    note_trap(contract, TrapCode::DivideByZero, span);
+                Projection::Field(index) => {
+                    let field = match cur_ty {
+                        Type::Struct(sid) => self
+                            .module
+                            .structs
+                            .get(sid.index())
+                            .and_then(|def| def.fields.get(*index as usize)),
+                        _ => None,
+                    };
+                    if let Some(field) = field {
+                        label.push('.');
+                        label.push_str(&field.name);
+                        cur_ty = &field.ty;
+                    } else {
+                        label.push_str(&format!(".f{index}"));
+                    }
                 }
-                crate::ir::BinOp::Shl | crate::ir::BinOp::Shr => {
-                    note_trap(contract, TrapCode::IntegerOverflow, span);
+                Projection::Index(_) => {
+                    label.push_str("[]");
+                    match cur_ty {
+                        Type::Array(elem, _) | Type::Slice { elem, .. } => cur_ty = elem,
+                        _ => {}
+                    }
                 }
-                _ => {}
+                Projection::Downcast(variant) => {
+                    label.push_str(&format!(".variant{variant}"));
+                }
             }
         }
-        Rvalue::UnaryOp { op, operand } => {
-            note_operand(contract, func, operand, span);
-            if matches!(op, crate::ir::UnOp::CheckedNeg) {
-                note_trap(contract, TrapCode::IntegerOverflow, span);
+        if let Some(rest) = label.strip_prefix(&format!("{root}.")) {
+            if !rest.contains('.') && !rest.contains('[') {
+                let entry = self
+                    .field_accesses
+                    .entry(root)
+                    .or_default()
+                    .entry(rest.to_owned())
+                    .or_insert(span);
+                if span < *entry {
+                    *entry = span;
+                }
             }
         }
-        Rvalue::Cast { operand, .. } => note_operand(contract, func, operand, span),
-        Rvalue::Aggregate { operands, .. } => {
-            for operand in operands {
-                note_operand(contract, func, operand, span);
-            }
-        }
-        Rvalue::EnumTag(place)
-        | Rvalue::TableLen { table: place }
-        | Rvalue::FreezeBuffer { table: place }
-        | Rvalue::TableIntoColumns { table: place }
-        | Rvalue::ColumnsLen { columns: place }
-        | Rvalue::ColumnsCap { columns: place } => note_read(contract, func, place, span),
-        Rvalue::StaticBytes(_) | Rvalue::ReadGlobal(_) => {}
-        Rvalue::Subslice {
-            place, start, end, ..
-        } => {
-            note_read(contract, func, place, span);
-            note_operand(contract, func, start, span);
-            note_operand(contract, func, end, span);
-            note_trap(contract, TrapCode::OutOfBounds, span);
-        }
-        Rvalue::SliceOffset { base, sub } => {
-            note_read(contract, func, base, span);
-            note_read(contract, func, sub, span);
-            note_trap(contract, TrapCode::OutOfBounds, span);
-        }
-        Rvalue::Len(place) => note_read(contract, func, place, span),
-        Rvalue::TableNew { table_id: _, capacity } => {
-            note_operand(contract, func, capacity, span)
-        }
-        Rvalue::BufferView { table, .. } => note_read(contract, func, table, span),
-        Rvalue::TableContains { table, handle } => {
-            note_read(contract, func, table, span);
-            note_operand(contract, func, handle, span);
-        }
-        Rvalue::TableInsert { table, value } => {
-            note_read(contract, func, table, span);
-            note_write(contract, func, table, span);
-            note_operand(contract, func, value, span);
-        }
-        Rvalue::TableTryInsert { table, value, .. } => {
-            note_read(contract, func, table, span);
-            note_write(contract, func, table, span);
-            note_operand(contract, func, value, span);
-        }
-        Rvalue::TableGet { table, handle } => {
-            note_read(contract, func, table, span);
-            note_operand(contract, func, handle, span);
-        }
-        Rvalue::TableGetMut { table, handle } => {
-            note_read(contract, func, table, span);
-            note_write(contract, func, table, span);
-            note_operand(contract, func, handle, span);
-        }
-        Rvalue::TableGetAt { table: _, dense_index }
-        | Rvalue::TableHandleAt { table: _, dense_index } => {
-            note_operand(contract, func, dense_index, span);
-        }
-        Rvalue::ColumnsNew { capacity, .. } => note_operand(contract, func, capacity, span),
-        Rvalue::ColumnsTryPush { columns, value, .. } => {
-            note_read(contract, func, columns, span);
-            note_write(contract, func, columns, span);
-            note_operand(contract, func, value, span);
-        }
-        Rvalue::ColumnsGetAt { columns, index } => {
-            note_read(contract, func, columns, span);
-            note_operand(contract, func, index, span);
-        }
-        Rvalue::ColumnsProject { columns, .. } => note_read(contract, func, columns, span),
-        Rvalue::ColumnsViewLen { view } | Rvalue::ColumnsViewField { view, .. } => {
-            note_read(contract, func, view, span)
-        }
-        Rvalue::ColumnsIntoTable { columns, .. } => note_read(contract, func, columns, span),
-        Rvalue::Alloc { count, .. } => note_operand(contract, func, count, span),
+        Some(label)
     }
-}
 
-fn note_statement(contract: &mut FunctionContract, func: &Function, statement: &Statement) {
-    match statement {
-        Statement::Assign {
-            place,
-            rvalue,
-            span,
-        } => {
-            note_write(contract, func, place, *span);
-            note_rvalue(contract, func, rvalue, *span);
-        }
-        Statement::WriteGlobal { value, span, .. } => {
-            note_operand(contract, func, value, *span);
-        }
-        Statement::TableReserve {
-            table,
-            additional,
-            span,
-        } => {
-            note_read(contract, func, table, *span);
-            note_write(contract, func, table, *span);
-            note_operand(contract, func, additional, *span);
-        }
-        Statement::TableSet {
-            table,
-            handle,
-            value,
-            span,
-        } => {
-            note_read(contract, func, table, *span);
-            note_write(contract, func, table, *span);
-            note_operand(contract, func, handle, *span);
-            note_operand(contract, func, value, *span);
-        }
-        Statement::TableSetAt {
-            table,
-            dense_index,
-            value,
-            span,
-        } => {
-            note_read(contract, func, table, *span);
-            note_write(contract, func, table, *span);
-            note_operand(contract, func, dense_index, *span);
-            note_operand(contract, func, value, *span);
-        }
-        Statement::TableRemove {
-            table,
-            handle,
-            dst,
-            span,
-        }
-        | Statement::TableSwapRemove {
-            table,
-            handle,
-            dst,
-            span,
-        } => {
-            note_read(contract, func, table, *span);
-            note_write(contract, func, table, *span);
-            note_operand(contract, func, handle, *span);
-            if let Some(dst) = dst {
-                note_write(contract, func, dst, *span);
-            }
-        }
-        Statement::TableRetainMut {
-            table,
-            extra_args,
-            span,
-            ..
-        } => {
-            note_read(contract, func, table, *span);
-            note_write(contract, func, table, *span);
-            for arg in extra_args {
-                note_operand(contract, func, arg, *span);
-            }
-        }
-        Statement::TablePairMut {
-            table,
-            handle_a,
-            handle_b,
-            extra_args,
-            span,
-            ..
-        } => {
-            note_read(contract, func, table, *span);
-            note_write(contract, func, table, *span);
-            note_operand(contract, func, handle_a, *span);
-            note_operand(contract, func, handle_b, *span);
-            for arg in extra_args {
-                note_operand(contract, func, arg, *span);
-            }
-        }
-        Statement::TableForEachPairMut {
-            table,
-            extra_args,
-            span,
-            ..
-        } => {
-            note_read(contract, func, table, *span);
-            note_write(contract, func, table, *span);
-            for arg in extra_args {
-                note_operand(contract, func, arg, *span);
-            }
-        }
-        Statement::ColumnsReserve {
-            columns,
-            additional,
-            span,
-        } => {
-            note_read(contract, func, columns, *span);
-            note_write(contract, func, columns, *span);
-            note_operand(contract, func, additional, *span);
-        }
-        Statement::ColumnsClear { columns, span } => {
-            note_read(contract, func, columns, *span);
-            note_write(contract, func, columns, *span);
-        }
-        Statement::ColumnsPush {
-            columns,
-            value,
-            span,
-        } => {
-            note_read(contract, func, columns, *span);
-            note_write(contract, func, columns, *span);
-            note_operand(contract, func, value, *span);
-        }
-        Statement::ColumnsSetAt {
-            columns,
-            index,
-            value,
-            span,
-        } => {
-            note_read(contract, func, columns, *span);
-            note_write(contract, func, columns, *span);
-            note_operand(contract, func, index, *span);
-            note_operand(contract, func, value, *span);
-        }
-        Statement::ColumnsPop { columns, dst, span } => {
-            note_read(contract, func, columns, *span);
-            note_write(contract, func, columns, *span);
-            if let Some(dst) = dst {
-                note_write(contract, func, dst, *span);
-            }
-        }
-        Statement::ColumnsRemove {
-            columns,
-            index,
-            dst,
-            span,
-        }
-        | Statement::ColumnsSwapRemove {
-            columns,
-            index,
-            dst,
-            span,
-        } => {
-            note_read(contract, func, columns, *span);
-            note_write(contract, func, columns, *span);
-            note_operand(contract, func, index, *span);
-            if let Some(dst) = dst {
-                note_write(contract, func, dst, *span);
-            }
-        }
-        Statement::ColumnsRetainMut {
-            columns,
-            extra_args,
-            span,
-            ..
-        } => {
-            note_read(contract, func, columns, *span);
-            note_write(contract, func, columns, *span);
-            for arg in extra_args {
-                note_operand(contract, func, arg, *span);
-            }
-        }
-        Statement::ColumnsWithAt {
-            columns,
-            index,
-            extra_args,
-            dst,
-            span,
-            ..
-        } => {
-            note_read(contract, func, columns, *span);
-            note_write(contract, func, columns, *span);
-            note_operand(contract, func, index, *span);
-            for arg in extra_args {
-                note_operand(contract, func, arg, *span);
-            }
-            if let Some(dst) = dst {
-                note_write(contract, func, dst, *span);
-            }
-        }
-        Statement::Swap { a, b, span } => {
-            note_read(contract, func, a, *span);
-            note_read(contract, func, b, *span);
-            note_write(contract, func, a, *span);
-            note_write(contract, func, b, *span);
-        }
-        Statement::CapabilityCall {
-            cap,
-            method,
-            args,
-            dst,
-            span,
-        } => {
+    fn note_read(&mut self, place: &Place, span: Span) {
+        if let Some(label) = self.place_label(place, span) {
             push_unique_fact(
-                &mut contract.effects,
-                Fact::proven(cap.clone(), *span, FactOrigin::Body),
+                &mut self.contract.reads,
+                Fact::proven(label, span, FactOrigin::Body),
             );
-            if capability_method_may_suspend(method) {
-                contract.possible_suspension = Fact::proven(
-                    SuspensionFact::MaySuspend,
-                    *span,
-                    FactOrigin::Body,
+        }
+    }
+
+    fn note_write(&mut self, place: &Place, span: Span) {
+        if let Some(label) = self.place_label(place, span) {
+            push_unique_fact(
+                &mut self.contract.writes,
+                Fact::proven(label, span, FactOrigin::Body),
+            );
+        }
+    }
+
+    fn note_consumed(&mut self, place: &Place, span: Span) {
+        if crate::verify::place_type(self.module, self.func, place)
+            .is_ok_and(|(ty, _)| self.module.is_type_copy(&ty))
+        {
+            return;
+        }
+        if let Some(label) = self.place_label(place, span) {
+            push_unique_fact(
+                &mut self.contract.consumed,
+                Fact::proven(label, span, FactOrigin::Body),
+            );
+        }
+    }
+
+    fn note_operand(&mut self, operand: &Operand, span: Span) {
+        match operand {
+            Operand::Copy(place) => self.note_read(place, span),
+            Operand::Move(place) => {
+                self.note_read(place, span);
+                self.note_consumed(place, span);
+            }
+            Operand::Const(_) | Operand::FuncRef(_) => {}
+        }
+    }
+
+    fn note_trap(&mut self, code: TrapCode, span: Span) {
+        push_unique_fact(
+            &mut self.contract.trap_behavior,
+            Fact::proven(code.as_str().to_owned(), span, FactOrigin::Body),
+        );
+    }
+
+    fn note_rvalue(&mut self, rvalue: &Rvalue, span: Span) {
+        match rvalue {
+            Rvalue::Use(operand) => self.note_operand(operand, span),
+            Rvalue::Borrow { place, .. } => self.note_read(place, span),
+            Rvalue::BinaryOp { op, lhs, rhs } => {
+                self.note_operand(lhs, span);
+                self.note_operand(rhs, span);
+                match op {
+                    crate::ir::BinOp::CheckedAdd
+                    | crate::ir::BinOp::CheckedSub
+                    | crate::ir::BinOp::CheckedMul
+                    | crate::ir::BinOp::CheckedDiv
+                    | crate::ir::BinOp::CheckedRem => {
+                        self.note_trap(TrapCode::IntegerOverflow, span)
+                    }
+                    _ => {}
+                }
+                match op {
+                    crate::ir::BinOp::CheckedDiv | crate::ir::BinOp::CheckedRem => {
+                        self.note_trap(TrapCode::DivideByZero, span);
+                    }
+                    crate::ir::BinOp::Shl | crate::ir::BinOp::Shr => {
+                        self.note_trap(TrapCode::IntegerOverflow, span);
+                    }
+                    _ => {}
+                }
+            }
+            Rvalue::UnaryOp { op, operand } => {
+                self.note_operand(operand, span);
+                if matches!(op, crate::ir::UnOp::CheckedNeg) {
+                    self.note_trap(TrapCode::IntegerOverflow, span);
+                }
+            }
+            Rvalue::Cast { operand, .. } => self.note_operand(operand, span),
+            Rvalue::Aggregate { operands, .. } => {
+                for operand in operands {
+                    self.note_operand(operand, span);
+                }
+            }
+            Rvalue::EnumTag(place)
+            | Rvalue::TableLen { table: place }
+            | Rvalue::FreezeBuffer { table: place }
+            | Rvalue::TableIntoColumns { table: place }
+            | Rvalue::ColumnsLen { columns: place }
+            | Rvalue::ColumnsCap { columns: place } => self.note_read(place, span),
+            Rvalue::StaticBytes(_) | Rvalue::ReadGlobal(_) => {}
+            Rvalue::Subslice {
+                place, start, end, ..
+            } => {
+                self.note_read(place, span);
+                self.note_operand(start, span);
+                self.note_operand(end, span);
+                self.note_trap(TrapCode::OutOfBounds, span);
+            }
+            Rvalue::SliceOffset { base, sub } => {
+                self.note_read(base, span);
+                self.note_read(sub, span);
+                self.note_trap(TrapCode::OutOfBounds, span);
+            }
+            Rvalue::Len(place) => self.note_read(place, span),
+            Rvalue::TableNew { capacity, .. } => self.note_operand(capacity, span),
+            Rvalue::BufferView { table, .. } => self.note_read(table, span),
+            Rvalue::TableContains { table, handle } => {
+                self.note_read(table, span);
+                self.note_operand(handle, span);
+            }
+            Rvalue::TableInsert { table, value } => {
+                self.note_read(table, span);
+                self.note_write(table, span);
+                self.note_operand(value, span);
+            }
+            Rvalue::TableTryInsert { table, value, .. } => {
+                self.note_read(table, span);
+                self.note_write(table, span);
+                self.note_operand(value, span);
+            }
+            Rvalue::TableGet { table, handle } => {
+                self.note_read(table, span);
+                self.note_operand(handle, span);
+            }
+            Rvalue::TableGetMut { table, handle } => {
+                self.note_read(table, span);
+                self.note_write(table, span);
+                self.note_operand(handle, span);
+            }
+            Rvalue::TableGetAt { dense_index, .. }
+            | Rvalue::TableHandleAt { dense_index, .. } => {
+                self.note_operand(dense_index, span);
+            }
+            Rvalue::ColumnsNew { capacity, .. } => self.note_operand(capacity, span),
+            Rvalue::ColumnsTryPush { columns, value, .. } => {
+                self.note_read(columns, span);
+                self.note_write(columns, span);
+                self.note_operand(value, span);
+            }
+            Rvalue::ColumnsGetAt { columns, index } => {
+                self.note_read(columns, span);
+                self.note_operand(index, span);
+            }
+            Rvalue::ColumnsProject { columns, .. } => self.note_read(columns, span),
+            Rvalue::ColumnsViewLen { view } | Rvalue::ColumnsViewField { view, .. } => {
+                self.note_read(view, span)
+            }
+            Rvalue::ColumnsIntoTable { columns, .. } => self.note_read(columns, span),
+            Rvalue::Alloc { count, .. } => self.note_operand(count, span),
+        }
+    }
+
+    fn note_statement(&mut self, statement: &Statement) {
+        match statement {
+            Statement::Assign {
+                place,
+                rvalue,
+                span,
+            } => {
+                self.note_write(place, *span);
+                self.note_rvalue(rvalue, *span);
+            }
+            Statement::WriteGlobal { value, span, .. } => self.note_operand(value, *span),
+            Statement::TableReserve {
+                table,
+                additional,
+                span,
+            } => {
+                self.note_read(table, *span);
+                self.note_write(table, *span);
+                self.note_operand(additional, *span);
+            }
+            Statement::TableSet {
+                table,
+                handle,
+                value,
+                span,
+            } => {
+                self.note_read(table, *span);
+                self.note_write(table, *span);
+                self.note_operand(handle, *span);
+                self.note_operand(value, *span);
+            }
+            Statement::TableSetAt {
+                table,
+                dense_index,
+                value,
+                span,
+            } => {
+                self.note_read(table, *span);
+                self.note_write(table, *span);
+                self.note_operand(dense_index, *span);
+                self.note_operand(value, *span);
+            }
+            Statement::TableRemove {
+                table,
+                handle,
+                dst,
+                span,
+            }
+            | Statement::TableSwapRemove {
+                table,
+                handle,
+                dst,
+                span,
+            } => {
+                self.note_read(table, *span);
+                self.note_write(table, *span);
+                self.note_operand(handle, *span);
+                if let Some(dst) = dst {
+                    self.note_write(dst, *span);
+                }
+            }
+            Statement::TableRetainMut {
+                table,
+                extra_args,
+                span,
+                ..
+            } => {
+                self.note_read(table, *span);
+                self.note_write(table, *span);
+                for arg in extra_args {
+                    self.note_operand(arg, *span);
+                }
+            }
+            Statement::TablePairMut {
+                table,
+                handle_a,
+                handle_b,
+                extra_args,
+                span,
+                ..
+            } => {
+                self.note_read(table, *span);
+                self.note_write(table, *span);
+                self.note_operand(handle_a, *span);
+                self.note_operand(handle_b, *span);
+                for arg in extra_args {
+                    self.note_operand(arg, *span);
+                }
+            }
+            Statement::TableForEachPairMut {
+                table,
+                extra_args,
+                span,
+                ..
+            } => {
+                self.note_read(table, *span);
+                self.note_write(table, *span);
+                for arg in extra_args {
+                    self.note_operand(arg, *span);
+                }
+            }
+            Statement::ColumnsReserve {
+                columns,
+                additional,
+                span,
+            } => {
+                self.note_read(columns, *span);
+                self.note_write(columns, *span);
+                self.note_operand(additional, *span);
+            }
+            Statement::ColumnsClear { columns, span } => {
+                self.note_read(columns, *span);
+                self.note_write(columns, *span);
+            }
+            Statement::ColumnsPush {
+                columns,
+                value,
+                span,
+            } => {
+                self.note_read(columns, *span);
+                self.note_write(columns, *span);
+                self.note_operand(value, *span);
+            }
+            Statement::ColumnsSetAt {
+                columns,
+                index,
+                value,
+                span,
+            } => {
+                self.note_read(columns, *span);
+                self.note_write(columns, *span);
+                self.note_operand(index, *span);
+                self.note_operand(value, *span);
+            }
+            Statement::ColumnsPop { columns, dst, span } => {
+                self.note_read(columns, *span);
+                self.note_write(columns, *span);
+                if let Some(dst) = dst {
+                    self.note_write(dst, *span);
+                }
+            }
+            Statement::ColumnsRemove {
+                columns,
+                index,
+                dst,
+                span,
+            }
+            | Statement::ColumnsSwapRemove {
+                columns,
+                index,
+                dst,
+                span,
+            } => {
+                self.note_read(columns, *span);
+                self.note_write(columns, *span);
+                self.note_operand(index, *span);
+                if let Some(dst) = dst {
+                    self.note_write(dst, *span);
+                }
+            }
+            Statement::ColumnsRetainMut {
+                columns,
+                extra_args,
+                span,
+                ..
+            } => {
+                self.note_read(columns, *span);
+                self.note_write(columns, *span);
+                for arg in extra_args {
+                    self.note_operand(arg, *span);
+                }
+            }
+            Statement::ColumnsWithAt {
+                columns,
+                index,
+                extra_args,
+                dst,
+                span,
+                ..
+            } => {
+                self.note_read(columns, *span);
+                self.note_write(columns, *span);
+                self.note_operand(index, *span);
+                for arg in extra_args {
+                    self.note_operand(arg, *span);
+                }
+                if let Some(dst) = dst {
+                    self.note_write(dst, *span);
+                }
+            }
+            Statement::Swap { a, b, span } => {
+                self.note_read(a, *span);
+                self.note_read(b, *span);
+                self.note_write(a, *span);
+                self.note_write(b, *span);
+            }
+            Statement::CapabilityCall {
+                cap,
+                method,
+                args,
+                dst,
+                span,
+            } => {
+                push_unique_fact(
+                    &mut self.contract.effects,
+                    Fact::proven(cap.clone(), *span, FactOrigin::Body),
+                );
+                if capability_method_may_suspend(method) {
+                    self.contract.possible_suspension = Fact::proven(
+                        SuspensionFact::MaySuspend,
+                        *span,
+                        FactOrigin::Body,
+                    );
+                }
+                for arg in args {
+                    self.note_operand(arg, *span);
+                }
+                if let Some(dst) = dst {
+                    self.note_write(dst, *span);
+                }
+            }
+            Statement::Print { value, span, .. } => {
+                if let Some(value) = value {
+                    self.note_operand(value, *span);
+                }
+                push_unique_fact(
+                    &mut self.contract.effects,
+                    Fact::proven("io".to_owned(), *span, FactOrigin::Body),
                 );
             }
-            for arg in args {
-                note_operand(contract, func, arg, *span);
+            Statement::Drop { place, span } => self.note_read(place, *span),
+            Statement::StorageLive { .. } | Statement::StorageDead { .. } | Statement::Nop { .. } => {}
+            Statement::Assert { cond, code, span } => {
+                self.note_operand(cond, *span);
+                self.note_trap(*code, *span);
             }
-            if let Some(dst) = dst {
-                note_write(contract, func, dst, *span);
-            }
-        }
-        Statement::Print { value, span, .. } => {
-            if let Some(value) = value {
-                note_operand(contract, func, value, *span);
-            }
-            push_unique_fact(
-                &mut contract.effects,
-                Fact::proven("io".to_owned(), *span, FactOrigin::Body),
-            );
-        }
-        Statement::Drop { place, span } => note_read(contract, func, place, *span),
-        Statement::StorageLive { .. } | Statement::StorageDead { .. } | Statement::Nop { .. } => {}
-        Statement::Assert { cond, code, span } => {
-            note_operand(contract, func, cond, *span);
-            note_trap(contract, *code, *span);
         }
     }
 }
@@ -1628,26 +1765,48 @@ fn intrinsic_may_suspend(intrinsic: &MirIntrinsic) -> bool {
     )
 }
 
-fn mir_transfer_status(module: &Module, ty: &Type) -> TransferStatus {
-    fn check(module: &Module, ty: &Type, seen: &mut Vec<Type>) -> bool {
-        if seen.iter().any(|seen_ty| seen_ty == ty) {
+fn mir_transfer_status(
+    module: &Module,
+    ty: &Type,
+    requirement: TransferRequirement,
+) -> TransferStatus {
+    fn check(
+        module: &Module,
+        ty: &Type,
+        requirement: TransferRequirement,
+        seen: &mut Vec<(Type, TransferRequirement)>,
+    ) -> bool {
+        if seen.iter().any(|(seen_ty, seen_req)| seen_ty == ty && *seen_req == requirement) {
             return true;
         }
-        seen.push(ty.clone());
+        seen.push((ty.clone(), requirement));
         let ok = match ty {
             Type::Unit | Type::Bool | Type::I32 | Type::I64 | Type::U32 | Type::U64
             | Type::F32 | Type::F64 | Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => true,
-            Type::Ref { .. } | Type::Slice { .. } | Type::ColumnsView { .. } | Type::Func(_) => {
-                false
+            Type::Func(_) => false,
+            Type::Ref { mutable, inner } => {
+                requirement == TransferRequirement::Sync
+                    && !*mutable
+                    && check(module, inner, requirement, seen)
             }
-            Type::Tuple(items) => items.iter().all(|ty| check(module, ty, seen)),
-            Type::Array(inner, _) => check(module, inner, seen),
+            Type::Slice { mutable, elem } => {
+                requirement == TransferRequirement::Sync
+                    && !*mutable
+                    && check(module, elem, requirement, seen)
+            }
+            Type::ColumnsView { mutable, .. } => {
+                requirement == TransferRequirement::Sync && !*mutable
+            }
+            Type::Tuple(items) => items.iter().all(|ty| check(module, ty, requirement, seen)),
+            Type::Array(inner, _) => check(module, inner, requirement, seen),
             Type::Struct(id) => {
                 if module.linear_structs.contains(id) {
                     false
                 } else {
                     module.structs.get(id.index()).is_some_and(|def| {
-                        def.fields.iter().all(|field| check(module, &field.ty, seen))
+                        def.fields
+                            .iter()
+                            .all(|field| check(module, &field.ty, requirement, seen))
                     })
                 }
             }
@@ -1656,27 +1815,30 @@ fn mir_transfer_status(module: &Module, ty: &Type) -> TransferStatus {
                     false
                 } else {
                     module.enums.get(id.index()).is_some_and(|def| {
-                        def.variants
-                            .iter()
-                            .all(|variant| variant.payload.iter().all(|ty| check(module, ty, seen)))
+                        def.variants.iter().all(|variant| {
+                            variant
+                                .payload
+                                .iter()
+                                .all(|ty| check(module, ty, requirement, seen))
+                        })
                     })
                 }
             }
             Type::Table(elem) | Type::Columns(elem) => module
                 .table_types
                 .get(elem.index())
-                .is_some_and(|def| check(module, &def.elem_ty, seen)),
+                .is_some_and(|def| check(module, &def.elem_ty, requirement, seen)),
             Type::Handle(table) => module
                 .tables
                 .get(table.index())
                 .and_then(|def| module.table_types.get(def.elem_type.index()))
-                .is_some_and(|def| check(module, &def.elem_ty, seen)),
+                .is_some_and(|def| check(module, &def.elem_ty, requirement, seen)),
         };
         seen.pop();
         ok
     }
     let mut seen = Vec::new();
-    if check(module, ty, &mut seen) {
+    if check(module, ty, requirement, &mut seen) {
         TransferStatus::Satisfied
     } else {
         TransferStatus::Violated
@@ -1705,6 +1867,15 @@ fn mir_direct_contract(module: &Module, func: &Function) -> FunctionContract {
             &mut contract.effects,
             Fact::proven("@no_alloc".to_owned(), func.span, FactOrigin::Declared),
         );
+    }
+
+    for (index, decl) in func.param_locals().iter().enumerate() {
+        if func.param_takes.get(index) == Some(&true) {
+            push_unique_fact(
+                &mut contract.consumed,
+                Fact::proven(format!("param:{}", decl.name), decl.span, FactOrigin::Declared),
+            );
+        }
     }
 
     if func.return_loan_shared_mask != 0 || func.return_loan_mut_mask != 0 {
@@ -1769,15 +1940,19 @@ fn mir_direct_contract(module: &Module, func: &Function) -> FunctionContract {
             Fact::unknown(AllocationFact::Unknown, func.span, FactOrigin::Unknown);
     }
 
+    let mut scan = MirContractScan {
+        module,
+        func,
+        contract,
+        field_accesses: BTreeMap::new(),
+    };
     for block in &func.blocks {
         for statement in &block.stmts {
-            note_statement(&mut contract, func, statement);
+            scan.note_statement(statement);
         }
         match &block.terminator {
-            Terminator::Branch { cond, span, .. } => note_operand(&mut contract, func, cond, *span),
-            Terminator::SwitchInt { discr, span, .. } => {
-                note_operand(&mut contract, func, discr, *span)
-            }
+            Terminator::Branch { cond, span, .. } => scan.note_operand(cond, *span),
+            Terminator::SwitchInt { discr, span, .. } => scan.note_operand(discr, *span),
             Terminator::Call {
                 callee,
                 args,
@@ -1785,22 +1960,42 @@ fn mir_direct_contract(module: &Module, func: &Function) -> FunctionContract {
                 span,
                 ..
             } => {
-                note_operand(&mut contract, func, callee, *span);
+                scan.note_operand(callee, *span);
                 for arg in args {
-                    note_operand(&mut contract, func, arg, *span);
+                    scan.note_operand(arg, *span);
                 }
                 if let Some(dst) = dst {
-                    note_write(&mut contract, func, dst, *span);
+                    scan.note_write(dst, *span);
                 }
             }
-            Terminator::Return { value, span } => {
-                note_operand(&mut contract, func, value, *span)
-            }
-            Terminator::Trap { code, span } => note_trap(&mut contract, *code, *span),
-            Terminator::Unreachable { span } => {
-                note_trap(&mut contract, TrapCode::Unreachable, *span)
-            }
+            Terminator::Return { value, span } => scan.note_operand(value, *span),
+            Terminator::Trap { code, span } => scan.note_trap(*code, *span),
+            Terminator::Unreachable { span } => scan.note_trap(TrapCode::Unreachable, *span),
             Terminator::Goto(_) => {}
+        }
+    }
+    let mut contract = scan.contract;
+    for (root, fields) in &scan.field_accesses {
+        let entries: Vec<(&String, &Span)> = fields.iter().collect();
+        for (i, (left, left_span)) in entries.iter().enumerate() {
+            for (right, _) in entries.iter().skip(i + 1) {
+                if left == right {
+                    continue;
+                }
+                let mut pair = [left.as_str(), right.as_str()];
+                pair.sort_unstable();
+                push_unique_fact(
+                    &mut contract.disjointness,
+                    Fact::proven(
+                        DisjointFact {
+                            left: format!("{root}.{}", pair[0]),
+                            right: format!("{root}.{}", pair[1]),
+                        },
+                        **left_span,
+                        FactOrigin::Body,
+                    ),
+                );
+            }
         }
     }
 
@@ -1831,41 +2026,88 @@ fn mir_direct_contract(module: &Module, func: &Function) -> FunctionContract {
         }
     }
 
-    for index in 0..func.param_count.min(64) {
-        let local = LocalId(index as u32);
-        let decl = &func.locals[local.index()];
+    if !func.carried_transfer.is_empty() {
+        for carried in &func.carried_transfer {
+            let mut fact = carried.clone();
+            // Lowering preserves source obligations across type erasure, while MIR
+            // still overrides any false `Satisfied` when it can directly prove a violation.
+            let subject_ty = if fact.value.subject == "return" {
+                Some(&func.ret_ty)
+            } else {
+                fact.value.subject.strip_prefix("param:").and_then(|name| {
+                    func.param_locals()
+                        .iter()
+                        .find(|decl| decl.name == name)
+                        .map(|decl| match &decl.ty {
+                            // Unwrap calling-convention refs added for `mut` or by-ref reads.
+                            Type::Ref { inner, .. } => inner.as_ref(),
+                            other => other,
+                        })
+                })
+            };
+            if let Some(ty) = subject_ty {
+                if fact.value.status == TransferStatus::Satisfied
+                    && mir_transfer_status(module, ty, fact.value.requirement)
+                        == TransferStatus::Violated
+                {
+                    fact.value.status = TransferStatus::Violated;
+                }
+            }
+            push_unique_fact(&mut contract.transfer_obligations, fact);
+        }
+    } else {
+        for index in 0..func.param_count.min(64) {
+            let local = LocalId(index as u32);
+            let decl = &func.locals[local.index()];
+            for requirement in [TransferRequirement::Send, TransferRequirement::Sync] {
+                let status = mir_transfer_status(module, &decl.ty, requirement);
+                push_unique_fact(
+                    &mut contract.transfer_obligations,
+                    Fact::proven(
+                        TransferObligation {
+                            subject: format!("param:{}", decl.name),
+                            requirement,
+                            status,
+                            detail: format!("{:?}", decl.ty),
+                        },
+                        decl.span,
+                        FactOrigin::Body,
+                    ),
+                );
+            }
+        }
         for requirement in [TransferRequirement::Send, TransferRequirement::Sync] {
-            let status = mir_transfer_status(module, &decl.ty);
+            let status = mir_transfer_status(module, &func.ret_ty, requirement);
             push_unique_fact(
                 &mut contract.transfer_obligations,
                 Fact::proven(
                     TransferObligation {
-                        subject: format!("param:{}", decl.name),
+                        subject: "return".to_owned(),
                         requirement,
                         status,
-                        detail: format!("{:?}", decl.ty),
+                        detail: format!("{:?}", func.ret_ty),
                     },
-                    decl.span,
+                    func.span,
                     FactOrigin::Body,
                 ),
             );
         }
     }
-    for requirement in [TransferRequirement::Send, TransferRequirement::Sync] {
-        let status = mir_transfer_status(module, &func.ret_ty);
-        push_unique_fact(
-            &mut contract.transfer_obligations,
-            Fact::proven(
-                TransferObligation {
-                    subject: "return".to_owned(),
-                    requirement,
-                    status,
-                    detail: format!("{:?}", func.ret_ty),
-                },
-                func.span,
-                FactOrigin::Body,
-            ),
-        );
+
+    if let Some(target) = &module.target {
+        for label in ["native", "web"] {
+            push_unique_fact(
+                &mut contract.target_availability,
+                Fact::proven(
+                    TargetFact {
+                        target: label.to_owned(),
+                        available: label == target,
+                    },
+                    func.span,
+                    FactOrigin::Declared,
+                ),
+            );
+        }
     }
 
     if contract.trap_behavior.is_empty() {
@@ -2015,7 +2257,19 @@ pub fn infer_mir_contracts(module: &Module) -> BTreeMap<FuncId, FunctionContract
                     _ => {}
                 }
                 for fact in &callee_contract.trap_behavior {
-                    if fact.value == "none" || fact.value == "unknown" {
+                    if fact.value == "none" {
+                        continue;
+                    }
+                    if fact.certainty == Certainty::Unknown {
+                        if !contract.trap_behavior.iter().any(|existing| {
+                            existing.value == "unknown" && existing.certainty == Certainty::Unknown
+                        }) {
+                            contract.trap_behavior.retain(|existing| existing.value != "none");
+                            push_unique_fact(
+                                &mut contract.trap_behavior,
+                                Fact::unknown("unknown".to_owned(), call_span, FactOrigin::CallSummary),
+                            );
+                        }
                         continue;
                     }
                     if !contract.trap_behavior.iter().any(|existing| {
@@ -2028,7 +2282,7 @@ pub fn infer_mir_contracts(module: &Module) -> BTreeMap<FuncId, FunctionContract
                         }
                         propagated.origin = FactOrigin::CallSummary;
                         contract.trap_behavior.push(propagated);
-                        }
+                    }
                 }
             }
             if !contract.trap_behavior.is_empty() {
@@ -2225,10 +2479,28 @@ pub fn verify_semantic_contracts(
             func.span,
             &mut diagnostics,
         );
+        let normalized_declared_transfer: Vec<Fact<TransferObligation>> = contract
+            .transfer_obligations
+            .iter()
+            .cloned()
+            .map(|mut fact| {
+                fact.value.detail = strip_pkg_mangle_words(&fact.value.detail);
+                fact
+            })
+            .collect();
+        let normalized_actual_transfer: Vec<Fact<TransferObligation>> = actual
+            .transfer_obligations
+            .iter()
+            .cloned()
+            .map(|mut fact| {
+                fact.value.detail = strip_pkg_mangle_words(&fact.value.detail);
+                fact
+            })
+            .collect();
         check_contract_fact_set(
             "transfer_obligations",
-            &contract.transfer_obligations,
-            &actual.transfer_obligations,
+            &normalized_declared_transfer,
+            &normalized_actual_transfer,
             &contract.function,
             func.span,
             &mut diagnostics,
@@ -2267,8 +2539,6 @@ pub fn verify_semantic_contracts(
                 .with_func(&contract.function),
             );
         }
-        // Target availability is checked structurally here; the package layer
-        // binds it to the exact manifest target table.
         for fact in &contract.target_availability {
             if fact.value.target.is_empty() {
                 diagnostics.push(
@@ -2276,6 +2546,51 @@ pub fn verify_semantic_contracts(
                         "E_CONTRACT_MISMATCH",
                         format!("empty target label in contract for `{}`", contract.function),
                         fact.span,
+                    )
+                    .with_func(&contract.function),
+                );
+            }
+        }
+        if module.target.is_some() {
+            check_contract_fact_set(
+                "target_availability",
+                &contract.target_availability,
+                &actual.target_availability,
+                &contract.function,
+                func.span,
+                &mut diagnostics,
+            );
+        }
+        for fact in &contract.type_transfer {
+            if fact.value.status != TransferStatus::Satisfied {
+                continue;
+            }
+            let mir_violated = module
+                .structs
+                .iter()
+                .find(|def| def.name == fact.value.name || def.name.ends_with(&format!("__{}", fact.value.name)))
+                .is_some_and(|def| {
+                    mir_transfer_status(module, &Type::Struct(def.id), fact.value.requirement)
+                        == TransferStatus::Violated
+                })
+                || module
+                    .enums
+                    .iter()
+                    .find(|def| def.name == fact.value.name || def.name.ends_with(&format!("__{}", fact.value.name)))
+                    .is_some_and(|def| {
+                        mir_transfer_status(module, &Type::Enum(def.id), fact.value.requirement)
+                            == TransferStatus::Violated
+                    });
+            if mir_violated {
+                diagnostics.push(
+                    MirDiagnostic::error(
+                        "E_CONTRACT_MISMATCH",
+                        format!(
+                            "declared type_transfer for `{}` claims {} satisfied, contradicting MIR",
+                            fact.value.name,
+                            fact.value.requirement.as_str()
+                        ),
+                        if fact.span.is_synthetic() { func.span } else { fact.span },
                     )
                     .with_func(&contract.function),
                 );

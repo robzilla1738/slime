@@ -124,6 +124,7 @@ impl PackageInterface {
             &str::to_owned,
             &contracts,
             &target_labels,
+            None,
         )
     }
 
@@ -133,6 +134,7 @@ impl PackageInterface {
         graph: &PackageGraph,
         hir: &HirModule,
         check: &slime_check::CheckResult,
+        package_files: &BTreeMap<String, BTreeSet<slime_diagnostics::FileId>>,
     ) -> BTreeMap<String, Self> {
         let mut names = BTreeMap::new();
         for pkg in graph.packages.values() {
@@ -143,6 +145,20 @@ impl PackageInterface {
         let contracts = slime_check::infer_hir_contracts_with_check(hir, check);
         let mut interfaces = BTreeMap::new();
         for pkg in graph.packages.values() {
+            let mut visible_files = BTreeSet::new();
+            let mut stack = vec![pkg.name.clone()];
+            let mut seen_pkgs = BTreeSet::new();
+            while let Some(cur) = stack.pop() {
+                if !seen_pkgs.insert(cur.clone()) {
+                    continue;
+                }
+                if let Some(files) = package_files.get(&cur) {
+                    visible_files.extend(files.iter().map(|f| f.0));
+                }
+                if let Some(resolved) = graph.packages.get(&cur) {
+                    stack.extend(resolved.deps.values().cloned());
+                }
+            }
             let display = |symbol: &str| match names.get(symbol) {
                 Some((owner, item)) if *owner == &pkg.name => (*item).clone(),
                 Some((owner, item)) => format!("{owner}.{item}"),
@@ -166,6 +182,7 @@ impl PackageInterface {
                 &display,
                 &contracts,
                 &target_labels,
+                Some(&visible_files),
             );
             interfaces.insert(pkg.name.clone(), interface);
         }
@@ -182,6 +199,7 @@ impl PackageInterface {
         display: &dyn Fn(&str) -> String,
         contracts: &BTreeMap<slime_hir::DefId, FunctionContract>,
         target_labels: &[String],
+        visible_files: Option<&BTreeSet<u32>>,
     ) -> Self {
         let format_hir_ty = |ty: &slime_hir::HirType| type_label(ty, display);
 
@@ -244,6 +262,17 @@ impl PackageInterface {
             });
             contract.function = name.clone();
             contract.visibility = ContractVisibility::Public;
+            if let Some(files) = visible_files {
+                contract
+                    .type_transfer
+                    .retain(|fact| files.contains(&fact.span.file));
+                for fact in &mut contract.type_transfer {
+                    fact.value.name = display(&fact.value.name);
+                }
+                for fact in &mut contract.transfer_obligations {
+                    fact.value.detail = demangle_words(&fact.value.detail, display);
+                }
+            }
             contract.target_availability = ["native", "web"]
                 .iter()
                 .map(|target| {
@@ -560,6 +589,31 @@ fn type_label(ty: &slime_hir::HirType, display: &dyn Fn(&str) -> String) -> Stri
         }
         HirTypeKind::Infer | HirTypeKind::Error => "inferred".to_owned(),
     }
+}
+
+fn demangle_words(text: &str, display: &dyn Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_' {
+            let start = idx;
+            while idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
+                idx += 1;
+            }
+            let word = &text[start..idx];
+            if word.starts_with("__pkg_") {
+                out.push_str(&display(word));
+            } else {
+                out.push_str(word);
+            }
+        } else {
+            let ch = text[idx..].chars().next().expect("valid utf-8 boundary");
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn json_str(s: &str) -> String {
