@@ -269,6 +269,12 @@ struct st_fiber_t {
 
 static _Thread_local st_fiber_t *st_cur_fiber = NULL;
 
+#if defined(__GNUC__) || defined(__clang__)
+#define ST_FIBER_NOINLINE __attribute__((noinline))
+#else
+#define ST_FIBER_NOINLINE
+#endif
+
 #if !defined(ST_SANITIZER_ASAN) && !defined(ST_SANITIZER_TSAN)
 #include <signal.h>
 static pthread_once_t st_guard_once = PTHREAD_ONCE_INIT;
@@ -276,12 +282,6 @@ static pthread_key_t st_altstack_key;
 static struct sigaction st_prev_sigsegv;
 static struct sigaction st_prev_sigbus;
 static _Atomic uint8_t st_guard_installed = 0;
-
-#if defined(__GNUC__) || defined(__clang__)
-#define ST_FIBER_NOINLINE __attribute__((noinline))
-#else
-#define ST_FIBER_NOINLINE
-#endif
 
 static ST_FIBER_NOINLINE char *st_append_str(char *dst, const char *end, const char *s) {
     if (!s) return dst;

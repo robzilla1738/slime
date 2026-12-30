@@ -1,6 +1,12 @@
 /* C03 proof-first test: POSIX task fiber stacks grow on demand past 256 KiB
  * up to the 8 MiB ceiling, while still trapping with source trace beyond 8 MiB.
  */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #if !defined(_WIN32)
 #include <assert.h>
 #include <stdbool.h>
@@ -102,10 +108,15 @@ int main(void) {
     }
     puts("PASS proof_1_28mib_fiber_stack_growth");
 
-    /* Guard control: 4096 * 4 KiB = 16 MiB exceeds 8 MiB max, must trap with trace. */
+    /* Guard control: 4096 * 4 KiB = 16 MiB exceeds 8 MiB max, must trap with trace.
+     * Guard sigaction is intentionally disabled under ASan/TSan builds. */
+#if !defined(ST_SANITIZER_ASAN) && !defined(ST_SANITIZER_TSAN)
     int ovf_rc = run_in_child(4096, true);
     assert(ovf_rc != 0);
     puts("PASS control_16mib_guard_overflow_trace");
+#else
+    puts("SKIP control_16mib_guard_overflow_trace (sanitizer build)");
+#endif
     return 0;
 }
 #else
