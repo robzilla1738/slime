@@ -426,6 +426,44 @@ pub fn let_chain_struct_val(opt: Option<i32>, b: bool) -> NoDef {
     }
 }
 
+pub fn let_chain_early_return(a: bool, opt: Option<i32>) -> i32 {
+    if a && let Some(v) = opt {
+        return v + 100;
+    } else {
+        return 3;
+    }
+}
+
+pub fn let_chain_early_return_value_else(a: bool, opt: Option<i32>) -> i32 {
+    if a && let Some(v) = opt {
+        return v + 100;
+    } else {
+        3
+    }
+}
+
+pub fn let_chain_value_then_diverging_else(a: bool, opt: Option<i32>) -> i32 {
+    if a && let Some(v) = opt {
+        v + 100
+    } else {
+        return 3;
+    }
+}
+
+pub fn let_chain_loop_break(items: &[Option<i32>]) -> i32 {
+    let mut i = 0usize;
+    let mut found = 0i32;
+    while i < items.len() {
+        if i >= 1 && let Some(v) = items[i] {
+            found = v;
+            break;
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
 fn macro_args_escaped(x: i32) {
     println!(unknown_ident, "hi {x}");
 }
@@ -452,7 +490,7 @@ fn macro_args_escaped(x: i32) {
     fs::write(
         &fp,
         format!(
-            "{}\nfn main() {{\n    println(\"{{let_chain_expr_val(true, Some(7i32), true)}}\")\n    println(\"{{let_chain_expr_val(true, Some(7i32), false)}}\")\n    println(\"{{let_chain_expr_val(true, None, true)}}\")\n    println(\"{{let_chain_expr_val(false, Some(7i32), true)}}\")\n    println(\"{{let_chain_struct_val(Some(9i32), true).x}}\")\n    println(\"{{let_chain_struct_val(Some(9i32), false).x}}\")\n}}\n",
+            "{}\nfn main() {{\n    println(\"{{let_chain_expr_val(true, Some(7i32), true)}}\")\n    println(\"{{let_chain_expr_val(true, Some(7i32), false)}}\")\n    println(\"{{let_chain_expr_val(true, None, true)}}\")\n    println(\"{{let_chain_expr_val(false, Some(7i32), true)}}\")\n    println(\"{{let_chain_struct_val(Some(9i32), true).x}}\")\n    println(\"{{let_chain_struct_val(Some(9i32), false).x}}\")\n    println(\"{{let_chain_early_return(true, Some(7i32))}}\")\n    println(\"{{let_chain_early_return(false, Some(7i32))}}\")\n    println(\"{{let_chain_early_return_value_else(true, Some(5i32))}}\")\n    println(\"{{let_chain_early_return_value_else(true, None)}}\")\n    println(\"{{let_chain_value_then_diverging_else(true, Some(2i32))}}\")\n    println(\"{{let_chain_value_then_diverging_else(false, None)}}\")\n    println(\"{{let_chain_loop_break([Some(1i32), None, Some(42i32)])}}\")\n}}\n",
             m.slime_source
         ),
     )
@@ -468,7 +506,7 @@ fn macro_args_escaped(x: i32) {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(
         run.status.success()
-            && stdout.lines().collect::<Vec<_>>() == vec!["17", "5", "5", "1", "9", "-1"],
+            && stdout.lines().collect::<Vec<_>>() == vec!["17", "5", "5", "1", "9", "-1", "107", "3", "105", "3", "102", "3", "42"],
         "unexpected value-returning let-chain output:\nstatus={}\nstdout={stdout}\nstderr={}\nsrc:\n{}",
         run.status,
         String::from_utf8_lossy(&run.stderr),

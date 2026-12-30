@@ -1109,6 +1109,22 @@ impl Emitter {
                 if ei.else_branch.is_none() {
                     return self.render_nested_let_chain(&parts, &ei.then_branch, None);
                 }
+                if block_is_diverging(&ei.then_branch) {
+                    let then_chain = self.render_nested_let_chain(&parts, &ei.then_branch, None);
+                    let saved_pending = std::mem::take(&mut self.pending_obligations);
+                    let else_s = match &ei.else_branch {
+                        Some((_, eb)) => match eb.as_ref() {
+                            Expr::If(next_if) => self.render_if_expr(next_if),
+                            Expr::Block(b) => self.render_block_isolated(&b.block),
+                            other => self.render_expr(other),
+                        },
+                        None => unreachable!("checked else_branch.is_some()"),
+                    };
+                    let leaked = std::mem::take(&mut self.pending_obligations);
+                    self.pending_obligations = saved_pending;
+                    self.pending_obligations.extend(leaked);
+                    return format!("{{ {then_chain}; {else_s} }}");
+                }
                 let res = self.fresh_let_chain_flag();
                 let val_name = format!("{res}_v");
                 let then_chain = self.render_nested_let_chain(&parts, &ei.then_branch, Some(&res));
@@ -2567,6 +2583,38 @@ fn needs_parens_for_postfix(expr: &Expr) -> bool {
             | Expr::If(_)
             | Expr::Match(_)
     )
+}
+
+fn block_is_diverging(block: &Block) -> bool {
+    match block.stmts.last() {
+        Some(Stmt::Expr(expr, _)) => expr_is_diverging(expr),
+        Some(Stmt::Macro(sm)) => {
+            matches!(
+                sm.mac.path.segments.last().map(|s| s.ident.to_string()).as_deref(),
+                Some("panic" | "unreachable" | "todo" | "unimplemented")
+            )
+        }
+        _ => false,
+    }
+}
+
+fn expr_is_diverging(expr: &Expr) -> bool {
+    match unwrap_parens(expr) {
+        Expr::Return(_) | Expr::Break(_) | Expr::Continue(_) => true,
+        Expr::Block(eb) => block_is_diverging(&eb.block),
+        Expr::If(ei) => {
+            block_is_diverging(&ei.then_branch)
+                && ei
+                    .else_branch
+                    .as_ref()
+                    .is_some_and(|(_, eb)| expr_is_diverging(eb))
+        }
+        Expr::Macro(em) => matches!(
+            em.mac.path.segments.last().map(|s| s.ident.to_string()).as_deref(),
+            Some("panic" | "unreachable" | "todo" | "unimplemented")
+        ),
+        _ => false,
+    }
 }
 
 fn is_void_like_stmt(expr: &Expr) -> bool {
