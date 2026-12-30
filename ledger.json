@@ -646,20 +646,6 @@
     "runtime/slime-rt-store/slime_store.c"
    ]
   },
-  "W02": {
-   "agent": "w02-builder",
-   "branch": "v0.1.0/work/W02-step-backwards-through-any-run",
-   "since": "2026-12-30T18:13:17Z",
-   "until": "2026-12-31T06:13:17Z",
-   "writes": [
-    "crates/slime-cli/src/v05_cli.rs",
-    "crates/slime-cli/tests/w02_timeline_cli.rs",
-    "crates/slime-debug/src/lib.rs",
-    "crates/slime-debug/src/timeline",
-    "crates/slime-debug/tests/w02_timeline.rs",
-    "docs/v0.1.0/evidence/orders/W02"
-   ]
-  },
   "W05": {
    "agent": "w05-builder",
    "branch": "v0.1.0/work/W05-test-a-whole-system-in-one-process",
@@ -944,6 +930,22 @@
   }
  },
  "review": {
+  "W02": {
+   "agent": "w02-builder",
+   "branch": "v0.1.0/work/W02-step-backwards-through-any-run",
+   "commit": "cc6cdabc144a0573c4725e7047c366f737ee7901",
+   "evidence": "docs/v0.1.0/evidence/orders/W02/README.md",
+   "since": "2026-12-30T18:13:17Z",
+   "submitted": "2026-12-30T18:27:58Z",
+   "writes": [
+    "crates/slime-cli/src/v05_cli.rs",
+    "crates/slime-cli/tests/w02_timeline_cli.rs",
+    "crates/slime-debug/src/lib.rs",
+    "crates/slime-debug/src/timeline",
+    "crates/slime-debug/tests/w02_timeline.rs",
+    "docs/v0.1.0/evidence/orders/W02"
+   ]
+  },
   "Y04": {
    "agent": "y04-builder",
    "branch": "v0.1.0/work/Y04-support-production-data-applications",
