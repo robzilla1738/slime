@@ -511,7 +511,9 @@ impl Checker<'_> {
                             scan_block(checker, eb, print_span, callees);
                         }
                     }
-                    HirStmtKind::Expr { expr, .. } => {
+                    HirStmtKind::Expr { expr, .. }
+                    | HirStmtKind::Defer { body: expr }
+                    | HirStmtKind::ErrDefer { body: expr } => {
                         scan_expr(checker, expr, print_span, callees);
                     }
                     HirStmtKind::Assign { target, value, .. } => {

@@ -413,6 +413,8 @@ struct Checker<'a> {
     /// Whether inside a loop (for `break`/`continue`).
     // None for while/for, Some((result type, saw break)) for value-producing loops.
     loops: Vec<Option<(Ty, bool)>>,
+    /// Active `defer`/`errdefer` bodies storing enclosing loop depth.
+    defer_scopes: Vec<usize>,
     /// Cached flag: true iff any struct or enum in this module carries `@linear`.
     module_has_linear: bool,
     /// True if any checked expression contains a `.dispatch(...)` method call.
@@ -497,6 +499,7 @@ impl<'a> Checker<'a> {
             shared_slices: HashSet::new(),
             closure_depth: 0,
             loops: Vec::new(),
+            defer_scopes: Vec::new(),
             module_has_linear,
             saw_gpu_dispatch: false,
             coerced_string_literals: HashSet::new(),

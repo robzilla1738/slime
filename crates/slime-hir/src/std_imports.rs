@@ -807,6 +807,7 @@ impl ReachWalker<'_> {
                     self.walk_expr(value);
                 }
                 StmtKind::Expr { expr, .. } => self.walk_expr(expr),
+                StmtKind::Defer { body } | StmtKind::ErrDefer { body } => self.walk_expr(body),
                 StmtKind::WorkgroupVar { ty, .. } => self.walk_type(ty),
                 StmtKind::Item(item) => self.walk_item(item),
                 StmtKind::Empty => {}

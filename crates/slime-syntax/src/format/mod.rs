@@ -16,7 +16,7 @@ use crate::ast::{
     WhereClause, WherePredicate,
 };
 use crate::token::{Token, TokenKind, Trivia, TriviaKind};
-use crate::{lex, parse_with_edition, Edition};
+use crate::{lex_with_edition, parse_with_edition, Edition};
 use slime_diagnostics::{Diagnostic, FileId, Span};
 
 /// Formats a parsed [`Module`] into canonical Slime source text.
@@ -49,19 +49,19 @@ pub fn format_source_with_edition(source: &str, edition: Edition) -> Result<Stri
     }
     // Doc comments are already part of the AST. Ordinary comments live only
     // on the lexer tokens. Never discard them if a spelling cannot be aligned.
-    Ok(restore_comments(source, &parsed.tokens, &f.out).unwrap_or_else(|| source.to_owned()))
+    Ok(restore_comments(source, &parsed.tokens, &f.out, edition).unwrap_or_else(|| source.to_owned()))
 }
 
 fn ordinary_comment(t: &Trivia) -> bool {
     matches!(t.kind, TriviaKind::LineComment | TriviaKind::BlockComment)
 }
 
-fn restore_comments(source: &str, tokens: &[Token], formatted: &str) -> Option<String> {
+fn restore_comments(source: &str, tokens: &[Token], formatted: &str, edition: Edition) -> Option<String> {
     // Commas, semicolons and redundant grouping may change during printing.
     // Match the remaining tokens in order, retaining trailing vs leading comments.
     let optional = |k: &TokenKind| matches!(k,
         TokenKind::Comma | TokenKind::Semi | TokenKind::LParen | TokenKind::RParen);
-    let printed = lex(FileId(0), formatted).tokens;
+    let printed = lex_with_edition(FileId(0), formatted, edition).tokens;
     let mut result = String::with_capacity(formatted.len());
     let (mut cursor, mut next, mut last_end) = (0, 0, 0);
     for token in tokens {

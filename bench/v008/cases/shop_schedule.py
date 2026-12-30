@@ -40,6 +40,7 @@ def build(slime, work):
         project.mkdir()
         src = project / "shop.slime"
         src.write_text(text)
+        (project / "slime.toml").write_text('[package]\nname = "shop"\nedition = "0.4"\n')
         subprocess.run([slime, "build", src, "--backend", "native", "--dev",
                         "--record-runtime", "-o", project], stdout=subprocess.DEVNULL,
                        check=True, timeout=120)

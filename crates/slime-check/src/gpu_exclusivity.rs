@@ -141,7 +141,9 @@ impl<'a> DispatchChecker<'a> {
                         self.exclusivity.mark_cpu_dirty(res);
                     }
                 }
-                HirStmtKind::Expr { expr, .. } => self.visit_expr(expr),
+                HirStmtKind::Expr { expr, .. }
+                | HirStmtKind::Defer { body: expr }
+                | HirStmtKind::ErrDefer { body: expr } => self.visit_expr(expr),
                 HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
             }
         }
