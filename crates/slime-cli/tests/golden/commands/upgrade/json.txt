@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "feed_seq": 1,
+  "feed_sha256": "6a2003b4a15c987a95e219b7c9434ded1f76fe68c324ebdd6969c37e388e8bed",
+  "signature_verified": false,
+  "verified_pubkey": null,
+  "compiler_version": "0.0.10",
+  "packages_checked": 0,
+  "blocking": false,
+  "matches": []
+}

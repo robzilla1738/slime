@@ -12,13 +12,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-const SLIME_IO_H: &str = include_str!("../../../runtime/slime-rt-io/slime_io.h");
-const SLIME_IO_V1_H: &str = include_str!("../../../runtime/slime-rt-io/slime_io_v1.h");
-const SLIME_NET_V1_C: &str = include_str!("../../../runtime/slime-rt-io/slime_net_v1.c");
-const SLIME_CAP_NET_C: &str = include_str!("../../../runtime/slime-rt-io/slime_cap_net.c");
-const SLIME_TLS_H: &str = include_str!("../../../runtime/slime-rt-tls/slime_tls.h");
-const SLIME_TLS_C: &str = include_str!("../../../runtime/slime-rt-tls/slime_tls.c");
-const SLIME_CAP_TLS_C: &str = include_str!("../../../runtime/slime-rt-tls/slime_cap_tls.c");
+use crate::runtime_helper::{embeds, gunzip_bytes, hash_win32_compat};
 
 const NET_TLS_RPC_MAIN_C: &str = r#"
 #if defined(__APPLE__)
@@ -385,24 +379,28 @@ impl Drop for NetTlsRpcClient {
 fn ensure_helper_binary() -> Result<PathBuf, String> {
     let prefix = slime_llvm::driver::find_openssl_prefix()
         .ok_or_else(|| "OpenSSL headers not found; TLS is unavailable".to_owned())?;
+    let io_h = gunzip_bytes(embeds::SLIME_IO_H_GZ);
+    let io_v1_h = gunzip_bytes(embeds::SLIME_IO_V1_H_GZ);
+    let net_v1_bytes = gunzip_bytes(embeds::SLIME_NET_V1_C_GZ);
+    let cap_net_bytes = gunzip_bytes(embeds::SLIME_CAP_NET_C_GZ);
+    let tls_h = gunzip_bytes(embeds::SLIME_TLS_H_GZ);
+    let tls_bytes = gunzip_bytes(embeds::SLIME_TLS_C_GZ);
+    let cap_tls_bytes = gunzip_bytes(embeds::SLIME_CAP_TLS_C_GZ);
     let mut h = blake3::Hasher::new();
     for s in [
-        SLIME_IO_H,
-        SLIME_IO_V1_H,
-        SLIME_NET_V1_C,
-        SLIME_CAP_NET_C,
-        SLIME_TLS_H,
-        SLIME_TLS_C,
-        SLIME_CAP_TLS_C,
-        NET_TLS_RPC_MAIN_C,
-        &prefix,
+        io_h.as_slice(),
+        io_v1_h.as_slice(),
+        net_v1_bytes.as_slice(),
+        cap_net_bytes.as_slice(),
+        tls_h.as_slice(),
+        tls_bytes.as_slice(),
+        cap_tls_bytes.as_slice(),
+        NET_TLS_RPC_MAIN_C.as_bytes(),
+        prefix.as_bytes(),
     ] {
-        h.update(s.as_bytes());
+        h.update(s);
     }
-    for (name, body) in crate::runtime_helper::WIN32_COMPAT {
-        h.update(name.as_bytes());
-        h.update(body.as_bytes());
-    }
+    hash_win32_compat(&mut h);
     let key = &h.finalize().to_hex()[..16];
     let dir = std::env::temp_dir().join(format!("slime_net_tls_rpc_{key}"));
     let bin = dir.join(crate::runtime_helper::helper_name("slime_net_tls_rpc"));
@@ -410,7 +408,7 @@ fn ensure_helper_binary() -> Result<PathBuf, String> {
         return Ok(bin);
     }
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let write_src = |name: &str, body: &str| -> Result<PathBuf, String> {
+    let write_src = |name: &str, body: &[u8]| -> Result<PathBuf, String> {
         let p = dir.join(name);
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -418,14 +416,14 @@ fn ensure_helper_binary() -> Result<PathBuf, String> {
         fs::write(&p, body).map_err(|e| e.to_string())?;
         Ok(p)
     };
-    let _ = write_src("slime_io.h", SLIME_IO_H)?;
-    let _ = write_src("slime_io_v1.h", SLIME_IO_V1_H)?;
-    let _ = write_src("slime_tls.h", SLIME_TLS_H)?;
-    let net_v1_c = write_src("slime_net_v1.c", SLIME_NET_V1_C)?;
-    let cap_net_c = write_src("slime_cap_net.c", SLIME_CAP_NET_C)?;
-    let tls_c = write_src("slime_tls.c", SLIME_TLS_C)?;
-    let cap_tls_c = write_src("slime_cap_tls.c", SLIME_CAP_TLS_C)?;
-    let main_c = write_src("main.c", NET_TLS_RPC_MAIN_C)?;
+    let _ = write_src("slime_io.h", &io_h)?;
+    let _ = write_src("slime_io_v1.h", &io_v1_h)?;
+    let _ = write_src("slime_tls.h", &tls_h)?;
+    let net_v1_c = write_src("slime_net_v1.c", &net_v1_bytes)?;
+    let cap_net_c = write_src("slime_cap_net.c", &cap_net_bytes)?;
+    let tls_c = write_src("slime_tls.c", &tls_bytes)?;
+    let cap_tls_c = write_src("slime_cap_tls.c", &cap_tls_bytes)?;
+    let main_c = write_src("main.c", NET_TLS_RPC_MAIN_C.as_bytes())?;
     let tmp_bin = dir.join(format!(
         "slime_net_tls_rpc.{}.tmp{}",
         std::process::id(),

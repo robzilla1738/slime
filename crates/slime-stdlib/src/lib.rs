@@ -11,6 +11,7 @@
 #![warn(missing_docs)]
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use slime_syntax::Edition;
 
@@ -35,6 +36,15 @@ pub enum StdLayer {
     App,
 }
 
+/// Backing storage for a standard-library module source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StdSource {
+    /// Uncompressed UTF-8 source text.
+    Plain(&'static str),
+    /// Build-time LZSS-compressed UTF-8 source cached in `SOURCE_CACHE[slot]`.
+    Lzss { bytes: &'static [u8], slot: u8 },
+}
+
 /// A single bundled standard library module source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StdModule {
@@ -47,8 +57,7 @@ pub struct StdModule {
     /// Language edition carried by this module's own source. This is defined by
     /// the library module, never by an importing package or build option.
     pub edition: slime_syntax::Edition,
-    /// Complete `.slime` source text.
-    pub source: &'static str,
+    source: StdSource,
     /// Byte spans in [`Self::source`] belonging to top-level `test` items
     /// (including attached doc comments, attributes, and `pub`).
     ///
@@ -59,6 +68,46 @@ pub struct StdModule {
 }
 
 impl StdModule {
+    /// Constructs a module backed by uncompressed static source text.
+    pub const fn plain(
+        name: &'static str,
+        path: &'static str,
+        layer: StdLayer,
+        edition: slime_syntax::Edition,
+        source: &'static str,
+        test_ranges: &'static [(u32, u32)],
+    ) -> Self {
+        Self {
+            name,
+            path,
+            layer,
+            edition,
+            source: StdSource::Plain(source),
+            test_ranges,
+        }
+    }
+
+    /// Returns the uncompressed byte length without decompressing bundled blobs.
+    pub fn raw_len(&self) -> usize {
+        match self.source {
+            StdSource::Plain(s) => s.len(),
+            StdSource::Lzss { bytes, .. } => {
+                let hdr: [u8; 4] = bytes[..4].try_into().expect("lzss header");
+                u32::from_le_bytes(hdr) as usize
+            }
+        }
+    }
+
+    /// Returns the complete `.slime` source text, decompressing lazily once per module.
+    pub fn source(&self) -> &'static str {
+        match self.source {
+            StdSource::Plain(s) => s,
+            StdSource::Lzss { bytes, slot } => SOURCE_CACHE[slot as usize]
+                .get_or_init(|| lzss_decompress_str(bytes))
+                .as_str(),
+        }
+    }
+
     /// Returns [`Self::source`] with every range in [`Self::test_ranges`]
     /// replaced by ASCII spaces while preserving all `\n` and `\r` bytes so
     /// every remaining byte offset, line number, and column number stays exact.
@@ -66,10 +115,11 @@ impl StdModule {
     /// Borrows [`Self::source`] with no allocation when [`Self::test_ranges`]
     /// is empty.
     pub fn source_no_tests(&self) -> Cow<'static, str> {
+        let source = self.source();
         if self.test_ranges.is_empty() {
-            return Cow::Borrowed(self.source);
+            return Cow::Borrowed(source);
         }
-        let mut out = self.source.as_bytes().to_vec();
+        let mut out = source.as_bytes().to_vec();
         for &(start, end) in self.test_ranges {
             for byte in &mut out[start as usize..end as usize] {
                 if *byte != b'\n' && *byte != b'\r' {
@@ -81,116 +131,47 @@ impl StdModule {
     }
 }
 
-/// Core pure `@no_alloc` / GPU-compatible math helpers and deterministic PRNG.
-pub const MATH_SLIME: &str = include_str!("../../../std/math.slime");
-/// Pure `@no_alloc` / GPU-compatible color utilities (RGBA, HSVA, sRGB/linear, palettes).
-pub const COLOR_SLIME: &str = include_str!("../../../std/color.slime");
-/// Lean immediate-mode GPU UI layout engine emitting flat `table<UiQuad>` instances.
-pub const UI_SLIME: &str = include_str!("../../../std/ui.slime");
-/// Real-time `@no_alloc` DSP audio building blocks.
-pub const AUDIO_SLIME: &str = include_str!("../../../std/audio.slime");
-/// Deterministic `@no_alloc` 2D physics helpers over SoA `table<Body2D>`.
-pub const PHYSICS2D_SLIME: &str = include_str!("../../../std/physics2d.slime");
-/// Incremental chunk-safe `@no_alloc` UTF-8 codec, iterators, and JSON/ASCII escaping.
-pub const UTF8_SLIME: &str = include_str!("../../../std/utf8.slime");
-/// Layer 1 freestanding byte slices, cursors, comparisons, checked conversions, and numeric parse/fmt.
-pub const IO_SLIME: &str = include_str!("../../../std/io.slime");
-/// Strict RFC 8259 `@no_alloc` streaming & slice JSON parser with nesting/size/duplicate-key controls.
-pub const JSON_SLIME: &str = include_str!("../../../std/json.slime");
-/// Documented strict RFC-4180 `@no_alloc` streaming & slice CSV parser (`slime-csv/1`).
-pub const CSV_SLIME: &str = include_str!("../../../std/csv.slime");
-/// Deterministic `@no_alloc` `RingQueue16`, `MinHeap16`, and stable sorting helpers.
-pub const COLLECTIONS_SLIME: &str = include_str!("../../../std/collections.slime");
-/// Bounded VM-executed finite-state model checker (`explore`, `invariant`, `linearizable`).
-pub const VERIFY_SLIME: &str = include_str!("../../../std/verify.slime");
-/// Deterministic simulation clock, xorshift64 seed, tick queue, fault schedule, and replay hash.
-pub const SIM_SLIME: &str = include_str!("../../../std/sim.slime");
-/// HTTP/1.1 status/method/header validators and `@linear struct Reply` with explicit `on_cancel`.
-pub const HTTP_SLIME: &str = include_str!("../../../std/http.slime");
-/// RFC 6455 WebSocket opcode, close-code, frame-header validator, and XOR masking helpers.
-pub const WS_SLIME: &str = include_str!("../../../std/ws.slime");
-/// Typed `SRPC` request/response header framing, correlation ID matching, and status codes.
-pub const RPC_SLIME: &str = include_str!("../../../std/rpc.slime");
-/// Linear storage transaction `@linear struct Tx`, WAL sequence tracker, and idempotency ledger.
-pub const STORE_SLIME: &str = include_str!("../../../std/store.slime");
-/// SQL identifier validation, positional parameter binding, row cursor, and migration helpers.
-pub const SQL_SLIME: &str = include_str!("../../../std/sql.slime");
-/// 2D rect, SDF, camera, viewport, sprite draw commands, and texture-sorting batch helper.
-pub const RENDER_SLIME: &str = include_str!("../../../std/render.slime");
-/// Asset magic-byte sniffer (PNG, WAV, GLB/GLTF, TTF) and bounds-checked validators.
-pub const ASSETS_SLIME: &str = include_str!("../../../std/assets.slime");
-/// Layer 3 `@no_alloc` compact binary wire codec built on `comptime for f in T.fields`.
-pub const WIRE_SLIME: &str = include_str!("../../../std/wire.slime");
-/// Layer 2 typed CLI flag parser built on `comptime for f in T.fields`.
-pub const CLI_SLIME: &str = include_str!("../../../std/cli.slime");
-/// Layer 2 generic JSON codec, structural `Eq`/`Hash`, and SQL row scanner built on `T.fields`.
-pub const SERDE_SLIME: &str = include_str!("../../../std/serde.slime");
-/// Layer 1 built-in inherent combinator methods for `Option<T>`.
-pub const OPTION_SLIME: &str = include_str!("../../../std/option.slime");
-/// Layer 1 built-in inherent combinator methods for `Result<T, E>`.
-pub const RESULT_SLIME: &str = include_str!("../../../std/result.slime");
-/// Layer 2 built-in inherent methods for `Vec<T>`.
-pub const VEC_SLIME: &str = include_str!("../../../std/vec.slime");
-/// Layer 3 built-in inherent methods for `String` and `str`.
-pub const STR_SLIME: &str = include_str!("../../../std/str.slime");
-/// Layer 1 reusable `@no_alloc` state-machine iterators (`RangeIter`, `RepeatIter`).
-pub const ITER_SLIME: &str = include_str!("../../../std/iter.slime");
-/// Layer 1 built-in inherent methods for `Map<K, V>`.
-pub const MAP_SLIME: &str = include_str!("../../../std/map.slime");
-/// Layer 2 built-in inherent methods for `Set<K>`.
-pub const SET_SLIME: &str = include_str!("../../../std/set.slime");
-/// Layer 1 deterministic `@no_alloc` xorshift32 PRNG (`Rng`).
-pub const RAND_SLIME: &str = include_str!("../../../std/rand.slime");
-/// Layer 4 accessibility tree validation and programmatic name-based queries (`app.find("Save").click()`).
-pub const A11Y_SLIME: &str = include_str!("../../../std/a11y.slime");
-/// Layer 2 checked generational graph built on `table<T>`, `Id<T>`, `Map<Id<T>, V>`, and `Set<Id<T>>`.
-pub const GRAPH_SLIME: &str = include_str!("../../../std/graph.slime");
-/// Layer 1 freestanding `@no_alloc` keyed SipHash-2-4 deterministic hash.
-pub const HASH_SLIME: &str = include_str!("../../../std/hash.slime");
-/// Layer 2 key-sorted balanced AA-tree `OrderedMap<K, V>`.
-pub const ORDERED_MAP_SLIME: &str = include_str!("../../../std/ordered_map.slime");
-/// Layer 2 inline-8 small vector `SmallVec8<T>` spilling to `Vec<T>`.
-pub const SMALLVEC_SLIME: &str = include_str!("../../../std/smallvec.slime");
-/// Layer 2 compact word-packed `BitSet`.
-pub const BITSET_SLIME: &str = include_str!("../../../std/bitset.slime");
-/// Layer 2 generational `SlotMap<T>` with ABA-safe `SlotKey`.
-pub const SLOTMAP_SLIME: &str = include_str!("../../../std/slotmap.slime");
-/// Layer 2 runtime-capacity fixed circular buffer `Ring<T>`.
-pub const RING_SLIME: &str = include_str!("../../../std/ring.slime");
-/// Layer 2 deterministic SipHash-backed string `Interner` and `Symbol`.
-pub const INTERNER_SLIME: &str = include_str!("../../../std/interner.slime");
-/// Layer 2 portable and OS-flavor path operations including non-Unicode `OsPath`.
-pub const PATH_SLIME: &str = include_str!("../../../std/path.slime");
-/// Layer 1 freestanding `@no_alloc` civil calendar, RFC 3339, offsets, and monotonic time.
-pub const TIME_SLIME: &str = include_str!("../../../std/time.slime");
-/// Layer 2 terminal ANSI colors, `NO_COLOR` detection, stripping, and CSI key decoder.
-pub const TERM_SLIME: &str = include_str!("../../../std/term.slime");
-/// Layer 2 pure-Slime CRC-32, Adler-32, DEFLATE, zlib, and gzip codec.
-pub const COMPRESS_SLIME: &str = include_str!("../../../std/compress.slime");
-/// Layer 1 freestanding `@no_alloc` byte stream readers, writers, and bounded ring channel.
-pub const STREAM_SLIME: &str = include_str!("../../../std/stream.slime");
-/// Layer 6 capability-gated readers/writers over `File`, `TcpStream`, and bounded `Chan`.
-pub const IO_STREAM_SLIME: &str = include_str!("../../../std/io_stream.slime");
-/// Layer 2 streaming TOML 1.0 parser, writer, and `T.fields` codec.
-pub const TOML_SLIME: &str = include_str!("../../../std/toml.slime");
-/// Layer 2 streaming safe-subset YAML 1.2 parser, writer, and `T.fields` codec.
-pub const YAML_SLIME: &str = include_str!("../../../std/yaml.slime");
-/// Layer 2 streaming XML 1.0 parser, writer, and `T.fields` codec.
-pub const XML_SLIME: &str = include_str!("../../../std/xml.slime");
-/// Layer 3 `@no_alloc` streaming MessagePack binary codec.
-pub const MSGPACK_SLIME: &str = include_str!("../../../std/msgpack.slime");
-/// Layer 3 `@no_alloc` streaming Protobuf v3 wire-format codec.
-pub const PROTOBUF_SLIME: &str = include_str!("../../../std/protobuf.slime");
-/// Layer 3 `@no_alloc` streaming POSIX ustar tar reader and writer.
-pub const TAR_SLIME: &str = include_str!("../../../std/tar.slime");
-/// Layer 2 PKZIP archive reader and writer (STORE + DEFLATE, zip-bomb limits).
-pub const ZIP_SLIME: &str = include_str!("../../../std/zip.slime");
-/// Layer 2 streaming Apache Arrow IPC framing reader and writer.
-pub const ARROW_SLIME: &str = include_str!("../../../std/arrow.slime");
-/// Layer 2 streaming Apache Parquet binary reader and writer.
-pub const PARQUET_SLIME: &str = include_str!("../../../std/parquet.slime");
-/// Layer 1 freestanding `@no_alloc` arbitrary-lane-count SIMD vectors, masks, and shuffles.
-pub const SIMD_SLIME: &str = include_str!("../../../std/simd.slime");
+fn lzss_decompress_str(src: &[u8]) -> String {
+    let hdr: [u8; 4] = src[..4].try_into().expect("valid stdlib lzss header");
+    let raw_len = u32::from_le_bytes(hdr) as usize;
+    let mut out = Vec::with_capacity(raw_len);
+    let mut pos = 4usize;
+    while out.len() < raw_len {
+        let flag = src[pos];
+        pos += 1;
+        for bit in 0..8u8 {
+            if out.len() >= raw_len {
+                break;
+            }
+            if (flag >> bit) & 1 != 0 {
+                out.push(src[pos]);
+                pos += 1;
+            } else {
+                let tok = ((src[pos] as usize) << 8) | (src[pos + 1] as usize);
+                pos += 2;
+                let dist = (tok >> 4) + 1;
+                let code = tok & 0x0F;
+                let len = if code == 15 {
+                    let ext = src[pos] as usize;
+                    pos += 1;
+                    18 + ext
+                } else {
+                    code + 3
+                };
+                let start = out.len().checked_sub(dist).expect("valid lzss distance");
+                for j in 0..len {
+                    out.push(out[start + j]);
+                }
+            }
+        }
+    }
+    String::from_utf8(out).expect("valid utf-8 stdlib source")
+}
+
+include!(concat!(env!("OUT_DIR"), "/std_blobs.rs"));
+
+static SOURCE_CACHE: [OnceLock<String>; STD_MODULE_COUNT] =
+    [const { OnceLock::new() }; STD_MODULE_COUNT];
 
 include!(concat!(env!("OUT_DIR"), "/test_ranges.rs"));
 
@@ -201,7 +182,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/math.slime",
         layer: StdLayer::Freestanding,
         edition: Edition::V04,
-        source: MATH_SLIME,
+        source: StdSource::Lzss { bytes: MATH_SLIME_LZSS, slot: 0 },
         test_ranges: MATH_TEST_RANGES,
     },
     StdModule {
@@ -209,7 +190,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/color.slime",
         layer: StdLayer::Freestanding,
         edition: Edition::V04,
-        source: COLOR_SLIME,
+        source: StdSource::Lzss { bytes: COLOR_SLIME_LZSS, slot: 1 },
         test_ranges: COLOR_TEST_RANGES,
     },
     StdModule {
@@ -217,7 +198,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/ui.slime",
         layer: StdLayer::Domain,
         edition: Edition::V04,
-        source: UI_SLIME,
+        source: StdSource::Lzss { bytes: UI_SLIME_LZSS, slot: 2 },
         test_ranges: UI_TEST_RANGES,
     },
     StdModule {
@@ -225,7 +206,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/audio.slime",
         layer: StdLayer::Domain,
         edition: Edition::V04,
-        source: AUDIO_SLIME,
+        source: StdSource::Lzss { bytes: AUDIO_SLIME_LZSS, slot: 3 },
         test_ranges: AUDIO_TEST_RANGES,
     },
     StdModule {
@@ -233,7 +214,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/physics2d.slime",
         layer: StdLayer::Domain,
         edition: Edition::V04,
-        source: PHYSICS2D_SLIME,
+        source: StdSource::Lzss { bytes: PHYSICS2D_SLIME_LZSS, slot: 4 },
         test_ranges: PHYSICS2D_TEST_RANGES,
     },
     StdModule {
@@ -241,7 +222,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/utf8.slime",
         layer: StdLayer::TextData,
         edition: Edition::V04,
-        source: UTF8_SLIME,
+        source: StdSource::Lzss { bytes: UTF8_SLIME_LZSS, slot: 5 },
         test_ranges: UTF8_TEST_RANGES,
     },
     StdModule {
@@ -249,7 +230,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/io.slime",
         layer: StdLayer::Freestanding,
         edition: Edition::V04,
-        source: IO_SLIME,
+        source: StdSource::Lzss { bytes: IO_SLIME_LZSS, slot: 6 },
         test_ranges: IO_TEST_RANGES,
     },
     StdModule {
@@ -257,7 +238,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/json.slime",
         layer: StdLayer::TextData,
         edition: Edition::V04,
-        source: JSON_SLIME,
+        source: StdSource::Lzss { bytes: JSON_SLIME_LZSS, slot: 7 },
         test_ranges: JSON_TEST_RANGES,
     },
     StdModule {
@@ -265,7 +246,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/csv.slime",
         layer: StdLayer::TextData,
         edition: Edition::V04,
-        source: CSV_SLIME,
+        source: StdSource::Lzss { bytes: CSV_SLIME_LZSS, slot: 8 },
         test_ranges: CSV_TEST_RANGES,
     },
     StdModule {
@@ -273,7 +254,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/collections.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: COLLECTIONS_SLIME,
+        source: StdSource::Lzss { bytes: COLLECTIONS_SLIME_LZSS, slot: 9 },
         test_ranges: COLLECTIONS_TEST_RANGES,
     },
     StdModule {
@@ -281,7 +262,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/verify.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: VERIFY_SLIME,
+        source: StdSource::Lzss { bytes: VERIFY_SLIME_LZSS, slot: 10 },
         test_ranges: VERIFY_TEST_RANGES,
     },
     StdModule {
@@ -289,7 +270,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/sim.slime",
         layer: StdLayer::Simulation,
         edition: Edition::V05,
-        source: SIM_SLIME,
+        source: StdSource::Lzss { bytes: SIM_SLIME_LZSS, slot: 11 },
         test_ranges: SIM_TEST_RANGES,
     },
     StdModule {
@@ -297,7 +278,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/http.slime",
         layer: StdLayer::Network,
         edition: Edition::V05,
-        source: HTTP_SLIME,
+        source: StdSource::Lzss { bytes: HTTP_SLIME_LZSS, slot: 12 },
         test_ranges: HTTP_TEST_RANGES,
     },
     StdModule {
@@ -305,7 +286,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/ws.slime",
         layer: StdLayer::Network,
         edition: Edition::V05,
-        source: WS_SLIME,
+        source: StdSource::Lzss { bytes: WS_SLIME_LZSS, slot: 13 },
         test_ranges: WS_TEST_RANGES,
     },
     StdModule {
@@ -313,7 +294,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/rpc.slime",
         layer: StdLayer::Network,
         edition: Edition::V05,
-        source: RPC_SLIME,
+        source: StdSource::Lzss { bytes: RPC_SLIME_LZSS, slot: 14 },
         test_ranges: RPC_TEST_RANGES,
     },
     StdModule {
@@ -321,7 +302,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/store.slime",
         layer: StdLayer::Storage,
         edition: Edition::V05,
-        source: STORE_SLIME,
+        source: StdSource::Lzss { bytes: STORE_SLIME_LZSS, slot: 15 },
         test_ranges: STORE_TEST_RANGES,
     },
     StdModule {
@@ -329,7 +310,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/sql.slime",
         layer: StdLayer::Storage,
         edition: Edition::V05,
-        source: SQL_SLIME,
+        source: StdSource::Lzss { bytes: SQL_SLIME_LZSS, slot: 16 },
         test_ranges: SQL_TEST_RANGES,
     },
     StdModule {
@@ -337,7 +318,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/render.slime",
         layer: StdLayer::App,
         edition: Edition::V05,
-        source: RENDER_SLIME,
+        source: StdSource::Lzss { bytes: RENDER_SLIME_LZSS, slot: 17 },
         test_ranges: RENDER_TEST_RANGES,
     },
     StdModule {
@@ -345,7 +326,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/assets.slime",
         layer: StdLayer::App,
         edition: Edition::V05,
-        source: ASSETS_SLIME,
+        source: StdSource::Lzss { bytes: ASSETS_SLIME_LZSS, slot: 18 },
         test_ranges: ASSETS_TEST_RANGES,
     },
     StdModule {
@@ -353,7 +334,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/wire.slime",
         layer: StdLayer::TextData,
         edition: Edition::V04,
-        source: WIRE_SLIME,
+        source: StdSource::Lzss { bytes: WIRE_SLIME_LZSS, slot: 19 },
         test_ranges: WIRE_TEST_RANGES,
     },
     StdModule {
@@ -361,7 +342,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/cli.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: CLI_SLIME,
+        source: StdSource::Lzss { bytes: CLI_SLIME_LZSS, slot: 20 },
         test_ranges: CLI_TEST_RANGES,
     },
     StdModule {
@@ -369,7 +350,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/serde.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: SERDE_SLIME,
+        source: StdSource::Lzss { bytes: SERDE_SLIME_LZSS, slot: 21 },
         test_ranges: SERDE_TEST_RANGES,
     },
     StdModule {
@@ -377,7 +358,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/option.slime",
         layer: StdLayer::Freestanding,
         edition: Edition::V04,
-        source: OPTION_SLIME,
+        source: StdSource::Lzss { bytes: OPTION_SLIME_LZSS, slot: 22 },
         test_ranges: OPTION_TEST_RANGES,
     },
     StdModule {
@@ -385,7 +366,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/result.slime",
         layer: StdLayer::Freestanding,
         edition: Edition::V04,
-        source: RESULT_SLIME,
+        source: StdSource::Lzss { bytes: RESULT_SLIME_LZSS, slot: 23 },
         test_ranges: RESULT_TEST_RANGES,
     },
     StdModule {
@@ -393,7 +374,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/vec.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: VEC_SLIME,
+        source: StdSource::Lzss { bytes: VEC_SLIME_LZSS, slot: 24 },
         test_ranges: VEC_TEST_RANGES,
     },
     StdModule {
@@ -401,7 +382,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/str.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: STR_SLIME,
+        source: StdSource::Lzss { bytes: STR_SLIME_LZSS, slot: 25 },
         test_ranges: STR_TEST_RANGES,
     },
     StdModule {
@@ -409,7 +390,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/iter.slime",
         layer: StdLayer::Freestanding,
         edition: Edition::V04,
-        source: ITER_SLIME,
+        source: StdSource::Lzss { bytes: ITER_SLIME_LZSS, slot: 26 },
         test_ranges: ITER_TEST_RANGES,
     },
     StdModule {
@@ -417,7 +398,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/map.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: MAP_SLIME,
+        source: StdSource::Lzss { bytes: MAP_SLIME_LZSS, slot: 27 },
         test_ranges: MAP_TEST_RANGES,
     },
     StdModule {
@@ -425,7 +406,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/set.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: SET_SLIME,
+        source: StdSource::Lzss { bytes: SET_SLIME_LZSS, slot: 28 },
         test_ranges: SET_TEST_RANGES,
     },
     StdModule {
@@ -433,7 +414,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/rand.slime",
         layer: StdLayer::Freestanding,
         edition: Edition::V04,
-        source: RAND_SLIME,
+        source: StdSource::Lzss { bytes: RAND_SLIME_LZSS, slot: 29 },
         test_ranges: RAND_TEST_RANGES,
     },
     StdModule {
@@ -441,7 +422,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/a11y.slime",
         layer: StdLayer::Domain,
         edition: Edition::V04,
-        source: A11Y_SLIME,
+        source: StdSource::Lzss { bytes: A11Y_SLIME_LZSS, slot: 30 },
         test_ranges: A11Y_TEST_RANGES,
     },
     StdModule {
@@ -449,7 +430,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/graph.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: GRAPH_SLIME,
+        source: StdSource::Lzss { bytes: GRAPH_SLIME_LZSS, slot: 31 },
         test_ranges: GRAPH_TEST_RANGES,
     },
     StdModule {
@@ -457,7 +438,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/hash.slime",
         layer: StdLayer::Freestanding,
         edition: Edition::V04,
-        source: HASH_SLIME,
+        source: StdSource::Lzss { bytes: HASH_SLIME_LZSS, slot: 32 },
         test_ranges: HASH_TEST_RANGES,
     },
     StdModule {
@@ -465,7 +446,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/ordered_map.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: ORDERED_MAP_SLIME,
+        source: StdSource::Lzss { bytes: ORDERED_MAP_SLIME_LZSS, slot: 33 },
         test_ranges: ORDERED_MAP_TEST_RANGES,
     },
     StdModule {
@@ -473,7 +454,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/smallvec.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: SMALLVEC_SLIME,
+        source: StdSource::Lzss { bytes: SMALLVEC_SLIME_LZSS, slot: 34 },
         test_ranges: SMALLVEC_TEST_RANGES,
     },
     StdModule {
@@ -481,7 +462,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/bitset.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: BITSET_SLIME,
+        source: StdSource::Lzss { bytes: BITSET_SLIME_LZSS, slot: 35 },
         test_ranges: BITSET_TEST_RANGES,
     },
     StdModule {
@@ -489,7 +470,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/slotmap.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: SLOTMAP_SLIME,
+        source: StdSource::Lzss { bytes: SLOTMAP_SLIME_LZSS, slot: 36 },
         test_ranges: SLOTMAP_TEST_RANGES,
     },
     StdModule {
@@ -497,7 +478,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/ring.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: RING_SLIME,
+        source: StdSource::Lzss { bytes: RING_SLIME_LZSS, slot: 37 },
         test_ranges: RING_TEST_RANGES,
     },
     StdModule {
@@ -505,7 +486,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/interner.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: INTERNER_SLIME,
+        source: StdSource::Lzss { bytes: INTERNER_SLIME_LZSS, slot: 38 },
         test_ranges: INTERNER_TEST_RANGES,
     },
     StdModule {
@@ -513,7 +494,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/path.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: PATH_SLIME,
+        source: StdSource::Lzss { bytes: PATH_SLIME_LZSS, slot: 39 },
         test_ranges: PATH_TEST_RANGES,
     },
     StdModule {
@@ -521,7 +502,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/time.slime",
         layer: StdLayer::Freestanding,
         edition: Edition::V04,
-        source: TIME_SLIME,
+        source: StdSource::Lzss { bytes: TIME_SLIME_LZSS, slot: 40 },
         test_ranges: TIME_TEST_RANGES,
     },
     StdModule {
@@ -529,7 +510,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/term.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: TERM_SLIME,
+        source: StdSource::Lzss { bytes: TERM_SLIME_LZSS, slot: 41 },
         test_ranges: TERM_TEST_RANGES,
     },
     StdModule {
@@ -537,7 +518,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/compress.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: COMPRESS_SLIME,
+        source: StdSource::Lzss { bytes: COMPRESS_SLIME_LZSS, slot: 42 },
         test_ranges: COMPRESS_TEST_RANGES,
     },
     StdModule {
@@ -545,7 +526,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/stream.slime",
         layer: StdLayer::Freestanding,
         edition: Edition::V04,
-        source: STREAM_SLIME,
+        source: StdSource::Lzss { bytes: STREAM_SLIME_LZSS, slot: 43 },
         test_ranges: STREAM_TEST_RANGES,
     },
     StdModule {
@@ -553,7 +534,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/io_stream.slime",
         layer: StdLayer::Network,
         edition: Edition::V05,
-        source: IO_STREAM_SLIME,
+        source: StdSource::Lzss { bytes: IO_STREAM_SLIME_LZSS, slot: 44 },
         test_ranges: IO_STREAM_TEST_RANGES,
     },
     StdModule {
@@ -561,7 +542,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/toml.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: TOML_SLIME,
+        source: StdSource::Lzss { bytes: TOML_SLIME_LZSS, slot: 45 },
         test_ranges: TOML_TEST_RANGES,
     },
     StdModule {
@@ -569,7 +550,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/yaml.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: YAML_SLIME,
+        source: StdSource::Lzss { bytes: YAML_SLIME_LZSS, slot: 46 },
         test_ranges: YAML_TEST_RANGES,
     },
     StdModule {
@@ -577,7 +558,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/xml.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: XML_SLIME,
+        source: StdSource::Lzss { bytes: XML_SLIME_LZSS, slot: 47 },
         test_ranges: XML_TEST_RANGES,
     },
     StdModule {
@@ -585,7 +566,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/msgpack.slime",
         layer: StdLayer::TextData,
         edition: Edition::V04,
-        source: MSGPACK_SLIME,
+        source: StdSource::Lzss { bytes: MSGPACK_SLIME_LZSS, slot: 48 },
         test_ranges: MSGPACK_TEST_RANGES,
     },
     StdModule {
@@ -593,7 +574,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/protobuf.slime",
         layer: StdLayer::TextData,
         edition: Edition::V04,
-        source: PROTOBUF_SLIME,
+        source: StdSource::Lzss { bytes: PROTOBUF_SLIME_LZSS, slot: 49 },
         test_ranges: PROTOBUF_TEST_RANGES,
     },
     StdModule {
@@ -601,7 +582,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/tar.slime",
         layer: StdLayer::TextData,
         edition: Edition::V04,
-        source: TAR_SLIME,
+        source: StdSource::Lzss { bytes: TAR_SLIME_LZSS, slot: 50 },
         test_ranges: TAR_TEST_RANGES,
     },
     StdModule {
@@ -609,7 +590,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/zip.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: ZIP_SLIME,
+        source: StdSource::Lzss { bytes: ZIP_SLIME_LZSS, slot: 51 },
         test_ranges: ZIP_TEST_RANGES,
     },
     StdModule {
@@ -617,7 +598,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/arrow.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: ARROW_SLIME,
+        source: StdSource::Lzss { bytes: ARROW_SLIME_LZSS, slot: 52 },
         test_ranges: ARROW_TEST_RANGES,
     },
     StdModule {
@@ -625,7 +606,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/parquet.slime",
         layer: StdLayer::Collections,
         edition: Edition::V04,
-        source: PARQUET_SLIME,
+        source: StdSource::Lzss { bytes: PARQUET_SLIME_LZSS, slot: 53 },
         test_ranges: PARQUET_TEST_RANGES,
     },
     StdModule {
@@ -633,7 +614,7 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/simd.slime",
         layer: StdLayer::Freestanding,
         edition: Edition::V04,
-        source: SIMD_SLIME,
+        source: StdSource::Lzss { bytes: SIMD_SLIME_LZSS, slot: 54 },
         test_ranges: SIMD_TEST_RANGES,
     },
 ];

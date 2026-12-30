@@ -31,6 +31,7 @@ extern int slime_task_run_blocking_current(
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
+#define SLIME_FS_BUF_MAX (16u * 1024u * 1024u)
 
 static slime_io_v1_fs_t *s_fs = NULL;
 static pthread_once_t s_fs_once = PTHREAD_ONCE_INIT;
@@ -167,6 +168,7 @@ static fs_blk_job_t *fs_blk_new(int kind, slime_io_v1_fs_t *fs, uint64_t h, char
 
 uint32_t slime_cap_fs_file_read(uint64_t h, uint8_t *buf, uint64_t cap, uint64_t *out_n) {
 #ifdef SLIME_HAS_TASKS
+    if (cap > SLIME_FS_BUF_MAX) return (uint32_t)SLIME_IO_ERR_LIMIT_EXCEEDED;
     if (cap > 0 && !buf) return (uint32_t)SLIME_IO_ERR_INVALID_INPUT;
     fs_blk_job_t *j = fs_blk_new(0, cap_fs(), h, NULL, (size_t)cap, NULL);
     if (!j) return (uint32_t)SLIME_IO_ERR_NO_SPACE;
@@ -188,6 +190,7 @@ uint32_t slime_cap_fs_file_read(uint64_t h, uint8_t *buf, uint64_t cap, uint64_t
 
 uint32_t slime_cap_fs_file_write(uint64_t h, const uint8_t *buf, uint64_t len, uint64_t *out_n) {
 #ifdef SLIME_HAS_TASKS
+    if (len > SLIME_FS_BUF_MAX) return (uint32_t)SLIME_IO_ERR_LIMIT_EXCEEDED;
     if (len > 0 && !buf) return (uint32_t)SLIME_IO_ERR_INVALID_INPUT;
     fs_blk_job_t *j = fs_blk_new(1, cap_fs(), h, NULL, (size_t)len, buf);
     if (!j) return (uint32_t)SLIME_IO_ERR_NO_SPACE;
@@ -245,11 +248,7 @@ uint32_t slime_cap_fs_rename(
     const uint8_t *from, uint64_t from_len, const uint8_t *to, uint64_t to_len) {
     char *a = dup_cstr(from, from_len);
     char *b = dup_cstr(to, to_len);
-    if (!a || !b) {
-        free(a);
-        free(b);
-        return (uint32_t)SLIME_IO_ERR_INVALID_INPUT;
-    }
+    if (!a || !b) { free(a); free(b); return (uint32_t)SLIME_IO_ERR_INVALID_INPUT; }
     slime_io_err_t rc = slime_io_v1_fs_rename(cap_fs(), a, b);
     free(a);
     free(b);
@@ -309,8 +308,8 @@ void slime_cap_fs_free_names(char **names, uint64_t count) {
 }
 
 uint32_t slime_cap_fs_exists(const uint8_t *path, uint64_t len, uint32_t *out) {
-    uint32_t rc = slime_cap_fs_stat(path, len, NULL);
-    *out = rc == SLIME_IO_OK;
+    if (!out) return (uint32_t)SLIME_IO_ERR_INVALID_INPUT;
+    uint32_t rc = slime_cap_fs_stat(path, len, NULL); *out = rc == SLIME_IO_OK;
     return rc == SLIME_IO_ERR_NOT_FOUND ? SLIME_IO_OK : rc;
 }
 
@@ -320,7 +319,7 @@ uint32_t slime_cap_fs_write_atomic(
     if (!p) return SLIME_IO_ERR_INVALID_INPUT;
 #ifdef SLIME_HAS_TASKS
     if (size > 0 && !data) { free(p); return (uint32_t)SLIME_IO_ERR_INVALID_INPUT; }
-    if (size > 16u * 1024u * 1024u) { free(p); return (uint32_t)SLIME_IO_ERR_NO_SPACE; }
+    if (size > SLIME_FS_BUF_MAX) { free(p); return (uint32_t)SLIME_IO_ERR_NO_SPACE; }
     fs_blk_job_t *j = fs_blk_new(4, cap_fs(), 0, p, (size_t)size, data);
     if (!j) { free(p); return (uint32_t)SLIME_IO_ERR_NO_SPACE; }
     int rc = 0;

@@ -3,6 +3,7 @@
 //! §8 versioned Type Projections, and multi-package Slime compiler driver (Ticket 06).
 
 mod add;
+mod advisory;
 mod compile;
 mod buffer_leaf;
 mod ed25519;
@@ -22,6 +23,12 @@ mod vendor;
 pub use add::{
     add_package, add_package_with_grants, restore_registry_package, yank_registry_version,
     AddGrants, AddRequest, AddResult,
+};
+pub use advisory::{
+    advisory_signature_message, check_advisories, format_advisory_human, format_advisory_json,
+    load_advisory_feed, parse_advisory_feed, verify_advisory_signature, AdvisoryFeed,
+    AdvisoryMatch, AdvisoryReport, AdvisorySeverity, AdvisorySignature, SecurityAdvisory,
+    ADVISORY_SCHEMA_VERSION, ADVISORY_SIG_DOMAIN,
 };
 pub use ed25519::{
     decode_hex_exact, ed25519_verify, encode_hex, package_signature_message, sha512,

@@ -1,0 +1,112 @@
+{
+  "schema_version": 1,
+  "rules_of_engagement": "Attack only Slime's own code on machines controlled by the project.",
+  "surfaces": [
+    "compiler",
+    "packages",
+    "recorder",
+    "server"
+  ],
+  "findings": [
+    {
+      "id": "RED-001",
+      "surface": "packages",
+      "severity": "high",
+      "status": "fixed",
+      "title": "Unbounded JSON nesting depth in package/registry/advisory JSON parser",
+      "introduced_before": "3782d51a",
+      "fixed_by": "C06",
+      "regression_test": "crates/slime-pkg/tests/c06_security_proof.rs"
+    },
+    {
+      "id": "RED-002",
+      "surface": "packages",
+      "severity": "high",
+      "status": "fixed",
+      "title": "trust.rs missed Ptr/MutPtr inside call-arg blocks, generic bounds, and where clauses",
+      "introduced_before": "3782d51a",
+      "fixed_by": "C06",
+      "regression_test": "crates/slime-pkg/tests/c06_security_proof.rs"
+    },
+    {
+      "id": "RED-003",
+      "surface": "packages",
+      "severity": "high",
+      "status": "fixed",
+      "title": "hash.rs skipped dot-directories outside .git/.slime/target during safety scan",
+      "introduced_before": "3782d51a",
+      "fixed_by": "C06",
+      "regression_test": "crates/slime-pkg/tests/c06_security_proof.rs"
+    },
+    {
+      "id": "RED-004",
+      "surface": "packages",
+      "severity": "high",
+      "status": "fixed",
+      "title": "Hardened registry transfer log-key hijack and unhashed native inputs (P02)",
+      "introduced_before": "24f28042",
+      "fixed_by": "P02",
+      "regression_test": "crates/slime-pkg/tests/p02_safety.rs"
+    },
+    {
+      "id": "RED-005",
+      "surface": "compiler",
+      "severity": "high",
+      "status": "fixed",
+      "title": "OpenSSL 4.1.1 EVP_DecryptFinal_ex ChaCha20-Poly1305 tag timing leak (D05)",
+      "introduced_before": "3782d51a",
+      "fixed_by": "D05",
+      "regression_test": "native/crypto_openssl/bench_d05_timing.c"
+    },
+    {
+      "id": "RED-006",
+      "surface": "compiler",
+      "severity": "high",
+      "status": "fixed",
+      "title": "Secret.declassify_* sites were invisible to slime audit --trusted (D05 follow-up)",
+      "introduced_before": "3782d51a",
+      "fixed_by": "C06",
+      "regression_test": "crates/slime-cli/tests/c06_security_hardening.rs"
+    },
+    {
+      "id": "RED-007",
+      "surface": "compiler",
+      "severity": "high",
+      "status": "fixed",
+      "title": "Unbounded async bounce-buffer allocation in slime_cap_fs_file_read/write",
+      "introduced_before": "3782d51a",
+      "fixed_by": "C06",
+      "regression_test": "tools/redteam/attack_runner.py"
+    },
+    {
+      "id": "RED-008",
+      "surface": "recorder",
+      "severity": "medium",
+      "status": "fixed",
+      "title": "slime_replay::Secret<T> derived PartialEq/Eq and lacked drop zeroization; slime_record_scrub_secret used memset",
+      "introduced_before": "3782d51a",
+      "fixed_by": "C06",
+      "regression_test": "crates/slime-replay/tests/t14_t17_phase_a.rs"
+    },
+    {
+      "id": "RED-009",
+      "surface": "server",
+      "severity": "medium",
+      "status": "fixed",
+      "title": "package_registry lacked strict canonical path rejection, import entry checks, and nosniff header",
+      "introduced_before": "3782d51a",
+      "fixed_by": "C06",
+      "regression_test": "tools/redteam/attack_runner.py"
+    },
+    {
+      "id": "RED-010",
+      "surface": "compiler",
+      "severity": "medium",
+      "status": "fixed",
+      "title": "C01 DMA transition race and pin leak under concurrent submit/complete/cancel",
+      "introduced_before": "4e25d22d",
+      "fixed_by": "C01",
+      "regression_test": "crates/slime-cli/tests/c01_trusted_fence.rs"
+    }
+  ]
+}

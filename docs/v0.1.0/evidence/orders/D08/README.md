@@ -1,8 +1,9 @@
 # D08 · Stop and restart like a good citizen
 
 Work order: `D08` (`docs/v0.1.0/work/D08.md`), Scorecard rows: `A01`, `A05`, `A22`.
-Branch: `v0.1.0/work/D08-stop-and-restart-like-a-good-citizen` (branched from `origin/v0.1.0/integration` at `f2bd76e62da44937e9343fd0334c57ce01971d71`, merged through `2151101ac05c2535a4e1ffdebf4a2dae9ce48adb` incl. `S04`, `S06`, `C01-E`, `C01-A`, `P05` re-exports).
-Code tip verified across macOS ARM64, Linux x86-64, and Windows MSVC (queued re-run after `c8e63e17` pass): `274a1d048cc3722c59d67c9344437c6eb08f81e1` (C source identical to `90352d5eaca6d6293c128c8ae404b4031aeeb9b1`).
+Branch: `v0.1.0/work/D08-stop-and-restart-like-a-good-citizen` (branched from `origin/v0.1.0/integration` at `f2bd76e62da44937e9343fd0334c57ce01971d71`, merged through `ff6491ccb34865ae1d72a73b86bc4018f9148a68` incl. `S04`, `S06`, `C01-E`, `C01-A`, `P05` re-exports, PR #123 `9fdadf8e`, PR #124 `376ced7f`, `C06` PR #112, `W04` PR #127, and PR #131 `a0008205`).
+Round 2 code commit verified on Linux x86-64 (`boat.dev`): `4602e2f0` (fixes all 11 `#869` blind-review defects; merged cleanly with `ff6491cc`, ratchet `47,748`).
+Round 1 code tip previously verified on macOS ARM64, Linux x86-64, and Windows MSVC: `274a1d048cc3722c59d67c9344437c6eb08f81e1` (C source identical to `90352d5eaca6d6293c128c8ae404b4031aeeb9b1`).
 
 ## Summary of Deliverables
 
@@ -82,27 +83,45 @@ SLIME_ORDER_BIN=out/def/main node apps/order_service/slime_native/verify_extras.
 SLIME_ORDER_BIN=out/def/main node apps/order_service/slime_native/verify_extras.mjs capacity
 ```
 
-| Case | macOS ARM64 (`90352d5e` code) | Linux x86-64 (`90352d5e` / `274a1d04`) |
+| Case | macOS ARM64 (`90352d5e`, Round 1) | Linux x86-64 (`4602e2f0`, Round 2) |
 | --- | --- | --- |
-| `idle_sigterm_w5_zero` (exit `0`, reason `terminate`) | `PASS` (`81.7 ms`) | `PASS` (`3.3 ms`) |
-| `load_sigterm` (`--signal-exit-codes`, exit `143`, `acked==committed`) | `PASS` (`44/44`, `32.2 ms`) | `PASS` (`18/18`, `4.4 ms`) |
-| `load_sigint` (`--signal-exit-codes`, exit `130`, `acked==committed`) | `PASS` (`52/52`, `143.3 ms`) | `PASS` (`18/18`, `4.6 ms`) |
-| `load_hup_console_close` (`--close-on-hup --signal-exit-codes`, exit `129`) | `PASS` (`72/72`, `98.1 ms`) | `PASS` (`17/17`, `4.6 ms`) |
+| `idle_sigterm_w5_zero` (exit `0`, reason `terminate`) | `PASS` (`81.7 ms`) | `PASS` (`3.7 ms`) |
+| `load_sigterm` (`--signal-exit-codes`, exit `143`, `acked==committed`) | `PASS` (`44/44`, `32.2 ms`) | `PASS` (`28/28`, `4.1 ms`) |
+| `load_sigint` (`--signal-exit-codes`, exit `130`, `acked==committed`) | `PASS` (`52/52`, `143.3 ms`) | `PASS` (`27/27`, `6.4 ms`) |
+| `load_hup_console_close` (`--close-on-hup --signal-exit-codes`, exit `129`) | `PASS` (`72/72`, `98.1 ms`) | `PASS` (`25/25`, `3.2 ms`) |
 | `sighup_reload` (2 non-fatal reloads, then `SIGTERM` exit `143`) | `PASS` (`reloads=2`, `3/3`, `total=60`) | `PASS` (`reloads=2`, `3/3`, `total=60`) |
-| `partial_req_sigterm` (exit `0`, client stuck in `ph == 1`) | `PASS` (`8.5 ms`) | `PASS` (`6.8 ms`) |
-| `fault_pause_sigterm` (`fault=pause`, exit `143`, DB intact) | `PASS` (`12.1 ms`, `committed=1`) | `PASS` (`5.7 ms`, `committed=1`) |
-| `double_sigterm` (`graceful_zero=true`, exit `143`, `complete=False`) | `PASS` (`8.0 ms`) | `PASS` (`4.9 ms`) |
-| `double_sigint` (`graceful_zero=true`, exit `130`, `complete=False`) | `PASS` (`9.8 ms`) | `PASS` (`4.7 ms`) |
-| `double_hup_console_close` (`graceful_zero=true`, exit `129`, `complete=False`) | `PASS` (`12.0 ms`) | `PASS` (`5.2 ms`) |
-| `shutdown_timeout_124` (limit `150 ms`, external SQLite lock, exit `124`) | `PASS` (`156.3 ms`, `timed_out=True`) | `PASS` (`160.1 ms`, `timed_out=True`) |
+| `partial_req_sigterm` (exit `0`, client stuck in `ph == 1`) | `PASS` (`8.5 ms`) | `PASS` (`3.5 ms`) |
+| `fault_pause_sigterm` (`fault=pause`, exit `143`, DB intact) | `PASS` (`12.1 ms`, `committed=1`) | `PASS` (`6.2 ms`, `committed=1`) |
+| `double_sigterm` (`graceful_zero=true`, exit `143`, `complete=False`) | `PASS` (`8.0 ms`) | `PASS` (`5.9 ms`) |
+| `double_sigint` (`graceful_zero=true`, exit `130`, `complete=False`) | `PASS` (`9.8 ms`) | `PASS` (`5.7 ms`) |
+| `double_hup_console_close` (`graceful_zero=true`, exit `129`, `complete=False`) | `PASS` (`12.0 ms`) | `PASS` (`3.9 ms`) |
+| `shutdown_timeout_124` (limit `150 ms`, external SQLite lock, exit `124`) | `PASS` (`156.3 ms`, `timed_out=True`) | `PASS` (`155.1 ms`, `timed_out=True`) |
 | `sigkill_crash` (`rc=-9`, `.slimerun.live` `unclean_exit_or_killed`, `137`, DB intact) | `PASS` | `PASS` |
 
 Additional order-service verification:
-- `verify_startup.py`: **6/6 PASS** on both macOS ARM64 and Linux x86-64.
+- `verify_startup.py`: **6/6 PASS** (`config`, `ready`, `missing`, `occupied`, `initial`, `restart`) on macOS ARM64 (Round 1) and Linux x86-64 (Round 2 `4602e2f0`).
 - `verify_extras.mjs shutdown` & `capacity`:
-  - macOS ARM64: `native_split_mutation` PASS, `capacity=1->429` & `maxConnections=128` PASS, `shutdown_under_burst` `acked=285 committed=285 submitted=320`, `soak_30s` `ok=72178 unexpected=0 growth=0.11% fd_start=31 fd_final=15` (and second pass `ok=72160 unexpected=0 growth=0.11%`).
-  - Linux x86-64: `native_split_mutation` PASS, `capacity=1->429` & `maxConnections=128` PASS, `shutdown_under_burst` `acked=59/59` and `78/78` (`submitted=320`), `soak_30s` `ok=85410 unexpected=0 growth=0.63% fd_start=32 fd_final=15` and `ok=89725 unexpected=0 growth=0.63% fd_start=31 fd_final=15`.
+  - macOS ARM64 (Round 1): `native_split_mutation` PASS, `capacity=1->429` & `maxConnections=128` PASS, `shutdown_under_burst` `acked=285 committed=285 submitted=320`, `soak_30s` `ok=72178 unexpected=0 growth=0.11% fd_start=31 fd_final=15` (and second pass `ok=72160 unexpected=0 growth=0.11%`).
+  - Linux x86-64 (Round 2 `4602e2f0`): `native_split_mutation` PASS, `capacity=1->429` & `maxConnections=128` PASS, `shutdown_under_burst` `acked=34/34` and `36/36` (`submitted=320`), `soak_30s` `ok=86567 unexpected=0 growth=0.89% fd_start=31 fd_final=15` and `ok=90412 unexpected=0 growth=0.41% fd_start=32 fd_final=15`.
+- Note on `shutdown_timeout_124` (`155.1 ms` Linux / `156.3 ms` macOS on `150 ms` limit): the `+5..6 ms` delta is the `<= 5 ms` cooperative drain poll slice in `slime_lifecycle_run_shutdown` plus process teardown/recording flush.
 - Forbidden symbol audit (`nm` macOS, `nm -D` Linux): **ZERO** forbidden symbols (no `slime_gpu`, `MTLCreateSystemDefaultDevice`, `wgpu`, `slime_tls_`, `slime_cap_tls_`, `slime_record_`, `slime_runtime_record_`, `slime_store_v1_barrier`, `slime_cap_db_barrier`, `slime_store_v1_set_fault`, `slime_shop`, or `slime_child_scope`).
+
+## Round 2 Blind-Review Defect Fixes (`#869`, commit `4602e2f0`)
+
+All 11 independent blind-review defects from `#869` were fixed at root cause with regression tests verified on Linux x86-64 (`boat.dev`, `ASAN_OPTIONS=detect_leaks=1` ASan+LSan+UBSan and TSan):
+
+1. **Grandchild leaks on child exit (`slime_child_scope.c`):** guardian teardown unconditionally calls `kill(-child, SIGKILL)` before `_exit`. Regressions: `T1_grandchild_after_child_exit`, `T2_term_ignoring_grandchild_child_exits_on_term`.
+2. **`death_pipe[1]` inheritance / `grace_ms == 0` deadlock (`slime_child_scope.c`):** guardians close inherited parent fds (`close_inherited_fds`, capped at `4096` / `RLIMIT_NOFILE`) and parent sends explicit `'K'` on `grace_ms == 0`. Regressions: `T3_cross_scope_deadlock_grace_zero`, `T4_same_scope_kill_older_grace_zero`.
+3. **`SIGPIPE` on `slime_child_scope_kill()` (`slime_child_scope.c`):** replaced `death_pipe` with `AF_UNIX` `socketpair` + `MSG_NOSIGNAL` (Linux) / `SO_NOSIGPIPE` (macOS) `send_death_cmd`. Regression: `T5_kill_exited_child_sigpipe`.
+4. **Concurrent same-scope UAF & races (`slime_child_scope.c`):** internal `pthread_mutex_t` + `pthread_cond_t` + `reaping` flag (POSIX) and `CRITICAL_SECTION` + `DuplicateHandle` (Windows); never holds raw `child_entry_t*` across blocking waits. Regression: `T9_concurrent_same_scope_cap_process` (ASan+LSan+UBSan & TSan clean).
+5. **`slime_cap_process_child_scope_close()` returning `OK` with live child (`slime_cap_process.c`):** triggers `slime_child_scope_cancel_all(sc, grace_ms)` immediately outside `scopes_lock`, makes `scope_close` the sole destroyer after `in_flight == 0`, and returns `SLIME_CHILD_OK` only after `slime_child_scope_destroy` completes. Regression: `T10_close_while_waiting`.
+6. **Sequential `grace_ms` amplification (`slime_child_scope.{h,c}`):** added `slime_child_scope_cancel_all(scope, grace_ms)` to signal all live children simultaneously under one shared `grace_ms` deadline before force-kill/reap (POSIX & Windows). Regression: `T8_parallel_destroy_grace`.
+7. **`dup2` swap collision (`slime_child_scope.c`):** `install_stdio_fds` stages sources via `F_DUPFD_CLOEXEC, 3` before `dup2` onto `0/1/2` (and clears `FD_CLOEXEC` fallback when `src == dst`). Regression: `T17_dup2_swap_in_out`.
+8. **Concurrent `slime_lifecycle_install()` wake-pipe fd leak (`slime_lifecycle.c`):** guarded `install`, `open_wake_channel`, and `reset` with `s_install_lock`, and rolled back partial `sigaction` installs on error. Regression: `T12_concurrent_install_no_fd_leak` (15 rounds x 4 threads, zero leaked fds).
+9. **Wake-pipe drain hiding unconsumed `RELOAD` (`slime_lifecycle.c`):** `slime_lifecycle_wait_signal` re-signals the wake channel whenever `slime_lifecycle_has_wake_signal()` remains non-zero after popping a signal (and skips draining in `poll`/`WaitForSingleObject` while signals remain). Regression: `T11b_drain_wake_preserves_unconsumed_reload`.
+10. **`.slimerun.live` fd missing `FD_CLOEXEC` (`05_archive_encoder.inc`, regenerated `slime_runtime_record.c`):** sets `FD_CLOEXEC` immediately after `mkstemp` for both `.live` and temp archive files. Regressions: `T18_record_live_fd_cloexec`, `T18b_child_does_not_inherit_live_recording_fd`.
+11. **`Duration::MAX` overflow panic (`crates/slime-io/src/lifecycle.rs`):** switched `wait_signal` and `run_shutdown` to `Instant::checked_add` (`cv.wait` when `deadline` is `None`). Regression: `lifecycle::tests::duration_max_does_not_panic`.
+12. **Merge & ratchet reconciliation:** merged `origin/v0.1.0/integration` through `ff6491cc` (incl. `376ced7f` PR #123/`45,113`, `C06`, `W04`, PR #131). Reconciled `FULL_RUNTIME_RATCHET_LINES` / `TRUSTED_C_FULL_RUNTIME_RATCHET_LINES` to exact `47,748` (`core` untouched at `4,126 / 8,000`).
 
 ### C11 Sanitizers & Strict Compiles
 
@@ -126,22 +145,39 @@ clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread -fno-omit-frame-po
 clang -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
   -DSLIME_IO_NO_RECORD -Iruntime/slime-rt-io runtime/slime-rt-io/tests/s04_stream_scaling.c \
   runtime/slime-rt-io/slime_net_v1.c -lpthread -o s04_asan && ./s04_asan
+clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all \
+  -DSLIME_HAS_CHILD_SCOPE -DSLIME_STORE_RECORDING \
+  -Iruntime/slime-rt-io -Iruntime/slime-rt-io/lifecycle -Iruntime/slime-rt-record \
+  runtime/slime-rt-io/lifecycle/test_d08_cap_process.c \
+  runtime/slime-rt-io/lifecycle/slime_lifecycle.c \
+  runtime/slime-rt-io/lifecycle/slime_child_scope.c \
+  runtime/slime-rt-io/slime_cap_process.c \
+  runtime/slime-rt-record/slime_runtime_record.c -lpthread -o t_cp_asan && ./t_cp_asan
+clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread -fno-omit-frame-pointer -fno-sanitize-recover=all \
+  -DSLIME_HAS_CHILD_SCOPE -DSLIME_STORE_RECORDING \
+  -Iruntime/slime-rt-io -Iruntime/slime-rt-io/lifecycle -Iruntime/slime-rt-record \
+  runtime/slime-rt-io/lifecycle/test_d08_cap_process.c \
+  runtime/slime-rt-io/lifecycle/slime_lifecycle.c \
+  runtime/slime-rt-io/lifecycle/slime_child_scope.c \
+  runtime/slime-rt-io/slime_cap_process.c \
+  runtime/slime-rt-record/slime_runtime_record.c -lpthread -o t_cp_tsan && ./t_cp_tsan
 clang -std=c11 -O2 -Wall -Wextra -Werror -pedantic -DSLIME_HAS_CHILD_SCOPE -DSLIME_BINARY_STDIO -DSLIME_HAS_NET \
   -c runtime/slime-rt-io/slime_cap_process.c -o cap_proc.o
 ```
 
-- **macOS ARM64:** `test_d08_lifecycle` (ASan+UBSan, TSan), `test_d08_child_scope` (ASan+UBSan, TSan, incl. `test_sigterm_ignoring_tree_killed_after_grace`), `test_runtime_policy` (default + `frame-storage`, ASan+UBSan, TSan), `s04_stream_scaling` (ASan+UBSan, `opened=4400`, `ret0_ms=82 ret1_ms=28`), `slime_cap_process.c` strict C11 `-pedantic`: **ALL PASS**.
-- **Linux x86-64 (`ASAN_OPTIONS=detect_leaks=1`):** `test_d08_lifecycle` (ASan+LSan+UBSan, TSan), `test_d08_child_scope` (ASan+LSan+UBSan, TSan, incl. `test_sigterm_ignoring_tree_killed_after_grace`), `test_runtime_policy` (default + `frame-storage`, ASan+LSan+UBSan, TSan), `s04_stream_scaling` (ASan+LSan+UBSan & TSan, `opened=4400`, `ret0_ms=80..81 ret1_ms=20`), `slime_cap_process.c` strict C11 `-pedantic`: **ALL PASS**.
+- **macOS ARM64 (Round 1):** `test_d08_lifecycle` (ASan+UBSan, TSan), `test_d08_child_scope` (ASan+UBSan, TSan, incl. `test_sigterm_ignoring_tree_killed_after_grace`), `test_runtime_policy` (default + `frame-storage`, ASan+UBSan, TSan), `s04_stream_scaling` (ASan+UBSan, `opened=4400`, `ret0_ms=82 ret1_ms=28`), `slime_cap_process.c` strict C11 `-pedantic`: **ALL PASS**. (Round 2 macOS local builds deferred per `#840` host memory throttle.)
+- **Linux x86-64 (Round 2 `4602e2f0`, `ASAN_OPTIONS=detect_leaks=1`):** `test_d08_baseline` (4/4, `net_wait_elapsed_ms=40`), `test_d08_lifecycle` (ASan+LSan+UBSan, TSan, incl. `T11b`, `T12`), `test_d08_child_scope` (ASan+LSan+UBSan, TSan, incl. `T1`, `T2`, `T3`, `T4`, `T5`, `T8`, `T17`), `test_d08_cap_process` (ASan+LSan+UBSan, TSan, incl. `T9`, `T10`, `T18`, `T18b`), `test_runtime_policy` (default + `frame-storage`, ASan+LSan+UBSan, TSan), `s04_stream_scaling` (ASan+LSan+UBSan & TSan, `opened=4400`, `ret0_ms=80 ret1_ms=20`), `slime_cap_process.c` strict C11 `-pedantic`: **ALL PASS**.
 
 ### Windows x86-64 MSVC
 
 - Workflow: `.github/workflows/d08-windows-lifecycle.yml`
+- Completed **success** on `90352d5eaca6d6293c128c8ae404b4031aeeb9b1` (Round 1 final C): `https://github.com/robzilla1738/slime/actions/runs/52786641852`.
 - Completed **success** on `c8e63e17f1314132b32dfcbdb601f7d4e36219c7`: `https://github.com/robzilla1738/slime/actions/runs/52762983291` (`41s`):
   - `PASS test_reload_non_fatal`, `PASS test_bounded_drain_and_reason`, `PASS test_double_signal_escalates_and_cancels`, `PASS test_shutdown_timeout_exits_124`, `PASS d08_lifecycle_all`
   - `PASS d08_child_scope_windows` (Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + abrupt `TerminateProcess`)
   - `PASS d08_windows_lifecycle_all` (`CTRL_CLOSE_EVENT` waits until after recording flush)
   - `/W3 /std:c11 /experimental:c11atomics /DSLIME_HAS_CHILD_SCOPE` compile of `slime_cap_process.c`: **PASS**.
-- Queued re-run on `90352d5eaca6d6293c128c8ae404b4031aeeb9b1` (identical C code to `274a1d04`): `https://github.com/robzilla1738/slime/actions/runs/52786641852` (status: `queued` at submission time).
+- Round 2 Windows MSVC run triggers automatically on push of this branch (`runtime/slime-rt-io/lifecycle/**` and `slime_cap_process.c` updated).
 
 ### Rust Tests & Workspace Gates
 
@@ -158,12 +194,12 @@ python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 git diff --check
 ```
 
-- `slime-io --lib lifecycle`: **4/4** (macOS & Linux).
-- `slime-cli --test d08_process_lifecycle`: **3/3** (macOS & Linux: `std_process_passes_vm_and_jit`, `native_typed_signals_and_double_escalation` exit `143`, `native_child_scope_kills_child_on_close`).
-- `slime-mir --test c01_trusted_inventory`: **5/5** (macOS & Linux).
-- `slime-cli --test c01_trusted_fence`: **4/4** (Linux `274a1d04`).
-- `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings** (macOS `90352d5e` pre-merge & Linux `274a1d04`).
-- `check_contracts.py --trusted-only`: **OK** (`slime-rt-c` `4,126 / 8,000` untouched; full runtime C ratchet `45,089 -> 47,442`, `+2,353` net lines; still `-292` lines below `1201c701`'s `47,734`).
+- `slime-io --lib lifecycle`: **5/5** (Linux Round 2 `4602e2f0`, incl. `duration_max_does_not_panic`; 4/4 Round 1 macOS & Linux).
+- `slime-cli --test d08_process_lifecycle`: **3/3** (Linux Round 2 `4602e2f0` & Round 1 macOS/Linux).
+- `slime-mir --test c01_trusted_inventory`: **5/5** (Linux Round 2 `4602e2f0` & Round 1 macOS/Linux).
+- `slime-cli --test c01_trusted_fence`: **4/4** (Linux Round 2 `4602e2f0` & Round 1 `274a1d04`).
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings** (Linux Round 2 `4602e2f0` & Round 1).
+- `check_contracts.py --trusted-only`: **OK** (`slime-rt-c` `4,126 / 8,000` untouched; full runtime C ratchet `45,113 -> 47,748` after Round 2 + `ff6491cc` merge, `-7` lines from `ff6491cc`).
 - `amalgamate.py --check`: **10 fresh**.
 - `check_docs_codeblocks.sh`: **95/95** (`check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0`).
 - `swarm.py verify --against origin/v0.1.0/integration` and `git diff --check`: **clean**.
@@ -194,22 +230,21 @@ Standalone Linux `-O2` object sizes:
 | `order_service.check_ms` / `release_build_ms` | `178.07` / `12,157.56` | `60.96` / `4,408.71` | `-65.8%` / `-63.7%` |
 
 macOS ARM64 `order_service` default raw binary size: `307,480 B` (code `238,340 B`); `--record-runtime` raw: `420,840 B` (code `322,332 B`).
-Linux `boat.dev` sandbox costs: `bx_h7ts5jzz` (`$0.0047`, deleted), `bx_xmw6rgc8` (`$0.0094`, deleted), `bx_vskpdupt` (`$0.0103`, deleted); earlier D08 sandboxes (`bx_5w34k25a`, `bx_e9xay7jy`, `bx_976ftp9t`) all deleted.
+Linux `boat.dev` sandbox costs (all auto-deleted): Round 2 `bx_cpqh87xn` (`$0.0007`), `bx_ugxdxy57` (`$0.0062`), `bx_34rawmrr` (`$0.0120`); Round 1 `bx_h7ts5jzz` (`$0.0047`), `bx_xmw6rgc8` (`$0.0094`), `bx_vskpdupt` (`$0.0103`), and earlier `bx_5w34k25a`, `bx_e9xay7jy`, `bx_976ftp9t`.
+Round 2 Linux `order_service` release sizes (`4602e2f0`): default raw `331,200 B` (code `286,426 B`), `--record-runtime` raw `502,944 B` (code `381,914 B`).
 
-## C Ratchet Delta (`45,089 -> 47,442`, `+2,353` net lines)
+## C Ratchet Delta (`45,113 -> 47,748`, `+2,635` net lines after `ff6491cc`)
 
-- `runtime/slime-rt-io/lifecycle/slime_lifecycle.{h,c}`: `160 + 719 = 879`
-- `runtime/slime-rt-io/lifecycle/slime_child_scope.{h,c}`: `69 + 845 = 914`
-- `runtime/slime-rt-io/slime_cap_process.c`: `+287` (`+325/-38`)
-- `runtime/slime-rt-io/slime_io_v1.h`: `+1`
-- `runtime/slime-rt-io/slime_net_v1.c`: `+57` (`+60/-3`)
-- `runtime/slime-rt-record/slime_runtime_record.c`: `+215` (`+218/-3`)
+- Round 1 D08 delta over `45,089`: `+2,353` (`slime_lifecycle.{h,c}`, `slime_child_scope.{h,c}`, `slime_cap_process.c`, `slime_io_v1.h`, `slime_net_v1.c`, `slime_runtime_record.c`).
+- PR #123 (`9fdadf8e`): `+24` (`02_os_provider.inc`, `45,089 -> 45,113`).
+- Round 2 D08 fixes (`4602e2f0`): `+289` (`slime_child_scope.{h,c}` sync/socketpair/fd-close/`cancel_all`/`install_stdio_fds`, `slime_lifecycle.c` `s_install_lock` + wake-preserve, `slime_cap_process.c` `scope_close`, `05_archive_encoder.inc` `FD_CLOEXEC`).
+- `ff6491cc` merge (`C06` + `W04` + PR #131): `-7` (`47,755 -> 47,748`).
 - Core `runtime/slime-rt-c/`: untouched at `4,126 / 8,000`.
-- Note for `ci-infra` PR #123 (`+24`L in `02_os_provider.inc`): whichever PR merges second should reconcile `47,442 + 24 = 47,466`.
 
 ## Remaining Risks & Open Items
 
-- **Windows MSVC re-run `52786641852` (`90352d5e`):** queued on GitHub Actions at submission time (prior `c8e63e17` run `52762983291` succeeded in `41s`).
+- **macOS Round 2 re-verification deferred per `#840`:** host memory throttle forbids local macOS builds; Round 1 macOS ARM64 results are retained above and all Round 2 fixes were verified on Linux x86-64 `boat.dev`.
+- **Windows MSVC Round 2 run:** prior Round 1 runs `52762983291` (`c8e63e17`) and `52786641852` (`90352d5e`) both completed **success**; pushing the Round 2 branch triggers a fresh run on the updated `slime_lifecycle.c`, `slime_child_scope.{h,c}`, and `slime_cap_process.c`.
 - **Windows `order_service` full HTTP+SQLite signal matrix:** not yet executed on a Windows host (Windows C lifecycle, `CTRL_CLOSE_EVENT` post-flush unblock, and Job Object `KILL_ON_JOB_CLOSE` + `TerminateProcess` are proven via `d08-windows-lifecycle.yml`).
 - **`compiler_bytes` (`42,865,664 B` on Linux vs `62066f43` `42,755,176 B`, `+0.26%`):** `slime-llvm` embeds `slime_lifecycle.{h,c}` and `slime_child_scope.{h,c}` via `include_str!`; `compiler-size-builder` Part 2 (queued behind D08 freeing `driver.rs`) compresses all embedded C/header sources by ~`1.06 MB`.
 - **Single-host Linux `ci_perf_guard.py`:** `boat --push` strips `.git`, so paired equal-length-path comparison against `2151101a` was not run inside the same sandbox; `order_service` is `-58.2%` below frozen baseline, and `ci_perf_guard.py` relative-path fix is in flight in PR #123.

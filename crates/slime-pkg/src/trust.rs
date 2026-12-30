@@ -7,8 +7,8 @@ use std::path::Path;
 use slime_diagnostics::{Diagnostic, FileId};
 use slime_hir::{HirItem, HirModule};
 use slime_syntax::ast::{
-    Block, ElseBranch, Expr, ExprKind, GenericArg, Item, ItemKind, Stmt, StmtKind, TypeExpr,
-    TypeKind,
+    Block, ElseBranch, Expr, ExprKind, FormatPart, GenericArg, GenericParam, Item, ItemKind, Stmt,
+    StmtKind, TypeExpr, TypeKind, WherePredicate,
 };
 
 use crate::{
@@ -191,6 +191,44 @@ fn record_fn_caps(pkg: &mut ResolvedPackage, f: &slime_syntax::ast::FnItem) {
     }
 }
 
+fn record_generic_arg(pkg: &mut ResolvedPackage, arg: &GenericArg) {
+    match arg {
+        GenericArg::Type(t) => record_type(pkg, t),
+        GenericArg::Const(e) => record_expr(pkg, e),
+    }
+}
+
+fn record_generic_params(pkg: &mut ResolvedPackage, params: &[GenericParam]) {
+    for gp in params {
+        match gp {
+            GenericParam::Type { bounds, default, .. } => {
+                bounds.iter().for_each(|b| record_type(pkg, b));
+                if let Some(d) = default {
+                    record_type(pkg, d);
+                }
+            }
+            GenericParam::Const { ty, default, .. } => {
+                record_type(pkg, ty);
+                if let Some(d) = default {
+                    record_expr(pkg, d);
+                }
+            }
+        }
+    }
+}
+
+fn record_where_preds(pkg: &mut ResolvedPackage, preds: &[WherePredicate]) {
+    for wp in preds {
+        match wp {
+            WherePredicate::TypeBound { ty, bounds, .. } => {
+                record_type(pkg, ty);
+                bounds.iter().for_each(|b| record_type(pkg, b));
+            }
+            WherePredicate::Refinement { expr, .. } => record_expr(pkg, expr),
+        }
+    }
+}
+
 fn record_type(pkg: &mut ResolvedPackage, ty: &TypeExpr) {
     match &ty.kind {
         TypeKind::Path(path) => {
@@ -199,9 +237,7 @@ fn record_type(pkg: &mut ResolvedPackage, ty: &TypeExpr) {
                     pkg.raw_ptr_uses += 1;
                 }
                 for g in &seg.generics {
-                    if let GenericArg::Type(inner) = g {
-                        record_type(pkg, inner);
-                    }
+                    record_generic_arg(pkg, g);
                 }
             }
         }
@@ -219,7 +255,10 @@ fn record_type(pkg: &mut ResolvedPackage, ty: &TypeExpr) {
                 record_type(pkg, r);
             }
         }
-        TypeKind::Refined { base, .. } => record_type(pkg, base),
+        TypeKind::Refined { base, predicate } => {
+            record_type(pkg, base);
+            record_expr(pkg, predicate);
+        }
         TypeKind::Attributed { inner, .. } => record_type(pkg, inner),
         TypeKind::Infer | TypeKind::Error => {}
     }
@@ -229,9 +268,13 @@ fn record_item(pkg: &mut ResolvedPackage, item: &Item) {
     match &item.kind {
         ItemKind::Fn(f) => {
             record_fn_caps(pkg, f);
+            record_generic_params(pkg, &f.generics);
             for p in &f.params {
                 if let Some(ty) = &p.ty {
                     record_type(pkg, ty);
+                }
+                if let Some(r) = &p.refinement {
+                    record_expr(pkg, r);
                 }
                 if let Some(def) = &p.default {
                     record_expr(pkg, def);
@@ -240,27 +283,40 @@ fn record_item(pkg: &mut ResolvedPackage, item: &Item) {
             if let Some(ret) = &f.ret {
                 record_type(pkg, ret);
             }
+            if let Some(wc) = &f.where_clause {
+                record_where_preds(pkg, &wc.predicates);
+            }
             if let Some(body) = &f.body {
                 record_block(pkg, body);
             }
         }
-        ItemKind::Struct(s) => match &s.body {
-            slime_syntax::ast::StructBody::Named(fields) => {
-                for field in fields {
-                    record_type(pkg, &field.ty);
-                    if let Some(def) = &field.default {
-                        record_expr(pkg, def);
+        ItemKind::Struct(s) => {
+            record_generic_params(pkg, &s.generics);
+            if let Some(wc) = &s.where_clause {
+                record_where_preds(pkg, &wc.predicates);
+            }
+            match &s.body {
+                slime_syntax::ast::StructBody::Named(fields) => {
+                    for field in fields {
+                        record_type(pkg, &field.ty);
+                        if let Some(def) = &field.default {
+                            record_expr(pkg, def);
+                        }
                     }
                 }
-            }
-            slime_syntax::ast::StructBody::Tuple(fields) => {
-                for field in fields {
-                    record_type(pkg, &field.ty);
+                slime_syntax::ast::StructBody::Tuple(fields) => {
+                    for field in fields {
+                        record_type(pkg, &field.ty);
+                    }
                 }
+                slime_syntax::ast::StructBody::Unit => {}
             }
-            slime_syntax::ast::StructBody::Unit => {}
-        },
+        }
         ItemKind::Enum(e) => {
+            record_generic_params(pkg, &e.generics);
+            if let Some(wc) = &e.where_clause {
+                record_where_preds(pkg, &wc.predicates);
+            }
             for v in &e.variants {
                 match &v.kind {
                     slime_syntax::ast::EnumVariantKind::Tuple(fields) => {
@@ -278,6 +334,7 @@ fn record_item(pkg: &mut ResolvedPackage, item: &Item) {
             }
         }
         ItemKind::TypeAlias(t) => {
+            record_generic_params(pkg, &t.generics);
             if let Some(ty) = &t.ty {
                 record_type(pkg, ty);
             }
@@ -289,12 +346,20 @@ fn record_item(pkg: &mut ResolvedPackage, item: &Item) {
             }
         }
         ItemKind::Impl(imp) => {
+            record_generic_params(pkg, &imp.generics);
+            if let Some(tr) = &imp.trait_ref {
+                record_type(pkg, tr);
+            }
             record_type(pkg, &imp.target);
+            if let Some(wc) = &imp.where_clause {
+                record_where_preds(pkg, &wc.predicates);
+            }
             for sub in &imp.items {
                 record_item(pkg, sub);
             }
         }
         ItemKind::Trait(tr) => {
+            record_generic_params(pkg, &tr.generics);
             for sub in &tr.items {
                 record_item(pkg, sub);
             }
@@ -314,18 +379,19 @@ fn record_item(pkg: &mut ResolvedPackage, item: &Item) {
         ItemKind::Extern(ext) => {
             pkg.extern_c_symbols += ext.items.len();
             for sub in &ext.items {
-                if let ItemKind::Fn(f) = &sub.kind {
-                    record_fn_caps(pkg, f);
-                }
+                record_item(pkg, sub);
             }
         }
         ItemKind::Test(t) => {
             if !t.params.is_empty() {
                 pkg.forall_test_count += 1;
             }
+            for p in &t.params {
+                record_type(pkg, &p.ty);
+            }
             record_block(pkg, &t.body);
         }
-        _ => {}
+        ItemKind::Use(_) | ItemKind::Error(_) => {}
     }
 }
 
@@ -368,13 +434,83 @@ fn record_stmt(pkg: &mut ResolvedPackage, stmt: &Stmt) {
 
 fn record_expr(pkg: &mut ResolvedPackage, expr: &Expr) {
     match &expr.kind {
-        ExprKind::TypeApply { expr: base, args } => {
-            record_expr(pkg, base);
-            for a in args {
-                if let GenericArg::Type(t) = a {
-                    record_type(pkg, t);
+        ExprKind::Literal(_) | ExprKind::Continue { .. } | ExprKind::Error => {}
+        ExprKind::Path(p) => {
+            for seg in &p.segments {
+                if matches!(seg.ident.name.as_str(), "Ptr" | "MutPtr") {
+                    pkg.raw_ptr_uses += 1;
+                }
+                seg.generics.iter().for_each(|g| record_generic_arg(pkg, g));
+            }
+        }
+        ExprKind::EnumShorthand { args, .. } => {
+            if let Some(a) = args {
+                a.iter().for_each(|arg| record_expr(pkg, &arg.value));
+            }
+        }
+        ExprKind::Tuple(elems) | ExprKind::Array(elems) => {
+            elems.iter().for_each(|e| record_expr(pkg, e));
+        }
+        ExprKind::ArrayRepeat { value, count } => {
+            record_expr(pkg, value);
+            record_expr(pkg, count);
+        }
+        ExprKind::MapLit(entries) => {
+            for entry in entries {
+                record_expr(pkg, &entry.key);
+                record_expr(pkg, &entry.value);
+            }
+        }
+        ExprKind::StructLit { path, fields, rest } => {
+            for seg in &path.segments {
+                if matches!(seg.ident.name.as_str(), "Ptr" | "MutPtr") {
+                    pkg.raw_ptr_uses += 1;
+                }
+                seg.generics.iter().for_each(|g| record_generic_arg(pkg, g));
+            }
+            for f in fields {
+                if let Some(v) = &f.value {
+                    record_expr(pkg, v);
                 }
             }
+            if let Some(r) = rest {
+                record_expr(pkg, r);
+            }
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Try { expr: inner }
+        | ExprKind::Field { base: inner, .. }
+        | ExprKind::FieldProject { base: inner, .. }
+        | ExprKind::Yield { value: inner } => record_expr(pkg, inner),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            record_expr(pkg, lhs);
+            record_expr(pkg, rhs);
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                record_expr(pkg, s);
+            }
+            if let Some(e) = end {
+                record_expr(pkg, e);
+            }
+        }
+        ExprKind::MethodCall { base, turbofish, args, .. } => {
+            record_expr(pkg, base);
+            turbofish.iter().for_each(|g| record_generic_arg(pkg, g));
+            args.iter().for_each(|a| record_expr(pkg, &a.value));
+        }
+        ExprKind::TypeApply { expr: base, args } => {
+            record_expr(pkg, base);
+            args.iter().for_each(|g| record_generic_arg(pkg, g));
+        }
+        ExprKind::Call { callee, turbofish, args } => {
+            record_expr(pkg, callee);
+            turbofish.iter().for_each(|g| record_generic_arg(pkg, g));
+            args.iter().for_each(|a| record_expr(pkg, &a.value));
+        }
+        ExprKind::Index { base, index } => {
+            record_expr(pkg, base);
+            record_expr(pkg, index);
         }
         ExprKind::Block(b) | ExprKind::Loop { body: b, .. } => record_block(pkg, b),
         ExprKind::If {
@@ -408,16 +544,43 @@ fn record_expr(pkg: &mut ResolvedPackage, expr: &Expr) {
             record_expr(pkg, cond);
             record_block(pkg, body);
         }
-        ExprKind::Closure { body, .. } => record_expr(pkg, body),
-        ExprKind::Provide { providers, body } => {
-            for p in providers {
-                record_expr(pkg, p);
+        ExprKind::Break { value, .. } | ExprKind::Return { value } => {
+            if let Some(v) = value {
+                record_expr(pkg, v);
             }
+        }
+        ExprKind::Assert { cond, message } => {
+            record_expr(pkg, cond);
+            if let Some(m) = message {
+                record_expr(pkg, m);
+            }
+        }
+        ExprKind::Closure { params, ret, body } => {
+            for p in params {
+                if let Some(ty) = &p.ty {
+                    record_type(pkg, ty);
+                }
+            }
+            if let Some(r) = ret {
+                record_type(pkg, r);
+            }
+            record_expr(pkg, body);
+        }
+        ExprKind::Provide { providers, body } => {
+            providers.iter().for_each(|p| record_expr(pkg, p));
             record_block(pkg, body);
         }
-        ExprKind::ComptimeFor { body, .. } => record_block(pkg, body),
-        ExprKind::Yield { value } => record_expr(pkg, value),
-        _ => {}
+        ExprKind::FormatString { parts } => {
+            for part in parts {
+                if let FormatPart::Expr { expr: inner, .. } = part {
+                    record_expr(pkg, inner);
+                }
+            }
+        }
+        ExprKind::ComptimeFor { target, body, .. } => {
+            record_type(pkg, target);
+            record_block(pkg, body);
+        }
     }
 }
 
