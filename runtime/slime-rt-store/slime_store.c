@@ -546,8 +546,7 @@ struct v1_tx {
     bool prestate_incomplete;
     bool reconcile, untracked_write, saw_pragma_write;
     bool versions_valid;
-    uint64_t user_version;
-    uint64_t intent_schema;
+    uint64_t user_version, intent_schema;
     size_t change_bytes;
 #endif
 };
@@ -1492,7 +1491,7 @@ static bool record_row(sqlite3 *db, record_scan_t *scan, sqlite3_int64 id, bool 
             bool text = type == SQLITE_TEXT;
             const void *p = text ? sqlite3_value_text(v) : sqlite3_value_blob(v);
             int len = sqlite3_value_bytes(v);
-            if ((!p && (len || text || sqlite3_errcode(db) == SQLITE_NOMEM)) ||
+            if (len < 0 || (!p && (len || text || sqlite3_errcode(db) == SQLITE_NOMEM)) ||
                 !buf_reserve(buf, 5u + (size_t)len)) return false;
             uint8_t *cell = buf->data + buf->len;
             cell[0] = text ? SLIME_DB_VAL_TEXT : SLIME_DB_VAL_BLOB;
@@ -1913,38 +1912,36 @@ static int write_commit_batch(v1_conn_t *conn, const v1_tx_t *tx, byte_buf_t *ba
     if (!buf_push(batch, "SLMB", 4u) || !buf_push_u32_le(batch, 0u)) {
         return batch->truncated ? SQLITE_TOOBIG : SQLITE_NOMEM;
     }
-    uint32_t emitted = 0u;
+    /* Snapshot unique table names before serialize_table_slmp, which may evict active scan slots. */
+    str_list_t names = {0};
     for (size_t i = 0; i < RECORD_SCAN_SLOTS; ++i) {
-        if (!(tx->captured_mask & (uint8_t)(1u << i))) continue;
-        const char *name = conn->queries.scans[i].table;
-        if (!name) continue;
-        size_t pos = batch->len;
-        if (!buf_push_u32_le(batch, 0)) return batch->truncated ? SQLITE_TOOBIG : SQLITE_NOMEM;
-        uint32_t rows;
-        int rc = serialize_table_slmp(conn, name, NULL, 0, schema_ver, user_ver, batch, &rows);
-        if (rc != SQLITE_OK) return rc;
-        size_t len = batch->len - pos - 4;
-        if (len > UINT32_MAX) return SQLITE_TOOBIG;
-        write_u32_le(batch->data + pos, (uint32_t)len);
-        emitted++;
+        if ((tx->captured_mask & (uint8_t)(1u << i)) && conn->queries.scans[i].table &&
+            !str_list_add_unique(&names, conn->queries.scans[i].table)) {
+            str_list_free(&names);
+            return SQLITE_NOMEM;
+        }
     }
     for (size_t i = 0; i < tx->captured_tables.count; ++i) {
-        const char *name = tx->captured_tables.items[i];
-        size_t idx = 0;
-        if (find_scan_idx(&conn->queries, name, &idx) && (tx->captured_mask & (uint8_t)(1u << idx)))
-            continue;
-        size_t pos = batch->len;
-        if (!buf_push_u32_le(batch, 0)) return batch->truncated ? SQLITE_TOOBIG : SQLITE_NOMEM;
-        uint32_t rows;
-        int rc = serialize_table_slmp(conn, name, NULL, 0, schema_ver, user_ver, batch, &rows);
-        if (rc != SQLITE_OK) return rc;
-        size_t len = batch->len - pos - 4;
-        if (len > UINT32_MAX) return SQLITE_TOOBIG;
-        write_u32_le(batch->data + pos, (uint32_t)len);
-        emitted++;
+        if (!str_list_add_unique(&names, tx->captured_tables.items[i])) {
+            str_list_free(&names);
+            return SQLITE_NOMEM;
+        }
     }
-    write_u32_le(batch->data + 4u, emitted);
-    return SQLITE_OK;
+    int rc = SQLITE_OK;
+    for (size_t i = 0; i < names.count; ++i) {
+        size_t pos = batch->len;
+        if (!buf_push_u32_le(batch, 0)) { rc = batch->truncated ? SQLITE_TOOBIG : SQLITE_NOMEM; break; }
+        uint32_t rows;
+        rc = serialize_table_slmp(conn, names.items[i], NULL, 0, schema_ver, user_ver, batch, &rows);
+        if (rc != SQLITE_OK) break;
+        size_t len = batch->len - pos - 4;
+        if (len > UINT32_MAX) { rc = SQLITE_TOOBIG; break; }
+        write_u32_le(batch->data + pos, (uint32_t)len);
+    }
+    uint32_t emitted = (uint32_t)names.count;
+    str_list_free(&names);
+    if (rc == SQLITE_OK) write_u32_le(batch->data + 4u, emitted);
+    return rc;
 }
 
 static void capture_tx_commit_snapshot(v1_conn_t *conn, v1_tx_t *tx, byte_buf_t *batch) {
@@ -1957,8 +1954,9 @@ static void capture_tx_commit_snapshot(v1_conn_t *conn, v1_tx_t *tx, byte_buf_t 
     if (!tx->captured_tables.count && !tx->captured_mask) {
         /* CREATE TABLE by itself has no prestate. Observe its new cookie
          * before COMMIT, just as for a bootstrap transaction with seeds. */
-        if (tx->reconcile && conn->queries.delta_enabled) {
+        if (tx->reconcile || tx->saw_pragma_write) {
             int rc = query_u64_pragma(conn, "PRAGMA schema_version;", &tx->intent_schema);
+            if (rc == SLIME_DB_OK) rc = query_u64_pragma(conn, "PRAGMA user_version;", &tx->user_version);
             if (rc != SLIME_DB_OK) {
                 emit_event(conn, SLIME_STORE_EV_RECORD_GAP, SLIME_DB_OP_COMMIT, tx->self_h, 0,
                            rc, conn->last_sqlite_ext_err, 0, true, tx->schema_version, 0, 0,
@@ -1983,6 +1981,7 @@ static void capture_tx_commit_snapshot(v1_conn_t *conn, v1_tx_t *tx, byte_buf_t 
     const char *reason = "commit_snapshot_version_unavailable";
     if (err == SLIME_DB_OK) {
         tx->intent_schema = schema_ver;
+        tx->user_version = user_ver;
         reserve_snapshot(conn, batch, conn->queries.commit_hint);
         rc = write_commit_batch(conn, tx, batch, schema_ver, user_ver);
         if (rc == SQLITE_OK) conn->queries.commit_hint = batch->len;
@@ -3887,7 +3886,7 @@ int slime_store_v1_commit(slime_store_handle_t tx_h) {
     byte_buf_t commit_snap = {0};
     capture_tx_commit_snapshot(conn, tx, &commit_snap);
     emit_event(conn, SLIME_STORE_EV_TX_COMMIT_INTENT, SLIME_DB_OP_COMMIT, tx_h, 0ULL,
-               SLIME_DB_OK, SQLITE_OK, 0u, false, tx->schema_version, 0ULL, changes,
+               SLIME_DB_OK, SQLITE_OK, 0u, false, tx->intent_schema, tx->user_version, changes,
                "commit_intent", commit_snap.data, commit_snap.len);
     release_snapshot(conn, &commit_snap);
 #endif
