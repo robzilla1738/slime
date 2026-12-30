@@ -7,8 +7,9 @@
  *
  * Build modes:
  *   - SLIME_PRIM_DEBUG=1 (default when NDEBUG is not defined): inline fast
- *     helpers check stated preconditions and route failures through
- *     `slime_prim_trap_handler` (caller-provided or `slime_trap`).
+ *     helpers check stated preconditions and trap (`__builtin_trap()`) on
+ *     violation; `SLIME_PRIM_MUST` invokes `sink->fn` if provided, otherwise
+ *     traps (`__builtin_trap()`).
  *   - SLIME_PRIM_DEBUG=0 (default when NDEBUG is defined): inline fast helpers
  *     compile down to raw C operations with zero check overhead.
  *   - Checked `slime_prim_*` functions always validate preconditions and
@@ -34,8 +35,10 @@ extern "C" {
 
 #if defined(__GNUC__) || defined(__clang__)
 #define SLIME_PRIM_INLINE static inline __attribute__((always_inline, unused))
+#define SLIME_PRIM_TRAP() __builtin_trap()
 #else
 #define SLIME_PRIM_INLINE static inline
+#define SLIME_PRIM_TRAP() (*(volatile int *)0 = 0)
 #endif
 
 /* Status codes returned by all checked trusted-primitive operations. */
@@ -113,6 +116,10 @@ SLIME_PRIM_INLINE int slime_prim_ptr_is_aligned(const void *ptr, size_t align) {
     return slime_prim_align_is_pow2(align) && (((uintptr_t)ptr & (align - 1)) == 0);
 }
 
+SLIME_PRIM_INLINE int slime_prim_addr_overflows(uintptr_t base, size_t len) {
+    return len > ((uintptr_t)-1) - base;
+}
+
 SlimePrimStatus slime_prim_align_check(const void *ptr, size_t align);
 SlimePrimStatus slime_prim_align_up(size_t value, size_t align, size_t *out);
 
@@ -148,12 +155,13 @@ typedef struct SlimeProvEntry {
     size_t    len;
     size_t    align;
     uint32_t  gen;
-    uint32_t  root_slot;
-    uint32_t  root_gen;
+    uint32_t  parent_slot;
+    uint32_t  parent_gen;
     uint32_t  pin_count;
     uint8_t   alive;
     uint8_t   retired;
-    uint8_t   reserved[6];
+    uint8_t   has_parent;
+    uint8_t   reserved[5];
 } SlimeProvEntry;
 
 typedef struct SlimeProvTable {
@@ -162,8 +170,8 @@ typedef struct SlimeProvTable {
     size_t          live_count;
 } SlimeProvTable;
 
-/* @slime-obligation(id="prim.provenance", kind="provenance", expr="every pointer deref matches live non-retired slot generation, root liveness, alloc_id, bounds, and alignment", witness="test_provenance_sub_pin_revoke_aba") */
-/* @slime-obligation(id="prim.pinning", kind="pinning", expr="revoke and moving growth rejected while pin_count > 0 or root pin_count > 0", witness="test_provenance_sub_pin_revoke_aba") */
+/* @slime-obligation(id="prim.provenance", kind="provenance", expr="every pointer deref matches live non-retired slot/ancestor generations, alloc_id, bounds, and alignment", witness="test_provenance_sub_pin_revoke_aba") */
+/* @slime-obligation(id="prim.pinning", kind="pinning", expr="revoke rejected while slot or any descendant pin_count > 0; revoke reclaims all descendants", witness="test_provenance_sub_pin_revoke_aba") */
 SlimePrimStatus slime_prim_prov_table_init(SlimeProvTable *tbl, SlimeProvEntry *backing, size_t cap);
 SlimePrimStatus slime_prim_prov_register(
     SlimeProvTable *tbl,
@@ -205,6 +213,7 @@ typedef enum SlimeInitState {
 
 typedef void (*SlimePrimDropFn)(void *ptr, void *ctx);
 
+/* Zero-initialize (`SlimeInitSlot slot = {0};`) before the first `init_begin`. */
 typedef struct SlimeInitSlot {
     void    *ptr;
     size_t   size;
@@ -284,7 +293,15 @@ SlimePrimStatus slime_prim_atomic_cas_u64(
 );
 SlimePrimStatus slime_prim_atomic_thread_fence(SlimeMemOrder order);
 
-/* Zero-overhead inline atomic fast paths (checked only when SLIME_PRIM_DEBUG=1). */
+SLIME_PRIM_INLINE int slime_prim_order_load_ok(SlimeMemOrder order) {
+    return order == SLIME_ORDER_RELAXED || order == SLIME_ORDER_ACQUIRE || order == SLIME_ORDER_SEQ_CST;
+}
+
+SLIME_PRIM_INLINE int slime_prim_order_store_ok(SlimeMemOrder order) {
+    return order == SLIME_ORDER_RELAXED || order == SLIME_ORDER_RELEASE || order == SLIME_ORDER_SEQ_CST;
+}
+
+/* Zero-overhead inline atomic fast paths (checked and trapping when SLIME_PRIM_DEBUG=1). */
 #if defined(__GNUC__) || defined(__clang__)
 SLIME_PRIM_INLINE int slime_prim_to_builtin_order(SlimeMemOrder order) {
     switch (order) {
@@ -298,18 +315,38 @@ SLIME_PRIM_INLINE int slime_prim_to_builtin_order(SlimeMemOrder order) {
 }
 
 SLIME_PRIM_INLINE uint32_t slime_prim_atomic_load_u32_fast(const uint32_t *ptr, SlimeMemOrder order) {
+#if SLIME_PRIM_DEBUG
+    if (!ptr || !slime_prim_ptr_is_aligned(ptr, sizeof(uint32_t)) || !slime_prim_order_load_ok(order)) {
+        SLIME_PRIM_TRAP();
+    }
+#endif
     return __atomic_load_n(ptr, slime_prim_to_builtin_order(order));
 }
 
 SLIME_PRIM_INLINE void slime_prim_atomic_store_u32_fast(uint32_t *ptr, uint32_t val, SlimeMemOrder order) {
+#if SLIME_PRIM_DEBUG
+    if (!ptr || !slime_prim_ptr_is_aligned(ptr, sizeof(uint32_t)) || !slime_prim_order_store_ok(order)) {
+        SLIME_PRIM_TRAP();
+    }
+#endif
     __atomic_store_n(ptr, val, slime_prim_to_builtin_order(order));
 }
 
 SLIME_PRIM_INLINE uint64_t slime_prim_atomic_load_u64_fast(const uint64_t *ptr, SlimeMemOrder order) {
+#if SLIME_PRIM_DEBUG
+    if (!ptr || !slime_prim_ptr_is_aligned(ptr, sizeof(uint64_t)) || !slime_prim_order_load_ok(order)) {
+        SLIME_PRIM_TRAP();
+    }
+#endif
     return __atomic_load_n(ptr, slime_prim_to_builtin_order(order));
 }
 
 SLIME_PRIM_INLINE void slime_prim_atomic_store_u64_fast(uint64_t *ptr, uint64_t val, SlimeMemOrder order) {
+#if SLIME_PRIM_DEBUG
+    if (!ptr || !slime_prim_ptr_is_aligned(ptr, sizeof(uint64_t)) || !slime_prim_order_store_ok(order)) {
+        SLIME_PRIM_TRAP();
+    }
+#endif
     __atomic_store_n(ptr, val, slime_prim_to_builtin_order(order));
 }
 #endif
@@ -331,6 +368,8 @@ typedef enum SlimeDmaDir {
     SLIME_DMA_BIDIR       = 2
 } SlimeDmaDir;
 
+/* Zero-initialize (`SlimeDmaDesc d = {0};`) before the first `dma_prepare`.
+ * `state` and `bytes_transferred` use atomic acquire/release accesses. */
 typedef struct SlimeDmaDesc {
     SlimeProvToken prov;
     SlimeAllocId   alloc_id;
@@ -339,10 +378,12 @@ typedef struct SlimeDmaDesc {
     size_t         align;
     size_t         bytes_transferred;
     uint64_t       seq;
+    uintptr_t      submitted_pin_addr;
     uint8_t        direction;
     uint8_t        state;
     uint8_t        prov_pinned;
-    uint8_t        reserved[5];
+    uint8_t        has_external_pin;
+    uint8_t        reserved[4];
 } SlimeDmaDesc;
 
 /* @slime-obligation(id="prim.dma_submit", kind="dma_handoff", expr="from=CPU_OWNED,to=DEVICE_SUBMITTED", witness="test_dma_handoff_cancel_reclaim") */
@@ -406,12 +447,27 @@ SlimePrimStatus slime_prim_bitfield_set_u64(
 );
 
 SLIME_PRIM_INLINE uint64_t slime_prim_bf_get_u64_fast(uint64_t word, unsigned shift, unsigned width) {
+#if SLIME_PRIM_DEBUG
+    if (width == 0u || width > 64u || shift > 64u - width) {
+        SLIME_PRIM_TRAP();
+    }
+#endif
     uint64_t mask = (width == 64u) ? ~(uint64_t)0 : (((uint64_t)1 << width) - 1u);
     return (word >> shift) & mask;
 }
 
 SLIME_PRIM_INLINE uint64_t slime_prim_bf_set_u64_fast(uint64_t word, unsigned shift, unsigned width, uint64_t value) {
+#if SLIME_PRIM_DEBUG
+    if (width == 0u || width > 64u || shift > 64u - width) {
+        SLIME_PRIM_TRAP();
+    }
+#endif
     uint64_t mask = (width == 64u) ? ~(uint64_t)0 : (((uint64_t)1 << width) - 1u);
+#if SLIME_PRIM_DEBUG
+    if ((value & ~mask) != 0) {
+        SLIME_PRIM_TRAP();
+    }
+#endif
     return (word & ~(mask << shift)) | ((value & mask) << shift);
 }
 
@@ -456,14 +512,15 @@ SLIME_PRIM_INLINE void slime_prim_compiler_barrier(void) {
 #endif
 }
 
-/* ----- Fast inline bump & MMIO helpers (checked when SLIME_PRIM_DEBUG=1) ----- */
+/* ----- Fast inline bump & MMIO helpers (checked & trapping when SLIME_PRIM_DEBUG=1) ----- */
 
-/* Fast bump helper: requires `bump->base` aligned to `align` (checked in debug). */
+/* Fast bump helper: requires non-null `bump->base` aligned to `align` (checked in debug). */
 SLIME_PRIM_INLINE void *slime_prim_bump_alloc_fast(SlimeBump *bump, size_t size, size_t align) {
     size_t eff_align = (align == 0) ? 1u : align;
 #if SLIME_PRIM_DEBUG
-    if (!bump || !slime_prim_ptr_is_aligned(bump->base, eff_align)) {
-        return 0;
+    if (!bump || !bump->base || !slime_prim_ptr_is_aligned(bump->base, eff_align)
+        || slime_prim_addr_overflows((uintptr_t)bump->base, bump->cap)) {
+        SLIME_PRIM_TRAP();
     }
 #endif
     if (size == 0) {
@@ -484,12 +541,49 @@ SLIME_PRIM_INLINE void *slime_prim_bump_alloc_fast(SlimeBump *bump, size_t size,
     return bump->base + start;
 }
 
-SLIME_PRIM_INLINE uint8_t slime_prim_mmio_read_u8_fast(const SlimeMmioRegion *region, size_t offset) {
-    return *(const volatile uint8_t *)(region->base + offset);
+/* Register-local bump reservation avoiding C11 char-aliasing reloads in hot loops. */
+SLIME_PRIM_INLINE size_t slime_prim_bump_next_offset(
+    size_t cap,
+    size_t current_offset,
+    size_t size,
+    size_t align,
+    size_t *out_start
+) {
+    size_t eff_align = (align == 0) ? 1u : align;
+#if SLIME_PRIM_DEBUG
+    if (!out_start || !slime_prim_align_is_pow2(eff_align)) {
+        SLIME_PRIM_TRAP();
+    }
+#endif
+    size_t mask = eff_align - 1u;
+    if (current_offset > ((size_t)-1) - mask) {
+        return (size_t)-1;
+    }
+    size_t start = (current_offset + mask) & ~mask;
+    if (start > cap || size > cap - start) {
+        return (size_t)-1;
+    }
+    *out_start = start;
+    return start + size;
 }
 
-SLIME_PRIM_INLINE void slime_prim_mmio_write_u8_fast(SlimeMmioRegion *region, size_t offset, uint8_t val) {
-    *(volatile uint8_t *)(region->base + offset) = val;
+/* Value-passed MMIO helpers avoid reloading `region->base` across volatile byte writes. */
+SLIME_PRIM_INLINE uint8_t slime_prim_mmio_read_u8_fast(SlimeMmioRegion region, size_t offset) {
+#if SLIME_PRIM_DEBUG
+    if (!region.base || offset >= region.len) {
+        SLIME_PRIM_TRAP();
+    }
+#endif
+    return *(const volatile uint8_t *)(region.base + offset);
+}
+
+SLIME_PRIM_INLINE void slime_prim_mmio_write_u8_fast(SlimeMmioRegion region, size_t offset, uint8_t val) {
+#if SLIME_PRIM_DEBUG
+    if (!region.base || offset >= region.len) {
+        SLIME_PRIM_TRAP();
+    }
+#endif
+    *(volatile uint8_t *)(region.base + offset) = val;
 }
 
 /* ----- Remaining trusted operations registry ----- */
@@ -506,7 +600,7 @@ typedef struct SlimePrimObligation {
 size_t slime_prim_obligation_count(void);
 const SlimePrimObligation *slime_prim_obligation_at(size_t index);
 
-/* Debug-mode assertion macro routing failures through a SlimePrimTrapSink. */
+/* Debug-mode assertion macro routing failures through `sink_ptr` or trapping. */
 #if SLIME_PRIM_DEBUG
 #define SLIME_PRIM_MUST(sink_ptr, expr, oblig_id) \
     do { \
@@ -515,6 +609,8 @@ const SlimePrimObligation *slime_prim_obligation_at(size_t index);
             const SlimePrimTrapSink *_s = (sink_ptr); \
             if (_s && _s->fn) { \
                 _s->fn(_s->ctx, _slime_st, (oblig_id)); \
+            } else { \
+                SLIME_PRIM_TRAP(); \
             } \
         } \
     } while (0)

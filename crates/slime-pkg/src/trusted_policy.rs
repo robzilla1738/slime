@@ -7,7 +7,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use slime_diagnostics::FileId;
-use slime_syntax::ast::{Block, ElseBranch, Expr, ExprKind, GenericArg, Item, ItemKind, StmtKind, TypeExpr, TypeKind};
+use slime_syntax::ast::{
+    Block, ElseBranch, Expr, ExprKind, FnItem, FormatPart, GenericArg, GenericParam, Item,
+    ItemKind, StmtKind, TypeExpr, TypeKind, WherePredicate,
+};
 use slime_syntax::{parse_with_edition, Edition};
 
 use crate::{resolve_package_graph, verify_package_permissions, Manifest, TargetKind};
@@ -18,13 +21,15 @@ pub const TRUST_VERIFY_SCHEMA_VERSION: u32 = 1;
 /// Machine-checkable verification status of one trusted-primitive obligation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObligationStatus {
-    /// Discharged statically from the declared obligation expression.
+    /// Verified against an actual source assertion (e.g. matching `_Static_assert`).
     Proven,
-    /// Backed by a valid runtime precondition and a witness found in the target.
+    /// Valid standalone obligation clause not yet AST-bound to a code assertion.
+    DeclaredValid,
+    /// Backed by a valid runtime precondition and a real definition witness in target.
     RuntimeChecked,
-    /// Missing witness, missing expression, or unverified assumption.
+    /// Missing witness or witness not found in the verified target.
     Unproven,
-    /// Contradictory, malformed, or violated obligation clause.
+    /// Contradictory, malformed, duplicate-key, or violated obligation clause.
     Failed,
 }
 
@@ -33,6 +38,7 @@ impl ObligationStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Proven => "proven",
+            Self::DeclaredValid => "declared_valid",
             Self::RuntimeChecked => "runtime_checked",
             Self::Unproven => "unproven",
             Self::Failed => "failed",
@@ -82,9 +88,11 @@ pub struct PackageTrustSummary {
     pub links: Vec<String>,
     /// Verified obligations found in this package.
     pub obligations: Vec<TrustObligation>,
-    /// Obligations discharged statically.
+    /// Obligations matched against a real source assertion.
     pub proven_count: usize,
-    /// Obligations backed by valid target witnesses.
+    /// Valid standalone declared obligation clauses.
+    pub declared_valid_count: usize,
+    /// Obligations backed by valid target definition witnesses.
     pub runtime_checked_count: usize,
     /// Obligations lacking a valid witness.
     pub unproven_count: usize,
@@ -111,8 +119,10 @@ pub struct WorkspaceTrustReport {
     pub total_trusted_attrs: usize,
     /// Total parsed obligations.
     pub total_obligations: usize,
-    /// Total statically proven obligations.
+    /// Total obligations matched against a real source assertion.
     pub proven_count: usize,
+    /// Total valid standalone declared obligation clauses.
+    pub declared_valid_count: usize,
     /// Total witness-backed runtime-checked obligations.
     pub runtime_checked_count: usize,
     /// Total unproven obligations.
@@ -144,7 +154,7 @@ impl WorkspaceTrustReport {
 }
 
 /// Verifies trust boundaries, counts, workspace bans, and obligations for a file,
-/// package directory, `slime.toml`, or virtual workspace root.
+/// package directory, `slime.toml`, or workspace root (virtual or non-virtual).
 pub fn verify_trust_path(
     target: &Path,
     opts: TrustVerifyOptions,
@@ -186,15 +196,33 @@ pub fn verify_trust_path(
             max_trusted = Some(max_trusted.map_or(cap, |prev| prev.min(cap)));
         }
 
-        let roots: Vec<PathBuf> = if !manifest.workspace_members.is_empty() && manifest.package.is_none() {
-            manifest
-                .workspace_members
-                .iter()
-                .map(|m| root_dir.join(m))
-                .collect()
-        } else {
-            vec![root_dir.to_path_buf()]
-        };
+        // Verify both root package (when non-virtual) and every declared workspace member.
+        let mut raw_roots: Vec<PathBuf> = Vec::new();
+        if manifest.package.is_some() {
+            raw_roots.push(root_dir.to_path_buf());
+        }
+        for member in &manifest.workspace_members {
+            raw_roots.push(root_dir.join(member));
+        }
+        let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for r in raw_roots {
+            let key = fs::canonicalize(&r).unwrap_or_else(|_| r.clone());
+            if seen_roots.insert(key) {
+                roots.push(r);
+            }
+        }
+
+        let root_canon = fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
+        let child_member_dirs: Vec<PathBuf> = manifest
+            .workspace_members
+            .iter()
+            .map(|m| {
+                let p = root_dir.join(m);
+                fs::canonicalize(&p).unwrap_or(p)
+            })
+            .filter(|m| m != &root_canon)
+            .collect();
 
         for pkg_root in roots {
             let graph = resolve_package_graph(&pkg_root, TargetKind::Native).map_err(|diags| {
@@ -213,6 +241,15 @@ pub fn verify_trust_path(
             }
             for pkg_name in &graph.topo_order {
                 let rp = &graph.packages[pkg_name];
+                let rp_canon = fs::canonicalize(&rp.root).unwrap_or_else(|_| rp.root.clone());
+                let in_child_member = |p: &Path| {
+                    rp_canon == root_canon
+                        && !child_member_dirs.is_empty()
+                        && {
+                            let pc = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                            child_member_dirs.iter().any(|m| pc.starts_with(m))
+                        }
+                };
                 let declared_trusted = rp.manifest.package.as_ref().is_some_and(|m| m.trusted);
                 let links = rp
                     .manifest
@@ -221,12 +258,17 @@ pub fn verify_trust_path(
                     .map(|m| m.links.clone())
                     .unwrap_or_default();
                 let mut witnesses = BTreeSet::new();
+                let mut static_sizes = BTreeSet::new();
                 let mut raw_obs = Vec::new();
                 let mut extern_c = 0usize;
                 let mut raw_ptrs = 0usize;
                 let mut trusted_attrs = 0usize;
+                let mut native_input_count = 0usize;
 
                 for (file_path, src) in rp.source_snapshot() {
+                    if in_child_member(file_path) {
+                        continue;
+                    }
                     let display = file_path
                         .strip_prefix(&rp.root)
                         .unwrap_or(file_path)
@@ -241,25 +283,36 @@ pub fn verify_trust_path(
                 }
                 for rel in rp.native_inputs.keys() {
                     let full = rp.root.join(rel);
+                    if in_child_member(&full) {
+                        continue;
+                    }
+                    native_input_count += 1;
                     if let Ok(text) = fs::read_to_string(&full) {
                         collect_c_witnesses(&text, &mut witnesses);
+                        collect_static_assert_sizes(&text, &mut static_sizes);
                         parse_obligation_comments(&text, &rp.name, rel, &mut raw_obs);
                     }
                 }
-                let obligations = check_obligations(raw_obs, &witnesses);
+                let obligations = check_obligations(raw_obs, &witnesses, &static_sizes);
                 let summary = build_pkg_summary(
                     rp.name.clone(),
                     declared_trusted,
                     extern_c,
                     raw_ptrs,
                     trusted_attrs,
-                    rp.native_inputs.len(),
+                    native_input_count,
                     links,
                     obligations,
                 );
                 if summary.trusted_attr_count > 0 && !declared_trusted {
                     push_violation(format!(
                         "[E0221] package `{}` uses `@!trusted` without `trusted = true` in slime.toml",
+                        summary.name
+                    ));
+                }
+                if (summary.extern_c_count > 0 || summary.raw_ptr_count > 0) && !declared_trusted {
+                    push_violation(format!(
+                        "[E0221] package `{}` introduces `extern \"c\"` or raw pointers without `trusted = true`",
                         summary.name
                     ));
                 }
@@ -277,11 +330,9 @@ pub fn verify_trust_path(
             .file_stem()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".to_owned());
-        let ext = abs
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
+        let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("");
         let mut witnesses = BTreeSet::new();
+        let mut static_sizes = BTreeSet::new();
         let mut raw_obs = Vec::new();
         let mut extern_c = 0usize;
         let mut raw_ptrs = 0usize;
@@ -289,6 +340,7 @@ pub fn verify_trust_path(
         let is_c = matches!(ext, "c" | "h" | "cc" | "cpp" | "hpp");
         if is_c {
             collect_c_witnesses(&text, &mut witnesses);
+            collect_static_assert_sizes(&text, &mut static_sizes);
             parse_obligation_comments(&text, &name, &display, &mut raw_obs);
         } else {
             let edition = Manifest::source_edition(&abs)?;
@@ -299,7 +351,7 @@ pub fn verify_trust_path(
             trusted_attrs = stats.trusted_attrs;
             parse_obligation_comments(&text, &name, &display, &mut raw_obs);
         }
-        let obligations = check_obligations(raw_obs, &witnesses);
+        let obligations = check_obligations(raw_obs, &witnesses, &static_sizes);
         let declared_trusted = trusted_attrs > 0;
         if (extern_c > 0 || raw_ptrs > 0) && !declared_trusted {
             push_violation(format!(
@@ -328,6 +380,7 @@ pub fn verify_trust_path(
     let mut total_trusted_attrs = 0usize;
     let mut total_obligations = 0usize;
     let mut proven_count = 0usize;
+    let mut declared_valid_count = 0usize;
     let mut runtime_checked_count = 0usize;
     let mut unproven_count = 0usize;
     let mut failed_count = 0usize;
@@ -359,6 +412,7 @@ pub fn verify_trust_path(
         total_trusted_attrs += pkg.trusted_attr_count;
         total_obligations += pkg.obligations.len();
         proven_count += pkg.proven_count;
+        declared_valid_count += pkg.declared_valid_count;
         runtime_checked_count += pkg.runtime_checked_count;
         unproven_count += pkg.unproven_count;
         failed_count += pkg.failed_count;
@@ -382,6 +436,7 @@ pub fn verify_trust_path(
         total_trusted_attrs,
         total_obligations,
         proven_count,
+        declared_valid_count,
         runtime_checked_count,
         unproven_count,
         failed_count,
@@ -428,12 +483,14 @@ fn build_pkg_summary(
     obligations: Vec<TrustObligation>,
 ) -> PackageTrustSummary {
     let mut proven_count = 0usize;
+    let mut declared_valid_count = 0usize;
     let mut runtime_checked_count = 0usize;
     let mut unproven_count = 0usize;
     let mut failed_count = 0usize;
     for ob in &obligations {
         match ob.status {
             ObligationStatus::Proven => proven_count += 1,
+            ObligationStatus::DeclaredValid => declared_valid_count += 1,
             ObligationStatus::RuntimeChecked => runtime_checked_count += 1,
             ObligationStatus::Unproven => unproven_count += 1,
             ObligationStatus::Failed => failed_count += 1,
@@ -449,6 +506,7 @@ fn build_pkg_summary(
         links,
         obligations,
         proven_count,
+        declared_valid_count,
         runtime_checked_count,
         unproven_count,
         failed_count,
@@ -479,6 +537,44 @@ fn scan_slime_source(src: &str, edition: Edition) -> SourceStats {
     stats
 }
 
+fn scan_generic_arg(arg: &GenericArg, stats: &mut SourceStats) {
+    match arg {
+        GenericArg::Type(t) => scan_type(t, stats),
+        GenericArg::Const(e) => scan_expr(e, stats),
+    }
+}
+
+fn scan_generic_params(params: &[GenericParam], stats: &mut SourceStats) {
+    for gp in params {
+        match gp {
+            GenericParam::Type { bounds, default, .. } => {
+                bounds.iter().for_each(|b| scan_type(b, stats));
+                if let Some(d) = default {
+                    scan_type(d, stats);
+                }
+            }
+            GenericParam::Const { ty, default, .. } => {
+                scan_type(ty, stats);
+                if let Some(d) = default {
+                    scan_expr(d, stats);
+                }
+            }
+        }
+    }
+}
+
+fn scan_where_preds(preds: &[WherePredicate], stats: &mut SourceStats) {
+    for wp in preds {
+        match wp {
+            WherePredicate::TypeBound { ty, bounds, .. } => {
+                scan_type(ty, stats);
+                bounds.iter().for_each(|b| scan_type(b, stats));
+            }
+            WherePredicate::Refinement { expr, .. } => scan_expr(expr, stats),
+        }
+    }
+}
+
 fn scan_type(ty: &TypeExpr, stats: &mut SourceStats) {
     match &ty.kind {
         TypeKind::Path(path) => {
@@ -487,9 +583,7 @@ fn scan_type(ty: &TypeExpr, stats: &mut SourceStats) {
                     stats.raw_ptrs += 1;
                 }
                 for g in &seg.generics {
-                    if let GenericArg::Type(inner) = g {
-                        scan_type(inner, stats);
-                    }
+                    scan_generic_arg(g, stats);
                 }
             }
         }
@@ -501,61 +595,73 @@ fn scan_type(ty: &TypeExpr, stats: &mut SourceStats) {
                 scan_type(r, stats);
             }
         }
-        TypeKind::Refined { base, .. } => scan_type(base, stats),
+        TypeKind::Refined { base, predicate } => {
+            scan_type(base, stats);
+            scan_expr(predicate, stats);
+        }
         TypeKind::Attributed { inner, .. } => scan_type(inner, stats),
         TypeKind::Infer | TypeKind::Error => {}
     }
 }
 
+fn scan_fn_item(f: &FnItem, stats: &mut SourceStats) {
+    scan_generic_params(&f.generics, stats);
+    for p in &f.params {
+        if let Some(ty) = &p.ty {
+            scan_type(ty, stats);
+        }
+        if let Some(r) = &p.refinement {
+            scan_expr(r, stats);
+        }
+        if let Some(d) = &p.default {
+            scan_expr(d, stats);
+        }
+    }
+    if let Some(ret) = &f.ret {
+        scan_type(ret, stats);
+    }
+    if let Some(wc) = &f.where_clause {
+        scan_where_preds(&wc.predicates, stats);
+    }
+    if let Some(body) = &f.body {
+        scan_block(body, stats);
+    }
+}
+
 fn scan_item(item: &Item, stats: &mut SourceStats) {
     match &item.kind {
-        ItemKind::Fn(f) => {
-            for p in &f.params {
-                if let Some(ty) = &p.ty {
-                    scan_type(ty, stats);
-                }
-            }
-            if let Some(ret) = &f.ret {
-                scan_type(ret, stats);
-            }
-            if let Some(body) = &f.body {
-                scan_block(body, stats);
-            }
-        }
-        ItemKind::Extern(ext) => {
-            stats.extern_c += ext.items.len();
-            for sub in &ext.items {
-                scan_item(sub, stats);
-            }
-        }
         ItemKind::Mod(m) => {
             if let Some(body) = &m.body {
-                for sub in body {
-                    scan_item(sub, stats);
+                body.iter().for_each(|sub| scan_item(sub, stats));
+            }
+        }
+        ItemKind::Use(_) | ItemKind::Error(_) => {}
+        ItemKind::Fn(f) => scan_fn_item(f, stats),
+        ItemKind::Struct(s) => {
+            scan_generic_params(&s.generics, stats);
+            if let Some(wc) = &s.where_clause {
+                scan_where_preds(&wc.predicates, stats);
+            }
+            match &s.body {
+                slime_syntax::ast::StructBody::Named(fields) => {
+                    for f in fields {
+                        scan_type(&f.ty, stats);
+                        if let Some(d) = &f.default {
+                            scan_expr(d, stats);
+                        }
+                    }
                 }
+                slime_syntax::ast::StructBody::Tuple(fields) => {
+                    fields.iter().for_each(|f| scan_type(&f.ty, stats));
+                }
+                slime_syntax::ast::StructBody::Unit => {}
             }
         }
-        ItemKind::Impl(im) => {
-            scan_type(&im.target, stats);
-            for sub in &im.items {
-                scan_item(sub, stats);
-            }
-        }
-        ItemKind::Trait(tr) => {
-            for sub in &tr.items {
-                scan_item(sub, stats);
-            }
-        }
-        ItemKind::Struct(s) => match &s.body {
-            slime_syntax::ast::StructBody::Named(fields) => {
-                fields.iter().for_each(|f| scan_type(&f.ty, stats));
-            }
-            slime_syntax::ast::StructBody::Tuple(fields) => {
-                fields.iter().for_each(|f| scan_type(&f.ty, stats));
-            }
-            slime_syntax::ast::StructBody::Unit => {}
-        },
         ItemKind::Enum(e) => {
+            scan_generic_params(&e.generics, stats);
+            if let Some(wc) = &e.where_clause {
+                scan_where_preds(&wc.predicates, stats);
+            }
             for v in &e.variants {
                 match &v.kind {
                     slime_syntax::ast::EnumVariantKind::Tuple(fields) => {
@@ -568,14 +674,46 @@ fn scan_item(item: &Item, stats: &mut SourceStats) {
                 }
             }
         }
+        ItemKind::Trait(tr) => {
+            scan_generic_params(&tr.generics, stats);
+            tr.items.iter().for_each(|sub| scan_item(sub, stats));
+        }
+        ItemKind::Impl(im) => {
+            scan_generic_params(&im.generics, stats);
+            if let Some(tr) = &im.trait_ref {
+                scan_type(tr, stats);
+            }
+            scan_type(&im.target, stats);
+            if let Some(wc) = &im.where_clause {
+                scan_where_preds(&wc.predicates, stats);
+            }
+            im.items.iter().for_each(|sub| scan_item(sub, stats));
+        }
+        ItemKind::Capability(cap) => {
+            cap.items.iter().for_each(|sub| scan_item(sub, stats));
+        }
         ItemKind::TypeAlias(t) => {
+            scan_generic_params(&t.generics, stats);
             if let Some(ty) = &t.ty {
                 scan_type(ty, stats);
             }
         }
-        ItemKind::Const(c) => scan_type(&c.ty, stats),
-        ItemKind::Test(t) => scan_block(&t.body, stats),
-        _ => {}
+        ItemKind::Const(c) => {
+            scan_type(&c.ty, stats);
+            if let Some(v) = &c.value {
+                scan_expr(v, stats);
+            }
+        }
+        ItemKind::Extern(ext) => {
+            stats.extern_c += ext.items.len();
+            ext.items.iter().for_each(|sub| scan_item(sub, stats));
+        }
+        ItemKind::Test(t) => {
+            for p in &t.params {
+                scan_type(&p.ty, stats);
+            }
+            scan_block(&t.body, stats);
+        }
     }
 }
 
@@ -597,8 +735,9 @@ fn scan_block(block: &Block, stats: &mut SourceStats) {
                 scan_expr(value, stats);
             }
             StmtKind::Expr { expr, .. } => scan_expr(expr, stats),
+            StmtKind::WorkgroupVar { ty, .. } => scan_type(ty, stats),
             StmtKind::Defer { body } | StmtKind::ErrDefer { body } => scan_expr(body, stats),
-            _ => {}
+            StmtKind::Empty => {}
         }
     }
     if let Some(tail) = &block.tail {
@@ -608,13 +747,83 @@ fn scan_block(block: &Block, stats: &mut SourceStats) {
 
 fn scan_expr(expr: &Expr, stats: &mut SourceStats) {
     match &expr.kind {
-        ExprKind::TypeApply { expr: base, args } => {
-            scan_expr(base, stats);
-            for a in args {
-                if let GenericArg::Type(t) = a {
-                    scan_type(t, stats);
+        ExprKind::Literal(_) | ExprKind::Continue { .. } | ExprKind::Error => {}
+        ExprKind::Path(p) => {
+            for seg in &p.segments {
+                if matches!(seg.ident.name.as_str(), "Ptr" | "MutPtr") {
+                    stats.raw_ptrs += 1;
+                }
+                seg.generics.iter().for_each(|g| scan_generic_arg(g, stats));
+            }
+        }
+        ExprKind::EnumShorthand { args, .. } => {
+            if let Some(a) = args {
+                a.iter().for_each(|arg| scan_expr(&arg.value, stats));
+            }
+        }
+        ExprKind::Tuple(elems) | ExprKind::Array(elems) => {
+            elems.iter().for_each(|e| scan_expr(e, stats));
+        }
+        ExprKind::ArrayRepeat { value, count } => {
+            scan_expr(value, stats);
+            scan_expr(count, stats);
+        }
+        ExprKind::MapLit(entries) => {
+            for entry in entries {
+                scan_expr(&entry.key, stats);
+                scan_expr(&entry.value, stats);
+            }
+        }
+        ExprKind::StructLit { path, fields, rest } => {
+            for seg in &path.segments {
+                if matches!(seg.ident.name.as_str(), "Ptr" | "MutPtr") {
+                    stats.raw_ptrs += 1;
+                }
+                seg.generics.iter().for_each(|g| scan_generic_arg(g, stats));
+            }
+            for f in fields {
+                if let Some(v) = &f.value {
+                    scan_expr(v, stats);
                 }
             }
+            if let Some(r) = rest {
+                scan_expr(r, stats);
+            }
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Try { expr: inner }
+        | ExprKind::Field { base: inner, .. }
+        | ExprKind::FieldProject { base: inner, .. }
+        | ExprKind::Yield { value: inner } => scan_expr(inner, stats),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            scan_expr(lhs, stats);
+            scan_expr(rhs, stats);
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                scan_expr(s, stats);
+            }
+            if let Some(e) = end {
+                scan_expr(e, stats);
+            }
+        }
+        ExprKind::MethodCall { base, turbofish, args, .. } => {
+            scan_expr(base, stats);
+            turbofish.iter().for_each(|g| scan_generic_arg(g, stats));
+            args.iter().for_each(|a| scan_expr(&a.value, stats));
+        }
+        ExprKind::TypeApply { expr: base, args } => {
+            scan_expr(base, stats);
+            args.iter().for_each(|g| scan_generic_arg(g, stats));
+        }
+        ExprKind::Call { callee, turbofish, args } => {
+            scan_expr(callee, stats);
+            turbofish.iter().for_each(|g| scan_generic_arg(g, stats));
+            args.iter().for_each(|a| scan_expr(&a.value, stats));
+        }
+        ExprKind::Index { base, index } => {
+            scan_expr(base, stats);
+            scan_expr(index, stats);
         }
         ExprKind::Block(b) | ExprKind::Loop { body: b, .. } => scan_block(b, stats),
         ExprKind::If { cond, then_branch, else_branch, .. } => {
@@ -643,17 +852,134 @@ fn scan_expr(expr: &Expr, stats: &mut SourceStats) {
             scan_expr(cond, stats);
             scan_block(body, stats);
         }
-        ExprKind::Closure { body, .. } => scan_expr(body, stats),
+        ExprKind::Break { value, .. } | ExprKind::Return { value } => {
+            if let Some(v) = value {
+                scan_expr(v, stats);
+            }
+        }
+        ExprKind::Assert { cond, message } => {
+            scan_expr(cond, stats);
+            if let Some(m) = message {
+                scan_expr(m, stats);
+            }
+        }
+        ExprKind::Closure { params, ret, body } => {
+            for p in params {
+                if let Some(ty) = &p.ty {
+                    scan_type(ty, stats);
+                }
+            }
+            if let Some(r) = ret {
+                scan_type(r, stats);
+            }
+            scan_expr(body, stats);
+        }
         ExprKind::Provide { providers, body } => {
             providers.iter().for_each(|p| scan_expr(p, stats));
             scan_block(body, stats);
         }
-        _ => {}
+        ExprKind::FormatString { parts } => {
+            for part in parts {
+                if let FormatPart::Expr { expr: inner, .. } = part {
+                    scan_expr(inner, stats);
+                }
+            }
+        }
+        ExprKind::ComptimeFor { target, body, .. } => {
+            scan_type(target, stats);
+            scan_block(body, stats);
+        }
     }
 }
 
+/// Strips `//` and `/* ... */` comments (supporting nesting when `nested` is true)
+/// while preserving string literals and newlines.
+fn strip_comments(src: &str, nested: bool) -> String {
+    let mut out = String::with_capacity(src.len());
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    let mut in_line = false;
+    let mut in_str = false;
+    let mut in_chr = false;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if in_line {
+            if c == '\n' {
+                in_line = false;
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+        if block_depth > 0 {
+            if nested && c == '/' && next == Some('*') {
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
+            if c == '*' && next == Some('/') {
+                block_depth -= 1;
+                i += 2;
+                continue;
+            }
+            if c == '\n' {
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+        if in_str {
+            out.push(c);
+            if c == '\\' && next.is_some() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_chr {
+            out.push(c);
+            if c == '\\' && next.is_some() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == '\'' {
+                in_chr = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '/' && next == Some('/') {
+            in_line = true;
+            i += 2;
+            continue;
+        }
+        if c == '/' && next == Some('*') {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+        } else if c == '\'' {
+            in_chr = true;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
 fn collect_slime_witnesses(src: &str, out: &mut BTreeSet<String>) {
-    for line in src.lines() {
+    let clean = strip_comments(src, true);
+    for line in clean.lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("pub fn ").or_else(|| t.strip_prefix("fn ")) {
             if let Some(name) = leading_ident(rest) {
@@ -667,20 +993,122 @@ fn collect_slime_witnesses(src: &str, out: &mut BTreeSet<String>) {
     }
 }
 
+/// Collects only C function definitions (signature followed by `{`, never prototypes `;` or calls).
 fn collect_c_witnesses(src: &str, out: &mut BTreeSet<String>) {
-    for line in src.lines() {
-        let t = line.trim();
-        if t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') || t.starts_with('#') {
-            continue;
-        }
-        if let Some(idx) = t.find('(') {
-            let before = t[..idx].trim();
-            if let Some(name) = before.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next_back() {
-                if !name.is_empty()
-                    && !matches!(name, "if" | "for" | "while" | "switch" | "return" | "sizeof")
-                {
-                    out.insert(name.to_owned());
+    let clean = strip_comments(src, false);
+    let chars: Vec<char> = clean.chars().collect();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '{' => {
+                if brace_depth == 0 {
+                    // Inspect text immediately preceding `{` back to previous `;` or `}` or start.
+                    let mut start = i;
+                    while start > 0 && chars[start - 1] != ';' && chars[start - 1] != '}' {
+                        start -= 1;
+                    }
+                    let header: String = chars[start..i].iter().collect();
+                    let header = header.trim();
+                    if let Some(close_idx) = header.rfind(')') {
+                        let tail = header[close_idx + 1..].trim();
+                        let is_def_tail = tail.is_empty() || tail.starts_with("const") || tail.starts_with("noexcept");
+                        if is_def_tail && !header.starts_with('#') {
+                            let mut depth = 0usize;
+                            let mut open_idx = None;
+                            for (pos, ch) in header[..=close_idx].char_indices().rev() {
+                                if ch == ')' {
+                                    depth += 1;
+                                } else if ch == '(' {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        open_idx = Some(pos);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(op) = open_idx {
+                                let before = header[..op].trim();
+                                if let Some(name) = before
+                                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                                    .next_back()
+                                {
+                                    if !name.is_empty()
+                                        && !matches!(name, "if" | "for" | "while" | "switch" | "return" | "sizeof" | "struct" | "enum" | "union")
+                                    {
+                                        out.insert(name.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
+                brace_depth += 1;
+            }
+            '}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Extracts exact `sizeof(...) == N` values asserted by `_Static_assert` / `static_assert`.
+fn collect_static_assert_sizes(src: &str, out: &mut BTreeSet<u64>) {
+    let clean = strip_comments(src, false);
+    for needle in ["_Static_assert(", "static_assert("] {
+        let mut rest = clean.as_str();
+        while let Some(pos) = rest.find(needle) {
+            let after = &rest[pos + needle.len()..];
+            let mut depth = 1usize;
+            let mut end = None;
+            let bytes = after.as_bytes();
+            let mut j = 0usize;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'"' | b'\'' => {
+                        let q = bytes[j];
+                        j += 1;
+                        while j < bytes.len() {
+                            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                                j += 2;
+                                continue;
+                            }
+                            if bytes[j] == q {
+                                j += 1;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        continue;
+                    }
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(j);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if let Some(end_idx) = end {
+                let expr = &after[..end_idx];
+                if let Some(eq) = expr.find("==") {
+                    if expr[..eq].contains("sizeof(") {
+                        let rhs = expr[eq + 2..].split(',').next().unwrap_or("").trim();
+                        let digits: String = rhs.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        if let Ok(n) = digits.parse::<u64>() {
+                            out.insert(n);
+                        }
+                    }
+                }
+                rest = &after[end_idx + 1..];
+            } else {
+                break;
             }
         }
     }
@@ -705,50 +1133,110 @@ struct RawObligation {
     parse_error: Option<String>,
 }
 
+/// Extracts `@slime-obligation(...)` annotations from full-line and trailing inline
+/// comments (`// ...` and `/* ... */`) while ignoring string literals.
 fn parse_obligation_comments(src: &str, pkg: &str, file: &str, out: &mut Vec<RawObligation>) {
     const MARKER: &str = "@slime-obligation(";
+    let mut in_block = false;
     for (idx, line) in src.lines().enumerate() {
-        let trimmed = line.trim();
-        let is_comment = trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*');
-        if !is_comment {
-            continue;
+        let mut comment_spans: Vec<&str> = Vec::new();
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        let mut in_str = false;
+        while i < bytes.len() {
+            if in_block {
+                let start = i;
+                if let Some(rel) = line[i..].find("*/") {
+                    comment_spans.push(&line[start..i + rel]);
+                    i += rel + 2;
+                    in_block = false;
+                } else {
+                    comment_spans.push(&line[start..]);
+                    break;
+                }
+                continue;
+            }
+            let b = bytes[i];
+            if in_str {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_str = true;
+                i += 1;
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                comment_spans.push(&line[i + 2..]);
+                break;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                in_block = true;
+                continue;
+            }
+            i += 1;
         }
-        let Some(pos) = trimmed.find(MARKER) else {
-            continue;
-        };
-        let rest = &trimmed[pos + MARKER.len()..];
-        let Some(end) = find_closing_paren(rest) else {
-            out.push(RawObligation {
-                package: pkg.to_owned(),
-                file: file.to_owned(),
-                line: idx + 1,
-                id: format!("line_{}", idx + 1),
-                kind: "unknown".to_owned(),
-                expr: String::new(),
-                witness: String::new(),
-                parse_error: Some("unterminated `@slime-obligation(...)` annotation".to_owned()),
-            });
-            continue;
-        };
-        let body = &rest[..end];
-        let kvs = parse_kv_pairs(body);
-        let id = kvs
-            .get("id")
-            .cloned()
-            .unwrap_or_else(|| format!("line_{}", idx + 1));
-        let kind = kvs.get("kind").cloned().unwrap_or_default();
-        let expr = kvs.get("expr").cloned().unwrap_or_default();
-        let witness = kvs.get("witness").cloned().unwrap_or_default();
-        out.push(RawObligation {
-            package: pkg.to_owned(),
-            file: file.to_owned(),
-            line: idx + 1,
-            id,
-            kind,
-            expr,
-            witness,
-            parse_error: None,
-        });
+
+        for chunk in comment_spans {
+            let mut rest = chunk;
+            while let Some(pos) = rest.find(MARKER) {
+                let after = &rest[pos + MARKER.len()..];
+                let Some(end) = find_closing_paren(after) else {
+                    out.push(RawObligation {
+                        package: pkg.to_owned(),
+                        file: file.to_owned(),
+                        line: idx + 1,
+                        id: format!("line_{}", idx + 1),
+                        kind: "unknown".to_owned(),
+                        expr: String::new(),
+                        witness: String::new(),
+                        parse_error: Some("unterminated `@slime-obligation(...)` annotation".to_owned()),
+                    });
+                    break;
+                };
+                let body = &after[..end];
+                match parse_kv_pairs(body) {
+                    Ok(kvs) => {
+                        let id = kvs
+                            .get("id")
+                            .cloned()
+                            .unwrap_or_else(|| format!("line_{}", idx + 1));
+                        let kind = kvs.get("kind").cloned().unwrap_or_default();
+                        let expr = kvs.get("expr").cloned().unwrap_or_default();
+                        let witness = kvs.get("witness").cloned().unwrap_or_default();
+                        out.push(RawObligation {
+                            package: pkg.to_owned(),
+                            file: file.to_owned(),
+                            line: idx + 1,
+                            id,
+                            kind,
+                            expr,
+                            witness,
+                            parse_error: None,
+                        });
+                    }
+                    Err(err) => out.push(RawObligation {
+                        package: pkg.to_owned(),
+                        file: file.to_owned(),
+                        line: idx + 1,
+                        id: format!("line_{}", idx + 1),
+                        kind: "unknown".to_owned(),
+                        expr: String::new(),
+                        witness: String::new(),
+                        parse_error: Some(err),
+                    }),
+                }
+                rest = &after[end + 1..];
+            }
+        }
     }
 }
 
@@ -775,72 +1263,87 @@ fn find_closing_paren(s: &str) -> Option<usize> {
     None
 }
 
-fn parse_kv_pairs(body: &str) -> BTreeMap<String, String> {
+fn parse_kv_pairs(body: &str) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
-    let bytes = body.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
-            i += 1;
+    let mut chars = body.chars().peekable();
+    loop {
+        while chars
+            .peek()
+            .is_some_and(|c| c.is_whitespace() || *c == ',')
+        {
+            chars.next();
         }
-        let k_start = i;
-        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-            i += 1;
+        if chars.peek().is_none() {
+            break;
         }
-        let key = body[k_start..i].to_owned();
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b'=' {
-            while i < bytes.len() && bytes[i] != b',' {
-                i += 1;
+        let mut key = String::new();
+        while let Some(&c) = chars.peek() {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                key.push(c);
+                chars.next();
+            } else {
+                break;
             }
-            continue;
         }
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
         }
-        let val = if i < bytes.len() && bytes[i] == b'"' {
-            i += 1;
+        if key.is_empty() || chars.next() != Some('=') {
+            return Err(format!("malformed `@slime-obligation` key near `{key}`"));
+        }
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let val = if chars.peek() == Some(&'"') {
+            chars.next();
             let mut s = String::new();
-            let mut esc = false;
-            while i < bytes.len() {
-                let c = bytes[i] as char;
-                i += 1;
-                if esc {
-                    s.push(c);
-                    esc = false;
-                } else if c == '\\' {
-                    esc = true;
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    let Some(esc) = chars.next() else {
+                        return Err(format!("unterminated escape in `@slime-obligation` key `{key}`"));
+                    };
+                    s.push(esc);
                 } else if c == '"' {
+                    closed = true;
                     break;
                 } else {
                     s.push(c);
                 }
             }
+            if !closed {
+                return Err(format!("unterminated quote in `@slime-obligation` key `{key}`"));
+            }
             s
         } else {
-            let v_start = i;
-            while i < bytes.len() && bytes[i] != b',' {
-                i += 1;
+            let mut s = String::new();
+            while let Some(&c) = chars.peek() {
+                if c == ',' {
+                    break;
+                }
+                s.push(c);
+                chars.next();
             }
-            body[v_start..i].trim().to_owned()
+            s.trim().to_owned()
         };
-        if !key.is_empty() {
-            out.insert(key, val);
+        if out.insert(key.clone(), val).is_some() {
+            return Err(format!("duplicate key `{key}` in `@slime-obligation`"));
         }
     }
-    out
+    Ok(out)
 }
 
-fn check_obligations(raws: Vec<RawObligation>, witnesses: &BTreeSet<String>) -> Vec<TrustObligation> {
+fn check_obligations(
+    raws: Vec<RawObligation>,
+    witnesses: &BTreeSet<String>,
+    static_sizes: &BTreeSet<u64>,
+) -> Vec<TrustObligation> {
     raws.into_iter()
         .map(|r| {
             let (status, detail) = if let Some(err) = r.parse_error {
                 (ObligationStatus::Failed, err)
             } else {
-                evaluate_obligation(&r.kind, &r.expr, &r.witness, witnesses)
+                evaluate_obligation(&r.kind, &r.expr, &r.witness, witnesses, static_sizes)
             };
             TrustObligation {
                 id: r.id,
@@ -857,14 +1360,22 @@ fn check_obligations(raws: Vec<RawObligation>, witnesses: &BTreeSet<String>) -> 
         .collect()
 }
 
-fn parse_expr_kvs(expr: &str) -> BTreeMap<String, String> {
+fn parse_expr_kvs(expr: &str) -> Result<BTreeMap<String, String>, String> {
     let mut map = BTreeMap::new();
     for part in expr.split(',') {
-        if let Some((k, v)) = part.split_once('=') {
-            map.insert(k.trim().to_owned(), v.trim().to_owned());
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = p.split_once('=') else {
+            return Err(format!("expected `key=value` in `{p}`"));
+        };
+        let key = k.trim().to_owned();
+        if map.insert(key.clone(), v.trim().to_owned()).is_some() {
+            return Err(format!("duplicate key `{key}` in obligation expr"));
         }
     }
-    map
+    Ok(map)
 }
 
 fn parse_range(raw: &str) -> Option<(u64, u64)> {
@@ -896,30 +1407,36 @@ fn evaluate_obligation(
     expr: &str,
     witness: &str,
     witnesses: &BTreeSet<String>,
+    static_sizes: &BTreeSet<u64>,
 ) -> (ObligationStatus, String) {
     if expr.trim().is_empty() {
         return (ObligationStatus::Failed, "empty obligation expression".to_owned());
     }
-    let kvs = parse_expr_kvs(expr);
     match kind {
         "alignment" => {
+            let Ok(kvs) = parse_expr_kvs(expr) else {
+                return (ObligationStatus::Failed, format!("malformed alignment expr `{expr}`"));
+            };
             let Some(a) = kvs.get("align").and_then(|v| v.parse::<u64>().ok()) else {
                 return (ObligationStatus::Failed, "expected `align=<u64>`".to_owned());
             };
             if a > 0 && a.is_power_of_two() {
-                (ObligationStatus::Proven, format!("alignment {a} is a non-zero power of two"))
+                (ObligationStatus::DeclaredValid, format!("declared alignment {a} is a valid power of two (not AST-bound)"))
             } else {
                 (ObligationStatus::Failed, format!("alignment {a} is not a non-zero power of two"))
             }
         }
         "atomic_ordering" => {
+            let Ok(kvs) = parse_expr_kvs(expr) else {
+                return (ObligationStatus::Failed, format!("malformed atomic_ordering expr `{expr}`"));
+            };
             let op = kvs.get("op").map(String::as_str).unwrap_or("");
             let order = kvs.get("order").map(String::as_str).unwrap_or("");
             let failure = kvs.get("failure").map(String::as_str);
             let ok = match op {
                 "load" => order_valid_load(order),
                 "store" => order_valid_store(order),
-                "rmw" => order_rank(order).is_some(),
+                "rmw" | "fence" => order_rank(order).is_some(),
                 "cas" => match (order_rank(order), failure) {
                     (Some(sr), Some(f)) => {
                         order_valid_load(f)
@@ -931,12 +1448,15 @@ fn evaluate_obligation(
                 _ => false,
             };
             if ok {
-                (ObligationStatus::Proven, format!("valid C11 memory order for `{op}`"))
+                (ObligationStatus::DeclaredValid, format!("declared C11 memory order valid for `{op}` (not AST-bound)"))
             } else {
                 (ObligationStatus::Failed, format!("invalid C11 memory ordering `{expr}`"))
             }
         }
         "disjoint" => {
+            let Ok(kvs) = parse_expr_kvs(expr) else {
+                return (ObligationStatus::Failed, format!("malformed disjoint expr `{expr}`"));
+            };
             let (Some(a), Some(b)) = (
                 kvs.get("a").and_then(|v| parse_range(v)),
                 kvs.get("b").and_then(|v| parse_range(v)),
@@ -947,12 +1467,15 @@ fn evaluate_obligation(
                 return (ObligationStatus::Failed, "inverted byte range".to_owned());
             }
             if a.0 == a.1 || b.0 == b.1 || a.1 <= b.0 || b.1 <= a.0 {
-                (ObligationStatus::Proven, format!("ranges [{}..{}) and [{}..{}) are disjoint", a.0, a.1, b.0, b.1))
+                (ObligationStatus::DeclaredValid, format!("declared ranges [{}..{}) and [{}..{}) are disjoint (not AST-bound)", a.0, a.1, b.0, b.1))
             } else {
                 (ObligationStatus::Failed, format!("ranges [{}..{}) and [{}..{}) overlap", a.0, a.1, b.0, b.1))
             }
         }
         "bitfield" => {
+            let Ok(kvs) = parse_expr_kvs(expr) else {
+                return (ObligationStatus::Failed, format!("malformed bitfield expr `{expr}`"));
+            };
             let (Some(shift), Some(width), Some(bits)) = (
                 kvs.get("shift").and_then(|v| v.parse::<u32>().ok()),
                 kvs.get("width").and_then(|v| v.parse::<u32>().ok()),
@@ -961,25 +1484,33 @@ fn evaluate_obligation(
                 return (ObligationStatus::Failed, "expected `shift=S,width=W,bits=B`".to_owned());
             };
             if width >= 1 && bits <= 64 && width <= bits && shift.checked_add(width).is_some_and(|end| end <= bits) {
-                (ObligationStatus::Proven, format!("bitfield [{shift}..{}) fits in {bits}-bit word", shift + width))
+                (ObligationStatus::DeclaredValid, format!("declared bitfield [{shift}..{}) fits in {bits}-bit word (not AST-bound)", shift + width))
             } else {
                 (ObligationStatus::Failed, format!("bitfield shift={shift} width={width} overflows {bits}-bit word"))
             }
         }
         "exact_layout" => {
+            let Ok(kvs) = parse_expr_kvs(expr) else {
+                return (ObligationStatus::Failed, format!("malformed exact_layout expr `{expr}`"));
+            };
             let (Some(size), Some(align)) = (
                 kvs.get("size").and_then(|v| v.parse::<u64>().ok()),
                 kvs.get("align").and_then(|v| v.parse::<u64>().ok()),
             ) else {
                 return (ObligationStatus::Failed, "expected `size=S,align=A`".to_owned());
             };
-            if align > 0 && align.is_power_of_two() && size % align == 0 {
-                (ObligationStatus::Proven, format!("size {size} is aligned to {align}"))
-            } else {
+            if !(align > 0 && align.is_power_of_two() && size % align == 0) {
                 (ObligationStatus::Failed, format!("size {size} is invalid for alignment {align}"))
+            } else if static_sizes.contains(&size) {
+                (ObligationStatus::Proven, format!("size {size} (align {align}) matched `_Static_assert`"))
+            } else {
+                (ObligationStatus::DeclaredValid, format!("declared size {size} is aligned to {align} (no matching `_Static_assert`)"))
             }
         }
         "dma_handoff" => {
+            let Ok(kvs) = parse_expr_kvs(expr) else {
+                return (ObligationStatus::Failed, format!("malformed dma_handoff expr `{expr}`"));
+            };
             let from = kvs.get("from").map(String::as_str).unwrap_or("");
             let to = kvs.get("to").map(String::as_str).unwrap_or("");
             let valid = matches!(
@@ -994,12 +1525,15 @@ fn evaluate_obligation(
                     | ("RECLAIMED", "CPU_OWNED")
             );
             if valid {
-                (ObligationStatus::Proven, format!("legal DMA transition {from} -> {to}"))
+                (ObligationStatus::DeclaredValid, format!("declared DMA transition {from} -> {to} is legal (not AST-bound)"))
             } else {
                 (ObligationStatus::Failed, format!("illegal DMA transition {from} -> {to}"))
             }
         }
         "union_tag" => {
+            let Ok(kvs) = parse_expr_kvs(expr) else {
+                return (ObligationStatus::Failed, format!("malformed union_tag expr `{expr}`"));
+            };
             let (Some(tags), Some(covered)) = (
                 kvs.get("tags").and_then(|v| v.parse::<u64>().ok()),
                 kvs.get("covered").and_then(|v| v.parse::<u64>().ok()),
@@ -1007,7 +1541,7 @@ fn evaluate_obligation(
                 return (ObligationStatus::Failed, "expected `tags=N,covered=M`".to_owned());
             };
             if tags >= 1 && covered == tags {
-                (ObligationStatus::Proven, format!("all {tags} union tags covered"))
+                (ObligationStatus::DeclaredValid, format!("declared {covered}/{tags} union tags covered (not AST-bound)"))
             } else {
                 (ObligationStatus::Failed, format!("union tags covered {covered}/{tags}"))
             }
@@ -1016,7 +1550,7 @@ fn evaluate_obligation(
             if witness.trim().is_empty() {
                 (ObligationStatus::Unproven, "runtime-checked obligation requires a witness".to_owned())
             } else if witnesses.contains(witness) {
-                (ObligationStatus::RuntimeChecked, format!("backed by witness `{witness}`"))
+                (ObligationStatus::RuntimeChecked, format!("backed by definition witness `{witness}`"))
             } else {
                 (ObligationStatus::Unproven, format!("declared witness `{witness}` not found in target"))
             }
@@ -1035,12 +1569,13 @@ pub fn format_trust_verify_human(report: &WorkspaceTrustReport) -> String {
     );
     let _ = writeln!(
         out,
-        "Counts: extern_c={} raw_ptrs={} trusted_attrs={} obligations={} (proven={}, runtime_checked={}, unproven={}, failed={})",
+        "Counts: extern_c={} raw_ptrs={} trusted_attrs={} obligations={} (proven={}, declared_valid={}, runtime_checked={}, unproven={}, failed={})",
         report.total_extern_c,
         report.total_raw_ptrs,
         report.total_trusted_attrs,
         report.total_obligations,
         report.proven_count,
+        report.declared_valid_count,
         report.runtime_checked_count,
         report.unproven_count,
         report.failed_count
@@ -1110,6 +1645,11 @@ pub fn format_trust_verify_json(report: &WorkspaceTrustReport) -> String {
     let _ = writeln!(out, "  \"proven_count\": {},", report.proven_count);
     let _ = writeln!(
         out,
+        "  \"declared_valid_count\": {},",
+        report.declared_valid_count
+    );
+    let _ = writeln!(
+        out,
         "  \"runtime_checked_count\": {},",
         report.runtime_checked_count
     );
@@ -1151,6 +1691,11 @@ pub fn format_trust_verify_json(report: &WorkspaceTrustReport) -> String {
         }
         out.push_str("],\n");
         let _ = writeln!(out, "      \"proven_count\": {},", pkg.proven_count);
+        let _ = writeln!(
+            out,
+            "      \"declared_valid_count\": {},",
+            pkg.declared_valid_count
+        );
         let _ = writeln!(
             out,
             "      \"runtime_checked_count\": {},",

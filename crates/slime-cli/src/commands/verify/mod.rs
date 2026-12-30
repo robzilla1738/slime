@@ -14,7 +14,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--forbid-trusted"##], value: None, help: r##"Reject any trusted/unchecked boundary"## },
         OptionSpec { flags: &[r##"--json"##], value: None, help: r##"Emit JSON report"## },
     ],
-    json: JsonSpec::Flag { flag: "--json", schema: "schema_version,workspace_forbid_trusted,workspace_max_trusted,total_trusted_packages,total_extern_c,total_raw_ptrs,total_trusted_attrs,total_obligations,proven_count,runtime_checked_count,unproven_count,failed_count,violations,packages" },
+    json: JsonSpec::Flag { flag: "--json", schema: "schema_version,workspace_forbid_trusted,workspace_max_trusted,total_trusted_packages,total_extern_c,total_raw_ptrs,total_trusted_attrs,total_obligations,proven_count,declared_valid_count,runtime_checked_count,unproven_count,failed_count,violations,packages" },
     agent: None,
     run,
 };

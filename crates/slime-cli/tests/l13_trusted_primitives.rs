@@ -114,7 +114,7 @@ fn verify_subcommand_proves_and_rejects_obligations() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "verify failed:\nstdout={stdout}\nstderr={stderr}");
-    assert!(stdout.contains("\"proven_count\": 3"), "{stdout}");
+    assert!(stdout.contains("\"declared_valid_count\": 3"), "{stdout}");
     assert!(stdout.contains("\"failed_count\": 0"), "{stdout}");
     assert!(stdout.contains("\"total_extern_c\": 1"), "{stdout}");
     assert!(stdout.contains("\"total_raw_ptrs\": 1"), "{stdout}");
@@ -171,6 +171,44 @@ fn workspace_forbid_trusted_and_audit_counts_enforced() {
     assert!(audit.status.success(), "{audit_out}\n{}", String::from_utf8_lossy(&audit.stderr));
     assert!(audit_out.contains("\"trusted_package_count\": 1"), "{audit_out}");
     assert!(audit_out.contains("\"total_raw_ptr_count\": 1"), "{audit_out}");
+
+    // `slime check` must also enforce enclosing `[workspace] forbid_trusted = true`.
+    let chk = Command::new(slime_bin())
+        .args(["check", p(&ws.join("low"))])
+        .output()
+        .expect("run slime check on banned member");
+    let chk_out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&chk.stdout),
+        String::from_utf8_lossy(&chk.stderr)
+    );
+    assert!(!chk.status.success(), "slime check must fail under forbid_trusted:\n{chk_out}");
+    assert!(chk_out.contains("forbid_trusted"), "{chk_out}");
+}
+
+#[test]
+fn audit_scans_nested_src_and_compound_mut_ptr_types() {
+    let tmp = TempDir::new("audit_nested");
+    let pkg = tmp.0.join("nested_ffi");
+    write_file(
+        &pkg.join("slime.toml"),
+        "[package]\nname = \"nested_ffi\"\nversion = \"0.1.0\"\nedition = \"0.5\"\ntrusted = true\n",
+    );
+    write_file(&pkg.join("src/lib.slime"), "pub fn ok() -> i32 { 0 }\n");
+    write_file(
+        &pkg.join("src/sub/ffi.slime"),
+        "extern \"c\" fn deep_op(p: Option<MutPtr<u8>>) -> i32\n",
+    );
+    let audit = Command::new(slime_bin())
+        .args(["audit", p(&pkg), "--json"])
+        .output()
+        .expect("run slime audit on nested package");
+    let out = String::from_utf8_lossy(&audit.stdout);
+    assert!(audit.status.success(), "{out}\n{}", String::from_utf8_lossy(&audit.stderr));
+    assert!(out.contains("\"total_symbols\": 1"), "{out}");
+    assert!(out.contains("\"total_raw_ptr_count\": 1"), "{out}");
+    assert!(out.contains("\"has_mut_ptr\": true"), "{out}");
+    assert!(out.contains("\"overall_fidelity\": \"boundary_tainted\""), "{out}");
 }
 
 #[test]
@@ -214,7 +252,7 @@ fn safe_wrapper_package_isolates_trusted_linear_handle_from_ordinary_consumer() 
     );
     let ok_json = String::from_utf8_lossy(&ok.stdout);
     assert!(ok_json.contains("\"total_trusted_packages\": 1"), "{ok_json}");
-    assert!(ok_json.contains("\"proven_count\": 1"), "{ok_json}");
+    assert!(ok_json.contains("\"declared_valid_count\": 1"), "{ok_json}");
     assert!(ok_json.contains("\"runtime_checked_count\": 1"), "{ok_json}");
 
     // Forbid-trusted flag blocks even allowed trusted dependencies.
@@ -252,4 +290,5 @@ fn safe_wrapper_package_isolates_trusted_linear_handle_from_ordinary_consumer() 
     let hdr_json = String::from_utf8_lossy(&hdr_out.stdout);
     assert!(hdr_out.status.success(), "slime_primitives.h verify failed:\n{hdr_json}\n{}", String::from_utf8_lossy(&hdr_out.stderr));
     assert!(hdr_json.contains("\"failed_count\": 0"), "{hdr_json}");
+    assert!(hdr_json.contains("\"proven_count\": 2"), "{hdr_json}");
 }

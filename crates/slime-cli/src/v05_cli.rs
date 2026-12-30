@@ -211,17 +211,8 @@ fn audit_target_with_links(
             let declared_trusted = rp.manifest.package.as_ref().is_some_and(|m| m.trusted);
             let mut syms = Vec::new();
             let mut caps: BTreeSet<String> = rp.direct_capabilities.clone();
-            scan_source_audit(&rp.entry_source, rp.edition(), &mut syms, &mut caps);
-            let src_dir = rp.root.join("src");
-            if let Ok(entries) = fs::read_dir(&src_dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.extension().is_some_and(|e| e == "slime") && p != rp.entry_file {
-                        if let Ok(sub_src) = fs::read_to_string(&p) {
-                            scan_source_audit(&sub_src, rp.edition(), &mut syms, &mut caps);
-                        }
-                    }
-                }
+            for (_, src) in rp.source_snapshot() {
+                scan_source_audit(src, rp.edition(), &mut syms, &mut caps);
             }
             if declared_trusted || !syms.is_empty() {
                 pkgs.push(AuditPackage {
@@ -387,18 +378,55 @@ fn format_ty(ty: &TypeExpr) -> String {
     }
 }
 
+fn merge_ptr_kind(a: Option<PointerKind>, b: Option<PointerKind>) -> Option<PointerKind> {
+    match (a, b) {
+        (Some(PointerKind::MutPtr), _) | (_, Some(PointerKind::MutPtr)) => Some(PointerKind::MutPtr),
+        (Some(PointerKind::Callback), _) | (_, Some(PointerKind::Callback)) => {
+            Some(PointerKind::Callback)
+        }
+        (Some(PointerKind::ConstPtr), _) | (_, Some(PointerKind::ConstPtr)) => {
+            Some(PointerKind::ConstPtr)
+        }
+        (None, None) => None,
+    }
+}
+
 fn classify_ptr_kind(ty: &TypeExpr) -> Option<PointerKind> {
     match &ty.kind {
-        TypeKind::Fn { .. } => Some(PointerKind::Callback),
-        TypeKind::Path(p) => {
-            let last = p.segments.last()?;
-            match last.ident.name.as_str() {
-                "MutPtr" => Some(PointerKind::MutPtr),
-                "Ptr" => Some(PointerKind::ConstPtr),
-                _ => None,
+        TypeKind::Fn { params, ret, .. } => {
+            let mut best = Some(PointerKind::Callback);
+            for p in params {
+                best = merge_ptr_kind(best, classify_ptr_kind(&p.ty));
             }
+            if let Some(r) = ret {
+                best = merge_ptr_kind(best, classify_ptr_kind(r));
+            }
+            best
         }
-        _ => None,
+        TypeKind::Path(p) => {
+            let mut best = None;
+            for seg in &p.segments {
+                let seg_kind = match seg.ident.name.as_str() {
+                    "MutPtr" => Some(PointerKind::MutPtr),
+                    "Ptr" => Some(PointerKind::ConstPtr),
+                    _ => None,
+                };
+                best = merge_ptr_kind(best, seg_kind);
+                for g in &seg.generics {
+                    if let GenericArg::Type(inner) = g {
+                        best = merge_ptr_kind(best, classify_ptr_kind(inner));
+                    }
+                }
+            }
+            best
+        }
+        TypeKind::Tuple(elems) => elems
+            .iter()
+            .fold(None, |acc, e| merge_ptr_kind(acc, classify_ptr_kind(e))),
+        TypeKind::Array { elem, .. } | TypeKind::Slice(elem) => classify_ptr_kind(elem),
+        TypeKind::Refined { base, .. } => classify_ptr_kind(base),
+        TypeKind::Attributed { inner, .. } => classify_ptr_kind(inner),
+        TypeKind::Infer | TypeKind::Error => None,
     }
 }
 

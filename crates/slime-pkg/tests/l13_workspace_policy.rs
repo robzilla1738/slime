@@ -83,7 +83,8 @@ fn checks_all_obligation_kinds_and_witness_presence() {
     );
 
     let report = verify_trust_path(&pkg, TrustVerifyOptions::default()).expect("verify");
-    assert_eq!(report.proven_count, 7);
+    assert_eq!(report.proven_count, 0);
+    assert_eq!(report.declared_valid_count, 7);
     assert_eq!(report.failed_count, 7);
     assert_eq!(report.runtime_checked_count, 1);
     assert_eq!(report.unproven_count, 1);
@@ -95,7 +96,70 @@ fn checks_all_obligation_kinds_and_witness_presence() {
         .expect("r2");
     assert_eq!(r2.status, ObligationStatus::Unproven);
     let json = format_trust_verify_json(&report);
-    assert!(json.contains("\"proven_count\": 7"));
+    assert!(json.contains("\"declared_valid_count\": 7"), "{json}");
+}
+
+#[test]
+fn round2_parsing_utf8_duplicates_trailing_comments_witnesses_and_non_virtual_root() {
+    let tmp = TempDir::new("r2_edge");
+    let ws = tmp.0.join("ws");
+    write_file(
+        &ws.join("slime.toml"),
+        "[package]\nname = \"root_pkg\"\nversion = \"0.1.0\"\nedition = \"0.5\"\n[workspace]\nmembers = [\"member_a\"]\nforbid_trusted = true\n",
+    );
+    write_file(
+        &ws.join("src/lib.slime"),
+        concat!(
+            "pub fn ok() -> i32 { 0 } // @slime-obligation(id=\"utf8_ok\", kind=\"alignment\", expr=\"align=8\", witness=\"café\")\n",
+            "// @slime-obligation(id=\"dup_key\", kind=\"alignment\", expr=\"align=3\", expr=\"align=8\")\n",
+            "// @slime-obligation(id=\"unterm\", kind=\"alignment\", expr=\"align=8)\n",
+            "// @slime-obligation(id=\"fence_ok\", kind=\"atomic_ordering\", expr=\"op=fence,order=release\")\n",
+            "// @slime-obligation(id=\"commented_w\", kind=\"provenance\", expr=\"x\", witness=\"ghost_fn\")\n",
+            "/*\nfn ghost_fn() -> i32 { 0 }\n*/\n",
+        ),
+    );
+    write_file(
+        &ws.join("member_a/slime.toml"),
+        "[package]\nname = \"member_a\"\nversion = \"0.1.0\"\nedition = \"0.5\"\ntrusted = true\n",
+    );
+    write_file(
+        &ws.join("member_a/src/lib.slime"),
+        "pub fn m() -> i32 { let x = 0i32; let _ = f.<MutPtr<u8>>(x); 0 }\npub fn f<T>(x: i32) -> i32 { x }\n",
+    );
+
+    let report = verify_trust_path(&ws, TrustVerifyOptions::default()).expect("verify ws");
+    assert_eq!(report.total_trusted_packages, 1, "{:?}", report.packages);
+    assert!(report.violations.iter().any(|v| v.contains("member_a")), "{:?}", report.violations);
+    let root = report.packages.iter().find(|p| p.name == "root_pkg").expect("root_pkg");
+    assert_eq!(root.declared_valid_count, 2, "{:?}", root.obligations);
+    assert_eq!(root.failed_count, 2, "{:?}", root.obligations);
+    assert_eq!(root.unproven_count, 1, "{:?}", root.obligations);
+    let utf8_ob = root.obligations.iter().find(|o| o.id == "utf8_ok").expect("utf8_ok");
+    assert_eq!(utf8_ob.witness, "café");
+    let member = report.packages.iter().find(|p| p.name == "member_a").expect("member_a");
+    assert_eq!(member.raw_ptr_count, 1);
+}
+
+#[test]
+fn c_prototype_not_accepted_as_witness_and_static_assert_proves_layout() {
+    let tmp = TempDir::new("c_witness");
+    let hdr = tmp.0.join("sample.h");
+    write_file(
+        &hdr,
+        concat!(
+            "/* @slime-obligation(id=\"proto_only\", kind=\"provenance\", expr=\"x\", witness=\"fake_proto\") */\n",
+            "void fake_proto(void);\n",
+            "/* @slime-obligation(id=\"real_def\", kind=\"pinning\", expr=\"y\", witness=\"real_fn\") */\n",
+            "static void real_fn(void) { fake_proto(); }\n",
+            "/* @slime-obligation(id=\"lay_ok\", kind=\"exact_layout\", expr=\"size=16,align=8\") */\n",
+            "_Static_assert(sizeof(int) == 16, \"ok\");\n",
+        ),
+    );
+    let report = verify_trust_path(&hdr, TrustVerifyOptions::default()).expect("verify h");
+    let obs = &report.packages[0].obligations;
+    assert_eq!(obs.iter().find(|o| o.id == "proto_only").expect("proto_only").status, ObligationStatus::Unproven);
+    assert_eq!(obs.iter().find(|o| o.id == "real_def").expect("real_def").status, ObligationStatus::RuntimeChecked);
+    assert_eq!(obs.iter().find(|o| o.id == "lay_ok").expect("lay_ok").status, ObligationStatus::Proven);
 }
 
 #[test]

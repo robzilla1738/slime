@@ -33,7 +33,7 @@ static void slime_prim_zero_bytes(void *dst, size_t len) {
 }
 
 static int slime_prim_range_overflows(uintptr_t base, size_t len) {
-    return len > ((uintptr_t)-1) - base;
+    return slime_prim_addr_overflows(base, len);
 }
 
 const char *slime_prim_status_name(SlimePrimStatus st) {
@@ -191,7 +191,51 @@ SlimePrimStatus slime_prim_split_range(
     return SLIME_PRIM_OK;
 }
 
-/* ----- Provenance table & tokens ----- */
+/* ----- Provenance table & hierarchical tokens ----- */
+
+static int slime_prim_entry_is_descendant(
+    const SlimeProvTable *tbl,
+    size_t idx,
+    uint32_t anc_slot,
+    uint32_t anc_gen
+) {
+    size_t cur = idx;
+    for (size_t hops = 0; hops < tbl->cap; hops++) {
+        const SlimeProvEntry *e = &tbl->entries[cur];
+        if (!e->has_parent) {
+            return 0;
+        }
+        if ((size_t)e->parent_slot >= tbl->cap) {
+            return 0;
+        }
+        if (e->parent_slot == anc_slot && e->parent_gen == anc_gen) {
+            return 1;
+        }
+        const SlimeProvEntry *p = &tbl->entries[e->parent_slot];
+        if (!p->alive || p->retired || p->gen != e->parent_gen) {
+            return 0;
+        }
+        cur = e->parent_slot;
+    }
+    return 0;
+}
+
+static void slime_prim_kill_entry(SlimeProvTable *tbl, SlimeProvEntry *e) {
+    if (!e->alive) {
+        return;
+    }
+    e->alive = 0;
+    e->pin_count = 0;
+    e->has_parent = 0;
+    if (tbl->live_count > 0) {
+        tbl->live_count -= 1;
+    }
+    if (e->gen == UINT32_MAX) {
+        e->retired = 1;
+    } else {
+        e->gen += 1;
+    }
+}
 
 static const SlimeProvEntry *slime_prim_resolve_prov(
     const SlimeProvTable *tbl,
@@ -219,14 +263,18 @@ static const SlimeProvEntry *slime_prim_resolve_prov(
         *out_err = SLIME_PRIM_ERR_ALLOC_MISMATCH;
         return 0;
     }
-    if ((size_t)e->root_slot >= tbl->cap) {
-        *out_err = SLIME_PRIM_ERR_STALE_PROV;
-        return 0;
-    }
-    const SlimeProvEntry *root = &tbl->entries[e->root_slot];
-    if (!root->alive || root->retired || root->gen != e->root_gen) {
-        *out_err = SLIME_PRIM_ERR_STALE_PROV;
-        return 0;
+    const SlimeProvEntry *cur = e;
+    for (size_t hops = 0; cur->has_parent; hops++) {
+        if (hops >= tbl->cap || (size_t)cur->parent_slot >= tbl->cap) {
+            *out_err = SLIME_PRIM_ERR_STALE_PROV;
+            return 0;
+        }
+        const SlimeProvEntry *p = &tbl->entries[cur->parent_slot];
+        if (!p->alive || p->retired || p->gen != cur->parent_gen) {
+            *out_err = SLIME_PRIM_ERR_STALE_PROV;
+            return 0;
+        }
+        cur = p;
     }
     *out_err = SLIME_PRIM_OK;
     return e;
@@ -283,10 +331,11 @@ SlimePrimStatus slime_prim_prov_register(
             e->len = len;
             e->align = align;
             e->gen = next_gen;
-            e->root_slot = (uint32_t)i;
-            e->root_gen = next_gen;
+            e->parent_slot = 0u;
+            e->parent_gen = 0u;
             e->pin_count = 0;
             e->alive = 1;
+            e->has_parent = 0;
             tbl->live_count += 1;
             out_token->slot = (uint32_t)i;
             out_token->gen = next_gen;
@@ -326,9 +375,9 @@ SlimePrimStatus slime_prim_prov_sub(
     if ((child_base & (align - 1)) != 0) {
         return SLIME_PRIM_ERR_INVALID_ALIGN;
     }
-    uint32_t root_slot = pe->root_slot;
-    uint32_t root_gen = pe->root_gen;
     uint64_t alloc_id = pe->alloc_id;
+    uint32_t parent_slot = parent.slot;
+    uint32_t parent_gen = parent.gen;
     for (size_t i = 0; i < tbl->cap; i++) {
         SlimeProvEntry *e = &tbl->entries[i];
         if (!e->alive && !e->retired) {
@@ -338,10 +387,11 @@ SlimePrimStatus slime_prim_prov_sub(
             e->len = len;
             e->align = align;
             e->gen = next_gen;
-            e->root_slot = root_slot;
-            e->root_gen = root_gen;
+            e->parent_slot = parent_slot;
+            e->parent_gen = parent_gen;
             e->pin_count = 0;
             e->alive = 1;
+            e->has_parent = 1;
             tbl->live_count += 1;
             out_child->slot = (uint32_t)i;
             out_child->gen = next_gen;
@@ -357,14 +407,24 @@ SlimePrimStatus slime_prim_prov_pin(SlimeProvTable *tbl, SlimeProvToken token) {
     if (!slime_prim_resolve_prov(tbl, token, &st)) {
         return st;
     }
-    SlimeProvEntry *e = &tbl->entries[token.slot];
-    SlimeProvEntry *root = &tbl->entries[e->root_slot];
-    if (e->pin_count == UINT32_MAX || (e != root && root->pin_count == UINT32_MAX)) {
-        return SLIME_PRIM_ERR_OVERFLOW;
+    /* Validate full ancestor chain before mutating any pin_count. */
+    SlimeProvEntry *cur = &tbl->entries[token.slot];
+    for (size_t hops = 0; ; hops++) {
+        if (hops >= tbl->cap || cur->pin_count == UINT32_MAX) {
+            return SLIME_PRIM_ERR_OVERFLOW;
+        }
+        if (!cur->has_parent) {
+            break;
+        }
+        cur = &tbl->entries[cur->parent_slot];
     }
-    e->pin_count += 1;
-    if (e != root) {
-        root->pin_count += 1;
+    cur = &tbl->entries[token.slot];
+    for (;;) {
+        cur->pin_count += 1;
+        if (!cur->has_parent) {
+            break;
+        }
+        cur = &tbl->entries[cur->parent_slot];
     }
     return SLIME_PRIM_OK;
 }
@@ -374,14 +434,24 @@ SlimePrimStatus slime_prim_prov_unpin(SlimeProvTable *tbl, SlimeProvToken token)
     if (!slime_prim_resolve_prov(tbl, token, &st)) {
         return st;
     }
-    SlimeProvEntry *e = &tbl->entries[token.slot];
-    SlimeProvEntry *root = &tbl->entries[e->root_slot];
-    if (e->pin_count == 0 || (e != root && root->pin_count == 0)) {
-        return SLIME_PRIM_ERR_INVALID_ARG;
+    /* Validate full ancestor chain before mutating any pin_count. */
+    SlimeProvEntry *cur = &tbl->entries[token.slot];
+    for (size_t hops = 0; ; hops++) {
+        if (hops >= tbl->cap || cur->pin_count == 0) {
+            return SLIME_PRIM_ERR_INVALID_ARG;
+        }
+        if (!cur->has_parent) {
+            break;
+        }
+        cur = &tbl->entries[cur->parent_slot];
     }
-    e->pin_count -= 1;
-    if (e != root) {
-        root->pin_count -= 1;
+    cur = &tbl->entries[token.slot];
+    for (;;) {
+        cur->pin_count -= 1;
+        if (!cur->has_parent) {
+            break;
+        }
+        cur = &tbl->entries[cur->parent_slot];
     }
     return SLIME_PRIM_OK;
 }
@@ -391,19 +461,38 @@ SlimePrimStatus slime_prim_prov_revoke(SlimeProvTable *tbl, SlimeProvToken token
     if (!slime_prim_resolve_prov(tbl, token, &st)) {
         return st;
     }
-    SlimeProvEntry *e = &tbl->entries[token.slot];
-    if (e->pin_count > 0) {
+    SlimeProvEntry *target = &tbl->entries[token.slot];
+    if (target->pin_count > 0) {
         return SLIME_PRIM_ERR_PINNED;
     }
-    e->alive = 0;
-    if (tbl->live_count > 0) {
-        tbl->live_count -= 1;
+    uint32_t anc_slot = token.slot;
+    uint32_t anc_gen = token.gen;
+    /* Reclaim descendants first while parent links are still intact. */
+    for (size_t i = 0; i < tbl->cap; i++) {
+        if (i == (size_t)anc_slot || !tbl->entries[i].alive) {
+            continue;
+        }
+        if (slime_prim_entry_is_descendant(tbl, i, anc_slot, anc_gen)) {
+            if (tbl->entries[i].pin_count > 0) {
+                return SLIME_PRIM_ERR_PINNED;
+            }
+        }
     }
-    if (e->gen == UINT32_MAX) {
-        e->retired = 1;
-    } else {
-        e->gen += 1;
+    /* Mark descendants with alive=2 first so slot order never hides grandchildren. */
+    for (size_t i = 0; i < tbl->cap; i++) {
+        if (i == (size_t)anc_slot || !tbl->entries[i].alive) {
+            continue;
+        }
+        if (slime_prim_entry_is_descendant(tbl, i, anc_slot, anc_gen)) {
+            tbl->entries[i].alive = 2;
+        }
     }
+    for (size_t i = 0; i < tbl->cap; i++) {
+        if (tbl->entries[i].alive == 2) {
+            slime_prim_kill_entry(tbl, &tbl->entries[i]);
+        }
+    }
+    slime_prim_kill_entry(tbl, target);
     return SLIME_PRIM_OK;
 }
 
@@ -445,9 +534,15 @@ SlimePrimStatus slime_prim_prov_check(
         return SLIME_PRIM_ERR_OOB;
     }
     if (require_unpinned) {
-        const SlimeProvEntry *root = &tbl->entries[e->root_slot];
-        if (e->pin_count > 0 || root->pin_count > 0) {
-            return SLIME_PRIM_ERR_PINNED;
+        const SlimeProvEntry *cur = e;
+        for (;;) {
+            if (cur->pin_count > 0) {
+                return SLIME_PRIM_ERR_PINNED;
+            }
+            if (!cur->has_parent) {
+                break;
+            }
+            cur = &tbl->entries[cur->parent_slot];
         }
     }
     return SLIME_PRIM_OK;
@@ -465,6 +560,9 @@ SlimePrimStatus slime_prim_init_begin(
     if (!slot) {
         return SLIME_PRIM_ERR_NULL_PTR;
     }
+    if (slot->state == SLIME_INIT_VALID && slot->type_tag != 0) {
+        return SLIME_PRIM_ERR_ALREADY_INIT;
+    }
     if (type_tag == 0) {
         return SLIME_PRIM_ERR_INVALID_ARG;
     }
@@ -476,6 +574,9 @@ SlimePrimStatus slime_prim_init_begin(
     }
     if (ptr && (((uintptr_t)ptr & (align - 1)) != 0)) {
         return SLIME_PRIM_ERR_INVALID_ALIGN;
+    }
+    if (slime_prim_range_overflows((uintptr_t)ptr, size)) {
+        return SLIME_PRIM_ERR_OVERFLOW;
     }
     slot->ptr = ptr;
     slot->size = size;
@@ -546,6 +647,12 @@ SlimePrimStatus slime_prim_init_fail(SlimeInitSlot *slot) {
     if (slot->state == SLIME_INIT_VALID) {
         return SLIME_PRIM_ERR_ALREADY_INIT;
     }
+    if (slot->state == SLIME_INIT_DROPPED) {
+        return SLIME_PRIM_ERR_DOUBLE_DROP;
+    }
+    if (slot->state != SLIME_INIT_UNINIT) {
+        return SLIME_PRIM_ERR_INVALID_ARG;
+    }
     slot->state = SLIME_INIT_FAILED;
     return SLIME_PRIM_OK;
 }
@@ -592,11 +699,11 @@ SlimePrimStatus slime_prim_init_drop(
 /* ----- Atomic ordering validation & freestanding atomics ----- */
 
 int slime_prim_order_valid_load(SlimeMemOrder order) {
-    return order == SLIME_ORDER_RELAXED || order == SLIME_ORDER_ACQUIRE || order == SLIME_ORDER_SEQ_CST;
+    return slime_prim_order_load_ok(order);
 }
 
 int slime_prim_order_valid_store(SlimeMemOrder order) {
-    return order == SLIME_ORDER_RELAXED || order == SLIME_ORDER_RELEASE || order == SLIME_ORDER_SEQ_CST;
+    return slime_prim_order_store_ok(order);
 }
 
 int slime_prim_order_valid_rmw(SlimeMemOrder order) {
@@ -776,6 +883,36 @@ SlimePrimStatus slime_prim_atomic_thread_fence(SlimeMemOrder order) {
     __atomic_thread_fence(slime_prim_to_builtin_order(order));
     return SLIME_PRIM_OK;
 }
+
+static uint8_t dma_load_state(const SlimeDmaDesc *desc) {
+    return __atomic_load_n(&desc->state, __ATOMIC_ACQUIRE);
+}
+
+static void dma_store_state(SlimeDmaDesc *desc, uint8_t state) {
+    __atomic_store_n(&desc->state, state, __ATOMIC_RELEASE);
+}
+
+static int dma_cas_state(SlimeDmaDesc *desc, uint8_t *expected, uint8_t desired) {
+    return __atomic_compare_exchange_n(
+        &desc->state,
+        expected,
+        desired,
+        0,
+        __ATOMIC_ACQ_REL,
+        __ATOMIC_ACQUIRE
+    );
+}
+#else
+static uint8_t dma_load_state(const SlimeDmaDesc *desc) { return desc->state; }
+static void dma_store_state(SlimeDmaDesc *desc, uint8_t state) { desc->state = state; }
+static int dma_cas_state(SlimeDmaDesc *desc, uint8_t *expected, uint8_t desired) {
+    if (desc->state != *expected) {
+        *expected = desc->state;
+        return 0;
+    }
+    desc->state = desired;
+    return 1;
+}
 #endif
 
 /* ----- DMA handoff state machine ----- */
@@ -793,6 +930,13 @@ SlimePrimStatus slime_prim_dma_prepare(
 ) {
     if (!desc || (len > 0 && !buf)) {
         return SLIME_PRIM_ERR_NULL_PTR;
+    }
+    uint8_t cur_state = dma_load_state(desc);
+    if (cur_state == SLIME_DMA_DEVICE_SUBMITTED) {
+        return SLIME_PRIM_ERR_DMA_BUSY;
+    }
+    if (desc->prov_pinned || desc->has_external_pin) {
+        return SLIME_PRIM_ERR_PINNED;
     }
     if (alloc_id.value == 0 || seq == 0) {
         return SLIME_PRIM_ERR_INVALID_ARG;
@@ -822,10 +966,12 @@ SlimePrimStatus slime_prim_dma_prepare(
     desc->align = align;
     desc->bytes_transferred = 0;
     desc->seq = seq;
+    desc->submitted_pin_addr = 0;
     desc->direction = (uint8_t)direction;
-    desc->state = (uint8_t)SLIME_DMA_CPU_OWNED;
     desc->prov_pinned = 0;
+    desc->has_external_pin = 0;
     slime_prim_zero_bytes(desc->reserved, sizeof(desc->reserved));
+    dma_store_state(desc, (uint8_t)SLIME_DMA_CPU_OWNED);
     return SLIME_PRIM_OK;
 }
 
@@ -833,13 +979,14 @@ SlimePrimStatus slime_prim_dma_cpu_access(const SlimeDmaDesc *desc, const SlimeP
     if (!desc) {
         return SLIME_PRIM_ERR_NULL_PTR;
     }
-    if (desc->state == SLIME_DMA_DEVICE_SUBMITTED) {
+    uint8_t st_val = dma_load_state(desc);
+    if (st_val == SLIME_DMA_DEVICE_SUBMITTED) {
         return SLIME_PRIM_ERR_DMA_BUSY;
     }
-    if (desc->state == SLIME_DMA_DEVICE_CANCELLED) {
+    if (st_val == SLIME_DMA_DEVICE_CANCELLED) {
         return SLIME_PRIM_ERR_CANCELLED;
     }
-    if (desc->state != SLIME_DMA_CPU_OWNED && desc->state != SLIME_DMA_DEVICE_COMPLETE) {
+    if (st_val != SLIME_DMA_CPU_OWNED && st_val != SLIME_DMA_DEVICE_COMPLETE) {
         return SLIME_PRIM_ERR_DMA_STATE;
     }
     if (tbl) {
@@ -852,10 +999,11 @@ SlimePrimStatus slime_prim_dma_submit(SlimeDmaDesc *desc, SlimeProvTable *tbl, c
     if (!desc) {
         return SLIME_PRIM_ERR_NULL_PTR;
     }
-    if (desc->state == SLIME_DMA_DEVICE_SUBMITTED) {
+    uint8_t cur = dma_load_state(desc);
+    if (cur == SLIME_DMA_DEVICE_SUBMITTED) {
         return SLIME_PRIM_ERR_DMA_BUSY;
     }
-    if (desc->state != SLIME_DMA_CPU_OWNED) {
+    if (cur != SLIME_DMA_CPU_OWNED) {
         return SLIME_PRIM_ERR_DMA_STATE;
     }
     if (pin_opt) {
@@ -874,8 +1022,23 @@ SlimePrimStatus slime_prim_dma_submit(SlimeDmaDesc *desc, SlimeProvTable *tbl, c
         }
         desc->prov_pinned = 1;
     }
-    (void)slime_prim_atomic_thread_fence(SLIME_ORDER_RELEASE);
-    desc->state = (uint8_t)SLIME_DMA_DEVICE_SUBMITTED;
+    if (pin_opt) {
+        desc->submitted_pin_addr = (uintptr_t)pin_opt;
+        desc->has_external_pin = 1;
+    } else {
+        desc->submitted_pin_addr = 0;
+        desc->has_external_pin = 0;
+    }
+    uint8_t expected = (uint8_t)SLIME_DMA_CPU_OWNED;
+    if (!dma_cas_state(desc, &expected, (uint8_t)SLIME_DMA_DEVICE_SUBMITTED)) {
+        desc->submitted_pin_addr = 0;
+        desc->has_external_pin = 0;
+        if (desc->prov_pinned && tbl) {
+            (void)slime_prim_prov_unpin(tbl, desc->prov);
+            desc->prov_pinned = 0;
+        }
+        return (expected == SLIME_DMA_DEVICE_SUBMITTED) ? SLIME_PRIM_ERR_DMA_BUSY : SLIME_PRIM_ERR_DMA_STATE;
+    }
     return SLIME_PRIM_OK;
 }
 
@@ -888,7 +1051,8 @@ SlimePrimStatus slime_prim_dma_complete(
     if (!desc) {
         return SLIME_PRIM_ERR_NULL_PTR;
     }
-    if (desc->state != SLIME_DMA_DEVICE_SUBMITTED) {
+    uint8_t cur = dma_load_state(desc);
+    if (cur != SLIME_DMA_DEVICE_SUBMITTED) {
         return (expected_seq != desc->seq) ? SLIME_PRIM_ERR_DMA_STALE_SEQ : SLIME_PRIM_ERR_DMA_STATE;
     }
     if (expected_seq != desc->seq) {
@@ -903,9 +1067,15 @@ SlimePrimStatus slime_prim_dma_complete(
             return st;
         }
     }
-    (void)slime_prim_atomic_thread_fence(SLIME_ORDER_ACQUIRE);
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&desc->bytes_transferred, bytes_transferred, __ATOMIC_RELEASE);
+#else
     desc->bytes_transferred = bytes_transferred;
-    desc->state = (uint8_t)SLIME_DMA_DEVICE_COMPLETE;
+#endif
+    uint8_t expected = (uint8_t)SLIME_DMA_DEVICE_SUBMITTED;
+    if (!dma_cas_state(desc, &expected, (uint8_t)SLIME_DMA_DEVICE_COMPLETE)) {
+        return SLIME_PRIM_ERR_DMA_STATE;
+    }
     return SLIME_PRIM_OK;
 }
 
@@ -917,7 +1087,8 @@ SlimePrimStatus slime_prim_dma_cancel(
     if (!desc) {
         return SLIME_PRIM_ERR_NULL_PTR;
     }
-    if (desc->state != SLIME_DMA_DEVICE_SUBMITTED) {
+    uint8_t cur = dma_load_state(desc);
+    if (cur != SLIME_DMA_DEVICE_SUBMITTED) {
         return (expected_seq != desc->seq) ? SLIME_PRIM_ERR_DMA_STALE_SEQ : SLIME_PRIM_ERR_DMA_STATE;
     }
     if (expected_seq != desc->seq) {
@@ -929,9 +1100,15 @@ SlimePrimStatus slime_prim_dma_cancel(
             return st;
         }
     }
-    (void)slime_prim_atomic_thread_fence(SLIME_ORDER_ACQUIRE);
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&desc->bytes_transferred, (size_t)0, __ATOMIC_RELEASE);
+#else
     desc->bytes_transferred = 0;
-    desc->state = (uint8_t)SLIME_DMA_DEVICE_CANCELLED;
+#endif
+    uint8_t expected = (uint8_t)SLIME_DMA_DEVICE_SUBMITTED;
+    if (!dma_cas_state(desc, &expected, (uint8_t)SLIME_DMA_DEVICE_CANCELLED)) {
+        return SLIME_PRIM_ERR_DMA_STATE;
+    }
     return SLIME_PRIM_OK;
 }
 
@@ -939,13 +1116,24 @@ SlimePrimStatus slime_prim_dma_reclaim(SlimeDmaDesc *desc, SlimeProvTable *tbl, 
     if (!desc) {
         return SLIME_PRIM_ERR_NULL_PTR;
     }
-    if (desc->state == SLIME_DMA_DEVICE_SUBMITTED) {
+    uint8_t cur = dma_load_state(desc);
+    if (cur == SLIME_DMA_DEVICE_SUBMITTED) {
         return SLIME_PRIM_ERR_DMA_BUSY;
     }
-    if (desc->state != SLIME_DMA_CPU_OWNED
-        && desc->state != SLIME_DMA_DEVICE_COMPLETE
-        && desc->state != SLIME_DMA_DEVICE_CANCELLED) {
+    if (cur != SLIME_DMA_CPU_OWNED
+        && cur != SLIME_DMA_DEVICE_COMPLETE
+        && cur != SLIME_DMA_DEVICE_CANCELLED) {
         return SLIME_PRIM_ERR_DMA_STATE;
+    }
+    if (desc->has_external_pin) {
+        if (!pin_opt) {
+            return SLIME_PRIM_ERR_PINNED;
+        }
+        if ((uintptr_t)pin_opt != desc->submitted_pin_addr) {
+            return SLIME_PRIM_ERR_INVALID_ARG;
+        }
+    } else if (pin_opt) {
+        return SLIME_PRIM_ERR_INVALID_ARG;
     }
     if (desc->prov_pinned) {
         if (!tbl) {
@@ -957,7 +1145,7 @@ SlimePrimStatus slime_prim_dma_reclaim(SlimeDmaDesc *desc, SlimeProvTable *tbl, 
         }
         desc->prov_pinned = 0;
     }
-    if (pin_opt && pin_opt->active) {
+    if (desc->has_external_pin && pin_opt && pin_opt->active) {
         if (pin_opt->ptr != desc->buf || !pin_opt->owner_pins || *pin_opt->owner_pins == 0) {
             return SLIME_PRIM_ERR_INVALID_ARG;
         }
@@ -970,7 +1158,9 @@ SlimePrimStatus slime_prim_dma_reclaim(SlimeDmaDesc *desc, SlimeProvTable *tbl, 
         }
         pin_opt->active = 0;
     }
-    desc->state = (uint8_t)SLIME_DMA_RECLAIMED;
+    desc->has_external_pin = 0;
+    desc->submitted_pin_addr = 0;
+    dma_store_state(desc, (uint8_t)SLIME_DMA_RECLAIMED);
     return SLIME_PRIM_OK;
 }
 
@@ -1126,6 +1316,9 @@ SlimePrimStatus slime_prim_union_init(SlimeUnionSlot *slot, void *storage, size_
     if (!slot || (cap > 0 && !storage)) {
         return SLIME_PRIM_ERR_NULL_PTR;
     }
+    if (slime_prim_range_overflows((uintptr_t)storage, cap)) {
+        return SLIME_PRIM_ERR_OVERFLOW;
+    }
     slot->storage = storage;
     slot->cap = cap;
     slot->active_len = 0;
@@ -1170,26 +1363,27 @@ SlimePrimStatus slime_prim_union_read(const SlimeUnionSlot *slot, uint32_t expec
     return SLIME_PRIM_OK;
 }
 
-/* ----- Remaining trusted operations registry ----- */
+/* ----- Remaining trusted operations registry (19 entries matching header) ----- */
 
 static const SlimePrimObligation g_slime_prim_obligations[] = {
     { "prim.alloc_id", "slime_prim_alloc_id_match", "allocator_id", "non-zero distinct allocator id matching owning resource", "checked_runtime", SLIME_TRAP_WRONG_TABLE },
     { "prim.align_pow2", "slime_prim_align_check", "alignment", "power-of-two align and ptr % align == 0", "checked_runtime", SLIME_TRAP_ALIGNMENT },
     { "prim.disjoint_copy", "slime_prim_copy_disjoint", "disjoint", "non-overflowing half-open [base, base+len) ranges do not overlap", "checked_runtime", SLIME_TRAP_EXCLUSIVITY },
-    { "prim.provenance", "slime_prim_prov_check", "provenance", "live non-retired slot/root generation, matching alloc_id, bounds, alignment", "checked_runtime", SLIME_TRAP_GENERATION },
-    { "prim.pinning", "slime_prim_prov_revoke", "pinning", "slot and root pin_count must be zero before revoke or relocation", "checked_runtime", SLIME_TRAP_EXCLUSIVITY },
+    { "prim.provenance", "slime_prim_prov_check", "provenance", "live non-retired slot/ancestor generations, matching alloc_id, bounds, alignment", "checked_runtime", SLIME_TRAP_GENERATION },
+    { "prim.pinning", "slime_prim_prov_revoke", "pinning", "slot and descendant pin_count must be zero before revoke; revoke reclaims descendants", "checked_runtime", SLIME_TRAP_EXCLUSIVITY },
     { "prim.typed_init", "slime_prim_init_assume_read/drop", "init", "VALID state with matching type_tag; drop runs at most once", "checked_runtime", SLIME_TRAP_ASSERT },
     { "prim.atomic_order_load", "slime_prim_atomic_load_u32/u64", "atomic_ordering", "aligned pointer and RELAXED/ACQUIRE/SEQ_CST order", "checked_runtime", SLIME_TRAP_ASSERT },
     { "prim.atomic_order_store", "slime_prim_atomic_store_u32/u64", "atomic_ordering", "aligned pointer and RELAXED/RELEASE/SEQ_CST order", "checked_runtime", SLIME_TRAP_ASSERT },
     { "prim.atomic_order_cas", "slime_prim_atomic_cas_u32/u64", "atomic_ordering", "aligned pointer, valid RMW success order, load failure order <= success", "checked_runtime", SLIME_TRAP_ASSERT },
-    { "prim.dma_submit", "slime_prim_dma_submit", "dma_handoff", "CPU_OWNED -> DEVICE_SUBMITTED with live provenance/pin and release fence", "checked_runtime", SLIME_TRAP_EXCLUSIVITY },
-    { "prim.dma_complete", "slime_prim_dma_complete", "dma_handoff", "DEVICE_SUBMITTED with exact seq and bytes <= len, acquire fence", "checked_runtime", SLIME_TRAP_GENERATION },
-    { "prim.dma_cancel", "slime_prim_dma_cancel", "dma_handoff", "DEVICE_SUBMITTED with exact seq, acquire fence -> DEVICE_CANCELLED", "checked_runtime", SLIME_TRAP_GENERATION },
-    { "prim.dma_reclaim", "slime_prim_dma_reclaim", "dma_handoff", "not DEVICE_SUBMITTED; unpins provenance and SlimePin once -> RECLAIMED", "checked_runtime", SLIME_TRAP_EXCLUSIVITY },
+    { "prim.dma_submit", "slime_prim_dma_submit", "dma_handoff", "CPU_OWNED -> DEVICE_SUBMITTED atomically with live provenance/pin and release order", "checked_runtime", SLIME_TRAP_EXCLUSIVITY },
+    { "prim.dma_complete", "slime_prim_dma_complete", "dma_handoff", "DEVICE_SUBMITTED with exact seq and bytes <= len, acquire/release transition", "checked_runtime", SLIME_TRAP_GENERATION },
+    { "prim.dma_cancel", "slime_prim_dma_cancel", "dma_handoff", "DEVICE_SUBMITTED with exact seq -> DEVICE_CANCELLED atomically", "checked_runtime", SLIME_TRAP_GENERATION },
+    { "prim.dma_reclaim", "slime_prim_dma_reclaim", "dma_handoff", "not DEVICE_SUBMITTED; unpins provenance and exact submitted SlimePin once -> RECLAIMED", "checked_runtime", SLIME_TRAP_EXCLUSIVITY },
     { "prim.mmio_volatile", "slime_prim_mmio_read/write_*", "volatile", "offset + width <= len, natural alignment, volatile load/store", "checked_runtime", SLIME_TRAP_ALIGNMENT },
     { "prim.bitfield_u64", "slime_prim_bitfield_get/set_u64", "bitfield", "1 <= width <= 64, shift + width <= 64, value fits width", "checked_runtime", SLIME_TRAP_BOUNDS },
     { "prim.union_tag", "slime_prim_union_read/write", "union_tag", "active_tag matches expected_tag and len == active_len", "checked_runtime", SLIME_TRAP_INVALID_ENUM_TAG },
-    { "prim.exact_layout_header", "SlimeProvToken/SlimeUnionSlot", "exact_layout", "compile-time _Static_assert sizeof checks match ABI", "proven_static", SLIME_TRAP_ASSERT },
+    { "prim.exact_layout_header", "SlimeProvToken", "exact_layout", "compile-time _Static_assert sizeof(SlimeProvToken)==16, align==8", "proven_static", SLIME_TRAP_ASSERT },
+    { "prim.exact_layout_union_slot", "SlimeUnionSlot", "exact_layout", "compile-time _Static_assert sizeof(SlimeUnionSlot)==32, align==8", "proven_static", SLIME_TRAP_ASSERT },
     { "prim.inline_asm_barrier", "slime_prim_compiler_barrier", "inline_asm", "compiler memory clobber only; no register or stack side effects", "runtime_checked", SLIME_TRAP_ASSERT }
 };
 

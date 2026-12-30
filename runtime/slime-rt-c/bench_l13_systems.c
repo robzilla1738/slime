@@ -42,19 +42,31 @@ static uint64_t bench_alloc_plain(uint8_t *buf, size_t cap, int iters) {
     return sum;
 }
 
-static uint64_t bench_alloc_slime(SlimeBump *bump, int iters) {
+static uint64_t bench_alloc_slime(SlimeBump * __restrict bump, int iters) {
     uint64_t sum = 0;
+    uint8_t * __restrict base = bump->base;
+    size_t cap = bump->cap;
+    size_t high_water = bump->high_water;
+    size_t last_off = 0;
     for (int r = 0; r < iters; r++) {
-        bump->offset = 0;
+        size_t off = 0;
         for (int i = 0; i < 64; i++) {
-            uint8_t *p = (uint8_t *)slime_prim_bump_alloc_fast(bump, 64u, 64u);
-            if (!p) {
+            size_t start = 0;
+            size_t next = slime_prim_bump_next_offset(cap, off, 64u, 64u, &start);
+            if (next == (size_t)-1) {
                 break;
             }
-            *p = (uint8_t)(i + r);
-            sum += *p;
+            base[start] = (uint8_t)(i + r);
+            sum += base[start];
+            off = next;
         }
+        if (off > high_water) {
+            high_water = off;
+        }
+        last_off = off;
     }
+    bump->offset = last_off;
+    bump->high_water = high_water;
     return sum;
 }
 
@@ -138,7 +150,7 @@ static uint64_t bench_uart_plain(volatile uint8_t *regs, int ops) {
     return sum;
 }
 
-static uint64_t bench_uart_slime(SlimeMmioRegion *mm, int ops) {
+static uint64_t bench_uart_slime(SlimeMmioRegion mm, int ops) {
     uint64_t sum = 0;
     for (int i = 0; i < ops; i++) {
         slime_prim_mmio_write_u8_fast(mm, 0, (uint8_t)i);
@@ -167,7 +179,7 @@ int main(void) {
 
     int alloc_iters = 50000;
     uint64_t t0 = now_ns();
-    uint64_t cp = bench_alloc_plain(abuf, sizeof(abuf), alloc_iters);
+    uint64_t cp = bench_alloc_plain(abuf, bump.cap, alloc_iters);
     uint64_t t1 = now_ns();
     uint64_t cs = bench_alloc_slime(&bump, alloc_iters);
     uint64_t t2 = now_ns();
@@ -213,7 +225,7 @@ int main(void) {
     t0 = now_ns();
     cp = bench_uart_plain(regs, uops);
     t1 = now_ns();
-    cs = bench_uart_slime(&mm, uops);
+    cs = bench_uart_slime(mm, uops);
     t2 = now_ns();
     g_sink += cp + cs;
     report("serial_mmio", t1 - t0, t2 - t1, (uint64_t)uops, cp, cs);

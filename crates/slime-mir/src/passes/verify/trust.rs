@@ -10,7 +10,7 @@ fn is_valid_extern_symbol(sym: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$' || first == b'.') {
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
         return false;
     }
     chars.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.'))
@@ -98,9 +98,37 @@ pub(crate) fn verify_trust_boundaries(module: &Module, diags: &mut Vec<MirDiagno
 
         for (i, (mode, param)) in args.iter().zip(func.param_locals()).enumerate() {
             let expects_mut_ptr = ext.param_is_mut_ptr.get(i).copied().unwrap_or(false);
+            let ext_param = &ext.params[i];
             match mode {
-                ExternArgMode::Direct => {}
+                ExternArgMode::Direct => {
+                    if param.ty != *ext_param {
+                        diags.push(
+                            MirDiagnostic::error(
+                                "E_BAD_EXTERN_FN",
+                                format!(
+                                    "ExternCall arg {i} for `{}` Direct param {:?} does not match extern param {:?}",
+                                    ext.symbol, param.ty, ext_param
+                                ),
+                                func.span,
+                            )
+                            .with_func(&func.name),
+                        );
+                    }
+                }
                 ExternArgMode::Slice { mutable, elem, .. } => {
+                    if !matches!(ext_param, Type::U64) {
+                        diags.push(
+                            MirDiagnostic::error(
+                                "E_BAD_EXTERN_FN",
+                                format!(
+                                    "ExternCall arg {i} for `{}` Slice mode requires pointer-width U64 extern param, got {:?}",
+                                    ext.symbol, ext_param
+                                ),
+                                func.span,
+                            )
+                            .with_func(&func.name),
+                        );
+                    }
                     if expects_mut_ptr && !mutable {
                         diags.push(
                             MirDiagnostic::error(
@@ -175,6 +203,19 @@ pub(crate) fn verify_trust_boundaries(module: &Module, diags: &mut Vec<MirDiagno
                     }
                 }
                 ExternArgMode::ScalarRef { mutable, elem, .. } => {
+                    if !matches!(ext_param, Type::U64) {
+                        diags.push(
+                            MirDiagnostic::error(
+                                "E_BAD_EXTERN_FN",
+                                format!(
+                                    "ExternCall arg {i} for `{}` ScalarRef mode requires pointer-width U64 extern param, got {:?}",
+                                    ext.symbol, ext_param
+                                ),
+                                func.span,
+                            )
+                            .with_func(&func.name),
+                        );
+                    }
                     if expects_mut_ptr && !mutable {
                         diags.push(
                             MirDiagnostic::error(

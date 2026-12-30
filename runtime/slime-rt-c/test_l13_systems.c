@@ -140,7 +140,7 @@ static void test_external_arena_system(void) {
     CHECK(ext_arena_alloc(&a, 64, 16, &h1) == SLIME_PRIM_OK);
     CHECK(slime_arena_defer(&a.inner, arena_dtor_cb, NULL) == SLIME_ALLOC_OK);
     uint64_t val = 0xCAFE1234ULL;
-    SlimeInitSlot init_slot;
+    SlimeInitSlot init_slot = {0};
     CHECK(slime_prim_init_begin(&init_slot, h1.ptr, 8, 8, 7u) == SLIME_PRIM_OK);
     CHECK(slime_prim_init_write(&init_slot, &val, 8, 7u) == SLIME_PRIM_OK);
 
@@ -262,6 +262,29 @@ static void *spsc_consumer(void *arg) {
     return NULL;
 }
 
+typedef struct DmaRaceArgs {
+    SlimeDmaDesc *desc;
+    int           stop;
+} DmaRaceArgs;
+
+static void *dma_cpu_poller(void *arg) {
+    DmaRaceArgs *a = (DmaRaceArgs *)arg;
+    for (int i = 0; i < 2000; i++) {
+        SlimePrimStatus st = slime_prim_dma_cpu_access(a->desc, NULL);
+        CHECK(st == SLIME_PRIM_ERR_DMA_BUSY || st == SLIME_PRIM_OK);
+        if (st == SLIME_PRIM_OK) {
+            break;
+        }
+    }
+    return NULL;
+}
+
+static void *dma_device_completer(void *arg) {
+    DmaRaceArgs *a = (DmaRaceArgs *)arg;
+    (void)slime_prim_dma_complete(a->desc, NULL, 1u, 64);
+    return NULL;
+}
+
 static void test_spsc_ring_rollover_tsan_and_dma(void) {
     alignas(64) uint64_t backing[16];
     SlimeProvEntry pbuf[4];
@@ -303,7 +326,7 @@ static void test_spsc_ring_rollover_tsan_and_dma(void) {
     CHECK(cons.sum == (50000ULL * 50001ULL) / 2ULL);
 
     /* DMA submit/cancel/reclaim against ring buffer backing */
-    SlimeDmaDesc dma;
+    SlimeDmaDesc dma = {0};
     CHECK(slime_prim_dma_prepare(&dma, &ptbl, ring.prov, backing, sizeof(backing), 8, aid, SLIME_DMA_TO_DEVICE, 1u) == SLIME_PRIM_OK);
     CHECK(slime_prim_dma_submit(&dma, &ptbl, NULL) == SLIME_PRIM_OK);
     CHECK(slime_prim_dma_cpu_access(&dma, &ptbl) == SLIME_PRIM_ERR_DMA_BUSY);
@@ -311,6 +334,18 @@ static void test_spsc_ring_rollover_tsan_and_dma(void) {
     CHECK(slime_prim_dma_complete(&dma, &ptbl, 1u, 64) == SLIME_PRIM_ERR_DMA_STATE);
     CHECK(slime_prim_dma_reclaim(&dma, &ptbl, NULL) == SLIME_PRIM_OK);
     CHECK(slime_prim_prov_revoke(&ptbl, ring.prov) == SLIME_PRIM_OK);
+
+    /* Concurrent CPU access vs device completion (TSan race-free). */
+    SlimeDmaDesc race_dma = {0};
+    CHECK(slime_prim_dma_prepare(&race_dma, NULL, (SlimeProvToken){0}, backing, sizeof(backing), 8, aid, SLIME_DMA_FROM_DEVICE, 1u) == SLIME_PRIM_OK);
+    CHECK(slime_prim_dma_submit(&race_dma, NULL, NULL) == SLIME_PRIM_OK);
+    DmaRaceArgs da = { &race_dma, 0 };
+    pthread_t td1, td2;
+    CHECK(pthread_create(&td1, NULL, dma_cpu_poller, &da) == 0);
+    CHECK(pthread_create(&td2, NULL, dma_device_completer, &da) == 0);
+    CHECK(pthread_join(td1, NULL) == 0);
+    CHECK(pthread_join(td2, NULL) == 0);
+    CHECK(slime_prim_dma_reclaim(&race_dma, NULL, NULL) == SLIME_PRIM_OK);
 }
 
 /* ========== 3. 4-Level Page Table ========== */

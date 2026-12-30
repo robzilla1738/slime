@@ -62,11 +62,68 @@ fn control_valid_extern_fn_and_extern_call_verify() {
 
 #[test]
 fn rejects_malformed_extern_symbol() {
-    let (module, _eid) = base_module_with_extern("bad sym\n", false);
-    let diags = verify_module(&module).expect_err("whitespace/newline in symbol must fail");
+    for bad in ["bad sym\n", ".", ".leading_dot"] {
+        let (module, _eid) = base_module_with_extern(bad, false);
+        let diags = verify_module(&module).expect_err("invalid symbol must fail");
+        assert!(
+            diags.iter().any(|d| d.code == "E_BAD_EXTERN_FN"),
+            "expected E_BAD_EXTERN_FN for `{bad}`, got {diags:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_direct_param_mismatch_and_non_u64_extern_ptr() {
+    let mut module = Module::new("l13_direct_and_scalar");
+    let eid_direct = module.add_extern_fn(ExternFnDef {
+        id: ExternFnId(0),
+        symbol: "c_direct".to_owned(),
+        library: None,
+        params: vec![Type::I32],
+        param_is_mut_ptr: vec![false],
+        ret: Type::Unit,
+    });
+    let mut stub_direct = Function::new("__slime_extcall_direct", Type::Unit, Span::synthetic());
+    stub_direct.add_param("x", Type::F64, false, Span::synthetic());
+    stub_direct.intrinsic = Some(MirIntrinsic::ExternCall {
+        extern_id: eid_direct,
+        args: vec![ExternArgMode::Direct],
+    });
+    module.add_function(stub_direct);
+
+    let eid_bad_ptr = module.add_extern_fn(ExternFnDef {
+        id: ExternFnId(1),
+        symbol: "c_bad_ptr".to_owned(),
+        library: None,
+        params: vec![Type::F64],
+        param_is_mut_ptr: vec![false],
+        ret: Type::Unit,
+    });
+    let mut stub_slice = Function::new("__slime_extcall_slice_f64", Type::Unit, Span::synthetic());
+    stub_slice.add_param(
+        "buf",
+        Type::Slice {
+            mutable: false,
+            elem: Box::new(Type::U32),
+        },
+        false,
+        Span::synthetic(),
+    );
+    stub_slice.intrinsic = Some(MirIntrinsic::ExternCall {
+        extern_id: eid_bad_ptr,
+        args: vec![ExternArgMode::Slice {
+            mutable: false,
+            elem: Type::U32,
+            narrow_bits: Some(8),
+            signed: false,
+        }],
+    });
+    module.add_function(stub_slice);
+
+    let diags = verify_module(&module).expect_err("Direct mismatch and non-U64 Slice must fail");
     assert!(
-        diags.iter().any(|d| d.code == "E_BAD_EXTERN_FN"),
-        "expected E_BAD_EXTERN_FN, got {diags:?}"
+        diags.iter().filter(|d| d.code == "E_BAD_EXTERN_FN").count() >= 2,
+        "expected >=2 E_BAD_EXTERN_FN diagnostics, got {diags:?}"
     );
 }
 
