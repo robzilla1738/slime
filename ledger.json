@@ -507,6 +507,40 @@
     "crates/slime-lsp",
     "editors/vscode-slime/src/extension.js"
    ]
+  },
+  "V01": {
+   "agent": "v01-builder",
+   "branch": "v0.1.0/work/V01-one-meaning-many-backends",
+   "since": "2026-12-30T09:11:37Z",
+   "until": "2026-12-30T21:11:37Z",
+   "writes": [
+    "conformance/SPEC_RULES.md",
+    "conformance/TABLE.md",
+    "conformance/table.toml",
+    "conformance/verify.py",
+    "crates/slime-cli/tests/v01_op_table_parity.rs",
+    "crates/slime-cranelift/src/lib.rs",
+    "crates/slime-cranelift/src/numeric/mod.rs",
+    "crates/slime-cranelift/src/numeric/ops.rs",
+    "crates/slime-cranelift/src/ops",
+    "crates/slime-cranelift/src/session/mod.rs",
+    "crates/slime-cranelift/tests/v01_unused_extern_jit.rs",
+    "crates/slime-llvm/src/ops",
+    "crates/slime-llvm/tests/v01_backend_check.rs",
+    "crates/slime-lower/src/interop_lower.rs",
+    "crates/slime-mir/src/ops/check.rs",
+    "crates/slime-mir/src/ops/mod.rs",
+    "crates/slime-mir/src/ops/rvalues.rs",
+    "crates/slime-mir/src/ops/table.rs",
+    "crates/slime-mir/src/ops/table_defs.rs",
+    "crates/slime-mir/src/passes/verify/rvalues.rs",
+    "crates/slime-mir/tests/v01_op_table.rs",
+    "crates/slime-vm/src/lib.rs",
+    "crates/slime-vm/src/numeric/mod.rs",
+    "crates/slime-vm/src/numeric/ops.rs",
+    "crates/slime-vm/src/ops",
+    "docs/v0.1.0/evidence/orders/V01/README.md"
+   ]
   }
  },
  "held": {},
