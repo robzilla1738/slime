@@ -666,6 +666,22 @@
     "docs/v0.1.0/evidence/orders/V03",
     "std/simd.slime"
    ]
+  },
+  "Z01": {
+   "agent": "z01-builder",
+   "branch": "v0.1.0/work/Z01-turn-rust-code-into-slime-code",
+   "commit": "86186111d061316d81636f2c55392431fe8cd88e",
+   "evidence": "docs/v0.1.0/evidence/orders/Z01/README.md",
+   "returned": "Round 1 returned with 14/16 blind adversarial tests failing (incl. verified silent runtime corruption, runtime trap, E0406 on &mut calls, trust-boundary gaps, and inflated comment/license metrics): (1) emit_expr.rs:226 drops &mut at call sites causing E0406; (2) emit_expr.rs:111-118 inlines unsafe block dropping scope (Rust y=10 vs Slime y=20); (3) emit_expr.rs:607-627 maps 300u32 as u8 to .to_u8() (IntegerOverflow trap vs Rust 44) and x/-1.5f64 as i32 to .to_i32() instead of .trunc_i32(); (4) emit_expr.rs:208-216,1051-1060 emits !x on u32 and ~(a&b) on bool cleanly; (5) emit_expr.rs:640 maps eprint! to eprintln, :583-584 maps &[u8].to_owned()->.to_string() and strips .cloned()/.copied(), :348-358 drops labeled-block 'blk:, :849 emits raw char control bytes; (6) emit_item.rs:627-643 #[test] skips unsafe fn obligation and swallows ->Result Err return, #[cfg] emits duplicate fn os_val cleanly; (7) emit_item.rs:106-114 & safety.rs:163-173 drop extern static mut, safety.rs misses ptr::write/copy_nonoverlapping and non-ptr-named a.add/a.read; (8) macros.rs skips Stmt::Macro, uses flat crate-wide MacroTable, drops {:08x} padding and duplicates {0}-{0} side effects cleanly; (9) lifetimes.rs:117-125 drops from clause on tuple-destructured params, emit_item.rs omits view on borrowed enum, emits broken non-generic impl Gen2 for #[derive(Default)], and substring-blocks derives on Archive/Toolbox; (10) comments.rs:193-204 emitted() counts dropped //! and /// docs (reports 3/3 100% with 0/2 docs present, invalidating README 100% claims); (11) lib.rs:536-539 fabricates MIT OR Apache-2.0 and 0.0.10 on workspace=true (misses .workspace=true) and clean_prod_pct returns 100.00% on parse_errors=1/prod=0; (12) verify.rs:146-196 ignores stderr mismatch and checks only iter 0.",
+   "since": "2026-12-30T14:59:51Z",
+   "submitted": "2026-12-30T15:21:58Z",
+   "until": "2026-12-31T03:26:31Z",
+   "writes": [
+    "Cargo.lock",
+    "Cargo.toml",
+    "crates/slime-migrate",
+    "docs/v0.1.0/evidence/orders/Z01"
+   ]
   }
  },
  "held": {},
@@ -877,20 +893,6 @@
     "crates/slime-hir/src/relower.rs",
     "crates/slime-syntax/src/incremental.rs",
     "docs/v0.1.0/evidence/orders/V05"
-   ]
-  },
-  "Z01": {
-   "agent": "z01-builder",
-   "branch": "v0.1.0/work/Z01-turn-rust-code-into-slime-code",
-   "commit": "86186111d061316d81636f2c55392431fe8cd88e",
-   "evidence": "docs/v0.1.0/evidence/orders/Z01/README.md",
-   "since": "2026-12-30T14:59:51Z",
-   "submitted": "2026-12-30T15:21:58Z",
-   "writes": [
-    "Cargo.lock",
-    "Cargo.toml",
-    "crates/slime-migrate",
-    "docs/v0.1.0/evidence/orders/Z01"
    ]
   }
  }
