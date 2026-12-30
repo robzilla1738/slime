@@ -859,7 +859,11 @@ dependencies = [
 name = "slime-debug"
 version = "0.0.10"
 dependencies = [
+ "slime-diagnostics",
+ "slime-gpu",
+ "slime-mir",
  "slime-replay",
+ "slime-vm",
 ]
 
 [[package]]

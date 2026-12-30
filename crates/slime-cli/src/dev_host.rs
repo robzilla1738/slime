@@ -176,6 +176,63 @@ impl DevHost {
         outcome
     }
 
+    /// Migrates state atomically using an explicit validator/migrator callback,
+    /// leaving the active generation and snapshot intact on any failure.
+    #[cfg(test)]
+    pub(crate) fn apply_source_reload_validated<V>(
+        &mut self,
+        new_source: &str,
+        hash: u64,
+        pipeline_count: u32,
+        validate: V,
+    ) -> ReloadOutcome
+    where
+        V: FnOnce(&AppSnapshot, &StateSchema) -> Result<(), AppError>,
+    {
+        let to_gen = self.next_gen;
+        self.next_gen += 1;
+        let new_schema = match extract_state_schema(new_source, to_gen) {
+            Ok(s) => s,
+            Err(e) => {
+                self.record_trace_event("rollback", &e.to_string());
+                return ReloadOutcome::RolledBack {
+                    kept_gen: self.coordinator.schema.generation,
+                    attempted_gen: to_gen,
+                    duration_us: 0,
+                    reason: e.to_string(),
+                };
+            }
+        };
+        let outcome = self.coordinator.apply_reload(
+            new_schema,
+            hash,
+            &mut self.session_log,
+            |_h| Ok(pipeline_count),
+            validate,
+        );
+        match &outcome {
+            ReloadOutcome::Committed {
+                from_gen,
+                to_gen,
+                duration_us,
+                state_bytes,
+            } => self.record_trace_event(
+                "commit",
+                &format!("gen={from_gen}->{to_gen},us={duration_us},bytes={state_bytes}"),
+            ),
+            ReloadOutcome::RolledBack {
+                kept_gen,
+                attempted_gen,
+                reason,
+                ..
+            } => self.record_trace_event(
+                "rollback",
+                &format!("kept={kept_gen},attempted={attempted_gen},reason={reason}"),
+            ),
+        }
+        outcome
+    }
+
     fn record_trace_event(&mut self, method: &str, outcome: &str) {
         self.step += 1;
         self.debug_trace.ops.push(TraceOp::Cap(CapEvent {
@@ -258,7 +315,19 @@ mod tests {
             ReloadOutcome::RolledBack { kept_gen, .. } => assert_eq!(kept_gen, gen_before),
             other => panic!("expected Vec element rollback, got {other:?}"),
         }
-        assert_eq!(host.debug_trace.ops.len(), 52);
+        // Explicit validator rejection must also roll back and preserve active generation/state.
+        let ok_shape = "struct AppState { tick: i64, world: Vec<u8> }\n";
+        match host.apply_source_reload_validated(
+            ok_shape,
+            source_hash(ok_shape.as_bytes()),
+            1,
+            |_snap, _schema| Err(AppError::new("migrate", "invariant rejected")),
+        ) {
+            ReloadOutcome::RolledBack { kept_gen, .. } => assert_eq!(kept_gen, gen_before),
+            other => panic!("expected validator rollback, got {other:?}"),
+        }
+        assert_eq!(host.coordinator.schema.generation, gen_before);
+        assert_eq!(host.debug_trace.ops.len(), 53);
         assert!(!host.debug_trace.checkpoints.is_empty());
     }
 }

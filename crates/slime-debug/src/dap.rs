@@ -1,13 +1,14 @@
 //! Content-Length framed Debug Adapter Protocol (`slime dap`) with `stepBack`,
 //! `reverseContinue`, and backward data write watchpoints.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
 
 use crate::checkpoint::{hex_bytes, ReplayCursor, SessionTrace, TraceOp};
 use crate::json::{parse_json, push_json_str, read_framed, write_framed, JsonValue};
 use crate::provenance::{find_last_write, WatchRange};
+use crate::values::{leaf, DapVar, VarArena};
 
 /// Stateful DAP server session over a recorded [`SessionTrace`].
 pub struct DapSession<'a> {
@@ -15,6 +16,9 @@ pub struct DapSession<'a> {
     cursor: ReplayCursor<'a>,
     line_breakpoints: BTreeSet<(String, u32)>,
     data_breakpoints: Vec<WatchRange>,
+    frame_map: BTreeMap<u64, (u32, usize)>,
+    next_frame_id: u64,
+    var_arena: VarArena,
     seq: u64,
     terminated: bool,
 }
@@ -27,6 +31,9 @@ impl<'a> DapSession<'a> {
             cursor: ReplayCursor::new(session),
             line_breakpoints: BTreeSet::new(),
             data_breakpoints: Vec::new(),
+            frame_map: BTreeMap::new(),
+            next_frame_id: 1,
+            var_arena: VarArena::new(),
             seq: 1,
             terminated: false,
         }
@@ -64,11 +71,11 @@ impl<'a> DapSession<'a> {
                 out.push(self.response_ok(
                     req_seq,
                     cmd,
-                    "{\"supportsConfigurationDoneRequest\":true,\"supportsStepBack\":true,\"supportsDataBreakpoints\":true}",
+                    "{\"supportsConfigurationDoneRequest\":true,\"supportsStepBack\":true,\"supportsDataBreakpoints\":true,\"supportsExceptionInfoRequest\":true,\"supportsEvaluateForHovers\":true}",
                 ));
                 out.push(self.event("initialized", "{}"));
             }
-            "launch" | "configurationDone" => {
+            "launch" | "attach" | "configurationDone" => {
                 out.push(self.response_ok(req_seq, cmd, "{}"));
             }
             "threads" => {
@@ -77,7 +84,12 @@ impl<'a> DapSession<'a> {
                     if i > 0 {
                         body.push(',');
                     }
-                    let _ = write!(body, "{{\"id\":{tid},\"name\":\"task-{tid}\"}}");
+                    let state = self
+                        .cursor
+                        .tasks()
+                        .get(&tid)
+                        .map_or("idle", |tf| if tf.call_stack.is_empty() { "idle" } else { "active" });
+                    let _ = write!(body, "{{\"id\":{tid},\"name\":\"task-{tid} ({state})\"}}");
                 }
                 body.push_str("]}");
                 out.push(self.response_ok(req_seq, cmd, &body));
@@ -143,27 +155,40 @@ impl<'a> DapSession<'a> {
                 out.push(self.response_ok(req_seq, cmd, &body));
             }
             "continue" => {
+                self.reset_stop_handles();
                 let (reason, tid) = self.run_forward_until_stop();
                 out.push(self.response_ok(req_seq, cmd, "{\"allThreadsContinued\":true}"));
                 out.push(self.stopped_event(reason, tid));
             }
-            "next" | "stepIn" | "stepOut" => {
-                let tid = self
-                    .cursor
-                    .step_forward()
-                    .map_or(1, TraceOp::task_id);
+            "next" => {
+                self.reset_stop_handles();
+                let (reason, tid) = self.step_over();
                 out.push(self.response_ok(req_seq, cmd, "{}"));
-                out.push(self.stopped_event("step", tid));
+                out.push(self.stopped_event(reason, tid));
+            }
+            "stepIn" => {
+                self.reset_stop_handles();
+                let (reason, tid) = match self.cursor.step_forward() {
+                    Some(op) => ("step", op.task_id()),
+                    None => ("exit", self.cursor.current_op().map_or(1, TraceOp::task_id)),
+                };
+                out.push(self.response_ok(req_seq, cmd, "{}"));
+                out.push(self.stopped_event(reason, tid));
+            }
+            "stepOut" => {
+                self.reset_stop_handles();
+                let (reason, tid) = self.step_out();
+                out.push(self.response_ok(req_seq, cmd, "{}"));
+                out.push(self.stopped_event(reason, tid));
             }
             "stepBack" => {
-                let tid = self
-                    .cursor
-                    .step_back()
-                    .map_or(1, TraceOp::task_id);
+                self.reset_stop_handles();
+                let tid = self.cursor.step_back().map_or(1, TraceOp::task_id);
                 out.push(self.response_ok(req_seq, cmd, "{}"));
                 out.push(self.stopped_event("step", tid));
             }
             "reverseContinue" => {
+                self.reset_stop_handles();
                 let (reason, tid) = self.run_reverse_until_stop();
                 out.push(self.response_ok(req_seq, cmd, "{}"));
                 out.push(self.stopped_event(reason, tid));
@@ -173,7 +198,14 @@ impl<'a> DapSession<'a> {
                     .and_then(|a| a.get("threadId"))
                     .and_then(JsonValue::as_u64)
                     .unwrap_or(1) as u32;
-                let mut body = String::from("{\"stackFrames\":[");
+                let start = args
+                    .and_then(|a| a.get("startFrame"))
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0) as usize;
+                let levels = args
+                    .and_then(|a| a.get("levels"))
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0) as usize;
                 let frames = self
                     .cursor
                     .tasks()
@@ -181,11 +213,20 @@ impl<'a> DapSession<'a> {
                     .map(|tf| tf.call_stack.as_slice())
                     .unwrap_or(&[]);
                 let total = frames.len();
-                for (i, loc) in frames.iter().enumerate() {
-                    if i > 0 {
+                let end = if levels == 0 {
+                    total
+                } else {
+                    start.saturating_add(levels).min(total)
+                };
+                let mut body = String::from("{\"stackFrames\":[");
+                for (emitted, (i, loc)) in frames.iter().enumerate().skip(start).take(end.saturating_sub(start)).enumerate() {
+                    if emitted > 0 {
                         body.push(',');
                     }
-                    let _ = write!(body, "{{\"id\":{},\"name\":", ((tid as u64) + 1) * 1000 + i as u64);
+                    let fid = self.next_frame_id;
+                    self.next_frame_id += 1;
+                    self.frame_map.insert(fid, (tid, i));
+                    let _ = write!(body, "{{\"id\":{fid},\"name\":");
                     push_json_str(&mut body, &loc.func);
                     body.push_str(",\"source\":{\"path\":");
                     push_json_str(&mut body, &loc.file);
@@ -198,50 +239,113 @@ impl<'a> DapSession<'a> {
                 let fid = args
                     .and_then(|a| a.get("frameId"))
                     .and_then(JsonValue::as_u64)
-                    .unwrap_or(1000);
-                let tid = (fid / 1000).saturating_sub(1);
-                let body = format!(
-                    "{{\"scopes\":[{{\"name\":\"Locals\",\"variablesReference\":{tid},\"expensive\":false}}]}}"
+                    .unwrap_or(0);
+                let tid = self.frame_map.get(&fid).map_or(1, |(t, _)| *t);
+                let mut locals = Vec::new();
+                if let Some(tf) = self.cursor.tasks().get(&tid) {
+                    for (k, v) in &tf.locals {
+                        locals.push(leaf(k.clone(), v.clone(), "bytes"));
+                    }
+                }
+                let locals_ref = self.var_arena.alloc(locals);
+                let mut body = format!(
+                    "{{\"scopes\":[{{\"name\":\"Locals\",\"variablesReference\":{locals_ref},\"expensive\":false}}"
                 );
+                if !self.data_breakpoints.is_empty() {
+                    let watches: Vec<DapVar> = self
+                        .data_breakpoints
+                        .iter()
+                        .filter(|w| w.len > 0)
+                        .map(|w| {
+                            let name = w.field_path.as_deref().unwrap_or("watch");
+                            let val = format!(
+                                "0x{}",
+                                hex_bytes(&self.cursor.mem().read_bytes(w.addr, w.len))
+                            );
+                            leaf(name, val, "bytes")
+                        })
+                        .collect();
+                    let watch_ref = self.var_arena.alloc(watches);
+                    let _ = write!(
+                        body,
+                        ",{{\"name\":\"Watchpoints\",\"variablesReference\":{watch_ref},\"expensive\":false}}"
+                    );
+                }
+                body.push_str("]}");
                 out.push(self.response_ok(req_seq, cmd, &body));
             }
             "variables" => {
                 let vref = args
                     .and_then(|a| a.get("variablesReference"))
                     .and_then(JsonValue::as_u64)
-                    .unwrap_or(1) as u32;
+                    .unwrap_or(0);
+                let start = args
+                    .and_then(|a| a.get("start"))
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0) as usize;
+                let count = args
+                    .and_then(|a| a.get("count"))
+                    .and_then(JsonValue::as_u64)
+                    .map(|n| n as usize);
+                let items = self.var_arena.get(vref);
+                let slice = match count {
+                    Some(n) => items.get(start..start.saturating_add(n).min(items.len())).unwrap_or(&[]),
+                    None => items.get(start..).unwrap_or(&[]),
+                };
                 let mut body = String::from("{\"variables\":[");
-                let mut first = true;
-                if let Some(tf) = self.cursor.tasks().get(&vref) {
-                    for (k, v) in &tf.locals {
-                        if !first {
-                            body.push(',');
-                        }
-                        first = false;
-                        body.push_str("{\"name\":");
-                        push_json_str(&mut body, k);
-                        body.push_str(",\"value\":");
-                        push_json_str(&mut body, v);
-                        body.push_str(",\"variablesReference\":0}");
+                for (i, var) in slice.iter().enumerate() {
+                    if i > 0 {
+                        body.push(',');
                     }
-                }
-                for w in &self.data_breakpoints {
-                    if w.len > 0 {
-                        if !first {
-                            body.push(',');
-                        }
-                        first = false;
-                        let name = w.field_path.as_deref().unwrap_or("watch");
-                        let val = format!("0x{}", hex_bytes(&self.cursor.mem().read_bytes(w.addr, w.len)));
-                        body.push_str("{\"name\":");
-                        push_json_str(&mut body, name);
-                        body.push_str(",\"value\":");
-                        push_json_str(&mut body, &val);
-                        body.push_str(",\"variablesReference\":0}");
-                    }
+                    push_dap_var(&mut body, var);
                 }
                 body.push_str("]}");
                 out.push(self.response_ok(req_seq, cmd, &body));
+            }
+            "exceptionInfo" => {
+                if let Some(trap) = self.cursor.last_trap() {
+                    let mut body = String::from("{\"exceptionId\":");
+                    push_json_str(&mut body, trap.kind.as_str());
+                    body.push_str(",\"description\":");
+                    push_json_str(&mut body, &trap.message);
+                    body.push_str(",\"breakMode\":\"always\"}");
+                    out.push(self.response_ok(req_seq, cmd, &body));
+                } else {
+                    out.push(self.response_ok(
+                        req_seq,
+                        cmd,
+                        "{\"exceptionId\":\"none\",\"description\":\"no active trap\",\"breakMode\":\"never\"}",
+                    ));
+                }
+            }
+            "evaluate" => {
+                let expr = args
+                    .and_then(|a| a.get("expression"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let fid = args.and_then(|a| a.get("frameId")).and_then(JsonValue::as_u64);
+                let target_tid = match fid {
+                    Some(id) => self.frame_map.get(&id).map(|&(t, _)| t),
+                    None => self.cursor.current_op().map(TraceOp::task_id),
+                };
+                let found = target_tid.and_then(|tid| {
+                    self.cursor.tasks().get(&tid).and_then(|tf| {
+                        tf.locals.iter().find(|(k, _)| k == expr).map(|(_, v)| v.clone())
+                    })
+                });
+                if let Some(val) = found {
+                    let mut body = String::from("{\"result\":");
+                    push_json_str(&mut body, &val);
+                    body.push_str(",\"variablesReference\":0}");
+                    out.push(self.response_ok(req_seq, cmd, &body));
+                } else {
+                    out.push(self.response_err(
+                        req_seq,
+                        cmd,
+                        &format!("`{expr}` not found in frame locals (use --live for live evaluation)"),
+                    ));
+                }
             }
             "disconnect" => {
                 self.terminated = true;
@@ -255,8 +359,68 @@ impl<'a> DapSession<'a> {
         Ok(out)
     }
 
-    fn run_forward_until_stop(&mut self) -> (&'static str, u32) {
+    fn reset_stop_handles(&mut self) {
+        self.frame_map.clear();
+        self.var_arena.clear();
+    }
+
+    fn current_depth(&self, tid: u32) -> usize {
+        self.cursor
+            .tasks()
+            .get(&tid)
+            .map_or(0, |tf| tf.call_stack.len())
+    }
+
+    fn step_over(&mut self) -> (&'static str, u32) {
+        let Some(cur_tid) = self.cursor.current_op().map(TraceOp::task_id) else {
+            return match self.cursor.step_forward() {
+                Some(op) => ("step", op.task_id()),
+                None => ("exit", 1),
+            };
+        };
+        let start_depth = self.current_depth(cur_tid);
         while let Some(op) = self.cursor.step_forward() {
+            let tid = op.task_id();
+            if matches!(op, TraceOp::Trap(_)) {
+                return ("exception", tid);
+            }
+            if tid == cur_tid && self.current_depth(tid) <= start_depth {
+                return ("step", tid);
+            }
+        }
+        ("exit", cur_tid)
+    }
+
+    fn step_out(&mut self) -> (&'static str, u32) {
+        let Some(cur_tid) = self.cursor.current_op().map(TraceOp::task_id) else {
+            return match self.cursor.step_forward() {
+                Some(op) => ("step", op.task_id()),
+                None => ("exit", 1),
+            };
+        };
+        let start_depth = self.current_depth(cur_tid);
+        if start_depth <= 1 {
+            return match self.cursor.step_forward() {
+                Some(op) => ("step", op.task_id()),
+                None => ("exit", cur_tid),
+            };
+        }
+        while let Some(op) = self.cursor.step_forward() {
+            let tid = op.task_id();
+            if matches!(op, TraceOp::Trap(_)) {
+                return ("exception", tid);
+            }
+            if tid == cur_tid && self.current_depth(tid) < start_depth {
+                return ("step", tid);
+            }
+        }
+        ("exit", cur_tid)
+    }
+
+    fn run_forward_until_stop(&mut self) -> (&'static str, u32) {
+        let mut last_tid = self.cursor.current_op().map_or(1, TraceOp::task_id);
+        while let Some(op) = self.cursor.step_forward() {
+            last_tid = op.task_id();
             if let TraceOp::Trap(t) = op {
                 return ("exception", t.task_id);
             }
@@ -275,7 +439,7 @@ impl<'a> DapSession<'a> {
                 }
             }
         }
-        ("entry", 1)
+        ("exit", last_tid)
     }
 
     fn run_reverse_until_stop(&mut self) -> (&'static str, u32) {
@@ -365,6 +529,23 @@ impl<'a> DapSession<'a> {
         );
         self.event("stopped", &body)
     }
+}
+
+fn push_dap_var(out: &mut String, v: &DapVar) {
+    out.push_str("{\"name\":");
+    push_json_str(out, &v.name);
+    out.push_str(",\"value\":");
+    push_json_str(out, &v.value);
+    out.push_str(",\"type\":");
+    push_json_str(out, &v.type_name);
+    let _ = write!(out, ",\"variablesReference\":{}", v.variables_reference);
+    if let Some(n) = v.indexed_variables {
+        let _ = write!(out, ",\"indexedVariables\":{n}");
+    }
+    if let Some(n) = v.named_variables {
+        let _ = write!(out, ",\"namedVariables\":{n}");
+    }
+    out.push('}');
 }
 
 fn parse_watch_id(data_id: &str) -> WatchRange {

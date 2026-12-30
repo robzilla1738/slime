@@ -332,3 +332,356 @@ pub fn package_sources(
     }
     mapped
 }
+
+/// Extract an honest variable visibility report from an ELF64 or Mach-O 64-bit
+/// DWARF debug image/sidecar using `gimli` (zero extra dependencies).
+pub fn inspect_dwarf_variables(
+    binary_or_sidecar: &Path,
+    profile: &str,
+    is_optimized: bool,
+) -> Result<slime_debug::VisibilityReport, String> {
+    let target = resolve_dwarf_object(binary_or_sidecar);
+    let data = fs::read(&target).map_err(|e| format!("read {}: {e}", target.display()))?;
+    let sections = extract_dwarf_sections(&data)?;
+    let get = |name: &str| sections.get(name).map(Vec::as_slice).unwrap_or(&[]);
+
+    let dwarf = gimli::Dwarf::load(|id| -> Result<EndianSlice<'_, LittleEndian>, gimli::Error> {
+        let slice = match id {
+            gimli::SectionId::DebugAbbrev => get(".debug_abbrev"),
+            gimli::SectionId::DebugAddr => get(".debug_addr"),
+            gimli::SectionId::DebugAranges => get(".debug_aranges"),
+            gimli::SectionId::DebugInfo => get(".debug_info"),
+            gimli::SectionId::DebugLine => get(".debug_line"),
+            gimli::SectionId::DebugLineStr => get(".debug_line_str"),
+            gimli::SectionId::DebugLoc => get(".debug_loc"),
+            gimli::SectionId::DebugLocLists => get(".debug_loclists"),
+            gimli::SectionId::DebugRanges => get(".debug_ranges"),
+            gimli::SectionId::DebugRngLists => get(".debug_rnglists"),
+            gimli::SectionId::DebugStr => get(".debug_str"),
+            gimli::SectionId::DebugStrOffsets => get(".debug_str_offsets"),
+            gimli::SectionId::DebugTypes => get(".debug_types"),
+            _ => &[],
+        };
+        Ok(EndianSlice::new(slice, LittleEndian))
+    })
+    .map_err(|e| format!("load DWARF {}: {e}", target.display()))?;
+
+    let mut records = Vec::new();
+    let mut units = dwarf.units();
+    while let Some(header) = units.next().map_err(|e| format!("DWARF unit: {e}"))? {
+        let unit = dwarf.unit(header).map_err(|e| format!("DWARF unit body: {e}"))?;
+        let mut tree = unit.entries_tree(None).map_err(|e| format!("DWARF tree: {e}"))?;
+        if let Ok(root) = tree.root() {
+            // Skip foreign C shim / runtime compile units (e.g., clang-compiled `nt.shim.c`).
+            let producer = dwarf_entry_string(&dwarf, &unit, root.entry(), gimli::DW_AT_producer);
+            if matches!(producer.as_deref(), Some(p) if !p.starts_with("Slime")) {
+                continue;
+            }
+            walk_dwarf_tree(&dwarf, &unit, root, None, false, &mut records);
+        }
+    }
+    Ok(slime_debug::report_from_dwarf(profile, is_optimized, &records))
+}
+
+fn dwarf_entry_string(
+    dwarf: &gimli::Dwarf<EndianSlice<'_, LittleEndian>>,
+    unit: &gimli::Unit<EndianSlice<'_, LittleEndian>>,
+    entry: &gimli::DebuggingInformationEntry<EndianSlice<'_, LittleEndian>>,
+    attr: gimli::DwAt,
+) -> Option<String> {
+    if let Some(val) = entry.attr_value(attr) {
+        if let Ok(s) = dwarf.attr_string(unit, val) {
+            return Some(s.to_string_lossy().into_owned());
+        }
+    }
+    if let Some(AttributeValue::UnitRef(off)) = entry.attr_value(gimli::DW_AT_abstract_origin) {
+        if let Ok(origin) = unit.entry(off) {
+            if let Some(val) = origin.attr_value(attr) {
+                if let Ok(s) = dwarf.attr_string(unit, val) {
+                    return Some(s.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn dwarf_entry_decl_line(
+    unit: &gimli::Unit<EndianSlice<'_, LittleEndian>>,
+    entry: &gimli::DebuggingInformationEntry<EndianSlice<'_, LittleEndian>>,
+) -> u32 {
+    if let Some(v) = entry.attr_value(gimli::DW_AT_decl_line).and_then(|v| v.udata_value()) {
+        return v as u32;
+    }
+    if let Some(AttributeValue::UnitRef(off)) = entry.attr_value(gimli::DW_AT_abstract_origin) {
+        if let Ok(origin) = unit.entry(off) {
+            if let Some(v) = origin.attr_value(gimli::DW_AT_decl_line).and_then(|v| v.udata_value()) {
+                return v as u32;
+            }
+        }
+    }
+    0
+}
+
+fn is_runtime_helper_name(name: &str) -> bool {
+    name.starts_with("__slime_")
+}
+
+fn walk_dwarf_tree(
+    dwarf: &gimli::Dwarf<EndianSlice<'_, LittleEndian>>,
+    unit: &gimli::Unit<EndianSlice<'_, LittleEndian>>,
+    node: gimli::EntriesTreeNode<'_, '_, EndianSlice<'_, LittleEndian>>,
+    current_fn: Option<&str>,
+    skip_runtime: bool,
+    records: &mut Vec<slime_debug::DwarfVarRecord>,
+) {
+    let entry = node.entry();
+    let tag = entry.tag();
+    let next_fn_owned: Option<String>;
+    let mut next_fn = current_fn;
+    let mut next_skip = skip_runtime;
+
+    match tag {
+        gimli::DW_TAG_subprogram | gimli::DW_TAG_inlined_subroutine => {
+            let linkage = dwarf_entry_string(dwarf, unit, entry, gimli::DW_AT_linkage_name);
+            let name = dwarf_entry_string(dwarf, unit, entry, gimli::DW_AT_name);
+            let is_rt = linkage.as_deref().is_some_and(is_runtime_helper_name)
+                || name.as_deref().is_some_and(is_runtime_helper_name);
+            let preferred = linkage
+                .as_deref()
+                .filter(|l| l.starts_with("__pkg_"))
+                .map(str::to_owned)
+                .or(name.clone())
+                .or(linkage.clone());
+            // Abstract inline subprograms carry no runtime locations; their variables
+            // appear under concrete DW_TAG_inlined_subroutine DIEs via DW_AT_abstract_origin.
+            let is_abstract_inline = tag == gimli::DW_TAG_subprogram
+                && entry.attr_value(gimli::DW_AT_inline).is_some()
+                && entry.attr_value(gimli::DW_AT_low_pc).is_none()
+                && entry.attr_value(gimli::DW_AT_ranges).is_none();
+            if is_rt || is_abstract_inline {
+                next_skip = true;
+                next_fn_owned = preferred;
+                next_fn = next_fn_owned.as_deref();
+            } else if tag == gimli::DW_TAG_subprogram {
+                next_skip = false;
+                next_fn_owned = preferred;
+                next_fn = next_fn_owned.as_deref();
+            } else {
+                // Inlined subroutine: attribute child vars to the inlined callee when named.
+                next_skip = false;
+                if let Some(n) = preferred {
+                    next_fn_owned = Some(n);
+                    next_fn = next_fn_owned.as_deref();
+                }
+            }
+        }
+        gimli::DW_TAG_variable | gimli::DW_TAG_formal_parameter if !skip_runtime => {
+            if let Some(var_name) = dwarf_entry_string(dwarf, unit, entry, gimli::DW_AT_name) {
+                let is_param = tag == gimli::DW_TAG_formal_parameter;
+                let decl_line = dwarf_entry_decl_line(unit, entry);
+                let location_kind = classify_dwarf_location(dwarf, unit, entry);
+                let func_name = current_fn.unwrap_or("").to_owned();
+                if !is_runtime_helper_name(&func_name) && !is_runtime_helper_name(&var_name) {
+                    records.push(slime_debug::DwarfVarRecord {
+                        func_name,
+                        var_name,
+                        decl_line,
+                        is_param,
+                        location_kind,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut children = node.children();
+    while let Ok(Some(child)) = children.next() {
+        walk_dwarf_tree(dwarf, unit, child, next_fn, next_skip, records);
+    }
+}
+
+fn classify_dwarf_expr(bytes: &[u8], tag: &str) -> slime_debug::DwarfLocationKind {
+    if bytes.is_empty() {
+        return slime_debug::DwarfLocationKind::Missing;
+    }
+    let op = bytes[0];
+    if (0x50..=0x6f).contains(&op) {
+        return slime_debug::DwarfLocationKind::Register(format!("reg{}", op - 0x50));
+    }
+    if op == 0x91 {
+        return slime_debug::DwarfLocationKind::StackSlot(format!("fbreg({tag})"));
+    }
+    slime_debug::DwarfLocationKind::LiveExpr(format!("{tag}({}B)", bytes.len()))
+}
+
+fn classify_dwarf_location(
+    dwarf: &gimli::Dwarf<EndianSlice<'_, LittleEndian>>,
+    unit: &gimli::Unit<EndianSlice<'_, LittleEndian>>,
+    entry: &gimli::DebuggingInformationEntry<EndianSlice<'_, LittleEndian>>,
+) -> slime_debug::DwarfLocationKind {
+    if let Some(cv) = entry.attr_value(gimli::DW_AT_const_value) {
+        let s = match cv {
+            AttributeValue::Data1(v) => v.to_string(),
+            AttributeValue::Data2(v) => v.to_string(),
+            AttributeValue::Data4(v) => v.to_string(),
+            AttributeValue::Data8(v) => v.to_string(),
+            AttributeValue::Sdata(v) => v.to_string(),
+            AttributeValue::Udata(v) => v.to_string(),
+            other => format!("{other:?}"),
+        };
+        return slime_debug::DwarfLocationKind::ConstValue(s);
+    }
+    if let Some(loc) = entry.attr_value(gimli::DW_AT_location) {
+        match loc {
+            AttributeValue::Exprloc(expr) => {
+                return classify_dwarf_expr(expr.0.slice(), "exprloc");
+            }
+            AttributeValue::LocationListsRef(offset) => {
+                if let Ok(mut iter) = dwarf.locations(unit, offset) {
+                    while let Ok(Some(item)) = iter.next() {
+                        let k = classify_dwarf_expr(item.data.0.slice(), "loclist");
+                        if k != slime_debug::DwarfLocationKind::Missing {
+                            return k;
+                        }
+                    }
+                }
+                return slime_debug::DwarfLocationKind::Missing;
+            }
+            AttributeValue::DebugLocListsIndex(idx) => {
+                if let Ok(offset) = dwarf.locations_offset(unit, idx) {
+                    if let Ok(mut iter) = dwarf.locations(unit, offset) {
+                        while let Ok(Some(item)) = iter.next() {
+                            let k = classify_dwarf_expr(item.data.0.slice(), "loclistx");
+                            if k != slime_debug::DwarfLocationKind::Missing {
+                                return k;
+                            }
+                        }
+                    }
+                }
+                return slime_debug::DwarfLocationKind::Missing;
+            }
+            _ => return slime_debug::DwarfLocationKind::LiveExpr("dwarf-loc".to_owned()),
+        }
+    }
+    slime_debug::DwarfLocationKind::Missing
+}
+
+fn resolve_dwarf_object(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        let dwarf_dir = path.join("Contents/Resources/DWARF");
+        if let Ok(mut entries) = fs::read_dir(dwarf_dir) {
+            if let Some(Ok(first)) = entries.next() {
+                return first.path();
+            }
+        }
+    }
+    path.to_owned()
+}
+
+fn extract_dwarf_sections(data: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    if data.starts_with(b"\x7fELF") {
+        return parse_elf64_dwarf_sections(data);
+    }
+    if data.len() >= 4 && &data[..4] == b"\xcf\xfa\xed\xfe" {
+        return parse_macho64_dwarf_sections(data);
+    }
+    Err("unsupported object format for DWARF inspection (expected ELF64 or Mach-O 64-bit LE)".to_owned())
+}
+
+fn rd_u16(b: &[u8], off: usize) -> Option<u16> {
+    let s = b.get(off..off + 2)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn rd_u32(b: &[u8], off: usize) -> Option<u32> {
+    let s = b.get(off..off + 4)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn rd_u64(b: &[u8], off: usize) -> Option<u64> {
+    let s = b.get(off..off + 8)?;
+    Some(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
+fn parse_elf64_dwarf_sections(data: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    if data.len() < 64 || data[4] != 2 || data[5] != 1 {
+        return Err("expected little-endian ELF64".to_owned());
+    }
+    let e_shoff = rd_u64(data, 40).ok_or("short ELF header")? as usize;
+    let e_shentsize = rd_u16(data, 58).ok_or("short ELF header")? as usize;
+    let e_shnum = rd_u16(data, 60).ok_or("short ELF header")? as usize;
+    let e_shstrndx = rd_u16(data, 62).ok_or("short ELF header")? as usize;
+    if e_shentsize < 64 || e_shstrndx >= e_shnum {
+        return Err("invalid ELF section header table".to_owned());
+    }
+    let shstr_hdr = e_shoff
+        .checked_add(e_shstrndx * e_shentsize)
+        .ok_or("ELF section offset overflow")?;
+    let shstr_off = rd_u64(data, shstr_hdr + 24).ok_or("bad shstrtab offset")? as usize;
+    let shstr_sz = rd_u64(data, shstr_hdr + 32).ok_or("bad shstrtab size")? as usize;
+    let shstr = data
+        .get(shstr_off..shstr_off.saturating_add(shstr_sz))
+        .ok_or("truncated ELF shstrtab")?;
+    let mut out = BTreeMap::new();
+    for i in 0..e_shnum {
+        let hdr = e_shoff.checked_add(i * e_shentsize).ok_or("ELF overflow")?;
+        let sh_name = rd_u32(data, hdr).ok_or("bad sh_name")? as usize;
+        let sh_type = rd_u32(data, hdr + 4).ok_or("bad sh_type")?;
+        let sh_offset = rd_u64(data, hdr + 24).ok_or("bad sh_offset")? as usize;
+        let sh_size = rd_u64(data, hdr + 32).ok_or("bad sh_size")? as usize;
+        if sh_type == 8 {
+            continue;
+        }
+        let Some(name_slice) = shstr.get(sh_name..) else {
+            continue;
+        };
+        let nul = name_slice.iter().position(|&c| c == 0).unwrap_or(name_slice.len());
+        let name = String::from_utf8_lossy(&name_slice[..nul]);
+        if name.starts_with(".debug_") {
+            if let Some(body) = data.get(sh_offset..sh_offset.saturating_add(sh_size)) {
+                out.insert(name.into_owned(), body.to_vec());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_macho64_dwarf_sections(data: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let ncmds = rd_u32(data, 16).ok_or("short Mach-O header")? as usize;
+    let mut off = 32usize;
+    let mut out = BTreeMap::new();
+    for _ in 0..ncmds {
+        let cmd = rd_u32(data, off).ok_or("truncated Mach-O load command")?;
+        let cmdsize = rd_u32(data, off + 4).ok_or("truncated Mach-O cmdsize")? as usize;
+        if cmdsize < 8 {
+            return Err("invalid Mach-O cmdsize".to_owned());
+        }
+        if cmd == 0x19 && cmdsize >= 72 {
+            let nsects = rd_u32(data, off + 64).ok_or("bad Mach-O nsects")? as usize;
+            let mut s_off = off + 72;
+            for _ in 0..nsects {
+                let sect_bytes = data.get(s_off..s_off + 16).ok_or("bad Mach-O sectname")?;
+                let seg_bytes = data.get(s_off + 16..s_off + 32).ok_or("bad Mach-O segname")?;
+                let sect_end = sect_bytes.iter().position(|&c| c == 0).unwrap_or(16);
+                let seg_end = seg_bytes.iter().position(|&c| c == 0).unwrap_or(16);
+                let sect = String::from_utf8_lossy(&sect_bytes[..sect_end]);
+                let seg = String::from_utf8_lossy(&seg_bytes[..seg_end]);
+                let size = rd_u64(data, s_off + 40).ok_or("bad Mach-O sect size")? as usize;
+                let file_off = rd_u32(data, s_off + 48).ok_or("bad Mach-O sect offset")? as usize;
+                if seg == "__DWARF" && sect.starts_with("__debug_") {
+                    let dot_name = format!(".{}", sect.trim_start_matches("__"));
+                    if let Some(body) = data.get(file_off..file_off.saturating_add(size)) {
+                        out.insert(dot_name, body.to_vec());
+                    }
+                }
+                s_off += 80;
+            }
+        }
+        off = off.checked_add(cmdsize).ok_or("Mach-O offset overflow")?;
+    }
+    Ok(out)
+}

@@ -11,7 +11,11 @@ pub enum JsonValue {
     Null,
     /// JSON boolean.
     Bool(bool),
-    /// JSON integer or floating number stored as `f64`.
+    /// JSON integer fitting in signed `i64`.
+    Int(i64),
+    /// JSON non-negative integer fitting in `u64`.
+    UInt(u64),
+    /// JSON floating number stored as `f64`.
     Number(f64),
     /// JSON string.
     Str(String),
@@ -38,10 +42,33 @@ impl JsonValue {
         }
     }
 
-    /// Return `u64` if `self` is a non-negative `Number`.
+    /// Return `u64` if `self` is a non-negative integer fitting in `u64`.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Self::Number(n) if *n >= 0.0 && n.is_finite() => Some(*n as u64),
+            Self::UInt(n) => Some(*n),
+            Self::Int(n) if *n >= 0 => Some(*n as u64),
+            Self::Number(n)
+                if *n >= 0.0 && n.is_finite() && n.fract() == 0.0 && *n < 18_446_744_073_709_551_616.0 =>
+            {
+                Some(*n as u64)
+            }
+            _ => None,
+        }
+    }
+
+    /// Return `i64` if `self` is an integer strictly fitting in `i64`.
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(n) => Some(*n),
+            Self::UInt(n) => i64::try_from(*n).ok(),
+            Self::Number(n)
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && *n >= -9_223_372_036_854_775_808.0
+                    && *n < 9_223_372_036_854_775_808.0 =>
+            {
+                Some(*n as i64)
+            }
             _ => None,
         }
     }
@@ -73,6 +100,12 @@ impl JsonValue {
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Self::Int(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Self::UInt(n) => {
+                let _ = write!(out, "{n}");
+            }
             Self::Number(n) => {
                 if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
                     let _ = write!(out, "{}", *n as i64);
@@ -250,14 +283,66 @@ impl<'a> Parser<'a> {
 
     fn parse_number(&mut self) -> Result<JsonValue, String> {
         let start = self.pos;
-        if self.peek() == Some(b'-') {
+        let is_neg = self.peek() == Some(b'-');
+        if is_neg {
             self.pos += 1;
         }
-        while matches!(self.peek(), Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')) {
+        let int_start = self.pos;
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("invalid number at {start}")),
+        }
+        let _ = int_start;
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
             self.pos += 1;
+            let frac_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(format!("invalid fractional number at {start}"));
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(format!("invalid exponent in number at {start}"));
+            }
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "invalid number")?;
+        if !is_float {
+            if is_neg {
+                match s.parse::<i64>() {
+                    Ok(n) => return Ok(JsonValue::Int(n)),
+                    // Reject silent rounding/clamping of out-of-range integer literals such as i64::MIN - 1.
+                    Err(_) => return Err(format!("integer out of i64 range: `{s}`")),
+                }
+            }
+            match s.parse::<u64>() {
+                Ok(n) => return Ok(JsonValue::UInt(n)),
+                Err(_) => return Err(format!("integer out of u64 range: `{s}`")),
+            }
+        }
         let n = s.parse::<f64>().map_err(|_| format!("invalid number `{s}`"))?;
+        if !n.is_finite() {
+            return Err(format!("non-finite number `{s}`"));
+        }
         Ok(JsonValue::Number(n))
     }
 
