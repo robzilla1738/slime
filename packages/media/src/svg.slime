@@ -1,0 +1,901 @@
+//! Safe SVG 1.1/2 parser and software scanline rasterizer.
+//! Reuses `std.xml.parse_xml` (strict DTD/entity-expansion rejection, nesting &
+//! attribute caps), blocks `<script>` / `<foreignObject>` / external URLs,
+//! supports `viewBox`, `<g transform>`, `<rect>` (incl. `rx`/`ry`), `<circle>`,
+//! `<ellipse>`, `<line>`, `<polyline>`, `<polygon>`, `<path>` (`M/m/L/l/H/h/V/v/
+//! C/c/S/s/Q/q/Z/z`), `fill-rule` (`nonzero`/`evenodd`), strokes, opacity, and
+//! Porter-Duff source-over compositing.
+
+use std.xml.{parse_xml, XmlLimits, XmlEvent}
+use super.common.{
+    MediaError, MediaErrorKind, MediaLimits, ImageRgba, media_err,
+    validate_image_rgba_bytes, alloc_zeroed_bytes,
+}
+
+@copy
+struct RgbaColor {
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    none: bool,
+}
+
+@copy
+struct Affine2d {
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+    e: f32,
+    f: f32,
+}
+
+fn affine_identity() -> Affine2d {
+    Affine2d { a: 1.0f32, b: 0.0f32, c: 0.0f32, d: 1.0f32, e: 0.0f32, f: 0.0f32 }
+}
+
+fn affine_mul(m: Affine2d, n: Affine2d) -> Affine2d {
+    Affine2d {
+        a: m.a * n.a + m.c * n.b,
+        b: m.b * n.a + m.d * n.b,
+        c: m.a * n.c + m.c * n.d,
+        d: m.b * n.c + m.d * n.d,
+        e: m.a * n.e + m.c * n.f + m.e,
+        f: m.b * n.e + m.d * n.f + m.f,
+    }
+}
+
+fn affine_apply(m: Affine2d, x: f32, y: f32) -> (f32, f32) {
+    (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f)
+}
+
+@copy
+struct StyleState {
+    transform: Affine2d,
+    fill: RgbaColor,
+    stroke: RgbaColor,
+    stroke_width: f32,
+    opacity: f32,
+    fill_opacity: f32,
+    stroke_opacity: f32,
+    even_odd: bool,
+}
+
+fn default_style() -> StyleState {
+    StyleState {
+        transform: affine_identity(),
+        fill: RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32, none: false },
+        stroke: RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32, none: true },
+        stroke_width: 1.0f32,
+        opacity: 1.0f32,
+        fill_opacity: 1.0f32,
+        stroke_opacity: 1.0f32,
+        even_odd: false,
+    }
+}
+
+@copy
+struct Edge {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+fn is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 44u8
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+fn hex_val(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { (c - 48u8).to_i32() }
+    else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_i32() }
+    else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_i32() }
+    else { -1i32 }
+}
+
+fn skip_ws(b: [u8], start: usize) -> usize {
+    let mut i = start
+    while i < b.len() && is_ws(b[i]) {
+        i += 1usize
+    }
+    i
+}
+
+fn parse_float_at(b: [u8], start: usize) -> Result<(f32, usize), MediaError> {
+    let n = b.len()
+    let mut i = skip_ws(b, start)
+    if i >= n {
+        return Err(media_err(.InvalidData, i, 800u32))
+    }
+    let mut sign = 1.0f64
+    if b[i] == 45u8 { sign = -1.0f64; i += 1usize }
+    else if b[i] == 43u8 { i += 1usize }
+    let mut val = 0.0f64
+    let mut digits = 0usize
+    while i < n && is_digit(b[i]) {
+        val = val * 10.0f64 + (b[i] - 48u8).to_f64()
+        i += 1usize
+        digits += 1usize
+    }
+    if i < n && b[i] == 46u8 {
+        i += 1usize
+        let mut scale = 0.1f64
+        while i < n && is_digit(b[i]) {
+            val += (b[i] - 48u8).to_f64() * scale
+            scale *= 0.1f64
+            i += 1usize
+            digits += 1usize
+        }
+    }
+    if digits == 0usize {
+        return Err(media_err(.InvalidData, i, 801u32))
+    }
+    if i < n && (b[i] == 101u8 || b[i] == 69u8) {
+        i += 1usize
+        let mut esign = 1i32
+        if i < n && b[i] == 45u8 { esign = -1i32; i += 1usize }
+        else if i < n && b[i] == 43u8 { i += 1usize }
+        let mut exp = 0i32
+        let mut edigits = 0usize
+        while i < n && is_digit(b[i]) {
+            if exp < 1000i32 {
+                exp = exp * 10i32 + (b[i] - 48u8).to_i32()
+            }
+            i += 1usize
+            edigits += 1usize
+        }
+        if edigits == 0usize {
+            return Err(media_err(.InvalidData, i, 802u32))
+        }
+        let e_signed = exp * esign
+        if e_signed > 38i32 { return Err(media_err(.InvalidData, i, 803u32)) }
+        if e_signed < -38i32 { val = 0.0f64 }
+        else { val *= pow(10.0f64, e_signed.to_f64()) }
+    }
+    Ok(((sign * val).to_f32(), i))
+}
+
+fn parse_length(s: str) -> Result<f32, MediaError> {
+    let b = s.as_bytes()
+    let (v, i) = parse_float_at(b, 0usize)?
+    let rest = s[i..b.len()]
+    if rest == "" || rest == "px" { Ok(v) }
+    else if rest == "pt" { Ok(v * 1.3333334f32) }
+    else if rest == "em" { Ok(v * 16.0f32) }
+    else if rest == "cm" { Ok(v * 37.795276f32) }
+    else if rest == "mm" { Ok(v * 3.7795276f32) }
+    else if rest == "in" { Ok(v * 96.0f32) }
+    else { Ok(v) }
+}
+
+fn parse_svg_color(s: str) -> Result<RgbaColor, MediaError> {
+    if s == "none" || s == "transparent" {
+        return Ok(RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32, none: true })
+    }
+    let b = s.as_bytes()
+    if b.len() > 0usize && b[0usize] == 35u8 {
+        if b.len() == 4usize {
+            let r = hex_val(b[1usize]); let g = hex_val(b[2usize]); let bl = hex_val(b[3usize])
+            if r < 0i32 || g < 0i32 || bl < 0i32 { return Err(media_err(.InvalidData, 0usize, 810u32)) }
+            return Ok(RgbaColor { r: (r * 17i32).to_f32() / 255.0f32, g: (g * 17i32).to_f32() / 255.0f32, b: (bl * 17i32).to_f32() / 255.0f32, a: 1.0f32, none: false })
+        }
+        if b.len() == 7usize || b.len() == 9usize {
+            let r1 = hex_val(b[1usize]); let r2 = hex_val(b[2usize])
+            let g1 = hex_val(b[3usize]); let g2 = hex_val(b[4usize])
+            let b1 = hex_val(b[5usize]); let b2 = hex_val(b[6usize])
+            if r1 < 0i32 || r2 < 0i32 || g1 < 0i32 || g2 < 0i32 || b1 < 0i32 || b2 < 0i32 {
+                return Err(media_err(.InvalidData, 0usize, 811u32))
+            }
+            let mut a = 1.0f32
+            if b.len() == 9usize {
+                let a1 = hex_val(b[7usize]); let a2 = hex_val(b[8usize])
+                if a1 < 0i32 || a2 < 0i32 { return Err(media_err(.InvalidData, 0usize, 812u32)) }
+                a = (a1 * 16i32 + a2).to_f32() / 255.0f32
+            }
+            return Ok(RgbaColor {
+                r: (r1 * 16i32 + r2).to_f32() / 255.0f32,
+                g: (g1 * 16i32 + g2).to_f32() / 255.0f32,
+                b: (b1 * 16i32 + b2).to_f32() / 255.0f32,
+                a: a,
+                none: false,
+            })
+        }
+        return Err(media_err(.InvalidData, 0usize, 813u32))
+    }
+    if s.starts_with("rgb(") || s.starts_with("rgba(") {
+        let is_a = s.starts_with("rgba(")
+        let start = if is_a { 5usize } else { 4usize }
+        let (r, p1) = parse_float_at(b, start)?
+        let (g, p2) = parse_float_at(b, p1)?
+        let (bl, p3) = parse_float_at(b, p2)?
+        let mut a = 1.0f32
+        if is_a {
+            let (av, _p4) = parse_float_at(b, p3)?
+            a = clamp(av, 0.0f32, 1.0f32)
+        }
+        return Ok(RgbaColor {
+            r: clamp(r / 255.0f32, 0.0f32, 1.0f32),
+            g: clamp(g / 255.0f32, 0.0f32, 1.0f32),
+            b: clamp(bl / 255.0f32, 0.0f32, 1.0f32),
+            a: a,
+            none: false,
+        })
+    }
+    if s == "black" { return Ok(RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32, none: false }) }
+    if s == "white" { return Ok(RgbaColor { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32, none: false }) }
+    if s == "red" { return Ok(RgbaColor { r: 1.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32, none: false }) }
+    if s == "green" { return Ok(RgbaColor { r: 0.0f32, g: 0.5019608f32, b: 0.0f32, a: 1.0f32, none: false }) }
+    if s == "lime" { return Ok(RgbaColor { r: 0.0f32, g: 1.0f32, b: 0.0f32, a: 1.0f32, none: false }) }
+    if s == "blue" { return Ok(RgbaColor { r: 0.0f32, g: 0.0f32, b: 1.0f32, a: 1.0f32, none: false }) }
+    if s == "yellow" { return Ok(RgbaColor { r: 1.0f32, g: 1.0f32, b: 0.0f32, a: 1.0f32, none: false }) }
+    if s == "cyan" || s == "aqua" { return Ok(RgbaColor { r: 0.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32, none: false }) }
+    if s == "magenta" || s == "fuchsia" { return Ok(RgbaColor { r: 1.0f32, g: 0.0f32, b: 1.0f32, a: 1.0f32, none: false }) }
+    if s == "gray" || s == "grey" { return Ok(RgbaColor { r: 0.5019608f32, g: 0.5019608f32, b: 0.5019608f32, a: 1.0f32, none: false }) }
+    if s == "orange" { return Ok(RgbaColor { r: 1.0f32, g: 0.6470588f32, b: 0.0f32, a: 1.0f32, none: false }) }
+    if s == "purple" { return Ok(RgbaColor { r: 0.5019608f32, g: 0.0f32, b: 0.5019608f32, a: 1.0f32, none: false }) }
+    if s == "navy" { return Ok(RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.5019608f32, a: 1.0f32, none: false }) }
+    Err(media_err(.InvalidData, 0usize, 814u32))
+}
+
+fn parse_transform(s: str, base: Affine2d) -> Result<Affine2d, MediaError> {
+    let b = s.as_bytes()
+    let mut i = 0usize
+    let mut cur = base
+    while i < b.len() {
+        i = skip_ws(b, i)
+        if i >= b.len() { break }
+        let name_start = i
+        while i < b.len() && b[i] != 40u8 && !is_ws(b[i]) {
+            i += 1usize
+        }
+        let name = s[name_start..i]
+        i = skip_ws(b, i)
+        if i >= b.len() || b[i] != 40u8 {
+            return Err(media_err(.InvalidData, i, 820u32))
+        }
+        i += 1usize
+        let mut args: Vec<f32> = Vec.new()
+        while i < b.len() {
+            i = skip_ws(b, i)
+            if i < b.len() && b[i] == 41u8 {
+                i += 1usize
+                break
+            }
+            let (v, next_i) = parse_float_at(b, i)?
+            args.push(v)
+            i = next_i
+            if args.len() > 6usize {
+                return Err(media_err(.InvalidData, i, 821u32))
+            }
+        }
+        let mut m = affine_identity()
+        if name == "translate" && args.len() >= 1usize {
+            let tx = args[0usize]
+            let ty = if args.len() >= 2usize { args[1usize] } else { 0.0f32 }
+            m = Affine2d { a: 1.0f32, b: 0.0f32, c: 0.0f32, d: 1.0f32, e: tx, f: ty }
+        } else if name == "scale" && args.len() >= 1usize {
+            let sx = args[0usize]
+            let sy = if args.len() >= 2usize { args[1usize] } else { sx }
+            m = Affine2d { a: sx, b: 0.0f32, c: 0.0f32, d: sy, e: 0.0f32, f: 0.0f32 }
+        } else if name == "rotate" && args.len() >= 1usize {
+            let rad = args[0usize] * 3.141592653589793f32 / 180.0f32
+            let cs = cos(rad); let sn = sin(rad)
+            let rot = Affine2d { a: cs, b: sn, c: 0.0f32 - sn, d: cs, e: 0.0f32, f: 0.0f32 }
+            if args.len() >= 3usize {
+                let cx = args[1usize]; let cy = args[2usize]
+                let t1 = Affine2d { a: 1.0f32, b: 0.0f32, c: 0.0f32, d: 1.0f32, e: cx, f: cy }
+                let t2 = Affine2d { a: 1.0f32, b: 0.0f32, c: 0.0f32, d: 1.0f32, e: 0.0f32 - cx, f: 0.0f32 - cy }
+                m = affine_mul(t1, affine_mul(rot, t2))
+            } else {
+                m = rot
+            }
+        } else if name == "matrix" && args.len() == 6usize {
+            m = Affine2d {
+                a: args[0usize], b: args[1usize], c: args[2usize],
+                d: args[3usize], e: args[4usize], f: args[5usize],
+            }
+        } else {
+            return Err(media_err(.UnsupportedFeature, name_start, 822u32))
+        }
+        cur = affine_mul(cur, m)
+    }
+    Ok(cur)
+}
+
+fn find_attr(attrs: [(String, String)], key: str) -> Option<String> {
+    let mut i = 0usize
+    while i < attrs.len() {
+        let k = attrs[i].0.as_str()
+        if k == key {
+            return Some(String.from(attrs[i].1.as_str()))
+        }
+        i += 1usize
+    }
+    None
+}
+
+fn apply_style_attrs(attrs: [(String, String)], base: StyleState) -> Result<StyleState, MediaError> {
+    let mut st = base
+    let mut i = 0usize
+    while i < attrs.len() {
+        let k = attrs[i].0.as_str()
+        let v = attrs[i].1.as_str()
+        if k == "href" || k == "xlink:href" {
+            if v.starts_with("http://") || v.starts_with("https://") || v.starts_with("file://") || v.starts_with("javascript:") {
+                return Err(media_err(.SecurityViolation, 0usize, 830u32))
+            }
+        } else if k == "fill" {
+            st.fill = parse_svg_color(v)?
+        } else if k == "stroke" {
+            st.stroke = parse_svg_color(v)?
+        } else if k == "stroke-width" {
+            let w = parse_length(v)?
+            if w >= 0.0f32 { st.stroke_width = w }
+        } else if k == "opacity" {
+            let (o, _) = parse_float_at(v.as_bytes(), 0usize)?
+            st.opacity = clamp(st.opacity * clamp(o, 0.0f32, 1.0f32), 0.0f32, 1.0f32)
+        } else if k == "fill-opacity" {
+            let (o, _) = parse_float_at(v.as_bytes(), 0usize)?
+            st.fill_opacity = clamp(o, 0.0f32, 1.0f32)
+        } else if k == "stroke-opacity" {
+            let (o, _) = parse_float_at(v.as_bytes(), 0usize)?
+            st.stroke_opacity = clamp(o, 0.0f32, 1.0f32)
+        } else if k == "fill-rule" {
+            st.even_odd = v == "evenodd"
+        } else if k == "transform" {
+            st.transform = parse_transform(v, st.transform)?
+        }
+        i += 1usize
+    }
+    Ok(st)
+}
+
+fn push_edge(
+    mut edges: Vec<Edge>,
+    xf: Affine2d,
+    x0: f32, y0: f32,
+    x1: f32, y1: f32,
+    max_segs: usize,
+) -> Result<(), MediaError> {
+    if edges.len() >= max_segs {
+        return Err(media_err(.LimitExceeded, 0usize, 835u32))
+    }
+    let (ax, ay) = affine_apply(xf, x0, y0)
+    let (bx, by) = affine_apply(xf, x1, y1)
+    if abs(ay - by) > 0.000001f32 {
+        edges.push(Edge { x0: ax, y0: ay, x1: bx, y1: by })
+    }
+    Ok(())
+}
+
+fn push_stroke_segment(
+    mut edges: Vec<Edge>,
+    xf: Affine2d,
+    x0: f32, y0: f32,
+    x1: f32, y1: f32,
+    half_w: f32,
+    max_segs: usize,
+) -> Result<(), MediaError> {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = sqrt(dx * dx + dy * dy)
+    if len <= 0.00001f32 { return Ok(()) }
+    let nx = (0.0f32 - dy) / len * half_w
+    let ny = dx / len * half_w
+    let ax = x0 + nx; let ay = y0 + ny
+    let bx = x1 + nx; let by = y1 + ny
+    let cx = x1 - nx; let cy = y1 - ny
+    let dxp = x0 - nx; let dyp = y0 - ny
+    push_edge(mut edges, xf, ax, ay, bx, by, max_segs)?
+    push_edge(mut edges, xf, bx, by, cx, cy, max_segs)?
+    push_edge(mut edges, xf, cx, cy, dxp, dyp, max_segs)?
+    push_edge(mut edges, xf, dxp, dyp, ax, ay, max_segs)?
+    Ok(())
+}
+
+fn flatten_quad(
+    mut edges: Vec<Edge>,
+    xf: Affine2d,
+    x0: f32, y0: f32,
+    x1: f32, y1: f32,
+    x2: f32, y2: f32,
+    max_segs: usize,
+) -> Result<(), MediaError> {
+    let steps = 12usize
+    let mut px = x0
+    let mut py = y0
+    let mut i = 1usize
+    while i <= steps {
+        let t = i.to_f32() / steps.to_f32()
+        let u = 1.0f32 - t
+        let nx = u * u * x0 + 2.0f32 * u * t * x1 + t * t * x2
+        let ny = u * u * y0 + 2.0f32 * u * t * y1 + t * t * y2
+        push_edge(mut edges, xf, px, py, nx, ny, max_segs)?
+        px = nx
+        py = ny
+        i += 1usize
+    }
+    Ok(())
+}
+
+fn flatten_cubic(
+    mut edges: Vec<Edge>,
+    xf: Affine2d,
+    x0: f32, y0: f32,
+    x1: f32, y1: f32,
+    x2: f32, y2: f32,
+    x3: f32, y3: f32,
+    max_segs: usize,
+) -> Result<(), MediaError> {
+    let steps = 16usize
+    let mut px = x0
+    let mut py = y0
+    let mut i = 1usize
+    while i <= steps {
+        let t = i.to_f32() / steps.to_f32()
+        let u = 1.0f32 - t
+        let nx = u * u * u * x0 + 3.0f32 * u * u * t * x1 + 3.0f32 * u * t * t * x2 + t * t * t * x3
+        let ny = u * u * u * y0 + 3.0f32 * u * u * t * y1 + 3.0f32 * u * t * t * y2 + t * t * t * y3
+        push_edge(mut edges, xf, px, py, nx, ny, max_segs)?
+        px = nx
+        py = ny
+        i += 1usize
+    }
+    Ok(())
+}
+
+fn rasterize_edges(
+    edges: [Edge],
+    width: usize,
+    height: usize,
+    color: RgbaColor,
+    alpha_mul: f32,
+    even_odd: bool,
+    mut rgba: Vec<u8>,
+) {
+    if color.none || edges.len() == 0usize {
+        return
+    }
+    let sa = clamp(color.a * alpha_mul, 0.0f32, 1.0f32)
+    if sa <= 0.0f32 {
+        return
+    }
+    let mut min_y = height.to_f32()
+    let mut max_y = 0.0f32
+    let mut i = 0usize
+    while i < edges.len() {
+        let e = edges[i]
+        let lo = if e.y0 < e.y1 { e.y0 } else { e.y1 }
+        let hi = if e.y0 > e.y1 { e.y0 } else { e.y1 }
+        if lo < min_y { min_y = lo }
+        if hi > max_y { max_y = hi }
+        i += 1usize
+    }
+    let y_start = max(0i32, min_y.floor().trunc_i32()).to_usize()
+    let y_end = min(height.to_i32(), max_y.ceil().trunc_i32() + 1i32).to_usize()
+    let mut y = y_start
+    while y < y_end {
+        let sy = y.to_f32() + 0.5f32
+        let mut xs: Vec<f32> = Vec.new()
+        let mut ws: Vec<i32> = Vec.new()
+        let mut ei = 0usize
+        while ei < edges.len() {
+            let e = edges[ei]
+            let up = e.y0 <= sy && e.y1 > sy
+            let dn = e.y1 <= sy && e.y0 > sy
+            if up || dn {
+                let t = (sy - e.y0) / (e.y1 - e.y0)
+                let ix = e.x0 + t * (e.x1 - e.x0)
+                xs.push(ix)
+                ws.push(if up { 1i32 } else { -1i32 })
+            }
+            ei += 1usize
+        }
+        // Insertion sort intersections by x
+        let mut k = 1usize
+        while k < xs.len() {
+            let kx = xs[k]
+            let kw = ws[k]
+            let mut j = k
+            while j > 0usize && xs[j - 1usize] > kx {
+                xs[j] = xs[j - 1usize]
+                ws[j] = ws[j - 1usize]
+                j -= 1usize
+            }
+            xs[j] = kx
+            ws[j] = kw
+            k += 1usize
+        }
+        let mut winding = 0i32
+        let mut p = 0usize
+        while p + 1usize < xs.len() {
+            winding += ws[p]
+            let inside = if even_odd { (winding & 1i32) != 0i32 } else { winding != 0i32 }
+            if inside {
+                let x0 = max(0i32, xs[p].ceil().trunc_i32()).to_usize()
+                let x1 = min(width.to_i32(), xs[p + 1usize].ceil().trunc_i32()).to_usize()
+                let mut x = x0
+                while x < x1 {
+                    let dst_i = (y * width + x) * 4usize
+                    let dr = rgba[dst_i].to_f32() / 255.0f32
+                    let dg = rgba[dst_i + 1usize].to_f32() / 255.0f32
+                    let db = rgba[dst_i + 2usize].to_f32() / 255.0f32
+                    let da = rgba[dst_i + 3usize].to_f32() / 255.0f32
+                    let oa = sa + da * (1.0f32 - sa)
+                    if oa > 0.0000001f32 {
+                        let inv = 1.0f32 - sa
+                        let nr = (color.r * sa + dr * da * inv) / oa
+                        let ng = (color.g * sa + dg * da * inv) / oa
+                        let nb = (color.b * sa + db * da * inv) / oa
+                        rgba[dst_i] = clamp(nr * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+                        rgba[dst_i + 1usize] = clamp(ng * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+                        rgba[dst_i + 2usize] = clamp(nb * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+                        rgba[dst_i + 3usize] = clamp(oa * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+                    }
+                    x += 1usize
+                }
+            }
+            p += 1usize
+        }
+        y += 1usize
+    }
+}
+
+fn parse_path_edges(d: str, xf: Affine2d, max_segs: usize) -> Result<Vec<Edge>, MediaError> {
+    let b = d.as_bytes()
+    let mut i = 0usize
+    let mut edges: Vec<Edge> = Vec.new()
+    let mut cmd = 0u8
+    let mut cx = 0.0f32; let mut cy = 0.0f32
+    let mut sx = 0.0f32; let mut sy = 0.0f32
+    let mut lcx = 0.0f32; let mut lcy = 0.0f32
+    let mut prev_cmd = 0u8
+    while i < b.len() {
+        i = skip_ws(b, i)
+        if i >= b.len() { break }
+        let ch = b[i]
+        let is_alpha = (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8)
+        if is_alpha {
+            cmd = ch
+            i += 1usize
+        } else if cmd == 0u8 {
+            return Err(media_err(.InvalidData, i, 840u32))
+        }
+        if cmd == 77u8 || cmd == 109u8 {
+            let (x, p1) = parse_float_at(b, i)?
+            let (y, p2) = parse_float_at(b, p1)?
+            i = p2
+            if cmd == 109u8 { cx += x; cy += y } else { cx = x; cy = y }
+            sx = cx; sy = cy
+            prev_cmd = cmd
+            cmd = if cmd == 109u8 { 108u8 } else { 76u8 }
+        } else if cmd == 76u8 || cmd == 108u8 {
+            let (x, p1) = parse_float_at(b, i)?
+            let (y, p2) = parse_float_at(b, p1)?
+            i = p2
+            let nx = if cmd == 108u8 { cx + x } else { x }
+            let ny = if cmd == 108u8 { cy + y } else { y }
+            push_edge(mut edges, xf, cx, cy, nx, ny, max_segs)?
+            cx = nx; cy = ny
+            prev_cmd = cmd
+        } else if cmd == 72u8 || cmd == 104u8 {
+            let (x, p1) = parse_float_at(b, i)?
+            i = p1
+            let nx = if cmd == 104u8 { cx + x } else { x }
+            push_edge(mut edges, xf, cx, cy, nx, cy, max_segs)?
+            cx = nx
+            prev_cmd = cmd
+        } else if cmd == 86u8 || cmd == 118u8 {
+            let (y, p1) = parse_float_at(b, i)?
+            i = p1
+            let ny = if cmd == 118u8 { cy + y } else { y }
+            push_edge(mut edges, xf, cx, cy, cx, ny, max_segs)?
+            cy = ny
+            prev_cmd = cmd
+        } else if cmd == 67u8 || cmd == 99u8 {
+            let (x1, p1) = parse_float_at(b, i)?
+            let (y1, p2) = parse_float_at(b, p1)?
+            let (x2, p3) = parse_float_at(b, p2)?
+            let (y2, p4) = parse_float_at(b, p3)?
+            let (x3, p5) = parse_float_at(b, p4)?
+            let (y3, p6) = parse_float_at(b, p5)?
+            i = p6
+            let ax1 = if cmd == 99u8 { cx + x1 } else { x1 }
+            let ay1 = if cmd == 99u8 { cy + y1 } else { y1 }
+            let ax2 = if cmd == 99u8 { cx + x2 } else { x2 }
+            let ay2 = if cmd == 99u8 { cy + y2 } else { y2 }
+            let ax3 = if cmd == 99u8 { cx + x3 } else { x3 }
+            let ay3 = if cmd == 99u8 { cy + y3 } else { y3 }
+            flatten_cubic(mut edges, xf, cx, cy, ax1, ay1, ax2, ay2, ax3, ay3, max_segs)?
+            lcx = ax2; lcy = ay2; cx = ax3; cy = ay3
+            prev_cmd = cmd
+        } else if cmd == 83u8 || cmd == 115u8 {
+            let (x2, p1) = parse_float_at(b, i)?
+            let (y2, p2) = parse_float_at(b, p1)?
+            let (x3, p3) = parse_float_at(b, p2)?
+            let (y3, p4) = parse_float_at(b, p3)?
+            i = p4
+            let was_c = prev_cmd == 67u8 || prev_cmd == 99u8 || prev_cmd == 83u8 || prev_cmd == 115u8
+            let ax1 = if was_c { 2.0f32 * cx - lcx } else { cx }
+            let ay1 = if was_c { 2.0f32 * cy - lcy } else { cy }
+            let ax2 = if cmd == 115u8 { cx + x2 } else { x2 }
+            let ay2 = if cmd == 115u8 { cy + y2 } else { y2 }
+            let ax3 = if cmd == 115u8 { cx + x3 } else { x3 }
+            let ay3 = if cmd == 115u8 { cy + y3 } else { y3 }
+            flatten_cubic(mut edges, xf, cx, cy, ax1, ay1, ax2, ay2, ax3, ay3, max_segs)?
+            lcx = ax2; lcy = ay2; cx = ax3; cy = ay3
+            prev_cmd = cmd
+        } else if cmd == 81u8 || cmd == 113u8 {
+            let (x1, p1) = parse_float_at(b, i)?
+            let (y1, p2) = parse_float_at(b, p1)?
+            let (x2, p3) = parse_float_at(b, p2)?
+            let (y2, p4) = parse_float_at(b, p3)?
+            i = p4
+            let ax1 = if cmd == 113u8 { cx + x1 } else { x1 }
+            let ay1 = if cmd == 113u8 { cy + y1 } else { y1 }
+            let ax2 = if cmd == 113u8 { cx + x2 } else { x2 }
+            let ay2 = if cmd == 113u8 { cy + y2 } else { y2 }
+            flatten_quad(mut edges, xf, cx, cy, ax1, ay1, ax2, ay2, max_segs)?
+            lcx = ax1; lcy = ay1; cx = ax2; cy = ay2
+            prev_cmd = cmd
+        } else if cmd == 84u8 || cmd == 116u8 {
+            let (x2, p1) = parse_float_at(b, i)?
+            let (y2, p2) = parse_float_at(b, p1)?
+            i = p2
+            let was_q = prev_cmd == 81u8 || prev_cmd == 113u8 || prev_cmd == 84u8 || prev_cmd == 116u8
+            let ax1 = if was_q { 2.0f32 * cx - lcx } else { cx }
+            let ay1 = if was_q { 2.0f32 * cy - lcy } else { cy }
+            let ax2 = if cmd == 116u8 { cx + x2 } else { x2 }
+            let ay2 = if cmd == 116u8 { cy + y2 } else { y2 }
+            flatten_quad(mut edges, xf, cx, cy, ax1, ay1, ax2, ay2, max_segs)?
+            lcx = ax1; lcy = ay1; cx = ax2; cy = ay2
+            prev_cmd = cmd
+        } else if cmd == 90u8 || cmd == 122u8 {
+            push_edge(mut edges, xf, cx, cy, sx, sy, max_segs)?
+            cx = sx; cy = sy
+            prev_cmd = cmd
+            cmd = 0u8
+        } else {
+            return Err(media_err(.UnsupportedFeature, i, 841u32))
+        }
+    }
+    Ok(edges)
+}
+
+fn push_ellipse_edges(mut edges: Vec<Edge>, xf: Affine2d, cx: f32, cy: f32, rx: f32, ry: f32, max_segs: usize) -> Result<(), MediaError> {
+    if rx <= 0.0f32 || ry <= 0.0f32 { return Ok(()) }
+    let segs = 32usize
+    let mut px = cx + rx
+    let mut py = cy
+    let mut i = 1usize
+    while i <= segs {
+        let a = i.to_f32() * 6.283185307179586f32 / segs.to_f32()
+        let nx = cx + cos(a) * rx
+        let ny = cy + sin(a) * ry
+        push_edge(mut edges, xf, px, py, nx, ny, max_segs)?
+        px = nx; py = ny
+        i += 1usize
+    }
+    Ok(())
+}
+
+/// Parses and rasterizes an SVG document to RGBA8 with strict XML, security, and memory limits.
+pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError> {
+    if src.len() == 0usize {
+        return Err(media_err(.Empty, 0usize, 850u32))
+    }
+    let xml_lim = XmlLimits {
+        max_bytes: limits.max_input_bytes,
+        max_depth: limits.max_depth,
+        max_attrs: 128usize,
+    }
+    let events = match parse_xml(src, xml_lim) {
+        Ok(ev) => ev,
+        Err(e) => {
+            let kind = match e.kind {
+                .DtdForbidden => MediaErrorKind.SecurityViolation,
+                .DepthExceeded => MediaErrorKind.DepthExceeded,
+                .LimitExceeded => MediaErrorKind.LimitExceeded,
+                _ => MediaErrorKind.InvalidData,
+            }
+            return Err(media_err(kind, e.byte_offset, 851u32))
+        }
+    }
+    let mut width = 0u32
+    let mut height = 0u32
+    let mut rgba: Vec<u8> = Vec.new()
+    let mut stack: Vec<StyleState> = Vec.new()
+    let mut saw_svg = false
+    let mut elems = 0usize
+    let mut i = 0usize
+    while i < events.len() {
+        match events[i] {
+            .StartElem { name, attrs, self_closing } => {
+                elems += 1usize
+                if elems > limits.max_svg_elements {
+                    return Err(media_err(.LimitExceeded, i, 852u32))
+                }
+                let tag = name.as_str()
+                if tag == "script" || tag == "foreignObject" {
+                    return Err(media_err(.SecurityViolation, i, 853u32))
+                }
+                let parent = if stack.len() > 0usize { stack[stack.len() - 1usize] } else { default_style() }
+                let mut st = apply_style_attrs(attrs.as_slice(), parent)?
+                if !saw_svg {
+                    if tag != "svg" {
+                        return Err(media_err(.InvalidHeader, i, 854u32))
+                    }
+                    let mut vb_x = 0.0f32; let mut vb_y = 0.0f32
+                    let mut vb_w = 0.0f32; let mut vb_h = 0.0f32
+                    let mut has_vb = false
+                    if let Some(vb) = find_attr(attrs.as_slice(), "viewBox") {
+                        let vbb = vb.as_str().as_bytes()
+                        let (vx, p1) = parse_float_at(vbb, 0usize)?
+                        let (vy, p2) = parse_float_at(vbb, p1)?
+                        let (vw, p3) = parse_float_at(vbb, p2)?
+                        let (vh, _p4) = parse_float_at(vbb, p3)?
+                        if vw <= 0.0f32 || vh <= 0.0f32 {
+                            return Err(media_err(.InvalidDimensions, i, 855u32))
+                        }
+                        vb_x = vx; vb_y = vy; vb_w = vw; vb_h = vh
+                        has_vb = true
+                    }
+                    let w_f = if let Some(ws) = find_attr(attrs.as_slice(), "width") {
+                        parse_length(ws.as_str())?
+                    } else if has_vb {
+                        vb_w
+                    } else {
+                        return Err(media_err(.InvalidDimensions, i, 856u32))
+                    }
+                    let h_f = if let Some(hs) = find_attr(attrs.as_slice(), "height") {
+                        parse_length(hs.as_str())?
+                    } else if has_vb {
+                        vb_h
+                    } else {
+                        return Err(media_err(.InvalidDimensions, i, 857u32))
+                    }
+                    if w_f <= 0.0f32 || h_f <= 0.0f32 || w_f > limits.max_width.to_f32() || h_f > limits.max_height.to_f32() {
+                        return Err(media_err(.InvalidDimensions, i, 858u32))
+                    }
+                    width = w_f.round().trunc_i32().to_u32()
+                    height = h_f.round().trunc_i32().to_u32()
+                    let out_bytes = validate_image_rgba_bytes(width, height, limits, i)?
+                    rgba = alloc_zeroed_bytes(out_bytes)
+                    if has_vb {
+                        let sx = width.to_f32() / vb_w
+                        let sy = height.to_f32() / vb_h
+                        let t = Affine2d { a: sx, b: 0.0f32, c: 0.0f32, d: sy, e: (0.0f32 - vb_x) * sx, f: (0.0f32 - vb_y) * sy }
+                        st.transform = affine_mul(st.transform, t)
+                    }
+                    saw_svg = true
+                } else {
+                    let w = width.to_usize()
+                    let h = height.to_usize()
+                    if tag == "rect" {
+                        let x = if let Some(v) = find_attr(attrs.as_slice(), "x") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let y = if let Some(v) = find_attr(attrs.as_slice(), "y") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let rw = if let Some(v) = find_attr(attrs.as_slice(), "width") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let rh = if let Some(v) = find_attr(attrs.as_slice(), "height") { parse_length(v.as_str())? } else { 0.0f32 }
+                        if rw > 0.0f32 && rh > 0.0f32 {
+                            let mut edges: Vec<Edge> = Vec.new()
+                            push_edge(mut edges, st.transform, x, y, x + rw, y, limits.max_svg_segments)?
+                            push_edge(mut edges, st.transform, x + rw, y, x + rw, y + rh, limits.max_svg_segments)?
+                            push_edge(mut edges, st.transform, x + rw, y + rh, x, y + rh, limits.max_svg_segments)?
+                            push_edge(mut edges, st.transform, x, y + rh, x, y, limits.max_svg_segments)?
+                            rasterize_edges(edges.as_slice(), w, h, st.fill, st.opacity * st.fill_opacity, st.even_odd, mut rgba)
+                            if !st.stroke.none && st.stroke_width > 0.0f32 {
+                                let mut se: Vec<Edge> = Vec.new()
+                                let hw = st.stroke_width * 0.5f32
+                                push_stroke_segment(mut se, st.transform, x, y, x + rw, y, hw, limits.max_svg_segments)?
+                                push_stroke_segment(mut se, st.transform, x + rw, y, x + rw, y + rh, hw, limits.max_svg_segments)?
+                                push_stroke_segment(mut se, st.transform, x + rw, y + rh, x, y + rh, hw, limits.max_svg_segments)?
+                                push_stroke_segment(mut se, st.transform, x, y + rh, x, y, hw, limits.max_svg_segments)?
+                                rasterize_edges(se.as_slice(), w, h, st.stroke, st.opacity * st.stroke_opacity, false, mut rgba)
+                            }
+                        }
+                    } else if tag == "circle" {
+                        let cx = if let Some(v) = find_attr(attrs.as_slice(), "cx") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let cy = if let Some(v) = find_attr(attrs.as_slice(), "cy") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let r = if let Some(v) = find_attr(attrs.as_slice(), "r") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let mut edges: Vec<Edge> = Vec.new()
+                        push_ellipse_edges(mut edges, st.transform, cx, cy, r, r, limits.max_svg_segments)?
+                        rasterize_edges(edges.as_slice(), w, h, st.fill, st.opacity * st.fill_opacity, st.even_odd, mut rgba)
+                    } else if tag == "ellipse" {
+                        let cx = if let Some(v) = find_attr(attrs.as_slice(), "cx") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let cy = if let Some(v) = find_attr(attrs.as_slice(), "cy") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let rx = if let Some(v) = find_attr(attrs.as_slice(), "rx") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let ry = if let Some(v) = find_attr(attrs.as_slice(), "ry") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let mut edges: Vec<Edge> = Vec.new()
+                        push_ellipse_edges(mut edges, st.transform, cx, cy, rx, ry, limits.max_svg_segments)?
+                        rasterize_edges(edges.as_slice(), w, h, st.fill, st.opacity * st.fill_opacity, st.even_odd, mut rgba)
+                    } else if tag == "line" {
+                        let x1 = if let Some(v) = find_attr(attrs.as_slice(), "x1") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let y1 = if let Some(v) = find_attr(attrs.as_slice(), "y1") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let x2 = if let Some(v) = find_attr(attrs.as_slice(), "x2") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let y2 = if let Some(v) = find_attr(attrs.as_slice(), "y2") { parse_length(v.as_str())? } else { 0.0f32 }
+                        if !st.stroke.none && st.stroke_width > 0.0f32 {
+                            let mut se: Vec<Edge> = Vec.new()
+                            push_stroke_segment(mut se, st.transform, x1, y1, x2, y2, st.stroke_width * 0.5f32, limits.max_svg_segments)?
+                            rasterize_edges(se.as_slice(), w, h, st.stroke, st.opacity * st.stroke_opacity, false, mut rgba)
+                        }
+                    } else if tag == "polygon" || tag == "polyline" {
+                        if let Some(pts) = find_attr(attrs.as_slice(), "points") {
+                            let pb = pts.as_str().as_bytes()
+                            let mut pi = 0usize
+                            let mut xs: Vec<f32> = Vec.new()
+                            let mut ys: Vec<f32> = Vec.new()
+                            while pi < pb.len() {
+                                pi = skip_ws(pb, pi)
+                                if pi >= pb.len() { break }
+                                let (px, p1) = parse_float_at(pb, pi)?
+                                let (py, p2) = parse_float_at(pb, p1)?
+                                xs.push(px); ys.push(py)
+                                pi = p2
+                            }
+                            if xs.len() >= 2usize {
+                                let mut edges: Vec<Edge> = Vec.new()
+                                let mut k = 0usize
+                                while k + 1usize < xs.len() {
+                                    push_edge(mut edges, st.transform, xs[k], ys[k], xs[k + 1usize], ys[k + 1usize], limits.max_svg_segments)?
+                                    k += 1usize
+                                }
+                                if tag == "polygon" && xs.len() >= 3usize {
+                                    push_edge(mut edges, st.transform, xs[xs.len() - 1usize], ys[ys.len() - 1usize], xs[0usize], ys[0usize], limits.max_svg_segments)?
+                                    rasterize_edges(edges.as_slice(), w, h, st.fill, st.opacity * st.fill_opacity, st.even_odd, mut rgba)
+                                }
+                                if !st.stroke.none && st.stroke_width > 0.0f32 {
+                                    let mut se: Vec<Edge> = Vec.new()
+                                    let hw = st.stroke_width * 0.5f32
+                                    k = 0usize
+                                    while k + 1usize < xs.len() {
+                                        push_stroke_segment(mut se, st.transform, xs[k], ys[k], xs[k + 1usize], ys[k + 1usize], hw, limits.max_svg_segments)?
+                                        k += 1usize
+                                    }
+                                    if tag == "polygon" && xs.len() >= 3usize {
+                                        push_stroke_segment(mut se, st.transform, xs[xs.len() - 1usize], ys[ys.len() - 1usize], xs[0usize], ys[0usize], hw, limits.max_svg_segments)?
+                                    }
+                                    rasterize_edges(se.as_slice(), w, h, st.stroke, st.opacity * st.stroke_opacity, false, mut rgba)
+                                }
+                            }
+                        }
+                    } else if tag == "path" {
+                        if let Some(d) = find_attr(attrs.as_slice(), "d") {
+                            let edges = parse_path_edges(d.as_str(), st.transform, limits.max_svg_segments)?
+                            rasterize_edges(edges.as_slice(), w, h, st.fill, st.opacity * st.fill_opacity, st.even_odd, mut rgba)
+                            if !st.stroke.none && st.stroke_width > 0.0f32 {
+                                let mut se: Vec<Edge> = Vec.new()
+                                let hw = st.stroke_width * 0.5f32
+                                let mut ei = 0usize
+                                while ei < edges.len() {
+                                    let e = edges[ei]
+                                    push_stroke_segment(mut se, affine_identity(), e.x0, e.y0, e.x1, e.y1, hw, limits.max_svg_segments)?
+                                    ei += 1usize
+                                }
+                                rasterize_edges(se.as_slice(), w, h, st.stroke, st.opacity * st.stroke_opacity, false, mut rgba)
+                            }
+                        }
+                    }
+                }
+                if !self_closing {
+                    stack.push(st)
+                }
+            }
+            .EndElem { name: _ } => {
+                if stack.len() > 0usize {
+                    let _ = stack.pop()
+                }
+            }
+            .Text(_) => {}
+        }
+        i += 1usize
+    }
+    if !saw_svg {
+        return Err(media_err(.InvalidHeader, 0usize, 859u32))
+    }
+    Ok(ImageRgba { width: width, height: height, pixels: rgba })
+}

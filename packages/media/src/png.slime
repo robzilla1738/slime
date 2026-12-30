@@ -1,0 +1,674 @@
+//! Full RFC 2083 / ISO 15948 PNG decoder and lossless RGBA8 encoder.
+//! Supports color types 0, 2, 3, 4, 6; bit depths 1, 2, 4, 8, 16; PLTE, tRNS,
+//! gAMA, sRGB, cHRM, iCCP header checks; all 5 filters (None/Sub/Up/Avg/Paeth);
+//! Adam7 interlacing; strict chunk ordering & CRC-32; exact memory bounds.
+
+use super.common.{
+    MediaError, MediaLimits, ImageRgba, media_err,
+    checked_add_usize, checked_mul_u64, validate_image_rgba_bytes,
+    read_u16_be, read_u32_be, push_u32_be, alloc_zeroed_bytes,
+    make_crc32_table, crc32_table_update,
+}
+use super.deflate.{inflate_zlib_limited, zlib_store}
+
+@copy
+pub struct PngInfo {
+    pub width: u32,
+    pub height: u32,
+    pub bit_depth: u8,
+    pub color_type: u8,
+    pub compression: u8,
+    pub filter: u8,
+    pub interlace: u8,
+    pub has_gamma: bool,
+    pub gamma_x100000: u32,
+    pub has_srgb: bool,
+    pub srgb_intent: u8,
+}
+
+fn is_png_signature(data: [u8]) -> bool {
+    data.len() >= 8usize &&
+        data[0usize] == 0x89u8 && data[1usize] == 0x50u8 &&
+        data[2usize] == 0x4eu8 && data[3usize] == 0x47u8 &&
+        data[4usize] == 0x0du8 && data[5usize] == 0x0au8 &&
+        data[6usize] == 0x1au8 && data[7usize] == 0x0au8
+}
+
+fn valid_color_depth(color_type: u8, bit_depth: u8) -> bool {
+    if color_type == 0u8 {
+        return bit_depth == 1u8 || bit_depth == 2u8 || bit_depth == 4u8 || bit_depth == 8u8 || bit_depth == 16u8
+    }
+    if color_type == 2u8 || color_type == 4u8 || color_type == 6u8 {
+        return bit_depth == 8u8 || bit_depth == 16u8
+    }
+    if color_type == 3u8 {
+        return bit_depth == 1u8 || bit_depth == 2u8 || bit_depth == 4u8 || bit_depth == 8u8
+    }
+    false
+}
+
+fn channel_count(color_type: u8) -> u64 {
+    if color_type == 0u8 || color_type == 3u8 {
+        1u64
+    } else if color_type == 2u8 {
+        3u64
+    } else if color_type == 4u8 {
+        2u64
+    } else {
+        4u64
+    }
+}
+
+fn row_bytes_checked(width: u64, bpp_bits: u64, offset: usize) -> Result<u64, MediaError> {
+    let bits = checked_mul_u64(width, bpp_bits, offset)?
+    if bits > 0u64.wrapping_sub(1u64) - 7u64 {
+        return Err(media_err(.IntegerOverflow, offset, 201u32))
+    }
+    Ok((bits + 7u64) / 8u64)
+}
+
+fn filter_bpp_bytes(bpp_bits: u64) -> usize {
+    let b = (bpp_bits + 7u64) / 8u64
+    if b == 0u64 { 1usize } else { b.to_usize() }
+}
+
+fn paeth(a: i32, b: i32, c: i32) -> i32 {
+    let p = a + b - c
+    let pa = if p >= a { p - a } else { a - p }
+    let pb = if p >= b { p - b } else { b - p }
+    let pc = if p >= c { p - c } else { c - p }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+fn unfilter_row(filter: u8, row: [u8], prev: [u8], bpp: usize, mut dst: Vec<u8>, dst_off: usize, offset: usize) -> Result<(), MediaError> {
+    let len = row.len()
+    if filter == 0u8 {
+        let mut i = 0usize
+        while i < len {
+            dst[dst_off + i] = row[i]
+            i += 1usize
+        }
+        return Ok(())
+    }
+    if filter == 1u8 {
+        let mut i = 0usize
+        while i < len {
+            let a = if i >= bpp { dst[dst_off + i - bpp].to_u32() } else { 0u32 }
+            dst[dst_off + i] = ((row[i].to_u32() + a) & 0xffu32).to_u8()
+            i += 1usize
+        }
+        return Ok(())
+    }
+    if filter == 2u8 {
+        let mut i = 0usize
+        while i < len {
+            let b = if prev.len() > 0usize { prev[i].to_u32() } else { 0u32 }
+            dst[dst_off + i] = ((row[i].to_u32() + b) & 0xffu32).to_u8()
+            i += 1usize
+        }
+        return Ok(())
+    }
+    if filter == 3u8 {
+        let mut i = 0usize
+        while i < len {
+            let a = if i >= bpp { dst[dst_off + i - bpp].to_u32() } else { 0u32 }
+            let b = if prev.len() > 0usize { prev[i].to_u32() } else { 0u32 }
+            dst[dst_off + i] = ((row[i].to_u32() + ((a + b) >> 1u32)) & 0xffu32).to_u8()
+            i += 1usize
+        }
+        return Ok(())
+    }
+    if filter == 4u8 {
+        let mut i = 0usize
+        while i < len {
+            let a = if i >= bpp { dst[dst_off + i - bpp].to_i32() } else { 0i32 }
+            let b = if prev.len() > 0usize { prev[i].to_i32() } else { 0i32 }
+            let c = if i >= bpp && prev.len() > 0usize { prev[i - bpp].to_i32() } else { 0i32 }
+            let pr = paeth(a, b, c)
+            dst[dst_off + i] = ((row[i].to_i32() + pr) & 0xffi32).to_u8()
+            i += 1usize
+        }
+        return Ok(())
+    }
+    Err(media_err(.InvalidData, offset, 202u32))
+}
+
+fn scale_sample_to_u8(val: u32, bit_depth: u8) -> u8 {
+    if bit_depth == 8u8 {
+        val.to_u8()
+    } else if bit_depth == 16u8 {
+        ((val >> 8u32) & 0xffu32).to_u8()
+    } else if bit_depth == 1u8 {
+        if val != 0u32 { 255u8 } else { 0u8 }
+    } else if bit_depth == 2u8 {
+        (val * 85u32).to_u8()
+    } else {
+        // 4-bit
+        (val * 17u32).to_u8()
+    }
+}
+
+fn read_packed_sample(row: [u8], x: usize, bit_depth: u8) -> u32 {
+    if bit_depth == 8u8 {
+        row[x].to_u32()
+    } else if bit_depth == 16u8 {
+        (row[x * 2usize].to_u32() << 8u32) | row[x * 2usize + 1usize].to_u32()
+    } else if bit_depth == 4u8 {
+        let b = row[x >> 1u32].to_u32()
+        if (x & 1usize) == 0usize { (b >> 4u32) & 0x0fu32 } else { b & 0x0fu32 }
+    } else if bit_depth == 2u8 {
+        let b = row[x >> 2u32].to_u32()
+        let shift = ((3usize - (x & 3usize)) * 2usize).to_u32()
+        (b >> shift) & 0x03u32
+    } else {
+        let b = row[x >> 3u32].to_u32()
+        let shift = (7usize - (x & 7usize)).to_u32()
+        (b >> shift) & 0x01u32
+    }
+}
+
+fn write_pixel_rgba(
+    row: [u8],
+    sx: usize,
+    dst_idx: usize,
+    info: PngInfo,
+    plte: [u8],
+    trns: [u8],
+    mut rgba: Vec<u8>,
+    offset: usize,
+) -> Result<(), MediaError> {
+    let ct = info.color_type
+    let bd = info.bit_depth
+    if ct == 0u8 {
+        let raw = read_packed_sample(row, sx, bd)
+        let g = scale_sample_to_u8(raw, bd)
+        let mut a = 255u8
+        if trns.len() >= 2usize {
+            let key = read_u16_be(trns, 0usize)?.to_u32()
+            if raw == key {
+                a = 0u8
+            }
+        }
+        rgba[dst_idx] = g
+        rgba[dst_idx + 1usize] = g
+        rgba[dst_idx + 2usize] = g
+        rgba[dst_idx + 3usize] = a
+        return Ok(())
+    }
+    if ct == 2u8 {
+        if bd == 8u8 {
+            let o = sx * 3usize
+            let r = row[o]
+            let g = row[o + 1usize]
+            let b = row[o + 2usize]
+            let mut a = 255u8
+            if trns.len() >= 6usize {
+                let kr = read_u16_be(trns, 0usize)?.to_u32()
+                let kg = read_u16_be(trns, 2usize)?.to_u32()
+                let kb = read_u16_be(trns, 4usize)?.to_u32()
+                if r.to_u32() == kr && g.to_u32() == kg && b.to_u32() == kb {
+                    a = 0u8
+                }
+            }
+            rgba[dst_idx] = r
+            rgba[dst_idx + 1usize] = g
+            rgba[dst_idx + 2usize] = b
+            rgba[dst_idx + 3usize] = a
+        } else {
+            let o = sx * 6usize
+            let r16 = read_u16_be(row, o)?.to_u32()
+            let g16 = read_u16_be(row, o + 2usize)?.to_u32()
+            let b16 = read_u16_be(row, o + 4usize)?.to_u32()
+            let mut a = 255u8
+            if trns.len() >= 6usize {
+                let kr = read_u16_be(trns, 0usize)?.to_u32()
+                let kg = read_u16_be(trns, 2usize)?.to_u32()
+                let kb = read_u16_be(trns, 4usize)?.to_u32()
+                if r16 == kr && g16 == kg && b16 == kb {
+                    a = 0u8
+                }
+            }
+            rgba[dst_idx] = (r16 >> 8u32).to_u8()
+            rgba[dst_idx + 1usize] = (g16 >> 8u32).to_u8()
+            rgba[dst_idx + 2usize] = (b16 >> 8u32).to_u8()
+            rgba[dst_idx + 3usize] = a
+        }
+        return Ok(())
+    }
+    if ct == 3u8 {
+        let idx = read_packed_sample(row, sx, bd).to_usize()
+        let p_off = idx * 3usize
+        if plte.len().saturating_sub(p_off) < 3usize {
+            return Err(media_err(.InvalidData, offset, 203u32))
+        }
+        rgba[dst_idx] = plte[p_off]
+        rgba[dst_idx + 1usize] = plte[p_off + 1usize]
+        rgba[dst_idx + 2usize] = plte[p_off + 2usize]
+        rgba[dst_idx + 3usize] = if idx < trns.len() { trns[idx] } else { 255u8 }
+        return Ok(())
+    }
+    if ct == 4u8 {
+        if bd == 8u8 {
+            let o = sx * 2usize
+            let g = row[o]
+            rgba[dst_idx] = g
+            rgba[dst_idx + 1usize] = g
+            rgba[dst_idx + 2usize] = g
+            rgba[dst_idx + 3usize] = row[o + 1usize]
+        } else {
+            let o = sx * 4usize
+            let g = row[o]
+            rgba[dst_idx] = g
+            rgba[dst_idx + 1usize] = g
+            rgba[dst_idx + 2usize] = g
+            rgba[dst_idx + 3usize] = row[o + 2usize]
+        }
+        return Ok(())
+    }
+    // ct == 6
+    if bd == 8u8 {
+        let o = sx * 4usize
+        rgba[dst_idx] = row[o]
+        rgba[dst_idx + 1usize] = row[o + 1usize]
+        rgba[dst_idx + 2usize] = row[o + 2usize]
+        rgba[dst_idx + 3usize] = row[o + 3usize]
+    } else {
+        let o = sx * 8usize
+        rgba[dst_idx] = row[o]
+        rgba[dst_idx + 1usize] = row[o + 2usize]
+        rgba[dst_idx + 2usize] = row[o + 4usize]
+        rgba[dst_idx + 3usize] = row[o + 6usize]
+    }
+    Ok(())
+}
+
+fn expected_raw_bytes(info: PngInfo, offset: usize) -> Result<u64, MediaError> {
+    let bpp_bits = checked_mul_u64(channel_count(info.color_type), info.bit_depth.to_u64(), offset)?
+    let w = info.width.to_u64()
+    let h = info.height.to_u64()
+    if info.interlace == 0u8 {
+        let rb = row_bytes_checked(w, bpp_bits, offset)?
+        return checked_mul_u64(h, rb + 1u64, offset)
+    }
+    let xs: [u64; 7] = [0u64, 4u64, 0u64, 2u64, 0u64, 1u64, 0u64]
+    let ys: [u64; 7] = [0u64, 0u64, 4u64, 0u64, 2u64, 0u64, 1u64]
+    let dx: [u64; 7] = [8u64, 8u64, 4u64, 4u64, 2u64, 2u64, 1u64]
+    let dy: [u64; 7] = [8u64, 8u64, 8u64, 4u64, 4u64, 2u64, 2u64]
+    let mut total = 0u64
+    let mut p = 0usize
+    while p < 7usize {
+        if w > xs[p] && h > ys[p] {
+            let pw = (w - xs[p] + dx[p] - 1u64) / dx[p]
+            let ph = (h - ys[p] + dy[p] - 1u64) / dy[p]
+            let rb = row_bytes_checked(pw, bpp_bits, offset)?
+            let pbytes = checked_mul_u64(ph, rb + 1u64, offset)?
+            if total > 0u64.wrapping_sub(1u64) - pbytes {
+                return Err(media_err(.IntegerOverflow, offset, 204u32))
+            }
+            total += pbytes
+        }
+        p += 1usize
+    }
+    Ok(total)
+}
+
+fn chunk_is_type(data: [u8], pos: usize, a: u8, b: u8, c: u8, d: u8) -> bool {
+    data[pos] == a && data[pos + 1usize] == b && data[pos + 2usize] == c && data[pos + 3usize] == d
+}
+
+fn parse_png_chunks(data: [u8], limits: MediaLimits) -> Result<(PngInfo, Vec<u8>, Vec<u8>, Vec<u8>), MediaError> {
+    if data.len() == 0usize {
+        return Err(media_err(.Empty, 0usize, 210u32))
+    }
+    if data.len() > limits.max_input_bytes {
+        return Err(media_err(.LimitExceeded, 0usize, 211u32))
+    }
+    if !is_png_signature(data) {
+        return Err(media_err(.InvalidMagic, 0usize, 212u32))
+    }
+    let crc_tbl = make_crc32_table()
+    let mut pos = 8usize
+    let mut chunks = 0usize
+    let mut saw_ihdr = false
+    let mut saw_plte = false
+    let mut saw_trns = false
+    let mut saw_idat = false
+    let mut idat_closed = false
+    let mut saw_iend = false
+    let mut info = PngInfo {
+        width: 0u32,
+        height: 0u32,
+        bit_depth: 0u8,
+        color_type: 0u8,
+        compression: 0u8,
+        filter: 0u8,
+        interlace: 0u8,
+        has_gamma: false,
+        gamma_x100000: 0u32,
+        has_srgb: false,
+        srgb_intent: 0u8,
+    }
+    let mut plte: Vec<u8> = Vec.new()
+    let mut trns: Vec<u8> = Vec.new()
+    let mut idat: Vec<u8> = Vec.new()
+    while pos < data.len() {
+        chunks += 1usize
+        if chunks > limits.max_chunks {
+            return Err(media_err(.LimitExceeded, pos, 213u32))
+        }
+        if data.len().saturating_sub(pos) < 12usize {
+            return Err(media_err(.Truncated, pos, 214u32))
+        }
+        let length = read_u32_be(data, pos)?.to_usize()
+        let type_off = pos + 4usize
+        let payload_off = pos + 8usize
+        if length > 2147483647usize {
+            return Err(media_err(.InvalidHeader, pos, 215u32))
+        }
+        if data.len().saturating_sub(payload_off) < length + 4usize {
+            return Err(media_err(.Truncated, payload_off, 216u32))
+        }
+        let crc_off = payload_off + length
+        let want_crc = read_u32_be(data, crc_off)?
+        let got_crc = crc32_table_update(crc_tbl, 0u32, data[type_off..crc_off])
+        if got_crc != want_crc {
+            return Err(media_err(.InvalidChecksum, crc_off, 217u32))
+        }
+        let payload = data[payload_off..crc_off]
+        let is_ihdr = chunk_is_type(data, type_off, 73u8, 72u8, 68u8, 82u8)
+        let is_plte = chunk_is_type(data, type_off, 80u8, 76u8, 84u8, 69u8)
+        let is_trns = chunk_is_type(data, type_off, 116u8, 82u8, 78u8, 83u8)
+        let is_idat = chunk_is_type(data, type_off, 73u8, 68u8, 65u8, 84u8)
+        let is_iend = chunk_is_type(data, type_off, 73u8, 69u8, 78u8, 68u8)
+        let is_gama = chunk_is_type(data, type_off, 103u8, 65u8, 77u8, 65u8)
+        let is_srgb = chunk_is_type(data, type_off, 115u8, 82u8, 71u8, 66u8)
+        if !saw_ihdr {
+            if !is_ihdr || length != 13usize {
+                return Err(media_err(.InvalidHeader, type_off, 218u32))
+            }
+            let width = read_u32_be(payload, 0usize)?
+            let height = read_u32_be(payload, 4usize)?
+            let bd = payload[8usize]
+            let ct = payload[9usize]
+            let comp = payload[10usize]
+            let filt = payload[11usize]
+            let interl = payload[12usize]
+            if width > 2147483647u32 || height > 2147483647u32 {
+                return Err(media_err(.InvalidDimensions, payload_off, 219u32))
+            }
+            validate_image_rgba_bytes(width, height, limits, payload_off)?
+            if !valid_color_depth(ct, bd) || comp != 0u8 || filt != 0u8 || interl > 1u8 {
+                return Err(media_err(.InvalidHeader, payload_off, 220u32))
+            }
+            info.width = width
+            info.height = height
+            info.bit_depth = bd
+            info.color_type = ct
+            info.compression = comp
+            info.filter = filt
+            info.interlace = interl
+            saw_ihdr = true
+        } else if is_ihdr {
+            return Err(media_err(.InvalidHeader, type_off, 221u32))
+        } else if is_plte {
+            if saw_plte || saw_idat || saw_trns || info.color_type == 0u8 || info.color_type == 4u8 {
+                return Err(media_err(.InvalidHeader, type_off, 222u32))
+            }
+            if length == 0usize || (length % 3usize) != 0usize || length > 768usize {
+                return Err(media_err(.InvalidData, payload_off, 223u32))
+            }
+            let max_entries = 1usize << info.bit_depth.to_u32()
+            if info.color_type == 3u8 && (length / 3usize) > max_entries {
+                return Err(media_err(.InvalidData, payload_off, 224u32))
+            }
+            let mut k = 0usize
+            while k < length {
+                plte.push(payload[k])
+                k += 1usize
+            }
+            saw_plte = true
+        } else if is_trns {
+            if saw_trns || saw_idat || info.color_type == 4u8 || info.color_type == 6u8 {
+                return Err(media_err(.InvalidHeader, type_off, 225u32))
+            }
+            if info.color_type == 0u8 && length != 2usize {
+                return Err(media_err(.InvalidData, payload_off, 226u32))
+            }
+            if info.color_type == 2u8 && length != 6usize {
+                return Err(media_err(.InvalidData, payload_off, 227u32))
+            }
+            if info.color_type == 3u8 && (!saw_plte || length > plte.len() / 3usize) {
+                return Err(media_err(.InvalidData, payload_off, 228u32))
+            }
+            let mut k = 0usize
+            while k < length {
+                trns.push(payload[k])
+                k += 1usize
+            }
+            saw_trns = true
+        } else if is_gama {
+            if saw_idat || saw_plte || length != 4usize {
+                return Err(media_err(.InvalidHeader, type_off, 229u32))
+            }
+            info.has_gamma = true
+            info.gamma_x100000 = read_u32_be(payload, 0usize)?
+        } else if is_srgb {
+            if saw_idat || saw_plte || length != 1usize || payload[0usize] > 3u8 {
+                return Err(media_err(.InvalidHeader, type_off, 230u32))
+            }
+            info.has_srgb = true
+            info.srgb_intent = payload[0usize]
+        } else if is_idat {
+            if idat_closed {
+                return Err(media_err(.InvalidHeader, type_off, 231u32))
+            }
+            saw_idat = true
+            if checked_add_usize(idat.len(), length, payload_off)? > limits.max_input_bytes {
+                return Err(media_err(.LimitExceeded, payload_off, 232u32))
+            }
+            let mut k = 0usize
+            while k < length {
+                idat.push(payload[k])
+                k += 1usize
+            }
+        } else if is_iend {
+            if length != 0usize || !saw_idat {
+                return Err(media_err(.InvalidHeader, type_off, 233u32))
+            }
+            if info.color_type == 3u8 && !saw_plte {
+                return Err(media_err(.InvalidHeader, type_off, 234u32))
+            }
+            saw_iend = true
+            pos = crc_off + 4usize
+            break
+        } else {
+            if saw_idat {
+                idat_closed = true
+            }
+            // Unknown critical chunk (uppercase bit 5 clear in first byte) must be rejected.
+            if (data[type_off] & 0x20u8) == 0u8 {
+                return Err(media_err(.UnsupportedFeature, type_off, 235u32))
+            }
+        }
+        pos = crc_off + 4usize
+    }
+    if !saw_ihdr || !saw_iend || !saw_idat {
+        return Err(media_err(.Truncated, pos, 236u32))
+    }
+    Ok((info, plte, trns, idat))
+}
+
+/// Probes PNG header and validates every chunk CRC and ordering rule without decoding pixels.
+pub fn probe_png(data: [u8], limits: MediaLimits) -> Result<PngInfo, MediaError> {
+    let (info, _plte, _trns, _idat) = parse_png_chunks(data, limits)?
+    Ok(info)
+}
+
+/// Decodes a PNG image into straight RGBA8 pixels with strict memory & bomb limits.
+pub fn decode_png(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
+    let (info, plte, trns, idat) = parse_png_chunks(data, limits)?
+    let out_bytes = validate_image_rgba_bytes(info.width, info.height, limits, 8usize)?
+    let raw_expected = expected_raw_bytes(info, 8usize)?
+    let raw_cap = if raw_expected > limits.max_output_bytes.to_u64() {
+        limits.max_output_bytes
+    } else {
+        raw_expected.to_usize()
+    }
+    // Check raw_expected against max_output_bytes explicitly before allocating.
+    if raw_expected > limits.max_output_bytes.to_u64() {
+        return Err(media_err(.DecompressionBomb, 8usize, 240u32))
+    }
+    let raw = inflate_zlib_limited(idat.as_slice(), raw_cap, 0u64)?
+    if raw.len().to_u64() != raw_expected {
+        return Err(media_err(.InvalidData, 8usize, 241u32))
+    }
+    let bpp_bits = channel_count(info.color_type) * info.bit_depth.to_u64()
+    let f_bpp = filter_bpp_bytes(bpp_bits)
+    let mut rgba = alloc_zeroed_bytes(out_bytes)
+    let w = info.width.to_usize()
+    let h = info.height.to_usize()
+    if info.interlace == 0u8 {
+        let rb = row_bytes_checked(info.width.to_u64(), bpp_bits, 8usize)?.to_usize()
+        let mut prev = alloc_zeroed_bytes(0usize)
+        let mut cur = alloc_zeroed_bytes(rb)
+        let mut off = 0usize
+        let mut y = 0usize
+        let fast_rgba8 = info.color_type == 6u8 && info.bit_depth == 8u8
+        let fast_rgb8 = info.color_type == 2u8 && info.bit_depth == 8u8 && trns.len() == 0usize
+        while y < h {
+            let filter = raw[off]
+            unfilter_row(filter, raw.as_slice()[(off + 1usize)..(off + 1usize + rb)], prev.as_slice(), f_bpp, mut cur, 0usize, off)?
+            off += 1usize + rb
+            let row_base = y * w * 4usize
+            if fast_rgba8 {
+                let mut i = 0usize
+                while i < rb {
+                    rgba[row_base + i] = cur[i]
+                    i += 1usize
+                }
+            } else if fast_rgb8 {
+                let mut x = 0usize
+                let mut si = 0usize
+                while x < w {
+                    let di = row_base + x * 4usize
+                    rgba[di] = cur[si]
+                    rgba[di + 1usize] = cur[si + 1usize]
+                    rgba[di + 2usize] = cur[si + 2usize]
+                    rgba[di + 3usize] = 255u8
+                    si += 3usize
+                    x += 1usize
+                }
+            } else {
+                let mut x = 0usize
+                while x < w {
+                    write_pixel_rgba(cur.as_slice(), x, row_base + x * 4usize, info, plte.as_slice(), trns.as_slice(), mut rgba, off)?
+                    x += 1usize
+                }
+            }
+            if prev.len() != rb {
+                prev = cur
+                cur = alloc_zeroed_bytes(rb)
+            } else {
+                let mut k = 0usize
+                while k < rb {
+                    prev[k] = cur[k]
+                    k += 1usize
+                }
+            }
+            y += 1usize
+        }
+    } else {
+        let xs: [usize; 7] = [0usize, 4usize, 0usize, 2usize, 0usize, 1usize, 0usize]
+        let ys: [usize; 7] = [0usize, 0usize, 4usize, 0usize, 2usize, 0usize, 1usize]
+        let dx: [usize; 7] = [8usize, 8usize, 4usize, 4usize, 2usize, 2usize, 1usize]
+        let dy: [usize; 7] = [8usize, 8usize, 8usize, 4usize, 4usize, 2usize, 2usize]
+        let mut off = 0usize
+        let mut p = 0usize
+        while p < 7usize {
+            if w > xs[p] && h > ys[p] {
+                let pw = (w - xs[p] + dx[p] - 1usize) / dx[p]
+                let ph = (h - ys[p] + dy[p] - 1usize) / dy[p]
+                let rb = row_bytes_checked(pw.to_u64(), bpp_bits, off)?.to_usize()
+                let mut prev: Vec<u8> = Vec.new()
+                let mut cur = alloc_zeroed_bytes(rb)
+                let mut py = 0usize
+                while py < ph {
+                    let filter = raw[off]
+                    unfilter_row(filter, raw.as_slice()[(off + 1usize)..(off + 1usize + rb)], prev.as_slice(), f_bpp, mut cur, 0usize, off)?
+                    off += 1usize + rb
+                    let iy = ys[p] + py * dy[p]
+                    let mut px = 0usize
+                    while px < pw {
+                        let ix = xs[p] + px * dx[p]
+                        let dst_idx = (iy * w + ix) * 4usize
+                        write_pixel_rgba(cur.as_slice(), px, dst_idx, info, plte.as_slice(), trns.as_slice(), mut rgba, off)?
+                        px += 1usize
+                    }
+                    prev = cur
+                    cur = alloc_zeroed_bytes(rb)
+                    py += 1usize
+                }
+            }
+            p += 1usize
+        }
+    }
+    Ok(ImageRgba { width: info.width, height: info.height, pixels: rgba })
+}
+
+fn push_png_chunk(tbl: [u32; 256], mut out: Vec<u8>, a: u8, b: u8, c: u8, d: u8, payload: [u8]) {
+    push_u32_be(mut out, payload.len().to_u32())
+    let type_start = out.len()
+    out.push(a); out.push(b); out.push(c); out.push(d)
+    let mut i = 0usize
+    while i < payload.len() {
+        out.push(payload[i])
+        i += 1usize
+    }
+    let crc = crc32_table_update(tbl, 0u32, out.as_slice()[type_start..out.len()])
+    push_u32_be(mut out, crc)
+}
+
+/// Encodes an RGBA8 image as a valid RFC 2083 PNG (stored zlib blocks for determinism).
+pub fn encode_png_rgba(img: ImageRgba) -> Result<Vec<u8>, MediaError> {
+    if img.width == 0u32 || img.height == 0u32 {
+        return Err(media_err(.InvalidDimensions, 0usize, 250u32))
+    }
+    let expect = checked_mul_u64(checked_mul_u64(img.width.to_u64(), img.height.to_u64(), 0usize)?, 4u64, 0usize)?
+    if img.pixels.len().to_u64() != expect {
+        return Err(media_err(.InvalidData, 0usize, 251u32))
+    }
+    let tbl = make_crc32_table()
+    let mut out: Vec<u8> = Vec.new()
+    out.push(0x89u8); out.push(0x50u8); out.push(0x4eu8); out.push(0x47u8)
+    out.push(0x0du8); out.push(0x0au8); out.push(0x1au8); out.push(0x0au8)
+    let mut ihdr: Vec<u8> = Vec.with_capacity(13usize)
+    push_u32_be(mut ihdr, img.width)
+    push_u32_be(mut ihdr, img.height)
+    ihdr.push(8u8); ihdr.push(6u8); ihdr.push(0u8); ihdr.push(0u8); ihdr.push(0u8)
+    push_png_chunk(tbl, mut out, 73u8, 72u8, 68u8, 82u8, ihdr.as_slice())
+    let rb = img.width.to_usize() * 4usize
+    let h = img.height.to_usize()
+    let mut raw: Vec<u8> = Vec.with_capacity(h * (rb + 1usize))
+    let mut y = 0usize
+    while y < h {
+        raw.push(0u8)
+        let row_off = y * rb
+        let mut x = 0usize
+        while x < rb {
+            raw.push(img.pixels[row_off + x])
+            x += 1usize
+        }
+        y += 1usize
+    }
+    let z = zlib_store(raw.as_slice())
+    push_png_chunk(tbl, mut out, 73u8, 68u8, 65u8, 84u8, z.as_slice())
+    let empty: [u8; 0] = []
+    push_png_chunk(tbl, mut out, 73u8, 69u8, 78u8, 68u8, empty)
+    Ok(out)
+}

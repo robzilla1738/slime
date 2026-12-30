@@ -1,0 +1,464 @@
+//! Fast memory-bounded RFC 1951 DEFLATE & RFC 1950 zlib decoder with
+//! 9-bit lookup tables, strict compression-ratio bomb checks, and Adler-32
+//! verification. Also provides stored-block zlib framing for deterministic tests.
+
+use super.common.{MediaError, MediaErrorKind, MediaLimits, media_err, adler32_fast}
+
+struct BitReader {
+    data: Vec<u8>,
+    pos: usize,
+    end: usize,
+    buf: u64,
+    bits: u32,
+}
+
+impl BitReader {
+    fn from_slice(src: [u8]) -> BitReader {
+        let mut v: Vec<u8> = Vec.with_capacity(src.len())
+        let mut i = 0usize
+        while i < src.len() {
+            v.push(src[i])
+            i += 1usize
+        }
+        BitReader { data: v, pos: 0usize, end: src.len(), buf: 0u64, bits: 0u32 }
+    }
+
+    fn refill(mut self) {
+        while self.bits <= 56u32 && self.pos < self.end {
+            self.buf = self.buf | (self.data[self.pos].to_u64() << self.bits)
+            self.pos += 1usize
+            self.bits += 8u32
+        }
+    }
+
+    fn read_bits(mut self, count: u32) -> Result<u32, MediaError> {
+        if count == 0u32 {
+            return Ok(0u32)
+        }
+        while self.bits < count {
+            if self.pos >= self.end {
+                return Err(media_err(.Truncated, self.pos, 100u32))
+            }
+            self.buf = self.buf | (self.data[self.pos].to_u64() << self.bits)
+            self.pos += 1usize
+            self.bits += 8u32
+        }
+        let mask = (1u64 << count) - 1u64
+        let v = (self.buf & mask).to_u32()
+        self.buf = self.buf >> count
+        self.bits -= count
+        Ok(v)
+    }
+
+    fn align_byte(mut self) {
+        let drop = self.bits & 7u32
+        if drop > 0u32 {
+            self.buf = self.buf >> drop
+            self.bits -= drop
+        }
+    }
+}
+
+/// Fast 9-bit lookup entry: `(len << 16) | symbol` (0 = empty/invalid, len > 9 uses slow path).
+struct FastHuff {
+    fast: [u32; 512],
+    counts: [u32; 16],
+    symbols: Vec<u32>,
+    max_len: usize,
+}
+
+fn bit_reverse_9(x: u32, len: u32) -> usize {
+    let mut v = x
+    let mut r = 0u32
+    let mut i = 0u32
+    while i < len {
+        r = (r << 1u32) | (v & 1u32)
+        v = v >> 1u32
+        i += 1u32
+    }
+    r.to_usize()
+}
+
+fn build_fast_huff(lengths: [u32], offset: usize) -> Result<FastHuff, MediaError> {
+    let mut counts: [u32; 16] = [0u32; 16]
+    let mut max_len = 0usize
+    let mut i = 0usize
+    while i < lengths.len() {
+        let l = lengths[i]
+        if l > 15u32 {
+            return Err(media_err(.InvalidData, offset, 101u32))
+        }
+        if l > 0u32 {
+            let lu = l.to_usize()
+            counts[lu] += 1u32
+            if lu > max_len {
+                max_len = lu
+            }
+        }
+        i += 1usize
+    }
+    let mut offs: [usize; 16] = [0usize; 16]
+    let mut next_code: [u32; 16] = [0u32; 16]
+    let mut left = 1i32
+    let mut sum = 0usize
+    let mut code = 0u32
+    let mut bits = 1usize
+    while bits < 16usize {
+        offs[bits] = sum
+        code = (code + counts[bits - 1usize]) << 1u32
+        next_code[bits] = code
+        left = (left << 1u32) - counts[bits].to_i32()
+        if left < 0i32 {
+            return Err(media_err(.InvalidData, offset, 102u32))
+        }
+        sum += counts[bits].to_usize()
+        bits += 1usize
+    }
+    let mut syms: Vec<u32> = Vec.with_capacity(sum)
+    let mut z = 0usize
+    while z < sum {
+        syms.push(0u32)
+        z += 1usize
+    }
+    let mut fast: [u32; 512] = [0u32; 512]
+    i = 0usize
+    while i < lengths.len() {
+        let lu = lengths[i].to_usize()
+        if lu != 0usize {
+            let sym = i.to_u32()
+            syms[offs[lu]] = sym
+            offs[lu] += 1usize
+            let c = next_code[lu]
+            next_code[lu] += 1u32
+            if lu <= 9usize {
+                let rev = bit_reverse_9(c, lu.to_u32())
+                let step = 1usize << lu.to_u32()
+                let entry = (lu.to_u32() << 16u32) | sym
+                let mut idx = rev
+                while idx < 512usize {
+                    fast[idx] = entry
+                    idx += step
+                }
+            }
+        }
+        i += 1usize
+    }
+    Ok(FastHuff { fast: fast, counts: counts, symbols: syms, max_len: max_len })
+}
+
+fn decode_huff_fast(mut br: BitReader, tbl: FastHuff) -> Result<u32, MediaError> {
+    if br.bits < 15u32 {
+        br.refill()
+    }
+    if br.bits > 0u32 {
+        let peek = (br.buf & 511u64).to_usize()
+        let entry = tbl.fast[peek]
+        if entry != 0u32 {
+            let elen = entry >> 16u32
+            if br.bits >= elen {
+                br.buf = br.buf >> elen
+                br.bits -= elen
+                return Ok(entry & 0xffffu32)
+            }
+            return Err(media_err(.Truncated, br.pos, 103u32))
+        }
+    }
+    let mut code = 0u32
+    let mut first = 0u32
+    let mut idx = 0usize
+    let mut len = 1usize
+    while len <= tbl.max_len {
+        code = code | br.read_bits(1u32)?
+        let count = tbl.counts[len]
+        if code < first + count {
+            return Ok(tbl.symbols[idx + (code - first).to_usize()])
+        }
+        idx += count.to_usize()
+        first = (first + count) << 1u32
+        code = code << 1u32
+        len += 1usize
+    }
+    Err(media_err(.InvalidData, br.pos, 104u32))
+}
+
+fn check_out_cap(cur: usize, add: usize, max_out: usize, max_ratio_bytes: u64, offset: usize) -> Result<(), MediaError> {
+    if max_out.saturating_sub(cur) < add {
+        return Err(media_err(.DecompressionBomb, offset, 105u32))
+    }
+    let next = cur.to_u64() + add.to_u64()
+    if next > max_ratio_bytes {
+        return Err(media_err(.DecompressionBomb, offset, 106u32))
+    }
+    Ok(())
+}
+
+fn decode_huff_block(
+    mut br: BitReader,
+    ll: FastHuff,
+    dt: FastHuff,
+    mut out: Vec<u8>,
+    max_out: usize,
+    max_ratio_bytes: u64,
+) -> Result<(), MediaError> {
+    let len_base: [usize; 29] = [
+        3usize, 4usize, 5usize, 6usize, 7usize, 8usize, 9usize, 10usize,
+        11usize, 13usize, 15usize, 17usize, 19usize, 23usize, 27usize, 31usize,
+        35usize, 43usize, 51usize, 59usize, 67usize, 83usize, 99usize, 115usize,
+        131usize, 163usize, 195usize, 227usize, 258usize,
+    ]
+    let len_extra: [u32; 29] = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        1u32, 1u32, 1u32, 1u32, 2u32, 2u32, 2u32, 2u32,
+        3u32, 3u32, 3u32, 3u32, 4u32, 4u32, 4u32, 4u32,
+        5u32, 5u32, 5u32, 5u32, 0u32,
+    ]
+    let dist_base: [usize; 30] = [
+        1usize, 2usize, 3usize, 4usize, 5usize, 7usize, 9usize, 13usize,
+        17usize, 25usize, 33usize, 49usize, 65usize, 97usize, 129usize, 193usize,
+        257usize, 385usize, 513usize, 769usize, 1025usize, 1537usize, 2049usize, 3073usize,
+        4097usize, 6145usize, 8193usize, 12289usize, 16385usize, 24577usize,
+    ]
+    let dist_extra: [u32; 30] = [
+        0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 2u32, 2u32,
+        3u32, 3u32, 4u32, 4u32, 5u32, 5u32, 6u32, 6u32,
+        7u32, 7u32, 8u32, 8u32, 9u32, 9u32, 10u32, 10u32,
+        11u32, 11u32, 12u32, 12u32, 13u32, 13u32,
+    ]
+    while true {
+        let sym = decode_huff_fast(mut br, ll)?
+        if sym < 256u32 {
+            check_out_cap(out.len(), 1usize, max_out, max_ratio_bytes, br.pos)?
+            out.push(sym.to_u8())
+        } else if sym == 256u32 {
+            return Ok(())
+        } else if sym <= 285u32 {
+            let li = (sym - 257u32).to_usize()
+            let length = len_base[li] + br.read_bits(len_extra[li])?.to_usize()
+            let dsym = decode_huff_fast(mut br, dt)?.to_usize()
+            if dsym >= 30usize {
+                return Err(media_err(.InvalidData, br.pos, 107u32))
+            }
+            let dist = dist_base[dsym] + br.read_bits(dist_extra[dsym])?.to_usize()
+            if dist == 0usize || dist > out.len() {
+                return Err(media_err(.InvalidData, br.pos, 108u32))
+            }
+            check_out_cap(out.len(), length, max_out, max_ratio_bytes, br.pos)?
+            let mut k = 0usize
+            while k < length {
+                let b = out[out.len() - dist]
+                out.push(b)
+                k += 1usize
+            }
+        } else {
+            return Err(media_err(.InvalidData, br.pos, 109u32))
+        }
+    }
+    Ok(())
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE stream with explicit output & bomb ratio caps.
+pub fn inflate_raw_limited(
+    data: [u8],
+    max_output_bytes: usize,
+    max_compression_ratio: u64,
+) -> Result<Vec<u8>, MediaError> {
+    let max_ratio_bytes = if max_compression_ratio == 0u64 {
+        max_output_bytes.to_u64()
+    } else {
+        let in_len = if data.len() == 0usize { 1u64 } else { data.len().to_u64() }
+        let max_u = 0u64.wrapping_sub(1u64)
+        if in_len > max_u / max_compression_ratio {
+            max_output_bytes.to_u64()
+        } else {
+            let r = in_len * max_compression_ratio
+            let floor = 65536u64
+            if r < floor { floor } else { r }
+        }
+    }
+    let mut br = BitReader.from_slice(data)
+    let mut init_cap = data.len() * 2usize
+    if init_cap > max_output_bytes {
+        init_cap = max_output_bytes
+    }
+    if init_cap > 16777216usize {
+        init_cap = 16777216usize
+    }
+    let mut out: Vec<u8> = Vec.with_capacity(init_cap)
+    let mut done = false
+    while !done {
+        let bfinal = br.read_bits(1u32)?
+        let btype = br.read_bits(2u32)?
+        done = bfinal != 0u32
+        if btype == 0u32 {
+            br.align_byte()
+            let len = br.read_bits(16u32)?
+            let nlen = br.read_bits(16u32)?
+            if (len ^ 0xffffu32) != nlen {
+                return Err(media_err(.InvalidData, br.pos, 110u32))
+            }
+            check_out_cap(out.len(), len.to_usize(), max_output_bytes, max_ratio_bytes, br.pos)?
+            let mut i = 0u32
+            while i < len {
+                out.push(br.read_bits(8u32)?.to_u8())
+                i += 1u32
+            }
+        } else if btype == 1u32 {
+            let mut ll_lens: Vec<u32> = Vec.with_capacity(288usize)
+            let mut i = 0usize
+            while i < 288usize {
+                let v = if i <= 143usize { 8u32 } else if i <= 255usize { 9u32 } else if i <= 279usize { 7u32 } else { 8u32 }
+                ll_lens.push(v)
+                i += 1usize
+            }
+            let mut d_lens: Vec<u32> = Vec.with_capacity(32usize)
+            i = 0usize
+            while i < 32usize {
+                d_lens.push(5u32)
+                i += 1usize
+            }
+            let ll = build_fast_huff(ll_lens.as_slice(), br.pos)?
+            let dt = build_fast_huff(d_lens.as_slice(), br.pos)?
+            decode_huff_block(mut br, ll, dt, mut out, max_output_bytes, max_ratio_bytes)?
+        } else if btype == 2u32 {
+            let hlit = br.read_bits(5u32)?.to_usize() + 257usize
+            let hdist = br.read_bits(5u32)?.to_usize() + 1usize
+            let hclen = br.read_bits(4u32)?.to_usize() + 4usize
+            if hlit > 286usize || hdist > 30usize {
+                return Err(media_err(.InvalidData, br.pos, 111u32))
+            }
+            let order: [usize; 19] = [
+                16usize, 17usize, 18usize, 0usize, 8usize, 7usize, 9usize, 6usize, 10usize,
+                5usize, 11usize, 4usize, 12usize, 3usize, 13usize, 2usize, 14usize, 1usize, 15usize,
+            ]
+            let mut cl_lens: [u32; 19] = [0u32; 19]
+            let mut i = 0usize
+            while i < hclen {
+                cl_lens[order[i]] = br.read_bits(3u32)?
+                i += 1usize
+            }
+            let cl_tbl = build_fast_huff(cl_lens.as_slice(), br.pos)?
+            let total = hlit + hdist
+            let mut lens: Vec<u32> = Vec.with_capacity(total)
+            while lens.len() < total {
+                let sym = decode_huff_fast(mut br, cl_tbl)?
+                if sym < 16u32 {
+                    lens.push(sym)
+                } else if sym == 16u32 {
+                    if lens.len() == 0usize {
+                        return Err(media_err(.InvalidData, br.pos, 112u32))
+                    }
+                    let prev = lens[lens.len() - 1usize]
+                    let rep = br.read_bits(2u32)?.to_usize() + 3usize
+                    if lens.len() + rep > total {
+                        return Err(media_err(.InvalidData, br.pos, 113u32))
+                    }
+                    let mut r = 0usize
+                    while r < rep {
+                        lens.push(prev)
+                        r += 1usize
+                    }
+                } else if sym == 17u32 {
+                    let rep = br.read_bits(3u32)?.to_usize() + 3usize
+                    if lens.len() + rep > total {
+                        return Err(media_err(.InvalidData, br.pos, 114u32))
+                    }
+                    let mut r = 0usize
+                    while r < rep {
+                        lens.push(0u32)
+                        r += 1usize
+                    }
+                } else if sym == 18u32 {
+                    let rep = br.read_bits(7u32)?.to_usize() + 11usize
+                    if lens.len() + rep > total {
+                        return Err(media_err(.InvalidData, br.pos, 115u32))
+                    }
+                    let mut r = 0usize
+                    while r < rep {
+                        lens.push(0u32)
+                        r += 1usize
+                    }
+                } else {
+                    return Err(media_err(.InvalidData, br.pos, 116u32))
+                }
+            }
+            let ll = build_fast_huff(lens.as_slice()[0usize..hlit], br.pos)?
+            let dt = build_fast_huff(lens.as_slice()[hlit..total], br.pos)?
+            decode_huff_block(mut br, ll, dt, mut out, max_output_bytes, max_ratio_bytes)?
+        } else {
+            return Err(media_err(.InvalidData, br.pos, 117u32))
+        }
+    }
+    if br.pos < br.end || br.bits >= 8u32 {
+        return Err(media_err(.InvalidData, br.pos, 118u32))
+    }
+    Ok(out)
+}
+
+/// Decompresses an RFC 1950 zlib stream verifying CMF/FLG, Adler-32, output limit, and bomb ratio.
+pub fn inflate_zlib_limited(
+    data: [u8],
+    max_output_bytes: usize,
+    max_compression_ratio: u64,
+) -> Result<Vec<u8>, MediaError> {
+    if data.len() < 6usize {
+        return Err(media_err(.Truncated, 0usize, 120u32))
+    }
+    let cmf = data[0usize].to_u32()
+    let flg = data[1usize].to_u32()
+    if (cmf & 0x0fu32) != 8u32 || (cmf >> 4u32) > 7u32 || ((cmf * 256u32 + flg) % 31u32) != 0u32 {
+        return Err(media_err(.InvalidHeader, 0usize, 121u32))
+    }
+    if (flg & 0x20u32) != 0u32 {
+        return Err(media_err(.UnsupportedFeature, 1usize, 122u32))
+    }
+    let n = data.len()
+    let out = inflate_raw_limited(data[2usize..(n - 4usize)], max_output_bytes, max_compression_ratio)?
+    let want = (data[n - 4usize].to_u32() << 24u32) |
+        (data[n - 3usize].to_u32() << 16u32) |
+        (data[n - 2usize].to_u32() << 8u32) |
+        data[n - 1usize].to_u32()
+    if adler32_fast(out.as_slice()) != want {
+        return Err(media_err(.InvalidChecksum, n - 4usize, 123u32))
+    }
+    Ok(out)
+}
+
+/// Encodes bytes as an RFC 1950 zlib stream using stored DEFLATE blocks (for lossless PNG writing).
+pub fn zlib_store(data: [u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.with_capacity(data.len() + 16usize)
+    out.push(0x78u8)
+    out.push(0x01u8)
+    let mut pos = 0usize
+    let n = data.len()
+    if n == 0usize {
+        out.push(0x01u8)
+        out.push(0x00u8); out.push(0x00u8)
+        out.push(0xffu8); out.push(0xffu8)
+    } else {
+        while pos < n {
+            let mut chunk = n - pos
+            if chunk > 65535usize {
+                chunk = 65535usize
+            }
+            let bfinal = if pos + chunk >= n { 1u8 } else { 0u8 }
+            let nlen = (chunk.to_u32() ^ 0xffffu32)
+            out.push(bfinal)
+            out.push((chunk.to_u32() & 0xffu32).to_u8())
+            out.push(((chunk.to_u32() >> 8u32) & 0xffu32).to_u8())
+            out.push((nlen & 0xffu32).to_u8())
+            out.push(((nlen >> 8u32) & 0xffu32).to_u8())
+            let mut i = 0usize
+            while i < chunk {
+                out.push(data[pos + i])
+                i += 1usize
+            }
+            pos += chunk
+        }
+    }
+    let sum = adler32_fast(data)
+    out.push(((sum >> 24u32) & 0xffu32).to_u8())
+    out.push(((sum >> 16u32) & 0xffu32).to_u8())
+    out.push(((sum >> 8u32) & 0xffu32).to_u8())
+    out.push((sum & 0xffu32).to_u8())
+    out
+}

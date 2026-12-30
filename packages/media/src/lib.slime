@@ -1,0 +1,93 @@
+//! Safe, memory-bounded media decoders, encoders, SVG rasterizer, OpenType
+//! shaping, video/audio container demuxers, and `@cpu_gpu` color kernels.
+
+pub mod common
+pub mod deflate
+pub mod gpu
+pub mod png
+pub mod jpeg
+pub mod webp
+pub mod avif
+pub mod svg
+pub mod opentype
+pub mod wav
+pub mod flac
+pub mod mp3
+pub mod opus
+pub mod video
+
+pub use common.{
+    MediaFormat, MediaErrorKind, MediaError, MediaLimits,
+    ImageRgba, AudioPcm,
+}
+
+/// Sniffs media format from leading magic bytes without allocating.
+@no_alloc
+pub fn sniff_format(data: [u8]) -> MediaFormat {
+    let n = data.len()
+    if n >= 8usize &&
+        data[0usize] == 0x89u8 && data[1usize] == 0x50u8 &&
+        data[2usize] == 0x4eu8 && data[3usize] == 0x47u8 &&
+        data[4usize] == 0x0du8 && data[5usize] == 0x0au8 &&
+        data[6usize] == 0x1au8 && data[7usize] == 0x0au8
+    {
+        return .Png
+    }
+    if n >= 3usize && data[0usize] == 0xffu8 && data[1usize] == 0xd8u8 && data[2usize] == 0xffu8 {
+        return .Jpeg
+    }
+    if n >= 12usize &&
+        data[0usize] == 82u8 && data[1usize] == 73u8 && data[2usize] == 70u8 && data[3usize] == 70u8
+    {
+        if data[8usize] == 87u8 && data[9usize] == 69u8 && data[10usize] == 66u8 && data[11usize] == 80u8 {
+            return .Webp
+        }
+        if data[8usize] == 87u8 && data[9usize] == 65u8 && data[10usize] == 86u8 && data[11usize] == 69u8 {
+            return .Wav
+        }
+        if data[8usize] == 65u8 && data[9usize] == 86u8 && data[10usize] == 73u8 && data[11usize] == 32u8 {
+            return .Avi
+        }
+    }
+    if n >= 12usize &&
+        data[4usize] == 102u8 && data[5usize] == 116u8 && data[6usize] == 121u8 && data[7usize] == 112u8
+    {
+        if (data[8usize] == 97u8 && data[9usize] == 118u8 && data[10usize] == 105u8 && (data[11usize] == 102u8 || data[11usize] == 115u8)) ||
+            (data[8usize] == 109u8 && data[9usize] == 105u8 && data[10usize] == 102u8 && data[11usize] == 49u8)
+        {
+            return .Avif
+        }
+        return .Mp4
+    }
+    if n >= 4usize &&
+        data[0usize] == 0x1au8 && data[1usize] == 0x45u8 && data[2usize] == 0xdfu8 && data[3usize] == 0xa3u8
+    {
+        return .Webm
+    }
+    if n >= 4usize &&
+        data[0usize] == 102u8 && data[1usize] == 76u8 && data[2usize] == 97u8 && data[3usize] == 67u8
+    {
+        return .Flac
+    }
+    if n >= 4usize &&
+        data[0usize] == 79u8 && data[1usize] == 103u8 && data[2usize] == 103u8 && data[3usize] == 83u8
+    {
+        return .OpusOgg
+    }
+    if n >= 4usize &&
+        ((data[0usize] == 0x00u8 && data[1usize] == 0x01u8 && data[2usize] == 0x00u8 && data[3usize] == 0x00u8) ||
+         (data[0usize] == 79u8 && data[1usize] == 84u8 && data[2usize] == 84u8 && data[3usize] == 79u8) ||
+         (data[0usize] == 116u8 && data[1usize] == 114u8 && data[2usize] == 117u8 && data[3usize] == 101u8))
+    {
+        return .OpenType
+    }
+    if (n >= 3usize && data[0usize] == 73u8 && data[1usize] == 68u8 && data[2usize] == 51u8) ||
+        (n >= 2usize && data[0usize] == 0xffu8 && (data[1usize] & 0xe0u8) == 0xe0u8)
+    {
+        return .Mp3
+    }
+    if n >= 4usize && data[0usize] == 60u8 {
+        return .Svg
+    }
+    .Unknown
+}

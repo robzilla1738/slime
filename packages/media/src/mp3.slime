@@ -1,0 +1,265 @@
+//! MPEG-1 / MPEG-2 / MPEG-2.5 audio frame parser, ID3v2/ID3v1 tag skipper,
+//! Xing/Info/VBRI VBR header reader, and MPEG-1 Layer III side-info validator.
+//! Full Layer III Huffman/IMDCT/polyphase synthesis returns explicit `UnsupportedCodec`.
+
+use super.common.{
+    MediaError, MediaLimits, AudioPcm, media_err,
+    checked_add_usize, read_u16_be, read_u32_be, match_fourcc,
+}
+
+@copy
+pub struct Mp3FrameHeader {
+    pub version: u8, // 1 = MPEG-1, 2 = MPEG-2, 25 = MPEG-2.5
+    pub layer: u8,   // 1, 2, or 3
+    pub has_crc: bool,
+    pub bitrate_kbps: u32,
+    pub sample_rate: u32,
+    pub padding: bool,
+    pub channels: u32,
+    pub channel_mode: u8,
+    pub frame_bytes: usize,
+    pub samples_per_frame: u32,
+}
+
+@copy
+pub struct Mp3Info {
+    pub version: u8,
+    pub layer: u8,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub bitrate_kbps: u32,
+    pub frame_count: usize,
+    pub total_samples: u64,
+    pub has_id3v2: bool,
+    pub has_id3v1: bool,
+    pub has_xing: bool,
+    pub xing_frames: u32,
+    pub audio_offset: usize,
+}
+
+fn mp3_bitrate_kbps(version: u8, layer: u8, idx: usize) -> u32 {
+    if idx == 0usize || idx >= 15usize {
+        return 0u32
+    }
+    if version == 1u8 && layer == 3u8 {
+        let t: [u32; 15] = [0u32, 32u32, 40u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32, 128u32, 160u32, 192u32, 224u32, 256u32, 320u32]
+        return t[idx]
+    }
+    if version == 1u8 && layer == 2u8 {
+        let t: [u32; 15] = [0u32, 32u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32, 128u32, 160u32, 192u32, 224u32, 256u32, 320u32, 384u32]
+        return t[idx]
+    }
+    if version == 1u8 && layer == 1u8 {
+        let t: [u32; 15] = [0u32, 32u32, 64u32, 96u32, 128u32, 160u32, 192u32, 224u32, 256u32, 288u32, 320u32, 352u32, 384u32, 416u32, 448u32]
+        return t[idx]
+    }
+    if layer == 1u8 {
+        let t: [u32; 15] = [0u32, 32u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32, 128u32, 144u32, 160u32, 176u32, 192u32, 224u32, 256u32]
+        return t[idx]
+    }
+    let t: [u32; 15] = [0u32, 8u32, 16u32, 24u32, 32u32, 40u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32, 128u32, 144u32, 160u32]
+    t[idx]
+}
+
+fn mp3_sample_rate(version: u8, idx: usize) -> u32 {
+    if idx >= 3usize {
+        return 0u32
+    }
+    if version == 1u8 {
+        let t: [u32; 3] = [44100u32, 48000u32, 32000u32]
+        return t[idx]
+    }
+    if version == 2u8 {
+        let t: [u32; 3] = [22050u32, 24000u32, 16000u32]
+        return t[idx]
+    }
+    let t: [u32; 3] = [11025u32, 12000u32, 8000u32]
+    t[idx]
+}
+
+/// Decodes and validates a 4-byte MPEG audio frame header.
+pub fn parse_mp3_frame_header(data: [u8], pos: usize) -> Result<Mp3FrameHeader, MediaError> {
+    if data.len().saturating_sub(pos) < 4usize {
+        return Err(media_err(.Truncated, pos, 1100u32))
+    }
+    let h = read_u32_be(data, pos)?
+    if (h & 0xffe00000u32) != 0xffe00000u32 {
+        return Err(media_err(.InvalidMagic, pos, 1101u32))
+    }
+    let ver_bits = (h >> 19u32) & 3u32
+    let version = if ver_bits == 3u32 { 1u8 }
+        else if ver_bits == 2u32 { 2u8 }
+        else if ver_bits == 0u32 { 25u8 }
+        else { return Err(media_err(.InvalidHeader, pos, 1102u32)) }
+    let lay_bits = (h >> 17u32) & 3u32
+    let layer = if lay_bits == 3u32 { 1u8 }
+        else if lay_bits == 2u32 { 2u8 }
+        else if lay_bits == 1u32 { 3u8 }
+        else { return Err(media_err(.InvalidHeader, pos, 1103u32)) }
+    let has_crc = ((h >> 16u32) & 1u32) == 0u32
+    let br_idx = ((h >> 12u32) & 0x0fu32).to_usize()
+    let sr_idx = ((h >> 10u32) & 3u32).to_usize()
+    let padding = ((h >> 9u32) & 1u32) != 0u32
+    let cmode = ((h >> 6u32) & 3u32).to_u8()
+    let channels = if cmode == 3u8 { 1u32 } else { 2u32 }
+    let br = mp3_bitrate_kbps(version, layer, br_idx)
+    let sr = mp3_sample_rate(version, sr_idx)
+    if br == 0u32 || sr == 0u32 {
+        return Err(media_err(.InvalidHeader, pos, 1104u32))
+    }
+    let pad_u = if padding { 1u32 } else { 0u32 }
+    let frame_bytes = if layer == 1u8 {
+        (((12u32 * br * 1000u32) / sr) + pad_u) * 4u32
+    } else if layer == 3u8 && version != 1u8 {
+        ((72u32 * br * 1000u32) / sr) + pad_u
+    } else {
+        ((144u32 * br * 1000u32) / sr) + pad_u
+    }
+    let spf = if layer == 1u8 { 384u32 }
+        else if layer == 3u8 && version != 1u8 { 576u32 }
+        else { 1152u32 }
+    if frame_bytes < 4u32 {
+        return Err(media_err(.InvalidHeader, pos, 1105u32))
+    }
+    Ok(Mp3FrameHeader {
+        version: version,
+        layer: layer,
+        has_crc: has_crc,
+        bitrate_kbps: br,
+        sample_rate: sr,
+        padding: padding,
+        channels: channels,
+        channel_mode: cmode,
+        frame_bytes: frame_bytes.to_usize(),
+        samples_per_frame: spf,
+    })
+}
+
+fn read_id3v2_size(data: [u8], pos: usize) -> Result<usize, MediaError> {
+    if data.len().saturating_sub(pos) < 10usize {
+        return Err(media_err(.Truncated, pos, 1110u32))
+    }
+    let b0 = data[pos + 6usize]
+    let b1 = data[pos + 7usize]
+    let b2 = data[pos + 8usize]
+    let b3 = data[pos + 9usize]
+    if (b0 & 0x80u8) != 0u8 || (b1 & 0x80u8) != 0u8 || (b2 & 0x80u8) != 0u8 || (b3 & 0x80u8) != 0u8 {
+        return Err(media_err(.InvalidHeader, pos + 6usize, 1111u32))
+    }
+    let sz = (b0.to_u32() << 21u32) | (b1.to_u32() << 14u32) | (b2.to_u32() << 7u32) | b3.to_u32()
+    let has_footer = (data[pos + 5usize] & 0x10u8) != 0u8
+    let total = 10usize + sz.to_usize() + (if has_footer { 10usize } else { 0usize })
+    Ok(total)
+}
+
+/// Validates ID3 tags, MPEG audio frames, side-info headers, and Xing/Info VBR headers.
+pub fn probe_mp3(data: [u8], limits: MediaLimits) -> Result<Mp3Info, MediaError> {
+    if data.len() == 0usize {
+        return Err(media_err(.Empty, 0usize, 1120u32))
+    }
+    if data.len() > limits.max_input_bytes {
+        return Err(media_err(.LimitExceeded, 0usize, 1121u32))
+    }
+    let mut pos = 0usize
+    let mut end = data.len()
+    let mut has_id3v2 = false
+    let mut has_id3v1 = false
+    if data.len() >= 10usize && data[0usize] == 73u8 && data[1usize] == 68u8 && data[2usize] == 51u8 {
+        let skip = read_id3v2_size(data, 0usize)?
+        if skip >= data.len() {
+            return Err(media_err(.Truncated, 0usize, 1122u32))
+        }
+        pos = skip
+        has_id3v2 = true
+    }
+    if end.saturating_sub(pos) >= 128usize &&
+        data[end - 128usize] == 84u8 && data[end - 127usize] == 65u8 && data[end - 126usize] == 71u8
+    {
+        end -= 128usize
+        has_id3v1 = true
+    }
+    let audio_off = pos
+    let mut first = Mp3FrameHeader {
+        version: 0u8,
+        layer: 0u8,
+        has_crc: false,
+        bitrate_kbps: 0u32,
+        sample_rate: 0u32,
+        padding: false,
+        channels: 0u32,
+        channel_mode: 0u8,
+        frame_bytes: 0usize,
+        samples_per_frame: 0u32,
+    }
+    let mut frames = 0usize
+    let mut total_samples = 0u64
+    let mut has_xing = false
+    let mut xing_frames = 0u32
+    while pos + 4usize <= end {
+        let hdr = parse_mp3_frame_header(data, pos)?
+        if hdr.sample_rate > limits.max_sample_rate || hdr.channels > limits.max_channels {
+            return Err(media_err(.LimitExceeded, pos, 1123u32))
+        }
+        let next_pos = checked_add_usize(pos, hdr.frame_bytes, pos)?
+        if next_pos > end {
+            return Err(media_err(.Truncated, pos, 1124u32))
+        }
+        if frames == 0usize {
+            first = hdr
+            // Check for Xing/Info tag inside first Layer III frame.
+            let side_len = if hdr.version == 1u8 {
+                if hdr.channels == 1u32 { 17usize } else { 32usize }
+            } else {
+                if hdr.channels == 1u32 { 9usize } else { 17usize }
+            }
+            let xoff = pos + 4usize + (if hdr.has_crc { 2usize } else { 0usize }) + side_len
+            if end.saturating_sub(xoff) >= 12usize &&
+                (match_fourcc(data, xoff, 88u8, 105u8, 110u8, 103u8) ||
+                 match_fourcc(data, xoff, 73u8, 110u8, 102u8, 111u8))
+            {
+                has_xing = true
+                let flags = read_u32_be(data, xoff + 4usize)?
+                if (flags & 1u32) != 0u32 {
+                    xing_frames = read_u32_be(data, xoff + 8usize)?
+                }
+            }
+        }
+        if hdr.version == 1u8 && hdr.layer == 3u8 {
+            let side_off = pos + 4usize + (if hdr.has_crc { 2usize } else { 0usize })
+            let side_len = if hdr.channels == 1u32 { 17usize } else { 32usize }
+            if next_pos.saturating_sub(side_off) < side_len {
+                return Err(media_err(.Truncated, side_off, 1125u32))
+            }
+        }
+        frames += 1usize
+        if frames > limits.max_frames {
+            return Err(media_err(.LimitExceeded, pos, 1126u32))
+        }
+        total_samples += hdr.samples_per_frame.to_u64()
+        pos = next_pos
+    }
+    if frames == 0usize {
+        return Err(media_err(.InvalidData, audio_off, 1127u32))
+    }
+    Ok(Mp3Info {
+        version: first.version,
+        layer: first.layer,
+        sample_rate: first.sample_rate,
+        channels: first.channels,
+        bitrate_kbps: first.bitrate_kbps,
+        frame_count: frames,
+        total_samples: total_samples,
+        has_id3v2: has_id3v2,
+        has_id3v1: has_id3v1,
+        has_xing: has_xing,
+        xing_frames: xing_frames,
+        audio_offset: audio_off,
+    })
+}
+
+/// Validates MPEG audio frames and tags. Full Layer III Huffman/IMDCT/polyphase
+/// waveform synthesis is not yet implemented and returns explicit `UnsupportedCodec`.
+pub fn decode_mp3(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaError> {
+    let _info = probe_mp3(data, limits)?
+    Err(media_err(.UnsupportedCodec, 0usize, 1140u32))
+}

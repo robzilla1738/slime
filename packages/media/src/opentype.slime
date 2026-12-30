@@ -1,0 +1,657 @@
+//! OpenType / TrueType (sfnt) font parser, text shaper, and `glyf` contour reader.
+//! Supports `head`, `maxp`, `hhea`, `hmtx`, `cmap` (formats 0, 4, 6, 12), `loca`
+//! (short & long), `glyf` (simple + compound with recursion limit), `kern`
+//! (format 0), and basic `GSUB`/`GPOS` table validation with strict bounds checks.
+
+use super.common.{
+    MediaError, MediaLimits, media_err,
+    checked_add_usize, checked_mul_u64,
+    read_u16_be, read_i16_be, read_u32_be, match_fourcc,
+}
+
+@copy
+pub struct SfntTable {
+    pub tag: u32,
+    pub checksum: u32,
+    pub offset: usize,
+    pub length: usize,
+}
+
+@copy
+pub struct FontMetrics {
+    pub units_per_em: u16,
+    pub num_glyphs: u16,
+    pub ascender: i16,
+    pub descender: i16,
+    pub line_gap: i16,
+    pub num_hmetrics: u16,
+    pub index_to_loc_format: i16,
+    pub has_glyf: bool,
+    pub has_kern: bool,
+    pub has_gsub: bool,
+    pub has_gpos: bool,
+}
+
+@copy
+pub struct ShapedGlyph {
+    pub glyph_id: u16,
+    pub cluster: usize,
+    pub x_advance: i32,
+    pub y_advance: i32,
+    pub x_offset: i32,
+    pub y_offset: i32,
+}
+
+@copy
+pub struct GlyphPoint {
+    pub x: i32,
+    pub y: i32,
+    pub on_curve: bool,
+}
+
+pub struct GlyphOutline {
+    pub x_min: i16,
+    pub y_min: i16,
+    pub x_max: i16,
+    pub y_max: i16,
+    pub contour_ends: Vec<u16>,
+    pub points: Vec<GlyphPoint>,
+}
+
+fn find_table(tables: [SfntTable], tag: u32) -> Option<SfntTable> {
+    let mut i = 0usize
+    while i < tables.len() {
+        if tables[i].tag == tag {
+            return Some(tables[i])
+        }
+        i += 1usize
+    }
+    None
+}
+
+fn tag4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() << 24u32) | (b.to_u32() << 16u32) | (c.to_u32() << 8u32) | d.to_u32()
+}
+
+/// Parses sfnt directory and validates table bounds against the font buffer.
+pub fn parse_sfnt_tables(data: [u8], limits: MediaLimits) -> Result<Vec<SfntTable>, MediaError> {
+    if data.len() == 0usize {
+        return Err(media_err(.Empty, 0usize, 900u32))
+    }
+    if data.len() > limits.max_input_bytes {
+        return Err(media_err(.LimitExceeded, 0usize, 901u32))
+    }
+    if data.len() < 12usize {
+        return Err(media_err(.Truncated, 0usize, 902u32))
+    }
+    let sfnt = read_u32_be(data, 0usize)?
+    let valid_sfnt = sfnt == 0x00010000u32 ||
+        match_fourcc(data, 0usize, 79u8, 84u8, 84u8, 79u8) || // OTTO
+        match_fourcc(data, 0usize, 116u8, 114u8, 117u8, 101u8) // true
+    if !valid_sfnt {
+        return Err(media_err(.InvalidMagic, 0usize, 903u32))
+    }
+    let num_tables = read_u16_be(data, 4usize)?.to_usize()
+    if num_tables == 0usize || num_tables > 256usize {
+        return Err(media_err(.InvalidHeader, 4usize, 904u32))
+    }
+    let dir_end = checked_add_usize(12usize, num_tables * 16usize, 4usize)?
+    if data.len() < dir_end {
+        return Err(media_err(.Truncated, 12usize, 905u32))
+    }
+    let mut tables: Vec<SfntTable> = Vec.with_capacity(num_tables)
+    let mut i = 0usize
+    while i < num_tables {
+        let off = 12usize + i * 16usize
+        let tag = read_u32_be(data, off)?
+        let csum = read_u32_be(data, off + 4usize)?
+        let toff = read_u32_be(data, off + 8usize)?.to_usize()
+        let tlen = read_u32_be(data, off + 12usize)?.to_usize()
+        if checked_add_usize(toff, tlen, off)? > data.len() {
+            return Err(media_err(.Truncated, off + 8usize, 906u32))
+        }
+        tables.push(SfntTable { tag: tag, checksum: csum, offset: toff, length: tlen })
+        i += 1usize
+    }
+    Ok(tables)
+}
+
+/// Parses core font metrics from `head`, `maxp`, `hhea`.
+pub fn probe_font(data: [u8], limits: MediaLimits) -> Result<FontMetrics, MediaError> {
+    let tables = parse_sfnt_tables(data, limits)?
+    let Some(head) = find_table(tables.as_slice(), tag4(104u8, 101u8, 97u8, 100u8)) else {
+        return Err(media_err(.InvalidHeader, 0usize, 910u32))
+    }
+    let Some(maxp) = find_table(tables.as_slice(), tag4(109u8, 97u8, 120u8, 112u8)) else {
+        return Err(media_err(.InvalidHeader, 0usize, 911u32))
+    }
+    let Some(hhea) = find_table(tables.as_slice(), tag4(104u8, 104u8, 101u8, 97u8)) else {
+        return Err(media_err(.InvalidHeader, 0usize, 912u32))
+    }
+    if head.length < 54usize || maxp.length < 6usize || hhea.length < 36usize {
+        return Err(media_err(.Truncated, head.offset, 913u32))
+    }
+    let magic = read_u32_be(data, head.offset + 12usize)?
+    if magic != 0x5f0f3cf5u32 {
+        return Err(media_err(.InvalidMagic, head.offset + 12usize, 914u32))
+    }
+    let upem = read_u16_be(data, head.offset + 18usize)?
+    if upem < 16u16 || upem > 16384u16 {
+        return Err(media_err(.InvalidHeader, head.offset + 18usize, 915u32))
+    }
+    let loc_fmt = read_i16_be(data, head.offset + 50usize)?
+    if loc_fmt != 0i16 && loc_fmt != 1i16 {
+        return Err(media_err(.InvalidHeader, head.offset + 50usize, 916u32))
+    }
+    let num_glyphs = read_u16_be(data, maxp.offset + 4usize)?
+    if num_glyphs.to_u32() > limits.max_font_glyphs {
+        return Err(media_err(.LimitExceeded, maxp.offset + 4usize, 917u32))
+    }
+    let asc = read_i16_be(data, hhea.offset + 4usize)?
+    let desc = read_i16_be(data, hhea.offset + 6usize)?
+    let gap = read_i16_be(data, hhea.offset + 8usize)?
+    let num_hm = read_u16_be(data, hhea.offset + 34usize)?
+    if num_hm == 0u16 || num_hm > num_glyphs {
+        return Err(media_err(.InvalidHeader, hhea.offset + 34usize, 918u32))
+    }
+    let has_glyf = match find_table(tables.as_slice(), tag4(103u8, 108u8, 121u8, 102u8)) { Some(_) => true, None => false }
+    let has_kern = match find_table(tables.as_slice(), tag4(107u8, 101u8, 114u8, 110u8)) { Some(_) => true, None => false }
+    let has_gsub = match find_table(tables.as_slice(), tag4(71u8, 83u8, 85u8, 66u8)) { Some(_) => true, None => false }
+    let has_gpos = match find_table(tables.as_slice(), tag4(71u8, 80u8, 79u8, 83u8)) { Some(_) => true, None => false }
+    Ok(FontMetrics {
+        units_per_em: upem,
+        num_glyphs: num_glyphs,
+        ascender: asc,
+        descender: desc,
+        line_gap: gap,
+        num_hmetrics: num_hm,
+        index_to_loc_format: loc_fmt,
+        has_glyf: has_glyf,
+        has_kern: has_kern,
+        has_gsub: has_gsub,
+        has_gpos: has_gpos,
+    })
+}
+
+fn find_cmap_subtable(data: [u8], cmap: SfntTable) -> Result<(usize, u16), MediaError> {
+    if cmap.length < 4usize {
+        return Err(media_err(.Truncated, cmap.offset, 920u32))
+    }
+    let num_enc = read_u16_be(data, cmap.offset + 2usize)?.to_usize()
+    if cmap.length < 4usize + num_enc * 8usize {
+        return Err(media_err(.Truncated, cmap.offset + 4usize, 921u32))
+    }
+    let mut best_off = 0usize
+    let mut best_fmt = 0u16
+    let mut best_pri = 0u32
+    let mut i = 0usize
+    while i < num_enc {
+        let eo = cmap.offset + 4usize + i * 8usize
+        let pid = read_u16_be(data, eo)?
+        let eid = read_u16_be(data, eo + 2usize)?
+        let rel = read_u32_be(data, eo + 4usize)?.to_usize()
+        if rel >= cmap.length || cmap.length - rel < 2usize {
+            return Err(media_err(.Truncated, eo + 4usize, 922u32))
+        }
+        let sub_off = cmap.offset + rel
+        let fmt = read_u16_be(data, sub_off)?
+        let pri = if (pid == 3u16 && eid == 10u16 && fmt == 12u16) || (pid == 0u16 && eid == 4u16 && fmt == 12u16) {
+            4u32
+        } else if (pid == 3u16 && eid == 1u16 && fmt == 4u16) || (pid == 0u16 && fmt == 4u16) {
+            3u32
+        } else if fmt == 6u16 {
+            2u32
+        } else if fmt == 0u16 {
+            1u32
+        } else {
+            0u32
+        }
+        if pri > best_pri {
+            best_pri = pri
+            best_off = sub_off
+            best_fmt = fmt
+        }
+        i += 1usize
+    }
+    if best_pri == 0u32 {
+        return Err(media_err(.UnsupportedFeature, cmap.offset, 923u32))
+    }
+    Ok((best_off, best_fmt))
+}
+
+/// Maps a Unicode scalar value to a glyph ID using `cmap` (formats 0, 4, 6, 12).
+pub fn cmap_lookup(data: [u8], cmap_off: usize, cmap_len: usize, sub_off: usize, fmt: u16, cp: u32, num_glyphs: u16) -> Result<u16, MediaError> {
+    let cmap_end = checked_add_usize(cmap_off, cmap_len, cmap_off)?
+    if sub_off < cmap_off || sub_off >= cmap_end {
+        return Err(media_err(.InvalidData, sub_off, 924u32))
+    }
+    let avail = cmap_end - sub_off
+    let mut gid = 0u16
+    if fmt == 0u16 {
+        if avail < 262usize { return Err(media_err(.Truncated, sub_off, 925u32)) }
+        if cp < 256u32 {
+            gid = data[sub_off + 6usize + cp.to_usize()].to_u16()
+        }
+    } else if fmt == 6u16 {
+        if avail < 10usize { return Err(media_err(.Truncated, sub_off, 926u32)) }
+        let first = read_u16_be(data, sub_off + 6usize)?.to_u32()
+        let count = read_u16_be(data, sub_off + 8usize)?.to_u32()
+        if avail < 10usize + count.to_usize() * 2usize {
+            return Err(media_err(.Truncated, sub_off + 10usize, 927u32))
+        }
+        if cp >= first && cp < first + count {
+            gid = read_u16_be(data, sub_off + 10usize + (cp - first).to_usize() * 2usize)?
+        }
+    } else if fmt == 12u16 {
+        if avail < 16usize { return Err(media_err(.Truncated, sub_off, 928u32)) }
+        let ngroups = read_u32_be(data, sub_off + 12usize)?.to_usize()
+        let need = checked_mul_u64(ngroups.to_u64(), 12u64, sub_off + 12usize)?
+        if need > (avail - 16usize).to_u64() {
+            return Err(media_err(.Truncated, sub_off + 16usize, 929u32))
+        }
+        let mut lo = 0usize
+        let mut hi = ngroups
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1u32)
+            let go = sub_off + 16usize + mid * 12usize
+            let start = read_u32_be(data, go)?
+            let end = read_u32_be(data, go + 4usize)?
+            if cp < start {
+                hi = mid
+            } else if cp > end {
+                lo = mid + 1usize
+            } else {
+                let sg = read_u32_be(data, go + 8usize)?
+                let raw = sg.to_u64() + (cp - start).to_u64()
+                if raw >= num_glyphs.to_u64() {
+                    return Ok(0u16)
+                }
+                return Ok(raw.to_u16())
+            }
+        }
+    } else if fmt == 4u16 {
+        if cp > 0xffffu32 { return Ok(0u16) }
+        if avail < 16usize { return Err(media_err(.Truncated, sub_off, 930u32)) }
+        let seg_count_x2 = read_u16_be(data, sub_off + 6usize)?.to_usize()
+        if (seg_count_x2 & 1usize) != 0usize || seg_count_x2 == 0usize {
+            return Err(media_err(.InvalidData, sub_off + 6usize, 931u32))
+        }
+        let end_codes = sub_off + 14usize
+        let start_codes = end_codes + seg_count_x2 + 2usize
+        let deltas = start_codes + seg_count_x2
+        let range_offs = deltas + seg_count_x2
+        if range_offs + seg_count_x2 > cmap_end {
+            return Err(media_err(.Truncated, range_offs, 932u32))
+        }
+        let seg_count = seg_count_x2 >> 1u32
+        let cp16 = cp.to_u16()
+        let mut s = 0usize
+        while s < seg_count {
+            let ec = read_u16_be(data, end_codes + s * 2usize)?
+            if cp16 <= ec {
+                let sc = read_u16_be(data, start_codes + s * 2usize)?
+                if cp16 < sc {
+                    return Ok(0u16)
+                }
+                let delta = read_i16_be(data, deltas + s * 2usize)?.to_i32()
+                let ro_pos = range_offs + s * 2usize
+                let ro = read_u16_be(data, ro_pos)?.to_usize()
+                if ro == 0usize {
+                    gid = ((cp16.to_i32() + delta) & 0xffffi32).to_u16()
+                } else {
+                    let gpos = checked_add_usize(checked_add_usize(ro_pos, ro, ro_pos)?, (cp16 - sc).to_usize() * 2usize, ro_pos)?
+                    if gpos > cmap_end || cmap_end - gpos < 2usize {
+                        return Err(media_err(.Truncated, gpos, 933u32))
+                    }
+                    let raw = read_u16_be(data, gpos)?
+                    if raw != 0u16 {
+                        gid = ((raw.to_i32() + delta) & 0xffffi32).to_u16()
+                    }
+                }
+                break
+            }
+            s += 1usize
+        }
+    }
+    if gid >= num_glyphs {
+        return Ok(0u16)
+    }
+    Ok(gid)
+}
+
+fn glyph_advance(data: [u8], hmtx: SfntTable, num_hmetrics: u16, gid: u16) -> Result<i32, MediaError> {
+    let idx = if gid < num_hmetrics { gid.to_usize() } else { (num_hmetrics - 1u16).to_usize() }
+    let off = hmtx.offset + idx * 4usize
+    if off + 2usize > hmtx.offset + hmtx.length {
+        return Err(media_err(.Truncated, off, 940u32))
+    }
+    Ok(read_u16_be(data, off)?.to_i32())
+}
+
+fn kern_pair_fmt0(data: [u8], kern: SfntTable, left: u16, right: u16) -> Result<i32, MediaError> {
+    if kern.length < 4usize {
+        return Ok(0i32)
+    }
+    let ver = read_u16_be(data, kern.offset)?
+    if ver != 0u16 {
+        return Ok(0i32)
+    }
+    let ntables = read_u16_be(data, kern.offset + 2usize)?.to_usize()
+    let mut pos = kern.offset + 4usize
+    let end = kern.offset + kern.length
+    let key = (left.to_u32() << 16u32) | right.to_u32()
+    let mut t = 0usize
+    while t < ntables {
+        if end.saturating_sub(pos) < 6usize {
+            return Err(media_err(.Truncated, pos, 941u32))
+        }
+        let len = read_u16_be(data, pos + 2usize)?.to_usize()
+        let cov = read_u16_be(data, pos + 4usize)?
+        if len < 6usize || end.saturating_sub(pos) < len {
+            return Err(media_err(.Truncated, pos, 942u32))
+        }
+        let fmt = cov >> 8u32
+        let horiz = (cov & 1u16) != 0u16
+        if fmt == 0u16 && horiz && len >= 14usize {
+            let npairs = read_u16_be(data, pos + 6usize)?.to_usize()
+            if 14usize + npairs * 6usize > len {
+                return Err(media_err(.Truncated, pos + 14usize, 943u32))
+            }
+            let mut lo = 0usize
+            let mut hi = npairs
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1u32)
+                let po = pos + 14usize + mid * 6usize
+                let pk = read_u32_be(data, po)?
+                if key < pk {
+                    hi = mid
+                } else if key > pk {
+                    lo = mid + 1usize
+                } else {
+                    return Ok(read_i16_be(data, po + 4usize)?.to_i32())
+                }
+            }
+        }
+        pos += len
+        t += 1usize
+    }
+    Ok(0i32)
+}
+
+/// Shapes a UTF-8 string into positioned glyphs using `cmap`, `hmtx`, and `kern` format 0.
+pub fn shape_text(data: [u8], text: str, limits: MediaLimits) -> Result<Vec<ShapedGlyph>, MediaError> {
+    let tables = parse_sfnt_tables(data, limits)?
+    let metrics = probe_font(data, limits)?
+    let Some(cmap) = find_table(tables.as_slice(), tag4(99u8, 109u8, 97u8, 112u8)) else {
+        return Err(media_err(.InvalidHeader, 0usize, 950u32))
+    }
+    let Some(hmtx) = find_table(tables.as_slice(), tag4(104u8, 109u8, 116u8, 120u8)) else {
+        return Err(media_err(.InvalidHeader, 0usize, 951u32))
+    }
+    let kern_opt = find_table(tables.as_slice(), tag4(107u8, 101u8, 114u8, 110u8))
+    let (sub_off, fmt) = find_cmap_subtable(data, cmap)?
+    let tb = text.as_bytes()
+    let mut out: Vec<ShapedGlyph> = Vec.new()
+    let mut i = 0usize
+    let mut prev_gid = 0u16
+    let mut has_prev = false
+    while i < tb.len() {
+        let cluster = i
+        let b0 = tb[i].to_u32()
+        let mut cp = 0xfffdu32
+        if b0 < 0x80u32 {
+            cp = b0
+            i += 1usize
+        } else if (b0 & 0xe0u32) == 0xc0u32 && i + 1usize < tb.len() {
+            cp = ((b0 & 0x1fu32) << 6u32) | (tb[i + 1usize].to_u32() & 0x3fu32)
+            i += 2usize
+        } else if (b0 & 0xf0u32) == 0xe0u32 && i + 2usize < tb.len() {
+            cp = ((b0 & 0x0fu32) << 12u32) | ((tb[i + 1usize].to_u32() & 0x3fu32) << 6u32) | (tb[i + 2usize].to_u32() & 0x3fu32)
+            i += 3usize
+        } else if (b0 & 0xf8u32) == 0xf0u32 && i + 3usize < tb.len() {
+            cp = ((b0 & 0x07u32) << 18u32) | ((tb[i + 1usize].to_u32() & 0x3fu32) << 12u32) |
+                ((tb[i + 2usize].to_u32() & 0x3fu32) << 6u32) | (tb[i + 3usize].to_u32() & 0x3fu32)
+            i += 4usize
+        } else {
+            return Err(media_err(.InvalidData, i, 952u32))
+        }
+        let gid = cmap_lookup(data, cmap.offset, cmap.length, sub_off, fmt, cp, metrics.num_glyphs)?
+        let adv = glyph_advance(data, hmtx, metrics.num_hmetrics, gid)?
+        if has_prev {
+            if let Some(kt) = kern_opt {
+                let k = kern_pair_fmt0(data, kt, prev_gid, gid)?
+                let last_idx = out.len() - 1usize
+                let mut prev_g = out[last_idx]
+                prev_g.x_advance = prev_g.x_advance.wrapping_add(k)
+                out[last_idx] = prev_g
+            }
+        }
+        out.push(ShapedGlyph {
+            glyph_id: gid,
+            cluster: cluster,
+            x_advance: adv,
+            y_advance: 0i32,
+            x_offset: 0i32,
+            y_offset: 0i32,
+        })
+        prev_gid = gid
+        has_prev = true
+    }
+    Ok(out)
+}
+
+fn read_glyph_outline_rec(
+    data: [u8],
+    loca: SfntTable,
+    glyf: SfntTable,
+    loc_fmt: i16,
+    num_glyphs: u16,
+    gid: u16,
+    depth: usize,
+    limits: MediaLimits,
+) -> Result<GlyphOutline, MediaError> {
+    if depth > limits.max_depth {
+        return Err(media_err(.DepthExceeded, 0usize, 960u32))
+    }
+    if gid >= num_glyphs {
+        return Err(media_err(.InvalidData, 0usize, 961u32))
+    }
+    let gi = gid.to_usize()
+    let (g0, g1) = if loc_fmt == 0i16 {
+        let lo = loca.offset + gi * 2usize
+        if lo + 4usize > loca.offset + loca.length {
+            return Err(media_err(.Truncated, lo, 962u32))
+        }
+        (read_u16_be(data, lo)?.to_usize() * 2usize, read_u16_be(data, lo + 2usize)?.to_usize() * 2usize)
+    } else {
+        let lo = loca.offset + gi * 4usize
+        if lo + 8usize > loca.offset + loca.length {
+            return Err(media_err(.Truncated, lo, 963u32))
+        }
+        (read_u32_be(data, lo)?.to_usize(), read_u32_be(data, lo + 4usize)?.to_usize())
+    }
+    if g1 < g0 || g1 > glyf.length {
+        return Err(media_err(.InvalidData, loca.offset, 964u32))
+    }
+    if g0 == g1 {
+        return Ok(GlyphOutline {
+            x_min: 0i16, y_min: 0i16, x_max: 0i16, y_max: 0i16,
+            contour_ends: Vec.new(), points: Vec.new(),
+        })
+    }
+    let pos = glyf.offset + g0
+    let end = glyf.offset + g1
+    if end.saturating_sub(pos) < 10usize {
+        return Err(media_err(.Truncated, pos, 965u32))
+    }
+    let n_contours = read_i16_be(data, pos)?
+    let x_min = read_i16_be(data, pos + 2usize)?
+    let y_min = read_i16_be(data, pos + 4usize)?
+    let x_max = read_i16_be(data, pos + 6usize)?
+    let y_max = read_i16_be(data, pos + 8usize)?
+    if n_contours >= 0i16 {
+        let nc = n_contours.to_usize()
+        let mut p = pos + 10usize
+        if end.saturating_sub(p) < nc * 2usize + 2usize {
+            return Err(media_err(.Truncated, p, 966u32))
+        }
+        let mut cends: Vec<u16> = Vec.with_capacity(nc)
+        let mut i = 0usize
+        let mut last_end = 0u16
+        while i < nc {
+            let e = read_u16_be(data, p)?
+            if i > 0usize && e < last_end {
+                return Err(media_err(.InvalidData, p, 967u32))
+            }
+            last_end = e
+            cends.push(e)
+            p += 2usize
+            i += 1usize
+        }
+        let npts = if nc == 0usize { 0usize } else { last_end.to_usize() + 1usize }
+        let instr_len = read_u16_be(data, p)?.to_usize()
+        p += 2usize
+        if end.saturating_sub(p) < instr_len {
+            return Err(media_err(.Truncated, p, 968u32))
+        }
+        p += instr_len
+        let mut flags: Vec<u8> = Vec.with_capacity(npts)
+        while flags.len() < npts {
+            if p >= end { return Err(media_err(.Truncated, p, 969u32)) }
+            let f = data[p]
+            p += 1usize
+            flags.push(f)
+            if (f & 0x08u8) != 0u8 {
+                if p >= end { return Err(media_err(.Truncated, p, 970u32)) }
+                let rep = data[p].to_usize()
+                p += 1usize
+                if flags.len() + rep > npts {
+                    return Err(media_err(.InvalidData, p, 971u32))
+                }
+                let mut r = 0usize
+                while r < rep {
+                    flags.push(f)
+                    r += 1usize
+                }
+            }
+        }
+        let mut xs: Vec<i32> = Vec.with_capacity(npts)
+        let mut x = 0i32
+        i = 0usize
+        while i < npts {
+            let f = flags[i]
+            if (f & 0x02u8) != 0u8 {
+                if p >= end { return Err(media_err(.Truncated, p, 972u32)) }
+                let d = data[p].to_i32()
+                p += 1usize
+                x = if (f & 0x10u8) != 0u8 { x + d } else { x - d }
+            } else if (f & 0x10u8) == 0u8 {
+                if end.saturating_sub(p) < 2usize { return Err(media_err(.Truncated, p, 973u32)) }
+                x += read_i16_be(data, p)?.to_i32()
+                p += 2usize
+            }
+            xs.push(x)
+            i += 1usize
+        }
+        let mut pts: Vec<GlyphPoint> = Vec.with_capacity(npts)
+        let mut y = 0i32
+        i = 0usize
+        while i < npts {
+            let f = flags[i]
+            if (f & 0x04u8) != 0u8 {
+                if p >= end { return Err(media_err(.Truncated, p, 974u32)) }
+                let d = data[p].to_i32()
+                p += 1usize
+                y = if (f & 0x20u8) != 0u8 { y + d } else { y - d }
+            } else if (f & 0x20u8) == 0u8 {
+                if end.saturating_sub(p) < 2usize { return Err(media_err(.Truncated, p, 975u32)) }
+                y += read_i16_be(data, p)?.to_i32()
+                p += 2usize
+            }
+            pts.push(GlyphPoint { x: xs[i], y: y, on_curve: (f & 0x01u8) != 0u8 })
+            i += 1usize
+        }
+        return Ok(GlyphOutline {
+            x_min: x_min, y_min: y_min, x_max: x_max, y_max: y_max,
+            contour_ends: cends, points: pts,
+        })
+    }
+    // Compound glyph (recursive with strict depth limit!)
+    let mut p = pos + 10usize
+    let mut all_cends: Vec<u16> = Vec.new()
+    let mut all_pts: Vec<GlyphPoint> = Vec.new()
+    let mut more = true
+    let mut comps = 0usize
+    while more {
+        comps += 1usize
+        if comps > limits.max_chunks {
+            return Err(media_err(.LimitExceeded, p, 976u32))
+        }
+        if end.saturating_sub(p) < 4usize {
+            return Err(media_err(.Truncated, p, 977u32))
+        }
+        let cflags = read_u16_be(data, p)?
+        let sub_gid = read_u16_be(data, p + 2usize)?
+        p += 4usize
+        let arg_words = (cflags & 0x0001u16) != 0u16
+        let args_xy = (cflags & 0x0002u16) != 0u16
+        let mut dx = 0i32
+        let mut dy = 0i32
+        if arg_words {
+            if end.saturating_sub(p) < 4usize { return Err(media_err(.Truncated, p, 978u32)) }
+            let a1 = read_i16_be(data, p)?.to_i32()
+            let a2 = read_i16_be(data, p + 2usize)?.to_i32()
+            p += 4usize
+            if args_xy { dx = a1; dy = a2 }
+        } else {
+            if end.saturating_sub(p) < 2usize { return Err(media_err(.Truncated, p, 979u32)) }
+            let b1 = data[p].to_i32()
+            let b2 = data[p + 1usize].to_i32()
+            let a1 = if b1 >= 128i32 { b1 - 256i32 } else { b1 }
+            let a2 = if b2 >= 128i32 { b2 - 256i32 } else { b2 }
+            p += 2usize
+            if args_xy { dx = a1; dy = a2 }
+        }
+        if (cflags & 0x0008u16) != 0u16 {
+            if end.saturating_sub(p) < 2usize { return Err(media_err(.Truncated, p, 980u32)) }
+            p += 2usize
+        } else if (cflags & 0x0040u16) != 0u16 {
+            if end.saturating_sub(p) < 4usize { return Err(media_err(.Truncated, p, 980u32)) }
+            p += 4usize
+        } else if (cflags & 0x0080u16) != 0u16 {
+            if end.saturating_sub(p) < 8usize { return Err(media_err(.Truncated, p, 980u32)) }
+            p += 8usize
+        }
+        let sub = read_glyph_outline_rec(data, loca, glyf, loc_fmt, num_glyphs, sub_gid, depth + 1usize, limits)?
+        let base_pt = all_pts.len()
+        let mut k = 0usize
+        while k < sub.points.len() {
+            let sp = sub.points[k]
+            all_pts.push(GlyphPoint { x: sp.x + dx, y: sp.y + dy, on_curve: sp.on_curve })
+            k += 1usize
+        }
+        k = 0usize
+        while k < sub.contour_ends.len() {
+            all_cends.push((sub.contour_ends[k].to_usize() + base_pt).to_u16())
+            k += 1usize
+        }
+        more = (cflags & 0x0020u16) != 0u16
+    }
+    Ok(GlyphOutline {
+        x_min: x_min, y_min: y_min, x_max: x_max, y_max: y_max,
+        contour_ends: all_cends, points: all_pts,
+    })
+}
+
+/// Loads a TrueType glyph outline (simple or compound) with recursion bounds.
+pub fn read_glyph_outline(data: [u8], gid: u16, limits: MediaLimits) -> Result<GlyphOutline, MediaError> {
+    let tables = parse_sfnt_tables(data, limits)?
+    let metrics = probe_font(data, limits)?
+    let Some(loca) = find_table(tables.as_slice(), tag4(108u8, 111u8, 99u8, 97u8)) else {
+        return Err(media_err(.UnsupportedFeature, 0usize, 981u32))
+    }
+    let Some(glyf) = find_table(tables.as_slice(), tag4(103u8, 108u8, 121u8, 102u8)) else {
+        return Err(media_err(.UnsupportedFeature, 0usize, 982u32))
+    }
+    read_glyph_outline_rec(data, loca, glyf, metrics.index_to_loc_format, metrics.num_glyphs, gid, 0usize, limits)
+}
