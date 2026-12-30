@@ -609,6 +609,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/W06/README.md",
    "reviewer": "w06-reviewer"
   },
+  "X01": {
+   "at": "2026-12-30T20:58:25Z",
+   "author": "x01-builder",
+   "commit": "f4b3997c018806bc14e448e82dd38ac7fafaf3bb",
+   "evidence": "docs/v0.1.0/evidence/orders/X01/README.md",
+   "reviewer": "x01-reviewer"
+  },
   "Y04": {
    "at": "2026-12-30T18:34:48Z",
    "author": "y04-builder",
@@ -934,50 +941,6 @@
   }
  },
  "review": {
-  "X01": {
-   "agent": "x01-builder",
-   "branch": "v0.1.0/work/X01-run-professional-text-tools-on-real-inpu",
-   "commit": "749110f41326e24bbf9f86d59981c1a65c0cfe60",
-   "evidence": "docs/v0.1.0/evidence/orders/X01/README.md",
-   "returned": "4 empirically reproduced contract/exit-code bugs on PR #169 (c31c587b): (1) slimejq .[] misclassifies malformed JSON starting with n/t/f/-/digit/quote as exit 5 instead of exit 4 (looks_json_start checks 1 byte); (2) slimejq flush() on closed stdout calls _exit(0) after report_stream_status already printed invalid JSON error to stderr; (3) slimecsv sum/group/filter/group-sum --help fails README contract (rc=4/2 instead of 0); (4) slimegrep -q missing+hit returns rc=2 vs both rg -q and grep -q returning 0.",
-   "since": "2026-12-30T20:13:17Z",
-   "submitted": "2026-12-30T20:56:13Z",
-   "writes": [
-    "apps/slimecsv/README.md",
-    "apps/slimecsv/aggregate.slime",
-    "apps/slimecsv/build.sh",
-    "apps/slimecsv/darwin.slime",
-    "apps/slimecsv/linux.slime",
-    "apps/slimecsv/main.slime",
-    "apps/slimecsv/native.slime",
-    "apps/slimecsv/output.slime",
-    "apps/slimecsv/scan.slime",
-    "apps/slimecsv/test.py",
-    "apps/slimegrep/README.md",
-    "apps/slimegrep/build.sh",
-    "apps/slimegrep/darwin.slime",
-    "apps/slimegrep/linux.slime",
-    "apps/slimegrep/main.slime",
-    "apps/slimegrep/posix.slime",
-    "apps/slimegrep/regex.slime",
-    "apps/slimegrep/search.slime",
-    "apps/slimegrep/test.py",
-    "apps/slimejq/README.md",
-    "apps/slimejq/build.sh",
-    "apps/slimejq/darwin.slime",
-    "apps/slimejq/json.slime",
-    "apps/slimejq/linux.slime",
-    "apps/slimejq/main.slime",
-    "apps/slimejq/native.slime",
-    "apps/slimejq/query.slime",
-    "apps/slimejq/render.slime",
-    "apps/slimejq/test.py",
-    "bench/slimecsv/x01_bench.py",
-    "bench/slimegrep/x01_bench.py",
-    "bench/slimejq/x01_bench.py",
-    "docs/v0.1.0/evidence/orders/X01/README.md"
-   ]
-  },
   "X07": {
    "agent": "x07-builder",
    "branch": "v0.1.0/work/X07-ship-an-audio-processor-across-hosts",
