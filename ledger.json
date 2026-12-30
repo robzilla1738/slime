@@ -225,7 +225,14 @@
    "reviewer": "dune"
   }
  },
- "active": {},
+ "active": {
+  "H10": {
+   "agent": "willow",
+   "branch": "v0.1.0/work/H10-split-the-native-backend",
+   "since": "2026-12-30T03:45:42Z",
+   "until": "2026-12-30T15:45:42Z"
+  }
+ },
  "held": {},
  "provisional": {
   "E01": {
