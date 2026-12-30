@@ -24,6 +24,7 @@ members = [
     "crates/slime-lsp",
     "crates/slime-stdlib",
     "crates/slime-pkg",
+    "crates/slime-verify",
     "crates/slime-cli",
     "crates/slime-fuzz",
 ]
