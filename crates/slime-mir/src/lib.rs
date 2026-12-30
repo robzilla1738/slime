@@ -18,6 +18,7 @@ pub mod semantics;
 pub mod shake;
 pub mod span;
 pub mod trap;
+pub mod trusted;
 pub mod types;
 pub mod verify;
 
