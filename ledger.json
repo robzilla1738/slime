@@ -772,6 +772,16 @@
    "open": "a Mac run of the repaired base. Hosted Mac runners cover most of it",
    "reviewer": "cedar"
   },
+  "S05": {
+   "at": "2026-12-30T15:39:03Z",
+   "author": "s05-builder",
+   "commit": "62066f4395bab495693fcc9440420187219e23ff",
+   "evidence": "docs/v0.1.0/evidence/orders/S05/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Raised bar N01 partially uncompleted: HTTP/1.1, HTTP/2, WS, TLS 1.3 (OpenSSL), h2spec/autobahn, 15 MiB byte-exact GET (Linux 445.77 ms; EchoLen checks len/first/last byte), ASan+LSan+UBSan+TSan, and -35 C lines (incl. amalgamated slime_tls.c; -46 excl.) verified. Still missing/unrun: HTTP/3 & QUIC (0 impl), std/http.slime connection pool / streaming-request iterator / DNS deadline field, TcpStream.peer_addr() (behind S04/D08), 1B fuzz bar (2.3M executed across 4 suites), C05 parser trap-free proofs, >= leading Rust server throughput on 4 server tests, full W05 fault matrix, and Wasm/Windows/Linux-ARM64/macOS-x86-64/scorecard campaigns. For owner decision / follow-up closure PR once S04 and C05 land.",
+   "reviewer": "s05-reviewer",
+   "second": "s05-second-reviewer"
+  },
   "S06": {
    "at": "2026-12-30T14:36:01Z",
    "author": "s06-builder",
@@ -824,23 +834,6 @@
     "runtime/slime-rt-io/tests/s04_stream_scaling.c",
     "runtime/slime-rt-tasks",
     "runtime/slime_runtime_contracts.h"
-   ]
-  },
-  "S05": {
-   "agent": "s05-builder",
-   "branch": "v0.1.0/work/S05-finish-the-network-library",
-   "commit": "6e311530c43c62cc76c66c9b6242ecc96c3c45a4",
-   "evidence": "docs/v0.1.0/evidence/orders/S05/README.md",
-   "returned": "8 independently reproduced defects (HTTP/1.1 ConnReader HTTP/1.0 expects_continue, HTTP/2 validate_h2_headers + 1xx response + idle even RST_STREAM, std/http chunked_ready terminating extension hang + HEAD TE identity,chunked + NBSP-only Host 200 + invalid TE Expect:100 sends 100+504, TLS embedded NUL SNI accepted)",
-   "since": "2026-12-30T14:22:07Z",
-   "submitted": "2026-12-30T15:30:23Z",
-   "writes": [
-    "crates/slime-net",
-    "docs/v0.1.0/evidence/orders/S05",
-    "runtime/slime-rt-io/slime_cap_http.c",
-    "runtime/slime-rt-tls",
-    "std/http.slime",
-    "std/ws.slime"
    ]
   }
  }
