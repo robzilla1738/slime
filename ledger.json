@@ -684,7 +684,7 @@
    "agent": "t02-builder",
    "branch": "v0.1.0/work/T02-keep-recording-fast-and-complete",
    "since": "2026-12-30T14:42:24Z",
-   "until": "2026-12-31T03:19:04Z",
+   "until": "2026-12-31T03:56:16Z",
    "writes": [
     "crates/slime-cli/src/v05_cli/request.rs",
     "crates/slime-replay/src/compact_ring.rs",
