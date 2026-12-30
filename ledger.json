@@ -578,22 +578,6 @@
     "runtime/slime-rt-clap/slime_clap_shim.c"
    ]
   },
-  "P05": {
-   "agent": "p05-builder",
-   "branch": "v0.1.0/work/P05-replace-one-rust-module-with-slime",
-   "since": "2026-12-30T13:27:44Z",
-   "until": "2026-12-31T01:27:44Z",
-   "writes": [
-    "crates/slime-cli/src/cartridge.rs",
-    "crates/slime-cli/src/native_output/rust_wrapper.rs",
-    "crates/slime-cli/tests/rust_reuse.rs",
-    "crates/slime-interop/src/lib.rs",
-    "crates/slime-interop/src/rust_bind.rs",
-    "crates/slime-interop/src/rust_emit.rs",
-    "docs/v0.1.0/evidence/orders/P05",
-    "packages/stream_parser"
-   ]
-  },
   "P07": {
    "agent": "p07-builder",
    "branch": "v0.1.0/work/P07-make-slime-a-library-for-other-ecosystem",
@@ -833,6 +817,24 @@
     "crates/slime-vm/src/calls/invoke.rs",
     "crates/slime-vm/src/conc/scheduler.rs",
     "docs/v0.1.0/evidence/orders/D07"
+   ]
+  },
+  "P05": {
+   "agent": "p05-builder",
+   "branch": "v0.1.0/work/P05-replace-one-rust-module-with-slime",
+   "commit": "c2f214714f385634057d6e82264ee3ceae69ffd1",
+   "evidence": "docs/v0.1.0/evidence/orders/P05/README.md",
+   "since": "2026-12-30T13:27:44Z",
+   "submitted": "2026-12-30T13:53:53Z",
+   "writes": [
+    "crates/slime-cli/src/cartridge.rs",
+    "crates/slime-cli/src/native_output/rust_wrapper.rs",
+    "crates/slime-cli/tests/rust_reuse.rs",
+    "crates/slime-interop/src/lib.rs",
+    "crates/slime-interop/src/rust_bind.rs",
+    "crates/slime-interop/src/rust_emit.rs",
+    "docs/v0.1.0/evidence/orders/P05",
+    "packages/stream_parser"
    ]
   }
  }
