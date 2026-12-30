@@ -588,7 +588,7 @@
    "returned": "Round 2 blind review of 8b101444 (PR #107) verified all 11 Round 1 defect groups fixed (blind C runtime O2/ASan/TSan PASS, blind Rust 13/13 PASS, slime-interop 74/74 PASS, check_docs_codeblocks 95/95, swarm.py verify & diff --check clean), returned per #649 for Round 3: (1) cpp_bind.rs:346,353 slime_source drops all params/out-pointers (ABI arity mismatch vs c_shim_cpp) and :417-419 casts non-const & params to const T *; (2) replace hand-written C slime_wrap_crc32 probe with a real Slime-imported extern \"c\" call-cost parity measurement; (3) wait for S04 to free check_contracts.py + trusted/mod.rs, then merge origin/v0.1.0/integration and update FULL_RUNTIME_RATCHET_LINES to exact count (slime-rt-c/ untouched at 4126).",
    "since": "2026-12-30T13:27:17Z",
    "submitted": "2026-12-30T14:21:06Z",
-   "until": "2026-12-31T02:25:45Z",
+   "until": "2026-12-31T03:14:20Z",
    "writes": [
     "crates/slime-cli/src/commands/bind/mod.rs",
     "crates/slime-cli/tests/golden/commands/bind/help.txt",
@@ -606,8 +606,10 @@
     "crates/slime-interop/src/swift_emit.rs",
     "crates/slime-interop/src/ts_emit.rs",
     "crates/slime-interop/src/wit_emit.rs",
+    "crates/slime-mir/src/trusted/mod.rs",
     "docs/spec/05-interop-and-budgets.md",
     "docs/v0.1.0/evidence/orders/P07",
+    "runtime/contracts/check_contracts.py",
     "runtime/slime-rt-abi"
    ]
   },
