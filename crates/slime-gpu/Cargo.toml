@@ -7,8 +7,12 @@ license = "MIT OR Apache-2.0"
 description = "Slime unified CPU/GPU shader IR, std140/std430 layout engine, SoA binding manifest, and Naga multi-backend emitter (WGSL, GLSL ES, SPIR-V, MSL, HLSL)."
 
 [dependencies]
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 naga = { version = "24.0", features = ["wgsl-out", "glsl-out", "spv-out", "msl-out", "hlsl-out", "wgsl-in"] }
 spirv = "0.3"
+
+[build-dependencies]
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 
 [lints]
 workspace = true

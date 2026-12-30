@@ -354,8 +354,12 @@ pub(crate) fn emit_module_inner(
     let _ = writeln!(out, "declare i32 @llvm.usub.sat.i32(i32, i32)");
     let _ = writeln!(out, "declare i64 @llvm.usub.sat.i64(i64, i64)");
     if uses_tables && table_retain::arm64_table_optimizations(options) {
-        out.push_str(include_str!("../retire_slots.ir"));
-        out.push_str(include_str!("../retain_pattern.ir"));
+        out.push_str(&crate::runtime_embeds::gunzip_str(
+            crate::runtime_embeds::blobs::RETIRE_SLOTS_IR_GZ,
+        ));
+        out.push_str(&crate::runtime_embeds::gunzip_str(
+            crate::runtime_embeds::blobs::RETAIN_PATTERN_IR_GZ,
+        ));
     }
     if is_aarch64_native(options) {
         let _ = writeln!(out, "declare i32 @llvm.fptosi.sat.i32.f32(float)");

@@ -12,6 +12,9 @@ pub mod expand;
 mod gpu;
 pub mod gpu_from_mir;
 mod interop_lower;
+mod lower_embeds {
+    include!(concat!(env!("OUT_DIR"), "/lower_embeds.rs"));
+}
 mod mir_lower;
 
 pub use app_descriptor::{

@@ -233,7 +233,8 @@ impl<'a> NagaLowerer<'a> {
         if let Some(handle) = self.div_rn {
             return Ok(handle);
         }
-        let handle = self.math_leaf("div_rn", include_str!("div_rn.wgsl"), &GpuType::f32())?;
+        let source = crate::wgsl_embeds::gunzip_str(crate::wgsl_embeds::DIV_RN_WGSL_GZ);
+        let handle = self.math_leaf("div_rn", &source, &GpuType::f32())?;
         self.div_rn = Some(handle);
         Ok(handle)
     }
@@ -247,7 +248,8 @@ impl<'a> NagaLowerer<'a> {
         if let Some(&handle) = self.normalize.get(&size) {
             return Ok(handle);
         }
-        let source = include_str!("normalize.wgsl").replace("WIDTH", &size.count().to_string());
+        let source = crate::wgsl_embeds::gunzip_str(crate::wgsl_embeds::NORMALIZE_WGSL_GZ)
+            .replace("WIDTH", &size.count().to_string());
         let handle = self.math_leaf("normalize", &source, &ty)?;
         self.normalize.insert(size, handle);
         Ok(handle)

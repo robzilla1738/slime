@@ -1,6 +1,6 @@
 //! Selective transitive WGSL helper importer for Naga 24.
 //!
-//! Parses `BASIC_EXACT_WGSL` and `TRANSCENDENTALS_EXACT_WGSL` lazily once per
+//! Parses `basic_exact_wgsl()` and `transcendentals_exact_wgsl()` lazily once per
 //! `NagaLowerer` and copies ONLY the requested helper function plus its transitive
 //! callees, types, and constants into the target `naga::Module`. Integer kernels
 //! incur zero helper bytes; arithmetic kernels avoid transcendental bloat.
@@ -13,7 +13,7 @@ use naga::{
 };
 
 use crate::error::{GpuError, GpuErrorKind};
-use crate::exact::{BASIC_EXACT_WGSL, TRANSCENDENTALS_EXACT_WGSL};
+use crate::exact::{basic_exact_wgsl, transcendentals_exact_wgsl};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ExactLib {
@@ -24,8 +24,8 @@ pub(crate) enum ExactLib {
 impl ExactLib {
     fn source(self) -> &'static str {
         match self {
-            Self::Basic => BASIC_EXACT_WGSL,
-            Self::Transcendentals => TRANSCENDENTALS_EXACT_WGSL,
+            Self::Basic => basic_exact_wgsl(),
+            Self::Transcendentals => transcendentals_exact_wgsl(),
         }
     }
 

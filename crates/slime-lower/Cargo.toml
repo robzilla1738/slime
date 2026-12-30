@@ -16,6 +16,9 @@ slime-mir = { path = "../slime-mir" }
 slime-syntax = { path = "../slime-syntax" }
 slime-vm = { path = "../slime-vm" }
 
+[build-dependencies]
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+
 [dev-dependencies]
 slime-cranelift = { path = "../slime-cranelift" }
 slime-llvm = { path = "../slime-llvm" }
