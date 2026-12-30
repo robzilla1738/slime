@@ -110,7 +110,7 @@ Commands:
                                                  Verify a scalar regression test against both revisions
   open <file.slimerun> [--json]                  Inspect a `.slimerun` timeline summary
   query <file.slimerun> <events|tasks|value|last-write> [--at STEP|crash] [--target SPEC] [--json]
-  dap [<file.slimerun>]                          Run Content-Length stdio DAP server
+  dap [<file.slimerun>] [--live <file|pkg> [--fn F] [--arg T:V]... [--capture|--no-capture] [--gpu-kernel ENTRY] [--workgroups X,Y,Z] [--dwarf PATH] [--optimized]]  Run Content-Length stdio DAP server
   diff BASE CANDIDATE --case FILE [--prefix FILE | --reduce FILE | --keep-baseline FILE] [--json]
                                                  Compare ordered VM observations
   rewind <file.slimerun> [--request ID] [--at EVENT|commit] [--step-back N] [--json]
@@ -119,8 +119,9 @@ Commands:
                                                  Verify a candidate offline against recorded inputs and contract.
                                                  --sims N checks N alternative whole-task orders in the VM.
   gpu cost <file|pkg> [--json]                   Estimate GPU pass costs, bottlenecks & savings
-  bind <header.h> --out DIR [--name N] [--lib L] [--json]
-                                                 Generate safe Slime FFI bindings from C11 header
+  bind <header.h> --out DIR [--name N] [--lib L] [--umbrella] [--json]
+    [--rust <crate|rustdoc.json> [--max-workers W] [--max-queue Q] [--allow-unsafe] [--no-default-features]]
+                                                 Generate safe Slime FFI bindings from C11 header or Rust crate
   audit [<file|pkg>] [--trusted] [--json]        Audit `trusted` FFI packages, primitives, and replay fidelity
   add <source> [--path DIR] [--rev REV] [--registry DIR] [--pubkey HEX] [--cap C]... [--allow-trusted] [--json]
                                                  Add pinned Git or signed registry package + Trust Card

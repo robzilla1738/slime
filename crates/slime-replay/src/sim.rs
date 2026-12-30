@@ -820,7 +820,31 @@ pub fn decode_sim_schedule_from_slimerun(
         });
     }
     let count = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
+    let remaining = data.len() - 12;
+    if count > remaining / 2 {
+        return Err(ReplayError::InvalidTape {
+            reason: format!("SIMSCH01 event count {count} exceeds payload size {remaining}"),
+        });
+    }
     let mut pos = 12usize;
+    let check_node = |node: u8| -> Result<u8, ReplayError> {
+        if node < 3 {
+            Ok(node)
+        } else {
+            Err(ReplayError::InvalidTape {
+                reason: format!("SIMSCH01 node index {node} out of range (0..3)"),
+            })
+        }
+    };
+    let check_key = |key: u32| -> Result<u32, ReplayError> {
+        if key < 4 {
+            Ok(key)
+        } else {
+            Err(ReplayError::InvalidTape {
+                reason: format!("SIMSCH01 key index {key} out of range (0..4)"),
+            })
+        }
+    };
     let take = |pos: &mut usize, n: usize| -> Result<&[u8], ReplayError> {
         let end = pos.checked_add(n).ok_or_else(|| ReplayError::InvalidTape {
             reason: "SIMSCH01 length overflow".to_owned(),
@@ -847,7 +871,7 @@ pub fn decode_sim_schedule_from_slimerun(
             0 => {
                 let b = take(&mut pos, 20)?;
                 SimEvent::ClientWrite {
-                    key: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    key: check_key(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))?,
                     val: u64::from_le_bytes([b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]]),
                     req_id: u64::from_le_bytes([
                         b[12], b[13], b[14], b[15], b[16], b[17], b[18], b[19],
@@ -857,20 +881,30 @@ pub fn decode_sim_schedule_from_slimerun(
             1 => {
                 let b = take(&mut pos, 5)?;
                 SimEvent::ClientRead {
-                    key: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-                    node: b[4],
+                    key: check_key(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))?,
+                    node: check_node(b[4])?,
                 }
             }
             2 => {
                 let b = take(&mut pos, 2)?;
-                SimEvent::Partition { from: b[0], to: b[1] }
+                SimEvent::Partition {
+                    from: check_node(b[0])?,
+                    to: check_node(b[1])?,
+                }
             }
             3 => {
                 let b = take(&mut pos, 2)?;
-                SimEvent::Heal { from: b[0], to: b[1] }
+                SimEvent::Heal {
+                    from: check_node(b[0])?,
+                    to: check_node(b[1])?,
+                }
             }
-            4 => SimEvent::DropNext { node: take(&mut pos, 1)?[0] },
-            5 => SimEvent::DuplicateLast { node: take(&mut pos, 1)?[0] },
+            4 => SimEvent::DropNext {
+                node: check_node(take(&mut pos, 1)?[0])?,
+            },
+            5 => SimEvent::DuplicateLast {
+                node: check_node(take(&mut pos, 1)?[0])?,
+            },
             6 => {
                 let b = take(&mut pos, 8)?;
                 SimEvent::ReorderWindow {
@@ -878,16 +912,18 @@ pub fn decode_sim_schedule_from_slimerun(
                 }
             }
             7 => SimEvent::CrashNode {
-                node: take(&mut pos, 1)?[0],
+                node: check_node(take(&mut pos, 1)?[0])?,
                 torn_wal: take_bool(&mut pos)?,
             },
-            8 => SimEvent::RestartNode { node: take(&mut pos, 1)?[0] },
+            8 => SimEvent::RestartNode {
+                node: check_node(take(&mut pos, 1)?[0])?,
+            },
             9 => SimEvent::DiskFault {
-                node: take(&mut pos, 1)?[0],
+                node: check_node(take(&mut pos, 1)?[0])?,
                 is_enospc: take_bool(&mut pos)?,
             },
             10 => {
-                let node = take(&mut pos, 1)?[0];
+                let node = check_node(take(&mut pos, 1)?[0])?;
                 let b = take(&mut pos, 8)?;
                 SimEvent::ClockSkew {
                     node,

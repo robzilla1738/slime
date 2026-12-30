@@ -300,10 +300,9 @@ if got != 10:
 #[test]
 fn adv_python_forward_struct_and_keyword_and_payload_enum() {
     let m = sample_rich_module();
-    assert!(
-        emit_python_package(&m, &PythonEmitOptions::default()).is_err(),
-        "DEFECT: python_emit silently accepted unsupported payload enum/Result"
-    );
+    let rich_pkg = emit_python_package(&m, &PythonEmitOptions::default())
+        .expect("python_emit now supports payload enum and Result");
+    assert!(rich_pkg.native_py.contains("ctypes.Union") && rich_pkg.native_py.contains("is_ok"));
     let mut fwd = m;
     fwd.enums.clear();
     fwd.functions.retain(|f| f.name != "eval_payload");
@@ -420,10 +419,9 @@ fn adv_kotlin_jni_non_direct_buffer_and_underscore_symbol_and_mutf8() {
 #[test]
 fn adv_csharp_emits_no_safe_span_wrapper_and_corrupts_enums() {
     let m = sample_rich_module();
-    assert!(
-        emit_csharp_package(&m, &CSharpEmitOptions::default()).is_err(),
-        "DEFECT: csharp_emit silently accepted unsupported payload enum / Result<i32, ()>"
-    );
+    let rich_cs = emit_csharp_package(&m, &CSharpEmitOptions::default())
+        .expect("csharp_emit now supports payload enum and Result");
+    assert!(rich_cs.cs_src.contains("LayoutKind.Explicit") && rich_cs.cs_src.contains("IsOk"));
     let slice_mod = ExportModule {
         name: "csslice".to_owned(),
         doc: None,
@@ -612,6 +610,7 @@ fn adv_union_accessors_and_ownership_debug_shim_not_stubs() {
             destructor: "close_val".to_owned(),
             pattern: "open/close".to_owned(),
         }],
+        variadics: vec![],
         skipped: vec![],
     };
     let u = emit_union_accessors(&bound);

@@ -3,6 +3,7 @@
 
 pub mod caps;
 pub mod compute_graph;
+pub mod debugger;
 mod calls;
 mod conc;
 pub mod ffi;

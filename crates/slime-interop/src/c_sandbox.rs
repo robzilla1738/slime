@@ -22,6 +22,12 @@ pub struct SandboxPolicy {
     pub call_timeout_ms: u32,
     /// Max IPC frame length in bytes (`1..=SANDBOX_MAX_FRAME_BYTES`).
     pub max_frame_bytes: u32,
+    /// Enforce OS filesystem confinement (`SLIME_SANDBOX_CONFINE_FS`).
+    pub confine_fs: bool,
+    /// Enforce OS network confinement (`SLIME_SANDBOX_CONFINE_NET`).
+    pub confine_net: bool,
+    /// Fail `slime_sandbox_spawn` if requested OS confinement cannot be enforced.
+    pub strict_confinement: bool,
 }
 
 impl Default for SandboxPolicy {
@@ -32,6 +38,9 @@ impl Default for SandboxPolicy {
             max_open_files: 32,
             call_timeout_ms: 5_000,
             max_frame_bytes: 1024 * 1024,
+            confine_fs: true,
+            confine_net: true,
+            strict_confinement: true,
         }
     }
 }
@@ -76,6 +85,22 @@ pub fn emit_sandbox_shim(
     let _ = writeln!(out, "    lim.max_open_files = {}u;", policy.max_open_files);
     let _ = writeln!(out, "    lim.call_timeout_ms = {}u;", policy.call_timeout_ms);
     let _ = writeln!(out, "    lim.max_frame_bytes = {}u;", policy.max_frame_bytes);
+    let mut cflags = Vec::new();
+    if policy.confine_fs {
+        cflags.push("SLIME_SANDBOX_CONFINE_FS");
+    }
+    if policy.confine_net {
+        cflags.push("SLIME_SANDBOX_CONFINE_NET");
+    }
+    if policy.strict_confinement {
+        cflags.push("SLIME_SANDBOX_CONFINE_STRICT");
+    }
+    let cflags_expr = if cflags.is_empty() {
+        "0u".to_owned()
+    } else {
+        cflags.join(" | ")
+    };
+    let _ = writeln!(out, "    lim.confine_flags = {cflags_expr};");
     out.push_str("    return lim;\n}\n\n");
     for (idx, f) in module.functions.iter().enumerate() {
         let _ = writeln!(

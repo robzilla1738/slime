@@ -92,10 +92,13 @@ pub(crate) fn emit_module_inner(
         Target::Wasm32 => slime_mir::BackendKind::LlvmWasm32,
     };
     if let Err(diags) = slime_mir::ops::check_module_backend_ops(m, backend) {
-        let msgs: Vec<String> = diags
-            .into_iter()
-            .map(|d| format!("[{}] {}", d.code, d.message))
-            .collect();
+        let mut msgs: Vec<String> = Vec::new();
+        for d in diags {
+            let msg = format!("[{}] {}", d.code, d.message);
+            if !msgs.contains(&msg) {
+                msgs.push(msg);
+            }
+        }
         return Err(CodegenError::new(msgs.join("\n")));
     }
     let uses_tables = module_uses_tables(m);
