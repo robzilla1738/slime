@@ -1342,6 +1342,34 @@ fn round2_regressions_snapshot_scan_capture_and_envelope_purge() {
         None,
     )
     .expect("gpu buffer");
+    // Sub-page (64 B) and partial trailing page GPU buffers must scrub without assuming 4096 B pages.
+    let sub_gpu_secret = b"SUB_GPU_SECRET_64B";
+    let mut sub_gpu_bytes = vec![0u8; 64];
+    sub_gpu_bytes[12..12 + sub_gpu_secret.len()].copy_from_slice(sub_gpu_secret);
+    let sub_gpu_buf = GpuBufferSnapshot::from_bytes(
+        8,
+        sub_gpu_bytes.len() as u64,
+        1,
+        GpuBufferFormat::Bytes,
+        0,
+        &sub_gpu_bytes,
+        None,
+    )
+    .expect("sub-page gpu buffer");
+    let partial_gpu_secret = b"PARTIAL_TAIL_SECRET_24";
+    let mut partial_gpu_bytes = vec![0u8; SNAPSHOT_PAGE_SIZE + 64];
+    let p_off = SNAPSHOT_PAGE_SIZE - 10;
+    partial_gpu_bytes[p_off..p_off + partial_gpu_secret.len()].copy_from_slice(partial_gpu_secret);
+    let partial_gpu_buf = GpuBufferSnapshot::from_bytes(
+        9,
+        partial_gpu_bytes.len() as u64,
+        1,
+        GpuBufferFormat::Bytes,
+        0,
+        &partial_gpu_bytes,
+        None,
+    )
+    .expect("partial-page gpu buffer");
 
     let mut temp_cells = BTreeMap::new();
     temp_cells.insert(1, PortableValue::Array(b"TEMP_CELL_SEC".iter().map(|&b| PortableValue::U32(u32::from(b))).collect()));
@@ -1397,7 +1425,7 @@ fn round2_regressions_snapshot_scan_capture_and_envelope_purge() {
         locks: BTreeMap::new(),
         task_scopes: BTreeMap::new(),
         scheduler: None,
-        gpu_buffers: vec![gpu_buf],
+        gpu_buffers: vec![gpu_buf, sub_gpu_buf, partial_gpu_buf],
         effects: vec![
             ExternalEffectRequest {
                 logical_handle: LogicalHandle::new(1, 1).expect("handle"),
@@ -1448,6 +1476,8 @@ fn round2_regressions_snapshot_scan_capture_and_envelope_purge() {
         PlantedValue::int("heap_cell", 314159265),
         PlantedValue::int("shared_cell", 271828182),
         PlantedValue::secret("gpu_buf", gpu_secret),
+        PlantedValue::secret("sub_gpu_buf", sub_gpu_secret),
+        PlantedValue::secret("partial_gpu_buf", partial_gpu_secret),
         PlantedValue::secret("http_tok", b"HTTP_SNAP_TOK_1"),
         PlantedValue::secret("idem", b"IDEM_SNAP_TOK_2"),
         PlantedValue::secret("file_tok", b"FILE_SNAP_PASS_3"),
@@ -1474,7 +1504,7 @@ fn round2_regressions_snapshot_scan_capture_and_envelope_purge() {
         &snap,
         &[],
         &[],
-        &[gpu_secret, b"TEMP_CELL_SEC"],
+        &[gpu_secret, sub_gpu_secret, partial_gpu_secret, b"TEMP_CELL_SEC"],
         SecretHandling::Redact,
     )
     .expect("capture crash snapshot");
@@ -1485,6 +1515,8 @@ fn round2_regressions_snapshot_scan_capture_and_envelope_purge() {
         PlantedValue::int("global", 88332211),
         PlantedValue::int("frame_local", 77221100),
         PlantedValue::secret("gpu_buf", gpu_secret),
+        PlantedValue::secret("sub_gpu_buf", sub_gpu_secret),
+        PlantedValue::secret("partial_gpu_buf", partial_gpu_secret),
         PlantedValue::secret("http_tok", b"HTTP_SNAP_TOK_1"),
         PlantedValue::secret("idem", b"IDEM_SNAP_TOK_2"),
         PlantedValue::secret("file_tok", b"FILE_SNAP_PASS_3"),

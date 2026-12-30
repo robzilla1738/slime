@@ -23,31 +23,37 @@ Order `W06` adds `slime_replay::privacy` (`crates/slime-replay/src/privacy/`) an
 
 ## 2. File Checksums (SHA-256)
 
-Verified on Linux x86-64 (`rustc 1.101.0 (4fe83d837 2026-12-22)`, Round 2 on `7c3c05fd` base, merged with `6194d74f` locally):
+Verified on Linux x86-64 (`rustc 1.101.0 (4fe83d837 2026-12-22)`, Round 3 on `75033776`):
 
 ```text
 bc3d36b94060d4f9fd99747d916acc643093b508c953b16c1d0f243770f22168  crates/slime-replay/src/privacy/classify.rs
 a1b3f7a90d3e09a8410067e9c4ffa4afbbdb4a1289f0268ea1136eb2934578e9  crates/slime-replay/src/privacy/crypto.rs
 b5b30352d1c433ed4cca213ddb2df356be4dcb1c8dc622e3f063e622e32a1979  crates/slime-replay/src/privacy/envelope.rs
 20aec9ac9cfbbe34501961f165d3c82f66a1c923a970ba4923ec4960ab0ce148  crates/slime-replay/src/privacy/mod.rs
-a04cb1c2c9dd28cdb0c44acb084597130444e0bcb5c837d2f060bdc8a22d10e2  crates/slime-replay/src/privacy/scrub.rs
-de726a76993faa239e1590b129212d2aaddbeaca86593fa02c05657b8328be49  crates/slime-replay/tests/w06_recording_privacy.rs
+7220509cb131d0347cbce39ed98de3457b45a3a473992a4be155636c1a1588ed  crates/slime-replay/src/privacy/scrub.rs
+84ed3f5c53b4f993f8464c18256c59e2f2691a42a0b4366ce44f48d479f60975  crates/slime-replay/tests/w06_recording_privacy.rs
 ```
 
 ## 3. Verification Commands & Observed Results
 
-All Round 2 builds and tests ran on remote Linux x86-64 `boat.dev` pool sandbox `bx_s9harxyc` inside isolated `/tmp/w06r2/repo` with `CARGO_TARGET_DIR=/tmp/w06r2/target` (`HELD_FOR_REUSE:bx_s9harxyc`, `/tmp/w06r2` removed and confirmed absent, zero `boat new`/`boat delete` per pool rule, zero local macOS builds, zero local `target/` or `.slime/`).
+All Round 2 and Round 3 builds and tests ran on remote Linux x86-64 `boat.dev` pool sandbox `bx_s9harxyc` inside isolated `/tmp/w06r2/` and `/tmp/w06r3/` (`HELD_FOR_REUSE:bx_s9harxyc`, both temp directories removed and confirmed absent, zero `boat new`/`boat delete` per pool rule, zero local macOS builds, zero local `target/` or `.slime/`).
 
 ```text
-# Round 2 (fixes all 12 Round 1 review defects + ev_scope request_id leak + frozen/Columns/Array(U32) hardening):
+# Round 3 (fixes Round 2 sub-page / partial-page dirty_page writeback in scrub_dirty_page_runs
+# and capacity sizing in scan_dirty_page_runs, drops unused SNAPSHOT_PAGE_SIZE import, adds
+# 64 B sub-page and 4096+64 B partial-page GpuBufferSnapshot regressions; base 75033776):
 cargo test --locked --offline -p slime-replay --test w06_recording_privacy -- --nocapture
-  -> test result: ok. 10 passed; 0 failed; 0 ignored; finished in 43.12s
-  -> W06_100_RUN_PROOF: replayed_ok=100/100 leaks=0 elapsed_ms=43056.32
+  -> test result: ok. 10 passed; 0 failed; 0 ignored; finished in 51.97s
+  -> W06_100_RUN_PROOF: replayed_ok=100/100 leaks=0 elapsed_ms=51884.23
 
 cargo test --release --locked --offline -p slime-replay --test w06_recording_privacy -- --nocapture
-  -> test result: ok. 10 passed; 0 failed; 0 ignored; finished in 8.19s
-  -> W06_100_RUN_PROOF: replayed_ok=100/100 leaks=0 elapsed_ms=8171.02
+  -> test result: ok. 10 passed; 0 failed; 0 ignored; finished in 8.00s
+  -> W06_100_RUN_PROOF: replayed_ok=100/100 leaks=0 elapsed_ms=7981.08
 
+cargo clippy --locked --offline -p slime-replay --all-targets -- -D warnings
+  -> Finished `dev` profile in 24.80s (0 warnings, 0 errors)
+
+# Round 2 (fixes all 12 Round 1 review defects + ev_scope request_id leak + frozen/Columns/Array(U32) hardening):
 cargo clippy --locked --offline --workspace --all-targets -- -D warnings
   -> Finished `dev` profile in 34.22s (0 warnings, 0 errors)
 
@@ -89,7 +95,7 @@ cargo test --locked --offline -p slime-replay
   - RFC 4231 (cases 2, 6), RFC 5869 (case 1), RFC 8439 (§2.4.2, §2.5.2, §2.8.2) vectors match byte-for-byte.
   - All 14 `PrivateShape` stand-ins pass validity, determinism, key separation, and non-identity assertions.
   - 100/100 seeded checkout/order runs (`>= 95%` bar) replay cleanly through `rewind_archive` and `judge_request_proof` with zero planted values found in `SLMRUN02`, compressed `SLMRNG01`, `SLMENC01`, audit logs, or sanitized logs.
-  - Release timing across 100 full runs (including failing-control scans, multi-encoding leak scanning across every artifact, ChaCha20-Poly1305 seal/open, and replay proof): `8,171.02 ms` (~`81.7 ms/run`) on `bx_s9harxyc` (`6,126.23 ms` in the earlier Round 2 run; `6,288.32 ms` in Round 1 on `bx_j43a29r7`).
+  - Release timing across 100 full runs (including failing-control scans, multi-encoding leak scanning across every artifact, ChaCha20-Poly1305 seal/open, and replay proof): `7,981.08 ms` (~`79.8 ms/run`) in Round 3 on `bx_s9harxyc` (`8,171.02 ms` in Round 2; `6,288.32 ms` in Round 1 on `bx_j43a29r7`).
 
 ## 4. Remaining Risks & Honest Disclosures
 

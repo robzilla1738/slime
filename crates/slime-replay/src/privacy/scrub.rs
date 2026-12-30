@@ -15,7 +15,7 @@ use crate::slimerun::{decode_slimerun_bin, SlimerunArchive, SLMRUN_MAGIC};
 use crate::snapshot::{
     decode_snapshot_bin, encode_snapshot_json, scrub_snapshot_secrets, DirtyPage,
     ExternalEffectKind, PortableColumn, PortableValue, ProgramSnapshot, FLAG_SECRETS_SCRUBBED,
-    SNAPSHOT_MAGIC, SNAPSHOT_PAGE_SIZE,
+    SNAPSHOT_MAGIC,
 };
 use crate::tape::Tape;
 
@@ -1490,7 +1490,11 @@ fn scrub_dirty_page_runs(
         {
             run_end += 1;
         }
-        let mut flat = Vec::with_capacity((run_end - run_start) * SNAPSHOT_PAGE_SIZE);
+        let total_bytes: usize = order[run_start..run_end]
+            .iter()
+            .map(|&idx| pages[idx].bytes.len())
+            .sum();
+        let mut flat = Vec::with_capacity(total_bytes);
         for &idx in &order[run_start..run_end] {
             flat.extend_from_slice(&pages[idx].bytes);
         }
@@ -1498,11 +1502,13 @@ fn scrub_dirty_page_runs(
         scrub_buffer_needles(&mut flat, secret_needles, path, handling, report)?;
         if report.fields_redacted != before_redacted {
             changed = true;
-            for (k, &idx) in order[run_start..run_end].iter().enumerate() {
-                let start = k * SNAPSHOT_PAGE_SIZE;
+            let mut cursor = 0usize;
+            for &idx in &order[run_start..run_end] {
+                let len = pages[idx].bytes.len();
                 pages[idx]
                     .bytes
-                    .copy_from_slice(&flat[start..start + SNAPSHOT_PAGE_SIZE]);
+                    .copy_from_slice(&flat[cursor..cursor + len]);
+                cursor += len;
             }
         }
         run_start = run_end;
@@ -2374,7 +2380,11 @@ fn scan_dirty_page_runs(
             e += 1;
         }
         if e - s > 1 {
-            let mut flat = Vec::with_capacity((e - s) * SNAPSHOT_PAGE_SIZE);
+            let total_bytes: usize = order[s..e]
+                .iter()
+                .map(|&idx| pages[idx].bytes.len())
+                .sum();
+            let mut flat = Vec::with_capacity(total_bytes);
             for &idx in &order[s..e] {
                 flat.extend_from_slice(&pages[idx].bytes);
             }
