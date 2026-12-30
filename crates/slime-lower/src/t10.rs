@@ -46,6 +46,8 @@ pub(super) struct T10State {
     fat_call_stubs: HashMap<(StructId, u32, bool), FuncId>,
     fat_drop_stubs: HashMap<StructId, FuncId>,
     drop_fns: HashMap<Type, FuncId>,
+    pub(super) trait_self_override: Option<(DefId, Ty)>,
+    default_trait_methods: HashMap<(DefId, DefId, Type), FuncId>,
 }
 
 /// Returns `true` if `ty` is or transitively contains a `T10` owned heap handle
@@ -701,10 +703,17 @@ impl<'a> MirLowerCtx<'a> {
                 slot_ret.clone(),
             );
             max_slot = max_slot.max(slot);
-            let impl_fid = self.hir.all_trait_impl_methods
+            let impl_fid = self
+                .hir
+                .all_trait_impl_methods
                 .get(&(*conc_did, mname))
                 .and_then(|cands| cands.iter().find(|c| c.trait_id == trait_id))
                 .and_then(|c| self.lookup_func(&c.fn_id))
+                .or_else(|| {
+                    let tfn = self.hir.fns.get(&t_mid)?.clone();
+                    tfn.body.as_ref()?;
+                    Some(self.lower_default_trait_method(trait_id, &tfn, concrete_ty))
+                })
                 .expect("trait impl method must be lowered");
             let wrap_fid = self.build_trait_method_wrapper(
                 trait_id,
@@ -733,6 +742,37 @@ impl<'a> MirLowerCtx<'a> {
         });
         self.t10.trait_vtables.insert((trait_id, mir_concrete), vt_id);
         vt_id
+    }
+
+    pub(super) fn lower_default_trait_method(
+        &mut self,
+        trait_id: DefId,
+        tfn: &slime_hir::HirFn,
+        concrete_ty: &Ty,
+    ) -> FuncId {
+        let mir_concrete = self.lower_checked_ty(concrete_ty);
+        let key = (trait_id, tfn.def_id, mir_concrete.clone());
+        if let Some(&fid) = self.t10.default_trait_methods.get(&key) {
+            return fid;
+        }
+        let saved_self = self
+            .t10
+            .trait_self_override
+            .replace((trait_id, concrete_ty.clone()));
+        let next_id = FuncId(self.module.functions.len() as u32);
+        let mut mfn = self.build_fn_header(self.hir, tfn, next_id);
+        mfn.name = format!(
+            "__default_{}_{}_{}",
+            trait_id.0, tfn.name, self.synth_counter
+        );
+        self.synth_counter += 1;
+        let fid = self.module.add_function(mfn);
+        self.t10.default_trait_methods.insert(key, fid);
+        if let Some(body) = &tfn.body {
+            self.lower_fn_body(tfn, fid, body);
+        }
+        self.t10.trait_self_override = saved_self;
+        fid
     }
 
     fn build_trait_method_wrapper(
@@ -764,6 +804,7 @@ impl<'a> MirLowerCtx<'a> {
         );
         let mut call_args = Vec::with_capacity(1 + slot_params.len());
         let self_arg = match impl_self_ty {
+            Some(Type::Ref { mutable: true, .. }) => Operand::Move(Place::local(self_ml)),
             Some(Type::Ref { .. }) => Operand::Copy(Place::local(self_ml)),
             _ => self.read_place_op(&f, Place::local(self_ml).deref()),
         };

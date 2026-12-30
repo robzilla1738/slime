@@ -656,8 +656,9 @@ impl<'a> MirLowerCtx<'a> {
             }
         }
 
-        // User-defined inherent or trait impl methods (including generic trait bounds `T: Trait`).
-        if let Some(Ty::Named(did, recv_args)) = self
+        // User-defined inherent or trait impl methods (including generic trait bounds `T: Trait`
+        // and default trait method bodies lowered with `Self = concrete_ty`).
+        if let Some(Ty::Named(mut did, mut recv_args)) = self
             .check
             .expr_types
             .get(&base.id)
@@ -669,29 +670,25 @@ impl<'a> MirLowerCtx<'a> {
                 concrete
             })
         {
-            if let Some(&mid) = self.resolve_method_def_id(did, method, call_hir_id) {
-                if let Some(hfn) = self.hir.fns.get(&mid).cloned() {
-                    if self.lookup_func(&mid).is_some()
-                        || (callbacks::is_template(&hfn) && hfn.body.is_some())
-                    {
-                        let mut actual = Vec::with_capacity(args.len() + 1);
-                        actual.push(HirCallArg {
-                            label: None,
-                            mode: ArgMode::Normal,
-                            value: base.clone(),
-                            span: base.span,
-                        });
-                        actual.extend_from_slice(args);
-                        return self.lower_known_call_with_recv(
-                            bc,
-                            &hfn,
-                            &actual,
-                            call_hir_id,
-                            Some(&recv_args),
-                            span,
-                        );
+            if let Some((ovr_tid, ref ovr_ty)) = self.t10.trait_self_override {
+                if did == ovr_tid {
+                    if let Ty::Named(conc_did, conc_args) = ovr_ty {
+                        did = *conc_did;
+                        recv_args = conc_args.clone();
                     }
                 }
+            }
+            if let Some(op) = self.lower_named_method_call(
+                bc,
+                call_hir_id,
+                did,
+                &recv_args,
+                base,
+                method,
+                args,
+                span,
+            ) {
+                return op;
             }
         }
 

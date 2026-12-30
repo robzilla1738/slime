@@ -1,0 +1,173 @@
+//! Trait, generic-impl, blanket-impl, and default trait method lowering for named receivers.
+
+use super::*;
+
+impl MirLowerCtx<'_> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lower_named_method_call(
+        &mut self,
+        bc: &mut BodyCtx,
+        call_hir_id: HirId,
+        did: DefId,
+        recv_args: &[Ty],
+        base: &HirExpr,
+        method: &str,
+        args: &[HirCallArg],
+        span: MirSpan,
+    ) -> Option<Operand> {
+        let resolved_mid = self
+            .check
+            .call_trait_ids
+            .get(&call_hir_id)
+            .and_then(|&tid| {
+                let cands = self
+                    .hir
+                    .all_trait_impl_methods
+                    .get(&(did, method.to_owned()))?;
+                let matching: Vec<_> = cands.iter().filter(|c| c.trait_id == tid).collect();
+                if matching.len() > 1 {
+                    matching
+                        .iter()
+                        .find(|c| {
+                            let Some(hfn) = self.hir.fns.get(&c.fn_id) else {
+                                return false;
+                            };
+                            hfn.params.iter().skip(1).zip(args).all(|(p, a)| {
+                                let Some(pty) = p.ty.as_ref() else {
+                                    return false;
+                                };
+                                let expected = slime_check::resolve_hir_type(self.hir, pty);
+                                let got = self
+                                    .check
+                                    .expr_types
+                                    .get(&a.value.id)
+                                    .map(|t| slime_check::ty::subst_ty(t, &self.type_args));
+                                got.as_ref() == Some(&expected)
+                            })
+                        })
+                        .map(|c| &c.fn_id)
+                } else {
+                    matching.first().map(|c| &c.fn_id)
+                }
+            })
+            .or_else(|| self.resolve_method_def_id(did, method, call_hir_id))
+            .copied();
+        if let Some(mid) = resolved_mid {
+            if let Some(hfn) = self.hir.fns.get(&mid).cloned() {
+                if self.lookup_func(&mid).is_some()
+                    || (callbacks::is_template(&hfn) && hfn.body.is_some())
+                {
+                    let mut actual = Vec::with_capacity(args.len() + 1);
+                    actual.push(HirCallArg {
+                        label: None,
+                        mode: ArgMode::Normal,
+                        value: base.clone(),
+                        span: base.span,
+                    });
+                    actual.extend_from_slice(args);
+                    return Some(self.lower_known_call_with_recv(
+                        bc,
+                        &hfn,
+                        &actual,
+                        call_hir_id,
+                        Some(recv_args),
+                        span,
+                    ));
+                }
+            }
+            return None;
+        }
+        let &trait_id = self.check.call_trait_ids.get(&call_hir_id)?;
+        let conc_ty = Ty::Named(did, recv_args.to_vec());
+        let blanket_fn = self.hir.impls.iter().find_map(|imp| {
+            if imp.trait_id != Some(trait_id) {
+                return None;
+            }
+            let target = slime_check::resolve_hir_type(self.hir, &imp.target);
+            if !matches!(target, Ty::TypeParam(..)) {
+                return None;
+            }
+            imp.methods.iter().find_map(|m| {
+                self.hir
+                    .fns
+                    .get(m)
+                    .filter(|f| f.name == method && f.body.is_some())
+                    .cloned()
+            })
+        });
+        if let Some(bfn) = blanket_fn {
+            let mut actual = Vec::with_capacity(args.len() + 1);
+            actual.push(HirCallArg {
+                label: None,
+                mode: ArgMode::Normal,
+                value: base.clone(),
+                span: base.span,
+            });
+            actual.extend_from_slice(args);
+            let mut targs = vec![conc_ty];
+            if targs.len() < bfn.generics.len() {
+                if let Some(extra) = self.check.call_type_args.get(&call_hir_id) {
+                    targs.extend(extra.iter().cloned());
+                }
+                targs.resize(bfn.generics.len(), Ty::Error);
+            }
+            return Some(self.lower_known_call_instance(
+                bc, &bfn, &actual, call_hir_id, targs, span,
+            ));
+        }
+        let tfn = self.hir.traits.get(&trait_id).and_then(|tr| {
+            tr.methods
+                .iter()
+                .filter_map(|m| self.hir.fns.get(m))
+                .find(|f| f.name == method && f.body.is_some())
+                .cloned()
+        })?;
+        let fid = self.lower_default_trait_method(trait_id, &tfn, &conc_ty);
+        let fparams: Vec<(Type, bool)> = self.module.functions[fid.index()]
+            .locals
+            .iter()
+            .take(self.module.functions[fid.index()].param_count)
+            .map(|l| (l.ty.clone(), l.mutable))
+            .collect();
+        let fret = self.module.functions[fid.index()].ret_ty.clone();
+        let mut call_args = Vec::with_capacity(args.len() + 1);
+        if let Some((self_ty, self_mut)) = fparams.first() {
+            let self_op = match self_ty {
+                Type::Ref { mutable, .. } => {
+                    let p = self.materialize_place(bc, base, *mutable || *self_mut, span);
+                    let rty = self_ty.clone();
+                    let tmp = bc.new_temp(rty, span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Borrow { mutable: *mutable, place: p },
+                        span,
+                    });
+                    if *mutable {
+                        Operand::Move(Place::local(tmp))
+                    } else {
+                        Operand::Copy(Place::local(tmp))
+                    }
+                }
+                _ => self.lower_expr_coerced(bc, base, self_ty, span),
+            };
+            call_args.push(self_op);
+        }
+        for (a, (pty, _)) in args.iter().zip(fparams.iter().skip(1)) {
+            call_args.push(self.lower_expr_coerced(bc, &a.value, pty, span));
+        }
+        let dst = (fret != Type::Unit).then(|| bc.new_temp(fret, span));
+        let next = bc.func.add_block();
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+            callee: Operand::FuncRef(fid),
+            args: call_args,
+            dst: dst.map(Place::local),
+            next,
+            span,
+        });
+        bc.cur_block = next;
+        Some(
+            dst.map(|d| self.read_place_op(&bc.func, Place::local(d)))
+                .unwrap_or(Operand::Const(ConstValue::Unit)),
+        )
+    }
+}

@@ -50,12 +50,41 @@ impl<'a> GpuLowerer<'a> {
         self.ensure_helper_specialized(def_id, &[])
     }
 
+    pub(crate) fn ensure_helper_generic(
+        &mut self,
+        def_id: DefId,
+        type_args: &[Ty],
+        bound_globals: &[(usize, GpuGlobalId)],
+    ) -> Option<GpuFuncId> {
+        self.ensure_helper_inner(def_id, Some(type_args), bound_globals)
+    }
+
     pub(crate) fn ensure_helper_specialized(
         &mut self,
         def_id: DefId,
         bound_globals: &[(usize, GpuGlobalId)],
     ) -> Option<GpuFuncId> {
-        if bound_globals.is_empty() {
+        self.ensure_helper_inner(def_id, None, bound_globals)
+    }
+
+    fn ensure_helper_inner(
+        &mut self,
+        def_id: DefId,
+        type_args: Option<&[Ty]>,
+        bound_globals: &[(usize, GpuGlobalId)],
+    ) -> Option<GpuFuncId> {
+        let generic_key = type_args.map(|targs| {
+            let mut key_args: Vec<String> = targs.iter().map(|t| t.display(self.hir)).collect();
+            if let Some((tid, ref sty)) = self.trait_self_override {
+                key_args.push(format!("@self:{}:{}", tid.0, sty.display(self.hir)));
+            }
+            (def_id, key_args, bound_globals.to_vec())
+        });
+        if let Some(ref key) = generic_key {
+            if let Some(&id) = self.generic_func_map.get(key) {
+                return Some(id);
+            }
+        } else if bound_globals.is_empty() {
             if let Some(&id) = self.func_map.get(&def_id) {
                 return Some(id);
             }
@@ -63,6 +92,7 @@ impl<'a> GpuLowerer<'a> {
             return Some(id);
         }
         let f = self.hir.fns.get(&def_id)?.clone();
+        let saved_args = type_args.map(|targs| std::mem::replace(&mut self.type_args, targs.to_vec()));
         let mut ctx = FnCtx::new();
         let mut params = Vec::new();
         let mut saved_globals = Vec::new();
@@ -72,8 +102,19 @@ impl<'a> GpuLowerer<'a> {
                 saved_globals.push((p.local, prev));
                 continue;
             }
-            let hty = p.ty.as_ref()?;
-            let ty = self.lower_hir_type(hty, p.span)?;
+            let ty = if let Some(hty) = p.ty.as_ref() {
+                self.lower_hir_type(hty, p.span)?
+            } else if p.is_self {
+                if let Some(owner) = f.owner {
+                    GpuType::Struct(self.ensure_struct(owner)?)
+                } else if let Some((_, ref sty)) = self.trait_self_override.clone() {
+                    self.lower_checked_ty(sty)?
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            };
             let idx = params.len() as u32;
             ctx.param_index.insert(p.local, idx);
             if p.mode == slime_syntax::ast::ParamMode::Mut {
@@ -92,7 +133,9 @@ impl<'a> GpuLowerer<'a> {
             .and_then(|r| self.lower_hir_type(r, r.span))
             .unwrap_or(GpuType::Unit);
         let return_tail = ret_ty != GpuType::Unit;
-        let name = if bound_globals.is_empty() {
+        let name = if generic_key.is_some() {
+            format!("{}_g{}", f.name, self.generic_func_map.len())
+        } else if bound_globals.is_empty() {
             f.name.clone()
         } else {
             let suffix = bound_globals
@@ -122,13 +165,14 @@ impl<'a> GpuLowerer<'a> {
                 end: f.span.end,
             },
         );
-        if bound_globals.is_empty() {
+        if let Some(key) = generic_key {
+            self.generic_func_map.insert(key, fid);
+        } else if bound_globals.is_empty() {
             self.func_map.insert(def_id, fid);
         } else {
             self.storage_func_map
                 .insert((def_id, bound_globals.to_vec()), fid);
         }
-
         if let Some(ref body) = f.body {
             let stmts = self.lower_block_body(body, &mut ctx, return_tail);
             self.module.functions[fid.0 as usize].body = stmts;
@@ -139,6 +183,9 @@ impl<'a> GpuLowerer<'a> {
             } else {
                 self.global_by_param.remove(&lid);
             }
+        }
+        if let Some(prev) = saved_args {
+            self.type_args = prev;
         }
         Some(fid)
     }
@@ -956,6 +1003,77 @@ impl<'a> GpuLowerer<'a> {
                         args: gargs,
                     }
                 } else {
+                    let mut recv_ty = self
+                        .check
+                        .expr_types
+                        .get(&base.id)
+                        .map(|t| slime_check::ty::subst_ty(t, &self.type_args));
+                    if let (Some(Ty::Named(did, _)), Some((ovr_tid, ref ovr_ty))) =
+                        (&recv_ty, &self.trait_self_override)
+                    {
+                        if did == ovr_tid {
+                            recv_ty = Some(ovr_ty.clone());
+                        }
+                    }
+                    let (resolved_mid, recv_args) = match &recv_ty {
+                        Some(Ty::Named(did, rargs)) => {
+                            let mid = if let Some(&tid) = self.check.call_trait_ids.get(&expr.id) {
+                                self.hir
+                                    .all_trait_impl_methods
+                                    .get(&(*did, method.clone()))
+                                    .and_then(|cands| cands.iter().find(|c| c.trait_id == tid))
+                                    .map(|c| c.fn_id)
+                            } else {
+                                self.hir
+                                    .inherent_methods
+                                    .get(&(*did, method.clone()))
+                                    .copied()
+                                    .or_else(|| {
+                                        self.hir
+                                            .trait_impl_methods
+                                            .get(&(*did, method.clone()))
+                                            .map(|(_, f)| *f)
+                                    })
+                            };
+                            (mid, rargs.clone())
+                        }
+                        _ => (None, Vec::new()),
+                    };
+                    if let Some(mid) = resolved_mid {
+                        let is_gen = self.hir.fns.get(&mid).is_some_and(|f| !f.generics.is_empty());
+                        let fid_opt = if is_gen {
+                            self.ensure_helper_generic(mid, &recv_args, &[])
+                        } else {
+                            self.ensure_helper(mid)
+                        };
+                        if let Some(fid) = fid_opt {
+                            return GpuExpr::Call {
+                                func: fid,
+                                args: gargs,
+                            };
+                        }
+                    } else if let (Some(&tid), Some(conc_ty)) =
+                        (self.check.call_trait_ids.get(&expr.id), recv_ty.clone())
+                    {
+                        if let Some(tfn) = self.hir.traits.get(&tid).and_then(|tr| {
+                            tr.methods
+                                .iter()
+                                .filter_map(|m| self.hir.fns.get(m))
+                                .find(|f| f.name == *method && f.body.is_some())
+                                .cloned()
+                        }) {
+                            let saved_self =
+                                self.trait_self_override.replace((tid, conc_ty.clone()));
+                            let fid_opt = self.ensure_helper_generic(tfn.def_id, &[conc_ty], &[]);
+                            self.trait_self_override = saved_self;
+                            if let Some(fid) = fid_opt {
+                                return GpuExpr::Call {
+                                    func: fid,
+                                    args: gargs,
+                                };
+                            }
+                        }
+                    }
                     self.invalid_expr(expr, "unsupported method")
                 }
             }
@@ -1009,7 +1127,22 @@ impl<'a> GpuLowerer<'a> {
                         }
                         value_args.push(arg);
                     }
-                    let fid_opt = if bound_globals.is_empty() {
+                    let is_generic = self
+                        .hir
+                        .fns
+                        .get(def_id)
+                        .is_some_and(|f| !f.generics.is_empty());
+                    let fid_opt = if is_generic {
+                        let cargs: Vec<Ty> = self
+                            .check
+                            .call_type_args
+                            .get(&expr.id)
+                            .into_iter()
+                            .flatten()
+                            .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
+                            .collect();
+                        self.ensure_helper_generic(*def_id, &cargs, &bound_globals)
+                    } else if bound_globals.is_empty() {
                         self.ensure_helper(*def_id)
                     } else {
                         self.ensure_helper_specialized(*def_id, &bound_globals)
@@ -1100,6 +1233,18 @@ impl<'a> GpuLowerer<'a> {
                     }
                 }),
                 Resolution::Def(def_id) => self.ensure_struct(*def_id).map(GpuType::Struct),
+                Resolution::TypeParam(idx, _) => {
+                    let concrete = self.type_args.get(*idx as usize)?.clone();
+                    self.lower_checked_ty(&concrete)
+                }
+                Resolution::SelfType(Some(did)) => {
+                    if let Some((ovr_tid, ref ovr_ty)) = self.trait_self_override.clone() {
+                        if *did == ovr_tid {
+                            return self.lower_checked_ty(ovr_ty);
+                        }
+                    }
+                    self.ensure_struct(*did).map(GpuType::Struct)
+                }
                 _ => None,
             },
             HirTypeKind::Array { elem, len } => {

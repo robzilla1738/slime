@@ -210,6 +210,8 @@ pub struct CheckResult {
     pub try_from_impls: Option<Box<HashMap<HirId, DefId>>>,
     /// Scoped single-call buffer/slice/scalar lends at trusted `extern "c"` call sites.
     pub extern_lends: Option<Box<HashMap<(HirId, usize), ExternLend>>>,
+    /// Concrete return types inferred for `-> impl Trait` functions, keyed by function `DefId`.
+    pub opaque_returns: Option<Box<HashMap<DefId, Ty>>>,
 }
 
 impl CheckResult {
@@ -427,6 +429,9 @@ struct Checker<'a> {
     comptime_env: HashMap<LocalId, Ty>,
     reflected_types: HashMap<LocalId, Ty>,
     extern_lends: HashMap<(HirId, usize), ExternLend>,
+    opaque_returns: HashMap<DefId, Ty>,
+    opaque_exprs: HashMap<HirId, Vec<(Option<DefId>, String, Span)>>,
+    opaque_locals: HashMap<LocalId, Vec<(Option<DefId>, String, Span)>>,
 }
 
 
@@ -507,6 +512,9 @@ impl<'a> Checker<'a> {
             comptime_env: HashMap::new(),
             reflected_types: HashMap::new(),
             extern_lends: HashMap::new(),
+            opaque_returns: HashMap::new(),
+            opaque_exprs: HashMap::new(),
+            opaque_locals: HashMap::new(),
         }
     }
     pub(crate) fn finish(self) -> CheckResult {
@@ -561,6 +569,8 @@ impl<'a> Checker<'a> {
                 .then(|| Box::new(self.try_from_impls)),
             extern_lends: (!self.extern_lends.is_empty())
                 .then(|| Box::new(self.extern_lends)),
+            opaque_returns: (!self.opaque_returns.is_empty())
+                .then(|| Box::new(self.opaque_returns)),
         }
     }
     pub(crate) fn lower_hir_type(&self, hty: &HirType) -> Ty {

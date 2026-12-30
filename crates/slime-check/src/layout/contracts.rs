@@ -3,49 +3,7 @@ use super::*;
 
 impl Checker<'_> {
     pub(crate) fn validate_type_contracts(&mut self) {
-        // Check conflicting `impl Trait for Type` blocks (`E0316`),
-        // distinguishing distinct trait type arguments (e.g. `From<ErrA>` vs `From<ErrB>`).
-        let mut impl_groups: HashMap<(DefId, DefId, Vec<String>), Vec<Span>> = HashMap::new();
-        for imp in &self.hir.impls {
-            if let (Some(tdef), Some(tid)) = (imp.target_def, imp.trait_id) {
-                let arg_keys: Vec<String> = imp
-                    .trait_args
-                    .iter()
-                    .map(|a| self.lower_hir_type(a).display(self.hir))
-                    .collect();
-                impl_groups.entry((tdef, tid, arg_keys)).or_default().push(imp.span);
-            }
-        }
-        let mut impl_pairs: Vec<_> = impl_groups.into_iter().collect();
-        impl_pairs.sort_by_key(|((t, tr, _), _)| (t.0, tr.0));
-        for ((target_def, trait_id, _), spans) in impl_pairs {
-            if spans.len() > 1 {
-                let target_name = self
-                    .hir
-                    .def(target_def)
-                    .map(|d| d.name.as_str())
-                    .unwrap_or("?");
-                let trait_name = self
-                    .hir
-                    .def(trait_id)
-                    .map(|d| d.name.as_str())
-                    .unwrap_or("?");
-                let first_span = spans[0];
-                for &dup_span in &spans[1..] {
-                    self.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "conflicting implementation of trait `{trait_name}` for type `{target_name}`"
-                        ))
-                        .with_code("E0316")
-                        .with_primary(dup_span, "conflicting implementation here")
-                        .with_secondary(first_span, "first implementation here")
-                        .with_help(format!(
-                            "remove the duplicate `impl {trait_name} for {target_name}` block"
-                        )),
-                    );
-                }
-            }
-        }
+        self.validate_trait_contracts();
         // Check duplicate inherent method definitions (`E0316`).
         for (target_def, mname, first_span, dup_span) in &self.hir.duplicate_inherent_methods {
             let target_name = self

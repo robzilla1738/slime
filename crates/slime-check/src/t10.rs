@@ -198,13 +198,163 @@ fn heap_feature_inner(
     }
 }
 
-/// Returns `true` if nominal type `ty` implements trait `trait_id`.
-pub(super) fn implements_trait(hir: &HirModule, ty: &Ty, trait_id: DefId) -> bool {
-    let Ty::Named(did, _) = ty else { return false };
-    hir.impls.iter().any(|imp| {
-        imp.trait_id == Some(trait_id)
-            && matches!(&imp.target.kind, slime_hir::HirTypeKind::Named { res: Resolution::Def(t), .. } if t == did)
-    })
+/// Checks whether `trait_id` is object-safe for `dyn Trait` / `Box<dyn Trait>`.
+pub(super) fn check_object_safety(
+    hir: &HirModule,
+    trait_id: DefId,
+    use_span: slime_diagnostics::Span,
+) -> Option<slime_diagnostics::Diagnostic> {
+    let (all_traits, _) = crate::checker::traits::coherence::expand_trait_supertraits(hir, trait_id);
+    let root_name = hir.traits.get(&trait_id).map_or("?", |t| t.name.as_str());
+    for tid in all_traits {
+        let Some(tr) = hir.traits.get(&tid) else {
+            continue;
+        };
+        if !tr.assoc_consts.is_empty() {
+            let cname = &tr.assoc_consts[0].name;
+            return Some(
+                slime_diagnostics::Diagnostic::error(format!(
+                    "trait `{root_name}` cannot be made into a trait object because it has associated constant `{cname}`"
+                ))
+                .with_code("E0311")
+                .with_primary(use_span, "trait is not object-safe")
+                .with_secondary(tr.assoc_consts[0].span, "associated constant prevents dynamic dispatch"),
+            );
+        }
+        if let Some(gat) = tr.assoc_types.iter().find(|a| !a.generics.is_empty()) {
+            return Some(
+                slime_diagnostics::Diagnostic::error(format!(
+                    "trait `{root_name}` cannot be made into a trait object because associated type `{}` is generic",
+                    gat.name
+                ))
+                .with_code("E0311")
+                .with_primary(use_span, "trait is not object-safe")
+                .with_secondary(gat.span, "generic associated type prevents dynamic dispatch"),
+            );
+        }
+        for &mid in &tr.methods {
+            let Some(mfn) = hir.fns.get(&mid) else {
+                continue;
+            };
+            let has_self = mfn.params.first().is_some_and(|p| p.is_self || p.name == "self");
+            if !has_self {
+                return Some(
+                    slime_diagnostics::Diagnostic::error(format!(
+                        "trait `{root_name}` cannot be made into a trait object because method `{}` has no `self` receiver",
+                        mfn.name
+                    ))
+                    .with_code("E0311")
+                    .with_primary(use_span, "trait is not object-safe")
+                    .with_secondary(mfn.span, "static associated function prevents dynamic dispatch"),
+                );
+            }
+            if mfn.generics.len() > mfn.impl_generics_count {
+                return Some(
+                    slime_diagnostics::Diagnostic::error(format!(
+                        "trait `{root_name}` cannot be made into a trait object because method `{}` is generic",
+                        mfn.name
+                    ))
+                    .with_code("E0311")
+                    .with_primary(use_span, "trait is not object-safe")
+                    .with_secondary(mfn.span, "generic method prevents dynamic dispatch"),
+                );
+            }
+            let mentions_self = |hty: &slime_hir::HirType| {
+                hir_type_mentions_self(hty, tid)
+            };
+            let bad_param = mfn
+                .params
+                .iter()
+                .skip(1)
+                .any(|p| p.ty.as_ref().is_some_and(mentions_self));
+            let bad_ret = mfn.ret.as_ref().is_some_and(mentions_self);
+            if bad_param || bad_ret {
+                return Some(
+                    slime_diagnostics::Diagnostic::error(format!(
+                        "trait `{root_name}` cannot be made into a trait object because method `{}` references `Self` outside its receiver",
+                        mfn.name
+                    ))
+                    .with_code("E0311")
+                    .with_primary(use_span, "trait is not object-safe")
+                    .with_secondary(mfn.span, "`Self` in parameter or return prevents dynamic dispatch"),
+                );
+            }
+        }
+    }
+    None
+}
+
+fn hir_type_mentions_self(hty: &slime_hir::HirType, trait_id: DefId) -> bool {
+    match &hty.kind {
+        slime_hir::HirTypeKind::Named { res, args, .. } => {
+            matches!(res, Resolution::SelfType(Some(id)) if *id == trait_id)
+                || matches!(res, Resolution::Def(id) if *id == trait_id)
+                || args.iter().any(|a| hir_type_mentions_self(a, trait_id))
+        }
+        slime_hir::HirTypeKind::Tuple(ts) => ts.iter().any(|t| hir_type_mentions_self(t, trait_id)),
+        slime_hir::HirTypeKind::Array { elem, .. } | slime_hir::HirTypeKind::Slice(elem) => {
+            hir_type_mentions_self(elem, trait_id)
+        }
+        slime_hir::HirTypeKind::Fn { params, ret, .. } => {
+            params.iter().any(|(_, t)| hir_type_mentions_self(t, trait_id))
+                || hir_type_mentions_self(ret, trait_id)
+        }
+        slime_hir::HirTypeKind::Infer | slime_hir::HirTypeKind::Error => false,
+    }
+}
+
+/// Checks whether coercing `concrete_ty` to `dyn Trait` / `Box<dyn Trait>` violates
+/// a `Send` or `Sync` supertrait bound on `trait_id` (`E0425`).
+pub(super) fn check_trait_object_transfer(
+    hir: &HirModule,
+    concrete_ty: &Ty,
+    trait_id: DefId,
+    active_bounds: &crate::checker::traits::coherence::ActiveBounds,
+    span: slime_diagnostics::Span,
+) -> Option<slime_diagnostics::Diagnostic> {
+    let req = crate::checker::traits::coherence::trait_transfer_requirement(hir, trait_id)?;
+    let mut visited = HashSet::new();
+    let mut missing = false;
+    let why = crate::checker::t12::transfer_error(hir, concrete_ty, req, &mut visited, &mut |idx, r| {
+        if !crate::checker::traits::coherence::active_bounds_satisfy_transfer(hir, active_bounds, idx, r) {
+            missing = true;
+        }
+    });
+    let reason = why.or_else(|| {
+        missing.then(|| "unbounded generic type parameter inside trait object".to_owned())
+    })?;
+    let tname = hir.traits.get(&trait_id).map_or("?", |t| t.name.as_str());
+    let req_label = if req == crate::checker::t12::Boundary::Transfer { "Send" } else { "Sync" };
+    Some(
+        slime_diagnostics::Diagnostic::error(format!(
+            "cannot coerce `{}` into `{tname}` trait object: value is not `{req_label}` ({reason})",
+            concrete_ty.display(hir)
+        ))
+        .with_code("E0425")
+        .with_primary(span, format!("nontransferable value behind `{req_label}` trait object")),
+    )
+}
+
+/// Returns `true` if `ty` implements trait `trait_id` (including generic, conditional, blanket,
+/// and bounded type-parameter impls).
+pub(super) fn implements_trait_in_scope(
+    hir: &HirModule,
+    ty: &Ty,
+    trait_id: DefId,
+    active_bounds: &crate::checker::traits::coherence::ActiveBounds,
+) -> bool {
+    if let Ty::TypeParam(..) = ty {
+        let tname = hir.traits.get(&trait_id).map_or("", |t| t.name.as_str());
+        return crate::checker::traits::coherence::type_satisfies_bound(
+            hir,
+            ty,
+            Some(trait_id),
+            tname,
+            active_bounds,
+        );
+    }
+    crate::checker::traits::coherence::find_matching_impl(hir, ty, trait_id, &[], active_bounds)
+        .is_some()
 }
 
 /// Finds an operator trait impl (`Add`, `Sub`, `Mul`, `Div`, `Neg`, `Index`) for `ty`.
@@ -272,12 +422,11 @@ impl Checker<'_> {
                 .first()
                 .is_some_and(|p| p.name == "self" && p.mode == ParamMode::Mut)
             {
-                let mutable_box = is_box
-                    && self
-                        .place_root_local(base)
-                        .and_then(|id| self.hir.local(id))
-                        .is_some_and(|l| l.is_mut);
-                if !mutable_box {
+                let mutable_recv = self
+                    .place_root_local(base)
+                    .and_then(|id| self.hir.local(id))
+                    .is_some_and(|l| l.is_mut);
+                if !mutable_recv {
                     self.diagnostics.push(
                         slime_diagnostics::Diagnostic::error(format!(
                             "cannot call `mut self` trait method `{}.{method}` on immutable `{}`",
@@ -336,10 +485,26 @@ impl Checker<'_> {
 
     /// Returns `true` if `actual` implicitly coerces to `expected` via `T10` (`dyn Trait` / `Box<dyn Trait>` / `Fn*`).
     pub(super) fn can_coerce_t10(&mut self, actual: &Ty, expected: &Ty) -> bool {
-        let a = self.tctx.resolve(actual);
-        let e = self.tctx.resolve(expected);
+        let (a, e) = (self.tctx.resolve(actual), self.tctx.resolve(expected));
         match (&a, &e) {
-            (Ty::Named(_, _), Ty::DynTrait(tid)) => implements_trait(self.hir, &a, *tid),
+            (Ty::Named(_, _) | Ty::TypeParam(..), Ty::DynTrait(tid)) => {
+                if implements_trait_in_scope(self.hir, &a, *tid, &self.active_type_param_bounds)
+                    && check_object_safety(self.hir, *tid, slime_diagnostics::Span::DUMMY).is_none()
+                {
+                    if let Some(diag) = check_trait_object_transfer(
+                        self.hir,
+                        &a,
+                        *tid,
+                        &self.active_type_param_bounds,
+                        slime_diagnostics::Span::DUMMY,
+                    ) {
+                        self.diagnostics.push(diag);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
             (Ty::BoxDyn(aid), Ty::DynTrait(tid)) => aid == tid,
             (Ty::BoxDyn(aid), Ty::BoxDyn(tid)) => aid == tid,
             (Ty::DynTrait(aid), Ty::DynTrait(tid)) => aid == tid,
