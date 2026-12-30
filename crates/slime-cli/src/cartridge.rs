@@ -756,9 +756,11 @@ pub(crate) fn build_web_worklet_cartridge(
         artifacts.push(dts_path.display().to_string());
     }
 
-    const RING_RT: &[u8] = include_bytes!("../../../runtime/slime-rt-web/slime_worklet.mjs");
+    let ring_rt = crate::runtime_helper::gunzip_bytes(
+        crate::runtime_helper::embeds::SLIME_WORKLET_MJS_GZ,
+    );
     let ring_path = out_dir.join("slime_worklet.mjs");
-    fs::write(&ring_path, RING_RT)
+    fs::write(&ring_path, ring_rt)
         .map_err(|e| format!("failed to write {}: {e}", ring_path.display()))?;
     artifacts.push(ring_path.display().to_string());
 
