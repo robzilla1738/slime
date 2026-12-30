@@ -568,12 +568,20 @@ static void invoke_record_hook(const slime_shutdown_report_t *rep) {
         rep->cancelled_tasks);
 }
 
-void slime_lifecycle_mark_stopped(
+static void signal_win_done(void) {
+#if defined(_WIN32)
+    HANDLE done = s_done_ev;
+    if (done) (void)SetEvent(done);
+#endif
+}
+
+static void mark_stopped_impl(
     uint32_t reason,
     int32_t exit_code,
     uint8_t timed_out,
     uint64_t completed_tasks,
-    uint64_t cancelled_tasks) {
+    uint64_t cancelled_tasks,
+    int notify_done) {
     atomic_store_explicit(&s_final_reason, reason, memory_order_release);
     atomic_store_explicit(&s_final_exit_code, exit_code, memory_order_release);
     atomic_store_explicit(&s_final_timed_out, timed_out ? 1u : 0u, memory_order_release);
@@ -585,10 +593,16 @@ void slime_lifecycle_mark_stopped(
     slime_shutdown_report_t rep;
     slime_lifecycle_snapshot(&rep, 0);
     invoke_record_hook(&rep);
-#if defined(_WIN32)
-    HANDLE done = s_done_ev;
-    if (done) (void)SetEvent(done);
-#endif
+    if (notify_done) signal_win_done();
+}
+
+void slime_lifecycle_mark_stopped(
+    uint32_t reason,
+    int32_t exit_code,
+    uint8_t timed_out,
+    uint64_t completed_tasks,
+    uint64_t cancelled_tasks) {
+    mark_stopped_impl(reason, exit_code, timed_out, completed_tasks, cancelled_tasks, 1);
 }
 
 int slime_lifecycle_run_shutdown(
@@ -664,11 +678,14 @@ int slime_lifecycle_run_shutdown(
 
     uint32_t reason = slime_lifecycle_exit_reason(timed_out);
     int32_t exit_code = slime_lifecycle_exit_code(reason, graceful_zero);
-    slime_lifecycle_mark_stopped(reason, exit_code, timed_out, completed, cancelled);
+    /* Notify recorder hook before flush_recording; unblock Windows CTRL_CLOSE
+     * only AFTER flush_recording finishes so OS teardown cannot cut it short. */
+    mark_stopped_impl(reason, exit_code, timed_out, completed, cancelled, 0);
 
     if (hooks && hooks->flush_recording) {
         record_rc = hooks->flush_recording(hooks->ctx);
     }
+    signal_win_done();
 
     if (out_report) {
         slime_lifecycle_snapshot(out_report, graceful_zero);

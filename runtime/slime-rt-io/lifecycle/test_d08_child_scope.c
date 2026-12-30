@@ -223,6 +223,28 @@ int main(int argc, char **argv) {
     assert(wait_pid_dead(gc2_pid, 3000));
     unlink(pidfile2);
     puts("PASS test_parent_sigkill_kills_tree");
+
+    /* 5. Child ignoring SIGTERM plus grandchild must still be killed after grace_ms. */
+    char pidfile3[] = "/tmp/d08_gc_ign_XXXXXX";
+    pfd = mkstemp(pidfile3);
+    assert(pfd >= 0);
+    close(pfd);
+    unlink(pidfile3);
+    slime_child_scope_t *sc3 = NULL;
+    assert(slime_child_scope_create(&sc3) == SLIME_CHILD_OK);
+    char s3[512];
+    snprintf(s3, sizeof(s3), "trap '' TERM; (trap '' TERM; sleep 30) & echo $! > '%s'; wait", pidfile3);
+    char *t3[] = { (char *)"/bin/sh", (char *)"-c", s3, NULL };
+    uint64_t cid3 = 0u;
+    assert(slime_child_scope_spawn(sc3, t3, NULL, -1, -1, -1, &cid3) == SLIME_CHILD_OK);
+    pid_t sh3_pid = (pid_t)slime_child_scope_pid(sc3, cid3);
+    pid_t gc3_pid = wait_for_pid_file(pidfile3, 3000);
+    assert(sh3_pid > 0 && gc3_pid > 0);
+    slime_child_scope_destroy(sc3, 80u);
+    assert(wait_pid_dead(sh3_pid, 2000));
+    assert(wait_pid_dead(gc3_pid, 2000));
+    unlink(pidfile3);
+    puts("PASS test_sigterm_ignoring_tree_killed_after_grace");
     puts("PASS d08_child_scope_all");
     return 0;
 #endif
