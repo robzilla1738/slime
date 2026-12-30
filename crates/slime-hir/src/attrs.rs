@@ -93,6 +93,8 @@ pub struct ValidatedAttrs {
     pub budgets: Vec<BudgetAttr>,
     /// `@derive(...)` trait names.
     pub derives: Vec<String>,
+    /// `@derive_fn` compile-time typed derivation function marker.
+    pub is_derive_fn: bool,
 }
 
 /// Validates a slice of AST attributes and extracts structured [`ValidatedAttrs`].
@@ -407,6 +409,10 @@ fn validate_for_site(
                         );
                     }
                 }
+            }
+            "derive_fn" => {
+                require_no_args(attr, diagnostics);
+                out.is_derive_fn = true;
             }
             "derive" => {
                 for arg in &attr.args {

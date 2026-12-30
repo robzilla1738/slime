@@ -1,34 +1,107 @@
 /* S03 contract, stress, memory, and driver-throughput suite.
  * Runs the same cooperative-wait contract across every driver supported on
- * this OS (kqueue/poll on macOS; io_uring/epoll/poll on Linux). */
+ * this OS (kqueue/poll on macOS; io_uring/epoll/poll on Linux; iocp/wsapoll on Windows). */
+#if defined(_WIN32)
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <psapi.h>
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "psapi.lib")
+#else
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE 1
 #include <mach/mach.h>
 #elif defined(__linux__)
 #define _GNU_SOURCE 1
 #endif
-
-#include "slime_io_v1.h"
-#include "slime_tasks.h"
-
 #include <arpa/inet.h>
-#include <assert.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
+
+#include "slime_io_v1.h"
+#include "slime_tasks.h"
+
+#include <assert.h>
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
-#include <sys/socket.h>
-#include <sys/time.h>
 #include <time.h>
-#include <unistd.h>
 
+#if defined(_WIN32)
+static void sleep_ms(unsigned ms) { Sleep((DWORD)ms); }
+
+static void set_nb(int fd) {
+    u_long nb = 1;
+    assert(ioctlsocket((SOCKET)(intptr_t)fd, FIONBIO, &nb) == 0);
+}
+
+static void s03_pair(int out[2]) {
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert(ls != INVALID_SOCKET);
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    int slen = (int)sizeof(sin);
+    assert(bind(ls, (struct sockaddr *)&sin, slen) == 0);
+    assert(listen(ls, 1) == 0);
+    assert(getsockname(ls, (struct sockaddr *)&sin, &slen) == 0);
+    SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert(c != INVALID_SOCKET);
+    assert(connect(c, (struct sockaddr *)&sin, slen) == 0);
+    SOCKET s = accept(ls, NULL, NULL);
+    closesocket(ls);
+    assert(s != INVALID_SOCKET);
+    int one = 1;
+    (void)setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, (int)sizeof(one));
+    (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, (int)sizeof(one));
+    out[0] = (int)(intptr_t)s;
+    out[1] = (int)(intptr_t)c;
+    set_nb(out[0]);
+    set_nb(out[1]);
+}
+
+static int s03_read(int fd, void *buf, size_t n) {
+    return recv((SOCKET)(intptr_t)fd, (char *)buf, (int)n, 0);
+}
+static int s03_write(int fd, const void *buf, size_t n) {
+    return send((SOCKET)(intptr_t)fd, (const char *)buf, (int)n, 0);
+}
+static void s03_close(int fd) { closesocket((SOCKET)(intptr_t)fd); }
+static int s03_poll(WSAPOLLFD *pfds, unsigned long n, int timeout_ms) {
+    return WSAPoll(pfds, n, timeout_ms);
+}
+typedef WSAPOLLFD s03_pollfd_t;
+
+static void mem_snapshot_bytes(size_t *out_rss, size_t *out_vsize) {
+    *out_rss = 0;
+    *out_vsize = 0;
+    PROCESS_MEMORY_COUNTERS_EX pmc;
+    memset(&pmc, 0, sizeof(pmc));
+    if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pmc, (DWORD)sizeof(pmc))) {
+        *out_rss = (size_t)pmc.WorkingSetSize;
+        *out_vsize = (size_t)pmc.PrivateUsage;
+    }
+}
+#else
 static void sleep_ms(unsigned ms) {
     struct timespec ts = { (time_t)(ms / 1000u), (long)((ms % 1000u) * 1000000u) };
     nanosleep(&ts, NULL);
@@ -38,6 +111,18 @@ static void set_nb(int fd) {
     int fl = fcntl(fd, F_GETFL, 0);
     assert(fl >= 0 && fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0);
 }
+
+static void s03_pair(int out[2]) {
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, out) == 0);
+    set_nb(out[0]);
+    set_nb(out[1]);
+}
+
+static ssize_t s03_read(int fd, void *buf, size_t n) { return read(fd, buf, n); }
+static ssize_t s03_write(int fd, const void *buf, size_t n) { return write(fd, buf, n); }
+static void s03_close(int fd) { close(fd); }
+static int s03_poll(struct pollfd *pfds, nfds_t n, int timeout_ms) { return poll(pfds, n, timeout_ms); }
+typedef struct pollfd s03_pollfd_t;
 
 static void mem_snapshot_bytes(size_t *out_rss, size_t *out_vsize) {
     *out_rss = 0;
@@ -64,6 +149,7 @@ static void mem_snapshot_bytes(size_t *out_rss, size_t *out_vsize) {
     }
 #endif
 }
+#endif
 
 /* ---------- 1. Owned-buffer cancellation & readiness contract ---------- */
 typedef struct {
@@ -284,16 +370,14 @@ static void run_driver_contract(slime_io_driver_t driver, const char *expected_n
 
     /* A. Owned-buffer read succeeds on ready data. */
     int sp[2];
-    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
-    set_nb(sp[0]);
-    set_nb(sp[1]);
+    s03_pair(sp);
     rw_ready_ctx_t rw = { .fds = { sp[0], sp[1] } };
     assert(slime_task_scope_spawn_fiber(scope, 0, "rw_ok", rw_ready_fiber, &rw));
     sleep_ms(10);
     int werr = 0;
     size_t wn = 0;
     assert(slime_task_io_write_owned(sp[1], (const uint8_t *)"hello", 5, UINT64_MAX, &wn, &werr) == 1);
-    assert(write(sp[1], "hello", 5) == 5);
+    assert(s03_write(sp[1], "hello", 5) == 5);
     assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
     assert(rw.rc == 0 && rw.got == 5 && memcmp(rw.out, "hello", 5) == 0);
 
@@ -308,10 +392,10 @@ static void run_driver_contract(slime_io_driver_t driver, const char *expected_n
     assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
     assert(oc.rc == -2);
     /* Write decoy bytes after caller already freed its buffer. */
-    assert(write(sp[1], "AFTER_FREE", 10) == 10);
+    assert(s03_write(sp[1], "AFTER_FREE", 10) == 10);
     sleep_ms(15);
     uint8_t drain[16];
-    (void)read(sp[0], drain, sizeof(drain));
+    (void)s03_read(sp[0], drain, sizeof(drain));
 
     /* C. Explicit cancellation of parked owned-buffer read + shortened deadline. */
     slime_task_scope_destroy(scope);
@@ -328,10 +412,10 @@ static void run_driver_contract(slime_io_driver_t driver, const char *expected_n
     assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
     uint64_t tc_ms = (slime_monotonic_now_ns() - tc0) / 1000000ULL;
     assert(oc2.rc == -2 && tc_ms < 500);
-    assert(write(sp[1], "POST_CANCEL", 11) == 11);
+    assert(s03_write(sp[1], "POST_CANCEL", 11) == 11);
     sleep_ms(10);
-    close(sp[0]);
-    close(sp[1]);
+    s03_close(sp[0]);
+    s03_close(sp[1]);
 
     /* D. Channel finite deadline wakes promptly on 1-worker pool. */
     slime_task_scope_destroy(scope);
@@ -645,12 +729,11 @@ static slime_task_poll_t bench_fiber(slime_task_frame_t *frame, void *arg) {
     (void)frame;
     bench_pair_t *p = (bench_pair_t *)arg;
     uint8_t b = 1;
-    uint64_t far = slime_monotonic_now_ns() + 10000000000ULL;
+    uint64_t dl_far = slime_monotonic_now_ns() + 10000000000ULL;
     for (int i = 0; i < p->iters; i++) {
-        assert(slime_task_wait_fd(p->rfd, POLLIN, far, NULL) == 0);
-        ssize_t n = read(p->rfd, &b, 1);
-        assert(n == 1);
-        assert(write(p->wfd, &b, 1) == 1);
+        assert(slime_task_wait_fd(p->rfd, POLLIN, dl_far, NULL) == 0);
+        assert(s03_read(p->rfd, &b, 1) == 1);
+        assert(s03_write(p->wfd, &b, 1) == 1);
     }
     atomic_store_explicit(&p->done, 1, memory_order_release);
     return SLIME_POLL_COMPLETED;
@@ -665,20 +748,12 @@ static slime_task_poll_t idle_wait_fiber(slime_task_frame_t *frame, void *arg) {
 
 static double run_bench(slime_io_driver_t driver, const char *name) {
     int idle_fds[BENCH_IDLE_PAIRS][2];
-    for (int i = 0; i < BENCH_IDLE_PAIRS; i++) {
-        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, idle_fds[i]) == 0);
-        set_nb(idle_fds[i][0]);
-        set_nb(idle_fds[i][1]);
-    }
+    for (int i = 0; i < BENCH_IDLE_PAIRS; i++) s03_pair(idle_fds[i]);
     int act_fds[BENCH_ACTIVE_PAIRS][2];
     int peer_fds[BENCH_ACTIVE_PAIRS][2];
     for (int i = 0; i < BENCH_ACTIVE_PAIRS; i++) {
-        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, act_fds[i]) == 0);
-        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, peer_fds[i]) == 0);
-        set_nb(act_fds[i][0]);
-        set_nb(act_fds[i][1]);
-        set_nb(peer_fds[i][0]);
-        set_nb(peer_fds[i][1]);
+        s03_pair(act_fds[i]);
+        s03_pair(peer_fds[i]);
     }
 
     slime_task_pool_t *pool = slime_task_pool_create(1, NULL, NULL);
@@ -700,11 +775,15 @@ static double run_bench(slime_io_driver_t driver, const char *name) {
 
     uint64_t t0 = slime_monotonic_now_ns();
     uint8_t b = 7;
-    for (int i = 0; i < BENCH_ACTIVE_PAIRS; i++) assert(write(act_fds[i][1], &b, 1) == 1);
+    for (int i = 0; i < BENCH_ACTIVE_PAIRS; i++) assert(s03_write(act_fds[i][1], &b, 1) == 1);
     int remaining = BENCH_ACTIVE_PAIRS * (BENCH_ITERS - 1);
-    struct pollfd pfds[BENCH_ACTIVE_PAIRS];
+    s03_pollfd_t pfds[BENCH_ACTIVE_PAIRS];
     for (int i = 0; i < BENCH_ACTIVE_PAIRS; i++) {
+#if defined(_WIN32)
+        pfds[i].fd = (SOCKET)(intptr_t)peer_fds[i][0];
+#else
         pfds[i].fd = peer_fds[i][0];
+#endif
         pfds[i].events = POLLIN;
     }
     int received[BENCH_ACTIVE_PAIRS] = {0};
@@ -712,15 +791,15 @@ static double run_bench(slime_io_driver_t driver, const char *name) {
         int any_done = 0;
         for (int i = 0; i < BENCH_ACTIVE_PAIRS; i++) if (received[i] >= BENCH_ITERS) any_done++;
         if (any_done == BENCH_ACTIVE_PAIRS) break;
-        int pr = poll(pfds, BENCH_ACTIVE_PAIRS, 5000);
+        int pr = s03_poll(pfds, BENCH_ACTIVE_PAIRS, 5000);
         assert(pr > 0);
         for (int i = 0; i < BENCH_ACTIVE_PAIRS; i++) {
             if (!(pfds[i].revents & POLLIN)) continue;
             uint8_t tmp = 0;
-            while (read(peer_fds[i][0], &tmp, 1) == 1) {
+            while (s03_read(peer_fds[i][0], &tmp, 1) == 1) {
                 received[i]++;
                 if (received[i] < BENCH_ITERS) {
-                    assert(write(act_fds[i][1], &tmp, 1) == 1);
+                    assert(s03_write(act_fds[i][1], &tmp, 1) == 1);
                     remaining--;
                 }
             }
@@ -744,13 +823,131 @@ static double run_bench(slime_io_driver_t driver, const char *name) {
     assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_OK);
     slime_task_scope_destroy(scope);
     slime_task_pool_destroy(pool);
-    for (int i = 0; i < BENCH_IDLE_PAIRS; i++) { close(idle_fds[i][0]); close(idle_fds[i][1]); }
+    for (int i = 0; i < BENCH_IDLE_PAIRS; i++) { s03_close(idle_fds[i][0]); s03_close(idle_fds[i][1]); }
     for (int i = 0; i < BENCH_ACTIVE_PAIRS; i++) {
-        close(act_fds[i][0]); close(act_fds[i][1]);
-        close(peer_fds[i][0]); close(peer_fds[i][1]);
+        s03_close(act_fds[i][0]); s03_close(act_fds[i][1]);
+        s03_close(peer_fds[i][0]); s03_close(peer_fds[i][1]);
     }
     return rps;
 }
+
+#if defined(_WIN32)
+typedef struct {
+    int fd;
+    short events;
+    uint64_t dl;
+    int rc;
+    short rev;
+    size_t n;
+    atomic_int started;
+    atomic_int done;
+} win_extra_ctx_t;
+
+static slime_task_poll_t win_zero_rw_fiber(slime_task_frame_t *frame, void *arg) {
+    (void)frame;
+    win_extra_ctx_t *c = (win_extra_ctx_t *)arg;
+    int err = 0;
+    size_t rn = 99, wn = 99;
+    assert(slime_task_io_read_owned(c->fd, NULL, 0, c->dl, &rn, &err) == 0 && rn == 0);
+    assert(slime_task_io_write_owned(c->fd, NULL, 0, c->dl, &wn, &err) == 0 && wn == 0);
+    c->rc = 0;
+    return SLIME_POLL_COMPLETED;
+}
+
+static slime_task_poll_t win_wait_sock_fiber(slime_task_frame_t *frame, void *arg) {
+    (void)frame;
+    win_extra_ctx_t *c = (win_extra_ctx_t *)arg;
+    atomic_store_explicit(&c->started, 1, memory_order_release);
+    c->rc = slime_task_wait_fd(c->fd, c->events, c->dl, &c->rev);
+    atomic_store_explicit(&c->done, 1, memory_order_release);
+    return SLIME_POLL_COMPLETED;
+}
+
+static void run_win_concurrent_and_cancel_tests(slime_io_driver_t driver, const char *name) {
+    slime_task_pool_t *pool = slime_task_pool_create(2, NULL, NULL);
+    assert(slime_task_pool_set_io_driver(pool, driver));
+
+    /* 1. len == 0 owned read/write must return 0 immediately (never block). */
+    int sp[2];
+    s03_pair(sp);
+    slime_task_scope_t *sc = slime_task_scope_create(pool);
+    win_extra_ctx_t z = { .fd = sp[0], .dl = UINT64_MAX, .rc = 99 };
+    assert(slime_task_scope_spawn_fiber(sc, 0, "zero_rw", win_zero_rw_fiber, &z));
+    assert(slime_task_scope_join_all(sc, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(z.rc == 0);
+    slime_task_scope_destroy(sc);
+
+    /* 2. Two concurrent POLLOUT waiters on the same connected socket. */
+    sc = slime_task_scope_create(pool);
+    win_extra_ctx_t p1 = { .fd = sp[1], .events = POLLOUT, .dl = slime_monotonic_now_ns() + 1000000000ULL, .rc = 99 };
+    win_extra_ctx_t p2 = { .fd = sp[1], .events = POLLOUT, .dl = slime_monotonic_now_ns() + 1000000000ULL, .rc = 99 };
+    assert(slime_task_scope_spawn_fiber(sc, 0, "po1", win_wait_sock_fiber, &p1));
+    assert(slime_task_scope_spawn_fiber(sc, 0, "po2", win_wait_sock_fiber, &p2));
+    assert(slime_task_scope_join_all(sc, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(p1.rc == 0 && (p1.rev & POLLOUT) && p2.rc == 0 && (p2.rev & POLLOUT));
+    slime_task_scope_destroy(sc);
+    s03_close(sp[0]);
+    s03_close(sp[1]);
+
+    /* 3. Two concurrent waiters on the same listening socket: cancel wakes both with -3. */
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert(ls != INVALID_SOCKET);
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    assert(bind(ls, (struct sockaddr *)&sin, (int)sizeof(sin)) == 0);
+    assert(listen(ls, 4) == 0);
+    set_nb((int)(intptr_t)ls);
+    sc = slime_task_scope_create(pool);
+    uint64_t ls_dl = slime_monotonic_now_ns() + 2000000000ULL;
+    win_extra_ctx_t l1 = { .fd = (int)(intptr_t)ls, .events = POLLIN, .dl = ls_dl, .rc = 99 };
+    win_extra_ctx_t l2 = { .fd = (int)(intptr_t)ls, .events = POLLIN, .dl = ls_dl, .rc = 99 };
+    assert(slime_task_scope_spawn_fiber(sc, 0, "l1", win_wait_sock_fiber, &l1));
+    assert(slime_task_scope_spawn_fiber(sc, 0, "l2", win_wait_sock_fiber, &l2));
+    for (int k = 0; k < 200 && !(atomic_load_explicit(&l1.started, memory_order_acquire)
+        && atomic_load_explicit(&l2.started, memory_order_acquire)); k++) sleep_ms(1);
+    for (int k = 0; k < 100 && !(atomic_load_explicit(&l1.done, memory_order_acquire)
+        && atomic_load_explicit(&l2.done, memory_order_acquire)); k++) {
+        sleep_ms(5);
+        slime_task_cancel_fd((int)(intptr_t)ls);
+    }
+    assert(slime_task_scope_join_all(sc, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(l1.rc == -3 && l2.rc == -3);
+    slime_task_scope_destroy(sc);
+    closesocket(ls);
+
+    /* 4. Cancel + timeout stress while poller is actively blocked in WSAPoll / IOCP. */
+    for (int i = 0; i < 25; i++) {
+        int cp[2];
+        s03_pair(cp);
+        sc = slime_task_scope_create(pool);
+        int expect_cancel = (i % 2 == 0);
+        win_extra_ctx_t w = {
+            .fd = cp[0],
+            .events = POLLIN,
+            .dl = slime_monotonic_now_ns() + (expect_cancel ? 2000000000ULL : 5000000ULL),
+            .rc = 99
+        };
+        assert(slime_task_scope_spawn_fiber(sc, 0, "wc", win_wait_sock_fiber, &w));
+        for (int k = 0; k < 200 && !atomic_load_explicit(&w.started, memory_order_acquire); k++) sleep_ms(1);
+        if (expect_cancel) {
+            for (int k = 0; k < 100 && !atomic_load_explicit(&w.done, memory_order_acquire); k++) {
+                sleep_ms(1);
+                slime_task_cancel_fd(cp[0]);
+            }
+        }
+        assert(slime_task_scope_join_all(sc, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+        assert(w.rc == (expect_cancel ? -3 : -2));
+        slime_task_scope_destroy(sc);
+        s03_close(cp[0]);
+        s03_close(cp[1]);
+    }
+    slime_task_pool_destroy(pool);
+    printf("[win extra %s] zero-rw + 2-waiter same-socket + cancel/timeout (25x): PASS\n", name);
+}
+#endif
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -767,7 +964,30 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--bench") == 0) do_bench = 1;
     }
 
-#if defined(__APPLE__)
+#if defined(_WIN32)
+    {
+        WSADATA wsa;
+        assert(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+        slime_task_pool_t *probe = slime_task_pool_create(1, NULL, NULL);
+        const char *auto_name = slime_task_pool_io_driver(probe);
+        printf("[windows auto driver] %s\n", auto_name);
+        slime_task_pool_destroy(probe);
+        assert(strcmp(auto_name, "iocp") == 0 || strcmp(auto_name, "wsapoll") == 0);
+        int has_iocp = (strcmp(auto_name, "iocp") == 0);
+        if (has_iocp) run_driver_contract(SLIME_IO_DRIVER_IOCP, "iocp");
+        run_driver_contract(SLIME_IO_DRIVER_POLL, "wsapoll");
+        run_dns_and_blocking_tests(has_iocp ? SLIME_IO_DRIVER_IOCP : SLIME_IO_DRIVER_POLL);
+        run_wait_close_races(has_iocp ? SLIME_IO_DRIVER_IOCP : SLIME_IO_DRIVER_POLL);
+        if (has_iocp) run_win_concurrent_and_cancel_tests(SLIME_IO_DRIVER_IOCP, "iocp");
+        run_win_concurrent_and_cancel_tests(SLIME_IO_DRIVER_POLL, "wsapoll");
+        if (do_bench && has_iocp) {
+            double basic = run_bench(SLIME_IO_DRIVER_POLL, "wsapoll");
+            double fast = run_bench(SLIME_IO_DRIVER_IOCP, "iocp");
+            printf("[bench ratio] iocp/wsapoll = %.2fx\n", fast / basic);
+            assert(fast >= basic * 1.5);
+        }
+    }
+#elif defined(__APPLE__)
     run_driver_contract(SLIME_IO_DRIVER_KQUEUE, "kqueue");
     run_driver_contract(SLIME_IO_DRIVER_POLL, "poll");
     run_dns_and_blocking_tests(SLIME_IO_DRIVER_KQUEUE);
