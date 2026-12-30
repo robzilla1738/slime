@@ -226,6 +226,12 @@
   }
  },
  "active": {
+  "H08": {
+   "agent": "ash",
+   "branch": "v0.1.0/work/H08-split-the-checker-so-eight-tracks-can-wo",
+   "since": "2026-12-30T00:55:23Z",
+   "until": "2026-12-30T12:55:23Z"
+  },
   "H09": {
    "agent": "oak",
    "branch": "v0.1.0/work/H09-split-lowering-and-mir",
