@@ -53,7 +53,7 @@ mod linear_state;
 mod loan_flow;
 #[path = "numeric/mod.rs"]
 mod numeric;
-#[path = "output.rs"]
+#[path = "output/mod.rs"]
 mod output;
 pub use output::{infer_hir_contract, infer_hir_contracts, infer_hir_contracts_with_check, infer_type_transfer, transfer_obligations_for_hir_fn};
 #[path = "t10.rs"]
