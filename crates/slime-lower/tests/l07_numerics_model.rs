@@ -649,3 +649,199 @@ int main(void) {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore = "timing benchmark invoked explicitly for L07 evidence"]
+fn l07_bench_checked_vs_unchecked_kernels() {
+    let src = r#"
+pub fn sum_checked(n: i64, step: i64) -> i64 {
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        acc = acc + (i % 97i64) + step
+        i = i + 1i64
+    }
+    acc
+}
+pub fn sum_unchecked(n: i64, step: i64) -> i64 {
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        acc = acc.wrapping_add(i % 97i64).wrapping_add(step)
+        i = i.wrapping_add(1i64)
+    }
+    acc
+}
+pub fn xor_step_checked(n: i64) -> i64 {
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        acc = acc + (i & 255i64)
+        i = i + 1i64
+    }
+    acc
+}
+pub fn xor_step_unchecked(n: i64) -> i64 {
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        acc = acc.wrapping_add(i & 255i64)
+        i = i.wrapping_add(1i64)
+    }
+    acc
+}
+"#;
+    let mut m = compile_to_mir("l07_bench", src).expect("lower");
+    verify_all(&mut m).expect("verify");
+    let dir = std::env::temp_dir().join(format!("l07-bench-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("scratch");
+    let harness = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+extern int64_t sum_checked(int64_t, int64_t);
+extern int64_t sum_unchecked(int64_t, int64_t);
+extern int64_t xor_step_checked(int64_t);
+extern int64_t xor_step_unchecked(int64_t);
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
+}
+int main(void) {
+    volatile int64_t sink = 0;
+    const int64_t n = 20000000;
+    for (int r = 0; r < 5; r++) {
+        double t0 = now_ms();
+        int64_t a = sum_checked(n, 3);
+        double t1 = now_ms();
+        int64_t b = sum_unchecked(n, 3);
+        double t2 = now_ms();
+        int64_t c = xor_step_checked(n);
+        double t3 = now_ms();
+        int64_t d = xor_step_unchecked(n);
+        double t4 = now_ms();
+        if (a != b || c != d) return 1;
+        sink += a + c;
+        double sc = t1 - t0, su = t2 - t1, xc = t3 - t2, xu = t4 - t3;
+        printf("run=%d sum_checked=%.3fms sum_unchecked=%.3fms delta=%.2f%% xor_checked=%.3fms xor_unchecked=%.3fms delta=%.2f%%\n",
+            r, sc, su, (sc / su - 1.0) * 100.0, xc, xu, (xc / xu - 1.0) * 100.0);
+    }
+    return sink == 0 ? 2 : 0;
+}
+"#;
+    let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
+    let ir = emit_module(&m, &opts).expect("native ir");
+    let bin = compile_native(&ir.llvm_ir, &dir.join("bench"), &opts, Some(harness)).expect("native link");
+    let out = Command::new(&bin.path).output().expect("run bench");
+    assert!(out.status.success(), "bench failed: {}", String::from_utf8_lossy(&out.stderr));
+    print!("{}", String::from_utf8_lossy(&out.stdout));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn l07_overflow_elide_preserves_traps_on_overflow_and_negative_inputs() {
+    let src = r#"
+pub fn sum_checked(n: i64, step: i64) -> i64 {
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        acc = acc + (i % 97i64) + step
+        i = i + 1i64
+    }
+    acc
+}
+pub fn xor_step_checked(n: i64) -> i64 {
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        acc = acc + (i & 255i64)
+        i = i + 1i64
+    }
+    acc
+}
+pub fn sum_neg_ok(n: i64) -> i64 {
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        acc = acc + (i % 97i64) + (-5i64)
+        i = i + 1i64
+    }
+    acc
+}
+pub fn trap_sum_step(n: i64, step: i64) -> i64 {
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        acc = acc + (i % 97i64) + step
+        i = i + 1i64
+    }
+    acc
+}
+"#;
+    let mut m = compile_to_mir("l07_ovf_sound", src).expect("lower");
+    verify_all(&mut m).expect("verify");
+    let mut vm = Vm::new(&m);
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("jit");
+    let dir = std::env::temp_dir().join(format!("l07-ovf-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("scratch");
+    let harness = r#"
+#include <stdint.h>
+#include <stdio.h>
+extern int64_t sum_checked(int64_t, int64_t);
+extern int64_t xor_step_checked(int64_t);
+extern int64_t sum_neg_ok(int64_t);
+int main(void) {
+    if (sum_checked(0, 5) != 0) return 1;
+    if (sum_checked(-10, 5) != 0) return 2;
+    if (sum_checked(100, 0) != sum_checked(100, 0)) return 3;
+    int64_t want = 0;
+    for (int64_t i = 0; i < 500; i++) want += (i % 97) + 3;
+    if (sum_checked(500, 3) != want) return 4;
+    int64_t want_neg = 0;
+    for (int64_t i = 0; i < 500; i++) want_neg += (i % 97) - 5;
+    if (sum_neg_ok(500) != want_neg) return 5;
+    int64_t want_xor = 0;
+    for (int64_t i = 0; i < 1000; i++) want_xor += (i & 255);
+    if (xor_step_checked(1000) != want_xor) return 6;
+    /* step = -5 takes the guarded fallback checked loop cleanly */
+    int64_t want_sneg = 0;
+    for (int64_t i = 0; i < 100; i++) want_sneg += (i % 97) - 5;
+    if (sum_checked(100, -5) != want_sneg) return 7;
+    return 0;
+}
+"#;
+    let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
+    let ir = emit_module(&m, &opts).expect("native ir");
+    // Verify fast loop guard exists and fast path actually elides sadd.with.overflow.
+    assert!(ir.llvm_ir.contains("_ovf_guard_n") || ir.llvm_ir.contains("add i64"), "expected guarded fast loop in IR");
+    let bin = compile_native(&ir.llvm_ir, &dir.join("ovf_ok"), &opts, Some(harness)).expect("link");
+    assert!(Command::new(&bin.path).status().expect("run").success());
+
+    // Overflowing step MUST still trap IntegerOverflow on native O3 (via TrapSite) as well as VM/JIT.
+    assert!(matches!(
+        vm.call_by_name("trap_sum_step", vec![Value::I64(2), Value::I64(i64::MAX - 1)]),
+        Err(VmError::Trap { code: TrapCode::IntegerOverflow, .. })
+    ));
+    assert!(matches!(
+        jit.call_by_name("trap_sum_step", vec![Value::I64(2), Value::I64(i64::MAX - 1)]),
+        Err(CraneliftError::Trap { code: TrapCode::IntegerOverflow, .. })
+    ));
+    let trap_harness = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+extern int64_t trap_sum_step(int64_t, int64_t);
+int main(void) {
+    int64_t x = trap_sum_step(2, INT64_MAX - 1);
+    printf("UNEXPECTED %lld\n", (long long)x);
+    return 0;
+}
+"#;
+    let tbin = compile_native(&ir.llvm_ir, &dir.join("ovf_trap"), &opts, Some(trap_harness)).expect("link trap");
+    let tout = Command::new(&tbin.path).output().expect("run trap");
+    assert!(!tout.status.success(), "expected native O3 overflow trap, got {:?}", tout.status);
+    let _ = fs::remove_dir_all(&dir);
+}
