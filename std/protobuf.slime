@@ -1,0 +1,382 @@
+//! Layer 3 (Text & Data, `@no_alloc`) streaming Protobuf v3 wire-format codec (`L10`).
+//! Supports varint (0), 64-bit (1), length-delimited (2), 32-bit (5), zigzag
+//! signed ints, IEEE 754 `f32`/`f64`, strict UTF-8 string validation, borrowed
+//! byte spans, depth/size limits, and `comptime for f in T.fields` struct codecs.
+
+pub const WIRE_VARINT: u32 = 0u32
+pub const WIRE_FIXED64: u32 = 1u32
+pub const WIRE_LEN: u32 = 2u32
+pub const WIRE_FIXED32: u32 = 5u32
+
+@copy
+pub struct ProtoLimits {
+    pub max_bytes: usize,
+    pub max_field_bytes: usize,
+    pub max_depth: u32,
+}
+
+impl ProtoLimits {
+    @no_alloc
+    pub fn strict_default() -> ProtoLimits {
+        ProtoLimits {
+            max_bytes: 1048576usize,
+            max_field_bytes: 65536usize,
+            max_depth: 64u32,
+        }
+    }
+}
+
+@copy
+pub enum ProtoErrorKind {
+    Truncated,
+    BufferFull,
+    VarintOverflow,
+    InvalidFieldNumber,
+    InvalidWireType,
+    InvalidUtf8,
+    LimitExceeded,
+    DepthExceeded,
+    TypeMismatch,
+    UnsupportedField,
+}
+
+@copy
+pub struct ProtoError {
+    pub offset: usize,
+    pub kind: ProtoErrorKind,
+}
+
+/// Decoded Protobuf field header + payload value or borrowed `[span_start..span_end]`.
+@copy
+pub struct ProtoField {
+    pub field_num: u32,
+    pub wire_type: u32,
+    pub val: u64,
+    pub span_start: usize,
+    pub span_end: usize,
+}
+
+@no_alloc
+fn pb_err(offset: usize, kind: ProtoErrorKind) -> ProtoError {
+    ProtoError { offset, kind }
+}
+
+@no_alloc
+pub fn pb_write_varint(mut buf: [u8], pos: usize, val: u64) -> Result<usize, ProtoError> {
+    let mut x = val
+    let mut p = pos
+    loop {
+        if p >= buf.len() { return Err(pb_err(p, .BufferFull)) }
+        if x < 128u64 {
+            buf[p] = x.wrap_u8()
+            return Ok(p + 1usize)
+        }
+        buf[p] = ((x & 127u64) | 128u64).wrap_u8()
+        x = x >> 7u32
+        p += 1usize
+    }
+}
+
+@no_alloc
+pub fn pb_read_varint(buf: [u8], pos: usize) -> Result<(u64, usize), ProtoError> {
+    let mut out = 0u64
+    let mut shift = 0u32
+    let mut p = pos
+    loop {
+        if p >= buf.len() { return Err(pb_err(p, .Truncated)) }
+        let b = buf[p]
+        if shift >= 64u32 || (shift == 63u32 && (b & 127u8) > 1u8) {
+            return Err(pb_err(p, .VarintOverflow))
+        }
+        out = out | ((b & 127u8).to_u64() << shift)
+        p += 1usize
+        if (b & 128u8) == 0u8 { return Ok((out, p)) }
+        shift += 7u32
+    }
+}
+
+@no_alloc
+pub fn pb_zigzag_encode(v: i64) -> u64 {
+    if v < 0i64 {
+        let m = 0i64.wrapping_sub(v).wrapping_sub(1i64)
+        (m.to_u64() << 1u32) | 1u64
+    } else {
+        v.to_u64() << 1u32
+    }
+}
+
+@no_alloc
+pub fn pb_zigzag_decode(v: u64) -> i64 {
+    let half = (v >> 1u32).to_i64()
+    if (v & 1u64) == 0u64 { half } else { 0i64.wrapping_sub(half).wrapping_sub(1i64) }
+}
+
+@no_alloc
+pub fn pb_write_tag(mut buf: [u8], pos: usize, field_num: u32, wire_type: u32) -> Result<usize, ProtoError> {
+    if field_num == 0u32 || field_num > 536870911u32 {
+        return Err(pb_err(pos, .InvalidFieldNumber))
+    }
+    let tag = (field_num.to_u64() << 3u32) | (wire_type.to_u64() & 7u64)
+    pb_write_varint(mut buf, pos, tag)
+}
+
+@no_alloc
+pub fn pb_write_varint_field(mut buf: [u8], pos: usize, field_num: u32, val: u64) -> Result<usize, ProtoError> {
+    let p = pb_write_tag(mut buf, pos, field_num, WIRE_VARINT)?
+    pb_write_varint(mut buf, p, val)
+}
+
+@no_alloc
+pub fn pb_write_fixed32_field(mut buf: [u8], pos: usize, field_num: u32, val: u32) -> Result<usize, ProtoError> {
+    let p = pb_write_tag(mut buf, pos, field_num, WIRE_FIXED32)?
+    if buf.len().saturating_sub(p) < 4usize { return Err(pb_err(p, .BufferFull)) }
+    buf[p] = (val & 0xffu32).wrap_u8()
+    buf[p + 1usize] = ((val >> 8u32) & 0xffu32).wrap_u8()
+    buf[p + 2usize] = ((val >> 16u32) & 0xffu32).wrap_u8()
+    buf[p + 3usize] = ((val >> 24u32) & 0xffu32).wrap_u8()
+    Ok(p + 4usize)
+}
+
+@no_alloc
+pub fn pb_write_fixed64_field(mut buf: [u8], pos: usize, field_num: u32, val: u64) -> Result<usize, ProtoError> {
+    let p = pb_write_tag(mut buf, pos, field_num, WIRE_FIXED64)?
+    if buf.len().saturating_sub(p) < 8usize { return Err(pb_err(p, .BufferFull)) }
+    for i in 0usize..8usize {
+        buf[p + i] = ((val >> (i.to_u32() * 8u32)) & 0xffu64).wrap_u8()
+    }
+    Ok(p + 8usize)
+}
+
+@no_alloc
+pub fn pb_write_bytes_field(mut buf: [u8], pos: usize, field_num: u32, data: [u8]) -> Result<usize, ProtoError> {
+    let mut p = pb_write_tag(mut buf, pos, field_num, WIRE_LEN)?
+    p = pb_write_varint(mut buf, p, data.len().to_u64())?
+    if buf.len().saturating_sub(p) < data.len() { return Err(pb_err(p, .BufferFull)) }
+    for i in 0usize..data.len() { buf[p + i] = data[i] }
+    Ok(p + data.len())
+}
+
+@no_alloc
+pub fn pb_write_str_field(mut buf: [u8], pos: usize, field_num: u32, s: str) -> Result<usize, ProtoError> {
+    pb_write_bytes_field(mut buf, pos, field_num, s.as_bytes())
+}
+
+@no_alloc
+fn pb_validate_utf8(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let mut i = 0usize
+    while i < n {
+        let b0 = bytes[i].to_u32()
+        if b0 < 0x80u32 {
+            i += 1usize
+        } else if b0 >= 0xc2u32 && b0 <= 0xdfu32 {
+            if i + 1usize >= n || (bytes[i + 1usize] & 0xc0u8) != 0x80u8 { return false }
+            i += 2usize
+        } else if b0 >= 0xe0u32 && b0 <= 0xefu32 {
+            if i + 2usize >= n || (bytes[i + 1usize] & 0xc0u8) != 0x80u8 || (bytes[i + 2usize] & 0xc0u8) != 0x80u8 { return false }
+            let cp = ((b0 & 0x0fu32) << 12u32) | ((bytes[i + 1usize].to_u32() & 0x3fu32) << 6u32) | (bytes[i + 2usize].to_u32() & 0x3fu32)
+            if cp < 0x800u32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) { return false }
+            i += 3usize
+        } else if b0 >= 0xf0u32 && b0 <= 0xf4u32 {
+            if i + 3usize >= n || (bytes[i + 1usize] & 0xc0u8) != 0x80u8 || (bytes[i + 2usize] & 0xc0u8) != 0x80u8 || (bytes[i + 3usize] & 0xc0u8) != 0x80u8 { return false }
+            let cp = ((b0 & 0x07u32) << 18u32) | ((bytes[i + 1usize].to_u32() & 0x3fu32) << 12u32) | ((bytes[i + 2usize].to_u32() & 0x3fu32) << 6u32) | (bytes[i + 3usize].to_u32() & 0x3fu32)
+            if cp < 0x10000u32 || cp > 0x10ffffu32 { return false }
+            i += 4usize
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Zero-copy streaming cursor over Protobuf wire bytes.
+@copy
+pub struct ProtoCursor {
+    pub pos: usize,
+    pub end: usize,
+    pub limits: ProtoLimits,
+}
+
+impl ProtoCursor {
+    @no_alloc
+    pub fn new(end: usize, limits: ProtoLimits) -> ProtoCursor {
+        ProtoCursor { pos: 0usize, end, limits }
+    }
+
+    @no_alloc
+    pub fn borrow_bytes(self, buf: [u8], f: ProtoField) -> Result<[u8], ProtoError> from buf {
+        if f.wire_type != WIRE_LEN || f.span_start > f.span_end || f.span_end > buf.len() {
+            return Err(pb_err(f.span_start, .TypeMismatch))
+        }
+        Ok(buf[f.span_start..f.span_end])
+    }
+
+    @no_alloc
+    pub fn validate_str_field(self, buf: [u8], f: ProtoField) -> Result<(usize, usize), ProtoError> {
+        let bs = self.borrow_bytes(buf, f)?
+        if !pb_validate_utf8(bs) { return Err(pb_err(f.span_start, .InvalidUtf8)) }
+        Ok((f.span_start, f.span_end))
+    }
+
+    @no_alloc
+    pub fn next_field(mut self, buf: [u8]) -> Result<Option<ProtoField>, ProtoError> {
+        let lim = if self.end < buf.len() { self.end } else { buf.len() }
+        if lim > self.limits.max_bytes { return Err(pb_err(0usize, .LimitExceeded)) }
+        if self.pos >= lim { return Ok(None) }
+        let tag_off = self.pos
+        let (tag, after_tag) = pb_read_varint(buf[0usize..lim], self.pos)?
+        let raw_field_num = tag >> 3u32
+        let wire_type = (tag & 7u64).to_u32()
+        if raw_field_num == 0u64 || raw_field_num > 536870911u64 {
+            return Err(pb_err(tag_off, .InvalidFieldNumber))
+        }
+        let field_num = raw_field_num.to_u32()
+        if wire_type == WIRE_VARINT {
+            let (v, next) = pb_read_varint(buf[0usize..lim], after_tag)?
+            self.pos = next
+            return Ok(Some(ProtoField { field_num, wire_type, val: v, span_start: after_tag, span_end: next }))
+        }
+        if wire_type == WIRE_FIXED64 {
+            if lim.saturating_sub(after_tag) < 8usize { return Err(pb_err(after_tag, .Truncated)) }
+            let mut v = 0u64
+            for i in 0usize..8usize {
+                v = v | (buf[after_tag + i].to_u64() << (i.to_u32() * 8u32))
+            }
+            self.pos = after_tag + 8usize
+            return Ok(Some(ProtoField { field_num, wire_type, val: v, span_start: after_tag, span_end: self.pos }))
+        }
+        if wire_type == WIRE_LEN {
+            let (len64, body_start) = pb_read_varint(buf[0usize..lim], after_tag)?
+            if len64 > self.limits.max_field_bytes.to_u64() {
+                return Err(pb_err(after_tag, .LimitExceeded))
+            }
+            let len = len64.to_usize()
+            if lim.saturating_sub(body_start) < len { return Err(pb_err(body_start, .Truncated)) }
+            let body_end = body_start + len
+            self.pos = body_end
+            return Ok(Some(ProtoField { field_num, wire_type, val: len64, span_start: body_start, span_end: body_end }))
+        }
+        if wire_type == WIRE_FIXED32 {
+            if lim.saturating_sub(after_tag) < 4usize { return Err(pb_err(after_tag, .Truncated)) }
+            let v = buf[after_tag].to_u64() |
+                (buf[after_tag + 1usize].to_u64() << 8u32) |
+                (buf[after_tag + 2usize].to_u64() << 16u32) |
+                (buf[after_tag + 3usize].to_u64() << 24u32)
+            self.pos = after_tag + 4usize
+            return Ok(Some(ProtoField { field_num, wire_type, val: v, span_start: after_tag, span_end: self.pos }))
+        }
+        Err(pb_err(tag_off, .InvalidWireType))
+    }
+}
+
+/// Encodes a flat `@copy` struct using 1-based Protobuf field numbers matching declaration order.
+@no_alloc
+pub fn proto_encode_struct<T>(mut buf: [u8], val: T) -> Result<usize, ProtoError> {
+    let mut p = 0usize
+    let mut num = 1u32
+    comptime for f in T.fields {
+        if f.ty == "bool" {
+            p = pb_write_varint_field(mut buf, p, num, if val.(f) { 1u64 } else { 0u64 })?
+        } else if f.ty == "u32" || f.ty == "u64" || f.ty == "u16" || f.ty == "u8" {
+            p = pb_write_varint_field(mut buf, p, num, val.(f).to_u64())?
+        } else if f.ty == "i32" || f.ty == "i64" || f.ty == "i16" || f.ty == "i8" {
+            p = pb_write_varint_field(mut buf, p, num, pb_zigzag_encode(val.(f).to_i64()))?
+        } else if f.ty == "f32" {
+            p = pb_write_fixed32_field(mut buf, p, num, val.(f).to_bits())?
+        } else if f.ty == "f64" {
+            p = pb_write_fixed64_field(mut buf, p, num, val.(f).to_bits())?
+        } else {
+            return Err(pb_err(p, .UnsupportedField))
+        }
+        num += 1u32
+    }
+    Ok(p)
+}
+
+/// Decodes a flat `@copy` struct by 1-based field number; skips unknown valid fields safely.
+@no_alloc
+pub fn proto_decode_struct<T>(buf: [u8], mut out: T, limits: ProtoLimits) -> Result<T, ProtoError> {
+    let mut cur = ProtoCursor.new(buf.len(), limits)
+    loop {
+        let Some(pf) = cur.next_field(buf)? else { break }
+        let mut idx = 1u32
+        comptime for f in T.fields {
+            if pf.field_num == idx {
+                if f.ty == "bool" {
+                    if pf.wire_type != WIRE_VARINT { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    out.(f) = pf.val != 0u64
+                } else if f.ty == "u8" {
+                    if pf.wire_type != WIRE_VARINT { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    if pf.val > 255u64 { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    out.(f) = pf.val.to_u8()
+                } else if f.ty == "u16" {
+                    if pf.wire_type != WIRE_VARINT { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    if pf.val > 65535u64 { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    out.(f) = pf.val.to_u16()
+                } else if f.ty == "u32" {
+                    if pf.wire_type != WIRE_VARINT { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    if pf.val > 4294967295u64 { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    out.(f) = pf.val.to_u32()
+                } else if f.ty == "u64" {
+                    if pf.wire_type != WIRE_VARINT { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    out.(f) = pf.val
+                } else if f.ty == "i8" {
+                    if pf.wire_type != WIRE_VARINT { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    let v64 = pb_zigzag_decode(pf.val)
+                    if v64 < -128i64 || v64 > 127i64 { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    out.(f) = v64.to_i8()
+                } else if f.ty == "i16" {
+                    if pf.wire_type != WIRE_VARINT { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    let v64 = pb_zigzag_decode(pf.val)
+                    if v64 < -32768i64 || v64 > 32767i64 { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    out.(f) = v64.to_i16()
+                } else if f.ty == "i32" {
+                    if pf.wire_type != WIRE_VARINT { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    let v64 = pb_zigzag_decode(pf.val)
+                    if v64 < -2147483648i64 || v64 > 2147483647i64 { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    out.(f) = v64.to_i32()
+                } else if f.ty == "i64" {
+                    if pf.wire_type != WIRE_VARINT { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    out.(f) = pb_zigzag_decode(pf.val)
+                } else if f.ty == "f32" {
+                    if pf.wire_type != WIRE_FIXED32 { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    out.(f) = f32.from_bits(pf.val.to_u32())
+                } else if f.ty == "f64" {
+                    if pf.wire_type != WIRE_FIXED64 { return Err(pb_err(pf.span_start, .TypeMismatch)) }
+                    out.(f) = f64.from_bits(pf.val)
+                } else {
+                    return Err(pb_err(pf.span_start, .UnsupportedField))
+                }
+            }
+            idx += 1u32
+        }
+    }
+    Ok(out)
+}
+
+@copy
+struct PbSample {
+    ok: bool,
+    delta: i32,
+    id: u64,
+    ratio: f64,
+}
+
+test "protobuf roundtrips struct fields, rejects field 0 and bad wire type" {
+    let s = PbSample { ok: true, delta: -99i32, id: 123456789u64, ratio: -0.0f64 }
+    let mut buf = [0u8; 64]
+    let Ok(n) = proto_encode_struct(mut buf, s) else { assert false; return }
+    let mut zero = PbSample { ok: false, delta: 0i32, id: 0u64, ratio: 1.0f64 }
+    let Ok(dec) = proto_decode_struct(buf[0usize..n], mut zero, ProtoLimits.strict_default()) else { assert false; return }
+    assert dec.ok && dec.delta == -99i32 && dec.id == 123456789u64 && dec.ratio.to_bits() == (-0.0f64).to_bits()
+    let mut cur = ProtoCursor.new(2usize, ProtoLimits.strict_default())
+    match cur.next_field([0x00u8, 0x01u8]) {
+        Err(e) => { assert e.kind == .InvalidFieldNumber && e.offset == 0usize },
+        _ => { assert false },
+    }
+    let mut cur2 = ProtoCursor.new(1usize, ProtoLimits.strict_default())
+    match cur2.next_field([0x0bu8]) {
+        Err(e) => { assert e.kind == .InvalidWireType && e.offset == 0usize },
+        _ => { assert false },
+    }
+}

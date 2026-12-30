@@ -138,6 +138,28 @@ pub const TIME_SLIME: &str = include_str!("../../../std/time.slime");
 pub const TERM_SLIME: &str = include_str!("../../../std/term.slime");
 /// Layer 2 pure-Slime CRC-32, Adler-32, DEFLATE, zlib, and gzip codec.
 pub const COMPRESS_SLIME: &str = include_str!("../../../std/compress.slime");
+/// Layer 1 freestanding `@no_alloc` byte stream readers, writers, and bounded ring channel.
+pub const STREAM_SLIME: &str = include_str!("../../../std/stream.slime");
+/// Layer 6 capability-gated readers/writers over `File`, `TcpStream`, and bounded `Chan`.
+pub const IO_STREAM_SLIME: &str = include_str!("../../../std/io_stream.slime");
+/// Layer 2 streaming TOML 1.0 parser, writer, and `T.fields` codec.
+pub const TOML_SLIME: &str = include_str!("../../../std/toml.slime");
+/// Layer 2 streaming safe-subset YAML 1.2 parser, writer, and `T.fields` codec.
+pub const YAML_SLIME: &str = include_str!("../../../std/yaml.slime");
+/// Layer 2 streaming XML 1.0 parser, writer, and `T.fields` codec.
+pub const XML_SLIME: &str = include_str!("../../../std/xml.slime");
+/// Layer 3 `@no_alloc` streaming MessagePack binary codec.
+pub const MSGPACK_SLIME: &str = include_str!("../../../std/msgpack.slime");
+/// Layer 3 `@no_alloc` streaming Protobuf v3 wire-format codec.
+pub const PROTOBUF_SLIME: &str = include_str!("../../../std/protobuf.slime");
+/// Layer 3 `@no_alloc` streaming POSIX ustar tar reader and writer.
+pub const TAR_SLIME: &str = include_str!("../../../std/tar.slime");
+/// Layer 2 PKZIP archive reader and writer (STORE + DEFLATE, zip-bomb limits).
+pub const ZIP_SLIME: &str = include_str!("../../../std/zip.slime");
+/// Layer 2 streaming Apache Arrow IPC framing reader and writer.
+pub const ARROW_SLIME: &str = include_str!("../../../std/arrow.slime");
+/// Layer 2 streaming Apache Parquet binary reader and writer.
+pub const PARQUET_SLIME: &str = include_str!("../../../std/parquet.slime");
 
 /// All bundled Slime standard library modules in canonical order.
 pub const ALL_MODULES: &[StdModule] = &[
@@ -484,6 +506,94 @@ pub const ALL_MODULES: &[StdModule] = &[
         edition: Edition::V04,
         source: COMPRESS_SLIME,
         source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/compress.no_tests.slime")),
+    },
+    StdModule {
+        name: "stream",
+        path: "std/stream.slime",
+        layer: StdLayer::Freestanding,
+        edition: Edition::V04,
+        source: STREAM_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/stream.no_tests.slime")),
+    },
+    StdModule {
+        name: "io_stream",
+        path: "std/io_stream.slime",
+        layer: StdLayer::Network,
+        edition: Edition::V05,
+        source: IO_STREAM_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/io_stream.no_tests.slime")),
+    },
+    StdModule {
+        name: "toml",
+        path: "std/toml.slime",
+        layer: StdLayer::Collections,
+        edition: Edition::V04,
+        source: TOML_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/toml.no_tests.slime")),
+    },
+    StdModule {
+        name: "yaml",
+        path: "std/yaml.slime",
+        layer: StdLayer::Collections,
+        edition: Edition::V04,
+        source: YAML_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/yaml.no_tests.slime")),
+    },
+    StdModule {
+        name: "xml",
+        path: "std/xml.slime",
+        layer: StdLayer::Collections,
+        edition: Edition::V04,
+        source: XML_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/xml.no_tests.slime")),
+    },
+    StdModule {
+        name: "msgpack",
+        path: "std/msgpack.slime",
+        layer: StdLayer::TextData,
+        edition: Edition::V04,
+        source: MSGPACK_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/msgpack.no_tests.slime")),
+    },
+    StdModule {
+        name: "protobuf",
+        path: "std/protobuf.slime",
+        layer: StdLayer::TextData,
+        edition: Edition::V04,
+        source: PROTOBUF_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/protobuf.no_tests.slime")),
+    },
+    StdModule {
+        name: "tar",
+        path: "std/tar.slime",
+        layer: StdLayer::TextData,
+        edition: Edition::V04,
+        source: TAR_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/tar.no_tests.slime")),
+    },
+    StdModule {
+        name: "zip",
+        path: "std/zip.slime",
+        layer: StdLayer::Collections,
+        edition: Edition::V04,
+        source: ZIP_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/zip.no_tests.slime")),
+    },
+    StdModule {
+        name: "arrow",
+        path: "std/arrow.slime",
+        layer: StdLayer::Collections,
+        edition: Edition::V04,
+        source: ARROW_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/arrow.no_tests.slime")),
+    },
+    StdModule {
+        name: "parquet",
+        path: "std/parquet.slime",
+        layer: StdLayer::Collections,
+        edition: Edition::V04,
+        source: PARQUET_SLIME,
+        source_no_tests: include_str!(concat!(env!("OUT_DIR"), "/parquet.no_tests.slime")),
     },
 ];
 

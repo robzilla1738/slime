@@ -1,0 +1,344 @@
+//! Layer 1 (Freestanding, `@no_alloc`) streaming reader/writer contracts over
+//! byte slices, fixed output buffers, and bounded in-memory byte ring channels.
+//! Zero filesystem, OS, socket, scheduler, GUI, or allocator dependencies.
+
+/// Common error category for freestanding byte streams.
+@copy
+pub enum StreamIoError {
+    Eof,
+    WouldBlock,
+    BufferFull,
+    InvalidInput,
+    LimitExceeded,
+    Closed,
+}
+
+/// Half-open byte range `[start..end]` referencing an external buffer without copying.
+@copy
+pub struct ByteSpan {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl ByteSpan {
+    @no_alloc
+    pub fn len(self) -> usize {
+        self.end.saturating_sub(self.start)
+    }
+
+    @no_alloc
+    pub fn is_empty(self) -> bool {
+        self.start >= self.end
+    }
+
+    @no_alloc
+    pub fn borrow(self, src: [u8]) -> Result<[u8], StreamIoError> from src {
+        if self.start > self.end || self.end > src.len() {
+            return Err(.InvalidInput)
+        }
+        Ok(src[self.start..self.end])
+    }
+}
+
+/// Pull-based byte reader interface over caller-owned destination buffers.
+pub trait ByteReader {
+    @no_alloc
+    fn read_bytes(mut self, mut dst: [u8]) -> Result<usize, StreamIoError>
+}
+
+/// Push-based byte writer interface with explicit flush.
+pub trait ByteWriter {
+    @no_alloc
+    fn write_bytes(mut self, src: [u8]) -> Result<usize, StreamIoError>
+    @no_alloc
+    fn flush(mut self) -> Result<(), StreamIoError>
+}
+
+/// Zero-copy cursor over an immutable `[u8]` slice `[start..end]`.
+@copy
+pub struct SliceReader {
+    pub pos: usize,
+    pub end: usize,
+}
+
+impl SliceReader {
+    @no_alloc
+    pub fn new(start: usize, end: usize) -> SliceReader {
+        let lim = if end < start { start } else { end }
+        SliceReader { pos: start, end: lim }
+    }
+
+    @no_alloc
+    pub fn of(src: [u8]) -> SliceReader {
+        SliceReader { pos: 0usize, end: src.len() }
+    }
+
+    @no_alloc
+    pub fn remaining(self) -> usize {
+        self.end.saturating_sub(self.pos)
+    }
+
+    @no_alloc
+    pub fn offset(self) -> usize {
+        self.pos
+    }
+
+    /// Borrow up to `n` bytes directly from `src` with zero copy.
+    @no_alloc
+    pub fn read_borrowed(mut self, src: [u8], n: usize) -> Result<[u8], StreamIoError> from src {
+        let lim = if self.end > src.len() { src.len() } else { self.end }
+        if self.pos >= lim {
+            return Ok(src[lim..lim])
+        }
+        let avail = lim - self.pos
+        let take = if n < avail { n } else { avail }
+        let start = self.pos
+        self.pos = start + take
+        Ok(src[start..self.pos])
+    }
+
+    /// Return a half-open span covering the next `n` bytes, or `Eof` if fewer remain.
+    @no_alloc
+    pub fn read_exact_span(mut self, src: [u8], n: usize) -> Result<ByteSpan, StreamIoError> {
+        let lim = if self.end > src.len() { src.len() } else { self.end }
+        if lim.saturating_sub(self.pos) < n {
+            return Err(.Eof)
+        }
+        let start = self.pos
+        self.pos = start + n
+        Ok(ByteSpan { start, end: self.pos })
+    }
+
+    /// Copy up to `dst.len()` bytes from `src` into `dst`. Returns `0` at EOF.
+    @no_alloc
+    pub fn read_into(mut self, src: [u8], mut dst: [u8]) -> Result<usize, StreamIoError> {
+        let lim = if self.end > src.len() { src.len() } else { self.end }
+        if self.pos >= lim || dst.len() == 0usize {
+            return Ok(0usize)
+        }
+        let avail = lim - self.pos
+        let take = if dst.len() < avail { dst.len() } else { avail }
+        for i in 0usize..take {
+            dst[i] = src[self.pos + i]
+        }
+        self.pos += take
+        Ok(take)
+    }
+
+    /// Copy exactly `dst.len()` bytes from `src`, or return `Eof` without partial advance.
+    @no_alloc
+    pub fn read_exact_into(mut self, src: [u8], mut dst: [u8]) -> Result<(), StreamIoError> {
+        let lim = if self.end > src.len() { src.len() } else { self.end }
+        if lim.saturating_sub(self.pos) < dst.len() {
+            return Err(.Eof)
+        }
+        for i in 0usize..dst.len() {
+            dst[i] = src[self.pos + i]
+        }
+        self.pos += dst.len()
+        Ok(())
+    }
+}
+
+/// Fixed-capacity writer into a caller-owned `mut [u8]` slice.
+@copy
+pub struct SliceWriter {
+    pub pos: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+impl SliceWriter {
+    @no_alloc
+    pub fn new(start: usize, end: usize) -> SliceWriter {
+        let lim = if end < start { start } else { end }
+        SliceWriter { pos: start, start, end: lim }
+    }
+
+    @no_alloc
+    pub fn of(dst: [u8]) -> SliceWriter {
+        SliceWriter { pos: 0usize, start: 0usize, end: dst.len() }
+    }
+
+    @no_alloc
+    pub fn written(self) -> usize {
+        self.pos.saturating_sub(self.start)
+    }
+
+    @no_alloc
+    pub fn remaining(self) -> usize {
+        self.end.saturating_sub(self.pos)
+    }
+
+    @no_alloc
+    pub fn write_byte(mut self, mut dst: [u8], b: u8) -> Result<(), StreamIoError> {
+        let lim = if self.end > dst.len() { dst.len() } else { self.end }
+        if self.pos >= lim {
+            return Err(.BufferFull)
+        }
+        dst[self.pos] = b
+        self.pos += 1usize
+        Ok(())
+    }
+
+    @no_alloc
+    pub fn write_all(mut self, mut dst: [u8], src: [u8]) -> Result<usize, StreamIoError> {
+        let lim = if self.end > dst.len() { dst.len() } else { self.end }
+        if lim.saturating_sub(self.pos) < src.len() {
+            return Err(.BufferFull)
+        }
+        for i in 0usize..src.len() {
+            dst[self.pos + i] = src[i]
+        }
+        self.pos += src.len()
+        Ok(src.len())
+    }
+
+    @no_alloc
+    pub fn written_span(self) -> ByteSpan {
+        ByteSpan { start: self.start, end: self.pos }
+    }
+}
+
+pub const RING_CHANNEL_MAX_CAP: usize = 4096usize
+
+/// Bounded, `@no_alloc` circular byte channel with explicit backpressure and EOF on close.
+@copy
+pub struct RingByteChannel {
+    buf: [u8; 4096],
+    cap: usize,
+    head: usize,
+    count: usize,
+    closed: bool,
+}
+
+impl RingByteChannel {
+    @no_alloc
+    pub fn new(capacity: usize) -> Result<RingByteChannel, StreamIoError> {
+        if capacity == 0usize || capacity > RING_CHANNEL_MAX_CAP {
+            return Err(.InvalidInput)
+        }
+        Ok(RingByteChannel {
+            buf: [0u8; 4096],
+            cap: capacity,
+            head: 0usize,
+            count: 0usize,
+            closed: false,
+        })
+    }
+
+    @no_alloc
+    pub fn len(self) -> usize {
+        self.count
+    }
+
+    @no_alloc
+    pub fn available(self) -> usize {
+        self.cap.saturating_sub(self.count)
+    }
+
+    @no_alloc
+    pub fn is_closed(self) -> bool {
+        self.closed
+    }
+
+    @no_alloc
+    pub fn close(mut self) {
+        self.closed = true
+    }
+
+    /// Push as many bytes as fit without blocking. Fails with `Closed` once closed
+    /// or `WouldBlock` when completely full and `src` is non-empty.
+    @no_alloc
+    pub fn try_send(mut self, src: [u8]) -> Result<usize, StreamIoError> {
+        if self.closed {
+            return Err(.Closed)
+        }
+        if src.len() == 0usize {
+            return Ok(0usize)
+        }
+        let avail = self.cap - self.count
+        if avail == 0usize {
+            return Err(.WouldBlock)
+        }
+        let take = if src.len() < avail { src.len() } else { avail }
+        for i in 0usize..take {
+            let idx = (self.head + self.count + i) % self.cap
+            self.buf[idx] = src[i]
+        }
+        self.count += take
+        Ok(take)
+    }
+
+    /// Pop up to `dst.len()` bytes. Returns `0` only when closed and drained,
+    /// and `WouldBlock` when open and temporarily empty.
+    @no_alloc
+    pub fn try_recv(mut self, mut dst: [u8]) -> Result<usize, StreamIoError> {
+        if dst.len() == 0usize {
+            return Ok(0usize)
+        }
+        if self.count == 0usize {
+            if self.closed {
+                return Ok(0usize)
+            }
+            return Err(.WouldBlock)
+        }
+        let take = if dst.len() < self.count { dst.len() } else { self.count }
+        for i in 0usize..take {
+            let idx = (self.head + i) % self.cap
+            dst[i] = self.buf[idx]
+        }
+        self.head = (self.head + take) % self.cap
+        self.count -= take
+        Ok(take)
+    }
+}
+
+test "slice reader and writer support zero-copy borrow and exact bounds" {
+    let src = [10u8, 20u8, 30u8, 40u8, 50u8]
+    let mut r = SliceReader.of(src)
+    let Ok(part) = r.read_borrowed(src, 3usize) else { assert false; return }
+    assert part.len() == 3usize && part[0] == 10u8 && part[2] == 30u8
+    assert r.remaining() == 2usize
+    let mut exact = [0u8; 3]
+    match r.read_exact_into(src, mut exact) {
+        Err(.Eof) => {},
+        _ => { assert false },
+    }
+    assert r.remaining() == 2usize
+    let mut dst = [0u8; 4]
+    let mut w = SliceWriter.of(dst)
+    let Ok(n) = w.write_all(mut dst, part) else { assert false; return }
+    assert n == 3usize && w.remaining() == 1usize
+    match w.write_all(mut dst, [1u8, 2u8]) {
+        Err(.BufferFull) => {},
+        _ => { assert false },
+    }
+}
+
+test "ring byte channel enforces capacity, wraparound, and closed EOF" {
+    let Ok(mut ch) = RingByteChannel.new(4usize) else { assert false; return }
+    let Ok(s1) = ch.try_send([1u8, 2u8, 3u8]) else { assert false; return }
+    assert s1 == 3usize && ch.available() == 1usize
+    let Ok(s2) = ch.try_send([4u8, 5u8]) else { assert false; return }
+    assert s2 == 1usize
+    match ch.try_send([9u8]) {
+        Err(.WouldBlock) => {},
+        _ => { assert false },
+    }
+    let mut out = [0u8; 2]
+    let Ok(r1) = ch.try_recv(mut out) else { assert false; return }
+    assert r1 == 2usize && out[0] == 1u8 && out[1] == 2u8
+    let Ok(s3) = ch.try_send([6u8, 7u8]) else { assert false; return }
+    assert s3 == 2usize
+    ch.close()
+    match ch.try_send([8u8]) {
+        Err(.Closed) => {},
+        _ => { assert false },
+    }
+    let mut rest = [0u8; 8]
+    let Ok(r2) = ch.try_recv(mut rest) else { assert false; return }
+    assert r2 == 4usize && rest[0] == 3u8 && rest[1] == 4u8 && rest[2] == 6u8 && rest[3] == 7u8
+    let Ok(eof) = ch.try_recv(mut rest) else { assert false; return }
+    assert eof == 0usize
+}

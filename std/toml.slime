@@ -1,0 +1,564 @@
+//! Layer 2 (Collections) streaming TOML 1.0 parser, writer, and `T.fields`
+//! struct codec (`L10`). Supports comments, `[table]` / `[[array]]` headers,
+//! basic/literal/multiline strings, ints/floats/bools, inline arrays/tables,
+//! duplicate-key rejection, explicit limits, and exact `(byte_offset, line, column)`.
+
+@copy
+pub struct TomlLimits {
+    pub max_bytes: usize,
+    pub max_depth: usize,
+    pub max_entries: usize,
+}
+
+impl TomlLimits {
+    pub fn strict_default() -> TomlLimits {
+        TomlLimits { max_bytes: 1048576usize, max_depth: 32usize, max_entries: 16384usize }
+    }
+}
+
+@copy
+pub enum TomlErrorKind {
+    Syntax,
+    DuplicateKey,
+    InvalidString,
+    InvalidEscape,
+    InvalidNumber,
+    Unterminated,
+    LimitExceeded,
+    DepthExceeded,
+    TypeMismatch,
+    UnsupportedField,
+}
+
+@copy
+pub struct TomlError {
+    pub byte_offset: usize,
+    pub line: usize,
+    pub column: usize,
+    pub kind: TomlErrorKind,
+}
+
+pub enum TomlValue {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Array(Vec<TomlValue>),
+    InlineTable(Vec<TomlEntry>),
+}
+
+pub struct TomlEntry {
+    pub key: String,
+    pub value: TomlValue,
+}
+
+fn toml_err(src: str, offset: usize, kind: TomlErrorKind) -> TomlError {
+    let b = src.as_bytes()
+    let lim = if offset < b.len() { offset } else { b.len() }
+    let mut line = 1usize
+    let mut col = 1usize
+    for i in 0usize..lim {
+        if b[i] == 10u8 { line += 1usize; col = 1usize } else { col += 1usize }
+    }
+    TomlError { byte_offset: lim, line, column: col, kind }
+}
+
+fn is_bare_key_byte(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8
+}
+
+fn is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8
+}
+
+fn hex_nibble(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
+    if c >= 65u8 && c <= 70u8 { return (c - 55u8).to_i32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 87u8).to_i32() }
+    -1i32
+}
+
+fn parse_hex_cp(b: [u8], pos: usize, digits: usize, src: str) -> Result<u32, TomlError> {
+    if b.len().saturating_sub(pos) < digits { return Err(toml_err(src, pos, .InvalidEscape)) }
+    let mut cp = 0u32
+    for i in 0usize..digits {
+        let d = hex_nibble(b[pos + i])
+        if d < 0i32 { return Err(toml_err(src, pos + i, .InvalidEscape)) }
+        cp = (cp << 4u32) | d.to_u32()
+    }
+    if cp > 0x10ffffu32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) {
+        return Err(toml_err(src, pos, .InvalidEscape))
+    }
+    Ok(cp)
+}
+
+fn parse_basic_string(src: str, start: usize) -> Result<(String, usize), TomlError> {
+    let b = src.as_bytes()
+    let n = b.len()
+    let multiline = n.saturating_sub(start) >= 3usize && b[start + 1usize] == 34u8 && b[start + 2usize] == 34u8
+    let mut i = if multiline { start + 3usize } else { start + 1usize }
+    if multiline && i < n {
+        if b[i] == 10u8 { i += 1usize }
+        else if b[i] == 13u8 && i + 1usize < n && b[i + 1usize] == 10u8 { i += 2usize }
+    }
+    let mut out = String.new()
+    while i < n {
+        let c = b[i]
+        if multiline {
+            if n - i >= 3usize && c == 34u8 && b[i + 1usize] == 34u8 && b[i + 2usize] == 34u8 {
+                return Ok((out, i + 3usize))
+            }
+        } else if c == 34u8 {
+            return Ok((out, i + 1usize))
+        } else if c == 10u8 || c == 13u8 {
+            return Err(toml_err(src, i, .Unterminated))
+        }
+        if c == 92u8 {
+            i += 1usize
+            if i >= n { return Err(toml_err(src, i, .Unterminated)) }
+            let e = b[i]
+            i += 1usize
+            if e == 98u8 { out.push_str("\x08") }
+            else if e == 116u8 { out.push_str("\t") }
+            else if e == 110u8 { out.push_str("\n") }
+            else if e == 102u8 { out.push_str("\x0c") }
+            else if e == 114u8 { out.push_str("\r") }
+            else if e == 34u8 { out.push_str("\"") }
+            else if e == 92u8 { out.push_str("\\") }
+            else if e == 117u8 {
+                let cp = parse_hex_cp(b, i, 4usize, src)?
+                if !out.push_scalar(cp) { return Err(toml_err(src, i, .InvalidEscape)) }
+                i += 4usize
+            } else if e == 85u8 {
+                let cp = parse_hex_cp(b, i, 8usize, src)?
+                if !out.push_scalar(cp) { return Err(toml_err(src, i, .InvalidEscape)) }
+                i += 8usize
+            } else if multiline && (e == 10u8 || e == 13u8 || is_ws(e)) {
+                while i < n && (is_ws(b[i]) || b[i] == 10u8 || b[i] == 13u8) { i += 1usize }
+            } else {
+                return Err(toml_err(src, i - 1usize, .InvalidEscape))
+            }
+        } else if c < 32u8 && c != 9u8 && !(multiline && (c == 10u8 || c == 13u8)) {
+            return Err(toml_err(src, i, .InvalidString))
+        } else {
+            let mut end = i + 1usize
+            while end < n && (b[end] & 0xc0u8) == 0x80u8 { end += 1usize }
+            out.push_str(src[i..end])
+            i = end
+        }
+    }
+    Err(toml_err(src, start, .Unterminated))
+}
+
+fn parse_literal_string(src: str, start: usize) -> Result<(String, usize), TomlError> {
+    let b = src.as_bytes()
+    let n = b.len()
+    let multiline = n.saturating_sub(start) >= 3usize && b[start + 1usize] == 39u8 && b[start + 2usize] == 39u8
+    let mut i = if multiline { start + 3usize } else { start + 1usize }
+    if multiline && i < n {
+        if b[i] == 10u8 { i += 1usize }
+        else if b[i] == 13u8 && i + 1usize < n && b[i + 1usize] == 10u8 { i += 2usize }
+    }
+    let body_start = i
+    while i < n {
+        let c = b[i]
+        if multiline {
+            if n - i >= 3usize && c == 39u8 && b[i + 1usize] == 39u8 && b[i + 2usize] == 39u8 {
+                return Ok((String.from(src[body_start..i]), i + 3usize))
+            }
+        } else if c == 39u8 {
+            return Ok((String.from(src[body_start..i]), i + 1usize))
+        } else if c == 10u8 || c == 13u8 {
+            return Err(toml_err(src, i, .Unterminated))
+        }
+        i += 1usize
+    }
+    Err(toml_err(src, start, .Unterminated))
+}
+
+fn parse_key_part(src: str, start: usize) -> Result<(String, usize), TomlError> {
+    let b = src.as_bytes()
+    if start >= b.len() { return Err(toml_err(src, start, .Syntax)) }
+    if b[start] == 34u8 { return parse_basic_string(src, start) }
+    if b[start] == 39u8 { return parse_literal_string(src, start) }
+    let mut i = start
+    while i < b.len() && is_bare_key_byte(b[i]) { i += 1usize }
+    if i == start { return Err(toml_err(src, start, .Syntax)) }
+    Ok((String.from(src[start..i]), i))
+}
+
+fn push_utf8_scalar(mut out: String, src: str, i: usize) -> usize {
+    let b = src.as_bytes()
+    let n = b.len()
+    let mut end = i + 1usize
+    while end < n && (b[end] & 0xc0u8) == 0x80u8 { end += 1usize }
+    out.push_str(src[i..end])
+    end
+}
+
+fn push_toml_hex_byte(mut out: String, v: u8) {
+    let hex = "0123456789abcdef"
+    let hi = (v >> 4u32).to_usize()
+    let lo = (v & 0x0fu8).to_usize()
+    out.push_str("\\u00")
+    out.push_str(hex[hi..(hi + 1usize)])
+    out.push_str(hex[lo..(lo + 1usize)])
+}
+
+fn is_ascii_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+fn parse_toml_number_or_bool(src: str, start: usize, end: usize) -> Result<TomlValue, TomlError> {
+    let tok = src[start..end]
+    if tok == "true" { return Ok(.Bool(true)) }
+    if tok == "false" { return Ok(.Bool(false)) }
+    if tok.len() == 0usize { return Err(toml_err(src, start, .Syntax)) }
+    let tb = tok.as_bytes()
+    if tb.len() >= 2usize && tb[0] == 48u8 && (tb[1] == 120u8 || tb[1] == 111u8 || tb[1] == 98u8) {
+        let base: u64 = if tb[1] == 120u8 { 16u64 } else if tb[1] == 111u8 { 8u64 } else { 2u64 }
+        if tb.len() == 2usize { return Err(toml_err(src, start, .InvalidNumber)) }
+        let mut val = 0u64
+        let mut prev_us = true
+        let mut i = 2usize
+        while i < tb.len() {
+            let c = tb[i]
+            if c == 95u8 {
+                if prev_us || i + 1usize == tb.len() { return Err(toml_err(src, start + i, .InvalidNumber)) }
+                prev_us = true
+                i += 1usize
+                continue
+            }
+            let d = if base == 16u64 { hex_nibble(c) }
+                else if base == 8u64 && c >= 48u8 && c <= 55u8 { (c - 48u8).to_i32() }
+                else if base == 2u64 && (c == 48u8 || c == 49u8) { (c - 48u8).to_i32() }
+                else { -1i32 }
+            if d < 0i32 { return Err(toml_err(src, start + i, .InvalidNumber)) }
+            let du = d.to_u64()
+            if val > (9223372036854775807u64.saturating_sub(du)) / base {
+                return Err(toml_err(src, start + i, .InvalidNumber))
+            }
+            val = val * base + du
+            prev_us = false
+            i += 1usize
+        }
+        return Ok(.Int(val.to_i64()))
+    }
+    let mut clean = String.new()
+    let mut is_float = false
+    let mut prev_us = false
+    let mut i = 0usize
+    while i < tb.len() {
+        let c = tb[i]
+        if c == 95u8 {
+            if i == 0usize || prev_us || i + 1usize == tb.len() ||
+               !is_ascii_digit(tb[i - 1usize]) || !is_ascii_digit(tb[i + 1usize]) {
+                return Err(toml_err(src, start + i, .InvalidNumber))
+            }
+            prev_us = true
+            i += 1usize
+            continue
+        }
+        prev_us = false
+        if c == 46u8 || c == 101u8 || c == 69u8 { is_float = true }
+        i = push_utf8_scalar(mut clean, tok, i)
+    }
+    if is_float {
+        let Ok(fv) = clean.as_str().parse.<f64>() else {
+            return Err(toml_err(src, start, .InvalidNumber))
+        }
+        return Ok(.Float(fv))
+    }
+    let Ok(iv) = clean.as_str().parse.<i64>() else {
+        return Err(toml_err(src, start, .InvalidNumber))
+    }
+    Ok(.Int(iv))
+}
+
+fn parse_toml_value(src: str, start: usize, depth: usize, limits: TomlLimits, mut entry_count: usize) -> Result<(TomlValue, usize), TomlError> {
+    if depth > limits.max_depth { return Err(toml_err(src, start, .DepthExceeded)) }
+    let b = src.as_bytes()
+    let n = b.len()
+    let mut i = start
+    while i < n && is_ws(b[i]) { i += 1usize }
+    if i >= n { return Err(toml_err(src, i, .Syntax)) }
+    if b[i] == 34u8 {
+        let (s, next) = parse_basic_string(src, i)?
+        return Ok((.Str(s), next))
+    }
+    if b[i] == 39u8 {
+        let (s, next) = parse_literal_string(src, i)?
+        return Ok((.Str(s), next))
+    }
+    if b[i] == 123u8 {
+        i += 1usize
+        let mut fields: Vec<TomlEntry> = Vec.new()
+        let mut tseen: Map<String, bool> = Map.new()
+        while i < n && is_ws(b[i]) { i += 1usize }
+        if i < n && b[i] == 125u8 { return Ok((.InlineTable(fields), i + 1usize)) }
+        loop {
+            while i < n && is_ws(b[i]) { i += 1usize }
+            if i >= n { return Err(toml_err(src, start, .Unterminated)) }
+            let kstart = i
+            let mut key = String.new()
+            let mut ckey = String.new()
+            loop {
+                while i < n && is_ws(b[i]) { i += 1usize }
+                let (part, next) = parse_key_part(src, i)?
+                if key.len() > 0usize { key.push_str("."); ckey.push_str("\x1f") }
+                key.push_str(part.as_str())
+                ckey.push_str(part.as_str())
+                i = next
+                while i < n && is_ws(b[i]) { i += 1usize }
+                if i < n && b[i] == 46u8 { i += 1usize; continue }
+                break
+            }
+            if i >= n || b[i] != 61u8 { return Err(toml_err(src, i, .Syntax)) }
+            i += 1usize
+            if tseen.contains_key(ckey.as_str()) { return Err(toml_err(src, kstart, .DuplicateKey)) }
+            if entry_count >= limits.max_entries { return Err(toml_err(src, kstart, .LimitExceeded)) }
+            entry_count += 1usize
+            let (v, next) = parse_toml_value(src, i, depth + 1usize, limits, mut entry_count)?
+            i = next
+            tseen.insert(ckey, true)
+            fields.push(TomlEntry { key, value: v })
+            while i < n && is_ws(b[i]) { i += 1usize }
+            if i < n && b[i] == 44u8 {
+                i += 1usize
+                while i < n && is_ws(b[i]) { i += 1usize }
+                if i < n && b[i] == 125u8 { return Err(toml_err(src, i, .Syntax)) }
+                continue
+            }
+            if i < n && b[i] == 125u8 { return Ok((.InlineTable(fields), i + 1usize)) }
+            return Err(toml_err(src, i, .Syntax))
+        }
+    }
+    if b[i] == 91u8 {
+        i += 1usize
+        let mut items: Vec<TomlValue> = Vec.new()
+        loop {
+            while i < n && (is_ws(b[i]) || b[i] == 10u8 || b[i] == 13u8) { i += 1usize }
+            if i < n && b[i] == 35u8 {
+                while i < n && b[i] != 10u8 { i += 1usize }
+                continue
+            }
+            if i >= n { return Err(toml_err(src, start, .Unterminated)) }
+            if b[i] == 93u8 { return Ok((.Array(items), i + 1usize)) }
+            if entry_count >= limits.max_entries { return Err(toml_err(src, i, .LimitExceeded)) }
+            entry_count += 1usize
+            let (elem, next) = parse_toml_value(src, i, depth + 1usize, limits, mut entry_count)?
+            items.push(elem)
+            i = next
+            while i < n && (is_ws(b[i]) || b[i] == 10u8 || b[i] == 13u8) { i += 1usize }
+            if i < n && b[i] == 35u8 {
+                while i < n && b[i] != 10u8 { i += 1usize }
+                while i < n && (is_ws(b[i]) || b[i] == 10u8 || b[i] == 13u8) { i += 1usize }
+            }
+            if i < n && b[i] == 44u8 { i += 1usize; continue }
+            if i < n && b[i] == 93u8 { return Ok((.Array(items), i + 1usize)) }
+            return Err(toml_err(src, i, .Syntax))
+        }
+    }
+    let val_start = i
+    while i < n && !is_ws(b[i]) && b[i] != 10u8 && b[i] != 13u8 && b[i] != 35u8 && b[i] != 44u8 && b[i] != 93u8 && b[i] != 125u8 {
+        i += 1usize
+    }
+    let v = parse_toml_number_or_bool(src, val_start, i)?
+    Ok((v, i))
+}
+
+/// Parses a TOML 1.0 document into flattened dotted-key entries with duplicate rejection.
+pub fn parse_toml(src: str, limits: TomlLimits) -> Result<Vec<TomlEntry>, TomlError> {
+    if src.len() > limits.max_bytes { return Err(toml_err(src, 0usize, .LimitExceeded)) }
+    let b = src.as_bytes()
+    let n = b.len()
+    let mut entries: Vec<TomlEntry> = Vec.new()
+    let mut seen: Map<String, bool> = Map.new()
+    let mut seen_tables: Map<String, bool> = Map.new()
+    let mut arr_counts: Map<String, usize> = Map.new()
+    let mut section = String.new()
+    let mut canon_section = String.new()
+    let mut entry_count = 0usize
+    let mut i = 0usize
+    while i < n {
+        while i < n && (is_ws(b[i]) || b[i] == 10u8 || b[i] == 13u8) { i += 1usize }
+        if i >= n { break }
+        if b[i] == 35u8 {
+            while i < n && b[i] != 10u8 { i += 1usize }
+            continue
+        }
+        if b[i] == 91u8 {
+            let hdr_start = i
+            let is_arr = i + 1usize < n && b[i + 1usize] == 91u8
+            i += if is_arr { 2usize } else { 1usize }
+            let mut sec = String.new()
+            let mut csec = String.new()
+            loop {
+                while i < n && is_ws(b[i]) { i += 1usize }
+                let (part, next) = parse_key_part(src, i)?
+                if sec.len() > 0usize { sec.push_str("."); csec.push_str("\x1f") }
+                sec.push_str(part.as_str())
+                csec.push_str(part.as_str())
+                i = next
+                while i < n && is_ws(b[i]) { i += 1usize }
+                if i < n && b[i] == 46u8 { i += 1usize; continue }
+                break
+            }
+            if is_arr {
+                if n.saturating_sub(i) < 2usize || b[i] != 93u8 || b[i + 1usize] != 93u8 {
+                    return Err(toml_err(src, i, .Syntax))
+                }
+                i += 2usize
+            } else {
+                if i >= n || b[i] != 93u8 { return Err(toml_err(src, i, .Syntax)) }
+                i += 1usize
+            }
+            while i < n && is_ws(b[i]) { i += 1usize }
+            if i < n && b[i] == 35u8 { while i < n && b[i] != 10u8 { i += 1usize } }
+            if i < n && b[i] != 10u8 && b[i] != 13u8 { return Err(toml_err(src, i, .Syntax)) }
+            if is_arr {
+                if seen_tables.contains_key(csec.as_str()) || seen.contains_key(csec.as_str()) {
+                    return Err(toml_err(src, hdr_start, .DuplicateKey))
+                }
+                let next_idx = match arr_counts.get(csec.as_str()) {
+                    Some(c) => c + 1usize,
+                    None => 0usize,
+                }
+                let raw_csec = csec.as_str().to_string()
+                arr_counts.insert(raw_csec, next_idx)
+                csec.push_str("\x1e")
+                push_toml_u64(mut csec, next_idx.to_u64())
+            } else {
+                if seen_tables.contains_key(csec.as_str()) || arr_counts.contains_key(csec.as_str()) || seen.contains_key(csec.as_str()) {
+                    return Err(toml_err(src, hdr_start, .DuplicateKey))
+                }
+                seen_tables.insert(csec.as_str().to_string(), true)
+            }
+            section = sec
+            canon_section = csec
+            continue
+        }
+        let key_start = i
+        let mut full_key = String.new()
+        let mut canon_key = String.new()
+        if section.len() > 0usize {
+            full_key.push_str(section.as_str())
+            full_key.push_str(".")
+            canon_key.push_str(canon_section.as_str())
+            canon_key.push_str("\x1f")
+        }
+        loop {
+            while i < n && is_ws(b[i]) { i += 1usize }
+            let (part, next) = parse_key_part(src, i)?
+            full_key.push_str(part.as_str())
+            canon_key.push_str(part.as_str())
+            i = next
+            while i < n && is_ws(b[i]) { i += 1usize }
+            if i < n && b[i] == 46u8 {
+                full_key.push_str(".")
+                canon_key.push_str("\x1f")
+                i += 1usize
+                continue
+            }
+            break
+        }
+        if i >= n || b[i] != 61u8 { return Err(toml_err(src, i, .Syntax)) }
+        i += 1usize
+        if seen.contains_key(canon_key.as_str()) || seen_tables.contains_key(canon_key.as_str()) || arr_counts.contains_key(canon_key.as_str()) {
+            return Err(toml_err(src, key_start, .DuplicateKey))
+        }
+        if entry_count >= limits.max_entries {
+            return Err(toml_err(src, key_start, .LimitExceeded))
+        }
+        entry_count += 1usize
+        let (val, next) = parse_toml_value(src, i, 1usize, limits, mut entry_count)?
+        i = next
+        while i < n && is_ws(b[i]) { i += 1usize }
+        if i < n && b[i] == 35u8 { while i < n && b[i] != 10u8 { i += 1usize } }
+        if i < n && b[i] != 10u8 && b[i] != 13u8 { return Err(toml_err(src, i, .Syntax)) }
+        seen.insert(canon_key, true)
+        entries.push(TomlEntry { key: full_key, value: val })
+    }
+    Ok(entries)
+}
+
+fn push_toml_escaped(mut out: String, s: str) {
+    out.push_str("\"")
+    let b = s.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 { out.push_str("\\\""); i += 1usize }
+        else if c == 92u8 { out.push_str("\\\\"); i += 1usize }
+        else if c == 10u8 { out.push_str("\\n"); i += 1usize }
+        else if c == 13u8 { out.push_str("\\r"); i += 1usize }
+        else if c == 9u8 { out.push_str("\\t"); i += 1usize }
+        else if c == 8u8 { out.push_str("\\b"); i += 1usize }
+        else if c == 12u8 { out.push_str("\\f"); i += 1usize }
+        else if c < 32u8 || c == 127u8 { push_toml_hex_byte(mut out, c); i += 1usize }
+        else { i = push_utf8_scalar(mut out, s, i) }
+    }
+    out.push_str("\"")
+}
+
+fn push_toml_u64(mut out: String, v: u64) {
+    let digits = "0123456789"
+    let mut scale = 1u64
+    while scale <= v / 10u64 { scale *= 10u64 }
+    while scale > 0u64 {
+        let d = ((v / scale) % 10u64).to_usize()
+        out.push_str(digits[d..(d + 1usize)])
+        scale /= 10u64
+    }
+}
+
+fn push_toml_i64(mut out: String, v: i64) {
+    if v < 0i64 {
+        out.push_str("-")
+        push_toml_u64(mut out, 0i64.wrapping_sub(v.wrapping_add(1i64)).to_u64().wrapping_add(1u64))
+    } else {
+        push_toml_u64(mut out, v.to_u64())
+    }
+}
+
+/// Encodes a flat struct into TOML `key = value` lines using `comptime for f in T.fields`.
+pub fn toml_encode_struct<T>(val: T) -> Result<String, TomlErrorKind> {
+    let mut out = String.new()
+    comptime for f in T.fields {
+        out.push_str(f.name)
+        out.push_str(" = ")
+        if f.ty == "bool" {
+            out.push_str(if val.(f) { "true" } else { "false" })
+        } else if f.ty == "i32" || f.ty == "i64" || f.ty == "i16" || f.ty == "i8" {
+            push_toml_i64(mut out, val.(f).to_i64())
+        } else if f.ty == "u32" || f.ty == "u64" || f.ty == "u16" || f.ty == "u8" {
+            push_toml_u64(mut out, val.(f).to_u64())
+        } else if f.ty == "String" {
+            push_toml_escaped(mut out, val.(f).as_str())
+        } else {
+            return Err(.UnsupportedField)
+        }
+        out.push_str("\n")
+    }
+    Ok(out)
+}
+
+struct TomlCfg {
+    name: String,
+    port: u32,
+    tls: bool,
+}
+
+test "toml parses tables, arrays, escapes, rejects duplicates with line/col" {
+    let doc = "# comment\n[server]\nhost = \"localhost\"\nport = 8080\ntags = [\"a\", \"b\"]\n"
+    let Ok(entries) = parse_toml(doc, TomlLimits.strict_default()) else { assert false; return }
+    assert entries.len() == 3usize
+    assert entries[0].key == "server.host" && entries[1].key == "server.port"
+    let dup = "a = 1\na = 2\n"
+    match parse_toml(dup, TomlLimits.strict_default()) {
+        Err(e) => { assert e.kind == .DuplicateKey && e.line == 2usize && e.column == 1usize },
+        _ => { assert false },
+    }
+    let cfg = TomlCfg { name: String.from("api"), port: 443u32, tls: true }
+    let Ok(enc) = toml_encode_struct(cfg) else { assert false; return }
+    let Ok(dec) = parse_toml(enc.as_str(), TomlLimits.strict_default()) else { assert false; return }
+    assert dec.len() == 3usize
+}
