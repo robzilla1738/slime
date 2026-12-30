@@ -1073,7 +1073,12 @@ def observe(slime: str, program: str, backend: str, work: Path) -> tuple[str, st
         for item in fixtures.iterdir():
             if item.is_file():
                 shutil.copy2(item, work / item.name)
-    check = run_cmd([slime, "check", src], ROOT, env, 60)
+    check_args = [slime, "check", src]
+    if backend == "wasm":
+        check_args.extend(["--target", "web", "--release"])
+    elif backend in ("vm", "jit", "native"):
+        check_args.extend(["--target", backend])
+    check = run_cmd(check_args, ROOT, env, 60)
     if check.returncode != 0:
         code = find_code(check.stderr + "\n" + check.stdout)
         if not code:

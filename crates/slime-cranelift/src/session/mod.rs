@@ -517,7 +517,8 @@ impl LiveSession {
         let mut host = JitHostState::new_with_verify(Arc::clone(&module_arc), options.verify_memory)
             .map_err(CraneliftError::Compile)?;
 
-        let owner = new_jit_module_with_externs(isa.clone(), &module_arc)?;
+        let used_externs = collect_referenced_externs(&module_arc);
+        let owner = new_jit_module_with_externs(isa.clone(), &module_arc, &used_externs)?;
         #[cfg(any(unix, windows))]
         let (mut owner, extern_libs) = owner;
         #[cfg(not(any(unix, windows)))]
@@ -531,6 +532,19 @@ impl LiveSession {
         let mut cl_fids = Vec::with_capacity(func_count);
         let mut fn_interned: Vec<std::sync::Arc<[(Type, u32)]>> = Vec::with_capacity(func_count);
         for func in &module_arc.functions {
+            let unused_extern = func
+                .extern_c
+                .is_some_and(|eid| !used_externs.contains(&eid))
+                || matches!(
+                    &func.intrinsic,
+                    Some(slime_mir::MirIntrinsic::ExternCall { extern_id, .. })
+                        if !used_externs.contains(extern_id)
+                );
+            if unused_extern {
+                cl_fids.push(None);
+                fn_interned.push(std::sync::Arc::from([]));
+                continue;
+            }
             let mut used_types = Vec::new();
             let cl_fid = crate::lower::compile_body(
                 jit,
@@ -548,7 +562,7 @@ impl LiveSession {
                 options.verify_memory,
             )
             .map_err(CraneliftError::Compile)?;
-            cl_fids.push(cl_fid);
+            cl_fids.push(Some(cl_fid));
             fn_interned.push(crate::cache::normalize_interned_types(used_types));
         }
 
@@ -557,7 +571,7 @@ impl LiveSession {
 
         let dispatch = DispatchTable::new(func_count);
         for (i, cl_fid) in cl_fids.into_iter().enumerate() {
-            let code_ptr = jit.get_finalized_function(cl_fid);
+            let code_ptr = cl_fid.map_or(std::ptr::null(), |fid| jit.get_finalized_function(fid));
             dispatch.store(FuncId(i as u32), code_ptr);
         }
 
@@ -1524,6 +1538,20 @@ fn invoke_on_host(
         .functions
         .get(func_id.index())
         .ok_or_else(|| CraneliftError::FunctionNotFound(format!("{:?}", func_id)))?;
+    if epoch.dispatch.load(func_id) == 0 {
+        if let Some(eid) = func.extern_c {
+            if let Some(ext) = module.extern_fns.iter().find(|e| e.id == eid) {
+                return Err(CraneliftError::Compile(format!(
+                    "extern \"c\" symbol `{}` requires a shared library path for Cranelift JIT",
+                    ext.symbol
+                )));
+            }
+        }
+        return Err(CraneliftError::Compile(format!(
+            "function `{}` was not compiled for Cranelift JIT",
+            func.name
+        )));
+    }
     if args.len() != func.param_count {
         return Err(CraneliftError::Compile(format!(
             "function `{}` expects {} args, got {}",
@@ -1758,10 +1786,172 @@ pub(crate) fn build_host_isa(options: &JitOptions) -> Result<OwnedTargetIsa, Cra
         .map_err(|e| CraneliftError::Compile(format!("ISA finish failed: {}", e)))
 }
 
+fn collect_referenced_externs(module: &Module) -> std::collections::HashSet<slime_mir::ExternFnId> {
+    use slime_mir::{Operand, Rvalue, Statement, Terminator};
+    let mut referenced_fns = std::collections::HashSet::new();
+    let mut mark_fid = |fid: FuncId| {
+        referenced_fns.insert(fid);
+    };
+    let mark_op = |op: &Operand, mark: &mut dyn FnMut(FuncId)| {
+        if let Operand::FuncRef(fid) = op {
+            mark(*fid);
+        }
+    };
+    for &ep in &module.entry_points {
+        mark_fid(ep);
+    }
+    for vt in &module.vtables {
+        if let Some(d) = vt.drop_fn {
+            mark_fid(d);
+        }
+        for &m in &vt.methods {
+            mark_fid(m);
+        }
+    }
+    for f in &module.functions {
+        if let Some(intr) = &f.intrinsic {
+            match intr {
+                slime_mir::MirIntrinsic::SharedDrop { drop_fn: Some(fid), .. }
+                | slime_mir::MirIntrinsic::LockWith { callback: fid, .. } => mark_fid(*fid),
+                slime_mir::MirIntrinsic::TaskScopeRun { tasks, on_cancel } => {
+                    for &fid in tasks.iter().chain(on_cancel.iter()) {
+                        mark_fid(fid);
+                    }
+                }
+                slime_mir::MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
+                    mark_fid(*task_fn);
+                    if let Some(fid) = on_cancel {
+                        mark_fid(*fid);
+                    }
+                    if let Some(fid) = discard {
+                        mark_fid(*fid);
+                    }
+                }
+                slime_mir::MirIntrinsic::ParForReduce { map_leaf, merge, .. } => {
+                    mark_fid(*map_leaf);
+                    mark_fid(*merge);
+                }
+                _ => {}
+            }
+        }
+        for cleanups in f.call_cleanup.values() {
+            for &(_, fid) in cleanups {
+                mark_fid(fid);
+            }
+        }
+        for block in &f.blocks {
+            for stmt in &block.stmts {
+                match stmt {
+                    Statement::Assign { rvalue, .. } => match rvalue {
+                        Rvalue::Use(op)
+                        | Rvalue::TableInsert { value: op, .. }
+                        | Rvalue::TableTryInsert { value: op, .. }
+                        | Rvalue::ColumnsTryPush { value: op, .. }
+                        | Rvalue::TableNew { capacity: op, .. }
+                        | Rvalue::ColumnsNew { capacity: op, .. }
+                        | Rvalue::Alloc { count: op, .. }
+                        | Rvalue::UnaryOp { operand: op, .. }
+                        | Rvalue::Cast { operand: op, .. }
+                        | Rvalue::TableContains { handle: op, .. }
+                        | Rvalue::TableGet { handle: op, .. }
+                        | Rvalue::TableGetMut { handle: op, .. }
+                        | Rvalue::TableGetAt { dense_index: op, .. }
+                        | Rvalue::TableHandleAt { dense_index: op, .. }
+                        | Rvalue::ColumnsGetAt { index: op, .. } => mark_op(op, &mut mark_fid),
+                        Rvalue::BinaryOp { lhs, rhs, .. }
+                        | Rvalue::Subslice { start: lhs, end: rhs, .. } => {
+                            mark_op(lhs, &mut mark_fid);
+                            mark_op(rhs, &mut mark_fid);
+                        }
+                        Rvalue::Aggregate { operands, .. } => {
+                            for op in operands {
+                                mark_op(op, &mut mark_fid);
+                            }
+                        }
+                        _ => {}
+                    },
+                    Statement::WriteGlobal { value: op, .. }
+                    | Statement::TableReserve { additional: op, .. }
+                    | Statement::ColumnsReserve { additional: op, .. }
+                    | Statement::ColumnsPush { value: op, .. }
+                    | Statement::TableRemove { handle: op, .. }
+                    | Statement::TableSwapRemove { handle: op, .. }
+                    | Statement::Assert { cond: op, .. } => mark_op(op, &mut mark_fid),
+                    Statement::TableSet { handle, value, .. }
+                    | Statement::TableSetAt { dense_index: handle, value, .. }
+                    | Statement::ColumnsSetAt { index: handle, value, .. } => {
+                        mark_op(handle, &mut mark_fid);
+                        mark_op(value, &mut mark_fid);
+                    }
+                    Statement::TableRetainMut { callback, extra_args, .. }
+                    | Statement::TableForEachPairMut { callback, extra_args, .. }
+                    | Statement::ColumnsRetainMut { callback, extra_args, .. }
+                    | Statement::ColumnsWithAt { callback, extra_args, .. } => {
+                        mark_fid(*callback);
+                        for op in extra_args {
+                            mark_op(op, &mut mark_fid);
+                        }
+                    }
+                    Statement::TablePairMut { handle_a, handle_b, callback, extra_args, .. } => {
+                        mark_op(handle_a, &mut mark_fid);
+                        mark_op(handle_b, &mut mark_fid);
+                        mark_fid(*callback);
+                        for op in extra_args {
+                            mark_op(op, &mut mark_fid);
+                        }
+                    }
+                    Statement::CapabilityCall { args, .. } => {
+                        for op in args {
+                            mark_op(op, &mut mark_fid);
+                        }
+                    }
+                    Statement::Print { value: Some(op), .. } => mark_op(op, &mut mark_fid),
+                    Statement::ColumnsClear { .. }
+                    | Statement::ColumnsPop { .. }
+                    | Statement::ColumnsRemove { .. }
+                    | Statement::ColumnsSwapRemove { .. }
+                    | Statement::Swap { .. }
+                    | Statement::Print { value: None, .. }
+                    | Statement::Drop { .. }
+                    | Statement::StorageLive { .. }
+                    | Statement::StorageDead { .. }
+                    | Statement::Nop { .. } => {}
+                }
+            }
+            match &block.terminator {
+                Terminator::Call { callee, args, .. } => {
+                    mark_op(callee, &mut mark_fid);
+                    for op in args {
+                        mark_op(op, &mut mark_fid);
+                    }
+                }
+                Terminator::Branch { cond, .. } => mark_op(cond, &mut mark_fid),
+                Terminator::SwitchInt { discr, .. } => mark_op(discr, &mut mark_fid),
+                Terminator::Return { value, .. } => mark_op(value, &mut mark_fid),
+                Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
+            }
+        }
+    }
+    let mut used = std::collections::HashSet::new();
+    for f in &module.functions {
+        if !referenced_fns.contains(&f.id) {
+            continue;
+        }
+        if let Some(eid) = f.extern_c {
+            used.insert(eid);
+        }
+        if let Some(slime_mir::MirIntrinsic::ExternCall { extern_id, .. }) = &f.intrinsic {
+            used.insert(*extern_id);
+        }
+    }
+    used
+}
+
 #[cfg(any(unix, windows))]
 fn new_jit_module_with_externs(
     isa: OwnedTargetIsa,
     module: &Module,
+    used_externs: &std::collections::HashSet<slime_mir::ExternFnId>,
 ) -> Result<(OwnedJitModule, Vec<crate::trampoline::DynamicLib>), CraneliftError> {
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     builder.symbol_lookup_fn(Box::new(|symbol| {
@@ -1770,15 +1960,6 @@ fn new_jit_module_with_externs(
             .find(|(name, _)| *name == symbol)
             .map(|(_, ptr)| *ptr)
     }));
-    let mut used_externs = std::collections::HashSet::new();
-    for f in &module.functions {
-        if let Some(eid) = f.extern_c {
-            used_externs.insert(eid);
-        }
-        if let Some(slime_mir::MirIntrinsic::ExternCall { extern_id, .. }) = &f.intrinsic {
-            used_externs.insert(*extern_id);
-        }
-    }
     let mut libs: Vec<(String, crate::trampoline::DynamicLib)> = Vec::new();
     for ext in &module.extern_fns {
         if !used_externs.contains(&ext.id) {
@@ -1813,9 +1994,10 @@ fn new_jit_module_with_externs(
 #[cfg(not(any(unix, windows)))]
 fn new_jit_module_with_externs(
     isa: OwnedTargetIsa,
-    module: &Module,
+    _module: &Module,
+    used_externs: &std::collections::HashSet<slime_mir::ExternFnId>,
 ) -> Result<(OwnedJitModule, Vec<()>), CraneliftError> {
-    if !module.extern_fns.is_empty() {
+    if !used_externs.is_empty() {
         return Err(CraneliftError::Compile(
             "dynamic extern \"c\" loading in Cranelift JIT is not supported on this target".into(),
         ));

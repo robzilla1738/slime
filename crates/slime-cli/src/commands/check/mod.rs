@@ -18,6 +18,8 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--stdin"##], value: None, help: r##"Check on explicit stdin requests"## },
         OptionSpec { flags: &[r##"--json"##], value: None, help: r##"Emit RFC 8259 JSON diagnostics"## },
         OptionSpec { flags: &[r##"--grouped"##], value: None, help: r##"Group JSON diagnostics by shared cause"## },
+        OptionSpec { flags: &[r##"--target"##], value: Some(r##"native|web|vm|jit"##), help: r##"Check target backend operation support"## },
+        OptionSpec { flags: &[r##"--release"##], value: None, help: r##"Enforce release-profile restrictions"## },
     ],
     json: JsonSpec::Flag { flag: "--json", schema: "[] | diagnostics array | {ok,package,packages,diagnostics}" },
     agent: Some(AgentToolSpec {
@@ -126,11 +128,83 @@ fn pkg_snapshot_digest(pkg_dir: &Path) -> Option<String> {
     db.snapshot_digest(fid)
 }
 
-fn cmd_check_with_mode(file: &str, locked: bool, offline: bool, json: bool, grouped: bool) -> Result<i32, String> {
+fn resolve_check_backend(target: Option<&str>) -> Result<(TargetKind, slime_mir::BackendKind), String> {
+    match target {
+        None | Some("native") => Ok((TargetKind::Native, slime_mir::BackendKind::LlvmNative)),
+        Some("web" | "wasm" | "wasm32") => Ok((TargetKind::Web, slime_mir::BackendKind::LlvmWasm32)),
+        Some("vm") => Ok((TargetKind::Native, slime_mir::BackendKind::Vm)),
+        Some("jit") => Ok((TargetKind::Native, slime_mir::BackendKind::Cranelift)),
+        Some(other) => Err(format!("unknown target `{other}` (expected native|web|vm|jit)")),
+    }
+}
+
+fn mir_diags_to_diagnostics(diags: Vec<slime_mir::MirDiagnostic>) -> Vec<Diagnostic> {
+    diags
+        .into_iter()
+        .map(|d| {
+            let mut diag = Diagnostic::error(d.message).with_code(d.code);
+            if !d.span.is_synthetic() {
+                diag = diag.with_primary(
+                    slime_diagnostics::Span::new(
+                        FileId(d.span.file),
+                        d.span.start,
+                        d.span.end,
+                    ),
+                    "unsupported on selected target",
+                );
+            }
+            for note in d.notes {
+                diag = diag.with_note(note);
+            }
+            diag
+        })
+        .collect()
+}
+
+fn check_single_file_backend(
+    file: &str,
+    source: &str,
+    edition: slime_pkg::Edition,
+    backend: slime_mir::BackendKind,
+    profile: BuildProfile,
+) -> Vec<Diagnostic> {
+    let mut sources = SourceMap::new();
+    sources.add_file(file, source.to_owned());
+    let (hir, check) = match slime_lower::compile_source_with_edition(source, edition) {
+        Ok(pair) => pair,
+        Err(diags) => return diags,
+    };
+    let stem = module_stem(file);
+    let mir = match slime_lower::lower_to_mir_with_profile(&stem, &hir, &check, profile) {
+        Ok(m) => m,
+        Err(diags) => return diags,
+    };
+    let mir_profile = match profile {
+        BuildProfile::Dev => slime_mir::BuildProfile::Dev,
+        BuildProfile::Release => slime_mir::BuildProfile::Release,
+    };
+    match slime_mir::ops::check_backend_support(&mir, backend, mir_profile) {
+        Ok(()) => Vec::new(),
+        Err(diags) => mir_diags_to_diagnostics(diags),
+    }
+}
+
+fn cmd_check_with_mode(
+    file: &str,
+    locked: bool,
+    offline: bool,
+    json: bool,
+    grouped: bool,
+    target: Option<&str>,
+    release: bool,
+) -> Result<i32, String> {
+    let (target_kind, backend_kind) = resolve_check_backend(target)?;
+    let profile = if release { BuildProfile::Release } else { BuildProfile::Dev };
+    let check_backend = target.is_some() || release;
     if let Some(pkg_dir) = resolve_package_dir(file) {
         let opts = CompilePkgOptions {
-            target: TargetKind::Native,
-            profile: BuildProfile::Dev,
+            target: target_kind,
+            profile,
             locked,
             offline,
             ..Default::default()
@@ -139,6 +213,25 @@ fn cmd_check_with_mode(file: &str, locked: bool, offline: bool, json: bool, grou
         return match compile_package_with_sources(&pkg_dir, &opts, &mut sources) {
             Ok(pkg) => {
                 let mut check = PackageCheck::new(&pkg);
+                if check_backend {
+                    let mir_profile = match profile {
+                        BuildProfile::Dev => slime_mir::BuildProfile::Dev,
+                        BuildProfile::Release => slime_mir::BuildProfile::Release,
+                    };
+                    if let Err(diags) = slime_mir::ops::check_backend_support(&pkg.mir, backend_kind, mir_profile) {
+                        let mapped = mir_diags_to_diagnostics(diags);
+                        if json && grouped {
+                            let digest = pkg_snapshot_digest(&pkg_dir);
+                            let next = format!("slime fix {file} --plan --json");
+                            println!("{}", slime_diagnostics::render_diagnostics_grouped_json(&mapped, &sources, digest.as_deref(), Some(&next)));
+                        } else if json {
+                            println!("{}", render_mapped_diags(&sources, &mapped, true));
+                        } else {
+                            eprint!("{}", render_mapped_diags(&sources, &mapped, false));
+                        }
+                        return Ok(1);
+                    }
+                }
                 if !locked {
                     if let Some(warning) = stale_lockfile_warning(&pkg_dir, &pkg.lockfile, opts.target) {
                         check.diagnostics.push(warning);
@@ -183,8 +276,11 @@ fn cmd_check_with_mode(file: &str, locked: bool, offline: bool, json: bool, grou
     let edition = Manifest::source_edition(Path::new(file))?;
     if json && grouped {
         let mut db = SlimeDb::new();
-        let rep = db.set_file_with_edition(file, &source, TargetKind::Native, edition);
-        let diags = db.diagnostics(rep.file);
+        let rep = db.set_file_with_edition(file, &source, target_kind, edition);
+        let mut diags = db.diagnostics(rep.file);
+        if check_backend && !diags.iter().any(Diagnostic::is_error) {
+            diags.extend(check_single_file_backend(file, &source, edition, backend_kind, profile));
+        }
         let has_errors = diags
             .iter()
             .any(|d| d.severity == slime_diagnostics::Severity::Error);
@@ -208,7 +304,10 @@ fn cmd_check_with_mode(file: &str, locked: bool, offline: bool, json: bool, grou
         );
         return Ok(if has_errors { 1 } else { 0 });
     }
-    let diags = SlimeDb::check_once(file, &source, TargetKind::Native, edition);
+    let mut diags = SlimeDb::check_once(file, &source, target_kind, edition);
+    if check_backend && !diags.iter().any(Diagnostic::is_error) {
+        diags.extend(check_single_file_backend(file, &source, edition, backend_kind, profile));
+    }
     let has_errors = diags
         .iter()
         .any(|d| d.severity == slime_diagnostics::Severity::Error);
@@ -235,7 +334,17 @@ pub(crate) fn file_diagnostics(file: &str, source: &str, edition: slime_pkg::Edi
     (diags, db, report.file)
 }
 
-struct CheckArgs { watch: bool, stdin: bool, file: String, locked: bool, offline: bool, json: bool, grouped: bool }
+struct CheckArgs {
+    watch: bool,
+    stdin: bool,
+    file: String,
+    locked: bool,
+    offline: bool,
+    json: bool,
+    grouped: bool,
+    target: Option<String>,
+    release: bool,
+}
 
 fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
     let mut file = None;
@@ -245,14 +354,24 @@ fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
     let mut stdin = false;
     let mut json = false;
     let mut grouped = false;
-    for a in args {
-        match a.as_str() {
+    let mut target = None;
+    let mut release = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "--locked" => locked = true,
             "--offline" => offline = true,
             "--watch" => watch = true,
             "--stdin" => stdin = true,
             "--json" => json = true,
             "--grouped" => grouped = true,
+            "--release" => release = true,
+            "--target" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| "missing value after `--target`".to_owned())?;
+                let _ = resolve_check_backend(Some(val))?;
+                target = Some(val.clone());
+            }
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime check`")),
             pos => {
                 if file.is_some() {
@@ -261,13 +380,14 @@ fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
                 file = Some(pos.to_owned());
             }
         }
+        i += 1;
     }
     if stdin && !(watch && json) {
         return Err("slime check --stdin requires --watch and --json".to_owned());
     }
     Ok(CheckArgs {
         file: file.ok_or_else(|| "missing <file|pkg> for `slime check`".to_owned())?,
-        watch, stdin, locked, offline, json, grouped,
+        watch, stdin, locked, offline, json, grouped, target, release,
     })
 }
 
@@ -277,7 +397,15 @@ pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
         crate::test_watch::check(&parsed.file, parsed.locked, parsed.offline, parsed.json, parsed.stdin)
             .map_err(CliError::runtime)
     } else {
-        cmd_check_with_mode(&parsed.file, parsed.locked, parsed.offline, parsed.json, parsed.grouped)
-            .map_err(CliError::runtime)
+        cmd_check_with_mode(
+            &parsed.file,
+            parsed.locked,
+            parsed.offline,
+            parsed.json,
+            parsed.grouped,
+            parsed.target.as_deref(),
+            parsed.release,
+        )
+        .map_err(CliError::runtime)
     }
 }

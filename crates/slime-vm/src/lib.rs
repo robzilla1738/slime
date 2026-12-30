@@ -9,6 +9,7 @@ mod gpu;
 pub mod gpu_oracle;
 mod iter;
 mod numeric;
+mod ops;
 mod patterns;
 mod text;
 pub mod snapshot;

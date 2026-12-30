@@ -20,18 +20,6 @@ use crate::lower::imports::Helper;
 use crate::lower::*;
 
 impl<'a, 'f> FnLowerer<'a, 'f> {
-    fn emit_canon_nan(&mut self, val: ClValue, ty: &Type) -> ClValue {
-        let is_nan = self.builder.ins().fcmp(FloatCC::Unordered, val, val);
-        let nan = if *ty == Type::F32 {
-            let bits = self.builder.ins().iconst(types::I32, i64::from(slime_math::CANON_NAN_F32_BITS));
-            self.builder.ins().bitcast(types::F32, MemFlagsData::new(), bits)
-        } else {
-            let bits = self.builder.ins().iconst(types::I64, slime_math::CANON_NAN_F64_BITS as i64);
-            self.builder.ins().bitcast(types::F64, MemFlagsData::new(), bits)
-        };
-        self.builder.ins().select(is_nan, nan, val)
-    }
-
     pub(crate) fn eval_binop_into(
         &mut self,
         op: BinOp,
@@ -211,62 +199,13 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         r: ClValue,
         span: Span,
     ) -> Result<(ClValue, Type), String> {
+        if let Some(out) = self.eval_simple_scalar_binop(op, ty, l, r, span)? {
+            return Ok(out);
+        }
         let is_signed = ty.is_signed_int();
-        let is_float = ty.is_float();
         let cl_ty = scalar_cl_ty(ty);
 
         Ok(match op {
-            BinOp::CheckedAdd => {
-                let (res, ovf) = if is_signed {
-                    self.builder.ins().sadd_overflow(l, r)
-                } else {
-                    self.builder.ins().uadd_overflow(l, r)
-                };
-                let kind = match ty {
-                    Type::I32 => TrapOperandKind::AddI32,
-                    Type::I64 => TrapOperandKind::AddI64,
-                    Type::U32 => TrapOperandKind::AddU32,
-                    _ => TrapOperandKind::AddU64,
-                };
-                let l64 = self.value_as_u64(l, is_signed);
-                let r64 = self.value_as_u64(r, is_signed);
-                self.emit_trap_if_ops(ovf, TrapCode::IntegerOverflow, kind, l64, r64, span)?;
-                (res, ty.clone())
-            }
-            BinOp::CheckedSub => {
-                let (res, ovf) = if is_signed {
-                    self.builder.ins().ssub_overflow(l, r)
-                } else {
-                    self.builder.ins().usub_overflow(l, r)
-                };
-                let kind = match ty {
-                    Type::I32 => TrapOperandKind::SubI32,
-                    Type::I64 => TrapOperandKind::SubI64,
-                    Type::U32 => TrapOperandKind::SubU32,
-                    _ => TrapOperandKind::SubU64,
-                };
-                let l64 = self.value_as_u64(l, is_signed);
-                let r64 = self.value_as_u64(r, is_signed);
-                self.emit_trap_if_ops(ovf, TrapCode::IntegerOverflow, kind, l64, r64, span)?;
-                (res, ty.clone())
-            }
-            BinOp::CheckedMul => {
-                let (res, ovf) = if is_signed {
-                    self.builder.ins().smul_overflow(l, r)
-                } else {
-                    self.builder.ins().umul_overflow(l, r)
-                };
-                let kind = match ty {
-                    Type::I32 => TrapOperandKind::MulI32,
-                    Type::I64 => TrapOperandKind::MulI64,
-                    Type::U32 => TrapOperandKind::MulU32,
-                    _ => TrapOperandKind::MulU64,
-                };
-                let l64 = self.value_as_u64(l, is_signed);
-                let r64 = self.value_as_u64(r, is_signed);
-                self.emit_trap_if_ops(ovf, TrapCode::IntegerOverflow, kind, l64, r64, span)?;
-                (res, ty.clone())
-            }
             BinOp::CheckedDiv | BinOp::CheckedRem => {
                 let l64 = self.value_as_u64(l, is_signed);
                 let r64 = self.value_as_u64(r, is_signed);
@@ -309,35 +248,6 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 };
                 (res, ty.clone())
             }
-            BinOp::WrapAdd => (self.builder.ins().iadd(l, r), ty.clone()),
-            BinOp::WrapSub => (self.builder.ins().isub(l, r), ty.clone()),
-            BinOp::WrapMul => (self.builder.ins().imul(l, r), ty.clone()),
-            BinOp::SatAdd => {
-                if is_signed {
-                    let (res, ovf) = self.builder.ins().sadd_overflow(l, r);
-                    let (min_v, max_v) = signed_min_max(&mut self.builder, cl_ty);
-                    let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, l, 0);
-                    let sat = self.builder.ins().select(neg, min_v, max_v);
-                    (self.builder.ins().select(ovf, sat, res), ty.clone())
-                } else {
-                    let (res, ovf) = self.builder.ins().uadd_overflow(l, r);
-                    let max_v = self.builder.ins().iconst(cl_ty, -1);
-                    (self.builder.ins().select(ovf, max_v, res), ty.clone())
-                }
-            }
-            BinOp::SatSub => {
-                if is_signed {
-                    let (res, ovf) = self.builder.ins().ssub_overflow(l, r);
-                    let (min_v, max_v) = signed_min_max(&mut self.builder, cl_ty);
-                    let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, l, 0);
-                    let sat = self.builder.ins().select(neg, min_v, max_v);
-                    (self.builder.ins().select(ovf, sat, res), ty.clone())
-                } else {
-                    let (res, ovf) = self.builder.ins().usub_overflow(l, r);
-                    let zero_v = self.builder.ins().iconst(cl_ty, 0);
-                    (self.builder.ins().select(ovf, zero_v, res), ty.clone())
-                }
-            }
             BinOp::SatMul => {
                 if is_signed {
                     let (res, ovf) = self.builder.ins().smul_overflow(l, r);
@@ -352,9 +262,6 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     (self.builder.ins().select(ovf, max_v, res), ty.clone())
                 }
             }
-            BinOp::BitAnd | BinOp::And => (self.builder.ins().band(l, r), ty.clone()),
-            BinOp::BitOr | BinOp::Or => (self.builder.ins().bor(l, r), ty.clone()),
-            BinOp::BitXor => (self.builder.ins().bxor(l, r), ty.clone()),
             BinOp::Shl | BinOp::Shr => {
                 let width = ty.int_bit_width().ok_or("shift on non-int")?;
                 let oob = self
@@ -376,20 +283,6 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     _ => unreachable!(),
                 };
                 (res, ty.clone())
-            }
-            BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv => {
-                let res = match op {
-                    BinOp::FAdd => self.builder.ins().fadd(l, r),
-                    BinOp::FSub => self.builder.ins().fsub(l, r),
-                    BinOp::FMul => self.builder.ins().fmul(l, r),
-                    _ => self.builder.ins().fdiv(l, r),
-                };
-                (self.emit_canon_nan(res, ty), ty.clone())
-            }
-            BinOp::FRem => {
-                let fref = if *ty == Type::F32 { Helper::F32Fmod } else { Helper::F64Fmod };
-                let call = self.runtime_call(fref, &[l, r])?;
-                (self.builder.inst_results(call)[0], ty.clone())
             }
             BinOp::FMin | BinOp::FMax => {
                 // Cranelift preserves signed-zero ties but propagates NaNs.
@@ -423,46 +316,12 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 self.builder.switch_to_block(done);
                 (result, ty.clone())
             }
-            BinOp::FAtan2 => {
-                let fref = if *ty == Type::F32 { Helper::F32Atan2 } else { Helper::F64Atan2 };
-                let call = self.runtime_call(fref, &[l, r])?;
-                (self.builder.inst_results(call)[0], ty.clone())
-            }
-            BinOp::FPow => {
-                let fref = if *ty == Type::F32 {
-                    Helper::F32Pow
-                } else {
-                    Helper::F64Pow
-                };
-                let call = self.runtime_call(fref, &[l, r])?;
-                (self.builder.inst_results(call)[0], ty.clone())
-            }
-            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                let b = if is_float {
-                    let cc = match op {
-                        BinOp::Eq => FloatCC::Equal,
-                        BinOp::Ne => FloatCC::NotEqual,
-                        BinOp::Lt => FloatCC::LessThan,
-                        BinOp::Le => FloatCC::LessThanOrEqual,
-                        BinOp::Gt => FloatCC::GreaterThan,
-                        BinOp::Ge => FloatCC::GreaterThanOrEqual,
-                        _ => unreachable!(),
-                    };
+            BinOp::Eq | BinOp::Ne => {
+                let b = if ty.is_float() {
+                    let cc = if op == BinOp::Eq { FloatCC::Equal } else { FloatCC::NotEqual };
                     self.builder.ins().fcmp(cc, l, r)
                 } else {
-                    let cc = match (op, is_signed) {
-                        (BinOp::Eq, _) => IntCC::Equal,
-                        (BinOp::Ne, _) => IntCC::NotEqual,
-                        (BinOp::Lt, true) => IntCC::SignedLessThan,
-                        (BinOp::Lt, false) => IntCC::UnsignedLessThan,
-                        (BinOp::Le, true) => IntCC::SignedLessThanOrEqual,
-                        (BinOp::Le, false) => IntCC::UnsignedLessThanOrEqual,
-                        (BinOp::Gt, true) => IntCC::SignedGreaterThan,
-                        (BinOp::Gt, false) => IntCC::UnsignedGreaterThan,
-                        (BinOp::Ge, true) => IntCC::SignedGreaterThanOrEqual,
-                        (BinOp::Ge, false) => IntCC::UnsignedGreaterThanOrEqual,
-                        _ => unreachable!(),
-                    };
+                    let cc = if op == BinOp::Eq { IntCC::Equal } else { IntCC::NotEqual };
                     self.builder.ins().icmp(cc, l, r)
                 };
                 (b, Type::Bool)
@@ -524,67 +383,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             }
             _ => {
                 let (v, _) = self.eval_operand_scalar(operand, span)?;
-                let r = match op {
-                    UnOp::CheckedNeg => {
-                        let min_val = if ty == Type::I32 {
-                            i32::MIN as i64
-                        } else {
-                            i64::MIN
-                        };
-                        let is_min = self.builder.ins().icmp_imm_s(IntCC::Equal, v, min_val);
-                        let kind = if ty == Type::I32 {
-                            TrapOperandKind::NegOverflowI32
-                        } else {
-                            TrapOperandKind::NegOverflowI64
-                        };
-                        let v64 = self.value_as_u64(v, true);
-                        let z = self.builder.ins().iconst(types::I64, 0);
-                        self.emit_trap_if_ops(is_min, TrapCode::IntegerOverflow, kind, v64, z, span)?;
-                        self.builder.ins().ineg(v)
-                    }
-                    UnOp::WrapNeg => self.builder.ins().ineg(v),
-                    UnOp::FNeg => self.builder.ins().fneg(v),
-                    UnOp::FSqrt => {
-                        let res = self.builder.ins().sqrt(v);
-                        self.emit_canon_nan(res, &ty)
-                    }
-                    UnOp::FAbs => self.builder.ins().fabs(v),
-                    UnOp::FFloor => {
-                        let res = self.builder.ins().floor(v);
-                        self.emit_canon_nan(res, &ty)
-                    }
-                    UnOp::FCeil => {
-                        let res = self.builder.ins().ceil(v);
-                        self.emit_canon_nan(res, &ty)
-                    }
-                    UnOp::FExp | UnOp::FLog | UnOp::FLog2 | UnOp::FTan | UnOp::FSin | UnOp::FCos | UnOp::FRound => {
-                        let fref = match (op, &ty) {
-                            (UnOp::FExp, Type::F32) => Helper::F32Exp,
-                            (UnOp::FExp, Type::F64) => Helper::F64Exp,
-                            (UnOp::FLog, Type::F32) => Helper::F32Log,
-                            (UnOp::FLog2, Type::F32) => Helper::F32Log2,
-                            (UnOp::FLog, Type::F64) => Helper::F64Log,
-                            (UnOp::FLog2, Type::F64) => Helper::F64Log2,
-                            (UnOp::FTan, Type::F32) => Helper::F32Tan,
-                            (UnOp::FTan, Type::F64) => Helper::F64Tan,
-                            (UnOp::FRound, Type::F32) => Helper::F32Round,
-                            (UnOp::FRound, Type::F64) => Helper::F64Round,
-                            (UnOp::FSin, Type::F32) => Helper::F32Sin,
-                            (UnOp::FSin, Type::F64) => Helper::F64Sin,
-                            (UnOp::FCos, Type::F32) => Helper::F32Cos,
-                            (UnOp::FCos, Type::F64) => Helper::F64Cos,
-                            _ => unreachable!("verified float operand"),
-                        };
-                        let call = self.runtime_call(fref, &[v])?;
-                        self.builder.inst_results(call)[0]
-                    }
-                    UnOp::Not => self.builder.ins().bxor_imm_s(v, 1),
-                    UnOp::CountOnes => self.builder.ins().popcnt(v),
-                    UnOp::LeadingZeros => self.builder.ins().clz(v),
-                    UnOp::TrailingZeros => self.builder.ins().ctz(v),
-                    UnOp::BitNot => self.builder.ins().bnot(v),
-                    _ => unreachable!(),
-                };
+                let r = self
+                    .eval_simple_scalar_unop(op, &ty, v, span)?
+                    .ok_or_else(|| format!("unsupported scalar unop {:?}", op))?;
                 self.store_scalar(dst_addr, &ty, r)?;
                 Ok(())
             }
@@ -592,51 +393,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
     }
     pub(crate) fn eval_cast(&mut self, kind: CastKind, operand: &Operand, span: Span) -> Result<ClValue, String> {
         let (v, _) = self.eval_operand_scalar(operand, span)?;
+        if let Some(out) = self.eval_simple_cast(kind, v, span)? {
+            return Ok(out);
+        }
         Ok(match kind {
-            CastKind::I32ToI64 => self.builder.ins().sextend(types::I64, v),
-            CastKind::I64ToI32Checked => {
-                let too_lo = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, v, i32::MIN as i64);
-                let too_hi = self.builder.ins().icmp_imm_s(IntCC::SignedGreaterThan, v, i32::MAX as i64);
-                let bad = self.builder.ins().bor(too_lo, too_hi);
-                let z = self.builder.ins().iconst(types::I64, 0);
-                self.emit_trap_if_ops(bad, TrapCode::IntegerOverflow, TrapOperandKind::CastI64, v, z, span)?;
-                self.builder.ins().ireduce(types::I32, v)
-            }
-            CastKind::I64ToI32Trunc => self.builder.ins().ireduce(types::I32, v),
-            CastKind::U32ToU64 | CastKind::U32ToI64 => self.builder.ins().uextend(types::I64, v),
-            CastKind::U64ToU32Checked => {
-                let too_hi = self.builder.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, v, u32::MAX as i64);
-                let z = self.builder.ins().iconst(types::I64, 0);
-                self.emit_trap_if_ops(too_hi, TrapCode::IntegerOverflow, TrapOperandKind::CastU64, v, z, span)?;
-                self.builder.ins().ireduce(types::I32, v)
-            }
-            CastKind::I32ToU32Checked | CastKind::I64ToU64Checked | CastKind::U64ToI64Checked => {
-                let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, v, 0);
-                let kind = if kind == CastKind::U64ToI64Checked {
-                    TrapOperandKind::CastU64
-                } else {
-                    TrapOperandKind::CastI64
-                };
-                let v64 = self.value_as_u64(v, kind == TrapOperandKind::CastI64);
-                let z = self.builder.ins().iconst(types::I64, 0);
-                self.emit_trap_if_ops(neg, TrapCode::IntegerOverflow, kind, v64, z, span)?;
-                v
-            }
-            CastKind::U32ToI32Checked => {
-                let hi = self.builder.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, v, i32::MAX as i64);
-                let v64 = self.value_as_u64(v, false);
-                let z = self.builder.ins().iconst(types::I64, 0);
-                self.emit_trap_if_ops(hi, TrapCode::IntegerOverflow, TrapOperandKind::CastU64, v64, z, span)?;
-                v
-            }
-            CastKind::I32ToU32Wrap | CastKind::U32ToI32Wrap => v,
-            CastKind::I32ToF32 | CastKind::I64ToF32 => self.builder.ins().fcvt_from_sint(types::F32, v),
-            CastKind::I32ToF64 => self.builder.ins().fcvt_from_sint(types::F64, v),
-            CastKind::I64ToF64 => self.builder.ins().fcvt_from_sint(types::F64, v),
-            CastKind::U32ToF32 | CastKind::U64ToF32 => self.builder.ins().fcvt_from_uint(types::F32, v),
-            CastKind::U32ToF64 | CastKind::U64ToF64 => self.builder.ins().fcvt_from_uint(types::F64, v),
-            CastKind::F32ToF64 => self.builder.ins().fpromote(types::F64, v),
-            CastKind::F64ToF32 => self.builder.ins().fdemote(types::F32, v),
             CastKind::F32ToU32Checked | CastKind::F64ToU32Checked => {
                 let (lo, hi, ckind) = if kind == CastKind::F32ToU32Checked {
                     (self.builder.ins().f32const(0.0f32), self.builder.ins().f32const(4294967296.0f32), TrapOperandKind::CastF32)
@@ -676,13 +436,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 self.emit_trap_if_ops(bad, TrapCode::IntegerOverflow, TrapOperandKind::CastF64, v64, z, span)?;
                 self.builder.ins().fcvt_to_sint(types::I64, v)
             }
-            CastKind::I64ToU64Wrap | CastKind::U64ToI64Wrap => v,
-            CastKind::F32ToBits => self.builder.ins().bitcast(types::I32, MemFlagsData::new(), v),
-            CastKind::F64ToBits => self.builder.ins().bitcast(types::I64, MemFlagsData::new(), v),
-            CastKind::BitsToF32 => self.builder.ins().bitcast(types::F32, MemFlagsData::new(), v),
-            CastKind::BitsToF64 => self.builder.ins().bitcast(types::F64, MemFlagsData::new(), v),
-            CastKind::BoolToU32 => self.builder.ins().uextend(types::I32, v),
-            CastKind::U32ToBool => self.builder.ins().icmp_imm_s(IntCC::NotEqual, v, 0),
+            other => return Err(format!("unsupported complex cast {:?}", other)),
         })
     }
     pub(crate) fn emit_vec_sq_len(&mut self, addr: ClValue, len: usize) -> ClValue {
