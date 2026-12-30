@@ -14,6 +14,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/B02/README.md",
    "reviewer": "b02-reviewer"
   },
+  "B04": {
+   "at": "2026-12-30T08:48:15Z",
+   "author": "b04-builder",
+   "commit": "3f142c0ad4a583d44d44ce0e82b62df3e14185c3",
+   "evidence": "docs/v0.1.0/evidence/orders/B04/README.md",
+   "reviewer": "b04-reviewer"
+  },
   "C02": {
    "at": "2026-12-30T08:21:40Z",
    "author": "c02-builder",
@@ -559,40 +566,6 @@
   }
  },
  "review": {
-  "B04": {
-   "agent": "b04-builder",
-   "branch": "v0.1.0/work/B04-make-a-fast-development-engine",
-   "commit": "1237ab88ccea3f9fdf188e2237a83a24c1dabfee",
-   "evidence": "docs/v0.1.0/evidence/orders/B04/README.md",
-   "returned": "4 confirmed defects (incl. 3 blind-test stack-overread/type-confusion/panic failures): (1) ContentCodeCache embeds session-local type_intern IDs without storing/keying/populating host.type_pool on hits (cache.rs, tiered.rs:837-843/946-951, session/mod.rs:325-343/1244-1290) -> 16-byte stack overread & type confusion on TieredSession and LiveSession::new_with_cache hits, and Panic on identical fresh TieredSession; (2) tiered.rs:1135 run_jit_call_synced falsely increments stats.osr_entries when osr_threshold==0; (3) tiered.rs:476-494 hot_swap_function mutates module/dispatch/osr state before compile_batch? and compile_batch omits extern_fns guard; (4) tiered.rs:710-723/1127-1155/1270-1298 drop check_buf_canary and JIT_VERIFY_TRAP_CODE->VerifyFault checks. Plus minor RunBackend::Tiered (--jit-verify/extern_fns), snapshot_test trailing-newline diff, mutation_test baseline-pass, and cache.rs callee.intrinsic notes.",
-   "since": "2026-12-30T07:59:15Z",
-   "submitted": "2026-12-30T08:44:08Z",
-   "writes": [
-    "crates/slime-cli/src/cli.rs",
-    "crates/slime-cli/src/commands/run/mod.rs",
-    "crates/slime-cli/src/commands/shared.rs",
-    "crates/slime-cli/src/commands/test/mod.rs",
-    "crates/slime-cli/src/jit_tests.rs",
-    "crates/slime-cli/src/main.rs",
-    "crates/slime-cli/src/mutation_test.rs",
-    "crates/slime-cli/src/snapshot_test.rs",
-    "crates/slime-cli/src/test_plan.rs",
-    "crates/slime-cli/src/test_watch.rs",
-    "crates/slime-cranelift/src/cache.rs",
-    "crates/slime-cranelift/src/edit.rs",
-    "crates/slime-cranelift/src/lib.rs",
-    "crates/slime-cranelift/src/lower.rs",
-    "crates/slime-cranelift/src/session/calls.rs",
-    "crates/slime-cranelift/src/session/mod.rs",
-    "crates/slime-cranelift/src/session_image.rs",
-    "crates/slime-cranelift/src/tiered.rs",
-    "crates/slime-cranelift/src/trampoline/mod.rs",
-    "crates/slime-vm/src/lib.rs",
-    "crates/slime-vm/src/tiered_hook.rs",
-    "crates/slime-vm/src/vm.rs",
-    "docs/v0.1.0/evidence/orders/B04/README.md"
-   ]
-  },
   "T06": {
    "agent": "t06-builder",
    "branch": "v0.1.0/work/T06-unify-diagnostics-for-editors-and-agents",
