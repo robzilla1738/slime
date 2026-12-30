@@ -359,7 +359,7 @@ fn atomic_schema_migration_indexes_and_bounded_store_pool() {
             assert_eq!(row1, "open|std|1");
         }
     }
-    assert_eq!(store.table_schema("items").expect("schema"), Some(v2));
+    assert_eq!(store.table_schema("items").expect("schema"), Some(v2.clone()));
     assert_eq!(
         store.lookup_index("items", "by_status", b"paid").expect("idx paid"),
         vec![b"2".to_vec()]
@@ -397,4 +397,57 @@ fn atomic_schema_migration_indexes_and_bounded_store_pool() {
     ));
     drop(lease);
     waiter.join().expect("join waiter");
+
+    // Round 1 review regressions:
+    // 1. drop_index in same tx as create_index + put_indexed leaves no orphan index entries.
+    let mut store = pool.try_acquire().expect("reacquire after waiter");
+    {
+        let mut tx = store.begin_tx();
+        tx.create_index("orders", "sku").expect("create idx");
+        tx.put_indexed("orders", b"o1".to_vec(), b"v1".to_vec(), &[("sku", b"101")])
+            .expect("put_indexed");
+        tx.drop_index("orders", "sku").expect("drop_index same tx");
+        tx.commit().expect("commit drop_index");
+    }
+    store.verify_indexes().expect("no orphan entries after same-tx drop_index");
+
+    // 2. apply_migration omitting a registered index cleans up stale forward/reverse entries.
+    {
+        let mut tx = store.begin_tx();
+        tx.create_index("items", "by_tag").expect("create by_tag");
+        tx.put_indexed(
+            "items",
+            b"2".to_vec(),
+            b"paid|std|2".to_vec(),
+            &[("by_status", b"paid"), ("by_tag", b"A")],
+        )
+        .expect("put_indexed by_tag");
+        tx.commit().expect("commit by_tag");
+    }
+    store
+        .apply_migration(
+            "items",
+            &v2,
+            3,
+            |_old, _new, raw| Ok(raw.to_vec()),
+            |_pk, _val| vec![],
+        )
+        .expect("migrate v3 omitting indexes");
+    assert!(store.lookup_index("items", "by_tag", b"A").expect("lookup by_tag").is_empty());
+    assert!(store.lookup_index("items", "by_status", b"paid").expect("lookup by_status").is_empty());
+    store.verify_indexes().expect("verify indexes after omitting migration");
+
+    // 3. StorePool::acquire_timeout(Duration::MAX) waits cleanly without Instant overflow.
+    let pool_max = Arc::clone(&pool);
+    let b2 = Arc::new(Barrier::new(2));
+    let b2_w = Arc::clone(&b2);
+    let max_waiter = thread::spawn(move || {
+        b2_w.wait();
+        let l = pool_max.acquire_timeout(Duration::MAX).expect("acquire with Duration::MAX");
+        assert_eq!(l.schema_version().expect("ver"), 3);
+    });
+    b2.wait();
+    thread::sleep(Duration::from_millis(20));
+    drop(store);
+    max_waiter.join().expect("join max waiter");
 }

@@ -31,6 +31,7 @@ typedef struct {
     uint64_t intent_user;
     bool saw_outcome;
     uint8_t outcome;
+    uint32_t slmb_tbl_count;
 } rec_state_t;
 
 static void on_event(void *ctx, const slime_store_record_event_t *ev) {
@@ -39,6 +40,10 @@ static void on_event(void *ctx, const slime_store_record_event_t *ev) {
         st->saw_intent = true;
         st->intent_schema = ev->schema_version;
         st->intent_user = ev->user_version;
+        if (ev->payload && ev->payload_len >= 8u && memcmp(ev->payload, "SLMB", 4u) == 0) {
+            const uint8_t *p = ev->payload;
+            st->slmb_tbl_count = (uint32_t)p[4] | ((uint32_t)p[5] << 8) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
+        }
     } else if (ev->event_kind == SLIME_STORE_EV_TX_OUTCOME) {
         st->saw_outcome = true;
         st->outcome = ev->outcome;
@@ -102,6 +107,50 @@ int main(void) {
         puts("PASS proof 2: TX_COMMIT_INTENT reflects updated schema_version after DDL");
     }
 
+    assert(slime_store_v1_close(conn) == SLIME_DB_OK);
+
+    /* Proof 3: mutating 12 tables (> 8 active scan slots) in one tx must emit exactly 12 tables in SLMB. */
+    assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
+    char sql[128];
+    for (int i = 0; i < 12; ++i) {
+        snprintf(sql, sizeof(sql), "CREATE TABLE tbl_%02d (id INTEGER PRIMARY KEY, v INT);", i);
+        assert(slime_store_v1_exec_sql(conn, sql, 0, NULL) == SLIME_DB_OK);
+    }
+    memset(&rec, 0, sizeof(rec));
+    assert(slime_store_v1_set_recorder(conn, on_event, &rec, 0) == SLIME_DB_OK);
+    assert(slime_store_v1_begin_immediate(conn, 0, &tx) == SLIME_DB_OK);
+    for (int i = 0; i < 12; ++i) {
+        snprintf(sql, sizeof(sql), "INSERT INTO tbl_%02d(id, v) VALUES(1, %d);", i, i);
+        assert(slime_store_v1_exec_sql(conn, sql, 0, NULL) == SLIME_DB_OK);
+    }
+    assert(slime_store_v1_commit(tx) == SLIME_DB_OK);
+    if (rec.slmb_tbl_count != 12u) {
+        printf("FAIL proof 3: SLMB tbl_count=%u expected=12\n", rec.slmb_tbl_count);
+        failures++;
+    } else {
+        puts("PASS proof 3: SLMB emits 12 unique tables without duplicates");
+    }
+    assert(slime_store_v1_close(conn) == SLIME_DB_OK);
+
+    /* Proof 4: standalone recorder (delta_enabled=false) DDL + PRAGMA user_version with no table rows. */
+    assert(slime_store_v1_open(":memory:", 0, &conn) == SLIME_DB_OK);
+    memset(&rec, 0, sizeof(rec));
+    assert(slime_store_v1_set_recorder(conn, on_event, &rec, 0) == SLIME_DB_OK);
+    assert(slime_store_v1_begin_immediate(conn, 0, &tx) == SLIME_DB_OK);
+    assert(slime_store_v1_exec_sql(conn, "CREATE TABLE only_ddl (id INTEGER PRIMARY KEY);", 0, NULL) == SLIME_DB_OK);
+    assert(slime_store_v1_exec_sql(conn, "PRAGMA user_version = 77;", 0, NULL) == SLIME_DB_OK);
+    assert(slime_store_v1_commit(tx) == SLIME_DB_OK);
+    uint64_t ddl_schema = 0;
+    assert(slime_store_v1_schema_version(conn, &ddl_schema) == SLIME_DB_OK);
+    if (rec.intent_schema != ddl_schema || rec.intent_user != 77ULL) {
+        printf("FAIL proof 4: DDL+PRAGMA TX_COMMIT_INTENT schema=%llu user=%llu expected=%llu/77\n",
+               (unsigned long long)rec.intent_schema,
+               (unsigned long long)rec.intent_user,
+               (unsigned long long)ddl_schema);
+        failures++;
+    } else {
+        puts("PASS proof 4: standalone DDL+PRAGMA TX_COMMIT_INTENT reports exact versions");
+    }
     assert(slime_store_v1_close(conn) == SLIME_DB_OK);
     return failures == 0 ? 0 : 1;
 }

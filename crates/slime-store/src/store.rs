@@ -490,6 +490,19 @@ impl<F: StoreFs> Store<F> {
                     tx.put(table.to_owned(), pk, new_val);
                 } else {
                     let derived = index_keys(&pk, &new_val);
+                    let emitted: std::collections::BTreeSet<&str> =
+                        derived.iter().map(|(n, _)| n.as_str()).collect();
+                    for idx_name in &registered_indexes {
+                        if !emitted.contains(idx_name.as_str()) {
+                            let rev_key = encode_index_rev_key(table, idx_name, &pk);
+                            if let Some(prev_idx_key) = tx.get(INDEX_REV_TABLE, &rev_key)? {
+                                let old_fwd =
+                                    encode_index_fwd_key(table, idx_name, &prev_idx_key, &pk)?;
+                                tx.delete(INDEX_FWD_TABLE, old_fwd);
+                                tx.delete(INDEX_REV_TABLE, rev_key);
+                            }
+                        }
+                    }
                     let refs: Vec<(&str, &[u8])> = derived
                         .iter()
                         .map(|(n, k)| (n.as_str(), k.as_slice()))
@@ -768,26 +781,37 @@ impl<F: StoreFs> Tx<'_, F> {
         Ok(())
     }
 
+    fn scan_keys_with_prefix(
+        &self,
+        table: &str,
+        prefix: &[u8],
+    ) -> Result<Vec<Vec<u8>>, StoreError> {
+        let mut keys: std::collections::BTreeSet<Vec<u8>> = self
+            .store
+            .scan_table(table)?
+            .into_iter()
+            .filter_map(|(k, _)| k.starts_with(prefix).then_some(k))
+            .collect();
+        for ((t, k), v) in &self.staged {
+            if t == table && k.starts_with(prefix) {
+                if v.is_some() {
+                    keys.insert(k.clone());
+                } else {
+                    keys.remove(k);
+                }
+            }
+        }
+        Ok(keys.into_iter().collect())
+    }
+
     /// Drops a secondary index and removes all of its forward/reverse entries atomically.
     pub fn drop_index(&mut self, table: &str, index_name: &str) -> Result<(), StoreError> {
         validate_index_ident(table, index_name)?;
         let prefix = format!("{table}\0{index_name}\0");
-        let fwd_keys: Vec<Vec<u8>> = self
-            .store
-            .scan_table(INDEX_FWD_TABLE)?
-            .into_iter()
-            .filter_map(|(k, _)| k.starts_with(prefix.as_bytes()).then_some(k))
-            .collect();
-        for k in fwd_keys {
+        for k in self.scan_keys_with_prefix(INDEX_FWD_TABLE, prefix.as_bytes())? {
             self.delete(INDEX_FWD_TABLE, k);
         }
-        let rev_keys: Vec<Vec<u8>> = self
-            .store
-            .scan_table(INDEX_REV_TABLE)?
-            .into_iter()
-            .filter_map(|(k, _)| k.starts_with(prefix.as_bytes()).then_some(k))
-            .collect();
-        for k in rev_keys {
+        for k in self.scan_keys_with_prefix(INDEX_REV_TABLE, prefix.as_bytes())? {
             self.delete(INDEX_REV_TABLE, k);
         }
         self.delete(INDEXES_TABLE, encode_index_reg_key(table, index_name));

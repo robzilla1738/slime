@@ -421,7 +421,7 @@ fn init_schema(conn: DbConn, dl: u64, recovery_stop: str) -> bool uses { Db, Pro
 }
 
 fn count_receipts(conn: DbConn, dl: u64) -> i64 uses { Db } {
-    let mut count = 0i64
+    let mut count = -1i64
     match conn.prepare("SELECT COUNT(*) FROM receipts") {
         Ok(sr) => {
             match sr.query(dl) {
@@ -440,7 +440,7 @@ fn count_receipts(conn: DbConn, dl: u64) -> i64 uses { Db } {
     count
 }
 
-fn query_state_reply(conn: DbConn, dl: u64) -> HttpReply uses { Db } {
+fn query_state_reply(conn: DbConn, dl: u64) -> HttpReply uses { Db, Clock } {
     let mut ok = false
     let mut stock = 0i64
     let mut reserved = 0i64
@@ -450,10 +450,23 @@ fn query_state_reply(conn: DbConn, dl: u64) -> HttpReply uses { Db } {
             match sb.query(dl) {
                 Ok(rb) => {
                     if rb.row_count() == 1u32 {
-                        match rb.cell_i64(0u32, 0u32) { Ok(v) => { stock = v }, Err(_) => {} }
-                        match rb.cell_i64(0u32, 1u32) { Ok(v) => { reserved = v }, Err(_) => {} }
-                        match rb.cell_i64(0u32, 2u32) { Ok(v) => { ledger = v }, Err(_) => {} }
-                        ok = true
+                        let c0 = rb.cell_i64(0u32, 0u32)
+                        let c1 = rb.cell_i64(0u32, 1u32)
+                        let c2 = rb.cell_i64(0u32, 2u32)
+                        match c0 {
+                            Ok(v0) => {
+                                match c1 {
+                                    Ok(v1) => {
+                                        match c2 {
+                                            Ok(v2) => { stock = v0; reserved = v1; ledger = v2; ok = true }
+                                            Err(_) => {}
+                                        }
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            Err(_) => {}
+                        }
                     }
                     let _ = rb.free()
                 }
@@ -463,8 +476,9 @@ fn query_state_reply(conn: DbConn, dl: u64) -> HttpReply uses { Db } {
         }
         Err(_) => {}
     }
-    if !ok { return err_reply(503u32) }
+    if !ok { return err_reply(if Clock.now_ns() >= dl { 504u32 } else { 503u32 }) }
     let count = count_receipts(conn, dl)
+    if count < 0i64 { return err_reply(if Clock.now_ns() >= dl { 504u32 } else { 503u32 }) }
     let mut body = String.new()
     body.push_str("{\"stock\":")
     push_i64_dec(mut body, stock)
@@ -1040,7 +1054,10 @@ fn serve() -> i32 uses { Process, Console, Clock, Net, Http, Db } {
             abandoned: 0u64,
             committed: 0u64,
             retried: 0u64,
-            recovered: count_receipts(conn, MAX_DL).to_u64(),
+            recovered: {
+                let rc_n = count_receipts(conn, MAX_DL)
+                if rc_n < 0i64 { 0u64 } else { rc_n.to_u64() }
+            },
             tx_seq: 0u64,
             trace_seq: 0u64,
         }

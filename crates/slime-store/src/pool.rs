@@ -54,7 +54,7 @@ impl<F: StoreFs> StorePool<F> {
 
     /// Acquires the store lease within `timeout`, rejecting excess callers with [`StoreError::Overloaded`].
     pub fn acquire_timeout(&self, timeout: Duration) -> Result<StoreLease<'_, F>, StoreError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let (mu, cv) = &*self.state;
         let mut guard = mu
             .lock()
@@ -80,15 +80,21 @@ impl<F: StoreFs> StorePool<F> {
                     store: Some(store),
                 });
             }
-            let now = Instant::now();
-            if now >= deadline {
-                guard.waiters -= 1;
-                return Err(StoreError::Timeout("store pool acquire timed out".into()));
-            }
-            let (next_guard, _) = cv
-                .wait_timeout(guard, deadline - now)
-                .map_err(|_| StoreError::InvalidState("store pool mutex poisoned".into()))?;
-            guard = next_guard;
+            guard = match deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        guard.waiters -= 1;
+                        return Err(StoreError::Timeout("store pool acquire timed out".into()));
+                    }
+                    cv.wait_timeout(guard, dl - now)
+                        .map_err(|_| StoreError::InvalidState("store pool mutex poisoned".into()))?
+                        .0
+                }
+                None => cv
+                    .wait(guard)
+                    .map_err(|_| StoreError::InvalidState("store pool mutex poisoned".into()))?,
+            };
         }
     }
 

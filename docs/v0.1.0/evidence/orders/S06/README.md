@@ -281,3 +281,20 @@ bash tools/check_docs_codeblocks.sh
 python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 git diff --check
 ```
+
+## Round 2 Review Fixes (`#633`)
+
+All 6 Round 1 blind-review defects fixed at root cause with regression tests (merged `origin/v0.1.0/integration` @ `3782d51a` incl. `D04` & `D05`):
+
+1. **`Tx::drop_index` staged entries (`crates/slime-store/src/store.rs`):** added `scan_keys_with_prefix` overlaying `self.staged` onto `self.store.scan_table` so same-tx `create_index` -> `put_indexed` -> `drop_index` removes all forward/reverse index entries (`verify_indexes()` clean).
+2. **`Store::apply_migration` omitted indexes (`crates/slime-store/src/store.rs`):** deletes stale forward/reverse entries for any registered index omitted from `index_keys` during row migration.
+3. **`StorePool::acquire_timeout(Duration::MAX)` (`crates/slime-store/src/pool.rs`):** uses `Instant::now().checked_add(timeout)` and `cv.wait(guard)` on `None` (tested under contention).
+4. **`write_commit_batch` duplicate `SLMB` tables (`runtime/slime-rt-store/parts/slime_store/06_v1_recording_commit_faults.inc`):** snapshots unique table names into a local `str_list_t` before `serialize_table_slmp` (which may evict active scan slots); Proof 3 confirms 12 mutated tables emit `SLMB tbl_count=12` (net `-1` C line vs Round 1).
+5. **Standalone recorder DDL + `PRAGMA user_version` (`06_v1_recording_commit_faults.inc`):** refreshes both `tx->intent_schema` and `tx->user_version` when `tx->reconcile || tx->saw_pragma_write` regardless of `delta_enabled`; Proof 4 confirms `CREATE TABLE only_ddl; PRAGMA user_version = 77;` emits exact `schema` and `user=77`.
+6. **`GET /state` DB error propagation (`apps/slime_shop/server/main.slime`, `slime.lock`):** `count_receipts` returns `-1` on error, `query_state_reply` checks all 3 balance cells and `count >= 0`, returning `504` on expired deadline else `503` (`s06_proof_first.py` asserts `GET /state -> 503` after `DROP TABLE receipts`).
+
+### Round 2 Verification
+
+- **Linux x86-64 (`boat.dev --from slime-v010-base`, `bx_bq25xz6g` deleted, confirmed `No sandboxes.`):** ASan+LSan+UBSan (**6/6 PASS**) & TSan (**6/6 PASS**) across `s06_proof_first.c` (Proofs 1–4), `test_slime_store.c`, `test_slime_store_faults.c`, `test_slime_cap_db.c`, `tests/s03_review_db_timeout.c`, and `dup_cstr_edge.c`.
+- **macOS ARM64:** ASan+UBSan (**4/4 PASS** incl. Proofs 1–4), `slime-store --features pg -- --skip million_simulated_power_cuts` (incl. Round 2 regressions 1–3: `embedded_qual` 3/3, `pg_wire_qual` 2/2 [1 ignored], `s06_powercut_million` pool/migration/index 1/1, `s06_proof_first` 3/3, `t20_store_sql` 6/6), `slime test apps/slime_shop --locked --offline` **11/11**, `s06_proof_first.py` **PASS** (`GET /orders/1 -> 503`, `GET /state -> 503`, `rejected=5`), `bench/v007/shop/verify.py` `default` (**155,704 B**, `+0 B`) & `record` (**276,520 B**, `+0 B`) **PASS**, `cargo clippy --locked --workspace --all-targets -- -D warnings` **0 warnings**, `check_docs_codeblocks.sh` **95/95**, `amalgamate.py --check` (`10 files`), `check_contracts.py --trusted-only` (`slime-rt-c 4126 / 8000 lines`), `swarm.py verify --against origin/v0.1.0/integration` clean, `git diff --check` clean.
+

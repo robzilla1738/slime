@@ -59,6 +59,10 @@ def main():
         print(f"GET /orders/1 after DROP TABLE receipts: status={st} body={body}")
         if st != 503:
             failures.append(f"proof1: expected 503 on DB error, got {st} ({body})")
+        st_state, body_state = send_request(server.port, b"", path="/state", method="GET")
+        print(f"GET /state after DROP TABLE receipts: status={st_state} body={body_state}")
+        if st_state != 503:
+            failures.append(f"proof3: expected 503 on GET /state DB error, got {st_state} ({body_state})")
 
         server.proc.terminate()
         server.proc.wait(timeout=5)
