@@ -1,35 +1,52 @@
 # L02 — Make lifetime-free ownership scale
 
 **Agent:** `l02-builder`
-**Base:** `v0.1.0/integration` at `9ce090ad526e6875b45f069454c2fb20a9f443ed` (includes `L01`, `S01`, `B01`, PR #62, PR #63)
+**Base:** `v0.1.0/integration` at `250534ebdc8f4b6430e7fb16041df12ec39e3906` (original start `9ce090ad526e6875b45f069454c2fb20a9f443ed`; merged PR #64 `std-prune`, `T01` `26938129`, `T08` `438dbda7`, and PR #66 `250534eb`)
 **Work branch:** `v0.1.0/work/L02-make-lifetime-free-ownership-scale`
-**Code commit measured:** `05ac3ab8d4ed29577ef94651e5b7577d44bc0489`
-(proof-first failing tests: `241ec1cdc0d0e78425dd29a5e63b936332987585`; implementation: `94af8f3075f90bc42095fa1f23e4cc164d48eaee`; integration merge: `880e47a3e4d630b86899aaa16d2a0775db34dfbb`; MSRV 1.80 clippy & test helper cleanup: `05ac3ab8d4ed29577ef94651e5b7577d44bc0489`)
+**Code commit measured:** `5524c063` (merged with `250534eb` at `ae23db4f8d401fca82a2c9f6cadfe4f1b3a52109`)
+(proof-first failing tests: `241ec1cdc0d0e78425dd29a5e63b936332987585`; Round 1 fix: `94af8f3075f90bc42095fa1f23e4cc164d48eaee`, MSRV cleanup `05ac3ab8d4ed29577ef94651e5b7577d44bc0489`, Round 1 submit `354b9cc75e3372379250337399af4bd5bbbea121`; Round 2 fixes for `#170`: `5524c063`)
 **Host / toolchain:** macOS `27.3.1` (`26C91`), `arm64`, 18 CPUs, `137438953472` B RAM, `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, `Python 3.15.3`, `Homebrew clang version 23.1.8`
 
 ## Summary of root-cause changes
 
-Production delta vs `9ce090ad`: 13 files (`+1463 / -196`). Test additions: 4 new files (`+2586 / -0`). `Cargo.toml`, `Cargo.lock`, and all `crates/*/Cargo.toml` files are unchanged (zero new dependencies, no tracing GC, no runtime borrow table, no extra copy).
+Production delta vs `250534eb`: 14 files (`+2078 / -297`). Test additions: 4 new files (`+3024 / -0`). `Cargo.toml`, `Cargo.lock`, and all `crates/*/Cargo.toml` files are unchanged (zero new dependencies, no tracing GC, no runtime borrow table, no extra copy).
 
-1. **MIR borrow checker and verifier hardening (`crates/slime-mir/src/borrow/{checks,drops,places}.rs`, `crates/slime-mir/src/passes/verify/function.rs`).**
-   - `drops.rs`: `can_hold_borrow` now recurses into `Type::Table(id) | Type::Columns(id)` (bounds-checked with cycle guard tag `2u8`).
-   - `places.rs`: removed `Deref` early returns in `check_read_exclusivity` and `check_write_exclusivity`; added `check_borrow_exclusivity_excluding`; `check_write_exclusivity` now takes `module` and rejects writes through immutable `Type::Ref`/`Type::Slice` directly with `E_ALIAS_CONFLICT` even when `check_and_insert_drops` runs standalone; `check_call_arg_aliasing` inspects `state.projected_loans(p)` instead of only plain locals.
-   - `checks.rs`: added `compose_borrow_range` and target exclusivity checks (excluding `source.local`) in `Rvalue::Subslice`; added `append_container_loans` guarded by `can_hold_borrow` on `src` (so scalar elements read from slices do not leak slice loans onto `Table<u8>`/`Columns`) for `TableInsert`/`TableTryInsert`/`TableSet`/`TableSetAt`/`ColumnsPush`/`ColumnsTryPush`/`ColumnsSetAt`; propagated container loans on `TableGet`/`TableGetAt`/`ColumnsGetAt`/`TableIntoColumns`/`ColumnsIntoTable`; added `finish_stmt_dst` (linear unconsumed check, write exclusivity, overwrite drop planning when `!reads_self`, `remove_borrow`, `invalidate_bound_local`, `set_init`, `remove_heap_alloc`, and container loan propagation) for `TableRemove`/`TableSwapRemove`/`ColumnsPop`/`ColumnsRemove`/`ColumnsSwapRemove`/`ColumnsWithAt`/`CapabilityCall`; switched `extra_args` checks to `state.projected_loans(&p)`; non-plain `Statement::Drop` now calls `check_write_exclusivity`.
-   - `passes/verify/function.rs`: `returns_only_declared_loans` now tracks `Statement::Swap`, marks `ColumnsWithAt` as `has_local_borrow: true`, propagates origins on container inserts/sets (guarded by `contains_borrow(module, &ty)` on `src`), and propagates table/columns origins on reads/removals/conversions.
+1. **MIR borrow checker and verifier hardening (`crates/slime-mir/src/borrow/{checks,drops,move_states,places}.rs`, `crates/slime-mir/src/passes/verify/function.rs`).**
+   - `drops.rs`: `can_hold_borrow` recurses into `Type::Table(id) | Type::Columns(id)` (cycle guard tag `2u8`); added `can_hold_mut_borrow`, `drop_places_for_state`, `collect_live_drop_places`, and `collect_moved_diff_drops` for exact per-field partial-move drops (no whole `Drop` double-drops on overwrites, exits, or asymmetric/conditional CFG edges); `DropPlan` tracks `Vec<Place>` / `Place` rather than only whole locals.
+   - `move_states.rs`: added `moved_or_partial_mask` and `edge_drop_candidates_with_partial` so edge drops decompose `PartialMoved` joins without altering the existing `edge_drop_candidates` unit-test contract (marked `#[cfg(test)]`).
+   - `places.rs`: removed `Deref` early returns in `check_read_exclusivity` and `check_write_exclusivity`; `check_write_exclusivity` rejects writes through immutable `Type::Ref`/`Type::Slice` standalone with `E_ALIAS_CONFLICT`; `check_borrow_exclusivity_excluding` matches both `borrower` and `borrower_path`; `check_call_arg_aliasing` inspects `state.projected_loans(p)`; `check_terminator` calls `state.remove_heap_alloc(d.local)` on call overwrites, emits partial-move-aware `before_term` drops, and conservatively propagates borrow-carrying argument loans on indirect calls (respecting `can_hold_mut_borrow` on `dst`); `apply_drop_plan` stages replacements via `stmt_dst_mut` for container/capability statements as well as `Assign` and emits per-place `Statement::Drop`.
+   - `checks.rs`: added `compose_borrow_range`; nested `Rvalue::Subslice` keeps the direct loan targeting `source` (when `!shared_header && source.local != place.local`) in addition to composed inherited root loans so parent+child mutable slices conflict while disjoint splits remain valid; added `append_container_loans` guarded by `can_hold_borrow` on `src`; propagated container loans on `TableGet`/`TableGetAt`/`ColumnsGetAt`/`TableIntoColumns`/`ColumnsIntoTable`/`TableRemove`/`TableSwapRemove`; added `stmt_reads_conflict` (excluding `dst` itself so disjoint `ColumnsPop { columns: w.1, dst: Some(w.0) }` drops `w.0` directly before `ColumnsPop`, while genuinely overlapping reads stage into a temp) and `finish_stmt_dst` (partial-move-aware overwrite drops, linear check, write exclusivity, deref escape check, container loan propagation); added `record_or_escape_deref_loans` rejecting local borrows stored through param or unknown-target `*out_slot` (`E_BORROW_ESCAPE`) and propagating loans to local targets; non-plain `Statement::Drop` calls `check_write_exclusivity`; `Assign` and `StorageDead` use `drop_places_for_state`.
+   - `passes/verify/function.rs`: `write_origin` rejects `has_local_borrow` written through `Projection::Deref` on a parameter; `returns_only_declared_loans` tracks `Statement::Swap`, propagates container origins on inserts/sets (guarded by `contains_borrow`) and reads/removals (`TableRemove`/`TableSwapRemove`/`ColumnsPop`/`ColumnsRemove`/`ColumnsSwapRemove`/conversions), and marks `ColumnsWithAt`/`CapabilityCall` as `has_local_borrow: true`.
 2. **L01 `#69` follow-up (`crates/slime-mir/src/semantics.rs`).**
-   - `verify_semantic_contracts` now checks `module.carried_type_transfer` for `TransferStatus::Violated` entries in scope (`owner.is_none() || pkg_owner_of(&expected.value.name) == owner ||` referenced in `contract.transfer_obligations`) and emits `E_CONTRACT_MISMATCH` if omitted from `contract.type_transfer`.
+   - `verify_semantic_contracts` flags omitted in-scope `TransferStatus::Violated` entries from `module.carried_type_transfer` with `E_CONTRACT_MISMATCH`.
+   - Uses identifier-boundary matching (`contains_type_ident`, treating ASCII alphanumeric, `_`, and `.` as type-identifier bytes) so wrapped obligations like `Chan<dep.Holder>` require `__pkg_dep__Holder` while `Chan<dep.HolderExtra>` does not false-match.
 3. **Lifetime-free views scaled to tagged variants, regular/generic structs, generics, and `dyn Trait` (`crates/slime-check/src/{views/{analyzer,loans,return_loans,storage}.rs,view_fields.rs,layout/aliases.rs,checker/access.rs}`, `crates/slime-lower/src/calls/specialize.rs`).**
-   - `return_loans.rs` (`1496` lines, within `h08_module_layout`'s `1500`-line limit): added `hir.enums` + `subst_ty` handling to `contains_return_view_inner`, `contains_mut_view_inner`, `all_views_are_mut_in`, and `type_stores_view_loans` (removed `s.is_view &&`, added cycle guard); switched `resolve_return_loans` and `check_return_view_expr` to `contains_mut_view_in`/`all_views_are_mut_in`; added `collect_type_params`, `ty_has_infer`, and `generic_ret_borrowed_params` (handling `Ty::Infer` via `expected_ty` and argument types, with `map_or(true, ty_has_infer)` for MSRV `1.80.0`); added body-derived exact `from` suggestion (`suggest_from_body_params`); added `EnumShorthand`/`Variant`/`StructLit` arms to `check_mut_return_slots`.
-   - `loans.rs`: switched origin checks to `contains_return_view_in`; handled `Ty::DynTrait`/`Ty::BoxDyn` in `resolve_method_def`; wired `generic_ret_borrowed_params` into `Call`/`MethodCall` in `collect_expr_view_origins` and `collect_expr_loans`; handled `MethodCall` on `Ty::TypeRef(Enum)` (e.g. `Token.Word(s.as_str())`) in `collect_expr_loans`.
-   - `storage.rs` and `analyzer.rs`: wired `generic_ret_borrowed_params` into `Call`/`MethodCall`; added `target_known_store` checking `sig.params[pidx].2` alongside `expr_types` so `put(mut w, s.as_str())` works when `w` is `Wrap<Infer>`; `binding_loans` falls back to `local_types.get(&local)` so `let d: dyn Reader = doc` retains `Loan { owner: doc }`; added `record_stored_loans_with_hint`/`record_stored_loans_place_with_hint`.
-   - `view_fields.rs`: removed `.filter(|s| s.is_view)` when computing view-holding fields.
-   - `layout/aliases.rs`: added `hir.enums` + `subst_ty` to `contains_view_inner`; wired `generic_ret_borrowed_params` into `collect_view_alias_places` and `collect_view_sources`.
+   - `return_loans.rs` (`1496` lines, within `h08_module_layout`'s `1500`-line limit): `hir.enums` + `subst_ty`, cycle-guarded `type_stores_view_loans` without `s.is_view &&`, `contains_mut_view_in`/`all_views_are_mut_in`, `generic_ret_borrowed_params` (handling `Ty::Infer` via `expected_ty` and arg types, MSRV `1.80.0`-clean `map_or`), body-derived exact `from` suggestion, and `EnumShorthand`/`Variant`/`StructLit` arms in `check_mut_return_slots`.
+   - `loans.rs`: `contains_return_view_in`, `DynTrait`/`BoxDyn` in `resolve_method_def`, `generic_ret_borrowed_params` in `Call`/`MethodCall`, `MethodCall` on `Ty::TypeRef(Enum)`, and `is_mut` now checks `sig.params[i].1 == ParamMode::Mut || contains_mut_view_in(self.hir, &sig.params[i].2)`.
+   - `storage.rs` and `analyzer.rs`: `generic_ret_borrowed_params`, `target_known_store` checking `sig.params[pidx].2`, `local_types` fallback in `binding_loans` for `dyn Trait` coercions, and `record_stored_loans_with_hint`/`record_stored_loans_place_with_hint`.
+   - `view_fields.rs` and `layout/aliases.rs`: removed `.filter(|s| s.is_view)`, added `hir.enums` + `subst_ty` + `generic_ret_borrowed_params`.
    - `checker/access.rs`: generalized outlives-scope check to `Ty::Named(..) | Ty::Array(..) | Ty::Tuple(..) | Ty::Option(..) | Ty::Result(..) | Ty::DynTrait(..)`.
-   - `crates/slime-lower/src/calls/specialize.rs`: generalized return-loan mask propagation from `hfn.builtin_owner.is_some()` to `hfn.builtin_owner.is_some() || !hfn.generics.is_empty()` so monomorphized user generics like `fn id<T>(x: T) -> T` returning `str` propagate `return_loan_shared_mask`.
+   - `crates/slime-lower/src/calls/specialize.rs`: propagates return-loan masks for monomorphized user generics (`!hfn.generics.is_empty()`) and sets `return_loan_mut_mask` (rather than `return_loan_shared_mask`) when both `ret_ty` and the parameter contain a mutable borrow (via local cycle-guarded `mir_contains_mut_borrow`).
+
+## Round 1 review defects (`#170`) — all 8 fixed in `5524c063`
+
+| # | Defect (`#170`) | Root-cause fix | Regression test (`l02_mir_borrow.rs`) |
+| --- | --- | --- | --- |
+| 1 | Nested mut subslice allowed dual live mut access | `checks.rs` keeps direct `source` loan on nested `Subslice` (`!shared_header && source.local != place.local`); `skip_view` matches `(borrower, borrower_path)` | `round2_nested_mut_subslice_rejects_overlap_and_allows_disjoint_split` |
+| 2 | `finish_stmt_dst` leaked overwritten owner when `dst` was also read | `stmt_reads_conflict` excludes `dst` from reads; `finish_stmt_dst` + `apply_drop_plan` stage overlapping writes via `stmt_dst_mut` | `round2_columns_pop_into_sibling_field_drops_old_owner_before_pop` |
+| 3 | Call overwriting heap alloc omitted `remove_heap_alloc` | `places.rs` calls `state.remove_heap_alloc(d.local)` on `Terminator::Call` dst | `round2_call_overwrite_alloc_and_indirect_call_and_deref_store_and_table_remove` |
+| 4 | Write through `*out_slot` escaped local loan | `checks.rs` computes loans for deref destinations and calls `record_or_escape_deref_loans`; `verify/function.rs` `write_origin` rejects param-deref local borrows | same |
+| 5 | Indirect call dropped arg loans | `places.rs` preserves borrow-carrying arg loans conservatively on non-`FuncRef` calls (mutability bounded by `can_hold_mut_borrow`) | same |
+| 6 | `TableRemove`/`TableSwapRemove` passed `container: None` | `checks.rs` passes `Some(table)`; `verify/function.rs` propagates table origins on `TableRemove`/`TableSwapRemove` | same |
+| 7 | Partial-move overwrite / conditional / asymmetric edge double-dropped whole `p` | `drops.rs` `drop_places_for_state` + `collect_moved_diff_drops` + `move_states.rs` `edge_drop_candidates_with_partial` | `round2_partial_move_drops_never_emit_whole_double_drop` |
+| 8 | Wrapped `carried_type_transfer` (`Chan<dep.Holder>`) omission missed | `semantics.rs` `contains_type_ident` matches identifier boundaries inside `ob.value.detail` | `round2_deleting_violated_wrapped_type_transfer_in_consumer_pkg_is_rejected` |
+
+Audit notes from `#170`:
+- `specialize.rs` now populates `return_loan_mut_mask` when `ret_ty` and param contain a mutable borrow.
+- `views/loans.rs` now checks `contains_mut_view_in` in addition to `ParamMode::Mut`.
+- `u64` return-loan masks (`>64` parameters): unchanged here to avoid widening `Function`'s cross-crate ABI in `ops/function.rs`; disclosed honestly below (`verify/function.rs` soundly rejects `pick_64` with `E_BORROW_ESCAPE`, never unsoundly accepts it).
 
 ## Proof-first failing controls (`241ec1cd`)
-
-Both proof suites were committed before any production change:
 
 ```sh
 git show --stat 241ec1cdc0d0e78425dd29a5e63b936332987585
@@ -38,61 +55,30 @@ cargo test --locked -p slime-check --test l02_views_scale --no-fail-fast
 ```
 
 Pre-fix observed results at `241ec1cd`:
-- `l02_mir_borrow`: `test result: FAILED. 0 passed; 7 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s` (all 7 tests failed: `deref_reborrow_and_immutable_deref_write_enforce_exclusivity`, `projected_call_args_detect_aliasing_and_allow_disjoint_fields`, `nested_subslice_ranges_compose_offsets`, `container_insert_and_extract_propagate_loans_in_mir`, `table_remove_and_columns_pop_enforce_overwrite_drops_and_linear_check`, `forged_swap_cannot_escape_local_borrow_in_mir_verifier`, `deleting_violated_type_transfer_entry_is_rejected`).
-- `l02_views_scale` initial pre-fix run: `test result: FAILED. 0 passed; 6 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s`. (After fixing the test-harness `struct Pair` to `view struct Pair` and before the 4 `slime-check` root-cause fixes for `Ty::Infer`/`TypeRef(Enum)`/`DynTrait` coercion, 4/6 still failed: `generic_forwarding_functions_propagate_view_loans`, `regular_and_generic_structs_holding_views_track_stored_loans`, `tagged_variant_holding_views_prevents_escape_and_owner_mutation`, `dynamic_dispatch_methods_keep_receiver_loans_live`.)
+- `l02_mir_borrow`: `test result: FAILED. 0 passed; 7 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s`.
+- `l02_views_scale`: `test result: FAILED. 0 passed; 6 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s` (4/6 still failed after updating test-harness `struct Pair` to `view struct Pair`, prior to the 4 `slime-check` root-cause fixes).
 
-## Verification commands and observed results (`05ac3ab8`)
-
-Commands executed with:
+## Verification commands and observed results (`5524c063`, Round 2)
 
 ```sh
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
-```
-
-### L02 proof, place-model, and end-to-end tests
-
-```sh
-cargo test --locked -p slime-check --test l02_views_scale --no-fail-fast
-cargo test --locked -p slime-mir --test l02_mir_borrow --no-fail-fast
+cargo test --locked -p slime-mir --no-fail-fast
 cargo test --locked -p slime-mir --test l02_place_model -- --nocapture
-cargo test --locked -p slime-lower --test l02_packet_and_editor --no-fail-fast
-```
-
-Observed results:
-- `l02_views_scale`: `test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s` (covers tagged variants, regular and generic structs, generic forwarding, dynamic dispatch, exact `from` suggestions, and fresh vs incremental check agreement on the packet decoder and nested record editor).
-- `l02_mir_borrow`: `test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s`.
-- `l02_place_model` (independent flat-cell + finite capability-set place model vs `slime_mir::verify_all`):
-  - `bounded_exhaustive_place_corpus: checked=1264 accepted=594 rejected=670 mismatches=0`
-  - `generated_100k_edits: total=100000 accepted=58380 rejected=41620 mismatches=0 elapsed=2.397553541s`
-  - `test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.40s`
-- `l02_packet_and_editor` (VM and Cranelift JIT with `VerifyMode::Structural` and `verify_memory: true`):
-  - `zero_copy_packet_decoder_runs_without_alloc_or_lifetimes` (`@no_alloc`, no named lifetimes, expected `7100`) — `ok`
-  - `nested_record_editor_generic_id_split_ranges_and_loop_joins` (nested fields, generic `id<T>`, `split_at_mut`, loop joins, expected `4135`) — `ok`
-  - `dyn_dispatch_and_closures_with_views_run_with_parity` (`dyn Meter`, mutable closure, expected `42`) — `ok`
-  - `tagged_variant_view_checks_clean_and_reports_lowering_status` (`enum Frame { Data(Header), Empty }`, expected `3`) — `ok`
-  - `test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s`
-
-### Regression suites, Clippy, docs, and ledger checks
-
-```sh
+cargo test --locked -p slime-mir --test passes ownership_check_scales_near_linearly_4x_size_within_5x_time -- --nocapture
+cargo test --locked -p slime-check --test l02_views_scale --test borrowed_storage --test t05_views --test ownership_matrix --test generic_transfer --test negative_tests --test invalid_source_corpus --no-fail-fast
+cargo test --locked -p slime-lower --test l02_packet_and_editor --test r04_sort_reborrows --test r04_disjoint_collections --test r04_generated --test borrow_cleanup --test b01_specialize_dedup --test b01_review_specialize_adversarial --test t05_views_parity --test t10_dyn_closures_shared_parity --test linear_tx --no-fail-fast
 cargo clippy --locked --workspace --all-targets -- -D warnings
 bash tools/check_docs_codeblocks.sh
 git diff --check
 python3 docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
-cargo test --locked -p slime-mir --test passes ownership_check_scales_near_linearly_4x_size_within_5x_time -- --nocapture
-cargo test --locked -p slime-mir --test passes --test l01_contracts --test l01_review --no-fail-fast
-cargo test --locked -p slime-check --test borrowed_storage --test t05_views --test ownership_matrix --test generic_transfer --no-fail-fast
-cargo test --locked -p slime-lower --test r04_sort_reborrows --test b01_specialize_dedup --test b01_review_specialize_adversarial --test t05_views_parity --test t10_dyn_closures_shared_parity --no-fail-fast
 ```
 
 Observed results:
-- `cargo clippy --locked --workspace --all-targets -- -D warnings`: exit `0` (`Finished dev profile [unoptimized] target(s) in 1.89s`).
-- `bash tools/check_docs_codeblocks.sh`: `OK: verified 71 slime code blocks (check=11, run=32, compile_fail=28, ignore=0, legacy_spec_fragments=0)`.
-- `git diff --check`: exit `0` (clean).
-- `swarm.py verify --against origin/v0.1.0/integration`: exit `0` (`Nothing was dropped or reworded since origin/v0.1.0/integration.`, `Valid plan with 177 work orders, 45 gates and 28 inherited tickets.`, `427 source items traced, none left over.`).
-- `slime-mir`: `l01_contracts` 4/4, `l01_review` 5/5, `passes` 18/18 (`ownership scaling small_ns=1350000 large_ns=6040542 ratio=4.474476`).
-- `slime-check`: `borrowed_storage` 12/12, `generic_transfer` 20/20, `ownership_matrix` 3/3, `t05_views` 31/31.
-- `slime-lower`: `b01_review_specialize_adversarial` 7/7, `b01_specialize_dedup` 4/4, `r04_sort_reborrows` 6/6, `t05_views_parity` 2/2, `t10_dyn_closures_shared_parity` 3/3 (`t10_fused_iterator_matches_manual_loop_within_2_percent` passed).
+- `slime-mir`: unit tests `17/17`, `b01_review_shake_adversarial` `2/2`, `b01_shake_reachability` `5/5`, `l01_contracts` `4/4`, `l01_review` `5/5`, `l02_mir_borrow` `12/12`, `l02_place_model` `2/2` (`bounded_exhaustive_place_corpus: checked=1264 accepted=594 rejected=670 mismatches=0`; `generated_100k_edits: total=100000 accepted=58380 rejected=41620 mismatches=0 elapsed=2.247667167s`), `passes` `18/18` (`ownership scaling small_ns=1320083 large_ns=5813375 ratio=4.403795`), `r04_edge_alloc` `1/1`, `r04_sparse_cfg` `1/1`, `r18_ownership_order` `2/2`, `semantics_matrix` `2/2`.
+- `slime-check`: `borrowed_storage` `12/12`, `generic_transfer` `20/20`, `invalid_source_corpus` `2/2`, `l02_views_scale` `6/6`, `negative_tests` `28/28`, `ownership_matrix` `3/3`, `t05_views` `31/31`.
+- `slime-lower`: `b01_review_specialize_adversarial` `7/7`, `b01_specialize_dedup` `4/4`, `borrow_cleanup` `6/6`, `l02_packet_and_editor` `4/4` (VM + Cranelift JIT `verify_memory: true`), `linear_tx` `3/3`, `r04_disjoint_collections` `4/4`, `r04_generated` `2/2`, `r04_sort_reborrows` `6/6`, `t05_views_parity` `2/2`, `t10_dyn_closures_shared_parity` `3/3`.
+- Post-clippy-style-fix re-run (`places.rs` loop counter, `function.rs` collapsible match): `slime-mir` `--lib` `17/17`, `l02_mir_borrow` `12/12`, `l02_place_model` `2/2`, `passes` `18/18`; `cargo clippy --locked --workspace --all-targets -- -D warnings`: exit `0` (`22.07s`); `bash tools/check_docs_codeblocks.sh`: `OK: verified 71 slime code blocks (check=11, run=32, compile_fail=28, ignore=0, legacy_spec_fragments=0)`; `git diff --check`: exit `0`; `wc -l crates/slime-check/src/views/return_loans.rs`: `1496`.
+- Merged `250534eb` (PR #66, zero file overlap with `slime-mir`/`slime-check`/`slime-lower`) cleanly at `ae23db4f`.
 
 ### Pre-existing integration failures (not introduced by L02)
 
@@ -100,18 +86,19 @@ Observed results:
 cargo test --locked -p slime-check --test h08_module_layout --no-fail-fast
 ```
 
-- `slime-check --test h08_module_layout`: `1 passed; 1 failed` — `no_checker_file_exceeds_1500_lines` panics on `files over 1500 lines: [("src/output.rs", 1585)]`. `src/output.rs` was last modified by `L01` commit `1497ba1d` and is untouched by `L02`. `L02`'s largest edited checker file is `crates/slime-check/src/views/return_loans.rs` at `1496` lines (within the `1500`-line limit).
-- Prior integration reports on `v0.1.0/integration` also noted `L01` `relocate_spans`/`carried_transfer` failures in `slime-db --test db_suite` and `incremental_trials::differential_smoke` (being addressed separately in `B02`).
+- `slime-check --test h08_module_layout`: `1 passed; 1 failed` — `no_checker_file_exceeds_1500_lines` panics on `files over 1500 lines: [("src/output.rs", 1585)]` (from `L01` `1497ba1d`, untouched by `L02`; tracked for splitting after `D02`).
+- Prior integration reports also noted `L01` `relocate_spans`/`carried_transfer` failures in `slime-db --test db_suite` and `incremental_trials::differential_smoke` (being addressed in `B02`).
 
 ## Size and performance costs
 
-- **MIR ownership scaling (`A17` fixture):** `small_ns=1350000`, `large_ns=6040542`, `ratio=4.474476` (under the `5x` limit for `4x` input).
-- **100,000 generated edits (unoptimized debug):** `2.397553541s` (~24 µs per full MIR lower + `verify_all` + independent place-model check).
+- **MIR ownership scaling (`A17` fixture):** `small_ns=1320083`, `large_ns=5813375`, `ratio=4.403795` (under the `5x` cap for `4x` input).
+- **100,000 generated edits (unoptimized debug):** `2.247667167s` (~22.5 µs per full MIR lower + `verify_all` + independent place-model check).
 - **Dependencies / runtime:** 0 changes to `Cargo.toml`, `Cargo.lock`, or runtime crates; no extra allocations, tracing GC, or runtime borrow tables.
-- **Unmeasured budget items (open):** Release `slime` binary byte delta vs `tools/ci_perf_baseline.json` (`40722312` B) and warm F100 `check_ms` latency deltas vs `9ce090ad` (`dispatch` `15.34 ms`, `hello` `3.58 ms`, `order_service` `178.07 ms`, `shop` `21.01 ms`) were not measured in this macOS session.
+- **Unmeasured budget items (open):** Release `slime` binary byte delta vs `tools/ci_perf_baseline.json` (`40722312` B) and warm F100 `check_ms` latency deltas vs `250534eb` were not measured in this macOS session.
 
 ## Remaining open gaps (disclosed honestly)
 
 - **Single borrow checker / deleting HIR view-loan pass (raised bar):** `slime-check`'s HIR view/loan pass is retained alongside the hardened MIR borrow checker because `slime check` stops before MIR lowering and relies on exact HIR spans, `E0403`/`E0404`/`E0405`/`E0409`/`E0421` quick fixes, exact `from` suggestions, and incremental check latency (`A17`/`A27`).
+- **`>64`-parameter return-loan masks:** `Function::return_loan_{shared,mut}_mask` remain `u64` bitmasks (not widened in `ops/function.rs` here). `verify/function.rs` conservatively rejects parameter indices `>= 64` carrying borrows with `E_BORROW_ESCAPE` rather than accepting unsound aliasing.
 - **Raised-bar campaigns not run here:** 10 million planted errors with zero accepted (`A34`), 99.9% valid generated campaign, direct comparison against `H03`'s Core Slime interpreter (`formal/semantics/`), original 1,167 historical invalid cases (`R02` remains provisional on the ledger), full 144 paired move controls re-audit, and Linux/Windows CI runs were not executed in this macOS session.
 - **Pre-existing closure-parameter limitation in `checker/access.rs:45`:** Broadening the outlives-scope check to `VecList`/`Map`/`Set` broke `borrowed_storage::part2` (`closure_parameter_store_last_use`, false `E0409` on `Vec<str>`), so `access.rs:45` intentionally covers `Ty::Named | Array | Tuple | Option | Result | DynTrait` pending that separate closure-parameter loan fix.
