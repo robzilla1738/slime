@@ -676,6 +676,12 @@
     "crates/slime-vm/tests/x10_embed_host.rs",
     "docs/v0.1.0/evidence/orders/X10"
    ]
+  },
+  "Y05": {
+   "agent": "y05-builder",
+   "branch": "v0.1.0/work/Y05-operate-a-service-through-failure",
+   "since": "2026-12-30T22:02:42Z",
+   "until": "2026-12-31T10:02:42Z"
   }
  },
  "held": {},
