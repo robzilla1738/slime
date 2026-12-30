@@ -114,36 +114,20 @@ static void a11y_set_err(slime_a11y_v1_t *a11y, const char *msg) {
 }
 
 static int is_valid_utf8(const char *s, size_t len) {
-    size_t i = 0;
-    while (i < len) {
+    for (size_t i = 0; i < len; ) {
         unsigned char c = (unsigned char)s[i];
-        if (c < 0x80u) {
-            i++;
-        } else if ((c & 0xE0u) == 0xC0u) {
-            if (i + 1 >= len || c < 0xC2u) return 0;
-            unsigned char c1 = (unsigned char)s[i + 1];
-            if ((c1 & 0xC0u) != 0x80u) return 0;
-            i += 2;
-        } else if ((c & 0xF0u) == 0xE0u) {
-            if (i + 2 >= len) return 0;
-            unsigned char c1 = (unsigned char)s[i + 1];
-            unsigned char c2 = (unsigned char)s[i + 2];
-            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u) return 0;
-            if (c == 0xE0u && c1 < 0xA0u) return 0;
-            if (c == 0xEDu && c1 >= 0xA0u) return 0;
-            i += 3;
-        } else if ((c & 0xF8u) == 0xF0u) {
-            if (i + 3 >= len || c > 0xF4u) return 0;
-            unsigned char c1 = (unsigned char)s[i + 1];
-            unsigned char c2 = (unsigned char)s[i + 2];
-            unsigned char c3 = (unsigned char)s[i + 3];
-            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u || (c3 & 0xC0u) != 0x80u) return 0;
-            if (c == 0xF0u && c1 < 0x90u) return 0;
-            if (c == 0xF4u && c1 >= 0x90u) return 0;
-            i += 4;
-        } else {
-            return 0;
+        if (c < 0x80u) { i++; continue; }
+        size_t need = (c >= 0xC2u && c <= 0xDFu) ? 2u
+                    : (c >= 0xE0u && c <= 0xEFu) ? 3u
+                    : (c >= 0xF0u && c <= 0xF4u) ? 4u : 0u;
+        if (!need || i + need > len) return 0;
+        unsigned char c1 = (unsigned char)s[i + 1u];
+        for (size_t k = 1u; k < need; k++) {
+            if (((unsigned char)s[i + k] & 0xC0u) != 0x80u) return 0;
         }
+        if ((c == 0xE0u && c1 < 0xA0u) || (c == 0xEDu && c1 >= 0xA0u) ||
+            (c == 0xF0u && c1 < 0x90u) || (c == 0xF4u && c1 >= 0x90u)) return 0;
+        i += need;
     }
     return 1;
 }
@@ -159,16 +143,6 @@ static int is_blank_utf8(const char *s, size_t len) {
 }
 
 #ifdef SLIME_HAS_ACCESSKIT
-static size_t utf8_char_count(const char *s, size_t len) {
-    size_t count = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (((unsigned char)s[i] & 0xC0u) != 0x80u) {
-            count++;
-        }
-    }
-    return count;
-}
-
 static size_t utf8_byte_to_char_idx(const char *s, size_t len, size_t byte_off) {
     if (byte_off > len) byte_off = len;
     size_t idx = 0;
@@ -180,7 +154,7 @@ static size_t utf8_byte_to_char_idx(const char *s, size_t len, size_t byte_off) 
 
 static size_t utf8_char_lengths(const char *s, size_t len, uint8_t **out_lens) {
     *out_lens = NULL;
-    size_t count = utf8_char_count(s, len);
+    size_t count = utf8_byte_to_char_idx(s, len, len);
     if (count == 0) return 0;
     uint8_t *lens = (uint8_t *)malloc(count);
     if (!lens) return 0;
@@ -374,26 +348,25 @@ static struct accesskit_tree_update *build_tree_update_locked(const slime_a11y_v
         if (n->role == SLIME_DESKTOP_ROLE_LABEL) {
             /* AccessKit's AT-SPI2 bridge exposes a label's text from `value`,
              * while VoiceOver/NSAccessibility also reads `label`. */
+            const char *lbl = n->name;
+            size_t lbl_len = n->name_len;
+            char *comb = NULL;
             if (n->value && n->value_len > 0 && strcmp(n->value, n->name) != 0) {
                 size_t comb_len = n->name_len + 2u + n->value_len;
-                char *comb = (char *)malloc(comb_len + 1u);
+                comb = (char *)malloc(comb_len + 1u);
                 if (comb) {
                     memcpy(comb, n->name, n->name_len);
                     comb[n->name_len] = ':';
                     comb[n->name_len + 1u] = ' ';
                     memcpy(comb + n->name_len + 2u, n->value, n->value_len);
                     comb[comb_len] = '\0';
-                    accesskit_node_set_label_with_length(ak, comb, comb_len);
-                    accesskit_node_set_value_with_length(ak, comb, comb_len);
-                    free(comb);
-                } else {
-                    accesskit_node_set_label_with_length(ak, n->name, n->name_len);
-                    accesskit_node_set_value_with_length(ak, n->name, n->name_len);
+                    lbl = comb;
+                    lbl_len = comb_len;
                 }
-            } else {
-                accesskit_node_set_label_with_length(ak, n->name, n->name_len);
-                accesskit_node_set_value_with_length(ak, n->name, n->name_len);
             }
+            accesskit_node_set_label_with_length(ak, lbl, lbl_len);
+            accesskit_node_set_value_with_length(ak, lbl, lbl_len);
+            free(comb);
         } else {
             accesskit_node_set_label_with_length(ak, n->name, n->name_len);
             if (n->value && n->value_len > 0) {

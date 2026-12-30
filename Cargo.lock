@@ -943,6 +943,15 @@ name = "slime-math"
 version = "0.0.10"
 
 [[package]]
+name = "slime-migrate"
+version = "0.0.10"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "slime-mir"
 version = "0.0.10"
 

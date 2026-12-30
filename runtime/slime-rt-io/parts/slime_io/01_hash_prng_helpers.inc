@@ -91,16 +91,6 @@ double slime_rng_next_f64(slime_rng_t *rng) {
     return (double)(slime_rng_next_u64(rng) >> 11) * (1.0 / 9007199254740992.0);
 }
 
-void slime_rng_fill_bytes(slime_rng_t *rng, uint8_t *dst, size_t len) {
-    size_t i = 0;
-    while (i < len) {
-        uint64_t w = slime_rng_next_u64(rng);
-        for (int b = 0; b < 8 && i < len; b++) {
-            dst[i++] = (uint8_t)(w >> (b * 8));
-        }
-    }
-}
-
 void slime_io_free_buf(uint8_t *buf) { free(buf); }
 
 void slime_io_free_names(char **names, size_t count) {
