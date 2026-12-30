@@ -157,7 +157,7 @@ fn ok() {
     );
     assert_err(
         r#"
-struct Pair { first: str, second: str }
+view struct Pair { first: str, second: str }
 fn bad() {
     let mut a = String.from("one")
     let mut b = String.from("two")
@@ -172,7 +172,7 @@ fn bad() {
     );
     assert_ok(
         r#"
-struct Pair { first: str, second: str }
+view struct Pair { first: str, second: str }
 fn ok() {
     let mut a = String.from("one")
     let mut b = String.from("two")

@@ -409,13 +409,22 @@ pub(crate) fn transfer_block(
     );
 }
 
-pub(crate) fn can_hold_borrow(module: &Module, ty: &Type, seen: &mut BTreeSet<(bool, usize)>) -> bool {
+pub(crate) fn can_hold_borrow(module: &Module, ty: &Type, seen: &mut BTreeSet<(u8, usize)>) -> bool {
     match ty {
         Type::Ref { .. } | Type::Slice { .. } | Type::ColumnsView { .. } => true,
         Type::Tuple(elems) => elems.iter().any(|t| can_hold_borrow(module, t, seen)),
         Type::Array(elem, _) => can_hold_borrow(module, elem, seen),
+        Type::Table(id) | Type::Columns(id) => {
+            if !seen.insert((2, id.index())) {
+                return false;
+            }
+            module
+                .table_types
+                .get(id.index())
+                .is_some_and(|tt| can_hold_borrow(module, &tt.elem_ty, seen))
+        }
         Type::Struct(sid) => {
-            if !seen.insert((false, sid.index())) {
+            if !seen.insert((0, sid.index())) {
                 return false;
             }
             module.structs[sid.index()]
@@ -424,7 +433,7 @@ pub(crate) fn can_hold_borrow(module: &Module, ty: &Type, seen: &mut BTreeSet<(b
                 .any(|f| can_hold_borrow(module, &f.ty, seen))
         }
         Type::Enum(eid) => {
-            if !seen.insert((true, eid.index())) {
+            if !seen.insert((1, eid.index())) {
                 return false;
             }
             module.enums[eid.index()]

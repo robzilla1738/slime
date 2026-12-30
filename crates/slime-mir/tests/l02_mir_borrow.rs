@@ -130,7 +130,16 @@ fn deref_reborrow_and_immutable_deref_write_enforce_exclusivity() {
         });
         m.add_function(f);
         let errs = verify_all(&mut m).expect_err("writing through immutable ref");
-        assert!(errs.iter().any(|d| d.code == "E_ALIAS_CONFLICT"), "{errs:?}");
+        assert!(
+            errs.iter().any(|d| d.code == "E_MUTABILITY"),
+            "verify_all should reject immutable deref write: {errs:?}"
+        );
+        let direct = check_and_insert_drops(&mut m)
+            .expect_err("standalone borrow checker must also reject immutable deref write");
+        assert!(
+            direct.iter().any(|d| d.code == "E_ALIAS_CONFLICT"),
+            "{direct:?}"
+        );
     }
 
     // Control: sequential reborrow use then parent read -> MUST pass.
@@ -195,10 +204,10 @@ fn projected_call_args_detect_aliasing_and_allow_disjoint_fields() {
         inner: Box::new(Type::U32),
     };
     let pair_ty = Type::Tuple(vec![ref_mut.clone(), ref_mut.clone()]);
-    let build = |arg0: Place, arg1: Place| {
+    let build = |arg0: Place, arg1: Place, arg1_ty: Type| {
         let mut m = Module::new("proj_call_alias");
         let sig = m.intern_sig(FuncSig {
-            params: vec![ref_mut.clone(), ref_mut.clone()],
+            params: vec![ref_mut.clone(), arg1_ty],
             ret: Type::Unit,
         });
         let mut f = Function::new("call_pair", Type::Unit, sp(0, 50));
@@ -252,15 +261,15 @@ fn projected_call_args_detect_aliasing_and_allow_disjoint_fields() {
 
     let pair = LocalId(5);
     let x = LocalId(0);
-    let errs_dup = build(Place::local(pair).field(0), Place::local(pair).field(0))
+    let errs_dup = build(Place::local(pair).field(0), Place::local(pair).field(0), ref_mut.clone())
         .expect_err("passing pair.0 and pair.0 must fail");
     assert!(errs_dup.iter().any(|d| d.code == "E_ALIAS_CONFLICT"), "{errs_dup:?}");
 
-    let errs_owner = build(Place::local(pair).field(0), Place::local(x))
+    let errs_owner = build(Place::local(pair).field(0), Place::local(x), Type::U32)
         .expect_err("passing pair.0 (borrowing x) and x must fail");
     assert!(errs_owner.iter().any(|d| d.code == "E_ALIAS_CONFLICT"), "{errs_owner:?}");
 
-    build(Place::local(pair).field(0), Place::local(pair).field(1))
+    build(Place::local(pair).field(0), Place::local(pair).field(1), ref_mut.clone())
         .expect("passing disjoint pair.0 and pair.1 must pass");
 }
 

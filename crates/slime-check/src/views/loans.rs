@@ -93,8 +93,8 @@ pub(crate) fn collect_expr_view_origins(
             };
             for (i, e) in elems.iter().enumerate() {
                 let slot_ty = slot_tys.and_then(|ts| ts.get(i));
-                if slot_ty.is_some_and(contains_return_view)
-                    || (slot_ty.is_none() && expr_types.get(&e.id).map_or(true, contains_return_view))
+                if slot_ty.is_some_and(|t| contains_return_view_in(hir, t))
+                    || (slot_ty.is_none() && expr_types.get(&e.id).map_or(true, |t| contains_return_view_in(hir, t)))
                 {
                     collect_expr_view_origins(hir, e, slot_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                 }
@@ -113,11 +113,11 @@ pub(crate) fn collect_expr_view_origins(
                                 (BuiltinSym::Err, Some(Ty::Result(_, err))) => Some(err.as_ref()),
                                 _ => None,
                             };
-                            if inner_ty.is_some_and(contains_return_view)
+                            if inner_ty.is_some_and(|t| contains_return_view_in(hir, t))
                                 || (inner_ty.is_none()
                                     && expr_types
                                         .get(&arg.value.id)
-                                        .map_or(true, contains_return_view))
+                                        .map_or(true, |t| contains_return_view_in(hir, t)))
                             {
                                 collect_expr_view_origins(hir, &arg.value, inner_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                             }
@@ -126,10 +126,27 @@ pub(crate) fn collect_expr_view_origins(
                     }
                     Resolution::Def(did) => {
                         if let Some(sig) = fn_sigs.get(did) {
-                            for (arg_index, param_index) in
-                                call_arg_param_indices(sig, false, args)
-                            {
-                                if sig.return_loans.borrows_param(param_index) {
+                            let slots = call_arg_param_indices(sig, false, args);
+                            let gen = if sig.return_loans.is_empty() {
+                                let arg_exprs: Vec<_> = slots
+                                    .iter()
+                                    .map(|&(ai, pi)| (pi, &args[ai].value))
+                                    .collect();
+                                generic_ret_borrowed_params(
+                                    hir,
+                                    sig,
+                                    expr_types.get(&expr.id),
+                                    expected_ty,
+                                    &arg_exprs,
+                                    expr_types,
+                                )
+                            } else {
+                                Vec::new()
+                            };
+                            for (arg_index, param_index) in slots {
+                                if sig.return_loans.borrows_param(param_index)
+                                    || gen.contains(&param_index)
+                                {
                                     collect_expr_view_origins(hir, &args[arg_index].value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                                 }
                             }
@@ -140,7 +157,7 @@ pub(crate) fn collect_expr_view_origins(
                 }
             }
             for arg in args {
-                if expr_types.get(&arg.value.id).map_or(true, contains_return_view) {
+                if expr_types.get(&arg.value.id).map_or(true, |t| contains_return_view_in(hir, t)) {
                     collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                 }
             }
@@ -156,11 +173,28 @@ pub(crate) fn collect_expr_view_origins(
                     let is_generic_std = sig.return_loans.is_empty()
                         && hir.fns.get(&mid).is_some_and(|f| f.builtin_owner.is_some());
                     if !is_generic_std {
-                        if sig.return_loans.borrows_param(0) {
+                        let slots = call_arg_param_indices(sig, true, args);
+                        let gen = if sig.return_loans.is_empty() {
+                            let mut arg_exprs = vec![(0, base.as_ref())];
+                            arg_exprs.extend(slots.iter().map(|&(ai, pi)| (pi, &args[ai].value)));
+                            generic_ret_borrowed_params(
+                                hir,
+                                sig,
+                                expr_types.get(&expr.id),
+                                expected_ty,
+                                &arg_exprs,
+                                expr_types,
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        if sig.return_loans.borrows_param(0) || gen.contains(&0) {
                             collect_expr_view_origins(hir, base, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                         }
-                        for (arg_index, param_index) in call_arg_param_indices(sig, true, args) {
-                            if sig.return_loans.borrows_param(param_index) {
+                        for (arg_index, param_index) in slots {
+                            if sig.return_loans.borrows_param(param_index)
+                                || gen.contains(&param_index)
+                            {
                                 collect_expr_view_origins(hir, &args[arg_index].value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                             }
                         }
@@ -174,7 +208,7 @@ pub(crate) fn collect_expr_view_origins(
             }
             collect_expr_view_origins(hir, base, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
             for arg in args {
-                if expr_types.get(&arg.value.id).map_or(true, contains_return_view) {
+                if expr_types.get(&arg.value.id).map_or(true, |t| contains_return_view_in(hir, t)) {
                     collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                 }
             }
@@ -189,7 +223,7 @@ pub(crate) fn collect_expr_view_origins(
                 temps.push(expr.span);
             } else {
                 for (_, fexpr, _) in fields {
-                    if expr_types.get(&fexpr.id).map_or(true, contains_return_view) {
+                    if expr_types.get(&fexpr.id).map_or(true, |t| contains_return_view_in(hir, t)) {
                         collect_expr_view_origins(hir, fexpr, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                     }
                 }
@@ -200,7 +234,7 @@ pub(crate) fn collect_expr_view_origins(
         }
         HirExprKind::EnumShorthand { args: Some(args), .. } => {
             for arg in args {
-                if expr_types.get(&arg.value.id).map_or(true, contains_return_view) {
+                if expr_types.get(&arg.value.id).map_or(true, |t| contains_return_view_in(hir, t)) {
                     collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                 }
             }
@@ -259,6 +293,14 @@ pub(crate) fn resolve_method_def(
         if let Some(&mid) = hir.builtin_inherent_methods.get(&(sym, method.to_owned())) {
             return Some(mid);
         }
+    }
+    if let Ty::DynTrait(tid) | Ty::BoxDyn(tid) = base_ty {
+        return hir.traits.get(tid).and_then(|tr| {
+            tr.methods
+                .iter()
+                .copied()
+                .find(|mid| hir.fns.get(mid).is_some_and(|f| f.name == method))
+        });
     }
     let owner = match base_ty {
         Ty::Named(did, _) => Some(*did),
@@ -845,6 +887,36 @@ impl<'a> LoanAnalyzer<'a> {
                                         );
                                     }
                                 }
+                            } else {
+                                let slots = call_arg_param_indices(sig, false, args);
+                                let arg_exprs: Vec<_> = slots
+                                    .iter()
+                                    .map(|&(ai, pi)| (pi, &args[ai].value))
+                                    .collect();
+                                let gen = generic_ret_borrowed_params(
+                                    self.hir,
+                                    sig,
+                                    self.expr_types.get(&expr.id),
+                                    None,
+                                    &arg_exprs,
+                                    self.expr_types,
+                                );
+                                let ret_mut = self
+                                    .expr_types
+                                    .get(&expr.id)
+                                    .is_some_and(|t| contains_mut_view_in(self.hir, t));
+                                for (arg_index, param_index) in slots {
+                                    if gen.contains(&param_index) {
+                                        let is_mut = ret_mut
+                                            && sig.params[param_index].1 == ParamMode::Mut;
+                                        self.add_place_loan(
+                                            &args[arg_index].value,
+                                            is_mut,
+                                            expr.span,
+                                            out,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -906,11 +978,56 @@ impl<'a> LoanAnalyzer<'a> {
                                     );
                                 }
                             }
+                        } else {
+                            let slots = call_arg_param_indices(sig, true, args);
+                            let mut arg_exprs = vec![(0, base.as_ref())];
+                            arg_exprs.extend(slots.iter().map(|&(ai, pi)| (pi, &args[ai].value)));
+                            let gen = generic_ret_borrowed_params(
+                                self.hir,
+                                sig,
+                                self.expr_types.get(&expr.id),
+                                None,
+                                &arg_exprs,
+                                self.expr_types,
+                            );
+                            if !gen.is_empty() {
+                                loans_from_sig = true;
+                                let ret_mut = self
+                                    .expr_types
+                                    .get(&expr.id)
+                                    .is_some_and(|t| contains_mut_view_in(self.hir, t));
+                                if gen.contains(&0) {
+                                    let is_mut = ret_mut && sig.params[0].1 == ParamMode::Mut;
+                                    self.add_place_loan(base, is_mut, expr.span, out);
+                                }
+                                for (arg_index, param_index) in slots {
+                                    if gen.contains(&param_index) {
+                                        let is_mut = ret_mut
+                                            && sig.params[param_index].1 == ParamMode::Mut;
+                                        self.add_place_loan(
+                                            &args[arg_index].value,
+                                            is_mut,
+                                            expr.span,
+                                            out,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 if !loans_from_sig {
-                    if matches!(method.as_str(), "pop" | "next" | "remove" | "swap_remove")
+                    if matches!(
+                        self.expr_types.get(&base.id),
+                        Some(Ty::TypeRef(inner)) if matches!(
+                            inner.as_ref(),
+                            Ty::Named(id, _) if self.hir.enums.contains_key(id)
+                        )
+                    ) {
+                        for arg in args {
+                            self.collect_expr_loans(&arg.value, out, include_self_view);
+                        }
+                    } else if matches!(method.as_str(), "pop" | "next" | "remove" | "swap_remove")
                         && self.expr_types.get(&base.id).is_some_and(|base_ty| {
                             let base_ty = match base_ty {
                                 Ty::View(inner) | Ty::MutView(inner) => inner.as_ref(),

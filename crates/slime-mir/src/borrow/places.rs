@@ -159,7 +159,7 @@ pub(crate) fn check_operand(
                     return;
                 }
             }
-            check_write_exclusivity(func, place, state, span, diags);
+            check_write_exclusivity(module, func, place, state, span, diags);
             if place.is_plain_local() {
                 state.moves.set_moved(place.local.index());
                 state.remove_heap_alloc(place.local);
@@ -236,7 +236,25 @@ pub(crate) fn check_borrow_exclusivity(
     span: Span,
     diags: &mut Vec<MirDiagnostic>,
 ) {
+    check_borrow_exclusivity_excluding(func, target, mutable, range, col_fields, state, span, diags, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_borrow_exclusivity_excluding(
+    func: &Function,
+    target: &Place,
+    mutable: bool,
+    range: Option<BorrowRange>,
+    col_fields: Option<&[u32]>,
+    state: &FlowState,
+    span: Span,
+    diags: &mut Vec<MirDiagnostic>,
+    skip_view_borrower: Option<LocalId>,
+) {
     for brw in state.loans_on(target.local) {
+        if skip_view_borrower == Some(brw.borrower) && brw.target == *target && brw.is_view {
+            continue;
+        }
         if state.conflicts(&brw.target, target)
             && ranges_overlap(brw.range, range)
             && col_fields_overlap(brw.col_fields.as_deref(), col_fields)
@@ -269,10 +287,6 @@ pub(crate) fn check_read_exclusivity(
     span: Span,
     diags: &mut Vec<MirDiagnostic>,
 ) {
-    // Accessing through a borrowing local itself (e.g. `*r`) is allowed.
-    if place.projections.first() == Some(&Projection::Deref) && state.borrows.contains_key(&place.local) {
-        return;
-    }
     for brw in state.loans_on(place.local) {
         if brw.borrower == place.local && place.is_plain_local() {
             continue;
@@ -299,14 +313,45 @@ pub(crate) fn check_read_exclusivity(
 }
 
 pub(crate) fn check_write_exclusivity(
+    module: &Module,
     func: &Function,
     place: &Place,
     state: &FlowState,
     span: Span,
     diags: &mut Vec<MirDiagnostic>,
 ) {
-    if place.projections.first() == Some(&Projection::Deref) && state.borrows.contains_key(&place.local) {
-        return;
+    // Reject writes through shared references or immutable slices even if
+    // `check_and_insert_drops` runs without `verify_module`.
+    let mut cur_ty = &func.locals[place.local.index()].ty;
+    for proj in &place.projections {
+        match (cur_ty, proj) {
+            (Type::Ref { mutable: false, .. } | Type::Slice { mutable: false, .. }, Projection::Deref | Projection::Index(_)) => {
+                let place_name = display_local_label(func, place.local);
+                diags.push(
+                    MirDiagnostic::error(
+                        "E_ALIAS_CONFLICT",
+                        format!("cannot mutate through immutable borrow {place_name}"),
+                        span,
+                    )
+                    .with_func(&func.name),
+                );
+                break;
+            }
+            (Type::Ref { inner, .. }, Projection::Deref) => cur_ty = inner,
+            (Type::Slice { elem, .. } | Type::Array(elem, _), Projection::Index(_)) => cur_ty = elem,
+            (Type::Tuple(elems), Projection::Field(i)) => {
+                let Some(next) = elems.get(*i as usize) else { break };
+                cur_ty = next;
+            }
+            (Type::Struct(sid), Projection::Field(i)) => {
+                let Some(next) = module.structs.get(sid.index()).and_then(|s| s.fields.get(*i as usize)) else { break };
+                cur_ty = &next.ty;
+            }
+            (Type::Enum(_), Projection::Downcast(_)) => {
+                break;
+            }
+            _ => break,
+        }
     }
     for brw in state.loans_on(place.local) {
         if state.conflicts(&brw.target, place) {
@@ -338,14 +383,12 @@ pub(crate) fn check_call_arg_aliasing(
         .iter()
         .map(|arg| match arg {
             Operand::Copy(p) | Operand::Move(p) => {
-                if p.is_plain_local() {
-                    let loans = state.borrows_for(p.local);
-                    if !loans.is_empty() {
-                        return loans
-                            .iter()
-                            .map(|brw| (brw.target.clone(), brw.mutable, brw.range, brw.col_fields.as_deref()))
-                            .collect();
-                    }
+                let loans: Vec<_> = state.projected_loans(p).map(|(brw, _)| brw).collect();
+                if !loans.is_empty() {
+                    return loans
+                        .into_iter()
+                        .map(|brw| (brw.target.clone(), brw.mutable, brw.range, brw.col_fields.as_deref()))
+                        .collect();
                 }
                 vec![(p.clone(), false, None, None)]
             }

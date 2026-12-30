@@ -2780,6 +2780,39 @@ pub fn verify_semantic_contracts(
                 );
             }
         }
+        for expected in &module.carried_type_transfer {
+            if expected.value.status != TransferStatus::Violated {
+                continue;
+            }
+            let expected_name = normalize_pkg_qualifiers(&expected.value.name, owner);
+            let in_scope = owner.is_none()
+                || pkg_owner_of(&expected.value.name) == owner
+                || contract.transfer_obligations.iter().any(|ob| {
+                    normalize_pkg_qualifiers(&ob.value.detail, owner) == expected_name
+                });
+            if !in_scope {
+                continue;
+            }
+            let declared_present = contract.type_transfer.iter().any(|fact| {
+                normalize_pkg_qualifiers(&fact.value.name, owner) == expected_name
+                    && fact.value.requirement == expected.value.requirement
+            });
+            if !declared_present {
+                diagnostics.push(
+                    MirDiagnostic::error(
+                        "E_CONTRACT_MISMATCH",
+                        format!(
+                            "contract for `{}` omits carried violated type_transfer `{}` ({})",
+                            contract.function,
+                            expected.value.name,
+                            expected.value.requirement.as_str(),
+                        ),
+                        if expected.span.is_synthetic() { func.span } else { expected.span },
+                    )
+                    .with_func(&contract.function),
+                );
+            }
+        }
     }
     if diagnostics.is_empty() {
         Ok(())

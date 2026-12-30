@@ -159,10 +159,11 @@ impl<'a> MirLowerCtx<'a> {
             fixed_clock::add_clock_param(&mut bc, span);
         }
         fixed_clock::reserve_callback_slot(&self.module, &mut bc.func);
-        // Generic `std/` combinators (e.g. `Result<T, E>.map`, `Option<T>.ok_or`) may be
-        // instantiated with borrowed views like `str`; propagate shared-borrow loan bits
-        // from concrete view-carrying parameters when HIR had unsubstituted type params.
-        if hfn.builtin_owner.is_some()
+        // Generic functions and `std/` combinators (e.g. `fn id<T>(x: T) -> T`,
+        // `Result<T, E>.map`, `Option<T>.ok_or`) may be instantiated with borrowed views
+        // like `str`; propagate return-loan bits from concrete view-carrying parameters
+        // when HIR had unsubstituted type params.
+        if (hfn.builtin_owner.is_some() || !hfn.generics.is_empty())
             && bc.func.return_loan_shared_mask == 0
             && bc.func.return_loan_mut_mask == 0
             && slime_mir::verify::contains_borrow(&self.module, &bc.func.ret_ty)

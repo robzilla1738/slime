@@ -133,20 +133,45 @@ pub(crate) fn returns_only_declared_loans(module: &Module, func: &Function) -> b
                         | Rvalue::TableNew { .. }
                         | Rvalue::TableLen { .. }
                         | Rvalue::TableContains { .. }
-                        | Rvalue::TableGet { .. }
-                        | Rvalue::TableInsert { .. }
-                        | Rvalue::TableTryInsert { .. }
-                        | Rvalue::TableGetAt { .. }
                         | Rvalue::TableHandleAt { .. }
                         | Rvalue::ColumnsNew { .. }
                         | Rvalue::ColumnsLen { .. }
                         | Rvalue::ColumnsCap { .. }
-                        | Rvalue::ColumnsTryPush { .. }
-                        | Rvalue::ColumnsGetAt { .. }
                         | Rvalue::ColumnsViewLen { .. }
-                        | Rvalue::TableIntoColumns { .. }
-                        | Rvalue::ColumnsIntoTable { .. }
                         | Rvalue::Alloc { .. } => LoanOrigin::default(),
+                        Rvalue::TableInsert { table, value }
+                        | Rvalue::TableTryInsert { table, value, .. }
+                        | Rvalue::ColumnsTryPush { columns: table, value, .. } => {
+                            if let Operand::Copy(src) | Operand::Move(src) = value {
+                                if place_type(module, func, src)
+                                    .is_ok_and(|(ty, _)| contains_borrow(module, &ty))
+                                {
+                                    let vo = op_origin(&origins, value);
+                                    if vo != LoanOrigin::default() {
+                                        origins.entry(table.local.index()).or_default().join(vo);
+                                    }
+                                }
+                            }
+                            LoanOrigin::default()
+                        }
+                        Rvalue::TableGet { table, .. }
+                        | Rvalue::TableGetAt { table, .. }
+                        | Rvalue::ColumnsGetAt { columns: table, .. }
+                        | Rvalue::TableIntoColumns { table }
+                        | Rvalue::ColumnsIntoTable { columns: table, .. } => {
+                            if func
+                                .locals
+                                .get(place.local.index())
+                                .is_some_and(|l| contains_borrow(module, &l.ty))
+                            {
+                                origins
+                                    .get(&table.local.index())
+                                    .copied()
+                                    .unwrap_or_default()
+                            } else {
+                                LoanOrigin::default()
+                            }
+                        }
                         Rvalue::Use(op) | Rvalue::Cast { operand: op, .. } => {
                             op_origin(&origins, op)
                         }
@@ -229,9 +254,45 @@ pub(crate) fn returns_only_declared_loans(module: &Module, func: &Function) -> b
                     };
                     write_origin(&mut origins, place, rv_origin);
                 }
+                Statement::TableSet { table, value, .. }
+                | Statement::TableSetAt { table, value, .. }
+                | Statement::ColumnsPush { columns: table, value, .. }
+                | Statement::ColumnsSetAt { columns: table, value, .. } => {
+                    if let Operand::Copy(src) | Operand::Move(src) = value {
+                        if place_type(module, func, src)
+                            .is_ok_and(|(ty, _)| contains_borrow(module, &ty))
+                        {
+                            let vo = op_origin(&origins, value);
+                            if vo != LoanOrigin::default() {
+                                origins.entry(table.local.index()).or_default().join(vo);
+                            }
+                        }
+                    }
+                }
+                Statement::ColumnsPop { columns, dst: Some(d), .. }
+                | Statement::ColumnsRemove { columns, dst: Some(d), .. }
+                | Statement::ColumnsSwapRemove { columns, dst: Some(d), .. }
+                    if func
+                        .locals
+                        .get(d.local.index())
+                        .is_some_and(|l| contains_borrow(module, &l.ty)) =>
+                {
+                    let co = origins
+                        .get(&columns.local.index())
+                        .copied()
+                        .unwrap_or_default();
+                    write_origin(&mut origins, d, co);
+                }
+                Statement::Swap { a, b, .. } => {
+                    let oa = origins.get(&a.local.index()).copied().unwrap_or_default();
+                    let ob = origins.get(&b.local.index()).copied().unwrap_or_default();
+                    write_origin(&mut origins, a, ob);
+                    write_origin(&mut origins, b, oa);
+                }
                 Statement::CapabilityCall { dst: Some(d), .. }
                 | Statement::TableRemove { dst: Some(d), .. }
                 | Statement::TableSwapRemove { dst: Some(d), .. }
+                | Statement::ColumnsWithAt { dst: Some(d), .. }
                     if func
                         .locals
                         .get(d.local.index())

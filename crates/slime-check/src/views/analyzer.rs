@@ -194,8 +194,25 @@ impl<'a> LoanAnalyzer<'a> {
     }
 
     pub(crate) fn binding_loans(&self, local: LocalId, init: &HirExpr) -> Vec<Loan> {
-        if !matches!(self.local_types.get(&local), Some(Ty::Slice(_))) {
-            return self.loans_for_init(init);
+        let local_ty = self.local_types.get(&local);
+        if !matches!(local_ty, Some(Ty::Slice(_))) {
+            let mut loans = self.loans_for_init(init);
+            if loans.is_empty() && !matches!(init.kind, HirExprKind::Literal(_)) {
+                if let Some(ty) = local_ty.filter(|t| contains_return_view_in(self.hir, t)) {
+                    let tracked_static_place = place_path_from_expr(init)
+                        .and_then(|place| self.views.get(&place.root))
+                        .is_some_and(|view| view.sources.is_empty());
+                    if !tracked_static_place && self.view_projection(init, &[]).is_none() {
+                        self.add_place_loan(
+                            init,
+                            contains_mut_view_in(self.hir, ty),
+                            init.span,
+                            &mut loans,
+                        );
+                    }
+                }
+            }
+            return loans;
         }
         let mut loans = Vec::new();
         for_each_view_result(init, &mut |expr| {
@@ -230,7 +247,7 @@ impl<'a> LoanAnalyzer<'a> {
                         &mut loans,
                     );
                 } else if contains_return_view_in(self.hir, init_ty) && !matches!(init.kind, HirExprKind::Literal(_)) {
-                    self.add_place_loan(init, contains_mut_view(init_ty), init.span, &mut loans);
+                    self.add_place_loan(init, contains_mut_view_in(self.hir, init_ty), init.span, &mut loans);
                 }
             }
         }
@@ -272,6 +289,16 @@ impl<'a> LoanAnalyzer<'a> {
     }
 
     pub(crate) fn record_stored_loans(&mut self, dest: &HirExpr, value: &HirExpr, span: Span) {
+        self.record_stored_loans_with_hint(dest, value, span, false);
+    }
+
+    pub(crate) fn record_stored_loans_with_hint(
+        &mut self,
+        dest: &HirExpr,
+        value: &HirExpr,
+        span: Span,
+        force_stores: bool,
+    ) {
         let places = storage_place_paths(
             self.hir,
             dest,
@@ -281,14 +308,24 @@ impl<'a> LoanAnalyzer<'a> {
             self.views,
         );
         for place in places {
-            self.record_stored_loans_place(place, value, span);
+            self.record_stored_loans_place_with_hint(place, value, span, force_stores);
         }
     }
 
     pub(crate) fn record_stored_loans_place(&mut self, place: PlacePath, value: &HirExpr, span: Span) {
+        self.record_stored_loans_place_with_hint(place, value, span, false);
+    }
+
+    pub(crate) fn record_stored_loans_place_with_hint(
+        &mut self,
+        place: PlacePath,
+        value: &HirExpr,
+        span: Span,
+        force_stores: bool,
+    ) {
         let root = place.root;
         let root_ty = self.local_types.get(&root).cloned().unwrap_or(Ty::Error);
-        if !type_stores_view_loans(self.hir, &root_ty) {
+        if !force_stores && !type_stores_view_loans(self.hir, &root_ty) {
             return;
         }
         let value_ty = self.expr_types.get(&value.id).cloned().unwrap_or(Ty::Error);
@@ -434,7 +471,7 @@ impl<'a> LoanAnalyzer<'a> {
                     StorageValueRef::Arg(i) => args.get(i).map(|a| &a.value),
                 };
                 if let Some(src) = src {
-                    self.record_stored_loans(dest, src, span);
+                    self.record_stored_loans_with_hint(dest, src, span, effect.target_known_store);
                 }
             }
         }
