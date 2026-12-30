@@ -765,23 +765,40 @@ static bool slime_bufs_overlap(const float *a, const float *b, uint32_t frames) 
 static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *plugin, const clap_process_t *process) {
     SlimeClapPlugin *p = (SlimeClapPlugin *)plugin->plugin_data;
     if (!p || !process || !p->active || !p->processing) return CLAP_PROCESS_ERROR;
-    if (process->frames_count == 0u || process->audio_outputs_count == 0u || !process->audio_outputs) {
-        return CLAP_PROCESS_CONTINUE;
+    if ((process->audio_inputs_count > 0u && !process->audio_inputs) ||
+        (process->audio_outputs_count > 0u && !process->audio_outputs)) {
+        return CLAP_PROCESS_ERROR;
+    }
+    const clap_input_events_t *in_ev = process->in_events;
+    if (in_ev && ((in_ev->size != NULL) != (in_ev->get != NULL))) {
+        return CLAP_PROCESS_ERROR;
+    }
+    uint32_t ev_count = (in_ev && in_ev->size) ? in_ev->size(in_ev) : 0u;
+    for (uint32_t i = 0u; i < ev_count; i++) {
+        const clap_event_header_t *hdr = in_ev->get(in_ev, i);
+        if (!hdr) continue;
+        if (hdr->size < sizeof(clap_event_header_t)) {
+            return CLAP_PROCESS_ERROR;
+        }
     }
     uint32_t frames = process->frames_count;
-    if (frames < p->min_frames || frames > p->max_frames || (size_t)frames > SIZE_MAX / sizeof(float)) {
-        return CLAP_PROCESS_ERROR;
-    }
-    clap_audio_buffer_t *out = &process->audio_outputs[0];
-    if (out->channel_count < 2u || !out->data32 || !out->data32[0] || !out->data32[1]) {
-        return CLAP_PROCESS_ERROR;
-    }
-    float *left = out->data32[0];
-    float *right = out->data32[1];
-    if (slime_bufs_overlap(left, right, frames)) {
-        return CLAP_PROCESS_ERROR;
-    }
-    if (process->audio_inputs_count > 0u && process->audio_inputs) {
+    bool has_out = (frames > 0u && process->audio_outputs_count > 0u && process->audio_outputs != NULL);
+    float *left = NULL;
+    float *right = NULL;
+    clap_audio_buffer_t *out = NULL;
+    if (has_out) {
+        if (frames < p->min_frames || frames > p->max_frames || (size_t)frames > SIZE_MAX / sizeof(float)) {
+            return CLAP_PROCESS_ERROR;
+        }
+        out = &process->audio_outputs[0];
+        if (out->channel_count < 2u || !out->data32 || !out->data32[0] || !out->data32[1]) {
+            return CLAP_PROCESS_ERROR;
+        }
+        left = out->data32[0];
+        right = out->data32[1];
+        if (slime_bufs_overlap(left, right, frames)) {
+            return CLAP_PROCESS_ERROR;
+        }
         for (uint32_t bi = 0u; bi < process->audio_inputs_count; bi++) {
             const clap_audio_buffer_t *in = &process->audio_inputs[bi];
             if (!in->data32) continue;
@@ -795,19 +812,20 @@ static clap_process_status CLAP_ABI plugin_process(const clap_plugin_t *plugin, 
         }
     }
 
-    const clap_input_events_t *in_ev = process->in_events;
-    uint32_t ev_count = (in_ev && in_ev->size && in_ev->get) ? in_ev->size(in_ev) : 0u;
-    for (uint32_t i = 0u; i < ev_count; i++) {
-        const clap_event_header_t *hdr = in_ev->get(in_ev, i);
-        if (!hdr) continue;
-        if (hdr->size < sizeof(clap_event_header_t)) {
-            return CLAP_PROCESS_ERROR;
-        }
-    }
-
     uint64_t seq = atomic_load_explicit(&p->rt_seq, memory_order_relaxed);
     atomic_store_explicit(&p->rt_seq, seq + 1u, memory_order_seq_cst);
     const slime_dsp_vtable_t *vt = atomic_load_explicit(&p->active_vtable, memory_order_seq_cst);
+
+    if (!has_out) {
+        for (uint32_t i = 0u; i < ev_count; i++) {
+            const clap_event_header_t *hdr = in_ev->get(in_ev, i);
+            if (!hdr) continue;
+            slime_apply_event(p, vt, hdr);
+        }
+        atomic_store_explicit(&p->rt_epoch, vt->epoch, memory_order_release);
+        atomic_store_explicit(&p->rt_seq, seq + 2u, memory_order_release);
+        return CLAP_PROCESS_CONTINUE;
+    }
 
     uint32_t cursor = 0u;
     for (uint32_t i = 0u; i < ev_count; i++) {

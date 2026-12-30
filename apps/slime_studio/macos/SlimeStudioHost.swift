@@ -358,7 +358,7 @@ private func runVerify(outDir: String, durationSec: Double, millionBlocks: Bool)
         final class RenderControl: @unchecked Sendable {
             private let lock = NSLock()
             private var done = false
-            var frames = 0
+            private var frames = 0
             func stop() {
                 lock.lock()
                 done = true
@@ -368,6 +368,16 @@ private func runVerify(outDir: String, durationSec: Double, millionBlocks: Bool)
                 lock.lock()
                 defer { lock.unlock() }
                 return done
+            }
+            func addFrame() {
+                lock.lock()
+                frames += 1
+                lock.unlock()
+            }
+            func frameCount() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return frames
             }
         }
         let renderCtrl = RenderControl()
@@ -402,7 +412,7 @@ private func runVerify(outDir: String, durationSec: Double, millionBlocks: Bool)
                     renc.endEncoding()
                     rcb.commit()
                     rcb.waitUntilCompleted()
-                    renderCtrl.frames += 1
+                    renderCtrl.addFrame()
                 }
             }
             renderGroup.leave()
@@ -445,7 +455,7 @@ private func runVerify(outDir: String, durationSec: Double, millionBlocks: Bool)
         let mp9999 = Double(blockNs[Int(Double(blockCount - 1) * 0.9999)]) / 1000.0
         let mmax = Double(blockNs[blockCount - 1]) / 1000.0
         print(String(format: "[macos] Million-block soak (offline CPU + concurrent Metal 3): blocks=%d sr=48000 frames=128 voices=8 metalFrames=%d p50=%.3fus p99=%.3fus p99.99=%.3fus max=%.3fus underruns=%d nanInf=%d",
-                     blockCount, renderCtrl.frames, mp50, mp99, mp9999, mmax, underruns, nanInf))
+                     blockCount, renderCtrl.frameCount(), mp50, mp99, mp9999, mmax, underruns, nanInf))
         guard underruns == 0 && nanInf == 0 && mp9999 < 1333.4 else {
             fatalError("Million-block real-time gate failed: underruns=\(underruns) nanInf=\(nanInf) p99.99=\(mp9999)us")
         }

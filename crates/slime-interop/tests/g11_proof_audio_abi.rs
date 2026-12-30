@@ -167,6 +167,15 @@ fn audio_cartridge_rejects_blocking_recursion_and_hidden_init() {
     mir_init.functions[0].block_mut(pn).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: SP });
     let err_init = verify_audio_no_alloc(&exp, &mir_init).expect_err("hidden init must fail audio RT check");
     assert!(err_init.iter().any(|m| m.contains("dsp_process") && m.contains("LAZY_TABLE_READY")), "{err_init:?}");
+
+    let mut try_rx = Function::new("poll_chan", Type::Unit, SP);
+    try_rx.intrinsic = Some(MirIntrinsic::ChanTryRecv { elem_ty: Type::I32 });
+    let tb = try_rx.add_block();
+    try_rx.block_mut(tb).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: SP });
+    let mir_try = minimal_mir_with_helper(Some(try_rx));
+    let err_try = extract_audio_contract(&exp, &mir_try, TargetAbi::NATIVE64)
+        .expect_err("ChanTryRecv locks mutexes and must fail audio contract");
+    assert!(err_try.to_string().contains("E_BLOCKING_IN_REAL_TIME"), "{err_try}");
 }
 
 #[test]
@@ -181,10 +190,12 @@ fn worklet_validates_host_buffer_aliasing_length_and_spsc_bounds() {
     std::fs::create_dir_all(&dir).expect("mkdir");
     let mjs = dir.join("g11.worklet.mjs");
     std::fs::write(&mjs, &files.processor_mjs).expect("write mjs");
-    // Check JS validation logic directly via node against minimal fake wasm module.
+    let ring_mjs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../runtime/slime-rt-web/slime_worklet.mjs");
     let script = r#"
 import { pathToFileURL } from "node:url";
 const mod = await import(pathToFileURL(process.argv[1]).href);
+const ringMod = await import(pathToFileURL(process.argv[2]).href);
 const src = mod.SlimeG11DspProcessor.prototype.process.toString();
 const checks = [
   ["aliased outL===outR", src.includes("outL === outR")],
@@ -196,10 +207,42 @@ if (failed.length) {
   console.error("missing worklet checks:", failed.join(", "));
   process.exit(1);
 }
+const dummyWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+for (const bad of [{ sampleRate: -48000 }, { sampleRate: 0 }, { sampleRate: NaN }, { maxBlockFrames: 0 }, { maxBlockFrames: -16 }, { maxBlockFrames: 1.5 }]) {
+  let threw = false;
+  try {
+    new mod.SlimeG11DspProcessor({ processorOptions: { wasmBytes: dummyWasm, ...bad } });
+  } catch (e) {
+    threw = e instanceof RangeError;
+  }
+  if (!threw) {
+    console.error("expected RangeError for", bad);
+    process.exit(1);
+  }
+}
+const prod = new ringMod.SlimeSpscRing({ capacity: 64, strideBytes: 32 });
+const attached = new ringMod.SlimeSpscRing({ buffer: prod.buffer });
+if (attached.capacity !== 64 || attached.strideBytes !== 32) {
+  console.error("attach mismatch:", attached.capacity, attached.strideBytes);
+  process.exit(1);
+}
+for (const badOpt of [{ capacity: 32 }, { strideBytes: 16 }]) {
+  let threw = false;
+  try {
+    new ringMod.SlimeSpscRing({ buffer: prod.buffer, ...badOpt });
+  } catch (e) {
+    threw = e instanceof RangeError;
+  }
+  if (!threw) {
+    console.error("expected RangeError for mismatched attach", badOpt);
+    process.exit(1);
+  }
+}
 "#;
     let out = Command::new("node")
         .args(["--input-type=module", "-e", script])
         .arg(&mjs)
+        .arg(&ring_mjs)
         .output()
         .expect("node");
     let _ = std::fs::remove_dir_all(&dir);

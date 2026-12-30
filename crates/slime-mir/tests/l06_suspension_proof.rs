@@ -22,17 +22,17 @@ fn add_caller(m: &mut Module, name: &str, target: slime_mir::FuncId) -> slime_mi
 }
 
 #[test]
-fn real_time_allows_pure_and_nonblocking_atomics_and_try_chan() {
+fn real_time_allows_pure_and_nonblocking_atomics_and_rejects_mutex_try_chan() {
     let mut m = Module::new("rt_ok");
-    let mut try_recv = Function::new("poll_msg", Type::Unit, SP);
-    try_recv.intrinsic = Some(MirIntrinsic::ChanTryRecv { elem_ty: Type::I32 });
-    let try_id = m.add_function(try_recv);
+    let mut atomic_store = Function::new("store_gain", Type::Unit, SP);
+    atomic_store.intrinsic = Some(MirIntrinsic::AtomicU64Store);
+    let store_id = m.add_function(atomic_store);
 
     let mut atomic_load = Function::new("load_gain", Type::Unit, SP);
     atomic_load.intrinsic = Some(MirIntrinsic::AtomicU64Load);
     let atomic_id = m.add_function(atomic_load);
 
-    let mid = add_caller(&mut m, "step", try_id);
+    let mid = add_caller(&mut m, "step", store_id);
     let mut rt = Function::new("audio_cb", Type::Unit, SP);
     let b0 = rt.add_block();
     let b1 = rt.add_block();
@@ -57,6 +57,19 @@ fn real_time_allows_pure_and_nonblocking_atomics_and_try_chan() {
     assert_eq!(class, ExecutionClass::RealTimeSafe, "unexpected paths: {paths:?}");
     assert!(check_real_time_roots(&m, &[rt_id]).is_ok());
     assert!(check_may_park_roots(&m, &[rt_id]).is_ok());
+
+    // G11 proof: ChanTryRecv / ChanTrySendOwned / ChanRecvState lock OS mutexes
+    // (05b_channels_ops_close.inc: st_mutex_lock, SLIME_REC_TLS_FLUSH, free, wake_task;
+    // Rust crates/slime-tasks/src/sync.rs uses Mutex<ChanState<T>>) and must fail @real_time.
+    let mut mc = Module::new("rt_try_chan_mutex");
+    let mut try_recv = Function::new("poll_msg", Type::Unit, SP);
+    try_recv.intrinsic = Some(MirIntrinsic::ChanTryRecv { elem_ty: Type::I32 });
+    let try_id = mc.add_function(try_recv);
+    let try_root = add_caller(&mut mc, "audio_cb", try_id);
+    let (try_cls, _) = classify_function_execution(&mc, &mc.functions[try_root.index()]);
+    assert_eq!(try_cls, ExecutionClass::WorkerBlocking);
+    let err = check_real_time_roots(&mc, &[try_root]).expect_err("try_recv must fail @real_time");
+    assert!(err.iter().any(|d| d.code == "E_BLOCKING_IN_REAL_TIME"));
 }
 
 #[test]

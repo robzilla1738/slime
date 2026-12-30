@@ -72,14 +72,8 @@ fn passing_controls_pure_atomics_try_chan_and_immutable_global() {
         span: SP,
     });
     let atomic_ld = m.add_function(leaf_intr("atomic_ld", MirIntrinsic::AtomicU64Load));
-    let try_rx = m.add_function(leaf_intr(
-        "try_rx",
-        MirIntrinsic::ChanTryRecv { elem_ty: Type::I32 },
-    ));
-    let try_tx = m.add_function(leaf_intr(
-        "try_tx",
-        MirIntrinsic::ChanTrySendOwned { elem_ty: Type::I32 },
-    ));
+    let atomic_st = m.add_function(leaf_intr("atomic_st", MirIntrinsic::AtomicU64Store));
+    let atomic_b_ld = m.add_function(leaf_intr("atomic_b_ld", MirIntrinsic::AtomicBoolLoad));
     let mut rt = Function::new("dsp_control", Type::Unit, SP);
     rt.is_real_time = true;
     let dst = rt.add_local("k", Type::F32, false, SP);
@@ -100,14 +94,14 @@ fn passing_controls_pure_atomics_try_chan_and_immutable_global() {
         span: SP,
     });
     rt.block_mut(b1).set_term(Terminator::Call {
-        callee: Operand::FuncRef(try_rx),
+        callee: Operand::FuncRef(atomic_st),
         args: vec![],
         dst: None,
         next: b2,
         span: SP,
     });
     rt.block_mut(b2).set_term(Terminator::Call {
-        callee: Operand::FuncRef(try_tx),
+        callee: Operand::FuncRef(atomic_b_ld),
         args: vec![],
         dst: None,
         next: b3,
@@ -122,6 +116,21 @@ fn passing_controls_pure_atomics_try_chan_and_immutable_global() {
     let (class, paths) = classify_function_execution(&m, &m.functions[rt_id.index()]);
     assert_eq!(class, ExecutionClass::RealTimeSafe, "unexpected: {paths:?}");
     assert!(check_real_time_roots(&m, &[rt_id]).is_ok());
+
+    // Channel try_* ops lock OS mutexes, flush the recorder, free memory, and wake tasks.
+    for (name, intr) in [
+        ("try_rx", MirIntrinsic::ChanTryRecv { elem_ty: Type::I32 }),
+        ("try_tx", MirIntrinsic::ChanTrySendOwned { elem_ty: Type::I32 }),
+        ("rx_state", MirIntrinsic::ChanRecvState { elem_ty: Type::I32 }),
+    ] {
+        let mut mc = Module::new(name);
+        let leaf = mc.add_function(leaf_intr(name, intr));
+        let root = mc.add_function(call_fn("audio_cb", leaf));
+        let (cls, _) = classify_function_execution(&mc, &mc.functions[root.index()]);
+        assert_eq!(cls, ExecutionClass::WorkerBlocking, "{name} must be WorkerBlocking");
+        let errs = check_real_time_roots(&mc, &[root]).expect_err(&format!("{name} must fail @real_time"));
+        assert!(errs.iter().any(|d| d.code == "E_BLOCKING_IN_REAL_TIME"), "{name}: {errs:?}");
+    }
 }
 
 #[test]

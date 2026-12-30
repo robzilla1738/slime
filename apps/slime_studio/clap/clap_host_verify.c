@@ -234,6 +234,42 @@ static int verify_host_buffer_guards(const clap_plugin_t *plugin, const clap_out
         return 1;
     }
 
+    /* 6. audio_inputs_count > 0 with NULL audio_inputs, and audio_outputs_count > 0 with NULL audio_outputs. */
+    clap_process_t p_null_in = { .frames_count = BLK, .audio_inputs = NULL, .audio_inputs_count = 1, .audio_outputs = &ok_buf, .audio_outputs_count = 1, .in_events = &eev, .out_events = out_ev };
+    if (plugin->process(plugin, &p_null_in) != CLAP_PROCESS_ERROR) {
+        fprintf(stderr, "expected CLAP_PROCESS_ERROR for NULL audio_inputs with count > 0\n");
+        return 1;
+    }
+    clap_process_t p_null_out = { .frames_count = BLK, .audio_outputs = NULL, .audio_outputs_count = 1, .in_events = &eev, .out_events = out_ev };
+    if (plugin->process(plugin, &p_null_out) != CLAP_PROCESS_ERROR) {
+        fprintf(stderr, "expected CLAP_PROCESS_ERROR for NULL audio_outputs with count > 0\n");
+        return 1;
+    }
+
+    /* 7. Half-NULL in_events vtable. */
+    clap_input_events_t half_ev = { .ctx = &empty, .size = ev_size, .get = NULL };
+    clap_process_t p_half = { .frames_count = BLK, .audio_outputs = &ok_buf, .audio_outputs_count = 1, .in_events = &half_ev, .out_events = out_ev };
+    if (plugin->process(plugin, &p_half) != CLAP_PROCESS_ERROR) {
+        fprintf(stderr, "expected CLAP_PROCESS_ERROR for half-NULL in_events\n");
+        return 1;
+    }
+
+    /* 8. Zero-frame process call still applies valid CLAP_EVENT_PARAM_VALUE events. */
+    const clap_plugin_params_t *pm = (const clap_plugin_params_t *)plugin->get_extension(plugin, CLAP_EXT_PARAMS);
+    clap_event_param_value_t zp = make_param(0u, 0.37);
+    EvList zlist = { .events = { &zp.header }, .count = 1 };
+    clap_input_events_t zev = { .ctx = &zlist, .size = ev_size, .get = ev_get };
+    clap_process_t p_zero = { .frames_count = 0u, .audio_outputs = NULL, .audio_outputs_count = 0u, .in_events = &zev, .out_events = out_ev };
+    if (plugin->process(plugin, &p_zero) != CLAP_PROCESS_CONTINUE) {
+        fprintf(stderr, "expected CLAP_PROCESS_CONTINUE for zero-frame event process\n");
+        return 1;
+    }
+    double zval = 0.0;
+    if (!pm || !pm->get_value(plugin, 0u, &zval) || fabs(zval - 0.37) > 1e-6) {
+        fprintf(stderr, "zero-frame process dropped param event (got %.6f)\n", zval);
+        return 1;
+    }
+
     (void)blk_r;
     return 0;
 }

@@ -329,3 +329,57 @@ pub fn dsp_process(mut state: DspState, params: DspParams, sample_rate: f32, mut
         );
     }
 }
+
+#[test]
+fn generic_sharing_does_not_fold_worker_blocking_into_pure_helper() {
+    let tmp = TempDir::new("share_blk");
+    let src = tmp.0.join("share_blk.slime");
+    fs::write(
+        &src,
+        r#"
+@copy
+pub struct DspState { pub acc: f32 }
+@copy
+pub struct DspParams { pub gain: f32 }
+
+fn pure_id<T>(x: T) -> T { x }
+
+@worker_blocking
+fn blk_id<T>(x: T) -> T { x }
+
+@no_alloc
+@export("dsp_process")
+pub fn process(mut state: DspState, params: DspParams, sr: f32, mut left: [f32], mut right: [f32]) {
+    let _sr = sr
+    let a = pure_id(params.gain)
+    let b = blk_id(a)
+    state.acc = b
+    if left.len() > 0usize && right.len() > 0usize {
+        left[0usize] = b
+        right[0usize] = b
+    }
+}
+"#,
+    )
+    .expect("write");
+
+    let out_dir = tmp.0.join("out_clap");
+    let out = Command::new(slime_bin())
+        .args(["build"])
+        .arg(&src)
+        .args(["--lib", "--target", "clap", "--release", "--out"])
+        .arg(&out_dir)
+        .output()
+        .expect("run slime build");
+    assert!(
+        !out.status.success(),
+        "generic_sharing stripped @worker_blocking from blk_id:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("E_BLOCKING_IN_REAL_TIME") && stderr.contains("blk_id"),
+        "expected E_BLOCKING_IN_REAL_TIME naming blk_id, got:\n{stderr}"
+    );
+}

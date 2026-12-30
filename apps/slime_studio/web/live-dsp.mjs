@@ -165,7 +165,10 @@ function studioDspProducer(pcm) {
         commandFloats = new Float32Array(data.commandBuffer);
         commandCapacity = Atomics.load(commands, CTRL_CAPACITY);
         if (commandCapacity <= 0 || (commandCapacity & (commandCapacity - 1)) !== 0) throw Error("Invalid command ring capacity");
-        commandStride = Atomics.load(commands, CTRL_STRIDE) >>> 2;
+        const rawCommandStride = Atomics.load(commands, CTRL_STRIDE);
+        if (rawCommandStride < 16 || (rawCommandStride & 3) !== 0) throw Error("Invalid command ring stride");
+        if (data.commandBuffer.byteLength < SPSC_HEADER_BYTES + commandCapacity * rawCommandStride) throw Error("Command ring buffer too small");
+        commandStride = rawCommandStride >>> 2;
         if (typeof Atomics.waitAsync !== "function") throw Error("Live DSP requires Atomics.waitAsync");
         active = instantiate(baseline);
         Atomics.store(control, pcm.activeWasm, active._u8.byteLength);

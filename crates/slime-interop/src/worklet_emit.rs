@@ -228,10 +228,12 @@ fn emit_processor_mjs(
     let _ = writeln!(out, "      this._ringStrideWords = stride >>> 2;");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    this._ringDataWords = SPSC_HEADER_BYTES >>> 2;");
-    let _ = writeln!(out, "    this._maxFrames = po.maxBlockFrames > 0 ? (po.maxBlockFrames | 0) : DEFAULT_MAX_FRAMES;");
-    let _ = writeln!(out, "    if (this._maxFrames <= 0 || this._maxFrames > 65536) throw new RangeError(\"maxBlockFrames out of range: \" + this._maxFrames);");
-    let _ = writeln!(out, "    this._sr = po.sampleRate > 0 ? po.sampleRate : (typeof globalThis.sampleRate === \"number\" ? globalThis.sampleRate : 48000);");
-    let _ = writeln!(out, "    if (!Number.isFinite(this._sr) || this._sr <= 0) throw new RangeError(\"sampleRate must be positive and finite\");");
+    let _ = writeln!(out, "    const rawMaxFrames = (po.maxBlockFrames === undefined || po.maxBlockFrames === null) ? DEFAULT_MAX_FRAMES : po.maxBlockFrames;");
+    let _ = writeln!(out, "    if (!Number.isInteger(rawMaxFrames) || rawMaxFrames <= 0 || rawMaxFrames > 65536) throw new RangeError(\"maxBlockFrames out of range: \" + rawMaxFrames);");
+    let _ = writeln!(out, "    this._maxFrames = rawMaxFrames;");
+    let _ = writeln!(out, "    const rawSr = (po.sampleRate === undefined || po.sampleRate === null) ? (typeof globalThis.sampleRate === \"number\" ? globalThis.sampleRate : 48000) : po.sampleRate;");
+    let _ = writeln!(out, "    if (typeof rawSr !== \"number\" || !Number.isFinite(rawSr) || rawSr <= 0) throw new RangeError(\"sampleRate must be positive and finite\");");
+    let _ = writeln!(out, "    this._sr = rawSr;");
     let _ = writeln!(out, "    this._faultCode = 0;");
     let _ = writeln!(out, "    this._lastFrames = -1;");
     let _ = writeln!(out, "    const self = this;");

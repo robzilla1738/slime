@@ -90,6 +90,13 @@ fn classify_intrinsic(func: &Function) -> Option<(ExecutionClass, &'static str)>
         MirIntrinsic::ChanRecv { .. } => Some((ExecutionClass::MayPark, "ChanRecv")),
         MirIntrinsic::ChanRecvWait { .. } => Some((ExecutionClass::MayPark, "ChanRecvWait")),
         MirIntrinsic::ChanSendWait { .. } => Some((ExecutionClass::MayPark, "ChanSendWait")),
+        MirIntrinsic::ChanTrySendOwned { .. } => {
+            Some((ExecutionClass::WorkerBlocking, "ChanTrySendOwned"))
+        }
+        MirIntrinsic::ChanTryRecv { .. } => Some((ExecutionClass::WorkerBlocking, "ChanTryRecv")),
+        MirIntrinsic::ChanRecvState { .. } => {
+            Some((ExecutionClass::WorkerBlocking, "ChanRecvState"))
+        }
         MirIntrinsic::NetWait { .. } => Some((ExecutionClass::MayPark, "NetWait")),
         MirIntrinsic::TaskScopeRun { .. } => Some((ExecutionClass::MayPark, "TaskScopeRun")),
         MirIntrinsic::TaskScopeJoin => Some((ExecutionClass::MayPark, "TaskScopeJoin")),
@@ -111,9 +118,6 @@ fn classify_intrinsic(func: &Function) -> Option<(ExecutionClass, &'static str)>
         | MirIntrinsic::AtomicBoolLoad
         | MirIntrinsic::AtomicBoolStore
         | MirIntrinsic::AtomicBoolSwap
-        | MirIntrinsic::ChanTrySendOwned { .. }
-        | MirIntrinsic::ChanTryRecv { .. }
-        | MirIntrinsic::ChanRecvState { .. }
         | MirIntrinsic::FAsinF32
         | MirIntrinsic::FAcosF32
         | MirIntrinsic::FAsinF64
