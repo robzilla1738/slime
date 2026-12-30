@@ -33,8 +33,8 @@ sys.path.insert(0, str(ROOT / "bench/v008/oracle"))
 import live_oracle as oracle  # noqa: E402
 import live_receipt as receipt  # noqa: E402
 
-CLI_BIN = Path(os.environ.get("DISPATCH_LIVE_CLI", ROOT / "target/dispatch-live/dispatch-live-cli"))
-SERVER_BIN = Path(os.environ.get("DISPATCH_LIVE_SERVER", ROOT / "target/dispatch-live/dispatch-live-server"))
+CLI_BIN = Path(os.environ.get("DISPATCH_LIVE_CLI", ROOT / "target/dispatch-live/dispatch_live_cli"))
+SERVER_BIN = Path(os.environ.get("DISPATCH_LIVE_SERVER", ROOT / "target/dispatch-live/dispatch_live_server"))
 ORIGIN = "http://127.0.0.1:8792"
 
 
@@ -58,7 +58,9 @@ def run_server(db, binary=SERVER_BIN, snapshot=None, seed=None, count=None, extr
     args.extend(extra_args)
     env = dict(os.environ, SLIME_GRANT_NET="loopback", SLIME_GRANT_DB=str(db))
     if snapshot is not None:
-        env["SLIME_GRANT_FS_ROOT"] = str(Path(snapshot).resolve().parent)
+        sp = Path(snapshot).resolve()
+        env["SLIME_GRANT_FS_ROOT"] = str(sp.parent)
+        args[args.index(str(snapshot))] = sp.name
     with subprocess.Popen(args, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         try:
             port = read_port(proc)
@@ -141,7 +143,7 @@ class DispatchLiveCliTests(unittest.TestCase):
             "tick_seq": 0,
         }
         with tempfile.TemporaryDirectory() as work:
-            tmp = Path(work)
+            tmp = Path(work).resolve()
             snap_path = write_snapshot(tmp, snapshot)
             for query in [
                 {"x": 10, "y": 10, "radius": 1},
@@ -155,7 +157,7 @@ class DispatchLiveCliTests(unittest.TestCase):
                 qpath.write_text(oracle.canonical_json(query), encoding="ascii")
                 env = dict(os.environ, SLIME_GRANT_FS_ROOT=str(tmp))
                 proc = subprocess.run(
-                    [str(CLI_BIN), "query", "--snapshot", str(snap_path), "--query", str(qpath)],
+                    [str(CLI_BIN), "query", "--snapshot", snap_path.name, "--query", qpath.name],
                     env=env,
                     capture_output=True,
                     text=True,
@@ -171,7 +173,7 @@ class DispatchLiveCliTests(unittest.TestCase):
             q_all.write_text(oracle.canonical_json({"x": 0, "y": 0, "radius": 65535}), encoding="ascii")
             env = dict(os.environ, SLIME_GRANT_FS_ROOT=str(tmp))
             cproc = subprocess.run(
-                [str(CLI_BIN), "compact", "--snapshot", str(snap_path), "--query", str(q_all)],
+                [str(CLI_BIN), "compact", "--snapshot", snap_path.name, "--query", q_all.name],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -193,7 +195,7 @@ class DispatchLiveCliTests(unittest.TestCase):
             tpath = tmp / "tick.json"
             tpath.write_text(oracle.canonical_json(tick), encoding="ascii")
             tproc = subprocess.run(
-                [str(CLI_BIN), "tick", "--snapshot", str(snap_path), "--tick", str(tpath)],
+                [str(CLI_BIN), "tick", "--snapshot", snap_path.name, "--tick", tpath.name],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -213,9 +215,9 @@ class DispatchLiveCliTests(unittest.TestCase):
                     str(CLI_BIN),
                     "frame",
                     "--snapshot",
-                    str(snap_path),
+                    snap_path.name,
                     "--query",
-                    str(q0path),
+                    q0path.name,
                     "--width",
                     "16",
                     "--height",
@@ -223,7 +225,7 @@ class DispatchLiveCliTests(unittest.TestCase):
                     "--frame-id",
                     "42",
                     "--rgb-out",
-                    str(raw_rgb),
+                    raw_rgb.name,
                 ],
                 env=env,
                 capture_output=True,
@@ -274,7 +276,7 @@ class DispatchLiveServerTests(unittest.TestCase):
             "tick_seq": 0,
         }
         with tempfile.TemporaryDirectory() as work:
-            tmp = Path(work)
+            tmp = Path(work).resolve()
             snap_path = write_snapshot(tmp, initial)
             db = tmp / "live.db"
             steps = []
@@ -424,6 +426,122 @@ class DispatchLiveServerTests(unittest.TestCase):
                 fst, fraw = http_req(port, "GET", f"/frame?x={q0['x']}&y={q0['y']}&radius={q0['radius']}&width=16&height=16&frame_id=0", timeout=60)
                 self.assertEqual(fst, 200, fraw)
                 self.assertTrue(oracle.check_frame(fix["snapshot"], q0, json.loads(fraw)))
+
+    def test_server_race_overflows_empty_cache_invalidation_and_frame_parity(self):
+        self.assertTrue(SERVER_BIN.is_file(), f"missing server binary at {SERVER_BIN}")
+        self.assertTrue(CLI_BIN.is_file(), f"missing CLI binary at {CLI_BIN}")
+        with tempfile.TemporaryDirectory() as work:
+            tmp = Path(work).resolve()
+            # 1. Two-process race on last slot
+            snap = {
+                "generation": 0,
+                "locations": [{"capacity": 1, "closed": 0, "id": 7, "version": 0, "x": 10, "y": 10}],
+                "tick_seq": 0,
+            }
+            sp = write_snapshot(tmp, snap, "race.json")
+            rdb = tmp / "race.db"
+            with run_server(rdb, snapshot=sp) as (_, left), run_server(rdb) as (_, right):
+                gate = threading.Barrier(2)
+
+                def attempt(item):
+                    idx, port = item
+                    gate.wait(timeout=5)
+                    return http_req(port, "POST", "/reserve", {
+                        "generation": 0, "id": idx, "point": 7, "radius": 1, "version": 0, "x": 10, "y": 10,
+                    })
+
+                with ThreadPoolExecutor(2) as pool:
+                    replies = list(pool.map(attempt, [(1, left), (2, right)]))
+                self.assertEqual(sorted(s for s, _ in replies), [201, 409], replies)
+
+                # External SQLite write must invalidate left's PRAGMA data_version cache!
+                with closing(sqlite3.connect(rdb, timeout=5)) as c:
+                    c.execute("UPDATE locations SET capacity=5, version=9 WHERE id=7")
+                    c.commit()
+                st, raw = http_req(left, "GET", "/observe")
+                self.assertEqual(st, 200, raw)
+                self.assertEqual(json.loads(raw)["locations"][0]["capacity"], 5)
+
+                # Malformed GET /query matrix
+                for qs in ["x=01&y=10&radius=1", "x=10&y=10&radius=1&x=10", "x=10&y=10", "x=10&y=10&radius=1&extra=0", "x=32768&y=0&radius=0"]:
+                    mst, mraw = http_req(left, "GET", f"/query?{qs}")
+                    self.assertEqual((mst, mraw), (400, '{"error":"malformed_query","status":400}'), qs)
+
+                # CLI vs server raster.sha256 exact match on current snapshot
+                obs = json.loads(raw)
+                cur_snap = {"generation": obs["generation"], "locations": obs["locations"], "tick_seq": obs["tick_seq"]}
+                cp = write_snapshot(tmp, cur_snap, "cur.json")
+                qp = write_snapshot(tmp, {"x": 10, "y": 10, "radius": 1}, "q.json")
+                env = dict(os.environ, SLIME_GRANT_FS_ROOT=str(tmp))
+                fcli = subprocess.run(
+                    [str(CLI_BIN), "frame", "--snapshot", cp.name, "--query", qp.name, "--width", "16", "--height", "16", "--frame-id", "3"],
+                    env=env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(fcli.returncode, 0, fcli.stderr + fcli.stdout)
+                fsrv_st, fsrv_raw = http_req(left, "GET", "/frame?x=10&y=10&radius=1&width=16&height=16&frame_id=3")
+                self.assertEqual(fsrv_st, 200, fsrv_raw)
+                self.assertEqual(fsrv_raw, fcli.stdout.strip())
+
+            # 2. u64::MAX generation/tick_seq overflow & u32::MAX version/capacity overflow
+            max_snap = {
+                "generation": oracle.U64_MAX,
+                "locations": [{"capacity": oracle.U32_MAX, "closed": 0, "id": 0, "version": oracle.U32_MAX, "x": 10, "y": 10}],
+                "tick_seq": oracle.U64_MAX,
+            }
+            mp = write_snapshot(tmp, max_snap, "max.json")
+            mdb = tmp / "max.db"
+            with run_server(mdb, snapshot=mp) as (_, port):
+                st, raw = http_req(port, "POST", "/reserve", {
+                    "generation": oracle.U64_MAX, "id": 1, "point": 0, "radius": 1, "version": oracle.U32_MAX, "x": 10, "y": 10,
+                })
+                self.assertEqual((st, raw), (409, '{"error":"version_overflow","status":409}'))
+                st, raw = http_req(port, "POST", "/tick", {
+                    "count": 0, "events": [], "generation": oracle.U64_MAX, "seq": oracle.U64_MAX,
+                })
+                self.assertEqual((st, raw), (409, '{"error":"repeated_tick","status":409}'))
+                st, raw = http_req(port, "POST", "/tick", {
+                    "count": 0, "events": [], "generation": oracle.U64_MAX, "seq": oracle.U64_MAX + 1,
+                })
+                self.assertEqual((st, raw), (400, '{"error":"malformed_tick","status":400}'))
+
+            # 3. Empty snapshot and 0-event tick
+            empty_snap = {"generation": 0, "locations": [], "tick_seq": 0}
+            ep = write_snapshot(tmp, empty_snap, "empty.json")
+            edb = tmp / "empty.db"
+            with run_server(edb, snapshot=ep) as (_, port):
+                st, raw = http_req(port, "GET", "/query?x=10&y=10&radius=5")
+                self.assertEqual(st, 200, raw)
+                self.assertEqual(json.loads(raw)["results"], [])
+                st, raw = http_req(port, "POST", "/tick", {"count": 0, "events": [], "generation": 0, "seq": 1})
+                self.assertEqual((st, raw), (200, '{"generation":1,"tick_seq":1}'))
+                st, raw = http_req(port, "GET", "/observe")
+                obs = json.loads(raw)
+                self.assertEqual(obs["ledger"][0]["kind"], "tick")
+                self.assertIsNone(obs["ledger"][0]["point"])
+                self.assertEqual(obs["ledger"][0]["tick_seq"], 1)
+
+            # 4. Streamed snapshot across concurrent WAL writer & startup exit codes
+            denied_db = tmp / "denied.db"
+            r_bad = subprocess.run([str(SERVER_BIN)], capture_output=True, timeout=5)
+            self.assertEqual(r_bad.returncode, 2)
+            r_denied = subprocess.run(
+                [str(SERVER_BIN), "--db", str(denied_db), "--port", "0"],
+                env=dict(os.environ, SLIME_GRANT_NET="loopback"),
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertEqual(r_denied.returncode, 13)
+            self.assertFalse(denied_db.exists())
+            with socket.socket() as occ:
+                occ.bind(("127.0.0.1", 0))
+                occ.listen()
+                r_occ = subprocess.run(
+                    [str(SERVER_BIN), "--db", str(edb), "--port", str(occ.getsockname()[1])],
+                    env=dict(os.environ, SLIME_GRANT_NET="loopback", SLIME_GRANT_DB=str(edb)),
+                    capture_output=True,
+                    timeout=5,
+                )
+                self.assertEqual(r_occ.returncode, 12)
 
 
 if __name__ == "__main__":

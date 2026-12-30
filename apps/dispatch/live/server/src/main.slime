@@ -1,0 +1,1496 @@
+//! Dispatch Live durable loopback HTTP+SQLite server.
+//!
+//! Shares `packages/dispatch_live` with the CLI and offline browser module.
+//! Implements `apps/dispatch/live/CONTRACT.md` (`dispatch-live/1`):
+//! - Lossless `0..u64::MAX` metadata (`generation`, `tick_seq`, `ledger.seq`) stored
+//!   as 16-hex-char lowercase zero-padded TEXT (ASCII order == unsigned u64 order)
+//! - Zero sentinel IDs (`id = 0` and `id = u32::MAX` are first-class)
+//! - Atomic SQLite transactions with `PRAGMA synchronous=FULL` and WAL mode
+//! - Exact idempotency-first reserve, already-cancelled cancel, and atomic tick order
+//! - Canonical wire failures `{"error":"...","status":...}`
+//! - `GET /observe` streaming canonical Observation for `live_receipt.check_trace`
+//! - `GET /frame` computing exact `state_sha256` and `cpu_reference` `exact` raster digest
+//! - `PRAGMA data_version`-guarded in-memory snapshot cache (zero stale reads across processes)
+
+use dispatch_live.{
+    Location, Query, FailureCode, U32_MAX, U64_MAX, COORD_MAX, RADIUS_MAX,
+    failure_status, is_valid_frame_dims,
+    apply_move_location, apply_capacity_location,
+    check_reserve_code, check_cancel_code,
+    next_fixture_location,
+}
+use dispatch_live.wire.{
+    Snapshot, TickEvent, TickRequest, ReserveRequest, CancelRequest,
+    parse_snapshot_json, parse_query_json, parse_reserve_json,
+    parse_cancel_json, parse_tick_json,
+    encode_failure_json, encode_selection_json,
+    encode_reserve_request_json, encode_reserve_receipt_json,
+    encode_cancel_receipt_json, encode_tick_receipt_json,
+    encode_frame_json, push_location_json,
+    sort_locations_by_id, compute_frame_data, select_top_eight_locs,
+}
+use std.utf8.{to_lower_ascii}
+
+struct HttpReply {
+    status: u32,
+    body: Vec<u8>,
+}
+
+struct SnapshotCache {
+    valid: bool,
+    data_version: i64,
+    generation: u64,
+    tick_seq: u64,
+    ledger_seq: u64,
+    locs: Vec<Location>,
+}
+
+const MAX_DL: u64 = 18446744073709551615u64
+const MAX_HEADER_COUNT: u32 = 32u32
+const MAX_HEADER_BYTES: u32 = 8192u32
+const MAX_BODY_BYTES: u32 = 1048576u32
+
+fn str_to_bytes(s: str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.new()
+    let b = s.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        out.push(b[i])
+        i = i + 1usize
+    }
+    out
+}
+
+fn push_ascii_bytes(mut s: String, b: [u8]) {
+    let mut i = 0usize
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 123u8 { s.push_str("{") }
+        else if ch == 125u8 { s.push_str("}") }
+        else if ch == 91u8 { s.push_str("[") }
+        else if ch == 93u8 { s.push_str("]") }
+        else if ch == 34u8 { s.push_str("\"") }
+        else if ch == 58u8 { s.push_str(":") }
+        else if ch == 44u8 { s.push_str(",") }
+        else if ch == 92u8 { s.push_str("\\") }
+        else if ch == 45u8 { s.push_str("-") }
+        else if ch == 95u8 { s.push_str("_") }
+        else if ch == 46u8 { s.push_str(".") }
+        else if ch == 48u8 { s.push_str("0") }
+        else if ch == 49u8 { s.push_str("1") }
+        else if ch == 50u8 { s.push_str("2") }
+        else if ch == 51u8 { s.push_str("3") }
+        else if ch == 52u8 { s.push_str("4") }
+        else if ch == 53u8 { s.push_str("5") }
+        else if ch == 54u8 { s.push_str("6") }
+        else if ch == 55u8 { s.push_str("7") }
+        else if ch == 56u8 { s.push_str("8") }
+        else if ch == 57u8 { s.push_str("9") }
+        else if ch == 97u8 { s.push_str("a") }
+        else if ch == 98u8 { s.push_str("b") }
+        else if ch == 99u8 { s.push_str("c") }
+        else if ch == 100u8 { s.push_str("d") }
+        else if ch == 101u8 { s.push_str("e") }
+        else if ch == 102u8 { s.push_str("f") }
+        else if ch == 103u8 { s.push_str("g") }
+        else if ch == 104u8 { s.push_str("h") }
+        else if ch == 105u8 { s.push_str("i") }
+        else if ch == 106u8 { s.push_str("j") }
+        else if ch == 107u8 { s.push_str("k") }
+        else if ch == 108u8 { s.push_str("l") }
+        else if ch == 109u8 { s.push_str("m") }
+        else if ch == 110u8 { s.push_str("n") }
+        else if ch == 111u8 { s.push_str("o") }
+        else if ch == 112u8 { s.push_str("p") }
+        else if ch == 113u8 { s.push_str("q") }
+        else if ch == 114u8 { s.push_str("r") }
+        else if ch == 115u8 { s.push_str("s") }
+        else if ch == 116u8 { s.push_str("t") }
+        else if ch == 117u8 { s.push_str("u") }
+        else if ch == 118u8 { s.push_str("v") }
+        else if ch == 119u8 { s.push_str("w") }
+        else if ch == 120u8 { s.push_str("x") }
+        else if ch == 121u8 { s.push_str("y") }
+        else if ch == 122u8 { s.push_str("z") }
+        i = i + 1usize
+    }
+}
+
+fn push_json_escaped_ascii(mut s: String, b: [u8]) {
+    s.push_str("\"")
+    let mut i = 0usize
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 34u8 { s.push_str("\\\"") }
+        else if ch == 92u8 { s.push_str("\\\\") }
+        else {
+            let single = [ch]
+            push_ascii_bytes(mut s, single.as_slice())
+        }
+        i = i + 1usize
+    }
+    s.push_str("\"")
+}
+
+fn u64_to_hex16(v: u64) -> String {
+    let hex = "0123456789abcdef".as_bytes()
+    let mut s = String.new()
+    let mut shift = 60u32
+    loop {
+        let nib = ((v >> shift) & 15u64).to_usize()
+        let single = [hex[nib]]
+        push_ascii_bytes(mut s, single.as_slice())
+        if shift == 0u32 { break }
+        shift = shift - 4u32
+    }
+    s
+}
+
+fn parse_u64_hex16(b: [u8]) -> Option<u64> {
+    if b.len() != 16usize { return None }
+    let mut acc = 0u64
+    let mut i = 0usize
+    while i < 16usize {
+        let ch = b[i]
+        let nib = if ch >= 48u8 && ch <= 57u8 {
+            (ch - 48u8).to_u64()
+        } else if ch >= 97u8 && ch <= 102u8 {
+            (ch - 87u8).to_u64()
+        } else {
+            return None
+        }
+        acc = (acc << 4u32) | nib
+        i = i + 1usize
+    }
+    Some(acc)
+}
+
+fn json_reply(status: u32, body: str) -> HttpReply {
+    HttpReply { status: status, body: str_to_bytes(body) }
+}
+
+fn failure_reply(code: FailureCode) -> HttpReply {
+    let body = encode_failure_json(code)
+    HttpReply { status: failure_status(code), body: str_to_bytes(body.as_str()) }
+}
+
+fn err_status_reply(status: u32, code: str) -> HttpReply {
+    let mut s = String.from("{\"error\":\"")
+    s.push_str(code)
+    s.push_str("\",\"status\":")
+    s.push_u64_dec(status.to_u64())
+    s.push_str("}")
+    HttpReply { status: status, body: str_to_bytes(s.as_str()) }
+}
+
+fn parse_u64_dec_strict(b: [u8]) -> Option<u64> {
+    if b.len() == 0usize { return None }
+    if b.len() > 1usize && b[0] == 48u8 { return None }
+    let mut acc = 0u64
+    let mut i = 0usize
+    while i < b.len() {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 { return None }
+        let d = (ch - 48u8).to_u64()
+        if acc > (U64_MAX - d) / 10u64 { return None }
+        acc = acc * 10u64 + d
+        i = i + 1usize
+    }
+    Some(acc)
+}
+
+fn parse_u32_dec_str(s: str) -> Option<u32> {
+    match parse_u64_dec_strict(s.as_bytes()) {
+        Some(v) if v <= U32_MAX.to_u64() => Some(v.to_u32()),
+        _ => None,
+    }
+}
+
+fn bytes_eq_str(b: [u8], s: usize, e: usize, lit: str) -> bool {
+    let lb = lit.as_bytes()
+    if e < s || (e - s) != lb.len() { return false }
+    let mut i = 0usize
+    while i < lb.len() {
+        if b[s + i] != lb[i] { return false }
+        i = i + 1usize
+    }
+    true
+}
+
+fn status_reason(status: u32) -> str {
+    if status == 200u32 { return "OK" }
+    if status == 201u32 { return "Created" }
+    if status == 400u32 { return "Bad Request" }
+    if status == 403u32 { return "Forbidden" }
+    if status == 404u32 { return "Not Found" }
+    if status == 405u32 { return "Method Not Allowed" }
+    if status == 409u32 { return "Conflict" }
+    if status == 413u32 { return "Payload Too Large" }
+    if status == 503u32 { return "Service Unavailable" }
+    if status == 504u32 { return "Gateway Timeout" }
+    "Error"
+}
+
+fn has_duplicate_content_length(raw: [u8]) -> bool {
+    let mut count = 0u32
+    let mut i = 0usize
+    while i < raw.len() && raw[i] != 10u8 { i = i + 1usize }
+    if i < raw.len() { i = i + 1usize }
+    let name = "content-length".as_bytes()
+    while i < raw.len() {
+        if raw[i] == 10u8 { break }
+        if raw[i] == 13u8 && i + 1usize < raw.len() && raw[i + 1usize] == 10u8 { break }
+        let line_start = i
+        while i < raw.len() && raw[i] != 10u8 { i = i + 1usize }
+        let line_end = i
+        if i < raw.len() { i = i + 1usize }
+        let mut colon = line_start
+        while colon < line_end && raw[colon] != 58u8 { colon = colon + 1usize }
+        let mut hlen = colon - line_start
+        while hlen > 0usize && (raw[line_start + hlen - 1usize] == 32u8 || raw[line_start + hlen - 1usize] == 9u8) {
+            hlen = hlen - 1usize
+        }
+        if hlen == name.len() {
+            let mut matched = true
+            let mut k = 0usize
+            while k < name.len() {
+                if to_lower_ascii(raw[line_start + k]) != name[k] { matched = false; break }
+                k = k + 1usize
+            }
+            if matched {
+                count = count + 1u32
+                if count > 1u32 { return true }
+            }
+        }
+    }
+    false
+}
+
+fn write_all_stream(mut stream: TcpStream, data: [u8], dl: u64) -> bool uses { Net } {
+    let mut off = 0usize
+    while off < data.len() {
+        match stream.write(data[off..data.len()], dl) {
+            Ok(0usize) => { return false }
+            Ok(n) => { off = off + n }
+            Err(_) => { return false }
+        }
+    }
+    true
+}
+
+fn write_chunk(mut stream: TcpStream, content: [u8], dl: u64) -> bool uses { Net } {
+    if content.len() == 0usize { return true }
+    let hex = "0123456789abcdef".as_bytes()
+    let mut header = [0u8; 18]
+    header[16] = 13u8
+    header[17] = 10u8
+    let mut n = content.len()
+    let mut pos = 16usize
+    while n > 0usize {
+        pos = pos - 1usize
+        header[pos] = hex[n % 16usize]
+        n = n / 16usize
+    }
+    if !write_all_stream(mut stream, header[pos..18usize], dl) { return false }
+    if !write_all_stream(mut stream, content, dl) { return false }
+    write_all_stream(mut stream, "\r\n".as_bytes(), dl)
+}
+
+fn exec_sql(conn: DbConn, sql: str, dl: u64) -> bool uses { Db } {
+    match conn.prepare(sql) {
+        Ok(stmt) => {
+            let res = stmt.exec(dl)
+            let _ = stmt.finalize()
+            match res { Ok(_) => true, Err(_) => false }
+        }
+        Err(_) => false,
+    }
+}
+
+fn cell_i64(rows: DbRows, row: u32, col: u32) -> Option<i64> uses { Db } {
+    match rows.cell_i64(row, col) {
+        Ok(v) => Some(v),
+        Err(_) => None,
+    }
+}
+
+fn cell_u32(rows: DbRows, row: u32, col: u32) -> Option<u32> uses { Db } {
+    match cell_i64(rows, row, col) {
+        Some(v) if v >= 0i64 && v <= U32_MAX.to_u64().to_i64() => Some(v.to_u64().to_u32()),
+        _ => None,
+    }
+}
+
+fn cell_u64_hex(rows: DbRows, row: u32, col: u32) -> Option<u64> uses { Db } {
+    match rows.cell_bytes(row, col) {
+        Ok(b) => parse_u64_hex16(b.as_slice()),
+        Err(_) => None,
+    }
+}
+
+fn read_data_version(conn: DbConn, dl: u64) -> Option<i64> uses { Db } {
+    let stmt = match conn.prepare("PRAGMA data_version") { Ok(s) => s, Err(_) => { return None } }
+    let res = stmt.query(dl)
+    let _ = stmt.finalize()
+    let rows = match res { Ok(r) => r, Err(_) => { return None } }
+    let out = if rows.row_count() == 1u32 { cell_i64(rows, 0u32, 0u32) } else { None }
+    let _ = rows.free()
+    out
+}
+
+struct MetaRow {
+    generation: u64,
+    tick_seq: u64,
+    ledger_seq: u64,
+}
+
+fn read_meta(conn: DbConn, dl: u64) -> Option<MetaRow> uses { Db } {
+    let stmt = match conn.prepare("SELECT generation, tick_seq, ledger_seq FROM meta WHERE k=1") {
+        Ok(s) => s,
+        Err(_) => { return None }
+    }
+    let res = stmt.query(dl)
+    let _ = stmt.finalize()
+    let rows = match res { Ok(r) => r, Err(_) => { return None } }
+    let out = if rows.row_count() == 1u32 {
+        match (cell_u64_hex(rows, 0u32, 0u32), cell_u64_hex(rows, 0u32, 1u32), cell_u64_hex(rows, 0u32, 2u32)) {
+            (Some(g), Some(t), Some(l)) => Some(MetaRow { generation: g, tick_seq: t, ledger_seq: l }),
+            _ => None,
+        }
+    } else {
+        None
+    }
+    let _ = rows.free()
+    out
+}
+
+fn write_meta(conn: DbConn, g: u64, t: u64, l: u64, dl: u64) -> bool uses { Db } {
+    let stmt = match conn.prepare("UPDATE meta SET generation=?, tick_seq=?, ledger_seq=? WHERE k=1") {
+        Ok(s) => s,
+        Err(_) => { return false }
+    }
+    let gh = u64_to_hex16(g)
+    let th = u64_to_hex16(t)
+    let lh = u64_to_hex16(l)
+    let mut ok = true
+    match stmt.bind_text(1i32, gh.as_str()) { Ok(_) => {}, Err(_) => { ok = false } }
+    match stmt.bind_text(2i32, th.as_str()) { Ok(_) => {}, Err(_) => { ok = false } }
+    match stmt.bind_text(3i32, lh.as_str()) { Ok(_) => {}, Err(_) => { ok = false } }
+    if ok {
+        ok = match stmt.exec(dl) { Ok(1u64) => true, _ => false }
+    }
+    let _ = stmt.finalize()
+    ok
+}
+
+fn insert_ledger(conn: DbConn, seq: u64, generation: u64, kind: str, has_point: bool, point: u32, has_req: bool, req_id: u32, has_tick: bool, tick_seq: u64, dl: u64) -> bool uses { Db } {
+    let stmt = match conn.prepare("INSERT INTO ledger(seq, generation, kind, point, request_id, tick_seq) VALUES(?,?,?,?,?,?)") {
+        Ok(s) => s,
+        Err(_) => { return false }
+    }
+    let sh = u64_to_hex16(seq)
+    let gh = u64_to_hex16(generation)
+    let th = u64_to_hex16(tick_seq)
+    let mut ok = true
+    match stmt.bind_text(1i32, sh.as_str()) { Ok(_) => {}, Err(_) => { ok = false } }
+    match stmt.bind_text(2i32, gh.as_str()) { Ok(_) => {}, Err(_) => { ok = false } }
+    match stmt.bind_text(3i32, kind) { Ok(_) => {}, Err(_) => { ok = false } }
+    if has_point {
+        match stmt.bind_i64(4i32, point.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+    } else {
+        match stmt.bind_null(4i32) { Ok(_) => {}, Err(_) => { ok = false } }
+    }
+    if has_req {
+        match stmt.bind_i64(5i32, req_id.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+    } else {
+        match stmt.bind_null(5i32) { Ok(_) => {}, Err(_) => { ok = false } }
+    }
+    if has_tick {
+        match stmt.bind_text(6i32, th.as_str()) { Ok(_) => {}, Err(_) => { ok = false } }
+    } else {
+        match stmt.bind_null(6i32) { Ok(_) => {}, Err(_) => { ok = false } }
+    }
+    if ok {
+        ok = match stmt.exec(dl) { Ok(1u64) => true, _ => false }
+    }
+    let _ = stmt.finalize()
+    ok
+}
+
+fn init_db(conn: DbConn, snap_path: str, has_seed: bool, seed: u64, count: u32, dl: u64) -> bool uses { Db, Fs } {
+    let _ = exec_sql(conn, "PRAGMA journal_mode=WAL", dl)
+    let _ = exec_sql(conn, "PRAGMA synchronous=FULL", dl)
+    let tx = match conn.begin_tx(dl) { Ok(t) => t, Err(_) => { return false } }
+    let mut ok = exec_sql(conn, "CREATE TABLE IF NOT EXISTS meta(k INTEGER PRIMARY KEY CHECK(k=1), generation TEXT NOT NULL, tick_seq TEXT NOT NULL, ledger_seq TEXT NOT NULL)", dl)
+    ok = ok && exec_sql(conn, "CREATE TABLE IF NOT EXISTS locations(id INTEGER PRIMARY KEY, x INTEGER NOT NULL CHECK(x BETWEEN 0 AND 32767), y INTEGER NOT NULL CHECK(y BETWEEN 0 AND 32767), capacity INTEGER NOT NULL CHECK(capacity>=0), closed INTEGER NOT NULL CHECK(closed IN (0,1)), version INTEGER NOT NULL CHECK(version>=0))", dl)
+    ok = ok && exec_sql(conn, "CREATE TABLE IF NOT EXISTS reservations(id INTEGER PRIMARY KEY, point INTEGER NOT NULL, request_text TEXT NOT NULL, receipt_text TEXT NOT NULL, cancelled INTEGER NOT NULL CHECK(cancelled IN (0,1)), cancel_receipt_text TEXT)", dl)
+    ok = ok && exec_sql(conn, "CREATE TABLE IF NOT EXISTS ledger(seq TEXT PRIMARY KEY, generation TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('reserved','cancelled','tick')), point INTEGER, request_id INTEGER, tick_seq TEXT)", dl)
+    if !ok {
+        let _ = tx.rollback()
+        return false
+    }
+    let existing = read_meta(conn, dl)
+    match existing {
+        Some(_) => {
+            return match tx.commit() { Ok(_) => true, Err(_) => false }
+        }
+        None => {}
+    }
+
+    let mut init_g = 0u64
+    let mut init_t = 0u64
+    if snap_path != "" {
+        let bytes = match Fs.read_bytes(snap_path) { Ok(b) => b, Err(_) => { let _ = tx.rollback(); return false } }
+        let mut snap = match parse_snapshot_json(bytes.as_slice()) { Ok(s) => s, Err(_) => { let _ = tx.rollback(); return false } }
+        sort_locations_by_id(mut snap.locations)
+        init_g = snap.generation
+        init_t = snap.tick_seq
+        let ins = match conn.prepare("INSERT INTO locations(id,x,y,capacity,closed,version) VALUES(?,?,?,?,?,?)") {
+            Ok(s) => s,
+            Err(_) => { let _ = tx.rollback(); return false }
+        }
+        let mut i = 0usize
+        while i < snap.locations.len() && ok {
+            let loc = snap.locations[i]
+            match ins.bind_i64(1i32, loc.id.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+            match ins.bind_i64(2i32, loc.x.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+            match ins.bind_i64(3i32, loc.y.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+            match ins.bind_i64(4i32, loc.capacity.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+            match ins.bind_i64(5i32, loc.closed.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+            match ins.bind_i64(6i32, loc.version.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+            if ok {
+                ok = match ins.exec(dl) { Ok(1u64) => true, _ => false }
+            }
+            i = i + 1usize
+        }
+        let _ = ins.finalize()
+    } else if has_seed {
+        let ins = match conn.prepare("INSERT INTO locations(id,x,y,capacity,closed,version) VALUES(?,?,?,?,?,?)") {
+            Ok(s) => s,
+            Err(_) => { let _ = tx.rollback(); return false }
+        }
+        let mut state = seed
+        let mut id = 0u32
+        while id < count && ok {
+            let gen = next_fixture_location(state, id)
+            state = gen.next_state
+            let loc = gen.loc
+            match ins.bind_i64(1i32, loc.id.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+            match ins.bind_i64(2i32, loc.x.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+            match ins.bind_i64(3i32, loc.y.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+            match ins.bind_i64(4i32, loc.capacity.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+            match ins.bind_i64(5i32, loc.closed.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+            match ins.bind_i64(6i32, loc.version.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+            if ok {
+                ok = match ins.exec(dl) { Ok(1u64) => true, _ => false }
+            }
+            id = id + 1u32
+        }
+        let _ = ins.finalize()
+    }
+    if ok {
+        let mins = match conn.prepare("INSERT INTO meta(k, generation, tick_seq, ledger_seq) VALUES(1,?,?,?)") {
+            Ok(s) => s,
+            Err(_) => { let _ = tx.rollback(); return false }
+        }
+        let gh = u64_to_hex16(init_g)
+        let th = u64_to_hex16(init_t)
+        let lh = u64_to_hex16(0u64)
+        match mins.bind_text(1i32, gh.as_str()) { Ok(_) => {}, Err(_) => { ok = false } }
+        match mins.bind_text(2i32, th.as_str()) { Ok(_) => {}, Err(_) => { ok = false } }
+        match mins.bind_text(3i32, lh.as_str()) { Ok(_) => {}, Err(_) => { ok = false } }
+        if ok {
+            ok = match mins.exec(dl) { Ok(1u64) => true, _ => false }
+        }
+        let _ = mins.finalize()
+    }
+    if ok {
+        match tx.commit() { Ok(_) => true, Err(_) => false }
+    } else {
+        let _ = tx.rollback()
+        false
+    }
+}
+
+fn ensure_cache(conn: DbConn, mut cache: SnapshotCache, dl: u64) -> bool uses { Db } {
+    let dv = match read_data_version(conn, dl) { Some(v) => v, None => { return false } }
+    if cache.valid && cache.data_version == dv {
+        return true
+    }
+    let meta = match read_meta(conn, dl) { Some(m) => m, None => { return false } }
+    let mut locs: Vec<Location> = Vec.new()
+    let mut last = -1i64
+    loop {
+        let stmt = match conn.prepare("SELECT id,x,y,capacity,closed,version FROM locations WHERE id>? ORDER BY id LIMIT 4096") {
+            Ok(s) => s,
+            Err(_) => { return false }
+        }
+        let bres = stmt.bind_i64(1i32, last)
+        let qres = match bres { Ok(_) => stmt.query(dl), Err(_) => { let _ = stmt.finalize(); return false } }
+        let _ = stmt.finalize()
+        let rows = match qres { Ok(r) => r, Err(_) => { return false } }
+        let n = rows.row_count()
+        let mut i = 0u32
+        while i < n {
+            match (cell_u32(rows, i, 0u32), cell_u32(rows, i, 1u32), cell_u32(rows, i, 2u32), cell_u32(rows, i, 3u32), cell_u32(rows, i, 4u32), cell_u32(rows, i, 5u32)) {
+                (Some(id), Some(x), Some(y), Some(cap), Some(cl), Some(ver)) => {
+                    last = id.to_u64().to_i64()
+                    locs.push(Location { id: id, x: x, y: y, capacity: cap, closed: cl, version: ver })
+                }
+                _ => { let _ = rows.free(); return false }
+            }
+            i = i + 1u32
+        }
+        let _ = rows.free()
+        if n < 4096u32 { break }
+    }
+    cache.valid = true
+    cache.data_version = dv
+    cache.generation = meta.generation
+    cache.tick_seq = meta.tick_seq
+    cache.ledger_seq = meta.ledger_seq
+    cache.locs = locs
+    true
+}
+
+fn cache_find_loc(locs: [Location], id: u32) -> Option<usize> {
+    let mut lo = 0usize
+    let mut hi = locs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize
+        if locs[mid].id < id { lo = mid + 1usize } else { hi = mid }
+    }
+    if lo < locs.len() && locs[lo].id == id { Some(lo) } else { None }
+}
+
+fn read_location_db(conn: DbConn, id: u32, dl: u64) -> Result<Option<Location>, bool> uses { Db } {
+    let stmt = match conn.prepare("SELECT x,y,capacity,closed,version FROM locations WHERE id=?") {
+        Ok(s) => s,
+        Err(_) => { return Err(false) }
+    }
+    let bres = stmt.bind_i64(1i32, id.to_u64().to_i64())
+    let qres = match bres { Ok(_) => stmt.query(dl), Err(_) => { let _ = stmt.finalize(); return Err(false) } }
+    let _ = stmt.finalize()
+    let rows = match qres { Ok(r) => r, Err(_) => { return Err(false) } }
+    if rows.row_count() == 0u32 {
+        let _ = rows.free()
+        return Ok(None)
+    }
+    let out = match (cell_u32(rows, 0u32, 0u32), cell_u32(rows, 0u32, 1u32), cell_u32(rows, 0u32, 2u32), cell_u32(rows, 0u32, 3u32), cell_u32(rows, 0u32, 4u32)) {
+        (Some(x), Some(y), Some(cap), Some(cl), Some(ver)) => Ok(Some(Location { id: id, x: x, y: y, capacity: cap, closed: cl, version: ver })),
+        _ => Err(false),
+    }
+    let _ = rows.free()
+    out
+}
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i = 0usize
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1usize
+    }
+    true
+}
+
+struct TxOutcome {
+    reply: HttpReply,
+    point_changed: bool,
+    point_id: u32,
+    new_cap: u32,
+    new_ver: u32,
+    new_gen: u64,
+    new_lseq: u64,
+}
+
+fn no_change(take reply: HttpReply) -> TxOutcome {
+    TxOutcome { reply: reply, point_changed: false, point_id: 0u32, new_cap: 0u32, new_ver: 0u32, new_gen: 0u64, new_lseq: 0u64 }
+}
+
+fn transact_reserve(conn: DbConn, req: ReserveRequest, req_canon: str, dl: u64) -> TxOutcome uses { Db, Clock } {
+    let rstmt = match conn.prepare("SELECT request_text, receipt_text FROM reservations WHERE id=?") {
+        Ok(s) => s,
+        Err(_) => { return no_change(err_status_reply(503u32, "storage_unavailable")) }
+    }
+    let br = rstmt.bind_i64(1i32, req.id.to_u64().to_i64())
+    let qr = match br { Ok(_) => rstmt.query(dl), Err(_) => { let _ = rstmt.finalize(); return no_change(err_status_reply(503u32, "storage_unavailable")) } }
+    let _ = rstmt.finalize()
+    let rows = match qr { Ok(r) => r, Err(_) => { return no_change(err_status_reply(503u32, "storage_unavailable")) } }
+    let found_res = rows.row_count() == 1u32
+    let mut replay_ok = false
+    let mut stored_rec: Vec<u8> = Vec.new()
+    let mut read_res_ok = true
+    if found_res {
+        match (rows.cell_bytes(0u32, 0u32), rows.cell_bytes(0u32, 1u32)) {
+            (Ok(sreq), Ok(srec)) => {
+                replay_ok = bytes_equal(sreq.as_slice(), req_canon.as_bytes())
+                stored_rec = srec
+            }
+            _ => { read_res_ok = false }
+        }
+    }
+    let _ = rows.free()
+    if found_res {
+        if !read_res_ok { return no_change(err_status_reply(503u32, "storage_unavailable")) }
+        if replay_ok { return no_change(HttpReply { status: 201u32, body: stored_rec }) }
+        return no_change(failure_reply(.IdempotencyMismatch))
+    }
+
+    let meta = match read_meta(conn, dl) {
+        Some(m) => m,
+        None => { return no_change(err_status_reply(503u32, "storage_unavailable")) }
+    }
+    let loc_opt = match read_location_db(conn, req.point, dl) {
+        Ok(v) => v,
+        Err(_) => { return no_change(err_status_reply(503u32, "storage_unavailable")) }
+    }
+    let (found, loc) = match loc_opt {
+        Some(l) => (true, l),
+        None => (false, Location { id: 0u32, x: 0u32, y: 0u32, capacity: 0u32, closed: 0u32, version: 0u32 }),
+    }
+    let code = check_reserve_code(
+        meta.generation, meta.ledger_seq, req.generation,
+        found, loc.x, loc.y, loc.capacity, loc.closed, loc.version,
+        req.version, req.x, req.y, req.radius
+    )
+    if code != 0u32 {
+        if code == 1u32 { return no_change(failure_reply(.StaleGeneration)) }
+        if code == 2u32 { return no_change(failure_reply(.UnknownLocation)) }
+        if code == 3u32 { return no_change(failure_reply(.StaleVersion)) }
+        if code == 4u32 { return no_change(failure_reply(.Ineligible)) }
+        if code == 5u32 { return no_change(failure_reply(.VersionOverflow)) }
+        if code == 6u32 { return no_change(failure_reply(.GenerationOverflow)) }
+        return no_change(failure_reply(.LedgerOverflow))
+    }
+    let new_cap = loc.capacity - 1u32
+    let new_ver = loc.version + 1u32
+    let new_gen = meta.generation + 1u64
+    let new_lseq = meta.ledger_seq + 1u64
+    let receipt = encode_reserve_receipt_json(new_gen, req.id, req.point, new_ver)
+
+    let ustmt = match conn.prepare("UPDATE locations SET capacity=?, version=? WHERE id=? AND version=? AND capacity>0") {
+        Ok(s) => s,
+        Err(_) => { return no_change(err_status_reply(503u32, "storage_unavailable")) }
+    }
+    let mut ok = true
+    match ustmt.bind_i64(1i32, new_cap.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+    match ustmt.bind_i64(2i32, new_ver.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+    match ustmt.bind_i64(3i32, req.point.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+    match ustmt.bind_i64(4i32, loc.version.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+    if ok { ok = match ustmt.exec(dl) { Ok(1u64) => true, _ => false } }
+    let _ = ustmt.finalize()
+    if !ok { return no_change(err_status_reply(503u32, "storage_unavailable")) }
+
+    let istmt = match conn.prepare("INSERT INTO reservations(id, point, request_text, receipt_text, cancelled, cancel_receipt_text) VALUES(?,?,?,?,0,NULL)") {
+        Ok(s) => s,
+        Err(_) => { return no_change(err_status_reply(503u32, "storage_unavailable")) }
+    }
+    match istmt.bind_i64(1i32, req.id.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+    match istmt.bind_i64(2i32, req.point.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+    match istmt.bind_text(3i32, req_canon) { Ok(_) => {}, Err(_) => { ok = false } }
+    match istmt.bind_text(4i32, receipt.as_str()) { Ok(_) => {}, Err(_) => { ok = false } }
+    if ok { ok = match istmt.exec(dl) { Ok(1u64) => true, _ => false } }
+    let _ = istmt.finalize()
+    ok = ok && write_meta(conn, new_gen, meta.tick_seq, new_lseq, dl)
+    ok = ok && insert_ledger(conn, new_lseq, new_gen, "reserved", true, req.point, true, req.id, false, 0u64, dl)
+    if !ok || Clock.is_expired(dl) {
+        if Clock.is_expired(dl) { return no_change(err_status_reply(504u32, "timeout")) }
+        return no_change(err_status_reply(503u32, "storage_unavailable"))
+    }
+    TxOutcome {
+        reply: json_reply(201u32, receipt.as_str()),
+        point_changed: true,
+        point_id: req.point,
+        new_cap: new_cap,
+        new_ver: new_ver,
+        new_gen: new_gen,
+        new_lseq: new_lseq,
+    }
+}
+
+fn handle_reserve(conn: DbConn, body: [u8], mut cache: SnapshotCache, dl: u64) -> HttpReply uses { Db, Clock } {
+    let req = match parse_reserve_json(body) {
+        Ok(r) => r,
+        Err(e) => { return failure_reply(e) }
+    }
+    let req_canon = encode_reserve_request_json(req)
+    let tx = match conn.begin_tx(dl) { Ok(t) => t, Err(_) => { return err_status_reply(503u32, "storage_unavailable") } }
+    let out = transact_reserve(conn, req, req_canon.as_str(), dl)
+    if out.reply.status >= 400u32 || !out.point_changed {
+        let _ = tx.rollback()
+        return out.reply
+    }
+    match tx.commit() {
+        Ok(_) => {
+            if cache.valid {
+                match cache_find_loc(cache.locs.as_slice(), out.point_id) {
+                    Some(idx) => {
+                        cache.locs[idx].capacity = out.new_cap
+                        cache.locs[idx].version = out.new_ver
+                        cache.generation = out.new_gen
+                        cache.ledger_seq = out.new_lseq
+                    }
+                    None => { cache.valid = false }
+                }
+            }
+            out.reply
+        }
+        Err(_) => {
+            cache.valid = false
+            err_status_reply(503u32, "storage_unavailable")
+        }
+    }
+}
+
+fn transact_cancel(conn: DbConn, req: CancelRequest, dl: u64) -> TxOutcome uses { Db, Clock } {
+    let rstmt = match conn.prepare("SELECT point, cancelled, CASE WHEN cancel_receipt_text IS NULL THEN 0 ELSE 1 END, COALESCE(cancel_receipt_text, '') FROM reservations WHERE id=?") {
+        Ok(s) => s,
+        Err(_) => { return no_change(err_status_reply(503u32, "storage_unavailable")) }
+    }
+    let br = rstmt.bind_i64(1i32, req.id.to_u64().to_i64())
+    let qr = match br { Ok(_) => rstmt.query(dl), Err(_) => { let _ = rstmt.finalize(); return no_change(err_status_reply(503u32, "storage_unavailable")) } }
+    let _ = rstmt.finalize()
+    let rows = match qr { Ok(r) => r, Err(_) => { return no_change(err_status_reply(503u32, "storage_unavailable")) } }
+    let found_res = rows.row_count() > 0u32
+    let point_opt = if found_res { cell_u32(rows, 0u32, 0u32) } else { None }
+    let cancelled_opt = if found_res { cell_u32(rows, 0u32, 1u32) } else { None }
+    let has_crec = if found_res { cell_u32(rows, 0u32, 2u32) } else { None }
+    let crec_b = if found_res { rows.cell_bytes(0u32, 3u32) } else { Err(DbError.InvalidSql) }
+    let _ = rows.free()
+    if !found_res {
+        return no_change(failure_reply(.UnknownReservation))
+    }
+    let (point, cancelled) = match (point_opt, cancelled_opt) {
+        (Some(p), Some(c)) => (p, c),
+        _ => { return no_change(err_status_reply(503u32, "storage_unavailable")) }
+    }
+    if cancelled == 1u32 {
+        match (has_crec, crec_b) {
+            (Some(1u32), Ok(cb)) => { return no_change(HttpReply { status: 200u32, body: cb }) }
+            _ => { return no_change(err_status_reply(503u32, "storage_unavailable")) }
+        }
+    }
+    let meta = match read_meta(conn, dl) {
+        Some(m) => m,
+        None => { return no_change(err_status_reply(503u32, "storage_unavailable")) }
+    }
+    let loc_opt = match read_location_db(conn, point, dl) {
+        Ok(v) => v,
+        Err(_) => { return no_change(err_status_reply(503u32, "storage_unavailable")) }
+    }
+    let (found, loc) = match loc_opt {
+        Some(l) => (true, l),
+        None => (false, Location { id: 0u32, x: 0u32, y: 0u32, capacity: 0u32, closed: 0u32, version: 0u32 }),
+    }
+    let code = check_cancel_code(meta.generation, meta.ledger_seq, req.generation, found, loc.capacity, loc.version)
+    if code != 0u32 {
+        if code == 1u32 { return no_change(failure_reply(.StaleGeneration)) }
+        if code == 2u32 { return no_change(failure_reply(.UnknownLocation)) }
+        if code == 3u32 { return no_change(failure_reply(.VersionOverflow)) }
+        if code == 4u32 { return no_change(failure_reply(.CapacityOverflow)) }
+        if code == 5u32 { return no_change(failure_reply(.GenerationOverflow)) }
+        return no_change(failure_reply(.LedgerOverflow))
+    }
+    let new_cap = loc.capacity + 1u32
+    let new_ver = loc.version + 1u32
+    let new_gen = meta.generation + 1u64
+    let new_lseq = meta.ledger_seq + 1u64
+    let receipt = encode_cancel_receipt_json(new_gen, req.id, point, new_ver)
+
+    let u1 = match conn.prepare("UPDATE locations SET capacity=?, version=? WHERE id=?") {
+        Ok(s) => s,
+        Err(_) => { return no_change(err_status_reply(503u32, "storage_unavailable")) }
+    }
+    let mut ok = true
+    match u1.bind_i64(1i32, new_cap.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+    match u1.bind_i64(2i32, new_ver.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+    match u1.bind_i64(3i32, point.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+    if ok { ok = match u1.exec(dl) { Ok(1u64) => true, _ => false } }
+    let _ = u1.finalize()
+
+    let u2 = match conn.prepare("UPDATE reservations SET cancelled=1, cancel_receipt_text=? WHERE id=? AND cancelled=0") {
+        Ok(s) => s,
+        Err(_) => { return no_change(err_status_reply(503u32, "storage_unavailable")) }
+    }
+    match u2.bind_text(1i32, receipt.as_str()) { Ok(_) => {}, Err(_) => { ok = false } }
+    match u2.bind_i64(2i32, req.id.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+    if ok { ok = match u2.exec(dl) { Ok(1u64) => true, _ => false } }
+    let _ = u2.finalize()
+
+    ok = ok && write_meta(conn, new_gen, meta.tick_seq, new_lseq, dl)
+    ok = ok && insert_ledger(conn, new_lseq, new_gen, "cancelled", true, point, true, req.id, false, 0u64, dl)
+    if !ok || Clock.is_expired(dl) {
+        if Clock.is_expired(dl) { return no_change(err_status_reply(504u32, "timeout")) }
+        return no_change(err_status_reply(503u32, "storage_unavailable"))
+    }
+    TxOutcome {
+        reply: json_reply(200u32, receipt.as_str()),
+        point_changed: true,
+        point_id: point,
+        new_cap: new_cap,
+        new_ver: new_ver,
+        new_gen: new_gen,
+        new_lseq: new_lseq,
+    }
+}
+
+fn handle_cancel(conn: DbConn, body: [u8], mut cache: SnapshotCache, dl: u64) -> HttpReply uses { Db, Clock } {
+    let req = match parse_cancel_json(body) {
+        Ok(r) => r,
+        Err(e) => { return failure_reply(e) }
+    }
+    let tx = match conn.begin_tx(dl) { Ok(t) => t, Err(_) => { return err_status_reply(503u32, "storage_unavailable") } }
+    let out = transact_cancel(conn, req, dl)
+    if out.reply.status >= 400u32 || !out.point_changed {
+        let _ = tx.rollback()
+        return out.reply
+    }
+    match tx.commit() {
+        Ok(_) => {
+            if cache.valid {
+                match cache_find_loc(cache.locs.as_slice(), out.point_id) {
+                    Some(idx) => {
+                        cache.locs[idx].capacity = out.new_cap
+                        cache.locs[idx].version = out.new_ver
+                        cache.generation = out.new_gen
+                        cache.ledger_seq = out.new_lseq
+                    }
+                    None => { cache.valid = false }
+                }
+            }
+            out.reply
+        }
+        Err(_) => {
+            cache.valid = false
+            err_status_reply(503u32, "storage_unavailable")
+        }
+    }
+}
+
+struct TickOutcome {
+    reply: HttpReply,
+    committed: bool,
+    new_gen: u64,
+    new_tick_seq: u64,
+    new_lseq: u64,
+    staged: Vec<Location>,
+}
+
+fn tick_fail(take reply: HttpReply) -> TickOutcome {
+    TickOutcome { reply: reply, committed: false, new_gen: 0u64, new_tick_seq: 0u64, new_lseq: 0u64, staged: Vec.new() }
+}
+
+fn transact_tick(conn: DbConn, tick: TickRequest, dl: u64) -> TickOutcome uses { Db, Clock } {
+    let meta = match read_meta(conn, dl) {
+        Some(m) => m,
+        None => { return tick_fail(err_status_reply(503u32, "storage_unavailable")) }
+    }
+    if meta.ledger_seq == U64_MAX { return tick_fail(failure_reply(.LedgerOverflow)) }
+    if tick.seq <= meta.tick_seq { return tick_fail(failure_reply(.RepeatedTick)) }
+    if meta.tick_seq == U64_MAX || tick.seq != meta.tick_seq + 1u64 { return tick_fail(failure_reply(.TruncatedTick)) }
+    if tick.generation != meta.generation { return tick_fail(failure_reply(.StaleGeneration)) }
+    if meta.generation == U64_MAX { return tick_fail(failure_reply(.GenerationOverflow)) }
+
+    let mut staged: Vec<Location> = Vec.new()
+    let mut ei = 0usize
+    while ei < tick.events.len() {
+        let ev = tick.events[ei]
+        let tid = match ev { TickEvent.Move(m) => m.id, TickEvent.Capacity(c) => c.id }
+        let loc_opt = match read_location_db(conn, tid, dl) {
+            Ok(v) => v,
+            Err(_) => { return tick_fail(err_status_reply(503u32, "storage_unavailable")) }
+        }
+        let cur = match loc_opt {
+            Some(l) => l,
+            None => { return tick_fail(failure_reply(.UnknownLocation)) }
+        }
+        let updated = match ev {
+            TickEvent.Move(m) => apply_move_location(cur, m.dx, m.dy),
+            TickEvent.Capacity(c) => apply_capacity_location(cur, c.capacity, c.closed),
+        }
+        match updated {
+            Ok(u) => { staged.push(u) }
+            Err(e) => { return tick_fail(failure_reply(e)) }
+        }
+        ei = ei + 1usize
+    }
+
+    let ustmt = match conn.prepare("UPDATE locations SET x=?, y=?, capacity=?, closed=?, version=? WHERE id=?") {
+        Ok(s) => s,
+        Err(_) => { return tick_fail(err_status_reply(503u32, "storage_unavailable")) }
+    }
+    let mut ok = true
+    let mut si = 0usize
+    while si < staged.len() && ok {
+        let u = staged[si]
+        match ustmt.bind_i64(1i32, u.x.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+        match ustmt.bind_i64(2i32, u.y.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+        match ustmt.bind_i64(3i32, u.capacity.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+        match ustmt.bind_i64(4i32, u.closed.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+        match ustmt.bind_i64(5i32, u.version.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+        match ustmt.bind_i64(6i32, u.id.to_u64().to_i64()) { Ok(_) => {}, Err(_) => { ok = false } }
+        if ok { ok = match ustmt.exec(dl) { Ok(1u64) => true, _ => false } }
+        si = si + 1usize
+    }
+    let _ = ustmt.finalize()
+    let new_gen = meta.generation + 1u64
+    let new_lseq = meta.ledger_seq + 1u64
+    ok = ok && write_meta(conn, new_gen, tick.seq, new_lseq, dl)
+    ok = ok && insert_ledger(conn, new_lseq, new_gen, "tick", false, 0u32, false, 0u32, true, tick.seq, dl)
+    if !ok || Clock.is_expired(dl) {
+        if Clock.is_expired(dl) { return tick_fail(err_status_reply(504u32, "timeout")) }
+        return tick_fail(err_status_reply(503u32, "storage_unavailable"))
+    }
+    let body = encode_tick_receipt_json(new_gen, tick.seq)
+    TickOutcome {
+        reply: json_reply(200u32, body.as_str()),
+        committed: true,
+        new_gen: new_gen,
+        new_tick_seq: tick.seq,
+        new_lseq: new_lseq,
+        staged: staged,
+    }
+}
+
+fn handle_tick(conn: DbConn, body: [u8], mut cache: SnapshotCache, dl: u64) -> HttpReply uses { Db, Clock } {
+    let tick = match parse_tick_json(body) {
+        Ok(t) => t,
+        Err(e) => { return failure_reply(e) }
+    }
+    let tx = match conn.begin_tx(dl) { Ok(t) => t, Err(_) => { return err_status_reply(503u32, "storage_unavailable") } }
+    let out = transact_tick(conn, tick, dl)
+    if !out.committed {
+        let _ = tx.rollback()
+        return out.reply
+    }
+    match tx.commit() {
+        Ok(_) => {
+            if cache.valid {
+                let mut ui = 0usize
+                while ui < out.staged.len() {
+                    match cache_find_loc(cache.locs.as_slice(), out.staged[ui].id) {
+                        Some(idx) => { cache.locs[idx] = out.staged[ui] }
+                        None => { cache.valid = false; break }
+                    }
+                    ui = ui + 1usize
+                }
+                cache.generation = out.new_gen
+                cache.tick_seq = out.new_tick_seq
+                cache.ledger_seq = out.new_lseq
+            }
+            out.reply
+        }
+        Err(_) => {
+            cache.valid = false
+            err_status_reply(503u32, "storage_unavailable")
+        }
+    }
+}
+
+struct FrameQueryParams {
+    query: Query,
+    width: u32,
+    height: u32,
+    frame_id: u64,
+}
+
+fn parse_query_params(qs: [u8], is_frame: bool) -> Option<FrameQueryParams> {
+    let mut has_x = false
+    let mut has_y = false
+    let mut has_r = false
+    let mut has_w = false
+    let mut has_h = false
+    let mut has_f = false
+    let mut x = 0u32
+    let mut y = 0u32
+    let mut r = 0u32
+    let mut w = 16u32
+    let mut h = 16u32
+    let mut f = 0u64
+    let mut pos = 0usize
+    while pos < qs.len() {
+        let ks = pos
+        while pos < qs.len() && qs[pos] != 61u8 && qs[pos] != 38u8 { pos = pos + 1usize }
+        if pos >= qs.len() || qs[pos] != 61u8 { return None }
+        let ke = pos
+        pos = pos + 1usize
+        let vs = pos
+        while pos < qs.len() && qs[pos] != 38u8 { pos = pos + 1usize }
+        let ve = pos
+        if pos < qs.len() { pos = pos + 1usize }
+        let v = match parse_u64_dec_strict(qs[vs..ve]) { Some(n) => n, None => { return None } }
+        if bytes_eq_str(qs, ks, ke, "x") {
+            if has_x || v > COORD_MAX.to_u64() { return None }
+            has_x = true
+            x = v.to_u32()
+        } else if bytes_eq_str(qs, ks, ke, "y") {
+            if has_y || v > COORD_MAX.to_u64() { return None }
+            has_y = true
+            y = v.to_u32()
+        } else if bytes_eq_str(qs, ks, ke, "radius") {
+            if has_r || v > RADIUS_MAX.to_u64() { return None }
+            has_r = true
+            r = v.to_u32()
+        } else if is_frame && bytes_eq_str(qs, ks, ke, "width") {
+            if has_w || v > 4096u64 { return None }
+            has_w = true
+            w = v.to_u32()
+        } else if is_frame && bytes_eq_str(qs, ks, ke, "height") {
+            if has_h || v > 4096u64 { return None }
+            has_h = true
+            h = v.to_u32()
+        } else if is_frame && bytes_eq_str(qs, ks, ke, "frame_id") {
+            if has_f { return None }
+            has_f = true
+            f = v
+        } else {
+            return None
+        }
+    }
+    if !has_x || !has_y || !has_r { return None }
+    if is_frame && (!has_w || !has_h || !is_valid_frame_dims(w, h)) { return None }
+    Some(FrameQueryParams { query: Query { x: x, y: y, radius: r }, width: w, height: h, frame_id: f })
+}
+
+fn stream_locations_array(conn: DbConn, mut stream: TcpStream, dl: u64) -> bool uses { Db, Net } {
+    let mut last = -1i64
+    let mut first = true
+    let mut buf = String.new()
+    loop {
+        let stmt = match conn.prepare("SELECT id,x,y,capacity,closed,version FROM locations WHERE id>? ORDER BY id LIMIT 512") {
+            Ok(s) => s,
+            Err(_) => { return false }
+        }
+        let bres = stmt.bind_i64(1i32, last)
+        let qres = match bres { Ok(_) => stmt.query(dl), Err(_) => { let _ = stmt.finalize(); return false } }
+        let _ = stmt.finalize()
+        let rows = match qres { Ok(r) => r, Err(_) => { return false } }
+        let n = rows.row_count()
+        buf.clear()
+        let mut i = 0u32
+        while i < n {
+            match (cell_u32(rows, i, 0u32), cell_u32(rows, i, 1u32), cell_u32(rows, i, 2u32), cell_u32(rows, i, 3u32), cell_u32(rows, i, 4u32), cell_u32(rows, i, 5u32)) {
+                (Some(id), Some(x), Some(y), Some(cap), Some(cl), Some(ver)) => {
+                    if !first { buf.push_str(",") }
+                    first = false
+                    last = id.to_u64().to_i64()
+                    push_location_json(mut buf, Location { id: id, x: x, y: y, capacity: cap, closed: cl, version: ver })
+                }
+                _ => { let _ = rows.free(); return false }
+            }
+            i = i + 1u32
+        }
+        let _ = rows.free()
+        if !write_chunk(mut stream, buf.as_str().as_bytes(), dl) { return false }
+        if n < 512u32 { return true }
+    }
+}
+
+fn stream_snapshot(conn: DbConn, mut stream: TcpStream, headers: str, dl: u64) -> bool uses { Db, Http, Clock, Net } {
+    if !exec_sql(conn, "BEGIN DEFERRED", dl) {
+        send_json(mut stream, headers, err_status_reply(503u32, "storage_unavailable"))
+        return false
+    }
+    let meta = match read_meta(conn, dl) {
+        Some(m) => m,
+        None => {
+            let _ = exec_sql(conn, "ROLLBACK", MAX_DL)
+            send_json(mut stream, headers, err_status_reply(503u32, "storage_unavailable"))
+            return false
+        }
+    }
+    let mut head = String.from("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n")
+    head.push_str(headers)
+    head.push_str("\r\n\r\n")
+    let mut ok = write_all_stream(mut stream, head.as_str().as_bytes(), dl)
+    let mut pre = String.from("{\"generation\":")
+    pre.push_u64_dec(meta.generation)
+    pre.push_str(",\"locations\":[")
+    ok = ok && write_chunk(mut stream, pre.as_str().as_bytes(), dl)
+    ok = ok && stream_locations_array(conn, mut stream, dl)
+    let mut post = String.from("],\"tick_seq\":")
+    post.push_u64_dec(meta.tick_seq)
+    post.push_str("}")
+    ok = ok && write_chunk(mut stream, post.as_str().as_bytes(), dl)
+    let rel = exec_sql(conn, "ROLLBACK", MAX_DL)
+    if ok && rel {
+        let _ = write_all_stream(mut stream, "0\r\n\r\n".as_bytes(), dl)
+    }
+    rel
+}
+
+fn stream_observe(conn: DbConn, mut stream: TcpStream, headers: str, dl: u64) -> bool uses { Db, Http, Clock, Net } {
+    if !exec_sql(conn, "BEGIN DEFERRED", dl) {
+        send_json(mut stream, headers, err_status_reply(503u32, "storage_unavailable"))
+        return false
+    }
+    let meta = match read_meta(conn, dl) {
+        Some(m) => m,
+        None => {
+            let _ = exec_sql(conn, "ROLLBACK", MAX_DL)
+            send_json(mut stream, headers, err_status_reply(503u32, "storage_unavailable"))
+            return false
+        }
+    }
+    let mut head = String.from("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n")
+    head.push_str(headers)
+    head.push_str("\r\n\r\n")
+    let mut ok = write_all_stream(mut stream, head.as_str().as_bytes(), dl)
+
+    let mut pre = String.from("{\"generation\":")
+    pre.push_u64_dec(meta.generation)
+    pre.push_str(",\"ledger\":[")
+    ok = ok && write_chunk(mut stream, pre.as_str().as_bytes(), dl)
+
+    // Stream ledger in ascending u64 seq order (16-hex-char TEXT).
+    let mut last_seq = String.new()
+    let mut first_l = true
+    let mut lbuf = String.new()
+    while ok {
+        let stmt = match conn.prepare("SELECT seq, generation, kind, CASE WHEN point IS NULL THEN 0 ELSE 1 END, COALESCE(point,0), CASE WHEN request_id IS NULL THEN 0 ELSE 1 END, COALESCE(request_id,0), CASE WHEN tick_seq IS NULL THEN 0 ELSE 1 END, COALESCE(tick_seq,'0000000000000000') FROM ledger WHERE seq>? ORDER BY seq LIMIT 256") {
+            Ok(s) => s,
+            Err(_) => { ok = false; break }
+        }
+        let bres = stmt.bind_text(1i32, last_seq.as_str())
+        let qres = match bres { Ok(_) => stmt.query(dl), Err(_) => { let _ = stmt.finalize(); ok = false; break } }
+        let _ = stmt.finalize()
+        let rows = match qres { Ok(r) => r, Err(_) => { ok = false; break } }
+        let n = rows.row_count()
+        lbuf.clear()
+        let mut i = 0u32
+        while i < n && ok {
+            let seq_opt = cell_u64_hex(rows, i, 0u32)
+            let gen_opt = cell_u64_hex(rows, i, 1u32)
+            let kind_b = rows.cell_bytes(i, 2u32)
+            let has_pt = cell_u32(rows, i, 3u32)
+            let pt_val = cell_u32(rows, i, 4u32)
+            let has_rq = cell_u32(rows, i, 5u32)
+            let rq_val = cell_u32(rows, i, 6u32)
+            let has_tk = cell_u32(rows, i, 7u32)
+            let tk_val = cell_u64_hex(rows, i, 8u32)
+            match (seq_opt, gen_opt, kind_b, has_pt, pt_val, has_rq, rq_val, has_tk, tk_val) {
+                (Some(sv), Some(gv), Ok(kb), Some(hp), Some(pv), Some(hr), Some(rv), Some(ht), Some(tv)) => {
+                    last_seq = u64_to_hex16(sv)
+                    if !first_l { lbuf.push_str(",") }
+                    first_l = false
+                    lbuf.push_str("{\"generation\":")
+                    lbuf.push_u64_dec(gv)
+                    lbuf.push_str(",\"kind\":")
+                    push_json_escaped_ascii(mut lbuf, kb.as_slice())
+                    lbuf.push_str(",\"point\":")
+                    if hp == 1u32 { lbuf.push_u64_dec(pv.to_u64()) } else { lbuf.push_str("null") }
+                    lbuf.push_str(",\"request_id\":")
+                    if hr == 1u32 { lbuf.push_u64_dec(rv.to_u64()) } else { lbuf.push_str("null") }
+                    lbuf.push_str(",\"seq\":")
+                    lbuf.push_u64_dec(sv)
+                    lbuf.push_str(",\"tick_seq\":")
+                    if ht == 1u32 { lbuf.push_u64_dec(tv) } else { lbuf.push_str("null") }
+                    lbuf.push_str("}")
+                }
+                _ => { ok = false }
+            }
+            i = i + 1u32
+        }
+        let _ = rows.free()
+        ok = ok && write_chunk(mut stream, lbuf.as_str().as_bytes(), dl)
+        if n < 256u32 { break }
+    }
+
+    ok = ok && write_chunk(mut stream, "],\"locations\":[".as_bytes(), dl)
+    ok = ok && stream_locations_array(conn, mut stream, dl)
+    ok = ok && write_chunk(mut stream, "],\"reservations\":[".as_bytes(), dl)
+
+    let mut last_id = 0i64
+    let mut first_r = true
+    let mut rbuf = String.new()
+    while ok {
+        let stmt = match conn.prepare("SELECT id, point, request_text, receipt_text, cancelled, CASE WHEN cancel_receipt_text IS NULL THEN 0 ELSE 1 END, COALESCE(cancel_receipt_text,'') FROM reservations WHERE id>? ORDER BY id LIMIT 128") {
+            Ok(s) => s,
+            Err(_) => { ok = false; break }
+        }
+        let bres = stmt.bind_i64(1i32, last_id)
+        let qres = match bres { Ok(_) => stmt.query(dl), Err(_) => { let _ = stmt.finalize(); ok = false; break } }
+        let _ = stmt.finalize()
+        let rows = match qres { Ok(r) => r, Err(_) => { ok = false; break } }
+        let n = rows.row_count()
+        rbuf.clear()
+        let mut i = 0u32
+        while i < n && ok {
+            let id_o = cell_u32(rows, i, 0u32)
+            let pt_o = cell_u32(rows, i, 1u32)
+            let rq_b = rows.cell_bytes(i, 2u32)
+            let rc_b = rows.cell_bytes(i, 3u32)
+            let cn_o = cell_u32(rows, i, 4u32)
+            let hc_o = cell_u32(rows, i, 5u32)
+            let cr_b = rows.cell_bytes(i, 6u32)
+            match (id_o, pt_o, rq_b, rc_b, cn_o, hc_o, cr_b) {
+                (Some(rid), Some(rpt), Ok(rq), Ok(rc), Some(cn), Some(hc), Ok(cr)) => {
+                    last_id = rid.to_u64().to_i64()
+                    if !first_r { rbuf.push_str(",") }
+                    first_r = false
+                    rbuf.push_str("{\"cancel_receipt\":")
+                    if hc == 1u32 { push_json_escaped_ascii(mut rbuf, cr.as_slice()) } else { rbuf.push_str("null") }
+                    rbuf.push_str(",\"cancelled\":")
+                    rbuf.push_u64_dec(cn.to_u64())
+                    rbuf.push_str(",\"id\":")
+                    rbuf.push_u64_dec(rid.to_u64())
+                    rbuf.push_str(",\"point\":")
+                    rbuf.push_u64_dec(rpt.to_u64())
+                    rbuf.push_str(",\"receipt\":")
+                    push_json_escaped_ascii(mut rbuf, rc.as_slice())
+                    rbuf.push_str(",\"request\":")
+                    push_json_escaped_ascii(mut rbuf, rq.as_slice())
+                    rbuf.push_str(",\"status\":201}")
+                }
+                _ => { ok = false }
+            }
+            i = i + 1u32
+        }
+        let _ = rows.free()
+        ok = ok && write_chunk(mut stream, rbuf.as_str().as_bytes(), dl)
+        if n < 128u32 { break }
+    }
+
+    let mut post = String.from("],\"tick_seq\":")
+    post.push_u64_dec(meta.tick_seq)
+    post.push_str("}")
+    ok = ok && write_chunk(mut stream, post.as_str().as_bytes(), dl)
+    let rel = exec_sql(conn, "ROLLBACK", MAX_DL)
+    if ok && rel {
+        let _ = write_all_stream(mut stream, "0\r\n\r\n".as_bytes(), dl)
+    }
+    rel
+}
+
+enum ReplyKind {
+    Json(HttpReply),
+    SnapshotStream,
+    ObserveStream,
+}
+
+fn dispatch_request(conn: DbConn, method: str, target: str, body: [u8], mut cache: SnapshotCache, dl: u64) -> ReplyKind uses { Db, Clock } {
+    if method == "OPTIONS" { return ReplyKind.Json(json_reply(200u32, "{\"ok\":true}")) }
+    let tb = target.as_bytes()
+    let mut qmark = tb.len()
+    let mut i = 0usize
+    while i < tb.len() {
+        if tb[i] == 63u8 { qmark = i; break }
+        i = i + 1usize
+    }
+    let path = tb[0usize..qmark]
+    let qs = if qmark < tb.len() { tb[(qmark + 1usize)..tb.len()] } else { tb[0usize..0usize] }
+
+    if bytes_eq_str(path, 0usize, path.len(), "/health") {
+        if method != "GET" { return ReplyKind.Json(err_status_reply(405u32, "method_not_allowed")) }
+        return ReplyKind.Json(json_reply(200u32, "{\"ok\":true}"))
+    }
+    if bytes_eq_str(path, 0usize, path.len(), "/snapshot") {
+        if method != "GET" { return ReplyKind.Json(err_status_reply(405u32, "method_not_allowed")) }
+        return ReplyKind.SnapshotStream
+    }
+    if bytes_eq_str(path, 0usize, path.len(), "/observe") {
+        if method != "GET" { return ReplyKind.Json(err_status_reply(405u32, "method_not_allowed")) }
+        return ReplyKind.ObserveStream
+    }
+    if bytes_eq_str(path, 0usize, path.len(), "/query") {
+        let q = if method == "GET" {
+            match parse_query_params(qs, false) {
+                Some(p) => p.query,
+                None => { return ReplyKind.Json(failure_reply(.MalformedQuery)) }
+            }
+        } else if method == "POST" {
+            match parse_query_json(body) {
+                Ok(v) => v,
+                Err(e) => { return ReplyKind.Json(failure_reply(e)) }
+            }
+        } else {
+            return ReplyKind.Json(err_status_reply(405u32, "method_not_allowed"))
+        }
+        if !exec_sql(conn, "BEGIN DEFERRED", dl) { return ReplyKind.Json(err_status_reply(503u32, "storage_unavailable")) }
+        let ok = ensure_cache(conn, mut cache, dl)
+        let _ = exec_sql(conn, "ROLLBACK", MAX_DL)
+        if !ok { return ReplyKind.Json(err_status_reply(503u32, "storage_unavailable")) }
+        let top = select_top_eight_locs(cache.locs.as_slice(), q)
+        let out = encode_selection_json(cache.generation, cache.tick_seq, q, top)
+        return ReplyKind.Json(json_reply(200u32, out.as_str()))
+    }
+    if bytes_eq_str(path, 0usize, path.len(), "/frame") {
+        if method != "GET" { return ReplyKind.Json(err_status_reply(405u32, "method_not_allowed")) }
+        let params = match parse_query_params(qs, true) {
+            Some(p) => p,
+            None => { return ReplyKind.Json(failure_reply(.MalformedQuery)) }
+        }
+        if !exec_sql(conn, "BEGIN DEFERRED", dl) { return ReplyKind.Json(err_status_reply(503u32, "storage_unavailable")) }
+        let ok = ensure_cache(conn, mut cache, dl)
+        let _ = exec_sql(conn, "ROLLBACK", MAX_DL)
+        if !ok { return ReplyKind.Json(err_status_reply(503u32, "storage_unavailable")) }
+        let top = select_top_eight_locs(cache.locs.as_slice(), params.query)
+        let fdata = compute_frame_data(cache.generation, cache.tick_seq, cache.locs.as_slice(), params.query, top, params.width, params.height)
+        let out = encode_frame_json(params.frame_id, cache.generation, cache.tick_seq, params.width, params.height, params.query, top, fdata.state_sha256, fdata.raster_sha256)
+        return ReplyKind.Json(json_reply(200u32, out.as_str()))
+    }
+    if bytes_eq_str(path, 0usize, path.len(), "/reserve") {
+        if method != "POST" { return ReplyKind.Json(err_status_reply(405u32, "method_not_allowed")) }
+        return ReplyKind.Json(handle_reserve(conn, body, mut cache, dl))
+    }
+    if bytes_eq_str(path, 0usize, path.len(), "/cancel") {
+        if method != "POST" { return ReplyKind.Json(err_status_reply(405u32, "method_not_allowed")) }
+        return ReplyKind.Json(handle_cancel(conn, body, mut cache, dl))
+    }
+    if bytes_eq_str(path, 0usize, path.len(), "/tick") {
+        if method != "POST" { return ReplyKind.Json(err_status_reply(405u32, "method_not_allowed")) }
+        return ReplyKind.Json(handle_tick(conn, body, mut cache, dl))
+    }
+    ReplyKind.Json(err_status_reply(404u32, "not_found"))
+}
+
+fn receive(conn: DbConn, mut stream: TcpStream, origin: str, mut cache: SnapshotCache, dl: u64) -> ReplyKind uses { Net, Http, Clock, Db } {
+    let mut raw: Vec<u8> = Vec.new()
+    while !Clock.is_expired(dl) {
+        let mut chunk = [0u8; 4096]
+        let n = match stream.read(chunk.as_slice(), dl) {
+            Ok(0usize) => { return ReplyKind.Json(err_status_reply(400u32, "empty_request")) }
+            Ok(v) => v,
+            Err(_) => { return ReplyKind.Json(err_status_reply(504u32, "timeout")) }
+        }
+        if raw.len() + n > (MAX_HEADER_BYTES + MAX_BODY_BYTES + 16u32).to_usize() {
+            return ReplyKind.Json(err_status_reply(413u32, "payload_too_large"))
+        }
+        let mut i = 0usize
+        while i < n { raw.push(chunk[i]); i = i + 1usize }
+        match Http.parse_request(raw.as_slice(), MAX_HEADER_COUNT, MAX_HEADER_BYTES, MAX_BODY_BYTES) {
+            Ok(req) => {
+                let allowed = match req.header("origin") {
+                    Some(v) => v.as_str() == origin,
+                    None => true,
+                }
+                let method = req.method()
+                let path = req.path()
+                let body = req.body()
+                let te = match req.header("transfer-encoding") { Some(_) => true, None => false }
+                let _ = req.free()
+                if !allowed { return ReplyKind.Json(err_status_reply(403u32, "forbidden")) }
+                if te || has_duplicate_content_length(raw.as_slice()) {
+                    return ReplyKind.Json(err_status_reply(400u32, "bad_request"))
+                }
+                return dispatch_request(conn, method.as_str(), path.as_str(), body.as_slice(), mut cache, dl)
+            }
+            Err(e) => {
+                if e == -3i32 || e == -4i32 { return ReplyKind.Json(err_status_reply(413u32, "payload_too_large")) }
+                if e != -1i32 { return ReplyKind.Json(err_status_reply(400u32, "bad_request")) }
+            }
+        }
+    }
+    ReplyKind.Json(err_status_reply(504u32, "timeout"))
+}
+
+fn send_json(mut stream: TcpStream, headers: str, reply: HttpReply) uses { Net, Http, Clock } {
+    match Http.encode_response(reply.status, status_reason(reply.status), "application/json", headers, reply.body.as_slice(), false) {
+        Ok(resp) => {
+            let _ = write_all_stream(mut stream, resp.as_slice(), Clock.deadline_after_ns(5000000000u64))
+        }
+        Err(_) => {}
+    }
+}
+
+fn serve(conn: DbConn, listener: TcpListener, origin: str) uses { Process, Net, Http, Clock, Db } {
+    let mut headers = String.from("Cache-Control: no-store\r\nAccess-Control-Allow-Origin: ")
+    headers.push_str(origin)
+    headers.push_str("\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type")
+    let mut cache = SnapshotCache {
+        valid: false,
+        data_version: 0i64,
+        generation: 0u64,
+        tick_seq: 0u64,
+        ledger_seq: 0u64,
+        locs: Vec.new(),
+    }
+    while !Process.shutdown_requested() {
+        match listener.accept(Clock.deadline_after_ns(50000000u64)) {
+            Ok(pair) => {
+                let (s, _peer) = pair
+                let mut stream = s
+                let mut healthy = true
+                let dl = Clock.deadline_after_ns(30000000000u64)
+                match receive(conn, mut stream, origin, mut cache, dl) {
+                    ReplyKind.SnapshotStream => { healthy = stream_snapshot(conn, mut stream, headers.as_str(), dl) }
+                    ReplyKind.ObserveStream => { healthy = stream_observe(conn, mut stream, headers.as_str(), dl) }
+                    ReplyKind.Json(reply) => { send_json(mut stream, headers.as_str(), reply) }
+                }
+                let _ = stream.shutdown_write()
+                let _ = stream.close()
+                if !healthy { return }
+            }
+            Err(e) => { if e != IoError.TimedOut { break } }
+        }
+    }
+}
+
+fn run_server() -> i32 uses { Process, Console, Clock, Net, Http, Db, Fs } {
+    Process.install_shutdown_signals()
+    let mut port = 8793u32
+    let mut browser = 8792u32
+    let mut db = String.new()
+    let mut snap_path = String.new()
+    let mut has_seed = false
+    let mut seed = 0u64
+    let mut count = 0u32
+    let mut has_count = false
+    let mut i = 1u32
+    while i < Process.arg_count() {
+        if i + 1u32 >= Process.arg_count() { return 2i32 }
+        let flag = Process.arg(i)
+        let val = Process.arg(i + 1u32)
+        if flag == "--db" { db = val }
+        else if flag == "--snapshot" { snap_path = val }
+        else if flag == "--seed" {
+            match parse_u64_dec_strict(val.as_bytes()) { Some(v) => { seed = v; has_seed = true }, None => { return 2i32 } }
+        } else if flag == "--count" {
+            match parse_u32_dec_str(val.as_str()) { Some(v) => { count = v; has_count = true }, None => { return 2i32 } }
+        } else if flag == "--port" || flag == "--origin-port" {
+            let v = match parse_u32_dec_str(val.as_str()) { Some(p) if p <= 65535u32 => p, _ => { return 2i32 } }
+            if flag == "--port" { port = v } else { browser = v }
+        } else if flag != "--record-policy" && flag != "--record-out" {
+            return 2i32
+        }
+        i = i + 2u32
+    }
+    if db.as_str() == "" || (has_seed && !has_count) || (!has_seed && has_count) {
+        Console.eprintln("usage: dispatch-live-server --db FILE [--port PORT] [--origin-port PORT] [--snapshot FILE | --seed S --count N]")
+        return 2i32
+    }
+    let mut origin = String.from("http://127.0.0.1:")
+    origin.push_u64_dec(browser.to_u64())
+    let conn = match Db.open(db.as_str(), MAX_DL) {
+        Ok(c) => c,
+        Err(e) => {
+            Console.eprintln("dispatch-live-server: cannot open database")
+            return if e == DbError.PermissionDenied { 13i32 } else { 10i32 }
+        }
+    }
+    let mut rc = 11i32
+    if init_db(conn, snap_path.as_str(), has_seed, seed, count, MAX_DL) {
+        match Net.tcp_listen(SockAddr.loopback(port)) {
+            Ok(listener) => {
+                match listener.local_addr() {
+                    Ok(addr) => {
+                        println(addr.port())
+                        serve(conn, listener, origin.as_str())
+                        rc = 0i32
+                    }
+                    Err(_) => { rc = 14i32 }
+                }
+                let _ = listener.close()
+            }
+            Err(_) => { rc = 12i32 }
+        }
+    }
+    let _ = conn.close()
+    rc
+}
+
+pub fn main() uses { Process, Console, Clock, Net, Http, Db, Fs } {
+    let status = run_server()
+    if status != 0i32 { Process.exit(status) }
+}

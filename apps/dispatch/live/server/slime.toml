@@ -1,0 +1,11 @@
+[package]
+name = "dispatch_live_server"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+dispatch_live = { path = "../../../../packages/dispatch_live", capabilities = [] }
+
+[[bin]]
+name = "dispatch-live-server"
+path = "src/main.slime"

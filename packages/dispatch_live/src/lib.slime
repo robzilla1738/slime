@@ -1,0 +1,974 @@
+//! Shared Dispatch Live v1 scalar core (`slime.dispatch_live`, `dispatch-live/1`).
+//!
+//! Pure, capability-free Slime package shared across the native CLI, durable
+//! HTTP+SQLite server, and offline browser WebAssembly module.
+//! Implements the exact contract in `apps/dispatch/live/CONTRACT.md`:
+//! - Strict pre-arithmetic validation (no sentinel ID; `id = 0` is valid)
+//! - Exact wide-integer squared distance (`0..2147352578`) and eligibility
+//! - Periodic triangular reflection over `0..32767` with period `65534`
+//! - Stable compaction preserving exact input order of eligible locations
+//! - Exact top-eight selection ordered by ascending `(distance_squared, id)`
+//! - Deterministic `dispatch-live-fixture/1` SplitMix64 generator & SHA-256 digest
+//! - Reservation/cancellation/tick contract error classification & status codes
+//! - Deterministic `cpu_reference` `exact` RGB8 frame pixel rules
+
+use crypto.{Sha256, Digest32}
+
+pub mod wire
+
+pub const CONTRACT_VERSION: u32 = 1u32
+pub const U32_MAX: u32 = 4294967295u32
+pub const U64_MAX: u64 = 18446744073709551615u64
+pub const I32_MIN: i32 = -2147483648i32
+pub const I32_MAX: i32 = 2147483647i32
+pub const COORD_MAX: u32 = 32767u32
+pub const RADIUS_MAX: u32 = 65535u32
+pub const MAX_DISTANCE_SQUARED: u32 = 2147352578u32
+pub const TOP_K: usize = 8usize
+pub const TICK_PERIOD: i64 = 65534i64
+pub const FRAME_MIN: u32 = 1u32
+pub const FRAME_MAX: u32 = 4096u32
+pub const REQUEST_ID_MIN: u32 = 1u32
+
+// SplitMix64 constants for dispatch-live-fixture/1.
+pub const SPLITMIX_GAMMA: u64 = 0x9E3779B97F4A7C15u64
+pub const SPLITMIX_MUL1: u64 = 0xBF58476D1CE4E5B9u64
+pub const SPLITMIX_MUL2: u64 = 0x94D049BB133111EBu64
+
+@copy
+pub struct Location {
+    pub id: u32,
+    pub x: u32,
+    pub y: u32,
+    pub capacity: u32,
+    pub closed: u32,
+    pub version: u32,
+}
+
+@copy
+pub struct Query {
+    pub x: u32,
+    pub y: u32,
+    pub radius: u32,
+}
+
+@copy
+pub struct Rank {
+    pub distance_squared: u32,
+    pub id: u32,
+}
+
+/// Explicit 0..8 ranked results. Never uses a sentinel ID (`id = 0` is valid).
+@copy
+pub struct TopEight {
+    pub count: u32,
+    pub distances: [u32; 8],
+    pub ids: [u32; 8],
+}
+
+/// Paginated stable compaction output (16 eligible source indices per call).
+@copy
+pub struct CompactPage16 {
+    pub offset: u32,
+    pub page_count: u32,
+    pub total_eligible: u32,
+    pub indices: [u32; 16],
+}
+
+/// Single step of the SplitMix64 fixture generator.
+@copy
+pub struct GeneratedLocation {
+    pub next_state: u64,
+    pub loc: Location,
+}
+
+@copy
+pub struct GeneratedQuery {
+    pub next_state: u64,
+    pub query: Query,
+}
+
+@copy
+pub struct MoveEvent {
+    pub id: u32,
+    pub dx: i32,
+    pub dy: i32,
+}
+
+@copy
+pub struct CapacityEvent {
+    pub id: u32,
+    pub capacity: u32,
+    pub closed: u32,
+}
+
+@copy
+pub enum FailureCode {
+    CapacityOverflow,
+    DuplicateLocationId,
+    DuplicateTickTarget,
+    GenerationOverflow,
+    IdempotencyMismatch,
+    Ineligible,
+    LedgerOverflow,
+    MalformedObservation,
+    MalformedQuery,
+    MalformedRequest,
+    MalformedSnapshot,
+    MalformedTick,
+    MalformedTrace,
+    RepeatedTick,
+    StaleGeneration,
+    StaleVersion,
+    TruncatedTick,
+    UnknownLocation,
+    UnknownReservation,
+    VersionOverflow,
+}
+
+@no_alloc
+pub fn failure_status(code: FailureCode) -> u32 {
+    match code {
+        .CapacityOverflow => 409u32,
+        .DuplicateLocationId => 400u32,
+        .DuplicateTickTarget => 400u32,
+        .GenerationOverflow => 409u32,
+        .IdempotencyMismatch => 409u32,
+        .Ineligible => 409u32,
+        .LedgerOverflow => 409u32,
+        .MalformedObservation => 400u32,
+        .MalformedQuery => 400u32,
+        .MalformedRequest => 400u32,
+        .MalformedSnapshot => 400u32,
+        .MalformedTick => 400u32,
+        .MalformedTrace => 400u32,
+        .RepeatedTick => 409u32,
+        .StaleGeneration => 409u32,
+        .StaleVersion => 409u32,
+        .TruncatedTick => 400u32,
+        .UnknownLocation => 404u32,
+        .UnknownReservation => 404u32,
+        .VersionOverflow => 409u32,
+    }
+}
+
+@no_alloc
+pub fn failure_name(code: FailureCode) -> str {
+    match code {
+        .CapacityOverflow => "capacity_overflow",
+        .DuplicateLocationId => "duplicate_location_id",
+        .DuplicateTickTarget => "duplicate_tick_target",
+        .GenerationOverflow => "generation_overflow",
+        .IdempotencyMismatch => "idempotency_mismatch",
+        .Ineligible => "ineligible",
+        .LedgerOverflow => "ledger_overflow",
+        .MalformedObservation => "malformed_observation",
+        .MalformedQuery => "malformed_query",
+        .MalformedRequest => "malformed_request",
+        .MalformedSnapshot => "malformed_snapshot",
+        .MalformedTick => "malformed_tick",
+        .MalformedTrace => "malformed_trace",
+        .RepeatedTick => "repeated_tick",
+        .StaleGeneration => "stale_generation",
+        .StaleVersion => "stale_version",
+        .TruncatedTick => "truncated_tick",
+        .UnknownLocation => "unknown_location",
+        .UnknownReservation => "unknown_reservation",
+        .VersionOverflow => "version_overflow",
+    }
+}
+
+@no_alloc
+pub fn is_valid_location(loc: Location) -> bool {
+    loc.x <= COORD_MAX && loc.y <= COORD_MAX && loc.closed <= 1u32
+}
+
+@no_alloc
+pub fn is_valid_query(q: Query) -> bool {
+    q.x <= COORD_MAX && q.y <= COORD_MAX && q.radius <= RADIUS_MAX
+}
+
+@no_alloc
+pub fn is_valid_frame_dims(width: u32, height: u32) -> bool {
+    width >= FRAME_MIN && width <= FRAME_MAX && height >= FRAME_MIN && height <= FRAME_MAX
+}
+
+/// Periodic triangular wave over inclusive endpoints `0..32767` (period `65534`).
+@no_alloc
+@export("dispatch_live_reflect")
+pub fn reflect_coord(value: i64) -> u32 {
+    let rem = value % TICK_PERIOD
+    let ring = if rem < 0i64 { rem + TICK_PERIOD } else { rem }
+    let out = if ring <= COORD_MAX.to_u64().to_i64() {
+        ring
+    } else {
+        TICK_PERIOD - ring
+    }
+    out.to_u64().to_u32()
+}
+
+/// Apply one move event to a validated location. Rejects version overflow atomically.
+@no_alloc
+pub fn apply_move_location(loc: Location, dx: i32, dy: i32) -> Result<Location, FailureCode> {
+    if !is_valid_location(loc) {
+        return Err(.MalformedSnapshot)
+    }
+    if loc.version == U32_MAX {
+        return Err(.VersionOverflow)
+    }
+    let nx = reflect_coord(loc.x.to_u64().to_i64() + dx.to_i64())
+    let ny = reflect_coord(loc.y.to_u64().to_i64() + dy.to_i64())
+    Ok(Location {
+        id: loc.id,
+        x: nx,
+        y: ny,
+        capacity: loc.capacity,
+        closed: loc.closed,
+        version: loc.version + 1u32,
+    })
+}
+
+/// Apply one capacity event to a validated location. Rejects invalid closed flag or version overflow.
+@no_alloc
+pub fn apply_capacity_location(loc: Location, capacity: u32, closed: u32) -> Result<Location, FailureCode> {
+    if !is_valid_location(loc) {
+        return Err(.MalformedSnapshot)
+    }
+    if closed > 1u32 {
+        return Err(.MalformedTick)
+    }
+    if loc.version == U32_MAX {
+        return Err(.VersionOverflow)
+    }
+    Ok(Location {
+        id: loc.id,
+        x: loc.x,
+        y: loc.y,
+        capacity: capacity,
+        closed: closed,
+        version: loc.version + 1u32,
+    })
+}
+
+/// Exact squared Euclidean distance using wide `u64` arithmetic.
+/// Assumes coordinates are already validated in `0..32767`.
+@no_alloc
+pub fn distance_squared(lx: u32, ly: u32, qx: u32, qy: u32) -> u32 {
+    let dx = if lx >= qx { (lx - qx).to_u64() } else { (qx - lx).to_u64() }
+    let dy = if ly >= qy { (ly - qy).to_u64() } else { (qy - ly).to_u64() }
+    (dx * dx + dy * dy).to_u32()
+}
+
+/// Returns `true` iff `loc` is eligible for `q` (closed == 0, capacity > 0, d^2 <= r^2).
+@no_alloc
+pub fn is_eligible(loc: Location, q: Query) -> bool {
+    if !is_valid_location(loc) || !is_valid_query(q) {
+        return false
+    }
+    if loc.closed != 0u32 || loc.capacity == 0u32 {
+        return false
+    }
+    let d2 = distance_squared(loc.x, loc.y, q.x, q.y).to_u64()
+    let r2 = q.radius.to_u64() * q.radius.to_u64()
+    d2 <= r2
+}
+
+@no_alloc
+pub fn score_location(loc: Location, q: Query) -> Option<Rank> {
+    if !is_eligible(loc, q) {
+        return None
+    }
+    Some(Rank {
+        distance_squared: distance_squared(loc.x, loc.y, q.x, q.y),
+        id: loc.id,
+    })
+}
+
+/// Ascending `(distance_squared, id)` order. Lower distance first; ties pick lower ID.
+@no_alloc
+pub fn rank_better(a_dist: u32, a_id: u32, b_dist: u32, b_id: u32) -> bool {
+    b_dist < a_dist || (b_dist == a_dist && b_id < a_id)
+}
+
+@no_alloc
+pub fn empty_top_eight() -> TopEight {
+    TopEight {
+        count: 0u32,
+        distances: [0u32; 8],
+        ids: [0u32; 8],
+    }
+}
+
+/// Insert an eligible `(distance_squared, id)` into the sorted top-8 accumulator.
+@no_alloc
+pub fn top_eight_insert(mut top: TopEight, dist: u32, id: u32) -> TopEight {
+    let n = top.count.to_usize()
+    if n == TOP_K && !rank_better(top.distances[TOP_K - 1usize], top.ids[TOP_K - 1usize], dist, id) {
+        return top
+    }
+    let mut pos = n
+    if pos == TOP_K {
+        pos = TOP_K - 1usize
+    } else {
+        top.count = top.count + 1u32
+    }
+    while pos > 0usize && rank_better(top.distances[pos - 1usize], top.ids[pos - 1usize], dist, id) {
+        top.distances[pos] = top.distances[pos - 1usize]
+        top.ids[pos] = top.ids[pos - 1usize]
+        pos = pos - 1usize
+    }
+    top.distances[pos] = dist
+    top.ids[pos] = id
+    top
+}
+
+@no_alloc
+fn min_usize(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+/// Check state guards 2..6 of a reserve request (idempotency check runs first in host store).
+/// Returns `0` if legal to commit, else the wire HTTP failure status*100+ordinal:
+/// 1=stale_generation, 2=unknown_location, 3=stale_version, 4=ineligible,
+/// 5=version_overflow, 6=generation_overflow, 7=ledger_overflow.
+@no_alloc
+@export("dispatch_live_check_reserve_code")
+pub fn check_reserve_code(
+    world_generation: u64,
+    ledger_seq: u64,
+    req_generation: u64,
+    found_location: bool,
+    loc_x: u32,
+    loc_y: u32,
+    loc_capacity: u32,
+    loc_closed: u32,
+    loc_version: u32,
+    req_version: u32,
+    qx: u32,
+    qy: u32,
+    qradius: u32,
+) -> u32 {
+    if req_generation != world_generation {
+        return 1u32
+    }
+    if !found_location {
+        return 2u32
+    }
+    if req_version != loc_version {
+        return 3u32
+    }
+    let loc = Location { id: 0u32, x: loc_x, y: loc_y, capacity: loc_capacity, closed: loc_closed, version: loc_version }
+    let q = Query { x: qx, y: qy, radius: qradius }
+    if !is_eligible(loc, q) {
+        return 4u32
+    }
+    if loc_version == U32_MAX {
+        return 5u32
+    }
+    if world_generation == U64_MAX {
+        return 6u32
+    }
+    if ledger_seq == U64_MAX {
+        return 7u32
+    }
+    0u32
+}
+
+/// Check state guards 4..5 of a cancel request (after unknown_reservation & already-cancelled checks).
+/// Returns `0` if legal to commit, else:
+/// 1=stale_generation, 2=unknown_location, 3=version_overflow,
+/// 4=capacity_overflow, 5=generation_overflow, 6=ledger_overflow.
+@no_alloc
+@export("dispatch_live_check_cancel_code")
+pub fn check_cancel_code(
+    world_generation: u64,
+    ledger_seq: u64,
+    req_generation: u64,
+    found_location: bool,
+    loc_capacity: u32,
+    loc_version: u32,
+) -> u32 {
+    if req_generation != world_generation {
+        return 1u32
+    }
+    if !found_location {
+        return 2u32
+    }
+    if loc_version == U32_MAX {
+        return 3u32
+    }
+    if loc_capacity == U32_MAX {
+        return 4u32
+    }
+    if world_generation == U64_MAX {
+        return 5u32
+    }
+    if ledger_seq == U64_MAX {
+        return 6u32
+    }
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// SplitMix64 deterministic fixture generator (dispatch-live-fixture/1)
+// ---------------------------------------------------------------------------
+@copy
+pub struct SplitMix64 {
+    pub state: u64,
+}
+
+impl SplitMix64 {
+    @no_alloc
+    pub fn new(seed: u64) -> SplitMix64 {
+        SplitMix64 { state: seed }
+    }
+
+    @no_alloc
+    pub fn next_u64(mut self) -> u64 {
+        self.state = self.state.wrapping_add(SPLITMIX_GAMMA)
+        let mut z = self.state
+        z = (z ^ (z >> 30u32)).wrapping_mul(SPLITMIX_MUL1)
+        z = (z ^ (z >> 27u32)).wrapping_mul(SPLITMIX_MUL2)
+        z ^ (z >> 31u32)
+    }
+}
+
+@no_alloc
+pub fn splitmix_step(state: u64) -> u64 {
+    state.wrapping_add(SPLITMIX_GAMMA)
+}
+
+@no_alloc
+pub fn splitmix_mix(state: u64) -> u64 {
+    let mut z = state
+    z = (z ^ (z >> 30u32)).wrapping_mul(SPLITMIX_MUL1)
+    z = (z ^ (z >> 27u32)).wrapping_mul(SPLITMIX_MUL2)
+    z ^ (z >> 31u32)
+}
+
+@no_alloc
+pub fn next_fixture_location(state: u64, id: u32) -> GeneratedLocation {
+    let s1 = splitmix_step(state)
+    let a = splitmix_mix(s1)
+    let s2 = splitmix_step(s1)
+    let b = splitmix_mix(s2)
+    let s3 = splitmix_step(s2)
+    let c = splitmix_mix(s3)
+    GeneratedLocation {
+        next_state: s3,
+        loc: Location {
+            id: id,
+            x: (a % 32768u64).to_u32(),
+            y: (b % 32768u64).to_u32(),
+            capacity: (c % 4u64).to_u32(),
+            closed: ((c >> 8u32) & 1u64).to_u32(),
+            version: ((c >> 16u32) & 7u64).to_u32(),
+        },
+    }
+}
+
+@no_alloc
+pub fn next_fixture_query(state: u64) -> GeneratedQuery {
+    let s1 = splitmix_step(state)
+    let a = splitmix_mix(s1)
+    let s2 = splitmix_step(s1)
+    let b = splitmix_mix(s2)
+    let s3 = splitmix_step(s2)
+    let c = splitmix_mix(s3)
+    GeneratedQuery {
+        next_state: s3,
+        query: Query {
+            x: (a % 32768u64).to_u32(),
+            y: (b % 32768u64).to_u32(),
+            radius: (c % 65536u64).to_u32(),
+        },
+    }
+}
+
+/// Fast jump-ahead SplitMix64 state for `id` (each location consumes 3 draws).
+@no_alloc
+pub fn splitmix_state_for_id(seed: u64, id: u32) -> u64 {
+    seed.wrapping_add(SPLITMIX_GAMMA.wrapping_mul(id.to_u64().wrapping_mul(3u64)))
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic decimal formatting & streaming SHA-256 helpers (@no_alloc)
+// ---------------------------------------------------------------------------
+@no_alloc
+pub fn write_u64_dec(mut buf: [u8], pos: usize, value: u64) -> usize {
+    if value == 0u64 {
+        buf[pos] = 48u8
+        return pos + 1usize
+    }
+    let mut digits: [u8; 20] = [0u8; 20]
+    let mut n = 0usize
+    let mut v = value
+    while v > 0u64 {
+        digits[n] = (48u64 + (v % 10u64)).to_u8()
+        v = v / 10u64
+        n = n + 1usize
+    }
+    let mut p = pos
+    let mut i = n
+    while i > 0usize {
+        i = i - 1usize
+        buf[p] = digits[i]
+        p = p + 1usize
+    }
+    p
+}
+
+@no_alloc
+pub fn write_bytes_at(mut buf: [u8], pos: usize, src: [u8]) -> usize {
+    let mut i = 0usize
+    while i < src.len() {
+        buf[pos + i] = src[i]
+        i = i + 1usize
+    }
+    pos + src.len()
+}
+
+/// Format canonical location JSON (`{"capacity":C,"closed":K,"id":I,"version":V,"x":X,"y":Y}`)
+/// into `buf` (requires at least 128 bytes of headroom at `pos`).
+@no_alloc
+pub fn write_canonical_location(mut buf: [u8], pos: usize, loc: Location) -> usize {
+    let mut p = pos
+    p = write_bytes_at(mut buf, p, "{\"capacity\":".as_bytes())
+    p = write_u64_dec(mut buf, p, loc.capacity.to_u64())
+    p = write_bytes_at(mut buf, p, ",\"closed\":".as_bytes())
+    p = write_u64_dec(mut buf, p, loc.closed.to_u64())
+    p = write_bytes_at(mut buf, p, ",\"id\":".as_bytes())
+    p = write_u64_dec(mut buf, p, loc.id.to_u64())
+    p = write_bytes_at(mut buf, p, ",\"version\":".as_bytes())
+    p = write_u64_dec(mut buf, p, loc.version.to_u64())
+    p = write_bytes_at(mut buf, p, ",\"x\":".as_bytes())
+    p = write_u64_dec(mut buf, p, loc.x.to_u64())
+    p = write_bytes_at(mut buf, p, ",\"y\":".as_bytes())
+    p = write_u64_dec(mut buf, p, loc.y.to_u64())
+    p = write_bytes_at(mut buf, p, "}".as_bytes())
+    p
+}
+
+@no_alloc
+pub fn write_canonical_query(mut buf: [u8], pos: usize, q: Query) -> usize {
+    let mut p = pos
+    p = write_bytes_at(mut buf, p, "{\"radius\":".as_bytes())
+    p = write_u64_dec(mut buf, p, q.radius.to_u64())
+    p = write_bytes_at(mut buf, p, ",\"x\":".as_bytes())
+    p = write_u64_dec(mut buf, p, q.x.to_u64())
+    p = write_bytes_at(mut buf, p, ",\"y\":".as_bytes())
+    p = write_u64_dec(mut buf, p, q.y.to_u64())
+    p = write_bytes_at(mut buf, p, "}".as_bytes())
+    p
+}
+
+/// Streaming canonical `dispatch-live-fixture/1` SHA-256 digest in O(1) memory.
+@no_alloc
+pub fn fixture_digest_sha256(seed: u64, count: u32, queries: u32) -> Digest32 {
+    let mut h = Sha256.new()
+    let mut buf: [u8; 4096] = [0u8; 4096]
+    let mut p = 0usize
+    p = write_bytes_at(mut buf, p, "dispatch-live-fixture/1\nseed=".as_bytes())
+    p = write_u64_dec(mut buf, p, seed)
+    p = write_bytes_at(mut buf, p, "\ncount=".as_bytes())
+    p = write_u64_dec(mut buf, p, count.to_u64())
+    buf[p] = 10u8
+    p = p + 1usize
+
+    let mut state = seed
+    let mut id = 0u32
+    while id < count {
+        if p > 3950usize {
+            h.update(buf[0usize..p])
+            p = 0usize
+        }
+        let gen = next_fixture_location(state, id)
+        state = gen.next_state
+        p = write_canonical_location(mut buf, p, gen.loc)
+        buf[p] = 10u8
+        p = p + 1usize
+        id = id + 1u32
+    }
+    if p > 4000usize {
+        h.update(buf[0usize..p])
+        p = 0usize
+    }
+    p = write_bytes_at(mut buf, p, "queries\n".as_bytes())
+    let mut qi = 0u32
+    while qi < queries {
+        if p > 4000usize {
+            h.update(buf[0usize..p])
+            p = 0usize
+        }
+        let gq = next_fixture_query(state)
+        state = gq.next_state
+        p = write_canonical_query(mut buf, p, gq.query)
+        buf[p] = 10u8
+        p = p + 1usize
+        qi = qi + 1u32
+    }
+    if p > 0usize {
+        h.update(buf[0usize..p])
+    }
+    h.finish()
+}
+
+/// Format a 32-byte digest as 64 lowercase ASCII hex bytes into `out` (len >= 64).
+@no_alloc
+pub fn digest_to_hex(digest: Digest32, mut out: [u8]) {
+    let hex = "0123456789abcdef".as_bytes()
+    for i in 0usize..32usize {
+        let b = digest.bytes[i].to_usize()
+        out[i * 2usize] = hex[b >> 4u32]
+        out[i * 2usize + 1usize] = hex[b & 15usize]
+    }
+}
+
+/// Compute `dispatch-live-fixture/1` digest into a `@copy` 64-byte wrapper for Wasm export.
+@copy
+pub struct DigestHex {
+    pub bytes: [u8; 64],
+}
+
+@no_alloc
+@export("dispatch_live_fixture_digest")
+pub fn fixture_digest_hex(seed: u64, count: u32, queries: u32) -> DigestHex {
+    let d = fixture_digest_sha256(seed, count, queries)
+    let mut out: [u8; 64] = [0u8; 64]
+    digest_to_hex(d, mut out[0usize..64usize])
+    DigestHex { bytes: out }
+}
+
+// ---------------------------------------------------------------------------
+// Reference RGB8 pixel rules (mode: "cpu_reference", profile: "exact")
+// ---------------------------------------------------------------------------
+@no_alloc
+pub fn map_coord_to_pixel(coord: u32, extent: u32) -> usize {
+    ((coord.to_u64() * extent.to_u64()) / 32768u64).to_usize()
+}
+
+@no_alloc
+pub fn write_rgb(mut rgb: [u8], width: u32, px: usize, py: usize, r: u8, g: u8, b: u8) {
+    let off = (py * width.to_usize() + px) * 3usize
+    rgb[off] = r
+    rgb[off + 1usize] = g
+    rgb[off + 2usize] = b
+}
+
+@no_alloc
+pub fn init_frame_background(mut rgb: [u8], width: u32, height: u32) {
+    let w = width.to_usize()
+    let h = height.to_usize()
+    let draw_grid = width >= 16u32 && height >= 16u32
+    let mut py = 0usize
+    while py < h {
+        let mut px = 0usize
+        while px < w {
+            let grid = draw_grid && (px % 8usize == 0usize || py % 8usize == 0usize)
+            if grid {
+                write_rgb(mut rgb, width, px, py, 26u8, 33u8, 44u8)
+            } else {
+                write_rgb(mut rgb, width, px, py, 14u8, 18u8, 24u8)
+            }
+            px = px + 1usize
+        }
+        py = py + 1usize
+    }
+}
+
+@no_alloc
+pub fn plot_location_rgb(mut rgb: [u8], width: u32, height: u32, loc: Location) {
+    let px = map_coord_to_pixel(loc.x, width)
+    let py = map_coord_to_pixel(loc.y, height)
+    if loc.closed != 0u32 {
+        write_rgb(mut rgb, width, px, py, 120u8, 62u8, 62u8)
+    } else if loc.capacity == 0u32 {
+        write_rgb(mut rgb, width, px, py, 96u8, 104u8, 118u8)
+    } else {
+        write_rgb(mut rgb, width, px, py, 34u8, 148u8, 214u8)
+    }
+}
+
+@no_alloc
+pub fn plot_frame_overlays(
+    mut rgb: [u8],
+    width: u32,
+    height: u32,
+    q: Query,
+    top: TopEight,
+    ids: [u32],
+    xs: [u32],
+    ys: [u32],
+) {
+    let cx = map_coord_to_pixel(q.x, width)
+    let cy = map_coord_to_pixel(q.y, height)
+    write_rgb(mut rgb, width, cx, cy, 245u8, 194u8, 66u8)
+    let n = min_usize(ids.len(), min_usize(xs.len(), ys.len()))
+    let mut ri = top.count.to_usize()
+    while ri > 0usize {
+        ri = ri - 1usize
+        let target_id = top.ids[ri]
+        let mut found = false
+        let mut fx = 0u32
+        let mut fy = 0u32
+        let mut i = 0usize
+        while i < n {
+            if ids[i] == target_id {
+                fx = xs[i]
+                fy = ys[i]
+                found = true
+                break
+            }
+            i = i + 1usize
+        }
+        if found {
+            let px = map_coord_to_pixel(fx, width)
+            let py = map_coord_to_pixel(fy, height)
+            if ri == 0usize {
+                write_rgb(mut rgb, width, px, py, 255u8, 104u8, 72u8)
+            } else {
+                write_rgb(mut rgb, width, px, py, 72u8, 224u8, 152u8)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported SoA scalar ABI shared by browser Wasm and native hosts
+// ---------------------------------------------------------------------------
+@no_alloc
+@export("dispatch_live_contract_version")
+pub fn contract_version() -> u32 {
+    CONTRACT_VERSION
+}
+
+@no_alloc
+@export("dispatch_live_is_valid_location")
+pub fn export_is_valid_location(x: u32, y: u32, closed: u32) -> bool {
+    x <= COORD_MAX && y <= COORD_MAX && closed <= 1u32
+}
+
+@no_alloc
+@export("dispatch_live_is_valid_query")
+pub fn export_is_valid_query(x: u32, y: u32, radius: u32) -> bool {
+    x <= COORD_MAX && y <= COORD_MAX && radius <= RADIUS_MAX
+}
+
+/// Returns exact squared distance `0..2147352578` if eligible, or `-1` if ineligible/invalid.
+@no_alloc
+@export("dispatch_live_score_distance")
+pub fn score_distance_i64(
+    lx: u32,
+    ly: u32,
+    capacity: u32,
+    closed: u32,
+    qx: u32,
+    qy: u32,
+    radius: u32,
+) -> i64 {
+    let loc = Location { id: 0u32, x: lx, y: ly, capacity: capacity, closed: closed, version: 0u32 }
+    let q = Query { x: qx, y: qy, radius: radius }
+    if !is_eligible(loc, q) {
+        return -1i64
+    }
+    distance_squared(lx, ly, qx, qy).to_u64().to_i64()
+}
+
+/// Scalar top-8 query over SoA slices (zero sentinel IDs, zero dropped tail lanes).
+@no_alloc
+@export("dispatch_live_query_top8")
+pub fn query_top8_soa(
+    ids: [u32],
+    xs: [u32],
+    ys: [u32],
+    caps: [u32],
+    closeds: [u32],
+    qx: u32,
+    qy: u32,
+    radius: u32,
+) -> TopEight {
+    let q = Query { x: qx, y: qy, radius: radius }
+    let mut top = empty_top_eight()
+    if !is_valid_query(q) {
+        return top
+    }
+    let n = min_usize(min_usize(ids.len(), xs.len()), min_usize(ys.len(), min_usize(caps.len(), closeds.len())))
+    let r2 = radius.to_u64() * radius.to_u64()
+    let mut i = 0usize
+    while i < n {
+        let lx = xs[i]
+        let ly = ys[i]
+        if closeds[i] == 0u32 && caps[i] > 0u32 && lx <= COORD_MAX && ly <= COORD_MAX {
+            let d2 = distance_squared(lx, ly, qx, qy)
+            if d2.to_u64() <= r2 {
+                top = top_eight_insert(mut top, d2, ids[i])
+            }
+        }
+        i = i + 1usize
+    }
+    top
+}
+
+/// Stable compaction returning one 16-entry page of eligible source indices in input order.
+@no_alloc
+@export("dispatch_live_compact_page16")
+pub fn compact_page16_soa(
+    ids: [u32],
+    xs: [u32],
+    ys: [u32],
+    caps: [u32],
+    closeds: [u32],
+    qx: u32,
+    qy: u32,
+    radius: u32,
+    match_offset: u32,
+) -> CompactPage16 {
+    let q = Query { x: qx, y: qy, radius: radius }
+    let mut out = [0u32; 16]
+    let mut page_count = 0u32
+    let mut total_eligible = 0u32
+    if is_valid_query(q) {
+        let n = min_usize(min_usize(ids.len(), xs.len()), min_usize(ys.len(), min_usize(caps.len(), closeds.len())))
+        let r2 = radius.to_u64() * radius.to_u64()
+        let mut i = 0usize
+        while i < n {
+            let lx = xs[i]
+            let ly = ys[i]
+            if closeds[i] == 0u32 && caps[i] > 0u32 && lx <= COORD_MAX && ly <= COORD_MAX {
+                let d2 = distance_squared(lx, ly, qx, qy)
+                if d2.to_u64() <= r2 {
+                    if total_eligible >= match_offset && page_count < 16u32 {
+                        out[page_count.to_usize()] = i.to_u32()
+                        page_count = page_count + 1u32
+                    }
+                    total_eligible = total_eligible + 1u32
+                }
+            }
+            i = i + 1usize
+        }
+    }
+    CompactPage16 {
+        offset: match_offset,
+        page_count: page_count,
+        total_eligible: total_eligible,
+        indices: out,
+    }
+}
+
+/// Scalar top-8 query directly over a deterministic SplitMix64 fixture in O(1) memory.
+@no_alloc
+@export("dispatch_live_fixture_query_top8")
+pub fn fixture_query_top8(seed: u64, count: u32, qx: u32, qy: u32, radius: u32) -> TopEight {
+    let q = Query { x: qx, y: qy, radius: radius }
+    let mut top = empty_top_eight()
+    if !is_valid_query(q) {
+        return top
+    }
+    let r2 = radius.to_u64() * radius.to_u64()
+    let mut state = seed
+    let mut id = 0u32
+    while id < count {
+        let gen = next_fixture_location(state, id)
+        state = gen.next_state
+        let loc = gen.loc
+        if loc.closed == 0u32 && loc.capacity > 0u32 {
+            let d2 = distance_squared(loc.x, loc.y, qx, qy)
+            if d2.to_u64() <= r2 {
+                top = top_eight_insert(mut top, d2, loc.id)
+            }
+        }
+        id = id + 1u32
+    }
+    top
+}
+
+/// Fetch one deterministic fixture location at `id` (for browser display / inspection).
+@no_alloc
+@export("dispatch_live_fixture_location_at")
+pub fn fixture_location_at(seed: u64, id: u32) -> Location {
+    next_fixture_location(splitmix_state_for_id(seed, id), id).loc
+}
+
+/// Fetch one deterministic fixture query at `index` (after `count` locations).
+@no_alloc
+@export("dispatch_live_fixture_query_at")
+pub fn fixture_query_at(seed: u64, count: u32, index: u32) -> Query {
+    let base = seed.wrapping_add(SPLITMIX_GAMMA.wrapping_mul((count.to_u64().wrapping_add(index.to_u64())).wrapping_mul(3u64)))
+    next_fixture_query(base).query
+}
+
+// ============================================================================
+// Pure-Slime unit tests (`slime test packages/dispatch_live --offline`)
+// ============================================================================
+
+test "roadmap tie order, full/closed exclusion, and input-order independence" {
+    let ids_a = [3u32, 5u32, 11u32, 7u32]
+    let xs_a = [10u32, 10u32, 11u32, 9u32]
+    let ys_a = [10u32, 10u32, 10u32, 10u32]
+    let caps_a = [0u32, 2u32, 1u32, 1u32]
+    let cl_a = [0u32, 1u32, 0u32, 0u32]
+    let top_a = query_top8_soa(ids_a.as_slice(), xs_a.as_slice(), ys_a.as_slice(), caps_a.as_slice(), cl_a.as_slice(), 10u32, 10u32, 1u32)
+    assert top_a.count == 2u32
+    assert top_a.ids[0] == 7u32 && top_a.distances[0] == 1u32
+    assert top_a.ids[1] == 11u32 && top_a.distances[1] == 1u32
+
+    let ids_b = [7u32, 11u32, 5u32, 3u32]
+    let xs_b = [9u32, 11u32, 10u32, 10u32]
+    let ys_b = [10u32, 10u32, 10u32, 10u32]
+    let caps_b = [1u32, 1u32, 2u32, 0u32]
+    let cl_b = [0u32, 0u32, 1u32, 0u32]
+    let top_b = query_top8_soa(ids_b.as_slice(), xs_b.as_slice(), ys_b.as_slice(), caps_b.as_slice(), cl_b.as_slice(), 10u32, 10u32, 1u32)
+    assert top_b.count == 2u32
+    assert top_b.ids[0] == 7u32 && top_b.ids[1] == 11u32
+}
+
+test "id 0, u32::MAX, and maximum squared distance have no sentinel collisions" {
+    let ids = [4294967295u32, 0u32]
+    let xs = [32767u32, 0u32]
+    let ys = [32767u32, 0u32]
+    let caps = [1u32, 1u32]
+    let cl = [0u32, 0u32]
+    let top_exact = query_top8_soa(ids.as_slice(), xs.as_slice(), ys.as_slice(), caps.as_slice(), cl.as_slice(), 0u32, 0u32, 46340u32)
+    assert top_exact.count == 2u32
+    assert top_exact.ids[0] == 0u32 && top_exact.distances[0] == 0u32
+    assert top_exact.ids[1] == 4294967295u32 && top_exact.distances[1] == 2147352578u32
+    let top_max_r = query_top8_soa(ids.as_slice(), xs.as_slice(), ys.as_slice(), caps.as_slice(), cl.as_slice(), 0u32, 0u32, 65535u32)
+    assert top_max_r.count == 2u32 && top_max_r.ids[1] == 4294967295u32
+}
+
+test "reflection period boundaries and extreme i32 displacements" {
+    assert reflect_coord(-1i64) == 1u32
+    assert reflect_coord(0i64) == 0u32
+    assert reflect_coord(32767i64) == 32767u32
+    assert reflect_coord(32768i64) == 32766u32
+    assert reflect_coord(65534i64) == 0u32
+    assert reflect_coord(-65534i64) == 0u32
+    let loc = Location { id: 0u32, x: 32767u32, y: 0u32, capacity: 1u32, closed: 0u32, version: 0u32 }
+    match apply_move_location(loc, 2147483647i32, -2147483648i32) {
+        Ok(m) => {
+            assert m.version == 1u32
+            assert m.x <= 32767u32 && m.y <= 32767u32
+        }
+        Err(_) => { assert false }
+    }
+}
+
+test "stable compaction preserves input order across tail entries" {
+    let ids = [3u32, 5u32, 11u32, 7u32, 0u32, 99u32, 4294967295u32, 12u32, 13u32, 14u32]
+    let xs = [10u32, 10u32, 11u32, 9u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32]
+    let ys = [10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32]
+    let caps = [0u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32]
+    let cl = [0u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let page = compact_page16_soa(ids.as_slice(), xs.as_slice(), ys.as_slice(), caps.as_slice(), cl.as_slice(), 10u32, 10u32, 5u32, 0u32)
+    assert page.total_eligible == 8u32
+    assert page.page_count == 8u32
+    assert page.indices[0] == 2u32 && page.indices[1] == 3u32 && page.indices[2] == 4u32 && page.indices[7] == 9u32
+}
+
+test "fixture digest matches frozen zero seed" {
+    let hex = fixture_digest_hex(1000u64, 0u32, 4u32)
+    let expected = "001fed244d7248590dbafbd7b7b612e446042c41616eefaff6598b0f2be6bd1f".as_bytes()
+    for i in 0usize..64usize {
+        assert hex.bytes[i] == expected[i]
+    }
+}
