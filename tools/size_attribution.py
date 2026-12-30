@@ -226,8 +226,17 @@ def cmd_diff(args: argparse.Namespace) -> int:
     sys.stderr.write(proc.stderr)
     if proc.returncode != 0:
         return proc.returncode
-    if args.fail_on_unaccounted and Path(args.new).suffix == ".json":
-        data = json.loads(Path(args.new).read_text(encoding="utf-8"))
+    if args.fail_on_unaccounted:
+        if Path(args.new).suffix == ".json":
+            data = json.loads(Path(args.new).read_text(encoding="utf-8"))
+        else:
+            attr_cli = ["size", args.new, "--attribution", "--json"]
+            if args.source:
+                attr_cli.extend(["--source", args.source])
+            if args.bundle_dir:
+                attr_cli.extend(["--bundle-dir", args.bundle_dir])
+            data = run_slime_json(slime, attr_cli)
+            verify_reconciliation(data)
         if data.get("unassigned_bytes", 0) > 0:
             sys.stderr.write(f"unaccounted bytes: {data['unassigned_bytes']}\n")
             return 1

@@ -179,7 +179,11 @@ impl AttributionReport {
                 self.shipped_total_bytes
             ));
         }
-        let dl_sum: u64 = self.first_run_downloads.iter().map(|d| d.bytes).sum();
+        let dl_sum: u64 = self
+            .first_run_downloads
+            .iter()
+            .try_fold(0u64, |acc, d| acc.checked_add(d.bytes))
+            .ok_or_else(|| "first_run_downloads byte total overflowed u64".to_owned())?;
         if dl_sum != self.first_run_download_bytes {
             return Err(format!(
                 "first_run_download_bytes mismatch: {} != sum({dl_sum})",
@@ -213,7 +217,7 @@ pub(crate) struct CauseDelta {
     pub cause: String,
     pub old_bytes: u64,
     pub new_bytes: u64,
-    pub delta_bytes: i64,
+    pub delta_bytes: i128,
 }
 
 /// Complete PR size diff grouped by ownership cause.
@@ -224,16 +228,16 @@ pub(crate) struct CauseDiffReport {
     pub new_artifact: String,
     pub old_shipped_bytes: u64,
     pub new_shipped_bytes: u64,
-    pub shipped_delta_bytes: i64,
+    pub shipped_delta_bytes: i128,
     pub old_gzip_bytes: u64,
     pub new_gzip_bytes: u64,
-    pub gzip_delta_bytes: i64,
+    pub gzip_delta_bytes: i128,
     pub old_debug_sidecar_bytes: u64,
     pub new_debug_sidecar_bytes: u64,
-    pub debug_sidecar_delta_bytes: i64,
+    pub debug_sidecar_delta_bytes: i128,
     pub old_first_run_bytes: u64,
     pub new_first_run_bytes: u64,
-    pub first_run_delta_bytes: i64,
+    pub first_run_delta_bytes: i128,
     pub cause_deltas: Vec<CauseDelta>,
     pub function_deltas: Vec<CauseDelta>,
     pub added_dynamic_libs: Vec<String>,
@@ -268,7 +272,7 @@ pub(crate) fn cmd_diff_causes(
     old_bundle_dir: Option<&str>,
     markdown: bool,
     json: bool,
-    max_growth_bytes: Option<i64>,
+    max_growth_bytes: Option<i128>,
     max_growth_pct: Option<f64>,
 ) -> Result<i32, String> {
     let old_rep = load_or_attribute(old_path, old_source, old_bundle_dir)?;
@@ -526,7 +530,13 @@ pub(crate) fn attribute_artifact(
     if let Some(manifest_path) = opts.manifest {
         load_first_run_manifest(Path::new(manifest_path), &mut first_run_downloads)?;
     }
-    let first_run_download_bytes = first_run_downloads.iter().map(|d| d.bytes).sum();
+    let first_run_download_bytes = first_run_downloads
+        .iter()
+        .try_fold(0u64, |acc, d| acc.checked_add(d.bytes))
+        .ok_or_else(|| "first_run_downloads byte total overflowed u64".to_owned())?;
+    let shipped_total_bytes = (bytes.len() as u64)
+        .checked_add(shipped_sidecar_bytes)
+        .ok_or_else(|| "shipped_total_bytes overflowed u64".to_owned())?;
 
     let has_debug = debug_sidecar_bytes > 0
         || class_totals.get(&ByteClass::DebugPayload).copied().unwrap_or(0) > 0;
@@ -546,7 +556,7 @@ pub(crate) fn attribute_artifact(
         blake3: digest,
         primary_raw_bytes: bytes.len() as u64,
         shipped_sidecar_bytes,
-        shipped_total_bytes: bytes.len() as u64 + shipped_sidecar_bytes,
+        shipped_total_bytes,
         debug_sidecar_bytes,
         build_only_bytes,
         first_run_download_bytes,
@@ -561,7 +571,7 @@ pub(crate) fn attribute_artifact(
         first_run_downloads,
         compression: CompressionSummary {
             algorithm: "miniz_oxide-gzip-9",
-            raw_bytes: bytes.len() as u64 + shipped_sidecar_bytes,
+            raw_bytes: shipped_total_bytes,
             gzip_bytes: total_gzip,
         },
         tradeoffs,
@@ -824,42 +834,46 @@ fn scan_bundle_dir(
     build_only: &mut u64,
     total_gzip: &mut u64,
 ) -> Result<(), String> {
+    let root_canon = dir
+        .canonicalize()
+        .map_err(|e| format!("failed to canonicalize bundle dir `{}`: {e}", dir.display()))?;
     let primary_canon = primary_path.canonicalize().ok();
-    let entries = fs::read_dir(dir)
-        .map_err(|e| format!("failed to read bundle dir `{}`: {e}", dir.display()))?;
-    let mut paths = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("read_dir entry failed: {e}"))?;
-        let p = entry.path();
-        if p.is_file() {
-            paths.push(p);
-        }
-    }
-    paths.sort();
-    for p in paths {
+    let mut files = Vec::new();
+    collect_bundle_files(dir, &root_canon, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (rel_name, p) in files {
         if primary_canon.is_some() && p.canonicalize().ok() == primary_canon {
             continue;
         }
-        let name = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_owned();
-        let data = fs::read(&p).map_err(|e| format!("failed to read companion `{name}`: {e}"))?;
+        let data =
+            fs::read(&p).map_err(|e| format!("failed to read companion `{rel_name}`: {e}"))?;
         let raw = data.len() as u64;
-        let gz = gzip_len(&data).map_err(|e| format!("gzip `{name}` failed: {e}"))? as u64;
-        let (role, class) = classify_companion(&name);
+        let gz = gzip_len(&data).map_err(|e| format!("gzip `{rel_name}` failed: {e}"))? as u64;
+        let (role, class) = classify_companion(&rel_name);
         match role {
-            "debug" => *debug_sidecar += raw,
-            "build" => *build_only += raw,
+            "debug" => {
+                *debug_sidecar = debug_sidecar
+                    .checked_add(raw)
+                    .ok_or("debug_sidecar_bytes overflowed u64")?;
+            }
+            "build" => {
+                *build_only = build_only
+                    .checked_add(raw)
+                    .ok_or("build_only_bytes overflowed u64")?;
+            }
             _ => {
-                *shipped_sidecar += raw;
-                *total_gzip += gz;
+                *shipped_sidecar = shipped_sidecar
+                    .checked_add(raw)
+                    .ok_or("shipped_sidecar_bytes overflowed u64")?;
+                *total_gzip = total_gzip
+                    .checked_add(gz)
+                    .ok_or("total gzip_bytes overflowed u64")?;
                 *totals.entry(class).or_default() += raw;
             }
         }
         companions.push(CompanionFile {
-            name,
+            name: rel_name,
             role,
             class,
             raw_bytes: raw,
@@ -869,45 +883,88 @@ fn scan_bundle_dir(
     Ok(())
 }
 
-fn classify_companion(name: &str) -> (&'static str, ByteClass) {
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".debug")
-        || lower.ends_with(".wasm.sym")
-        || lower.ends_with(".wasm.map")
-        || lower.ends_with(".map")
-        || lower.ends_with(".pdb")
-        || lower.ends_with(".dsym")
-        || lower.ends_with(".shim.c")
+fn collect_bundle_files(
+    dir: &Path,
+    root_canon: &Path,
+    out: &mut Vec<(String, std::path::PathBuf)>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read bundle dir `{}`: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read_dir entry failed: {e}"))?;
+        let p = entry.path();
+        // Never follow symlinks (prevents cycles and escaping bundle_dir).
+        let meta = fs::symlink_metadata(&p)
+            .map_err(|e| format!("failed to stat `{}`: {e}", p.display()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name == ".slime-native" {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_bundle_files(&p, root_canon, out)?;
+        } else if meta.is_file() {
+            let file_canon = p
+                .canonicalize()
+                .map_err(|e| format!("failed to canonicalize `{}`: {e}", p.display()))?;
+            let Ok(rel) = file_canon.strip_prefix(root_canon) else {
+                continue;
+            };
+            let rel_posix = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((rel_posix, file_canon));
+        }
+    }
+    Ok(())
+}
+
+fn classify_companion(rel_path: &str) -> (&'static str, ByteClass) {
+    let lower = rel_path.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    if lower.contains(".dsym/")
+        || file_name.ends_with(".debug")
+        || file_name.ends_with(".wasm.sym")
+        || file_name.ends_with(".wasm.map")
+        || file_name.ends_with(".map")
+        || file_name.ends_with(".pdb")
+        || file_name.ends_with(".dsym")
+        || file_name.ends_with(".shim.c")
     {
         ("debug", ByteClass::DebugPayload)
-    } else if lower == "slime.lock"
-        || lower.ends_with(".ll")
-        || lower.ends_with(".d.ts")
-        || lower.ends_with(".d.mts")
-        || lower.ends_with(".slime-native.json")
-        || lower.ends_with(".iface.json")
+    } else if file_name == "slime.lock"
+        || file_name.ends_with(".ll")
+        || file_name.ends_with(".d.ts")
+        || file_name.ends_with(".d.mts")
+        || file_name.ends_with(".slime-native.json")
+        || file_name.ends_with(".iface.json")
     {
         ("build", ByteClass::ContainerOverhead)
-    } else if lower.ends_with(".wgsl")
-        || lower.ends_with(".spv")
-        || lower.ends_with(".msl")
-        || lower.ends_with(".hlsl")
-        || lower.ends_with(".glsl")
+    } else if file_name.ends_with(".wgsl")
+        || file_name.ends_with(".spv")
+        || file_name.ends_with(".msl")
+        || file_name.ends_with(".hlsl")
+        || file_name.ends_with(".glsl")
     {
         ("ship", ByteClass::Shader)
-    } else if lower.ends_with(".woff2")
-        || lower.ends_with(".woff")
-        || lower.ends_with(".ttf")
-        || lower.ends_with(".otf")
+    } else if file_name.ends_with(".woff2")
+        || file_name.ends_with(".woff")
+        || file_name.ends_with(".ttf")
+        || file_name.ends_with(".otf")
     {
         ("ship", ByteClass::Font)
-    } else if lower.ends_with(".so")
-        || lower.contains(".so.")
-        || lower.ends_with(".dylib")
-        || lower.ends_with(".dll")
+    } else if file_name.ends_with(".so")
+        || file_name.contains(".so.")
+        || file_name.ends_with(".dylib")
+        || file_name.ends_with(".dll")
     {
         ("ship", ByteClass::DynamicLibrary)
-    } else if lower.ends_with(".mjs") || lower.ends_with(".js") || lower.ends_with(".html") {
+    } else if file_name.ends_with(".mjs") || file_name.ends_with(".js") || file_name.ends_with(".html")
+    {
         ("ship", ByteClass::HostGlue)
     } else {
         ("ship", ByteClass::Asset)
@@ -918,13 +975,26 @@ fn load_first_run_manifest(path: &Path, out: &mut Vec<FirstRunDownload>) -> Resu
     let text = fs::read_to_string(path)
         .map_err(|e| format!("failed to read manifest `{}`: {e}", path.display()))?;
     let val = parse_json(&text).map_err(|e| format!("invalid manifest JSON: {e}"))?;
-    let Some(JsonValue::Array(items)) = get_obj_field(&val, "first_run_downloads") else {
-        return Ok(());
+    *out = parse_first_run_downloads(&val, "manifest")?;
+    Ok(())
+}
+
+fn parse_first_run_downloads(val: &JsonValue, context: &str) -> Result<Vec<FirstRunDownload>, String> {
+    let Some(raw) = get_obj_field(val, "first_run_downloads") else {
+        return Ok(Vec::new());
     };
-    for item in items {
+    let JsonValue::Array(items) = raw else {
+        return Err(format!("{context} field `first_run_downloads` must be an array"));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        if !matches!(item, JsonValue::Object(_)) {
+            return Err(format!("{context} first_run_downloads[{idx}] must be an object"));
+        }
         let name = get_str(item, "name").unwrap_or("unnamed").to_owned();
-        let bytes = get_u64(item, "bytes")
-            .ok_or_else(|| format!("manifest download `{name}` missing integer `bytes`"))?;
+        let bytes = get_u64(item, "bytes").ok_or_else(|| {
+            format!("{context} download `{name}` (index {idx}) missing exact non-negative integer `bytes`")
+        })?;
         let source = get_str(item, "source").unwrap_or("external").to_owned();
         out.push(FirstRunDownload {
             name,
@@ -932,7 +1002,7 @@ fn load_first_run_manifest(path: &Path, out: &mut Vec<FirstRunDownload>) -> Resu
             source,
         });
     }
-    Ok(())
+    Ok(out)
 }
 
 fn build_tradeoffs(
@@ -998,7 +1068,7 @@ pub(crate) fn diff_by_cause(old: &AttributionReport, new: &AttributionReport) ->
                 cause: class.as_str().to_owned(),
                 old_bytes: old_b,
                 new_bytes: new_b,
-                delta_bytes: new_b as i64 - old_b as i64,
+                delta_bytes: i128::from(new_b) - i128::from(old_b),
             });
         }
     }
@@ -1023,7 +1093,7 @@ pub(crate) fn diff_by_cause(old: &AttributionReport, new: &AttributionReport) ->
                 cause: name.to_owned(),
                 old_bytes: o,
                 new_bytes: n,
-                delta_bytes: n as i64 - o as i64,
+                delta_bytes: i128::from(n) - i128::from(o),
             });
         }
     }
@@ -1054,17 +1124,17 @@ pub(crate) fn diff_by_cause(old: &AttributionReport, new: &AttributionReport) ->
         new_artifact: new.artifact.clone(),
         old_shipped_bytes: old.shipped_total_bytes,
         new_shipped_bytes: new.shipped_total_bytes,
-        shipped_delta_bytes: new.shipped_total_bytes as i64 - old.shipped_total_bytes as i64,
+        shipped_delta_bytes: i128::from(new.shipped_total_bytes) - i128::from(old.shipped_total_bytes),
         old_gzip_bytes: old.compression.gzip_bytes,
         new_gzip_bytes: new.compression.gzip_bytes,
-        gzip_delta_bytes: new.compression.gzip_bytes as i64 - old.compression.gzip_bytes as i64,
+        gzip_delta_bytes: i128::from(new.compression.gzip_bytes) - i128::from(old.compression.gzip_bytes),
         old_debug_sidecar_bytes: old.debug_sidecar_bytes,
         new_debug_sidecar_bytes: new.debug_sidecar_bytes,
-        debug_sidecar_delta_bytes: new.debug_sidecar_bytes as i64 - old.debug_sidecar_bytes as i64,
+        debug_sidecar_delta_bytes: i128::from(new.debug_sidecar_bytes) - i128::from(old.debug_sidecar_bytes),
         old_first_run_bytes: old.first_run_download_bytes,
         new_first_run_bytes: new.first_run_download_bytes,
-        first_run_delta_bytes: new.first_run_download_bytes as i64
-            - old.first_run_download_bytes as i64,
+        first_run_delta_bytes: i128::from(new.first_run_download_bytes)
+            - i128::from(old.first_run_download_bytes),
         cause_deltas,
         function_deltas: fn_deltas,
         added_dynamic_libs,
@@ -1377,7 +1447,19 @@ pub(crate) fn format_cause_diff_json(diff: &CauseDiffReport, breaches: &[String]
     write_json_strings(&mut out, &diff.added_dynamic_libs);
     out.push_str("],\"removed_dynamic_libs\":[");
     write_json_strings(&mut out, &diff.removed_dynamic_libs);
-    out.push_str("],\"breaches\":[");
+    out.push_str("],\"loader_changed\":");
+    match &diff.loader_changed {
+        Some((old_l, new_l)) => {
+            let _ = write!(
+                out,
+                "{{\"old\":{},\"new\":{}}}",
+                opt_json_str(old_l.as_deref()),
+                opt_json_str(new_l.as_deref()),
+            );
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"breaches\":[");
     write_json_strings(&mut out, breaches);
     out.push_str("]}");
     out
@@ -1416,19 +1498,15 @@ pub(crate) fn parse_attribution_json(text: &str) -> Result<AttributionReport, St
     let dynamic_libs = get_str_array(&val, "dynamic_libs");
     let debug_sections = get_str_array(&val, "debug_sections");
     let embedded_assets = get_str_array(&val, "embedded_assets");
-    let first_run_download_bytes = get_u64(&val, "first_run_download_bytes").unwrap_or(0);
-    let first_run_downloads = match get_obj_field(&val, "first_run_downloads") {
-        Some(JsonValue::Array(arr)) => arr
-            .iter()
-            .filter_map(|item| {
-                Some(FirstRunDownload {
-                    name: get_str(item, "name")?.to_owned(),
-                    bytes: get_u64(item, "bytes")?,
-                    source: get_str(item, "source").unwrap_or("external").to_owned(),
-                })
-            })
-            .collect(),
-        _ => Vec::new(),
+    let first_run_downloads = parse_first_run_downloads(&val, "attribution JSON")?;
+    let first_run_sum = first_run_downloads
+        .iter()
+        .try_fold(0u64, |acc, d| acc.checked_add(d.bytes))
+        .ok_or_else(|| "attribution JSON `first_run_downloads` total overflowed u64".to_owned())?;
+    let first_run_download_bytes = match get_obj_field(&val, "first_run_download_bytes") {
+        Some(v) => json_u64(v)
+            .ok_or_else(|| "invalid `first_run_download_bytes` in attribution JSON".to_owned())?,
+        None => first_run_sum,
     };
     let (comp_raw, comp_gz) = match get_obj_field(&val, "compression") {
         Some(c) => (
@@ -1536,8 +1614,14 @@ fn get_u64(val: &JsonValue, key: &str) -> Option<u64> {
 }
 
 fn json_u64(val: &JsonValue) -> Option<u64> {
+    // Reject values above 2^53 so f64 parsing cannot silently round or saturate huge counts.
+    const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
     match val {
-        JsonValue::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
+        JsonValue::Number(n)
+            if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= MAX_EXACT_F64_INT =>
+        {
+            Some(*n as u64)
+        }
         _ => None,
     }
 }
@@ -1648,5 +1732,54 @@ mod tests {
         let (rt_cls, _) =
             classify_symbol("__slime_cgu_slime_http_v1_parse", true, 256, Some(&src));
         assert_eq!(rt_cls, ByteClass::ReleaseRuntime);
+    }
+
+    #[test]
+    fn diff_by_cause_handles_deltas_larger_than_i64_max_without_wraparound() {
+        let make = |n: u64, loader: &str| {
+            let mut class_totals: BTreeMap<ByteClass, u64> =
+                ByteClass::ALL.into_iter().map(|c| (c, 0u64)).collect();
+            class_totals.insert(ByteClass::Application, n);
+            AttributionReport {
+                schema_version: ATTRIBUTION_SCHEMA_VERSION,
+                artifact: "x".to_owned(),
+                format: "elf".to_owned(),
+                blake3: String::new(),
+                primary_raw_bytes: n,
+                shipped_sidecar_bytes: 0,
+                shipped_total_bytes: n,
+                debug_sidecar_bytes: 0,
+                build_only_bytes: 0,
+                first_run_download_bytes: 0,
+                class_totals,
+                function_bytes: BTreeMap::new(),
+                source_paths: Vec::new(),
+                loader: Some(loader.to_owned()),
+                dynamic_libs: Vec::new(),
+                debug_sections: Vec::new(),
+                embedded_assets: Vec::new(),
+                companions: Vec::new(),
+                first_run_downloads: Vec::new(),
+                compression: CompressionSummary {
+                    algorithm: "miniz_oxide-gzip-9",
+                    raw_bytes: n,
+                    gzip_bytes: 0,
+                },
+                tradeoffs: Vec::new(),
+                component_core_modules: 0,
+                component_nested: 0,
+            }
+        };
+        let old = make(100, "/lib/ld1.so");
+        let new = make(10_000_000_000_000_000_000, "/lib/ld2.so");
+        let diff = diff_by_cause(&old, &new);
+        assert_eq!(diff.shipped_delta_bytes, 9_999_999_999_999_999_900i128);
+        assert_eq!(
+            diff.loader_changed,
+            Some((Some("/lib/ld1.so".to_owned()), Some("/lib/ld2.so".to_owned())))
+        );
+        let json = format_cause_diff_json(&diff, &[]);
+        assert!(json.contains("\"loader_changed\":{\"old\":\"/lib/ld1.so\",\"new\":\"/lib/ld2.so\"}"));
+        assert!(json_u64(&JsonValue::Number(1e30)).is_none());
     }
 }

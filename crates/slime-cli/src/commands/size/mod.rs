@@ -170,7 +170,7 @@ fn parse_size(args: &[String]) -> Result<SizeArgs, String> {
             "--max-growth-bytes" => {
                 let raw = next_arg(args, &mut i, "--max-growth-bytes")?;
                 let parsed = raw
-                    .parse::<i64>()
+                    .parse::<i128>()
                     .map_err(|_| format!("invalid integer `{raw}` for --max-growth-bytes"))?;
                 max_growth_bytes = Some(parsed);
             }
@@ -296,7 +296,7 @@ enum SizeArgs {
     DiffCauses {
         binary: String, old: String, source: Option<String>, old_source: Option<String>,
         bundle_dir: Option<String>, old_bundle_dir: Option<String>, markdown: bool,
-        max_growth_bytes: Option<i64>, max_growth_pct: Option<f64>, json: bool,
+        max_growth_bytes: Option<i128>, max_growth_pct: Option<f64>, json: bool,
     },
     Size { binary: String, ledger: bool, diff: Option<String>, budget_bytes: Option<u64>,
            gzip_budget_bytes: Option<u64>, budget_kb: Option<f64>, gzip_budget_kb: Option<f64>, json: bool },

@@ -97,7 +97,7 @@ On `reachable_provider`:
 
 - **`shop_nostrip.json` (`apps/slime_shop/server/main.slime`, `--no-strip`):** `167,640 B` raw (`74,967 B` gzip), `unassigned=689 B` (`0.4%`), `loader=/lib64/ld-linux-x86-64.so.2`, `dynamic_libs=[libm.so.6, libsqlite3.so.0, libc.so.6, ld-linux-x86-64.so.2]`.
   - Classes: `application=67,840`, `private_dependency=6,702`, `release_runtime=18,323`, `host_glue=28`, `asset=10,676`, `debug_payload=36,496`, `container_overhead=26,886`, `unassigned=689`.
-  - Sample paths: `__slime_cgu_apply_checkout_in_tx` (`application`, `7,939 B`, `main -> serve -> run_server -> read_and_handle_conn`), `__slime_cgu_parse_cli` (`application`, `7,768 B`, `main -> serve -> parse_cli`), `std__http__write_response_to_stream` (`private_dependency`, `3,979 B`), `slime_http_v1_parse_request` (`release_runtime`, `3,071 B`).
+  - Sample paths: `__slime_cgu_apply_checkout_in_tx` (`application`, `7,939 B`, `main -> serve -> run_server -> read_and_handle_conn -> route_request -> execute_checkout -> apply_checkout_in_tx`), `__slime_cgu_parse_cli` (`application`, `7,768 B`, `main -> serve -> parse_cli`), `std__http__write_response_to_stream` (`private_dependency`, `3,979 B`), `slime_http_v1_parse_request` (`release_runtime`, `3,071 B`).
 - **`shop_debug.json` (`apps/slime_shop/server/main.slime`, `--debug`):** `163,568 B` shipped (`73,874 B` gzip), `debug_sidecar_bytes=318,287` (`main.debug` `317,616 B` + `main.shim.c` `671 B`, excluded from `shipped_total_bytes`), `unassigned=498 B` (`0.3%`).
 - **`asteroids_html.json` (`apps/slime_asteroids/main.slime`, `--bundle-html`):** `122,924 B` shipped (`40,531 B` gzip), **`unassigned=0 B`**.
   - Classes: `application=17,504`, `release_runtime=9,279`, `host_glue=74,893`, `shader=16,250`, `asset=4,273`, `container_overhead=725`.
@@ -135,3 +135,24 @@ On `reachable_provider`:
   7. **Showcase HTML apps & `04_landing_flight.slime`:** `Orbit`, `Undertow`, `Atlas`, `Apex-Vela`, `Studio`, `Relay`, and `Editor` were not rebuilt via `tools/build_showcase.mjs` here (`0.0.10` reference values live in `bench/v06/showcase/linux-parallel-sizes.json`); `examples/04_landing_flight.slime` remains excluded as noted in B01.
   8. **Unconditional `-lm` on Linux:** `crates/slime-llvm/src/driver.rs` still passes `-lm` unconditionally (visible as `libm.so.6` in `dynamic_libs` for `hello`).
   9. **First-run downloads & external OS libs:** `--manifest` parsing/reconciliation is covered by unit/integration tests; no swept app ships a first-run download manifest. OS-provided libraries (`libc.so.6`, `libsqlite3.so.0`, `libm.so.6`) and the loader path are reported by name rather than folded into `shipped_total_bytes`.
+
+## Round 2 Review Fixes
+
+All 6 defects returned on PR #168 (`9549fe4d`) plus both minor hardening notes were fixed at root cause and verified on Linux x86-64 (`slime` `44,162,696 B`, SHA-256 `c1dce35ee4b935ffe5fffd221fa08940f93631ebc13d600497a83de4ec71ea2e`):
+
+1. **`i128` deltas & `2^53` integer guard (`mod.rs`, `commands/size/mod.rs`):** replaced `u64 as i64` subtraction with `i128` across `CauseDelta`, `CauseDiffReport`, and `--max-growth-bytes`; rejected JSON numbers above `2^53` (including `1e30`) in `json_u64`; switched `first_run_download_bytes` and `shipped_total_bytes` to `checked_add`/`try_fold`.
+2. **Strict manifest & JSON download parsing (`mod.rs`):** shared `parse_first_run_downloads` rejects non-array `first_run_downloads`, non-object entries, missing/negative/non-integer/oversized `bytes`, and mismatched totals (removed silent `.filter_map`).
+3. **Recursive `--bundle-dir` (`mod.rs`):** `collect_bundle_files` walks nested subdirectories without following symlinks or escaping `bundle_dir`, skips `.slime-native`, uses POSIX relative paths, and separates `.dSYM/` files into `debug_sidecar_bytes`.
+4. **Minified & indented HTML scanning (`inspect.rs`):** replaced line-prefix `continue;` logic with non-overlapping JS/URI span scanning across `SLIME_WGSL`, `SLIME_MANIFEST`/`SLIME_DESCRIPTOR`, embedded font data URIs (preserving `;base64,`), and base64 Wasm.
+5. **Python `--fail-on-unaccounted` on raw binaries (`tools/size_attribution.py`):** runs `slime size <new> --attribution --json` when `<new>` is not a `.json` report and exits `1` when `unassigned_bytes > 0`.
+6. **`loader_changed` JSON field (`mod.rs`):** `format_cause_diff_json` now emits `"loader_changed": null | {"old": ..., "new": ...}`.
+7. **Bounds hardening (`inspect.rs`):** `inspect_elf` rejects sections extending past EOF (`checked_add`), and `inspect_macho64` validates `LC_SEGMENT_64` `fileoff + filesize <= file_len` with checked `__DWARF` summation.
+
+Round 2 verification results (exit `0`):
+- `cargo clippy --locked --offline -p slime-cli --all-targets -- -D warnings`: `0` warnings
+- `cargo test --locked --offline --release -p slime-cli --bin slime size_attribution`: `3 passed; 0 failed`
+- `cargo test --locked --offline --release -p slime-cli --test b05_size_attribution`: `6 passed; 0 failed`
+- `cargo test --locked --offline --release -p slime-cli --test b01_artifact_isolation`: `2 passed; 0 failed`
+- `cargo test --locked --offline --release -p slime-cli --test cli_registry_contract`: `3 passed; 0 failed`
+- `cargo test --locked --offline --release -p slime-cli --test cli_command_goldens global_help_and_version_match_goldens`: `1 passed; 0 failed`
+- `python3 -B tools/size_attribution.py trials`: `TRIALS_OK`

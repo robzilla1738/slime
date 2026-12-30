@@ -501,6 +501,150 @@ fn package_entry_file_source_resolves_for_attribution() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn round2_regressions_overflow_manifest_recursive_bundle_minified_html_and_loader_diff() {
+    let root = repo_root();
+    let dir = temp_dir("r2_reg");
+
+    // 1. Huge u64 diff (> i64::MAX) must NOT wrap negative and bypass --max-growth-bytes 0.
+    let old_big = dir.join("old_big.json");
+    let new_big = dir.join("new_big.json");
+    fs::write(
+        &old_big,
+        r#"{"schema_version":1,"artifact":"a","format":"elf","primary_raw_bytes":100,"shipped_total_bytes":100,"loader":"/lib/ld1.so","class_totals":{"application":100}}"#,
+    )
+    .expect("write old_big");
+    fs::write(
+        &new_big,
+        r#"{"schema_version":1,"artifact":"b","format":"elf","primary_raw_bytes":9007199254740000,"shipped_total_bytes":9007199254740000,"loader":"/lib/ld2.so","class_totals":{"application":9007199254740000}}"#,
+    )
+    .expect("write new_big");
+    let big_diff = Command::new(slime_bin())
+        .args(["size"])
+        .arg(&new_big)
+        .args(["--diff-causes"])
+        .arg(&old_big)
+        .args(["--max-growth-bytes", "0", "--json"])
+        .output()
+        .expect("run big diff");
+    assert_eq!(big_diff.status.code(), Some(1), "huge growth must breach cap 0");
+    let big_json = parse_json(&String::from_utf8(big_diff.stdout).expect("utf8")).expect("json");
+    assert_eq!(get_obj(&big_json, "passed"), &JsonValue::Bool(false));
+    // 6. loader_changed must appear in JSON diff.
+    let lc = get_obj(&big_json, "loader_changed");
+    assert_eq!(get_obj(lc, "old"), &JsonValue::String("/lib/ld1.so".into()));
+    assert_eq!(get_obj(lc, "new"), &JsonValue::String("/lib/ld2.so".into()));
+
+    // 1b. Values above 2^53 (like 1e30) must fail loudly in --manifest and JSON diff.
+    let core = core_wasm_with_export("f", None);
+    let core_path = dir.join("tiny.wasm");
+    fs::write(&core_path, &core).expect("write tiny.wasm");
+    for (label, body) in [
+        ("huge_1e30", r#"{"first_run_downloads":[{"name":"x","bytes":1e30,"source":"cdn"}]}"#),
+        ("non_array", r#"{"first_run_downloads":"oops"}"#),
+        ("non_object_item", r#"{"first_run_downloads":[42]}"#),
+    ] {
+        let m = dir.join(format!("{label}.json"));
+        fs::write(&m, body).expect("write bad manifest");
+        let out = Command::new(slime_bin())
+            .args(["size"])
+            .arg(&core_path)
+            .args(["--attribution", "--manifest"])
+            .arg(&m)
+            .output()
+            .expect("run manifest");
+        assert!(!out.status.success(), "manifest `{label}` must fail loudly");
+    }
+
+    // 2. parse_attribution_json must reject negative entries inside first_run_downloads.
+    let neg_dl = dir.join("neg_dl.json");
+    fs::write(
+        &neg_dl,
+        r#"{"schema_version":1,"artifact":"a","format":"wasm","primary_raw_bytes":100,"shipped_total_bytes":100,"first_run_download_bytes":0,"first_run_downloads":[{"name":"evil","bytes":-999,"source":"cdn"}],"class_totals":{"application":100}}"#,
+    )
+    .expect("write neg_dl");
+    let neg_out = Command::new(slime_bin())
+        .args(["size"])
+        .arg(&neg_dl)
+        .args(["--diff-causes"])
+        .arg(&old_big)
+        .output()
+        .expect("run neg_dl diff");
+    assert!(!neg_out.status.success(), "negative first_run_downloads item must fail");
+
+    // 3. Recursive --bundle-dir must count nested assets/shaders and separate .dSYM debug files.
+    let bdir = dir.join("nested_bundle");
+    fs::create_dir_all(bdir.join("assets")).expect("mkdir assets");
+    fs::create_dir_all(bdir.join("shaders")).expect("mkdir shaders");
+    fs::create_dir_all(bdir.join("app.dSYM/Contents/Resources/DWARF")).expect("mkdir dsym");
+    let primary = bdir.join("app.wasm");
+    fs::write(&primary, &core).expect("write primary");
+    fs::write(bdir.join("assets/logo.bin"), vec![1u8; 256]).expect("write logo");
+    fs::write(bdir.join("shaders/main.wgsl"), vec![b'a'; 128]).expect("write wgsl");
+    fs::write(bdir.join("app.dSYM/Contents/Resources/DWARF/app"), vec![2u8; 512]).expect("write dwarf");
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(&bdir, bdir.join("loop_link"));
+    }
+    let b_report = run_attr_json(&primary, &["--bundle-dir", bdir.to_str().expect("utf8")]);
+    assert_eq!(get_u64(&b_report, "shipped_sidecar_bytes"), 384);
+    assert_eq!(get_u64(&b_report, "debug_sidecar_bytes"), 512);
+    let b_totals = get_obj(&b_report, "class_totals");
+    assert!(get_u64(b_totals, "asset") >= 256);
+    assert!(get_u64(b_totals, "shader") >= 128);
+
+    // 4. Minified single-line and indented HTML bundles must classify shader, font, asset, and wasm.
+    let b64 = encode_base64(&core);
+    let min_html = format!(
+        "<!doctype html><html><style>@font-face{{src:url(data:font/woff2;base64,AAAA)}}</style><script>const SLIME_WGSL = \"@compute fn main() {{}}\";const SLIME_MANIFEST = {{\"v\":1}};const w=\"data:application/wasm;base64,{b64}\";</script></html>"
+    );
+    let min_path = dir.join("min.html");
+    fs::write(&min_path, min_html.as_bytes()).expect("write min html");
+    let min_rep = run_attr_json(&min_path, &[]);
+    let min_tot = get_obj(&min_rep, "class_totals");
+    assert!(get_u64(min_tot, "shader") >= 20, "minified html lost shader bytes");
+    assert!(get_u64(min_tot, "font") >= 20, "minified html lost font bytes");
+    assert!(get_u64(min_tot, "asset") >= 7, "minified html lost manifest asset bytes");
+
+    let indent_html = format!(
+        "<!doctype html>\n<html>\n  <script>\n    const SLIME_WGSL = \"fn f() {{}}\";\n    const SLIME_MANIFEST = {{\"k\":2}};\n    const w = \"data:application/wasm;base64,{b64}\";\n  </script>\n</html>\n"
+    );
+    let ind_path = dir.join("ind.html");
+    fs::write(&ind_path, indent_html.as_bytes()).expect("write ind html");
+    let ind_rep = run_attr_json(&ind_path, &[]);
+    let ind_tot = get_obj(&ind_rep, "class_totals");
+    assert!(get_u64(ind_tot, "shader") >= 11, "indented html lost shader bytes");
+    assert!(get_u64(ind_tot, "asset") >= 7, "indented html lost manifest asset bytes");
+
+    // 5. Python diff --fail-on-unaccounted must fail on a stripped native ELF with unassigned bytes.
+    if cfg!(target_os = "linux") {
+        let hello_src = dir.join("hello.slime");
+        let hello_out = dir.join("hello_out");
+        fs::write(&hello_src, "pub fn main() -> i32 { 0 }\n").expect("write hello");
+        let nb = Command::new(slime_bin())
+            .args(["build"])
+            .arg(&hello_src)
+            .args(["--release", "--opt", "size", "--target", "native", "--out"])
+            .arg(&hello_out)
+            .output()
+            .expect("build hello");
+        assert!(nb.status.success(), "hello build failed");
+        let hbin = hello_out.join("hello");
+        let py_fail = Command::new("python3")
+            .current_dir(&root)
+            .args(["tools/size_attribution.py", "diff", "--slime", slime_bin()])
+            .arg(&hbin)
+            .arg(&hbin)
+            .args(["--fail-on-unaccounted"])
+            .output()
+            .expect("run python diff --fail-on-unaccounted");
+        assert_eq!(py_fail.status.code(), Some(1), "stripped ELF with unassigned .text must fail --fail-on-unaccounted");
+        assert!(String::from_utf8_lossy(&py_fail.stderr).contains("unaccounted bytes:"));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);

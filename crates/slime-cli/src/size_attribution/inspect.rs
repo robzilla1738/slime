@@ -130,10 +130,10 @@ pub(crate) fn inspect_elf(bytes: &[u8]) -> Result<NativeLinkInfo, String> {
             if sh_type == 0 || sh_type == 8 || sh_size == 0 {
                 continue;
             }
-            let end = sh_offset.saturating_add(sh_size).min(file_len);
-            if sh_offset >= file_len || end <= sh_offset {
-                continue;
-            }
+            let end = sh_offset
+                .checked_add(sh_size)
+                .filter(|&e| e <= file_len)
+                .ok_or("ELF section extends past EOF")?;
             let file_bytes = end - sh_offset;
             ranges.push((sh_offset, end));
             let name = shstrtab
@@ -267,14 +267,28 @@ pub(crate) fn inspect_macho64(bytes: &[u8]) -> Result<NativeLinkInfo, String> {
             0x19 if cmdsize >= 72 => {
                 // LC_SEGMENT_64
                 let segname = cstr_lossy(&bytes[pos + 8..pos + 24]);
+                let fileoff = u64::from_le_bytes(
+                    bytes[pos + 40..pos + 48]
+                        .try_into()
+                        .map_err(|_| "Mach-O fileoff slice error")?,
+                );
                 let filesize = u64::from_le_bytes(
                     bytes[pos + 48..pos + 56]
                         .try_into()
                         .map_err(|_| "Mach-O filesize slice error")?,
                 );
+                if filesize > 0 {
+                    fileoff
+                        .checked_add(filesize)
+                        .filter(|&end| end <= bytes.len() as u64)
+                        .ok_or("Mach-O LC_SEGMENT_64 extends past EOF")?;
+                }
                 if segname == "__DWARF" && filesize > 0 {
                     info.debug_sections.push(segname);
-                    info.debug_section_bytes += filesize;
+                    info.debug_section_bytes = info
+                        .debug_section_bytes
+                        .checked_add(filesize)
+                        .ok_or("Mach-O __DWARF size overflow")?;
                 }
             }
             _ => {}
@@ -302,107 +316,182 @@ pub(crate) struct HtmlBundleParts {
 }
 
 /// Partitions a self-contained HTML bundle into exact non-overlapping byte counts.
+/// Works identically on pretty-printed, indented, and single-line minified HTML.
 pub(crate) fn inspect_html_bundle(html: &[u8]) -> HtmlBundleParts {
     let text = String::from_utf8_lossy(html);
     let mut parts = HtmlBundleParts::default();
+    let mut spans: Vec<(usize, usize, HtmlSpanKind)> = Vec::new();
+    let mut wasm_candidate: Option<(usize, usize, Vec<u8>)> = None;
 
-    for line in text.split_inclusive('\n') {
-        if let Some(rest) = line.strip_prefix("const SLIME_WGSL = ") {
-            let trimmed = rest.trim_end_matches(['\r', '\n', ';']);
-            parts.shader_bytes += trimmed.len() as u64;
-            parts.host_glue_bytes += (line.len() - trimmed.len()) as u64;
-            continue;
-        }
-        if line.starts_with("const SLIME_MANIFEST = ")
-            || line.starts_with("const SLIME_DESCRIPTOR = ")
-        {
-            if let Some(eq) = line.find("= ") {
-                let val = line[eq + 2..].trim_end_matches(['\r', '\n', ';']);
-                parts.asset_bytes += val.len() as u64;
-                parts.host_glue_bytes += (line.len() - val.len()) as u64;
-                continue;
+    for marker in ["const SLIME_WGSL = "] {
+        let mut cursor = 0usize;
+        while let Some(rel) = text[cursor..].find(marker) {
+            let val_start = cursor + rel + marker.len();
+            let val_end = scan_js_value_end(&text, val_start);
+            if val_end > val_start {
+                spans.push((val_start, val_end, HtmlSpanKind::Shader));
             }
-        }
-        if parts.wasm_bytes.is_none() {
-            if let Some((b64, decoded)) = extract_embedded_wasm_base64(line) {
-                parts.wasm_encoded_bytes += b64.len() as u64;
-                parts.wasm_bytes = Some(decoded);
-                parts.host_glue_bytes += (line.len() - b64.len()) as u64;
-                continue;
-            }
-        }
-        let font_len = embedded_font_data_len(line);
-        if font_len > 0 {
-            parts.font_bytes += font_len;
-            parts.host_glue_bytes += (line.len() as u64).saturating_sub(font_len);
-            continue;
-        }
-        parts.host_glue_bytes += line.len() as u64;
-    }
-
-    // Double-check exact reconciliation against `html.len()`.
-    let total = parts.wasm_encoded_bytes
-        + parts.shader_bytes
-        + parts.font_bytes
-        + parts.asset_bytes
-        + parts.host_glue_bytes;
-    if total != html.len() as u64 {
-        let diff = (html.len() as i64) - (total as i64);
-        if diff > 0 {
-            parts.host_glue_bytes += diff as u64;
-        } else {
-            parts.host_glue_bytes = parts.host_glue_bytes.saturating_sub((-diff) as u64);
+            cursor = val_end.max(val_start + 1);
         }
     }
-    parts
-}
-
-fn extract_embedded_wasm_base64(line: &str) -> Option<(&str, Vec<u8>)> {
-    // Handles both `data:application/wasm;base64,...` and `AGFzbQE` / `AGFzbQ0` base64 literals.
-    for prefix in ["AGFzbQ", "data:application/wasm;base64,"] {
-        let Some(start_raw) = line.find(prefix) else {
-            continue;
-        };
-        let start = if prefix.starts_with("data:") {
-            start_raw + prefix.len()
-        } else {
-            start_raw
-        };
-        let bytes = &line.as_bytes()[start..];
-        let len = bytes
-            .iter()
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(**b, b'+' | b'/' | b'='))
-            .count();
-        if len >= 12 {
-            let b64 = &line[start..start + len];
-            if let Ok(decoded) = decode_base64(b64) {
-                if decoded.len() >= 8 && &decoded[..4] == b"\0asm" {
-                    return Some((b64, decoded));
-                }
+    for marker in ["const SLIME_MANIFEST = ", "const SLIME_DESCRIPTOR = "] {
+        let mut cursor = 0usize;
+        while let Some(rel) = text[cursor..].find(marker) {
+            let val_start = cursor + rel + marker.len();
+            let val_end = scan_js_value_end(&text, val_start);
+            if val_end > val_start {
+                spans.push((val_start, val_end, HtmlSpanKind::Asset));
             }
+            cursor = val_end.max(val_start + 1);
         }
     }
-    None
-}
-
-fn embedded_font_data_len(line: &str) -> u64 {
-    let mut total = 0u64;
     for marker in [
         "data:font/",
         "data:application/font-woff",
         "data:application/x-font-ttf",
     ] {
-        let mut rest = line;
-        while let Some(pos) = rest.find(marker) {
-            let after = &rest[pos..];
-            let end = after
-                .find([')', '"', '\''])
-                .unwrap_or(after.len());
-            total += end as u64;
-            rest = &after[end..];
+        let mut cursor = 0usize;
+        while let Some(rel) = text[cursor..].find(marker) {
+            let start = cursor + rel;
+            let end = start
+                + text[start..]
+                    .find([')', '"', '\'', ' ', '\t', '\r', '\n'])
+                    .unwrap_or(text.len() - start);
+            if end > start {
+                spans.push((start, end, HtmlSpanKind::Font));
+            }
+            cursor = end.max(start + 1);
         }
     }
-    total
+    if let Some((start, end, decoded)) = find_embedded_wasm_span(&text) {
+        wasm_candidate = Some((start, end, decoded));
+        spans.push((start, end, HtmlSpanKind::Wasm));
+    }
+
+    spans.sort_by_key(|&(start, end, kind)| (start, std::cmp::Reverse(end - start), kind as u8));
+    let mut covered_end = 0usize;
+    let mut used = 0u64;
+    for (start, end, kind) in spans {
+        if start < covered_end || end <= start {
+            continue;
+        }
+        let len = (end - start) as u64;
+        covered_end = end;
+        used += len;
+        match kind {
+            HtmlSpanKind::Shader => parts.shader_bytes += len,
+            HtmlSpanKind::Font => parts.font_bytes += len,
+            HtmlSpanKind::Asset => parts.asset_bytes += len,
+            HtmlSpanKind::Wasm => {
+                if let Some((ws, we, decoded)) = wasm_candidate.take() {
+                    if ws == start && we == end {
+                        parts.wasm_encoded_bytes = len;
+                        parts.wasm_bytes = Some(decoded);
+                    } else {
+                        used -= len;
+                    }
+                }
+            }
+        }
+    }
+
+    // Reconcile against exact raw byte length (handles non-UTF-8 sequences safely too).
+    let raw_len = html.len() as u64;
+    if used <= raw_len {
+        parts.host_glue_bytes = raw_len - used;
+    } else {
+        let excess = used - raw_len;
+        parts.asset_bytes = parts.asset_bytes.saturating_sub(excess);
+        parts.host_glue_bytes = 0;
+    }
+    parts
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HtmlSpanKind {
+    Wasm = 0,
+    Shader = 1,
+    Font = 2,
+    Asset = 3,
+}
+
+fn scan_js_value_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let Some(&first) = bytes.get(start) else {
+        return start;
+    };
+    if first == b'"' || first == b'\'' {
+        let quote = first;
+        let mut i = start + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b if b == quote => return i + 1,
+                _ => i += 1,
+            }
+        }
+        return bytes.len();
+    }
+    if first == b'{' || first == b'[' {
+        let mut depth = 0usize;
+        let mut i = start;
+        let mut in_str: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = in_str {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    in_str = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                in_str = Some(b);
+            } else if b == b'{' || b == b'[' {
+                depth += 1;
+            } else if b == b'}' || b == b']' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            i += 1;
+        }
+        return bytes.len();
+    }
+    start
+        + text[start..]
+            .find([';', '\r', '\n', '<'])
+            .unwrap_or(text.len() - start)
+}
+
+fn find_embedded_wasm_span(text: &str) -> Option<(usize, usize, Vec<u8>)> {
+    // Handles both `data:application/wasm;base64,...` and raw `AGFzbQ...` base64 literals.
+    for prefix in ["data:application/wasm;base64,", "AGFzbQ"] {
+        let mut cursor = 0usize;
+        while let Some(rel) = text[cursor..].find(prefix) {
+            let start = if prefix.starts_with("data:") {
+                cursor + rel + prefix.len()
+            } else {
+                cursor + rel
+            };
+            let len = text.as_bytes()[start..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(**b, b'+' | b'/' | b'='))
+                .count();
+            if len >= 12 {
+                let end = start + len;
+                if let Ok(decoded) = decode_base64(&text[start..end]) {
+                    if decoded.len() >= 8 && &decoded[..4] == b"\0asm" {
+                        return Some((start, end, decoded));
+                    }
+                }
+            }
+            cursor = start.saturating_add(prefix.len());
+        }
+    }
+    None
 }
 
 /// Decodes standard padded/unpadded RFC 4648 base64 into bytes.
