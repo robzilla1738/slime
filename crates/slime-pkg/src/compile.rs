@@ -462,6 +462,14 @@ fn compile_graph_inner(
     let mut mir = lower_to_mir_with_profile(&graph.root_name, &hir, &check, options.profile)
         .map_err(present)?;
     mir.target = Some(graph.target.as_str().to_owned());
+    let root_targets = graph.packages[&graph.root_name]
+        .manifest
+        .package
+        .as_ref()
+        .map(|meta| meta.targets.iter().map(|t| t.as_str().to_owned()).collect::<Vec<_>>())
+        .filter(|targets| !targets.is_empty())
+        .unwrap_or_else(|| vec!["native".to_owned(), "web".to_owned()]);
+    mir.declared_targets = Some(root_targets);
     slime_lower::verify_mir(&mut mir).map_err(present)?;
     let has_gpu = hir.fns.values().any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu);
     let gpu = if has_gpu {

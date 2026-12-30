@@ -908,8 +908,14 @@ impl FunctionContract {
         for fact in &mut out.transfer_obligations {
             let orig_subject = fact.value.subject.clone();
             let orig_detail = fact.value.detail.clone();
-            let subject = substitute_words(&orig_subject, substitutions);
-            let detail = substitute_words(&orig_detail, substitutions);
+            let subject = if let Some(rest) = orig_subject.strip_prefix("type_param:") {
+                format!("type_param:{}", substitute_words_fixed_point(rest, substitutions))
+            } else if orig_subject.starts_with("param:") || orig_subject == "return" {
+                orig_subject.clone()
+            } else {
+                substitute_words_fixed_point(&orig_subject, substitutions)
+            };
+            let detail = substitute_words_fixed_point(&orig_detail, substitutions);
             let status = if fact.value.status == TransferStatus::Required
                 && (subject != orig_subject || detail != orig_detail)
             {
@@ -981,6 +987,7 @@ fn type_transfer_status(
         || t.starts_with("&mut ")
         || t.starts_with("Ptr<")
         || t.starts_with("MutPtr<")
+        || t.starts_with("Fn(")
         || t.starts_with("FnMut")
         || t.starts_with("FnOnce")
         || t.starts_with("fn(")
@@ -1004,8 +1011,8 @@ fn type_transfer_status(
         };
     }
     for container in [
-        "Option", "Result", "Vec", "Map", "Table", "Columns", "Set", "Owned", "Shared", "Box",
-        "Secret", "Id", "Iter",
+        "Option", "Result", "Vec", "VecList", "Map", "Table", "Columns", "Set", "Owned",
+        "Shared", "Box", "Secret", "Id", "Iter",
     ] {
         if let Some(inner) = strip_type_call(t, container) {
             let mut worst = TransferStatus::Satisfied;
@@ -1051,7 +1058,13 @@ fn type_transfer_status(
     None
 }
 
-fn strip_pkg_mangle_words(text: &str) -> String {
+fn pkg_owner_of(func_name: &str) -> Option<&str> {
+    let rest = func_name.strip_prefix("__pkg_")?;
+    let (pkg, _) = rest.split_once("__")?;
+    Some(pkg)
+}
+
+fn normalize_pkg_qualifiers(text: &str, owner: Option<&str>) -> String {
     let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
     let mut idx = 0;
@@ -1063,8 +1076,14 @@ fn strip_pkg_mangle_words(text: &str) -> String {
             }
             let word = &text[start..idx];
             if let Some(rest) = word.strip_prefix("__pkg_") {
-                if let Some((_, item)) = rest.split_once("__") {
-                    out.push_str(item);
+                if let Some((pkg, item)) = rest.split_once("__") {
+                    if owner == Some(pkg) {
+                        out.push_str(item);
+                    } else {
+                        out.push_str(pkg);
+                        out.push('.');
+                        out.push_str(item);
+                    }
                     continue;
                 }
             }
@@ -1076,6 +1095,19 @@ fn strip_pkg_mangle_words(text: &str) -> String {
         }
     }
     out
+}
+
+fn substitute_words_fixed_point(text: &str, substitutions: &BTreeMap<String, String>) -> String {
+    let limit = substitutions.len().min(16) + 1;
+    let mut cur = text.to_owned();
+    for _ in 0..limit {
+        let next = substitute_words(&cur, substitutions);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -1383,7 +1415,13 @@ impl<'a> MirContractScan<'a> {
     fn note_rvalue(&mut self, rvalue: &Rvalue, span: Span) {
         match rvalue {
             Rvalue::Use(operand) => self.note_operand(operand, span),
-            Rvalue::Borrow { place, .. } => self.note_read(place, span),
+            Rvalue::Borrow { place, mutable, .. } => {
+                if *mutable {
+                    self.note_write(place, span);
+                } else {
+                    self.note_read(place, span);
+                }
+            }
             Rvalue::BinaryOp { op, lhs, rhs } => {
                 self.note_operand(lhs, span);
                 self.note_operand(rhs, span);
@@ -1931,6 +1969,20 @@ fn mir_direct_contract(module: &Module, func: &Function) -> FunctionContract {
             MirIntrinsic::ExternCall { .. } => {
                 contract.allocation =
                     Fact::unknown(AllocationFact::Unknown, func.span, FactOrigin::Unknown);
+                contract.possible_suspension =
+                    Fact::unknown(SuspensionFact::Unknown, func.span, FactOrigin::Unknown);
+                push_unique_fact(
+                    &mut contract.trap_behavior,
+                    Fact::unknown("unknown".to_owned(), func.span, FactOrigin::Unknown),
+                );
+                push_unique_fact(
+                    &mut contract.writes,
+                    Fact::unknown("unknown".to_owned(), func.span, FactOrigin::Unknown),
+                );
+                push_unique_fact(
+                    &mut contract.effects,
+                    Fact::unknown("unknown".to_owned(), func.span, FactOrigin::Unknown),
+                );
             }
             _ => {}
         }
@@ -1938,6 +1990,20 @@ fn mir_direct_contract(module: &Module, func: &Function) -> FunctionContract {
     if func.extern_c.is_some() {
         contract.allocation =
             Fact::unknown(AllocationFact::Unknown, func.span, FactOrigin::Unknown);
+        contract.possible_suspension =
+            Fact::unknown(SuspensionFact::Unknown, func.span, FactOrigin::Unknown);
+        push_unique_fact(
+            &mut contract.trap_behavior,
+            Fact::unknown("unknown".to_owned(), func.span, FactOrigin::Unknown),
+        );
+        push_unique_fact(
+            &mut contract.writes,
+            Fact::unknown("unknown".to_owned(), func.span, FactOrigin::Unknown),
+        );
+        push_unique_fact(
+            &mut contract.effects,
+            Fact::unknown("unknown".to_owned(), func.span, FactOrigin::Unknown),
+        );
     }
 
     let mut scan = MirContractScan {
@@ -2094,14 +2160,22 @@ fn mir_direct_contract(module: &Module, func: &Function) -> FunctionContract {
         }
     }
 
-    if let Some(target) = &module.target {
+    if module.target.is_some() || module.declared_targets.is_some() {
+        let declared = module.declared_targets.as_deref();
+        let native_only = func.extern_c.is_some()
+            || matches!(func.intrinsic, Some(MirIntrinsic::ExternCall { .. }));
         for label in ["native", "web"] {
+            let in_manifest = match declared {
+                None => true,
+                Some(targets) => targets.iter().any(|t| t == label),
+            };
+            let available = in_manifest && !(native_only && label == "web");
             push_unique_fact(
                 &mut contract.target_availability,
                 Fact::proven(
                     TargetFact {
                         target: label.to_owned(),
-                        available: label == target,
+                        available,
                     },
                     func.span,
                     FactOrigin::Declared,
@@ -2182,15 +2256,40 @@ pub fn infer_mir_contracts(module: &Module) -> BTreeMap<FuncId, FunctionContract
                         Fact::unknown("unknown".to_owned(), span, FactOrigin::Unknown),
                     );
                 }
+                if !contract
+                    .effects
+                    .iter()
+                    .any(|fact| fact.value == "unknown" && fact.certainty == Certainty::Unknown)
+                {
+                    push_unique_fact(
+                        &mut contract.effects,
+                        Fact::unknown("unknown".to_owned(), span, FactOrigin::Unknown),
+                    );
+                }
             }
             for &(callee, call_span) in calls {
                 let Some(callee_contract) = snapshot.get(&callee) else {
                     continue;
                 };
                 for fact in &callee_contract.effects {
-                    if !contract.effects.iter().any(|existing| existing.value == fact.value
-                        && existing.certainty == fact.certainty)
-                    {
+                    // `@no_alloc` is a function-local contract attribute, never a transitive effect.
+                    if fact.value == "@no_alloc" {
+                        continue;
+                    }
+                    if fact.certainty == Certainty::Unknown {
+                        if !contract.effects.iter().any(|existing| {
+                            existing.value == "unknown" && existing.certainty == Certainty::Unknown
+                        }) {
+                            push_unique_fact(
+                                &mut contract.effects,
+                                Fact::unknown("unknown".to_owned(), call_span, FactOrigin::CallSummary),
+                            );
+                        }
+                        continue;
+                    }
+                    if !contract.effects.iter().any(|existing| {
+                        existing.value == fact.value && existing.certainty != Certainty::Unknown
+                    }) {
                         let mut propagated = fact.clone();
                         propagated.span = call_span;
                         if propagated.certainty == Certainty::Proven {
@@ -2198,7 +2297,19 @@ pub fn infer_mir_contracts(module: &Module) -> BTreeMap<FuncId, FunctionContract
                         }
                         propagated.origin = FactOrigin::CallSummary;
                         contract.effects.push(propagated);
-                        }
+                    }
+                }
+                for fact in &callee_contract.writes {
+                    if fact.certainty == Certainty::Unknown
+                        && !contract.writes.iter().any(|existing| {
+                            existing.value == "unknown" && existing.certainty == Certainty::Unknown
+                        })
+                    {
+                        push_unique_fact(
+                            &mut contract.writes,
+                            Fact::unknown("unknown".to_owned(), call_span, FactOrigin::CallSummary),
+                        );
+                    }
                 }
                 let alloc = &callee_contract.allocation;
                 match alloc.value {
@@ -2311,6 +2422,20 @@ pub fn infer_mir_contracts(module: &Module) -> BTreeMap<FuncId, FunctionContract
                 SuspensionFact::Unknown,
                 contract.possible_suspension.span,
                 FactOrigin::Unknown,
+            );
+            let span = contract.allocation.span;
+            contract.trap_behavior.retain(|fact| fact.value != "none");
+            push_unique_fact(
+                &mut contract.trap_behavior,
+                Fact::unknown("unknown".to_owned(), span, FactOrigin::Unknown),
+            );
+            push_unique_fact(
+                &mut contract.effects,
+                Fact::unknown("unknown".to_owned(), span, FactOrigin::Unknown),
+            );
+            push_unique_fact(
+                &mut contract.writes,
+                Fact::unknown("unknown".to_owned(), span, FactOrigin::Unknown),
             );
             contract.canonicalize();
         }
@@ -2479,12 +2604,13 @@ pub fn verify_semantic_contracts(
             func.span,
             &mut diagnostics,
         );
+        let owner = pkg_owner_of(&func.name);
         let normalized_declared_transfer: Vec<Fact<TransferObligation>> = contract
             .transfer_obligations
             .iter()
             .cloned()
             .map(|mut fact| {
-                fact.value.detail = strip_pkg_mangle_words(&fact.value.detail);
+                fact.value.detail = normalize_pkg_qualifiers(&fact.value.detail, owner);
                 fact
             })
             .collect();
@@ -2493,7 +2619,7 @@ pub fn verify_semantic_contracts(
             .iter()
             .cloned()
             .map(|mut fact| {
-                fact.value.detail = strip_pkg_mangle_words(&fact.value.detail);
+                fact.value.detail = normalize_pkg_qualifiers(&fact.value.detail, owner);
                 fact
             })
             .collect();
@@ -2505,9 +2631,23 @@ pub fn verify_semantic_contracts(
             func.span,
             &mut diagnostics,
         );
-        if contract.allocation.certainty != Certainty::Unknown
-            && contract.allocation.value != actual.allocation.value
-        {
+        if contract.allocation.certainty == Certainty::Unknown {
+            if actual.allocation.certainty != Certainty::Unknown
+                && actual.allocation.value == AllocationFact::MayAlloc
+            {
+                diagnostics.push(
+                    MirDiagnostic::error(
+                        "E_CONTRACT_UNDERAPPROX",
+                        format!(
+                            "declared allocation `unknown` for `{}` hides MIR-proven `may_alloc`",
+                            contract.function
+                        ),
+                        contract.allocation.span,
+                    )
+                    .with_func(&contract.function),
+                );
+            }
+        } else if contract.allocation.value != actual.allocation.value {
             diagnostics.push(
                 MirDiagnostic::error(
                     "E_CONTRACT_MISMATCH",
@@ -2522,9 +2662,23 @@ pub fn verify_semantic_contracts(
                 .with_func(&contract.function),
             );
         }
-        if contract.possible_suspension.certainty != Certainty::Unknown
-            && contract.possible_suspension.value != actual.possible_suspension.value
-        {
+        if contract.possible_suspension.certainty == Certainty::Unknown {
+            if actual.possible_suspension.certainty != Certainty::Unknown
+                && actual.possible_suspension.value == SuspensionFact::MaySuspend
+            {
+                diagnostics.push(
+                    MirDiagnostic::error(
+                        "E_CONTRACT_UNDERAPPROX",
+                        format!(
+                            "declared suspension `unknown` for `{}` hides MIR-proven `may_suspend`",
+                            contract.function
+                        ),
+                        contract.possible_suspension.span,
+                    )
+                    .with_func(&contract.function),
+                );
+            }
+        } else if contract.possible_suspension.value != actual.possible_suspension.value {
             diagnostics.push(
                 MirDiagnostic::error(
                     "E_CONTRACT_MISMATCH",
@@ -2539,19 +2693,26 @@ pub fn verify_semantic_contracts(
                 .with_func(&contract.function),
             );
         }
+        let mut seen_targets = BTreeSet::new();
         for fact in &contract.target_availability {
-            if fact.value.target.is_empty() {
+            if fact.value.target.is_empty()
+                || !matches!(fact.value.target.as_str(), "native" | "web")
+                || !seen_targets.insert(fact.value.target.as_str())
+            {
                 diagnostics.push(
                     MirDiagnostic::error(
                         "E_CONTRACT_MISMATCH",
-                        format!("empty target label in contract for `{}`", contract.function),
+                        format!(
+                            "invalid or duplicate target label `{}` in contract for `{}`",
+                            fact.value.target, contract.function
+                        ),
                         fact.span,
                     )
                     .with_func(&contract.function),
                 );
             }
         }
-        if module.target.is_some() {
+        if module.target.is_some() || module.declared_targets.is_some() {
             check_contract_fact_set(
                 "target_availability",
                 &contract.target_availability,
@@ -2562,6 +2723,29 @@ pub fn verify_semantic_contracts(
             );
         }
         for fact in &contract.type_transfer {
+            let declared_name = normalize_pkg_qualifiers(&fact.value.name, owner);
+            if let Some(expected) = module.carried_type_transfer.iter().find(|entry| {
+                normalize_pkg_qualifiers(&entry.value.name, owner) == declared_name
+                    && entry.value.requirement == fact.value.requirement
+            }) {
+                if expected.value.status != fact.value.status {
+                    diagnostics.push(
+                        MirDiagnostic::error(
+                            "E_CONTRACT_MISMATCH",
+                            format!(
+                                "declared type_transfer for `{}` claims {} {}, contradicting source/erased obligation `{}`",
+                                fact.value.name,
+                                fact.value.requirement.as_str(),
+                                fact.value.status.as_str(),
+                                expected.value.status.as_str(),
+                            ),
+                            if fact.span.is_synthetic() { func.span } else { fact.span },
+                        )
+                        .with_func(&contract.function),
+                    );
+                }
+                continue;
+            }
             if fact.value.status != TransferStatus::Satisfied {
                 continue;
             }
@@ -2604,15 +2788,52 @@ pub fn verify_semantic_contracts(
     }
 }
 
-/// Verify a contract's effects, allocation, and suspension are no wider than
-/// an older consumer-visible contract.
+/// Verify a contract's effects, allocation, suspension, traps, ownership facts,
+/// targets, and transfer obligations are no wider than an older consumer-visible contract.
 pub fn contract_widens(previous: &FunctionContract, next: &FunctionContract) -> Vec<String> {
     let mut widened = Vec::new();
     let previous_effects: BTreeSet<_> =
         previous.effects.iter().map(|fact| fact.value.as_str()).collect();
     for fact in &next.effects {
-        if !previous_effects.contains(fact.value.as_str()) {
+        if fact.value != "@no_alloc" && !previous_effects.contains(fact.value.as_str()) {
             widened.push(format!("effect `{}`", fact.value));
+        }
+    }
+    let previous_writes: BTreeSet<_> =
+        previous.writes.iter().map(|fact| fact.value.as_str()).collect();
+    for fact in &next.writes {
+        if !previous_writes.contains(fact.value.as_str()) {
+            widened.push(format!("write `{}`", fact.value));
+        }
+    }
+    let previous_consumed: BTreeSet<_> =
+        previous.consumed.iter().map(|fact| fact.value.as_str()).collect();
+    for fact in &next.consumed {
+        if !previous_consumed.contains(fact.value.as_str()) {
+            widened.push(format!("consumed `{}`", fact.value));
+        }
+    }
+    let previous_escaping: BTreeSet<_> = previous
+        .escaping_origins
+        .iter()
+        .map(|fact| fact.value.as_str())
+        .collect();
+    for fact in &next.escaping_origins {
+        if !previous_escaping.contains(fact.value.as_str()) {
+            widened.push(format!("escaping origin `{}`", fact.value));
+        }
+    }
+    let next_disjoint: BTreeSet<_> = next
+        .disjointness
+        .iter()
+        .map(|fact| (&fact.value.left, &fact.value.right))
+        .collect();
+    for fact in &previous.disjointness {
+        if !next_disjoint.contains(&(&fact.value.left, &fact.value.right)) {
+            widened.push(format!(
+                "lost disjointness `{}` / `{}`",
+                fact.value.left, fact.value.right
+            ));
         }
     }
     let previous_traps: BTreeSet<_> = previous
@@ -2621,11 +2842,12 @@ pub fn contract_widens(previous: &FunctionContract, next: &FunctionContract) -> 
         .map(|fact| fact.value.as_str())
         .collect();
     for fact in &next.trap_behavior {
-        if fact.value != "none"
-            && fact.value != "unknown"
-            && !previous_traps.contains(fact.value.as_str())
-        {
-            widened.push(format!("trap `{}`", fact.value));
+        if fact.value != "none" && !previous_traps.contains(fact.value.as_str()) {
+            if fact.value == "unknown" {
+                widened.push("trap unknown".to_owned());
+            } else {
+                widened.push(format!("trap `{}`", fact.value));
+            }
         }
     }
     if matches!(next.allocation.value, AllocationFact::MayAlloc)
@@ -2643,6 +2865,24 @@ pub fn contract_widens(previous: &FunctionContract, next: &FunctionContract) -> 
     {
         widened.push("suspension".to_owned());
     }
+    if matches!(next.possible_suspension.value, SuspensionFact::Unknown)
+        && matches!(previous.possible_suspension.value, SuspensionFact::NoSuspend)
+    {
+        widened.push("suspension unknown".to_owned());
+    }
+    for prev_target in &previous.target_availability {
+        if !prev_target.value.available {
+            continue;
+        }
+        let still_available = next.target_availability.iter().any(|fact| {
+            fact.value.target == prev_target.value.target
+                && fact.value.available
+                && fact.certainty != Certainty::Unknown
+        });
+        if !still_available {
+            widened.push(format!("target `{}` unavailable", prev_target.value.target));
+        }
+    }
     for next_fact in &next.transfer_obligations {
         let old_status = previous
             .transfer_obligations
@@ -2654,7 +2894,7 @@ pub fn contract_widens(previous: &FunctionContract, next: &FunctionContract) -> 
             .map(|fact| fact.value.status);
         if matches!(
             next_fact.value.status,
-            TransferStatus::Violated | TransferStatus::Required
+            TransferStatus::Violated | TransferStatus::Required | TransferStatus::Unknown
         ) && old_status != Some(next_fact.value.status)
             && old_status != Some(TransferStatus::Violated)
         {

@@ -593,6 +593,7 @@ pub fn lower_to_mir_reusing_same_bindings_indexed(
     }
     ctx.finish_clock_callbacks();
     ctx.attach_specialization_contracts();
+    ctx.module.carried_type_transfer = slime_check::infer_type_transfer(hir);
     if !ctx.diagnostics.is_empty() {
         return Err(ctx.diagnostics);
     }
@@ -665,6 +666,7 @@ pub fn lower_to_mir_reusing_owned(
     }
     ctx.finish_clock_callbacks();
     ctx.attach_specialization_contracts();
+    ctx.module.carried_type_transfer = slime_check::infer_type_transfer(hir);
     if !ctx.diagnostics.is_empty() {
         return Err(ctx.diagnostics);
     }
@@ -890,6 +892,7 @@ fn lower_to_mir_reusing_inner(
     }
     ctx.finish_clock_callbacks();
     ctx.attach_specialization_contracts();
+    ctx.module.carried_type_transfer = slime_check::infer_type_transfer(hir);
     if !ctx.diagnostics.is_empty() {
         return Err(ctx.diagnostics);
     }

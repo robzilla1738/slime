@@ -516,11 +516,11 @@ pub fn maybe_wait(ch: Chan<i32>) -> i32 { let _ = ch.recv()
     let mut mutated = touch_published.clone();
     for fact in &mut mutated.target_availability {
         if fact.value.target == "web" {
-            fact.value.available = true;
+            fact.value.available = false;
         }
     }
     let errors = verify_semantic_contracts(&compiled.mir, std::slice::from_ref(&mutated))
-        .expect_err("enabling unavailable web target must reject");
+        .expect_err("disabling available web target must reject");
     assert!(errors.iter().any(|e| e.code == "E_CONTRACT_MISMATCH"), "{errors:?}");
 
     let mut mutated = touch_published.clone();
@@ -866,6 +866,195 @@ wrap_indirect(f, edit_pair(mut p, take p2) + take_holder(h))
 
     let _ = fs::remove_dir_all(dep.parent().expect("case dir"));
     let _ = app;
+}
+
+#[test]
+fn review_regressions_transitive_effects_mut_borrow_cycles_nested_unknown_and_targets() {
+    let case = "review_regs";
+    let pkg = package(
+        case,
+        "regpkg",
+        "1.0.0",
+        "",
+        r#"
+pub struct Counter { n: i32 }
+fn log_msg() { println("hi") }
+pub fn io_caller() { log_msg() }
+@no_alloc
+fn pure_helper(x: i32) -> i32 { x }
+pub fn alloc_caller(x: i32) -> i32 {
+    println("alloc")
+    pure_helper(x)
+}
+pub fn bump(mut c: Counter) { c.n += 1i32 }
+pub fn bump_twice(mut c: Counter) {
+    bump(mut c)
+    bump(mut c)
+}
+pub fn even_step(n: i32) -> i32 {
+    if n <= 0i32 { 0i32 } else { odd_step(n - 1i32) }
+}
+pub fn odd_step(n: i32) -> i32 {
+    if n <= 0i32 {
+        assert false
+        0i32
+    } else {
+        println("tick")
+        even_step(n - 1i32)
+    }
+}
+pub fn fmt_msg(x: i32) -> String { "val={x}" }
+pub fn pure_add(a: i32, b: i32) -> i32 { a + b }
+"#,
+    );
+    let compiled = compile_package(&pkg, &CompilePkgOptions::default()).expect("compile regpkg");
+    let iface = &compiled.interfaces["regpkg"];
+    for name in [
+        "io_caller",
+        "alloc_caller",
+        "bump",
+        "bump_twice",
+        "even_step",
+        "odd_step",
+        "fmt_msg",
+        "pure_add",
+    ] {
+        let published = iface
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .contract
+            .clone();
+        verify_semantic_contracts(&compiled.mir, std::slice::from_ref(&published))
+            .unwrap_or_else(|errs| panic!("published `{name}` failed MIR verify: {errs:?}"));
+    }
+    let alloc_caller = iface
+        .functions
+        .iter()
+        .find(|f| f.name == "alloc_caller")
+        .expect("alloc_caller");
+    assert!(!alloc_caller.contract.effects.iter().any(|f| f.value == "@no_alloc"));
+    let even_step = iface
+        .functions
+        .iter()
+        .find(|f| f.name == "even_step")
+        .expect("even_step");
+    assert!(even_step.contract.effects.iter().any(|f| f.value == "io"));
+    assert!(even_step.contract.trap_behavior.iter().any(|f| f.value == "AssertFailed"));
+    let fmt_msg = iface
+        .functions
+        .iter()
+        .find(|f| f.name == "fmt_msg")
+        .expect("fmt_msg");
+    assert_eq!(fmt_msg.contract.allocation.value, AllocationFact::MayAlloc);
+
+    // Target invariance for portable `pure_add`, and rejection on `targets = ["native"]`.
+    let web = compile_package(
+        &pkg,
+        &CompilePkgOptions {
+            target: TargetKind::Web,
+            ..CompilePkgOptions::default()
+        },
+    )
+    .expect("compile regpkg web");
+    let n_pure = &compiled.interfaces["regpkg"]
+        .functions
+        .iter()
+        .find(|f| f.name == "pure_add")
+        .expect("native pure_add")
+        .contract;
+    let w_pure = &web.interfaces["regpkg"]
+        .functions
+        .iter()
+        .find(|f| f.name == "pure_add")
+        .expect("web pure_add")
+        .contract;
+    assert_eq!(n_pure.target_availability, w_pure.target_availability);
+
+    let native_only = package(
+        "native_only_reg",
+        "natpkg",
+        "1.0.0",
+        "targets = [\"native\"]",
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    );
+    let nat = compile_package(&native_only, &CompilePkgOptions::default()).expect("compile natpkg");
+    let mut enable_web = nat.interfaces["natpkg"].functions[0].contract.clone();
+    for fact in &mut enable_web.target_availability {
+        if fact.value.target == "web" {
+            fact.value.available = true;
+        }
+    }
+    assert!(verify_semantic_contracts(&nat.mir, std::slice::from_ref(&enable_web)).is_err());
+
+    // Nested Error / Infer type args must never be marked Satisfied.
+    let gen_hir = hir_of("pub fn send_box<T>(x: Option<T>) -> i32 { 0i32 }\n");
+    let gen_fn = gen_hir.fns.values().find(|f| f.name == "send_box").expect("send_box");
+    for arg in [
+        slime_check::Ty::Error,
+        slime_check::Ty::Infer(slime_check::InferVar {
+            id: 0,
+            kind: slime_check::InferKind::General,
+        }),
+    ] {
+        let facts = slime_check::transfer_obligations_for_hir_fn(&gen_hir, gen_fn, &[arg]);
+        assert!(
+            facts
+                .iter()
+                .filter(|f| f.value.subject == "param:x")
+                .all(|f| f.value.status == TransferStatus::Unknown),
+            "{facts:?}"
+        );
+    }
+
+    // Cross-package `use dep.Holder` and qualified `dep.Holder` forgery rejection.
+    let dep = package(
+        "cross_holder_reg",
+        "dep",
+        "1.0.0",
+        "trusted = true",
+        "pub struct Holder { p: Ptr<i32> }\n",
+    );
+    let app = package(
+        "cross_holder_reg",
+        "app",
+        "1.0.0",
+        "trusted = true\n[dependencies]\ndep = { path = \"../dep\", allow_trusted = true }",
+        "use dep.Holder\npub fn take_dep(h: Holder) -> i32 { 0i32 }\npub fn take_dep_qual(h: dep.Holder) -> i32 { 0i32 }\n",
+    );
+    let cross = compile_package(&app, &CompilePkgOptions::default()).expect("compile cross app");
+    for fn_name in ["take_dep", "take_dep_qual"] {
+        let published = cross.interfaces["app"]
+            .functions
+            .iter()
+            .find(|f| f.name == fn_name)
+            .unwrap_or_else(|| panic!("missing {fn_name}"))
+            .contract
+            .clone();
+        verify_semantic_contracts(&cross.mir, std::slice::from_ref(&published))
+            .unwrap_or_else(|errs| panic!("cross-pkg `{fn_name}` failed MIR verify: {errs:?}"));
+    }
+    let mut forged_tt = cross.interfaces["app"]
+        .functions
+        .iter()
+        .find(|f| f.name == "take_dep")
+        .expect("take_dep")
+        .contract
+        .clone();
+    let mut touched = false;
+    for fact in &mut forged_tt.type_transfer {
+        if fact.value.name.contains("Holder") && fact.value.requirement == TransferRequirement::Send {
+            fact.value.status = TransferStatus::Satisfied;
+            touched = true;
+        }
+    }
+    assert!(touched);
+    assert!(verify_semantic_contracts(&cross.mir, std::slice::from_ref(&forged_tt)).is_err());
+
+    let _ = fs::remove_dir_all(pkg.parent().expect("case dir"));
+    let _ = fs::remove_dir_all(native_only.parent().expect("case dir"));
+    let _ = fs::remove_dir_all(dep.parent().expect("case dir"));
 }
 
 #[test]

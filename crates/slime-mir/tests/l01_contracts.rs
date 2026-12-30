@@ -256,3 +256,125 @@ fn target_availability_and_unknown_type_specialization_are_checked() {
     assert_eq!(table_fact.value.detail, "Table<i32>");
     assert_eq!(table_fact.value.status, TransferStatus::Satisfied);
 }
+
+#[test]
+fn review_regressions_unknown_hiding_extern_c_widens_and_indirect_effects() {
+    use slime_mir::semantics::{
+        contract_widens, DisjointFact, Fact, TargetFact, TransferObligation, TransferRequirement,
+        TransferStatus, TypeTransferFact,
+    };
+    use slime_mir::MirIntrinsic;
+    use std::collections::BTreeMap;
+
+    let span = Span::new(0, 1, 50);
+    let mut module = Module::new("review_regs");
+    let mut susp = Function::new("susp", Type::Unit, span);
+    susp.intrinsic = Some(MirIntrinsic::ChanRecv { elem_ty: Type::I32 });
+    let b0 = susp.add_block();
+    susp.block_mut(b0).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span });
+    module.add_function(susp);
+    let mut alloc = Function::new("alloc", Type::Unit, span);
+    alloc.intrinsic = Some(MirIntrinsic::ChanNew { elem_ty: Type::I32 });
+    let b0 = alloc.add_block();
+    alloc.block_mut(b0).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span });
+    module.add_function(alloc);
+    let mut ext = Function::new("ext", Type::I32, span);
+    ext.extern_c = Some(slime_mir::ExternFnId(0));
+    let b0 = ext.add_block();
+    ext.block_mut(b0).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span });
+    module.add_function(ext);
+
+    let mut hide_susp = infer_mir_contract(&module, &module.functions[0]);
+    hide_susp.possible_suspension = Fact::unknown(SuspensionFact::NoSuspend, span, FactOrigin::Unknown);
+    assert!(verify_semantic_contracts(&module, std::slice::from_ref(&hide_susp)).is_err());
+
+    let mut hide_alloc = infer_mir_contract(&module, &module.functions[1]);
+    hide_alloc.allocation = Fact::unknown(AllocationFact::NoAlloc, span, FactOrigin::Unknown);
+    assert!(verify_semantic_contracts(&module, std::slice::from_ref(&hide_alloc)).is_err());
+
+    let ext_c = infer_mir_contract(&module, &module.functions[2]);
+    assert_eq!(ext_c.possible_suspension.value, SuspensionFact::Unknown);
+    assert!(ext_c.trap_behavior.iter().any(|f| f.value == "unknown" && f.certainty == Certainty::Unknown));
+    assert!(ext_c.writes.iter().any(|f| f.value == "unknown" && f.certainty == Certainty::Unknown));
+    assert!(ext_c.effects.iter().any(|f| f.value == "unknown" && f.certainty == Certainty::Unknown));
+
+    // Specialize Fn(...), Box<Fn(...)>, VecList<Holder>, chained substitutions, and `param` name.
+    let mut base = slime_mir::semantics::FunctionContract::new(
+        "send_any",
+        slime_mir::semantics::ContractVisibility::Public,
+        span,
+    );
+    base.transfer_obligations.push(Fact::inferred(
+        TransferObligation {
+            subject: "type_param:T".to_owned(),
+            requirement: TransferRequirement::Send,
+            status: TransferStatus::Required,
+            detail: "T".to_owned(),
+        },
+        span,
+        FactOrigin::Body,
+    ));
+    base.type_transfer.push(Fact::proven(
+        TypeTransferFact {
+            name: "Holder".to_owned(),
+            requirement: TransferRequirement::Send,
+            status: TransferStatus::Violated,
+        },
+        span,
+        FactOrigin::Declared,
+    ));
+    for concrete in ["Fn(i32) -> i32", "Box<Fn(i32) -> i32>", "VecList<Holder>"] {
+        let mut sub = BTreeMap::new();
+        sub.insert("T".to_owned(), concrete.to_owned());
+        let spec = base.specialize("spec", &sub);
+        assert!(spec.transfer_obligations.iter().any(|f| f.value.status == TransferStatus::Violated), "{concrete}: {:?}", spec.transfer_obligations);
+    }
+    let mut chained = BTreeMap::new();
+    chained.insert("T".to_owned(), "Box<U>".to_owned());
+    chained.insert("U".to_owned(), "Holder".to_owned());
+    assert!(base.specialize("chain", &chained).transfer_obligations.iter().any(|f| f.value.status == TransferStatus::Violated));
+
+    let mut named_param = base.clone();
+    named_param.transfer_obligations.push(Fact::inferred(
+        TransferObligation {
+            subject: "param:x".to_owned(),
+            requirement: TransferRequirement::Send,
+            status: TransferStatus::Required,
+            detail: "param".to_owned(),
+        },
+        span,
+        FactOrigin::Body,
+    ));
+    let mut psub = BTreeMap::new();
+    psub.insert("param".to_owned(), "Holder".to_owned());
+    assert!(named_param.specialize("p", &psub).transfer_obligations.iter().any(|f| f.value.subject == "param:x" && f.value.status == TransferStatus::Violated));
+
+    // Widening covers unknown suspension/trap, target loss, writes/consumed/escaping/disjointness, transfer unknown.
+    let mut wb = slime_mir::semantics::FunctionContract::new("f", slime_mir::semantics::ContractVisibility::Public, span);
+    wb.allocation = Fact::proven(AllocationFact::NoAlloc, span, FactOrigin::Body);
+    wb.possible_suspension = Fact::proven(SuspensionFact::NoSuspend, span, FactOrigin::Body);
+    wb.trap_behavior.push(Fact::proven("none".to_owned(), span, FactOrigin::Body));
+    wb.disjointness.push(Fact::proven(DisjointFact { left: "param:p.a".to_owned(), right: "param:p.b".to_owned() }, span, FactOrigin::Body));
+    wb.target_availability.push(Fact::proven(TargetFact { target: "web".to_owned(), available: true }, span, FactOrigin::Declared));
+    wb.transfer_obligations.push(Fact::proven(TransferObligation { subject: "param:x".to_owned(), requirement: TransferRequirement::Send, status: TransferStatus::Satisfied, detail: "i32".to_owned() }, span, FactOrigin::Body));
+    let mut c = wb.clone(); c.possible_suspension = Fact::unknown(SuspensionFact::Unknown, span, FactOrigin::Unknown); assert!(!contract_widens(&wb, &c).is_empty());
+    let mut c = wb.clone(); c.trap_behavior = vec![Fact::unknown("unknown".to_owned(), span, FactOrigin::Unknown)]; assert!(!contract_widens(&wb, &c).is_empty());
+    let mut c = wb.clone(); c.target_availability[0].value.available = false; assert!(!contract_widens(&wb, &c).is_empty());
+    let mut c = wb.clone(); c.writes.push(Fact::proven("param:p.a".to_owned(), span, FactOrigin::Body)); assert!(!contract_widens(&wb, &c).is_empty());
+    let mut c = wb.clone(); c.consumed.push(Fact::proven("param:x".to_owned(), span, FactOrigin::Body)); assert!(!contract_widens(&wb, &c).is_empty());
+    let mut c = wb.clone(); c.escaping_origins.push(Fact::proven("return<-param:x:shared".to_owned(), span, FactOrigin::Body)); assert!(!contract_widens(&wb, &c).is_empty());
+    let mut c = wb.clone(); c.disjointness.clear(); assert!(!contract_widens(&wb, &c).is_empty());
+    let mut c = wb.clone(); c.transfer_obligations[0].value.status = TransferStatus::Unknown; assert!(!contract_widens(&wb, &c).is_empty());
+
+    // Indirect callee propagates unknown writes and effects to caller.
+    let mut ind = call_with_indirect_target();
+    let mut outer = Function::new("outer", Type::Unit, span);
+    let b0 = outer.add_block();
+    let b1 = outer.add_block();
+    outer.block_mut(b0).set_term(Terminator::Call { callee: Operand::FuncRef(slime_mir::FuncId(0)), args: vec![Operand::Const(ConstValue::I64(0))], dst: None, next: b1, span });
+    outer.block_mut(b1).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span });
+    ind.add_function(outer);
+    let oc = infer_mir_contract(&ind, &ind.functions[1]);
+    assert!(oc.writes.iter().any(|f| f.value == "unknown" && f.certainty == Certainty::Unknown));
+    assert!(oc.effects.iter().any(|f| f.value == "unknown" && f.certainty == Certainty::Unknown));
+}

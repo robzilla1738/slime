@@ -170,9 +170,16 @@ impl PackageInterface {
             for (path, symbol) in &pkg.public_symbols {
                 public.entry(symbol.clone()).or_default().push(path.clone());
             }
-            // Target availability reflects this compiled artifact's target,
-            // matching the MIR verifier's independently derived target facts.
-            let target_labels = vec![graph.target.as_str().to_owned()];
+            // Target availability reflects the package's declared target table
+            // (defaulting to native and web when unrestricted), so portable functions
+            // remain target-invariant across builds.
+            let target_labels: Vec<String> = pkg
+                .manifest
+                .package
+                .as_ref()
+                .map(|meta| meta.targets.iter().map(|t| t.as_str().to_owned()).collect())
+                .filter(|targets: &Vec<String>| !targets.is_empty())
+                .unwrap_or_else(|| vec!["native".to_owned(), "web".to_owned()]);
             let interface = Self::project(
                 &pkg.name,
                 &pkg.version,

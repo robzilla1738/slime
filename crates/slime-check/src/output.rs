@@ -127,11 +127,70 @@ pub fn infer_hir_contracts_with_check(
                         FactOrigin::Unknown,
                     );
                 }
+                if !contract
+                    .effects
+                    .iter()
+                    .any(|fact| fact.value == "unknown" && fact.certainty == Certainty::Unknown)
+                {
+                    push_fact(
+                        &mut contract.effects,
+                        "unknown".to_owned(),
+                        *span,
+                        Certainty::Unknown,
+                        FactOrigin::Unknown,
+                    );
+                }
             }
             for &(callee, call_span) in direct_calls {
                 let Some(callee_contract) = snapshot.get(&callee) else {
                     continue;
                 };
+                for fact in &callee_contract.effects {
+                    // `@no_alloc` is a function-local contract attribute, never a transitive effect.
+                    if fact.value == "@no_alloc" {
+                        continue;
+                    }
+                    if fact.certainty == Certainty::Unknown {
+                        if !contract.effects.iter().any(|existing| {
+                            existing.value == "unknown" && existing.certainty == Certainty::Unknown
+                        }) {
+                            push_fact(
+                                &mut contract.effects,
+                                "unknown".to_owned(),
+                                call_span,
+                                Certainty::Unknown,
+                                FactOrigin::CallSummary,
+                            );
+                        }
+                        continue;
+                    }
+                    if !contract.effects.iter().any(|existing| {
+                        existing.value == fact.value && existing.certainty != Certainty::Unknown
+                    }) {
+                        push_fact(
+                            &mut contract.effects,
+                            fact.value.clone(),
+                            call_span,
+                            Certainty::Inferred,
+                            FactOrigin::CallSummary,
+                        );
+                    }
+                }
+                for fact in &callee_contract.writes {
+                    if fact.certainty == Certainty::Unknown
+                        && !contract.writes.iter().any(|existing| {
+                            existing.value == "unknown" && existing.certainty == Certainty::Unknown
+                        })
+                    {
+                        push_fact(
+                            &mut contract.writes,
+                            "unknown".to_owned(),
+                            call_span,
+                            Certainty::Unknown,
+                            FactOrigin::CallSummary,
+                        );
+                    }
+                }
                 match callee_contract.allocation.value {
                     AllocationFact::MayAlloc
                         if contract.allocation.value == AllocationFact::NoAlloc =>
@@ -238,6 +297,41 @@ pub fn infer_hir_contracts_with_check(
                 contract.possible_suspension.span,
                 FactOrigin::Unknown,
             );
+            let span = contract.allocation.span;
+            contract.trap_behavior.retain(|fact| fact.value != "none");
+            if !contract
+                .trap_behavior
+                .iter()
+                .any(|fact| fact.value == "unknown" && fact.certainty == Certainty::Unknown)
+            {
+                contract.trap_behavior.push(Fact::unknown(
+                    "unknown".to_owned(),
+                    span,
+                    FactOrigin::Unknown,
+                ));
+            }
+            if !contract
+                .effects
+                .iter()
+                .any(|fact| fact.value == "unknown" && fact.certainty == Certainty::Unknown)
+            {
+                contract.effects.push(Fact::unknown(
+                    "unknown".to_owned(),
+                    span,
+                    FactOrigin::Unknown,
+                ));
+            }
+            if !contract
+                .writes
+                .iter()
+                .any(|fact| fact.value == "unknown" && fact.certainty == Certainty::Unknown)
+            {
+                contract.writes.push(Fact::unknown(
+                    "unknown".to_owned(),
+                    span,
+                    FactOrigin::Unknown,
+                ));
+            }
             contract.canonicalize();
         }
     }
@@ -247,6 +341,83 @@ pub fn infer_hir_contracts_with_check(
 /// Infer the semantic contract for one function in `hir`.
 pub fn infer_hir_contract(hir: &HirModule, def_id: DefId) -> Option<FunctionContract> {
     infer_hir_contracts(hir).remove(&def_id)
+}
+
+fn contains_unknown_ty(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) -> bool {
+    match ty {
+        Ty::Error | Ty::Infer(_) | Ty::ComptimeProj => true,
+        Ty::Option(t)
+        | Ty::Array(t, _)
+        | Ty::Slice(t)
+        | Ty::VecList(t)
+        | Ty::Table(t)
+        | Ty::Columns(t)
+        | Ty::Set(t)
+        | Ty::View(t)
+        | Ty::MutView(t)
+        | Ty::Owned(t)
+        | Ty::Shared(t)
+        | Ty::Box(t)
+        | Ty::Secret(t)
+        | Ty::Chan(t)
+        | Ty::Lock(t)
+        | Ty::Ptr(t)
+        | Ty::MutPtr(t)
+        | Ty::RecvState(t)
+        | Ty::SendOwnedResult(t)
+        | Ty::RecvWaitResult(t)
+        | Ty::SendWaitResult(t) => contains_unknown_ty(hir, t, visited),
+        Ty::Result(a, b) | Ty::Map(a, b) => {
+            contains_unknown_ty(hir, a, visited) || contains_unknown_ty(hir, b, visited)
+        }
+        Ty::Tuple(items) => items.iter().any(|t| contains_unknown_ty(hir, t, visited)),
+        Ty::Closure { params, ret, .. } | Ty::Fn { params, ret, .. } => {
+            params.iter().any(|(_, t)| contains_unknown_ty(hir, t, visited))
+                || contains_unknown_ty(hir, ret, visited)
+        }
+        Ty::Named(did, args) => {
+            if args.iter().any(|a| contains_unknown_ty(hir, a, visited)) {
+                return true;
+            }
+            if !visited.insert(*did) {
+                return false;
+            }
+            let unknown_member = hir
+                .structs
+                .get(did)
+                .is_some_and(|s| {
+                    s.fields.iter().any(|f| {
+                        contains_unknown_ty(
+                            hir,
+                            &subst_ty(&resolve_hir_type(hir, &f.ty), args),
+                            visited,
+                        )
+                    })
+                })
+                || hir.enums.get(did).is_some_and(|e| {
+                    e.variants.iter().any(|v| match &v.kind {
+                        HirVariantKind::Unit => false,
+                        HirVariantKind::Tuple(ts) => ts.iter().any(|t| {
+                            contains_unknown_ty(
+                                hir,
+                                &subst_ty(&resolve_hir_type(hir, t), args),
+                                visited,
+                            )
+                        }),
+                        HirVariantKind::Struct(fs) => fs.iter().any(|f| {
+                            contains_unknown_ty(
+                                hir,
+                                &subst_ty(&resolve_hir_type(hir, &f.ty), args),
+                                visited,
+                            )
+                        }),
+                    })
+                });
+            visited.remove(did);
+            unknown_member
+        }
+        _ => false,
+    }
 }
 
 /// Compute source-level Send/Sync obligations for a function signature.
@@ -276,7 +447,7 @@ pub fn transfer_obligations_for_hir_fn(
         .collect();
     subjects.push((
         "return".to_owned(),
-        f.ret.as_ref().map(|t| resolve_hir_type(hir, t)),
+        Some(f.ret.as_ref().map_or(Ty::Unit, |t| resolve_hir_type(hir, t))),
         f.span,
     ));
     for (subject, ty, span) in subjects {
@@ -287,26 +458,12 @@ pub fn transfer_obligations_for_hir_fn(
             ty = subst_ty(&ty, type_args);
         }
         let display = ty.display(hir);
+        let has_unknown_ty = contains_unknown_ty(hir, &ty, &mut HashSet::new());
         for requirement in [TransferRequirement::Send, TransferRequirement::Sync] {
             let boundary = match requirement {
                 TransferRequirement::Send => super::t12::Boundary::Transfer,
                 TransferRequirement::Sync => super::t12::Boundary::Scoped,
             };
-            if matches!(ty, Ty::Error | Ty::Infer(_)) {
-                push_fact(
-                    &mut facts,
-                    TransferObligation {
-                        subject: subject.clone(),
-                        requirement,
-                        status: TransferStatus::Unknown,
-                        detail: display.clone(),
-                    },
-                    span,
-                    Certainty::Unknown,
-                    FactOrigin::Unknown,
-                );
-                continue;
-            }
             let mut required = Vec::new();
             let error = super::t12::transfer_error(
                 hir,
@@ -332,6 +489,19 @@ pub fn transfer_obligations_for_hir_fn(
                     span,
                     Certainty::Proven,
                     FactOrigin::Body,
+                );
+            } else if has_unknown_ty {
+                push_fact(
+                    &mut facts,
+                    TransferObligation {
+                        subject: subject.clone(),
+                        requirement,
+                        status: TransferStatus::Unknown,
+                        detail: display.clone(),
+                    },
+                    span,
+                    Certainty::Unknown,
+                    FactOrigin::Unknown,
                 );
             } else if required.is_empty() {
                 push_fact(
@@ -406,7 +576,8 @@ pub fn transfer_obligations_for_hir_fn(
     facts
 }
 
-fn infer_type_transfer(hir: &HirModule) -> Vec<Fact<TypeTransferFact>> {
+/// Infer source-level `Send`/`Sync` statuses for every nominal struct and enum in `hir`.
+pub fn infer_type_transfer(hir: &HirModule) -> Vec<Fact<TypeTransferFact>> {
     let mut facts = Vec::new();
     let mut record = |did: DefId, name: &str, generics: &[slime_hir::HirGenericParam], span: slime_diagnostics::Span| {
         let args: Vec<Ty> = generics
@@ -415,6 +586,7 @@ fn infer_type_transfer(hir: &HirModule) -> Vec<Fact<TypeTransferFact>> {
             .map(|generic| Ty::TypeParam(generic.index, generic.name.clone()))
             .collect();
         let ty = Ty::Named(did, args);
+        let has_unknown_ty = contains_unknown_ty(hir, &ty, &mut HashSet::new());
         for requirement in [TransferRequirement::Send, TransferRequirement::Sync] {
             let boundary = match requirement {
                 TransferRequirement::Send => super::t12::Boundary::Transfer,
@@ -432,12 +604,14 @@ fn infer_type_transfer(hir: &HirModule) -> Vec<Fact<TypeTransferFact>> {
                     }
                 },
             );
-            let status = if error.is_some() {
-                TransferStatus::Violated
+            let (status, certainty, origin) = if error.is_some() {
+                (TransferStatus::Violated, Certainty::Proven, FactOrigin::Declared)
+            } else if has_unknown_ty {
+                (TransferStatus::Unknown, Certainty::Unknown, FactOrigin::Unknown)
             } else if required.is_empty() {
-                TransferStatus::Satisfied
+                (TransferStatus::Satisfied, Certainty::Proven, FactOrigin::Declared)
             } else {
-                TransferStatus::Required
+                (TransferStatus::Required, Certainty::Proven, FactOrigin::Declared)
             };
             push_fact(
                 &mut facts,
@@ -447,8 +621,8 @@ fn infer_type_transfer(hir: &HirModule) -> Vec<Fact<TypeTransferFact>> {
                     status,
                 },
                 span,
-                Certainty::Proven,
-                FactOrigin::Declared,
+                certainty,
+                origin,
             );
         }
     };
@@ -890,24 +1064,40 @@ impl<'a> HirContractScan<'a> {
 
     fn method_effect(
         &mut self,
+        base: &HirExpr,
         method: &str,
         span: slime_diagnostics::Span,
         capability_call: bool,
     ) {
         const ALLOC_METHODS: &[&str] = &[
             "push", "push_str", "insert", "reserve", "clone", "to_string", "collect",
-            "extend", "sort", "sort_by", "format", "into_bytes", "join", "concat",
+            "extend", "sort", "sort_by", "format", "into_bytes", "concat",
             "bounded", "rendezvous",
         ];
         const SUSPEND_METHODS: &[&str] = &[
             "recv", "send", "recv_wait", "send_wait", "wait", "wait_event", "join",
-            "sleep", "acquire", "lock", "with",
+            "sleep", "acquire", "lock",
         ];
         const PURE_METHODS: &[&str] = &[
             "len", "is_empty", "get", "get_mut", "first", "last", "as_slice",
             "as_mut_slice", "contains", "keys", "values", "iter", "next", "cap",
             "capacity", "has", "is_some", "is_none", "is_ok", "is_err",
         ];
+        let receiver_ty = self.check.expr_types.get(&base.id);
+        let is_lock_with = method == "with"
+            && (matches!(receiver_ty, Some(Ty::Lock(_)))
+                || matches!(
+                    &base.kind,
+                    HirExprKind::Path {
+                        res: Resolution::Builtin(BuiltinSym::Lock),
+                        ..
+                    }
+                ));
+        let is_string_join = method == "join"
+            && matches!(
+                receiver_ty,
+                Some(Ty::Str | Ty::String | Ty::Slice(_) | Ty::VecList(_))
+            );
         if capability_call && self.contract.allocation.value == AllocationFact::NoAlloc {
             self.contract.allocation = Fact::unknown(
                 AllocationFact::Unknown,
@@ -915,13 +1105,13 @@ impl<'a> HirContractScan<'a> {
                 FactOrigin::Unknown,
             );
         }
-        if ALLOC_METHODS.contains(&method)
+        if (ALLOC_METHODS.contains(&method) || is_string_join)
             && !matches!(self.contract.allocation.value, AllocationFact::MayAlloc)
         {
             self.contract.allocation =
                 Fact::proven(AllocationFact::MayAlloc, contract_span(span), FactOrigin::Body);
         }
-        if SUSPEND_METHODS.contains(&method) {
+        if (SUSPEND_METHODS.contains(&method) && !is_string_join) || is_lock_with {
             self.has_transfer_boundary = true;
             if !matches!(self.contract.possible_suspension.value, SuspensionFact::MaySuspend) {
                 self.contract.possible_suspension = Fact::proven(
@@ -941,18 +1131,57 @@ impl<'a> HirContractScan<'a> {
             );
             return;
         }
-        if !ALLOC_METHODS.contains(&method)
-            && !SUSPEND_METHODS.contains(&method)
-            && !PURE_METHODS.contains(&method)
-            && !capability_call
+        if ALLOC_METHODS.contains(&method)
+            || SUSPEND_METHODS.contains(&method)
+            || is_lock_with
+            || PURE_METHODS.contains(&method)
+            || capability_call
         {
-            self.unknown_call.get_or_insert(span);
+            return;
         }
+        if let Some(Ty::Named(did, _)) = receiver_ty {
+            if let Some(method_did) = self
+                .hir
+                .inherent_methods
+                .get(&(*did, method.to_owned()))
+                .copied()
+                .or_else(|| {
+                    self.hir
+                        .trait_impl_methods
+                        .get(&(*did, method.to_owned()))
+                        .map(|(_, f)| *f)
+                })
+            {
+                if self.hir.fns.contains_key(&method_did) {
+                    self.calls.push((method_did, span));
+                    return;
+                }
+            }
+        }
+        self.unknown_call.get_or_insert(span);
     }
 
     fn expr(&mut self, expr: &HirExpr, mode: AccessMode) {
         match &expr.kind {
-            HirExprKind::Literal(_) | HirExprKind::Error => {}
+            HirExprKind::Literal(_) => {
+                if self.check.is_coerced_string_literal(expr.id) {
+                    if !matches!(self.contract.allocation.value, AllocationFact::MayAlloc) {
+                        self.contract.allocation = Fact::proven(
+                            AllocationFact::MayAlloc,
+                            contract_span(expr.span),
+                            FactOrigin::Body,
+                        );
+                    }
+                    push_fact(
+                        &mut self.contract.trap_behavior,
+                        "IntegerOverflow".to_owned(),
+                        expr.span,
+                        Certainty::Proven,
+                        FactOrigin::Body,
+                    );
+                }
+            }
+            HirExprKind::Error => {}
             HirExprKind::Path { .. } => {
                 if self.note_path(expr, mode, expr.span).is_none() {
                     if let HirExprKind::Path {
@@ -1133,7 +1362,7 @@ impl<'a> HirContractScan<'a> {
                         _ => {}
                     }
                 }
-                self.method_effect(method, *method_span, capability_call);
+                self.method_effect(base, method, *method_span, capability_call);
                 for arg in args {
                     self.expr(&arg.value, Self::call_arg_mode(arg.mode));
                 }
@@ -1240,10 +1469,28 @@ impl<'a> HirContractScan<'a> {
                 self.block(body);
             }
             HirExprKind::FormatString { parts } => {
+                let mut has_expr = false;
                 for part in parts {
                     if let slime_hir::HirFormatPart::Expr { expr, .. } = part {
+                        has_expr = true;
                         self.expr(expr, AccessMode::Read);
                     }
+                }
+                if has_expr {
+                    if !matches!(self.contract.allocation.value, AllocationFact::MayAlloc) {
+                        self.contract.allocation = Fact::proven(
+                            AllocationFact::MayAlloc,
+                            contract_span(expr.span),
+                            FactOrigin::Body,
+                        );
+                    }
+                    push_fact(
+                        &mut self.contract.trap_behavior,
+                        "IntegerOverflow".to_owned(),
+                        expr.span,
+                        Certainty::Proven,
+                        FactOrigin::Body,
+                    );
                 }
             }
             HirExprKind::ComptimeFor { body, .. } => self.block(body),
