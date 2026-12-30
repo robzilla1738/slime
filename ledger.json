@@ -590,28 +590,6 @@
     "std/process"
    ]
   },
-  "G03": {
-   "agent": "g03-builder",
-   "branch": "v0.1.0/work/G03-make-native-cpu-a-first-class-target",
-   "commit": "f5ae6fae225a44198915e25a7b5d7633ec929707",
-   "evidence": "docs/v0.1.0/evidence/orders/G03/README.md",
-   "returned": "Round 1 blind review at f5ae6fae (PR #101) found 7 defects: (1) silent wrongcode on param reassignment in emit_native_map_kernel (native_cpu.rs:273-276,478: got 2 expected 22 in scalar and simd); (2) negative-index OOB GEP in {symbol}_chunk (native_cpu.rs:937-949: rp_chunk(-5,-1,...) returned 4 instead of 0); (3) hardcoded !prof !0 breaks llc -verify-machineinstrs with DebugInfo/sources=Some (compute.rs:870; also native_cpu.rs:825,876,1009,1328); (4) silent i64->i32 truncation in {symbol}_leaf_cb (native_cpu.rs:1366-1368); (5) legal_vector_widths_bits claims 256-bit AVX2 with +avx512f,-avx2 (facts/target.rs:142-187); (6) non-standard requested_bits (e.g. 192) silently falls back to 128-bit with empty missed report (native_cpu.rs:771-809,1106-1144); (7) append_native_header hardcodes float* and omits _simd_w256/_simd_w512 (slime-cli/src/compute.rs:171-179). Plus S03 landed (f2bd76e6), unlocking runtime/slime-rt-tasks slime_par_for_reduce MAX_PAR_WORKERS=64 if in scope.",
-   "since": "2026-12-30T12:46:03Z",
-   "submitted": "2026-12-30T13:15:39Z",
-   "until": "2026-12-31T01:23:24Z",
-   "writes": [
-    "crates/slime-cli/src/commands/build/mod.rs",
-    "crates/slime-cli/src/compute.rs",
-    "crates/slime-llvm/src/facts/target.rs",
-    "crates/slime-llvm/src/facts/tbaa.rs",
-    "crates/slime-llvm/src/ops/module.rs",
-    "crates/slime-llvm/src/simd/compute.rs",
-    "crates/slime-llvm/src/simd/mod.rs",
-    "crates/slime-llvm/src/simd/native_cpu.rs",
-    "crates/slime-tasks/src/par_for.rs",
-    "docs/v0.1.0/evidence/orders/G03"
-   ]
-  },
   "G06": {
    "agent": "g06-builder",
    "branch": "v0.1.0/work/G06-ship-real-native-and-browser-gpu-executi",
@@ -833,6 +811,27 @@
     "runtime/contracts/check_contracts.py",
     "runtime/contracts/gen_trusted_wrappers.py",
     "runtime/slime-rt-c"
+   ]
+  },
+  "G03": {
+   "agent": "g03-builder",
+   "branch": "v0.1.0/work/G03-make-native-cpu-a-first-class-target",
+   "commit": "1984811b69823cb05e8d494771e1c1a0c660654b",
+   "evidence": "docs/v0.1.0/evidence/orders/G03/README.md",
+   "returned": "Round 1 blind review at f5ae6fae (PR #101) found 7 defects: (1) silent wrongcode on param reassignment in emit_native_map_kernel (native_cpu.rs:273-276,478: got 2 expected 22 in scalar and simd); (2) negative-index OOB GEP in {symbol}_chunk (native_cpu.rs:937-949: rp_chunk(-5,-1,...) returned 4 instead of 0); (3) hardcoded !prof !0 breaks llc -verify-machineinstrs with DebugInfo/sources=Some (compute.rs:870; also native_cpu.rs:825,876,1009,1328); (4) silent i64->i32 truncation in {symbol}_leaf_cb (native_cpu.rs:1366-1368); (5) legal_vector_widths_bits claims 256-bit AVX2 with +avx512f,-avx2 (facts/target.rs:142-187); (6) non-standard requested_bits (e.g. 192) silently falls back to 128-bit with empty missed report (native_cpu.rs:771-809,1106-1144); (7) append_native_header hardcodes float* and omits _simd_w256/_simd_w512 (slime-cli/src/compute.rs:171-179). Plus S03 landed (f2bd76e6), unlocking runtime/slime-rt-tasks slime_par_for_reduce MAX_PAR_WORKERS=64 if in scope.",
+   "since": "2026-12-30T12:46:03Z",
+   "submitted": "2026-12-30T13:35:20Z",
+   "writes": [
+    "crates/slime-cli/src/commands/build/mod.rs",
+    "crates/slime-cli/src/compute.rs",
+    "crates/slime-llvm/src/facts/target.rs",
+    "crates/slime-llvm/src/facts/tbaa.rs",
+    "crates/slime-llvm/src/ops/module.rs",
+    "crates/slime-llvm/src/simd/compute.rs",
+    "crates/slime-llvm/src/simd/mod.rs",
+    "crates/slime-llvm/src/simd/native_cpu.rs",
+    "crates/slime-tasks/src/par_for.rs",
+    "docs/v0.1.0/evidence/orders/G03"
    ]
   }
  }
