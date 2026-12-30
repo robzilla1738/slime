@@ -9,7 +9,7 @@ pub(crate) use std::path::{Path, PathBuf};
 pub(crate) use std::process::Command as ProcessCommand;
 pub(crate) use std::time::Instant;
 
-pub(crate) use slime_cranelift::{JitOptions, LiveSession, VerifyMode};
+pub(crate) use slime_cranelift::{JitOptions, LiveSession, TieredOptions, TieredSession, VerifyMode};
 pub(crate) use slime_db::SlimeDb;
 pub(crate) use slime_diagnostics::{
     render_diagnostics_human, render_diagnostics_json, ColorMode, Diagnostic, FileId, RenderConfig,
@@ -826,6 +826,8 @@ pub enum RunBackend {
     Vm,
     /// Native Cranelift JIT (`slime-cranelift`).
     Jit,
+    /// Instant-start tiered VM -> Cranelift JIT with parallel compile and mid-loop OSR.
+    Tiered,
     /// Ahead-of-time LLVM `-O3` executable (`slime-llvm`).
     Native,
 }

@@ -53,7 +53,7 @@ pub struct JitTrapDetail {
     pub stack: Vec<(FuncId, Span)>,
 }
 
-fn finalize_jit_trap(
+pub(crate) fn finalize_jit_trap(
     host: &mut JitHostState,
     module: &Module,
     code: TrapCode,
@@ -215,6 +215,29 @@ pub struct SwapReport {
     pub total_time: Duration,
 }
 
+/// Telemetry returned after a transactional multi-function live hot-swap.
+#[derive(Clone, Debug)]
+pub struct ModuleSwapReport {
+    /// Monotonically increasing swap generation counter.
+    pub generation: u64,
+    /// Functions whose MIR definition differed from the previous epoch.
+    pub changed_funcs: Vec<FuncId>,
+    /// Functions recompiled by Cranelift during this swap.
+    pub rebuilt_funcs: Vec<FuncId>,
+    /// Changed functions whose machine code was reused by rebinding scalar literals.
+    pub literal_reused_funcs: Vec<FuncId>,
+    /// Changed functions served directly from [`crate::ContentCodeCache`].
+    pub cache_hit_funcs: Vec<FuncId>,
+    /// Time spent validating changed functions against the active module.
+    pub verify_time: Duration,
+    /// Time spent planning bindings and compiling cache misses.
+    pub compile_time: Duration,
+    /// Time spent publishing the new epoch snapshot.
+    pub swap_time: Duration,
+    /// End-to-end swap latency (`verify + compile + swap`).
+    pub total_time: Duration,
+}
+
 /// Safe host-side argument supporting native 64-bit `Type::Slice` values
 /// (`{ ptr: *mut T, len: u64 }`, 16 B, align 8) and structs containing slices
 /// without exposing raw pointers in the public API.
@@ -329,6 +352,10 @@ pub struct LiveSession {
     host: JitHostState,
     /// Active immutable dispatch epoch; cloned on entry to every call.
     epoch: Arc<CodeEpoch>,
+    /// Shared content-addressed cache of finalized code bundles (only enabled
+    /// when supplied via [`Self::new_with_cache`] so standalone sessions reclaim
+    /// retired executable pages immediately when epochs drain).
+    content_cache: Option<Arc<crate::cache::ContentCodeCache>>,
     /// Reusable Cranelift function builder context across hot-swaps.
     fb_ctx: FunctionBuilderContext,
     /// Stable function IDs let alternating callbacks retain their own
@@ -465,8 +492,25 @@ impl LiveSession {
 
     /// Verifies and JIT-compiles every function in `module`, installing finalized
     /// machine code pointers into epoch `0`.
-    pub fn new(mut module: Module, options: JitOptions) -> Result<Self, CraneliftError> {
-        verify_module_with_mode(&mut module, options.verify_mode)?;
+    pub fn new(module: Module, options: JitOptions) -> Result<Self, CraneliftError> {
+        Self::new_with_optional_cache(module, options, None)
+    }
+
+    /// Verifies and JIT-compiles `module` using a caller-supplied [`crate::ContentCodeCache`].
+    pub fn new_with_cache(
+        module: Module,
+        options: JitOptions,
+        content_cache: Arc<crate::cache::ContentCodeCache>,
+    ) -> Result<Self, CraneliftError> {
+        Self::new_with_optional_cache(module, options, Some(content_cache))
+    }
+
+    fn new_with_optional_cache(
+        mut module: Module,
+        options: JitOptions,
+        content_cache: Option<Arc<crate::cache::ContentCodeCache>>,
+    ) -> Result<Self, CraneliftError> {
+        verify_module_with_mode_reusing(&mut module, options.verify_mode, &[])?;
 
         let isa = build_host_isa(&options)?;
         let module_arc = Arc::new(module);
@@ -485,20 +529,27 @@ impl LiveSession {
 
         let func_count = module_arc.functions.len();
         let mut cl_fids = Vec::with_capacity(func_count);
+        let mut fn_interned: Vec<std::sync::Arc<[(Type, u32)]>> = Vec::with_capacity(func_count);
         for func in &module_arc.functions {
+            let mut used_types = Vec::new();
             let cl_fid = crate::lower::compile_body(
                 jit,
                 &imports,
                 &mut fb_ctx,
                 &module_arc,
                 func,
-                &mut |ty| host.intern_type(ty),
+                &mut |ty| {
+                    let id = host.intern_type(ty);
+                    used_types.push((ty.clone(), id));
+                    id
+                },
                 &mut literals,
                 0,
                 options.verify_memory,
             )
             .map_err(CraneliftError::Compile)?;
             cl_fids.push(cl_fid);
+            fn_interned.push(crate::cache::normalize_interned_types(used_types));
         }
 
         jit.finalize_definitions()
@@ -518,6 +569,29 @@ impl LiveSession {
             p = p.with_extern_libs(extern_libs);
             Arc::new(p)
         };
+        if module_arc.extern_fns.is_empty() {
+            if let Some(cache) = &content_cache {
+                for (i, interned) in fn_interned.iter().enumerate().take(func_count) {
+                    let fid = FuncId(i as u32);
+                    let key = crate::cache::function_content_hash(
+                        &module_arc,
+                        fid,
+                        options.opt_level,
+                        options.verify_memory,
+                        0,
+                        None,
+                    );
+                    cache.insert(
+                        key,
+                        crate::cache::CachedCodeEntry {
+                            pinned: Arc::clone(&pinned),
+                            code_ptr: dispatch.load(fid),
+                            interned_types: Arc::clone(interned),
+                        },
+                    );
+                }
+            }
+        }
         let epoch = Arc::new(CodeEpoch {
             session_id,
             generation: 0,
@@ -534,9 +608,22 @@ impl LiveSession {
             isa,
             host,
             epoch,
+            content_cache,
             fb_ctx,
             callbacks: (0..func_count).map(|_| None).collect(),
         })
+    }
+
+    /// Returns the shared content-addressed code cache bound to this session, if any.
+    pub fn content_cache(&self) -> Option<&Arc<crate::cache::ContentCodeCache>> {
+        self.content_cache.as_ref()
+    }
+
+    /// Explicitly clears this session's content-addressed code cache, if attached.
+    pub fn clear_content_cache(&self) {
+        if let Some(cache) = &self.content_cache {
+            cache.clear();
+        }
     }
 
     /// Returns the currently active verified MIR module.
@@ -846,15 +933,116 @@ impl LiveSession {
             });
         }
 
-        // Verify on a cloned module so any failure leaves active state untouched.
+        // Fast path: when no external PinnedEpoch or PreparedCallback holds a reference
+        // to the active module snapshot, verify and stage against the sole copy in place
+        // (restoring the previous function on any error) instead of cloning all bodies.
+        let exclusive = Arc::strong_count(&self.epoch) == 1
+            && Arc::ptr_eq(&self.epoch.module, &self.host.module)
+            && Arc::strong_count(&self.epoch.module) == 2;
+        if exclusive {
+            let sentinel = Arc::new(Module::new(""));
+            self.host.module = Arc::clone(&sentinel);
+            let mut mod_arc = if let Some(epoch_mut) = Arc::get_mut(&mut self.epoch) {
+                std::mem::replace(&mut epoch_mut.module, sentinel)
+            } else {
+                self.host.module = Arc::clone(&self.epoch.module);
+                return self.swap_at_id_cloned(fid, candidate, total_start, verify_start);
+            };
+            let mut slot = Some(candidate);
+            let outcome = if let Some(mod_mut) = Arc::get_mut(&mut mod_arc) {
+                let cand = slot.take().unwrap_or_else(|| unreachable!());
+                let old_fn = std::mem::replace(&mut mod_mut.functions[fid.index()], cand);
+                let reused: Vec<FuncId> = (0..mod_mut.functions.len())
+                    .filter(|&i| i != fid.index())
+                    .map(|i| FuncId(i as u32))
+                    .collect();
+                let res = (|| {
+                    verify_module_with_mode_reusing(mod_mut, self.options.verify_mode, &reused)?;
+                    let verify_time = verify_start.elapsed();
+                    let func_name = mod_mut.functions[fid.index()].name.clone();
+                    let compile_start = Instant::now();
+                    let staged = self.stage_epoch_refs(mod_mut, &[fid], true)?;
+                    let compile_time = compile_start.elapsed();
+                    Ok((func_name, verify_time, compile_time, staged))
+                })();
+                if res.is_err() {
+                    mod_mut.functions[fid.index()] = old_fn;
+                }
+                res
+            } else {
+                if let Some(epoch_mut) = Arc::get_mut(&mut self.epoch) {
+                    epoch_mut.module = mod_arc;
+                }
+                self.host.module = Arc::clone(&self.epoch.module);
+                return self.swap_at_id_cloned(
+                    fid,
+                    slot.take().unwrap_or_else(|| unreachable!()),
+                    total_start,
+                    verify_start,
+                );
+            };
+            if let Some(epoch_mut) = Arc::get_mut(&mut self.epoch) {
+                epoch_mut.module = mod_arc;
+            }
+            match outcome {
+                Ok((func_name, verify_time, compile_time, (gen, dispatch, modules, owners, stats))) => {
+                    let swap_start = Instant::now();
+                    if let Some(epoch_mut) = Arc::get_mut(&mut self.epoch) {
+                        epoch_mut.generation = gen;
+                        epoch_mut.dispatch = dispatch;
+                        epoch_mut.modules = modules;
+                        epoch_mut.slot_owners = owners;
+                    }
+                    if self.options.verify_memory {
+                        self.host.shadow.bump_epoch();
+                    }
+                    for (frame, func) in self.callbacks.iter_mut().zip(&self.epoch.module.functions) {
+                        if !func.is_no_alloc {
+                            *frame = None;
+                        }
+                    }
+                    self.host.module = Arc::clone(&self.epoch.module);
+                    Ok(SwapReport {
+                        func_id: fid,
+                        func_name,
+                        generation: self.generation(),
+                        verify_time,
+                        reused_code: stats.rebuilt_funcs.is_empty(),
+                        compile_time,
+                        swap_time: swap_start.elapsed(),
+                        total_time: total_start.elapsed(),
+                    })
+                }
+                Err(err) => {
+                    self.host.module = Arc::clone(&self.epoch.module);
+                    Err(err)
+                }
+            }
+        } else {
+            self.swap_at_id_cloned(fid, candidate, total_start, verify_start)
+        }
+    }
+
+    fn swap_at_id_cloned(
+        &mut self,
+        fid: FuncId,
+        candidate: Function,
+        total_start: Instant,
+        verify_start: Instant,
+    ) -> Result<SwapReport, CraneliftError> {
+        // Verify only the changed function against the already-verified module baseline.
         let mut candidate_mod = (*self.epoch.module).clone();
         candidate_mod.functions[fid.index()] = candidate;
-        verify_module_with_mode(&mut candidate_mod, self.options.verify_mode)?;
+        let reused: Vec<FuncId> = (0..candidate_mod.functions.len())
+            .filter(|&i| i != fid.index())
+            .map(|i| FuncId(i as u32))
+            .collect();
+        verify_module_with_mode_reusing(&mut candidate_mod, self.options.verify_mode, &reused)?;
         let verify_time = verify_start.elapsed();
 
         let func_name = candidate_mod.functions[fid.index()].name.clone();
         let compile_start = Instant::now();
-        let (epoch, compiled) = self.stage_epoch(candidate_mod, &[fid])?;
+        let (epoch, stats) = self.stage_epoch(candidate_mod, &[fid], true)?;
         let compile_time = compile_start.elapsed();
         let swap_start = Instant::now();
         self.publish_epoch(epoch);
@@ -863,7 +1051,56 @@ impl LiveSession {
             func_name,
             generation: self.generation(),
             verify_time,
-            reused_code: compiled == 0,
+            reused_code: stats.rebuilt_funcs.is_empty(),
+            compile_time,
+            swap_time: swap_start.elapsed(),
+            total_time: total_start.elapsed(),
+        })
+    }
+
+    /// Explicitly invalidates cached code for `fid` and recompiles it into a fresh epoch.
+    pub fn recompile_function(&mut self, fid: FuncId) -> Result<SwapReport, CraneliftError> {
+        let total_start = Instant::now();
+        let func = self
+            .epoch
+            .module
+            .functions
+            .get(fid.index())
+            .ok_or_else(|| CraneliftError::FunctionNotFound(format!("{fid:?}")))?;
+        let func_name = func.name.clone();
+        if let Some(cache) = &self.content_cache {
+            let key_zero = crate::cache::function_content_hash(
+                &self.epoch.module,
+                fid,
+                self.options.opt_level,
+                self.options.verify_memory,
+                0,
+                None,
+            );
+            cache.invalidate(&key_zero);
+            let edit = crate::edit::Edit::new(func);
+            let key_edit = crate::cache::function_content_hash(
+                &self.epoch.module,
+                fid,
+                self.options.opt_level,
+                self.options.verify_memory,
+                edit.words.len(),
+                None,
+            );
+            cache.invalidate(&key_edit);
+        }
+        let candidate_mod = (*self.epoch.module).clone();
+        let compile_start = Instant::now();
+        let (epoch, _) = self.stage_epoch(candidate_mod, &[fid], false)?;
+        let compile_time = compile_start.elapsed();
+        let swap_start = Instant::now();
+        self.publish_epoch(epoch);
+        Ok(SwapReport {
+            func_id: fid,
+            func_name,
+            generation: self.generation(),
+            verify_time: Duration::ZERO,
+            reused_code: false,
             compile_time,
             swap_time: swap_start.elapsed(),
             total_time: total_start.elapsed(),
@@ -910,25 +1147,88 @@ impl LiveSession {
     /// Returns the number of changed functions, or None on host rollback.
     pub fn hot_swap_module(
         &mut self,
-        mut next: Module,
+        next: Module,
         commit_host: impl FnOnce() -> bool,
     ) -> Result<Option<usize>, CraneliftError> {
+        self.hot_swap_module_report(next, commit_host)
+            .map(|opt| opt.map(|report| report.changed_funcs.len()))
+    }
+
+    /// Transactional multi-function swap returning exact rebuilt, literal-reused,
+    /// and cache-hit function lists. Verifies only changed bodies against the
+    /// previously verified module snapshot.
+    pub fn hot_swap_module_report(
+        &mut self,
+        mut next: Module,
+        commit_host: impl FnOnce() -> bool,
+    ) -> Result<Option<ModuleSwapReport>, CraneliftError> {
+        let total_start = Instant::now();
+        let verify_start = Instant::now();
         if !self.can_swap_module(&next) {
             return Err(CraneliftError::Compile("incompatible live module layout".into()));
         }
-        verify_module_with_mode(&mut next, self.options.verify_mode)?;
-        let changed: Vec<_> = self.module().functions.iter().zip(&next.functions)
-            .filter_map(|(old, new)| (old != new).then_some(new.id))
-            .collect();
-        let (epoch, _) = self.stage_epoch(next, &changed)?;
+        let mut changed = Vec::new();
+        let mut reused = Vec::new();
+        for (old, new) in self.module().functions.iter().zip(&next.functions) {
+            if old != new {
+                changed.push(new.id);
+            } else {
+                reused.push(new.id);
+            }
+        }
+        verify_module_with_mode_reusing(&mut next, self.options.verify_mode, &reused)?;
+        let verify_time = verify_start.elapsed();
+        let compile_start = Instant::now();
+        let (epoch, stats) = self.stage_epoch(next, &changed, true)?;
+        let compile_time = compile_start.elapsed();
+        let swap_start = Instant::now();
         if !commit_host() {
             return Ok(None);
         }
         self.publish_epoch(epoch);
-        Ok(Some(changed.len()))
+        let swap_time = swap_start.elapsed();
+        Ok(Some(ModuleSwapReport {
+            generation: self.generation(),
+            changed_funcs: changed,
+            rebuilt_funcs: stats.rebuilt_funcs,
+            literal_reused_funcs: stats.literal_reused_funcs,
+            cache_hit_funcs: stats.cache_hit_funcs,
+            verify_time,
+            compile_time,
+            swap_time,
+            total_time: total_start.elapsed(),
+        }))
     }
 
-    fn stage_epoch(&mut self, next: Module, changed: &[FuncId]) -> Result<(CodeEpoch, usize), CraneliftError> {
+    fn stage_epoch(
+        &mut self,
+        next: Module,
+        changed: &[FuncId],
+        allow_cache: bool,
+    ) -> Result<(CodeEpoch, StageStats), CraneliftError> {
+        let (generation, dispatch, modules, owners, stats) =
+            self.stage_epoch_refs(&next, changed, allow_cache)?;
+        Ok((
+            CodeEpoch {
+                session_id: self.session_id,
+                generation,
+                verify_memory: self.options.verify_memory,
+                module: Arc::new(next),
+                dispatch,
+                modules,
+                slot_owners: owners,
+            },
+            stats,
+        ))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn stage_epoch_refs(
+        &mut self,
+        next: &Module,
+        changed: &[FuncId],
+        allow_cache: bool,
+    ) -> Result<(u64, DispatchTable, Vec<Arc<PinnedCodeGen>>, Vec<usize>, StageStats), CraneliftError> {
         let generation = self.generation() + 1;
         let count = next.functions.len();
         let mut dispatch = DispatchTable::new(count);
@@ -936,20 +1236,61 @@ impl LiveSession {
         let mut modules = Vec::new();
         let mut retained = vec![None; self.epoch.modules.len()];
         let mut pending = Vec::new();
-        let mut edits = changed.iter().copied().peekable();
+        let mut stats = StageStats::default();
+        let mut is_changed = vec![false; count];
+        for &id in changed {
+            if let Some(slot) = is_changed.get_mut(id.index()) {
+                *slot = true;
+            }
+        }
+        let cache_eligible =
+            allow_cache && next.extern_fns.is_empty() && self.content_cache.is_some();
 
         for func in &next.functions {
             let id = func.id;
             let previous = self.epoch.dispatch.edit(id);
-            if edits.next_if_eq(&id).is_some() {
+            if is_changed[id.index()] {
                 let edit = Arc::new(crate::edit::Edit::new(func));
-                if !previous.is_some_and(|old| edit.matches(old)) {
-                    pending.push((id, Arc::clone(&edit)));
+                if allow_cache && previous.is_some_and(|old| edit.matches(old)) {
+                    dispatch.bind(id, edit);
+                    stats.literal_reused_funcs.push(id);
+                } else {
+                    if cache_eligible {
+                        if let Some(cache) = &self.content_cache {
+                            let key = crate::cache::function_content_hash(
+                                next,
+                                id,
+                                self.options.opt_level,
+                                self.options.verify_memory,
+                                0,
+                                None,
+                            );
+                            if let Some(cached) = cache.get_if(&key, |entry| {
+                                crate::cache::apply_cached_types(&mut self.host, &entry.interned_types)
+                            }) {
+                                let idx = push_dedup_bundle(&mut modules, cached.pinned);
+                                owners.push(idx);
+                                dispatch.store(id, cached.code_ptr as *const u8);
+                                stats.cache_hit_funcs.push(id);
+                                continue;
+                            }
+                        }
+                    }
+                    let key = cache_eligible.then(|| {
+                        crate::cache::function_content_hash(
+                            next,
+                            id,
+                            self.options.opt_level,
+                            self.options.verify_memory,
+                            0,
+                            None,
+                        )
+                    });
+                    pending.push((id, Arc::clone(&edit), key));
                     owners.push(usize::MAX);
                     dispatch.bind(id, edit);
                     continue;
                 }
-                dispatch.bind(id, edit);
             } else if let Some(edit) = previous {
                 dispatch.bind(id, Arc::clone(edit));
             }
@@ -962,38 +1303,63 @@ impl LiveSession {
             dispatch.store(id, self.epoch.dispatch.load(id) as *const u8);
         }
 
-        let compiled = pending.len();
         if !pending.is_empty() {
             let mut owner = new_jit_module(self.isa.clone());
             let jit = owner.building();
             let mut literals = Vec::new();
             let imports = RuntimeImports::lazy();
-            let mut slots = Vec::with_capacity(compiled);
-            for (id, edit) in pending {
+            let mut slots = Vec::with_capacity(pending.len());
+            for (id, edit, key) in pending {
+                let mut used_types = Vec::new();
                 let body = crate::lower::compile_body(
-                    jit, &imports, &mut self.fb_ctx, &next, &edit.body,
-                    &mut |ty| self.host.intern_type(ty), &mut literals,
-                    edit.words.len(), self.options.verify_memory,
-                ).map_err(CraneliftError::Compile)?;
-                slots.push((id, body));
+                    jit,
+                    &imports,
+                    &mut self.fb_ctx,
+                    next,
+                    &edit.body,
+                    &mut |ty| {
+                        let tid = self.host.intern_type(ty);
+                        used_types.push((ty.clone(), tid));
+                        tid
+                    },
+                    &mut literals,
+                    edit.words.len(),
+                    self.options.verify_memory,
+                )
+                .map_err(CraneliftError::Compile)?;
+                stats.rebuilt_funcs.push(id);
+                slots.push((id, body, key, crate::cache::normalize_interned_types(used_types)));
             }
             jit.finalize_definitions()
                 .map_err(|e| CraneliftError::Compile(format!("finalize_definitions failed: {e}")))?;
-            for (id, body) in slots {
-                owners[id.index()] = modules.len();
-                dispatch.store(id, jit.get_finalized_function(body));
+            let finalized: Vec<_> = slots
+                .into_iter()
+                .map(|(id, body, key, interned)| {
+                    (id, jit.get_finalized_function(body), key, interned)
+                })
+                .collect();
+            let pinned = Arc::new(PinnedCodeGen::new(owner, generation, literals));
+            let bundle_idx = modules.len();
+            modules.push(Arc::clone(&pinned));
+            for (id, code_ptr, key, interned_types) in finalized {
+                owners[id.index()] = bundle_idx;
+                dispatch.store(id, code_ptr);
+                // Store non-edit entries only when `edit_words == 0` so content keys match direct callers.
+                if let (Some(key), Some(cache)) = (key, &self.content_cache) {
+                    if dispatch.edit(id).is_some_and(|e| e.words.is_empty()) {
+                        cache.insert(
+                            key,
+                            crate::cache::CachedCodeEntry {
+                                pinned: Arc::clone(&pinned),
+                                code_ptr: code_ptr as usize,
+                                interned_types,
+                            },
+                        );
+                    }
+                }
             }
-            modules.push(Arc::new(PinnedCodeGen::new(owner, generation, literals)));
         }
-        Ok((CodeEpoch {
-            session_id: self.session_id,
-            generation,
-            verify_memory: self.options.verify_memory,
-            module: Arc::new(next),
-            dispatch,
-            modules,
-            slot_owners: owners,
-        }, compiled))
+        Ok((generation, dispatch, modules, owners, stats))
     }
 
     fn publish_epoch(&mut self, epoch: CodeEpoch) {
@@ -1338,19 +1704,43 @@ fn invoke_on_host(
     decoded
 }
 
-fn verify_module_with_mode(module: &mut Module, mode: VerifyMode) -> Result<(), CraneliftError> {
+#[derive(Default)]
+struct StageStats {
+    rebuilt_funcs: Vec<FuncId>,
+    literal_reused_funcs: Vec<FuncId>,
+    cache_hit_funcs: Vec<FuncId>,
+}
+
+fn push_dedup_bundle(modules: &mut Vec<Arc<PinnedCodeGen>>, pinned: Arc<PinnedCodeGen>) -> usize {
+    if let Some(pos) = modules.iter().position(|m| Arc::ptr_eq(m, &pinned)) {
+        pos
+    } else {
+        modules.push(pinned);
+        modules.len() - 1
+    }
+}
+
+pub(crate) fn verify_module_with_mode_reusing(
+    module: &mut Module,
+    mode: VerifyMode,
+    reused: &[FuncId],
+) -> Result<(), CraneliftError> {
     match mode {
-        VerifyMode::Structural => slime_mir::verify_module(module).map_err(CraneliftError::Verify),
+        VerifyMode::Structural => {
+            slime_mir::verify::verify_module_reusing(module, reused).map_err(CraneliftError::Verify)
+        }
         VerifyMode::Full => {
-            slime_mir::verify_module(module).map_err(CraneliftError::Verify)?;
-            slime_mir::check_and_insert_drops(module).map_err(CraneliftError::Verify)?;
+            slime_mir::verify::verify_module_reusing(module, reused)
+                .map_err(CraneliftError::Verify)?;
+            slime_mir::ownership::check_and_insert_drops_reusing(module, reused)
+                .map_err(CraneliftError::Verify)?;
             slime_mir::check_no_alloc(module).map_err(CraneliftError::Verify)?;
             crate::gpu::verify_gpu(module)
         }
     }
 }
 
-fn build_host_isa(options: &JitOptions) -> Result<OwnedTargetIsa, CraneliftError> {
+pub(crate) fn build_host_isa(options: &JitOptions) -> Result<OwnedTargetIsa, CraneliftError> {
     let mut flag_builder = settings::builder();
     flag_builder
         .set("opt_level", options.opt_level)
@@ -1433,7 +1823,7 @@ fn new_jit_module_with_externs(
     Ok((new_jit_module(isa), Vec::new()))
 }
 
-fn new_jit_module(isa: OwnedTargetIsa) -> OwnedJitModule {
+pub(crate) fn new_jit_module(isa: OwnedTargetIsa) -> OwnedJitModule {
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     builder.symbol_lookup_fn(Box::new(|symbol| {
         JitHostState::symbol_table().iter().find(|(name, _)| *name == symbol).map(|(_, ptr)| *ptr)

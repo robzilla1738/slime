@@ -24,6 +24,7 @@
 //! | 15 | `fiber::TaskFiber` | Heap-pinned `Box<TaskFiber>` with `mmap`/`mprotect`/`munmap` 256 KiB guard-paged stack + `global_asm!` register swap (`aarch64`/`x86_64`); explicit `FiberHandle` on `JitHostState` (zero TLS) | Exclusively owned by one `TaskPool` entry at a time; never caches thread-locals across `yield_pending`; never holds mutex guards across swap; x86_64 enters with `rsp % 16 == 8`. | `conc.rs` (`run_tasks_on_pool`) | `Drop` calls `munmap`. | `chan_v007_wait_progress_and_non_scalar_payloads` |
 //! | 16 | `build_extern_c_thunks` | Compiles C-ABI Cranelift thunks invoking `dlsym`'d pointers for `slime-vm` `ExternCRegistry` | Caller guarantees `addr` matches `ext`'s C ABI signature and keeps backing `DynamicLib` alive for the closure lifetime; `Arc<OwnedJitModule>` pins RX pages until last closure drops. | `trampoline.rs` | `OwnedJitModule::drop` frees RX pages. | `ticket23_c_interop` |
 //! | 17 | `poll_descriptors` | POSIX poll | The slice is exclusively borrowed through the call. No pointer is retained. | `net_wait.rs` | Slice borrow ends on return | `ticket27_net_wait` |
+//! | 18 | `call_osr_entry` | Transmute finalized OSR entry pointer to `JitFn` and invoke | `code_addr` comes strictly from a finalized `PinnedCodeGen` owned by the caller for the call duration and compiled via `lower::compile_body_with_osr`; shares `invoke_code_addr` checks with `call_dispatch`. | `tiered.rs` | Same `u32` trap-code return as `call_dispatch` | `b04_dev_engine` |
 #![allow(unsafe_code)]
 
 #[cfg(unix)]
@@ -475,6 +476,30 @@ pub(crate) fn call_dispatch(
     if code_addr == 0 {
         return TrapCode::Panic as u32;
     }
+    invoke_code_addr(ctx_ptr, func_id, code_addr, args, ret_buf)
+}
+
+/// Invokes a finalized mid-loop OSR entry pointer compiled by `lower::compile_body_with_osr`.
+pub(crate) fn call_osr_entry(
+    ctx_ptr: *mut JitContext,
+    func_id: u32,
+    code_addr: usize,
+    raw_locals: &[u64],
+    ret_buf: &mut [u8],
+) -> u32 {
+    if ctx_ptr.is_null() || code_addr == 0 {
+        return TrapCode::Panic as u32;
+    }
+    invoke_code_addr(ctx_ptr, func_id, code_addr, raw_locals, ret_buf)
+}
+
+fn invoke_code_addr(
+    ctx_ptr: *mut JitContext,
+    func_id: u32,
+    code_addr: usize,
+    args: &[u64],
+    ret_buf: &mut [u8],
+) -> u32 {
     let args_ptr = if args.is_empty() {
         ptr::null()
     } else {
