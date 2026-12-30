@@ -57,6 +57,26 @@ fn disjoint_write_rejects_all_aliasing_and_non_index_patterns() {
             "pub fn f(mut out: Vec<File>, n: usize, f0: File) { par for i in 0usize..n { out[i] = f0 } }",
             "E0422",
         ),
+        (
+            "self_iter_and_write_same_vec",
+            "pub fn f(mut out: Vec<u64>) { par for i, v in out { out[i] = v + 1u64 } }",
+            "E0421",
+        ),
+        (
+            "aliased_iter_slice_and_write",
+            "pub fn f(mut out: Vec<u64>) { let r = out[..]\npar for i, v in r { out[i] = v + 1u64 } }",
+            "E0421",
+        ),
+        (
+            "self_iter_mut_param_slice",
+            "pub fn f(mut out: [u64]) { par for i, v in out { out[i] = v + 1u64 } }",
+            "E0421",
+        ),
+        (
+            "self_iter_mut_array",
+            "pub fn f() { let mut arr = [1i32; 8]\npar for i, v in arr { arr[i] = v + i.to_i32() } }",
+            "E0421",
+        ),
     ];
     for (name, src, expected_code) in bad_cases {
         let diags = support::check_diags(src, slime_check::Edition::V05, None, false);
@@ -141,6 +161,37 @@ pub fn run_disjoint_array_and_enum_seq() -> i32 {
     }
     42
 }
+
+enum Wrap { Val(i32) }
+
+pub fn run_disjoint_nested_expr_writes() -> i32 {
+    let mut a = [0i32; 16]
+    let mut b = [0i32; 16]
+    let mut c = [0i32; 8]
+    par for i in 0usize..16usize {
+        let v = i.to_i32() + 1
+        assert({ a[i] = v; true })
+        let _s = "{ { b[i] = v; v } }"
+    }
+    par for i in 0usize..8usize {
+        let v = i.to_i32() + 1
+        let _w: Wrap = .Val({ c[i] = v; v })
+    }
+    let mut sa = 0i32
+    let mut sb = 0i32
+    let mut sc = 0i32
+    for i in 0usize..16usize {
+        sa += a[i]
+        sb += b[i]
+    }
+    for i in 0usize..8usize {
+        sc += c[i]
+    }
+    if sa != 136 || sb != 136 || sc != 36 {
+        return 1
+    }
+    42
+}
 "#;
     support::run_4_backends_i32(
         "s07_par_disjoint",
@@ -148,6 +199,7 @@ pub fn run_disjoint_array_and_enum_seq() -> i32 {
         &[
             ("run_disjoint_vec_and_slice", 42),
             ("run_disjoint_array_and_enum_seq", 42),
+            ("run_disjoint_nested_expr_writes", 42),
         ],
         true,
     );

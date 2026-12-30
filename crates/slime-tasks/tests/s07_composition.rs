@@ -217,11 +217,19 @@ fn select_handles_ready_wait_rendezvous_close_cancel_and_timeout() {
     let c0: Arc<Chan<u64>> = Chan::new(2, "c0").expect("chan c0");
     let c1: Arc<Chan<u64>> = Chan::new(2, "c1").expect("chan c1");
 
-    // Deterministic tie-break: lowest index wins when both ready.
+    // Round-robin fairness: two consecutive calls with both ready serve both channels.
     assert!(matches!(c0.try_send_owned(10), SendOwnedResult::Ok));
     assert!(matches!(c1.try_send_owned(20), SendOwnedResult::Ok));
-    assert_eq!(select_recv(&[Arc::clone(&c0), Arc::clone(&c1)], None, None), SelectOutcome::Ready(0, 10));
-    assert_eq!(select_recv(&[Arc::clone(&c0), Arc::clone(&c1)], None, None), SelectOutcome::Ready(1, 20));
+    let first = select_recv(&[Arc::clone(&c0), Arc::clone(&c1)], None, None);
+    let second = select_recv(&[Arc::clone(&c0), Arc::clone(&c1)], None, None);
+    assert!(
+        matches!(
+            (first, second),
+            (SelectOutcome::Ready(0, 10), SelectOutcome::Ready(1, 20))
+                | (SelectOutcome::Ready(1, 20), SelectOutcome::Ready(0, 10))
+        ),
+        "expected both channels served fairly"
+    );
 
     // Closed channel is skipped while sibling stays open.
     c0.close(None);
@@ -436,4 +444,158 @@ fn par_for_disjoint_and_par_map_match_serial() {
     data.clear();
     par_for_disjoint(4, &mut data, 0, |_, _| panic!("must not run"));
     assert!(par_map(4, &data, 0, |_, &x| x).is_empty());
+}
+
+#[test]
+fn round2_regressions_parallel_auto_deadlines_cancel_drops_and_fair_select() {
+    // 1. `par_map(0, &items, 0, f)` auto-detects hw threads instead of clamping 0 -> 1.
+    let avail = std::thread::available_parallelism().map_or(1, usize::from);
+    if avail >= 2 {
+        let items: Vec<u64> = (0..4096u64).collect();
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let out = par_map(0, &items, 0, |_, &v| {
+            let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+            peak.fetch_max(cur, Ordering::AcqRel);
+            let mut x = v;
+            for _ in 0..256 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            }
+            active.fetch_sub(1, Ordering::AcqRel);
+            x
+        });
+        assert_eq!(out.len(), items.len());
+        assert!(peak.load(Ordering::Acquire) >= 2, "par_map(0,..,0,..) ran single-threaded (peak={})", peak.load(Ordering::Acquire));
+    }
+
+    // 2. `run_with_deadline` cancels descendants immediately and preserves body error over timeout.
+    let pool = TaskPool::new(ScheduleMode::WorkStealing { threads: 4 }, None);
+    let root = pool.scope();
+    let cleaned = Arc::new(AtomicBool::new(false));
+    let cl = Arc::clone(&cleaned);
+    let start = Instant::now();
+    let res = run_with_deadline(&root, monotonic_now_ns() + 5_000_000_000, move |sc| {
+        sc.spawn(
+            0,
+            move |f| f.register_on_cancel(1, "child", Box::new(move |_| cl.store(true, Ordering::Release))),
+            Box::new(|f| if f.cancelled { TaskPoll::Cancelled } else { TaskPoll::Pending }),
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        Err::<(), _>(TaskError::InvalidConfig("body failed"))
+    });
+    assert!(start.elapsed() < Duration::from_secs(2), "run_with_deadline waited for deadline");
+    assert_eq!(res, Err(TaskError::InvalidConfig("body failed")));
+    assert!(cleaned.load(Ordering::Acquire));
+    assert_eq!(pool.stats().live, 0);
+
+    // 3. `spawn_producer` and `pipe_stage` drop parked payloads on cancel while channels remain alive.
+    struct DropCounter {
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    let prod_produced = Arc::new(AtomicUsize::new(0));
+    let prod_dropped = Arc::new(AtomicUsize::new(0));
+    let out_live = Chan::with_runtime(1, "out_live", pool.wake_callback(), Some(pool.ctx().wait_graph()), None).expect("out_live");
+    let mut ps = pool.scope();
+    let pp = Arc::clone(&prod_produced);
+    let pd = Arc::clone(&prod_dropped);
+    spawn_producer(&ps, Arc::clone(&out_live), move |_| {
+        let idx = pp.fetch_add(1, Ordering::AcqRel);
+        if idx < 2 { Some(DropCounter { drops: Arc::clone(&pd) }) } else { None }
+    });
+    let dl = Instant::now() + Duration::from_secs(2);
+    while prod_produced.load(Ordering::Acquire) < 2 && Instant::now() < dl {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(15));
+    ps.cancel_all();
+    let _ = ps.join_all();
+    while let RecvState::Item(_) = out_live.recv_state() {}
+    assert_eq!(prod_produced.load(Ordering::Acquire), prod_dropped.load(Ordering::Acquire), "spawn_producer leaked parked item");
+
+    let in_pipe = Chan::with_runtime(2, "in_pipe", pool.wake_callback(), Some(pool.ctx().wait_graph()), None).expect("in_pipe");
+    let out_pipe = Chan::with_runtime(1, "out_pipe", pool.wake_callback(), Some(pool.ctx().wait_graph()), None).expect("out_pipe");
+    let st_tx = Arc::new(AtomicUsize::new(0));
+    let st_drop = Arc::new(AtomicUsize::new(0));
+    assert!(matches!(in_pipe.try_send_owned(1u64), SendOwnedResult::Ok));
+    assert!(matches!(in_pipe.try_send_owned(2u64), SendOwnedResult::Ok));
+    let mut pss = pool.scope();
+    let tx_c = Arc::clone(&st_tx);
+    let dr_c = Arc::clone(&st_drop);
+    pipe_stage(&pss, Arc::clone(&in_pipe), Arc::clone(&out_pipe), move |_| {
+        tx_c.fetch_add(1, Ordering::AcqRel);
+        Ok(DropCounter { drops: Arc::clone(&dr_c) })
+    });
+    let dl = Instant::now() + Duration::from_secs(2);
+    while st_tx.load(Ordering::Acquire) < 2 && Instant::now() < dl {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(15));
+    pss.cancel_all();
+    let _ = pss.join_all();
+    while let RecvState::Item(_) = out_pipe.recv_state() {}
+    assert_eq!(st_tx.load(Ordering::Acquire), st_drop.load(Ordering::Acquire), "pipe_stage leaked parked output item");
+
+    let rdv_in: Arc<Chan<DropCounter>> = Chan::rendezvous_with_runtime("rdv_in", pool.wake_callback(), Some(pool.ctx().wait_graph()), None, None);
+    let rdv_out: Arc<Chan<DropCounter>> = Chan::with_runtime(1, "rdv_out", pool.wake_callback(), Some(pool.ctx().wait_graph()), None).expect("rdv_out");
+    let rdv_drop = Arc::new(AtomicUsize::new(0));
+    let mut rs = pool.scope();
+    pipe_stage(&rs, Arc::clone(&rdv_in), Arc::clone(&rdv_out), Ok);
+    std::thread::sleep(Duration::from_millis(10));
+    let _ = rdv_in.poll_send_wait(TaskId(999_001), DropCounter { drops: Arc::clone(&rdv_drop) }, None, 0, false);
+    rs.cancel_all();
+    let _ = rs.join_all();
+    drop(rdv_in.cancel_send_waiter(TaskId(999_001)));
+    drop(rdv_in.take_send_wait_outcome(TaskId(999_001)));
+    while let RecvState::Item(_) = rdv_out.recv_state() {}
+    assert_eq!(rdv_drop.load(Ordering::Acquire), 1, "pipe_stage leaked rendezvous input item");
+
+    // 4. `par_map_scoped` stops spawning/running remaining items on `Err(TaskError::Cancelled)`.
+    let ran = Arc::new(AtomicUsize::new(0));
+    let ran_c = Arc::clone(&ran);
+    let map_res = par_map_scoped(&root, 1, Some(monotonic_now_ns() + 2_000_000_000), (0..20usize).collect(), move |idx, _, _| {
+        ran_c.fetch_add(1, Ordering::AcqRel);
+        if idx == 0 { Err(TaskError::Cancelled) } else { Ok(idx) }
+    });
+    assert_eq!(map_res, Err(TaskError::Cancelled));
+    assert!(ran.load(Ordering::Acquire) < 20, "par_map_scoped ran all 20 items after Cancelled");
+
+    // 5. `select_recv` and `SelectSet::wait` serve both ready channels fairly (no starvation).
+    let fc0: Arc<Chan<u64>> = Chan::new(128, "fc0").expect("fc0");
+    let fc1: Arc<Chan<u64>> = Chan::new(128, "fc1").expect("fc1");
+    for i in 0..100u64 {
+        assert!(matches!(fc0.try_send_owned(i), SendOwnedResult::Ok));
+        assert!(matches!(fc1.try_send_owned(i), SendOwnedResult::Ok));
+    }
+    let (mut h0, mut h1) = (0usize, 0usize);
+    for _ in 0..100 {
+        match select_recv(&[Arc::clone(&fc0), Arc::clone(&fc1)], None, None) {
+            SelectOutcome::Ready(0, _) => h0 += 1,
+            SelectOutcome::Ready(1, _) => h1 += 1,
+            other => panic!("unexpected select outcome: {other:?}"),
+        }
+    }
+    assert!(h0 > 0 && h1 > 0, "select_recv starved a ready channel: h0={h0} h1={h1}");
+
+    let sc0: Arc<Chan<u64>> = Chan::new(64, "sc0").expect("sc0");
+    let sc1: Arc<Chan<u64>> = Chan::new(64, "sc1").expect("sc1");
+    for i in 0..50u64 {
+        assert!(matches!(sc0.try_send_owned(i), SendOwnedResult::Ok));
+        assert!(matches!(sc1.try_send_owned(i), SendOwnedResult::Ok));
+    }
+    let (mut s0, mut s1) = (0usize, 0usize);
+    for _ in 0..50 {
+        match SelectSet::new().on_recv(&sc0, |_| {}).on_recv(&sc1, |_| {}).wait(None, None) {
+            SelectResult::Ready(0) => s0 += 1,
+            SelectResult::Ready(1) => s1 += 1,
+            other => panic!("unexpected SelectSet outcome: {other:?}"),
+        }
+    }
+    assert!(s0 > 0 && s1 > 0, "SelectSet starved a ready channel: s0={s0} s1={s1}");
+    drop(root);
+    assert_eq!(pool.stats().live, 0);
 }

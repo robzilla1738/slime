@@ -831,10 +831,36 @@ impl Checker<'_> {
         }
         let mut free = Vec::new();
         collect_expr_free_locals(&body_expr, &bound, &mut free);
+        let mut iter_free = Vec::new();
+        if !is_range {
+            collect_expr_free_locals(iter, &HashSet::new(), &mut iter_free);
+        }
         let write_ids: HashSet<LocalId> = disjoint_writes.iter().map(|(id, _)| *id).collect();
-        // Reject any aliasing between a disjoint write target and any other captured local.
+        let report_alias = |diags: &mut Vec<Diagnostic>, hir: &HirModule, w_id: LocalId, w_sp: Span, o_id: LocalId| {
+            let wname = hir.local(w_id).map_or("?", |l| l.name.as_str());
+            let oname = hir.local(o_id).map_or("?", |l| l.name.as_str());
+            diags.push(
+                Diagnostic::error(format!(
+                    "`par for` disjoint write to `{wname}` may alias `{oname}`"
+                ))
+                .with_code("E0421")
+                .with_primary(w_sp, "prove written and captured buffers do not overlap"),
+            );
+        };
+        // Reject any aliasing between a disjoint write target and any other captured local
+        // or (for sequence loops) the iterated source itself.
         for &(w_id, w_sp) in &disjoint_writes {
             let w_sources = self.borrowed_views.get(&w_id).map(|i| i.sources.as_slice()).unwrap_or(&[]);
+            for &(o_id, _) in &iter_free {
+                let o_sources = self.borrowed_views.get(&o_id).map(|i| i.sources.as_slice()).unwrap_or(&[]);
+                let aliases = o_id == w_id
+                    || w_sources.iter().any(|s| s.root == o_id)
+                    || o_sources.iter().any(|s| s.root == w_id)
+                    || w_sources.iter().any(|ws| o_sources.iter().any(|os| ws.overlaps(os)));
+                if aliases {
+                    report_alias(&mut self.diagnostics, self.hir, w_id, w_sp, o_id);
+                }
+            }
             for &(o_id, _) in &free {
                 if o_id == w_id {
                     continue;
@@ -844,15 +870,7 @@ impl Checker<'_> {
                     || o_sources.iter().any(|s| s.root == w_id)
                     || w_sources.iter().any(|ws| o_sources.iter().any(|os| ws.overlaps(os)));
                 if aliases {
-                    let wname = self.hir.local(w_id).map_or("?", |l| l.name.as_str());
-                    let oname = self.hir.local(o_id).map_or("?", |l| l.name.as_str());
-                    self.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "`par for` disjoint write to `{wname}` may alias `{oname}`"
-                        ))
-                        .with_code("E0421")
-                        .with_primary(w_sp, "prove written and captured buffers do not overlap"),
-                    );
+                    report_alias(&mut self.diagnostics, self.hir, w_id, w_sp, o_id);
                 }
             }
         }

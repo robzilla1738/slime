@@ -206,8 +206,12 @@ where
     } else {
         len.div_ceil(PAR_TARGET_CHUNKS).max(1)
     };
-    let n_leaves = if leaf_size > 0 { leaf_count(len, leaf) } else { len.min(threads.clamp(1, MAX_PAR_WORKERS)) };
-    let workers = effective_worker_count(threads, n_leaves);
+    let n_leaves = leaf_count(len, leaf);
+    let workers = if leaf_size > 0 {
+        effective_worker_count(threads, n_leaves)
+    } else {
+        effective_worker_count(threads, len)
+    };
     if workers == 1 {
         return items.iter().enumerate().map(|(i, x)| f(i, x)).collect();
     }

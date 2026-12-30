@@ -635,6 +635,44 @@ fn collect_disjoint_write_targets_expr(expr: &HirExpr, out: &mut Vec<HirLocal>) 
                 collect_disjoint_write_targets_expr(r, out);
             }
         }
-        _ => {}
+        HirExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_disjoint_write_targets_expr(s, out);
+            }
+            if let Some(e) = end {
+                collect_disjoint_write_targets_expr(e, out);
+            }
+        }
+        HirExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                collect_disjoint_write_targets_expr(k, out);
+                collect_disjoint_write_targets_expr(v, out);
+            }
+        }
+        HirExprKind::Assert { cond, message } => {
+            collect_disjoint_write_targets_expr(cond, out);
+            if let Some(m) = message {
+                collect_disjoint_write_targets_expr(m, out);
+            }
+        }
+        HirExprKind::FormatString { parts } => {
+            for p in parts {
+                if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
+                    collect_disjoint_write_targets_expr(inner, out);
+                }
+            }
+        }
+        HirExprKind::EnumShorthand { args: Some(args), .. } => {
+            for a in args {
+                collect_disjoint_write_targets_expr(&a.value, out);
+            }
+        }
+        HirExprKind::Literal(_)
+        | HirExprKind::Path { .. }
+        | HirExprKind::EnumShorthand { args: None, .. }
+        | HirExprKind::Break { value: None, .. }
+        | HirExprKind::Continue { .. }
+        | HirExprKind::Return(None)
+        | HirExprKind::Error => {}
     }
 }

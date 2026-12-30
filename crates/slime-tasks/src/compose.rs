@@ -10,7 +10,7 @@
 //! - backpressured pipelines ([`spawn_producer`], [`pipe_stage`], [`drain_sink`]),
 //! - structured single-owner actors ([`ActorHandle`], [`spawn_actor`]).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::frame::{TaskError, TaskFrame, TaskId, TaskPoll, TaskPriority};
@@ -20,6 +20,7 @@ use crate::sync::{
 };
 
 static NEXT_SELECT_TOKEN: AtomicU64 = AtomicU64::new(1);
+static NEXT_SELECT_START: AtomicUsize = AtomicUsize::new(0);
 
 /// Typed result slot returned by [`spawn_result`] for a task confined to a [`TaskScope`].
 pub struct ScopedHandle<T> {
@@ -313,7 +314,7 @@ impl<T: Send + 'static> Drop for SelectGuard<'_, T> {
 /// Wait without busy-polling until any channel in `chans` yields an item,
 /// all channels close, `cancel` is set, or `deadline_ns` expires.
 ///
-/// Ties are broken deterministically in ascending channel-index order.
+/// Ties are rotated across calls in deterministic round-robin order so no ready channel starves.
 pub fn select_recv<T: Send + 'static>(
     chans: &[Arc<Chan<T>>],
     deadline_ns: Option<u64>,
@@ -323,6 +324,7 @@ pub fn select_recv<T: Send + 'static>(
         return SelectOutcome::AllClosed;
     }
     let token = NEXT_SELECT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let start = NEXT_SELECT_START.fetch_add(1, Ordering::Relaxed) % chans.len();
     let notify = SelectNotify::new();
     for ch in chans {
         ch.attach_select_waiter(token, Arc::clone(&notify));
@@ -332,8 +334,9 @@ pub fn select_recv<T: Send + 'static>(
     loop {
         let seen = notify.version();
         let mut open = 0usize;
-        for (idx, ch) in chans.iter().enumerate() {
-            match ch.recv_state() {
+        for off in 0..chans.len() {
+            let idx = (start + off) % chans.len();
+            match chans[idx].recv_state() {
                 RecvState::Item(v) => return SelectOutcome::Ready(idx, v),
                 RecvState::Empty => open += 1,
                 RecvState::Closed => {}
@@ -350,8 +353,9 @@ pub fn select_recv<T: Send + 'static>(
         }
         if notify.wait_since(seen, deadline_ns) {
             // Re-probe once on timeout so an item arriving right at the deadline is not missed.
-            for (idx, ch) in chans.iter().enumerate() {
-                if let RecvState::Item(v) = ch.recv_state() {
+            for off in 0..chans.len() {
+                let idx = (start + off) % chans.len();
+                if let RecvState::Item(v) = chans[idx].recv_state() {
                     return SelectOutcome::Ready(idx, v);
                 }
             }
@@ -430,6 +434,7 @@ impl<'a> SelectSet<'a> {
             return SelectResult::AllClosed;
         }
         let token = NEXT_SELECT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let start = NEXT_SELECT_START.fetch_add(1, Ordering::Relaxed) % self.arms.len();
         let notify = SelectNotify::new();
         let mut detachers = Vec::with_capacity(self.arms.len());
         let mut probes = Vec::with_capacity(self.arms.len());
@@ -454,8 +459,9 @@ impl<'a> SelectSet<'a> {
         loop {
             let seen = notify.version();
             let mut open = 0usize;
-            for (idx, probe) in probes.iter_mut().enumerate() {
-                match probe() {
+            for off in 0..probes.len() {
+                let idx = (start + off) % probes.len();
+                match (probes[idx])() {
                     SelectProbe::Ready => return SelectResult::Ready(idx),
                     SelectProbe::Empty => open += 1,
                     SelectProbe::Closed => {}
@@ -471,8 +477,9 @@ impl<'a> SelectSet<'a> {
                 return SelectResult::TimedOut;
             }
             if notify.wait_since(seen, deadline_ns) {
-                for (idx, probe) in probes.iter_mut().enumerate() {
-                    if matches!(probe(), SelectProbe::Ready) {
+                for off in 0..probes.len() {
+                    let idx = (start + off) % probes.len();
+                    if matches!((probes[idx])(), SelectProbe::Ready) {
                         return SelectResult::Ready(idx);
                     }
                 }
@@ -491,10 +498,14 @@ pub fn run_with_deadline<R>(
     let mut scope = parent.child_scope();
     scope.set_deadline(deadline_ns);
     let body_res = body(&mut scope);
+    if body_res.is_err() {
+        scope.cancel_all();
+    }
     let join_res = scope.join_all();
     match (body_res, join_res) {
+        (_, Err(err @ TaskError::Trapped(_))) => Err(err),
+        (Err(err), _) => Err(err),
         (_, Err(err)) => Err(err),
-        (Err(err), Ok(())) => Err(err),
         (Ok(val), Ok(())) => Ok(val),
     }
 }
@@ -607,6 +618,7 @@ where
                         TaskPoll::Completed
                     }
                     Err(TaskError::Cancelled) => {
+                        cancel_all();
                         release(&rel_done, &gate_done);
                         TaskPoll::Cancelled
                     }
@@ -659,7 +671,11 @@ where
             frame.register_on_cancel(
                 u32::MAX,
                 "producer_close",
-                Box::new(move |f| out_cancel.close(Some(f.id))),
+                Box::new(move |f| {
+                    drop(out_cancel.cancel_send_waiter(f.id));
+                    drop(out_cancel.take_send_wait_outcome(f.id));
+                    out_cancel.close(Some(f.id));
+                }),
             );
         },
         Box::new(move |frame| loop {
@@ -743,7 +759,10 @@ where
                 u32::MAX,
                 "pipe_stage",
                 Box::new(move |f| {
+                    drop(out_cancel.cancel_send_waiter(f.id));
+                    drop(out_cancel.take_send_wait_outcome(f.id));
                     out_cancel.close(Some(f.id));
+                    drop(in_cancel.cancel_recv_waiter(f.id));
                     in_cancel.close(Some(f.id));
                 }),
             );
@@ -918,6 +937,7 @@ where
                 u32::MAX,
                 "actor_stop",
                 Box::new(move |f| {
+                    drop(mb_cancel.cancel_recv_waiter(f.id));
                     mb_cancel.close(Some(f.id));
                     if let (Some(s), Some(c)) = (
                         st_cancel.lock().unwrap_or_else(|e| e.into_inner()).take(),
