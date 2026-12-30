@@ -139,6 +139,23 @@ cargo clippy --locked --offline -p slime-replay -p slime-cli --no-deps --all-tar
 rm -rf target .slime                                                                 # CLEANED_MAC_SLOT21
 ```
 
+## Round 3 Defect Fixes & Mac Slot #26 Verification (`#1501`, `#1509`)
+
+- **`crates/slime-replay/src/observability.rs`**: added `scrub_credential_tokens` inside `sanitize_string` to scrub `sk_live_`/`sk_test_`/`rk_live_`/`rk_test_`/`gh[pousr]_`/`xox[bpar]-`/`AKIA`/`ASIA` and `Bearer`/`Basic` anywhere inside identifiers, paths, or messages.
+- **`crates/slime-replay/src/profiler.rs`**: expanded `verify_change` `sibling_checks` across all 15 metrics (`time`, `calls`, `alloc_count`, `bytes_allocated`, `retained_bytes`, `cache_stall`, `lock_wait`, `gpu_{memory,compute,texture,transfer}`, `storage_io`, `queue_wait`, `serialization`, `retry_wait`) where `sibling_cause != expected`; added single-event `duration_ms` wall fallback (`max_single_dur`).
+- **`tools/dist/service_bundle.py`**: added contiguous `rb"\b\d{13,19}\b"` PAN pattern and `sk_test_`/`gh[pousr]_`/`xox[bpar]-`.
+- **`crates/slime-replay/tests/y05_observability_and_profiler.rs`**: added direct regressions for embedded credential ID/path scrubbing, single-event `total_wall_ns`, and `RetentionLeak` fix with `alloc_count`/`bytes_allocated` regressions.
+
+Verified results:
+```sh
+python3 -m unittest -v tools/dist/test_y05_ops.py                                    # 9/9 pass (1.775 s)
+git diff --check                                                                     # clean
+# Mac Slot #26 (rustc 1.100.1, CARGO_BUILD_JOBS=2 nice -n 10):
+cargo test --locked --offline -p slime-replay --test y05_observability_and_profiler  # 4/4 pass (0.03s)
+cargo clippy --locked --offline -p slime-replay --no-deps --all-targets -- -D warnings -A clippy::manual_is_multiple_of  # 0 warnings, 0 errors (9.60s)
+rm -rf target .slime                                                                 # CLEANED_MAC_SLOT26
+```
+
 ## Open Items & Honest Disclosures
 
 - **Live native `<1%` recording overhead (Raised Bar #1):** offline derivation from recordings adds `0.00%` runtime overhead, but quiet-host paired `<1%` live native recording overhead across workloads remains open (inherited from `T02`: shared VM jitter, `SLMRNG01` ring sizing, and explicit `--record` opt-in). Also note the JS proof harness in `apps/order_service/ops/topology.mjs` shows `+18.20%` median on 15 us/req lookups and `+10.08%` median on local APFS SQLite writes (`-27.28%..+33.73%` spread).

@@ -401,4 +401,47 @@ fn observability_round2_traceparent_pii_isolation_and_error_tokens() {
     assert_eq!(pt.storage_io_ns, 0);
     let run_entry = pt.time.iter().find(|t| t.name == "sandbox.run").expect("sandbox.run");
     assert_eq!(run_entry.exclusive_ns, 50_000_000);
+
+    // Embedded credential tokens inside identifiers/paths must be scrubbed everywhere.
+    let emb_secret = "sk_live_ADV_IDENT_SECRET_88888";
+    let mut emb_arch = RequestArchive::new(RequestHeader::default());
+    emb_arch.events = vec![ev(
+        1,
+        RunEventKind::RequestStart,
+        &format!("req-{emb_secret}"),
+        1_000_000,
+        Json::obj([
+            ("op", Json::s(format!("op/{emb_secret}"))),
+            ("tenant_id", Json::s("alpha")),
+            ("duration_ms", Json::Uint(250)),
+        ]),
+    )];
+    let emb_tel = derive_telemetry(&emb_arch, &ObservabilityConfig::default());
+    assert!(verify_telemetry_isolation(&emb_tel, &[], &[emb_secret.to_owned()]).ok);
+
+    // Single-event archive with duration_ms must populate total_wall_ns.
+    let single_pt = ProfileTrace::from_request_archive(&emb_arch, "single");
+    assert_eq!(single_pt.total_wall_ns, 250_000_000);
+
+    // Fixing RetentionLeak by blowing up alloc_count/bytes_allocated MUST report regressed.
+    let leak_before = profile_report(&ProfileTrace {
+        workload: "leak".into(),
+        source: "trace".into(),
+        total_wall_ns: 30_000_000,
+        request_count: 100,
+        alloc: vec![AllocEntry { site: "s".into(), alloc_count: 100, bytes_allocated: 16_000_000, bytes_freed: 1_000_000, peak_live_bytes: 15_000_000 }],
+        ..Default::default()
+    });
+    let leak_after = profile_report(&ProfileTrace {
+        workload: "leak_fixed_badly".into(),
+        source: "trace".into(),
+        total_wall_ns: 30_000_000,
+        request_count: 100,
+        alloc: vec![AllocEntry { site: "s".into(), alloc_count: 100_000, bytes_allocated: 160_000_000, bytes_freed: 159_900_000, peak_live_bytes: 500_000 }],
+        ..Default::default()
+    });
+    let leak_ver = verify_change(&leak_before, &leak_after, CauseKind::RetentionLeak);
+    assert_eq!(leak_ver.verdict, "regressed");
+    assert!(leak_ver.regressed_views.iter().any(|v| v == "alloc_count"));
+    assert!(leak_ver.regressed_views.iter().any(|v| v == "bytes_allocated"));
 }

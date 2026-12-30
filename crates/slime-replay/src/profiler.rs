@@ -488,6 +488,7 @@ impl ProfileTrace {
 
         let mut min_ns = u64::MAX;
         let mut max_ns = 0u64;
+        let mut max_single_dur = 0u64;
 
         // Track next event timestamp per (task_id, request_id) so interleaved requests keep exact durations.
         let mut next_ts_by_key: Vec<Option<u64>> = vec![None; archive.events.len()];
@@ -524,6 +525,7 @@ impl ProfileTrace {
                     (ns >= start).then_some(ns - start)
                 })
                 .unwrap_or(0);
+            max_single_dur = max_single_dur.max(dur_ns);
             let name = ev
                 .payload
                 .get("op")
@@ -608,10 +610,11 @@ impl ProfileTrace {
             }
         }
 
-        let total_wall_ns = if min_ns != u64::MAX && max_ns >= min_ns {
-            max_ns - min_ns
+        let total_wall_ns = if min_ns != u64::MAX {
+            let ts_span = max_ns.saturating_sub(min_ns);
+            if ts_span >= max_single_dur { ts_span } else { max_single_dur }
         } else {
-            time_map.values().map(|e| e.exclusive_ns).sum()
+            time_map.values().map(|e| e.exclusive_ns).sum::<u64>().max(max_single_dur)
         };
 
         Self {
@@ -914,25 +917,22 @@ pub fn verify_change(
     let wall_delta_pct = ((after.total_wall_ns as f64 - before.total_wall_ns as f64) / wall_b) * 100.0;
 
     let mut regressed_views = Vec::new();
-    let check_views = [
-        ("time", before.trace.time.iter().map(|x| x.exclusive_ns).sum::<u64>(), after.trace.time.iter().map(|x| x.exclusive_ns).sum::<u64>()),
-        ("alloc", before.trace.alloc.iter().map(|x| x.bytes_allocated).sum::<u64>(), after.trace.alloc.iter().map(|x| x.bytes_allocated).sum::<u64>()),
-        ("cache", before.trace.cache.iter().map(|x| x.stall_ns).sum::<u64>(), after.trace.cache.iter().map(|x| x.stall_ns).sum::<u64>()),
-        ("lock", before.trace.locks.iter().map(|x| x.wait_ns).sum::<u64>(), after.trace.locks.iter().map(|x| x.wait_ns).sum::<u64>()),
-        ("gpu", before.trace.gpu.iter().map(GpuEntry::total_ns).sum::<u64>(), after.trace.gpu.iter().map(GpuEntry::total_ns).sum::<u64>()),
-    ];
-    for (view, bv, av) in check_views {
-        if view != expected.view_name() && bv > 0 && av as f64 > bv as f64 * 1.10 {
-            regressed_views.push(view.to_owned());
-        }
-    }
-    // Detect same-view sibling regressions (e.g., fixing one time/alloc metric while spiking another).
     let sibling_checks = [
+        ("time", CauseKind::CpuHotspot, before.trace.time.iter().map(|x| x.exclusive_ns).sum::<u64>(), after.trace.time.iter().map(|x| x.exclusive_ns).sum::<u64>()),
+        ("calls", CauseKind::RedundantEffectCall, before.trace.time.iter().map(|x| x.calls).sum::<u64>(), after.trace.time.iter().map(|x| x.calls).sum::<u64>()),
+        ("alloc_count", CauseKind::ExcessiveAllocation, before.trace.alloc.iter().map(|x| x.alloc_count).sum::<u64>(), after.trace.alloc.iter().map(|x| x.alloc_count).sum::<u64>()),
+        ("bytes_allocated", CauseKind::ExcessiveAllocation, before.trace.alloc.iter().map(|x| x.bytes_allocated).sum::<u64>(), after.trace.alloc.iter().map(|x| x.bytes_allocated).sum::<u64>()),
+        ("retained_bytes", CauseKind::RetentionLeak, before.trace.alloc.iter().map(AllocEntry::retained_bytes).sum::<u64>(), after.trace.alloc.iter().map(AllocEntry::retained_bytes).sum::<u64>()),
+        ("cache_stall", CauseKind::CacheThrashing, before.trace.cache.iter().map(|x| x.stall_ns).sum::<u64>(), after.trace.cache.iter().map(|x| x.stall_ns).sum::<u64>()),
+        ("lock_wait", CauseKind::LockContention, before.trace.locks.iter().map(|x| x.wait_ns).sum::<u64>(), after.trace.locks.iter().map(|x| x.wait_ns).sum::<u64>()),
+        ("gpu_memory", CauseKind::GpuMemoryBound, before.trace.gpu.iter().map(|x| x.memory_ns).sum::<u64>(), after.trace.gpu.iter().map(|x| x.memory_ns).sum::<u64>()),
+        ("gpu_compute", CauseKind::GpuComputeBound, before.trace.gpu.iter().map(|x| x.compute_ns).sum::<u64>(), after.trace.gpu.iter().map(|x| x.compute_ns).sum::<u64>()),
+        ("gpu_texture", CauseKind::GpuTextureBound, before.trace.gpu.iter().map(|x| x.texture_ns).sum::<u64>(), after.trace.gpu.iter().map(|x| x.texture_ns).sum::<u64>()),
+        ("gpu_transfer", CauseKind::GpuTransferBound, before.trace.gpu.iter().map(|x| x.transfer_ns).sum::<u64>(), after.trace.gpu.iter().map(|x| x.transfer_ns).sum::<u64>()),
         ("storage_io", CauseKind::SlowStorageIo, before.trace.storage_io_ns, after.trace.storage_io_ns),
         ("queue_wait", CauseKind::QueueSaturation, before.trace.queue_wait_ns, after.trace.queue_wait_ns),
         ("serialization", CauseKind::SerializationOverhead, before.trace.serialization_ns, after.trace.serialization_ns),
         ("retry_wait", CauseKind::UnboundedRetry, before.trace.retry_wait_ns, after.trace.retry_wait_ns),
-        ("retained_bytes", CauseKind::RetentionLeak, before.trace.alloc.iter().map(AllocEntry::retained_bytes).sum(), after.trace.alloc.iter().map(AllocEntry::retained_bytes).sum()),
     ];
     for (label, sibling_cause, bv, av) in sibling_checks {
         if sibling_cause != expected && bv > 0 && av as f64 > bv as f64 * 1.10 {

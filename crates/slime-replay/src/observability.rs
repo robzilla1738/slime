@@ -351,7 +351,73 @@ fn is_sensitive_attr_key(key: &str) -> bool {
     .any(|needle| low.contains(needle))
 }
 
+fn scrub_credential_tokens(input: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "sk_live_", "sk_test_", "rk_live_", "rk_test_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+        "xoxb-", "xoxp-", "xoxa-", "xoxr-", "AKIA", "ASIA",
+    ];
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &input[i..];
+        let mut matched = false;
+        for scheme in ["Bearer ", "bearer ", "BEARER ", "Basic ", "basic ", "BASIC "] {
+            if rest.starts_with(scheme) {
+                let mut end = i + scheme.len();
+                while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+                    end += 1;
+                }
+                let tok_start = end;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || matches!(bytes[end], b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-'))
+                {
+                    end += 1;
+                }
+                if end > tok_start {
+                    out.push_str(&input[i..tok_start]);
+                    out.push_str(REDACTED_MARKER);
+                    i = end;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if matched {
+            continue;
+        }
+        for prefix in PREFIXES {
+            if rest.starts_with(prefix) {
+                let mut end = i + prefix.len();
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-'))
+                {
+                    end += 1;
+                }
+                if end > i + prefix.len() {
+                    out.push_str(REDACTED_MARKER);
+                    i = end;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if matched {
+            continue;
+        }
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 fn scrub_ssn_pan_email(input: &str) -> String {
+    let input = scrub_credential_tokens(input);
     // 1. Scrub SSNs (DDD-DD-DDDD), grouped/contiguous PANs (13..=19 digits), and emails.
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
