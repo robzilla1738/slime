@@ -278,29 +278,24 @@ static struct sigaction st_prev_sigbus;
 static _Atomic uint8_t st_guard_installed = 0;
 
 #if defined(__GNUC__) || defined(__clang__)
-static __attribute__((noinline)) char *st_append_str(char *dst, const char *end, const char *s) {
+#define ST_FIBER_NOINLINE __attribute__((noinline))
 #else
-static char *st_append_str(char *dst, const char *end, const char *s) {
+#define ST_FIBER_NOINLINE
 #endif
+
+static ST_FIBER_NOINLINE char *st_append_str(char *dst, const char *end, const char *s) {
     if (!s) return dst;
     while (*s && dst < end) *dst++ = *s++;
     return dst;
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-static __attribute__((noinline)) char *st_append_u64(char *dst, const char *end, uint64_t v) {
-#else
-static char *st_append_u64(char *dst, const char *end, uint64_t v) {
-#endif
+static ST_FIBER_NOINLINE char *st_append_u64(char *dst, const char *end, uint64_t v) {
     char tmp[24];
     size_t n = 0;
-    if (v == 0) {
-        tmp[n++] = '0';
-    } else {
-        while (v > 0 && n < sizeof(tmp)) {
-            tmp[n++] = (char)('0' + (v % 10u));
-            v /= 10u;
-        }
+    if (v == 0) tmp[n++] = '0';
+    while (v > 0 && n < sizeof(tmp)) {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
     }
     while (n > 0 && dst < end) *dst++ = tmp[--n];
     return dst;
@@ -330,12 +325,11 @@ static void st_guard_sigaction(int sig, siginfo_t *info, void *uc) {
             while (next < stack_max && addr < base + f->map_size - next) {
                 next = (next > stack_max / 2u) ? stack_max : (next * 2u);
             }
-            if (next > f->stack_committed) {
-                uintptr_t new_lo = base + f->map_size - next;
-                if (mprotect((void *)new_lo, next - f->stack_committed, PROT_READ | PROT_WRITE) == 0) {
-                    f->stack_committed = next;
-                    return;
-                }
+            uintptr_t new_lo = base + f->map_size - next;
+            if (next > f->stack_committed
+                && mprotect((void *)new_lo, next - f->stack_committed, PROT_READ | PROT_WRITE) == 0) {
+                f->stack_committed = next;
+                return;
             }
         }
         if (addr >= base && addr < base + f->guard_bytes) {
@@ -590,26 +584,18 @@ static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool, size_t widx) {
         size_t guard = (ps > 0) ? (size_t)ps : 4096u;
         size_t total = guard + want_max;
 #if defined(ST_SANITIZER_ASAN) || defined(ST_SANITIZER_TSAN)
-        void *base = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (base == MAP_FAILED) {
-            return NULL;
-        }
-        if (mprotect(base, guard, PROT_NONE) != 0) {
-            munmap(base, total);
-            return NULL;
-        }
-        size_t init_commit = want_max;
+        int init_prot = PROT_READ | PROT_WRITE, mp_prot = PROT_NONE;
+        size_t mp_off = 0, mp_len = guard, init_commit = want_max;
 #else
-        void *base = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (base == MAP_FAILED) {
-            return NULL;
-        }
-        if (mprotect((void *)((uintptr_t)base + total - want_stack), want_stack, PROT_READ | PROT_WRITE) != 0) {
+        int init_prot = PROT_NONE, mp_prot = PROT_READ | PROT_WRITE;
+        size_t mp_off = total - want_stack, mp_len = want_stack, init_commit = want_stack;
+#endif
+        void *base = mmap(NULL, total, init_prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) return NULL;
+        if (mprotect((void *)((uintptr_t)base + mp_off), mp_len, mp_prot) != 0) {
             munmap(base, total);
             return NULL;
         }
-        size_t init_commit = want_stack;
-#endif
         f = (st_fiber_t *)calloc(1, sizeof(st_fiber_t));
         if (!f) {
             munmap(base, total);
@@ -652,14 +638,8 @@ static st_fiber_t *st_fiber_acquire(slime_task_pool_t *pool, size_t widx) {
     return f;
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-static __attribute__((noinline)) void st_fiber_free(st_fiber_t *f) {
-#else
-static void st_fiber_free(st_fiber_t *f) {
-#endif
-    if (!f) {
-        return;
-    }
+static ST_FIBER_NOINLINE void st_fiber_free(st_fiber_t *f) {
+    if (!f) return;
 #if defined(ST_SANITIZER_TSAN)
     if (f->tsan_fiber) {
         __tsan_destroy_fiber(f->tsan_fiber);
