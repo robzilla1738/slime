@@ -21,10 +21,20 @@
   syntax+hir tests (all passed, `remerge-targeted-tests.log` SHA-256
   `154e6b34a60d9ad5dc36267b77c817707765f781dee8958593ed54089392aa61`) and
   both corpus digests (identical hashes below).
-- Submitted HEAD is the evidence commit above `ff3e0892` on branch
-  `v0.1.0/work/H12-split-the-parser-and-name-resolution` (the earlier
-  submission was `ba6bfdd3`; the reviewer's EOF-blank-line nit in
-  `crates/slime-syntax/tests/parser_fuzz.rs` is fixed without changing any
+- R19 qualification re-merge: `3d0dca12b504af23994f5f674a8b4f2900856fd9` merged into
+  the work branch as `35c047fb`; that merge changed only
+  `bench/v008/ci/audit.py`, `bench/v03/w7/public-pin.json`,
+  `docs/v0.1.0/evidence/orders/R19/README.md`,
+  `runtime/slime-rt-tasks/slime_tasks.c` and
+  `tools/tests/r19_cedar_fiber_recording_flush.test.mjs`, none under
+  `crates/slime-syntax/` or `crates/slime-hir/`. Re-merge validation reran
+  syntax+hir tests (all passed, `remerge2-targeted-tests.log` SHA-256
+  `7f23b75e207b0501dcf620b102a79813ed3bea057f37af4e172b7870fec3561b`) and
+  both corpus digests (identical hashes below).
+- Submitted HEAD is the evidence commit above `35c047fb` on branch
+  `v0.1.0/work/H12-split-the-parser-and-name-resolution` (earlier submissions
+  were `ba6bfdd3` and `173def6d`; the reviewer's EOF-blank-line nit in
+  `crates/slime-syntax/tests/parser_fuzz.rs` was fixed without changing any
   test expectation).
 - Host: macOS 27.3.1 arm64 (Mac17,6, Apple silicon, 18 cores), Darwin 27.3.0,
   hostname `BGM-D9NM7V4QQX`.
