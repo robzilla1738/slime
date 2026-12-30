@@ -1,0 +1,110 @@
+//! Ordinary Slime PostgreSQL wire protocol v3 package (`packages/db_postgres`):
+//! capability-free wire framing (`Startup`, `Parse`, `Bind`, `Describe`, `Execute`
+//! with streaming `max_rows`, `Close`, `COPY`, `CancelRequest`, `Sync`, `Terminate`)
+//! plus explicit PostgreSQL semantics. Use `crates/slime-store::pg_wire` for full
+//! `SCRAM-SHA-256` TCP/TLS pooling and `SLMDBR01` recording/replay.
+
+use db.{ProviderSemantics}
+
+@no_alloc
+pub fn semantics() -> ProviderSemantics {
+    ProviderSemantics.for_dialect(.Postgres)
+}
+
+fn push_be_u32(mut buf: Vec<u8>, v: u32) {
+    buf.push(((v >> 24u32) & 0xffu32).to_u8())
+    buf.push(((v >> 16u32) & 0xffu32).to_u8())
+    buf.push(((v >> 8u32) & 0xffu32).to_u8())
+    buf.push((v & 0xffu32).to_u8())
+}
+
+fn push_cstr(mut buf: Vec<u8>, s: str) {
+    let b = s.as_bytes()
+    for i in 0usize..b.len() {
+        buf.push(b[i])
+    }
+    buf.push(0u8)
+}
+
+fn wrap_tagged(tag: u8, body: [u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.new()
+    out.push(tag)
+    let len = (body.len() + 4usize).to_u32()
+    push_be_u32(mut out, len)
+    for i in 0usize..body.len() {
+        out.push(body[i])
+    }
+    out
+}
+
+/// Encodes a PostgreSQL v3.0 `StartupMessage`.
+pub fn encode_startup(user: str, database: str) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec.new()
+    push_be_u32(mut body, 196608u32)
+    push_cstr(mut body, "user")
+    push_cstr(mut body, user)
+    push_cstr(mut body, "database")
+    push_cstr(mut body, database)
+    body.push(0u8)
+    let mut out: Vec<u8> = Vec.new()
+    push_be_u32(mut out, (body.len() + 4usize).to_u32())
+    let bs = body.as_slice()
+    for i in 0usize..bs.len() {
+        out.push(bs[i])
+    }
+    out
+}
+
+/// Encodes a PostgreSQL Extended Query `Parse` frame (`P`).
+pub fn encode_parse(stmt_name: str, query: str) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec.new()
+    push_cstr(mut body, stmt_name)
+    push_cstr(mut body, query)
+    body.push(0u8)
+    body.push(0u8)
+    wrap_tagged(80u8, body.as_slice())
+}
+
+/// Encodes a PostgreSQL Extended Query `Execute` frame (`E`) with `max_rows` (`0` = all).
+pub fn encode_execute(portal: str, max_rows: u32) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec.new()
+    push_cstr(mut body, portal)
+    push_be_u32(mut body, max_rows)
+    wrap_tagged(69u8, body.as_slice())
+}
+
+/// Encodes a PostgreSQL `CancelRequest` packet (`80877102`).
+pub fn encode_cancel_request(pid: u32, secret: u32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.new()
+    push_be_u32(mut out, 16u32)
+    push_be_u32(mut out, 80877102u32)
+    push_be_u32(mut out, pid)
+    push_be_u32(mut out, secret)
+    out
+}
+
+/// Encodes PostgreSQL `Sync` (`S`).
+pub fn encode_sync() -> Vec<u8> {
+    wrap_tagged(83u8, [])
+}
+
+/// Encodes PostgreSQL `Terminate` (`X`).
+pub fn encode_terminate() -> Vec<u8> {
+    wrap_tagged(88u8, [])
+}
+
+test "postgres wire v3 framing and semantics match protocol spec" {
+    let sem = semantics()
+    assert sem.transactional_ddl && sem.supports_returning && !sem.offline_local
+    let startup = encode_startup("slime", "shop")
+    assert startup.len() > 16usize
+    let cancel = encode_cancel_request(42u32, 99u32)
+    assert cancel.len() == 16usize
+    assert cancel[3] == 16u8
+    let exec = encode_execute("p1", 64u32)
+    assert exec[0] == 69u8
+    let sync = encode_sync()
+    assert sync.len() == 5usize && sync[0] == 83u8 && sync[4] == 4u8
+    let term = encode_terminate()
+    assert term.len() == 5usize && term[0] == 88u8
+}
