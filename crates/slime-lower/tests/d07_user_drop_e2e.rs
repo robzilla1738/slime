@@ -989,3 +989,75 @@ pub fn main() uses { Console } {
     assert!(csjit.call_by_name("main", vec![]).is_err());
     assert_eq!(csjit.take_stdout(), "2\n1\n", "JIT callee trap with String field must drop LIFO once");
 }
+
+#[test]
+fn d07_round3_partial_move_field_reinit_straight_cond_call_and_nested() {
+    let src = r#"
+trait Drop { fn drop(mut self) }
+struct Tok { id: i32 }
+impl Drop for Tok {
+    fn drop(mut self) uses { Console } { println(self.id) }
+}
+struct Pair { a: Tok, b: Tok }
+struct Outer { a: Pair, b: Tok }
+fn consume(take t: Tok) -> i32 { t.id }
+fn make_tok(id: i32) -> Tok { Tok { id } }
+fn run_straight() uses { Console } {
+    let mut p = Pair { a: Tok { id: 2i32 }, b: Tok { id: 3i32 } }
+    let _ = consume(take p.a)
+    p.a = Tok { id: 4i32 }
+}
+fn run_straight_call() uses { Console } {
+    let mut p = Pair { a: Tok { id: 12i32 }, b: Tok { id: 13i32 } }
+    let _ = consume(take p.a)
+    p.a = make_tok(14i32)
+}
+fn run_cond(flag: bool) uses { Console } {
+    let mut p = Pair { a: Tok { id: 22i32 }, b: Tok { id: 23i32 } }
+    if flag {
+        let _ = consume(take p.a)
+    }
+    p.a = Tok { id: 24i32 }
+}
+fn run_cond_call(flag: bool) uses { Console } {
+    let mut p = Pair { a: Tok { id: 32i32 }, b: Tok { id: 33i32 } }
+    if flag {
+        let _ = consume(take p.a)
+    }
+    p.a = make_tok(34i32)
+}
+fn run_nested() uses { Console } {
+    let mut o = Outer { a: Pair { a: Tok { id: 41i32 }, b: Tok { id: 42i32 } }, b: Tok { id: 43i32 } }
+    let _ = consume(take o.a.a)
+    o.a = Pair { a: Tok { id: 44i32 }, b: Tok { id: 45i32 } }
+}
+pub fn main() uses { Console } {
+    run_straight()
+    println(90)
+    run_straight_call()
+    println(91)
+    run_cond(true)
+    println(92)
+    run_cond(false)
+    println(93)
+    run_cond_call(true)
+    println(94)
+    run_cond_call(false)
+    println(95)
+    run_nested()
+}
+"#;
+    let expected = concat!(
+        "2\n3\n4\n90\n",
+        "12\n13\n14\n91\n",
+        "22\n23\n24\n92\n",
+        "22\n23\n24\n93\n",
+        "32\n33\n34\n94\n",
+        "32\n33\n34\n95\n",
+        "41\n42\n43\n45\n44\n",
+    );
+    assert_all_backends("d07_r3_reinit", src, expected);
+    let (wout, sz) = run_wasm_stdout("d07_r3_reinit_w", src, "main", &[]);
+    assert_eq!(wout, expected, "d07_r3_reinit wasm32 mismatch");
+    assert!(sz > 0);
+}
