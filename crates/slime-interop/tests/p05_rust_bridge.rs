@@ -418,7 +418,7 @@ macro_rules! sample_mac { () => { 1 }; }
     assert!(r.wrapped_value_structs >= 1, "{}", r.to_human());
     assert!(r.wrapped_handles >= 1, "{}", r.to_human());
     assert!(r.wrapped_enums >= 1, "{}", r.to_human());
-    assert_eq!(r.wrapped_traits, 0, "comment-only traits must not be counted as wrapped:\n{}", r.to_human());
+    assert_eq!(r.wrapped_traits, 1, "object-safe trait `Score` must emit a real vtable bridge:\n{}", r.to_human());
     assert!(r.wrapped_iterators >= 1, "{}", r.to_human());
     assert!(r.wrapped_async_fns >= 1, "{}", r.to_human());
     assert!(!bound.slime_lib.contains("// requires manual C trampoline"), "{}", bound.slime_lib);
@@ -434,6 +434,9 @@ macro_rules! sample_mac { () => { 1 }; }
     assert!(bound.shim_lib_rs.contains("slime_sample_dep_counter_get"));
     assert!(bound.shim_lib_rs.contains("slime_sample_dep_counter_add"));
     assert!(bound.shim_lib_rs.contains("slime_sample_dep_counter_next_batch"));
+    assert!(bound.shim_lib_rs.contains("slime_sample_dep_score_bridge_new"));
+    assert!(bound.shim_lib_rs.contains("slime_sample_dep_score_bridge_drop"));
+    assert!(bound.shim_lib_rs.contains("slime_sample_dep_score_invoke_score"));
     assert!(bound.shim_lib_rs.contains("slime_sample_dep_compute_async_start"));
     for line in bound.slime_lib.lines() {
         if let Some(rest) = line.trim().strip_prefix("extern \"c\" fn ") {
@@ -1080,9 +1083,9 @@ pub fn make_vec_char() -> Vec<char> { vec!['x', 'y'] }
 pub fn good_impl_fut(x: i32) -> impl Future<Output = i32> {
     async move { x + 10 }
 }
-pub struct Unmapped;
-pub fn bad_impl_fut() -> impl Future<Output = Unmapped> {
-    async { Unmapped }
+pub struct UnmappedGen<T>(pub T);
+pub fn bad_impl_fut() -> impl Future<Output = UnmappedGen<i32>> {
+    async { UnmappedGen(1) }
 }
 
 // Non-blocking waker gate: parks without blocking OS worker threads!
@@ -1170,8 +1173,9 @@ pub trait UnsafeMethodTrait { unsafe fn boom(&self); }
         );
     }
     assert!(
-        bound.report.skipped.iter().any(|s| s.kind == "trait_impl" && s.name.contains("Display")),
-        "missing Display trait_impl diagnostic: {:?}",
+        bound.shim_lib_rs.contains("slime_all_types_point_display(")
+            && bound.report.skipped.iter().any(|s| s.kind == "trait_impl" && s.name.contains("Copy")),
+        "expected Display shim emitted and Copy skipped: {:?}",
         bound.report.skipped
     );
 
@@ -1565,7 +1569,13 @@ pub fn take_has_drop(h: HasDrop) -> i32 { h.x }
     assert!(!bound.slime_lib.contains("pub enum HiddenVarEnum"), "{}", bound.slime_lib);
     assert!(bound.report.skipped.iter().any(|s| s.name == "NonExEnum" && s.code == slime_interop::R_BIND_EXTERN_TYPE), "{:?}", bound.report.skipped);
     assert!(bound.report.skipped.iter().any(|s| s.name == "HiddenVarEnum" && s.code == slime_interop::R_BIND_EXTERN_TYPE), "{:?}", bound.report.skipped);
-    assert!(bound.report.skipped.iter().any(|s| s.name.contains("NotStdIter") && s.name.contains("Iterator") && s.code == slime_interop::R_BIND_TRAIT_FEATURE), "{:?}", bound.report.skipped);
+    assert!(
+        bound.report.skipped.iter().any(|s| s.kind == "trait_impl" && s.name.contains("Copy"))
+            && bound.shim_lib_rs.contains("<r1_rev::NotStdIter as r1_rev::fake::Iterator>::next_fake"),
+        "expected Copy skipped and fake::Iterator wrapped under its canonical path:\n{:?}\n{}",
+        bound.report.skipped,
+        bound.shim_lib_rs
+    );
     assert_eq!(bound.report.wrapped_iterators, 0, "{}", bound.slime_lib);
     assert!(!bound.shim_lib_rs.contains("Iterator::next("), "{}", bound.shim_lib_rs);
     assert!(bound.shim_lib_rs.contains("r1_rev::String(p0_s_f0)"), "{}", bound.shim_lib_rs);

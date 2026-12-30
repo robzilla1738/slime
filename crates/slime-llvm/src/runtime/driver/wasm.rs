@@ -184,12 +184,13 @@ fn link_wasm(
     let usage = fs::read_to_string(obj.with_extension("su"))
         .map_err(|e| CodegenError::new(format!("cannot read wasm stack usage: {e}")))?;
     let has_stack_guard = llvm_ir.contains("@__slime_max_stack_bytes");
-    let max_ir_frame = if has_stack_guard {
-        max_guarded_ir_frame(llvm_ir)
+    let (sum_ir_frame, max_ir_frame) = if has_stack_guard {
+        guarded_ir_frames(llvm_ir)
     } else {
-        0
+        (0, 0)
     };
-    let (stack, max_guarded_stack) = wasm_stack_size(&usage, has_stack_guard, max_ir_frame)?;
+    let (stack, max_guarded_stack) =
+        wasm_stack_size(&usage, has_stack_guard, sum_ir_frame, max_ir_frame)?;
     cmd.arg(format!("-Wl,--stack-first,-z,stack-size={stack}"))
         .arg(&obj).arg("-o").arg(out_path);
     let prefix_map = format!("-ffile-prefix-map={}=/slime-build", tmp.display());
@@ -271,22 +272,24 @@ fn link_wasm(
     })
 }
 
-/// Sum one frame per emitted function to cover acyclic paths even through
-/// indirect calls. Allow 16 KiB for runtime helpers and alignment. Recursion
-/// is still bounded by the stack, placed below static data to grow toward 0.
-fn max_guarded_ir_frame(llvm_ir: &str) -> u64 {
+fn guarded_ir_frames(llvm_ir: &str) -> (u64, u64) {
     const MARKER: &str = "@llvm.uadd.with.overflow.i64(i64 %__slime_saved_stack, i64 ";
     llvm_ir
         .lines()
         .filter_map(|line| line.split_once(MARKER))
         .filter_map(|(_, rest)| rest.strip_suffix(')')?.parse::<u64>().ok())
-        .max()
-        .unwrap_or(0)
+        .fold((0u64, 0u64), |(sum, max), frame| {
+            (sum.saturating_add(frame), max.max(frame))
+        })
 }
 
+/// Sum one frame per emitted function to cover acyclic paths even through
+/// indirect calls. Allow reserve headroom for runtime helpers and alignment.
+/// Recursion is still bounded by the stack, placed below static data to grow toward 0.
 fn wasm_stack_size(
     usage: &str,
     has_stack_guard: bool,
+    sum_ir_frame: u64,
     max_ir_frame: u64,
 ) -> Result<(u32, u64), CodegenError> {
     let mut sum = 0u64;
@@ -298,21 +301,30 @@ fn wasm_stack_size(
         sum = sum.saturating_add(f);
         max_frame = max_frame.max(f);
     }
+    // Size the linear-memory stack to cover both post-LLVM machine frames (`.su`)
+    // and pre-LLVM MIR guarded increments (capped at DEFAULT_MAX_STACK_BYTES), so
+    // acyclic chains whose allocas LLVM eliminates do not false-trap OutOfMemory
+    // and `max_guarded <= total - reserve` always holds before real frames run.
+    let max_stack = slime_mir::limits::DEFAULT_MAX_STACK_BYTES;
+    let (effective_sum, effective_max) = if has_stack_guard {
+        (
+            sum.max(sum_ir_frame.min(max_stack)),
+            max_frame.max(max_ir_frame.min(max_stack)),
+        )
+    } else {
+        (sum, max_frame)
+    };
     // Wasm prologues decrement $__stack_pointer before IR entry guards run, so
     // reserve one extra max_frame landing pad beyond the guarded ceiling.
     let reserve = if has_stack_guard {
-        (sum / 32).max(32 * 1024).saturating_add(max_frame)
+        (effective_sum / 32).max(32 * 1024).saturating_add(effective_max)
     } else {
         16 * 1024
     };
-    let total = sum.saturating_add(reserve).next_multiple_of(65536);
+    let total = effective_sum.saturating_add(reserve).next_multiple_of(65536);
     let stack = u32::try_from(total)
         .map_err(|_| CodegenError::new("wasm stack exceeds the wasm32 address space"))?;
-    // Allow at least one full MIR frame even when LLVM eliminates dead allocas at -O2.
-    let max_guarded = total
-        .saturating_sub(reserve)
-        .max(max_ir_frame)
-        .min(slime_mir::limits::DEFAULT_MAX_STACK_BYTES);
+    let max_guarded = total.saturating_sub(reserve).min(max_stack);
     Ok((stack, max_guarded))
 }
 
@@ -555,18 +567,40 @@ fn parse_code_bodies(payload: &[u8]) -> Result<Vec<(usize, usize)>, CodegenError
 
 #[cfg(test)]
 mod tests {
-    use super::wasm_stack_size;
+    use super::{guarded_ir_frames, wasm_stack_size};
 
     #[test]
     fn wasm_stack_size_reserves_headroom_below_guarded_limit() {
         let usage = "f\t131120\tstatic\n";
-        let (stack, cap) = wasm_stack_size(usage, true, 131_072).expect("guarded");
+        let (stack, cap) = wasm_stack_size(usage, true, 131_072, 131_072).expect("guarded");
         assert_eq!(stack, 327_680);
         assert_eq!(cap, 163_792);
-        let (o2_stack, o2_cap) = wasm_stack_size("f\t16\tstatic\n", true, 131_072).expect("o2");
-        assert_eq!(o2_stack, 65_536);
-        assert_eq!(o2_cap, 131_072);
-        let (un_stack, _) = wasm_stack_size(usage, false, 0).expect("unguarded");
+        let (o2_stack, o2_cap) =
+            wasm_stack_size("f\t16\tstatic\n", true, 131_072, 131_072).expect("o2");
+        assert_eq!(o2_stack, 327_680);
+        assert_eq!(o2_cap, 163_840);
+        assert!(o2_cap <= u64::from(o2_stack) - (32 * 1024 + 131_072));
+        // Acyclic chain mirroring slime_audio_fx (#1169): 68,006 B IR vs 2,224 B .su.
+        let fx_su = "dsp_init\t0\tstatic\nrec_init\t1520\tstatic\nrec_proc\t672\tstatic\ndsp_proc\t32\tstatic\n";
+        let (fx_stack, fx_cap) = wasm_stack_size(fx_su, true, 68_006, 34_535).expect("fx");
+        assert_eq!(fx_stack, 196_608);
+        assert_eq!(fx_cap, 129_305);
+        assert!(fx_cap >= 68_006);
+        // Mixed dead big frame + live recursive frame keeps usable ceiling sound.
+        let (mix_stack, mix_cap) =
+            wasm_stack_size("dead\t0\tstatic\nlive\t40000\tstatic\n", true, 171_072, 131_072)
+                .expect("mixed");
+        assert_eq!(mix_stack, 393_216);
+        assert_eq!(mix_cap, 229_376);
+        // Giant dead IR sum does not reserve past DEFAULT_MAX_STACK_BYTES + reserve.
+        let (big_stack, big_cap) =
+            wasm_stack_size("a\t2048\tstatic\n", true, 10 * 1024 * 1024, 40_000).expect("capped");
+        let max_stack = slime_mir::limits::DEFAULT_MAX_STACK_BYTES;
+        assert_eq!(big_cap, max_stack);
+        assert!(u64::from(big_stack) >= max_stack + (max_stack / 32) + 40_000);
+        let (un_stack, _) = wasm_stack_size(usage, false, 0, 0).expect("unguarded");
         assert_eq!(un_stack, 196_608);
+        let ir = "  %a = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %__slime_saved_stack, i64 34535)\n  %b = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %__slime_saved_stack, i64 33471)\n";
+        assert_eq!(guarded_ir_frames(ir), (68_006, 34_535));
     }
 }
