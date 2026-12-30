@@ -393,7 +393,7 @@
    "returned": "8 reproduced defects in 354b9cc7 (PR #68): (1) regression in check_borrow_exclusivity_excluding allows dual live mut subslices s1[0..8] + s2=s1[0..4]; (2) finish_stmt_dst leaks overwritten owning dst when reads_self is true; (3) call_terminator forgets remove_heap_alloc emitting invalid free on borrowed Ref; (4) write through *out_slot escapes local loan (UAF); (5) indirect call drops arg loans (UAF); (6) TableRemove/TableSwapRemove passes container:None dropping stored loans; (7) partial move + conditional/overwrite drops emit unconditional whole Drop (double-drop / missing drop flags); (8) semantics.rs exact match misses omitted Violated carried_type_transfer inside wrapped types like Chan<dep.Holder>. Plus specialize.rs:206 shared-only mask for mut borrows and >64-param silent truncation.",
    "since": "2026-12-30T06:40:16Z",
    "submitted": "2026-12-30T07:08:50Z",
-   "until": "2026-12-30T19:12:57Z",
+   "until": "2026-12-30T19:16:19Z",
    "writes": [
     "crates/slime-check/src/checker/access.rs",
     "crates/slime-check/src/layout/aliases.rs",
@@ -405,6 +405,7 @@
     "crates/slime-lower/src/calls/specialize.rs",
     "crates/slime-mir/src/borrow/checks.rs",
     "crates/slime-mir/src/borrow/drops.rs",
+    "crates/slime-mir/src/borrow/move_states.rs",
     "crates/slime-mir/src/borrow/places.rs",
     "crates/slime-mir/src/passes/verify/function.rs",
     "crates/slime-mir/src/semantics.rs",
