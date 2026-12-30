@@ -591,9 +591,13 @@ int main(void) {{
         }
     }
     let lld_bin = dir.0.join("fast_lld");
-    let link = Command::new("clang")
-        .args(["-O2", "-fuse-ld=lld"])
-        .args(&lld_inputs)
+    let mut link_cmd = Command::new("clang");
+    link_cmd.args(["-O2", "-fuse-ld=lld"]).args(&lld_inputs);
+    // The CR objects keep an external sqrt reference under -fno-builtin; glibc
+    // keeps it in libm, while macOS libSystem and Windows UCRT provide it.
+    #[cfg(not(target_os = "windows"))]
+    link_cmd.arg("-lm");
+    let link = link_cmd
         .arg("-o")
         .arg(&lld_bin)
         .output()
