@@ -887,7 +887,7 @@ pub(crate) struct TableCol {
     pub(crate) field_idx: usize,
     pub(crate) vec_lane: Option<(usize, usize)>,
     pub(crate) ty: Type,
-    pub(crate) width: Option<u32>,
+    pub(crate) shape: Option<NarrowShape>,
 }
 
 pub(crate) fn vec_scalar_len(ty: &Type) -> Option<usize> {
@@ -946,21 +946,21 @@ pub(crate) fn physical_columns(m: &Module, elem_ty: &Type, target: Target, flatt
                         field_idx: fi,
                         vec_lane: Some((lane, n)),
                         ty: Type::F32,
-                        width: None,
+                        shape: None,
                     });
                 }
                 continue;
             }
         }
-        let width = match elem_ty {
-            Type::Struct(id) => field_width(m, *id, fi, target),
+        let shape = match elem_ty {
+            Type::Struct(id) => field_narrow_shape(m, *id, fi, target),
             _ => None,
         };
         cols.push(TableCol {
             field_idx: fi,
             vec_lane: None,
             ty,
-            width,
+            shape,
         });
     }
     cols
@@ -976,8 +976,8 @@ pub(crate) fn emit_table_helpers_for_type(
     trap_mode: TrapMode,
 ) -> Result<(), CodegenError> {
     let tt = &m.table_types[etid as usize];
-    if let Some(layout) = &tt.buffer {
-        buffer::emit(out, m, etid, target, layout.narrow_bits);
+    if tt.buffer.is_some() {
+        buffer::emit(out, m, etid, target, m.buffer_narrow_shape(slime_mir::ElemTypeId(etid)).as_ref());
         return Ok(());
     }
     if !out.contains("@__slime_next_table_id") {
@@ -1005,8 +1005,8 @@ pub(crate) fn emit_table_helpers_for_type(
     let col_meta: Vec<(String, u64)> = col_specs
         .iter()
         .map(|col| {
-            let (sz, _) = storage_layout(m, &col.ty, target, col.width);
-            (storage_type(m, &col.ty, col.width), sz as u64)
+            let (sz, _) = shaped_storage_layout(m, &col.ty, target, col.shape.as_ref());
+            (shaped_storage_type(m, &col.ty, col.shape.as_ref()), sz as u64)
         })
         .collect();
     let has_nonzero_col = col_meta.iter().any(|(_, sz)| *sz > 0);

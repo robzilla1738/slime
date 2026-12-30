@@ -18,7 +18,7 @@ use crate::debug::DebugInfo;
 use slime_mir::{
     align_up, check_release_invariants, clean_expr_label, is_internal_temp_name, place_type,
     refinement_operand_for_assert, release_roots, tree_shake, AggregateKind, BinOp, BuildProfile,
-    CastKind, ConstValue, Function, LocalId, Module, Operand, Place, Projection, Rvalue, Span,
+    CastKind, ConstValue, Function, LocalId, Module, NarrowShape, Operand, Place, Projection, Rvalue, Span,
     Statement, Terminator, TrapCode, TrapOperandKind, TrapTable, Type, UnOp,
 };
 
@@ -28,9 +28,9 @@ pub(crate) use calls::function::emit_function;
 pub(crate) use calls::intrinsics::{emit_intrinsic_function, IntrinsicWorkers};
 pub(crate) use calls::{abi, cap_symbols, native_memory, task_failure};
 pub(crate) use facts::layout::{
-    enum_max_payload_bytes, field_width, fmt_f32, fmt_f64, is_large_copy_type, is_zst,
-    llvm_const, llvm_type, math_symbol, native_slice_ref, sroa_enum_ret_ty, sroa_enum_words,
-    storage_type, view_widths,
+    enum_max_payload_bytes, field_narrow_shape, fmt_f32, fmt_f64, is_large_copy_type, is_zst,
+    llvm_const, llvm_type, math_symbol, native_slice_ref, shaped_storage_layout,
+    shaped_storage_type, sroa_enum_ret_ty, sroa_enum_words, view_shapes,
 };
 pub(crate) use facts::types::{
     collect_columns_elem_types_in_ty, collect_funcrefs_in_operand, collect_funcrefs_in_stmt,
@@ -352,10 +352,10 @@ pub(crate) struct FnEmitter<'a> {
     lbl: u32,
     /// Tracks locals that came from `Alloc` so `Drop` frees them (vs non-owning borrows).
     alloc_locals: Vec<bool>,
-    view_widths: Vec<Option<u32>>,
+    view_shapes: Vec<Option<NarrowShape>>,
     direct_writes: Vec<view::Writeback>,
     borrow_writes: Vec<view::Writeback>,
-    borrow_widths: std::collections::HashMap<LocalId, Option<u32>>,
+    borrow_shapes: std::collections::HashMap<LocalId, Option<NarrowShape>>,
     literals: std::collections::BTreeMap<Vec<u8>, usize>,
     slice_dom: crate::slice_dom::SliceDom,
     cur_block: Option<u32>,

@@ -165,6 +165,9 @@ impl<'a> MirLowerCtx<'a> {
             HirPatternKind::Binding { local, name, subpattern, .. } => {
                 if self.module.is_type_copy(ty) {
                     let ml = bc.func.add_local(name.clone(), ty.clone(), false, span);
+                    if let Some(shape) = bc.func.place_narrow_shape(&self.module, &place) {
+                        crate::mir_lower::core::types::insert_local_shape(&mut bc.func, ml, shape);
+                    }
                     bc.locals.insert(*local, ml);
                     bc.emit(Statement::Assign {
                         place: Place::local(ml),
@@ -177,6 +180,9 @@ impl<'a> MirLowerCtx<'a> {
                         inner: Box::new(ty.clone()),
                     };
                     let ml = bc.func.add_local(name.clone(), ref_ty, false, span);
+                    if let Some(shape) = bc.func.place_narrow_shape(&self.module, &place) {
+                        crate::mir_lower::core::types::insert_local_shape(&mut bc.func, ml, shape);
+                    }
                     bc.locals.insert(*local, ml);
                     bc.is_ref_param.insert(ml, true);
                     bc.emit(Statement::Assign {
@@ -444,6 +450,9 @@ impl<'a> MirLowerCtx<'a> {
             HirPatternKind::Binding { local, name, is_mut, subpattern } => {
                 let is_ref = matches!(ty, Type::Ref { .. });
                 let ml = bc.func.add_local(name.clone(), ty.clone(), *is_mut, span);
+                if let Some(shape) = bc.func.place_narrow_shape(&self.module, &place) {
+                    crate::mir_lower::core::types::insert_local_shape(&mut bc.func, ml, shape);
+                }
                 bc.locals.insert(*local, ml);
                 if is_ref {
                     bc.is_ref_param.insert(ml, true);

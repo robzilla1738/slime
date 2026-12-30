@@ -222,6 +222,7 @@ fn fn_fingerprint(func: &Function, self_id: FuncId, remap: &HashMap<FuncId, Func
     func.gpu_stage.hash(&mut h);
     func.gpu_io.hash(&mut h);
     func.narrow_views.hash(&mut h);
+    func.narrow_local_shapes.hash(&mut h);
     func.return_loan_shared_mask.hash(&mut h);
     func.return_loan_mut_mask.hash(&mut h);
     func.is_fast_math.hash(&mut h);
@@ -508,6 +509,7 @@ fn canonicalize_plain_structs(module: &mut Module, protected_fids: &HashSet<Func
                 remap_type_structs(&mut ty, &struct_map);
                 ty.hash(&mut h);
                 module.narrow_fields.get(&(s.id, idx)).hash(&mut h);
+                module.narrow_field_shapes.get(&(s.id, idx)).hash(&mut h);
                 f.default_value.hash(&mut h);
             }
             let key = h.finish128();
@@ -603,6 +605,11 @@ fn canonicalize_plain_structs(module: &mut Module, protected_fids: &HashSet<Func
     for ((sid, idx), bits) in old_narrow {
         let mapped = struct_map.get(&sid).copied().unwrap_or(sid);
         module.narrow_fields.entry((mapped, idx)).or_insert(bits);
+    }
+    let old_narrow_shapes = std::mem::take(&mut module.narrow_field_shapes);
+    for ((sid, idx), shape) in old_narrow_shapes {
+        let mapped = struct_map.get(&sid).copied().unwrap_or(sid);
+        module.narrow_field_shapes.entry((mapped, idx)).or_insert(shape);
     }
 }
 

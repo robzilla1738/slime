@@ -280,7 +280,7 @@ fn c_record_entry(
         // recorded by lowering. Only a by-value array uses widened carriers.
         let packed_borrow = matches!(mode, Type::Ref { .. })
             && matches!(p.ty, AbiType::Array(..))
-            && func.narrow_views.contains_key(&param.id);
+            && func.local_narrow_shape(param.id).is_some();
         if !packed_borrow && needs_conversion(api, &p.ty) {
             let (value, repr, mutable) = match mode {
                 Type::Ref { inner, mutable } => (format!("(*a{i})"), inner.as_ref(), *mutable),

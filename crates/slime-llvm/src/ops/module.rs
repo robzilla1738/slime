@@ -157,7 +157,7 @@ pub(crate) fn emit_module_inner(
     // Emit struct types.
     for s in &m.structs {
         let fields: Vec<String> = s.fields.iter().enumerate().map(|(i, f)| {
-            storage_type(m, &f.ty, field_width(m, s.id, i, options.target))
+            shaped_storage_type(m, &f.ty, field_narrow_shape(m, s.id, i, options.target).as_ref())
         }).collect();
         if fields.is_empty() {
             let _ = writeln!(out, "%struct.S{} = type {{}}", s.id.0);

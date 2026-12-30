@@ -1,0 +1,11 @@
+[package]
+name = "media_review_adv"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+media = { path = "../../../packages/media", capabilities = [] }
+
+[[bin]]
+name = "media-review-adv"
+path = "src/main.slime"

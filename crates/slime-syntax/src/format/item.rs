@@ -219,7 +219,28 @@ impl Formatter {
             self.out.push(' ');
             self.fmt_where_clause(wc);
         }
-        if let Some(body) = &f.body {
+        if !f.contracts.is_empty() {
+            self.indent += 1;
+            for clause in &f.contracts {
+                self.out.push('\n');
+                self.write_indent();
+                self.out.push_str(clause.kind.as_str());
+                self.out.push(' ');
+                if let Some(binder) = &clause.binder {
+                    let _ = write!(self.out, "|{}| ", binder.name);
+                }
+                self.fmt_expr(&clause.expr, ExprCtx::Normal);
+            }
+            self.indent -= 1;
+            if let Some(body) = &f.body {
+                self.out.push('\n');
+                self.write_indent();
+                self.fmt_block(body);
+                self.out.push('\n');
+            } else {
+                self.out.push('\n');
+            }
+        } else if let Some(body) = &f.body {
             self.out.push(' ');
             self.fmt_block(body);
             self.out.push('\n');

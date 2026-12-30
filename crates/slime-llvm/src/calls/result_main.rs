@@ -7,9 +7,9 @@
 
 use std::fmt::Write as _;
 
-use slime_mir::{ElemTypeId, EnumId, Module, Type};
+use slime_mir::{ElemTypeId, EnumId, Module, NarrowShape, Type};
 
-use crate::emit::{enum_max_payload_bytes, field_width, llvm_type, llvm_type_size_align, storage_type, CodegenError, Target};
+use crate::emit::{enum_max_payload_bytes, field_narrow_shape, llvm_type_size_align, shaped_storage_type, CodegenError, Target};
 
 const MAX_FORMAT_DEPTH: u32 = 4;
 
@@ -151,7 +151,7 @@ impl<'a> WrapperGen<'a> {
         );
     }
 
-    fn emit_fmt_ptr(&mut self, is_err: i32, ptr: &str, ty: &Type, width: Option<u32>, depth: u32) -> Result<(), CodegenError> {
+    fn emit_fmt_ptr(&mut self, is_err: i32, ptr: &str, ty: &Type, shape: Option<&NarrowShape>, depth: u32) -> Result<(), CodegenError> {
         if depth > MAX_FORMAT_DEPTH {
             self.emit_lit(is_err, "...");
             return Ok(());
@@ -174,7 +174,7 @@ impl<'a> WrapperGen<'a> {
                 let _ = writeln!(self.body, "{d_bb}:");
             }
             Type::I32 | Type::I64 => {
-                let st = storage_type(self.m, ty, width);
+                let st = shaped_storage_type(self.m, ty, shape);
                 let v = self.tmp();
                 let _ = writeln!(self.body, "  {v} = load {st}, ptr {ptr}");
                 let wide = if st == "i64" {
@@ -187,7 +187,7 @@ impl<'a> WrapperGen<'a> {
                 let _ = writeln!(self.body, "  call void @__slime_cli_fmt_i64(i32 {is_err}, i64 {wide})");
             }
             Type::U32 | Type::U64 => {
-                let st = storage_type(self.m, ty, width);
+                let st = shaped_storage_type(self.m, ty, shape);
                 let v = self.tmp();
                 let _ = writeln!(self.body, "  {v} = load {st}, ptr {ptr}");
                 let wide = if st == "i64" {
@@ -285,14 +285,14 @@ impl<'a> WrapperGen<'a> {
                         self.emit_lit(is_err, &format!("{}: ", fdef.name));
                         let fp = self.tmp();
                         let _ = writeln!(self.body, "  {fp} = getelementptr %struct.S{}, ptr {ptr}, i32 0, i32 {fi}", sid.0);
-                        let fw = field_width(self.m, *sid, fi, Target::Native);
-                        self.emit_fmt_ptr(is_err, &fp, &fdef.ty, fw, depth + 1)?;
+                        let fs = field_narrow_shape(self.m, *sid, fi, Target::Native);
+                        self.emit_fmt_ptr(is_err, &fp, &fdef.ty, fs.as_ref(), depth + 1)?;
                     }
                     self.emit_lit(is_err, " }");
                 }
             }
             Type::Tuple(elems) => {
-                let lty = llvm_type(self.m, ty);
+                let lty = shaped_storage_type(self.m, ty, shape);
                 self.emit_lit(is_err, "(");
                 for (i, ety) in elems.iter().enumerate() {
                     if i > 0 {
@@ -300,7 +300,8 @@ impl<'a> WrapperGen<'a> {
                     }
                     let ep = self.tmp();
                     let _ = writeln!(self.body, "  {ep} = getelementptr {lty}, ptr {ptr}, i32 0, i32 {i}");
-                    self.emit_fmt_ptr(is_err, &ep, ety, None, depth + 1)?;
+                    let es = shape.and_then(|s| s.field_shape(i));
+                    self.emit_fmt_ptr(is_err, &ep, ety, es.as_ref(), depth + 1)?;
                 }
                 self.emit_lit(is_err, ")");
             }

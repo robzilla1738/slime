@@ -702,6 +702,16 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
             out.narrow_fields.insert((new, field), width);
         }
     }
+    for (&(sid, field), shape) in &module.narrow_field_shapes {
+        if let Some(&new) = struct_map.get(&sid) {
+            out.narrow_field_shapes.insert((new, field), shape.clone());
+        }
+    }
+    for (&etid, shape) in &module.narrow_buffer_shapes {
+        if let Some(&new) = tt_map.get(&etid) {
+            out.narrow_buffer_shapes.insert(new, shape.clone());
+        }
+    }
     for &sid in &module.linear_structs {
         if let Some(&new) = struct_map.get(&sid) {
             out.linear_structs.insert(new);

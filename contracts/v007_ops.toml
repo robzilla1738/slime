@@ -6427,7 +6427,19 @@ params = []
 returns = "Unit"
 example = "pub fn main() uses { Process } { Process.install_shutdown_signals() }"
 targets = ["vm", "jit", "native"]
-doc = "Installs SIGINT/SIGTERM cooperative shutdown handlers."
+doc = "Installs SIGINT/SIGTERM/SIGHUP/console-close cooperative lifecycle handlers."
+
+[[builtins]]
+receiver = "Process"
+method = "install_signals"
+kind = "cap"
+cap = "Process"
+signature = "Process.install_signals(opts: u32)"
+params = ["U32"]
+returns = "Unit"
+example = "pub fn main() uses { Process } { Process.install_signals(0u32) }"
+targets = ["vm", "jit", "native"]
+doc = "Installs typed signal and console-close handlers with option flags (1 = HUP closes console)."
 
 [[builtins]]
 receiver = "Process"
@@ -6440,6 +6452,174 @@ returns = "Bool"
 example = "pub fn main() uses { Process } { assert !Process.shutdown_requested() }"
 targets = ["vm", "jit", "native"]
 doc = "Returns true after a shutdown signal is received."
+
+[[builtins]]
+receiver = "Process"
+method = "poll_signal"
+kind = "cap"
+cap = "Process"
+signature = "Process.poll_signal() -> u32"
+params = []
+returns = "U32"
+example = "pub fn main() uses { Process } { assert Process.poll_signal() == 0u32 }"
+targets = ["vm", "jit", "native"]
+doc = "Pops the next unconsumed typed signal code (0=none, 1=interrupt, 2=terminate, 3=reload, 4=console_close)."
+
+[[builtins]]
+receiver = "Process"
+method = "wait_signal"
+kind = "cap"
+cap = "Process"
+signature = "Process.wait_signal(timeout_ms: u64) -> u32"
+params = ["U64"]
+returns = "U32"
+example = "pub fn main() uses { Process } { assert Process.wait_signal(0u64) == 0u32 }"
+targets = ["vm", "jit", "native"]
+doc = "Waits up to timeout_ms for a typed signal notice."
+
+[[builtins]]
+receiver = "Process"
+method = "signal_count"
+kind = "cap"
+cap = "Process"
+signature = "Process.signal_count(sig: u32) -> u32"
+params = ["U32"]
+returns = "U32"
+example = "pub fn main() uses { Process } { assert Process.signal_count(3u32) == 0u32 }"
+targets = ["vm", "jit", "native"]
+doc = "Returns total deliveries of the given signal kind."
+
+[[builtins]]
+receiver = "Process"
+method = "shutdown_count"
+kind = "cap"
+cap = "Process"
+signature = "Process.shutdown_count() -> u32"
+params = []
+returns = "U32"
+example = "pub fn main() uses { Process } { assert Process.shutdown_count() == 0u32 }"
+targets = ["vm", "jit", "native"]
+doc = "Returns total shutdown-triggering signals received (excludes non-fatal reloads)."
+
+[[builtins]]
+receiver = "Process"
+method = "shutdown_escalated"
+kind = "cap"
+cap = "Process"
+signature = "Process.shutdown_escalated() -> bool"
+params = []
+returns = "Bool"
+example = "pub fn main() uses { Process } { assert !Process.shutdown_escalated() }"
+targets = ["vm", "jit", "native"]
+doc = "Returns true after a second shutdown signal escalated drain to cancel."
+
+[[builtins]]
+receiver = "Process"
+method = "shutdown_reason"
+kind = "cap"
+cap = "Process"
+signature = "Process.shutdown_reason() -> u32"
+params = []
+returns = "U32"
+example = "pub fn main() uses { Process } { assert Process.shutdown_reason() == 0u32 }"
+targets = ["vm", "jit", "native"]
+doc = "Returns the canonical exit reason discriminant (0..=9)."
+
+[[builtins]]
+receiver = "Process"
+method = "shutdown_phase"
+kind = "cap"
+cap = "Process"
+signature = "Process.shutdown_phase() -> u32"
+params = []
+returns = "U32"
+example = "pub fn main() uses { Process } { assert Process.shutdown_phase() == 0u32 }"
+targets = ["vm", "jit", "native"]
+doc = "Returns the current shutdown lifecycle phase discriminant (0..=5)."
+
+[[builtins]]
+receiver = "Process"
+method = "set_shutdown_phase"
+kind = "cap"
+cap = "Process"
+signature = "Process.set_shutdown_phase(phase: u32)"
+params = ["U32"]
+returns = "Unit"
+example = "pub fn main() uses { Process } { Process.set_shutdown_phase(0u32) }"
+targets = ["vm", "jit", "native"]
+doc = "Sets the current shutdown lifecycle phase discriminant (0..=5)."
+
+[[builtins]]
+receiver = "Process"
+method = "mark_stopped"
+kind = "cap"
+cap = "Process"
+signature = "Process.mark_stopped(reason: u32, exit_code: i32, timed_out: bool, completed: u64, cancelled: u64)"
+params = ["U32", "I32", "Bool", "U64", "U64"]
+returns = "Unit"
+example = "pub fn main() uses { Process } { Process.mark_stopped(0u32, 0i32, false, 0u64, 0u64) }"
+targets = ["vm", "jit", "native"]
+doc = "Records final shutdown status and unblocks console-close waiters."
+
+[[builtins]]
+receiver = "Process"
+method = "child_scope_open"
+kind = "cap"
+cap = "Process"
+signature = "Process.child_scope_open() -> Result<u64, IoError>"
+params = []
+returns = "Result<U64, IoError>"
+example = "pub fn main() uses { Process } { match Process.child_scope_open() { Ok(h) => { let _ = Process.child_scope_close(h, 0u64) }, Err(_) => { assert false } } }"
+targets = ["native"]
+doc = "Opens a child process scope that terminates all descendants on close or parent death."
+
+[[builtins]]
+receiver = "Process"
+method = "child_spawn"
+kind = "cap"
+cap = "Process"
+signature = "Process.child_spawn(scope: u64, cmd: str, args_nul: [u8]) -> Result<u64, IoError>"
+params = ["U64", "Str", "[u8]"]
+returns = "Result<U64, IoError>"
+example = "pub fn main() uses { Process } { if false { let _ = Process.child_spawn(0u64, \"/bin/true\", \"\".as_bytes()) } }"
+targets = ["native"]
+doc = "Spawns a child process bound to the given scope handle."
+
+[[builtins]]
+receiver = "Process"
+method = "child_wait"
+kind = "cap"
+cap = "Process"
+signature = "Process.child_wait(scope: u64, child: u64, timeout_ms: u64) -> Result<i32, IoError>"
+params = ["U64", "U64", "U64"]
+returns = "Result<I32, IoError>"
+example = "pub fn main() uses { Process } { if false { let _ = Process.child_wait(0u64, 0u64, 100u64) } }"
+targets = ["native"]
+doc = "Waits up to timeout_ms for a scoped child process to exit."
+
+[[builtins]]
+receiver = "Process"
+method = "child_kill"
+kind = "cap"
+cap = "Process"
+signature = "Process.child_kill(scope: u64, child: u64, grace_ms: u64) -> Result<(), IoError>"
+params = ["U64", "U64", "U64"]
+returns = "Result<Unit, IoError>"
+example = "pub fn main() uses { Process } { if false { let _ = Process.child_kill(0u64, 0u64, 100u64) } }"
+targets = ["native"]
+doc = "Terminates a scoped child process tree within grace_ms."
+
+[[builtins]]
+receiver = "Process"
+method = "child_scope_close"
+kind = "cap"
+cap = "Process"
+signature = "Process.child_scope_close(scope: u64, grace_ms: u64) -> Result<(), IoError>"
+params = ["U64", "U64"]
+returns = "Result<Unit, IoError>"
+example = "pub fn main() uses { Process } { if false { let _ = Process.child_scope_close(0u64, 100u64) } }"
+targets = ["native"]
+doc = "Terminates all remaining children in the scope and releases its handle."
 
 [[builtins]]
 receiver = "Process"

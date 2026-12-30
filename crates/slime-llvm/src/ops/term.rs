@@ -89,12 +89,12 @@ impl<'a> FnEmitter<'a> {
                     // The callee receives a copy. Reuse the source address
                     // when no storage conversion or move cleanup is required.
                     if let (Some(prefix), Operand::Copy(p) | Operand::Move(p)) = (&indirect, a) {
-                        if self.place_width(p).is_none() && !self.m.type_needs_drop(ty) {
+                        if self.place_narrow_shape(p).is_none() && !self.m.type_needs_drop(ty) {
                             let (ptr, _) = self.emit_place_ptr(p)?;
                             arg_strs.push(format!("{prefix} {ptr}"));
                             continue;
                         }
-                        if self.place_width(p).is_none()
+                        if self.place_narrow_shape(p).is_none()
                             && is_large_copy_type(self.m, ty, self.opts.target)
                         {
                             let (src_ptr, src_ty) = self.emit_place_ptr(p)?;
@@ -395,8 +395,9 @@ impl<'a> FnEmitter<'a> {
                     self.tbaa.cold_trap_false()
                 );
             } else {
+                let elem_shape = self.view_shapes[slid.index()].as_ref().and_then(|s| s.elem_shape(&elem));
                 let (data_p, len_i64, len_i32, _, _, len_bad, nz_pbad) =
-                    self.emit_slice_header_conds(&sptr, &elem, self.view_widths[slid.index()]);
+                    self.emit_slice_header_conds(&sptr, &elem, elem_shape.as_ref());
                 cached_slices.insert(slid, (data_p, len_i64.clone(), len_i32));
                 let lim_lbl = self.next_lbl("lp_lim");
                 let _ = writeln!(
@@ -652,7 +653,7 @@ impl<'a> FnEmitter<'a> {
             self.m,
             self.f,
             self.opts.target,
-            &self.view_widths,
+            &self.view_shapes,
             &self.preheader_redirects,
             plan,
         ) else {
@@ -702,7 +703,7 @@ impl<'a> FnEmitter<'a> {
             out_ty: info.out_ty.clone(),
         });
         for l in &self.f.locals {
-            let lty = storage_type(self.m, &l.ty, helper.view_widths[l.id.index()]);
+            let lty = shaped_storage_type(self.m, &l.ty, helper.view_shapes[l.id.index()].as_ref());
             if lty != "{}" {
                 let _ = writeln!(helper.out, "  %l{} = alloca {lty}", l.id.0);
             }

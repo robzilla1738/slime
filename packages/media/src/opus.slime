@@ -1,0 +1,310 @@
+//! Ogg container parser (with strict Ogg CRC-32 verification) and RFC 7845 /
+//! RFC 6716 Opus header, `OpusTags`, and TOC packet framing parser.
+//! Full SILK/CELT waveform synthesis returns explicit `UnsupportedCodec` (never fake PCM).
+
+use super.common.{
+    MediaError, MediaLimits, AudioPcm, media_err,
+    checked_add_usize, read_u16_le, read_u32_le, read_u64_le,
+    make_ogg_crc32_table, ogg_crc32_update,
+}
+
+@copy
+pub enum OpusMode {
+    SilkOnly,
+    Hybrid,
+    CeltOnly,
+}
+
+@copy
+pub struct OpusHead {
+    pub version: u8,
+    pub channels: u8,
+    pub pre_skip: u16,
+    pub input_sample_rate: u32,
+    pub output_gain_q8: i16,
+    pub mapping_family: u8,
+}
+
+@copy
+pub struct OpusPacketInfo {
+    pub config: u8,
+    pub mode: OpusMode,
+    pub bandwidth_khz: u8,
+    pub frame_duration_us: u32,
+    pub stereo: bool,
+    pub code: u8,
+    pub frame_count: usize,
+    pub is_vbr: bool,
+    pub has_padding: bool,
+}
+
+@copy
+pub struct OpusStreamInfo {
+    pub head: OpusHead,
+    pub serial_number: u32,
+    pub page_count: usize,
+    pub packet_count: usize,
+    pub last_granule: u64,
+    pub has_opus_tags: bool,
+}
+
+fn match_bytes8(data: [u8], pos: usize, b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, b7: u8) -> bool {
+    data.len().saturating_sub(pos) >= 8usize &&
+        data[pos] == b0 && data[pos + 1usize] == b1 && data[pos + 2usize] == b2 && data[pos + 3usize] == b3 &&
+        data[pos + 4usize] == b4 && data[pos + 5usize] == b5 && data[pos + 6usize] == b6 && data[pos + 7usize] == b7
+}
+
+fn parse_opus_head(pkt: [u8], offset: usize) -> Result<OpusHead, MediaError> {
+    if pkt.len() < 19usize {
+        return Err(media_err(.Truncated, offset, 1000u32))
+    }
+    if !match_bytes8(pkt, 0usize, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8) {
+        return Err(media_err(.InvalidMagic, offset, 1001u32))
+    }
+    let ver = pkt[8usize]
+    if ver == 0u8 || (ver & 0xf0u8) != 0u8 {
+        return Err(media_err(.UnsupportedFeature, offset + 8usize, 1002u32))
+    }
+    let ch = pkt[9usize]
+    if ch == 0u8 {
+        return Err(media_err(.InvalidHeader, offset + 9usize, 1003u32))
+    }
+    let pre_skip = read_u16_le(pkt, 10usize)?
+    let rate = read_u32_le(pkt, 12usize)?
+    let gain_u = read_u16_le(pkt, 16usize)?.to_u32()
+    let gain = (if gain_u >= 32768u32 { gain_u.to_i32() - 65536i32 } else { gain_u.to_i32() }).to_i16()
+    let fam = pkt[18usize]
+    if fam == 0u8 && ch > 2u8 {
+        return Err(media_err(.InvalidHeader, offset + 18usize, 1004u32))
+    }
+    if fam != 0u8 && pkt.len() < 21usize + ch.to_usize() {
+        return Err(media_err(.Truncated, offset + 19usize, 1005u32))
+    }
+    Ok(OpusHead {
+        version: ver,
+        channels: ch,
+        pre_skip: pre_skip,
+        input_sample_rate: rate,
+        output_gain_q8: gain,
+        mapping_family: fam,
+    })
+}
+
+/// Parses an RFC 6716 Opus packet TOC and frame-packing header with full bounds validation.
+pub fn parse_opus_packet(pkt: [u8], offset: usize) -> Result<OpusPacketInfo, MediaError> {
+    if pkt.len() == 0usize {
+        return Err(media_err(.Empty, offset, 1010u32))
+    }
+    let toc = pkt[0usize].to_u32()
+    let config = (toc >> 3u32) & 0x1fu32
+    let stereo = ((toc >> 2u32) & 1u32) != 0u32
+    let code = (toc & 3u32).to_u8()
+    let mode = if config < 12u32 {
+        OpusMode.SilkOnly
+    } else if config < 16u32 {
+        OpusMode.Hybrid
+    } else {
+        OpusMode.CeltOnly
+    }
+    let bw = if config < 4u32 { 4u8 }
+        else if config < 8u32 { 6u8 }
+        else if config < 12u32 { 8u8 }
+        else if config < 14u32 { 12u8 }
+        else if config < 16u32 { 20u8 }
+        else if config < 20u32 { 4u8 }
+        else if config < 24u32 { 8u8 }
+        else if config < 28u32 { 12u8 }
+        else { 20u8 }
+    let dur = if config < 12u32 {
+        let s = config & 3u32
+        if s == 0u32 { 10000u32 } else if s == 1u32 { 20000u32 } else if s == 2u32 { 40000u32 } else { 60000u32 }
+    } else if config < 16u32 {
+        if (config & 1u32) == 0u32 { 10000u32 } else { 20000u32 }
+    } else {
+        let s = config & 3u32
+        if s == 0u32 { 2500u32 } else if s == 1u32 { 5000u32 } else if s == 2u32 { 10000u32 } else { 20000u32 }
+    }
+    let mut fc = 1usize
+    let mut is_vbr = false
+    let mut has_pad = false
+    if code == 1u8 || code == 2u8 {
+        if pkt.len() < 2usize {
+            return Err(media_err(.Truncated, offset, 1011u32))
+        }
+        fc = 2usize
+        is_vbr = code == 2u8
+    } else if code == 3u8 {
+        if pkt.len() < 2usize {
+            return Err(media_err(.Truncated, offset, 1012u32))
+        }
+        let fbyte = pkt[1usize]
+        is_vbr = (fbyte & 0x80u8) != 0u8
+        has_pad = (fbyte & 0x40u8) != 0u8
+        fc = (fbyte & 0x3fu8).to_usize()
+        if fc == 0usize || fc > 48usize {
+            return Err(media_err(.InvalidData, offset + 1usize, 1013u32))
+        }
+        if has_pad {
+            let mut p = 2usize
+            let mut total_pad = 0usize
+            while true {
+                if p >= pkt.len() {
+                    return Err(media_err(.Truncated, offset + p, 1014u32))
+                }
+                let pb = pkt[p].to_usize()
+                p += 1usize
+                if pb == 255usize {
+                    total_pad += 254usize
+                } else {
+                    total_pad += pb
+                    break
+                }
+                if total_pad > pkt.len() {
+                    return Err(media_err(.InvalidData, offset + p, 1015u32))
+                }
+            }
+            if pkt.len().saturating_sub(p) < total_pad {
+                return Err(media_err(.InvalidData, offset + p, 1016u32))
+            }
+        }
+    }
+    Ok(OpusPacketInfo {
+        config: config.to_u8(),
+        mode: mode,
+        bandwidth_khz: bw,
+        frame_duration_us: dur,
+        stereo: stereo,
+        code: code,
+        frame_count: fc,
+        is_vbr: is_vbr,
+        has_padding: has_pad,
+    })
+}
+
+/// Parses an Ogg/Opus file verifying every page's Ogg CRC-32, `OpusHead`, `OpusTags`, and packet TOCs.
+pub fn probe_opus_ogg(data: [u8], limits: MediaLimits) -> Result<OpusStreamInfo, MediaError> {
+    if data.len() == 0usize {
+        return Err(media_err(.Empty, 0usize, 1020u32))
+    }
+    if data.len() > limits.max_input_bytes {
+        return Err(media_err(.LimitExceeded, 0usize, 1021u32))
+    }
+    let tbl = make_ogg_crc32_table()
+    let mut pos = 0usize
+    let mut pages = 0usize
+    let mut packets = 0usize
+    let mut saw_head = false
+    let mut saw_tags = false
+    let mut head = OpusHead {
+        version: 0u8,
+        channels: 0u8,
+        pre_skip: 0u16,
+        input_sample_rate: 0u32,
+        output_gain_q8: 0i16,
+        mapping_family: 0u8,
+    }
+    let mut serial = 0u32
+    let mut last_granule = 0u64
+    let mut pending_pkt: Vec<u8> = Vec.new()
+    while pos < data.len() {
+        pages += 1usize
+        if pages > limits.max_frames {
+            return Err(media_err(.LimitExceeded, pos, 1022u32))
+        }
+        if data.len().saturating_sub(pos) < 27usize {
+            return Err(media_err(.Truncated, pos, 1023u32))
+        }
+        if data[pos] != 79u8 || data[pos + 1usize] != 103u8 || data[pos + 2usize] != 103u8 || data[pos + 3usize] != 83u8 {
+            return Err(media_err(.InvalidMagic, pos, 1024u32))
+        }
+        if data[pos + 4usize] != 0u8 {
+            return Err(media_err(.UnsupportedFeature, pos + 4usize, 1025u32))
+        }
+        let nsegs = data[pos + 26usize].to_usize()
+        let hdr_len = 27usize + nsegs
+        if data.len().saturating_sub(pos) < hdr_len {
+            return Err(media_err(.Truncated, pos + 26usize, 1026u32))
+        }
+        let mut body_len = 0usize
+        let mut s = 0usize
+        while s < nsegs {
+            body_len += data[pos + 27usize + s].to_usize()
+            s += 1usize
+        }
+        let page_end = checked_add_usize(pos + hdr_len, body_len, pos)?
+        if page_end > data.len() {
+            return Err(media_err(.Truncated, pos + hdr_len, 1027u32))
+        }
+        // Verify Ogg page CRC-32 with bytes 22..26 zeroed.
+        let want_crc = read_u32_le(data, pos + 22usize)?
+        let mut crc = ogg_crc32_update(tbl, 0u32, data[pos..(pos + 22usize)])
+        let zeros: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        crc = ogg_crc32_update(tbl, crc, zeros)
+        crc = ogg_crc32_update(tbl, crc, data[(pos + 26usize)..page_end])
+        if crc != want_crc {
+            return Err(media_err(.InvalidChecksum, pos + 22usize, 1028u32))
+        }
+        let granule = read_u64_le(data, pos + 6usize)?
+        let pser = read_u32_le(data, pos + 14usize)?
+        if !saw_head {
+            serial = pser
+        } else if pser == serial && granule != 0xffffffffffffffffu64 {
+            last_granule = granule
+        }
+        let mut bp = pos + hdr_len
+        s = 0usize
+        while s < nsegs {
+            let sl = data[pos + 27usize + s].to_usize()
+            let mut k = 0usize
+            while k < sl {
+                if pending_pkt.len() >= limits.max_input_bytes {
+                    return Err(media_err(.LimitExceeded, bp, 1029u32))
+                }
+                pending_pkt.push(data[bp + k])
+                k += 1usize
+            }
+            bp += sl
+            if sl < 255usize {
+                packets += 1usize
+                if packets > limits.max_frames {
+                    return Err(media_err(.LimitExceeded, bp, 1030u32))
+                }
+                if !saw_head {
+                    head = parse_opus_head(pending_pkt.as_slice(), bp)?
+                    saw_head = true
+                } else if !saw_tags {
+                    if !match_bytes8(pending_pkt.as_slice(), 0usize, 79u8, 112u8, 117u8, 115u8, 84u8, 97u8, 103u8, 115u8) {
+                        return Err(media_err(.InvalidHeader, bp, 1031u32))
+                    }
+                    saw_tags = true
+                } else {
+                    let _ = parse_opus_packet(pending_pkt.as_slice(), bp)?
+                }
+                pending_pkt = Vec.new()
+            }
+            s += 1usize
+        }
+        pos = page_end
+    }
+    if pending_pkt.len() > 0usize {
+        return Err(media_err(.Truncated, pos, 1033u32))
+    }
+    if !saw_head {
+        return Err(media_err(.InvalidHeader, 0usize, 1032u32))
+    }
+    Ok(OpusStreamInfo {
+        head: head,
+        serial_number: serial,
+        page_count: pages,
+        packet_count: packets,
+        last_granule: last_granule,
+        has_opus_tags: saw_tags,
+    })
+}
+
+/// Validates an Ogg/Opus container and all packet TOCs. SILK/CELT waveform synthesis
+/// is not yet implemented in pure Slime and returns explicit `UnsupportedCodec`.
+pub fn decode_opus_ogg(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaError> {
+    let _info = probe_opus_ogg(data, limits)?
+    Err(media_err(.UnsupportedCodec, 0usize, 1040u32))
+}

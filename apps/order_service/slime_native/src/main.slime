@@ -2189,8 +2189,89 @@ fn parse_fault_mode(s: str) -> u32 {
     else { 0u32 }
 }
 
+fn lc_signal_name(sig: u32) -> str {
+    if sig == 1u32 { "interrupt" }
+    else if sig == 2u32 { "terminate" }
+    else if sig == 3u32 { "reload" }
+    else if sig == 4u32 { "console_close" }
+    else { "none" }
+}
+
+fn lc_reason_name(reason: u32) -> str {
+    if reason == 1u32 { "interrupt" }
+    else if reason == 2u32 { "terminate" }
+    else if reason == 3u32 { "reload" }
+    else if reason == 4u32 { "console_close" }
+    else if reason == 5u32 { "interrupt_twice" }
+    else if reason == 6u32 { "terminate_twice" }
+    else if reason == 7u32 { "console_close_twice" }
+    else if reason == 8u32 { "shutdown_timeout" }
+    else if reason == 9u32 { "killed" }
+    else { "normal" }
+}
+
+fn lc_sig_from_reason(raw_reason: u32, reload_count: u32) -> u32 {
+    if raw_reason == 1u32 || raw_reason == 5u32 { 1u32 }
+    else if raw_reason == 2u32 || raw_reason == 6u32 { 2u32 }
+    else if raw_reason == 4u32 || raw_reason == 7u32 { 4u32 }
+    else if reload_count > 0u32 { 3u32 }
+    else { 0u32 }
+}
+
+fn lc_exit_code(reason: u32, graceful_zero: bool) -> i32 {
+    if graceful_zero && (reason == 0u32 || reason == 1u32 || reason == 2u32 || reason == 4u32) {
+        return 0i32
+    }
+    if reason == 0u32 { 0i32 }
+    else if reason == 1u32 || reason == 5u32 { 130i32 }
+    else if reason == 2u32 || reason == 6u32 { 143i32 }
+    else if reason == 3u32 || reason == 4u32 || reason == 7u32 { 129i32 }
+    else if reason == 8u32 { 124i32 }
+    else if reason == 9u32 { 137i32 }
+    else { 1i32 }
+}
+
+fn emit_shutdown_summary(
+    reason: u32,
+    sig: u32,
+    exit_code: i32,
+    sig_count: u32,
+    reload_count: u32,
+    timed_out: bool,
+    elapsed_ms: u64,
+    limit_ms: u64,
+    completed: u64,
+    cancelled: u64,
+) uses { Console } {
+    let mut line = String.from("{\"event\":\"shutdown\",\"reason\":\"")
+    line.push_str(lc_reason_name(reason))
+    line.push_str("\",\"signal\":\"")
+    line.push_str(lc_signal_name(sig))
+    line.push_str("\",\"exit_code\":")
+    push_i64_dec(mut line, exit_code.to_i64())
+    line.push_str(",\"signal_count\":")
+    line.push_u64_dec(sig_count.to_u64())
+    line.push_str(",\"reload_count\":")
+    line.push_u64_dec(reload_count.to_u64())
+    line.push_str(",\"timed_out\":")
+    line.push_str(if timed_out { "true" } else { "false" })
+    line.push_str(",\"elapsed_ms\":")
+    line.push_u64_dec(elapsed_ms)
+    line.push_str(",\"limit_ms\":")
+    line.push_u64_dec(limit_ms)
+    line.push_str(",\"completed_tasks\":")
+    line.push_u64_dec(completed)
+    line.push_str(",\"cancelled_tasks\":")
+    line.push_u64_dec(cancelled)
+    line.push_str("}")
+    Console.eprintln(line.as_str())
+}
+
 pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
-    Process.install_shutdown_signals()
+    let mut hup_closes_console = match Process.env("SLIME_HUP_CLOSES_CONSOLE") { Some(v) => v.as_str() == "1", None => false }
+    let mut signal_exit_codes = match Process.env("SLIME_SIGNAL_EXIT_CODES") { Some(v) => v.as_str() == "1", None => false }
+    let mut shutdown_timeout_ms = match Process.env("SLIME_SHUTDOWN_TIMEOUT_MS") { Some(v) => parse_u32_str(v.as_str(), 2000u32), None => 2000u32 }
+    if shutdown_timeout_ms < 50u32 || shutdown_timeout_ms > 30000u32 { shutdown_timeout_ms = 2000u32 }
     let trace_startup = match Process.env("SLIME_TRACE_STARTUP") { Some(v) => v.as_str() == "1", None => false }
     if trace_startup { Console.eprintln("slime-startup main") }
     let mut db_path = match Process.env("SLIME_W5_DB") { Some(v) => v, None => String.new() }
@@ -2228,9 +2309,17 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
             if v >= 1u32 && v <= 5000u32 { busy_ms = v }
             ai = ai + 2u32
         }
+        else if a == "--shutdown-timeout-ms" && ai + 1u32 < argc {
+            let v = parse_u32_str(Process.arg(ai + 1u32).as_str(), 2000u32)
+            if v >= 50u32 && v <= 30000u32 { shutdown_timeout_ms = v }
+            ai = ai + 2u32
+        }
+        else if a == "--close-on-hup" { hup_closes_console = true; ai = ai + 1u32 }
+        else if a == "--signal-exit-codes" { signal_exit_codes = true; ai = ai + 1u32 }
         else if a == "--wasm" && ai + 1u32 < argc { ai = ai + 2u32 }
         else { ai = ai + 1u32 }
     }
+    Process.install_signals(if hup_closes_console { 1u32 } else { 0u32 })
     if db_path.len() == 0usize {
         Console.eprintln("{\"error\":\"missing_db_arg\"}")
         Process.exit(1)
@@ -2260,6 +2349,12 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
     let cfg_cap = capacity
     let cfg_max_conns = max_conns
     let cfg_timeout = timeout_ms
+    let cfg_shutdown_ms = shutdown_timeout_ms.to_u64()
+    let lc_timed_out = AtomicU64.new(0u64)
+    let lc_completed = AtomicU64.new(0u64)
+    let lc_cancelled = AtomicU64.new(0u64)
+    let lc_reloads = AtomicU64.new(0u64)
+    let lc_elapsed_ms = AtomicU64.new(0u64)
 
     tasks {
         spawn {
@@ -2271,9 +2366,20 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
             run_writer(db_p, cfg_fault, cfg_busy, job_ch, reply_ch, ready_ch, cancel_mask)
         }
         spawn {
-            let db_ok = match ready_ch.recv_wait(18446744073709551615u64) {
-                RecvWaitResult.Item(v) => v == 1u32,
-                _ => false,
+            let mut db_ok = false
+            let mut ready_done = false
+            while !ready_done {
+                match ready_ch.recv_wait(Clock.deadline_after_ns(50000000u64)) {
+                    RecvWaitResult.Item(v) => { db_ok = v == 1u32; ready_done = true },
+                    RecvWaitResult.TimedOut => {
+                        if Process.shutdown_requested() {
+                            job_ch.close()
+                            Process.set_shutdown_phase(3u32)
+                            return
+                        }
+                    },
+                    _ => { db_ok = false; ready_done = true },
+                }
             }
             if !db_ok {
                 Console.eprintln("{\"event\":\"writer_not_ready\"}")
@@ -2360,14 +2466,45 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
             let mut flush_slots: Vec<usize> = Vec.with_capacity(cfg_max_conns)
             let mut ready_slots: Vec<usize> = Vec.with_capacity(cfg_max_conns)
             let mut shutting_down = false
+            let mut shutdown_start_ns = 0u64
+            let mut shutdown_dl = 0u64
+            let mut shutdown_timed_out = false
+            let mut shutdown_forced = false
+            let mut reload_count = 0u32
+            let mut completed_tasks = 0u64
+            let mut cancelled_tasks = 0u64
             let mut loop_done = false
             while !loop_done {
                 progress[0] = 0u32
                 progress[1] = 0u32
-                if Process.shutdown_requested() { shutting_down = true }
+                let mut polling_sigs = true
+                while polling_sigs {
+                    let sig = Process.poll_signal()
+                    if sig == 0u32 {
+                        polling_sigs = false
+                    } else if sig == 3u32 {
+                        reload_count = reload_count + 1u32
+                        let mut rl = String.from("{\"event\":\"reload\",\"signal\":\"reload\",\"reload_count\":")
+                        rl.push_u64_dec(reload_count.to_u64())
+                        rl.push_str("}")
+                        Console.eprintln(rl.as_str())
+                    } else if !shutting_down {
+                        shutting_down = true
+                        shutdown_start_ns = Clock.now_ns()
+                        shutdown_dl = shutdown_start_ns + cfg_shutdown_ms * 1000000u64
+                        Process.set_shutdown_phase(1u32)
+                    }
+                }
+                if !shutting_down && Process.shutdown_requested() {
+                    shutting_down = true
+                    shutdown_start_ns = Clock.now_ns()
+                    shutdown_dl = shutdown_start_ns + cfg_shutdown_ms * 1000000u64
+                    Process.set_shutdown_phase(1u32)
+                }
 
                 let mut next_dl = if shutting_down {
-                    Clock.deadline_after_ns(50000000u64)
+                    let step_dl = Clock.deadline_after_ns(20000000u64)
+                    if shutdown_dl < step_dl { shutdown_dl } else { step_dl }
                 } else {
                     Clock.deadline_after_ns(1000000000u64)
                 }
@@ -2401,6 +2538,7 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
                             req_deadline, life_deadline, mut out_buf, mut out_len,
                             mut out_pos, mut close_after, mut progress,
                         )
+                        completed_tasks = completed_tasks + 1u64
                         if fcs < cfg_max_conns && phases[fcs] == 3u32 {
                             flush_slots.push(fcs)
                         }
@@ -2415,6 +2553,7 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
                                         req_deadline, life_deadline, mut out_buf, mut out_len,
                                         mut out_pos, mut close_after, mut progress,
                                     )
+                                    completed_tasks = completed_tasks + 1u64
                                     if rcs < cfg_max_conns && phases[rcs] == 3u32 {
                                         flush_slots.push(rcs)
                                     }
@@ -2586,29 +2725,78 @@ pub fn main() -> i32 uses { Net, Http, Db, Fs, Clock, Process, Console } {
                     }
                 }
 
+                if !shutting_down && Process.shutdown_requested() {
+                    shutting_down = true
+                    shutdown_start_ns = Clock.now_ns()
+                    shutdown_dl = shutdown_start_ns + cfg_shutdown_ms * 1000000u64
+                    Process.set_shutdown_phase(1u32)
+                }
                 if shutting_down {
+                    let esc = Process.shutdown_escalated()
+                    let over = now >= shutdown_dl
                     let mut busy_jobs = 0u32
                     let mut ji = 0usize
                     while ji < cfg_cap { busy_jobs = busy_jobs + job_busy[ji]; ji = ji + 1usize }
-                    if busy_jobs == 0u32 {
-                        let mut flushing = 0u32
-                        let mut ci = 0usize
-                        while ci < conn_slots.len() {
-                            let s = conn_slots[ci]
-                            if phases[s] == 2u32 || phases[s] == 3u32 { flushing = flushing + 1u32 }
-                            ci = ci + 1usize
+                    let mut flushing = 0u32
+                    let mut ci = 0usize
+                    while ci < conn_slots.len() {
+                        let s = conn_slots[ci]
+                        if phases[s] == 2u32 || phases[s] == 3u32 { flushing = flushing + 1u32 }
+                        ci = ci + 1usize
+                    }
+                    if busy_jobs == 0u32 && flushing == 0u32 {
+                        loop_done = true
+                    } else if esc || over {
+                        shutdown_forced = true
+                        if over && !esc {
+                            shutdown_timed_out = true
+                            Process.set_shutdown_phase(4u32)
+                        } else {
+                            Process.set_shutdown_phase(2u32)
                         }
-                        if flushing == 0u32 { loop_done = true }
+                        let mut cj = 0usize
+                        while cj < cfg_cap {
+                            if job_busy[cj] != 0u32 {
+                                mark_job_cancelled(cancel_mask, cj.to_u32())
+                                cancelled_tasks = cancelled_tasks + 1u64
+                            }
+                            cj = cj + 1usize
+                        }
+                        loop_done = true
                     }
                 }
             }
 
+            Process.set_shutdown_phase(3u32)
             for st in conns { let _ = st.close() }
-            let _ = job_ch.send_wait(WriterJob { kind: 0u32, conn_slot: 0u32, conn_gen: 0u64, job_slot: 0u32, deadline_ns: 0u64, key: String.new(), hash: String.new(), canon_csv: String.new(), close_after: false }, 18446744073709551615u64)
+            if !shutdown_forced {
+                let _ = job_ch.send_wait(WriterJob { kind: 0u32, conn_slot: 0u32, conn_gen: 0u64, job_slot: 0u32, deadline_ns: 0u64, key: String.new(), hash: String.new(), canon_csv: String.new(), close_after: false }, shutdown_dl)
+            }
             job_ch.close()
+            if shutdown_forced {
+                reply_ch.close()
+            }
             let _ = listener.close()
+            lc_timed_out.store(if shutdown_timed_out { 1u64 } else { 0u64 })
+            lc_completed.store(completed_tasks)
+            lc_cancelled.store(cancelled_tasks)
+            lc_reloads.store(reload_count.to_u64())
+            let elapsed_ns = if shutdown_start_ns > 0u64 && Clock.now_ns() >= shutdown_start_ns { Clock.now_ns() - shutdown_start_ns } else { 0u64 }
+            lc_elapsed_ms.store(elapsed_ns / 1000000u64)
         }
     }
-    Process.exit(0)
-    0
+    let raw_reason = Process.shutdown_reason()
+    let timed_out = lc_timed_out.load() != 0u64
+    let reason = if timed_out { 8u32 } else { raw_reason }
+    let reloads = lc_reloads.load().to_u32()
+    let sig_count = Process.shutdown_count()
+    let sig = lc_sig_from_reason(raw_reason, reloads)
+    let exit_code = lc_exit_code(reason, !signal_exit_codes)
+    let completed = lc_completed.load()
+    let cancelled = lc_cancelled.load()
+    let elapsed_ms = lc_elapsed_ms.load()
+    Process.mark_stopped(reason, exit_code, timed_out, completed, cancelled)
+    emit_shutdown_summary(reason, sig, exit_code, sig_count, reloads, timed_out, elapsed_ms, cfg_shutdown_ms, completed, cancelled)
+    Process.exit(exit_code)
+    exit_code
 }
