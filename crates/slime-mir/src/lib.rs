@@ -62,7 +62,7 @@ pub use trap::{
 pub use types::{
     align_up, BlockId, BuildProfile, CapabilitySet, ElemTypeId, EnumDef, EnumId, FieldDef,
     FieldLayout, FuncId, FuncSig, FuncSigId, GlobalId, GpuParamAttr, GpuStage, LayoutRule, LocalId,
-    ExternFnId, SoaColumnLayout, StructDef, StructId, StructLayout, TableDef, TableId,
+    ExternFnId, NarrowShape, SoaColumnLayout, StructDef, StructId, StructLayout, TableDef, TableId,
     TableSoaLayout, BufferLayout, TableTypeDef, TrapCode, Type, VariantDef, VtableId,
 };
 pub use verify::{place_type, verify_module};

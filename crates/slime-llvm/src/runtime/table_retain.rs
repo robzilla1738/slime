@@ -130,16 +130,16 @@ pub(crate) fn emit_table_retain_mut(
         .iter()
         .enumerate()
         .map(|(i, (_, ty))| {
-            let width = match elem_ty {
-                Type::Struct(id) => field_width(em.m, id, i, em.opts.target),
+            let shape = match elem_ty {
+                Type::Struct(id) => field_narrow_shape(em.m, id, i, em.opts.target),
                 _ => None,
             };
-            storage_type(em.m, ty, width)
+            shaped_storage_type(em.m, ty, shape.as_ref())
         })
         .collect();
     let col_sizes: Vec<u64> = col_specs.iter().enumerate().map(|(i, (_, ty))| {
-        let width = match elem_ty { Type::Struct(id) => field_width(em.m, id, i, em.opts.target), _ => None };
-        storage_layout(em.m, ty, em.opts.target, width).0 as u64
+        let shape = match elem_ty { Type::Struct(id) => field_narrow_shape(em.m, id, i, em.opts.target), _ => None };
+        shaped_storage_layout(em.m, ty, em.opts.target, shape.as_ref()).0 as u64
     }).collect();
     let has_nonzero_col = col_sizes.iter().any(|&sz| sz > 0);
     let col_tbaa: Vec<String> = col_specs.iter().enumerate().map(|(i, (_, ty))| em.tbaa.col_suffix(i, ty)).collect();
@@ -1171,13 +1171,11 @@ fn emit_buffer_retain_mut(
     callback: &slime_mir::FuncId,
     extra_args: &[Operand],
 ) -> Result<(), CodegenError> {
-    let bits = em.m.table_types[etid as usize]
-        .buffer
-        .as_ref()
-        .and_then(|b| b.narrow_bits)
-        .filter(|_| em.opts.target == Target::Native);
+    let shape = (em.opts.target == Target::Native)
+        .then(|| em.m.buffer_narrow_shape(slime_mir::ElemTypeId(etid)))
+        .flatten();
     let row_lty = llvm_type(em.m, elem_ty);
-    let stored = storage_type(em.m, elem_ty, bits);
+    let stored = shaped_storage_type(em.m, elem_ty, shape.as_ref());
     let needs_drop = em.m.type_needs_drop(elem_ty);
     let cb_name = em.m.functions[callback.index()].name.clone();
     let mut extra_vals = Vec::with_capacity(extra_args.len());
@@ -1218,10 +1216,15 @@ fn emit_buffer_retain_mut(
     let _ = writeln!(em.out, "  {r64} = zext i32 {r} to i64");
     let _ = writeln!(em.out, "  {rp} = getelementptr {stored}, ptr {data}, i64 {r64}");
     let _ = writeln!(em.out, "  {raw} = load {stored}, ptr {rp}");
-    if stored != row_lty {
-        let ext = if *elem_ty == Type::I32 { "sext" } else { "zext" };
-        let wide = em.next_tmp();
-        let _ = writeln!(em.out, "  {wide} = {ext} {stored} {raw} to {row_lty}");
+    if let Some(s) = shape.as_ref().filter(|_| stored != row_lty) {
+        let mut tmp = em.tmp;
+        let mut next = || {
+            let id = tmp;
+            tmp += 1;
+            format!("%t{id}")
+        };
+        let wide = buffer::emit_convert(&mut em.out, &mut next, em.m, &raw, elem_ty, s, true);
+        em.tmp = tmp;
         let _ = writeln!(em.out, "  store {row_lty} {wide}, ptr {row_buf}");
     } else {
         let _ = writeln!(em.out, "  store {row_lty} {raw}, ptr {row_buf}");
@@ -1239,9 +1242,15 @@ fn emit_buffer_retain_mut(
     let _ = writeln!(em.out, "  {uv} = load {row_lty}, ptr {row_buf}");
     let _ = writeln!(em.out, "  {w64} = zext i32 {w} to i64");
     let _ = writeln!(em.out, "  {wp} = getelementptr {stored}, ptr {data}, i64 {w64}");
-    if stored != row_lty {
-        let pk = em.next_tmp();
-        let _ = writeln!(em.out, "  {pk} = trunc {row_lty} {uv} to {stored}");
+    if let Some(s) = shape.as_ref().filter(|_| stored != row_lty) {
+        let mut tmp = em.tmp;
+        let mut next = || {
+            let id = tmp;
+            tmp += 1;
+            format!("%t{id}")
+        };
+        let pk = buffer::emit_convert(&mut em.out, &mut next, em.m, &uv, elem_ty, s, false);
+        em.tmp = tmp;
         let _ = writeln!(em.out, "  store {stored} {pk}, ptr {wp}");
     } else {
         let _ = writeln!(em.out, "  store {row_lty} {uv}, ptr {wp}");
@@ -1310,6 +1319,7 @@ mod tests {
             carried_transfer: vec![],
             lexical_scopes: vec![],
             narrow_views: Default::default(),
+            narrow_local_shapes: Default::default(),
             call_cleanup: Default::default(),
             trap_cleanup: Default::default(),
             locals: vec![LocalDecl { id: row, name: "p".into(), ty: row_ref, is_temporary: false, mutable: true, span: Span::synthetic() }],

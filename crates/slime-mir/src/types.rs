@@ -34,6 +34,42 @@ id_type!(GlobalId);
 id_type!(LocalId);
 id_type!(BlockId);
 
+/// Recursive physical integer bit-width descriptor for aggregates whose
+/// narrow elements (`i8`/`u8`/`i16`/`u16`) are widened to 32-bit MIR carriers.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum NarrowShape {
+    /// Scalar integer or (nested) fixed array whose leaf integer elements occupy `bits` (8 or 16).
+    Bits(u32),
+    /// Fixed array whose elements carry a composite shape (e.g. `[(u8, [u8; 4]); 2]`).
+    Array(Box<NarrowShape>),
+    /// Tuple whose elements may individually carry narrow storage shapes.
+    Tuple(Vec<Option<NarrowShape>>),
+}
+
+impl NarrowShape {
+    pub const fn as_bits(&self) -> Option<u32> {
+        match self {
+            Self::Bits(bits) => Some(*bits),
+            _ => None,
+        }
+    }
+
+    pub fn elem_shape(&self, elem_ty: &Type) -> Option<Self> {
+        match self {
+            Self::Bits(bits) => elem_ty.is_int_or_int_array().then_some(Self::Bits(*bits)),
+            Self::Array(inner) => Some((**inner).clone()),
+            Self::Tuple(_) => None,
+        }
+    }
+
+    pub fn field_shape(&self, index: usize) -> Option<Self> {
+        match self {
+            Self::Tuple(fields) => fields.get(index).cloned().flatten(),
+            _ => None,
+        }
+    }
+}
+
 /// Core MIR type system covering primitives, linear-algebra types, aggregates,
 /// SoA tables, generational handles, non-escaping scoped views, and function refs.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -66,6 +102,13 @@ pub enum Type {
 impl Type {
     pub fn is_int(&self) -> bool {
         matches!(self, Type::I32 | Type::I64 | Type::U32 | Type::U64)
+    }
+
+    pub fn is_int_or_int_array(&self) -> bool {
+        match self {
+            Type::Array(elem, _) => elem.is_int_or_int_array(),
+            _ => self.is_int(),
+        }
     }
 
     pub fn is_signed_int(&self) -> bool {

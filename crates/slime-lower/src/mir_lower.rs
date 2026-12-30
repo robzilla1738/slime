@@ -964,6 +964,8 @@ fn registered_contracts_match(registered: &Module, previous: &Module) -> bool {
         && previous.func_sigs == registered.func_sigs
         && previous.adapted_slice_elements == registered.adapted_slice_elements
         && previous.narrow_fields == registered.narrow_fields
+        && previous.narrow_field_shapes == registered.narrow_field_shapes
+        && previous.narrow_buffer_shapes == registered.narrow_buffer_shapes
         && previous.linear_structs == registered.linear_structs
         && previous.view_structs == registered.view_structs
         && previous.owned_structs == registered.owned_structs
@@ -1172,6 +1174,7 @@ fn registered_function_contract_matches(previous: &Function, registered: &Functi
             .zip(&registered.carried_transfer)
             .all(|(a, b)| (&a.value, a.certainty, a.origin) == (&b.value, b.certainty, b.origin))
         && previous.narrow_views == registered.narrow_views
+        && previous.narrow_local_shapes == registered.narrow_local_shapes
         && previous.ret_ty == registered.ret_ty
         && previous.gpu_io == registered.gpu_io
         && previous.return_loan_shared_mask == registered.return_loan_shared_mask
