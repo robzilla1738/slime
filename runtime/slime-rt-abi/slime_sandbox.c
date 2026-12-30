@@ -125,13 +125,13 @@ static void close_inherited_fds(int keep_fd) {
 }
 
 static uint32_t apply_os_confinement(uint32_t flags, int *out_ok) {
-    uint32_t applied = 0u;
     uint32_t need = flags & (SLIME_SANDBOX_CONFINE_FS | SLIME_SANDBOX_CONFINE_NET);
     if (need == 0u) {
         *out_ok = 1;
         return 0u;
     }
 #ifdef __linux__
+    uint32_t applied = 0u;
     int fs_ok = !(need & SLIME_SANDBOX_CONFINE_FS);
     int net_ok = !(need & SLIME_SANDBOX_CONFINE_NET);
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {

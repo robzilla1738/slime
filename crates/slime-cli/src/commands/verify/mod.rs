@@ -6,7 +6,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     name: r##"verify"##,
     about: r##"Verify trusted primitive obligations and workspace bans"##,
     help: &[
-        HelpBlock { order: 124, text: r##"  verify [<file|pkg>] [--strict] [--forbid-trusted] [--json]
+        HelpBlock { order: 125, text: r##"  verify [<file|pkg>] [--strict] [--forbid-trusted] [--json]
                                                  Verify trusted obligations and workspace bans"## },
     ],
     options: &[
