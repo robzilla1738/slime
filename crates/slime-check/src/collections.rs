@@ -204,7 +204,13 @@ impl Checker<'_> {
             Ty::String if method == "push_scalar" => (vec![u32_ty], Ty::Bool, true),
             Ty::String if method == "push_str" => (vec![Ty::Str], Ty::Unit, true),
             Ty::Int(IntTy::U8) if method == "to_char" => (vec![], Ty::Char, false),
-            Ty::Float(_) if method == "to_string" => (vec![], Ty::String, false),
+            Ty::Float(_)
+            | Ty::Int(_)
+            | Ty::Bool
+            | Ty::Infer(crate::ty::InferVar {
+                kind: InferKind::Int | InferKind::Float,
+                ..
+            }) if method == "to_string" => (vec![], Ty::String, false),
             Ty::MapEntry(_, v) => match method {
                 "or_insert" => (vec![*v.clone()], Ty::MutView(v.clone()), false),
                 "or_insert_with" => (

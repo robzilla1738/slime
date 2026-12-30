@@ -171,6 +171,7 @@ variants! {
         Self::Let { is_mut: _, pattern, ty, from_clause, init, else_branch } => [pattern, ty, from_clause, init, else_branch],
         Self::Assign { target, op: _, value } => [target, value],
         Self::Expr { expr, has_semi: _ } => [expr],
+        Self::Defer { body } | Self::ErrDefer { body } => [body],
         Self::WorkgroupVar { name, ty } => [name, ty],
         Self::Item(item) => [item],
         Self::Empty => [],

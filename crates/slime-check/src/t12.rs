@@ -9,7 +9,7 @@ use slime_hir::{HirBlock, HirCallArg, HirExpr, HirExprKind, HirModule, HirStmtKi
 use slime_syntax::ast::{Literal, ParamMode, UnaryOp};
 
 use crate::checker::{collect_expr_free_locals, collect_expr_mut_free_locals, collect_pat_locals, resolve_hir_type, Checker, PlacePath};
-use crate::ty::{subst_ty, ClosureKind, InferKind, IntTy, Ty};
+use crate::ty::{subst_ty, InferKind, IntTy, Ty};
 
 /// A spawn borrows its environment until the matching tasks scope joins.
 /// Keep the sources from capture time, even if the parent later rebinds.
@@ -34,55 +34,127 @@ pub(super) fn transfer_error(
     boundary: Boundary,
     visited: &mut HashSet<(slime_hir::DefId, Boundary)>,
     require: &mut dyn FnMut(u32, Boundary),
-) -> Option<&'static str> {
+) -> Option<String> {
+    transfer_error_inner(hir, ty, boundary, visited, require)
+}
+
+fn named_field(owner_kind: &str, owner: &str, field: &str, reason: String) -> String {
+    format!("{owner_kind} `{field}` of `{owner}`: {reason}")
+}
+
+fn transfer_error_inner(
+    hir: &HirModule,
+    ty: &Ty,
+    boundary: Boundary,
+    visited: &mut HashSet<(slime_hir::DefId, Boundary)>,
+    require: &mut dyn FnMut(u32, Boundary),
+) -> Option<String> {
     match ty {
         Ty::TypeParam(index, _) => {
             require(*index, boundary);
             None
         }
-        Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::DynTrait(_) if boundary == Boundary::Transfer => {
-            Some("borrowed view cannot cross a channel/lock boundary")
+        Ty::Str | Ty::Slice(_) | Ty::View(_) if boundary == Boundary::Transfer => {
+            Some("borrowed view cannot cross a channel/lock boundary".to_owned())
         }
-        Ty::Chan(payload) | Ty::Lock(payload) => transfer_error(hir, payload, Boundary::Transfer, visited, require),
+        Ty::Chan(payload) | Ty::Lock(payload) => {
+            transfer_error_inner(hir, payload, Boundary::Transfer, visited, require)
+        }
         Ty::RecvState(t) | Ty::SendOwnedResult(t) | Ty::RecvWaitResult(t) | Ty::SendWaitResult(t) => {
-            transfer_error(hir, t, boundary, visited, require)
+            transfer_error_inner(hir, t, boundary, visited, require)
         }
-        Ty::WaitEvent(_) => Some("`@linear` handle"),
-        Ty::BuiltinHandle(hk) if !hk.is_send() => {
-            Some("handle is not Send across threads or channels")
-        }
-        Ty::BuiltinHandle(_) if boundary == Boundary::Transfer => Some("`@linear` handle"),
+        Ty::WaitEvent(_) => Some("`@linear` handle `WaitEvent`".to_owned()),
+        Ty::BuiltinHandle(hk) if !hk.is_send() => Some(format!(
+            "foreign handle `{}` is not Send across threads or channels",
+            hk.name()
+        )),
+        Ty::BuiltinHandle(hk) if boundary == Boundary::Transfer => Some(format!(
+            "`@linear` handle `{}` cannot cross a channel/lock boundary",
+            hk.name()
+        )),
         Ty::BuiltinHandle(_) => None,
-        Ty::MutPtr(_) => Some("raw mutable pointer `MutPtr<T>`"),
-        Ty::Ptr(_) => Some("raw pointer `Ptr<T>`"),
-        Ty::MutView(_) => Some("exclusive mutable view `mut ...`"),
-        Ty::Closure { kind: ClosureKind::FnMut, .. } => Some("mutable closure `FnMut`"),
-        Ty::Closure { kind: ClosureKind::FnOnce, .. } => Some("consuming closure `FnOnce`"),
-        Ty::BoxDyn(_) => Some("non-Send trait object `Box<dyn ...>`"),
-        Ty::MapEntry(..) => Some("mutable map entry handle"),
-        Ty::ColumnsView { .. } => Some("column projection view"),
-        Ty::Fn { .. } => Some("unboxed closure"),
+        Ty::MutPtr(_) => Some("raw mutable pointer `MutPtr<T>`".to_owned()),
+        Ty::Ptr(_) => Some("raw pointer `Ptr<T>`".to_owned()),
+        Ty::MutView(_) => Some("exclusive mutable view `mut ...`".to_owned()),
+        Ty::Closure { kind, .. } => Some(format!(
+            "erased closure `{}` hides its captured environment",
+            kind.as_str()
+        )),
+        Ty::BoxDyn(_) => Some("erased heap trait object `Box<dyn ...>`".to_owned()),
+        Ty::DynTrait(_) => Some("erased trait object `dyn ...` hides its concrete type".to_owned()),
+        Ty::GpuResource(_) => {
+            Some("GPU resource handle is device-only and not Send or Sync".to_owned())
+        }
+        Ty::Iter(_) => Some("iterator state is single-task and not Send or Sync".to_owned()),
+        Ty::Tape(_) | Ty::Run(..) | Ty::Branch(..) | Ty::DiffWitness(_) => {
+            Some("replay state is single-task and not Send or Sync".to_owned())
+        }
+        Ty::MapEntry(..) => Some("mutable map entry handle".to_owned()),
+        Ty::ColumnsView { .. } => Some("column projection view".to_owned()),
+        Ty::Fn { .. } => Some("unboxed closure".to_owned()),
         Ty::Option(t) | Ty::Array(t, _) | Ty::Slice(t) | Ty::VecList(t) | Ty::Table(t)
-        | Ty::Columns(t) | Ty::Set(t) | Ty::View(t) | Ty::Owned(t) | Ty::Shared(t) | Ty::Box(t) | Ty::Secret(t) => {
-            transfer_error(hir, t, boundary, visited, require)
+        | Ty::Columns(t) | Ty::Set(t) | Ty::View(t) | Ty::Owned(t) | Ty::Box(t)
+        | Ty::Secret(t) | Ty::Range(t) => {
+            transfer_error_inner(hir, t, boundary, visited, require)
         }
+        Ty::Shared(t) => transfer_error_inner(hir, t, Boundary::Transfer, visited, require)
+            .or_else(|| transfer_error_inner(hir, t, Boundary::Scoped, visited, require))
+            .map(|reason| format!("Shared<T> value must be Send and Sync: {reason}")),
         Ty::Result(a, b) | Ty::Map(a, b) => {
-            transfer_error(hir, a, boundary, visited, require).or_else(|| transfer_error(hir, b, boundary, visited, require))
+            transfer_error_inner(hir, a, boundary, visited, require)
+                .or_else(|| transfer_error_inner(hir, b, boundary, visited, require))
         }
-        Ty::Tuple(ts) => ts.iter().find_map(|t| transfer_error(hir, t, boundary, visited, require)),
+        Ty::Tuple(ts) => ts.iter().enumerate().find_map(|(i, t)| {
+            transfer_error_inner(hir, t, boundary, visited, require)
+                .map(|reason| format!("field {i} of tuple: {reason}"))
+        }),
         Ty::Named(did, args) => {
+            let name = hir
+                .def(*did)
+                .map(|d| d.name.clone())
+                .or_else(|| hir.structs.get(did).map(|s| s.name.clone()))
+                .or_else(|| hir.enums.get(did).map(|e| e.name.clone()))
+                .unwrap_or_else(|| "?".to_owned());
             if hir.def(*did).is_some_and(|d| d.attrs.is_linear) {
-                return Some("`@linear` handle");
+                return Some(format!("`@linear` handle `{name}`"));
             }
-            if boundary == Boundary::Transfer && hir.structs.get(did).is_some_and(|s| s.is_view) {
-                return Some("view struct cannot cross a channel/lock boundary");
+            if boundary == Boundary::Transfer {
+                if let Some(view) = hir.structs.get(did).filter(|s| s.is_view) {
+                    let mut probe_visited = HashSet::from([(*did, Boundary::Transfer)]);
+                    let field = view
+                        .fields
+                        .iter()
+                        .find(|f| {
+                            let fty = subst_ty(&resolve_hir_type(hir, &f.ty), args);
+                            transfer_error_inner(
+                                hir,
+                                &fty,
+                                Boundary::Transfer,
+                                &mut probe_visited,
+                                &mut |_, _| {},
+                            )
+                            .is_some()
+                        })
+                        .map(|f| format!(", field `{}`", f.name))
+                        .unwrap_or_default();
+                    return Some(format!(
+                        "view struct `{name}`{field} cannot cross a channel/lock boundary"
+                    ));
+                }
             }
             if !visited.insert((*did, boundary)) {
                 return None;
             }
             let found = hir.structs.get(did).and_then(|s| {
                 s.fields.iter().find_map(|f| {
-                    transfer_error(hir, &subst_ty(&resolve_hir_type(hir, &f.ty), args), boundary, visited, require)
+                    transfer_error_inner(
+                        hir,
+                        &subst_ty(&resolve_hir_type(hir, &f.ty), args),
+                        boundary,
+                        visited,
+                        require,
+                    )
+                    .map(|reason| named_field("field", &s.name, &f.name, reason))
                 })
             }).or_else(|| {
                 hir.enums.get(did).and_then(|e| {
@@ -90,21 +162,79 @@ pub(super) fn transfer_error(
                         slime_hir::HirVariantKind::Unit => None,
                         slime_hir::HirVariantKind::Tuple(ts) => ts
                             .iter()
-                            .find_map(|t| transfer_error(hir, &subst_ty(&resolve_hir_type(hir, t), args), boundary, visited, require)),
+                            .enumerate()
+                            .find_map(|(i, t)| {
+                                transfer_error_inner(
+                                    hir,
+                                    &subst_ty(&resolve_hir_type(hir, t), args),
+                                    boundary,
+                                    visited,
+                                    require,
+                                )
+                                .map(|reason| {
+                                    format!(
+                                        "variant `{}`, field `{i}` of `{}`: {reason}",
+                                        v.name, e.name
+                                    )
+                                })
+                            }),
                         slime_hir::HirVariantKind::Struct(fs) => fs
                             .iter()
-                            .find_map(|f| transfer_error(hir, &subst_ty(&resolve_hir_type(hir, &f.ty), args), boundary, visited, require)),
+                            .find_map(|f| {
+                                transfer_error_inner(
+                                    hir,
+                                    &subst_ty(&resolve_hir_type(hir, &f.ty), args),
+                                    boundary,
+                                    visited,
+                                    require,
+                                )
+                                .map(|reason| {
+                                    format!(
+                                        "variant `{}`, field `{}` of `{}`: {reason}",
+                                        v.name, f.name, e.name
+                                    )
+                                })
+                            }),
                     })
                 })
             });
             visited.remove(&(*did, boundary));
-            found.or_else(|| args.iter().find_map(|a| transfer_error(hir, a, boundary, visited, require)))
+            found.or_else(|| {
+                args.iter().enumerate().find_map(|(i, a)| {
+                    transfer_error_inner(hir, a, boundary, visited, require).map(|reason| {
+                        format!("type argument {} of `{name}`: {reason}", i + 1)
+                    })
+                })
+            })
         }
         _ => None,
     }
 }
 
 impl Checker<'_> {
+    /// A provider bound in a `with` scope that contains spawned tasks is shared
+    /// by the parent and every child in that scope. Require the value itself to
+    /// be safe to move and share before allowing a task to use it.
+    pub(super) fn check_provider_cross_task(&mut self, ty: &Ty, cap_name: &str, span: Span) {
+        if let Some(why) = self.check_boundary(ty, Boundary::Transfer, span) {
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "provider state for `{cap_name}` is not Send ({why})"
+                ))
+                .with_code("E0425")
+                .with_primary(span, "provider value must be safe to share with spawned tasks"),
+            );
+        } else if let Some(why) = self.check_boundary(ty, Boundary::Scoped, span) {
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "provider state for `{cap_name}` is not Sync ({why})"
+                ))
+                .with_code("E0422")
+                .with_primary(span, "provider value must be safe to share with spawned tasks"),
+            );
+        }
+    }
+
     /// Checks static constructors on `AtomicU64`, `AtomicBool`, `Chan`, and `Lock`.
     pub(super) fn check_t12_static_method(
         &mut self,
@@ -317,10 +447,40 @@ impl Checker<'_> {
         }
     }
 
+    fn current_fn_holds_gpu_buffer(&self) -> bool {
+        self.current_fn_id
+            .and_then(|id| self.hir.fns.get(&id))
+            .is_some_and(|f| {
+                f.params.iter().any(|p| {
+                    p.ty.as_ref()
+                        .is_some_and(|ty| hir_type_has_gpu_buffer(self.hir, ty, &mut HashSet::new()))
+                })
+            })
+    }
+
+    fn reject_tasks_with_gpu_state(&mut self, span: Span) {
+        if self.current_gpu_stage.is_some() {
+            self.diagnostics.push(
+                Diagnostic::error("`tasks` are not legal in a GPU shader; use `@workgroup_size`")
+                    .with_code("E0331")
+                    .with_primary(span, "GPU work has no task runtime"),
+            );
+        } else if self.current_fn_holds_gpu_buffer() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "`tasks` cannot hold a GPU buffer handle; submit device work through a device submission",
+                )
+                .with_code("E0331")
+                .with_primary(span, "GPU buffers are device-owned and not Send or Sync"),
+            );
+        }
+    }
+
     pub(super) fn check_tasks_call(&mut self, args: &[HirCallArg]) -> Ty {
         let Some((body, limits)) = args.split_first() else {
             return Ty::Unit;
         };
+        self.reject_tasks_with_gpu_state(body.span);
         for limit in limits {
             let label = limit.label.as_deref().unwrap_or("max");
             let ty = self.check_expr(&limit.value, None);
@@ -440,27 +600,53 @@ impl Checker<'_> {
                     );
                     continue;
                 }
-                if self.hir.def_is_linear(ty) && !self.cur_fn_has_on_cancel {
-                    self.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "`@linear` handle `{lname}` captured by `spawn` requires `@on_cancel` cleanup"
-                        ))
-                        .with_code("E0423")
-                        .with_primary(*cap_sp, "mark a cleanup handler `@on_cancel` or consume before `tasks`"),
-                    );
-                    continue;
-                }
+                let direct_linear_def = matches!(
+                    ty,
+                    Ty::Named(did, _) if self.hir.def(*did).is_some_and(|d| d.attrs.is_linear)
+                );
                 if let Some(why) = self.check_boundary(ty, Boundary::Scoped, *cap_sp) {
-                    self.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "spawned task cannot capture `{lname}` ({why})"
-                        ))
-                        .with_code("E0422")
-                        .with_primary(*cap_sp, "not safe to share across threads"),
-                    );
+                    if direct_linear_def && !self.cur_fn_has_on_cancel {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`@linear` handle `{lname}` captured by `spawn` requires `@on_cancel` cleanup ({why})"
+                            ))
+                            .with_code("E0423")
+                            .with_primary(*cap_sp, "mark a cleanup handler `@on_cancel` or consume before `tasks`"),
+                        );
+                    } else {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "spawned task cannot capture `{lname}` ({why})"
+                            ))
+                            .with_code("E0422")
+                            .with_primary(*cap_sp, "not safe to share across threads"),
+                        );
+                    }
                     continue;
                 }
-                is_send_handle = matches!(ty, Ty::BuiltinHandle(hk) if hk.is_send());
+                if let Some(linear_why) = self.hir.linear_handle_reason(ty) {
+                    if !self.cur_fn_has_on_cancel {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`@linear` handle `{lname}` captured by `spawn` requires `@on_cancel` cleanup ({linear_why})"
+                            ))
+                            .with_code("E0423")
+                            .with_primary(*cap_sp, "mark a cleanup handler `@on_cancel` or consume before `tasks`"),
+                        );
+                        continue;
+                    }
+                    if self.task_captures.iter().any(|c| c.local == *lid) {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "spawned task cannot share non-Sync handle `{lname}` across tasks ({linear_why})"
+                            ))
+                            .with_code("E0422")
+                            .with_primary(*cap_sp, "move this handle into a single task instead of sharing it"),
+                        );
+                        continue;
+                    }
+                    is_send_handle = true;
+                }
             }
             let sources = self.borrowed_views.get(lid)
                 .map(|info| info.sources.clone()).unwrap_or_default();
@@ -511,6 +697,7 @@ impl Checker<'_> {
 
     /// Checks a contextual `par for x in iter { body }` deterministic binary-tree reduction.
     pub(super) fn check_par_for(&mut self, for_expr: &HirExpr, call_span: Span) -> Ty {
+        self.reject_tasks_with_gpu_state(call_span);
         let HirExprKind::For { binders, iter, body, .. } = &for_expr.kind else {
             self.diagnostics.push(
                 Diagnostic::error("`par` must be followed by a `for` loop")
@@ -578,7 +765,11 @@ impl Checker<'_> {
         collect_expr_free_locals(&body_expr, &bound, &mut free);
         for (lid, sp) in free {
             if let Some(ty) = self.local_types.get(&lid).map(|t| self.tctx.zonk(t, true)) {
-                if let Some(why) = self.check_boundary(&ty, Boundary::Scoped, sp) {
+                let why = self
+                    .hir
+                    .linear_handle_reason(&ty)
+                    .or_else(|| self.check_boundary(&ty, Boundary::Scoped, sp));
+                if let Some(why) = why {
                     let lname = self.hir.local(lid).map_or("?", |l| l.name.as_str());
                     self.diagnostics.push(
                         Diagnostic::error(format!("`par for` cannot capture `{lname}` ({why})"))
@@ -654,16 +845,282 @@ fn unwrap_spawn(e: &HirExpr) -> Option<&HirExpr> {
     None
 }
 
+
+fn hir_type_has_gpu_buffer(
+    hir: &HirModule,
+    ty: &slime_hir::HirType,
+    visited: &mut HashSet<slime_hir::DefId>,
+) -> bool {
+    match &ty.kind {
+        slime_hir::HirTypeKind::Named { res, args, .. } => {
+            if matches!(
+                res,
+                slime_hir::Resolution::Builtin(
+                    slime_hir::BuiltinSym::GpuBuf | slime_hir::BuiltinSym::GpuColumns
+                )
+            ) || args.iter().any(|a| hir_type_has_gpu_buffer(hir, a, visited))
+            {
+                return true;
+            }
+            if let slime_hir::Resolution::Def(did) = res {
+                if !visited.insert(*did) {
+                    return false;
+                }
+                if let Some(s) = hir.structs.get(did) {
+                    if s.fields
+                        .iter()
+                        .any(|f| hir_type_has_gpu_buffer(hir, &f.ty, visited))
+                    {
+                        return true;
+                    }
+                }
+                if let Some(e) = hir.enums.get(did) {
+                    if e.variants.iter().any(|v| match &v.kind {
+                        slime_hir::HirVariantKind::Unit => false,
+                        slime_hir::HirVariantKind::Tuple(ts) => {
+                            ts.iter().any(|t| hir_type_has_gpu_buffer(hir, t, visited))
+                        }
+                        slime_hir::HirVariantKind::Struct(fs) => fs
+                            .iter()
+                            .any(|f| hir_type_has_gpu_buffer(hir, &f.ty, visited)),
+                    }) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        slime_hir::HirTypeKind::Tuple(items) => {
+            items.iter().any(|t| hir_type_has_gpu_buffer(hir, t, visited))
+        }
+        slime_hir::HirTypeKind::Array { elem, .. } | slime_hir::HirTypeKind::Slice(elem) => {
+            hir_type_has_gpu_buffer(hir, elem, visited)
+        }
+        slime_hir::HirTypeKind::Fn { params, ret, .. } => {
+            params
+                .iter()
+                .any(|(_, p)| hir_type_has_gpu_buffer(hir, p, visited))
+                || hir_type_has_gpu_buffer(hir, ret, visited)
+        }
+        slime_hir::HirTypeKind::Infer | slime_hir::HirTypeKind::Error => false,
+    }
+}
+
+pub(crate) fn block_contains_spawn(block: &HirBlock) -> bool {
+    block.stmts.iter().any(|stmt| match &stmt.kind {
+        HirStmtKind::Expr { expr, .. }
+        | HirStmtKind::Defer { body: expr }
+        | HirStmtKind::ErrDefer { body: expr } => expr_contains_spawn(expr),
+        HirStmtKind::Let {
+            init, else_branch, ..
+        } => expr_contains_spawn(init) || else_branch.as_deref().is_some_and(block_contains_spawn),
+        HirStmtKind::Assign { target, value, .. } => {
+            expr_contains_spawn(target) || expr_contains_spawn(value)
+        }
+        HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => false,
+    }) || block.tail.as_deref().is_some_and(expr_contains_spawn)
+}
+
+fn expr_contains_spawn(expr: &HirExpr) -> bool {
+    match &expr.kind {
+        HirExprKind::Call { callee, args, .. } => {
+            matches!(
+                &callee.kind,
+                HirExprKind::Path {
+                    res: slime_hir::Resolution::Builtin(
+                        slime_hir::BuiltinSym::FnSpawn | slime_hir::BuiltinSym::FnParFor
+                    ),
+                    ..
+                }
+            ) || expr_contains_spawn(callee)
+                || args.iter().any(|arg| expr_contains_spawn(&arg.value))
+        }
+        HirExprKind::Path { .. }
+        | HirExprKind::Literal(_)
+        | HirExprKind::Continue
+        | HirExprKind::Error => false,
+        HirExprKind::Unary { expr: inner, .. }
+        | HirExprKind::Try(inner)
+        | HirExprKind::Field { base: inner, .. }
+        | HirExprKind::FieldProject { base: inner, .. }
+        | HirExprKind::TypeApply { expr: inner, .. }
+        | HirExprKind::Return(Some(inner))
+        | HirExprKind::Break(Some(inner)) => expr_contains_spawn(inner),
+        HirExprKind::Range { start, end, .. } => {
+            start.as_deref().is_some_and(expr_contains_spawn)
+                || end.as_deref().is_some_and(expr_contains_spawn)
+        }
+        HirExprKind::ArrayRepeat { value, count, .. } => {
+            expr_contains_spawn(value) || expr_contains_spawn(count)
+        }
+        HirExprKind::EnumShorthand { args, .. } => args
+            .as_ref()
+            .is_some_and(|args| args.iter().any(|arg| expr_contains_spawn(&arg.value))),
+        HirExprKind::MapLit(entries) => entries
+            .iter()
+            .any(|(k, v)| expr_contains_spawn(k) || expr_contains_spawn(v)),
+        HirExprKind::Provide { providers, body } => {
+            providers.iter().any(expr_contains_spawn) || block_contains_spawn(body)
+        }
+        HirExprKind::FormatString { parts } => parts.iter().any(|part| match part {
+            slime_hir::HirFormatPart::Literal(_) => false,
+            slime_hir::HirFormatPart::Expr { expr, .. } => expr_contains_spawn(expr),
+        }),
+        HirExprKind::ComptimeFor { body, .. } => block_contains_spawn(body),
+        HirExprKind::Binary { lhs, rhs, .. } => expr_contains_spawn(lhs) || expr_contains_spawn(rhs),
+        HirExprKind::Index { base, index } => {
+            expr_contains_spawn(base) || expr_contains_spawn(index)
+        }
+        HirExprKind::MethodCall { base, args, .. } => {
+            expr_contains_spawn(base) || args.iter().any(|arg| expr_contains_spawn(&arg.value))
+        }
+        HirExprKind::Tuple(items) | HirExprKind::Array(items) => {
+            items.iter().any(expr_contains_spawn)
+        }
+        HirExprKind::StructLit { fields, rest, .. } => {
+            fields.iter().any(|(_, e, _)| expr_contains_spawn(e))
+                || rest.as_deref().is_some_and(expr_contains_spawn)
+        }
+        HirExprKind::Block(block) | HirExprKind::Loop(block) => block_contains_spawn(block),
+        HirExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_contains_spawn(cond)
+                || block_contains_spawn(then_branch)
+                || else_branch.as_deref().is_some_and(expr_contains_spawn)
+        }
+        HirExprKind::While { cond, body } => {
+            expr_contains_spawn(cond) || block_contains_spawn(body)
+        }
+        HirExprKind::For { iter, body, .. } => {
+            expr_contains_spawn(iter) || block_contains_spawn(body)
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            expr_contains_spawn(scrutinee)
+                || arms.iter().any(|arm| {
+                    arm.guard.as_ref().is_some_and(expr_contains_spawn)
+                        || expr_contains_spawn(&arm.body)
+                })
+        }
+        HirExprKind::Assert { cond, message } => {
+            expr_contains_spawn(cond) || message.as_deref().is_some_and(expr_contains_spawn)
+        }
+        HirExprKind::Closure { body, .. } => expr_contains_spawn(body),
+        HirExprKind::Return(None) | HirExprKind::Break(None) => false,
+    }
+}
+
 trait HirLinearHelper {
-    fn def_is_linear(&self, ty: &Ty) -> bool;
+    fn linear_handle_reason(&self, ty: &Ty) -> Option<String>;
 }
 
 impl HirLinearHelper for HirModule {
-    fn def_is_linear(&self, ty: &Ty) -> bool {
-        match ty {
-            Ty::Named(did, _) => self.def(*did).is_some_and(|d| d.attrs.is_linear),
-            Ty::BuiltinHandle(_) => true,
-            _ => false,
+    fn linear_handle_reason(&self, ty: &Ty) -> Option<String> {
+        linear_handle_reason_inner(self, ty, &mut HashSet::new())
+    }
+}
+
+fn linear_handle_reason_inner(
+    hir: &HirModule,
+    ty: &Ty,
+    visited: &mut HashSet<slime_hir::DefId>,
+) -> Option<String> {
+    match ty {
+        Ty::WaitEvent(_) => Some("`@linear` handle `WaitEvent` is not Sync".to_owned()),
+        Ty::BuiltinHandle(hk) => Some(format!(
+            "`@linear` handle `{}` is not Sync",
+            hk.name()
+        )),
+        Ty::Option(t)
+        | Ty::Array(t, _)
+        | Ty::Slice(t)
+        | Ty::VecList(t)
+        | Ty::Table(t)
+        | Ty::Columns(t)
+        | Ty::Set(t)
+        | Ty::View(t)
+        | Ty::Owned(t)
+        | Ty::Shared(t)
+        | Ty::Box(t)
+        | Ty::Secret(t)
+        | Ty::Range(t) => linear_handle_reason_inner(hir, t, visited),
+        Ty::Result(a, b) | Ty::Map(a, b) => linear_handle_reason_inner(hir, a, visited)
+            .or_else(|| linear_handle_reason_inner(hir, b, visited)),
+        Ty::Tuple(ts) => ts.iter().enumerate().find_map(|(i, t)| {
+            linear_handle_reason_inner(hir, t, visited)
+                .map(|reason| format!("field {i} of tuple: {reason}"))
+        }),
+        Ty::Named(did, args) => {
+            let name = hir
+                .def(*did)
+                .map(|d| d.name.clone())
+                .or_else(|| hir.structs.get(did).map(|s| s.name.clone()))
+                .or_else(|| hir.enums.get(did).map(|e| e.name.clone()))
+                .unwrap_or_else(|| "?".to_owned());
+            if hir.def(*did).is_some_and(|d| d.attrs.is_linear) {
+                return Some(format!("`@linear` handle `{name}` is not Sync"));
+            }
+            if !visited.insert(*did) {
+                return None;
+            }
+            let found = hir
+                .structs
+                .get(did)
+                .and_then(|s| {
+                    s.fields.iter().find_map(|f| {
+                        linear_handle_reason_inner(
+                            hir,
+                            &subst_ty(&resolve_hir_type(hir, &f.ty), args),
+                            visited,
+                        )
+                        .map(|reason| named_field("field", &s.name, &f.name, reason))
+                    })
+                })
+                .or_else(|| {
+                    hir.enums.get(did).and_then(|e| {
+                        e.variants.iter().find_map(|v| match &v.kind {
+                            slime_hir::HirVariantKind::Unit => None,
+                            slime_hir::HirVariantKind::Tuple(ts) => {
+                                ts.iter().enumerate().find_map(|(i, t)| {
+                                    linear_handle_reason_inner(
+                                        hir,
+                                        &subst_ty(&resolve_hir_type(hir, t), args),
+                                        visited,
+                                    )
+                                    .map(|reason| {
+                                        format!(
+                                            "variant `{}`, field `{i}` of `{}`: {reason}",
+                                            v.name, e.name
+                                        )
+                                    })
+                                })
+                            }
+                            slime_hir::HirVariantKind::Struct(fs) => fs.iter().find_map(|f| {
+                                linear_handle_reason_inner(
+                                    hir,
+                                    &subst_ty(&resolve_hir_type(hir, &f.ty), args),
+                                    visited,
+                                )
+                                .map(|reason| {
+                                    format!(
+                                        "variant `{}`, field `{}` of `{}`: {reason}",
+                                        v.name, f.name, e.name
+                                    )
+                                })
+                            }),
+                        })
+                    })
+                });
+            visited.remove(did);
+            found.or_else(|| {
+                args.iter().enumerate().find_map(|(i, a)| {
+                    linear_handle_reason_inner(hir, a, visited)
+                        .map(|reason| format!("type argument {} of `{name}`: {reason}", i + 1))
+                })
+            })
         }
+        _ => None,
     }
 }

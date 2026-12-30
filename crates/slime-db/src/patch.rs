@@ -1375,7 +1375,9 @@ fn shift_hir_stmt(
             shift_hir_expr(target, shift_def, shift_hid, shift_lid, shift_sp);
             shift_hir_expr(value, shift_def, shift_hid, shift_lid, shift_sp);
         }
-        HirStmtKind::Expr { expr, .. } => {
+        HirStmtKind::Expr { expr, .. }
+        | HirStmtKind::Defer { body: expr }
+        | HirStmtKind::ErrDefer { body: expr } => {
             shift_hir_expr(expr, shift_def, shift_hid, shift_lid, shift_sp);
         }
         HirStmtKind::WorkgroupVar { local, ty, .. } => {

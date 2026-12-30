@@ -140,9 +140,11 @@ pub fn relower_module(
     for item in &module.items[first..new_end] {
         collect_method_names_in_item(item, &mut new_method_names);
     }
-    if new_method_names
-        .iter()
-        .any(|m| !slime_diagnostics::builtins::std_modules_for_method(m).is_empty())
+    if !new_method_names.is_empty()
+        && (!hir.source_editions.is_empty()
+            || new_method_names
+                .iter()
+                .any(|m| !slime_diagnostics::builtins::std_modules_for_method(m).is_empty()))
     {
         return Err(RelowerFallback);
     }
@@ -855,7 +857,9 @@ fn test_has_locals(block: &HirBlock) -> bool {
         HirStmtKind::Assign { target, value, .. } => {
             expr_has_locals(target) || expr_has_locals(value)
         }
-        HirStmtKind::Expr { expr, .. } => expr_has_locals(expr),
+        HirStmtKind::Expr { expr, .. }
+        | HirStmtKind::Defer { body: expr }
+        | HirStmtKind::ErrDefer { body: expr } => expr_has_locals(expr),
         HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => true,
     }) || block.tail.as_deref().is_some_and(expr_has_locals)
 }

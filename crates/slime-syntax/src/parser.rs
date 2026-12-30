@@ -2,7 +2,7 @@
 
 use slime_diagnostics::{Diagnostic, DiagnosticBag, FileId, Span};
 
-use crate::ast::*;use crate::lexer::lex_from;
+use crate::ast::*;use crate::lexer::lex_from_with_edition;
 use crate::token::{Token, TokenKind, TriviaKind};
 
 const MAX_PARSE_DEPTH: usize = 96;
@@ -38,7 +38,7 @@ pub(crate) fn parse_from_with_edition(
     start: usize,
     edition: crate::Edition,
 ) -> ParseResult {
-    let lex_result = lex_from(file, source, start);
+    let lex_result = lex_from_with_edition(file, source, start, edition);
     let mut parser = Parser::new(file, source, &lex_result.tokens, lex_result.diagnostics, edition);
     let module = parser.parse_module();
     let diagnostics = parser.diagnostics;

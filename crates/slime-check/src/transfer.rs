@@ -59,7 +59,7 @@ impl Checker<'_> {
         ty: &Ty,
         boundary: Boundary,
         span: Span,
-    ) -> Option<&'static str> {
+    ) -> Option<String> {
         let owner = self.transfer_owner;
         transfer_error(
             self.hir,
@@ -217,7 +217,7 @@ impl TransferFacts {
                         pending.push_back((owner, i, mode, origin));
                     }
                 };
-                let mut last = None;
+                let mut last: Option<(Ty, Option<String>)> = None;
                 for call in sites.calls.iter() {
                     let types = args
                         .get(&HirId(sites.node_start + call.node))
@@ -231,8 +231,8 @@ impl TransferFacts {
                     };
                     // Equal consecutive arguments propagate the same obligations
                     // in this caller. Each site still owns its diagnostic.
-                    let reason = match last {
-                        Some((ty, reason)) if ty == arg => reason,
+                    let reason = match &last {
+                        Some((ty, reason)) if ty == arg => reason.clone(),
                         _ => {
                             let reason = transfer_error(
                                 hir,
@@ -241,7 +241,7 @@ impl TransferFacts {
                                 &mut HashSet::new(),
                                 &mut require,
                             );
-                            last = Some((arg, reason));
+                            last = Some((arg.clone(), reason.clone()));
                             reason
                         }
                     };

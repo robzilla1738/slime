@@ -73,7 +73,9 @@ impl Receivers<'_> {
                     self.expr(target);
                     self.expr(value);
                 }
-                S::Expr { expr, .. } => self.expr(expr),
+                S::Expr { expr, .. }
+                | S::Defer { body: expr }
+                | S::ErrDefer { body: expr } => self.expr(expr),
                 S::WorkgroupVar { .. } | S::Item => {}
             }
         }

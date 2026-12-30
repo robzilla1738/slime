@@ -67,5 +67,5 @@ pub use format::{format_module, format_source, format_source_with_edition};
 pub use incremental::{
     reparse_module, reparse_module_range, reparse_module_recovering, ReparseEdit,
 };
-pub use lexer::{lex, LexResult};
+pub use lexer::{lex, lex_with_edition, LexResult};
 pub use parser::{parse, parse_with_edition, ParseResult};

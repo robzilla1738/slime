@@ -1,10 +1,13 @@
 //! Embedded `std.<module>` resolution and unresolved `use` diagnostics.
 
+use std::collections::{BTreeSet, HashMap};
+
 use slime_diagnostics::{Diagnostic, FileId, SourceMap};
 use slime_stdlib::StdModule;
-use slime_syntax::ast::{ItemKind, UseItem, UseSuffix, UseTree};
+use slime_syntax::ast::*;
 
 use crate::hir::{HirFn, HirModule};
+use crate::method_names::collect_method_names_in_item;
 
 /// Reserved identity range for embedded standard-library modules. Keeping a
 /// stable identity lets diagnostics point into library source even when no
@@ -96,12 +99,966 @@ pub fn resolve_std_module_with_sources(
 }
 
 fn parse_std_module(file: FileId, module: &StdModule) -> slime_syntax::ParseResult {
-    let mut parsed = slime_syntax::parse_with_edition(file, module.source, module.edition);
+    let mut parsed = slime_syntax::parse_with_edition(file, module.source_no_tests, module.edition);
     parsed
         .module
         .items
         .retain(|item| !matches!(item.kind, ItemKind::Test(_)));
     parsed
+}
+
+/// Root requests for pruning a parsed embedded `std.<name>` module.
+pub enum StdItemFilter<'a> {
+    /// Keep every non-test item (used for `pub use std.<m>.*` or fallback).
+    All,
+    /// Keep only items transitively reachable from `seeds` (top-level decl
+    /// names), matching inherent/built-in method names (`referenced_methods`),
+    /// and `required_helpers` (intrinsic `embedded_fn` targets).
+    Reachable {
+        /// Top-level declaration names requested explicitly or via re-export.
+        seeds: &'a BTreeSet<String>,
+        /// Method call names referenced by importing code or retained `std` items.
+        referenced_methods: &'a BTreeSet<String>,
+        /// Free helper names required by compiler intrinsics.
+        required_helpers: &'a BTreeSet<String>,
+    },
+}
+
+/// Returns embedded free helper names required by compiler intrinsics when
+/// `mod_name` is lowered for a program referencing `referenced_methods`.
+pub fn required_std_helpers(
+    mod_name: &str,
+    referenced_methods: &BTreeSet<String>,
+) -> &'static [&'static str] {
+    let needed = referenced_methods.iter().any(|method| {
+        slime_diagnostics::builtins::std_helper_modules_for_method(method).contains(&mod_name)
+    });
+    if !needed {
+        return &[];
+    }
+    match mod_name {
+        "map" => &["erase_index"],
+        "collections" => &["sort_unstable", "stable_order"],
+        _ => &[],
+    }
+}
+
+/// Collects the unpruned public top-level export names of a `std` module so
+/// missing/private import diagnostics stay exact even when items are pruned.
+pub(crate) fn collect_pub_exports(items: &[Item]) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut exports = BTreeSet::new();
+    let mut record = |name: &str, is_pub: bool| {
+        if seen.insert(name.to_owned()) && is_pub {
+            exports.insert(name.to_owned());
+        }
+    };
+    for item in items {
+        let is_pub = item.vis.is_pub();
+        match &item.kind {
+            ItemKind::Mod(m) => record(&m.name.name, is_pub),
+            ItemKind::Fn(f) => record(&f.name.name, is_pub),
+            ItemKind::Struct(s) => record(&s.name.name, is_pub),
+            ItemKind::Enum(e) => record(&e.name.name, is_pub),
+            ItemKind::Trait(t) => record(&t.name.name, is_pub),
+            ItemKind::Capability(c) => record(&c.name.name, is_pub),
+            ItemKind::TypeAlias(t) => record(&t.name.name, is_pub),
+            ItemKind::Const(c) => record(&c.name.name, is_pub),
+            ItemKind::Extern(ext) => {
+                for sub in &ext.items {
+                    if let ItemKind::Fn(f) = &sub.kind {
+                        record(&f.name.name, is_pub);
+                    }
+                }
+            }
+            ItemKind::Use(_) | ItemKind::Impl(_) | ItemKind::Test(_) | ItemKind::Error(_) => {}
+        }
+    }
+    exports
+}
+
+struct Reachability {
+    live_items: Vec<bool>,
+    live_decls: BTreeSet<String>,
+    live_impl_methods: Vec<Vec<bool>>,
+    discovered_methods: BTreeSet<String>,
+}
+
+struct ImplIndex {
+    item_idx: usize,
+    target_name: Option<String>,
+    target_is_local: bool,
+    trait_names: Vec<String>,
+    is_trait_impl: bool,
+    methods: Vec<(usize, String)>,
+}
+
+/// Computes newly discovered method calls reachable under `filter` without cloning AST nodes.
+pub fn std_reachable_methods(items: &[Item], filter: StdItemFilter<'_>) -> BTreeSet<String> {
+    compute_reachability(items, filter).discovered_methods
+}
+
+/// Filters `items` to those reachable under `filter`, preserving original source
+/// order and spans. Returns the retained items and any additional method names
+/// referenced by those retained items.
+pub fn prune_std_items(
+    items: Vec<Item>,
+    filter: StdItemFilter<'_>,
+) -> (Vec<Item>, BTreeSet<String>) {
+    if matches!(filter, StdItemFilter::All) {
+        let mut discovered = BTreeSet::new();
+        let kept: Vec<Item> = items
+            .into_iter()
+            .filter(|item| !matches!(item.kind, ItemKind::Test(_)))
+            .collect();
+        for item in &kept {
+            collect_method_names_in_item(item, &mut discovered);
+        }
+        return (kept, discovered);
+    }
+
+    let reach = compute_reachability(&items, filter);
+    let mut impl_cursor = 0usize;
+    let mut kept = Vec::new();
+    for (idx, mut item) in items.into_iter().enumerate() {
+        if matches!(item.kind, ItemKind::Test(_)) {
+            continue;
+        }
+        match &mut item.kind {
+            ItemKind::Impl(imp) => {
+                let flags = &reach.live_impl_methods[impl_cursor];
+                impl_cursor += 1;
+                if !reach.live_items[idx] {
+                    continue;
+                }
+                if imp.trait_ref.is_none() {
+                    let mut m_pos = 0usize;
+                    imp.items.retain(|sub| {
+                        if matches!(sub.kind, ItemKind::Fn(_)) {
+                            let keep = flags[m_pos];
+                            m_pos += 1;
+                            keep
+                        } else {
+                            true
+                        }
+                    });
+                }
+                kept.push(item);
+            }
+            ItemKind::Extern(ext) => {
+                if !reach.live_items[idx] {
+                    continue;
+                }
+                ext.items.retain(|sub| match &sub.kind {
+                    ItemKind::Fn(f) => reach.live_decls.contains(&f.name.name),
+                    _ => true,
+                });
+                if !ext.items.is_empty() {
+                    kept.push(item);
+                }
+            }
+            _ => {
+                if reach.live_items[idx] {
+                    kept.push(item);
+                }
+            }
+        }
+    }
+    (kept, reach.discovered_methods)
+}
+
+fn compute_reachability(items: &[Item], filter: StdItemFilter<'_>) -> Reachability {
+    let StdItemFilter::Reachable {
+        seeds,
+        referenced_methods,
+        required_helpers,
+    } = filter
+    else {
+        let mut discovered_methods = BTreeSet::new();
+        let mut live_items = Vec::with_capacity(items.len());
+        let mut live_impl_methods = Vec::new();
+        for item in items {
+            let keep = !matches!(item.kind, ItemKind::Test(_));
+            live_items.push(keep);
+            if keep {
+                collect_method_names_in_item(item, &mut discovered_methods);
+            }
+            if let ItemKind::Impl(imp) = &item.kind {
+                let count = imp
+                    .items
+                    .iter()
+                    .filter(|sub| matches!(sub.kind, ItemKind::Fn(_)))
+                    .count();
+                live_impl_methods.push(vec![keep; count]);
+            }
+        }
+        return Reachability {
+            live_items,
+            live_decls: BTreeSet::new(),
+            live_impl_methods,
+            discovered_methods,
+        };
+    };
+
+    let mut decl_indices: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        match &item.kind {
+            ItemKind::Mod(m) => decl_indices.entry(m.name.name.clone()).or_default().push(idx),
+            ItemKind::Fn(f) => decl_indices.entry(f.name.name.clone()).or_default().push(idx),
+            ItemKind::Struct(s) => decl_indices.entry(s.name.name.clone()).or_default().push(idx),
+            ItemKind::Enum(e) => decl_indices.entry(e.name.name.clone()).or_default().push(idx),
+            ItemKind::Trait(t) => decl_indices.entry(t.name.name.clone()).or_default().push(idx),
+            ItemKind::Capability(c) => {
+                decl_indices.entry(c.name.name.clone()).or_default().push(idx);
+            }
+            ItemKind::TypeAlias(t) => {
+                decl_indices.entry(t.name.name.clone()).or_default().push(idx);
+            }
+            ItemKind::Const(c) => decl_indices.entry(c.name.name.clone()).or_default().push(idx),
+            ItemKind::Extern(ext) => {
+                for sub in &ext.items {
+                    if let ItemKind::Fn(f) = &sub.kind {
+                        decl_indices.entry(f.name.name.clone()).or_default().push(idx);
+                    }
+                }
+            }
+            ItemKind::Use(_) | ItemKind::Impl(_) | ItemKind::Test(_) | ItemKind::Error(_) => {}
+        }
+    }
+
+    let mut impls = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let ItemKind::Impl(imp) = &item.kind else {
+            continue;
+        };
+        let target_name = match &imp.target.kind {
+            TypeKind::Path(p) => p.segments.last().map(|s| s.ident.name.clone()),
+            _ => None,
+        };
+        let target_is_local = target_name
+            .as_deref()
+            .is_some_and(|name| decl_indices.contains_key(name));
+        let mut trait_names = Vec::new();
+        if let Some(tr) = &imp.trait_ref {
+            if let TypeKind::Path(p) = &tr.kind {
+                for seg in &p.segments {
+                    trait_names.push(seg.ident.name.clone());
+                }
+            }
+        }
+        let methods = imp
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(sub_idx, sub)| {
+                if let ItemKind::Fn(f) = &sub.kind {
+                    Some((sub_idx, f.name.name.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        impls.push(ImplIndex {
+            item_idx: idx,
+            target_name,
+            target_is_local,
+            trait_names,
+            is_trait_impl: imp.trait_ref.is_some(),
+            methods,
+        });
+    }
+
+    let mut live_items = vec![false; items.len()];
+    let mut live_decls = BTreeSet::new();
+    let mut live_impl_methods: Vec<Vec<bool>> = impls
+        .iter()
+        .map(|info| vec![false; info.methods.len()])
+        .collect();
+    let mut impl_header_visited = vec![false; impls.len()];
+    let mut live_methods: BTreeSet<String> = referenced_methods.clone();
+    let mut discovered_methods = BTreeSet::new();
+    let mut worklist = Vec::new();
+
+    for name in seeds.iter().chain(required_helpers.iter()) {
+        enqueue_decl(
+            name,
+            &decl_indices,
+            &mut live_decls,
+            &mut live_items,
+            &mut worklist,
+        );
+    }
+
+    let mut walker = ReachWalker {
+        decl_indices: &decl_indices,
+        live_decls: &mut live_decls,
+        live_items: &mut live_items,
+        worklist: &mut worklist,
+        live_methods: &mut live_methods,
+        discovered_methods: &mut discovered_methods,
+    };
+
+    loop {
+        let mut progressed = false;
+
+        while let Some(idx) = walker.worklist.pop() {
+            progressed = true;
+            walker.walk_item(&items[idx]);
+        }
+
+        for (k, info) in impls.iter().enumerate() {
+            let ItemKind::Impl(imp) = &items[info.item_idx].kind else {
+                continue;
+            };
+            if info.is_trait_impl {
+                if walker.live_items[info.item_idx] {
+                    continue;
+                }
+                let trait_live = info
+                    .trait_names
+                    .iter()
+                    .any(|name| walker.live_decls.contains(name));
+                let target_live = info
+                    .target_name
+                    .as_deref()
+                    .is_some_and(|name| walker.live_decls.contains(name));
+                if trait_live || target_live {
+                    walker.live_items[info.item_idx] = true;
+                    progressed = true;
+                    for name in &info.trait_names {
+                        enqueue_decl(
+                            name,
+                            walker.decl_indices,
+                            walker.live_decls,
+                            walker.live_items,
+                            walker.worklist,
+                        );
+                    }
+                    if let Some(target) = &info.target_name {
+                        enqueue_decl(
+                            target,
+                            walker.decl_indices,
+                            walker.live_decls,
+                            walker.live_items,
+                            walker.worklist,
+                        );
+                    }
+                    live_impl_methods[k].fill(true);
+                    impl_header_visited[k] = true;
+                    walker.walk_impl_header(imp);
+                    for sub in &imp.items {
+                        walker.walk_item(sub);
+                    }
+                }
+                continue;
+            }
+
+            if info.target_is_local
+                && !info
+                    .target_name
+                    .as_deref()
+                    .is_some_and(|name| walker.live_decls.contains(name))
+            {
+                continue;
+            }
+
+            for (m_pos, (sub_idx, mname)) in info.methods.iter().enumerate() {
+                if live_impl_methods[k][m_pos] || !walker.live_methods.contains(mname) {
+                    continue;
+                }
+                live_impl_methods[k][m_pos] = true;
+                walker.live_items[info.item_idx] = true;
+                progressed = true;
+                if !impl_header_visited[k] {
+                    impl_header_visited[k] = true;
+                    walker.walk_impl_header(imp);
+                    for sub in &imp.items {
+                        if !matches!(sub.kind, ItemKind::Fn(_)) {
+                            walker.walk_item(sub);
+                        }
+                    }
+                }
+                walker.walk_item(&imp.items[*sub_idx]);
+            }
+        }
+
+        if !progressed {
+            break;
+        }
+    }
+
+    Reachability {
+        live_items,
+        live_decls,
+        live_impl_methods,
+        discovered_methods,
+    }
+}
+
+fn enqueue_decl(
+    name: &str,
+    decl_indices: &HashMap<String, Vec<usize>>,
+    live_decls: &mut BTreeSet<String>,
+    live_items: &mut [bool],
+    worklist: &mut Vec<usize>,
+) {
+    let Some(indices) = decl_indices.get(name) else {
+        return;
+    };
+    live_decls.insert(name.to_owned());
+    for &idx in indices {
+        if !live_items[idx] {
+            live_items[idx] = true;
+            worklist.push(idx);
+        }
+    }
+}
+
+struct ReachWalker<'a> {
+    decl_indices: &'a HashMap<String, Vec<usize>>,
+    live_decls: &'a mut BTreeSet<String>,
+    live_items: &'a mut [bool],
+    worklist: &'a mut Vec<usize>,
+    live_methods: &'a mut BTreeSet<String>,
+    discovered_methods: &'a mut BTreeSet<String>,
+}
+
+impl ReachWalker<'_> {
+    fn visit_name(&mut self, name: &str) {
+        enqueue_decl(
+            name,
+            self.decl_indices,
+            self.live_decls,
+            self.live_items,
+            self.worklist,
+        );
+    }
+
+    fn walk_attrs(&mut self, attrs: &[Attribute]) {
+        for attr in attrs {
+            for arg in &attr.args {
+                self.walk_expr(&arg.value);
+            }
+        }
+    }
+
+    fn walk_impl_header(&mut self, imp: &ImplItem) {
+        self.walk_generics(&imp.generics);
+        if let Some(tr) = &imp.trait_ref {
+            self.walk_type(tr);
+        }
+        self.walk_type(&imp.target);
+        self.walk_where_clause(imp.where_clause.as_ref());
+    }
+
+    fn walk_item(&mut self, item: &Item) {
+        self.walk_attrs(&item.attrs);
+        match &item.kind {
+            ItemKind::Mod(m) => {
+                if let Some(items) = &m.body {
+                    for sub in items {
+                        self.walk_item(sub);
+                    }
+                }
+            }
+            ItemKind::Fn(f) => {
+                self.walk_generics(&f.generics);
+                for param in &f.params {
+                    self.walk_attrs(&param.attrs);
+                    if let Some(ty) = &param.ty {
+                        self.walk_type(ty);
+                    }
+                    if let Some(refinement) = &param.refinement {
+                        self.walk_expr(refinement);
+                    }
+                    if let Some(default) = &param.default {
+                        self.walk_expr(default);
+                    }
+                }
+                if let Some(ret) = &f.ret {
+                    self.walk_type(ret);
+                }
+                if let Some(needs) = &f.needs {
+                    for cap in &needs.capabilities {
+                        self.walk_path(cap);
+                    }
+                }
+                self.walk_where_clause(f.where_clause.as_ref());
+                if let Some(body) = &f.body {
+                    self.walk_block(body);
+                }
+            }
+            ItemKind::Struct(s) => {
+                self.walk_generics(&s.generics);
+                self.walk_where_clause(s.where_clause.as_ref());
+                match &s.body {
+                    StructBody::Named(fields) => {
+                        for field in fields {
+                            self.walk_struct_field(field);
+                        }
+                    }
+                    StructBody::Tuple(fields) => {
+                        for field in fields {
+                            self.walk_attrs(&field.attrs);
+                            self.walk_type(&field.ty);
+                        }
+                    }
+                    StructBody::Unit => {}
+                }
+            }
+            ItemKind::Enum(e) => {
+                self.walk_generics(&e.generics);
+                self.walk_where_clause(e.where_clause.as_ref());
+                for variant in &e.variants {
+                    self.walk_attrs(&variant.attrs);
+                    match &variant.kind {
+                        EnumVariantKind::Unit => {}
+                        EnumVariantKind::Tuple(fields) => {
+                            for field in fields {
+                                self.walk_attrs(&field.attrs);
+                                self.walk_type(&field.ty);
+                            }
+                        }
+                        EnumVariantKind::Struct(fields) => {
+                            for field in fields {
+                                self.walk_struct_field(field);
+                            }
+                        }
+                    }
+                    if let Some(disc) = &variant.discriminant {
+                        self.walk_expr(disc);
+                    }
+                }
+            }
+            ItemKind::Trait(t) => {
+                self.walk_generics(&t.generics);
+                for st in &t.supertraits {
+                    self.walk_type(st);
+                }
+                self.walk_where_clause(t.where_clause.as_ref());
+                for sub in &t.items {
+                    self.walk_item(sub);
+                }
+            }
+            ItemKind::Impl(imp) => {
+                self.walk_impl_header(imp);
+                for sub in &imp.items {
+                    self.walk_item(sub);
+                }
+            }
+            ItemKind::Capability(c) => {
+                for sub in &c.items {
+                    self.walk_item(sub);
+                }
+            }
+            ItemKind::TypeAlias(t) => {
+                self.walk_generics(&t.generics);
+                for bound in &t.bounds {
+                    self.walk_type(bound);
+                }
+                self.walk_where_clause(t.where_clause.as_ref());
+                if let Some(ty) = &t.ty {
+                    self.walk_type(ty);
+                }
+            }
+            ItemKind::Const(c) => {
+                self.walk_type(&c.ty);
+                if let Some(val) = &c.value {
+                    self.walk_expr(val);
+                }
+            }
+            ItemKind::Extern(ext) => {
+                for sub in &ext.items {
+                    let is_live = match &sub.kind {
+                        ItemKind::Fn(f) => self.live_decls.contains(&f.name.name),
+                        _ => true,
+                    };
+                    if is_live {
+                        self.walk_item(sub);
+                    }
+                }
+            }
+            ItemKind::Use(_) | ItemKind::Test(_) | ItemKind::Error(_) => {}
+        }
+    }
+
+    fn walk_struct_field(&mut self, field: &StructField) {
+        self.walk_attrs(&field.attrs);
+        self.walk_type(&field.ty);
+        if let Some(refinement) = &field.refinement {
+            self.walk_expr(refinement);
+        }
+        if let Some(default) = &field.default {
+            self.walk_expr(default);
+        }
+    }
+
+    fn walk_generics(&mut self, generics: &[GenericParam]) {
+        for gp in generics {
+            match gp {
+                GenericParam::Type { bounds, default, .. } => {
+                    for bound in bounds {
+                        self.walk_type(bound);
+                    }
+                    if let Some(def) = default {
+                        self.walk_type(def);
+                    }
+                }
+                GenericParam::Const { ty, default, .. } => {
+                    self.walk_type(ty);
+                    if let Some(def) = default {
+                        self.walk_expr(def);
+                    }
+                }
+            }
+        }
+    }
+
+    fn walk_where_clause(&mut self, wc: Option<&WhereClause>) {
+        let Some(wc) = wc else { return };
+        for pred in &wc.predicates {
+            match pred {
+                WherePredicate::TypeBound { ty, bounds, .. } => {
+                    self.walk_type(ty);
+                    for bound in bounds {
+                        self.walk_type(bound);
+                    }
+                }
+                WherePredicate::Refinement { expr, .. } => self.walk_expr(expr),
+            }
+        }
+    }
+
+    fn walk_path(&mut self, path: &Path) {
+        for seg in &path.segments {
+            self.visit_name(&seg.ident.name);
+            self.walk_generic_args(&seg.generics);
+        }
+    }
+
+    fn walk_generic_args(&mut self, args: &[GenericArg]) {
+        for arg in args {
+            match arg {
+                GenericArg::Type(ty) => self.walk_type(ty),
+                GenericArg::Const(expr) => self.walk_expr(expr),
+            }
+        }
+    }
+
+    fn walk_type(&mut self, ty: &TypeExpr) {
+        match &ty.kind {
+            TypeKind::Path(path) => self.walk_path(path),
+            TypeKind::Tuple(tys) => {
+                for t in tys {
+                    self.walk_type(t);
+                }
+            }
+            TypeKind::Array { elem, len } => {
+                self.walk_type(elem);
+                self.walk_expr(len);
+            }
+            TypeKind::Slice(elem) => self.walk_type(elem),
+            TypeKind::Fn { params, ret, needs } => {
+                for param in params {
+                    self.walk_type(&param.ty);
+                }
+                if let Some(ret) = ret {
+                    self.walk_type(ret);
+                }
+                if let Some(needs) = needs {
+                    for cap in &needs.capabilities {
+                        self.walk_path(cap);
+                    }
+                }
+            }
+            TypeKind::Refined { base, predicate } => {
+                self.walk_type(base);
+                self.walk_expr(predicate);
+            }
+            TypeKind::Attributed { attrs, inner } => {
+                self.walk_attrs(attrs);
+                self.walk_type(inner);
+            }
+            TypeKind::Infer | TypeKind::Error => {}
+        }
+    }
+
+    fn walk_block(&mut self, block: &Block) {
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                StmtKind::Let {
+                    pattern,
+                    ty,
+                    init,
+                    else_branch,
+                    ..
+                } => {
+                    self.walk_pattern(pattern);
+                    if let Some(ty) = ty {
+                        self.walk_type(ty);
+                    }
+                    self.walk_expr(init);
+                    if let Some(eb) = else_branch {
+                        self.walk_block(eb);
+                    }
+                }
+                StmtKind::Assign { target, value, .. } => {
+                    self.walk_expr(target);
+                    self.walk_expr(value);
+                }
+                StmtKind::Expr { expr, .. } => self.walk_expr(expr),
+                StmtKind::Defer { body } | StmtKind::ErrDefer { body } => self.walk_expr(body),
+                StmtKind::WorkgroupVar { ty, .. } => self.walk_type(ty),
+                StmtKind::Item(item) => self.walk_item(item),
+                StmtKind::Empty => {}
+            }
+        }
+        if let Some(tail) = &block.tail {
+            self.walk_expr(tail);
+        }
+    }
+
+    fn walk_pattern(&mut self, pat: &Pattern) {
+        match &pat.kind {
+            PatternKind::Ident { subpattern, .. } => {
+                if let Some(sub) = subpattern {
+                    self.walk_pattern(sub);
+                }
+            }
+            PatternKind::Range { start, end, .. } => {
+                if let Some(s) = start {
+                    self.walk_pattern(s);
+                }
+                if let Some(e) = end {
+                    self.walk_pattern(e);
+                }
+            }
+            PatternKind::Path(path) => self.walk_path(path),
+            PatternKind::EnumShorthand { payload, .. } => match payload {
+                EnumPatPayload::Unit => {}
+                EnumPatPayload::Tuple(fields) => {
+                    for f in fields {
+                        self.walk_pattern(f);
+                    }
+                }
+                EnumPatPayload::Struct { fields, .. } => {
+                    for f in fields {
+                        if let Some(p) = &f.pattern {
+                            self.walk_pattern(p);
+                        }
+                    }
+                }
+            },
+            PatternKind::TupleStruct { path, fields } => {
+                self.walk_path(path);
+                for f in fields {
+                    self.walk_pattern(f);
+                }
+            }
+            PatternKind::Struct { path, fields, .. } => {
+                self.walk_path(path);
+                for f in fields {
+                    if let Some(p) = &f.pattern {
+                        self.walk_pattern(p);
+                    }
+                }
+            }
+            PatternKind::Tuple(ps) | PatternKind::Slice(ps) | PatternKind::Or(ps) => {
+                for p in ps {
+                    self.walk_pattern(p);
+                }
+            }
+            PatternKind::Wildcard | PatternKind::Literal { .. } | PatternKind::Error => {}
+        }
+    }
+
+    fn walk_expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Path(path) => self.walk_path(path),
+            ExprKind::EnumShorthand { args: Some(args), .. } => {
+                for arg in args {
+                    self.walk_expr(&arg.value);
+                }
+            }
+            ExprKind::Tuple(es) | ExprKind::Array(es) => {
+                for e in es {
+                    self.walk_expr(e);
+                }
+            }
+            ExprKind::ArrayRepeat { value, count } => {
+                self.walk_expr(value);
+                self.walk_expr(count);
+            }
+            ExprKind::MapLit(entries) => {
+                for entry in entries {
+                    self.walk_expr(&entry.key);
+                    self.walk_expr(&entry.value);
+                }
+            }
+            ExprKind::StructLit { path, fields, rest } => {
+                self.walk_path(path);
+                for field in fields {
+                    if let Some(val) = &field.value {
+                        self.walk_expr(val);
+                    }
+                }
+                if let Some(rest) = rest {
+                    self.walk_expr(rest);
+                }
+            }
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Try { expr: inner }
+            | ExprKind::FieldProject { base: inner, .. } => self.walk_expr(inner),
+            ExprKind::Field { base, field } => {
+                // Keep field accesses out of `discovered_methods` so struct
+                // fields cannot pull unrelated built-in `std` modules.
+                if let ExprKind::Path(p) = &base.kind {
+                    if p.segments
+                        .iter()
+                        .any(|s| self.decl_indices.contains_key(&s.ident.name))
+                    {
+                        self.live_methods.insert(field.name.clone());
+                    }
+                }
+                self.walk_expr(base);
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.walk_expr(lhs);
+                self.walk_expr(rhs);
+            }
+            ExprKind::Range { start, end, .. } => {
+                if let Some(s) = start {
+                    self.walk_expr(s);
+                }
+                if let Some(e) = end {
+                    self.walk_expr(e);
+                }
+            }
+            ExprKind::MethodCall {
+                base,
+                method,
+                turbofish,
+                args,
+            } => {
+                self.live_methods.insert(method.name.clone());
+                self.discovered_methods.insert(method.name.clone());
+                self.walk_expr(base);
+                self.walk_generic_args(turbofish);
+                for arg in args {
+                    self.walk_expr(&arg.value);
+                }
+            }
+            ExprKind::TypeApply { expr: inner, args } => {
+                self.walk_expr(inner);
+                self.walk_generic_args(args);
+            }
+            ExprKind::Call {
+                callee,
+                turbofish,
+                args,
+            } => {
+                self.walk_expr(callee);
+                self.walk_generic_args(turbofish);
+                for arg in args {
+                    self.walk_expr(&arg.value);
+                }
+            }
+            ExprKind::Index { base, index } => {
+                self.walk_expr(base);
+                self.walk_expr(index);
+            }
+            ExprKind::Block(block) | ExprKind::Loop { body: block } => self.walk_block(block),
+            ExprKind::ComptimeFor { target, body, .. } => {
+                self.walk_type(target);
+                self.walk_block(body);
+            }
+            ExprKind::If {
+                pattern,
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                if let Some(pat) = pattern {
+                    self.walk_pattern(pat);
+                }
+                self.walk_expr(cond);
+                self.walk_block(then_branch);
+                match else_branch {
+                    Some(ElseBranch::Block(block)) => self.walk_block(block),
+                    Some(ElseBranch::If(inner)) => self.walk_expr(inner),
+                    None => {}
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.walk_expr(scrutinee);
+                for arm in arms {
+                    self.walk_pattern(&arm.pattern);
+                    if let Some(guard) = &arm.guard {
+                        self.walk_expr(guard);
+                    }
+                    self.walk_expr(&arm.body);
+                }
+            }
+            ExprKind::For { binders, iter, body } => {
+                for binder in binders {
+                    self.walk_pattern(&binder.pattern);
+                }
+                self.walk_expr(iter);
+                self.walk_block(body);
+            }
+            ExprKind::While {
+                pattern,
+                cond,
+                body,
+            } => {
+                if let Some(pat) = pattern {
+                    self.walk_pattern(pat);
+                }
+                self.walk_expr(cond);
+                self.walk_block(body);
+            }
+            ExprKind::Break { value } | ExprKind::Return { value } => {
+                if let Some(v) = value {
+                    self.walk_expr(v);
+                }
+            }
+            ExprKind::Assert { cond, message } => {
+                self.walk_expr(cond);
+                if let Some(m) = message {
+                    self.walk_expr(m);
+                }
+            }
+            ExprKind::Closure { params, ret, body } => {
+                for param in params {
+                    self.walk_pattern(&param.pattern);
+                    if let Some(ty) = &param.ty {
+                        self.walk_type(ty);
+                    }
+                }
+                if let Some(ret) = ret {
+                    self.walk_type(ret);
+                }
+                self.walk_expr(body);
+            }
+            ExprKind::Provide { providers, body } => {
+                for p in providers {
+                    self.walk_expr(p);
+                }
+                self.walk_block(body);
+            }
+            ExprKind::FormatString { parts } => {
+                for part in parts {
+                    if let FormatPart::Expr { expr, .. } = part {
+                        self.walk_expr(expr);
+                    }
+                }
+            }
+            ExprKind::Literal(_)
+            | ExprKind::EnumShorthand { args: None, .. }
+            | ExprKind::Continue
+            | ExprKind::Error => {}
+        }
+    }
 }
 
 /// Emits `E0211` directly on every unresolved `use` declaration left in `hir.imports`.

@@ -132,7 +132,9 @@ fn collect_default_omitted_edges(
                     collect_default_omitted_edges(hir, local_types, target, out);
                     collect_default_omitted_edges(hir, local_types, value, out);
                 }
-                HirStmtKind::Expr { expr, .. } => {
+                HirStmtKind::Expr { expr, .. }
+                | HirStmtKind::Defer { body: expr }
+                | HirStmtKind::ErrDefer { body: expr } => {
                     collect_default_omitted_edges(hir, local_types, expr, out);
                 }
                 HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
