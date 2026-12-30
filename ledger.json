@@ -625,6 +625,12 @@
   }
  },
  "active": {
+  "D06": {
+   "agent": "d06-builder",
+   "branch": "v0.1.0/work/D06-build-one-source-for-many-targets",
+   "since": "2026-12-30T22:02:46Z",
+   "until": "2026-12-31T10:02:46Z"
+  },
   "V02": {
    "agent": "v02-builder",
    "branch": "v0.1.0/work/V02-beat-c-where-the-compiler-knows-more",
