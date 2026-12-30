@@ -16,6 +16,7 @@ pub mod hash;
 pub mod index;
 mod mir_gc;
 mod patch;
+pub mod queries;
 pub mod workspace;
 
 pub use codelens::CodeLensInfo;
@@ -24,5 +25,10 @@ pub use hash::{compute_def_fingerprints, DefFingerprint, FileFingerprints};
 pub use index::{
     CompletionItem, CompletionKind, DocumentSymbol, FileIndex, HoverInfo, Location,
     SymbolKind, SymbolOccurrence,
+};
+pub use queries::{
+    std_source_map, CapabilityPath, ExpansionOrigin, InlayHintInfo, InlayHintKind,
+    LegalNextCalls, MinimalRebuildInfo, NextCallInfo, OwnerChain, PlannedEdit, RenamePlan,
+    RenameTarget, SignatureHelpInfo, SignatureParam, TypeAtPoint, WorkspaceSymbolInfo,
 };
 pub use workspace::{LoadedPackage, PackageDiagnostics, PackageUpdateReport, WorkspaceState};

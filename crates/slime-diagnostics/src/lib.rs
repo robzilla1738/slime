@@ -10,15 +10,15 @@ mod render;
 mod source;
 
 pub use diagnostic::{
-    Applicability, ApplicabilityTier, Diagnostic, DiagnosticBag, ErrorCode, Label, LabelStyle,
-    Severity, Suggestion,
+    diagnostic_rule, group_diagnostics_by_cause, Applicability, ApplicabilityTier, CauseGroup,
+    Diagnostic, DiagnosticBag, ErrorCode, Label, LabelStyle, Severity, Suggestion,
 };
 pub use fix::{
-    apply_non_overlapping_edits, levenshtein, nearest_match, synthesize_edition_05_brace_edits,
-    synthesize_suggestions, FixContext,
+    apply_non_overlapping_edits, levenshtein, nearest_match, skip_non_code,
+    synthesize_edition_05_brace_edits, synthesize_suggestions, FixContext,
 };
 pub use render::{
-    render_diagnostic_human, render_diagnostic_json, render_diagnostics_human,
-    render_diagnostics_json, ColorMode, RenderConfig,
+    render_diagnostic_human, render_diagnostic_json, render_diagnostics_grouped_json,
+    render_diagnostics_human, render_diagnostics_json, render_span_json, ColorMode, RenderConfig,
 };
 pub use source::{FileId, LineCol, SourceFile, SourceMap, Span};

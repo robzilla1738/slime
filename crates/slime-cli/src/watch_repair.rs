@@ -77,8 +77,8 @@ struct Arguments {
     destinations: Vec<usize>,
 }
 
-fn literals(file: FileId, text: &str) -> Option<Arguments> {
-    let lexed = slime_syntax::lex(file, text);
+fn literals(file: FileId, edition: Edition, text: &str) -> Option<Arguments> {
+    let lexed = slime_syntax::lex_with_edition(file, text, edition);
     if lexed.diagnostics.has_errors()
         || lexed
             .tokens
@@ -139,7 +139,7 @@ pub(super) fn validate(
     if !prefix.ends_with(')') {
         return None;
     }
-    let lexed = slime_syntax::lex(file, prefix);
+    let lexed = slime_syntax::lex_with_edition(file, prefix, edition);
     if lexed.diagnostics.has_errors() {
         return None;
     }
@@ -171,7 +171,9 @@ pub(super) fn validate(
             };
             let tuple = match additions.entry(args) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::btree_map::Entry::Vacant(e) => e.insert(literals(file, args)?),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(literals(file, edition, args)?)
+                }
             };
             // Slime numbers positional arguments independently of labels. An
             // old named binding leaves a positional slot before the suffix.
@@ -294,8 +296,8 @@ pub(super) fn unexpected(
     name: &str,
 ) -> Option<Vec<Diagnostic>> {
     let args = source.get(span.start as usize..span.end as usize)?;
-    literals(span.file, args)?;
-    let spelling = slime_syntax::lex(span.file, name);
+    literals(span.file, edition, args)?;
+    let spelling = slime_syntax::lex_with_edition(span.file, name, edition);
     let [ident, _] = spelling.tokens.as_slice() else {
         return None;
     };
@@ -582,5 +584,16 @@ mod tests {
         assert_eq!(repairs.len(), 2);
         assert_eq!(repairs[0].inserted_args, span(after, " 0"));
         assert_eq!(repairs[1].inserted_args, span(after, " 2"));
+    }
+
+    #[test]
+    fn edition_05_treats_unescaped_brace_as_interpolation_and_double_brace_as_literal() {
+        let suffix = params("x: i32");
+        let v05_interp = "\"{f(1)}\"";
+        let v05_escaped = "\"{{f(1)}}\"";
+        let sites_i = [(1, span(v05_interp, "f(1)"))];
+        let sites_e = [(1, span(v05_escaped, "f(1)"))];
+        assert!(validate(FILE, Edition::V05, v05_interp, "\"{f(1, 0)}\"", &sites_i, &suffix).is_none());
+        assert!(validate(FILE, Edition::V05, v05_escaped, "\"{{f(1, 0)}}\"", &sites_e, &suffix).is_none());
     }
 }
