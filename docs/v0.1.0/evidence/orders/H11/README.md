@@ -7,18 +7,50 @@ operation groups used by H09: `calls/`, `iter/`, `text/`, `numeric/`,
 `conc/`, `gpu/` and `patterns/`. No file under either crate is over 1,500
 lines, and VM/JIT results and traps are unchanged.
 
-- Base: `4cc90f0be8d6851fd5decbd9e62a69d388bea7fd` (`origin/v0.1.0/integration`,
-  R19 re-accepted after the MinGW cross-build fix), merged into the work
-  branch before submission.
+- Initial base: `4cc90f0be8d6851fd5decbd9e62a69d388bea7fd`
+  (`origin/v0.1.0/integration`).
+- Re-accepted R19 base: `277f87ad33db70de63874a77c860d5663b1f65c0`
+  (`origin/v0.1.0/integration`), merged into the work branch at
+  `e7e39fd9a8055414d572ce2e2f8992288a11bbc7`. That merge changed only
+  R19 test-harness/docs files (`crates/slime-cli/tests/owner_moves.rs`,
+  `crates/slime-llvm/tests/t18_asin_acos_parity.rs`,
+  `docs/v0.1.0/evidence/orders/R19/README.md` and
+  `tools/tests/r19_review_harness_fixes.test.mjs`); no file under
+  `crates/slime-vm/` or `crates/slime-cranelift/` changed.
 - Implementation commit: `1b83a0dbf53bcb3891e7b49eba971d9971eaf41c`
-  (`v0.1.0/work/H11-split-the-vm-and-jit`). This evidence file is added in
-  the next commit on that branch; the submitted HEAD includes both.
+  (`v0.1.0/work/H11-split-the-vm-and-jit`). The branch also contains merge
+  commit `e7e39fd9a8055414d572ce2e2f8992288a11bbc7` and this evidence
+  update; the submitted HEAD includes all of them.
 - Machine: macOS 27.3.1 (Darwin 27.3.0 arm64, 18 logical CPUs), shared Apple
   silicon host.
 - Tools: `rustc 1.100.1 (20ddd0177 2026-11-25)`, `cargo 1.100.1
   (3acc79c0c 2026-11-05)`, Homebrew clang/LLD 23.1.8, Node v26.15.1,
   Python 3.15.3. `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0` was set for
   all builds and tests.
+
+## Re-acceptance merge check (277f87ad)
+
+After the R19 harness fixes re-accepted integration at `277f87ad`, that base
+was merged into the work branch at `e7e39fd9`. The merge did not touch any
+file in either owned crate, so the compiler-source corpus proof above is
+unchanged. Focused proof was rerun on the merged tree:
+
+```sh
+git merge --no-edit origin/v0.1.0/integration
+SLIME_ENFORCE_TIMING=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p slime-vm -p slime-cranelift --no-fail-fast
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo clippy --locked -p slime-vm -p slime-cranelift --all-targets -- -D warnings
+SLIME_ENFORCE_TIMING=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p slime-cli --test owner_moves
+SLIME_ENFORCE_TIMING=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p slime-llvm --test t18_asin_acos_parity
+```
+
+Results on `e7e39fd9`: crate tests passed in 33.36s; strict Clippy passed;
+`owner_moves` 3 passed, 0 failed; `t18_asin_acos_parity` 2 passed, 0 failed.
+`swarm.py verify --source "$PWD"` also passed with all 427 source items
+traced.
 
 ## Layout and line limits
 
@@ -203,6 +235,10 @@ test 31.29s including release test compile.
   - `line-counts-after.txt`: `dce3ec7b4f2929d9e740c1f61257efd321934e493fd29e2af9d19dba5dd0f682`
   - combined `fuzzcheck/*.log` (sorted file order):
     `f6ca770d4edbf61d1cfd40a0997ec7bd9485657da78f55b3ec78cf2d24f02034`
+  - `crate-tests-merged.log`: `c81f8af00590c11f6a5384a16f3d3bb935b81df282e1184b35813839e4da9a9a`
+  - `clippy-merged.log`: `4f455ede7a17f61a387946cc8af8d504bc01afec2c97fd44c81a66629674a66b`
+  - `owner-moves-merged.log`: `55e5a374339cf72e4752d84a69185067fcf0aa224ba8bc05c5d4649c86c8c95f`
+  - `t18-merged.log`: `f4c522c0a8b7771a699c2f5edf9018b26239fa13e1faefabbb7a5569f6a0b55a`
 - Remaining risk / still not true: H09 had not yet pushed its branch when
   this order completed; the seven top-level operation directory names match
   H09.md, but intra-folder filenames are independent. Cranelift still has
