@@ -234,10 +234,6 @@ pub(super) fn find_windows_accesskit(triple: &str, roots: &[PathBuf]) -> Option<
     None
 }
 
-pub(super) fn triple_arch_os(triple: &str) -> (&str, &str) {
-    crate::targets::canonical_arch_os(triple)
-}
-
 /// Returns `true` when `triple` targets a different CPU architecture, OS, or
 /// libc ABI than the host (ignoring vendor differences like `unknown` vs `pc`).
 pub fn is_cross_triple(triple: &str) -> bool {
