@@ -36,8 +36,8 @@ fn same(a: [u8], b: [u8]) -> bool {
 
 fn find_group(mut table: Table, key: [u8]) -> usize {
     if table.groups.len() * 2usize >= table.slots.len() { grow(mut table) }
-    let mut hash = 14695981039346656037u64
-    for i in 0usize..key.len() { hash = (hash ^ key[i].to_u64()).wrapping_mul(1099511628211u64) }
+    // Fixed explicit key keeps output deterministic while resisting hash collisions.
+    let hash = siphash24(0x736c696d65637376u64, 0x3031302d63737621u64, key)
     let mask = table.slots.len() - 1usize
     let mut slot = hash.to_usize() & mask
     while table.slots[slot] != 0usize {

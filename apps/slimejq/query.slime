@@ -108,8 +108,8 @@ fn q_select(q: [u8], mut pos: usize, mut plan: Plan) -> bool {
 // Each output label must be unique. Several aliases can read one input key.
 fn q_project(q: [u8], mut pos: usize, mut plan: Plan) -> bool {
     plan.output = 2usize
+    if q_take(q, mut pos, "}}") { return true }
     loop {
-        if q_take(q, mut pos, "}") { return true }
         if plan.width == 16usize { return false }
         pos = q_skip(q, pos)
         let name = q_identifier(q, mut pos)
@@ -127,7 +127,7 @@ fn q_project(q: [u8], mut pos: usize, mut plan: Plan) -> bool {
         plan.fields[plan.width] = index
         plan.names[plan.width] = name
         plan.width += 1usize
-        if !q_take(q, mut pos, ",") { return q_take(q, mut pos, "}") }
+        if !q_take(q, mut pos, ",") { return q_take(q, mut pos, "}}") }
     }
 }
 
@@ -155,7 +155,7 @@ fn compile_query(query: [u8], mut plan: Plan) -> bool {
             plan.width = 1usize
             plan.output = 1usize
         }
-    } else if q_take(query, mut pos, "{") {
+    } else if q_take(query, mut pos, "{{") {
         if !q_project(query, mut pos, mut plan) { return false }
     } else {
         return false

@@ -1,0 +1,2 @@
+extern "c" fn __errno_location() -> usize
+fn error_address() -> usize { __errno_location() }

@@ -9,6 +9,6 @@ case $(uname -s) in
     *) echo "slimegrep requires Linux or macOS" >&2; exit 1 ;;
 esac
 # Compose one trusted native module with the host's dirent layout.
-cat apps/slimegrep/{native,"$os",search,regex,main}.slime > "$out/slimegrep.slime"
+cat apps/slimegrep/{native,"$os",posix,search,regex,main}.slime > "$out/slimegrep.slime"
 "${SLIME:-target/release/slime}" build "$out/slimegrep.slime" --target native --release \
     --opt speed --target-cpu "${CPU:-native}" -o "$out/bin" "$@"
