@@ -151,6 +151,8 @@ slime_io_err_t slime_desktop_close(slime_desktop_v1_t *ctx, uint64_t win) {
     w->owns_surf = 0;
     if (w->sdl_win) { SDL_DestroyWindow(w->sdl_win); w->sdl_win = NULL; }
 #endif
+    free(w->pending_drop_path);
+    w->pending_drop_path = NULL;
     w->alive = 0;
     return SLIME_IO_OK;
 }
@@ -249,9 +251,15 @@ slime_io_err_t slime_desktop_next_event(
     win_slot_t *w = get_win(ctx, win);
     if (!w) return SLIME_IO_ERR_STALE_HANDLE;
     memset(out_ev, 0, sizeof(*out_ev));
-    free(ctx->pending_drop_path);
-    ctx->pending_drop_path = NULL;
+    free(w->pending_drop_path);
+    w->pending_drop_path = NULL;
     if (queue_pop(ctx, out_ev)) {
+        w->stats.events_delivered++;
+        record_event_if_on(ctx, out_ev);
+        return SLIME_IO_OK;
+    }
+    if (ctx->replay_ev_pos < ctx->replay_ev_len) {
+        *out_ev = ctx->replay_evs[ctx->replay_ev_pos++];
         w->stats.events_delivered++;
         record_event_if_on(ctx, out_ev);
         return SLIME_IO_OK;

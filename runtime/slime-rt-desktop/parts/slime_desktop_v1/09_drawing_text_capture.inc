@@ -147,50 +147,42 @@ slime_io_err_t slime_desktop_load_font_memory(
     ctx->font_mem = copy;
     ctx->font_mem_len = len;
 #if defined(SLIME_HAS_SDL3_TTF)
-    for (size_t i = 0; i < ctx->font_count; i++) {
-        if (ctx->fonts[i].primary) TTF_CloseFont(ctx->fonts[i].primary);
-        if (ctx->fonts[i].fb_arabic) TTF_CloseFont(ctx->fonts[i].fb_arabic);
-        if (ctx->fonts[i].fb_cjk) TTF_CloseFont(ctx->fonts[i].fb_cjk);
-        if (ctx->fonts[i].fb_emoji) TTF_CloseFont(ctx->fonts[i].fb_emoji);
-    }
+    for (size_t i = 0; i < ctx->font_count; i++) close_font_entry(&ctx->fonts[i]);
     ctx->font_count = 0;
 #endif
     return SLIME_IO_OK;
 }
 
 #if defined(SLIME_HAS_SDL3_TTF) && defined(SLIME_HAS_SDL3)
-static uint32_t utf8_decode(const char *s, size_t n, size_t *step) {
-    uint8_t b0 = (uint8_t)s[0];
-    if (b0 < 0x80u) { *step = 1; return b0; }
-    if ((b0 & 0xE0u) == 0xC0u && n >= 2) {
-        *step = 2;
-        return ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)((uint8_t)s[1] & 0x3Fu);
-    }
-    if ((b0 & 0xF0u) == 0xE0u && n >= 3) {
-        *step = 3;
-        return ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)((uint8_t)s[1] & 0x3Fu) << 6) |
-               (uint32_t)((uint8_t)s[2] & 0x3Fu);
-    }
-    if ((b0 & 0xF8u) == 0xF0u && n >= 4) {
-        *step = 4;
-        return ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)((uint8_t)s[1] & 0x3Fu) << 12) |
-               ((uint32_t)((uint8_t)s[2] & 0x3Fu) << 6) | (uint32_t)((uint8_t)s[3] & 0x3Fu);
-    }
-    *step = 1;
-    return 0xFFFDu;
+static int is_emoji_cp(uint32_t cp) {
+    return (cp >= 0x1F000u && cp <= 0x1FAFFu) || (cp >= 0x2600u && cp <= 0x27BFu) ||
+           cp == 0x200Du || cp == 0xFE0Fu || cp == 0x20E3u ||
+           (cp >= 0x1F3FBu && cp <= 0x1F3FFu) || (cp >= 0x1F1E6u && cp <= 0x1F1FFu);
 }
 
-static int is_emoji_cp(uint32_t cp) {
-    return (cp >= 0x1F000u && cp <= 0x1FAFFu) || (cp >= 0x2600u && cp <= 0x27BFu);
+static int starts_keycap(uint32_t cp, const char *s, size_t n) {
+    if (!((cp >= '0' && cp <= '9') || cp == '#' || cp == '*') || n == 0u) return 0;
+    size_t k = 1u;
+    uint32_t c2 = utf8_decode(s, n, &k);
+    if (c2 == 0xFE0Fu && k < n) c2 = utf8_decode(s + k, n - k, &k);
+    return c2 == 0x20E3u;
 }
 
 static size_t next_emoji_run(const char *text, size_t len, size_t *pos, int *out_emoji) {
-    size_t start = *pos, step = 1;
-    int em = is_emoji_cp(utf8_decode(text + start, len - start, &step));
+    size_t start = *pos, step = 1u;
+    uint32_t first = utf8_decode(text + start, len - start, &step);
+    int em = is_emoji_cp(first) || starts_keycap(first, text + start + step, len - start - step);
     size_t cur = start + step;
+    int after_zwj = (first == 0x200Du);
     while (cur < len) {
-        size_t s2 = 1;
-        if (is_emoji_cp(utf8_decode(text + cur, len - cur, &s2)) != em) break;
+        size_t s2 = 1u;
+        uint32_t cp = utf8_decode(text + cur, len - cur, &s2);
+        if (em) {
+            if (!after_zwj && !is_emoji_cp(cp)) break;
+            after_zwj = (cp == 0x200Du);
+        } else if (is_emoji_cp(cp) || starts_keycap(cp, text + cur + s2, len - cur - s2)) {
+            break;
+        }
         cur += s2;
     }
     *pos = cur;
@@ -207,11 +199,14 @@ static float draw_text_run(
     float dw = (float)surf->w;
     float dh = (float)surf->h;
     float dy = 0.0f;
-    if (scale_down && dh > target_h * 1.15f) {
-        float k = target_h / dh;
-        dw *= k;
-        dh = target_h;
-        dy = (target_h - dh) * 0.5f;
+    if (scale_down) {
+        if (dh > target_h * 1.15f) {
+            float k = target_h / dh;
+            dw *= k;
+            dh = target_h;
+        } else if (dh < target_h) {
+            dy = (target_h - dh) * 0.5f;
+        }
     }
     SDL_Texture *tex = SDL_CreateTextureFromSurface(w->sdl_ren, surf);
     if (tex) {

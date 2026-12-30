@@ -230,13 +230,73 @@ static char *join_state_path(const slime_desktop_v1_t *ctx, const char *leaf) {
     return p;
 }
 
-static void ensure_dir_exists(const char *dir) {
-    if (!dir || !dir[0]) return;
+static int make_dir_one(const char *dir) {
 #if defined(_WIN32)
-    (void)CreateDirectoryA(dir, NULL);
+    if (CreateDirectoryA(dir, NULL)) return 0;
+    return GetLastError() == ERROR_ALREADY_EXISTS ? 0 : -1;
 #else
-    (void)mkdir(dir, 0700);
+    if (mkdir(dir, 0700) == 0 || errno == EEXIST) return 0;
+    return -1;
 #endif
+}
+
+static int ensure_dir_exists(const char *dir) {
+    if (!dir || !dir[0]) return -1;
+    char *copy = dup_cstr(dir);
+    if (!copy) return -1;
+    size_t len = strlen(copy);
+    for (size_t i = 1u; i < len; i++) {
+        if (copy[i] != '/' && copy[i] != '\\') continue;
+#if defined(_WIN32)
+        if (i == 2u && copy[1] == ':') continue;
+#endif
+        char saved = copy[i];
+        copy[i] = '\0';
+        if (make_dir_one(copy) != 0) { free(copy); return -1; }
+        copy[i] = saved;
+    }
+    int rc = make_dir_one(copy);
+    free(copy);
+    return rc;
+}
+
+static int utf8_valid_no_nul(const uint8_t *s, size_t n) {
+    return (n == 0u || !memchr(s, 0, n)) && utf8_valid(s, n);
+}
+
+static char *canonical_path(const char *path) {
+    if (!path || !path[0]) return NULL;
+#if !defined(_WIN32)
+    char *rp = realpath(path, NULL);
+    if (rp) return rp;
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? slash + 1 : path;
+    char *dir = NULL;
+    if (slash) {
+        size_t dl = (size_t)(slash - path);
+        dir = (char *)malloc(dl + 2u);
+        if (!dir) return NULL;
+        if (dl == 0u) { dir[0] = '/'; dir[1] = '\0'; }
+        else { memcpy(dir, path, dl); dir[dl] = '\0'; }
+    } else {
+        dir = dup_cstr(".");
+    }
+    char *rdir = dir ? realpath(dir, NULL) : NULL;
+    free(dir);
+    if (rdir) {
+        size_t rl = strlen(rdir), bl = strlen(base);
+        int need_sep = (rl > 0u && rdir[rl - 1u] != '/');
+        char *out = (char *)malloc(rl + (size_t)need_sep + bl + 1u);
+        if (out) {
+            memcpy(out, rdir, rl);
+            if (need_sep) out[rl++] = '/';
+            memcpy(out + rl, base, bl + 1u);
+        }
+        free(rdir);
+        return out;
+    }
+#endif
+    return dup_cstr(path);
 }
 
 static uint8_t *read_meta_file(const char *path, size_t max_bytes, size_t *out_len) {
@@ -256,7 +316,7 @@ static uint8_t *read_meta_file(const char *path, size_t max_bytes, size_t *out_l
 }
 
 static slime_io_err_t write_file_atomic(slime_desktop_v1_t *ctx, const char *target, const uint8_t *src, size_t len) {
-    if (ctx->state_dir) ensure_dir_exists(ctx->state_dir);
+    if (ctx->state_dir && ensure_dir_exists(ctx->state_dir) != 0) return errno_to_io(errno);
     file_slot_t tmp; memset(&tmp, 0, sizeof(tmp)); tmp.fd = -1; tmp.path = (char *)target;
     slime_io_err_t e = open_save_temp(ctx, &tmp);
     if (e != SLIME_IO_OK) return e;
@@ -268,8 +328,15 @@ static slime_io_err_t write_file_atomic(slime_desktop_v1_t *ctx, const char *tar
         if (n <= 0) { e = n < 0 ? errno_to_io(errno) : SLIME_IO_ERR_IO; save_temp_discard(&tmp); return e; }
         off += (size_t)n;
     }
-    if (flush_fd_durable(tmp.fd) != 0 || SLIME_CLOSE(tmp.fd) != 0) { e = errno_to_io(errno); tmp.fd = -1; save_temp_discard(&tmp); return e; }
+    int f_ok = (flush_fd_durable(tmp.fd) == 0);
+    int f_err = errno;
+    int c_ok = (SLIME_CLOSE(tmp.fd) == 0);
+    int c_err = errno;
     tmp.fd = -1;
+    if (!f_ok || !c_ok) {
+        save_temp_discard(&tmp);
+        return errno_to_io(!f_ok ? f_err : c_err);
+    }
     if (replace_file_atomic(tmp.tmp_path, target) != 0) { e = errno_to_io(errno); save_temp_discard(&tmp); return e; }
     sync_parent_dir(target); free(tmp.tmp_path);
     return SLIME_IO_OK;
@@ -287,14 +354,14 @@ static int grant_is_active(const slime_desktop_v1_t *ctx, uint64_t gid) {
     return 0;
 }
 
-static void grant_save(slime_desktop_v1_t *ctx) {
+static slime_io_err_t grant_save(slime_desktop_v1_t *ctx) {
     char *path = join_state_path(ctx, "grants.slmg");
-    if (!path) return;
+    if (!path) return SLIME_IO_OK;
     uint32_t count = grant_count_active(ctx), magic = SLIME_DESKTOP_GRANT_MAGIC, ver = 1u;
     size_t total = 24u, off = 0u;
     for (size_t i = 0; i < MAX_GRANTS; i++) if (ctx->grants[i].active) total += 20u + strlen(ctx->grants[i].name) + strlen(ctx->grants[i].path);
     uint8_t *buf = (uint8_t *)malloc(total);
-    if (!buf) { free(path); return; }
+    if (!buf) { free(path); return SLIME_IO_ERR_NO_SPACE; }
     buf_put(buf, &off, &magic, 4u); buf_put(buf, &off, &ver, 4u);
     buf_put(buf, &off, &ctx->next_grant_id, 8u); buf_put(buf, &off, &count, 4u);
     for (size_t i = 0; i < MAX_GRANTS; i++) {
@@ -305,8 +372,9 @@ static void grant_save(slime_desktop_v1_t *ctx) {
         buf_put(buf, &off, ctx->grants[i].name, nl); buf_put(buf, &off, ctx->grants[i].path, pl);
     }
     uint32_t csum = fnv1a_32(buf + 8u, off - 8u); buf_put(buf, &off, &csum, 4u);
-    (void)write_file_atomic(ctx, path, buf, off);
+    slime_io_err_t err = write_file_atomic(ctx, path, buf, off);
     free(buf); free(path);
+    return err;
 }
 
 static void grant_load(slime_desktop_v1_t *ctx) {
@@ -327,8 +395,12 @@ static void grant_load(slime_desktop_v1_t *ctx) {
         uint64_t id = 0u; uint32_t mode = 0u, nl = 0u, pl = 0u;
         memcpy(&id, buf + off, 8u); memcpy(&mode, buf + off + 8u, 4u);
         memcpy(&nl, buf + off + 12u, 4u); memcpy(&pl, buf + off + 16u, 4u); off += 20u;
-        if (!id || (mode & ~3u) || !mode || nl > end - off || pl > end - off - nl ||
-            !utf8_valid(buf + off, nl) || !utf8_valid(buf + off + nl, pl)) goto bad;
+        if (!id || (mode & ~3u) || !mode || nl == 0u || pl == 0u ||
+            nl > end - off || pl > end - off - nl ||
+            !utf8_valid_no_nul(buf + off, nl) || !utf8_valid_no_nul(buf + off + nl, pl)) goto bad;
+        for (size_t j = 0; j < loaded; j++) {
+            if (tmp[j].id == id || (strlen(tmp[j].path) == pl && memcmp(tmp[j].path, buf + off + nl, pl) == 0)) goto bad;
+        }
         char *nm = (char *)malloc(nl + 1u), *pt = (char *)malloc(pl + 1u);
         if (!nm || !pt) { free(nm); free(pt); goto bad; }
         memcpy(nm, buf + off, nl); nm[nl] = '\0'; off += nl;
@@ -343,21 +415,41 @@ bad:
     free(buf);
 }
 
-static void grant_record(slime_desktop_v1_t *ctx, const char *path, const char *name, uint32_t mode, uint64_t *out_id) {
-    *out_id = 0u; if (!path || !name) return;
+static slime_io_err_t grant_record(
+    slime_desktop_v1_t *ctx, const char *path, const char *name, uint32_t mode, uint64_t *out_id
+) {
+    *out_id = 0u;
+    if (!path || !name || !path[0] || !name[0]) return SLIME_IO_ERR_INVALID_INPUT;
+    char *canon = canonical_path(path);
+    if (!canon) return SLIME_IO_ERR_NO_SPACE;
     size_t slot = MAX_GRANTS;
     for (size_t i = 0; i < MAX_GRANTS; i++) {
-        if (ctx->grants[i].active && strcmp(ctx->grants[i].path, path) == 0) {
-            ctx->grants[i].mode |= mode; *out_id = ctx->grants[i].id; grant_save(ctx); return;
+        if (ctx->grants[i].active && strcmp(ctx->grants[i].path, canon) == 0) {
+            uint32_t old_mode = ctx->grants[i].mode;
+            ctx->grants[i].mode |= mode;
+            slime_io_err_t err = grant_save(ctx);
+            free(canon);
+            if (err != SLIME_IO_OK) { ctx->grants[i].mode = old_mode; return err; }
+            *out_id = ctx->grants[i].id;
+            return SLIME_IO_OK;
         }
         if (!ctx->grants[i].active && slot == MAX_GRANTS) slot = i;
     }
-    if (slot == MAX_GRANTS) return;
-    char *nm = dup_cstr(name), *pt = dup_cstr(path);
-    if (!nm || !pt) { free(nm); free(pt); return; }
+    if (slot == MAX_GRANTS) { free(canon); return SLIME_IO_ERR_LIMIT_EXCEEDED; }
+    char *nm = dup_cstr(name);
+    if (!nm) { free(canon); return SLIME_IO_ERR_NO_SPACE; }
+    uint64_t old_next = ctx->next_grant_id;
     uint64_t id = ctx->next_grant_id ? ctx->next_grant_id++ : 1u;
-    ctx->grants[slot] = (grant_entry_t){id, mode, 1, nm, pt};
-    *out_id = id; grant_save(ctx);
+    ctx->grants[slot] = (grant_entry_t){id, mode, 1, nm, canon};
+    slime_io_err_t err = grant_save(ctx);
+    if (err != SLIME_IO_OK) {
+        free(nm); free(canon);
+        memset(&ctx->grants[slot], 0, sizeof(ctx->grants[slot]));
+        ctx->next_grant_id = old_next;
+        return err;
+    }
+    *out_id = id;
+    return SLIME_IO_OK;
 }
 
 static void invalidate_files_for_grant(slime_desktop_v1_t *ctx, uint64_t gid, int all) {
@@ -374,8 +466,16 @@ static slime_io_err_t grant_revoke_spec(slime_desktop_v1_t *ctx, const uint8_t *
     while (len > 0u && (data[0] == ' ' || data[0] == '\t')) { data++; len--; }
     if (!len) return SLIME_IO_ERR_INVALID_INPUT;
     if (len == 1u && data[0] == '*') {
+        int was_active[MAX_GRANTS];
+        for (size_t i = 0; i < MAX_GRANTS; i++) { was_active[i] = ctx->grants[i].active; ctx->grants[i].active = 0; }
+        slime_io_err_t err = grant_save(ctx);
+        if (err != SLIME_IO_OK) {
+            for (size_t i = 0; i < MAX_GRANTS; i++) ctx->grants[i].active = was_active[i];
+            return err;
+        }
         for (size_t i = 0; i < MAX_GRANTS; i++) { free(ctx->grants[i].name); free(ctx->grants[i].path); memset(&ctx->grants[i], 0, sizeof(ctx->grants[i])); }
-        invalidate_files_for_grant(ctx, 0u, 1); grant_save(ctx); return SLIME_IO_OK;
+        invalidate_files_for_grant(ctx, 0u, 1);
+        return SLIME_IO_OK;
     }
     uint64_t gid = 0u;
     for (size_t i = 0; i < len; i++) {
@@ -385,8 +485,12 @@ static slime_io_err_t grant_revoke_spec(slime_desktop_v1_t *ctx, const uint8_t *
     if (!gid) return SLIME_IO_ERR_INVALID_INPUT;
     for (size_t i = 0; i < MAX_GRANTS; i++) {
         if (ctx->grants[i].active && ctx->grants[i].id == gid) {
+            ctx->grants[i].active = 0;
+            slime_io_err_t err = grant_save(ctx);
+            if (err != SLIME_IO_OK) { ctx->grants[i].active = 1; return err; }
             free(ctx->grants[i].name); free(ctx->grants[i].path); memset(&ctx->grants[i], 0, sizeof(ctx->grants[i]));
-            invalidate_files_for_grant(ctx, gid, 0); grant_save(ctx); return SLIME_IO_OK;
+            invalidate_files_for_grant(ctx, gid, 0);
+            return SLIME_IO_OK;
         }
     }
     return SLIME_IO_ERR_NOT_FOUND;
@@ -424,9 +528,9 @@ static void recovery_load(slime_desktop_v1_t *ctx) {
     memcpy(&magic, buf, 4u); memcpy(&ver, buf + 4u, 4u); memcpy(&nl, buf + 8u, 4u);
     memcpy(&bl, buf + 12u, 4u); memcpy(&csum, buf + len - 4u, 4u);
     size_t payload = len - 20u;
-    if (magic != SLIME_DESKTOP_RECOVERY_MAGIC || ver != 1u || nl > 4096u || bl > SLIME_DESKTOP_CLIPBOARD_MAX ||
+    if (magic != SLIME_DESKTOP_RECOVERY_MAGIC || ver != 1u || nl == 0u || nl > 4096u || bl > SLIME_DESKTOP_CLIPBOARD_MAX ||
         nl > payload || bl != payload - nl || fnv1a_32(buf + 8u, len - 12u) != csum ||
-        !utf8_valid(buf + 16u, nl) || !utf8_valid(buf + 16u + nl, bl)) { free(buf); return; }
+        !utf8_valid_no_nul(buf + 16u, nl) || !utf8_valid_no_nul(buf + 16u + nl, bl)) { free(buf); return; }
     char *nm = (char *)malloc(nl + 1u); uint8_t *body = bl ? (uint8_t *)malloc(bl) : NULL;
     if (!nm || (bl && !body)) { free(nm); free(body); free(buf); return; }
     memcpy(nm, buf + 16u, nl); nm[nl] = '\0'; sanitize_display(nm, nl);
@@ -436,7 +540,7 @@ static void recovery_load(slime_desktop_v1_t *ctx) {
 
 static slime_io_err_t recovery_save(slime_desktop_v1_t *ctx, const char *name, const uint8_t *data, size_t len) {
     const char *nm = (name && name[0]) ? name : "Untitled.txt"; size_t nl = strlen(nm);
-    if (len > SLIME_DESKTOP_CLIPBOARD_MAX || nl > 4096u || !utf8_valid(data, len) || !utf8_valid((const uint8_t *)nm, nl)) return SLIME_IO_ERR_INVALID_INPUT;
+    if (len > SLIME_DESKTOP_CLIPBOARD_MAX || nl == 0u || nl > 4096u || !utf8_valid_no_nul(data, len) || !utf8_valid_no_nul((const uint8_t *)nm, nl)) return SLIME_IO_ERR_INVALID_INPUT;
     char *nm_copy = dup_cstr(nm); uint8_t *bd_copy = len ? (uint8_t *)malloc(len) : NULL;
     if (!nm_copy || (len && !bd_copy)) { free(nm_copy); free(bd_copy); return SLIME_IO_ERR_NO_SPACE; }
     sanitize_display(nm_copy, nl); if (len) memcpy(bd_copy, data, len);
@@ -586,11 +690,12 @@ static slime_io_err_t open_dialog_common(
             f->mem_cap = ctx->replay_open_len;
         }
         ctx->has_replay_open = 0;
-    } else if (!is_save && ctx->pending_drop_path) {
-        f->path = ctx->pending_drop_path; ctx->pending_drop_path = NULL;
+    } else if (!is_save && w->pending_drop_path) {
+        f->path = w->pending_drop_path; w->pending_drop_path = NULL;
         f->name = dup_cstr(path_basename(f->path));
         if (!f->name) { file_slot_reset(f); return SLIME_IO_ERR_NO_SPACE; }
-        grant_record(ctx, f->path, f->name, GRANT_READ, &f->grant_id);
+        slime_io_err_t gerr = grant_record(ctx, f->path, f->name, GRANT_READ, &f->grant_id);
+        if (gerr != SLIME_IO_OK) { file_slot_reset(f); return gerr; }
     } else if (is_save && ctx->has_replay_save) {
         f->name = dup_cstr(ctx->replay_save_name ? ctx->replay_save_name : "");
         if (!f->name) return SLIME_IO_ERR_NO_SPACE;
@@ -622,7 +727,8 @@ static slime_io_err_t open_dialog_common(
         dialog_state_release(st);
         f->name = dup_cstr(path_basename(f->path));
         if (!f->name) { file_slot_reset(f); return SLIME_IO_ERR_NO_SPACE; }
-        grant_record(ctx, f->path, f->name, is_save ? GRANT_WRITE : GRANT_READ, &f->grant_id);
+        slime_io_err_t gerr = grant_record(ctx, f->path, f->name, is_save ? GRANT_WRITE : GRANT_READ, &f->grant_id);
+        if (gerr != SLIME_IO_OK) { file_slot_reset(f); return gerr; }
 #else
         (void)default_name;
         return SLIME_IO_ERR_CANCELLED;
@@ -658,11 +764,16 @@ slime_io_err_t slime_desktop_file_read(
     if (offset > (uint64_t)LONG_MAX) return SLIME_IO_ERR_INVALID_INPUT;
     if (cap == 0u) { *out_read = 0u; return SLIME_IO_OK; }
     if (f->path) {
+#if !defined(_WIN32)
+        int fd = open(f->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return errno_to_io(errno);
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return SLIME_IO_ERR_INVALID_INPUT; }
+        FILE *fp = fdopen(fd, "rb");
+        if (!fp) { int e = errno; close(fd); return errno_to_io(e); }
+#else
         FILE *fp = fopen(f->path, "rb");
         if (!fp) return errno_to_io(errno);
-#if !defined(_WIN32)
-        struct stat st;
-        if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode)) { fclose(fp); return SLIME_IO_ERR_INVALID_INPUT; }
 #endif
         if (fseek(fp, (long)offset, SEEK_SET) != 0) { int e = errno; fclose(fp); return errno_to_io(e); }
         size_t got = fread(dst, 1u, cap, fp);
@@ -789,7 +900,8 @@ slime_io_err_t slime_desktop_test_grant_path(
     f->path = dup_cstr(path);
     f->name = dup_cstr(path_basename(path));
     if (!f->path || !f->name) { file_slot_reset(f); return SLIME_IO_ERR_NO_SPACE; }
-    grant_record(ctx, f->path, f->name, is_save ? GRANT_WRITE : GRANT_READ, &f->grant_id);
+    slime_io_err_t gerr = grant_record(ctx, f->path, f->name, is_save ? GRANT_WRITE : GRANT_READ, &f->grant_id);
+    if (gerr != SLIME_IO_OK) { file_slot_reset(f); return gerr; }
     file_finish_grant(f, slot, out_file, name_buf, name_cap, out_name_len);
     return SLIME_IO_OK;
 }

@@ -1,9 +1,9 @@
 # X02 — Make Notes a reference desktop app
 
-**Agent:** `x02-builder`  
-**Base commit:** `a90e97577aec4b2b6c5d2cb9b7cf468912ec8da6` (`origin/v0.1.0/integration` at claim; integration subsequently advanced to `a843bad30d5dcb368205fbef06d84a993f09761a`, PR #172 W07 `slime-live` merge, clean `merge-tree` with zero file overlap)  
-**Work branch:** `v0.1.0/work/X02-make-notes-a-reference-desktop-app`  
-**Status:** Submitted for independent review (`X02.external` hardware item remains open)
+**Agent:** `x02-builder`
+**Base commit:** `a90e97577aec4b2b6c5d2cb9b7cf468912ec8da6` (`origin/v0.1.0/integration` at claim; re-checked against latest `origin/v0.1.0/integration` before R2 push)
+**Work branch:** `v0.1.0/work/X02-make-notes-a-reference-desktop-app`
+**Status:** Round 2 fixes verified and submitted for independent re-review (`X02.external` hardware item remains open)
 
 ## Machine and tools
 
@@ -19,14 +19,19 @@
 
 ### Desktop C runtime (`runtime/slime-rt-desktop/`)
 - `slime_desktop_v1.h`: added `SLIME_DESKTOP_QUEUE_MAX = 4096u` and appended 7 trailing stats fields to `slime_desktop_stats_t` (`queue_depth`, `queue_capacity`, `queue_high_water`, `queue_coalesced`, `queue_rejected`, `active_grants`, `has_recovery`). Zero new exported C functions; `slime_desktop_event_t` 224-byte `SLMD` layout unchanged.
-- `parts/slime_desktop_v1/01_prelude_helpers.inc`: added `MAX_GRANTS`, `SLMG` grant magic, `SLMR` recovery magic, read/write grant flags, grant/recovery/drop fields, and shared `path_basename` (handles `/` and `\`).
+- `parts/slime_desktop_v1/01_prelude_helpers.inc`: added `MAX_GRANTS`, `SLMG` grant magic, `SLMR` recovery magic, read/write grant flags, grant/recovery fields, per-window `pending_drop_path` on `win_slot_t`, verbatim `replay_evs` cursor on `slime_desktop_v1`, and shared `path_basename` (handles `/` and `\`).
 - `parts/slime_desktop_v1/02_replay_queue.inc`: replaced unbounded queue growth with a bounded ring buffer capped at `SLIME_DESKTOP_QUEUE_MAX` (4096), adjacent-only `MOUSE_MOVE` coalescing (updates `x,y`, accumulates `dx,dy`, increments `q_coalesced`, never reorders across clicks/keys/edits), overflow rejection (`-2` -> `SLIME_IO_ERR_LIMIT_EXCEEDED`, never drops or reorders earlier edits), and `queue_room` used in both `queue_push` and `queue_text_tail`.
-- `parts/slime_desktop_v1/04_sdl_helpers.inc`: decoded UTF-8 in `has_rtl_codepoint` (Hebrew, Arabic, Syriac, Thaana, presentation forms); added Chinese fallback fonts (`PingFang.ttc`, `STHeiti Light.ttc`, `msyh.ttc`, `NotoSansSC`/`wqy-zenhei.ttc`); added `close_font_entry` + FIFO eviction at `MAX_FONTS`; pre-checked `queue_room(ctx, chunks)` in `queue_text_tail`; populated `out->modifiers` on mouse down/up; stored single-shot `pending_drop_path` on `SDL_EVENT_DROP_FILE`.
-- `parts/slime_desktop_v1/05_public_lifecycle.inc`: initialized/destroyed app-scoped state store on headless/replay/SDL (never denied), freed `pending_drop_path`, mapped queue overflow to `SLIME_IO_ERR_LIMIT_EXCEEDED`.
-- `parts/slime_desktop_v1/06_window_events.inc`: `set_scale` updates `slime_a11y_set_root_bounds`; `get_stats` populates live queue/grant/recovery telemetry; `next_event` clears `pending_drop_path` so drop grants are single-shot.
+- `parts/slime_desktop_v1/04_sdl_helpers.inc`: shared strict `utf8_decode` validating continuation bytes across 2-, 3-, and 4-byte sequences; `has_rtl_codepoint` matches BMP and supplementary RTL scripts (`U+10800..U+10FFF`, `U+1E800..U+1EFFF`); added Chinese fallback fonts (`PingFang.ttc`, `STHeiti Light.ttc`, `msyh.ttc`, `NotoSansSC`/`wqy-zenhei.ttc`); added `close_font_entry` + FIFO eviction at `MAX_FONTS`; pre-checked `queue_room(ctx, chunks)` in `queue_text_tail`; populated `out->modifiers` on mouse down/up; stored single-shot `w->pending_drop_path` per window on `SDL_EVENT_DROP_FILE`.
+- `parts/slime_desktop_v1/05_public_lifecycle.inc`: initialized/destroyed app-scoped state store on headless/replay/SDL (never denied); `slime_desktop_create_replay` validates `SLMD` (bounded by `MAX_REC_BYTES + 12`) and copies events verbatim into `ctx->replay_evs` with zero 4,096 cap and zero `MOUSE_MOVE` coalescing; freed `ctx->replay_evs` on destroy; mapped queue overflow to `SLIME_IO_ERR_LIMIT_EXCEEDED`.
+- `parts/slime_desktop_v1/06_window_events.inc`: `set_scale` updates `slime_a11y_set_root_bounds`; `get_stats` populates live queue/grant/recovery telemetry; `slime_desktop_close` frees `w->pending_drop_path`; `next_event` clears `w->pending_drop_path` per window, pops `queue_pop` first, then `ctx->replay_evs` verbatim.
 - `parts/slime_desktop_v1/07_pacing_clipboard.inc`: when `ctx->sdl_ready && !SDL_HasClipboardText()`, returns `""` instead of stale `ctx->clipboard`.
-- `parts/slime_desktop_v1/08_picker_files.inc`: fixed `sync_parent_dir` for relative paths (`"."`); added `flush_fd_durable` (`F_FULLFSYNC` on macOS with `fsync` fallback) and `write_file_atomic`; implemented checksummed `"SLMG"` persistent revocable grant store (scoped read/write/readwrite, no raw OS paths leaked, live-handle revocation checks on `file_read`/`file_write`/`file_close`, `!S_ISREG` guard on `file_read`); implemented checksummed UTF-8-validated `"SLMR"` atomic crash-recovery draft store; wired reserved filters `"slime:grants"`, `"slime:grant-revoke"`, and `"slime:recovery"` (refused on denied backend, checked before replay queues).
-- `parts/slime_desktop_v1/09_drawing_text_capture.inc`, `slime_a11y_v1.h`, `slime_cap_desktop.c`: exposed `event_u32` indices `14..20` via `slime_desktop_get_stats` and compacted formatting to stay below the `46,350`-line runtime C ratchet (`46,195 / 46,350`, `155` lines headroom).
+- `parts/slime_desktop_v1/08_picker_files.inc`:
+  - Fixed `sync_parent_dir` for relative paths (`"."`); added `flush_fd_durable` (`F_FULLFSYNC` on macOS with `fsync` fallback).
+  - Implemented recursive `ensure_dir_exists` (`mkdir -p` style) and fixed `tmp.fd` leak on `flush_fd_durable` failure in `write_file_atomic`.
+  - Implemented checksummed `"SLMG"` persistent revocable grant store (scoped read/write/readwrite, no raw OS paths leaked, canonicalized paths via `realpath` + parent-dir fallback so `/dir/a.txt` and `/dir/./a.txt` share one grant, `utf8_valid_no_nul` rejecting embedded `\0`, duplicate ID/path and empty name/path rejection on load, `SLIME_IO_ERR_LIMIT_EXCEEDED` on 65th grant, error propagation and state rollback on `grant_save`/`grant_revoke_spec` failures, live-handle revocation checks).
+  - `slime_desktop_file_read` opens POSIX files with `O_RDONLY | O_NONBLOCK | O_CLOEXEC`, verifies `fstat` `S_ISREG`, then `fdopen` (prevents blocking on FIFOs/pipes).
+  - Implemented checksummed UTF-8/no-NUL `"SLMR"` atomic crash-recovery draft store; wired reserved filters `"slime:grants"`, `"slime:grant-revoke"`, and `"slime:recovery"` (refused on denied backend, checked before replay queues).
+- `parts/slime_desktop_v1/09_drawing_text_capture.inc`, `slime_a11y_v1.h`, `slime_cap_desktop.c`: kept ZWJ emoji sequences, `U+FE0F`, skin tones, regional indicators, and keycaps (`[0-9#*] U+FE0F? U+20E3`) unbroken in `next_emoji_run`; fixed dead `dy` centering in `draw_text_run`; reused shared `utf8_decode` and `close_font_entry`; exposed `event_u32` indices `14..20` via `slime_desktop_get_stats`.
 - `slime_desktop_v1.c`: regenerated via `python3 runtime/tools/amalgamate.py --write`.
 
 ### Standard UI (`std/ui.slime`, standalone — zero `use std.*`)
@@ -34,25 +39,37 @@
 - Modal `message_box` and `confirm_dialog` emit child buttons with `parent_id = id`, trap `Tab`/`Shift+Tab` inside the modal via `focus_order`, and auto-focus inside the modal while preserving existing button rects for `ticket28_stage_c` and `r12_notes_lossless`.
 
 ### Notes app (`apps/notes/`)
-- `src/notes/grapheme.slime`: UAX #29 GB1–GB13 + GB9c extended grapheme boundary helpers built directly on `std.utf8.{GraphemeSegmenter, Utf8Policy}` with O(1) ASCII fast paths, explicit `\r\n` handling, line-local segmentation, and `pub fn line_grapheme_bounds`. Placed under `notes` submodule (`pub mod grapheme`) to match Slime's child-module import convention.
+- `src/notes/grapheme.slime`: UAX #29 GB1–GB13 + GB9c extended grapheme boundary helpers built directly on `std.utf8.{GraphemeSegmenter, Utf8Policy}` with O(1) ASCII fast paths, explicit `\r\n` handling, line-local segmentation, and `pub fn line_grapheme_bounds`.
 - `src/editor.slime`: added `line_range_at` and `place_cursor_line` using binary search over precomputed grapheme boundaries (O(G) segment + O(log G) glyph width queries), pointer clamping during drag, and removed unused `place_cursor`.
-- `src/notes.slime`: added `GrantEntry`, `PendingAction.Recover`, `Grants` button (`x: 326, w: 80`, preserving `Open`, `Save`, `Dark mode`, `ed_y = 74`, and `confirm_dialog` coordinates), modal Grants dialog (`Revoke <name>`, `Revoke All`, `Close`, trapped focus, Escape), `offer_recovery`/`clear_recovery_offer`, `handle_grapheme_key` (Backspace/Delete/Left/Right with RTL swap & Shift/Up/Down/PageUp/PageDown), `scroll_region`, modal suppression of background input, `focus_before_modal` restore, and unit tests.
-- `src/main.slime`: added `read_all_bytes(take f: PickedFile)`, shared `open_picked_note` (Open + `EV_DROP_FILE`), `refresh_grants`, `revoke_grants`, `save_recovery_draft`, `clear_recovery_draft`, `check_recovery_draft`, `select_at_point`, burst-draining event loop (FIFO drain per event with deferred paint/a11y/vsync once per burst, cap 1024), `EV_MOUSE_DOWN`/`MOVE`/`UP` drag selection with modifiers, `EV_SCALE`, `EV_DROP_FILE`, `Ctrl+N`, negative `sel_start` clamp in `EV_TEXT_EDITING`, undo-preserving `EV_A11Y_ACTION` `SET_VALUE`, and `reset_event(mut frame)` before `app.render` on `EV_NONE` repaint.
-- `slime.lock`: updated via `slime build apps/notes --release` to `sha256:23dbd3ab34945a0d50eae19c4446508b3fe47525c2eb6b64c5133b1f33bec0ec` (minimal capabilities unchanged: `["Desktop", "Process", "Stdio"]`).
+- `src/notes.slime`: added `GrantEntry`, `PendingAction.Recover`, `Grants` button (`x: 326, w: 80`), modal Grants dialog paginated across all 64 grants (`Prev`/`Next`, `Showing A-B of N`, `Revoke <name>`, `Revoke All`, `Close`, trapped focus, Escape), `offer_recovery`/`clear_recovery_offer`, per-line RTL `handle_grapheme_key` (Backspace/Delete/Left/Right with per-line `detect_text_direction` & Shift/Up/Down/PageUp/PageDown), `scroll_region`, modal suppression of background input, `focus_before_modal` restore, and unit tests covering per-line RTL and 17-grant pagination.
+- `src/main.slime`: added `read_all_bytes(take f: PickedFile)`, shared `open_picked_note` (Open + `EV_DROP_FILE`), `refresh_grants`, `revoke_grants`, `save_recovery_draft`, `clear_recovery_draft`, `check_recovery_draft`, `select_at_point`, burst-draining event loop (FIFO drain per event with deferred paint/a11y/vsync once per burst, cap 1024), `EV_MOUSE_DOWN`/`MOVE`/`UP` drag selection with modifiers, `EV_SCALE`, `EV_DROP_FILE`, `Ctrl+N`, negative `sel_start` clamp in `EV_TEXT_EDITING`, strict modal gating on `EV_MENU_ACTION` and `EV_A11Y_ACTION` (partitioned by `confirm`, `dialog`, `grants`, or none; `SET_VALUE` sets `dirty` only when text changes), and `reset_event(mut frame)` before `app.render` on `EV_NONE` repaint.
+- `slime.lock`: updated via `slime build apps/notes --release` to `sha256:b6676ce13ce8a93862a0f9c7ddf365e4b7a4ff85ab19bc227f4f2a2885ec9c77` (minimal capabilities unchanged: `["Desktop", "Process", "Stdio"]`).
 
 ### New tests
-- `runtime/slime-rt-desktop/test_x02_desktop.c`: bounded queue (4096 + overflow reject + FIFO order), adjacent `MOUSE_MOVE` coalescing, 1,000-edit burst drain & last-key-to-paint timing, denied backend control-filter rejection, `"SLMG"` grants persistence/scope/no-path-leak/live-revocation/`"*"`/bad-spec, `"SLMR"` recovery persistence/corruption/clear, relative-path durable save, multi-window + HiDPI scale, and SDL3+SDL3_ttf `DROP_FILE` + Hebrew/Arabic/Japanese/Chinese/emoji + `MAX_FONTS` eviction.
+- `runtime/slime-rt-desktop/test_x02_desktop.c`: bounded queue (4096 + overflow reject + FIFO order), adjacent `MOUSE_MOVE` coalescing, 1,000-edit burst drain & last-key-to-paint timing, denied backend control-filter rejection, `"SLMG"` grants persistence/scope/no-path-leak/live-revocation/`"*"`/bad-spec, `"SLMR"` recovery persistence/corruption/clear, relative-path durable save, R2 guards (65th grant `LIMIT_EXCEEDED`, nested state dir, `/./` alias deduplication, embedded-NUL `grants.slmg` rejection, POSIX FIFO non-blocking rejection), 4,200-event verbatim `SLMD` replay, multi-window + HiDPI scale, and SDL3+SDL3_ttf `DROP_FILE` + Hebrew/Arabic/Japanese/Chinese/emoji + `MAX_FONTS` eviction.
 - `crates/slime-cli/tests/x02_notes_reference.rs`: end-to-end native Notes release replay of 1,000-edit mixed Unicode burst, grapheme Backspace + Shift+Left + Delete, mouse drag selection + `Ctrl+X` + `Ctrl+Z` + a11y `SET_VALUE` + `Ctrl+Z` undo preservation, and cross-process crash recovery (`recovery.slmr` persisted -> `Recover` -> `Discard` removes file).
 
-## Failing controls caught and fixed before green
+## Failing controls caught and fixed
 
-1. **`queue_room` / test helpers `-Wunused-function` under `-Wall -Wextra -Werror`:** non-SDL builds flagged `queue_room` (fixed by calling `!queue_room(ctx, 1u)` in `queue_push`); prod builds without `SLIME_DESKTOP_TEST_HOOKS` flagged `rm_tree_contents`/`read_all_handle` in `test_x02_desktop.c` (fixed with preprocessor guard).
-2. **`std/ui.slime:915` `E_ALIAS_CONFLICT`:** `self.replace_range(0usize, self.text.len(), clean.as_str())` borrowed `self` mutably while reading `self.text.len()` (fixed by binding `let end = self.text.len()` first).
-3. **`apps/notes` module/linearity/import errors:** sibling `use grapheme` failed `E0202` (fixed by moving to `apps/notes/src/notes/grapheme.slime` with `pub mod grapheme`); `@linear PickedFile` failed `E_LINEAR_UNCONSUMED`/`E0407` in `read_all_bytes` (fixed with `take f: PickedFile` + single `pf.close()` after loop); missing `.Recover` match arm in `note_saved`; `E0404` overlap on `grants[i].id` (fixed by binding `let gid`); missing `Rect` import in `main.slime`.
-4. **Real Notes replay bug caught by `x02_notes_reference.rs` (P0):** `EV_NONE` repaint executed `app.render(mut frame, width, height)` without calling `reset_event(mut frame)` first, causing the last typed character to be inserted twice (`n=1, 6, 12, 100, 1000` all failed `FAIL notes replay text`; `recovery.slmr` payload was `2,502` B vs `2,499` B expected with trailing `中` duplicated). Fixed with `reset_event(mut frame)` inside `if needs_paint` in `apps/notes/src/main.slime:606`.
-5. **Clippy `-D warnings`:** `clippy::too_many_arguments` on `SlmdBuilder::push` in `x02_notes_reference.rs` (fixed with `SlmdEvent<'a>` struct).
+### Round 1 (before PR #177)
+1. `queue_room` / prod-test `-Wunused-function` under `-Wall -Wextra -Werror` (fixed by calling `!queue_room(ctx, 1u)` in `queue_push` and guarding test helpers).
+2. `std/ui.slime:915` `E_ALIAS_CONFLICT` (fixed by binding `let end = self.text.len()`).
+3. `apps/notes` sibling `use grapheme` (`E0202`), `@linear PickedFile` (`E_LINEAR_UNCONSUMED`/`E0407`), missing `.Recover` arm, `E0404` on `grants[i].id`, and missing `Rect` import.
+4. **Real Notes replay P0 bug** caught by `x02_notes_reference.rs`: `EV_NONE` repaint executed `app.render` without `reset_event(mut frame)`, doubling the last typed character (`2,502` B vs `2,499` B in `recovery.slmr`). Fixed with `reset_event(mut frame)` before `app.render` inside `if needs_paint`.
+5. `clippy::too_many_arguments` on `SlmdBuilder::push` (fixed with `SlmdEvent<'a>`).
 
-## Passing verification results
+### Round 2 (addressing independent review `#1495`)
+1. P0 silent unrevocable 65th grant (`grant_id = 0`) -> `grant_record` returns `SLIME_IO_ERR_LIMIT_EXCEEDED` and rolls back on save errors; all callers check and reset slots.
+2. P1 ignored `grant_save` errors, single-level `ensure_dir_exists`, and `tmp.fd` leak on `flush_fd_durable` failure -> recursive `ensure_dir_exists`, proper fd cleanup, propagated errors and rollback on save/revoke failure.
+3. P1 POSIX FIFO hang on `file_read` -> `O_RDONLY | O_NONBLOCK | O_CLOEXEC`, `fstat` `S_ISREG`, then `fdopen`.
+4. P1 embedded `\0`, empty/duplicate `grants.slmg` entries, and `/./` path aliasing -> `utf8_valid_no_nul`, duplicate ID/path rejection, and `canonical_path` (`realpath` + parent fallback).
+5. P1 modal bypass via `EV_MENU_ACTION` and `EV_A11Y_ACTION` -> strict modal partitioning and changed-only `dirty` on `SET_VALUE`.
+6. P1 `create_replay` 4,096 cap / `MOUSE_MOVE` coalescing and cross-window `pending_drop_path` -> dedicated verbatim `ctx->replay_evs` cursor and per-window `w->pending_drop_path`.
+7. P1 ZWJ emoji run splitting and dead `dy` centering -> unbroken ZWJ/FE0F/skin-tone/regional-indicator/keycap runs, fixed `dy`, shared strict `utf8_decode` and `close_font_entry`.
+8. P2 whole-doc RTL arrows, unpaginated grants >16, and 4-byte RTL / continuation checks -> per-line `detect_text_direction`, `Prev`/`Next` pagination across all 64 grants, and 4-byte strict RTL decoding.
+9. P2 `README.md` lock hash mismatch and trailing whitespace -> fixed cleanly.
+
+## Passing verification results (Round 2, Mac Slot #28)
 
 ### Static checks and ratchets
 ```text
@@ -61,51 +78,50 @@ python3 runtime/tools/amalgamate.py --check
 python3 runtime/contracts/check_contracts.py (filtered to desktop|a11y|menu)
   -> 0 issues (133 pre-existing issues outside X02 untouched)
 _count_service_c_lines(skip_generated=True)
-  -> slime-rt-desktop: 5175, runtime total: 46195 / 46350 (155 lines headroom)
+  -> slime-rt-desktop: 5311, runtime total: 46331 / 46350 (19 lines headroom)
 git diff --check -> clean
-rg -n "/Users/|/home/|SLIME_PERF_OVERRIDE" (new X02 files) -> NO_LEAKS_OK
 ```
 
 ### C11 and Objective-C desktop tests (`clang -Wall -Wextra -Werror`)
 | Suite / config | Observed |
 | --- | --- |
-| `test_x02_desktop.c` (hooks, `-O1`) | `X02_BURST_1000_OK drain_ms=0.327 last_key_to_paint_ms=0.306 bytes=2499 high_water=1000`; `X02_DESKTOP_OK` |
-| `test_x02_desktop.c` (prod, `-O2`) | `X02_BURST_1000_OK drain_ms=0.307 last_key_to_paint_ms=0.285 bytes=2499 high_water=1000`; `X02_DESKTOP_OK` |
-| `test_x02_desktop.c` (ASan+UBSan, no `detect_leaks=1` on macOS) | `X02_BURST_1000_OK drain_ms=2.462 last_key_to_paint_ms=2.371 bytes=2499 high_water=1000`; `X02_DESKTOP_OK` |
-| `test_x02_desktop.c` (`-DSLIME_HAS_SDL3 -DSLIME_HAS_SDL3_TTF -DSLIME_DESKTOP_TEST_HOOKS`, default `sdl-cocoa`) | `X02_BURST_1000_OK drain_ms=0.299 last_key_to_paint_ms=0.277 bytes=2499 high_water=1000`; `X02_SDL_DROP_FONTS_OK`; `X02_DESKTOP_OK` |
+| `test_x02_desktop.c` (hooks, `-O1`) | `drain_ms=0.316 last_key_to_paint_ms=0.291 bytes=2499 high_water=1000`; `X02_R2_GRANTS_FIFO_OK`; `X02_REPLAY_4200_OK`; `X02_DESKTOP_OK` |
+| `test_x02_desktop.c` (prod, `-O2`) | `drain_ms=0.309 last_key_to_paint_ms=0.287 bytes=2499 high_water=1000`; `X02_REPLAY_4200_OK`; `X02_DESKTOP_OK` |
+| `test_x02_desktop.c` (ASan+UBSan, no `detect_leaks=1` on macOS) | `drain_ms=1.345 last_key_to_paint_ms=1.294 bytes=2499 high_water=1000`; `X02_R2_GRANTS_FIFO_OK`; `X02_REPLAY_4200_OK`; `X02_DESKTOP_OK` |
+| `test_x02_desktop.c` (`-DSLIME_HAS_SDL3 -DSLIME_HAS_SDL3_TTF -DSLIME_DESKTOP_TEST_HOOKS`, default `sdl-cocoa`) | `drain_ms=0.308 last_key_to_paint_ms=0.285 bytes=2499 high_water=1000`; `X02_R2_GRANTS_FIFO_OK`; `X02_REPLAY_4200_OK`; `X02_SDL_DROP_FONTS_OK`; `X02_DESKTOP_OK` |
 | `test_desktop_lossless.c` (hooks, prod `-O2`, ASan+UBSan) | `LOSSLESS_OK` (all 3) |
 | `test_slime_desktop_v1.c` (core) | `CORE_CONTRACT_OK` |
 | `test_slime_desktop_v1.c` (SDL3+SDL3_ttf `--live`) | `LIVE_OK backend=sdl-cocoa text="Zoë, 東京" clicked=1 resized=2 closed=1` |
 | `test_slime_desktop_v1.c` (SDL3+SDL3_ttf `--golden`) | `GOLDEN_100 480x280 dark_px=3144`, `GOLDEN_150 720x420 dark_px=7355`, `GOLDEN_200 960x560 dark_px=12979` (`backend=sdl-cocoa`) |
-| `test_slime_a11y_v1.c` | `test_slime_a11y_v1: PASS` |
-| `test_slime_menu_macos.m` (`-fobjc-arc`) | `test_slime_menu_macos: PASS` |
+| `test_slime_a11y_v1.c` (Slot #19, unchanged) | `test_slime_a11y_v1: PASS` |
+| `test_slime_menu_macos.m` (Slot #19, unchanged) | `test_slime_menu_macos: PASS` |
 
-Note: `SDL_VIDEODRIVER=offscreen` failed `slime_desktop_open` (`test_x02_desktop.c:373`) on macOS; running against the default `sdl-cocoa` backend with `SLIME_DESKTOP_FLAG_HIDDEN` passed.
+Note: `SDL_VIDEODRIVER=offscreen` failed software surface creation on macOS; running against default `sdl-cocoa` with `SLIME_DESKTOP_FLAG_HIDDEN` passed.
 
 ### Rust, Slime, and end-to-end Notes tests
 | Command | Observed |
 | --- | --- |
-| `cargo test --locked --offline -p slime-stdlib --test stdlib_check` | `5 passed; 0 failed` (`1.45s`) |
-| `cargo test --locked --offline -p slime-mir --test c01_trusted_inventory` | `5 passed; 0 failed` (`0.03s`, includes `runtime_c_line_counts_hold_core_budget_and_ratchets`) |
-| `target/debug/slime test std/ui.slime` | `6 passed; 0 failed` (`99.36 ms`) |
-| `target/debug/slime test apps/notes` | `5 passed; 0 failed` (`679.12 ms`) |
-| `target/debug/slime build apps/notes --release --out /tmp/x02_notes_out` | `652,744 B` (`637.45 KiB`) raw, `507,536 B` (`495.64 KiB`) code |
+| `cargo test --locked --offline -p slime-stdlib --test stdlib_check` (Slot #19, `std/ui.slime` unchanged in R2) | `5 passed; 0 failed` (`1.45s`) |
+| `cargo test --locked --offline -p slime-mir --test c01_trusted_inventory` | `5 passed; 0 failed` (`0.10s`, includes `runtime_c_line_counts_hold_core_budget_and_ratchets`) |
+| `target/debug/slime test std/ui.slime` (Slot #19, unchanged in R2) | `6 passed; 0 failed` (`99.36 ms`) |
+| `target/debug/slime test apps/notes` | `5 passed; 0 failed` (`742.24 ms`) |
+| `target/debug/slime build apps/notes --release --out /tmp/x02_notes_out` | `669,320 B` (`653.63 KiB`) raw, `512,220 B` (`500.21 KiB`) code |
 | `/tmp/x02_notes_out/notes --self-test` | `PASS notes keyboard open/type/ime/undo/paste/save + named controls` |
 | `SLIME_DESKTOP_HEADLESS=1 /tmp/x02_notes_out/notes --window-test` | `PASS notes desktop window draw/a11y/menu/close` |
 | `target/debug/slime check --locked apps/notes` | `ok: package notes (1 package(s) checked, 0 errors)` |
-| `cargo test --locked --offline -p slime-cli --test r12_notes_lossless` | `1 passed; 0 failed` (`4.52s`) |
-| `cargo test --locked --offline -p slime-cli --test ticket28_stage_c` | `3 passed; 0 failed` (`5.41s`) |
-| `cargo test --locked --offline -p slime-cli --test x02_notes_reference` | `1 passed; 0 failed` (`4.33s`) |
-| `cargo clippy --locked --offline -p slime-cli --no-deps --test x02_notes_reference -- -D warnings` | `0 errors, 0 warnings` |
+| `cargo test --locked --offline -p slime-cli --test r12_notes_lossless` | `1 passed; 0 failed` (`4.72s`) |
+| `cargo test --locked --offline -p slime-cli --test ticket28_stage_c` | `3 passed; 0 failed` (`5.47s`) |
+| `cargo test --locked --offline -p slime-cli --test x02_notes_reference` | `1 passed; 0 failed` (`2.27s`) |
+| `cargo clippy --locked --offline -p slime-cli --no-deps --test x02_notes_reference -- -D warnings` (Slot #19, unchanged in R2) | `0 errors, 0 warnings` |
 
 ## Applicable scorecard rows
 
-- **A01 (Correctness):** fixed the `EV_NONE` double-insert defect, RTL UTF-8 decoding, stale clipboard fallback, and relative-path `sync_parent_dir(".")`; all targeted regression tests pass.
-- **A09 (Recording and replay):** `SLMD` 224-byte binary replay preserved unchanged and verified end-to-end across `r12_notes_lossless` and `x02_notes_reference`.
-- **A13 (Interactive applications):** Notes loses zero edits on the 1,000-edit mixed Unicode burst and preserves dirty state + crash recovery. Headless C burst timing is `drain_ms=0.299–0.307` (`2.462` ASan) and `last_key_to_paint_ms=0.277–0.285` (`2.371` ASan), well within the `100 ms` drain / `50 ms` key-to-paint budgets.
-- **A15 (Small artifacts):** release Notes binary is `652,744 B` (`637.45 KiB`), below `1,000,000 B`.
-- **A21 (Portability):** same `apps/notes` source compiles and runs on macOS ARM64 (`sdl-cocoa`, headless, replay); Windows and Linux (X11 & Wayland) runs remain pending CI/hardware.
-- **A22 (Recovery):** checksummed `"SLMR"` draft store tested across process restarts, corruption rejection, Recover, and Discard.
+- **A01 (Correctness):** fixed `EV_NONE` double-insert, 65th grant handling, `grant_save` rollback, FIFO hang, embedded-NUL/dup-ID validation, path aliasing, modal bypasses, verbatim replay >4,096, ZWJ emoji runs, per-line RTL, and grant pagination.
+- **A09 (Recording and replay):** `SLMD` 224-byte binary replay preserved verbatim (including >4,096 events and uncoalesced `MOUSE_MOVE`s) and verified across `test_x02_desktop`, `r12_notes_lossless`, and `x02_notes_reference`.
+- **A13 (Interactive applications):** zero lost edits on 1,000-edit mixed Unicode burst; dirty state + crash recovery preserved; headless C burst timing `drain_ms=0.308–0.316` (`1.345` ASan), `last_key_to_paint_ms=0.285–0.291` (`1.294` ASan).
+- **A15 (Small artifacts):** release Notes binary is `669,320 B` (`653.63 KiB`), below `1,000,000 B`.
+- **A21 (Portability):** verified on macOS ARM64 (`sdl-cocoa`, headless, replay); Windows and Linux (X11 & Wayland) runs remain pending CI/hardware.
+- **A22 (Recovery):** checksummed UTF-8/no-NUL `"SLMR"` draft store tested across process restarts, corruption rejection, Recover, and Discard.
 - **A05, A07, A08, A14, A16, A18, A19, A24:** out of X02's code change or owned by dedicated orders (`X03` handles installers, install size, and start time).
 
 ## Open items and remaining risks
@@ -117,5 +133,5 @@ Note: `SDL_VIDEODRIVER=offscreen` failed `slime_desktop_open` (`test_x02_desktop
   - `std/ui.slime` standalone `TextBoxState` retains scalar movement because `stdlib_check.rs` checks each `std/*.slime` in isolation (zero `use std.*`), while `apps/notes/src/notes/grapheme.slime` imports `std.utf8.GraphemeSegmenter` directly (zero duplicated Unicode tables).
   - `ScrollView` maps to `SLIME_DESKTOP_ROLE_LIST` pending ABI role extension.
   - `EV_A11Y_ACTION` `SET_VALUE` text cap is `127 B` (`SLIME_DESKTOP_TEXT_MAX - 1`).
-  - `test_slime_desktop_v1` `--idle`, `--pace`, `--list10k`, and full workspace `cargo test` were not run in Slot #19.
+  - `test_slime_desktop_v1` `--idle`, `--pace`, `--list10k`, and full workspace `cargo test` were not run in Slot #28.
 - **Disk cleanup:** `target/`, `.slime/`, and temporary `/tmp/` build outputs were removed after verification.

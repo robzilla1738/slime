@@ -31,6 +31,7 @@ use std.ui.{
     UiNode,
     UiRole,
     UiTheme,
+    detect_text_direction,
 }
 
 pub const ID_MENU_BAR: u32 = 1u32
@@ -52,6 +53,8 @@ pub const ID_GRANTS_DIALOG: u32 = 70u32
 pub const ID_GRANTS_REVOKE_ALL_BTN: u32 = 71u32
 pub const ID_GRANTS_CLOSE_BTN: u32 = 72u32
 pub const ID_GRANTS_LIST: u32 = 73u32
+pub const ID_GRANTS_PREV_BTN: u32 = 74u32
+pub const ID_GRANTS_NEXT_BTN: u32 = 75u32
 pub const ID_GRANTS_REVOKE_BASE: u32 = 80u32
 pub const MAX_VISIBLE_GRANTS: usize = 16usize
 
@@ -106,6 +109,7 @@ pub struct NotesApp {
     pub pending_open_text: String,
     pub selecting: bool,
     pub grants_open: bool,
+    pub grants_page: usize,
     pub grants: Vec<GrantEntry>,
     pub pending_grants_refresh: bool,
     pub pending_revoke_id: u64,
@@ -145,6 +149,7 @@ impl NotesApp {
             pending_open_text: String.new(),
             selecting: false,
             grants_open: false,
+            grants_page: 0usize,
             grants: Vec.new(),
             pending_grants_refresh: false,
             pending_revoke_id: 0u64,
@@ -168,6 +173,7 @@ impl NotesApp {
             return
         }
         self.grants_open = true
+        self.grants_page = 0usize
         self.pending_grants_refresh = true
         self.status = String.from("File grants")
     }
@@ -570,7 +576,9 @@ impl NotesApp {
             },
             UiKey.Left | UiKey.Right => {
                 let is_left = match frame.key { UiKey.Left => true, _ => false }
-                let rtl = match self.editor.direction() { TextDirection.Rtl => true, _ => false }
+                let ls = line_start_at(s, cur)
+                let le = line_end_at(s, cur)
+                let rtl = match detect_text_direction(s[ls..le]) { TextDirection.Rtl => true, _ => false }
                 let go_prev = if rtl { !is_left } else { is_left }
                 let target = if !ext && has_sel {
                     if go_prev { lo } else { hi }
@@ -624,8 +632,19 @@ impl NotesApp {
         frame.draw_text(Rect { x: box_r.x + 16.0, y: box_r.y + 12.0, w: w - 32.0, h: 26.0 }, "File grants", th.text, 16.0)
         let mut summary = String.new()
         let n = self.grants.len()
+        let max_page = if n == 0usize { 0usize } else { (n - 1usize) / MAX_VISIBLE_GRANTS }
+        if self.grants_page > max_page { self.grants_page = max_page }
+        let start = self.grants_page * MAX_VISIBLE_GRANTS
+        let end = min(n, start + MAX_VISIBLE_GRANTS)
         if n == 0usize {
             summary.push_str("No active file grants")
+        } else if n > MAX_VISIBLE_GRANTS {
+            summary.push_str("Showing ")
+            summary.push_str((start + 1usize).to_string().as_str())
+            summary.push_str("-")
+            summary.push_str(end.to_string().as_str())
+            summary.push_str(" of ")
+            summary.push_str(n.to_string().as_str())
         } else {
             summary.push_str(n.to_string().as_str())
             summary.push_str(if n == 1usize { " active grant" } else { " active grants" })
@@ -669,13 +688,14 @@ impl NotesApp {
             text_sel_start: -1,
             text_sel_end: -1,
         })
-        let vis = min(n, MAX_VISIBLE_GRANTS)
+        let vis = end - start
         if vis == 0usize {
             frame.draw_text(list_r.inset(Insets { left: 10.0, top: 10.0, right: 10.0, bottom: 6.0 }), "No persistent file grants.", th.text_muted, 13.0)
         }
-        let mut i = 0usize
-        while i < vis {
-            let row_y = list_r.y + 4.0 + i.to_f32() * 32.0
+        let mut row = 0usize
+        while row < vis {
+            let i = start + row
+            let row_y = list_r.y + 4.0 + row.to_f32() * 32.0
             let row_r = Rect { x: list_r.x + 6.0, y: row_y, w: max(80.0, list_r.w - 96.0), h: 28.0 }
             let scope_label = if self.grants[i].scope.as_str() == "readwrite" {
                 "Read+Write"
@@ -689,7 +709,7 @@ impl NotesApp {
             row_txt.push_str(scope_label)
             frame.draw_text(row_r.inset(Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 }), row_txt.as_str(), th.text, 13.0)
             frame.nodes.push(UiNode {
-                id: 100u32 + i.to_u32(),
+                id: 100u32 + row.to_u32(),
                 parent_id: ID_GRANTS_LIST,
                 name: self.grants[i].name.clone(),
                 role: UiRole.ListItem,
@@ -706,13 +726,23 @@ impl NotesApp {
             let mut rev_name = String.from("Revoke ")
             rev_name.push_str(self.grants[i].name.as_str())
             let rev_r = Rect { x: list_r.x + list_r.w - 84.0, y: row_y, w: 78.0, h: 26.0 }
-            if frame.button(ID_GRANTS_REVOKE_BASE + i.to_u32(), rev_name.as_str(), rev_r, "Revoke") {
+            if frame.button(ID_GRANTS_REVOKE_BASE + row.to_u32(), rev_name.as_str(), rev_r, "Revoke") {
                 let gid = self.grants[i].id
                 self.request_revoke_grant(gid)
             }
-            i = i + 1usize
+            row = row + 1usize
         }
         let btn_y = box_r.y + h - 42.0
+        if n > MAX_VISIBLE_GRANTS {
+            let prev_r = Rect { x: box_r.x + 16.0, y: btn_y, w: 68.0, h: 30.0 }
+            let next_r = Rect { x: box_r.x + 92.0, y: btn_y, w: 68.0, h: 30.0 }
+            if frame.button(ID_GRANTS_PREV_BTN, "Previous grants", prev_r, "Prev") && self.grants_page > 0usize {
+                self.grants_page = self.grants_page - 1usize
+            }
+            if frame.button(ID_GRANTS_NEXT_BTN, "Next grants", next_r, "Next") && self.grants_page < max_page {
+                self.grants_page = self.grants_page + 1usize
+            }
+        }
         let rev_all_r = Rect { x: box_r.x + w - 216.0, y: btn_y, w: 96.0, h: 30.0 }
         let close_r = Rect { x: box_r.x + w - 112.0, y: btn_y, w: 96.0, h: 30.0 }
         if frame.button(ID_GRANTS_REVOKE_ALL_BTN, "Revoke All", rev_all_r, "Revoke All") {
@@ -1120,4 +1150,35 @@ test "notes grapheme nav, modal focus trap, grants dialog, and recovery preserve
     assert app.editor.text.as_str() == "unsaved draft"
     assert frame.focus_order.len() == 1usize
     assert frame.focused_id == ID_DIALOG_OK_BTN
+    app.dialog.close()
+
+    // Per-line RTL: Left on an LTR line inside a mixed document moves backward, not forward.
+    app.editor.set_text("abc\nمرحبا")
+    app.editor.set_cursor_at(2usize, false)
+    frame.focused_id = ID_NOTE_EDITOR
+    frame.key = UiKey.Left
+    frame.mods = no_mod
+    app.render(mut frame, 800.0, 600.0)
+    assert app.editor.cursor == 1usize
+
+    // Grants pagination exposes grants beyond MAX_VISIBLE_GRANTS (16).
+    app.grants.clear()
+    let mut gi = 0usize
+    while gi < 17usize {
+        let mut gname = String.from("f")
+        gname.push_str(gi.to_string().as_str())
+        app.grants.push(GrantEntry { id: (gi + 1usize).to_u64(), scope: String.from("read"), name: gname })
+        gi = gi + 1usize
+    }
+    app.open_grants()
+    app.grants_page = 1usize
+    frame.key = UiKey.None
+    app.render(mut frame, 800.0, 600.0)
+    let mut saw_17 = false
+    let mut ni2 = 0usize
+    while ni2 < frame.nodes.len() {
+        if frame.nodes[ni2].name.as_str() == "Revoke f16" { saw_17 = true }
+        ni2 = ni2 + 1usize
+    }
+    assert saw_17
 }

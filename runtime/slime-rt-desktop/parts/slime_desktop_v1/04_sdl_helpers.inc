@@ -2,25 +2,42 @@
 /* ---------- SDL3 / SDL3_ttf helpers ---------- */
 
 #if defined(SLIME_HAS_SDL3_TTF)
+static uint32_t utf8_decode(const char *s, size_t n, size_t *step) {
+    uint8_t b0 = (uint8_t)s[0];
+    if (b0 < 0x80u) { *step = 1u; return b0; }
+    if ((b0 & 0xE0u) == 0xC0u && n >= 2u && ((uint8_t)s[1] & 0xC0u) == 0x80u) {
+        *step = 2u;
+        return ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)((uint8_t)s[1] & 0x3Fu);
+    }
+    if ((b0 & 0xF0u) == 0xE0u && n >= 3u &&
+        ((uint8_t)s[1] & 0xC0u) == 0x80u && ((uint8_t)s[2] & 0xC0u) == 0x80u) {
+        *step = 3u;
+        return ((uint32_t)(b0 & 0x0Fu) << 12) |
+               ((uint32_t)((uint8_t)s[1] & 0x3Fu) << 6) |
+               (uint32_t)((uint8_t)s[2] & 0x3Fu);
+    }
+    if ((b0 & 0xF8u) == 0xF0u && n >= 4u &&
+        ((uint8_t)s[1] & 0xC0u) == 0x80u && ((uint8_t)s[2] & 0xC0u) == 0x80u &&
+        ((uint8_t)s[3] & 0xC0u) == 0x80u) {
+        *step = 4u;
+        return ((uint32_t)(b0 & 0x07u) << 18) |
+               ((uint32_t)((uint8_t)s[1] & 0x3Fu) << 12) |
+               ((uint32_t)((uint8_t)s[2] & 0x3Fu) << 6) |
+               (uint32_t)((uint8_t)s[3] & 0x3Fu);
+    }
+    *step = 1u;
+    return 0xFFFDu;
+}
+
 static int is_rtl_cp(uint32_t cp) {
     return (cp >= 0x0590u && cp <= 0x07BFu) || (cp >= 0x08A0u && cp <= 0x08FFu) ||
-           (cp >= 0xFB1Du && cp <= 0xFDFFu) || (cp >= 0xFE70u && cp <= 0xFEFFu);
+           (cp >= 0xFB1Du && cp <= 0xFDFFu) || (cp >= 0xFE70u && cp <= 0xFEFFu) ||
+           (cp >= 0x10800u && cp <= 0x10FFFu) || (cp >= 0x1E800u && cp <= 0x1EFFFu);
 }
 
 static int has_rtl_codepoint(const char *s, size_t n) {
-    for (size_t i = 0; i < n; ) {
-        uint8_t b0 = (uint8_t)s[i];
-        uint32_t cp = b0;
-        size_t step = 1u;
-        if ((b0 & 0xE0u) == 0xC0u && i + 1u < n) {
-            cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)((uint8_t)s[i + 1u] & 0x3Fu); step = 2u;
-        } else if ((b0 & 0xF0u) == 0xE0u && i + 2u < n) {
-            cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)((uint8_t)s[i + 1u] & 0x3Fu) << 6) | (uint32_t)((uint8_t)s[i + 2u] & 0x3Fu); step = 3u;
-        } else if ((b0 & 0xF8u) == 0xF0u && i + 3u < n) {
-            step = 4u; cp = 0u;
-        }
-        if (is_rtl_cp(cp)) return 1;
-        i += step;
+    for (size_t i = 0, step = 1u; i < n; i += step) {
+        if (is_rtl_cp(utf8_decode(s + i, n - i, &step))) return 1;
     }
     return 0;
 }
@@ -135,6 +152,7 @@ static slime_io_err_t queue_text_tail(
 }
 
 static void translate_sdl_event(slime_desktop_v1_t *ctx, win_slot_t *w, const SDL_Event *sev, slime_desktop_event_t *out) {
+    (void)ctx;
     memset(out, 0, sizeof(*out));
     out->scale = w->scale;
     out->width = w->logical_w;
@@ -262,8 +280,8 @@ static void translate_sdl_event(slime_desktop_v1_t *ctx, win_slot_t *w, const SD
         case SDL_EVENT_DROP_FILE:
             out->kind = SLIME_DESKTOP_EV_DROP_FILE;
             if (sev->drop.data && sev->drop.data[0]) {
-                free(ctx->pending_drop_path);
-                ctx->pending_drop_path = dup_cstr(sev->drop.data);
+                free(w->pending_drop_path);
+                w->pending_drop_path = dup_cstr(sev->drop.data);
                 const char *base = path_basename(sev->drop.data);
                 out->text_len = (uint32_t)copy_str_utf8(out->text, sizeof(out->text), base, strlen(base));
             }

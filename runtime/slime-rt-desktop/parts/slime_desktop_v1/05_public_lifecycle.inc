@@ -34,7 +34,7 @@ slime_io_err_t slime_desktop_create_replay(
     if (!c) return SLIME_IO_ERR_NO_SPACE;
     c->kind = SLIME_DESKTOP_BACKEND_REPLAY;
     if (record_bytes && record_len > 0) {
-        if (record_len < 12u) { free(c); return SLIME_IO_ERR_INVALID_INPUT; }
+        if (record_len < 12u || record_len > MAX_REC_BYTES + 12u) { free(c); return SLIME_IO_ERR_INVALID_INPUT; }
         uint32_t magic = 0, ver = 0, csum = 0;
         memcpy(&magic, record_bytes, 4);
         memcpy(&ver, record_bytes + 4, 4);
@@ -49,19 +49,20 @@ slime_io_err_t slime_desktop_create_replay(
             return SLIME_IO_ERR_INVALID_INPUT;
         }
         size_t count = body / sizeof(slime_desktop_event_t);
-        for (size_t i = 0; i < count; i++) {
-            slime_desktop_event_t ev;
-            memcpy(&ev, record_bytes + 8 + i * sizeof(ev), sizeof(ev));
-            if (ev.text_len >= SLIME_DESKTOP_TEXT_MAX) {
-                slime_desktop_destroy(c);
-                return SLIME_IO_ERR_INVALID_INPUT;
+        if (count > 0u) {
+            c->replay_evs = (slime_desktop_event_t *)calloc(count, sizeof(slime_desktop_event_t));
+            if (!c->replay_evs) { free(c); return SLIME_IO_ERR_NO_SPACE; }
+            for (size_t i = 0; i < count; i++) {
+                slime_desktop_event_t ev;
+                memcpy(&ev, record_bytes + 8 + i * sizeof(ev), sizeof(ev));
+                if (ev.text_len >= SLIME_DESKTOP_TEXT_MAX) {
+                    slime_desktop_destroy(c);
+                    return SLIME_IO_ERR_INVALID_INPUT;
+                }
+                ev.text[ev.text_len] = '\0';
+                c->replay_evs[i] = ev;
             }
-            ev.text[ev.text_len] = '\0';
-            int qrc = queue_push(c, &ev);
-            if (qrc != 0) {
-                slime_desktop_destroy(c);
-                return qrc == -2 ? SLIME_IO_ERR_LIMIT_EXCEEDED : SLIME_IO_ERR_NO_SPACE;
-            }
+            c->replay_ev_len = count;
         }
     }
     init_state_store(c);
@@ -123,7 +124,7 @@ void slime_desktop_destroy(slime_desktop_v1_t *ctx) {
     if (ctx->sdl_ready) SDL_Quit();
 #endif
     destroy_state_store(ctx);
-    free(ctx->pending_drop_path);
+    free(ctx->replay_evs);
     free(ctx->rec_buf); free(ctx->queue); free(ctx->clipboard);
     free(ctx->replay_open_name); free(ctx->replay_open_data);
     free(ctx->replay_save_name); free(ctx->replay_save_data);

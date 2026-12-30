@@ -19,6 +19,8 @@ use notes.{
     ID_DIALOG_OK_BTN,
     ID_GRANTS_BTN,
     ID_GRANTS_CLOSE_BTN,
+    ID_GRANTS_NEXT_BTN,
+    ID_GRANTS_PREV_BTN,
     ID_GRANTS_REVOKE_ALL_BTN,
     ID_GRANTS_REVOKE_BASE,
     ID_NOTE_EDITOR,
@@ -731,6 +733,7 @@ fn run_window(test_mode: bool, expected: Option<String>) -> Result<(), IoError> 
                 frame.focused_id = ID_NOTE_EDITOR
             }
         } else if kind == 17u32 {
+            if app.is_modal() { continue }
             let act = win.event_u32(11u32)
             if act == MENU_EDIT_PASTE {
                 if let Ok(clip) = win.clipboard_get() {
@@ -741,38 +744,65 @@ fn run_window(test_mode: bool, expected: Option<String>) -> Result<(), IoError> 
         } else if kind == 18u32 {
             let target = win.event_u32(11u32)
             let act = win.event_u32(3u32)
-            if act == 2u32 {
-                frame.focused_id = target
+            if app.confirm.open {
+                let is_confirm_btn = target == ID_CONFIRM_SAVE_BTN || target == ID_CONFIRM_DISCARD_BTN || target == ID_CONFIRM_CANCEL_BTN
+                if act == 2u32 && is_confirm_btn {
+                    frame.focused_id = target
+                } else if target == ID_CONFIRM_SAVE_BTN && act == 1u32 {
+                    app.choose_confirm(ConfirmChoice.Primary)
+                } else if target == ID_CONFIRM_DISCARD_BTN && act == 1u32 {
+                    app.choose_confirm(ConfirmChoice.Secondary)
+                } else if target == ID_CONFIRM_CANCEL_BTN && act == 1u32 {
+                    app.choose_confirm(ConfirmChoice.Cancel)
+                }
+            } else if app.dialog.open {
+                if act == 2u32 && target == ID_DIALOG_OK_BTN {
+                    frame.focused_id = target
+                } else if target == ID_DIALOG_OK_BTN && act == 1u32 {
+                    app.dialog.close()
+                }
+            } else if app.grants_open {
+                let is_rev_btn = target >= ID_GRANTS_REVOKE_BASE && target < ID_GRANTS_REVOKE_BASE + MAX_VISIBLE_GRANTS.to_u32()
+                let is_grant_btn = target == ID_GRANTS_REVOKE_ALL_BTN || target == ID_GRANTS_CLOSE_BTN ||
+                    target == ID_GRANTS_PREV_BTN || target == ID_GRANTS_NEXT_BTN || is_rev_btn
+                if act == 2u32 && is_grant_btn {
+                    frame.focused_id = target
+                } else if target == ID_GRANTS_REVOKE_ALL_BTN && act == 1u32 {
+                    app.request_revoke_all_grants()
+                } else if target == ID_GRANTS_CLOSE_BTN && act == 1u32 {
+                    app.close_grants()
+                } else if target == ID_GRANTS_PREV_BTN && act == 1u32 {
+                    if app.grants_page > 0usize { app.grants_page = app.grants_page - 1usize }
+                } else if target == ID_GRANTS_NEXT_BTN && act == 1u32 {
+                    let n = app.grants.len()
+                    let max_page = if n == 0usize { 0usize } else { (n - 1usize) / MAX_VISIBLE_GRANTS }
+                    if app.grants_page < max_page { app.grants_page = app.grants_page + 1usize }
+                } else if is_rev_btn && act == 1u32 {
+                    let idx = app.grants_page * MAX_VISIBLE_GRANTS + (target - ID_GRANTS_REVOKE_BASE).to_usize()
+                    if idx < app.grants.len() {
+                        let gid = app.grants[idx].id
+                        app.request_revoke_grant(gid)
+                    }
+                }
+            } else if act == 2u32 {
+                if target == ID_SAVE_BTN || target == ID_OPEN_BTN || target == ID_GRANTS_BTN ||
+                    target == ID_THEME_CHK || target == ID_NOTE_EDITOR {
+                    frame.focused_id = target
+                }
             } else if target == ID_SAVE_BTN && act == 1u32 {
                 app.request_save(mut frame)
             } else if target == ID_OPEN_BTN && act == 1u32 {
                 app.request_open(mut frame)
             } else if target == ID_GRANTS_BTN && act == 1u32 {
                 app.open_grants()
-            } else if target == ID_DIALOG_OK_BTN && act == 1u32 {
-                app.dialog.close()
-            } else if target == ID_CONFIRM_SAVE_BTN && act == 1u32 {
-                app.choose_confirm(ConfirmChoice.Primary)
-            } else if target == ID_CONFIRM_DISCARD_BTN && act == 1u32 {
-                app.choose_confirm(ConfirmChoice.Secondary)
-            } else if target == ID_CONFIRM_CANCEL_BTN && act == 1u32 {
-                app.choose_confirm(ConfirmChoice.Cancel)
-            } else if target == ID_GRANTS_REVOKE_ALL_BTN && act == 1u32 {
-                app.request_revoke_all_grants()
-            } else if target == ID_GRANTS_CLOSE_BTN && act == 1u32 {
-                app.close_grants()
-            } else if target >= ID_GRANTS_REVOKE_BASE && target < ID_GRANTS_REVOKE_BASE + MAX_VISIBLE_GRANTS.to_u32() && act == 1u32 {
-                let idx = (target - ID_GRANTS_REVOKE_BASE).to_usize()
-                if idx < app.grants.len() {
-                    let gid = app.grants[idx].id
-                    app.request_revoke_grant(gid)
-                }
             } else if target == ID_THEME_CHK && (act == 1u32 || act == 4u32) {
                 app.toggle_theme()
             } else if target == ID_NOTE_EDITOR && act == 3u32 {
                 let txt = win.event_text()
-                app.editor.replace_all_undoable(txt.as_str())
-                app.dirty = true
+                if txt.as_str() != app.editor.text.as_str() {
+                    app.editor.replace_all_undoable(txt.as_str())
+                    app.dirty = true
+                }
             }
         }
         app.render(mut frame, width, height)

@@ -330,7 +330,134 @@ static void test_persistent_grants_and_recovery(void) {
     rm_tree_contents(doc_dir);
     puts("X02_GRANTS_RECOVERY_DURABLE_OK");
 }
+
+static void test_r2_grants_nested_alias_fifo_and_corrupt_store(void) {
+    char base_tmpl[] = "/tmp/slime-x02-r2-XXXXXX";
+    char *base = mkdtemp(base_tmpl);
+    assert(base != NULL);
+    char nested[512], nested_mid[512], docs[512], alias_path[512], plain_path[512], fifo_path[512];
+    snprintf(nested_mid, sizeof(nested_mid), "%s/a", base);
+    snprintf(nested, sizeof(nested), "%s/a/b", base);
+    snprintf(docs, sizeof(docs), "%s/docs", base);
+    assert(mkdir(docs, 0700) == 0);
+    snprintf(plain_path, sizeof(plain_path), "%s/f0.txt", docs);
+    snprintf(alias_path, sizeof(alias_path), "%s/./f0.txt", docs);
+    FILE *fp = fopen(plain_path, "wb"); assert(fp); fputs("ok", fp); fclose(fp);
+
+    /* Nested state dir created recursively; /./ path alias shares one grant. */
+    setenv("SLIME_DESKTOP_STATE_DIR", nested, 1);
+    setenv("SLIME_DESKTOP_APP_ID", "x02-r2", 1);
+    slime_desktop_v1_t *ctx = NULL;
+    uint64_t w = 0u, fh = 0u;
+    assert(slime_desktop_create_headless(SLIME_DESKTOP_FLAG_NO_VSYNC, &ctx) == SLIME_IO_OK);
+    assert(slime_desktop_open(ctx, "R2", 640, 480, SLIME_DESKTOP_FLAG_NO_VSYNC, &w) == SLIME_IO_OK);
+    assert(slime_desktop_test_grant_path(ctx, w, 0, plain_path, &fh, NULL, 0, NULL) == SLIME_IO_OK);
+    assert(slime_desktop_file_close(ctx, fh) == SLIME_IO_OK);
+    assert(slime_desktop_test_grant_path(ctx, w, 1, alias_path, &fh, NULL, 0, NULL) == SLIME_IO_OK);
+    assert(slime_desktop_file_close(ctx, fh) == SLIME_IO_OK);
+    slime_desktop_stats_t st;
+    assert(slime_desktop_get_stats(ctx, w, &st) == SLIME_IO_OK && st.active_grants == 1u);
+
+    /* 65th distinct grant is rejected with LIMIT_EXCEEDED (never silent id=0). */
+    for (int i = 1; i < 64; i++) {
+        char p[512];
+        snprintf(p, sizeof(p), "%s/f%d.txt", docs, i);
+        assert(slime_desktop_test_grant_path(ctx, w, 0, p, &fh, NULL, 0, NULL) == SLIME_IO_OK);
+        assert(slime_desktop_file_close(ctx, fh) == SLIME_IO_OK);
+    }
+    char p64[512];
+    snprintf(p64, sizeof(p64), "%s/f64.txt", docs);
+    assert(slime_desktop_test_grant_path(ctx, w, 0, p64, &fh, NULL, 0, NULL) == SLIME_IO_ERR_LIMIT_EXCEEDED);
+    assert(slime_desktop_get_stats(ctx, w, &st) == SLIME_IO_OK && st.active_grants == 64u);
+
+#if !defined(_WIN32)
+    /* Revoke one slot, grant a POSIX FIFO, and verify non-blocking rejection. */
+    size_t wr = 0u;
+    assert(slime_desktop_save_file_dialog(ctx, w, "", "slime:grant-revoke", &fh, NULL, 0, NULL) == SLIME_IO_OK);
+    assert(slime_desktop_file_write(ctx, fh, (const uint8_t *)"1", 1u, &wr) == SLIME_IO_OK);
+    assert(slime_desktop_file_close(ctx, fh) == SLIME_IO_OK);
+    snprintf(fifo_path, sizeof(fifo_path), "%s/pipe", docs);
+    assert(mkfifo(fifo_path, 0600) == 0);
+    assert(slime_desktop_test_grant_path(ctx, w, 0, fifo_path, &fh, NULL, 0, NULL) == SLIME_IO_OK);
+    uint8_t buf[16];
+    size_t got = 0u;
+    assert(slime_desktop_file_read(ctx, fh, 0u, buf, sizeof(buf), &got) == SLIME_IO_ERR_INVALID_INPUT);
+    assert(slime_desktop_file_close(ctx, fh) == SLIME_IO_OK);
 #endif
+    assert(slime_desktop_close(ctx, w) == SLIME_IO_OK);
+    slime_desktop_destroy(ctx);
+
+    /* Corrupt grants.slmg with embedded NUL in name must be ignored on load. */
+    char gpath[512];
+    snprintf(gpath, sizeof(gpath), "%s/grants.slmg", nested);
+    uint8_t bad[48];
+    memset(bad, 0, sizeof(bad));
+    uint32_t magic = 0x474D4C53u, ver = 1u, count = 1u, mode = 1u, nl = 3u, pl = 2u;
+    uint64_t nid = 2u, gid = 1u;
+    memcpy(bad, &magic, 4u); memcpy(bad + 4u, &ver, 4u);
+    memcpy(bad + 8u, &nid, 8u); memcpy(bad + 16u, &count, 4u);
+    memcpy(bad + 20u, &gid, 8u); memcpy(bad + 28u, &mode, 4u);
+    memcpy(bad + 32u, &nl, 4u); memcpy(bad + 36u, &pl, 4u);
+    memcpy(bad + 40u, "a\0b", 3u); memcpy(bad + 43u, "/x", 2u);
+    uint32_t h = 2166136261u;
+    for (size_t i = 8u; i < 45u; i++) h = (h ^ bad[i]) * 16777619u;
+    /* Write exact 49-byte file (45 body + 4 csum). */
+    uint8_t bad2[49];
+    memcpy(bad2, bad, 45u);
+    memcpy(bad2 + 45u, &h, 4u);
+    fp = fopen(gpath, "wb"); assert(fp); assert(fwrite(bad2, 1u, sizeof(bad2), fp) == sizeof(bad2)); fclose(fp);
+
+    assert(slime_desktop_create_headless(SLIME_DESKTOP_FLAG_NO_VSYNC, &ctx) == SLIME_IO_OK);
+    assert(slime_desktop_open(ctx, "R2", 640, 480, SLIME_DESKTOP_FLAG_NO_VSYNC, &w) == SLIME_IO_OK);
+    assert(slime_desktop_get_stats(ctx, w, &st) == SLIME_IO_OK && st.active_grants == 0u);
+    assert(slime_desktop_close(ctx, w) == SLIME_IO_OK);
+    slime_desktop_destroy(ctx);
+
+    unsetenv("SLIME_DESKTOP_STATE_DIR");
+    unsetenv("SLIME_DESKTOP_APP_ID");
+    rm_tree_contents(nested);
+    rmdir(nested_mid);
+    rm_tree_contents(docs);
+    rmdir(base);
+    puts("X02_R2_GRANTS_FIFO_OK");
+}
+#endif
+
+static void test_replay_over_4096_verbatim(void) {
+    const size_t count = 4200u;
+    size_t body = count * sizeof(slime_desktop_event_t);
+    size_t total = 12u + body;
+    uint8_t *buf = (uint8_t *)calloc(1u, total);
+    assert(buf != NULL);
+    uint32_t magic = SLIME_DESKTOP_RECORD_MAGIC, ver = SLIME_DESKTOP_V1_ABI_VERSION;
+    memcpy(buf, &magic, 4u);
+    memcpy(buf + 4u, &ver, 4u);
+    for (size_t i = 0; i < count; i++) {
+        slime_desktop_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.kind = SLIME_DESKTOP_EV_MOUSE_MOVE;
+        ev.x = (float)i;
+        ev.dx = 1.0f;
+        memcpy(buf + 8u + i * sizeof(ev), &ev, sizeof(ev));
+    }
+    uint32_t h = 2166136261u;
+    for (size_t i = 8u; i < 8u + body; i++) h = (h ^ buf[i]) * 16777619u;
+    memcpy(buf + 8u + body, &h, 4u);
+
+    slime_desktop_v1_t *ctx = NULL;
+    uint64_t w = 0u;
+    assert(slime_desktop_create_replay(buf, total, &ctx) == SLIME_IO_OK);
+    free(buf);
+    assert(slime_desktop_open(ctx, "Replay4200", 640, 480, SLIME_DESKTOP_FLAG_NO_VSYNC, &w) == SLIME_IO_OK);
+    for (size_t i = 0; i < count; i++) {
+        slime_desktop_event_t out;
+        assert(slime_desktop_next_event(ctx, w, 0, &out) == SLIME_IO_OK);
+        assert(out.kind == SLIME_DESKTOP_EV_MOUSE_MOVE && out.x == (float)i && out.dx == 1.0f);
+    }
+    assert(slime_desktop_close(ctx, w) == SLIME_IO_OK);
+    slime_desktop_destroy(ctx);
+    puts("X02_REPLAY_4200_OK");
+}
 
 static void test_multi_window_and_hidpi(void) {
     slime_desktop_v1_t *ctx = NULL;
@@ -425,7 +552,9 @@ int main(void) {
     test_denied_blocks_control_filters();
 #if defined(SLIME_DESKTOP_TEST_HOOKS)
     test_persistent_grants_and_recovery();
+    test_r2_grants_nested_alias_fifo_and_corrupt_store();
 #endif
+    test_replay_over_4096_verbatim();
     test_multi_window_and_hidpi();
 #if defined(SLIME_HAS_SDL3) && defined(SLIME_HAS_SDL3_TTF)
     test_sdl_drop_rtl_cjk_and_font_eviction();

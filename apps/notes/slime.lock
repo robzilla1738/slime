@@ -8,8 +8,8 @@ type_projection_version = 1
 [[package]]
 name = "notes"
 version = "0.1.0"
-source = "sha256:b960ddc1887fdb51a4d284cef327837799fd95cfccd3d7c6e1097e21ccc2e2fc"
-sha256 = "b960ddc1887fdb51a4d284cef327837799fd95cfccd3d7c6e1097e21ccc2e2fc"
+source = "sha256:b6676ce13ce8a93862a0f9c7ddf365e4b7a4ff85ab19bc227f4f2a2885ec9c77"
+sha256 = "b6676ce13ce8a93862a0f9c7ddf365e4b7a4ff85ab19bc227f4f2a2885ec9c77"
 dependencies = []
 capabilities = ["Desktop", "Process", "Stdio"]
 origin = "path"

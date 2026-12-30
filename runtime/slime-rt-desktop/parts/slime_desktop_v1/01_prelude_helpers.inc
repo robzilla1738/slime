@@ -154,6 +154,7 @@ typedef struct {
 #if defined(SLIME_HAS_A11Y)
     slime_a11y_v1_t *a11y;
 #endif
+    char       *pending_drop_path;
 } win_slot_t;
 
 #if defined(SLIME_HAS_SDL3_TTF)
@@ -178,7 +179,8 @@ struct slime_desktop_v1 {
     slime_desktop_event_t *queue;
     size_t   q_head, q_len, q_cap;
     uint32_t q_high_water, q_coalesced, q_rejected;
-    char    *pending_drop_path;
+    slime_desktop_event_t *replay_evs;
+    size_t   replay_ev_pos, replay_ev_len;
     char    *state_dir;
     char    *app_id;
     grant_entry_t grants[MAX_GRANTS];
