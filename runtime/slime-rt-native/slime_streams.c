@@ -1,5 +1,10 @@
 #if defined(_WIN32)
+#if defined(_MSC_VER)
 #include "slime_win32.h"
+#else
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 #include <psapi.h>
 #endif
 /*
