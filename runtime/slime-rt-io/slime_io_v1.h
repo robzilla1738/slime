@@ -81,6 +81,14 @@ slime_io_err_t slime_net_v1_create_with_grant(
     const char *grant_spec,
     size_t max_connections,
     slime_net_v1_t **out_net);
+/* Dynamic growable slot tables starting at initial_cap (0 => 256) and growing
+ * as resources allow up to hard_cap (0 => unbounded up to OS fd/memory limits). */
+slime_io_err_t slime_net_v1_create_with_grant_dynamic(
+    const char *grant_spec,
+    size_t initial_cap,
+    size_t hard_cap,
+    slime_net_v1_t **out_net);
+size_t slime_net_v1_stream_capacity(const slime_net_v1_t *net);
 void slime_net_v1_destroy(slime_net_v1_t *net);
 /* Optional cooperative wait hook invoked by tcp_accept/connect/read/write/poll_ready.
  * Return: 0 ready, -2 timed out/cancelled, -1 error, 1 unhandled (fall back to poll(2)). */
@@ -93,11 +101,13 @@ typedef int (*slime_net_blocking_fn)(
 struct sockaddr_storage;
 typedef int (*slime_net_dns_fn)(
     const char *host, uint16_t port, struct sockaddr_storage **out_addrs, size_t *out_count);
+typedef int (*slime_net_signal_wake_fn)(void);
 void slime_net_v1_set_wait_hook(slime_net_wait_fn hook);
 void slime_net_v1_set_wait_closing_hook(slime_net_wait_closing_fn hook);
 void slime_net_v1_set_cancel_fd_hook(slime_net_cancel_fd_fn hook);
 void slime_net_v1_set_blocking_hook(slime_net_blocking_fn hook);
 void slime_net_v1_set_dns_hook(slime_net_dns_fn hook);
+void slime_net_v1_set_signal_wake_hook(slime_net_signal_wake_fn hook);
 /* Optional cooperative multi-descriptor wait hook used by Net.wait when the
  * shared reactor cannot park the calling task. Return: 0 ready (out_revents
  * filled), -2 timed out/cancelled, -1 error, 1 unhandled (fall back to poll(2)). */
