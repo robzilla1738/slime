@@ -13,7 +13,7 @@
 ## Hosts and Toolchains
 
 - **macOS ARM64 (`arm64-apple-darwin`):** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, Homebrew `clang 23.1.8`, `Python 3.15.3`, `Node v26.15.1`.
-- **Linux x86-64 (Round 2 `bx_7c976vkr`, deleted; Round 1 `bx_x5b5dwet`, deleted):** `boat.dev --from slime-v010-base --type large`, kernel `7.0.0-44-generic #44~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC x86_64`, `rustc 1.101.0 (4fe83d837 2026-12-22)`, `cargo 1.101.0 (6b5fa4792 2026-12-16)`, Ubuntu `clang 23.1.8`, `Python 3.12.3`, `Node v24.22.1`.
+- **Linux x86-64 (Round 3 `bx_hrbev69z`, deleted; Round 2 `bx_7c976vkr`, deleted; Round 1 `bx_x5b5dwet`, deleted):** `boat.dev --from slime-v010-base --type large`, kernel `7.0.0-44-generic #44~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC x86_64`, `rustc 1.101.0 (4fe83d837 2026-12-22)`, `cargo 1.101.0 (6b5fa4792 2026-12-16)`, Ubuntu `clang 23.1.8`, `Python 3.12.3`, `Node v24.22.1`.
 
 ## Deliverable (`crates/slime-migrate/`)
 
@@ -98,7 +98,7 @@ git diff --check
 ```
 
 - **macOS ARM64 (Round 3):** `slime-migrate` **20/20** (`z01_translate_unit` **10/10**, `z01_differential_parity` **3/3**, `z01_round2_regressions` **7/7**); live `slime run` verified `bool_casts` (`b.to_u32()`, `if b { 1i32 } else { 0i32 }`, `if b { 1u8 } else { 0u8 }`) exits `0`; `slime-syntax` (**53** files, **0** parse errors) -> **241/329 (73.25%)**, **984/984 (100.00%)** comments; `cargo clippy --locked --workspace --all-targets -- -D warnings` **0 warnings**; `check_docs_codeblocks.sh` **95/95**; `swarm.py verify --against origin/v0.1.0/integration` clean; `git diff --check` clean.
-- **Linux x86-64 (Round 2 `bx_7c976vkr` at `b06b1694`, deleted):** `cargo build --locked -p slime-cli -p slime-migrate` OK; `cargo test --locked -p slime-migrate` **19/19**; `cargo clippy --locked -p slime-migrate --all-targets -- -D warnings` **0 warnings**; `slime-syntax` (**53** files, **0** parse errors) -> **241/329 honest M-clean (73.25%)**, **42/73** M-clean tests, **2/2** macros expanded, **984/984 (100.00%)** comments, **3 `resolve/name` diagnostics** (`2x E0202`, `1x E0212`, stopping before body typechecking; `114.64 ms`). *(Round 3 Linux re-verification appended after push.)*
+- **Linux x86-64 (Round 3 `bx_hrbev69z` at `5d1c71ce`, deleted):** `cargo build --locked -p slime-cli -p slime-migrate` OK; `cargo test --locked -p slime-migrate` **20/20** (`z01_translate_unit` **10/10**, `z01_differential_parity` **3/3**, `z01_round2_regressions` **7/7**); `cargo clippy --locked -p slime-migrate --all-targets -- -D warnings` **0 warnings**; live `slime run` verified `bool_casts` exits `0`; `slime-syntax` (**53** files, **0** parse errors) -> **241/329 honest M-clean (73.25%)**, **42/73** M-clean tests, **2/2** macros expanded, **984/984 (100.00%)** comments, **3 `resolve/name` diagnostics** (`2x E0202`, `1x E0212`, stopping before body typechecking).
 - **Compiler/app size & perf impact:** `slime-migrate` is a standalone workspace crate with zero edges from `slime-cli` or any compiler/runtime crate; `slime` binary size and guarded app binaries/caches are unaffected (`0.000%` delta by construction).
 
 ## Honest Missed Targets / Open Gaps (for owner decision via `--missed`)
