@@ -642,18 +642,6 @@
     "packages/rpc"
    ]
   },
-  "W06": {
-   "agent": "w06-builder",
-   "branch": "v0.1.0/work/W06-keep-secrets-out-of-recordings",
-   "since": "2026-12-30T18:51:11Z",
-   "until": "2026-12-31T07:32:15Z",
-   "writes": [
-    "crates/slime-replay/src/lib.rs",
-    "crates/slime-replay/src/privacy",
-    "crates/slime-replay/tests/w06_recording_privacy.rs",
-    "docs/v0.1.0/evidence/orders/W06"
-   ]
-  },
   "X07": {
    "agent": "x07-builder",
    "branch": "v0.1.0/work/X07-ship-an-audio-processor-across-hosts",
@@ -962,6 +950,20 @@
     "crates/slime-mir/tests/b03_planted_faults.rs",
     "crates/slime-mir/tests/b03_profile_pgo.rs",
     "docs/v0.1.0/evidence/orders/B03"
+   ]
+  },
+  "W06": {
+   "agent": "w06-builder",
+   "branch": "v0.1.0/work/W06-keep-secrets-out-of-recordings",
+   "commit": "4ee1e0018a2731901d2bada7cd432596399452ca",
+   "evidence": "docs/v0.1.0/evidence/orders/W06/README.md",
+   "since": "2026-12-30T18:51:11Z",
+   "submitted": "2026-12-30T19:38:01Z",
+   "writes": [
+    "crates/slime-replay/src/lib.rs",
+    "crates/slime-replay/src/privacy",
+    "crates/slime-replay/tests/w06_recording_privacy.rs",
+    "docs/v0.1.0/evidence/orders/W06"
    ]
   }
  }
