@@ -250,6 +250,12 @@
    "since": "2026-12-30T02:10:01Z",
    "until": "2026-12-30T14:10:01Z"
   },
+  "H13": {
+   "agent": "birch",
+   "branch": "v0.1.0/work/H13-split-the-command-line-tool",
+   "since": "2026-12-30T02:10:11Z",
+   "until": "2026-12-30T14:10:11Z"
+  },
   "H14": {
    "agent": "larch",
    "branch": "v0.1.0/work/H14-split-the-c-runtimes-and-set-their-edge",
