@@ -120,6 +120,7 @@ pub fn check_atomicity(
         ));
     }
     let mut active = None;
+    let mut saw_request = false;
     let mut transactions = BTreeMap::new();
     let mut tx_generations: BTreeMap<u32, u32> = BTreeMap::new();
     let mut committed = BTreeSet::new();
@@ -131,6 +132,10 @@ pub fn check_atomicity(
                 if active.replace(rid).is_some() {
                     return Err("concurrent requests lack a serial transaction order".into());
                 }
+                if !transactions.is_empty() {
+                    return Err("startup transaction left open before request".into());
+                }
+                saw_request = true;
             }
             RunEventKind::ResponseSent => {
                 if active.take() != Some(rid) {
@@ -141,11 +146,12 @@ pub fn check_atomicity(
             RunEventKind::HandleOpen
                 if event.payload.get("handle_kind").and_then(Json::as_str) == Some("DbTx") =>
             {
-                let Some(current) = active else {
+                if let Some(current) = active {
+                    if current != rid {
+                        return Err(format!("transaction outside request {current}"));
+                    }
+                } else if saw_request || rid != "native" {
                     return Err(format!("transaction open outside active request for {rid}"));
-                };
-                if current != rid {
-                    return Err(format!("transaction outside request {current}"));
                 }
                 let handle = event.handle.ok_or("missing transaction handle")?;
                 let last = tx_generations.entry(handle.slot).or_insert(0);
@@ -156,14 +162,14 @@ pub fn check_atomicity(
                 transactions.insert(handle, (rid, false));
             }
             RunEventKind::TxCommitIntent | RunEventKind::TxOutcome => {
-                if active.is_none() {
+                if active.is_none() && (saw_request || rid != "native") {
                     return Err(format!("transaction event outside active request for {rid}"));
                 }
                 let handle = event.handle.ok_or("missing transaction handle")?;
                 let (owner, intent) = transactions
                     .get_mut(&handle)
                     .ok_or("missing transaction begin")?;
-                if *owner != rid || active != Some(rid) {
+                if *owner != rid || active.map_or("native", String::as_str) != rid {
                     return Err(format!("unbound transaction for {rid}"));
                 }
                 if event.kind == RunEventKind::TxCommitIntent {
@@ -172,7 +178,7 @@ pub fn check_atomicity(
                 }
                 match event.payload.get("outcome").and_then(Json::as_str) {
                     Some("committed") if *intent => {
-                        if !committed.insert(rid.clone()) {
+                        if active.is_some() && !committed.insert(rid.clone()) {
                             return Ok(Some(rid.clone()));
                         }
                     }

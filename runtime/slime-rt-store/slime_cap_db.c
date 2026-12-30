@@ -116,8 +116,7 @@ typedef struct {
 static void db_blk_unref(void *ptr) {
     db_blk_job_t *j = (db_blk_job_t *)ptr;
     if (atomic_fetch_sub_explicit(&j->refs, 1, memory_order_acq_rel) == 1) {
-        if (atomic_load_explicit(&j->abandoned, memory_order_acquire)
-            && j->rc == SLIME_DB_OK && j->h_out != 0) {
+        if (atomic_load_explicit(&j->abandoned, memory_order_acquire) && j->rc == SLIME_DB_OK && j->h_out != 0) {
             if (j->kind == 0) (void)slime_store_v1_close(j->h_out);
             else if (j->kind == 1) (void)slime_store_v1_rollback(j->h_out);
             else if (j->kind == 2) (void)slime_store_v1_rows_free(j->h_out);
@@ -125,6 +124,12 @@ static void db_blk_unref(void *ptr) {
         free(j->path);
         free(j);
     }
+}
+
+static void db_rec_tls_flush(void) {
+#ifdef SLIME_STORE_RECORDING
+    if (atomic_load_explicit(&slime_record_enabled, memory_order_relaxed)) slime_runtime_record_tls_flush();
+#endif
 }
 
 static int db_blk_run(void *ptr) {
@@ -137,24 +142,19 @@ static int db_blk_run(void *ptr) {
         case 4: j->rc = slime_store_v1_commit(j->h_in); break;
         default: j->rc = slime_store_v1_rollback(j->h_in); break;
     }
-#ifdef SLIME_STORE_RECORDING
-    if (atomic_load_explicit(&slime_record_enabled, memory_order_relaxed)) slime_runtime_record_tls_flush();
-#endif
+    db_rec_tls_flush();
     return 0;
 }
 
-static int db_blk_dispatch(
-    int kind, char *path, uint64_t h_in, uint64_t dl, uint64_t *out_h, uint64_t *out_changes) {
+static int db_blk_dispatch(int kind, char *path, uint64_t h_in, uint64_t dl, uint64_t *out_h, uint64_t *out_changes) {
     db_blk_job_t *j = (db_blk_job_t *)calloc(1, sizeof(*j));
     if (!j) { free(path); return SLIME_DB_ERR_OTHER; }
+    *j = (db_blk_job_t){ .kind = kind, .path = path, .h_in = h_in, .dl = dl };
     atomic_init(&j->refs, 2);
     atomic_init(&j->abandoned, 0);
-    j->kind = kind;
-    j->path = path;
-    j->h_in = h_in;
-    j->dl = dl;
     int out_rc = 0;
     uint64_t wait_dl = (kind == 4 || kind == 5 || dl == 0) ? UINT64_MAX : dl;
+    db_rec_tls_flush();
     int brc = slime_task_run_blocking_current(db_blk_run, j, db_blk_unref, wait_dl, &out_rc);
     if (brc != 0) {
         atomic_store_explicit(&j->abandoned, 1, memory_order_release);
