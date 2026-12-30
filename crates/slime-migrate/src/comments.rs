@@ -194,6 +194,34 @@ impl CommentCursor {
         }
     }
 
+    /// Marks a scanned doc comment within `start_line..=end_line` as skipped (handled elsewhere)
+    /// without incrementing `emitted_count`.
+    pub fn skip_doc_in_range(&mut self, start_line: usize, end_line: usize) -> bool {
+        if start_line == 0 {
+            return false;
+        }
+        let max_end = end_line.max(start_line);
+        let mut idx = self.next;
+        while let Some(c) = self.comments.get(idx) {
+            if c.line > max_end {
+                break;
+            }
+            if !self.consumed[idx]
+                && matches!(c.kind, CommentKind::OuterDoc | CommentKind::InnerDoc)
+                && c.line >= start_line
+                && c.end_line <= max_end
+            {
+                self.consumed[idx] = true;
+                if idx == self.next {
+                    self.advance_consumed();
+                }
+                return true;
+            }
+            idx += 1;
+        }
+        false
+    }
+
     /// Marks a scanned doc comment within `start_line..=end_line` as already emitted via
     /// `#[doc]` attributes so it is never re-emitted inside an item body or at EOF.
     pub fn consume_doc_in_range(&mut self, start_line: usize, end_line: usize) -> bool {

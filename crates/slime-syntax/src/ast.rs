@@ -229,6 +229,8 @@ pub struct FnItem {
     pub needs: Option<NeedsClause>,
     /// Optional `where` clause (trait bounds and/or refinement predicates).
     pub where_clause: Option<WhereClause>,
+    /// Optional contract clauses (`requires`, `ensures`, `invariant`, `decreases`).
+    pub contracts: Vec<crate::forms::contracts::ContractClause>,
     /// Body block, or `None` for trait/extern signatures.
     pub body: Option<Block>,
 }

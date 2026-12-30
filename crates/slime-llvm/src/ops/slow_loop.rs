@@ -38,7 +38,7 @@ pub(crate) fn analyze_slow_loop_outline(
     m: &Module,
     f: &Function,
     target: Target,
-    view_widths: &[Option<u32>],
+    view_shapes: &[Option<NarrowShape>],
     preheader_redirects: &std::collections::HashSet<(u32, u32)>,
     plan: &crate::slice_dom::LoopBoundPlan,
 ) -> Option<SlowLoopOutline> {
@@ -374,7 +374,7 @@ pub(crate) fn analyze_slow_loop_outline(
         let ty = &f.locals[lid.index()].ty;
         let is_slice_like = matches!(ty, Type::Slice { .. })
             || matches!(ty, Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Slice { .. }));
-        if !is_slice_like && view_widths[lid.index()].is_some() {
+        if !is_slice_like && view_shapes[lid.index()].is_some() {
             return None;
         }
         if m.type_needs_drop(ty)

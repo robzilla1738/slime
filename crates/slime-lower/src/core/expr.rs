@@ -396,6 +396,12 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 if let Some(fallback) = else_branch {
                     let tmp = bc.new_temp(init_ty.clone(), span);
+                    if let Some(ty) = self.check.expr_types.get(&init.id) {
+                        let concrete = slime_check::ty::subst_ty(ty, &self.type_args);
+                        if let Some(shape) = crate::mir_lower::core::types::ty_view_shape(&concrete) {
+                            crate::mir_lower::core::types::insert_local_shape(&mut bc.func, tmp, shape);
+                        }
+                    }
                     if self.module.is_type_linear(&init_ty) {
                         self.module
                             .unpacked_linear_temps
@@ -420,6 +426,12 @@ impl<'a> MirLowerCtx<'a> {
                     HirPatternKind::Binding { local, name, subpattern, .. } => {
                         let is_ref = matches!(init_ty, Type::Ref { .. });
                         let ml = bc.func.add_local(name.clone(), init_ty, *is_mut, span);
+                        if let Some(ty) = self.check.expr_types.get(&init.id) {
+                            let concrete = slime_check::ty::subst_ty(ty, &self.type_args);
+                            if let Some(shape) = crate::mir_lower::core::types::ty_view_shape(&concrete) {
+                                crate::mir_lower::core::types::insert_local_shape(&mut bc.func, ml, shape);
+                            }
+                        }
                         bc.locals.insert(*local, ml);
                         if is_ref {
                             bc.is_ref_param.insert(ml, true);
@@ -466,6 +478,12 @@ impl<'a> MirLowerCtx<'a> {
                     // The checker already proved every plain let irrefutable.
                     _ => {
                         let tmp = bc.new_temp(init_ty.clone(), span);
+                        if let Some(ty) = self.check.expr_types.get(&init.id) {
+                            let concrete = slime_check::ty::subst_ty(ty, &self.type_args);
+                            if let Some(shape) = crate::mir_lower::core::types::ty_view_shape(&concrete) {
+                                crate::mir_lower::core::types::insert_local_shape(&mut bc.func, tmp, shape);
+                            }
+                        }
                         if self.module.is_type_linear(&init_ty) {
                             self.module
                                 .unpacked_linear_temps
@@ -709,7 +727,11 @@ impl<'a> MirLowerCtx<'a> {
                 _ => return None,
             }
         };
-        self.record_view_width(bc, local, cur);
+        if local.index() < bc.func.param_count
+            || !bc.is_ref_param.get(&local).copied().unwrap_or(false)
+        {
+            self.record_view_width(bc, local, cur);
+        }
         let mut place = Place::local(local);
         if override_deref || bc.is_ref_param.get(&local).copied().unwrap_or(false) {
             place = place.deref();
@@ -985,15 +1007,11 @@ impl<'a> MirLowerCtx<'a> {
     }
 
     pub(crate) fn record_view_width(&self, bc: &mut BodyCtx, local: LocalId, expr: &HirExpr) {
-        let width = match self.check.expr_types.get(&expr.id) {
-            Some(Ty::Array(elem, _) | Ty::Slice(elem)) => {
-                narrow_width(Some(&slime_check::ty::subst_ty(elem, &self.type_args)))
+        if let Some(ty) = self.check.expr_types.get(&expr.id) {
+            let concrete = slime_check::ty::subst_ty(ty, &self.type_args);
+            if let Some(shape) = crate::mir_lower::core::types::ty_view_shape(&concrete) {
+                crate::mir_lower::core::types::insert_local_shape(&mut bc.func, local, shape);
             }
-            Some(Ty::Str) => Some(8),
-            _ => None,
-        };
-        if let Some(bits) = width {
-            bc.func.narrow_views.insert(local, bits);
         }
     }
 

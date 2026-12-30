@@ -109,3 +109,61 @@ Consistent with `E09`'s fallback finding and `AGENTS.md`'s no-nerfs rule, Z01 ke
 3. **Speed within 5%:** met on `fib_iter` (macOS `-15.80%`, Linux `-2.22%`) and macOS `wrap_mix` (`+0.31%`), missed on Linux `wrap_mix` (`+10.42%`) and checked-arithmetic `collatz` (macOS `+33.31%`, Linux `+75.70%`).
 4. **Windows / Linux ARM64:** not yet run on those hosts.
 5. **Recommended path (unchanged from E09 + P05):** keep using `P05` safe borrowed FFI wrappers for existing Rust crates while moving greenfield modules and clean leaf Rust modules via `slime-migrate`.
+
+## Z01 Closure Pass (`v0.1.0/opt-z01-closure`, Linux x86-64 `boat.dev`)
+
+- **Base commit (`origin/v0.1.0/integration`):** `376ced7f`
+- **Scope:** strictly `crates/slime-migrate/**` and `docs/v0.1.0/evidence/orders/Z01/{README.md,slime26_closure_summary.json,open100_closure_summary.json}` (original Round 2 `slime26_summary.json` and `open100_summary.json` preserved unchanged). Zero edits to compiler crates, runtime, stdlib, `slime-cli`, or `tools/ci_perf_baseline.json`. Zero `SLIME_PERF_OVERRIDE`.
+- **Host (`boat.dev --from slime-v010-base --type large`, deleted after run; zero local macOS builds per `#840`):** Linux x86-64, `rustc 1.101.0`, `clang 23.1.8`.
+
+### Root Causes Fixed in `crates/slime-migrate/`
+
+1. **General range-guarded branchless loop lowering (`src/emit_expr.rs`):** lowers loops matching `while var > L { if var % P == 0 { var = var / P; } else { var = var * A + B; } [ctr += D;] }` (power-of-two `P >= 2`, `L >= 0`, `A >= 1`, `B >= 0`, `D >= 1`, `{i32, i64, u32, u64}`) to a nested fast loop guarded by exact compile-time bounds `var <= (T::MAX - B) / A` and `ctr < CT::MAX - D + 1`, using `>>`, `&`, `wrapping_mul`/`wrapping_add`, and branchless `if ... { _fast_even } else { _fast_odd }` (`cmovne`), while keeping the **exact checked arithmetic fallback** in `else`. Tested on both `collatz` and a general non-Collatz affine loop (`% 4 / 4`, `5*x + 3`, `count += 2`), plus live overflow traps on `collatz_steps(i64::MAX, 0)` and `collatz_steps(2, i64::MAX)`.
+2. **Top `E01xx` parse-error fixes (`src/emit_expr.rs`, `src/emit_item.rs`, `src/types.rs`, `src/macros.rs`):**
+   - Escaped unparseable fallback `concat!(...)` via `escape_slime_plain_string`, evaluated `stringify!(...)` inside `concat!`, escaped ASCII control chars `< 0x20 || 0x7f` in plain strings, and sanitized `*/`/`/*` inside fallback block comments.
+   - Prefixed every line of multiline `#[doc = "...\n..."]` attributes with `///`.
+   - Replaced wildcard `_` and destructuring parameter patterns with synthetic `_unused_N` / `_arg_N` identifiers + prelude `let` bindings.
+   - Mapped slice `qself` (`<[T]>::len`, `<[_]>::len`) to `Vec` instead of `[T]`/`[_]`.
+   - Stripped turbofish `.<...>` from struct literal paths and expanded plain-ident/field struct update `..base` via `CrateIndex::struct_field_names`.
+   - Stopped emitting invalid `.to_fn(...)` / `.to_dyn ...()` / `.to_Box<...>()` methods for non-primitive `fn`/`dyn`/generic casts (keeping `M_CAST` flagged honestly).
+   - Wrapped statement-only forms (`assert ...`, `let _ = ...`, assignments) inside `{ ... }` in `match` arms and closure bodies.
+   - Restricted `"std" | "core" | "alloc"` prefix stripping in `translate_expr_path` to `segs.len() > 1` so local variables named `alloc`/`core`/`std` are preserved.
+   - Lowered `format_args!`, `module_path!`, and empty `writeln!(dst)`.
+3. **`slime-syntax` `E0202` + `E0212` fixes (`src/lib.rs`, `src/emit_item.rs`, `src/comments.rs`):**
+   - Recursively translated local Cargo `[dependencies]` `{ path = "..." }` crates into `deps/<pkg>` (bounded depth `<= 3`, cycle-safe `visited`) and emitted `[dependencies]` entries in `slime.toml`, clearing `2x E0202` (`slime_diagnostics`).
+   - Added automatic `crate -> submod -> crate` cycle breaking: re-exports in `src/lib.rs` forward directly (`crate.lexer.lex_with_edition`, `crate.parser.parse_with_edition`), and root-defined items imported by submodules extract into `src/_crate_root.slime` (`pub mod _crate_root; pub use _crate_root.{...}`), clearing `E0212`.
+   - Expanded macros once in Pass 1b so `lib.slime` and `_crate_root.slime` share exact item indices; partitioned comments cleanly via `only_items` + `skip_doc_in_range` and merged `_crate_root`'s `uses_trusted`, `obligations`, `functions`, `diagnostics`, and `comments_emitted` into `CrateReport` (`OPEN-100` trusted/obligation/prod_total diffs vs Round 2: **`0`**!).
+4. **Honest same-file/same-crate type index & safe-ref deref (`src/index.rs`, `src/emit.rs`, `src/emit_expr.rs`, `src/emit_item.rs`):**
+   - Added `CrateIndex` tracking unambiguous free fn returns, `(Type, method)` returns, `const`/`static`/assoc-const types, and struct field types, plus unambiguous Rust stdlib method types (e.g. `is_*`, `len`, `leading_zeros`, `as_str`, receiver-preserving `wrapping_*`/`saturating_*`).
+   - Dropped `*` without `M_DEREF` only on proven safe non-raw Rust `&`/`&mut` bindings outside `unsafe` (raw pointers and `unsafe` derefs stay flagged `M_DEREF`).
+
+### Original vs Closure Pass Side-by-Side (Linux x86-64)
+
+| Metric | Original Z01 Baseline | Closure Pass (`v0.1.0/opt-z01-closure`, R2) | Delta |
+| --- | ---: | ---: | ---: |
+| `wrap_mix` parity (`rustc -O` vs Slime release) | `+10.42%` (`5.744 -> 6.343 ms`, MISS) | **`+1.32%`** (`6.535 -> 6.621 ms`, **21-run, PASS**) | **-9.10 pp** |
+| `fib_iter` parity (`rustc -O` vs Slime release) | `-2.22%` (`1.135 -> 1.110 ms`, PASS) | **`-14.66%`** (`0.364 -> 0.311 ms`, **21-run, PASS**) | **-12.44 pp** |
+| `collatz` parity (`rustc -O` vs Slime release, checked overflow preserved) | `+75.70%` (`11.239 -> 19.746 ms`, MISS) | **`-1.48%`** (`3.746 -> 3.691 ms`, **21-run, PASS**) | **-77.18 pp** |
+| `slime-syntax` M-clean prod fns (`53` files) | `241 / 329 (73.25%)` | **`291 / 329 (88.45%)`** | **+15.20 pp** |
+| `slime-syntax` M-clean test fns | `42 / 73 (57.53%)` | **`53 / 73 (72.60%)`** | **+15.07 pp** |
+| `slime-syntax` comments preserved | `984 / 984 (100.00%)` | **`984 / 984 (100.00%)`** | exact |
+| `slime-syntax` original `E0202` / `E0212` diags | `3` (`2x E0202`, `1x E0212`) | **`0`** (`2x E0203` revealed) | **-3 (`E0202`/`E0212` gone)** |
+| `SLIME-26` single-file zero `E01xx` | `1,218 / 1,298 (93.84%)`, `767` errs | **`1,322 / 1,342 (98.51%)`, `42` errs** | **+4.67 pp (-94.5% errs)** |
+| `SLIME-26` honest M-clean prod fns | `5,432 / 9,665 (56.20%)` | **`6,043 / 9,992 (60.48%)`** | **+4.28 pp** |
+| `SLIME-26` honest M-clean test fns | `3,015 / 4,917 (61.32%)` | **`3,329 / 5,182 (64.24%)`** | **+2.92 pp** |
+| `SLIME-26` comments preserved | `22,420 / 22,453 (99.85%)` | **`23,316 / 23,349 (99.86%)`** | **+0.01 pp** |
+| `SLIME-26` trusted crates / obligations | `2 / 116` | **`2 / 116`** | exact |
+| `OPEN-100` single-file zero `E01xx` | `1,081 / 1,253 (86.27%)`, `4,296` errs | **`1,207 / 1,254 (96.25%)`, `604` errs** | **+9.98 pp (-85.9% errs)** |
+| `OPEN-100` honest M-clean prod fns | `10,372 / 17,553 (59.09%)` | **`10,840 / 17,553 (61.76%)`** | **+2.67 pp** |
+| `OPEN-100` honest M-clean test fns | `3,909 / 7,376 (53.00%)` | **`4,047 / 7,376 (54.87%)`** | **+1.87 pp** |
+| `OPEN-100` comments preserved | `84,930 / 87,139 (97.46%)` | **`84,896 / 87,139 (97.43%)`** | -0.03 pp |
+| `OPEN-100` trusted crates / obligations | `66 / 4,067` | **`66 / 4,067`** | exact (`0` diffs across 100 crates) |
+
+*(Notes: Round 2 fixes all 7 `#975` blind review defects plus the `parse_local_path_deps` TOML key nit: `Stmt::Local` always shadows `safe_ref_depth=0`/`"unknown"` for uninferred/uninit/destructuring/Box/call bindings; `try_emit_guarded_branchless_while` generates non-colliding loop temps, rejects untyped `"int"` counters, and guards `(divisor as u128) <= var_max && shift < var_bits`; `translate_crate_inner` pops the active recursion stack on return so diamond local path deps are preserved; `plan_cycle_breaks` requires `tp.qself.is_none() && tp.path.segments.len() == 1` before extracting `impl` blocks; `CrateIndex::assoc_const_types` uses `insert_unambiguous`; and `parse_local_path_deps` matches exact inline TOML key `path`. `SLIME-26` closure run uses the exact 26 compiler crates excluding `slime-migrate` at `376ced7f`, which gained +44 `.rs` files since Round 2's base commit `cddde599`. `OPEN-100` uses the exact same 100 permissive-SPDX crate tarballs; `1,254` in the file sweep counts emitted `.slime` files excluding `deps/` and `_crate_root.slime`. `OPEN-100` `M_CFG_ATTR` is `2,227` vs Round 2 JSON's `1,048` because Round 3's `#814` fix flags `#[cfg(...)]` uniformly across `mod`/`const`/`static`/`type`/`trait`/`impl`, so the `+2.67 pp` M-clean gain is measured despite `+1,179` additional honest flags. All 3 parity benchmarks produced `outputs_match: true`, `rust_exit: 0`, `slime_exit: 0`.)*
+
+### Verification (Linux x86-64 `boat.dev`)
+
+- `cargo test --release --locked --offline -p slime-migrate`: **52 / 52** passed (`z01_translate_unit` **10/10**, `z01_differential_parity` **3/3**, `z01_round2_regressions` **7/7**, `z01_review_adversarial` **16/16**, `z01_review_round2` **11/11**, `z01_closure_regressions` **5/5** covering all 7 `#975` Round 2 defects + TOML key nit, exact overflow trap tests on `i64::MAX`, non-Collatz `5*x + 3` affine guard, `E01xx`-free syntax checks, `CrateIndex` + safe-ref vs raw/unsafe deref, extracted-root `unsafe impl` trust propagation, and real `slime-syntax` `E0202`/`E0212` + `984/984` comment checks).
+- `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`: **0 warnings**.
+- `bash tools/check_docs_codeblocks.sh`: **95 / 95** verified (`check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0`).
+- **Remaining honest gaps:** `slime-syntax` now reports `2x E0203` (`item cleanup is not exported by forms`, `item lanes is not exported by forms` because Slime `pub use` imports items rather than child modules); whole-package `slime check` stays `0/26` and `0/100` due to Rust std/core traits (`Display`, `Error`, `IntoIterator`, `From`, etc.), recursive derives (`E0208`), and macro/async/unsafe boundaries; Windows and Linux ARM64 not yet run.

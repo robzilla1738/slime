@@ -1,0 +1,22 @@
+[package]
+name = "slime-verify"
+description = "Proof-ladder verification engine for Slime contracts: example, random, bounded exhaustive, and SMT solver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "slime_verify"
+path = "src/lib.rs"
+
+[[bin]]
+name = "slime-verify"
+path = "src/main.rs"
+
+[dependencies]
+slime-diagnostics = { path = "../slime-diagnostics" }
+slime-syntax = { path = "../slime-syntax" }
+
+[lints]
+workspace = true

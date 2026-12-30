@@ -49,12 +49,8 @@ impl MirLowerCtx<'_> {
         let mut indices = HashMap::new();
         for (idx, field) in record.fields.iter().enumerate() {
             let ty = subst_ty(&resolve_hir_type(self.hir, &field.ty), &args);
-            let storage = match &ty {
-                Ty::Array(elem, _) => elem.as_ref(),
-                other => other,
-            };
-            if let Some(bits) = narrow_width(Some(storage)) {
-                self.module.narrow_fields.insert((sid, idx), bits);
+            if let Some(shape) = crate::mir_lower::core::types::ty_storage_shape(&ty) {
+                crate::mir_lower::core::types::insert_field_shape(&mut self.module, sid, idx, shape);
             }
             indices.insert(field.name.clone(), idx);
             fields.push(FieldDef {

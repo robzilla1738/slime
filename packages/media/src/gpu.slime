@@ -1,0 +1,110 @@
+//! Pointwise `@cpu_gpu` media kernels for color conversion and alpha compositing.
+//! Compiles to CPU code and Naga shaders (WGSL, SPIR-V, MSL, HLSL).
+
+@no_alloc
+fn clamp01(x: f32) -> f32 {
+    clamp(x, 0.0f32, 1.0f32)
+}
+
+@no_alloc
+fn srgb_chan_to_linear(c: f32) -> f32 {
+    let x = clamp01(c)
+    if x <= 0.04045f32 {
+        x / 12.92f32
+    } else {
+        pow((x + 0.055f32) / 1.055f32, 2.4f32)
+    }
+}
+
+@no_alloc
+fn linear_chan_to_srgb(c: f32) -> f32 {
+    let x = clamp01(c)
+    if x <= 0.0031308f32 {
+        x * 12.92f32
+    } else {
+        1.055f32 * pow(x, 1.0f32 / 2.4f32) - 0.055f32
+    }
+}
+
+/// BT.601 limited-range YCbCr (`[0, 1]` inputs) to RGBA (`[0, 1]`).
+@cpu_gpu
+pub fn ycbcr_bt601_to_rgba(yuv: vec3, @uniform alpha: f32) -> vec4 {
+    let y = (yuv.x * 255.0f32 - 16.0f32) * (1.1643836f32 / 255.0f32)
+    let cb = yuv.y - 128.0f32 / 255.0f32
+    let cr = yuv.z - 128.0f32 / 255.0f32
+    let r = clamp01(y + 1.5960268f32 * cr)
+    let g = clamp01(y - 0.3917623f32 * cb - 0.8129676f32 * cr)
+    let b = clamp01(y + 2.0172321f32 * cb)
+    vec4(r, g, b, clamp01(alpha))
+}
+
+/// BT.709 limited-range YCbCr (`[0, 1]` inputs) to RGBA (`[0, 1]`).
+@cpu_gpu
+pub fn ycbcr_bt709_to_rgba(yuv: vec3, @uniform alpha: f32) -> vec4 {
+    let y = (yuv.x * 255.0f32 - 16.0f32) * (1.1643836f32 / 255.0f32)
+    let cb = yuv.y - 128.0f32 / 255.0f32
+    let cr = yuv.z - 128.0f32 / 255.0f32
+    let r = clamp01(y + 1.7927411f32 * cr)
+    let g = clamp01(y - 0.2132486f32 * cb - 0.5329093f32 * cr)
+    let b = clamp01(y + 2.1124018f32 * cb)
+    vec4(r, g, b, clamp01(alpha))
+}
+
+/// BT.2020 limited-range YCbCr (`[0, 1]` inputs) to RGBA (`[0, 1]`).
+@cpu_gpu
+pub fn ycbcr_bt2020_to_rgba(yuv: vec3, @uniform alpha: f32) -> vec4 {
+    let y = (yuv.x * 255.0f32 - 16.0f32) * (1.1643836f32 / 255.0f32)
+    let cb = yuv.y - 128.0f32 / 255.0f32
+    let cr = yuv.z - 128.0f32 / 255.0f32
+    let r = clamp01(y + 1.6786741f32 * cr)
+    let g = clamp01(y - 0.1873261f32 * cb - 0.6504243f32 * cr)
+    let b = clamp01(y + 2.1417723f32 * cb)
+    vec4(r, g, b, clamp01(alpha))
+}
+
+/// Full-range JPEG YCbCr (`[0, 1]` inputs) to RGBA (`[0, 1]`).
+@cpu_gpu
+pub fn jpeg_ycbcr_to_rgba(yuv: vec3, @uniform alpha: f32) -> vec4 {
+    let y = yuv.x
+    let cb = yuv.y - 0.5f32
+    let cr = yuv.z - 0.5f32
+    let r = clamp01(y + 1.402f32 * cr)
+    let g = clamp01(y - 0.344136f32 * cb - 0.714136f32 * cr)
+    let b = clamp01(y + 1.772f32 * cb)
+    vec4(r, g, b, clamp01(alpha))
+}
+
+/// Converts straight sRGB RGBA to linear RGBA preserving alpha.
+@cpu_gpu
+pub fn srgb_rgba_to_linear(px: vec4) -> vec4 {
+    vec4(srgb_chan_to_linear(px.x), srgb_chan_to_linear(px.y), srgb_chan_to_linear(px.z), clamp01(px.w))
+}
+
+/// Converts straight linear RGBA to sRGB RGBA preserving alpha.
+@cpu_gpu
+pub fn linear_rgba_to_srgb(px: vec4) -> vec4 {
+    vec4(linear_chan_to_srgb(px.x), linear_chan_to_srgb(px.y), linear_chan_to_srgb(px.z), clamp01(px.w))
+}
+
+/// Premultiplies RGB by alpha.
+@cpu_gpu
+pub fn premultiply_rgba(px: vec4) -> vec4 {
+    let a = clamp01(px.w)
+    vec4(clamp01(px.x) * a, clamp01(px.y) * a, clamp01(px.z) * a, a)
+}
+
+/// Porter-Duff source-over composite for straight RGBA pixels.
+@cpu_gpu
+pub fn composite_over_rgba(dst: vec4, src: vec4) -> vec4 {
+    let sa = clamp01(src.w)
+    let da = clamp01(dst.w)
+    let oa = sa + da * (1.0f32 - sa)
+    if oa <= 0.0000001f32 {
+        return vec4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let inv = 1.0f32 - sa
+    let r = (clamp01(src.x) * sa + clamp01(dst.x) * da * inv) / oa
+    let g = (clamp01(src.y) * sa + clamp01(dst.y) * da * inv) / oa
+    let b = (clamp01(src.z) * sa + clamp01(dst.z) * da * inv) / oa
+    vec4(r, g, b, oa)
+}

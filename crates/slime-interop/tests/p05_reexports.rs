@@ -690,10 +690,15 @@ fn anon_reexport_before_named_reexport_has_no_false_diagnostic() {
         },
     )
     .expect("bind");
-    assert_eq!(bound.report.wrapped_traits, 1);
+    assert_eq!(bound.report.wrapped_traits, 0);
+    assert!(
+        bound.report.skipped.iter().any(|s| s.name == "Real" && s.code == slime_interop::R_BIND_TRAIT_FEATURE),
+        "expected honest trait-adapter diagnostic for Real: {:?}",
+        bound.report.skipped
+    );
     assert!(
         !bound.report.skipped.iter().any(|s| s.name == "dep::Real"),
-        "unexpected false diagnostic for Real: {:?}",
+        "unexpected false anon diagnostic for Real: {:?}",
         bound.report.skipped
     );
     assert!(

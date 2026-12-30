@@ -4,6 +4,7 @@
 //! cancellation, protects callbacks via a mutex-guarded handle registry, enforces
 //! `runtime.LockOSThread` affinity, and pairs `Close()` with `runtime.SetFinalizer`.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::abi::{to_pascal_case, AbiError, AbiType, ExportModule};
@@ -39,35 +40,431 @@ pub struct GoPackageFiles {
     pub go_src: String,
 }
 
-fn validate_go_type(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError> {
-    match ty {
-        AbiType::Void
-        | AbiType::Bool
-        | AbiType::I8
-        | AbiType::U8
-        | AbiType::I16
-        | AbiType::U16
-        | AbiType::I32
-        | AbiType::U32
-        | AbiType::I64
-        | AbiType::U64
-        | AbiType::Isize
-        | AbiType::Usize
-        | AbiType::F32
-        | AbiType::F64
-        | AbiType::Str
-        | AbiType::Handle(_) => Ok(()),
-        AbiType::Enum(id) if module.enums[id.0].is_unit_only() => Ok(()),
-        AbiType::Struct(id) => {
-            for f in &module.structs[id.0].fields {
-                validate_go_type(module, &f.ty)?;
+fn validate_go_type(module: &ExportModule, ty: &AbiType, is_ret: bool) -> Result<(), AbiError> {
+    fn check(module: &ExportModule, ty: &AbiType, in_composite: bool, is_ret: bool, visiting: &mut Vec<(u8, usize)>) -> Result<(), AbiError> {
+        match ty {
+            AbiType::Void
+            | AbiType::Bool
+            | AbiType::I8
+            | AbiType::U8
+            | AbiType::I16
+            | AbiType::U16
+            | AbiType::I32
+            | AbiType::U32
+            | AbiType::I64
+            | AbiType::U64
+            | AbiType::Isize
+            | AbiType::Usize
+            | AbiType::F32
+            | AbiType::F64
+            | AbiType::Vec2
+            | AbiType::Vec3
+            | AbiType::Vec4
+            | AbiType::Mat4
+            | AbiType::Handle(_)
+            | AbiType::CallerBuffer
+            | AbiType::OwnedBuffer
+            | AbiType::AbiError => Ok(()),
+            AbiType::Str => {
+                if in_composite || is_ret {
+                    Err(AbiError::InvalidSliceElement {
+                        detail: "Go cgo emitter only supports Str as a top-level parameter".to_owned(),
+                    })
+                } else {
+                    Ok(())
+                }
             }
-            Ok(())
+            AbiType::Array(_, _) => Err(AbiError::InvalidSliceElement {
+                detail: "Go cgo emitter does not yet support fixed-size Array types".to_owned(),
+            }),
+            AbiType::Enum(id) => {
+                if module.enums[id.0].is_unit_only() {
+                    return Ok(());
+                }
+                if visiting.contains(&(1, id.0)) {
+                    return Err(AbiError::CyclicType { name: module.enums[id.0].name.clone() });
+                }
+                visiting.push((1, id.0));
+                for v in &module.enums[id.0].variants {
+                    if let Some(p) = &v.payload {
+                        check(module, p, true, false, visiting)?;
+                    }
+                }
+                visiting.pop();
+                Ok(())
+            }
+            AbiType::Struct(id) => {
+                if visiting.contains(&(0, id.0)) {
+                    return Err(AbiError::CyclicType { name: module.structs[id.0].name.clone() });
+                }
+                visiting.push((0, id.0));
+                for f in &module.structs[id.0].fields {
+                    check(module, &f.ty, true, false, visiting)?;
+                }
+                visiting.pop();
+                Ok(())
+            }
+            AbiType::Slice { elem, .. } => {
+                if in_composite || is_ret {
+                    return Err(AbiError::InvalidSliceElement {
+                        detail: "Go cgo emitter only supports Slice as a top-level parameter".to_owned(),
+                    });
+                }
+                check(module, elem, true, false, visiting)
+            }
+            AbiType::Option(inner) => {
+                if matches!(inner.as_ref(), AbiType::Void) {
+                    return Err(AbiError::InvalidSliceElement {
+                        detail: "Go cgo emitter does not support Option<Void>".to_owned(),
+                    });
+                }
+                check(module, inner, true, false, visiting)
+            }
+            AbiType::Tuple(elems) => {
+                if elems.is_empty() {
+                    return Err(AbiError::InvalidSliceElement {
+                        detail: "Go cgo emitter does not support empty Tuple".to_owned(),
+                    });
+                }
+                for e in elems {
+                    check(module, e, true, false, visiting)?;
+                }
+                Ok(())
+            }
+            AbiType::Result { ok, err } => {
+                check(module, ok, true, false, visiting)?;
+                check(module, err, true, false, visiting)
+            }
+            AbiType::Callback { params, ret, .. } => {
+                for p in params {
+                    check(module, p, true, false, visiting)?;
+                }
+                check(module, ret, true, false, visiting)
+            }
+            AbiType::AsyncCompletion { result } => check(module, result, true, false, visiting),
         }
-        AbiType::Slice { elem, .. } => validate_go_type(module, elem),
-        other => Err(AbiError::InvalidSliceElement {
-            detail: format!("Go cgo emitter does not yet support ABI type {other:?}"),
-        }),
+    }
+    check(module, ty, false, is_ret, &mut Vec::new())
+}
+
+fn go_needs_unsafe(module: &ExportModule) -> bool {
+    fn scan(module: &ExportModule, ty: &AbiType) -> bool {
+        match ty {
+            AbiType::Slice { .. }
+            | AbiType::Str
+            | AbiType::Callback { .. }
+            | AbiType::AsyncCompletion { .. }
+            | AbiType::CallerBuffer
+            | AbiType::OwnedBuffer
+            | AbiType::AbiError => true,
+            AbiType::Struct(id) => module.structs[id.0].fields.iter().any(|f| scan(module, &f.ty)),
+            AbiType::Enum(id) => module.enums[id.0]
+                .variants
+                .iter()
+                .filter_map(|v| v.payload.as_ref())
+                .any(|p| scan(module, p)),
+            AbiType::Array(inner, _) | AbiType::Option(inner) => scan(module, inner),
+            AbiType::Tuple(elems) => elems.iter().any(|e| scan(module, e)),
+            AbiType::Result { ok, err } => scan(module, ok) || scan(module, err),
+            _ => false,
+        }
+    }
+    module
+        .functions
+        .iter()
+        .any(|f| f.params.iter().any(|p| scan(module, &p.ty)) || scan(module, &f.ret))
+}
+
+fn go_c_type_name(module: &ExportModule, ty: &AbiType) -> String {
+    match ty {
+        AbiType::Void => "void".to_owned(),
+        AbiType::Bool | AbiType::U8 => "uint8_t".to_owned(),
+        AbiType::I8 => "int8_t".to_owned(),
+        AbiType::I16 => "int16_t".to_owned(),
+        AbiType::U16 => "uint16_t".to_owned(),
+        AbiType::I32 => "int32_t".to_owned(),
+        AbiType::U32 => "uint32_t".to_owned(),
+        AbiType::I64 => "int64_t".to_owned(),
+        AbiType::U64 => "uint64_t".to_owned(),
+        AbiType::Isize => "ptrdiff_t".to_owned(),
+        AbiType::Usize => "size_t".to_owned(),
+        AbiType::F32 => "float".to_owned(),
+        AbiType::F64 => "double".to_owned(),
+        AbiType::Vec2 => "SlimeVec2".to_owned(),
+        AbiType::Vec3 => "SlimeVec3".to_owned(),
+        AbiType::Vec4 => "SlimeVec4".to_owned(),
+        AbiType::Mat4 => "SlimeMat4".to_owned(),
+        AbiType::Str => "SlimeStr".to_owned(),
+        AbiType::CallerBuffer => "SlimeCallerBuffer".to_owned(),
+        AbiType::OwnedBuffer => "SlimeOwnedBuffer".to_owned(),
+        AbiType::AbiError => "SlimeAbiError".to_owned(),
+        AbiType::Struct(id) => module.structs[id.0].name.clone(),
+        AbiType::Enum(id) => module.enums[id.0].name.clone(),
+        AbiType::Handle(id) => module.handles[id.0].name.clone(),
+        _ => format!("Slime{}", module.mangle_type_name(ty)),
+    }
+}
+
+fn emit_go_c_union_helpers(module: &ExportModule, cgo: &mut String) {
+    for e in &module.enums {
+        if e.is_unit_only() {
+            continue;
+        }
+        let ename = &e.name;
+        for v in &e.variants {
+            if let Some(p) = &v.payload {
+                let p_c = go_c_type_name(module, p);
+                let _ = writeln!(
+                    cgo,
+                    "static inline void slime_go_set_{ename}_{}({ename} *dst, {p_c} val) {{ dst->tag = {ename}_{}; dst->payload.{} = val; }}\n\
+                     static inline {p_c} slime_go_get_{ename}_{}({ename} src) {{ return src.payload.{}; }}",
+                    v.name, v.name, v.name, v.name, v.name
+                );
+            }
+        }
+    }
+    for ty in module.collect_helper_types() {
+        if let AbiType::Result { ok, err } = &ty {
+            let rname = format!("Slime{}", module.mangle_type_name(&ty));
+            if !matches!(ok.as_ref(), AbiType::Void) {
+                let ok_c = go_c_type_name(module, ok);
+                let _ = writeln!(
+                    cgo,
+                    "static inline void slime_go_set_{rname}_ok({rname} *dst, {ok_c} val) {{ dst->is_ok = 1u; dst->payload.ok = val; }}\n\
+                     static inline {ok_c} slime_go_get_{rname}_ok({rname} src) {{ return src.payload.ok; }}"
+                );
+            }
+            if !matches!(err.as_ref(), AbiType::Void) {
+                let err_c = go_c_type_name(module, err);
+                let _ = writeln!(
+                    cgo,
+                    "static inline void slime_go_set_{rname}_err({rname} *dst, {err_c} val) {{ dst->is_ok = 0u; dst->payload.err = val; }}\n\
+                     static inline {err_c} slime_go_get_{rname}_err({rname} src) {{ return src.payload.err; }}"
+                );
+            }
+        }
+    }
+}
+
+fn is_direct_go_cast(ty: &AbiType) -> bool {
+    matches!(
+        ty,
+        AbiType::Bool | AbiType::I8 | AbiType::U8 | AbiType::I16 | AbiType::U16
+            | AbiType::I32 | AbiType::U32 | AbiType::I64 | AbiType::U64
+            | AbiType::Isize | AbiType::Usize | AbiType::F32 | AbiType::F64
+    )
+}
+
+fn emit_go_type_defs_and_conv(
+    module: &ExportModule,
+    ty: &AbiType,
+    emitted: &mut BTreeSet<String>,
+    out: &mut String,
+) {
+    match ty {
+        AbiType::Struct(id) => {
+            let s = &module.structs[id.0];
+            if !emitted.insert(format!("S:{}", s.name)) {
+                return;
+            }
+            for f in &s.fields {
+                emit_go_type_defs_and_conv(module, &f.ty, emitted, out);
+            }
+            let sname = &s.name;
+            let _ = writeln!(out, "type {sname} struct {{");
+            for f in &s.fields {
+                let _ = writeln!(out, "    {} {}", to_pascal_case(&f.name), go_type(module, &f.ty));
+            }
+            out.push_str("}\n\n");
+            let _ = writeln!(out, "func toC_{sname}(v {sname}) C.{sname} {{\n    var out C.{sname}");
+            for f in &s.fields {
+                let gf = to_pascal_case(&f.name);
+                let _ = writeln!(out, "    out.{} = {}", f.name, go_expr_to_c(module, &f.ty, &format!("v.{gf}")));
+            }
+            out.push_str("    return out\n}\n\n");
+            let _ = writeln!(out, "func fromC_{sname}(c C.{sname}) {sname} {{\n    return {sname}{{");
+            for f in &s.fields {
+                let gf = to_pascal_case(&f.name);
+                let _ = writeln!(out, "        {gf}: {},", go_expr_from_c(module, &f.ty, &format!("c.{}", f.name)));
+            }
+            out.push_str("    }\n}\n\n");
+        }
+        AbiType::Enum(id) => {
+            let e = &module.enums[id.0];
+            if e.is_unit_only() || !emitted.insert(format!("E:{}", e.name)) {
+                return;
+            }
+            for v in &e.variants {
+                if let Some(p) = &v.payload {
+                    emit_go_type_defs_and_conv(module, p, emitted, out);
+                }
+            }
+            let ename = &e.name;
+            out.push_str("const (\n");
+            for v in &e.variants {
+                let _ = writeln!(out, "    {ename}{} int32 = {}", to_pascal_case(&v.name), v.tag);
+            }
+            out.push_str(")\n\n");
+            let _ = writeln!(out, "type {ename} struct {{\n    Tag int32");
+            for v in &e.variants {
+                if let Some(p) = &v.payload {
+                    let _ = writeln!(out, "    {} {}", to_pascal_case(&v.name), go_type(module, p));
+                }
+            }
+            out.push_str("}\n\n");
+            let _ = writeln!(out, "func toC_{ename}(v {ename}) C.{ename} {{\n    var out C.{ename}\n    out.tag = C.int32_t(v.Tag)\n    switch v.Tag {{");
+            for v in &e.variants {
+                if let Some(p) = &v.payload {
+                    let _ = writeln!(out, "    case {}:\n        C.slime_go_set_{ename}_{}(&out, {})", v.tag, v.name, go_expr_to_c(module, p, &format!("v.{}", to_pascal_case(&v.name))));
+                }
+            }
+            out.push_str("    }\n    return out\n}\n\n");
+            let _ = writeln!(out, "func fromC_{ename}(c C.{ename}) {ename} {{\n    out := {ename}{{Tag: int32(c.tag)}}\n    switch out.Tag {{");
+            for v in &e.variants {
+                if let Some(p) = &v.payload {
+                    let _ = writeln!(out, "    case {}:\n        out.{} = {}", v.tag, to_pascal_case(&v.name), go_expr_from_c(module, p, &format!("C.slime_go_get_{ename}_{}(c)", v.name)));
+                }
+            }
+            out.push_str("    }\n    return out\n}\n\n");
+        }
+        AbiType::Tuple(elems) => {
+            let name = format!("Slime{}", module.mangle_type_name(ty));
+            if !emitted.insert(format!("H:{name}")) {
+                return;
+            }
+            for e in elems {
+                emit_go_type_defs_and_conv(module, e, emitted, out);
+            }
+            let _ = writeln!(out, "type {name} struct {{");
+            for (i, e) in elems.iter().enumerate() {
+                let _ = writeln!(out, "    F{i} {}", go_type(module, e));
+            }
+            out.push_str("}\n\n");
+            let _ = writeln!(out, "func toC_{name}(v {name}) C.{name} {{\n    var out C.{name}");
+            for (i, e) in elems.iter().enumerate() {
+                let _ = writeln!(out, "    out._{i} = {}", go_expr_to_c(module, e, &format!("v.F{i}")));
+            }
+            out.push_str("    return out\n}\n\n");
+            let _ = writeln!(out, "func fromC_{name}(c C.{name}) {name} {{\n    return {name}{{");
+            for (i, e) in elems.iter().enumerate() {
+                let _ = writeln!(out, "        F{i}: {},", go_expr_from_c(module, e, &format!("c._{i}")));
+            }
+            out.push_str("    }\n}\n\n");
+        }
+        AbiType::Option(inner) => {
+            let name = format!("Slime{}", module.mangle_type_name(ty));
+            if !emitted.insert(format!("H:{name}")) {
+                return;
+            }
+            emit_go_type_defs_and_conv(module, inner, emitted, out);
+            let _ = writeln!(out, "type {name} struct {{\n    IsSome bool\n    Value {}\n}}\n", go_type(module, inner));
+            let _ = writeln!(
+                out,
+                "func toC_{name}(v {name}) C.{name} {{\n    var out C.{name}\n    if v.IsSome {{ out.is_some = 1; out.value = {} }}\n    return out\n}}\n",
+                go_expr_to_c(module, inner, "v.Value")
+            );
+            let _ = writeln!(
+                out,
+                "func fromC_{name}(c C.{name}) {name} {{\n    return {name}{{IsSome: c.is_some != 0, Value: {}}}\n}}\n",
+                go_expr_from_c(module, inner, "c.value")
+            );
+        }
+        AbiType::Result { ok, err } => {
+            let name = format!("Slime{}", module.mangle_type_name(ty));
+            if !emitted.insert(format!("H:{name}")) {
+                return;
+            }
+            emit_go_type_defs_and_conv(module, ok, emitted, out);
+            emit_go_type_defs_and_conv(module, err, emitted, out);
+            let has_ok = !matches!(ok.as_ref(), AbiType::Void);
+            let has_err = !matches!(err.as_ref(), AbiType::Void);
+            let _ = writeln!(out, "type {name} struct {{\n    IsOk bool");
+            if has_ok {
+                let _ = writeln!(out, "    Ok {}", go_type(module, ok));
+            }
+            if has_err {
+                let _ = writeln!(out, "    Err {}", go_type(module, err));
+            }
+            out.push_str("}\n\n");
+            let _ = writeln!(out, "func toC_{name}(v {name}) C.{name} {{\n    var out C.{name}\n    if v.IsOk {{\n        out.is_ok = 1");
+            if has_ok {
+                let _ = writeln!(out, "        C.slime_go_set_{name}_ok(&out, {})", go_expr_to_c(module, ok, "v.Ok"));
+            }
+            out.push_str("    } else {\n");
+            if has_err {
+                let _ = writeln!(out, "        C.slime_go_set_{name}_err(&out, {})", go_expr_to_c(module, err, "v.Err"));
+            }
+            out.push_str("    }\n    return out\n}\n\n");
+            let _ = writeln!(out, "func fromC_{name}(c C.{name}) {name} {{\n    out := {name}{{IsOk: c.is_ok != 0}}");
+            if has_ok {
+                let _ = writeln!(out, "    if out.IsOk {{ out.Ok = {} }}", go_expr_from_c(module, ok, &format!("C.slime_go_get_{name}_ok(c)")));
+            }
+            if has_err {
+                let _ = writeln!(out, "    if !out.IsOk {{ out.Err = {} }}", go_expr_from_c(module, err, &format!("C.slime_go_get_{name}_err(c)")));
+            }
+            out.push_str("    return out\n}\n\n");
+        }
+        AbiType::Callback { .. } => {
+            let name = format!("Slime{}", module.mangle_type_name(ty));
+            if !emitted.insert(format!("H:{name}")) {
+                return;
+            }
+            let _ = writeln!(out, "type {name} struct {{ Fn unsafe.Pointer; UserData unsafe.Pointer; DropCtx unsafe.Pointer; Flags uint32; Reserved uint32 }}\n");
+            let _ = writeln!(
+                out,
+                "func toC_{name}(v {name}) C.{name} {{\n    var out C.{name}\n    out.fn = (C.{name}_Fn)(v.Fn)\n    out.user_data = v.UserData\n    out.drop_ctx = (*[0]byte)(v.DropCtx)\n    out.flags = C.uint32_t(v.Flags)\n    out.reserved = C.uint32_t(v.Reserved)\n    return out\n}}\n\
+                 func fromC_{name}(c C.{name}) {name} {{\n    return {name}{{Fn: unsafe.Pointer(c.fn), UserData: c.user_data, DropCtx: unsafe.Pointer(c.drop_ctx), Flags: uint32(c.flags), Reserved: uint32(c.reserved)}}\n}}\n"
+            );
+        }
+        AbiType::AsyncCompletion { .. } => {
+            let name = format!("Slime{}", module.mangle_type_name(ty));
+            if !emitted.insert(format!("H:{name}")) {
+                return;
+            }
+            let _ = writeln!(out, "type {name} struct {{ OnComplete unsafe.Pointer; UserData unsafe.Pointer; DropCtx unsafe.Pointer; Cancel unsafe.Pointer; State uint32; Reserved uint32 }}\n");
+            let _ = writeln!(
+                out,
+                "func toC_{name}(v {name}) C.{name} {{\n    var out C.{name}\n    out.on_complete = (C.{name}_Fn)(v.OnComplete)\n    out.user_data = v.UserData\n    out.drop_ctx = (*[0]byte)(v.DropCtx)\n    out.cancel = (*C.SlimeCancelToken)(v.Cancel)\n    out.state = C.uint32_t(v.State)\n    out.reserved = C.uint32_t(v.Reserved)\n    return out\n}}\n\
+                 func fromC_{name}(c C.{name}) {name} {{\n    return {name}{{OnComplete: unsafe.Pointer(c.on_complete), UserData: c.user_data, DropCtx: unsafe.Pointer(c.drop_ctx), Cancel: unsafe.Pointer(c.cancel), State: uint32(c.state), Reserved: uint32(c.reserved)}}\n}}\n"
+            );
+        }
+        _ => {}
+    }
+}
+
+fn go_expr_to_c(module: &ExportModule, ty: &AbiType, expr: &str) -> String {
+    match ty {
+        AbiType::Bool => format!("func() C.uint8_t {{ if {expr} {{ return 1 }}; return 0 }}()"),
+        AbiType::Struct(id) => format!("toC_{}({expr})", module.structs[id.0].name),
+        AbiType::Enum(id) if module.enums[id.0].is_unit_only() => format!("C.int32_t({expr})"),
+        AbiType::Enum(id) => format!("toC_{}({expr})", module.enums[id.0].name),
+        AbiType::Tuple(_) | AbiType::Option(_) | AbiType::Result { .. }
+        | AbiType::Callback { .. } | AbiType::AsyncCompletion { .. } => {
+            format!("toC_Slime{}({expr})", module.mangle_type_name(ty))
+        }
+        AbiType::Handle(_) => format!("{expr}.raw"),
+        AbiType::Vec2 | AbiType::Vec3 | AbiType::Vec4 | AbiType::Mat4
+        | AbiType::CallerBuffer | AbiType::OwnedBuffer | AbiType::AbiError => expr.to_owned(),
+        _ if is_direct_go_cast(ty) => format!("{}({expr})", go_c_type(ty)),
+        _ => format!("*(*C.{})(unsafe.Pointer(&{expr}))", go_c_type_name(module, ty)),
+    }
+}
+
+fn go_expr_from_c(module: &ExportModule, ty: &AbiType, expr: &str) -> String {
+    match ty {
+        AbiType::Bool => format!("({expr}) != 0"),
+        AbiType::Struct(id) => format!("fromC_{}({expr})", module.structs[id.0].name),
+        AbiType::Enum(id) if module.enums[id.0].is_unit_only() => format!("int32({expr})"),
+        AbiType::Enum(id) => format!("fromC_{}({expr})", module.enums[id.0].name),
+        AbiType::Tuple(_) | AbiType::Option(_) | AbiType::Result { .. }
+        | AbiType::Callback { .. } | AbiType::AsyncCompletion { .. } => {
+            format!("fromC_Slime{}({expr})", module.mangle_type_name(ty))
+        }
+        AbiType::Handle(id) => format!("new{}({expr})", module.handles[id.0].name),
+        AbiType::Vec2 | AbiType::Vec3 | AbiType::Vec4 | AbiType::Mat4
+        | AbiType::CallerBuffer | AbiType::OwnedBuffer | AbiType::AbiError => expr.to_owned(),
+        _ if is_direct_go_cast(ty) => format!("{}({expr})", go_type(module, ty)),
+        _ => format!("*(*{})(unsafe.Pointer(&{expr}))", go_type(module, ty)),
     }
 }
 
@@ -92,11 +489,23 @@ pub fn emit_go_package(
 ) -> Result<GoPackageFiles, AbiError> {
     module.validate()?;
     validate_c_names(module)?;
+    for s in &module.structs {
+        for f in &s.fields {
+            validate_go_type(module, &f.ty, true)?;
+        }
+    }
+    for e in &module.enums {
+        for v in &e.variants {
+            if let Some(p) = &v.payload {
+                validate_go_type(module, p, true)?;
+            }
+        }
+    }
     for f in &module.functions {
         for p in &f.params {
-            validate_go_type(module, &p.ty)?;
+            validate_go_type(module, &p.ty, false)?;
         }
-        validate_go_type(module, &f.ret)?;
+        validate_go_type(module, &f.ret, true)?;
     }
 
     let pkg = module.name.replace('-', "_");
@@ -114,12 +523,9 @@ pub fn emit_go_package(
     let _ = writeln!(go, "/*");
     let _ = writeln!(go, "#cgo LDFLAGS: -L. -l{lib}");
     let _ = writeln!(go, "#include \"{}.h\"", module.name);
+    emit_go_c_union_helpers(module, &mut go);
     let _ = writeln!(go, "*/");
-    let uses_unsafe = module.functions.iter().any(|f| {
-        f.params
-            .iter()
-            .any(|p| matches!(p.ty, AbiType::Slice { .. } | AbiType::Str))
-    });
+    let uses_unsafe = go_needs_unsafe(module);
     let unsafe_import = if uses_unsafe { "    \"unsafe\"\n" } else { "" };
     let _ = writeln!(
         go,
@@ -197,12 +603,27 @@ pub fn emit_go_package(
          }\n\n",
     );
 
-    for s in &module.structs {
-        let _ = writeln!(go, "type {} struct {{", s.name);
-        for f in &s.fields {
-            let _ = writeln!(go, "    {} {}", to_pascal_case(&f.name), go_type(module, &f.ty));
+    for e in &module.enums {
+        if e.is_unit_only() {
+            go.push_str("const (\n");
+            for v in &e.variants {
+                let _ = writeln!(go, "    {}{} int32 = {}", e.name, to_pascal_case(&v.name), v.tag);
+            }
+            go.push_str(")\n\n");
         }
-        go.push_str("}\n\n");
+    }
+
+    let mut emitted_types = BTreeSet::new();
+    for i in 0..module.structs.len() {
+        emit_go_type_defs_and_conv(module, &AbiType::Struct(crate::abi::StructId(i)), &mut emitted_types, &mut go);
+    }
+    for (i, e) in module.enums.iter().enumerate() {
+        if !e.is_unit_only() {
+            emit_go_type_defs_and_conv(module, &AbiType::Enum(crate::abi::EnumId(i)), &mut emitted_types, &mut go);
+        }
+    }
+    for ty in module.collect_helper_types() {
+        emit_go_type_defs_and_conv(module, &ty, &mut emitted_types, &mut go);
     }
 
     for h in &module.handles {
@@ -255,7 +676,16 @@ pub fn emit_go_package(
                     call_args.push(format!("_st_{pname}"));
                 }
                 AbiType::Handle(_) => call_args.push(format!("{pname}.raw")),
-                AbiType::Struct(id) => call_args.push(format!("*(*C.{})(unsafe.Pointer(&{pname}))", module.structs[id.0].name)),
+                AbiType::Struct(_)
+                | AbiType::Enum(_)
+                | AbiType::Tuple(_)
+                | AbiType::Option(_)
+                | AbiType::Result { .. }
+                | AbiType::Callback { .. }
+                | AbiType::AsyncCompletion { .. } => {
+                    call_args.push(go_expr_to_c(module, &p.ty, &pname));
+                }
+                AbiType::Bool => call_args.push(go_expr_to_c(module, &p.ty, &pname)),
                 _ => call_args.push(format!("{}({pname})", go_c_type(&p.ty))),
             }
         }
@@ -270,20 +700,7 @@ pub fn emit_go_package(
             for k in &keep_alive {
                 let _ = writeln!(go, "    runtime.KeepAlive({k})");
             }
-            match &f.ret {
-                AbiType::Struct(id) => {
-                    let sn = &module.structs[id.0].name;
-                    let _ = writeln!(go, "    return *(*{sn})(unsafe.Pointer(&_ret))");
-                }
-                AbiType::Handle(id) => {
-                    let hn = &module.handles[id.0].name;
-                    let _ = writeln!(go, "    return new{hn}(_ret)");
-                }
-                AbiType::Bool => go.push_str("    return _ret != 0\n"),
-                other => {
-                    let _ = writeln!(go, "    return {}(_ret)", go_type(module, other));
-                }
-            }
+            let _ = writeln!(go, "    return {}", go_expr_from_c(module, &f.ret, "_ret"));
         }
         go.push_str("}\n\n");
     }
@@ -300,7 +717,14 @@ fn go_type(module: &ExportModule, ty: &AbiType) -> String {
         AbiType::I16 => "int16".to_owned(),
         AbiType::U16 => "uint16".to_owned(),
         AbiType::I32 => "int32".to_owned(),
-        AbiType::U32 | AbiType::Enum(_) => "uint32".to_owned(),
+        AbiType::U32 => "uint32".to_owned(),
+        AbiType::Enum(id) if module.enums[id.0].is_unit_only() => "int32".to_owned(),
+        AbiType::Enum(id) => module.enums[id.0].name.clone(),
+        AbiType::Tuple(_)
+        | AbiType::Option(_)
+        | AbiType::Result { .. }
+        | AbiType::Callback { .. }
+        | AbiType::AsyncCompletion { .. } => format!("Slime{}", module.mangle_type_name(ty)),
         AbiType::I64 => "int64".to_owned(),
         AbiType::U64 => "uint64".to_owned(),
         AbiType::Isize => "int".to_owned(),
@@ -308,6 +732,13 @@ fn go_type(module: &ExportModule, ty: &AbiType) -> String {
         AbiType::F32 => "float32".to_owned(),
         AbiType::F64 => "float64".to_owned(),
         AbiType::Str => "string".to_owned(),
+        AbiType::Vec2 => "C.SlimeVec2".to_owned(),
+        AbiType::Vec3 => "C.SlimeVec3".to_owned(),
+        AbiType::Vec4 => "C.SlimeVec4".to_owned(),
+        AbiType::Mat4 => "C.SlimeMat4".to_owned(),
+        AbiType::CallerBuffer => "C.SlimeCallerBuffer".to_owned(),
+        AbiType::OwnedBuffer => "C.SlimeOwnedBuffer".to_owned(),
+        AbiType::AbiError => "C.SlimeAbiError".to_owned(),
         AbiType::Slice { elem, .. } => format!("[]{}", go_type(module, elem)),
         AbiType::Struct(id) => module.structs[id.0].name.clone(),
         AbiType::Handle(id) => format!("*{}", module.handles[id.0].name),

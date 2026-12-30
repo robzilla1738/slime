@@ -374,6 +374,7 @@ pub fn function_content_hash(
             def.hash(&mut w);
             for fi in 0..def.fields.len() {
                 module.narrow_fields.get(&(*sid, fi)).hash(&mut w);
+                module.narrow_field_shapes.get(&(*sid, fi)).hash(&mut w);
             }
         }
         module.shared_structs.get(sid).hash(&mut w);
