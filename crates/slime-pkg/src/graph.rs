@@ -657,17 +657,13 @@ impl<'a> Pass<'a> {
         })?;
         let (manifest, warnings) =
             Manifest::parse_with_warnings(&manifest_source).map_err(|e| {
-                let code = if e.contains("requires Slime") {
-                    "E0215"
-                } else {
-                    "E0201"
-                };
-                let message = if code == "E0215" {
+                let language = e.contains("requires Slime");
+                let message = if language {
                     format!("{e} (dependency path: {})", chain.join(" -> "))
                 } else {
                     e
                 };
-                vec![Diagnostic::error(message).with_code(code)]
+                vec![Diagnostic::error(message).with_code("E0201")]
             })?;
         let meta = manifest.package.clone().ok_or_else(|| {
             vec![
@@ -1261,7 +1257,7 @@ impl<'a> Pass<'a> {
                         "override for `{alias}` requires `{req}`, but `{alias}` is {version} (dependency path: {})",
                         chain.join(" -> ")
                     ))
-                    .with_code("E0217"),
+                    .with_code("E0213"),
                 );
             }
         }
@@ -1654,7 +1650,7 @@ impl<'a> FeaturePlanner<'a> {
                     "package `{}` has no feature `{feature}` requested by {origin}",
                     self.package
                 ))
-                .with_code("E0216")
+                .with_code("E0213")
                 .with_help("declare it under `[features]` in slime.toml or remove the request"),
             );
         }
@@ -1688,7 +1684,7 @@ impl<'a> FeaturePlanner<'a> {
                                 "feature `{feature}` of package `{}` enables `{token}`, but `{dep_name}` is not an optional dependency for target `{}`",
                                 self.package, self.target_name()
                             ))
-                            .with_code("E0216"),
+                            .with_code("E0213"),
                         );
                     }
                 } else if let Some((dep, child)) = token.split_once('/') {
@@ -1707,7 +1703,7 @@ impl<'a> FeaturePlanner<'a> {
                                 "feature `{feature}` of package `{}` enables feature `{token}`, but dependency `{dep}` is not declared for target `{}`",
                                 self.package, self.target_name()
                             ))
-                            .with_code("E0216"),
+                            .with_code("E0213"),
                         );
                     }
                 } else {
@@ -1747,7 +1743,7 @@ impl<'a> FeaturePlanner<'a> {
                     self.package,
                     detail.join("; ")
                 ))
-                .with_code("E0216")
+                .with_code("E0213")
                 .with_help(format!(
                     "enable only one of `{a}` or `{b}` in the dependency or root feature selection"
                 )),

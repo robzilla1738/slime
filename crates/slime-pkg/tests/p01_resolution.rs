@@ -238,7 +238,7 @@ fn optional_dependencies_features_and_mutual_exclusion() {
         .expect_err("mutually exclusive features must fail before compiling");
     assert!(
         errs.iter().any(|d| {
-            d.code.as_ref().is_some_and(|c| c.0 == "E0216")
+            d.code.as_ref().is_some_and(|c| c.0 == "E0213")
                 && d.message.contains("fast")
                 && d.message.contains("slow")
         }),
@@ -287,7 +287,7 @@ fn overrides_redirect_transitively_and_report_conflicts() {
         .expect_err("override that breaks the edge requirement must fail");
     assert!(
         errs.iter().any(|d| {
-            d.code.as_ref().is_some_and(|c| c.0 == "E0217")
+            d.code.as_ref().is_some_and(|c| c.0 == "E0213")
                 && d.message.contains("override")
                 && d.message.contains("math")
         }),
@@ -607,7 +607,7 @@ fn incompatible_language_requirements_fail_before_compiling_with_path() {
     assert!(msg.contains("dep") && msg.contains("999.0.0"), "{msg}");
     assert!(msg.contains("app -> mid -> dep"), "dependency path missing: {msg}");
     assert!(
-        errs.iter().any(|d| d.code.as_ref().is_some_and(|c| c.0 == "E0215")),
+        errs.iter().any(|d| d.code.as_ref().is_some_and(|c| c.0 == "E0201")),
         "{errs:?}"
     );
     let _ = fs::remove_dir_all(&ws);

@@ -10,7 +10,7 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/slime-pkg-registry.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin"
 "$slime" build "$here" --backend native --release --no-strip -o "$work/bin" >/dev/null
-cp -R "$here/.fixture_registry" "$work/registry"
+tar -xzf "$here/fixture_registry.tar.gz" -C "$work"
 python3 - "$work/bin/package_registry" "$work" <<'PY'
 import json, os, shutil, signal, subprocess, sys, urllib.request
 binary, work = sys.argv[1:]

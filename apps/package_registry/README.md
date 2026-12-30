@@ -24,7 +24,7 @@ The first line printed is the bound loopback port. The registry directory can
 be removed after import: restart without `--registry` and the tables keep
 serving the signed log, index and content-addressed packages offline.
 
-`smoke.sh` exercises the full cycle against `.fixture_registry` (a signed fixture
+`smoke.sh` exercises the full cycle against `fixture_registry.tar.gz` (a signed fixture
 published with test-only seed keys `[7; 32]` and `[8; 32]`) and verifies byte-identical
 serving plus a tables-only restart:
 
