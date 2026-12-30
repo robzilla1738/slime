@@ -26,7 +26,18 @@ impl<'m> Vm<'m> {
         let first_temp = self.next_temp_id;
         self.push_frame(fid, args, None, BlockId(0), true, span)?;
         let result = self.run_until_depth(base_depth, caps, tracer);
-        if result.is_err() {
+        if let Err(ref err) = result {
+            if base_depth == 0 {
+                let (code, sp, msg) = match err {
+                    VmError::Trap {
+                        code,
+                        span,
+                        message,
+                    } => (*code, *span, message.clone()),
+                    VmError::Runtime(message) => (TrapCode::Panic, Span::synthetic(), message.clone()),
+                };
+                self.unwind_task_locks_with_poison(self.task_id, Some((code, sp, msg)));
+            }
             // Run `call_cleanup` entries on caller frames above `base_depth` LIFO,
             // preserving the original trap diagnostics and cumulative step budget.
             self.run_call_cleanups_down_to(base_depth, caps, tracer);

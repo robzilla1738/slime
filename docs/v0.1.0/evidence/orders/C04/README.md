@@ -50,6 +50,22 @@
 3. **`crates/slime-llvm/src/containment.rs`:** `<stdlib.h>` and `<string.h>` were included outside `#if !defined(SLIME_FREESTANDING)`. Moved inside the hosted guard so bare-metal targets depend only on `<stdint.h>` and `<stddef.h>`.
 4. **`crates/slime-tasks/src/containment/mod.rs`:** boxing `TaskFailureError` left `CleanupCallback` returning an unboxed 136-byte error (`clippy::result_large_err`). Boxed `CleanupCallback` return error as `Result<(), Box<TaskFailureError>>`.
 
+## Round 2 Fixes (Addressing All 7 Review Defects)
+
+1. **Atomic poison check on `Lock::poll_acquire_checked` (`crates/slime-tasks/src/sync.rs`):** extracted `poll_acquire_inner(task_id, reject_poisoned)` so poison checking and lock acquisition happen atomically under the same mutex guard (zero TOCTOU grants under `2,000`-iteration race test).
+2. **Nested cleanup unwinding & `realloc` error safety (`crates/slime-llvm/src/containment.rs`):** iteratively drains any cleanups and held locks registered inside a cleanup callback in strict LIFO order before freeing `cl` (`0` bytes leaked under ASan+LSan `detect_leaks=1`+UBSan and TSan); `realloc` failure traps loudly with OOM `7` instead of silently dropping destructors or locks.
+3. **`LockAcquire` + trap unwinding across VM, Cranelift JIT, and native LLVM:**
+   - **VM (`conc/intrinsics.rs`, `conc/scheduler.rs`, `calls/invoke.rs`, `containment.rs`):** tracks `LockAcquire` guards via `frame_depth == usize::MAX` (untouched by frame returns, removed by `LockRelease`), unwinds held locks on root `Vm::call` traps and scheduler traps, and poisons only real locks present in `vm.locks`.
+   - **Cranelift JIT (`runtime.rs`, `conc.rs`, `conc/locks.rs`, `conc/scope.rs`, `conc/tests.rs`, `session/calls.rs`, `session/mod.rs`, `containment.rs`):** tracks `held_locks` per `JitHostState`, unwinds them in LIFO poisoned order on every trap exit (`invoke_on_host`, `dispatch_host_args`, `call_raw_verified`, `TaskFiber`, `par_for_reduce`), and poisons only real locks via `JitSyncState::poison_lock` + `Lock::mark_poisoned` / `Lock::owner_task_id`.
+   - **LLVM native (`runtime/conc.rs`, `containment.rs`):** emits weak `@__slime_task_push_lock` / `@__slime_task_pop_lock` / `@__slime_task_current_meta` stubs (overridden by `driver.rs`'s strong C shim while keeping hand-linked tests like `t12b_concurrency_llvm` self-contained) and `@__slime_lock_release_cb`, wired into `LockAcquire`, `LockRelease`, and non-worker `LockWith` so compiled `LockAcquire` traps automatically poison offsets 16/24 and release the lock.
+4. **Honest source-line / header metadata:**
+   - `LockPoisonError` (`crates/slime-mir/src/containment/mod.rs`) keeps `source_line: 0` when unresolved and stores `source_span: Option<Span>` (formatted honestly as `file#<id>@<offset>` instead of pretending byte offsets are line numbers), plus `Vm::resolve_lock_poison`.
+   - Cranelift `LockPoisonInfo` stores `source_line: 0` with `file#<id> offset <start>` in `message` instead of raw byte offset `cap.span.start`.
+   - LLVM `LockWith` writes `__slime_task_current_meta(code)` (`(task_id << 32) | line`) at header offset `24` instead of the lock ticket ID.
+5. **Wasm `slime_host.mjs` `callIsolated` bounds & nested depth:** validates `lk.ptr` strictly fits in non-zero `1..=0xffffffff` (no `BigInt` truncation) and saves/restores entry `__slime_frame_depth` instead of zeroing it.
+6. **String-aware `.traps.json` lookup (`crates/slime-llvm/src/containment.rs`):** `slime_json_find_site_fields` skips braces inside quoted strings and decodes backslash escapes.
+7. **Freestanding `TrapSite` stubs (`crates/slime-llvm/src/containment.rs`):** `#else` (`SLIME_FREESTANDING`) emits `__slime_trap_site`, `__slime_set_trap_site_id`, `__slime_frame_push`, `__slime_frame_set_site`, and `__slime_frame_restore` when `uses_trap_site` is true.
+
 ## Controls
 
 - **Failing / preserved process-exit controls:**
@@ -76,12 +92,13 @@ cargo test --locked --offline -p slime-llvm --test c04_wasm_containment
 | Suite | Result | Duration | Notes |
 | --- | --- | --- | --- |
 | `slime-mir --lib containment` | `2 passed; 0 failed` | `0.00s` | `resolve_trap_location`, `main_exit_code`, `BareMetalTrapPolicy` |
-| `slime-tasks --test c04_containment` | `4 passed; 0 failed` | `0.02s` | 14 trap kinds × 1,000 tasks, double-trap cleanup, lock poisoning, nested scopes + LIFO multi-lock release |
-| `slime-vm --test c04_vm_containment` | `3 passed; 0 failed` | `0.04s` | 12 `TrapCode`s × 1,000 tasks, double-trap cleanup, `LockWith` poison + waiter wake, stack-limit kind |
-| `slime-cranelift --test c04_jit_containment` | `3 passed; 0 failed` | `0.09s` | 12 `TrapCode`s × 1,000 tasks, double-trap cleanup, alloc/free balance, `LockWith` poison + waiter error, stack-limit kind |
+| `slime-tasks --test c04_containment` | `5 passed; 0 failed` | `0.31s` | 14 trap kinds × 1,000 tasks, double-trap cleanup, lock poisoning, nested scopes + LIFO multi-lock release, 2,000-iter `poll_acquire_checked` race (`0` poisoned grants) |
+| `slime-vm --test c04_vm_containment` | `4 passed; 0 failed` | `0.05s` | 12 `TrapCode`s × 1,000 tasks, double-trap cleanup, `LockWith` poison + `resolve_lock_poison`, `LockAcquire` trap poison + waiter error, stack-limit kind |
+| `slime-cranelift --test c04_jit_containment` | `4 passed; 0 failed` | `0.14s` | 12 `TrapCode`s × 1,000 tasks, double-trap cleanup, alloc/free balance, `LockWith` poison (honest `file#` offset), `LockAcquire` trap poison + waiter error, stack-limit kind |
+| `slime-cranelift --lib` | `19 passed; 0 failed` | `0.07s` | Includes `conc::tests::lock_enforces_owner_and_clears_on_drop` |
 | `slime-llvm --lib containment` | `1 passed; 0 failed` | `0.00s` | Shim preserves `_Exit(100 + code)`, `slime_trap_site`, and `SLIME_FREESTANDING` `__builtin_trap()` |
-| `slime-llvm --test c04_native_containment` | `3 passed; 0 failed` | `1.85s` | 12 `TrapCode`s × 1,000 tasks w/ `.traps.json` lines + double-trap cleanup + lock-poison header; `main_oob` exit `103`; freestanding `-Wall -Wextra -Werror` + 4×250 MT **ASan+LSan(`detect_leaks=1`)+UBSan** + 4×250 MT **TSan** (`SAN_1000_OK:999:1`) |
-| `slime-llvm --test c04_wasm_containment` | `1 passed; 0 failed` | `0.75s` | Node `v24.22.1`: 12 `TrapCode`s × 1,000 tasks w/ `.traps.json` lines + double-trap cleanup + lock callback + `$__stack_pointer` exact restore + real `CheckedDiv`/0 (`code=2 line=163`) + real `CheckedAdd` overflow (`code=1 line=173`) + real `LockNew`/`LockAcquire` linear-memory poison via `BigInt` `ptr` (`hdr[2]=3`, waiter traps `code=5`) |
+| `slime-llvm --test c04_native_containment` | `4 passed; 0 failed` | `2.92s` | 12 `TrapCode`s × 1,000 tasks w/ `.traps.json` lines + double-trap cleanup + lock-poison header + brace/escape JSON check; `main_oob` exit `103`; freestanding `TrapCode` & `TrapSite` `-Wall -Wextra -Werror` + 4×250 MT **ASan+LSan(`detect_leaks=1`)+UBSan** & **TSan** w/ nested cleanup-pushes-cleanup & cleanup-pushes-lock (`0` leaks); real compiled `LockNew`/`LockAcquire`/`holder_trap`/`waiter_acq` |
+| `slime-llvm --test c04_wasm_containment` | `1 passed; 0 failed` | `0.48s` | Node `v24.22.1`: 12 `TrapCode`s × 1,000 tasks w/ `.traps.json` lines + double-trap cleanup + lock callback + `$__stack_pointer` exact restore + real `CheckedDiv`/0 (`code=2 line=163`) + real `CheckedAdd` overflow (`code=1 line=173`) + real `LockNew`/`LockAcquire` linear-memory poison via `BigInt` `ptr` (`hdr[2]=3`, waiter traps `code=5`) + invalid `0x100000020n` rejection + nested `__slime_frame_depth` restore (`7 -> 7`) |
 
 ### Regression Suites (Linux x86-64)
 
@@ -92,10 +109,10 @@ cargo test --locked --offline -p slime-cranelift --test t12b_concurrency_jit
 cargo test --locked --offline -p slime-llvm --test c03_review_llvm_adversarial --test t12b_concurrency_llvm --test b01_review_driver_adversarial --test c03_wasm_stack_units
 ```
 
-- `slime-tasks`: `s01_reference` **14/14** (`0.02s`), `s07_proof_first` **2/2** (`0.00s`), `tasks_suite` **10/10** (`1.51s`)
-- `slime-vm`: `s02_parked_waits` **16/16** (`0.01s`)
-- `slime-cranelift`: `t12b_concurrency_jit` **3/3** (`0.63s`)
-- `slime-llvm`: `b01_review_driver_adversarial` **3/3** (`0.25s`), `c03_review_llvm_adversarial` **5/5** (`4.27s`), `c03_wasm_stack_units` **3/3** (`0.67s`), `t12b_concurrency_llvm` **3/3** (`4.28s`)
+- `slime-tasks`: `s01_reference` **14/14** (`0.04s`), `s07_proof_first` **2/2** (`0.01s`), `tasks_suite` **10/10** (`3.23s`)
+- `slime-vm`: `s02_parked_waits` **16/16** (`0.02s`)
+- `slime-cranelift`: `t12b_concurrency_jit` **3/3** (`0.86s`)
+- `slime-llvm`: `b01_review_driver_adversarial` **3/3** (`0.21s`), `c03_review_llvm_adversarial` **5/5** (`5.86s`), `c03_wasm_stack_units` **3/3** (`1.14s`), `t12b_concurrency_llvm` **3/3** (`6.21s`)
 
 ### Static, Docs, Amalgamation & Contract Checks
 
@@ -106,7 +123,7 @@ python3 runtime/tools/amalgamate.py --check
 python3 runtime/contracts/check_contracts.py --trusted-only
 ```
 
-- Workspace `clippy --all-targets -- -D warnings`: **0 warnings** (`1m 10s`)
+- Workspace `clippy --all-targets -- -D warnings`: **0 warnings** (`55.97s`)
 - `tools/check_docs_codeblocks.sh`: `OK: verified 95 slime code blocks (check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0)`
 - `runtime/tools/amalgamate.py --check`: `runtime amalgamations fresh: 10 files`
 - `runtime/contracts/check_contracts.py --trusted-only`: `trusted contracts OK: slime-rt-c (4151 / 8000 lines), inventory & witnesses verified, generated wrappers fresh`
@@ -124,4 +141,3 @@ python3 runtime/contracts/check_contracts.py --trusted-only
 2. **Automatic `@__slime_depth` / `@__slime_stack_bytes` reset hooks:** `native_containment_shim_c` provides `save_fn` / `restore_fn` hooks for caller-supplied limit save/restore, and `TrapSite` mode automatically restores `slime_frame_depth` via `slime_frame_push(0)` / `slime_frame_restore`. Exporting internal LLVM `@__slime_depth` and `@__slime_stack_bytes` globals for automatic zero-caller-wiring reset was left out to avoid conflicting with active `limits/mod.rs` work.
 3. **Native LLVM `Lock` poison trap code:** `emit_lock_acquire` and `emit_wasm_lock_acquire` report `TrapCode::Panic (5)` on a poisoned lock while storing the original faulting trap code and `(task_id << 32) | line` in lock header offsets `16` and `24` (the wire `TrapCode` enum was kept unchanged).
 4. **Cross-OS & scorecard campaigns:** macOS ARM64/x86-64, Windows x86-64, Linux ARM64 verification, and full `A01`/`A05`/`A22` endurance/hardware soak campaigns (`7,200 s`, `100,000` nested groups, `200,000` channel items) are separate from this unit/integration containment proof.
-5. **JSON detail escaping in `slime_json_find_site_fields`:** the minimal C parser stops at the first `"` character when extracting `"file"` or `"detail"` from `.traps.json` (escaped quotes inside expressions would truncate the detail string).

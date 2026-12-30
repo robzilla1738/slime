@@ -135,9 +135,74 @@ static void slime_copy_cstr(char *dst, size_t cap, const char *src) {
     dst[n] = '\0';
 }
 
-/* Minimal JSON lookup used only inside contained trap paths to extract
- * file/line/col/detail from the active .traps.json text without mutating
- * slime_rt.c. */
+/* String-aware JSON object field lookup used inside contained trap paths to
+ * extract file/line/col/detail from the active .traps.json text without
+ * mutating slime_rt.c. Properly skips braces inside quoted strings and
+ * decodes backslash escapes. */
+static const char *slime_json_skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return p;
+}
+
+static const char *slime_json_skip_str(const char *p) {
+    if (*p != '"') return p;
+    p++;
+    while (*p) {
+        if (*p == '\\' && p[1] != '\0') { p += 2; continue; }
+        if (*p == '"') return p + 1;
+        p++;
+    }
+    return p;
+}
+
+static const char *slime_json_read_str(const char *p, char *dst, size_t cap) {
+    if (*p != '"') return p;
+    p++;
+    size_t i = 0;
+    while (*p) {
+        if (*p == '\\' && p[1] != '\0') {
+            p++;
+            char ch = *p;
+            if (ch == 'n') ch = '\n';
+            else if (ch == 'r') ch = '\r';
+            else if (ch == 't') ch = '\t';
+            if (cap && i + 1 < cap) dst[i++] = ch;
+            p++;
+            continue;
+        }
+        if (*p == '"') {
+            if (cap) dst[i] = '\0';
+            return p + 1;
+        }
+        if (cap && i + 1 < cap) dst[i++] = *p;
+        p++;
+    }
+    if (cap) dst[i] = '\0';
+    return p;
+}
+
+static const char *slime_json_skip_val(const char *p) {
+    p = slime_json_skip_ws(p);
+    if (*p == '"') return slime_json_skip_str(p);
+    if (*p == '{' || *p == '[') {
+        int depth = 0;
+        while (*p) {
+            if (*p == '"') { p = slime_json_skip_str(p); continue; }
+            if (*p == '{' || *p == '[') depth++;
+            else if (*p == '}' || *p == ']') {
+                depth--;
+                p++;
+                if (depth == 0) return p;
+                continue;
+            }
+            p++;
+        }
+        return p;
+    }
+    while (*p && *p != ',' && *p != '}' && *p != ']') p++;
+    return p;
+}
+
 static int slime_json_find_site_fields(
     const char *json,
     uint32_t target_id,
@@ -149,33 +214,60 @@ static int slime_json_find_site_fields(
     size_t detail_cap
 ) {
     if (!json) return 0;
-    char needle[32];
-    (void)snprintf(needle, sizeof(needle), "\"id\":%u,", (unsigned)target_id);
-    const char *p = strstr(json, "\"sites\":[");
+    const char *p = strstr(json, "\"sites\"");
     if (!p) return 0;
-    p = strstr(p, needle);
+    p = strchr(p, '[');
     if (!p) return 0;
-    const char *end = strchr(p, '}');
-    if (!end) return 0;
-    const char *fp = strstr(p, "\"file\":\"");
-    if (fp && fp < end) {
-        fp += 8;
-        size_t i = 0;
-        while (fp < end && *fp != '"' && i + 1 < file_cap) out_file[i++] = *fp++;
-        out_file[i] = '\0';
+    p++;
+    while (*p) {
+        p = slime_json_skip_ws(p);
+        if (*p == ']' || *p == '\0') break;
+        if (*p != '{') { p++; continue; }
+        p++;
+        int found_id = 0;
+        uint32_t id_val = 0;
+        char fbuf[256];
+        char dbuf[256];
+        uint32_t lval = 0, cval = 0;
+        fbuf[0] = '\0';
+        dbuf[0] = '\0';
+        while (*p) {
+            p = slime_json_skip_ws(p);
+            if (*p == '}') { p++; break; }
+            if (*p == ',') { p++; continue; }
+            if (*p != '"') { p = slime_json_skip_val(p); continue; }
+            char key[64];
+            p = slime_json_read_str(p, key, sizeof(key));
+            p = slime_json_skip_ws(p);
+            if (*p == ':') p++;
+            p = slime_json_skip_ws(p);
+            if (strcmp(key, "id") == 0) {
+                id_val = (uint32_t)strtoul(p, NULL, 10);
+                found_id = 1;
+                p = slime_json_skip_val(p);
+            } else if (strcmp(key, "file") == 0 && *p == '"') {
+                p = slime_json_read_str(p, fbuf, sizeof(fbuf));
+            } else if (strcmp(key, "detail") == 0 && *p == '"') {
+                p = slime_json_read_str(p, dbuf, sizeof(dbuf));
+            } else if (strcmp(key, "line") == 0) {
+                lval = (uint32_t)strtoul(p, NULL, 10);
+                p = slime_json_skip_val(p);
+            } else if (strcmp(key, "col") == 0) {
+                cval = (uint32_t)strtoul(p, NULL, 10);
+                p = slime_json_skip_val(p);
+            } else {
+                p = slime_json_skip_val(p);
+            }
+        }
+        if (found_id && id_val == target_id) {
+            slime_copy_cstr(out_file, file_cap, fbuf);
+            slime_copy_cstr(out_detail, detail_cap, dbuf);
+            *out_line = lval;
+            *out_col = cval;
+            return 1;
+        }
     }
-    const char *lp = strstr(p, "\"line\":");
-    if (lp && lp < end) *out_line = (uint32_t)strtoul(lp + 7, NULL, 10);
-    const char *cp = strstr(p, "\"col\":");
-    if (cp && cp < end) *out_col = (uint32_t)strtoul(cp + 6, NULL, 10);
-    const char *dp = strstr(p, "\"detail\":\"");
-    if (dp && dp < end) {
-        dp += 10;
-        size_t i = 0;
-        while (dp < end && *dp != '"' && i + 1 < detail_cap) out_detail[i++] = *dp++;
-        out_detail[i] = '\0';
-    }
-    return 1;
+    return 0;
 }
 
 static SLIME_SHIM_TLS const char *g_slime_task_traps_json = NULL;
@@ -184,13 +276,29 @@ void __slime_task_set_traps_json(const char *json) {
     g_slime_task_traps_json = json;
 }
 
+static void slime_landing_capture_and_jump(
+    int32_t code,
+    uint32_t site_id,
+    uint64_t v0,
+    uint64_t v1
+);
+
+uint64_t __slime_task_current_meta(int32_t code) {
+    (void)code;
+    SlimeTaskLanding *l = g_slime_landing;
+    if (!l) return 0;
+    return (l->task_id << 32) | (uint64_t)l->line;
+}
+
 void __slime_task_push_cleanup(slime_cleanup_fn fn, void *ctx) {
     SlimeTaskLanding *l = g_slime_landing;
     if (!l || !fn) return;
     if (l->cleanups_len == l->cleanups_cap) {
         size_t nc = l->cleanups_cap ? l->cleanups_cap * 2 : 8;
         SlimeCleanupNode *grown = (SlimeCleanupNode *)realloc(l->cleanups, nc * sizeof(*grown));
-        if (!grown) return;
+        if (!grown) {
+            slime_landing_capture_and_jump(7, 0xffffffffu, (uint64_t)nc, 0);
+        }
         l->cleanups = grown;
         l->cleanups_cap = nc;
     }
@@ -211,7 +319,9 @@ void __slime_task_push_lock(void *lock_blk, uint64_t tid, slime_lock_release_fn 
     if (l->locks_len == l->locks_cap) {
         size_t nc = l->locks_cap ? l->locks_cap * 2 : 4;
         SlimeLockNode *grown = (SlimeLockNode *)realloc(l->locks, nc * sizeof(*grown));
-        if (!grown) return;
+        if (!grown) {
+            slime_landing_capture_and_jump(7, 0xffffffffu, (uint64_t)nc, 0);
+        }
         l->locks = grown;
         l->locks_cap = nc;
     }
@@ -350,7 +460,14 @@ int __slime_task_run_isolated(
     l->cleanups_len = 0;
     l->cleanups_cap = 0;
 
-    for (size_t i = cleanups_len; i > 0; i--) {
+    /* Run cleanups in LIFO order, iteratively unwinding any nested cleanups
+     * and held locks pushed during a cleanup callback (zero leaks, zero
+     * skipped destructors). */
+    size_t stack_cap = cleanups_len;
+    SlimeCleanupNode *pending = cleanups;
+    size_t pending_len = cleanups_len;
+    while (pending_len > 0) {
+        SlimeCleanupNode node = pending[--pending_len];
         cleanup_ran++;
         SlimeTaskLanding *cl = (SlimeTaskLanding *)calloc(1, sizeof(SlimeTaskLanding));
         if (!cl) break;
@@ -363,7 +480,7 @@ int __slime_task_run_isolated(
         if (save_fn) save_fn(&cl->saved_depth, &cl->saved_stack);
         g_slime_landing = cl;
         if (setjmp(cl->env) == 0) {
-            cleanups[i - 1].fn(cleanups[i - 1].ctx);
+            node.fn(node.ctx);
         }
 "#,
     );
@@ -375,10 +492,46 @@ int __slime_task_run_isolated(
         if (cl->limit_restore) {
             cl->limit_restore(cl->saved_depth, cl->saved_stack);
         }
+        /* Move any cleanups pushed during this cleanup onto pending so they
+         * run next in strict LIFO order before freeing `cl`. */
+        if (cl->cleanups_len > 0) {
+            size_t need = pending_len + cl->cleanups_len;
+            int fit = (need <= stack_cap);
+            if (!fit) {
+                size_t nc = stack_cap ? stack_cap * 2 : 8;
+                while (nc < need) nc *= 2;
+                SlimeCleanupNode *grown = (SlimeCleanupNode *)realloc(pending, nc * sizeof(*grown));
+                if (grown) {
+                    pending = grown;
+                    stack_cap = nc;
+                    fit = 1;
+                } else {
+                    if (cleanup_trap_code == 0) {
+                        cleanup_trap_code = 7;
+                        cleanup_trap_line = 0;
+                        cleanup_remaining_ran = (uint32_t)pending_len;
+                    }
+                    if (!primary_trapped) {
+                        primary_trapped = 1;
+                        primary_code = 7;
+                        slime_copy_cstr(primary_detail, sizeof(primary_detail), "out of memory");
+                    }
+                }
+            }
+            if (fit) {
+                for (size_t k = 0; k < cl->cleanups_len; k++) {
+                    pending[pending_len++] = cl->cleanups[k];
+                }
+            }
+            free(cl->cleanups);
+            cl->cleanups = NULL;
+            cl->cleanups_len = 0;
+            cl->cleanups_cap = 0;
+        }
         if (cl->trapped && cleanup_trap_code == 0) {
             cleanup_trap_code = cl->code;
             cleanup_trap_line = cl->line;
-            cleanup_remaining_ran = (uint32_t)(i - 1);
+            cleanup_remaining_ran = (uint32_t)pending_len;
             if (!primary_trapped) {
                 primary_trapped = 1;
                 primary_code = cl->code;
@@ -391,10 +544,30 @@ int __slime_task_run_isolated(
                 slime_copy_cstr(primary_detail, sizeof(primary_detail), cl->detail);
             }
         }
+        /* Drain and free any locks acquired inside this cleanup callback. */
+        if (cl->locks_len > 0) {
+            for (size_t k = cl->locks_len; k > 0; k--) {
+                SlimeLockNode lnode = cl->locks[k - 1];
+                if (primary_trapped || cl->trapped) {
+                    uint64_t *hdr = (uint64_t *)lnode.lock_blk;
+                    int32_t pcode = primary_trapped ? primary_code : cl->code;
+                    uint32_t pline = primary_trapped ? primary_line : cl->line;
+                    hdr[2] = (uint64_t)(uint32_t)(pcode > 0 ? pcode : 5);
+                    hdr[3] = (task_id << 32) | (uint64_t)pline;
+                }
+                if (lnode.release_fn) {
+                    lnode.release_fn(lnode.lock_blk, lnode.tid);
+                }
+            }
+            free(cl->locks);
+            cl->locks = NULL;
+            cl->locks_len = 0;
+            cl->locks_cap = 0;
+        }
         g_slime_landing = l;
         free(cl);
     }
-    free(cleanups);
+    free(pending);
 
     uint32_t poisoned = 0;
     for (size_t i = l->locks_len; i > 0; i--) {
@@ -477,9 +650,22 @@ void __slime_trap(int32_t code) {
     for (;;) {}
 #endif
 }
-#endif
 "#,
     );
+    if uses_trap_site {
+        out.push_str(
+            r#"void __slime_trap_site(int32_t code, uint32_t site_id, uint64_t v0, uint64_t v1) {
+    (void)site_id; (void)v0; (void)v1;
+    __slime_trap(code);
+}
+void __slime_set_trap_site_id(uint32_t site_id) { (void)site_id; }
+uint32_t __slime_frame_push(uint32_t func_id) { (void)func_id; return 0; }
+void __slime_frame_set_site(uint32_t depth, uint32_t site_id) { (void)depth; (void)site_id; }
+void __slime_frame_restore(uint32_t depth) { (void)depth; }
+"#,
+        );
+    }
+    out.push_str("#endif\n");
     out
 }
 

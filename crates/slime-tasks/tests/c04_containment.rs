@@ -317,3 +317,34 @@ fn thousand_tasks_nested_scopes_and_multiple_locks_release_lifo_poisoned() {
     assert!(lock_a.is_poisoned().is_some());
     assert!(lock_b.is_poisoned().is_some());
 }
+
+#[test]
+fn poll_acquire_checked_never_grants_poisoned_lock_under_contention() {
+    let mut granted_after_poison = 0usize;
+    for iter in 0..2000usize {
+        let lock = Lock::new(iter as u64, "race", None, None, None);
+        assert!(lock.poll_acquire_checked(TaskId(1)).expect("initial acquire"));
+        let l_rel = Arc::clone(&lock);
+        let l_wait = Arc::clone(&lock);
+        let h_rel = std::thread::spawn(move || {
+            let _ = l_rel.release_poisoned(
+                TaskId(1),
+                slime_tasks::LockPoisonInfo {
+                    lock_id: l_rel.id().0,
+                    poisoned_by_task: TaskId(1),
+                    trap_code: 3,
+                    source_file: "race.slime".into(),
+                    source_line: 17,
+                    message: "boom".into(),
+                },
+            );
+        });
+        let h_wait = std::thread::spawn(move || l_wait.poll_acquire_checked(TaskId(2)));
+        h_rel.join().expect("rel");
+        let res = h_wait.join().expect("wait");
+        if matches!(res, Ok(true)) && lock.is_poisoned().is_some() {
+            granted_after_poison += 1;
+        }
+    }
+    assert_eq!(granted_after_poison, 0);
+}

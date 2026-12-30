@@ -349,7 +349,7 @@ pub struct LiveSession {
     session_id: u64,
     options: JitOptions,
     isa: OwnedTargetIsa,
-    host: JitHostState,
+    pub(crate) host: JitHostState,
     /// Active immutable dispatch epoch; cloned on entry to every call.
     epoch: Arc<CodeEpoch>,
     /// Shared content-addressed cache of finalized code bundles (only enabled
@@ -748,6 +748,8 @@ impl LiveSession {
         }
         if status != 0 {
             let code = TrapCode::from_u32(status).unwrap_or(TrapCode::Panic);
+            self.host
+                .unwind_held_locks_with_poison(code, trap_capture.span, code.as_str());
             return Err(finalize_jit_trap(&mut self.host, &epoch.inner.module, code, trap_capture));
         }
         if let Err(code) = flush_res {
@@ -1733,6 +1735,7 @@ fn invoke_on_host(
     if status != 0 {
         host.release_tables(&arg_table_ids);
         let code = TrapCode::from_u32(status).unwrap_or(TrapCode::Panic);
+        host.unwind_held_locks_with_poison(code, trap_capture.span, code.as_str());
         return Err(finalize_jit_trap(host, &module, code, trap_capture));
     }
     if let Err(code) = flush_res {

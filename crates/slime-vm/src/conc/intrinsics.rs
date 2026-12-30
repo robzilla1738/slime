@@ -393,6 +393,14 @@ impl<'m> Vm<'m> {
                     let lk = self.locks.get_mut(&h).expect("lock");
                     lk.locked = true;
                     lk.owner = Some(self.task_id);
+                    self.push_lock_guard(crate::conc::parked::LockWithGuard::new(
+                        h,
+                        u64::MAX,
+                        usize::MAX,
+                        None,
+                        slime_mir::BlockId(0),
+                        span,
+                    ));
                     return Ok(Ok(Value::Unit));
                 }
                 Ok(Err(ParkRequest::LockAcquire {
@@ -408,6 +416,7 @@ impl<'m> Vm<'m> {
                 if !self.locks.contains_key(&h) {
                     return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Lock dropped", span));
                 }
+                self.pop_lock_acquire_guard(h);
                 self.release_lock_id(h);
                 Ok(Ok(Value::Unit))
             }

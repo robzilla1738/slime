@@ -126,7 +126,7 @@ fn thousand_jit_tasks_isolate_every_trap_code_with_source_line_and_cleanup_trap(
                     func_id: trap_fn,
                     args: Vec::new(),
                     cleanups: vec![(cleanup_ok, Vec::new()), (cleanup_trap, Vec::new())],
-                    lock_ids: vec![77],
+                    lock_ids: Vec::new(),
                 });
             } else {
                 tasks.push(JitIsolatedTask {
@@ -144,7 +144,7 @@ fn thousand_jit_tasks_isolate_every_trap_code_with_source_line_and_cleanup_trap(
         assert_eq!(report.faulted_tasks, 1);
         assert_eq!(report.cleanups_ran, 2);
         assert_eq!(report.cleanup_traps, 1);
-        assert_eq!(report.poisoned_locks, 1);
+        assert_eq!(report.poisoned_locks, 0);
         for (i, out) in outcomes.iter().enumerate() {
             if i == fault_idx {
                 let JitTaskOutcome::Failed(err) = out else {
@@ -154,7 +154,7 @@ fn thousand_jit_tasks_isolate_every_trap_code_with_source_line_and_cleanup_trap(
                 assert_eq!(err.source_file, "jit_worker.slime");
                 assert_eq!(err.source_line, line);
                 assert_eq!(err.cleanup_ran, 2);
-                assert_eq!(err.poisoned_locks, vec![77]);
+                assert!(err.poisoned_locks.is_empty());
                 let ct = err.cleanup_trap.as_ref().expect("cleanup trap");
                 assert_eq!(ct.code, TrapCode::AssertFailed);
                 assert_eq!(ct.source_line, 209);
@@ -208,6 +208,50 @@ fn jit_lock_with_trap_poisons_lock_and_next_waiter_fails_typed() {
     let err = session
         .call(lk_with, vec![Value::U64(handle), Value::U64(0)], &mut caps)
         .expect_err("callback traps");
+    assert!(matches!(err, slime_cranelift::CraneliftError::Trap { code: TrapCode::OutOfBounds, .. }));
+    let waiter_err = session
+        .call(lk_acq, vec![Value::U64(handle)], &mut caps)
+        .expect_err("waiter must observe poison error");
+    assert!(waiter_err.to_string().contains("poisoned"), "got {waiter_err}");
+    assert!(waiter_err.to_string().contains("file#"), "missing honest offset location: {waiter_err}");
+    session.call(lk_drop, vec![Value::U64(handle)], &mut caps).expect("drop");
+    assert_eq!(session.alloc_count(), session.free_count());
+}
+
+#[test]
+fn jit_lock_acquire_trap_poisons_lock_and_next_waiter_fails_typed() {
+    let mut m = Module::new("c04_jit_lock_acq");
+    let lk_new_i = add_intr(&mut m, "lk_new_i", &[("v", Type::U64)], Type::U64, MirIntrinsic::LockNew { elem_ty: Type::U64 });
+    let lk_acq_i = add_intr(&mut m, "lk_acq_i", &[("h", Type::U64)], Type::Unit, MirIntrinsic::LockAcquire);
+    let lk_drop_i = add_intr(&mut m, "lk_drop_i", &[("h", Type::U64)], Type::Unit, MirIntrinsic::LockDrop);
+
+    let lk_new = wrap_call(&mut m, "lk_new", lk_new_i, &[("v", Type::U64)], Type::U64);
+    let lk_acq = wrap_call(&mut m, "lk_acq", lk_acq_i, &[("h", Type::U64)], Type::Unit);
+    let lk_drop = wrap_call(&mut m, "lk_drop", lk_drop_i, &[("h", Type::U64)], Type::Unit);
+
+    let holder = make_fn(&mut m, "holder_trap", &[("h", Type::U64)], Type::Unit);
+    let b0 = m.functions[holder.index()].add_block();
+    let b1 = m.functions[holder.index()].add_block();
+    m.functions[holder.index()].block_mut(b0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(lk_acq_i),
+        args: vec![Operand::Copy(Place::local(LocalId(0)))],
+        dst: None,
+        next: b1,
+        span: sp(1, 10),
+    });
+    m.functions[holder.index()].block_mut(b1).set_term(Terminator::Trap {
+        code: TrapCode::OutOfBounds,
+        span: sp(1, 99),
+    });
+
+    let mut session = LiveSession::new(m, JitOptions::default()).expect("jit session");
+    let mut caps = NullCapabilities;
+    let Value::U64(handle) = session.call(lk_new, vec![Value::U64(9)], &mut caps).expect("lk_new") else {
+        panic!("expected lock handle");
+    };
+    let err = session
+        .call(holder, vec![Value::U64(handle)], &mut caps)
+        .expect_err("holder traps");
     assert!(matches!(err, slime_cranelift::CraneliftError::Trap { code: TrapCode::OutOfBounds, .. }));
     let waiter_err = session
         .call(lk_acq, vec![Value::U64(handle)], &mut caps)

@@ -285,6 +285,25 @@ const acqAfter = host.callIsolated("w_lock_acq", [lkPtr], {{ taskId: 2004 }});
 if (acqAfter.ok || acqAfter.error.code !== 5) {{
   throw new Error(`expected poisoned LockAcquire trap code 5: ${{JSON.stringify(acqAfter)}}`);
 }}
+// Invalid 64-bit ptr must NOT truncate to u32 and corrupt linear memory.
+const sentinelOff = 0x30;
+const savedSentinel = dv.getBigUint64(sentinelOff, true);
+dv.setBigUint64(sentinelOff, 0x1122334455667788n, true);
+host.callIsolated("w_oob", [], {{ taskId: 2005, heldLocks: [{{ id: 88, ptr: 0x100000020n }}] }});
+if (dv.getBigUint64(sentinelOff, true) !== 0x1122334455667788n) {{
+  throw new Error("64-bit invalid ptr truncated and corrupted linear memory");
+}}
+dv.setBigUint64(sentinelOff, savedSentinel, true);
+// Nested callIsolated must restore outer __slime_frame_depth instead of zeroing it.
+const depthGlobal = host.exports.__slime_frame_depth;
+if (depthGlobal instanceof WebAssembly.Global) {{
+  dv.setUint32(depthGlobal.value >>> 0, 7, true);
+  host.callIsolated("w_oob", [], {{ taskId: 2006 }});
+  if (dv.getUint32(depthGlobal.value >>> 0, true) !== 7) {{
+    throw new Error(`nested frame depth clobbered: ${{dv.getUint32(depthGlobal.value >>> 0, true)}}`);
+  }}
+  dv.setUint32(depthGlobal.value >>> 0, 0, true);
+}}
 const spAfter = host.exports.__stack_pointer ? host.exports.__stack_pointer.value : null;
 if (spBefore !== spAfter) throw new Error(`stack pointer leaked: ${{spBefore}} -> ${{spAfter}}`);
 console.log("WASM_1000_OK:12");

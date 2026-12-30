@@ -140,6 +140,7 @@ pub struct LockPoisonError {
     pub trap_code: TrapCode,
     pub source_file: String,
     pub source_line: u32,
+    pub source_span: Option<crate::span::Span>,
     pub message: String,
 }
 
@@ -152,6 +153,8 @@ impl fmt::Display for LockPoisonError {
         )?;
         if !self.source_file.is_empty() && self.source_line > 0 {
             write!(f, " at {}:{}", self.source_file, self.source_line)?;
+        } else if let Some(sp) = self.source_span {
+            write!(f, " at file#{}@{}", sp.file, sp.start)?;
         }
         if !self.message.is_empty() {
             write!(f, ": {}", self.message)?;
@@ -215,6 +218,7 @@ impl TaskFailureError {
             trap_code: self.trap_code,
             source_file: self.source_file.clone(),
             source_line: self.source_line,
+            source_span: None,
             message: self.message.clone(),
         }
     }

@@ -334,6 +334,7 @@ pub(crate) struct JitSyncState {
     locks: Mutex<HashMap<u64, LockEntry>>,
     scopes: Mutex<HashMap<u64, Arc<ScopeRuntime>>>,
     task_waits: Mutex<HashMap<TaskId, Arc<TaskWaitSlot>>>,
+    pub(crate) poisoned_lock_spans: Mutex<HashMap<u64, slime_mir::Span>>,
     pub(crate) next_shared_id: AtomicU64,
     pub(crate) shared_cells: Mutex<HashMap<u64, SharedCell>>,
 }
@@ -352,6 +353,7 @@ impl JitSyncState {
             locks: Mutex::new(HashMap::new()),
             scopes: Mutex::new(HashMap::new()),
             task_waits: Mutex::new(HashMap::new()),
+            poisoned_lock_spans: Mutex::new(HashMap::new()),
             next_shared_id: AtomicU64::new(1),
             shared_cells: Mutex::new(HashMap::new()),
         }
@@ -359,6 +361,18 @@ impl JitSyncState {
 
     fn alloc_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn poison_lock(&self, handle: u64, info: slime_tasks::LockPoisonInfo) -> bool {
+        let Ok((lock, _)) = self.lock_entry(handle) else {
+            return false;
+        };
+        if let Some(owner) = lock.owner_task_id() {
+            let _ = lock.release_poisoned(owner, info);
+        } else {
+            lock.mark_poisoned(info);
+        }
+        true
     }
 
     fn pool(&self) -> &TaskPool {
@@ -452,7 +466,10 @@ impl JitHostState {
             }
             let seen = if on_fiber { 0 } else { notify.gen() };
             match lock.poll_acquire_checked(task) {
-                Ok(true) => return Ok((lock, task)),
+                Ok(true) => {
+                    self.held_locks.push((handle, task));
+                    return Ok((lock, task));
+                }
                 Ok(false) => {}
                 Err(slime_tasks::TaskError::LockPoisoned(info)) => {
                     self.record_rt_trap_ops(
@@ -473,8 +490,42 @@ impl JitHostState {
         }
     }
 
-    fn lock_release(&self, handle: u64) -> Result<(), TrapCode> {
+    fn pop_held_lock(&mut self, handle: u64) {
+        if let Some(pos) = self.held_locks.iter().rposition(|&(h, _)| h == handle) {
+            let _ = self.held_locks.remove(pos);
+        }
+    }
+
+    pub(crate) fn unwind_held_locks_with_poison(
+        &mut self,
+        code: TrapCode,
+        span: slime_mir::Span,
+        detail: &str,
+    ) {
+        let held = std::mem::take(&mut self.held_locks);
+        for (handle, task) in held.into_iter().rev() {
+            if let Ok((lock, _)) = self.sync.lock_entry(handle) {
+                self.sync
+                    .poisoned_lock_spans
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(handle, span);
+                let info = slime_tasks::LockPoisonInfo {
+                    lock_id: lock.id().0,
+                    poisoned_by_task: task,
+                    trap_code: code as u32,
+                    source_file: String::new(),
+                    source_line: 0,
+                    message: format!("{detail} (at file#{} offset {})", span.file, span.start),
+                };
+                let _ = lock.release_poisoned(task, info);
+            }
+        }
+    }
+
+    fn lock_release(&mut self, handle: u64) -> Result<(), TrapCode> {
         let (lock, _) = self.sync.lock_entry(handle)?;
+        self.pop_held_lock(handle);
         lock.release(self.task_id()).map_err(|_| TrapCode::Panic)
     }
 

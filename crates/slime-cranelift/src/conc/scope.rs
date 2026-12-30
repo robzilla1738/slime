@@ -580,6 +580,14 @@ pub(crate) extern "C" fn rt_task_spawn(
                             );
                             child_f.result.lock().unwrap_or_else(|e| e.into_inner()).add(&host);
                             let rc = if st != 0 { st as i32 } else { i32::from_ne_bytes(ret) };
+                            if st != 0 {
+                                let code = TrapCode::from_u32(st).unwrap_or(TrapCode::Panic);
+                                host.unwind_held_locks_with_poison(
+                                    code,
+                                    slime_mir::Span::synthetic(),
+                                    code.as_str(),
+                                );
+                            }
                             if rc != 0 {
                                 let _ = fail_f.compare_exchange(
                                     0,
@@ -756,6 +764,8 @@ pub(crate) extern "C" fn rt_par_for_reduce(
                 &mut dummy,
             );
             if st != 0 {
+                let code = TrapCode::from_u32(st).unwrap_or(TrapCode::Panic);
+                child.unwind_held_locks_with_poison(code, slime_mir::Span::synthetic(), code.as_str());
                 let _ = trapped.compare_exchange(0, u64::from(st), Ordering::AcqRel, Ordering::Acquire);
             }
             acc
@@ -779,6 +789,8 @@ pub(crate) extern "C" fn rt_par_for_reduce(
                 &mut dummy,
             );
             if st != 0 {
+                let code = TrapCode::from_u32(st).unwrap_or(TrapCode::Panic);
+                child.unwind_held_locks_with_poison(code, slime_mir::Span::synthetic(), code.as_str());
                 let _ = trapped.compare_exchange(0, u64::from(st), Ordering::AcqRel, Ordering::Acquire);
             }
             out

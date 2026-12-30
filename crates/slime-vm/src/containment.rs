@@ -113,8 +113,9 @@ pub fn run_isolated_tasks(
         if let Some(mut err) = primary {
             err.cleanup_ran = cleanup_ran;
             err.cleanup_trap = first_cleanup_trap;
-            if !spec.lock_ids.is_empty() {
-                for &lid in spec.lock_ids.iter().rev() {
+            for &lid in spec.lock_ids.iter().rev() {
+                if vm.locks.contains_key(&lid) {
+                    vm.poison_lock(lid, err.poison_error(lid));
                     err.poisoned_locks.push(lid);
                     report.poisoned_locks += 1;
                 }
@@ -134,6 +135,33 @@ impl<'m> Vm<'m> {
     /// Return poison metadata recorded when a faulting task unwound `lock_id`.
     pub fn lock_poison_info(&self, lock_id: u64) -> Option<&LockPoisonError> {
         self.poisoned_locks.get(&lock_id)
+    }
+
+    /// Resolve a lock's poison record through a caller-supplied `SourceMap` resolver.
+    pub fn resolve_lock_poison(
+        &self,
+        lock_id: u64,
+        resolve_span: impl Fn(Span) -> (String, u32, u32),
+    ) -> Option<LockPoisonError> {
+        let mut info = self.poisoned_locks.get(&lock_id)?.clone();
+        if info.source_line == 0 {
+            if let Some(sp) = info.source_span {
+                let (file, line, _) = resolve_span(sp);
+                info.source_file = file;
+                info.source_line = line;
+            }
+        }
+        Some(info)
+    }
+
+    /// Mark an existing lock poisoned and release ownership.
+    pub fn poison_lock(&mut self, lock_id: u64, err: LockPoisonError) {
+        if let Some(lk) = self.locks.get_mut(&lock_id) {
+            lk.locked = false;
+            lk.owner = None;
+            lk.waiters.clear();
+        }
+        self.poisoned_locks.insert(lock_id, err);
     }
 
     /// Clear poison metadata on `lock_id` and return the prior record, if any.

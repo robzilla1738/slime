@@ -103,6 +103,22 @@ declare i32 @slime_chan_recv_wait_blocking(ptr, i64, ptr)
 declare i32 @slime_chan_send_wait_blocking(ptr, ptr, i64, ptr)
 declare void @slime_chan_close(ptr, i64)
 declare ptr @slime_lock_create(ptr, ptr)
+define weak void @__slime_task_push_lock(ptr %blk, i64 %tid, ptr %rel) nounwind {
+  ret void
+}
+define weak void @__slime_task_pop_lock(ptr %blk) nounwind {
+  ret void
+}
+define weak i64 @__slime_task_current_meta(i32 %code) nounwind {
+  ret i64 0
+}
+define internal void @__slime_lock_release_cb(ptr %blk, i64 %tid) nounwind {
+  %lk = load ptr, ptr %blk, align 8
+  %tp = getelementptr i8, ptr %blk, i64 8
+  store i64 0, ptr %tp, align 8
+  call i1 @slime_lock_release(ptr %lk, i64 %tid)
+  ret void
+}
 declare void @slime_lock_destroy(ptr)
 declare i64 @slime_lock_acquire_blocking(ptr)
 declare i1 @slime_lock_release(ptr, i64)
@@ -820,6 +836,7 @@ pub(crate) fn emit_conc_intrinsic(
                 emit_lock_acquire(out, ret_hdr, &workers);
                 let _ = writeln!(out, "  %tp = getelementptr i8, ptr %blk, i64 8");
                 let _ = writeln!(out, "  store i64 %tid, ptr %tp, align 8");
+                let _ = writeln!(out, "  call void @__slime_task_push_lock(ptr %blk, i64 %tid, ptr @__slime_lock_release_cb)");
             }
             let _ = writeln!(out, "  ret void");
         }
@@ -829,6 +846,7 @@ pub(crate) fn emit_conc_intrinsic(
             if is_wasm {
                 let _ = writeln!(out, "  store i64 0, ptr %tp, align 8");
             } else {
+                let _ = writeln!(out, "  call void @__slime_task_pop_lock(ptr %blk)");
                 let _ = writeln!(out, "  %lk = load ptr, ptr %blk, align 8");
                 let _ = writeln!(out, "  %tid = load i64, ptr %tp, align 8");
                 let _ = writeln!(out, "  call i1 @slime_lock_release(ptr %lk, i64 %tid)");
@@ -857,11 +875,18 @@ pub(crate) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  %wfc64 = zext i32 %wfc to i64");
                 let _ = writeln!(out, "  store i64 %wfc64, ptr %pp, align 8");
                 let _ = writeln!(out, "  %pm = getelementptr i8, ptr %blk, i64 24");
-                let _ = writeln!(out, "  store i64 %tid, ptr %pm, align 8");
+                let _ = writeln!(out, "  %pmeta = call i64 @__slime_task_current_meta(i32 %wfc)");
+                let _ = writeln!(out, "  store i64 %pmeta, ptr %pm, align 8");
                 let _ = writeln!(out, "  br label %lw_release");
                 let _ = writeln!(out, "lw_release:");
             } else {
+                if !is_wasm {
+                    let _ = writeln!(out, "  call void @__slime_task_push_lock(ptr %blk, i64 %tid, ptr @__slime_lock_release_cb)");
+                }
                 let _ = writeln!(out, "  {dst}call {ret_hdr} @{cb_name}(ptr %pay, i64 %p1)");
+                if !is_wasm {
+                    let _ = writeln!(out, "  call void @__slime_task_pop_lock(ptr %blk)");
+                }
             }
             if is_wasm {
                 let _ = writeln!(out, "  store i64 0, ptr %tp, align 8");

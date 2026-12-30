@@ -108,6 +108,9 @@ pub struct JitHostState {
     pub(crate) pending_trap_ops: Option<(TrapOperandKind, u64, u64, Option<String>)>,
     /// Structured metadata for the most recent trap raised on this session.
     pub(crate) last_trap: Option<crate::session::JitTrapDetail>,
+    /// Locks currently acquired via `LockAcquire` / `LockWith` on this host,
+    /// unwound in LIFO poisoned order if execution traps.
+    pub(crate) held_locks: Vec<(u64, slime_tasks::TaskId)>,
     /// Instance-owned nested scope memory budget and N-th-allocation fault hook (`C03`).
     pub(crate) memory_budget: crate::limits::MemoryBudget,
 }
@@ -162,6 +165,7 @@ impl JitHostState {
             frame_stack: Vec::new(),
             pending_trap_ops: None,
             last_trap: None,
+            held_locks: Vec::new(),
             memory_budget: crate::limits::MemoryBudget::unlimited(),
         })
     }

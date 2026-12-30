@@ -1621,10 +1621,57 @@ impl<T: Send + 'static> Lock<T> {
         self.lock_state().owner.is_some_and(|(owner, _)| owner == task_id)
     }
 
+    /// Return the current owner task ID, if held.
+    pub fn owner_task_id(&self) -> Option<TaskId> {
+        self.lock_state().owner.map(|(owner, _)| owner)
+    }
+
+    /// Mark the lock poisoned (releasing current owner if any and waking waiters).
+    pub fn mark_poisoned(&self, poison: crate::containment::LockPoisonInfo) {
+        let to_wake: Vec<TaskId>;
+        {
+            let mut st = self.lock_state();
+            st.poisoned = Some(poison);
+            if let Some((owner, _)) = st.owner.take() {
+                if let Some(wg) = &self.wait_graph {
+                    wg.remove_holder(self.id, owner);
+                }
+            }
+            to_wake = st.waiters.drain(..).map(|(id, _)| id).collect();
+            if let Some(wg) = &self.wait_graph {
+                for &wid in &to_wake {
+                    wg.clear_waiting(wid);
+                }
+            }
+        }
+        if let Some(w) = &self.wake {
+            for wid in to_wake {
+                w(wid);
+            }
+        }
+    }
+
     pub fn poll_acquire(self: &Arc<Self>, task_id: TaskId) -> bool {
+        self.poll_acquire_inner(task_id, false).unwrap_or(false)
+    }
+
+    fn poll_acquire_inner(
+        self: &Arc<Self>,
+        task_id: TaskId,
+        reject_poisoned: bool,
+    ) -> Result<bool, TaskError> {
         let ticket;
         {
             let mut st = self.lock_state();
+            if reject_poisoned {
+                if let Some(info) = st.poisoned.clone() {
+                    st.waiters.retain(|&(id, _)| id != task_id);
+                    if let Some(wg) = &self.wait_graph {
+                        wg.clear_waiting(task_id);
+                    }
+                    return Err(TaskError::LockPoisoned(info));
+                }
+            }
             if st.owner.is_none() && st.waiters.is_empty() {
                 ticket = st.next_ticket;
                 st.next_ticket = st.next_ticket.saturating_add(1);
@@ -1664,7 +1711,7 @@ impl<T: Send + 'static> Lock<T> {
                         }),
                     );
                 }
-                return false;
+                return Ok(false);
             }
         }
         if let Some(h) = &self.hook {
@@ -1674,7 +1721,7 @@ impl<T: Send + 'static> Lock<T> {
                 ticket,
             });
         }
-        true
+        Ok(true)
     }
 
     fn remove_waiter(&self, task_id: TaskId) {
@@ -1714,20 +1761,11 @@ impl<T: Send + 'static> Lock<T> {
         self.lock_state().poisoned.take()
     }
 
-    /// Acquire variant that surfaces [`TaskError::LockPoisoned`] instead of
+    /// Acquire variant that atomically checks poison and acquires under the
+    /// same lock guard, surfacing [`TaskError::LockPoisoned`] instead of
     /// granting access to state left behind by a faulting owner.
     pub fn poll_acquire_checked(self: &Arc<Self>, task_id: TaskId) -> Result<bool, TaskError> {
-        {
-            let mut st = self.lock_state();
-            if let Some(info) = st.poisoned.clone() {
-                st.waiters.retain(|&(id, _)| id != task_id);
-                if let Some(wg) = &self.wait_graph {
-                    wg.clear_waiting(task_id);
-                }
-                return Err(TaskError::LockPoisoned(info));
-            }
-        }
-        Ok(self.poll_acquire(task_id))
+        self.poll_acquire_inner(task_id, true)
     }
 
     pub fn release(&self, task_id: TaskId) -> Result<(), TaskError> {

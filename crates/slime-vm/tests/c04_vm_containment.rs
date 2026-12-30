@@ -123,7 +123,7 @@ fn thousand_vm_tasks_isolate_every_trap_code_with_source_line_and_cleanup_trap()
                     func_id: trap_fn,
                     args: Vec::new(),
                     cleanups: vec![(cleanup_ok, Vec::new()), (cleanup_trap, Vec::new())],
-                    lock_ids: vec![42],
+                    lock_ids: Vec::new(),
                 });
             } else {
                 tasks.push(VmIsolatedTask {
@@ -141,7 +141,7 @@ fn thousand_vm_tasks_isolate_every_trap_code_with_source_line_and_cleanup_trap()
         assert_eq!(report.faulted_tasks, 1);
         assert_eq!(report.cleanups_ran, 2);
         assert_eq!(report.cleanup_traps, 1);
-        assert_eq!(report.poisoned_locks, 1);
+        assert_eq!(report.poisoned_locks, 0);
 
         for (i, out) in outcomes.iter().enumerate() {
             if i == fault_idx {
@@ -152,7 +152,7 @@ fn thousand_vm_tasks_isolate_every_trap_code_with_source_line_and_cleanup_trap()
                 assert_eq!(err.source_file, "vm_worker.slime");
                 assert_eq!(err.source_line, line);
                 assert_eq!(err.cleanup_ran, 2);
-                assert_eq!(err.poisoned_locks, vec![42]);
+                assert!(err.poisoned_locks.is_empty());
                 let ct = err.cleanup_trap.as_ref().expect("double-trap recorded");
                 assert_eq!(ct.code, TrapCode::AssertFailed);
                 assert_eq!(ct.source_line, 205);
@@ -206,11 +206,60 @@ fn vm_lock_with_trap_poisons_lock_and_wakes_waiter_with_error() {
     assert!(matches!(err, VmError::Trap { code: TrapCode::DivideByZero, .. }));
     let poison = vm.lock_poison_info(handle).expect("lock must be poisoned after trap");
     assert_eq!(poison.trap_code, TrapCode::DivideByZero);
-    assert_eq!(poison.source_line, 314);
+    assert_eq!(poison.source_line, 0);
+    assert_eq!(poison.source_span, Some(sp(1, 314)));
+    let resolved = vm
+        .resolve_lock_poison(handle, |s| ("vm_lock.slime".to_owned(), s.start, 1))
+        .expect("resolved poison");
+    assert_eq!(resolved.source_file, "vm_lock.slime");
+    assert_eq!(resolved.source_line, 314);
 
     let waiter_err = vm
         .call(lk_acq, vec![Value::U64(handle)], &mut caps, None)
         .expect_err("waiter must observe poisoned lock error");
+    assert!(waiter_err.to_string().contains("poisoned"), "got {waiter_err}");
+}
+
+#[test]
+fn vm_lock_acquire_trap_poisons_lock_and_wakes_waiter() {
+    let mut m = Module::new("c04_vm_lock_acq_poison");
+    let lk_new_i = add_intr(&mut m, "lk_new_i", &[("v", Type::U64)], Type::U64, MirIntrinsic::LockNew { elem_ty: Type::U64 });
+    let lk_acq_i = add_intr(&mut m, "lk_acq_i", &[("h", Type::U64)], Type::Unit, MirIntrinsic::LockAcquire);
+
+    let lk_new = wrap_call(&mut m, "lk_new", lk_new_i, &[("v", Type::U64)], Type::U64);
+    let lk_acq = wrap_call(&mut m, "lk_acq", lk_acq_i, &[("h", Type::U64)], Type::Unit);
+
+    let holder = make_fn(&mut m, "holder_trap", &[("h", Type::U64)], Type::Unit);
+    let b0 = m.functions[holder.index()].add_block();
+    let b1 = m.functions[holder.index()].add_block();
+    m.functions[holder.index()].block_mut(b0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(lk_acq_i),
+        args: vec![Operand::Copy(Place::local(LocalId(0)))],
+        dst: None,
+        next: b1,
+        span: sp(1, 10),
+    });
+    m.functions[holder.index()].block_mut(b1).set_term(Terminator::Trap {
+        code: TrapCode::OutOfBounds,
+        span: sp(1, 99),
+    });
+
+    let mut vm = Vm::new(&m);
+    let mut caps = NullCapabilities;
+    let Value::U64(handle) = vm.call(lk_new, vec![Value::U64(1)], &mut caps, None).expect("new") else {
+        panic!("expected handle");
+    };
+    let err = vm
+        .call(holder, vec![Value::U64(handle)], &mut caps, None)
+        .expect_err("holder traps");
+    assert!(matches!(err, VmError::Trap { code: TrapCode::OutOfBounds, .. }));
+    let poison = vm.lock_poison_info(handle).expect("LockAcquire trap must poison lock");
+    assert_eq!(poison.trap_code, TrapCode::OutOfBounds);
+    assert_eq!(poison.source_line, 0);
+    assert_eq!(poison.source_span, Some(sp(1, 99)));
+    let waiter_err = vm
+        .call(lk_acq, vec![Value::U64(handle)], &mut caps, None)
+        .expect_err("waiter sees poison");
     assert!(waiter_err.to_string().contains("poisoned"), "got {waiter_err}");
 }
 

@@ -44,7 +44,7 @@ fn lock_enforces_owner_and_clears_on_drop() {
 
     let sync = Arc::clone(&host.sync);
     let wrong_owner = std::thread::spawn(move || {
-        let other = spawn_child_host(module, sync, Default::default());
+        let mut other = spawn_child_host(module, sync, Default::default());
         other.lock_release(id)
     }).join().expect("thread join");
     assert_eq!(wrong_owner, Err(TrapCode::Panic));

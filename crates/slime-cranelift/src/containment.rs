@@ -105,8 +105,18 @@ pub fn run_isolated_jit_tasks(
             err.cleanup_ran = cleanup_ran;
             err.cleanup_trap = first_cleanup_trap;
             for &lid in spec.lock_ids.iter().rev() {
-                err.poisoned_locks.push(lid);
-                report.poisoned_locks += 1;
+                let info = slime_tasks::LockPoisonInfo {
+                    lock_id: lid,
+                    poisoned_by_task: slime_tasks::TaskId(spec.task_id),
+                    trap_code: err.trap_code as u32,
+                    source_file: err.source_file.clone(),
+                    source_line: err.source_line,
+                    message: err.message.clone(),
+                };
+                if session.host.sync.poison_lock(lid, info) {
+                    err.poisoned_locks.push(lid);
+                    report.poisoned_locks += 1;
+                }
             }
             report.faulted_tasks += 1;
             outcomes.push(JitTaskOutcome::Failed(err));

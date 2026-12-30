@@ -1272,6 +1272,13 @@ export async function loadSlimeWasm(source, options = {}) {
       const heldLocks = opts.heldLocks ?? [];
       const spGlobal = exports.__stack_pointer;
       const savedSp = spGlobal instanceof WebAssembly.Global && spGlobal.mutable ? spGlobal.value : null;
+      const depthGlobal = exports.__slime_frame_depth;
+      const savedDepth =
+        wasmMemory &&
+        depthGlobal instanceof WebAssembly.Global &&
+        (depthGlobal.value >>> 0) + 4 <= wasmMemory.buffer.byteLength
+          ? new DataView(wasmMemory.buffer).getUint32(depthGlobal.value >>> 0, true)
+          : 0;
       const resetState = () => {
         if (savedSp !== null) spGlobal.value = savedSp;
         if (wasmMemory) {
@@ -1284,9 +1291,11 @@ export async function loadSlimeWasm(source, options = {}) {
           if (sc instanceof WebAssembly.Global && (sc.value >>> 0) + 4 <= wasmMemory.buffer.byteLength) {
             dv.setUint32(sc.value >>> 0, TRAP_SITE_NONE, true);
           }
-          const dc = exports.__slime_frame_depth;
-          if (dc instanceof WebAssembly.Global && (dc.value >>> 0) + 4 <= wasmMemory.buffer.byteLength) {
-            dv.setUint32(dc.value >>> 0, 0, true);
+          if (
+            depthGlobal instanceof WebAssembly.Global &&
+            (depthGlobal.value >>> 0) + 4 <= wasmMemory.buffer.byteLength
+          ) {
+            dv.setUint32(depthGlobal.value >>> 0, savedDepth, true);
           }
         }
       };
@@ -1340,14 +1349,19 @@ export async function loadSlimeWasm(source, options = {}) {
             (typeof lk.ptr === "number" || typeof lk.ptr === "bigint") &&
             wasmMemory
           ) {
-            const rawPtr = typeof lk.ptr === "bigint" ? Number(lk.ptr) : lk.ptr;
-            const off = rawPtr >>> 0;
-            if (off !== 0 && off + 32 <= wasmMemory.buffer.byteLength) {
-              const dv = new DataView(wasmMemory.buffer);
-              dv.setBigUint64(off + 8, 0n, true);
-              dv.setBigUint64(off + 16, BigInt(primary.code || 5), true);
-              const meta = (BigInt(taskId >>> 0) << 32n) | BigInt(primary.line >>> 0);
-              dv.setBigUint64(off + 24, meta, true);
+            const validPtr =
+              typeof lk.ptr === "bigint"
+                ? lk.ptr > 0n && lk.ptr <= 0xffffffffn
+                : Number.isSafeInteger(lk.ptr) && lk.ptr > 0 && lk.ptr <= 0xffffffff;
+            if (validPtr) {
+              const off = Number(lk.ptr);
+              if (off + 32 <= wasmMemory.buffer.byteLength) {
+                const dv = new DataView(wasmMemory.buffer);
+                dv.setBigUint64(off + 8, 0n, true);
+                dv.setBigUint64(off + 16, BigInt(primary.code || 5), true);
+                const meta = (BigInt(taskId >>> 0) << 32n) | BigInt(primary.line >>> 0);
+                dv.setBigUint64(off + 24, meta, true);
+              }
             }
           }
           if (opts.onPoisonLock) opts.onPoisonLock(lockId, primary);
