@@ -62,6 +62,8 @@ pub struct Emitter {
     pub in_test_context: bool,
     /// True when translating inside a trait declaration body.
     pub in_trait: bool,
+    /// True when translating inside a trait `impl Trait for T` block.
+    pub in_trait_impl: bool,
     /// Type names declared in this module that are marked `view struct`.
     pub view_types: BTreeSet<String>,
     /// Scoped map of local/parameter names to their simplified Slime type and safe-ref depth.
@@ -82,6 +84,16 @@ pub struct Emitter {
     pub extra_root_mod: bool,
     /// Items re-exported from `_crate_root` when extracted from `lib.rs`.
     pub extra_root_reexports: Vec<String>,
+    /// Inline modules extracted into `_crate_root` (forwarded via `pub mod <m> { pub use crate._crate_root.<m>.* }`).
+    pub extra_root_mods: Vec<String>,
+    /// True when emitting the crate root file (`src/lib.rs` or `src/main.rs`).
+    pub is_root_file: bool,
+    /// Known module paths across the crate (dotted relative to crate root, e.g. `forms.cleanup`).
+    pub known_modules: BTreeSet<String>,
+    /// Names declared locally at the top level of the active file (prevents module-shim shadowing).
+    pub file_local_names: BTreeSet<String>,
+    /// External path dependency names referenced via Rust-2018+ `dep::...` without `use dep::...`.
+    pub implicit_dep_mods: Vec<String>,
 }
 
 impl Emitter {
@@ -103,6 +115,7 @@ impl Emitter {
             obligation_counter: 0,
             in_test_context,
             in_trait: false,
+            in_trait_impl: false,
             view_types: BTreeSet::new(),
             local_types: vec![BTreeMap::new()],
             index: CrateIndex::default(),
@@ -113,6 +126,11 @@ impl Emitter {
             in_unsafe: false,
             extra_root_mod: false,
             extra_root_reexports: Vec::new(),
+            extra_root_mods: Vec::new(),
+            is_root_file: false,
+            known_modules: BTreeSet::new(),
+            file_local_names: BTreeSet::new(),
+            implicit_dep_mods: Vec::new(),
         }
     }
 

@@ -259,6 +259,18 @@ impl VisitMut for ExprMacroExpander<'_> {
         }
         visit_mut::visit_expr_mut(self, expr);
     }
+
+    fn visit_pat_mut(&mut self, pat: &mut syn::Pat) {
+        if let syn::Pat::Macro(pm) = pat {
+            if let Some(ts) = self.table.expand(&pm.mac, 0) {
+                if let Ok(new_pat) = syn::parse::Parser::parse2(syn::Pat::parse_multi_with_leading_vert, ts) {
+                    *self.expanded += 1;
+                    *pat = new_pat;
+                }
+            }
+        }
+        visit_mut::visit_pat_mut(self, pat);
+    }
 }
 
 fn parse_macro_rules(tokens: &TokenStream) -> Vec<MacroRule> {
@@ -738,6 +750,9 @@ pub fn parse_format_macro_args(tokens: &TokenStream) -> Option<FormatMacroArgs> 
             syn::Lit::Str(ls) => ls.value(),
             _ => return None,
         },
+        MacroArg::Expr(Expr::Macro(em)) if em.mac.path.is_ident("concat") => {
+            eval_concat_args(&em.mac.tokens)?
+        }
         _ => return None,
     };
     let mut pos = Vec::new();
@@ -862,8 +877,18 @@ where
                         ""
                     }
                 };
+                let sanitized_expr = if expr_str.contains('\n') || expr_str.starts_with('{') {
+                    let collapsed = collapse_interp_expr(&expr_str);
+                    if collapsed.starts_with('{') {
+                        format!("({collapsed})")
+                    } else {
+                        collapsed
+                    }
+                } else {
+                    expr_str
+                };
                 out.push('{');
-                out.push_str(&expr_str);
+                out.push_str(&sanitized_expr);
                 if !slime_spec.is_empty() {
                     out.push(':');
                     out.push_str(slime_spec);
@@ -905,26 +930,66 @@ where
     FormattedString { text: out, flags }
 }
 
+fn collapse_interp_expr(expr: &str) -> String {
+    let lines: Vec<&str> = expr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut out = String::with_capacity(expr.len());
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            let prev = lines[i - 1];
+            let needs_semi = !prev.ends_with(['{', '}', ';', ',', '(', '['])
+                && !line.starts_with(['}', ')', ']', '.', ',']);
+            if needs_semi {
+                out.push_str("; ");
+            } else {
+                out.push(' ');
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 fn is_slime_fmt_spec(s: &str) -> bool {
     let mut rest = s;
+    let mut align = None;
     // Optional align/fill (`<`, `>`, `^`), optional `+`, optional `0`, optional width digits,
     // optional `.precision`, optional radix `x`/`X`/`b`.
+    // Mirrors `slime-syntax/src/fmt_spec.rs` bounds: width in 1..=1024, precision in 0..=12.
     if let Some(after) = rest.strip_prefix(['<', '>', '^']) {
+        align = rest.chars().next();
         rest = after;
     } else if rest.len() >= 2 && matches!(rest.as_bytes()[1], b'<' | b'>' | b'^') {
+        align = Some(rest.as_bytes()[1] as char);
         rest = &rest[2..];
     }
     if let Some(after) = rest.strip_prefix('+') {
         rest = after;
     }
     if let Some(after) = rest.strip_prefix('0') {
+        if matches!(align, Some('<' | '^')) || !after.starts_with(|c: char| c.is_ascii_digit()) {
+            return false;
+        }
         rest = after;
     }
     let width_end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if width_end > 0 {
+        let Ok(w) = rest[..width_end].parse::<u32>() else {
+            return false;
+        };
+        if w == 0 || w > 1024 {
+            return false;
+        }
+    }
     rest = &rest[width_end..];
     if let Some(after_dot) = rest.strip_prefix('.') {
         let prec_end = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
         if prec_end == 0 {
+            return false;
+        }
+        let Ok(p) = after_dot[..prec_end].parse::<u32>() else {
+            return false;
+        };
+        if p > 12 {
             return false;
         }
         rest = &after_dot[prec_end..];

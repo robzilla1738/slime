@@ -29,11 +29,24 @@ impl Emitter {
             }
         }
         if self.extra_root_mod {
-            self.out.push_str("pub mod _crate_root\n");
+            self.out.push_str("mod _crate_root\n");
             if !self.extra_root_reexports.is_empty() {
                 self.out.push_str(&format!(
                     "pub use _crate_root.{{{}}}\n",
                     self.extra_root_reexports.join(", ")
+                ));
+            }
+            for m in &self.extra_root_mods {
+                self.out.push_str(&format!(
+                    "pub mod {m} {{\n    pub use crate._crate_root.{m}.*\n}}\n"
+                ));
+            }
+            self.out.push('\n');
+        }
+        if !self.implicit_dep_mods.is_empty() {
+            for dep in &self.implicit_dep_mods {
+                self.out.push_str(&format!(
+                    "mod {dep} {{\n    pub use {dep}.*\n}}\n"
                 ));
             }
             self.out.push('\n');
@@ -75,6 +88,9 @@ impl Emitter {
             Item::Struct(s) => &s.attrs,
             Item::Type(t) => &t.attrs,
             Item::Const(c) => &c.attrs,
+            Item::Fn(f) => &f.attrs,
+            Item::Trait(t) => &t.attrs,
+            Item::Mod(m) => &m.attrs,
             Item::Impl(i) => &i.attrs,
             _ => return,
         };
@@ -223,7 +239,7 @@ impl Emitter {
     fn emit_use(&mut self, iu: &ItemUse) {
         self.emit_doc_attrs(&iu.attrs);
         let mut lines = Vec::new();
-        flatten_use_tree(&iu.tree, Vec::new(), &mut lines);
+        flatten_use_tree_with_mods(&iu.tree, Vec::new(), &mut lines, self.is_root_file, &self.known_modules);
         for line in lines {
             if line.ends_with(" as _") || line == "_" {
                 self.write_indent();
@@ -235,12 +251,94 @@ impl Emitter {
                 self.out.push_str(&format!("// rust import omitted: {line}\n"));
                 continue;
             }
+            // Rewrite root-level `use crate.submod...` to `use submod...` to prevent `crate -> crate` self-cycles.
+            let line = if self.is_root_file {
+                if let Some(rest) = line.strip_prefix("crate.") {
+                    let first = rest.split(['.', ' ']).next().unwrap_or(rest);
+                    if self.known_modules.contains(first) || self.file_local_names.contains(first) {
+                        rest.to_owned()
+                    } else {
+                        line
+                    }
+                } else {
+                    line
+                }
+            } else {
+                line
+            };
+            // First rewrite `crate.<sym>` imports targeting extracted `_crate_root` items/modules,
+            // then emit a forwarding shim module if the rewritten path names a known module.
             for rewritten in self.rewrite_crate_use(&line) {
+                if let Some((alias, target_mod)) = self.match_module_reexport(&rewritten) {
+                    if !self.file_local_names.contains(&alias) {
+                        self.write_indent();
+                        self.emit_vis(&iu.vis);
+                        self.out.push_str(&format!("mod {alias} {{\n"));
+                        self.indent += 1;
+                        self.write_indent();
+                        // Inside a shim module, `pub use` is required so Slime publishes `alias.*`
+                        // to the enclosing scope; `self.emit_vis(&iu.vis)` controls external export.
+                        self.out.push_str(&format!("pub use crate.{target_mod}.*\n"));
+                        self.indent = self.indent.saturating_sub(1);
+                        self.write_indent();
+                        self.out.push_str("}\n");
+                        self.file_local_names.insert(alias);
+                        continue;
+                    }
+                }
                 self.write_indent();
                 self.emit_vis(&iu.vis);
                 self.out.push_str(&format!("use {rewritten}\n"));
             }
         }
+    }
+
+    fn match_module_reexport(&self, line: &str) -> Option<(String, String)> {
+        if self.known_modules.is_empty() || line.contains('{') || line.ends_with(".*") {
+            return None;
+        }
+        let (raw_path, alias_opt) = match line.split_once(" as ") {
+            Some((p, a)) => (p.trim(), Some(a.trim())),
+            None => (line.trim(), None),
+        };
+        let resolved = if let Some(rest) = raw_path.strip_prefix("crate.") {
+            rest.to_owned()
+        } else if let Some(rest) = raw_path.strip_prefix("super.") {
+            let cur = self.module_path.split_once("::").map_or("", |(_, tail)| tail);
+            let mut segs: Vec<&str> = if cur.is_empty() {
+                Vec::new()
+            } else {
+                cur.split("::").collect()
+            };
+            let mut rem = rest;
+            let _ = segs.pop();
+            while let Some(next) = rem.strip_prefix("super.") {
+                let _ = segs.pop();
+                rem = next;
+            }
+            if segs.is_empty() {
+                rem.to_owned()
+            } else {
+                format!("{}.{rem}", segs.join("."))
+            }
+        } else {
+            let cur = self.module_path.split_once("::").map_or("", |(_, tail)| tail);
+            if cur.is_empty() || self.known_modules.contains(raw_path) {
+                raw_path.to_owned()
+            } else {
+                format!("{}.{raw_path}", cur.replace("::", "."))
+            }
+        };
+        if !self.known_modules.contains(&resolved) {
+            return None;
+        }
+        let alias = alias_opt
+            .or_else(|| resolved.rsplit('.').next())
+            .map(str::to_owned)?;
+        if alias == "_" || alias.is_empty() {
+            return None;
+        }
+        Some((alias, resolved))
     }
 
     fn rewrite_crate_use(&self, line: &str) -> Vec<String> {
@@ -425,7 +523,7 @@ impl Emitter {
                     }
                     fparts.push(format!("{vis}{}", fty.text));
                 }
-                self.out.push_str(&format!("struct {sname}{gens}({}){wc}\n", fparts.join(", ")));
+                self.out.push_str(&format!("struct {sname}{gens}{wc}({})\n", fparts.join(", ")));
             }
             Fields::Unit => {
                 self.out.push_str(&format!("struct {sname}{gens}{wc} {{}}\n"));
@@ -700,6 +798,8 @@ impl Emitter {
             }
             None => String::new(),
         };
+        let prev_in_trait_impl = self.in_trait_impl;
+        self.in_trait_impl = imp.trait_.is_some();
         let prev_self = self.self_ty_name.replace(target.text.clone());
         self.write_indent();
         self.out.push_str(&format!("impl{gens} {trait_prefix}{}{wc} {{\n", target.text));
@@ -747,6 +847,7 @@ impl Emitter {
         self.write_indent();
         self.out.push_str("}\n");
         self.self_ty_name = prev_self;
+        self.in_trait_impl = prev_in_trait_impl;
     }
 
     fn emit_method(&mut self, mf: &syn::ImplItemFn, qname: &str) {
@@ -849,6 +950,10 @@ impl Emitter {
         for arg in &sig.inputs {
             match arg {
                 FnArg::Receiver(r) => {
+                    if let Some(st) = self_ty {
+                        let depth = if r.reference.is_some() && !self.in_unsafe { 1 } else { 0 };
+                        self.bind_local_info("self", st, depth);
+                    }
                     if r.reference.is_some() && r.mutability.is_some() {
                         params.push("mut self".to_owned());
                     } else if r.reference.is_some() {
@@ -927,7 +1032,8 @@ impl Emitter {
     }
 
     fn emit_vis(&mut self, vis: &Visibility) {
-        if matches!(vis, Visibility::Public(_) | Visibility::Restricted(_)) {
+        let promote = self.only_items.is_some() && !self.in_trait && !self.in_trait_impl;
+        if promote || matches!(vis, Visibility::Public(_) | Visibility::Restricted(_)) {
             self.out.push_str("pub ");
         }
     }
@@ -978,47 +1084,88 @@ impl Emitter {
 
 fn is_omitted_rust_std_import(line: &str) -> bool {
     // Only keep explicit Slime std modules if present; omit Rust std/core/alloc library paths.
-    line.starts_with("core.")
+    matches!(line, "std" | "core" | "alloc")
+        || line.starts_with("core.")
         || line.starts_with("alloc.")
+        || line.starts_with("std.alloc")
+        || line.starts_with("std.any")
+        || line.starts_with("std.arch")
+        || line.starts_with("std.backtrace")
+        || line.starts_with("std.bool")
         || line.starts_with("std.borrow")
+        || line.starts_with("std.boxed")
+        || line.starts_with("std.cell")
+        || line.starts_with("std.cfg")
+        || line.starts_with("std.char")
         || line.starts_with("std.cmp")
         || line.starts_with("std.collections")
         || line.starts_with("std.convert")
+        || line.starts_with("std.dbg")
         || line.starts_with("std.default")
+        || line.starts_with("std.env")
         || line.starts_with("std.error")
+        || line.starts_with("std.f32")
+        || line.starts_with("std.f64")
+        || line.starts_with("std.ffi")
         || line.starts_with("std.fmt")
+        || line.starts_with("std.format")
+        || line.starts_with("std.fs")
+        || line.starts_with("std.future")
         || line.starts_with("std.hash")
+        || line.starts_with("std.hint")
+        || line.starts_with("std.i8")
+        || line.starts_with("std.i16")
+        || line.starts_with("std.i32")
+        || line.starts_with("std.i64")
+        || line.starts_with("std.i128")
         || line.starts_with("std.io")
+        || line.starts_with("std.isize")
         || line.starts_with("std.iter")
         || line.starts_with("std.marker")
         || line.starts_with("std.mem")
+        || line.starts_with("std.net")
         || line.starts_with("std.num")
         || line.starts_with("std.ops")
         || line.starts_with("std.option")
+        || line.starts_with("std.os")
         || line.starts_with("std.panic")
+        || line.starts_with("std.path")
+        || line.starts_with("std.pin")
+        || line.starts_with("std.prelude")
+        || line.starts_with("std.process")
         || line.starts_with("std.ptr")
+        || line.starts_with("std.rc")
         || line.starts_with("std.result")
         || line.starts_with("std.slice")
         || line.starts_with("std.str")
         || line.starts_with("std.string")
         || line.starts_with("std.sync")
+        || line.starts_with("std.task")
+        || line.starts_with("std.thread")
+        || line.starts_with("std.time")
+        || line.starts_with("std.u8")
+        || line.starts_with("std.u16")
+        || line.starts_with("std.u32")
+        || line.starts_with("std.u64")
+        || line.starts_with("std.u128")
+        || line.starts_with("std.usize")
         || line.starts_with("std.vec")
-        || line.starts_with("std.boxed")
-        || line.starts_with("std.rc")
-        || line.starts_with("std.cell")
-        || line.starts_with("std.any")
-        || line.starts_with("std.arch")
-        || line.starts_with("std.char")
 }
 
-fn flatten_use_tree(tree: &UseTree, mut prefix: Vec<String>, out: &mut Vec<String>) {
+fn flatten_use_tree_with_mods(
+    tree: &UseTree,
+    mut prefix: Vec<String>,
+    out: &mut Vec<String>,
+    is_root_file: bool,
+    known_modules: &std::collections::BTreeSet<String>,
+) {
     match tree {
         UseTree::Path(p) => {
             let seg = escape_path_seg(&p.ident.to_string());
             if seg != "self" {
                 prefix.push(seg);
             }
-            flatten_use_tree(&p.tree, prefix, out);
+            flatten_use_tree_with_mods(&p.tree, prefix, out, is_root_file, known_modules);
         }
         UseTree::Name(n) => {
             let name = escape_path_seg(&n.ident.to_string());
@@ -1046,9 +1193,21 @@ fn flatten_use_tree(tree: &UseTree, mut prefix: Vec<String>, out: &mut Vec<Strin
         UseTree::Group(g) => {
             let mut simple = Vec::new();
             let mut complex = Vec::new();
+            let prefix_joined = prefix.join(".");
+            let is_std_root = matches!(prefix_joined.as_str(), "std" | "core" | "alloc");
+            let mod_key = prefix_joined.strip_prefix("crate.").unwrap_or(&prefix_joined);
             for item in &g.items {
+                if is_std_root {
+                    flatten_use_tree_with_mods(item, prefix.clone(), out, is_root_file, known_modules);
+                    continue;
+                }
                 match item {
-                    UseTree::Name(n) if n.ident != "self" => {
+                    UseTree::Name(n) if n.ident == "self" => {
+                        if is_root_file && known_modules.contains(mod_key) {
+                            out.push(prefix_joined.clone());
+                        }
+                    }
+                    UseTree::Name(n) => {
                         simple.push(escape_path_seg(&n.ident.to_string()));
                     }
                     UseTree::Rename(r) if r.ident != "self" => {
@@ -1067,7 +1226,7 @@ fn flatten_use_tree(tree: &UseTree, mut prefix: Vec<String>, out: &mut Vec<Strin
                 out.extend(simple);
             }
             for c in complex {
-                flatten_use_tree(c, prefix.clone(), out);
+                flatten_use_tree_with_mods(c, prefix.clone(), out, is_root_file, known_modules);
             }
         }
     }
