@@ -625,6 +625,26 @@
   }
  },
  "active": {
+  "B05": {
+   "agent": "b05-builder",
+   "branch": "v0.1.0/work/B05-make-binary-ownership-visible",
+   "commit": "0877dc880d96b37511fa601c97a0d967585b598d",
+   "evidence": "docs/v0.1.0/evidence/orders/B05/README.md",
+   "returned": "B05 R2 (0877dc88) verified 7/8 blind + macOS Mach-O/symlink/dSYM/py probes PASS, 2 tiny bugs remain in inspect.rs inspect_html_bundle: (1) minified JS without spaces around '=' (const SLIME_WGSL=\"...\") drops shader/asset to 0; (2) invalid UTF-8 HTML fails reconciliation (122 != 94) via from_utf8_lossy expansion because excess is only subtracted from asset_bytes.",
+   "since": "2026-12-30T20:11:26Z",
+   "submitted": "2026-12-30T20:59:21Z",
+   "until": "2026-12-31T09:07:49Z",
+   "writes": [
+    "crates/slime-cli/src/commands/size/mod.rs",
+    "crates/slime-cli/src/main.rs",
+    "crates/slime-cli/src/size_attribution",
+    "crates/slime-cli/tests/b05_size_attribution.rs",
+    "crates/slime-cli/tests/golden/commands/size/help.txt",
+    "crates/slime-cli/tests/golden/help.txt",
+    "docs/v0.1.0/evidence/orders/B05",
+    "tools/size_attribution.py"
+   ]
+  },
   "V02": {
    "agent": "v02-builder",
    "branch": "v0.1.0/work/V02-beat-c-where-the-compiler-knows-more",
@@ -921,25 +941,6 @@
   }
  },
  "review": {
-  "B05": {
-   "agent": "b05-builder",
-   "branch": "v0.1.0/work/B05-make-binary-ownership-visible",
-   "commit": "0877dc880d96b37511fa601c97a0d967585b598d",
-   "evidence": "docs/v0.1.0/evidence/orders/B05/README.md",
-   "returned": "6 empirically reproduced defects on PR #168 (9549fe4d): (1) P0 u64->i64 wraparound bypasses --max-growth-bytes 0 + json_u64 saturates 1e30, (2) P1 silent drops in --manifest wrong JSON type and parse_attribution_json first_run_downloads filter_map, (3) P1 non-recursive --bundle-dir drops nested subdirs, (4) P1 inspect_html_bundle drops font/shader/asset on minified single-line and indented HTML, (5) P1 tools/size_attribution.py diff --fail-on-unaccounted silently ignores raw binaries, (6) P2 loader_changed omitted from JSON diff.",
-   "since": "2026-12-30T20:11:26Z",
-   "submitted": "2026-12-30T20:59:21Z",
-   "writes": [
-    "crates/slime-cli/src/commands/size/mod.rs",
-    "crates/slime-cli/src/main.rs",
-    "crates/slime-cli/src/size_attribution",
-    "crates/slime-cli/tests/b05_size_attribution.rs",
-    "crates/slime-cli/tests/golden/commands/size/help.txt",
-    "crates/slime-cli/tests/golden/help.txt",
-    "docs/v0.1.0/evidence/orders/B05",
-    "tools/size_attribution.py"
-   ]
-  },
   "X07": {
    "agent": "x07-builder",
    "branch": "v0.1.0/work/X07-ship-an-audio-processor-across-hosts",
