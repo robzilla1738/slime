@@ -290,6 +290,7 @@ pub fn verify_module_reusing(
             ));
         }
     }
+    trust::verify_trust_boundaries(module, &mut diags);
 
     // 6. Verify every function.
     for (idx, func) in module.functions.iter().enumerate() {
@@ -475,6 +476,7 @@ mod function;
 mod statement;
 mod rvalues;
 mod terminator;
+mod trust;
 pub use function::*;
 pub(crate) use statement::*;
 pub(crate) use rvalues::*;
