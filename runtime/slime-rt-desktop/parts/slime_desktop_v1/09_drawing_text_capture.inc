@@ -5,221 +5,130 @@ slime_io_err_t slime_desktop_clear(slime_desktop_v1_t *ctx, uint64_t win, slime_
     win_slot_t *w = get_win(ctx, win);
     if (!w) return SLIME_IO_ERR_STALE_HANDLE;
 #if defined(SLIME_HAS_SDL3)
-    if (w->sdl_ren) {
-        SDL_SetRenderDrawColor(w->sdl_ren, c.r, c.g, c.b, c.a);
-        SDL_RenderClear(w->sdl_ren);
-        return SLIME_IO_OK;
-    }
+    if (w->sdl_ren) { SDL_SetRenderDrawColor(w->sdl_ren, c.r, c.g, c.b, c.a); SDL_RenderClear(w->sdl_ren); return SLIME_IO_OK; }
 #endif
     if (ensure_fb(w) != 0) return SLIME_IO_ERR_NO_SPACE;
     size_t count = (size_t)w->pixel_w * (size_t)w->pixel_h;
-    for (size_t i = 0; i < count; i++) {
-        w->fb[i * 4 + 0] = c.r;
-        w->fb[i * 4 + 1] = c.g;
-        w->fb[i * 4 + 2] = c.b;
-        w->fb[i * 4 + 3] = c.a;
-    }
+    for (size_t i = 0; i < count; i++) { w->fb[i * 4] = c.r; w->fb[i * 4 + 1] = c.g; w->fb[i * 4 + 2] = c.b; w->fb[i * 4 + 3] = c.a; }
     return SLIME_IO_OK;
 }
-
-slime_io_err_t slime_desktop_fill_rect(
-    slime_desktop_v1_t *ctx, uint64_t win, float x, float y, float rw, float rh, float rad, slime_rgba_t c
-) {
+slime_io_err_t slime_desktop_fill_rect(slime_desktop_v1_t *ctx, uint64_t win, float x, float y, float rw, float rh, float rad, slime_rgba_t c) {
     win_slot_t *w = get_win(ctx, win);
     if (!w) return SLIME_IO_ERR_STALE_HANDLE;
 #if defined(SLIME_HAS_SDL3)
     if (w->sdl_ren) { sdl_fill_rect(w, x, y, rw, rh, rad, c); return SLIME_IO_OK; }
 #endif
-    sw_fill_rect(w, x, y, rw, rh, rad, c);
-    return SLIME_IO_OK;
+    sw_fill_rect(w, x, y, rw, rh, rad, c); return SLIME_IO_OK;
 }
-
-slime_io_err_t slime_desktop_stroke_rect(
-    slime_desktop_v1_t *ctx, uint64_t win, float x, float y, float rw, float rh, float t, float rad, slime_rgba_t c
-) {
-    (void)rad;
-    if (t <= 0.0f) return SLIME_IO_OK;
+slime_io_err_t slime_desktop_stroke_rect(slime_desktop_v1_t *ctx, uint64_t win, float x, float y, float rw, float rh, float t, float rad, slime_rgba_t c) {
+    (void)rad; if (t <= 0.0f) return SLIME_IO_OK;
     slime_io_err_t e;
     if ((e = slime_desktop_fill_rect(ctx, win, x, y, rw, t, 0.0f, c)) != SLIME_IO_OK) return e;
     if ((e = slime_desktop_fill_rect(ctx, win, x, y + rh - t, rw, t, 0.0f, c)) != SLIME_IO_OK) return e;
     if ((e = slime_desktop_fill_rect(ctx, win, x, y + t, t, rh - 2.0f * t, 0.0f, c)) != SLIME_IO_OK) return e;
     return slime_desktop_fill_rect(ctx, win, x + rw - t, y + t, t, rh - 2.0f * t, 0.0f, c);
 }
-
-slime_io_err_t slime_desktop_draw_line(
-    slime_desktop_v1_t *ctx, uint64_t win, float x0, float y0, float x1, float y1, float thick, slime_rgba_t c
-) {
+slime_io_err_t slime_desktop_draw_line(slime_desktop_v1_t *ctx, uint64_t win, float x0, float y0, float x1, float y1, float thick, slime_rgba_t c) {
     win_slot_t *w = get_win(ctx, win);
     if (!w) return SLIME_IO_ERR_STALE_HANDLE;
-    float dx = x1 - x0, dy = y1 - y0;
-    float len = sqrtf(dx * dx + dy * dy);
+    float dx = x1 - x0, dy = y1 - y0, len = sqrtf(dx * dx + dy * dy);
     if (len < 1e-4f || thick <= 0.0f) return SLIME_IO_OK;
-    float nx = (-dy / len) * (thick * 0.5f);
-    float ny = (dx / len) * (thick * 0.5f);
+    float nx = (-dy / len) * (thick * 0.5f), ny = (dx / len) * (thick * 0.5f);
     slime_io_err_t e = slime_desktop_fill_triangle(ctx, win, x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, c);
-    if (e != SLIME_IO_OK) return e;
-    return slime_desktop_fill_triangle(ctx, win, x0 + nx, y0 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny, c);
+    return e != SLIME_IO_OK ? e : slime_desktop_fill_triangle(ctx, win, x0 + nx, y0 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny, c);
 }
-
-slime_io_err_t slime_desktop_fill_triangle(
-    slime_desktop_v1_t *ctx, uint64_t win, float x0, float y0, float x1, float y1, float x2, float y2, slime_rgba_t c
-) {
+slime_io_err_t slime_desktop_fill_triangle(slime_desktop_v1_t *ctx, uint64_t win, float x0, float y0, float x1, float y1, float x2, float y2, slime_rgba_t c) {
     win_slot_t *w = get_win(ctx, win);
     if (!w) return SLIME_IO_ERR_STALE_HANDLE;
 #if defined(SLIME_HAS_SDL3)
     if (w->sdl_ren) {
-        float s = w->scale;
-        SDL_FColor fc = {c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f};
-        SDL_Vertex v[3] = {
-            {{x0 * s, y0 * s}, fc, {0.0f, 0.0f}},
-            {{x1 * s, y1 * s}, fc, {0.0f, 0.0f}},
-            {{x2 * s, y2 * s}, fc, {0.0f, 0.0f}},
-        };
+        float s = w->scale; SDL_FColor fc = {c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f};
+        SDL_Vertex v[3] = {{{x0 * s, y0 * s}, fc, {0.0f, 0.0f}}, {{x1 * s, y1 * s}, fc, {0.0f, 0.0f}}, {{x2 * s, y2 * s}, fc, {0.0f, 0.0f}}};
         SDL_SetRenderDrawBlendMode(w->sdl_ren, c.a < 255u ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
-        SDL_RenderGeometry(w->sdl_ren, NULL, v, 3, NULL, 0);
-        return SLIME_IO_OK;
+        SDL_RenderGeometry(w->sdl_ren, NULL, v, 3, NULL, 0); return SLIME_IO_OK;
     }
 #endif
-    sw_fill_tri(w, x0, y0, x1, y1, x2, y2, c);
-    return SLIME_IO_OK;
+    sw_fill_tri(w, x0, y0, x1, y1, x2, y2, c); return SLIME_IO_OK;
 }
-
-slime_io_err_t slime_desktop_fill_circle(
-    slime_desktop_v1_t *ctx, uint64_t win, float cx, float cy, float r, slime_rgba_t c
-) {
+slime_io_err_t slime_desktop_fill_circle(slime_desktop_v1_t *ctx, uint64_t win, float cx, float cy, float r, slime_rgba_t c) {
     win_slot_t *w = get_win(ctx, win);
     if (!w) return SLIME_IO_ERR_STALE_HANDLE;
 #if defined(SLIME_HAS_SDL3)
     if (w->sdl_ren) {
-        float s = w->scale;
-        SDL_FColor fc = {c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f};
+        float s = w->scale; SDL_FColor fc = {c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f};
         SDL_SetRenderDrawBlendMode(w->sdl_ren, c.a < 255u ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
-        sdl_fill_fan(w->sdl_ren, cx * s, cy * s, r * s, 0.0f, 6.2831853f, 20, fc);
-        return SLIME_IO_OK;
+        sdl_fill_fan(w->sdl_ren, cx * s, cy * s, r * s, 0.0f, 6.2831853f, 20, fc); return SLIME_IO_OK;
     }
 #endif
-    sw_fill_circle(w, cx, cy, r, c);
-    return SLIME_IO_OK;
+    sw_fill_circle(w, cx, cy, r, c); return SLIME_IO_OK;
 }
 
-slime_io_err_t slime_desktop_image_create(
-    slime_desktop_v1_t *ctx, uint64_t win, const uint8_t *rgba, uint32_t iw, uint32_t ih, uint64_t *out_img
-) {
+slime_io_err_t slime_desktop_image_create(slime_desktop_v1_t *ctx, uint64_t win, const uint8_t *rgba, uint32_t iw, uint32_t ih, uint64_t *out_img) {
     win_slot_t *w = get_win(ctx, win);
-    if (!w || !rgba || iw == 0 || ih == 0 || iw > 16384u || ih > 16384u || !out_img) {
-        return w ? SLIME_IO_ERR_INVALID_INPUT : SLIME_IO_ERR_STALE_HANDLE;
-    }
-    if ((size_t)ih > (SIZE_MAX / 4u) / (size_t)iw) {
-        return SLIME_IO_ERR_INVALID_INPUT;
-    }
+    if (!w || !rgba || !iw || !ih || iw > 16384u || ih > 16384u || !out_img) return w ? SLIME_IO_ERR_INVALID_INPUT : SLIME_IO_ERR_STALE_HANDLE;
+    if ((size_t)ih > (SIZE_MAX / 4u) / (size_t)iw) return SLIME_IO_ERR_INVALID_INPUT;
     uint32_t slot = MAX_IMAGES;
-    for (uint32_t i = 0; i < MAX_IMAGES; i++) {
-        if (!w->images[i].alive) { slot = i; break; }
-    }
+    for (uint32_t i = 0; i < MAX_IMAGES; i++) if (!w->images[i].alive) { slot = i; break; }
     if (slot == MAX_IMAGES) return SLIME_IO_ERR_LIMIT_EXCEEDED;
     img_slot_t *im = &w->images[slot];
-    uint32_t next_gen = im->gen + 1u;
-    if (next_gen == 0) next_gen = 1u;
-    memset(im, 0, sizeof(*im));
-    im->gen = next_gen;
-    im->w = iw;
-    im->h = ih;
+    uint32_t next_gen = im->gen + 1u ? im->gen + 1u : 1u;
+    memset(im, 0, sizeof(*im)); im->gen = next_gen; im->w = iw; im->h = ih;
 #if defined(SLIME_HAS_SDL3)
     if (w->sdl_ren) {
         im->tex = SDL_CreateTexture(w->sdl_ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, (int)iw, (int)ih);
         if (!im->tex) return SLIME_IO_ERR_IO;
-        SDL_UpdateTexture(im->tex, NULL, rgba, (int)(iw * 4u));
-        SDL_SetTextureBlendMode(im->tex, SDL_BLENDMODE_BLEND);
-        im->alive = 1;
-        *out_img = make_handle(slot, im->gen);
-        return SLIME_IO_OK;
+        SDL_UpdateTexture(im->tex, NULL, rgba, (int)(iw * 4u)); SDL_SetTextureBlendMode(im->tex, SDL_BLENDMODE_BLEND);
+        im->alive = 1; *out_img = make_handle(slot, im->gen); return SLIME_IO_OK;
     }
 #endif
-    size_t bytes = (size_t)iw * (size_t)ih * 4u;
-    im->rgba = (uint8_t *)malloc(bytes);
+    size_t bytes = (size_t)iw * (size_t)ih * 4u; im->rgba = (uint8_t *)malloc(bytes);
     if (!im->rgba) return SLIME_IO_ERR_NO_SPACE;
-    memcpy(im->rgba, rgba, bytes);
-    im->alive = 1;
-    *out_img = make_handle(slot, im->gen);
-    return SLIME_IO_OK;
+    memcpy(im->rgba, rgba, bytes); im->alive = 1; *out_img = make_handle(slot, im->gen); return SLIME_IO_OK;
 }
-
 slime_io_err_t slime_desktop_image_destroy(slime_desktop_v1_t *ctx, uint64_t win, uint64_t image) {
-    win_slot_t *w = get_win(ctx, win);
-    img_slot_t *im = get_img(w, image);
+    win_slot_t *w = get_win(ctx, win); img_slot_t *im = get_img(w, image);
     if (!im) return SLIME_IO_ERR_STALE_HANDLE;
 #if defined(SLIME_HAS_SDL3)
     if (im->tex) { SDL_DestroyTexture(im->tex); im->tex = NULL; }
 #endif
-    free(im->rgba);
-    im->rgba = NULL;
-    im->alive = 0;
-    return SLIME_IO_OK;
+    free(im->rgba); im->rgba = NULL; im->alive = 0; return SLIME_IO_OK;
 }
-
-slime_io_err_t slime_desktop_draw_image(
-    slime_desktop_v1_t *ctx, uint64_t win, uint64_t image, float dx, float dy, float dw, float dh
-) {
-    win_slot_t *w = get_win(ctx, win);
-    img_slot_t *im = get_img(w, image);
+slime_io_err_t slime_desktop_draw_image(slime_desktop_v1_t *ctx, uint64_t win, uint64_t image, float dx, float dy, float dw, float dh) {
+    win_slot_t *w = get_win(ctx, win); img_slot_t *im = get_img(w, image);
     if (!im) return SLIME_IO_ERR_STALE_HANDLE;
 #if defined(SLIME_HAS_SDL3)
-    if (w->sdl_ren && im->tex) {
-        float s = w->scale;
-        SDL_FRect dst = {dx * s, dy * s, dw * s, dh * s};
-        SDL_RenderTexture(w->sdl_ren, im->tex, NULL, &dst);
-        return SLIME_IO_OK;
-    }
+    if (w->sdl_ren && im->tex) { float s = w->scale; SDL_FRect dst = {dx * s, dy * s, dw * s, dh * s}; SDL_RenderTexture(w->sdl_ren, im->tex, NULL, &dst); return SLIME_IO_OK; }
 #endif
     if (ensure_fb(w) != 0) return SLIME_IO_ERR_NO_SPACE;
-    float s = w->scale;
-    int32_t x0 = (int32_t)floorf(dx * s), y0 = (int32_t)floorf(dy * s);
-    int32_t pw = (int32_t)ceilf(dw * s), ph = (int32_t)ceilf(dh * s);
+    float s = w->scale; int32_t x0 = (int32_t)floorf(dx * s), y0 = (int32_t)floorf(dy * s), pw = (int32_t)ceilf(dw * s), ph = (int32_t)ceilf(dh * s);
     clip_rect_t cl = cur_clip(w);
     for (int32_t yy = 0; yy < ph; yy++) {
         uint32_t sy = (uint32_t)((size_t)yy * im->h / (size_t)(ph > 0 ? ph : 1));
         for (int32_t xx = 0; xx < pw; xx++) {
             uint32_t sx = (uint32_t)((size_t)xx * im->w / (size_t)(pw > 0 ? pw : 1));
             const uint8_t *sp = im->rgba + ((size_t)sy * im->w + sx) * 4u;
-            slime_rgba_t c = {sp[0], sp[1], sp[2], sp[3]};
-            sw_blend_px(w, x0 + xx, y0 + yy, c, cl);
+            sw_blend_px(w, x0 + xx, y0 + yy, (slime_rgba_t){sp[0], sp[1], sp[2], sp[3]}, cl);
         }
     }
     return SLIME_IO_OK;
 }
-
-slime_io_err_t slime_desktop_push_clip(
-    slime_desktop_v1_t *ctx, uint64_t win, float x, float y, float rw, float rh
-) {
+slime_io_err_t slime_desktop_push_clip(slime_desktop_v1_t *ctx, uint64_t win, float x, float y, float rw, float rh) {
     win_slot_t *w = get_win(ctx, win);
     if (!w) return SLIME_IO_ERR_STALE_HANDLE;
     if (w->clip_depth >= MAX_CLIPS) return SLIME_IO_ERR_LIMIT_EXCEEDED;
     float s = w->scale;
-    clip_rect_t next = {
-        (int32_t)floorf(x * s),
-        (int32_t)floorf(y * s),
-        (int32_t)ceilf(rw * s),
-        (int32_t)ceilf(rh * s)
-    };
-    clip_rect_t prev = cur_clip(w);
-    int32_t x0 = next.x > prev.x ? next.x : prev.x;
-    int32_t y0 = next.y > prev.y ? next.y : prev.y;
+    clip_rect_t next = {(int32_t)floorf(x * s), (int32_t)floorf(y * s), (int32_t)ceilf(rw * s), (int32_t)ceilf(rh * s)}, prev = cur_clip(w);
+    int32_t x0 = next.x > prev.x ? next.x : prev.x, y0 = next.y > prev.y ? next.y : prev.y;
     int32_t x1 = (next.x + next.w) < (prev.x + prev.w) ? (next.x + next.w) : (prev.x + prev.w);
     int32_t y1 = (next.y + next.h) < (prev.y + prev.h) ? (next.y + next.h) : (prev.y + prev.h);
-    w->clips[w->clip_depth].x = x0;
-    w->clips[w->clip_depth].y = y0;
-    w->clips[w->clip_depth].w = x1 > x0 ? x1 - x0 : 0;
-    w->clips[w->clip_depth].h = y1 > y0 ? y1 - y0 : 0;
-    w->clip_depth++;
+    w->clips[w->clip_depth++] = (clip_rect_t){x0, y0, x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0};
 #if defined(SLIME_HAS_SDL3)
     sdl_apply_clip(w);
 #endif
     return SLIME_IO_OK;
 }
-
 slime_io_err_t slime_desktop_pop_clip(slime_desktop_v1_t *ctx, uint64_t win) {
-    win_slot_t *w = get_win(ctx, win);
-    if (!w) return SLIME_IO_ERR_STALE_HANDLE;
+    win_slot_t *w = get_win(ctx, win); if (!w) return SLIME_IO_ERR_STALE_HANDLE;
     if (w->clip_depth > 0) w->clip_depth--;
 #if defined(SLIME_HAS_SDL3)
     sdl_apply_clip(w);
@@ -238,50 +147,42 @@ slime_io_err_t slime_desktop_load_font_memory(
     ctx->font_mem = copy;
     ctx->font_mem_len = len;
 #if defined(SLIME_HAS_SDL3_TTF)
-    for (size_t i = 0; i < ctx->font_count; i++) {
-        if (ctx->fonts[i].primary) TTF_CloseFont(ctx->fonts[i].primary);
-        if (ctx->fonts[i].fb_arabic) TTF_CloseFont(ctx->fonts[i].fb_arabic);
-        if (ctx->fonts[i].fb_cjk) TTF_CloseFont(ctx->fonts[i].fb_cjk);
-        if (ctx->fonts[i].fb_emoji) TTF_CloseFont(ctx->fonts[i].fb_emoji);
-    }
+    for (size_t i = 0; i < ctx->font_count; i++) close_font_entry(&ctx->fonts[i]);
     ctx->font_count = 0;
 #endif
     return SLIME_IO_OK;
 }
 
 #if defined(SLIME_HAS_SDL3_TTF) && defined(SLIME_HAS_SDL3)
-static uint32_t utf8_decode(const char *s, size_t n, size_t *step) {
-    uint8_t b0 = (uint8_t)s[0];
-    if (b0 < 0x80u) { *step = 1; return b0; }
-    if ((b0 & 0xE0u) == 0xC0u && n >= 2) {
-        *step = 2;
-        return ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)((uint8_t)s[1] & 0x3Fu);
-    }
-    if ((b0 & 0xF0u) == 0xE0u && n >= 3) {
-        *step = 3;
-        return ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)((uint8_t)s[1] & 0x3Fu) << 6) |
-               (uint32_t)((uint8_t)s[2] & 0x3Fu);
-    }
-    if ((b0 & 0xF8u) == 0xF0u && n >= 4) {
-        *step = 4;
-        return ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)((uint8_t)s[1] & 0x3Fu) << 12) |
-               ((uint32_t)((uint8_t)s[2] & 0x3Fu) << 6) | (uint32_t)((uint8_t)s[3] & 0x3Fu);
-    }
-    *step = 1;
-    return 0xFFFDu;
+static int is_emoji_cp(uint32_t cp) {
+    return (cp >= 0x1F000u && cp <= 0x1FAFFu) || (cp >= 0x2600u && cp <= 0x27BFu) ||
+           cp == 0x200Du || cp == 0xFE0Fu || cp == 0x20E3u ||
+           (cp >= 0x1F3FBu && cp <= 0x1F3FFu) || (cp >= 0x1F1E6u && cp <= 0x1F1FFu);
 }
 
-static int is_emoji_cp(uint32_t cp) {
-    return (cp >= 0x1F000u && cp <= 0x1FAFFu) || (cp >= 0x2600u && cp <= 0x27BFu);
+static int starts_keycap(uint32_t cp, const char *s, size_t n) {
+    if (!((cp >= '0' && cp <= '9') || cp == '#' || cp == '*') || n == 0u) return 0;
+    size_t k = 1u;
+    uint32_t c2 = utf8_decode(s, n, &k);
+    if (c2 == 0xFE0Fu && k < n) c2 = utf8_decode(s + k, n - k, &k);
+    return c2 == 0x20E3u;
 }
 
 static size_t next_emoji_run(const char *text, size_t len, size_t *pos, int *out_emoji) {
-    size_t start = *pos, step = 1;
-    int em = is_emoji_cp(utf8_decode(text + start, len - start, &step));
+    size_t start = *pos, step = 1u;
+    uint32_t first = utf8_decode(text + start, len - start, &step);
+    int em = is_emoji_cp(first) || starts_keycap(first, text + start + step, len - start - step);
     size_t cur = start + step;
+    int after_zwj = (first == 0x200Du);
     while (cur < len) {
-        size_t s2 = 1;
-        if (is_emoji_cp(utf8_decode(text + cur, len - cur, &s2)) != em) break;
+        size_t s2 = 1u;
+        uint32_t cp = utf8_decode(text + cur, len - cur, &s2);
+        if (em) {
+            if (!after_zwj && !is_emoji_cp(cp)) break;
+            after_zwj = (cp == 0x200Du);
+        } else if (is_emoji_cp(cp) || starts_keycap(cp, text + cur + s2, len - cur - s2)) {
+            break;
+        }
         cur += s2;
     }
     *pos = cur;
@@ -298,11 +199,14 @@ static float draw_text_run(
     float dw = (float)surf->w;
     float dh = (float)surf->h;
     float dy = 0.0f;
-    if (scale_down && dh > target_h * 1.15f) {
-        float k = target_h / dh;
-        dw *= k;
-        dh = target_h;
-        dy = (target_h - dh) * 0.5f;
+    if (scale_down) {
+        if (dh > target_h * 1.15f) {
+            float k = target_h / dh;
+            dw *= k;
+            dh = target_h;
+        } else if (dh < target_h) {
+            dy = (target_h - dh) * 0.5f;
+        }
     }
     SDL_Texture *tex = SDL_CreateTextureFromSurface(w->sdl_ren, surf);
     if (tex) {
