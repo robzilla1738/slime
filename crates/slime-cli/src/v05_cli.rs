@@ -29,8 +29,8 @@ use slime_interop::bind::{bind_header_to_package, BindOptions};
 use slime_lower::BuildProfile;
 use slime_lsp::json::{parse_json, JsonValue};
 use slime_pkg::{
-    add_package, compare_upgrade, compile_package_with_sources, compute_trust_card, parse_toml,
-    resolve_package_graph, sha256, AddRequest, CompilePkgOptions, TargetKind,
+    add_package_with_grants, compare_upgrade, compile_package_with_sources, compute_trust_card,
+    parse_toml, resolve_package_graph, sha256, AddGrants, AddRequest, CompilePkgOptions, TargetKind,
 };
 use slime_replay::slimerun::{
     decode_slimerun_bin, encode_slimerun_bin, ReplayFidelity, RunEvent, RunEventKind,
@@ -416,15 +416,13 @@ pub(crate) fn cmd_add(
             ed25519_sig: None,
         }
     };
-    let res = add_package(client, &req, TargetKind::Native)?;
-    if !caps.is_empty() || allow_trusted {
-        let manifest_path = client.join("slime.toml");
-        let text = fs::read_to_string(&manifest_path)
-            .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
-        let updated = apply_dep_grants(&text, &res.name, caps, allow_trusted)?;
-        fs::write(&manifest_path, updated)
-            .map_err(|e| format!("failed to write {}: {e}", manifest_path.display()))?;
-    }
+    let grants = AddGrants {
+        capabilities: caps.to_vec(),
+        allow_trusted,
+        allow_links: None,
+        allow_host_tools: Vec::new(),
+    };
+    let res = add_package_with_grants(client, &req, TargetKind::Native, &grants)?;
     if json {
         println!(
             r#"{{"schema_version":1,"name":"{}","version":"{}","vendor_dir":"{}","sha256":"{}","trust_card":{}}}"#,
@@ -681,160 +679,6 @@ fn upsert_trusted_path_dep(text: &str, dep_name: &str, rel_path: &str) -> Result
             out.push("[dependencies]".to_owned());
         }
         out.push(entry);
-    }
-    let mut joined = out.join("\n");
-    joined.push('\n');
-    parse_toml(&joined).map_err(|e| format!("updated slime.toml is invalid TOML: {e}"))?;
-    Ok(joined)
-}
-
-fn split_inline_toml_fields(inner: &str) -> Vec<&str> {
-    let mut fields = Vec::new();
-    let mut start = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut in_str = false;
-    let mut escaped = false;
-    for (idx, ch) in inner.char_indices() {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_str = true,
-            '[' | '{' => bracket_depth += 1,
-            ']' | '}' => bracket_depth = bracket_depth.saturating_sub(1),
-            ',' if bracket_depth == 0 => {
-                let part = inner[start..idx].trim();
-                if !part.is_empty() {
-                    fields.push(part);
-                }
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    let tail = inner[start..].trim();
-    if !tail.is_empty() {
-        fields.push(tail);
-    }
-    fields
-}
-
-fn format_caps_toml(caps: &[String]) -> String {
-    let list = caps
-        .iter()
-        .map(|c| format!("\"{}\"", json_escape(c)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("capabilities = [{list}]")
-}
-
-fn apply_dep_grants(
-    text: &str,
-    dep_name: &str,
-    caps: &[String],
-    allow_trusted: bool,
-) -> Result<String, String> {
-    let mut out = Vec::new();
-    let mut in_deps = false;
-    let mut in_dep_table = false;
-    let mut matched = false;
-    let mut wrote_caps = false;
-    let mut wrote_trusted = false;
-    let table_header = format!("[dependencies.{dep_name}]");
-    let quoted_table_header = format!("[dependencies.\"{dep_name}\"]");
-
-    let flush_table_missing =
-        |out: &mut Vec<String>, wrote_caps: &mut bool, wrote_trusted: &mut bool| {
-            if !caps.is_empty() && !*wrote_caps {
-                out.push(format_caps_toml(caps));
-                *wrote_caps = true;
-            }
-            if allow_trusted && !*wrote_trusted {
-                out.push("allow_trusted = true".to_owned());
-                *wrote_trusted = true;
-            }
-        };
-
-    for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') {
-            if in_dep_table {
-                flush_table_missing(&mut out, &mut wrote_caps, &mut wrote_trusted);
-            }
-            in_deps = t == "[dependencies]";
-            in_dep_table = t == table_header || t == quoted_table_header;
-            if in_dep_table {
-                matched = true;
-                wrote_caps = false;
-                wrote_trusted = false;
-            }
-            out.push(line.to_owned());
-            continue;
-        }
-        if in_dep_table {
-            if let Some((lhs, _)) = t.split_once('=') {
-                let key = lhs.trim();
-                if key == "capabilities" && !caps.is_empty() {
-                    out.push(format_caps_toml(caps));
-                    wrote_caps = true;
-                    continue;
-                }
-                if key == "allow_trusted" && allow_trusted {
-                    out.push("allow_trusted = true".to_owned());
-                    wrote_trusted = true;
-                    continue;
-                }
-            }
-            out.push(line.to_owned());
-            continue;
-        }
-        if in_deps {
-            if let Some((lhs, rhs)) = t.split_once('=') {
-                let lhs_key = lhs.trim().trim_matches('"');
-                if lhs_key == dep_name {
-                    let rhs_t = rhs.trim();
-                    if let Some(inner) = rhs_t.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-                        let mut kept: Vec<String> = split_inline_toml_fields(inner)
-                            .into_iter()
-                            .filter(|field| {
-                                let k = field.split_once('=').map_or("", |(k, _)| k.trim());
-                                !((k == "capabilities" && !caps.is_empty())
-                                    || (k == "allow_trusted" && allow_trusted))
-                            })
-                            .map(str::to_owned)
-                            .collect();
-                        if !caps.is_empty() {
-                            kept.push(format_caps_toml(caps));
-                        }
-                        if allow_trusted {
-                            kept.push("allow_trusted = true".to_owned());
-                        }
-                        out.push(format!("{} = {{ {} }}", lhs.trim(), kept.join(", ")));
-                        matched = true;
-                        continue;
-                    }
-                    return Err(format!(
-                        "dependency `{dep_name}` uses unsupported non-table syntax in slime.toml; use inline table `{{ ... }}` or `[dependencies.{dep_name}]`"
-                    ));
-                }
-            }
-        }
-        out.push(line.to_owned());
-    }
-    if in_dep_table {
-        flush_table_missing(&mut out, &mut wrote_caps, &mut wrote_trusted);
-    }
-    if !matched {
-        return Err(format!(
-            "dependency `{dep_name}` not found in slime.toml; cannot apply `--cap` / `--allow-trusted`"
-        ));
     }
     let mut joined = out.join("\n");
     joined.push('\n');

@@ -64,6 +64,12 @@ pub struct ResolvedPackage {
     pub private_items: BTreeSet<String>,
     /// Parsed `use` import declarations in this package.
     pub imports: Vec<ImportDecl>,
+    /// Native source/header/object/archive files inside this package (`rel_path -> sha256`).
+    pub native_inputs: BTreeMap<String, String>,
+    /// Undeclared build scripts or install hooks found inside this package.
+    pub install_actions: Vec<String>,
+    /// Symlinks found inside this package.
+    pub symlinks: Vec<String>,
 }
 
 impl ResolvedPackage {
@@ -192,7 +198,9 @@ impl PackageGraph {
             return;
         }
         if let Some(pkg) = self.packages.get(pkg_name) {
-            if pkg.manifest.package.as_ref().is_some_and(|m| m.trusted) || pkg.extern_c_symbols > 0
+            if pkg.manifest.package.as_ref().is_some_and(|m| m.trusted)
+                || pkg.extern_c_symbols > 0
+                || (!pkg.native_inputs.is_empty() && pkg.name != self.root_name)
             {
                 out.insert(pkg.name.clone());
             }
@@ -200,6 +208,113 @@ impl PackageGraph {
                 self.collect_trusted(dep_name, visited, out);
             }
         }
+    }
+
+    /// Returns the union of direct and transitive native link libraries for `pkg_name`.
+    pub fn transitive_links(&self, pkg_name: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        self.collect_meta_list(pkg_name, &mut visited, &mut out, |m| &m.links);
+        out
+    }
+
+    /// Returns the union of direct and transitive declared `host_tools` for `pkg_name`.
+    pub fn transitive_host_tools(&self, pkg_name: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        self.collect_meta_list(pkg_name, &mut visited, &mut out, |m| &m.host_tools);
+        out
+    }
+
+    fn collect_meta_list(
+        &self,
+        pkg_name: &str,
+        visited: &mut BTreeSet<String>,
+        out: &mut BTreeSet<String>,
+        pick: fn(&crate::manifest::PackageMeta) -> &[String],
+    ) {
+        if !visited.insert(pkg_name.to_owned()) {
+            return;
+        }
+        if let Some(pkg) = self.packages.get(pkg_name) {
+            if let Some(meta) = &pkg.manifest.package {
+                for item in pick(meta) {
+                    out.insert(item.clone());
+                }
+            }
+            for dep_name in pkg.deps.values() {
+                self.collect_meta_list(dep_name, visited, out, pick);
+            }
+        }
+    }
+
+    /// Returns the shortest dependency path from `start` to the first package matching `pred`.
+    pub fn shortest_path_matching(
+        &self,
+        start: &str,
+        pred: impl Fn(&ResolvedPackage) -> bool,
+    ) -> Option<Vec<String>> {
+        let mut queue = VecDeque::new();
+        let mut visited = BTreeSet::new();
+        if !visited.insert(start.to_owned()) {
+            return None;
+        }
+        queue.push_back(vec![start.to_owned()]);
+        while let Some(path) = queue.pop_front() {
+            let current = path.last()?;
+            let pkg = self.packages.get(current)?;
+            if pred(pkg) {
+                return Some(path);
+            }
+            for dep in pkg.deps.values() {
+                if visited.insert(dep.clone()) {
+                    let mut next = path.clone();
+                    next.push(dep.clone());
+                    queue.push_back(next);
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns the shortest dependency path from `root_name` to `target`.
+    pub fn dependency_path(&self, target: &str) -> Vec<String> {
+        self.shortest_path_matching(&self.root_name, |p| p.name == target)
+            .unwrap_or_else(|| vec![target.to_owned()])
+    }
+
+    /// Builds a full `root -> ... -> parent -> dep -> ... -> origin` display path,
+    /// preferring the deepest transitive package matching `culprit` (the origin introducing it)
+    /// rather than stopping at an intermediate wrapper that forwards the requirement.
+    pub fn dependency_path_via(
+        &self,
+        parent: &str,
+        dep_name: &str,
+        culprit: impl Fn(&ResolvedPackage) -> bool,
+    ) -> String {
+        let mut prefix = self.dependency_path(parent);
+        let mut queue = VecDeque::new();
+        let mut visited = BTreeSet::new();
+        let mut best: Option<Vec<String>> = None;
+        if visited.insert(dep_name.to_owned()) {
+            queue.push_back(vec![dep_name.to_owned()]);
+        }
+        while let Some(path) = queue.pop_front() {
+            let Some(current) = path.last() else { continue };
+            let Some(pkg) = self.packages.get(current) else { continue };
+            if culprit(pkg) {
+                best = Some(path.clone());
+            }
+            for dep in pkg.deps.values() {
+                if visited.insert(dep.clone()) {
+                    let mut next = path.clone();
+                    next.push(dep.clone());
+                    queue.push_back(next);
+                }
+            }
+        }
+        prefix.extend(best.unwrap_or_else(|| vec![dep_name.to_owned()]));
+        prefix.join(" -> ")
     }
 
     /// Builds a deterministic [`Lockfile`] from this resolved graph.
@@ -217,6 +332,18 @@ impl PackageGraph {
                 .package
                 .as_ref()
                 .and_then(|meta| meta.slime_requirement.clone());
+            let license = pkg
+                .manifest
+                .package
+                .as_ref()
+                .and_then(|meta| meta.license.clone());
+            let host_tools: Vec<String> = self.transitive_host_tools(&pkg.name).into_iter().collect();
+            let links: Vec<String> = self.transitive_links(&pkg.name).into_iter().collect();
+            let native_inputs_sha256 = if pkg.name == self.root_name {
+                None
+            } else {
+                crate::hash::native_inputs_digest(&pkg.native_inputs)
+            };
             packages.push(LockedPackage {
                 name: pkg.name.clone(),
                 version: pkg.version.clone(),
@@ -235,6 +362,11 @@ impl PackageGraph {
                 registry_log_seq: None,
                 registry_log_hash: None,
                 registry_log_pubkey: None,
+                license,
+                host_tools,
+                links,
+                native_inputs_sha256,
+                owner_pubkey: None,
             });
         }
         packages.sort_by(|a, b| a.name.cmp(&b.name));
@@ -452,6 +584,9 @@ struct PackageContent {
     sources: BTreeMap<PathBuf, String>,
     sha256: String,
     warnings: Vec<String>,
+    native_inputs: BTreeMap<String, String>,
+    install_actions: Vec<String>,
+    symlinks: Vec<String>,
 }
 
 struct PkgState {
@@ -691,7 +826,7 @@ impl<'a> Pass<'a> {
             ))
             .with_code("E0201")]
         })?;
-        let (sha256, mut sources) = hash_sources(
+        let (sha256, mut sources, scan) = hash_sources(
             canonical_dir,
             Some(manifest_source.as_bytes()),
             true,
@@ -716,6 +851,9 @@ impl<'a> Pass<'a> {
             sources,
             sha256,
             warnings,
+            native_inputs: scan.native_inputs,
+            install_actions: scan.install_actions,
+            symlinks: scan.symlinks,
         });
         self.cache.insert(canonical_dir.to_path_buf(), content.clone());
         Ok(content)
@@ -1573,6 +1711,9 @@ impl<'a> Pass<'a> {
                     public_symbols: BTreeMap::new(),
                     private_items: BTreeSet::new(),
                     imports: Vec::new(),
+                    native_inputs: state.content.native_inputs.clone(),
+                    install_actions: state.content.install_actions.clone(),
+                    symlinks: state.content.symlinks.clone(),
                 },
             );
         }

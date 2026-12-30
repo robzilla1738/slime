@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use crate::ed25519::verify_package_signature;
 use crate::lockfile::{verify_lockfile_for_target, LockedPackage, Lockfile};
 use crate::manifest::TargetKind;
-use crate::{hash::collect_slime_files, hash_package_dir, resolve_package_graph, DepSource, Manifest};
+use crate::{
+    hash::{collect_slime_files, native_inputs_digest, scan_package_safety},
+    hash_package_dir, resolve_package_graph, DepSource, Manifest,
+};
 
 /// Copy the manifest and its hashed sources into a client's versioned cache.
 /// Reject path dependencies because relocating them changes what they resolve to.
@@ -29,6 +32,29 @@ pub fn vendor_package(source: &Path, client: &Path) -> Result<PathBuf, String> {
                 dep.name, meta.name
             ));
         }
+    }
+    let safety = scan_package_safety(source)?;
+    if !safety.install_actions.is_empty() {
+        return Err(format!(
+            "undeclared install action in `{}`: [{}] (Slime installs are strictly passive)",
+            meta.name,
+            safety.install_actions.join(", ")
+        ));
+    }
+    if !safety.symlinks.is_empty() {
+        return Err(format!(
+            "symlink not permitted in `{}`: [{}]",
+            meta.name,
+            safety.symlinks.join(", ")
+        ));
+    }
+    if !safety.native_inputs.is_empty() && !meta.trusted {
+        let files: Vec<&str> = safety.native_inputs.keys().map(String::as_str).collect();
+        return Err(format!(
+            "undeclared native input in `{}`: [{}] requires `trusted = true`",
+            meta.name,
+            files.join(", ")
+        ));
     }
     let parent = client.join(".slime/vendor").join(&meta.name);
     let destination = parent.join(meta.version.to_string());
@@ -64,8 +90,29 @@ pub(crate) fn install_package_to(
             destination.display()
         ));
     }
+    let safety = scan_package_safety(source)?;
+    if !safety.install_actions.is_empty() {
+        return Err(format!(
+            "undeclared install action in `{}`: [{}] (Slime installs are strictly passive)",
+            meta.name,
+            safety.install_actions.join(", ")
+        ));
+    }
+    if !safety.symlinks.is_empty() {
+        return Err(format!(
+            "symlink not permitted in `{}`: [{}]",
+            meta.name,
+            safety.symlinks.join(", ")
+        ));
+    }
     let mut files = vec!["slime.toml".to_owned()];
     collect_slime_files(source, source, &mut files)?;
+    for rel in safety.native_inputs.keys() {
+        files.push(rel.clone());
+    }
+    files.sort();
+    files.dedup();
+    let expected_native_digest = native_inputs_digest(&safety.native_inputs);
     let entry = manifest
         .primary_entry(source)
         .ok_or("package has no entry file")?;
@@ -96,6 +143,8 @@ pub(crate) fn install_package_to(
         }
         if hash_package_dir(&stage)? != digest
             || Manifest::load(&stage.join("slime.toml"))? != *manifest
+            || native_inputs_digest(&scan_package_safety(&stage)?.native_inputs)
+                != expected_native_digest
         {
             return Err("package changed while staging. Retry from a stable source tree".into());
         }
@@ -144,8 +193,14 @@ fn ensure_content_store(source: &Path, store: &Path, digest: &str) -> Result<(),
     let stage = parent.join(format!(".store-{}-{nonce}", std::process::id()));
     let result = (|| -> Result<(), String> {
         fs::create_dir(&stage).map_err(|e| format!("cannot stage content store: {e}"))?;
+        let safety = scan_package_safety(source)?;
         let mut files = vec!["slime.toml".to_owned()];
         collect_slime_files(source, source, &mut files)?;
+        for rel in safety.native_inputs.keys() {
+            files.push(rel.clone());
+        }
+        files.sort();
+        files.dedup();
         for path in files {
             let to = stage.join(&path);
             if let Some(dir) = to.parent() {
@@ -213,8 +268,21 @@ pub fn create_offline_mirror(
 }
 
 fn copy_package_tree(source: &Path, destination: &Path) -> Result<(), String> {
+    let safety = scan_package_safety(source)?;
+    if !safety.symlinks.is_empty() {
+        return Err(format!(
+            "symlink not permitted in `{}`: [{}]",
+            source.display(),
+            safety.symlinks.join(", ")
+        ));
+    }
     let mut files = vec!["slime.toml".to_owned()];
     collect_slime_files(source, source, &mut files)?;
+    for rel in safety.native_inputs.keys() {
+        files.push(rel.clone());
+    }
+    files.sort();
+    files.dedup();
     if destination.exists() {
         let existing = hash_package_dir(destination)?;
         let expected = hash_package_dir(source)?;

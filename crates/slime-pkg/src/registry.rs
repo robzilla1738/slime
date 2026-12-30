@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::add::{parse_index_json, IndexEntry};
 use crate::ed25519::{decode_hex_exact, ed25519_verify, encode_hex, verify_package_signature, Ed25519Keypair};
-use crate::hash::{collect_slime_files, hash_package_dir, sha256_hex};
+use crate::hash::{collect_slime_files, hash_package_dir, scan_package_safety, sha256_hex};
 use crate::lockfile::LockedPackage;
 use crate::manifest::Manifest;
 
@@ -44,6 +44,8 @@ pub struct RegistryLogStatus {
     pub releases: usize,
     /// Current owner public key for every package name.
     pub owners: BTreeMap<String, String>,
+    /// Versions yanked via signed public-log entries.
+    pub yanked: BTreeSet<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +53,8 @@ pub(crate) struct RegistryPin {
     pub(crate) seq: u64,
     pub(crate) hash: String,
     pub(crate) log_pubkey: String,
+    pub(crate) owner_pubkey: String,
+    pub(crate) yanked: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -71,6 +75,13 @@ struct VerifiedLog {
     hashes: Vec<String>,
     entries: Vec<LogEntry>,
     revoked: BTreeSet<(String, String)>,
+    yanked: BTreeSet<(String, String)>,
+}
+
+pub(crate) fn is_hardened_registry(registry: &Path) -> bool {
+    registry_marker_path(registry).exists()
+        || log_entries_path(registry).exists()
+        || log_checkpoint_path(registry).exists()
 }
 
 /// Canonical lowercase registry package name policy.
@@ -92,10 +103,17 @@ pub(crate) fn validate_registry_name(name: &str) -> Result<(), String> {
 }
 
 fn normalized_name(name: &str) -> String {
-    name.chars()
+    let folded: String = name
+        .chars()
         .filter(|c| *c != '_')
         .flat_map(|c| c.to_lowercase())
-        .collect()
+        .map(|c| match c {
+            '1' | 'l' => 'i',
+            '0' => 'o',
+            other => other,
+        })
+        .collect();
+    folded.replace("rn", "m").replace("vv", "w")
 }
 
 fn check_lookalike_name(registry: &Path, name: &str) -> Result<(), String> {
@@ -309,6 +327,9 @@ fn parse_json_inner(s: &mut &str) -> Result<JsonValue, String> {
                     return Ok(JsonValue::Object(map));
                 }
                 let key = parse_json_str(s)?;
+                if map.contains_key(&key) {
+                    return Err(format!("duplicate JSON key `{key}`"));
+                }
                 *s = s.trim_start();
                 let Some(after_colon) = s.strip_prefix(':') else {
                     return Err("expected `:` in JSON object".to_owned());
@@ -419,6 +440,10 @@ fn owner_change_message(name: &str, old_pk: &str, new_pk: &str, seq: u64) -> Vec
     format!("slime-registry-owner-change-v1\n{name}\n{old_pk}\n{new_pk}\n{seq}").into_bytes()
 }
 
+fn yank_message(name: &str, version: &str, seq: u64) -> Vec<u8> {
+    format!("slime-registry-yank-v1\n{name}\n{version}\n{seq}").into_bytes()
+}
+
 fn read_entries(registry: &Path) -> Result<Vec<(LogEntry, String, String)>, String> {
     let path = log_entries_path(registry);
     let text = fs::read_to_string(&path)
@@ -459,6 +484,7 @@ fn verify_log_internal(registry: &Path) -> Result<VerifiedLog, String> {
 
     let raw = read_entries(registry)?;
     let mut revoked: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut yanked: BTreeSet<(String, String)> = BTreeSet::new();
     let mut releases: BTreeMap<(String, String), LogEntry> = BTreeMap::new();
     let mut names: BTreeSet<String> = BTreeSet::new();
     let mut hashes = Vec::new();
@@ -578,6 +604,43 @@ fn verify_log_internal(registry: &Path) -> Result<VerifiedLog, String> {
                 names.insert(entry.name.clone());
             }
             "yank" => {
+                let version = entry
+                    .version
+                    .clone()
+                    .ok_or("yank entry missing version")?;
+                let pk = entry
+                    .ed25519_pubkey
+                    .clone()
+                    .ok_or("yank entry missing signer public key")?;
+                let sig = entry
+                    .ed25519_sig
+                    .clone()
+                    .ok_or("yank entry missing signature")?;
+                let is_log_key = pk == marker_key;
+                let is_owner = owners.get(&entry.name) == Some(&pk)
+                    && !revoked.contains(&(entry.name.clone(), pk.clone()));
+                if !is_log_key && !is_owner {
+                    return Err(format!(
+                        "yank for `{}@{version}` is signed by `{pk}`, which is neither the current owner nor the registry log key",
+                        entry.name
+                    ));
+                }
+                if !releases.contains_key(&(entry.name.clone(), version.clone())) {
+                    return Err(format!(
+                        "yank for unknown release `{}@{version}`",
+                        entry.name
+                    ));
+                }
+                let signer = decode_hex_exact::<32>(&pk)?;
+                let sig_bytes = decode_hex_exact::<64>(&sig)?;
+                let msg = yank_message(&entry.name, &version, entry.seq);
+                if !ed25519_verify(&signer, &msg, &sig_bytes) {
+                    return Err(format!(
+                        "yank signature verification failed for `{}@{version}`",
+                        entry.name
+                    ));
+                }
+                yanked.insert((entry.name.clone(), version));
                 names.insert(entry.name.clone());
             }
             "revoke_key" => {
@@ -647,7 +710,15 @@ fn verify_log_internal(registry: &Path) -> Result<VerifiedLog, String> {
             let entry = entry.map_err(|e| format!("cannot read registry index: {e}"))?;
             let file = entry.file_name();
             let Some(file) = file.to_str() else { continue };
-            if file.ends_with(".yanked") {
+            if let Some(stem) = file.strip_suffix(".yanked") {
+                let Some((pkg_name, ver)) = stem.split_once('@') else {
+                    return Err(format!("malformed `.yanked` marker `{file}` in hardened registry"));
+                };
+                if !yanked.contains(&(pkg_name.to_owned(), ver.to_owned())) {
+                    return Err(format!(
+                        "unsigned `.yanked` marker `{file}` is not backed by the signed public log"
+                    ));
+                }
                 continue;
             }
             if !file.ends_with(".json") {
@@ -733,6 +804,27 @@ fn verify_log_internal(registry: &Path) -> Result<VerifiedLog, String> {
                 "registry content for `{name}@{version}` changed: expected `{sha}`, found `{digest}`"
             ));
         }
+        let safety = scan_package_safety(&content)?;
+        if !safety.install_actions.is_empty() {
+            return Err(format!(
+                "registry content for `{name}@{version}` contains forbidden install action: [{}]",
+                safety.install_actions.join(", ")
+            ));
+        }
+        if !safety.symlinks.is_empty() {
+            return Err(format!(
+                "registry content for `{name}@{version}` contains forbidden symlink: [{}]",
+                safety.symlinks.join(", ")
+            ));
+        }
+        if !safety.native_inputs.is_empty() {
+            let manifest = Manifest::load(&content.join("slime.toml"))?;
+            if !manifest.package.as_ref().is_some_and(|m| m.trusted) {
+                return Err(format!(
+                    "registry content for `{name}@{version}` contains undeclared native inputs without `trusted = true`"
+                ));
+            }
+        }
     }
     let _ = names;
     Ok(VerifiedLog {
@@ -742,10 +834,12 @@ fn verify_log_internal(registry: &Path) -> Result<VerifiedLog, String> {
             log_pubkey: cp_key,
             releases: releases.len(),
             owners,
+            yanked: yanked.clone(),
         },
         hashes,
         entries,
         revoked,
+        yanked,
     })
 }
 
@@ -815,8 +909,14 @@ fn append_entries(
 }
 
 fn copy_package_files(source: &Path, destination: &Path, manifest: &Manifest) -> Result<(), String> {
+    let safety = scan_package_safety(source)?;
     let mut files = vec!["slime.toml".to_owned()];
     collect_slime_files(source, source, &mut files)?;
+    for rel in safety.native_inputs.keys() {
+        files.push(rel.clone());
+    }
+    files.sort();
+    files.dedup();
     let entry = manifest
         .primary_entry(source)
         .ok_or("package has no entry file")?;
@@ -893,6 +993,26 @@ pub fn publish_registry_package(
     let name = meta.name.clone();
     validate_registry_name(&name)?;
     check_lookalike_name(registry, &name)?;
+    let safety = scan_package_safety(package_dir)?;
+    if !safety.install_actions.is_empty() {
+        return Err(format!(
+            "undeclared install action in `{name}`: [{}] (Slime installs are strictly passive)",
+            safety.install_actions.join(", ")
+        ));
+    }
+    if !safety.symlinks.is_empty() {
+        return Err(format!(
+            "symlink not permitted in `{name}`: [{}]",
+            safety.symlinks.join(", ")
+        ));
+    }
+    if !safety.native_inputs.is_empty() && !meta.trusted {
+        let files: Vec<&str> = safety.native_inputs.keys().map(String::as_str).collect();
+        return Err(format!(
+            "undeclared native input in `{name}`: [{}] requires `trusted = true`",
+            files.join(", ")
+        ));
+    }
 
     let digest = hash_package_dir(package_dir)?;
     let version = meta.version.to_string();
@@ -1049,6 +1169,58 @@ pub fn transfer_registry_owner(
     Ok(seq)
 }
 
+/// Records a signed yank in a hardened registry's append-only public log.
+/// Deleting the convenience `.yanked` marker file cannot un-yank a logged version.
+pub fn yank_registry_package(
+    registry: &Path,
+    name: &str,
+    version: &semver::Version,
+    signer_key: &Ed25519Keypair,
+    log_key: &Ed25519Keypair,
+) -> Result<u64, String> {
+    validate_registry_name(name)?;
+    let verified = verify_log_internal(registry)?;
+    if verified.status.log_pubkey != log_key.public_key_hex() {
+        return Err("yank requires the registry log signing key".to_owned());
+    }
+    let ver_str = version.to_string();
+    let release_exists = verified.entries.iter().any(|e| {
+        e.kind == "release" && e.name == name && e.version.as_deref() == Some(ver_str.as_str())
+    });
+    if !release_exists {
+        return Err(format!("package `{name}@{ver_str}` not found in registry public log"));
+    }
+    let signer_pk = signer_key.public_key_hex();
+    let is_log_key = signer_pk == verified.status.log_pubkey;
+    let is_owner = verified.status.owners.get(name) == Some(&signer_pk)
+        && !verified.revoked.contains(&(name.to_owned(), signer_pk.clone()));
+    if !is_log_key && !is_owner {
+        return Err(format!(
+            "key `{signer_pk}` is not authorized to yank `{name}@{ver_str}`"
+        ));
+    }
+    if verified.yanked.contains(&(name.to_owned(), ver_str.clone())) {
+        return Ok(verified.status.seq);
+    }
+    let next_seq = verified.status.seq + 1;
+    let sig = encode_hex(&signer_key.sign(&yank_message(name, &ver_str, next_seq)));
+    let entry = LogEntry {
+        kind: "yank".to_owned(),
+        name: name.to_owned(),
+        version: Some(ver_str.clone()),
+        ed25519_pubkey: Some(signer_pk),
+        ed25519_sig: Some(sig),
+        ..Default::default()
+    };
+    let (seq, _) = append_entries(registry, log_key, vec![entry])?;
+    let marker = registry.join("index").join(format!("{name}@{ver_str}.yanked"));
+    if !marker.exists() {
+        let _ = fs::File::create_new(&marker);
+    }
+    verify_log_internal(registry)?;
+    Ok(seq)
+}
+
 /// Revokes a package signing key in the public log so future releases and
 /// ownership changes using it are rejected.
 pub fn revoke_registry_key(
@@ -1110,19 +1282,18 @@ fn copy_dir(from: &Path, to: &Path, files: &mut u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Verifies that a registry index entry belongs to a verified public log and
-/// extends any pinned lockfile checkpoint without rollback or key changes.
+/// Verifies that a registry index entry belongs to a verified public log, checks
+/// yank status, enforces explicit owner changes, and extends any pinned lockfile checkpoint.
 pub(crate) fn verify_registry_entry(
     registry: &Path,
     name: &str,
     version: &str,
     entry_path: &str,
+    entry_pubkey: &str,
+    approved_pubkey_hex: Option<&str>,
     prior: Option<&LockedPackage>,
 ) -> Result<Option<RegistryPin>, String> {
-    let hardened = registry_marker_path(registry).exists()
-        || log_entries_path(registry).exists()
-        || log_checkpoint_path(registry).exists()
-        || entry_path.starts_with("content/sha256/");
+    let hardened = is_hardened_registry(registry) || entry_path.starts_with("content/sha256/");
     if !hardened {
         if let Some(pin) = prior {
             if pin.registry_log_seq.is_some() {
@@ -1144,13 +1315,24 @@ pub(crate) fn verify_registry_entry(
                 && e.version.as_deref() == Some(version)
         })
         .ok_or_else(|| format!("registry log has no release `{name}@{version}`"))?;
-    if release.version.as_deref() != Some(version) {
-        return Err(format!("registry log release mismatch for `{name}@{version}`"));
-    }
+    let current_owner = verified
+        .status
+        .owners
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| entry_pubkey.to_ascii_lowercase());
+    let release_pk = release
+        .ed25519_pubkey
+        .as_deref()
+        .unwrap_or(entry_pubkey)
+        .to_ascii_lowercase();
+    let yanked = verified.yanked.contains(&(name.to_owned(), version.to_owned()));
     let pin = RegistryPin {
         seq: verified.status.seq,
         hash: verified.status.head_hash.clone(),
         log_pubkey: verified.status.log_pubkey.clone(),
+        owner_pubkey: current_owner.clone(),
+        yanked,
     };
     if let Some(prior) = prior {
         if let Some(prior_seq) = prior.registry_log_seq {
@@ -1174,6 +1356,42 @@ pub(crate) fn verify_registry_entry(
                     return Err(format!(
                         "registry log signing key changed from pinned `{prior_pk}` to `{}`",
                         pin.log_pubkey
+                    ));
+                }
+            }
+        }
+        let prior_owner = prior
+            .owner_pubkey
+            .as_deref()
+            .or(prior.ed25519_pubkey.as_deref())
+            .map(str::to_ascii_lowercase);
+        if let Some(old_pk) = prior_owner {
+            if old_pk != release_pk {
+                let change_seq = verified
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|e| {
+                        e.kind == "owner_change"
+                            && e.name == name
+                            && e.ed25519_pubkey.as_deref().map(str::to_ascii_lowercase).as_deref()
+                                == Some(release_pk.as_str())
+                    })
+                    .map(|e| e.seq);
+                let approved = approved_pubkey_hex
+                    .is_some_and(|pk| pk.eq_ignore_ascii_case(&release_pk));
+                if !approved {
+                    let detail = match change_seq {
+                        Some(seq) => format!("owner_change logged at seq {seq}"),
+                        None => "no signed owner_change entry links these keys".to_owned(),
+                    };
+                    return Err(format!(
+                        "explicit owner change required for `{name}`: pinned owner `{old_pk}`, release key `{release_pk}` ({detail}); pass `--pubkey {release_pk}` to approve"
+                    ));
+                }
+                if change_seq.is_none() {
+                    return Err(format!(
+                        "unverified owner key swap for `{name}`: pinned `{old_pk}`, release `{release_pk}` with no signed `owner_change` entry"
                     ));
                 }
             }

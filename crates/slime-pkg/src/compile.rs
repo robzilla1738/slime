@@ -26,7 +26,7 @@ use crate::graph::{resolve_with_options, PackageGraph};
 use crate::iface::PackageInterface;
 use crate::lockfile::{verify_lockfile_for_target, Lockfile};
 use crate::manifest::{EntryKind, Manifest, TargetKind};
-use crate::trust::verify_package_permissions;
+use crate::trust::verify_package_permissions_with_files;
 
 /// Controls which root functions must satisfy foreign C/WASM ABI rules (`E0611`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -440,6 +440,7 @@ fn compile_graph_inner(
                 package.registry_log_seq = pin.registry_log_seq;
                 package.registry_log_hash = pin.registry_log_hash.clone();
                 package.registry_log_pubkey = pin.registry_log_pubkey.clone();
+                package.owner_pubkey = pin.owner_pubkey.clone();
             }
         }
     }
@@ -575,8 +576,12 @@ fn check_graph(
     if hir.diagnostics.has_errors() {
         return Err(hir.diagnostics.into_vec());
     }
-    // Enforce capability/`trusted` sandboxing before target-provider or body checks.
-    let perm_diags = verify_package_permissions(graph, Some(&hir));
+    // Enforce capability/`trusted`/passive-install sandboxing before target-provider or body checks.
+    let perm_diags = verify_package_permissions_with_files(
+        graph,
+        Some(&hir),
+        Some(&linked.package_files),
+    );
     if !perm_diags.is_empty() {
         return Err(perm_diags);
     }
