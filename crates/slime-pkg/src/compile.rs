@@ -22,7 +22,7 @@ use slime_lower::{
 };
 use slime_mir::Module as MirModule;
 
-use crate::graph::{resolve_with_replacement, PackageGraph};
+use crate::graph::{resolve_with_options, PackageGraph};
 use crate::iface::PackageInterface;
 use crate::lockfile::{verify_lockfile_for_target, Lockfile};
 use crate::manifest::{EntryKind, Manifest, TargetKind};
@@ -276,8 +276,35 @@ pub fn compile_package_with_sources(
     options: &CompilePkgOptions,
     sources: &mut SourceMap,
 ) -> Result<CompiledPackage, Vec<Diagnostic>> {
-    let (graph,linked) = resolve_with_replacement(pkg_dir, options.target, None, sources)?;
+    let (graph, linked) = resolve_with_options(
+        pkg_dir,
+        options.target,
+        None,
+        sources,
+        &[],
+        &BTreeMap::new(),
+        None,
+    )?;
     compile_graph(graph, linked, options, sources)
+}
+
+/// Compiles a package with explicit root feature selections enabled.
+pub fn compile_package_with_features(
+    pkg_dir: &Path,
+    options: &CompilePkgOptions,
+    features: &[String],
+) -> Result<CompiledPackage, Vec<Diagnostic>> {
+    let mut sources = SourceMap::new();
+    let (graph, linked) = resolve_with_options(
+        pkg_dir,
+        options.target,
+        None,
+        &mut sources,
+        features,
+        &BTreeMap::new(),
+        None,
+    )?;
+    compile_graph(graph, linked, options, &sources)
 }
 
 /// Compile a resident diagnostic snapshot with resolved direct-call bindings.
@@ -287,7 +314,15 @@ pub fn compile_package_tracking_calls(
     sources: &mut SourceMap,
     calls: &mut slime_check::DirectCalls,
 ) -> Result<CompiledPackage, Vec<Diagnostic>> {
-    let (graph, linked) = resolve_with_replacement(pkg_dir, options.target, None, sources)?;
+    let (graph, linked) = resolve_with_options(
+        pkg_dir,
+        options.target,
+        None,
+        sources,
+        &[],
+        &BTreeMap::new(),
+        None,
+    )?;
     let pkg = compile_graph_inner(graph, linked, options, sources, Some(calls))?;
     pkg.validate_entry(EntryContract::CheckOrTest)?;
     Ok(pkg)
@@ -375,8 +410,14 @@ fn compile_graph_inner(
                 continue;
             }
             let pin = expected.packages.iter().find(|p| p.name == package.name);
+            let legacy_source = pin.is_some_and(|p| {
+                (p.source.starts_with("path:") || p.source.starts_with("git:"))
+                    && p.sha256 == package.sha256
+                    && package.source == format!("sha256:{}", package.sha256)
+            });
             let Some((key, sig)) = pin.filter(|p| p.version == package.version
-                && p.sha256 == package.sha256 && p.source == package.source)
+                && p.sha256 == package.sha256
+                && (p.source == package.source || legacy_source))
                 .and_then(|p| p.ed25519_pubkey.as_ref().zip(p.ed25519_sig.as_ref()))
             else {
                 return Err(vec![Diagnostic::error(format!(
@@ -390,6 +431,11 @@ fn compile_graph_inner(
             }
             package.ed25519_pubkey = Some(key.clone());
             package.ed25519_sig = Some(sig.clone());
+            if let Some(pin) = pin {
+                package.registry_log_seq = pin.registry_log_seq;
+                package.registry_log_hash = pin.registry_log_hash.clone();
+                package.registry_log_pubkey = pin.registry_log_pubkey.clone();
+            }
         }
     }
 
@@ -461,7 +507,17 @@ pub fn compile_workspace(
     let mut out = Vec::new();
     for member in &manifest.workspace_members {
         let member_dir = workspace_dir.join(member);
-        out.push(compile_package(&member_dir, options)?);
+        let sources = &mut SourceMap::new();
+        let (graph, linked) = resolve_with_options(
+            &member_dir,
+            options.target,
+            None,
+            sources,
+            &[],
+            &manifest.overrides,
+            Some(workspace_dir),
+        )?;
+        out.push(compile_graph(graph, linked, options, sources)?);
     }
     Ok(out)
 }

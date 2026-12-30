@@ -6,7 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use slime_pkg::{
-    compile_package, compile_workspace, hash_package_dir, resolve_package_graph, verify_lockfile,
+    compile_package, compile_package_with_features, compile_workspace, create_offline_mirror,
+    hash_package_dir, resolve_package_graph, resolve_package_graph_with_features, verify_lockfile,
     CompilePkgOptions, Edition, Lockfile, Manifest, TargetKind,
 };
 use slime_vm::{Value, Vm};
@@ -118,12 +119,23 @@ fn version_ranges_select_highest_compatible_and_explain_conflicts() {
     for version in ["1.0.0", "1.2.0", "1.4.0", "2.0.0"] {
         let from = client.join(".slime/vendor/shared").join(version);
         let to = app.join(".slime/vendor/shared").join(version);
-        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::create_dir_all(to.parent().expect("parent")).expect("create parent");
         copy_tree(&from, &to);
     }
     let unified =
         resolve_package_graph(&app, TargetKind::Native).expect("compatible diamond unifies");
     assert_eq!(unified.packages["shared"].version, "1.2.0");
+
+    let reg_client = ws.join("reg_client");
+    write(
+        &reg_client.join("slime.toml"),
+        "[package]\nname = \"reg_client\"\nversion = \"1.0.0\"\n[dependencies]\nshared = { registry = \"/no/registry/needed\", version = \"^1.0\" }\n",
+    );
+    write(&reg_client.join("src/lib.slime"), "use shared.val\npub fn run() -> i32 { val() }");
+    copy_tree(&client.join(".slime/vendor"), &reg_client.join(".slime/vendor"));
+    let reg_graph = resolve_package_graph(&reg_client, TargetKind::Native)
+        .expect("registry range resolves from offline vendor cache without registry state");
+    assert_eq!(reg_graph.packages["shared"].version, "1.4.0");
 
     // Mutually incompatible ranges produce one conflict explanation naming both requesters.
     write_pkg(
@@ -142,15 +154,15 @@ fn version_ranges_select_highest_compatible_and_explain_conflicts() {
 }
 
 fn copy_tree(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let ty = entry.file_type().unwrap();
+    fs::create_dir_all(to).expect("create destination");
+    for entry in fs::read_dir(from).expect("read directory") {
+        let entry = entry.expect("directory entry");
+        let ty = entry.file_type().expect("file type");
         let dest = to.join(entry.file_name());
         if ty.is_dir() {
             copy_tree(&entry.path(), &dest);
         } else {
-            fs::copy(entry.path(), dest).unwrap();
+            fs::copy(entry.path(), dest).expect("copy file");
         }
     }
 }
@@ -289,7 +301,7 @@ fn workspace_mixed_editions_with_root_overrides() {
     let ws = temp_ws("workspace_override");
     write(
         &ws.join("slime.toml"),
-        "[workspace]\nmembers = [\"a\", \"b\"]\n[overrides]\nmath = { path = \"../patched\" }\n",
+        "[workspace]\nmembers = [\"a\", \"b\"]\n[overrides]\nmath = { path = \"patched\" }\n",
     );
     write_pkg(&ws.join("orig"), "math", "1.0.0", "", "pub fn value() -> i32 { 1 }");
     write_pkg(&ws.join("patched"), "math", "1.1.0", "", "pub fn value() -> i32 { 9 }");
@@ -313,11 +325,11 @@ fn workspace_mixed_editions_with_root_overrides() {
     for pkg in &compiled {
         if pkg.graph.root_name == "a" {
             assert_eq!(
-                pkg.graph.packages["a"].manifest.package.as_ref().unwrap().edition,
+                pkg.graph.packages["a"].manifest.package.as_ref().expect("pkg").edition,
                 Edition::V04
             );
             assert_eq!(
-                pkg.graph.packages["b"].manifest.package.as_ref().unwrap().edition,
+                pkg.graph.packages["b"].manifest.package.as_ref().expect("pkg").edition,
                 Edition::V05
             );
             assert_eq!(pkg.graph.packages["math"].version, "1.1.0");
@@ -378,10 +390,10 @@ fn offline_mirror_rebuild_is_deterministic_and_content_addressed() {
 
     // Copy only the manifest, source, vendor tree and lock to another directory/host.
     let host_b = ws.join("host_b_renamed");
-    fs::create_dir_all(host_b.join("src")).unwrap();
-    fs::copy(host_a.join("slime.toml"), host_b.join("slime.toml")).unwrap();
-    fs::copy(host_a.join("src/main.slime"), host_b.join("src/main.slime")).unwrap();
-    fs::copy(host_a.join("slime.lock"), host_b.join("slime.lock")).unwrap();
+    fs::create_dir_all(host_b.join("src")).expect("create src");
+    fs::copy(host_a.join("slime.toml"), host_b.join("slime.toml")).expect("copy manifest");
+    fs::copy(host_a.join("src/main.slime"), host_b.join("src/main.slime")).expect("copy source");
+    fs::copy(host_a.join("slime.lock"), host_b.join("slime.lock")).expect("copy lock");
     copy_tree(&host_a.join(".slime/vendor"), &host_b.join(".slime/vendor"));
     let rebuilt = compile_package(
         &host_b,
@@ -396,6 +408,39 @@ fn offline_mirror_rebuild_is_deterministic_and_content_addressed() {
     assert_eq!(rebuilt.lockfile.to_toml(), lock_text);
     let mut vm_b = Vm::new(&rebuilt.mir);
     assert_eq!(vm_b.call_by_name("main", vec![]), Ok(Value::I32(45)));
+
+    // The offline mirror API verifies the lock and preserves content-addressed copies.
+    let mirror = ws.join("mirror");
+    let mirrored = create_offline_mirror(&host_a, TargetKind::Native, &mirror)
+        .expect("offline mirror");
+    assert_eq!(mirrored, 3);
+    let math_digest = rebuilt
+        .lockfile
+        .packages
+        .iter()
+        .find(|p| p.name == "math")
+        .expect("math lock")
+        .sha256
+        .clone();
+    assert!(mirror.join(".slime/store/sha256").join(&math_digest).join("slime.toml").is_file());
+    let host_c = ws.join("host_c_from_mirror");
+    fs::create_dir_all(host_c.join("src")).expect("create src");
+    fs::copy(host_a.join("slime.toml"), host_c.join("slime.toml")).expect("copy manifest");
+    fs::copy(host_a.join("src/main.slime"), host_c.join("src/main.slime")).expect("copy source");
+    fs::copy(host_a.join("slime.lock"), host_c.join("slime.lock")).expect("copy lock");
+    copy_tree(&mirror.join(".slime/vendor"), &host_c.join(".slime/vendor"));
+    let from_mirror = compile_package(
+        &host_c,
+        &CompilePkgOptions {
+            target: TargetKind::Native,
+            locked: true,
+            offline: true,
+            ..Default::default()
+        },
+    )
+    .expect("mirror rebuild");
+    let mut vm_c = Vm::new(&from_mirror.mir);
+    assert_eq!(vm_c.call_by_name("main", vec![]), Ok(Value::I32(45)));
 
     // Missing and modified sources are detected before compiling.
     write(
@@ -416,7 +461,7 @@ fn offline_mirror_rebuild_is_deterministic_and_content_addressed() {
         modified.iter().any(|d| d.message.contains("content hash mismatch")),
         "{modified:?}"
     );
-    fs::remove_dir_all(host_b.join(".slime/vendor/math")).unwrap();
+    fs::remove_dir_all(host_b.join(".slime/vendor/math")).expect("remove vendor dir");
     let missing = compile_package(
         &host_b,
         &CompilePkgOptions {
@@ -431,6 +476,10 @@ fn offline_mirror_rebuild_is_deterministic_and_content_addressed() {
         missing.iter().any(|d| d.message.contains("math")),
         "{missing:?}"
     );
+    let tampered_mirror = ws.join("mirror_tampered");
+    let errs = create_offline_mirror(&host_b, TargetKind::Native, &tampered_mirror)
+        .expect_err("mirror refuses missing sources");
+    assert!(!errs.is_empty());
     let _ = fs::remove_dir_all(&ws);
 }
 
@@ -438,14 +487,21 @@ fn offline_mirror_rebuild_is_deterministic_and_content_addressed() {
 fn lockfile_locks_compiler_target_and_interface_constraints() {
     let ws = temp_ws("lock_constraints");
     let pkg = ws.join("pkg");
-    write_pkg(&pkg, "demo", "1.0.0", "", "pub fn value() -> i32 { 1 }");
+    write_pkg(
+        &pkg,
+        "demo",
+        "1.0.0",
+        "slime = \">=0.0.8\"",
+        "pub fn value() -> i32 { 1 }",
+    );
     let graph = resolve_package_graph(&pkg, TargetKind::Native).expect("resolve");
     let lock = graph.to_lockfile();
     let text = lock.to_toml();
     assert!(text.contains("toolchain = \"slime-"), "{text}");
     assert!(text.contains("interface_version = 1"), "{text}");
     assert!(text.contains("type_projection_version = 1"), "{text}");
-    let entry = lock.packages.iter().find(|p| p.name == "demo").unwrap();
+    assert!(text.contains("slime = \">=0.0.8\""), "{text}");
+    let entry = lock.packages.iter().find(|p| p.name == "demo").expect("demo lock");
     assert!(entry.source.starts_with("sha256:"), "content addressed source: {}", entry.source);
     let reparsed = Lockfile::parse(&text).expect("lock parses");
     assert_eq!(reparsed, lock);
@@ -476,6 +532,41 @@ fn lockfile_locks_compiler_target_and_interface_constraints() {
     let mut altered = legacy.clone();
     altered.packages[0].sha256 = "00".repeat(32);
     assert!(verify_lockfile(&lock, &altered).is_err());
+
+    // Compiling with a lock whose interface constraint changed fails before checking code.
+    lock.save(&pkg.join("slime.lock")).expect("save lock");
+    compile_package(
+        &pkg,
+        &CompilePkgOptions {
+            target: TargetKind::Native,
+            locked: true,
+            offline: true,
+            ..Default::default()
+        },
+    )
+    .expect("locked compile with matching interface constraint");
+    fs::write(
+        pkg.join("slime.lock"),
+        text.replace("interface_version = 1", "interface_version = 2"),
+    )
+    .expect("write changed interface lock");
+    let interface_err = compile_package(
+        &pkg,
+        &CompilePkgOptions {
+            target: TargetKind::Native,
+            locked: true,
+            offline: true,
+            ..Default::default()
+        },
+    )
+    .expect_err("changed interface constraint must fail locked compile");
+    assert!(
+        interface_err.iter().any(|d| {
+            d.code.as_ref().is_some_and(|c| c.0 == "E0221")
+                && d.message.contains("interface version mismatch")
+        }),
+        "{interface_err:?}"
+    );
     let _ = fs::remove_dir_all(&ws);
 }
 
@@ -554,5 +645,113 @@ fn same_inputs_in_different_paths_yield_the_same_graph() {
     let names_a: BTreeSet<_> = ga.packages.keys().cloned().collect();
     let names_b: BTreeSet<_> = gb.packages.keys().cloned().collect();
     assert_eq!(names_a, names_b);
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn target_specific_features_and_root_feature_selection_work() {
+    let ws = temp_ws("target_features");
+    let base = ws.join("base");
+    write_pkg(&base, "base", "1.0.0", "", "pub fn b() -> i32 { 2 }");
+    let web_dep = ws.join("web_dep");
+    write_pkg(&web_dep, "web_dep", "1.0.0", "", "pub fn w() -> i32 { 5 }");
+    let dep = ws.join("dep");
+    write_pkg(
+        &dep,
+        "dep",
+        "1.0.0",
+        "[features]\nweb_extra = [\"dep:web_dep\"]\nopt = [\"dep:opt_dep\"]\n[dependencies]\nbase = \"../base\"\nopt_dep = { path = \"../opt_dep\", optional = true }\n[target.web.dependencies]\nweb_dep = { path = \"../web_dep\", optional = true }",
+        "use base.b\npub fn value() -> i32 { b() }",
+    );
+    let opt_dep = ws.join("opt_dep");
+    write_pkg(&opt_dep, "opt_dep", "1.0.0", "", "pub fn o() -> i32 { 7 }");
+    let app = ws.join("app");
+    write_pkg(
+        &app,
+        "app",
+        "1.0.0",
+        "[dependencies]\ndep = { path = \"../dep\", default_features = false }\n[target.web.dependencies]\ndep = { path = \"../dep\", default_features = false, features = [\"web_extra\"] }",
+        "use dep.value\npub fn run() -> i32 { value() }",
+    );
+    let native = resolve_package_graph(&app, TargetKind::Native).expect("native resolves");
+    assert!(!native.packages.contains_key("web_dep"));
+    assert!(native.packages["dep"].enabled_features.is_empty());
+    let web = resolve_package_graph(&app, TargetKind::Web).expect("web resolves");
+    assert!(web.packages.contains_key("web_dep"));
+    assert!(web.packages["dep"].enabled_features.contains("web_extra"));
+    let web_lock_obj = web.to_lockfile();
+    let web_lock = web_lock_obj.to_toml();
+    assert!(web_lock.contains("features = [\"web_extra\"]"), "{web_lock}");
+    let mut changed_features = web_lock_obj.clone();
+    changed_features
+        .packages
+        .iter_mut()
+        .find(|p| p.name == "dep")
+        .expect("dep lock")
+        .features = vec!["other".into()];
+    assert!(verify_lockfile(&web_lock_obj, &changed_features).is_err());
+
+    let root = ws.join("root_opt");
+    write_pkg(
+        &root,
+        "root_opt",
+        "1.0.0",
+        "[features]\nopt = [\"dep/opt\"]\n[dependencies]\ndep = { path = \"../dep\", default_features = false }",
+        "use dep.value\npub fn main() -> i32 { value() }",
+    );
+    let plain = resolve_package_graph(&root, TargetKind::Native).expect("plain resolves");
+    assert!(!plain.packages.contains_key("opt_dep"));
+    let enabled = resolve_package_graph_with_features(&root, TargetKind::Native, &["opt".into()])
+        .expect("root feature enables optional dependency");
+    assert!(enabled.packages.contains_key("opt_dep"));
+    assert!(enabled.packages["dep"].enabled_features.contains("opt"));
+    let compiled = compile_package_with_features(
+        &root,
+        &CompilePkgOptions::default(),
+        &["opt".into()],
+    )
+    .expect("compiled root feature selection");
+    let mut vm = Vm::new(&compiled.mir);
+    assert_eq!(vm.call_by_name("main", vec![]), Ok(Value::I32(2)));
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn cycles_and_missing_modules_are_detected_before_compiling() {
+    let ws = temp_ws("precompile");
+    let a = ws.join("a");
+    let b = ws.join("b");
+    write_pkg(
+        &a,
+        "a",
+        "1.0.0",
+        "[dependencies]\nb = \"../b\"",
+        "pub fn broken( -> i32 { }",
+    );
+    write_pkg(
+        &b,
+        "b",
+        "1.0.0",
+        "[dependencies]\na = \"../a\"",
+        "pub fn broken( -> i32 { }",
+    );
+    let errs = compile_package(&a, &CompilePkgOptions::default())
+        .expect_err("cycle must fail before compiling invalid sources");
+    assert!(
+        errs.iter().any(|d| {
+            d.code.as_ref().is_some_and(|c| c.0 == "E0212")
+                && d.message.contains("->")
+        }),
+        "{errs:?}"
+    );
+    assert!(
+        errs.iter().all(|d| d.code.as_ref().is_some_and(|c| c.0 == "E0212")),
+        "cycle must be reported before type errors: {errs:?}"
+    );
+    let missing = ws.join("missing_mod");
+    write_pkg(&missing, "missing_mod", "1.0.0", "", "mod gone\npub fn main() -> i32 { 0 }");
+    let errs = compile_package(&missing, &CompilePkgOptions::default())
+        .expect_err("missing module must fail before compiling");
+    assert!(errs.iter().any(|d| d.message.contains("gone")), "{errs:?}");
     let _ = fs::remove_dir_all(&ws);
 }

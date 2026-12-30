@@ -1,11 +1,13 @@
 //! Dependency and module graph resolver supporting canonical package identities,
-//! diamond unification, symlink canonicalization, target-specific dependencies,
-//! shortest-path cycle detection, `use pkg.mod.{item as alias}` imports, and private-by-default
-//! visibility enforcement.
+//! semantic version ranges, features and optional dependencies, overrides,
+//! target-specific dependencies, content-addressed sources, diamond unification,
+//! symlink canonicalization, shortest-path cycle detection, conflict explanations,
+//! `use pkg.mod.{item as alias}` imports, and private-by-default visibility.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use slime_diagnostics::{Diagnostic, FileId, SourceMap};
 use crate::linked_source::LinkedSource;
@@ -14,7 +16,7 @@ use slime_syntax::parse;
 
 use crate::hash::hash_sources;
 use crate::lockfile::{LockedPackage, Lockfile, LOCKFILE_VERSION, TOOLCHAIN_VERSION};
-use crate::manifest::{Manifest, TargetKind};
+use crate::manifest::{DepSource, DepSpec, Manifest, TargetKind};
 
 /// Resolved local package node inside a [`PackageGraph`].
 #[derive(Clone, Debug)]
@@ -42,6 +44,10 @@ pub struct ResolvedPackage {
     pub sha256: String,
     /// Optional pinned Git commit hash if loaded from a `git` dependency.
     pub git_rev: Option<String>,
+    /// Source kind (`path`, `vendor`, `registry`, `git`) for provenance diagnostics.
+    pub origin: String,
+    /// Active features enabled for this package in the resolved graph.
+    pub enabled_features: BTreeSet<String>,
     /// Direct `uses` capabilities declared by non-test items in this package.
     pub direct_capabilities: BTreeSet<String>,
     /// Number of `extern "c"` declarations inside this package.
@@ -203,21 +209,19 @@ impl PackageGraph {
             let mut deps: Vec<String> = pkg.deps.values().cloned().collect();
             deps.sort();
             deps.dedup();
-            let source = if let Some(rev) = &pkg.git_rev {
-                format!("git:{rev}")
-            } else if pkg.name == self.root_name {
-                format!("path:{}", pkg.name)
-            } else {
-                format!("path:{}", pkg.root.file_name().unwrap_or_default().to_string_lossy())
-            };
             let capabilities: Vec<String> = self.transitive_capabilities(&pkg.name).into_iter().collect();
             let trusted = !self.trusted_closure(&pkg.name).is_empty();
+            let features: Vec<String> = pkg.enabled_features.iter().cloned().collect();
+            let slime_requirement = pkg
+                .manifest
+                .package
+                .as_ref()
+                .and_then(|meta| meta.slime_requirement.clone());
             packages.push(LockedPackage {
                 name: pkg.name.clone(),
                 version: pkg.version.clone(),
-                // The checkout directory is not part of the root package identity.
-                // Imported paths remain pinned by their declaring manifests.
-                source,
+                // Content-addressed source identity: bytes, not checkout location.
+                source: format!("sha256:{}", pkg.sha256),
                 sha256: pkg.sha256.clone(),
                 dependencies: deps,
                 git_rev: pkg.git_rev.clone(),
@@ -225,6 +229,12 @@ impl PackageGraph {
                 ed25519_sig: None,
                 capabilities,
                 trusted,
+                features,
+                origin: Some(pkg.origin.clone()),
+                slime_requirement,
+                registry_log_seq: None,
+                registry_log_hash: None,
+                registry_log_pubkey: None,
             });
         }
         packages.sort_by(|a, b| a.name.cmp(&b.name));
@@ -238,6 +248,8 @@ impl PackageGraph {
             toolchain: TOOLCHAIN_VERSION.to_owned(),
             targets,
             packages,
+            interface_version: Some(crate::iface::PACKAGE_IFACE_VERSION),
+            type_projection_version: Some(crate::iface::TYPE_PROJECTION_VERSION),
         }
     }
 
@@ -262,6 +274,24 @@ pub fn resolve_package_graph(
     resolve_with_replacement(root_dir, target, None, &mut SourceMap::new()).map(|(graph, _)| graph)
 }
 
+/// Resolves a local package with root feature selections enabled.
+pub fn resolve_package_graph_with_features(
+    root_dir: &Path,
+    target: TargetKind,
+    features: &[String],
+) -> Result<PackageGraph, Vec<Diagnostic>> {
+    resolve_with_options(
+        root_dir,
+        target,
+        None,
+        &mut SourceMap::new(),
+        features,
+        &BTreeMap::new(),
+        None,
+    )
+    .map(|(graph, _)| graph)
+}
+
 /// The comparison models a new vendor pin without writing the manifest.
 #[derive(Clone, Copy)]
 pub(crate) struct Replacement<'a> {
@@ -276,7 +306,35 @@ pub(crate) fn resolve_with_replacement(
     replacement: Option<Replacement<'_>>,
     sources: &mut SourceMap,
 ) -> Result<(PackageGraph, LinkedSource), Vec<Diagnostic>> {
-    let mut graph = load_graph(root_dir, target, replacement, None)?;
+    resolve_with_options(
+        root_dir,
+        target,
+        replacement,
+        sources,
+        &[],
+        &BTreeMap::new(),
+        None,
+    )
+}
+
+pub(crate) fn resolve_with_options(
+    root_dir: &Path,
+    target: TargetKind,
+    replacement: Option<Replacement<'_>>,
+    sources: &mut SourceMap,
+    features: &[String],
+    extra_overrides: &BTreeMap<String, DepSpec>,
+    extra_overrides_base: Option<&Path>,
+) -> Result<(PackageGraph, LinkedSource), Vec<Diagnostic>> {
+    let mut graph = load_graph_with_options(
+        root_dir,
+        target,
+        replacement,
+        None,
+        features,
+        extra_overrides,
+        extra_overrides_base,
+    )?;
     let linked = LinkedSource::resolve(&mut graph, sources)?;
     Ok((graph, linked))
 }
@@ -289,15 +347,29 @@ pub(crate) fn load_graph(
     replacement: Option<Replacement<'_>>,
     overlay: Option<(&Path, &str)>,
 ) -> Result<PackageGraph, Vec<Diagnostic>> {
+    load_graph_with_options(
+        root_dir,
+        target,
+        replacement,
+        overlay,
+        &[],
+        &BTreeMap::new(),
+        None,
+    )
+}
+
+pub(crate) fn load_graph_with_options(
+    root_dir: &Path,
+    target: TargetKind,
+    replacement: Option<Replacement<'_>>,
+    overlay: Option<(&Path, &str)>,
+    features: &[String],
+    extra_overrides: &BTreeMap<String, DepSpec>,
+    extra_overrides_base: Option<&Path>,
+) -> Result<PackageGraph, Vec<Diagnostic>> {
     let canonical_root = canonicalize_dir(root_dir).map_err(|msg| {
         vec![Diagnostic::error(msg).with_code("E0201")]
     })?;
-
-    let mut packages: BTreeMap<String, ResolvedPackage> = BTreeMap::new();
-    let mut path_to_name: BTreeMap<PathBuf, String> = BTreeMap::new();
-    let mut diagnostics = Vec::new();
-    let mut warnings = Vec::new();
-    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     let resolver = Resolver {
         replacement,
@@ -305,43 +377,1414 @@ pub(crate) fn load_graph(
         vendor_root: canonical_root.join(".slime/vendor"),
         target,
     };
-    let root_name = load_recursive(
-        &canonical_root,
-        &resolver,
-        &mut packages,
-        &mut path_to_name,
-        &mut edges,
-        &mut diagnostics,
-        &mut warnings,
-    )?;
-
-    if !diagnostics.is_empty() {
-        return Err(diagnostics);
+    let mut cache: BTreeMap<PathBuf, Rc<PackageContent>> = BTreeMap::new();
+    let mut input_constraints: BTreeMap<String, Vec<Constraint>> = BTreeMap::new();
+    for iteration in 0..32 {
+        let mut pass = Pass {
+            root_dir: root_dir.to_path_buf(),
+            canonical_root: canonical_root.clone(),
+            resolver: &resolver,
+            input_constraints: &input_constraints,
+            extra_overrides,
+            extra_overrides_base,
+            features: features.to_vec(),
+            cache: &mut cache,
+            packages: BTreeMap::new(),
+            path_to_name: BTreeMap::new(),
+            queue: VecDeque::new(),
+            queued: BTreeSet::new(),
+            constraint_entries: BTreeMap::new(),
+            available_versions: BTreeMap::new(),
+            diagnostics: Vec::new(),
+            unresolved: false,
+            unstable: false,
+            root_name: None,
+            overrides: BTreeMap::new(),
+            used_overrides: BTreeSet::new(),
+            deferred_roots: BTreeMap::new(),
+            range_packages: BTreeSet::new(),
+        };
+        let outcome = pass.run()?;
+        match outcome {
+            PassOutcome::Retry(constraints) => {
+                input_constraints = constraints;
+                if iteration == 31 {
+                    return Err(vec![Diagnostic::error(
+                        "dependency resolution did not converge after 32 passes",
+                    )
+                    .with_code("E0213")]);
+                }
+            }
+            PassOutcome::Finished(graph) => return Ok(graph),
+        }
     }
-
-    if root_dir != canonical_root {
-        packages.get_mut(&root_name).expect("resolved root")
-            .resolution_aliases.push(root_dir.to_owned());
-    }
-
-    // Shortest-path cycle detection across package dependency graph.
-    if let Some(cycle) = find_shortest_cycle(&edges) {
-        diagnostics.push(
-            Diagnostic::error(format!(
-                "cyclic package dependency detected: {}",
-                cycle.join(" -> ")
-            ))
-            .with_code("E0212"),
-        );
-        return Err(diagnostics);
-    }
-
-    // Compute deterministic topological order (dependencies before dependents).
-    let topo_order = topo_sort(&edges);
-
-    Ok(PackageGraph {target, root_name, packages, topo_order, warnings})
+    unreachable!("loop returns")
 }
 
+#[derive(Clone, Debug)]
+struct FeatureRequest {
+    requester: String,
+    implicit_default: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Constraint {
+    requester: String,
+    alias: String,
+    requirement: String,
+    chain: Vec<String>,
+}
+
+impl Constraint {
+    fn matches(&self, version: &semver::Version) -> bool {
+        semver::VersionReq::parse(&self.requirement)
+            .map(|req| req.matches(version))
+            .unwrap_or(false)
+    }
+}
+
+#[derive(Clone)]
+struct PackageContent {
+    manifest: Manifest,
+    manifest_source: String,
+    entry_file: PathBuf,
+    entry_source: String,
+    sources: BTreeMap<PathBuf, String>,
+    sha256: String,
+    warnings: Vec<String>,
+}
+
+struct PkgState {
+    root: PathBuf,
+    content: Rc<PackageContent>,
+    origin: String,
+    git_rev: Option<String>,
+    chain: Vec<String>,
+    requested: BTreeMap<String, Vec<FeatureRequest>>,
+    enabled_features: BTreeSet<String>,
+    activated_optional: BTreeSet<String>,
+    dep_feature_requests: BTreeMap<String, BTreeSet<String>>,
+    edges: BTreeMap<String, EdgeRecord>,
+    deps: BTreeMap<String, String>,
+    resolution_aliases: Vec<PathBuf>,
+    feature_plan_signature: Option<BTreeSet<String>>,
+}
+
+#[derive(Clone)]
+struct EdgeRecord {
+    dep_name: String,
+    root: PathBuf,
+}
+
+#[derive(Default)]
+struct FeaturePlan {
+    enabled: BTreeSet<String>,
+    activated_optional: BTreeSet<String>,
+    dep_features: BTreeMap<String, BTreeSet<String>>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+struct Pass<'a> {
+    root_dir: PathBuf,
+    canonical_root: PathBuf,
+    resolver: &'a Resolver<'a>,
+    input_constraints: &'a BTreeMap<String, Vec<Constraint>>,
+    extra_overrides: &'a BTreeMap<String, DepSpec>,
+    extra_overrides_base: Option<&'a Path>,
+    features: Vec<String>,
+    cache: &'a mut BTreeMap<PathBuf, Rc<PackageContent>>,
+    packages: BTreeMap<String, PkgState>,
+    path_to_name: BTreeMap<PathBuf, String>,
+    queue: VecDeque<String>,
+    queued: BTreeSet<String>,
+    constraint_entries: BTreeMap<(String, String), (String, Vec<Constraint>)>,
+    available_versions: BTreeMap<String, Vec<semver::Version>>,
+    diagnostics: Vec<Diagnostic>,
+    unresolved: bool,
+    unstable: bool,
+    root_name: Option<String>,
+    overrides: BTreeMap<String, (DepSpec, PathBuf)>,
+    used_overrides: BTreeSet<String>,
+    deferred_roots: BTreeMap<String, (PathBuf, PathBuf)>,
+    range_packages: BTreeSet<String>,
+}
+
+enum PassOutcome {
+    Retry(BTreeMap<String, Vec<Constraint>>),
+    Finished(PackageGraph),
+}
+
+struct ResolvedEdge {
+    dep_name: String,
+    root: PathBuf,
+}
+
+impl<'a> Pass<'a> {
+    fn run(&mut self) -> Result<PassOutcome, Vec<Diagnostic>> {
+        let root_chain = vec!["<root>".to_owned()];
+        let canonical_root = self.canonical_root.clone();
+        let root_content = self.load_content(&canonical_root, &root_chain).map_err(|mut e| {
+            e.sort_by_key(|d| (d.code.as_ref().map(|c| c.0), d.message.clone()));
+            e
+        })?;
+        let meta = root_content
+            .manifest
+            .package
+            .as_ref()
+            .expect("loaded package")
+            .clone();
+        let root_name = meta.name.clone();
+        self.root_name = Some(root_name.clone());
+
+        let mut overrides: BTreeMap<String, (DepSpec, PathBuf)> = BTreeMap::new();
+        if let Some(base) = self.extra_overrides_base {
+            for (name, spec) in self.extra_overrides {
+                overrides.insert(name.clone(), (spec.clone(), base.to_path_buf()));
+            }
+        }
+        for (name, spec) in &root_content.manifest.overrides {
+            overrides.insert(name.clone(), (spec.clone(), self.canonical_root.clone()));
+        }
+        self.overrides = overrides;
+
+        let mut requested: BTreeMap<String, Vec<FeatureRequest>> = BTreeMap::new();
+        for feature in &self.features {
+            requested
+                .entry(feature.clone())
+                .or_default()
+                .push(FeatureRequest {
+                    requester: format!("--features of `{root_name}`"),
+                    implicit_default: false,
+                });
+        }
+        if root_content.manifest.features.contains_key("default") {
+            requested
+                .entry("default".to_owned())
+                .or_default()
+                .push(FeatureRequest {
+                    requester: format!("default features of `{root_name}`"),
+                    implicit_default: true,
+                });
+        }
+        let root_state = PkgState {
+            root: self.canonical_root.clone(),
+            content: root_content,
+            origin: "path".to_owned(),
+            git_rev: None,
+            chain: vec![root_name.clone()],
+            requested,
+            enabled_features: BTreeSet::new(),
+            activated_optional: BTreeSet::new(),
+            dep_feature_requests: BTreeMap::new(),
+            edges: BTreeMap::new(),
+            deps: BTreeMap::new(),
+            resolution_aliases: Vec::new(),
+            feature_plan_signature: None,
+        };
+        self.packages.insert(root_name.clone(), root_state);
+        self.path_to_name
+            .insert(self.canonical_root.clone(), root_name.clone());
+        self.enqueue(root_name);
+
+        while let Some(name) = self.queue.pop_front() {
+            self.queued.remove(&name);
+            self.process_package(&name);
+        }
+
+        let collected = self.collect_constraints();
+        let conflicts = self.find_conflicts(&collected);
+        let settled = constraints_equal(&collected, self.input_constraints);
+        if !conflicts.is_empty() && !settled {
+            return Ok(PassOutcome::Retry(collected));
+        }
+
+        let mut diagnostics = self.diagnostics.clone();
+        diagnostics.sort_by_key(|d| (d.code.as_ref().map(|c| c.0), d.message.clone()));
+        diagnostics.dedup_by_key(|d| (d.code.as_ref().map(|c| c.0), d.message.clone()));
+        if !diagnostics.is_empty() {
+            return Err(diagnostics);
+        }
+        if !conflicts.is_empty() {
+            return Err(conflicts);
+        }
+        if !self.deferred_roots.is_empty() {
+            let mut out = Vec::new();
+            for (name, (old, new)) in &self.deferred_roots {
+                out.push(
+                    Diagnostic::error(format!(
+                        "conflicting package `{name}` found at both `{}` and `{}`",
+                        old.display(),
+                        new.display()
+                    ))
+                    .with_code("E0204"),
+                );
+            }
+            return Err(out);
+        }
+        self.finish_graph(collected)
+    }
+
+    fn enqueue(&mut self, name: String) {
+        if self.queued.insert(name.clone()) {
+            self.queue.push_back(name);
+        }
+    }
+
+    fn add_diag(&mut self, diag: Diagnostic) {
+        if !self
+            .diagnostics
+            .iter()
+            .any(|d| d.code == diag.code && d.message == diag.message)
+        {
+            self.diagnostics.push(diag);
+        }
+    }
+
+    fn load_content(
+        &mut self,
+        canonical_dir: &Path,
+        chain: &[String],
+    ) -> Result<Rc<PackageContent>, Vec<Diagnostic>> {
+        if let Some(cached) = self.cache.get(canonical_dir) {
+            return Ok(cached.clone());
+        }
+        let manifest_path = canonical_dir.join("slime.toml");
+        let manifest_source = fs::read_to_string(&manifest_path).map_err(|e| {
+            vec![
+                Diagnostic::error(format!("cannot read {}: {e}", manifest_path.display()))
+                    .with_code("E0201"),
+            ]
+        })?;
+        let (manifest, warnings) =
+            Manifest::parse_with_warnings(&manifest_source).map_err(|e| {
+                let code = if e.contains("requires Slime") {
+                    "E0215"
+                } else {
+                    "E0201"
+                };
+                let message = if code == "E0215" {
+                    format!("{e} (dependency path: {})", chain.join(" -> "))
+                } else {
+                    e
+                };
+                vec![Diagnostic::error(message).with_code(code)]
+            })?;
+        let meta = manifest.package.clone().ok_or_else(|| {
+            vec![
+                Diagnostic::error(format!(
+                    "{} is a virtual workspace manifest without `[package]`",
+                    manifest_path.display()
+                ))
+                .with_code("E0201"),
+            ]
+        })?;
+        if !meta.targets.contains(&self.resolver.target) {
+            return Err(vec![Diagnostic::error(format!(
+                "package `{}` does not support target `{}`",
+                meta.name,
+                self.resolver.target.as_str()
+            ))
+            .with_code("E0214")
+            .with_help("choose a supported target or a compatible dependency version")]);
+        }
+        let entry_file = manifest.primary_entry(canonical_dir).ok_or_else(|| {
+            vec![Diagnostic::error(format!(
+                "package `{}` at `{}` has no entry `.slime` file",
+                meta.name,
+                canonical_dir.display()
+            ))
+            .with_code("E0201")]
+        })?;
+        let (sha256, mut sources) = hash_sources(
+            canonical_dir,
+            Some(manifest_source.as_bytes()),
+            true,
+            self.resolver.overlay,
+        )
+        .map_err(|e| vec![Diagnostic::error(e).with_code("E0201")])?;
+        let entry_source = sources.remove(&entry_file).ok_or_else(|| {
+            let path = entry_file.strip_prefix(canonical_dir).unwrap_or(&entry_file);
+            vec![Diagnostic::error(format!(
+                "entry `{}` is missing from the package digest for `{}`",
+                path.display(),
+                meta.name
+            ))
+            .with_code("E0201")
+            .with_help("use a package-local .slime file with matching case outside hidden and target directories")]
+        })?;
+        let content = Rc::new(PackageContent {
+            manifest,
+            manifest_source,
+            entry_file,
+            entry_source,
+            sources,
+            sha256,
+            warnings,
+        });
+        self.cache.insert(canonical_dir.to_path_buf(), content.clone());
+        Ok(content)
+    }
+
+    fn process_package(&mut self, name: &str) {
+        let Some(pkg) = self.packages.get(name) else {
+            return;
+        };
+        let content = pkg.content.clone();
+        let chain = pkg.chain.clone();
+        let requested = pkg.requested.clone();
+        let parent_canonical = pkg.root.clone();
+        let plan = plan_features(
+            name,
+            &content.manifest,
+            self.resolver.target,
+            &requested,
+        );
+        for diag in &plan.diagnostics {
+            self.add_diag(diag.clone());
+        }
+        if let Some(pkg) = self.packages.get_mut(name) {
+            pkg.enabled_features = plan.enabled.clone();
+            pkg.activated_optional = plan.activated_optional.clone();
+            pkg.dep_feature_requests = plan.dep_features.clone();
+            pkg.feature_plan_signature = Some(plan.enabled.clone());
+        }
+
+        let active_specs = content.manifest.deps_for_target(self.resolver.target);
+        let overrides = self.overrides.clone();
+        let mut new_edges: BTreeMap<String, EdgeRecord> = BTreeMap::new();
+        let mut removed_aliases = Vec::new();
+        for (alias, base_spec) in &active_specs {
+            if base_spec.optional && !plan.activated_optional.contains(alias) {
+                removed_aliases.push(alias.clone());
+                continue;
+            }
+            let override_spec = overrides.get(alias).cloned();
+            let dep_feature_requests = plan
+                .dep_features
+                .get(alias)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(edge) = self.resolve_edge(
+                name,
+                &chain,
+                &parent_canonical,
+                alias,
+                base_spec,
+                override_spec.as_ref(),
+                &dep_feature_requests,
+            ) {
+                if let Some(existing) = self
+                    .packages
+                    .get(name)
+                    .and_then(|pkg| pkg.edges.get(alias))
+                {
+                    if existing.root != edge.root {
+                        self.unstable = true;
+                    }
+                }
+                new_edges.insert(
+                    alias.clone(),
+                    EdgeRecord {
+                        dep_name: edge.dep_name,
+                        root: edge.root,
+                    },
+                );
+            }
+        }
+        if let Some(pkg) = self.packages.get_mut(name) {
+            for alias in removed_aliases {
+                pkg.edges.remove(&alias);
+                pkg.deps.remove(&alias);
+            }
+            for (alias, edge) in new_edges {
+                pkg.edges.insert(alias.clone(), edge.clone());
+                pkg.deps.insert(alias, edge.dep_name);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_edge(
+        &mut self,
+        requester: &str,
+        chain: &[String],
+        parent_canonical: &Path,
+        alias: &str,
+        base_spec: &DepSpec,
+        override_spec: Option<&(DepSpec, PathBuf)>,
+        parent_dep_features: &BTreeSet<String>,
+    ) -> Option<ResolvedEdge> {
+        if override_spec.is_some() {
+            self.used_overrides.insert(alias.to_owned());
+        }
+        let (source, source_base, override_req) = match override_spec {
+            Some((spec, base)) => (&spec.source, base.clone(), spec.version.clone()),
+            None => (&base_spec.source, parent_canonical.to_path_buf(), None),
+        };
+        let mut named_feature_requests: Vec<(String, FeatureRequest)> = Vec::new();
+        for feature in &base_spec.features {
+            named_feature_requests.push((
+                feature.clone(),
+                FeatureRequest {
+                    requester: requester.to_owned(),
+                    implicit_default: false,
+                },
+            ));
+        }
+        if let Some((spec, _)) = override_spec {
+            for feature in &spec.features {
+                named_feature_requests.push((
+                    feature.clone(),
+                    FeatureRequest {
+                        requester: requester.to_owned(),
+                        implicit_default: false,
+                    },
+                ));
+            }
+        }
+        if base_spec.default_features {
+            named_feature_requests.push((
+                "default".to_owned(),
+                FeatureRequest {
+                    requester: requester.to_owned(),
+                    implicit_default: true,
+                },
+            ));
+        }
+        for feature in parent_dep_features {
+            named_feature_requests.push((
+                feature.clone(),
+                FeatureRequest {
+                    requester: requester.to_owned(),
+                    implicit_default: false,
+                },
+            ));
+        }
+        let base_constraints = |dep_name: &str| -> Vec<Constraint> {
+            let mut out = Vec::new();
+            if let Some(req) = &base_spec.version {
+                out.push(Constraint {
+                    requester: requester.to_owned(),
+                    alias: alias.to_owned(),
+                    requirement: req.to_string(),
+                    chain: chain.to_vec(),
+                });
+            }
+            let _ = dep_name;
+            out
+        };
+
+        match source {
+            DepSource::Path(path) => {
+                let raw = source_base.join(path);
+                let dep_canon = match canonicalize_dir(&raw) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.add_diag(
+                            Diagnostic::error(format!(
+                                "missing dependency `{alias}` required by `{requester}`: {e}"
+                            ))
+                            .with_code("E0202"),
+                        );
+                        return None;
+                    }
+                };
+                let replacement = self
+                    .resolver
+                    .replacement
+                    .filter(|r| r.installed == dep_canon);
+                let dep_root = match replacement {
+                    Some(r) => canonicalize_dir(r.candidate)
+                        .unwrap_or_else(|_| r.candidate.to_path_buf()),
+                    None => dep_canon.clone(),
+                };
+                let mut dep_chain = chain.to_vec();
+                dep_chain.push(alias.to_owned());
+                let content = match self.load_content(&dep_root, &dep_chain) {
+                    Ok(c) => c,
+                    Err(diags) => {
+                        for d in diags {
+                            self.add_diag(d);
+                        }
+                        return None;
+                    }
+                };
+                let meta = content
+                    .manifest
+                    .package
+                    .as_ref()
+                    .expect("loaded package")
+                    .clone();
+                let dep_name = meta.name.clone();
+                let mut constraints = base_constraints(&dep_name);
+                constraints.sort();
+                constraints.dedup();
+                self.push_constraints(requester, alias, &dep_name, &constraints);
+                self.check_override_req(alias, &override_req, &meta.version, &dep_chain);
+                if !self.ensure_package(
+                    &dep_name,
+                    &dep_root,
+                    &content,
+                    "path",
+                    None,
+                    &dep_chain,
+                    false,
+                ) {
+                    return None;
+                }
+                self.request_dependency_features(&dep_name, &named_feature_requests);
+                if replacement.is_none() && !direct_path(parent_canonical, &raw, &dep_canon) {
+                    self.add_alias(&dep_name, raw.clone());
+                }
+                Some(ResolvedEdge {
+                    dep_name,
+                    root: dep_root,
+                })
+            }
+            DepSource::Vendor(version) | DepSource::Registry { version, .. } => {
+                let origin = if matches!(source, DepSource::Registry { .. }) {
+                    "registry"
+                } else {
+                    "vendor"
+                };
+                let selector = self.resolver.vendor_root.join(alias);
+                let raw = selector.join(version.to_string());
+                let dep_canon = match canonicalize_dir(&raw) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.add_diag(
+                            Diagnostic::error(format!(
+                                "missing dependency `{alias}` required by `{requester}`: {e}"
+                            ))
+                            .with_code("E0202"),
+                        );
+                        return None;
+                    }
+                };
+                if !self.available_versions.contains_key(alias) {
+                    if let Ok(versions) = list_versions(&selector) {
+                        self.available_versions.insert(alias.to_owned(), versions);
+                    }
+                }
+                let replacement = self
+                    .resolver
+                    .replacement
+                    .filter(|r| r.installed == dep_canon);
+                let expected_version = replacement
+                    .and_then(|r| r.proposed_pin)
+                    .unwrap_or(version);
+                let dep_root = match replacement {
+                    Some(r) => canonicalize_dir(r.candidate)
+                        .unwrap_or_else(|_| r.candidate.to_path_buf()),
+                    None => dep_canon.clone(),
+                };
+                let mut dep_chain = chain.to_vec();
+                dep_chain.push(alias.to_owned());
+                let content = match self.load_content(&dep_root, &dep_chain) {
+                    Ok(c) => c,
+                    Err(diags) => {
+                        for d in diags {
+                            self.add_diag(d);
+                        }
+                        return None;
+                    }
+                };
+                let meta = content
+                    .manifest
+                    .package
+                    .as_ref()
+                    .expect("loaded package")
+                    .clone();
+                if meta.name != alias || meta.version != *expected_version {
+                    self.add_diag(
+                        Diagnostic::error(format!(
+                            "vendor cache expected `{alias}@{expected_version}`, found `{}@{}`",
+                            meta.name, meta.version
+                        ))
+                        .with_code("E0213"),
+                    );
+                    return None;
+                }
+                let mut constraints = base_constraints(alias);
+                let exact_req = semver::VersionReq::parse(&format!("={expected_version}"))
+                    .expect("exact requirement");
+                constraints.push(Constraint {
+                    requester: requester.to_owned(),
+                    alias: alias.to_owned(),
+                    requirement: exact_req.to_string(),
+                    chain: chain.to_vec(),
+                });
+                constraints.sort();
+                constraints.dedup();
+                self.push_constraints(requester, alias, alias, &constraints);
+                self.check_override_req(alias, &override_req, &meta.version, &dep_chain);
+                if !self.ensure_package(
+                    alias,
+                    &dep_root,
+                    &content,
+                    origin,
+                    None,
+                    &dep_chain,
+                    true,
+                ) {
+                    return None;
+                }
+                self.request_dependency_features(alias, &named_feature_requests);
+                if replacement.is_none() && !direct_path(parent_canonical, &raw, &dep_canon) {
+                    self.add_alias(alias, raw.clone());
+                }
+                Some(ResolvedEdge {
+                    dep_name: alias.to_owned(),
+                    root: dep_root,
+                })
+            }
+            DepSource::VendorRange(req) | DepSource::RegistryRange { req, .. } => {
+                let origin = if matches!(source, DepSource::RegistryRange { .. }) {
+                    "registry"
+                } else {
+                    "vendor"
+                };
+                let selector = self.resolver.vendor_root.join(alias);
+                if let Err(e) = canonicalize_dir(&selector) {
+                    self.add_diag(
+                        Diagnostic::error(format!(
+                            "missing dependency `{alias}` required by `{requester}`: {e}"
+                        ))
+                        .with_code("E0202"),
+                    );
+                    return None;
+                }
+                let available = match list_versions(&selector) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.add_diag(
+                            Diagnostic::error(format!(
+                                "missing dependency `{alias}` required by `{requester}`: {e}"
+                            ))
+                            .with_code("E0202"),
+                        );
+                        return None;
+                    }
+                };
+                self.available_versions.insert(alias.to_owned(), available.clone());
+                self.range_packages.insert(alias.to_owned());
+                if available.is_empty() {
+                    self.add_diag(
+                        Diagnostic::error(format!(
+                            "missing dependency `{alias}` required by `{requester}`: no vendored versions under {}",
+                            selector.display()
+                        ))
+                        .with_code("E0202"),
+                    );
+                    return None;
+                }
+                let mut constraints = base_constraints(alias);
+                constraints.push(Constraint {
+                    requester: requester.to_owned(),
+                    alias: alias.to_owned(),
+                    requirement: req.to_string(),
+                    chain: chain.to_vec(),
+                });
+                constraints.sort();
+                constraints.dedup();
+                self.push_constraints(requester, alias, alias, &constraints);
+                let known = self.known_constraints(alias);
+                let selected = available
+                    .iter()
+                    .filter(|v| known.iter().all(|c| c.matches(v)))
+                    .max()
+                    .cloned();
+                let Some(selected) = selected else {
+                    self.unresolved = true;
+                    return None;
+                };
+                let raw = selector.join(selected.to_string());
+                let dep_canon = match canonicalize_dir(&raw) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.add_diag(
+                            Diagnostic::error(format!(
+                                "missing dependency `{alias}` required by `{requester}`: {e}"
+                            ))
+                            .with_code("E0202"),
+                        );
+                        return None;
+                    }
+                };
+                let replacement = self
+                    .resolver
+                    .replacement
+                    .filter(|r| r.installed == dep_canon);
+                let dep_root = match replacement {
+                    Some(r) => canonicalize_dir(r.candidate)
+                        .unwrap_or_else(|_| r.candidate.to_path_buf()),
+                    None => dep_canon.clone(),
+                };
+                let mut dep_chain = chain.to_vec();
+                dep_chain.push(alias.to_owned());
+                let content = match self.load_content(&dep_root, &dep_chain) {
+                    Ok(c) => c,
+                    Err(diags) => {
+                        for d in diags {
+                            self.add_diag(d);
+                        }
+                        return None;
+                    }
+                };
+                let meta = content
+                    .manifest
+                    .package
+                    .as_ref()
+                    .expect("loaded package")
+                    .clone();
+                if meta.name != alias || meta.version != selected {
+                    self.add_diag(
+                        Diagnostic::error(format!(
+                            "vendor cache expected `{alias}@{selected}`, found `{}@{}`",
+                            meta.name, meta.version
+                        ))
+                        .with_code("E0213"),
+                    );
+                    return None;
+                }
+                self.check_override_req(alias, &override_req, &meta.version, &dep_chain);
+                if !self.ensure_package(
+                    alias,
+                    &dep_root,
+                    &content,
+                    origin,
+                    None,
+                    &dep_chain,
+                    true,
+                ) {
+                    return None;
+                }
+                self.request_dependency_features(alias, &named_feature_requests);
+                if replacement.is_none() && !direct_path(parent_canonical, &raw, &dep_canon) {
+                    self.add_alias(alias, raw.clone());
+                }
+                Some(ResolvedEdge {
+                    dep_name: alias.to_owned(),
+                    root: dep_root,
+                })
+            }
+            DepSource::Git { rev, .. } => {
+                let selector = self.resolver.vendor_root.join(alias);
+                let raw = selector.join(rev);
+                let dep_canon = match canonicalize_dir(&raw) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.add_diag(
+                            Diagnostic::error(format!(
+                                "missing dependency `{alias}` required by `{requester}`: {e}"
+                            ))
+                            .with_code("E0202"),
+                        );
+                        return None;
+                    }
+                };
+                let replacement = self
+                    .resolver
+                    .replacement
+                    .filter(|r| r.installed == dep_canon);
+                let dep_root = match replacement {
+                    Some(r) => canonicalize_dir(r.candidate)
+                        .unwrap_or_else(|_| r.candidate.to_path_buf()),
+                    None => dep_canon.clone(),
+                };
+                let mut dep_chain = chain.to_vec();
+                dep_chain.push(alias.to_owned());
+                let content = match self.load_content(&dep_root, &dep_chain) {
+                    Ok(c) => c,
+                    Err(diags) => {
+                        for d in diags {
+                            self.add_diag(d);
+                        }
+                        return None;
+                    }
+                };
+                let meta = content
+                    .manifest
+                    .package
+                    .as_ref()
+                    .expect("loaded package")
+                    .clone();
+                if meta.name != alias {
+                    self.add_diag(
+                        Diagnostic::error(format!(
+                            "git cache expected `{alias}@{rev}`, found `{}`",
+                            meta.name
+                        ))
+                        .with_code("E0213"),
+                    );
+                    return None;
+                }
+                let mut constraints = base_constraints(alias);
+                constraints.sort();
+                constraints.dedup();
+                self.push_constraints(requester, alias, alias, &constraints);
+                self.check_override_req(alias, &override_req, &meta.version, &dep_chain);
+                if !self.ensure_package(
+                    alias,
+                    &dep_root,
+                    &content,
+                    "git",
+                    Some(rev.clone()),
+                    &dep_chain,
+                    false,
+                ) {
+                    return None;
+                }
+                self.request_dependency_features(alias, &named_feature_requests);
+                if replacement.is_none() && !direct_path(parent_canonical, &raw, &dep_canon) {
+                    self.add_alias(alias, raw.clone());
+                }
+                Some(ResolvedEdge {
+                    dep_name: alias.to_owned(),
+                    root: dep_root,
+                })
+            }
+        }
+    }
+
+    fn check_override_req(
+        &mut self,
+        alias: &str,
+        override_req: &Option<semver::VersionReq>,
+        version: &semver::Version,
+        chain: &[String],
+    ) {
+        if let Some(req) = override_req {
+            if !req.matches(version) {
+                self.add_diag(
+                    Diagnostic::error(format!(
+                        "override for `{alias}` requires `{req}`, but `{alias}` is {version} (dependency path: {})",
+                        chain.join(" -> ")
+                    ))
+                    .with_code("E0217"),
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_package(
+        &mut self,
+        dep_name: &str,
+        dep_root: &Path,
+        content: &Rc<PackageContent>,
+        origin: &str,
+        git_rev: Option<String>,
+        chain: &[String],
+        defer_version_conflict: bool,
+    ) -> bool {
+        if let Some(existing) = self.packages.get(dep_name) {
+            if existing.root != dep_root {
+                let old_version = existing
+                    .content
+                    .manifest
+                    .package
+                    .as_ref()
+                    .expect("loaded package")
+                    .version
+                    .clone();
+                let new_version = content
+                    .manifest
+                    .package
+                    .as_ref()
+                    .expect("loaded package")
+                    .version
+                    .clone();
+                if defer_version_conflict && old_version != new_version {
+                    self.unstable = true;
+                    self.deferred_roots
+                        .entry(dep_name.to_owned())
+                        .or_insert_with(|| (existing.root.clone(), dep_root.to_path_buf()));
+                    return false;
+                }
+                self.add_diag(
+                    Diagnostic::error(format!(
+                        "conflicting package `{dep_name}` found at both `{}` and `{}`",
+                        existing.root.display(),
+                        dep_root.display()
+                    ))
+                    .with_code("E0204"),
+                );
+                return false;
+            }
+            return true;
+        }
+        if let Some(other) = self.path_to_name.get(dep_root) {
+            if other != dep_name {
+                let existing_root = self
+                    .packages
+                    .get(other)
+                    .map(|p| p.root.display().to_string())
+                    .unwrap_or_default();
+                self.add_diag(
+                    Diagnostic::error(format!(
+                        "conflicting package `{dep_name}` found at both `{existing_root}` and `{}`",
+                        dep_root.display()
+                    ))
+                    .with_code("E0204"),
+                );
+            }
+            return false;
+        }
+        self.path_to_name
+            .insert(dep_root.to_path_buf(), dep_name.to_owned());
+        self.packages.insert(
+            dep_name.to_owned(),
+            PkgState {
+                root: dep_root.to_path_buf(),
+                content: content.clone(),
+                origin: origin.to_owned(),
+                git_rev,
+                chain: chain.to_vec(),
+                requested: BTreeMap::new(),
+                enabled_features: BTreeSet::new(),
+                activated_optional: BTreeSet::new(),
+                dep_feature_requests: BTreeMap::new(),
+                edges: BTreeMap::new(),
+                deps: BTreeMap::new(),
+                resolution_aliases: Vec::new(),
+                feature_plan_signature: None,
+            },
+        );
+        self.enqueue(dep_name.to_owned());
+        true
+    }
+
+    fn request_dependency_features(
+        &mut self,
+        dep_name: &str,
+        requests: &[(String, FeatureRequest)],
+    ) -> bool {
+        let Some(pkg) = self.packages.get_mut(dep_name) else {
+            return false;
+        };
+        let mut changed = false;
+        for (feature, request) in requests {
+            let entry = pkg.requested.entry(feature.clone()).or_default();
+            let was_empty = entry.is_empty();
+            let previous_all_implicit =
+                !entry.is_empty() && entry.iter().all(|r| r.implicit_default);
+            if !entry.iter().any(|r| {
+                r.requester == request.requester
+                    && r.implicit_default == request.implicit_default
+            }) {
+                entry.push(request.clone());
+            }
+            if was_empty || (previous_all_implicit && !request.implicit_default) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.enqueue(dep_name.to_owned());
+        }
+        changed
+    }
+
+    fn push_constraints(
+        &mut self,
+        requester: &str,
+        alias: &str,
+        dep_name: &str,
+        constraints: &[Constraint],
+    ) {
+        self.constraint_entries.insert(
+            (requester.to_owned(), alias.to_owned()),
+            (dep_name.to_owned(), constraints.to_vec()),
+        );
+    }
+
+    fn collect_constraints(&self) -> BTreeMap<String, Vec<Constraint>> {
+        let mut out: BTreeMap<String, Vec<Constraint>> = BTreeMap::new();
+        for (dep_name, constraints) in self.constraint_entries.values() {
+            out.entry(dep_name.clone())
+                .or_default()
+                .extend(constraints.iter().cloned());
+        }
+        for constraints in out.values_mut() {
+            constraints.sort();
+            constraints.dedup();
+        }
+        out
+    }
+
+    fn known_constraints(&self, name: &str) -> Vec<Constraint> {
+        let mut out: Vec<Constraint> = self
+            .input_constraints
+            .get(name)
+            .cloned()
+            .unwrap_or_default();
+        for (dep_name, constraints) in self.constraint_entries.values() {
+            if dep_name == name {
+                out.extend(constraints.iter().cloned());
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn add_alias(&mut self, dep_name: &str, raw: PathBuf) {
+        if let Some(pkg) = self.packages.get_mut(dep_name) {
+            if !pkg.resolution_aliases.contains(&raw) {
+                pkg.resolution_aliases.push(raw);
+            }
+        }
+    }
+
+    fn find_conflicts(&self, constraints: &BTreeMap<String, Vec<Constraint>>) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        for (name, reqs) in constraints {
+            if reqs.is_empty() {
+                continue;
+            }
+            let selected = self.packages.get(name);
+            let mismatch = match selected {
+                None => true,
+                Some(pkg) => {
+                    let version = &pkg
+                        .content
+                        .manifest
+                        .package
+                        .as_ref()
+                        .expect("package")
+                        .version;
+                    reqs.iter().any(|c| !c.matches(version))
+                }
+            };
+            let range_not_max = match (
+                self.range_packages.contains(name),
+                selected,
+                self.available_versions.get(name),
+            ) {
+                (true, Some(pkg), Some(available)) => {
+                    let version = &pkg
+                        .content
+                        .manifest
+                        .package
+                        .as_ref()
+                        .expect("package")
+                        .version;
+                    if reqs.iter().all(|c| c.matches(version)) {
+                        let max = available
+                            .iter()
+                            .filter(|v| reqs.iter().all(|c| c.matches(v)))
+                            .max();
+                        max != Some(version)
+                    } else {
+                        true
+                    }
+                }
+                _ => false,
+            };
+            if mismatch || range_not_max {
+                let mut detail = Vec::new();
+                for c in reqs {
+                    detail.push(format!(
+                        "`{}` requires `{}` (via {})",
+                        c.requester,
+                        c.requirement,
+                        c.chain.join(" -> ")
+                    ));
+                }
+                let available = self
+                    .available_versions
+                    .get(name)
+                    .map(|versions| {
+                        versions
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .or_else(|| {
+                        selected.map(|pkg| {
+                            pkg.content
+                                .manifest
+                                .package
+                                .as_ref()
+                                .expect("package")
+                                .version
+                                .to_string()
+                        })
+                    })
+                    .unwrap_or_else(|| "none".to_owned());
+                out.push(
+                    Diagnostic::error(format!(
+                        "version conflict for package `{name}`: available [{available}]; {}",
+                        detail.join("; ")
+                    ))
+                    .with_code("E0213")
+                    .with_help(
+                        "choose compatible version requirements, override one requester, or vendor a matching release",
+                    ),
+                );
+            }
+        }
+        out
+    }
+
+    fn finish_graph(
+        &mut self,
+        _constraints: BTreeMap<String, Vec<Constraint>>,
+    ) -> Result<PassOutcome, Vec<Diagnostic>> {
+        let root_name = self.root_name.clone().expect("root resolved");
+        let mut packages: BTreeMap<String, ResolvedPackage> = BTreeMap::new();
+        let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut warnings = Vec::new();
+        for (name, state) in &self.packages {
+            let meta = state
+                .content
+                .manifest
+                .package
+                .as_ref()
+                .expect("package");
+            let mut deps: Vec<String> = state.deps.values().cloned().collect();
+            deps.sort();
+            deps.dedup();
+            edges.insert(name.clone(), deps.clone());
+            for message in &state.content.warnings {
+                warnings.push(Diagnostic::warning(format!(
+                    "{}: {message}",
+                    state.root.join("slime.toml").display()
+                )));
+            }
+            packages.insert(
+                name.clone(),
+                ResolvedPackage {
+                    name: name.clone(),
+                    version: meta.version.to_string(),
+                    root: state.root.clone(),
+                    resolution_aliases: state.resolution_aliases.clone(),
+                    manifest: state.content.manifest.clone(),
+                    manifest_source: state.content.manifest_source.clone().into(),
+                    entry_file: state.content.entry_file.clone(),
+                    entry_source: state.content.entry_source.clone(),
+                    sources: std::sync::Arc::new(state.content.sources.clone()),
+                    sha256: state.content.sha256.clone(),
+                    git_rev: state.git_rev.clone(),
+                    origin: state.origin.clone(),
+                    enabled_features: state.enabled_features.clone(),
+                    direct_capabilities: BTreeSet::new(),
+                    extern_c_symbols: 0,
+                    forall_test_count: 0,
+                    deps: state.deps.clone(),
+                    public_items: BTreeSet::new(),
+                    public_symbols: BTreeMap::new(),
+                    private_items: BTreeSet::new(),
+                    imports: Vec::new(),
+                },
+            );
+        }
+        for key in self.overrides.keys() {
+            if !self.used_overrides.contains(key) {
+                warnings.push(Diagnostic::warning(format!(
+                    "override for `{key}` did not match any dependency"
+                )));
+            }
+        }
+        if let Some(cycle) = find_shortest_cycle(&edges) {
+            return Err(vec![
+                Diagnostic::error(format!(
+                    "cyclic package dependency detected: {}",
+                    cycle.join(" -> ")
+                ))
+                .with_code("E0212"),
+            ]);
+        }
+        if self.root_dir != self.canonical_root {
+            packages
+                .get_mut(&root_name)
+                .expect("resolved root")
+                .resolution_aliases
+                .push(self.root_dir.clone());
+        }
+        let topo_order = topo_sort(&edges);
+        Ok(PassOutcome::Finished(PackageGraph {
+            target: self.resolver.target,
+            root_name,
+            packages,
+            topo_order,
+            warnings,
+        }))
+    }
+}
+
+struct FeaturePlanner<'a> {
+    package: &'a str,
+    manifest: &'a Manifest,
+    deps: &'a BTreeMap<String, DepSpec>,
+    target: TargetKind,
+    optional_aliases: BTreeSet<&'a str>,
+    plan: FeaturePlan,
+    queue: VecDeque<String>,
+    origins: BTreeMap<String, Vec<String>>,
+}
+
+impl<'a> FeaturePlanner<'a> {
+    fn activate(&mut self, feature: &str, origin: &str) {
+        if self.manifest.features.contains_key(feature) {
+            if self.plan.enabled.insert(feature.to_owned()) {
+                self.queue.push_back(feature.to_owned());
+            }
+            let entries = self.origins.entry(feature.to_owned()).or_default();
+            if !entries.iter().any(|e| e == origin) {
+                entries.push(origin.to_owned());
+            }
+            return;
+        }
+        if self.optional_aliases.contains(feature)
+            || self.deps.get(feature).is_some_and(|spec| spec.optional)
+        {
+            self.plan.enabled.insert(feature.to_owned());
+            self.plan.activated_optional.insert(feature.to_owned());
+            let entries = self.origins.entry(feature.to_owned()).or_default();
+            if !entries.iter().any(|e| e == origin) {
+                entries.push(origin.to_owned());
+            }
+            return;
+        }
+        if feature != "default" {
+            self.plan.diagnostics.push(
+                Diagnostic::error(format!(
+                    "package `{}` has no feature `{feature}` requested by {origin}",
+                    self.package
+                ))
+                .with_code("E0216")
+                .with_help("declare it under `[features]` in slime.toml or remove the request"),
+            );
+        }
+    }
+
+    fn run(mut self, requested: &BTreeMap<String, Vec<FeatureRequest>>) -> FeaturePlan {
+        for (feature, requests) in requested {
+            if feature == "default"
+                && !self.manifest.features.contains_key("default")
+                && requests.iter().all(|r| r.implicit_default)
+            {
+                continue;
+            }
+            let names: Vec<&str> = requests.iter().map(|r| r.requester.as_str()).collect();
+            let origin = format!("feature `{feature}` requested by {}", names.join(", "));
+            self.activate(feature, &origin);
+        }
+        while let Some(feature) = self.queue.pop_front() {
+            let Some(spec) = self.manifest.features.get(&feature) else {
+                continue;
+            };
+            for token in &spec.enables {
+                if let Some(dep_name) = token.strip_prefix("dep:") {
+                    if self.optional_aliases.contains(dep_name)
+                        || self.deps.get(dep_name).is_some_and(|d| d.optional)
+                    {
+                        self.plan.activated_optional.insert(dep_name.to_owned());
+                    } else {
+                        self.plan.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "feature `{feature}` of package `{}` enables `{token}`, but `{dep_name}` is not an optional dependency for target `{}`",
+                                self.package, self.target_name()
+                            ))
+                            .with_code("E0216"),
+                        );
+                    }
+                } else if let Some((dep, child)) = token.split_once('/') {
+                    if self.deps.contains_key(dep) {
+                        if self.deps.get(dep).is_some_and(|d| d.optional) {
+                            self.plan.activated_optional.insert(dep.to_owned());
+                        }
+                        self.plan
+                            .dep_features
+                            .entry(dep.to_owned())
+                            .or_default()
+                            .insert(child.to_owned());
+                    } else {
+                        self.plan.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "feature `{feature}` of package `{}` enables feature `{token}`, but dependency `{dep}` is not declared for target `{}`",
+                                self.package, self.target_name()
+                            ))
+                            .with_code("E0216"),
+                        );
+                    }
+                } else {
+                    let origin = format!("feature `{feature}`");
+                    let token = token.clone();
+                    self.activate(&token, &origin);
+                }
+            }
+        }
+        let mut conflicts: BTreeSet<(String, String)> = BTreeSet::new();
+        for feature in &self.plan.enabled {
+            if let Some(spec) = self.manifest.features.get(feature) {
+                for other in &spec.conflicts {
+                    if self.plan.enabled.contains(other) && other != feature {
+                        let pair = if feature < other {
+                            (feature.clone(), other.clone())
+                        } else {
+                            (other.clone(), feature.clone())
+                        };
+                        conflicts.insert(pair);
+                    }
+                }
+            }
+        }
+        for (a, b) in conflicts {
+            let mut detail = Vec::new();
+            for feature in [&a, &b] {
+                if let Some(origins) = self.origins.get(feature) {
+                    detail.push(format!("`{feature}` by {}", origins.join(", ")));
+                } else {
+                    detail.push(format!("`{feature}`"));
+                }
+            }
+            self.plan.diagnostics.push(
+                Diagnostic::error(format!(
+                    "mutually exclusive features `{a}` and `{b}` are both enabled for package `{}` ({})",
+                    self.package,
+                    detail.join("; ")
+                ))
+                .with_code("E0216")
+                .with_help(format!(
+                    "enable only one of `{a}` or `{b}` in the dependency or root feature selection"
+                )),
+            );
+        }
+        self.plan
+    }
+
+    fn target_name(&self) -> String {
+        self.target.as_str().to_owned()
+    }
+}
+
+fn plan_features(
+    package: &str,
+    manifest: &Manifest,
+    target: TargetKind,
+    requested: &BTreeMap<String, Vec<FeatureRequest>>,
+) -> FeaturePlan {
+    let deps = manifest.deps_for_target(target);
+    let optional_aliases: BTreeSet<&str> = deps
+        .iter()
+        .filter(|(_, spec)| spec.optional)
+        .map(|(alias, _)| alias.as_str())
+        .collect();
+    let planner = FeaturePlanner {
+        package,
+        manifest,
+        deps: &deps,
+        target,
+        optional_aliases,
+        plan: FeaturePlan::default(),
+        queue: VecDeque::new(),
+        origins: BTreeMap::new(),
+    };
+    planner.run(requested)
+}
 struct Resolver<'a> {
     overlay: Option<(&'a Path, &'a str)>,
     replacement: Option<Replacement<'a>>,
@@ -349,207 +1792,35 @@ struct Resolver<'a> {
     target: TargetKind,
 }
 
-fn load_recursive(
-    canonical_dir: &Path,
-    resolver: &Resolver<'_>,
-    packages: &mut BTreeMap<String, ResolvedPackage>,
-    path_to_name: &mut BTreeMap<PathBuf, String>,
-    edges: &mut BTreeMap<String, Vec<String>>,
-    diagnostics: &mut Vec<Diagnostic>,
-    warnings: &mut Vec<Diagnostic>,
-) -> Result<String, Vec<Diagnostic>> {
-    let target = resolver.target;
-    // Diamond unification: if canonical path is already loaded, reuse it immediately!
-    if let Some(existing) = path_to_name.get(canonical_dir) {
-        return Ok(existing.clone());
-    }
+fn constraints_equal(
+    a: &BTreeMap<String, Vec<Constraint>>,
+    b: &BTreeMap<String, Vec<Constraint>>,
+) -> bool {
+    a == b
+}
 
-    let manifest_path = canonical_dir.join("slime.toml");
-    let manifest_source = fs::read_to_string(&manifest_path).map_err(|e| {
-        vec![Diagnostic::error(format!("cannot read {}: {e}", manifest_path.display())).with_code("E0201")]
-    })?;
-    let (manifest, manifest_warnings) = Manifest::parse_with_warnings(&manifest_source)
-        .map_err(|e| vec![Diagnostic::error(e).with_code("E0201")])?;
-    for message in manifest_warnings {
-        warnings.push(Diagnostic::warning(format!("{}: {message}", manifest_path.display())));
-    }
-    let meta = manifest.package.clone().ok_or_else(|| {
-        vec![Diagnostic::error(format!(
-            "{} is a virtual workspace manifest without `[package]`",
-            manifest_path.display()
-        ))
-        .with_code("E0201")]
-    })?;
-
-    if !meta.targets.contains(&target) {
-        return Err(vec![Diagnostic::error(format!(
-            "package `{}` does not support target `{}`", meta.name, target.as_str()
-        )).with_code("E0214").with_help("choose a supported target or a compatible dependency version")]);
-    }
-
-    if let Some(prev) = packages.get(&meta.name) {
-        if prev.root != canonical_dir {
-            return Err(vec![Diagnostic::error(format!(
-                "conflicting package `{}` found at both `{}` and `{}`",
-                meta.name,
-                prev.root.display(),
-                canonical_dir.display()
-            ))
-            .with_code("E0204")]);
+fn list_versions(dir: &Path) -> Result<Vec<semver::Version>, String> {
+    let mut versions = Vec::new();
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("cannot read vendor directory `{}`: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read vendor entry in `{}`: {e}", dir.display()))?;
+        if !entry
+            .file_type()
+            .map_err(|e| format!("cannot inspect vendor entry: {e}"))?
+            .is_dir()
+        {
+            continue;
         }
-        return Ok(meta.name);
-    }
-
-    let entry_file = manifest.primary_entry(canonical_dir).ok_or_else(|| {
-        vec![Diagnostic::error(format!(
-            "package `{}` at `{}` has no entry `.slime` file",
-            meta.name,
-            canonical_dir.display()
-        ))
-        .with_code("E0201")]
-    })?;
-    let (sha256, mut sources) = hash_sources(
-        canonical_dir,
-        Some(manifest_source.as_bytes()),
-        true,
-        resolver.overlay,
-    )
-    .map_err(|e| vec![Diagnostic::error(e).with_code("E0201")])?;
-    let src = sources.remove(&entry_file).ok_or_else(|| {
-        let path = entry_file.strip_prefix(canonical_dir).unwrap_or(&entry_file);
-        vec![Diagnostic::error(format!(
-            "entry `{}` is missing from the package digest for `{}`",
-            path.display(), meta.name
-        ))
-        .with_code("E0201")
-        .with_help("use a package-local .slime file with matching case outside hidden and target directories")]
-    })?;
-
-
-    // Register placeholder before recursing so cycles are captured cleanly by DFS.
-    path_to_name.insert(canonical_dir.to_path_buf(), meta.name.clone());
-    let mut pkg = ResolvedPackage {
-        name: meta.name.clone(),
-        version: meta.version.to_string(),
-        root: canonical_dir.to_path_buf(),
-        resolution_aliases: Vec::new(),
-        manifest: manifest.clone(),
-        manifest_source: manifest_source.into(),
-        entry_file,
-        entry_source: src,
-        sha256,
-        git_rev: None,
-        direct_capabilities: BTreeSet::new(),
-        extern_c_symbols: 0,
-        forall_test_count: 0,
-        deps: BTreeMap::new(),
-        sources: sources.into(),
-        public_items: BTreeSet::new(),
-        public_symbols: BTreeMap::new(),
-        private_items: BTreeSet::new(),
-        imports: Vec::new(),
-    };
-    packages.insert(meta.name.clone(), pkg.clone());
-    edges.entry(meta.name.clone()).or_default();
-
-    let active_deps = manifest.deps_for_target(target);
-    let mut dep_names = Vec::new();
-    for (dep_alias, spec) in active_deps {
-        let raw_dep_path = match &spec.source {
-            crate::DepSource::Path(path) => canonical_dir.join(path),
-            crate::DepSource::Vendor(version)
-            | crate::DepSource::Registry { version, .. } => {
-                resolver.vendor_root.join(&dep_alias).join(version.to_string())
-            }
-            crate::DepSource::Git { rev, .. } => resolver.vendor_root.join(&dep_alias).join(rev),
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
         };
-        let dep_canon = match canonicalize_dir(&raw_dep_path) {
-            Ok(p) => p,
-            Err(e) => {
-                diagnostics.push(
-                    Diagnostic::error(format!(
-                        "missing dependency `{dep_alias}` required by `{}`: {e}",
-                        meta.name
-                    ))
-                    .with_code("E0202"),
-                );
-                continue;
-            }
-        };
-        // Substitute every edge to the same canonical package, including diamonds.
-        let replacement = resolver.replacement.filter(|r| r.installed == dep_canon);
-        let dep_root = replacement.map_or(dep_canon.as_path(), |r| r.candidate);
-        let dep_name = match load_recursive(
-            dep_root,
-            resolver,
-            packages,
-            path_to_name,
-            edges,
-            diagnostics,
-            warnings,
-        ) {
-            Ok(n) => n,
-            Err(mut sub) => {
-                diagnostics.append(&mut sub);
-                continue;
-            }
-        };
-        match &spec.source {
-            crate::DepSource::Vendor(version) | crate::DepSource::Registry { version, .. } => {
-                let version = replacement.and_then(|r| r.proposed_pin).unwrap_or(version);
-                let found = &packages[&dep_name].version;
-                if dep_alias != dep_name || *found != version.to_string() {
-                    diagnostics.push(
-                        Diagnostic::error(format!(
-                            "vendor cache expected `{dep_alias}@{version}`, found `{dep_name}@{found}`"
-                        ))
-                        .with_code("E0213"),
-                    );
-                }
-            }
-            crate::DepSource::Git { rev, .. } => {
-                if dep_alias != dep_name {
-                    diagnostics.push(
-                        Diagnostic::error(format!(
-                            "git cache expected `{dep_alias}@{rev}`, found `{dep_name}`"
-                        ))
-                        .with_code("E0213"),
-                    );
-                }
-                if let Some(node) = packages.get_mut(&dep_name) {
-                    node.git_rev = Some(rev.clone());
-                }
-            }
-            crate::DepSource::Path(_) => {}
+        if let Ok(version) = name.parse::<semver::Version>() {
+            versions.push(version);
         }
-        if let Some(required) = spec.version {
-            let resolved = &packages[&dep_name];
-            if let Some(found) = &resolved.manifest.package {
-                if !required.matches(&found.version) {
-                    diagnostics.push(
-                        Diagnostic::error(format!(
-                            "package `{}` requires `{dep_alias}` {required}, but `{dep_name}` is {}",
-                            meta.name, found.version
-                        ))
-                        .with_code("E0213")
-                        .with_help("select a compatible dependency or update the requirement in slime.toml"),
-                    );
-                }
-            }
-        }
-        if replacement.is_none() && !direct_path(canonical_dir, &raw_dep_path, &dep_canon) {
-            packages.get_mut(&dep_name).expect("resolved dependency")
-                .resolution_aliases.push(raw_dep_path);
-        }
-        pkg.deps.insert(dep_alias, dep_name.clone());
-        dep_names.push(dep_name);
     }
-    dep_names.sort();
-    dep_names.dedup();
-    edges.insert(meta.name.clone(), dep_names);
-    packages.insert(meta.name.clone(), pkg);
-
-    Ok(meta.name)
+    versions.sort();
+    Ok(versions)
 }
 
 /// Scans top-level public vs private definitions using the real `slime-syntax` parser.
