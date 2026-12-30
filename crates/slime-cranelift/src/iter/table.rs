@@ -98,10 +98,13 @@ pub(crate) extern "C" fn rt_table_reserve(ctx: *mut JitContext, tbl_handle: u64,
         let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
             return err_code(TrapCode::StaleHandle);
         };
-        if tbl.instance.reserve(additional) {
-            host.alloc_count += 1;
+        match tbl.instance.reserve(additional) {
+            Ok(grew) => {
+                host.alloc_count += u64::from(grew);
+                ok()
+            }
+            Err(code) => err_code(code),
         }
-        ok()
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }

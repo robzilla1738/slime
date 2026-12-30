@@ -376,6 +376,7 @@ fn allocation_report_formats_valid_json_and_bounded_alternatives() {
             generic_specialization: Some("spawn_voice<Voice>".to_string()),
             suggested_alternative: suggested_alternative_for("TableInsert").to_string(),
         }],
+        ownership_costs: Vec::new(),
     };
     let human = format_allocation_report_human(&rep);
     assert!(human.contains("[VIOLATION]"));
