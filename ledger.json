@@ -260,6 +260,12 @@
     "crates/slime-db/src/db.rs",
     "tools/ci.sh"
    ]
+  },
+  "H15": {
+   "agent": "alder",
+   "branch": "v0.1.0/work/H15-hunt-for-bugs-without-pause",
+   "since": "2026-12-30T03:45:56Z",
+   "until": "2026-12-30T15:45:56Z"
   }
  },
  "held": {},
