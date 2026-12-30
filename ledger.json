@@ -976,6 +976,16 @@
    "reviewer": "w01-reviewer",
    "second": "w01-second-reviewer"
   },
+  "X02": {
+   "at": "2026-12-30T22:58:10Z",
+   "author": "x02-builder",
+   "commit": "caa3d2efe3ebc1f19d9a3bf689b97832816fbfa2",
+   "evidence": "docs/v0.1.0/evidence/orders/X02/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: PR #177 R2 CI pending (Classify PR changed paths, Linux performance comparison), so Linux (X11 and Wayland) and Windows native execution and proofs are not yet verified here; LeakSanitizer (detect_leaks=1) unavailable on Apple clang macOS (ASan+UBSan ran without leak detection); SDL_VIDEODRIVER=offscreen failed software surface creation on macOS (SDL3 runs used default sdl-cocoa with SLIME_DESKTOP_FLAG_HIDDEN); std/ui.slime standalone TextBoxState retains scalar movement for stdlib_check.rs isolation (zero use std.*) while Notes uses std.utf8.GraphemeSegmenter; ScrollView maps to SLIME_DESKTOP_ROLE_LIST pending ABI role extension and EV_A11Y_ACTION SET_VALUE caps text at 127 B; test_slime_desktop_v1 --idle/--pace/--list10k and full workspace cargo test not run in R2 (unchanged Slot #19 tests test_slime_a11y_v1, test_slime_menu_macos, stdlib_check, std/ui.slime not rerun in Slot #28); physical 1 ms-spaced wall-clock input stream on all three OSes remains tied to the open hardware check (C headless adv_paced_1ms_stream ran 64 events with 1 ms nanosleep spacing; Notes replay ran queued 1,000-edit burst FIFO). Also open: hardware: real keyboards, Japanese and Chinese input and a screen reader on a Mac, a Windows machine and a Linux machine",
+   "reviewer": "x02-reviewer",
+   "second": "x02-second-reviewer"
+  },
   "X07": {
    "at": "2026-12-30T21:28:25Z",
    "author": "x07-builder",
@@ -1021,15 +1031,5 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {
-  "X02": {
-   "agent": "x02-builder",
-   "branch": "v0.1.0/work/X02-make-notes-a-reference-desktop-app",
-   "commit": "7efe1c732e18c99e598bb2f84a5f0e647f906fc6",
-   "evidence": "docs/v0.1.0/evidence/orders/X02/README.md",
-   "returned": "PR #177 (681c91c0) returned from static adversarial audit (#1495): 9 concrete defects (P0 unrevocable 65th grant; P1 ignored grant_save + non-recursive mkdir + fd leak on flush fail; P1 FIFO blocking fopen before O_NONBLOCK+fstat; P1 embedded-NUL/dup-id/path-alias grant validation; P1 EV_MENU_ACTION/EV_A11Y_ACTION modal bypass + out-of-modal Revoke All; P1 create_replay >4096 events + coalescing + ctx-scoped pending_drop_path; P1 ZWJ/FE0F emoji split + dead dy; P2 per-line RTL arrows + MAX_VISIBLE_GRANTS hidden 17..64 + 4-byte RTL check; docs slime.lock sha256 mismatch + trailing whitespace).",
-   "since": "2026-12-30T22:02:39Z",
-   "submitted": "2026-12-30T22:52:31Z"
-  }
- }
+ "review": {}
 }
