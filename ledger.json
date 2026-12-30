@@ -577,6 +577,21 @@
     "crates/slime-pkg/tests/p02_safety.rs",
     "docs/v0.1.0/evidence/orders/P02/README.md"
    ]
+  },
+  "S03": {
+   "agent": "s03-builder",
+   "branch": "v0.1.0/work/S03-make-every-wait-cooperative",
+   "since": "2026-12-30T10:59:32Z",
+   "until": "2026-12-30T22:59:32Z",
+   "writes": [
+    "crates/slime-io/src/os.rs",
+    "crates/slime-llvm/src/driver.rs",
+    "runtime/contracts/run_sanitizers.py",
+    "runtime/slime-rt-io",
+    "runtime/slime-rt-store/slime_cap_db.c",
+    "runtime/slime-rt-tasks",
+    "runtime/slime-rt-tls"
+   ]
   }
  },
  "held": {},
