@@ -557,7 +557,7 @@
    "returned": "Blind adversarial review found 4 defect groups: (1) std/path.slime Windows join_checked accepts root-relative (\\Windows\\System32, /etc/passwd) and drive-relative (C:..\\secret, C:secret) paths, parent(C:\\file.txt) returns C: and parent(C:\\) returns empty string, normalize drops leading UNC double-slash; (2) std/compress.slime silently accepts dynamic Huffman bit-length repeat overflow past hlit+hdist, skips gzip FHCRC verification, and ignores zlib trailing bytes before Adler-32; (3) std/term.slime parse_key_event consumes only 3 bytes of multi-byte CSI sequences (\\x1b[5~, \\x1b[1;5A), leaving trailing bytes as phantom Char events; (4) std/vec.slime insert/chunks/windows fail to compile for non-Copy Vec<String> (E_MOVE_OUT_OF_BORROW, E_ALIAS_CONFLICT).",
    "since": "2026-12-30T10:55:58Z",
    "submitted": "2026-12-30T11:25:39Z",
-   "until": "2026-12-30T23:32:06Z",
+   "until": "2026-12-30T23:33:40Z",
    "writes": [
     "bench/v009/everyday",
     "bench/v009/everyday/idiomatic",
@@ -585,7 +585,8 @@
     "std/slotmap.slime",
     "std/smallvec.slime",
     "std/term.slime",
-    "std/time.slime"
+    "std/time.slime",
+    "std/vec.slime"
    ]
   },
   "L11": {
