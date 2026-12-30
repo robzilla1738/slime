@@ -673,10 +673,11 @@
    "agent": "v03-builder",
    "branch": "v0.1.0/work/V03-simd-without-the-pain",
    "since": "2026-12-30T14:38:44Z",
-   "until": "2026-12-31T02:38:44Z",
+   "until": "2026-12-31T02:49:53Z",
    "writes": [
     "crates/slime-cranelift/src/lib.rs",
     "crates/slime-cranelift/src/simd",
+    "crates/slime-cranelift/src/trampoline/mod.rs",
     "crates/slime-llvm/src/facts/target.rs",
     "crates/slime-llvm/src/simd",
     "crates/slime-stdlib/src/lib.rs",
