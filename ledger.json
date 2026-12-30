@@ -253,12 +253,6 @@
     ".github/workflows/ci.yml",
     "tools/ci.sh"
    ]
-  },
-  "H15": {
-   "agent": "alder",
-   "branch": "v0.1.0/work/H15-hunt-for-bugs-without-pause",
-   "since": "2026-12-30T02:09:58Z",
-   "until": "2026-12-30T14:09:58Z"
   }
  },
  "held": {},
@@ -330,6 +324,14 @@
    "evidence": "docs/v0.1.0/evidence/orders/H10/README.md",
    "since": "2026-12-30T02:09:50Z",
    "submitted": "2026-12-30T02:10:47Z"
+  },
+  "H15": {
+   "agent": "alder",
+   "branch": "v0.1.0/work/H15-hunt-for-bugs-without-pause",
+   "commit": "6de4918da4e80901bec624ae6c343a1fecd95b11",
+   "evidence": "docs/v0.1.0/evidence/orders/H15/README.md",
+   "since": "2026-12-30T02:09:58Z",
+   "submitted": "2026-12-30T02:11:43Z"
   }
  }
 }
