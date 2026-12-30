@@ -561,23 +561,6 @@
     "docs/v0.1.0/evidence/orders/D07"
    ]
   },
-  "G03": {
-   "agent": "g03-builder",
-   "branch": "v0.1.0/work/G03-make-native-cpu-a-first-class-target",
-   "since": "2026-12-30T12:46:03Z",
-   "until": "2026-12-31T00:46:03Z",
-   "writes": [
-    "crates/slime-cli/src/compute.rs",
-    "crates/slime-llvm/src/facts/target.rs",
-    "crates/slime-llvm/src/facts/tbaa.rs",
-    "crates/slime-llvm/src/ops/module.rs",
-    "crates/slime-llvm/src/simd/compute.rs",
-    "crates/slime-llvm/src/simd/mod.rs",
-    "crates/slime-llvm/src/simd/native_cpu.rs",
-    "crates/slime-tasks/src/par_for.rs",
-    "docs/v0.1.0/evidence/orders/G03"
-   ]
-  },
   "G06": {
    "agent": "g06-builder",
    "branch": "v0.1.0/work/G06-ship-real-native-and-browser-gpu-executi",
@@ -694,6 +677,25 @@
   }
  },
  "review": {
+  "G03": {
+   "agent": "g03-builder",
+   "branch": "v0.1.0/work/G03-make-native-cpu-a-first-class-target",
+   "commit": "f5ae6fae225a44198915e25a7b5d7633ec929707",
+   "evidence": "docs/v0.1.0/evidence/orders/G03/README.md",
+   "since": "2026-12-30T12:46:03Z",
+   "submitted": "2026-12-30T13:15:39Z",
+   "writes": [
+    "crates/slime-cli/src/compute.rs",
+    "crates/slime-llvm/src/facts/target.rs",
+    "crates/slime-llvm/src/facts/tbaa.rs",
+    "crates/slime-llvm/src/ops/module.rs",
+    "crates/slime-llvm/src/simd/compute.rs",
+    "crates/slime-llvm/src/simd/mod.rs",
+    "crates/slime-llvm/src/simd/native_cpu.rs",
+    "crates/slime-tasks/src/par_for.rs",
+    "docs/v0.1.0/evidence/orders/G03"
+   ]
+  },
   "P04": {
    "agent": "p04-builder",
    "branch": "v0.1.0/work/P04-specify-a-durable-foreign-boundary",
