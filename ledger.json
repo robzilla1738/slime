@@ -425,7 +425,7 @@
    "returned": "Round 1 blind review found 8 confirmed defects (incl. cross-table Id<T> isolation failure/corruption on VM+JIT+native, table.remove UAF/double-free on non-Copy rows on native, Shared<T>.get() returning owned T causing native InvalidEnumTag UAF and E_COPY_NON_COPY, check_escaping_table_handle E0409 bypasses via let-wrapper/unrelated-table/std.graph, Set<Tuple> key mislowering in collections/mod.rs:726, VM stack overflow EXIT=134 on returning 2k-node Box<Node> via ret.clone() at vm.rs:1116, nested Box.into_inner() false E_ALIAS_CONFLICT + mut Box param E_COPY_NON_COPY, and Map<Bad, i32> leaking E0323 instead of E0301); also inspect shop.binary_bytes +1648 B (+1.072%). Full repros posted on board.",
    "since": "2026-12-30T09:51:59Z",
    "submitted": "2026-12-30T09:52:03Z",
-   "until": "2026-12-30T22:06:36Z",
+   "until": "2026-12-30T22:11:59Z",
    "writes": [
     "bench/l03/balanced_tree.rs",
     "bench/l03/balanced_tree.slime",
@@ -464,6 +464,7 @@
     "crates/slime-cranelift/src/conc.rs",
     "crates/slime-cranelift/src/imports.rs",
     "crates/slime-cranelift/src/iter/buffer.rs",
+    "crates/slime-cranelift/src/iter/columns.rs",
     "crates/slime-cranelift/src/iter/rvalues.rs",
     "crates/slime-cranelift/src/iter/statements.rs",
     "crates/slime-cranelift/src/iter/table.rs",
