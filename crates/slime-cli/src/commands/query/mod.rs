@@ -53,7 +53,7 @@ pub(crate) fn run_code_query_json(
     expect_sha256: Option<&str>,
     apply: bool,
 ) -> Result<String, String> {
-    use slime_lsp::json::{obj, JsonValue as J};
+    use slime_lsp::json::{JsonValue as J, ObjBuilder};
 
     let (mut db, file) = if let Some(pkg_dir) = resolve_package_dir(path) {
         let mut db = SlimeDb::new();
@@ -96,9 +96,23 @@ pub(crate) fn run_code_query_json(
     let src = db.source(file).unwrap_or("");
     let digest = db.snapshot_digest(file);
     let full_sm = db.full_source_map();
-
-    let j_opt_str = |v: Option<String>| v.map_or(J::Null, J::String);
-    let j_strs = |xs: Vec<String>| J::Array(xs.into_iter().map(J::String).collect());
+    let span_val = |sp: slime_diagnostics::Span| -> J {
+        let Some(sf) = full_sm.get(sp.file) else {
+            return J::Null;
+        };
+        let s = sf.line_col(sp.start);
+        let e = sf.line_col(sp.end);
+        ObjBuilder::new()
+            .n("file_id", f64::from(sp.file.0))
+            .s("file", sf.name())
+            .n("start_byte", f64::from(sp.start))
+            .n("end_byte", f64::from(sp.end))
+            .n("start_line", s.line as f64)
+            .n("start_col", s.column as f64)
+            .n("end_line", e.line as f64)
+            .n("end_col", e.column as f64)
+            .build()
+    };
 
     match query {
         "diagnostics-grouped" => {
@@ -124,38 +138,36 @@ pub(crate) fn run_code_query_json(
         }
         "snapshot" => {
             let diags = db.diagnostics(file);
-            Ok(obj([
-                ("schema_version", J::Number(2.0)),
-                ("file", J::String(path.to_owned())),
-                ("snapshot_digest", j_opt_str(digest)),
-                ("error_count", J::Number(diags.iter().filter(|d| d.is_error()).count() as f64)),
-                ("warning_count", J::Number(diags.iter().filter(|d| d.severity == slime_diagnostics::Severity::Warning).count() as f64)),
-            ])
-            .to_json_string())
+            Ok(ObjBuilder::new()
+                .n("schema_version", 2.0)
+                .s("file", path)
+                .opt("snapshot_digest", digest)
+                .n("error_count", diags.iter().filter(|d| d.is_error()).count() as f64)
+                .n("warning_count", diags.iter().filter(|d| d.severity == slime_diagnostics::Severity::Warning).count() as f64)
+                .build()
+                .to_json_string())
         }
         "workspace-symbols" => {
             let items = db
                 .workspace_symbols(text_arg.unwrap_or(""))
                 .into_iter()
                 .map(|s| {
-                    let span_json = slime_diagnostics::render_span_json(s.span, &full_sm);
-                    let span_val = slime_lsp::json::parse_json(&span_json).unwrap_or(J::Null);
-                    obj([
-                        ("name", J::String(s.name)),
-                        ("container_name", j_opt_str(s.container_name)),
-                        ("kind", J::String(format!("{:?}", s.kind))),
-                        ("path", J::String(s.path)),
-                        ("span", span_val),
-                        ("detail", j_opt_str(s.detail)),
-                    ])
+                    ObjBuilder::new()
+                        .str("name", s.name)
+                        .opt("container_name", s.container_name)
+                        .str("kind", format!("{:?}", s.kind))
+                        .str("path", s.path)
+                        .val("span", span_val(s.span))
+                        .opt("detail", s.detail)
+                        .build()
                 })
                 .collect();
-            Ok(obj([
-                ("schema_version", J::Number(2.0)),
-                ("snapshot_digest", j_opt_str(digest)),
-                ("symbols", J::Array(items)),
-            ])
-            .to_json_string())
+            Ok(ObjBuilder::new()
+                .n("schema_version", 2.0)
+                .opt("snapshot_digest", digest)
+                .val("symbols", J::Array(items))
+                .build()
+                .to_json_string())
         }
         "rename" => {
             let off = offset.ok_or_else(|| "rename requires `--offset N`".to_owned())?;
@@ -218,25 +230,23 @@ pub(crate) fn run_code_query_json(
                 .edits
                 .into_iter()
                 .map(|e| {
-                    let span_val = slime_lsp::json::parse_json(&slime_diagnostics::render_span_json(e.span, &full_sm))
-                        .unwrap_or(J::Null);
-                    obj([
-                        ("path", J::String(e.path)),
-                        ("span", span_val),
-                        ("expected_old_text", J::String(e.expected_old_text)),
-                        ("new_text", J::String(e.new_text)),
-                    ])
+                    ObjBuilder::new()
+                        .str("path", e.path)
+                        .val("span", span_val(e.span))
+                        .str("expected_old_text", e.expected_old_text)
+                        .str("new_text", e.new_text)
+                        .build()
                 })
                 .collect();
-            Ok(obj([
-                ("schema_version", J::Number(2.0)),
-                ("applied", J::Bool(apply)),
-                ("old_name", J::String(plan.old_name)),
-                ("new_name", J::String(plan.new_name)),
-                ("file_sha256", hashes),
-                ("edits", J::Array(edits)),
-            ])
-            .to_json_string())
+            Ok(ObjBuilder::new()
+                .n("schema_version", 2.0)
+                .b("applied", apply)
+                .str("old_name", plan.old_name)
+                .str("new_name", plan.new_name)
+                .val("file_sha256", hashes)
+                .val("edits", J::Array(edits))
+                .build()
+                .to_json_string())
         }
         "type-at-point"
         | "expansion-origins"
@@ -245,51 +255,42 @@ pub(crate) fn run_code_query_json(
         | "capability-paths"
         | "affected-tests" => slime_lsp::server::unified_query_json(&db, file, query, offset)
             .map(|v| v.to_json_string()),
-        "signature-help" => {
-            let off = offset.unwrap_or(0);
-            match db.signature_help(file, off) {
-                Some(sig) => Ok(obj([
-                    ("schema_version", J::Number(2.0)),
-                    ("label", J::String(sig.label)),
-                    ("active_parameter", J::Number(sig.active_parameter as f64)),
-                    ("requires_caps", j_strs(sig.requires_caps)),
-                    (
-                        "parameters",
-                        J::Array(
-                            sig.parameters
-                                .into_iter()
-                                .map(|p| {
-                                    obj([
-                                        ("label", J::String(p.label)),
-                                        ("mode", J::String(p.mode.to_owned())),
-                                    ])
-                                })
-                                .collect(),
-                        ),
-                    ),
-                ])
-                .to_json_string()),
-                None => Ok("null".to_owned()),
+        "signature-help" => match db.signature_help(file, offset.unwrap_or(0)) {
+            Some(sig) => {
+                let params = sig
+                    .parameters
+                    .into_iter()
+                    .map(|p| ObjBuilder::new().str("label", p.label).s("mode", p.mode).build())
+                    .collect();
+                Ok(ObjBuilder::new()
+                    .n("schema_version", 2.0)
+                    .str("label", sig.label)
+                    .n("active_parameter", sig.active_parameter as f64)
+                    .strs("requires_caps", sig.requires_caps)
+                    .val("parameters", J::Array(params))
+                    .build()
+                    .to_json_string())
             }
-        }
+            None => Ok("null".to_owned()),
+        },
         "inlay-hints" => {
             let hints = db
                 .inlay_hints(file, slime_diagnostics::Span::new(file, 0, src.len() as u32))
                 .into_iter()
                 .map(|h| {
-                    obj([
-                        ("offset", J::Number(f64::from(h.offset))),
-                        ("label", J::String(h.label)),
-                        ("kind", J::String(format!("{:?}", h.kind))),
-                    ])
+                    ObjBuilder::new()
+                        .n("offset", f64::from(h.offset))
+                        .str("label", h.label)
+                        .str("kind", format!("{:?}", h.kind))
+                        .build()
                 })
                 .collect();
-            Ok(obj([
-                ("schema_version", J::Number(2.0)),
-                ("snapshot_digest", j_opt_str(digest)),
-                ("hints", J::Array(hints)),
-            ])
-            .to_json_string())
+            Ok(ObjBuilder::new()
+                .n("schema_version", 2.0)
+                .opt("snapshot_digest", digest)
+                .val("hints", J::Array(hints))
+                .build()
+                .to_json_string())
         }
         _ => db
             .query_json(query, file, offset)

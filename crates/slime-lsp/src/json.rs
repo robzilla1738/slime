@@ -474,7 +474,6 @@ fn write_json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// Builds a [`JsonValue::Object`] concisely from `(key, value)` pairs.
 /// Constructs a [`JsonValue::Object`] from key/value pairs using a shared non-generic helper.
 pub fn obj<const N: usize>(pairs: [(&str, JsonValue); N]) -> JsonValue {
     obj_from_vec(pairs.into())
@@ -486,4 +485,66 @@ fn obj_from_vec(pairs: Vec<(&str, JsonValue)>) -> JsonValue {
         map.insert(k.to_string(), v);
     }
     JsonValue::Object(map)
+}
+
+/// Out-of-line builder for JSON objects to avoid repeated per-field insertion/drop glue.
+#[derive(Default)]
+pub struct ObjBuilder(BTreeMap<String, JsonValue>);
+
+impl ObjBuilder {
+    /// Creates an empty object builder.
+    pub fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    /// Inserts a JSON value under `key`.
+    #[inline(never)]
+    pub fn val(mut self, key: &str, value: JsonValue) -> Self {
+        self.0.insert(key.to_owned(), value);
+        self
+    }
+
+    /// Inserts a string value under `key`.
+    #[inline(never)]
+    pub fn str(self, key: &str, value: String) -> Self {
+        self.val(key, JsonValue::String(value))
+    }
+
+    /// Inserts a `&str` value under `key`.
+    #[inline(never)]
+    pub fn s(self, key: &str, value: &str) -> Self {
+        self.val(key, JsonValue::String(value.to_owned()))
+    }
+
+    /// Inserts an optional string (`null` when `None`) under `key`.
+    #[inline(never)]
+    pub fn opt(self, key: &str, value: Option<String>) -> Self {
+        self.val(key, value.map_or(JsonValue::Null, JsonValue::String))
+    }
+
+    /// Inserts a boolean under `key`.
+    #[inline(never)]
+    pub fn b(self, key: &str, value: bool) -> Self {
+        self.val(key, JsonValue::Bool(value))
+    }
+
+    /// Inserts a number under `key`.
+    #[inline(never)]
+    pub fn n(self, key: &str, value: f64) -> Self {
+        self.val(key, JsonValue::Number(value))
+    }
+
+    /// Inserts a string array under `key`.
+    #[inline(never)]
+    pub fn strs(self, key: &str, values: Vec<String>) -> Self {
+        self.val(
+            key,
+            JsonValue::Array(values.into_iter().map(JsonValue::String).collect()),
+        )
+    }
+
+    /// Finalizes the object.
+    pub fn build(self) -> JsonValue {
+        JsonValue::Object(self.0)
+    }
 }

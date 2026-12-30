@@ -2278,7 +2278,7 @@ pub fn synthesize_edition_05_brace_edits(source: &str, file: FileId) -> Vec<Sugg
 /// rewritten text and the exact subset of edits applied.
 pub fn apply_non_overlapping_edits(source: &str, edits: &[Suggestion]) -> (String, Vec<Suggestion>) {
     let mut sorted: Vec<&Suggestion> = edits.iter().collect();
-    sorted.sort_by(|a, b| {
+    sorted.sort_unstable_by(|a, b| {
         a.span
             .start
             .cmp(&b.span.start)

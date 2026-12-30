@@ -342,7 +342,7 @@ impl SlimeDb {
                 collect_ws_symbols(sym, None, fid, path, &needle, &mut ranked);
             }
         }
-        ranked.sort_by(|a, b| {
+        ranked.sort_unstable_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| a.1.name.cmp(&b.1.name))
                 .then_with(|| a.1.path.cmp(&b.1.path))
@@ -511,7 +511,7 @@ impl SlimeDb {
                     }
                 }
                 if !out.is_empty() {
-                    out.sort_by_key(|l| (l.file.0, l.span.start, l.span.end));
+                    out.sort_unstable_by_key(|l| (l.file.0, l.span.start, l.span.end));
                     return out;
                 }
             }
@@ -771,7 +771,7 @@ impl SlimeDb {
         if edits.is_empty() {
             return Err("no safe edits generated for rename".to_owned());
         }
-        edits.sort_by_key(|e| (e.file.0, e.span.start, e.span.end));
+        edits.sort_unstable_by_key(|e| (e.file.0, e.span.start, e.span.end));
         Ok(RenamePlan {
             old_name: target.placeholder,
             new_name: new_name.to_owned(),
@@ -997,7 +997,7 @@ impl SlimeDb {
                 }
             })
             .collect();
-        calls.sort_by(|a, b| (!a.callable_now).cmp(&(!b.callable_now)).then_with(|| a.label.cmp(&b.label)));
+        calls.sort_unstable_by(|a, b| (!a.callable_now).cmp(&(!b.callable_now)).then_with(|| a.label.cmp(&b.label)));
         LegalNextCalls {
             enclosing_fn: enclosing.map(|f| f.name.clone()),
             available_caps,
@@ -1125,7 +1125,7 @@ impl SlimeDb {
                 .values()
                 .filter(|f| !hir.is_std_def(f.def_id))
                 .collect();
-            fns.sort_by_key(|f| (f.span.start, f.def_id.0));
+            fns.sort_unstable_by_key(|f| (f.span.start, f.def_id.0));
             fns
         };
 
@@ -1307,7 +1307,7 @@ impl SlimeDb {
                 }
             }
         }
-        hints.sort_by_key(|h| (h.offset, h.kind as u8));
+        hints.sort_unstable_by_key(|h| (h.offset, h.kind as u8));
         hints
     }
 
