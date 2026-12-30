@@ -438,6 +438,12 @@
     "crates/slime-vm/src/numeric/ops.rs",
     "docs/spec/01-grammar-and-types.md"
    ]
+  },
+  "T06": {
+   "agent": "t06-builder",
+   "branch": "v0.1.0/work/T06-unify-diagnostics-for-editors-and-agents",
+   "since": "2026-12-30T07:56:26Z",
+   "until": "2026-12-30T19:56:26Z"
   }
  },
  "held": {},
