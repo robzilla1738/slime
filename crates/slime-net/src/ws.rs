@@ -2,19 +2,25 @@
 //! fragmentation reassembly, strict UTF-8 validation, control-frame invariants,
 //! and Autobahn-style conformance checks.
 
-use std::fmt;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
 
-use crate::crypto::{base64_encode, sha1};
+use crate::crypto::{base64_encode_20, sha1_pair};
 
 /// RFC 6455 WebSocket handshake GUID.
 pub const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+/// Compute the 28-byte RFC 6455 `Sec-WebSocket-Accept` value without heap allocation.
+pub fn ws_accept_key_bytes(client_key: &str) -> [u8; 28] {
+    base64_encode_20(&sha1_pair(client_key.trim().as_bytes(), WS_GUID.as_bytes()))
+}
+
 /// Compute the RFC 6455 `Sec-WebSocket-Accept` header value from `Sec-WebSocket-Key`.
 pub fn ws_accept_key(client_key: &str) -> String {
-    let mut combined = String::with_capacity(client_key.trim().len() + WS_GUID.len());
-    combined.push_str(client_key.trim());
-    combined.push_str(WS_GUID);
-    base64_encode(&sha1(combined.as_bytes()))
+    let bytes = ws_accept_key_bytes(client_key);
+    core::str::from_utf8(&bytes).unwrap_or("").to_owned()
 }
 
 /// Configuration limits for WebSocket decoding.
@@ -144,6 +150,7 @@ impl fmt::Display for WsError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for WsError {}
 
 /// One decoded RFC 6455 frame.
@@ -160,7 +167,32 @@ pub struct WsFrame {
 impl WsFrame {
     /// Encode a WebSocket frame; when `mask_key` is `Some`, XOR-masks the payload.
     pub fn encode(&self, mask_key: Option<[u8; 4]>) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.payload.len() + 14);
+        let mut out = Vec::with_capacity(self.payload.len().saturating_add(14));
+        self.write_encoded(mask_key, &mut out);
+        out
+    }
+
+    /// Encode a WebSocket frame with fallible allocation for FFI boundaries.
+    pub fn try_encode(&self, mask_key: Option<[u8; 4]>) -> Result<Vec<u8>, WsError> {
+        let header_len = if self.payload.len() <= 125 {
+            2usize
+        } else if self.payload.len() <= 65_535 {
+            4
+        } else {
+            10
+        } + if mask_key.is_some() { 4 } else { 0 };
+        let total = self
+            .payload
+            .len()
+            .checked_add(header_len)
+            .ok_or(WsError::MessageTooBig)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(total).map_err(|_| WsError::MessageTooBig)?;
+        self.write_encoded(mask_key, &mut out);
+        Ok(out)
+    }
+
+    fn write_encoded(&self, mask_key: Option<[u8; 4]>, out: &mut Vec<u8>) {
         let b0 = (if self.fin { 0x80 } else { 0 }) | self.opcode.to_wire();
         out.push(b0);
         let mask_bit = if mask_key.is_some() { 0x80 } else { 0 };
@@ -182,7 +214,6 @@ impl WsFrame {
         } else {
             out.extend_from_slice(&self.payload);
         }
-        out
     }
 
     /// Decode one RFC 6455 frame from `buf`, enforcing RSV, masking, control-frame,
@@ -272,7 +303,11 @@ impl WsFrame {
         if buf.len() < end {
             return Err(WsError::Incomplete);
         }
-        let mut payload = buf[pos..end].to_vec();
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(payload_len)
+            .map_err(|_| WsError::MessageTooBig)?;
+        payload.extend_from_slice(&buf[pos..end]);
         if let Some(key) = mask_key {
             for (i, byte) in payload.iter_mut().enumerate() {
                 *byte ^= key[i % 4];
@@ -288,7 +323,7 @@ impl WsFrame {
                 if !WsCloseCode::is_valid_wire(code) {
                     return Err(WsError::InvalidCloseCode(code));
                 }
-                std::str::from_utf8(&payload[2..]).map_err(|_| WsError::InvalidUtf8)?;
+                core::str::from_utf8(&payload[2..]).map_err(|_| WsError::InvalidUtf8)?;
             }
         }
         Ok((Self { fin, opcode, payload }, end))
@@ -347,7 +382,7 @@ impl WsReassembler {
                 if !WsCloseCode::is_valid_wire(code) {
                     return Err(WsError::InvalidCloseCode(code));
                 }
-                let reason = std::str::from_utf8(&frame.payload[2..])
+                let reason = core::str::from_utf8(&frame.payload[2..])
                     .map_err(|_| WsError::InvalidUtf8)?
                     .to_string();
                 Ok(Some(WsMessage::Close(Some(WsCloseCode(code)), reason)))
@@ -371,7 +406,7 @@ impl WsReassembler {
                     return Ok(None);
                 }
                 self.pending_kind = None;
-                let data = std::mem::take(&mut self.pending_buf);
+                let data = core::mem::take(&mut self.pending_buf);
                 finish_data_message(kind, data).map(Some)
             }
             kind @ (WsOpcode::Text | WsOpcode::Binary) => {
@@ -410,14 +445,24 @@ pub fn ws_build_client_handshake(host: &str, path: &str, client_key: &str) -> Re
             return Err(WsError::Protocol("invalid handshake header field"));
         }
     }
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {client_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let mut req = Vec::with_capacity(
+        host.len()
+            .saturating_add(path.len())
+            .saturating_add(client_key.len())
+            .saturating_add(128),
     );
-    Ok(req.into_bytes())
+    req.extend_from_slice(b"GET ");
+    req.extend_from_slice(path.as_bytes());
+    req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    req.extend_from_slice(host.as_bytes());
+    req.extend_from_slice(b"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ");
+    req.extend_from_slice(client_key.as_bytes());
+    req.extend_from_slice(b"\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    Ok(req)
 }
 
-/// Parses and validates an RFC 6455 server upgrade request, returning `(client_key, consumed)`.
-pub fn ws_parse_server_handshake(buf: &[u8], max_header_bytes: usize) -> Result<(String, usize), WsError> {
+/// Parses and validates an RFC 6455 server upgrade request without allocating.
+pub fn ws_parse_server_handshake_borrowed(buf: &[u8], max_header_bytes: usize) -> Result<(&str, usize), WsError> {
     let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
         if buf.len() > max_header_bytes {
             return Err(WsError::MessageTooBig);
@@ -427,7 +472,7 @@ pub fn ws_parse_server_handshake(buf: &[u8], max_header_bytes: usize) -> Result<
     if head_end > max_header_bytes {
         return Err(WsError::MessageTooBig);
     }
-    let head = std::str::from_utf8(&buf[..head_end]).map_err(|_| WsError::InvalidUtf8)?;
+    let head = core::str::from_utf8(&buf[..head_end]).map_err(|_| WsError::InvalidUtf8)?;
     let mut lines = head.split("\r\n");
     let req_line = lines.next().ok_or(WsError::Protocol("missing request line"))?;
     let mut sp = req_line.split(' ');
@@ -460,16 +505,25 @@ pub fn ws_parse_server_handshake(buf: &[u8], max_header_bytes: usize) -> Result<
         return Err(WsError::Protocol("missing required WebSocket upgrade headers"));
     }
     let client_key = key.ok_or(WsError::Protocol("missing Sec-WebSocket-Key"))?;
-    Ok((client_key.to_owned(), head_end + 4))
+    Ok((client_key, head_end + 4))
+}
+
+/// Parses and validates an RFC 6455 server upgrade request, returning `(client_key, consumed)`.
+pub fn ws_parse_server_handshake(buf: &[u8], max_header_bytes: usize) -> Result<(String, usize), WsError> {
+    let (client_key, consumed) = ws_parse_server_handshake_borrowed(buf, max_header_bytes)?;
+    Ok((client_key.to_owned(), consumed))
 }
 
 /// Builds an RFC 6455 `101 Switching Protocols` server handshake response.
 pub fn ws_build_server_handshake_response(client_key: &str) -> Vec<u8> {
-    let accept = ws_accept_key(client_key);
-    format!(
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-    )
-    .into_bytes()
+    let accept = ws_accept_key_bytes(client_key);
+    let prefix = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ";
+    let suffix = b"\r\n\r\n";
+    let mut out = Vec::with_capacity(prefix.len() + accept.len() + suffix.len());
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(&accept);
+    out.extend_from_slice(suffix);
+    out
 }
 
 /// Verifies a server `101 Switching Protocols` handshake response against `expected_client_key`.
@@ -487,13 +541,13 @@ pub fn ws_verify_client_handshake_response(
     if head_end > max_header_bytes {
         return Err(WsError::MessageTooBig);
     }
-    let head = std::str::from_utf8(&buf[..head_end]).map_err(|_| WsError::InvalidUtf8)?;
+    let head = core::str::from_utf8(&buf[..head_end]).map_err(|_| WsError::InvalidUtf8)?;
     let mut lines = head.split("\r\n");
     let status_line = lines.next().ok_or(WsError::Protocol("missing status line"))?;
     if !status_line.starts_with("HTTP/1.1 101") {
         return Err(WsError::Protocol("expected HTTP/1.1 101 Switching Protocols"));
     }
-    let expected = ws_accept_key(expected_client_key);
+    let expected = ws_accept_key_bytes(expected_client_key);
     let mut has_upgrade = false;
     let mut has_conn = false;
     let mut has_accept = false;
@@ -506,7 +560,7 @@ pub fn ws_verify_client_handshake_response(
             && val.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
         {
             has_conn = true;
-        } else if k.eq_ignore_ascii_case("sec-websocket-accept") && val == expected {
+        } else if k.eq_ignore_ascii_case("sec-websocket-accept") && val.as_bytes() == expected {
             has_accept = true;
         }
     }
@@ -650,12 +704,15 @@ impl WsSession {
         if !WsCloseCode::is_valid_wire(code.0) {
             return Err(WsError::InvalidCloseCode(code.0));
         }
-        let mut payload = Vec::with_capacity(2 + reason.len());
-        payload.extend_from_slice(&code.0.to_be_bytes());
-        payload.extend_from_slice(reason.as_bytes());
-        if payload.len() > 125 {
+        if reason.len() > 123 {
             return Err(WsError::Protocol("close frame exceeds 125 bytes"));
         }
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(2 + reason.len())
+            .map_err(|_| WsError::MessageTooBig)?;
+        payload.extend_from_slice(&code.0.to_be_bytes());
+        payload.extend_from_slice(reason.as_bytes());
         self.state = WsSessionState::ClosingSent;
         Ok(WsFrame {
             fin: true,
