@@ -695,6 +695,22 @@
     "crates/slime-vm/src/snapshot.rs",
     "runtime/slime-rt-checkpoint"
    ]
+  },
+  "Z01": {
+   "agent": "z01-builder",
+   "branch": "v0.1.0/work/Z01-turn-rust-code-into-slime-code",
+   "commit": "67163fb37d8636fcbce3b1f2ac4dacf5e3873714",
+   "evidence": "docs/v0.1.0/evidence/orders/Z01/README.md",
+   "returned": "Round 2 (67163fb3) resolved all 14 Round 1 items and differential parity passes (diff_real outputs_match=true, -34.15%), but new Round 2 blind adversarial tests caught 6 reproducible defects: (1) emit_expr.rs:492-502 & emit_item.rs:42-55 pending_obligations leaks from const K = unsafe { 42 } into the next unrelated function pure_fn; (2) emit_expr.rs:106-114 & :492-502 if unsafe { flag } { let a = 1; a } drains the condition's pending_obligations inside the then branch instead of above if; (3) emit_expr.rs:550-566 Expr::Closure fails to push type_scope/bind closure params (|x: u32| !x under outer x: bool emits logical !x, clean=true); (4) emit_expr.rs:395-420 Expr::Match fails to push type_scope/shadow pattern bindings (Some(x) => !x under outer x: u32 emits bitwise ~x on bool, clean=true); (5) emit_expr.rs:1272 is_widening_cast_safe marks bool->i32 (and other ints) safe via .to_i32(), which fails Slime with E0310 (no method named to_i32 found for type bool; help: did you mean to_u32?); (6) emit_item.rs:155-189 #[cfg(unix)] pub mod silently drops cfg attribute with zero M_CFG_ATTR (apply non_test_cfg_attr uniformly to mod/const/static/type/impl/trait). Minor: verify.rs count_json_diagnostics counts stale-lockfile warning on check_ok=true.",
+   "since": "2026-12-30T14:59:51Z",
+   "submitted": "2026-12-30T15:46:12Z",
+   "until": "2026-12-31T03:48:55Z",
+   "writes": [
+    "Cargo.lock",
+    "Cargo.toml",
+    "crates/slime-migrate",
+    "docs/v0.1.0/evidence/orders/Z01"
+   ]
   }
  },
  "held": {},
@@ -874,21 +890,5 @@
    "reviewer": "y01-reviewer"
   }
  },
- "review": {
-  "Z01": {
-   "agent": "z01-builder",
-   "branch": "v0.1.0/work/Z01-turn-rust-code-into-slime-code",
-   "commit": "67163fb37d8636fcbce3b1f2ac4dacf5e3873714",
-   "evidence": "docs/v0.1.0/evidence/orders/Z01/README.md",
-   "returned": "Round 1 returned with 14/16 blind adversarial tests failing (incl. verified silent runtime corruption, runtime trap, E0406 on &mut calls, trust-boundary gaps, and inflated comment/license metrics): (1) emit_expr.rs:226 drops &mut at call sites causing E0406; (2) emit_expr.rs:111-118 inlines unsafe block dropping scope (Rust y=10 vs Slime y=20); (3) emit_expr.rs:607-627 maps 300u32 as u8 to .to_u8() (IntegerOverflow trap vs Rust 44) and x/-1.5f64 as i32 to .to_i32() instead of .trunc_i32(); (4) emit_expr.rs:208-216,1051-1060 emits !x on u32 and ~(a&b) on bool cleanly; (5) emit_expr.rs:640 maps eprint! to eprintln, :583-584 maps &[u8].to_owned()->.to_string() and strips .cloned()/.copied(), :348-358 drops labeled-block 'blk:, :849 emits raw char control bytes; (6) emit_item.rs:627-643 #[test] skips unsafe fn obligation and swallows ->Result Err return, #[cfg] emits duplicate fn os_val cleanly; (7) emit_item.rs:106-114 & safety.rs:163-173 drop extern static mut, safety.rs misses ptr::write/copy_nonoverlapping and non-ptr-named a.add/a.read; (8) macros.rs skips Stmt::Macro, uses flat crate-wide MacroTable, drops {:08x} padding and duplicates {0}-{0} side effects cleanly; (9) lifetimes.rs:117-125 drops from clause on tuple-destructured params, emit_item.rs omits view on borrowed enum, emits broken non-generic impl Gen2 for #[derive(Default)], and substring-blocks derives on Archive/Toolbox; (10) comments.rs:193-204 emitted() counts dropped //! and /// docs (reports 3/3 100% with 0/2 docs present, invalidating README 100% claims); (11) lib.rs:536-539 fabricates MIT OR Apache-2.0 and 0.0.10 on workspace=true (misses .workspace=true) and clean_prod_pct returns 100.00% on parse_errors=1/prod=0; (12) verify.rs:146-196 ignores stderr mismatch and checks only iter 0.",
-   "since": "2026-12-30T14:59:51Z",
-   "submitted": "2026-12-30T15:46:12Z",
-   "writes": [
-    "Cargo.lock",
-    "Cargo.toml",
-    "crates/slime-migrate",
-    "docs/v0.1.0/evidence/orders/Z01"
-   ]
-  }
- }
+ "review": {}
 }
