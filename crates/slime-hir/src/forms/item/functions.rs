@@ -1,0 +1,241 @@
+//! Function, generic parameter and struct field lowering.
+
+use crate::forms::prelude::*;
+use super::apply_where_clause;
+
+impl<'a> LowerCtx<'a> {
+    pub(crate) fn def_attrs(&self, id: DefId) -> ValidatedAttrs {
+        self.defs
+            .get(id.0 as usize)
+            .map(|d| d.attrs.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn lower_generic_params(
+        &mut self,
+        params: &[GenericParam],
+        base_index: u32,
+    ) -> (Vec<HirGenericParam>, HashMap<String, (u32, bool)>) {
+        let mut out = Vec::new();
+        let mut map = HashMap::new();
+        for (i, gp) in params.iter().enumerate() {
+            let idx = base_index + i as u32;
+            match gp {
+                GenericParam::Type {
+                    name, bounds, span, ..
+                } => {
+                    let bound_names = bounds
+                        .iter()
+                        .filter_map(|b| match &b.kind {
+                            TypeKind::Path(p) => p.segments.last().map(|s| {
+                                self.names.symbol(s.span, &s.ident.name)
+                                    .unwrap_or(&s.ident.name)
+                                    .to_owned()
+                            }),
+                            _ => None,
+                        })
+                        .collect();
+                    map.insert(name.name.clone(), (idx, false));
+                    out.push(HirGenericParam {
+                        index: idx,
+                        name: name.name.clone(),
+                        bounds: bound_names,
+                        is_const: false,
+                        const_ty: None,
+                        span: *span,
+                    });
+                }
+                GenericParam::Const {
+                    name,
+                    ty,
+                    default,
+                    span,
+                } => {
+                    let lowered_ty = self.lower_type(ty);
+                    if !matches!(
+                        &lowered_ty.kind,
+                        HirTypeKind::Named {
+                            res: Resolution::Builtin(BuiltinSym::Usize),
+                            args,
+                            ..
+                        } if args.is_empty()
+                    ) {
+                        self.diagnostics.push(
+                            Diagnostic::error("const generic parameter must have type `usize`")
+                                .with_code("E0320")
+                                .with_primary(ty.span, "expected `usize`"),
+                        );
+                    }
+                    if let Some(def) = default {
+                        self.diagnostics.push(
+                            Diagnostic::error("default values for const generic parameters are not supported in v0.4")
+                                .with_code("E0320")
+                                .with_primary(def.span, "remove this default value"),
+                        );
+                    }
+                    map.insert(name.name.clone(), (idx, true));
+                    out.push(HirGenericParam {
+                        index: idx,
+                        name: name.name.clone(),
+                        bounds: Vec::new(),
+                        is_const: true,
+                        const_ty: Some(Box::new(lowered_ty)),
+                        span: *span,
+                    });
+                }
+            }
+        }
+        (out, map)
+    }
+
+    pub(crate) fn lower_field(&mut self, f: &StructField) -> HirField {
+        let attrs = validate_attrs(&f.attrs, false, &mut self.diagnostics);
+        let ty = self.lower_type(&f.ty);
+        let refinement = f.refinement.as_ref().map(|r| {
+            self.push_scope();
+            let _ = self.alloc_local("self".to_owned(), false, ParamMode::Read, f.span);
+            let expr = self.lower_expr(r);
+            self.pop_scope();
+            expr
+        });
+        let default = f.default.as_ref().map(|d| {
+            self.push_scope();
+            let expr = self.lower_expr(d);
+            self.pop_scope();
+            expr
+        });
+        HirField {
+            name: f.name.name.clone(),
+            vis: f.vis,
+            attrs,
+            ty,
+            refinement,
+            default,
+            span: f.span,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lower_fn(
+        &mut self,
+        def_id: DefId,
+        f: &FnItem,
+        vis: slime_syntax::ast::Visibility,
+        attrs: ValidatedAttrs,
+        owner: Option<DefId>,
+        builtin_owner: Option<BuiltinSym>,
+        trait_id: Option<DefId>,
+        impl_generics: &[HirGenericParam],
+        span: Span,
+    ) -> HirFn {
+        let first_local = self.locals.len() as u32;
+        let first_node = self.next_hir_id;
+        let (fn_generics, tp_map) =
+            self.lower_generic_params(&f.generics, impl_generics.len() as u32);
+        let mut generics = impl_generics.to_vec();
+        generics.extend(fn_generics);
+        apply_where_clause(&mut generics, f.where_clause.as_ref());
+        self.type_param_scopes.push(tp_map);
+        self.push_scope();
+
+        let mut params = Vec::with_capacity(f.params.len());
+        for p in &f.params {
+            let pattrs = crate::attrs::validate_param_attrs(&p.attrs, &mut self.diagnostics);
+            self.has_shader_operations |= pattrs.binding.is_some();
+            let ty = p
+                .ty
+                .as_ref()
+                .map(|t| self.lower_type_at(t, true))
+                .or_else(|| {
+                    if p.is_self && builtin_owner.is_some() {
+                        let target_ast = self.self_builtin_target.last()?.clone()?;
+                        Some(self.lower_type_at(&target_ast, true))
+                    } else {
+                        None
+                    }
+                });
+            let local = self.alloc_local(
+                p.name.name.clone(),
+                p.mode == ParamMode::Mut
+                    || pattrs.storage == Some(crate::attrs::StorageAccess::ReadWrite),
+                p.mode,
+                p.span,
+            );
+            let refinement = p.refinement.as_ref().map(|r| {
+                self.push_scope();
+                let _ = self.alloc_local("self".to_owned(), false, ParamMode::Read, p.span);
+                let expr = self.lower_expr(r);
+                self.pop_scope();
+                expr
+            });
+            let default = p.default.as_ref().map(|d| self.lower_expr(d));
+            let from_sources = p
+                .from_clause
+                .as_ref()
+                .map(|fc| fc.sources.iter().map(|id| id.name.clone()).collect())
+                .unwrap_or_default();
+            params.push(HirParam {
+                local,
+                name: p.name.name.clone(),
+                attrs: pattrs,
+                mode: p.mode,
+                is_self: p.is_self,
+                ty,
+                from_sources,
+                refinement,
+                default,
+                span: p.span,
+            });
+        }
+
+        let ret = f.ret.as_ref().map(|t| self.lower_type(t));
+        let return_from = f.from_clause.as_ref().map(|fc| {
+            fc.sources
+                .iter()
+                .map(|src| {
+                    let lid = params
+                        .iter()
+                        .find(|p| p.name == src.name)
+                        .map(|p| p.local);
+                    (src.name.clone(), lid, src.span)
+                })
+                .collect()
+        });
+        let needs = f
+            .needs
+            .as_ref()
+            .map(|n| {
+                n.capabilities
+                    .iter()
+                    .filter_map(|p| p.segments.first().map(|s| s.ident.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let body = f.body.as_ref().map(|b| self.lower_block(b));
+
+        self.pop_scope();
+        self.type_param_scopes.pop();
+
+        HirFn {
+            local_ids: first_local..self.locals.len() as u32,
+            node_ids: first_node..self.next_hir_id,
+            def_id,
+            name: f.name.name.clone(),
+            vis,
+            attrs,
+            generics,
+            impl_generics_count: impl_generics.len(),
+            params,
+            ret,
+            return_from,
+            needs,
+            owner,
+            builtin_owner,
+            from_std: self.is_std_item(span),
+            trait_id,
+            body,
+            span,
+        }
+    }
+}
