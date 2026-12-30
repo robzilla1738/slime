@@ -628,20 +628,6 @@
     "runtime/slime-rt-web/slime_host.mjs"
    ]
   },
-  "S08": {
-   "agent": "s08-builder",
-   "branch": "v0.1.0/work/S08-make-a-second-machine-a-normal-target",
-   "since": "2026-12-30T19:25:14Z",
-   "until": "2026-12-30T23:25:14Z",
-   "writes": [
-    "crates/slime-net/src/rpc",
-    "crates/slime-net/src/rpc.rs",
-    "crates/slime-net/tests/s08_distributed_rpc.rs",
-    "crates/slime-replay/tests/s08_w05_split_order.rs",
-    "docs/v0.1.0/evidence/orders/S08",
-    "packages/rpc"
-   ]
-  },
   "X07": {
    "agent": "x07-builder",
    "branch": "v0.1.0/work/X07-ship-an-audio-processor-across-hosts",
@@ -950,6 +936,22 @@
     "crates/slime-mir/tests/b03_planted_faults.rs",
     "crates/slime-mir/tests/b03_profile_pgo.rs",
     "docs/v0.1.0/evidence/orders/B03"
+   ]
+  },
+  "S08": {
+   "agent": "s08-builder",
+   "branch": "v0.1.0/work/S08-make-a-second-machine-a-normal-target",
+   "commit": "69793739a228a616035679089595186751c26e57",
+   "evidence": "docs/v0.1.0/evidence/orders/S08/README.md",
+   "since": "2026-12-30T19:25:14Z",
+   "submitted": "2026-12-30T19:41:04Z",
+   "writes": [
+    "crates/slime-net/src/rpc",
+    "crates/slime-net/src/rpc.rs",
+    "crates/slime-net/tests/s08_distributed_rpc.rs",
+    "crates/slime-replay/tests/s08_w05_split_order.rs",
+    "docs/v0.1.0/evidence/orders/S08",
+    "packages/rpc"
    ]
   },
   "W06": {
