@@ -323,6 +323,8 @@ struct FnSigInfo {
 
 pub(super) type ClosureCaptures = (Vec<(LocalId, Span)>, Vec<(LocalId, Span)>);
 
+type LoopEntry = (Option<String>, Option<(Ty, bool)>);
+
 struct Checker<'a> {
     calls: Option<Box<DirectCalls>>,
     pointer_width: PointerWidth,
@@ -413,7 +415,7 @@ struct Checker<'a> {
     shared_slices: HashSet<LocalId>,
     closure_depth: usize,
     /// Active loops: `(optional label, Some((result type, saw break)) for value-producing loops)`.
-    loops: Vec<(Option<String>, Option<(Ty, bool)>)>,
+    loops: Vec<LoopEntry>,
     /// Active `defer`/`errdefer` bodies storing enclosing loop depth.
     defer_scopes: Vec<usize>,
     /// True if the current `-> Iter<T>` function body executed a `yield`.

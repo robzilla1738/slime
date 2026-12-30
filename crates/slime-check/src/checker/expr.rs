@@ -785,7 +785,7 @@ impl Checker<'_> {
                     return Ty::Unit;
                 }
                 let ret_elem = (self.closure_depth == 0)
-                    .then(|| self.cur_ret_ty.as_ref())
+                    .then_some(self.cur_ret_ty.as_ref())
                     .flatten()
                     .and_then(|r| match self.tctx.resolve(r) {
                         Ty::Iter(elem) => Some(*elem),

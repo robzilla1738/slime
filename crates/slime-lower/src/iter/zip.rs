@@ -177,6 +177,20 @@ impl<'a> MirLowerCtx<'a> {
         on_none: BlockId,
         span: MirSpan,
     ) {
+        self.emit_pull_step_with_retry(bc, pull, dst, on_some, on_none, span, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_pull_step_with_retry<'e>(
+        &mut self,
+        bc: &mut BodyCtx,
+        pull: &PullIter<'e>,
+        dst: LocalId,
+        on_some: BlockId,
+        on_none: BlockId,
+        span: MirSpan,
+        retry_bb: Option<BlockId>,
+    ) {
         match pull {
             PullIter::Seq { storage, len, idx, elem_ty, reversed, .. } => {
                 let has_more = bc.value(
@@ -239,13 +253,18 @@ impl<'a> MirLowerCtx<'a> {
             }
             PullIter::Filter { inner, pred } => {
                 let inner_ty = inner.elem_ty();
-                let loop_bb = bc.func.add_block();
+                let loop_bb = if let Some(retry) = retry_bb {
+                    retry
+                } else {
+                    let bb = bc.func.add_block();
+                    bc.jumps(bb);
+                    bc.cur_block = bb;
+                    bc.terminated = false;
+                    bb
+                };
                 let check_bb = bc.func.add_block();
                 let item = bc.new_temp(inner_ty.clone(), span);
-                bc.jumps(loop_bb);
-                bc.cur_block = loop_bb;
-                bc.terminated = false;
-                self.emit_pull_step(bc, inner, item, check_bb, on_none, span);
+                self.emit_pull_step_with_retry(bc, inner, item, check_bb, on_none, span, Some(loop_bb));
                 bc.cur_block = check_bb;
                 bc.terminated = false;
                 let pred_arg = if self.module.is_type_copy(&inner_ty) {
@@ -273,7 +292,7 @@ impl<'a> MirLowerCtx<'a> {
                 let inner_ty = inner.elem_ty();
                 let map_bb = bc.func.add_block();
                 let item = bc.new_temp(inner_ty.clone(), span);
-                self.emit_pull_step(bc, inner, item, map_bb, on_none, span);
+                self.emit_pull_step_with_retry(bc, inner, item, map_bb, on_none, span, retry_bb);
                 bc.cur_block = map_bb;
                 bc.terminated = false;
                 let arg = self.read_place_op(&bc.func, Place::local(item));
@@ -327,13 +346,18 @@ impl<'a> MirLowerCtx<'a> {
                 bc.jumps(on_some);
             }
             PullIter::Skip { inner, rem } => {
-                let loop_bb = bc.func.add_block();
+                let loop_bb = if let Some(retry) = retry_bb {
+                    retry
+                } else {
+                    let bb = bc.func.add_block();
+                    bc.jumps(bb);
+                    bc.cur_block = bb;
+                    bc.terminated = false;
+                    bb
+                };
                 let check_bb = bc.func.add_block();
                 let dec_bb = bc.func.add_block();
-                bc.jumps(loop_bb);
-                bc.cur_block = loop_bb;
-                bc.terminated = false;
-                self.emit_pull_step(bc, inner, dst, check_bb, on_none, span);
+                self.emit_pull_step_with_retry(bc, inner, dst, check_bb, on_none, span, Some(loop_bb));
                 bc.cur_block = check_bb;
                 bc.terminated = false;
                 let skipping = bc.value(
@@ -466,12 +490,16 @@ impl<'a> MirLowerCtx<'a> {
         let l_ml = bc.new_temp(left.elem_ty(), span);
         let r_ml = bc.new_temp(right.elem_ty(), span);
         let head = bc.func.add_block();
+        let latch = bc.func.add_block();
         let right_bb = bc.func.add_block();
         let body = bc.func.add_block();
         bc.jumps(head);
+        bc.cur_block = latch;
+        bc.terminated = false;
+        bc.jumps(head);
         bc.cur_block = head;
         bc.terminated = false;
-        self.emit_pull_step(bc, &left, l_ml, right_bb, stage_exit_bb, span);
+        self.emit_pull_step_with_retry(bc, &left, l_ml, right_bb, stage_exit_bb, span, Some(latch));
         bc.cur_block = right_bb;
         bc.terminated = false;
         self.emit_pull_step(bc, &right, r_ml, body, stage_exit_bb, span);
@@ -486,7 +514,7 @@ impl<'a> MirLowerCtx<'a> {
             span,
         });
         let pair_op = self.read_place_op(&bc.func, Place::local(pair));
-        yield_item(self, bc, pair_op, &pair_ty, &pair_chk, head, outer_exit_bb, live_drops);
+        yield_item(self, bc, pair_op, &pair_ty, &pair_chk, latch, outer_exit_bb, live_drops);
         true
     }
 }

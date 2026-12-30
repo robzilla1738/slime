@@ -159,7 +159,7 @@ impl Receivers<'_> {
                     self.expr(expr);
                 }
             }
-            E::Block(block) | E::Loop(block) | E::ComptimeFor { body: block, .. } => {
+            E::Block(block) | E::Loop { body: block, .. } | E::ComptimeFor { body: block, .. } => {
                 self.block(block)
             }
             E::If {
@@ -182,15 +182,16 @@ impl Receivers<'_> {
                     self.expr(&arm.body);
                 }
             }
-            E::For { iter, body, .. } | E::While { cond: iter, body } => {
+            E::For { iter, body, .. } | E::While { cond: iter, body, .. } => {
                 self.expr(iter);
                 self.block(body);
             }
-            E::Break(value) | E::Return(value) => {
+            E::Break { value, .. } | E::Return(value) => {
                 if let Some(expr) = value {
                     self.expr(expr);
                 }
             }
+            E::Yield(expr) => self.expr(expr),
             E::Assert { cond, message } => {
                 self.expr(cond);
                 if let Some(message) = message {
@@ -210,7 +211,7 @@ impl Receivers<'_> {
                     }
                 }
             }
-            E::Literal(_) | E::Path { .. } | E::Continue | E::Error => {}
+            E::Literal(_) | E::Path { .. } | E::Continue { .. } | E::Error => {}
         }
     }
 }
