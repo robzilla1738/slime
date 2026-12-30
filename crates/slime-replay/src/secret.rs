@@ -11,7 +11,11 @@ pub trait Zeroize {
 
 impl Zeroize for Vec<u8> {
     fn zeroize(&mut self) {
+        let extra = self.capacity().saturating_sub(self.len());
         self.fill(0);
+        if extra > 0 {
+            self.extend(std::iter::repeat_n(0u8, extra));
+        }
         black_box(self.as_mut_ptr());
         self.clear();
     }
@@ -19,7 +23,11 @@ impl Zeroize for Vec<u8> {
 
 impl Zeroize for String {
     fn zeroize(&mut self) {
+        let extra = self.capacity().saturating_sub(self.len());
         self.replace_range(.., &"\0".repeat(self.len()));
+        if extra > 0 {
+            self.extend(std::iter::repeat_n('\0', extra));
+        }
         black_box(self.as_mut_ptr());
         self.clear();
     }
@@ -50,7 +58,8 @@ impl<T: Zeroize> Secret<T> {
         &self.value
     }
 
-    /// Consumes the wrapper and returns the inner value, zeroing stored bytes in place.
+    /// Consumes the wrapper and returns the inner value, zeroing the wrapper's vacated slot.
+    /// The caller assumes responsibility for zeroizing the returned value.
     pub fn into_inner(mut self) -> T
     where
         T: Default,
@@ -92,6 +101,7 @@ pub fn scrub_secret_spans(buf: &mut [u8], spans: &[(usize, usize)]) {
             buf[offset..end].fill(0);
         }
     }
+    black_box(buf.as_mut_ptr());
 }
 
 /// Scans `archive_bytes` for any non-empty secret byte substring.

@@ -93,6 +93,86 @@ class RedteamToolTests(unittest.TestCase):
             bad_asset = subprocess.run([sys.executable, "-B", str(signer), "verify", "--manifest", str(manifest), "--sig", str(sig), "--pubkey", pub], capture_output=True, text=True)
             self.assertNotEqual(bad_asset.returncode, 0)
 
+    def test_round2_sign_release_and_sbom_hardening(self) -> None:
+        signer = REDTEAM / "sign_release.py"
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            key = d / "key.pem"
+            subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(key)], check=True, capture_output=True)
+            rel = d / "rel"
+            rel.mkdir()
+            asset = rel / "a.bin"
+            asset.write_bytes(b"ok")
+            manifest = rel / "manifest.json"
+            sig = rel / "sig.json"
+
+            # Newline in --tag must fail.
+            bad_tag = subprocess.run([sys.executable, "-B", str(signer), "manifest", "--tag", "v0.1.0\nextra", "--out", str(manifest), str(asset)], capture_output=True, text=True)
+            self.assertNotEqual(bad_tag.returncode, 0)
+
+            # Duplicate basenames must fail.
+            d1, d2 = d / "d1", d / "d2"
+            d1.mkdir(); d2.mkdir()
+            f1, f2 = d1 / "dup.bin", d2 / "dup.bin"
+            f1.write_bytes(b"1"); f2.write_bytes(b"2")
+            dup_man = subprocess.run([sys.executable, "-B", str(signer), "manifest", "--tag", "v0.1.0", "--out", str(manifest), str(f1), str(f2)], capture_output=True, text=True)
+            self.assertNotEqual(dup_man.returncode, 0)
+
+            # Valid manifest + signature + --tag rollback pin check.
+            subprocess.run([sys.executable, "-B", str(signer), "manifest", "--tag", "v0.0.9", "--out", str(manifest), str(asset)], check=True)
+            subprocess.run([sys.executable, "-B", str(signer), "sign", "--tag", "v0.0.9", "--manifest", str(manifest), "--key", str(key), "--out", str(sig)], check=True)
+            pub = json.loads(sig.read_text(encoding="utf-8"))["ed25519_pubkey"]
+            rollback = subprocess.run([sys.executable, "-B", str(signer), "verify", "--tag", "v0.1.0", "--manifest", str(manifest), "--sig", str(sig), "--pubkey", pub], capture_output=True, text=True)
+            self.assertNotEqual(rollback.returncode, 0)
+
+            # Duplicate JSON key in signature envelope must fail.
+            dup_sig = rel / "dup_sig.json"
+            raw_sig = sig.read_text(encoding="utf-8")
+            dup_sig.write_text(raw_sig[:-2] + ',\n  "seq": 1,\n  "seq": 2\n}\n', encoding="utf-8")
+            bad_dup = subprocess.run([sys.executable, "-B", str(signer), "verify", "--tag", "v0.0.9", "--manifest", str(manifest), "--sig", str(dup_sig), "--pubkey", pub], capture_output=True, text=True)
+            self.assertNotEqual(bad_dup.returncode, 0)
+
+            # Symlink asset escaping release dir must fail.
+            outside = d / "outside.bin"
+            outside.write_bytes(b"ok")
+            asset.unlink()
+            asset.symlink_to(outside)
+            bad_sym = subprocess.run([sys.executable, "-B", str(signer), "verify", "--tag", "v0.0.9", "--manifest", str(manifest), "--sig", str(sig), "--pubkey", pub], capture_output=True, text=True)
+            self.assertNotEqual(bad_sym.returncode, 0)
+
+            # Advisory signature must include and check `domain`.
+            feed = d / "feed.json"
+            feed.write_text(json.dumps({"schema_version": 1, "seq": 1, "generated_at": "2026-12-30T00:00:00Z", "advisories": []}), encoding="utf-8")
+            adv_sig = d / "feed.sig.json"
+            subprocess.run([sys.executable, "-B", str(signer), "sign-advisory", "--feed", str(feed), "--key", str(key), "--out", str(adv_sig)], check=True)
+            adv_env = json.loads(adv_sig.read_text(encoding="utf-8"))
+            self.assertEqual(adv_env["domain"], "slime-advisory-feed-v1")
+            ok_adv = subprocess.run([sys.executable, "-B", str(signer), "verify-advisory", "--feed", str(feed), "--sig", str(adv_sig), "--pubkey", adv_env["ed25519_pubkey"]], capture_output=True, text=True)
+            self.assertEqual(ok_adv.returncode, 0, ok_adv.stderr)
+
+            # SBOM must include dotfiles, top-level std/_root, native/crypto_openssl, and reject symlinks.
+            fake = d / "fake_repo"
+            (fake / "runtime" / "r1").mkdir(parents=True)
+            (fake / "runtime" / "r1" / ".dot.c").write_text("int x;", encoding="utf-8")
+            (fake / "std").mkdir(parents=True)
+            (fake / "std" / "slime.toml").write_text("[package]\nname='std'\n", encoding="utf-8")
+            (fake / "native" / "crypto_openssl").mkdir(parents=True)
+            (fake / "native" / "crypto_openssl" / "a.c").write_text("int y;", encoding="utf-8")
+            (fake / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0"\n', encoding="utf-8")
+            s1 = sbom.build_sbom(fake, [])
+            names = {c["name"] for c in s1["components"]}
+            self.assertIn("slime-runtime/r1", names)
+            self.assertIn("slime-std/_root", names)
+            self.assertIn("slime-native/crypto_openssl", names)
+            r1_before = next(c for c in s1["components"] if c["name"] == "slime-runtime/r1")
+            (fake / "runtime" / "r1" / ".dot.c").write_text("int x = 1;", encoding="utf-8")
+            s2 = sbom.build_sbom(fake, [])
+            r1_after = next(c for c in s2["components"] if c["name"] == "slime-runtime/r1")
+            self.assertNotEqual(r1_before["hashes"], r1_after["hashes"])
+            (fake / "runtime" / "r1" / "link.c").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                sbom.build_sbom(fake, [])
+
 
 if __name__ == "__main__":
     unittest.main()

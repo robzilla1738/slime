@@ -15,6 +15,7 @@ import tomllib
 FIRST_PARTY_DIRS = [
     "runtime",
     "std",
+    "native",
     "apps/package_registry",
 ]
 SKIP_DIR_NAMES = {".git", ".slime", "target", "__pycache__", "node_modules"}
@@ -28,19 +29,9 @@ def sha256_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
-def hash_dir_deterministic(root: pathlib.Path) -> tuple[str, int]:
+def hash_files_deterministic(root: pathlib.Path, files: list[pathlib.Path]) -> tuple[str, int]:
     h = hashlib.sha256()
     count = 0
-    files: list[pathlib.Path] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIR_NAMES)
-        for name in sorted(filenames):
-            if name.startswith("."):
-                continue
-            p = pathlib.Path(dirpath) / name
-            if p.is_symlink() or not p.is_file():
-                continue
-            files.append(p)
     for p in sorted(files, key=lambda x: x.relative_to(root).as_posix()):
         rel = p.relative_to(root).as_posix()
         data = p.read_bytes()
@@ -52,6 +43,29 @@ def hash_dir_deterministic(root: pathlib.Path) -> tuple[str, int]:
         h.update(b"\0")
         count += 1
     return h.hexdigest(), count
+
+
+def hash_dir_deterministic(root: pathlib.Path) -> tuple[str, int]:
+    files: list[pathlib.Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = pathlib.Path(dirpath)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in SKIP_DIR_NAMES:
+                continue
+            cand = dp / d
+            if cand.is_symlink():
+                raise ValueError(f"symlink directory rejected in SBOM scan: {cand}")
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for name in sorted(filenames):
+            p = dp / name
+            if p.is_symlink():
+                raise ValueError(f"symlink file rejected in SBOM scan: {p}")
+            if not p.is_file():
+                continue
+            files.append(p)
+    return hash_files_deterministic(root, files)
 
 
 def git_commit(repo: pathlib.Path) -> str:
@@ -106,37 +120,38 @@ def build_sbom(repo: pathlib.Path, artifacts: list[pathlib.Path]) -> dict:
         base = repo / rel
         if not base.is_dir():
             continue
-        if rel == "runtime":
-            sub_dirs = sorted(
-                p for p in base.iterdir()
-                if p.is_dir() and not p.name.startswith(".") and p.name not in SKIP_DIR_NAMES
-            )
-            for sd in sub_dirs:
-                digest, fcount = hash_dir_deterministic(sd)
+        if rel in ("runtime", "std", "native"):
+            origin = f"first-party-{rel}"
+            prefix = f"slime-{rel}"
+            top_files: list[pathlib.Path] = []
+            for entry in sorted(base.iterdir(), key=lambda p: p.name):
+                if entry.name in SKIP_DIR_NAMES:
+                    continue
+                if entry.is_symlink():
+                    raise ValueError(f"symlink rejected in SBOM scan: {entry}")
+                if entry.is_dir():
+                    digest, fcount = hash_dir_deterministic(entry)
+                    components.append({
+                        "type": "library",
+                        "name": f"{prefix}/{entry.name}",
+                        "version": version,
+                        "hashes": [{"alg": "SHA-256", "content": digest}],
+                        "properties": [
+                            {"name": "slime:origin", "value": origin},
+                            {"name": "slime:file_count", "value": str(fcount)},
+                        ],
+                    })
+                elif entry.is_file():
+                    top_files.append(entry)
+            if top_files:
+                digest, fcount = hash_files_deterministic(base, top_files)
                 components.append({
                     "type": "library",
-                    "name": f"slime-runtime/{sd.name}",
+                    "name": f"{prefix}/_root",
                     "version": version,
                     "hashes": [{"alg": "SHA-256", "content": digest}],
                     "properties": [
-                        {"name": "slime:origin", "value": "first-party-runtime"},
-                        {"name": "slime:file_count", "value": str(fcount)},
-                    ],
-                })
-        elif rel == "std":
-            sub_dirs = sorted(
-                p for p in base.iterdir()
-                if p.is_dir() and not p.name.startswith(".") and p.name not in SKIP_DIR_NAMES
-            )
-            for sd in sub_dirs:
-                digest, fcount = hash_dir_deterministic(sd)
-                components.append({
-                    "type": "library",
-                    "name": f"slime-std/{sd.name}",
-                    "version": version,
-                    "hashes": [{"alg": "SHA-256", "content": digest}],
-                    "properties": [
-                        {"name": "slime:origin", "value": "first-party-std"},
+                        {"name": "slime:origin", "value": origin},
                         {"name": "slime:file_count", "value": str(fcount)},
                     ],
                 })

@@ -83,7 +83,7 @@ fn upgrade_command_verifies_ed25519_advisory_feed_and_blocks_high_severity() {
     fs::write(
         &sig_path,
         format!(
-            r#"{{"schema_version":1,"seq":7,"feed_sha256":"{feed_sha}","ed25519_pubkey":"{}","ed25519_sig":"{sig_hex}"}}"#,
+            r#"{{"schema_version":1,"domain":"slime-advisory-feed-v1","seq":7,"feed_sha256":"{feed_sha}","ed25519_pubkey":"{}","ed25519_sig":"{sig_hex}"}}"#,
             kp.public_key_hex()
         ),
     )
@@ -175,5 +175,60 @@ fn upgrade_command_verifies_ed25519_advisory_feed_and_blocks_high_severity() {
     let blocked_json = String::from_utf8(blocked.stdout).expect("utf8");
     assert!(blocked_json.contains("\"blocking\": true"), "{blocked_json}");
     assert!(blocked_json.contains("SLIME-TEST-1"), "{blocked_json}");
+
+    // 5. Round 2 regression: terminal control characters in advisory title are escaped in human output.
+    let ansi_feed = dir.join("ansi.json");
+    fs::write(
+        &ansi_feed,
+        "{\"schema_version\":1,\"seq\":1,\"generated_at\":\"2026-12-30T00:00:00Z\",\"advisories\":[{\"id\":\"ANSI-1\",\"package\":\"slime\",\"severity\":\"high\",\"title\":\"\\u001b[2J\\u001b[H  no matching advisories\\rspoof\",\"affected\":\"<9.0.0\",\"fixed\":\"9.0.0\",\"status\":\"open\",\"summary\":\"ansi\"}]}",
+    )
+    .expect("write ansi feed");
+    let ansi_out = Command::new(bin())
+        .args(["upgrade", "--advisories", ansi_feed.to_str().expect("utf8"), "--check"])
+        .output()
+        .expect("upgrade ansi");
+    assert_eq!(ansi_out.status.code(), Some(1));
+    let ansi_human = String::from_utf8(ansi_out.stdout).expect("utf8");
+    assert!(!ansi_human.contains('\x1b'), "raw ESC leaked: {ansi_human:?}");
+    assert!(!ansi_human.contains('\r'), "raw CR leaked: {ansi_human:?}");
+    assert!(ansi_human.contains("\\u{001b}"), "escaped ESC missing: {ansi_human:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_trusted_round2_handles_utf8_and_catches_evasive_declassifications() {
+    let dir = temp_dir("utf8_evasion");
+    let src_path = dir.join("evade.slime");
+    fs::write(
+        &src_path,
+        concat!(
+            "pub fn test_it() {\n",
+            "    let café = 1i32\n",
+            "    let _ = café\n",
+            "    let x = \"{s.expose_secret()}\"\n",
+            "    let _ = Secret . declassify_ct_bit(b)\n",
+            "    let _ = Secret /* hidden */ .declassify_ct_bit(b)\n",
+            "    let _ = s\n.expose_secret()\n",
+            "    let _ = x\n",
+            "}\n",
+        ),
+    )
+    .expect("write evade");
+    let out = Command::new(bin())
+        .args(["audit", src_path.to_str().expect("utf8"), "--trusted", "--json"])
+        .output()
+        .expect("audit evade");
+    assert!(
+        out.status.success(),
+        "audit panicked or failed on UTF-8: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf8");
+    let declass_count = stdout.matches(".expose_secret").count()
+        + stdout.matches("Secret.declassify_ct_bit").count();
+    assert_eq!(
+        declass_count, 4,
+        "expected all 4 evasive declassification sites, got: {stdout}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

@@ -453,41 +453,44 @@ fn walk_sources_inner(
             let file = entry.file_name();
             if ignored(&file) {
                 if let Some(s) = scan.as_deref_mut() {
-                    if file == ".slime_hook" {
-                        s.install_actions.push(rel_of(&dir.join(&file))?);
-                    } else if file != "target" && file != ".git" && file != ".slime" {
-                        let hidden_path = dir.join(&file);
-                        if let Ok(ft) = entry.file_type() {
-                            if ft.is_symlink() {
-                                s.symlinks.push(rel_of(&hidden_path)?);
-                            } else if ft.is_dir() {
-                                scan_hidden_safety(root, &hidden_path, s)?;
-                            } else if ft.is_file() {
-                                let name = file.to_string_lossy();
-                                if is_install_action_name(&name)
-                                    || (name.eq_ignore_ascii_case("package.json")
-                                        && package_json_has_install_hook(&hidden_path))
-                                {
-                                    s.install_actions.push(rel_of(&hidden_path)?);
-                                }
-                                if is_native_input(&hidden_path) {
-                                    let rel = rel_of(&hidden_path)?;
-                                    let f = fs::File::open(&hidden_path).map_err(|e| {
-                                        format!(
-                                            "failed to read native input {}: {e}",
-                                            hidden_path.display()
-                                        )
-                                    })?;
-                                    let (_, digest) = sha256_reader(f).map_err(|e| {
-                                        format!(
-                                            "failed to hash native input {}: {e}",
-                                            hidden_path.display()
-                                        )
-                                    })?;
-                                    s.native_inputs.insert(rel, digest);
-                                }
-                            }
+                    let hidden_path = dir.join(&file);
+                    let ft = entry
+                        .file_type()
+                        .map_err(|e| format!("cannot inspect {file:?}: {e}"))?;
+                    if ft.is_symlink() {
+                        s.symlinks.push(rel_of(&hidden_path)?);
+                    } else if file == ".slime_hook" {
+                        s.install_actions.push(rel_of(&hidden_path)?);
+                    } else if file == "target" || file == ".git" || file == ".slime" {
+                        continue;
+                    } else if ft.is_dir() {
+                        scan_hidden_safety(root, &hidden_path, s)?;
+                    } else if ft.is_file() {
+                        let name = file.to_string_lossy();
+                        if is_install_action_name(&name)
+                            || (name.eq_ignore_ascii_case("package.json")
+                                && package_json_has_install_hook(&hidden_path))
+                        {
+                            s.install_actions.push(rel_of(&hidden_path)?);
                         }
+                        if is_native_input(&hidden_path) {
+                            let rel = rel_of(&hidden_path)?;
+                            let f = fs::File::open(&hidden_path).map_err(|e| {
+                                format!(
+                                    "failed to read native input {}: {e}",
+                                    hidden_path.display()
+                                )
+                            })?;
+                            let (_, digest) = sha256_reader(f).map_err(|e| {
+                                format!(
+                                    "failed to hash native input {}: {e}",
+                                    hidden_path.display()
+                                )
+                            })?;
+                            s.native_inputs.insert(rel, digest);
+                        }
+                    } else {
+                        s.symlinks.push(rel_of(&hidden_path)?);
                     }
                 }
                 continue;

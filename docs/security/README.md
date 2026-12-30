@@ -33,5 +33,5 @@ or live user data are ever targeted.
    SBOMs until the project owner provisions an offline Ed25519 release key and
    publishes its public key in `SECURITY.md`.
 3. **Outside cryptography audit (`D05`, `money`):** `std/crypto` and
-   `std/crypto_native` await independent third-party cryptographic review
+   `native/crypto_openssl` await independent third-party cryptographic review
    (tracked in [`../../std/crypto/AUDIT.md`](../../std/crypto/AUDIT.md)).

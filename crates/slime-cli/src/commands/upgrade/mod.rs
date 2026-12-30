@@ -108,10 +108,6 @@ fn parse_args(args: &[String]) -> Result<UpgradeFeedArgs, String> {
 }
 
 fn default_feed_path() -> Result<PathBuf, String> {
-    let local = PathBuf::from("docs/security/advisories/index.json");
-    if local.is_file() {
-        return Ok(local);
-    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(root) = exe.parent().and_then(Path::parent) {
             let bundled = root.join("share/slime/security/advisories/index.json");
@@ -119,6 +115,10 @@ fn default_feed_path() -> Result<PathBuf, String> {
                 return Ok(bundled);
             }
         }
+    }
+    let local = PathBuf::from("docs/security/advisories/index.json");
+    if local.is_file() {
+        return Ok(local);
     }
     Err("no advisory feed found; pass `--advisories <file>` (expected docs/security/advisories/index.json)".to_owned())
 }

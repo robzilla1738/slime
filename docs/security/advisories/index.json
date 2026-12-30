@@ -45,7 +45,7 @@
       "fixed": "0.1.0",
       "status": "fixed",
       "summary": "Resolved in D05: EVP_DecryptFinal_ex(EVP_chacha20_poly1305()) leaked ~66 ns on tag failure on Apple M5 Max. Replaced with EVP_chacha20 + EVP_MAC(POLY1305) + CRYPTO_memcmp + unconditional volatile mask wipe.",
-      "regression_test": "std/crypto_native/bench_d05_timing.c"
+      "regression_test": "native/crypto_openssl/bench_d05_timing.c"
     },
     {
       "id": "SLIME-SA-2026-0005",

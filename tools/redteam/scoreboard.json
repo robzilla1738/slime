@@ -56,7 +56,7 @@
       "title": "OpenSSL 4.1.1 EVP_DecryptFinal_ex ChaCha20-Poly1305 tag timing leak (D05)",
       "introduced_before": "3782d51a",
       "fixed_by": "D05",
-      "regression_test": "std/crypto_native/bench_d05_timing.c"
+      "regression_test": "native/crypto_openssl/bench_d05_timing.c"
     },
     {
       "id": "RED-006",

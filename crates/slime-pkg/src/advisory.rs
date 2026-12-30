@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use semver::{Version, VersionReq};
+use semver::{Op, Version, VersionReq};
 
 use crate::ed25519::{decode_hex_exact, ed25519_verify};
 use crate::hash::sha256_hex;
@@ -252,6 +252,12 @@ pub fn verify_advisory_signature(
     if schema != u64::from(ADVISORY_SCHEMA_VERSION) {
         return Err(format!("unsupported advisory signature schema_version {schema}"));
     }
+    let domain = req_str(&obj, "domain", "advisory signature")?;
+    if domain != ADVISORY_SIG_DOMAIN {
+        return Err(format!(
+            "invalid advisory signature domain `{domain}` (expected `{ADVISORY_SIG_DOMAIN}`)"
+        ));
+    }
     let seq = req_u64(&obj, "seq", "advisory signature")?;
     let feed_sha256 = req_str(&obj, "feed_sha256", "advisory signature")?;
     let pubkey_hex = req_str(&obj, "ed25519_pubkey", "advisory signature")?;
@@ -320,6 +326,63 @@ pub fn load_advisory_feed(
     Ok(feed)
 }
 
+/// Conservatively matches `ver` against `req`, ensuring prereleases such as
+/// `0.1.0-rc.1` still match upper-bound advisories like `<0.1.0`.
+fn matches_version_conservative(req: &VersionReq, ver: &Version) -> bool {
+    if req.matches(ver) {
+        return true;
+    }
+    if ver.pre.is_empty() || req.comparators.is_empty() {
+        return false;
+    }
+    let base = Version::new(ver.major, ver.minor, ver.patch);
+    req.comparators.iter().all(|c| {
+        if !c.pre.is_empty() {
+            return c.matches(ver);
+        }
+        let target = Version::new(c.major, c.minor.unwrap_or(0), c.patch.unwrap_or(0));
+        match c.op {
+            Op::Less => match (c.minor, c.patch) {
+                (Some(_), Some(_)) => ver < &target,
+                (Some(m), None) => (ver.major, ver.minor) < (c.major, m),
+                (None, _) => ver.major < c.major,
+            },
+            Op::LessEq => match (c.minor, c.patch) {
+                (Some(_), Some(_)) => ver <= &target,
+                (Some(m), None) => (ver.major, ver.minor) <= (c.major, m),
+                (None, _) => ver.major <= c.major,
+            },
+            Op::Greater => match (c.minor, c.patch) {
+                (Some(_), Some(_)) => ver > &target,
+                (Some(m), None) => (ver.major, ver.minor) > (c.major, m),
+                (None, _) => ver.major > c.major,
+            },
+            Op::GreaterEq => match (c.minor, c.patch) {
+                (Some(_), Some(_)) => ver >= &target,
+                (Some(m), None) => (ver.major, ver.minor) >= (c.major, m),
+                (None, _) => ver.major >= c.major,
+            },
+            Op::Exact => c.matches(ver),
+            Op::Tilde | Op::Caret | Op::Wildcard => c.matches(&base),
+            _ => c.matches(&base),
+        }
+    })
+}
+
+/// Strips/escapes terminal control characters (including ESC, CR, LF, BEL, DEL)
+/// from untrusted advisory fields before human terminal display.
+fn sanitize_terminal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_control() {
+            let _ = write!(out, "\\u{{{:04x}}}", ch as u32);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Evaluates `compiler_version` and every package in `lockfile` against `feed`.
 pub fn check_advisories(
     feed: &AdvisoryFeed,
@@ -333,7 +396,7 @@ pub fn check_advisories(
         if adv.package == "slime" {
             let req = VersionReq::parse(&adv.affected)
                 .map_err(|e| format!("invalid affected range for {}: {e}", adv.id))?;
-            if req.matches(&cmp_ver) {
+            if matches_version_conservative(&req, &cmp_ver) {
                 matches.push(AdvisoryMatch {
                     target_kind: "compiler".to_owned(),
                     package: "slime".to_owned(),
@@ -347,14 +410,17 @@ pub fn check_advisories(
     if let Some(lf) = lockfile {
         for pkg in &lf.packages {
             packages_checked += 1;
-            let Ok(ver) = Version::parse(&pkg.version) else {
-                continue;
-            };
+            let ver = Version::parse(&pkg.version).map_err(|e| {
+                format!(
+                    "locked package `{}` has invalid semver version `{}`: {e}",
+                    pkg.name, pkg.version
+                )
+            })?;
             for adv in &feed.advisories {
                 if adv.package == pkg.name {
                     let req = VersionReq::parse(&adv.affected)
                         .map_err(|e| format!("invalid affected range for {}: {e}", adv.id))?;
-                    if req.matches(&ver) {
+                    if matches_version_conservative(&req, &ver) {
                         matches.push(AdvisoryMatch {
                             target_kind: "package".to_owned(),
                             package: pkg.name.clone(),
@@ -385,7 +451,9 @@ pub fn format_advisory_human(report: &AdvisoryReport) -> String {
     let _ = writeln!(
         out,
         "Slime Advisory Check (compiler={}, packages={}, feed_seq={}, signature={sig})",
-        report.compiler_version, report.packages_checked, report.feed_seq
+        sanitize_terminal(&report.compiler_version),
+        report.packages_checked,
+        report.feed_seq
     );
     if report.matches.is_empty() {
         let _ = writeln!(out, "  no matching advisories");
@@ -397,14 +465,14 @@ pub fn format_advisory_human(report: &AdvisoryReport) -> String {
             out,
             "  [{}] {} ({} {}@{}, affected={}, fixed={}, status={}): {}",
             m.advisory.severity.as_str(),
-            m.advisory.id,
-            m.target_kind,
-            m.package,
-            m.installed_version,
-            m.advisory.affected,
-            fix,
-            m.advisory.status,
-            m.advisory.title
+            sanitize_terminal(&m.advisory.id),
+            sanitize_terminal(&m.target_kind),
+            sanitize_terminal(&m.package),
+            sanitize_terminal(&m.installed_version),
+            sanitize_terminal(&m.advisory.affected),
+            sanitize_terminal(fix),
+            sanitize_terminal(&m.advisory.status),
+            sanitize_terminal(&m.advisory.title)
         );
     }
     out

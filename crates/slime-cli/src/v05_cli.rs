@@ -374,113 +374,168 @@ fn audit_trusted_target(path: &str) -> Result<slime_mir::trusted::TrustedAuditRe
     }
 }
 
-/// Scans Slime source outside comments and string/char literals for explicit
-/// `Secret.declassify_*` and `.expose_secret` boundaries (D05/C06 audit trail).
+/// Scans Slime source outside comments and non-interpolated string/char literals for
+/// explicit `Secret.declassify_*` and `.expose_secret` boundaries (D05/C06 audit trail).
+/// Char-boundary safe across arbitrary UTF-8; descends into format-string `{...}`
+/// interpolations and ignores whitespace/comments between receiver, `.`, and method.
 fn scan_declassifications_in_source(label: &str, src: &str, out: &mut Vec<String>) {
-    const MARKERS: &[&str] = &[
-        "Secret.declassify_ct_bit",
-        "Secret.declassify_ciphertext",
-        ".expose_secret",
-    ];
-    let bytes = src.as_bytes();
-    let mut i = 0usize;
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Tok {
+        Ident(String),
+        Dot,
+        Other,
+    }
+
+    let mut chars = src.chars().peekable();
     let mut line = 1usize;
-    let mut block_depth = 0usize;
-    let mut in_line_comment = false;
     let mut in_str = false;
-    let mut in_chr = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        let next = bytes.get(i + 1).copied();
-        if b == b'\n' {
-            line += 1;
-            in_line_comment = false;
-            i += 1;
-            continue;
-        }
-        if in_line_comment {
-            i += 1;
-            continue;
-        }
-        if block_depth > 0 {
-            if b == b'/' && next == Some(b'*') {
-                block_depth += 1;
-                i += 2;
-            } else if b == b'*' && next == Some(b'/') {
-                block_depth -= 1;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
+    let mut interp_braces: Vec<usize> = Vec::new();
+    let mut tokens: Vec<(usize, Tok)> = Vec::new();
+
+    while let Some(ch) = chars.next() {
         if in_str {
-            if b == b'\\' && next.is_some() {
-                if next == Some(b'\n') {
-                    line += 1;
+            match ch {
+                '\n' => line += 1,
+                '\\' => {
+                    if let Some(esc) = chars.next() {
+                        if esc == '\n' {
+                            line += 1;
+                        }
+                    }
                 }
-                i += 2;
-            } else {
-                if b == b'"' {
-                    in_str = false;
+                '"' => in_str = false,
+                '{' => {
+                    if chars.peek() == Some(&'{') {
+                        chars.next();
+                    } else {
+                        interp_braces.push(0);
+                        in_str = false;
+                    }
                 }
-                i += 1;
+                '}' => {
+                    if chars.peek() == Some(&'}') {
+                        chars.next();
+                    }
+                }
+                _ => {}
             }
             continue;
         }
-        if in_chr {
-            if b == b'\\' && next.is_some() {
-                i += 2;
-            } else {
-                if b == b'\'' {
-                    in_chr = false;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && next == Some(b'/') {
-            in_line_comment = true;
-            i += 2;
-            continue;
-        }
-        if b == b'/' && next == Some(b'*') {
-            block_depth = 1;
-            i += 2;
-            continue;
-        }
-        if b == b'"' {
-            in_str = true;
-            i += 1;
-            continue;
-        }
-        if b == b'\'' {
-            in_chr = true;
-            i += 1;
-            continue;
-        }
-        let rest = &src[i..];
-        let mut matched = false;
-        for marker in MARKERS {
-            if rest.starts_with(marker) {
-                let prev_ok = if marker.starts_with('.') {
-                    true
-                } else {
-                    i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
-                };
-                let after = bytes.get(i + marker.len()).copied();
-                let next_ok = !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_');
-                if prev_ok && next_ok {
-                    out.push(format!("{label}:{line} {marker}"));
-                    i += marker.len();
-                    matched = true;
-                    break;
+
+        match ch {
+            '\n' => line += 1,
+            c if c.is_whitespace() => {}
+            '/' if chars.peek() == Some(&'/') => {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        line += 1;
+                        break;
+                    }
                 }
             }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut depth = 1usize;
+                while depth > 0 {
+                    let Some(c) = chars.next() else { break };
+                    if c == '\n' {
+                        line += 1;
+                    } else if c == '/' && chars.peek() == Some(&'*') {
+                        chars.next();
+                        depth += 1;
+                    } else if c == '*' && chars.peek() == Some(&'/') {
+                        chars.next();
+                        depth -= 1;
+                    }
+                }
+            }
+            '"' => {
+                in_str = true;
+                tokens.push((line, Tok::Other));
+            }
+            '\'' => {
+                while let Some(c) = chars.next() {
+                    if c == '\n' {
+                        line += 1;
+                    } else if c == '\\' {
+                        if let Some(esc) = chars.next() {
+                            if esc == '\n' {
+                                line += 1;
+                            }
+                        }
+                    } else if c == '\'' {
+                        break;
+                    }
+                }
+                tokens.push((line, Tok::Other));
+            }
+            '{' => {
+                if let Some(top) = interp_braces.last_mut() {
+                    *top += 1;
+                }
+                tokens.push((line, Tok::Other));
+            }
+            '}' => {
+                if let Some(top) = interp_braces.last_mut() {
+                    if *top == 0 {
+                        interp_braces.pop();
+                        in_str = true;
+                        continue;
+                    }
+                    *top -= 1;
+                }
+                tokens.push((line, Tok::Other));
+            }
+            '.' => tokens.push((line, Tok::Dot)),
+            c if c.is_alphanumeric() || c == '_' => {
+                let start_line = line;
+                let mut ident = String::new();
+                ident.push(c);
+                while let Some(&p) = chars.peek() {
+                    if p.is_alphanumeric() || p == '_' {
+                        ident.push(p);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push((start_line, Tok::Ident(ident)));
+            }
+            _ => tokens.push((line, Tok::Other)),
         }
-        if !matched {
-            i += 1;
+    }
+
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        if idx + 2 < tokens.len() {
+            if let (
+                (secret_line, Tok::Ident(recv)),
+                (_, Tok::Dot),
+                (_, Tok::Ident(method)),
+            ) = (&tokens[idx], &tokens[idx + 1], &tokens[idx + 2])
+            {
+                if recv == "Secret"
+                    && (method == "declassify_ct_bit" || method == "declassify_ciphertext")
+                {
+                    out.push(format!("{label}:{secret_line} Secret.{method}"));
+                    idx += 3;
+                    continue;
+                }
+            }
         }
+        if idx + 1 < tokens.len() {
+            if let ((_, Tok::Dot), (method_line, Tok::Ident(method))) =
+                (&tokens[idx], &tokens[idx + 1])
+            {
+                if method == "expose_secret" {
+                    out.push(format!("{label}:{method_line} .expose_secret"));
+                    idx += 2;
+                    continue;
+                }
+            }
+        }
+        idx += 1;
     }
 }
 

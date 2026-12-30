@@ -29,8 +29,8 @@ The generator uses only the Python standard library and records:
     `slime-rt-tasks`, `slime-rt-tls`, `slime-rt-store`, `slime-rt-record`,
     `slime-rt-desktop`, `slime-rt-native`, `slime-rt-abi`, `slime-rt-clap`,
     `slime-rt-checkpoint`, `slime-rt-app`, `slime-rt-web`)
-  - `std/` standard library packages (including `std/crypto` and
-    `std/crypto_native`)
+  - `std/` standard library packages (`std/crypto`, plus `_root` top-level files like `std/slime.toml`)
+  - `native/` native provider packages (`native/crypto_openssl`)
   - `apps/package_registry/`
 
 Output JSON keys and component arrays are sorted deterministically so two runs
@@ -60,6 +60,7 @@ Verify a signed release locally:
 
 ```sh
 python3 -B tools/redteam/sign_release.py verify \
+  --tag v0.1.0 \
   --manifest dist/release-manifest.json \
   --sig dist/release-manifest.sig.json \
   --pubkey <64-hex-ed25519-pubkey>

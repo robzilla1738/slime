@@ -163,3 +163,94 @@ fn gap_deeply_nested_package_json_fails_closed_without_stack_overflow() {
     );
     let _ = fs::remove_dir_all(&pkg);
 }
+
+#[test]
+fn round2_advisory_prerelease_nonsemver_domain_rfc8259_and_sig_splice() {
+    use slime_pkg::{
+        advisory_signature_message, check_advisories, encode_hex, parse_advisory_feed, sha256_hex,
+        verify_advisory_signature, verify_package_signature, Ed25519Keypair, Lockfile,
+    };
+
+    // 1. Prerelease must match upper-bound range `<0.1.0`.
+    let feed_bytes = br#"{"schema_version":1,"seq":2,"generated_at":"2026-12-30T00:00:00Z","advisories":[{"id":"ADV-PRE","package":"slime","severity":"high","title":"pre","affected":"<0.1.0","fixed":"0.1.0","status":"fixed","summary":"pre"}]}"#;
+    let feed = parse_advisory_feed(feed_bytes).expect("parse feed");
+    let pre_rep = check_advisories(&feed, "0.1.0-rc.1", None).expect("check pre");
+    assert!(pre_rep.has_blocking(), "0.1.0-rc.1 must match <0.1.0");
+    let rel_rep = check_advisories(&feed, "0.1.0", None).expect("check rel");
+    assert!(!rel_rep.has_blocking(), "0.1.0 must not match <0.1.0");
+
+    // 2. Non-semver locked package version must fail closed (Err), never silently skip.
+    let bad_lf = Lockfile::parse(
+        "lock_version = 1\ntoolchain = \"slime-0.0.10\"\ntarget = \"native\"\n\n[[package]]\nname = \"evil\"\nversion = \"1.0\"\nsource = \"registry:local\"\nsha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\ndependencies = []\n",
+    )
+    .expect("parse lockfile");
+    assert!(
+        check_advisories(&feed, "0.1.0", Some(&bad_lf)).is_err(),
+        "non-semver locked package version must error instead of skipping"
+    );
+
+    // 3. Wrong/missing `domain` in advisory signature envelope must be rejected.
+    let kp = Ed25519Keypair::from_seed([0x11; 32]);
+    let sha = sha256_hex(feed_bytes);
+    let sig = encode_hex(&kp.sign(&advisory_signature_message(2, &sha)));
+    let mut f_wrong = feed.clone();
+    let wrong_dom = format!(
+        r#"{{"schema_version":1,"domain":"slime-release-sig-v1","seq":2,"feed_sha256":"{sha}","ed25519_pubkey":"{}","ed25519_sig":"{sig}"}}"#,
+        kp.public_key_hex()
+    );
+    assert!(
+        verify_advisory_signature(&mut f_wrong, wrong_dom.as_bytes(), &kp.public_key_hex()).is_err(),
+        "wrong advisory signature domain must fail"
+    );
+    let mut f_missing = feed.clone();
+    let missing_dom = format!(
+        r#"{{"schema_version":1,"seq":2,"feed_sha256":"{sha}","ed25519_pubkey":"{}","ed25519_sig":"{sig}"}}"#,
+        kp.public_key_hex()
+    );
+    assert!(
+        verify_advisory_signature(&mut f_missing, missing_dom.as_bytes(), &kp.public_key_hex()).is_err(),
+        "missing advisory signature domain must fail"
+    );
+
+    // 4. Strict RFC 8259 rejects `+5`, `01`, `1.`, `NaN`.
+    for bad in [
+        r#"{"schema_version":1,"seq":+5,"generated_at":"t","advisories":[]}"#,
+        r#"{"schema_version":1,"seq":01,"generated_at":"t","advisories":[]}"#,
+        r#"{"schema_version":1,"seq":1.,"generated_at":"t","advisories":[]}"#,
+        r#"{"schema_version":1,"seq":NaN,"generated_at":"t","advisories":[]}"#,
+    ] {
+        assert!(
+            parse_advisory_feed(bad.as_bytes()).is_err(),
+            "non-RFC8259 JSON must fail: {bad}"
+        );
+    }
+
+    // 5. Newline splice in package_signature_message / verify_package_signature rejected.
+    let splice_sig = encode_hex(&kp.sign(&slime_pkg::package_signature_message("foo\nbar", "1.0.0", &sha)));
+    assert!(
+        verify_package_signature(&kp.public_key_hex(), "foo", "bar\n1.0.0", &sha, &splice_sig).is_err(),
+        "newline splice in package signature metadata must fail"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn round2_top_level_symlink_named_target_and_fifo_dotfile_detected() {
+    let pkg = temp_dir("top_symlink_fifo");
+    std::os::unix::fs::symlink("/etc", pkg.join("target")).expect("symlink target");
+    let fifo_rc = std::process::Command::new("mkfifo")
+        .arg(pkg.join(".evil_pipe"))
+        .status()
+        .expect("mkfifo");
+    assert!(fifo_rc.success(), "mkfifo failed");
+    let scan = scan_package_safety(&pkg).expect("scan");
+    assert!(
+        scan.symlinks.iter().any(|p| p == "target"),
+        "top-level symlink named target must be flagged: {scan:?}"
+    );
+    assert!(
+        scan.symlinks.iter().any(|p| p == ".evil_pipe"),
+        "top-level FIFO dotfile must be flagged: {scan:?}"
+    );
+    let _ = fs::remove_dir_all(&pkg);
+}

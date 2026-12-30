@@ -191,6 +191,7 @@ jobs:
               --out release-manifest.sig.json
             pub_hex="$(python3 -c 'import json; print(json.load(open("release-manifest.sig.json"))["ed25519_pubkey"])')"
             python3 -B ../tools/redteam/sign_release.py verify \
+              --tag "$tag" \
               --manifest release-manifest.json \
               --sig release-manifest.sig.json \
               --pubkey "$pub_hex"
