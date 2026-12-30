@@ -97,7 +97,7 @@ fn main() {
     );
 }
 EOF
-RS_JSON="$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo run --quiet --release --manifest-path "$OUT_DIR/rs_consumer/Cargo.toml")"
+RS_JSON="$(CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo run --quiet --release --offline --manifest-path "$OUT_DIR/rs_consumer/Cargo.toml")"
 echo "$RS_JSON"
 
 # Run offline JS/Wasm verifier + 10-plugin sandbox check.

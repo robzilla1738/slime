@@ -2,8 +2,8 @@
 //!
 //! Native plugins execute outside the VM sandbox and cannot be constrained by
 //! VM fuel or capability checks. They are therefore rejected by default and
-//! only accepted under [`NativeTrustMode::ExplicitlyTrusted`] with a verified
-//! SHA-256 digest and explicit trust label.
+//! only accepted under [`NativeTrustMode::ExplicitlyTrusted`] after hashing the
+//! actual artifact bytes against the declared SHA-256 digest.
 
 use super::EmbedError;
 
@@ -50,9 +50,10 @@ pub fn validate_sha256_hex(digest: &str) -> Result<(), EmbedError> {
 
 /// Verified direct native plugin handle.
 ///
-/// The trust check and SHA-256 verification occur once at registration time so
-/// [`NativePluginSlot::call_fast`] dispatches through a single direct function
-/// pointer with zero locks, allocations, or formatting on the hot path.
+/// The trust check and FIPS 180-4 SHA-256 verification over the artifact bytes
+/// occur once at registration time so [`NativePluginSlot::call_fast`]
+/// dispatches through a single direct function pointer with zero locks,
+/// allocations, or formatting on the hot path.
 #[derive(Clone, Debug)]
 pub struct NativePluginSlot {
     pub(crate) name: String,
@@ -62,11 +63,12 @@ pub struct NativePluginSlot {
 }
 
 impl NativePluginSlot {
-    /// Verifies trust policy and digest before producing a callable slot.
+    /// Hashes `artifact_bytes` with SHA-256 and verifies `trust` before
+    /// producing a callable slot.
     pub fn verify_and_new(
         name: impl Into<String>,
         func: fn(i64) -> i64,
-        artifact_sha256_hex: &str,
+        artifact_bytes: &[u8],
         trust: &NativeTrustMode,
     ) -> Result<Self, EmbedError> {
         let name = name.into();
@@ -90,11 +92,11 @@ impl NativePluginSlot {
                     });
                 }
                 validate_sha256_hex(expected_sha256_hex)?;
-                validate_sha256_hex(artifact_sha256_hex)?;
-                if !expected_sha256_hex.eq_ignore_ascii_case(artifact_sha256_hex) {
+                let actual_sha256 = Self::digest_bytes(artifact_bytes);
+                if !expected_sha256_hex.eq_ignore_ascii_case(&actual_sha256) {
                     return Err(EmbedError::NativeTrustDenied {
                         reason: format!(
-                            "native plugin `{name}` SHA-256 mismatch (expected {expected_sha256_hex}, got {artifact_sha256_hex})"
+                            "native plugin `{name}` SHA-256 mismatch (expected {expected_sha256_hex}, got {actual_sha256})"
                         ),
                     });
                 }
@@ -108,7 +110,7 @@ impl NativePluginSlot {
                 Ok(Self {
                     name,
                     trust_label: trust_label.clone(),
-                    sha256_hex: artifact_sha256_hex.to_ascii_lowercase(),
+                    sha256_hex: actual_sha256,
                     func,
                 })
             }
@@ -130,7 +132,7 @@ impl NativePluginSlot {
         &self.trust_label
     }
 
-    /// Verified lowercase SHA-256 digest.
+    /// Verified lowercase SHA-256 digest computed from the artifact bytes.
     pub fn sha256_hex(&self) -> &str {
         &self.sha256_hex
     }

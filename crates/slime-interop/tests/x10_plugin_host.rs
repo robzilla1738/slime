@@ -219,6 +219,59 @@ fn hot_replace_compat_rejects_breaks_trust_escalation_and_grant_expansion() {
     )
     .expect("valid manifest");
     assert!(check_hot_replace_compat(&base, &broken).is_err());
+
+    // Reject raising resource limits or dropping @no_alloc.
+    let raised = PluginManifest::from_export_module(
+        &base_mod,
+        "1.1.0",
+        PluginTrustTier::WasmSandbox,
+        None,
+        None,
+        PluginLimits {
+            max_fuel: limits.max_fuel + 1,
+            ..limits
+        },
+        vec![PluginCapabilityGrant::new("Editor", ["read_line"])],
+    )
+    .expect("valid manifest");
+    assert!(check_hot_replace_compat(&base, &raised).is_err());
+
+    let mut alloc_mod = policy_module();
+    alloc_mod.functions[0].no_alloc = false;
+    let dropped_no_alloc = PluginManifest::from_export_module(
+        &alloc_mod,
+        "1.1.0",
+        PluginTrustTier::WasmSandbox,
+        None,
+        None,
+        limits,
+        vec![PluginCapabilityGrant::new("Editor", ["read_line"])],
+    )
+    .expect("valid manifest");
+    assert!(check_hot_replace_compat(&base, &dropped_no_alloc).is_err());
+
+    // Reject changing trust_label or digest across native_trusted reload.
+    let nat_a = PluginManifest::from_export_module(
+        &base_mod,
+        "1.0.0",
+        PluginTrustTier::NativeTrusted,
+        Some("trusted-a".to_owned()),
+        Some(VALID_SHA256.to_owned()),
+        limits,
+        vec![],
+    )
+    .expect("valid manifest");
+    let nat_b = PluginManifest::from_export_module(
+        &base_mod,
+        "1.0.1",
+        PluginTrustTier::NativeTrusted,
+        Some("trusted-b".to_owned()),
+        Some(VALID_SHA256.to_owned()),
+        limits,
+        vec![],
+    )
+    .expect("valid manifest");
+    assert!(check_hot_replace_compat(&nat_a, &nat_b).is_err());
 }
 
 #[test]
@@ -272,7 +325,7 @@ fn emitters_produce_deterministic_json_c11_mjs_and_rust_contracts() {
 
     let native = PluginManifest::from_export_module(
         &m,
-        "1.0.0",
+        "1.0.0\"; pub const INJECTED: u32 = 1; //",
         PluginTrustTier::NativeTrusted,
         Some("local\"trusted".to_owned()),
         Some(VALID_SHA256.to_owned()),
@@ -282,6 +335,12 @@ fn emitters_produce_deterministic_json_c11_mjs_and_rust_contracts() {
     .expect("valid manifest");
     let rs_native = emit_plugin_host_rust_contract(&m, &native).expect("emit native rust contract");
     assert!(!rs_native.contains("#![forbid(unsafe_code)]"));
+    assert!(rs_native.contains("PLUGIN_VERSION: &str = \"1.0.0\\\"; pub const INJECTED: u32 = 1; //\""));
     assert!(rs_native.contains("NATIVE_TRUST_LABEL: &str = \"local\\\"trusted\""));
     assert!(rs_native.contains(VALID_SHA256));
+    assert!(c_hdr.contains("char sha256_hex[65];"));
+    assert!(c_hdr.contains("uint8_t active_call;"));
+    assert!(mjs.contains("NATIVE_TRUST_DENIED"));
+    assert!(mjs.contains("WebAssembly.Module.imports(mod)"));
+    assert!(mjs.contains("REQUIRED_EXPORTS"));
 }

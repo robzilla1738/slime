@@ -632,21 +632,37 @@ fn native_score_fn(x: i64) -> i64 {
 
 #[test]
 fn native_plugin_requires_separate_trust_model_and_meets_sub_5ns_fast_path() {
-    let digest = NativePluginSlot::digest_bytes(b"x10-native-plugin-v1");
-    let wrong_digest = NativePluginSlot::digest_bytes(b"tampered-native-plugin");
+    let artifact = b"x10-native-plugin-v1";
+    let tampered = b"tampered-native-plugin";
+    let digest = NativePluginSlot::digest_bytes(artifact);
     let mut host = EmbedHost::new(64);
+
+    // Refused via load_instance (must use register_native_plugin).
+    let mut nat_spec = InstanceSpec::sandboxed("fast_vm");
+    nat_spec.kind = slime_vm::embed::PluginKind::Native {
+        trust: NativeTrustMode::ExplicitlyTrusted {
+            trust_label: "local-signed".to_owned(),
+            expected_sha256_hex: digest.clone(),
+            allow_boundary_taint: true,
+        },
+        sha256_hex: digest.clone(),
+    };
+    assert!(matches!(
+        host.load_instance(build_policy_module("fast_vm", 1, 0, false), nat_spec),
+        Err(EmbedError::NativeTrustDenied { .. })
+    ));
 
     // Refused under default SandboxOnly policy.
     assert!(matches!(
-        host.register_native_plugin("fast", native_score_fn, &digest, NativeTrustMode::SandboxOnly),
+        host.register_native_plugin("fast", native_score_fn, artifact, NativeTrustMode::SandboxOnly),
         Err(EmbedError::NativeTrustDenied { .. })
     ));
-    // Refused on digest mismatch.
+    // Refused when actual artifact bytes do not hash to expected_sha256_hex.
     assert!(matches!(
         host.register_native_plugin(
             "fast",
             native_score_fn,
-            &wrong_digest,
+            tampered,
             NativeTrustMode::ExplicitlyTrusted {
                 trust_label: "local-signed".to_owned(),
                 expected_sha256_hex: digest.clone(),
@@ -655,12 +671,12 @@ fn native_plugin_requires_separate_trust_model_and_meets_sub_5ns_fast_path() {
         ),
         Err(EmbedError::NativeTrustDenied { .. })
     ));
-    // Accepted under explicit trust matching digest.
+    // Accepted under explicit trust matching hashed artifact bytes.
     let slot = host
         .register_native_plugin(
             "fast",
             native_score_fn,
-            &digest,
+            artifact,
             NativeTrustMode::ExplicitlyTrusted {
                 trust_label: "local-signed".to_owned(),
                 expected_sha256_hex: digest.clone(),
@@ -671,7 +687,7 @@ fn native_plugin_requires_separate_trust_model_and_meets_sub_5ns_fast_path() {
     assert_eq!(host.call_native_recorded("fast", 10).expect("x10 test step"), 37);
     assert!(host.recording().is_tainted(), "native call must mark recording tainted");
 
-    // Honest benchmark of validated direct slot call (no DCE via black_box).
+    // Honest benchmark of validated direct slot call: both pipelined and serial chained.
     let iters: u64 = 10_000_000;
     let sink = AtomicU64::new(0);
     let t0 = Instant::now();
@@ -679,14 +695,127 @@ fn native_plugin_requires_separate_trust_model_and_meets_sub_5ns_fast_path() {
     for i in 0..iters {
         acc = acc.wrapping_add(slot.call_fast(std::hint::black_box(i as i64)));
     }
-    let elapsed = t0.elapsed();
+    let pipe_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
     sink.store(acc as u64, Ordering::Relaxed);
-    let ns_per_call = elapsed.as_nanos() as f64 / iters as f64;
-    eprintln!("X10_RUST_NATIVE_FAST_NS={ns_per_call:.3} iters={iters} acc={}", sink.load(Ordering::Relaxed));
+
+    let t1 = Instant::now();
+    let mut x = 1i64;
+    for _ in 0..iters {
+        x = slot.call_fast(std::hint::black_box(x));
+    }
+    let serial_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+    sink.store(x as u64, Ordering::Relaxed);
+
+    eprintln!(
+        "X10_RUST_NATIVE_FAST_NS={pipe_ns:.3} X10_RUST_NATIVE_SERIAL_NS={serial_ns:.3} iters={iters} sink={}",
+        sink.load(Ordering::Relaxed)
+    );
     if !cfg!(debug_assertions) {
         assert!(
-            ns_per_call < 5.0,
-            "native plugin call exceeded 5 ns budget: {ns_per_call:.3} ns/call"
+            serial_ns < 5.0,
+            "serial native plugin call exceeded 5 ns budget: {serial_ns:.3} ns/call"
         );
     }
+}
+
+#[test]
+fn cross_instance_budget_and_redaction_and_rollback_isolation() {
+    let mut host = EmbedHost::new(128);
+
+    // 1. Cross-instance budget: hostile A (fuel=12) calling neighbor B (fuel=50000) stops at A's budget.
+    let mut spec_a = InstanceSpec::sandboxed("small_a");
+    spec_a.limits.max_fuel = 12;
+    spec_a.grants = vec![CapabilityGrant::methods("Host", ["bounce"])];
+    let inst_a = host.load_instance(build_reentrant_module(), spec_a).expect("load a");
+    let mut spec_b = InstanceSpec::sandboxed("big_b");
+    spec_b.limits.max_fuel = 50_000;
+    let inst_b = host.load_instance(build_infinite_loop_module("big_b"), spec_b).expect("load b");
+    let mut h = ReentrantHandler {
+        recurse: false,
+        other_target: Some(inst_b),
+        saw_other_err: false,
+    };
+    let err = host
+        .call_with_handler(inst_a, "reenter_via_host", vec![Value::I64(1)], &mut h)
+        .expect_err("caller fuel must cap callee");
+    assert!(
+        matches!(err, EmbedError::FuelExhausted { .. } | EmbedError::ReentrancyLimitExceeded { .. }),
+        "unexpected {err:?}"
+    );
+    assert!(host.instance_stats(inst_b).expect("stats b").total_fuel_used <= 12);
+
+    // 2. contains_secrets redacts error outcomes in recording.
+    let mut secret_mod = build_trap_module("secret_mod", TrapCode::Panic);
+    secret_mod.contains_secrets = true;
+    let secret_id = host
+        .load_instance(secret_mod, InstanceSpec::sandboxed("secret_mod"))
+        .expect("load secret");
+    let _ = host.call(secret_id, "run", vec![Value::I64(7)]);
+    let secret_recs = host.recording().records_for(secret_id);
+    assert!(secret_recs.iter().any(|r| r.kind == CallRecordKind::Fault && r.outcome == "<redacted>"));
+
+    // 3. Failed hot_replace init does not leak uncommitted g2 records or cancel v1.
+    struct CancelOnInitHandler;
+    impl HostHandler for CancelOnInitHandler {
+        fn handle(
+            &mut self,
+            cap: &str,
+            method: &str,
+            _args: &[Value],
+            ctx: &mut HostCallCtx<'_, '_, '_>,
+        ) -> Result<Value, EmbedError> {
+            if cap == "Host" && method == "abort_init" {
+                ctx.cancel_current();
+                return Err(EmbedError::Cancelled {
+                    instance: ctx.instance_id(),
+                });
+            }
+            Err(EmbedError::CapabilityDenied {
+                instance: ctx.instance_id(),
+                cap: cap.to_owned(),
+                method: method.to_owned(),
+            })
+        }
+    }
+    let mut v1_spec = InstanceSpec::sandboxed("hot_v1");
+    v1_spec.grants = vec![CapabilityGrant::methods("Host", ["abort_init"])];
+    let v1_id = host
+        .load_instance(build_policy_module("hot_v1", 2, 1, false), v1_spec)
+        .expect("load v1");
+    let mut bad_init = build_policy_module("hot_v1", 9, 9, false);
+    let f_abort = add_pub_fn(&mut bad_init, "abort_init", &[], Type::I64);
+    bad_init.functions[f_abort.index()].needs.insert("Host");
+    let dst = bad_init.functions[f_abort.index()].add_local("o", Type::I64, false, sp(0, 2));
+    let bb = bad_init.functions[f_abort.index()].add_block();
+    bad_init.functions[f_abort.index()].block_mut(bb).push(Statement::CapabilityCall {
+        cap: "Host".to_owned(),
+        method: "abort_init".to_owned(),
+        args: vec![],
+        dst: Some(Place::local(dst)),
+        span: sp(0, 2),
+    });
+    bad_init.functions[f_abort.index()].block_mut(bb).set_term(Terminator::Return {
+        value: Operand::Copy(Place::local(dst)),
+        span: sp(0, 3),
+    });
+    let mut ah = CancelOnInitHandler;
+    let _ = host
+        .hot_replace(
+            v1_id,
+            bad_init,
+            StateMigration::FreshInit,
+            None,
+            Some(("abort_init", vec![])),
+            &mut ah,
+        )
+        .expect_err("aborting init must roll back");
+    assert!(!host.cancel_token(v1_id).expect("token").is_cancelled(), "v1 token must stay uncancelled");
+    assert!(
+        host.recording()
+            .records_for(v1_id)
+            .iter()
+            .all(|r| r.generation == 1),
+        "failed staging init must not leak g2 records"
+    );
+    assert_eq!(host.call(v1_id, "score", vec![Value::I64(10)]).expect("v1 still runs"), Value::I64(21));
 }

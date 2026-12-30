@@ -370,8 +370,9 @@ impl PluginManifest {
     }
 }
 
-/// Validates that hot-replacing `old` with `new` preserves interface contracts
-/// and never silently escalates trust from sandboxed to unsandboxed native code.
+/// Validates that hot-replacing `old` with `new` preserves interface contracts,
+/// never relaxes resource limits or `@no_alloc`, never expands grants, and never
+/// silently escalates trust or swaps a native plugin's trust identity.
 pub fn check_hot_replace_compat(
     old: &PluginManifest,
     new: &PluginManifest,
@@ -387,6 +388,23 @@ pub fn check_hot_replace_compat(
             "hot replace may not escalate a sandboxed plugin to native_trusted".into(),
         ));
     }
+    if old.trust.is_native_trusted()
+        && new.trust.is_native_trusted()
+        && (old.trust_label != new.trust_label || old.sha256_hex != new.sha256_hex)
+    {
+        return Err(PluginManifestError::Incompatible(
+            "hot replace may not silently change native_trusted label or sha256_hex".into(),
+        ));
+    }
+    if new.limits.max_memory_bytes > old.limits.max_memory_bytes
+        || new.limits.max_fuel > old.limits.max_fuel
+        || new.limits.max_wall_ms > old.limits.max_wall_ms
+        || new.limits.max_reentrancy_depth > old.limits.max_reentrancy_depth
+    {
+        return Err(PluginManifestError::Incompatible(
+            "hot replace may not raise resource limits".into(),
+        ));
+    }
     for old_exp in &old.exports {
         let Some(new_exp) = new.exports.iter().find(|e| e.name == old_exp.name) else {
             return Err(PluginManifestError::Incompatible(format!(
@@ -400,6 +418,12 @@ pub fn check_hot_replace_compat(
         {
             return Err(PluginManifestError::Incompatible(format!(
                 "export `{}` signature changed",
+                old_exp.name
+            )));
+        }
+        if old_exp.no_alloc && !new_exp.no_alloc {
+            return Err(PluginManifestError::Incompatible(format!(
+                "export `{}` dropped @no_alloc guarantee",
                 old_exp.name
             )));
         }
@@ -479,7 +503,7 @@ pub fn emit_plugin_host_c_header(
          typedef struct SlimeNativePluginSlot {\n\
          \x20   const char *name;\n\
          \x20   const char *trust_label;\n\
-         \x20   const char *sha256_hex;\n\
+         \x20   char sha256_hex[65];\n\
          \x20   SlimeNativePluginFn fn;\n\
          \x20   uint8_t verified;\n\
          } SlimeNativePluginSlot;\n\n\
@@ -496,6 +520,7 @@ pub fn emit_plugin_host_c_header(
          \x20   uint32_t reentrancy_depth;\n\
          \x20   uint32_t reentrancy_limit;\n\
          \x20   volatile int cancel_requested;\n\
+         \x20   uint8_t active_call;\n\
          \x20   uint8_t faulted;\n\
          \x20   void *active_guest;\n\
          \x20   const SlimePluginGrant *grants;\n\
@@ -558,7 +583,7 @@ pub fn emit_plugin_host_c_header(
          static inline int32_t slime_plugin_hot_replace(\n\
          \x20   SlimePluginInstance *inst, void *candidate,\n\
          \x20   int32_t (*validate_and_init)(void *candidate)) {\n\
-         \x20   if (!inst || !candidate || !validate_and_init) return SLIME_PLUGIN_ERR_RELOAD_ROLLBACK;\n\
+         \x20   if (!inst || !candidate || !validate_and_init || inst->active_call || inst->reentrancy_depth != 0u) return SLIME_PLUGIN_ERR_RELOAD_ROLLBACK;\n\
          \x20   int32_t rc = validate_and_init(candidate);\n\
          \x20   if (rc != SLIME_PLUGIN_OK) {\n\
          \x20       slime_plugin_record(inst->log, inst->instance_id, inst->generation, 0, SLIME_PLUGIN_ERR_RELOAD_ROLLBACK, 0, \"hot_replace_rollback\");\n\
@@ -588,9 +613,14 @@ pub fn emit_plugin_host_c_header(
          \x20   }\n\
          \x20   if (len != 64 || expected_sha256_hex[len] || artifact_sha256_hex[len])\n\
          \x20       return SLIME_PLUGIN_ERR_NATIVE_TRUST;\n\
+         \x20   for (size_t i = 0; i < 64; ++i) {\n\
+         \x20       char c = artifact_sha256_hex[i];\n\
+         \x20       if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');\n\
+         \x20       slot->sha256_hex[i] = c;\n\
+         \x20   }\n\
+         \x20   slot->sha256_hex[64] = '\\0';\n\
          \x20   slot->name = name;\n\
          \x20   slot->trust_label = trust_label;\n\
-         \x20   slot->sha256_hex = artifact_sha256_hex;\n\
          \x20   slot->fn = fn;\n\
          \x20   slot->verified = 1;\n\
          \x20   return SLIME_PLUGIN_OK;\n\
@@ -617,11 +647,14 @@ pub fn emit_plugin_host_mjs(
     let manifest_json = manifest.to_manifest_json();
     let mut out = String::new();
     let _ = writeln!(out, "// Generated sandboxed Wasm plugin host for `{}`.", manifest.name);
+    out.push_str("// Note: fuel/cancel tick at host-import boundaries; pure-compute Wasm loops\n");
+    out.push_str("// require running the module in a Worker with terminate() watchdog enforcement.\n");
     let _ = writeln!(out, "export const PLUGIN_MANIFEST = {manifest_json};\n");
     let _ = write!(
         out,
         "const MAX_WASM_PAGES = {max_pages};\n\
-         const ALLOWED_GRANTS = new Set(PLUGIN_MANIFEST.grants.flatMap((g) => g.methods.map((m) => `${{g.capability}}.${{m}}`)));\n\n\
+         const ALLOWED_GRANTS = new Set(PLUGIN_MANIFEST.grants.flatMap((g) => g.methods.map((m) => `${{g.capability}}.${{m}}`)));\n\
+         const REQUIRED_EXPORTS = PLUGIN_MANIFEST.exports.map((e) => e.export_symbol);\n\n\
          export class PluginHostError extends Error {{\n\
            constructor(code, message) {{\n\
              super(message);\n\
@@ -629,7 +662,14 @@ pub fn emit_plugin_host_mjs(
            }}\n\
          }}\n\n\
          export async function createPluginInstance(wasmBytes, options = {{}}) {{\n\
-           const maxPages = Math.min(options.maxPages ?? MAX_WASM_PAGES, MAX_WASM_PAGES);\n\
+           if (PLUGIN_MANIFEST.trust === \"native_trusted\") {{\n\
+             throw new PluginHostError(\"NATIVE_TRUST_DENIED\", \"native_trusted plugins cannot run in createPluginInstance\");\n\
+           }}\n\
+           const rawMaxPages = options.maxPages ?? MAX_WASM_PAGES;\n\
+           if (!Number.isInteger(rawMaxPages) || rawMaxPages < 1 || rawMaxPages > MAX_WASM_PAGES) {{\n\
+             throw new PluginHostError(\"INVALID_LIMIT\", `maxPages must be an integer in 1..=${{MAX_WASM_PAGES}}`);\n\
+           }}\n\
+           const maxPages = rawMaxPages;\n\
            const instanceId = options.instanceId ?? 1;\n\
            const records = [];\n\
            let seq = 0;\n\
@@ -645,11 +685,8 @@ pub fn emit_plugin_host_mjs(
              const env = {{}};\n\
              for (const key of Object.keys(hostFns)) {{\n\
                if (!ALLOWED_GRANTS.has(key)) {{\n\
-                 env[key] = () => {{\n\
-                   record(\"capability_denied\", key, \"MISSING_CAPABILITY\");\n\
-                   throw new PluginHostError(\"MISSING_CAPABILITY\", `undeclared capability ${{key}}`);\n\
-                 }};\n\
-                 continue;\n\
+                 record(\"capability_denied\", key, \"MISSING_CAPABILITY\");\n\
+                 throw new PluginHostError(\"MISSING_CAPABILITY\", `undeclared host capability ${{key}}`);\n\
                }}\n\
                env[key] = (...args) => {{\n\
                  if (cancelled) throw new PluginHostError(\"CANCELLED\", \"cooperative cancel requested\");\n\
@@ -666,6 +703,19 @@ pub fn emit_plugin_host_mjs(
              const imports = makeImports(options.hostFns);\n\
              imports.env.memory = memory;\n\
              const mod = await WebAssembly.compile(bytes);\n\
+             for (const imp of WebAssembly.Module.imports(mod)) {{\n\
+               const id = `${{imp.module}}.${{imp.name}}`;\n\
+               if (id !== \"env.memory\" && !ALLOWED_GRANTS.has(id)) {{\n\
+                 record(\"capability_denied\", id, \"MISSING_CAPABILITY\");\n\
+                 throw new PluginHostError(\"MISSING_CAPABILITY\", `undeclared wasm import ${{id}}`);\n\
+               }}\n\
+             }}\n\
+             const modExports = new Map(WebAssembly.Module.exports(mod).map((e) => [e.name, e.kind]));\n\
+             for (const sym of REQUIRED_EXPORTS) {{\n\
+               if (modExports.get(sym) !== \"function\") {{\n\
+                 throw new PluginHostError(\"INCOMPATIBLE_MODULE\", `missing required function export ${{sym}}`);\n\
+               }}\n\
+             }}\n\
              const inst = await WebAssembly.instantiate(mod, imports);\n\
              if (initFn) initFn(inst.exports);\n\
              return {{ mod, inst, memory }};\n\
@@ -709,10 +759,10 @@ pub fn emit_plugin_host_rust_contract(
     if !manifest.trust.is_native_trusted() {
         out.push_str("#![forbid(unsafe_code)]\n\n");
     }
-    let _ = writeln!(out, "pub const PLUGIN_NAME: &str = \"{}\";", manifest.name);
-    let _ = writeln!(out, "pub const PLUGIN_VERSION: &str = \"{}\";", manifest.version);
-    let _ = writeln!(out, "pub const PLUGIN_TRUST_TIER: &str = \"{}\";", manifest.trust.as_str());
-    let _ = writeln!(out, "pub const PLUGIN_ABI_DIGEST: &str = \"{}\";", manifest.abi_digest);
+    let _ = writeln!(out, "pub const PLUGIN_NAME: &str = \"{}\";", json_escape(&manifest.name));
+    let _ = writeln!(out, "pub const PLUGIN_VERSION: &str = \"{}\";", json_escape(&manifest.version));
+    let _ = writeln!(out, "pub const PLUGIN_TRUST_TIER: &str = \"{}\";", json_escape(manifest.trust.as_str()));
+    let _ = writeln!(out, "pub const PLUGIN_ABI_DIGEST: &str = \"{}\";", json_escape(&manifest.abi_digest));
     let _ = writeln!(out, "pub const MAX_MEMORY_BYTES: u64 = {};", manifest.limits.max_memory_bytes);
     let _ = writeln!(out, "pub const MAX_FUEL: u64 = {};", manifest.limits.max_fuel);
     let _ = writeln!(out, "pub const MAX_WALL_MS: u32 = {};", manifest.limits.max_wall_ms);

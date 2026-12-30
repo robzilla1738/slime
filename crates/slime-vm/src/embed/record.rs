@@ -153,6 +153,25 @@ impl PluginRecording {
         self.tainted = false;
     }
 
+    /// Appends staged records into `self`, assigning contiguous sequence numbers.
+    pub(crate) fn absorb(&mut self, mut staged: PluginRecording) {
+        for r in staged.events.drain(..) {
+            self.push(
+                r.instance,
+                r.generation,
+                r.reentrancy_depth,
+                r.kind,
+                r.name,
+                r.args_summary,
+                r.outcome,
+                r.fuel_used,
+                r.tainted,
+            );
+        }
+        self.dropped = self.dropped.saturating_add(staged.dropped);
+        self.tainted |= staged.tainted;
+    }
+
     /// Deterministic line-oriented digest format for offline parity checks.
     pub fn format_canonical(&self) -> String {
         let mut out = String::new();
