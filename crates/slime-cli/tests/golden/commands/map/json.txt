@@ -1,0 +1,1 @@
+{"schema_version":1,"root":".","show_sig":false,"packages":[],"files":[{"path":"ok.slime","package":null,"bytes":31,"lines":2,"parse_errors":0,"items":[{"kind":"fn","name":"main","vis":"pub","attrs":[],"byte_range":[0,30],"line_range":[1,1],"children":[]}]}]}

@@ -1,0 +1,2 @@
+slime replay <file> --tape T [--tick N] [--init F] [--step F] [--params F] [--json]
+                                                 Replay a recorded `.tape` and inspect tick N

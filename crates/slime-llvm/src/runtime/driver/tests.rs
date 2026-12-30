@@ -1,0 +1,197 @@
+use super::{parse_and_maybe_strip_wasm, unique_temp_dir, WasmLinkSymbol};
+use std::collections::HashSet;
+use std::fs;
+use std::thread;
+
+fn push_leb(out: &mut Vec<u8>, mut n: usize) {
+    while n >= 0x80 {
+        out.push((n as u8) | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+fn push_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+    out.push(id);
+    push_leb(out, payload.len());
+    out.extend_from_slice(payload);
+}
+
+fn push_name(out: &mut Vec<u8>, name: &str) {
+    push_leb(out, name.len());
+    out.extend_from_slice(name.as_bytes());
+}
+
+#[test]
+fn finalized_wasm_symbols_match_code_offsets_and_strip_custom_sections() {
+    let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+    // Import section (id 2): 1 imported function ("env"."imp") -> defined funcs start at index 1.
+    let mut imp = vec![1];
+    push_name(&mut imp, "env");
+    push_name(&mut imp, "imp");
+    imp.push(0);
+    imp.push(0);
+    push_section(&mut wasm, 2, &imp);
+    // Export section (id 7): export func 2 as "entry_alias" (overridden by `name` section) and func 1 as "helper_exp".
+    let mut exp = vec![2];
+    push_name(&mut exp, "helper_exp");
+    exp.extend_from_slice(&[0, 1]);
+    push_name(&mut exp, "entry_alias");
+    exp.extend_from_slice(&[0, 2]);
+    push_section(&mut wasm, 7, &exp);
+    // Code section (id 10): 2 defined bodies (4 B total at offset 1, 5 B total at offset 5).
+    let code = [2, 3, 0, 0x41, 0x0b, 4, 0, 0x41, 0x07, 0x0b];
+    push_section(&mut wasm, 10, &code);
+    let core_len = wasm.len();
+    // Custom `name` section (id 0): subsection 1 names func 2 as "entry" (leaving func 1 to export fallback).
+    let mut sub = vec![1, 2];
+    push_name(&mut sub, "entry");
+    let mut name_sec = Vec::new();
+    push_name(&mut name_sec, "name");
+    name_sec.push(1);
+    push_leb(&mut name_sec, sub.len());
+    name_sec.extend_from_slice(&sub);
+    push_section(&mut wasm, 0, &name_sec);
+    // Extra custom section that must also be stripped.
+    let mut prod = Vec::new();
+    push_name(&mut prod, "producers");
+    prod.push(0);
+    push_section(&mut wasm, 0, &prod);
+
+    let mut syms = Vec::new();
+    let stripped = parse_and_maybe_strip_wasm(&wasm, true, Some(&mut syms))
+        .expect("valid finalized wasm")
+        .expect("stripped bytes");
+    assert_eq!(stripped, &wasm[..core_len]);
+    assert_eq!(
+        syms,
+        vec![
+            WasmLinkSymbol { offset: 1, bytes: 4, name: "helper_exp".to_owned() },
+            WasmLinkSymbol { offset: 5, bytes: 5, name: "entry".to_owned() },
+        ]
+    );
+    // Unstripped debug path leaves module untouched.
+    let mut dbg_syms = Vec::new();
+    assert!(parse_and_maybe_strip_wasm(&wasm, false, Some(&mut dbg_syms))
+        .expect("debug parse")
+        .is_none());
+    assert_eq!(dbg_syms, syms);
+    // Truncated section fails explicitly.
+    assert!(parse_and_maybe_strip_wasm(&wasm[..wasm.len() - 1], true, Some(&mut Vec::new())).is_err());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn http_source_follows_the_running_checkout() {
+    let temp = unique_temp_dir("slime_ffi_source");
+    let old = temp.join("old");
+    let current = temp.join("current");
+    for root in [&old, &current] {
+        let ffi = root.join("crates/slime-net/ffi");
+        fs::create_dir_all(&ffi).expect("create source fixture");
+        fs::create_dir_all(root.join("crates/slime-llvm"))
+            .expect("create compiler fixture");
+        fs::write(ffi.join("Cargo.toml"), "[package]\nname = \"fixture\"\n")
+            .expect("write source fixture");
+    }
+    let exe = current.join("target/release/slime");
+    let build = old.join("crates/slime-llvm");
+    assert_eq!(
+        super::source_net_ffi_root(&exe, &build),
+        Some(current.join("crates/slime-net/ffi"))
+    );
+    fs::remove_file(current.join("crates/slime-net/ffi/Cargo.toml"))
+        .expect("remove current fixture");
+    assert_eq!(
+        super::source_net_ffi_root(&exe, &build),
+        Some(build.join("../slime-net/ffi"))
+    );
+    fs::remove_dir_all(temp).expect("remove source fixtures");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn concurrent_http_links_have_private_archives() {
+    let build = || {
+        let staging = unique_temp_dir("slime_ffi_link");
+        let lib = super::ensure_net_ffi_staticlib(&staging).expect("build the HTTP library");
+        assert_eq!(lib.parent(), Some(staging.as_path()));
+        (staging, lib)
+    };
+    let other = thread::spawn(build);
+    let (first, a) = build();
+    let (second, b) = other.join().expect("concurrent build");
+    assert_ne!(a, b);
+    let bytes = fs::read(a).expect("read first archive after both builds");
+    assert!(bytes.starts_with(b"!<arch>\n"));
+    assert_eq!(bytes.len(), fs::metadata(b).expect("second archive").len() as usize);
+    let _ = fs::remove_dir_all(first);
+    let _ = fs::remove_dir_all(second);
+}
+
+#[test]
+fn unique_temp_dir_never_collides_across_threads() {
+    let handles: Vec<_> = (0..8)
+        .map(|_| thread::spawn(|| (0..32).map(|_| unique_temp_dir("slime_drv_test")).collect::<Vec<_>>()))
+        .collect();
+    let mut seen = HashSet::new();
+    for h in handles {
+        for dir in h.join().expect("thread finished") {
+            assert!(seen.insert(dir.clone()), "collision on {}", dir.display());
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+    assert_eq!(seen.len(), 256);
+}
+
+#[test]
+fn cross_triple_helpers_ignore_vendor_and_detect_windows() {
+    let host = crate::emit::host_triple();
+    assert!(!super::is_cross_triple(""));
+    assert!(!super::is_cross_triple(host));
+    if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        assert!(!super::is_cross_triple("x86_64-unknown-linux-gnu"));
+        assert!(!super::is_cross_triple("x86_64-pc-linux-gnu"));
+        assert!(super::is_cross_triple("aarch64-unknown-linux-gnu"));
+        assert!(super::is_cross_triple("x86_64-pc-windows-gnu"));
+        assert!(super::is_cross_triple("x86_64-pc-windows-msvc"));
+    } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        assert!(!super::is_cross_triple("aarch64-apple-darwin"));
+        assert!(super::is_cross_triple("x86_64-unknown-linux-gnu"));
+        assert!(super::is_cross_triple("aarch64-unknown-linux-gnu"));
+        assert!(super::is_cross_triple("x86_64-pc-windows-gnu"));
+    }
+    assert!(super::is_windows_triple("x86_64-pc-windows-gnu"));
+    assert!(super::is_windows_triple("x86_64-pc-windows-msvc"));
+    assert!(!super::is_windows_triple("aarch64-unknown-linux-gnu"));
+}
+
+#[test]
+fn find_windows_accesskit_prefers_flat_prefix_and_handles_release_layout() -> std::io::Result<()> {
+    let base = unique_temp_dir("slime_ak_win_test");
+    let flat = base.join("flat");
+    fs::create_dir_all(flat.join("include"))?;
+    fs::create_dir_all(flat.join("lib"))?;
+    fs::write(flat.join("include/accesskit.h"), "")?;
+    fs::write(flat.join("lib/libaccesskit.a"), "")?;
+
+    let rel = base.join("release");
+    fs::create_dir_all(rel.join("include"))?;
+    fs::create_dir_all(rel.join("lib/windows/x86_64/mingw/shared"))?;
+    fs::write(rel.join("include/accesskit.h"), "")?;
+    fs::write(rel.join("lib/windows/x86_64/mingw/shared/libaccesskit.a"), "")?;
+
+    assert_eq!(
+        super::find_windows_accesskit("x86_64-pc-windows-gnu", &[flat.clone(), rel.clone()]),
+        Some((flat.join("include"), flat.join("lib")))
+    );
+    assert_eq!(
+        super::find_windows_accesskit("x86_64-pc-windows-gnu", std::slice::from_ref(&rel)),
+        Some((rel.join("include"), rel.join("lib/windows/x86_64/mingw/shared")))
+    );
+    assert_eq!(
+        super::find_windows_accesskit("aarch64-pc-windows-gnu", &[rel]),
+        None
+    );
+    fs::remove_dir_all(&base)
+}

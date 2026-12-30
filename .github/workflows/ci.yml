@@ -30,7 +30,7 @@ concurrency:
 
 jobs:
   linux:
-    name: Linux x86-64 (22-gate CI + clippy + wasm32)
+    name: Linux x86-64 (23-gate CI + clippy + wasm32)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -288,7 +288,7 @@ jobs:
         if: always()
         env:
           JOB_STATUS: ${{ job.status }}
-        run: node tools/ci_result.mjs record --job linux --name "Linux x86-64 (22-gate CI + clippy + wasm32)" --out target/ci-results/linux.json
+        run: node tools/ci_result.mjs record --job linux --name "Linux x86-64 (23-gate CI + clippy + wasm32)" --out target/ci-results/linux.json
       - name: Upload job result
         if: always()
         uses: actions/upload-artifact@v4

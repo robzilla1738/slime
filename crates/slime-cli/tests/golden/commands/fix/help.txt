@@ -1,0 +1,2 @@
+slime fix <file|pkg> [--plan] [--edition 0.4|0.5] [--json]
+                                                 Apply safe, verified compiler quick-fixes

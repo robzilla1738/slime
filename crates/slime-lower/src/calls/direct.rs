@@ -1,0 +1,1049 @@
+use super::*;
+
+impl<'a> MirLowerCtx<'a> {
+
+    pub(crate) fn lower_call(
+        &mut self,
+        bc: &mut BodyCtx,
+        callee: &HirExpr,
+        args: &[HirCallArg],
+        call_hir_id: HirId,
+        span: MirSpan,
+    ) -> Operand {
+        if let Some(Ty::Closure { kind, params: p_chk, ret: r_chk }) =
+            self.check.expr_types.get(&callee.id).cloned()
+        {
+            return self.lower_closure_call(
+                bc,
+                callee,
+                t10::ClosureSig { kind, params: &p_chk, ret: &r_chk },
+                args,
+                span,
+            );
+        }
+        if let HirExprKind::Path { res: Resolution::Local(id), .. } = &callee.kind {
+            if let Some(alias) = bc.template_aliases.get(id).copied() {
+                let function = &self.hir.fns[&alias.definition];
+                let type_args = self.specialization_args(function, alias.reference, None);
+                return self.lower_known_call_instance(bc, function, args, call_hir_id, type_args, span);
+            }
+            if let Some((fid, captures)) = bc.callbacks.get(id).cloned() {
+                return self.lower_callback_call(bc, fid, captures, args, span);
+            }
+        }
+        if !matches!(callee.kind, HirExprKind::Path { res: Resolution::Def(_) | Resolution::Builtin(_), .. }) {
+            if let Some(Ty::Fn { needs, .. }) = self.check.expr_types.get(&callee.id) {
+                let clock = bc.fixed_clock.filter(|_| needs.iter().any(|cap| cap == "Clock"));
+                let target = self.lower_expr(bc, callee);
+                return self.lower_indirect_call(bc, target, clock, args, span);
+            }
+        }
+        if let HirExprKind::Path {
+            res: Resolution::Builtin(sym),
+            ..
+        } = &callee.kind
+        {
+            if matches!(sym, BuiltinSym::FnSwap | BuiltinSym::FnReplace) {
+                let Some(left) = self.place_for_access(bc, &args[0].value, true) else {
+                    return self.unsupported_value(span, "expected mutable storage");
+                };
+                if *sym == BuiltinSym::FnReplace {
+                    // Evaluate the new owner before touching the destination.
+                    // A trapping RHS leaves the old value initialized.
+                    let value = self.lower_expr(bc, &args[1].value);
+                    let tmp = bc.new_temp(self.place_ty(&bc.func, &left), span);
+                    let slot = Place::local(tmp);
+                    bc.emit(Statement::Assign {
+                        place: slot.clone(), rvalue: Rvalue::Use(value), span,
+                    });
+                    bc.emit(Statement::Swap { a: left, b: slot.clone(), span });
+                    return self.read_place_op(&bc.func, slot);
+                }
+                let Some(right) = self.place_for_access(bc, &args[1].value, true) else {
+                    return self.unsupported_value(span, "expected mutable storage");
+                };
+                bc.emit(Statement::Swap { a: left, b: right, span });
+                return Operand::Const(ConstValue::Unit);
+            }
+            if matches!(sym,
+                BuiltinSym::FnEmbed | BuiltinSym::FnSqlCheck | BuiltinSym::FnTasks | BuiltinSym::FnParFor | BuiltinSym::FnSpawn
+            ) {
+                return match sym {
+                    BuiltinSym::FnEmbed => self.lower_embed_call(bc, args, span),
+                    BuiltinSym::FnSqlCheck => self.lower_sql_check_call(bc, args, span),
+                    BuiltinSym::FnTasks => {
+                        if let Some(a0) = args.first() {
+                            if let HirExprKind::Block(b) = &a0.value.kind {
+                                return self.lower_tasks_scope(bc, b, &args[1..], span);
+                            }
+                        }
+                        Operand::Const(ConstValue::Unit)
+                    }
+                    BuiltinSym::FnSpawn => {
+                        if let (Some(scope_ml), Some(a0)) = (bc.active_task_scope, args.first()) {
+                            let body = match &a0.value.kind {
+                                HirExprKind::Closure { body, .. } => body.as_ref(),
+                                _ => &a0.value,
+                            };
+                            self.lower_dynamic_spawn(bc, scope_ml, body, span);
+                        }
+                        Operand::Const(ConstValue::Unit)
+                    }
+                    BuiltinSym::FnParFor => {
+                        if let Some(a0) = args.first() {
+                            return self.lower_par_for(bc, &a0.value, call_hir_id, span);
+                        }
+                        Operand::Const(ConstValue::Unit)
+                    }
+                    _ => Operand::Const(ConstValue::Unit),
+                };
+            }
+            if unary_float_op(*sym).is_some() || matches!(sym,
+                BuiltinSym::FnMin | BuiltinSym::FnMax | BuiltinSym::FnClamp | BuiltinSym::FnLerp
+                | BuiltinSym::FnFract | BuiltinSym::FnDivRn | BuiltinSym::FnPow | BuiltinSym::FnExp2
+                | BuiltinSym::FnAtan | BuiltinSym::FnAtan2 | BuiltinSym::FnHypot
+                | BuiltinSym::FnAsin | BuiltinSym::FnAcos | BuiltinSym::FnSign
+                | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep)
+            {
+                return self.lower_math(bc, *sym, &args[0].value, &args[1..], span);
+            }
+            match sym {
+                BuiltinSym::FnRefract => {
+                    let incident = self.lower_expr(bc, &args[0].value);
+                    let normal = self.lower_expr(bc, &args[1].value);
+                    let eta = self.lower_expr(bc, &args[2].value);
+                    let ty = self.operand_ty(&bc.func, &incident);
+                    let dot = bc.value(Type::F32, Rvalue::BinaryOp {
+                        op: BinOp::VecDot, lhs: normal.clone(), rhs: incident.clone(),
+                    }, span);
+                    let dot_sq = bc.value(Type::F32, Rvalue::BinaryOp { op: BinOp::FMul, lhs: dot.clone(), rhs: dot.clone() }, span);
+                    let one_minus = bc.value(Type::F32, Rvalue::BinaryOp { op: BinOp::FSub, lhs: Operand::Const(ConstValue::F32(1.0)), rhs: dot_sq }, span);
+                    let eta_sq = bc.value(Type::F32, Rvalue::BinaryOp { op: BinOp::FMul, lhs: eta.clone(), rhs: eta.clone() }, span);
+                    let eta_term = bc.value(Type::F32, Rvalue::BinaryOp { op: BinOp::FMul, lhs: eta_sq, rhs: one_minus }, span);
+                    let k = bc.value(Type::F32, Rvalue::BinaryOp {
+                        op: BinOp::FSub,
+                        lhs: Operand::Const(ConstValue::F32(1.0)),
+                        rhs: eta_term,
+                    }, span);
+                    let tir = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Lt, lhs: k.clone(), rhs: Operand::Const(ConstValue::F32(0.0)) }, span);
+                    return bc.select_operand(
+                        ty.clone(),
+                        tir,
+                        span,
+                        |bc| vectors::splat(bc, Operand::Const(ConstValue::F32(0.0)), &ty, span),
+                        |bc| {
+                            let sqrt_k = bc.value(Type::F32, Rvalue::UnaryOp { op: UnOp::FSqrt, operand: k.clone() }, span);
+                            let eta_dot = bc.value(Type::F32, Rvalue::BinaryOp { op: BinOp::FMul, lhs: eta.clone(), rhs: dot.clone() }, span);
+                            let scale = bc.value(Type::F32, Rvalue::BinaryOp { op: BinOp::FAdd, lhs: eta_dot, rhs: sqrt_k }, span);
+                            let term1 = bc.value(ty.clone(), Rvalue::BinaryOp { op: BinOp::VecScale, lhs: incident.clone(), rhs: eta.clone() }, span);
+                            let term2 = bc.value(ty.clone(), Rvalue::BinaryOp { op: BinOp::VecScale, lhs: normal.clone(), rhs: scale }, span);
+                            bc.value(ty.clone(), Rvalue::BinaryOp { op: BinOp::VecSub, lhs: term1, rhs: term2 }, span)
+                        },
+                    );
+                }
+                BuiltinSym::FnReflect => {
+                    let incident = self.lower_expr(bc, &args[0].value);
+                    let normal = self.lower_expr(bc, &args[1].value);
+                    let ty = self.operand_ty(&bc.func, &incident);
+                    let dot = bc.value(Type::F32, Rvalue::BinaryOp {
+                        op: BinOp::VecDot, lhs: normal.clone(), rhs: incident.clone(),
+                    }, span);
+                    let scale = bc.value(Type::F32, Rvalue::BinaryOp {
+                        op: BinOp::FAdd, lhs: dot.clone(), rhs: dot,
+                    }, span);
+                    let offset = bc.value(ty.clone(), Rvalue::BinaryOp {
+                        op: BinOp::VecScale, lhs: normal, rhs: scale,
+                    }, span);
+                    return bc.value(ty, Rvalue::BinaryOp {
+                        op: BinOp::VecSub, lhs: incident, rhs: offset,
+                    }, span);
+                }
+                BuiltinSym::FnNormalize => {
+                    let operand = self.lower_expr(bc, &args[0].value);
+                    let ty = self.operand_ty(&bc.func, &operand);
+                    return bc.value(ty, Rvalue::UnaryOp { op: UnOp::VecNormalize, operand }, span);
+                }
+                BuiltinSym::FnLength => {
+                    let operand = self.lower_expr(bc, &args[0].value);
+                    return bc.value(Type::F32, Rvalue::UnaryOp { op: UnOp::VecLen, operand }, span);
+                }
+                BuiltinSym::FnDistance => {
+                    let a = self.lower_expr(bc, &args[0].value);
+                    let b = self.lower_expr(bc, &args[1].value);
+                    let ty = self.operand_ty(&bc.func, &a);
+                    let diff = bc.value(ty, Rvalue::BinaryOp { op: BinOp::VecSub, lhs: b, rhs: a }, span);
+                    return bc.value(Type::F32, Rvalue::UnaryOp { op: UnOp::VecLen, operand: diff }, span);
+                }
+                BuiltinSym::Vec2f | BuiltinSym::Vec2i | BuiltinSym::Vec2u
+                | BuiltinSym::Vec3f | BuiltinSym::Vec3i | BuiltinSym::Vec3u
+                | BuiltinSym::Vec4f | BuiltinSym::Vec4i | BuiltinSym::Vec4u => {
+                    let ty = self.lower_checked_ty(&Ty::from_builtin(*sym, vec![]).expect("vector type"));
+                    return self.construct_vector(bc, ty, args, span);
+                }
+                BuiltinSym::Some => {
+                    let v = self.lower_expr(bc, &args[0].value);
+                    let vt = self.operand_ty(&bc.func, &v);
+                    let eid = self.ensure_option_enum(vt);
+                    let tmp = bc.new_temp(Type::Enum(eid), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Aggregate {
+                            kind: AggregateKind::Enum { enum_id: eid, variant: 1 },
+                            operands: vec![v],
+                        },
+                        span,
+                    });
+                    return self.read_place_op(&bc.func, Place::local(tmp));
+                }
+                BuiltinSym::Ok | BuiltinSym::Err => {
+                    let is_ok = *sym == BuiltinSym::Ok;
+                    let v = self.lower_expr(bc, &args[0].value);
+                    let (ok_ty, err_ty) = match self.check.expr_types.get(&call_hir_id) {
+                        Some(Ty::Result(o, e)) => (self.lower_checked_ty(o), self.lower_checked_ty(e)),
+                        _ if is_ok => (self.operand_ty(&bc.func, &v), Type::I32),
+                        _ => (Type::I32, self.operand_ty(&bc.func, &v)),
+                    };
+                    let eid = self.ensure_result_enum(ok_ty, err_ty);
+                    let tmp = bc.new_temp(Type::Enum(eid), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Aggregate {
+                            kind: AggregateKind::Enum {
+                                enum_id: eid,
+                                variant: if is_ok { 0 } else { 1 },
+                            },
+                            operands: vec![v],
+                        },
+                        span,
+                    });
+                    return self.read_place_op(&bc.func, Place::local(tmp));
+                }
+                BuiltinSym::FnDot => {
+                    let a = self.lower_expr(bc, &args[0].value);
+                    let b = self.lower_expr(bc, &args[1].value);
+                    let tmp = bc.new_temp(Type::F32, span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::BinaryOp { op: BinOp::VecDot, lhs: a, rhs: b },
+                        span,
+                    });
+                    return Operand::Copy(Place::local(tmp));
+                }
+                BuiltinSym::FnCross => {
+                    let a = self.lower_expr(bc, &args[0].value);
+                    let b = self.lower_expr(bc, &args[1].value);
+                    let tmp = bc.new_temp(Type::Vec3, span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::BinaryOp { op: BinOp::VecCross, lhs: a, rhs: b },
+                        span,
+                    });
+                    return Operand::Copy(Place::local(tmp));
+                }
+                BuiltinSym::FnPrint | BuiltinSym::FnPrintln => {
+                    let newline = *sym == BuiltinSym::FnPrintln;
+                    return self.lower_print_or_println(bc, args, newline, span);
+                }
+                BuiltinSym::FnDbg => {
+                    return self.lower_dbg(bc, args, span);
+                }
+                BuiltinSym::FnFmtInto => {
+                    return self.lower_fmt_into(bc, args, span);
+                }
+                BuiltinSym::FnSimulate => {
+                    let init_op = self.lower_expr(bc, &args[0].value);
+                    let tape_op = self.lower_expr(bc, &args[1].value);
+                    let ticks_raw = args
+                        .iter()
+                        .find(|a| a.label.as_deref() == Some("ticks"))
+                        .or_else(|| args.get(2))
+                        .map(|a| self.lower_expr(bc, &a.value))
+                        .unwrap_or(Operand::Const(ConstValue::U32(0)));
+                    let ticks_op = if self.operand_ty(&bc.func, &ticks_raw) == Type::I32 {
+                        emit_cast(bc, CastKind::I32ToU32Wrap, ticks_raw, Type::U32, span)
+                    } else {
+                        ticks_raw
+                    };
+                    let mut cargs = vec![init_op, tape_op, ticks_op];
+                    if let Some(params_arg) = args
+                        .iter()
+                        .find(|a| a.label.as_deref() == Some("params"))
+                        .or_else(|| args.get(3))
+                    {
+                        cargs.push(self.lower_expr(bc, &params_arg.value));
+                    }
+                    let out = bc.new_temp(Type::U64, span);
+                    bc.emit(Statement::CapabilityCall {
+                        cap: "Replay".to_owned(),
+                        method: "simulate".to_owned(),
+                        args: cargs,
+                        dst: Some(Place::local(out)),
+                        span,
+                    });
+                    return Operand::Copy(Place::local(out));
+                }
+                _ => {}
+            }
+        }
+
+        if let HirExprKind::Path {
+            res: Resolution::Def(did),
+            ..
+        } = &callee.kind
+        {
+            if let Some(hfn) = self.hir.fns.get(did).cloned() {
+                if self.hir.def(*did).is_some_and(|d| d.kind == slime_hir::DefKind::ExternFn) {
+                    if let Some(val) = self.lower_extern_call(bc, *did, &hfn, args, call_hir_id, span) {
+                        return val;
+                    }
+                }
+                if self.lookup_func(did).is_some() || (callbacks::is_template(&hfn) && hfn.body.is_some()) {
+                    return self.lower_known_call(bc, &hfn, args, call_hir_id, span);
+                }
+            }
+        }
+        self.unsupported_value(span, "unsupported function call")
+    }
+
+    pub(crate) fn lower_indirect_call(
+        &mut self,
+        bc: &mut BodyCtx,
+        target: Operand,
+        clock: Option<LocalId>,
+        args: &[HirCallArg],
+        span: MirSpan,
+    ) -> Operand {
+        let ty = self.operand_ty(&bc.func, &target);
+        let Type::Func(sig_id) = ty else {
+            return self.unsupported_value(span, "expected a function pointer");
+        };
+        // Select the callee before an argument can reassign it.
+        let callee = if clock.is_some() {
+            self.dynamic_clock = true;
+            Operand::copy_local(fixed_clock::call_target(bc, target, ty, span))
+        } else if matches!(&target, Operand::Copy(p) if p.is_plain_local() && !bc.func.locals[p.local.index()].mutable) {
+            target
+        } else {
+            self.freeze_call_operand(bc, target, span)
+        };
+        let sig = self.module.func_sigs[sig_id.index()].clone();
+        let mut values = self.lower_function_arguments(bc, &sig.params, args, span);
+        values.extend(clock.map(Operand::copy_local));
+        let dst = (sig.ret != Type::Unit).then(|| bc.new_temp(sig.ret, span));
+        self.record_call_cleanup(bc, span);
+        let next = bc.func.add_block();
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+            callee,
+            args: values,
+            dst: dst.map(Place::local),
+            next,
+            span,
+        });
+        bc.cur_block = next;
+        dst.map(|id| self.read_place_op(&bc.func, Place::local(id)))
+            .unwrap_or(Operand::Const(ConstValue::Unit))
+    }
+
+    pub(crate) fn lower_function_arguments(
+        &mut self,
+        bc: &mut BodyCtx,
+        params: &[Type],
+        args: &[HirCallArg],
+        span: MirSpan,
+    ) -> Vec<Operand> {
+        let mut window_views = HashMap::new();
+        self.collect_window_mutability(
+            bc,
+            args,
+            |i, a| callbacks::argument_mode(a.mode, params.get(i)) == ParamMode::Mut,
+            &mut window_views,
+        );
+        let mut values = Vec::with_capacity(args.len());
+        let mut pending_borrows = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let expected = params.get(i);
+            let mode = callbacks::argument_mode(a.mode, expected);
+            if !self.is_pure_deferred_call_arg(a, mode) {
+                for stmt in pending_borrows.drain(..) {
+                    bc.emit(stmt);
+                }
+            }
+            let (_, op, _) = self.lower_call_operand(
+                bc, &a.value, mode, expected, None, &mut window_views, Some(&mut pending_borrows), span,
+            );
+            values.push(op);
+        }
+        for stmt in pending_borrows {
+            bc.emit(stmt);
+        }
+        values
+    }
+
+    pub(crate) fn lower_callback_call(
+        &mut self,
+        bc: &mut BodyCtx,
+        mut fid: FuncId,
+        mut captures: Vec<Operand>,
+        args: &[HirCallArg],
+        span: MirSpan,
+    ) -> Operand {
+        if let Some(clock) = bc.fixed_clock {
+            let callback = &self.module.functions[fid.index()];
+            if fixed_clock::has_clock_param(callback) {
+                let Some(delta) = captures.last_mut() else {
+                    return self.unsupported_value(span, "missing fixed Clock argument on callback");
+                };
+                *delta = Operand::copy_local(clock);
+            } else if callback.needs.contains("Clock") {
+                let Some(specialized) = self.rebind_clock_callback(fid) else {
+                    return self.unsupported_value(span, "Clock.Fixed requires a statically known Clock callback");
+                };
+                fid = specialized;
+                captures.push(Operand::copy_local(clock));
+            }
+        }
+        let params: Vec<_> = self.module.functions[fid.index()].param_locals()
+            .iter().take(args.len()).map(|p| p.ty.clone()).collect();
+        let mut values = self.lower_function_arguments(bc, &params, args, span);
+        // Keep callback capture slots distinct from explicit argument slots.
+        values.extend(self.reborrow_callback_extras(bc, captures, span));
+        self.emit_direct_call(bc, fid, values, span)
+    }
+
+    pub(crate) fn is_pure_place_read(expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::Path { .. } => true,
+            HirExprKind::Field { base, .. } => Self::is_pure_place_read(base),
+            HirExprKind::Index { base, index } => {
+                Self::is_pure_place_read(base)
+                    && (matches!(index.kind, HirExprKind::Literal(_))
+                        || Self::is_pure_place_read(index))
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_pure_deferred_call_arg(&self, arg: &HirCallArg, mode: ParamMode) -> bool {
+        if !Self::is_pure_place_read(&arg.value) {
+            return false;
+        }
+        if mode == ParamMode::Mut {
+            return true;
+        }
+        self.check.expr_types.get(&arg.value.id).is_some_and(|ty| {
+            let concrete = slime_check::ty::subst_ty(ty, &self.type_args);
+            matches!(
+                concrete,
+                Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Vec(_, _) | Ty::Mat(_)
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lower_call_operand(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        param_mode: ParamMode,
+        expected_pty: Option<&Type>,
+        hir_ty: Option<&HirType>,
+        window_views: &mut HashMap<Place, (bool, Option<LocalId>)>,
+        pending_borrows: Option<&mut Vec<Statement>>,
+        span: MirSpan,
+    ) -> (Type, Operand, bool) {
+        if let HirExprKind::MethodCall { base, method, args, .. } = &expr.kind {
+            if method == "project" && matches!(self.check.expr_types.get(&base.id), Some(Ty::Columns(_))) {
+                let mutable = param_mode == ParamMode::Mut;
+                let op = self.lower_columns_project(bc, base, args, mutable, span);
+                let ty = self.operand_ty(&bc.func, &op);
+                return (ty, op, false);
+            }
+        }
+        if let Some(Ty::Box(inner_chk)) = self
+            .check
+            .expr_types
+            .get(&expr.id)
+            .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
+        {
+            let inner_ty = self.lower_checked_ty(&inner_chk);
+            let hir_is_box = matches!(
+                hir_ty.map(|t| &t.kind),
+                Some(HirTypeKind::Named { res: Resolution::Builtin(BuiltinSym::Box), .. })
+            );
+            let expected_is_inner = !hir_is_box
+                && expected_pty.is_some_and(|t| match t {
+                    Type::Ref { inner, .. } => inner.as_ref() == &inner_ty,
+                    other => other == &inner_ty,
+                });
+            let expected_is_box = hir_is_box
+                || (!expected_is_inner
+                    && expected_pty.is_some_and(|t| match t {
+                        Type::Table(_) => true,
+                        Type::Ref { inner, .. } => matches!(inner.as_ref(), Type::Table(_)),
+                        _ => false,
+                    }));
+            if expected_is_inner || (!expected_is_box && param_mode != ParamMode::Take) {
+                let mutable = param_mode == ParamMode::Mut;
+                let box_place = self.materialize_place(bc, expr, mutable, span);
+                let view = self.buffer_view(bc, box_place, mutable, span);
+                let idx0 = bc.new_temp(Type::U32, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(idx0),
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+                    span,
+                });
+                let elem_place = Place::local(view).index(idx0);
+                let want_ref = matches!(expected_pty, Some(Type::Ref { .. }))
+                    || !self.module.is_type_copy(&inner_ty);
+                if want_ref {
+                    let ref_ty = Type::Ref { mutable, inner: Box::new(inner_ty) };
+                    let op = bc.value(ref_ty.clone(), Rvalue::Borrow { mutable, place: elem_place }, span);
+                    return (ref_ty, op, false);
+                }
+                let op = self.read_place_op(&bc.func, elem_place);
+                return (inner_ty, op, false);
+            }
+        }
+        let slice_param = match expected_pty {
+            Some(Type::Ref { inner, .. }) => inner.is_slice(),
+            Some(ty) => ty.is_slice(),
+            None => matches!(hir_ty.map(|t| &t.kind), Some(HirTypeKind::Slice(_))),
+        };
+        if slice_param
+            && matches!(
+                self.check.expr_types.get(&expr.id),
+                Some(Ty::VecList(_) | Ty::String)
+            )
+        {
+            let mutable = param_mode == ParamMode::Mut;
+            let place = self.as_view(bc, expr, mutable, span);
+            let ty = self.place_ty(&bc.func, &place);
+            if mutable && matches!(expected_pty, None | Some(Type::Ref { .. })) {
+                let ref_ty = Type::Ref {
+                    mutable,
+                    inner: Box::new(ty),
+                };
+                let tmp = bc.new_temp(ref_ty.clone(), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(tmp),
+                    rvalue: Rvalue::Borrow { mutable, place },
+                    span,
+                });
+                return (ref_ty, Operand::move_local(tmp), false);
+            }
+            let value = if mutable {
+                Operand::Move(place)
+            } else {
+                bc.value(ty.clone(), Rvalue::Use(Operand::Copy(place)), span)
+            };
+            return (ty, value, false);
+        }
+        let borrow = match expected_pty {
+            Some(Type::Ref { mutable, .. }) => Some(*mutable),
+            None if param_mode == ParamMode::Mut => Some(true),
+            // A specialization has no registered signature yet. Preserve
+            // ordinary read-mode ownership for collections and records,
+            // and reborrow slice parameters backed by arrays.
+            None if param_mode == ParamMode::Read
+                && (slice_param
+                    || self.effective_expr_ty(expr).is_some_and(|ty| {
+                        self.read_by_reference(&ty)
+                            || (matches!(ty, Ty::Named(..) | Ty::Option(_) | Ty::Array(..)) && !ty.is_copy(self.hir))
+                    })) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        };
+        let window = self.range_argument(bc, expr, param_mode == ParamMode::Mut, window_views);
+        if matches!(expected_pty, Some(Type::Slice { mutable: true, .. }))
+            && param_mode == ParamMode::Mut
+        {
+            let place = window.clone().unwrap_or_else(|| self.materialize_place(bc, expr, true, span));
+            let (base, source) = self.storage_place(&bc.func, place);
+            if matches!(source, Type::Array(..) | Type::Slice { mutable: true, .. }) {
+                let op = self.full_slice(bc, base, &source, true, span);
+                let ty = self.operand_ty(&bc.func, &op);
+                return (ty, op, false);
+            }
+        }
+        if let Some(mutable) = borrow {
+            if let Some(Type::Ref { inner: exp_inner, .. }) = expected_pty {
+                if matches!(self.effective_expr_ty(expr), Some(Ty::View(_) | Ty::MutView(_))) {
+                    let op = self.lower_expr(bc, expr);
+                    if let Type::Ref { mutable: src_mut, inner: src_inner } =
+                        self.operand_ty(&bc.func, &op)
+                    {
+                        if src_inner == *exp_inner {
+                            if mutable == src_mut {
+                                return (Type::Ref { mutable, inner: src_inner }, op, false);
+                            }
+                            if src_mut && !mutable {
+                                let tmp = bc.new_temp(
+                                    Type::Ref { mutable: true, inner: src_inner.clone() },
+                                    span,
+                                );
+                                bc.emit(Statement::Assign {
+                                    place: Place::local(tmp),
+                                    rvalue: Rvalue::Use(op),
+                                    span,
+                                });
+                                let ref_ty = Type::Ref { mutable: false, inner: src_inner };
+                                let out = bc.value(
+                                    ref_ty.clone(),
+                                    Rvalue::Borrow {
+                                        mutable: false,
+                                        place: Place::local(tmp).deref(),
+                                    },
+                                    span,
+                                );
+                                return (ref_ty, out, false);
+                            }
+                        }
+                    }
+                }
+            }
+            let is_window = window.is_some();
+            let place = window.unwrap_or_else(|| self.materialize_place(bc, expr, mutable, span));
+            let inner = self.place_ty(&bc.func, &place);
+            // Defer non-window mutable loans across pure scalar projections
+            // (put(mut data, data[1])). A slice and its header borrow must
+            // become active together, after those projections are evaluated.
+            let mut pending = pending_borrows.filter(|_| mutable && !is_window);
+            let mut activate = |bc: &mut BodyCtx, stmt| match &mut pending {
+                Some(stmts) => stmts.push(stmt),
+                None => bc.emit(stmt),
+            };
+            let mut needs_slice_spec = false;
+            let (place, inner) = match (&inner, expected_pty) {
+                (Type::Array(_, n), Some(Type::Ref { inner: slice, .. })) if slice.is_slice() => {
+                    // A callback has a fixed signature. Only named functions
+                    // can specialize on the original array length.
+                    if hir_ty.is_some() {
+                        needs_slice_spec = true;
+                        (place, inner)
+                    } else {
+                        let view = bc.new_temp((**slice).clone(), span);
+                        activate(bc, Statement::Assign {
+                            place: Place::local(view),
+                            rvalue: Rvalue::Subslice {
+                                place,
+                                start: Operand::Const(ConstValue::U64(0)),
+                                end: Operand::Const(ConstValue::U64((*n).into())),
+                                mutable,
+                            },
+                            span,
+                        });
+                        (Place::local(view), (**slice).clone())
+                    }
+                }
+                _ => (place, inner),
+            };
+            let ref_ty = Type::Ref {
+                mutable,
+                inner: Box::new(inner),
+            };
+            let ref_tmp = bc.new_temp(ref_ty.clone(), span);
+            activate(bc, Statement::Assign {
+                place: Place::local(ref_tmp),
+                rvalue: Rvalue::Borrow { mutable, place },
+                span,
+            });
+            return (ref_ty, Operand::Move(Place::local(ref_tmp)), needs_slice_spec);
+        }
+        let is_window = window.is_some();
+        let arg_op = match (window, expected_pty) {
+            (Some(w), _) => Operand::Copy(w),
+            (None, Some(exp)) => self.lower_expr_coerced(bc, expr, exp, span),
+            (None, None) => self.lower_expr(bc, expr),
+        };
+        let arg_ty = self.operand_ty(&bc.func, &arg_op);
+        if matches!(expected_pty, Some(Type::Slice { mutable: false, .. })) {
+            if let (Type::Slice { mutable: true, .. }, Operand::Move(place)) = (&arg_ty, &arg_op) {
+                // Only lend the header for this call. Moving a mutable
+                // slice would invalidate subsequent uses by its owner.
+                let ty = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(arg_ty),
+                };
+                let shared = bc.value(
+                    ty.clone(),
+                    Rvalue::Borrow {
+                        mutable: false,
+                        place: place.clone(),
+                    },
+                    span,
+                );
+                return (ty, shared, true);
+            }
+            let needs_slice_spec = matches!(arg_ty, Type::Array(_, _));
+            let arg_op = if is_window {
+                arg_op
+            } else {
+                self.freeze_call_operand(bc, arg_op, span)
+            };
+            return (arg_ty, arg_op, needs_slice_spec);
+        }
+        // Capture every by-value place now, including plain locals.
+        // A later argument may mutate its source before the call.
+        let is_conc_arg = matches!(
+            self.check.expr_types.get(&expr.id),
+            Some(Ty::AtomicU64 | Ty::AtomicBool | Ty::Chan(_) | Ty::Lock(_))
+        );
+        if param_mode == ParamMode::Take && (t10::t10_owned_contains(&self.module, &arg_ty) || is_conc_arg) {
+            t10::mark_moved_expr(bc, expr);
+        }
+        let arg_op = if is_window {
+            arg_op
+        } else {
+            self.freeze_call_operand(bc, arg_op, span)
+        };
+        (arg_ty, arg_op, false)
+    }
+
+    pub(crate) fn lower_known_call(
+        &mut self,
+        bc: &mut BodyCtx,
+        hfn: &HirFn,
+        args: &[HirCallArg],
+        call_hir_id: HirId,
+        span: MirSpan,
+    ) -> Operand {
+        self.lower_known_call_with_recv(bc, hfn, args, call_hir_id, None, span)
+    }
+
+    pub(crate) fn lower_known_call_with_recv(
+        &mut self,
+        bc: &mut BodyCtx,
+        hfn: &HirFn,
+        args: &[HirCallArg],
+        call_hir_id: HirId,
+        recv_type_args: Option<&[Ty]>,
+        span: MirSpan,
+    ) -> Operand {
+        let type_args = self.specialization_args(hfn, call_hir_id, recv_type_args);
+        self.lower_known_call_instance(bc, hfn, args, call_hir_id, type_args, span)
+    }
+
+    pub(crate) fn lower_known_call_instance(
+        &mut self,
+        bc: &mut BodyCtx,
+        hfn: &HirFn,
+        args: &[HirCallArg],
+        call_hir_id: HirId,
+        mut callee_type_args: Vec<Ty>,
+        span: MirSpan,
+    ) -> Operand {
+        let fid = self.lookup_func(&hfn.def_id);
+        let mut call_args = Vec::new();
+        let mut window_views = HashMap::new();
+        let mut needs_slice_spec = false;
+        let mut spec_param_tys = Vec::new();
+        let mut callbacks = Vec::new();
+        let mut slots = Vec::with_capacity(args.len());
+        let mut next_positional = 0;
+        for a in args {
+            let i = if let Some(label) = &a.label {
+                hfn.params.iter().position(|p| p.name == *label)
+            } else {
+                let i = next_positional;
+                next_positional += 1;
+                Some(i)
+            };
+            let Some(i) = i.filter(|&i| i < hfn.params.len()) else {
+                return self.unsupported_value(Self::mir_span(a.span), "unmatched call argument");
+            };
+            slots.push(i);
+        }
+        let mut seen = vec![false; hfn.params.len()];
+        for (a, &i) in args.iter().zip(&slots) {
+            if seen[i] {
+                return self.unsupported_value(Self::mir_span(a.span), "call argument supplied twice");
+            }
+            seen[i] = true;
+        }
+        self.collect_window_mutability(
+            bc,
+            args,
+            |idx, _| hfn.params[slots[idx]].mode == ParamMode::Mut,
+            &mut window_views,
+        );
+        let mut evaluated: Vec<Option<(Type, Vec<Operand>)>> = vec![None; hfn.params.len()];
+        let mut pending_borrows = Vec::new();
+        // Evaluate explicit arguments in source order. Parameter order only
+        // determines where the already evaluated values are passed.
+        for (a, i) in args.iter().zip(slots) {
+            let p = &hfn.params[i];
+            // Reflection is expanded after type checking. Resolve a direct generic
+            // parameter against this iteration's field before keying its callee.
+            if let Some(declared) = &p.ty {
+                let actual = match &a.value.kind {
+                    HirExprKind::FieldProject { base, field_local, .. } => {
+                        self.resolve_comptime_proj(base, *field_local).map(|(_, _, t)| t)
+                    }
+                    HirExprKind::MethodCall { base, method, args: margs, .. }
+                        if method == "as_view" && margs.is_empty() =>
+                    {
+                        if let HirExprKind::FieldProject { base, field_local, .. } = &base.kind {
+                            self.resolve_comptime_proj(base, *field_local).and_then(|(_, _, t)| {
+                                match t {
+                                    Ty::Option(inner) => Some(Ty::Option(Box::new(Ty::View(inner)))),
+                                    _ => None,
+                                }
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(actual) = actual {
+                    let declared = slime_check::resolve_hir_type(self.hir, declared);
+                    let (mut param, mut field) = (&declared, &actual);
+                    loop {
+                        match (param, field) {
+                            (Ty::VecList(p), Ty::VecList(a))
+                            | (Ty::Option(p), Ty::Option(a))
+                            | (Ty::Slice(p), Ty::Array(a, _) | Ty::VecList(a) | Ty::Slice(a)) => {
+                                (param, field) = (p.as_ref(), a.as_ref());
+                            }
+                            (Ty::View(p), a) | (Ty::MutView(p), a) => {
+                                param = p.as_ref();
+                                field = match a {
+                                    Ty::View(inner) | Ty::MutView(inner) => inner.as_ref(),
+                                    other => other,
+                                };
+                            }
+                            (Ty::Map(pk, p), Ty::Map(ak, a)) if pk == ak => {
+                                (param, field) = (p.as_ref(), a.as_ref());
+                            }
+                            _ => break,
+                        }
+                    }
+                    if let Ty::TypeParam(index, _) = param {
+                        let index = *index as usize;
+                        if let Some(generic) = hfn.generics.get(index) {
+                            if !self.reflected_bounds_ok(generic, field, a.value.span) {
+                                return Operand::Const(ConstValue::Unit);
+                            }
+                        }
+                        if let Some(slot) = callee_type_args.get_mut(index) {
+                            if matches!(slot, Ty::Infer(_) | Ty::ComptimeProj | Ty::Error) {
+                                *slot = field.clone();
+                            } else if slot != field && *slot != Ty::Error {
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!(
+                                        "reflected field has type `{}`, expected `{}`",
+                                        field.display(self.hir), slot.display(self.hir)
+                                    ))
+                                    .with_code("E0301")
+                                    .with_primary(a.value.span, "conflicting type argument"),
+                                );
+                                return Operand::Const(ConstValue::Unit);
+                            }
+                        }
+                    }
+                }
+            }
+            let expected_pty = fid
+                .and_then(|id| self.module.functions[id.index()].locals.get(i))
+                .map(|l| l.ty.clone());
+            if matches!(p.ty.as_ref().map(|t| &t.kind), Some(HirTypeKind::Fn { .. })) {
+                for stmt in pending_borrows.drain(..) {
+                    bc.emit(stmt);
+                }
+                if let Some((function, values)) = self.resolve_callback(bc, &a.value) {
+                    // Forwarding a callback temporarily lends its mutable captures.
+                    // The next invocation still needs the caller's original loans.
+                    let values = self.reborrow_callback_extras(bc, values, span);
+                    let captures = values.iter().map(|v| self.operand_ty(&bc.func, v)).collect();
+                    callbacks.push(callbacks::Callback { index: i, function, captures });
+                    let values = values.into_iter()
+                        .map(|value| self.freeze_call_operand(bc, value, span))
+                        .collect();
+                    evaluated[i] = Some((Type::Unit, values));
+                } else {
+                    // A runtime selection has a concrete signature but no single target.
+                    // Pass the function pointer as a normal parameter, snapshotting it
+                    // before later arguments can change the selection.
+                    let value = self.lower_expr(bc, &a.value);
+                    let ty = self.operand_ty(&bc.func, &value);
+                    if !matches!(ty, Type::Func(_)) {
+                        return self.unsupported_value(Self::mir_span(a.span), "expected a non-escaping function argument");
+                    }
+                    evaluated[i] = Some((ty, vec![self.freeze_call_operand(bc, value, span)]));
+                }
+                continue;
+            }
+            if !self.is_pure_deferred_call_arg(a, p.mode) {
+                for stmt in pending_borrows.drain(..) {
+                    bc.emit(stmt);
+                }
+            }
+            let (arg_ty, arg_op, slice_spec) = self.lower_call_operand(
+                bc,
+                &a.value,
+                p.mode,
+                expected_pty.as_ref(),
+                p.ty.as_ref(),
+                &mut window_views,
+                Some(&mut pending_borrows),
+                span,
+            );
+            needs_slice_spec |= slice_spec;
+            evaluated[i] = Some((arg_ty, vec![arg_op]));
+        }
+        // Activate deferred exclusive loans before defaults or the call itself.
+        for stmt in pending_borrows {
+            bc.emit(stmt);
+        }
+        // Defaults run after explicit source arguments in declaration order, with
+        // earlier evaluated parameters bound in a scoped environment.
+        let mut saved_locals: Vec<(HirLocalId, Option<LocalId>)> = Vec::new();
+        let mut saved_refs: Vec<(LocalId, Option<bool>)> = Vec::new();
+        let mut saved_callbacks = Vec::new();
+        for (i, p) in hfn.params.iter().enumerate() {
+            let need_binding = hfn.params[i + 1..].iter().any(|later| later.default.is_some());
+            let (slot_ty, slot_values) = if let Some((ty, values)) = evaluated[i].take() {
+                (Some(ty), values)
+            } else if let Some(ref def_expr) = p.default {
+                let expected_pty = fid
+                    .and_then(|id| self.module.functions[id.index()].locals.get(i))
+                    .map(|l| l.ty.clone());
+                let key = (hfn.def_id, i);
+                if self.active_defaults.contains(&key) {
+                    let src = SrcSpan::new(
+                        slime_diagnostics::FileId(def_expr.span.file.0),
+                        def_expr.span.start,
+                        def_expr.span.end,
+                    );
+                    self.diagnostics.push(
+                        Diagnostic::error("cyclic default argument expansion")
+                            .with_code("E0301")
+                            .with_primary(src, "default argument calls itself through an omitted parameter"),
+                    );
+                    return Operand::Const(ConstValue::Unit);
+                }
+                let outer_type_args = std::mem::replace(&mut self.type_args, callee_type_args.clone());
+                let mut def_windows = HashMap::new();
+                self.active_defaults.push(key);
+                let (def_ty, def_op, slice_spec) = self.lower_call_operand(
+                    bc,
+                    def_expr,
+                    p.mode,
+                    expected_pty.as_ref(),
+                    p.ty.as_ref(),
+                    &mut def_windows,
+                    None,
+                    span,
+                );
+                self.active_defaults.pop();
+                self.type_args = outer_type_args;
+                needs_slice_spec |= slice_spec;
+                (Some(def_ty), vec![def_op])
+            } else {
+                let expected = fid
+                    .and_then(|id| self.module.functions[id.index()].locals.get(i))
+                    .map(|local| local.ty.clone());
+                (expected, Vec::new())
+            };
+            if need_binding {
+                if let Some(cb) = callbacks.iter().find(|c| c.index == i) {
+                    let prev = bc.callbacks.insert(p.local, (cb.function, slot_values.clone()));
+                    saved_callbacks.push((p.local, prev));
+                } else if let Some(op) = slot_values.first() {
+                    let is_ref = slot_ty.as_ref().is_some_and(|t| matches!(t, Type::Ref { .. }));
+                    let ml = match op {
+                        Operand::Copy(pl) | Operand::Move(pl) if pl.is_plain_local() => pl.local,
+                        _ => {
+                            let ty = self.operand_ty(&bc.func, op);
+                            let tmp = bc.new_temp(ty, span);
+                            bc.emit(Statement::Assign {
+                                place: Place::local(tmp),
+                                rvalue: Rvalue::Use(op.clone()),
+                                span,
+                            });
+                            tmp
+                        }
+                    };
+                    let prev = bc.locals.insert(p.local, ml);
+                    saved_locals.push((p.local, prev));
+                    if is_ref {
+                        let prev_ref = bc.is_ref_param.insert(ml, true);
+                        saved_refs.push((ml, prev_ref));
+                    }
+                }
+            }
+            if let Some(ty) = slot_ty {
+                spec_param_tys.push(ty);
+            }
+            call_args.extend(slot_values);
+        }
+        for (ml, prev) in saved_refs.into_iter().rev() {
+            match prev {
+                Some(v) => { bc.is_ref_param.insert(ml, v); }
+                None => { bc.is_ref_param.remove(&ml); }
+            }
+        }
+        for (hl, prev) in saved_locals.into_iter().rev() {
+            match prev {
+                Some(v) => { bc.locals.insert(hl, v); }
+                None => { bc.locals.remove(&hl); }
+            }
+        }
+        for (hl, prev) in saved_callbacks.into_iter().rev() {
+            match prev {
+                Some(v) => { bc.callbacks.insert(hl, v); }
+                None => { bc.callbacks.remove(&hl); }
+            }
+        }
+        callbacks.sort_by_key(|cb| cb.index);
+        let clock = self.clock_for(bc, hfn);
+        if clock.is_some() && hfn.body.is_none() {
+            return self.unsupported_value(span, "cannot provide Clock.Fixed to a foreign function");
+        }
+        call_args.extend(clock.map(Operand::copy_local));
+        let target_fid = match fid {
+            Some(id) if (clock.is_none() && !needs_slice_spec) || hfn.body.is_none() => id,
+            Some(id) => {
+                let ret_ty = if !hfn.generics.is_empty() {
+                    self.check
+                        .expr_types
+                        .get(&call_hir_id)
+                        .map(|ty| self.lower_checked_ty(&slime_check::ty::subst_ty(ty, &self.type_args)))
+                        .unwrap_or_else(|| self.module.functions[id.index()].ret_ty.clone())
+                } else {
+                    self.module.functions[id.index()].ret_ty.clone()
+                };
+                self.monomorphize_fn(hfn, &spec_param_tys, ret_ty, &callbacks, callee_type_args, clock.is_some())
+            }
+            None => {
+                let ret_ty = self.check.expr_types.get(&call_hir_id)
+                    .map(|ty| self.lower_checked_ty(ty))
+                    .unwrap_or(Type::Unit);
+                self.monomorphize_fn(hfn, &spec_param_tys, ret_ty, &callbacks, callee_type_args, clock.is_some())
+            }
+        };
+        // An in-place rebuild cannot change other callers of a cached specialization.
+        if self.external_func_map.is_some() && fixed_clock::has_callback_params(&self.module.functions[target_fid.index()]) {
+            self.dynamic_clock = true;
+        }
+        self.emit_direct_call(bc, target_fid, call_args, span)
+    }
+
+    pub(crate) fn freeze_call_operand(&self, bc: &mut BodyCtx, value: Operand, span: MirSpan) -> Operand {
+        if matches!(value, Operand::Const(_) | Operand::FuncRef(_)) {
+            return value;
+        }
+        let ty = self.operand_ty(&bc.func, &value);
+        let temp = bc.new_temp(ty.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(temp), rvalue: Rvalue::Use(value), span,
+        });
+        if self.module.is_type_copy(&ty) {
+            Operand::Copy(Place::local(temp))
+        } else {
+            Operand::Move(Place::local(temp))
+        }
+    }
+}

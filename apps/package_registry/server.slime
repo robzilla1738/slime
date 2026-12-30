@@ -1,0 +1,523 @@
+//! Slime package registry snapshot server.
+//!
+//! Imports a verified static registry tree into Slime's own SQLite tables
+//! (`registry_files`, `log_entries`, `content_blobs`) and serves the immutable
+//! registry files, public log and content-addressed packages over HTTP.
+//! Every response is read from the tables, so the original registry directory
+//! can be removed after import and the server keeps installing offline.
+
+use std.http.{read_request_buffered, write_response_to_stream, HttpServerOptions, HttpServerResp}
+
+struct Config {
+    port: u32,
+    timeout_ns: u64,
+    db_path: String,
+    registry_dir: String,
+}
+
+struct Reply {
+    status: u32,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+const MAX_DL: u64 = 18446744073709551615u64
+const MAX_HEADERS: u32 = 32u32
+const MAX_HEADER_BYTES: u32 = 8192u32
+const MAX_BODY_BYTES: u32 = 65536u32
+const ACCEPT_IDLE_NS: u64 = 50000000u64
+
+fn str_to_bytes(s: str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.new()
+    let b = s.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        out.push(b[i])
+        i = i + 1usize
+    }
+    out
+}
+
+fn exec_sql(conn: DbConn, sql: str, dl: u64) -> bool uses { Db } {
+    match conn.prepare(sql) {
+        Ok(stmt) => {
+            let res = stmt.exec(dl)
+            let _ = stmt.finalize()
+            match res {
+                Ok(_) => true,
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+fn init_schema(conn: DbConn, dl: u64) -> bool uses { Db } {
+    let ok1 = exec_sql(
+        conn,
+        "CREATE TABLE IF NOT EXISTS registry_files(path TEXT PRIMARY KEY, body BLOB NOT NULL)",
+        dl,
+    )
+    let ok2 = if ok1 {
+        exec_sql(
+            conn,
+            "CREATE TABLE IF NOT EXISTS log_entries(seq INTEGER PRIMARY KEY, line TEXT NOT NULL)",
+            dl,
+        )
+    } else {
+        false
+    }
+    let ok3 = if ok2 {
+        exec_sql(
+            conn,
+            "CREATE TABLE IF NOT EXISTS content_blobs(path TEXT PRIMARY KEY, body BLOB NOT NULL)",
+            dl,
+        )
+    } else {
+        false
+    }
+    ok3
+}
+
+fn insert_file(conn: DbConn, path: str, body: [u8], dl: u64) -> bool uses { Db } {
+    match conn.prepare("INSERT OR REPLACE INTO registry_files (path, body) VALUES (?, ?)") {
+        Ok(stmt) => {
+            let mut ok = match stmt.bind_text(1i32, path) {
+                Ok(_) => true,
+                Err(_) => false,
+            }
+            if ok {
+                ok = match stmt.bind_blob(2i32, body) {
+                    Ok(_) => true,
+                    Err(_) => false,
+                }
+            }
+            if ok {
+                ok = match stmt.exec(dl) {
+                    Ok(_) => true,
+                    Err(_) => false,
+                }
+            }
+            let _ = stmt.finalize()
+            ok
+        }
+        Err(_) => false,
+    }
+}
+
+fn insert_content(conn: DbConn, path: str, body: [u8], dl: u64) -> bool uses { Db } {
+    match conn.prepare("INSERT OR REPLACE INTO content_blobs (path, body) VALUES (?, ?)") {
+        Ok(stmt) => {
+            let mut ok = match stmt.bind_text(1i32, path) {
+                Ok(_) => true,
+                Err(_) => false,
+            }
+            if ok {
+                ok = match stmt.bind_blob(2i32, body) {
+                    Ok(_) => true,
+                    Err(_) => false,
+                }
+            }
+            if ok {
+                ok = match stmt.exec(dl) {
+                    Ok(_) => true,
+                    Err(_) => false,
+                }
+            }
+            let _ = stmt.finalize()
+            ok
+        }
+        Err(_) => false,
+    }
+}
+
+fn insert_log_line(conn: DbConn, seq: u64, line: str, dl: u64) -> bool uses { Db } {
+    match conn.prepare("INSERT OR REPLACE INTO log_entries (seq, line) VALUES (?, ?)") {
+        Ok(stmt) => {
+            let mut ok = match stmt.bind_i64(1i32, seq.to_i64()) {
+                Ok(_) => true,
+                Err(_) => false,
+            }
+            if ok {
+                ok = match stmt.bind_text(2i32, line) {
+                    Ok(_) => true,
+                    Err(_) => false,
+                }
+            }
+            if ok {
+                ok = match stmt.exec(dl) {
+                    Ok(_) => true,
+                    Err(_) => false,
+                }
+            }
+            let _ = stmt.finalize()
+            ok
+        }
+        Err(_) => false,
+    }
+}
+
+fn import_file(conn: DbConn, rel: str, body: [u8], dl: u64) -> bool uses { Db } {
+    let mut ok = insert_file(conn, rel, body, dl)
+    if rel == "log/entries.jsonl" {
+        match str.from_utf8(body) {
+            Ok(text) => {
+                let mut seq = 1u64
+                for line in text.as_str().lines() {
+                    if line.len() > 0usize {
+                        ok = insert_log_line(conn, seq, line, dl) && ok
+                        seq = seq + 1u64
+                    }
+                }
+            }
+            Err(_) => { ok = false }
+        }
+    }
+    if rel.strip_prefix("content/sha256/") != None {
+        ok = insert_content(conn, rel, body, dl) && ok
+    }
+    ok
+}
+
+fn join_path(base: str, name: str) -> String {
+    let mut s = String.new()
+    s.push_str(base)
+    if base.len() > 0usize && base != "." {
+        s.push_str("/")
+    }
+    s.push_str(name)
+    s
+}
+
+fn join_rel(base: str, name: str) -> String {
+    let mut s = String.new()
+    if base.len() > 0usize {
+        s.push_str(base)
+        s.push_str("/")
+    }
+    s.push_str(name)
+    s
+}
+
+fn import_dir(conn: DbConn, root: str, rel: String, dl: u64) -> bool uses { Db, Fs } {
+    let path = if rel.len() == 0usize {
+        String.from(root)
+    } else {
+        join_path(root, rel.as_str())
+    }
+    let entries = match Fs.read_dir(path.as_str()) {
+        Ok(items) => items,
+        Err(_) => { return false }
+    }
+    let mut ok = true
+    for entry in entries {
+        let name = entry.as_str()
+        let child_rel = join_rel(rel.as_str(), name)
+        let child_path = join_path(path.as_str(), name)
+        match Fs.read_dir(child_path.as_str()) {
+            Ok(_) => {
+                let sub = import_dir(conn, root, child_rel, dl)
+                ok = ok && sub
+            }
+            Err(_) => {
+                match Fs.read_bytes(child_path.as_str()) {
+                    Ok(bytes) => {
+                        let one = import_file(conn, child_rel.as_str(), bytes.as_slice(), dl)
+                        ok = ok && one
+                    }
+                    Err(_) => { ok = false }
+                }
+            }
+        }
+    }
+    ok
+}
+
+fn import_registry(conn: DbConn, registry_dir: str, dl: u64) -> bool uses { Db, Fs } {
+    if registry_dir.len() == 0usize {
+        return true
+    }
+    match Fs.exists(registry_dir) {
+        Ok(false) => { return false },
+        Err(_) => { return false },
+        Ok(true) => {}
+    }
+    let cleared = exec_sql(conn, "DELETE FROM registry_files", dl)
+        && exec_sql(conn, "DELETE FROM log_entries", dl)
+        && exec_sql(conn, "DELETE FROM content_blobs", dl)
+    if !cleared {
+        return false
+    }
+    let empty = String.new()
+    import_dir(conn, registry_dir, empty, dl)
+}
+
+fn query_file(conn: DbConn, table: str, path: str, dl: u64) -> Option<Vec<u8>> uses { Db } {
+    let sql = if table == "content" {
+        "SELECT body FROM content_blobs WHERE path = ?"
+    } else {
+        "SELECT body FROM registry_files WHERE path = ?"
+    }
+    match conn.prepare(sql) {
+        Ok(stmt) => {
+            let mut found: Option<Vec<u8>> = None
+            let bound = match stmt.bind_text(1i32, path) {
+                Ok(_) => true,
+                Err(_) => false,
+            }
+            if bound {
+                match stmt.query(dl) {
+                    Ok(rows) => {
+                        if rows.row_count() == 1u32 {
+                            match rows.cell_bytes(0u32, 0u32) {
+                                Ok(bytes) => { found = Some(bytes) },
+                                Err(_) => {}
+                            }
+                        }
+                        let _ = rows.free()
+                    }
+                    Err(_) => {}
+                }
+            }
+            let _ = stmt.finalize()
+            found
+        }
+        Err(_) => None,
+    }
+}
+
+fn query_log(conn: DbConn, dl: u64) -> Vec<u8> uses { Db } {
+    let mut out: Vec<u8> = Vec.new()
+    match conn.prepare("SELECT line FROM log_entries ORDER BY seq") {
+        Ok(stmt) => {
+            match stmt.query(dl) {
+                Ok(rows) => {
+                    let count = rows.row_count()
+                    let mut r = 0u32
+                    while r < count {
+                        match rows.cell_bytes(r, 0u32) {
+                            Ok(bytes) => {
+                                let mut i = 0usize
+                                while i < bytes.len() {
+                                    out.push(bytes[i])
+                                    i = i + 1usize
+                                }
+                                out.push(10u8)
+                            }
+                            Err(_) => {}
+                        }
+                        r = r + 1u32
+                    }
+                    let _ = rows.free()
+                }
+                Err(_) => {}
+            }
+            let _ = stmt.finalize()
+        }
+        Err(_) => {}
+    }
+    out
+}
+
+fn reply_error(status: u32) -> Reply {
+    Reply { status, content_type: String.from("application/json"), body: str_to_bytes("{\"error\":\"not found\"}") }
+}
+
+fn route(conn: DbConn, method: str, raw_path: str, dl: u64) -> Reply uses { Db } {
+    if method != "GET" {
+        return reply_error(405u32)
+    }
+    if raw_path == "/healthz" {
+        return Reply { status: 200u32, content_type: String.from("application/json"), body: str_to_bytes("{\"ok\":true}") }
+    }
+    let mut path = String.new()
+    let stripped = raw_path.strip_prefix("/")
+    match stripped {
+        Some(rest) => { path.push_str(rest) },
+        None => { path.push_str(raw_path) }
+    }
+    if path.as_str() == "log/entries.jsonl" {
+        return Reply { status: 200u32, content_type: String.from("text/plain"), body: query_log(conn, dl) }
+    }
+    let is_content = path.as_str().strip_prefix("content/") != None
+    let found = if is_content {
+        query_file(conn, "content", path.as_str(), dl)
+    } else {
+        query_file(conn, "registry_files", path.as_str(), dl)
+    }
+    match found {
+        Some(body) => {
+            let mut ctype = String.from("application/octet-stream")
+            if path.as_str().strip_suffix(".json") != None {
+                ctype = String.from("application/json")
+            } else if path.as_str().strip_suffix(".jsonl") != None {
+                ctype = String.from("text/plain")
+            }
+            Reply { status: 200u32, content_type: ctype, body }
+        }
+        None => reply_error(404u32),
+    }
+}
+
+fn handle_connection(conn: DbConn, take s: TcpStream, cfg: Config, dl: u64) uses { Db, Net, Http, Clock } {
+    let mut stream = s
+    let timeout_ms = cfg.timeout_ns / 1000000u64
+    let opts = HttpServerOptions {
+        max_connections: 1u32,
+        read_timeout_ms: timeout_ms,
+        write_timeout_ms: 1000u64,
+        idle_timeout_ms: timeout_ms,
+        max_headers: MAX_HEADERS,
+        max_header_bytes: MAX_HEADER_BYTES,
+        max_body_bytes: MAX_BODY_BYTES,
+        timeout_status: 504u32,
+        keep_alive: false,
+    }
+    let mut buf: Vec<u8> = Vec.new()
+    match read_request_buffered(mut stream, mut buf, opts, true) {
+        Ok(pair) => {
+            let (maybe_req, _rem) = pair
+            match maybe_req {
+                Some(req) => {
+                    let reply = route(conn, req.method.as_str(), req.path.as_str(), dl)
+                    let resp = HttpServerResp {
+                        status: reply.status,
+                        content_type: reply.content_type,
+                        extra_headers: String.new(),
+                        body: reply.body,
+                    }
+                    let _ = write_response_to_stream(mut stream, resp, false, 1000u64)
+                    let _ = stream.shutdown_write()
+                }
+                None => {}
+            }
+        }
+        Err(_) => {}
+    }
+    let _ = stream.close()
+}
+
+fn parse_u32_str(s: str) -> Option<u32> {
+    let b = s.as_bytes()
+    if b.len() == 0usize {
+        return None
+    }
+    let mut acc: u64 = 0u64
+    let mut i = 0usize
+    while i < b.len() {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 {
+            return None
+        }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+        if acc > 4294967295u64 {
+            return None
+        }
+        i = i + 1usize
+    }
+    Some(acc.to_u32())
+}
+
+fn parse_cli() -> (Config, bool) uses { Process } {
+    let argc = Process.arg_count()
+    let mut cfg = Config {
+        port: 0u32,
+        timeout_ns: 3000000000u64,
+        db_path: String.new(),
+        registry_dir: String.new(),
+    }
+    let mut bad = false
+    let mut i = 1u32
+    while i < argc {
+        let flag = Process.arg(i)
+        if flag == "--db" && i + 1u32 < argc {
+            cfg.db_path = Process.arg(i + 1u32)
+            i = i + 2u32
+        } else if flag == "--registry" && i + 1u32 < argc {
+            cfg.registry_dir = Process.arg(i + 1u32)
+            i = i + 2u32
+        } else if flag == "--port" && i + 1u32 < argc {
+            match parse_u32_str(Process.arg(i + 1u32).as_str()) {
+                Some(p) if p <= 65535u32 => { cfg.port = p }
+                _ => { bad = true }
+            }
+            i = i + 2u32
+        } else if flag == "--timeout" && i + 1u32 < argc {
+            match parse_u32_str(Process.arg(i + 1u32).as_str()) {
+                Some(secs) => { cfg.timeout_ns = secs.to_u64() * 1000000000u64 }
+                None => { bad = true }
+            }
+            i = i + 2u32
+        } else {
+            bad = true
+            i = i + 1u32
+        }
+    }
+    if cfg.db_path.len() == 0usize {
+        bad = true
+    }
+    (cfg, bad)
+}
+
+fn serve() -> i32 uses { Process, Console, Clock, Net, Http, Db, Fs } {
+    Process.install_shutdown_signals()
+    let (cfg, bad) = parse_cli()
+    if bad {
+        Console.eprintln("usage: package_registry --db <path> [--registry <dir>] [--port <u16>] [--timeout <secs>]")
+        return 2i32
+    }
+    let conn = match Db.open(cfg.db_path.as_str(), MAX_DL) {
+        Ok(c) => c,
+        Err(_) => { return 10i32 }
+    }
+    if !init_schema(conn, MAX_DL) {
+        let _ = conn.close()
+        return 11i32
+    }
+    if !import_registry(conn, cfg.registry_dir.as_str(), MAX_DL) {
+        let _ = conn.close()
+        return 12i32
+    }
+    let listener = match Net.tcp_listen(SockAddr.loopback(cfg.port)) {
+        Ok(l) => l,
+        Err(_) => {
+            let _ = conn.close()
+            return 13i32
+        }
+    }
+    let local = match listener.local_addr() {
+        Ok(addr) => addr,
+        Err(_) => {
+            let _ = listener.close()
+            let _ = conn.close()
+            return 14i32
+        }
+    }
+    println(local.port())
+    let mut running = true
+    while running && !Process.shutdown_requested() {
+        match listener.accept(Clock.deadline_after_ns(ACCEPT_IDLE_NS)) {
+            Ok(pair) => {
+                let (stream, _peer) = pair
+                let dl = Clock.deadline_after_ns(cfg.timeout_ns)
+                handle_connection(conn, take stream, cfg, dl)
+            }
+            Err(e) => {
+                if e != IoError.TimedOut {
+                    running = false
+                }
+            }
+        }
+    }
+    let _ = listener.close()
+    let _ = conn.close()
+    0i32
+}
+
+pub fn main() -> i32 uses { Process, Console, Clock, Net, Http, Db, Fs } {
+    let status = serve()
+    if status != 0i32 {
+        Process.exit(status)
+    }
+    status
+}

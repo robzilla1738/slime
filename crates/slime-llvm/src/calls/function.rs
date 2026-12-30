@@ -1,0 +1,338 @@
+use super::super::*;
+
+pub(crate) fn is_small_inline_hint(f: &Function) -> bool {
+    let mut stmts = 0usize;
+    for b in &f.blocks {
+        stmts += b.stmts.len();
+        if matches!(b.terminator, Terminator::Call { .. }) {
+            return false;
+        }
+    }
+    f.blocks.len() <= 20 && stmts <= 80
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_function(
+    out: &mut String,
+    m: &Module,
+    f: &Function,
+    options: &CodegenOptions,
+    tbaa: &crate::tbaa::Tbaa,
+    slice_checks: &mut std::collections::BTreeSet<(u32, u32)>,
+    pending_retain_fns: &mut Vec<String>,
+    sroa_enum_rets: &std::collections::HashMap<slime_mir::FuncId, (slime_mir::EnumId, u32)>,
+    layouts: &SoaLayouts,
+    force_inline: bool,
+    mut debug: Option<&mut DebugInfo<'_>>,
+    func_table_id: u32,
+    trap_table: &mut TrapTable,
+    sources: Option<&slime_diagnostics::SourceMap>,
+    trap_sources: Option<&slime_diagnostics::SourceMap>,
+    trap_msgs: Option<&mut TrapMsgs>,
+    worker: Option<&task_failure::Workers>,
+    all_workers: &task_failure::Workers,
+    fault_inject: bool,
+    record_files: Option<&slime_diagnostics::SourceMap>,
+) -> Result<(), CodegenError> {
+    let ret_lty = llvm_type(m, &f.ret_ty);
+    let ret_hdr = match sroa_enum_rets.get(&f.id) {
+        Some(&(_, words)) => sroa_enum_ret_ty(words),
+        None if ret_lty == "{}" => "void",
+        None => &ret_lty,
+    };
+    let mut params = abi::signature(m, f, options);
+
+    if let Some(eid) = f.extern_c {
+        let ext = &m.extern_fns[eid.index()];
+        if ext.symbol == f.name {
+            return Ok(());
+        }
+        let ext_ret = llvm_type(m, &ext.ret);
+        let ext_ret = if ext_ret == "{}" { "void" } else { &ext_ret };
+        let call_args: Vec<String> = f
+            .param_locals()
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !matches!(l.ty, Type::Unit))
+            .map(|(i, l)| format!("{} %p{i}", llvm_type(m, &l.ty)))
+            .collect();
+        let _ = writeln!(
+            out,
+            "define internal {ret_hdr} @{}({}) nounwind #0 {{",
+            f.name,
+            params.join(", ")
+        );
+        if ext_ret == "void" {
+            let _ = writeln!(out, "  call void @{}({})", ext.symbol, call_args.join(", "));
+            let _ = writeln!(out, "  ret void");
+        } else {
+            let _ = writeln!(
+                out,
+                "  %rv = call {ext_ret} @{}({})",
+                ext.symbol,
+                call_args.join(", ")
+            );
+            let _ = writeln!(out, "  ret {ext_ret} %rv");
+        }
+        let _ = writeln!(out, "}}\n");
+        return Ok(());
+    }
+    let worker_name;
+    let name = if worker.is_some() {
+        params.push("ptr %worker_failed".to_owned());
+        worker_name = format!("__slime.worker.{}", f.id.0);
+        &worker_name
+    } else {
+        &f.name
+    };
+    if let Some(intr) = &f.intrinsic {
+        let _ = writeln!(out, "define internal {ret_hdr} @{name}({}) nounwind #0 {{", params.join(", "));
+        let workers = IntrinsicWorkers { current: worker, all: all_workers };
+        emit_intrinsic_function(out, m, f, options, intr, ret_hdr, workers);
+        return Ok(());
+    }
+
+    let is_exported = f.is_pub
+        || f.name == "main"
+        || m.entry_points.contains(&f.id)
+        || options.wasm_exports.contains(&f.name);
+    let linkage = if !is_exported || worker.is_some() {
+        "internal "
+    } else {
+        ""
+    };
+    let annotation = match &mut debug {
+        Some(info) => info.begin_function(f)?,
+        None => String::new(),
+    };
+    let inline_attr = if force_inline {
+        " alwaysinline"
+    } else if f.name.starts_with("__slime.float_fmt.") {
+        // One shared formatter body; keep it out of caller loops and call sites.
+        " noinline"
+    } else if !is_exported
+        && debug.is_none()
+        && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3)
+        && is_small_inline_hint(f)
+    {
+        " inlinehint"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "define {}{} @{}({}) nounwind{inline_attr} #0{annotation} {{",
+        linkage,
+        ret_hdr,
+        name,
+        params.join(", ")
+    );
+    let _ = writeln!(out, "entry_allocas:");
+    let folded = if debug.is_none()
+        && options.trap_mode != TrapMode::TrapSite
+        && options.opt_level == OptLevel::O3
+        && is_aarch64_native(options)
+    {
+        wrapping_fold::rewrite(f)
+    } else {
+        None
+    };
+    let f = folded.as_ref().unwrap_or(f);
+    let cleanup = worker.map(|w| w.cleanup(m, f));
+    let mut em = FnEmitter::new(
+        m,
+        f,
+        options,
+        tbaa,
+        slice_checks,
+        pending_retain_fns,
+        sroa_enum_rets,
+        layouts,
+        trap_table,
+        sources,
+        trap_sources,
+        trap_msgs,
+    );
+    em.worker = cleanup.as_ref();
+    em.fault_inject = fault_inject;
+    em.record_files = record_files;
+    let loop_plans = if worker.is_none() && debug.is_none() && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3) {
+        em.slice_dom.loop_plans.clone()
+    } else {
+        Vec::new()
+    };
+    for plan in &loop_plans {
+        em.preheader_redirects.insert((plan.preheader, plan.header));
+        em.cloned_loop_blocks.extend(plan.blocks.iter().copied());
+    }
+    for l in &f.locals {
+        let lty = storage_type(m, &l.ty, em.view_widths[l.id.index()]);
+        if lty != "{}" {
+            let _ = writeln!(em.out, "  %l{} = alloca {}", l.id.0, lty);
+        }
+    }
+    if let Some(info) = &mut debug { info.declare_locals(f, &mut em.out); }
+    let mut params = abi::Parameters::new(m, options, &f.ret_ty);
+    for (i, local) in f.param_locals().iter().enumerate() {
+        let lty = llvm_type(m, &local.ty);
+        let stack_slice = params.stack_slice(m, &local.ty);
+        if lty != "{}" {
+            if stack_slice && native_slice_ref(&local.ty, options.target) {
+                let _ = writeln!(em.out, "  store ptr %p{i}, ptr %l{i}");
+            } else if stack_slice {
+                let _ = writeln!(em.out, "  %slice{i} = load %slime.Slice, ptr %p{i}");
+                let _ = writeln!(em.out, "  store %slime.Slice %slice{i}, ptr %l{i}");
+            } else if native_slice_ref(&local.ty, options.target) {
+                let descriptor = view::header(m, &local.ty);
+                let _ = writeln!(em.out, "  %slice{i} = alloca {descriptor}");
+                let _ = writeln!(em.out, "  store {descriptor} %p{i}, ptr %slice{i}");
+                let _ = writeln!(em.out, "  store ptr %slice{i}, ptr %l{i}");
+            } else if abi::indirect(m, &local.ty, options).is_some() {
+                if is_large_copy_type(m, &local.ty, options.target)
+                    && em.place_width(&Place::local(local.id)).is_none()
+                {
+                    em.emit_copy_type(&format!("%l{i}"), &format!("%p{i}"), &local.ty, None, false);
+                } else {
+                    let loaded = em.next_tmp();
+                    let _ = writeln!(em.out, "  {} = load {}, ptr %p{}", loaded, lty, i);
+                    em.store_place(&Place::local(local.id), &format!("%l{i}"), &local.ty, &loaded);
+                }
+            } else {
+                em.store_place(&Place::local(local.id), &format!("%l{i}"), &local.ty, &format!("%p{i}"));
+            }
+        }
+    }
+    if options.trap_mode == TrapMode::TrapSite {
+        em.saved_depth = Some("%__slime_saved_depth".to_string());
+        let _ = writeln!(em.out, "  %__slime_saved_depth = call i32 @__slime_frame_push(i32 {func_table_id})");
+        let _ = writeln!(em.out, "  %__slime_depth_ok = icmp ult i32 %__slime_saved_depth, 512");
+        let _ = writeln!(
+            em.out,
+            "  br i1 %__slime_depth_ok, label %__slime_entry_ok, label %__slime_depth_bad{}",
+            tbaa.cold_trap_false()
+        );
+        let _ = writeln!(em.out, "__slime_depth_bad:");
+        let _ = writeln!(em.out, "  %__slime_depth_64 = zext i32 %__slime_saved_depth to i64");
+        em.cur_span = f.span;
+        em.emit_trap_ops(
+            TrapCode::OutOfMemory,
+            TrapOperandKind::CallDepth,
+            "%__slime_depth_64",
+            "512",
+            "",
+            &f.name,
+        );
+        let _ = writeln!(em.out, "__slime_entry_ok:");
+    }
+    let _ = writeln!(em.out, "  br label %bb{}", f.entry_block.0);
+
+    let mut outlined_plans = Vec::with_capacity(loop_plans.len());
+    let mut outlined_blocks = std::collections::HashSet::new();
+    for plan in &loop_plans {
+        let info = em.try_outline_slow_loop(plan)?;
+        if info.is_some() {
+            outlined_blocks.extend(plan.blocks.iter().copied());
+        }
+        outlined_plans.push(info);
+    }
+    for block in &f.blocks {
+        if outlined_blocks.contains(&block.id.0) {
+            continue;
+        }
+        em.cur_block = Some(block.id.0);
+        let _ = writeln!(em.out, "bb{}:", block.id.0);
+        for (si, stmt) in block.stmts.iter().enumerate() {
+            em.cur_stmt = si;
+            em.cur_span = stmt.span();
+            let start = em.out.len();
+            em.emit_stmt(stmt)?;
+            if let Some(info) = &mut debug { info.annotate(&mut em.out, start, stmt.span()); }
+        }
+        em.cur_span = block.terminator.span();
+        let start = em.out.len();
+        em.emit_term(&block.terminator)?;
+        if !em.borrow_writes.is_empty() || !em.direct_writes.is_empty() {
+            return Err(CodegenError::new("foreign element borrow must end at a call"));
+        }
+        if let Some(info) = &mut debug { info.annotate(&mut em.out, start, block.terminator.span()); }
+    }
+    for (plan, outlined) in loop_plans.iter().zip(outlined_plans.iter()) {
+        em.emit_loop_guard_and_clone(plan, outlined.as_ref())?;
+    }
+    let inv_trampolines = std::mem::take(&mut em.inv_len_trampolines);
+    for ((_src, ebb), (lbl, pairs)) in inv_trampolines {
+        let _ = writeln!(em.out, "{lbl}:");
+        for (idx_local, slice_local) in pairs {
+            let idx_ty = llvm_type(em.m, &em.f.locals[idx_local.index()].ty);
+            let idx_v = em.load_local(idx_local);
+            let (sptr, sty) = em.emit_place_ptr(&Place::local(slice_local))?;
+            let actual_ptr = match sty {
+                Type::Ref { .. } => {
+                    let p = em.next_tmp();
+                    let _ = writeln!(em.out, "  {p} = load ptr, ptr {sptr}");
+                    p
+                }
+                _ => sptr,
+            };
+            let len_p = em.next_tmp();
+            let _ = writeln!(em.out, "  {len_p} = getelementptr %slime.Slice, ptr {actual_ptr}, i32 0, i32 1");
+            let len_v = match em.opts.target {
+                Target::Native => {
+                    let l64 = em.next_tmp();
+                    let _ = writeln!(em.out, "  {l64} = load i64, ptr {len_p}");
+                    if idx_ty == "i32" {
+                        let l32 = em.next_tmp();
+                        let _ = writeln!(em.out, "  {l32} = trunc i64 {l64} to i32");
+                        l32
+                    } else {
+                        l64
+                    }
+                }
+                Target::Wasm32 => {
+                    let l32 = em.next_tmp();
+                    let _ = writeln!(em.out, "  {l32} = load i32, ptr {len_p}");
+                    if idx_ty == "i64" {
+                        let l64 = em.next_tmp();
+                        let _ = writeln!(em.out, "  {l64} = zext i32 {l32} to i64");
+                        l64
+                    } else {
+                        l32
+                    }
+                }
+            };
+            let cmp = em.next_tmp();
+            let _ = writeln!(em.out, "  {cmp} = icmp ule {idx_ty} {idx_v}, {len_v}");
+            let _ = writeln!(em.out, "  call void @llvm.assume(i1 {cmp})");
+        }
+        let _ = writeln!(em.out, "  br label %bb{ebb}");
+    }
+    let inv_enter_trampolines = std::mem::take(&mut em.inv_len_enter_trampolines);
+    for ((_src, then_bb), (lbl, p_oks)) in inv_enter_trampolines {
+        let _ = writeln!(em.out, "{lbl}:");
+        for p_ok in p_oks {
+            let _ = writeln!(em.out, "  call void @llvm.assume(i1 {p_ok})");
+        }
+        let _ = writeln!(em.out, "  br label %bb{then_bb}");
+    }
+
+    out.push_str(&em.scratch);
+    out.push_str(&em.out);
+    let _ = writeln!(out, "}}");
+    for (bytes, id) in em.literals {
+        let n = bytes.len().max(1);
+        let (ty, align) = if options.target == Target::Native { ("i8", 1) } else { ("i32", 4) };
+        let suffix = if worker.is_some() { ".worker" } else { "" };
+        let _ = write!(out, "@.slime.str.{}.{id}{suffix} = private unnamed_addr constant [{n} x {ty}] [", f.id.0);
+        if bytes.is_empty() { let _ = write!(out, "{ty} 0"); }
+        for (i, byte) in bytes.iter().enumerate() {
+            if i > 0 { out.push_str(", "); }
+            let _ = write!(out, "{ty} {byte}");
+        }
+        let _ = writeln!(out, "], align {align}");
+    }
+    let _ = writeln!(out);
+    Ok(())
+}
+
+// Worker-specialized calls use the active scope. Parallel reductions must
+// also know which callbacks may enter a worker from an ordinary caller.

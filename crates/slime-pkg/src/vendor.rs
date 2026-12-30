@@ -3,7 +3,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::{hash::collect_slime_files, hash_package_dir, DepSource, Manifest};
+use crate::ed25519::verify_package_signature;
+use crate::lockfile::{verify_lockfile_for_target, LockedPackage, Lockfile};
+use crate::manifest::TargetKind;
+use crate::{hash::collect_slime_files, hash_package_dir, resolve_package_graph, DepSource, Manifest};
 
 /// Copy the manifest and its hashed sources into a client's versioned cache.
 /// Reject path dependencies because relocating them changes what they resolve to.
@@ -46,8 +49,12 @@ pub(crate) fn install_package_to(
         .package
         .as_ref()
         .ok_or("expected a package, not a workspace")?;
+    let store_dir = content_store_for_destination(destination, digest);
     if destination.try_exists().map_err(|e| e.to_string())? {
         if hash_package_dir(destination)? == digest {
+            if let Some(store) = &store_dir {
+                ensure_content_store(destination, store, digest)?;
+            }
             return Ok(());
         }
         return Err(format!(
@@ -92,6 +99,9 @@ pub(crate) fn install_package_to(
         {
             return Err("package changed while staging. Retry from a stable source tree".into());
         }
+        if let Some(store) = &store_dir {
+            ensure_content_store(&stage, store, digest)?;
+        }
         fs::rename(&stage, destination).map_err(|e| format!("cannot publish cache entry: {e}"))
     };
     if let Err(error) = install() {
@@ -99,4 +109,191 @@ pub(crate) fn install_package_to(
         return Err(error);
     }
     Ok(())
+}
+
+
+fn content_store_for_destination(destination: &Path, digest: &str) -> Option<PathBuf> {
+    destination.ancestors().find_map(|ancestor| {
+        if ancestor.file_name().and_then(|name| name.to_str()) == Some(".slime") {
+            Some(ancestor.join("store/sha256").join(digest))
+        } else {
+            None
+        }
+    })
+}
+
+fn ensure_content_store(source: &Path, store: &Path, digest: &str) -> Result<(), String> {
+    if store.is_dir() {
+        let existing = hash_package_dir(store)?;
+        if existing == digest {
+            return Ok(());
+        }
+        return Err(format!(
+            "content store entry `{}` has different bytes (`{existing}` != `{digest}`)",
+            store.display()
+        ));
+    }
+    let Some(parent) = store.parent() else {
+        return Err(format!("invalid content store path `{}`", store.display()));
+    };
+    fs::create_dir_all(parent).map_err(|e| format!("cannot create content store: {e}"))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stage = parent.join(format!(".store-{}-{nonce}", std::process::id()));
+    let result = (|| -> Result<(), String> {
+        fs::create_dir(&stage).map_err(|e| format!("cannot stage content store: {e}"))?;
+        let mut files = vec!["slime.toml".to_owned()];
+        collect_slime_files(source, source, &mut files)?;
+        for path in files {
+            let to = stage.join(&path);
+            if let Some(dir) = to.parent() {
+                fs::create_dir_all(dir).map_err(|e| format!("cannot stage {path}: {e}"))?;
+            }
+            fs::copy(source.join(&path), to).map_err(|e| format!("cannot copy {path}: {e}"))?;
+        }
+        if hash_package_dir(&stage)? != digest {
+            return Err("package changed while writing the content-addressed store".into());
+        }
+        fs::rename(&stage, store).map_err(|e| format!("cannot publish content store entry: {e}"))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    result
+}
+
+/// Creates a self-contained offline mirror of a resolved, locked vendor tree:
+/// verifies `slime.lock` (when present), writes every package into a
+/// content-addressed store and preserves vendored selector paths.
+pub fn create_offline_mirror(
+    root_dir: &Path,
+    target: TargetKind,
+    mirror: &Path,
+) -> Result<usize, String> {
+    let canonical_root = fs::canonicalize(root_dir)
+        .map_err(|e| format!("cannot resolve {}: {e}", root_dir.display()))?;
+    let graph = resolve_package_graph(&canonical_root, target)
+        .map_err(|diags| diags.into_iter().map(|d| d.message).collect::<Vec<_>>().join("; "))?;
+    let actual = graph.to_lockfile();
+    let lock_path = canonical_root.join("slime.lock");
+    let lock = if lock_path.is_file() {
+        let expected = Lockfile::load(&lock_path)?;
+        if let Err(errs) = verify_lockfile_for_target(&actual, &expected, target) {
+            return Err(errs.join("; "));
+        }
+        expected
+    } else {
+        actual
+    };
+    let vendor_root = canonical_root.join(".slime/vendor");
+    if mirror.exists() {
+        fs::remove_dir_all(mirror)
+            .map_err(|e| format!("cannot replace mirror {}: {e}", mirror.display()))?;
+    }
+    fs::create_dir_all(mirror.join(".slime/vendor"))
+        .map_err(|e| format!("cannot create mirror: {e}"))?;
+    let mut count = 0usize;
+    for pkg in graph.packages.values() {
+        let store = mirror.join(".slime/store/sha256").join(&pkg.sha256);
+        copy_package_tree(&pkg.root, &store)?;
+        if hash_package_dir(&store)? != pkg.sha256 {
+            return Err(format!("mirror content hash mismatch for `{}`", pkg.name));
+        }
+        if let Ok(relative) = pkg.root.strip_prefix(&vendor_root) {
+            let destination = mirror.join(".slime/vendor").join(relative);
+            copy_package_tree(&pkg.root, &destination)?;
+        }
+        count += 1;
+    }
+    fs::write(mirror.join("slime.lock"), lock.to_toml())
+        .map_err(|e| format!("cannot write mirror lockfile: {e}"))?;
+    Ok(count)
+}
+
+fn copy_package_tree(source: &Path, destination: &Path) -> Result<(), String> {
+    let mut files = vec!["slime.toml".to_owned()];
+    collect_slime_files(source, source, &mut files)?;
+    if destination.exists() {
+        let existing = hash_package_dir(destination)?;
+        let expected = hash_package_dir(source)?;
+        if existing == expected {
+            return Ok(());
+        }
+        return Err(format!(
+            "mirror already contains different sources at `{}`",
+            destination.display()
+        ));
+    }
+    let parent = destination
+        .parent()
+        .ok_or_else(|| format!("invalid mirror destination `{}`", destination.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("cannot create mirror directory: {e}"))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stage = parent.join(format!(".mirror-{}-{nonce}", std::process::id()));
+    let result = (|| -> Result<(), String> {
+        fs::create_dir(&stage).map_err(|e| format!("cannot stage mirror entry: {e}"))?;
+        for path in files {
+            let to = stage.join(&path);
+            if let Some(dir) = to.parent() {
+                fs::create_dir_all(dir).map_err(|e| format!("cannot stage {path}: {e}"))?;
+            }
+            fs::copy(source.join(&path), to).map_err(|e| format!("cannot copy {path}: {e}"))?;
+        }
+        if hash_package_dir(&stage)? != hash_package_dir(source)? {
+            return Err("package changed while creating the offline mirror".into());
+        }
+        fs::rename(&stage, destination).map_err(|e| format!("cannot publish mirror entry: {e}"))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    result
+}
+
+/// Rehydrates a missing vendored registry package from the local
+/// content-addressed store while the registry itself is unreachable.
+pub(crate) fn restore_package_from_store(client: &Path, pin: &LockedPackage) -> Result<PathBuf, String> {
+    let (Some(pk), Some(sig)) = (&pin.ed25519_pubkey, &pin.ed25519_sig) else {
+        return Err(format!(
+            "missing signed lock entry for `{}`; cannot restore offline",
+            pin.name
+        ));
+    };
+    verify_package_signature(pk, &pin.name, &pin.version, &pin.sha256, sig)?;
+    let store = client.join(".slime/store/sha256").join(&pin.sha256);
+    if !store.is_dir() {
+        return Err(format!(
+            "package `{}` is missing from both registry and content store",
+            pin.name
+        ));
+    }
+    let digest = hash_package_dir(&store)?;
+    if digest != pin.sha256 {
+        return Err(format!(
+            "content store entry for `{}` changed: lock expects `{}`, got `{digest}`",
+            pin.name, pin.sha256
+        ));
+    }
+    let manifest = Manifest::load(&store.join("slime.toml"))?;
+    let meta = manifest
+        .package
+        .as_ref()
+        .ok_or("stored package missing `[package]` section")?;
+    if meta.name != pin.name || meta.version.to_string() != pin.version {
+        return Err(format!(
+            "content store metadata mismatch for `{}@{}`",
+            pin.name, pin.version
+        ));
+    }
+    let destination = client
+        .join(".slime/vendor")
+        .join(&pin.name)
+        .join(&pin.version);
+    install_package_to(&store, &destination, &manifest, &pin.sha256)?;
+    Ok(destination)
 }

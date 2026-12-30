@@ -1,0 +1,3 @@
+slime prove <file.slimerun> [--candidate PKG | --source FILE] [--original FILE] [--expect CONTRACT|T:V] [--emit-test PATH] [--continue sim] [--sims N] [--json]
+                                                 Verify a candidate offline against recorded inputs and contract.
+                                                 --sims N checks N alternative whole-task orders in the VM.

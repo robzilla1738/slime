@@ -1,0 +1,457 @@
+use super::*;
+
+impl<'a> MirLowerCtx<'a> {
+
+    /// Lowers contextual `par for x in iter { body }` into `MirIntrinsic::ParForReduce`.
+    pub(crate) fn lower_par_for(
+        &mut self,
+        bc: &mut BodyCtx,
+        for_expr: &HirExpr,
+        call_hir_id: slime_hir::HirId,
+        span: MirSpan,
+    ) -> Operand {
+        let HirExprKind::For { binders, iter, body, .. } = &for_expr.kind else {
+            return Operand::Const(ConstValue::Unit);
+        };
+        let out_chk = self
+            .check
+            .expr_types
+            .get(&call_hir_id)
+            .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
+            .unwrap_or(Ty::Unit);
+        let elem_ty = self.lower_checked_ty(&out_chk);
+        let is_float = elem_ty.is_float();
+        let zero = match elem_ty {
+            Type::F64 => ConstValue::F64(0.0),
+            Type::F32 => ConstValue::F32(0.0),
+            Type::I64 => ConstValue::I64(0),
+            Type::U64 => ConstValue::U64(0),
+            Type::U32 | Type::Unit => ConstValue::U32(0),
+            _ => ConstValue::I32(0),
+        };
+
+        if let HirExprKind::Range { start: Some(lo_e), end: Some(hi_e), inclusive } = &iter.kind {
+            let r = ParRange { binders, lo_e, hi_e, inclusive: *inclusive, body, elem_ty, is_float, zero };
+            return self.lower_par_for_range(bc, r, span);
+        }
+
+        // Sequence path (`Vec<T>`, `[T]`, `[T; N]`): expose a read-only `Slice`/`Array` + `len`,
+        // pack sequence + any outer captures into `Shared<Env>`, and dispatch via `ParForReduce`.
+        let src_chk = self
+            .check
+            .expr_types
+            .get(&iter.id)
+            .map(|t| slime_check::ty::subst_ty(t, &self.type_args));
+        let (storage, len_u64) = match &src_chk {
+            Some(Ty::VecList(_)) => {
+                let sp = self.materialize_place(bc, iter, false, span);
+                let len32 = bc.value(Type::U32, Rvalue::TableLen { table: sp.clone() }, span);
+                let len = crate::mir_lower::emit_cast(bc, slime_mir::CastKind::U32ToU64, len32, Type::U64, span);
+                let view = self.buffer_view(bc, sp, false, span);
+                (view, len)
+            }
+            Some(Ty::Array(_, Some(slime_check::ConstLen::Value(k)))) => {
+                let sp = self.materialize_place(bc, iter, false, span);
+                let st = self.place_ty(&bc.func, &sp);
+                let holder = if sp.is_plain_local() { sp.local } else { bc.value_local(Operand::Copy(sp), st, span) };
+                (holder, Operand::Const(ConstValue::U64(*k as u64)))
+            }
+            Some(Ty::Slice(_)) => {
+                let sp = self.materialize_place(bc, iter, false, span);
+                let len32 = bc.value(Type::U32, Rvalue::Len(sp.clone()), span);
+                let len = crate::mir_lower::emit_cast(bc, slime_mir::CastKind::U32ToU64, len32, Type::U64, span);
+                let st = self.place_ty(&bc.func, &sp);
+                let holder = if sp.is_plain_local() { sp.local } else { bc.value_local(Operand::Copy(sp), st, span) };
+                (holder, len)
+            }
+            Some(Ty::ColumnsView { .. }) => {
+                let view = self.materialize_place(bc, iter, false, span);
+                let ty = self.place_ty(&bc.func, &view);
+                if !matches!(ty, Type::ColumnsView { mutable: false, .. }) {
+                    return self.unsupported_value(span, "parallel iteration requires a read-only column view");
+                }
+                let count = bc.value(Type::U32, Rvalue::ColumnsViewLen { view: view.clone() }, span);
+                let len = crate::mir_lower::emit_cast(bc, slime_mir::CastKind::U32ToU64, count, Type::U64, span);
+                (bc.value_local(Operand::Copy(view), ty, span), len)
+            }
+            _ => return self.unsupported_value(span, "unsupported parallel iteration source"),
+        };
+        let (idx_binder, item_binder) = par_binders(binders);
+        let mut bound = Vec::from_iter(idx_binder.into_iter().chain(item_binder));
+        let mut free_hls = Vec::new();
+        crate::mir_lower::collect_free_locals_block(body, &mut bound, &mut free_hls);
+        let captured = dedup_outer_locals(bc, free_hls);
+        let src_ty = bc.func.locals[storage.index()].ty.clone();
+        let src_cap = EnvCap { hl: None, ty: src_ty, op: Operand::copy_local(storage) };
+        let Some(env) = self.pack_locals_env(bc, &captured, vec![src_cap], true, span) else {
+            return Operand::Const(zero);
+        };
+        self.emit_par_for_reduce(
+            bc,
+            ParReduceSpec {
+                len_u64,
+                ctx_op: env.ctx_u64.clone(),
+                single_u64: None,
+                env: Some(env),
+                body,
+                elem_ty,
+                is_float,
+                zero,
+                mode: ParLeafMode::Seq { idx_binder, item_binder },
+            },
+            span,
+        )
+    }
+
+    pub(crate) fn lower_par_for_range(&mut self, bc: &mut BodyCtx, r: ParRange<'_>, span: MirSpan) -> Operand {
+        let ParRange { binders, lo_e, hi_e, inclusive, body, elem_ty, is_float, zero } = r;
+        let lo_val = self.lower_expr(bc, lo_e);
+        let signed = self.operand_ty(&bc.func, &lo_val).is_signed_int();
+        let lo_u64 = self.coerce_u64(bc, lo_val, span);
+        // A Copy operand reads its place when consumed. Capture it before
+        // evaluating an upper bound that might mutate that same place.
+        let lo_u64 = bc.value(Type::U64, Rvalue::Use(lo_u64), span);
+        let hi_val = self.lower_expr(bc, hi_e);
+        let hi_u64 = self.coerce_u64(bc, hi_val, span);
+        // Bias signed bounds into unsigned order so a range crossing
+        // zero has the correct distance and a descending range is empty.
+        let ordered = |bc: &mut BodyCtx, value| {
+            if !signed {
+                return value;
+            }
+            bc.value(Type::U64, Rvalue::BinaryOp {
+                op: BinOp::BitXor, lhs: value, rhs: Operand::Const(ConstValue::U64(1 << 63)),
+            }, span)
+        };
+        let lo = ordered(bc, lo_u64.clone());
+        let hi = ordered(bc, hi_u64);
+        let distance = bc.value(Type::U64, Rvalue::BinaryOp {
+            op: BinOp::SatSub, lhs: hi.clone(), rhs: lo.clone(),
+        }, span);
+        let len_u64 = if inclusive {
+            let nonempty = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::Le, lhs: lo, rhs: hi }, span);
+            bc.select_operand(Type::U64, nonempty, span,
+                |bc| bc.value(Type::U64, Rvalue::BinaryOp {
+                    op: BinOp::CheckedAdd, lhs: distance, rhs: Operand::Const(ConstValue::U64(1)),
+                }, span),
+                |_| Operand::Const(ConstValue::U64(0)),
+            )
+        } else {
+            distance
+        };
+        let lo_const = match &lo_e.kind {
+            HirExprKind::Literal(slime_syntax::ast::Literal::Int { base, text, .. }) => {
+                u64::from_str_radix(&text.replace('_', ""), base.radix()).ok()
+            }
+            _ => None,
+        };
+        let (idx_binder, item_binder) = par_binders(binders);
+        let mut bound = Vec::from_iter(idx_binder.into_iter().chain(item_binder));
+        let mut free_hls = Vec::new();
+        crate::mir_lower::collect_free_locals_block(body, &mut bound, &mut free_hls);
+        let captured = dedup_outer_locals(bc, free_hls);
+        let binder_ty = self
+            .check
+            .expr_types
+            .get(&lo_e.id)
+            .or_else(|| self.check.expr_types.get(&hi_e.id))
+            .map(|t| self.lower_checked_ty(&slime_check::ty::subst_ty(t, &self.type_args)))
+            .unwrap_or(Type::U64);
+
+        let (single_u64, env, ctx_op, lo_source) = match (lo_const, captured.as_slice()) {
+            (Some(lo), []) => (None, None, Operand::Const(ConstValue::U64(0)), LoSource::Const(lo)),
+            (Some(lo), [only]) if bc.func.locals[bc.locals[only].index()].ty == Type::U64 => {
+                (Some(*only), None, Operand::copy_local(bc.locals[only]), LoSource::Const(lo))
+            }
+            (None, []) => {
+                let lo_ml = bc.value_local(lo_u64, Type::U64, span);
+                (None, None, Operand::copy_local(lo_ml), LoSource::Ctx)
+            }
+            (Some(lo), _) => {
+                let Some(env) = self.pack_locals_env(bc, &captured, Vec::new(), true, span) else {
+                    return Operand::Const(zero);
+                };
+                let op = env.ctx_u64.clone();
+                (None, Some(env), op, LoSource::Const(lo))
+            }
+            (None, _) => {
+                let extra = vec![EnvCap { hl: None, ty: Type::U64, op: lo_u64 }];
+                let Some(env) = self.pack_locals_env(bc, &captured, extra, true, span) else {
+                    return Operand::Const(zero);
+                };
+                let op = env.ctx_u64.clone();
+                (None, Some(env), op, LoSource::EnvSlot)
+            }
+        };
+        self.emit_par_for_reduce(
+            bc,
+            ParReduceSpec {
+                len_u64,
+                ctx_op,
+                single_u64,
+                env,
+                body,
+                elem_ty,
+                is_float,
+                zero,
+                mode: ParLeafMode::Range { idx_binder, item_binder, binder_ty, lo_source },
+            },
+            span,
+        )
+    }
+
+    pub(crate) fn parallel_row(
+        &mut self, bc: &mut BodyCtx, source: LocalId, index: LocalId, span: MirSpan,
+    ) -> LocalId {
+        let Type::ColumnsView { fields, elem_type, .. } = bc.func.locals[source.index()].ty.clone() else {
+            let item = self.read_place_op(&bc.func, Place::local(source).index(index));
+            let ty = self.operand_ty(&bc.func, &item);
+            return bc.value_local(item, ty, span);
+        };
+        let elem = self.module.table_types[elem_type.index()].elem_ty.clone();
+        let Type::Struct(row) = elem else {
+            let invalid = self.unsupported_value(span, "column projections require a record");
+            return bc.value_local(invalid, Type::Unit, span);
+        };
+        let def = &self.module.structs[row.index()];
+        let full = fields.len() == def.fields.len();
+        if (full && !self.module.is_type_copy(&elem))
+            || fields.iter().any(|&i| !self.module.is_type_copy(&def.fields[i as usize].ty))
+        {
+            let invalid = self.unsupported_value(span, "parallel iteration requires a copyable projection");
+            return bc.value_local(invalid, Type::Unit, span);
+        }
+        let mut inputs = Vec::with_capacity(fields.len());
+        for (pos, &field) in fields.iter().enumerate() {
+            let ty = def.fields[field as usize].ty.clone();
+            let slice = bc.new_temp(Type::Slice { mutable: false, elem: Box::new(ty) }, span);
+            bc.emit(Statement::Assign {
+                place: Place::local(slice),
+                rvalue: Rvalue::ColumnsViewField { view: Place::local(source), field_pos: pos as u32 },
+                span,
+            });
+            inputs.push((field, Operand::Copy(Place::local(slice).index(index))));
+        }
+        let carrier = if full {
+            inputs.sort_unstable_by_key(|(field, _)| *field);
+            row
+        } else {
+            let projected = StructDef {
+                id: StructId(0),
+                name: format!("__par_row_{}", self.synth_counter),
+                fields: fields.iter().map(|&i| def.fields[i as usize].clone()).collect(),
+                is_copy: true,
+                is_world: false,
+                span,
+            };
+            self.synth_counter += 1;
+            let id = self.module.add_struct(projected);
+            self.t12.projected_rows.insert(id, fields);
+            id
+        };
+        let local = bc.new_temp(Type::Struct(carrier), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(local),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Struct(carrier),
+                operands: inputs.into_iter().map(|(_, value)| value).collect(),
+            },
+            span,
+        });
+        local
+    }
+
+    pub(crate) fn emit_par_for_reduce(&mut self, bc: &mut BodyCtx, spec: ParReduceSpec<'_>, span: MirSpan) -> Operand {
+        let ParReduceSpec { len_u64, ctx_op, single_u64, env, body, elem_ty, is_float, zero, mode } = spec;
+        // The parallel runtime requires an addressable output even when
+        // the body has only effects. Pass a private identity through the
+        // tree and expose unit to the caller.
+        let effects_only = elem_ty == Type::Unit;
+        let elem_ty = if effects_only { Type::U32 } else { elem_ty };
+        let reduce_op = if is_float { BinOp::FAdd } else { BinOp::WrapAdd };
+        let ref_mut_ty = Type::Ref { mutable: true, inner: Box::new(elem_ty.clone()) };
+        let ref_ty = Type::Ref { mutable: false, inner: Box::new(elem_ty.clone()) };
+
+        // map_leaf(start: U64, end: U64, out: &mut elem_ty, ctx: U64) -> Unit
+        let leaf_name = format!("__par_leaf_{}", self.synth_counter);
+        self.synth_counter += 1;
+        let mut lf = Function::new(leaf_name, Type::Unit, span);
+        let l_start = lf.add_param("start", Type::U64, false, span);
+        let l_end = lf.add_param("end", Type::U64, false, span);
+        let l_out = lf.add_param("out", ref_mut_ty.clone(), true, span);
+        let l_ctx = lf.add_param("ctx", Type::U64, false, span);
+        let l_entry = lf.add_block();
+        lf.entry_block = l_entry;
+        let mut lbc = BodyCtx::empty(lf, l_entry);
+        lbc.is_ref_param.insert(l_out, true);
+        let synth_slot = if let Some(hl) = single_u64 {
+            lbc.locals.insert(hl, l_ctx);
+            None
+        } else if let Some(ref e) = env {
+            self.unpack_env(&mut lbc, e, l_ctx, span)
+        } else {
+            None
+        };
+        let acc = (!effects_only).then(|| lbc.value_local(Operand::Const(zero.clone()), elem_ty.clone(), span));
+        let idx = lbc.value_local(Operand::copy_local(l_start), Type::U64, span);
+        let head = lbc.func.add_block();
+        let body_bb = lbc.func.add_block();
+        let done_bb = lbc.func.add_block();
+        lbc.jumps(head);
+        lbc.cur_block = head;
+        let cond = lbc.value(
+            Type::Bool,
+            Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(idx), rhs: Operand::copy_local(l_end) },
+            span,
+        );
+        lbc.fork(cond, body_bb, done_bb, span);
+        lbc.cur_block = body_bb;
+        match mode {
+            ParLeafMode::Range { idx_binder, item_binder, binder_ty, lo_source } => {
+                let raw_i = match lo_source {
+                    LoSource::Const(0) => Operand::copy_local(idx),
+                    LoSource::Const(lo) => lbc.value(
+                        Type::U64,
+                        Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(idx), rhs: Operand::Const(ConstValue::U64(lo)) },
+                        span,
+                    ),
+                    LoSource::Ctx => lbc.value(
+                        Type::U64,
+                        Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(idx), rhs: Operand::copy_local(l_ctx) },
+                        span,
+                    ),
+                    LoSource::EnvSlot => {
+                        let lo_ml = synth_slot.unwrap_or(l_ctx);
+                        lbc.value(
+                            Type::U64,
+                            Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(idx), rhs: Operand::copy_local(lo_ml) },
+                            span,
+                        )
+                    }
+                };
+                let cast_i = match binder_ty {
+                    Type::I64 => crate::mir_lower::emit_cast(&mut lbc, slime_mir::CastKind::U64ToI64Wrap, raw_i, Type::I64, span),
+                    Type::I32 => {
+                        let tmp = crate::mir_lower::emit_cast(&mut lbc, slime_mir::CastKind::U64ToI64Wrap, raw_i, Type::I64, span);
+                        crate::mir_lower::emit_cast(&mut lbc, slime_mir::CastKind::I64ToI32Trunc, tmp, Type::I32, span)
+                    }
+                    Type::U32 => crate::mir_lower::emit_cast(&mut lbc, slime_mir::CastKind::U64ToU32Checked, raw_i, Type::U32, span),
+                    _ => raw_i,
+                };
+                let i_ml = lbc.value_local(cast_i, binder_ty, span);
+                if let Some(hl) = idx_binder {
+                    // Enumeration starts at zero even when the first range value does not.
+                    let native = if self.check.pointer_width == crate::mir_lower::PointerWidth::W64 {
+                        idx
+                    } else {
+                        let offset = self.coerce_u32_index(&mut lbc, Operand::copy_local(idx), span);
+                        lbc.value_local(offset, Type::U32, span)
+                    };
+                    lbc.locals.insert(hl, native);
+                }
+                if let Some(hl) = item_binder {
+                    lbc.locals.insert(hl, i_ml);
+                }
+            }
+            ParLeafMode::Seq { idx_binder, item_binder } => {
+                let src_ml = synth_slot.unwrap_or(l_ctx);
+                let idx32 = crate::mir_lower::emit_cast(&mut lbc, slime_mir::CastKind::U64ToU32Checked, Operand::copy_local(idx), Type::U32, span);
+                let idx32_ml = lbc.value_local(idx32, Type::U32, span);
+                if let Some(hl) = idx_binder {
+                    let native = if self.check.pointer_width == crate::mir_lower::PointerWidth::W64 {
+                        lbc.value_local(Operand::copy_local(idx), Type::U64, span)
+                    } else {
+                        idx32_ml
+                    };
+                    lbc.locals.insert(hl, native);
+                }
+                if let Some(hl) = item_binder {
+                    let item_ml = self.parallel_row(&mut lbc, src_ml, idx32_ml, span);
+                    lbc.locals.insert(hl, item_ml);
+                }
+            }
+        }
+        if let Some(acc) = acc {
+            let elem_val = self.lower_block_coerced(&mut lbc, body, Some(&elem_ty)).unwrap_or(Operand::Const(zero.clone()));
+            let next_acc = lbc.value(
+                elem_ty.clone(),
+                Rvalue::BinaryOp { op: reduce_op, lhs: Operand::copy_local(acc), rhs: elem_val },
+                span,
+            );
+            lbc.emit(Statement::Assign { place: Place::local(acc), rvalue: Rvalue::Use(next_acc), span });
+        } else {
+            self.lower_block(&mut lbc, body);
+        }
+        let next_idx = lbc.value(
+            Type::U64,
+            Rvalue::BinaryOp { op: BinOp::WrapAdd, lhs: Operand::copy_local(idx), rhs: Operand::Const(ConstValue::U64(1)) },
+            span,
+        );
+        lbc.emit(Statement::Assign { place: Place::local(idx), rvalue: Rvalue::Use(next_idx), span });
+        lbc.jumps(head);
+        lbc.cur_block = done_bb;
+        lbc.terminated = false;
+        lbc.emit(Statement::Assign {
+            place: Place::local(l_out).deref(),
+            rvalue: Rvalue::Use(acc.map_or_else(|| Operand::Const(zero.clone()), Operand::copy_local)),
+            span,
+        });
+        lbc.func.block_mut(lbc.cur_block).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span });
+        let leaf_fid = self.module.add_function(lbc.func);
+
+        // merge(left: &elem_ty, right: &elem_ty, out: &mut elem_ty, ctx: U64) -> Unit
+        let merge_name = format!("__par_merge_{}", self.synth_counter);
+        self.synth_counter += 1;
+        let mut mf = Function::new(merge_name, Type::Unit, span);
+        let m_l = mf.add_param("left", ref_ty.clone(), true, span);
+        let m_r = mf.add_param("right", ref_ty, true, span);
+        let m_out = mf.add_param("out", ref_mut_ty, true, span);
+        let _m_ctx = mf.add_param("ctx", Type::U64, false, span);
+        let m_entry = mf.add_block();
+        mf.entry_block = m_entry;
+        let mut mbc = BodyCtx::empty(mf, m_entry);
+        let sum = if effects_only {
+            Operand::Const(zero.clone())
+        } else {
+            let lv = mbc.value(elem_ty.clone(), Rvalue::Use(Operand::Copy(Place::local(m_l).deref())), span);
+            let rv = mbc.value(elem_ty.clone(), Rvalue::Use(Operand::Copy(Place::local(m_r).deref())), span);
+            mbc.value(elem_ty.clone(), Rvalue::BinaryOp { op: reduce_op, lhs: lv, rhs: rv }, span)
+        };
+        mbc.emit(Statement::Assign { place: Place::local(m_out).deref(), rvalue: Rvalue::Use(sum), span });
+        mbc.func.block_mut(mbc.cur_block).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span });
+        let merge_fid = self.module.add_function(mbc.func);
+
+        let par_stub = {
+            let mut pf = Function::new(format!("__par_reduce_{}", self.synth_counter), elem_ty.clone(), span);
+            self.synth_counter += 1;
+            pf.add_param("threads", Type::U64, false, span);
+            pf.add_param("len", Type::U64, false, span);
+            pf.add_param("leaf", Type::U64, false, span);
+            pf.add_param("identity", elem_ty.clone(), false, span);
+            pf.add_param("ctx", Type::U64, false, span);
+            pf.intrinsic = Some(MirIntrinsic::ParForReduce {
+                elem_ty: elem_ty.clone(),
+                map_leaf: leaf_fid,
+                merge: merge_fid,
+            });
+            self.module.add_function(pf)
+        };
+        let out = self.call_stub(
+            bc,
+            par_stub,
+            vec![
+                Operand::Const(ConstValue::U64(0)),
+                len_u64,
+                Operand::Const(ConstValue::U64(0)),
+                Operand::Const(zero),
+                ctx_op,
+            ],
+            elem_ty,
+            span,
+        );
+        if let Some(e) = env {
+            self.drop_env(bc, &e, span);
+        }
+        if effects_only { Operand::Const(ConstValue::Unit) } else { out }
+    }
+}

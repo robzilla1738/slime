@@ -1,0 +1,348 @@
+use crate::patterns::{default_value, step_ref};
+
+use slime_mir::*;
+
+use crate::value::*;
+use crate::vm::*;
+
+impl<'m> Vm<'m> {
+    pub(crate) fn eval_collection_rvalue(
+        &mut self,
+        frame_idx: usize, rv: &Rvalue, span: Span,
+    ) -> Result<Value, VmError> {
+        match rv {
+            Rvalue::Subslice { place, start, end, .. } => {
+                let target = self.make_ref_target(frame_idx, place, span)?;
+                let (backing, offset, len) = self.slice_window(&target, span)?;
+                let target = backing.unwrap_or(target);
+                let (Value::U64(lo), Value::U64(hi)) = (
+                    self.eval_operand(frame_idx, start, span)?,
+                    self.eval_operand(frame_idx, end, span)?,
+                ) else {
+                    return Err(VmError::Runtime("expected u64 slice bounds".into()));
+                };
+                if lo > hi {
+                    return Err(self.record_trap(
+                        TrapCode::OutOfBounds,
+                        TrapOperandKind::SliceRange,
+                        lo,
+                        hi,
+                        "",
+                        span,
+                    ));
+                }
+                if hi > len as u64 {
+                    return Err(self.record_trap(
+                        TrapCode::OutOfBounds,
+                        TrapOperandKind::Bounds,
+                        hi,
+                        len as u64,
+                        "",
+                        span,
+                    ));
+                }
+                Ok(Value::Slice { target, start: offset + lo as usize, len: (hi - lo) as usize })
+            }
+
+            Rvalue::Len(place) => {
+                let target = self.make_ref_target(frame_idx, place, span)?;
+                self.inspect_target(&target, span, |root, path| {
+                    let len = match step_ref(root, path, span)? {
+                        Value::Array(a) => a.len(),
+                        Value::Slice { len, .. } => *len,
+                        Value::Table(t) => t.len() as usize,
+                        Value::Columns(c) => c.len() as usize,
+                        Value::ColumnsView { len, .. } => *len as usize,
+                        _ => return Err(VmError::Runtime("Len on unsupported value".into())),
+                    };
+                    Ok(Value::U32(len as u32))
+                })
+            }
+
+            Rvalue::TableNew { table_id, capacity } => {
+                let cap = as_u32(&self.eval_operand(frame_idx, capacity, span)?, span)?;
+                let tdef = self
+                    .module
+                    .tables
+                    .get(table_id.index())
+                    .ok_or_else(|| VmError::Runtime(format!("invalid table id {:?}", table_id)))?;
+                let tt = &self.module.table_types[tdef.elem_type.index()];
+                let sid = match tt.elem_ty {
+                    Type::Struct(sid) if tt.buffer.is_none() => Some(sid),
+                    _ => None,
+                };
+                let cols = if tt.buffer.is_some() {
+                    vec![("value".into(), tt.elem_ty.clone())]
+                } else {
+                    self.module.soa_columns_for(&tt.elem_ty)
+                };
+                if cap > 0 {
+                    self.alloc_count += 1;
+                }
+                let mut owner = TableInstance::new(table_id.0, sid, cols, cap);
+                if let Some(trace) = &mut self.collection_trace {
+                    owner.collection_id = trace.create(CollectionId::Table);
+                }
+                Ok(Value::Table(owner))
+            }
+
+            Rvalue::ColumnsNew { elem_type, capacity } => {
+                let cap = as_u32(&self.eval_operand(frame_idx, capacity, span)?, span)?;
+                let tt = self
+                    .module
+                    .table_types
+                    .get(elem_type.index())
+                    .ok_or_else(|| VmError::Runtime(format!("invalid columns elem type {:?}", elem_type)))?;
+                let sid = match tt.elem_ty {
+                    Type::Struct(sid) => Some(sid),
+                    _ => None,
+                };
+                let cols = self.module.soa_columns_for(&tt.elem_ty);
+                if cap > 0 {
+                    self.alloc_count += 1;
+                }
+                let mut owner = ColumnsInstance::new(sid, cols, cap);
+                if let Some(trace) = &mut self.collection_trace {
+                    owner.collection_id = trace.create(CollectionId::Columns);
+                }
+                Ok(Value::Columns(owner))
+            }
+
+            Rvalue::ColumnsLen { columns } => {
+                let len = self.with_columns(frame_idx, columns, span, |c| Ok(c.len()))?;
+                Ok(Value::U32(len))
+            }
+
+            Rvalue::ColumnsCap { columns } => {
+                let cap = self.with_columns(frame_idx, columns, span, |c| Ok(c.capacity))?;
+                Ok(Value::U32(cap))
+            }
+
+            Rvalue::ColumnsTryPush { columns, value, result_enum } => {
+                let val = self.eval_operand(frame_idx, value, span)?;
+                let ok = self.with_columns_mut(frame_idx, columns, span, |c| c.try_push(val))?;
+                if ok {
+                    Ok(Value::Enum { id: *result_enum, variant: 0, payload: vec![Value::Unit] })
+                } else {
+                    let err_payload = self
+                        .module
+                        .enums
+                        .get(result_enum.index())
+                        .and_then(|e| e.variants.get(1))
+                        .map(|v| v.payload.iter().map(|ty| default_value(self.module, ty)).collect())
+                        .unwrap_or_default();
+                    Ok(Value::Enum { id: *result_enum, variant: 1, payload: err_payload })
+                }
+            }
+
+            Rvalue::ColumnsGetAt { columns, index } => {
+                let idx = as_u32(&self.eval_operand(frame_idx, index, span)?, span)?;
+                self.with_columns_diag(frame_idx, columns, Some(idx as u64), span, |c| c.get_at(idx))
+            }
+
+            Rvalue::ColumnsProject { columns, fields, .. } => {
+                let len = self.with_columns(frame_idx, columns, span, |c| Ok(c.len()))?;
+                let owner = self.make_ref_target(frame_idx, columns, span)?;
+                Ok(Value::ColumnsView {
+                    owner: Box::new(owner),
+                    fields: fields.clone(),
+                    len,
+                })
+            }
+
+            Rvalue::ColumnsViewLen { view } => {
+                let Value::ColumnsView { len, .. } = self.read_place(frame_idx, view, span)? else {
+                    return Err(VmError::Runtime("expected ColumnsView".into()));
+                };
+                Ok(Value::U32(len))
+            }
+
+            Rvalue::ColumnsViewField { view, field_pos } => {
+                let Value::ColumnsView { owner, fields, len } = self.read_place(frame_idx, view, span)? else {
+                    return Err(VmError::Runtime("expected ColumnsView".into()));
+                };
+                let Some(&col_idx) = fields.get(*field_pos as usize) else {
+                    return Err(VmError::Runtime("column field_pos out of bounds".into()));
+                };
+                Ok(Value::Slice {
+                    target: RefTarget::ColumnSlice { owner, col_idx, steps: Vec::new() },
+                    start: 0,
+                    len: len as usize,
+                })
+            }
+
+            Rvalue::TableIntoColumns { table } => {
+                let rt = self.make_ref_target(frame_idx, table, span)?;
+                let val = self.take_target_value(&rt, span, "table local uninitialized")?;
+                let Value::Table(tbl) = val else {
+                    return Err(VmError::Runtime("expected Table value".into()));
+                };
+                Ok(Value::Columns(tbl.into_columns()))
+            }
+
+            Rvalue::ColumnsIntoTable { columns, table_id } => {
+                let rt = self.make_ref_target(frame_idx, columns, span)?;
+                let val = self.take_target_value(&rt, span, "columns local uninitialized")?;
+                let Value::Columns(cols) = val else {
+                    return Err(VmError::Runtime("expected Columns value".into()));
+                };
+                if cols.capacity.max(cols.len) > 0 {
+                    self.alloc_count += 1;
+                }
+                Ok(Value::Table(cols.into_table(table_id.0)))
+            }
+
+            Rvalue::FreezeBuffer { table } => {
+                let bytes = self.with_table_mut(frame_idx, table, span, |t| {
+                    if let Some(ref arc) = t.frozen {
+                        return Ok(std::sync::Arc::clone(arc));
+                    }
+                    let mut raw = Vec::with_capacity(t.len() as usize);
+                    for i in 0..t.len() {
+                        match t.get_at(i)? {
+                            Value::U32(b) => raw.push(b as u8),
+                            Value::U64(b) => raw.push(b as u8),
+                            Value::I32(b) => raw.push(b as u8),
+                            _ => return Err(TrapCode::Panic),
+                        }
+                    }
+                    let arc: std::sync::Arc<[u8]> = std::sync::Arc::from(raw);
+                    t.frozen = Some(std::sync::Arc::clone(&arc));
+                    Ok(arc)
+                })?;
+                let len = bytes.len();
+                Ok(Value::Slice {
+                    target: RefTarget::StaticBytes { bytes, steps: Vec::new() },
+                    start: 0,
+                    len,
+                })
+            }
+
+            Rvalue::SliceOffset { base, sub } => {
+                let bt = self.make_ref_target(frame_idx, base, span)?;
+                let st = self.make_ref_target(frame_idx, sub, span)?;
+                let (b_back, b_start, b_len) = self.slice_window(&bt, span)?;
+                let (s_back, s_start, s_len) = self.slice_window(&st, span)?;
+                let b_root = b_back.unwrap_or(bt);
+                let s_root = s_back.unwrap_or(st);
+                let same_provenance = match (&b_root, &s_root) {
+                    (
+                        RefTarget::StaticBytes { bytes: a, steps: sa },
+                        RefTarget::StaticBytes { bytes: b, steps: sb },
+                    ) => std::sync::Arc::ptr_eq(a, b) && sa == sb,
+                    _ => b_root == s_root,
+                };
+                if !same_provenance
+                    || s_start < b_start
+                    || s_len > b_len
+                    || (s_start - b_start) > b_len - s_len
+                {
+                    return Err(self.record_trap(
+                        TrapCode::OutOfBounds,
+                        TrapOperandKind::Bounds,
+                        s_start as u64,
+                        b_len as u64,
+                        "",
+                        span,
+                    ));
+                }
+                Ok(Value::U64((s_start - b_start) as u64))
+            }
+
+            Rvalue::BufferView { table, .. } => {
+                let len = self.with_table(frame_idx, table, span, |t| Ok(t.len()))?;
+                let target = self.make_ref_target(frame_idx, table, span)?;
+                Ok(Value::Slice { target, start: 0, len: len as usize })
+            }
+
+            Rvalue::TableLen { table } => {
+                let len = self.with_table(frame_idx, table, span, |t| Ok(t.len()))?;
+                Ok(Value::U32(len))
+            }
+
+            Rvalue::TableContains { table, handle } => {
+                let h = as_handle(&self.eval_operand(frame_idx, handle, span)?, span)?;
+                let has = self.with_table(frame_idx, table, span, |t| Ok(t.contains(h)))?;
+                Ok(Value::Bool(has))
+            }
+
+            Rvalue::TableInsert { table, value } => {
+                let val = self.eval_operand(frame_idx, value, span)?;
+                let (h, did_alloc) =
+                    self.with_table_mut(frame_idx, table, span, |t| t.insert(val))?;
+                if did_alloc {
+                    self.alloc_count += 1;
+                }
+                Ok(Value::Handle(h))
+            }
+
+            Rvalue::TableTryInsert {
+                table,
+                value,
+                result_enum,
+            } => {
+                let val = self.eval_operand(frame_idx, value, span)?;
+                let maybe_h =
+                    self.with_table_mut(frame_idx, table, span, |t| t.try_insert(val))?;
+                match maybe_h {
+                    Some(h) => Ok(Value::Enum {
+                        id: *result_enum,
+                        variant: 0,
+                        payload: vec![Value::Handle(h)],
+                    }),
+                    None => {
+                        let err_payload = self
+                            .module
+                            .enums
+                            .get(result_enum.index())
+                            .and_then(|e| e.variants.get(1))
+                            .map(|v| {
+                                v.payload
+                                    .iter()
+                                    .map(|ty| default_value(self.module, ty))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Ok(Value::Enum {
+                            id: *result_enum,
+                            variant: 1,
+                            payload: err_payload,
+                        })
+                    }
+                }
+            }
+
+            Rvalue::TableGet { table, handle } => {
+                let h = as_handle(&self.eval_operand(frame_idx, handle, span)?, span)?;
+                self.with_table_diag(frame_idx, table, Some(h), None, span, |t| t.get(h))
+            }
+
+            Rvalue::TableGetMut { table, handle } => {
+                let h = as_handle(&self.eval_operand(frame_idx, handle, span)?, span)?;
+                let slot = self.with_table_diag(frame_idx, table, Some(h), None, span, |t| {
+                    let _ = t.resolve_handle(h)?;
+                    Ok(h.slot)
+                })?;
+                let owner = self.make_ref_target(frame_idx, table, span)?;
+                Ok(Value::Ref(RefTarget::TableRow {
+                    owner: Box::new(owner),
+                    slot,
+                    row_steps: Vec::new(),
+                }))
+            }
+
+            Rvalue::TableGetAt { table, dense_index } => {
+                let idx = as_u32(&self.eval_operand(frame_idx, dense_index, span)?, span)?;
+                self.with_table_diag(frame_idx, table, None, Some(idx as u64), span, |t| t.get_at(idx))
+            }
+
+            Rvalue::TableHandleAt { table, dense_index } => {
+                let idx = as_u32(&self.eval_operand(frame_idx, dense_index, span)?, span)?;
+                let h = self.with_table_diag(frame_idx, table, None, Some(idx as u64), span, |t| t.handle_at(idx))?;
+                Ok(Value::Handle(h))
+            }
+
+            _ => unreachable!("rvalue routed to wrong operation group"),
+        }
+    }
+}

@@ -12,6 +12,7 @@ mod iface;
 mod linked_source;
 mod lockfile;
 mod manifest;
+mod registry;
 mod toml;
 mod trust;
 mod upgrade;
@@ -26,14 +27,15 @@ pub use linked_source::OverlayBindings;
 pub use trust::{
     compute_trust_card, compute_trust_card_from_dir, verify_package_permissions, TrustCard,
 };
-pub use vendor::vendor_package;
+pub use vendor::{create_offline_mirror, vendor_package};
 
 pub use compile::linked::{check_linked_entry, LinkedEntry};
 pub use compile::buffer::{check_buffer, BufferSession, BufferReport, BufferOutline};
-pub use compile::{compile_package_tracking_calls, compile_package_with_sources, compile_package, compile_workspace, mangle_sym, AbiExports, CompiledPackage, CompilePkgOptions, EntryContract, EntryFacts};
+pub use compile::{compile_package_tracking_calls, compile_package_with_features, compile_package_with_sources, compile_package, compile_workspace, mangle_sym, AbiExports, CompiledPackage, CompilePkgOptions, EntryContract, EntryFacts};
 pub use graph::{
-    find_shortest_cycle, parse_use_lines, resolve_package_graph, scan_top_level_visibility,
-    ImportDecl, PackageGraph, ResolvedPackage,
+    find_shortest_cycle, parse_use_lines, resolve_package_graph,
+    resolve_package_graph_with_features, scan_top_level_visibility, ImportDecl, PackageGraph,
+    ResolvedPackage,
 };
 pub use hash::{SourceKind, hash_package_dir, hash_package_sources, sha256, sha256_hex, sha256_reader};
 pub use iface::{
@@ -41,6 +43,10 @@ pub use iface::{
     PACKAGE_IFACE_VERSION, TYPE_PROJECTION_VERSION,
 };
 pub use lockfile::{verify_lockfile, verify_lockfile_for_target, LockedPackage, Lockfile, LOCKFILE_VERSION, TOOLCHAIN_VERSION};
-pub use manifest::{BinTarget, DepSource, DepSpec, Edition, EntryKind, LibTarget, Manifest, PackageMeta, TargetKind, TestTarget};
+pub use registry::{
+    mirror_registry, publish_registry_package, revoke_registry_key, transfer_registry_owner,
+    verify_registry_log, PublishedRelease, RegistryLogStatus,
+};
+pub use manifest::{BinTarget, DepSource, DepSpec, Edition, EntryKind, FeatureSpec, LibTarget, Manifest, PackageMeta, TargetKind, TestTarget};
 pub use toml::{parse_toml, TomlValue};
 pub use upgrade::{compare_upgrade, compare_upgrade_with_repin, ConsumerImpact, ContractChange, UpgradeReport};

@@ -38,6 +38,18 @@ pub struct LockedPackage {
     pub capabilities: Vec<String>,
     /// Whether this package or a transitive dependency declares `trusted = true`.
     pub trusted: bool,
+    /// Sorted active package features selected for this resolution.
+    pub features: Vec<String>,
+    /// Source kind (`path`, `vendor`, `registry`, `git`) for provenance diagnostics.
+    pub origin: Option<String>,
+    /// Locked `[package] slime = "..."` language/compiler requirement, if declared.
+    pub slime_requirement: Option<String>,
+    /// Public registry log sequence pinned when this package was installed.
+    pub registry_log_seq: Option<u64>,
+    /// Public registry log checkpoint hash pinned when this package was installed.
+    pub registry_log_hash: Option<String>,
+    /// Registry log signing public key pinned when this package was installed.
+    pub registry_log_pubkey: Option<String>,
 }
 
 /// Complete deterministic `slime.lock` record.
@@ -51,6 +63,10 @@ pub struct Lockfile {
     pub targets: Vec<TargetKind>,
     /// Sorted locked package entries.
     pub packages: Vec<LockedPackage>,
+    /// Locked package interface schema version constraint.
+    pub interface_version: Option<u32>,
+    /// Locked type projection schema version constraint.
+    pub type_projection_version: Option<u32>,
 }
 
 impl Lockfile {
@@ -71,6 +87,12 @@ impl Lockfile {
                 .map(|t| format!("\"{}\"", t.as_str()))
                 .collect();
             let _ = writeln!(out, "targets = [{}]", list.join(", "));
+        }
+        if let Some(version) = self.interface_version {
+            let _ = writeln!(out, "interface_version = {version}");
+        }
+        if let Some(version) = self.type_projection_version {
+            let _ = writeln!(out, "type_projection_version = {version}");
         }
 
         let mut pkgs = self.packages.clone();
@@ -111,6 +133,31 @@ impl Lockfile {
             if pkg.trusted {
                 let _ = writeln!(out, "trusted = true");
             }
+            if !pkg.features.is_empty() {
+                let mut features = pkg.features;
+                features.sort();
+                features.dedup();
+                let list: Vec<String> = features
+                    .iter()
+                    .map(|f| format!("\"{}\"", escape_toml(f)))
+                    .collect();
+                let _ = writeln!(out, "features = [{}]", list.join(", "));
+            }
+            if let Some(origin) = &pkg.origin {
+                let _ = writeln!(out, "origin = \"{}\"", escape_toml(origin));
+            }
+            if let Some(requirement) = &pkg.slime_requirement {
+                let _ = writeln!(out, "slime = \"{}\"", escape_toml(requirement));
+            }
+            if let Some(seq) = pkg.registry_log_seq {
+                let _ = writeln!(out, "registry_log_seq = {seq}");
+            }
+            if let Some(hash) = &pkg.registry_log_hash {
+                let _ = writeln!(out, "registry_log_hash = \"{}\"", escape_toml(hash));
+            }
+            if let Some(pk) = &pkg.registry_log_pubkey {
+                let _ = writeln!(out, "registry_log_pubkey = \"{}\"", escape_toml(pk));
+            }
         }
         out
     }
@@ -135,6 +182,9 @@ impl Lockfile {
             .and_then(TomlValue::as_str)
             .ok_or_else(|| "slime.lock missing `toolchain`".to_owned())?
             .to_owned();
+        let interface_version = opt_u32(&root, "interface_version", "slime.lock")?;
+        let type_projection_version =
+            opt_u32(&root, "type_projection_version", "slime.lock")?;
         let targets = match (root.get("target"), root.get("targets")) {
             (Some(_), Some(_)) => {
                 return Err("slime.lock must specify either `target` or `targets`, not both".to_owned());
@@ -192,6 +242,14 @@ impl Lockfile {
                         "slime.lock package `{name}` must specify both `ed25519_pubkey` and `ed25519_sig` or neither"
                     ));
                 }
+                let mut features = parse_str_array(tbl, "features", &name)?;
+                features.sort();
+                features.dedup();
+                let origin = opt_str(tbl, "origin", &name)?;
+                let slime_requirement = opt_str(tbl, "slime", &name)?;
+                let registry_log_seq = opt_u64(tbl, "registry_log_seq", &name)?;
+                let registry_log_hash = opt_str(tbl, "registry_log_hash", &name)?;
+                let registry_log_pubkey = opt_str(tbl, "registry_log_pubkey", &name)?;
                 packages.push(LockedPackage {
                     name,
                     version,
@@ -203,6 +261,12 @@ impl Lockfile {
                     ed25519_sig,
                     capabilities,
                     trusted,
+                    features,
+                    origin,
+                    slime_requirement,
+                    registry_log_seq,
+                    registry_log_hash,
+                    registry_log_pubkey,
                 });
             }
         }
@@ -212,6 +276,8 @@ impl Lockfile {
             toolchain,
             targets,
             packages,
+            interface_version,
+            type_projection_version,
         })
     }
 
@@ -319,6 +385,24 @@ fn verify_lockfile_inner(
             expected.toolchain, actual.toolchain
         ));
     }
+    match (actual.interface_version, expected.interface_version) {
+        (Some(actual_v), Some(expected_v)) if actual_v != expected_v => errors.push(format!(
+            "lockfile interface version mismatch: lock specifies {expected_v}, current interface is {actual_v}"
+        )),
+        (None, Some(expected_v)) => errors.push(format!(
+            "lockfile interface version mismatch: lock specifies {expected_v}, current interface is missing"
+        )),
+        _ => {}
+    }
+    match (actual.type_projection_version, expected.type_projection_version) {
+        (Some(actual_v), Some(expected_v)) if actual_v != expected_v => errors.push(format!(
+            "lockfile type projection version mismatch: lock specifies {expected_v}, current projection is {actual_v}"
+        )),
+        (None, Some(expected_v)) => errors.push(format!(
+            "lockfile type projection version mismatch: lock specifies {expected_v}, current projection is missing"
+        )),
+        _ => {}
+    }
 
     let exp_map: BTreeMap<&str, &LockedPackage> = expected
         .packages
@@ -343,7 +427,12 @@ fn verify_lockfile_inner(
             ));
             continue;
         };
-        if act.source != exp.source {
+        let content_addressed = format!("sha256:{}", act.sha256);
+        let legacy_source_match = (exp.source.starts_with("path:")
+            || exp.source.starts_with("git:"))
+            && act.source == content_addressed
+            && act.sha256 == exp.sha256;
+        if act.source != exp.source && !legacy_source_match {
             errors.push(format!(
                 "package `{name}` source mismatch: lock expects `{}`, resolved `{}`",
                 exp.source, act.source
@@ -356,7 +445,10 @@ fn verify_lockfile_inner(
             ));
         }
         if act.sha256 != exp.sha256 {
-            let reason = if act.source.starts_with("path:") && act.source == exp.source {
+            let is_path = act.origin.as_deref() == Some("path")
+                || (exp.origin.as_deref() == Some("path"))
+                || (exp.source.starts_with("path:") && act.source == exp.source);
+            let reason = if is_path {
                 "local path dependency modified since `slime.lock` was generated"
             } else {
                 "corrupt or modified source/cache"
@@ -389,6 +481,53 @@ fn verify_lockfile_inner(
                 "package `{name}` trusted flag changed: lock expects {}, resolved {}",
                 exp.trusted, act.trusted
             ));
+        }
+        if act.features != exp.features {
+            errors.push(format!(
+                "package `{name}` feature set changed: lock expects {:?}, resolved {:?}",
+                exp.features, act.features
+            ));
+        }
+        if let Some(expected_origin) = &exp.origin {
+            if act.origin.as_ref() != Some(expected_origin) {
+                errors.push(format!(
+                    "package `{name}` origin mismatch: lock expects `{expected_origin}`, resolved {:?}",
+                    act.origin
+                ));
+            }
+        }
+        if act.slime_requirement != exp.slime_requirement && exp.slime_requirement.is_some() {
+            errors.push(format!(
+                "package `{name}` language requirement changed: lock expects {:?}, resolved {:?}",
+                exp.slime_requirement, act.slime_requirement
+            ));
+        }
+        if let (Some(actual_seq), Some(expected_seq)) =
+            (act.registry_log_seq, exp.registry_log_seq)
+        {
+            if actual_seq != expected_seq {
+                errors.push(format!(
+                    "package `{name}` registry log rollback: lock pins sequence {expected_seq}, resolved {actual_seq}"
+                ));
+            }
+            if let (Some(actual_hash), Some(expected_hash)) =
+                (&act.registry_log_hash, &exp.registry_log_hash)
+            {
+                if actual_hash != expected_hash {
+                    errors.push(format!(
+                        "package `{name}` registry log checkpoint changed: lock pins `{expected_hash}`, resolved `{actual_hash}`"
+                    ));
+                }
+            }
+            if let (Some(actual_pk), Some(expected_pk)) =
+                (&act.registry_log_pubkey, &exp.registry_log_pubkey)
+            {
+                if actual_pk != expected_pk {
+                    errors.push(format!(
+                        "package `{name}` registry log signing key changed: lock pins `{expected_pk}`, resolved `{actual_pk}`"
+                    ));
+                }
+            }
         }
         match (&exp.ed25519_pubkey, &exp.ed25519_sig) {
             (Some(pk), Some(sig)) => {
@@ -423,6 +562,42 @@ fn verify_lockfile_inner(
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+fn opt_u64(
+    tbl: &BTreeMap<String, TomlValue>,
+    key: &str,
+    where_: &str,
+) -> Result<Option<u64>, String> {
+    match tbl.get(key) {
+        None => Ok(None),
+        Some(value) => {
+            let raw = value
+                .as_int()
+                .ok_or_else(|| format!("{where_} `{key}` must be an integer"))?;
+            u64::try_from(raw)
+                .map(Some)
+                .map_err(|_| format!("{where_} `{key}` value {raw} is out of range"))
+        }
+    }
+}
+
+fn opt_u32(
+    tbl: &BTreeMap<String, TomlValue>,
+    key: &str,
+    where_: &str,
+) -> Result<Option<u32>, String> {
+    match tbl.get(key) {
+        None => Ok(None),
+        Some(value) => {
+            let raw = value
+                .as_int()
+                .ok_or_else(|| format!("{where_} `{key}` must be an integer"))?;
+            u32::try_from(raw)
+                .map(Some)
+                .map_err(|_| format!("{where_} `{key}` value {raw} is out of range"))
+        }
     }
 }
 

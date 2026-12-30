@@ -1,0 +1,345 @@
+use super::super::*;
+
+#[derive(Clone, Copy)]
+pub(crate) struct IntrinsicWorkers<'a> {
+    pub(crate) current: Option<&'a task_failure::Workers>,
+    pub(crate) all: &'a task_failure::Workers,
+}
+
+pub(crate) fn emit_intrinsic_function(
+    out: &mut String,
+    m: &Module,
+    f: &Function,
+    options: &CodegenOptions,
+    intr: &slime_mir::MirIntrinsic,
+    ret_hdr: &str,
+    workers: IntrinsicWorkers<'_>,
+) {
+    use slime_mir::MirIntrinsic;
+    let target = options.target;
+    let is_wasm = target == Target::Wasm32;
+    if conc::emit_conc_intrinsic(out, m, f, options, intr, ret_hdr, workers) {
+        let _ = writeln!(out, "}}\n");
+        return;
+    }
+    match intr {
+        MirIntrinsic::FAsinF32 | MirIntrinsic::FAcosF32 | MirIntrinsic::FAsinF64 | MirIntrinsic::FAcosF64 => {
+            let (name, single, ty) = match intr {
+                MirIntrinsic::FAsinF32 => ("asin", true, "float"),
+                MirIntrinsic::FAcosF32 => ("acos", true, "float"),
+                MirIntrinsic::FAsinF64 => ("asin", false, "double"),
+                _ => ("acos", false, "double"),
+            };
+            let symbol = math_symbol(target, name, single);
+            let ff = if f.is_fast_math { " fast" } else { "" };
+            let _ = writeln!(out, "  %r = call{ff} {ty} @{symbol}({ty} %p0)");
+            let _ = writeln!(out, "  ret {ty} %r");
+        }
+        MirIntrinsic::ExternCall { extern_id, args: ext_modes } => {
+            let ext = &m.extern_fns[extern_id.index()];
+            let mut call_args = Vec::with_capacity(ext_modes.len());
+            let mut scalar_writebacks: Vec<(usize, u32, bool)> = Vec::new();
+            for (i, (l, mode)) in f.param_locals().iter().zip(ext_modes.iter()).enumerate() {
+                if matches!(l.ty, Type::Unit) {
+                    continue;
+                }
+                let target_lty = llvm_type(m, &ext.params[i]);
+                match mode {
+                    slime_mir::ExternArgMode::Slice { .. } => {
+                        let ptr_tmp = if abi::indirect(m, &l.ty, options).is_some() {
+                            let hdr = format!("%ehdr{i}");
+                            let _ = writeln!(out, "  {hdr} = load %slime.Slice, ptr %p{i}");
+                            let p = format!("%eptr{i}");
+                            let _ = writeln!(out, "  {p} = extractvalue %slime.Slice {hdr}, 0");
+                            p
+                        } else {
+                            let p = format!("%eptr{i}");
+                            let _ = writeln!(out, "  {p} = extractvalue %slime.Slice %p{i}, 0");
+                            p
+                        };
+                        if target_lty == "ptr" {
+                            call_args.push(format!("ptr {ptr_tmp}"));
+                        } else {
+                            let iv = format!("%eint{i}");
+                            let _ = writeln!(out, "  {iv} = ptrtoint ptr {ptr_tmp} to {target_lty}");
+                            call_args.push(format!("{target_lty} {iv}"));
+                        }
+                    }
+                    slime_mir::ExternArgMode::ScalarRef { mutable, narrow_bits, signed, .. } => {
+                        let pass_ptr = if let Some(bits) = narrow_bits {
+                            let align = bits / 8;
+                            let slot = format!("%eslot{i}");
+                            let _ = writeln!(out, "  {slot} = alloca i{bits}, align {align}");
+                            let _ = writeln!(out, "  %ew{i} = load i32, ptr %p{i}");
+                            let _ = writeln!(out, "  %en{i} = trunc i32 %ew{i} to i{bits}");
+                            let _ = writeln!(out, "  store i{bits} %en{i}, ptr {slot}, align {align}");
+                            if *mutable {
+                                scalar_writebacks.push((i, *bits, *signed));
+                            }
+                            slot
+                        } else {
+                            format!("%p{i}")
+                        };
+                        if target_lty == "ptr" {
+                            call_args.push(format!("ptr {pass_ptr}"));
+                        } else {
+                            let iv = format!("%eint{i}");
+                            let _ = writeln!(out, "  {iv} = ptrtoint ptr {pass_ptr} to {target_lty}");
+                            call_args.push(format!("{target_lty} {iv}"));
+                        }
+                    }
+                    slime_mir::ExternArgMode::Direct => {
+                        call_args.push(format!("{} %p{i}", llvm_type(m, &l.ty)));
+                    }
+                }
+            }
+            let ext_ret = llvm_type(m, &ext.ret);
+            if ext_ret == "{}" {
+                let _ = writeln!(out, "  call void @{}({})", ext.symbol, call_args.join(", "));
+            } else {
+                let _ = writeln!(out, "  %rv = call {ext_ret} @{}({})", ext.symbol, call_args.join(", "));
+            }
+            for (i, bits, signed) in scalar_writebacks {
+                let align = bits / 8;
+                let ext_op = if signed { "sext" } else { "zext" };
+                let _ = writeln!(out, "  %eo{i} = load i{bits}, ptr %eslot{i}, align {align}");
+                let _ = writeln!(out, "  %ex{i} = {ext_op} i{bits} %eo{i} to i32");
+                let _ = writeln!(out, "  store i32 %ex{i}, ptr %p{i}");
+            }
+            if ext_ret == "{}" {
+                let _ = writeln!(out, "  ret void");
+            } else {
+                let _ = writeln!(out, "  ret {ext_ret} %rv");
+            }
+        }
+        MirIntrinsic::SharedNew { inner_ty, .. } => {
+            let (sz, al) = llvm_type_size_align(m, inner_ty, target);
+            let pay_off = slime_mir::align_up(8, al.max(1));
+            let total = pay_off.saturating_add(sz);
+            let lty = llvm_type(m, inner_ty);
+            let _ = writeln!(out, "  %blk = call ptr @__slime_alloc(i64 {total})");
+            let _ = writeln!(out, "  store i64 1, ptr %blk, align 8");
+            if sz > 0 {
+                let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
+                if abi::indirect(m, inner_ty, options).is_some() {
+                    let _ = writeln!(out, "  %val = load {lty}, ptr %p0, align {al}");
+                    let _ = writeln!(out, "  store {lty} %val, ptr %pay, align {al}");
+                } else {
+                    let _ = writeln!(out, "  store {lty} %p0, ptr %pay, align {al}");
+                }
+            }
+            let _ = writeln!(out, "  %h = ptrtoint ptr %blk to i64");
+            let _ = writeln!(out, "  %res = insertvalue {ret_hdr} undef, i64 %h, 0");
+            let _ = writeln!(out, "  ret {ret_hdr} %res");
+        }
+        MirIntrinsic::SharedClone { .. } => {
+            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
+            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  %c0 = load i64, ptr %blk, align 8");
+                let _ = writeln!(out, "  %c1 = add i64 %c0, 1");
+                let _ = writeln!(out, "  store i64 %c1, ptr %blk, align 8");
+            } else {
+                let _ = writeln!(out, "  %old = atomicrmw add ptr %blk, i64 1 monotonic, align 8");
+            }
+            let _ = writeln!(out, "  ret {ret_hdr} %p0");
+        }
+        MirIntrinsic::SharedGet { inner_ty, .. } => {
+            if ret_hdr == "void" {
+                let _ = writeln!(out, "  ret void");
+            } else {
+                let (_, al) = llvm_type_size_align(m, inner_ty, target);
+                let pay_off = slime_mir::align_up(8, al.max(1));
+                let lty = llvm_type(m, inner_ty);
+                let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
+                let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+                let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
+                let _ = writeln!(out, "  %val = load {lty}, ptr %pay, align {al}");
+                let _ = writeln!(out, "  ret {ret_hdr} %val");
+            }
+        }
+        MirIntrinsic::SharedRefCount { .. } => {
+            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
+            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  %rc = load i64, ptr %blk, align 8");
+            } else {
+                let _ = writeln!(out, "  %rc = load atomic i64, ptr %blk acquire, align 8");
+            }
+            let _ = writeln!(out, "  ret i64 %rc");
+        }
+        MirIntrinsic::SharedDrop { inner_ty, drop_fn, .. } => {
+            let (_, al) = llvm_type_size_align(m, inner_ty, target);
+            let pay_off = slime_mir::align_up(8, al.max(1));
+            let lty = llvm_type(m, inner_ty);
+            let _ = writeln!(out, "  %h = extractvalue {} %p0, 0", llvm_type(m, &f.locals[0].ty));
+            let _ = writeln!(out, "  %blk = inttoptr i64 %h to ptr");
+            if is_wasm {
+                let _ = writeln!(out, "  %prev = load i64, ptr %blk, align 8");
+                let _ = writeln!(out, "  %next = sub i64 %prev, 1");
+                let _ = writeln!(out, "  store i64 %next, ptr %blk, align 8");
+            } else {
+                let _ = writeln!(out, "  %prev = atomicrmw sub ptr %blk, i64 1 acq_rel, align 8");
+            }
+            let _ = writeln!(out, "  %last = icmp eq i64 %prev, 1");
+            let _ = writeln!(out, "  br i1 %last, label %free_blk, label %done");
+            let _ = writeln!(out, "free_blk:");
+            if let Some(df) = *drop_fn {
+                let df_fn = &m.functions[df.index()];
+                let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
+                if matches!(df_fn.locals.first().map(|l| &l.ty), Some(Type::Ref { .. }))
+                    || abi::indirect(m, inner_ty, options).is_some()
+                {
+                    let _ = writeln!(out, "  call void @{}(ptr %pay)", df_fn.name);
+                } else {
+                    let _ = writeln!(out, "  %pval = load {lty}, ptr %pay, align {al}");
+                    let _ = writeln!(out, "  call void @{}({lty} %pval)", df_fn.name);
+                }
+            }
+            let _ = writeln!(out, "  call void @__slime_free(ptr %blk)");
+            let _ = writeln!(out, "  br label %done");
+            let _ = writeln!(out, "done:");
+            let _ = writeln!(out, "  ret void");
+        }
+        MirIntrinsic::FatPtrMake { vtable, data_ty, owned, .. } => {
+            let word = if *owned {
+                let (sz, al) = llvm_type_size_align(m, data_ty, target);
+                let alloc_sz = sz.max(8);
+                let lty = llvm_type(m, data_ty);
+                let _ = writeln!(out, "  %blk = call ptr @__slime_alloc(i64 {alloc_sz})");
+                if sz > 0 {
+                    if abi::indirect(m, data_ty, options).is_some() {
+                        let _ = writeln!(out, "  %val = load {lty}, ptr %p0, align {al}");
+                        let _ = writeln!(out, "  store {lty} %val, ptr %blk, align {al}");
+                    } else {
+                        let _ = writeln!(out, "  store {lty} %p0, ptr %blk, align {al}");
+                    }
+                }
+                let _ = writeln!(out, "  %dw = ptrtoint ptr %blk to i64");
+                "%dw"
+            } else {
+                let _ = writeln!(out, "  %dw = ptrtoint ptr %p0 to i64");
+                "%dw"
+            };
+            let _ = writeln!(out, "  %f0 = insertvalue {ret_hdr} undef, i64 {word}, 0");
+            let _ = writeln!(out, "  %f1 = insertvalue {ret_hdr} %f0, i64 {}, 1", vtable.0);
+            let _ = writeln!(out, "  ret {ret_hdr} %f1");
+        }
+        MirIntrinsic::FatPtrCall { fat_struct, method_index, consumes } => {
+            let owned = m.fat_ptr_structs.get(fat_struct).is_some_and(|d| d.owned);
+            let fat_lty = llvm_type(m, &f.locals[0].ty);
+            let _ = writeln!(out, "  %dw = extractvalue {fat_lty} %p0, 0");
+            let _ = writeln!(out, "  %vt = extractvalue {fat_lty} %p0, 1");
+            let _ = writeln!(out, "  %dptr = inttoptr i64 %dw to ptr");
+            let candidates: Vec<_> = m
+                .vtables
+                .iter()
+                .filter_map(|vt| vt.methods.get(*method_index as usize).map(|&mf| (vt, mf)))
+                .collect();
+            let _ = write!(out, "  switch i64 %vt, label %bad_vt [");
+            for (vt, _) in &candidates {
+                let _ = write!(out, " i64 {}, label %vt_{}", vt.id.0, vt.id.0);
+            }
+            let _ = writeln!(out, " ]");
+            let mut phi_arms = Vec::new();
+            for (vt, mf) in &candidates {
+                let mf_fn = &m.functions[mf.index()];
+                let wants_ref = matches!(mf_fn.locals.first().map(|l| &l.ty), Some(Type::Ref { .. }));
+                let c_lty = llvm_type(m, &vt.concrete_ty);
+                let (_, c_al) = llvm_type_size_align(m, &vt.concrete_ty, target);
+                let _ = writeln!(out, "vt_{}:", vt.id.0);
+                let mut call_args = Vec::with_capacity(f.param_count);
+                if wants_ref || abi::indirect(m, &vt.concrete_ty, options).is_some() {
+                    call_args.push("ptr %dptr".to_owned());
+                } else {
+                    let _ = writeln!(out, "  %dv_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
+                    call_args.push(format!("{c_lty} %dv_{}", vt.id.0));
+                }
+                abi::method_arguments(out, m, options, f, mf_fn, vt.id.0, &mut call_args);
+                // A consumed closure must release its environment on both paths.
+                // Its caller checks the flag after this dispatch stub returns.
+                let method = if workers.current.is_some_and(|w| w.contains(*mf)) {
+                    call_args.push("ptr %worker_failed".to_owned());
+                    format!("__slime.worker.{mf}")
+                } else {
+                    mf_fn.name.clone()
+                };
+                if ret_hdr == "void" {
+                    let _ = writeln!(out, "  call void @{method}({})", call_args.join(", "));
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  %rv_{} = call {ret_hdr} @{method}({})",
+                        vt.id.0,
+                        call_args.join(", ")
+                    );
+                    phi_arms.push(format!("[ %rv_{}, %vt_{} ]", vt.id.0, vt.id.0));
+                }
+                if *consumes && owned {
+                    if let Some(df) = vt.drop_fn {
+                        let df_fn = &m.functions[df.index()];
+                        let df_ref = matches!(df_fn.locals.first().map(|l| &l.ty), Some(Type::Ref { .. }));
+                        if df_ref || abi::indirect(m, &vt.concrete_ty, options).is_some() {
+                            let _ = writeln!(out, "  call void @{}(ptr %dptr)", df_fn.name);
+                        } else {
+                            let _ = writeln!(out, "  %dd_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
+                            let _ = writeln!(out, "  call void @{}({c_lty} %dd_{})", df_fn.name, vt.id.0);
+                        }
+                    }
+                    let _ = writeln!(out, "  call void @__slime_free(ptr %dptr)");
+                }
+                let _ = writeln!(out, "  br label %done");
+            }
+            let _ = writeln!(out, "bad_vt:");
+            let _ = writeln!(out, "  call void @llvm.trap()");
+            let _ = writeln!(out, "  unreachable");
+            let _ = writeln!(out, "done:");
+            if ret_hdr == "void" {
+                let _ = writeln!(out, "  ret void");
+            } else {
+                let _ = writeln!(out, "  %out = phi {ret_hdr} {}", phi_arms.join(", "));
+                let _ = writeln!(out, "  ret {ret_hdr} %out");
+            }
+        }
+        MirIntrinsic::FatPtrDrop { fat_struct } => {
+            let owned = m.fat_ptr_structs.get(fat_struct).is_some_and(|d| d.owned);
+            if !owned {
+                let _ = writeln!(out, "  ret void");
+            } else {
+                let fat_lty = llvm_type(m, &f.locals[0].ty);
+                let _ = writeln!(out, "  %dw = extractvalue {fat_lty} %p0, 0");
+                let _ = writeln!(out, "  %vt = extractvalue {fat_lty} %p0, 1");
+                let _ = writeln!(out, "  %dptr = inttoptr i64 %dw to ptr");
+                let drops: Vec<_> = m
+                    .vtables
+                    .iter()
+                    .filter_map(|vt| vt.drop_fn.map(|df| (vt, df)))
+                    .collect();
+                let _ = write!(out, "  switch i64 %vt, label %do_free [");
+                for (vt, _) in &drops {
+                    let _ = write!(out, " i64 {}, label %vt_{}", vt.id.0, vt.id.0);
+                }
+                let _ = writeln!(out, " ]");
+                for (vt, df) in &drops {
+                    let df_fn = &m.functions[df.index()];
+                    let c_lty = llvm_type(m, &vt.concrete_ty);
+                    let (_, c_al) = llvm_type_size_align(m, &vt.concrete_ty, target);
+                    let _ = writeln!(out, "vt_{}:", vt.id.0);
+                    let df_ref = matches!(df_fn.locals.first().map(|l| &l.ty), Some(Type::Ref { .. }));
+                    if df_ref || abi::indirect(m, &vt.concrete_ty, options).is_some() {
+                        let _ = writeln!(out, "  call void @{}(ptr %dptr)", df_fn.name);
+                    } else {
+                        let _ = writeln!(out, "  %dv_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
+                        let _ = writeln!(out, "  call void @{}({c_lty} %dv_{})", df_fn.name, vt.id.0);
+                    }
+                    let _ = writeln!(out, "  br label %do_free");
+                }
+                let _ = writeln!(out, "do_free:");
+                let _ = writeln!(out, "  call void @__slime_free(ptr %dptr)");
+                let _ = writeln!(out, "  ret void");
+            }
+        }
+        _ => {}
+    }
+    let _ = writeln!(out, "}}\n");
+}

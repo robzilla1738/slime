@@ -1,0 +1,1 @@
+slime new <name> [--template app|game|lib|service|dispatch]   Scaffold a new Slime project

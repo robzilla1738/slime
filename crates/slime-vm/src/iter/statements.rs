@@ -1,0 +1,319 @@
+
+use slime_mir::*;
+
+use crate::caps::*;
+use crate::trace::*;
+use crate::value::*;
+use crate::vm::*;
+
+impl<'m> Vm<'m> {
+    pub(crate) fn exec_collection_stmt(
+        &mut self,
+        frame_idx: usize, stmt: &Statement, caps: &mut dyn CapabilityProvider, tracer: &mut Option<&mut dyn WriteTraceHook>,
+    ) -> Result<(), VmError> {
+        match stmt {
+            Statement::TableReserve {
+                table,
+                additional,
+                span,
+            } => {
+                let add = self.eval_operand(frame_idx, additional, *span)?;
+                let n = as_u32(&add, *span)?;
+                let did_alloc = self.with_table_mut(frame_idx, table, *span, |t| Ok(t.reserve(n)))?;
+                if did_alloc {
+                    self.alloc_count += 1;
+                }
+            }
+
+            Statement::TableSet {
+                table,
+                handle,
+                value,
+                span,
+            } => {
+                let h = as_handle(&self.eval_operand(frame_idx, handle, *span)?, *span)?;
+                let val = self.eval_operand(frame_idx, value, *span)?;
+                self.with_table_mut_diag(frame_idx, table, Some(h), None, *span, |t| t.set(h, val))?;
+            }
+
+            Statement::TableSetAt {
+                table,
+                dense_index,
+                value,
+                span,
+            } => {
+                let idx = as_u32(&self.eval_operand(frame_idx, dense_index, *span)?, *span)?;
+                let val = self.eval_operand(frame_idx, value, *span)?;
+                self.with_table_mut_diag(frame_idx, table, None, Some(idx as u64), *span, |t| t.set_at(idx, val))?;
+            }
+
+            Statement::TableRemove {
+                table,
+                handle,
+                dst,
+                span,
+            } => {
+                let h = as_handle(&self.eval_operand(frame_idx, handle, *span)?, *span)?;
+                let removed =
+                    self.with_table_mut_diag(frame_idx, table, Some(h), None, *span, |t| t.remove_stable(h))?;
+                if let Some(d) = dst {
+                    self.write_place(frame_idx, d, Value::Bool(removed), *span, tracer)?;
+                }
+            }
+
+            Statement::TableSwapRemove {
+                table,
+                handle,
+                dst,
+                span,
+            } => {
+                let h = as_handle(&self.eval_operand(frame_idx, handle, *span)?, *span)?;
+                let removed =
+                    self.with_table_mut_diag(frame_idx, table, Some(h), None, *span, |t| t.swap_remove(h))?;
+                if let Some(d) = dst {
+                    self.write_place(frame_idx, d, Value::Bool(removed), *span, tracer)?;
+                }
+            }
+
+            Statement::TableRetainMut {
+                table,
+                callback,
+                extra_args,
+                span,
+            } => {
+                let mut extras = Vec::with_capacity(extra_args.len());
+                for ea in extra_args {
+                    extras.push(self.eval_operand(frame_idx, ea, *span)?);
+                }
+                let orig_len = self.with_table(frame_idx, table, *span, |t| Ok(t.len()))?;
+                let mut keep = Vec::with_capacity(orig_len as usize);
+                for dense_idx in 0..orig_len {
+                    let row = self.with_table(frame_idx, table, *span, |t| Ok(t.read_row(dense_idx as usize)))?;
+                    let tid = self.alloc_temp(row);
+                    let mut cb_args = Vec::with_capacity(1 + extras.len());
+                    cb_args.push(Value::Ref(RefTarget::Temp {
+                        id: tid,
+                        steps: Vec::new(),
+                    }));
+                    cb_args.extend(extras.iter().cloned());
+                    let res = self.call_with_tracer_ref(*callback, cb_args, caps, tracer)?;
+                    let updated = self.take_temp(tid);
+                    self.with_table_mut(frame_idx, table, *span, |t| {
+                        t.write_row(dense_idx as usize, updated)
+                    })?;
+                    keep.push(as_bool(&res, *span)?);
+                }
+                let removed = self.with_table_mut(frame_idx, table, *span, |t| {
+                    let removed = Releases::discarded(&t.columns, &keep);
+                    t.compact_by_mask(&keep);
+                    Ok(removed)
+                })?;
+                self.account_releases(removed);
+            }
+
+            Statement::ColumnsReserve { columns, additional, span } => {
+                let n = as_u32(&self.eval_operand(frame_idx, additional, *span)?, *span)?;
+                let did_alloc = self.with_columns_mut(frame_idx, columns, *span, |c| c.reserve(n))?;
+                if did_alloc {
+                    self.alloc_count += 1;
+                }
+            }
+
+            Statement::ColumnsClear { columns, span } => {
+                let removed = self.with_columns_mut(frame_idx, columns, *span, |c| {
+                    let removed = Releases::discarded(&c.columns, &[]);
+                    c.clear();
+                    Ok(removed)
+                })?;
+                self.account_releases(removed);
+            }
+
+            Statement::ColumnsPush { columns, value, span } => {
+                let val = self.eval_operand(frame_idx, value, *span)?;
+                let did_alloc = self.with_columns_mut(frame_idx, columns, *span, |c| c.push(val))?;
+                if did_alloc {
+                    self.alloc_count += 1;
+                }
+            }
+
+            Statement::ColumnsSetAt { columns, index, value, span } => {
+                let idx = as_u32(&self.eval_operand(frame_idx, index, *span)?, *span)?;
+                let val = self.eval_operand(frame_idx, value, *span)?;
+                self.with_columns_mut_diag(frame_idx, columns, Some(idx as u64), *span, |c| c.set_at(idx, val))?;
+            }
+
+            Statement::ColumnsPop { columns, dst, span } => {
+                let popped = self.with_columns_mut_diag(frame_idx, columns, Some(0), *span, |c| c.pop())?;
+                if let Some(d) = dst {
+                    self.write_place(frame_idx, d, popped, *span, tracer)?;
+                } else {
+                    self.drop_value(popped);
+                }
+            }
+
+            Statement::ColumnsRemove { columns, index, dst, span } => {
+                let idx = as_u32(&self.eval_operand(frame_idx, index, *span)?, *span)?;
+                let removed = self.with_columns_mut_diag(frame_idx, columns, Some(idx as u64), *span, |c| c.remove_stable(idx))?;
+                if let Some(d) = dst {
+                    self.write_place(frame_idx, d, removed, *span, tracer)?;
+                } else {
+                    self.drop_value(removed);
+                }
+            }
+
+            Statement::ColumnsSwapRemove { columns, index, dst, span } => {
+                let idx = as_u32(&self.eval_operand(frame_idx, index, *span)?, *span)?;
+                let removed = self.with_columns_mut_diag(frame_idx, columns, Some(idx as u64), *span, |c| c.swap_remove(idx))?;
+                if let Some(d) = dst {
+                    self.write_place(frame_idx, d, removed, *span, tracer)?;
+                } else {
+                    self.drop_value(removed);
+                }
+            }
+
+            Statement::ColumnsRetainMut { columns, callback, extra_args, span } => {
+                let mut extras = Vec::with_capacity(extra_args.len());
+                for ea in extra_args {
+                    extras.push(self.eval_operand(frame_idx, ea, *span)?);
+                }
+                let orig_len = self.with_columns(frame_idx, columns, *span, |c| Ok(c.len()))?;
+                let mut keep = Vec::with_capacity(orig_len as usize);
+                for idx in 0..orig_len {
+                    let row = self.with_columns(frame_idx, columns, *span, |c| Ok(c.read_row(idx as usize)))?;
+                    let tid = self.alloc_temp(row);
+                    let mut cb_args = Vec::with_capacity(1 + extras.len());
+                    cb_args.push(Value::Ref(RefTarget::Temp { id: tid, steps: Vec::new() }));
+                    cb_args.extend(extras.iter().cloned());
+                    let res = self.call_with_tracer_ref(*callback, cb_args, caps, tracer)?;
+                    let updated = self.take_temp(tid);
+                    self.with_columns_mut(frame_idx, columns, *span, |c| c.write_row(idx as usize, updated))?;
+                    keep.push(as_bool(&res, *span)?);
+                }
+                let removed = self.with_columns_mut(frame_idx, columns, *span, |c| {
+                    let removed = Releases::discarded(&c.columns, &keep);
+                    c.compact_by_mask(&keep);
+                    Ok(removed)
+                })?;
+                self.account_releases(removed);
+            }
+
+            Statement::ColumnsWithAt {
+                columns,
+                index,
+                mutable,
+                callback,
+                extra_args,
+                dst,
+                span,
+            } => {
+                let idx = as_u32(&self.eval_operand(frame_idx, index, *span)?, *span)?;
+                let mut extras = Vec::with_capacity(extra_args.len());
+                for ea in extra_args {
+                    extras.push(self.eval_operand(frame_idx, ea, *span)?);
+                }
+                let row = self.with_columns_diag(frame_idx, columns, Some(idx as u64), *span, |c| {
+                    if idx >= c.len() {
+                        return Err(TrapCode::OutOfBounds);
+                    }
+                    Ok(c.read_row(idx as usize))
+                })?;
+                let tid = self.alloc_temp(row);
+                let mut cb_args = Vec::with_capacity(1 + extras.len());
+                cb_args.push(Value::Ref(RefTarget::Temp { id: tid, steps: Vec::new() }));
+                cb_args.extend(extras);
+                let res = self.call_with_tracer_ref(*callback, cb_args, caps, tracer)?;
+                let updated = self.take_temp(tid);
+                if *mutable {
+                    self.with_columns_mut(frame_idx, columns, *span, |c| {
+                        c.write_row(idx as usize, updated)
+                    })?;
+                }
+                if let Some(d) = dst {
+                    self.write_place(frame_idx, d, res, *span, tracer)?;
+                }
+            }
+
+            Statement::TablePairMut {
+                table,
+                handle_a,
+                handle_b,
+                callback,
+                extra_args,
+                span,
+            } => {
+                let ha = as_handle(&self.eval_operand(frame_idx, handle_a, *span)?, *span)?;
+                let hb = as_handle(&self.eval_operand(frame_idx, handle_b, *span)?, *span)?;
+                let mut extras = Vec::with_capacity(extra_args.len());
+                for ea in extra_args {
+                    extras.push(self.eval_operand(frame_idx, ea, *span)?);
+                }
+                let (da, db) =
+                    self.with_table_diag(frame_idx, table, Some(ha), None, *span, |t| t.resolve_pair_mut(ha, hb))?;
+                let row_a = self.with_table(frame_idx, table, *span, |t| Ok(t.read_row(da)))?;
+                let row_b = self.with_table(frame_idx, table, *span, |t| Ok(t.read_row(db)))?;
+                let ta = self.alloc_temp(row_a);
+                let tb = self.alloc_temp(row_b);
+                let mut cb_args = Vec::with_capacity(2 + extras.len());
+                cb_args.push(Value::Ref(RefTarget::Temp {
+                    id: ta,
+                    steps: Vec::new(),
+                }));
+                cb_args.push(Value::Ref(RefTarget::Temp {
+                    id: tb,
+                    steps: Vec::new(),
+                }));
+                cb_args.extend(extras);
+                let _ = self.call_with_tracer_ref(*callback, cb_args, caps, tracer)?;
+                let ua = self.take_temp(ta);
+                let ub = self.take_temp(tb);
+                self.with_table_mut(frame_idx, table, *span, |t| {
+                    t.write_row(da, ua)?;
+                    t.write_row(db, ub)
+                })?;
+            }
+
+            Statement::TableForEachPairMut {
+                table,
+                callback,
+                extra_args,
+                span,
+            } => {
+                let mut extras = Vec::with_capacity(extra_args.len());
+                for ea in extra_args {
+                    extras.push(self.eval_operand(frame_idx, ea, *span)?);
+                }
+                let len = self.with_table(frame_idx, table, *span, |t| Ok(t.len()))?;
+                for i in 0..len {
+                    for j in (i + 1)..len {
+                        let row_a = self
+                            .with_table(frame_idx, table, *span, |t| Ok(t.read_row(i as usize)))?;
+                        let row_b = self
+                            .with_table(frame_idx, table, *span, |t| Ok(t.read_row(j as usize)))?;
+                        let ta = self.alloc_temp(row_a);
+                        let tb = self.alloc_temp(row_b);
+                        let mut cb_args = Vec::with_capacity(2 + extras.len());
+                        cb_args.push(Value::Ref(RefTarget::Temp {
+                            id: ta,
+                            steps: Vec::new(),
+                        }));
+                        cb_args.push(Value::Ref(RefTarget::Temp {
+                            id: tb,
+                            steps: Vec::new(),
+                        }));
+                        cb_args.extend(extras.iter().cloned());
+                        let _ = self.call_with_tracer_ref(*callback, cb_args, caps, tracer)?;
+                        let ua = self.take_temp(ta);
+                        let ub = self.take_temp(tb);
+                        self.with_table_mut(frame_idx, table, *span, |t| {
+                            t.write_row(i as usize, ua)?;
+                            t.write_row(j as usize, ub)
+                        })?;
+                    }
+                }
+            }
+
+            _ => unreachable!("statement routed to wrong operation group"),
+        }
+        Ok(())
+    }
+}

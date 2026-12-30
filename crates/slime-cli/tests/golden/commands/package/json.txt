@@ -1,0 +1,1 @@
+{"schema_version":1,"command":"package","name":"demo","id":"dev.slime.demo","slug":"demo","version":"1.0.0","arch":"amd64","signing_note":"unsigned (set SLIME_SIGN_CMD or --sign-cmd to sign with your certificate)","artifacts":[{"format":"appdir","path":"./demo.AppDir","bytes":787930,"signed":false}]}

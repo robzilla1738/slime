@@ -1,0 +1,1 @@
+slime guide [--section TOPIC] [--list] [--json]      Read embedded Slime Agent Guide (SKILL.md)

@@ -1,0 +1,1 @@
+{"file":"tests.slime","backend":"vm","jit_verify":false,"gpu_oracle":false,"passed":1,"failed":0,"executed":1,"reused":0,"elapsed_ms":0,"tests":[{"name":"adds","passed":true,"elapsed_ms":0,"error":null}]}

@@ -1,0 +1,628 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use slime_mir::{TrapCode, TrapOperandKind, Type};
+use slime_vm::Value;
+
+use crate::layout::{
+    array_elem_stride, marshal_value_with_cols, type_size_abi,
+    unmarshal_value_with_cols,
+};
+use crate::shadow::{
+    RegionKind, RetireReason,
+};
+use crate::trampoline::{
+    read_arg_bytes, with_bytes, with_bytes_mut, with_host_mut,
+    with_str, with_u32_slice, with_u64_slice, write_raw_u32, write_raw_u64, AlignedBuf, JitContext,
+};
+use crate::runtime::*;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) extern "C" fn rt_capability_call(
+    ctx: *mut JitContext,
+    cap_ptr: *const u8,
+    cap_len: u32,
+    method_ptr: *const u8,
+    method_len: u32,
+    arg_types_ptr: *const u32,
+    arg_vals_ptr: *const u64,
+    arg_count: u32,
+    ret_type_idx: u32,
+    out_ptr: *mut u8,
+    out_len: u32,
+) -> u32 {
+    if arg_count > 0 {
+        let st = with_host_mut(ctx, |host| {
+            host.shadow_check_read(arg_vals_ptr.cast::<u8>(), arg_count as usize * 8)
+                .err()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+        if st != 0 {
+            return st;
+        }
+    }
+    let Some(cap) = with_str(cap_ptr, cap_len as usize, str::to_string) else {
+        return err_code(TrapCode::Panic);
+    };
+    let Some(method) = with_str(method_ptr, method_len as usize, str::to_string) else {
+        return err_code(TrapCode::Panic);
+    };
+    let Some(arg_type_ids) = with_u32_slice(arg_types_ptr, arg_count as usize, |s| s.to_vec()) else {
+        return err_code(TrapCode::Panic);
+    };
+    let Some(arg_raws) = with_u64_slice(arg_vals_ptr, arg_count as usize, |s| s.to_vec()) else {
+        return err_code(TrapCode::Panic);
+    };
+
+    with_host_mut(ctx, |host| {
+        let mut vals = Vec::with_capacity(arg_count as usize);
+        let mut slice_ptrs: Vec<Option<(*mut u8, usize, usize)>> = Vec::with_capacity(arg_count as usize);
+        for (&tid, &raw) in arg_type_ids.iter().zip(arg_raws.iter()) {
+            let Some(ty) = host.read_type(tid as usize).cloned() else {
+                return err_code(TrapCode::Panic);
+            };
+            let mut sptr = None;
+            let v = match ty {
+                Type::Unit => Value::Unit,
+                Type::Bool => Value::Bool(raw != 0),
+                Type::I32 => Value::I32(raw as u32 as i32),
+                Type::U32 => Value::U32(raw as u32),
+                Type::I64 => Value::I64(raw as i64),
+                Type::U64 => Value::U64(raw),
+                Type::F32 => Value::F32(f32::from_bits(raw as u32)),
+                Type::F64 => Value::F64(f64::from_bits(raw)),
+                Type::Func(_) => Value::Func(slime_mir::FuncId(raw as u32)),
+                Type::Slice { ref elem, .. } => {
+                    let stride = array_elem_stride(&host.module, elem).unwrap_or(1) as usize;
+                    if let Err(st) = host.shadow_check_read(raw as *const u8, 16) {
+                        return st;
+                    }
+                    let hdr = read_arg_bytes(raw as *const u8, 16, |b| {
+                        let ptr = u64::from_ne_bytes(b[0..8].try_into().unwrap_or([0; 8])) as usize;
+                        let len = u64::from_ne_bytes(b[8..16].try_into().unwrap_or([0; 8])) as usize;
+                        (ptr, len)
+                    });
+                    let Some((data_ptr, len)) = hdr else {
+                        return err_code(TrapCode::Panic);
+                    };
+                    let byte_len = len.saturating_mul(stride);
+                    if byte_len > 0 {
+                        if let Err(st) = host.shadow_check_read(data_ptr as *const u8, byte_len) {
+                            return st;
+                        }
+                    }
+                    let Some(raw_bytes) = read_arg_bytes(data_ptr as *const u8, byte_len, |b| b.to_vec()) else {
+                        return err_code(TrapCode::Panic);
+                    };
+                    sptr = Some((data_ptr as *mut u8, len, stride));
+                    let elems = (0..len)
+                        .map(|i| {
+                            let off = i * stride;
+                            let v = if stride >= 4 {
+                                u32::from_ne_bytes(raw_bytes[off..off + 4].try_into().unwrap_or([0; 4]))
+                            } else {
+                                u32::from(raw_bytes[off])
+                            };
+                            Value::U32(v)
+                        })
+                        .collect();
+                    Value::Array(elems)
+                }
+                Type::Columns(_) => {
+                    let Some(cols) = host.fetch_columns(raw) else {
+                        return err_code(TrapCode::StaleHandle);
+                    };
+                    Value::Columns(cols)
+                }
+                _ => {
+                    let Ok(sz) = type_size_abi(&host.module, &ty) else {
+                        return err_code(TrapCode::Panic);
+                    };
+                    if let Err(st) = host.shadow_check_read(raw as *const u8, sz as usize) {
+                        return st;
+                    }
+                    let decoded = read_arg_bytes(raw as *const u8, sz as usize, |b| {
+                        unmarshal_value_with_cols(
+                            &host.module,
+                            &ty,
+                            b,
+                            &|id| host.fetch_table(id),
+                            &|id| host.fetch_columns(id),
+                        )
+                    });
+                    match decoded {
+                        Some(Ok(v)) => v,
+                        Some(Err(code)) => return err_code(code),
+                        None => return err_code(TrapCode::Panic),
+                    }
+                }
+            };
+            slice_ptrs.push(sptr);
+            vals.push(v);
+        }
+
+        let read_wb = if (cap == "Fs" && method == "file_read")
+            || (cap == "Net" && method == "tcpstream_read")
+            || (cap == "Tls" && method == "tlsstream_read")
+        {
+            slice_ptrs.get(1).copied().flatten()
+        } else {
+            None
+        };
+        let (call_method, call_vals): (&str, Vec<Value>) = if let Some((_, cap_len, _)) = read_wb {
+            let mut cv = vec![vals[0].clone(), Value::U64(cap_len as u64)];
+            if cap == "Net" {
+                if let Some(dl) = vals.get(2) {
+                    cv.push(dl.clone());
+                }
+            }
+            let mname = match cap.as_str() {
+                "Fs" => "file_read_into",
+                "Net" => "tcpstream_read_into",
+                _ => "tlsstream_read_into",
+            };
+            (mname, cv)
+        } else {
+            (method.as_str(), vals)
+        };
+
+        let call_res = host.call_capability(&cap, call_method, call_vals);
+        let mut val = match call_res {
+            Some(Ok(v)) => v,
+            Some(Err(code)) => {
+                host.record_rt_trap_ops(
+                    TrapOperandKind::None,
+                    0,
+                    0,
+                    Some(format!("capability call `{cap}.{method}` failed")),
+                );
+                return err_code(code);
+            }
+            None => {
+                host.record_rt_trap_ops(
+                    TrapOperandKind::None,
+                    0,
+                    0,
+                    Some(format!("capability call `{cap}.{method}` failed")),
+                );
+                return err_code(TrapCode::MissingCapability);
+            }
+        };
+
+        if let Some((buf_ptr, cap_len, stride)) = read_wb {
+            if let Value::Enum { id, variant: 0, ref payload } = val {
+                let bytes: Vec<u8> = match payload.first() {
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .filter_map(|v| match v {
+                            Value::U32(b) => Some(*b as u8),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let n = bytes.len().min(cap_len);
+                let byte_n = n.saturating_mul(stride);
+                if byte_n > 0 {
+                    if let Err(st) = host.shadow_check_write(buf_ptr, byte_n) {
+                        return st;
+                    }
+                    if with_bytes_mut(buf_ptr, byte_n, |dst| {
+                        if stride >= 4 {
+                            for (i, &b) in bytes[..n].iter().enumerate() {
+                                dst[i * stride..i * stride + 4].copy_from_slice(&u32::from(b).to_ne_bytes());
+                            }
+                        } else {
+                            dst[..n].copy_from_slice(&bytes[..n]);
+                        }
+                    }).is_none() {
+                        return err_code(TrapCode::Panic);
+                    }
+                }
+                val = Value::Enum { id, variant: 0, payload: vec![Value::U64(n as u64)] };
+            }
+        }
+
+        if ret_type_idx != u32::MAX {
+            if let Err(st) = host.shadow_check_write(out_ptr, out_len as usize) {
+                return st;
+            }
+            let Some(ret_ty) = host.read_type(ret_type_idx as usize).cloned() else {
+                return err_code(TrapCode::Panic);
+            };
+            slime_vm::normalize_cap_value(&host.module, &ret_ty, &mut val);
+            let module = Arc::clone(&host.module);
+            let mut new_tables = Vec::new();
+            let mut new_cols = Vec::new();
+            let mut next_id = host.next_table_handle;
+            let mut next_col_id = host.next_columns_handle;
+            let marshalled = with_bytes_mut(out_ptr, out_len as usize, |dst| {
+                marshal_value_with_cols(
+                    &module,
+                    &ret_ty,
+                    &val,
+                    dst,
+                    &mut |tbl| {
+                        let (_, _, nt_ty) = table_elem_ty_for_id(&module, tbl.table_id)?;
+                        let id = next_id;
+                        next_id += 1;
+                        new_tables.push((id, tbl.clone(), nt_ty));
+                        Ok(id)
+                    },
+                    &mut |elem_ty, cols| {
+                        let id = next_col_id;
+                        next_col_id += 1;
+                        new_cols.push((id, cols.clone(), elem_ty.clone()));
+                        Ok(id)
+                    },
+                )
+            });
+            let res = match marshalled {
+                Some(Ok(())) => host.commit_nested_handles(next_id, new_tables, next_col_id, new_cols),
+                Some(Err(code)) => Err(code),
+                None => Err(TrapCode::Panic),
+            };
+            if let Err(code) = res {
+                return err_code(code);
+            }
+        }
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+pub(crate) extern "C" fn rt_mark_tainted(ctx: *mut JitContext) -> u32 {
+    with_host_mut(ctx, |host| {
+        host.boundary_tainted = true;
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+pub(crate) extern "C" fn rt_shared_new(
+    ctx: *mut JitContext,
+    src_ptr: *const u8,
+    byte_len: u32,
+    _align: u32,
+    out_handle_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let n = byte_len as usize;
+        let mut buf = AlignedBuf::new_zeroed(n);
+        if n > 0 {
+            let copied = with_bytes(src_ptr, n, |src| {
+                buf.as_bytes_mut()[..n].copy_from_slice(src);
+            });
+            if copied.is_none() {
+                return TrapCode::Panic as u32;
+            }
+        }
+        let id = host.sync.next_shared_id.fetch_add(1, Ordering::Relaxed);
+        host.alloc_count += 1;
+        host.sync
+            .shared_cells
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, (Arc::new(AtomicU64::new(1)), buf));
+        if write_raw_u64(out_handle_ptr, id) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+pub(crate) extern "C" fn rt_shared_clone(
+    ctx: *mut JitContext,
+    handle: u64,
+    out_handle_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((rc, _)) = cells.get(&handle) else {
+            return TrapCode::StaleHandle as u32;
+        };
+        rc.fetch_add(1, Ordering::Relaxed);
+        drop(cells);
+        if write_raw_u64(out_handle_ptr, handle) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+pub(crate) extern "C" fn rt_shared_get(
+    ctx: *mut JitContext,
+    handle: u64,
+    out_ptr: *mut u8,
+    byte_len: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, buf)) = cells.get(&handle) else {
+            return TrapCode::StaleHandle as u32;
+        };
+        let n = byte_len as usize;
+        if n == 0 {
+            return 0;
+        }
+        if n > buf.as_bytes().len() {
+            return TrapCode::OutOfBounds as u32;
+        }
+        if with_bytes_mut(out_ptr, n, |dst| {
+            dst.copy_from_slice(&buf.as_bytes()[..n]);
+        })
+        .is_some()
+        {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+pub(crate) extern "C" fn rt_shared_rc(ctx: *mut JitContext, handle: u64, out_rc_ptr: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        let rc = host
+            .sync
+            .shared_cells
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle)
+            .map_or(0, |(c, _)| c.load(Ordering::Acquire));
+        if write_raw_u64(out_rc_ptr, rc) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+pub(crate) extern "C" fn rt_shared_drop_take(
+    ctx: *mut JitContext,
+    handle: u64,
+    out_payload_ptr: *mut u8,
+    byte_len: u32,
+    out_is_last_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let removed = {
+            let mut cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((rc, _)) = cells.get(&handle) else {
+                return TrapCode::StaleHandle as u32;
+            };
+            if rc.fetch_sub(1, Ordering::AcqRel) == 1 {
+                cells.remove(&handle).map(|(_, buf)| buf)
+            } else {
+                None
+            }
+        };
+        if let Some(buf) = removed {
+            let n = byte_len as usize;
+            if n > buf.as_bytes().len() {
+                return TrapCode::OutOfBounds as u32;
+            }
+            if n > 0
+                && with_bytes_mut(out_payload_ptr, n, |dst| {
+                    dst.copy_from_slice(&buf.as_bytes()[..n]);
+                })
+                .is_none()
+            {
+                return TrapCode::Panic as u32;
+            }
+            host.free_count += 1;
+            host.drop_count += 1;
+            if write_raw_u32(out_is_last_ptr, 1) {
+                0
+            } else {
+                TrapCode::Panic as u32
+            }
+        } else if write_raw_u32(out_is_last_ptr, 0) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+pub(crate) extern "C" fn rt_fat_alloc(
+    ctx: *mut JitContext,
+    src_ptr: *const u8,
+    byte_len: u32,
+    _vtable_id: u32,
+    out_data_id_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let n = byte_len as usize;
+        let mut buf = AlignedBuf::new_zeroed(n);
+        if n > 0 {
+            let copied = with_bytes(src_ptr, n, |src| {
+                buf.as_bytes_mut()[..n].copy_from_slice(src);
+            });
+            if copied.is_none() {
+                return TrapCode::Panic as u32;
+            }
+        }
+        let id = host.next_fat_id;
+        host.next_fat_id += 1;
+        host.alloc_count += 1;
+        let (sid, _) = host.shadow.register_heap(
+            None,
+            buf.as_mut_ptr() as usize,
+            n,
+            RegionKind::HeapCell,
+            true,
+            true,
+        );
+        host.fat_cells.insert(id, (buf, sid));
+        if write_raw_u64(out_data_id_ptr, id) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+pub(crate) extern "C" fn rt_fat_resolve(
+    ctx: *mut JitContext,
+    data_id: u64,
+    owned: u32,
+    out_ptr: *mut u8,
+) -> u32 {
+    if owned == 0 {
+        return if write_raw_u64(out_ptr, data_id) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        };
+    }
+    with_host_mut(ctx, |host| {
+        let Some((buf, _)) = host.fat_cells.get_mut(&data_id) else {
+            return TrapCode::StaleHandle as u32;
+        };
+        let ptr_val = buf.as_mut_ptr() as usize as u64;
+        if write_raw_u64(out_ptr, ptr_val) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+pub(crate) extern "C" fn rt_fat_free(ctx: *mut JitContext, data_id: u64, owned: u32) -> u32 {
+    if owned == 0 {
+        return 0;
+    }
+    with_host_mut(ctx, |host| {
+        let Some((_, sid)) = host.fat_cells.remove(&data_id) else {
+            return TrapCode::StaleHandle as u32;
+        };
+        if sid != 0 {
+            host.shadow.retire_heap(sid, RetireReason::Freed);
+        }
+        host.free_count += 1;
+        host.drop_count += 1;
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+pub(crate) extern "C" fn rt_extern_pack_slice(
+    ctx: *mut JitContext,
+    slice_hdr: *const u8,
+    narrow_bits: u32,
+    out_id_ptr: *mut u8,
+    out_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some((base_addr, count)) = read_slice_header(slice_hdr) else {
+            return TrapCode::Panic as u32;
+        };
+        let bytes_per_elem = match narrow_bits {
+            8 => 1usize,
+            16 => 2usize,
+            _ => return TrapCode::Panic as u32,
+        };
+        let packed_len = match count.checked_mul(bytes_per_elem) {
+            Some(n) => n,
+            None => return TrapCode::IntegerOverflow as u32,
+        };
+        let mut buf = AlignedBuf::new_zeroed(packed_len);
+        if count > 0 {
+            let wide_len = match count.checked_mul(4) {
+                Some(n) => n,
+                None => return TrapCode::IntegerOverflow as u32,
+            };
+            let ok = with_bytes(base_addr as *const u8, wide_len, |raw| {
+                let dst = buf.as_bytes_mut();
+                for (i, &chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
+                    let word = u32::from_ne_bytes(chunk);
+                    if narrow_bits == 8 {
+                        dst[i] = word as u8;
+                    } else {
+                        let le = (word as u16).to_le_bytes();
+                        dst[i * 2] = le[0];
+                        dst[i * 2 + 1] = le[1];
+                    }
+                }
+            });
+            if ok.is_none() {
+                return TrapCode::OutOfBounds as u32;
+            }
+        }
+        let ptr_val = buf.as_mut_ptr() as usize as u64;
+        let id = host.next_extern_scratch_id;
+        host.next_extern_scratch_id = id.wrapping_add(1).max(1);
+        host.extern_scratch.insert(id, buf);
+        if write_raw_u64(out_id_ptr, id) && write_raw_u64(out_ptr, ptr_val) {
+            0
+        } else {
+            host.extern_scratch.remove(&id);
+            TrapCode::Panic as u32
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+pub(crate) extern "C" fn rt_extern_unpack_slice(
+    ctx: *mut JitContext,
+    scratch_id: u64,
+    slice_hdr: *const u8,
+    narrow_bits: u32,
+    writeback: u32,
+    signed: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some(buf) = host.extern_scratch.remove(&scratch_id) else {
+            return TrapCode::StaleHandle as u32;
+        };
+        if writeback == 0 {
+            return 0;
+        }
+        let bytes_per_elem = match narrow_bits {
+            8 => 1usize,
+            16 => 2usize,
+            _ => return TrapCode::Panic as u32,
+        };
+        let Some((base_addr, count)) = read_slice_header(slice_hdr) else {
+            return TrapCode::Panic as u32;
+        };
+        if count > 0 {
+            let Some(packed_len) = count.checked_mul(bytes_per_elem) else {
+                return TrapCode::IntegerOverflow as u32;
+            };
+            let Some(wide_len) = count.checked_mul(4) else {
+                return TrapCode::IntegerOverflow as u32;
+            };
+            let src = buf.as_bytes();
+            if src.len() < packed_len {
+                return TrapCode::OutOfBounds as u32;
+            }
+            let ok = with_bytes_mut(base_addr as *mut u8, wide_len, |dst| {
+                for (i, chunk) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let word = match (narrow_bits, signed != 0) {
+                        (8, false) => u32::from(src[i]),
+                        (8, true) => src[i] as i8 as i32 as u32,
+                        (16, false) => u32::from(u16::from_le_bytes([src[i * 2], src[i * 2 + 1]])),
+                        (16, true) => i16::from_le_bytes([src[i * 2], src[i * 2 + 1]]) as i32 as u32,
+                        _ => unreachable!("narrow_bits validated as 8 or 16"),
+                    };
+                    *chunk = word.to_ne_bytes();
+                }
+            });
+            if ok.is_none() {
+                return TrapCode::OutOfBounds as u32;
+            }
+        }
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+pub(crate) fn read_slice_header(slice_hdr: *const u8) -> Option<(usize, usize)> {
+    with_bytes(slice_hdr, crate::NATIVE_SLICE_SIZE as usize, |raw| {
+        let p_off = crate::NATIVE_SLICE_PTR_OFF as usize;
+        let l_off = crate::NATIVE_SLICE_LEN_OFF as usize;
+        let base = u64::from_ne_bytes(raw[p_off..p_off + 8].try_into().ok()?) as usize;
+        let len = u64::from_ne_bytes(raw[l_off..l_off + 8].try_into().ok()?) as usize;
+        Some((base, len))
+    })
+    .flatten()
+}

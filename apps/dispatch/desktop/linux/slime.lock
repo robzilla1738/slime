@@ -2,18 +2,22 @@
 lock_version = 1
 toolchain = "slime-0.0.10"
 targets = ["native", "web"]
+interface_version = 1
+type_projection_version = 1
 
 [[package]]
 name = "dispatch_score"
 version = "0.1.0"
-source = "path:dispatch_score"
+source = "sha256:7aec0553c63ec04d565ed86874a5d48bce30e7254fbf4b7fff9d4ed99a8a1f7c"
 sha256 = "7aec0553c63ec04d565ed86874a5d48bce30e7254fbf4b7fff9d4ed99a8a1f7c"
 dependencies = []
+origin = "path"
 
 [[package]]
 name = "dispatch_viewer"
 version = "0.1.0"
-source = "path:dispatch_viewer"
+source = "sha256:d7039bf79032e6b48f32f6383481245ec2072b60004fc37c3fe3c79cf88f0fe8"
 sha256 = "d7039bf79032e6b48f32f6383481245ec2072b60004fc37c3fe3c79cf88f0fe8"
 dependencies = ["dispatch_score"]
 capabilities = ["Desktop", "Process", "Stdio"]
+origin = "path"
