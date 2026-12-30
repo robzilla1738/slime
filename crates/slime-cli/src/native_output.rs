@@ -21,8 +21,18 @@ pub(crate) fn archive(
     object: &Path,
     math: &[PathBuf],
 ) -> io::Result<std::process::Output> {
-    let mode = if cfg!(target_os = "linux") { "rcsD" } else { "rcs" };
-    std::process::Command::new("ar")
+    // Windows runners install LLVM rather than GNU binutils; `llvm-ar`
+    // creates the same deterministic archive format that clang and lld-link
+    // consume. Keep the host `ar` elsewhere so Swift slices and Unix archives
+    // keep their existing toolchain behavior.
+    let (tool, mode) = if cfg!(windows) {
+        ("llvm-ar", "rcsD")
+    } else if cfg!(target_os = "linux") {
+        ("ar", "rcsD")
+    } else {
+        ("ar", "rcs")
+    };
+    std::process::Command::new(tool)
         .env("ZERO_AR_DATE", "1")
         .arg(mode)
         .arg(output)

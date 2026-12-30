@@ -277,8 +277,14 @@ int main(void) {
 "#,
     )
     .expect("write harness");
-    let build = Command::new("clang")
-        .args(["-O2", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
+    let mut build = Command::new("clang");
+    // Windows MSVC CI's clang has no linkable/runnable ASan+UBSan runtime
+    // (LNK1181 / STATUS_ENTRYPOINT_NOT_FOUND); run the same allocation-counting
+    // harness uninstrumented on Windows so the non-ASan assertions execute.
+    build.args(["-O2"]);
+    #[cfg(not(target_os = "windows"))]
+    build.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
+    let build = build
         .arg("-x").arg("ir").arg(&ll)
         .arg("-x").arg("c").arg(&harness)
         .arg("-o").arg(&bin)
@@ -548,18 +554,18 @@ fn slice_validation_untaken_branch_and_trap_priority_contract() {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
-#include <unistd.h>
 typedef struct { const int32_t *ptr; uint64_t len; } Slice;
+#if defined(_WIN32)
+/* Raw LLVM Win64 aggregates expand into integer registers; MSVC C passes
+   16-byte structs by reference. Declare the flattened register ABI. */
+extern int32_t cond_read(uint8_t flag, const int32_t *ptr, uint64_t len);
+extern uint32_t cond_len(uint8_t flag, const int32_t *ptr, uint64_t len);
+#define cond_read(flag, s) cond_read((flag), (s).ptr, (s).len)
+#define cond_len(flag, s) cond_len((flag), (s).ptr, (s).len)
+#else
 extern int32_t cond_read(uint8_t flag, Slice s);
 extern uint32_t cond_len(uint8_t flag, Slice s);
-static int run_child(void (*fn)(void)) {
-    pid_t pid = fork();
-    if (pid == 0) { fn(); _Exit(0); }
-    int status = 0;
-    waitpid(pid, &status, 0);
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
+#endif
 static int32_t g_data[4] = { 17, 23, 31, 41 };
 static void t_null_oob(void) { Slice s = { 0, 5 }; (void)cond_read(1, s); }
 static void t_misalign(void) { Slice s = { (const int32_t *)((uintptr_t)g_data + 2), 1 }; (void)cond_read(1, s); }
@@ -568,7 +574,17 @@ static void t_ovf_over_align(void) { Slice s = { (const int32_t *)((uintptr_t)g_
 static void t_ovf_over_null(void) { Slice s = { 0, (uint64_t)UINT32_MAX + 1 }; (void)cond_read(1, s); }
 static void t_wrap_over_align(void) { Slice s = { (const int32_t *)(UINTPTR_MAX - 1), 1 }; (void)cond_read(1, s); }
 static void t_empty_oob(void) { Slice s = { 0, 0 }; (void)cond_read(1, s); }
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        if (strcmp(argv[1], "null_oob") == 0) t_null_oob();
+        else if (strcmp(argv[1], "misalign") == 0) t_misalign();
+        else if (strcmp(argv[1], "len_ovf") == 0) t_len_ovf();
+        else if (strcmp(argv[1], "ovf_over_align") == 0) t_ovf_over_align();
+        else if (strcmp(argv[1], "ovf_over_null") == 0) t_ovf_over_null();
+        else if (strcmp(argv[1], "wrap_over_align") == 0) t_wrap_over_align();
+        else if (strcmp(argv[1], "empty_oob") == 0) t_empty_oob();
+        return 111;
+    }
     Slice bad_null = { 0, 5 };
     Slice bad_mis = { (const int32_t *)((uintptr_t)g_data + 2), 1 };
     Slice bad_ovf = { 0, (uint64_t)UINT32_MAX + 1 };
@@ -583,25 +599,36 @@ int main(void) {
     if (cond_len(1, empty_mis) != 0) return 6;
     if (cond_read(1, good) != 17) return 7;
     if (cond_len(1, good) != 4) return 8;
-    if (run_child(t_null_oob) != 103) return 11;
-    if (run_child(t_misalign) != 110) return 12;
-    if (run_child(t_len_ovf) != 101) return 13;
-    if (run_child(t_ovf_over_align) != 101) return 14;
-    if (run_child(t_ovf_over_null) != 101) return 15;
-    if (run_child(t_wrap_over_align) != 103) return 16;
-    if (run_child(t_empty_oob) != 103) return 17;
     return 0;
 }
 "#;
     compile_native(&emitted.llvm_ir, &out, &opts, Some(main_c)).expect("compile slice_branch");
     let run = Command::new(&out).output().expect("run slice_branch");
-    let _ = std::fs::remove_file(&out);
     assert!(
         run.status.success(),
         "slice_branch failed (exit {:?}): {}",
         run.status.code(),
         String::from_utf8_lossy(&run.stderr)
     );
+    for (arg, expected) in [
+        ("null_oob", 103),
+        ("misalign", 110),
+        ("len_ovf", 101),
+        ("ovf_over_align", 101),
+        ("ovf_over_null", 101),
+        ("wrap_over_align", 103),
+        ("empty_oob", 103),
+    ] {
+        let child = Command::new(&out).arg(arg).output().expect("run slice_branch trap");
+        assert_eq!(
+            child.status.code(),
+            Some(expected),
+            "slice_branch {arg} trapped with unexpected status {:?}: {}",
+            child.status.code(),
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+    let _ = std::fs::remove_file(&out);
 }
 
 #[test]
@@ -807,7 +834,34 @@ fn enum_sroa_internal_returns_preserve_public_abi() {
     let out = temp_out("enum_sroa_nat");
     let main_c = r#"#include <stdint.h>
 typedef struct { int32_t tag; int64_t pay[1]; } SmallRes;
+#if defined(_WIN32)
+/* Win64 raw LLVM returns two eightbytes in RAX:RDX while MSVC C uses a
+   hidden sret pointer. Capture the raw register pair without changing the
+   emitted public IR signature under test. */
+extern void pub_small(void);
+static SmallRes call_pub_small(uint8_t flag, int64_t val) {
+    uint64_t lo = 0, hi = 0;
+    uint8_t f = flag;
+    int64_t v = val;
+    __asm__ volatile(
+        "subq $40, %%rsp\n\t"
+        "movb %b[f], %%cl\n\t"
+        "movq %[v], %%rdx\n\t"
+        "call pub_small\n\t"
+        "addq $40, %%rsp\n\t"
+        : "=&a"(lo), "=&d"(hi)
+        : [f]"q"(f), [v]"r"(v)
+        : "rcx", "r8", "r9", "r10", "r11", "memory", "cc"
+    );
+    SmallRes out = {0, {0}};
+    out.tag = (int32_t)lo;
+    out.pay[0] = (int64_t)hi;
+    return out;
+}
+#define pub_small(flag, val) call_pub_small((flag), (val))
+#else
 extern SmallRes pub_small(uint8_t flag, int64_t val);
+#endif
 int main(void) {
     SmallRes a = pub_small(1, 123456789LL);
     SmallRes b = pub_small(0, 999);
@@ -950,37 +1004,46 @@ fn loop_slice_versioning_preserves_trap_codes_and_early_return() {
         }
         let main_c = r#"#include <stdint.h>
 #include <stdlib.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <string.h>
 typedef struct { const int32_t *ptr; uint64_t len; } Slice;
+#if defined(_WIN32)
+extern uint64_t find_comma_or_count(const int32_t *ptr, uint64_t len, uint64_t start, uint64_t end);
+#define find_comma_or_count(vals, start, end) find_comma_or_count((vals).ptr, (vals).len, (start), (end))
+#else
 extern uint64_t find_comma_or_count(Slice vals, uint64_t start, uint64_t end);
-static int run_child(void (*fn)(void)) {
-    pid_t pid = fork();
-    if (pid == 0) { fn(); _Exit(0); }
-    int st = 0;
-    waitpid(pid, &st, 0);
-    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-}
+#endif
 static const int32_t g_buf[4] = { 97, 44, 98, 99 };
 static void t_oob(void) { Slice s = { g_buf, 4 }; (void)find_comma_or_count(s, 2, 10); }
 static void t_null(void) { Slice s = { 0, 5 }; (void)find_comma_or_count(s, 0, 3); }
 static void t_ovf(void) { Slice s = { g_buf, (uint64_t)UINT32_MAX + 1 }; (void)find_comma_or_count(s, 0, 3); }
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        if (strcmp(argv[1], "oob") == 0) t_oob();
+        else if (strcmp(argv[1], "null") == 0) t_null();
+        else if (strcmp(argv[1], "ovf") == 0) t_ovf();
+        return 111;
+    }
     Slice s = { g_buf, 4 };
     if (find_comma_or_count(s, 0, 4) != 1) return 1;   // fast path finds 44 at 1
     if (find_comma_or_count(s, 2, 4) != 2) return 2;   // fast path counts 2 elems
     if (find_comma_or_count(s, 0, 10) != 1) return 3;  // slow path returns early on 44 before OOB!
     if (find_comma_or_count(s, 3, 3) != 0) return 4;   // empty range skips checks
-    if (run_child(t_oob) != 103) return 11;
-    if (run_child(t_null) != 103) return 12;
-    if (run_child(t_ovf) != 101) return 13;
     return 0;
 }
 "#;
         compile_native(&ir, &out, &opts, Some(main_c)).expect("compile loop_ver native");
         let run = Command::new(&out).output().expect("run loop_ver native");
-        let _ = std::fs::remove_file(&out);
         assert!(run.status.success(), "loop_ver native failed (exit {:?})", run.status.code());
+        for (arg, expected) in [("oob", 103), ("null", 103), ("ovf", 101)] {
+            let child = Command::new(&out).arg(arg).output().expect("run loop_ver native trap");
+            assert_eq!(
+                child.status.code(),
+                Some(expected),
+                "loop_ver {arg} trapped with unexpected status {:?}",
+                child.status.code()
+            );
+        }
+        let _ = std::fs::remove_file(&out);
     }
 }
 
@@ -1327,8 +1390,15 @@ fn outlined_slow_loop_preserves_struct_and_array_projection_writes() {
     let out = temp_out("slow_lp_proj_writes");
     let main_c = r#"#include <stdint.h>
 typedef struct { const int32_t *ptr; uint64_t len; } Slice;
+#if defined(_WIN32)
+extern int32_t sum_until_zero_struct(const int32_t *ptr, uint64_t len, uint64_t limit);
+extern int32_t sum_until_zero_arr(const int32_t *ptr, uint64_t len, uint64_t limit);
+#define sum_until_zero_struct(xs, limit) sum_until_zero_struct((xs).ptr, (xs).len, (limit))
+#define sum_until_zero_arr(xs, limit) sum_until_zero_arr((xs).ptr, (xs).len, (limit))
+#else
 extern int32_t sum_until_zero_struct(Slice xs, uint64_t limit);
 extern int32_t sum_until_zero_arr(Slice xs, uint64_t limit);
+#endif
 int main(void) {
     static const int32_t data[4] = { 10, 20, 0, 40 };
     Slice s = { data, 4 };

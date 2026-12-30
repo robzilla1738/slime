@@ -2192,7 +2192,12 @@ fn slice_len_and_bounds_checked_index_emit_and_table_type_only_emit() {
                _Static_assert(sizeof(SliceI32) == 16, "native SliceI32 must be 16 B");
                _Static_assert(_Alignof(SliceI32) == 8, "native SliceI32 must be 8 B aligned");
                _Static_assert(offsetof(SliceI32, len) == 8, "native SliceI32.len offset must be 8");
+#if defined(_WIN32)
+               extern int32_t slice_sum2(const int32_t *ptr, uint64_t len);
+#define slice_sum2(s) slice_sum2((s).ptr, (s).len)
+#else
                extern int32_t slice_sum2(SliceI32 s);
+#endif
                int main(void) { int32_t arr[3] = { 10, 20, 30 }; SliceI32 s = { arr, 3 }; printf("%d\n", slice_sum2(s)); return 0; }"#,
         ),
     )
@@ -2437,10 +2442,35 @@ fn ticket02_slice_abi_native64_vs_wasm32_and_nested_struct() {
                _Static_assert(sizeof(Packet) == 24, "native Packet size");
                _Static_assert(offsetof(Packet, data) == 8, "native Packet.data offset");
                extern int32_t pkt_sum(Packet p);
+#if defined(_WIN32)
+               extern void slice_id(void);
+               static SliceI32 call_slice_id(SliceI32 s) {
+                   uint64_t lo = 0, hi = 0;
+                   const int32_t *p = s.ptr;
+                   uint64_t l = s.len;
+                   __asm__ volatile(
+                       "subq $40, %%rsp\n\t"
+                       "movq %[p], %%rcx\n\t"
+                       "movq %[l], %%rdx\n\t"
+                       "call slice_id\n\t"
+                       "addq $40, %%rsp\n\t"
+                       : "=&a"(lo), "=&d"(hi)
+                       : [p]"r"(p), [l]"r"(l)
+                       : "rcx", "r8", "r9", "r10", "r11", "memory", "cc"
+                   );
+                   SliceI32 out;
+                   out.ptr = (const int32_t *)(uintptr_t)lo;
+                   out.len = (size_t)hi;
+                   return out;
+               }
+#define slice_id(s) call_slice_id((s))
+#else
                extern SliceI32 slice_id(SliceI32 s);
+#endif
                int main(void) {
                    int32_t arr[3] = { 10, 20, 30 };
-                   SliceI32 s = slice_id((SliceI32){ arr, 3 });
+                   SliceI32 arg = { arr, 3 };
+                   SliceI32 s = slice_id(arg);
                    Packet p = { 7, s };
                    printf("%d:%zu\n", pkt_sum(p), s.len);
                    return 0;

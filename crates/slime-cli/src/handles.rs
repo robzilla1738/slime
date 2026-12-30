@@ -61,8 +61,15 @@ pub fn bind(
         let func = &mir.functions[original];
         let record = |ty: &AbiType| native && is_record(ty);
         let by_value = |i: usize| !matches!(func.param_locals()[i].ty, Type::Ref { .. });
-        let indirect_result = record(&export.ret) || matches!(export.ret, AbiType::Handle(_));
-        let c_entry = record(&export.ret)
+        // MSVC x64 lowers a 16-byte struct return through a hidden pointer at
+        // the C ABI, while a direct LLVM aggregate return uses RAX:RDX. Use an
+        // explicit out-pointer adapter and a C shim returning the public
+        // struct so C callers and generated IR agree.
+        let windows_fat_ptr_result =
+            native && cfg!(target_os = "windows") && export.ret.is_fat_ptr();
+        let record_result = record(&export.ret) || windows_fat_ptr_result;
+        let indirect_result = record_result || matches!(export.ret, AbiType::Handle(_));
+        let c_entry = record_result
             || (native && private_scalar(&export.ret).is_some())
             || export.params.iter().enumerate().any(|(i, p)| {
                 (native && (p.ty.is_fat_ptr() || private_scalar(&p.ty).is_some()))
@@ -111,7 +118,7 @@ pub fn bind(
                 export,
                 func,
                 &symbol,
-                record(&export.ret),
+                record_result,
             )?);
             exports.retain(|name| name != &export.name);
             aliases.retain(|(name, _)| name != &export.name);
@@ -123,8 +130,16 @@ pub fn bind(
         let mut wrapper = Function::new(name, ret, span);
         // The result address is explicit even for single-field records,
         // where the platform ABI could otherwise return a register.
-        let output = indirect_result
-            .then(|| wrapper.add_param("out", pointer(func.ret_ty.clone()), true, span));
+        // A bare pointer to a slice/str would be classified by the native ABI as a
+        // by-value descriptor reference; the one-field tuple keeps the explicit
+        // out-address in a register pointer on every target (including MSVC x64).
+        let output_is_slice = indirect_result && func.ret_ty.is_slice();
+        let output_ty = if output_is_slice {
+            pointer(Type::Tuple(vec![func.ret_ty.clone()]))
+        } else {
+            pointer(func.ret_ty.clone())
+        };
+        let output = indirect_result.then(|| wrapper.add_param("out", output_ty, true, span));
         wrapper.is_pub = true;
         wrapper.needs = func.needs.clone();
         let mut args = Vec::new();
@@ -180,7 +195,10 @@ pub fn bind(
             callee: Operand::FuncRef(func.id),
             args,
             dst: output
-                .map(|id| Place::local(id).deref())
+                .map(|id| {
+                    let deref = Place::local(id).deref();
+                    if output_is_slice { deref.field(0) } else { deref }
+                })
                 .or_else(|| result.map(Place::local)),
             next,
             span,

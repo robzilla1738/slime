@@ -2,8 +2,11 @@
 use super::{check_graph, LinkedSource, Manifest, PackageGraph, TargetKind};
 use slime_diagnostics::{Diagnostic, FileId, SourceMap, Span};
 use slime_hir::HirModule;
+#[cfg(unix)]
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 #[cfg(unix)]
 #[derive(Clone, Copy, PartialEq, Eq)]

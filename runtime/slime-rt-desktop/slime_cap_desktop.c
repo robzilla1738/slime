@@ -1,3 +1,6 @@
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
 /*
  * Generic C11 Desktop capability bridge matching `contracts/v007_ops.toml`
  * and `slime_desktop_v1.h`.

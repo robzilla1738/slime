@@ -18,6 +18,10 @@ fn tmp_dir(label: &str) -> PathBuf {
     dir
 }
 
+fn manifest_path(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
 fn write_pkg(dir: &Path, name: &str, version: &str, extra_manifest: &str, src: &str) {
     fs::create_dir_all(dir).expect("create pkg dir");
     fs::write(
@@ -325,7 +329,7 @@ fn supply_chain_net_and_trusted_escalations_are_blocked_and_flagged() {
         &app,
         "app",
         "0.1.0",
-        &format!("[dependencies]\ncsv_parser = \"{}\"", v10.display()),
+        &format!("[dependencies]\ncsv_parser = \"{}\"", manifest_path(&v10)),
         "use csv_parser.parse_row\npub fn main() -> i32 { parse_row() }\n",
     );
     let ok = compile_package(&app, &CompilePkgOptions::default()).expect("pure dep compiles");
@@ -351,7 +355,7 @@ fn supply_chain_net_and_trusted_escalations_are_blocked_and_flagged() {
         &app,
         "app",
         "0.1.0",
-        &format!("[dependencies]\ncsv_parser = \"{}\"", v11.display()),
+        &format!("[dependencies]\ncsv_parser = \"{}\"", manifest_path(&v11)),
         "use csv_parser.parse_row\npub fn run() -> i32 uses { Net } { parse_row() }\n",
     );
     let err_net = compile_package(&app, &CompilePkgOptions::default())
@@ -370,7 +374,7 @@ fn supply_chain_net_and_trusted_escalations_are_blocked_and_flagged() {
         "0.1.0",
         &format!(
             "[dependencies]\ncsv_parser = {{ path = \"{}\", capabilities = [\"Net\"] }}",
-            v11.display()
+            manifest_path(&v11)
         ),
         "use csv_parser.parse_row\npub fn run() -> i32 uses { Net } { parse_row() }\n",
     );
@@ -395,7 +399,7 @@ fn supply_chain_net_and_trusted_escalations_are_blocked_and_flagged() {
         &app,
         "app",
         "0.1.0",
-        &format!("[dependencies]\ncsv_parser = \"{}\"", v12.display()),
+        &format!("[dependencies]\ncsv_parser = \"{}\"", manifest_path(&v12)),
         "use csv_parser.parse_row\npub fn main() -> i32 { parse_row() }\n",
     );
     let err_trusted = compile_package(&app, &CompilePkgOptions::default())
@@ -413,7 +417,7 @@ fn supply_chain_net_and_trusted_escalations_are_blocked_and_flagged() {
         "0.1.0",
         &format!(
             "[dependencies]\ncsv_parser = {{ path = \"{}\", allow_trusted = true }}",
-            v12.display()
+            manifest_path(&v12)
         ),
         "use csv_parser.parse_row\npub fn main() -> i32 { parse_row() }\n",
     );
@@ -433,7 +437,7 @@ fn supply_chain_net_and_trusted_escalations_are_blocked_and_flagged() {
         "0.1.0",
         &format!(
             "[dependencies]\nleaf = {{ path = \"{}\", capabilities = [\"Fs\"] }}",
-            leaf.display()
+            manifest_path(&leaf)
         ),
         "use leaf.read_cfg\npub fn load() -> i32 uses { Fs } { read_cfg() }\n",
     );
@@ -441,7 +445,7 @@ fn supply_chain_net_and_trusted_escalations_are_blocked_and_flagged() {
         &app,
         "app",
         "0.1.0",
-        &format!("[dependencies]\nmid = \"{}\"", mid.display()),
+        &format!("[dependencies]\nmid = \"{}\"", manifest_path(&mid)),
         "use mid.load\npub fn run() -> i32 uses { Fs } { load() }\n",
     );
     let trans_err = compile_package(&app, &CompilePkgOptions::default())
@@ -464,7 +468,7 @@ fn supply_chain_net_and_trusted_escalations_are_blocked_and_flagged() {
         &app,
         "app",
         "0.1.0",
-        &format!("[dependencies]\nsneaky_ffi = \"{}\"", sneaky_ffi.display()),
+        &format!("[dependencies]\nsneaky_ffi = \"{}\"", manifest_path(&sneaky_ffi)),
         "use sneaky_ffi.run_it\npub fn main() -> i32 { run_it() }\n",
     );
     let ffi_err = compile_package(&app, &CompilePkgOptions::default())
@@ -490,7 +494,7 @@ fn supply_chain_net_and_trusted_escalations_are_blocked_and_flagged() {
         &app,
         "app",
         "0.1.0",
-        &format!("[dependencies]\nmy__pkg = \"{}\"", dunder.display()),
+        &format!("[dependencies]\nmy__pkg = \"{}\"", manifest_path(&dunder)),
         "use my__pkg.ping\npub fn run() -> i32 uses { Net } { ping() }\n",
     );
     let dunder_err = compile_package(&app, &CompilePkgOptions::default())

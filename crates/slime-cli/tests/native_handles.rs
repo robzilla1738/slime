@@ -215,16 +215,19 @@ int main(void) {
                 "--out",
                 ".",
             ]));
-        run(Command::new("cc").current_dir(&dir).args([
+        let mut cc = Command::new("cc");
+        cc.current_dir(&dir).args([
             "-std=c11",
             "-Wall",
             "-Werror",
             "client.c",
             "librecords.a",
-            "-lm",
-            "-o",
-            "client",
-        ]));
+        ]);
+        if !cfg!(windows) {
+            cc.arg("-lm");
+        }
+        cc.args(["-o", "client"]);
+        run(&mut cc);
         run(Command::new(dir.join("client")).current_dir(&dir));
     }
 }
@@ -613,16 +616,19 @@ fn c_tagged_values_translate_payloads_and_validate_tags() {
                 "--out",
                 ".",
             ]));
-        run(Command::new("cc").current_dir(&dir).args([
+        let mut cc = Command::new("cc");
+        cc.current_dir(&dir).args([
             "-std=c11",
             "-Wall",
             "-Werror",
             "client.c",
             "libtags.a",
-            "-lm",
-            "-o",
-            "client",
-        ]));
+        ]);
+        if !cfg!(windows) {
+            cc.arg("-lm");
+        }
+        cc.args(["-o", "client"]);
+        run(&mut cc);
         run(Command::new(dir.join("client")).current_dir(&dir));
         let invalid = Command::new(dir.join("client"))
             .arg("invalid")

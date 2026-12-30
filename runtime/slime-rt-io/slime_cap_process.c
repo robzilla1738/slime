@@ -16,7 +16,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <direct.h>
+#include <io.h>
+#include <windows.h>
+#include <shellapi.h>
+#define slime_getcwd _getcwd
+#else
 #include <unistd.h>
+#define slime_getcwd getcwd
+#endif
 
 static int s_argc = 0;
 static char **s_argv = NULL;
@@ -27,13 +36,56 @@ static void on_shutdown_signal(int sig) {
     s_shutdown_requested = 1;
 }
 
+#if defined(_WIN32)
+static void win_parse_utf8_args(void) {
+    int wargc = 0;
+    LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (!wargv || wargc <= 0) {
+        return;
+    }
+    char **argv = (char **)calloc((size_t)wargc + 1u, sizeof(char *));
+    if (!argv) {
+        LocalFree(wargv);
+        return;
+    }
+    int ok = 1;
+    for (int i = 0; i < wargc; i++) {
+        int need = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, NULL, 0, NULL, NULL);
+        if (need <= 0) { ok = 0; break; }
+        char *u = (char *)malloc((size_t)need);
+        if (!u || WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, u, need, NULL, NULL) <= 0) {
+            free(u);
+            ok = 0;
+            break;
+        }
+        argv[i] = u;
+    }
+    LocalFree(wargv);
+    if (!ok) {
+        for (int i = 0; i < wargc; i++) free(argv[i]);
+        free(argv);
+        return;
+    }
+    s_argc = wargc;
+    s_argv = argv;
+}
+#endif
+
 void slime_cap_process_init(int argc, char **argv) {
 #ifdef SLIME_BINARY_STDIO
     /* Avoid getline consuming data intended for a later binary read. */
     setvbuf(stdin, NULL, _IONBF, 0);
 #endif
+#if defined(_WIN32)
+    win_parse_utf8_args();
+    if (!s_argv) {
+        s_argc = (argc > 0) ? argc : 0;
+        s_argv = argv;
+    }
+#else
     s_argc = (argc > 0) ? argc : 0;
     s_argv = argv;
+#endif
 }
 
 uint32_t slime_cap_process_arg_count(void) {
@@ -71,10 +123,26 @@ uint32_t slime_cap_process_env(
     return 0u;
 }
 
+#if defined(_WIN32)
+static BOOL WINAPI on_console_ctrl(DWORD type) {
+    switch (type) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+        s_shutdown_requested = 1;
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+#endif
+
 void slime_cap_process_install_shutdown_signals(void) {
 #if defined(_WIN32)
     (void)signal(SIGINT, on_shutdown_signal);
     (void)signal(SIGTERM, on_shutdown_signal);
+    (void)SetConsoleCtrlHandler(on_console_ctrl, TRUE);
 #else
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -168,7 +236,7 @@ uint32_t slime_cap_process_current_dir(uint8_t **out_ptr, uint64_t *out_len) {
     for (;;) {
         char *buf = (char *)malloc(cap);
         if (!buf) return 1u;
-        if (getcwd(buf, cap)) {
+        if (slime_getcwd(buf, cap)) {
             size_t len = strlen(buf);
             if (out_ptr) *out_ptr = (uint8_t *)buf;
             else free(buf);
@@ -196,9 +264,13 @@ uint32_t slime_cap_process_read_bytes(uint64_t limit, uint8_t **data, uint64_t *
     if (!limit) return 0;
     uint8_t *buf = malloc((size_t)limit);
     if (!buf) return 14;
-    ssize_t n;
+    long n;
     do {
-        n = read(STDIN_FILENO, buf, (size_t)limit);
+#if defined(_WIN32)
+        n = (long)_read(_fileno(stdin), buf, (unsigned int)limit);
+#else
+        n = (long)read(STDIN_FILENO, buf, (size_t)limit);
+#endif
     } while (n < 0 && errno == EINTR);
     if (n <= 0) {
         free(buf);

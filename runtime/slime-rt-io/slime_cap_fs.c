@@ -1,3 +1,6 @@
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
 /*
  * Generic C11 rooted Fs capability bridge matching `contracts/v007_ops.toml`.
  * Ambient filesystem access is DENIED by default unless `SLIME_GRANT_FS_ROOT`

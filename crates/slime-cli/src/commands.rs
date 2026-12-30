@@ -483,17 +483,25 @@ fn format_mir_value_for_main(mir: &MirModule, ty: &MirType, val: &Value, depth: 
     }
 }
 
+const NATIVE_BINARY_STDIO: &str = "#if defined(_WIN32)\n#include <io.h>\n#include <fcntl.h>\nstatic void __slime_binary_stdio(void) {\n  (void)_setmode(_fileno(stdin), _O_BINARY);\n  (void)_setmode(_fileno(stdout), _O_BINARY);\n  (void)_setmode(_fileno(stderr), _O_BINARY);\n}\n#endif\n";
+
 fn build_result_main_harness(split_result: bool) -> String {
     let helpers = slime_llvm::result_main::c_format_helpers_extern(split_result);
     if split_result {
         format!(
-            "#include <stdint.h>\n#include <stdio.h>\n{helpers}extern int32_t __slime_result_main(void);\nint main(int argc, char **argv) {{\n  FILE *rf = (argc > 1) ? fopen(argv[1], \"w\") : NULL;\n  if (!rf) return 2;\n  __slime_cli_ok_fp = rf;\n  int32_t rc = __slime_result_main();\n  fclose(rf);\n  return (int)rc;\n}}\n"
+            "#include <stdint.h>\n#include <stdio.h>\n{helpers}{NATIVE_BINARY_STDIO}extern int32_t __slime_result_main(void);\nint main(int argc, char **argv) {{\n#if defined(_WIN32)\n  __slime_binary_stdio();\n#endif\n  FILE *rf = (argc > 1) ? fopen(argv[1], \"wb\") : NULL;\n  if (!rf) return 2;\n  __slime_cli_ok_fp = rf;\n  int32_t rc = __slime_result_main();\n  fclose(rf);\n  return (int)rc;\n}}\n"
         )
     } else {
         format!(
-            "#include <stdint.h>\n#include <stdio.h>\n{helpers}extern int32_t __slime_result_main(void);\nint main(void) {{\n  return (int)__slime_result_main();\n}}\n"
+            "#include <stdint.h>\n#include <stdio.h>\n{helpers}{NATIVE_BINARY_STDIO}extern int32_t __slime_result_main(void);\nint main(void) {{\n#if defined(_WIN32)\n  __slime_binary_stdio();\n#endif\n  return (int)__slime_result_main();\n}}\n"
         )
     }
+}
+
+fn build_native_args_harness() -> String {
+    format!(
+        "#include <stdint.h>\n#include <stdio.h>\n{NATIVE_BINARY_STDIO}extern int32_t __slime_user_main(int32_t, uintptr_t);\nint main(int argc, char **argv) {{\n#if defined(_WIN32)\n  __slime_binary_stdio();\n#endif\n  return (int)__slime_user_main((int32_t)argc, (uintptr_t)argv);\n}}\n"
+    )
 }
 
 pub(crate) fn value_to_json(val: &Value) -> String {
@@ -615,11 +623,11 @@ fn build_native_harness(
     };
     if split_result {
         Ok(format!(
-            "#include <stdint.h>\n#include <stdio.h>\nextern {ret_c} {fn_name}({decl_args});\nint main(int argc, char **argv) {{\n  FILE *rf = (argc > 1) ? fopen(argv[1], \"w\") : NULL;\n  if (!rf) return 2;\n{body}  fclose(rf);\n  return 0;\n}}\n"
+            "#include <stdint.h>\n#include <stdio.h>\n{NATIVE_BINARY_STDIO}extern {ret_c} {fn_name}({decl_args});\nint main(int argc, char **argv) {{\n#if defined(_WIN32)\n  __slime_binary_stdio();\n#endif\n  FILE *rf = (argc > 1) ? fopen(argv[1], \"wb\") : NULL;\n  if (!rf) return 2;\n{body}  fclose(rf);\n  return 0;\n}}\n"
         ))
     } else {
         Ok(format!(
-            "#include <stdint.h>\n#include <stdio.h>\nextern {ret_c} {fn_name}({decl_args});\nint main(void) {{\n{body}  return 0;\n}}\n"
+            "#include <stdint.h>\n#include <stdio.h>\n{NATIVE_BINARY_STDIO}extern {ret_c} {fn_name}({decl_args});\nint main(void) {{\n#if defined(_WIN32)\n  __slime_binary_stdio();\n#endif\n{body}  return 0;\n}}\n"
         ))
     }
 }
@@ -1055,7 +1063,7 @@ pub fn cmd_run(
     json: bool,
 ) -> Result<i32, String> {
     let mut sources = SourceMap::new();
-    let (lockfile, mir, loaded_libs, native_links, source_bytes) = if let Some(pkg_dir) = resolve_package_dir(file) {
+    let (lockfile, mir, _loaded_libs, native_links, source_bytes) = if let Some(pkg_dir) = resolve_package_dir(file) {
         let pkg = compile_package_with_sources(
             &pkg_dir,
             &CompilePkgOptions {
@@ -1072,9 +1080,9 @@ pub fn cmd_run(
             eprint!("{}", render_mapped_diags(&sources, &pkg.graph.warnings, false));
         }
         let links = crate::ffi_links::collect_trusted_links(&pkg.graph)?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let libs = crate::ffi_links::preload_trusted_links_with_paths(&pkg.graph)?;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let libs = crate::ffi_links::preload_trusted_links(&pkg.graph)?;
         let bytes = pkg.lockfile.to_toml().into_bytes();
         (Some(pkg.lockfile), pkg.mir, libs, links, bytes)
@@ -1211,8 +1219,8 @@ pub fn cmd_run(
             // `slime run` should not truncate real-world programs (e.g. large HTTP bodies)
             // at the unit-test default step budget; JIT and native have no step limit.
             vm.config.max_steps = u64::MAX;
-            #[cfg(unix)]
-            crate::ffi_links::register_mir_externs_for_vm(&mut vm, &mir, &loaded_libs)?;
+            #[cfg(any(unix, windows))]
+            crate::ffi_links::register_mir_externs_for_vm(&mut vm, &mir, &_loaded_libs)?;
             let mut host_caps = crate::cap_providers::HostCapabilities::from_config(&run_io_cfg)?;
             let mut observed = crate::v05_cli::VmRecording::new(&mir, &sources, 0);
             observed.lockfile = lockfile.as_ref();
@@ -1328,9 +1336,12 @@ pub fn cmd_run(
             if jit_verify {
                 jit_opts = jit_opts.with_verify(true);
             }
+            #[cfg(any(unix, windows))]
             let mut mir_jit = mir.clone();
-            #[cfg(unix)]
-            crate::ffi_links::assign_mir_extern_libs(&mut mir_jit, &loaded_libs);
+            #[cfg(not(any(unix, windows)))]
+            let mir_jit = mir.clone();
+            #[cfg(any(unix, windows))]
+            crate::ffi_links::assign_mir_extern_libs(&mut mir_jit, &_loaded_libs);
             let mut host_caps = crate::cap_providers::HostCapabilities::from_config(&run_io_cfg)?;
             let mut session = LiveSession::new(mir_jit, jit_opts).map_err(|e| e.to_string())?;
             match session.call_by_name_with_caps(&target_name, vals, &mut host_caps) {
@@ -1669,9 +1680,9 @@ pub(crate) struct TestProgram {
     pub(crate) pending_empty: Option<(u64, usize)>,
     ast_names: Vec<(String, Option<u64>)>,
     pub(crate) gpu: Option<slime_gpu::GpuModule>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     _loaded_libs: Vec<(String, std::sync::Arc<slime_cranelift::trampoline::DynamicLib>)>,
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     _loaded_libs: Vec<()>,
 }
 
@@ -1732,9 +1743,9 @@ fn compile_tests(
         if !pkg.graph.warnings.is_empty() {
             eprint!("{}", render_mapped_diags(&sources, &pkg.graph.warnings, false));
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let libs = crate::ffi_links::preload_trusted_links_with_paths(&pkg.graph)?;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let libs = crate::ffi_links::preload_trusted_links(&pkg.graph)?;
         if watch {
             inputs = crate::source_watch::Inputs::package(&pkg, locked)?;
@@ -1794,7 +1805,7 @@ fn run_tests(
     summary: &mut String,
 ) -> Result<i32, String> {
     let TestProgram { bodies, vm_cache, pending_empty, inputs, ast_names, mir, sources, lockfile, gpu, _loaded_libs } = program;
-    let (ast_names, mir, sources, lockfile, loaded_libs) = (&*ast_names, &*mir, &*sources, &*lockfile, &*_loaded_libs);
+    let (ast_names, mir, sources, lockfile, _loaded_libs) = (&*ast_names, &*mir, &*sources, &*lockfile, &*_loaded_libs);
     let mut tests = Vec::new();
     let mut budgets = Vec::new();
     for f in &mir.functions {
@@ -1887,13 +1898,13 @@ fn run_tests(
     let jit = std::cell::LazyCell::new(|| {
         let start = Instant::now();
         let compiled = {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 let mut mir_jit = mir.clone();
-                crate::ffi_links::assign_mir_extern_libs(&mut mir_jit, loaded_libs);
+                crate::ffi_links::assign_mir_extern_libs(&mut mir_jit, _loaded_libs);
                 crate::jit_tests::compile(&mir_jit, &tests, jit_opts)
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 crate::jit_tests::compile(mir, &tests, jit_opts)
             }
@@ -1961,8 +1972,8 @@ fn run_tests(
             let mut simulation = (sims > 0).then(|| crate::v05_cli::Exploration::new(sims));
             let msg = {
                 let mut vm = image.instantiate();
-                #[cfg(unix)]
-                crate::ffi_links::register_mir_externs_for_vm(&mut vm, mir, loaded_libs)?;
+                #[cfg(any(unix, windows))]
+                crate::ffi_links::register_mir_externs_for_vm(&mut vm, mir, _loaded_libs)?;
                 vm.config.max_steps = max_steps;
                 if releases.is_some() || simulation.is_some() {
                     vm.trace_collections();
@@ -3053,8 +3064,11 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
                         clang_cmd.arg(flag);
                     }
+                    if !slime_llvm::driver::is_windows_triple(&opts.native_triple) {
+                        clang_cmd.arg("-fPIC");
+                    }
                     let clang_result = clang_cmd
-                        .args([opts.opt_level.as_flag(), "-fPIC", "-c", "-x", "ir"])
+                        .args([opts.opt_level.as_flag(), "-c", "-x", "ir"])
                         .arg(&ll)
                         .arg("-o")
                         .arg(&obj_out)
@@ -3078,7 +3092,12 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     }
                     let cr_dir = out_dir.join(".slime_cr_tmp");
                     let _ = fs::create_dir_all(&cr_dir);
-                    let cr_objs = slime_llvm::compile_cr_math_objects(&cr_dir, &lib_ir, None, &["-fPIC"])
+                    let pic_flags: &[&str] = if slime_llvm::driver::is_windows_triple(&opts.native_triple) {
+                        &[]
+                    } else {
+                        &["-fPIC"]
+                    };
+                    let cr_objs = slime_llvm::compile_cr_math_objects(&cr_dir, &lib_ir, None, pic_flags)
                         .map_err(|e| {
                             let _ = fs::remove_dir_all(&cr_dir);
                             e.to_string()
@@ -3156,7 +3175,11 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
             let ll = out_dir.join(format!("{stem}.ll"));
             fs::write(&ll, &lib_ir)
                 .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
-            let bin_out = out_dir.join(&stem);
+            let bin_out = out_dir.join(if cfg!(target_os = "windows") {
+                format!("{stem}.exe")
+            } else {
+                stem.clone()
+            });
 
             let mut cmd = ProcessCommand::new("clang");
             if req.debug { cmd.arg("-g"); }
@@ -3200,62 +3223,84 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     .arg(rt_dir.join("slime-rt-desktop/slime_menu_macos.m"))
                     .args(["-x", "none"]);
             }
-            let mut pc = ProcessCommand::new("pkg-config");
-            let mut pc_ttf = ProcessCommand::new("pkg-config");
-            if std::env::var_os("PKG_CONFIG_PATH").is_none() {
-                let extra = if cfg!(target_os = "macos") {
-                    let parts = [
-                        "/opt/homebrew/lib/pkgconfig",
-                        "/opt/homebrew/opt/sdl3/lib/pkgconfig",
-                        "/opt/homebrew/opt/sdl3_ttf/lib/pkgconfig",
-                    ];
-                    let found: Vec<&str> = parts
-                        .into_iter()
-                        .filter(|p| Path::new(p).is_dir())
-                        .collect();
-                    if found.is_empty() { None } else { Some(found.join(":")) }
-                } else if Path::new("/opt/slime-desktop/prefix/lib/pkgconfig").is_dir() {
-                    Some("/opt/slime-desktop/prefix/lib/pkgconfig".to_owned())
-                } else {
-                    None
+            let mut windows_sdl_bundle = None;
+            if cfg!(target_os = "windows") {
+                let root = std::env::var_os("SLIME_WINDOWS_SDL3_DIR")
+                    .map(PathBuf::from)
+                    .ok_or("native --window build requires SLIME_WINDOWS_SDL3_DIR pointing to the SDL3 MSVC development kit")?;
+                let include = root.join("include/SDL3/SDL.h");
+                let library = root.join("lib/x64/SDL3.lib");
+                let dll = root.join("lib/x64/SDL3.dll");
+                let license = root.join("LICENSE.txt");
+                for required in [&include, &library, &dll, &license] {
+                    if !required.is_file() {
+                        return Err(format!(
+                            "SDL3 MSVC development kit is missing {}",
+                            required.display()
+                        ).into());
+                    }
+                }
+                cmd.arg("-DSLIME_HAS_SDL3")
+                    .arg(format!("-I{}", root.join("include").display()))
+                    .args(["-x", "none"])
+                    .arg(&library);
+                windows_sdl_bundle = Some((dll, license));
+            } else {
+                let mut pc = ProcessCommand::new("pkg-config");
+                let mut pc_ttf = ProcessCommand::new("pkg-config");
+                if std::env::var_os("PKG_CONFIG_PATH").is_none() {
+                    let extra = if cfg!(target_os = "macos") {
+                        let parts = [
+                            "/opt/homebrew/lib/pkgconfig",
+                            "/opt/homebrew/opt/sdl3/lib/pkgconfig",
+                            "/opt/homebrew/opt/sdl3_ttf/lib/pkgconfig",
+                        ];
+                        let found: Vec<&str> = parts
+                            .into_iter()
+                            .filter(|p| Path::new(p).is_dir())
+                            .collect();
+                        if found.is_empty() { None } else { Some(found.join(":")) }
+                    } else if Path::new("/opt/slime-desktop/prefix/lib/pkgconfig").is_dir() {
+                        Some("/opt/slime-desktop/prefix/lib/pkgconfig".to_owned())
+                    } else {
+                        None
+                    };
+                    if let Some(p) = extra {
+                        pc.env("PKG_CONFIG_PATH", &p);
+                        pc_ttf.env("PKG_CONFIG_PATH", &p);
+                    }
+                }
+                let (pc_out, has_ttf) = match pc_ttf.args(["--cflags", "--libs", "sdl3", "sdl3-ttf"]).output() {
+                    Ok(o) if o.status.success() => (Ok(o), true),
+                    _ => (pc.args(["--cflags", "--libs", "sdl3"]).output(), false),
                 };
-                if let Some(p) = extra {
-                    pc.env("PKG_CONFIG_PATH", &p);
-                    pc_ttf.env("PKG_CONFIG_PATH", &p);
-                }
-            }
-            let (pc_out, has_ttf) = match pc_ttf.args(["--cflags", "--libs", "sdl3", "sdl3-ttf"]).output() {
-                Ok(o) if o.status.success() => (Ok(o), true),
-                _ => (pc.args(["--cflags", "--libs", "sdl3"]).output(), false),
-            };
-            match pc_out {
-                Ok(o) if o.status.success() => {
-                    cmd.arg("-DSLIME_HAS_SDL3");
-                    if has_ttf {
-                        cmd.arg("-DSLIME_HAS_SDL3_TTF");
-                    }
-                    let pc_stdout = String::from_utf8_lossy(&o.stdout);
-                    for tok in pc_stdout.split_whitespace() {
-                        cmd.arg(tok);
-                    }
-                    if cfg!(target_os = "macos") {
-                        if Path::new("/opt/homebrew/lib").is_dir()
-                            && !pc_stdout.contains("/opt/homebrew/lib")
-                        {
-                            cmd.arg("-Wl,-rpath,/opt/homebrew/lib");
+                match pc_out {
+                    Ok(o) if o.status.success() => {
+                        cmd.arg("-DSLIME_HAS_SDL3");
+                        if has_ttf {
+                            cmd.arg("-DSLIME_HAS_SDL3_TTF");
                         }
-                    } else if Path::new("/opt/slime-desktop/prefix/lib").is_dir()
-                        && !pc_stdout.contains("/opt/slime-desktop/prefix/lib")
-                    {
-                        cmd.arg("-Wl,-rpath,/opt/slime-desktop/prefix/lib");
+                        let pc_stdout = String::from_utf8_lossy(&o.stdout);
+                        let mut rpaths = Vec::new();
+                        for tok in pc_stdout.split_whitespace() {
+                            cmd.arg(tok);
+                            if let Some(dir) = tok.strip_prefix("-L") {
+                                if Path::new(dir).is_absolute() && !rpaths.contains(&dir) {
+                                    rpaths.push(dir);
+                                }
+                            }
+                        }
+                        for dir in rpaths {
+                            cmd.arg(format!("-Wl,-rpath,{dir}"));
+                        }
                     }
-                }
-                _ => {
-                    return Err(
-                        "native --window build requires SDL3 (install libsdl3-dev / brew install sdl3 or set PKG_CONFIG_PATH)"
-                            .to_owned()
-                            .into(),
-                    );
+                    _ => {
+                        return Err(
+                            "native --window build requires SDL3 (install libsdl3-dev / brew install sdl3 or set PKG_CONFIG_PATH)"
+                                .to_owned()
+                                .into(),
+                        );
+                    }
                 }
             }
             let ak_candidates: Vec<(std::path::PathBuf, std::path::PathBuf)> = {
@@ -3301,6 +3346,8 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                     "-lm", "-pthread",
                     "-Wl,-dead_strip",
                 ]);
+            } else if cfg!(target_os = "windows") {
+                cmd.arg("-Wl,/OPT:REF");
             } else {
                 cmd.args(["-lm", "-pthread", "-Wl,--gc-sections"]);
             }
@@ -3318,6 +3365,18 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
             if req.release && !req.debug && !req.record && !req.no_strip {
                 slime_llvm::driver::strip_native_binary(&bin_out, &opts.native_triple)
                     .map_err(|e| e.to_string())?;
+            }
+            if let Some((dll, license)) = windows_sdl_bundle {
+                let bundled_dll = out_dir.join("SDL3.dll");
+                let bundled_license = out_dir.join("SDL3.dll.LICENSE");
+                fs::copy(&dll, &bundled_dll).map_err(|e| format!(
+                    "failed to bundle {}: {e}", dll.display()
+                ))?;
+                fs::copy(&license, &bundled_license).map_err(|e| format!(
+                    "failed to bundle {}: {e}", license.display()
+                ))?;
+                artifacts.push(bundled_dll.display().to_string());
+                artifacts.push(bundled_license.display().to_string());
             }
             if !req.emit_llvm {
                 let _ = fs::remove_file(&ll);
@@ -3401,9 +3460,15 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
                     cmd.arg(flag);
                 }
-                cmd.arg(if req.release || req.opt.is_some() || req.debug { opt.as_flag() } else { "-O2" })
-                    .args(["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
-                    .arg(format!("-I{}", rt_dir.join("slime-rt-native").display()))
+                let host_windows = slime_llvm::driver::is_windows_triple(&opts.native_triple);
+                cmd.arg(if req.release || req.opt.is_some() || req.debug { opt.as_flag() } else { "-O2" });
+                if host_windows {
+                    cmd.args(["-D_CRT_SECURE_NO_WARNINGS", "-I"])
+                        .arg(rt_dir.join("win32-compat"));
+                } else {
+                    cmd.args(["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]);
+                }
+                cmd.arg(format!("-I{}", rt_dir.join("slime-rt-native").display()))
                     .arg(format!("-I{}", rt_dir.join("slime-rt-c").display()));
                 let cr_dir = out_dir.join(".slime_cr_tmp");
                 let _ = fs::create_dir_all(&cr_dir);
@@ -3432,8 +3497,12 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                 cmd.args(["-x", "c"])
                     .arg(rt_dir.join("slime-rt-c/slime_rt.c"))
                     .arg(rt_dir.join("slime-rt-native/slime_streams.c"))
-                    .arg(&cli_main_path)
-                    .arg("-lm");
+                    .arg(&cli_main_path);
+                if host_windows {
+                    cmd.args(["-lpsapi", "-lws2_32"]);
+                } else {
+                    cmd.arg("-lm");
+                }
                 for lib in &pkg_links {
                     cmd.arg(format!("-l{lib}"));
                 }
@@ -3499,9 +3568,16 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
                         && main_fn.param_locals().iter().map(|p| &p.ty)
                             .eq([&MirType::I32, &MirType::U64])
                     {
-                        // On the native 64-bit ABI, argc and argv arrive in
-                        // the same registers as Slime's (i32, usize).
-                        (emitted.llvm_ir, String::new())
+                        if slime_llvm::driver::is_windows_triple(&opts.native_triple) {
+                            // Windows text-mode stdio would rewrite newlines in
+                            // printed and binary output; wrap the entry so the
+                            // process switches stdout/stderr to binary first.
+                            (rename_llvm_main(&emitted.llvm_ir), build_native_args_harness())
+                        } else {
+                            // On the native 64-bit ABI, argc and argv arrive in
+                            // the same registers as Slime's (i32, usize).
+                            (emitted.llvm_ir, String::new())
+                        }
                     } else {
                         return Err(
                             "invalid `main` signature: expected `fn main()`, `fn main() -> T`, or `fn main(argc: i32, argv: usize) -> i32`"

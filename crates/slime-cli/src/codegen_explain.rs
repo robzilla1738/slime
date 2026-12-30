@@ -1150,7 +1150,9 @@ fn analyze_llvm_in_dir(
         if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
             opt_cmd.arg(flag);
         }
-        opt_cmd.arg("-fPIC");
+        if !slime_llvm::driver::is_windows_triple(&opts.native_triple) {
+            opt_cmd.arg("-fPIC");
+        }
     }
     let opt_out = opt_cmd
         .args([
@@ -1446,8 +1448,11 @@ fn inspect_native_artifact(
     if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
         cc.arg(flag);
     }
+    if !slime_llvm::driver::is_windows_triple(&opts.native_triple) {
+        cc.arg("-fPIC");
+    }
     let out = cc
-        .args([opts.opt_level.as_flag(), "-fPIC", "-c", "-x", "ir"])
+        .args([opts.opt_level.as_flag(), "-c", "-x", "ir"])
         .arg(ll_path)
         .arg("-o")
         .arg(&obj_path)
@@ -1464,7 +1469,28 @@ fn inspect_native_artifact(
     let syms_text = run_llvm_objdump(&["--syms"], &obj_path)?;
     let sec_text = run_llvm_objdump(&["-h"], &obj_path)?;
     let is_macho = opts.native_triple.contains("apple");
-    let text_syms = parse_text_symbols(&syms_text, is_macho);
+    let coff_syms = if size_rep.kind == slime_interop::SizeKind::Coff {
+        let bytes = fs::read(&obj_path).map_err(|e| format!("failed to read COFF object: {e}"))?;
+        Some(slime_interop::parse_coff_function_symbols(&bytes)
+            .map_err(|e| format!("COFF symbol parse failed: {e}"))?)
+    } else {
+        None
+    };
+    let text_syms = if let Some(syms) = &coff_syms {
+        let mut parsed: Vec<TextSymbol<'_>> = syms
+            .iter()
+            .map(|sym| TextSymbol {
+                section: sym.section.as_str(),
+                addr: sym.address,
+                size: sym.bytes,
+                name: sym.name.as_str(),
+            })
+            .collect();
+        parsed.sort_by_key(|sym| (sym.section, sym.addr, sym.name));
+        parsed
+    } else {
+        parse_text_symbols(&syms_text, is_macho)
+    };
     let by_addr: BTreeMap<(String, u64), String> = text_syms
         .iter()
         .map(|sym| ((sym.section.to_owned(), sym.addr), sym.name.to_owned()))
@@ -1485,12 +1511,17 @@ fn inspect_native_artifact(
                 Some((sec, start, end)) => (Some(sec.to_owned()), slice_disasm_by_addr(&objdump, sec, start, end)),
                 None => (None, Vec::new()),
             };
+            let size_source = if size_rep.kind == slime_interop::SizeKind::Coff {
+                "coff_symtab"
+            } else {
+                "elf_symtab"
+            };
             return Ok((
                 sym.name.clone(),
                 true,
                 sym.bytes,
                 size_rep.raw_bytes,
-                "elf_symtab",
+                size_source,
                 None,
                 asm_lines,
                 AsmSymbols { section, by_addr },

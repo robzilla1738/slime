@@ -1,3 +1,6 @@
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
 /*
  * Versioned v0.0.7 C11 Rooted Fs + Monotonic Clock ABI (`slime_io_v1_*`).
  *
@@ -351,6 +354,8 @@ slime_io_err_t slime_io_v1_fs_stat(slime_io_v1_fs_t *fs, const char *rel_path, s
     out_meta->size = (uint64_t)st.st_size;
 #if defined(__APPLE__)
     out_meta->mtime_ns = (uint64_t)st.st_mtimespec.tv_sec * 1000000000ULL + (uint64_t)st.st_mtimespec.tv_nsec;
+#elif defined(_WIN32)
+    out_meta->mtime_ns = (uint64_t)st.st_mtime * 1000000000ULL;
 #else
     out_meta->mtime_ns = (uint64_t)st.st_mtim.tv_sec * 1000000000ULL + (uint64_t)st.st_mtim.tv_nsec;
 #endif

@@ -5,12 +5,20 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use slime_llvm::driver::compile_native_with_record;
 use slime_llvm::{compile_native, CodegenOptions, OptLevel, Target, TrapMode};
 use slime_mir::types::BuildProfile;
+
+fn c_string_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
 
 fn temp_dir(label: &str) -> PathBuf {
     let d = env::temp_dir().join(format!(
@@ -74,7 +82,7 @@ int main(void) { return slime_add(20, 22) == 42 ? 0 : 1; }
     // Verify order_policy.wasm stays 734 B raw using an isolated staged copy.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let slime_bin = std::env::var_os("SLIME_BIN").map(PathBuf::from)
-        .unwrap_or_else(|| root.join("target/release/slime"));
+        .unwrap_or_else(|| root.join("target/release").join(format!("slime{}", std::env::consts::EXE_SUFFIX)));
     if slime_bin.exists() {
         let pkg = dir.0.join("order_policy");
         fs::create_dir_all(pkg.join("src")).expect("mkdir pkg");
@@ -218,15 +226,61 @@ int main(void) {{
     return 0;
 }}
 "#,
-        run_file.display()
+        c_string_path(&run_file)
     );
     compile_native_with_record(TINY_IR, &bin, &opts, Some(&harness), true)
         .expect("compile record_enabled");
 
-    let nm = Command::new("nm").arg(&bin).output().expect("nm");
-    let syms = String::from_utf8_lossy(&nm.stdout);
-    assert!(syms.contains("slime_record_cap"));
-    assert!(syms.contains("slime_ckpt_snapshot"));
+    #[cfg(not(target_os = "windows"))]
+    {
+        let nm = Command::new("nm").arg(&bin).output().expect("nm");
+        let syms = String::from_utf8_lossy(&nm.stdout);
+        assert!(syms.contains("slime_record_cap"));
+        assert!(syms.contains("slime_ckpt_snapshot"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Win64 PE images carry no COFF symbol table, so nm on the executable
+        // reports no symbols. Verify the runtime sources linked into the image
+        // define these symbols with the same clang; the run below exercises the
+        // linked definitions in the resulting executable.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (label, rt_dir, file, symbols) in [
+            (
+                "record",
+                "runtime/slime-rt-record",
+                "slime_record.c",
+                &["slime_record_cap"][..],
+            ),
+            (
+                "checkpoint",
+                "runtime/slime-rt-checkpoint",
+                "slime_checkpoint.c",
+                &["slime_ckpt_snapshot"][..],
+            ),
+        ] {
+            let obj = dir.0.join(format!("{label}.obj"));
+            let out = Command::new("clang")
+                .args(["-O2", "-c", "-I"])
+                .arg(root.join(rt_dir))
+                .arg(root.join(rt_dir).join(file))
+                .arg("-o")
+                .arg(&obj)
+                .output()
+                .expect("clang runtime object");
+            assert!(
+                out.status.success(),
+                "{label} clang object failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let nm = Command::new("llvm-nm").arg(&obj).output().expect("llvm-nm runtime object");
+            assert!(nm.status.success(), "llvm-nm {label} failed");
+            let syms = String::from_utf8_lossy(&nm.stdout);
+            for symbol in symbols {
+                assert!(syms.contains(symbol), "{label} object missing `{symbol}`:\n{syms}");
+            }
+        }
+    }
 
     let run = Command::new(&bin).output().expect("run recorded_bin");
     assert!(

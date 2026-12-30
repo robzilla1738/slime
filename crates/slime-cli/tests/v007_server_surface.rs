@@ -18,9 +18,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[path = "support/mod.rs"]
+mod support;
 
 fn slime_bin() -> &'static str {
     env!("CARGO_BIN_EXE_slime")
+}
+
+fn exe_name(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -54,7 +60,8 @@ fn stripped_gzip_bytes(bin: &Path, dir: &Path) -> (u64, u64) {
             .to_string_lossy()
     ));
     fs::copy(bin, &stripped).expect("copy bin");
-    let st = Command::new("/usr/bin/strip")
+    let strip_tool = if cfg!(windows) { "llvm-strip" } else { "/usr/bin/strip" };
+    let st = Command::new(strip_tool)
         .arg(&stripped)
         .output()
         .expect("strip");
@@ -63,14 +70,12 @@ fn stripped_gzip_bytes(bin: &Path, dir: &Path) -> (u64, u64) {
         "strip failed: {}",
         String::from_utf8_lossy(&st.stderr)
     );
-    let raw_sz = fs::metadata(&stripped).expect("stat stripped").len();
-    let gz = Command::new("gzip")
-        .args(["-9", "-c"])
-        .arg(&stripped)
-        .output()
-        .expect("gzip");
-    assert!(gz.status.success(), "gzip failed");
-    (raw_sz, gz.stdout.len() as u64)
+    let bytes = fs::read(&stripped).expect("read stripped");
+    let raw_sz = bytes.len() as u64;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(9));
+    enc.write_all(&bytes).expect("gzip write");
+    let gz = enc.finish().expect("gzip finish");
+    (raw_sz, gz.len() as u64)
 }
 
 #[cfg(target_os = "macos")]
@@ -261,7 +266,7 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
         String::from_utf8_lossy(&build.stdout),
         String::from_utf8_lossy(&build.stderr)
     );
-    let bin = out_dir.join("srv");
+    let bin = out_dir.join(exe_name("srv"));
 
     // Verify binary hygiene & stripped+gzip size (< 1 MiB).
     let (raw_sz, gz_sz) = stripped_gzip_bytes(&bin, &dir);
@@ -303,7 +308,8 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
     }
 
     // Run standalone server with explicit narrow grants from an isolated empty directory.
-    let mut child = Command::new(&bin)
+    let mut srv_cmd = Command::new(&bin);
+    srv_cmd
         .current_dir(&dir)
         .env("SLIME_TEST_MODE", "1")
         .env(
@@ -315,9 +321,9 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
         .env("SLIME_GRANT_DB", &db_path)
         .arg("--marker")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn srv");
+        .stderr(Stdio::piped());
+    support::isolate_process_group(&mut srv_cmd);
+    let mut child = srv_cmd.spawn().expect("spawn srv");
 
     let stdout = child.stdout.take().expect("stdout");
     let mut reader = BufReader::new(stdout);
@@ -358,11 +364,7 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
     }
 
     // Deliver SIGTERM and confirm graceful shutdown.
-    let kill = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .output()
-        .expect("send SIGTERM");
-    assert!(kill.status.success(), "kill -TERM failed");
+    support::request_graceful_shutdown(&child);
     let mut rest = String::new();
     reader.read_to_string(&mut rest).expect("read rest");
     let mut err_buf = String::new();
@@ -504,7 +506,7 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
         "default build failed:\n{}",
         String::from_utf8_lossy(&b_def.stderr)
     );
-    let def_syms = nm_symbols(&def_out.join("rec_app"));
+    let def_syms = nm_symbols(&def_out.join(exe_name("rec_app")));
     for forbidden in [
         "slime_record_",
         "slime_runtime_record_",
@@ -536,7 +538,7 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
         String::from_utf8_lossy(&b_rec.stderr)
     );
 
-    let run = Command::new(rec_out.join("rec_app"))
+    let run = Command::new(rec_out.join(exe_name("rec_app")))
         .env(
             "SLIME_TEST_DB_PATH",
             db_path.to_str().expect("UTF-8 test path"),
@@ -643,7 +645,7 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
 
     // mode = "failed" with success (ret 0) must emit NO archive file.
     let db_ok = dir.join("rec_ok.db");
-    let run_ok = Command::new(rec_out.join("rec_app"))
+    let run_ok = Command::new(rec_out.join(exe_name("rec_app")))
         .env(
             "SLIME_TEST_DB_PATH",
             db_ok.to_str().expect("UTF-8 test path"),
@@ -666,7 +668,7 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
 
     // mode = "failed" with failure (ret 1) must flush the redacted SLMRUN02 capture.
     let db_fail = dir.join("rec_fail.db");
-    let run_fail = Command::new(rec_out.join("rec_app"))
+    let run_fail = Command::new(rec_out.join(exe_name("rec_app")))
         .env(
             "SLIME_TEST_DB_PATH",
             db_fail.to_str().expect("UTF-8 test path"),
@@ -1025,7 +1027,7 @@ fn server_surface_tls_and_ws_echo() {
         );
     }
 
-    let mut srv = Command::new(srv_out.join("tlsws_srv"))
+    let mut srv = Command::new(srv_out.join(exe_name("tlsws_srv")))
         .env("SLIME_GRANT_NET", "loopback")
         .env("TLS_CERT1", &crt1)
         .env("TLS_KEY1", &key1)
@@ -1041,7 +1043,7 @@ fn server_surface_tls_and_ws_echo() {
     reader.read_line(&mut port_line).expect("read PORT");
     let port = port_line.trim().strip_prefix("PORT=").expect("PORT=");
 
-    let cli = Command::new(cli_out.join("tlsws_cli"))
+    let cli = Command::new(cli_out.join(exe_name("tlsws_cli")))
         .env("SLIME_GRANT_NET", "loopback")
         .env("TLS_CA_GOOD", &ca1)
         .env("TLS_CA_BAD", &ca2)
@@ -1259,7 +1261,7 @@ fn server_surface_stdin_readline_poll_ready_zero_and_fault_inject_flag() {
         "pr build failed:\n{}",
         String::from_utf8_lossy(&b_pr.stderr)
     );
-    let r_pr = Command::new(pr_out.join("pr"))
+    let r_pr = Command::new(pr_out.join(exe_name("pr")))
         .env("SLIME_GRANT_NET", "loopback")
         .output()
         .expect("run pr");
@@ -1298,6 +1300,7 @@ fn server_surface_stdin_readline_poll_ready_zero_and_fault_inject_flag() {
             "--backend",
             "native",
             "--release",
+            "--emit-llvm",
             "-o",
         ])
         .arg(&def_out)
@@ -1308,15 +1311,31 @@ fn server_surface_stdin_readline_poll_ready_zero_and_fault_inject_flag() {
         "fi def failed:\n{}",
         String::from_utf8_lossy(&b_def.stderr)
     );
-    let def_syms = nm_symbols(&def_out.join("fi"));
-    for forbidden in [
-        "slime_cap_db_barrier",
-        "slime_store_v1_barrier",
-        "slime_store_v1_set_fault",
-    ] {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let def_syms = nm_symbols(&def_out.join(exe_name("fi")));
+        for forbidden in [
+            "slime_cap_db_barrier",
+            "slime_store_v1_barrier",
+            "slime_store_v1_set_fault",
+        ] {
+            assert!(
+                !def_syms.contains(forbidden),
+                "default build leaked `{forbidden}`"
+            );
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Win64 PE images carry no symbol table for nm; verify the default
+        // build emits no barrier call or stage string at all.
+        let def_ir = fs::read_to_string(def_out.join("fi.ll")).expect("default IR");
+        assert!(!def_ir.contains("@slime_cap_db_barrier("), "default IR called barrier");
+        assert!(!def_ir.contains("after_open"), "default IR kept barrier stage");
+        let def_bytes = fs::read(def_out.join(exe_name("fi"))).expect("default binary");
         assert!(
-            !def_syms.contains(forbidden),
-            "default build leaked `{forbidden}`"
+            !def_bytes.windows(10).any(|w| w == b"after_open"),
+            "default binary leaked barrier stage"
         );
     }
 
@@ -1329,6 +1348,7 @@ fn server_surface_stdin_readline_poll_ready_zero_and_fault_inject_flag() {
             "native",
             "--release",
             "--fault-inject",
+            "--emit-llvm",
             "-o",
         ])
         .arg(&fi_out)
@@ -1339,16 +1359,29 @@ fn server_surface_stdin_readline_poll_ready_zero_and_fault_inject_flag() {
         "fi on failed:\n{}",
         String::from_utf8_lossy(&b_fi.stderr)
     );
-    let fi_syms = nm_symbols(&fi_out.join("fi"));
-    assert!(
-        fi_syms.contains("slime_cap_db_barrier"),
-        "expected slime_cap_db_barrier with --fault-inject"
-    );
-    assert!(
-        fi_syms.contains("slime_store_v1_barrier"),
-        "expected slime_store_v1_barrier with --fault-inject"
-    );
-    let r_fi = Command::new(fi_out.join("fi"))
+    #[cfg(not(target_os = "windows"))]
+    {
+        let fi_syms = nm_symbols(&fi_out.join(exe_name("fi")));
+        assert!(
+            fi_syms.contains("slime_cap_db_barrier"),
+            "expected slime_cap_db_barrier with --fault-inject"
+        );
+        assert!(
+            fi_syms.contains("slime_store_v1_barrier"),
+            "expected slime_store_v1_barrier with --fault-inject"
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let fi_ir = fs::read_to_string(fi_out.join("fi.ll")).expect("fault-inject IR");
+        assert!(fi_ir.contains("@slime_cap_db_barrier("), "fault-inject IR omitted barrier");
+        let fi_bytes = fs::read(fi_out.join(exe_name("fi"))).expect("fault-inject binary");
+        assert!(
+            fi_bytes.windows(10).any(|w| w == b"after_open"),
+            "fault-inject binary omitted barrier stage"
+        );
+    }
+    let r_fi = Command::new(fi_out.join(exe_name("fi")))
         .env("SLIME_GRANT_DB", ":memory:")
         .output()
         .expect("run fi");

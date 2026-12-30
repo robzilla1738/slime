@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[path = "support/mod.rs"]
+mod support;
 
 fn slime_bin() -> &'static str {
     env!("CARGO_BIN_EXE_slime")
@@ -31,6 +33,12 @@ fn temp_dir(label: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).expect("mkdir");
     d
+}
+
+fn slime_string(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
 }
 
 fn write_pkg(dir: &Path, name: &str, main_src: &str) -> PathBuf {
@@ -59,7 +67,7 @@ fn build_native(pkg: &Path, out_dir: &Path, name: &str) -> PathBuf {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
-    out_dir.join(name)
+    out_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn run_bin(bin: &Path, grant_net: Option<&str>) -> std::process::Output {
@@ -212,10 +220,41 @@ fn http_client_get_post_limits_grants_and_tls_verification() {
         while !stop_srv.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut s, _)) => {
+                    // Windows accepted sockets can inherit the listener's nonblocking mode.
+                    s.set_nonblocking(false).ok();
                     s.set_read_timeout(Some(Duration::from_secs(2))).ok();
-                    let mut buf = [0u8; 4096];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut content_len = 0usize;
+                    loop {
+                        match s.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&tmp[..n]);
+                                if content_len == 0 {
+                                    if let Some(hend) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        let head = String::from_utf8_lossy(&raw[..hend]);
+                                        for line in head.split("\r\n") {
+                                            if let Some((k, v)) = line.split_once(':') {
+                                                if k.eq_ignore_ascii_case("content-length") {
+                                                    content_len = v.trim().parse().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                        if raw.len() >= hend + 4 + content_len {
+                                            break;
+                                        }
+                                    }
+                                } else if let Some(hend) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    if raw.len() >= hend + 4 + content_len {
+                                        break;
+                                    }
+                                }
+                                if raw.len() >= 4096 { break; }
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw);
                     if req.starts_with("GET /ok ") {
                         let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
                         let _ = s.write_all(resp.as_bytes());
@@ -261,6 +300,8 @@ fn http_client_get_post_limits_grants_and_tls_verification() {
     openssl_cmd(&["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", "self.key", "-out", "self.pem"], &cert_dir);
 
     // Start 3 local TLS servers using Slime's own TlsServerCtx.
+    let good_pem_literal = slime_string(&cert_dir.join("good.pem"));
+    let good_key_literal = slime_string(&cert_dir.join("good.key"));
     let tls_srv_src = format!(
         r#"
 pub fn main() -> i32 uses {{ Net, Tls, Clock }} {{
@@ -301,14 +342,14 @@ pub fn main() -> i32 uses {{ Net, Tls, Clock }} {{
     0i32
 }}
 "#,
-        cert_dir.join("good.pem").display(),
-        cert_dir.join("good.key").display(),
+        good_pem_literal,
+        good_key_literal,
         "127.0.0.1:0",
     );
     let make_tls_srv = |name: &str, cert: &str, key: &str, addr: &str| {
         let src = tls_srv_src
-            .replace(&cert_dir.join("good.pem").display().to_string(), cert)
-            .replace(&cert_dir.join("good.key").display().to_string(), key)
+            .replace(&good_pem_literal, cert)
+            .replace(&good_key_literal, key)
             .replace("127.0.0.1:0", addr);
         let p = write_pkg(&dir, name, &src);
         build_native(&p, &dir.join("out"), name)
@@ -325,10 +366,10 @@ pub fn main() -> i32 uses {{ Net, Tls, Clock }} {{
         (child, p)
     };
 
-    let good_bin = make_tls_srv("tls_good", &cert_dir.join("good.pem").display().to_string(), &cert_dir.join("good.key").display().to_string(), "127.0.0.1:0");
-    let good6_bin = make_tls_srv("tls_good6", &cert_dir.join("good.pem").display().to_string(), &cert_dir.join("good.key").display().to_string(), "[::1]:0");
-    let wrong_bin = make_tls_srv("tls_wrong", &cert_dir.join("wrong.pem").display().to_string(), &cert_dir.join("wrong.key").display().to_string(), "127.0.0.1:0");
-    let self_bin = make_tls_srv("tls_self", &cert_dir.join("self.pem").display().to_string(), &cert_dir.join("self.key").display().to_string(), "127.0.0.1:0");
+    let good_bin = make_tls_srv("tls_good", &good_pem_literal, &good_key_literal, "127.0.0.1:0");
+    let good6_bin = make_tls_srv("tls_good6", &good_pem_literal, &good_key_literal, "[::1]:0");
+    let wrong_bin = make_tls_srv("tls_wrong", &slime_string(&cert_dir.join("wrong.pem")), &slime_string(&cert_dir.join("wrong.key")), "127.0.0.1:0");
+    let self_bin = make_tls_srv("tls_self", &slime_string(&cert_dir.join("self.pem")), &slime_string(&cert_dir.join("self.key")), "127.0.0.1:0");
 
     let slow_tls_srv_src = format!(
         r#"
@@ -388,8 +429,8 @@ pub fn main() -> i32 uses {{ Net, Tls, Clock }} {{
     0i32
 }}
 "#,
-        cert_dir.join("good.pem").display(),
-        cert_dir.join("good.key").display(),
+        slime_string(&cert_dir.join("good.pem")),
+        slime_string(&cert_dir.join("good.key")),
     );
     let slow_tls_pkg = write_pkg(&dir, "tls_slow", &slow_tls_srv_src);
     let slow_tls_bin = build_native(&slow_tls_pkg, &dir.join("out"), "tls_slow");
@@ -585,7 +626,7 @@ pub fn main() -> i32 uses {{ Net, Http, Tls, Clock }} {{
     0i32
 }}
 "#,
-        ca = cert_dir.join("ca.pem").display(),
+        ca = slime_string(&cert_dir.join("ca.pem")),
     );
     let cli_pkg = write_pkg(&dir, "http_cli", &client_src);
     let cli_bin = build_native(&cli_pkg, &dir.join("out"), "http_cli");
@@ -659,12 +700,13 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
     );
     let srv_pkg = write_pkg(&dir, "srv1000", &srv_src);
     let srv_bin = build_native(&srv_pkg, &dir.join("out"), "srv1000");
-    let mut child = Command::new(&srv_bin)
+    let mut srv_cmd = Command::new(&srv_bin);
+    srv_cmd
         .env("SLIME_GRANT_NET", format!("listen:127.0.0.1:{port}"))
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn srv1000");
+        .stderr(Stdio::piped());
+    support::isolate_process_group(&mut srv_cmd);
+    let mut child = srv_cmd.spawn().expect("spawn srv1000");
 
     // Wait until server is accepting.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -746,7 +788,7 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
     drop(slow_conns);
 
     // Clean SIGTERM shutdown.
-    let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+    support::request_graceful_shutdown(&child);
     let status = child.wait().expect("wait srv1000");
     assert!(status.success(), "srv1000 exited abnormally: {status:?}");
     let _ = fs::remove_dir_all(&dir);
@@ -793,12 +835,13 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
     );
     let srv_pkg = write_pkg(&dir, "srv_hol", &srv_src);
     let srv_bin = build_native(&srv_pkg, &dir.join("out"), "srv_hol");
-    let mut child = Command::new(&srv_bin)
+    let mut srv_cmd = Command::new(&srv_bin);
+    srv_cmd
         .env("SLIME_GRANT_NET", format!("listen:127.0.0.1:{port}"))
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn srv_hol");
+        .stderr(Stdio::piped());
+    support::isolate_process_group(&mut srv_cmd);
+    let mut child = srv_cmd.spawn().expect("spawn srv_hol");
 
     let start_dl = Instant::now() + Duration::from_secs(5);
     loop {
@@ -854,7 +897,7 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
     assert!(pbuf.ends_with(b"fast"), "expected pipelined /after body at end (len={}, ms={pipe_ms})", pbuf.len());
     drop(pipe);
 
-    let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+    support::request_graceful_shutdown(&child);
     let status = child.wait().expect("wait srv_hol");
     assert!(status.success(), "srv_hol exited abnormally: {status:?}");
     let _ = fs::remove_dir_all(&dir);

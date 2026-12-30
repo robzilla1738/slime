@@ -298,8 +298,14 @@ fn recorded_fs_logs_meta_tokens_and_misc_caps_work() {
         proc_stub.run("echo", &["ok"], b"").expect("stub").stdout,
         b"ok"
     );
+    #[cfg(windows)]
+    let out = OsProcess.run("cmd", &["/C", "echo slime"], b"").expect("os echo");
+    #[cfg(not(windows))]
     let out = OsProcess.run("/bin/echo", &["slime"], b"").expect("os echo");
     assert_eq!(out.exit_code, 0);
+    #[cfg(windows)]
+    assert_eq!(out.stdout, b"slime\r\n");
+    #[cfg(not(windows))]
     assert_eq!(out.stdout, b"slime\n");
 
     let mut rng = SeededRandom::new(0x1234_5678_9abc_def0);

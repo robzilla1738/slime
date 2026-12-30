@@ -1,3 +1,6 @@
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE 1
 #elif defined(__linux__)

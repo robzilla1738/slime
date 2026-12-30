@@ -1,11 +1,17 @@
 //! T13 Phase B: live Cranelift JIT `dlopen`/`dlsym` execution against system `libz` & `libsqlite3`
 //! plus `slime-vm` `ExternCRegistry` `.slimerun` `boundary_tainted` fidelity verification.
 
+#[cfg(unix)]
 use cranelift_codegen::ir::{types, AbiParam};
+#[cfg(unix)]
 use cranelift_codegen::settings::{self, Configurable};
+#[cfg(unix)]
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+#[cfg(unix)]
 use cranelift_jit::{JITBuilder, JITModule};
+#[cfg(unix)]
 use cranelift_module::{Linkage, Module};
+#[cfg(unix)]
 use slime_cranelift::trampoline::DynamicLib;
 use slime_vm::ffi::{ExternCRegistry, FfiFidelity};
 use slime_vm::Value;

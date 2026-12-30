@@ -1,3 +1,7 @@
+#if defined(_WIN32)
+#include "slime_win32.h"
+#include <psapi.h>
+#endif
 /*
  * POSIX OS stream, bounded line-reader, atomic temp-file, and peak-RSS helper.
  * Strict C11 + POSIX.1-2008 (`-std=c11 -Wall -Wextra -Werror -pedantic`).
@@ -39,6 +43,9 @@ static int map_errno(int err) {
 }
 
 int slime_stream_ignore_sigpipe(void) {
+#if defined(_WIN32)
+    return SLIME_STREAM_OK;
+#else
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = SIG_IGN;
@@ -49,6 +56,7 @@ int slime_stream_ignore_sigpipe(void) {
         return SLIME_STREAM_ERR_IO;
     }
     return SLIME_STREAM_OK;
+#endif
 }
 
 static void init_empty_stream(SlimeStream *s) {
@@ -428,6 +436,14 @@ int slime_line_reader_next(SlimeLineReader *r, SlimeLineView *out) {
 }
 
 uint64_t slime_process_peak_rss_bytes(void) {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS counters;
+    memset(&counters, 0, sizeof(counters));
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, (DWORD)sizeof(counters))) {
+        return 0;
+    }
+    return (uint64_t)counters.PeakWorkingSetSize;
+#else
     struct rusage ru;
     memset(&ru, 0, sizeof(ru));
     if (getrusage(RUSAGE_SELF, &ru) != 0 || ru.ru_maxrss < 0) {
@@ -437,6 +453,7 @@ uint64_t slime_process_peak_rss_bytes(void) {
     return (uint64_t)ru.ru_maxrss;
 #else
     return (uint64_t)ru.ru_maxrss * 1024u;
+#endif
 #endif
 }
 

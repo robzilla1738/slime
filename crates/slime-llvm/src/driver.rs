@@ -20,6 +20,15 @@ pub struct CompileArtifact {
 static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
 
 pub fn find_openssl_prefix() -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(dir) = std::env::var_os("OPENSSL_DIR") {
+        candidates.push(PathBuf::from(dir).display().to_string());
+    }
+    if cfg!(target_os = "windows") {
+        for candidate in [r"C:\Program Files\OpenSSL", r"C:\OpenSSL-Win64", r"C:\OpenSSL"] {
+            candidates.push(candidate.to_owned());
+        }
+    }
     for candidate in [
         "/opt/homebrew/opt/openssl@4",
         "/opt/homebrew/opt/openssl",
@@ -28,12 +37,77 @@ pub fn find_openssl_prefix() -> Option<String> {
         "/usr/local/opt/openssl@3",
         "/usr",
     ] {
-        let hdr = Path::new(candidate).join("include/openssl/ssl.h");
+        candidates.push(candidate.to_owned());
+    }
+    for candidate in candidates {
+        let hdr = Path::new(&candidate).join("include/openssl/ssl.h");
         if hdr.exists() {
-            return Some(candidate.to_owned());
+            return Some(candidate);
         }
     }
     None
+}
+
+fn find_lib_recursive(dir: &Path, names: &[&str], depth: usize) -> Option<PathBuf> {
+    if depth == 0 || !dir.is_dir() {
+        return None;
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let file = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if names.iter().any(|name| file == *name) {
+                return Some(path);
+            }
+        } else if path.is_dir() {
+            subdirs.push(path);
+        }
+    }
+    for sub in subdirs {
+        if let Some(found) = find_lib_recursive(&sub, names, depth - 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+pub fn find_openssl_libs(prefix: &str) -> Option<(PathBuf, PathBuf)> {
+    let root = Path::new(prefix);
+    let direct = [
+        root.join("lib/VC/x64/MD"),
+        root.join("lib/VC/x64/MDd"),
+        root.join("lib/VC/x64"),
+        root.join("lib"),
+        root.join("lib64"),
+    ];
+    for dir in &direct {
+        for (ssl_name, crypto_name) in [
+            ("libssl.lib", "libcrypto.lib"),
+            ("ssl.lib", "crypto.lib"),
+        ] {
+            let ssl = dir.join(ssl_name);
+            let crypto = dir.join(crypto_name);
+            if ssl.is_file() && crypto.is_file() {
+                return Some((ssl, crypto));
+            }
+        }
+    }
+    for libdir in [root.join("lib"), root.join("lib64")] {
+        if let Some(ssl) = find_lib_recursive(&libdir, &["libssl.lib"], 4) {
+            if let Some(crypto) = find_lib_recursive(&libdir, &["libcrypto.lib"], 4) {
+                return Some((ssl, crypto));
+            }
+        }
+    }
+    None
+}
+
+pub fn find_sqlite_dir() -> Option<PathBuf> {
+    let raw = std::env::var_os("SLIME_SQLITE_DIR")?;
+    let dir = PathBuf::from(raw);
+    dir.join("sqlite3.h").is_file().then_some(dir)
 }
 
 fn source_net_ffi_root(exe: &Path, build_root: &Path) -> Option<PathBuf> {
@@ -47,13 +121,17 @@ fn source_net_ffi_root(exe: &Path, build_root: &Path) -> Option<PathBuf> {
 }
 
 fn ensure_net_ffi_staticlib(staging: &Path) -> Result<PathBuf, CodegenError> {
-    const LIB: &str = "libslime_net_ffi.a";
+    let lib_name = if cfg!(target_os = "windows") {
+        "slime_net_ffi.lib"
+    } else {
+        "libslime_net_ffi.a"
+    };
     let exe = std::env::current_exe().map_err(|e| {
         CodegenError::new(format!("cannot locate the running Slime compiler: {e}"))
     })?;
     let data = exe.parent().and_then(Path::parent).map(|prefix| prefix.join("share/slime"));
     if option_env!("SLIME_PACKAGED").is_some() || data.as_ref().is_some_and(|path| path.is_dir()) {
-        return data.map(|dir| dir.join("lib").join(LIB)).filter(|path| path.is_file()).ok_or_else(|| {
+        return data.map(|dir| dir.join("lib").join(lib_name)).filter(|path| path.is_file()).ok_or_else(|| {
             CodegenError::new("installed Slime HTTP library is missing, reinstall the matching SDK")
         });
     }
@@ -77,7 +155,7 @@ fn ensure_net_ffi_staticlib(staging: &Path) -> Result<PathBuf, CodegenError> {
         .open(target.join(".slime-ffi.lock"))
         .map_err(staging_error)?;
     guard.lock().map_err(staging_error)?;
-    let lib = target.join("release").join(LIB);
+    let lib = target.join("release").join(lib_name);
     let out = Command::new("cargo")
         .current_dir(&root)
         .args(["build", "--offline", "--locked", "--release", "--target-dir"])
@@ -90,7 +168,7 @@ fn ensure_net_ffi_staticlib(staging: &Path) -> Result<PathBuf, CodegenError> {
             String::from_utf8_lossy(&out.stderr)
         )));
     }
-    let private = staging.join(LIB);
+    let private = staging.join(lib_name);
     fs::copy(lib, &private).map_err(staging_error)?;
     Ok(private)
 }
@@ -191,17 +269,15 @@ fn command_exists(name: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|dirs| {
         std::env::split_paths(&dirs).any(|dir| {
             let candidate = dir.join(name);
-            if !candidate.is_file() {
-                return false;
-            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                candidate.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+                candidate.is_file()
+                    && candidate.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
             }
             #[cfg(not(unix))]
             {
-                true
+                candidate.is_file()
             }
         })
     })
@@ -376,7 +452,47 @@ pub fn compile_native_with_units(
     fs::write(&ll_path, staged_ir.as_bytes())
         .map_err(|e| CodegenError::new(format!("failed to write {}: {}", ll_path.display(), e)))?;
 
+    let windows_target = is_windows_triple(&options.native_triple);
+    let mut compat_include: Option<PathBuf> = None;
+    if windows_target {
+        let compat_dir = tmp.join("win32-compat");
+        fs::create_dir_all(compat_dir.join("sys"))
+            .and_then(|_| fs::create_dir_all(compat_dir.join("netinet")))
+            .and_then(|_| fs::create_dir_all(compat_dir.join("arpa")))
+            .map_err(|e| CodegenError::new(format!("failed to create win32-compat dir: {e}")))?;
+        let stage = |name: &str, content: &str| -> Result<(), CodegenError> {
+            fs::write(compat_dir.join(name), content)
+                .map_err(|e| CodegenError::new(format!("failed to stage win32-compat/{name}: {e}")))
+        };
+        stage("slime_win32.h", include_str!("../../../runtime/win32-compat/slime_win32.h"))?;
+        let shadow = "#include \"slime_win32.h\"\n";
+        for name in [
+            "pthread.h", "unistd.h", "dirent.h", "poll.h", "netdb.h", "strings.h", "spawn.h",
+            "arpa/inet.h", "netinet/in.h", "netinet/tcp.h", "sys/socket.h", "sys/file.h",
+            "sys/time.h", "sys/wait.h", "sys/resource.h",
+        ] {
+            stage(name, shadow)?;
+        }
+        compat_include = Some(compat_dir);
+    }
     let mut shim = String::new();
+    if windows_target {
+        // Windows C runtime stdio defaults to text mode and rewrites newlines.
+        // Set the standard streams to binary before any generated or harness
+        // code runs so native output stays byte-identical to VM/JIT/Wasm.
+        shim.push_str(
+            "#if defined(_WIN32)\n\
+             #include <stdio.h>\n\
+             #include <io.h>\n\
+             #include <fcntl.h>\n\
+             static void __attribute__((constructor)) __slime_binary_stdio_ctor(void) {\n\
+               (void)_setmode(_fileno(stdin), _O_BINARY);\n\
+               (void)_setmode(_fileno(stdout), _O_BINARY);\n\
+               (void)_setmode(_fileno(stderr), _O_BINARY);\n\
+             }\n\
+             #endif\n",
+        );
+    }
     let uses_trap_site = options.trap_mode == TrapMode::TrapSite
         || llvm_ir.contains("@__slime_trap_site(");
     if uses_trap_site {
@@ -523,11 +639,27 @@ pub fn compile_native_with_units(
         }
         // An explicit archive makes Linux distribution size include SQLite
         // even when clang finds the host shared library first.
-        if let Some(archive) = std::env::var_os("SLIME_SQLITE_ARCHIVE") {
+        if let Some(dir) = find_sqlite_dir() {
+            cap_cflags.push(format!("-I{}", dir.display()));
+            let lib = dir.join(if cfg!(target_os = "windows") { "lib/sqlite3.lib" } else { "lib/libsqlite3.a" });
+            if lib.is_file() {
+                cap_link_args.push(lib.display().to_string());
+            } else if cfg!(target_os = "windows") {
+                return Err(CodegenError::new(format!(
+                    "SLIME_SQLITE_DIR has no lib/sqlite3.lib at {}",
+                    dir.display()
+                )));
+            } else {
+                cap_link_args.push("-lsqlite3".to_owned());
+            }
+        } else if let Some(archive) = std::env::var_os("SLIME_SQLITE_ARCHIVE") {
             let path = Path::new(&archive);
-            if !path.is_absolute() || !path.is_file() || path.extension().is_none_or(|e| e != "a") {
+            let is_lib = path
+                .extension()
+                .is_some_and(|e| e == "a" || e == "lib");
+            if !path.is_absolute() || !path.is_file() || !is_lib {
                 return Err(CodegenError::new(
-                    "SLIME_SQLITE_ARCHIVE must be an absolute path to a SQLite .a file",
+                    "SLIME_SQLITE_ARCHIVE must be an absolute path to a SQLite .a/.lib file",
                 ));
             }
             cap_link_args.push(archive.into_string().map_err(|_| {
@@ -610,6 +742,17 @@ pub fn compile_native_with_units(
     }
     let is_win = is_windows_triple(triple);
     let is_msvc = is_win && triple.contains("msvc");
+    if is_win {
+        cap_cflags.push("-D_CRT_SECURE_NO_WARNINGS".to_owned());
+        if let Some(dir) = &compat_include {
+            cap_cflags.push(format!("-I{}", dir.display()));
+        }
+        if uses_cap_tls && find_openssl_prefix().is_none() {
+            cap_cflags.push("-DSLIME_USE_SCHANNEL".to_owned());
+            cap_link_args.push("-lsecur32".to_owned());
+            cap_link_args.push("-lcrypt32".to_owned());
+        }
+    }
     let uses_threads = uses_tasks
         || uses_cap_db
         || uses_cap_tls
@@ -625,9 +768,21 @@ pub fn compile_native_with_units(
         if let Some(prefix) = find_openssl_prefix() {
             cap_cflags.push("-DSLIME_USE_OPENSSL".to_owned());
             cap_cflags.push(format!("-I{prefix}/include"));
-            cap_link_args.push(format!("-L{prefix}/lib"));
-            cap_link_args.push("-lssl".to_owned());
-            cap_link_args.push("-lcrypto".to_owned());
+            if is_win {
+                if let Some((ssl, crypto)) = find_openssl_libs(&prefix) {
+                    cap_link_args.push(ssl.display().to_string());
+                    cap_link_args.push(crypto.display().to_string());
+                } else {
+                    cap_cflags.retain(|flag| flag != "-DSLIME_USE_OPENSSL");
+                }
+                for lib in ["ws2_32", "crypt32", "advapi32", "user32", "bcrypt"] {
+                    cap_link_args.push(format!("-l{lib}"));
+                }
+            } else {
+                cap_link_args.push(format!("-L{prefix}/lib"));
+                cap_link_args.push("-lssl".to_owned());
+                cap_link_args.push("-lcrypto".to_owned());
+            }
         }
     }
     if uses_cap_desktop && !is_cross {
@@ -743,6 +898,12 @@ pub fn compile_native_with_units(
             cap_link_args.push("-laccesskit".to_owned());
         }
     }
+    if is_win && !cap_link_args.iter().any(|arg| arg == "-lws2_32") {
+        cap_link_args.push("-lws2_32".to_owned());
+    }
+    if is_win && !cap_link_args.iter().any(|arg| arg == "-lshell32") {
+        cap_link_args.push("-lshell32".to_owned());
+    }
     if uses_http_ffi {
         if is_cross {
             let _ = fs::remove_dir_all(&tmp);
@@ -752,6 +913,11 @@ pub fn compile_native_with_units(
         }
         let lib_path = ensure_net_ffi_staticlib(&tmp)?;
         cap_link_args.push(lib_path.display().to_string());
+        if is_win {
+            for lib in ["ntdll", "userenv", "ws2_32", "dbghelp", "synchronization"] {
+                cap_link_args.push(format!("-l{lib}"));
+            }
+        }
     }
     let rt_rec_c_path = tmp.join("slime_runtime_record.c");
     if record_enabled {
@@ -1008,7 +1174,14 @@ pub fn compile_native_with_units(
                 if !debug {
                     cmd.arg("-Wl,-S");
                 }
-            } else if !is_win {
+            } else if is_win {
+                if record_enabled {
+                    cmd.args([
+                        "-Wl,/include:slime_record_cap",
+                        "-Wl,/include:slime_ckpt_snapshot",
+                    ]);
+                }
+            } else {
                 cmd.arg("-Wl,--gc-sections");
                 if record_enabled {
                     cmd.args(["-Wl,-u,slime_record_cap", "-Wl,-u,slime_ckpt_snapshot"]);
@@ -1639,14 +1812,20 @@ pub fn link_c_entries_for_cpu(
         if let Some(flag) = &cpu_flag {
             bc_cmd.arg(flag);
         }
-        run(bc_cmd.args(["-x", "ir", "-fPIC", "-emit-llvm", "-c"]).arg(&ll).arg("-o").arg(&bc))?;
+        if !is_windows_triple(triple) {
+            bc_cmd.arg("-fPIC");
+        }
+        run(bc_cmd.args(["-x", "ir", "-emit-llvm", "-c"]).arg(&ll).arg("-o").arg(&bc))?;
         let mut c_cmd = Command::new("clang");
         c_cmd.current_dir(&tmp);
         if let Some(flag) = &cpu_flag {
             c_cmd.arg(flag);
         }
+        if !is_windows_triple(triple) {
+            c_cmd.arg("-fPIC");
+        }
         let linked = run(c_cmd.args([
-            "-std=c11", "-fPIC", "-S", "-emit-llvm", "-O1", "-Xclang", "-disable-llvm-passes",
+            "-std=c11", "-S", "-emit-llvm", "-O1", "-Xclang", "-disable-llvm-passes",
             "-Xclang", "-mlink-bitcode-file", "-Xclang", "module.bc", "exports.c", "-o", "-",
         ]))?;
         String::from_utf8(linked).map_err(|e| CodegenError::new(format!("invalid LLVM output: {e}")))

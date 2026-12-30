@@ -82,7 +82,7 @@ impl Drop for OwnedJitModule {
 /// pages remain valid until the last in-flight call drains and drops its `Arc`.
 pub struct PinnedCodeGen {
     _module: OwnedJitModule,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     _extern_libs: Vec<DynamicLib>,
     pub(crate) literals: Vec<(usize, std::sync::Arc<[u8]>)>,
     /// Monotonic generation ID in which this bundle was compiled.
@@ -102,14 +102,14 @@ impl PinnedCodeGen {
         }).collect();
         Self {
             literals,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             _extern_libs: Vec::new(),
             _module: module,
             generation,
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn with_extern_libs(mut self, libs: Vec<DynamicLib>) -> Self {
         self._extern_libs = libs;
         self
@@ -895,16 +895,16 @@ pub(crate) fn read_arg_bytes<R>(ptr: *const u8, len: usize, f: impl FnOnce(&[u8]
 }
 
 /// Dynamically loaded shared library handle for live Cranelift JIT `extern "c"` FFI calls.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub struct DynamicLib {
     handle: *mut std::ffi::c_void,
 }
 
-// SAFETY: A `dlopen` handle is never mutated after construction and is closed once on `Drop`.
-#[cfg(unix)]
+// SAFETY: A library handle is never mutated after construction and is closed once on `Drop`.
+#[cfg(any(unix, windows))]
 unsafe impl Send for DynamicLib {}
-// SAFETY: Shared references to `DynamicLib` perform read-only `dlsym` lookups.
-#[cfg(unix)]
+// SAFETY: Shared references to `DynamicLib` perform read-only symbol lookups.
+#[cfg(any(unix, windows))]
 unsafe impl Sync for DynamicLib {}
 
 #[cfg(unix)]
@@ -915,6 +915,16 @@ extern "C" {
         symbol: *const std::ffi::c_char,
     ) -> *mut std::ffi::c_void;
     fn dlclose(handle: *mut std::ffi::c_void) -> std::ffi::c_int;
+}
+
+#[cfg(windows)]
+extern "system" {
+    fn LoadLibraryA(filename: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    fn GetProcAddress(
+        handle: *mut std::ffi::c_void,
+        symbol: *const std::ffi::c_char,
+    ) -> *mut std::ffi::c_void;
+    fn FreeLibrary(handle: *mut std::ffi::c_void) -> i32;
 }
 
 #[cfg(unix)]
@@ -942,6 +952,31 @@ impl DynamicLib {
     }
 }
 
+#[cfg(windows)]
+impl DynamicLib {
+    /// Open a DLL through the standard Windows library search path.
+    pub fn open(path: &str) -> Result<Self, String> {
+        let c_path = std::ffi::CString::new(path).map_err(|_| "library path contains NUL")?;
+        // SAFETY: `c_path` is a valid NUL-terminated UTF-8 C string.
+        let handle = unsafe { LoadLibraryA(c_path.as_ptr()) };
+        if handle.is_null() {
+            return Err(format!("LoadLibrary failed for `{path}`"));
+        }
+        Ok(Self { handle })
+    }
+
+    /// Resolve a C symbol address suitable for `JITBuilder::symbol` or direct invocation.
+    pub fn symbol_addr(&self, name: &str) -> Result<*const u8, String> {
+        let c_name = std::ffi::CString::new(name).map_err(|_| "symbol name contains NUL")?;
+        // SAFETY: `self.handle` is a live module handle; `c_name` is NUL-terminated.
+        let ptr = unsafe { GetProcAddress(self.handle, c_name.as_ptr()) };
+        if ptr.is_null() {
+            return Err(format!("GetProcAddress failed for `{name}`"));
+        }
+        Ok(ptr.cast::<u8>())
+    }
+}
+
 #[cfg(unix)]
 impl Drop for DynamicLib {
     fn drop(&mut self) {
@@ -955,20 +990,33 @@ impl Drop for DynamicLib {
     }
 }
 
+#[cfg(windows)]
+impl Drop for DynamicLib {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` was returned by `LoadLibraryA` and is freed once.
+            unsafe {
+                let _ = FreeLibrary(self.handle);
+            }
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
 /// Callback registered into `slime_vm::ExternCRegistry` for a dynamically loaded C symbol.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub type ExternCThunk = std::sync::Arc<
     dyn Fn(&[slime_vm::Value]) -> Result<slime_vm::Value, String> + Send + Sync,
 >;
 
 /// Wrapper keeping a finalized thunk `JITModule` shareable across `Send + Sync` VM callbacks.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct PinnedThunkModule(#[allow(dead_code)] OwnedJitModule);
 // SAFETY: Finalized RX pages inside `JITModule` are immutable and never mutated after publication.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 unsafe impl Send for PinnedThunkModule {}
 // SAFETY: See `PinnedCodeGen`: only immutable RX pages are invoked via `&PinnedThunkModule`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 unsafe impl Sync for PinnedThunkModule {}
 
 /// Compiles one Cranelift thunk per `(ExternFnDef, symbol_addr)` pair inside a single shared
@@ -976,7 +1024,7 @@ unsafe impl Sync for PinnedThunkModule {}
 ///
 /// Each returned closure retains an `Arc<DynamicLib>` clone of every backing library so the
 /// resolved symbol addresses remain valid for the entire lifetime of the callback.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn build_extern_c_thunks_from_libs(
     exts: &[&slime_mir::ExternFnDef],
     libs: &[std::sync::Arc<DynamicLib>],
@@ -1014,7 +1062,7 @@ pub fn build_extern_c_thunks_from_libs(
 /// # Safety
 /// Every `addr` must point to a live C function whose ABI matches `ext`, and the caller must
 /// keep the owning [`DynamicLib`] alive for as long as any returned callback can be invoked.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[allow(clippy::type_complexity)]
 pub unsafe fn build_extern_c_thunks(
     entries: &[(&slime_mir::ExternFnDef, *const u8)],
@@ -1563,7 +1611,145 @@ pub(crate) mod fiber {
         }
     }
 
-    #[cfg(not(all(unix, any(target_arch = "aarch64", target_arch = "x86_64"))))]
+    #[cfg(windows)]
+    mod imp {
+        use super::*;
+        use std::cell::Cell;
+        use std::ffi::c_void;
+        use std::ptr;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        const STACK_BYTES: usize = 256 * 1024;
+        const FIBER_FLAG_FLOAT_SWITCH: u32 = 1;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn ConvertThreadToFiberEx(param: *mut c_void, flags: u32) -> *mut c_void;
+            fn ConvertFiberToThread() -> i32;
+            fn CreateFiberEx(
+                commit: usize,
+                reserve: usize,
+                flags: u32,
+                start: unsafe extern "system" fn(*mut c_void),
+                param: *mut c_void,
+            ) -> *mut c_void;
+            fn SwitchToFiber(fiber: *mut c_void);
+            fn DeleteFiber(fiber: *mut c_void);
+        }
+
+        thread_local! {
+            static ACTIVE_FIBER: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
+        }
+
+        #[derive(Clone)]
+        pub(crate) struct FiberHandle {
+            ptr: usize,
+            tid: TaskId,
+            cancelled: Arc<AtomicBool>,
+        }
+
+        // SAFETY: The fiber is resumed by only one worker at a time.
+        unsafe impl Send for FiberHandle {}
+
+        impl FiberHandle {
+            pub(crate) fn task_id(&self) -> TaskId { self.tid }
+
+            pub(crate) fn is_cancelled(&self) -> bool {
+                self.cancelled.load(Ordering::Acquire)
+            }
+
+            pub(crate) fn yield_pending(&self) {
+                let fiber = self.ptr as *mut TaskFiber;
+                // SAFETY: The current worker owns this fiber until it yields.
+                unsafe { SwitchToFiber((*fiber).worker_fiber); }
+            }
+        }
+
+        pub(crate) struct TaskFiber {
+            fiber: *mut c_void,
+            worker_fiber: *mut c_void,
+            tid: TaskId,
+            cancelled: Arc<AtomicBool>,
+            done: bool,
+            entry: Option<Box<dyn FnOnce(FiberHandle) + Send>>,
+        }
+
+        // SAFETY: TaskPool owns the fiber exclusively and resumes it on one worker at a time.
+        unsafe impl Send for TaskFiber {}
+
+        unsafe extern "system" fn fiber_trampoline(param: *mut c_void) {
+            let fiber = param.cast::<TaskFiber>();
+            // SAFETY: CreateFiberEx received this heap-pinned TaskFiber and it remains live
+            // until the worker has switched away after completion.
+            let (entry, handle) = unsafe {
+                let f = &mut *fiber;
+                let handle = FiberHandle {
+                    ptr: fiber as usize,
+                    tid: f.tid,
+                    cancelled: Arc::clone(&f.cancelled),
+                };
+                (f.entry.take(), handle)
+            };
+            if let Some(entry) = entry {
+                entry(handle);
+            }
+            unsafe {
+                (*fiber).done = true;
+                SwitchToFiber((*fiber).worker_fiber);
+            }
+        }
+
+        impl TaskFiber {
+            pub(crate) fn new(tid: TaskId, entry: Box<dyn FnOnce(FiberHandle) + Send>) -> Option<Box<Self>> {
+                let mut fiber = Box::new(Self {
+                    fiber: ptr::null_mut(),
+                    worker_fiber: ptr::null_mut(),
+                    tid,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    done: false,
+                    entry: Some(entry),
+                });
+                fiber.fiber = unsafe {
+                    CreateFiberEx(0, STACK_BYTES, FIBER_FLAG_FLOAT_SWITCH, fiber_trampoline, (&mut *fiber as *mut Self).cast())
+                };
+                (!fiber.fiber.is_null()).then_some(fiber)
+            }
+
+            pub(crate) fn set_cancelled(&mut self, cancelled: bool) {
+                self.cancelled.store(cancelled, Ordering::Release);
+            }
+
+            pub(crate) fn resume(&mut self) -> bool {
+                if self.done { return true; }
+                let (worker_fiber, converted) = ACTIVE_FIBER.with(|active| {
+                    let current = active.get();
+                    if !current.is_null() { return Some((current, false)); }
+                    let root = unsafe { ConvertThreadToFiberEx(ptr::null_mut(), FIBER_FLAG_FLOAT_SWITCH) };
+                    (!root.is_null()).then_some((root, true))
+                }).expect("Windows could not convert the task worker into a fiber");
+                self.worker_fiber = worker_fiber;
+                ACTIVE_FIBER.with(|active| active.set(self.fiber));
+                unsafe { SwitchToFiber(self.fiber); }
+                ACTIVE_FIBER.with(|active| active.set(worker_fiber));
+                if converted {
+                    unsafe { ConvertFiberToThread(); }
+                    ACTIVE_FIBER.with(|active| active.set(ptr::null_mut()));
+                }
+                self.done
+            }
+        }
+
+        impl Drop for TaskFiber {
+            fn drop(&mut self) {
+                if !self.fiber.is_null() {
+                    unsafe { DeleteFiber(self.fiber); }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(windows, all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))))]
     mod imp {
         use super::*;
         #[derive(Clone)]

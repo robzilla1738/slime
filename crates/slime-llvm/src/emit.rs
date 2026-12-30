@@ -310,8 +310,7 @@ fn emit_module_inner(
     let record_files = record_files.filter(|_| options.target == Target::Native);
     let trap_sources = trap_sources.or(sources);
     let emit_trap_reports = options.target == Target::Native
-        && options.trap_mode == TrapMode::TrapCode
-        && !options.native_triple.contains("windows");
+        && options.trap_mode == TrapMode::TrapCode;
     let mut trap_msgs = TrapMsgs::default();
     let mut explicit_roots: Vec<_> = options
         .wasm_exports
@@ -1064,13 +1063,36 @@ fn emit_module_inner(
         tbaa.finish(&mut out);
     }
     trap_msgs.emit_ir(&mut out);
+    if options.target == Target::Native && triple.contains("windows-msvc") && out.contains("@write(") {
+        let decl = "declare i64 @write(i32, ptr, i64)";
+        let wrapper = "declare i32 @_write(i32, ptr, i32)\n\
+define internal i64 @__slime_write(i32 %fd, ptr %buf, i64 %len) nounwind #0 {\n\
+  %len32 = trunc i64 %len to i32\n\
+  %n = call i32 @_write(i32 %fd, ptr %buf, i32 %len32)\n\
+  %ext = sext i32 %n to i64\n\
+  ret i64 %ext\n\
+}";
+        if out.contains(decl) {
+            out = out.replacen(decl, wrapper, 1);
+        }
+        out = out.replace("@write(", "@__slime_write(");
+    }
     let feat_attr = resolved_cpu.llvm_features_attr();
+    let uwtable = if options.target == Target::Native && triple.contains("windows") {
+        " uwtable(sync)"
+    } else {
+        ""
+    };
     if feat_attr.is_empty() {
-        let _ = writeln!(out, "attributes #0 = {{ \"target-cpu\"=\"{}\" }}", resolved_cpu.cpu);
+        let _ = writeln!(
+            out,
+            "attributes #0 = {{ \"target-cpu\"=\"{}\"{uwtable} }}",
+            resolved_cpu.cpu
+        );
     } else {
         let _ = writeln!(
             out,
-            "attributes #0 = {{ \"target-cpu\"=\"{}\" \"target-features\"=\"{feat_attr}\" }}",
+            "attributes #0 = {{ \"target-cpu\"=\"{}\" \"target-features\"=\"{feat_attr}\"{uwtable} }}",
             resolved_cpu.cpu
         );
     }

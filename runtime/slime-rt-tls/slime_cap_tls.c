@@ -1,3 +1,6 @@
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
 /*
  * Generic C11 TLS capability bridge wrapping `slime_tls_*` (OpenSSL).
  * Uses generational logical handle IDs for TlsServerCtx, TlsClientCtx, and TlsStream.
@@ -102,10 +105,14 @@ static char *dup_cstr(const uint8_t *p, uint64_t len) {
 }
 
 static void clear_nonblock(int fd) {
+#if defined(_WIN32)
+    (void)fcntl(fd, F_SETFL, 0);
+#else
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0 && (flags & O_NONBLOCK)) {
         (void)fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
     }
+#endif
 }
 
 int32_t slime_cap_tls_server_ctx(

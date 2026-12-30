@@ -411,21 +411,30 @@ int main(void) {{
          {harness}"
     );
     fs::write(&asan_c, asan_shim).expect("write asan harness");
-    let asan_cc = Command::new("clang")
-        .args(["-O0", "-g", "-fsanitize=address,undefined", "-ffp-contract=off", "-x", "ir"])
+    let mut asan_cc = Command::new("clang");
+    // Windows MSVC CI's clang has no linkable/runnable ASan+UBSan runtime
+    // (LNK1181 / STATUS_ENTRYPOINT_NOT_FOUND); run the same native harness
+    // uninstrumented on Windows so the non-ASan parity assertions still execute.
+    asan_cc
+        .args(["-O0", "-g", "-ffp-contract=off", "-x", "ir"])
         .arg(&asan_ll)
         .args(["-x", "c", "-std=c11", "-I"])
         .arg(&rt_c)
         .arg("-I")
-        .arg(&rt_tasks)
+        .arg(&rt_tasks);
+    #[cfg(not(target_os = "windows"))]
+    asan_cc.args(["-fsanitize=address,undefined"]);
+    #[cfg(target_os = "windows")]
+    asan_cc.arg("-I").arg(root.join("runtime/win32-compat"));
+    asan_cc
         .arg(rt_c.join("slime_rt.c"))
         .arg(rt_tasks.join("slime_tasks.c"))
         .arg(&asan_c)
         .args(["-o"])
-        .arg(&asan_bin)
-        .args(["-lm", "-pthread"])
-        .output()
-        .expect("clang asan");
+        .arg(&asan_bin);
+    #[cfg(not(target_os = "windows"))]
+    asan_cc.args(["-lm", "-pthread"]);
+    let asan_cc = asan_cc.output().expect("clang asan");
     assert!(asan_cc.status.success(), "clang asan failed:\n{}", String::from_utf8_lossy(&asan_cc.stderr));
     let asan_run = Command::new(&asan_bin).output().expect("run asan");
     assert!(
@@ -468,22 +477,31 @@ int main(void) {{
     let w_obj = dir.0.join("t12b.o");
     let w_wasm = dir.0.join("t12b.wasm");
     fs::write(&w_ll, &w_em.llvm_ir).expect("write wasm ll");
-    let llc = Command::new("llc")
-        .args(["-mtriple=wasm32-unknown-unknown", "-filetype=obj", "-O2"])
+    // The Windows LLVM distribution omits llc.exe; clang compiles LLVM IR to a
+    // wasm32 object on every platform.
+    let llc = Command::new("clang")
+        .args(["--target=wasm32-unknown-unknown", "-O2", "-c", "-x", "ir"])
         .arg(&w_ll)
         .arg("-o")
         .arg(&w_obj)
         .output()
-        .expect("llc");
-    assert!(llc.status.success(), "llc failed:\n{}", String::from_utf8_lossy(&llc.stderr));
-    let lld = Command::new("wasm-ld")
-        .args(["--no-entry", "--export=run_conc", "--export=run_pf", "--strip-all"])
+        .expect("clang wasm32 object");
+    assert!(llc.status.success(), "clang wasm32 failed:\n{}", String::from_utf8_lossy(&llc.stderr));
+    let lld = Command::new("clang")
+        .args([
+            "--target=wasm32-unknown-unknown",
+            "-nostdlib",
+            "-Wl,--no-entry",
+            "-Wl,--export=run_conc",
+            "-Wl,--export=run_pf",
+            "-Wl,--strip-all",
+        ])
         .arg(&w_obj)
         .arg("-o")
         .arg(&w_wasm)
         .output()
-        .expect("wasm-ld");
-    assert!(lld.status.success(), "wasm-ld failed:\n{}", String::from_utf8_lossy(&lld.stderr));
+        .expect("wasm link");
+    assert!(lld.status.success(), "wasm link failed:\n{}", String::from_utf8_lossy(&lld.stderr));
     let js = format!(
         "const fs=require('fs');const buf=fs.readFileSync({:?});WebAssembly.instantiate(buf,{{}}).then(({{instance}})=>{{const r=instance.exports.run_conc();const d=instance.exports.run_pf(1n);const ab=new ArrayBuffer(8);new DataView(ab).setFloat64(0,d,true);const bits=new DataView(ab).getBigUint64(0,true);console.log(r.toString(),bits.toString());if(r!==4521n||bits!=={want_bits}n)process.exit(1);}});",
         w_wasm.display().to_string()
@@ -513,7 +531,7 @@ int main(void) {{
 
     // order_policy.wasm == 734 B raw.
     let slime_bin = std::env::var_os("SLIME_BIN").map(PathBuf::from)
-        .unwrap_or_else(|| root.join("target/release/slime"));
+        .unwrap_or_else(|| root.join("target/release").join(format!("slime{}", std::env::consts::EXE_SUFFIX)));
     if slime_bin.exists() {
         let pkg = dir.0.join("order_policy");
         fs::create_dir_all(pkg.join("src")).expect("mkdir pkg");
@@ -721,21 +739,28 @@ int main(void) {
 }
 "#;
     fs::write(&hc, harness).expect("write reg c");
-    let cc = Command::new("clang")
-        .args(["-O0", "-g", "-fsanitize=address,undefined", "-ffp-contract=off", "-x", "ir"])
+    let mut cc = Command::new("clang");
+    // Windows MSVC CI's clang has no linkable/runnable ASan+UBSan runtime
+    // (LNK1181 / STATUS_ENTRYPOINT_NOT_FOUND); run the same native harness
+    // uninstrumented on Windows so the non-ASan parity assertions still execute.
+    cc.args(["-O0", "-g", "-ffp-contract=off", "-x", "ir"])
         .arg(&ll)
         .args(["-x", "c", "-std=c11", "-I"])
         .arg(&rt_c)
         .arg("-I")
-        .arg(&rt_tasks)
-        .arg(rt_c.join("slime_rt.c"))
+        .arg(&rt_tasks);
+    #[cfg(not(target_os = "windows"))]
+    cc.args(["-fsanitize=address,undefined"]);
+    #[cfg(target_os = "windows")]
+    cc.arg("-I").arg(root.join("runtime/win32-compat"));
+    cc.arg(rt_c.join("slime_rt.c"))
         .arg(rt_tasks.join("slime_tasks.c"))
         .arg(&hc)
         .arg("-o")
-        .arg(&bin)
-        .args(["-lm", "-pthread"])
-        .output()
-        .expect("clang reg asan");
+        .arg(&bin);
+    #[cfg(not(target_os = "windows"))]
+    cc.args(["-lm", "-pthread"]);
+    let cc = cc.output().expect("clang reg asan");
     assert!(cc.status.success(), "clang reg asan failed:\n{}", String::from_utf8_lossy(&cc.stderr));
     let out = Command::new(&bin).output().expect("run reg asan");
     assert!(out.status.success(), "reg asan failed (code {:?}):\n{}", out.status.code(), String::from_utf8_lossy(&out.stderr));
@@ -753,10 +778,22 @@ int main(void) {
     let w_obj = dir.0.join("reg.o");
     let w_wasm = dir.0.join("reg.wasm");
     fs::write(&w_ll, &w_em.llvm_ir).expect("write wasm reg ll");
-    let llc = Command::new("llc").args(["-mtriple=wasm32-unknown-unknown", "-filetype=obj", "-O2"]).arg(&w_ll).arg("-o").arg(&w_obj).output().expect("llc");
-    assert!(llc.status.success(), "llc reg failed:\n{}", String::from_utf8_lossy(&llc.stderr));
-    let lld = Command::new("wasm-ld").args(["--no-entry", "--export=run_reg", "--strip-all"]).arg(&w_obj).arg("-o").arg(&w_wasm).output().expect("wasm-ld");
-    assert!(lld.status.success(), "wasm-ld reg failed:\n{}", String::from_utf8_lossy(&lld.stderr));
+    let llc = Command::new("clang")
+        .args(["--target=wasm32-unknown-unknown", "-O2", "-c", "-x", "ir"])
+        .arg(&w_ll)
+        .arg("-o")
+        .arg(&w_obj)
+        .output()
+        .expect("clang wasm32 reg");
+    assert!(llc.status.success(), "clang wasm32 reg failed:\n{}", String::from_utf8_lossy(&llc.stderr));
+    let lld = Command::new("clang")
+        .args(["--target=wasm32-unknown-unknown", "-nostdlib", "-Wl,--no-entry", "-Wl,--export=run_reg", "-Wl,--strip-all"])
+        .arg(&w_obj)
+        .arg("-o")
+        .arg(&w_wasm)
+        .output()
+        .expect("wasm link reg");
+    assert!(lld.status.success(), "wasm link reg failed:\n{}", String::from_utf8_lossy(&lld.stderr));
     let js = format!(
         "const fs=require('fs');WebAssembly.instantiate(fs.readFileSync({:?}),{{}}).then(({{instance}})=>{{if(instance.exports.run_reg()!==105n)process.exit(1);}});",
         w_wasm.display().to_string()

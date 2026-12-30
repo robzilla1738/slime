@@ -198,17 +198,14 @@ pub(crate) fn find_llvm_split() -> Option<PathBuf> {
     let name = format!("llvm-split{}", env::consts::EXE_SUFFIX);
     let dirs = env::var_os("PATH")?;
     env::split_paths(&dirs).map(|dir| dir.join(&name)).find(|path| {
-        if !path.is_file() {
-            return false;
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            path.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+            path.is_file() && path.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
         }
         #[cfg(not(unix))]
         {
-            true
+            path.is_file()
         }
     })
 }

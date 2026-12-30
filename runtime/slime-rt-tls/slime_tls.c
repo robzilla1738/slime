@@ -1,3 +1,6 @@
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #ifdef __APPLE__
@@ -19,7 +22,7 @@
 #include <unistd.h>
 #endif
 
-#if defined(SLIME_USE_OPENSSL) && !defined(_WIN32)
+#if defined(SLIME_USE_OPENSSL)
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
@@ -253,7 +256,7 @@ int slime_tls_tcp_loopback_echo_test(void) {
 #endif
 }
 
-#if defined(SLIME_USE_OPENSSL) && !defined(_WIN32)
+#if defined(SLIME_USE_OPENSSL)
 /* Wire-encoded ALPN protocol list: length-prefixed "h2" then "http/1.1". */
 static const unsigned char SLIME_ALPN_SERVER[] = {
     2, 'h', '2',
@@ -272,6 +275,9 @@ static const char SLIME_HEALTH_RESP[] =
 static pthread_once_t g_slime_tls_sigpipe_once = PTHREAD_ONCE_INIT;
 
 static void slime_tls_ignore_sigpipe_once(void) {
+#if defined(_WIN32)
+    /* Windows Winsock reports broken pipes through send/recv errors, not signals. */
+#else
     struct sigaction old;
     if (sigaction(SIGPIPE, NULL, &old) == 0 && old.sa_handler == SIG_DFL) {
         struct sigaction sa;
@@ -280,6 +286,7 @@ static void slime_tls_ignore_sigpipe_once(void) {
         (void)sigemptyset(&sa.sa_mask);
         (void)sigaction(SIGPIPE, &sa, NULL);
     }
+#endif
 }
 
 static void disable_sigpipe(int fd) {
@@ -629,7 +636,7 @@ cleanup:
 #endif /* SLIME_USE_OPENSSL && !_WIN32 */
 
 int slime_tls_openssl_loopback_https_test(void) {
-#if defined(SLIME_USE_OPENSSL) && !defined(_WIN32)
+#if defined(SLIME_USE_OPENSSL)
     EVP_PKEY *pkey = NULL;
     X509 *cert = NULL;
     int rc = generate_ephemeral_cert(&pkey, &cert);
@@ -689,7 +696,7 @@ int slime_tls_openssl_loopback_https_test(void) {
 /* Production OpenSSL TLS 1.2/1.3 Server & Client API with Live Cert Rotate  */
 /* ========================================================================= */
 
-#if defined(SLIME_USE_OPENSSL) && !defined(_WIN32)
+#if defined(SLIME_USE_OPENSSL)
 
 #include <errno.h>
 #include <openssl/bn.h>
@@ -767,10 +774,15 @@ static int select_dynamic_alpn(
 }
 
 static void set_sock_timeo(int fd, int optname, uint32_t timeout_ms) {
+#if defined(_WIN32)
+    DWORD ms = (DWORD)timeout_ms;
+    (void)setsockopt(fd, SOL_SOCKET, optname, (const void *)&ms, (socklen_t)sizeof(ms));
+#else
     struct timeval tv;
     tv.tv_sec = (time_t)(timeout_ms / 1000U);
     tv.tv_usec = (suseconds_t)((timeout_ms % 1000U) * 1000U);
     (void)setsockopt(fd, SOL_SOCKET, optname, &tv, (socklen_t)sizeof(tv));
+#endif
 }
 
 static void apply_socket_timeout(int fd, uint32_t timeout_ms) {
@@ -1087,12 +1099,18 @@ int slime_tls_conn_read(slime_tls_conn_t *conn, uint8_t *buf, size_t cap, size_t
     int req = (cap > (size_t)0x7fffffffU) ? 0x7fffffff : (int)cap;
     errno = 0;
     ERR_clear_error();
+#if defined(_WIN32)
+    WSASetLastError(0);
+#endif
     int n = SSL_read(conn->ssl, buf, req);
     if (n > 0) {
         *out_read = (size_t)n;
         return SLIME_TLS_OK;
     }
     int saved_errno = errno;
+#if defined(_WIN32)
+    int saved_wsa = WSAGetLastError();
+#endif
     int err = SSL_get_error(conn->ssl, n);
     if (err == SSL_ERROR_ZERO_RETURN) {
         *out_read = 0;
@@ -1110,7 +1128,12 @@ int slime_tls_conn_read(slime_tls_conn_t *conn, uint8_t *buf, size_t cap, size_t
     }
 #endif
     if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
-        && (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK || saved_errno == ETIMEDOUT)) {
+        && (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK || saved_errno == ETIMEDOUT
+#if defined(_WIN32)
+            || saved_errno == WSAETIMEDOUT || saved_errno == WSAEWOULDBLOCK
+            || saved_wsa == WSAETIMEDOUT || saved_wsa == WSAEWOULDBLOCK
+#endif
+        )) {
         return SLIME_TLS_ERR_TIMEOUT;
     }
     return SLIME_TLS_ERR_IO;
@@ -1126,15 +1149,26 @@ int slime_tls_conn_write(slime_tls_conn_t *conn, const uint8_t *buf, size_t len,
     }
     int req = (len > (size_t)0x7fffffffU) ? 0x7fffffff : (int)len;
     errno = 0;
+#if defined(_WIN32)
+    WSASetLastError(0);
+#endif
     int n = SSL_write(conn->ssl, buf, req);
     if (n > 0) {
         *out_written = (size_t)n;
         return SLIME_TLS_OK;
     }
     int saved_errno = errno;
+#if defined(_WIN32)
+    int saved_wsa = WSAGetLastError();
+#endif
     int err = SSL_get_error(conn->ssl, n);
     if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
-        && (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK || saved_errno == ETIMEDOUT)) {
+        && (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK || saved_errno == ETIMEDOUT
+#if defined(_WIN32)
+            || saved_errno == WSAETIMEDOUT || saved_errno == WSAEWOULDBLOCK
+            || saved_wsa == WSAETIMEDOUT || saved_wsa == WSAEWOULDBLOCK
+#endif
+        )) {
         return SLIME_TLS_ERR_TIMEOUT;
     }
     return SLIME_TLS_ERR_IO;

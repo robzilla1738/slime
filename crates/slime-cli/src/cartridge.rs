@@ -14,11 +14,11 @@ use slime_interop::swift_emit::{
     SwiftShaderInfo, SwiftVertexColumn,
 };
 use slime_interop::{
-    build_size_why_report, emit_audio_manifest_json, emit_clap_descriptor_header,
+    emit_audio_manifest_json, emit_clap_descriptor_header,
     emit_rust_cartridge, emit_slime_c_header, emit_worklet_cartridge,
-    format_size_why_human, format_size_why_json, is_coff_archive, is_coff_object, is_pe_executable,
+    is_coff_archive, is_coff_object, is_pe_executable,
     parse_coff_archive_size, parse_coff_size, parse_pe_size, AudioContract, CEmitOptions, ClapEmitOptions,
-    ExportModule, InspectTarget, Passing, RustEmitOptions, SizeReport, TargetAbi,
+    ExportModule, Passing, RustEmitOptions, SizeReport, TargetAbi,
 };
 use slime_llvm::{CodegenOptions, OptLevel, Target};
 use slime_mir::{Module as MirModule, Type as MirType};
@@ -59,39 +59,6 @@ pub(crate) fn cmd_why(
     target: Option<&str>,
     json: bool,
 ) -> Result<i32, String> {
-    let path = Path::new(binary);
-    let bytes = fs::read(path).map_err(|e| format!("failed to read `{binary}`: {e}"))?;
-    if is_coff_archive(&bytes) || is_coff_object(&bytes) {
-        if let Some(t) = target {
-            if InspectTarget::parse(t) != Some(InspectTarget::Native) {
-                return Err("target does not match artifact format".into());
-            }
-        }
-        let report = load_size_report_any(path)?;
-        let profile = if report.sections.iter().any(|s| s.name.starts_with(".debug")) {
-            "debug"
-        } else {
-            "unknown"
-        };
-        let r = build_size_why_report(
-            &report,
-            profile,
-            None,
-            Vec::new(),
-            Vec::new(),
-            &Default::default(),
-        );
-        r.verify_invariants()?;
-        println!(
-            "{}",
-            if json {
-                format_size_why_json(&r)
-            } else {
-                format_size_why_human(&r)
-            }
-        );
-        return Ok(0);
-    }
     let out = slime_db::costs::explain_size(binary, source.map(|s| (s, None)), target, json)?;
     println!("{out}");
     Ok(0)
@@ -190,7 +157,7 @@ pub(crate) fn link_c_entries_for_target(
         if let Some(sdk) = sysroot {
             bc_cmd.args(["-isysroot", sdk]);
         }
-        if pic {
+        if pic && !slime_llvm::driver::is_windows_triple(&eff_triple) {
             bc_cmd.arg("-fPIC");
         }
         bc_cmd
@@ -211,7 +178,7 @@ pub(crate) fn link_c_entries_for_target(
         if let Some(sdk) = sysroot {
             c_cmd.args(["-isysroot", sdk]);
         }
-        if pic {
+        if pic && !slime_llvm::driver::is_windows_triple(&eff_triple) {
             c_cmd.arg("-fPIC");
         }
         c_cmd.args([
@@ -880,8 +847,11 @@ pub(crate) fn build_clap_cartridge(
         if let Some(flag) = target_cpu.clang_flag(&opts.native_triple) {
             dsp_cc.arg(flag);
         }
+        if !slime_llvm::driver::is_windows_triple(&opts.native_triple) {
+            dsp_cc.arg("-fPIC");
+        }
         let compile_dsp = dsp_cc
-            .args([opt.as_flag(), "-fPIC", "-c", "-x", "ir"])
+            .args([opt.as_flag(), "-c", "-x", "ir"])
             .arg(&ll)
             .arg("-o")
             .arg(&dsp_obj)
@@ -895,11 +865,14 @@ pub(crate) fn build_clap_cartridge(
         }
 
         let shim_obj = tmp.join("slime_clap_shim.o");
-        let compile_shim = ProcessCommand::new("clang")
+        let mut shim_cc = ProcessCommand::new("clang");
+        if !slime_llvm::driver::is_windows_triple(&opts.native_triple) {
+            shim_cc.arg("-fPIC");
+        }
+        let compile_shim = shim_cc
             .args([
                 "-std=c11",
                 opt.as_flag(),
-                "-fPIC",
                 "-fvisibility=hidden",
                 "-Wall",
                 "-Wextra",
@@ -923,7 +896,12 @@ pub(crate) fn build_clap_cartridge(
             ));
         }
 
-        let cr_objs = slime_llvm::compile_cr_math_objects(&tmp, &lib_ir, None, &["-fPIC"])
+        let pic_flags: &[&str] = if slime_llvm::driver::is_windows_triple(&opts.native_triple) {
+            &[]
+        } else {
+            &["-fPIC"]
+        };
+        let cr_objs = slime_llvm::compile_cr_math_objects(&tmp, &lib_ir, None, pic_flags)
             .map_err(|e| e.to_string())?;
         let clap_bundle = out_dir.join(format!("{stem}.clap"));
         let primary_bin = if cfg!(target_os = "macos") {
@@ -980,6 +958,28 @@ pub(crate) fn build_clap_cartridge(
                 .map_err(|e| format!("failed to write PkgInfo: {e}"))?;
             artifacts.push(clap_bundle.display().to_string());
             bin
+        } else if cfg!(target_os = "windows") {
+            let mut link_cmd = ProcessCommand::new("clang");
+            link_cmd
+                .args(["-shared", "-Wl,/OPT:REF", "-Wl,/EXPORT:clap_entry"])
+                .arg(&dsp_obj)
+                .arg(&shim_obj);
+            for cr in &cr_objs {
+                link_cmd.arg(cr);
+            }
+            let link = link_cmd
+                .arg("-o")
+                .arg(&clap_bundle)
+                .output()
+                .map_err(|e| format!("failed to link Windows CLAP plugin: {e}"))?;
+            if !link.status.success() {
+                return Err(format!(
+                    "Windows CLAP link failed:\n{}",
+                    String::from_utf8_lossy(&link.stderr)
+                ));
+            }
+            artifacts.push(clap_bundle.display().to_string());
+            clap_bundle
         } else {
             let map_path = tmp.join("clap.map");
             fs::write(&map_path, "{ global: clap_entry; local: *; };\n")

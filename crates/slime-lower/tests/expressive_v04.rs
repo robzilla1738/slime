@@ -188,14 +188,14 @@ int main(void) {{
 "#
     );
     fs::write(&main_c, harness).expect("write main.c");
-    let status = Command::new("clang")
-        .args([
-            "-O1",
-            "-g",
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-            "-Wno-override-module",
-        ])
+    let mut build = Command::new("clang");
+    // Windows MSVC CI's clang has no linkable/runnable ASan+UBSan runtime
+    // (LNK1181 / STATUS_ENTRYPOINT_NOT_FOUND); run the same allocation-counting
+    // harness uninstrumented on Windows so the non-ASan leak assertions execute.
+    build.args(["-O1", "-g", "-Wno-override-module"]);
+    #[cfg(not(target_os = "windows"))]
+    build.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
+    let status = build
         .arg(&ll)
         .arg(&main_c)
         .arg("-o")

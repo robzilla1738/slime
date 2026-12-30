@@ -10,7 +10,6 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
-#include <stdatomic.h>
 #include <sys/mman.h>
 #include <poll.h>
 #include <unistd.h>
@@ -26,6 +25,7 @@
 #endif
 #endif
 
+#include <stdatomic.h>
 #include "slime_tasks.h"
 #include <stdio.h>
 
@@ -46,7 +46,13 @@ extern void slime_runtime_record_tls_flush(void);
 /* Portable mutex/cond/thread wrapper (POSIX pthreads + Win32). */
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#pragma comment(lib, "ws2_32.lib")
 
 typedef CRITICAL_SECTION st_mutex_t;
 typedef CONDITION_VARIABLE st_cond_t;
@@ -317,7 +323,63 @@ struct slime_task_pool_t {
     void *hook_ctx;
 };
 
-#if !defined(_WIN32) && (defined(__aarch64__) || defined(__x86_64__))
+#if defined(_WIN32)
+#define ST_HAS_FIBERS 1
+
+struct st_fiber_t {
+    void *handle;
+    void *worker_fiber;
+    slime_task_id_t tid;
+    slime_task_pool_t *pool;
+    slime_task_frame_t *frame;
+    slime_task_step_fn step;
+    void *task_ctx;
+    slime_task_poll_t result;
+    const char *internal_wait;
+    bool done;
+};
+
+static _Thread_local st_fiber_t *st_cur_fiber = NULL;
+
+static st_fiber_t *st_get_cur_fiber(void) { return st_cur_fiber; }
+
+static VOID WINAPI st_fiber_trampoline(void *arg) {
+    st_fiber_t *f = (st_fiber_t *)arg;
+    for (;;) {
+        f->result = f->step(f->frame, f->task_ctx);
+        f->done = true;
+        SwitchToFiber(f->worker_fiber);
+    }
+}
+
+static st_fiber_t *st_fiber_acquire(st_queue_t *worker) {
+    st_fiber_t *f = atomic_exchange_explicit(&worker->spare_fiber, NULL, memory_order_acquire);
+    if (!f) {
+        f = (st_fiber_t *)calloc(1, sizeof(st_fiber_t));
+        if (!f) return NULL;
+        f->handle = CreateFiberEx(0, 256u * 1024u, FIBER_FLAG_FLOAT_SWITCH, st_fiber_trampoline, f);
+        if (!f->handle) {
+            free(f);
+            return NULL;
+        }
+    }
+    f->done = false;
+    f->result = SLIME_POLL_COMPLETED;
+    return f;
+}
+
+static void st_fiber_free(st_fiber_t *f) {
+    if (!f) return;
+    DeleteFiber(f->handle);
+    free(f);
+}
+
+static void st_fiber_release(st_queue_t *worker, st_fiber_t *f) {
+    st_fiber_t *old = atomic_exchange_explicit(&worker->spare_fiber, f, memory_order_acq_rel);
+    st_fiber_free(old);
+}
+
+#elif defined(__aarch64__) || defined(__x86_64__)
 #define ST_HAS_FIBERS 1
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
@@ -492,6 +554,16 @@ static void st_fiber_release(st_queue_t *worker, st_fiber_t *f) {
 }
 #else
 #define ST_HAS_FIBERS 0
+#endif
+
+#if ST_HAS_FIBERS
+static void st_fiber_yield(st_fiber_t *f) {
+#if defined(_WIN32)
+    SwitchToFiber(f->worker_fiber);
+#else
+    st_fiber_swap(&f->ctx, &f->worker_ctx);
+#endif
+}
 #endif
 
 typedef struct st_worker_arg_t {
@@ -1106,7 +1178,7 @@ static void scope_wait_locked(slime_task_scope_t *scope, st_scope_waiter_t **lis
             st_mutex_unlock(&pool->mu);
             if (cancel_children) cancel_scope_tasks(pool, scope);
             fib->internal_wait = list == &scope->joiners ? "scope join" : "scope admission";
-            st_fiber_swap(&fib->ctx, &fib->worker_ctx);
+            st_fiber_yield(fib);
             fib->internal_wait = NULL;
             st_mutex_lock(&pool->mu);
         }
@@ -1233,6 +1305,27 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
             if (f) {
                 st_fiber_t *prev = st_cur_fiber;
                 st_cur_fiber = f;
+#if defined(_WIN32)
+                bool converted = !IsThreadAFiber();
+                if (converted && !ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH)) {
+                    st_cur_fiber = prev;
+                    poll = SLIME_POLL_TRAPPED;
+                } else {
+                    f->worker_fiber = GetCurrentFiber();
+                    SwitchToFiber(f->handle);
+                    st_cur_fiber = prev;
+                    if (converted) ConvertFiberToThread();
+                    if (f->done) {
+                        poll = f->result;
+                        st_mutex_lock(&pool->mu);
+                        e->fiber = NULL;
+                        st_mutex_unlock(&pool->mu);
+                        st_fiber_release(&pool->queues[widx], f);
+                    } else {
+                        poll = SLIME_POLL_PENDING;
+                    }
+                }
+#else
                 st_fiber_swap(&f->worker_ctx, &f->ctx);
                 st_cur_fiber = prev;
                 if (f->done) {
@@ -1244,6 +1337,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
                 } else {
                     poll = SLIME_POLL_PENDING;
                 }
+#endif
             }
         }
     } else
@@ -1965,12 +2059,10 @@ struct slime_chan_t {
     uint64_t wait_gen;
     uint32_t os_waiters;
     uint64_t earliest_deadline_ns;
-#ifndef _WIN32
     size_t wake_waiters;
     int wake_read_fd;
     int wake_write_fd;
     bool wake_signaled;
-#endif
     st_blk_node_t *blk_send_head;
     st_blk_node_t *blk_send_tail;
     size_t blk_send_len;
@@ -2018,8 +2110,12 @@ static void chan_notify_locked(slime_chan_t *c) {
 }
 
 static void chan_signal_wake_locked(slime_chan_t *c) {
-#ifndef _WIN32
     if (c->wake_waiters && !c->wake_signaled) {
+#ifdef _WIN32
+        uint64_t one = 1;
+        int wr = send((SOCKET)(intptr_t)c->wake_write_fd, (const char *)&one, 1, 0);
+        c->wake_signaled = wr > 0 || WSAGetLastError() == WSAEWOULDBLOCK;
+#else
         uint64_t one = 1;
         size_t nbytes = (c->wake_write_fd == c->wake_read_fd) ? sizeof(one) : 1u;
         ssize_t wr;
@@ -2027,10 +2123,8 @@ static void chan_signal_wake_locked(slime_chan_t *c) {
             wr = write(c->wake_write_fd, &one, nbytes);
         } while (wr < 0 && errno == EINTR);
         c->wake_signaled = wr > 0 || errno == EAGAIN;
-    }
-#else
-    (void)c;
 #endif
+    }
 }
 
 /* Caller holds c->mu. Updates pool->earliest_timer_ns and wakes workers only
@@ -2187,10 +2281,8 @@ static slime_chan_t *chan_create_internal(
     st_mutex_init(&c->mu);
     st_cond_init(&c->wait_cv);
     c->earliest_deadline_ns = UINT64_MAX;
-#ifndef _WIN32
     c->wake_read_fd = -1;
     c->wake_write_fd = -1;
-#endif
     st_mutex_lock(&pool->mu);
     c->id = ++pool->next_sync_id;
     c->prev_chan = pool->last_chan;
@@ -2256,7 +2348,14 @@ void slime_chan_destroy(slime_chan_t *chan) {
     free(chan->recv_handoffs);
     free(chan->recv_timed_out);
     free(chan->buf);
-#ifndef _WIN32
+#ifdef _WIN32
+    if (chan->wake_read_fd >= 0) {
+        closesocket((SOCKET)(intptr_t)chan->wake_read_fd);
+    }
+    if (chan->wake_write_fd >= 0 && chan->wake_write_fd != chan->wake_read_fd) {
+        closesocket((SOCKET)(intptr_t)chan->wake_write_fd);
+    }
+#else
     if (chan->wake_read_fd >= 0) {
         close(chan->wake_read_fd);
     }
@@ -3484,7 +3583,7 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
                 }
                 st_mutex_unlock(&chan->mu);
                 fib->internal_wait = node.has_deadline ? NULL : "Chan.recv_wait";
-                st_fiber_swap(&fib->ctx, &fib->worker_ctx);
+                st_fiber_yield(fib);
                 fib->internal_wait = NULL;
                 st_mutex_lock(&chan->mu);
             }
@@ -3660,7 +3759,7 @@ int slime_chan_send_wait_blocking(
                 }
                 st_mutex_unlock(&chan->mu);
                 fib->internal_wait = node.has_deadline ? NULL : "Chan.send_wait";
-                st_fiber_swap(&fib->ctx, &fib->worker_ctx);
+                st_fiber_yield(fib);
                 fib->internal_wait = NULL;
                 st_mutex_lock(&chan->mu);
             }
@@ -3783,7 +3882,28 @@ void slime_chan_close(slime_chan_t *chan, slime_task_id_t by_task) {
     publish_wakes(&wakes, pool);
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+static void st_wake_wsa_startup(void) {
+    static volatile LONG state = 0;
+    if (InterlockedCompareExchange(&state, 1, 0) == 0) {
+        WSADATA data;
+        (void)WSAStartup(MAKEWORD(2, 2), &data);
+        InterlockedExchange(&state, 2);
+    } else {
+        while (InterlockedCompareExchange(&state, 2, 2) != 2) Sleep(0);
+    }
+}
+static void wake_drain_fd(int rfd, bool is_eventfd) {
+    (void)is_eventfd;
+    uint8_t buf[64];
+    for (;;) {
+        int n = recvfrom((SOCKET)(intptr_t)rfd, (char *)buf, (int)sizeof(buf), 0, NULL, NULL);
+        if (n > 0) continue;
+        if (n < 0 && WSAGetLastError() == WSAEINTR) continue;
+        break;
+    }
+}
+#else
 static void wake_drain_fd(int rfd, bool is_eventfd) {
     if (is_eventfd) {
         uint64_t val = 0;
@@ -3805,51 +3925,80 @@ static void wake_drain_fd(int rfd, bool is_eventfd) {
 #endif
 
 int slime_chan_wake_fd(slime_chan_t *chan) {
-#ifdef _WIN32
-    (void)chan;
-    return -1;
-#else
     if (!chan) return -1;
     st_mutex_lock(&chan->mu);
     if (chan->wake_read_fd < 0) {
-#if defined(__linux__)
-        int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        if (efd >= 0) {
-            chan->wake_read_fd = efd;
-            chan->wake_write_fd = efd;
-        }
-#else
-        int fds[2] = { -1, -1 };
-        if (pipe(fds) == 0) {
-            int ok = 1;
-            for (int i = 0; i < 2; i++) {
-                int fl = fcntl(fds[i], F_GETFL, 0);
-                int fdfl = fcntl(fds[i], F_GETFD, 0);
-                if (fl < 0 || fcntl(fds[i], F_SETFL, fl | O_NONBLOCK) < 0 ||
-                    fdfl < 0 || fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC) < 0) {
-                    ok = 0;
+#ifdef _WIN32
+        st_wake_wsa_startup();
+        SOCKET rd = socket(AF_INET, SOCK_DGRAM, 0);
+        SOCKET wr = INVALID_SOCKET;
+        if (rd != INVALID_SOCKET) {
+            struct sockaddr_in addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(0x7f000001u);
+            addr.sin_port = 0;
+            if (bind(rd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+                int alen = (int)sizeof(addr);
+                if (getsockname(rd, (struct sockaddr *)&addr, &alen) == 0) {
+                    wr = socket(AF_INET, SOCK_DGRAM, 0);
+                    if (wr != INVALID_SOCKET) {
+                        if (connect(wr, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+                            u_long one = 1;
+                            (void)ioctlsocket(rd, FIONBIO, &one);
+                            (void)ioctlsocket(wr, FIONBIO, &one);
+                            chan->wake_read_fd = (int)(intptr_t)rd;
+                            chan->wake_write_fd = (int)(intptr_t)wr;
+                            rd = INVALID_SOCKET;
+                            wr = INVALID_SOCKET;
+                        } else {
+                            closesocket(wr);
+                            wr = INVALID_SOCKET;
+                        }
+                    }
                 }
             }
-            if (ok) {
-                chan->wake_read_fd = fds[0];
-                chan->wake_write_fd = fds[1];
-            } else {
-                close(fds[0]);
-                close(fds[1]);
+            if (rd != INVALID_SOCKET) closesocket(rd);
+            if (wr != INVALID_SOCKET) closesocket(wr);
+        }
+#else
+        if (chan->wake_read_fd < 0) {
+#if defined(__linux__)
+            int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+            if (efd >= 0) {
+                chan->wake_read_fd = efd;
+                chan->wake_write_fd = efd;
             }
+#else
+            int fds[2] = { -1, -1 };
+            if (pipe(fds) == 0) {
+                int ok = 1;
+                for (int i = 0; i < 2; i++) {
+                    int fl = fcntl(fds[i], F_GETFL, 0);
+                    int fdfl = fcntl(fds[i], F_GETFD, 0);
+                    if (fl < 0 || fcntl(fds[i], F_SETFL, fl | O_NONBLOCK) < 0 ||
+                        fdfl < 0 || fcntl(fds[i], F_SETFD, fdfl | FD_CLOEXEC) < 0) {
+                        ok = 0;
+                    }
+                }
+                if (ok) {
+                    chan->wake_read_fd = fds[0];
+                    chan->wake_write_fd = fds[1];
+                } else {
+                    close(fds[0]);
+                    close(fds[1]);
+                }
+            }
+#endif
         }
 #endif
     }
     int rfd = chan->wake_read_fd;
     st_mutex_unlock(&chan->mu);
     return rfd;
-#endif
 }
 
 void slime_chan_wake_arm(slime_chan_t *chan) {
-#ifdef _WIN32
-    (void)chan;
-#else
     if (!chan) return;
     st_mutex_lock(&chan->mu);
     if (chan->wake_read_fd >= 0) {
@@ -3864,18 +4013,13 @@ void slime_chan_wake_arm(slime_chan_t *chan) {
         chan->wake_waiters++;
     }
     st_mutex_unlock(&chan->mu);
-#endif
 }
 
 void slime_chan_wake_disarm(slime_chan_t *chan) {
-#ifdef _WIN32
-    (void)chan;
-#else
     if (!chan) return;
     st_mutex_lock(&chan->mu);
     if (chan->wake_waiters) chan->wake_waiters--;
     st_mutex_unlock(&chan->mu);
-#endif
 }
 
 /* Fair FIFO ticket lock */
@@ -4066,7 +4210,7 @@ slime_task_id_t slime_lock_acquire_blocking(slime_lock_t *lock) {
             if (result == ST_LOCK_ACQUIRED) return fib->tid;
             if (result == ST_LOCK_FAILED) return 0;
             fib->internal_wait = "Lock.acquire";
-            st_fiber_swap(&fib->ctx, &fib->worker_ctx);
+            st_fiber_yield(fib);
             fib->internal_wait = NULL;
         }
         /* Retirement removes this task from the FIFO before join returns. */
@@ -4922,6 +5066,154 @@ int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
     return node.result;
 }
 #else
+#ifdef _WIN32
+static int task_wait_fds_win(const int *fds, const short *events, short *out_revents,
+                             size_t count, uint64_t deadline_ns) {
+    st_fiber_t *fib = st_get_cur_fiber();
+    if (!fib || !fib->pool || fib->pool->deterministic) return 1;
+    if (deadline_ns == 0) return 1;
+    if (count && (!fds || !events || !out_revents)) return -1;
+    enum { ST_WAIT_STACK = 64 };
+    WSAPOLLFD stack[ST_WAIT_STACK];
+    WSAPOLLFD *pfds = count <= ST_WAIT_STACK ? stack : (WSAPOLLFD *)malloc(count * sizeof(*pfds));
+    if (!pfds) return -1;
+    for (;;) {
+        if (fib->frame->cancelled) { if (pfds != stack) free(pfds); return -2; }
+        uint64_t now = slime_monotonic_now_ns();
+        if (deadline_ns != UINT64_MAX && now >= deadline_ns) {
+            if (pfds != stack) free(pfds);
+            return -2;
+        }
+        for (size_t i = 0; i < count; i++) {
+            if (fds[i] < 0) { if (pfds != stack) free(pfds); return -1; }
+            pfds[i].fd = (SOCKET)(intptr_t)fds[i];
+            pfds[i].events = events[i];
+            pfds[i].revents = 0;
+        }
+        int n = count ? WSAPoll(pfds, (ULONG)count, 0) : 0;
+        if (n > 0) {
+            for (size_t i = 0; i < count; i++) out_revents[i] = pfds[i].revents;
+            if (pfds != stack) free(pfds);
+            return 0;
+        }
+        if (n == SOCKET_ERROR) {
+            int e = WSAGetLastError();
+            if (e == WSAEINTR) continue;
+            if (pfds != stack) free(pfds);
+            return -1;
+        }
+        /* Requeue this fiber behind other runnable tasks so a sibling can
+         * send the channel wake or make the socket ready before we poll
+         * again. The Windows task pool has no persistent fd poller thread. */
+        Sleep(1);
+        wake_task(fib->pool, fib->tid);
+        st_fiber_yield(fib);
+    }
+}
+typedef struct st_win_fd_wait_t {
+    slime_task_pool_t *pool;
+    slime_task_id_t tid;
+    SOCKET sock;
+    WSAEVENT event;
+    _Atomic int ready;
+    _Atomic int revents;
+} st_win_fd_wait_t;
+
+static VOID CALLBACK st_win_fd_wait_cb(PVOID ctx, BOOLEAN timed_out) {
+    st_win_fd_wait_t *w = (st_win_fd_wait_t *)ctx;
+    if (timed_out) {
+        atomic_store_explicit(&w->ready, 2, memory_order_release);
+    } else {
+        WSANETWORKEVENTS ne;
+        memset(&ne, 0, sizeof(ne));
+        int rev = 0;
+        if (WSAEnumNetworkEvents(w->sock, w->event, &ne) == 0) {
+            if (ne.lNetworkEvents & (FD_READ | FD_ACCEPT | FD_CLOSE)) rev |= POLLIN;
+            if (ne.lNetworkEvents & (FD_WRITE | FD_CONNECT)) rev |= POLLOUT;
+            if (ne.lNetworkEvents & FD_CLOSE) rev |= POLLHUP;
+            for (size_t bit = 0; bit < sizeof(ne.iErrorCode) / sizeof(ne.iErrorCode[0]); bit++) {
+                if (ne.iErrorCode[bit] != 0) rev |= POLLERR;
+            }
+        }
+        atomic_store_explicit(&w->revents, rev, memory_order_relaxed);
+        atomic_store_explicit(&w->ready, 1, memory_order_release);
+    }
+    wake_task(w->pool, w->tid);
+}
+
+static int task_wait_fd_win(int fd, short events, uint64_t deadline_ns, short *out_revents) {
+    st_fiber_t *fib = st_get_cur_fiber();
+    if (!fib || !fib->pool || fib->pool->deterministic) return 1;
+    if (deadline_ns == 0) return 1;
+    if (fib->frame->cancelled) return -2;
+    uint64_t now = slime_monotonic_now_ns();
+    if (deadline_ns != UINT64_MAX && now >= deadline_ns) return -2;
+    if (fd < 0 || !(events & (POLLIN | POLLOUT))) {
+        errno = fd < 0 ? EBADF : EINVAL;
+        return -1;
+    }
+    SOCKET sock = (SOCKET)(intptr_t)fd;
+    WSAEVENT event = WSACreateEvent();
+    if (event == WSA_INVALID_EVENT) return -1;
+    long mask = 0;
+    if (events & POLLIN) mask |= FD_READ | FD_ACCEPT | FD_CLOSE;
+    if (events & POLLOUT) mask |= FD_WRITE | FD_CONNECT | FD_CLOSE;
+    if (WSAEventSelect(sock, event, mask) == SOCKET_ERROR) {
+        int e = WSAGetLastError();
+        errno = (e == WSAENOTSOCK) ? EBADF : EINVAL;
+        WSACloseEvent(event);
+        return -1;
+    }
+    st_win_fd_wait_t wait;
+    memset(&wait, 0, sizeof(wait));
+    wait.pool = fib->pool;
+    wait.tid = fib->tid;
+    wait.sock = sock;
+    wait.event = event;
+    atomic_init(&wait.ready, 0);
+    atomic_init(&wait.revents, 0);
+    DWORD timeout_ms = INFINITE;
+    if (deadline_ns != UINT64_MAX) {
+        uint64_t rem = deadline_ns - now;
+        uint64_t ms = (rem + 999999ULL) / 1000000ULL;
+        timeout_ms = (ms > 0x7fffffffULL) ? 0x7fffffffUL : (DWORD)ms;
+    }
+    HANDLE wait_handle = NULL;
+    if (!RegisterWaitForSingleObject(
+            &wait_handle, event, st_win_fd_wait_cb, &wait, timeout_ms, WT_EXECUTEONLYONCE)) {
+        (void)WSAEventSelect(sock, NULL, 0);
+        WSACloseEvent(event);
+        return -1;
+    }
+    while (atomic_load_explicit(&wait.ready, memory_order_acquire) == 0 &&
+           !fib->frame->cancelled) {
+        st_fiber_yield(fib);
+    }
+    (void)UnregisterWaitEx(wait_handle, INVALID_HANDLE_VALUE);
+    st_mutex_lock(&fib->pool->mu);
+    st_task_entry_t *e = slot_get_locked(fib->pool, fib->tid);
+    if (e && e->status == ST_RUNNING) e->woken = 0;
+    st_mutex_unlock(&fib->pool->mu);
+    (void)WSAEventSelect(sock, NULL, 0);
+    WSACloseEvent(event);
+    if (fib->frame->cancelled) return -2;
+    int status = atomic_load_explicit(&wait.ready, memory_order_acquire);
+    if (status == 2) return -2;
+    if (status == 1) {
+        if (out_revents) *out_revents = (short)atomic_load_explicit(&wait.revents, memory_order_relaxed);
+        return 0;
+    }
+    return -1;
+}
+
+int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents) {
+    return task_wait_fd_win(fd, events, deadline_ns, out_revents);
+}
+int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
+                        size_t count, uint64_t deadline_ns) {
+    return task_wait_fds_win(fds, events, out_revents, count, deadline_ns);
+}
+#else
 int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents) {
     (void)fd;
     (void)events;
@@ -4938,4 +5230,5 @@ int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
     (void)deadline_ns;
     return 1;
 }
+#endif
 #endif

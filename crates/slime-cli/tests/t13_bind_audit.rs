@@ -37,9 +37,12 @@ fn standalone_slime_binary_builds_and_runs_trusted_links_outside_repo() {
 
     let pkg = tmp.0.join("zlib_app");
     fs::create_dir_all(&pkg).expect("mkdir pkg");
+    let system_lib = if cfg!(windows) { "kernel32" } else { "z" };
     fs::write(
         pkg.join("slime.toml"),
-        "[package]\nname = \"zlib_app\"\nversion = \"0.1.0\"\ntrusted = true\nlinks = [\"z\"]\n",
+        format!(
+            "[package]\nname = \"zlib_app\"\nversion = \"0.1.0\"\ntrusted = true\nlinks = [\"{system_lib}\"]\n"
+        ),
     )
     .expect("write slime.toml");
     fs::write(

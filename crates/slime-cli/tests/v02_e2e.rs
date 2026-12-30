@@ -5,7 +5,7 @@
 //!    - `--target native --window --release --budget-bytes 1000000`
 //!    - Proves < 1,000,000 B decimal raw size for BOTH targets, ZERO dev/tape/scrub/HUD
 //!      code in `--release` web HTML, distinct compiled state + distinct playfield pixel
-//!      hashes on two distinct inputs in BOTH live AppKit or X11 (under `xvfb-run`) and
+//!      hashes on two distinct inputs in native AppKit, X11 (under `xvfb-run`), or Win32 and
 //!      compiled `wasm32` via `slime_app_release.mjs`, cross-target numeric parity,
 //!      byte ledger + size diff + strict decimal budget failure, AND a zero-host-edit
 //!      Slime rule change producing predictable delta on BOTH targets!
@@ -29,6 +29,10 @@ fn slime_bin() -> PathBuf {
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+}
+
+fn executable(dir: &Path, stem: &str) -> PathBuf {
+    dir.join(format!("{stem}{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn unique_tmp(label: &str) -> PathBuf {
@@ -83,7 +87,8 @@ fn run_web_asteroids_node(wasm: &Path, desc: &Path, input_bits: u32, frames: u32
     let release_mjs = repo_root().join("runtime/slime-rt-web/slime_app_release.mjs");
     let script = format!(
         "import fs from 'node:fs';\n\
-         import {{ createSlimeReleaseApp }} from {:?};\n\
+         import {{ pathToFileURL }} from 'node:url';\n\
+         const {{ createSlimeReleaseApp }} = await import(pathToFileURL({:?}).href);\n\
          const wasm = fs.readFileSync({:?});\n\
          const desc = JSON.parse(fs.readFileSync({:?}, 'utf8'));\n\
          function makeCanvas(w, h) {{\n\
@@ -125,12 +130,12 @@ fn run_web_asteroids_node(wasm: &Path, desc: &Path, input_bits: u32, frames: u32
 }
 
 fn run_native_window(bin: &Path, input_bits: u32, frames: u32) -> String {
-    let mut host = if cfg!(target_os = "macos") {
-        Command::new(bin)
-    } else {
+    let mut host = if cfg!(target_os = "linux") {
         let mut xvfb = Command::new("xvfb-run");
         xvfb.arg("-a").arg(bin);
         xvfb
+    } else {
+        Command::new(bin)
     };
     let out = host.args([
             "--input-bits",
@@ -150,6 +155,8 @@ fn run_native_window(bin: &Path, input_bits: u32, frames: u32) -> String {
     let backend = parse_json_py(&report, "d['backend']");
     if cfg!(target_os = "macos") {
         assert_eq!(backend, "sdl-cocoa");
+    } else if cfg!(target_os = "windows") {
+        assert_eq!(backend, "sdl-win32");
     } else {
         assert!(backend == "sdl-x11" || backend == "sdl-wayland", "unexpected backend: {backend}");
     }
@@ -237,7 +244,7 @@ fn v02_asteroids_dual_target_release_and_rule_change() {
         String::from_utf8_lossy(&bn.stdout),
         String::from_utf8_lossy(&bn.stderr)
     );
-    let nat_bin = nat_dir.join("main");
+    let nat_bin = executable(&nat_dir, "main");
     let nat_bytes = fs::metadata(&nat_bin).expect("nat meta").len();
     assert!(nat_bytes < 1_000_000, "native window binary exceeds 1 MB decimal: {nat_bytes} B");
 
@@ -316,7 +323,7 @@ fn v02_asteroids_dual_target_release_and_rule_change() {
         .status
         .success());
 
-    let nat_fast = run_native_window(&nat2.join("asteroids_fast"), 13, 20);
+    let nat_fast = run_native_window(&executable(&nat2, "asteroids_fast"), 13, 20);
     let web_fast = run_web_asteroids_node(&web2.join("asteroids_fast.wasm"), &web2.join("asteroids_fast.descriptor.json"), 13, 20);
     let nx_fast: f64 = parse_json_py(&nat_fast, "d['ship_x']").parse().expect("f64");
     let wx_fast: f64 = parse_json_py(&web_fast, "d['ship_x']").parse().expect("f64");
@@ -383,11 +390,11 @@ fn v02_multipackage_order_policy_four_clients_and_locked_offline() {
 
     // 3. ALL 4 CLIENTS agree on IDs 70, 71 (-25 cents), 72, 73!
     // Client 1: Slime native importer CLI
-    let c1 = Command::new(imp_out.join("slime_importer")).output().expect("exec slime_importer");
+    let c1 = Command::new(executable(&imp_out, "slime_importer")).output().expect("exec slime_importer");
     assert!(c1.status.success());
 
     // Client 2: C11 client linked against liborder_policy.a
-    let c_bin = c_out.join("c_client");
+    let c_bin = executable(&c_out, "c_client");
     let cc = Command::new("clang")
         .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
         .arg(repo_root().join("apps/slime_importer/clients/c_client.c"))
@@ -401,7 +408,7 @@ fn v02_multipackage_order_policy_four_clients_and_locked_offline() {
     assert!(c2.status.success() && String::from_utf8_lossy(&c2.stdout).contains("ok"));
 
     // Client 3: C++17 client linked against liborder_policy.a
-    let cpp_bin = c_out.join("cpp_client");
+    let cpp_bin = executable(&c_out, "cpp_client");
     let cxx = Command::new("clang++")
         .args(["-std=c++17", "-Wall", "-Wextra", "-Werror"])
         .arg(repo_root().join("apps/slime_importer/clients/cpp_client.cpp"))

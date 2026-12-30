@@ -7,11 +7,11 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const hostPath = path.resolve(here, "../../../runtime/slime-rt-web/slime_host.mjs");
-const { loadSlimeWasm } = await import(hostPath);
+const { loadSlimeWasm } = await import(pathToFileURL(hostPath).href);
 
 const wasmPath = process.argv[2];
 if (!wasmPath) {

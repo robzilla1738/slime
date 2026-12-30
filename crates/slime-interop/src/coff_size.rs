@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{SectionEntry, SizeKind, SizeReport};
+use crate::{SectionEntry, SizeKind, SizeReport, SymbolSize};
 
 const IMAGE_FILE_MACHINE_I386: u16 = 0x014c;
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
@@ -104,6 +104,10 @@ pub fn parse_coff_size(
     bytes: &[u8],
 ) -> Result<SizeReport, &'static str> {
     let (sections, code_bytes) = parse_coff_ranges(bytes)?;
+    let functions = parse_coff_function_symbols(bytes)?
+        .into_iter()
+        .map(|sym| SymbolSize { section: sym.section, name: sym.name, bytes: sym.bytes })
+        .collect();
     Ok(SizeReport {
         artifact: artifact.into(),
         kind: SizeKind::Coff,
@@ -111,8 +115,159 @@ pub fn parse_coff_size(
         gzip_bytes: None,
         code_bytes,
         sections,
-        functions: Vec::new(),
+        functions,
     })
+}
+
+/// A resolved COFF function symbol: section name, section-relative address, and byte extent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoffFunctionSymbol {
+    /// Symbol name.
+    pub name: String,
+    /// Section name (for example `.text`).
+    pub section: String,
+    /// Section-relative address.
+    pub address: u64,
+    /// Extent to the next function symbol or section end.
+    pub bytes: u64,
+}
+
+/// Parses sized function symbols from a COFF object file.
+pub fn parse_coff_function_symbols(bytes: &[u8]) -> Result<Vec<CoffFunctionSymbol>, &'static str> {
+    parse_coff_function_symbols_at(bytes, 0)
+}
+
+fn parse_coff_function_symbols_at(
+    bytes: &[u8],
+    base: usize,
+) -> Result<Vec<CoffFunctionSymbol>, &'static str> {
+    if bytes.len() < base + COFF_HEADER_SIZE {
+        return Err("truncated COFF header");
+    }
+    let hdr = &bytes[base..base + COFF_HEADER_SIZE];
+    let num_sections = usize::from(u16le(hdr, 2));
+    let symtab_off = u32le(hdr, 8) as usize;
+    let num_symbols = u32le(hdr, 12) as usize;
+    let opt_size = usize::from(u16le(hdr, 16));
+    let sec_table_start = base + COFF_HEADER_SIZE + opt_size;
+    let header_end = sec_table_start
+        .checked_add(num_sections.checked_mul(SECTION_HEADER_SIZE).ok_or("COFF section overflow")?)
+        .ok_or("COFF section overflow")?;
+    if header_end > bytes.len() {
+        return Err("COFF section table exceeds file");
+    }
+    let sym_bytes = num_symbols.checked_mul(SYMBOL_SIZE).ok_or("COFF symbol table overflow")?;
+    let sym_end = if symtab_off == 0 {
+        if num_symbols != 0 {
+            return Err("COFF symbol count without symbol table offset");
+        }
+        0
+    } else {
+        symtab_off
+            .checked_add(sym_bytes)
+            .filter(|&end| end <= bytes.len())
+            .ok_or("COFF symbol table exceeds file")?
+    };
+    let strtab = if symtab_off != 0 && sym_bytes > 0 && sym_end + 4 <= bytes.len() {
+        let str_size = u32le(bytes, sym_end) as usize;
+        if str_size < 4 {
+            return Err("invalid COFF string table length");
+        }
+        let str_end = sym_end
+            .checked_add(str_size)
+            .filter(|&end| end <= bytes.len())
+            .ok_or("COFF string table exceeds file")?;
+        Some(&bytes[sym_end..str_end])
+    } else if symtab_off != 0 && sym_bytes > 0 && sym_end < bytes.len() {
+        return Err("truncated COFF string table");
+    } else {
+        None
+    };
+    let mut section_names = Vec::with_capacity(num_sections);
+    let mut section_sizes = Vec::with_capacity(num_sections);
+    for i in 0..num_sections {
+        let off = sec_table_start + i * SECTION_HEADER_SIZE;
+        let sec = &bytes[off..off + SECTION_HEADER_SIZE];
+        section_names.push(resolve_section_name(&sec[0..8], strtab)?);
+        let raw_size = u32le(sec, 16);
+        let uninit = (u32le(sec, 36) & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0;
+        section_sizes.push(if uninit { 0 } else { raw_size });
+    }
+    let mut per_section: Vec<Vec<(u64, String)>> = vec![Vec::new(); num_sections];
+    if symtab_off != 0 {
+        let mut idx = 0usize;
+        while idx < num_symbols {
+            let off = symtab_off + idx * SYMBOL_SIZE;
+            let sym = &bytes[off..off + SYMBOL_SIZE];
+            let value = u32le(sym, 8) as u64;
+            let sec_num = i16::from_le_bytes([sym[12], sym[13]]);
+            let sym_type = u16le(sym, 14);
+            let num_aux = usize::from(sym[17]);
+            if sec_num > 0 && (sym_type & 0x20) != 0 {
+                let section_index = usize::from(sec_num as u16 - 1);
+                if section_index < num_sections {
+                    let name = resolve_symbol_name(&sym[0..8], strtab)?;
+                    if !name.is_empty() {
+                        per_section[section_index].push((value, name));
+                    }
+                }
+            }
+            idx += 1 + num_aux;
+        }
+        if idx > num_symbols {
+            return Err("COFF auxiliary symbol overruns table");
+        }
+    }
+    let mut out = Vec::new();
+    for (sec_idx, mut syms) in per_section.into_iter().enumerate() {
+        syms.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        syms.dedup_by(|a, b| a.0 == b.0);
+        let sec_len = u64::from(section_sizes[sec_idx]);
+        for i in 0..syms.len() {
+            let (addr, ref name) = syms[i];
+            if addr >= sec_len {
+                continue;
+            }
+            let end = syms.get(i + 1).map_or(sec_len, |next| next.0.min(sec_len));
+            let len = end.saturating_sub(addr);
+            if len > 0 {
+                out.push(CoffFunctionSymbol {
+                    name: name.clone(),
+                    section: section_names[sec_idx].clone(),
+                    address: addr,
+                    bytes: len,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+fn resolve_symbol_name(raw: &[u8], strtab: Option<&[u8]>) -> Result<String, &'static str> {
+    if raw.len() < 8 {
+        return Err("truncated COFF symbol name");
+    }
+    if u32le(raw, 0) == 0 {
+        let off = u32le(raw, 4) as usize;
+        let table = strtab.ok_or("COFF symbol name requires string table")?;
+        if off < 4 || off >= table.len() {
+            return Err("COFF symbol name offset out of range");
+        }
+        let end = table[off..]
+            .iter()
+            .position(|&b| b == 0)
+            .map(|n| off + n)
+            .ok_or("unterminated COFF symbol name")?;
+        std::str::from_utf8(&table[off..end])
+            .map(|s| s.to_owned())
+            .map_err(|_| "invalid UTF-8 COFF symbol name")
+    } else {
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        std::str::from_utf8(&raw[..end])
+            .map(|s| s.to_owned())
+            .map_err(|_| "invalid UTF-8 COFF symbol name")
+    }
 }
 
 /// Parses a COFF static archive (`.lib`) composed of COFF `.obj` members.

@@ -32,6 +32,28 @@ fn host_mjs_path() -> PathBuf {
         .join("slime_host.mjs")
 }
 
+fn file_url(path: &Path) -> String {
+    let canonical = path.canonicalize().expect("canonical path");
+    let text = canonical.to_string_lossy();
+    #[cfg(windows)]
+    let path = {
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text).replace('\\', "/");
+        if text.starts_with('/') { text } else { format!("/{text}") }
+    };
+    #[cfg(not(windows))]
+    let path = text.into_owned();
+    let mut url = String::from("file://");
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
+            url.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(url, "%{byte:02X}");
+        }
+    }
+    url
+}
+
 fn check_error_codes(src: &str) -> Vec<String> {
     let parsed = parse(FileId(0), src);
     let hir = lower_module(ModuleId(0), &parsed.module);
@@ -47,10 +69,7 @@ fn check_error_codes(src: &str) -> Vec<String> {
 fn run_wasm_i32(wasm_path: &Path, fn_name: &str) -> (Result<i32, u32>, String) {
     let dir = wasm_path.parent().expect("parent");
     let driver = dir.join("run.mjs");
-    let host_url = format!(
-        "file://{}",
-        host_mjs_path().canonicalize().expect("host path").display()
-    );
+    let host_url = file_url(&host_mjs_path());
     fs::write(
         &driver,
         format!(
@@ -293,8 +312,16 @@ int main(void) {{
 "#
     );
     fs::write(&main_c, harness).expect("write main.c");
-    let build = Command::new("clang")
-        .args(["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-Wno-override-module"])
+    let mut build = Command::new("clang");
+    // Windows MSVC CI's clang has no linkable/runnable ASan+UBSan runtime
+    // (LNK1181 / STATUS_ENTRYPOINT_NOT_FOUND). Run the same leak-accounting
+    // binary without sanitizer instrumentation on Windows so the non-ASan
+    // assertions still execute.
+    build.args(["-O1", "-g"]);
+    #[cfg(not(target_os = "windows"))]
+    build.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
+    let build = build
+        .args(["-Wno-override-module"])
         .arg(&ll)
         .arg(&main_c)
         .args(["-o"])

@@ -18,6 +18,10 @@ const DB_RPC_MAIN_C: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 extern uint64_t slime_store_v1_monotonic_now_ns(void);
 extern uint32_t slime_cap_db_open(const uint8_t *p, uint64_t l, uint64_t dl, uint64_t *out);
@@ -69,6 +73,10 @@ static uint64_t abs_dl(uint64_t rem) {
 }
 
 int main(void) {
+#if defined(_WIN32)
+    (void)_setmode(_fileno(stdin), _O_BINARY);
+    (void)_setmode(_fileno(stdout), _O_BINARY);
+#endif
     const uint32_t max_frame = 16u * 1024u * 1024u;
     uint8_t *buf = NULL;
     size_t cap = 0;
@@ -283,15 +291,22 @@ fn ensure_helper_binary() -> Result<PathBuf, String> {
     h.update(SLIME_STORE_C.as_bytes());
     h.update(SLIME_CAP_DB_C.as_bytes());
     h.update(DB_RPC_MAIN_C.as_bytes());
+    for (name, body) in crate::runtime_helper::WIN32_COMPAT {
+        h.update(name.as_bytes());
+        h.update(body.as_bytes());
+    }
     let key = &h.finalize().to_hex()[..16];
     let dir = std::env::temp_dir().join(format!("slime_db_rpc_{key}"));
-    let bin = dir.join("slime_db_rpc");
+    let bin = dir.join(crate::runtime_helper::helper_name("slime_db_rpc"));
     if bin.exists() {
         return Ok(bin);
     }
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let write_src = |name: &str, body: &str| -> Result<PathBuf, String> {
         let p = dir.join(name);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
         fs::write(&p, body).map_err(|e| e.to_string())?;
         Ok(p)
     };
@@ -299,13 +314,28 @@ fn ensure_helper_binary() -> Result<PathBuf, String> {
     let store_c = write_src("slime_store.c", SLIME_STORE_C)?;
     let cap_c = write_src("slime_cap_db.c", SLIME_CAP_DB_C)?;
     let main_c = write_src("main.c", DB_RPC_MAIN_C)?;
-    let tmp_bin = dir.join(format!("slime_db_rpc.{}.tmp", std::process::id()));
-    let out = Command::new("clang")
-        .args(["-std=c11", "-O2", "-I"])
-        .arg(&dir)
-        .args([store_c, cap_c, main_c])
-        .args(["-lsqlite3", "-pthread", "-o"])
-        .arg(&tmp_bin)
+    let tmp_bin = dir.join(format!(
+        "slime_db_rpc.{}.tmp{}",
+        std::process::id(),
+        if cfg!(windows) { ".exe" } else { "" }
+    ));
+    let mut cmd = Command::new("clang");
+    cmd.args(["-std=c11", "-O2", "-I"]).arg(&dir);
+    if cfg!(windows) {
+        crate::runtime_helper::stage_win32_compat(&dir)?;
+        let sqlite = slime_llvm::driver::find_sqlite_dir()
+            .ok_or_else(|| "SLIME_SQLITE_DIR must point at a SQLite development kit on Windows".to_owned())?;
+        cmd.arg(format!("-I{}", sqlite.display()));
+        cmd.args(["-D_CRT_SECURE_NO_WARNINGS", "-I"])
+            .arg(dir.join("win32-compat"));
+        cmd.args([store_c, cap_c, main_c]);
+        cmd.arg(sqlite.join("lib/sqlite3.lib"));
+        cmd.args(["-lws2_32", "-o"]).arg(&tmp_bin);
+    } else {
+        cmd.args([store_c, cap_c, main_c]);
+        cmd.args(["-lsqlite3", "-pthread", "-o"]).arg(&tmp_bin);
+    }
+    let out = cmd
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {

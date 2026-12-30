@@ -29,10 +29,18 @@ const NET_TLS_RPC_MAIN_C: &str = r#"
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include <time.h>
 
 extern uint32_t slime_cap_net_tcp_listen(uint32_t ip_be, uint32_t port, uint64_t *out_h);
@@ -101,6 +109,10 @@ static uint64_t abs_dl(uint64_t rem) {
 }
 
 int main(void) {
+#if defined(_WIN32)
+    (void)_setmode(_fileno(stdin), _O_BINARY);
+    (void)_setmode(_fileno(stdout), _O_BINARY);
+#endif
     const uint32_t max_frame = 32u * 1024u * 1024u;
     const uint32_t max_read_cap = 1024u * 1024u;
     uint8_t *buf = NULL;
@@ -387,15 +399,22 @@ fn ensure_helper_binary() -> Result<PathBuf, String> {
     ] {
         h.update(s.as_bytes());
     }
+    for (name, body) in crate::runtime_helper::WIN32_COMPAT {
+        h.update(name.as_bytes());
+        h.update(body.as_bytes());
+    }
     let key = &h.finalize().to_hex()[..16];
     let dir = std::env::temp_dir().join(format!("slime_net_tls_rpc_{key}"));
-    let bin = dir.join("slime_net_tls_rpc");
+    let bin = dir.join(crate::runtime_helper::helper_name("slime_net_tls_rpc"));
     if bin.exists() {
         return Ok(bin);
     }
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let write_src = |name: &str, body: &str| -> Result<PathBuf, String> {
         let p = dir.join(name);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
         fs::write(&p, body).map_err(|e| e.to_string())?;
         Ok(p)
     };
@@ -407,15 +426,31 @@ fn ensure_helper_binary() -> Result<PathBuf, String> {
     let tls_c = write_src("slime_tls.c", SLIME_TLS_C)?;
     let cap_tls_c = write_src("slime_cap_tls.c", SLIME_CAP_TLS_C)?;
     let main_c = write_src("main.c", NET_TLS_RPC_MAIN_C)?;
-    let tmp_bin = dir.join(format!("slime_net_tls_rpc.{}.tmp", std::process::id()));
-    let out = Command::new("clang")
-        .args(["-std=c11", "-O2", "-DSLIME_IO_NO_RECORD", "-DSLIME_USE_OPENSSL", "-I"])
+    let tmp_bin = dir.join(format!(
+        "slime_net_tls_rpc.{}.tmp{}",
+        std::process::id(),
+        if cfg!(windows) { ".exe" } else { "" }
+    ));
+    let mut cmd = Command::new("clang");
+    cmd.args(["-std=c11", "-O2", "-DSLIME_IO_NO_RECORD", "-DSLIME_USE_OPENSSL", "-I"])
         .arg(&dir)
-        .arg(format!("-I{prefix}/include"))
-        .args([net_v1_c, cap_net_c, tls_c, cap_tls_c, main_c])
-        .arg(format!("-L{prefix}/lib"))
-        .args(["-lssl", "-lcrypto", "-pthread", "-o"])
-        .arg(&tmp_bin)
+        .arg(format!("-I{prefix}/include"));
+    if cfg!(windows) {
+        crate::runtime_helper::stage_win32_compat(&dir)?;
+        let (ssl, crypto) = slime_llvm::driver::find_openssl_libs(&prefix)
+            .ok_or_else(|| "OpenSSL import libraries not found; TLS is unavailable".to_owned())?;
+        cmd.args(["-D_CRT_SECURE_NO_WARNINGS", "-I"])
+            .arg(dir.join("win32-compat"));
+        cmd.args([net_v1_c, cap_net_c, tls_c, cap_tls_c, main_c]);
+        cmd.arg(&ssl).arg(&crypto);
+        cmd.args(["-lws2_32", "-lcrypt32", "-ladvapi32", "-luser32", "-lbcrypt", "-o"])
+            .arg(&tmp_bin);
+    } else {
+        cmd.args([net_v1_c, cap_net_c, tls_c, cap_tls_c, main_c]);
+        cmd.arg(format!("-L{prefix}/lib"));
+        cmd.args(["-lssl", "-lcrypto", "-pthread", "-o"]).arg(&tmp_bin);
+    }
+    let out = cmd
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {

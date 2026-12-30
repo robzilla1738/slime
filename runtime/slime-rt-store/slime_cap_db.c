@@ -1,3 +1,6 @@
+#if defined(_WIN32)
+#include "slime_win32.h"
+#endif
 /*
  * Generic C11 grant-enforced Db capability bridge wrapping `slime_store_v1_*`.
  * Ambient database access is DENIED by default unless `SLIME_GRANT_DB` matches
@@ -28,9 +31,14 @@ static char *dup_cstr(const uint8_t *ptr, uint64_t len) {
     return s;
 }
 
+static int path_sep(char c) { return c == '/' || c == '\\'; }
+
 static int canon_parent_path(const char *path, char out[PATH_MAX]) {
     if (!path || path[0] == '\0') return 0;
-    const char *slash = strrchr(path, '/');
+    const char *slash = NULL;
+    for (const char *p = path; *p; p++) {
+        if (path_sep(*p)) slash = p;
+    }
     char parent[PATH_MAX];
     const char *base = path;
     if (slash) {
@@ -69,12 +77,12 @@ static int db_path_granted(const char *req) {
     char rcanon[PATH_MAX];
     if (!canon_parent_path(req, rcanon)) return 0;
     size_t glen = strlen(grant);
-    if (grant[glen - 1] == '/') {
+    if (path_sep(grant[glen - 1])) {
         char gdir[PATH_MAX];
         if (!realpath(grant, gdir)) return 0;
         size_t dlen = strlen(gdir);
         return strncmp(rcanon, gdir, dlen) == 0
-            && (dlen > 0 && (gdir[dlen - 1] == '/' || rcanon[dlen] == '/'));
+            && (dlen > 0 && (path_sep(gdir[dlen - 1]) || path_sep(rcanon[dlen]) || rcanon[dlen] == '\0'));
     }
     char gcanon[PATH_MAX];
     if (!canon_parent_path(grant, gcanon)) return 0;

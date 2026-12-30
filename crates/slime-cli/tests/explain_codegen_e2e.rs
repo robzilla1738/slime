@@ -69,7 +69,7 @@ assert len(d["blocks"]) > 0
 assert any(b["start_line"] == 75 for b in d["blocks"]), d["blocks"]
 ll = d["llvm"]
 assert ll["symbol_present"] is True and ll["emitted_bytes"] == d["emitted_bytes"] > 0
-assert ll["size_source"] in ("macho_symtab", "elf_symtab")
+assert ll["size_source"] in ("macho_symtab", "elf_symtab", "coff_symtab")
 assert ll["pre_opt_trap_count"] > ll["post_opt_trap_count"]
 assert ll["elided_trap_count"] == ll["pre_opt_trap_count"] - ll["post_opt_trap_count"]
 assert ll["post_opt_trap_count"] == len(ll["surviving_ir_traps"])

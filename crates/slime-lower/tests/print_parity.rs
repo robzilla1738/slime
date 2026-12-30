@@ -11,14 +11,14 @@
 //! and zero IR/import overhead when `print`/`println` are unused.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use slime_check::PointerWidth;
 use slime_cranelift::{JitOptions, LiveSession};
 use slime_diagnostics::SourceMap;
-use slime_llvm::{compile_native, compile_wasm, emit_module, emit_module_with_sources, CodegenOptions, OptLevel, Target};
+use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
 use slime_lower::{compile_to_mir_for_target, verify_mir, BuildProfile};
 use slime_vm::Vm;
 
@@ -42,6 +42,53 @@ fn host_mjs_path() -> PathBuf {
         .join("runtime")
         .join("slime-rt-web")
         .join("slime_host.mjs")
+}
+
+fn file_url(path: &Path) -> String {
+    let canonical = path.canonicalize().expect("canonical path");
+    let text = canonical.to_string_lossy();
+    #[cfg(windows)]
+    let path = {
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text).replace('\\', "/");
+        if text.starts_with('/') { text } else { format!("/{text}") }
+    };
+    #[cfg(not(windows))]
+    let path = text.into_owned();
+    let mut url = String::from("file://");
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
+            url.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(url, "%{byte:02X}");
+        }
+    }
+    url
+}
+
+#[cfg(target_os = "windows")]
+fn object_symbols(ir: &str, dir: &Path, tag: &str) -> String {
+    // Win64 PE images linked by MSVC/lld-link carry no COFF symbol table, so
+    // nm on the executable reports "no symbols". Compile the exact IR to a
+    // COFF object and inspect its symbol table instead.
+    let ll = dir.join(format!("{tag}.ll"));
+    let obj = dir.join(format!("{tag}.obj"));
+    fs::write(&ll, ir).expect("write symbol-check IR");
+    let out = Command::new("clang")
+        .args(["-O3", "-c", "-x", "ir", "-Wno-override-module"])
+        .arg(&ll)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .expect("clang symbol object");
+    assert!(
+        out.status.success(),
+        "clang symbol object failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let nm = Command::new("llvm-nm").arg(&obj).output().expect("llvm-nm object");
+    assert!(nm.status.success(), "llvm-nm object failed");
+    String::from_utf8_lossy(&nm.stdout).into_owned()
 }
 
 fn compile_checked(src: &str, width: PointerWidth) -> slime_mir::Module {
@@ -85,7 +132,7 @@ fn run_wasm_stdout(mir: &slime_mir::Module) -> String {
     let wasm = dir.join("print.wasm");
     compile_wasm(&emitted.llvm_ir, &wasm, &opts).expect("compile wasm");
     let driver = dir.join("run.mjs");
-    let host_url = format!("file://{}", host_mjs_path().canonicalize().expect("host path").display());
+    let host_url = file_url(&host_mjs_path());
     fs::write(
         &driver,
         format!(
@@ -299,7 +346,13 @@ fn unused_print_emits_zero_helpers_or_imports() {
             ..CodegenOptions::default()
         };
         let emitted = emit_module(&trap_free, &opts).expect("emit trap-free");
-        for forbidden in ["__slime_print", ".slime.p.", "@write(", "__slime_trap_report"] {
+        for forbidden in [
+            "__slime_print",
+            ".slime.p.",
+            "@write(",
+            "@__slime_write(",
+            "__slime_trap_report",
+        ] {
             assert!(
                 !emitted.llvm_ir.contains(forbidden),
                 "unexpected `{forbidden}` in trap-free {target:?}"
@@ -321,9 +374,15 @@ fn unused_print_emits_zero_helpers_or_imports() {
         if target == Target::Native {
             // Checked overflow is reported by the trap helper writing to stderr, not by print.
             assert!(emitted.llvm_ir.contains("@__slime_trap_report"));
-            assert!(emitted.llvm_ir.contains("@write("));
+            let write_symbol = if cfg!(target_os = "windows") {
+                "@__slime_write("
+            } else {
+                "@write("
+            };
+            assert!(emitted.llvm_ir.contains(write_symbol));
         } else {
             assert!(!emitted.llvm_ir.contains("@write("));
+            assert!(!emitted.llvm_ir.contains("@__slime_write("));
         }
     }
 }
@@ -339,7 +398,14 @@ fn trap_reporting_is_distinct_from_unused_print_and_keeps_readable_traps() {
 
     let trap_free = compile_checked("@export pub fn id(a: i32) -> i32 { a }\n", PointerWidth::W64);
     let free_emitted = emit_module(&trap_free, &opts).expect("emit trap-free");
-    for forbidden in ["__slime_print", "@write(", "__slime_trap_report", ".slime.trap.", ".slime.p."] {
+    for forbidden in [
+        "__slime_print",
+        "@write(",
+        "@__slime_write(",
+        "__slime_trap_report",
+        ".slime.trap.",
+        ".slime.p.",
+    ] {
         assert!(
             !free_emitted.llvm_ir.contains(forbidden),
             "trap-free IR contains `{forbidden}`"
@@ -350,15 +416,35 @@ fn trap_reporting_is_distinct_from_unused_print_and_keeps_readable_traps() {
         &free_emitted.llvm_ir,
         &free_bin,
         &opts,
-        Some("extern int id(int a); int main(void) { return id(7) == 7 ? 0 : 1; }"),
+        Some(
+            r#"#include <string.h>
+extern int id(int a);
+int main(int argc, char **argv) {
+    // Match the checked binary's CRT/libc members on Windows so the size
+    // comparison measures only the trap-reporting code and data it adds.
+    if (argc > 7 && strcmp(argv[1], "overflow") == 0) {
+#if defined(_WIN32)
+        return (int)_write(2, "", 0);
+#else
+        return 4;
+#endif
+    }
+    return id(7) == 7 ? 0 : 1;
+}"#,
+        ),
     )
     .expect("compile trap-free binary");
     let run = Command::new(&free_bin).output().expect("run trap-free binary");
     assert!(run.status.success(), "trap-free binary failed: {:?}", run);
-    let nm = Command::new("nm").arg(&free_bin).output().expect("nm trap-free binary");
-    assert!(nm.status.success(), "nm trap-free binary failed");
-    let syms = String::from_utf8_lossy(&nm.stdout);
-    for forbidden in ["__slime_print", "__slime_trap_report", "write"] {
+    #[cfg(not(target_os = "windows"))]
+    let syms = {
+        let nm = Command::new("nm").arg(&free_bin).output().expect("nm trap-free binary");
+        assert!(nm.status.success(), "nm trap-free binary failed");
+        String::from_utf8_lossy(&nm.stdout).into_owned()
+    };
+    #[cfg(target_os = "windows")]
+    let syms = object_symbols(&free_emitted.llvm_ir, &dir, "id_symbols");
+    for forbidden in ["__slime_print", "__slime_trap_report", "write", "_write"] {
         assert!(
             !syms.contains(forbidden),
             "trap-free binary contains `{forbidden}`:\n{syms}"
@@ -369,19 +455,43 @@ fn trap_reporting_is_distinct_from_unused_print_and_keeps_readable_traps() {
     let add = compile_checked(add_src, PointerWidth::W32);
     let mut sources = SourceMap::new();
     sources.add_file("print_test", add_src);
-    let emitted = emit_module_with_sources(&add, &opts, Some(&sources)).expect("emit checked add");
+    let emitted = slime_llvm::emit::emit_module_with_trap_sources(&add, &opts, None, Some(&sources))
+        .expect("emit checked add");
     assert!(!emitted.llvm_ir.contains("__slime_print"), "unexpected print helper");
     assert!(!emitted.llvm_ir.contains(".slime.p."), "unexpected print payload");
     assert!(emitted.llvm_ir.contains("define internal void @__slime_trap_report"));
     assert!(emitted.llvm_ir.contains("call void @__slime_trap_report"));
     assert!(emitted.llvm_ir.contains("@.slime.trap.0"));
-    assert!(emitted.llvm_ir.contains("declare i64 @write(i32, ptr, i64)"));
+    let write_symbol = if cfg!(target_os = "windows") {
+        assert!(
+            emitted.llvm_ir.contains("declare i32 @_write(i32, ptr, i32)"),
+            "Windows trap reporter must route through UCRT _write"
+        );
+        assert!(
+            emitted
+                .llvm_ir
+                .contains("define internal i64 @__slime_write(i32 %fd, ptr %buf, i64 %len)"),
+            "Windows trap reporter must define the signed i64 _write wrapper"
+        );
+        "__slime_write"
+    } else {
+        assert!(emitted
+            .llvm_ir
+            .contains("declare i64 @write(i32, ptr, i64)"));
+        "write"
+    };
     assert_eq!(
-        emitted.llvm_ir.matches("call i64 @write(").count(),
+        emitted
+            .llvm_ir
+            .matches(&format!("call i64 @{write_symbol}("))
+            .count(),
         1,
         "write must be used only by trap reporting"
     );
-    assert!(!emitted.llvm_ir.contains("@write(i32 1"), "trap report must write to stderr");
+    assert!(
+        !emitted.llvm_ir.contains(&format!("@{write_symbol}(i32 1")),
+        "trap report must write to stderr"
+    );
 
     let add_bin = dir.join("add_bin");
     let harness = r#"
@@ -413,9 +523,14 @@ int main(int argc, char **argv) {
     );
     assert!(overflow.stdout.is_empty(), "trap wrote stdout: {:?}", overflow.stdout);
 
-    let nm = Command::new("nm").arg(&add_bin).output().expect("nm checked add");
-    assert!(nm.status.success(), "nm checked add failed");
-    let syms = String::from_utf8_lossy(&nm.stdout);
+    #[cfg(not(target_os = "windows"))]
+    let syms = {
+        let nm = Command::new("nm").arg(&add_bin).output().expect("nm checked add");
+        assert!(nm.status.success(), "nm checked add failed");
+        String::from_utf8_lossy(&nm.stdout).into_owned()
+    };
+    #[cfg(target_os = "windows")]
+    let syms = object_symbols(&emitted.llvm_ir, &dir, "add_symbols");
     assert!(syms.contains("__slime_trap_report"), "missing trap reporter symbol:\n{syms}");
     assert!(!syms.contains("__slime_print"), "unexpected print helper symbol:\n{syms}");
 

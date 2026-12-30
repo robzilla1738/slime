@@ -538,6 +538,12 @@ function gate(flags) {
           reasons.push(`step counts do not match recorded steps (recorded=${counts.steps_recorded}/${counts.steps_passed}/${counts.steps_failed}, actual=${steps.length}/${passedSteps}/${failedSteps})`);
         }
         if (status === 'success' && passedSteps < 1) reasons.push('no passed steps');
+        for (const label of ci.required_steps?.[id] ?? []) {
+          const matching = steps.filter((step) => step.label === label);
+          if (matching.length !== 1 || matching[0].exit_code !== 0 || matching[0].signal) {
+            reasons.push(`required step ${label} must appear once and pass (found ${matching.length})`);
+          }
+        }
       }
       if (counts.steps_failed > 0) reasons.push(`failed steps: ${counts.steps_failed}`);
       totals.tests_passed += counts.tests_passed;

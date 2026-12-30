@@ -481,17 +481,20 @@ int main(void) {{
         String::from_utf8_lossy(&run.stderr)
     );
 
-    let nm = Command::new("nm").arg(&fast_bin).output().expect("nm fast binary");
-    assert!(nm.status.success(), "nm fast binary failed");
-    let syms = String::from_utf8_lossy(&nm.stdout);
-    for required in ["__slime_cr_asinf", "__slime_cr_acosf", "__slime_cr_asin", "__slime_cr_acos"] {
-        assert!(syms.contains(required), "fast binary missing helper `{required}`");
-    }
-    for line in syms.lines().filter(|line| line.contains(" U ")) {
-        assert!(
-            !line.contains("asin") && !line.contains("acos"),
-            "fast trig must not leave host libm asin/acos unresolved: {line}"
-        );
+    #[cfg(not(target_os = "windows"))]
+    {
+        let nm = Command::new("nm").arg(&fast_bin).output().expect("nm fast binary");
+        assert!(nm.status.success(), "nm fast binary failed");
+        let syms = String::from_utf8_lossy(&nm.stdout);
+        for required in ["__slime_cr_asinf", "__slime_cr_acosf", "__slime_cr_asin", "__slime_cr_acos"] {
+            assert!(syms.contains(required), "fast binary missing helper `{required}`");
+        }
+        for line in syms.lines().filter(|line| line.contains(" U ")) {
+            assert!(
+                !line.contains("asin") && !line.contains("acos"),
+                "fast trig must not leave host libm asin/acos unresolved: {line}"
+            );
+        }
     }
 
     let fast_size = fs::metadata(&fast_bin).expect("stat fast binary").len();
@@ -532,7 +535,7 @@ int main(void) {{
         "clang harness object failed:\n{}",
         String::from_utf8_lossy(&harness_compile.stderr)
     );
-    let mut lld_inputs = vec![harness_obj, ir_obj];
+    let mut lld_inputs = vec![harness_obj, ir_obj.clone()];
     for src in ["slime_math_bf.c", "slime_math_f32.c", "slime_math_fma.c", "slime_math_f64.c"] {
         let obj = dir.0.join(src.replace(".c", ".o"));
         let out = Command::new("clang")
@@ -556,6 +559,36 @@ int main(void) {{
             String::from_utf8_lossy(&out.stderr)
         );
         lld_inputs.push(obj);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Win64 PE images carry no COFF symbol table, so nm on the executable
+        // reports no symbols. Inspect the object files that are linked into
+        // fast_lld; running it below proves the definitions were retained.
+        let mut defined = String::new();
+        for obj in &lld_inputs {
+            let nm = Command::new("llvm-nm").arg(obj).output().expect("llvm-nm object");
+            assert!(
+                nm.status.success(),
+                "llvm-nm object failed:\n{}",
+                String::from_utf8_lossy(&nm.stderr)
+            );
+            defined.push_str(&String::from_utf8_lossy(&nm.stdout));
+        }
+        for required in ["__slime_cr_asinf", "__slime_cr_acosf", "__slime_cr_asin", "__slime_cr_acos"] {
+            assert!(defined.contains(required), "fast binary inputs missing helper `{required}`");
+        }
+        let nm_ir = Command::new("llvm-nm").arg(&ir_obj).output().expect("llvm-nm IR object");
+        assert!(nm_ir.status.success(), "llvm-nm IR object failed");
+        let ir_syms = String::from_utf8_lossy(&nm_ir.stdout);
+        for line in ir_syms.lines().filter(|line| line.contains(" U ")) {
+            let symbol = line.split_whitespace().last().unwrap_or("");
+            let bare = symbol.trim_start_matches('_');
+            assert!(
+                !matches!(bare, "asin" | "asinf" | "acos" | "acosf"),
+                "fast trig must not leave host libm asin/acos unresolved: {line}"
+            );
+        }
     }
     let lld_bin = dir.0.join("fast_lld");
     let link = Command::new("clang")

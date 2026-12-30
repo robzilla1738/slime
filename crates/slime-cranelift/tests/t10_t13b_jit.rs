@@ -9,10 +9,13 @@
 
 use slime_cranelift::{CraneliftError, JitOptions, LiveSession, VerifyMode};
 use slime_mir::{
-    verify_module, AggregateKind, BinOp, CastKind, ConstValue, ExternFnDef, FatPtrDef, FieldDef,
+    verify_module, BinOp, CastKind, ConstValue, FatPtrDef, FieldDef,
     Function, GlobalDef, MirIntrinsic, Module, Operand, Place, Rvalue, Span, Statement, StructDef,
     Terminator, TrapCode, Type, VtableDef,
 };
+#[cfg(unix)]
+use slime_mir::{AggregateKind, ExternFnDef};
+#[cfg(unix)]
 use slime_vm::ffi::FfiFidelity;
 use slime_vm::{Value, Vm, VmError};
 
@@ -20,6 +23,7 @@ fn sp() -> Span {
     Span::new(0, 0, 1)
 }
 
+#[cfg(unix)]
 fn ieee_crc32(bytes: &[u8]) -> u64 {
     let mut crc: u32 = 0xffff_ffff;
     for &b in bytes {

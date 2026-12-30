@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[path = "support/mod.rs"]
+mod support;
 
 fn slime_bin() -> &'static str {
     env!("CARGO_BIN_EXE_slime")
@@ -161,7 +163,8 @@ impl<T> Vec<T> { pub fn sneaky(self) {} }
 pub fn main() {}
 "#);
         let (ok, text) = run_check(&fake);
-        assert!(!ok && text.contains("E0316") && text.contains("src/main.slime"), "{text}");
+        let normalized = text.replace('\\', "/");
+        assert!(!ok && normalized.contains("E0316") && normalized.contains("src/main.slime"), "{text}");
     }
     let _ = fs::remove_dir_all(&root);
 }
@@ -413,13 +416,14 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
         String::from_utf8_lossy(&build.stdout),
         String::from_utf8_lossy(&build.stderr)
     );
-    let bin = out_dir.join("pattern_server");
-    let mut child = Command::new(&bin)
+    let bin = out_dir.join(format!("pattern_server{}", std::env::consts::EXE_SUFFIX));
+    let mut srv_cmd = Command::new(&bin);
+    srv_cmd
         .env("SLIME_GRANT_NET", format!("listen:127.0.0.1:{port}"))
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn pattern server");
+        .stderr(Stdio::piped());
+    support::isolate_process_group(&mut srv_cmd);
+    let mut child = srv_cmd.spawn().expect("spawn pattern server");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -453,9 +457,7 @@ pub fn main() -> i32 uses {{ Net, Http, Clock, Process }} {{
         assert_eq!(chunk, b"ABCD", "body diverged at block {idx}");
     }
 
-    let _ = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status();
+    support::request_graceful_shutdown(&child);
     let status = child.wait().expect("wait server");
     assert!(status.success(), "server exited abnormally: {status:?}");
     let _ = fs::remove_dir_all(&root);

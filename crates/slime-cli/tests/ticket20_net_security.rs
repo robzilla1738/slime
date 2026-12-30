@@ -41,7 +41,7 @@ fn build_native(pkg: &Path, name: &str, out_dir: &Path) -> PathBuf {
         .output()
         .expect("build native");
     assert!(out.status.success(), "build {name} failed: {out:?}");
-    let bin = out_dir.join(name);
+    let bin = out_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     assert!(bin.is_file(), "expected binary at {}", bin.display());
     bin
 }
@@ -76,6 +76,8 @@ fn default_deny_and_single_host_grant_parity_across_all_three_backends() {
         while !stop_srv.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(30) {
             match listener.accept() {
                 Ok((mut st, _)) => {
+                    // Windows accepted sockets can inherit the listener's nonblocking mode.
+                    let _ = st.set_nonblocking(false);
                     let _ = st.set_read_timeout(Some(Duration::from_millis(100)));
                     let mut buf = [0u8; 32];
                     let mut total = 0usize;
@@ -215,6 +217,7 @@ pub fn main() -> i32 uses {{ Net, Clock, Console }} {{
         while !gstop_t.load(Ordering::Relaxed) {
             match guard_srv.accept() {
                 Ok((mut st, _)) => {
+                    let _ = st.set_nonblocking(false);
                     let _ = st.set_read_timeout(Some(Duration::from_millis(100)));
                     let mut buf = [0u8; 32];
                     if let Ok(n) = st.read(&mut buf) {
@@ -621,9 +624,9 @@ fn gen_cert(dir: &Path, name: &str, ca_crt: &Path, ca_key: &Path, san: &str, exp
                  serial = $dir/serial\nprivate_key = {}\ncertificate = {}\n\
                  default_md = sha256\npolicy = loose\n\
                  [loose]\ncommonName = supplied\n",
-                ca_dir.display(),
-                ca_key.display(),
-                ca_crt.display()
+                ca_dir.display().to_string().replace('\\', "/"),
+                ca_key.display().to_string().replace('\\', "/"),
+                ca_crt.display().to_string().replace('\\', "/")
             ),
         )
         .expect("write test fixture");
@@ -774,11 +777,13 @@ fn smallest_binary_size_stays_within_limit() {
         .output()
         .expect("build min");
     assert!(out.status.success(), "{out:?}");
-    let bin = dir.join("out").join("min");
+    let bin = dir.join("out").join(format!("min{}", std::env::consts::EXE_SUFFIX));
     let size = fs::metadata(&bin).expect("read binary metadata").len();
     #[cfg(target_os = "linux")]
     assert!(size <= 14_568, "smallest Linux ELF binary grew to {size} bytes (> 14568 clang-23 baseline; clang-18 checked <= 14520)");
     #[cfg(target_os = "macos")]
     assert!(size <= 33_528, "smallest macOS Mach-O binary grew to {size} bytes (> 33528)");
+    #[cfg(target_os = "windows")]
+    assert!(size <= 1_000_000, "smallest Windows PE binary grew to {size} bytes (> 1000000)");
     let _ = fs::remove_dir_all(&dir);
 }

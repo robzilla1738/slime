@@ -43,6 +43,28 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn file_url(path: &Path) -> String {
+    let canonical = path.canonicalize().expect("canonical path");
+    let text = canonical.to_string_lossy();
+    #[cfg(windows)]
+    let path = {
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text).replace('\\', "/");
+        if text.starts_with('/') { text } else { format!("/{text}") }
+    };
+    #[cfg(not(windows))]
+    let path = text.into_owned();
+    let mut url = String::from("file://");
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
+            url.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(url, "%{byte:02X}");
+        }
+    }
+    url
+}
+
 fn resolve_span(sources: &SourceMap, span: Span) -> (String, u32, u32, String) {
     if span.is_synthetic() {
         return (String::new(), 0, 0, String::new());
@@ -193,10 +215,11 @@ fn run_native_trap(bin: &Path, sidecar: &Path, arg: &str) -> String {
 
 fn run_wasm_trap(wasm_path: &Path, sidecar_path: &Path, fn_name: &str) -> String {
     let host_mjs = repo_root().join("runtime/slime-rt-web/slime_host.mjs");
+    let host_url = file_url(&host_mjs);
     let script = format!(
         r#"
 import {{ readFileSync }} from "node:fs";
-import {{ loadSlimeWasm }} from {host:?};
+import {{ loadSlimeWasm }} from {host_url:?};
 const bytes = readFileSync({wasm:?});
 const traps = JSON.parse(readFileSync({sidecar:?}, "utf8"));
 const host = await loadSlimeWasm(bytes, {{ traps }});
@@ -208,7 +231,7 @@ try {{
   process.exit(0);
 }}
 "#,
-        host = host_mjs.to_string_lossy(),
+        host_url = host_url,
         wasm = wasm_path.to_string_lossy(),
         sidecar = sidecar_path.to_string_lossy(),
         fn_name = fn_name,
