@@ -10,7 +10,16 @@
   - `afd11635` — define `ST_FIBER_NOINLINE` outside sanitizer `#if` block and add Linux `_GNU_SOURCE` / `_DARWIN_C_SOURCE` guards in `c03_growing_stack.c`
   - `354f4769` — replace `.unwrap()`/`.unwrap_err()` in `crates/slime-mir/src/limits/budget.rs` unit tests for `clippy::unwrap_used`
   - `d0d217f9` — fix `buffer.rs` `phi` predecessor `%allocate -> %new_go` after checked multiplication (caught by `ci_perf_guard.py` on `apps/dispatch/server/dispatch.slime`) and replace remaining test `.unwrap()`/`.unwrap_err()` calls
-- **Merged integration commits:** `f2e20845`, `376ced7f`, `ff6491cc`, `7fab8ce6` (latest merge `8a2dad10e7aaffe718d23c1afdb6bcc9d026acae`, zero file overlap with `ff6491cc..7fab8ce6`)
+- **Remaining merge & Round 2 commits:**
+  - `374951b9` — Round 2 fixes for all 9 Round 1 blind-review defects (`#1011`) and `lower.rs` `stk_fail` depth restore; adds `runtime/slime-rt-tasks/tests/c03_fiber_tls_frames.c`
+  - `d8070198` — merge `origin/v0.1.0/integration` (`dc8d4327`, PR #126 LLVM P0 struct-array + Z01 closure)
+  - `f144a7c0` — raise LLVM stack-guard threshold to `8 KiB` (`LLVM_STACK_FRAME_TRACK_THRESHOLD_BYTES = 8192`) and fix Round 2 test typos
+  - `a25b728a` — merge `origin/v0.1.0/integration` (`9e00c010`: PR #137, PR #139, PR #143, PR #141), reconciling authorized ratchets
+  - `d37fd443` — fix `c03_fiber_tls_frames.c` (`pool` worker count `0`, `slime_chan_try_send == 1`), isolate Cranelift budget sessions in `c03_limits_parity.rs`, and keep `charged_bytes` on shadow invalidation error in `columns.rs` (`rt_columns_reserve`, `rt_columns_push`)
+  - `b05f6a54` — tighten `FULL_RUNTIME_RATCHET_LINES` / `TRUSTED_C_FULL_RUNTIME_RATCHET_LINES` to exact measured count `47,140` (zero loose slack below authorized `47,199`)
+  - `638205c0` — merge `origin/v0.1.0/integration` (`2dd10f38`: PR #142 `s05-closure` + PR #145 `compiler-size-p2`; clean auto-merge adding `pub mod runtime_embeds;` in `crates/slime-llvm/src/lib.rs`)
+- **Merged Round 1 integration commits:** `f2e20845`, `376ced7f`, `ff6491cc`, `7fab8ce6` (Round 1 tip `01b813ec`)
+- **Authorized ratchets (`#1014`):** core `runtime/slime-rt-c/` `4,126 -> 4,151` (`+25`L genuine TLS fiber-swap isolation); full runtime C `47,120 -> 47,140` (PR #137 actual `47,061` + C03 `+79`L; exact ceiling `47,140`, `59`L under authorized `47,199`).
 - **Applicable scorecard rows:** `A01`, `A03`, `A22` (stricter inherited limits preserved)
 
 ## Environments
@@ -163,11 +172,75 @@ Note on shared-host VM jitter: an earlier single-run `ci_perf_guard.py` (`bx_mks
 - `s04_scale_suite` (`-O2`, ASan+UBSan, TSan), `test_slime_rt`, `test_l11_memory`: **PASS**.
 - `slime-mir --lib limits`: **3/3 PASS**; `slime-llvm --test c03_limits_proof_first`: **5/5 PASS**.
 
+## Round 2 Fixes (Addressing All 9 `#1011` Review Defects)
+
+1. **LLVM acyclic big-frame DAGs (`crates/slime-llvm/src/limits/mod.rs`):** removed `plan.needs_check(f.id)` gating in `needs_stack_guard` and set `LLVM_STACK_FRAME_TRACK_THRESHOLD_BYTES = 8192` (`512 * 8191 B = 4 MiB < 6 MiB = DEFAULT_MAX_STACK_BYTES`), keeping Cranelift's `1024 B` threshold intact for `2 MiB` macOS worker threads.
+2. **LLVM `task_failure.rs` (`crates/slime-llvm/src/calls/task_failure.rs`):** `worker_return_zero` now calls `crate::limits::emit_return_restore(out, trap_mode, saved_depth.as_deref(), tracked_stack_bytes)`.
+3. **Cranelift `insert`/`push` charging (`crates/slime-cranelift/src/iter/{table,columns}.rs`):** charged actual growth bytes in `rt_table_insert` (both `Buffer` and `TableInstance`) and `rt_columns_push` (`rt_table_try_insert` and `rt_columns_try_push` never allocate or grow).
+4. **Cranelift rollback & drop release (`runtime.rs`, `patterns/rt.rs`, `iter/{buffer,table,columns}.rs`):** added `charged_bytes: u64` on `Buffer` (`0` in `share_for_scope`), `HostTable`, `HostColumns`, and `heap_charged` on `JitHostState`; released on every failure path and on drop (`release_collections` and `rt_drop_heap_ptr`); transferred `charged_bytes` across `rt_columns_into_table` / `rt_table_into_columns`; fixed `columns.rs` (`rt_columns_reserve`, `rt_columns_push`) so `did_alloc` does not depend on `can_st == 0` after growth already occurred.
+5. **Cranelift exact growth charging (`iter/{columns,table}.rs`):** `rt_columns_reserve` charges doubled capacity (`cap.checked_mul(2).max(needed)`) using exact `col_tys` byte sums; `Buffer` reserve/push also charges doubled capacity.
+6. **VM snapshot restore & failed constructors (`crates/slime-vm/src/{vm,snapshot,iter/rvalues}.rs`, `crates/slime-mir/src/limits/budget.rs`):** added `MemoryBudget::restore(limit_bytes, used_bytes)` called from `Vm::restore_exec_snapshot` (without altering `SLMSNP01` layout) and `Vm::release_memory`; `TableNew`/`ColumnsNew` roll back on `try_new` failure and only bump `alloc_count` on success.
+7. **Explicit `set_stack_size` (`01_platform_threads_types.inc`, `04_pool_scope_api.inc`, `02_fibers.inc`):** added `bool fiber_stack_explicit` on `slime_task_pool_t`, set in `slime_task_pool_set_stack_size`, so explicit `262144 B` stays fixed instead of growing to `8 MiB`.
+8. **Cross-fiber TLS `g_frame_*` isolation (`01_trap_table_parser.inc`, `02_fibers.inc`, `03_scheduler_workgroups.inc`):** added `SlimeFrameSave` and `slime_rt_swap_frame_tls(void **save_to, void **load_from)` in `slime_rt.c` (guarded `#ifndef SLIME_FREESTANDING`), weak default no-op in `02_fibers.inc`, called around `st_fiber_swap` / `SwitchToFiber`, freed in `st_fiber_free`.
+9. **Cached fiber shrink & stale scope tokens (`02_fibers.inc`, `crates/slime-mir/src/limits/budget.rs`):** added `size_t stack_initial` on `st_fiber_t` so `st_fiber_release` shrinks POSIX non-sanitizer stacks back via `mprotect(PROT_NONE)` + `madvise(MADV_DONTNEED)`; switched `MemoryScopeToken` to monotonic `u64` IDs (`scopes: Vec<(u64, u64)>`) so double/stale `leave_scope` is a safe no-op.
+10. **Bonus `lower.rs` fix (`crates/slime-cranelift/src/lower.rs`):** `stk_fail` restores `CTX_CALL_DEPTH_OFF` to `saved_depth` before returning `oom_code`.
+
+## Round 2 Verification (`boat.dev` Linux x86-64, all sandboxes auto-deleted)
+
+```bash
+python3 -B runtime/tools/amalgamate.py --check
+python3 -B runtime/contracts/check_contracts.py --trusted-only
+clang -std=c11 -O2 -Wall -Wextra -Werror -pedantic -pthread -Iruntime/slime-rt-c -Iruntime/slime-rt-tasks runtime/slime-rt-c/slime_rt.c runtime/slime-rt-tasks/slime_tasks.c runtime/slime-rt-tasks/tests/c03_fiber_tls_frames.c -lm -o /tmp/ftls_o2 && /tmp/ftls_o2
+clang -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -pedantic -pthread -Iruntime/slime-rt-c -Iruntime/slime-rt-tasks runtime/slime-rt-c/slime_rt.c runtime/slime-rt-tasks/slime_tasks.c runtime/slime-rt-tasks/tests/c03_fiber_tls_frames.c -lm -o /tmp/ftls_asan && ASAN_OPTIONS=detect_leaks=1 /tmp/ftls_asan
+clang -std=c11 -O1 -g -fsanitize=thread -fno-omit-frame-pointer -Wall -Wextra -Werror -pedantic -pthread -Iruntime/slime-rt-c -Iruntime/slime-rt-tasks runtime/slime-rt-c/slime_rt.c runtime/slime-rt-tasks/slime_tasks.c runtime/slime-rt-tasks/tests/c03_fiber_tls_frames.c -lm -o /tmp/ftls_tsan && /tmp/ftls_tsan
+cargo test --locked -p slime-mir --test c01_trusted_inventory
+cargo test --locked -p slime-mir --lib limits
+cargo test --locked -p slime-vm --lib --test w04_vm_exec_snapshot
+cargo test --locked -p slime-cranelift --test c03_limits_parity
+cargo test --locked -p slime-llvm --test c03_limits_proof_first --test c03_limits_parity --test v01_backend_check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+SLIME_BIN=/tmp/tgt_cand/release/slime SLIME_BIN_PREBUILT=1 bash tools/check_docs_codeblocks.sh
+```
+
+- **`bx_9rm5qbgt` (`dc8d4327`, auto-deleted):** `c03_growing_stack` `-O2 -Werror -pedantic` **5/5 PASS** (incl. `explicit_256k_cap_stays_fixed`, `default_7mib_grows_and_shrinks_on_release`), ASan+LSan(`detect_leaks=1`)+UBSan & TSan **PASS** (2 guard-overflow tests skipped in sanitizer builds); `c03_tls_frames` (`-O2`, ASan+LSan+UBSan, TSan) & freestanding `slime_rt.c` compile **PASS**; `s04_proof_first` **6/6 PASS**; `s04_scale_suite` (`-O2`, ASan+LSan+UBSan, TSan) **7/7 PASS**; `s04_concurrency_scorecard --max-tasks 100000 --fibers 256` **PASS** (`plateau_bytes=256`, `rss_delta_mib=0.00`); `slime-cli --test struct_array_parity` **1/1 PASS** (`3.54s`).
+- **`bx_p5jyzkw6` (`f144a7c0`, auto-deleted):** `slime-llvm::l11_alloc_and_zst` **6/6 PASS** (`0.40s`); live **Node 24 Wasm32** big-frame probe (`400 x 32 KiB`, `slime build --target wasm`): `387 B` module, `WASM_TRAP=unreachable`.
+- **`bx_65h22yv8` (`b05f6a54`, `large`, auto-deleted):**
+  - `amalgamate.py --check`: `runtime amalgamations fresh: 10 files` (re-verified post-merge on `638205c0`).
+  - `check_contracts.py --trusted-only`: `trusted contracts OK: slime-rt-c (4151 / 8000 lines), inventory & witnesses verified, generated wrappers fresh` (full `47,140 / 47,140`; re-verified post-merge on `638205c0`).
+  - `c03_fiber_tls_frames`: **PASS** under `-O2 -Wall -Wextra -Werror -pedantic`, ASan+LSan(`detect_leaks=1`)+UBSan, and TSan.
+  - `slime-mir --test c01_trusted_inventory`: **5/5 PASS** (`0.02s`); `slime-mir --lib limits`: **3/3 PASS** (`0.00s`).
+  - `slime-vm --lib`: **7/7 PASS** (`0.00s`); `slime-vm --test w04_vm_exec_snapshot`: **3/3 PASS** (`0.02s`).
+  - `slime-cranelift --test c03_limits_parity`: **5/5 PASS** (`0.15s`).
+  - `slime-llvm --test c03_limits_proof_first`: **5/5 PASS** (`0.96s`); `c03_limits_parity`: **5/5 PASS** (`0.21s`, incl. `acyclic_dag_10x1mib_traps_oom_not_sigsegv_at_o0`, `task_worker_failure_trap_code_avoids_frame_restore_symbol`); `v01_backend_check`: **2/2 PASS** (`0.00s`).
+  - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **0 warnings**.
+  - `check_docs_codeblocks.sh`: **95/95 OK** (`check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0`).
+
+### Round 2 Paired Equal-Length Size & Perf Guard (`9e00c010` vs `b05f6a54`, `bx_bhzewqxk`, auto-deleted)
+
+Equal-length paths `/tmp/slime_base` and `/tmp/slime_cand` (15 chars each), separate release `CARGO_TARGET_DIR`s, no `SLIME_PERF_OVERRIDE`, `tools/ci_perf_baseline.json` untouched.
+
+| Metric | Base (`9e00c010`) | Candidate (`b05f6a54`) | Delta |
+| --- | ---: | ---: | ---: |
+| `compiler_bytes` | `44,199,408` | `44,253,984` | `+54,576 B` (`+0.123%`) |
+| `hello.binary_bytes` | `4,816` | `4,816` | `+0 B` (`+0.000%`) |
+| `hello.cache_bytes` | `0` | `0` | `+0 B` |
+| `dispatch.binary_bytes` | `123,024` | `123,232` | `+208 B` (`+0.169%`) |
+| `dispatch.cache_bytes` | `35,737` | `35,960` | `+223 B` (`+0.624%`) |
+| `shop.binary_bytes` | `154,016` | `154,224` | `+208 B` (`+0.135%`) |
+| `shop.cache_bytes` | `50,230` | `50,417` | `+187 B` (`+0.372%`; `unit0 object_bytes 14,120 -> 14,552`, `unit1..6` exact `+0 B`) |
+| `order_service.binary_bytes` | `331,216` | `334,488` | `+3,272 B` (`+0.988%`) |
+| `order_service.cache_bytes` | `198,292` | `199,568` | `+1,276 B` (`+0.644%`) |
+
+- `ci_perf_guard.py --max-growth-pct 2.0`: `hello` (`check_ms 2.64 -> 2.11`, `release_build_ms 137.23 -> 140.33`), `shop` (`check_ms 24.95 -> 27.27`, `release_build_ms 1632.04 -> 1635.38`, `+0.20%`), and `order_service` (`check_ms 48.29 -> 61.22`, `release_build_ms 4755.81 -> 4832.26`, `+1.61%`) all passed `<= 2.0%`; single-run `dispatch.release_build_ms` jittered (`1544.86 -> 1674.64`, `+8.4%`; `check_ms 23.59 -> 21.77`, `-7.7%`).
+- **10-pair alternating `dispatch` rerun (`bx_bhzewqxk`):** `release_build_ms` **med `1611.6 -> 1559.6` (`-3.22%`)**, **p25 `1464.0 -> 1487.5` (`+1.60%`)**, min `1434.2 -> 1471.5` (`+2.60%`), **`cand <= base 6/10`** (confirming the single-run `+8.4%` and earlier 6-pair `+10.06%` were shared-VM jitter; `obj_diffs` in that custom script compared basenames after `rglob`, while `ci_perf_guard.py` showed the exact `shop` `unit0` `+432 B` slot).
+- Note on merge `638205c0` (`2dd10f38`): PR #142 (`s05-closure`) and PR #145 (`compiler-size-p2`, `-1.30 MB` compiler size) landed after `bx_65h22yv8`/`bx_bhzewqxk` started; auto-merge touched only `pub mod runtime_embeds;` in `crates/slime-llvm/src/lib.rs` (zero C03 file conflicts). `amalgamate.py --check` and `check_contracts.py --trusted-only` passed on `638205c0`.
+
 ## Remaining Risks & Honest Disclosures
 
-- **Green fibers vs OS-thread-local `g_frame_depth`:** `g_frame_depth` in `slime-rt-c` is `_Thread_local` per OS thread. Saving/restoring it across cooperative `st_fiber_swap` yields in `slime-rt-tasks` was intentionally omitted to avoid coupling standalone `slime_tasks.c` to `slime_rt.c`.
-- **Wasm32 runtime execution:** `TrapMode::TrapCode` depth-check IR emission (`@__slime_depth`, `icmp ult i32`) and checked buffer multiplication are verified in `slime-llvm::c03_limits_proof_first`; live Node/Wasmtime execution of deep recursion in Wasm32 was not run in C03.
+- **Resolved in Round 2:** `slime_rt` `g_frame_*` TLS is now saved/restored across cooperative `st_fiber_swap` yields via `slime_rt_swap_frame_tls`; live **Node 24 Wasm32** big-frame trap (`WASM_TRAP=unreachable`, `387 B`) executed and passed.
+- **Module-local `TrapCode` counters:** `@__slime_depth` and `@__slime_stack_bytes` remain OS-thread-local (not fiber-swapped).
+- **`VmExecSnapshot` `scope_depth`:** `restore_exec_snapshot` restores `limit_bytes` and `used_bytes` without changing the `SLMSNP01` binary snapshot format; nested `scope_depth` resets to `0` on restore.
 - **Cold fiber count:** `s04_concurrency_scorecard` ran `--max-tasks 100000 --fibers 256` on Linux (not `100,000` cold fibers under C03's `8 MiB` virtual growing-stack reservations).
-- **Platform coverage & macOS rerun:** Windows x86-64 and Linux ARM64 were not run in C03. Final post-fix macOS ARM64 reruns of `crates/slime-vm/src/lib.rs`, `slime-cranelift::c03_limits_parity`, `slime-llvm::c03_limits_parity`, `buffer.rs` phi fix, and final `02_fibers.inc` were paused under the active local macOS memory throttle (`boat.dev` Linux x86-64 verified all of them).
-- **Quiet-host timing:** `shop.release_build_ms` median showed `+2.99%` on shared-VM 8-pair runs (`p25 -0.72%`, `min +1.99%`, exact `+0 B` `object_bytes`); a quiet dedicated-host run can confirm `<= 2.0%`.
+- **Platform coverage & macOS rerun:** Windows x86-64 and Linux ARM64 were not run in C03. Final post-fix macOS ARM64 reruns remain paused under `#840` (`boat.dev` Linux x86-64 verified all Round 2 fixes).
+- **Shared-VM timing:** `order_service.check_ms` single-run in `bx_bhzewqxk` was `48.29 -> 61.22` (not re-paired in Round 2; `slime check` invokes zero C03 code), and `dispatch.release_build_ms` single-run jittered `+8.4%` (`-3.22%` median on 10 alternating pairs). A quiet dedicated-host run can confirm all timings `<= 2.0%`.
 - **Campaign scorecard rows:** Full `A01`, `A03`, and `A22` campaign-level scale rows outside C03's test suite remain open.
