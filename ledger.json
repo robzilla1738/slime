@@ -341,7 +341,7 @@
    "returned": "8 verified defects from blind adversarial tests (see board): (1) standalone inline mod with pub fn drops private fn main from MIR entry_points / native IR (Undefined symbol ___slime_user_main); (2) silent semantic corruption on lone '{' inside quotes inside '{}' ('brace={if true {\"{\" + \"}\"} else {\"x\"}}' parses clean and prints 'brace= + '); (3) format_source_with_edition silently abandons formatting when comment meets quoted interp because restore_comments calls lex() hardcoded to Edition::V04; (4) nested_block_errdefer silently drops inner errdefer on error tail (bodies.rs:1246); (5) errdefer accepted in non-Result closure inside test block (closures/mod.rs missing in_test save/clear); (6) standalone inline mod drops pub use re-exports (everyday/mod.rs:607); (7) format string placeholder span drifts after escapes/UTF-8 ('\u03b1\u03b2 \\\"\\n {unknown_var}' slices ' {unknown_v'); (8) defer/return inside for mut runs before emit_loop_writeback (1|1 instead of 99|99). Also raw string inside '{}' and 'defer x = 3' fail to parse; merge latest origin/v0.1.0/integration (438dbda7).",
    "since": "2026-12-30T07:05:46Z",
    "submitted": "2026-12-30T07:17:32Z",
-   "until": "2026-12-30T19:23:01Z",
+   "until": "2026-12-30T19:24:39Z",
    "writes": [
     "crates/slime-check/examples/conformance_receivers.rs",
     "crates/slime-check/src/checker.rs",
@@ -385,6 +385,7 @@
     "crates/slime-lower/tests/d02_everyday_syntax.rs",
     "crates/slime-syntax/src/ast.rs",
     "crates/slime-syntax/src/format/expr.rs",
+    "crates/slime-syntax/src/format/mod.rs",
     "crates/slime-syntax/src/forms/everyday",
     "crates/slime-syntax/src/forms/expression/format_string.rs",
     "crates/slime-syntax/src/forms/mod.rs",
