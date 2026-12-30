@@ -193,8 +193,8 @@ struct ImplIndex {
     methods: Vec<(usize, String)>,
 }
 
-/// Computes reachable items and newly discovered method calls without cloning AST nodes.
-pub(crate) fn std_reachable_methods(items: &[Item], filter: StdItemFilter<'_>) -> BTreeSet<String> {
+/// Computes newly discovered method calls reachable under `filter` without cloning AST nodes.
+pub fn std_reachable_methods(items: &[Item], filter: StdItemFilter<'_>) -> BTreeSet<String> {
     compute_reachability(items, filter).discovered_methods
 }
 

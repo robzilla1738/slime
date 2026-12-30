@@ -32,9 +32,11 @@ pub use lower::{
     lower_std_module_for_target, relower_module, PointerWidth, RelowerFallback, RelowerSummary,
 };
 
+pub use method_names::collect_method_names_in_item;
 pub use scopes::ModuleScopes;
 pub use slime_syntax::Edition;
 pub use std_imports::{
     attach_std_source_editions, check_unresolved_imports, prune_std_items, register_std_sources,
-    required_std_helpers, resolve_std_module, resolve_std_module_with_sources, StdItemFilter,
+    required_std_helpers, resolve_std_module, resolve_std_module_with_sources, std_reachable_methods,
+    StdItemFilter,
 };

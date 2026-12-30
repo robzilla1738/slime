@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 use slime_syntax::ast::*;
 
-pub(crate) fn collect_method_names_in_item(item: &Item, out: &mut BTreeSet<String>) {
+/// Syntactically collects method-call names inside `item` for `std` pruning.
+pub fn collect_method_names_in_item(item: &Item, out: &mut BTreeSet<String>) {
     match &item.kind {
         ItemKind::Mod(m) => {
             if let Some(items) = &m.body {
