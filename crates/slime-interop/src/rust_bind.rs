@@ -74,6 +74,8 @@ pub struct RustBindOptions {
     pub max_queue: usize,
     /// Include `unsafe fn` items (still wrapped inside audited `catch_unwind` shims).
     pub allow_unsafe: bool,
+    /// Optional Cargo package name (e.g. hyphenated `foo-bar`) when different from Rust crate ident.
+    pub cargo_package_name: Option<String>,
 }
 
 impl Default for RustBindOptions {
@@ -84,6 +86,7 @@ impl Default for RustBindOptions {
             max_workers: 4,
             max_queue: 64,
             allow_unsafe: false,
+            cargo_package_name: None,
         }
     }
 }
@@ -385,8 +388,8 @@ pub fn bind_rust_crate_from_json(
         emitted_shims: Vec::new(),
         audit_symbols: Vec::new(),
         report: RustBindReport {
-            crate_name,
-            crate_version,
+            crate_name: crate_name.clone(),
+            crate_version: crate_version.clone(),
             format_version,
             wrapped_functions: 0,
             wrapped_methods: 0,
@@ -403,19 +406,18 @@ pub fn bind_rust_crate_from_json(
         visited_items: BTreeSet::new(),
     };
 
-    // Pass 1: discover top-level public types (following `pub use` re-exports).
-    let mut top_items = Vec::new();
-    collect_module_items(index, root_item, &mut BTreeSet::new(), &mut top_items);
-    for id in &top_items {
+    // Pass 1: discover top-level & submodule public types (preferring shortest `pub use` path).
+    let top_items = collect_module_items(index, root_item);
+    for (id, _mod_path) in &top_items {
         if let Some(item) = index.get(id) {
             ctx.classify_type_item(item);
         }
     }
 
     // Pass 2: emit structs, enums, traits, methods, free functions.
-    for id in &top_items {
+    for (id, mod_path) in &top_items {
         if let Some(item) = index.get(id) {
-            ctx.process_item(id, item);
+            ctx.process_item(id, item, mod_path);
         }
     }
 
@@ -482,6 +484,16 @@ pub fn bind_rust_crate_from_json(
         );
     }
 
+    let cargo_pkg = infer_cargo_package_name(options, root_item, &crate_name, &crate_version);
+    let rust_dep_ident = sanitize_ident(&ctx.report.crate_name);
+    let dep_line = if cargo_pkg.replace('-', "_") == rust_dep_ident {
+        format!("{cargo_pkg} = \"={}\"", ctx.report.crate_version)
+    } else {
+        format!(
+            "{rust_dep_ident} = {{ package = \"{cargo_pkg}\", version = \"={}\" }}",
+            ctx.report.crate_version
+        )
+    };
     let shim_cargo_toml = format!(
         "[package]\n\
          name = \"{shim_lib}\"\n\
@@ -494,13 +506,13 @@ pub fn bind_rust_crate_from_json(
          path = \"src/lib.rs\"\n\
          \n\
          [dependencies]\n\
-         {} = \"={}\"\n\
+         {dep_line}\n\
          \n\
          [package.metadata.slime_bridge]\n\
          abi_version = {SLIME_ABI_VERSION}\n\
          max_workers = {}\n\
          max_queue = {}\n",
-        ctx.report.crate_name, ctx.report.crate_version, options.max_workers, options.max_queue
+        options.max_workers, options.max_queue
     );
 
     let prefix = sanitize_ident(&ctx.report.crate_name);
@@ -721,50 +733,137 @@ struct BindCtx<'a> {
     visited_items: BTreeSet<String>,
 }
 
+fn infer_cargo_package_name(
+    options: &RustBindOptions,
+    root_item: &Json,
+    crate_name: &str,
+    crate_version: &str,
+) -> String {
+    if let Some(pkg) = options
+        .cargo_package_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return pkg.to_owned();
+    }
+    if let Some(filename) = root_item
+        .get("span")
+        .and_then(|s| s.get("filename"))
+        .and_then(Json::as_str)
+    {
+        let normalized = filename.replace('\\', "/");
+        let parts: Vec<&str> = normalized.split('/').collect();
+        let ver_suffix = format!("-{crate_version}");
+        let crate_norm = crate_name.replace('-', "_");
+        for seg in parts.iter().rev().skip(1) {
+            let candidate = seg.strip_suffix(&ver_suffix).unwrap_or(seg);
+            if candidate != crate_name && candidate.replace('-', "_") == crate_norm {
+                return candidate.to_owned();
+            }
+        }
+    }
+    crate_name.to_owned()
+}
+
+/// Collects public items across the crate root, `pub use` re-exports, and `pub mod` submodules.
+/// Traverses in BFS order over module depth so a root `pub use` re-export takes precedence over
+/// the item's deeper defining submodule path.
 fn collect_module_items(
     index: &HashMap<String, Json>,
-    item: &Json,
-    seen: &mut BTreeSet<String>,
-    out: &mut Vec<String>,
-) {
-    let Some(items) = item
-        .get("inner")
-        .and_then(|i| i.get("module"))
-        .and_then(|m| m.get("items"))
-        .and_then(Json::as_array)
-    else {
-        return;
-    };
-    for id_val in items {
-        let Some(id) = id_val.as_id() else { continue };
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        let Some(child) = index.get(&id) else {
+    root: &Json,
+) -> Vec<(String, Vec<String>)> {
+    let mut queue = std::collections::VecDeque::new();
+    let mut visited_mods = BTreeSet::new();
+    let mut seen_items = BTreeSet::new();
+    let mut out = Vec::new();
+    queue.push_back((root, Vec::<String>::new()));
+    while let Some((mod_item, mod_path)) = queue.pop_front() {
+        let Some(items) = mod_item
+            .get("inner")
+            .and_then(|i| i.get("module"))
+            .and_then(|m| m.get("items"))
+            .and_then(Json::as_array)
+        else {
             continue;
         };
-        if !is_public(child) {
-            continue;
-        }
-        if let Some(use_obj) = child.get("inner").and_then(|i| i.get("use")) {
-            let is_glob = use_obj.get("is_glob").and_then(Json::as_bool).unwrap_or(false);
-            if let Some(target_id) = use_obj.get("id").and_then(Json::as_id) {
-                if let Some(target) = index.get(&target_id) {
-                    if is_glob || target.get("inner").and_then(|i| i.get("module")).is_some() {
-                        collect_module_items(index, target, seen, out);
-                    } else if seen.insert(target_id.clone()) {
-                        out.push(target_id);
+        // Pass A: direct items and `pub use` re-exports at this depth take priority over child modules.
+        for id_val in items {
+            let Some(id) = id_val.as_id() else { continue };
+            let Some(child) = index.get(&id) else { continue };
+            if !is_public(child) {
+                continue;
+            }
+            if let Some(use_obj) = child.get("inner").and_then(|i| i.get("use")) {
+                let is_glob = use_obj.get("is_glob").and_then(Json::as_bool).unwrap_or(false);
+                if let Some(target_id) = use_obj.get("id").and_then(Json::as_id) {
+                    if let Some(target) = index.get(&target_id) {
+                        if is_glob || target.get("inner").and_then(|i| i.get("module")).is_some() {
+                            if visited_mods.insert(target_id) {
+                                queue.push_front((target, mod_path.clone()));
+                            }
+                        } else if seen_items.insert(target_id.clone()) {
+                            out.push((target_id, mod_path.clone()));
+                        }
                     }
                 }
+                continue;
             }
-            continue;
+            if child.get("inner").and_then(|i| i.get("module")).is_none()
+                && seen_items.insert(id.clone())
+            {
+                out.push((id, mod_path.clone()));
+            }
         }
-        if child.get("inner").and_then(|i| i.get("module")).is_some() {
-            collect_module_items(index, child, seen, out);
-            continue;
+        // Pass B: recurse into `pub mod` submodules with extended module path.
+        for id_val in items {
+            let Some(id) = id_val.as_id() else { continue };
+            let Some(child) = index.get(&id) else { continue };
+            if !is_public(child) {
+                continue;
+            }
+            if child.get("inner").and_then(|i| i.get("use")).is_some() {
+                continue;
+            }
+            if child.get("inner").and_then(|i| i.get("module")).is_some()
+                && visited_mods.insert(id)
+            {
+                let mut sub_path = mod_path.clone();
+                if let Some(sub_name) = child.get("name").and_then(Json::as_str) {
+                    sub_path.push(sub_name.to_owned());
+                }
+                queue.push_back((child, sub_path));
+            }
         }
-        out.push(id);
     }
+    out
+}
+
+fn rust_item_path(prefix: &str, mod_path: &[String], owner: Option<&str>, name: &str) -> String {
+    let mut parts = Vec::with_capacity(mod_path.len() + 3);
+    parts.push(prefix);
+    for seg in mod_path {
+        parts.push(seg.as_str());
+    }
+    if let Some(o) = owner {
+        parts.push(o);
+    }
+    parts.push(name);
+    parts.join("::")
+}
+
+fn sym_with_mod(prefix: &str, mod_path: &[String], owner: Option<&str>, name: &str) -> String {
+    let mut parts = Vec::with_capacity(mod_path.len() + 4);
+    parts.push("slime".to_owned());
+    parts.push(prefix.to_owned());
+    for seg in mod_path {
+        parts.push(sanitize_ident(seg).to_ascii_lowercase());
+    }
+    if let Some(o) = owner {
+        parts.push(sanitize_ident(o).to_ascii_lowercase());
+    }
+    parts.push(sanitize_ident(name).to_ascii_lowercase());
+    parts.join("_")
 }
 
 fn is_public(item: &Json) -> bool {
@@ -797,7 +896,7 @@ impl BindCtx<'_> {
             return;
         };
         if let Some(s) = inner.get("struct") {
-            if has_generic_type_params(s.get("generics")) {
+            if has_any_non_synthetic_generic_params(s.get("generics")) {
                 return;
             }
             if self.struct_is_copy_value(s) {
@@ -806,7 +905,7 @@ impl BindCtx<'_> {
                 self.handles.insert(name.to_owned());
             }
         } else if let Some(e) = inner.get("enum") {
-            if !has_generic_type_params(e.get("generics")) {
+            if !has_any_non_synthetic_generic_params(e.get("generics")) {
                 self.enums.insert(name.to_owned());
             }
         }
@@ -859,7 +958,7 @@ impl BindCtx<'_> {
         kind.get("unit").is_some()
     }
 
-    fn process_item(&mut self, id: &str, item: &Json) {
+    fn process_item(&mut self, id: &str, item: &Json, mod_path: &[String]) {
         if !self.visited_items.insert(id.to_owned()) {
             return;
         }
@@ -868,13 +967,13 @@ impl BindCtx<'_> {
             return;
         };
         if let Some(s) = inner.get("struct") {
-            self.process_struct(&name, s);
+            self.process_struct(&name, s, mod_path);
         } else if let Some(e) = inner.get("enum") {
-            self.process_enum(&name, e);
+            self.process_enum(&name, e, mod_path);
         } else if let Some(t) = inner.get("trait") {
             self.process_trait(&name, t);
         } else if let Some(f) = inner.get("function") {
-            self.process_function(&name, None, f);
+            self.process_function(&name, None, f, mod_path);
         } else if inner.get("proc_macro").is_some() {
             self.skip(
                 &name,
@@ -892,13 +991,22 @@ impl BindCtx<'_> {
         }
     }
 
-    fn process_struct(&mut self, name: &str, s: &Json) {
+    fn process_struct(&mut self, name: &str, s: &Json, mod_path: &[String]) {
         if has_const_generic_params(s.get("generics")) {
             self.skip(
                 name,
                 "struct",
                 R_BIND_CONST_GENERIC,
                 "struct has const generic parameters requiring explicit specialization",
+            );
+            return;
+        }
+        if has_lifetime_generic_params(s.get("generics")) {
+            self.skip(
+                name,
+                "struct",
+                R_BIND_LIFETIME_RETURN,
+                "struct has lifetime parameters that cannot cross the C ABI without explicit lifetime erasure",
             );
             return;
         }
@@ -912,23 +1020,37 @@ impl BindCtx<'_> {
             return;
         }
         let prefix = sanitize_ident(&self.crate_name);
+        let name_s = sanitize_ident(name);
         if self.value_structs.contains(name) {
-            let mut def = format!("@copy\npub struct {} {{\n", sanitize_ident(name));
-            if let Some(fields) = s
-                .get("kind")
-                .and_then(|k| k.get("plain"))
-                .and_then(|p| p.get("fields"))
-                .and_then(Json::as_array)
-            {
-                for fid in fields {
-                    if let Some(fi) = fid.as_id().and_then(|id| self.index.get(&id)) {
-                        let fname = fi.get("name").and_then(Json::as_str).unwrap_or("field");
-                        if let Some(ty) = fi
-                            .get("inner")
-                            .and_then(|i| i.get("struct_field"))
-                            .and_then(|ty| self.map_type_dry(ty))
-                        {
-                            let _ = writeln!(def, "    pub {}: {},", sanitize_ident(fname), ty.slime_name());
+            let mut def = format!("@copy\npub struct {name_s} {{\n");
+            if let Some(kind) = s.get("kind") {
+                if let Some(fields) = kind
+                    .get("plain")
+                    .and_then(|p| p.get("fields"))
+                    .and_then(Json::as_array)
+                {
+                    for fid in fields {
+                        if let Some(fi) = fid.as_id().and_then(|id| self.index.get(&id)) {
+                            let fname = fi.get("name").and_then(Json::as_str).unwrap_or("field");
+                            if let Some(ty) = fi
+                                .get("inner")
+                                .and_then(|i| i.get("struct_field"))
+                                .and_then(|ty| self.map_type_dry(ty))
+                            {
+                                let _ = writeln!(def, "    pub {}: {},", sanitize_ident(fname), ty.slime_name());
+                            }
+                        }
+                    }
+                } else if let Some(fields) = kind.get("tuple").and_then(Json::as_array) {
+                    for (idx, fid) in fields.iter().enumerate() {
+                        if let Some(fi) = fid.as_id().and_then(|id| self.index.get(&id)) {
+                            if let Some(ty) = fi
+                                .get("inner")
+                                .and_then(|i| i.get("struct_field"))
+                                .and_then(|ty| self.map_type_dry(ty))
+                            {
+                                let _ = writeln!(def, "    pub _{idx}: {},", ty.slime_name());
+                            }
                         }
                     }
                 }
@@ -937,17 +1059,21 @@ impl BindCtx<'_> {
             self.emitted_struct_defs.push(def);
             self.report.wrapped_value_structs += 1;
         } else {
-            let drop_sym = format!("slime_{prefix}_{}_drop", sanitize_ident(name).to_ascii_lowercase());
+            let drop_sym = sym_with_mod(&prefix, mod_path, Some(name), "drop");
+            let rust_ty = rust_item_path(&prefix, mod_path, None, name);
             let mut def = format!("// Opaque Rust handle `{name}` (private fields or non-Copy)\n");
             let _ = writeln!(def, "extern \"c\" fn {drop_sym}(ptr: MutPtr<u8>)");
-            let _ = writeln!(def, "@linear\npub struct {} {{ raw: MutPtr<u8> }}", sanitize_ident(name));
-            let _ = writeln!(def, "impl {} {{", sanitize_ident(name));
-            let _ = writeln!(def, "    pub fn as_ptr(self) -> Ptr<u8> {{ self.raw }}");
-            let _ = writeln!(def, "    pub fn close(take self) {{ {drop_sym}(self.raw) }}");
+            let _ = writeln!(def, "@linear\npub struct {name_s} {{ raw: MutPtr<u8> }}");
+            let _ = writeln!(def, "impl {name_s} {{");
+            let _ = writeln!(def, "    pub fn as_ptr(self) -> MutPtr<u8> {{ self.raw }}");
+            let _ = writeln!(def, "    pub fn close(take self) {{");
+            let _ = writeln!(def, "        let {name_s} {{ raw }} = self");
+            let _ = writeln!(def, "        {drop_sym}(raw)");
+            let _ = writeln!(def, "    }}");
             let _ = writeln!(def, "}}");
             self.emitted_struct_defs.push(def);
             self.emitted_shims.push(format!(
-                "#[no_mangle] pub extern \"C\" fn {drop_sym}(ptr: *mut core::ffi::c_void) {{\n    if !ptr.is_null() {{ let _ = catch_unwind(AssertUnwindSafe(|| unsafe {{ drop(Box::from_raw(ptr as *mut {prefix}::{name})); }})); }}\n}}"
+                "#[no_mangle] pub extern \"C\" fn {drop_sym}(ptr: *mut core::ffi::c_void) {{\n    if !ptr.is_null() {{ let _ = catch_unwind(AssertUnwindSafe(|| unsafe {{ drop(Box::from_raw(ptr as *mut {rust_ty})); }})); }}\n}}"
             ));
             self.audit_symbols.push(AuditSymbol {
                 name: drop_sym,
@@ -969,16 +1095,25 @@ impl BindCtx<'_> {
         }
 
         // Process inherent and Iterator impl methods attached to this struct.
-        self.process_impls(name, s.get("impls").and_then(Json::as_array));
+        self.process_impls(name, s.get("impls").and_then(Json::as_array), mod_path);
     }
 
-    fn process_enum(&mut self, name: &str, e: &Json) {
+    fn process_enum(&mut self, name: &str, e: &Json, mod_path: &[String]) {
         if has_const_generic_params(e.get("generics")) {
             self.skip(
                 name,
                 "enum",
                 R_BIND_CONST_GENERIC,
                 "enum has const generic parameters",
+            );
+            return;
+        }
+        if has_lifetime_generic_params(e.get("generics")) {
+            self.skip(
+                name,
+                "enum",
+                R_BIND_LIFETIME_RETURN,
+                "enum has lifetime parameters that cannot cross the C ABI without explicit lifetime erasure",
             );
             return;
         }
@@ -1039,7 +1174,7 @@ impl BindCtx<'_> {
         if ok {
             self.emitted_enum_defs.push(def);
             self.report.wrapped_enums += 1;
-            self.process_impls(name, e.get("impls").and_then(Json::as_array));
+            self.process_impls(name, e.get("impls").and_then(Json::as_array), mod_path);
         } else {
             self.skip(
                 name,
@@ -1118,7 +1253,7 @@ impl BindCtx<'_> {
         self.report.wrapped_traits += 1;
     }
 
-    fn process_impls(&mut self, owner: &str, impls: Option<&Vec<Json>>) {
+    fn process_impls(&mut self, owner: &str, impls: Option<&Vec<Json>>, mod_path: &[String]) {
         let Some(impls) = impls else { return };
         for iid in impls {
             let Some(id) = iid.as_id() else { continue };
@@ -1135,11 +1270,11 @@ impl BindCtx<'_> {
             if let Some(tr) = imp.get("trait").and_then(Json::as_obj) {
                 let path = tr.get("path").and_then(Json::as_str).unwrap_or("");
                 if path == "Iterator" || path.ends_with("::Iterator") {
-                    self.emit_iterator_wrapper(owner, imp);
+                    self.emit_iterator_wrapper(owner, imp, mod_path);
                 }
                 continue;
             }
-            if has_generic_type_params(imp.get("generics")) {
+            if has_any_non_synthetic_generic_params(imp.get("generics")) {
                 continue;
             }
             if let Some(items) = imp.get("items").and_then(Json::as_array) {
@@ -1153,19 +1288,19 @@ impl BindCtx<'_> {
                         continue;
                     };
                     if let Some(f) = m_item.get("inner").and_then(|i| i.get("function")) {
-                        self.process_function(mname, Some(owner), f);
+                        self.process_function(mname, Some(owner), f, mod_path);
                     }
                 }
             }
         }
     }
 
-    fn emit_iterator_wrapper(&mut self, owner: &str, imp: &Json) {
+    fn emit_iterator_wrapper(&mut self, owner: &str, imp: &Json, mod_path: &[String]) {
         let prefix = sanitize_ident(&self.crate_name);
-        let owner_s = sanitize_ident(owner);
-        let next_sym = format!("slime_{prefix}_{}_next", owner_s.to_ascii_lowercase());
-        let batch_sym = format!("slime_{prefix}_{}_next_batch", owner_s.to_ascii_lowercase());
-        let mut item_rust = None;
+        let next_sym = sym_with_mod(&prefix, mod_path, Some(owner), "next");
+        let batch_sym = sym_with_mod(&prefix, mod_path, Some(owner), "next_batch");
+        let rust_owner = rust_item_path(&prefix, mod_path, None, owner);
+        let mut scalar_item: Option<(String, String, bool)> = None;
         if let Some(items) = imp.get("items").and_then(Json::as_array) {
             for iid in items {
                 let Some(mi) = iid.as_id().and_then(|id| self.index.get(&id)) else {
@@ -1173,46 +1308,56 @@ impl BindCtx<'_> {
                 };
                 if mi.get("name").and_then(Json::as_str) == Some("Item") {
                     if let Some(ty) = mi.get("inner").and_then(|i| i.get("assoc_type")).and_then(|a| a.get("type")) {
-                        if let Some(MappedType::Scalar { rust, .. }) = self.map_type_dry(ty) {
-                            item_rust = Some(rust);
+                        if let Some(MappedType::Scalar { slime, rust }) = self.map_type_dry(ty) {
+                            let is_char = rust == "char";
+                            let c_rust = if is_char { "u32".to_owned() } else { rust };
+                            scalar_item = Some((slime, c_rust, is_char));
                         }
                     }
                 }
             }
         }
+        let Some((item_slime, ir, is_char)) = scalar_item else {
+            self.skip(
+                &format!("{owner}::next"),
+                "iterator",
+                R_BIND_EXTERN_TYPE,
+                "Iterator::Item is not a scalar ABI v1 type and requires manual element marshaling",
+            );
+            return;
+        };
+        let write_val = if is_char { "v as u32" } else { "v" };
         let mut def = format!("// Pull-based Iterator adapter for `{owner}` (next + zero-per-element-hop batch)\n");
-        let _ = writeln!(def, "extern \"c\" fn {next_sym}(it: MutPtr<u8>, out: MutPtr<u8>) -> i32");
-        let _ = writeln!(def, "extern \"c\" fn {batch_sym}(it: MutPtr<u8>, out_ptr: MutPtr<u8>, cap: usize) -> usize");
+        let _ = writeln!(def, "extern \"c\" fn {next_sym}(it: MutPtr<u8>, out: MutPtr<{item_slime}>) -> i32");
+        let _ = writeln!(def, "extern \"c\" fn {batch_sym}(it: MutPtr<u8>, out_ptr: MutPtr<{item_slime}>, cap: usize) -> usize");
         self.emitted_fns.push(def);
-        if let Some(ir) = item_rust {
-            self.emitted_shims.push(format!(
-                "#[no_mangle] pub extern \"C\" fn {next_sym}(it: *mut {prefix}::{owner}, out: *mut {ir}) -> i32 {{\n\
-                 \x20   if it.is_null() || out.is_null() {{ return SLIME_ABI_ERR_NULL_PTR; }}\n\
-                 \x20   match catch_unwind(AssertUnwindSafe(|| unsafe {{ Iterator::next(&mut *it) }})) {{\n\
-                 \x20       Ok(Some(v)) => {{ unsafe {{ out.write(v); }} 1 }}\n\
-                 \x20       Ok(None) => 0,\n\
-                 \x20       Err(_) => SLIME_ABI_ERR_PANIC,\n\
-                 \x20   }}\n\
-                 }}\n\
-                 #[no_mangle] pub extern \"C\" fn {batch_sym}(it: *mut {prefix}::{owner}, out: *mut {ir}, cap: usize) -> usize {{\n\
-                 \x20   if it.is_null() || out.is_null() || cap == 0 {{ return 0; }}\n\
-                 \x20   catch_unwind(AssertUnwindSafe(|| {{\n\
-                 \x20       let mut n = 0usize;\n\
-                 \x20       while n < cap {{\n\
-                 \x20           match unsafe {{ Iterator::next(&mut *it) }} {{\n\
-                 \x20               Some(v) => {{ unsafe {{ out.add(n).write(v); }} n += 1; }}\n\
-                 \x20               None => break,\n\
-                 \x20           }}\n\
-                 \x20       }}\n\
-                 \x20       n\n\
-                 \x20   }})).unwrap_or(0)\n\
-                 }}"
-            ));
-        }
+        self.emitted_shims.push(format!(
+            "#[no_mangle] pub extern \"C\" fn {next_sym}(it: *mut {rust_owner}, out: *mut {ir}) -> i32 {{\n\
+             \x20   if it.is_null() || out.is_null() {{ return SLIME_ABI_ERR_NULL_PTR; }}\n\
+             \x20   match catch_unwind(AssertUnwindSafe(|| unsafe {{ Iterator::next(&mut *it) }})) {{\n\
+             \x20       Ok(Some(v)) => {{ unsafe {{ out.write({write_val}); }} 1 }}\n\
+             \x20       Ok(None) => 0,\n\
+             \x20       Err(_) => SLIME_ABI_ERR_PANIC,\n\
+             \x20   }}\n\
+             }}\n\
+             #[no_mangle] pub extern \"C\" fn {batch_sym}(it: *mut {rust_owner}, out: *mut {ir}, cap: usize) -> usize {{\n\
+             \x20   if it.is_null() || out.is_null() || cap == 0 {{ return 0; }}\n\
+             \x20   catch_unwind(AssertUnwindSafe(|| {{\n\
+             \x20       let mut n = 0usize;\n\
+             \x20       while n < cap {{\n\
+             \x20           match unsafe {{ Iterator::next(&mut *it) }} {{\n\
+             \x20               Some(v) => {{ unsafe {{ out.add(n).write({write_val}); }} n += 1; }}\n\
+             \x20               None => break,\n\
+             \x20           }}\n\
+             \x20       }}\n\
+             \x20       n\n\
+             \x20   }})).unwrap_or(0)\n\
+             }}"
+        ));
         self.report.wrapped_iterators += 1;
     }
 
-    fn process_function(&mut self, name: &str, owner: Option<&str>, f: &Json) {
+    fn process_function(&mut self, name: &str, owner: Option<&str>, f: &Json, mod_path: &[String]) {
         let qual = match owner {
             Some(o) => format!("{o}::{name}"),
             None => name.to_owned(),
@@ -1340,17 +1485,7 @@ impl BindCtx<'_> {
         };
 
         let prefix = sanitize_ident(&self.crate_name);
-        let sym = match owner {
-            Some(o) => format!(
-                "slime_{prefix}_{}_{}",
-                sanitize_ident(o).to_ascii_lowercase(),
-                sanitize_ident(name).to_ascii_lowercase()
-            ),
-            None => format!(
-                "slime_{prefix}_{}",
-                sanitize_ident(name).to_ascii_lowercase()
-            ),
-        };
+        let sym = sym_with_mod(&prefix, mod_path, owner, name);
         let is_iter = matches!(ret_mapped, MappedType::Iterator(_));
         let is_future = is_async || matches!(ret_mapped, MappedType::Future(_));
         let mut def = String::new();
@@ -1360,25 +1495,33 @@ impl BindCtx<'_> {
             .collect::<Vec<_>>()
             .join(", ");
         if is_future {
+            let Some(code) = build_shim_call(&prefix, mod_path, owner, name, &mapped_params, &ret_mapped, true) else {
+                self.skip(
+                    &qual,
+                    if owner.is_some() { "method" } else { "function" },
+                    R_BIND_EXTERN_TYPE,
+                    "async function requires Send scalar arguments and unit/scalar return (borrowed args or compound return need explicit trampoline)",
+                );
+                return;
+            };
             let _ = writeln!(def, "// Async parked-task bridge (S04 model) with cooperative CancelToken");
             let _ = writeln!(
                 def,
                 "extern \"c\" fn {sym}_start({params_slime}{}cancel: Ptr<u8>, on_done: Ptr<u8>, user_data: MutPtr<u8>) -> i32",
                 if params_slime.is_empty() { "" } else { ", " }
             );
-            // Emit a real bounded-scheduler shim when all inputs are Send scalars or empty.
-            let shim_call = build_shim_call(&prefix, owner, name, &mapped_params, &ret_mapped, true);
-            if let Some(code) = shim_call {
-                self.emitted_shims.push(code.replace("__SYM__", &sym));
-            }
+            self.emitted_shims.push(code.replace("__SYM__", &sym));
             self.report.wrapped_async_fns += 1;
         } else if is_iter {
-            let _ = writeln!(def, "// Pull-based Iterator returned by `{qual}` (zero-per-element-hop next_batch)");
-            let _ = writeln!(def, "extern \"c\" fn {sym}_iter({params_slime}) -> MutPtr<u8>");
-            let _ = writeln!(def, "extern \"c\" fn {sym}_next_batch(it: MutPtr<u8>, out: MutPtr<u8>, cap: usize) -> usize");
-            self.report.wrapped_iterators += 1;
+            self.skip(
+                &qual,
+                if owner.is_some() { "method" } else { "function" },
+                R_BIND_OPAQUE_IMPL_TRAIT,
+                "function returning `impl Iterator` requires an explicit boxed iterator shim",
+            );
+            return;
         } else {
-            let shim_call = build_shim_call(&prefix, owner, name, &mapped_params, &ret_mapped, false);
+            let shim_call = build_shim_call(&prefix, mod_path, owner, name, &mapped_params, &ret_mapped, false);
             if let Some(code) = shim_call {
                 // Match the generated panic-contained C shim signature exactly.
                 let mut abi_params: Vec<String> = Vec::new();
@@ -1638,16 +1781,14 @@ impl BindCtx<'_> {
 
 fn build_shim_call(
     prefix: &str,
+    mod_path: &[String],
     owner: Option<&str>,
     name: &str,
     params: &[(String, MappedType)],
     ret: &MappedType,
     is_async: bool,
 ) -> Option<String> {
-    let target = match owner {
-        Some(o) => format!("{prefix}::{o}::{name}"),
-        None => format!("{prefix}::{name}"),
-    };
+    let target = rust_item_path(prefix, mod_path, owner, name);
     // Build real zero-stub extern "C" shim when all arguments are scalars / borrowed slices / str.
     let mut c_params = Vec::new();
     let mut prelude = Vec::new();
@@ -1686,16 +1827,27 @@ fn build_shim_call(
         }
     }
     if is_async {
-        let mut owned_captures = Vec::new();
-        for (pname, ty) in params {
-            if matches!(ty, MappedType::Scalar { .. }) {
-                owned_captures.push(pname.clone());
-            } else {
+        for (_, ty) in params {
+            if !matches!(ty, MappedType::Scalar { .. }) {
                 // Borrowed pointers cannot safely outlive an async submission without copy/pin.
                 return None;
             }
         }
-        let _ = owned_captures;
+        let ok_arm = match ret {
+            MappedType::Unit => {
+                "Ok(Some(())) => cb(ud_addr as *mut core::ffi::c_void, SLIME_ABI_OK, core::ptr::null(), 0),".to_owned()
+            }
+            MappedType::Scalar { rust, .. } if rust == "bool" => {
+                "Ok(Some(v)) => { let __b = [u8::from(v)]; cb(ud_addr as *mut core::ffi::c_void, SLIME_ABI_OK, __b.as_ptr(), __b.len()); }".to_owned()
+            }
+            MappedType::Scalar { rust, .. } if rust == "char" => {
+                "Ok(Some(v)) => { let __b = (v as u32).to_le_bytes(); cb(ud_addr as *mut core::ffi::c_void, SLIME_ABI_OK, __b.as_ptr(), __b.len()); }".to_owned()
+            }
+            MappedType::Scalar { .. } => {
+                "Ok(Some(v)) => { let __b = v.to_le_bytes(); cb(ud_addr as *mut core::ffi::c_void, SLIME_ABI_OK, __b.as_ptr(), __b.len()); }".to_owned()
+            }
+            _ => return None,
+        };
         c_params.push("cancel: *const SlimeCancelToken".to_owned());
         c_params.push("on_done: SlimeCompletionFn".to_owned());
         c_params.push("user_data: *mut core::ffi::c_void".to_owned());
@@ -1710,7 +1862,7 @@ fn build_shim_call(
              \x20       let out = catch_unwind(AssertUnwindSafe(|| poll_on_worker({call}, c_ptr)));\n\
              \x20       if let Some(cb) = on_done {{\n\
              \x20           match out {{\n\
-             \x20               Ok(Some(_)) => cb(ud_addr as *mut core::ffi::c_void, SLIME_ABI_OK, core::ptr::null(), 0),\n\
+             \x20               {ok_arm}\n\
              \x20               Ok(None) => cb(ud_addr as *mut core::ffi::c_void, SLIME_ABI_ERR_CANCELLED, core::ptr::null(), 0),\n\
              \x20               Err(_) => cb(ud_addr as *mut core::ffi::c_void, SLIME_ABI_ERR_PANIC, core::ptr::null(), 0),\n\
              \x20           }}\n\
@@ -1778,6 +1930,23 @@ fn has_generic_type_params(generics: Option<&Json>) -> bool {
                 kind.and_then(|k| k.get("type")).is_some() && !is_synth
             })
         })
+}
+
+fn has_lifetime_generic_params(generics: Option<&Json>) -> bool {
+    generics
+        .and_then(|g| g.get("params"))
+        .and_then(Json::as_array)
+        .is_some_and(|params| {
+            params
+                .iter()
+                .any(|p| p.get("kind").and_then(|k| k.get("lifetime")).is_some())
+        })
+}
+
+fn has_any_non_synthetic_generic_params(generics: Option<&Json>) -> bool {
+    has_generic_type_params(generics)
+        || has_const_generic_params(generics)
+        || has_lifetime_generic_params(generics)
 }
 
 fn has_const_generic_params(generics: Option<&Json>) -> bool {

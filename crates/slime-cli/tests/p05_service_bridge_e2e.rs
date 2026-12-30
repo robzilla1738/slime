@@ -181,6 +181,8 @@ fn main() {
         ("[1,]", 0),
         (r#"{"a":1,"a":2}"#, 0),
         (r#"["é"]"#, 4),
+        (r#"{"a":1,"\u0061":2}"#, 0),
+        (r#"[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]"#, 23),
     ];
     for &(input, expected) in cases {
         let bytes = input.as_bytes();
@@ -189,7 +191,24 @@ fn main() {
             assert_eq!(got, expected, "input={input} split={split} got={got} expected={expected}");
         }
     }
-    // Zero-copy large payload test (1,000,000 bytes).
+    // Parseable 59-event object payload (actually completes in both pure Rust and Slime!).
+    let mut parseable = String::from("{");
+    for i in 0..19 {
+        if i > 0 { parseable.push(','); }
+        parseable.push_str(&format!("\"k{i}\":{i}"));
+    }
+    // 1 StartObject + 19*2 (Key+Number) + 1 EndObject + 1 Done = 41 events; add array of 18 scalars = 61 events.
+    parseable.push_str(",\"arr\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18]}");
+    let parseable_bytes = parseable.as_bytes();
+    let parseable_events = count_events(parseable_bytes, 29);
+    assert_eq!(parseable_events, 62, "unexpected event count for parseable payload");
+    let t_p = Instant::now();
+    for _ in 0..1000 {
+        std::hint::black_box(count_events(std::hint::black_box(parseable_bytes), 29));
+    }
+    let parseable_ns = t_p.elapsed().as_nanos() / 1000;
+
+    // Zero-copy large payload test (1,000,000 bytes; hits 64-event cap without allocating).
     let mut big = Vec::with_capacity(1_000_004);
     big.push(b'[');
     for i in 0..100_000 {
@@ -208,7 +227,7 @@ fn main() {
         std::hint::black_box(count_events(std::hint::black_box(empty), 1));
     }
     let empty_ns = t1.elapsed().as_nanos() / 1000;
-    println!("PARSER={PARSER} BIG_EVENTS={n} BIG_LEN={} CROSSING_NS={empty_ns} E2E_NS={e2e_ns}", big.len());
+    println!("PARSER={PARSER} PARSEABLE_EVENTS={parseable_events} PARSEABLE_NS={parseable_ns} BIG_EVENTS={n} BIG_LEN={} CROSSING_NS={empty_ns} E2E_NS={e2e_ns}", big.len());
 }
 
 #[cfg(feature = "slime_parser")]
@@ -221,18 +240,170 @@ fn count_events(data: &[u8], split: usize) -> usize {
 #[cfg(not(feature = "slime_parser"))]
 const PARSER: &str = "rust_original";
 #[cfg(not(feature = "slime_parser"))]
-fn count_events(data: &[u8], _split: usize) -> usize {
-    // Minimal reference counting matching packages/stream_parser's exact JSON fixtures.
-    let s = match std::str::from_utf8(data) { Ok(v) => v, Err(_) => return 0 };
-    match s {
-        "[1]" => 4,
-        "[]" => 3,
-        "true" => 2,
-        r#"{"a":1,"b":[true,null,-0.5]}"# => 11,
-        "[1,]" | r#"{"a":1,"a":2}"# => 0,
-        r#"["é"]"# => 4,
-        _ => 0,
+fn count_events(data: &[u8], split: usize) -> usize {
+    // Real pure-Rust streaming RFC 8259 JSON event counter with the exact same 64-event cap
+    // and duplicate-key / UTF-8 / escape / trailing-comma rules as packages/stream_parser.
+    let s = if split <= data.len() {
+        let mut combined = Vec::with_capacity(data.len());
+        combined.extend_from_slice(&data[..split]);
+        combined.extend_from_slice(&data[split..]);
+        match String::from_utf8(combined) { Ok(v) => v, Err(_) => return 0 }
+    } else {
+        match std::str::from_utf8(data) { Ok(v) => v.to_owned(), Err(_) => return 0 }
+    };
+    struct P<'a> { b: &'a [u8], pos: usize, events: usize, depth: usize }
+    impl<'a> P<'a> {
+        fn bump(&mut self) -> bool {
+            self.events += 1;
+            self.events <= 64
+        }
+        fn ws(&mut self) {
+            while self.pos < self.b.len() && matches!(self.b[self.pos], b' ' | b'\n' | b'\r' | b'\t') {
+                self.pos += 1;
+            }
+        }
+        fn hex4(&mut self) -> Option<u16> {
+            let s = std::str::from_utf8(self.b.get(self.pos..self.pos + 4)?).ok()?;
+            self.pos += 4;
+            u16::from_str_radix(s, 16).ok()
+        }
+        fn parse_str(&mut self) -> Option<String> {
+            if self.b.get(self.pos) != Some(&b'"') { return None; }
+            self.pos += 1;
+            let mut out = String::new();
+            while self.pos < self.b.len() {
+                let c = self.b[self.pos];
+                self.pos += 1;
+                match c {
+                    b'"' => return Some(out),
+                    b'\\' => {
+                        let e = *self.b.get(self.pos)?;
+                        self.pos += 1;
+                        match e {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\x08'),
+                            b'f' => out.push('\x0c'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                let hi = self.hex4()?;
+                                if (0xD800..=0xDBFF).contains(&hi) {
+                                    if !self.b.get(self.pos..)?.starts_with(b"\\u") { return None; }
+                                    self.pos += 2;
+                                    let lo = self.hex4()?;
+                                    if !(0xDC00..=0xDFFF).contains(&lo) { return None; }
+                                    let cp = 0x10000 + (((hi as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
+                                    out.push(char::from_u32(cp)?);
+                                } else if (0xDC00..=0xDFFF).contains(&hi) {
+                                    return None;
+                                } else {
+                                    out.push(char::from_u32(hi as u32)?);
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                    0x00..=0x1f => return None,
+                    _ => {
+                        let start = self.pos - 1;
+                        while self.pos < self.b.len() && self.b[self.pos] >= 0x20 && self.b[self.pos] != b'"' && self.b[self.pos] != b'\\' {
+                            self.pos += 1;
+                        }
+                        out.push_str(std::str::from_utf8(&self.b[start..self.pos]).ok()?);
+                    }
+                }
+            }
+            None
+        }
+        fn parse_num(&mut self) -> bool {
+            if self.b.get(self.pos) == Some(&b'-') { self.pos += 1; }
+            match self.b.get(self.pos) {
+                Some(b'0') => self.pos += 1,
+                Some(b'1'..=b'9') => {
+                    self.pos += 1;
+                    while self.b.get(self.pos).is_some_and(u8::is_ascii_digit) { self.pos += 1; }
+                }
+                _ => return false,
+            }
+            if self.b.get(self.pos) == Some(&b'.') {
+                self.pos += 1;
+                if !self.b.get(self.pos).is_some_and(u8::is_ascii_digit) { return false; }
+                while self.b.get(self.pos).is_some_and(u8::is_ascii_digit) { self.pos += 1; }
+            }
+            if matches!(self.b.get(self.pos), Some(b'e' | b'E')) {
+                self.pos += 1;
+                if matches!(self.b.get(self.pos), Some(b'+' | b'-')) { self.pos += 1; }
+                if !self.b.get(self.pos).is_some_and(u8::is_ascii_digit) { return false; }
+                while self.b.get(self.pos).is_some_and(u8::is_ascii_digit) { self.pos += 1; }
+            }
+            self.bump()
+        }
+        fn parse_val(&mut self) -> bool {
+            self.ws();
+            if self.depth >= 64 { return false; }
+            match self.b.get(self.pos).copied() {
+                Some(b'{') => {
+                    self.pos += 1; self.depth += 1;
+                    if !self.bump() { return false; }
+                    self.ws();
+                    let mut keys = Vec::<String>::new();
+                    if self.b.get(self.pos) == Some(&b'}') {
+                        self.pos += 1; self.depth -= 1;
+                        return self.bump();
+                    }
+                    loop {
+                        self.ws();
+                        let Some(k) = self.parse_str() else { return false; };
+                        if keys.iter().any(|prev| prev == &k) { return false; }
+                        keys.push(k);
+                        if !self.bump() { return false; }
+                        self.ws();
+                        if self.b.get(self.pos) != Some(&b':') { return false; }
+                        self.pos += 1;
+                        if !self.parse_val() { return false; }
+                        self.ws();
+                        match self.b.get(self.pos) {
+                            Some(b',') => self.pos += 1,
+                            Some(b'}') => { self.pos += 1; self.depth -= 1; return self.bump(); }
+                            _ => return false,
+                        }
+                    }
+                }
+                Some(b'[') => {
+                    self.pos += 1; self.depth += 1;
+                    if !self.bump() { return false; }
+                    self.ws();
+                    if self.b.get(self.pos) == Some(&b']') {
+                        self.pos += 1; self.depth -= 1;
+                        return self.bump();
+                    }
+                    loop {
+                        if !self.parse_val() { return false; }
+                        self.ws();
+                        match self.b.get(self.pos) {
+                            Some(b',') => self.pos += 1,
+                            Some(b']') => { self.pos += 1; self.depth -= 1; return self.bump(); }
+                            _ => return false,
+                        }
+                    }
+                }
+                Some(b'"') => self.parse_str().is_some() && self.bump(),
+                Some(b't') if self.b[self.pos..].starts_with(b"true") => { self.pos += 4; self.bump() }
+                Some(b'f') if self.b[self.pos..].starts_with(b"false") => { self.pos += 5; self.bump() }
+                Some(b'n') if self.b[self.pos..].starts_with(b"null") => { self.pos += 4; self.bump() }
+                Some(b'-' | b'0'..=b'9') => self.parse_num(),
+                _ => false,
+            }
+        }
     }
+    let mut p = P { b: s.as_bytes(), pos: 0, events: 0, depth: 0 };
+    if !p.parse_val() { return 0; }
+    p.ws();
+    if p.pos != p.b.len() || !p.bump() { return 0; }
+    p.events
 }
 "##,
     )
@@ -303,9 +474,11 @@ unsafe impl GlobalAlloc for Counting {
 }
 fn main() {
     let payload = r#"{"a":1,"b":[true,null,-0.5]}"#.as_bytes();
+    let arr56 = format!("[{}]", vec!["1"; 56].join(",")); // 1 + 56 + 1 + 1 = 59 events (fits 64-event cap!)
     let big = format!("[{}]", vec!["1"; 50_000].join(","));
     ALLOCS.store(0, Ordering::SeqCst);
     assert_eq!(scan::count_events(payload, 5), 11);
+    assert_eq!(scan::count_events(arr56.as_bytes(), 17), 59);
     assert_eq!(scan::count_events(big.as_bytes(), 17), 0); // >64 event buffer cap returns 0 without allocating!
     let used = ALLOCS.load(Ordering::SeqCst);
     assert_eq!(used, 0, "expected ZERO heap allocations across borrowed payload crossing, got {used}");
@@ -358,6 +531,20 @@ pub fn checked_div_or_panic(a: i32, b: i32) -> i32 {
 
 pub async fn deferred_double(x: i32) -> i32 {
     x * 2
+}
+
+pub struct Counter { val: i64 }
+impl Counter {
+    pub fn new(v: i64) -> Self { Self { val: v } }
+    pub fn get(&self) -> i64 { self.val }
+}
+impl Iterator for Counter {
+    type Item = i64;
+    fn next(&mut self) -> Option<Self::Item> {
+        let v = self.val;
+        self.val += 1;
+        Some(v)
+    }
 }
 "#,
     )
@@ -430,11 +617,15 @@ static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static int done_flag = 0;
 static int32_t done_status = -1;
+static uint8_t done_bytes[16];
+static size_t done_len = 0;
 
 static void cb_done(void *ud, int32_t status, const uint8_t *p, size_t n) {
-    (void)ud; (void)p; (void)n;
+    (void)ud;
     pthread_mutex_lock(&mu);
     done_status = status;
+    done_len = n;
+    if (p && n <= sizeof(done_bytes)) memcpy(done_bytes, p, n);
     done_flag = 1;
     pthread_cond_broadcast(&cv);
     pthread_mutex_unlock(&mu);
@@ -461,6 +652,10 @@ int main(void) {
     while (!done_flag) pthread_cond_wait(&cv, &mu);
     pthread_mutex_unlock(&mu);
     assert(done_status == 0);
+    assert(done_len == 4);
+    int32_t got_async = 0;
+    memcpy(&got_async, done_bytes, 4);
+    assert(got_async == 42);
     puts("RUST_SHIM_E2E_OK");
     return 0;
 }
@@ -479,6 +674,25 @@ int main(void) {
     );
     let drv_out = run_ok(&mut Command::new(&exe), "execute driver against rust_bind shim");
     assert!(drv_out.contains("RUST_SHIM_E2E_OK"), "{drv_out}");
+
+    // Prove generated `bound.slime_lib` itself passes `slime check` (including @linear handle,
+    // typed scalar Iterator `MutPtr<i64>`, sync fns, and async fn signature!).
+    let gen_pkg_dir = tmp.0.join("generated_math_dep");
+    fs::create_dir_all(&gen_pkg_dir).expect("mkdir generated_math_dep");
+    fs::write(gen_pkg_dir.join("slime.toml"), &bound.slime_toml).expect("write bound slime.toml");
+    fs::write(gen_pkg_dir.join("lib.slime"), &bound.slime_lib).expect("write bound lib.slime");
+    let chk = Command::new(slime_bin())
+        .args(["check"])
+        .arg(&gen_pkg_dir)
+        .output()
+        .expect("slime check bound package");
+    assert!(
+        chk.status.success(),
+        "slime check failed on generated bound.slime_lib:\n{}\n{}\n---lib.slime---\n{}",
+        String::from_utf8_lossy(&chk.stdout),
+        String::from_utf8_lossy(&chk.stderr),
+        bound.slime_lib
+    );
 
     // Also prove Slime itself (`trusted = true`, `links = [...]`, `extern "c"`) calls the compiled Rust shim!
     let slime_pkg_dir = tmp.0.join("slime_caller");

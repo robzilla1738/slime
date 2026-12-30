@@ -65,8 +65,19 @@ pub fn emit_rust_cartridge(
     let lib_name = if options.link_lib_name.is_empty() {
         module.name.as_str()
     } else {
-        options.link_lib_name.as_str()
+        let candidate = options.link_lib_name.as_str();
+        if candidate
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || matches!(b, b'"' | b'\\' | b'/' | b' ' | b'\t'))
+        {
+            return Err(AbiError::InvalidIdent {
+                kind: "link_lib",
+                name: candidate.to_owned(),
+            });
+        }
+        candidate
     };
+    validate_no_nested_nondirect_slices(module)?;
     let crate_name = rs_crate_name(&module.name);
     let lib_env_key = format!(
         "SLIME_{}_LIB_DIR",
@@ -76,17 +87,19 @@ pub fn emit_rust_cartridge(
     let exports_toml = module
         .functions
         .iter()
-        .map(|f| format!("\"{}\"", f.export_symbol))
+        .map(|f| format!("\"{}\"", escape_toml_str(&f.export_symbol)))
         .collect::<Vec<_>>()
         .join(", ");
     let no_alloc_toml = module
         .functions
         .iter()
         .filter(|f| f.no_alloc)
-        .map(|f| format!("\"{}\"", f.export_symbol))
+        .map(|f| format!("\"{}\"", escape_toml_str(&f.export_symbol)))
         .collect::<Vec<_>>()
         .join(", ");
     let ptr_bits = options.target.ptr_bytes * 8;
+    let lib_name_toml = escape_toml_str(lib_name);
+    let header_name_toml = escape_toml_str(&header_name);
 
     let cargo_toml = format!(
         "[package]\n\
@@ -105,8 +118,8 @@ pub fn emit_rust_cartridge(
          abi_version_packed = {SLIME_ABI_VERSION}\n\
          abi_digest = \"0x{abi_digest:016x}\"\n\
          ptr_bytes = {}\n\
-         link_lib = \"{lib_name}\"\n\
-         header = \"{header_name}\"\n\
+         link_lib = \"{lib_name_toml}\"\n\
+         header = \"{header_name_toml}\"\n\
          exports = [{exports_toml}]\n\
          no_alloc_exports = [{no_alloc_toml}]\n",
         options.target.ptr_bytes
@@ -123,18 +136,19 @@ pub fn emit_rust_cartridge(
          \x20       .ok()\n\
          \x20       .filter(|s| !s.is_empty())\n\
          \x20       .unwrap_or_else(|| std::env::var(\"CARGO_MANIFEST_DIR\").expect(\"CARGO_MANIFEST_DIR\"));\n\
+         \x20   let base = std::path::Path::new(&dir);\n\
          \x20   println!(\"cargo:rustc-link-search=native={{dir}}\");\n\
-         \x20   println!(\"cargo:rustc-link-lib=static={lib_name}\");\n\
-         \x20   println!(\"cargo:rerun-if-changed={header_name}\");\n\
-         \x20   let debug_sidecar = std::path::Path::new(&dir).join(\"lib{lib_name}.o.debug\");\n\
+         \x20   println!(\"cargo:rustc-link-lib=static={lib_name_toml}\");\n\
+         \x20   println!(\"cargo:rerun-if-changed={{}}\", base.join(\"{header_name_toml}\").display());\n\
+         \x20   let debug_sidecar = base.join(\"lib{lib_name_toml}.o.debug\");\n\
          \x20   if debug_sidecar.exists() {{\n\
-         \x20       println!(\"cargo:rerun-if-changed=lib{lib_name}.o.debug\");\n\
+         \x20       println!(\"cargo:rerun-if-changed={{}}\", debug_sidecar.display());\n\
          \x20       println!(\"cargo:metadata=debug_symbols={{}}\", debug_sidecar.display());\n\
          \x20   }}\n\
          \x20   if std::env::var(\"CARGO_CFG_TARGET_ENV\").as_deref() == Ok(\"msvc\") {{\n\
-         \x20       println!(\"cargo:rerun-if-changed={lib_name}.lib\");\n\
+         \x20       println!(\"cargo:rerun-if-changed={{}}\", base.join(\"{lib_name_toml}.lib\").display());\n\
          \x20   }} else {{\n\
-         \x20       println!(\"cargo:rerun-if-changed=lib{lib_name}.a\");\n\
+         \x20       println!(\"cargo:rerun-if-changed={{}}\", base.join(\"lib{lib_name_toml}.a\").display());\n\
          \x20       if std::env::var(\"CARGO_CFG_TARGET_FAMILY\").as_deref() == Ok(\"unix\") {{\n\
          \x20           println!(\"cargo:rustc-link-lib=dylib=m\");\n\
          \x20       }}\n\
@@ -347,10 +361,11 @@ fn emit_lib_rs(
         let _ = writeln!(out, "pub struct {} {{", h.name);
         let _ = writeln!(out, "    raw: core::mem::MaybeUninit<ffi::Raw{}>,", h.name);
         let _ = writeln!(out, "    alive: bool,");
+        let _ = writeln!(out, "    _not_send_sync: core::marker::PhantomData<*mut ()>,");
         let _ = writeln!(out, "}}");
         let _ = writeln!(out, "impl {} {{", h.name);
         let _ = writeln!(out, "    pub(crate) fn from_raw(raw: ffi::Raw{}) -> Self {{", h.name);
-        let _ = writeln!(out, "        Self {{ raw: core::mem::MaybeUninit::new(raw), alive: true }}");
+        let _ = writeln!(out, "        Self {{ raw: core::mem::MaybeUninit::new(raw), alive: true, _not_send_sync: core::marker::PhantomData }}");
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "    pub(crate) fn into_raw(mut self) -> ffi::Raw{} {{", h.name);
         let _ = writeln!(out, "        assert!(self.alive, \"{} handle already consumed\");", h.name);
@@ -435,10 +450,18 @@ fn emit_lib_rs(
 
     // Internal FFI module mirroring the C header ABI byte-for-byte.
     let _ = writeln!(out, "mod ffi {{");
+    let _ = writeln!(out, "    #[allow(unused_imports)]");
     let _ = writeln!(out, "    use super::*;");
     let _ = writeln!(out, "    #[repr(C)]");
     let _ = writeln!(out, "    #[derive(Clone, Copy)]");
     let _ = writeln!(out, "    pub struct SlimeStr {{ pub ptr: *const u8, pub len: usize }}");
+    if options.emit_layout_asserts {
+        let p = options.target.ptr_bytes;
+        let _ = writeln!(out, "    const _: () = assert!(core::mem::size_of::<SlimeStr>() == {});", p * 2);
+        let _ = writeln!(out, "    const _: () = assert!(core::mem::align_of::<SlimeStr>() == {p});");
+        let _ = writeln!(out, "    const _: () = assert!(core::mem::offset_of!(SlimeStr, ptr) == 0);");
+        let _ = writeln!(out, "    const _: () = assert!(core::mem::offset_of!(SlimeStr, len) == {p});");
+    }
     if needs_abi_error {
         let _ = writeln!(out, "    #[repr(C)]");
         let _ = writeln!(out, "    #[derive(Clone, Copy)]");
@@ -479,6 +502,13 @@ fn emit_lib_rs(
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "    #[repr(C)]");
         let _ = writeln!(out, "    #[derive(Clone, Copy)]");
+        let _ = writeln!(out, "    pub struct SlimeMemResourceVtable {{");
+        let _ = writeln!(out, "        pub alloc: Option<unsafe extern \"C\" fn(*mut core::ffi::c_void, usize, usize) -> *mut core::ffi::c_void>,");
+        let _ = writeln!(out, "        pub realloc: Option<unsafe extern \"C\" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, usize, usize, usize) -> *mut core::ffi::c_void>,");
+        let _ = writeln!(out, "        pub dealloc: Option<unsafe extern \"C\" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, usize, usize)>,");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "    #[repr(C)]");
+        let _ = writeln!(out, "    #[derive(Clone, Copy)]");
         let _ = writeln!(out, "    pub struct SlimeOwnedBuffer {{");
         let _ = writeln!(out, "        pub ptr: *mut u8,");
         let _ = writeln!(out, "        pub len: usize,");
@@ -489,8 +519,19 @@ fn emit_lib_rs(
         let _ = writeln!(out, "        pub provenance: SlimeAllocProvenance,");
         let _ = writeln!(out, "    }}");
         if options.emit_layout_asserts {
+            let p = options.target.ptr_bytes;
             let l = layouts.of(&AbiType::OwnedBuffer, options.target);
             emit_layout_asserts_indented(&mut out, "    ", "SlimeOwnedBuffer", l.size, l.align, &[]);
+            let _ = writeln!(out, "    const _: () = assert!(core::mem::offset_of!(SlimeAllocProvenance, owner_id) == 0);");
+            let _ = writeln!(out, "    const _: () = assert!(core::mem::offset_of!(SlimeAllocProvenance, vtable) == 8);");
+            let _ = writeln!(out, "    const _: () = assert!(core::mem::offset_of!(SlimeAllocProvenance, ctx) == {});", 8 + p);
+            let _ = writeln!(out, "    const _: () = assert!(core::mem::offset_of!(SlimeOwnedBuffer, ptr) == 0);");
+            let _ = writeln!(out, "    const _: () = assert!(core::mem::offset_of!(SlimeOwnedBuffer, len) == {p});");
+            let _ = writeln!(out, "    const _: () = assert!(core::mem::offset_of!(SlimeOwnedBuffer, cap) == {});", p * 2);
+            let _ = writeln!(out, "    const _: () = assert!(core::mem::offset_of!(SlimeOwnedBuffer, align) == {});", p * 3);
+            let _ = writeln!(out, "    const _: () = assert!(core::mem::offset_of!(SlimeOwnedBuffer, flags) == {});", p * 4);
+            let _ = writeln!(out, "    const _: () = assert!(core::mem::offset_of!(SlimeOwnedBuffer, reserved) == {});", p * 4 + 4);
+            let _ = writeln!(out, "    const _: () = assert!(core::mem::offset_of!(SlimeOwnedBuffer, provenance) == {});", p * 4 + 8);
         }
     }
     if needs_async {
@@ -558,7 +599,7 @@ fn emit_lib_rs(
         let mut params = Vec::new();
         let ret_ty = if native_records && matches!(f.ret, AbiType::Handle(_)) {
             let hty = rs_ffi_type(module, &f.ret);
-            params.push(format!("slime_out: *mut {hty}"));
+            params.push(format!("__slime_out: *mut {hty}"));
             "()".to_owned()
         } else if matches!(f.ret, AbiType::Void) {
             "()".to_owned()
@@ -568,14 +609,15 @@ fn emit_lib_rs(
         for (i, p) in f.params.iter().enumerate() {
             let fty = rs_ffi_type(module, &p.ty);
             let mode = passing(&f.name, i);
+            let pname = rs_param_ident(&p.name);
             let arg = match mode {
                 Passing::Value if native_records && matches!(p.ty, AbiType::Handle(_)) => {
-                    format!("{}: *mut {fty}", rs_ident(&p.name))
+                    format!("{pname}: *mut {fty}")
                 }
-                _ if p.ty.is_fat_ptr() => format!("{}: {fty}", rs_ident(&p.name)),
-                Passing::Value | Passing::IndirectValue => format!("{}: {fty}", rs_ident(&p.name)),
-                Passing::ReadRef => format!("{}: *const {fty}", rs_ident(&p.name)),
-                Passing::MutRef => format!("{}: *mut {fty}", rs_ident(&p.name)),
+                _ if p.ty.is_fat_ptr() => format!("{pname}: {fty}"),
+                Passing::Value | Passing::IndirectValue => format!("{pname}: {fty}"),
+                Passing::ReadRef => format!("{pname}: *const {fty}"),
+                Passing::MutRef => format!("{pname}: *mut {fty}"),
             };
             params.push(arg);
         }
@@ -591,6 +633,9 @@ fn emit_lib_rs(
     let _ = writeln!(out);
 
     // Safe conversion helpers (including validated borrowed view constructors).
+    if needs_owned_buf {
+        emit_owned_buffer_raii(&mut out);
+    }
     emit_converters(module, &mut out);
 
     // Public safe wrapper functions.
@@ -616,13 +661,13 @@ fn emit_lib_rs(
                 _ => unreachable!(),
             };
             prelude.push(format!(
-                "let mut _out = core::mem::MaybeUninit::<ffi::Raw{hname}>::uninit();"
+                "let mut __slime_out = core::mem::MaybeUninit::<ffi::Raw{hname}>::uninit();"
             ));
-            call_args.push("_out.as_mut_ptr()".to_owned());
+            call_args.push("__slime_out.as_mut_ptr()".to_owned());
         }
 
         for (i, p) in f.params.iter().enumerate() {
-            let pname = rs_ident(&p.name);
+            let pname = rs_param_ident(&p.name);
             let mode = passing(&f.name, i);
             let pub_ty = rs_param_type(module, &p.ty, mode, explicit_lt);
             sig_params.push(format!("{pname}: {pub_ty}"));
@@ -641,10 +686,10 @@ fn emit_lib_rs(
                         };
                         call_args.push(format!("{sname} {{ ptr: {ptr_expr}, len: {pname}.len() }}"));
                     } else {
-                        let by_val = type_contains_handle(module, elem);
+                        let by_val = type_contains_handle(module, elem) || type_has_mut_slice(module, elem);
                         let to_expr = emit_to_ffi(module, elem, "_v", !by_val);
                         let from_expr = emit_from_ffi(module, elem, "_raw");
-                        let buf = format!("_buf_{i}");
+                        let buf = format!("__slime_buf_{i}");
                         if *mutable {
                             prelude.push(format!(
                                 "let mut {buf}: Vec<{}> = {pname}.iter().map(|_v| {to_expr}).collect();",
@@ -681,8 +726,8 @@ fn emit_lib_rs(
                             call_args.push(format!("{pname} as *const _"));
                         } else {
                             let val = emit_to_ffi(module, ty, &pname, true);
-                            prelude.push(format!("let _arg_{i} = {val};"));
-                            call_args.push(format!("&_arg_{i}"));
+                            prelude.push(format!("let __slime_arg_{i} = {val};"));
+                            call_args.push(format!("&__slime_arg_{i}"));
                         }
                     }
                     Passing::MutRef => {
@@ -690,9 +735,9 @@ fn emit_lib_rs(
                             call_args.push(format!("{pname} as *mut _"));
                         } else {
                             let val = emit_to_ffi(module, ty, &pname, true);
-                            let back = emit_from_ffi(module, ty, &format!("_arg_{i}"));
-                            prelude.push(format!("let mut _arg_{i} = {val};"));
-                            call_args.push(format!("&mut _arg_{i}"));
+                            let back = emit_from_ffi(module, ty, &format!("__slime_arg_{i}"));
+                            prelude.push(format!("let mut __slime_arg_{i} = {val};"));
+                            call_args.push(format!("&mut __slime_arg_{i}"));
                             postlude.push(format!("*{pname} = {back};"));
                         }
                     }
@@ -728,18 +773,18 @@ fn emit_lib_rs(
             for line in postlude {
                 let _ = writeln!(out, "    {line}");
             }
-            let _ = writeln!(out, "    {hname}::from_raw(unsafe {{ _out.assume_init() }})");
+            let _ = writeln!(out, "    {hname}::from_raw(unsafe {{ __slime_out.assume_init() }})");
         } else if matches!(f.ret, AbiType::Void) {
             let _ = writeln!(out, "    {call};");
             for line in postlude {
                 let _ = writeln!(out, "    {line}");
             }
         } else {
-            let _ = writeln!(out, "    let _ret = {call};");
+            let _ = writeln!(out, "    let __slime_ret = {call};");
             for line in postlude {
                 let _ = writeln!(out, "    {line}");
             }
-            let _ = writeln!(out, "    {}", emit_from_ffi(module, &f.ret, "_ret"));
+            let _ = writeln!(out, "    {}", emit_from_ffi(module, &f.ret, "__slime_ret"));
         }
         let _ = writeln!(out, "}}");
         let _ = writeln!(out);
@@ -1368,9 +1413,9 @@ fn emit_converters(module: &ExportModule, out: &mut String) {
         }
         let name = &s.name;
         let has_borrow = s.fields.iter().any(|f| type_has_borrow(module, &f.ty));
-        let has_handle = s.fields.iter().any(|f| type_contains_handle(module, &f.ty));
+        let by_val = s.fields.iter().any(|f| type_contains_handle(module, &f.ty) || type_has_mut_slice(module, &f.ty));
         let lt = if has_borrow { "<'a>" } else { "" };
-        if has_handle {
+        if by_val {
             let _ = writeln!(out, "fn _to_ffi_{name}{lt}(v: {name}{lt}) -> ffi::Raw{name} {{");
             let _ = writeln!(out, "    ffi::Raw{name} {{");
             for f in &s.fields {
@@ -1412,13 +1457,13 @@ fn emit_converters(module: &ExportModule, out: &mut String) {
                 .as_ref()
                 .is_some_and(|p| type_has_borrow(module, p))
         });
-        let has_handle = e.variants.iter().any(|v| {
+        let by_val = e.variants.iter().any(|v| {
             v.payload
                 .as_ref()
-                .is_some_and(|p| type_contains_handle(module, p))
+                .is_some_and(|p| type_contains_handle(module, p) || type_has_mut_slice(module, p))
         });
         let lt = if has_borrow { "<'a>" } else { "" };
-        if has_handle {
+        if by_val {
             let _ = writeln!(out, "fn _to_ffi_{name}{lt}(v: {name}{lt}) -> ffi::Raw{name} {{");
             let _ = writeln!(out, "    match v {{");
             for v in &e.variants {
@@ -1485,12 +1530,20 @@ fn emit_converters(module: &ExportModule, out: &mut String) {
     for ty in module.collect_helper_types() {
         let m = module.mangle_type_name(&ty);
         let has_borrow = type_has_borrow(module, &ty);
-        let has_handle = type_contains_handle(module, &ty);
+        let by_val = type_contains_handle(module, &ty) || type_has_mut_slice(module, &ty);
         let lt = if has_borrow { "<'a>" } else { "" };
         let pub_ty = rs_type_name(module, &ty, has_borrow);
         match &ty {
             AbiType::Array(elem, _) => {
-                if !has_handle {
+                if by_val {
+                    let to_e = emit_to_ffi(module, elem, "_x", false);
+                    let _ = writeln!(out, "fn _to_ffi_{m}{lt}(v: {pub_ty}) -> ffi::Slime{m} {{");
+                    let _ = writeln!(
+                        out,
+                        "    ffi::Slime{m} {{ data: v.map(|_x| {to_e}) }}"
+                    );
+                    let _ = writeln!(out, "}}");
+                } else {
                     let to_e = emit_to_ffi(module, elem, "v[_i]", false);
                     let _ = writeln!(out, "fn _to_ffi_{m}{lt}(v: &{pub_ty}) -> ffi::Slime{m} {{");
                     let _ = writeln!(
@@ -1505,7 +1558,7 @@ fn emit_converters(module: &ExportModule, out: &mut String) {
                 let _ = writeln!(out, "}}");
             }
             AbiType::Tuple(elems) => {
-                if has_handle {
+                if by_val {
                     let _ = writeln!(out, "fn _to_ffi_{m}{lt}(v: {pub_ty}) -> ffi::Slime{m} {{");
                     let fields: Vec<String> = elems
                         .iter()
@@ -1534,7 +1587,7 @@ fn emit_converters(module: &ExportModule, out: &mut String) {
                 let _ = writeln!(out, "}}");
             }
             AbiType::Option(inner) => {
-                if has_handle {
+                if by_val {
                     let to_e = emit_to_ffi(module, inner, "_x", false);
                     let _ = writeln!(out, "fn _to_ffi_{m}{lt}(v: {pub_ty}) -> ffi::Slime{m} {{");
                     let _ = writeln!(out, "    match v {{");
@@ -1563,7 +1616,7 @@ fn emit_converters(module: &ExportModule, out: &mut String) {
             AbiType::Result { ok, err } => {
                 let has_ok = !matches!(**ok, AbiType::Void);
                 let has_err = !matches!(**err, AbiType::Void);
-                if has_handle {
+                if by_val {
                     let _ = writeln!(out, "fn _to_ffi_{m}{lt}(v: {pub_ty}) -> ffi::Slime{m} {{");
                     let _ = writeln!(out, "    match v {{");
                     if has_ok {
@@ -1767,34 +1820,34 @@ fn emit_to_ffi(module: &ExportModule, ty: &AbiType, expr: &str, by_ref: bool) ->
         }
         AbiType::Slice { elem, mutable } => {
             let sname = format!("ffi::Slime{}", module.mangle_type_name(ty));
-            if type_is_ffi_direct(module, elem) {
-                if *mutable {
-                    format!("{sname} {{ ptr: ({val_expr}).as_ptr() as *mut _, len: ({val_expr}).len() }}")
-                } else {
-                    format!("{sname} {{ ptr: ({val_expr}).as_ptr(), len: ({val_expr}).len() }}")
-                }
+            debug_assert!(
+                type_is_ffi_direct(module, elem),
+                "non-direct nested slice should be rejected before emission"
+            );
+            if *mutable {
+                format!("{{ let mut _ms = {expr}; {sname} {{ ptr: _ms.as_mut_ptr(), len: _ms.len() }} }}")
             } else {
-                format!("{sname} {{ ptr: core::ptr::null_mut(), len: 0 }}")
+                format!("{sname} {{ ptr: ({val_expr}).as_ptr(), len: ({val_expr}).len() }}")
             }
         }
         AbiType::Handle(_) => format!("({expr}).into_raw()"),
         AbiType::Enum(id) if module.enums[id.0].is_unit_only() => format!("*({ref_expr}) as i32"),
         AbiType::Enum(id) => {
-            if type_contains_handle(module, ty) {
+            if type_contains_handle(module, ty) || type_has_mut_slice(module, ty) {
                 format!("_to_ffi_{}({expr})", module.enums[id.0].name)
             } else {
                 format!("_to_ffi_{}({ref_expr})", module.enums[id.0].name)
             }
         }
         AbiType::Struct(id) if !struct_is_ffi_direct(module, id.0) => {
-            if type_contains_handle(module, ty) {
+            if type_contains_handle(module, ty) || type_has_mut_slice(module, ty) {
                 format!("_to_ffi_{}({expr})", module.structs[id.0].name)
             } else {
                 format!("_to_ffi_{}({ref_expr})", module.structs[id.0].name)
             }
         }
         AbiType::Array(_, _) | AbiType::Tuple(_) | AbiType::Option(_) | AbiType::Result { .. } => {
-            if type_contains_handle(module, ty) {
+            if type_contains_handle(module, ty) || type_has_mut_slice(module, ty) {
                 format!("_to_ffi_{}({expr})", module.mangle_type_name(ty))
             } else {
                 format!("_to_ffi_{}({ref_expr})", module.mangle_type_name(ty))
@@ -1807,10 +1860,17 @@ fn emit_to_ffi(module: &ExportModule, ty: &AbiType, expr: &str, by_ref: bool) ->
 fn emit_to_ffi_inline(module: &ExportModule, ty: &AbiType, field: &str, moved: bool) -> String {
     match ty {
         AbiType::Array(elem, _) => {
-            let e = emit_to_ffi(module, elem, &format!("{field}[_i]"), false);
-            format!("core::array::from_fn(|_i| {e})")
+            if moved && (type_contains_handle(module, elem) || type_has_mut_slice(module, elem)) {
+                let e = emit_to_ffi(module, elem, "_x", false);
+                format!("{field}.map(|_x| {e})")
+            } else {
+                let e = emit_to_ffi(module, elem, &format!("{field}[_i]"), false);
+                format!("core::array::from_fn(|_i| {e})")
+            }
         }
-        _ if moved && type_contains_handle(module, ty) => emit_to_ffi(module, ty, field, false),
+        _ if moved && (type_contains_handle(module, ty) || type_has_mut_slice(module, ty)) => {
+            emit_to_ffi(module, ty, field, false)
+        }
         _ => emit_to_ffi(module, ty, field, false),
     }
 }
@@ -2062,8 +2122,149 @@ fn collect_slice_types(module: &ExportModule) -> Vec<(AbiType, bool)> {
     out
 }
 
+fn escape_toml_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn validate_no_nested_nondirect_slices(module: &ExportModule) -> Result<(), AbiError> {
+    fn check(module: &ExportModule, ty: &AbiType, ctx: &str) -> Result<(), AbiError> {
+        match ty {
+            AbiType::Slice { elem, .. } if !type_is_ffi_direct(module, elem) => {
+                Err(AbiError::InvalidSliceElement {
+                    detail: format!(
+                        "non-direct slice element `{elem:?}` nested inside {ctx} cannot be borrowed zero-copy without data loss"
+                    ),
+                })
+            }
+            AbiType::Struct(id) => {
+                for f in &module.structs[id.0].fields {
+                    check(module, &f.ty, ctx)?;
+                }
+                Ok(())
+            }
+            AbiType::Enum(id) => {
+                for v in &module.enums[id.0].variants {
+                    if let Some(p) = &v.payload {
+                        check(module, p, ctx)?;
+                    }
+                }
+                Ok(())
+            }
+            AbiType::Array(inner, _) | AbiType::Option(inner) => check(module, inner, ctx),
+            AbiType::Tuple(elems) => {
+                for e in elems {
+                    check(module, e, ctx)?;
+                }
+                Ok(())
+            }
+            AbiType::Result { ok, err } => {
+                check(module, ok, ctx)?;
+                check(module, err, ctx)
+            }
+            _ => Ok(()),
+        }
+    }
+    for s in &module.structs {
+        for f in &s.fields {
+            check(module, &f.ty, &format!("struct `{}.{}`", s.name, f.name))?;
+        }
+    }
+    for e in &module.enums {
+        for v in &e.variants {
+            if let Some(p) = &v.payload {
+                check(module, p, &format!("enum `{}::{}`", e.name, v.name))?;
+            }
+        }
+    }
+    for f in &module.functions {
+        for p in &f.params {
+            // Top-level slice params marshal via Vec; only nested slices inside aggregates fail.
+            if !matches!(p.ty, AbiType::Slice { .. }) {
+                check(module, &p.ty, &format!("param `{}.{}`", f.name, p.name))?;
+            }
+        }
+        check(module, &f.ret, &format!("return of `{}`", f.name))?;
+    }
+    Ok(())
+}
+
+fn emit_owned_buffer_raii(out: &mut String) {
+    out.push_str(
+        r#"/// Safe RAII wrapper over `SlimeOwnedBuffer` that calls the provenance allocator's
+/// `dealloc` hook at most once on drop.
+pub struct OwnedBuffer {
+    raw: ffi::SlimeOwnedBuffer,
+    alive: bool,
+    _not_send_sync: core::marker::PhantomData<*mut ()>,
+}
+
+const OWNED_BUF_FLAG_FREED: u32 = 1 << 0;
+const OWNED_BUF_FLAG_ZERO_SIZE: u32 = 1 << 1;
+
+impl OwnedBuffer {
+    pub fn from_raw(raw: ffi::SlimeOwnedBuffer) -> Self {
+        Self { raw, alive: true, _not_send_sync: core::marker::PhantomData }
+    }
+    pub fn len(&self) -> usize { self.raw.len }
+    pub fn is_empty(&self) -> bool { self.raw.len == 0 }
+    pub fn as_slice(&self) -> &[u8] {
+        if !self.alive || self.raw.len == 0 { return &[]; }
+        _slice_from_ffi(self.raw.ptr, self.raw.len)
+    }
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        if !self.alive || self.raw.len == 0 { return &mut []; }
+        _mut_slice_from_ffi(self.raw.ptr, self.raw.len)
+    }
+    pub fn try_free(mut self) -> Result<(), &'static str> {
+        self.release_inner()
+    }
+    fn release_inner(&mut self) -> Result<(), &'static str> {
+        if !self.alive || (self.raw.flags & OWNED_BUF_FLAG_FREED) != 0 {
+            return Err("OwnedBuffer already freed");
+        }
+        self.alive = false;
+        self.raw.flags |= OWNED_BUF_FLAG_FREED;
+        if (self.raw.flags & OWNED_BUF_FLAG_ZERO_SIZE) != 0 || self.raw.ptr.is_null() {
+            return Ok(());
+        }
+        if self.raw.provenance.vtable.is_null() {
+            return Err("OwnedBuffer missing allocator provenance vtable");
+        }
+        let vt = unsafe { &*(self.raw.provenance.vtable as *const ffi::SlimeMemResourceVtable) };
+        let Some(dealloc) = vt.dealloc else {
+            return Err("OwnedBuffer provenance vtable missing dealloc");
+        };
+        unsafe { dealloc(self.raw.provenance.ctx, self.raw.ptr as *mut core::ffi::c_void, self.raw.cap, self.raw.align); }
+        self.raw.ptr = core::ptr::null_mut();
+        self.raw.len = 0;
+        self.raw.cap = 0;
+        Ok(())
+    }
+}
+
+impl Drop for OwnedBuffer {
+    fn drop(&mut self) {
+        let _ = self.release_inner();
+    }
+}
+
+"#,
+    );
+}
+
 fn rs_crate_name(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() + 1);
+    let mut out = String::with_capacity(name.len() + 6);
     for ch in name.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
             out.push(ch);
@@ -2077,7 +2278,31 @@ fn rs_crate_name(name: &str) -> String {
     if out.as_bytes()[0].is_ascii_digit() {
         out.insert(0, '_');
     }
+    if is_rust_keyword(&out) {
+        out.push_str("_crate");
+    }
     out
+}
+
+fn rs_param_ident(name: &str) -> String {
+    if name.starts_with("__slime_") {
+        format!("p_{name}")
+    } else {
+        rs_ident(name)
+    }
+}
+
+fn is_rust_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "abstract" | "as" | "async" | "await" | "become" | "box" | "break" | "const"
+            | "continue" | "crate" | "do" | "dyn" | "else" | "enum" | "extern" | "false"
+            | "final" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "macro"
+            | "match" | "mod" | "move" | "mut" | "override" | "priv" | "pub" | "ref"
+            | "return" | "Self" | "self" | "static" | "struct" | "super" | "trait" | "true"
+            | "try" | "type" | "typeof" | "unsafe" | "unsized" | "use" | "virtual" | "where"
+            | "while" | "yield"
+    )
 }
 
 fn rs_ident(name: &str) -> String {
@@ -2085,14 +2310,7 @@ fn rs_ident(name: &str) -> String {
     if matches!(name, "self" | "Self" | "super" | "crate") {
         return format!("{name}_");
     }
-    if matches!(
-        name,
-        "as" | "async" | "await" | "break" | "const" | "continue" | "dyn"
-            | "else" | "enum" | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in"
-            | "let" | "loop" | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return"
-            | "static" | "struct" | "trait" | "true" | "type" | "unsafe" | "use" | "where"
-            | "while"
-    ) {
+    if is_rust_keyword(name) {
         format!("r#{name}")
     } else {
         name.to_owned()

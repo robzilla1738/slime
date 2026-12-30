@@ -234,8 +234,9 @@ fn defect_missing_cargo_metadata_and_abi_v1_handshake() {
         files.build_rs
     );
     assert!(
-        files.build_rs.contains("rerun-if-changed=p05_meta.h"),
-        "DEFECT: build.rs does not track C header changes:\n{}",
+        files.build_rs.contains("cargo:rerun-if-changed=")
+            && files.build_rs.contains("base.join(\"p05_meta.h\")"),
+        "DEFECT: build.rs does not track C header changes relative to resolved lib dir:\n{}",
         files.build_rs
     );
     assert!(

@@ -495,3 +495,387 @@ macro_rules! sample_mac { () => { 1 }; }
     assert!(pm.report.missing_capabilities.contains_key(R_BIND_PROC_MACRO));
     assert!(bind_rust_crate_from_json("{} trailing", &RustBindOptions::default()).is_err());
 }
+
+#[test]
+fn round2_regressions_rust_emit_defects_1_through_9() {
+    use slime_interop::AbiEnumVariant;
+
+    let rustc_bin = rustc();
+    let check_compiles_strict = |label: &str, name: &str, src: &str| {
+        let tmp = TmpDir::new(label);
+        let rs = tmp.0.join("lib.rs");
+        fs::write(&rs, src).expect("write lib.rs");
+        let out = Command::new(&rustc_bin)
+            .args([
+                "--edition=2021",
+                "--crate-type=lib",
+                "--crate-name",
+                name,
+                "-D",
+                "warnings",
+                "-o",
+            ])
+            .arg(tmp.0.join(format!("lib{name}.rlib")))
+            .arg(&rs)
+            .output()
+            .expect("rustc");
+        assert!(
+            out.status.success(),
+            "{label} failed rustc -D warnings:\n{}\n---SRC---\n{src}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // Defect #1: nested non-direct slice returns Err instead of silently dropping elements.
+    let mut m1 = ExportModule::new("nested_bool");
+    let batch = m1.add_struct(AbiStruct {
+        name: "BoolBatch".to_owned(),
+        fields: vec![AbiField {
+            name: "flags".to_owned(),
+            ty: AbiType::Slice { elem: Box::new(AbiType::Bool), mutable: false },
+            doc: None,
+        }],
+        doc: None,
+    });
+    m1.add_function(AbiFunc {
+        name: "take".to_owned(),
+        export_symbol: "nb_take".to_owned(),
+        params: vec![AbiParam { name: "b".to_owned(), ty: AbiType::Struct(batch) }],
+        ret: AbiType::Void,
+        no_alloc: false,
+        doc: None,
+    });
+    assert!(
+        emit_rust_cartridge(&m1, &RustEmitOptions::default(), |_, _| Passing::Value, |_| None).is_err(),
+        "nested non-direct slice in struct must return Err"
+    );
+
+    // Defect #2: mutable slice inside struct uses as_mut_ptr (no `.as_ptr() as *mut _`).
+    let mut m2 = ExportModule::new("mut_slice_struct");
+    let mb = m2.add_struct(AbiStruct {
+        name: "MutBuf".to_owned(),
+        fields: vec![AbiField {
+            name: "buf".to_owned(),
+            ty: AbiType::Slice { elem: Box::new(AbiType::U8), mutable: true },
+            doc: None,
+        }],
+        doc: None,
+    });
+    m2.add_function(AbiFunc {
+        name: "fill".to_owned(),
+        export_symbol: "ms_fill".to_owned(),
+        params: vec![AbiParam { name: "b".to_owned(), ty: AbiType::Struct(mb) }],
+        ret: AbiType::Void,
+        no_alloc: false,
+        doc: None,
+    });
+    let f2 = emit_rust_cartridge(&m2, &RustEmitOptions::default(), |_, _| Passing::Value, |_| None)
+        .expect("emit mut_slice_struct");
+    assert!(!f2.lib_rs.contains(".as_ptr() as *mut _"), "{}", f2.lib_rs);
+    check_compiles_strict("r2_d2", "mut_slice_struct", &f2.lib_rs);
+
+    // Defect #3: Array<Handle, 2> compiles cleanly.
+    let mut m3 = ExportModule::new("arr_handle");
+    let h = m3.add_handle(OpaqueHandle {
+        name: "Tok".to_owned(),
+        destroy_symbol: "tok_drop".to_owned(),
+        doc: None,
+    });
+    m3.add_function(AbiFunc {
+        name: "consume_pair".to_owned(),
+        export_symbol: "ah_consume".to_owned(),
+        params: vec![AbiParam {
+            name: "pair".to_owned(),
+            ty: AbiType::Array(Box::new(AbiType::Handle(h)), 2),
+        }],
+        ret: AbiType::Void,
+        no_alloc: false,
+        doc: None,
+    });
+    let f3 = emit_rust_cartridge(&m3, &RustEmitOptions::default(), |_, _| Passing::Value, |_| Some((16, 8)))
+        .expect("emit arr_handle");
+    check_compiles_strict("r2_d3", "arr_handle", &f3.lib_rs);
+
+    // Defect #4 & #5: Rust 2021 keywords + shadow-prone param names compile under -D warnings.
+    let mut m4 = ExportModule::new("kw_shadow");
+    let hk = m4.add_handle(OpaqueHandle {
+        name: "World".to_owned(),
+        destroy_symbol: "world_drop".to_owned(),
+        doc: None,
+    });
+    let params: Vec<AbiParam> = [
+        "abstract", "become", "box", "final", "macro", "override", "priv", "typeof", "unsized",
+        "yield", "_out", "_ret", "slime_out",
+    ]
+    .iter()
+    .map(|n| AbiParam { name: (*n).to_owned(), ty: AbiType::I32 })
+    .collect();
+    m4.add_function(AbiFunc {
+        name: "make".to_owned(),
+        export_symbol: "kw_make".to_owned(),
+        params,
+        ret: AbiType::Handle(hk),
+        no_alloc: false,
+        doc: None,
+    });
+    let f4 = emit_rust_cartridge(&m4, &RustEmitOptions::default(), |_, _| Passing::Value, |_| Some((16, 8)))
+        .expect("emit kw_shadow");
+    check_compiles_strict("r2_d45", "kw_shadow", &f4.lib_rs);
+
+    // Defect #6: opaque handles must be !Send and !Sync.
+    assert!(f4.lib_rs.contains("PhantomData<*mut ()>"), "{}", f4.lib_rs);
+    let send_chk = format!(
+        "{}\nfn _chk() {{ fn s<T: Send>() {{}} s::<World>(); }}",
+        f4.lib_rs
+    );
+    let tmp6 = TmpDir::new("r2_d6_notsend");
+    let rs6 = tmp6.0.join("lib.rs");
+    fs::write(&rs6, send_chk).expect("write");
+    let out6 = Command::new(&rustc_bin)
+        .args(["--edition=2021", "--crate-type=lib", "--crate-name=kw_shadow", "-o"])
+        .arg(tmp6.0.join("libkw_shadow.rlib"))
+        .arg(&rs6)
+        .output()
+        .expect("rustc send check");
+    assert!(!out6.status.success(), "opaque handle World must NOT implement Send!");
+
+    // Defect #7 & #9: OwnedBuffer + Callback(Str) + payload enum compiles under -D warnings,
+    // has safe RAII OwnedBuffer::try_free/Drop, and layout asserts on SlimeStr/SlimeOwnedBuffer.
+    let mut m7 = ExportModule::new("owned_cb");
+    let ev = m7.add_enum(slime_interop::AbiEnum {
+        name: "Ev".to_owned(),
+        variants: vec![
+            AbiEnumVariant { name: "Empty".to_owned(), tag: 0, payload: None },
+            AbiEnumVariant { name: "Val".to_owned(), tag: 1, payload: Some(AbiType::I64) },
+        ],
+        doc: None,
+    });
+    m7.add_function(AbiFunc {
+        name: "get_buf".to_owned(),
+        export_symbol: "oc_buf".to_owned(),
+        params: vec![AbiParam {
+            name: "cb".to_owned(),
+            ty: AbiType::Callback {
+                params: vec![AbiType::Str],
+                ret: Box::new(AbiType::Void),
+                thread_safe: true,
+                reentrant: false,
+            },
+        }],
+        ret: AbiType::OwnedBuffer,
+        no_alloc: false,
+        doc: None,
+    });
+    m7.add_function(AbiFunc {
+        name: "take_ev".to_owned(),
+        export_symbol: "oc_ev".to_owned(),
+        params: vec![AbiParam { name: "e".to_owned(), ty: AbiType::Enum(ev) }],
+        ret: AbiType::Void,
+        no_alloc: false,
+        doc: None,
+    });
+    let f7 = emit_rust_cartridge(&m7, &RustEmitOptions::default(), |_, _| Passing::Value, |_| None)
+        .expect("emit owned_cb");
+    assert!(f7.lib_rs.contains("pub struct OwnedBuffer"), "{}", f7.lib_rs);
+    assert!(f7.lib_rs.contains("offset_of!(SlimeOwnedBuffer, provenance)"), "{}", f7.lib_rs);
+    assert!(f7.lib_rs.contains("size_of::<SlimeStr>()"), "{}", f7.lib_rs);
+    check_compiles_strict("r2_d79", "owned_cb", &f7.lib_rs);
+
+    // Execute OwnedBuffer::try_free verifying dealloc runs exactly once.
+    let tmp9 = TmpDir::new("r2_d9_owned_buf");
+    let c_stub = tmp9.0.join("stub.c");
+    fs::write(
+        &c_stub,
+        "#include <stdint.h>\n#include <stdlib.h>\ntypedef struct { void* (*a)(void*,size_t,size_t); void* (*r)(void*,void*,size_t,size_t,size_t); void (*d)(void*,void*,size_t,size_t); } VT;\ntypedef struct { uint64_t o; const VT* v; void* c; } P;\ntypedef struct { uint8_t* ptr; size_t len, cap, align; uint32_t flags, res; P prov; } OB;\nOB oc_buf(const void* cb) { (void)cb; OB z = {0}; return z; }\nvoid oc_ev(const void* e) { (void)e; }\n",
+    )
+    .expect("stub.c");
+    let obj9 = tmp9.0.join("stub.o");
+    let lib9 = tmp9.0.join("libowned_cb.a");
+    assert!(Command::new("cc").args(["-c"]).arg(&c_stub).arg("-o").arg(&obj9).status().expect("cc").success());
+    assert!(Command::new("ar").args(["rcs"]).arg(&lib9).arg(&obj9).status().expect("ar").success());
+    fs::create_dir_all(tmp9.0.join("src")).expect("mkdir");
+    fs::write(tmp9.0.join("Cargo.toml"), &f7.cargo_toml).expect("Cargo.toml");
+    fs::write(tmp9.0.join("build.rs"), &f7.build_rs).expect("build.rs");
+    fs::write(tmp9.0.join("src/lib.rs"), &f7.lib_rs).expect("lib.rs");
+    let mut run_tests = f7.lib_rs.clone();
+    run_tests.push_str(
+        r#"
+#[test]
+fn owned_buffer_drop_calls_dealloc_once() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static FREES: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn my_dealloc(_ctx: *mut core::ffi::c_void, _ptr: *mut core::ffi::c_void, _sz: usize, _al: usize) {
+        FREES.fetch_add(1, Ordering::SeqCst);
+    }
+    static VT: ffi::SlimeMemResourceVtable = ffi::SlimeMemResourceVtable { alloc: None, realloc: None, dealloc: Some(my_dealloc) };
+    let mut dummy = 0u8;
+    let raw = ffi::SlimeOwnedBuffer {
+        ptr: &mut dummy, len: 1, cap: 1, align: 1, flags: 0, reserved: 0,
+        provenance: ffi::SlimeAllocProvenance { owner_id: 7, vtable: (&VT as *const _) as *const core::ffi::c_void, ctx: core::ptr::null_mut() },
+    };
+    let buf = OwnedBuffer::from_raw(raw);
+    assert_eq!(buf.try_free(), Ok(()));
+    assert_eq!(FREES.load(Ordering::SeqCst), 1);
+}
+"#,
+    );
+    fs::write(tmp9.0.join("src/lib.rs"), &run_tests).expect("lib.rs with test");
+    let out9 = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+        .args(["test", "--offline", "--manifest-path"])
+        .arg(tmp9.0.join("Cargo.toml"))
+        .output()
+        .expect("cargo test owned_buf");
+    assert!(
+        out9.status.success(),
+        "owned_buf test failed:\n{}\n{}",
+        String::from_utf8_lossy(&out9.stdout),
+        String::from_utf8_lossy(&out9.stderr)
+    );
+
+    // Defect #8: link_lib_name injection rejected; keyword crate name sanitized; build.rs joins dir.
+    let m8_bad = ExportModule::new("ok_mod");
+    assert!(emit_rust_cartridge(
+        &m8_bad,
+        &RustEmitOptions { link_lib_name: "bad\"name".to_owned(), ..Default::default() },
+        |_, _| Passing::Value,
+        |_| None
+    )
+    .is_err());
+    let m8_kw = ExportModule::new("fn");
+    let f8 = emit_rust_cartridge(&m8_kw, &RustEmitOptions::default(), |_, _| Passing::Value, |_| None)
+        .expect("emit fn module");
+    assert!(f8.cargo_toml.contains("name = \"fn_crate\""), "{}", f8.cargo_toml);
+    assert!(f8.build_rs.contains("base.join(\"lib"), "{}", f8.build_rs);
+}
+
+#[test]
+fn round2_regressions_rust_bind_defects_10_through_14() {
+    let Some(rustdoc) = nightly_rustdoc() else {
+        eprintln!("SKIP: nightly rustdoc not installed");
+        return;
+    };
+    let tmp = TmpDir::new("r2_rust_bind");
+    let src = tmp.0.join("lib.rs");
+    fs::write(
+        &src,
+        r#"
+#![allow(dead_code)]
+
+pub mod sub {
+    pub struct Engine { x: i32 }
+    impl Engine {
+        pub fn new(x: i32) -> Self { Self { x } }
+        pub fn get(&self) -> i32 { self.x }
+    }
+    pub fn twice(x: i32) -> i32 { x * 2 }
+}
+
+pub struct Meters(pub f64);
+pub struct Borrowed<'a>(pub &'a str);
+pub struct Fixed<const N: usize> { pub data: [u8; N] }
+
+pub struct StrIter { n: usize }
+impl Iterator for StrIter {
+    type Item = String;
+    fn next(&mut self) -> Option<String> {
+        if self.n == 0 { None } else { self.n -= 1; Some("x".to_owned()) }
+    }
+}
+
+pub struct NumIter { n: i64 }
+impl Iterator for NumIter {
+    type Item = i64;
+    fn next(&mut self) -> Option<i64> {
+        let v = self.n;
+        self.n += 1;
+        Some(v)
+    }
+}
+
+pub async fn hash_str(s: &str) -> usize { s.len() }
+pub async fn triple(x: i32) -> i32 { x * 3 }
+"#,
+    )
+    .expect("write lib.rs");
+
+    let st = Command::new(&rustdoc)
+        .args(["--edition=2021", "--crate-type=lib", "--crate-name=sub_crate"])
+        .arg(&src)
+        .args(["-Z", "unstable-options", "--output-format", "json", "-o"])
+        .arg(&tmp.0)
+        .status()
+        .expect("rustdoc");
+    assert!(st.success(), "rustdoc failed");
+    let json = fs::read_to_string(tmp.0.join("sub_crate.json")).expect("read json");
+    let bound = bind_rust_crate_from_json(
+        &json,
+        &RustBindOptions {
+            cargo_package_name: Some("sub-crate".to_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("bind");
+
+    // #10: @linear handle matches bind.rs convention (MutPtr<u8> + destructuring close).
+    assert!(bound.slime_lib.contains("pub fn as_ptr(self) -> MutPtr<u8> { self.raw }"), "{}", bound.slime_lib);
+    assert!(bound.slime_lib.contains("let Engine { raw } = self"), "{}", bound.slime_lib);
+
+    // #11: async scalar return serialized, async &str skipped (no dangling extern),
+    // Iterator::Item = String skipped (no dangling extern), Iterator::Item = i64 uses MutPtr<i64>.
+    assert!(bound.shim_lib_rs.contains("v.to_le_bytes()"), "{}", bound.shim_lib_rs);
+    assert!(!bound.slime_lib.contains("hash_str_start"), "dangling async extern:\n{}", bound.slime_lib);
+    assert!(!bound.slime_lib.contains("striter_next"), "dangling iterator extern:\n{}", bound.slime_lib);
+    assert!(
+        bound.slime_lib.contains("extern \"c\" fn slime_sub_crate_numiter_next(it: MutPtr<u8>, out: MutPtr<i64>) -> i32"),
+        "{}",
+        bound.slime_lib
+    );
+
+    // #12: submodule paths preserved & hyphenated Cargo dep emitted.
+    assert!(bound.shim_lib_rs.contains("sub_crate::sub::Engine"), "{}", bound.shim_lib_rs);
+    assert!(bound.shim_lib_rs.contains("sub_crate::sub::twice"), "{}", bound.shim_lib_rs);
+    assert!(bound.shim_lib_rs.contains("slime_sub_crate_sub_twice"), "{}", bound.shim_lib_rs);
+    assert!(bound.shim_cargo_toml.contains("sub-crate = \"="), "{}", bound.shim_cargo_toml);
+
+    // #13: tuple struct fields preserved.
+    assert!(
+        bound.slime_lib.contains("pub struct Meters {\n    pub _0: f64,\n}"),
+        "{}",
+        bound.slime_lib
+    );
+
+    // #14: lifetime & const-generic structs skipped without broken drop shims.
+    assert!(!bound.shim_lib_rs.contains("Borrowed"), "broken lifetime drop shim:\n{}", bound.shim_lib_rs);
+    assert!(!bound.shim_lib_rs.contains("Fixed"), "broken const-generic shim:\n{}", bound.shim_lib_rs);
+    assert!(bound.report.missing_capabilities.contains_key(slime_interop::R_BIND_LIFETIME_RETURN), "{}", bound.report.to_human());
+    assert!(bound.report.missing_capabilities.contains_key(slime_interop::R_BIND_CONST_GENERIC), "{}", bound.report.to_human());
+
+    // Compile generated shim against actual rlib!
+    let rustc_bin = rustc();
+    let rlib = tmp.0.join("libsub_crate.rlib");
+    assert!(
+        Command::new(&rustc_bin)
+            .args(["--edition=2021", "--crate-type=lib", "--crate-name=sub_crate", "-o"])
+            .arg(&rlib)
+            .arg(&src)
+            .status()
+            .expect("rustc sub_crate")
+            .success()
+    );
+    let shim_rs = tmp.0.join("shim.rs");
+    fs::write(&shim_rs, &bound.shim_lib_rs).expect("write shim");
+    let shim_out = Command::new(&rustc_bin)
+        .args(["--edition=2021", "--crate-type=staticlib", "--crate-name=sub_crate_slime_shim", "--extern"])
+        .arg(format!("sub_crate={}", rlib.display()))
+        .arg("-o")
+        .arg(tmp.0.join("libsub_crate_slime_shim.a"))
+        .arg(&shim_rs)
+        .output()
+        .expect("rustc shim");
+    assert!(
+        shim_out.status.success(),
+        "r2 shim failed rustc:\n{}\n---SHIM---\n{}",
+        String::from_utf8_lossy(&shim_out.stderr),
+        bound.shim_lib_rs
+    );
+}
