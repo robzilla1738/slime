@@ -702,6 +702,7 @@ pub(crate) fn emit_module_inner(
         }
     }
 
+    let mut compute_decls = std::collections::BTreeSet::new();
     for batch in batches {
         let func = m.func_by_name(&batch.function)
             .ok_or_else(|| CodegenError::new(format!("compute function {} unavailable in this profile", batch.function)))?;
@@ -719,18 +720,43 @@ pub(crate) fn emit_module_inner(
                 return Err(CodegenError::new("forced SIMD batch requires simd128"));
             }
             let vector = format!("{}_simd", batch.symbol);
-            let plan = compute::vector_plan(func, &batch.buffers, options.target)
-                .ok_or_else(|| CodegenError::new("unsupported SIMD batch after lowering"))?;
+            let plan = compute::vector_plan_full(func, &batch.buffers, options.target)
+                .map_err(|report| CodegenError::new(format!("unsupported SIMD batch after lowering: {report}")))?;
             if native_maps {
-                compute::append_scalar(&mut out, &batch.symbol);
+                compute::append_scalar_bytes(&mut out, &batch.symbol, plan.elem_bytes());
                 exported.push(format!("{}_scalar", batch.symbol));
             }
-            compute::append_simd(&mut out, &batch.symbol, &plan, options.target);
-            exported.push(vector);
+            let mut batch_decls = std::collections::BTreeSet::new();
+            let base_lanes = 128 / plan.elem_bits();
             if native_maps {
-                compute::append_auto(&mut out, &batch.symbol);
+                // Keep `{symbol}_simd` directly at 128-bit for existing C ABI and
+                // disassembly checks, and emit wider feature-selected variants
+                // (`_simd_w256`, `_simd_w512`) whenever the resolved CPU supports them.
+                let cold_true = tbaa.cold_trap_true();
+                compute::append_simd_width_named(&mut out, &batch.symbol, "_simd", 128, &plan, &cold_true, &mut batch_decls);
+                exported.push(vector);
+                let mut wide_best = None;
+                for w in resolved_cpu.legal_vector_widths_bits(triple) {
+                    if w > 128 {
+                        compute::append_simd_width(&mut out, &batch.symbol, w, &plan, &cold_true, &mut batch_decls);
+                        let wide_sym = format!("{}_simd_w{w}", batch.symbol);
+                        exported.push(wide_sym);
+                        wide_best = Some((format!("_simd_w{w}"), w / plan.elem_bits()));
+                    }
+                }
+                let (auto_suffix, auto_lanes) = wide_best.unwrap_or_else(|| ("_simd".to_owned(), base_lanes));
+                compute::append_auto_target(&mut out, &batch.symbol, &auto_suffix, auto_lanes);
                 exported.push(format!("{}_auto", batch.symbol));
+                compute_decls.extend(batch_decls);
+            } else {
+                compute::append_simd(&mut out, &batch.symbol, &plan, options.target);
+                exported.push(vector);
             }
+        }
+    }
+    for decl in compute_decls {
+        if !out.contains(&decl) {
+            let _ = writeln!(out, "{decl}");
         }
     }
 

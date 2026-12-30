@@ -4,8 +4,15 @@ use slime_gpu::CompiledGpuBundle;
 use slime_llvm::emit::compute::{Batch, Buffer};
 use std::path::Path;
 
+struct NativeBatchSig {
+    symbol: String,
+    c_ty: &'static str,
+    elem_bits: u32,
+}
+
 pub struct Compute {
     pub batches: Vec<Batch>,
+    native_sigs: Vec<NativeBatchSig>,
     descriptors: Vec<String>,
     simd: bool,
 }
@@ -21,6 +28,7 @@ pub fn prepare(
     let missing = "--emit-compute requires a value-returning @cpu_gpu kernel";
     let shaders = shaders.ok_or(missing)?;
     let mut batches = Vec::new();
+    let mut native_sigs = Vec::new();
     let mut descriptors = Vec::new();
     let mut symbols = std::collections::BTreeSet::new();
     let mut reserve = |symbol: &str| {
@@ -116,7 +124,14 @@ pub fn prepare(
                 slime_llvm::emit::compute::simd_op(function, &buffers).is_some()
             };
         if native && !vectorized {
-            return Err(format!("native SIMD requires straight-line strict f32 arithmetic (+, -, *, /) using both storage arguments, unsupported kernel {name}"));
+            let reason = slime_llvm::emit::compute::explain_native_simd_miss(function, &buffers)
+                .map_or_else(
+                    || format!("unsupported kernel {name}"),
+                    |r| format!("{} ({})", r.message, r.hint),
+                );
+            return Err(format!(
+                "native SIMD requires straight-line strict arithmetic using both storage arguments: {reason}"
+            ));
         }
         let vector_flag = if vectorized { ",simd:true" } else { "" };
         descriptors.push(format!(
@@ -135,6 +150,22 @@ pub fn prepare(
         if !native {
             exports.push(symbol.clone());
         }
+        let (c_ty, elem_bits) = match function.ret_ty {
+            slime_mir::Type::F32 => ("float", 32),
+            slime_mir::Type::F64 => ("double", 64),
+            slime_mir::Type::I32 => ("int32_t", 32),
+            slime_mir::Type::U32 => ("uint32_t", 32),
+            slime_mir::Type::I64 => ("int64_t", 64),
+            slime_mir::Type::U64 => ("uint64_t", 64),
+            _ => ("float", 32),
+        };
+        if native {
+            native_sigs.push(NativeBatchSig {
+                symbol: symbol.clone(),
+                c_ty,
+                elem_bits,
+            });
+        }
         batches.push(Batch {
             function: entry.source_name.clone(),
             symbol,
@@ -147,13 +178,14 @@ pub fn prepare(
     }
     Ok(Compute {
         batches,
+        native_sigs,
         descriptors,
         simd,
     })
 }
 
 impl Compute {
-    pub fn append_native_header(&self, header: &mut String) {
+    pub fn append_native_header(&self, header: &mut String, legal_widths_bits: &[u32]) {
         use std::fmt::Write;
         header.push_str(
             r#"
@@ -161,21 +193,31 @@ impl Compute {
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* Supply count floats per array, with output disjoint from both inputs.
-   _simd returns count / 4 groups after writing all results including the tail.
-   _scalar returns count. Minimum counts are 4 and 1 respectively.
-   _auto returns count and selects SIMD when at least one group fits.
+/* Supply count elements of the declared type per array, with output disjoint
+   from both inputs. _simd (128-bit) and _simd_w{256,512} (when emitted for the
+   target CPU) return count / lanes groups after writing all results including
+   the scalar tail. _scalar returns count. _auto returns count and dispatches
+   once to the widest legal SIMD variant when at least one vector group fits.
    Zero means rejected with no writes. Maximum count is INT32_MAX. */
 "#,
         );
-        for batch in &self.batches {
+        for sig in &self.native_sigs {
             let _ = writeln!(
                 header,
-                "uint32_t {0}_simd(uint32_t count, const float *a, const float *b, float *out);\n\
-                 uint32_t {0}_scalar(uint32_t count, const float *a, const float *b, float *out);\n\
-                 uint32_t {0}_auto(uint32_t count, const float *a, const float *b, float *out);",
-                batch.symbol
+                "uint32_t {0}_simd(uint32_t count, const {1} *a, const {1} *b, {1} *out);\n\
+                 uint32_t {0}_scalar(uint32_t count, const {1} *a, const {1} *b, {1} *out);\n\
+                 uint32_t {0}_auto(uint32_t count, const {1} *a, const {1} *b, {1} *out);",
+                sig.symbol, sig.c_ty
             );
+            for &w in legal_widths_bits {
+                if w > 128 && (w / sig.elem_bits) >= 2 {
+                    let _ = writeln!(
+                        header,
+                        "uint32_t {0}_simd_w{w}(uint32_t count, const {1} *a, const {1} *b, {1} *out);",
+                        sig.symbol, sig.c_ty
+                    );
+                }
+            }
         }
         header.push_str("#ifdef __cplusplus\n}\n#endif\n");
     }
@@ -246,5 +288,66 @@ extern "C" {
             artifacts.push(path.display().to_string());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Compute, NativeBatchSig};
+
+    #[test]
+    fn append_native_header_matches_element_types_and_legal_widths() {
+        let compute = Compute {
+            batches: Vec::new(),
+            native_sigs: vec![
+                NativeBatchSig {
+                    symbol: "slime_map_f32".into(),
+                    c_ty: "float",
+                    elem_bits: 32,
+                },
+                NativeBatchSig {
+                    symbol: "slime_map_f64".into(),
+                    c_ty: "double",
+                    elem_bits: 64,
+                },
+                NativeBatchSig {
+                    symbol: "slime_map_i32".into(),
+                    c_ty: "int32_t",
+                    elem_bits: 32,
+                },
+                NativeBatchSig {
+                    symbol: "slime_map_u64".into(),
+                    c_ty: "uint64_t",
+                    elem_bits: 64,
+                },
+            ],
+            descriptors: Vec::new(),
+            simd: true,
+        };
+        let mut hdr = String::new();
+        compute.append_native_header(&mut hdr, &[128, 256, 512]);
+        assert!(hdr.contains(
+            "uint32_t slime_map_f32_simd(uint32_t count, const float *a, const float *b, float *out);"
+        ));
+        assert!(hdr.contains(
+            "uint32_t slime_map_f64_simd(uint32_t count, const double *a, const double *b, double *out);"
+        ));
+        assert!(hdr.contains(
+            "uint32_t slime_map_i32_scalar(uint32_t count, const int32_t *a, const int32_t *b, int32_t *out);"
+        ));
+        assert!(hdr.contains(
+            "uint32_t slime_map_u64_auto(uint32_t count, const uint64_t *a, const uint64_t *b, uint64_t *out);"
+        ));
+        assert!(hdr.contains(
+            "uint32_t slime_map_i32_simd_w256(uint32_t count, const int32_t *a, const int32_t *b, int32_t *out);"
+        ));
+        assert!(hdr.contains(
+            "uint32_t slime_map_f64_simd_w512(uint32_t count, const double *a, const double *b, double *out);"
+        ));
+        assert!(!hdr.contains("_simd_w128("));
+        let mut sse = String::new();
+        compute.append_native_header(&mut sse, &[128]);
+        assert!(!sse.contains("_simd_w256("));
+        assert!(!sse.contains("_simd_w512("));
     }
 }
