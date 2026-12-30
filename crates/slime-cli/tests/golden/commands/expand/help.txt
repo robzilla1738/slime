@@ -1,0 +1,2 @@
+slime expand <file> [--target native|web] [--origins] [--sizes] [--json] [--out FILE]
+                                                 Expand @derive_fn derivations into standalone source

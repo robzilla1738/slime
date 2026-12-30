@@ -6,7 +6,7 @@
 //! `std::string_view`, `std::vector<T>`, `std::span<T>`) with zero-copy view
 //! lowering across an `extern "C"` exception-contained shim.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -68,10 +68,12 @@ pub struct CppMethod {
 /// Extracted C++ class or template specialization metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CppClass {
-    /// Class or specialization name.
+    /// Class or specialization name (e.g. `"Box<int>"`).
     pub name: String,
     /// True for `ClassTemplateSpecializationDecl`.
     pub is_template_inst: bool,
+    /// Public non-copy/non-move constructors extracted from the declaration.
+    pub ctors: Vec<CppMethod>,
     /// Public methods extracted from the declaration.
     pub methods: Vec<CppMethod>,
 }
@@ -168,6 +170,7 @@ fn node_is_noexcept(node: &Json, qt: &str) -> bool {
 struct CppWalkState<'a> {
     target_key: &'a Path,
     last_file: Option<String>,
+    ns_stack: Vec<String>,
     seen_classes: BTreeSet<String>,
     seen_funcs: BTreeSet<String>,
     classes: Vec<CppClass>,
@@ -175,6 +178,14 @@ struct CppWalkState<'a> {
 }
 
 impl CppWalkState<'_> {
+    fn qualify(&self, name: &str) -> String {
+        if self.ns_stack.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}::{name}", self.ns_stack.join("::"))
+        }
+    }
+
     fn walk(&mut self, node: &Json, in_template: bool, cur_class: Option<usize>) {
         if let Some(f) = loc_file(node) {
             self.last_file = Some(f.to_owned());
@@ -189,6 +200,22 @@ impl CppWalkState<'_> {
         }
 
         match kind {
+            "NamespaceDecl" => {
+                let name = node.get("name").and_then(Json::as_str).unwrap_or("");
+                let pushed = !name.is_empty();
+                if pushed {
+                    self.ns_stack.push(name.to_owned());
+                }
+                if let Some(inner) = node.get("inner").and_then(Json::as_array) {
+                    for child in inner {
+                        self.walk(child, in_template, cur_class);
+                    }
+                }
+                if pushed {
+                    self.ns_stack.pop();
+                }
+                return;
+            }
             "ClassTemplateDecl" | "FunctionTemplateDecl" => {
                 if let Some(inner) = node.get("inner").and_then(Json::as_array) {
                     for child in inner {
@@ -199,7 +226,13 @@ impl CppWalkState<'_> {
                 return;
             }
             "CXXRecordDecl" | "ClassTemplateSpecializationDecl" => {
-                let name = node.get("name").and_then(Json::as_str).unwrap_or("");
+                let raw_name = node.get("name").and_then(Json::as_str).unwrap_or("");
+                let qual_raw = self.qualify(raw_name);
+                let name = if kind == "ClassTemplateSpecializationDecl" {
+                    format_template_spec_name(&qual_raw, node)
+                } else {
+                    qual_raw
+                };
                 let has_def = node
                     .get("completeDefinition")
                     .and_then(Json::as_bool)
@@ -209,13 +242,14 @@ impl CppWalkState<'_> {
                 if in_target
                     && !in_template
                     && has_def
-                    && !name.is_empty()
-                    && !name.starts_with('_')
-                    && self.seen_classes.insert(name.to_owned())
+                    && !raw_name.is_empty()
+                    && !raw_name.starts_with('_')
+                    && self.seen_classes.insert(name.clone())
                 {
                     self.classes.push(CppClass {
-                        name: name.to_owned(),
+                        name,
                         is_template_inst: kind == "ClassTemplateSpecializationDecl",
+                        ctors: Vec::new(),
                         methods: Vec::new(),
                     });
                     next_class = Some(self.classes.len() - 1);
@@ -227,17 +261,56 @@ impl CppWalkState<'_> {
                 }
                 return;
             }
+            "CXXConstructorDecl" => {
+                if in_target && !in_template {
+                    if let Some(ci) = cur_class {
+                        let access = node.get("access").and_then(Json::as_str).unwrap_or("public");
+                        let deleted = node.get("explicitlyDeleted").and_then(Json::as_bool).unwrap_or(false);
+                        if access == "public" && !deleted {
+                            let qt = node
+                                .get("type")
+                                .and_then(|t| t.get("qualType"))
+                                .and_then(Json::as_str)
+                                .unwrap_or("");
+                            let (_, params, _) = split_cpp_fn_sig(qt);
+                            let full_name = &self.classes[ci].name;
+                            let base_name = full_name.split('<').next().unwrap_or(full_name);
+                            let short_name = base_name.rsplit("::").next().unwrap_or(base_name);
+                            if !is_copy_or_move_ctor(&params, full_name, base_name, short_name) {
+                                self.classes[ci].ctors.push(CppMethod {
+                                    name: "new".to_owned(),
+                                    ret_type: "void *".to_owned(),
+                                    params,
+                                    is_noexcept: node_is_noexcept(node, qt),
+                                    is_const: false,
+                                });
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             "CXXMethodDecl" => {
                 if in_target && !in_template {
                     if let Some(ci) = cur_class {
                         let access = node.get("access").and_then(Json::as_str).unwrap_or("public");
+                        let deleted = node.get("explicitlyDeleted").and_then(Json::as_bool).unwrap_or(false);
                         let name = node.get("name").and_then(Json::as_str).unwrap_or("");
+                        let cls_base = self.classes[ci]
+                            .name
+                            .split('<')
+                            .next()
+                            .unwrap_or(&self.classes[ci].name);
+                        let cls_short = cls_base.rsplit("::").next().unwrap_or(cls_base);
                         if access == "public"
+                            && !deleted
                             && !name.is_empty()
                             && !name.starts_with('_')
                             && !name.starts_with('~')
                             && !name.starts_with("operator")
                             && name != self.classes[ci].name
+                            && name != cls_base
+                            && name != cls_short
                         {
                             let qt = node
                                 .get("type")
@@ -259,25 +332,25 @@ impl CppWalkState<'_> {
             }
             "FunctionDecl" => {
                 if in_target && !in_template && cur_class.is_none() {
-                    let name = node.get("name").and_then(Json::as_str).unwrap_or("");
-                    if !name.is_empty()
-                        && !name.starts_with('_')
-                        && !name.starts_with("operator")
-                        && self.seen_funcs.insert(name.to_owned())
-                    {
-                        let qt = node
-                            .get("type")
-                            .and_then(|t| t.get("qualType"))
-                            .and_then(Json::as_str)
-                            .unwrap_or("");
-                        let (ret_type, params, is_const) = split_cpp_fn_sig(qt);
-                        self.functions.push(CppMethod {
-                            name: name.to_owned(),
-                            ret_type,
-                            params,
-                            is_noexcept: node_is_noexcept(node, qt),
-                            is_const,
-                        });
+                    let raw_name = node.get("name").and_then(Json::as_str).unwrap_or("");
+                    let deleted = node.get("explicitlyDeleted").and_then(Json::as_bool).unwrap_or(false);
+                    if !deleted && !raw_name.is_empty() && !raw_name.starts_with('_') && !raw_name.starts_with("operator") {
+                        let name = self.qualify(raw_name);
+                        if self.seen_funcs.insert(name.clone()) {
+                            let qt = node
+                                .get("type")
+                                .and_then(|t| t.get("qualType"))
+                                .and_then(Json::as_str)
+                                .unwrap_or("");
+                            let (ret_type, params, is_const) = split_cpp_fn_sig(qt);
+                            self.functions.push(CppMethod {
+                                name,
+                                ret_type,
+                                params,
+                                is_noexcept: node_is_noexcept(node, qt),
+                                is_const,
+                            });
+                        }
                     }
                 }
                 return;
@@ -306,6 +379,7 @@ pub fn parse_cpp_ast_summary(
     let mut state = CppWalkState {
         target_key: &target_key,
         last_file: None,
+        ns_stack: Vec::new(),
         seen_classes: BTreeSet::new(),
         seen_funcs: BTreeSet::new(),
         classes: Vec::new(),
@@ -317,18 +391,55 @@ pub fn parse_cpp_ast_summary(
 
     let header_file = header_path.to_string_lossy();
     let pkg = sanitize_cpp_ident(package_name);
+    let uses_span = classes
+        .iter()
+        .flat_map(|c| c.ctors.iter().chain(c.methods.iter()))
+        .chain(functions.iter())
+        .flat_map(|m| m.params.iter())
+        .any(|p| matches!(classify_cpp_param(&p.qual_type), CppParamLowering::Span { .. }));
+    let uses_vec = classes
+        .iter()
+        .flat_map(|c| c.ctors.iter().chain(c.methods.iter()))
+        .chain(functions.iter())
+        .flat_map(|m| m.params.iter())
+        .any(|p| matches!(classify_cpp_param(&p.qual_type), CppParamLowering::ConstVector { .. }));
     let mut shim = String::new();
     let _ = writeln!(shim, "// Generated exception-safe C++ -> C shim for `{package_name}`.");
     let _ = writeln!(shim, "#include \"{header_file}\"");
-    shim.push_str("#include \"slime_abi_v1.h\"\n#include <cstddef>\n#include <cstdint>\n#include <stdexcept>\n#include <string_view>\n#include <vector>\n\n");
+    shim.push_str("#include \"slime_abi_v1.h\"\n#include <cstddef>\n#include <cstdint>\n#include <stdexcept>\n#include <string_view>\n#include <vector>\n");
+    if uses_span {
+        shim.push_str("#if __cplusplus >= 202002L\n#include <span>\n#endif\n");
+    }
+    if uses_vec {
+        shim.push_str(
+            "\ntemplate <typename T>\n\
+             static std::vector<T> slime_cpp_vec_from_slice(const T *ptr, size_t len) {\n\
+             \x20   if (!ptr || len == 0) return {};\n\
+             \x20   std::vector<T> v;\n\
+             \x20   if (len > v.max_size()) throw std::length_error(\"slice exceeds vector max_size\");\n\
+             \x20   v.assign(ptr, ptr + len);\n\
+             \x20   return v;\n\
+             }\n",
+        );
+    }
+    shim.push('\n');
     shim.push_str("extern \"C\" {\n");
     for cls in &classes {
         let cname = sanitize_cpp_ident(&cls.name);
         let _ = writeln!(shim, "// class `{}` (template_inst={})", cls.name, cls.is_template_inst);
+        for (ci, ctor) in cls.ctors.iter().enumerate() {
+            let sym = indexed_symbol(&format!("slime_{pkg}_{cname}_new"), ci);
+            let c_args = build_shim_params(&ctor.params, None);
+            let call_args = build_shim_call_args(&ctor.params);
+            let guards = build_shim_guards(&ctor.params, false, "return nullptr;");
+            emit_ctor_shim(&mut shim, &sym, &c_args, &cls.name, &call_args, &guards);
+        }
         let _ = writeln!(shim, "void slime_{pkg}_{cname}_destroy(void *ptr) noexcept {{ delete static_cast<{} *>(ptr); }}", cls.name);
+        let mut method_counts: HashMap<String, usize> = HashMap::new();
         for m in &cls.methods {
             let mname = sanitize_cpp_ident(&m.name);
-            let sym = format!("slime_{pkg}_{cname}_{mname}");
+            let idx = *method_counts.entry(mname.clone()).and_modify(|n| *n += 1).or_insert(0);
+            let sym = indexed_symbol(&format!("slime_{pkg}_{cname}_{mname}"), idx);
             let self_param = if m.is_const { Some("const void *self") } else { Some("void *self") };
             let self_cast = if m.is_const {
                 format!("static_cast<const {} *>(self)", cls.name)
@@ -339,7 +450,9 @@ pub fn parse_cpp_ast_summary(
             let c_args = build_shim_params(&m.params, self_param);
             let call_args = build_shim_call_args(&m.params);
             let call_expr = format!("{self_cast}->{}({call_args})", m.name);
-            emit_shim_wrapper(&mut shim, &sym, &c_args, &m.ret_type, &call_expr, m.is_noexcept, ret_scalar.map(|(c, _)| c));
+            let guards = build_shim_guards(&m.params, true, "return SLIME_ABI_ERR_NULL_PTR;");
+            let force_try = params_may_throw(&m.params);
+            emit_shim_wrapper(&mut shim, &sym, &c_args, &m.ret_type, &call_expr, m.is_noexcept && !force_try, ret_scalar.map(|(c, _)| c), &guards);
         }
     }
     for f in &functions {
@@ -349,7 +462,9 @@ pub fn parse_cpp_ast_summary(
         let c_args = build_shim_params(&f.params, None);
         let call_args = build_shim_call_args(&f.params);
         let call_expr = format!("{}({call_args})", f.name);
-        emit_shim_wrapper(&mut shim, &sym, &c_args, &f.ret_type, &call_expr, f.is_noexcept, ret_scalar.map(|(c, _)| c));
+        let guards = build_shim_guards(&f.params, false, "return SLIME_ABI_ERR_NULL_PTR;");
+        let force_try = params_may_throw(&f.params);
+        emit_shim_wrapper(&mut shim, &sym, &c_args, &f.ret_type, &call_expr, f.is_noexcept && !force_try, ret_scalar.map(|(c, _)| c), &guards);
     }
     shim.push_str("} // extern \"C\"\n");
 
@@ -362,19 +477,27 @@ pub fn parse_cpp_ast_summary(
     slime.push_str("\nextern \"c\" {\n");
     for cls in &classes {
         let cname = sanitize_cpp_ident(&cls.name);
+        for (ci, ctor) in cls.ctors.iter().enumerate() {
+            let sym = indexed_symbol(&format!("slime_{pkg}_{cname}_new"), ci);
+            let zc = ctor.params.iter().filter(|p| p.zero_copy_view).count();
+            let params_slime = build_slime_params(&ctor.params, None, None);
+            let _ = writeln!(slime, "    // ctor noexcept={}, zero_copy_views={zc}", ctor.is_noexcept);
+            let _ = writeln!(slime, "    pub fn {sym}({params_slime}) -> MutPtr<{cname}Handle>");
+        }
         let _ = writeln!(slime, "    pub fn slime_{pkg}_{cname}_destroy(ptr: MutPtr<{cname}Handle>)");
+        let mut method_counts: HashMap<String, usize> = HashMap::new();
         for m in &cls.methods {
             let mname = sanitize_cpp_ident(&m.name);
+            let idx = *method_counts.entry(mname.clone()).and_modify(|n| *n += 1).or_insert(0);
+            let sym = indexed_symbol(&format!("slime_{pkg}_{cname}_{mname}"), idx);
             let zc = m.params.iter().filter(|p| p.zero_copy_view).count();
-            let self_slime = if m.is_const {
-                format!("self_ptr: Ptr<{cname}Handle>")
-            } else {
-                format!("self_ptr: MutPtr<{cname}Handle>")
-            };
+            // Slime does not implicitly coerce MutPtr<T> -> Ptr<T>, so keep opaque
+            // handle self parameters as MutPtr while C++ shim enforces constness.
+            let self_slime = format!("self_ptr: MutPtr<{cname}Handle>");
             let ret_slime = cpp_scalar_pair(&m.ret_type).filter(|(c, _)| *c != "void").map(|(_, s)| s);
             let params_slime = build_slime_params(&m.params, Some(&self_slime), ret_slime);
-            let _ = writeln!(slime, "    // noexcept={}, zero_copy_views={zc}", m.is_noexcept);
-            let _ = writeln!(slime, "    pub fn slime_{pkg}_{cname}_{mname}({params_slime}) -> i32");
+            let _ = writeln!(slime, "    // const={}, noexcept={}, zero_copy_views={zc}", m.is_const, m.is_noexcept);
+            let _ = writeln!(slime, "    pub fn {sym}({params_slime}) -> i32");
         }
     }
     for f in &functions {
@@ -420,7 +543,8 @@ fn cpp_scalar_pair(ty: &str) -> Option<(&'static str, &'static str)> {
     Some(match t {
         "void" => ("void", ""),
         "bool" => ("bool", "bool"),
-        "char" | "int8_t" => ("int8_t", "i8"),
+        "char" => ("char", "i8"),
+        "signed char" | "int8_t" => ("int8_t", "i8"),
         "unsigned char" | "uint8_t" => ("uint8_t", "u8"),
         "short" | "int16_t" => ("int16_t", "i16"),
         "unsigned short" | "uint16_t" => ("uint16_t", "u16"),
@@ -428,8 +552,10 @@ fn cpp_scalar_pair(ty: &str) -> Option<(&'static str, &'static str)> {
         "unsigned int" | "uint32_t" => ("uint32_t", "u32"),
         "long" => ("long", "isize"),
         "unsigned long" => ("unsigned long", "usize"),
-        "long long" | "int64_t" => ("int64_t", "i64"),
-        "unsigned long long" | "uint64_t" => ("uint64_t", "u64"),
+        "long long" => ("long long", "i64"),
+        "int64_t" => ("int64_t", "i64"),
+        "unsigned long long" => ("unsigned long long", "u64"),
+        "uint64_t" => ("uint64_t", "u64"),
         "size_t" => ("size_t", "usize"),
         "float" => ("float", "f32"),
         "double" => ("double", "f64"),
@@ -440,7 +566,59 @@ fn cpp_scalar_pair(ty: &str) -> Option<(&'static str, &'static str)> {
 enum CppParamLowering {
     Scalar { c_ty: &'static str, slime_ty: &'static str },
     StringView,
+    ConstVector { elem_c_ty: &'static str, elem_slime_ty: &'static str },
+    Span { elem_c_ty: &'static str, elem_slime_ty: &'static str, is_mut: bool, extent: Option<String> },
     RefOrPtr { base_ty: String, is_ptr: bool, is_mut: bool },
+}
+
+fn strip_const_qual(ty: &str) -> (&str, bool) {
+    let t = ty.trim();
+    if let Some(rest) = t.strip_prefix("const ") {
+        return (rest.trim(), true);
+    }
+    if let Some(rest) = t.strip_suffix(" const") {
+        return (rest.trim(), true);
+    }
+    (t, false)
+}
+
+fn is_string_view_value(ty: &str) -> bool {
+    let (base, _) = strip_const_qual(ty);
+    matches!(
+        base,
+        "std::string_view" | "string_view" | "std::basic_string_view<char>" | "basic_string_view<char>"
+    ) || base.starts_with("std::basic_string_view<char,")
+        || base.starts_with("basic_string_view<char,")
+}
+
+fn is_string_view_param(ty: &str) -> bool {
+    let t = ty.trim();
+    if is_string_view_value(t) {
+        return true;
+    }
+    if let Some(inner_ref) = t.strip_suffix('&').filter(|s| !s.ends_with('&')) {
+        let (base, is_const) = strip_const_qual(inner_ref);
+        return is_const && is_string_view_value(base);
+    }
+    false
+}
+
+fn parse_template_first_arg<'a>(ty: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = ty.strip_prefix(prefix)?.strip_prefix('<')?;
+    let inner = rest.strip_suffix('>')?;
+    split_top_level_commas(inner).into_iter().next()
+}
+
+fn parse_span_args(ty: &str) -> Option<(&str, Option<String>)> {
+    let rest = ty.strip_prefix("std::span<").or_else(|| ty.strip_prefix("span<"))?;
+    let inner = rest.strip_suffix('>')?;
+    let args = split_top_level_commas(inner);
+    match args.as_slice() {
+        [elem] => Some((elem, None)),
+        [elem, ext] if *ext == "std::dynamic_extent" || *ext == "dynamic_extent" => Some((elem, None)),
+        [elem, ext] if ext.chars().all(|c| c.is_ascii_digit()) => Some((elem, Some((*ext).to_owned()))),
+        _ => None,
+    }
 }
 
 fn classify_cpp_param(qual_type: &str) -> CppParamLowering {
@@ -450,8 +628,30 @@ fn classify_cpp_param(qual_type: &str) -> CppParamLowering {
             return CppParamLowering::Scalar { c_ty, slime_ty };
         }
     }
-    if trimmed.contains("string_view") {
+    if is_string_view_param(trimmed) {
         return CppParamLowering::StringView;
+    }
+    if let Some(inner_ref) = trimmed.strip_suffix('&').filter(|s| !s.ends_with('&')) {
+        let (base, is_const) = strip_const_qual(inner_ref);
+        if is_const {
+            let elem = parse_template_first_arg(base, "std::vector")
+                .or_else(|| parse_template_first_arg(base, "vector"));
+            if let Some((elem_c_ty, elem_slime_ty)) = elem.and_then(cpp_scalar_pair).filter(|(c, _)| *c != "void") {
+                return CppParamLowering::ConstVector { elem_c_ty, elem_slime_ty };
+            }
+        }
+    }
+    let (span_base, _) = strip_const_qual(trimmed);
+    if let Some((elem_raw, extent)) = parse_span_args(span_base) {
+        let (elem_ty, elem_const) = strip_const_qual(elem_raw);
+        if let Some((elem_c_ty, elem_slime_ty)) = cpp_scalar_pair(elem_ty).filter(|(c, _)| *c != "void") {
+            return CppParamLowering::Span {
+                elem_c_ty,
+                elem_slime_ty,
+                is_mut: !elem_const,
+                extent,
+            };
+        }
     }
     let is_ref = trimmed.ends_with('&') && !trimmed.ends_with("&&");
     let is_ptr = trimmed.ends_with('*');
@@ -459,14 +659,45 @@ fn classify_cpp_param(qual_type: &str) -> CppParamLowering {
         .trim_end_matches('&')
         .trim_end_matches('*')
         .trim();
-    let is_const = inner.starts_with("const ") || inner.ends_with(" const");
-    let base = inner.strip_prefix("const ").unwrap_or(inner).trim();
-    let base = base.strip_suffix(" const").unwrap_or(base).trim();
+    let (base, is_const) = strip_const_qual(inner);
     CppParamLowering::RefOrPtr {
         base_ty: base.to_owned(),
         is_ptr,
         is_mut: !is_const && (is_ref || is_ptr),
     }
+}
+
+fn params_may_throw(params: &[CppParam]) -> bool {
+    params
+        .iter()
+        .any(|p| matches!(classify_cpp_param(&p.qual_type), CppParamLowering::ConstVector { .. }))
+}
+
+fn build_shim_guards(params: &[CppParam], check_self: bool, null_ret: &str) -> Vec<String> {
+    let mut guards = Vec::new();
+    if check_self {
+        guards.push(format!("if (!self) {null_ret}"));
+    }
+    for p in params {
+        match classify_cpp_param(&p.qual_type) {
+            CppParamLowering::RefOrPtr { is_ptr: false, .. } => {
+                guards.push(format!("if (!{}) {null_ret}", p.name));
+            }
+            CppParamLowering::Span { extent: Some(ext), .. } => {
+                let err_ret = if null_ret.contains("nullptr") {
+                    "return nullptr;"
+                } else {
+                    "return SLIME_ABI_ERR_INVALID_ARG;"
+                };
+                guards.push(format!(
+                    "if ({}_len != {ext}u) {err_ret} if ({ext}u > 0u && !{}_ptr) {null_ret}",
+                    p.name, p.name
+                ));
+            }
+            _ => {}
+        }
+    }
+    guards
 }
 
 fn build_shim_params(params: &[CppParam], self_param: Option<&str>) -> String {
@@ -481,6 +712,13 @@ fn build_shim_params(params: &[CppParam], self_param: Option<&str>) -> String {
             }
             CppParamLowering::StringView => {
                 parts.push(format!("const char *{}_ptr, size_t {}_len", p.name, p.name));
+            }
+            CppParamLowering::ConstVector { elem_c_ty, .. } => {
+                parts.push(format!("const {elem_c_ty} *{}_ptr, size_t {}_len", p.name, p.name));
+            }
+            CppParamLowering::Span { elem_c_ty, is_mut, .. } => {
+                let q = if is_mut { "" } else { "const " };
+                parts.push(format!("{q}{elem_c_ty} *{}_ptr, size_t {}_len", p.name, p.name));
             }
             CppParamLowering::RefOrPtr { is_mut: true, .. } => {
                 parts.push(format!("void *{}", p.name));
@@ -510,6 +748,13 @@ fn build_slime_params(
             CppParamLowering::StringView => {
                 parts.push(format!("{}_ptr: Ptr<u8>, {}_len: usize", p.name, p.name));
             }
+            CppParamLowering::ConstVector { elem_slime_ty, .. } => {
+                parts.push(format!("{}_ptr: Ptr<{elem_slime_ty}>, {}_len: usize", p.name, p.name));
+            }
+            CppParamLowering::Span { elem_slime_ty, is_mut, .. } => {
+                let ptr_ty = if is_mut { "MutPtr" } else { "Ptr" };
+                parts.push(format!("{}_ptr: {ptr_ty}<{elem_slime_ty}>, {}_len: usize", p.name, p.name));
+            }
             CppParamLowering::RefOrPtr { base_ty, is_mut: true, .. } => {
                 let s = cpp_scalar_pair(&base_ty)
                     .filter(|(c, _)| *c != "void")
@@ -536,7 +781,21 @@ fn build_shim_call_args(params: &[CppParam]) -> String {
         .map(|p| match classify_cpp_param(&p.qual_type) {
             CppParamLowering::Scalar { .. } => p.name.clone(),
             CppParamLowering::StringView => {
-                format!("std::string_view({}_ptr, {}_len)", p.name, p.name)
+                format!("({}_ptr ? std::string_view({}_ptr, {}_len) : std::string_view{{}})", p.name, p.name, p.name)
+            }
+            CppParamLowering::ConstVector { elem_c_ty, .. } => {
+                format!("slime_cpp_vec_from_slice<{elem_c_ty}>({}_ptr, {}_len)", p.name, p.name)
+            }
+            CppParamLowering::Span { elem_c_ty, is_mut, extent: Some(ext), .. } => {
+                let q = if is_mut { "" } else { "const " };
+                format!("std::span<{q}{elem_c_ty}, {ext}>({}_ptr, {ext}u)", p.name)
+            }
+            CppParamLowering::Span { elem_c_ty, is_mut, extent: None, .. } => {
+                let q = if is_mut { "" } else { "const " };
+                format!(
+                    "({}_ptr ? std::span<{q}{elem_c_ty}>({}_ptr, {}_len) : std::span<{q}{elem_c_ty}>{{}})",
+                    p.name, p.name, p.name
+                )
             }
             CppParamLowering::RefOrPtr { base_ty, is_ptr, is_mut } => {
                 let ptr_ty = if is_mut {
@@ -555,6 +814,71 @@ fn build_shim_call_args(params: &[CppParam]) -> String {
         .join(", ")
 }
 
+fn indexed_symbol(base: &str, idx: usize) -> String {
+    if idx == 0 {
+        base.to_owned()
+    } else {
+        format!("{base}_{idx}")
+    }
+}
+
+fn emit_ctor_shim(
+    out: &mut String,
+    sym: &str,
+    c_args: &str,
+    cls_name: &str,
+    call_args: &str,
+    guards: &[String],
+) {
+    let _ = writeln!(out, "void *{sym}({c_args}) noexcept {{");
+    for g in guards {
+        let _ = writeln!(out, "    {g}");
+    }
+    let _ = writeln!(out, "    try {{ return new {cls_name}({call_args}); }} catch (...) {{ return nullptr; }}");
+    out.push_str("}\n");
+}
+
+fn format_template_spec_name(raw_name: &str, node: &Json) -> String {
+    let mut args = Vec::new();
+    if let Some(inner) = node.get("inner").and_then(Json::as_array) {
+        for child in inner {
+            if child.get("kind").and_then(Json::as_str) != Some("TemplateArgument") {
+                continue;
+            }
+            if let Some(qt) = child.get("type").and_then(|t| t.get("qualType")).and_then(Json::as_str) {
+                args.push(qt.to_owned());
+            } else if let Some(val) = child.get("value").and_then(Json::as_str) {
+                args.push(val.to_owned());
+            } else if let Some(val) = child.get("value").and_then(Json::as_num) {
+                args.push(val.to_owned());
+            } else if let Some(val) = child.get("integral").and_then(Json::as_str) {
+                args.push(val.to_owned());
+            } else if let Some(val) = child.get("integral").and_then(Json::as_num) {
+                args.push(val.to_owned());
+            }
+        }
+    }
+    if args.is_empty() {
+        raw_name.to_owned()
+    } else {
+        format!("{raw_name}<{}>", args.join(", "))
+    }
+}
+
+fn is_copy_or_move_ctor(params: &[CppParam], full_name: &str, base_name: &str, short_name: &str) -> bool {
+    if params.len() != 1 {
+        return false;
+    }
+    let qt = params[0].qual_type.trim();
+    if !(qt.ends_with('&') || qt.ends_with("&&")) {
+        return false;
+    }
+    let inner = qt.trim_end_matches('&').trim();
+    let (base, _) = strip_const_qual(inner);
+    base == full_name || base == base_name || base == short_name
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_shim_wrapper(
     out: &mut String,
     sym: &str,
@@ -563,6 +887,7 @@ fn emit_shim_wrapper(
     call_expr: &str,
     is_noexcept: bool,
     ret_c_scalar: Option<&'static str>,
+    guards: &[String],
 ) {
     let sep = if c_args.is_empty() { "" } else { ", " };
     let ret_out = match ret_c_scalar {
@@ -570,12 +895,14 @@ fn emit_shim_wrapper(
         None => String::new(),
     };
     let _ = writeln!(out, "int32_t {sym}({c_args}{ret_out}) noexcept {{");
+    let guard_prefix = guards.join(" ");
+    let guard_sep = if guard_prefix.is_empty() { "" } else { " " };
     let body = if ret_c_scalar.is_some() {
-        format!("if (!out_val) return SLIME_ABI_ERR_NULL_PTR; *out_val = {call_expr}; return SLIME_ABI_OK;")
+        format!("{guard_prefix}{guard_sep}if (!out_val) return SLIME_ABI_ERR_NULL_PTR; *out_val = {call_expr}; return SLIME_ABI_OK;")
     } else if ret_ty.trim() == "void" {
-        format!("{call_expr}; return SLIME_ABI_OK;")
+        format!("{guard_prefix}{guard_sep}{call_expr}; return SLIME_ABI_OK;")
     } else {
-        format!("(void)({call_expr}); return SLIME_ABI_OK;")
+        format!("{guard_prefix}{guard_sep}(void)({call_expr}); return SLIME_ABI_OK;")
     };
     if is_noexcept {
         let _ = writeln!(out, "    {body}");
@@ -625,7 +952,10 @@ fn split_cpp_fn_sig(qt: &str) -> (String, Vec<CppParam>, bool) {
     let mut params = Vec::new();
     if !arg_str.is_empty() && arg_str != "void" {
         for (i, part) in split_top_level_commas(arg_str).into_iter().enumerate() {
-            let zc = is_zero_copy_cpp_container(part);
+            let zc = matches!(
+                classify_cpp_param(part),
+                CppParamLowering::StringView | CppParamLowering::Span { .. }
+            ) || is_zero_copy_cpp_container(part);
             params.push(CppParam {
                 name: format!("arg{i}"),
                 qual_type: part.to_owned(),
@@ -639,19 +969,65 @@ fn split_cpp_fn_sig(qt: &str) -> (String, Vec<CppParam>, bool) {
 /// Returns true when a C++ parameter type lowers cleanly to a zero-copy borrowed view.
 pub fn is_zero_copy_cpp_container(qual_type: &str) -> bool {
     let t = qual_type.trim();
-    t.contains("string_view")
-        || t.contains("std::span")
-        || t.contains("SliceView")
-        || t.contains("MutSliceView")
-        || (t.contains("std::string") && (t.contains('&') || t.contains('*')))
-        || (t.contains("std::vector") && (t.contains('&') || t.contains('*')))
+    if is_string_view_param(t) {
+        return true;
+    }
+    let (base, _) = strip_const_qual(t);
+    if parse_span_args(base).is_some() {
+        return true;
+    }
+    if t.contains("SliceView") || t.contains("MutSliceView") {
+        return true;
+    }
+    if let Some(inner) = t.strip_suffix('&').or_else(|| t.strip_suffix('*')) {
+        let (inner_base, is_const) = strip_const_qual(inner);
+        if inner_base == "std::string" || inner_base == "string" {
+            return true;
+        }
+        if !is_const
+            && t.ends_with('&')
+            && !t.ends_with("&&")
+            && (inner_base.starts_with("std::vector<") || inner_base.starts_with("vector<"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn sanitize_cpp_ident(s: &str) -> String {
-    let out: String = s
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
+    let mut out = String::with_capacity(s.len());
+    let mut prev_us = false;
+    let mut chars = s.chars().peekable();
+    let push_tok = |tok: &str, out: &mut String, prev_us: &mut bool| {
+        if !out.is_empty() && !*prev_us {
+            out.push('_');
+        }
+        out.push_str(tok);
+        out.push('_');
+        *prev_us = true;
+    };
+    while let Some(c) = chars.next() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            prev_us = false;
+        } else if c == '*' {
+            push_tok("ptr", &mut out, &mut prev_us);
+        } else if c == '&' {
+            if chars.peek() == Some(&'&') {
+                chars.next();
+                push_tok("rref", &mut out, &mut prev_us);
+            } else {
+                push_tok("ref", &mut out, &mut prev_us);
+            }
+        } else if !prev_us && !out.is_empty() {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
     if out.is_empty() {
         "CppType".to_owned()
     } else {
