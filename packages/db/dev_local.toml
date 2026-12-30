@@ -1,0 +1,32 @@
+# Offline local development profile for Slime data applications (zero remote daemons).
+# Pair with: --grant-db ./.slime-dev/ --grant-fs-root ./.slime-dev/objects
+
+[database]
+dialect = "sqlite"
+url = "./.slime-dev/app.db"
+offline = true
+journal_mode = "WAL"
+synchronous = "FULL"
+max_connections = 4
+max_waiters = 32
+acquire_timeout_ms = 2000
+statement_timeout_ms = 5000
+
+[cache]
+provider = "local_lru"
+offline = true
+max_entries = 1024
+default_ttl_ms = 60000
+
+[queue]
+provider = "local_durable"
+offline = true
+path = "./.slime-dev/queue.db"
+max_attempts = 5
+visibility_timeout_ms = 30000
+
+[object_store]
+provider = "local_fs"
+offline = true
+root = "./.slime-dev/objects"
+max_object_bytes = 16777216

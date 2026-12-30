@@ -347,7 +347,11 @@ int main(int argc, char **argv) {
         void (*prev_pipe)(int) = signal(SIGPIPE, SIG_DFL);
         slime_child_scope_t *s = NULL;
         assert(slime_child_scope_create(&s) == SLIME_CHILD_OK);
+#ifdef __APPLE__
+        char *tr[] = { (char *)"/usr/bin/true", NULL };
+#else
         char *tr[] = { (char *)"/bin/true", NULL };
+#endif
         uint64_t id = 0u;
         assert(slime_child_scope_spawn(s, tr, NULL, -1, -1, -1, &id) == SLIME_CHILD_OK);
         sleep_ms(200);
