@@ -607,7 +607,7 @@
    "returned": "Round 1 review at 2b5ac35955444baef37ada0338255b1f63e65662 (PR #102) reproduced 26 failing assertions across blind adversarial suites (slime-gpu::g06_review_adversarial 3/27 controls passed / 24 failed; slime-vm::g06_review_oracle_adversarial 0/2 passed / 2 failed) plus parallel flake in g06_metal_execution (3/4). Key verified defects: (1) race_check.rs false negatives (TextureStore, MatrixUnitMulAdd dst, gid*uniform, gid+uniform RAW shift, wid+lid, gid.x+gid.y, wg_size(1) const write, distinct single-lane guards lid==0/lid==1, helper calls, storage WAW); (2) backend.rs multi-queue fence_driver_map key collision, missing driver release_buffer on deferred free, unvalidated ticket span, wait_readback after device loss returning AbandonedGeneration/reading driver, SingleQueueFifo not remapping queue id; (3) native_rt.rs PROBE JSON substring feature spoofing; (4) slime_gpu_metal.m silent >30 binding truncation, addCompletedHandler slot-reuse race, RECOVER/long-line/size issues; (5) slime_gpu_vulkan.c advertising unimplemented storage_textures/ballot/shuffle/half_float, ignored vkMapMemory/vkWaitForFences errors, fslot=0 overwrite, silent queue remap; (6) ptx.rs stubs (SubgroupCollective lane-0 broadcast, TextureStore/MatrixUnitMulAdd comments, Math::Floor identity mov, invalid f16 0x3c00 literal, invalid sm_abc target, no Break exit); (7) reflection.rs/layout.rs layout_hash ignoring storage elem type (u32 vs f32 collision), unescaped to_json(), comment-only MSL entry & SPIR-V schema word accepted; (8) naga_emit.rs/layout.rs F16 2B vs 4B mismatch & missing quantizeToF16, wgsl_uses_subgroups false trigger on field name, hardcoded u32 CompareExchange breaking atomic<i32>; (9) slime-vm gpu_oracle unsigned i32 atomicMin/Max and f32 atomic corruption to U32(0); (10) g06_metal_execution parallel race on shared target/slime-rt-gpu.",
    "since": "2026-12-30T12:34:07Z",
    "submitted": "2026-12-30T13:20:08Z",
-   "until": "2026-12-31T01:26:45Z",
+   "until": "2026-12-31T01:44:04Z",
    "writes": [
     "crates/slime-cli/src/codegen_explain.rs",
     "crates/slime-cli/src/commands/test/mod.rs",
@@ -620,9 +620,11 @@
     "crates/slime-gpu/tests/workgroup_and_exclusivity.rs",
     "crates/slime-lower/src/gpu",
     "crates/slime-lower/src/gpu_from_mir",
+    "crates/slime-mir/src/trusted/mod.rs",
     "crates/slime-vm/src/gpu",
     "docs/spec/03-gpu-and-shaders.md",
     "docs/v0.1.0/evidence/orders/G06",
+    "runtime/contracts/check_contracts.py",
     "runtime/slime-rt-gpu",
     "runtime/slime-rt-web",
     "tools/gpu"
