@@ -91,25 +91,48 @@ pub fn run() -> i64 {
 }
 
 #[test]
-fn specialization_does_not_merge_distinct_borrow_mutability_or_phantom_nominal() {
+fn specialization_shares_identical_layout_send_sync_and_preserves_distinct_transfer_and_specialize() {
+    // Under L04's post-`carried_type_transfer` generic sharing (`generic_sharing.rs`),
+    // identical-layout `Send+Sync` records (`TagA`, `TagB`) share one body, while
+    // `@specialize` retains dedicated copies and distinct `Send`/`!Send` or `mut`/`read`
+    // shapes never collapse.
     let src = r#"
+@!trusted
 @copy
 struct TagA { v: i32 }
 @copy
 struct TagB { v: i32 }
+@copy
+struct RawTag { p: MutPtr<i32> }
 fn read_and_tag<T>(x: i32) -> i32 { x + 10 }
+@specialize
+fn spec_tag<T>(x: i32) -> i32 { x + 10 }
+fn take_any<T>(x: T) -> i32 { 1 }
+fn use_raw(r: RawTag) -> i32 { take_any(r) }
 fn bump(mut x: i32) -> i32 { x = x + 1; x }
 pub fn run() -> i64 {
     let mut a = 5
     a = bump(mut a)
-    (read_and_tag.<TagA>(a) + read_and_tag.<TagB>(a)).to_i64()
+    let shared = read_and_tag.<TagA>(a) + read_and_tag.<TagB>(a)
+    let pinned = spec_tag.<TagA>(a) + spec_tag.<TagB>(a)
+    let kept = take_any(TagA { v: 1 }) + take_any(TagB { v: 2 })
+    (shared + pinned + kept).to_i64()
 }
 "#;
     let mut mir = compile_to_mir("spec_phantom_nominal", src).expect("lower");
     verify_all(&mut mir).expect("verify");
     let count = mir.functions.iter().filter(|f| f.name.starts_with("__read_and_tag_mono_")).count();
-    assert_eq!(count, 2, "distinct nominal TagA/TagB must not collapse under transfer-safety rule, got {count}");
-    assert_eq!(Vm::new(&mir).call_by_name("run", vec![]), Ok(Value::I64(32)));
+    assert_eq!(count, 1, "identical-layout Send+Sync TagA/TagB share one body under L04, got {count}");
+    let spec_count = mir.functions.iter().filter(|f| f.name.starts_with("__spec_tag_mono_")).count();
+    assert_eq!(spec_count, 2, "@specialize must retain both TagA and TagB bodies, got {spec_count}");
+    let take_count = mir.functions.iter().filter(|f| f.name.starts_with("__take_any_mono_")).count();
+    assert_eq!(take_count, 2, "Send (TagA/TagB shared) vs !Send (RawTag) must remain separate, got {take_count}");
+    assert!(
+        mir.carried_type_transfer.iter().any(|f| f.value.name.contains("RawTag")),
+        "carried_type_transfer must retain RawTag: {:?}",
+        mir.carried_type_transfer
+    );
+    assert_eq!(Vm::new(&mir).call_by_name("run", vec![]), Ok(Value::I64(66)));
 }
 
 #[test]
