@@ -595,7 +595,7 @@
    "agent": "g11-builder",
    "branch": "v0.1.0/work/G11-support-real-time-systems",
    "since": "2026-12-30T14:09:10Z",
-   "until": "2026-12-31T02:09:10Z",
+   "until": "2026-12-31T02:40:43Z",
    "writes": [
     "apps/slime_studio/clap/clap_host_verify.c",
     "apps/slime_studio/macos/SlimeStudioHost.swift",
@@ -605,7 +605,9 @@
     "crates/slime-interop/src/clap_emit.rs",
     "crates/slime-interop/src/worklet_emit.rs",
     "crates/slime-mir/src/passes/no_alloc/suspension.rs",
+    "crates/slime-mir/src/trusted/mod.rs",
     "docs/v0.1.0/evidence/orders/G11",
+    "runtime/contracts/check_contracts.py",
     "runtime/slime-rt-clap/slime_clap_shim.c"
    ]
   },
