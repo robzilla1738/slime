@@ -678,6 +678,32 @@
     "crates/slime-live",
     "docs/v0.1.0/evidence/orders/W07"
    ]
+  },
+  "X07": {
+   "agent": "x07-builder",
+   "branch": "v0.1.0/work/X07-ship-an-audio-processor-across-hosts",
+   "commit": "a2c4727c8c9991b96843cdc76f65219ed62fa2ad",
+   "evidence": "docs/v0.1.0/evidence/orders/X07/README.md",
+   "returned": "include authorized 46_332->46_350 ratchet lines on PR branch",
+   "since": "2026-12-30T18:13:23Z",
+   "submitted": "2026-12-30T19:56:28Z",
+   "until": "2026-12-31T09:27:48Z",
+   "writes": [
+    "apps/slime_audio_fx",
+    "apps/slime_audio_synth",
+    "crates/slime-cli/tests/x07_audio_hosts_e2e.rs",
+    "crates/slime-interop/src/audio_abi.rs",
+    "crates/slime-interop/src/clap_emit.rs",
+    "crates/slime-interop/src/worklet_emit.rs",
+    "docs/v0.1.0/evidence/orders/X07",
+    "packages/audio_graph",
+    "runtime/slime-rt-clap/slime_clap_hotswap.h",
+    "runtime/slime-rt-clap/slime_clap_shim.c",
+    "runtime/slime-rt-web/slime_worklet.mjs",
+    "tools/audio/x07_clap_host.c",
+    "tools/audio/x07_standalone_host.c",
+    "tools/audio/x07_worklet_verify.mjs"
+   ]
   }
  },
  "held": {},
@@ -953,31 +979,5 @@
    "second": "z01-second-reviewer"
   }
  },
- "review": {
-  "X07": {
-   "agent": "x07-builder",
-   "branch": "v0.1.0/work/X07-ship-an-audio-processor-across-hosts",
-   "commit": "a2c4727c8c9991b96843cdc76f65219ed62fa2ad",
-   "evidence": "docs/v0.1.0/evidence/orders/X07/README.md",
-   "returned": "4 live-reproduced defects on boat.dev Linux x86-64: (1) P0 permanent DC rail (-1.000000 FX L, -0.509117 synth L/R) after single NaN/Inf input or NaN velocity; (2) P0 runtime sample_rate changes in dsp_process ignored by DSP graph in both effect and synth (echo_idx=97/first_wet=100 vs ~192); (3) P1 step_saturator jump discontinuities (0.0768 at drive=1.01, 0.0866 at |x|=0.85); (4) P1 advertised delay_ms=10.0 truncated to 512 samples (5.33 ms) at 96 kHz plus stale 0.499 echo across 2->0->2 ms.",
-   "since": "2026-12-30T18:13:23Z",
-   "submitted": "2026-12-30T19:56:28Z",
-   "writes": [
-    "apps/slime_audio_fx",
-    "apps/slime_audio_synth",
-    "crates/slime-cli/tests/x07_audio_hosts_e2e.rs",
-    "crates/slime-interop/src/audio_abi.rs",
-    "crates/slime-interop/src/clap_emit.rs",
-    "crates/slime-interop/src/worklet_emit.rs",
-    "docs/v0.1.0/evidence/orders/X07",
-    "packages/audio_graph",
-    "runtime/slime-rt-clap/slime_clap_hotswap.h",
-    "runtime/slime-rt-clap/slime_clap_shim.c",
-    "runtime/slime-rt-web/slime_worklet.mjs",
-    "tools/audio/x07_clap_host.c",
-    "tools/audio/x07_standalone_host.c",
-    "tools/audio/x07_worklet_verify.mjs"
-   ]
-  }
- }
+ "review": {}
 }
