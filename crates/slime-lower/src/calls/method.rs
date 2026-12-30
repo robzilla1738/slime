@@ -357,6 +357,139 @@ impl<'a> MirLowerCtx<'a> {
         }
 
 
+        // User-declared capability call (`Kv.get(key)`) bound via `with { Kv: provider } { ... }`:
+        // compiles to a direct static call (zero vtable, zero alloc) in Direct mode, records
+        // automatically in Record mode, and replays offline via CapabilityCall in Replay mode.
+        if let HirExprKind::Path { segments, .. } = &base.kind {
+            if let [cap] = segments.as_slice() {
+                if self.hir.capabilities.contains_key(cap) {
+                    let ret_ty = self
+                        .check
+                        .expr_types
+                        .get(&call_hir_id)
+                        .map(|t| self.lower_checked_ty(t))
+                        .unwrap_or(Type::Unit);
+                    let mode = crate::current_user_cap_io_mode();
+                    if mode == crate::UserCapIoMode::Replay {
+                        let cargs: Vec<Operand> =
+                            args.iter().map(|a| self.lower_expr(bc, &a.value)).collect();
+                        bc.func.needs.insert(cap);
+                        let dst = (ret_ty != Type::Unit).then(|| bc.new_temp(ret_ty, span));
+                        bc.emit(Statement::CapabilityCall {
+                            cap: cap.clone(),
+                            method: method.to_owned(),
+                            args: cargs,
+                            dst: dst.map(Place::local),
+                            span,
+                        });
+                        return dst
+                            .map(|l| self.read_place_op(&bc.func, Place::local(l)))
+                            .unwrap_or(Operand::Const(ConstValue::Unit));
+                    }
+                    if let Some((prov_local, prov_def)) =
+                        fixed_clock::lookup_user_cap(bc.func.id, cap)
+                    {
+                        let impl_id = self
+                            .hir
+                            .inherent_methods
+                            .get(&(prov_def, method.to_owned()))
+                            .copied()
+                            .or_else(|| {
+                                self.hir
+                                    .trait_impl_methods
+                                    .get(&(prov_def, method.to_owned()))
+                                    .map(|&(_, mid)| mid)
+                            })
+                            .or_else(|| {
+                                self.hir
+                                    .all_trait_impl_methods
+                                    .get(&(prov_def, method.to_owned()))
+                                    .and_then(|cands| cands.first().map(|c| c.fn_id))
+                            });
+                        if let (Some(impl_id), Some(impl_fn)) =
+                            (impl_id, impl_id.and_then(|id| self.hir.fns.get(&id)))
+                        {
+                            if let Some(&target_fid) = self.func_map.get(&impl_id) {
+                                let mut cargs = Vec::new();
+                                if impl_fn.params.first().is_some_and(|p| p.is_self) {
+                                    let self_param_ty = self.module.functions[target_fid.index()]
+                                        .locals
+                                        .first()
+                                        .map(|l| l.ty.clone());
+                                    let self_op = match self_param_ty {
+                                        Some(Type::Ref { mutable, .. }) => {
+                                            let rty = self.module.functions[target_fid.index()]
+                                                .locals[0]
+                                                .ty
+                                                .clone();
+                                            let ref_tmp = bc.new_temp(rty, span);
+                                            bc.emit(Statement::Assign {
+                                                place: Place::local(ref_tmp),
+                                                rvalue: Rvalue::Borrow {
+                                                    mutable,
+                                                    place: Place::local(prov_local),
+                                                },
+                                                span,
+                                            });
+                                            if mutable {
+                                                Operand::Move(Place::local(ref_tmp))
+                                            } else {
+                                                Operand::Copy(Place::local(ref_tmp))
+                                            }
+                                        }
+                                        _ => Operand::copy_local(prov_local),
+                                    };
+                                    cargs.push(self_op);
+                                }
+                                for a in args {
+                                    cargs.push(self.lower_expr(bc, &a.value));
+                                }
+                                let dst = (ret_ty != Type::Unit)
+                                    .then(|| bc.new_temp(ret_ty.clone(), span));
+                                let next = bc.func.add_block();
+                                bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+                                    callee: Operand::FuncRef(target_fid),
+                                    args: cargs,
+                                    dst: dst.map(Place::local),
+                                    next,
+                                    span,
+                                });
+                                bc.cur_block = next;
+                                bc.terminated = false;
+                                let result_op = dst
+                                    .map(|l| self.read_place_op(&bc.func, Place::local(l)))
+                                    .unwrap_or(Operand::Const(ConstValue::Unit));
+                                if mode == crate::UserCapIoMode::Record {
+                                    bc.func.needs.insert("RecordCap");
+                                    bc.emit(Statement::CapabilityCall {
+                                        cap: "RecordCap".to_owned(),
+                                        method: format!("{cap}.{method}"),
+                                        args: vec![result_op.clone()],
+                                        dst: None,
+                                        span,
+                                    });
+                                }
+                                return result_op;
+                            }
+                        }
+                    }
+                    let cargs: Vec<Operand> =
+                        args.iter().map(|a| self.lower_expr(bc, &a.value)).collect();
+                    let dst = (ret_ty != Type::Unit).then(|| bc.new_temp(ret_ty, span));
+                    bc.emit(Statement::CapabilityCall {
+                        cap: cap.clone(),
+                        method: method.to_owned(),
+                        args: cargs,
+                        dst: dst.map(Place::local),
+                        span,
+                    });
+                    return dst
+                        .map(|l| self.read_place_op(&bc.func, Place::local(l)))
+                        .unwrap_or(Operand::Const(ConstValue::Unit));
+                }
+            }
+        }
+
         // Static capability call (`Clock.delta_secs()`, `Gpu.draw_instanced(...)`).
         if let HirExprKind::Path {
             res: Resolution::Builtin(b),

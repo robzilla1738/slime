@@ -884,6 +884,40 @@ impl HostCapabilities {
 
 impl CapabilityProvider for HostCapabilities {
     fn call(&mut self, cap: &str, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+        if cap == "RecordCap" {
+            let Some((real_cap, real_method)) = method.split_once('.') else {
+                return Err(TrapCode::MissingCapability);
+            };
+            let val = args.first().unwrap_or(&Value::Unit);
+            match self {
+                Self::RealOs { trace, io_log, .. } => {
+                    trace.push(RecordedCapCall {
+                        cap: real_cap.to_owned(),
+                        method: real_method.to_owned(),
+                        ok: true,
+                    });
+                    if let Some(log) = io_log.as_mut() {
+                        if let Some(line) = encode_io_entry(real_cap, real_method, val) {
+                            log.push(line);
+                        }
+                    }
+                }
+                Self::Memory(m) => {
+                    m.trace.push(RecordedCapCall {
+                        cap: real_cap.to_owned(),
+                        method: real_method.to_owned(),
+                        ok: true,
+                    });
+                    if let Some(log) = m.io_log.as_mut() {
+                        if let Some(line) = encode_io_entry(real_cap, real_method, val) {
+                            log.push(line);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return Ok(Value::Unit);
+        }
         let res = match self {
             Self::Failing { .. } => match cap {
                 "Fs" | "Net" | "Http" | "Tls" | "Desktop" => {

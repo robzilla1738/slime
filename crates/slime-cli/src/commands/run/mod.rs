@@ -74,19 +74,28 @@ pub fn cmd_run(
     no_record: bool,
     json: bool,
 ) -> Result<i32, String> {
+    let user_cap_mode = if io_cfg.mode == crate::cap_providers::IoMode::Recorded {
+        slime_lower::UserCapIoMode::Replay
+    } else if io_cfg.record_io.is_some() {
+        slime_lower::UserCapIoMode::Record
+    } else {
+        slime_lower::UserCapIoMode::Direct
+    };
     let mut sources = SourceMap::new();
     let (lockfile, mir, _loaded_libs, native_links, source_bytes) = if let Some(pkg_dir) = resolve_package_dir(file) {
-        let pkg = compile_package_with_sources(
-            &pkg_dir,
-            &CompilePkgOptions {
-                target: TargetKind::Native,
-                profile: BuildProfile::Dev,
-                locked: false,
-                offline: false,
-                ..Default::default()
-            },
-            &mut sources,
-        )
+        let pkg = slime_lower::with_user_cap_io_mode(user_cap_mode, || {
+            compile_package_with_sources(
+                &pkg_dir,
+                &CompilePkgOptions {
+                    target: TargetKind::Native,
+                    profile: BuildProfile::Dev,
+                    locked: false,
+                    offline: false,
+                    ..Default::default()
+                },
+                &mut sources,
+            )
+        })
         .map_err(|diags| render_mapped_diags(&sources, &diags, json))?;
         if !pkg.graph.warnings.is_empty() {
             eprint!("{}", render_mapped_diags(&sources, &pkg.graph.warnings, false));
@@ -100,7 +109,9 @@ pub fn cmd_run(
         (Some(pkg.lockfile), pkg.mir, libs, links, bytes)
     } else {
         let source = read_source(file)?;
-        let mir = compile_verified_mir(file, &source)?;
+        let mir = slime_lower::with_user_cap_io_mode(user_cap_mode, || {
+            compile_verified_mir(file, &source)
+        })?;
         let bytes = source.as_bytes().to_vec();
         sources.add_file(file, source);
         slime_hir::register_std_sources(&mut sources);

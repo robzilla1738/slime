@@ -146,3 +146,64 @@ fn real_time_rejects_lock_and_indirect_with_unknown_class() {
     assert!(cap_err.iter().any(|d| d.code == "E_INDIRECT_IN_MAY_PARK"
         && d.message.contains("park_custom -> custom_op")));
 }
+
+#[test]
+fn verify_all_enforces_real_time_and_may_park_flags() {
+    let mut m = Module::new("verify_all_exec_flags");
+    let mut blocking = Function::new("disk_worker", Type::Unit, SP);
+    blocking.is_worker_blocking = true;
+    let _ = blocking.add_block();
+    let block_id = m.add_function(blocking);
+
+    let mut rt = Function::new("rt_root", Type::Unit, SP);
+    rt.is_real_time = true;
+    let b0 = rt.add_block();
+    let b1 = rt.add_block();
+    rt.block_mut(b0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(block_id),
+        args: vec![],
+        dst: None,
+        next: b1,
+        span: SP,
+    });
+    let _ = m.add_function(rt);
+    let err = slime_mir::verify_all(&mut m)
+        .expect_err("verify_all must reject @real_time calling @worker_blocking");
+    assert!(err.iter().any(|d| d.code == "E_BLOCKING_IN_REAL_TIME"));
+
+    let mut m2 = Module::new("verify_all_rt_ok");
+    let mut clean = Function::new("rt_clean", Type::Unit, SP);
+    clean.is_real_time = true;
+    let _ = clean.add_block();
+    let _ = m2.add_function(clean);
+    assert!(slime_mir::verify_all(&mut m2).is_ok());
+
+    let mut m3 = Module::new("verify_all_park_err");
+    let mut fs_leaf = Function::new("fs_leaf", Type::Unit, SP);
+    fs_leaf.needs.insert("Fs");
+    let fb0 = fs_leaf.add_block();
+    fs_leaf.block_mut(fb0).push(Statement::CapabilityCall {
+        cap: "Fs".to_owned(),
+        method: "exists".to_owned(),
+        args: vec![],
+        dst: None,
+        span: SP,
+    });
+    let fid = m3.add_function(fs_leaf);
+    let mut park = Function::new("park_root", Type::Unit, SP);
+    park.is_may_park = true;
+    park.needs.insert("Fs");
+    let pb0 = park.add_block();
+    let pb1 = park.add_block();
+    park.block_mut(pb0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(fid),
+        args: vec![],
+        dst: None,
+        next: pb1,
+        span: SP,
+    });
+    let _ = m3.add_function(park);
+    let err3 = slime_mir::verify_all(&mut m3)
+        .expect_err("verify_all must reject @may_park calling Fs.exists");
+    assert!(err3.iter().any(|d| d.code == "E_BLOCKING_IN_MAY_PARK"));
+}

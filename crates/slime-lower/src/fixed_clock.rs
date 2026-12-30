@@ -3,6 +3,37 @@ use super::*;
 
 const CLOCK_PARAM: &str = "$fixed_clock_delta";
 
+#[derive(Clone)]
+struct UserCapBinding {
+    func: FuncId,
+    cap: String,
+    prov_local: LocalId,
+    prov_def: DefId,
+}
+
+thread_local! {
+    static USER_CAP_STACK: std::cell::RefCell<Vec<UserCapBinding>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(super) fn lookup_user_cap(func: FuncId, cap: &str) -> Option<(LocalId, DefId)> {
+    USER_CAP_STACK.with(|stack| {
+        stack
+            .borrow()
+            .iter()
+            .rev()
+            .find(|b| b.func == func && b.cap == cap)
+            .map(|b| (b.prov_local, b.prov_def))
+    })
+}
+
+struct UserCapGuard(usize);
+impl Drop for UserCapGuard {
+    fn drop(&mut self) {
+        USER_CAP_STACK.with(|stack| stack.borrow_mut().truncate(self.0));
+    }
+}
+
 pub(super) fn add_clock_param(bc: &mut BodyCtx, span: MirSpan) {
     let delta = bc.func.add_param(CLOCK_PARAM, Type::F32, false, span);
     bc.func.needs.caps.remove("Clock");
@@ -78,37 +109,85 @@ impl MirLowerCtx<'_> {
         body: &HirBlock,
     ) -> Operand {
         let previous_clock = bc.fixed_clock;
+        let mut next_clock = previous_clock;
+        let mut pending_caps: Vec<UserCapBinding> = Vec::new();
+        // Evaluate every provider expression against the outer scope before activating bindings.
         for provider in providers {
-            let explicit_clock = clock_binding(provider);
-            let provider = explicit_clock.unwrap_or(provider);
-            if let Some(delta) = fixed_delta(provider) {
+            let explicit = cap_binding(provider);
+            let explicit_clock = explicit.and_then(|(name, val)| (name == "Clock").then_some(val));
+            let val_expr = explicit.map_or(provider, |(_, val)| val);
+            if let Some(delta) = fixed_delta(val_expr) {
                 let span = Self::mir_span(delta.span);
                 let value = self.lower_expr_coerced(bc, delta, &Type::F32, span);
                 // Snapshot the evaluated value even if the scope later writes
                 // to the local used to construct this provider.
-                bc.fixed_clock = Some(bc.value_local(value, Type::F32, span));
-            } else if bc.fixed_clock.is_some()
-                && (explicit_clock.is_some() || extract_cap_name(provider).as_deref() == Some("Clock"))
+                next_clock = Some(bc.value_local(value, Type::F32, span));
+            } else if previous_clock.is_some()
+                && (explicit_clock.is_some()
+                    || extract_cap_name(val_expr).as_deref() == Some("Clock"))
             {
-                bc.fixed_clock = previous_clock;
-                return self.unsupported_value(Self::mir_span(provider.span), "cannot replace Clock.Fixed with this provider");
+                return self.unsupported_value(
+                    Self::mir_span(provider.span),
+                    "cannot replace Clock.Fixed with this provider",
+                );
+            } else if let Some((cap_name, val)) = explicit {
+                if self.hir.capabilities.contains_key(cap_name) {
+                    let prov_ty_chk = self
+                        .check
+                        .expr_types
+                        .get(&val.id)
+                        .map(|t| slime_check::ty::subst_ty(t, &self.type_args));
+                    let prov_def = prov_ty_chk.as_ref().and_then(|t| match t {
+                        Ty::Named(did, _) => Some(*did),
+                        Ty::TypeRef(inner) => match inner.as_ref() {
+                            Ty::Named(did, _) => Some(*did),
+                            _ => None,
+                        },
+                        _ => None,
+                    });
+                    if let Some(prov_def) = prov_def {
+                        let span = Self::mir_span(val.span);
+                        let prov_ty = prov_ty_chk
+                            .as_ref()
+                            .map(|t| self.lower_checked_ty(t))
+                            .unwrap_or(Type::Unit);
+                        let lowered = self.lower_expr(bc, val);
+                        let prov_local = bc.value_local(lowered, prov_ty, span);
+                        bc.func.locals[prov_local.index()].mutable = true;
+                        pending_caps.push(UserCapBinding {
+                            func: bc.func.id,
+                            cap: cap_name.to_owned(),
+                            prov_local,
+                            prov_def,
+                        });
+                    }
+                }
             }
         }
+        bc.fixed_clock = next_clock;
+        let saved_len = USER_CAP_STACK.with(|stack| {
+            let mut s = stack.borrow_mut();
+            let len = s.len();
+            s.extend(pending_caps);
+            len
+        });
+        let _guard = UserCapGuard(saved_len);
         let result = self.lower_block(bc, body).unwrap_or(Operand::Const(ConstValue::Unit));
+        drop(_guard);
         bc.fixed_clock = previous_clock;
         result
     }
 }
 
-fn clock_binding(provider: &HirExpr) -> Option<&HirExpr> {
+fn cap_binding(provider: &HirExpr) -> Option<(&str, &HirExpr)> {
     let HirExprKind::Call { callee, args, .. } = &provider.kind else {
         return None;
     };
     let [arg] = args.as_slice() else { return None };
-    if matches!(arg.label.as_deref(), Some("provide" | "provide_dyn"))
-        && matches!(&callee.kind, HirExprKind::Path { segments, .. } if segments.first().is_some_and(|name| name == "Clock"))
-    {
-        return Some(&arg.value);
+    if matches!(arg.label.as_deref(), Some("provide" | "provide_dyn")) {
+        if let HirExprKind::Path { segments, .. } = &callee.kind {
+            return segments.first().map(|name| (name.as_str(), &arg.value));
+        }
     }
     None
 }

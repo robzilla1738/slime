@@ -480,3 +480,133 @@ pub fn pure_add(a: i32, b: i32) -> i32 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn user_capability_compiles_to_direct_call_and_records_replays() {
+    let dir = std::env::temp_dir().join(format!("slime_l06_user_cap_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let prog = dir.join("user_kv.slime");
+    let replay_prog = dir.join("user_kv_zero.slime");
+    let trace = dir.join("kv.tsv");
+
+    let mk_src = |bias: i32| {
+        format!(
+            r#"capability Kv {{
+    fn get(key: i32) -> i32
+    fn add_bias(delta: i32)
+}}
+
+struct MemKv {{
+    bias: i32,
+}}
+
+impl MemKv {{
+    fn get(self, key: i32) -> i32 {{
+        key + self.bias
+    }}
+    fn add_bias(mut self, delta: i32) {{
+        self.bias = self.bias + delta
+    }}
+}}
+
+pub fn main() -> i32 {{
+    let kv = MemKv {{ bias: {bias} }}
+    with {{ Kv: kv }} {{
+        Kv.add_bias(5)
+        Kv.get(32)
+    }}
+}}
+"#
+        )
+    };
+    let src = mk_src(5);
+    fs::write(&prog, &src).expect("write prog");
+    fs::write(&replay_prog, mk_src(0)).expect("write replay prog");
+
+    // 1. Direct-call MIR proof: zero CapabilityCall, zero FatPtrCall, direct Call terminator.
+    let (hir, checked) = slime_lower::compile_source(&src).expect("compile user_kv");
+    let mir = slime_lower::lower_to_mir("user_kv", &hir, &checked).expect("lower user_kv");
+    let main_fn = mir.func_by_name("main").expect("main in MIR");
+    let has_cap_call = main_fn.blocks.iter().any(|b| {
+        b.stmts
+            .iter()
+            .any(|s| matches!(s, slime_mir::Statement::CapabilityCall { .. }))
+    });
+    assert!(!has_cap_call, "known provider must lower without CapabilityCall");
+    let has_direct_get = main_fn.blocks.iter().any(|b| {
+        matches!(
+            &b.terminator,
+            slime_mir::Terminator::Call {
+                callee: slime_mir::Operand::FuncRef(fid),
+                ..
+            } if mir.functions[fid.index()].name.ends_with("get")
+        )
+    });
+    assert!(has_direct_get, "known provider must emit direct Terminator::Call to MemKv.get");
+
+    // 2. VM (record), Cranelift JIT, and native LLVM all produce 42.
+    let vm_out = Command::new(slime_bin())
+        .args([
+            "run",
+            prog.to_str().expect("utf8"),
+            "--backend",
+            "vm",
+            "--io-mode",
+            "memory",
+            "--record-io",
+            trace.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run vm");
+    assert!(
+        vm_out.status.success(),
+        "vm failed: {}{}",
+        String::from_utf8_lossy(&vm_out.stdout),
+        String::from_utf8_lossy(&vm_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&vm_out.stdout).trim(), "42");
+    let transcript = fs::read_to_string(&trace).expect("read kv.tsv");
+    assert!(
+        transcript.contains("Kv\tget\tS3I:42"),
+        "expected recorded user capability call in transcript, got:\n{transcript}"
+    );
+
+    // 3. Offline replay on bias=0 program STILL returns 42 from transcript without calling MemKv.get.
+    let rep_out = Command::new(slime_bin())
+        .args([
+            "run",
+            replay_prog.to_str().expect("utf8"),
+            "--backend",
+            "vm",
+            "--io-mode",
+            "recorded",
+            "--replay-io",
+            trace.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run replay");
+    assert!(
+        rep_out.status.success(),
+        "replay failed: {}{}",
+        String::from_utf8_lossy(&rep_out.stdout),
+        String::from_utf8_lossy(&rep_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&rep_out.stdout).trim(), "42");
+
+    for backend in ["jit", "native"] {
+        let out = Command::new(slime_bin())
+            .args(["run", prog.to_str().expect("utf8"), "--backend", backend])
+            .output()
+            .expect("run backend");
+        assert!(
+            out.status.success(),
+            "{backend} failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

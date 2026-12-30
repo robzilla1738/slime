@@ -191,6 +191,11 @@ pub fn suspension_paths(module: &Module, root: &Function) -> Vec<SuspensionPath>
             reason,
             span: f.span,
         });
+        let attr_site = (f.is_worker_blocking && fid != root.id).then_some(Site {
+            class: ExecutionClass::WorkerBlocking,
+            reason: "WorkerBlocking",
+            span: f.span,
+        });
         let indirect_sites = indirect.into_iter().map(|span| Site {
             class: ExecutionClass::Unknown,
             reason: "IndirectCall",
@@ -199,6 +204,7 @@ pub fn suspension_paths(module: &Module, root: &Function) -> Vec<SuspensionPath>
         for site in direct_suspension_sites(f)
             .into_iter()
             .chain(intr_site)
+            .chain(attr_site)
             .chain(indirect_sites)
         {
             paths.push(SuspensionPath {
