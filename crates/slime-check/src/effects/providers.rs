@@ -578,5 +578,3 @@ fn check_fs_narrowing(
         scope.fs_readonly = Some(scope.fs_readonly.unwrap_or(false) || ro);
     }
 }
-
-

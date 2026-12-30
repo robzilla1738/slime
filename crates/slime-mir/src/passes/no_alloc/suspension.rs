@@ -308,9 +308,7 @@ pub fn check_real_time_roots(module: &Module, roots: &[FuncId]) -> Result<(), Ve
     } else {
         Err(diags)
     }
-}
-
-/// Verifies every function in `roots` may park cooperatively but never blocks an
+}/// Verifies every function in `roots` may park cooperatively but never blocks an
 /// OS worker thread.
 pub fn check_may_park_roots(module: &Module, roots: &[FuncId]) -> Result<(), Vec<MirDiagnostic>> {
     let mut diags = Vec::new();
@@ -347,5 +345,3 @@ pub fn check_may_park_roots(module: &Module, roots: &[FuncId]) -> Result<(), Vec
         Err(diags)
     }
 }
-
-
