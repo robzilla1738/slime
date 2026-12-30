@@ -868,12 +868,12 @@ fn c01_check_contracts_rejects_missing_row_and_bad_witness() {
     let evil_dir = td.0.join("runtime/slime-rt-evil");
     fs::create_dir_all(&evil_dir).expect("mkdir evil");
     fs::create_dir_all(td.0.join("runtime/slime-rt-c")).expect("mkdir rt-c");
-    fs::write(evil_dir.join("evil.cpp"), "int x;\n".repeat(20_000)).expect("write evil.cpp");
-    fs::write(evil_dir.join("evil.hpp"), "int y;\n".repeat(20_000)).expect("write evil.hpp");
+    fs::write(evil_dir.join("evil.cpp"), "int x;\n".repeat(30_000)).expect("write evil.cpp");
+    fs::write(evil_dir.join("evil.hpp"), "int y;\n".repeat(30_000)).expect("write evil.hpp");
     let out = Command::new("python3")
         .args([
             "-c",
-            "import pathlib, sys; sys.path.insert(0, 'runtime/contracts'); import check_contracts; errs = check_contracts._budget_errors(pathlib.Path(sys.argv[1])); assert any('40000' in e for e in errs), errs",
+            "import pathlib, sys; sys.path.insert(0, 'runtime/contracts'); import check_contracts; root = pathlib.Path(sys.argv[1]); n = check_contracts._count_service_c_lines(root / 'runtime/slime-rt-evil', skip_generated=True); assert n == 60000, n; assert n > check_contracts.FULL_RUNTIME_RATCHET_LINES, (n, check_contracts.FULL_RUNTIME_RATCHET_LINES); errs = check_contracts._budget_errors(root); assert any('60000' in e for e in errs), errs",
             td.0.to_str().expect("utf-8 path"),
         ])
         .current_dir(&root)

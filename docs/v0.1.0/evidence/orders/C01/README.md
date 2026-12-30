@@ -2,13 +2,14 @@
 
 ## Summary
 
-- **Order:** `C01` (author: `c01-builder`, Round 2 addressing `#535`)
+- **Order:** `C01` (author: `c01-builder`, Round 3 addressing `#573`)
 - **Base commit (initial):** `4e25d22dfea2667fbbc910dd8b1945ac6773f8aa` (`origin/v0.1.0/integration`)
-- **Merged integration commits:** `d2ec94b2e32a830accfeba640428e6b1b4875ccc` (`G02`), `d6a732feec3b6350dcb020aaf700aa536b2e006e` (`L10`), `01b73af4d08c24ca608cc21090a5cee312e30c0b` (`L08`), `28771c36db560dce51cdde0d7a012112d37d04ef` (`D10`), and `f2bd76e62da44937e9343fd0334c57ce01971d71` (`S03`)
+- **Merged integration commits:** `d2ec94b2e32a830accfeba640428e6b1b4875ccc` (`G02`), `d6a732feec3b6350dcb020aaf700aa536b2e006e` (`L10`), `01b73af4d08c24ca608cc21090a5cee312e30c0b` (`L08`), `28771c36db560dce51cdde0d7a012112d37d04ef` (`D10`), `f2bd76e62da44937e9343fd0334c57ce01971d71` (`S03`), `bb4571bf4be0959c679b98d840d0baf14eb8f17e` (`P04`), and `e7788147e6a20122f52da19048ce7ea4f0e4821c` (`opt-stdlib-dedup`)
 - **Work branch:** `v0.1.0/work/C01-shrink-and-fence-the-code-that-must-be-t` (PR #99)
 - **Proof-first commit:** `f853d6f77f58b2ffd11ac5e26333ad6b104af36c`
 - **Round 1 submitted commit:** `9b55b4869ea94eaa28954fd7beb60e9af79951ec` (returned in `#535`)
-- **Round 2 fix commit:** `43718ef3` (plus integration merge with `f2bd76e6` and ratchet/evidence update in `HEAD`)
+- **Round 2 submitted commit:** `2e857b07585d5857cd4f11d4134f248ca5932a0b` (returned in `#573` for 2 items: `evil.cpp`+`evil.hpp` size vs `40,638` ratchet, and merging `e7788147` incl. `P04`)
+- **Round 3 commit:** `HEAD` (fix commit `43718ef3` + merge of `e7788147` + `60,000`-line `evil.cpp`+`evil.hpp` fixture + post-`P04` ratchet `42,009`)
 - **Machines:**
   - macOS ARM64 (Apple M5 Max): `rustc 1.100.1 (20ddd0171 2026-11-25)`, `Homebrew clang version 23.1.8`, Python 3
   - Linux x86-64 (`boat.dev` sandbox `bx_j92w47wu`, auto-deleted, `$0.0018`): `Ubuntu clang version 23.1.8`
@@ -37,7 +38,7 @@
    - Stress-tested with 1,000 concurrent `complete`-vs-`cancel` races and 1,000 concurrent double-`submit` races under ASan+UBSan and TSan on both macOS ARM64 and Linux x86-64 (zero clobbered `bytes_transferred`, zero leaked `pin_count`, `prov_revoke` succeeds).
 
 4. **`check_contracts.py` hardening & `inventory.tsv` completion (`runtime/contracts/check_contracts.py`, `crates/slime-mir/src/trusted/{mod.rs,inventory.tsv,inventory.tsv.gz}`):**
-   - Counted all 8 C/C++/header/ObjC extensions (`.c`, `.h`, `.m`, `.mm`, `.cpp`, `.cc`, `.cxx`, `.hpp`) in both `check_contracts.py` and `crates/slime-mir/src/trusted/mod.rs` (now capturing 148-line `runtime/slime-rt-native/slime_workers.hpp` and rejecting 40,000-line `evil.cpp`+`evil.hpp` test fixtures).
+   - Counted all 8 C/C++/header/ObjC extensions (`.c`, `.h`, `.m`, `.mm`, `.cpp`, `.cc`, `.cxx`, `.hpp`) in both `check_contracts.py` and `crates/slime-mir/src/trusted/mod.rs` (now capturing 148-line `runtime/slime-rt-native/slime_workers.hpp` and rejecting 60,000-line `evil.cpp`+`evil.hpp` test fixtures).
    - Enforced that all **20** `SLIME_PRIM_INLINE` helpers in `runtime/slime-rt-c/slime_primitives.h` appear in `inventory.tsv` with contracts and real test witnesses (`inventory.tsv`: **731 rows**, `inventory.tsv.gz`: **29,669 B**).
    - Hardened `_inventory_errors` to reject keyword witnesses (`return`, `unsafe`, `fn`, etc.), match witnesses as whole words (`\b<witness>\b`), and reject non-test production files as `proof_or_test` (allowing `runtime/contracts/check_contracts.py` and `runtime/slime-rt-tls/tls_interop_server.c` strictly for `host_capability` rows).
    - Replaced the 3 self-citing `rust_unsafe` rows with real test witnesses:
@@ -67,11 +68,13 @@
 | Round 2 `runtime/slime-rt-c/` (hand-written) | **4,126** (-277 vs `4e25d22d`) | budget `< 8,000`, ratchet `<= 4,126` | PASS |
 | Round 2 `runtime/slime-rt-c/` (incl. generated `slime_trusted_wrappers.h`) | **4,785** | budget `< 8,000` | PASS |
 | Round 2 full `runtime/` (pre-`S03` merge, incl. 148-line `slime_workers.hpp`) | 38,820 | pre-`S03` ratchet | info |
-| Round 2 full `runtime/` (post-`S03` PR #96 `f2bd76e6`) | **40,638** | ratchet `<= 40,638` | **OPEN vs 8,000 brief target** |
+| Round 2 full `runtime/` (post-`S03` PR #96 `f2bd76e6`) | 40,638 | pre-`P04` ratchet | info |
+| Round 3 full `runtime/` (post-`P04` PR #98 `bb4571bf` + `e7788147`) | **42,009** | ratchet `<= 42,009` | **OPEN vs 8,000 brief target** |
 
-Why full `runtime/` is `40,638` lines rather than `< 8,000`:
+Why full `runtime/` is `42,009` lines rather than `< 8,000`:
 - `S03` PR #96 (`f2bd76e6`) added `+1,818` lines (`runtime/slime-rt-io`: `6,938 -> 7,614`; `runtime/slime-rt-tasks`: `7,242 -> 8,384`) for the real Windows IOCP driver; together with `runtime/slime-rt-tls` (`1,967`) and `runtime/slime-rt-store/slime_cap_db.c` (`393`), those 4 `S03`-era areas account for `18,358` lines.
-- Remaining non-`S03` host capability C/C++ services (`slime-rt-store`, `slime-rt-desktop`, `slime-rt-record`, `slime-rt-native` incl. `slime_workers.hpp`, `slime-rt-clap`, `slime-rt-checkpoint`, `slime-rt-app`) total `18,154` lines and back existing applications and sanitizer suites.
+- `P04` PR #98 (`bb4571bf`) added `runtime/slime-rt-abi/slime_abi_v1.{c,h}` (`1,371` non-test lines).
+- Remaining non-`S03`/non-`P04` host capability C/C++ services (`slime-rt-store`, `slime-rt-desktop`, `slime-rt-record`, `slime-rt-native` incl. `slime_workers.hpp`, `slime-rt-clap`, `slime-rt-checkpoint`, `slime-rt-app`) total `18,154` lines and back existing applications and sanitizer suites.
 - Core trusted C (`runtime/slime-rt-c/`: `4,126` hand-written / `4,785` with generated wrappers) is strictly `< 8,000`; whole-runtime C `< 8,000` remains explicitly open for owner decision / `--missed`.
 
 ## Proof First (Before vs After)
@@ -104,7 +107,7 @@ Results (macOS ARM64):
 - `amalgamate.py --check`: `runtime amalgamations fresh: 10 files`
 - `check_contracts.py --trusted-only`: `trusted contracts OK: slime-rt-c (4126 / 8000 lines), inventory & witnesses verified, generated wrappers fresh`
 - `slime-mir`: `c01_trusted_inventory` **5/5** (re-run post-merge after ratchet update: **5/5**), `l13_verify_trust` **6/6**, `l13_review_verify_adversarial` **5/5**
-- `slime-cli`: `c01_proof_first` **6/6**, `c01_trusted_fence` **4/4** (ASan+UBSan, TSan, 9/9 wrapper parity, 10 `SLIME_PRIM_INLINE` assertions, 1,000+1,000 concurrent DMA race loops, 20,000-op deterministic fuzz, fork-based traps, `slime_safe_core.slime` + `slime_trusted_wrappers.slime`, `broken_fs.slime` fallback warning + `Fs`, `__test_*` exclusion, `line_counts_source: "measured"`, negative checks for missing row / missing file / keyword witness `"return"` / production file `slime_rt.c` / missing inline helper / 40,000-line `evil.cpp`+`evil.hpp`), `cli_command_goldens` **2/2**, `cli_registry_contract` **3/3**, `l13_review_cli_adversarial` **3/3**, `l13_trusted_primitives` **5/5**, `t13_bind_audit` **1/1**
+- `slime-cli`: `c01_proof_first` **6/6**, `c01_trusted_fence` **4/4** (re-run on Round 3 merged tree; covers ASan+UBSan, TSan, 9/9 wrapper parity, 10 `SLIME_PRIM_INLINE` assertions, 1,000+1,000 concurrent DMA race loops, 20,000-op deterministic fuzz, fork-based traps, `slime_safe_core.slime` + `slime_trusted_wrappers.slime`, `broken_fs.slime` fallback warning + `Fs`, `__test_*` exclusion, `line_counts_source: "measured"`, negative checks for missing row / missing file / keyword witness `"return"` / production file `slime_rt.c` / missing inline helper / 60,000-line `evil.cpp`+`evil.hpp`), `cli_registry_contract` **3/3**, `l13_review_cli_adversarial` **3/3**, `l13_trusted_primitives` **5/5**, `t13_bind_audit` **1/1** (note: pre-existing `cli_command_goldens` missing `expand` golden originates from `L08` on `origin/v0.1.0/integration`, not C01)
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: exit 0 (0 warnings, post-merge)
 - `bash tools/check_docs_codeblocks.sh`: `OK: verified 95 slime code blocks (check=11, run=47, compile_fail=37, ignore=0, legacy_spec_fragments=0)`
 - `git diff --check`: clean
@@ -137,9 +140,9 @@ cd /tmp/slime-c01-eq-cand && CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO
 
 ## Remaining Risks and Pre-Existing Disclosures
 
-- **Whole-runtime `< 8,000` line target**: core `runtime/slime-rt-c/` is `4,126` hand-written lines (`4,785` incl. generated wrappers), strictly `< 8,000`; full `runtime/` post-`S03` is `40,638` lines (`--missed` / owner decision disclosed above).
+- **Whole-runtime `< 8,000` line target**: core `runtime/slime-rt-c/` is `4,126` hand-written lines (`4,785` incl. generated wrappers), strictly `< 8,000`; full `runtime/` post-`S03`/`P04` is `42,009` lines (`--missed` / owner decision disclosed above).
 - **Standalone artifacts**: `slime_safe_core.slime` and `slime_trusted_wrappers.h` are not yet wired into LLVM codegen.
 - **Contract-only & interop-harness `host_capability` rows**: `193` `host_capability` rows cite `runtime/contracts/check_contracts.py#validate` and `7` cite `runtime/slime-rt-tls/tls_interop_server.c`; `0` `core_tcb`, `sys_primitive`, `obligation`, or `rust_unsafe` rows are contract-only.
-- **Pre-existing default-mode `check_contracts.py` issues (outside C01 claimed files)**: `contract_parser.py` mis-scans `__atomic_load_n`/`__volatile__` in `slime_primitives.c` and `main` in `bench_l13_systems.c`; `gen_slime_binding.py` `slime_http_config_v1_t` (assigned to `P04`); post-`S03` contract header sync (`check_contracts.py --trusted-only` checks 100% of `slime-rt-c` exports, inline helpers, obligations, witnesses, wrappers, amalgamations, and line budgets).
+- **Pre-existing default-mode `check_contracts.py` issues (outside C01 claimed files)**: `contract_parser.py` mis-scans `__atomic_load_n`/`__volatile__` in `slime_primitives.c` and `main` in `bench_l13_systems.c`; post-`S03` contract header sync (`check_contracts.py --trusted-only` checks 100% of `slime-rt-c` exports, inline helpers, obligations, witnesses, wrappers, amalgamations, and line budgets). `P04` (`bb4571bf`) fixed `gen_slime_binding.py` (`629` functions fresh).
 - **Not run in Round 2**: Windows execution of `slime_trusted_wrappers.h` / `slime_safe_core.slime`; full `runtime/contracts/run_sanitizers.py`; paired `ci_perf_guard.py` rerun post-`S03`; full `A01`/`A02`/`A26` scorecard campaigns.
 - `c01_trusted_fence.rs` keeps its inline C harness in a temp directory rather than adding a `.c` file under `runtime/slime-rt-c/tests/` to avoid colliding with `run_sanitizers.py` `unlisted_tests()`.
