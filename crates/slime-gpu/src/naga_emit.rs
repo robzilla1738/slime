@@ -2140,6 +2140,252 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         }
     }
 
+    // For a pure scalar f32 Add/Sub/Mul expression tree with >= 2 ops, prove a single
+    // symmetric exponent guard [2^-B, 2^B) (or exact 0.0) that guarantees no intermediate
+    // or output can be subnormal, infinite, or NaN, keeping hardware RN-even bit-exact.
+    fn try_lower_guarded_f32_arith_tree(
+        &mut self,
+        expr: &GpuExpr,
+        block: &mut Block,
+    ) -> Result<Option<Handle<Expression>>, GpuError> {
+        if self.fn_precision != crate::exact::FloatPrecision::Exact {
+            return Ok(None);
+        }
+        if self.exact_binary_helper(GpuBinaryOp::Add).is_none()
+            && self.exact_binary_helper(GpuBinaryOp::Sub).is_none()
+            && self.exact_binary_helper(GpuBinaryOp::Mul).is_none()
+        {
+            return Ok(None);
+        }
+        enum ArithNode {
+            Lit(f32),
+            Leaf(usize),
+            Bin(GpuBinaryOp, Box<ArithNode>, Box<ArithNode>),
+        }
+        #[derive(Clone, Copy)]
+        struct Band {
+            max_exp: i32,
+            min_nz: Option<i32>,
+        }
+        fn const_band(v: f32) -> Option<(Band, Option<i32>)> {
+            if !v.is_finite() {
+                return None;
+            }
+            if v == 0.0 {
+                return Some((Band { max_exp: -127, min_nz: None }, None));
+            }
+            let ea = (v.to_bits() >> 23) & 0xff;
+            if ea == 0 || ea == 0xff {
+                return None;
+            }
+            let e = ea as i32 - 127;
+            Some((Band { max_exp: e + 1, min_nz: Some(e) }, Some(e)))
+        }
+        fn is_pure_index(e: &GpuExpr) -> bool {
+            match e {
+                GpuExpr::Local(_) | GpuExpr::Param(_) | GpuExpr::Literal(_) | GpuExpr::Global(_) => true,
+                GpuExpr::Swizzle { base, .. } => is_pure_index(base),
+                _ => false,
+            }
+        }
+        fn is_pure_leaf(e: &GpuExpr) -> bool {
+            match e {
+                GpuExpr::Local(_) | GpuExpr::Param(_) => true,
+                GpuExpr::Index { base, index } => {
+                    matches!(base.as_ref(), GpuExpr::Global(_) | GpuExpr::Param(_))
+                        && is_pure_index(index)
+                }
+                _ => false,
+            }
+        }
+        fn collect<'a>(
+            ctx: &FnCtx<'_, '_>,
+            expr: &'a GpuExpr,
+            leaves: &mut Vec<&'a GpuExpr>,
+            ops: &mut usize,
+        ) -> Option<ArithNode> {
+            let mut cur = expr;
+            while let GpuExpr::Located { expr: inner, .. } = cur {
+                cur = inner;
+            }
+            if ctx.infer_expr_type(cur).ok()? != GpuType::f32() {
+                return None;
+            }
+            match cur {
+                GpuExpr::Literal(GpuLiteral::F32(v)) => {
+                    const_band(*v)?;
+                    Some(ArithNode::Lit(*v))
+                }
+                GpuExpr::Binary { op, lhs, rhs }
+                    if matches!(op, GpuBinaryOp::Add | GpuBinaryOp::Sub | GpuBinaryOp::Mul) =>
+                {
+                    let l = collect(ctx, lhs, leaves, ops)?;
+                    let r = collect(ctx, rhs, leaves, ops)?;
+                    *ops += 1;
+                    Some(ArithNode::Bin(*op, Box::new(l), Box::new(r)))
+                }
+                _ if is_pure_leaf(cur) => {
+                    if let Some(idx) = leaves.iter().position(|e| *e == cur) {
+                        Some(ArithNode::Leaf(idx))
+                    } else if leaves.len() < 4 {
+                        leaves.push(cur);
+                        Some(ArithNode::Leaf(leaves.len() - 1))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        fn prove(node: &ArithNode, bound: i32) -> Option<Band> {
+            let band = match node {
+                ArithNode::Lit(v) => const_band(*v)?.0,
+                ArithNode::Leaf(_) => Band { max_exp: bound, min_nz: Some(-bound) },
+                ArithNode::Bin(op, l, r) => {
+                    let lb = prove(l, bound)?;
+                    let rb = prove(r, bound)?;
+                    match op {
+                        GpuBinaryOp::Add | GpuBinaryOp::Sub => {
+                            let const_exp = match (l.as_ref(), r.as_ref()) {
+                                (ArithNode::Lit(v), _) => const_band(*v)?.1,
+                                (_, ArithNode::Lit(v)) => const_band(*v)?.1,
+                                _ => None,
+                            };
+                            let min_nz = if let Some(ec) = const_exp {
+                                Some(ec - 24)
+                            } else {
+                                match (lb.min_nz, rb.min_nz) {
+                                    (None, x) | (x, None) => x,
+                                    (Some(a), Some(b)) => Some(a.min(b) - 24),
+                                }
+                            };
+                            Band { max_exp: lb.max_exp.max(rb.max_exp) + 1, min_nz }
+                        }
+                        GpuBinaryOp::Mul => {
+                            let min_nz = match (lb.min_nz, rb.min_nz) {
+                                (Some(a), Some(b)) => Some(a + b),
+                                _ => None,
+                            };
+                            Band { max_exp: lb.max_exp + rb.max_exp, min_nz }
+                        }
+                        _ => return None,
+                    }
+                }
+            };
+            if band.max_exp <= 126 && band.min_nz.is_none_or(|e| e >= -125) {
+                Some(band)
+            } else {
+                None
+            }
+        }
+        fn emit_fast(
+            ctx: &mut FnCtx<'_, '_>,
+            node: &ArithNode,
+            leaf_vals: &[Handle<Expression>],
+            block: &mut Block,
+        ) -> Handle<Expression> {
+            match node {
+                ArithNode::Lit(v) => ctx.append_no_emit(Expression::Literal(Literal::F32(*v))),
+                ArithNode::Leaf(i) => leaf_vals[*i],
+                ArithNode::Bin(op, l, r) => {
+                    let lh = emit_fast(ctx, l, leaf_vals, block);
+                    let rh = emit_fast(ctx, r, leaf_vals, block);
+                    let nop = match op {
+                        GpuBinaryOp::Add => BinaryOperator::Add,
+                        GpuBinaryOp::Sub => BinaryOperator::Subtract,
+                        _ => BinaryOperator::Multiply,
+                    };
+                    ctx.emit_expr(block, Expression::Binary { op: nop, left: lh, right: rh })
+                }
+            }
+        }
+        fn emit_exact(
+            ctx: &mut FnCtx<'_, '_>,
+            node: &ArithNode,
+            leaf_vals: &[Handle<Expression>],
+            block: &mut Block,
+        ) -> Result<Handle<Expression>, GpuError> {
+            match node {
+                ArithNode::Lit(v) => Ok(ctx.append_no_emit(Expression::Literal(Literal::F32(*v)))),
+                ArithNode::Leaf(i) => Ok(leaf_vals[*i]),
+                ArithNode::Bin(op, l, r) => {
+                    let lh = emit_exact(ctx, l, leaf_vals, block)?;
+                    let rh = emit_exact(ctx, r, leaf_vals, block)?;
+                    if let Some((lib, helper_name, out_scalar)) = ctx.exact_binary_helper(*op) {
+                        ctx.emit_exact_call(block, lib, helper_name, &[lh, rh], &out_scalar, None)
+                    } else {
+                        let nop = match op {
+                            GpuBinaryOp::Add => BinaryOperator::Add,
+                            GpuBinaryOp::Sub => BinaryOperator::Subtract,
+                            _ => BinaryOperator::Multiply,
+                        };
+                        Ok(ctx.emit_expr(block, Expression::Binary { op: nop, left: lh, right: rh }))
+                    }
+                }
+            }
+        }
+        let mut leaves = Vec::new();
+        let mut ops = 0usize;
+        let Some(tree) = collect(self, expr, &mut leaves, &mut ops) else {
+            return Ok(None);
+        };
+        if ops < 2 || leaves.is_empty() {
+            return Ok(None);
+        }
+        let Some(bound) = [60, 48, 36, 24, 16].into_iter().find(|&b| prove(&tree, b).is_some()) else {
+            return Ok(None);
+        };
+        let lo_bits = ((127 - bound) as u32) << 23;
+        let hi_bits = ((127 + bound) as u32) << 23;
+        let mut leaf_vals = Vec::with_capacity(leaves.len());
+        for leaf in leaves {
+            leaf_vals.push(self.lower_expr_val(leaf, block)?);
+        }
+        let exp_mask = self.append_no_emit(Expression::Literal(Literal::U32(0x7f80_0000)));
+        let mag_mask = self.append_no_emit(Expression::Literal(Literal::U32(0x7fff_ffff)));
+        let zero_u = self.append_no_emit(Expression::Literal(Literal::U32(0)));
+        let lo_u = self.append_no_emit(Expression::Literal(Literal::U32(lo_bits)));
+        let hi_u = self.append_no_emit(Expression::Literal(Literal::U32(hi_bits)));
+        let mut cond: Option<Handle<Expression>> = None;
+        for &val in &leaf_vals {
+            let bits = self.emit_expr(
+                block,
+                Expression::As { expr: val, kind: ScalarKind::Uint, convert: None },
+            );
+            let e = self.emit_expr(block, Expression::Binary { op: BinaryOperator::And, left: bits, right: exp_mask });
+            let ge = self.emit_expr(block, Expression::Binary { op: BinaryOperator::GreaterEqual, left: e, right: lo_u });
+            let lt = self.emit_expr(block, Expression::Binary { op: BinaryOperator::Less, left: e, right: hi_u });
+            let in_band = self.emit_expr(block, Expression::Binary { op: BinaryOperator::LogicalAnd, left: ge, right: lt });
+            let mag = self.emit_expr(block, Expression::Binary { op: BinaryOperator::And, left: bits, right: mag_mask });
+            let is_zero = self.emit_expr(block, Expression::Binary { op: BinaryOperator::Equal, left: mag, right: zero_u });
+            let ok = self.emit_expr(block, Expression::Binary { op: BinaryOperator::LogicalOr, left: in_band, right: is_zero });
+            cond = Some(match cond {
+                None => ok,
+                Some(prev) => self.emit_expr(block, Expression::Binary { op: BinaryOperator::LogicalAnd, left: prev, right: ok }),
+            });
+        }
+        let naga_ty = self.lowerer.intern_type(&GpuType::f32(), None)?;
+        let local = self.func.local_variables.append(
+            LocalVariable { name: Some("guarded_arith_value".into()), ty: naga_ty, init: None },
+            Span::UNDEFINED,
+        );
+        let ptr = self.append_no_emit(Expression::LocalVariable(local));
+        let mut accept = Block::new();
+        let fast_val = emit_fast(self, &tree, &leaf_vals, &mut accept);
+        accept.push(Statement::Store { pointer: ptr, value: fast_val }, Span::UNDEFINED);
+        let mut reject = Block::new();
+        let exact_val = emit_exact(self, &tree, &leaf_vals, &mut reject)?;
+        reject.push(Statement::Store { pointer: ptr, value: exact_val }, Span::UNDEFINED);
+        let Some(condition) = cond else {
+            return Ok(None);
+        };
+        block.push(
+            Statement::If { condition, accept, reject },
+            Span::UNDEFINED,
+        );
+        Ok(Some(self.emit_expr(block, Expression::Load { pointer: ptr })))
+    }
+
     fn exact_math_helper(
         &self,
         func: GpuMathFn,
@@ -2658,6 +2904,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     };
                     return self.lower_expr_val(&conditional, block);
                 }
+                if matches!(op, GpuBinaryOp::Add | GpuBinaryOp::Sub | GpuBinaryOp::Mul) {
+                    if let Some(res) = self.try_lower_guarded_f32_arith_tree(expr, block)? {
+                        return Ok(res);
+                    }
+                }
                 let left_ty = self.infer_expr_type(lhs)?;
                 let right_ty = self.infer_expr_type(rhs)?;
                 let mut lh = self.lower_expr_val(lhs, block)?;
@@ -2890,10 +3141,20 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         let ty = self.infer_expr_type(&args[0])?;
                         if self.fn_precision == crate::exact::FloatPrecision::Exact {
                             if let GpuType::Vector { size, scalar: GpuScalar::F32 } = ty {
-                                let name = match size {
-                                    GpuVecSize::Bi => "slime_exact_normalize2",
-                                    GpuVecSize::Tri => "slime_exact_normalize3",
-                                    GpuVecSize::Quad => "slime_exact_normalize4",
+                                let guarded = matches!(
+                                    self.lowerer.exact_profile.strategy_for(crate::exact::ExactnessOp::Sqrt),
+                                    crate::exact::OpStrategy::ChipNative { subnormal_guarded: true, .. }
+                                ) && matches!(
+                                    self.lowerer.exact_profile.strategy_for(crate::exact::ExactnessOp::Div),
+                                    crate::exact::OpStrategy::ChipNative { subnormal_guarded: true, .. }
+                                );
+                                let name = match (size, guarded) {
+                                    (GpuVecSize::Bi, false) => "slime_exact_normalize2",
+                                    (GpuVecSize::Tri, false) => "slime_exact_normalize3",
+                                    (GpuVecSize::Quad, false) => "slime_exact_normalize4",
+                                    (GpuVecSize::Bi, true) => "slime_exact_normalize2_native_guarded",
+                                    (GpuVecSize::Tri, true) => "slime_exact_normalize3_native_guarded",
+                                    (GpuVecSize::Quad, true) => "slime_exact_normalize4_native_guarded",
                                 };
                                 return self.emit_exact_call(
                                     block,

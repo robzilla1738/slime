@@ -1,6 +1,6 @@
 //! Emit M01 exactness test shaders and 30 real Slime-compiled compute kernels
 //! in `exact_portable`, `exact_chip_native_guarded`, and `within_ulps` (raw fast) modes
-//! for execution by `runtime/gpu-tests/{exhaustive_metal,exhaustive_vulkan,exhaustive_webgpu}`.
+//! for execution by `runtime/tests/gpu/{exhaustive_metal,exhaustive_vulkan,exhaustive_webgpu}`.
 
 use std::env;
 use std::fs;
@@ -334,9 +334,19 @@ fn build_30_kernels() -> Vec<(&'static str, GpuModule)> {
                 let a = f32_global(m, "a", 0, false);
                 let out = f32_global(m, "out", 1, true);
                 let x = load_idx(a, i.clone());
-                let t = math(GpuMathFn::Clamp, vec![bin(GpuBinaryOp::Div, x, lit(10.0)), lit(0.0), lit(1.0)]);
+                let t_expr = math(GpuMathFn::Clamp, vec![bin(GpuBinaryOp::Div, x, lit(10.0)), lit(0.0), lit(1.0)]);
+                let t = GpuExpr::Local(0);
                 let s = bin(GpuBinaryOp::Mul, bin(GpuBinaryOp::Mul, t.clone(), t.clone()), bin(GpuBinaryOp::Sub, lit(3.0), bin(GpuBinaryOp::Mul, lit(2.0), t)));
-                vec![store_idx(out, i, s)]
+                vec![
+                    GpuStmt::Let {
+                        id: 0,
+                        name: "t".into(),
+                        ty: GpuType::f32(),
+                        init: t_expr,
+                        mutable: false,
+                    },
+                    store_idx(out, i, s),
+                ]
             }),
         ),
         (
@@ -345,10 +355,19 @@ fn build_30_kernels() -> Vec<(&'static str, GpuModule)> {
                 let a = f32_global(m, "a", 0, false);
                 let b = f32_global(m, "b", 1, false);
                 let out = f32_global(m, "out", 2, true);
-                let x = load_idx(a, i.clone());
+                let x = GpuExpr::Local(0);
                 let y = load_idx(b, i.clone());
                 let disc = math(GpuMathFn::Max, vec![bin(GpuBinaryOp::Sub, bin(GpuBinaryOp::Mul, x.clone(), x), bin(GpuBinaryOp::Mul, lit(4.0), y)), lit(0.0)]);
-                vec![store_idx(out, i, math(GpuMathFn::Sqrt, vec![disc]))]
+                vec![
+                    GpuStmt::Let {
+                        id: 0,
+                        name: "x".into(),
+                        ty: GpuType::f32(),
+                        init: load_idx(a, i.clone()),
+                        mutable: false,
+                    },
+                    store_idx(out, i, math(GpuMathFn::Sqrt, vec![disc])),
+                ]
             }),
         ),
         (
@@ -356,9 +375,21 @@ fn build_30_kernels() -> Vec<(&'static str, GpuModule)> {
             make_compute("k17_sphere_sdf", |m, i| {
                 let a = vec_global(m, "a", 0, GpuVecSize::Tri, false);
                 let out = f32_global(m, "out", 1, true);
-                let p = load_idx(a, i.clone());
+                let p = GpuExpr::Local(0);
                 let d = bin(GpuBinaryOp::Sub, math(GpuMathFn::Sqrt, vec![math(GpuMathFn::Dot, vec![p.clone(), p])]), lit(1.0));
-                vec![store_idx(out, i, d)]
+                vec![
+                    GpuStmt::Let {
+                        id: 0,
+                        name: "p".into(),
+                        ty: GpuType::Vector {
+                            size: GpuVecSize::Tri,
+                            scalar: slime_gpu::GpuScalar::F32,
+                        },
+                        init: load_idx(a, i.clone()),
+                        mutable: false,
+                    },
+                    store_idx(out, i, d),
+                ]
             }),
         ),
         (
@@ -366,8 +397,17 @@ fn build_30_kernels() -> Vec<(&'static str, GpuModule)> {
             make_compute("k18_reinhard_tonemap", |m, i| {
                 let a = f32_global(m, "a", 0, false);
                 let out = f32_global(m, "out", 1, true);
-                let x = math(GpuMathFn::Max, vec![load_idx(a, i.clone()), lit(0.0)]);
-                vec![store_idx(out, i, bin(GpuBinaryOp::Div, x.clone(), bin(GpuBinaryOp::Add, x, lit(1.0))))]
+                let x = GpuExpr::Local(0);
+                vec![
+                    GpuStmt::Let {
+                        id: 0,
+                        name: "x".into(),
+                        ty: GpuType::f32(),
+                        init: math(GpuMathFn::Max, vec![load_idx(a, i.clone()), lit(0.0)]),
+                        mutable: false,
+                    },
+                    store_idx(out, i, bin(GpuBinaryOp::Div, x.clone(), bin(GpuBinaryOp::Add, x, lit(1.0)))),
+                ]
             }),
         ),
         (
@@ -407,7 +447,7 @@ fn main() {
     for (name, module) in &kernels {
         emit_variant(out_dir, name, "fast", module, &fast_opts);
         emit_variant(out_dir, name, "exact", module, &exact_opts);
-        if matches!(*name, "k04_div" | "k05_sqrt" | "k06_fma" | "k09_ratio_clamp" | "k15_smoothstep" | "k16_quadratic_disc" | "k17_sphere_sdf" | "k18_reinhard_tonemap") {
+        if matches!(*name, "k04_div" | "k05_sqrt" | "k06_fma" | "k09_ratio_clamp" | "k12_dot3_sqrt" | "k13_normalize3" | "k15_smoothstep" | "k16_quadratic_disc" | "k17_sphere_sdf" | "k18_reinhard_tonemap") {
             emit_variant(out_dir, name, "native_guarded", module, &guarded_opts);
         }
     }
