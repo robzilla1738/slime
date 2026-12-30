@@ -627,3 +627,1174 @@ fn decode_column(cur: &mut Cursor<'_>) -> Result<ColumnData, String> {
         other => return Err(format!("unknown snapshot column tag {}", other)),
     })
 }
+
+/// Validates that an S04 `CompactFrameBuf` snapshot is well-formed without panicking.
+pub fn validate_compact_frame_snapshot(cf: &VmCompactFrameSnapshot) -> Result<(), String> {
+    use crate::conc::parked::{CompactCold, CompactFrameBuf};
+    let buf = CompactFrameBuf {
+        frame_count: cf.frame_count,
+        bytes: cf.bytes.clone().into_boxed_slice(),
+        cold: cf.cold.as_ref().map(|c| {
+            Box::new(CompactCold {
+                values: c.values.clone().into_boxed_slice(),
+                places: c.places.clone().into_boxed_slice(),
+            })
+        }),
+    };
+    buf.try_decode().map(|_| ())
+}
+
+fn validate_frame_against_module(
+    module: &slime_mir::Module,
+    func_id: slime_mir::FuncId,
+    block: slime_mir::BlockId,
+    stmt_idx: usize,
+    ret_block: slime_mir::BlockId,
+    locals_len: usize,
+    label: &str,
+) -> Result<(), String> {
+    let func = module
+        .functions
+        .get(func_id.index())
+        .ok_or_else(|| format!("{label} func_id {func_id:?} out of range"))?;
+    if block.index() >= func.blocks.len() {
+        return Err(format!("{label} block {block:?} out of range for {func_id:?}"));
+    }
+    if ret_block.index() >= func.blocks.len() {
+        return Err(format!(
+            "{label} ret_block {ret_block:?} out of range for {func_id:?}"
+        ));
+    }
+    if stmt_idx > func.blocks[block.index()].stmts.len() {
+        return Err(format!(
+            "{label} stmt_idx {stmt_idx} out of range in {block:?}"
+        ));
+    }
+    if locals_len != func.locals.len() {
+        return Err(format!(
+            "{label} locals len {locals_len} != expected {} for {func_id:?}",
+            func.locals.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Rewrites inline `RefTarget::{Heap, Temp}` IDs inside an S04 `CompactFrameBuf` snapshot
+/// using fallible `CompactFrameBuf::try_decode` + `encode` so zero wire tags are duplicated.
+/// Note: `table_map` rewrites `TableInstance::table_id` only; `arena_id` and `HandleValue::table_id`
+/// stay untouched in the arena namespace so existing handles remain attached to their table.
+pub fn rebase_compact_frame_snapshot(
+    cf: &VmCompactFrameSnapshot,
+    heap_map: &std::collections::BTreeMap<u64, u64>,
+    temp_map: &std::collections::BTreeMap<u64, u64>,
+    shared_map: &std::collections::BTreeMap<u64, u64>,
+    table_map: &std::collections::BTreeMap<u32, u32>,
+) -> Result<VmCompactFrameSnapshot, String> {
+    use crate::conc::parked::{CompactCold, CompactFrameBuf};
+    use crate::value::RefTarget;
+    fn rw_rt(
+        rt: &mut RefTarget,
+        hm: &std::collections::BTreeMap<u64, u64>,
+        tm: &std::collections::BTreeMap<u64, u64>,
+        sm: &std::collections::BTreeMap<u64, u64>,
+    ) {
+        match rt {
+            RefTarget::Heap { alloc_id, .. } => *alloc_id = *hm.get(alloc_id).unwrap_or(alloc_id),
+            RefTarget::Temp { id, .. } => *id = *tm.get(id).unwrap_or(id),
+            RefTarget::Shared { handle, .. } => *handle = *sm.get(handle).unwrap_or(handle),
+            RefTarget::TableRow { owner, .. } | RefTarget::ColumnSlice { owner, .. } => {
+                rw_rt(owner, hm, tm, sm);
+            }
+            RefTarget::StaticBytes { .. } | RefTarget::Local { .. } => {}
+        }
+    }
+    fn rw_val(
+        v: &mut Value,
+        hm: &std::collections::BTreeMap<u64, u64>,
+        tm: &std::collections::BTreeMap<u64, u64>,
+        sm: &std::collections::BTreeMap<u64, u64>,
+        tbl: &std::collections::BTreeMap<u32, u32>,
+    ) {
+        match v {
+            Value::Struct { fields, .. }
+            | Value::Enum { payload: fields, .. }
+            | Value::Tuple(fields)
+            | Value::Array(fields) => {
+                for f in fields {
+                    rw_val(f, hm, tm, sm, tbl);
+                }
+            }
+            Value::Table(t) => {
+                if let Some(&nt) = tbl.get(&t.table_id) {
+                    t.table_id = nt;
+                }
+                for c in &mut t.columns {
+                    if let ColumnData::Generic(vs) = c {
+                        for x in vs {
+                            rw_val(x, hm, tm, sm, tbl);
+                        }
+                    }
+                }
+            }
+            Value::Columns(c) => {
+                for col in &mut c.columns {
+                    if let ColumnData::Generic(vs) = col {
+                        for x in vs {
+                            rw_val(x, hm, tm, sm, tbl);
+                        }
+                    }
+                }
+            }
+            Value::ColumnsView { owner, .. } => rw_rt(owner, hm, tm, sm),
+            Value::Handle(_) => {}
+            Value::Ref(rt) | Value::Slice { target: rt, .. } => rw_rt(rt, hm, tm, sm),
+            _ => {}
+        }
+    }
+    let buf = CompactFrameBuf {
+        frame_count: cf.frame_count,
+        bytes: cf.bytes.clone().into_boxed_slice(),
+        cold: cf.cold.as_ref().map(|c| {
+            Box::new(CompactCold {
+                values: c.values.clone().into_boxed_slice(),
+                places: c.places.clone().into_boxed_slice(),
+            })
+        }),
+    };
+    let mut frames = buf.try_decode()?;
+    for fr in &mut frames {
+        for val in fr.locals.iter_mut().flatten() {
+            rw_val(val, heap_map, temp_map, shared_map, table_map);
+        }
+    }
+    let local_counts: Vec<usize> = frames.iter().map(|f| f.locals.len()).collect();
+    let re = CompactFrameBuf::encode(&frames, &local_counts);
+    Ok(VmCompactFrameSnapshot {
+        frame_count: re.frame_count,
+        bytes: re.bytes.to_vec(),
+        cold: re.cold.map(|c| VmCompactColdSnapshot {
+            values: c.values.to_vec(),
+            places: c.places.to_vec(),
+        }),
+    })
+}
+
+/// Outcome of a step-bounded VM execution that can pause cleanly for snapshotting.
+#[derive(Clone, Debug)]
+pub enum VmCallStatus {
+    Completed(Value),
+    Paused {
+        resume_active: bool,
+        quantum_end: u64,
+    },
+}
+
+/// Portable activation frame snapshot (zero host pointers).
+#[derive(Clone, Debug)]
+pub struct VmFrameSnapshot {
+    pub func_id: slime_mir::FuncId,
+    pub invocation: u64,
+    pub call_span: slime_mir::Span,
+    pub locals: Vec<Option<Value>>,
+    pub block: slime_mir::BlockId,
+    pub stmt_idx: usize,
+    pub dst: Option<slime_mir::Place>,
+    pub ret_block: slime_mir::BlockId,
+    pub is_boundary: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct VmCompactColdSnapshot {
+    pub values: Vec<Value>,
+    pub places: Vec<slime_mir::Place>,
+}
+
+/// Portable compact parked-task frame buffer matching S04's `CompactFrameBuf`.
+#[derive(Clone, Debug)]
+pub struct VmCompactFrameSnapshot {
+    pub frame_count: u16,
+    pub bytes: Vec<u8>,
+    pub cold: Option<VmCompactColdSnapshot>,
+}
+
+#[derive(Clone, Debug)]
+pub enum VmCompactRefSnapshot {
+    Local { frame: u16, local: u16 },
+    Heap(u64),
+    Temp(u64),
+    Full(crate::value::RefTarget),
+}
+
+#[derive(Clone, Debug)]
+pub struct VmLockGuardSnapshot {
+    pub lock_id: u64,
+    pub heap_id: u64,
+    pub frame_depth: usize,
+    pub caller_dst_local: Option<slime_mir::LocalId>,
+    pub caller_dst_spill: Option<slime_mir::Place>,
+    pub caller_next: slime_mir::BlockId,
+    pub span: slime_mir::Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct VmNetWaitArgsSnapshot {
+    pub listener: u64,
+    pub streams: Vec<u64>,
+    pub chan: u64,
+    pub chan_open: bool,
+    pub out_stream: VmCompactRefSnapshot,
+    pub out_ready: VmCompactRefSnapshot,
+    pub out_msg: VmCompactRefSnapshot,
+}
+
+#[derive(Clone, Debug)]
+pub struct VmSocketArgsSnapshot {
+    pub cap: String,
+    pub method: String,
+    pub call_method: String,
+    pub call_args: Vec<Value>,
+    pub slice_target: Option<(VmCompactRefSnapshot, usize, usize)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VmSlotArgsSnapshot {
+    pub task_fn: slime_mir::FuncId,
+    pub on_cancel: Option<slime_mir::FuncId>,
+    pub discard: Option<slime_mir::FuncId>,
+    pub context: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum VmWaitPayloadSnapshot {
+    ChanRecv { out_ref: VmCompactRefSnapshot },
+    ChanSend { rej_ref: VmCompactRefSnapshot },
+    LockAcquire,
+    LockWith { callback: slime_mir::FuncId, extra: u64 },
+    Socket(VmSocketArgsSnapshot),
+    NetWait(VmNetWaitArgsSnapshot),
+    Slot(VmSlotArgsSnapshot),
+    Join,
+}
+
+#[derive(Clone, Debug)]
+pub struct VmWaitStateSnapshot {
+    pub kind: crate::conc::parked::ParkedWaitKind,
+    pub target: u64,
+    pub deadline_ns: u64,
+    pub dst: Option<slime_mir::LocalId>,
+    pub dst_spill: Option<slime_mir::Place>,
+    pub next: slime_mir::BlockId,
+    pub span: slime_mir::Span,
+    pub payload: VmWaitPayloadSnapshot,
+}
+
+#[derive(Clone, Debug)]
+pub enum VmWaitOutcomeSnapshot {
+    RecvItem(Value),
+    RecvClosed,
+    RecvTimedOut,
+    RecvCancelled,
+    SendOk,
+    SendClosed(Value),
+    SendTimedOut(Value),
+    SendCancelled(Value),
+    LockGranted,
+    ScopeJoined(i32),
+    SlotAdmitted(u64),
+    SocketDone(Result<Value, TrapCode>),
+    NetWaitDone(u32),
+    TimerFired,
+}
+
+#[derive(Clone, Debug)]
+pub struct VmPendingStartSnapshot {
+    pub func_id: slime_mir::FuncId,
+    pub context: u64,
+    pub on_cancel: Option<slime_mir::FuncId>,
+    pub discard: Option<slime_mir::FuncId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VmTaskSnapshot {
+    pub parent: Option<u32>,
+    pub scope_id: Option<u64>,
+    pub base_depth: usize,
+    pub top_depth: usize,
+    pub started: bool,
+    pub terminal: bool,
+    pub cancelled: bool,
+    pub is_slot_priority: bool,
+    pub wait_kind: crate::conc::parked::ParkedWaitKind,
+    pub saved_frames: Option<VmCompactFrameSnapshot>,
+    pub wait: Option<VmWaitStateSnapshot>,
+    pub committed: Option<VmWaitOutcomeSnapshot>,
+    pub pending_start: Option<VmPendingStartSnapshot>,
+    pub lock_guards: Option<Vec<VmLockGuardSnapshot>>,
+    pub pending_trap: Option<i32>,
+    pub polled_at_gen: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct VmSchedScopeSnapshot {
+    pub owner_task: u32,
+    pub limit: Option<usize>,
+    pub running_limit: Option<usize>,
+    pub live: usize,
+    pub admitted: u64,
+    pub cancelled: bool,
+    pub traps: std::collections::BTreeMap<u32, i32>,
+    pub child_tasks: Vec<u32>,
+    pub pending_admission: Vec<u32>,
+    pub join_waiters: Vec<u32>,
+    pub cleanups: Vec<(u32, slime_mir::FuncId, u64)>,
+    pub cleanups_run: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct VmSchedulerSnapshot {
+    pub root_task: u32,
+    pub active_task: u32,
+    pub tasks: std::collections::BTreeMap<u32, VmTaskSnapshot>,
+    pub scopes: std::collections::BTreeMap<u64, VmSchedScopeSnapshot>,
+    pub ready: Vec<u32>,
+    pub priority_ready: Vec<u32>,
+    pub timers: Vec<(u64, u32, crate::conc::parked::ParkedWaitKind)>,
+    pub net_waiters: Vec<u32>,
+    pub chan_net_waiters: std::collections::BTreeMap<u64, Vec<u32>>,
+    pub net_progress_gen: u64,
+    pub quantum_yielded: Vec<u32>,
+    pub virtual_now_ns: u64,
+    pub yield_quantum: u64,
+    pub next_inline_scope: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct VmChanSnapshot {
+    pub cap: usize,
+    pub closed: bool,
+    pub buf: Vec<Value>,
+    pub recv_waiters: Vec<u32>,
+    pub send_waiters: Vec<(u32, Value)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VmLockSnapshot {
+    pub locked: bool,
+    pub owner: Option<u32>,
+    pub value: Value,
+    pub waiters: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VmTaskScopeSnapshot {
+    pub limit: Option<usize>,
+    pub running_limit: Option<usize>,
+    pub failed: i32,
+}
+
+/// Complete pointer-free snapshot of a live `Vm` paused between statements.
+#[derive(Clone, Debug)]
+pub struct VmExecSnapshot {
+    pub globals: Vec<Value>,
+    pub tick: u64,
+    pub steps: u64,
+    pub alloc_count: u64,
+    pub free_count: u64,
+    pub drop_count: u64,
+    pub max_memory_bytes: u64,
+    pub reserved_bytes: u64,
+    pub frames: Vec<VmFrameSnapshot>,
+    pub temp_cells: std::collections::BTreeMap<u64, Value>,
+    pub next_temp_id: u64,
+    pub heap_cells: std::collections::BTreeMap<u64, Value>,
+    pub next_heap_id: u64,
+    pub next_arena_id: u32,
+    pub shared_cells: std::collections::BTreeMap<u64, (u64, u64, Option<Value>)>,
+    pub next_shared_id: u64,
+    pub borrowed_fat_refs: std::collections::BTreeMap<u64, crate::value::RefTarget>,
+    pub next_fat_ref_id: u64,
+    pub fat_cell_vtables: std::collections::BTreeMap<u64, slime_mir::VtableId>,
+    pub atomic_u64s: std::collections::BTreeMap<u64, u64>,
+    pub atomic_bools: std::collections::BTreeMap<u64, bool>,
+    pub chans: std::collections::BTreeMap<u64, VmChanSnapshot>,
+    pub locks: std::collections::BTreeMap<u64, VmLockSnapshot>,
+    pub task_id: u32,
+    pub last_task_id: u32,
+    pub task_scopes: std::collections::BTreeMap<u64, VmTaskScopeSnapshot>,
+    pub scheduler: Option<VmSchedulerSnapshot>,
+    pub virtual_now_ns: u64,
+    pub next_sync_id: u64,
+    pub stdout: String,
+    pub resume_active: bool,
+    pub quantum_end: u64,
+}
+
+fn snap_compact_ref(r: &crate::conc::parked::CompactRef) -> VmCompactRefSnapshot {
+    match r {
+        crate::conc::parked::CompactRef::Local { frame, local } => {
+            VmCompactRefSnapshot::Local { frame: *frame, local: *local }
+        }
+        crate::conc::parked::CompactRef::Heap(id) => VmCompactRefSnapshot::Heap(*id),
+        crate::conc::parked::CompactRef::Temp(id) => VmCompactRefSnapshot::Temp(*id),
+        crate::conc::parked::CompactRef::Full(rt) => VmCompactRefSnapshot::Full((**rt).clone()),
+    }
+}
+
+fn restore_compact_ref(r: VmCompactRefSnapshot) -> crate::conc::parked::CompactRef {
+    match r {
+        VmCompactRefSnapshot::Local { frame, local } => {
+            crate::conc::parked::CompactRef::Local { frame, local }
+        }
+        VmCompactRefSnapshot::Heap(id) => crate::conc::parked::CompactRef::Heap(id),
+        VmCompactRefSnapshot::Temp(id) => crate::conc::parked::CompactRef::Temp(id),
+        VmCompactRefSnapshot::Full(rt) => crate::conc::parked::CompactRef::Full(Box::new(rt)),
+    }
+}
+
+fn snap_wait_state(w: &crate::conc::parked::WaitState) -> VmWaitStateSnapshot {
+    use crate::conc::parked::WaitPayload;
+    let payload = match &w.payload {
+        WaitPayload::ChanRecv { out_ref } => VmWaitPayloadSnapshot::ChanRecv {
+            out_ref: snap_compact_ref(out_ref),
+        },
+        WaitPayload::ChanSend { rej_ref } => VmWaitPayloadSnapshot::ChanSend {
+            rej_ref: snap_compact_ref(rej_ref),
+        },
+        WaitPayload::LockAcquire => VmWaitPayloadSnapshot::LockAcquire,
+        WaitPayload::LockWith { callback, extra } => VmWaitPayloadSnapshot::LockWith {
+            callback: *callback,
+            extra: *extra,
+        },
+        WaitPayload::Socket(s) => VmWaitPayloadSnapshot::Socket(VmSocketArgsSnapshot {
+            cap: s.cap.to_string(),
+            method: s.method.to_string(),
+            call_method: s.call_method.to_string(),
+            call_args: s.call_args.to_vec(),
+            slice_target: s
+                .slice_target
+                .as_ref()
+                .map(|(r, st, ln)| (snap_compact_ref(r), *st, *ln)),
+        }),
+        WaitPayload::NetWait(n) => VmWaitPayloadSnapshot::NetWait(VmNetWaitArgsSnapshot {
+            listener: n.listener,
+            streams: n.streams.to_vec(),
+            chan: n.chan,
+            chan_open: n.chan_open,
+            out_stream: snap_compact_ref(&n.out_stream),
+            out_ready: snap_compact_ref(&n.out_ready),
+            out_msg: snap_compact_ref(&n.out_msg),
+        }),
+        WaitPayload::Slot(s) => VmWaitPayloadSnapshot::Slot(VmSlotArgsSnapshot {
+            task_fn: s.task_fn,
+            on_cancel: s.on_cancel,
+            discard: s.discard,
+            context: s.context,
+        }),
+        WaitPayload::Join => VmWaitPayloadSnapshot::Join,
+    };
+    VmWaitStateSnapshot {
+        kind: w.kind,
+        target: w.target,
+        deadline_ns: w.deadline_ns,
+        dst: w.dst,
+        dst_spill: w.dst_spill.as_deref().cloned(),
+        next: w.next,
+        span: w.span,
+        payload,
+    }
+}
+
+fn restore_wait_state(w: VmWaitStateSnapshot) -> crate::conc::parked::WaitState {
+    use crate::conc::parked::{NetWaitArgs, SlotArgs, SocketArgs, WaitPayload, WaitState};
+    let payload = match w.payload {
+        VmWaitPayloadSnapshot::ChanRecv { out_ref } => WaitPayload::ChanRecv {
+            out_ref: restore_compact_ref(out_ref),
+        },
+        VmWaitPayloadSnapshot::ChanSend { rej_ref } => WaitPayload::ChanSend {
+            rej_ref: restore_compact_ref(rej_ref),
+        },
+        VmWaitPayloadSnapshot::LockAcquire => WaitPayload::LockAcquire,
+        VmWaitPayloadSnapshot::LockWith { callback, extra } => {
+            WaitPayload::LockWith { callback, extra }
+        }
+        VmWaitPayloadSnapshot::Socket(s) => WaitPayload::Socket(Box::new(SocketArgs {
+            cap: s.cap.into_boxed_str(),
+            method: s.method.into_boxed_str(),
+            call_method: s.call_method.into_boxed_str(),
+            call_args: s.call_args.into_boxed_slice(),
+            slice_target: s
+                .slice_target
+                .map(|(r, st, ln)| (restore_compact_ref(r), st, ln)),
+        })),
+        VmWaitPayloadSnapshot::NetWait(n) => WaitPayload::NetWait(Box::new(NetWaitArgs {
+            listener: n.listener,
+            streams: n.streams.into_boxed_slice(),
+            chan: n.chan,
+            chan_open: n.chan_open,
+            out_stream: restore_compact_ref(n.out_stream),
+            out_ready: restore_compact_ref(n.out_ready),
+            out_msg: restore_compact_ref(n.out_msg),
+        })),
+        VmWaitPayloadSnapshot::Slot(s) => WaitPayload::Slot(Box::new(SlotArgs {
+            task_fn: s.task_fn,
+            on_cancel: s.on_cancel,
+            discard: s.discard,
+            context: s.context,
+        })),
+        VmWaitPayloadSnapshot::Join => WaitPayload::Join,
+    };
+    WaitState {
+        kind: w.kind,
+        target: w.target,
+        deadline_ns: w.deadline_ns,
+        dst: w.dst,
+        dst_spill: w.dst_spill.map(Box::new),
+        next: w.next,
+        span: w.span,
+        payload,
+    }
+}
+
+fn snap_wait_outcome(o: &crate::conc::parked::WaitOutcome) -> VmWaitOutcomeSnapshot {
+    use crate::conc::parked::WaitOutcome;
+    match o {
+        WaitOutcome::RecvItem(v) => VmWaitOutcomeSnapshot::RecvItem(v.clone()),
+        WaitOutcome::RecvClosed => VmWaitOutcomeSnapshot::RecvClosed,
+        WaitOutcome::RecvTimedOut => VmWaitOutcomeSnapshot::RecvTimedOut,
+        WaitOutcome::RecvCancelled => VmWaitOutcomeSnapshot::RecvCancelled,
+        WaitOutcome::SendOk => VmWaitOutcomeSnapshot::SendOk,
+        WaitOutcome::SendClosed(v) => VmWaitOutcomeSnapshot::SendClosed(v.clone()),
+        WaitOutcome::SendTimedOut(v) => VmWaitOutcomeSnapshot::SendTimedOut(v.clone()),
+        WaitOutcome::SendCancelled(v) => VmWaitOutcomeSnapshot::SendCancelled(v.clone()),
+        WaitOutcome::LockGranted => VmWaitOutcomeSnapshot::LockGranted,
+        WaitOutcome::ScopeJoined(rc) => VmWaitOutcomeSnapshot::ScopeJoined(*rc),
+        WaitOutcome::SlotAdmitted(h) => VmWaitOutcomeSnapshot::SlotAdmitted(*h),
+        WaitOutcome::SocketDone(res) => VmWaitOutcomeSnapshot::SocketDone(res.clone()),
+        WaitOutcome::NetWaitDone(c) => VmWaitOutcomeSnapshot::NetWaitDone(*c),
+        WaitOutcome::TimerFired => VmWaitOutcomeSnapshot::TimerFired,
+    }
+}
+
+fn restore_wait_outcome(o: VmWaitOutcomeSnapshot) -> crate::conc::parked::WaitOutcome {
+    use crate::conc::parked::WaitOutcome;
+    match o {
+        VmWaitOutcomeSnapshot::RecvItem(v) => WaitOutcome::RecvItem(v),
+        VmWaitOutcomeSnapshot::RecvClosed => WaitOutcome::RecvClosed,
+        VmWaitOutcomeSnapshot::RecvTimedOut => WaitOutcome::RecvTimedOut,
+        VmWaitOutcomeSnapshot::RecvCancelled => WaitOutcome::RecvCancelled,
+        VmWaitOutcomeSnapshot::SendOk => WaitOutcome::SendOk,
+        VmWaitOutcomeSnapshot::SendClosed(v) => WaitOutcome::SendClosed(v),
+        VmWaitOutcomeSnapshot::SendTimedOut(v) => WaitOutcome::SendTimedOut(v),
+        VmWaitOutcomeSnapshot::SendCancelled(v) => WaitOutcome::SendCancelled(v),
+        VmWaitOutcomeSnapshot::LockGranted => WaitOutcome::LockGranted,
+        VmWaitOutcomeSnapshot::ScopeJoined(rc) => WaitOutcome::ScopeJoined(rc),
+        VmWaitOutcomeSnapshot::SlotAdmitted(h) => WaitOutcome::SlotAdmitted(h),
+        VmWaitOutcomeSnapshot::SocketDone(res) => WaitOutcome::SocketDone(res),
+        VmWaitOutcomeSnapshot::NetWaitDone(c) => WaitOutcome::NetWaitDone(c),
+        VmWaitOutcomeSnapshot::TimerFired => WaitOutcome::TimerFired,
+    }
+}
+
+impl<'m> crate::vm::Vm<'m> {
+    /// Captures a complete pointer-free snapshot of this VM paused between statements.
+    pub fn capture_exec_snapshot(
+        &self,
+        resume_active: bool,
+        quantum_end: u64,
+    ) -> Result<VmExecSnapshot, String> {
+        use std::sync::atomic::Ordering;
+        if self.is_boundary_tainted() {
+            return Err("cannot capture portable snapshot of boundary-tainted VM".to_owned());
+        }
+        let frames = self
+            .frames
+            .iter()
+            .map(|f| VmFrameSnapshot {
+                func_id: f.func_id,
+                invocation: f.invocation,
+                call_span: f.call_span,
+                locals: f.locals.clone(),
+                block: f.block,
+                stmt_idx: f.stmt_idx,
+                dst: f.dst.clone(),
+                ret_block: f.ret_block,
+                is_boundary: f.is_boundary,
+            })
+            .collect();
+        let scheduler = self.scheduler.as_deref().map(|s| VmSchedulerSnapshot {
+            root_task: s.root_task,
+            active_task: s.active_task,
+            tasks: s
+                .tasks
+                .iter()
+                .map(|(&tid, t)| {
+                    (
+                        tid,
+                        VmTaskSnapshot {
+                            parent: t.parent,
+                            scope_id: t.scope_id,
+                            base_depth: t.base_depth,
+                            top_depth: t.top_depth,
+                            started: t.started,
+                            terminal: t.terminal,
+                            cancelled: t.cancelled,
+                            is_slot_priority: t.is_slot_priority,
+                            wait_kind: t.wait_kind,
+                            saved_frames: t.saved_frames.as_ref().map(|cf| VmCompactFrameSnapshot {
+                                frame_count: cf.frame_count,
+                                bytes: cf.bytes.to_vec(),
+                                cold: cf.cold.as_deref().map(|c| VmCompactColdSnapshot {
+                                    values: c.values.to_vec(),
+                                    places: c.places.to_vec(),
+                                }),
+                            }),
+                            wait: t.wait.as_deref().map(snap_wait_state),
+                            committed: t.committed.as_deref().map(snap_wait_outcome),
+                            pending_start: t.pending_start.as_deref().map(|p| {
+                                VmPendingStartSnapshot {
+                                    func_id: p.func_id,
+                                    context: p.context,
+                                    on_cancel: p.on_cancel,
+                                    discard: p.discard,
+                                }
+                            }),
+                            lock_guards: t.lock_guards.as_deref().map(|gs| {
+                                gs.iter()
+                                    .map(|g| VmLockGuardSnapshot {
+                                        lock_id: g.lock_id,
+                                        heap_id: g.heap_id,
+                                        frame_depth: g.frame_depth,
+                                        caller_dst_local: g.caller_dst_local,
+                                        caller_dst_spill: g.caller_dst_spill.as_deref().cloned(),
+                                        caller_next: g.caller_next,
+                                        span: g.span,
+                                    })
+                                    .collect()
+                            }),
+                            pending_trap: t.pending_trap,
+                            polled_at_gen: t.polled_at_gen,
+                        },
+                    )
+                })
+                .collect(),
+            scopes: s
+                .scopes
+                .iter()
+                .map(|(&sid, sc)| {
+                    (
+                        sid,
+                        VmSchedScopeSnapshot {
+                            owner_task: sc.owner_task,
+                            limit: sc.limit,
+                            running_limit: sc.running_limit,
+                            live: sc.live,
+                            admitted: sc.admitted,
+                            cancelled: sc.cancelled,
+                            traps: sc.traps.clone(),
+                            child_tasks: sc.child_tasks.clone(),
+                            pending_admission: sc.pending_admission.iter().copied().collect(),
+                            join_waiters: sc.join_waiters.clone(),
+                            cleanups: sc.cleanups.clone(),
+                            cleanups_run: sc.cleanups_run,
+                        },
+                    )
+                })
+                .collect(),
+            ready: s.ready.iter().copied().collect(),
+            priority_ready: s.priority_ready.iter().copied().collect(),
+            timers: s.timers.iter().map(|(&(dl, tid), &k)| (dl, tid, k)).collect(),
+            net_waiters: s.net_waiters.clone(),
+            chan_net_waiters: s.chan_net_waiters.clone(),
+            net_progress_gen: s.net_progress_gen,
+            quantum_yielded: s.quantum_yielded.clone(),
+            virtual_now_ns: s.virtual_now_ns,
+            yield_quantum: s.yield_quantum,
+            next_inline_scope: s.next_inline_scope,
+        });
+        Ok(VmExecSnapshot {
+            globals: self.globals.clone(),
+            tick: self.tick,
+            steps: self.steps,
+            alloc_count: self.alloc_count,
+            free_count: self.free_count,
+            drop_count: self.drop_count,
+            max_memory_bytes: self.max_memory_bytes,
+            reserved_bytes: self.reserved_bytes,
+            frames,
+            temp_cells: self.temp_cells.iter().map(|(&k, v)| (k, v.clone())).collect(),
+            next_temp_id: self.next_temp_id,
+            heap_cells: self.heap_cells.iter().map(|(&k, v)| (k, v.clone())).collect(),
+            next_heap_id: self.next_heap_id,
+            next_arena_id: self.next_arena_id,
+            shared_cells: self
+                .shared_cells
+                .iter()
+                .map(|(&k, (a, b, v))| (k, (a.load(Ordering::Relaxed), b.load(Ordering::Relaxed), v.clone())))
+                .collect(),
+            next_shared_id: self.next_shared_id,
+            borrowed_fat_refs: self
+                .borrowed_fat_refs
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect(),
+            next_fat_ref_id: self.next_fat_ref_id,
+            fat_cell_vtables: self.fat_cell_vtables.iter().map(|(&k, &v)| (k, v)).collect(),
+            atomic_u64s: self
+                .atomic_u64s
+                .iter()
+                .map(|(&k, v)| (k, v.load(Ordering::Relaxed)))
+                .collect(),
+            atomic_bools: self
+                .atomic_bools
+                .iter()
+                .map(|(&k, v)| (k, v.load(Ordering::Relaxed)))
+                .collect(),
+            chans: self
+                .chans
+                .iter()
+                .map(|(&k, c)| {
+                    (
+                        k,
+                        VmChanSnapshot {
+                            cap: c.cap,
+                            closed: c.closed,
+                            buf: c.buf.iter().cloned().collect(),
+                            recv_waiters: c.recv_waiters.iter().copied().collect(),
+                            send_waiters: c.send_waiters.iter().cloned().collect(),
+                        },
+                    )
+                })
+                .collect(),
+            locks: self
+                .locks
+                .iter()
+                .map(|(&k, l)| {
+                    (
+                        k,
+                        VmLockSnapshot {
+                            locked: l.locked,
+                            owner: l.owner,
+                            value: l.value.clone(),
+                            waiters: l.waiters.iter().copied().collect(),
+                        },
+                    )
+                })
+                .collect(),
+            task_id: self.task_id,
+            last_task_id: self.last_task_id,
+            task_scopes: self
+                .task_scopes
+                .iter()
+                .map(|(&k, sc)| {
+                    (
+                        k,
+                        VmTaskScopeSnapshot {
+                            limit: sc.limit,
+                            running_limit: sc.running_limit,
+                            failed: sc.failed,
+                        },
+                    )
+                })
+                .collect(),
+            scheduler,
+            virtual_now_ns: self.virtual_now_ns,
+            next_sync_id: self.next_sync_id,
+            stdout: self.stdout.clone(),
+            resume_active,
+            quantum_end,
+        })
+    }
+
+    /// Reconstructs a live `Vm` from a validated [`VmExecSnapshot`] bound to `module`.
+    pub fn restore_exec_snapshot(
+        module: &'m slime_mir::Module,
+        snap: VmExecSnapshot,
+    ) -> Result<Self, String> {
+        use crate::conc::parked::{CompactCold, CompactFrameBuf, LockWithGuard, ParkedWaitKind};
+        use crate::conc::scheduler::{PendingStart, VmSchedScope, VmScheduler, VmTask};
+        use crate::vm::{Frame, Vm, VmChan, VmLock, VmTaskScope};
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use std::sync::Arc;
+
+        if snap.globals.len() != module.globals.len() {
+            return Err(format!(
+                "global count mismatch: snapshot has {}, module has {}",
+                snap.globals.len(),
+                module.globals.len()
+            ));
+        }
+        for fr in &snap.frames {
+            validate_frame_against_module(
+                module,
+                fr.func_id,
+                fr.block,
+                fr.stmt_idx,
+                fr.ret_block,
+                fr.locals.len(),
+                "frame",
+            )?;
+        }
+        let mut validated_saved: std::collections::BTreeMap<u32, CompactFrameBuf> =
+            std::collections::BTreeMap::new();
+        if let Some(ref s) = snap.scheduler {
+            if !s.tasks.contains_key(&s.root_task) || !s.tasks.contains_key(&s.active_task) {
+                return Err("scheduler missing root_task or active_task".to_owned());
+            }
+            for (&tid, t) in &s.tasks {
+                if t.base_depth > t.top_depth {
+                    return Err(format!(
+                        "task {tid} base_depth {} > top_depth {}",
+                        t.base_depth, t.top_depth
+                    ));
+                }
+                if let Some(ref p) = t.pending_start {
+                    if p.func_id.index() >= module.functions.len() {
+                        return Err(format!(
+                            "task {tid} pending_start.func_id {:?} out of range",
+                            p.func_id
+                        ));
+                    }
+                    if let Some(oc) = p.on_cancel {
+                        if oc.index() >= module.functions.len() {
+                            return Err(format!(
+                                "task {tid} pending_start.on_cancel {oc:?} out of range"
+                            ));
+                        }
+                    }
+                    if let Some(dc) = p.discard {
+                        if dc.index() >= module.functions.len() {
+                            return Err(format!(
+                                "task {tid} pending_start.discard {dc:?} out of range"
+                            ));
+                        }
+                    }
+                }
+                if let Some(ref cf) = t.saved_frames {
+                    let buf = CompactFrameBuf {
+                        frame_count: cf.frame_count,
+                        bytes: cf.bytes.clone().into_boxed_slice(),
+                        cold: cf.cold.as_ref().map(|c| {
+                            Box::new(CompactCold {
+                                values: c.values.clone().into_boxed_slice(),
+                                places: c.places.clone().into_boxed_slice(),
+                            })
+                        }),
+                    };
+                    let decoded = buf
+                        .try_decode()
+                        .map_err(|e| format!("task {tid} invalid saved_frames: {e}"))?;
+                    for (fi, fr) in decoded.iter().enumerate() {
+                        validate_frame_against_module(
+                            module,
+                            fr.func_id,
+                            fr.block,
+                            fr.stmt_idx,
+                            fr.ret_block,
+                            fr.locals.len(),
+                            &format!("task {tid} saved_frame[{fi}]"),
+                        )?;
+                    }
+                    validated_saved.insert(tid, buf);
+                }
+            }
+            for (&sid, sc) in &s.scopes {
+                for &(_, fid, _) in &sc.cleanups {
+                    if fid.index() >= module.functions.len() {
+                        return Err(format!(
+                            "scope {sid} cleanup func_id {fid:?} out of range"
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut vm = Vm::new(module);
+        vm.globals = snap.globals;
+        vm.tick = snap.tick;
+        vm.steps = snap.steps;
+        vm.alloc_count = snap.alloc_count;
+        vm.free_count = snap.free_count;
+        vm.drop_count = snap.drop_count;
+        vm.max_memory_bytes = snap.max_memory_bytes;
+        vm.reserved_bytes = snap.reserved_bytes;
+        vm.frames = snap
+            .frames
+            .into_iter()
+            .map(|f| Frame {
+                func_id: f.func_id,
+                invocation: f.invocation,
+                call_span: f.call_span,
+                locals: f.locals,
+                block: f.block,
+                stmt_idx: f.stmt_idx,
+                dst: f.dst,
+                ret_block: f.ret_block,
+                is_boundary: f.is_boundary,
+            })
+            .collect();
+        vm.temp_cells = snap.temp_cells.into_iter().collect();
+        vm.next_temp_id = snap.next_temp_id;
+        vm.heap_cells = snap.heap_cells.into_iter().collect();
+        vm.next_heap_id = snap.next_heap_id;
+        vm.next_arena_id = snap.next_arena_id;
+        vm.shared_cells = snap
+            .shared_cells
+            .into_iter()
+            .map(|(k, (a, b, v))| (k, (Arc::new(AtomicU64::new(a)), Arc::new(AtomicU64::new(b)), v)))
+            .collect();
+        vm.next_shared_id = snap.next_shared_id;
+        vm.borrowed_fat_refs = snap.borrowed_fat_refs.into_iter().collect();
+        vm.next_fat_ref_id = snap.next_fat_ref_id;
+        vm.fat_cell_vtables = snap.fat_cell_vtables.into_iter().collect();
+        vm.atomic_u64s = snap
+            .atomic_u64s
+            .into_iter()
+            .map(|(k, v)| (k, Arc::new(AtomicU64::new(v))))
+            .collect();
+        vm.atomic_bools = snap
+            .atomic_bools
+            .into_iter()
+            .map(|(k, v)| (k, Arc::new(AtomicBool::new(v))))
+            .collect();
+        vm.chans = snap
+            .chans
+            .into_iter()
+            .map(|(k, c)| {
+                (
+                    k,
+                    VmChan {
+                        cap: c.cap,
+                        closed: c.closed,
+                        buf: c.buf.into(),
+                        recv_waiters: c.recv_waiters.into(),
+                        send_waiters: c.send_waiters.into(),
+                    },
+                )
+            })
+            .collect();
+        vm.locks = snap
+            .locks
+            .into_iter()
+            .map(|(k, l)| {
+                (
+                    k,
+                    VmLock {
+                        locked: l.locked,
+                        owner: l.owner,
+                        value: l.value,
+                        waiters: l.waiters.into(),
+                    },
+                )
+            })
+            .collect();
+        vm.task_id = snap.task_id;
+        vm.last_task_id = snap.last_task_id;
+        vm.task_scopes = snap
+            .task_scopes
+            .into_iter()
+            .map(|(k, sc)| {
+                (
+                    k,
+                    VmTaskScope {
+                        limit: sc.limit,
+                        running_limit: sc.running_limit,
+                        failed: sc.failed,
+                    },
+                )
+            })
+            .collect();
+        vm.scheduler = snap.scheduler.map(|s| {
+            let mut sched = VmScheduler::new(s.root_task, 0, s.virtual_now_ns);
+            sched.active_task = s.active_task;
+            sched.tasks = s
+                .tasks
+                .into_iter()
+                .map(|(tid, t)| {
+                    (
+                        tid,
+                        VmTask {
+                            parent: t.parent,
+                            scope_id: t.scope_id,
+                            base_depth: t.base_depth,
+                            top_depth: t.top_depth,
+                            started: t.started,
+                            terminal: t.terminal,
+                            cancelled: t.cancelled,
+                            is_slot_priority: t.is_slot_priority,
+                            wait_kind: t.wait_kind,
+                            saved_frames: validated_saved.remove(&tid),
+                            wait: t.wait.map(|w| Box::new(restore_wait_state(w))),
+                            committed: t.committed.map(|o| Box::new(restore_wait_outcome(o))),
+                            pending_start: t.pending_start.map(|p| {
+                                Box::new(PendingStart {
+                                    func_id: p.func_id,
+                                    context: p.context,
+                                    on_cancel: p.on_cancel,
+                                    discard: p.discard,
+                                })
+                            }),
+                            lock_guards: t.lock_guards.map(|gs| {
+                                gs.into_iter()
+                                    .map(|g| LockWithGuard {
+                                        lock_id: g.lock_id,
+                                        heap_id: g.heap_id,
+                                        frame_depth: g.frame_depth,
+                                        caller_dst_local: g.caller_dst_local,
+                                        caller_dst_spill: g.caller_dst_spill.map(Box::new),
+                                        caller_next: g.caller_next,
+                                        span: g.span,
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .into_boxed_slice()
+                            }),
+                            pending_trap: t.pending_trap,
+                            polled_at_gen: t.polled_at_gen,
+                        },
+                    )
+                })
+                .collect();
+            sched.scopes = s
+                .scopes
+                .into_iter()
+                .map(|(sid, sc)| {
+                    (
+                        sid,
+                        VmSchedScope {
+                            owner_task: sc.owner_task,
+                            limit: sc.limit,
+                            running_limit: sc.running_limit,
+                            live: sc.live,
+                            admitted: sc.admitted,
+                            cancelled: sc.cancelled,
+                            traps: sc.traps,
+                            child_tasks: sc.child_tasks,
+                            pending_admission: sc.pending_admission.into(),
+                            join_waiters: sc.join_waiters,
+                            cleanups: sc.cleanups,
+                            cleanups_run: sc.cleanups_run,
+                        },
+                    )
+                })
+                .collect();
+            sched.ready = s.ready.into();
+            sched.priority_ready = s.priority_ready.into();
+            sched.timers = s.timers.into_iter().map(|(dl, tid, k)| ((dl, tid), k)).collect();
+            sched.net_waiters = s.net_waiters;
+            sched.chan_net_waiters = s.chan_net_waiters;
+            sched.net_progress_gen = s.net_progress_gen;
+            sched.quantum_yielded = s.quantum_yielded;
+            sched.yield_quantum = s.yield_quantum;
+            sched.next_inline_scope = s.next_inline_scope;
+            let _ = ParkedWaitKind::COUNT;
+            Box::new(sched)
+        });
+        vm.virtual_now_ns = snap.virtual_now_ns;
+        vm.next_sync_id = snap.next_sync_id;
+        vm.stdout = snap.stdout;
+        Ok(vm)
+    }
+
+    /// Invokes `func_name` and runs until completion or `self.steps >= step_limit`.
+    pub fn call_by_name_until_step(
+        &mut self,
+        func_name: &str,
+        args: Vec<Value>,
+        step_limit: u64,
+        caps: &mut dyn crate::caps::CapabilityProvider,
+    ) -> Result<VmCallStatus, crate::vm::VmError> {
+        let fid = self
+            .module
+            .functions
+            .iter()
+            .find(|f| f.name == func_name)
+            .map(|f| f.id)
+            .ok_or_else(|| crate::vm::VmError::Runtime(format!("function `{func_name}` not found")))?;
+        self.push_frame(fid, args, None, slime_mir::BlockId(0), true, slime_mir::Span::synthetic())?;
+        self.resume_until_step(false, 0, step_limit, caps)
+    }
+
+    /// Continues execution of a paused VM until completion or `self.steps >= step_limit`.
+    pub fn resume_until_step(
+        &mut self,
+        resume_active: bool,
+        mut quantum_end: u64,
+        step_limit: u64,
+        caps: &mut dyn crate::caps::CapabilityProvider,
+    ) -> Result<VmCallStatus, crate::vm::VmError> {
+        use crate::conc::parked::ParkedWaitKind;
+        use crate::conc::scheduler::{SchedStepResult, StepOutcome, VmScheduler};
+        let mut tracer: Option<&mut dyn crate::trace::WriteTraceHook> = None;
+        if self.scheduler.is_some() {
+            let res = self.drive_scheduler_body(
+                0,
+                None,
+                step_limit,
+                resume_active,
+                &mut quantum_end,
+                caps,
+                &mut tracer,
+            )?;
+            return match res {
+                SchedStepResult::Returned(val) => {
+                    if let Some(sched) = self.scheduler.take() {
+                        self.virtual_now_ns = sched.virtual_now_ns;
+                        for i in 0..ParkedWaitKind::COUNT {
+                            if sched.parked_bytes_report.max_bytes_by_kind[i]
+                                > self.last_parked_bytes.max_bytes_by_kind[i]
+                            {
+                                self.last_parked_bytes.max_bytes_by_kind[i] =
+                                    sched.parked_bytes_report.max_bytes_by_kind[i];
+                            }
+                        }
+                        self.last_parked_bytes.header_bytes = sched.parked_bytes_report.header_bytes;
+                    }
+                    self.frames.clear();
+                    Ok(VmCallStatus::Completed(val))
+                }
+                SchedStepResult::Paused {
+                    resume_active,
+                    quantum_end,
+                } => Ok(VmCallStatus::Paused {
+                    resume_active,
+                    quantum_end,
+                }),
+            };
+        }
+        match self.run_until_depth_step(0, step_limit, caps, &mut tracer)? {
+            StepOutcome::Returned(val) => Ok(VmCallStatus::Completed(val)),
+            StepOutcome::Continue => Ok(VmCallStatus::Paused {
+                resume_active: false,
+                quantum_end: 0,
+            }),
+            StepOutcome::Parked(req) => {
+                let (now, _) = self.current_now_ns(caps);
+                self.scheduler = Some(Box::new(VmScheduler::new(self.task_id, 0, now)));
+                let res = self.drive_scheduler_body(
+                    0,
+                    Some(*req),
+                    step_limit,
+                    false,
+                    &mut quantum_end,
+                    caps,
+                    &mut tracer,
+                )?;
+                match res {
+                    SchedStepResult::Returned(val) => {
+                        if let Some(sched) = self.scheduler.take() {
+                            self.virtual_now_ns = sched.virtual_now_ns;
+                        }
+                        self.frames.clear();
+                        Ok(VmCallStatus::Completed(val))
+                    }
+                    SchedStepResult::Paused {
+                        resume_active,
+                        quantum_end,
+                    } => Ok(VmCallStatus::Paused {
+                        resume_active,
+                        quantum_end,
+                    }),
+                }
+            }
+        }
+    }
+}
