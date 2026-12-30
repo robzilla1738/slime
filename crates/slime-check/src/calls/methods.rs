@@ -23,6 +23,73 @@ impl Checker<'_> {
         let base_ty = self.check_expr(base, None);
         let resolved = self.tctx.resolve(&base_ty);
 
+        if let Ty::Wrapping(ref inner) | Ty::Saturating(ref inner) = resolved {
+            if method == "value" && args.is_empty() && type_args.is_empty() {
+                return inner.as_ref().clone();
+            }
+        }
+        if resolved == Ty::Decimal {
+            match method {
+                "mantissa" if args.is_empty() => return Ty::Int(IntTy::I128),
+                "scale" if args.is_empty() => return Ty::Int(IntTy::U32),
+                "normalize" | "neg" | "abs" if args.is_empty() => return Ty::Decimal,
+                "to_string" if args.is_empty() => return Ty::String,
+                "checked_add" | "checked_sub" | "checked_mul" if args.len() == 1 => {
+                    let g = self.check_expr(&args[0].value, Some(&Ty::Decimal));
+                    if !self.tctx.unify(&g, &Ty::Decimal) {
+                        self.type_mismatch(args[0].span, &Ty::Decimal, &g);
+                    }
+                    return Ty::Option(Box::new(Ty::Decimal));
+                }
+                "checked_div" if args.len() == 3 => {
+                    let g0 = self.check_expr(&args[0].value, Some(&Ty::Decimal));
+                    if !self.tctx.unify(&g0, &Ty::Decimal) {
+                        self.type_mismatch(args[0].span, &Ty::Decimal, &g0);
+                    }
+                    for a in &args[1..] {
+                        let g = self.check_expr(&a.value, Some(&Ty::Int(IntTy::U32)));
+                        if !self.tctx.unify(&g, &Ty::Int(IntTy::U32)) {
+                            self.type_mismatch(a.span, &Ty::Int(IntTy::U32), &g);
+                        }
+                    }
+                    return Ty::Option(Box::new(Ty::Decimal));
+                }
+                "round_to" if args.len() == 2 => {
+                    for a in args {
+                        let g = self.check_expr(&a.value, Some(&Ty::Int(IntTy::U32)));
+                        if !self.tctx.unify(&g, &Ty::Int(IntTy::U32)) {
+                            self.type_mismatch(a.span, &Ty::Int(IntTy::U32), &g);
+                        }
+                    }
+                    return Ty::Option(Box::new(Ty::Decimal));
+                }
+                _ => {}
+            }
+        }
+        if resolved == Ty::BigInt {
+            match method {
+                "neg" | "abs" | "clone" if args.is_empty() => return Ty::BigInt,
+                "to_string" if args.is_empty() => return Ty::String,
+                "to_i64" if args.is_empty() => return Ty::Option(Box::new(Ty::Int(IntTy::I64))),
+                "to_i128" if args.is_empty() => return Ty::Option(Box::new(Ty::Int(IntTy::I128))),
+                "to_u128" if args.is_empty() => return Ty::Option(Box::new(Ty::Int(IntTy::U128))),
+                "add" | "sub" | "mul" | "div" | "rem" | "bitand" | "bitor" | "bitxor" if args.len() == 1 => {
+                    let g = self.check_expr(&args[0].value, Some(&Ty::BigInt));
+                    if !self.tctx.unify(&g, &Ty::BigInt) {
+                        self.type_mismatch(args[0].span, &Ty::BigInt, &g);
+                    }
+                    return Ty::BigInt;
+                }
+                "shl" | "shr" if args.len() == 1 => {
+                    let g = self.check_expr(&args[0].value, Some(&Ty::Int(IntTy::U32)));
+                    if !self.tctx.unify(&g, &Ty::Int(IntTy::U32)) {
+                        self.type_mismatch(args[0].span, &Ty::Int(IntTy::U32), &g);
+                    }
+                    return Ty::BigInt;
+                }
+                _ => {}
+            }
+        }
         if let Ty::Secret(ref inner) = resolved {
             if method == "expose_secret" && args.is_empty() {
                 return inner.as_ref().clone();
@@ -214,6 +281,110 @@ impl Checker<'_> {
 
         // Static associated calls on TypeRef (`Arena.new(...)`, `table.<Particle>.with_capacity(...)`, `Tape.generate(...)`, `mat4.identity()`).
         if let Ty::TypeRef(inner) = resolved {
+            if matches!(inner.as_ref(), Ty::Wrapping(_) | Ty::Saturating(_)) && method == "new" && args.len() == 1 {
+                let is_wrap = matches!(inner.as_ref(), Ty::Wrapping(_));
+                let exp_inner = expected.and_then(|e| match self.tctx.resolve(e) {
+                    Ty::Wrapping(t) if is_wrap => Some(*t),
+                    Ty::Saturating(t) if !is_wrap => Some(*t),
+                    _ => None,
+                }).or_else(|| match inner.as_ref() {
+                    Ty::Wrapping(t) | Ty::Saturating(t) if !matches!(t.as_ref(), Ty::Error) => Some(*t.clone()),
+                    _ => None,
+                });
+                let vt = self.check_expr(&args[0].value, exp_inner.as_ref());
+                if let Some(ref ei) = exp_inner {
+                    if !self.tctx.unify(&vt, ei) {
+                        self.type_mismatch(args[0].span, ei, &vt);
+                    }
+                }
+                let rv = self.tctx.zonk(&vt, true);
+                if !matches!(rv, Ty::Int(_) | Ty::Error) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "`{}` requires an integer type, found `{}`",
+                            if is_wrap { "Wrapping" } else { "Saturating" },
+                            rv.display(self.hir)
+                        ))
+                        .with_code("E0304")
+                        .with_primary(args[0].span, "expected an integer"),
+                    );
+                }
+                return if is_wrap {
+                    Ty::Wrapping(Box::new(rv))
+                } else {
+                    Ty::Saturating(Box::new(rv))
+                };
+            }
+            if matches!(inner.as_ref(), Ty::Decimal) {
+                match method {
+                    "from_i64" if args.len() == 1 => {
+                        let g = self.check_expr(&args[0].value, Some(&Ty::Int(IntTy::I64)));
+                        if !self.tctx.unify(&g, &Ty::Int(IntTy::I64)) {
+                            self.type_mismatch(args[0].span, &Ty::Int(IntTy::I64), &g);
+                        }
+                        return Ty::Decimal;
+                    }
+                    "from_i128" if args.len() == 1 => {
+                        let g = self.check_expr(&args[0].value, Some(&Ty::Int(IntTy::I128)));
+                        if !self.tctx.unify(&g, &Ty::Int(IntTy::I128)) {
+                            self.type_mismatch(args[0].span, &Ty::Int(IntTy::I128), &g);
+                        }
+                        return Ty::Decimal;
+                    }
+                    "from_scaled" if args.len() == 2 => {
+                        let g0 = self.check_expr(&args[0].value, Some(&Ty::Int(IntTy::I128)));
+                        if !self.tctx.unify(&g0, &Ty::Int(IntTy::I128)) {
+                            self.type_mismatch(args[0].span, &Ty::Int(IntTy::I128), &g0);
+                        }
+                        let g1 = self.check_expr(&args[1].value, Some(&Ty::Int(IntTy::U32)));
+                        if !self.tctx.unify(&g1, &Ty::Int(IntTy::U32)) {
+                            self.type_mismatch(args[1].span, &Ty::Int(IntTy::U32), &g1);
+                        }
+                        return Ty::Option(Box::new(Ty::Decimal));
+                    }
+                    "from_str" if args.len() == 1 => {
+                        let g = self.check_expr(&args[0].value, Some(&Ty::Str));
+                        if !self.tctx.unify_coerce(&g, &Ty::Str) {
+                            self.type_mismatch(args[0].span, &Ty::Str, &g);
+                        }
+                        return Ty::Option(Box::new(Ty::Decimal));
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(inner.as_ref(), Ty::BigInt) {
+                match method {
+                    "from_i64" if args.len() == 1 => {
+                        let g = self.check_expr(&args[0].value, Some(&Ty::Int(IntTy::I64)));
+                        if !self.tctx.unify(&g, &Ty::Int(IntTy::I64)) {
+                            self.type_mismatch(args[0].span, &Ty::Int(IntTy::I64), &g);
+                        }
+                        return Ty::BigInt;
+                    }
+                    "from_i128" if args.len() == 1 => {
+                        let g = self.check_expr(&args[0].value, Some(&Ty::Int(IntTy::I128)));
+                        if !self.tctx.unify(&g, &Ty::Int(IntTy::I128)) {
+                            self.type_mismatch(args[0].span, &Ty::Int(IntTy::I128), &g);
+                        }
+                        return Ty::BigInt;
+                    }
+                    "from_u128" if args.len() == 1 => {
+                        let g = self.check_expr(&args[0].value, Some(&Ty::Int(IntTy::U128)));
+                        if !self.tctx.unify(&g, &Ty::Int(IntTy::U128)) {
+                            self.type_mismatch(args[0].span, &Ty::Int(IntTy::U128), &g);
+                        }
+                        return Ty::BigInt;
+                    }
+                    "from_str" if args.len() == 1 => {
+                        let g = self.check_expr(&args[0].value, Some(&Ty::Str));
+                        if !self.tctx.unify_coerce(&g, &Ty::Str) {
+                            self.type_mismatch(args[0].span, &Ty::Str, &g);
+                        }
+                        return Ty::Option(Box::new(Ty::BigInt));
+                    }
+                    _ => {}
+                }
+            }
             if matches!(inner.as_ref(), Ty::Secret(_)) && method == "new" && args.len() == 1 {
                 let vt = self.check_expr(&args[0].value, None);
                 let rv = self.tctx.zonk(&vt, true);
@@ -415,8 +586,30 @@ impl Checker<'_> {
                     }
                     return Ty::Option(Box::new(Ty::Int(ity)));
                 }
+                (Ty::Int(ity), "from_le_bytes" | "from_be_bytes") => {
+                    let bytes = (ity.bits(self.pointer_width) / 8) as usize;
+                    let expected = Ty::Array(
+                        Box::new(Ty::Int(IntTy::U8)),
+                        Some(ConstLen::Value(bytes)),
+                    );
+                    if args.len() != 1 {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!("{method} expects one [u8; {bytes}] argument"))
+                                .with_code("E0309")
+                                .with_primary(call_span, "incorrect argument count"),
+                        );
+                    }
+                    for a in args {
+                        let got = self.check_expr(&a.value, Some(&expected));
+                        if !self.tctx.unify(&got, &expected) {
+                            self.type_mismatch(a.span, &expected, &got);
+                        }
+                    }
+                    return Ty::Int(ity);
+                }
                 (Ty::Float(fty), "from_bits") => {
                     let expected = match fty {
+                        FloatTy::F16 | FloatTy::Bf16 => Ty::Int(IntTy::U16),
                         FloatTy::F32 => Ty::Int(IntTy::U32),
                         FloatTy::F64 => Ty::Int(IntTy::U64),
                     };
@@ -849,7 +1042,7 @@ impl Checker<'_> {
             | "floor" | "ceil" | "round" | "round_i32" | "trunc_i32" | "ceil_i32" | "floor_i32" | "to_u32");
         let float_receiver = matches!(resolved, Ty::Float(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Float, .. }));
         let integer_receiver = matches!(resolved, Ty::Int(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Int, .. }));
-        let scalar_method = matches!(method, "abs" | "min" | "max" | "clamp" | "to_f32" | "to_f64");
+        let scalar_method = matches!(method, "abs" | "min" | "max" | "clamp" | "to_f16" | "to_bf16" | "to_f32" | "to_f64");
         if (float_method && float_receiver) || (scalar_method && (integer_receiver || float_receiver)) {
             let arity = match method {
                 "pow" | "min" | "max" | "atan2" | "hypot" => 1,
@@ -873,6 +1066,8 @@ impl Checker<'_> {
             return match method {
                 "round_i32" | "trunc_i32" | "ceil_i32" | "floor_i32" => Ty::Int(IntTy::I32),
                 "to_u32" => Ty::Int(IntTy::U32),
+                "to_f16" => Ty::Float(FloatTy::F16),
+                "to_bf16" => Ty::Float(FloatTy::Bf16),
                 "to_f32" => Ty::Float(FloatTy::F32),
                 "to_f64" => Ty::Float(FloatTy::F64),
                 _ => resolved,
@@ -894,11 +1089,12 @@ impl Checker<'_> {
         }
 
         if integer_receiver && matches!(method,
-            "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem"
+            "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem" | "checked_neg"
             | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg"
-            | "wrapping_shl" | "wrapping_shr" | "rotate_left" | "rotate_right" | "saturating_add" | "saturating_sub" | "saturating_mul")
+            | "wrapping_shl" | "wrapping_shr" | "rotate_left" | "rotate_right" | "saturating_add" | "saturating_sub" | "saturating_mul"
+            | "swap_bytes" | "to_le_bytes" | "to_be_bytes")
         {
-            let arity = usize::from(method != "wrapping_neg");
+            let arity = usize::from(!matches!(method, "wrapping_neg" | "checked_neg" | "swap_bytes" | "to_le_bytes" | "to_be_bytes"));
             if args.len() != arity {
                 self.diagnostics.push(Diagnostic::error(format!("{method} expects {arity} arguments"))
                     .with_code("E0309").with_primary(call_span, "incorrect argument count"));
@@ -913,6 +1109,14 @@ impl Checker<'_> {
                 if !self.tctx.unify(&got, &operand) {
                     self.type_mismatch(a.span, &operand, &got);
                 }
+            }
+            if matches!(method, "to_le_bytes" | "to_be_bytes") {
+                let concrete = self.tctx.zonk(&resolved, true);
+                let bytes = match concrete {
+                    Ty::Int(ity) => (ity.bits(self.pointer_width) / 8) as usize,
+                    _ => return Ty::Error,
+                };
+                return Ty::Array(Box::new(Ty::Int(IntTy::U8)), Some(ConstLen::Value(bytes)));
             }
             return if method.starts_with("checked_") { Ty::Option(Box::new(resolved)) } else { resolved };
         }
@@ -974,9 +1178,9 @@ impl Checker<'_> {
             }
         }
 
-        // Use the integer default for lookup only. Later constraints can
+        // Use the numeric default for lookup only. Later constraints can
         // still determine the source width, e.g. for count_ones().
-        let resolved = if integer_receiver && matches!(resolved, Ty::Infer(_)) {
+        let resolved = if (integer_receiver || float_receiver) && matches!(resolved, Ty::Infer(_)) {
             self.tctx.zonk(&resolved, true)
         } else {
             resolved

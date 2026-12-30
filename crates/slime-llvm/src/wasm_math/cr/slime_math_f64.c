@@ -101,7 +101,7 @@ static const uint64_t ASIN_C_BITS[28] = {
 static void exp_accurate_dd(double x, double *hi, double *lo, int32_t *n) {
     double kf = round_nearest(x * (64.0 * INV_LN2_HI));
     int32_t k = (int32_t)kf;
-    dd_t r = fast_two_sum(x - kf * LN2_64_HI, -kf * LN2_64_LO);
+    dd_t r = two_sum(x - kf * LN2_64_HI, -kf * LN2_64_LO);
     r.lo -= kf * LN2_64_TAIL;
     double r2 = r.hi * r.hi;
     double p_tail = r2 * ((0.5 + r.hi * (1.0 / 6.0))
@@ -171,7 +171,7 @@ static dd_t log_accurate_dd(double x) {
     dd_t s3 = two_sum(s2.hi, sq.hi);
     double lo = (s1.lo + s2.lo + s3.lo) + (ef * LN2_EX_LO + ef * LN2_EX_TAIL + LOG_TBL[k][1])
         + (r_lo * (1.0 - r_hi) + sq.lo + poly);
-    return fast_two_sum(s3.hi, lo);
+    return two_sum(s3.hi, lo);
 }
 
 static double log_slow(double x) {
@@ -203,11 +203,15 @@ double __slime_cr_log(double x) {
         double p = r * (-0.5 + r * ((1.0 / 3.0) + r * (-0.25) + r2 * (0.2 + r * (-1.0 / 6.0))));
         double ef = (double)e;
         dd_t s1 = two_sum(ef * LN2_EX_HI, LOG_TBL[k][0]);
-        double lo = (s1.lo + ef * LN2_EX_LO + LOG_TBL[k][1]) + (r + r * p);
-        double err = (__builtin_fabs(s1.hi) > 1e-290) ? (__builtin_fabs(s1.hi) * 3e-18) : 1e-310;
-        if (round_f64_fast(s1.hi, lo, err, &res)) return res;
+        dd_t s2 = two_sum(s1.hi, r);
+        double lo = (s1.lo + s2.lo) + (ef * LN2_EX_LO + LOG_TBL[k][1]) + r * p;
+        double scale = __builtin_fabs(ef * LN2_EX_HI) + __builtin_fabs(LOG_TBL[k][0]) + __builtin_fabs(r);
+        double mag = (scale > __builtin_fabs(s2.hi)) ? scale : __builtin_fabs(s2.hi);
+        double err = mag * 4e-18 + r2 * r2 * r2 * __builtin_fabs(r);
+        if (round_f64_fast(s2.hi, lo, err, &res)) return res;
         dd_t a = log_accurate_dd(x);
-        if (round_f64_fast(a.hi, a.lo, __builtin_fabs(a.hi) * 1e-20, &res)) return res;
+        double err2 = __builtin_fabs(a.hi) * 1e-21 + (__builtin_fabs(ef) + 1.0) * 2e-23;
+        if (round_f64_fast(a.hi, a.lo, err2, &res)) return res;
     }
     return log_slow(x);
 }
@@ -242,14 +246,20 @@ double __slime_cr_log2(double x) {
         uint64_t k = (frac + (1ULL << 44)) >> 45;
         double r = __slime_cr_fma(m, LOG_INV_C[k], -1.0);
         double r2 = r * r;
-        double p = r * (1.0 + r * (-0.5 + r * ((1.0 / 3.0) + r * (-0.25) + r2 * (0.2 + r * (-1.0 / 6.0)))));
-        dd_t s1 = two_sum((double)e, LOG2_TBL[k][0]);
-        double lo = s1.lo + LOG2_TBL[k][1] + p * INV_LN2_HI + p * INV_LN2_LO;
-        double err = (__builtin_fabs(s1.hi) > 1e-290) ? (__builtin_fabs(s1.hi) * 1e-18) : 1e-310;
-        if (round_f64_fast(s1.hi, lo, err, &res)) return res;
+        double p_tail = r * (-0.5 + r * ((1.0 / 3.0) + r * (-0.25) + r2 * (0.2 + r * (-1.0 / 6.0))));
+        dd_t rd = two_prod(r, INV_LN2_HI);
+        double ef = (double)e;
+        dd_t s1 = two_sum(ef, LOG2_TBL[k][0]);
+        dd_t s2 = two_sum(s1.hi, rd.hi);
+        double lo = (s1.lo + s2.lo) + LOG2_TBL[k][1] + rd.lo + r * INV_LN2_LO + (r * p_tail) * INV_LN2_HI;
+        double scale = __builtin_fabs(ef) + __builtin_fabs(LOG2_TBL[k][0]) + __builtin_fabs(rd.hi);
+        double mag = (scale > __builtin_fabs(s2.hi)) ? scale : __builtin_fabs(s2.hi);
+        double err = mag * 4e-18 + r2 * r2 * r2 * __builtin_fabs(r) * 0.5;
+        if (round_f64_fast(s2.hi, lo, err, &res)) return res;
         dd_t l = log_accurate_dd(x);
         dd_t prod = dd_mul(l, (dd_t){ INV_LN2_HI, INV_LN2_LO });
-        if (round_f64_fast(prod.hi, prod.lo, __builtin_fabs(prod.hi) * 1e-20, &res)) return res;
+        double err2 = __builtin_fabs(prod.hi) * 1e-21 + (__builtin_fabs(ef) + 1.0) * 3e-23;
+        if (round_f64_fast(prod.hi, prod.lo, err2, &res)) return res;
     }
     return log2_slow(x);
 }
@@ -319,7 +329,7 @@ double __slime_cr_pow(double x, double y) {
             exp_accurate_dd(p2.hi, &eh, &el, &n);
             double sc = slime_u64_to_f64((uint64_t)((int64_t)n + 1023) << 52);
             dd_t ah = fast_two_sum(eh, el + eh * p2.lo);
-            double rel2 = 2e-20 + (__builtin_fabs(p2.hi) + __builtin_fabs(y)) * 1e-28;
+            double rel2 = 2e-20 + (__builtin_fabs(p2.hi) + __builtin_fabs(y)) * 1e-22;
             if (round_f64_fast(ah.hi, ah.lo, ah.hi * rel2, &res)) return res * sc;
         } else if (prod.hi >= 712.0) return INF64;
         else if (prod.hi <= -747.0) return 0.0;
@@ -371,7 +381,7 @@ static inline int reduce_pio2_f64(double x, double ax, int64_t *q_out, dd_t *r_o
         dd_t p2 = two_prod(q, PI_2_LO);
         dd_t s = two_sum(x - p1.hi, -p2.hi);
         *q_out = (int64_t)q;
-        *r_out = fast_two_sum(s.hi, s.lo - p1.lo - p2.lo - q * PI_2_TAIL);
+        *r_out = two_sum(s.hi, s.lo - p1.lo - p2.lo - q * PI_2_TAIL);
         return 1;
     }
     uint64_t bits = slime_f64_to_u64(ax);
@@ -421,7 +431,7 @@ static inline int reduce_pio2_f64(double x, double ax, int64_t *q_out, dd_t *r_o
     if (x < 0.0) quad = (-quad) & 3;
     dd_t p1 = two_prod(f_hi, PI_2_HI);
     *q_out = quad;
-    *r_out = fast_two_sum(p1.hi, p1.lo + f_hi * PI_2_LO + f_lo * PI_2_HI);
+    *r_out = two_sum(p1.hi, p1.lo + f_hi * PI_2_LO + f_lo * PI_2_HI);
     return 1;
 }
 
@@ -432,7 +442,7 @@ static void sincos_reduced_dd(dd_t r, dd_t *s_out, dd_t *c_out) {
     double kf = (double)k;
     dd_t k1 = two_prod(kf, PI_HI / 128.0);
     dd_t s = two_sum(rh, -k1.hi);
-    dd_t d = fast_two_sum(s.hi, (s.lo - k1.lo) - kf * (PI_LO / 128.0) + rl);
+    dd_t d = two_sum(s.hi, (s.lo - k1.lo) - kf * (PI_LO / 128.0) + rl);
     double d2 = d.hi * d.hi;
     double sd_t = d.hi * d2 * (-1.0 / 6.0 + d2 * (1.0 / 120.0 + d2 * (-1.0 / 5040.0)));
     double cd_t = d2 * (-0.5 + d2 * (1.0 / 24.0 + d2 * (-1.0 / 720.0 + d2 / 40320.0)));
@@ -612,12 +622,25 @@ static dd_t atan_pos_stage1(double a) {
     double p_tail = t * t2 * ((-1.0 / 3.0 + t2 * 0.2) + (t2 * t2) * (-1.0 / 7.0 + t2 / 9.0));
     double ah = ATAN_TBL[k][0], al = ATAN_TBL[k][1];
     if (inv) {
-        dd_t s = two_sum(PI_2_HI, -ah);
-        return (dd_t){ s.hi, s.lo + (PI_2_LO - al) - (t + t_lo + p_tail) };
+        dd_t s1 = two_sum(PI_2_HI, -ah);
+        dd_t s2 = two_sum(s1.hi, -t);
+        return (dd_t){ s2.hi, (s1.lo + s2.lo) + (PI_2_LO - al) - (t_lo + p_tail) };
     }
     if (ah == 0.0) return fast_two_sum(t, t_lo + p_tail);
     dd_t s = two_sum(ah, t);
     return (dd_t){ s.hi, s.lo + al + t_lo + p_tail };
+}
+
+static inline dd_t atan_plus_tail_dd(dd_t t) {
+    const double c3_hi = -1.0 / 3.0;
+    const double c3_lo = slime_u64_to_f64(0xbc75555555555555ULL);
+    dd_t t2 = two_prod(t.hi, t.hi);
+    dd_t t3 = two_prod(t.hi, t2.hi);
+    dd_t c3 = two_prod(t3.hi, c3_hi);
+    double rest = t3.hi * (t2.hi * (0.2 + t2.hi * (-1.0 / 7.0
+        + t2.hi * (1.0 / 9.0 + t2.hi * (-1.0 / 11.0 + t2.hi * (1.0 / 13.0 - t2.hi / 15.0))))));
+    double tail_lo = c3.lo + t3.hi * c3_lo + c3_hi * (t3.lo + t.hi * t2.lo + t.lo * t2.hi) + rest;
+    return dd_add(t, (dd_t){ c3.hi, tail_lo });
 }
 
 static dd_t atan_pos_dd(dd_t a) {
@@ -626,9 +649,7 @@ static dd_t atan_pos_dd(dd_t a) {
     int k = (int)(u.hi * 32.0 + 0.5);
     double c = (double)k * (1.0 / 32.0);
     dd_t t = dd_div_fast(dd_add_d(u, -c), dd_add_d(dd_mul_d(u, c), 1.0));
-    double t2 = t.hi * t.hi;
-    double p_tail = t.hi * t2 * ((-1.0 / 3.0 + t2 * 0.2) + (t2 * t2) * (-1.0 / 7.0 + t2 / 9.0));
-    dd_t v = dd_add((dd_t){ ATAN_TBL[k][0], ATAN_TBL[k][1] }, dd_add_d(t, p_tail));
+    dd_t v = dd_add((dd_t){ ATAN_TBL[k][0], ATAN_TBL[k][1] }, atan_plus_tail_dd(t));
     return inv ? dd_add((dd_t){ PI_2_HI, PI_2_LO }, (dd_t){ -v.hi, -v.lo }) : v;
 }
 
@@ -637,9 +658,7 @@ static dd_t atan2_dd(dd_t y, dd_t x) {
     double c = (double)k * (1.0 / 32.0);
     dd_t xc = dd_mul_d(x, c);
     dd_t t = dd_div_fast(dd_add(y, (dd_t){ -xc.hi, -xc.lo }), dd_add(x, dd_mul_d(y, c)));
-    double t2 = t.hi * t.hi;
-    double p_tail = t.hi * t2 * ((-1.0 / 3.0 + t2 * 0.2) + (t2 * t2) * (-1.0 / 7.0 + t2 / 9.0));
-    return dd_add((dd_t){ ATAN_TBL[k][0], ATAN_TBL[k][1] }, dd_add_d(t, p_tail));
+    return dd_add((dd_t){ ATAN_TBL[k][0], ATAN_TBL[k][1] }, atan_plus_tail_dd(t));
 }
 
 static dd_t atan2_pos_dd(double ay, double ax) {
@@ -650,9 +669,7 @@ static dd_t atan2_pos_dd(double ay, double ax) {
     dd_t cx = two_prod(c, den), cy = two_prod(c, num);
     dd_t n = two_sum(num, -cx.hi), d = two_sum(den, cy.hi);
     dd_t t = dd_div_fast((dd_t){ n.hi, n.lo - cx.lo }, (dd_t){ d.hi, d.lo + cy.lo });
-    double t2 = t.hi * t.hi;
-    double p_tail = t.hi * t2 * ((-1.0 / 3.0 + t2 * 0.2) + (t2 * t2) * (-1.0 / 7.0 + t2 / 9.0));
-    dd_t v = dd_add((dd_t){ ATAN_TBL[k][0], ATAN_TBL[k][1] }, dd_add_d(t, p_tail));
+    dd_t v = dd_add((dd_t){ ATAN_TBL[k][0], ATAN_TBL[k][1] }, atan_plus_tail_dd(t));
     return swap ? dd_add((dd_t){ PI_2_HI, PI_2_LO }, (dd_t){ -v.hi, -v.lo }) : v;
 }
 
@@ -719,7 +736,11 @@ double __slime_cr_atan2(double y, double x) {
         double t2 = t * t;
         double p_tail = t * t2 * ((-1.0 / 3.0 + t2 * 0.2) + (t2 * t2) * (-1.0 / 7.0 + t2 / 9.0));
         dd_t r0;
-        if (swap) { dd_t s = two_sum(PI_2_HI, -ah); r0 = (dd_t){ s.hi, s.lo + (PI_2_LO - al) - (t + t_lo + p_tail) }; }
+        if (swap) {
+            dd_t s1 = two_sum(PI_2_HI, -ah);
+            dd_t s2 = two_sum(s1.hi, -t);
+            r0 = (dd_t){ s2.hi, (s1.lo + s2.lo) + (PI_2_LO - al) - (t_lo + p_tail) };
+        }
         else if (ah == 0.0) { r0 = fast_two_sum(t, t_lo + p_tail); }
         else { dd_t s = two_sum(ah, t); r0 = (dd_t){ s.hi, s.lo + al + t_lo + p_tail }; }
         dd_t r1 = r0;
@@ -763,7 +784,10 @@ static inline dd_t asin_tail_dd(double u) {
     double rest = z * ((lo + z8 * mid) + (z8 * z8) * (hi0 + z8 * hi1));
     dd_t c0z = two_prod(AC(0), z);
     dd_t t = two_prod(u, c0z.hi);
-    return fast_two_sum(t.hi, t.lo + u * (c0z.lo + c0_lo * z + AC(0) * zd.lo + z * rest));
+    dd_t r = two_prod(u, z * rest);
+    dd_t h = two_sum(t.hi, r.hi);
+    double rem = h.lo + t.lo + r.lo + u * (c0z.lo + c0_lo * z + AC(0) * zd.lo);
+    return fast_two_sum(h.hi, rem);
 }
 
 double __slime_cr_asin(double x) {
@@ -793,7 +817,8 @@ double __slime_cr_asin(double x) {
         dd_t x2 = two_prod(ax, ax);
         v = atan2_dd((dd_t){ ax, 0.0 }, dd_sqrt(dd_add_d((dd_t){ -x2.hi, -x2.lo }, 1.0)));
     } else {
-        dd_t a = atan_pos_dd(dd_sqrt(dd_div_fast((dd_t){ 1.0 - ax, 0.0 }, (dd_t){ 1.0 + ax, 0.0 })));
+        dd_t num = two_sum(1.0, -ax), den = two_sum(1.0, ax);
+        dd_t a = atan_pos_dd(dd_sqrt(dd_div_fast(num, den)));
         v = dd_add((dd_t){ PI_2_HI, PI_2_LO }, (dd_t){ -2.0 * a.hi, -2.0 * a.lo });
     }
     double vh = (x < 0.0) ? -v.hi : v.hi, vl = (x < 0.0) ? -v.lo : v.lo;
@@ -862,7 +887,8 @@ double __slime_cr_acos(double x) {
         dd_t s = atan2_dd((dd_t){ ax, 0.0 }, dd_sqrt(dd_add_d((dd_t){ -x2.hi, -x2.lo }, 1.0)));
         v = (x < 0.0) ? dd_add((dd_t){ PI_2_HI, PI_2_LO }, s) : dd_add((dd_t){ PI_2_HI, PI_2_LO }, (dd_t){ -s.hi, -s.lo });
     } else {
-        dd_t a = atan_pos_dd(dd_sqrt(dd_div_fast((dd_t){ 1.0 - ax, 0.0 }, (dd_t){ 1.0 + ax, 0.0 })));
+        dd_t num = two_sum(1.0, -ax), den = two_sum(1.0, ax);
+        dd_t a = atan_pos_dd(dd_sqrt(dd_div_fast(num, den)));
         dd_t ta = (dd_t){ 2.0 * a.hi, 2.0 * a.lo };
         v = (x < 0.0) ? dd_add((dd_t){ PI_HI, PI_LO }, (dd_t){ -ta.hi, -ta.lo }) : ta;
     }

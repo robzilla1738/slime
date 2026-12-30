@@ -133,7 +133,7 @@ pub(crate) fn eval_const_i64(expr: &HirExpr) -> Option<i64> {
 pub(crate) struct IntegerLiteral {
     pub(crate) id: HirId,
     pub(crate) span: Span,
-    pub(crate) magnitude: Option<u64>,
+    pub(crate) magnitude: Option<u128>,
     pub(crate) negated: bool,
 }
 
@@ -142,10 +142,10 @@ impl IntegerLiteral {
         let Some(value) = self.magnitude else { return false };
         let bits = ty.bits(pointer_width);
         if ty.is_signed() {
-            let limit = 1u64 << (bits - 1);
+            let limit = 1u128 << (bits - 1);
             value < limit || (self.negated && value == limit)
         } else {
-            (!self.negated || value == 0) && (bits == 64 || value < (1u64 << bits))
+            (!self.negated || value == 0) && (bits == 128 || value < (1u128 << bits))
         }
     }
 }
@@ -211,7 +211,7 @@ impl Checker<'_> {
 
     pub(crate) fn record_integer(&mut self, id: HirId, span: Span, literal: &Literal, negated: bool) {
         if let Literal::Int { base, text, .. } = literal {
-            let magnitude = u64::from_str_radix(&text.replace('_', ""), base.radix()).ok();
+            let magnitude = u128::from_str_radix(&text.replace('_', ""), base.radix()).ok();
             self.integers.push(IntegerLiteral { id, span, magnitude, negated });
         }
     }
@@ -356,7 +356,7 @@ impl Checker<'_> {
                     self.type_mismatch(span, &count, &r);
                 }
                 match l {
-                    Ty::Int(_) | Ty::Never | Ty::Error => l,
+                    Ty::Int(_) | Ty::Wrapping(_) | Ty::Saturating(_) | Ty::Never | Ty::Error => l,
                     Ty::Infer(v) if matches!(v.kind, InferKind::Int | InferKind::General) => l,
                     _ => {
                         self.diagnostics.push(

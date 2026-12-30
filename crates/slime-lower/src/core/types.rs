@@ -386,8 +386,12 @@ impl<'a> MirLowerCtx<'a> {
                     BuiltinSym::Usize if self.check.pointer_width == PointerWidth::W64 => Type::U64,
                     BuiltinSym::I8 | BuiltinSym::I16 | BuiltinSym::I32 | BuiltinSym::Isize => Type::I32,
                     BuiltinSym::I64 => Type::I64,
+                    BuiltinSym::I128 | BuiltinSym::U128 => Type::Struct(self.ensure_wide128_struct()),
                     BuiltinSym::U8 | BuiltinSym::U16 | BuiltinSym::U32 | BuiltinSym::Usize => Type::U32,
                     BuiltinSym::U64 => Type::U64,
+                    BuiltinSym::Decimal => Type::Struct(self.ensure_decimal_struct()),
+                    BuiltinSym::BigInt => Type::Struct(self.ensure_bigint_struct()),
+                    BuiltinSym::F16 | BuiltinSym::Bf16 => Type::U32,
                     BuiltinSym::F32 => Type::F32,
                     BuiltinSym::F64 => Type::F64,
                     BuiltinSym::Vec2f | BuiltinSym::Vec2i | BuiltinSym::Vec2u
@@ -439,6 +443,8 @@ impl<'a> MirLowerCtx<'a> {
                     | BuiltinSym::Ptr
                     | BuiltinSym::MutPtr
                     | BuiltinSym::Secret
+                    | BuiltinSym::Wrapping
+                    | BuiltinSym::Saturating
                     | BuiltinSym::Stored
                     | BuiltinSym::Chan
                     | BuiltinSym::Lock
@@ -668,8 +674,13 @@ impl<'a> MirLowerCtx<'a> {
             Ty::Int(IntTy::Usize) if self.check.pointer_width == PointerWidth::W64 => Type::U64,
             Ty::Int(IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::Isize) => Type::I32,
             Ty::Int(IntTy::I64) => Type::I64,
+            Ty::Int(IntTy::I128 | IntTy::U128) => Type::Struct(self.ensure_wide128_struct()),
             Ty::Int(IntTy::U8 | IntTy::U16 | IntTy::U32 | IntTy::Usize) => Type::U32,
             Ty::Int(IntTy::U64) => Type::U64,
+            Ty::Wrapping(inner) | Ty::Saturating(inner) => self.lower_checked_ty(inner),
+            Ty::Decimal => Type::Struct(self.ensure_decimal_struct()),
+            Ty::BigInt => Type::Struct(self.ensure_bigint_struct()),
+            Ty::Float(FloatTy::F16 | FloatTy::Bf16) => Type::U32,
             Ty::Float(FloatTy::F32) => Type::F32,
             Ty::Float(FloatTy::F64) => Type::F64,
             Ty::Vec(slime_check::VecElem::I32, n) => Type::Array(Box::new(Type::I32), u32::from(*n)),
