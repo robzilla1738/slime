@@ -1,5 +1,7 @@
 # Slime v0.2 — Verified Measurements, Benchmarks & Known Limitations
 
+> **This is a record of v0.2.** The current compiler is 0.0.8, which is newer despite the lower number. Later measurements are in the [v0.6 report](v0.6-report.md) and the [0.0.8 Linux report](v0.0.8-linux-development.md), each for the machine and revision it names.
+
 Every figure below comes directly from running the Slime v0.2 toolchain, `bench/run_benchmarks.mjs`, `tools/measure_native_ladder.sh`, and `./tools/ci.sh` (**10/10 gates passed**) on Linux `6.18.65` x86-64 (`INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.10GHz`, 4 cores, `rustc 1.100.0`, `clang`/`lld`/`wasm-ld 18.1.3`, `binaryen wasm-opt 108`, `node v22.23.5`, `python3 3.12.16`). For the full Ticket 12 engineering report and §11 trusted-boundary catalogue, see [v0.2-report.md](v0.2-report.md).
 
 ---

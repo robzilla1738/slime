@@ -1,6 +1,6 @@
 # Slime Compiler & Runtime Architecture
 
-The compiler diagram and timings below describe the v0.2 baseline. For v0.3, follow the [trust inventory](v0.3-trust-inventory.md), [editor cache](v0.3-incremental.md), [native slice ABI](v0.3-native-slice-abi.md), [WebAssembly memory](v0.3-wasm-memory.md) and [typed GPU resources](v0.3-gpu-resources.md). The [handoff](../HANDOFF.md) tracks changes since the last complete CI run.
+The compiler diagram, crate count, tool versions and timings below describe the v0.2 baseline. Today the workspace has 24 crates and uses LLVM 23. For v0.3, follow the [trust inventory](v0.3-trust-inventory.md), [editor cache](v0.3-incremental.md), [native slice ABI](v0.3-native-slice-abi.md), [WebAssembly memory](v0.3-wasm-memory.md) and [typed GPU resources](v0.3-gpu-resources.md). The [handoff](../HANDOFF.md) tracks changes since the last complete CI run.
 
 The Slime v0.2 reference compiler is written in **Rust** across **17 clean workspace crates** (16 enforce `unsafe_code = "forbid"`; `slime-cranelift` enforces `unsafe_code = "deny"` and isolates its minimal JIT pointer-cast boundary strictly inside `src/trampoline.rs`). Heavy backend optimization and shader translation delegate to proven infrastructure: **LLVM 18** (native `-O3` + freestanding `wasm32`), **Cranelift 0.139** (`~0.5 ms` release / `~3–4 ms` debug live hot-swap with epoch-pinned safe-point lifetimes), and **Naga 24** (multi-platform GPU shaders).
 

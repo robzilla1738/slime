@@ -1,6 +1,8 @@
 # Slime contributor handoff
 
-**0.0.8 development** · [Remote session handoff](docs/v0.0.8-handoff.md#start-here-for-the-remote-session) covers setup, checks, remaining work and release blockers. See also the [0.0.7 checklist](docs/v0.0.7-handoff.md).
+This page is for people working on the compiler. To use Slime, start with the [README](README.md) or [slimelang.org](https://slimelang.org).
+
+`main` is 0.0.8. It was merged from `codex/v0.0.8` on 28 December 2026 and has no tag or release yet. The [0.0.8 handoff](docs/v0.0.8-handoff.md#start-here-for-the-remote-session) covers setup, checks and release blockers as they stood before the merge. See also the [0.0.7 checklist](docs/v0.0.7-handoff.md).
 
 ## Historical 0.0.6 notes
 
