@@ -365,6 +365,20 @@ mod tests {
         assert_eq!(agent_tools().len(), tool_names.len());
         assert!(full_help.starts_with("Slime v"));
         assert!(full_help.contains("Commands:"));
+        let commands_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/commands");
+        let folders: Vec<String> = std::fs::read_dir(&commands_dir)
+            .expect("read src/commands")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(folders.len(), COMMANDS.len(), "registry and command folders disagree");
+        for folder in &folders {
+            assert!(
+                commands_dir.join(folder).join("mod.rs").is_file(),
+                "command folder {folder} is missing mod.rs"
+            );
+        }
     }
 
     #[test]
