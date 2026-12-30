@@ -670,32 +670,6 @@
     "crates/slime-vm/tests/x10_embed_host.rs",
     "docs/v0.1.0/evidence/orders/X10"
    ]
-  },
-  "Y05": {
-   "agent": "y05-builder",
-   "branch": "v0.1.0/work/Y05-operate-a-service-through-failure",
-   "since": "2026-12-30T22:02:42Z",
-   "until": "2026-12-31T10:26:33Z",
-   "writes": [
-    "apps/order_service",
-    "apps/order_service/ops",
-    "apps/relay",
-    "apps/relay/server.mjs",
-    "crates/slime-cli/src/commands/observe",
-    "crates/slime-cli/tests/golden/commands/observe",
-    "crates/slime-cli/tests/golden/help.txt",
-    "crates/slime-cli/tests/y05_observe_cli.rs",
-    "crates/slime-replay/src/lib.rs",
-    "crates/slime-replay/src/observability.rs",
-    "crates/slime-replay/src/profiler.rs",
-    "crates/slime-replay/tests/y05_observability_and_profiler.rs",
-    "docs/v0.1.0/evidence/orders/Y05",
-    "packages/ops",
-    "tools/dist",
-    "tools/dist/service_bundle.py",
-    "tools/dist/service_supervisor.py",
-    "tools/dist/test_y05_ops.py"
-   ]
   }
  },
  "held": {},
@@ -1009,6 +983,34 @@
     "crates/slime-mir/src/passes",
     "crates/slime-mir/tests/v02_proved_passes.rs",
     "docs/v0.1.0/evidence/orders/V02"
+   ]
+  },
+  "Y05": {
+   "agent": "y05-builder",
+   "branch": "v0.1.0/work/Y05-operate-a-service-through-failure",
+   "commit": "4486a6482428cdcfd2feb6dc6d1260fb8193f88f",
+   "evidence": "docs/v0.1.0/evidence/orders/Y05/README.md",
+   "since": "2026-12-30T22:02:42Z",
+   "submitted": "2026-12-30T22:26:36Z",
+   "writes": [
+    "apps/order_service",
+    "apps/order_service/ops",
+    "apps/relay",
+    "apps/relay/server.mjs",
+    "crates/slime-cli/src/commands/observe",
+    "crates/slime-cli/tests/golden/commands/observe",
+    "crates/slime-cli/tests/golden/help.txt",
+    "crates/slime-cli/tests/y05_observe_cli.rs",
+    "crates/slime-replay/src/lib.rs",
+    "crates/slime-replay/src/observability.rs",
+    "crates/slime-replay/src/profiler.rs",
+    "crates/slime-replay/tests/y05_observability_and_profiler.rs",
+    "docs/v0.1.0/evidence/orders/Y05",
+    "packages/ops",
+    "tools/dist",
+    "tools/dist/service_bundle.py",
+    "tools/dist/service_supervisor.py",
+    "tools/dist/test_y05_ops.py"
    ]
   }
  }
