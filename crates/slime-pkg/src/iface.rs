@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use slime_hir::{HirGenericParam, HirModule, HirTypeKind, HirVariantKind};
+use slime_mir::semantics::{
+    ContractVisibility, Fact, FactOrigin, FunctionContract, TargetFact,
+};
 use slime_syntax::ast::ParamMode;
 
 use crate::{PackageGraph, TargetKind};
@@ -40,6 +43,8 @@ pub struct IfaceFn {
     pub no_alloc: bool,
     /// Optional explicit `@export("...")` symbol.
     pub export_symbol: Option<String>,
+    /// Versioned canonical semantic contract summary for this function.
+    pub contract: FunctionContract,
 }
 
 /// Public field metadata inside a [`TypeProjection`].
@@ -108,20 +113,52 @@ impl PackageInterface {
         public_items: &BTreeSet<String>,
     ) -> Self {
         let public = public_items.iter().map(|name| (name.clone(), vec![name.clone()])).collect();
-        Self::project(name, version, targets, hir, &public, &str::to_owned)
+        let contracts = slime_check::infer_hir_contracts(hir);
+        let target_labels: Vec<String> = targets.iter().map(|t| t.as_str().to_owned()).collect();
+        Self::project(
+            name,
+            version,
+            targets,
+            hir,
+            &public,
+            &str::to_owned,
+            &contracts,
+            &target_labels,
+            None,
+        )
     }
 
     /// Project every package from the same checked graph. A type declared by another
     /// package keeps its canonical qualifier even when it was imported under an alias.
-    pub(crate) fn from_graph(graph: &PackageGraph, hir: &HirModule) -> BTreeMap<String, Self> {
+    pub(crate) fn from_graph(
+        graph: &PackageGraph,
+        hir: &HirModule,
+        check: &slime_check::CheckResult,
+        package_files: &BTreeMap<String, BTreeSet<slime_diagnostics::FileId>>,
+    ) -> BTreeMap<String, Self> {
         let mut names = BTreeMap::new();
         for pkg in graph.packages.values() {
             for item in pkg.public_items.iter().chain(&pkg.private_items) {
                 names.insert(graph.symbol(&pkg.name, item), (&pkg.name, item));
             }
         }
+        let contracts = slime_check::infer_hir_contracts_with_check(hir, check);
         let mut interfaces = BTreeMap::new();
         for pkg in graph.packages.values() {
+            let mut visible_files = BTreeSet::new();
+            let mut stack = vec![pkg.name.clone()];
+            let mut seen_pkgs = BTreeSet::new();
+            while let Some(cur) = stack.pop() {
+                if !seen_pkgs.insert(cur.clone()) {
+                    continue;
+                }
+                if let Some(files) = package_files.get(&cur) {
+                    visible_files.extend(files.iter().map(|f| f.0));
+                }
+                if let Some(resolved) = graph.packages.get(&cur) {
+                    stack.extend(resolved.deps.values().cloned());
+                }
+            }
             let display = |symbol: &str| match names.get(symbol) {
                 Some((owner, item)) if *owner == &pkg.name => (*item).clone(),
                 Some((owner, item)) => format!("{owner}.{item}"),
@@ -133,6 +170,16 @@ impl PackageInterface {
             for (path, symbol) in &pkg.public_symbols {
                 public.entry(symbol.clone()).or_default().push(path.clone());
             }
+            // Target availability reflects the package's declared target table
+            // (defaulting to native and web when unrestricted), so portable functions
+            // remain target-invariant across builds.
+            let target_labels: Vec<String> = pkg
+                .manifest
+                .package
+                .as_ref()
+                .map(|meta| meta.targets.iter().map(|t| t.as_str().to_owned()).collect())
+                .filter(|targets: &Vec<String>| !targets.is_empty())
+                .unwrap_or_else(|| vec!["native".to_owned(), "web".to_owned()]);
             let interface = Self::project(
                 &pkg.name,
                 &pkg.version,
@@ -140,12 +187,16 @@ impl PackageInterface {
                 hir,
                 &public,
                 &display,
+                &contracts,
+                &target_labels,
+                Some(&visible_files),
             );
             interfaces.insert(pkg.name.clone(), interface);
         }
         interfaces
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn project(
         name: &str,
         version: &str,
@@ -153,6 +204,9 @@ impl PackageInterface {
         hir: &HirModule,
         public_items: &BTreeMap<String, Vec<String>>,
         display: &dyn Fn(&str) -> String,
+        contracts: &BTreeMap<slime_hir::DefId, FunctionContract>,
+        target_labels: &[String],
+        visible_files: Option<&BTreeSet<u32>>,
     ) -> Self {
         let format_hir_ty = |ty: &slime_hir::HirType| type_label(ty, display);
 
@@ -160,11 +214,11 @@ impl PackageInterface {
         let mut fn_ids: Vec<_> = hir.fns.keys().copied().collect();
         fn_ids.sort();
         let public_names = |symbol: &str| public_items.get(symbol).into_iter().flatten();
-        for (f, owner, path) in fn_ids.into_iter().flat_map(|did| {
+        for (f, owner, path, def_id) in fn_ids.into_iter().flat_map(|did| {
             let f = &hir.fns[&did];
             let owner = f.owner.or(f.trait_id).and_then(|id| hir.def(id));
             let item = owner.map_or(f.name.as_str(), |def| def.name.as_str());
-            public_names(item).map(move |path| (f, owner, path))
+            public_names(item).map(move |path| (f, owner, path, did))
         }) {
             if !f.vis.is_pub() && f.trait_id.is_none() {
                 continue;
@@ -205,6 +259,41 @@ impl PackageInterface {
                 .collect();
             let mut needs = f.needs.clone();
             needs.sort();
+            let source_span = slime_mir::Span::new(f.span.file.0, f.span.start, f.span.end);
+            let mut contract = contracts.get(&def_id).cloned().unwrap_or_else(|| {
+                FunctionContract::new(
+                    name.clone(),
+                    ContractVisibility::Public,
+                    source_span,
+                )
+            });
+            contract.function = name.clone();
+            contract.visibility = ContractVisibility::Public;
+            if let Some(files) = visible_files {
+                contract
+                    .type_transfer
+                    .retain(|fact| files.contains(&fact.span.file));
+                for fact in &mut contract.type_transfer {
+                    fact.value.name = display(&fact.value.name);
+                }
+                for fact in &mut contract.transfer_obligations {
+                    fact.value.detail = demangle_words(&fact.value.detail, display);
+                }
+            }
+            contract.target_availability = ["native", "web"]
+                .iter()
+                .map(|target| {
+                    Fact::proven(
+                        TargetFact {
+                            target: (*target).to_owned(),
+                            available: target_labels.iter().any(|label| label == target),
+                        },
+                        source_span,
+                        FactOrigin::Declared,
+                    )
+                })
+                .collect();
+            contract.canonicalize();
             functions.push(IfaceFn {
                 name,
                 generics: format_generics(&f.generics),
@@ -228,6 +317,7 @@ impl PackageInterface {
                     .export
                     .as_ref()
                     .map(|opt| opt.clone().unwrap_or_else(|| display(&f.name))),
+                contract,
             });
         }
 
@@ -375,10 +465,13 @@ impl PackageInterface {
             };
             let _ = write!(
                 out,
-                "],\"no_alloc\":{},\"export_symbol\":{}}}",
+                "],\"no_alloc\":{},\"export_symbol\":{}",
                 if f.no_alloc { "true" } else { "false" },
                 exp
             );
+            out.push_str(",\"semantic_contract\":");
+            out.push_str(&f.contract.canonical_json());
+            out.push('}');
         }
         out.push_str("],\"types\":[");
         for (i, t) in self.types.iter().enumerate() {
@@ -503,6 +596,31 @@ fn type_label(ty: &slime_hir::HirType, display: &dyn Fn(&str) -> String) -> Stri
         }
         HirTypeKind::Infer | HirTypeKind::Error => "inferred".to_owned(),
     }
+}
+
+fn demangle_words(text: &str, display: &dyn Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_' {
+            let start = idx;
+            while idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
+                idx += 1;
+            }
+            let word = &text[start..idx];
+            if word.starts_with("__pkg_") {
+                out.push_str(&display(word));
+            } else {
+                out.push_str(word);
+            }
+        } else {
+            let ch = text[idx..].chars().next().expect("valid utf-8 boundary");
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn json_str(s: &str) -> String {

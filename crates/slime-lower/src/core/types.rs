@@ -907,6 +907,8 @@ impl<'a> MirLowerCtx<'a> {
         let loans = slime_check::infer_fn_return_loans(hir, f);
         mfn.return_loan_shared_mask = loans.shared_mask;
         mfn.return_loan_mut_mask = loans.mut_mask;
+        mfn.param_takes = f.params.iter().map(|p| p.mode == ParamMode::Take).collect();
+        mfn.carried_transfer = slime_check::transfer_obligations_for_hir_fn(hir, f, &[]);
         for (i, p) in f.params.iter().enumerate() {
             let base_ty = if let Some(ref t) = p.ty {
                 self.lower_hir_type(t)
