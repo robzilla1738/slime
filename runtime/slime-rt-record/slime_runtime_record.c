@@ -2041,6 +2041,9 @@ static void init_live_archive_locked(void) {
     snprintf(temp, sizeof(temp), "%s.tmp.XXXXXX", s_live_path);
     int fd = mkstemp(temp);
     if (fd < 0) { free(hdr); s_live_path[0] = '\0'; return; }
+#ifdef FD_CLOEXEC
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
     uint8_t prefix[20];
     memcpy(prefix, "SLMRUN02", 8);
     put_u32_le(prefix + 8, (uint32_t)hlen);
@@ -2153,6 +2156,9 @@ static void flush_archive_locked(void) {
     char temp[sizeof(s_out_path) + sizeof(".tmp.XXXXXX")];
     snprintf(temp, sizeof(temp), "%s.tmp.XXXXXX", s_out_path);
     int fd = mkstemp(temp);
+#ifdef FD_CLOEXEC
+    if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
     FILE *fp = fd < 0 ? NULL : fdopen(fd, "wb");
     if (!fp) {
         if (fd >= 0) { close(fd); unlink(temp); }

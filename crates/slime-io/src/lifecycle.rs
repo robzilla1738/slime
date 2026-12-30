@@ -274,15 +274,20 @@ impl ProcessLifecycle {
         if timeout.is_zero() {
             return None;
         }
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let (next, _) = cv
-                .wait_timeout(st, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
+            let next = match deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return None;
+                    }
+                    cv.wait_timeout(st, dl - now)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                None => cv.wait(st).unwrap_or_else(|e| e.into_inner()),
+            };
             st = next;
             if let Some(sig) = st.queue.pop_front() {
                 return Some(sig);
@@ -364,7 +369,7 @@ impl ProcessLifecycle {
         FR: FnMut() -> bool,
     {
         let start = Instant::now();
-        let deadline = start + limit;
+        let deadline = start.checked_add(limit);
         self.set_phase(if self.is_escalated() {
             ShutdownPhase::Cancelling
         } else {
@@ -383,9 +388,10 @@ impl ProcessLifecycle {
                 break;
             }
             let now = Instant::now();
+            let expired = deadline.is_some_and(|dl| now >= dl);
             let escalated = self.is_escalated();
-            if escalated || now >= deadline {
-                if now >= deadline && !escalated {
+            if escalated || expired {
+                if expired && !escalated {
                     timed_out = true;
                 }
                 self.set_phase(if timed_out {
@@ -398,7 +404,10 @@ impl ProcessLifecycle {
                 completed = done_after;
                 break;
             }
-            let slice = (deadline - now).min(Duration::from_millis(5));
+            let slice = match deadline {
+                Some(dl) => (dl - now).min(Duration::from_millis(5)),
+                None => Duration::from_millis(5),
+            };
             let _ = self.wait_signal(slice);
         }
 
@@ -536,6 +545,44 @@ mod tests {
         assert_eq!(rep.reason, ExitReason::ShutdownTimeout);
         assert_eq!(rep.exit_code, 124);
         assert_eq!(rep.completed_tasks, 3);
+        assert_eq!(rep.cancelled_tasks, 1);
+    }
+
+    #[test]
+    fn duration_max_does_not_panic() {
+        let lc = ProcessLifecycle::new();
+        let lc_tx = lc.clone();
+        let tx = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            lc_tx.deliver(SignalKind::Terminate);
+        });
+        assert_eq!(lc.wait_signal(Duration::MAX), Some(SignalKind::Terminate));
+        tx.join().expect("signal sender thread panicked");
+
+        let mut polls = 0u64;
+        let rep = lc.run_shutdown(
+            Duration::MAX,
+            true,
+            ShutdownHooks {
+                stop_accept: || {},
+                poll_tasks: || {
+                    polls += 1;
+                    if polls == 1 {
+                        lc.deliver(SignalKind::Terminate);
+                        (1, 2)
+                    } else {
+                        (0, 2)
+                    }
+                },
+                cancel_tasks: || 1,
+                flush_storage: || true,
+                flush_recording: || true,
+            },
+        );
+        assert!(!rep.timed_out);
+        assert!(rep.escalated);
+        assert_eq!(rep.reason, ExitReason::TerminateTwice);
+        assert_eq!(rep.exit_code, 143);
         assert_eq!(rep.cancelled_tasks, 1);
     }
 }

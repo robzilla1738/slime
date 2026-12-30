@@ -16,6 +16,9 @@
 #ifdef SLIME_HAS_CHILD_SCOPE
 #include "lifecycle/slime_child_scope.h"
 #include <stdatomic.h>
+#if !defined(_WIN32)
+#include <time.h>
+#endif
 #endif
 
 #include <errno.h>
@@ -393,7 +396,6 @@ typedef struct {
     uint32_t gen;
     uint32_t in_flight;
     uint8_t closing;
-    uint64_t close_grace_ms;
 } scope_slot_t;
 
 static scope_slot_t s_scopes[SLIME_MAX_CHILD_SCOPES];
@@ -429,20 +431,10 @@ static slime_child_scope_t *acquire_scope(uint64_t h, uint32_t *out_idx) {
 }
 
 static void release_scope(uint32_t idx) {
-    slime_child_scope_t *to_free = NULL;
-    uint64_t grace_ms = 0u;
     scopes_lock();
     scope_slot_t *s = &s_scopes[idx];
     if (s->in_flight > 0u) s->in_flight--;
-    if (s->closing && s->in_flight == 0u && s->scope) {
-        to_free = s->scope;
-        grace_ms = s->close_grace_ms;
-        s->scope = NULL;
-        s->closing = 0u;
-        s->close_grace_ms = 0u;
-    }
     scopes_unlock();
-    if (to_free) slime_child_scope_destroy(to_free, grace_ms);
 }
 
 uint32_t slime_cap_process_child_scope_open(uint64_t *out_h) {
@@ -557,7 +549,7 @@ uint32_t slime_cap_process_child_scope_close(uint64_t scope_h, uint64_t grace_ms
     uint32_t slot = (uint32_t)(scope_h & 0xffffffffu);
     uint32_t gen = (uint32_t)(scope_h >> 32);
     if (slot == 0u || slot > SLIME_MAX_CHILD_SCOPES || gen == 0u) return SLIME_CHILD_ERR_NOT_FOUND;
-    slime_child_scope_t *to_free = NULL;
+    slime_child_scope_t *sc = NULL;
     scopes_lock();
     scope_slot_t *s = &s_scopes[slot - 1u];
     if (!s->scope || s->closing || s->gen != gen) {
@@ -565,15 +557,31 @@ uint32_t slime_cap_process_child_scope_close(uint64_t scope_h, uint64_t grace_ms
         return SLIME_CHILD_ERR_NOT_FOUND;
     }
     s->closing = 1u;
-    s->close_grace_ms = grace_ms;
-    if (s->in_flight == 0u) {
-        to_free = s->scope;
-        s->scope = NULL;
-        s->closing = 0u;
-        s->close_grace_ms = 0u;
-    }
+    sc = s->scope;
+    /* Take a ref so cancel_all completes while sc is guaranteed live. */
+    s->in_flight++;
     scopes_unlock();
-    if (to_free) slime_child_scope_destroy(to_free, grace_ms);
+
+    slime_child_scope_cancel_all(sc, grace_ms);
+
+    slime_child_scope_t *to_free = NULL;
+    scopes_lock();
+    if (s->in_flight > 0u) s->in_flight--;
+    while (s->in_flight > 0u) {
+        scopes_unlock();
+#if defined(_WIN32)
+        Sleep(1u);
+#else
+        struct timespec ts = { 0, 1000000L };
+        (void)nanosleep(&ts, NULL);
+#endif
+        scopes_lock();
+    }
+    to_free = s->scope;
+    s->scope = NULL;
+    s->closing = 0u;
+    scopes_unlock();
+    if (to_free) slime_child_scope_destroy(to_free, 0u);
     return SLIME_CHILD_OK;
 }
 #endif

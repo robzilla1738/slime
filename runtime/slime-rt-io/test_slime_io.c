@@ -184,6 +184,10 @@ int main(void) {
     size_t tgot = 0;
     assert(os.vt->reactor_poll(os.ctx, 500, tevs, 4, &tgot) == SLIME_IO_OK);
     assert(tgot >= 1 && (tevs[0].events & SLIME_EV_TIMER) && tevs[0].user_tag == otid);
+    assert(os.vt->clock_timer_add(os.ctx, UINT64_MAX) != 0);
+    uint64_t t0 = os.vt->clock_now_ns(os.ctx);
+    assert(os.vt->reactor_poll(os.ctx, 40, tevs, 4, &tgot) == SLIME_IO_OK);
+    assert(tgot == 0 && (os.vt->clock_now_ns(os.ctx) - t0) >= 20000000ULL);
     (void)os.vt->fs_remove(os.ctx, "/tmp/slime_rt_io_test_dir/in.txt");
     (void)os.vt->fs_remove(os.ctx, "/tmp/slime_rt_io_test_dir/out.txt");
     (void)os.vt->fs_remove(os.ctx, dir);

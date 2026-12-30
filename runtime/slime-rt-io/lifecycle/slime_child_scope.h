@@ -57,6 +57,9 @@ uint32_t slime_child_scope_kill(
     uint64_t child_id,
     uint64_t grace_ms);
 
+/* Initiate termination of all live children in parallel (grace_ms = 0 for immediate SIGKILL). */
+void slime_child_scope_cancel_all(slime_child_scope_t *scope, uint64_t grace_ms);
+
 /* Terminate all remaining children (graceful within grace_ms, then forced)
  * and destroy the scope. Safe to pass NULL. */
 void slime_child_scope_destroy(slime_child_scope_t *scope, uint64_t grace_ms);

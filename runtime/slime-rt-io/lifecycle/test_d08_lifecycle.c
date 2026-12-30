@@ -35,6 +35,9 @@
 #include <windows.h>
 static void sleep_ms(int ms) { Sleep((DWORD)ms); }
 #else
+#include <dirent.h>
+#include <poll.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -309,6 +312,68 @@ static void test_posix_signals_and_wake_latency(void) {
     assert(WIFEXITED(st) && WEXITSTATUS(st) == 129);
     puts("PASS test_posix_signals_and_wake_latency");
 }
+
+static int count_open_fds(void) {
+#if defined(__linux__)
+    DIR *d = opendir("/proc/self/fd");
+#else
+    DIR *d = opendir("/dev/fd");
+#endif
+    assert(d != NULL);
+    int n = 0;
+    while (readdir(d) != NULL) n++;
+    closedir(d);
+    return n;
+}
+
+static void *install_thread_fn(void *arg) {
+    (void)arg;
+    assert(slime_lifecycle_install(0u) == 0);
+    return NULL;
+}
+
+static void test_concurrent_install_no_fd_leak(void) {
+    slime_lifecycle_reset();
+    int before = count_open_fds();
+    for (int round = 0; round < 15; round++) {
+        pthread_t ts[4];
+        for (int i = 0; i < 4; i++) assert(pthread_create(&ts[i], NULL, install_thread_fn, NULL) == 0);
+        for (int i = 0; i < 4; i++) assert(pthread_join(ts[i], NULL) == 0);
+        slime_lifecycle_reset();
+    }
+    int after = count_open_fds();
+    assert(after == before);
+    puts("PASS T12_concurrent_install_no_fd_leak");
+}
+
+static void *wait_sig_thread_fn(void *arg) {
+    uint32_t *out = (uint32_t *)arg;
+    *out = slime_lifecycle_wait_signal(2000u);
+    return NULL;
+}
+
+static void test_drain_wake_preserves_unconsumed_reload(void) {
+    slime_lifecycle_reset();
+    assert(slime_lifecycle_install(0u) == 0);
+    uint32_t s1 = SLIME_SIG_NONE;
+    pthread_t waiter;
+    assert(pthread_create(&waiter, NULL, wait_sig_thread_fn, &s1) == 0);
+    sleep_ms(15);
+    slime_lifecycle_notify(SLIME_SIG_RELOAD);
+    slime_lifecycle_notify(SLIME_SIG_INTERRUPT);
+    assert(pthread_join(waiter, NULL) == 0);
+    assert(s1 == SLIME_SIG_INTERRUPT);
+    int wfd = slime_lifecycle_wake_fd();
+    assert(wfd >= 0);
+    struct pollfd pfd;
+    pfd.fd = wfd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    assert(poll(&pfd, 1u, 0) == 1 && (pfd.revents & POLLIN) != 0);
+    assert(slime_lifecycle_wait_signal(200u) == SLIME_SIG_RELOAD);
+    slime_lifecycle_reset();
+    puts("PASS T11b_drain_wake_preserves_unconsumed_reload");
+}
 #endif
 
 int main(void) {
@@ -318,6 +383,8 @@ int main(void) {
     test_shutdown_timeout_exits_124();
 #if !defined(_WIN32)
     test_posix_signals_and_wake_latency();
+    test_concurrent_install_no_fd_leak();
+    test_drain_wake_preserves_unconsumed_reload();
 #endif
     puts("PASS d08_lifecycle_all");
     return 0;

@@ -46,7 +46,16 @@ static _Atomic uint64_t s_final_completed = 0u;
 static _Atomic uint64_t s_final_cancelled = 0u;
 static _Atomic uint32_t s_win_close_budget_ms = 3500u;
 static atomic_flag s_record_hook_lock = ATOMIC_FLAG_INIT;
+static atomic_flag s_install_lock = ATOMIC_FLAG_INIT;
 static slime_lifecycle_record_fn s_record_hook = NULL;
+
+static void install_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&s_install_lock, memory_order_acquire)) {}
+}
+
+static void install_unlock(void) {
+    atomic_flag_clear_explicit(&s_install_lock, memory_order_release);
+}
 
 static void hook_lock(void) {
     while (atomic_flag_test_and_set_explicit(&s_record_hook_lock, memory_order_acquire)) {}
@@ -240,11 +249,16 @@ static int open_wake_channel(void) {
 }
 
 int slime_lifecycle_install(uint32_t opts) {
+    install_lock();
     atomic_store_explicit(&s_opts, opts, memory_order_release);
-    if (open_wake_channel() != 0) return -1;
+    if (open_wake_channel() != 0) {
+        install_unlock();
+        return -1;
+    }
     uint32_t expected = 0u;
     if (!atomic_compare_exchange_strong_explicit(
             &s_installed, &expected, 1u, memory_order_acq_rel, memory_order_acquire)) {
+        install_unlock();
         return 0;
     }
 #if defined(_WIN32)
@@ -261,18 +275,32 @@ int slime_lifecycle_install(uint32_t opts) {
     sigaddset(&sa.sa_mask, SIGTERM);
     sigaddset(&sa.sa_mask, SIGHUP);
     sa.sa_flags = 0;
-    if (sigaction(SIGINT, &sa, &s_prev_int) != 0 ||
-        sigaction(SIGTERM, &sa, &s_prev_term) != 0 ||
-        sigaction(SIGHUP, &sa, &s_prev_hup) != 0) {
+    if (sigaction(SIGINT, &sa, &s_prev_int) != 0) {
         atomic_store_explicit(&s_installed, 0u, memory_order_release);
+        install_unlock();
+        return -1;
+    }
+    if (sigaction(SIGTERM, &sa, &s_prev_term) != 0) {
+        (void)sigaction(SIGINT, &s_prev_int, NULL);
+        atomic_store_explicit(&s_installed, 0u, memory_order_release);
+        install_unlock();
+        return -1;
+    }
+    if (sigaction(SIGHUP, &sa, &s_prev_hup) != 0) {
+        (void)sigaction(SIGTERM, &s_prev_term, NULL);
+        (void)sigaction(SIGINT, &s_prev_int, NULL);
+        atomic_store_explicit(&s_installed, 0u, memory_order_release);
+        install_unlock();
         return -1;
     }
     s_have_prev = 1;
 #endif
+    install_unlock();
     return 0;
 }
 
 void slime_lifecycle_reset(void) {
+    install_lock();
 #if defined(_WIN32)
     if (atomic_load_explicit(&s_installed, memory_order_acquire)) {
         (void)SetConsoleCtrlHandler(on_console_ctrl, FALSE);
@@ -313,6 +341,7 @@ void slime_lifecycle_reset(void) {
     atomic_store_explicit(&s_drain_start_ns, 0u, memory_order_release);
     atomic_store_explicit(&s_final_completed, 0u, memory_order_release);
     atomic_store_explicit(&s_final_cancelled, 0u, memory_order_release);
+    install_unlock();
 }
 
 void slime_lifecycle_set_console_close_budget_ms(uint32_t ms) {
@@ -390,6 +419,7 @@ uint32_t slime_lifecycle_wait_signal(uint64_t timeout_ms) {
         sig = slime_lifecycle_poll_signal();
         if (sig != SLIME_SIG_NONE) {
             slime_lifecycle_drain_wake();
+            if (slime_lifecycle_has_wake_signal()) wake_signal_waiters();
             return sig;
         }
         uint64_t now = slime_lifecycle_now_ns();
@@ -402,7 +432,7 @@ uint32_t slime_lifecycle_wait_signal(uint64_t timeout_ms) {
         } else {
             DWORD wait_ms = (rem_ms > 50u) ? 50u : (DWORD)rem_ms;
             DWORD wr = WaitForSingleObject(ev, wait_ms);
-            if (wr == WAIT_OBJECT_0) (void)ResetEvent(ev);
+            if (wr == WAIT_OBJECT_0 && !slime_lifecycle_has_wake_signal()) (void)ResetEvent(ev);
         }
 #else
         int rd = atomic_load_explicit(&s_wake_rd, memory_order_acquire);
@@ -415,7 +445,7 @@ uint32_t slime_lifecycle_wait_signal(uint64_t timeout_ms) {
             pfd.revents = 0;
             int wait_ms = (rem_ms > 5000u) ? 5000 : (int)rem_ms;
             int pr = poll(&pfd, 1u, wait_ms);
-            if (pr > 0) slime_lifecycle_drain_wake();
+            if (pr > 0 && !slime_lifecycle_has_wake_signal()) slime_lifecycle_drain_wake();
             else if (pr < 0 && errno != EINTR) return SLIME_SIG_NONE;
         }
 #endif

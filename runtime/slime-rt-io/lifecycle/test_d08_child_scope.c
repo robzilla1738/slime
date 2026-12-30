@@ -30,6 +30,8 @@
 #include <windows.h>
 static void sleep_ms(int ms) { Sleep((DWORD)ms); }
 #else
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -245,6 +247,176 @@ int main(int argc, char **argv) {
     assert(wait_pid_dead(gc3_pid, 2000));
     unlink(pidfile3);
     puts("PASS test_sigterm_ignoring_tree_killed_after_grace");
+
+    /* 6. T1: Grandchild must die when direct child exits 0. */
+    {
+        char pf[] = "/tmp/d08_t1_XXXXXX";
+        pfd = mkstemp(pf);
+        assert(pfd >= 0);
+        close(pfd);
+        unlink(pf);
+        slime_child_scope_t *s = NULL;
+        assert(slime_child_scope_create(&s) == SLIME_CHILD_OK);
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "sleep 30 & echo $! > '%s'; exit 0", pf);
+        char *av[] = { (char *)"/bin/sh", (char *)"-c", cmd, NULL };
+        uint64_t id = 0u;
+        assert(slime_child_scope_spawn(s, av, NULL, -1, -1, -1, &id) == SLIME_CHILD_OK);
+        pid_t gc = wait_for_pid_file(pf, 3000);
+        assert(gc > 0);
+        int32_t ec = -1;
+        assert(slime_child_scope_wait(s, id, 3000u, &ec) == SLIME_CHILD_OK && ec == 0);
+        assert(wait_pid_dead(gc, 2000));
+        slime_child_scope_destroy(s, 0u);
+        unlink(pf);
+        puts("PASS T1_grandchild_after_child_exit");
+    }
+
+    /* 7. T2: SIGTERM-ignoring grandchild dies when child exits on SIGTERM. */
+    {
+        char pf[] = "/tmp/d08_t2_XXXXXX";
+        pfd = mkstemp(pf);
+        assert(pfd >= 0);
+        close(pfd);
+        unlink(pf);
+        slime_child_scope_t *s = NULL;
+        assert(slime_child_scope_create(&s) == SLIME_CHILD_OK);
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "trap 'exit 0' TERM; (trap '' TERM; sleep 30) & echo $! > '%s'; wait", pf);
+        char *av[] = { (char *)"/bin/sh", (char *)"-c", cmd, NULL };
+        uint64_t id = 0u;
+        assert(slime_child_scope_spawn(s, av, NULL, -1, -1, -1, &id) == SLIME_CHILD_OK);
+        pid_t gc = wait_for_pid_file(pf, 3000);
+        assert(gc > 0);
+        assert(slime_child_scope_kill(s, id, 400u) == SLIME_CHILD_OK);
+        assert(wait_pid_dead(gc, 2000));
+        slime_child_scope_destroy(s, 0u);
+        unlink(pf);
+        puts("PASS T2_term_ignoring_grandchild_child_exits_on_term");
+    }
+
+    /* 8. T3: Cross-scope destroy(scope_a, 0) must not deadlock while scope_b holds a child. */
+    {
+        slime_child_scope_t *sa = NULL, *sb = NULL;
+        assert(slime_child_scope_create(&sa) == SLIME_CHILD_OK);
+        assert(slime_child_scope_create(&sb) == SLIME_CHILD_OK);
+        char *slp[] = { (char *)"/bin/sh", (char *)"-c", (char *)"sleep 30", NULL };
+        uint64_t ia = 0u, ib = 0u;
+        assert(slime_child_scope_spawn(sa, slp, NULL, -1, -1, -1, &ia) == SLIME_CHILD_OK);
+        assert(slime_child_scope_spawn(sb, slp, NULL, -1, -1, -1, &ib) == SLIME_CHILD_OK);
+        pid_t pa = (pid_t)slime_child_scope_pid(sa, ia);
+        pid_t pb = (pid_t)slime_child_scope_pid(sb, ib);
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        slime_child_scope_destroy(sa, 0u);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        long dt_ms = (long)((t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L);
+        assert(dt_ms < 1500L);
+        assert(wait_pid_dead(pa, 2000));
+        assert(pid_alive(pb));
+        slime_child_scope_destroy(sb, 0u);
+        assert(wait_pid_dead(pb, 2000));
+        puts("PASS T3_cross_scope_deadlock_grace_zero");
+    }
+
+    /* 9. T4: Same-scope kill(c1, 0) must not deadlock while c2 is alive. */
+    {
+        slime_child_scope_t *s = NULL;
+        assert(slime_child_scope_create(&s) == SLIME_CHILD_OK);
+        char *slp[] = { (char *)"/bin/sh", (char *)"-c", (char *)"sleep 30", NULL };
+        uint64_t c1 = 0u, c2 = 0u;
+        assert(slime_child_scope_spawn(s, slp, NULL, -1, -1, -1, &c1) == SLIME_CHILD_OK);
+        assert(slime_child_scope_spawn(s, slp, NULL, -1, -1, -1, &c2) == SLIME_CHILD_OK);
+        pid_t p1 = (pid_t)slime_child_scope_pid(s, c1);
+        pid_t p2 = (pid_t)slime_child_scope_pid(s, c2);
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        assert(slime_child_scope_kill(s, c1, 0u) == SLIME_CHILD_OK);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        long dt_ms = (long)((t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L);
+        assert(dt_ms < 1500L);
+        assert(wait_pid_dead(p1, 2000));
+        assert(pid_alive(p2));
+        slime_child_scope_destroy(s, 0u);
+        assert(wait_pid_dead(p2, 2000));
+        puts("PASS T4_same_scope_kill_older_grace_zero");
+    }
+
+    /* 10. T5: kill() on unreaped exited child must not kill parent with SIGPIPE. */
+    {
+        void (*prev_pipe)(int) = signal(SIGPIPE, SIG_DFL);
+        slime_child_scope_t *s = NULL;
+        assert(slime_child_scope_create(&s) == SLIME_CHILD_OK);
+        char *tr[] = { (char *)"/bin/true", NULL };
+        uint64_t id = 0u;
+        assert(slime_child_scope_spawn(s, tr, NULL, -1, -1, -1, &id) == SLIME_CHILD_OK);
+        sleep_ms(200);
+        assert(slime_child_scope_kill(s, id, 100u) == SLIME_CHILD_OK);
+        slime_child_scope_destroy(s, 0u);
+        signal(SIGPIPE, prev_pipe);
+        puts("PASS T5_kill_exited_child_sigpipe");
+    }
+
+    /* 11. T8: destroy() shares one grace_ms deadline across all live children. */
+    {
+        slime_child_scope_t *s = NULL;
+        assert(slime_child_scope_create(&s) == SLIME_CHILD_OK);
+        char *ign[] = { (char *)"/bin/sh", (char *)"-c", (char *)"trap '' TERM; sleep 30", NULL };
+        pid_t pids[4];
+        for (int i = 0; i < 4; i++) {
+            uint64_t id = 0u;
+            assert(slime_child_scope_spawn(s, ign, NULL, -1, -1, -1, &id) == SLIME_CHILD_OK);
+            pids[i] = (pid_t)slime_child_scope_pid(s, id);
+            assert(pids[i] > 0);
+        }
+        sleep_ms(50);
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        slime_child_scope_destroy(s, 200u);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        long dt_ms = (long)((t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L);
+        assert(dt_ms < 550L);
+        for (int i = 0; i < 4; i++) assert(wait_pid_dead(pids[i], 2000));
+        puts("PASS T8_parallel_destroy_grace");
+    }
+
+    /* 12. T17: Swapped stdio fds (in_fd=1, out_fd=0) must not clobber each other. */
+    {
+        int pin[2], pout[2];
+        assert(pipe(pin) == 0 && pipe(pout) == 0);
+        const char *msg = "swap-ok\n";
+        assert(write(pin[1], msg, strlen(msg)) == (ssize_t)strlen(msg));
+        close(pin[1]);
+        pid_t helper = fork();
+        assert(helper >= 0);
+        if (helper == 0) {
+            close(pout[0]);
+            assert(dup2(pin[0], 1) == 1);
+            assert(dup2(pout[1], 0) == 0);
+            close(pin[0]);
+            close(pout[1]);
+            slime_child_scope_t *s = NULL;
+            assert(slime_child_scope_create(&s) == SLIME_CHILD_OK);
+            char *cat_av[] = { (char *)"/bin/cat", NULL };
+            uint64_t id = 0u;
+            assert(slime_child_scope_spawn(s, cat_av, NULL, 1, 0, -1, &id) == SLIME_CHILD_OK);
+            int32_t ec = -1;
+            assert(slime_child_scope_wait(s, id, 3000u, &ec) == SLIME_CHILD_OK);
+            slime_child_scope_destroy(s, 0u);
+            _exit(ec == 0 ? 0 : 1);
+        }
+        close(pin[0]);
+        close(pout[1]);
+        char buf[32] = { 0 };
+        ssize_t n = read(pout[0], buf, sizeof(buf) - 1u);
+        close(pout[0]);
+        int hst = 0;
+        assert(waitpid(helper, &hst, 0) == helper);
+        assert(WIFEXITED(hst) && WEXITSTATUS(hst) == 0);
+        assert(n == (ssize_t)strlen(msg) && strcmp(buf, msg) == 0);
+        puts("PASS T17_dup2_swap_in_out");
+    }
+
     puts("PASS d08_child_scope_all");
     return 0;
 #endif

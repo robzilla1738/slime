@@ -1,0 +1,1421 @@
+//! Rust expression, statement, and pattern emitter targeting Slime Edition 0.5 syntax.
+
+use crate::emit::Emitter;
+use crate::keywords::escape_ident;
+use crate::macros::{escape_slime_plain_string, eval_concat_args, parse_format_macro_args, render_slime_format_string};
+use crate::safety::analyze_unsafe_block;
+use crate::types::{translate_expr_path, translate_path_args, translate_type};
+use quote::ToTokens;
+use syn::{
+    BinOp, Block, Expr, ExprIf, ExprMatch, Lit, Member, Pat, RangeLimits, Stmt, UnOp,
+};
+
+/// Renders a simple constant/index expression without full comment/diagnostic state.
+pub fn render_simple_expr(expr: &Expr, self_ty_name: Option<&str>) -> String {
+    let mut em = Emitter::new("", false);
+    em.self_ty_name = self_ty_name.map(str::to_owned);
+    em.render_expr(expr)
+}
+
+impl Emitter {
+    /// Renders a block `{ ... }` using `self.indent` as the outer indentation level.
+    pub fn emit_block(&mut self, block: &Block) {
+        self.emit_block_with_prelude(block, &[]);
+    }
+
+    /// Renders a block `{ ... }`, shadowing any by-value Rust `mut` parameters locally.
+    pub fn emit_block_with_prelude(&mut self, block: &Block, by_val_mut: &[String]) {
+        self.push_type_scope();
+        self.out.push_str("{\n");
+        self.indent += 1;
+        for name in by_val_mut {
+            self.write_indent();
+            self.out.push_str(&format!("let mut {name} = {name}\n"));
+        }
+        let len = block.stmts.len();
+        for (i, stmt) in block.stmts.iter().enumerate() {
+            let line = stmt_start_line(stmt);
+            self.flush_comments_before(line, true);
+            self.emit_stmt(stmt, i + 1 == len);
+        }
+        let end_line = block.brace_token.span.close().start().line;
+        self.flush_comments_before(end_line, true);
+        self.indent = self.indent.saturating_sub(1);
+        self.write_indent();
+        self.out.push('}');
+        self.pop_type_scope();
+    }
+
+    /// Renders a single statement inside a block.
+    pub fn emit_stmt(&mut self, stmt: &Stmt, is_last: bool) {
+        match stmt {
+            Stmt::Local(local) => {
+                let line = local.let_token.span.start().line;
+                let pat = self.render_pat(&local.pat);
+                let (lhs, ty_ann) = match &local.pat {
+                    Pat::Type(pt) => {
+                        let p = self.render_pat(&pt.pat);
+                        let t = translate_type(&pt.ty, self.self_ty_name.as_deref());
+                        if let Some((code, msg)) = t.note {
+                            self.flag(code, line, msg);
+                        }
+                        if let Pat::Ident(pi) = pt.pat.as_ref() {
+                            self.bind_local_type(escape_ident(&pi.ident.to_string()), t.text.clone());
+                        }
+                        (p, Some(t.text))
+                    }
+                    Pat::Ident(pi) => {
+                        if let Some(init) = &local.init {
+                            if let Some(inferred) = self.infer_simple_expr_type(&init.expr) {
+                                self.bind_local_type(escape_ident(&pi.ident.to_string()), inferred);
+                            }
+                        }
+                        (pat, None)
+                    }
+                    _ => (pat, None),
+                };
+                let mut line_buf = String::new();
+                line_buf.push_str("let ");
+                line_buf.push_str(&lhs);
+                if let Some(ty) = ty_ann {
+                    line_buf.push_str(": ");
+                    line_buf.push_str(&ty);
+                }
+                if let Some(init) = &local.init {
+                    line_buf.push_str(" = ");
+                    let val = self.render_expr(&init.expr);
+                    line_buf.push_str(&val);
+                    if let Some((_, diverge)) = &init.diverge {
+                        line_buf.push_str(" else ");
+                        if let Expr::Block(eb) = diverge.as_ref() {
+                            line_buf.push_str(&self.render_block_isolated(&eb.block));
+                        } else {
+                            let saved_pending = std::mem::take(&mut self.pending_obligations);
+                            let d = self.render_expr(diverge);
+                            let leaked = std::mem::take(&mut self.pending_obligations);
+                            self.pending_obligations = saved_pending;
+                            self.pending_obligations.extend(leaked);
+                            line_buf.push_str("{ ");
+                            line_buf.push_str(&d);
+                            line_buf.push_str(" }");
+                        }
+                    }
+                } else {
+                    self.flag("M_UNINIT_LET", line, "uninitialized `let` binding needs an explicit initializer in Slime");
+                    line_buf.push_str(" = /* uninitialized */ ()");
+                }
+                let ob_prefix = self.drain_pending_obligations();
+                if !ob_prefix.is_empty() {
+                    self.out.push_str(&ob_prefix);
+                }
+                self.write_indent();
+                self.out.push_str(&line_buf);
+                self.flush_trailing_comment(line);
+                self.out.push('\n');
+            }
+            Stmt::Expr(expr, semi) => {
+                let line = expr_start_line(expr);
+                if let Expr::Unsafe(eu) = expr {
+                    let owner = self.current_fn.clone().unwrap_or_else(|| "block".to_owned());
+                    let obs = analyze_unsafe_block(&eu.block, &owner, &mut self.obligation_counter);
+                    self.emit_obligations(obs);
+                    self.flag("M_UNSAFE", line, "unsafe block converted to trusted obligation comments");
+                    self.write_indent();
+                    self.emit_block(&eu.block);
+                    self.flush_trailing_comment(line);
+                    self.out.push('\n');
+                    return;
+                }
+                let rendered = self.render_expr(expr);
+                let ob_prefix = self.drain_pending_obligations();
+                if !ob_prefix.is_empty() {
+                    self.out.push_str(&ob_prefix);
+                }
+                self.write_indent();
+                self.out.push_str(&rendered);
+                if is_last && semi.is_some() && !is_void_like_stmt(expr) {
+                    self.out.push(';');
+                }
+                self.flush_trailing_comment(line);
+                self.out.push('\n');
+            }
+            Stmt::Item(item) => {
+                self.emit_item(item);
+            }
+            Stmt::Macro(sm) => {
+                let line = sm.mac.bang_token.span.start().line;
+                self.write_indent();
+                let rendered = self.render_macro(&sm.mac, line);
+                self.out.push_str(&rendered);
+                self.flush_trailing_comment(line);
+                self.out.push('\n');
+            }
+        }
+    }
+
+    fn infer_simple_expr_type(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Lit(el) => match &el.lit {
+                Lit::Bool(_) => Some("bool".to_owned()),
+                Lit::Char(_) => Some("char".to_owned()),
+                Lit::Str(_) => Some("str".to_owned()),
+                Lit::Byte(_) => Some("u8".to_owned()),
+                Lit::Int(li) => {
+                    let suf = li.suffix();
+                    if suf.is_empty() {
+                        Some("int".to_owned())
+                    } else {
+                        Some(suf.to_owned())
+                    }
+                }
+                Lit::Float(lf) => {
+                    let suf = lf.suffix();
+                    if suf.is_empty() {
+                        Some("f64".to_owned())
+                    } else {
+                        Some(suf.to_owned())
+                    }
+                }
+                _ => None,
+            },
+            Expr::Path(ep) => {
+                if ep.qself.is_none() && ep.path.segments.len() == 1 {
+                    let name = escape_ident(&ep.path.segments[0].ident.to_string());
+                    return self.lookup_local_type(&name).map(str::to_owned);
+                }
+                None
+            }
+            Expr::Reference(er) => self.infer_simple_expr_type(&er.expr),
+            Expr::Paren(ep) => self.infer_simple_expr_type(&ep.expr),
+            Expr::Group(eg) => self.infer_simple_expr_type(&eg.expr),
+            Expr::Cast(ec) => Some(translate_type(&ec.ty, self.self_ty_name.as_deref()).text),
+            Expr::Unary(eu) => match eu.op {
+                UnOp::Not(_) => match self.classify_not_operand(&eu.expr) {
+                    NotKind::Bool => Some("bool".to_owned()),
+                    NotKind::Int => self.infer_simple_expr_type(&eu.expr),
+                    NotKind::Unknown => None,
+                },
+                UnOp::Neg(_) => self.infer_simple_expr_type(&eu.expr),
+                _ => None,
+            },
+            Expr::Binary(eb) => match eb.op {
+                BinOp::Eq(_)
+                | BinOp::Ne(_)
+                | BinOp::Lt(_)
+                | BinOp::Le(_)
+                | BinOp::Gt(_)
+                | BinOp::Ge(_)
+                | BinOp::And(_)
+                | BinOp::Or(_) => Some("bool".to_owned()),
+                BinOp::BitAnd(_) | BinOp::BitOr(_) | BinOp::BitXor(_) => {
+                    let lt = self.infer_simple_expr_type(&eb.left);
+                    let rt = self.infer_simple_expr_type(&eb.right);
+                    if lt.as_deref() == Some("bool") || rt.as_deref() == Some("bool") {
+                        Some("bool".to_owned())
+                    } else {
+                        unify_int_type(lt, rt)
+                    }
+                }
+                BinOp::Shl(_) | BinOp::Shr(_) => {
+                    self.infer_simple_expr_type(&eb.left).filter(|t| is_int_ty_name(t))
+                }
+                _ => {
+                    let lt = self.infer_simple_expr_type(&eb.left);
+                    let rt = self.infer_simple_expr_type(&eb.right);
+                    unify_int_type(lt.clone(), rt.clone())
+                        .or_else(|| if lt == rt { lt } else { None })
+                }
+            },
+            Expr::MethodCall(mc) => {
+                let m = mc.method.to_string();
+                if matches!(m.as_str(), "is_empty" | "is_some" | "is_none" | "is_ok" | "is_err" | "starts_with" | "ends_with" | "contains" | "contains_key" | "is_ascii" | "is_ascii_digit" | "is_whitespace") {
+                    Some("bool".to_owned())
+                } else if m == "to_string" {
+                    Some("String".to_owned())
+                } else if m == "as_str" {
+                    Some("str".to_owned())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn infer_range_elem_type(&self, expr: &Expr) -> Option<String> {
+        let Expr::Range(er) = expr else {
+            return None;
+        };
+        let st = er.start.as_deref().and_then(|e| self.infer_simple_expr_type(e));
+        let en = er.end.as_deref().and_then(|e| self.infer_simple_expr_type(e));
+        match (st, en) {
+            (Some(a), Some(b)) => unify_int_type(Some(a), Some(b)),
+            (Some(a), None) if is_int_ty_name(&a) => Some(a),
+            (None, Some(b)) if is_int_ty_name(&b) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn classify_not_operand(&self, expr: &Expr) -> NotKind {
+        match self.infer_simple_expr_type(expr).as_deref() {
+            Some("bool") => NotKind::Bool,
+            Some(t) if is_int_ty_name(t) => NotKind::Int,
+            _ => NotKind::Unknown,
+        }
+    }
+
+    /// Renders a Rust expression into Slime syntax.
+    pub fn render_expr(&mut self, expr: &Expr) -> String {
+        match expr {
+            Expr::Lit(el) => self.render_lit(&el.lit),
+            Expr::Path(ep) => {
+                let line = ep.path.segments.first().map_or(0, |s| s.ident.span().start().line);
+                if ep.qself.is_some() {
+                    let qself = ep.qself.as_ref();
+                    let ty = qself
+                        .map(|q| translate_type(&q.ty, self.self_ty_name.as_deref()).text)
+                        .unwrap_or_default();
+                    let bare_ty = crate::types::strip_generic_args(&ty);
+                    let skip = qself.map_or(0, |q| q.position);
+                    let rest: Vec<String> = ep
+                        .path
+                        .segments
+                        .iter()
+                        .skip(skip)
+                        .map(|s| crate::keywords::escape_path_seg(&s.ident.to_string()))
+                        .collect();
+                    self.flag("M_QUALIFIED_PATH", line, "qualified associated path may need manual import");
+                    return format!("{bare_ty}.{}", rest.join("."));
+                }
+                let (rendered, note) = translate_expr_path(&ep.path, self.self_ty_name.as_deref());
+                if let Some((code, msg)) = note {
+                    self.flag(code, line, msg);
+                }
+                rendered
+            }
+            Expr::Binary(eb) => {
+                let lhs = self.render_expr(&eb.left);
+                let rhs = self.render_expr(&eb.right);
+                let op = match eb.op {
+                    BinOp::Add(_) => "+",
+                    BinOp::Sub(_) => "-",
+                    BinOp::Mul(_) => "*",
+                    BinOp::Div(_) => "/",
+                    BinOp::Rem(_) => "%",
+                    BinOp::And(_) => "&&",
+                    BinOp::Or(_) => "||",
+                    BinOp::BitXor(_) => "^",
+                    BinOp::BitAnd(_) => "&",
+                    BinOp::BitOr(_) => "|",
+                    BinOp::Shl(_) => "<<",
+                    BinOp::Shr(_) => ">>",
+                    BinOp::Eq(_) => "==",
+                    BinOp::Lt(_) => "<",
+                    BinOp::Le(_) => "<=",
+                    BinOp::Ne(_) => "!=",
+                    BinOp::Ge(_) => ">=",
+                    BinOp::Gt(_) => ">",
+                    BinOp::AddAssign(_) => "+=",
+                    BinOp::SubAssign(_) => "-=",
+                    BinOp::MulAssign(_) => "*=",
+                    BinOp::DivAssign(_) => "/=",
+                    BinOp::RemAssign(_) => "%=",
+                    BinOp::BitXorAssign(_) => "^=",
+                    BinOp::BitAndAssign(_) => "&=",
+                    BinOp::BitOrAssign(_) => "|=",
+                    BinOp::ShlAssign(_) => "<<=",
+                    BinOp::ShrAssign(_) => ">>=",
+                    _ => "?",
+                };
+                format!("{lhs} {op} {rhs}")
+            }
+            Expr::Unary(eu) => {
+                let line = eu.op.to_token_stream().into_iter().next().map_or(0, |t| t.span().start().line);
+                match eu.op {
+                    UnOp::Not(_) => {
+                        let inner = self.render_expr(&eu.expr);
+                        match self.classify_not_operand(&eu.expr) {
+                            NotKind::Int => format!("~{inner}"),
+                            NotKind::Bool => format!("!{inner}"),
+                            NotKind::Unknown => {
+                                self.flag("M_AMBIGUOUS_NOT", line, "cannot prove `!` operand is bool vs int; verify `!` vs `~`");
+                                format!("!{inner}")
+                            }
+                        }
+                    }
+                    UnOp::Neg(_) => format!("-{}", self.render_expr(&eu.expr)),
+                    UnOp::Deref(_) => {
+                        // In Slime, Box<T> and borrowed views auto-deref on field/method access.
+                        let inner = self.render_expr(&eu.expr);
+                        if is_plain_ident_or_field(&eu.expr) {
+                            self.flag("M_DEREF", line, "explicit `*` dereference dropped; verify value/Box semantics");
+                            inner
+                        } else {
+                            self.flag("M_DEREF", line, "explicit `*` dereference dropped; verify pointer safety");
+                            inner
+                        }
+                    }
+                    _ => self.render_expr(&eu.expr),
+                }
+            }
+            Expr::Reference(er) => self.render_expr(&er.expr),
+            Expr::Paren(ep) => format!("({})", self.render_expr(&ep.expr)),
+            Expr::Group(eg) => self.render_expr(&eg.expr),
+            Expr::Tuple(et) => {
+                let items: Vec<String> = et.elems.iter().map(|e| self.render_expr(e)).collect();
+                if items.is_empty() {
+                    "()".to_owned()
+                } else if items.len() == 1 {
+                    format!("({},)", items[0])
+                } else {
+                    format!("({})", items.join(", "))
+                }
+            }
+            Expr::Array(ea) => {
+                let items: Vec<String> = ea.elems.iter().map(|e| self.render_expr(e)).collect();
+                format!("[{}]", items.join(", "))
+            }
+            Expr::Repeat(er) => {
+                let val = self.render_expr(&er.expr);
+                let len = self.render_expr(&er.len);
+                format!("[{val}; {len}]")
+            }
+            Expr::Index(ei) => {
+                let base = self.render_expr(&ei.expr);
+                let idx = self.render_expr(&ei.index);
+                format!("{base}[{idx}]")
+            }
+            Expr::Field(ef) => {
+                let base = self.render_expr(&ef.base);
+                let member = match &ef.member {
+                    Member::Named(id) => escape_ident(&id.to_string()),
+                    Member::Unnamed(idx) => {
+                        if matches!(ef.base.as_ref(), Expr::Field(inner) if matches!(inner.member, Member::Unnamed(_))) {
+                            return format!("({base}).{}", idx.index);
+                        }
+                        idx.index.to_string()
+                    }
+                };
+                format!("{base}.{member}")
+            }
+            Expr::Cast(ec) => self.render_cast(&ec.expr, &ec.ty, ec.as_token.span.start().line),
+            Expr::Assign(ea) => {
+                let lhs = self.render_expr(&ea.left);
+                let rhs = self.render_expr(&ea.right);
+                format!("{lhs} = {rhs}")
+            }
+            Expr::Call(ec) => self.render_call(ec),
+            Expr::MethodCall(emc) => self.render_method_call(emc),
+            Expr::Struct(es) => {
+                let line = es.brace_token.span.open().start().line;
+                let (path, note) = translate_expr_path(&es.path, self.self_ty_name.as_deref());
+                if let Some((code, msg)) = note {
+                    self.flag(code, line, msg);
+                }
+                let mut fields: Vec<String> = es
+                    .fields
+                    .iter()
+                    .map(|fv| {
+                        let name = match &fv.member {
+                            Member::Named(id) => escape_ident(&id.to_string()),
+                            Member::Unnamed(idx) => format!("_{}", idx.index),
+                        };
+                        let val = self.render_expr(&fv.expr);
+                        if fv.colon_token.is_none() {
+                            name
+                        } else {
+                            format!("{name}: {val}")
+                        }
+                    })
+                    .collect();
+                if let Some(rest) = &es.rest {
+                    let rest_s = self.render_expr(rest);
+                    self.flag("M_STRUCT_UPDATE", line, "struct update syntax `..base` needs explicit field copies in Slime");
+                    fields.push(format!("/* ..{rest_s} */"));
+                }
+                if fields.is_empty() {
+                    format!("{path} {{}}")
+                } else {
+                    format!("{path} {{ {} }}", fields.join(", "))
+                }
+            }
+            Expr::Range(er) => {
+                let start = er.start.as_ref().map(|e| self.render_expr(e)).unwrap_or_default();
+                let end = er.end.as_ref().map(|e| self.render_expr(e)).unwrap_or_default();
+                let op = match er.limits {
+                    RangeLimits::HalfOpen(_) => "..",
+                    RangeLimits::Closed(_) => "..=",
+                };
+                format!("{start}{op}{end}")
+            }
+            Expr::Try(et) => format!("{}?", self.render_expr(&et.expr)),
+            Expr::Return(er) => match &er.expr {
+                Some(v) => format!("return {}", self.render_expr(v)),
+                None => "return".to_owned(),
+            },
+            Expr::Break(eb) => {
+                let label = eb
+                    .label
+                    .as_ref()
+                    .map(|l| format!(" '{}", l.ident))
+                    .unwrap_or_default();
+                let val = eb
+                    .expr
+                    .as_ref()
+                    .map(|e| format!(" {}", self.render_expr(e)))
+                    .unwrap_or_default();
+                format!("break{label}{val}")
+            }
+            Expr::Continue(ec) => {
+                let label = ec
+                    .label
+                    .as_ref()
+                    .map(|l| format!(" '{}", l.ident))
+                    .unwrap_or_default();
+                format!("continue{label}")
+            }
+            Expr::If(ei) => self.render_if_expr(ei),
+            Expr::Match(em) => self.render_match_expr(em),
+            Expr::Block(eb) => {
+                if let Some(label) = &eb.label {
+                    let line = label.name.apostrophe.start().line;
+                    self.flag("M_LABELED_BLOCK", line, format!("labeled block `'{} : {{ ... }}` is not supported directly in Slime", label.name.ident));
+                    let blk = self.render_block_isolated(&eb.block);
+                    return format!("'{}: {blk}", label.name.ident);
+                }
+                self.render_block_isolated(&eb.block)
+            }
+            Expr::Unsafe(eu) => {
+                let line = eu.unsafe_token.span.start().line;
+                let owner = self.current_fn.clone().unwrap_or_else(|| "expr".to_owned());
+                let obs = analyze_unsafe_block(&eu.block, &owner, &mut self.obligation_counter);
+                self.flag("M_UNSAFE", line, "unsafe expression converted to trusted obligation comments");
+                self.uses_trusted = true;
+                let blk = self.render_block_isolated(&eu.block);
+                self.pending_obligations.extend(obs);
+                blk
+            }
+            Expr::Loop(el) => {
+                let label = el
+                    .label
+                    .as_ref()
+                    .map(|l| format!("'{}: ", l.name.ident))
+                    .unwrap_or_default();
+                let blk = self.render_block_isolated(&el.body);
+                format!("{label}loop {blk}")
+            }
+            Expr::While(ew) => {
+                let label = ew
+                    .label
+                    .as_ref()
+                    .map(|l| format!("'{}: ", l.name.ident))
+                    .unwrap_or_default();
+                let cond = self.render_no_struct_cond(&ew.cond);
+                self.push_type_scope();
+                self.bind_let_cond_shadows(&ew.cond);
+                let blk = self.render_block_isolated(&ew.body);
+                self.pop_type_scope();
+                format!("{label}while {cond} {blk}")
+            }
+            Expr::ForLoop(ef) => {
+                let label = ef
+                    .label
+                    .as_ref()
+                    .map(|l| format!("'{}: ", l.name.ident))
+                    .unwrap_or_default();
+                let pat = self.render_pat(&ef.pat);
+                let iter = self.render_for_iter(&ef.expr);
+                self.push_type_scope();
+                if let (Pat::Ident(pi), Some(elem_ty)) = (ef.pat.as_ref(), self.infer_range_elem_type(&ef.expr)) {
+                    self.bind_local_type(escape_ident(&pi.ident.to_string()), elem_ty);
+                } else {
+                    self.bind_pat_shadow_types(&ef.pat);
+                }
+                let blk = self.render_block_isolated(&ef.body);
+                self.pop_type_scope();
+                format!("{label}for {pat} in {iter} {blk}")
+            }
+            Expr::Let(el) => {
+                let pat = self.render_pat(&el.pat);
+                let val = self.render_expr(&el.expr);
+                format!("let {pat} = {val}")
+            }
+            Expr::Closure(ec) => {
+                self.push_type_scope();
+                for p in &ec.inputs {
+                    self.bind_pat_shadow_types(p);
+                }
+                let params: Vec<String> = ec.inputs.iter().map(|p| self.render_closure_param(p)).collect();
+                let ret = match &ec.output {
+                    syn::ReturnType::Default => String::new(),
+                    syn::ReturnType::Type(_, ty) => format!(" -> {}", translate_type(ty, self.self_ty_name.as_deref()).text),
+                };
+                let saved_pending = std::mem::take(&mut self.pending_obligations);
+                let body = if matches!(ec.body.as_ref(), Expr::Assign(_)) || is_void_like_stmt(&ec.body) && !matches!(ec.body.as_ref(), Expr::Block(_) | Expr::Return(_) | Expr::Break(_) | Expr::Continue(_)) {
+                    format!("{{ {} }}", self.render_expr(&ec.body))
+                } else {
+                    self.render_expr(&ec.body)
+                };
+                let leaked = std::mem::take(&mut self.pending_obligations);
+                self.pending_obligations = saved_pending;
+                self.pending_obligations.extend(leaked);
+                self.pop_type_scope();
+                if params.is_empty() {
+                    format!("||{ret} {body}")
+                } else {
+                    format!("|{}|{ret} {body}", params.join(", "))
+                }
+            }
+            Expr::Macro(em) => self.render_macro(&em.mac, em.mac.bang_token.span.start().line),
+            Expr::Await(ea) => {
+                let line = ea.await_token.span.start().line;
+                self.flag("M_ASYNC", line, "Rust `.await` needs explicit Slime task/spawn lowering");
+                self.render_expr(&ea.base)
+            }
+            Expr::Async(ea) => {
+                let line = ea.async_token.span.start().line;
+                self.flag("M_ASYNC", line, "Rust `async` block needs explicit Slime task lowering");
+                self.render_block_isolated(&ea.block)
+            }
+            Expr::TryBlock(et) => {
+                let line = et.try_token.span.start().line;
+                self.flag("M_TRY_BLOCK", line, "nightly `try {}` block needs Result helper conversion");
+                self.render_block_isolated(&et.block)
+            }
+            Expr::Const(ec) => {
+                let blk = self.render_block_isolated(&ec.block);
+                format!("comptime {blk}")
+            }
+            other => {
+                let line = expr_start_line(other);
+                self.flag("M_UNSUPPORTED_EXPR", line, "unhandled Rust expression form");
+                other.to_token_stream().to_string()
+            }
+        }
+    }
+
+    fn render_block_isolated(&mut self, block: &Block) -> String {
+        let saved_pending = std::mem::take(&mut self.pending_obligations);
+        let saved_out = std::mem::take(&mut self.out);
+        self.emit_block(block);
+        let blk = std::mem::replace(&mut self.out, saved_out);
+        let leaked = std::mem::take(&mut self.pending_obligations);
+        self.pending_obligations = saved_pending;
+        self.pending_obligations.extend(leaked);
+        blk
+    }
+
+    fn bind_pat_shadow_types(&mut self, pat: &Pat) {
+        match pat {
+            Pat::Type(pt) => {
+                if let Pat::Ident(pi) = pt.pat.as_ref() {
+                    let ty = translate_type(&pt.ty, self.self_ty_name.as_deref()).text;
+                    self.bind_local_type(escape_ident(&pi.ident.to_string()), ty);
+                } else {
+                    self.bind_pat_shadow_types(&pt.pat);
+                }
+            }
+            Pat::Ident(pi) => {
+                let name = escape_ident(&pi.ident.to_string());
+                if name != "_" {
+                    self.bind_local_type(name, "unknown");
+                }
+                if let Some((_, sub)) = &pi.subpat {
+                    self.bind_pat_shadow_types(sub);
+                }
+            }
+            Pat::Tuple(pt) => {
+                for e in &pt.elems {
+                    self.bind_pat_shadow_types(e);
+                }
+            }
+            Pat::TupleStruct(pts) => {
+                for e in &pts.elems {
+                    self.bind_pat_shadow_types(e);
+                }
+            }
+            Pat::Struct(ps) => {
+                for f in &ps.fields {
+                    self.bind_pat_shadow_types(&f.pat);
+                }
+            }
+            Pat::Slice(ps) => {
+                for e in &ps.elems {
+                    self.bind_pat_shadow_types(e);
+                }
+            }
+            Pat::Or(po) => {
+                for c in &po.cases {
+                    self.bind_pat_shadow_types(c);
+                }
+            }
+            Pat::Reference(pr) => self.bind_pat_shadow_types(&pr.pat),
+            Pat::Paren(pp) => self.bind_pat_shadow_types(&pp.pat),
+            _ => {}
+        }
+    }
+
+    fn bind_let_cond_shadows(&mut self, cond: &Expr) {
+        match cond {
+            Expr::Let(el) => self.bind_pat_shadow_types(&el.pat),
+            Expr::Binary(eb) if matches!(eb.op, BinOp::And(_)) => {
+                self.bind_let_cond_shadows(&eb.left);
+                self.bind_let_cond_shadows(&eb.right);
+            }
+            Expr::Paren(ep) => self.bind_let_cond_shadows(&ep.expr),
+            Expr::Group(eg) => self.bind_let_cond_shadows(&eg.expr),
+            _ => {}
+        }
+    }
+
+    fn render_if_expr(&mut self, ei: &ExprIf) -> String {
+        let cond = self.render_no_struct_cond(&ei.cond);
+        self.push_type_scope();
+        self.bind_let_cond_shadows(&ei.cond);
+        let then_s = self.render_block_isolated(&ei.then_branch);
+        self.pop_type_scope();
+        let saved_pending = std::mem::take(&mut self.pending_obligations);
+        let else_s = match &ei.else_branch {
+            Some((_, eb)) => match eb.as_ref() {
+                Expr::If(next_if) => format!(" else {}", self.render_if_expr(next_if)),
+                Expr::Block(b) => format!(" else {}", self.render_block_isolated(&b.block)),
+                other => format!(" else {{ {} }}", self.render_expr(other)),
+            },
+            None => String::new(),
+        };
+        let leaked = std::mem::take(&mut self.pending_obligations);
+        self.pending_obligations = saved_pending;
+        self.pending_obligations.extend(leaked);
+        format!("if {cond} {then_s}{else_s}")
+    }
+
+    fn render_match_expr(&mut self, em: &ExprMatch) -> String {
+        let scrut = self.render_no_struct_cond(&em.expr);
+        let mut s = format!("match {scrut} {{\n");
+        self.indent += 1;
+        for arm in &em.arms {
+            let line = pat_start_line(&arm.pat);
+            let saved = std::mem::take(&mut self.out);
+            self.flush_comments_before(line, false);
+            let cmt = std::mem::replace(&mut self.out, saved);
+            s.push_str(&cmt);
+            s.push_str(&self.indent_str());
+            s.push_str(&self.render_pat(&arm.pat));
+            self.push_type_scope();
+            self.bind_pat_shadow_types(&arm.pat);
+            let saved_pending = std::mem::take(&mut self.pending_obligations);
+            if let Some((_, guard)) = &arm.guard {
+                s.push_str(" if ");
+                s.push_str(&self.render_expr(guard));
+            }
+            s.push_str(" => ");
+            s.push_str(&self.render_expr(&arm.body));
+            let leaked = std::mem::take(&mut self.pending_obligations);
+            self.pending_obligations = saved_pending;
+            self.pending_obligations.extend(leaked);
+            self.pop_type_scope();
+            s.push_str(",\n");
+        }
+        self.indent = self.indent.saturating_sub(1);
+        s.push_str(&self.indent_str());
+        s.push('}');
+        s
+    }
+
+    fn render_no_struct_cond(&mut self, expr: &Expr) -> String {
+        match expr {
+            Expr::Struct(_) => format!("({})", self.render_expr(expr)),
+            _ => self.render_expr(expr),
+        }
+    }
+
+    fn render_for_iter(&mut self, expr: &Expr) -> String {
+        match expr {
+            Expr::MethodCall(mc) if mc.args.is_empty() && matches!(mc.method.to_string().as_str(), "iter" | "into_iter" | "iter_mut") => {
+                self.render_expr(&mc.receiver)
+            }
+            _ => self.render_no_struct_cond(expr),
+        }
+    }
+
+    fn render_call_args(&mut self, raw_args: &syn::punctuated::Punctuated<Expr, syn::Token![,]>) -> Vec<String> {
+        raw_args
+            .iter()
+            .map(|arg| {
+                if let Expr::Reference(er) = arg {
+                    if er.mutability.is_some() {
+                        return format!("mut {}", self.render_expr(&er.expr));
+                    }
+                }
+                self.render_expr(arg)
+            })
+            .collect()
+    }
+
+    fn render_call(&mut self, ec: &syn::ExprCall) -> String {
+        let line = ec.paren_token.span.open().start().line;
+        let args = self.render_call_args(&ec.args);
+
+        if let Expr::Path(ep) = ec.func.as_ref() {
+            let segs: Vec<String> = ep.path.segments.iter().map(|s| s.ident.to_string()).collect();
+            let joined = segs.join("::");
+            // Map well-known Rust constructors onto Slime idioms.
+            match joined.as_str() {
+                "String::from" | "std::string::String::from" => {
+                    if let Some(arg) = args.first() {
+                        return format!("{arg}.to_string()");
+                    }
+                }
+                "String::new" | "std::string::String::new" => return "\"\".to_string()".to_owned(),
+                "Vec::new" | "std::vec::Vec::new" => return "Vec.new()".to_owned(),
+                "Vec::with_capacity" | "std::vec::Vec::with_capacity" => {
+                    return format!("Vec.with_capacity({})", args.join(", "));
+                }
+                "HashMap::new" | "BTreeMap::new" | "std::collections::HashMap::new" | "std::collections::BTreeMap::new" => {
+                    return "Map.new()".to_owned();
+                }
+                "HashSet::new" | "BTreeSet::new" | "std::collections::HashSet::new" | "std::collections::BTreeSet::new" => {
+                    return "Set.new()".to_owned();
+                }
+                "Box::new" | "std::boxed::Box::new" => {
+                    return format!("Box.new({})", args.join(", "));
+                }
+                "Some" | "Option::Some" | "std::option::Option::Some" | "core::option::Option::Some" => {
+                    return format!("Some({})", args.join(", "));
+                }
+                "Ok" | "Result::Ok" | "std::result::Result::Ok" | "core::result::Result::Ok" => {
+                    return format!("Ok({})", args.join(", "));
+                }
+                "Err" | "Result::Err" | "std::result::Result::Err" | "core::result::Result::Err" => {
+                    return format!("Err({})", args.join(", "));
+                }
+                "std::mem::drop" | "core::mem::drop" | "drop" => {
+                    return format!("let _ = {}", args.join(", "));
+                }
+                "std::mem::swap" | "core::mem::swap" => {
+                    return format!("swap({})", args.join(", "));
+                }
+                "std::cmp::min" | "core::cmp::min" => return format!("min({})", args.join(", ")),
+                "std::cmp::max" | "core::cmp::max" => return format!("max({})", args.join(", ")),
+                "i8::from" | "i16::from" | "i32::from" | "i64::from" | "i128::from" | "isize::from"
+                | "u8::from" | "u16::from" | "u32::from" | "u64::from" | "u128::from" | "usize::from"
+                | "f32::from" | "f64::from" => {
+                    if let (Some(ty), Some(arg)) = (joined.strip_suffix("::from"), args.first()) {
+                        let wrapped = if ec.args.first().is_some_and(needs_parens_for_postfix) {
+                            format!("({arg})")
+                        } else {
+                            arg.clone()
+                        };
+                        return format!("{wrapped}.to_{ty}()");
+                    }
+                }
+                "char::from_u32" | "std::char::from_u32" | "core::char::from_u32" => {
+                    self.flag("M_CHAR_API", line, "`char::from_u32` has no direct Slime stdlib equivalent yet");
+                }
+                _ => {}
+            }
+        }
+
+        let callee = self.render_expr(&ec.func);
+        format!("{callee}({})", args.join(", "))
+    }
+
+    fn render_method_call(&mut self, emc: &syn::ExprMethodCall) -> String {
+        let line = emc.method.span().start().line;
+        let method = emc.method.to_string();
+        let recv = self.render_expr(&emc.receiver);
+        let args = self.render_call_args(&emc.args);
+        let targs = match &emc.turbofish {
+            Some(tf) => {
+                let (rendered, note) = translate_path_args(
+                    &syn::PathArguments::AngleBracketed(tf.clone()),
+                    self.self_ty_name.as_deref(),
+                    false,
+                );
+                if let Some((code, msg)) = note {
+                    self.flag(code, line, msg);
+                }
+                rendered
+            }
+            None => String::new(),
+        };
+
+        // Direct idiomatic method rewrites for everyday Rust -> Slime (only when type-sound!).
+        if args.is_empty() && targs.is_empty() {
+            match method.as_str() {
+                "to_owned" => {
+                    let is_text = matches!(
+                        self.infer_simple_expr_type(&emc.receiver).as_deref(),
+                        Some("str" | "String")
+                    );
+                    if is_text {
+                        return format!("{recv}.to_string()");
+                    }
+                    self.flag("M_TO_OWNED", line, "`to_owned()` on non-str/unknown receiver needs manual Slime conversion");
+                }
+                "into_string" => return format!("{recv}.to_string()"),
+                "copied" | "cloned" => {
+                    self.flag("M_CLONED_COPIED", line, format!("`.{method}()` requires verifying iterator/Option ownership semantics"));
+                }
+                "into_boxed_str" => return format!("{recv}.to_string()"),
+                "deref" => return recv,
+                "as_mut" => return format!("{recv}.get_mut()"),
+                "as_ref" => return recv,
+                _ => {}
+            }
+        }
+        if args.len() == 1
+            && targs.is_empty()
+            && (method == "saturating_sub" || method == "saturating_add")
+        {
+            return format!("{recv}.{method}({})", args[0]);
+        }
+        let escaped_method = escape_ident(&method);
+        format!("{recv}.{escaped_method}{targs}({})", args.join(", "))
+    }
+
+    fn render_cast(&mut self, expr: &Expr, ty: &syn::Type, line: usize) -> String {
+        let inner = self.render_expr(expr);
+        let wrapped = if needs_parens_for_postfix(expr) {
+            format!("({inner})")
+        } else {
+            inner
+        };
+        let target = translate_type(ty, self.self_ty_name.as_deref()).text;
+        let src_ty = self.infer_simple_expr_type(expr);
+        match target.as_str() {
+            "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
+            | "u128" | "usize" | "f32" | "f64" | "char" => {
+                if src_ty.as_deref() == Some("bool") && target != "char" && target != "f32" && target != "f64" {
+                    if target == "u32" {
+                        return format!("{wrapped}.to_u32()");
+                    }
+                    return format!("if {wrapped} {{ 1{target} }} else {{ 0{target} }}");
+                }
+                let is_float_src = matches!(src_ty.as_deref(), Some("f32" | "f64"));
+                if is_float_src && target == "i32" {
+                    self.flag("M_LOSSY_CAST", line, "float-to-int `as i32` truncates in Rust; `.trunc_i32()` traps if out of range");
+                    return format!("{wrapped}.trunc_i32()");
+                }
+                if is_float_src && target == "i64" {
+                    self.flag("M_LOSSY_CAST", line, "float-to-int `as i64` truncates in Rust; `.trunc_i64()` traps if out of range");
+                    return format!("{wrapped}.trunc_i64()");
+                }
+                let widening_safe = src_ty.as_deref().is_some_and(|s| is_widening_cast_safe(s, &target));
+                if !widening_safe {
+                    self.flag(
+                        "M_LOSSY_CAST",
+                        line,
+                        format!("Rust `as {target}` may wrap/truncate, whereas Slime `.to_{target}()` traps on overflow"),
+                    );
+                }
+                format!("{wrapped}.to_{target}()")
+            }
+            _ if target.starts_with("Ptr<") || target.starts_with("MutPtr<") => {
+                self.flag("M_RAW_PTR", line, "raw pointer cast requires `trusted = true` boundary");
+                format!("{wrapped} /* as {target} */")
+            }
+            _ => {
+                self.flag("M_CAST", line, format!("non-primitive cast `as {target}` needs manual review"));
+                format!("{wrapped}.to_{target}()")
+            }
+        }
+    }
+
+    pub(crate) fn render_macro(&mut self, mac: &syn::Macro, line: usize) -> String {
+        let name = mac
+            .path
+            .segments
+            .last()
+            .map(|s| s.ident.to_string())
+            .unwrap_or_default();
+
+        match name.as_str() {
+            "format" => {
+                if let Some((fmt, pos, named)) = parse_format_macro_args(&mac.tokens) {
+                    let formatted = render_slime_format_string(&fmt, &pos, &named, |e| self.render_expr(e));
+                    for (code, msg) in formatted.flags {
+                        self.flag(code, line, msg);
+                    }
+                    return formatted.text;
+                }
+                self.flag("M_MACRO_ARGS", line, "could not parse `format!` arguments");
+                format!("format({})", mac.tokens)
+            }
+            "println" | "print" | "eprintln" | "eprint" => {
+                if name == "eprint" {
+                    self.flag("M_EPRINT", line, "Slime has `eprintln` (with newline), not `eprint`");
+                }
+                if mac.tokens.is_empty() {
+                    return format!("{name}(\"\")");
+                }
+                if let Some((fmt, pos, named)) = parse_format_macro_args(&mac.tokens) {
+                    let formatted = render_slime_format_string(&fmt, &pos, &named, |e| self.render_expr(e));
+                    for (code, msg) in formatted.flags {
+                        self.flag(code, line, msg);
+                    }
+                    return format!("{name}({})", formatted.text);
+                }
+                self.flag("M_MACRO_ARGS", line, format!("could not parse `{name}!` arguments"));
+                format!("{name}({})", mac.tokens)
+            }
+            "vec" => {
+                let raw = mac.tokens.to_string();
+                if raw.trim().is_empty() {
+                    return "Vec.new()".to_owned();
+                }
+                if let Ok(rep) = syn::parse2::<VecRepeat>(mac.tokens.clone()) {
+                    let v = self.render_expr(&rep.val);
+                    let n = self.render_expr(&rep.len);
+                    return format!("Vec.filled({v}, {n})");
+                }
+                if let Ok(elems) = syn::parse::Parser::parse2(
+                    syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated,
+                    mac.tokens.clone(),
+                ) {
+                    let rendered: Vec<String> = elems.iter().map(|e| self.render_expr(e)).collect();
+                    return format!("[{}]", rendered.join(", "));
+                }
+                self.flag("M_MACRO_ARGS", line, "could not parse `vec!` arguments");
+                format!("[{raw}]")
+            }
+            "assert" | "debug_assert" => {
+                if let Ok(elems) = syn::parse::Parser::parse2(
+                    syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated,
+                    mac.tokens.clone(),
+                ) {
+                    let mut it = elems.iter();
+                    if let Some(cond) = it.next() {
+                        let c = self.render_expr(cond);
+                        if let Some(msg) = it.next() {
+                            return format!("assert {c}, {}", self.render_expr(msg));
+                        }
+                        return format!("assert {c}");
+                    }
+                }
+                format!("assert {}", mac.tokens)
+            }
+            "assert_eq" | "debug_assert_eq" | "assert_ne" | "debug_assert_ne" => {
+                let op = if name.ends_with("_ne") { "!=" } else { "==" };
+                if let Ok(elems) = syn::parse::Parser::parse2(
+                    syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated,
+                    mac.tokens.clone(),
+                ) {
+                    let mut it = elems.iter();
+                    if let (Some(lhs), Some(rhs)) = (it.next(), it.next()) {
+                        let l = self.render_expr(lhs);
+                        let r = self.render_expr(rhs);
+                        if let Some(msg) = it.next() {
+                            return format!("assert ({l}) {op} ({r}), {}", self.render_expr(msg));
+                        }
+                        return format!("assert ({l}) {op} ({r})");
+                    }
+                }
+                self.flag("M_MACRO_ARGS", line, format!("could not parse `{name}!` arguments"));
+                format!("assert {}", mac.tokens)
+            }
+            "matches" => {
+                if let Ok(m) = syn::parse2::<MatchesArgs>(mac.tokens.clone()) {
+                    let expr_s = self.render_no_struct_cond(&m.expr);
+                    let pat_s = self.render_pat(&m.pat);
+                    let guard_s = m
+                        .guard
+                        .as_ref()
+                        .map(|g| format!(" if {}", self.render_expr(g)))
+                        .unwrap_or_default();
+                    return format!("match {expr_s} {{ {pat_s}{guard_s} => true, _ => false }}");
+                }
+                self.flag("M_MACRO_ARGS", line, "could not parse `matches!` arguments");
+                format!("/* matches!({}) */ false", mac.tokens)
+            }
+            "dbg" => {
+                if let Ok(e) = syn::parse2::<Expr>(mac.tokens.clone()) {
+                    return format!("dbg({})", self.render_expr(&e));
+                }
+                format!("dbg({})", mac.tokens)
+            }
+            "concat" => {
+                if let Some(s) = eval_concat_args(&mac.tokens) {
+                    return escape_slime_plain_string(&s);
+                }
+                self.flag("M_MACRO_UNEXPANDED", line, "non-literal `concat!` requires manual expansion");
+                format!("\"/* concat!({}) */\"", mac.tokens)
+            }
+            "stringify" => escape_slime_plain_string(&mac.tokens.to_string()),
+            "cfg" => {
+                let s = mac.tokens.to_string();
+                let val = if s.contains("test") {
+                    self.in_test_context
+                } else {
+                    false
+                };
+                self.flag("M_CFG_MACRO", line, format!("`cfg!({s})` evaluated statically; verify target condition"));
+                val.to_string()
+            }
+            "panic" | "unreachable" | "todo" | "unimplemented" => {
+                let msg = if mac.tokens.is_empty() {
+                    escape_slime_plain_string(&name)
+                } else if let Some((fmt, pos, named)) = parse_format_macro_args(&mac.tokens) {
+                    let formatted = render_slime_format_string(&fmt, &pos, &named, |e| self.render_expr(e));
+                    for (code, msg) in formatted.flags {
+                        self.flag(code, line, msg);
+                    }
+                    formatted.text
+                } else {
+                    escape_slime_plain_string(&mac.tokens.to_string())
+                };
+                format!("assert false, {msg}")
+            }
+            "write" | "writeln" => {
+                if let Ok(w) = syn::parse2::<WriteArgs>(mac.tokens.clone()) {
+                    let dst = self.render_expr(&w.dst);
+                    let suffix = if name == "writeln" { "\\n" } else { "" };
+                    if let Some((fmt, pos, named)) = parse_format_macro_args(&w.rest) {
+                        let fmt_with_nl = format!("{fmt}{suffix}");
+                        let formatted = render_slime_format_string(&fmt_with_nl, &pos, &named, |e| self.render_expr(e));
+                        for (code, msg) in formatted.flags {
+                            self.flag(code, line, msg);
+                        }
+                        return format!("{dst}.push_str({})", formatted.text);
+                    }
+                }
+                self.flag("M_MACRO_UNEXPANDED", line, format!("`{name}!` needs explicit formatter call"));
+                format!("/* {name}!({}) */", mac.tokens)
+            }
+            "include_str" | "include_bytes" | "env" => {
+                self.flag("M_MACRO_UNEXPANDED", line, format!("`{name}!` should become Slime `embed(...)` or config param"));
+                format!("/* {name}!({}) */ \"\"", mac.tokens)
+            }
+            "asm" | "global_asm" => {
+                self.uses_trusted = true;
+                self.flag("M_INLINE_ASM", line, "inline assembly requires `trusted = true` C primitive shim");
+                format!("/* trusted asm!({}) */ ()", mac.tokens)
+            }
+            _ => {
+                self.flag("M_MACRO_UNEXPANDED", line, format!("unexpanded macro `{name}!`"));
+                format!("/* {name}!({}) */ ()", mac.tokens)
+            }
+        }
+    }
+
+    fn render_lit(&self, lit: &Lit) -> String {
+        match lit {
+            Lit::Str(s) => escape_slime_plain_string(&s.value()),
+            Lit::ByteStr(bs) => {
+                let bytes: Vec<String> = bs.value().iter().map(|b| format!("{b}u8")).collect();
+                format!("[{}]", bytes.join(", "))
+            }
+            Lit::CStr(cs) => {
+                let bytes: Vec<String> = cs
+                    .value()
+                    .to_bytes_with_nul()
+                    .iter()
+                    .map(|b| format!("{b}u8"))
+                    .collect();
+                format!("[{}]", bytes.join(", "))
+            }
+            Lit::Byte(b) => format!("{}u8", b.value()),
+            Lit::Char(c) => {
+                let ch = c.value();
+                match ch {
+                    '\'' => "'\\''".to_owned(),
+                    '\\' => "'\\\\'".to_owned(),
+                    '\n' => "'\\n'".to_owned(),
+                    '\r' => "'\\r'".to_owned(),
+                    '\t' => "'\\t'".to_owned(),
+                    '\0' => "'\\0'".to_owned(),
+                    other if (other as u32) < 0x20 || other == '\x7f' => {
+                        format!("'\\x{:02x}'", other as u32)
+                    }
+                    other => format!("'{other}'"),
+                }
+            }
+            Lit::Int(li) => {
+                let suffix = li.suffix();
+                let digits = li.base10_digits();
+                if suffix.is_empty() {
+                    li.to_string()
+                } else {
+                    format!("{digits}{suffix}")
+                }
+            }
+            Lit::Float(lf) => {
+                let suffix = lf.suffix();
+                let mut digits = lf.base10_digits().to_owned();
+                if digits.ends_with('.') {
+                    digits.push('0');
+                }
+                if suffix.is_empty() {
+                    digits
+                } else {
+                    format!("{digits}{suffix}")
+                }
+            }
+            Lit::Bool(b) => b.value.to_string(),
+            other => other.to_token_stream().to_string(),
+        }
+    }
+
+    /// Renders a Rust pattern into Slime pattern syntax.
+    pub fn render_pat(&mut self, pat: &Pat) -> String {
+        match pat {
+            Pat::Wild(_) => "_".to_owned(),
+            Pat::Ident(pi) => {
+                let mut_kw = if pi.mutability.is_some() { "mut " } else { "" };
+                let name = escape_ident(&pi.ident.to_string());
+                if let Some((_, sub)) = &pi.subpat {
+                    format!("{mut_kw}{name} @ {}", self.render_pat(sub))
+                } else {
+                    format!("{mut_kw}{name}")
+                }
+            }
+            Pat::Lit(pl) => self.render_lit(&pl.lit),
+            Pat::Path(pp) => translate_expr_path(&pp.path, self.self_ty_name.as_deref()).0,
+            Pat::Tuple(pt) => {
+                let elems: Vec<String> = pt.elems.iter().map(|e| self.render_pat(e)).collect();
+                format!("({})", elems.join(", "))
+            }
+            Pat::TupleStruct(pts) => {
+                let path = translate_expr_path(&pts.path, self.self_ty_name.as_deref()).0;
+                let elems: Vec<String> = pts
+                    .elems
+                    .iter()
+                    .map(|e| {
+                        if matches!(e, Pat::Rest(_)) {
+                            "_".to_owned()
+                        } else {
+                            self.render_pat(e)
+                        }
+                    })
+                    .collect();
+                format!("{path}({})", elems.join(", "))
+            }
+            Pat::Struct(ps) => {
+                let path = translate_expr_path(&ps.path, self.self_ty_name.as_deref()).0;
+                let mut fields: Vec<String> = ps
+                    .fields
+                    .iter()
+                    .map(|fp| {
+                        let name = match &fp.member {
+                            Member::Named(id) => escape_ident(&id.to_string()),
+                            Member::Unnamed(idx) => format!("_{}", idx.index),
+                        };
+                        let p = self.render_pat(&fp.pat);
+                        if fp.colon_token.is_none() {
+                            p
+                        } else {
+                            format!("{name}: {p}")
+                        }
+                    })
+                    .collect();
+                if ps.rest.is_some() {
+                    fields.push("..".to_owned());
+                }
+                format!("{path} {{ {} }}", fields.join(", "))
+            }
+            Pat::Slice(ps) => {
+                let elems: Vec<String> = ps.elems.iter().map(|e| self.render_pat(e)).collect();
+                format!("[{}]", elems.join(", "))
+            }
+            Pat::Or(po) => {
+                let cases: Vec<String> = po.cases.iter().map(|c| self.render_pat(c)).collect();
+                cases.join(" | ")
+            }
+            Pat::Range(pr) => {
+                let start = pr.start.as_ref().map(|e| self.render_expr(e)).unwrap_or_default();
+                let end = pr.end.as_ref().map(|e| self.render_expr(e)).unwrap_or_default();
+                let op = match pr.limits {
+                    RangeLimits::HalfOpen(_) => "..",
+                    RangeLimits::Closed(_) => "..=",
+                };
+                format!("{start}{op}{end}")
+            }
+            Pat::Reference(pr) => self.render_pat(&pr.pat),
+            Pat::Paren(pp) => format!("({})", self.render_pat(&pp.pat)),
+            Pat::Rest(_) => "..".to_owned(),
+            Pat::Type(pt) => self.render_pat(&pt.pat),
+            other => {
+                let line = pat_start_line(other);
+                self.flag("M_UNSUPPORTED_PAT", line, "unhandled Rust pattern form");
+                other.to_token_stream().to_string()
+            }
+        }
+    }
+
+    fn render_closure_param(&mut self, pat: &Pat) -> String {
+        match pat {
+            Pat::Type(pt) => {
+                let p = self.render_pat(&pt.pat);
+                let t = translate_type(&pt.ty, self.self_ty_name.as_deref()).text;
+                format!("{p}: {t}")
+            }
+            other => self.render_pat(other),
+        }
+    }
+}
+
+struct VecRepeat {
+    val: Expr,
+    len: Expr,
+}
+
+impl syn::parse::Parse for VecRepeat {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let val: Expr = input.parse()?;
+        let _semi: syn::Token![;] = input.parse()?;
+        let len: Expr = input.parse()?;
+        Ok(Self { val, len })
+    }
+}
+
+struct MatchesArgs {
+    expr: Expr,
+    pat: Pat,
+    guard: Option<Expr>,
+}
+
+impl syn::parse::Parse for MatchesArgs {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let expr: Expr = input.parse()?;
+        let _comma: syn::Token![,] = input.parse()?;
+        let pat = Pat::parse_multi_with_leading_vert(input)?;
+        let guard = if input.peek(syn::Token![if]) {
+            let _if: syn::Token![if] = input.parse()?;
+            Some(input.parse()?)
+        } else {
+            None
+        };
+        let _trailing: Option<syn::Token![,]> = input.parse()?;
+        Ok(Self { expr, pat, guard })
+    }
+}
+
+struct WriteArgs {
+    dst: Expr,
+    rest: proc_macro2::TokenStream,
+}
+
+impl syn::parse::Parse for WriteArgs {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let dst: Expr = input.parse()?;
+        let _comma: syn::Token![,] = input.parse()?;
+        let rest: proc_macro2::TokenStream = input.parse()?;
+        Ok(Self { dst, rest })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotKind {
+    Bool,
+    Int,
+    Unknown,
+}
+
+fn is_int_ty_name(t: &str) -> bool {
+    matches!(
+        t,
+        "int"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+    )
+}
+
+fn unify_int_type(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(x), Some(y)) if x == y && is_int_ty_name(&x) => Some(x),
+        (Some(x), Some(y)) if x == "int" && is_int_ty_name(&y) => Some(y),
+        (Some(x), Some(y)) if is_int_ty_name(&x) && y == "int" => Some(x),
+        _ => None,
+    }
+}
+
+fn is_widening_cast_safe(src: &str, dst: &str) -> bool {
+    if src == dst {
+        return true;
+    }
+    matches!(
+        (src, dst),
+        ("u8", "u16" | "u32" | "u64" | "u128" | "usize" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
+            | ("u16", "u32" | "u64" | "u128" | "usize" | "i32" | "i64" | "i128" | "f32" | "f64")
+            | ("u32", "u64" | "u128" | "f64")
+            | ("i8", "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
+            | ("i16", "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
+            | ("i32", "i64" | "i128" | "f64")
+            | ("f32", "f64")
+            | ("bool", "u32")
+    )
+}
+
+fn is_plain_ident_or_field(expr: &Expr) -> bool {
+    matches!(expr, Expr::Path(_) | Expr::Field(_))
+}
+
+fn needs_parens_for_postfix(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Binary(_)
+            | Expr::Unary(_)
+            | Expr::Cast(_)
+            | Expr::Range(_)
+            | Expr::Assign(_)
+            | Expr::Closure(_)
+            | Expr::If(_)
+            | Expr::Match(_)
+    )
+}
+
+fn is_void_like_stmt(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Assign(_)
+            | Expr::Binary(syn::ExprBinary {
+                op: BinOp::AddAssign(_)
+                    | BinOp::SubAssign(_)
+                    | BinOp::MulAssign(_)
+                    | BinOp::DivAssign(_)
+                    | BinOp::RemAssign(_)
+                    | BinOp::BitAndAssign(_)
+                    | BinOp::BitOrAssign(_)
+                    | BinOp::BitXorAssign(_)
+                    | BinOp::ShlAssign(_)
+                    | BinOp::ShrAssign(_),
+                ..
+            })
+            | Expr::Return(_)
+            | Expr::Break(_)
+            | Expr::Continue(_)
+    )
+}
+
+/// Best-effort 1-based starting line of a `syn::Stmt`.
+pub fn stmt_start_line(stmt: &Stmt) -> usize {
+    stmt.to_token_stream()
+        .into_iter()
+        .next()
+        .map_or(0, |t| t.span().start().line)
+}
+
+/// Best-effort 1-based starting line of a `syn::Expr`.
+pub fn expr_start_line(expr: &Expr) -> usize {
+    expr.to_token_stream()
+        .into_iter()
+        .next()
+        .map_or(0, |t| t.span().start().line)
+}
+
+fn pat_start_line(pat: &Pat) -> usize {
+    pat.to_token_stream()
+        .into_iter()
+        .next()
+        .map_or(0, |t| t.span().start().line)
+}

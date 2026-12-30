@@ -182,3 +182,59 @@ No `SLIME_PERF_OVERRIDE` was used.
 - **`kotlinc` compiler execution:** `kotlinc` is not installed on this macOS host; Kotlin `.kt` and `build.gradle.kts` are generated and verified structurally, while the companion JNI C bridge + Java facade (`P07coreJni.java` + `p07core_jni.c`) executed live via `openjdk@21` `javac`/`java` with zero-copy `ByteBuffer.allocateDirect` on `1,000,000` elements.
 - **Windows x86-64 host execution & quiet-host timing rerun:** macOS ARM64 and Linux x86-64 (`boat.dev`) verified; Windows x86-64 and quiet-machine sub-ns call-cost / `ci_perf_guard.py` timing reruns remain open.
 - **Full scorecard campaigns:** `A01`–`A03`, `A15`, `A16`, `A19`, `A21`, `A24`–`A26` release-wide campaigns remain downstream.
+
+## Round 4 closure pass (`v0.1.0/opt-p07-closure`, branched from `f1bd4beb`)
+
+Closed the agent-completable `I02` and `I06` gaps identified by `p07-second-reviewer` (`#752`):
+
+1. **`I06` Node `1,000,000`-element zero-copy `Int32Array` kernel (`crates/slime-interop/src/ts_emit.rs`, `tests/p07_ecosystems_e2e.rs`):**
+   - `ts_emit.rs` now passes typed-array slice views already backed by `mem.buffer` at aligned `byteOffset` directly to WASM with zero `slabAlloc`, zero copy, and zero writeback (falling back to scratch copy for external buffers), and returns `BigInt.asUintN(64, ...)` for `AbiType::U64`.
+   - `p07_emit_all_8_ecosystems_and_run_every_available_host` loads `p07core.mjs` against an inline-encoded WebAssembly binary exporting `slime_scale_and_sum`, `slime_million_sum`, and `slime_stream_decode_bytes`, running all `1,000,000` `i32` elements zero-copy inside `mod.memory.buffer`. Verifies `mem.bumpCursor` and `mem.generation` stay unchanged, exact sum, copy-detector rejection (`0xffffffffffffffffn`) on an external `Int32Array` (and exact sum when `expected_addr = 0n`), mutable in-place `Float32Array` scaling returning `ScaleResult { sum: 20 }`, FNV-1a 64-bit streaming decode, `AbortSignal`, `retainBuffer` across real `WebAssembly.Memory.grow()`, and `checkThreadAffinity`.
+2. **`I06` `kotlin_emit.rs` `Struct` support & live `kotlinc 2.1.0` execution (`crates/slime-interop/src/kotlin_emit.rs`, `tests/p07_ecosystems_e2e.rs`):**
+   - Enabled scalar and nested `Struct` JNI marshaling (topological order with `CyclicType` check; explicit `Err` for `Str`/`Slice`/`Handle` inside struct fields), nested Java `public static final class <S>` with no-arg and all-args constructors, Kotlin `typealias <S> = <Mod>Jni.<S>`, `object <Mod>` delegating to `<Mod>Jni` (`loadLibrary`/`load`), Java 11-compatible thread IDs (`@Suppress("DEPRECATION") Thread.currentThread().id`), and demand-emitted `-Wall -Wextra -Werror`-clean C11 JNI helpers (`slime_jni_utf8_bytes`, `slime_jni_to_c_<S>`, `slime_jni_from_c_<S>`, `AbiType::Bool` cast to `uint8_t`).
+   - Removed the `structs` strip in `p07_ecosystems_e2e.rs` (`p07_emit_all_8_ecosystems_and_run_every_available_host` and `p07_round2_regressions_all_emitters`); live Java (`Run.java`) and Kotlin (`Main.kt` via `kotlinc-jvm 2.1.0`) both invoke `scale_and_sum` returning `ScaleResult` with in-place direct buffer mutation (`[2, 4, 6, 8]`), 1M zero-copy `million_sum`, and `stream_decode`.
+   - Fixed Homebrew `openjdk@21` flat `include/jni_md.h` header detection (previously silently skipped JVM/JNI on Homebrew `openjdk@21`) and dynamic .NET TFM detection (`net8.0` on Linux, `net10.0` on macOS).
+3. **`I02` C++ constructors, methods, template specializations, `std::string_view`, `std::vector`, and C++20 `std::span` (`crates/slime-interop/src/cpp_bind.rs`, `tests/p07_ecosystems_e2e.rs`):**
+   - Extracted `TemplateArgument` nodes on `ClassTemplateSpecializationDecl` (emitting `Box<int>` / `Box<double>` with sanitized `Box_int` / `Box_double` identifiers instead of colliding on `Box`).
+   - Extracted public non-deleted, non-copy, non-move `CXXConstructorDecl` nodes emitting `void *slime_<pkg>_<cls>_new(...) noexcept` returning `MutPtr<<cls>Handle>`, and kept `self_ptr: MutPtr<<cls>Handle>` in `slime_source` (Slime does not coerce `MutPtr -> Ptr`, while `c_shim_cpp` retains `const void *self`).
+   - Lowered `const std::vector<T> &` (scalar `T`, including optional allocator arg) to `(const T*, size_t)` constructing `std::vector<T>` with honest `zero_copy_view = false`, lowered `std::span<const T>` / `std::span<T>` to zero-copy `(ptr, len)` with `#if __cplusplus >= 202002L #include <span> #endif`, and null-guarded `std::string_view(ptr, len)`.
+   - `p07_bind_cpp_header_and_debug_shims_compile` runs live through `clang++ -std=c++17 -O2 -Wall -Wextra -Werror` -> `slime check` -> `slime run --backend native` asserting `CPP_SLIME_RT=0,42,0,12,0,52,0,15,0,12,1,0,28,0,77,0,3.5` (covering `free_add`, `free_bump`, `Calc::new`/`add`/`bump`, zero-copy `std::string_view` pointer equality `same_ptr=1`, `const std::vector<int>&` copy sum `28`, `Box<int>::get=77`, `Box<double>::get=3.5`, and destructors) on both macOS ARM64 and Linux x86-64, plus C++20 `-std=c++20 -Wall -Wextra -Werror -fsyntax-only` for `std::span<const int32_t>`.
+   - Local Homebrew C++ header AST probe (macOS ARM64, `clang++ -ast-dump=json -fsyntax-only`): `Imath/ImathVec.h` (`37` template specializations, `6` classes, `12` fns), `fmt/base.h` (`27` specializations, `74` classes, `80` fns), `FLAC++/decoder.h` (`3` classes).
+4. **Linux glibc portability (`tests/p07_ecosystems_e2e.rs`):** added `#define _POSIX_C_SOURCE 199309L` to `bench.c` in `p07_direct_call_cost_parity_probe`.
+
+### Round 4 per-language verification matrix
+
+| Runtime | macOS ARM64 | Linux x86-64 (`boat.dev`, `bx_77rtzcfz` deleted) |
+| --- | --- | --- |
+| C++17 (`clang++ -std=c++17 -Werror`) | **PASS** | **PASS** (`clang++ 23.1.8`) |
+| C++20 (`clang++ -std=c++20 -Werror`) | **PASS** | **PASS** (`clang++ 23.1.8`) |
+| Python 3 (1M zero-copy + in-cb GC) | **PASS** (`3.15.3`) | **PASS** (`3.12.3`) |
+| Node / WASM (1M zero-copy `Int32Array` + `ScaleResult` + FNV-1a + `memory.grow`) | **PASS** (`26.15.1`) | **PASS** (`24.22.1`) |
+| Swift (1M zero-copy) | **PASS** (`6.4.4`) | **SKIP** (`swiftc` absent) |
+| Go cgo (1M zero-copy) | **PASS** (`1.27.5`) | **PASS** (`1.23.4`) |
+| C# / .NET (1M zero-copy `Span<T>`) | **PASS** (`10.0.403`, `net10.0`) | **PASS** (`8.0.129`, `net8.0`) |
+| JVM / JNI (`ScaleResult` struct + 1M zero-copy) | **PASS** (`openjdk@21.0.13.1`) | **PASS** (`openjdk-11.0.31`) |
+| Kotlin (`kotlinc` + `ScaleResult` + 1M zero-copy) | **SKIP** (`kotlinc` absent) | **PASS** (`kotlinc-jvm 2.1.0`) |
+
+- Exact `P07_HOST_MATRIX` output:
+  - macOS ARM64: `cpp17=PASS cpp20=PASS python=PASS node=PASS swift=PASS go=PASS csharp=PASS jvm_jni=PASS kotlin=SKIP`
+  - Linux x86-64: `cpp17=PASS cpp20=PASS python=PASS node=PASS swift=SKIP go=PASS csharp=PASS jvm_jni=PASS kotlin=PASS`
+- Additional Round 4 checks:
+  - macOS ARM64: `p07_ecosystems_e2e` **5/5** (`zlib.crc32` parity `DIRECT_NS=40.40 SLIME_EXTERN_C_NS=40.00 RATIO=0.990`), `p07_proof_first` **11/11**, `p07_review_ecosystems_adversarial` **13/13**, `bind_and_audit` **5/5**, `interop_e2e` **10/10**, `t13_live_c_libs` **3/3**, `cargo clippy --locked --workspace --all-targets -- -D warnings` **0 warnings**, `check_docs_codeblocks.sh` **95/95**.
+  - Linux x86-64: `p07_ecosystems_e2e` **5/5** (`zlib.crc32` parity `DIRECT_NS=96.31 SLIME_EXTERN_C_NS=100.41 RATIO=1.043`), `p07_proof_first` **11/11** (`SDL3/SDL.h` skipped), `interop_e2e` **10/10**, `bind_and_audit` **5/5** (2 macOS-SDK-gated skips), `t13_live_c_libs` **3/3** (2 macOS-SDK-gated skips), `p07_review_ecosystems_adversarial` **12/13** (only `adv_swift_envelopes_and_alignment_validation` failed due to absent `swiftc`). Note: Linux ran immediately before the macOS-only Homebrew flat `include/jni_md.h` check (`inc2.exists()` is true on Linux, so Linux JNI compile command is identical).
+- Still honestly open:
+  - `I01`: vendored standalone C compiler (awaiting owner approval), OS fs/net sandbox confinement (`seccomp`/Landlock/`sandbox-exec`), explicit `slime_owner_tracker_set_thread_affinity`, variadic C wrappers.
+  - `I02`: replacing a real helper file inside 3 large open-source C++ repositories end-to-end (only Homebrew header AST probe ran); `slime bind` CLI remains C11-only (`cpp_bind.rs` is library API).
+  - `I06`: `python`/`go`/`kotlin`/`csharp` still explicitly reject `Result`/`Option`/`Tuple`/payload `Enum`/`Callback`/`AsyncCompletion` (plus `Str`/`Slice`/`Handle` fields inside Kotlin structs); nested Kotlin struct execution is covered by codegen + rejection checks rather than a live JVM run; Windows x86-64 and quiet-host timing rerun remain unrun; `A01`–`A03`/`A15`/`A16`/`A19`/`A21`/`A24`–`A26` remain downstream.
+
+### Round 4b review fixes (`#842`, verified on Linux x86-64 under macOS memory throttle `#840`)
+
+Fixed all **9** defects found by `p07-closure-rev` on PR #124 (`e13c25c1`), plus `crates/slime-interop/src/bind.rs` (`Json::Num(String)` + `as_num()`, 10 lines, preserving Clang AST numeric template arguments):
+1. **`kotlin_emit.rs` (3/3):** deleted `ex` local ref in `slime_jni_throw_iae`; added `ExceptionCheck` + NULL checks in `slime_jni_utf8_bytes` and `AbiType::Str` (`GetByteArrayElements` OOM cannot pass `{NULL, len}`); normalized `AbiType::Bool` both ways (`JNI_TRUE : JNI_FALSE` and `!= JNI_FALSE ? 1u : 0u`).
+2. **`cpp_bind.rs` (6/6):** added `slime_cpp_vec_from_slice<T>` (`len <= v.max_size()` guard + forced `try`/`catch` on `ConstVector` methods); always wrapped `emit_ctor_shim` in `try`/`catch` returning `nullptr`; added null guards for `self` and C++ reference args (`SLIME_ABI_ERR_NULL_PTR` / `nullptr`); kept distinct C scalar spellings (`char`, `signed char`/`int8_t`, `long long`, `int64_t`, `unsigned long long`, `uint64_t`); tightened `is_string_view_param` / `parse_span_args` (`strip_suffix('>')`, fixed-extent length+null guard) / `parse_template_first_arg` / `is_zero_copy_cpp_container` (`const std::vector` is `false`); added `NamespaceDecl` qualification, `explicitlyDeleted` method filtering, overloaded method symbol disambiguation (`indexed_symbol`), pointer/ref ident encoding (`Box_int_ptr` vs `Box_int`), and numeric non-type template args (`Arr<int, 3>`).
+3. **Linux x86-64 verification (`boat.dev`, `bx_zrjfafbw` deleted & absent from `boat list`):**
+   - `p07_ecosystems_e2e` **5/5** (`P07_HOST_MATRIX: cpp17=PASS cpp20=PASS python=PASS node=PASS swift=SKIP go=PASS csharp=PASS jvm_jni=PASS kotlin=PASS`, `zlib.crc32` `RATIO=1.006`), `p07_proof_first` **11/11** (`SDL3/SDL.h` skipped), `interop_e2e` **10/10**, `bind_and_audit` **5/5**, `t13_live_c_libs` **3/3**.
+   - Live Round 2 ASan+UBSan proof: `Boom_new` OOM returns `nullptr`, `Boom_add(nullptr)`/`Boom_bump(b, nullptr)` return `SLIME_ABI_ERR_NULL_PTR`, `Boom_vec_sum(..., SIZE_MAX/2)` returns `SLIME_ABI_ERR_PANIC`, `span4` rejects len `3` (`INVALID_ARG`) and `nullptr` (`NULL_PTR`) and sums len `4` (`11`) -> `CPP_R2_ASAN_UBSAN_OK`.
+   - Live OpenJDK 11 `java -Xcheck:jni` (500 iterations of `Str` + `Bool(2)` + `null` struct `IllegalArgumentException`) -> `JNI_XCHECK_OK (0 WARNINGs)`.
+   - Gates (Linux): `cargo clippy --locked --workspace --all-targets -- -D warnings` **0 warnings**, `check_docs_codeblocks.sh` **95/95**, `git diff --check` clean.
+   - Note: macOS ARM64 was intentionally not re-run in Round 2 due to the active `#840` macOS memory throttle (`target/` and `.slime/` remain absent).

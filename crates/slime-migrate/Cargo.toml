@@ -1,0 +1,15 @@
+[package]
+name = "slime-migrate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Checked Rust-to-Slime module translator, obligation annotator, and differential verifier."
+
+[dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+syn = { version = "2", features = ["full", "parsing", "visit", "visit-mut"] }
+
+[lints]
+workspace = true
