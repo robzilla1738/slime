@@ -380,7 +380,12 @@ fn compile_graph_inner(
             let spec = manifest.target_dependencies.get(&graph.target)
                 .and_then(|deps| deps.get(alias))
                 .or_else(|| manifest.dependencies.get(alias));
-            if spec.is_some_and(|dep| matches!(dep.source, crate::DepSource::Registry { .. })) {
+            if spec.is_some_and(|dep| {
+                matches!(
+                    dep.source,
+                    crate::DepSource::Registry { .. } | crate::DepSource::RegistryRange { .. }
+                )
+            }) {
                 registry.insert(name.as_str());
             }
         }

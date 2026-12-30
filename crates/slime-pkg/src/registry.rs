@@ -991,7 +991,7 @@ pub fn publish_registry_package(
         ed25519_sig: Some(sig.clone()),
         ..Default::default()
     });
-    let (seq, head_hash) = append_entries(registry, log_key, append)?;
+    let (release_seq, head_hash) = append_entries(registry, log_key, append)?;
     let mut index = load_index(registry, &name)?;
     index.push(IndexEntry {
         version: version.clone(),
@@ -1007,7 +1007,7 @@ pub fn publish_registry_package(
         version,
         sha256: digest,
         content_path: content_dir,
-        log_seq: seq - 1,
+        log_seq: release_seq,
         log_hash: head_hash,
         log_pubkey: log_pk,
     })

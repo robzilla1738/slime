@@ -330,14 +330,31 @@ pub fn yank_registry_version(registry: &Path, name: &str, version: &semver::Vers
     }
 }
 
-/// Rehydrate an exact signed dependency from a local registry. Never change
-/// the client's dependency declarations, grants or lockfile.
+/// Rehydrate a signed dependency (exact pin or version range) from a local
+/// registry. Never change the client's dependency declarations, grants or lockfile.
 pub fn restore_registry_package(client: &Path, name: &str) -> Result<PathBuf, String> {
     let manifest = Manifest::load(&client.join("slime.toml"))?;
-    let Some(crate::DepSource::Registry { registry, version }) =
-        manifest.dependencies.get(name).map(|dep| &dep.source)
-    else {
-        return Err(format!("expected direct registry dependency `{name}` in slime.toml"));
+    let (registry, version) = match manifest.dependencies.get(name).map(|dep| &dep.source) {
+        Some(crate::DepSource::Registry { registry, version }) => {
+            (registry.clone(), version.clone())
+        }
+        Some(crate::DepSource::RegistryRange { registry, req }) => {
+            let lock = Lockfile::load(&client.join("slime.lock"))?;
+            let pin = lock.packages.iter().find(|p| p.name == name)
+                .ok_or_else(|| format!("missing signed lock entry for `{name}`"))?;
+            let version: semver::Version = pin.version.parse().map_err(|e| {
+                format!("locked version for `{name}` is not valid semver: {e}")
+            })?;
+            if !req.matches(&version) {
+                return Err(format!(
+                    "signed lock version `{version}` for `{name}` does not satisfy manifest range `{req}`"
+                ));
+            }
+            (registry.clone(), version)
+        }
+        _ => {
+            return Err(format!("expected direct registry dependency `{name}` in slime.toml"));
+        }
     };
     let lock = Lockfile::load(&client.join("slime.lock"))?;
     let pin = lock.packages.iter().find(|p| p.name == name)
@@ -346,7 +363,7 @@ pub fn restore_registry_package(client: &Path, name: &str) -> Result<PathBuf, St
     let index_file = registry.join("index").join(format!("{name}.json"));
     if index_file.is_file() {
         let ((_, _, _, vendor, ..), _) =
-            install_from_registry(client, &registry, name, version, None, Some(pin), Some(pin))?;
+            install_from_registry(client, &registry, name, &version, None, Some(pin), Some(pin))?;
         return Ok(vendor);
     }
     crate::vendor::restore_package_from_store(client, pin)
