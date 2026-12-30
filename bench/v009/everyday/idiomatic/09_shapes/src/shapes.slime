@@ -1,0 +1,22 @@
+@copy
+pub enum Shape {
+    Circle(f64),
+    Rect(f64, f64),
+    RightTri(f64, f64),
+}
+
+pub fn area(s: Shape) -> f64 {
+    match s {
+        Shape.Circle(r) => 3.141592653589793f64 * r * r,
+        Shape.Rect(w, h) => w * h,
+        Shape.RightTri(b, h) => 0.5f64 * b * h,
+    }
+}
+
+pub fn perimeter(s: Shape) -> f64 {
+    match s {
+        Shape.Circle(r) => 2.0f64 * 3.141592653589793f64 * r,
+        Shape.Rect(w, h) => 2.0f64 * (w + h),
+        Shape.RightTri(b, h) => b + h + (b * b + h * h).sqrt(),
+    }
+}

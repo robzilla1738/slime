@@ -91,34 +91,155 @@ pub(crate) fn emit_helpers_for_type(
     let is_struct = matches!(tt.elem_ty, Type::Struct(_));
     let col_meta: Vec<_> = layout.iter().map(|col| {
         let (sz, _) = storage_layout(m, &col.ty, target, col.width);
-        (storage_type(m, &col.ty, col.width), col.ty.clone(), sz.max(1) as u64)
+        (storage_type(m, &col.ty, col.width), col.ty.clone(), sz as u64)
     }).collect();
     let col_count = col_meta.len();
+    let has_nonzero_col = col_meta.iter().any(|(_, _, sz)| *sz > 0);
     let ptr_bytes = if target == Target::Wasm32 { 4 } else { 8 };
 
-    // 1. new(i32 %cap) -> %slime.Columns (zero allocations when cap == 0).
+    // 1. new(i32 %cap) -> %slime.Columns (zero allocations when cap == 0 or all columns are ZST).
     let _ = writeln!(
         out,
         "define internal %slime.Columns @__slime_col{etid}_new(i32 %cap) nounwind #0 {{"
     );
     let _ = writeln!(out, "entry:");
-    let _ = writeln!(out, "  %is_z = icmp eq i32 %cap, 0");
-    let _ = writeln!(out, "  br i1 %is_z, label %empty, label %alloc");
-    let _ = writeln!(out, "empty:");
-    let _ = writeln!(out, "  ret %slime.Columns zeroinitializer");
-    let _ = writeln!(out, "alloc:");
-    let _ = writeln!(out, "  %cols = call ptr @__slime_alloc(i64 {})", col_count * ptr_bytes);
-    let _ = writeln!(out, "  %cap64 = zext i32 %cap to i64");
-    for (ci, (_, _, sz)) in col_meta.iter().enumerate() {
-        let _ = writeln!(out, "  %cb{ci} = mul i64 %cap64, {sz}");
-        let _ = writeln!(out, "  %c{ci} = call ptr @__slime_alloc(i64 %cb{ci})");
-        let _ = writeln!(out, "  %cp{ci} = getelementptr ptr, ptr %cols, i32 {ci}");
-        let _ = writeln!(out, "  store ptr %c{ci}, ptr %cp{ci}{cols_tbaa}");
+    if !has_nonzero_col {
+        let _ = writeln!(out, "  %h0 = insertvalue %slime.Columns zeroinitializer, i32 %cap, 2");
+        let _ = writeln!(out, "  ret %slime.Columns %h0");
+    } else {
+        let _ = writeln!(out, "  %is_z = icmp eq i32 %cap, 0");
+        let _ = writeln!(out, "  br i1 %is_z, label %empty, label %alloc");
+        let _ = writeln!(out, "empty:");
+        let _ = writeln!(out, "  ret %slime.Columns zeroinitializer");
+        let _ = writeln!(out, "alloc:");
+        let _ = writeln!(out, "  %cols = call ptr @__slime_alloc(i64 {})", col_count * ptr_bytes);
+        let _ = writeln!(out, "  %cap64 = zext i32 %cap to i64");
+        for (ci, (_, _, sz)) in col_meta.iter().enumerate() {
+            let _ = writeln!(out, "  %cp{ci} = getelementptr ptr, ptr %cols, i32 {ci}");
+            if *sz == 0 {
+                let _ = writeln!(out, "  store ptr null, ptr %cp{ci}{cols_tbaa}");
+            } else {
+                let _ = writeln!(out, "  %cb{ci} = mul i64 %cap64, {sz}");
+                let _ = writeln!(out, "  %c{ci} = call ptr @__slime_alloc(i64 %cb{ci})");
+                let _ = writeln!(out, "  store ptr %c{ci}, ptr %cp{ci}{cols_tbaa}");
+            }
+        }
+        let _ = writeln!(out, "  %h0 = insertvalue %slime.Columns undef, ptr %cols, 0");
+        let _ = writeln!(out, "  %h1 = insertvalue %slime.Columns %h0, i32 0, 1");
+        let _ = writeln!(out, "  %h2 = insertvalue %slime.Columns %h1, i32 %cap, 2");
+        let _ = writeln!(out, "  ret %slime.Columns %h2");
     }
-    let _ = writeln!(out, "  %h0 = insertvalue %slime.Columns undef, ptr %cols, 0");
-    let _ = writeln!(out, "  %h1 = insertvalue %slime.Columns %h0, i32 0, 1");
-    let _ = writeln!(out, "  %h2 = insertvalue %slime.Columns %h1, i32 %cap, 2");
-    let _ = writeln!(out, "  ret %slime.Columns %h2");
+    let _ = writeln!(out, "}}");
+
+    // 1b. try_reserve(ptr %c, i32 %add) -> i1 (atomic two-phase growth with rollback on OOM).
+    let _ = writeln!(
+        out,
+        "define internal i1 @__slime_col{etid}_try_reserve(ptr %c, i32 %add) nounwind #0 {{"
+    );
+    let _ = writeln!(out, "entry:");
+    let _ = writeln!(out, "  %len_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 1");
+    let _ = writeln!(out, "  %cap_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 2");
+    let _ = writeln!(out, "  %len = load i32, ptr %len_p{hdr_tbaa}");
+    let _ = writeln!(out, "  %cap = load i32, ptr %cap_p{hdr_tbaa}");
+    let _ = writeln!(out, "  %sum = call {{ i32, i1 }} @llvm.uadd.with.overflow.i32(i32 %len, i32 %add)");
+    let _ = writeln!(out, "  %needed = extractvalue {{ i32, i1 }} %sum, 0");
+    let _ = writeln!(out, "  %ovf = extractvalue {{ i32, i1 }} %sum, 1");
+    let _ = writeln!(out, "  br i1 %ovf, label %fail, label %chk");
+    let _ = writeln!(out, "chk:");
+    let _ = writeln!(out, "  %need_grow = icmp ugt i32 %needed, %cap");
+    let _ = writeln!(out, "  br i1 %need_grow, label %grow, label %ok");
+    let _ = writeln!(out, "grow:");
+    let _ = writeln!(out, "  %cap_z = icmp eq i32 %cap, 0");
+    let _ = writeln!(out, "  %twice_r = call {{ i32, i1 }} @llvm.umul.with.overflow.i32(i32 %cap, i32 2)");
+    let _ = writeln!(out, "  %twice = extractvalue {{ i32, i1 }} %twice_r, 0");
+    let _ = writeln!(out, "  %twice_ovf = extractvalue {{ i32, i1 }} %twice_r, 1");
+    let _ = writeln!(out, "  %base_cap = select i1 %cap_z, i32 4, i32 %twice");
+    let _ = writeln!(out, "  %gt = icmp ugt i32 %base_cap, %needed");
+    let _ = writeln!(out, "  %ncap0 = select i1 %gt, i32 %base_cap, i32 %needed");
+    let _ = writeln!(out, "  %ncap = select i1 %twice_ovf, i32 %needed, i32 %ncap0");
+    if !has_nonzero_col {
+        let _ = writeln!(out, "  store i32 %ncap, ptr %cap_p{hdr_tbaa}");
+        let _ = writeln!(out, "  br label %ok");
+    } else {
+        let nz_cols: Vec<(usize, u64)> = col_meta
+            .iter()
+            .enumerate()
+            .filter_map(|(ci, (_, _, sz))| (*sz > 0).then_some((ci, *sz)))
+            .collect();
+        let _ = writeln!(out, "  %ncap64 = zext i32 %ncap to i64");
+        let _ = writeln!(out, "  %cols_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 0");
+        let _ = writeln!(out, "  %old_cols = load ptr, ptr %cols_p{hdr_tbaa}");
+        let _ = writeln!(out, "  %was_null = icmp eq ptr %old_cols, null");
+        let _ = writeln!(out, "  br i1 %was_null, label %fresh_hdr, label %realloc_0");
+        let _ = writeln!(out, "fresh_hdr:");
+        let _ = writeln!(out, "  %fcols = call ptr @__slime_try_alloc(i64 {})", col_count * ptr_bytes);
+        let _ = writeln!(out, "  %fcols_null = icmp eq ptr %fcols, null");
+        let _ = writeln!(out, "  br i1 %fcols_null, label %fail, label %fresh_0");
+        for (pos, &(ci, sz)) in nz_cols.iter().enumerate() {
+            let next_lbl = if pos + 1 < nz_cols.len() {
+                format!("fresh_{}", pos + 1)
+            } else {
+                "fresh_commit".to_owned()
+            };
+            let _ = writeln!(out, "fresh_{pos}:");
+            let _ = writeln!(out, "  %fb{ci} = mul i64 %ncap64, {sz}");
+            let _ = writeln!(out, "  %fc{ci} = call ptr @__slime_try_alloc(i64 %fb{ci})");
+            let _ = writeln!(out, "  %fc_null_{ci} = icmp eq ptr %fc{ci}, null");
+            let _ = writeln!(out, "  br i1 %fc_null_{ci}, label %fresh_rb_{pos}, label %{next_lbl}");
+            let _ = writeln!(out, "fresh_rb_{pos}:");
+            for &(prev_ci, _) in &nz_cols[..pos] {
+                let _ = writeln!(out, "  call void @__slime_free(ptr %fc{prev_ci})");
+            }
+            let _ = writeln!(out, "  call void @__slime_free(ptr %fcols)");
+            let _ = writeln!(out, "  br label %fail");
+        }
+        let _ = writeln!(out, "fresh_commit:");
+        for (ci, (_, _, sz)) in col_meta.iter().enumerate() {
+            let _ = writeln!(out, "  %fcp{ci} = getelementptr ptr, ptr %fcols, i32 {ci}");
+            if *sz == 0 {
+                let _ = writeln!(out, "  store ptr null, ptr %fcp{ci}{cols_tbaa}");
+            } else {
+                let _ = writeln!(out, "  store ptr %fc{ci}, ptr %fcp{ci}{cols_tbaa}");
+            }
+        }
+        let _ = writeln!(out, "  store ptr %fcols, ptr %cols_p{hdr_tbaa}");
+        let _ = writeln!(out, "  store i32 %ncap, ptr %cap_p{hdr_tbaa}");
+        let _ = writeln!(out, "  br label %ok");
+
+        for (pos, &(ci, sz)) in nz_cols.iter().enumerate() {
+            let next_lbl = if pos + 1 < nz_cols.len() {
+                format!("realloc_{}", pos + 1)
+            } else {
+                "realloc_commit".to_owned()
+            };
+            let _ = writeln!(out, "realloc_{pos}:");
+            let _ = writeln!(out, "  %nb{ci} = mul i64 %ncap64, {sz}");
+            let _ = writeln!(out, "  %new{ci} = call ptr @__slime_try_alloc(i64 %nb{ci})");
+            let _ = writeln!(out, "  %new_null_{ci} = icmp eq ptr %new{ci}, null");
+            let _ = writeln!(out, "  br i1 %new_null_{ci}, label %realloc_rb_{pos}, label %{next_lbl}");
+            let _ = writeln!(out, "realloc_rb_{pos}:");
+            for &(prev_ci, _) in &nz_cols[..pos] {
+                let _ = writeln!(out, "  call void @__slime_free(ptr %new{prev_ci})");
+            }
+            let _ = writeln!(out, "  br label %fail");
+        }
+        let _ = writeln!(out, "realloc_commit:");
+        let _ = writeln!(out, "  %len64 = zext i32 %len to i64");
+        for &(ci, sz) in &nz_cols {
+            let _ = writeln!(out, "  %cp{ci} = getelementptr ptr, ptr %old_cols, i32 {ci}");
+            let _ = writeln!(out, "  %old{ci} = load ptr, ptr %cp{ci}{cols_tbaa}");
+            let _ = writeln!(out, "  %ob{ci} = mul i64 %len64, {sz}");
+            let _ = writeln!(out, "  call void @llvm.memcpy.p0.p0.i64(ptr %new{ci}, ptr %old{ci}, i64 %ob{ci}, i1 false)");
+            let _ = writeln!(out, "  call void @__slime_free(ptr %old{ci})");
+            let _ = writeln!(out, "  store ptr %new{ci}, ptr %cp{ci}{cols_tbaa}");
+        }
+        let _ = writeln!(out, "  store i32 %ncap, ptr %cap_p{hdr_tbaa}");
+        let _ = writeln!(out, "  br label %ok");
+    }
+    let _ = writeln!(out, "ok:");
+    let _ = writeln!(out, "  ret i1 true");
+    let _ = writeln!(out, "fail:");
+    let _ = writeln!(out, "  ret i1 false");
     let _ = writeln!(out, "}}");
 
     // 2. reserve(ptr %c, i32 %add)
@@ -160,36 +281,55 @@ pub(crate) fn emit_helpers_for_type(
     let _ = writeln!(out, "  %gt = icmp ugt i32 %base_cap, %needed");
     let _ = writeln!(out, "  %ncap0 = select i1 %gt, i32 %base_cap, i32 %needed");
     let _ = writeln!(out, "  %ncap = select i1 %twice_ovf, i32 %needed, i32 %ncap0");
-    let _ = writeln!(out, "  %ncap64 = zext i32 %ncap to i64");
-    let _ = writeln!(out, "  %cols_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 0");
-    let _ = writeln!(out, "  %old_cols = load ptr, ptr %cols_p{hdr_tbaa}");
-    let _ = writeln!(out, "  %was_null = icmp eq ptr %old_cols, null");
-    let _ = writeln!(out, "  br i1 %was_null, label %alloc_fresh, label %realloc_cols");
-    let _ = writeln!(out, "alloc_fresh:");
-    let _ = writeln!(out, "  %fcols = call ptr @__slime_alloc(i64 {})", col_count * ptr_bytes);
-    for (ci, (_, _, sz)) in col_meta.iter().enumerate() {
-        let _ = writeln!(out, "  %fb{ci} = mul i64 %ncap64, {sz}");
-        let _ = writeln!(out, "  %fc{ci} = call ptr @__slime_alloc(i64 %fb{ci})");
-        let _ = writeln!(out, "  %fcp{ci} = getelementptr ptr, ptr %fcols, i32 {ci}");
-        let _ = writeln!(out, "  store ptr %fc{ci}, ptr %fcp{ci}{cols_tbaa}");
+    if !has_nonzero_col {
+        let _ = writeln!(out, "  store i32 %ncap, ptr %cap_p{hdr_tbaa}");
+        let _ = writeln!(out, "  br label %done");
+    } else {
+        let _ = writeln!(out, "  %ncap64 = zext i32 %ncap to i64");
+        let _ = writeln!(out, "  %cols_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 0");
+        let _ = writeln!(out, "  %old_cols = load ptr, ptr %cols_p{hdr_tbaa}");
+        let _ = writeln!(out, "  %was_null = icmp eq ptr %old_cols, null");
+        let _ = writeln!(out, "  br i1 %was_null, label %alloc_fresh, label %realloc_cols");
+        let _ = writeln!(out, "alloc_fresh:");
+        let _ = writeln!(out, "  %fcols = call ptr @__slime_alloc(i64 {})", col_count * ptr_bytes);
+        for (ci, (_, _, sz)) in col_meta.iter().enumerate() {
+            let _ = writeln!(out, "  %fcp{ci} = getelementptr ptr, ptr %fcols, i32 {ci}");
+            if *sz == 0 {
+                let _ = writeln!(out, "  store ptr null, ptr %fcp{ci}{cols_tbaa}");
+            } else {
+                let _ = writeln!(out, "  %fb{ci} = mul i64 %ncap64, {sz}");
+                let _ = writeln!(out, "  %fc{ci} = call ptr @__slime_alloc(i64 %fb{ci})");
+                let _ = writeln!(out, "  store ptr %fc{ci}, ptr %fcp{ci}{cols_tbaa}");
+            }
+        }
+        let _ = writeln!(out, "  store ptr %fcols, ptr %cols_p{hdr_tbaa}");
+        let _ = writeln!(out, "  store i32 %ncap, ptr %cap_p{hdr_tbaa}");
+        let _ = writeln!(out, "  br label %done");
+        // Phase 1: allocate all replacement buffers before copying, freeing, or mutating headers.
+        let _ = writeln!(out, "realloc_cols:");
+        let _ = writeln!(out, "  %len64 = zext i32 %len to i64");
+        for (ci, (_, _, sz)) in col_meta.iter().enumerate() {
+            if *sz == 0 {
+                continue;
+            }
+            let _ = writeln!(out, "  %cp{ci} = getelementptr ptr, ptr %old_cols, i32 {ci}");
+            let _ = writeln!(out, "  %old{ci} = load ptr, ptr %cp{ci}{cols_tbaa}");
+            let _ = writeln!(out, "  %nb{ci} = mul i64 %ncap64, {sz}");
+            let _ = writeln!(out, "  %new{ci} = call ptr @__slime_alloc(i64 %nb{ci})");
+        }
+        // Phase 2: commit all copies, frees, and pointer updates.
+        for (ci, (_, _, sz)) in col_meta.iter().enumerate() {
+            if *sz == 0 {
+                continue;
+            }
+            let _ = writeln!(out, "  %ob{ci} = mul i64 %len64, {sz}");
+            let _ = writeln!(out, "  call void @llvm.memcpy.p0.p0.i64(ptr %new{ci}, ptr %old{ci}, i64 %ob{ci}, i1 false)");
+            let _ = writeln!(out, "  call void @__slime_free(ptr %old{ci})");
+            let _ = writeln!(out, "  store ptr %new{ci}, ptr %cp{ci}{cols_tbaa}");
+        }
+        let _ = writeln!(out, "  store i32 %ncap, ptr %cap_p{hdr_tbaa}");
+        let _ = writeln!(out, "  br label %done");
     }
-    let _ = writeln!(out, "  store ptr %fcols, ptr %cols_p{hdr_tbaa}");
-    let _ = writeln!(out, "  store i32 %ncap, ptr %cap_p{hdr_tbaa}");
-    let _ = writeln!(out, "  br label %done");
-    let _ = writeln!(out, "realloc_cols:");
-    let _ = writeln!(out, "  %len64 = zext i32 %len to i64");
-    for (ci, (_, _, sz)) in col_meta.iter().enumerate() {
-        let _ = writeln!(out, "  %cp{ci} = getelementptr ptr, ptr %old_cols, i32 {ci}");
-        let _ = writeln!(out, "  %old{ci} = load ptr, ptr %cp{ci}{cols_tbaa}");
-        let _ = writeln!(out, "  %nb{ci} = mul i64 %ncap64, {sz}");
-        let _ = writeln!(out, "  %new{ci} = call ptr @__slime_alloc(i64 %nb{ci})");
-        let _ = writeln!(out, "  %ob{ci} = mul i64 %len64, {sz}");
-        let _ = writeln!(out, "  call void @llvm.memcpy.p0.p0.i64(ptr %new{ci}, ptr %old{ci}, i64 %ob{ci}, i1 false)");
-        let _ = writeln!(out, "  call void @__slime_free(ptr %old{ci})");
-        let _ = writeln!(out, "  store ptr %new{ci}, ptr %cp{ci}{cols_tbaa}");
-    }
-    let _ = writeln!(out, "  store i32 %ncap, ptr %cap_p{hdr_tbaa}");
-    let _ = writeln!(out, "  br label %done");
     let _ = writeln!(out, "done:");
     let _ = writeln!(out, "  ret void");
     let _ = writeln!(out, "}}");
@@ -200,21 +340,26 @@ pub(crate) fn emit_helpers_for_type(
         "define internal void @__slime_col{etid}_write_at(ptr %c, i32 %idx, {row_ty} %val) nounwind #0 {{"
     );
     let _ = writeln!(out, "entry:");
-    let _ = writeln!(out, "  %idx64 = zext i32 %idx to i64");
-    let _ = writeln!(out, "  %cols_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 0");
-    let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
-    for (ci, (cty, orig_ty, _)) in col_meta.iter().enumerate() {
-        let ctbaa = tbaa.col_suffix(ci, orig_ty);
-        let _ = writeln!(out, "  %cp{ci} = getelementptr ptr, ptr %cols, i32 {ci}");
-        let _ = writeln!(out, "  %c{ci} = load ptr, ptr %cp{ci}{cols_tbaa}");
-        let _ = writeln!(out, "  %ep{ci} = getelementptr inbounds {cty}, ptr %c{ci}, i64 %idx64");
-        let fv = if is_struct {
-            let _ = writeln!(out, "  %f{ci} = extractvalue {row_ty} %val, {}", field_path(&layout[ci]));
-            format!("%f{ci}")
-        } else {
-            "%val".to_owned()
-        };
-        let _ = writeln!(out, "  store {cty} {fv}, ptr %ep{ci}{ctbaa}");
+    if has_nonzero_col {
+        let _ = writeln!(out, "  %idx64 = zext i32 %idx to i64");
+        let _ = writeln!(out, "  %cols_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 0");
+        let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
+        for (ci, (cty, orig_ty, sz)) in col_meta.iter().enumerate() {
+            if *sz == 0 {
+                continue;
+            }
+            let ctbaa = tbaa.col_suffix(ci, orig_ty);
+            let _ = writeln!(out, "  %cp{ci} = getelementptr ptr, ptr %cols, i32 {ci}");
+            let _ = writeln!(out, "  %c{ci} = load ptr, ptr %cp{ci}{cols_tbaa}");
+            let _ = writeln!(out, "  %ep{ci} = getelementptr inbounds {cty}, ptr %c{ci}, i64 %idx64");
+            let fv = if is_struct {
+                let _ = writeln!(out, "  %f{ci} = extractvalue {row_ty} %val, {}", field_path(&layout[ci]));
+                format!("%f{ci}")
+            } else {
+                "%val".to_owned()
+            };
+            let _ = writeln!(out, "  store {cty} {fv}, ptr %ep{ci}{ctbaa}");
+        }
     }
     let _ = writeln!(out, "  ret void");
     let _ = writeln!(out, "}}");
@@ -225,27 +370,35 @@ pub(crate) fn emit_helpers_for_type(
         "define internal {row_ty} @__slime_col{etid}_read_at(ptr %c, i32 %idx) nounwind #0 {{"
     );
     let _ = writeln!(out, "entry:");
-    let _ = writeln!(out, "  %idx64 = zext i32 %idx to i64");
-    let _ = writeln!(out, "  %cols_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 0");
-    let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
-    let mut vals = Vec::with_capacity(col_meta.len());
-    for (ci, (cty, orig_ty, _)) in col_meta.iter().enumerate() {
-        let ctbaa = tbaa.col_suffix(ci, orig_ty);
-        let _ = writeln!(out, "  %cp{ci} = getelementptr ptr, ptr %cols, i32 {ci}");
-        let _ = writeln!(out, "  %c{ci} = load ptr, ptr %cp{ci}{cols_tbaa}");
-        let _ = writeln!(out, "  %ep{ci} = getelementptr inbounds {cty}, ptr %c{ci}, i64 %idx64");
-        let _ = writeln!(out, "  %lv{ci} = load {cty}, ptr %ep{ci}{ctbaa}");
-        vals.push(format!("%lv{ci}"));
-    }
-    if is_struct {
-        let mut cur = "undef".to_owned();
-        for (ci, v) in vals.iter().enumerate() {
-            let _ = writeln!(out, "  %agg{ci} = insertvalue {row_ty} {cur}, {} {v}, {}", col_meta[ci].0, field_path(&layout[ci]));
-            cur = format!("%agg{ci}");
-        }
-        let _ = writeln!(out, "  ret {row_ty} {cur}");
+    if !has_nonzero_col {
+        let _ = writeln!(out, "  ret {row_ty} zeroinitializer");
     } else {
-        let _ = writeln!(out, "  ret {row_ty} {}", vals[0]);
+        let _ = writeln!(out, "  %idx64 = zext i32 %idx to i64");
+        let _ = writeln!(out, "  %cols_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 0");
+        let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
+        let mut vals = Vec::with_capacity(col_meta.len());
+        for (ci, (cty, orig_ty, sz)) in col_meta.iter().enumerate() {
+            if *sz == 0 {
+                vals.push("zeroinitializer".to_owned());
+                continue;
+            }
+            let ctbaa = tbaa.col_suffix(ci, orig_ty);
+            let _ = writeln!(out, "  %cp{ci} = getelementptr ptr, ptr %cols, i32 {ci}");
+            let _ = writeln!(out, "  %c{ci} = load ptr, ptr %cp{ci}{cols_tbaa}");
+            let _ = writeln!(out, "  %ep{ci} = getelementptr inbounds {cty}, ptr %c{ci}, i64 %idx64");
+            let _ = writeln!(out, "  %lv{ci} = load {cty}, ptr %ep{ci}{ctbaa}");
+            vals.push(format!("%lv{ci}"));
+        }
+        if is_struct {
+            let mut cur = "undef".to_owned();
+            for (ci, v) in vals.iter().enumerate() {
+                let _ = writeln!(out, "  %agg{ci} = insertvalue {row_ty} {cur}, {} {v}, {}", col_meta[ci].0, field_path(&layout[ci]));
+                cur = format!("%agg{ci}");
+            }
+            let _ = writeln!(out, "  ret {row_ty} {cur}");
+        } else {
+            let _ = writeln!(out, "  ret {row_ty} {}", vals[0]);
+        }
     }
     let _ = writeln!(out, "}}");
 
@@ -284,26 +437,31 @@ pub(crate) fn emit_helpers_for_type(
     let _ = writeln!(out, "  %ok = icmp ult i32 %len, %cap");
     let _ = writeln!(out, "  br i1 %ok, label %ins, label %full");
     let _ = writeln!(out, "ins:");
-    let _ = writeln!(out, "  %cols_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 0");
-    let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
-    let _ = writeln!(
-        out,
-        "  call void @llvm.assume(i1 true) [ \"nonnull\"(ptr %cols), \"dereferenceable\"(ptr %cols, i64 {}) ]",
-        col_count * ptr_bytes
-    );
-    let _ = writeln!(out, "  %idx64 = zext i32 %len to i64");
-    for (ci, (cty, orig_ty, _)) in col_meta.iter().enumerate() {
-        let ctbaa = tbaa.col_suffix(ci, orig_ty);
-        let _ = writeln!(out, "  %cp{ci} = getelementptr inbounds ptr, ptr %cols, i32 {ci}");
-        let _ = writeln!(out, "  %c{ci} = load ptr, ptr %cp{ci}{cols_tbaa}");
-        let _ = writeln!(out, "  %ep{ci} = getelementptr inbounds {cty}, ptr %c{ci}, i64 %idx64");
-        let fv = if is_struct {
-            let _ = writeln!(out, "  %f{ci} = extractvalue {row_ty} %val, {}", field_path(&layout[ci]));
-            format!("%f{ci}")
-        } else {
-            "%val".to_owned()
-        };
-        let _ = writeln!(out, "  store {cty} {fv}, ptr %ep{ci}{ctbaa}");
+    if has_nonzero_col {
+        let _ = writeln!(out, "  %cols_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 0");
+        let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
+        let _ = writeln!(
+            out,
+            "  call void @llvm.assume(i1 true) [ \"nonnull\"(ptr %cols), \"dereferenceable\"(ptr %cols, i64 {}) ]",
+            col_count * ptr_bytes
+        );
+        let _ = writeln!(out, "  %idx64 = zext i32 %len to i64");
+        for (ci, (cty, orig_ty, sz)) in col_meta.iter().enumerate() {
+            if *sz == 0 {
+                continue;
+            }
+            let ctbaa = tbaa.col_suffix(ci, orig_ty);
+            let _ = writeln!(out, "  %cp{ci} = getelementptr inbounds ptr, ptr %cols, i32 {ci}");
+            let _ = writeln!(out, "  %c{ci} = load ptr, ptr %cp{ci}{cols_tbaa}");
+            let _ = writeln!(out, "  %ep{ci} = getelementptr inbounds {cty}, ptr %c{ci}, i64 %idx64");
+            let fv = if is_struct {
+                let _ = writeln!(out, "  %f{ci} = extractvalue {row_ty} %val, {}", field_path(&layout[ci]));
+                format!("%f{ci}")
+            } else {
+                "%val".to_owned()
+            };
+            let _ = writeln!(out, "  store {cty} {fv}, ptr %ep{ci}{ctbaa}");
+        }
     }
     let _ = writeln!(out, "  %nlen = add nuw i32 %len, 1");
     let _ = writeln!(out, "  store i32 %nlen, ptr %len_p{hdr_tbaa}");
@@ -342,18 +500,23 @@ pub(crate) fn emit_helpers_for_type(
     let _ = writeln!(out, "  %has_tail = icmp ne i32 %tail, 0");
     let _ = writeln!(out, "  br i1 %has_tail, label %shift, label %done");
     let _ = writeln!(out, "shift:");
-    let _ = writeln!(out, "  %cols_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 0");
-    let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
-    let _ = writeln!(out, "  %idx64 = zext i32 %idx to i64");
-    let _ = writeln!(out, "  %src64 = add i64 %idx64, 1");
-    let _ = writeln!(out, "  %tail64 = zext i32 %tail to i64");
-    for (ci, (cty, _, sz)) in col_meta.iter().enumerate() {
-        let _ = writeln!(out, "  %cp{ci} = getelementptr ptr, ptr %cols, i32 {ci}");
-        let _ = writeln!(out, "  %c{ci} = load ptr, ptr %cp{ci}{cols_tbaa}");
-        let _ = writeln!(out, "  %dp{ci} = getelementptr {cty}, ptr %c{ci}, i64 %idx64");
-        let _ = writeln!(out, "  %sp{ci} = getelementptr {cty}, ptr %c{ci}, i64 %src64");
-        let _ = writeln!(out, "  %mb{ci} = mul i64 %tail64, {sz}");
-        let _ = writeln!(out, "  call void @llvm.memmove.p0.p0.i64(ptr %dp{ci}, ptr %sp{ci}, i64 %mb{ci}, i1 false)");
+    if has_nonzero_col {
+        let _ = writeln!(out, "  %cols_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 0");
+        let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
+        let _ = writeln!(out, "  %idx64 = zext i32 %idx to i64");
+        let _ = writeln!(out, "  %src64 = add i64 %idx64, 1");
+        let _ = writeln!(out, "  %tail64 = zext i32 %tail to i64");
+        for (ci, (cty, _, sz)) in col_meta.iter().enumerate() {
+            if *sz == 0 {
+                continue;
+            }
+            let _ = writeln!(out, "  %cp{ci} = getelementptr ptr, ptr %cols, i32 {ci}");
+            let _ = writeln!(out, "  %c{ci} = load ptr, ptr %cp{ci}{cols_tbaa}");
+            let _ = writeln!(out, "  %dp{ci} = getelementptr {cty}, ptr %c{ci}, i64 %idx64");
+            let _ = writeln!(out, "  %sp{ci} = getelementptr {cty}, ptr %c{ci}, i64 %src64");
+            let _ = writeln!(out, "  %mb{ci} = mul i64 %tail64, {sz}");
+            let _ = writeln!(out, "  call void @llvm.memmove.p0.p0.i64(ptr %dp{ci}, ptr %sp{ci}, i64 %mb{ci}, i1 false)");
+        }
     }
     let _ = writeln!(out, "  br label %done");
     let _ = writeln!(out, "done:");
@@ -441,19 +604,31 @@ pub(crate) fn emit_helpers_for_type(
         let _ = writeln!(out, "  %is_z = icmp eq i32 %cap0, 0");
         let _ = writeln!(out, "  %cap = select i1 %is_z, i32 4, i32 %cap0");
         let _ = writeln!(out, "  %cap64 = zext i32 %cap to i64");
-        let _ = writeln!(out, "  %null_cols = icmp eq ptr %cols0, null");
-        let _ = writeln!(out, "  br i1 %null_cols, label %alloc_cols, label %have_cols");
-        let _ = writeln!(out, "alloc_cols:");
-        let _ = writeln!(out, "  %fcols = call ptr @__slime_alloc(i64 {})", col_count * ptr_bytes);
-        for (ci, (_, _, sz)) in col_meta.iter().enumerate() {
-            let _ = writeln!(out, "  %fb{ci} = mul i64 %cap64, {sz}");
-            let _ = writeln!(out, "  %fc{ci} = call ptr @__slime_alloc(i64 %fb{ci})");
-            let _ = writeln!(out, "  %fcp{ci} = getelementptr ptr, ptr %fcols, i32 {ci}");
-            let _ = writeln!(out, "  store ptr %fc{ci}, ptr %fcp{ci}{cols_tbaa}");
+        if !has_nonzero_col {
+            let _ = writeln!(out, "  br label %have_cols");
+            let _ = writeln!(out, "alloc_cols:");
+            let _ = writeln!(out, "  br label %have_cols");
+            let _ = writeln!(out, "have_cols:");
+            let _ = writeln!(out, "  %cols = phi ptr [ null, %entry ], [ null, %alloc_cols ]");
+        } else {
+            let _ = writeln!(out, "  %null_cols = icmp eq ptr %cols0, null");
+            let _ = writeln!(out, "  br i1 %null_cols, label %alloc_cols, label %have_cols");
+            let _ = writeln!(out, "alloc_cols:");
+            let _ = writeln!(out, "  %fcols = call ptr @__slime_alloc(i64 {})", col_count * ptr_bytes);
+            for (ci, (_, _, sz)) in col_meta.iter().enumerate() {
+                let _ = writeln!(out, "  %fcp{ci} = getelementptr ptr, ptr %fcols, i32 {ci}");
+                if *sz == 0 {
+                    let _ = writeln!(out, "  store ptr null, ptr %fcp{ci}{cols_tbaa}");
+                } else {
+                    let _ = writeln!(out, "  %fb{ci} = mul i64 %cap64, {sz}");
+                    let _ = writeln!(out, "  %fc{ci} = call ptr @__slime_alloc(i64 %fb{ci})");
+                    let _ = writeln!(out, "  store ptr %fc{ci}, ptr %fcp{ci}{cols_tbaa}");
+                }
+            }
+            let _ = writeln!(out, "  br label %have_cols");
+            let _ = writeln!(out, "have_cols:");
+            let _ = writeln!(out, "  %cols = phi ptr [ %cols0, %entry ], [ %fcols, %alloc_cols ]");
         }
-        let _ = writeln!(out, "  br label %have_cols");
-        let _ = writeln!(out, "have_cols:");
-        let _ = writeln!(out, "  %cols = phi ptr [ %cols0, %entry ], [ %fcols, %alloc_cols ]");
         let _ = writeln!(out, "  %sb = mul i64 %cap64, 12");
         let _ = writeln!(out, "  %slots = call ptr @__slime_alloc(i64 %sb)");
         let _ = writeln!(out, "  %db = mul i64 %cap64, 4");

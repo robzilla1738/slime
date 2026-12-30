@@ -1,0 +1,24 @@
+extern "c" {
+    fn compressBound(source_len: u64) -> u64
+    fn compress(dest: MutPtr<u8>, dest_len: MutPtr<u64>, source: Ptr<u8>, source_len: u64) -> i32
+    fn uncompress(dest: MutPtr<u8>, dest_len: MutPtr<u64>, source: Ptr<u8>, source_len: u64) -> i32
+}
+
+pub fn main() {
+    let msg = "slime zlib roundtrip test slime zlib roundtrip test slime zlib roundtrip test"
+    let src = msg.as_bytes()
+    let bound = compressBound(src.len().to_u64())
+    let mut comp: Vec<u8> = Vec.with_capacity(bound.to_usize())
+    for _ in 0usize..bound.to_usize() {
+        comp.push(0u8)
+    }
+    let mut comp_len = bound
+    let rc1 = compress(mut comp, mut comp_len, src, src.len().to_u64())
+    let mut out: Vec<u8> = Vec.with_capacity(src.len())
+    for _ in 0usize..src.len() {
+        out.push(0u8)
+    }
+    let mut out_len = src.len().to_u64()
+    let rc2 = uncompress(mut out, mut out_len, comp, comp_len)
+    println("rc1={rc1} rc2={rc2} smaller={comp_len < src.len().to_u64()} same={out_len == src.len().to_u64()}")
+}

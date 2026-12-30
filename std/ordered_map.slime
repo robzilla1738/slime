@@ -1,0 +1,360 @@
+//! Layer 2 key-sorted balanced AA-tree `OrderedMap<K, V>` (`K: Ord + Copy, V: Copy`).
+//!
+//! Arena-backed with free-list slot reuse: zero `trusted` code, no recursive
+//! pointers, and bounded worst-case height `<= 2 * log2(n + 1)`.
+//! Iteration (`omap_keys`, `omap_values`, `omap_range_keys`) always yields
+//! strictly ascending key order for exact deterministic replay.
+//! Complexity: `insert`/`get`/`remove`/`min`/`max` O(log n), range O(log n + k).
+
+@copy
+pub struct OmNode<K, V> {
+    key: K,
+    val: V,
+    left: usize,
+    right: usize,
+    level: u32,
+}
+
+pub struct OrderedMap<K, V> {
+    nodes: Vec<OmNode<K, V>>,
+    root: usize,
+    free_head: usize,
+    live: usize,
+}
+
+const OM_NONE: usize = 0usize
+
+// Node index 0 is reserved as the sentinel so valid slots are 1-based.
+pub fn omap_new<K: Ord, V: Copy>() -> OrderedMap<K, V> {
+    let nodes: Vec<OmNode<K, V>> = Vec.new()
+    OrderedMap { nodes: nodes, root: OM_NONE, free_head: OM_NONE, live: 0usize }
+}
+
+@no_alloc
+pub fn omap_len<K: Ord, V: Copy>(m: OrderedMap<K, V>) -> usize {
+    m.live
+}
+
+@no_alloc
+pub fn omap_is_empty<K: Ord, V: Copy>(m: OrderedMap<K, V>) -> bool {
+    m.live == 0usize
+}
+
+@no_alloc
+fn om_level<K: Ord, V: Copy>(m: OrderedMap<K, V>, id: usize) -> u32 {
+    if id == OM_NONE { 0u32 } else { m.nodes[id - 1usize].level }
+}
+
+@no_alloc
+fn om_skew<K: Ord, V: Copy>(mut m: OrderedMap<K, V>, t: usize) -> usize {
+    if t == OM_NONE {
+        return OM_NONE
+    }
+    let tn = m.nodes[t - 1usize]
+    if tn.left == OM_NONE {
+        return t
+    }
+    let ln = m.nodes[tn.left - 1usize]
+    if ln.level != tn.level {
+        return t
+    }
+    let l = tn.left
+    m.nodes[t - 1usize] = OmNode { key: tn.key, val: tn.val, left: ln.right, right: tn.right, level: tn.level }
+    m.nodes[l - 1usize] = OmNode { key: ln.key, val: ln.val, left: ln.left, right: t, level: ln.level }
+    l
+}
+
+@no_alloc
+fn om_split<K: Ord, V: Copy>(mut m: OrderedMap<K, V>, t: usize) -> usize {
+    if t == OM_NONE {
+        return OM_NONE
+    }
+    let tn = m.nodes[t - 1usize]
+    if tn.right == OM_NONE {
+        return t
+    }
+    let rn = m.nodes[tn.right - 1usize]
+    if rn.right == OM_NONE {
+        return t
+    }
+    if om_level(m, rn.right) != tn.level {
+        return t
+    }
+    let r = tn.right
+    m.nodes[t - 1usize] = OmNode { key: tn.key, val: tn.val, left: tn.left, right: rn.left, level: tn.level }
+    m.nodes[r - 1usize] = OmNode { key: rn.key, val: rn.val, left: t, right: rn.right, level: rn.level + 1u32 }
+    r
+}
+
+fn om_alloc<K: Ord, V: Copy>(mut m: OrderedMap<K, V>, key: K, val: V) -> usize {
+    if m.free_head != OM_NONE {
+        let id = m.free_head
+        let next = m.nodes[id - 1usize].right
+        m.free_head = next
+        m.nodes[id - 1usize] = OmNode { key: key, val: val, left: OM_NONE, right: OM_NONE, level: 1u32 }
+        return id
+    }
+    m.nodes.push(OmNode { key: key, val: val, left: OM_NONE, right: OM_NONE, level: 1u32 })
+    m.nodes.len()
+}
+
+@no_alloc
+fn om_free<K: Ord, V: Copy>(mut m: OrderedMap<K, V>, id: usize) {
+    let n = m.nodes[id - 1usize]
+    m.nodes[id - 1usize] = OmNode { key: n.key, val: n.val, left: OM_NONE, right: m.free_head, level: 0u32 }
+    m.free_head = id
+}
+
+fn om_insert_at<K: Ord, V: Copy>(mut m: OrderedMap<K, V>, t: usize, key: K, val: V) -> (usize, Option<V>) {
+    if t == OM_NONE {
+        m.live += 1usize
+        return (om_alloc(mut m, key, val), None)
+    }
+    let cur = m.nodes[t - 1usize]
+    let mut prev: Option<V> = None
+    if key < cur.key {
+        let (nl, p) = om_insert_at(mut m, cur.left, key, val)
+        prev = p
+        let refreshed = m.nodes[t - 1usize]
+        m.nodes[t - 1usize] = OmNode { key: refreshed.key, val: refreshed.val, left: nl, right: refreshed.right, level: refreshed.level }
+    } else if key > cur.key {
+        let (nr, p) = om_insert_at(mut m, cur.right, key, val)
+        prev = p
+        let refreshed = m.nodes[t - 1usize]
+        m.nodes[t - 1usize] = OmNode { key: refreshed.key, val: refreshed.val, left: refreshed.left, right: nr, level: refreshed.level }
+    } else {
+        m.nodes[t - 1usize] = OmNode { key: cur.key, val: val, left: cur.left, right: cur.right, level: cur.level }
+        return (t, Some(cur.val))
+    }
+    let skewed = om_skew(mut m, t)
+    let split = om_split(mut m, skewed)
+    (split, prev)
+}
+
+/// Inserts `(key, val)`; returns the previous value when replacing `key`.
+pub fn omap_insert<K: Ord, V: Copy>(mut m: OrderedMap<K, V>, key: K, val: V) -> Option<V> {
+    let (root, prev) = om_insert_at(mut m, m.root, key, val)
+    m.root = root
+    prev
+}
+
+@no_alloc
+pub fn omap_get<K: Ord, V: Copy>(m: OrderedMap<K, V>, key: K) -> Option<V> {
+    let mut cur = m.root
+    while cur != OM_NONE {
+        let n = m.nodes[cur - 1usize]
+        if key < n.key {
+            cur = n.left
+        } else if key > n.key {
+            cur = n.right
+        } else {
+            return Some(n.val)
+        }
+    }
+    None
+}
+
+@no_alloc
+pub fn omap_contains<K: Ord, V: Copy>(m: OrderedMap<K, V>, key: K) -> bool {
+    omap_get(m, key).is_some()
+}
+
+@no_alloc
+fn om_decrease_level<K: Ord, V: Copy>(mut m: OrderedMap<K, V>, t: usize) {
+    let tn = m.nodes[t - 1usize]
+    let ll = om_level(m, tn.left)
+    let rl = om_level(m, tn.right)
+    let min_child = if ll < rl { ll } else { rl }
+    let want = min_child + 1u32
+    if want < tn.level {
+        m.nodes[t - 1usize] = OmNode { key: tn.key, val: tn.val, left: tn.left, right: tn.right, level: want }
+        if tn.right != OM_NONE {
+            let rn = m.nodes[tn.right - 1usize]
+            if want < rn.level {
+                m.nodes[tn.right - 1usize] = OmNode { key: rn.key, val: rn.val, left: rn.left, right: rn.right, level: want }
+            }
+        }
+    }
+}
+
+@no_alloc
+fn om_remove_at<K: Ord, V: Copy>(mut m: OrderedMap<K, V>, t: usize, key: K) -> (usize, Option<V>) {
+    if t == OM_NONE {
+        return (OM_NONE, None)
+    }
+    let cur = m.nodes[t - 1usize]
+    let mut removed: Option<V> = None
+    let mut root = t
+    if key < cur.key {
+        let (nl, r) = om_remove_at(mut m, cur.left, key)
+        removed = r
+        m.nodes[t - 1usize] = OmNode { key: cur.key, val: cur.val, left: nl, right: cur.right, level: cur.level }
+    } else if key > cur.key {
+        let (nr, r) = om_remove_at(mut m, cur.right, key)
+        removed = r
+        m.nodes[t - 1usize] = OmNode { key: cur.key, val: cur.val, left: cur.left, right: nr, level: cur.level }
+    } else {
+        removed = Some(cur.val)
+        if cur.left == OM_NONE && cur.right == OM_NONE {
+            om_free(mut m, t)
+            m.live -= 1usize
+            return (OM_NONE, removed)
+        }
+        if cur.left == OM_NONE {
+            let mut succ = cur.right
+            while m.nodes[succ - 1usize].left != OM_NONE {
+                succ = m.nodes[succ - 1usize].left
+            }
+            let sn = m.nodes[succ - 1usize]
+            let (nr, _) = om_remove_at(mut m, cur.right, sn.key)
+            m.nodes[t - 1usize] = OmNode { key: sn.key, val: sn.val, left: OM_NONE, right: nr, level: cur.level }
+        } else {
+            let mut pred = cur.left
+            while m.nodes[pred - 1usize].right != OM_NONE {
+                pred = m.nodes[pred - 1usize].right
+            }
+            let pn = m.nodes[pred - 1usize]
+            let (nl, _) = om_remove_at(mut m, cur.left, pn.key)
+            m.nodes[t - 1usize] = OmNode { key: pn.key, val: pn.val, left: nl, right: cur.right, level: cur.level }
+        }
+    }
+    if removed.is_none() {
+        return (root, None)
+    }
+    om_decrease_level(mut m, root)
+    root = om_skew(mut m, root)
+    let r1 = m.nodes[root - 1usize]
+    let nr1 = om_skew(mut m, r1.right)
+    m.nodes[root - 1usize] = OmNode { key: r1.key, val: r1.val, left: r1.left, right: nr1, level: r1.level }
+    if nr1 != OM_NONE {
+        let r2 = m.nodes[nr1 - 1usize]
+        let nr2 = om_skew(mut m, r2.right)
+        m.nodes[nr1 - 1usize] = OmNode { key: r2.key, val: r2.val, left: r2.left, right: nr2, level: r2.level }
+    }
+    root = om_split(mut m, root)
+    let s1 = m.nodes[root - 1usize]
+    let ns1 = om_split(mut m, s1.right)
+    m.nodes[root - 1usize] = OmNode { key: s1.key, val: s1.val, left: s1.left, right: ns1, level: s1.level }
+    (root, removed)
+}
+
+@no_alloc
+pub fn omap_remove<K: Ord, V: Copy>(mut m: OrderedMap<K, V>, key: K) -> Option<V> {
+    let (root, removed) = om_remove_at(mut m, m.root, key)
+    m.root = root
+    removed
+}
+
+@no_alloc
+pub fn omap_min<K: Ord, V: Copy>(m: OrderedMap<K, V>) -> Option<(K, V)> {
+    if m.root == OM_NONE {
+        return None
+    }
+    let mut cur = m.root
+    while m.nodes[cur - 1usize].left != OM_NONE {
+        cur = m.nodes[cur - 1usize].left
+    }
+    let n = m.nodes[cur - 1usize]
+    Some((n.key, n.val))
+}
+
+@no_alloc
+pub fn omap_max<K: Ord, V: Copy>(m: OrderedMap<K, V>) -> Option<(K, V)> {
+    if m.root == OM_NONE {
+        return None
+    }
+    let mut cur = m.root
+    while m.nodes[cur - 1usize].right != OM_NONE {
+        cur = m.nodes[cur - 1usize].right
+    }
+    let n = m.nodes[cur - 1usize]
+    Some((n.key, n.val))
+}
+
+/// Returns all keys in `[lo, hi]` in strictly ascending order (iterative walk).
+pub fn omap_range_keys<K: Ord, V: Copy>(m: OrderedMap<K, V>, lo: K, hi: K) -> Vec<K> {
+    let mut out: Vec<K> = Vec.new()
+    if m.root == OM_NONE || lo > hi {
+        return out
+    }
+    let mut stack: Vec<usize> = Vec.new()
+    let mut cur = m.root
+    while cur != OM_NONE || stack.len() > 0usize {
+        while cur != OM_NONE {
+            let n = m.nodes[cur - 1usize]
+            stack.push(cur)
+            if n.key > lo {
+                cur = n.left
+            } else {
+                cur = OM_NONE
+            }
+        }
+        let Some(id) = stack.pop() else { break }
+        let n = m.nodes[id - 1usize]
+        if n.key >= lo && n.key <= hi {
+            out.push(n.key)
+        }
+        if n.key < hi {
+            cur = n.right
+        }
+    }
+    out
+}
+
+/// Returns all keys in strictly ascending order (iterative in-order walk).
+pub fn omap_keys<K: Ord, V: Copy>(m: OrderedMap<K, V>) -> Vec<K> {
+    let mut out: Vec<K> = Vec.with_capacity(m.live)
+    let mut stack: Vec<usize> = Vec.new()
+    let mut cur = m.root
+    while cur != OM_NONE || stack.len() > 0usize {
+        while cur != OM_NONE {
+            stack.push(cur)
+            cur = m.nodes[cur - 1usize].left
+        }
+        let Some(id) = stack.pop() else { break }
+        let n = m.nodes[id - 1usize]
+        out.push(n.key)
+        cur = n.right
+    }
+    out
+}
+
+/// Returns all values ordered by ascending key (iterative in-order walk).
+pub fn omap_values<K: Ord, V: Copy>(m: OrderedMap<K, V>) -> Vec<V> {
+    let mut out: Vec<V> = Vec.with_capacity(m.live)
+    let mut stack: Vec<usize> = Vec.new()
+    let mut cur = m.root
+    while cur != OM_NONE || stack.len() > 0usize {
+        while cur != OM_NONE {
+            stack.push(cur)
+            cur = m.nodes[cur - 1usize].left
+        }
+        let Some(id) = stack.pop() else { break }
+        let n = m.nodes[id - 1usize]
+        out.push(n.val)
+        cur = n.right
+    }
+    out
+}
+
+test "ordered_map aa-tree sorted order replace remove and range" {
+    let mut m: OrderedMap<i32, i32> = omap_new()
+    assert omap_insert(mut m, 30, 3) == None
+    assert omap_insert(mut m, 10, 1) == None
+    assert omap_insert(mut m, 20, 2) == None
+    assert omap_insert(mut m, 5, 0) == None
+    assert omap_insert(mut m, 25, 9) == None
+    assert omap_insert(mut m, 20, 22) == Some(2)
+    assert omap_len(m) == 5usize
+    assert omap_get(m, 20) == Some(22)
+    assert omap_min(m) == Some((5, 0))
+    assert omap_max(m) == Some((30, 3))
+    let ks = omap_keys(m)
+    assert ks[0usize] == 5 && ks[1usize] == 10 && ks[2usize] == 20 && ks[3usize] == 25 && ks[4usize] == 30
+    let rq = omap_range_keys(m, 10, 25)
+    assert rq.len() == 3usize && rq[0usize] == 10 && rq[2usize] == 25
+    assert omap_remove(mut m, 20) == Some(22)
+    assert omap_remove(mut m, 99) == None
+    assert omap_len(m) == 4usize
+    assert !omap_contains(m, 20)
+}

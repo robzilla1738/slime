@@ -121,6 +121,8 @@ pub struct TypeLayoutReport {
     pub source_span: (u32, u32),
     /// Total in-memory size in bytes on `target`.
     pub cpu_size_bytes: u32,
+    /// True iff this type occupies zero bytes (`size == 0`, zero heap backing needed).
+    pub is_zst: bool,
     /// Required in-memory alignment in bytes on `target`.
     pub cpu_align_bytes: u32,
     /// Total internal + trailing padding bytes in AoS CPU layout.
@@ -171,6 +173,61 @@ pub struct AllocationChain {
     pub suggested_alternative: String,
 }
 
+/// Category for copying, borrowing/aliasing, and shared-ownership cost visibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnershipCostKind {
+    /// Value copy exceeding 64 bytes (or aggregate clone).
+    LargeCopy,
+    /// Zero-copy borrow or slice/column view.
+    BorrowView,
+    /// Operation guarded by runtime aliasing or handle exclusivity checks.
+    RuntimeAliasCheck,
+    /// Atomic refcounted `Shared<T>` / `Weak<T>` operation.
+    SharedAtomic,
+    /// Heap-allocated `Box<dyn Trait>` with dynamic dispatch.
+    BoxDyn,
+}
+
+impl OwnershipCostKind {
+    /// Canonical lowercase label emitted in JSON and human cost reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OwnershipCostKind::LargeCopy => "large_copy",
+            OwnershipCostKind::BorrowView => "borrow_view",
+            OwnershipCostKind::RuntimeAliasCheck => "runtime_alias_check",
+            OwnershipCostKind::SharedAtomic => "shared_atomic",
+            OwnershipCostKind::BoxDyn => "box_dyn",
+        }
+    }
+}
+
+/// One copying, aliasing, borrow-view, or shared-ownership cost entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnershipCostEntry {
+    /// Enclosing function name.
+    pub func_name: String,
+    /// Cost category.
+    pub kind: OwnershipCostKind,
+    /// Specific MIR/language operation label.
+    pub op: String,
+    /// Conservative estimated copied/affected bytes (`0` for zero-copy views/atomics).
+    pub estimated_bytes: Option<u32>,
+    /// True if the operation may heap-allocate.
+    pub allocates: bool,
+    /// True if the operation performs atomic refcount RMW traffic.
+    pub atomic: bool,
+    /// Short cost explanation.
+    pub note: String,
+    /// Source file path.
+    pub file: String,
+    /// 1-based line number.
+    pub line: u32,
+    /// 1-based column number.
+    pub col: u32,
+    /// Byte span `(start, end)`.
+    pub span: (u32, u32),
+}
+
 /// Allocation explanation report (`slime query --explain-allocation` / `slime/explainAllocation`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AllocationReport {
@@ -184,6 +241,8 @@ pub struct AllocationReport {
     pub allocation_free: bool,
     /// Ordered shortest-path allocation chains.
     pub chains: Vec<AllocationChain>,
+    /// Copying, aliasing, borrow-view, and shared-ownership cost entries.
+    pub ownership_costs: Vec<OwnershipCostEntry>,
 }
 
 /// Deterministic bounded/stack alternative recommendation for an allocation kind.
@@ -196,7 +255,7 @@ pub fn suggested_alternative_for(alloc_kind: &str) -> &'static str {
             "Read the provider outside the allocation-free path and pass its result as a value."
         }
         "TableInsert" => {
-            "Preallocate with table.<T>.with_capacity(N) outside the hot loop and use table.try_insert(val) (returns Result<Id<T>, T> without growing)."
+            "Preallocate with table.<T>.with_capacity(N) outside the hot loop and use table.try_insert(val) (returns Result<Id<T>, CapacityError> without growing)."
         }
         "TableNew" | "TableReserve" => {
             "Hoist table allocation into initialization and pass `mut tbl: table<T>` into the hot function."
@@ -481,6 +540,7 @@ pub fn build_struct_layout_report(
         source_file: source_file.to_string(),
         source_span,
         cpu_size_bytes: cpu_size,
+        is_zst: cpu_size == 0,
         cpu_align_bytes: cpu_align,
         total_padding_bytes,
         soa_row_stride_bytes: if soa_ok { Some(soa_row_stride) } else { None },
@@ -575,6 +635,7 @@ pub fn build_enum_layout_report(
         source_file: source_file.to_string(),
         source_span,
         cpu_size_bytes: cpu_size,
+        is_zst: cpu_size == 0,
         cpu_align_bytes: cpu_align,
         total_padding_bytes,
         soa_row_stride_bytes: None,
@@ -811,6 +872,9 @@ pub fn format_type_layout_human(r: &TypeLayoutReport) -> String {
         "  CPU size: {} B | align: {} B | padding: {} B",
         r.cpu_size_bytes, r.cpu_align_bytes, r.total_padding_bytes
     );
+    if r.is_zst {
+        let _ = writeln!(out, "  Zero-sized layout (ZST): 0 B, zero backing allocation");
+    }
     if let Some(stride) = r.soa_row_stride_bytes {
         let _ = writeln!(out, "  SoA row stride: {stride} B");
     }
@@ -863,7 +927,7 @@ pub fn format_type_layout_json(r: &TypeLayoutReport) -> String {
     let mut out = String::with_capacity(1024);
     let _ = write!(
         out,
-        "{{\"schema_version\":{},\"type_name\":\"{}\",\"kind\":\"{}\",\"target\":\"{}\",\"owner_package\":\"{}\",\"source_file\":\"{}\",\"source_span\":[{},{}],\"cpu_size_bytes\":{},\"cpu_align_bytes\":{},\"total_padding_bytes\":{},\"soa_row_stride_bytes\":",
+        "{{\"schema_version\":{},\"type_name\":\"{}\",\"kind\":\"{}\",\"target\":\"{}\",\"owner_package\":\"{}\",\"source_file\":\"{}\",\"source_span\":[{},{}],\"cpu_size_bytes\":{},\"is_zst\":{},\"cpu_align_bytes\":{},\"total_padding_bytes\":{},\"soa_row_stride_bytes\":",
         r.schema_version,
         json_escape(&r.type_name),
         json_escape(&r.kind),
@@ -873,6 +937,7 @@ pub fn format_type_layout_json(r: &TypeLayoutReport) -> String {
         r.source_span.0,
         r.source_span.1,
         r.cpu_size_bytes,
+        r.is_zst,
         r.cpu_align_bytes,
         r.total_padding_bytes,
     );
@@ -942,7 +1007,6 @@ pub fn format_allocation_report_human(r: &AllocationReport) -> String {
     );
     if r.chains.is_empty() {
         let _ = writeln!(out, "  No heap allocations or unprovable indirect calls reachable.");
-        return out;
     }
     for c in &r.chains {
         let tag = if c.violates_no_alloc { "VIOLATION" } else { "ALLOC" };
@@ -962,6 +1026,28 @@ pub fn format_allocation_report_human(r: &AllocationReport) -> String {
             let _ = writeln!(out, "    specialization: {spec}");
         }
         let _ = writeln!(out, "    suggestion: {}", c.suggested_alternative);
+    }
+    if !r.ownership_costs.is_empty() {
+        let _ = writeln!(out, "Ownership / copy / alias costs:");
+        for oc in &r.ownership_costs {
+            let bytes = oc
+                .estimated_bytes
+                .map_or_else(|| "dynamic".to_string(), |b| format!("{b} B"));
+            let _ = writeln!(
+                out,
+                "  [{}] {}::{} ({}, alloc={}, atomic={}) at {}:{}:{} — {}",
+                oc.kind.as_str(),
+                oc.func_name,
+                oc.op,
+                bytes,
+                oc.allocates,
+                oc.atomic,
+                oc.file,
+                oc.line,
+                oc.col,
+                oc.note
+            );
+        }
     }
     out
 }
@@ -1020,6 +1106,32 @@ pub fn format_allocation_report_json(r: &AllocationReport) -> String {
             out,
             ",\"suggested_alternative\":\"{}\"}}",
             json_escape(&c.suggested_alternative)
+        );
+    }
+    out.push_str("],\"ownership_costs\":[");
+    for (i, oc) in r.ownership_costs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"func_name\":\"{}\",\"kind\":\"{}\",\"op\":\"{}\",\"estimated_bytes\":",
+            json_escape(&oc.func_name),
+            oc.kind.as_str(),
+            json_escape(&oc.op),
+        );
+        write_opt_u32(&mut out, oc.estimated_bytes);
+        let _ = write!(
+            out,
+            ",\"allocates\":{},\"atomic\":{},\"note\":\"{}\",\"file\":\"{}\",\"line\":{},\"col\":{},\"span\":[{},{}]}}",
+            oc.allocates,
+            oc.atomic,
+            json_escape(&oc.note),
+            json_escape(&oc.file),
+            oc.line,
+            oc.col,
+            oc.span.0,
+            oc.span.1,
         );
     }
     out.push_str("]}");

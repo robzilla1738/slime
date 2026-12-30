@@ -1,0 +1,24 @@
+struct CartItem {
+    name: String,
+    qty: i64,
+    unit_cents: i64,
+}
+
+pub fn main() {
+    let mut items: Vec<CartItem> = Vec.new()
+    items.push(CartItem { name: String.from("apples"), qty: 4i64, unit_cents: 125i64 })
+    items.push(CartItem { name: String.from("bread"), qty: 2i64, unit_cents: 350i64 })
+    items.push(CartItem { name: String.from("coffee"), qty: 1i64, unit_cents: 1200i64 })
+
+    let mut subtotal = 0i64
+    for i in 0usize..items.len() {
+        let line = items[i].qty * items[i].unit_cents
+        subtotal += line
+        println("{items[i].name}: {items[i].qty} x {items[i].unit_cents} = {line}")
+    }
+    let discount = if subtotal >= 2000i64 { subtotal / 10i64 } else { 0i64 }
+    let taxable = subtotal - discount
+    let tax = (taxable * 8i64 + 50i64) / 100i64
+    let total = taxable + tax
+    println("subtotal={subtotal} discount={discount} tax={tax} total={total}")
+}

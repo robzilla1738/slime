@@ -1,0 +1,44 @@
+struct Contact {
+    name: String,
+    phone: String,
+}
+
+fn find_contact(list: Vec<Contact>, target: str) -> Option<usize> {
+    let mut lo = 0usize
+    let mut hi = list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize
+        let name = list[mid].name.as_str()
+        if name == target {
+            return Some(mid)
+        } else if name < target {
+            lo = mid + 1usize
+        } else {
+            hi = mid
+        }
+    }
+    None
+}
+
+pub fn main() {
+    let mut book: Vec<Contact> = Vec.new()
+    book.push(Contact { name: String.from("alice"), phone: String.from("555-0101") })
+    book.push(Contact { name: String.from("bob"), phone: String.from("555-0102") })
+    book.push(Contact { name: String.from("carol"), phone: String.from("555-0103") })
+    book.push(Contact { name: String.from("dave"), phone: String.from("555-0104") })
+
+    let queries = ["carol", "eve", "alice"]
+    for q in queries {
+        match find_contact(book, q) {
+            Some(i) => {
+                print(q)
+                print(":")
+                println(book[i].phone)
+            }
+            None => {
+                print(q)
+                println(":not_found")
+            }
+        }
+    }
+}

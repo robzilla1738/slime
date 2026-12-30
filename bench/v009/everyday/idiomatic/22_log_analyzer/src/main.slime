@@ -1,0 +1,43 @@
+pub fn main() {
+    let logs = [
+        "INFO auth 12 login ok",
+        "WARN cache 45 miss",
+        "ERROR db 320 timeout",
+        "INFO api 18 request ok",
+        "ERROR auth 210 bad token",
+        "INFO db 25 query ok",
+    ]
+    let mut counts: Map<String, i32> = Map.new()
+    let mut total_ms = 0i64
+    let mut max_ms = 0i64
+    let mut n = 0i64
+    let mut err_services: Vec<String> = Vec.new()
+
+    for line in logs {
+        let mut parts = line.split(" ")
+        let Some(level) = parts.next() else { continue }
+        let Some(svc) = parts.next() else { continue }
+        let Some(ms_str) = parts.next() else { continue }
+        let ms = match ms_str.parse.<i64>() {
+            Ok(v) => v,
+            Err(_) => 0i64,
+        }
+        let prev = match counts.get(level) { Some(c) => c, None => 0 }
+        counts.insert(String.from(level), prev + 1)
+        total_ms += ms
+        if ms > max_ms { max_ms = ms }
+        n += 1i64
+        if level == "ERROR" {
+            err_services.push(String.from(svc))
+        }
+    }
+
+    let info = match counts.get("INFO") { Some(c) => c, None => 0 }
+    let warn = match counts.get("WARN") { Some(c) => c, None => 0 }
+    let err = match counts.get("ERROR") { Some(c) => c, None => 0 }
+    let avg = if n > 0i64 { total_ms / n } else { 0i64 }
+    println("INFO={info} WARN={warn} ERROR={err} avg_ms={avg} max_ms={max_ms}")
+    for i in 0usize..err_services.len() {
+        println("error_service={err_services[i]}")
+    }
+}
