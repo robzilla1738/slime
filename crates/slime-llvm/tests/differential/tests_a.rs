@@ -865,4 +865,3 @@ fn export_aliases_native_and_wasm32() {
     };
     assert!(emit_module(&m, &bad_opts).is_err());
 }
-

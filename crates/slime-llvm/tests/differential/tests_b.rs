@@ -849,4 +849,3 @@ fn ticket03_release_invariant_and_byte_identical_wasm() {
         err.message
     );
 }
-

@@ -901,4 +901,3 @@ pub(super) fn build_vec_mat_kernel_module() -> Module {
     m.entry_points = vec![fid];
     m
 }
-

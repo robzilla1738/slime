@@ -12,17 +12,22 @@ stub, fallback, weakened check or behavior change.
   `4cc90f0be8d6851fd5decbd9e62a69d388bea7fd` (merged into the work branch at
   `85eb311f`).
 - Submitted merge revision: `origin/v0.1.0/integration`
-  `277f87ad33db70de63874a77c860d5663b1f65c0` (merged at `936557df`). Between
-  `4cc90f0b` and `277f87ad` there are no changes under `crates/slime-llvm/src`
-  or `runtime/`; the only crate change is the Windows/Linux `-lm` fix in
-  `crates/slime-llvm/tests/t18_asin_acos_parity.rs`. After the merge the focused
-  reruns passed: `t18_asin_acos_parity` 2/2, `h10_split_layout` 1/1, and the
-  R19 MinGW + harness node tests 4/4.
+  `3d0dca12b504af23994f5f674a8b4f2900856fd9` (merged at `fae7fd45`). Between
+  `277f87ad` and `3d0dca12` there are no changes under `crates/slime-llvm/src`
+  or `crates/slime-llvm/tests`; the runtime change is
+  `runtime/slime-rt-tasks/slime_tasks.c` (fiber-swap recording flush) plus its
+  node test. After the merge the focused reruns passed:
+  `h10_split_layout` 1/1, `differential` 15/15, `t12b_concurrency_llvm` 3/3,
+  and the R19 fiber-flush node test 2/2. The earlier `4cc90f0b..277f87ad`
+  merge had passed `t18_asin_acos_parity` 2/2, `h10_split_layout` 1/1, and the
+  R19 MinGW + harness node tests 4/4. Review nit fix: removed the three
+  trailing blank lines at EOF in `tests/differential/{modules,tests_a,tests_b}.rs`
+  so `git diff --check 3d0dca12...HEAD` is clean; no assertions changed.
 - Code commit: `83cffd73a2983936c9517028ad7b22776d986884`
   (`H10: split the native backend into ops, facts, simd, profile, calls and runtime`).
 - Work branch: `v0.1.0/work/H10-split-the-native-backend`.
 - The submitted commit is the evidence commit on top of the merge of
-  `277f87ad` (recorded by `swarm.py submit` and the draft PR). It contains only
+  `3d0dca12` (recorded by `swarm.py submit` and the draft PR). It contains only
   the evidence files.
 
 ## Machine and tools
