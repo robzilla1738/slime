@@ -472,6 +472,11 @@ fn compute_reachability(items: &[Item], filter: StdItemFilter<'_>) -> Reachabili
                 if !impl_header_visited[k] {
                     impl_header_visited[k] = true;
                     walker.walk_impl_header(imp);
+                    for sub in &imp.items {
+                        if !matches!(sub.kind, ItemKind::Fn(_)) {
+                            walker.walk_item(sub);
+                        }
+                    }
                 }
                 walker.walk_item(&imp.items[*sub_idx]);
             }
@@ -904,6 +909,8 @@ impl ReachWalker<'_> {
             | ExprKind::Try { expr: inner }
             | ExprKind::FieldProject { base: inner, .. } => self.walk_expr(inner),
             ExprKind::Field { base, field } => {
+                // Keep field accesses out of `discovered_methods` so struct
+                // fields cannot pull unrelated built-in `std` modules.
                 if let ExprKind::Path(p) = &base.kind {
                     if p.segments
                         .iter()

@@ -261,3 +261,134 @@ pub fn touch(mut tb: TextBoxState) {
         "relower must fall back so newly called std struct method is retained"
     );
 }
+
+#[test]
+fn non_body_expressions_drive_std_pruning_and_relower_fallback() {
+    // 1. Parameter default calling a std.str method while main triggers push_u64_dec.
+    let param_default_str = lower(
+        r#"
+pub fn greet(s: String = "A".to_lowercase()) -> usize { s.len() }
+pub fn main() -> usize {
+    let mut buf = String.new()
+    buf.push_u64_dec(1u64)
+    greet()
+}
+"#,
+        Edition::V04,
+    );
+    assert!(
+        !param_default_str.diagnostics.has_errors(),
+        "{:?}",
+        param_default_str.diagnostics
+    );
+    assert!(param_default_str
+        .fns
+        .values()
+        .any(|f| f.from_std && f.name == "to_lowercase"));
+
+    // 2. Parameter refinement calling a std.str method.
+    let param_refinement_str = lower(
+        r#"
+pub fn check(s: str where s.to_lowercase().len() > 0usize) -> usize {
+    let mut buf = String.new()
+    buf.push_u64_dec(1u64)
+    s.len()
+}
+pub fn main() -> usize { check("A") }
+"#,
+        Edition::V04,
+    );
+    assert!(
+        !param_refinement_str.diagnostics.has_errors(),
+        "{:?}",
+        param_refinement_str.diagnostics
+    );
+    assert!(param_refinement_str
+        .fns
+        .values()
+        .any(|f| f.from_std && f.name == "to_lowercase"));
+
+    // 3. Parameter default calling Map.remove must retain map::erase_index.
+    let param_default_map = lower(
+        r#"
+pub fn make(n: usize = { let mut m: Map<u32, u32> = Map.new(); m.insert(1u32, 2u32); let _ = m.remove(1u32); m.len() }) -> usize { n }
+pub fn main() -> usize {
+    let m: Map<u32, u32> = Map.new()
+    let _ = m.keys()
+    make()
+}
+"#,
+        Edition::V04,
+    );
+    assert!(
+        !param_default_map.diagnostics.has_errors(),
+        "{:?}",
+        param_default_map.diagnostics
+    );
+    assert!(param_default_map.embedded_fn("map", "erase_index").is_some());
+
+    // 4. Parameter default calling Vec.sort_by with std.collections imported.
+    let param_default_sort = lower(
+        r#"
+use std.collections.{RingQueue16}
+pub fn make(n: u32 = { let mut v = [3u32, 1u32, 2u32]; v.sort_by(|a, b| a < b); v[0usize] }) -> u32 { n }
+pub fn main() -> u32 {
+    let _ = RingQueue16.new()
+    make()
+}
+"#,
+        Edition::V04,
+    );
+    assert!(
+        !param_default_sort.diagnostics.has_errors(),
+        "{:?}",
+        param_default_sort.diagnostics
+    );
+    assert!(param_default_sort
+        .embedded_fn("collections", "sort_unstable")
+        .is_some());
+    assert!(param_default_sort
+        .embedded_fn("collections", "stable_order")
+        .is_some());
+
+    // 5. Incremental edit adding a std method in a param default must fall back.
+    let prev = "fn a(s: str = \"x\") -> str { s }\nfn b() -> i32 { 1 }\n";
+    let next = "fn a(s: str = \"A\".to_lowercase()) -> str { s }\nfn b() -> i32 { 1 }\n";
+    let parsed_prev = parse(FileId(0), prev);
+    let hir_prev = lower_module_for_target(ModuleId(0), &parsed_prev.module, PointerWidth::W64);
+    let mut module = parsed_prev.module;
+    let edit = reparse_module_range(&mut module, prev, next).expect("reparse");
+    assert!(
+        relower_module(hir_prev, &module, edit, PointerWidth::W64).is_err(),
+        "relower must fall back when a param default adds a std method"
+    );
+
+    // 6. Struct field default and struct field refinement.
+    let other_sites = lower(
+        r#"
+struct S {
+    n: usize = "A".to_lowercase().len(),
+    label: str where self.to_uppercase().len() > 0usize,
+}
+pub fn main() -> usize {
+    let mut buf = String.new()
+    buf.push_u64_dec(1u64)
+    0usize
+}
+"#,
+        Edition::V04,
+    );
+    assert!(
+        !other_sites.diagnostics.has_errors(),
+        "{:?}",
+        other_sites.diagnostics
+    );
+    assert!(other_sites
+        .fns
+        .values()
+        .any(|f| f.from_std && f.name == "to_lowercase"));
+    assert!(other_sites
+        .fns
+        .values()
+        .any(|f| f.from_std && f.name == "to_uppercase"));
+}
