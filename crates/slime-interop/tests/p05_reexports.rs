@@ -484,3 +484,221 @@ fn doc_hidden_does_not_match_plain_doc_comment() {
     let bound = bind_rust_crate_from_json(json, &RustBindOptions::default()).expect("bind");
     assert_eq!(bound.report.wrapped_functions, 1);
 }
+
+#[test]
+fn explicit_reexport_shadows_glob_and_case_collisions_get_unique_c_syms() {
+    let (Some(rustdoc), Some(nightly_rustc)) = (nightly_bin("rustdoc"), nightly_bin("rustc")) else {
+        eprintln!("SKIP: nightly rustdoc/rustc not installed");
+        return;
+    };
+    let tmp = TmpDir::new("shadow_glob");
+    let dep_a_src = tmp.0.join("dep_a.rs");
+    let dep_b_src = tmp.0.join("dep_b.rs");
+    let facade_src = tmp.0.join("facade_s.rs");
+    let doc_dir = tmp.0.join("doc");
+    fs::create_dir_all(&doc_dir).expect("mkdir doc");
+
+    fs::write(
+        &dep_a_src,
+        "pub fn shared_fn() -> i32 { 1 }\npub fn CaseFn() -> i32 { 10 }\n",
+    )
+    .expect("dep_a");
+    fs::write(
+        &dep_b_src,
+        "pub fn shared_fn() -> i32 { 2 }\npub fn from_b() -> i32 { 3 }\npub fn casefn() -> i32 { 20 }\n",
+    )
+    .expect("dep_b");
+    fs::write(
+        &facade_src,
+        "pub use dep_b::*;\npub use dep_a::{shared_fn, CaseFn};\n",
+    )
+    .expect("facade");
+
+    let rc = rustc_bin();
+    let a_rlib = tmp.0.join("libdep_a.rlib");
+    let b_rlib = tmp.0.join("libdep_b.rlib");
+    let f_rlib = tmp.0.join("libfacade_s.rlib");
+    for (name, src, out) in [
+        ("dep_a", &dep_a_src, &a_rlib),
+        ("dep_b", &dep_b_src, &b_rlib),
+    ] {
+        run_ok(
+            Command::new(&rc)
+                .args(["--edition=2021", "--crate-type=lib", &format!("--crate-name={name}"), "-o"])
+                .arg(out)
+                .arg(src),
+            "compile dep rlib",
+        );
+    }
+    run_ok(
+        Command::new(&rc)
+            .args(["--edition=2021", "--crate-type=lib", "--crate-name=facade_s", "--extern"])
+            .arg(format!("dep_a={}", a_rlib.display()))
+            .arg("--extern")
+            .arg(format!("dep_b={}", b_rlib.display()))
+            .arg("-o")
+            .arg(&f_rlib)
+            .arg(&facade_src),
+        "compile facade_s rlib",
+    );
+
+    let na_rlib = doc_dir.join("libdep_a.rlib");
+    let nb_rlib = doc_dir.join("libdep_b.rlib");
+    for (name, src, out) in [
+        ("dep_a", &dep_a_src, &na_rlib),
+        ("dep_b", &dep_b_src, &nb_rlib),
+    ] {
+        run_ok(
+            Command::new(&nightly_rustc)
+                .args(["--edition=2021", "--crate-type=lib", &format!("--crate-name={name}"), "-o"])
+                .arg(out)
+                .arg(src),
+            "compile nightly dep rlib",
+        );
+        run_ok(
+            Command::new(&rustdoc)
+                .args(["--edition=2021", "--crate-type=lib", &format!("--crate-name={name}"), "-o"])
+                .arg(&doc_dir)
+                .arg(src)
+                .args(["-Z", "unstable-options", "--output-format", "json"]),
+            "rustdoc dep",
+        );
+    }
+    run_ok(
+        Command::new(&rustdoc)
+            .args(["--edition=2021", "--crate-type=lib", "--crate-name=facade_s", "--extern"])
+            .arg(format!("dep_a={}", na_rlib.display()))
+            .arg("--extern")
+            .arg(format!("dep_b={}", nb_rlib.display()))
+            .arg("-o")
+            .arg(&doc_dir)
+            .arg(&facade_src)
+            .args(["-Z", "unstable-options", "--output-format", "json"]),
+        "rustdoc facade_s",
+    );
+
+    let mut deps = BTreeMap::new();
+    deps.insert("dep_a".to_owned(), fs::read_to_string(doc_dir.join("dep_a.json")).expect("a"));
+    deps.insert("dep_b".to_owned(), fs::read_to_string(doc_dir.join("dep_b.json")).expect("b"));
+    let root_json = fs::read_to_string(doc_dir.join("facade_s.json")).expect("root");
+    let bound = bind_rust_crate_from_json(
+        &root_json,
+        &RustBindOptions {
+            dep_jsons: deps,
+            ..Default::default()
+        },
+    )
+    .expect("bind");
+    assert_eq!(bound.report.wrapped_functions, 4, "{}", bound.shim_lib_rs);
+    assert_eq!(
+        bound.shim_lib_rs.matches("fn slime_facade_s_shared_fn(").count(),
+        1,
+        "{}",
+        bound.shim_lib_rs
+    );
+    assert!(bound.shim_lib_rs.contains("fn slime_facade_s_casefn("), "{}", bound.shim_lib_rs);
+    assert!(bound.shim_lib_rs.contains("fn slime_facade_s_casefn_2("), "{}", bound.shim_lib_rs);
+
+    let shim_rs = tmp.0.join("shim.rs");
+    fs::write(&shim_rs, &bound.shim_lib_rs).expect("write shim");
+    let lib_dir = tmp.0.join("lib");
+    fs::create_dir_all(&lib_dir).expect("mkdir lib");
+    let dylib_ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let dylib = lib_dir.join(format!("libfacade_s_slime_shim.{dylib_ext}"));
+    run_ok(
+        Command::new(&rc)
+            .args(["--edition=2021", "--crate-type=cdylib", "--crate-name=facade_s_slime_shim", "--extern"])
+            .arg(format!("facade_s={}", f_rlib.display()))
+            .args(["-L", &format!("dependency={}", tmp.0.display()), "-o"])
+            .arg(&dylib)
+            .arg(&shim_rs),
+        "compile shadow shim cdylib",
+    );
+    let driver = tmp.0.join("driver.c");
+    fs::write(
+        &driver,
+        r#"
+#include <assert.h>
+#include <stdint.h>
+extern int32_t slime_facade_s_shared_fn(int32_t *out);
+extern int32_t slime_facade_s_from_b(int32_t *out);
+extern int32_t slime_facade_s_casefn(int32_t *out);
+extern int32_t slime_facade_s_casefn_2(int32_t *out);
+int main(void) {
+    int32_t v = 0;
+    assert(slime_facade_s_shared_fn(&v) == 0 && v == 1);
+    assert(slime_facade_s_from_b(&v) == 0 && v == 3);
+    assert(slime_facade_s_casefn(&v) == 0 && v == 10);
+    assert(slime_facade_s_casefn_2(&v) == 0 && v == 20);
+    return 0;
+}
+"#,
+    )
+    .expect("write driver");
+    let exe = tmp.0.join("driver");
+    run_ok(
+        Command::new("cc")
+            .args(["-std=c11", "-o"])
+            .arg(&exe)
+            .arg(&driver)
+            .arg(&dylib)
+            .arg(format!("-Wl,-rpath,{}", lib_dir.display())),
+        "compile shadow driver",
+    );
+    run_ok(&mut Command::new(&exe), "run shadow driver");
+}
+
+#[test]
+fn anon_reexport_before_named_reexport_has_no_false_diagnostic() {
+    let root_json = r#"{
+  "format_version": 61,
+  "crate_version": "0.1.0",
+  "root": 0,
+  "external_crates": { "1": { "name": "dep" } },
+  "paths": {
+    "10": { "crate_id": 1, "path": ["dep", "Real"], "kind": "trait" },
+    "11": { "crate_id": 1, "path": ["dep", "OnlyAnon"], "kind": "trait" }
+  },
+  "index": {
+    "0": { "name": "facade", "visibility": "public", "inner": { "module": { "items": [1, 2, 3] } } },
+    "1": { "visibility": "public", "inner": { "use": { "source": "dep::Real", "name": "_", "id": 10, "is_glob": false } } },
+    "2": { "visibility": "public", "inner": { "use": { "source": "dep::OnlyAnon", "name": "_", "id": 11, "is_glob": false } } },
+    "3": { "visibility": "public", "inner": { "use": { "source": "dep::Real", "name": "Real", "id": 10, "is_glob": false } } }
+  }
+}"#;
+    let dep_json = r#"{
+  "format_version": 61,
+  "crate_version": "0.1.0",
+  "root": 0,
+  "paths": {
+    "1": { "crate_id": 0, "path": ["dep", "Real"], "kind": "trait" },
+    "2": { "crate_id": 0, "path": ["dep", "OnlyAnon"], "kind": "trait" }
+  },
+  "index": {
+    "0": { "name": "dep", "visibility": "public", "inner": { "module": { "items": [1, 2] } } },
+    "1": { "name": "Real", "visibility": "public", "inner": { "trait": { "is_unsafe": false, "generics": { "params": [] }, "items": [] } } },
+    "2": { "name": "OnlyAnon", "visibility": "public", "inner": { "trait": { "is_unsafe": false, "generics": { "params": [] }, "items": [] } } }
+  }
+}"#;
+    let mut deps = BTreeMap::new();
+    deps.insert("dep".to_owned(), dep_json.to_owned());
+    let bound = bind_rust_crate_from_json(
+        root_json,
+        &RustBindOptions {
+            dep_jsons: deps,
+            ..Default::default()
+        },
+    )
+    .expect("bind");
+    assert_eq!(bound.report.wrapped_traits, 1);
+    assert!(
+        !bound.report.skipped.iter().any(|s| s.name == "dep::Real"),
+        "unexpected false diagnostic for Real: {:?}",
+        bound.report.skipped
+    );
+    assert!(
+        bound.report.skipped.iter().any(|s| s.name == "dep::OnlyAnon" && s.code == R_BIND_EXTERN_TYPE),
+        "expected diagnostic for OnlyAnon: {:?}",
+        bound.report.skipped
+    );
+}

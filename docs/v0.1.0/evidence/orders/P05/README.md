@@ -205,9 +205,9 @@ Follow-up standalone PR branching from `v0.1.0/integration` (`6fea81c6`) to reso
 | Full `staticlib`+`cdylib` builds | `3 / 3` | **`6 / 6`** (`serde`, `clap`, `futures`, `serde_json`, `rand`, `syn`) | **`+3`** |
 
 Key crate upgrades from cross-crate `pub use`:
-- `clap@4.6.7`: `0 -> 283` wrapped (`deps: anstyle, clap_builder`; `21` exported `_slime_clap_*` dylib symbols, `28M` staticlib).
-- `futures@0.3.34`: `0 -> 59` wrapped (`deps: futures_channel, futures_core, futures_executor, futures_io, futures_sink, futures_task, futures_util`; `15` exported `_slime_futures_*` dylib symbols, `20M` staticlib).
-- `serde@1.0.230`: `0 -> 24` wrapped (`deps: serde_core`; `3` exported `_slime_serde_*` dylib symbols, `19M` staticlib).
+- `clap@4.6.7`: `0 -> 283` wrapped (`9` value structs, `20` handles, `9` enums, `10` traits, `235` methods; `deps: anstyle, clap_builder`; `21` exported `_slime_clap_*` dylib symbols = `abi_version` + `20` `*_drop` destructors; `28M` staticlib; all `235` methods are commented `// requires manual C trampoline` signatures per existing `build_shim_call` scope).
+- `futures@0.3.34`: `0 -> 59` wrapped (`14` handles, `2` enums, `24` traits, `4` fns, `15` methods; `deps: futures_channel, futures_core, futures_executor, futures_io, futures_sink, futures_task, futures_util`; `15` exported `_slime_futures_*` dylib symbols = `abi_version` + `14` `*_drop` destructors; `20M` staticlib; all `19` fns/methods are commented `// requires manual C trampoline` signatures per existing `build_shim_call` scope).
+- `serde@1.0.230`: `0 -> 24` wrapped (`2` handles, `22` traits, `0` fns/methods; `deps: serde_core`; `3` exported `_slime_serde_*` dylib symbols = `abi_version` + `2` `*_drop` destructors; `19M` staticlib).
 - `thiserror@2.0.27`: `diagnostics_only` (`deps: thiserror_impl`; now reports `R_BIND_PROC_MACRO: 1` + `R_BIND_NO_PUBLIC_ITEMS: 1`).
 - Also gained automatically: `reqwest` `71 -> 149`, `hyper` `20 -> 86`, `sha2` `10 -> 68`, `tracing` `13 -> 62`, `digest` `24 -> 56`, `rayon` `20 -> 40`, `rand` `44 -> 57`, `futures-util` `14 -> 25`, `syn` `252 -> 255`, `time` `329 -> 332`, `parking_lot` `16 -> 18`, `indexmap` `6 -> 7`, `hashbrown` `2 -> 3`, `url` `35 -> 36`.
 - Compiled `serde`, `clap`, and `futures` `.dylib` shims linked and executed cleanly in a C11 harness (`FACADE_DYLIBS_OK`).

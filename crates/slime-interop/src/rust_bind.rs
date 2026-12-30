@@ -753,6 +753,7 @@ pub fn bind_rust_crate_from_json(
         enum_ids: BTreeSet::new(),
         item_slime_names: BTreeMap::new(),
         used_slime_names: BTreeSet::new(),
+        used_c_syms: BTreeSet::new(),
         emitted_struct_defs: Vec::new(),
         emitted_enum_defs: Vec::new(),
         emitted_trait_defs: Vec::new(),
@@ -1123,6 +1124,7 @@ struct BindCtx<'a> {
     enum_ids: BTreeSet<ItemKey>,
     item_slime_names: BTreeMap<ItemKey, String>,
     used_slime_names: BTreeSet<String>,
+    used_c_syms: BTreeSet<String>,
     emitted_struct_defs: Vec<String>,
     emitted_enum_defs: Vec<String>,
     emitted_trait_defs: Vec<String>,
@@ -1398,6 +1400,30 @@ fn describe_unresolved_use(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ExportNamespace {
+    Type,
+    Value,
+    Macro,
+}
+
+fn item_namespace(item: &Json) -> ExportNamespace {
+    let Some(inner) = item.get("inner") else {
+        return ExportNamespace::Value;
+    };
+    if inner.get("struct").is_some()
+        || inner.get("enum").is_some()
+        || inner.get("trait").is_some()
+        || inner.get("type_alias").is_some()
+    {
+        ExportNamespace::Type
+    } else if inner.get("macro").is_some() || inner.get("proc_macro").is_some() {
+        ExportNamespace::Macro
+    } else {
+        ExportNamespace::Value
+    }
+}
+
 /// Collects public items across the crate root, same- and cross-crate `pub use` re-exports,
 /// and `pub mod` submodules. Traverses in BFS order over module depth so a root `pub use`
 /// re-export takes precedence over the item's deeper defining submodule path.
@@ -1408,7 +1434,9 @@ fn collect_module_items(
     let mut queue = VecDeque::new();
     let mut visited_mods = BTreeSet::new();
     let mut seen_items = BTreeSet::new();
+    let mut seen_exports = BTreeSet::new();
     let mut seen_unresolved = BTreeSet::new();
+    let mut anon_uses: Vec<(Vec<String>, ItemKey, String)> = Vec::new();
     let mut out = Vec::new();
     let mut unresolved = Vec::new();
     let root_key = ItemKey {
@@ -1500,32 +1528,24 @@ fn collect_module_items(
                     continue;
                 }
                 if use_name == Some("_") {
-                    // Only flag anonymous `as _` re-exports if the item isn't already exported by name.
-                    if !seen_items.contains(&target_key) {
-                        let source = use_obj
-                            .get("source")
-                            .and_then(Json::as_str)
-                            .unwrap_or("_");
-                        push_unresolved(
-                            &mod_path,
-                            UnresolvedUse {
-                                name: source.to_owned(),
-                                kind: "reexport".to_owned(),
-                                code: R_BIND_EXTERN_TYPE,
-                                reason: format!(
-                                    "anonymous `pub use {source} as _` re-export has no nameable Rust path"
-                                ),
-                            },
-                        );
-                    }
+                    // Defer until after BFS so an `as _` import before its named re-export is not flagged.
+                    let source = use_obj
+                        .get("source")
+                        .and_then(Json::as_str)
+                        .unwrap_or("_")
+                        .to_owned();
+                    anon_uses.push((mod_path.clone(), target_key, source));
                     continue;
                 }
-                if seen_items.insert(target_key.clone()) {
-                    let export_name = use_name
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| target.get("name").and_then(Json::as_str))
-                        .unwrap_or("<anon>")
-                        .to_owned();
+                let export_name = use_name
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| target.get("name").and_then(Json::as_str))
+                    .unwrap_or("<anon>")
+                    .to_owned();
+                let ns = item_namespace(target);
+                if seen_exports.insert((mod_path.clone(), ns, export_name.clone()))
+                    && seen_items.insert(target_key.clone())
+                {
                     out.push(CollectedItem {
                         key: target_key,
                         mod_path: mod_path.clone(),
@@ -1539,12 +1559,15 @@ fn collect_module_items(
                     crate_idx: mod_key.crate_idx,
                     id,
                 };
-                if seen_items.insert(item_key.clone()) {
-                    let export_name = child
-                        .get("name")
-                        .and_then(Json::as_str)
-                        .unwrap_or("<anon>")
-                        .to_owned();
+                let export_name = child
+                    .get("name")
+                    .and_then(Json::as_str)
+                    .unwrap_or("<anon>")
+                    .to_owned();
+                let ns = item_namespace(child);
+                if seen_exports.insert((mod_path.clone(), ns, export_name.clone()))
+                    && seen_items.insert(item_key.clone())
+                {
                     out.push(CollectedItem {
                         key: item_key,
                         mod_path: mod_path.clone(),
@@ -1576,6 +1599,21 @@ fn collect_module_items(
                     queue.push_back((sub_key, sub_path));
                 }
             }
+        }
+    }
+    for (mod_path, target_key, source) in anon_uses {
+        if !seen_items.contains(&target_key) {
+            push_unresolved(
+                &mod_path,
+                UnresolvedUse {
+                    name: source.clone(),
+                    kind: "reexport".to_owned(),
+                    code: R_BIND_EXTERN_TYPE,
+                    reason: format!(
+                        "anonymous `pub use {source} as _` re-export has no nameable Rust path"
+                    ),
+                },
+            );
         }
     }
     (out, unresolved)
@@ -1628,6 +1666,16 @@ impl BindCtx<'_> {
             code: code.to_owned(),
             reason: reason.into(),
         });
+    }
+
+    fn alloc_c_sym(&mut self, base: String) -> String {
+        let mut unique = base.clone();
+        let mut n = 2usize;
+        while !self.used_c_syms.insert(unique.clone()) {
+            unique = format!("{base}_{n}");
+            n += 1;
+        }
+        unique
     }
 
     fn alloc_slime_name(&mut self, key: &ItemKey, mod_path: &[String], name: &str) -> String {
@@ -1859,7 +1907,7 @@ impl BindCtx<'_> {
             self.emitted_struct_defs.push(def);
             self.report.wrapped_value_structs += 1;
         } else {
-            let drop_sym = sym_with_mod(&prefix, mod_path, Some(name), "drop");
+            let drop_sym = self.alloc_c_sym(sym_with_mod(&prefix, mod_path, Some(name), "drop"));
             let rust_ty = rust_item_path(&prefix, mod_path, None, name);
             let mut def = format!("// Opaque Rust handle `{name}` (private fields or non-Copy)\n");
             let _ = writeln!(def, "extern \"c\" fn {drop_sym}(ptr: MutPtr<u8>)");
@@ -2144,6 +2192,8 @@ impl BindCtx<'_> {
             );
             return;
         };
+        let next_sym = self.alloc_c_sym(next_sym);
+        let batch_sym = self.alloc_c_sym(batch_sym);
         let write_val = if is_char { "v as u32" } else { "v" };
         let mut def = format!("// Pull-based Iterator adapter for `{owner}` (next + zero-per-element-hop batch)\n");
         let _ = writeln!(def, "extern \"c\" fn {next_sym}(it: MutPtr<u8>, out: MutPtr<{item_slime}>) -> i32");
@@ -2311,7 +2361,7 @@ impl BindCtx<'_> {
         };
 
         let prefix = sanitize_ident(&self.crate_name);
-        let sym = sym_with_mod(&prefix, mod_path, owner_name, name);
+        let raw_sym = sym_with_mod(&prefix, mod_path, owner_name, name);
         let is_iter = matches!(ret_mapped, MappedType::Iterator(_));
         let is_future = is_async || matches!(ret_mapped, MappedType::Future(_));
         let mut def = String::new();
@@ -2320,7 +2370,7 @@ impl BindCtx<'_> {
             .map(|(n, t)| format!("{n}: {}", t.slime_name()))
             .collect::<Vec<_>>()
             .join(", ");
-        if is_future {
+        let sym = if is_future {
             let Some(code) = build_shim_call(&prefix, mod_path, owner_name, name, &mapped_params, &ret_mapped, true) else {
                 self.skip(
                     &qual,
@@ -2330,14 +2380,16 @@ impl BindCtx<'_> {
                 );
                 return;
             };
+            let sym_start = self.alloc_c_sym(format!("{raw_sym}_start"));
             let _ = writeln!(def, "// Async parked-task bridge (S04 model) with cooperative CancelToken");
             let _ = writeln!(
                 def,
-                "extern \"c\" fn {sym}_start({params_slime}{}cancel: Ptr<u8>, on_done: Ptr<u8>, user_data: MutPtr<u8>) -> i32",
+                "extern \"c\" fn {sym_start}({params_slime}{}cancel: Ptr<u8>, on_done: Ptr<u8>, user_data: MutPtr<u8>) -> i32",
                 if params_slime.is_empty() { "" } else { ", " }
             );
-            self.emitted_shims.push(code.replace("__SYM__", &sym));
+            self.emitted_shims.push(code.replace("__SYM___start", &sym_start));
             self.report.wrapped_async_fns += 1;
+            sym_start
         } else if is_iter {
             self.skip(
                 &qual,
@@ -2347,6 +2399,7 @@ impl BindCtx<'_> {
             );
             return;
         } else {
+            let sym = self.alloc_c_sym(raw_sym);
             let shim_call = build_shim_call(&prefix, mod_path, owner_name, name, &mapped_params, &ret_mapped, false);
             if let Some(code) = shim_call {
                 // Match the generated panic-contained C shim signature exactly.
@@ -2381,7 +2434,8 @@ impl BindCtx<'_> {
             } else {
                 self.report.wrapped_functions += 1;
             }
-        }
+            sym
+        };
         self.emitted_fns.push(def);
         let fidelity = if has_mut_ptr || is_future {
             AuditFidelity::BoundaryTainted
