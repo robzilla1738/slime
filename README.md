@@ -13,10 +13,12 @@ Each picture opens a program written in Slime. Nothing to install.
 
 | [Apex Vela](https://slimelang.org/demos/apex_vela.html) | [Studio](https://slimelang.org/demos/studio.html) | [Undertow](https://slimelang.org/demos/undertow.html) |
 |:---:|:---:|:---:|
-| [![Apex Vela racing game](site/art/apex.webp)](https://slimelang.org/demos/apex_vela.html) | [![Studio synthesizer and graphics editor](site/art/studio.webp)](https://slimelang.org/demos/studio.html) | [![Undertow fluid simulation](site/art/undertow.webp)](https://slimelang.org/demos/undertow.html) |
-| Race three laps. Needs WebGPU. [Source](apps/apex_vela/) | Play a synth and change its sound. [Source](apps/slime_studio/) | Stir a fluid, then replay the stroke. [Source](apps/fluid/) |
+| [![Title screen of a racing game, with cars passing a grandstand](docs/art/apex_vela.webp)](https://slimelang.org/demos/apex_vela.html) | [![Drops of ink over a black sea, above a keyboard and sliders](docs/art/studio.webp)](https://slimelang.org/demos/studio.html) | [![Black and green ink folding into white water](docs/art/undertow.webp)](https://slimelang.org/demos/undertow.html) |
+| Race nineteen rivals. Needs WebGPU. | Every drop is a note. Drag one to change the tune. | Stir ink into water, then replay it bit for bit. |
 
-[Lens](https://slimelang.org/demos/lens/) filters a log file without uploading it ([source](apps/lens/)). In the [Playground](https://slimelang.org/playground.html) you can write Slime and run it in the browser.
+There's more to play with: throw jelly around in [Physics](https://slimelang.org/demos/physics.html), play the [PolySynth](https://slimelang.org/demos/synth.html), shoot blobs in [Asteroids](https://slimelang.org/demos/asteroids.html), or drop a log file into [Lens](https://slimelang.org/demos/lens/), which reads it without uploading it. In the [Playground](https://slimelang.org/playground.html) you can write Slime and run it in the browser.
+
+The original versions are in [apps](apps/). The ones on the website have changed since.
 
 ## One function for the CPU and the GPU
 
@@ -164,7 +166,17 @@ One `slime` command does all of this. Run these from the `slime` folder.
 
 There is a [VS Code extension](editors/vscode-slime/), and coding agents can use `slime guide` and `slime mcp`.
 
-<!-- benchmarks link -->
+## How fast is it?
+
+Small tools written in Slime, against the ones people already use. Times are medians in milliseconds and include starting the program.
+
+| Job | Slime | Compared with |
+|---|---:|---|
+| Filter 15 MB of JSON ([runs](bench/slimejq/)) | 7.9 | bjq 17.6, jaq 240, jq 261 |
+| Search a 50 MB log ([runs](bench/slimegrep/)) | 11.4 | bgrep 18.6, ripgrep 42.3 |
+| Add up a column of a 129 MB CSV ([runs](bench/slimecsv/)) | 65.0 | Polars 258 (116 without starting Python), DuckDB 295 |
+
+The Slime tools do far less than the tools they race. Against Rust, Slime is still behind: on [the same programs](bench/results.json) written in both, it takes from about the same time to 45% longer than the fastest Rust version. [See every race](https://slimelang.org/benchmarks.html), including one that Slimecsv loses.
 
 ## Find your way around
 
