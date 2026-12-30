@@ -594,21 +594,22 @@ fn parse_response_impl(
         let mut pos = first_crlf.saturating_add(2).min(head_end);
         let hdr_out = unsafe { slice::from_raw_parts_mut(out_headers, resp.headers.len()) };
         for (slot, (k, v)) in hdr_out.iter_mut().zip(resp.headers.iter()) {
-            let hay = input.get(pos..head_end).unwrap_or(&[]);
-            let line_off = k
-                .len()
-                .checked_add(1)
-                .and_then(|win| {
-                    hay.windows(win).position(|w| {
-                        w.split_last()
-                            .is_some_and(|(&last, rest)| last == b':' && rest == k.as_bytes())
-                    })
-                })
-                .map_or(pos, |o| pos.saturating_add(o));
-            let line_end = input
-                .get(line_off..head_end)
-                .and_then(|s| s.windows(2).position(|w| w == b"\r\n"))
-                .map_or(head_end, |o| line_off.saturating_add(o));
+            let kb = k.as_bytes();
+            let (mut line_off, mut line_end) = (pos, head_end);
+            let mut search = pos;
+            while let Some(hay) = input.get(search..head_end) {
+                let end = hay.windows(2).position(|w| w == b"\r\n").unwrap_or(hay.len());
+                let line = hay.get(..end).unwrap_or(&[]);
+                if line.strip_prefix(kb).is_some_and(|rest| rest.starts_with(b":")) {
+                    line_off = search;
+                    line_end = search.saturating_add(end);
+                    break;
+                }
+                if end == hay.len() {
+                    break;
+                }
+                search = search.saturating_add(end).saturating_add(2);
+            }
             let val_start = line_off
                 .saturating_add(k.len())
                 .saturating_add(1)
@@ -1343,6 +1344,84 @@ mod tests {
         for h in handles {
             assert_eq!(slime_ws_v1_session_destroy(h), SLIME_HTTP_V1_OK);
             assert_eq!(slime_ws_v1_session_destroy(h), SLIME_HTTP_V1_ERR_STALE_HANDLE);
+        }
+    }
+
+    #[test]
+    fn parse_response_matches_header_names_at_line_start() {
+        let raw = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "X-Not-Content-Length: 99\r\n",
+            "X-Note: content-length: 12\r\n",
+            "content-length: 5\r\n",
+            "X-Foo-Bar: baz: 1\r\n",
+            "Bar: 2\r\n",
+            "\r\n",
+            "hello"
+        )
+        .as_bytes();
+        let expected = [
+            ("X-Not-Content-Length", "99"),
+            ("X-Note", "content-length: 12"),
+            ("content-length", "5"),
+            ("X-Foo-Bar", "baz: 1"),
+            ("Bar", "2"),
+        ];
+        for eof in [false, true] {
+            let mut status = 0u16;
+            let mut flags = 0u32;
+            let mut consumed = 0usize;
+            let mut hdrs = [SlimeHttpHeaderSpanV1 {
+                name: SlimeSpanV1 { offset: 0, len: 0 },
+                value: SlimeSpanV1 { offset: 0, len: 0 },
+            }; 8];
+            let mut hcount = 0usize;
+            let mut body = [0u8; 16];
+            let mut body_len = 0usize;
+            let rc = unsafe {
+                if eof {
+                    slime_http_v1_parse_response_eof(
+                        core::ptr::null(),
+                        raw.as_ptr(),
+                        raw.len(),
+                        &mut status,
+                        &mut flags,
+                        &mut consumed,
+                        hdrs.as_mut_ptr(),
+                        hdrs.len(),
+                        &mut hcount,
+                        body.as_mut_ptr(),
+                        body.len(),
+                        &mut body_len,
+                    )
+                } else {
+                    slime_http_v1_parse_response(
+                        core::ptr::null(),
+                        raw.as_ptr(),
+                        raw.len(),
+                        &mut status,
+                        &mut flags,
+                        &mut consumed,
+                        hdrs.as_mut_ptr(),
+                        hdrs.len(),
+                        &mut hcount,
+                        body.as_mut_ptr(),
+                        body.len(),
+                        &mut body_len,
+                    )
+                }
+            };
+            assert_eq!(rc, SLIME_HTTP_V1_OK);
+            assert_eq!(status, 200);
+            assert_eq!(consumed, raw.len());
+            assert_eq!(&body[..body_len], b"hello");
+            assert_eq!(hcount, expected.len());
+            for (span, (want_name, want_val)) in hdrs[..hcount].iter().zip(expected.iter()) {
+                let got_name = &raw[span.name.offset..span.name.offset + span.name.len];
+                let got_val = &raw[span.value.offset..span.value.offset + span.value.len];
+                assert_eq!(got_name, want_name.as_bytes());
+                assert_eq!(got_val, want_val.as_bytes());
+            }
         }
     }
 }
