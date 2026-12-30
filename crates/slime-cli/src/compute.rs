@@ -116,7 +116,14 @@ pub fn prepare(
                 slime_llvm::emit::compute::simd_op(function, &buffers).is_some()
             };
         if native && !vectorized {
-            return Err(format!("native SIMD requires straight-line strict f32 arithmetic (+, -, *, /) using both storage arguments, unsupported kernel {name}"));
+            let reason = slime_llvm::emit::compute::explain_native_simd_miss(function, &buffers)
+                .map_or_else(
+                    || format!("unsupported kernel {name}"),
+                    |r| format!("{} ({})", r.message, r.hint),
+                );
+            return Err(format!(
+                "native SIMD requires straight-line strict arithmetic using both storage arguments: {reason}"
+            ));
         }
         let vector_flag = if vectorized { ",simd:true" } else { "" };
         descriptors.push(format!(

@@ -59,7 +59,7 @@ fn two_input_binop_module(name: &str, ty: Type, op: BinOp, chain_add: bool) -> (
     let bufs = (0..3)
         .map(|_| Buffer {
             stride: elem_bytes,
-            fields: vec![0..elem_bytes],
+            fields: std::iter::once(0..elem_bytes).collect(),
         })
         .collect();
     let batches = vec![Batch {
@@ -141,11 +141,11 @@ fn proof_i32_checked_and_f64_maps_currently_rejected_by_native_simd() {
     let (m_i32, b_i32) = two_input_binop_module("iadd_chk", Type::I32, BinOp::CheckedAdd, false);
     let (m_f64, b_f64) = two_input_binop_module("fadd64", Type::F64, BinOp::FAdd, false);
     assert!(
-        supports_native_simd(m_i32.func_by_name("iadd_chk").unwrap(), &b_i32[0].buffers),
+        supports_native_simd(m_i32.func_by_name("iadd_chk").expect("iadd_chk fn"), &b_i32[0].buffers),
         "native SIMD should support checked i32 addition with overflow trapping"
     );
     assert!(
-        supports_native_simd(m_f64.func_by_name("fadd64").unwrap(), &b_f64[0].buffers),
+        supports_native_simd(m_f64.func_by_name("fadd64").expect("fadd64 fn"), &b_f64[0].buffers),
         "native SIMD should support f64 pointwise arithmetic"
     );
 }

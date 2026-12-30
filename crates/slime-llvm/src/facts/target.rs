@@ -78,8 +78,136 @@ pub struct ResolvedCpu {
 }
 
 impl ResolvedCpu {
+    pub fn with_features(
+        requested: impl Into<String>,
+        cpu: impl Into<String>,
+        features: Vec<String>,
+    ) -> Self {
+        Self {
+            requested: requested.into(),
+            cpu: cpu.into(),
+            features,
+        }
+    }
+
+    /// Explicit scalar-only profile for fallback testing and targets without SIMD.
+    pub fn scalar_only(triple: &str) -> Self {
+        Self {
+            requested: "scalar-only".to_owned(),
+            cpu: default_cpu_name(triple).to_owned(),
+            features: vec![
+                "-avx512f".to_owned(),
+                "-avx512dq".to_owned(),
+                "-avx2".to_owned(),
+                "-sse2".to_owned(),
+                "-sse".to_owned(),
+                "-neon".to_owned(),
+                "-simd128".to_owned(),
+                "-fma".to_owned(),
+            ],
+        }
+    }
+
     pub fn llvm_features_attr(&self) -> String {
         self.features.join(",")
+    }
+
+    /// Returns true if `name` is explicitly enabled and not subsequently disabled.
+    pub fn has_feature(&self, name: &str) -> bool {
+        self.feature_enabled(name, false)
+    }
+
+    fn feature_enabled(&self, name: &str, default: bool) -> bool {
+        let mut enabled = default;
+        for entry in &self.features {
+            if let Some(feat) = entry.strip_prefix('+') {
+                if feat == name {
+                    enabled = true;
+                }
+            } else if let Some(feat) = entry.strip_prefix('-') {
+                if feat == name {
+                    enabled = false;
+                }
+            }
+        }
+        enabled
+    }
+
+    pub fn supports_fma(&self) -> bool {
+        self.has_feature("fma")
+    }
+
+    /// Widest legal SIMD register width in bits for `triple` under these features,
+    /// or `0` when the target must execute strictly scalar loops.
+    pub fn simd_width_bits(&self, triple: &str) -> u32 {
+        if triple.starts_with("x86_64-") {
+            if self.has_feature("avx512f") {
+                512
+            } else if self.has_feature("avx2") {
+                256
+            } else if self.feature_enabled("sse2", true) {
+                128
+            } else {
+                0
+            }
+        } else if triple.starts_with("i686-") {
+            if self.has_feature("avx512f") {
+                512
+            } else if self.has_feature("avx2") {
+                256
+            } else if self.has_feature("sse2") {
+                128
+            } else {
+                0
+            }
+        } else if triple.starts_with("aarch64-") || triple.starts_with("arm64-") {
+            if self.feature_enabled("neon", true) {
+                128
+            } else {
+                0
+            }
+        } else if triple.starts_with("wasm32") {
+            if self.has_feature("simd128") {
+                128
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    }
+
+    /// Ascending list of legal SIMD widths (in bits) supported on `triple`.
+    pub fn legal_vector_widths_bits(&self, triple: &str) -> Vec<u32> {
+        let max_bits = self.simd_width_bits(triple);
+        [128u32, 256, 512]
+            .into_iter()
+            .filter(|&w| w <= max_bits)
+            .collect()
+    }
+
+    pub fn supports_width_bits(&self, triple: &str, width_bits: u32) -> bool {
+        width_bits == 0
+            || (matches!(width_bits, 128 | 256 | 512) && width_bits <= self.simd_width_bits(triple))
+    }
+
+    /// Chooses the widest legal power-of-two lane count for an element of `elem_bits`,
+    /// clamped by `max_lanes` when supplied. Returns `1` for scalar fallback.
+    pub fn select_vector_lanes(&self, triple: &str, elem_bits: u32, max_lanes: Option<u32>) -> u32 {
+        if elem_bits == 0 {
+            return 1;
+        }
+        let max_bits = self.simd_width_bits(triple);
+        let avail = max_bits / elem_bits;
+        if avail < 2 {
+            return 1;
+        }
+        let capped = max_lanes.map_or(avail, |req| avail.min(req.max(1)));
+        if capped < 2 {
+            1
+        } else {
+            1u32 << (31 - capped.leading_zeros())
+        }
     }
 }
 
