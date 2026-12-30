@@ -2,18 +2,18 @@
 
 ## Revision and host
 
-- Base: `v0.1.0/integration` at `4cc90f0be8d6851fd5decbd9e62a69d388bea7fd` (R19
-  re-accept merge), then merged newest integration `277f87ad33db70de63874a77c860d5663b1f65c0`
-  in merge commit `db42b23a`. The added integration diff touches only
-  `crates/slime-cli/tests/owner_moves.rs`,
-  `crates/slime-llvm/tests/t18_asin_acos_parity.rs`, R19 evidence and
-  `tools/tests/r19_review_harness_fixes.test.mjs`; it does not change any
-  `slime-check` or lowering source, so the parity and performance measurements
-  below remain applicable.
+- Base: `v0.1.0/integration` at `4cc90f0be8d6851fd5decbd9e62a69d388bea7fd`, then
+  merged `277f87ad33db70de63874a77c860d5663b1f65c0` in merge commit `db42b23a`,
+  then merged `3d0dca12b504af23994f5f674a8b4f2900856fd9` in merge commit
+  `7cb729d7`. The later integration delta touches only `bench/v008/ci/audit.py`,
+  `bench/v03/w7/public-pin.json`, R19 evidence,
+  `runtime/slime-rt-tasks/slime_tasks.c` and a tools test; it does not change
+  any `slime-check`, lowering or diagnostics source, so the parity diagnostics,
+  MIR and performance measurements below remain applicable.
 - Code commit under test: `34a8d1e1975d992aca9c1364a9199777ff5428a9` (unchanged
-  by the merge).
-- Submitted `HEAD` adds the merge and only this evidence record plus `probe.rs`
-  under `docs/v0.1.0/evidence/orders/H08/`.
+  by the merges).
+- Submitted `HEAD` adds the two integration merges and only this updated evidence
+  record plus `probe.rs` under `docs/v0.1.0/evidence/orders/H08/`.
 - Work branch: `v0.1.0/work/H08-split-the-checker-so-eight-tracks-can-wo`.
 - Owned paths changed: `crates/slime-check/` only.
 - Host: `BGM-D9NM7V4QQX`, Darwin 27.3.0 arm64, macOS 27.3.1, Apple M5 Max,
@@ -58,7 +58,7 @@ CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo clippy --locked --workspace 
 
 Results on commit `34a8d1e1`:
 
-After merging `277f87ad` (test/docs-only integration delta outside `slime-check`), `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --locked -p slime-check --no-fail-fast` was rerun: **164 passed, 0 failed**.
+After merging `277f87ad` and then `3d0dca12` (integration deltas outside `slime-check`), `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --locked -p slime-check --no-fail-fast` was rerun after each merge: **164 passed, 0 failed** both times.
 
 
 - `slime-check`: **164 passed, 0 failed, 0 ignored** (23 unit tests including the
