@@ -589,42 +589,6 @@
     "std/vec.slime"
    ]
   },
-  "L11": {
-   "agent": "l11-builder",
-   "branch": "v0.1.0/work/L11-make-allocation-an-explicit-choice",
-   "commit": "129aed7363dbfd493643a811badbe07d426c8c5b",
-   "evidence": "docs/v0.1.0/evidence/orders/L11/README.md",
-   "returned": "Blind adversarial review of 129aed73 found 10 concrete defects: (1) HIGH slime_pool_free allows freeing/reusing pinned pool slots (use-after-free on pin.ptr, incl. ZST pools); (2) HIGH slime_fixed_vt_realloc on last_ptr ignores increased align (returned mod32=9 for align=32); (3) HIGH wasm32 @__slime_try_alloc bypasses @__slime_free_head free list (leaks rolled-back try_reserve memory); (4) MEDIUM slime_res_realloc and slime_counting_vt_realloc skip alignment check on custom vtable->realloc returns; (5) MEDIUM slime_realloc(ptr, old, 0, bad_align) frees ptr instead of trapping SLIME_TRAP_ALIGNMENT; (6) MEDIUM slime_bump_reset allows mark > offset (<= cap); (7) MEDIUM slime_fixed_vt_dealloc double-free of non-top ptr corrupts live_allocs; (8) MEDIUM slime_arena_alloc after slime_arena_destroy resurrects destroyed arena; (9) MEDIUM slime-vm ColumnsInstance::try_reserve uses saturating_mul(2) instead of falling back to needed on doubling overflow (diverges from LLVM columns.rs:159); (10) MEDIUM ownership_cost_sites misses LargeCopy on Terminator::Call args. Also clarify docs/spec/02-memory-and-tables.md \u00a77.2 for legacy slime_alloc(0, align) returning NULL vs slime_try_alloc/slime_res_alloc/slime_bump_alloc sentinel.",
-   "since": "2026-12-30T10:58:28Z",
-   "submitted": "2026-12-30T11:25:29Z",
-   "until": "2026-12-30T23:31:17Z",
-   "writes": [
-    "crates/slime-cranelift/src/iter/table.rs",
-    "crates/slime-db/src/costs.rs",
-    "crates/slime-interop/src/cost_report.rs",
-    "crates/slime-interop/src/lib.rs",
-    "crates/slime-interop/tests/cost_report_tests.rs",
-    "crates/slime-llvm/src/ops/rvalue.rs",
-    "crates/slime-llvm/src/runtime/allocator.rs",
-    "crates/slime-llvm/src/runtime/buffer.rs",
-    "crates/slime-llvm/src/runtime/columns.rs",
-    "crates/slime-llvm/src/runtime/tables.rs",
-    "crates/slime-mir/src/passes/no_alloc/mod.rs",
-    "crates/slime-vm/src/iter/statements.rs",
-    "crates/slime-vm/src/value.rs",
-    "docs/spec/02-memory-and-tables.md",
-    "runtime/slime-rt-bindings/src/lib.slime",
-    "runtime/slime-rt-c/parts/slime_rt/04_bump_allocator.inc",
-    "runtime/slime-rt-c/parts/slime_rt/05_heap_allocator.inc",
-    "runtime/slime-rt-c/parts/slime_rt/06_memory_resources.inc",
-    "runtime/slime-rt-c/slime_rt.c",
-    "runtime/slime-rt-c/slime_rt.h",
-    "runtime/slime-rt-c/test_l11_bump_zst.c",
-    "runtime/slime-rt-c/test_l11_memory.c",
-    "runtime/slime-rt-c/test_slime_rt.c",
-    "runtime/slime_runtime_contracts.h"
-   ]
-  },
   "S03": {
    "agent": "s03-builder",
    "branch": "v0.1.0/work/S03-make-every-wait-cooperative",
@@ -732,6 +696,41 @@
     "crates/slime-vm/src/gpu/eval.rs",
     "crates/slime-vm/src/gpu/exec.rs",
     "docs/spec/03-gpu-and-shaders.md"
+   ]
+  },
+  "L11": {
+   "agent": "l11-builder",
+   "branch": "v0.1.0/work/L11-make-allocation-an-explicit-choice",
+   "commit": "d2f542d9c9df38ac9752dde3536a150a16b6dd39",
+   "evidence": "docs/v0.1.0/evidence/orders/L11/README.md",
+   "returned": "Blind adversarial review of 129aed73 found 10 concrete defects: (1) HIGH slime_pool_free allows freeing/reusing pinned pool slots (use-after-free on pin.ptr, incl. ZST pools); (2) HIGH slime_fixed_vt_realloc on last_ptr ignores increased align (returned mod32=9 for align=32); (3) HIGH wasm32 @__slime_try_alloc bypasses @__slime_free_head free list (leaks rolled-back try_reserve memory); (4) MEDIUM slime_res_realloc and slime_counting_vt_realloc skip alignment check on custom vtable->realloc returns; (5) MEDIUM slime_realloc(ptr, old, 0, bad_align) frees ptr instead of trapping SLIME_TRAP_ALIGNMENT; (6) MEDIUM slime_bump_reset allows mark > offset (<= cap); (7) MEDIUM slime_fixed_vt_dealloc double-free of non-top ptr corrupts live_allocs; (8) MEDIUM slime_arena_alloc after slime_arena_destroy resurrects destroyed arena; (9) MEDIUM slime-vm ColumnsInstance::try_reserve uses saturating_mul(2) instead of falling back to needed on doubling overflow (diverges from LLVM columns.rs:159); (10) MEDIUM ownership_cost_sites misses LargeCopy on Terminator::Call args. Also clarify docs/spec/02-memory-and-tables.md \u00a77.2 for legacy slime_alloc(0, align) returning NULL vs slime_try_alloc/slime_res_alloc/slime_bump_alloc sentinel.",
+   "since": "2026-12-30T10:58:28Z",
+   "submitted": "2026-12-30T11:37:26Z",
+   "writes": [
+    "crates/slime-cranelift/src/iter/table.rs",
+    "crates/slime-db/src/costs.rs",
+    "crates/slime-interop/src/cost_report.rs",
+    "crates/slime-interop/src/lib.rs",
+    "crates/slime-interop/tests/cost_report_tests.rs",
+    "crates/slime-llvm/src/ops/rvalue.rs",
+    "crates/slime-llvm/src/runtime/allocator.rs",
+    "crates/slime-llvm/src/runtime/buffer.rs",
+    "crates/slime-llvm/src/runtime/columns.rs",
+    "crates/slime-llvm/src/runtime/tables.rs",
+    "crates/slime-mir/src/passes/no_alloc/mod.rs",
+    "crates/slime-vm/src/iter/statements.rs",
+    "crates/slime-vm/src/value.rs",
+    "docs/spec/02-memory-and-tables.md",
+    "runtime/slime-rt-bindings/src/lib.slime",
+    "runtime/slime-rt-c/parts/slime_rt/04_bump_allocator.inc",
+    "runtime/slime-rt-c/parts/slime_rt/05_heap_allocator.inc",
+    "runtime/slime-rt-c/parts/slime_rt/06_memory_resources.inc",
+    "runtime/slime-rt-c/slime_rt.c",
+    "runtime/slime-rt-c/slime_rt.h",
+    "runtime/slime-rt-c/test_l11_bump_zst.c",
+    "runtime/slime-rt-c/test_l11_memory.c",
+    "runtime/slime-rt-c/test_slime_rt.c",
+    "runtime/slime_runtime_contracts.h"
    ]
   }
  }
