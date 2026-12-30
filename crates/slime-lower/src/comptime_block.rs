@@ -2,6 +2,7 @@
 use super::*;
 
 impl MirLowerCtx<'_> {
+    #[inline(never)]
     pub(super) fn lower_comptime_block(
         &mut self,
         bc: &mut BodyCtx,
@@ -171,6 +172,7 @@ impl MirLowerCtx<'_> {
         self.materialize_vm_value(bc, &mir_ty, &val, span)
     }
 
+    #[inline(never)]
     fn validate_comptime_block_hir(
         &self,
         block: &HirBlock,
@@ -248,6 +250,7 @@ impl MirLowerCtx<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     fn validate_comptime_expr_hir(
         &self,
         expr: &HirExpr,
@@ -656,6 +659,7 @@ impl MirLowerCtx<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     fn materialize_vm_value(
         &mut self,
         bc: &mut BodyCtx,
@@ -820,7 +824,7 @@ impl MirLowerCtx<'_> {
             _ => {
                 let src_span = SrcSpan::new(slime_diagnostics::FileId(span.file), span.start, span.end);
                 self.diagnostics.push(crate::comptime_eval::comptime_error(
-                    format!("cannot materialize comptime value of type `{ty:?}`"),
+                    "cannot materialize comptime value".to_owned(),
                     src_span,
                     self.comptime_trace.clone(),
                 ));

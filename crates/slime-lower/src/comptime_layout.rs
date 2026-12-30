@@ -45,6 +45,7 @@ impl Sha256 {
     }
 
     /// Absorbs arbitrary bytes into the digest.
+    #[inline(never)]
     pub fn update(&mut self, mut data: &[u8]) {
         self.total_len = self.total_len.saturating_add(data.len() as u64);
         if self.buf_len > 0 {
@@ -71,36 +72,41 @@ impl Sha256 {
     }
 
     /// Absorbs a length-prefixed UTF-8 string into the digest.
+    #[inline(never)]
     pub fn update_str(&mut self, s: &str) {
         self.update(&(s.len() as u64).to_le_bytes());
         self.update(s.as_bytes());
     }
 
     /// Absorbs a little-endian `u64` into the digest.
+    #[inline(never)]
     pub fn update_u64(&mut self, v: u64) {
         self.update(&v.to_le_bytes());
     }
 
     /// Finalizes the digest and returns lowercase hex.
+    #[inline(never)]
     pub fn finish_hex(mut self) -> String {
         let bit_len = self.total_len.wrapping_mul(8);
         self.update(&[0x80]);
+        let zeros = [0u8; 64];
         if self.buf_len > 56 {
-            let pad = 64 - self.buf_len;
-            self.update(&vec![0u8; pad]);
+            self.update(&zeros[..64 - self.buf_len]);
         }
-        let pad = 56 - self.buf_len;
-        self.update(&vec![0u8; pad]);
+        self.update(&zeros[..56 - self.buf_len]);
         self.update(&bit_len.to_be_bytes());
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut out = String::with_capacity(64);
         for word in self.state {
             for b in word.to_be_bytes() {
-                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
             }
         }
         out
     }
 
+    #[inline(never)]
     fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
@@ -187,6 +193,7 @@ pub struct DeclLayout {
     pub fields: Vec<FieldLayoutInfo>,
 }
 
+#[inline(never)]
 fn ty_to_gpu_layout_ty(
     hir: &slime_hir::HirModule,
     ty: &slime_check::Ty,
@@ -260,6 +267,7 @@ fn ty_to_gpu_layout_ty(
 
 /// Computes target CPU (via `slime-interop`) and GPU `std140` (via `slime-gpu`)
 /// layout metadata for a struct declaration. Non-GPU fields retain `0` for GPU metrics.
+#[inline(never)]
 pub fn compute_decl_layout(
     hir: &slime_hir::HirModule,
     did: slime_hir::DefId,

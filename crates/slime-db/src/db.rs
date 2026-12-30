@@ -284,6 +284,7 @@ pub struct SlimeDb {
 /// Invalidates any function containing a `comptime { ... }` block whose
 /// transitively referenced callees changed body or signature, preserving
 /// unrelated cached definitions (`L08`).
+#[inline(never)]
 fn invalidate_comptime_dependents(
     hir: &HirModule,
     initial_changed: &BTreeSet<String>,

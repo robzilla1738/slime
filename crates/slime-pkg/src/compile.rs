@@ -384,6 +384,7 @@ fn file_id_by_name(sources: &SourceMap, label: &str) -> Option<FileId> {
 
 type ExpandedPackages = (BTreeMap<String, ExpandedPkg>, Option<SourceMap>);
 
+#[inline(never)]
 fn expand_packages_if_needed(
     graph: &mut PackageGraph,
     linked: &mut LinkedSource,
@@ -461,6 +462,7 @@ fn expand_packages_if_needed(
     Ok((expanded_map, Some(local_sources)))
 }
 
+#[inline(never)]
 fn remap_pkg_diagnostics(
     expanded_map: &BTreeMap<String, ExpandedPkg>,
     diags: Vec<Diagnostic>,

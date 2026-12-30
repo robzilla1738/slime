@@ -15,7 +15,7 @@ use slime_check::PointerWidth;
 use slime_diagnostics::{Diagnostic, FileId, Span as SrcSpan};
 use slime_mir::{
     ConstValue, FuncId, Function, MirIntrinsic, Module, Operand, Place, Projection, Rvalue,
-    Span as MirSpan, Statement, Terminator, Type,
+    Statement, Terminator, Type,
 };
 use slime_vm::{ColumnData, NullCapabilities, TableInstance, Value, Vm, VmConfig, VmError};
 
@@ -123,6 +123,7 @@ pub fn clear_comptime_cache() {
 pub use crate::comptime_layout::{compute_decl_layout, sha256_hex, DeclLayout, FieldLayoutInfo, Sha256};
 
 /// Collects the transitive closure of reachable `FuncId`s starting from `entry`.
+#[inline(never)]
 pub fn reachable_funcs(module: &Module, entry: FuncId) -> Vec<FuncId> {
     let mut seen = HashSet::new();
     let mut queue = VecDeque::new();
@@ -205,12 +206,21 @@ pub fn reachable_funcs(module: &Module, entry: FuncId) -> Vec<FuncId> {
             }
         }
     }
-    out.sort_by_key(|f| f.index());
+    let mut i = 1;
+    while i < out.len() {
+        let mut j = i;
+        while j > 0 && out[j - 1].index() > out[j].index() {
+            out.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
     out
 }
 
 /// Verifies that `entry` and all transitive callees are 100% pure (zero I/O, clock,
 /// network, random, env, args, process, console, FFI, GPU, or concurrency effects).
+#[inline(never)]
 pub fn verify_pure_closure(
     module: &Module,
     entry: FuncId,
@@ -326,6 +336,7 @@ pub fn verify_pure_closure(
 
 /// Computes a deterministic, span-independent SHA-256 cache key over the reachable
 /// pure closure of `entry`, target pointer width, and declared resource hashes.
+#[inline(never)]
 pub fn comptime_cache_key(
     module: &Module,
     entry: FuncId,
@@ -342,11 +353,13 @@ pub fn comptime_cache_key(
     });
     // Canonicalize reachable functions by name so unrelated source ordering
     // never disturbs the cache key.
-    let mut sorted_funcs: Vec<&Function> = reachable
-        .iter()
-        .filter_map(|fid| module.functions.get(fid.index()))
-        .collect();
-    sorted_funcs.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut by_name: BTreeMap<&str, &Function> = BTreeMap::new();
+    for fid in reachable {
+        if let Some(f) = module.functions.get(fid.index()) {
+            by_name.insert(f.name.as_str(), f);
+        }
+    }
+    let sorted_funcs: Vec<&Function> = by_name.into_values().collect();
     // Collect only structs/enums/table_types referenced by reachable functions so
     // adding/removing/reordering unrelated declarations never alters the cache key.
     let mut used_structs = BTreeMap::new();
@@ -383,14 +396,16 @@ pub fn comptime_cache_key(
                 }
                 Type::Table(id) | Type::Columns(id) => {
                     if let Some(tb) = m.table_types.get(id.index()) {
-                        if ts.insert(format!("{:?}", tb.elem_ty), id.index()).is_none() {
+                        let k = type_key_by_name(m, &tb.elem_ty);
+                        if ts.insert(k, id.index()).is_none() {
                             walk(&tb.elem_ty, m, ss, es, ts);
                         }
                     }
                 }
                 Type::ColumnsView { elem_type, .. } => {
                     if let Some(tb) = m.table_types.get(elem_type.index()) {
-                        if ts.insert(format!("{:?}", tb.elem_ty), elem_type.index()).is_none() {
+                        let k = type_key_by_name(m, &tb.elem_ty);
+                        if ts.insert(k, elem_type.index()).is_none() {
                             walk(&tb.elem_ty, m, ss, es, ts);
                         }
                     }
@@ -459,28 +474,41 @@ pub fn comptime_cache_key(
     h.finish_hex()
 }
 
+#[inline(never)]
 fn type_key_by_name(module: &Module, ty: &Type) -> String {
     match ty {
+        Type::Unit => "()".to_owned(),
+        Type::Bool => "b".to_owned(),
+        Type::I32 => "i32".to_owned(),
+        Type::I64 => "i64".to_owned(),
+        Type::U32 => "u32".to_owned(),
+        Type::U64 => "u64".to_owned(),
+        Type::F32 => "f32".to_owned(),
+        Type::F64 => "f64".to_owned(),
+        Type::Vec2 => "v2".to_owned(),
+        Type::Vec3 => "v3".to_owned(),
+        Type::Vec4 => "v4".to_owned(),
+        Type::Mat4 => "m4".to_owned(),
         Type::Struct(id) => module
             .structs
             .get(id.index())
             .map(|s| format!("S:{}", s.name))
-            .unwrap_or_else(|| format!("{ty:?}")),
+            .unwrap_or_else(|| format!("S#{}", id.index())),
         Type::Enum(id) => module
             .enums
             .get(id.index())
             .map(|e| format!("E:{}", e.name))
-            .unwrap_or_else(|| format!("{ty:?}")),
+            .unwrap_or_else(|| format!("E#{}", id.index())),
         Type::Table(id) => module
             .table_types
             .get(id.index())
             .map(|t| format!("T:{}", type_key_by_name(module, &t.elem_ty)))
-            .unwrap_or_else(|| format!("{ty:?}")),
+            .unwrap_or_else(|| format!("T#{}", id.index())),
         Type::Columns(id) => module
             .table_types
             .get(id.index())
             .map(|t| format!("C:{}", type_key_by_name(module, &t.elem_ty)))
-            .unwrap_or_else(|| format!("{ty:?}")),
+            .unwrap_or_else(|| format!("C#{}", id.index())),
         Type::Tuple(xs) => format!(
             "({})",
             xs.iter()
@@ -490,15 +518,52 @@ fn type_key_by_name(module: &Module, ty: &Type) -> String {
         ),
         Type::Array(x, n) => format!("[{};{n}]", type_key_by_name(module, x)),
         Type::Ref { mutable, inner } => {
-            format!("&{}{}", if *mutable { "mut " } else { "" }, type_key_by_name(module, inner))
+            format!("&{}{}", if *mutable { "m" } else { "" }, type_key_by_name(module, inner))
         }
         Type::Slice { mutable, elem } => {
-            format!("&{}[{}]", if *mutable { "mut " } else { "" }, type_key_by_name(module, elem))
+            format!("&{}[{}]", if *mutable { "m" } else { "" }, type_key_by_name(module, elem))
         }
-        _ => format!("{ty:?}"),
+        Type::Handle(id) => format!("H#{}", id.0),
+        Type::ColumnsView { mutable, elem_type, fields } => {
+            format!("CV{}{}:{}", if *mutable { "m" } else { "" }, elem_type.0, fields.len())
+        }
+        Type::Func(id) => format!("F#{}", id.0),
     }
 }
 
+fn hash_pure_intrinsic(h: &mut Sha256, module: &Module, intr: Option<&MirIntrinsic>) {
+    let Some(intr) = intr else {
+        h.update_u64(0);
+        return;
+    };
+    let (tag, ty): (u64, Option<&Type>) = match intr {
+        MirIntrinsic::SharedNew { inner_ty, .. } => (1, Some(inner_ty)),
+        MirIntrinsic::SharedClone { .. } => (2, None),
+        MirIntrinsic::SharedGet { inner_ty, .. } => (3, Some(inner_ty)),
+        MirIntrinsic::SharedRefCount { .. } => (4, None),
+        MirIntrinsic::SharedDrop { inner_ty, .. } => (5, Some(inner_ty)),
+        MirIntrinsic::WeakDowngrade { .. } => (6, None),
+        MirIntrinsic::WeakClone { .. } => (7, None),
+        MirIntrinsic::WeakUpgrade { .. } => (8, None),
+        MirIntrinsic::WeakStrongCount { .. } => (9, None),
+        MirIntrinsic::WeakWeakCount { .. } => (10, None),
+        MirIntrinsic::WeakDrop { .. } => (11, None),
+        MirIntrinsic::FatPtrMake { data_ty, .. } => (12, Some(data_ty)),
+        MirIntrinsic::FatPtrCall { .. } => (13, None),
+        MirIntrinsic::FatPtrDrop { .. } => (14, None),
+        MirIntrinsic::FAsinF32 => (15, None),
+        MirIntrinsic::FAcosF32 => (16, None),
+        MirIntrinsic::FAsinF64 => (17, None),
+        MirIntrinsic::FAcosF64 => (18, None),
+        _ => (255, None),
+    };
+    h.update_u64(tag);
+    if let Some(t) = ty {
+        h.update_str(&type_key_by_name(module, t));
+    }
+}
+
+#[inline(never)]
 fn hash_function_canonical(h: &mut Sha256, module: &Module, func: &Function) {
     h.update_str(&func.name);
     h.update_str(&type_key_by_name(module, &func.ret_ty));
@@ -507,7 +572,7 @@ fn hash_function_canonical(h: &mut Sha256, module: &Module, func: &Function) {
     for p in &func.locals[..nparams] {
         h.update_str(&type_key_by_name(module, &p.ty));
     }
-    h.update_str(&format!("{:?}", func.intrinsic));
+    hash_pure_intrinsic(h, module, func.intrinsic.as_ref());
     h.update_u64(func.blocks.len() as u64);
     for block in &func.blocks {
         h.update_u64(block.stmts.len() as u64);
@@ -518,6 +583,7 @@ fn hash_function_canonical(h: &mut Sha256, module: &Module, func: &Function) {
     }
 }
 
+#[inline(never)]
 fn hash_operand_canonical(h: &mut Sha256, module: &Module, op: &Operand) {
     match op {
         Operand::Copy(p) => {
@@ -612,6 +678,7 @@ fn hash_place(h: &mut Sha256, place: &Place) {
     }
 }
 
+#[inline(never)]
 fn hash_rvalue_canonical(h: &mut Sha256, module: &Module, rv: &Rvalue) {
     match rv {
         Rvalue::Use(op) => {
@@ -620,7 +687,7 @@ fn hash_rvalue_canonical(h: &mut Sha256, module: &Module, rv: &Rvalue) {
         }
         Rvalue::BinaryOp { op, lhs, rhs } => {
             h.update_u64(2);
-            h.update_str(&format!("{op:?}"));
+            h.update_u64(*op as u64);
             hash_operand_canonical(h, module, lhs);
             hash_operand_canonical(h, module, rhs);
         }
@@ -636,14 +703,18 @@ fn hash_rvalue_canonical(h: &mut Sha256, module: &Module, rv: &Rvalue) {
                     .structs
                     .get(id.index())
                     .map(|s| format!("S:{}", s.name))
-                    .unwrap_or_else(|| format!("{kind:?}")),
+                    .unwrap_or_else(|| format!("S#{}", id.index())),
                 slime_mir::AggregateKind::Enum { enum_id, variant } => module
                     .enums
                     .get(enum_id.index())
                     .map(|e| format!("E:{}:{variant}", e.name))
-                    .unwrap_or_else(|| format!("{kind:?}")),
+                    .unwrap_or_else(|| format!("E#{}:{variant}", enum_id.index())),
                 slime_mir::AggregateKind::Array(ty) => format!("A:{}", type_key_by_name(module, ty)),
-                _ => format!("{kind:?}"),
+                slime_mir::AggregateKind::Tuple => "()".to_owned(),
+                slime_mir::AggregateKind::Vec2 => "v2".to_owned(),
+                slime_mir::AggregateKind::Vec3 => "v3".to_owned(),
+                slime_mir::AggregateKind::Vec4 => "v4".to_owned(),
+                slime_mir::AggregateKind::Mat4 => "m4".to_owned(),
             };
             h.update_str(&k);
             h.update_u64(operands.len() as u64);
@@ -651,13 +722,72 @@ fn hash_rvalue_canonical(h: &mut Sha256, module: &Module, rv: &Rvalue) {
                 hash_operand_canonical(h, module, op);
             }
         }
-        other => {
+        Rvalue::UnaryOp { op, operand } => {
             h.update_u64(5);
-            h.update_str(&format!("{other:?}"));
+            h.update_u64(*op as u64);
+            hash_operand_canonical(h, module, operand);
+        }
+        Rvalue::Cast { kind, operand } => {
+            h.update_u64(6);
+            h.update_u64(*kind as u64);
+            hash_operand_canonical(h, module, operand);
+        }
+        Rvalue::Borrow { mutable, place } => {
+            h.update_u64(7 + u64::from(*mutable));
+            hash_place(h, place);
+        }
+        Rvalue::EnumTag(p) => {
+            h.update_u64(9);
+            hash_place(h, p);
+        }
+        Rvalue::Len(p) => {
+            h.update_u64(10);
+            hash_place(h, p);
+        }
+        Rvalue::Subslice { place, start, end, mutable } => {
+            h.update_u64(11 + u64::from(*mutable));
+            hash_place(h, place);
+            hash_operand_canonical(h, module, start);
+            hash_operand_canonical(h, module, end);
+        }
+        Rvalue::TableNew { table_id, capacity } => {
+            h.update_u64(13);
+            h.update_u64(u64::from(table_id.0));
+            hash_operand_canonical(h, module, capacity);
+        }
+        Rvalue::TableInsert { table, value } => {
+            h.update_u64(14);
+            hash_place(h, table);
+            hash_operand_canonical(h, module, value);
+        }
+        Rvalue::TableLen { table } => {
+            h.update_u64(15);
+            hash_place(h, table);
+        }
+        other => {
+            h.update_u64(255);
+            h.update_u64(hash_discriminant(&std::mem::discriminant(other)));
         }
     }
 }
 
+fn hash_discriminant<T: std::hash::Hash>(d: &T) -> u64 {
+    use std::hash::Hasher as _;
+    struct Fnv(u64);
+    impl std::hash::Hasher for Fnv {
+        fn finish(&self) -> u64 { self.0 }
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+    let mut f = Fnv(0xcbf29ce484222325);
+    d.hash(&mut f);
+    f.finish()
+}
+
+#[inline(never)]
 fn hash_stmt_canonical(h: &mut Sha256, module: &Module, stmt: &Statement) {
     match stmt {
         Statement::Assign { place, rvalue, .. } => {
@@ -673,48 +803,40 @@ fn hash_stmt_canonical(h: &mut Sha256, module: &Module, stmt: &Statement) {
         Statement::Nop { .. } | Statement::StorageLive { .. } | Statement::StorageDead { .. } => {
             h.update_u64(0);
         }
+        Statement::TableSet { table, handle, value, .. } => {
+            h.update_u64(3);
+            hash_place(h, table);
+            hash_operand_canonical(h, module, handle);
+            hash_operand_canonical(h, module, value);
+        }
+        Statement::TableSetAt { table, dense_index, value, .. } => {
+            h.update_u64(4);
+            hash_place(h, table);
+            hash_operand_canonical(h, module, dense_index);
+            hash_operand_canonical(h, module, value);
+        }
+        Statement::TableReserve { table, additional, .. } => {
+            h.update_u64(5);
+            hash_place(h, table);
+            hash_operand_canonical(h, module, additional);
+        }
+        Statement::Swap { a, b, .. } => {
+            h.update_u64(6);
+            hash_place(h, a);
+            hash_place(h, b);
+        }
+        Statement::Drop { place, .. } => {
+            h.update_u64(7);
+            hash_place(h, place);
+        }
         other => {
-            // Strip span from debug representation by matching the variant discriminant only.
-            let mut tmp = other.clone();
-            *tmp_span_zero(&mut tmp) = MirSpan::synthetic();
-            h.update_str(&format!("{tmp:?}"));
+            h.update_u64(255);
+            h.update_u64(hash_discriminant(&std::mem::discriminant(other)));
         }
     }
 }
 
-fn tmp_span_zero(stmt: &mut Statement) -> &mut MirSpan {
-    match stmt {
-        Statement::Assign { span, .. }
-        | Statement::WriteGlobal { span, .. }
-        | Statement::TableReserve { span, .. }
-        | Statement::TableSet { span, .. }
-        | Statement::TableSetAt { span, .. }
-        | Statement::TableRemove { span, .. }
-        | Statement::TableSwapRemove { span, .. }
-        | Statement::TableTake { span, .. }
-        | Statement::TableRetainMut { span, .. }
-        | Statement::TablePairMut { span, .. }
-        | Statement::TableForEachPairMut { span, .. }
-        | Statement::ColumnsReserve { span, .. }
-        | Statement::ColumnsClear { span, .. }
-        | Statement::ColumnsPush { span, .. }
-        | Statement::ColumnsSetAt { span, .. }
-        | Statement::ColumnsPop { span, .. }
-        | Statement::ColumnsRemove { span, .. }
-        | Statement::ColumnsSwapRemove { span, .. }
-        | Statement::ColumnsRetainMut { span, .. }
-        | Statement::ColumnsWithAt { span, .. }
-        | Statement::Swap { span, .. }
-        | Statement::CapabilityCall { span, .. }
-        | Statement::Print { span, .. }
-        | Statement::Drop { span, .. }
-        | Statement::StorageLive { span, .. }
-        | Statement::StorageDead { span, .. }
-        | Statement::Assert { span, .. }
-        | Statement::Nop { span } => span,
-    }
-}
-
+#[inline(never)]
 fn hash_term_canonical(h: &mut Sha256, module: &Module, term: &Terminator) {
     match term {
         Terminator::Goto(b) => {
@@ -818,6 +940,7 @@ pub fn estimate_value_bytes(val: &Value) -> u64 {
 
 /// Evaluates `entry_name` inside `module` purely on [`slime_vm::Vm`] with
 /// [`NullCapabilities`], step/depth/memory budgets, and content-addressed caching.
+#[inline(never)]
 pub fn eval_pure_mir(
     module: &Module,
     entry_name: &str,
@@ -1044,6 +1167,7 @@ pub fn eval_source_fn(
 
 /// Verifies every `embed("...")` call parsed from `source` is declared in
 /// `slime.toml` `resources = [...]` and returns exact SHA-256 content hashes for caching.
+#[inline(never)]
 pub fn collect_declared_resource_hashes_from_source(
     source: &str,
     embed_root: Option<&std::path::Path>,
@@ -1285,6 +1409,7 @@ pub fn collect_declared_resource_hashes_from_source(
 
 /// Formats a pure [`Value`] back into exact Slime literal source text (preserving IEEE-754
 /// float bit patterns via `f32::from_bits` / `f64::from_bits` when needed).
+#[inline(never)]
 pub fn value_to_slime_literal(module: &Module, ty: &Type, val: &Value) -> Result<String, String> {
     match (ty, val) {
         (Type::Unit, Value::Unit) => Ok("()".to_owned()),

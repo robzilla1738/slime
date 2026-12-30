@@ -108,6 +108,7 @@ fn custom_derive_args(attrs: &[Attribute]) -> Vec<(String, Span)> {
     out
 }
 
+#[inline(never)]
 fn extract_source_no_custom_derives(source: &str, module: &slime_syntax::ast::Module) -> String {
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     for item in &module.items {
@@ -141,8 +142,17 @@ fn extract_source_no_custom_derives(source: &str, module: &slime_syntax::ast::Mo
     apply_edits(source, &mut edits)
 }
 
+#[inline(never)]
 fn apply_edits(source: &str, edits: &mut [(usize, usize, String)]) -> String {
-    edits.sort_by_key(|(s, e, _)| (*s, *e));
+    let mut i = 1;
+    while i < edits.len() {
+        let mut j = i;
+        while j > 0 && (edits[j - 1].0, edits[j - 1].1) > (edits[j].0, edits[j].1) {
+            edits.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
     let mut out = String::with_capacity(source.len());
     let mut cursor = 0usize;
     for (s, e, repl) in edits.iter() {
@@ -187,6 +197,7 @@ fn strip_custom_derives_from_source(source: &str, edition: Edition) -> String {
     apply_edits(source, &mut edits)
 }
 
+#[inline(never)]
 fn collect_ident_refs(text: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     let mut cur = String::new();
@@ -207,6 +218,7 @@ fn collect_ident_refs(text: &str) -> HashSet<String> {
 /// definitions + helper free functions transitively referenced by `@derive_fn`s
 /// (omitting `main`, `test`, `impl`, and unrelated user functions so references to
 /// generated methods never cause chicken-and-egg errors during expansion).
+#[inline(never)]
 fn build_derive_eval_base(source: &str, module: &slime_syntax::ast::Module) -> String {
     let mut base = String::with_capacity(DERIVE_PRELUDE.len() + source.len() + 64);
     base.push_str(DERIVE_PRELUDE);
@@ -520,7 +532,7 @@ fn struct_field<'a>(
     name: &str,
 ) -> Result<&'a Value, String> {
     let Value::Struct { id, fields } = val else {
-        return Err(format!("expected struct value, found {val:?}"));
+        return Err("expected struct value".to_owned());
     };
     let sdef = &module.structs[id.index()];
     let pos = sdef
@@ -536,13 +548,13 @@ fn struct_field<'a>(
 fn decode_bool(val: &Value) -> Result<bool, String> {
     match val {
         Value::Bool(b) => Ok(*b),
-        other => Err(format!("expected bool, found {other:?}")),
+        _ => Err("expected bool".to_owned()),
     }
 }
 
 fn decode_vec_values(val: &Value) -> Result<Vec<Value>, String> {
     let Value::Table(tbl) = val else {
-        return Err(format!("expected Vec table, found {val:?}"));
+        return Err("expected Vec table".to_owned());
     };
     let Some(col) = tbl.columns.first() else {
         return Ok(Vec::new());
@@ -574,6 +586,7 @@ struct DecodedItem {
     body: Vec<String>,
 }
 
+#[inline(never)]
 fn decode_items(module: &slime_mir::Module, val: &Value) -> Result<Vec<DecodedItem>, String> {
     let raw_items = decode_vec_values(struct_field(module, val, "items")?)?;
     let mut out = Vec::with_capacity(raw_items.len());
@@ -629,6 +642,7 @@ fn decode_items(module: &slime_mir::Module, val: &Value) -> Result<Vec<DecodedIt
     Ok(out)
 }
 
+#[inline(never)]
 fn apply_hygiene(text: &str, tag: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -654,6 +668,7 @@ fn apply_hygiene(text: &str, tag: &str) -> String {
     out
 }
 
+#[inline(never)]
 fn render_item(item: &DecodedItem, tag: &str) -> Result<String, String> {
     let vis = if item.is_pub { "pub " } else { "" };
     let mut out = String::new();
@@ -741,6 +756,7 @@ fn render_item(item: &DecodedItem, tag: &str) -> Result<String, String> {
     Ok(out)
 }
 
+#[inline(never)]
 fn collect_existing_symbols(module: &slime_syntax::ast::Module) -> (HashSet<String>, HashSet<(String, String)>) {
     let mut tops = HashSet::new();
     let mut methods = HashSet::new();
@@ -770,6 +786,7 @@ fn collect_existing_symbols(module: &slime_syntax::ast::Module) -> (HashSet<Stri
     (tops, methods)
 }
 
+#[inline(never)]
 fn collect_target_field_spans(module: &slime_syntax::ast::Module) -> BTreeMap<String, Vec<(String, Span)>> {
     let mut map = BTreeMap::new();
     for item in &module.items {
@@ -798,9 +815,26 @@ fn collect_target_field_spans(module: &slime_syntax::ast::Module) -> BTreeMap<St
     map
 }
 
+#[inline(never)]
+fn sort_pending(pending: &mut [(String, String, Span, Span, u32, Vec<String>)]) {
+    let mut i = 1;
+    while i < pending.len() {
+        let mut j = i;
+        while j > 0
+            && (pending[j - 1].0.as_str(), pending[j - 1].1.as_str())
+                > (pending[j].0.as_str(), pending[j].1.as_str())
+        {
+            pending.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
 /// Expands all `@derive_fn` custom `@derive(...)` annotations in `source` into standalone,
 /// formatted Slime source with full origin maps, hygiene, recursion/budget guards, and
 /// SHA-256 content-addressed caching.
+#[inline(never)]
 pub fn expand_source(
     source: &str,
     width: PointerWidth,
@@ -891,7 +925,7 @@ pub fn expand_source(
         .map(|(t, d, ds, aspan)| (t, d, ds, aspan, 0, Vec::new()))
         .collect();
     // Canonical order ensures reordering unrelated sources leaves byte output identical.
-    pending.sort_by(|a, b| (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str())));
+    sort_pending(&mut pending);
 
     while let Some((target_name, derive_name, decl_span, attr_span, depth, mut trace_chain)) = pending.first().cloned() {
         pending.remove(0);
@@ -1171,7 +1205,7 @@ pub fn expand_source(
         }
 
         if !new_round_pending.is_empty() {
-            new_round_pending.sort_by(|a, b| (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str())));
+            sort_pending(&mut new_round_pending);
             pending.extend(new_round_pending);
         }
     }
@@ -1187,6 +1221,7 @@ pub fn expand_source(
 
 /// Remaps diagnostics originating inside generated items back to the `@derive(...)`
 /// attribute, target declaration, or offending field declaration.
+#[inline(never)]
 pub fn remap_expanded_diagnostics(
     expanded: &ExpandedSource,
     diags: Vec<Diagnostic>,
