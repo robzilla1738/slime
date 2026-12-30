@@ -236,16 +236,6 @@
    "submitted": "2026-12-30T02:38:30Z",
    "until": "2026-12-30T14:57:02Z"
   },
-  "H11": {
-   "agent": "spruce",
-   "branch": "v0.1.0/work/H11-split-the-vm-and-jit",
-   "commit": "981135b07d9f2116be182f926d501cef4bbf1b5e",
-   "evidence": "docs/v0.1.0/evidence/orders/H11/README.md",
-   "returned": "H11 implementation checks passed (mechanical split with identical normalized function/arm tokens, no file over 1,500 lines, owned/workspace strict Clippy, crate tests, generator corpus across five engines, JIT guard and new VM/JIT print parity test all pass), but the submission is not merge-ready: (1) git diff --check 277f87ad...981135b0 reports 8 whitespace errors in added files: trailing whitespace in crates/slime-cranelift/src/calls/intrinsics.rs:499, crates/slime-cranelift/src/calls/statements.rs:93, crates/slime-vm/src/calls/intrinsics.rs:314, plus new blank lines at EOF in crates/slime-cranelift/src/conc/atomics.rs, channels.rs, locks.rs, scope.rs and crates/slime-cranelift/tests/differential/tests_a.rs. (2) The evidence's after binary size/hash and generator-corpus proof cite commit 017a973b, which does not exist in the repository history, so those measurements are not linked to the submitted build as the brief requires. Update the evidence to cite the actual submitted commit and rerun/reconfirm the release measurements on it; also note the full workspace test run started before the final path-only restore. Fix both in a new commit and resubmit.",
-   "since": "2026-12-30T02:10:04Z",
-   "submitted": "2026-12-30T02:12:46Z",
-   "until": "2026-12-30T14:31:43Z"
-  },
   "H14": {
    "agent": "larch",
    "branch": "v0.1.0/work/H14-split-the-c-runtimes-and-set-their-edge",
@@ -362,6 +352,15 @@
    "evidence": "docs/v0.1.0/evidence/orders/H10/README.md",
    "since": "2026-12-30T02:09:50Z",
    "submitted": "2026-12-30T02:10:47Z"
+  },
+  "H11": {
+   "agent": "spruce",
+   "branch": "v0.1.0/work/H11-split-the-vm-and-jit",
+   "commit": "6d273f5a9f66ef1d968094d2b5216c47ff1831dc",
+   "evidence": "docs/v0.1.0/evidence/orders/H11/README.md",
+   "returned": "H11 implementation checks passed (mechanical split with identical normalized function/arm tokens, no file over 1,500 lines, owned/workspace strict Clippy, crate tests, generator corpus across five engines, JIT guard and new VM/JIT print parity test all pass), but the submission is not merge-ready: (1) git diff --check 277f87ad...981135b0 reports 8 whitespace errors in added files: trailing whitespace in crates/slime-cranelift/src/calls/intrinsics.rs:499, crates/slime-cranelift/src/calls/statements.rs:93, crates/slime-vm/src/calls/intrinsics.rs:314, plus new blank lines at EOF in crates/slime-cranelift/src/conc/atomics.rs, channels.rs, locks.rs, scope.rs and crates/slime-cranelift/tests/differential/tests_a.rs. (2) The evidence's after binary size/hash and generator-corpus proof cite commit 017a973b, which does not exist in the repository history, so those measurements are not linked to the submitted build as the brief requires. Update the evidence to cite the actual submitted commit and rerun/reconfirm the release measurements on it; also note the full workspace test run started before the final path-only restore. Fix both in a new commit and resubmit.",
+   "since": "2026-12-30T02:10:04Z",
+   "submitted": "2026-12-30T03:05:09Z"
   },
   "H12": {
    "agent": "maple",
