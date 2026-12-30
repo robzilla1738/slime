@@ -665,6 +665,25 @@
     "runtime/slime-rt-store/slime_cap_db.c",
     "runtime/slime-rt-store/slime_store.c"
    ]
+  },
+  "Y02": {
+   "agent": "y02-builder",
+   "branch": "v0.1.0/work/Y02-offer-a-full-web-application-stack",
+   "commit": "bdaa8591d6e183c76720db63a1108db2d1f9382d",
+   "evidence": "docs/v0.1.0/evidence/orders/Y02/README.md",
+   "returned": "Round 1 blind adversarial review (bdaa8591, PR #130) found 12 defects (4 HIGH, 7 MEDIUM, 1 hygiene): (1) HIGH live XSS in runtime/slime-rt-web/slime_web.mjs morph() sanitizeSubtree case-sensitive UNSAFE_TAGS executes <svg><script> in headless Chrome 151 (+ keeps <math><script>, nested <template><script>, <style>); (2) HIGH remote unauthenticated single-request server crash in shop_web_server main.slime:1053 handle_sse Last-Event-ID >= 9223372036854775808 traps since_seq.to_i64() killing the server; (3) HIGH duplicate-cookie shadowing bypass past 64 filler cookies (security.slime get_cookie) AND across two separate Cookie headers (both returned 303 /orders/77 & /orders/78); (4) HIGH client/server validation mismatch via Number(v)>>>0 in boot.mjs/app.mjs and Node/CF/Deno adapters (4294967297/1.5/01/0x65 pass client Wasm; sku=4294967397 returns 200 cents=1500 on Node adapter); (5) MEDIUM HtmlBuf attr(srcdoc)/attr_url(on*)/attr_bool(on*) and api.setAttr(srcdoc) bypasses; (6) MEDIUM CSP/CRLF header injection in security_response_headers(nonce); (7) MEDIUM connectEvents drops Last-Event-ID on reconnect (replays from seq 1 every 5s); (8) MEDIUM 64 unauthenticated /events saturate MAX_CONNECTIONS causing /health 503; (9) MEDIUM enhance() uncaught URIError on malformed hash /#%ZZ; (10) MEDIUM docker/fly/caddy HTTPS config omits --secure-cookies and binds loopback; (11) MEDIUM multipart empty filename='' and boundary prefix collision (--B1 vs --B10); (12) bundle --minify leaves 14 export keywords, gen-slime-types silently skips export type union, git diff --check fails on client.mjs:26 trailing blank line.",
+   "since": "2026-12-30T15:49:19Z",
+   "submitted": "2026-12-30T16:25:54Z",
+   "until": "2026-12-31T04:40:15Z",
+   "writes": [
+    "apps/slime_shop/web",
+    "crates/slime-cli/tests/y02_web_stack.rs",
+    "docs/v0.1.0/evidence/orders/Y02",
+    "packages/web",
+    "runtime/slime-rt-web/slime_web.d.mts",
+    "runtime/slime-rt-web/slime_web.mjs",
+    "tools/slime_web.mjs"
+   ]
   }
  },
  "held": {},
@@ -922,23 +941,6 @@
     "crates/slime-vm/src/lib.rs",
     "crates/slime-vm/src/snapshot.rs",
     "runtime/slime-rt-checkpoint"
-   ]
-  },
-  "Y02": {
-   "agent": "y02-builder",
-   "branch": "v0.1.0/work/Y02-offer-a-full-web-application-stack",
-   "commit": "bdaa8591d6e183c76720db63a1108db2d1f9382d",
-   "evidence": "docs/v0.1.0/evidence/orders/Y02/README.md",
-   "since": "2026-12-30T15:49:19Z",
-   "submitted": "2026-12-30T16:25:54Z",
-   "writes": [
-    "apps/slime_shop/web",
-    "crates/slime-cli/tests/y02_web_stack.rs",
-    "docs/v0.1.0/evidence/orders/Y02",
-    "packages/web",
-    "runtime/slime-rt-web/slime_web.d.mts",
-    "runtime/slime-rt-web/slime_web.mjs",
-    "tools/slime_web.mjs"
    ]
   }
  }
