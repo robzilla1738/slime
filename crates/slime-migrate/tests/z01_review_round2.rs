@@ -1,5 +1,6 @@
 //! Round 2 independent blind adversarial tests targeting Round 2 fixes in `slime-migrate` (Z01).
 
+#[cfg(unix)]
 use slime_migrate::verify::compare_executables;
 use slime_migrate::{translate_crate, translate_source, MigrateOptions};
 use std::fs;

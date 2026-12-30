@@ -2,9 +2,13 @@
 //! builtins, and scoped child processes across VM, JIT, and native backends.
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 fn repo_root() -> PathBuf {
@@ -20,6 +24,7 @@ fn slime_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_slime"))
 }
 
+#[cfg(unix)]
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "slime-d08-{name}-{}",
