@@ -1017,3 +1017,6 @@ pub fn shrink_sim_to_slimerun(
     }
     Some((best_sched, best_viol, archive))
 }
+
+#[path = "world/mod.rs"]
+pub mod world;

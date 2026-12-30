@@ -55,8 +55,36 @@ static void save_prefix_locked(row_prefix *entry, const uint8_t *data, size_t ra
     entry->columns = columns;
 }
 
-static void write_single_slmp_table(
-    json_buf *mem, const uint8_t *p, size_t len, rec_notes_t *notes) {
+typedef struct {
+    uint8_t tag;
+    uint64_t u64;
+    const uint8_t *ptr;
+    uint32_t vlen;
+} slmp_val_t;
+
+static int slmp_read_val(const uint8_t *p, size_t len, size_t *pos, slmp_val_t *out) {
+    if (*pos >= len) return 0;
+    uint8_t tag = p[(*pos)++];
+    out->tag = tag;
+    if (tag == 0u) return 1;
+    if ((tag == 1u || tag == 2u) && *pos + 8u <= len) {
+        out->u64 = rd_u64_le(p + *pos);
+        *pos += 8u;
+        return 1;
+    }
+    if ((tag == 3u || tag == 4u) && *pos + 4u <= len) {
+        uint32_t vlen = rd_u32_le(p + *pos);
+        *pos += 4u;
+        if (vlen > len - *pos) return 0;
+        out->ptr = p + *pos;
+        out->vlen = vlen;
+        *pos += vlen;
+        return 1;
+    }
+    return 0;
+}
+
+static void write_single_slmp_table(json_buf *mem, const uint8_t *p, size_t len) {
     if (!p || len < 30u || memcmp(p, "SLMP", 4) != 0) {
         mem->failed = JSON_BAD_SNAPSHOT;
         return;
@@ -98,26 +126,17 @@ static void write_single_slmp_table(
         mem->failed = JSON_OOM;
         return;
     }
-    uint32_t pk_col_idx = 0u;
+    uint32_t pk_col_idx = 0u, parsed_cols = 0u;
     int has_id_col = 0;
-    uint32_t parsed_cols = 0u;
     bool private_id = false;
-    json_text(mem, "{\"table\":");
-    json_escape_append(mem, tname, tlen);
+    json_kv_s(mem, "{\"table\":", tname, tlen);
     if (ver == 2) {
-        json_text(mem, ",\"delta_version\":1,\"connection\":");
-        json_uint(mem, connection);
-        json_text(mem, ",\"snapshot\":");
-        json_text(mem, mode == 0 ? "\"base\"" : mode == 1 ? "\"ref\"" : "\"changes\"");
+        json_kv_u(mem, ",\"delta_version\":1,\"connection\":", connection);
+        json_text(mem, mode == 0 ? ",\"snapshot\":\"base\"" : mode == 1 ? ",\"snapshot\":\"ref\"" : ",\"snapshot\":\"changes\"");
     }
-    if (ddl_len > 0u) {
-        json_text(mem, ",\"ddl\":");
-        json_escape_append(mem, ddl, ddl_len);
-    }
-    json_text(mem, ",\"schema_version\":");
-    json_uint(mem, schema_v);
-    json_text(mem, ",\"user_version\":");
-    json_uint(mem, user_v);
+    if (ddl_len > 0u) json_kv_s(mem, ",\"ddl\":", ddl, ddl_len);
+    json_kv_u(mem, ",\"schema_version\":", schema_v);
+    json_kv_u(mem, ",\"user_version\":", user_v);
     json_text(mem, ",\"columns\":[");
     for (uint32_t c = 0; c < col_count; c++) {
         if (pos + 2u > len) break;
@@ -125,7 +144,7 @@ static void write_single_slmp_table(
         if (pos + cl > len) break;
         cols[c].name = (const char *)(p + pos);
         cols[c].len = cl;
-        cols[c].redacted = notes ? tls_denied_label(cols[c].name, cl) : denied_label_locked(cols[c].name, cl);
+        cols[c].redacted = denied_label_locked(cols[c].name, cl);
         /* An INTEGER PRIMARY KEY can alias rowid, regardless of its name.
          * Never expose the physical key when a column is private. */
         if (cols[c].redacted) private_id = true;
@@ -144,8 +163,7 @@ static void write_single_slmp_table(
         if (cols != local) free(cols);
         return;
     }
-    json_text(mem, "],\"pk_column\":");
-    json_escape_append(mem, cols[pk_col_idx].name, cols[pk_col_idx].len);
+    json_kv_s(mem, "],\"pk_column\":", cols[pk_col_idx].name, cols[pk_col_idx].len);
     json_text(mem, mode ? ",\"delta\":[" : ",\"rows\":[");
     row_prefix *entry = NULL;
     size_t start = mem->len;
@@ -172,132 +190,79 @@ static void write_single_slmp_table(
             if (mode == 0 ? op != 0 : (op != 1 && op != 2)) goto invalid;
             if (op) json_text(mem, op == 1 ? "\"op\":\"remove\"," : "\"op\":\"put\",");
             if (private_id) goto invalid;
-            json_text(mem, "\"rowid\":");
             rowid = (int64_t)rd_u64_le(p + pos);
-            json_int(mem, rowid);
+            json_kv_i(mem, "\"rowid\":", rowid);
             json_char(mem, ',');
             pos += 8;
         }
         size_t r_pos = pos;
-        char pk_buf[64];
-        const char *pk_ptr = NULL;
-        size_t pk_len = 0u;
-        int pk_redacted = 0;
-        for (uint32_t c = 0; c <= pk_col_idx; c++) {
-            if (r_pos >= len) break;
-            uint8_t tag = p[r_pos++];
-            int is_pk = (c == pk_col_idx);
-            if (tag == 0u) {
-                if (is_pk) { pk_ptr = "null"; pk_len = 4u; }
-            } else if (tag == 1u && r_pos + 8u <= len) {
-                int64_t iv = (int64_t)rd_u64_le(p + r_pos); r_pos += 8u;
-                if (is_pk) {
-                    if (cols[c].redacted) pk_redacted = 1;
-                    else { int n = snprintf(pk_buf, sizeof(pk_buf), "%lld", (long long)iv); pk_ptr = pk_buf; pk_len = (n > 0) ? (size_t)n : 0u; }
-                }
-            } else if (tag == 2u && r_pos + 8u <= len) {
-                uint64_t bits = rd_u64_le(p + r_pos); r_pos += 8u;
-                if (is_pk) {
-                    if (cols[c].redacted) pk_redacted = 1;
-                    else { int n = snprintf(pk_buf, sizeof(pk_buf), "%llu", (unsigned long long)bits); pk_ptr = pk_buf; pk_len = (n > 0) ? (size_t)n : 0u; }
-                }
-            } else if ((tag == 3u || tag == 4u) && r_pos + 4u <= len) {
-                uint32_t vlen = rd_u32_le(p + r_pos); r_pos += 4u;
-                if (r_pos + vlen > len) break;
-                if (is_pk) {
-                    if (cols[c].redacted || matches_deny_rule((const char *)(p + r_pos), vlen)) pk_redacted = 1;
-                    else if (tag == 3u) { pk_ptr = (const char *)(p + r_pos); pk_len = vlen; }
-                }
-                r_pos += vlen;
-            }
-        }
-        if (pk_redacted) {
+        slmp_val_t pk = {0};
+        int have_pk = 0;
+        for (uint32_t c = 0; c <= pk_col_idx && slmp_read_val(p, len, &r_pos, &pk); c++)
+            if (c == pk_col_idx) have_pk = 1;
+        json_text(mem, "\"pk\":\"");
+        if (have_pk && (cols[pk_col_idx].redacted
+            || ((pk.tag == 3u || pk.tag == 4u) && matches_deny_rule((const char *)pk.ptr, pk.vlen)))) {
             cacheable = 0;
-            pk_ptr = "<REDACTED>";
-            pk_len = 10u;
-        } else if (!pk_ptr) {
-            /* BLOB display keys have no textual label. A change's position
-             * is unrelated to the row's position in a baseline. Only the
-             * legacy full-snapshot format uses a frame-local ordinal. */
-            int n = ver == 2 ? snprintf(pk_buf, sizeof(pk_buf), "%lld", (long long)rowid)
-                             : snprintf(pk_buf, sizeof(pk_buf), "%u", (unsigned)r);
-            pk_ptr = pk_buf;
-            pk_len = (n > 0) ? (size_t)n : 0u;
+            json_text(mem, "<REDACTED>");
+        } else if (have_pk && pk.tag == 0u) {
+            json_text(mem, "null");
+        } else if (have_pk && pk.tag == 1u) {
+            json_int(mem, (int64_t)pk.u64);
+        } else if (have_pk && pk.tag == 2u) {
+            json_uint(mem, pk.u64);
+        } else if (have_pk && pk.tag == 3u) {
+            json_string_content(mem, (const char *)pk.ptr, pk.vlen);
+        } else if (ver == 2) {
+            /* BLOB display keys have no textual label. Changes use rowid;
+             * legacy full snapshots use frame-local ordinal. */
+            json_int(mem, rowid);
+        } else {
+            json_uint(mem, r);
         }
-        json_text(mem, "\"pk\":");
-        json_escape_append(mem, pk_ptr, pk_len);
-        json_text(mem, ",\"version\":1,\"cols\":{");
+        json_text(mem, "\",\"version\":1,\"cols\":{");
         for (uint32_t c = 0; c < col_count; c++) {
-            if (pos >= len) goto invalid;
-            uint8_t tag = p[pos++];
+            slmp_val_t v;
+            if (!slmp_read_val(p, len, &pos, &v)) goto invalid;
             if (c > 0u) json_char(mem, ',');
             json_escape_append(mem, cols[c].name, cols[c].len);
             json_char(mem, ':');
-            if (tag == 0u) {
-                json_text(mem, "{\"t\":\"null\"}");
-            } else if (tag == 1u && pos + 8u <= len) {
-                int64_t iv = (int64_t)rd_u64_le(p + pos); pos += 8u;
-                if (cols[c].redacted) {
-                    cacheable = 0;
-                    if (notes) notes_redact(notes, cols[c].name, cols[c].len);
-                    else record_redacted_field_locked(cols[c].name, cols[c].len);
-                    json_text(mem, "{\"t\":\"text\",\"v\":\"<REDACTED>\"}");
-                } else {
-                    json_text(mem, "{\"t\":\"i64\",\"v\":");
-                    json_int(mem, iv);
-                    json_char(mem, '}');
-                }
-            } else if (tag == 2u && pos + 8u <= len) {
-                uint64_t bits = rd_u64_le(p + pos); pos += 8u;
-                if (cols[c].redacted) {
-                    cacheable = 0;
-                    if (notes) notes_redact(notes, cols[c].name, cols[c].len);
-                    else record_redacted_field_locked(cols[c].name, cols[c].len);
-                    json_text(mem, "{\"t\":\"text\",\"v\":\"<REDACTED>\"}");
-                } else {
-                    json_text(mem, "{\"t\":\"f64\",\"v\":");
-                    json_uint(mem, bits);
-                    json_char(mem, '}');
-                }
-            } else if ((tag == 3u || tag == 4u) && pos + 4u <= len) {
-                uint32_t vlen = rd_u32_le(p + pos); pos += 4u;
-                if (vlen > len - pos) goto invalid;
-                const char *vp = (const char *)(p + pos);
-                pos += vlen;
-                if (cols[c].redacted || matches_deny_rule(vp, vlen)) {
-                    cacheable = 0;
-                    const char *rn = cols[c].redacted ? cols[c].name : "value";
-                    size_t rl = cols[c].redacted ? cols[c].len : 5u;
-                    if (notes) notes_redact(notes, rn, rl);
-                    else record_redacted_field_locked(rn, rl);
-                    json_text(mem, "{\"t\":\"text\",\"v\":\"<REDACTED>\"}");
-                } else if (tag == 3u) {
-                    json_text(mem, "{\"t\":\"text\",\"v\":");
-                    json_escape_append(mem, vp, vlen);
-                    json_char(mem, '}');
-                } else {
-                    json_text(mem, "{\"t\":\"blob\",\"v\":\"");
-                    size_t vlen_sz = (size_t)vlen;
-                    if (vlen_sz <= (SIZE_MAX - 2u) / 2u) {
-                        size_t need = vlen_sz * 2u + 2u;
-                        if (json_reserve(mem, need)) {
-                            static const char hex[] = "0123456789abcdef";
-                            char *dst = mem->data + mem->len;
-                            for (uint32_t b = 0; b < vlen; b++) {
-                                unsigned byte = (unsigned char)vp[b];
-                                dst[b * 2u] = hex[byte >> 4];
-                                dst[b * 2u + 1u] = hex[byte & 15u];
-                            }
-                            dst[vlen_sz * 2u] = '"';
-                            dst[vlen_sz * 2u + 1u] = '}';
-                            mem->len += need;
-                        }
-                    } else {
-                        mem->failed = JSON_OOM;
-                    }
-                }
+            if (v.tag == 0u) { json_text(mem, "{\"t\":\"null\"}"); continue; }
+            int val_denied = (v.tag == 3u || v.tag == 4u) && matches_deny_rule((const char *)v.ptr, v.vlen);
+            if (cols[c].redacted || val_denied) {
+                cacheable = 0;
+                record_redacted_field_locked(cols[c].redacted ? cols[c].name : "value",
+                                             cols[c].redacted ? cols[c].len : 5u);
+                json_text(mem, "{\"t\":\"text\",\"v\":\"<REDACTED>\"}");
+            } else if (v.tag == 1u) {
+                json_kv_i(mem, "{\"t\":\"i64\",\"v\":", (int64_t)v.u64);
+                json_char(mem, '}');
+            } else if (v.tag == 2u) {
+                json_kv_u(mem, "{\"t\":\"f64\",\"v\":", v.u64);
+                json_char(mem, '}');
+            } else if (v.tag == 3u) {
+                json_kv_s(mem, "{\"t\":\"text\",\"v\":", (const char *)v.ptr, v.vlen);
+                json_char(mem, '}');
             } else {
-                goto invalid;
+                json_text(mem, "{\"t\":\"blob\",\"v\":\"");
+                size_t vlen_sz = (size_t)v.vlen;
+                if (vlen_sz <= (SIZE_MAX - 2u) / 2u) {
+                    size_t need = vlen_sz * 2u + 2u;
+                    if (json_reserve(mem, need)) {
+                        static const char hex[] = "0123456789abcdef";
+                        char *dst = mem->data + mem->len;
+                        for (uint32_t b = 0; b < v.vlen; b++) {
+                            unsigned byte = v.ptr[b];
+                            dst[b * 2u] = hex[byte >> 4];
+                            dst[b * 2u + 1u] = hex[byte & 15u];
+                        }
+                        dst[vlen_sz * 2u] = '"';
+                        dst[vlen_sz * 2u + 1u] = '}';
+                        mem->len += need;
+                    }
+                } else {
+                    mem->failed = JSON_OOM;
+                }
             }
         }
         json_text(mem, "}}");
@@ -318,15 +283,7 @@ invalid:
     if (cols != local) free(cols);
 }
 
-static void write_prestate_payload_json(
-    json_buf *mem, const uint8_t *p, size_t len, const char *fallback_table, rec_notes_t *notes) {
-    (void)fallback_table;
-    json_text(mem, "\"tables\":[");
-    write_single_slmp_table(mem, p, len, notes);
-    json_char(mem, ']');
-}
-
-static void write_slmb_tables_json(json_buf *mem, const uint8_t *p, size_t len, rec_notes_t *notes) {
+static void write_slmb_tables_json(json_buf *mem, const uint8_t *p, size_t len) {
     if (!p || len < 8u || memcmp(p, "SLMB", 4) != 0) { mem->failed = JSON_BAD_SNAPSHOT; return; }
     uint32_t count = rd_u32_le(p + 4u);
     size_t pos = 8u;
@@ -337,7 +294,7 @@ static void write_slmb_tables_json(json_buf *mem, const uint8_t *p, size_t len, 
         pos += 4u;
         if (pos + tlen > len) break;
         if (emitted > 0u) json_char(mem, ',');
-        write_single_slmp_table(mem, p + pos, tlen, notes);
+        write_single_slmp_table(mem, p + pos, tlen);
         emitted++;
         pos += tlen;
     }
@@ -383,6 +340,21 @@ static void mm_ring_crash_sig(int sig) {
     }
     sigaction(sig, sig == SIGSEGV ? &s_old_segv : sig == SIGABRT ? &s_old_abrt : &s_old_bus, NULL); raise(sig);
 }
+static inline void sync_mm_drops(void) {
+    atomic_store_explicit(&s_rec_dropped_events, s_mm_drop_ev, memory_order_relaxed);
+    atomic_store_explicit(&s_rec_dropped_bytes, s_mm_drop_by, memory_order_relaxed);
+}
+static int slmcmp01_emit_lits(const uint8_t *raw, size_t ls, size_t end, uint8_t *out, size_t *op, size_t ocap) {
+    while (ls < end) {
+        size_t c = end - ls < 128u ? end - ls : 128u;
+        if (*op + 1u + c >= ocap) return 0;
+        out[(*op)++] = (uint8_t)(c - 1u);
+        memcpy(out + *op, raw + ls, c);
+        *op += c;
+        ls += c;
+    }
+    return 1;
+}
 static size_t slmcmp01_compress(const uint8_t *raw, size_t rlen, uint8_t *out, size_t ocap) {
     if (ocap < 28u + rlen) return 0u;
     memcpy(out, "SLMCMP01", 8); put_u64_le(out + 8, rlen); put_u64_le(out + 16, fnv1a64(raw, rlen));
@@ -397,23 +369,24 @@ static size_t slmcmp01_compress(const uint8_t *raw, size_t rlen, uint8_t *out, s
             size_t ml = 0u, mx = rlen - pos < 131u ? rlen - pos : 131u;
             while (ml < mx && raw[cand + ml] == raw[pos + ml]) ml++;
             if (ml >= 4u) {
-                while (ls < pos) { size_t c = pos - ls < 128u ? pos - ls : 128u; if (op + 1u + c >= ocap) return 0u; out[op++] = (uint8_t)(c - 1u); memcpy(out + op, raw + ls, c); op += c; ls += c; }
-                if (op + 3u >= ocap) return 0u;
+                if (!slmcmp01_emit_lits(raw, ls, pos, out, &op, ocap) || op + 3u >= ocap) return 0u;
                 out[op++] = (uint8_t)(0x80u | (ml - 4u)); put_u16_le(out + op, (uint16_t)(pos - cand)); op += 2u; pos += ml; ls = pos; continue;
             }
         }
         pos++;
     }
-    while (ls < rlen) { size_t c = rlen - ls < 128u ? rlen - ls : 128u; if (op + 1u + c >= ocap) return 0u; out[op++] = (uint8_t)(c - 1u); memcpy(out + op, raw + ls, c); op += c; ls += c; }
+    if (!slmcmp01_emit_lits(raw, ls, rlen, out, &op, ocap)) return 0u;
     put_u32_le(out + 24, (uint32_t)(op - 28u)); return op < rlen ? op : 0u;
+}
+static void mm_write_skip(size_t phys, uint64_t wskip) {
+    if (wskip >= 4u) put_u32_le(s_mm_base + 256u + phys, UINT32_MAX);
+    else if (wskip) memset(s_mm_base + 256u + phys, 0, (size_t)wskip);
 }
 static void mm_note_drop(uint64_t ev_cnt, uint64_t bytes, uint64_t fseq, uint64_t lseq, const char *reason) {
     s_mm_drop_ev += ev_cnt; s_mm_drop_by += bytes; s_mm_flags &= (uint16_t)~2u;
     if (fseq && (!s_mm_uncov_first || fseq < s_mm_uncov_first)) s_mm_uncov_first = fseq;
     if (lseq > s_mm_uncov) s_mm_uncov = lseq;
-    s_mm_dirty = 1; s_rec_complete = 0; if (!s_incomplete_reason[0]) strncpy(s_incomplete_reason, reason, sizeof(s_incomplete_reason) - 1u);
-    atomic_store_explicit(&s_rec_dropped_events, s_mm_drop_ev, memory_order_relaxed);
-    atomic_store_explicit(&s_rec_dropped_bytes, s_mm_drop_by, memory_order_relaxed);
+    s_mm_dirty = 1; mark_incomplete_locked(reason, 0); sync_mm_drops();
 }
 static void mm_ring_write_rec(uint8_t tag, uint16_t kind, uint64_t fseq, uint64_t seq, uint64_t ev_cnt, const uint8_t *raw, size_t len) {
     if (!s_mm_base || !len) return;
@@ -446,14 +419,11 @@ static void mm_ring_write_rec(uint8_t tag, uint16_t kind, uint64_t fseq, uint64_
         s_mm_rp = s_mm_meta_n ? s_mm_meta[s_mm_meta_h].start : s_mm_wp + wskip; evicted = 1;
     }
     if (evicted) {
-        if (!s_mm_meta_n && wskip) {
-            if (wskip >= 4u) put_u32_le(s_mm_base + 256u + phys, UINT32_MAX); else memset(s_mm_base + 256u + phys, 0, (size_t)wskip);
-            s_mm_wp += wskip; wskip = 0u;
-        }
+        if (!s_mm_meta_n && wskip) { mm_write_skip(phys, wskip); s_mm_wp += wskip; wskip = 0u; }
         s_mm_fseq = s_mm_meta_n ? s_mm_meta[s_mm_meta_h].fseq : 0u;
         atomic_thread_fence(memory_order_release); mm_write_hdr_raw(s_mm_base, s_mm_flags, ++s_mm_gen); (void)msync(s_mm_base, 256u, MS_SYNC);
     }
-    if (wskip >= 4u) put_u32_le(s_mm_base + 256u + phys, UINT32_MAX); else if (wskip) memset(s_mm_base + 256u + phys, 0, (size_t)wskip);
+    mm_write_skip(phys, wskip);
     s_mm_wp += wskip; uint8_t *dst = s_mm_base + 256u + (size_t)(s_mm_wp % s_mm_cap);
     uint8_t rh[16]; put_u32_le(rh, (uint32_t)blen); rh[4] = tag; rh[5] = clen ? 1u : 0u; put_u16_le(rh + 6, kind);
     put_u64_le(rh + 8, fnv1a64_update(fnv1a64(rh, 8u), body, blen));
@@ -513,47 +483,29 @@ static void push_frame_locked(uint16_t kind, const json_buf *frame) {
     if (s_rec_tier == 2) {
         s_ring_ev_seen++;
         uint64_t sq = s_rec_seq++;
-        if (s_mm_base) {
-            mm_note_drop(1u, frame_bytes, sq, sq, "counters_only");
-            atomic_store_explicit(&s_rec_dropped_events, s_mm_drop_ev, memory_order_relaxed);
-            atomic_store_explicit(&s_rec_dropped_bytes, s_mm_drop_by, memory_order_relaxed);
-        } else {
-            atomic_fetch_add_explicit(&s_rec_dropped_events, 1u, memory_order_relaxed);
-            atomic_fetch_add_explicit(&s_rec_dropped_bytes, (uint64_t)frame_bytes, memory_order_relaxed);
-        }
-        s_rec_complete = 0; if (!s_incomplete_reason[0]) strcpy(s_incomplete_reason, "counters_only");
-        if (!frame->borrowed) free(frame->data);
-        return;
+        if (s_mm_base) mm_note_drop(1u, frame_bytes, sq, sq, "counters_only");
+        else { add_drops(1u, (uint64_t)frame_bytes); mark_incomplete_locked("counters_only", 0); }
+        goto drop_free;
     }
     if (s_mm_base) {
         uint64_t sq = s_rec_seq++;
         if (s_sample_every > 1u && (s_ring_ev_seen++ % s_sample_every) != 0u) {
             mm_note_drop(1u, frame_bytes, sq, sq, "sampled");
-            atomic_store_explicit(&s_rec_dropped_events, s_mm_drop_ev, memory_order_relaxed);
-            atomic_store_explicit(&s_rec_dropped_bytes, s_mm_drop_by, memory_order_relaxed);
-            if (!frame->borrowed) free(frame->data);
-            return;
+            goto drop_free;
         }
         mm_ring_append_json(kind, sq, frame->data, len);
-        atomic_store_explicit(&s_rec_dropped_events, s_mm_drop_ev, memory_order_relaxed);
-        atomic_store_explicit(&s_rec_dropped_bytes, s_mm_drop_by, memory_order_relaxed);
-        if (s_mm_uncov) { s_rec_complete = 0; if (!s_incomplete_reason[0]) strcpy(s_incomplete_reason, "ring_wrap"); }
-        if (!frame->borrowed) free(frame->data);
-        return;
+        sync_mm_drops();
+        if (s_mm_uncov) mark_incomplete_locked("ring_wrap", 0);
+        goto drop_free;
     }
     /* Match the portable recorder: payload plus the 22-byte frame header.
      * Once over budget, retain only the contiguous prefix of the history. */
     if (!s_frame_full) {
-        const char *reason = NULL;
-        if (s_frames_len >= s_event_budget) reason = "ring_overflow";
-        else if (frame_bytes > s_frame_budget - s_rec_bytes) reason = "byte_limit_exceeded";
+        int ring = s_frames_len >= s_event_budget;
+        const char *reason = ring ? "ring_overflow"
+            : (frame_bytes > s_frame_budget - s_rec_bytes) ? "byte_limit_exceeded" : NULL;
         if (reason) {
-            atomic_store_explicit(&s_frame_full, 1, memory_order_release);
-            atomic_store_explicit(&slime_record_events_active, 0, memory_order_release);
-            atomic_store_explicit(&slime_record_heap_active, 0, memory_order_release);
-            s_rec_complete = 0;
-            strcpy(s_incomplete_reason, reason);
-            int ring = s_frames_len >= s_event_budget;
+            saturate_frames_locked(reason);
             if (!ring && s_frame_budget == SLIME_REC_POLICY_MAX_BYTES)
                 fprintf(stderr, "slime: recording incomplete, byte limit reached (%zu). "
                         "max_bytes is at its maximum. Start a new recording.\n", s_frame_budget);
@@ -564,26 +516,18 @@ static void push_frame_locked(uint16_t kind, const json_buf *frame) {
         }
     }
     if (s_frame_full) {
-        atomic_fetch_add_explicit(&s_rec_dropped_events, 1u, memory_order_relaxed);
-        atomic_fetch_add_explicit(&s_rec_dropped_bytes, (uint64_t)frame_bytes, memory_order_relaxed);
-        if (!frame->borrowed) free(frame->data);
-        return;
+        add_drops(1u, (uint64_t)frame_bytes);
+        goto drop_free;
     }
     if (s_frames_len == s_frames_cap) {
         size_t ncap = s_frames_cap ? (s_frames_cap * 2u) : 64u;
         if (ncap > s_event_budget) ncap = s_event_budget;
         rec_frame_t *nf = (rec_frame_t *)realloc(s_frames, ncap * sizeof(rec_frame_t));
         if (!nf) {
-            atomic_store_explicit(&s_frame_full, 1, memory_order_release);
-            atomic_store_explicit(&slime_record_events_active, 0, memory_order_release);
-            atomic_store_explicit(&slime_record_heap_active, 0, memory_order_release);
-            s_rec_complete = 0;
-            atomic_fetch_add_explicit(&s_rec_dropped_events, 1u, memory_order_relaxed);
-            atomic_fetch_add_explicit(&s_rec_dropped_bytes, (uint64_t)frame_bytes, memory_order_relaxed);
+            saturate_frames_locked("recorder_oom");
+            add_drops(1u, (uint64_t)frame_bytes);
             fputs("slime: recording incomplete, recorder allocation failed\n", stderr);
-            strncpy(s_incomplete_reason, "recorder_oom", sizeof(s_incomplete_reason) - 1u);
-            if (!frame->borrowed) free(frame->data);
-            return;
+            goto drop_free;
         }
         s_frames = nf;
         s_frames_cap = ncap;
@@ -600,4 +544,7 @@ static void push_frame_locked(uint16_t kind, const json_buf *frame) {
     s_frames[s_frames_len].len = len;
     s_frames_len++;
     s_rec_bytes += frame_bytes;
+    return;
+drop_free:
+    if (!frame->borrowed) free(frame->data);
 }
