@@ -97,6 +97,8 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
   - `tools/check_docs_codeblocks.sh`: **95/95 OK**.
   - `clippy -p slime-store --features drivers --all-targets -- -D warnings`: **0 warnings**; `clippy --workspace --all-targets -- -D warnings`: **0 warnings**.
 
+- **Round 3 fix (`#1067`, merged `origin/v0.1.0/integration` @ `9e00c010`):** tracked `in_quote` in `SqliteClient::drain_until_sentinel` so blank lines, `\r\n` (`CRLF`), `Error:`-prefixed lines, and sentinel-like lines inside multi-line quoted SQLite `TEXT` are preserved verbatim in `query()` (matching `query_stream()` — verified `sqlite3 3.45.1` `.mode quote` itself emits raw `0x0d 0x0a`); stripped MySQL `#` comments in `is_commit_sql`. Verified on Linux x86-64 `boat.dev` (sandbox deleted after run): feature matrix **4/4**, `slime-store` suites **10/10** (incl. `y04_live_servers` SQLite **1/1** with blank-line/CRLF/`Error:`/sentinel assertions & `y04_wire_fault_sweep` **3/3** with `# cmt\nCOMMIT;`), `clippy -p slime-store --features drivers --all-targets -- -D warnings` & workspace `--all-targets -- -D warnings` **0 warnings**, `check_docs_codeblocks.sh` **95/95 OK**.
+
 ## Remaining Risks & Honest Disclosures
 
 - **macOS ARM64:** not executed locally under `#840` host memory throttle.

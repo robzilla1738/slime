@@ -122,8 +122,9 @@ impl SqliteClient {
                     return Err(map_sqlite_err(&stderr_msg));
                 }
                 Ok(_) => {
-                    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-                    if !in_quote && trimmed == marker {
+                    let no_lf = line.strip_suffix('\n').unwrap_or(&line);
+                    let no_crlf = no_lf.strip_suffix('\r').unwrap_or(no_lf);
+                    if !in_quote && no_crlf == marker {
                         let mut scan_q = false;
                         for l in &lines {
                             if !scan_q && is_sqlite_error_line(l) {
@@ -138,9 +139,12 @@ impl SqliteClient {
                         return Ok(lines);
                     }
                     let was_in_quote = in_quote;
-                    update_quote_state(trimmed, &mut in_quote);
-                    if was_in_quote || in_quote || !trimmed.is_empty() {
-                        lines.push(trimmed.to_owned());
+                    update_quote_state(no_lf, &mut in_quote);
+                    if was_in_quote || in_quote {
+                        // Preserve `\r` verbatim inside multi-line quoted TEXT values.
+                        lines.push(no_lf.to_owned());
+                    } else if !no_crlf.is_empty() {
+                        lines.push(no_crlf.to_owned());
                     }
                 }
                 Err(e) => {
