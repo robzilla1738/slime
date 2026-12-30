@@ -612,33 +612,6 @@
     "runtime/slime_runtime_contracts.h"
    ]
   },
-  "P02": {
-   "agent": "p02-builder",
-   "branch": "v0.1.0/work/P02-make-packages-safe-to-adopt",
-   "commit": "2f3730521518ccd4dafeea282599ce43bc00a6e5",
-   "evidence": "docs/v0.1.0/evidence/orders/P02/README.md",
-   "returned": "Returned for 6 verified security/policy defects found by blind adversarial review (2f373052): (1) CRITICAL registry.rs:1137 transfer_registry_owner omits log_pubkey check before append_entries \u2014 passing a wrong log_key rewrites checkpoint.json and registry.json and returns Ok, hijacking the registry log key. (2) CRITICAL registry.rs/hash.rs/add.rs native inputs (e.g. native/helper.c) in hardened registry content/sha256/<digest>/ are unhashed, unsigned, and unlogged \u2014 mutating native/helper.c passes both verify_registry_log and fresh add_package_with_grants. (3) CRITICAL compile.rs:413-444 & vendor.rs:79-85 & add.rs:246 \u2014 mutating vendored native/helper.c passes compile_package with locked=false on a signed registry dep; install_package_to returns Ok when destination exists with matching .slime hash without verifying native_inputs_digest; add_package_with_grants checks prior.native_inputs_sha256 only for pkg_name, missing transitive deps and the only_unknown_imports branch. (4) HIGH compile.rs:585 any_trusted contagion lets an untrusted dependency (trusted=false, allow_trusted=false) declare Ptr<i32>/MutPtr<i32> whenever any sibling dependency has trusted=true (can check per owning FileId in verify_package_permissions_with_files). (5) HIGH upgrade.rs contracts() hashes only root.native_inputs, missing transitive native input deltas in compare_upgrade. (6) MEDIUM hash.rs:124 package_json_has_install_hook bypassed by JSON unicode escape (post\\u0069nstall) and manifest.rs:606 reject_forbidden_install_keys checks only top-level/[package] (misses [lib], [target.native], [dependencies.x], and post_install/pre_install/prepublish). Minor hardening: pass -c protocol.ext.allow=never or validate URL scheme in install_from_git; match versioned shared libs (.so.1/.dylib.0) in NATIVE_EXTS.",
-   "since": "2026-12-30T10:58:13Z",
-   "submitted": "2026-12-30T11:14:15Z",
-   "until": "2026-12-30T23:17:59Z",
-   "writes": [
-    "crates/slime-cli/src/upgrade.rs",
-    "crates/slime-cli/src/v05_cli.rs",
-    "crates/slime-pkg/src/add.rs",
-    "crates/slime-pkg/src/compile.rs",
-    "crates/slime-pkg/src/graph.rs",
-    "crates/slime-pkg/src/hash.rs",
-    "crates/slime-pkg/src/lib.rs",
-    "crates/slime-pkg/src/lockfile.rs",
-    "crates/slime-pkg/src/manifest.rs",
-    "crates/slime-pkg/src/registry.rs",
-    "crates/slime-pkg/src/trust.rs",
-    "crates/slime-pkg/src/upgrade.rs",
-    "crates/slime-pkg/src/vendor.rs",
-    "crates/slime-pkg/tests/p02_safety.rs",
-    "docs/v0.1.0/evidence/orders/P02/README.md"
-   ]
-  },
   "S03": {
    "agent": "s03-builder",
    "branch": "v0.1.0/work/S03-make-every-wait-cooperative",
@@ -716,5 +689,32 @@
    "reviewer": "y01-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "P02": {
+   "agent": "p02-builder",
+   "branch": "v0.1.0/work/P02-make-packages-safe-to-adopt",
+   "commit": "fa381733e75d4c4e8652bca81676b2ce5194ca26",
+   "evidence": "docs/v0.1.0/evidence/orders/P02/README.md",
+   "returned": "Returned for 6 verified security/policy defects found by blind adversarial review (2f373052): (1) CRITICAL registry.rs:1137 transfer_registry_owner omits log_pubkey check before append_entries \u2014 passing a wrong log_key rewrites checkpoint.json and registry.json and returns Ok, hijacking the registry log key. (2) CRITICAL registry.rs/hash.rs/add.rs native inputs (e.g. native/helper.c) in hardened registry content/sha256/<digest>/ are unhashed, unsigned, and unlogged \u2014 mutating native/helper.c passes both verify_registry_log and fresh add_package_with_grants. (3) CRITICAL compile.rs:413-444 & vendor.rs:79-85 & add.rs:246 \u2014 mutating vendored native/helper.c passes compile_package with locked=false on a signed registry dep; install_package_to returns Ok when destination exists with matching .slime hash without verifying native_inputs_digest; add_package_with_grants checks prior.native_inputs_sha256 only for pkg_name, missing transitive deps and the only_unknown_imports branch. (4) HIGH compile.rs:585 any_trusted contagion lets an untrusted dependency (trusted=false, allow_trusted=false) declare Ptr<i32>/MutPtr<i32> whenever any sibling dependency has trusted=true (can check per owning FileId in verify_package_permissions_with_files). (5) HIGH upgrade.rs contracts() hashes only root.native_inputs, missing transitive native input deltas in compare_upgrade. (6) MEDIUM hash.rs:124 package_json_has_install_hook bypassed by JSON unicode escape (post\\u0069nstall) and manifest.rs:606 reject_forbidden_install_keys checks only top-level/[package] (misses [lib], [target.native], [dependencies.x], and post_install/pre_install/prepublish). Minor hardening: pass -c protocol.ext.allow=never or validate URL scheme in install_from_git; match versioned shared libs (.so.1/.dylib.0) in NATIVE_EXTS.",
+   "since": "2026-12-30T10:58:13Z",
+   "submitted": "2026-12-30T11:24:36Z",
+   "writes": [
+    "crates/slime-cli/src/upgrade.rs",
+    "crates/slime-cli/src/v05_cli.rs",
+    "crates/slime-pkg/src/add.rs",
+    "crates/slime-pkg/src/compile.rs",
+    "crates/slime-pkg/src/graph.rs",
+    "crates/slime-pkg/src/hash.rs",
+    "crates/slime-pkg/src/lib.rs",
+    "crates/slime-pkg/src/lockfile.rs",
+    "crates/slime-pkg/src/manifest.rs",
+    "crates/slime-pkg/src/registry.rs",
+    "crates/slime-pkg/src/trust.rs",
+    "crates/slime-pkg/src/upgrade.rs",
+    "crates/slime-pkg/src/vendor.rs",
+    "crates/slime-pkg/tests/p02_safety.rs",
+    "docs/v0.1.0/evidence/orders/P02/README.md"
+   ]
+  }
+ }
 }
