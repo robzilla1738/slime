@@ -4097,6 +4097,7 @@ fn hlsl_float_type_prefix(trimmed: &str) -> Option<&'static str> {
 fn mark_hlsl_precise(hlsl: &str) -> String {
     let mut out = String::with_capacity(hlsl.len() + 256);
     let mut in_func = false;
+    let mut pending_ret_ty: Option<Option<&'static str>> = None;
     let mut cur_ret_ty: Option<&'static str> = None;
     let mut depth = 0i32;
     let mut ret_seq = 0u32;
@@ -4109,54 +4110,71 @@ fn mark_hlsl_precise(hlsl: &str) -> String {
             let is_type_block = body.starts_with("struct ")
                 || body.starts_with("cbuffer ")
                 || body.starts_with("tbuffer ");
-            if !is_type_block && !body.starts_with("static ") && body.contains('(') && body.ends_with('{') {
-                in_func = true;
-                cur_ret_ty = hlsl_float_type_prefix(body);
+            if !is_type_block && !body.starts_with("static ") && body.contains('(') {
+                let ret = hlsl_float_type_prefix(body);
+                if body.ends_with('{') {
+                    in_func = true;
+                    cur_ret_ty = ret;
+                    pending_ret_ty = None;
+                } else if body.ends_with(')') {
+                    pending_ret_ty = Some(ret);
+                }
+            } else if body == "{" {
+                if let Some(ret) = pending_ret_ty.take() {
+                    in_func = true;
+                    cur_ret_ty = ret;
+                }
+            } else if !body.is_empty() {
+                pending_ret_ty = None;
             }
             out.push_str(line);
-        } else if in_func && hlsl_float_type_prefix(body).is_some() {
-            let ty = hlsl_float_type_prefix(body).unwrap_or("");
-            // Local float declaration inside a function body (not a `static const`, not a struct field, not a call).
-            let after_ty = body[ty.len()..].trim_start();
-            let ident_end = after_ty
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(after_ty.len());
-            let tail = after_ty[ident_end..].trim_start();
-            let is_local_decl = ident_end > 0
-                && !body.starts_with("precise ")
-                && (tail.starts_with('=') || tail.starts_with(';') || tail.starts_with('['));
-            if is_local_decl {
-                out.push_str(indent);
-                out.push_str("precise ");
-                out.push_str(body);
-                out.push_str(newline);
-            } else {
-                out.push_str(line);
-            }
-        } else if let (true, Some(ret_ty), Some(expr)) = (
-            in_func,
-            cur_ret_ty,
-            body.strip_prefix("return ")
-                .and_then(|s| s.strip_suffix(';')),
-        ) {
-            let expr = expr.trim();
-            if expr.contains(['+', '-', '*', '/']) {
-                let tmp = format!("_slime_exact_ret_{ret_seq}");
-                ret_seq += 1;
-                out.push_str(indent);
-                out.push_str("precise ");
-                out.push_str(ret_ty);
-                out.push(' ');
-                out.push_str(&tmp);
-                out.push_str(" = ");
-                out.push_str(expr);
-                out.push(';');
-                out.push_str(newline);
-                out.push_str(indent);
-                out.push_str("return ");
-                out.push_str(&tmp);
-                out.push(';');
-                out.push_str(newline);
+        } else if in_func {
+            let after_const = body.strip_prefix("const ").unwrap_or(body);
+            if let Some(ty) = hlsl_float_type_prefix(after_const) {
+                // Local float declaration inside a function body (not `static const`, not a struct field, not a call).
+                let after_ty = after_const[ty.len()..].trim_start();
+                let ident_end = after_ty
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(after_ty.len());
+                let tail = after_ty[ident_end..].trim_start();
+                let is_local_decl = ident_end > 0
+                    && !body.starts_with("precise ")
+                    && !body.contains("precise ")
+                    && (tail.starts_with('=') || tail.starts_with(';') || tail.starts_with('['));
+                if is_local_decl {
+                    out.push_str(indent);
+                    out.push_str("precise ");
+                    out.push_str(body);
+                    out.push_str(newline);
+                } else {
+                    out.push_str(line);
+                }
+            } else if let (Some(ret_ty), Some(expr)) = (
+                cur_ret_ty,
+                body.strip_prefix("return ")
+                    .and_then(|s| s.strip_suffix(';')),
+            ) {
+                let expr = expr.trim();
+                if expr.contains(['+', '-', '*', '/']) {
+                    let tmp = format!("_slime_exact_ret_{ret_seq}");
+                    ret_seq += 1;
+                    out.push_str(indent);
+                    out.push_str("precise ");
+                    out.push_str(ret_ty);
+                    out.push(' ');
+                    out.push_str(&tmp);
+                    out.push_str(" = ");
+                    out.push_str(expr);
+                    out.push(';');
+                    out.push_str(newline);
+                    out.push_str(indent);
+                    out.push_str("return ");
+                    out.push_str(&tmp);
+                    out.push(';');
+                    out.push_str(newline);
+                } else {
+                    out.push_str(line);
+                }
             } else {
                 out.push_str(line);
             }

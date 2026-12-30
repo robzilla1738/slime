@@ -254,7 +254,7 @@ fn count_spirv_no_contraction(words: &[u32]) -> usize {
         if len == 0 || pos + len > words.len() {
             break;
         }
-        if op == 71 && len >= 3 && words[pos + 2] == 23 {
+        if op == 71 && len >= 3 && words[pos + 2] == 42 {
             count += 1;
         }
         pos += len;

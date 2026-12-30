@@ -220,6 +220,11 @@ Measured with unmodified `runtime/tests/gpu/exhaustive_metal.m` (paired `GPUEndT
   - 140-digit Python `Decimal` targeted boundary check (all 14 ops, subnormal/overflow/Payne-Hanek/tie edges): **`TOTAL BOUNDARY DIFFS: 0`**.
   - Cross-backend WebGPU (`exhaustive_webgpu.mjs`): Chrome `159` **`74/74`** compiled, WebKit `27.2` **`74/74`** compiled, **`21/21` `exact_fnv1a64` match** (identical digests to the table above).
   - Linux x86-64 Lavapipe (`boat.dev --from slime-v010-base`, sandbox deleted): **`74/74`** `spirv-val --target-env vulkan1.3`, **`21/21` `exact_fnv1a64` match** against Chrome `159` and WebKit `27.2` (with `k01..k07` `diffs=0, max_ulp=0` vs `exact_oracle.h`, while Lavapipe `fast` `k06_fma` had `1,757` diffs).
+- **Round 2 review fixes (`#909`):**
+  1. **P0 `slime_tr_check_hypot_74` (`transcendentals_exact.wgsl`):** Replaced `w_rem == 0u` / `w_rem != 0u` at `d_lo == q` with exact `quarter = select(0x01000000u, 0x04000000u, carry)` and ties-to-even `(q & 1u) == 0u` check. Verified live on Linux Lavapipe `1.4.318` across all 4 reviewer repros + carry/non-carry/tie sweep (`448/448`, `diffs=0` vs exact Python `Fraction`) and `21/21` `exact_fnv1a64` unchanged.
+  2. **P1 SPIR-V `NoContraction` & HLSL `precise` (`naga_emit.rs`):** Added `decorate_spirv_no_contraction` (emitting `OpDecorate <id> NoContraction` = `42` for float arithmetic in exact-mode SPIR-V, `0` in `within_ulps(4)`; verified `k01`: `2`, `k10`: `10`, `k13`: `20`, `k15`: `13`, `k16`: `7`, `74/74` `spirv-val`) and `mark_hlsl_precise` (marking local float declarations — incl. `const` locals — and float-returning arithmetic `return`s inside function bodies `precise`, `0` inside `struct`/`cbuffer`/`tbuffer` across all 74 `.hlsl` files).
+  3. **Minor `slime_fx_to_f32_rn` (`transcendentals_exact.wgsl`):** Handled `sh == 64` tie-to-even rounding (`select(0u, 1u, sh == 64 && (mag.y > 0x80000000u || mag.x != 0u))`).
+  4. Added `exact_spirv_emits_no_contraction_and_hlsl_emits_precise` and `quarter`/`sh == 64` assertions in `m01_perf_exactness.rs` (`5/5` pass). Re-verified on Linux x86-64 `boat.dev` (zero local macOS builds per `#840`; `21/21` `exact_fnv1a64` unchanged).
 
 ## Paired `ci_perf_guard.py` (Round 1 paired 45-char checkout paths vs `2b17d2c2`)
 
