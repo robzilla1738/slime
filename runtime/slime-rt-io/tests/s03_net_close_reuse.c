@@ -167,7 +167,10 @@ static int test_close_wakes_listener_accept(void) {
 
 int main(void) {
     slime_net_v1_set_wait_hook(slime_task_wait_fd);
+    slime_net_v1_set_wait_closing_hook(slime_task_wait_fd_closing);
     slime_net_v1_set_wait_many_hook(slime_task_wait_fds);
+    slime_net_v1_set_cancel_fd_hook(slime_task_cancel_fd);
+    slime_net_v1_set_blocking_hook(slime_task_run_blocking_current);
     control_echo();
     int failed = 0;
     failed |= test_close_wakes_reader_without_fd_reuse();

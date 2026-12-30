@@ -104,6 +104,13 @@ static char *dup_cstr(const uint8_t *p, uint64_t len) {
     return s;
 }
 
+#ifdef SLIME_HAS_TASKS
+extern int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents);
+static pthread_once_t s_tls_hook_once = PTHREAD_ONCE_INIT;
+static void init_tls_hook(void) {
+    slime_tls_set_wait_hook(slime_task_wait_fd);
+}
+#else
 static void clear_nonblock(int fd) {
 #if defined(_WIN32)
     (void)fcntl(fd, F_SETFL, 0);
@@ -114,6 +121,7 @@ static void clear_nonblock(int fd) {
     }
 #endif
 }
+#endif
 
 int32_t slime_cap_tls_server_ctx(
     const uint8_t *cert, uint64_t cert_len,
@@ -178,7 +186,11 @@ int32_t slime_cap_tls_tlsserverctx_accept(
         (void)slime_cap_net_tcpstream_close(net_stream);
         return SLIME_TLS_ERR_INVAL;
     }
+#ifdef SLIME_HAS_TASKS
+    (void)pthread_once(&s_tls_hook_once, init_tls_hook);
+#else
     clear_nonblock(fd);
+#endif
     slime_tls_conn_t *conn = NULL;
     int rc = slime_tls_accept_fd(ctx, fd, timeout_ms, &conn);
     if (rc != SLIME_TLS_OK) {
@@ -258,7 +270,11 @@ int32_t slime_cap_tls_tlsclientctx_connect(
         (void)slime_cap_net_tcpstream_close(net_stream);
         return SLIME_TLS_ERR_INVAL;
     }
+#ifdef SLIME_HAS_TASKS
+    (void)pthread_once(&s_tls_hook_once, init_tls_hook);
+#else
     clear_nonblock(fd);
+#endif
     slime_tls_conn_t *conn = NULL;
     long verify_code = 0;
     int rc = slime_tls_connect_fd(ctx, fd, sni, timeout_ms, &conn, &verify_code);

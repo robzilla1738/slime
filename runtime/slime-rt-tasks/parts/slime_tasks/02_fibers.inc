@@ -3,16 +3,40 @@
     st_mutex_t io_mu;
     bool io_started;
     bool io_stop;
+    int io_driver;
     int io_fd;
     int io_wake_rd;
     int io_wake_wr;
+    int io_timer_fd;
+    uint64_t io_timer_armed_ns;
+    void *uring;
     st_thread_t io_thread;
     struct st_io_slot_t *io_slots;
     size_t io_slots_cap;
     struct st_io_wait_t **io_timers;
     size_t io_timers_len;
     size_t io_timers_cap;
+    struct st_io_buf_op_t *io_ops_head;
+    struct st_io_buf_op_t *io_ops_tail;
+    _Atomic uint64_t reactor_wake_count;
+    _Atomic uint64_t last_wake_latency_ns;
+    _Atomic uint64_t max_wake_latency_ns;
+    struct slime_task_pool_t *pool_prev;
+    struct slime_task_pool_t *pool_next;
 #endif
+    /* Shared admission budget + lazy bounded blocking helper pool. */
+    st_mutex_t blk_mu;
+    st_cond_t blk_cv;
+    bool blk_stop;
+    size_t max_admission;
+    size_t active_blocking;
+    size_t blk_helper_count;
+    size_t blk_helper_cap;
+    size_t blk_queue_len;
+    size_t blk_queue_cap;
+    st_thread_t *blk_helpers;
+    struct st_blocking_job_t *blk_head;
+    struct st_blocking_job_t *blk_tail;
 
     slime_event_fn hook;
     void *hook_ctx;

@@ -4,6 +4,7 @@ int slime_chan_try_send_owned(slime_chan_t *chan, const void *item, void *out_re
         return -1;
     }
     slime_task_id_t wake_recv = 0;
+    st_wakes_t skipped_wakes = {0};
     uint64_t seq = 0;
     SLIME_REC_TLS_FLUSH();
     st_mutex_lock(&chan->mu);
@@ -16,7 +17,7 @@ int slime_chan_try_send_owned(slime_chan_t *chan, const void *item, void *out_re
         return -1;
     }
     if (chan->cap == 0) {
-        st_blk_node_t *br = blk_pop_head(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len);
+        st_blk_node_t *br = blk_pop_live_recv_locked(chan, &skipped_wakes);
         if (br) {
             memcpy(br->dst, item, chan->elem_size);
             br->done = true;
@@ -28,6 +29,7 @@ int slime_chan_try_send_owned(slime_chan_t *chan, const void *item, void *out_re
                 chan_notify_locked(chan);
             }
             st_mutex_unlock(&chan->mu);
+            publish_wakes(&skipped_wakes, chan->pool);
             if (btid != 0) {
                 wake_task(chan->pool, btid);
             }
@@ -39,6 +41,7 @@ int slime_chan_try_send_owned(slime_chan_t *chan, const void *item, void *out_re
             chan->rejected_full_total++;
             st_mutex_unlock(&chan->pool->mu);
             st_mutex_unlock(&chan->mu);
+            publish_wakes(&skipped_wakes, chan->pool);
             if (out_rejected) {
                 memcpy(out_rejected, item, chan->elem_size);
             }
@@ -52,25 +55,29 @@ int slime_chan_try_send_owned(slime_chan_t *chan, const void *item, void *out_re
         st_mutex_unlock(&chan->mu);
     } else {
         if (chan->len == 0 && chan->blk_recv_head) {
-            st_blk_node_t *br = blk_pop_head(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len);
-            memcpy(br->dst, item, chan->elem_size);
-            br->done = true;
-            slime_task_id_t btid = br->tid;
-            seq = ++chan->seq;
-            chan->sent_total++;
-            chan->recv_total++;
-            if (btid == 0) {
-                chan_notify_locked(chan);
+            st_blk_node_t *br = blk_pop_live_recv_locked(chan, &skipped_wakes);
+            if (br) {
+                memcpy(br->dst, item, chan->elem_size);
+                br->done = true;
+                slime_task_id_t btid = br->tid;
+                seq = ++chan->seq;
+                chan->sent_total++;
+                chan->recv_total++;
+                if (btid == 0) {
+                    chan_notify_locked(chan);
+                }
+                st_mutex_unlock(&chan->mu);
+                publish_wakes(&skipped_wakes, chan->pool);
+                if (btid != 0) {
+                    wake_task(chan->pool, btid);
+                }
+                return 1;
             }
-            st_mutex_unlock(&chan->mu);
-            if (btid != 0) {
-                wake_task(chan->pool, btid);
-            }
-            return 1;
         }
         if (chan->len >= chan->cap) {
             chan->rejected_full_total++;
             st_mutex_unlock(&chan->mu);
+            publish_wakes(&skipped_wakes, chan->pool);
             if (out_rejected) {
                 memcpy(out_rejected, item, chan->elem_size);
             }
@@ -89,6 +96,7 @@ int slime_chan_try_send_owned(slime_chan_t *chan, const void *item, void *out_re
         st_mutex_unlock(&chan->pool->mu);
         st_mutex_unlock(&chan->mu);
     }
+    publish_wakes(&skipped_wakes, chan->pool);
 
     slime_runtime_event_t ev;
     ev.kind = SLIME_EV_CHAN_SEND;
@@ -113,25 +121,29 @@ int slime_chan_recv_state(slime_chan_t *chan, void *out_item) {
         return -1;
     }
     slime_task_id_t wake_sender = 0;
+    st_wakes_t skipped_wakes = {0};
     uint64_t rseq = 0;
     uint64_t sseq = 0;
     st_mutex_lock(&chan->mu);
     if (chan->len == 0) {
         if (chan->cap == 0 && chan->blk_send_head) {
-            st_blk_node_t *bs = blk_pop_head(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len);
-            memcpy(out_item, bs->src, chan->elem_size);
-            bs->done = true;
-            slime_task_id_t btid = bs->tid;
-            chan->sent_total++;
-            chan->recv_total++;
-            if (btid == 0) {
-                chan_notify_locked(chan);
+            st_blk_node_t *bs = blk_pop_live_send_locked(chan, &skipped_wakes);
+            if (bs) {
+                memcpy(out_item, bs->src, chan->elem_size);
+                bs->done = true;
+                slime_task_id_t btid = bs->tid;
+                chan->sent_total++;
+                chan->recv_total++;
+                if (btid == 0) {
+                    chan_notify_locked(chan);
+                }
+                st_mutex_unlock(&chan->mu);
+                publish_wakes(&skipped_wakes, chan->pool);
+                if (btid != 0) {
+                    wake_task(chan->pool, btid);
+                }
+                return 1;
             }
-            st_mutex_unlock(&chan->mu);
-            if (btid != 0) {
-                wake_task(chan->pool, btid);
-            }
-            return 1;
         }
         if (chan->cap == 0 && chan->sw_len > 0) {
             st_mutex_lock(&chan->pool->mu);
@@ -158,12 +170,14 @@ int slime_chan_recv_state(slime_chan_t *chan, void *out_item) {
                 record_send_res_locked(chan, wake_sender, 1, NULL);
                 st_mutex_unlock(&chan->pool->mu);
                 st_mutex_unlock(&chan->mu);
+                publish_wakes(&skipped_wakes, chan->pool);
                 goto recv_done;
             }
             st_mutex_unlock(&chan->pool->mu);
         }
         int rc = chan->closed ? -1 : 0;
         st_mutex_unlock(&chan->mu);
+        publish_wakes(&skipped_wakes, chan->pool);
         return rc;
     }
     memcpy(out_item, chan->buf + chan->head * chan->elem_size, chan->elem_size);
@@ -173,25 +187,28 @@ int slime_chan_recv_state(slime_chan_t *chan, void *out_item) {
     rseq = ++chan->seq;
     chan->recv_total++;
     if (chan->blk_send_head) {
-        st_blk_node_t *bs = blk_pop_head(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len);
-        size_t tail = (chan->head + chan->len) % chan->cap;
-        memcpy(chan->buf + tail * chan->elem_size, bs->src, chan->elem_size);
-        chan->len++;
-        note_peak_len(chan);
-        sseq = ++chan->seq;
-        chan->sent_total++;
-        bs->done = true;
-        wake_sender = bs->tid;
-        if (wake_sender == 0) {
-            chan_notify_locked(chan);
+        st_blk_node_t *bs = blk_pop_live_send_locked(chan, &skipped_wakes);
+        if (bs) {
+            size_t tail = (chan->head + chan->len) % chan->cap;
+            memcpy(chan->buf + tail * chan->elem_size, bs->src, chan->elem_size);
+            chan->len++;
+            note_peak_len(chan);
+            sseq = ++chan->seq;
+            chan->sent_total++;
+            bs->done = true;
+            wake_sender = bs->tid;
+            if (wake_sender == 0) {
+                chan_notify_locked(chan);
+            }
+            chan_signal_wake_locked(chan);
+            slime_task_id_t wake_next_recv = chan->blk_recv_head ? chan->blk_recv_head->tid : 0;
+            st_mutex_unlock(&chan->mu);
+            publish_wakes(&skipped_wakes, chan->pool);
+            if (wake_next_recv != 0) {
+                wake_task(chan->pool, wake_next_recv);
+            }
+            goto recv_done;
         }
-        chan_signal_wake_locked(chan);
-        slime_task_id_t wake_next_recv = chan->blk_recv_head ? chan->blk_recv_head->tid : 0;
-        st_mutex_unlock(&chan->mu);
-        if (wake_next_recv != 0) {
-            wake_task(chan->pool, wake_next_recv);
-        }
-        goto recv_done;
     }
     st_mutex_lock(&chan->pool->mu);
     while (chan->sw_len > 0) {
@@ -221,6 +238,7 @@ int slime_chan_recv_state(slime_chan_t *chan, void *out_item) {
     }
     st_mutex_unlock(&chan->pool->mu);
     st_mutex_unlock(&chan->mu);
+    publish_wakes(&skipped_wakes, chan->pool);
 
 recv_done: {
     slime_runtime_event_t ev;
@@ -438,6 +456,7 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
     for (;;) {
     recv_retry: ;
         slime_task_id_t wake_sender = 0;
+        st_wakes_t skipped_wakes = {0};
         SLIME_REC_TLS_FLUSH();
         st_mutex_lock(&chan->mu);
         if (chan->len > 0) {
@@ -447,28 +466,31 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
             chan->seq++;
             chan->recv_total++;
             if (chan->blk_send_head) {
-                st_blk_node_t *bs = blk_pop_head(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len);
-                size_t tail = (chan->head + chan->len) % chan->cap;
-                memcpy(chan->buf + tail * chan->elem_size, bs->src, chan->elem_size);
-                chan->len++;
-                note_peak_len(chan);
-                chan->seq++;
-                chan->sent_total++;
-                bs->done = true;
-                wake_sender = bs->tid;
-                slime_task_id_t wake_next_recv = chan->blk_recv_head ? chan->blk_recv_head->tid : 0;
-                if (wake_sender == 0 || (chan->blk_recv_head && wake_next_recv == 0)) {
-                    chan_notify_locked(chan);
+                st_blk_node_t *bs = blk_pop_live_send_locked(chan, &skipped_wakes);
+                if (bs) {
+                    size_t tail = (chan->head + chan->len) % chan->cap;
+                    memcpy(chan->buf + tail * chan->elem_size, bs->src, chan->elem_size);
+                    chan->len++;
+                    note_peak_len(chan);
+                    chan->seq++;
+                    chan->sent_total++;
+                    bs->done = true;
+                    wake_sender = bs->tid;
+                    slime_task_id_t wake_next_recv = chan->blk_recv_head ? chan->blk_recv_head->tid : 0;
+                    if (wake_sender == 0 || (chan->blk_recv_head && wake_next_recv == 0)) {
+                        chan_notify_locked(chan);
+                    }
+                    chan_signal_wake_locked(chan);
+                    st_mutex_unlock(&chan->mu);
+                    publish_wakes(&skipped_wakes, chan->pool);
+                    if (wake_sender != 0) {
+                        wake_task(chan->pool, wake_sender);
+                    }
+                    if (wake_next_recv != 0) {
+                        wake_task(chan->pool, wake_next_recv);
+                    }
+                    return 1;
                 }
-                chan_signal_wake_locked(chan);
-                st_mutex_unlock(&chan->mu);
-                if (wake_sender != 0) {
-                    wake_task(chan->pool, wake_sender);
-                }
-                if (wake_next_recv != 0) {
-                    wake_task(chan->pool, wake_next_recv);
-                }
-                return 1;
             }
             chan_notify_locked(chan);
             st_mutex_lock(&chan->pool->mu);
@@ -506,6 +528,7 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
                 chan_signal_wake_locked(chan);
             }
             st_mutex_unlock(&chan->mu);
+            publish_wakes(&skipped_wakes, chan->pool);
             if (wake_sender != 0) {
                 wake_task(chan->pool, wake_sender);
             }
@@ -515,20 +538,28 @@ int slime_chan_recv_wait_blocking(slime_chan_t *chan, uint64_t deadline_ns, void
             return 1;
         }
         if (chan->cap == 0 && chan->blk_send_head) {
-            st_blk_node_t *bs = blk_pop_head(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len);
-            memcpy(out_item, bs->src, chan->elem_size);
-            bs->done = true;
-            wake_sender = bs->tid;
-            chan->sent_total++;
-            chan->recv_total++;
-            if (wake_sender == 0) {
-                chan_notify_locked(chan);
+            st_blk_node_t *bs = blk_pop_live_send_locked(chan, &skipped_wakes);
+            if (bs) {
+                memcpy(out_item, bs->src, chan->elem_size);
+                bs->done = true;
+                wake_sender = bs->tid;
+                chan->sent_total++;
+                chan->recv_total++;
+                if (wake_sender == 0) {
+                    chan_notify_locked(chan);
+                }
+                st_mutex_unlock(&chan->mu);
+                publish_wakes(&skipped_wakes, chan->pool);
+                if (wake_sender != 0) {
+                    wake_task(chan->pool, wake_sender);
+                }
+                return 1;
             }
+        }
+        if (skipped_wakes.first) {
             st_mutex_unlock(&chan->mu);
-            if (wake_sender != 0) {
-                wake_task(chan->pool, wake_sender);
-            }
-            return 1;
+            publish_wakes(&skipped_wakes, chan->pool);
+            continue;
         }
         if (chan->cap == 0 && chan->sw_len > 0) {
             st_mutex_unlock(&chan->mu);
@@ -683,20 +714,29 @@ int slime_chan_send_wait_blocking(
             return -1;
         }
         if (chan->blk_recv_head && (chan->cap == 0 || chan->len == 0)) {
-            st_blk_node_t *br = blk_pop_head(&chan->blk_recv_head, &chan->blk_recv_tail, &chan->blk_recv_len);
-            memcpy(br->dst, item, chan->elem_size);
-            br->done = true;
-            wake_recv = br->tid;
-            chan->sent_total++;
-            chan->recv_total++;
-            if (wake_recv == 0) {
-                chan_notify_locked(chan);
+            st_wakes_t skipped_wakes = {0};
+            st_blk_node_t *br = blk_pop_live_recv_locked(chan, &skipped_wakes);
+            if (br) {
+                memcpy(br->dst, item, chan->elem_size);
+                br->done = true;
+                wake_recv = br->tid;
+                chan->sent_total++;
+                chan->recv_total++;
+                if (wake_recv == 0) {
+                    chan_notify_locked(chan);
+                }
+                st_mutex_unlock(&chan->mu);
+                publish_wakes(&skipped_wakes, chan->pool);
+                if (wake_recv != 0) {
+                    wake_task(chan->pool, wake_recv);
+                }
+                return 1;
             }
-            st_mutex_unlock(&chan->mu);
-            if (wake_recv != 0) {
-                wake_task(chan->pool, wake_recv);
+            if (skipped_wakes.first) {
+                st_mutex_unlock(&chan->mu);
+                publish_wakes(&skipped_wakes, chan->pool);
+                continue;
             }
-            return 1;
         }
         if (chan->cap > 0 && chan->len < chan->cap) {
             size_t tail = (chan->head + chan->len) % chan->cap;
@@ -758,6 +798,8 @@ int slime_chan_send_wait_blocking(
                     fail_rc = -1;
                 } else if (node.timed_out) {
                     fail_rc = -2;
+                } else if (node.cancelled_wake) {
+                    fail_rc = -3;
                 } else if (fib->frame->cancelled) {
                     blk_unlink(&chan->blk_send_head, &chan->blk_send_tail, &chan->blk_send_len, &node);
                     fail_rc = -3;

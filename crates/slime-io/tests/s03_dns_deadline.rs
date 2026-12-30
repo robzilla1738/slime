@@ -25,7 +25,7 @@ fn control_fast_dns_succeeds_and_ungranted_skips_resolver() {
             Ok(vec![IpAddr::from([93, 184, 216, 34])])
         },
     );
-    assert_eq!(res.unwrap_err().kind, IoErrorKind::PermissionDenied);
+    assert_eq!(res.expect_err("ungranted host should be denied").kind, IoErrorKind::PermissionDenied);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     // Granted host returning forbidden loopback IP must still be denied before connect.
@@ -36,7 +36,7 @@ fn control_fast_dns_succeeds_and_ungranted_skips_resolver() {
         &mut clock,
         |_, _| Ok(vec![IpAddr::from([127, 0, 0, 1])]),
     );
-    assert_eq!(res2.unwrap_err().kind, IoErrorKind::PermissionDenied);
+    assert_eq!(res2.expect_err("forbidden loopback IP should be denied").kind, IoErrorKind::PermissionDenied);
     assert_eq!(ips, Some(vec![IpAddr::from([127, 0, 0, 1])]));
 }
 
@@ -49,7 +49,7 @@ fn dns_resolution_respects_caller_deadline() {
     let done_flag = Arc::clone(&finished);
 
     let start = Instant::now();
-    let (res, _) = net.connect_tcp_host_with_resolver(
+    let (res, _) = net.connect_tcp_host_with_resolver_timed(
         "slow.example.com",
         443,
         Deadline::after(&mut clock, 50_000_000),
@@ -63,7 +63,7 @@ fn dns_resolution_respects_caller_deadline() {
     let elapsed = start.elapsed();
 
     assert_eq!(
-        res.unwrap_err().kind,
+        res.expect_err("stalled DNS should time out").kind,
         IoErrorKind::TimedOut,
         "stalled DNS must time out instead of waiting for resolver (elapsed={elapsed:?})"
     );
@@ -71,4 +71,12 @@ fn dns_resolution_respects_caller_deadline() {
         elapsed < Duration::from_millis(250),
         "DNS did not honor 50ms caller deadline (elapsed={elapsed:?})"
     );
+    // Wait for background resolver to finish cleanly without panic/UAF.
+    for _ in 0..80 {
+        if finished.load(Ordering::Acquire) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(finished.load(Ordering::Acquire), "stalled resolver should finish cleanly");
 }
