@@ -327,7 +327,7 @@
    "agent": "l02-builder",
    "branch": "v0.1.0/work/L02-make-lifetime-free-ownership-scale",
    "since": "2026-12-30T06:40:16Z",
-   "until": "2026-12-30T18:40:16Z",
+   "until": "2026-12-30T18:42:31Z",
    "writes": [
     "docs/v0.1.0/evidence/orders/L02/README.md"
    ]
