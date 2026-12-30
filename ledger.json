@@ -547,6 +547,28 @@
     "docs/v0.1.0/evidence/orders/D07"
    ]
   },
+  "D08": {
+   "agent": "d08-builder",
+   "branch": "v0.1.0/work/D08-stop-and-restart-like-a-good-citizen",
+   "since": "2026-12-30T13:22:23Z",
+   "until": "2026-12-31T01:22:23Z",
+   "writes": [
+    ".github/workflows/d08-windows-lifecycle.yml",
+    "crates/slime-cli/src/cap_providers.rs",
+    "crates/slime-io/src/lifecycle.rs",
+    "crates/slime-llvm/src/calls/cap_call.rs",
+    "crates/slime-llvm/src/calls/cap_symbols.rs",
+    "crates/slime-llvm/src/driver.rs",
+    "docs/v0.1.0/evidence/orders/D08",
+    "runtime/contracts/run_sanitizers.py",
+    "runtime/slime-rt-io/lifecycle",
+    "runtime/slime-rt-io/slime_cap_process.c",
+    "runtime/slime-rt-record/parts/slime_runtime_record/05_archive_encoder.inc",
+    "runtime/slime-rt-record/parts/slime_runtime_record/06_public_init_conn.inc",
+    "runtime/slime-rt-record/slime_runtime_record.c",
+    "std/process"
+   ]
+  },
   "G03": {
    "agent": "g03-builder",
    "branch": "v0.1.0/work/G03-make-native-cpu-a-first-class-target",
