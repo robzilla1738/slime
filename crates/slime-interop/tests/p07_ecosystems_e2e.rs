@@ -202,14 +202,9 @@ fn p07_emit_all_8_ecosystems_and_run_every_available_host() {
     let expected_sum = million_array_expected_sum();
     let expected_fnv = fnv1a64(b"slime-p07-ok");
 
-    let mut kotlin_mod = m.clone();
-    kotlin_mod.structs.clear();
-    kotlin_mod.functions.retain(|f| !matches!(f.ret, AbiType::Struct(_)));
-    assert!(emit_ecosystem_package(&m, Ecosystem::Kotlin, &dir.0.join("kotlin_rejected")).is_err());
     for eco in Ecosystem::ALL {
         let sub = dir.0.join(eco.slug());
-        let src_mod = if eco == Ecosystem::Kotlin { &kotlin_mod } else { &m };
-        let files = emit_ecosystem_package(src_mod, eco, &sub).expect("emit ecosystem");
+        let files = emit_ecosystem_package(&m, eco, &sub).expect("emit ecosystem");
         assert!(files.iter().any(|f| f == "conformance_vectors.json"));
         assert!(files.iter().any(|f| f == "slime_p07_conformance.h"));
     }
@@ -218,7 +213,7 @@ fn p07_emit_all_8_ecosystems_and_run_every_available_host() {
     fs::create_dir_all(&core_dir).expect("mkdir core");
     let shared_lib = build_shared_core(&core_dir, &m);
 
-    // 1. C++17 & C++20 live execution (std::vector, std::string_view, MutSliceView, CancelToken, RetainedBuffer, ThreadAffinityGuard).
+    let mut matrix = vec!["cpp17=PASS", "cpp20=PASS"];
     let cpp_dir = dir.0.join("cpp");
     fs::copy(core_dir.join("slime_p07_conformance.h"), cpp_dir.join("slime_p07_conformance.h")).expect("p07 test");
     let cpp_driver = r#"
@@ -342,9 +337,13 @@ print("PYTHON_OK")
         );
         let out = run_cmd(Command::new("python3").args(["-c", &py_test]), "python3 host");
         assert!(out.contains("PYTHON_OK"));
+        matrix.push("python=PASS");
+    } else {
+        matrix.push("python=SKIP");
     }
 
-    // 3. Node 26 / TS lifecycle + real WebAssembly.Memory + memory.grow() epoch + external AbortSignal.
+    // 3. Node / TS live 1,000,000-element zero-copy Int32Array kernel + ScaleResult + FNV-1a
+    //    + AbortSignal + real WebAssembly.Memory.grow() epoch + thread affinity.
     if has_tool("node") {
         let node_dir = dir.0.join("node");
         let host_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/slime-rt-web/slime_host.mjs");
@@ -352,8 +351,183 @@ print("PYTHON_OK")
         let node_test = format!(
             r#"
 import assert from "node:assert/strict";
-import {{ createCancelToken, retainBuffer, checkThreadAffinity, threadAffinityOwner }} from "{node_dir}/p07core.mjs";
+import {{ loadP07core, createCancelToken, retainBuffer, checkThreadAffinity, threadAffinityOwner }} from "{node_dir}/p07core.mjs";
 
+function lebU(n) {{
+  const out = [];
+  let v = BigInt(n);
+  do {{
+    let b = Number(v & 0x7fn);
+    v >>= 7n;
+    if (v !== 0n) b |= 0x80;
+    out.push(b);
+  }} while (v !== 0n);
+  return out;
+}}
+function lebS(n) {{
+  const out = [];
+  let v = BigInt(n);
+  while (true) {{
+    const b = Number(v & 0x7fn);
+    v >>= 7n;
+    if ((v === 0n && (b & 0x40) === 0) || (v === -1n && (b & 0x40) !== 0)) {{
+      out.push(b);
+      return out;
+    }}
+    out.push(b | 0x80);
+  }}
+}}
+function vec(items) {{
+  const flat = items.flat();
+  return [...lebU(items.length), ...flat];
+}}
+function sec(id, bytes) {{
+  return [id, ...lebU(bytes.length), ...bytes];
+}}
+function str(s) {{
+  const b = [...new TextEncoder().encode(s)];
+  return [...lebU(b.length), ...b];
+}}
+
+const I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c, VOID = 0x40;
+const wasmBytes = new Uint8Array([
+  0x00,0x61,0x73,0x6d, 0x01,0x00,0x00,0x00,
+  // Type section:
+  // t0: (i32 ret, i32 ptr, i32 len, f32 factor) -> ()
+  // t1: (i32 ptr, i32 len, i64 expected_addr) -> i64
+  // t2: (i32 ptr, i32 len) -> i64
+  ...sec(1, vec([
+    [0x60, ...vec([I32, I32, I32, F32]), ...vec([])],
+    [0x60, ...vec([I32, I32, I64]), ...vec([I64])],
+    [0x60, ...vec([I32, I32]), ...vec([I64])],
+  ])),
+  // Function section
+  ...sec(3, vec([[0], [1], [2]])),
+  // Memory section: 1 memory, initial=64 pages (4 MiB >= 1,000,000 * 4 B), max=128
+  ...sec(5, vec([[0x01, ...lebU(64), ...lebU(128)]])),
+  // Export section
+  ...sec(7, vec([
+    [...str("memory"), 0x02, 0x00],
+    [...str("slime_scale_and_sum"), 0x00, 0x00],
+    [...str("slime_million_sum"), 0x00, 0x01],
+    [...str("slime_stream_decode_bytes"), 0x00, 0x02],
+  ])),
+  // Code section
+  ...sec(10, vec([
+    // f0: slime_scale_and_sum(ret=0, ptr=1, len=2, factor=3)
+    // locals: i=4 (i32), addr=5 (i32), v=6 (f32), sum=7 (f64)
+    (() => {{
+      const body = [
+        ...vec([[1, I32], [1, I32], [1, F32], [1, F64]]),
+        0x03, VOID, // loop
+          0x20, 4, 0x20, 2, 0x49, // i < len (lt_u)
+          0x04, VOID, // if
+            0x20, 1, 0x20, 4, 0x41, 2, 0x74, 0x6a, 0x21, 5, // addr = ptr + (i << 2)
+            0x20, 5, 0x2a, 2, 0, 0x20, 3, 0x94, 0x22, 6, // v = f32.load(addr) * factor
+            0x20, 5, 0x20, 6, 0x38, 2, 0, // f32.store(addr, v)
+            0x20, 7, 0x20, 6, 0xbb, 0xa0, 0x21, 7, // sum += f64(v)
+            0x20, 4, 0x41, 1, 0x6a, 0x21, 4, // i++
+            0x0c, 1, // br loop
+          0x0b,
+        0x0b,
+        0x20, 0, 0x20, 7, 0x39, 3, 0, // f64.store(ret, sum)
+        0x0b,
+      ];
+      return [...lebU(body.length), ...body];
+    }})(),
+    // f1: slime_million_sum(ptr=0, len=1, exp=2) -> i64
+    // locals: i=3 (i32), sum=4 (i64)
+    (() => {{
+      const body = [
+        ...vec([[1, I32], [1, I64]]),
+        0x20, 1, 0x41, ...lebS({MILLION_ELEM_LEN}), 0x47, // len != MILLION
+        0x04, VOID, 0x42, 0, 0x0f, 0x0b,
+        0x20, 2, 0x42, 0, 0x52, // exp != 0
+        0x20, 0, 0xad, 0x20, 2, 0x52, // u64(ptr) != exp
+        0x71, // i32.and
+        0x04, VOID, 0x42, ...lebS(-1), 0x0f, 0x0b, // copy detected -> UINT64_MAX
+        0x03, VOID, // loop
+          0x20, 3, 0x20, 1, 0x49, // i < len
+          0x04, VOID,
+            0x20, 4,
+            0x20, 0, 0x20, 3, 0x41, 2, 0x74, 0x6a,
+            0x35, 2, 0, // i64.load32_u
+            0x7c, 0x21, 4, // sum += elem
+            0x20, 3, 0x41, 1, 0x6a, 0x21, 3, // i++
+            0x0c, 1,
+          0x0b,
+        0x0b,
+        0x20, 4,
+        0x0b,
+      ];
+      return [...lebU(body.length), ...body];
+    }})(),
+    // f2: slime_stream_decode_bytes(ptr=0, len=1) -> i64 (FNV-1a 64-bit)
+    // locals: i=2 (i32), h=3 (i64)
+    (() => {{
+      const body = [
+        ...vec([[1, I32], [1, I64]]),
+        0x42, ...lebS(BigInt.asIntN(64, 0xcbf29ce484222325n)), 0x21, 3,
+        0x03, VOID,
+          0x20, 2, 0x20, 1, 0x49,
+          0x04, VOID,
+            0x20, 3,
+            0x20, 0, 0x20, 2, 0x6a, 0x31, 0, 0, // i64.load8_u
+            0x85, // i64.xor
+            0x42, ...lebS(0x00000100000001b3n),
+            0x7e, // i64.mul
+            0x21, 3,
+            0x20, 2, 0x41, 1, 0x6a, 0x21, 2,
+            0x0c, 1,
+          0x0b,
+        0x0b,
+        0x20, 3,
+        0x0b,
+      ];
+      return [...lebU(body.length), ...body];
+    }})(),
+  ])),
+]);
+
+const mod = await loadP07core(wasmBytes, {{ initialHeapOffset: 1024 }});
+const mem = mod.memory;
+
+// Zero-copy 1,000,000-element Int32Array kernel directly over WASM linear memory.
+const n = {MILLION_ELEM_LEN};
+const bigOffset = mem.alloc(n * 4, 4);
+const big = mem.columnView(bigOffset, n, "i32");
+for (let i = 0; i < n; i++) big[i] = i % 7;
+assert.equal(big.buffer, mem.buffer);
+assert.equal(big.byteOffset, bigOffset);
+
+const cursorBefore = mem.bumpCursor;
+const genBefore = mem.generation;
+const got = mod.million_sum(big, BigInt(big.byteOffset));
+assert.equal(got, {expected_sum}n, `node million_sum mismatch: ${{got}}`);
+assert.equal(mem.bumpCursor, cursorBefore, "zero-copy call must not bump-allocate linear memory");
+assert.equal(mem.generation, genBefore, "zero-copy call must not grow linear memory");
+
+// Prove copy detector catches an external non-linear-memory Int32Array.
+const externalCopy = new Int32Array(big);
+assert.equal(mod.million_sum(externalCopy, BigInt(big.byteOffset)), 0xffffffffffffffffn);
+assert.equal(mod.million_sum(externalCopy, 0n), {expected_sum}n);
+
+// Zero-copy mutable Float32Array in-place scaling + ScaleResult struct return.
+const f32Offset = mem.alloc(4 * 4, 4);
+const f32View = mem.columnView(f32Offset, 4, "f32");
+f32View.set([1, 2, 3, 4]);
+const sr = mod.scale_and_sum(f32View, 2.0);
+assert.equal(sr.sum, 20);
+assert.deepEqual([...f32View], [2, 4, 6, 8]);
+
+// Zero-copy Uint8Array FNV-1a streaming decode.
+const msg = new TextEncoder().encode("slime-p07-ok");
+const sOffset = mem.alloc(msg.byteLength, 1);
+const sView = mem.columnView(sOffset, msg.byteLength, "u8");
+sView.set(msg);
+assert.equal(mod.stream_decode(sView), {expected_fnv}n);
+
+// CancelToken (external AbortSignal), retainBuffer across real WebAssembly.Memory.grow(), and affinity.
 const ac = new AbortController();
 const tok = createCancelToken(ac.signal);
 assert.equal(tok.cancelled, false);
@@ -361,18 +535,11 @@ ac.abort();
 assert.equal(tok.cancelled, true);
 assert.throws(() => tok.throwIfCancelled());
 
-const wasmMem = new WebAssembly.Memory({{ initial: 1, maximum: 4 }});
-const mem = {{
-  generation: 0,
-  get buffer() {{ return wasmMem.buffer; }},
-  grow(pages) {{ const prev = wasmMem.grow(pages); this.generation++; return prev; }},
-}};
-const view = new Float32Array(mem.buffer, 0, 4);
-view.set([1, 2, 3, 4]);
+const view = new Float32Array(mem.buffer, f32Offset, 4);
 let relCount = 0;
 const rb = retainBuffer(mem, view, () => {{ relCount++; }});
 assert.equal(rb.view, view);
-assert.equal(rb.view[3], 4);
+assert.equal(rb.view[3], 8);
 mem.grow(1); // real WebAssembly.Memory.grow() detaches ArrayBuffer
 assert.throws(() => rb.view, /memory grew/);
 rb.release();
@@ -391,6 +558,9 @@ console.log("NODE_OK");
             "node host",
         );
         assert!(out.contains("NODE_OK"));
+        matrix.push("node=PASS");
+    } else {
+        matrix.push("node=SKIP");
     }
 
     // 4. Swift live compilation & execution (zero-copy 1M elements, CancelToken, RetainedBuffer, ThreadAffinity).
@@ -448,6 +618,9 @@ print("SWIFT_OK")
         );
         let out = run_cmd(&mut Command::new(&sw_bin), "swift host");
         assert!(out.contains("SWIFT_OK"));
+        matrix.push("swift=PASS");
+    } else {
+        matrix.push("swift=SKIP");
     }
 
     // 5. Go cgo live execution (zero-copy 1M elements via unsafe.SliceData, context cancel, RetainedBuffer, ThreadAffinity).
@@ -497,18 +670,24 @@ func TestP07GoZeroCopy(t *testing.T) {{
                 .args(["test", "-v"]),
             "go cgo host",
         );
+        matrix.push("go=PASS");
+    } else {
+        matrix.push("go=SKIP");
     }
 
-    // 6. C# / .NET 10 live execution (zero-copy fixed pinning on 1M elements, GC.Collect, CancelToken, RetainedBuffer).
+    // 6. C# / .NET live execution (zero-copy fixed pinning on 1M elements, GC.Collect, CancelToken, RetainedBuffer).
     if has_tool("dotnet") {
         let cs_dir = dir.0.join("csharp");
         let app_dir = dir.0.join("csharp_app");
         fs::create_dir_all(&app_dir).expect("p07 test");
+        let dotnet_ver = run_cmd(Command::new("dotnet").arg("--version"), "dotnet --version");
+        let dotnet_major = dotnet_ver.trim().split('.').next().unwrap_or("10");
+        let tfm = format!("net{dotnet_major}.0");
         let cs_lib_name = dylib_name("p07core");
         fs::copy(&shared_lib, app_dir.join(&cs_lib_name)).expect("p07 test");
         fs::write(
             app_dir.join("App.csproj"),
-            format!("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><AllowUnsafeBlocks>true</AllowUnsafeBlocks><Nullable>enable</Nullable></PropertyGroup><ItemGroup><None Include=\"{cs_lib_name}\" CopyToOutputDirectory=\"PreserveNewest\" /></ItemGroup></Project>\n"),
+            format!("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>{tfm}</TargetFramework><AllowUnsafeBlocks>true</AllowUnsafeBlocks><Nullable>enable</Nullable></PropertyGroup><ItemGroup><None Include=\"{cs_lib_name}\" CopyToOutputDirectory=\"PreserveNewest\" /></ItemGroup></Project>\n"),
         ).expect("p07 test");
         fs::copy(cs_dir.join("P07core.cs"), app_dir.join("P07core.cs")).expect("p07 test");
         let cs_main = format!(
@@ -556,16 +735,37 @@ class Program {{
             "dotnet csharp host",
         );
         assert!(out.contains("CSHARP_OK"));
+        matrix.push("csharp=PASS");
+    } else {
+        matrix.push("csharp=SKIP");
     }
 
-    // 7. JVM / JNI live execution (via openjdk@21 or system javac/java when available).
-    let jdk_bin = [
-        "/opt/homebrew/opt/openjdk@21/bin",
-        "/usr/lib/jvm/java-21-openjdk-amd64/bin",
-    ]
-    .iter()
-    .map(Path::new)
-    .find(|p| p.join("javac").exists() && p.join("java").exists());
+    // 7. JVM / JNI live execution (via openjdk@21, system JDK, or JAVA_HOME / PATH javac).
+    let path_javac = Command::new("which")
+        .arg("javac")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let p = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
+            let resolved = fs::canonicalize(&p).unwrap_or(p);
+            resolved.parent().map(Path::to_path_buf)
+        });
+    let env_java = env::var_os("JAVA_HOME").map(|jh| PathBuf::from(jh).join("bin"));
+    let mut jdk_candidates = vec![
+        PathBuf::from("/opt/homebrew/opt/openjdk@21/bin"),
+        PathBuf::from("/usr/lib/jvm/java-21-openjdk-amd64/bin"),
+        PathBuf::from("/usr/lib/jvm/default-java/bin"),
+    ];
+    if let Some(p) = env_java {
+        jdk_candidates.insert(0, p);
+    }
+    if let Some(p) = path_javac {
+        jdk_candidates.push(p);
+    }
+    let jdk_bin = jdk_candidates
+        .into_iter()
+        .find(|p| p.join("javac").exists() && p.join("java").exists());
     if let Some(jbin) = jdk_bin {
         let kt_dir = dir.0.join("kotlin");
         let jni_dir = kt_dir.join("src/main/c");
@@ -577,12 +777,17 @@ class Program {{
             inc1.join("linux")
         };
         let jni_lib = jni_dir.join(dylib_name("p07jni"));
-        if inc1.exists() && inc2.exists() {
+        let has_jni_headers = inc1.join("jni.h").exists() && (inc2.exists() || inc1.join("jni_md.h").exists());
+        if has_jni_headers {
+            let mut jni_cc = Command::new("clang");
+            jni_cc
+                .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"])
+                .arg(format!("-I{}", inc1.display()));
+            if inc2.exists() {
+                jni_cc.arg(format!("-I{}", inc2.display()));
+            }
             run_cmd(
-                Command::new("clang")
-                    .args(["-std=c11", "-O2", "-shared", "-fPIC"])
-                    .arg(format!("-I{}", inc1.display()))
-                    .arg(format!("-I{}", inc2.display()))
+                jni_cc
                     .arg(format!("-I{}", jni_dir.display()))
                     .arg(jni_dir.join("p07core_jni.c"))
                     .arg(&shared_lib)
@@ -606,6 +811,13 @@ import slime.generated.P07coreJni;
 public class Run {{
     public static void main(String[] args) {{
         System.load(args[0]);
+        ByteBuffer fb = ByteBuffer.allocateDirect(4 * 4).order(ByteOrder.nativeOrder());
+        FloatBuffer fl = fb.asFloatBuffer();
+        fl.put(0, 1.0f); fl.put(1, 2.0f); fl.put(2, 3.0f); fl.put(3, 4.0f);
+        P07coreJni.ScaleResult sr = P07coreJni.scale_and_sum(fb, 2.0f);
+        if (sr == null || (long)sr.sum != 20L) throw new RuntimeException("jni scale_and_sum=" + (sr == null ? "null" : sr.sum));
+        if (fl.get(0) != 2.0f || fl.get(3) != 8.0f) throw new RuntimeException("jni in-place mutation failed");
+
         ByteBuffer db = ByteBuffer.allocateDirect({MILLION_ELEM_LEN} * 4).order(ByteOrder.nativeOrder());
         IntBuffer ib = db.asIntBuffer();
         for (int i = 0; i < {MILLION_ELEM_LEN}; i++) ib.put(i, i % 7);
@@ -647,8 +859,87 @@ public class Run {{
                 "java JNI run",
             );
             assert!(out.contains("JVM_JNI_OK"));
+            matrix.push("jvm_jni=PASS");
+
+            if has_tool("kotlinc") {
+                let kt_main = format!(
+                    r#"import java.nio.ByteOrder
+import slime.generated.P07core
+import slime.generated.ScaleResult
+import slime.generated.SlimeCancelToken
+import slime.generated.SlimeRetainedBuffer
+import slime.generated.SlimeThreadAffinity
+
+fun main(args: Array<String>) {{
+    P07core.load(args[0])
+    val fb = P07core.allocateDirect(4 * 4)
+    val fl = fb.asFloatBuffer()
+    fl.put(0, 1.0f); fl.put(1, 2.0f); fl.put(2, 3.0f); fl.put(3, 4.0f)
+    val sr: ScaleResult = P07core.scale_and_sum(fb, 2.0f)
+    check(sr.sum.toLong() == 20L) {{ "kotlin scale_and_sum=${{sr.sum}}" }}
+    check(fl.get(0) == 2.0f && fl.get(3) == 8.0f) {{ "kotlin in-place mutation failed" }}
+
+    val db = P07core.allocateDirect({MILLION_ELEM_LEN} * 4)
+    val ib = db.asIntBuffer()
+    for (i in 0 until {MILLION_ELEM_LEN}) ib.put(i, i % 7)
+    val addr = P07core.directBufferAddress(db)
+    check(addr != 0L) {{ "kotlin directBufferAddress returned 0" }}
+    val got = P07core.million_sum(db, addr)
+    check(got == {expected_sum}L) {{ "kotlin million_sum=$got" }}
+
+    val raw = "slime-p07-ok".toByteArray(Charsets.UTF_8)
+    val sb = P07core.allocateDirect(raw.size)
+    sb.put(raw)
+    check(P07core.stream_decode(sb) == {expected_fnv}L) {{ "kotlin fnv mismatch" }}
+
+    val tok = SlimeCancelToken()
+    tok.cancel()
+    check(tok.isCancelled)
+    var rel = 0
+    SlimeRetainedBuffer(db) {{ rel++ }}.use {{ check(it.isActive) }}
+    check(rel == 1)
+    SlimeThreadAffinity().check()
+    println("KOTLIN_OK")
+}}
+"#
+                );
+                let kt_main_path = dir.0.join("Main.kt");
+                let kt_jar = dir.0.join("p07_kotlin.jar");
+                fs::write(&kt_main_path, kt_main).expect("write Main.kt");
+                run_cmd(
+                    Command::new("kotlinc")
+                        .arg("-cp")
+                        .arg(&out_classes)
+                        .arg(kt_dir.join("src/main/kotlin/slime/generated/P07core.kt"))
+                        .arg(&kt_main_path)
+                        .arg("-include-runtime")
+                        .arg("-d")
+                        .arg(&kt_jar),
+                    "kotlinc compile P07core.kt",
+                );
+                let cp = format!("{}:{}", kt_jar.display(), out_classes.display());
+                let kt_out = run_cmd(
+                    Command::new(jbin.join("java"))
+                        .arg("-cp")
+                        .arg(&cp)
+                        .arg("MainKt")
+                        .arg(&jni_lib),
+                    "java Kotlin run",
+                );
+                assert!(kt_out.contains("KOTLIN_OK"), "kt_out={kt_out}");
+                matrix.push("kotlin=PASS");
+            } else {
+                matrix.push("kotlin=SKIP");
+            }
+        } else {
+            matrix.push("jvm_jni=SKIP");
+            matrix.push("kotlin=SKIP");
         }
+    } else {
+        matrix.push("jvm_jni=SKIP");
+        matrix.push("kotlin=SKIP");
     }
+    eprintln!("P07_HOST_MATRIX: {}", matrix.join(" "));
 }
 
 #[test]
@@ -979,16 +1270,166 @@ fn p07_round2_regressions_all_emitters() {
         run_cmd(Command::new("go").current_dir(&gdir).args(["vet", "./..."]), "go vet handle return");
     }
 
-    // 4. Kotlin JNI `_1` escaping + C# XML escaping & keyword escaping.
-    let mut kt_mod = core_module();
-    kt_mod.structs.clear();
-    kt_mod.functions.retain(|f| !matches!(f.ret, AbiType::Struct(_)));
+    // 4. Kotlin JNI `_1` escaping + Struct marshaling (including nested structs + field-type validation)
+    //    + C# XML escaping & keyword escaping.
     let kt_pkg = emit_kotlin_package(
-        &kt_mod,
+        &core_module(),
         &KotlinEmitOptions { jvm_package: "com.my_pkg".to_owned(), ..KotlinEmitOptions::default() },
     )
     .expect("kotlin my_pkg");
     assert!(kt_pkg.jni_c_src.contains("Java_com_my_1pkg_P07coreJni_"), "jni={}", kt_pkg.jni_c_src);
+    assert!(kt_pkg.kotlin_src.contains("typealias ScaleResult = P07coreJni.ScaleResult"));
+    assert!(kt_pkg.java_jni_src.contains("public static final class ScaleResult"));
+    assert!(kt_pkg.jni_c_src.contains("com/my_pkg/P07coreJni$ScaleResult"));
+    let kt_bad_struct = ExportModule {
+        name: "ktbad".to_owned(),
+        doc: None,
+        budget: BudgetDecl::default(),
+        c_name_spans: Default::default(),
+        structs: vec![AbiStruct {
+            name: "Bad".to_owned(),
+            doc: None,
+            fields: vec![AbiField { name: "s".to_owned(), doc: None, ty: AbiType::Str }],
+        }],
+        enums: vec![],
+        handles: vec![],
+        functions: vec![AbiFunc {
+            name: "take_bad".to_owned(),
+            export_symbol: "ktbad_take_bad".to_owned(),
+            doc: None,
+            params: vec![AbiParam { name: "b".to_owned(), ty: AbiType::Struct(StructId(0)) }],
+            ret: AbiType::Void,
+            no_alloc: true,
+        }],
+    };
+    assert!(emit_kotlin_package(&kt_bad_struct, &KotlinEmitOptions::default()).is_err());
+    let kt_nested = ExportModule {
+        name: "ktnest".to_owned(),
+        doc: None,
+        budget: BudgetDecl::default(),
+        c_name_spans: Default::default(),
+        structs: vec![
+            AbiStruct {
+                name: "Outer".to_owned(),
+                doc: None,
+                fields: vec![
+                    AbiField { name: "inner".to_owned(), doc: None, ty: AbiType::Struct(StructId(1)) },
+                    AbiField { name: "flag".to_owned(), doc: None, ty: AbiType::Bool },
+                ],
+            },
+            AbiStruct {
+                name: "Inner".to_owned(),
+                doc: None,
+                fields: vec![AbiField { name: "x".to_owned(), doc: None, ty: AbiType::I32 }],
+            },
+        ],
+        enums: vec![],
+        handles: vec![],
+        functions: vec![AbiFunc {
+            name: "bump".to_owned(),
+            export_symbol: "ktnest_bump".to_owned(),
+            doc: None,
+            params: vec![AbiParam { name: "o".to_owned(), ty: AbiType::Struct(StructId(0)) }],
+            ret: AbiType::Struct(StructId(0)),
+            no_alloc: true,
+        }],
+    };
+    let kt_nest_pkg = emit_kotlin_package(&kt_nested, &KotlinEmitOptions::default()).expect("kotlin nested struct");
+    assert!(kt_nest_pkg.jni_c_src.contains("slime_jni_to_c_Inner"));
+    assert!(kt_nest_pkg.jni_c_src.contains("slime_jni_from_c_Outer"));
+    assert!(kt_nest_pkg.jni_c_src.contains("DeleteLocalRef(env, ex)"));
+    assert!(kt_nest_pkg.jni_c_src.contains("JNI_TRUE : JNI_FALSE"));
+    assert!(kt_nest_pkg.jni_c_src.contains("JNI_FALSE ? 1u : 0u"));
+
+    let kt_str_mod = ExportModule {
+        name: "ktstr".to_owned(),
+        doc: None,
+        budget: BudgetDecl::default(),
+        c_name_spans: Default::default(),
+        structs: vec![],
+        enums: vec![],
+        handles: vec![],
+        functions: vec![AbiFunc {
+            name: "echo_len".to_owned(),
+            export_symbol: "ktstr_echo_len".to_owned(),
+            doc: None,
+            params: vec![AbiParam { name: "s".to_owned(), ty: AbiType::Str }],
+            ret: AbiType::I32,
+            no_alloc: true,
+        }],
+    };
+    let kt_str_pkg = emit_kotlin_package(&kt_str_mod, &KotlinEmitOptions::default()).expect("kotlin str");
+    assert!(kt_str_pkg.jni_c_src.contains("ExceptionCheck(env)"));
+    assert!(kt_str_pkg.jni_c_src.contains("if (_sarr_s && !_s_s && _sl_s > 0)"));
+
+    // Round 2 cpp_bind regressions: distinct scalars, strict view matching, overload/deleted/ptr/nontype/ns.
+    let r2_hpp = dir.0.join("r2_edge.hpp");
+    fs::write(
+        &r2_hpp,
+        r#"
+#pragma once
+#include <cstddef>
+#include <string_view>
+#include <vector>
+#if __cplusplus >= 202002L
+#include <span>
+#endif
+template <typename T> struct PtrBox { T v; PtrBox(T x) noexcept : v(x) {} };
+template struct PtrBox<int>;
+template struct PtrBox<int *>;
+template <typename T, int N> struct Arr { T data[N]; int size() const noexcept { return N; } };
+template struct Arr<int, 3>;
+namespace ns {
+struct Widget {
+    int x;
+    Widget(int v) noexcept : x(v) {}
+    int pick(int a) const noexcept { return x + a; }
+    int pick(int a, int b) const noexcept { return x + a + b; }
+    int gone(int a) = delete;
+};
+inline int helper(int v) noexcept { return v + 1; }
+}
+inline size_t vec_sv(const std::vector<std::string_view> &xs) noexcept { return xs.size(); }
+inline int sv_ptr(std::string_view *p) noexcept { return p ? (int)p->size() : -1; }
+inline int sv_mut(std::string_view &r) noexcept { return (int)r.size(); }
+inline long long vec_ll(const std::vector<long long> &xs) noexcept { return xs.empty() ? 0 : xs[0]; }
+#if __cplusplus >= 202002L
+inline size_t span_char(std::span<const char> s) noexcept { return s.size(); }
+inline long long span_ll(std::span<const long long> s) noexcept { return s.empty() ? 0 : s[0]; }
+inline int span_fix(std::span<const int, 4> s) noexcept { return s[0]; }
+inline int span_ptr(std::span<int> *p) noexcept { return p ? (int)p->size() : -1; }
+#endif
+"#,
+    )
+    .expect("write r2_edge.hpp");
+    let mut r2_opts = CppBindOptions::new(&r2_hpp, "r2_edge");
+    r2_opts.std = "c++20".to_owned();
+    let r2_bound = bind_cpp_header(&r2_opts).expect("bind r2_edge.hpp");
+    assert!(r2_bound.c_shim_cpp.contains("slime_r2_edge_PtrBox_int_new"));
+    assert!(r2_bound.c_shim_cpp.contains("slime_r2_edge_PtrBox_int_ptr_new"));
+    assert!(r2_bound.c_shim_cpp.contains("Arr<int, 3>"));
+    assert!(r2_bound.c_shim_cpp.contains("slime_r2_edge_ns_Widget_pick("));
+    assert!(r2_bound.c_shim_cpp.contains("slime_r2_edge_ns_Widget_pick_1("));
+    assert!(!r2_bound.c_shim_cpp.contains("Widget_gone"));
+    assert!(r2_bound.c_shim_cpp.contains("ns::helper("));
+    assert!(r2_bound.c_shim_cpp.contains("const char *arg0_ptr"));
+    assert!(r2_bound.c_shim_cpp.contains("const long long *arg0_ptr"));
+    assert!(r2_bound.c_shim_cpp.contains("std::span<const int32_t, 4>(arg0_ptr, 4u)"));
+    assert!(!slime_interop::is_zero_copy_cpp_container("const std::vector<int> &"));
+    assert!(!slime_interop::is_zero_copy_cpp_container("const std::vector<int> *"));
+    assert!(!slime_interop::is_zero_copy_cpp_container("const std::vector<std::string_view> &"));
+    assert!(!slime_interop::is_zero_copy_cpp_container("std::string_view *"));
+    let r2_cpp = dir.0.join("r2_edge_shim.cpp");
+    fs::write(&r2_cpp, &r2_bound.c_shim_cpp).expect("write r2_edge_shim.cpp");
+    let rt_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/slime-rt-abi");
+    run_cmd(
+        Command::new("clang++")
+            .args(["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"])
+            .arg(format!("-I{}", dir.0.display()))
+            .arg(format!("-I{}", rt_dir.display()))
+            .arg(&r2_cpp),
+        "compile r2_edge_shim.cpp c++20",
+    );
     let cs_pkg = emit_csharp_package(
         &core_module(),
         &CSharpEmitOptions { version: "1.0.0<beta>&1".to_owned(), ..CSharpEmitOptions::default() },
@@ -1143,26 +1584,59 @@ template struct Box<int>;
     let opts = CppBindOptions::new(&hpp, "widget_cpp");
     let bound = bind_cpp_header(&opts).expect("bind_cpp_header");
     assert!(bound.classes.iter().any(|c| c.name == "Widget"), "classes={:?}", bound.classes);
+    assert!(
+        bound.classes.iter().any(|c| c.name == "Box<int>" && c.is_template_inst),
+        "expected Box<int> template specialization, got {:?}",
+        bound.classes
+    );
+    assert!(bound.c_shim_cpp.contains("static_cast<Box<int> *>"), "shim={}", bound.c_shim_cpp);
     assert!(bound.c_shim_cpp.contains("noexcept"));
     assert!(bound.c_shim_cpp.contains("try {") && bound.c_shim_cpp.contains("catch (...)"));
     assert!(bound.build_script_sh.contains("clang++"));
 
     // Verify real C++ <-> Slime round-trip: compile generated c_shim_cpp into a shared library,
-    // check generated slime_source via `slime check`, and run a live native Slime call including
-    // non-const `int &` mutation, `std::string_view`, and `noexcept` vs throwing wrappers.
+    // check generated slime_source via `slime check`, and run a live native Slime call covering
+    // Calc constructors + const/mut methods, template specializations (Box<int>, Box<double>),
+    // zero-copy `std::string_view`, `const std::vector<int> &`, and free functions.
     let rt_hpp = dir.0.join("calc.hpp");
     fs::write(
         &rt_hpp,
         r#"
 #pragma once
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
+#include <vector>
+template <typename T>
+struct Box {
+    T value;
+    Box(T v) noexcept : value(v) {}
+    T get() const noexcept { return value; }
+};
+template struct Box<int>;
+template struct Box<double>;
 struct Calc {
     int base;
+    uint64_t last_sv_addr;
+    Calc(int b) noexcept : base(b), last_sv_addr(0) {}
     int add(int a, int b) const noexcept { return base + a + b; }
     void bump(int &val) noexcept { val += base; }
-    std::size_t sv_len(std::string_view sv) const noexcept { return sv.size(); }
+    std::size_t sv_len(std::string_view sv) noexcept {
+        last_sv_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sv.data()));
+        return sv.size();
+    }
+    int sv_is_same_ptr(uint64_t expected) const noexcept {
+        return last_sv_addr != 0 && last_sv_addr == expected ? 1 : 0;
+    }
+    int vec_sum(const std::vector<int> &v) const noexcept {
+        int s = 0;
+        for (int x : v) s += x;
+        return s + base;
+    }
 };
+inline uint64_t ptr_addr(const void *p) noexcept {
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+}
 inline int free_add(int a, int b) { return a + b; }
 inline void free_bump(int &val) noexcept { val += 7; }
 "#,
@@ -1171,14 +1645,23 @@ inline void free_bump(int &val) noexcept { val += 7; }
     let calc_bound = bind_cpp_header(&CppBindOptions::new(&rt_hpp, "calc_cpp")).expect("bind calc.hpp");
     assert!(
         calc_bound.c_shim_cpp.contains("void *arg0")
-            && calc_bound.c_shim_cpp.contains("*static_cast<int *>(arg0)"),
-        "non-const & must stay mutable:\n{}",
+            && calc_bound.c_shim_cpp.contains("*static_cast<int *>(arg0)")
+            && calc_bound.c_shim_cpp.contains("slime_calc_cpp_Calc_new")
+            && calc_bound.c_shim_cpp.contains("slime_calc_cpp_Box_int_new")
+            && calc_bound.c_shim_cpp.contains("slime_calc_cpp_Box_double_new")
+            && calc_bound.c_shim_cpp.contains("slime_cpp_vec_from_slice<int32_t>(arg0_ptr, arg0_len)")
+            && calc_bound.c_shim_cpp.contains("if (!self) return SLIME_ABI_ERR_NULL_PTR;")
+            && calc_bound.c_shim_cpp.contains("if (!arg0) return SLIME_ABI_ERR_NULL_PTR;"),
+        "unexpected c_shim_cpp:\n{}",
         calc_bound.c_shim_cpp
     );
     assert!(
         calc_bound.slime_source.contains("arg0: i32, arg1: i32, out_val: MutPtr<i32>")
             && calc_bound.slime_source.contains("arg0: MutPtr<i32>")
-            && calc_bound.slime_source.contains("arg0_ptr: Ptr<u8>, arg0_len: usize"),
+            && calc_bound.slime_source.contains("arg0_ptr: Ptr<u8>, arg0_len: usize")
+            && calc_bound.slime_source.contains("arg0_ptr: Ptr<i32>, arg0_len: usize")
+            && calc_bound.slime_source.contains("-> MutPtr<Box_intHandle>")
+            && calc_bound.slime_source.contains("-> MutPtr<Box_doubleHandle>"),
         "slime_source signatures must match c_shim_cpp:\n{}",
         calc_bound.slime_source
     );
@@ -1216,6 +1699,34 @@ inline void free_bump(int &val) noexcept { val += 7; }
             .arg(&calc_lib),
         "link libcalc_cpp",
     );
+
+    // Also prove C++20 std::span zero-copy shim compiles cleanly under -std=c++20 -Werror.
+    let span_hpp = dir.0.join("span_api.hpp");
+    fs::write(
+        &span_hpp,
+        "#pragma once\n#include <span>\n#include <cstdint>\ninline int span_sum(std::span<const int> xs) noexcept { int s = 0; for (int x : xs) s += x; return s; }\n",
+    )
+    .expect("write span_api.hpp");
+    let mut span_opts = CppBindOptions::new(&span_hpp, "span_cpp");
+    span_opts.std = "c++20".to_owned();
+    let span_bound = bind_cpp_header(&span_opts).expect("bind span_api.hpp");
+    assert!(
+        span_bound.c_shim_cpp.contains("std::span<const int32_t>(arg0_ptr, arg0_len)")
+            && span_bound.functions[0].params[0].zero_copy_view,
+        "span_bound={}",
+        span_bound.c_shim_cpp
+    );
+    let span_cpp = dir.0.join("span_shim.cpp");
+    fs::write(&span_cpp, &span_bound.c_shim_cpp).expect("write span_shim.cpp");
+    run_cmd(
+        Command::new("clang++")
+            .args(["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"])
+            .arg(format!("-I{}", dir.0.display()))
+            .arg(format!("-I{}", rt_dir.display()))
+            .arg(&span_cpp),
+        "compile span_shim.cpp c++20",
+    );
+
     let slime_bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/slime");
     if slime_bin.exists() {
         let pkg = dir.0.join("calc_slime");
@@ -1226,7 +1737,39 @@ inline void free_bump(int &val) noexcept { val += 7; }
         )
         .expect("write calc slime.toml");
         let caller = format!(
-            "{}\n\npub fn main() -> i32 {{\n    let mut sum: i32 = 0i32\n    let rc1: i32 = slime_calc_cpp_free_add(19i32, 23i32, mut sum)\n    let mut acc: i32 = 5i32\n    let rc2: i32 = slime_calc_cpp_free_bump(mut acc)\n    println(\"CPP_SLIME_RT={{rc1}},{{sum}},{{rc2}},{{acc}}\")\n    0\n}}\n",
+            "{}\n\npub fn main() -> i32 {{\n\
+             \x20   let mut sum: i32 = 0i32\n\
+             \x20   let rc1: i32 = slime_calc_cpp_free_add(19i32, 23i32, mut sum)\n\
+             \x20   let mut acc: i32 = 5i32\n\
+             \x20   let rc2: i32 = slime_calc_cpp_free_bump(mut acc)\n\
+             \x20   let mut calc: MutPtr<CalcHandle> = slime_calc_cpp_Calc_new(10i32)\n\
+             \x20   let mut csum: i32 = 0i32\n\
+             \x20   let rc3: i32 = slime_calc_cpp_Calc_add(calc, 19i32, 23i32, mut csum)\n\
+             \x20   let mut cacc: i32 = 5i32\n\
+             \x20   let rc4: i32 = slime_calc_cpp_Calc_bump(mut calc, mut cacc)\n\
+             \x20   let msg = \"slime-zc-ok!\"\n\
+             \x20   let msg_bytes: [u8] = msg.as_bytes()\n\
+             \x20   let mut sv_len: usize = 0usize\n\
+             \x20   let rc5: i32 = slime_calc_cpp_Calc_sv_len(mut calc, msg_bytes, 12usize, mut sv_len)\n\
+             \x20   let mut expected_addr: u64 = 0u64\n\
+             \x20   let _rca: i32 = slime_calc_cpp_ptr_addr(msg_bytes, mut expected_addr)\n\
+             \x20   let mut same_ptr: i32 = 0i32\n\
+             \x20   let _rcs: i32 = slime_calc_cpp_Calc_sv_is_same_ptr(calc, expected_addr, mut same_ptr)\n\
+             \x20   let nums: [i32; 4] = [3i32, 4i32, 5i32, 6i32]\n\
+             \x20   let mut vsum: i32 = 0i32\n\
+             \x20   let rc6: i32 = slime_calc_cpp_Calc_vec_sum(calc, nums, 4usize, mut vsum)\n\
+             \x20   let bi: MutPtr<Box_intHandle> = slime_calc_cpp_Box_int_new(77i32)\n\
+             \x20   let mut bval: i32 = 0i32\n\
+             \x20   let rc7: i32 = slime_calc_cpp_Box_int_get(bi, mut bval)\n\
+             \x20   let bd: MutPtr<Box_doubleHandle> = slime_calc_cpp_Box_double_new(3.5f64)\n\
+             \x20   let mut dval: f64 = 0.0f64\n\
+             \x20   let rc8: i32 = slime_calc_cpp_Box_double_get(bd, mut dval)\n\
+             \x20   slime_calc_cpp_Box_double_destroy(bd)\n\
+             \x20   slime_calc_cpp_Box_int_destroy(bi)\n\
+             \x20   slime_calc_cpp_Calc_destroy(calc)\n\
+             \x20   println(\"CPP_SLIME_RT={{rc1}},{{sum}},{{rc2}},{{acc}},{{rc3}},{{csum}},{{rc4}},{{cacc}},{{rc5}},{{sv_len}},{{same_ptr}},{{rc6}},{{vsum}},{{rc7}},{{bval}},{{rc8}},{{dval}}\")\n\
+             \x20   0\n\
+             }}\n",
             calc_bound.slime_source
         );
         fs::write(pkg.join("lib.slime"), caller).expect("write calc lib.slime");
@@ -1241,7 +1784,10 @@ inline void free_bump(int &val) noexcept { val += 7; }
                 .env("DYLD_LIBRARY_PATH", &dir.0),
             "slime run native cpp_bind",
         );
-        assert!(run_out.contains("CPP_SLIME_RT=0,42,0,12"), "run_out={run_out}");
+        assert!(
+            run_out.contains("CPP_SLIME_RT=0,42,0,12,0,52,0,15,0,12,1,0,28,0,77,0,3.5"),
+            "run_out={run_out}"
+        );
     }
 
     // Real C11 compile check of emit_ownership_debug_shim and emit_sandbox_shim.
@@ -1284,6 +1830,7 @@ fn p07_direct_call_cost_parity_probe() {
     let clk_monotonic: i32 = if cfg!(target_os = "macos") { 6 } else { 1 };
     let c_src = format!(
         r#"
+#define _POSIX_C_SOURCE 199309L
 #include <stdio.h>
 #include <stdint.h>
 #include <time.h>

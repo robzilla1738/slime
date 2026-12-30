@@ -23,8 +23,8 @@ jobs:
       github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'qualify-linux: ')
     # An ordinary push that skips this job must not replace a queued campaign.
     concurrency:
-      group: linux-qualification-${{ github.ref }}
-      cancel-in-progress: false
+      group: linux-qualification-${{ github.event_name == 'workflow_dispatch' && inputs.candidate || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/tags/')) && github.ref || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:

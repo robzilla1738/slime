@@ -2820,7 +2820,7 @@ fn to_pascal_case(s: &str) -> String {
 pub(crate) enum Json {
     Null,
     Bool(bool),
-    Num,
+    Num(String),
     Str(String),
     Arr(Vec<Json>),
     Obj(HashMap<String, Json>),
@@ -2851,6 +2851,13 @@ impl Json {
     pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_num(&self) -> Option<&str> {
+        match self {
+            Json::Num(s) => Some(s.as_str()),
             _ => None,
         }
     }
@@ -2917,13 +2924,14 @@ impl JsonParser<'_> {
     }
 
     fn parse_number(&mut self) -> Result<Json, String> {
+        let start = self.pos;
         while self.pos < self.bytes.len() {
             match self.bytes[self.pos] {
                 b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9' => self.pos += 1,
                 _ => break,
             }
         }
-        Ok(Json::Num)
+        Ok(Json::Num(String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned()))
     }
 
     fn parse_string(&mut self) -> Result<String, String> {

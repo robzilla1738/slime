@@ -106,6 +106,47 @@ class Performance(unittest.TestCase):
         )
         self.assertTrue(perf.compare_release(candidate, reference))
 
+    def test_collect_metrics_uses_relative_paths_to_avoid_checkout_path_skew(self):
+        calls = []
+        orig_run = perf.subprocess.run
+        orig_ledger = perf.cache_ledger
+
+        def fake_run(cmd, *, cwd=None, env=None, **_kwargs):
+            calls.append((cmd, Path(cwd) if cwd is not None else None))
+            if cmd[1] == "build":
+                out_dir = Path(cmd[cmd.index("--out") + 1])
+                exe = out_dir / "app"
+                exe.write_bytes(b"x" * 16)
+                exe.chmod(0o755)
+                cache_dir = Path(env["SLIME_CACHE_DIR"])
+                (cache_dir / "unit").write_bytes(b"u")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            fake_slime = root / "slime"
+            fake_slime.write_bytes(b"bin")
+            perf.subprocess.run = fake_run
+            perf.cache_ledger = lambda _cache: {"bytes_by_dependency_group": {}, "slots": []}
+            try:
+                perf.collect_metrics(fake_slime, root)
+            finally:
+                perf.subprocess.run = orig_run
+                perf.cache_ledger = orig_ledger
+
+        check_calls = [(cmd, cwd) for cmd, cwd in calls if cmd[1] == "check"]
+        build_calls = [(cmd, cwd) for cmd, cwd in calls if cmd[1] == "build"]
+        self.assertEqual(len(check_calls), 12)
+        self.assertEqual(len(build_calls), 4)
+        for cmd, cwd in check_calls + build_calls:
+            target = Path(cmd[2])
+            self.assertFalse(target.is_absolute(), f"expected relative target, got {target}")
+            self.assertIsNotNone(cwd)
+            if target.name == "hello.slime":
+                self.assertNotEqual(cwd, root)
+            else:
+                self.assertEqual(cwd, root)
+
 
 class Everyday(unittest.TestCase):
     def setUp(self):
