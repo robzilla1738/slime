@@ -770,6 +770,14 @@
    "open": "hardware: a machine whose power can be cut 1,000 times by a switch, for the last crash check",
    "reviewer": "s06-reviewer"
   },
+  "V03": {
+   "at": "2026-12-30T15:35:56Z",
+   "author": "v03-builder",
+   "commit": "4d40f7791175dfcbfe8fb8a12fa9ebd44320fbbb",
+   "evidence": "docs/v0.1.0/evidence/orders/V03/README.md",
+   "open": "hardware: chips with AVX-512, SVE and RISC-V vectors for the final check. Emulators cover the rest",
+   "reviewer": "v03-reviewer"
+  },
   "Y01": {
    "at": "2026-12-30T10:00:23Z",
    "author": "y01-builder",
@@ -823,31 +831,6 @@
     "runtime/slime-rt-tls",
     "std/http.slime",
     "std/ws.slime"
-   ]
-  },
-  "V03": {
-   "agent": "v03-builder",
-   "branch": "v0.1.0/work/V03-simd-without-the-pain",
-   "commit": "d90982954c44c5389ae176b2b4f2987b42e54c33",
-   "evidence": "docs/v0.1.0/evidence/orders/V03/README.md",
-   "returned": "Round 1 (3d7eaef5, PR #118) returned for 14 independently reproduced defects: (1) cross-ISA IEEE-754 sNaN divergence in lanes_ifconv.rs FMin/FMax (NEON llvm.minnum returns 0x7fc00000 qNaN vs 0x3fc00000 in vector_ops/scalable/cranelift/slime-vm/znver5); (2) multiversion.rs emits duplicate @llvm.global_ctors when >=2 kernels share a module; (3) Branch same-target and SwitchInt duplicate-target overwrite edge_mask dropping lanes in lanes_ifconv.rs, scalable.rs, and cranelift/lanes.rs; (4) vec4 unroll tmp=(k+1)*1000 SSA collision at >1000 ops (op_3000_p); (5) emit_fixed_vec_shuffle loads %b when lanes==1 && !two_input (UB on NULL %b); (6) scalable.rs missing SwitchInt/SatAdd/CountOnes/checked casts, flips sum([-0.0; N]) to +0.0, and omits alignment guard; (7) cranelift/lanes.rs hardcodes TrapCode::IntegerOverflow, truncates u64 count to i32, corrupts in-place shuffle aliasing, skips NaN canonicalization, poisons FunctionBuilderContext on Err, and lacks SwitchInt/CheckedDiv/checked casts; (8) slime-syntax validate_lanes_fn misses mixed-width contradictory width/lanes; plus attrs.rs is now free (4d2f9165) to accept @lanes in .slime source.",
-   "since": "2026-12-30T14:38:44Z",
-   "submitted": "2026-12-30T15:28:26Z",
-   "writes": [
-    "crates/slime-cranelift/src/lib.rs",
-    "crates/slime-cranelift/src/simd",
-    "crates/slime-cranelift/src/trampoline/mod.rs",
-    "crates/slime-hir/src/attrs.rs",
-    "crates/slime-llvm/examples/v03_bench20.rs",
-    "crates/slime-llvm/src/facts/target.rs",
-    "crates/slime-llvm/src/simd",
-    "crates/slime-stdlib/src/lib.rs",
-    "crates/slime-stdlib/tests/source_no_tests.rs",
-    "crates/slime-syntax/src/forms/lanes",
-    "crates/slime-syntax/src/forms/mod.rs",
-    "crates/slime-syntax/src/lib.rs",
-    "docs/v0.1.0/evidence/orders/V03",
-    "std/simd.slime"
    ]
   }
  }
