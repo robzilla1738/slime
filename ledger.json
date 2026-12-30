@@ -295,7 +295,14 @@
    "reviewer": "dune"
   }
  },
- "active": {},
+ "active": {
+  "L04": {
+   "agent": "l04-builder",
+   "branch": "v0.1.0/work/L04-finish-generic-interfaces-and-type-infer",
+   "since": "2026-12-30T06:40:07Z",
+   "until": "2026-12-30T18:40:07Z"
+  }
+ },
  "held": {},
  "provisional": {
   "E01": {
