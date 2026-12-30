@@ -615,6 +615,24 @@
     "runtime/slime-rt-tasks/slime_tasks.c"
    ]
   },
+  "W02": {
+   "agent": "w02-builder",
+   "branch": "v0.1.0/work/W02-step-backwards-through-any-run",
+   "commit": "cc6cdabc144a0573c4725e7047c366f737ee7901",
+   "evidence": "docs/v0.1.0/evidence/orders/W02/README.md",
+   "returned": "14/14 blind adversarial tests failed on cc6cdabc (boat.dev Linux x86-64): real SLMRUN02 StagedWrite writes dropped, delta delete mapped to Put, dropped/partial archives claim NotFound, history mixes Uncertain tx and lacks db_tx_outcome, SLMTIM01 drops initial_mem and truncates u64->u32/bad types/trap_kind, scrub_secrets gaps, wasm compile-error treated Complete, offline failed DB write committed, identity child task collapse and non-write kinds, ExplainCause BFS origin_write, JumpToEvent OOB renders before event 0, Target::parse/label mismatch, rebuild_index stale checkpoints, leading-ws SLMTIM01 CLI fail, GPU storage/workgroup lineage conflation and non-monotonic step.",
+   "since": "2026-12-30T18:13:17Z",
+   "submitted": "2026-12-30T18:27:58Z",
+   "until": "2026-12-31T06:37:38Z",
+   "writes": [
+    "crates/slime-cli/src/v05_cli.rs",
+    "crates/slime-cli/tests/w02_timeline_cli.rs",
+    "crates/slime-debug/src/lib.rs",
+    "crates/slime-debug/src/timeline",
+    "crates/slime-debug/tests/w02_timeline.rs",
+    "docs/v0.1.0/evidence/orders/W02"
+   ]
+  },
   "W05": {
    "agent": "w05-builder",
    "branch": "v0.1.0/work/W05-test-a-whole-system-in-one-process",
@@ -934,22 +952,6 @@
     "runtime/slime-rt-store/parts/slime_store/06_v1_recording_commit_faults.inc",
     "runtime/slime-rt-store/slime_cap_db.c",
     "runtime/slime-rt-store/slime_store.c"
-   ]
-  },
-  "W02": {
-   "agent": "w02-builder",
-   "branch": "v0.1.0/work/W02-step-backwards-through-any-run",
-   "commit": "cc6cdabc144a0573c4725e7047c366f737ee7901",
-   "evidence": "docs/v0.1.0/evidence/orders/W02/README.md",
-   "since": "2026-12-30T18:13:17Z",
-   "submitted": "2026-12-30T18:27:58Z",
-   "writes": [
-    "crates/slime-cli/src/v05_cli.rs",
-    "crates/slime-cli/tests/w02_timeline_cli.rs",
-    "crates/slime-debug/src/lib.rs",
-    "crates/slime-debug/src/timeline",
-    "crates/slime-debug/tests/w02_timeline.rs",
-    "docs/v0.1.0/evidence/orders/W02"
    ]
   }
  }
