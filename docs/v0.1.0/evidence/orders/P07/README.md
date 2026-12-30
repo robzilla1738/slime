@@ -116,9 +116,23 @@ Observed results (sandbox `bx_tw8tycxt`, deleted; `boat list` verified zero P07 
 - Linux `wasm32-unknown-unknown` freestanding `llvm-nm -u`: only `__indirect_function_table`, `__stack_pointer`, `slime_abi_error_make`, `slime_abi_error_ok` (zero libc imports).
 - Earlier Round 1 sandboxes `bx_7g6mnjzn` and `bx_pmgvqypv` also deleted.
 
-## Direct C vs `noinline` C wrapper call-cost probe (macOS ARM64, 2M iterations, `-O2`)
+## Round 3 review fixes (`#649` / `#651`)
 
-Note: this probe measures a direct C call vs a `noinline` C wrapper (`slime_wrap_crc32`), **not** a Slime-compiled `extern "c"` call site.
+1. **`crates/slime-interop/src/bind.rs` & `cpp_bind.rs`:**
+   - Exposed `pub(crate) enum Json` and `pub(crate) fn parse_json` from `bind.rs`, replacing `cpp_bind.rs`'s line-by-line JSON scanner with a full DFS `CppWalkState` AST walker matching Clang's `LastLocFilename` inheritance (fixing `std::basic_string` / `reverse_iterator` / `basic_string_view` leaks from `#include <string_view>` and skipping implicit/private/unspecialized-template decls).
+   - Aligned `slime_source` parameter and scalar out-pointer signatures 1-for-1 with `c_shim_cpp` (`cpp_scalar_pair`, `classify_cpp_param`, `build_slime_params`, `const void *self` for `const` methods), preserving mutability on non-const `&` / `*` parameters (`void *` / `MutPtr<i32>` instead of `const T *`).
+   - Added real dual-side round-trip verification inside `p07_bind_cpp_header_and_debug_shims_compile`: compiles generated `calc_shim.cpp` with `clang++ -std=c++17 -O2 -Wall -Wextra -Werror`, links `libcalc_cpp`, runs `slime check` on generated `slime_source`, and executes `slime run --backend native` verifying `CPP_SLIME_RT=0,42,0,12` (`free_add(19, 23)` and non-const `free_bump(&mut acc)`).
+2. **Real Slime `extern "c"` call-cost parity (`p07_direct_call_cost_parity_probe`):**
+   - Replaced the hand-written `noinline` C wrapper with a real Slime-compiled native executable (`slime build --release`, linked to `-lz`) calling `extern "c" crc32` chained across `10,000,000` iterations, timed in-process with `CLOCK_MONOTONIC` (`DIRECT_NS=38.73–38.91` vs `SLIME_EXTERN_C_NS=39.12–39.40`, **`RATIO=1.005–1.017x`**, exact non-zero checksum `SINK=3435230903`; ARM64 hot loop is 5 instructions: `mov x1, x19; mov w2, #0x3f; bl _crc32; subs w20, w20, #0x1; b.ne`).
+3. **Full-runtime ratchet (`check_contracts.py`):** pending `S04` PR #110 releasing `runtime/contracts/check_contracts.py` and `crates/slime-mir/src/trusted/mod.rs` (P07 adds `+1,167` lines in `runtime/slime-rt-abi/`; core `runtime/slime-rt-c/` untouched at `4,126`).
+
+## Direct C vs real Slime `extern "c"` call-cost parity (macOS ARM64, 10M chained calls, `-O2` / `--release`)
+
+| Benchmark | Direct C | Real Slime `extern "c"` | Ratio | Checksum |
+| --- | ---: | ---: | ---: | ---: |
+| `zlib.crc32` (in-process `CLOCK_MONOTONIC`, 10M chained) | `38.91 ns` (`38.73 ns` repeat) | `39.12 ns` (`39.40 ns` repeat) | **`1.005x`** (`1.017x` repeat) | `3435230903` (match) |
+
+Historical Round 1 `noinline` C wrapper probe (`2M` iterations, `-O2`):
 
 | Library / Symbol | Direct C | Thin wrapper (`noinline`) | Ratio |
 | --- | ---: | ---: | ---: |
@@ -162,7 +176,7 @@ No `SLIME_PERF_OVERRIDE` was used.
 - **Post-`C01`/`G06` full-runtime ratchet (`check_contracts.py`):** P07 adds `+1,167` non-test lines under `runtime/slime-rt-abi/` (`slime_ownership_debug.{h,c}` `563` + `slime_sandbox.{h,c}` `604`; core `runtime/slime-rt-c/` stays untouched at `4,126`). `G06` merged at `ecfcb32e` (`43,958`), and `runtime/contracts/check_contracts.py` + `crates/slime-mir/src/trusted/mod.rs` are currently held by `S04` (PR #110, bumping to `45,078`), so P07 leaves both files untouched pending coordinator ratchet slot.
 - **Sandbox confinement & ownership tracker thread affinity:** `slime_sandbox.c` provides process isolation, inherited-FD closing, POSIX rlimits, and process-group crash/timeout containment only — it does **not** install OS filesystem or network confinement (`seccomp`, Landlock, or `sandbox-exec`). In `slime_ownership_debug.c`, `slime_owner_consume` cross-thread rejection requires calling `slime_owner_tracker_set_thread_affinity` explicitly.
 - **Emitter type-coverage boundaries:** `python_emit.rs`, `go_emit.rs`, `kotlin_emit.rs`, and `csharp_emit.rs` explicitly return `Err` for ABI types they do not yet marshal (`Result`/`Option`/`Tuple`/payload `Enum`/`Callback`/`AsyncCompletion`, plus `Struct` in `kotlin_emit.rs`) rather than emitting silent ABI corruption; full WASM-to-JS callback trampolines remain dispatched via `module.callbacks.{invoke,drop}`.
-- **Direct call-cost probe:** `p07_direct_call_cost_parity_probe` measures a `noinline` C wrapper vs direct C call (not a Slime-compiled `extern "c"` call site).
+- **Direct call-cost probe:** Round 3 upgraded `p07_direct_call_cost_parity_probe` to measure a real Slime-compiled native `extern "c"` `crc32` call (`1.005–1.017x` parity on 10M chained calls, macOS ARM64).
 - **Bundled standalone C compiler:** vendoring TinyCC/Clang inside Slime distributions requires owner approval for external source/binaries; `slime bind` currently uses host `clang`/`clang++`.
 - **Three large open-source C++ repositories:** not vendored offline; `bind_cpp_header` and zero-copy C++17/20 container views (`std::string_view`, `std::vector`, `std::span`) are verified on a representative C++17 header and live dual-mode C++17/C++20 execution.
 - **`kotlinc` compiler execution:** `kotlinc` is not installed on this macOS host; Kotlin `.kt` and `build.gradle.kts` are generated and verified structurally, while the companion JNI C bridge + Java facade (`P07coreJni.java` + `p07core_jni.c`) executed live via `openjdk@21` `javac`/`java` with zero-copy `ByteBuffer.allocateDirect` on `1,000,000` elements.

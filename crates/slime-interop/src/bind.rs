@@ -2509,8 +2509,8 @@ fn collect_umbrella_siblings(
 }
 
 /// Validates strict RFC 8259 JSON syntax (reused by `cpp_bind`).
-pub(crate) fn validate_json(src: &str) -> Result<(), String> {
-    Json::parse(src).map(|_| ())
+pub(crate) fn parse_json(src: &str) -> Result<Json, String> {
+    Json::parse(src)
 }
 
 /// Emits a C11 debug-build ownership-checker shim wired to `slime_ownership_debug.h`
@@ -2817,7 +2817,7 @@ fn to_pascal_case(s: &str) -> String {
 // --- Minimal zero-dependency RFC 8259 JSON parser (bounded recursion depth) ---
 
 #[derive(Clone, Debug)]
-enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     Num,
@@ -2841,28 +2841,28 @@ impl Json {
         Ok(v)
     }
 
-    fn get(&self, key: &str) -> Option<&Json> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Obj(m) => m.get(key),
             _ => None,
         }
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s.as_str()),
             _ => None,
         }
     }
 
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             Json::Bool(b) => Some(*b),
             _ => None,
         }
     }
 
-    fn as_array(&self) -> Option<&[Json]> {
+    pub(crate) fn as_array(&self) -> Option<&[Json]> {
         match self {
             Json::Arr(a) => Some(a.as_slice()),
             _ => None,

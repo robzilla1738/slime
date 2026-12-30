@@ -1147,6 +1147,103 @@ template struct Box<int>;
     assert!(bound.c_shim_cpp.contains("try {") && bound.c_shim_cpp.contains("catch (...)"));
     assert!(bound.build_script_sh.contains("clang++"));
 
+    // Verify real C++ <-> Slime round-trip: compile generated c_shim_cpp into a shared library,
+    // check generated slime_source via `slime check`, and run a live native Slime call including
+    // non-const `int &` mutation, `std::string_view`, and `noexcept` vs throwing wrappers.
+    let rt_hpp = dir.0.join("calc.hpp");
+    fs::write(
+        &rt_hpp,
+        r#"
+#pragma once
+#include <cstddef>
+#include <string_view>
+struct Calc {
+    int base;
+    int add(int a, int b) const noexcept { return base + a + b; }
+    void bump(int &val) noexcept { val += base; }
+    std::size_t sv_len(std::string_view sv) const noexcept { return sv.size(); }
+};
+inline int free_add(int a, int b) { return a + b; }
+inline void free_bump(int &val) noexcept { val += 7; }
+"#,
+    )
+    .expect("write calc.hpp");
+    let calc_bound = bind_cpp_header(&CppBindOptions::new(&rt_hpp, "calc_cpp")).expect("bind calc.hpp");
+    assert!(
+        calc_bound.c_shim_cpp.contains("void *arg0")
+            && calc_bound.c_shim_cpp.contains("*static_cast<int *>(arg0)"),
+        "non-const & must stay mutable:\n{}",
+        calc_bound.c_shim_cpp
+    );
+    assert!(
+        calc_bound.slime_source.contains("arg0: i32, arg1: i32, out_val: MutPtr<i32>")
+            && calc_bound.slime_source.contains("arg0: MutPtr<i32>")
+            && calc_bound.slime_source.contains("arg0_ptr: Ptr<u8>, arg0_len: usize"),
+        "slime_source signatures must match c_shim_cpp:\n{}",
+        calc_bound.slime_source
+    );
+    let rt_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/slime-rt-abi");
+    let calc_cpp = dir.0.join("calc_shim.cpp");
+    let calc_cpp_o = dir.0.join("calc_shim.o");
+    let abi_o = dir.0.join("slime_abi_v1.o");
+    let calc_lib = dir.0.join(dylib_name("calc_cpp"));
+    fs::write(&calc_cpp, &calc_bound.c_shim_cpp).expect("write calc_shim.cpp");
+    run_cmd(
+        Command::new("clang++")
+            .args(["-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-c"])
+            .arg(format!("-I{}", dir.0.display()))
+            .arg(format!("-I{}", rt_dir.display()))
+            .arg(&calc_cpp)
+            .arg("-o")
+            .arg(&calc_cpp_o),
+        "compile calc_shim.cpp",
+    );
+    run_cmd(
+        Command::new("clang")
+            .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-c"])
+            .arg(format!("-I{}", rt_dir.display()))
+            .arg(rt_dir.join("slime_abi_v1.c"))
+            .arg("-o")
+            .arg(&abi_o),
+        "compile slime_abi_v1.c",
+    );
+    run_cmd(
+        Command::new("clang++")
+            .args(["-std=c++17", "-O2", "-shared"])
+            .arg(&calc_cpp_o)
+            .arg(&abi_o)
+            .arg("-o")
+            .arg(&calc_lib),
+        "link libcalc_cpp",
+    );
+    let slime_bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/slime");
+    if slime_bin.exists() {
+        let pkg = dir.0.join("calc_slime");
+        fs::create_dir_all(&pkg).expect("mkdir calc_slime");
+        fs::write(
+            pkg.join("slime.toml"),
+            "[package]\nname = \"calc_slime\"\nversion = \"0.1.0\"\nedition = \"0.5\"\ntrusted = true\nlinks = [\"calc_cpp\"]\n",
+        )
+        .expect("write calc slime.toml");
+        let caller = format!(
+            "{}\n\npub fn main() -> i32 {{\n    let mut sum: i32 = 0i32\n    let rc1: i32 = slime_calc_cpp_free_add(19i32, 23i32, mut sum)\n    let mut acc: i32 = 5i32\n    let rc2: i32 = slime_calc_cpp_free_bump(mut acc)\n    println(\"CPP_SLIME_RT={{rc1}},{{sum}},{{rc2}},{{acc}}\")\n    0\n}}\n",
+            calc_bound.slime_source
+        );
+        fs::write(pkg.join("lib.slime"), caller).expect("write calc lib.slime");
+        let check_out = run_cmd(Command::new(&slime_bin).args(["check"]).arg(&pkg), "slime check cpp_bind");
+        assert!(check_out.contains("ok") || check_out.is_empty(), "check_out={check_out}");
+        let run_out = run_cmd(
+            Command::new(&slime_bin)
+                .args(["run", "--backend", "native"])
+                .arg(&pkg)
+                .env("LIBRARY_PATH", &dir.0)
+                .env("LD_LIBRARY_PATH", &dir.0)
+                .env("DYLD_LIBRARY_PATH", &dir.0),
+            "slime run native cpp_bind",
+        );
+        assert!(run_out.contains("CPP_SLIME_RT=0,42,0,12"), "run_out={run_out}");
+    }
+
     // Real C11 compile check of emit_ownership_debug_shim and emit_sandbox_shim.
     let c_hdr = dir.0.join("toy.h");
     fs::write(
@@ -1179,40 +1276,36 @@ template struct Box<int>;
 
 #[test]
 fn p07_direct_call_cost_parity_probe() {
-    // Measures direct C call vs a `noinline` C wrapper call (NOT a Slime-imported extern "c" call).
+    // Measures direct C chained crc32 vs a REAL Slime-compiled native `extern "c"` chained crc32 call (-lz),
+    // timed in-process with CLOCK_MONOTONIC (zero subprocess spawn noise).
+    let slime_bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/slime");
     let dir = CleanDir::new("cost");
-    let c_src = r#"
+    let iters: u64 = 10_000_000;
+    let clk_monotonic: i32 = if cfg!(target_os = "macos") { 6 } else { 1 };
+    let c_src = format!(
+        r#"
 #include <stdio.h>
 #include <stdint.h>
 #include <time.h>
 #include <zlib.h>
 
-static uint64_t ns_now(void) {
+static uint64_t ns_now(void) {{
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
-__attribute__((noinline))
-static unsigned long slime_wrap_crc32(unsigned long crc, const unsigned char *buf, unsigned int len) {
-    return crc32(crc, buf, len);
-}
-int main(void) {
+}}
+int main(void) {{
     const unsigned char data[64] = "slime-p07-direct-call-cost-parity-benchmark-payload-1234567890!";
-    const int iters = 2000000;
-    volatile unsigned long sink = 0;
+    const int iters = {iters};
+    unsigned long sink = 0;
     uint64_t t0 = ns_now();
-    for (int i = 0; i < iters; i++) sink ^= crc32(0UL, data, 63u);
+    for (int i = 0; i < iters; i++) sink = crc32(sink, data, 63u);
     uint64_t t1 = ns_now();
-    for (int i = 0; i < iters; i++) sink ^= slime_wrap_crc32(0UL, data, 63u);
-    uint64_t t2 = ns_now();
-    printf("DIRECT_NS=%.2f WRAP_NS=%.2f RATIO=%.3f SINK=%lu\n",
-           (double)(t1 - t0) / iters,
-           (double)(t2 - t1) / iters,
-           (double)(t2 - t1) / (double)(t1 - t0),
-           (unsigned long)sink);
+    printf("DIRECT_NS=%.2f SINK=%lu\n", (double)(t1 - t0) / iters, sink);
     return 0;
-}
-"#;
+}}
+"#
+    );
     fs::write(dir.0.join("bench.c"), c_src).expect("p07 test");
     let bin = dir.0.join("bench");
     run_cmd(
@@ -1222,9 +1315,76 @@ int main(void) {
             .arg("-lz")
             .arg("-o")
             .arg(&bin),
-        "compile cost bench",
+        "compile direct C cost bench",
     );
-    let out = run_cmd(&mut Command::new(&bin), "run cost bench");
-    eprintln!("P07 zlib crc32 call-cost parity: {}", out.trim());
-    assert!(out.contains("DIRECT_NS="));
+    let c_out = run_cmd(&mut Command::new(&bin), "run direct C cost bench");
+    assert!(c_out.contains("DIRECT_NS="));
+    let parse_val = |text: &str, key: &str| -> f64 {
+        text.split_whitespace()
+            .find_map(|tok| tok.strip_prefix(key))
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("missing {key} in `{text}`"))
+    };
+    let direct_ns = parse_val(&c_out, "DIRECT_NS=");
+    let c_sink = c_out
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("SINK="))
+        .expect("direct C sink");
+    assert_ne!(c_sink, "0", "checksum must be non-zero");
+
+    if slime_bin.exists() {
+        let pkg = dir.0.join("slime_crc");
+        fs::create_dir_all(&pkg).expect("mkdir slime_crc");
+        fs::write(
+            pkg.join("slime.toml"),
+            "[package]\nname = \"slime_crc\"\nversion = \"0.1.0\"\nedition = \"0.5\"\ntrusted = true\nlinks = [\"z\"]\n",
+        )
+        .expect("write slime_crc slime.toml");
+        let slime_src = format!(
+            r#"extern "c" {{
+    pub fn crc32(crc: usize, buf: Ptr<u8>, len: u32) -> usize
+    pub fn clock_gettime(clk_id: i32, tp: MutPtr<i64>) -> i32
+}}
+
+pub fn main() -> i32 {{
+    let data = "slime-p07-direct-call-cost-parity-benchmark-payload-1234567890!"
+    let bytes: [u8] = data.as_bytes()
+    let mut ts0: [i64; 2] = [0i64, 0i64]
+    let mut ts1: [i64; 2] = [0i64, 0i64]
+    let _r0: i32 = clock_gettime({clk_monotonic}i32, mut ts0)
+    let mut i: i32 = 0i32
+    let mut sink: usize = 0usize
+    while i < {iters}i32 {{
+        sink = crc32(sink, bytes, 63u32)
+        i = i + 1i32
+    }}
+    let _r1: i32 = clock_gettime({clk_monotonic}i32, mut ts1)
+    let ns: i64 = (ts1[0usize] - ts0[0usize]) * 1000000000i64 + (ts1[1usize] - ts0[1usize])
+    println("SLIME_ELAPSED_NS={{ns}} SLIME_SINK={{sink}}")
+    0
+}}
+"#
+        );
+        fs::write(pkg.join("lib.slime"), slime_src).expect("write slime_crc lib.slime");
+        let out_dir = dir.0.join("slime_crc_out");
+        run_cmd(
+            Command::new(&slime_bin)
+                .args(["build", "--release", "--out"])
+                .arg(&out_dir)
+                .arg(&pkg),
+            "slime build --release extern c crc32",
+        );
+        let slime_exe = out_dir.join(if cfg!(windows) { "slime_crc.exe" } else { "slime_crc" });
+        let s_out = run_cmd(&mut Command::new(&slime_exe), "run slime_crc_bin");
+        let elapsed_ns = parse_val(&s_out, "SLIME_ELAPSED_NS=");
+        let slime_ns = elapsed_ns / iters as f64;
+        let expected_tag = format!("SLIME_SINK={c_sink}");
+        assert!(s_out.contains(&expected_tag), "mismatch: expected {expected_tag}, got {s_out}");
+        eprintln!(
+            "P07 zlib crc32 call-cost parity (real Slime extern \"c\", in-process {iters}x): DIRECT_NS={direct_ns:.2} SLIME_EXTERN_C_NS={slime_ns:.2} RATIO={:.3} SINK={c_sink}",
+            slime_ns / direct_ns
+        );
+    } else {
+        eprintln!("P07 zlib crc32 direct C baseline (slime release binary absent): {}", c_out.trim());
+    }
 }

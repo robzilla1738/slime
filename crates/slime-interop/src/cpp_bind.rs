@@ -6,12 +6,13 @@
 //! `std::string_view`, `std::vector<T>`, `std::span<T>`) with zero-copy view
 //! lowering across an `extern "C"` exception-contained shim.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::bind::BindError;
+use crate::bind::{parse_json, BindError, Json};
 
 /// Options for [`bind_cpp_header`].
 #[derive(Clone, Debug)]
@@ -146,6 +147,152 @@ fn cpp_header_matches(file: &str, target: &Path) -> bool {
     false
 }
 
+fn loc_file(node: &Json) -> Option<&str> {
+    let loc = node.get("loc")?;
+    loc.get("file")
+        .and_then(Json::as_str)
+        .or_else(|| loc.get("expansionLoc").and_then(|e| e.get("file")).and_then(Json::as_str))
+        .or_else(|| loc.get("spellingLoc").and_then(|s| s.get("file")).and_then(Json::as_str))
+}
+
+fn node_is_noexcept(node: &Json, qt: &str) -> bool {
+    let tail = qt.rfind(')').map_or("", |i| &qt[i + 1..]);
+    if tail.split_whitespace().any(|t| t == "noexcept" || t.starts_with("noexcept(")) {
+        return true;
+    }
+    node.get("exceptionSpec")
+        .and_then(|es| es.get("kind").and_then(Json::as_str))
+        .is_some_and(|k| k.contains("Noexcept"))
+}
+
+struct CppWalkState<'a> {
+    target_key: &'a Path,
+    last_file: Option<String>,
+    seen_classes: BTreeSet<String>,
+    seen_funcs: BTreeSet<String>,
+    classes: Vec<CppClass>,
+    functions: Vec<CppMethod>,
+}
+
+impl CppWalkState<'_> {
+    fn walk(&mut self, node: &Json, in_template: bool, cur_class: Option<usize>) {
+        if let Some(f) = loc_file(node) {
+            self.last_file = Some(f.to_owned());
+        }
+        let in_target = self
+            .last_file
+            .as_deref()
+            .is_some_and(|f| cpp_header_matches(f, self.target_key));
+        let kind = node.get("kind").and_then(Json::as_str).unwrap_or("");
+        if node.get("isImplicit").and_then(Json::as_bool).unwrap_or(false) {
+            return;
+        }
+
+        match kind {
+            "ClassTemplateDecl" | "FunctionTemplateDecl" => {
+                if let Some(inner) = node.get("inner").and_then(Json::as_array) {
+                    for child in inner {
+                        let ckind = child.get("kind").and_then(Json::as_str).unwrap_or("");
+                        self.walk(child, ckind != "ClassTemplateSpecializationDecl", cur_class);
+                    }
+                }
+                return;
+            }
+            "CXXRecordDecl" | "ClassTemplateSpecializationDecl" => {
+                let name = node.get("name").and_then(Json::as_str).unwrap_or("");
+                let has_def = node
+                    .get("completeDefinition")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false)
+                    || node.get("inner").is_some();
+                let mut next_class = None;
+                if in_target
+                    && !in_template
+                    && has_def
+                    && !name.is_empty()
+                    && !name.starts_with('_')
+                    && self.seen_classes.insert(name.to_owned())
+                {
+                    self.classes.push(CppClass {
+                        name: name.to_owned(),
+                        is_template_inst: kind == "ClassTemplateSpecializationDecl",
+                        methods: Vec::new(),
+                    });
+                    next_class = Some(self.classes.len() - 1);
+                }
+                if let Some(inner) = node.get("inner").and_then(Json::as_array) {
+                    for child in inner {
+                        self.walk(child, in_template, next_class);
+                    }
+                }
+                return;
+            }
+            "CXXMethodDecl" => {
+                if in_target && !in_template {
+                    if let Some(ci) = cur_class {
+                        let access = node.get("access").and_then(Json::as_str).unwrap_or("public");
+                        let name = node.get("name").and_then(Json::as_str).unwrap_or("");
+                        if access == "public"
+                            && !name.is_empty()
+                            && !name.starts_with('_')
+                            && !name.starts_with('~')
+                            && !name.starts_with("operator")
+                            && name != self.classes[ci].name
+                        {
+                            let qt = node
+                                .get("type")
+                                .and_then(|t| t.get("qualType"))
+                                .and_then(Json::as_str)
+                                .unwrap_or("");
+                            let (ret_type, params, is_const) = split_cpp_fn_sig(qt);
+                            self.classes[ci].methods.push(CppMethod {
+                                name: name.to_owned(),
+                                ret_type,
+                                params,
+                                is_noexcept: node_is_noexcept(node, qt),
+                                is_const,
+                            });
+                        }
+                    }
+                }
+                return;
+            }
+            "FunctionDecl" => {
+                if in_target && !in_template && cur_class.is_none() {
+                    let name = node.get("name").and_then(Json::as_str).unwrap_or("");
+                    if !name.is_empty()
+                        && !name.starts_with('_')
+                        && !name.starts_with("operator")
+                        && self.seen_funcs.insert(name.to_owned())
+                    {
+                        let qt = node
+                            .get("type")
+                            .and_then(|t| t.get("qualType"))
+                            .and_then(Json::as_str)
+                            .unwrap_or("");
+                        let (ret_type, params, is_const) = split_cpp_fn_sig(qt);
+                        self.functions.push(CppMethod {
+                            name: name.to_owned(),
+                            ret_type,
+                            params,
+                            is_noexcept: node_is_noexcept(node, qt),
+                            is_const,
+                        });
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        if let Some(inner) = node.get("inner").and_then(Json::as_array) {
+            for child in inner {
+                self.walk(child, in_template, cur_class);
+            }
+        }
+    }
+}
+
 /// Parses `clang++ -ast-dump=json` output strictly for classes, template instantiations,
 /// methods, functions, `noexcept`, and standard container view parameters.
 pub fn parse_cpp_ast_summary(
@@ -154,148 +301,19 @@ pub fn parse_cpp_ast_summary(
     package_name: &str,
     std_ver: &str,
 ) -> Result<CppBoundHeader, BindError> {
-    crate::bind::validate_json(ast_json).map_err(BindError::InvalidAstJson)?;
+    let root = parse_json(ast_json).map_err(BindError::InvalidAstJson)?;
     let target_key = fs::canonicalize(header_path).unwrap_or_else(|_| header_path.to_path_buf());
-    let mut classes: Vec<CppClass> = Vec::new();
-    let mut functions: Vec<CppMethod> = Vec::new();
-
-    let mut in_target = false;
-    let mut cur_class: Option<usize> = None;
-    let mut pending_kind: Option<String> = None;
-    let mut pending_name: Option<String> = None;
-    let mut pending_qual: Option<String> = None;
-    let mut pending_noexcept = false;
-    let mut pending_depth = 0usize;
-    let mut brace_depth = 0usize;
-    let mut class_depth = 0usize;
-
-    let flush_pending = |pending_kind: &mut Option<String>,
-                         pending_name: &mut Option<String>,
-                         pending_qual: &mut Option<String>,
-                         pending_noexcept: &mut bool,
-                         in_target: bool,
-                         cur_class: &mut Option<usize>,
-                         pending_depth: usize,
-                         class_depth: &mut usize,
-                         classes: &mut Vec<CppClass>,
-                         functions: &mut Vec<CppMethod>| {
-        let Some(kind) = pending_kind.take() else {
-            return;
-        };
-        let name = pending_name.take().unwrap_or_default();
-        let qt = pending_qual.take().unwrap_or_default();
-        let ne = *pending_noexcept;
-        *pending_noexcept = false;
-        if !in_target || name.is_empty() || name.starts_with('_') {
-            return;
-        }
-        match kind.as_str() {
-            "CXXRecordDecl" | "ClassTemplateSpecializationDecl" => {
-                classes.push(CppClass {
-                    name,
-                    is_template_inst: kind == "ClassTemplateSpecializationDecl",
-                    methods: Vec::new(),
-                });
-                *cur_class = Some(classes.len() - 1);
-                *class_depth = pending_depth;
-            }
-            "CXXMethodDecl" | "FunctionDecl" => {
-                let (ret_type, params, is_const) = split_cpp_fn_sig(&qt);
-                let method = CppMethod {
-                    name,
-                    ret_type,
-                    params,
-                    is_noexcept: ne,
-                    is_const,
-                };
-                if kind == "CXXMethodDecl" {
-                    if let Some(ci) = *cur_class {
-                        classes[ci].methods.push(method);
-                    }
-                } else {
-                    functions.push(method);
-                }
-            }
-            _ => {}
-        }
+    let mut state = CppWalkState {
+        target_key: &target_key,
+        last_file: None,
+        seen_classes: BTreeSet::new(),
+        seen_funcs: BTreeSet::new(),
+        classes: Vec::new(),
+        functions: Vec::new(),
     };
-
-    for raw_line in ast_json.lines() {
-        let line = raw_line.trim();
-        if let Some(k) = extract_str_field(line, "\"kind\":") {
-            if matches!(
-                k,
-                "CXXRecordDecl" | "ClassTemplateSpecializationDecl" | "CXXMethodDecl" | "FunctionDecl"
-            ) {
-                flush_pending(
-                    &mut pending_kind,
-                    &mut pending_name,
-                    &mut pending_qual,
-                    &mut pending_noexcept,
-                    in_target,
-                    &mut cur_class,
-                    pending_depth,
-                    &mut class_depth,
-                    &mut classes,
-                    &mut functions,
-                );
-                pending_kind = Some(k.to_owned());
-                pending_depth = brace_depth;
-            }
-        }
-        if let Some(f) = extract_str_field(line, "\"file\":") {
-            in_target = cpp_header_matches(f, &target_key);
-        }
-        if pending_kind.is_some() {
-            if pending_name.is_none() {
-                if let Some(n) = extract_str_field(line, "\"name\":") {
-                    pending_name = Some(n.to_owned());
-                }
-            }
-            if pending_qual.is_none() {
-                if let Some(q) = extract_str_field(line, "\"qualType\":") {
-                    pending_qual = Some(q.to_owned());
-                }
-            }
-            if line.contains("noexcept") {
-                pending_noexcept = true;
-            }
-        }
-        for ch in line.bytes() {
-            if ch == b'{' {
-                brace_depth += 1;
-            } else if ch == b'}' {
-                brace_depth = brace_depth.saturating_sub(1);
-                if cur_class.is_some() && brace_depth < class_depth {
-                    flush_pending(
-                        &mut pending_kind,
-                        &mut pending_name,
-                        &mut pending_qual,
-                        &mut pending_noexcept,
-                        in_target,
-                        &mut cur_class,
-                        pending_depth,
-                        &mut class_depth,
-                        &mut classes,
-                        &mut functions,
-                    );
-                    cur_class = None;
-                }
-            }
-        }
-    }
-    flush_pending(
-        &mut pending_kind,
-        &mut pending_name,
-        &mut pending_qual,
-        &mut pending_noexcept,
-        in_target,
-        &mut cur_class,
-        pending_depth,
-        &mut class_depth,
-        &mut classes,
-        &mut functions,
-    );
+    state.walk(&root, false, None);
+    let classes = state.classes;
+    let functions = state.functions;
 
     let header_file = header_path.to_string_lossy();
     let pkg = sanitize_cpp_ident(package_name);
@@ -311,21 +329,27 @@ pub fn parse_cpp_ast_summary(
         for m in &cls.methods {
             let mname = sanitize_cpp_ident(&m.name);
             let sym = format!("slime_{pkg}_{cname}_{mname}");
-            let is_scalar = is_c_scalar(&m.ret_type);
-            let c_args = build_shim_params(&m.params, Some("void *self"));
+            let self_param = if m.is_const { Some("const void *self") } else { Some("void *self") };
+            let self_cast = if m.is_const {
+                format!("static_cast<const {} *>(self)", cls.name)
+            } else {
+                format!("static_cast<{} *>(self)", cls.name)
+            };
+            let ret_scalar = cpp_scalar_pair(&m.ret_type).filter(|(c, _)| *c != "void");
+            let c_args = build_shim_params(&m.params, self_param);
             let call_args = build_shim_call_args(&m.params);
-            let call_expr = format!("static_cast<{} *>(self)->{}({call_args})", cls.name, m.name);
-            emit_shim_wrapper(&mut shim, &sym, &c_args, &m.ret_type, &call_expr, m.is_noexcept, is_scalar);
+            let call_expr = format!("{self_cast}->{}({call_args})", m.name);
+            emit_shim_wrapper(&mut shim, &sym, &c_args, &m.ret_type, &call_expr, m.is_noexcept, ret_scalar.map(|(c, _)| c));
         }
     }
     for f in &functions {
         let fname = sanitize_cpp_ident(&f.name);
         let sym = format!("slime_{pkg}_{fname}");
-        let is_scalar = is_c_scalar(&f.ret_type);
+        let ret_scalar = cpp_scalar_pair(&f.ret_type).filter(|(c, _)| *c != "void");
         let c_args = build_shim_params(&f.params, None);
         let call_args = build_shim_call_args(&f.params);
         let call_expr = format!("{}({call_args})", f.name);
-        emit_shim_wrapper(&mut shim, &sym, &c_args, &f.ret_type, &call_expr, f.is_noexcept, is_scalar);
+        emit_shim_wrapper(&mut shim, &sym, &c_args, &f.ret_type, &call_expr, f.is_noexcept, ret_scalar.map(|(c, _)| c));
     }
     shim.push_str("} // extern \"C\"\n");
 
@@ -333,7 +357,7 @@ pub fn parse_cpp_ast_summary(
     let _ = writeln!(slime, "// Generated Slime facade for C++ header `{header_file}`.");
     for cls in &classes {
         let safe_name = sanitize_cpp_ident(&cls.name);
-        let _ = writeln!(slime, "pub struct {safe_name}Handle {{}}");
+        let _ = writeln!(slime, "pub struct {safe_name}Handle {{ _opaque: u8 }}");
     }
     slime.push_str("\nextern \"c\" {\n");
     for cls in &classes {
@@ -342,15 +366,24 @@ pub fn parse_cpp_ast_summary(
         for m in &cls.methods {
             let mname = sanitize_cpp_ident(&m.name);
             let zc = m.params.iter().filter(|p| p.zero_copy_view).count();
+            let self_slime = if m.is_const {
+                format!("self_ptr: Ptr<{cname}Handle>")
+            } else {
+                format!("self_ptr: MutPtr<{cname}Handle>")
+            };
+            let ret_slime = cpp_scalar_pair(&m.ret_type).filter(|(c, _)| *c != "void").map(|(_, s)| s);
+            let params_slime = build_slime_params(&m.params, Some(&self_slime), ret_slime);
             let _ = writeln!(slime, "    // noexcept={}, zero_copy_views={zc}", m.is_noexcept);
-            let _ = writeln!(slime, "    pub fn slime_{pkg}_{cname}_{mname}(self_ptr: MutPtr<{cname}Handle>) -> i32");
+            let _ = writeln!(slime, "    pub fn slime_{pkg}_{cname}_{mname}({params_slime}) -> i32");
         }
     }
     for f in &functions {
         let fname = sanitize_cpp_ident(&f.name);
         let zc = f.params.iter().filter(|p| p.zero_copy_view).count();
+        let ret_slime = cpp_scalar_pair(&f.ret_type).filter(|(c, _)| *c != "void").map(|(_, s)| s);
+        let params_slime = build_slime_params(&f.params, None, ret_slime);
         let _ = writeln!(slime, "    // noexcept={}, zero_copy_views={zc}", f.is_noexcept);
-        let _ = writeln!(slime, "    pub fn slime_{pkg}_{fname}() -> i32");
+        let _ = writeln!(slime, "    pub fn slime_{pkg}_{fname}({params_slime}) -> i32");
     }
     slime.push_str("}\n");
 
@@ -379,13 +412,61 @@ pub fn parse_cpp_ast_summary(
     })
 }
 
-fn is_c_scalar(ty: &str) -> bool {
-    matches!(
-        ty.trim(),
-        "void" | "bool" | "char" | "short" | "int" | "long" | "float" | "double"
-            | "int8_t" | "uint8_t" | "int16_t" | "uint16_t" | "int32_t" | "uint32_t"
-            | "int64_t" | "uint64_t" | "size_t"
-    )
+fn cpp_scalar_pair(ty: &str) -> Option<(&'static str, &'static str)> {
+    let t = ty.trim();
+    let t = t.strip_prefix("const ").unwrap_or(t).trim();
+    let t = t.strip_suffix(" const").unwrap_or(t).trim();
+    let t = t.strip_prefix("std::").unwrap_or(t).trim();
+    Some(match t {
+        "void" => ("void", ""),
+        "bool" => ("bool", "bool"),
+        "char" | "int8_t" => ("int8_t", "i8"),
+        "unsigned char" | "uint8_t" => ("uint8_t", "u8"),
+        "short" | "int16_t" => ("int16_t", "i16"),
+        "unsigned short" | "uint16_t" => ("uint16_t", "u16"),
+        "int" | "int32_t" => ("int32_t", "i32"),
+        "unsigned int" | "uint32_t" => ("uint32_t", "u32"),
+        "long" => ("long", "isize"),
+        "unsigned long" => ("unsigned long", "usize"),
+        "long long" | "int64_t" => ("int64_t", "i64"),
+        "unsigned long long" | "uint64_t" => ("uint64_t", "u64"),
+        "size_t" => ("size_t", "usize"),
+        "float" => ("float", "f32"),
+        "double" => ("double", "f64"),
+        _ => return None,
+    })
+}
+
+enum CppParamLowering {
+    Scalar { c_ty: &'static str, slime_ty: &'static str },
+    StringView,
+    RefOrPtr { base_ty: String, is_ptr: bool, is_mut: bool },
+}
+
+fn classify_cpp_param(qual_type: &str) -> CppParamLowering {
+    let trimmed = qual_type.trim();
+    if let Some((c_ty, slime_ty)) = cpp_scalar_pair(trimmed) {
+        if c_ty != "void" {
+            return CppParamLowering::Scalar { c_ty, slime_ty };
+        }
+    }
+    if trimmed.contains("string_view") {
+        return CppParamLowering::StringView;
+    }
+    let is_ref = trimmed.ends_with('&') && !trimmed.ends_with("&&");
+    let is_ptr = trimmed.ends_with('*');
+    let inner = trimmed
+        .trim_end_matches('&')
+        .trim_end_matches('*')
+        .trim();
+    let is_const = inner.starts_with("const ") || inner.ends_with(" const");
+    let base = inner.strip_prefix("const ").unwrap_or(inner).trim();
+    let base = base.strip_suffix(" const").unwrap_or(base).trim();
+    CppParamLowering::RefOrPtr {
+        base_ty: base.to_owned(),
+        is_ptr,
+        is_mut: !is_const && (is_ref || is_ptr),
+    }
 }
 
 fn build_shim_params(params: &[CppParam], self_param: Option<&str>) -> String {
@@ -394,13 +475,57 @@ fn build_shim_params(params: &[CppParam], self_param: Option<&str>) -> String {
         parts.push(s.to_owned());
     }
     for p in params {
-        if is_c_scalar(&p.qual_type) {
-            parts.push(format!("{} {}", p.qual_type, p.name));
-        } else if p.qual_type.contains("string_view") {
-            parts.push(format!("const char *{}_ptr, size_t {}_len", p.name, p.name));
-        } else {
-            parts.push(format!("const void *{}", p.name));
+        match classify_cpp_param(&p.qual_type) {
+            CppParamLowering::Scalar { c_ty, .. } => {
+                parts.push(format!("{c_ty} {}", p.name));
+            }
+            CppParamLowering::StringView => {
+                parts.push(format!("const char *{}_ptr, size_t {}_len", p.name, p.name));
+            }
+            CppParamLowering::RefOrPtr { is_mut: true, .. } => {
+                parts.push(format!("void *{}", p.name));
+            }
+            CppParamLowering::RefOrPtr { is_mut: false, .. } => {
+                parts.push(format!("const void *{}", p.name));
+            }
         }
+    }
+    parts.join(", ")
+}
+
+fn build_slime_params(
+    params: &[CppParam],
+    self_param: Option<&str>,
+    ret_slime: Option<&'static str>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(s) = self_param {
+        parts.push(s.to_owned());
+    }
+    for p in params {
+        match classify_cpp_param(&p.qual_type) {
+            CppParamLowering::Scalar { slime_ty, .. } => {
+                parts.push(format!("{}: {slime_ty}", p.name));
+            }
+            CppParamLowering::StringView => {
+                parts.push(format!("{}_ptr: Ptr<u8>, {}_len: usize", p.name, p.name));
+            }
+            CppParamLowering::RefOrPtr { base_ty, is_mut: true, .. } => {
+                let s = cpp_scalar_pair(&base_ty)
+                    .filter(|(c, _)| *c != "void")
+                    .map_or("u8", |(_, st)| st);
+                parts.push(format!("{}: MutPtr<{s}>", p.name));
+            }
+            CppParamLowering::RefOrPtr { base_ty, is_mut: false, .. } => {
+                let s = cpp_scalar_pair(&base_ty)
+                    .filter(|(c, _)| *c != "void")
+                    .map_or("u8", |(_, st)| st);
+                parts.push(format!("{}: Ptr<{s}>", p.name));
+            }
+        }
+    }
+    if let Some(ret_ty) = ret_slime {
+        parts.push(format!("out_val: MutPtr<{ret_ty}>"));
     }
     parts.join(", ")
 }
@@ -408,15 +533,22 @@ fn build_shim_params(params: &[CppParam], self_param: Option<&str>) -> String {
 fn build_shim_call_args(params: &[CppParam]) -> String {
     params
         .iter()
-        .map(|p| {
-            if is_c_scalar(&p.qual_type) {
-                p.name.clone()
-            } else if p.qual_type.contains("string_view") {
+        .map(|p| match classify_cpp_param(&p.qual_type) {
+            CppParamLowering::Scalar { .. } => p.name.clone(),
+            CppParamLowering::StringView => {
                 format!("std::string_view({}_ptr, {}_len)", p.name, p.name)
-            } else {
-                let base = p.qual_type.trim_end_matches('&').trim();
-                let base = base.strip_prefix("const ").unwrap_or(base).trim();
-                format!("*static_cast<const {base} *>({})", p.name)
+            }
+            CppParamLowering::RefOrPtr { base_ty, is_ptr, is_mut } => {
+                let ptr_ty = if is_mut {
+                    format!("{base_ty} *")
+                } else {
+                    format!("const {base_ty} *")
+                };
+                if is_ptr {
+                    format!("static_cast<{ptr_ty}>({})", p.name)
+                } else {
+                    format!("*static_cast<{ptr_ty}>({})", p.name)
+                }
             }
         })
         .collect::<Vec<_>>()
@@ -430,15 +562,15 @@ fn emit_shim_wrapper(
     ret_ty: &str,
     call_expr: &str,
     is_noexcept: bool,
-    is_scalar: bool,
+    ret_c_scalar: Option<&'static str>,
 ) {
-    let ret_out = if is_scalar && ret_ty.trim() != "void" {
-        format!(", {ret_ty} *out_val")
-    } else {
-        String::new()
+    let sep = if c_args.is_empty() { "" } else { ", " };
+    let ret_out = match ret_c_scalar {
+        Some(c_ty) => format!("{sep}{c_ty} *out_val"),
+        None => String::new(),
     };
     let _ = writeln!(out, "int32_t {sym}({c_args}{ret_out}) noexcept {{");
-    let body = if is_scalar && ret_ty.trim() != "void" {
+    let body = if ret_c_scalar.is_some() {
         format!("if (!out_val) return SLIME_ABI_ERR_NULL_PTR; *out_val = {call_expr}; return SLIME_ABI_OK;")
     } else if ret_ty.trim() == "void" {
         format!("{call_expr}; return SLIME_ABI_OK;")
@@ -451,14 +583,6 @@ fn emit_shim_wrapper(
         let _ = writeln!(out, "    try {{ {body} }} catch (...) {{ return SLIME_ABI_ERR_PANIC; }}");
     }
     out.push_str("}\n");
-}
-
-fn extract_str_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let idx = line.find(key)?;
-    let rest = line[idx + key.len()..].trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(&rest[..end])
 }
 
 fn split_top_level_commas(s: &str) -> Vec<&str> {
@@ -490,12 +614,13 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
 }
 
 fn split_cpp_fn_sig(qt: &str) -> (String, Vec<CppParam>, bool) {
-    let is_const = qt.trim_end().ends_with("const");
     let Some(open) = qt.find('(') else {
-        return (qt.to_owned(), Vec::new(), is_const);
+        return (qt.to_owned(), Vec::new(), false);
     };
     let ret = qt[..open].trim().to_owned();
     let close = qt.rfind(')').unwrap_or(qt.len());
+    let tail = &qt[close + 1..];
+    let is_const = tail.split_whitespace().any(|t| t == "const");
     let arg_str = qt[open + 1..close].trim();
     let mut params = Vec::new();
     if !arg_str.is_empty() && arg_str != "void" {
