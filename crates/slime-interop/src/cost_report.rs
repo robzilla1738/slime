@@ -1474,6 +1474,16 @@ fn describe_slime_ty(module: &ExportModule, ty: &AbiType) -> String {
             .get(id.0)
             .map(|h| h.name.clone())
             .unwrap_or_else(|| format!("Handle#{}", id.0)),
+        AbiType::Callback { params, ret, .. } => {
+            let ps: Vec<String> = params.iter().map(|p| describe_slime_ty(module, p)).collect();
+            format!("fn({}) -> {}", ps.join(", "), describe_slime_ty(module, ret))
+        }
+        AbiType::AsyncCompletion { result } => {
+            format!("AsyncCompletion<{}>", describe_slime_ty(module, result))
+        }
+        AbiType::CallerBuffer => "CallerBuffer".to_string(),
+        AbiType::OwnedBuffer => "OwnedBuffer".to_string(),
+        AbiType::AbiError => "AbiError".to_string(),
     }
 }
 
