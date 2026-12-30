@@ -128,9 +128,15 @@ pub(super) fn abi_param_ty(module: &Module, mode: ParamMode, mut inner: Type) ->
     }
 }
 
-/// Registers or returns the `LocalId` in `bc`'s current scope if its type carries `T10` ownership.
+/// Registers `local` in `bc`'s current scope if its type carries `T10` or user `Drop` ownership.
 pub(super) fn track_owned_local(module: &Module, bc: &mut BodyCtx, local: LocalId) {
     let ty = &bc.func.locals[local.index()].ty;
+    if slime_mir::cleanup::type_has_user_drop(module, &module.user_drops, ty) {
+        if let Some((_, drops)) = bc.scope_drop_locals.last_mut() {
+            drops.push(local);
+        }
+        return;
+    }
     if !t10_owned_contains(module, ty) {
         return;
     }

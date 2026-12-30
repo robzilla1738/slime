@@ -175,13 +175,7 @@ impl MirLowerCtx<'_> {
             if !slime_syntax::cleanup::is_drop_trait_name(&tr.name) {
                 return None;
             }
-            let target_did = match &imp.target.kind {
-                HirTypeKind::Named {
-                    res: Resolution::Def(t),
-                    ..
-                } => *t,
-                _ => return None,
-            };
+            let target_did = Self::drop_impl_target_def(self.hir, imp)?;
             if target_did != did {
                 return None;
             }

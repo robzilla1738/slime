@@ -39,6 +39,57 @@ pub(crate) fn module_has_drop_impls(hir: &HirModule) -> bool {
         .any(|imp| imp.trait_id.is_some_and(|tid| is_drop_trait(hir, tid)))
 }
 
+/// Checks that `imp.target` is either a non-generic nominal type (`Foo`) or a uniformly
+/// generic nominal type whose type arguments are distinct type parameters (`Wrap<T>`).
+/// Returns `Ok(target_def)` or `Err(reason)`.
+pub(crate) fn check_drop_target_args(
+    hir: &HirModule,
+    imp: &slime_hir::HirImpl,
+) -> Result<DefId, (Span, String)> {
+    let (did, args) = match &imp.target.kind {
+        HirTypeKind::Named {
+            res: Resolution::Def(did),
+            args,
+            ..
+        } => (*did, args),
+        _ => {
+            return Err((
+                imp.target.span,
+                "`impl Drop` requires a nominal struct or enum target type".to_string(),
+            ));
+        }
+    };
+    let expected_generics = hir
+        .structs
+        .get(&did)
+        .map(|s| s.generics.len())
+        .or_else(|| hir.enums.get(&did).map(|e| e.generics.len()))
+        .unwrap_or(0);
+    if args.len() != expected_generics {
+        return Err((
+            imp.target.span,
+            "`impl Drop` must supply one distinct type parameter for each generic parameter of the target type".to_string(),
+        ));
+    }
+    let mut seen_params = HashSet::new();
+    for a in args {
+        match &a.kind {
+            HirTypeKind::Named {
+                res: Resolution::TypeParam(idx, _),
+                args: inner_args,
+                ..
+            } if inner_args.is_empty() && seen_params.insert(*idx) => {}
+            _ => {
+                return Err((
+                    a.span,
+                    "specialized `impl Drop` with concrete or repeated type arguments is not supported".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(did)
+}
+
 impl CleanupIndex {
     /// Collects all `impl Drop for T` declarations in `hir`. Empty when unused.
     pub(crate) fn collect(hir: &HirModule) -> Self {
@@ -51,14 +102,9 @@ impl CleanupIndex {
             if !is_drop_trait(hir, tid) {
                 continue;
             }
-            let target_def = match &imp.target.kind {
-                HirTypeKind::Named {
-                    res: Resolution::Def(did),
-                    ..
-                } => Some(*did),
-                _ => None,
+            let Ok(target_def) = check_drop_target_args(hir, imp) else {
+                continue;
             };
-            let Some(target_def) = target_def else { continue };
             for &mid in &imp.methods {
                 let Some(mfn) = hir.fns.get(&mid) else { continue };
                 if mfn.name == "drop" {
@@ -95,20 +141,16 @@ pub(crate) fn validate_drop_impls(hir: &HirModule, diags: &mut slime_diagnostics
         if !is_drop_trait(hir, tid) {
             continue;
         }
-        let target_def = match &imp.target.kind {
-            HirTypeKind::Named {
-                res: Resolution::Def(did),
-                ..
-            } => Some(*did),
-            _ => None,
-        };
-        let Some(target_def) = target_def else {
-            diags.push(
-                Diagnostic::error("`impl Drop` requires a nominal struct or enum target type")
-                    .with_code("E0320")
-                    .with_primary(imp.target.span, "expected a struct or enum type"),
-            );
-            continue;
+        let target_def = match check_drop_target_args(hir, imp) {
+            Ok(did) => did,
+            Err((err_span, msg)) => {
+                diags.push(
+                    Diagnostic::error(msg)
+                        .with_code("E0320")
+                        .with_primary(err_span, "invalid `impl Drop` target"),
+                );
+                continue;
+            }
         };
         let target_name = hir
             .def(target_def)
@@ -336,6 +378,43 @@ fn reject_try_expr(expr: &HirExpr, diags: &mut slime_diagnostics::DiagnosticBag)
         HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
             for e in es {
                 reject_try_expr(e, diags);
+            }
+        }
+        HirExprKind::ArrayRepeat { value, count, .. } => {
+            reject_try_expr(value, diags);
+            reject_try_expr(count, diags);
+        }
+        HirExprKind::FormatString { parts } => {
+            for p in parts {
+                if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
+                    reject_try_expr(inner, diags);
+                }
+            }
+        }
+        HirExprKind::ComptimeFor { body, .. } => reject_try_in_drop(body, diags),
+        HirExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                reject_try_expr(s, diags);
+            }
+            if let Some(e) = end {
+                reject_try_expr(e, diags);
+            }
+        }
+        HirExprKind::MapLit(pairs) => {
+            for (k, v) in pairs {
+                reject_try_expr(k, diags);
+                reject_try_expr(v, diags);
+            }
+        }
+        HirExprKind::EnumShorthand { args: Some(args), .. } => {
+            for a in args {
+                reject_try_expr(&a.value, diags);
+            }
+        }
+        HirExprKind::Assert { cond, message } => {
+            reject_try_expr(cond, diags);
+            if let Some(m) = message {
+                reject_try_expr(m, diags);
             }
         }
         HirExprKind::StructLit { fields, rest, .. } => {
@@ -601,6 +680,112 @@ fn walk_block(
     }
 }
 
+pub(super) fn check_cleanup_partial_moves(
+    checker: &Checker<'_>,
+    expr: &HirExpr,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if checker.move_access_exprs.contains(&expr.id) {
+        if let HirExprKind::Field { base, field, .. } = &expr.kind {
+            let mut root = base.as_ref();
+            while let HirExprKind::Field { base: next, .. } = &root.kind {
+                root = next.as_ref();
+            }
+            if let HirExprKind::Path { res: Resolution::Local(lid), .. } = &root.kind {
+                let is_linear = checker
+                    .local_types
+                    .get(lid)
+                    .is_some_and(|t| t.is_linear(checker.hir));
+                if !is_linear {
+                    diags.push(
+                        Diagnostic::error(format!(
+                            "cannot partially move field `{field}` inside `defer`/`errdefer`"
+                        ))
+                        .with_code("E0407")
+                        .with_primary(expr.span, "partial move inside cleanup block may double-move on the enclosing path"),
+                    );
+                }
+            }
+        }
+    }
+    match &expr.kind {
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => {
+            for st in &b.stmts {
+                match &st.kind {
+                    HirStmtKind::Let { init, else_branch, .. } => {
+                        check_cleanup_partial_moves(checker, init, diags);
+                        if let Some(eb) = else_branch {
+                            for s2 in &eb.stmts {
+                                if let HirStmtKind::Expr { expr: e2, .. } = &s2.kind {
+                                    check_cleanup_partial_moves(checker, e2, diags);
+                                }
+                            }
+                            if let Some(t) = &eb.tail {
+                                check_cleanup_partial_moves(checker, t, diags);
+                            }
+                        }
+                    }
+                    HirStmtKind::Assign { target, value, .. } => {
+                        check_cleanup_partial_moves(checker, target, diags);
+                        check_cleanup_partial_moves(checker, value, diags);
+                    }
+                    HirStmtKind::Expr { expr: e2, .. } => {
+                        check_cleanup_partial_moves(checker, e2, diags);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(t) = &b.tail {
+                check_cleanup_partial_moves(checker, t, diags);
+            }
+        }
+        HirExprKind::Call { callee, args, .. } => {
+            check_cleanup_partial_moves(checker, callee, diags);
+            for a in args {
+                check_cleanup_partial_moves(checker, &a.value, diags);
+            }
+        }
+        HirExprKind::MethodCall { base, args, .. } => {
+            check_cleanup_partial_moves(checker, base, diags);
+            for a in args {
+                check_cleanup_partial_moves(checker, &a.value, diags);
+            }
+        }
+        HirExprKind::If { cond, then_branch, else_branch } => {
+            check_cleanup_partial_moves(checker, cond, diags);
+            for s2 in &then_branch.stmts {
+                if let HirStmtKind::Expr { expr: e2, .. } = &s2.kind {
+                    check_cleanup_partial_moves(checker, e2, diags);
+                }
+            }
+            if let Some(t) = &then_branch.tail {
+                check_cleanup_partial_moves(checker, t, diags);
+            }
+            if let Some(eb) = else_branch {
+                check_cleanup_partial_moves(checker, eb, diags);
+            }
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            check_cleanup_partial_moves(checker, scrutinee, diags);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    check_cleanup_partial_moves(checker, g, diags);
+                }
+                check_cleanup_partial_moves(checker, &a.body, diags);
+            }
+        }
+        HirExprKind::Unary { expr: e, .. }
+        | HirExprKind::Field { base: e, .. }
+        | HirExprKind::Index { base: e, .. } => check_cleanup_partial_moves(checker, e, diags),
+        HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+            for e in es {
+                check_cleanup_partial_moves(checker, e, diags);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn check_pattern_move_out(
     checker: &Checker<'_>,
     cleanup: &CleanupIndex,
@@ -608,9 +793,31 @@ fn check_pattern_move_out(
     init: &HirExpr,
     diags: &mut Vec<Diagnostic>,
 ) {
-    // Destructuring a `Drop` struct by binding non-Copy fields moves out of a `Drop` type.
-    if matches!(&pat.kind, HirPatternKind::Struct { .. } | HirPatternKind::TupleStruct { .. }) {
-        if let Some(ity) = checker.expr_types.get(&init.id) {
+    let ty = checker.expr_types.get(&init.id).cloned();
+    check_pattern_move_out_ty(checker, cleanup, pat, ty.as_ref(), diags);
+}
+
+fn check_pattern_move_out_ty(
+    checker: &Checker<'_>,
+    cleanup: &CleanupIndex,
+    pat: &HirPattern,
+    parent_ty: Option<&Ty>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let resolved_parent = parent_ty.map(|t| checker.tctx.zonk(t, true));
+    let resolved_ref = resolved_parent.as_ref();
+    let is_destruct = matches!(
+        &pat.kind,
+        HirPatternKind::Struct { .. }
+            | HirPatternKind::TupleStruct { .. }
+            | HirPatternKind::EnumShorthand {
+                payload: slime_hir::HirEnumPatPayload::Tuple(_)
+                    | slime_hir::HirEnumPatPayload::Struct { .. },
+                ..
+            }
+    );
+    if is_destruct {
+        if let Some(ity) = resolved_ref {
             if let Some((td, _)) = direct_drop_target(checker, cleanup, ity) {
                 let name = checker.hir.def(td).map(|d| d.name.as_str()).unwrap_or("type");
                 diags.push(
@@ -621,8 +828,148 @@ fn check_pattern_move_out(
                     .with_primary(pat.span, format!("`{name}` implements `Drop`"))
                     .with_help("keep the value intact or provide a consuming helper that reads `Copy` fields"),
                 );
+                return;
             }
         }
+    }
+    let child_ty_for_variant = |variant_name: Option<&str>, res: Option<&Resolution>| -> Vec<Ty> {
+        let Some(Ty::Named(did, args)) = resolved_ref else {
+            if let Some(Ty::Option(inner)) = resolved_ref {
+                if variant_name == Some("Some") {
+                    return vec![(**inner).clone()];
+                }
+            }
+            if let Some(Ty::Result(ok_t, err_t)) = resolved_ref {
+                if variant_name == Some("Ok") {
+                    return vec![(**ok_t).clone()];
+                }
+                if variant_name == Some("Err") {
+                    return vec![(**err_t).clone()];
+                }
+            }
+            return Vec::new();
+        };
+        if let Some(s) = checker.hir.structs.get(did) {
+            return s
+                .fields
+                .iter()
+                .map(|f| subst_ty(&resolve_hir_type(checker.hir, &f.ty), args))
+                .collect();
+        }
+        if let Some(e) = checker.hir.enums.get(did) {
+            let vopt = match res {
+                Some(Resolution::Variant(_, vi)) => e.variants.get(*vi as usize),
+                _ => variant_name.and_then(|vn| e.variants.iter().find(|v| v.name == vn)),
+            };
+            if let Some(v) = vopt {
+                return match &v.kind {
+                    HirVariantKind::Unit => Vec::new(),
+                    HirVariantKind::Tuple(ts) => ts
+                        .iter()
+                        .map(|t| subst_ty(&resolve_hir_type(checker.hir, t), args))
+                        .collect(),
+                    HirVariantKind::Struct(fs) => fs
+                        .iter()
+                        .map(|f| subst_ty(&resolve_hir_type(checker.hir, &f.ty), args))
+                        .collect(),
+                };
+            }
+        }
+        Vec::new()
+    };
+    let field_ty_by_name = |variant_name: Option<&str>, res: Option<&Resolution>, fname: &str| -> Option<Ty> {
+        let Some(Ty::Named(did, args)) = resolved_ref else {
+            return None;
+        };
+        if let Some(s) = checker.hir.structs.get(did) {
+            return s
+                .fields
+                .iter()
+                .find(|f| f.name == fname)
+                .map(|f| subst_ty(&resolve_hir_type(checker.hir, &f.ty), args));
+        }
+        if let Some(e) = checker.hir.enums.get(did) {
+            let vopt = match res {
+                Some(Resolution::Variant(_, vi)) => e.variants.get(*vi as usize),
+                _ => variant_name.and_then(|vn| e.variants.iter().find(|v| v.name == vn)),
+            };
+            if let Some(HirVariantKind::Struct(fs)) = vopt.map(|v| &v.kind) {
+                return fs
+                    .iter()
+                    .find(|f| f.name == fname)
+                    .map(|f| subst_ty(&resolve_hir_type(checker.hir, &f.ty), args));
+            }
+        }
+        None
+    };
+    match &pat.kind {
+        HirPatternKind::Binding {
+            subpattern: Some(sub),
+            ..
+        } => check_pattern_move_out_ty(checker, cleanup, sub, resolved_ref, diags),
+        HirPatternKind::Tuple(pats) => {
+            let elems = match resolved_ref {
+                Some(Ty::Tuple(ts)) => Some(ts),
+                _ => None,
+            };
+            for (i, p) in pats.iter().enumerate() {
+                check_pattern_move_out_ty(
+                    checker,
+                    cleanup,
+                    p,
+                    elems.and_then(|ts| ts.get(i)),
+                    diags,
+                );
+            }
+        }
+        HirPatternKind::Slice(pats) => {
+            let elem = match resolved_ref {
+                Some(Ty::Array(e, _) | Ty::Slice(e)) => Some(e.as_ref()),
+                _ => None,
+            };
+            for p in pats {
+                check_pattern_move_out_ty(checker, cleanup, p, elem, diags);
+            }
+        }
+        HirPatternKind::Or(pats) => {
+            for p in pats {
+                check_pattern_move_out_ty(checker, cleanup, p, resolved_ref, diags);
+            }
+        }
+        HirPatternKind::TupleStruct { res, segments, fields } => {
+            let vname = segments.last().map(String::as_str);
+            let child_tys = child_ty_for_variant(vname, Some(res));
+            for (i, p) in fields.iter().enumerate() {
+                check_pattern_move_out_ty(checker, cleanup, p, child_tys.get(i), diags);
+            }
+        }
+        HirPatternKind::Struct { res, segments, fields, .. } => {
+            let vname = segments.last().map(String::as_str);
+            for f in fields {
+                if let Some(sub) = &f.pattern {
+                    let fty = field_ty_by_name(vname, Some(res), &f.name);
+                    check_pattern_move_out_ty(checker, cleanup, sub, fty.as_ref(), diags);
+                }
+            }
+        }
+        HirPatternKind::EnumShorthand { name, payload } => match payload {
+            slime_hir::HirEnumPatPayload::Unit => {}
+            slime_hir::HirEnumPatPayload::Tuple(fields) => {
+                let child_tys = child_ty_for_variant(Some(name.as_str()), None);
+                for (i, p) in fields.iter().enumerate() {
+                    check_pattern_move_out_ty(checker, cleanup, p, child_tys.get(i), diags);
+                }
+            }
+            slime_hir::HirEnumPatPayload::Struct { fields, .. } => {
+                for f in fields {
+                    if let Some(sub) = &f.pattern {
+                        let fty = field_ty_by_name(Some(name.as_str()), None, &f.name);
+                        check_pattern_move_out_ty(checker, cleanup, sub, fty.as_ref(), diags);
+                    }
+                }
+            }
+        },
+        _ => {}
     }
 }
 
@@ -1008,6 +1355,45 @@ fn scan_hir_expr_drops(
         HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
             for e in es {
                 scan_hir_expr_drops(hir, cleanup, e, provided, seen, out);
+            }
+        }
+        HirExprKind::ArrayRepeat { value, count, .. } => {
+            scan_hir_expr_drops(hir, cleanup, value, provided, seen, out);
+            scan_hir_expr_drops(hir, cleanup, count, provided, seen, out);
+        }
+        HirExprKind::FormatString { parts } => {
+            for p in parts {
+                if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
+                    scan_hir_expr_drops(hir, cleanup, inner, provided, seen, out);
+                }
+            }
+        }
+        HirExprKind::ComptimeFor { body, .. } => {
+            scan_hir_block_drops(hir, cleanup, body, provided, seen, out);
+        }
+        HirExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                scan_hir_expr_drops(hir, cleanup, s, provided, seen, out);
+            }
+            if let Some(e) = end {
+                scan_hir_expr_drops(hir, cleanup, e, provided, seen, out);
+            }
+        }
+        HirExprKind::MapLit(pairs) => {
+            for (k, v) in pairs {
+                scan_hir_expr_drops(hir, cleanup, k, provided, seen, out);
+                scan_hir_expr_drops(hir, cleanup, v, provided, seen, out);
+            }
+        }
+        HirExprKind::EnumShorthand { args: Some(args), .. } => {
+            for a in args {
+                scan_hir_expr_drops(hir, cleanup, &a.value, provided, seen, out);
+            }
+        }
+        HirExprKind::Assert { cond, message } => {
+            scan_hir_expr_drops(hir, cleanup, cond, provided, seen, out);
+            if let Some(m) = message {
+                scan_hir_expr_drops(hir, cleanup, m, provided, seen, out);
             }
         }
         _ => {}

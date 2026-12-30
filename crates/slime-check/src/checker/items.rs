@@ -912,6 +912,9 @@ impl Checker<'_> {
                 self.defer_scopes.push(self.loops.len());
                 let _ = self.check_expr(body, None);
                 let _ = self.defer_scopes.pop();
+                let mut partial_diags = Vec::new();
+                super::cleanup::check_cleanup_partial_moves(self, body, &mut partial_diags);
+                self.diagnostics.extend(partial_diags);
                 // Cleanup moves of `@linear` handles run at exit and are verified
                 // path-sensitively by `linear.rs`; non-linear moves stay marked moved
                 // in both `defer` and `errdefer` to prevent double-move (L05 #332).

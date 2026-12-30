@@ -6,9 +6,11 @@
 use crate::ast::{FnItem, ImplItem, ParamMode, TypeExpr, TypeKind};
 
 /// Returns `true` if a trait path refers to the `Drop` cleanup trait
-/// (including package- or module-mangled names like `__pkg_foo__Drop`).
+/// (including package- or module-mangled names like `__pkg_foo__Drop` or `__module_foo__Drop`).
 pub fn is_drop_trait_name(name: &str) -> bool {
-    name == "Drop" || name.ends_with("__Drop")
+    name == "Drop"
+        || ((name.starts_with("__pkg_") || name.starts_with("__module_"))
+            && name.ends_with("__Drop"))
 }
 
 /// Returns `true` if an `impl` item header targets the `Drop` trait.

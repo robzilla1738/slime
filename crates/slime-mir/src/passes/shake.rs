@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::ir::{
-    AggregateKind, BasicBlock, ExternFnDef, GlobalDef, Module, Operand, Rvalue, Statement,
+    AggregateKind, BasicBlock, ExternFnDef, GlobalDef, Module, Operand, Place, Rvalue, Statement,
     Terminator, VtableDef,
 };
 use crate::types::{
@@ -98,6 +98,15 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
             for (&eid, &df) in &module.user_drops.enum_drops {
                 if live_enums.contains(&eid) && df.index() < module.functions.len() && live_funcs.insert(df) {
                     drop_roots.push(df);
+                }
+            }
+            for (&(owner, _, _), entries) in &module.user_drops.stmt_trap_cleanup {
+                if live_funcs.contains(&owner) {
+                    for &(_, df) in entries {
+                        if df.index() < module.functions.len() && live_funcs.insert(df) {
+                            drop_roots.push(df);
+                        }
+                    }
                 }
             }
             for df in drop_roots {
@@ -756,6 +765,19 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
     for (&eid, &df) in &module.user_drops.enum_drops {
         if let (Some(&new_e), Some(&new_f)) = (enum_map.get(&eid), func_map.get(&df)) {
             out.user_drops.enum_drops.insert(new_e, new_f);
+        }
+    }
+    for (&(owner, bb, si), entries) in &module.user_drops.stmt_trap_cleanup {
+        if let Some(&new_owner) = func_map.get(&owner) {
+            let mapped: Vec<(Place, FuncId)> = entries
+                .iter()
+                .filter_map(|(p, df)| func_map.get(df).map(|&nf| (p.clone(), nf)))
+                .collect();
+            if !mapped.is_empty() {
+                out.user_drops
+                    .stmt_trap_cleanup
+                    .insert((new_owner, bb, si), mapped);
+            }
         }
     }
     out.world_type = module.world_type.and_then(|w| struct_map.get(&w).copied());

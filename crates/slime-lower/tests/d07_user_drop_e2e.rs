@@ -36,7 +36,7 @@ fn run_jit_stdout(name: &str, src: &str) -> String {
     let mut module = compile_to_mir_for_target(name, src, BuildProfile::Dev, PointerWidth::W64)
         .unwrap_or_else(|d| panic!("jit compile failed:\n{d:#?}"));
     verify_all(&mut module).unwrap_or_else(|d| panic!("jit verify failed:\n{d:#?}"));
-    let mut jit = LiveSession::new(module.clone(), JitOptions::default()).expect("jit session");
+    let mut jit = LiveSession::new(module.clone(), JitOptions::default().with_verify(true)).expect("jit session");
     let _ = jit.call_by_name("main", vec![]).unwrap_or_else(|e| {
         eprintln!("JIT STDOUT SO FAR: {:?}", jit.take_stdout());
         panic!("jit main ({name}): {e:?}");
@@ -720,4 +720,272 @@ pub fn main() uses { Console } {
         cjlines.iter().filter(|&&l| l == "2").count() <= 1,
         "JIT sibling task 2 must not double-drop Guard(2), got {cjout:?}"
     );
+}
+
+#[test]
+fn d07_round2_table_and_columns_with_string_and_drop() {
+    let src = r#"
+trait Drop {
+    fn drop(mut self)
+}
+struct Row { id: i32, label: String }
+impl Drop for Row {
+    fn drop(mut self) uses { Console } { println(self.id) }
+}
+struct Inner { id: i32, tag: String }
+impl Drop for Inner {
+    fn drop(mut self) uses { Console } { println(self.id) }
+}
+struct OuterRow { id: i32, inner: Inner, name: String }
+impl Drop for OuterRow {
+    fn drop(mut self) uses { Console } { println(self.id) }
+}
+pub fn main() uses { Console } {
+    {
+        let mut tbl: table<Row> = table.new()
+        let _h1 = tbl.insert(Row { id: 1, label: String.from("a") })
+        let _h2 = tbl.insert(Row { id: 2, label: String.from("b") })
+    }
+    println(90)
+    {
+        let mut cols: columns<Row> = columns.new()
+        cols.push(Row { id: 3, label: String.from("c") })
+        cols.push(Row { id: 4, label: String.from("d") })
+    }
+    println(91)
+    {
+        let mut nested: table<OuterRow> = table.new()
+        let _h = nested.insert(OuterRow {
+            id: 50,
+            inner: Inner { id: 5, tag: String.from("x") },
+            name: String.from("y"),
+        })
+    }
+}
+"#;
+    assert_all_backends("d07_r2_tbl_col_str", src, "1\n2\n90\n3\n4\n91\n50\n5\n");
+}
+
+#[test]
+fn d07_round2_map_insert_overwrite_and_clear() {
+    let src = r#"
+trait Drop {
+    fn drop(mut self)
+}
+struct Row { id: i32, label: String }
+impl Drop for Row {
+    fn drop(mut self) uses { Console } { println(self.id) }
+}
+pub fn main() uses { Console } {
+    {
+        let mut m: Map<i32, Row> = Map.new()
+        m.insert(1, Row { id: 3, label: String.from("old") })
+        m.insert(1, Row { id: 4, label: String.from("new") })
+        m.insert(2, Row { id: 5, label: String.from("two") })
+        m.clear()
+        println(90)
+    }
+    {
+        let mut ms: Map<String, Row> = Map.new()
+        ms.insert(String.from("k1"), Row { id: 13, label: String.from("old") })
+        ms.insert(String.from("k1"), Row { id: 14, label: String.from("new") })
+        ms.insert(String.from("k2"), Row { id: 15, label: String.from("two") })
+        ms.clear()
+        println(91)
+    }
+}
+"#;
+    assert_all_backends("d07_r2_map_ow", src, "3\n5\n4\n90\n13\n15\n14\n91\n");
+}
+
+#[test]
+fn d07_round2_lexical_block_scope_drops() {
+    let src = r#"
+trait Drop {
+    fn drop(mut self)
+}
+struct Tok { id: i32 }
+impl Drop for Tok {
+    fn drop(mut self) uses { Console } { println(self.id) }
+}
+fn ret_tok() -> Tok uses { Console } {
+    let g = Tok { id: 11 }
+    g
+}
+fn sink(take t: Tok) uses { Console } {
+    println(t.id * 10)
+}
+struct Pair { a: Tok, b: Tok }
+pub fn main() uses { Console } {
+    {
+        let _x = Tok { id: 1 }
+        {
+            let _x2 = Tok { id: 2 }
+        }
+        println(8)
+    }
+    println(90)
+    {
+        let _ = Tok { id: 3 }
+        println(7)
+    }
+    println(91)
+    {
+        let mut tbl: table<Tok> = table.new()
+        let _h = tbl.insert(Tok { id: 41 })
+        let mut cols: columns<Tok> = columns.new()
+        cols.push(Tok { id: 42 })
+        let mut v: Vec<Tok> = Vec.new()
+        v.push(Tok { id: 43 })
+    }
+    println(98)
+    let _kept = {
+        let g = Tok { id: 9 }
+        g
+    }
+    println(92)
+    let _from_fn = ret_tok()
+    println(93)
+    {
+        let p = Pair { a: Tok { id: 4 }, b: Tok { id: 5 } }
+        sink(p.a)
+        println(6)
+    }
+    println(94)
+    let mut i = 0
+    while i < 2 {
+        {
+            let _l = Tok { id: 20 + i }
+            i = i + 1
+            if i == 1 { continue }
+            break
+        }
+    }
+    println(95)
+    let m: Option<Tok> = Some(Tok { id: 30 })
+    match m {
+        Some(_v) => { println(31) }
+        None => {}
+    }
+    println(96)
+    let m2: Option<Tok> = Some(Tok { id: 32 })
+    let _r = match m2 {
+        Some(v) => v,
+        None => Tok { id: 33 },
+    }
+    println(97)
+}
+"#;
+    let expected = concat!(
+        "2\n8\n1\n90\n",
+        "7\n3\n91\n",
+        "43\n42\n41\n98\n",
+        "92\n93\n",
+        "40\n4\n6\n5\n94\n",
+        "20\n21\n95\n",
+        "31\n30\n96\n",
+        "97\n",
+        "32\n11\n9\n",
+    );
+    assert_all_backends("d07_r2_scopes", src, expected);
+}
+
+#[test]
+fn d07_round2_non_assert_traps_partial_assert_and_callee_string_drop() {
+    // Defect #4: div_zero and out-of-bounds traps run live Drop locals in trapping frame on VM.
+    let src_div = r#"
+trait Drop { fn drop(mut self) }
+struct Tok { id: i32 }
+impl Drop for Tok {
+    fn drop(mut self) uses { Console } { println(self.id) }
+}
+fn boom(z: i32) -> i32 uses { Console } {
+    let _t = Tok { id: 5 }
+    10i32 / z
+}
+pub fn main() uses { Console } {
+    let _outer = Tok { id: 4 }
+    let _ = boom(0i32)
+}
+"#;
+    let mut div_mod = compile_to_mir_for_target("d07_r2_div", src_div, BuildProfile::Dev, PointerWidth::W64)
+        .expect("compile div");
+    verify_mir(&mut div_mod).expect("verify div");
+    let mut div_vm = Vm::new(&div_mod);
+    assert!(div_vm.call_by_name("main", vec![]).is_err(), "expected div-zero trap");
+    assert_eq!(div_vm.take_stdout(), "5\n4\n", "VM div_zero must drop trapping frame + caller LIFO");
+
+    let src_oob = r#"
+trait Drop { fn drop(mut self) }
+struct Tok { id: i32 }
+impl Drop for Tok {
+    fn drop(mut self) uses { Console } { println(self.id) }
+}
+fn boom(idx: usize) -> i32 uses { Console } {
+    let _t = Tok { id: 7 }
+    let a = [1i32, 2i32, 3i32]
+    a[idx]
+}
+pub fn main() uses { Console } {
+    let _outer = Tok { id: 6 }
+    let _ = boom(9usize)
+}
+"#;
+    let mut oob_mod = compile_to_mir_for_target("d07_r2_oob", src_oob, BuildProfile::Dev, PointerWidth::W64)
+        .expect("compile oob");
+    verify_mir(&mut oob_mod).expect("verify oob");
+    let mut oob_vm = Vm::new(&oob_mod);
+    assert!(oob_vm.call_by_name("main", vec![]).is_err(), "expected bounds trap");
+    assert_eq!(oob_vm.take_stdout(), "7\n6\n", "VM bounds trap must drop trapping frame + caller LIFO");
+
+    // Defect #5: partial move before `assert` drops surviving projected field `o.b`.
+    let src_partial = r#"
+trait Drop { fn drop(mut self) }
+struct Tok { id: i32 }
+impl Drop for Tok {
+    fn drop(mut self) uses { Console } { println(self.id) }
+}
+struct Pair { a: Tok, b: Tok }
+fn sink(take t: Tok) uses { Console } { println(t.id * 10) }
+pub fn main() uses { Console } {
+    let p = Pair { a: Tok { id: 1 }, b: Tok { id: 2 } }
+    sink(p.a)
+    assert false
+}
+"#;
+    let mut part_mod = compile_to_mir_for_target("d07_r2_part", src_partial, BuildProfile::Dev, PointerWidth::W64)
+        .expect("compile partial assert");
+    verify_mir(&mut part_mod).expect("verify partial assert");
+    let mut pvm = Vm::new(&part_mod);
+    assert!(pvm.call_by_name("main", vec![]).is_err(), "expected assert trap");
+    assert_eq!(pvm.take_stdout(), "10\n1\n2\n", "VM partial assert must drop surviving p.b");
+    let mut pjit = LiveSession::new(part_mod, JitOptions::default().with_verify(true)).expect("partial jit");
+    assert!(pjit.call_by_name("main", vec![]).is_err(), "expected jit assert trap");
+    assert_eq!(pjit.take_stdout(), "10\n1\n2\n", "JIT partial assert must drop surviving p.b");
+
+    // Double-check: Holder owning String live across a trapping callee must drop exactly once on VM & JIT.
+    let src_callee_str = r#"
+trait Drop { fn drop(mut self) }
+struct Holder { id: i32, s: String }
+impl Drop for Holder {
+    fn drop(mut self) uses { Console } { println(self.id) }
+}
+fn boom() uses { Console } {
+    let _h2 = Holder { id: 2, s: String.from("inner") }
+    assert false
+}
+pub fn main() uses { Console } {
+    let _h1 = Holder { id: 1, s: String.from("outer") }
+    boom()
+}
+"#;
+    let mut cs_mod = compile_to_mir_for_target("d07_r2_callee_str", src_callee_str, BuildProfile::Dev, PointerWidth::W64)
+        .expect("compile callee str");
+    verify_mir(&mut cs_mod).expect("verify callee str");
+    let mut csvm = Vm::new(&cs_mod);
+    assert!(csvm.call_by_name("main", vec![]).is_err());
+    assert_eq!(csvm.take_stdout(), "2\n1\n", "VM callee trap with String field must drop LIFO once");
+    let mut csjit = LiveSession::new(cs_mod, JitOptions::default().with_verify(true)).expect("callee str jit");
+    assert!(csjit.call_by_name("main", vec![]).is_err());
+    assert_eq!(csjit.take_stdout(), "2\n1\n", "JIT callee trap with String field must drop LIFO once");
 }

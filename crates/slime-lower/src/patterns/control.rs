@@ -97,8 +97,20 @@ impl<'a> MirLowerCtx<'a> {
             if !cleanups.is_empty() {
                 self.emit_cleanup_exprs(bc, &cleanups);
             }
-            bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(frame.exit));
-            bc.terminated = true;
+            if !bc.terminated {
+                let scope_drops: Vec<LocalId> = bc
+                    .scope_drop_locals
+                    .iter()
+                    .rev()
+                    .take_while(|(loop_len, _)| *loop_len >= idx + 1)
+                    .flat_map(|(_, locals)| locals.iter().rev().copied())
+                    .collect();
+                for ml in scope_drops {
+                    bc.emit(Statement::StorageDead { local: ml, span });
+                }
+                bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(frame.exit));
+                bc.terminated = true;
+            }
         }
         Operand::Const(ConstValue::Unit)
     }
@@ -128,6 +140,16 @@ impl<'a> MirLowerCtx<'a> {
                 self.emit_cleanup_exprs(bc, &cleanups);
             }
             if !bc.terminated {
+                let scope_drops: Vec<LocalId> = bc
+                    .scope_drop_locals
+                    .iter()
+                    .rev()
+                    .take_while(|(loop_len, _)| *loop_len >= idx + 1)
+                    .flat_map(|(_, locals)| locals.iter().rev().copied())
+                    .collect();
+                for ml in scope_drops {
+                    bc.emit(Statement::StorageDead { local: ml, span });
+                }
                 bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(cont_bb));
                 bc.terminated = true;
             }

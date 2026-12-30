@@ -394,3 +394,161 @@ fn f() -> usize {
         "E0320",
     );
 }
+
+#[test]
+fn d07_round2_trait_name_generic_drop_and_check_gaps() {
+    // Defect #6: user trait ending in `__Drop` must not be hijacked as `Drop`.
+    assert_ok(
+        "user_trait_ending_in_dunder_drop",
+        r#"
+trait Water__Drop { fn drip(self) -> i32 }
+@copy struct Rain { n: i32 }
+impl Water__Drop for Rain {
+    fn drip(self) -> i32 { self.n }
+}
+pub fn use_rain() -> i32 {
+    let r = Rain { n: 7 }
+    r.drip()
+}
+"#,
+    );
+
+    // Defect #7: specialized `impl Drop for Wrap<i32>` must be rejected with E0320
+    // and must not leak its Console capability onto `Wrap<String>`.
+    let (_, _, spec_diags) = check_src(
+        r#"
+trait Drop { fn drop(mut self) }
+struct Wrap<T> { val: T }
+impl Drop for Wrap<i32> {
+    fn drop(mut self) uses { Console } { println(self.val) }
+}
+pub fn pure_wrap_str() {
+    let _w = Wrap { val: String.from("hi") }
+}
+"#,
+    );
+    let spec_codes = error_codes(&spec_diags);
+    assert!(
+        spec_codes.contains(&"E0320"),
+        "expected E0320 for specialized impl Drop, got {spec_codes:?}"
+    );
+    assert!(
+        !spec_codes.contains(&"E0315"),
+        "specialized impl Drop must not pollute Wrap<String> with E0315, got {spec_codes:?}"
+    );
+
+    assert_err(
+        "repeated_type_param_drop_rejected",
+        r#"
+trait Drop { fn drop(mut self) }
+struct Pair<A, B> { a: A, b: B }
+impl<T> Drop for Pair<T, T> {
+    fn drop(mut self) {}
+}
+"#,
+        "E0320",
+    );
+
+    // Defect #8: nested destructuring move-out and EnumShorthand payload move-out.
+    assert_err(
+        "nested_tuple_destructure_drop_rejected",
+        r#"
+trait Drop { fn drop(mut self) }
+struct Owned { tag: String }
+impl Drop for Owned {
+    fn drop(mut self) { let _ = self.tag.len() }
+}
+fn f() -> usize {
+    let pair = (Owned { tag: String.from("a") }, 1i32)
+    let (Owned { tag }, _) = pair
+    tag.len()
+}
+"#,
+        "E0320",
+    );
+
+    assert_err(
+        "nested_ok_destructure_drop_rejected",
+        r#"
+trait Drop { fn drop(mut self) }
+struct Owned { tag: String }
+impl Drop for Owned {
+    fn drop(mut self) { let _ = self.tag.len() }
+}
+fn f(r: Result<Owned, i32>) -> usize {
+    match r {
+        Ok(Owned { tag }) => tag.len(),
+        Err(_) => 0usize,
+    }
+}
+"#,
+        "E0320",
+    );
+
+    assert_err(
+        "enum_shorthand_destructure_drop_rejected",
+        r#"
+trait Drop { fn drop(mut self) }
+enum Boxed { Full(String), Empty }
+impl Drop for Boxed {
+    fn drop(mut self) {}
+}
+fn f() -> usize {
+    let b = Boxed.Full(String.from("a"))
+    match b {
+        .Full(s) => s.len(),
+        .Empty => 0usize,
+    }
+}
+"#,
+        "E0320",
+    );
+
+    // Defect #8: partial field move inside `errdefer` caught at `slime-check`.
+    assert_err(
+        "errdefer_partial_move_rejected_in_check",
+        r#"
+struct Inner { id: i32 }
+struct Outer { a: Inner, b: Inner }
+fn sink(take x: Inner) { let _ = x.id }
+fn f() -> Result<Outer, i32> {
+    let o = Outer { a: Inner { id: 1 }, b: Inner { id: 2 } }
+    errdefer { sink(o.a) }
+    Ok(o)
+}
+"#,
+        "E0407",
+    );
+
+    // Defect #8: `reject_try_expr` and `scan_hir_expr_drops` cover `ArrayRepeat`.
+    assert_err(
+        "drop_try_inside_array_repeat_rejected",
+        r#"
+trait Drop { fn drop(mut self) }
+fn may_fail() -> Result<i32, i32> { Err(1) }
+struct Bad { id: i32 }
+impl Drop for Bad {
+    fn drop(mut self) {
+        let _arr = [may_fail()?; 2]
+        self.id = 0
+    }
+}
+"#,
+        "E0320",
+    );
+
+    assert_err(
+        "drop_cap_inside_array_repeat_checked",
+        r#"
+trait Drop { fn drop(mut self) }
+struct Guard { id: i32 }
+impl Drop for Guard {
+    fn drop(mut self) uses { Console } { println(self.id) }
+}
+pub fn missing_cap() {
+    let _arr = [Guard { id: 1 }; 2]
+}
+"#,
+        "E0315",
+    );
+}

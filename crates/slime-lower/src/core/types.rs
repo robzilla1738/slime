@@ -128,6 +128,41 @@ impl<'a> MirLowerCtx<'a> {
         }
     }
 
+    pub(crate) fn drop_impl_target_def(
+        hir: &HirModule,
+        imp: &slime_hir::HirImpl,
+    ) -> Option<DefId> {
+        let (did, args) = match &imp.target.kind {
+            HirTypeKind::Named {
+                res: Resolution::Def(did),
+                args,
+                ..
+            } => (*did, args),
+            _ => return None,
+        };
+        let expected = hir
+            .structs
+            .get(&did)
+            .map(|s| s.generics.len())
+            .or_else(|| hir.enums.get(&did).map(|e| e.generics.len()))
+            .unwrap_or(0);
+        if args.len() != expected {
+            return None;
+        }
+        let mut seen = BTreeSet::new();
+        for a in args {
+            match &a.kind {
+                HirTypeKind::Named {
+                    res: Resolution::TypeParam(idx, _),
+                    args: inner,
+                    ..
+                } if inner.is_empty() && seen.insert(*idx) => {}
+                _ => return None,
+            }
+        }
+        Some(did)
+    }
+
     pub(crate) fn register_drop_impls(&mut self) {
         for imp in &self.hir.impls {
             let Some(tid) = imp.trait_id else { continue };
@@ -135,12 +170,8 @@ impl<'a> MirLowerCtx<'a> {
             if !slime_syntax::cleanup::is_drop_trait_name(&tr.name) {
                 continue;
             }
-            let target_did = match &imp.target.kind {
-                HirTypeKind::Named {
-                    res: Resolution::Def(did),
-                    ..
-                } => *did,
-                _ => continue,
+            let Some(target_did) = Self::drop_impl_target_def(self.hir, imp) else {
+                continue;
             };
             let Some(&drop_did) = imp
                 .methods

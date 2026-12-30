@@ -711,6 +711,19 @@ fn remap_func_ids_in_module(module: &mut Module, map: &HashMap<FuncId, FuncId>) 
     for df in module.user_drops.enum_drops.values_mut() {
         remap(df);
     }
+    if !module.user_drops.stmt_trap_cleanup.is_empty() {
+        let old = std::mem::take(&mut module.user_drops.stmt_trap_cleanup);
+        for ((mut owner, bb, si), mut entries) in old {
+            remap(&mut owner);
+            for (_, df) in &mut entries {
+                remap(df);
+            }
+            module
+                .user_drops
+                .stmt_trap_cleanup
+                .insert((owner, bb, si), entries);
+        }
+    }
     for vt in &mut module.vtables {
         if let Some(df) = &mut vt.drop_fn {
             remap(df);

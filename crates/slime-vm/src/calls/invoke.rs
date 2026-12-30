@@ -46,9 +46,81 @@ impl<'m> Vm<'m> {
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) {
         let saved_trap = self.last_trap.clone();
+        let mut is_trapping_frame = true;
         while self.frames.len() > target_depth {
             let frame_idx = self.frames.len() - 1;
-            let (fid, blk) = (self.frames[frame_idx].func_id, self.frames[frame_idx].block);
+            let (fid, blk, stmt_idx) = (
+                self.frames[frame_idx].func_id,
+                self.frames[frame_idx].block,
+                self.frames[frame_idx].stmt_idx,
+            );
+            if is_trapping_frame && !self.module.user_drops.stmt_trap_cleanup.is_empty() && stmt_idx > 0 {
+                let trap_si = stmt_idx - 1;
+                let stmt_entries = self
+                    .module
+                    .user_drops
+                    .stmt_trap_cleanup
+                    .get(&(fid, blk, trap_si))
+                    .cloned();
+                if let Some(entries) = stmt_entries {
+                    for (place, drop_fid) in entries {
+                        let Some(val_opt) = self.frames[frame_idx].locals.get(place.local.index())
+                        else {
+                            continue;
+                        };
+                        if val_opt.is_none() {
+                            continue;
+                        }
+                        let mut steps = Vec::with_capacity(place.projections.len());
+                        let mut supported = true;
+                        for proj in &place.projections {
+                            match proj {
+                                Projection::Field(i) => steps.push(RefStep::Field(*i)),
+                                Projection::Downcast(v) => steps.push(RefStep::Downcast(*v)),
+                                Projection::Index(idx_lid) => {
+                                    let idx = self.frames[frame_idx]
+                                        .locals
+                                        .get(idx_lid.index())
+                                        .and_then(|v| v.as_ref())
+                                        .and_then(|v| match v {
+                                            Value::U32(n) => Some(*n as usize),
+                                            Value::I32(n) if *n >= 0 => Some(*n as usize),
+                                            Value::U64(n) => usize::try_from(*n).ok(),
+                                            Value::I64(n) if *n >= 0 => usize::try_from(*n).ok(),
+                                            _ => None,
+                                        });
+                                    if let Some(i) = idx {
+                                        steps.push(RefStep::Index(i));
+                                    } else {
+                                        supported = false;
+                                        break;
+                                    }
+                                }
+                                Projection::Deref => {
+                                    supported = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !supported {
+                            continue;
+                        }
+                        let arg = Value::Ref(RefTarget::Local {
+                            frame: frame_idx,
+                            local: place.local.0,
+                            steps,
+                        });
+                        let _ = self.run_nested_call(
+                            drop_fid,
+                            vec![arg],
+                            Span::synthetic(),
+                            caps,
+                            tracer,
+                        );
+                    }
+                }
+            }
+            is_trapping_frame = false;
             let entries = self
                 .module
                 .functions
