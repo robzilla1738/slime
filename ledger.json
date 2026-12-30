@@ -49,6 +49,13 @@
    "evidence": "docs/v0.1.0/evidence/orders/D03/README.md",
    "reviewer": "d03-reviewer"
   },
+  "D10": {
+   "at": "2026-12-30T13:13:10Z",
+   "author": "d10-builder",
+   "commit": "28771c36db560dce51cdde0d7a012112d37d04ef",
+   "evidence": "docs/v0.1.0/evidence/orders/D10/README.md",
+   "reviewer": "d10-reviewer"
+  },
   "E02": {
    "at": "2026-12-29T07:10:12Z",
    "author": "basil",
@@ -740,21 +747,5 @@
    "reviewer": "y01-reviewer"
   }
  },
- "review": {
-  "D10": {
-   "agent": "d10-builder",
-   "branch": "v0.1.0/work/D10-shared-memory-for-experts",
-   "commit": "426acc941a0f629ec84a0ead93b1329bf594e432",
-   "evidence": "docs/v0.1.0/evidence/orders/D10/README.md",
-   "returned": "Round 1 returned with 4 verified defects: (1) SC/TSO/PSO data-race blindness because GraphVerdict.hb includes rf/rfe/co/fr (missed all 6 W/R & W/W plain data races across SC/TSO/PSO); (2) replay_trace accepts 6 tampered trace classes (emptied/duplicated final_regs, forged Load data_deps, forged PlainLoad SeqCst order, forged Store read_val, forged Load write_val) plus unchecked InitWrite fields; (3) std/atomic try_acquire_flag rejects AcqRel with InvalidLoadOrder despite RMW swap body/doc; (4) dead Fence&&is_write branch in check_tso_or_pso.",
-   "since": "2026-12-30T12:35:36Z",
-   "submitted": "2026-12-30T13:06:28Z",
-   "writes": [
-    "crates/slime-replay/src/lib.rs",
-    "crates/slime-replay/src/weakmem",
-    "docs/v0.1.0/evidence/orders/D10",
-    "std/atomic"
-   ]
-  }
- }
+ "review": {}
 }
