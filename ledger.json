@@ -849,6 +849,16 @@
    "reviewer": "s07-reviewer",
    "second": "s07-second-reviewer"
   },
+  "T02": {
+   "at": "2026-12-30T18:48:56Z",
+   "author": "t02-builder",
+   "commit": "c5cbf6ddd20245e410ce5a139c78e4ed94ba42fb",
+   "evidence": "docs/v0.1.0/evidence/orders/T02/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: R17/P01 raised-bar cost budget not yet qualified on a quiet host: shared-VM alternating runs did not prove >=98% across all 4 workloads or R17 >=88% worst-run (tight_loop 0.9832 med/0.9126 worst on identical binaries; w5 flight 0.9734/0.8356 c=1 and 0.9922/0.7283 c=4; shop flight 0.5349/0.2888 c=1 [pre-DbTx cut 0.9568/0.8977] and 1.0810/0.5315 c=4; no standalone game binary run since apps/slime_asteroids is lib/window). Live C SLMRNG01 flight_history ring exceeds 50 MB/10 min in w5 c=1 (56.47 MB) and shop (68.89-69.27 MB), though w5 c=4 is 42.05 MB and offline CompactRingWriter hits 14.28 MB synthetic w5 / 19.9 MB shop (76.7 MB w5 FULL). Effectful programs still require explicit --record rather than default-on (pure/tight_loop erase to +0 B even with --record). Phase 2/3/erasure macOS ARM64 rerun deferred per #840; Windows x86-64, Linux ARM64, and full A01/A03/A04/A07/A09/A17/A18/A20/A22/A23/A26/A30/A36 campaigns remain open.",
+   "reviewer": "t02-reviewer",
+   "second": "t02-second-reviewer"
+  },
   "T07": {
    "at": "2026-12-30T18:10:34Z",
    "author": "t07-builder",
@@ -895,43 +905,6 @@
   }
  },
  "review": {
-  "T02": {
-   "agent": "t02-builder",
-   "branch": "v0.1.0/work/T02-keep-recording-fast-and-complete",
-   "commit": "38435507352efeed63d042ebdfe1e455cd5bed62",
-   "evidence": "docs/v0.1.0/evidence/orders/T02/README.md",
-   "returned": "Round 2 (ddd02251) fixed all 9 Round 1 defects cleanly, but blind wrap probe caught 1 remaining P0 crash-consistency bug in 04_snapshots_frames.inc:446-449 (two-phase wrap commits read_pos=4096 > write_pos=3016 when s_mm_meta_n==0 and wskip>0).",
-   "since": "2026-12-30T14:42:24Z",
-   "submitted": "2026-12-30T18:43:35Z",
-   "writes": [
-    "crates/slime-cli/src/commands/build/mod.rs",
-    "crates/slime-cli/src/commands/shared.rs",
-    "crates/slime-cli/src/v05_cli/request.rs",
-    "crates/slime-cli/tests/t02_recording_e2e.rs",
-    "crates/slime-cli/tests/t14b_cli_record_e2e.rs",
-    "crates/slime-llvm/src/driver.rs",
-    "crates/slime-replay/src/compact_ring.rs",
-    "crates/slime-replay/src/lib.rs",
-    "crates/slime-replay/src/policy.rs",
-    "crates/slime-replay/src/request_proof.rs",
-    "crates/slime-replay/src/request_run.rs",
-    "docs/v0.1.0/evidence/orders/T02",
-    "runtime/slime-rt-record/parts/slime_runtime_record/01_json_tls_queue.inc",
-    "runtime/slime-rt-record/parts/slime_runtime_record/02_heap_windows.inc",
-    "runtime/slime-rt-record/parts/slime_runtime_record/03_policy_redaction.inc",
-    "runtime/slime-rt-record/parts/slime_runtime_record/04_snapshots_frames.inc",
-    "runtime/slime-rt-record/parts/slime_runtime_record/05_archive_encoder.inc",
-    "runtime/slime-rt-record/parts/slime_runtime_record/06_public_init_conn.inc",
-    "runtime/slime-rt-record/parts/slime_runtime_record/07_http_requests_heap.inc",
-    "runtime/slime-rt-record/slime_record.c",
-    "runtime/slime-rt-record/slime_record.h",
-    "runtime/slime-rt-record/slime_runtime_record.c",
-    "runtime/slime-rt-store/parts/slime_store/01_alloc_crc_wal.inc",
-    "runtime/slime-rt-store/parts/slime_store/06_v1_recording_commit_faults.inc",
-    "runtime/slime-rt-store/slime_cap_db.c",
-    "runtime/slime-rt-store/slime_store.c"
-   ]
-  },
   "X07": {
    "agent": "x07-builder",
    "branch": "v0.1.0/work/X07-ship-an-audio-processor-across-hosts",
