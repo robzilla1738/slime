@@ -327,7 +327,7 @@ fn lend_stalled_scope_workers(
     extra_workers: &mut Vec<std::thread::JoinHandle<()>>,
 ) -> Result<(), &'static str> {
     let mut scopes = snapshot_scopes(sync, current);
-    scopes.sort_unstable_by(|a, b| b.id.cmp(&a.id));
+    scopes.sort_unstable_by_key(|a| std::cmp::Reverse(a.id));
     progress.retain(|id, _| scopes.iter().any(|s| s.id == *id));
     let now = Instant::now();
     for s in scopes {
