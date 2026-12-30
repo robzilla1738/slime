@@ -224,7 +224,7 @@ fn entry_rec_leaf_exact_depth_509_ok_and_510_traps_in_leaf_on_vm_and_llvm() {
     // With max_call_depth = 512: n=509 reaches leaf at depth 511 (OK); n=510 reaches leaf at 512 (TRAP).
     let m = entry_calls_rec_calls_leaf_module();
     let mut vm = Vm::with_config(&m, VmConfig::default());
-    assert_eq!(vm.call_by_name("entry_fn", vec![Value::I32(509)]).unwrap(), Value::I32(99));
+    assert_eq!(vm.call_by_name("entry_fn", vec![Value::I32(509)]).expect("vm 509"), Value::I32(99));
     assert!(matches!(
         vm.call_by_name("entry_fn", vec![Value::I32(510)]),
         Err(VmError::Trap { code: TrapCode::OutOfMemory, .. })

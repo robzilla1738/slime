@@ -149,7 +149,7 @@ new_go:
   %storage = call ptr @__slime_alloc(i64 %bytes)
   br label %init
 init:
-  %data = phi ptr [ null, %entry ], [ %storage, %allocate ]
+  %data = phi ptr [ null, %entry ], [ %storage, %new_go ]
   %t0 = insertvalue %slime.Table zeroinitializer, ptr %data, 0
   %t1 = insertvalue %slime.Table %t0, i32 %cap, 2
   %t2 = insertvalue %slime.Table %t1, i32 %tid, 3

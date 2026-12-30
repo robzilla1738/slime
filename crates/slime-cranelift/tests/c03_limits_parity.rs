@@ -254,8 +254,8 @@ fn vm_and_cranelift_mutual_recursion_depth_exact_parity() {
     let mut vm = Vm::with_config(&m, VmConfig::default());
     let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("jit");
 
-    assert_eq!(vm.call_by_name("ping", vec![Value::I32((max - 1) as i32)]).unwrap(), Value::I32(11));
-    assert_eq!(jit.call_by_name("ping", vec![Value::I32((max - 1) as i32)]).unwrap(), Value::I32(11));
+    assert_eq!(vm.call_by_name("ping", vec![Value::I32((max - 1) as i32)]).expect("vm max-1"), Value::I32(11));
+    assert_eq!(jit.call_by_name("ping", vec![Value::I32((max - 1) as i32)]).expect("jit max-1"), Value::I32(11));
 
     assert!(matches!(
         vm.call_by_name("ping", vec![Value::I32(max as i32)]),
@@ -334,11 +334,11 @@ fn nested_memory_scopes_and_exhaustive_fault_injection_vm_and_cranelift() {
 
     // Outer scope allows 8 tables; inner scope tightens to 500 bytes (cannot fit 64 rows * 24 B).
     let vm_outer = vm.enter_memory_scope(65_536);
-    assert_eq!(vm.call_by_name("make_table", vec![Value::U32(16)]).unwrap(), Value::U32(0));
+    assert_eq!(vm.call_by_name("make_table", vec![Value::U32(16)]).expect("vm outer 16"), Value::U32(0));
     let vm_inner = vm.enter_memory_scope(500);
     let vm_deeper = vm.enter_memory_scope(1_000_000);
     assert_eq!(
-        vm.try_alloc_bytes(600, sp()).unwrap_err().kind,
+        vm.try_alloc_bytes(600, sp()).expect_err("inner cap exceeded").kind,
         AllocErrorKind::BudgetExceeded
     );
     assert!(matches!(
@@ -347,11 +347,11 @@ fn nested_memory_scopes_and_exhaustive_fault_injection_vm_and_cranelift() {
     ));
     vm.leave_memory_scope(vm_deeper);
     vm.leave_memory_scope(vm_inner);
-    assert_eq!(vm.call_by_name("make_table", vec![Value::U32(64)]).unwrap(), Value::U32(0));
+    assert_eq!(vm.call_by_name("make_table", vec![Value::U32(64)]).expect("vm outer 64"), Value::U32(0));
     vm.leave_memory_scope(vm_outer);
 
     let j_outer = jit.enter_memory_scope(65_536);
-    assert_eq!(jit.call_by_name("make_table", vec![Value::U32(16)]).unwrap(), Value::U32(0));
+    assert_eq!(jit.call_by_name("make_table", vec![Value::U32(16)]).expect("jit outer 16"), Value::U32(0));
     let j_inner = jit.enter_memory_scope(500);
     let j_deeper = jit.enter_memory_scope(1_000_000);
     assert!(matches!(
@@ -360,7 +360,7 @@ fn nested_memory_scopes_and_exhaustive_fault_injection_vm_and_cranelift() {
     ));
     jit.leave_memory_scope(j_deeper);
     jit.leave_memory_scope(j_inner);
-    assert_eq!(jit.call_by_name("make_table", vec![Value::U32(64)]).unwrap(), Value::U32(0));
+    assert_eq!(jit.call_by_name("make_table", vec![Value::U32(64)]).expect("jit outer 64"), Value::U32(0));
     jit.leave_memory_scope(j_outer);
 
     // Exhaustive N-th allocation failure injection across all 3 allocation points in make_two_tables.
@@ -384,6 +384,6 @@ fn nested_memory_scopes_and_exhaustive_fault_injection_vm_and_cranelift() {
     }
     vm.set_alloc_fail_on(0);
     jit.set_alloc_fail_on(0);
-    assert_eq!(vm.call_by_name("make_two_tables", vec![Value::U32(8)]).unwrap(), Value::U32(0));
-    assert_eq!(jit.call_by_name("make_two_tables", vec![Value::U32(8)]).unwrap(), Value::U32(0));
+    assert_eq!(vm.call_by_name("make_two_tables", vec![Value::U32(8)]).expect("vm two tables"), Value::U32(0));
+    assert_eq!(jit.call_by_name("make_two_tables", vec![Value::U32(8)]).expect("jit two tables"), Value::U32(0));
 }
