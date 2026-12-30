@@ -580,22 +580,6 @@
     "std/process"
    ]
   },
-  "F02": {
-   "agent": "f02-builder",
-   "branch": "v0.1.0/work/F02-deliver-the-whole-scalar-product",
-   "since": "2026-12-30T14:40:35Z",
-   "until": "2026-12-31T02:40:35Z",
-   "writes": [
-    "apps/dispatch/live/README.md",
-    "apps/dispatch/live/cli",
-    "apps/dispatch/live/events.schema.json",
-    "apps/dispatch/live/server",
-    "apps/dispatch/live/tests",
-    "apps/dispatch/live/web",
-    "docs/v0.1.0/evidence/orders/F02",
-    "packages/dispatch_live"
-   ]
-  },
   "G11": {
    "agent": "g11-builder",
    "branch": "v0.1.0/work/G11-support-real-time-systems",
@@ -913,5 +897,24 @@
    "reviewer": "y01-reviewer"
   }
  },
- "review": {}
+ "review": {
+  "F02": {
+   "agent": "f02-builder",
+   "branch": "v0.1.0/work/F02-deliver-the-whole-scalar-product",
+   "commit": "70e72b32ca90ec798609866766f6283e2bd46d54",
+   "evidence": "docs/v0.1.0/evidence/orders/F02/README.md",
+   "since": "2026-12-30T14:40:35Z",
+   "submitted": "2026-12-30T15:01:19Z",
+   "writes": [
+    "apps/dispatch/live/README.md",
+    "apps/dispatch/live/cli",
+    "apps/dispatch/live/events.schema.json",
+    "apps/dispatch/live/server",
+    "apps/dispatch/live/tests",
+    "apps/dispatch/live/web",
+    "docs/v0.1.0/evidence/orders/F02",
+    "packages/dispatch_live"
+   ]
+  }
+ }
 }
