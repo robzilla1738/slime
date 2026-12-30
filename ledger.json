@@ -447,7 +447,31 @@
    "agent": "s02-builder",
    "branch": "v0.1.0/work/S02-bring-parked-waits-to-the-vm",
    "since": "2026-12-30T06:46:29Z",
-   "until": "2026-12-30T18:46:29Z"
+   "until": "2026-12-30T18:52:11Z",
+   "writes": [
+    "bench/v008/conformance/channels.py",
+    "bench/v008/conformance/channels_audit.py",
+    "bench/v008/semantics/run.mjs",
+    "bench/v008/verify/semantic_evidence.py",
+    "crates/slime-cli/src/cap_providers.rs",
+    "crates/slime-cli/src/commands/test/mod.rs",
+    "crates/slime-cli/tests/contracts_v007_sync.rs",
+    "crates/slime-tasks/src/frame.rs",
+    "crates/slime-tasks/src/scheduler.rs",
+    "crates/slime-vm/src/calls/invoke.rs",
+    "crates/slime-vm/src/calls/statements.rs",
+    "crates/slime-vm/src/caps.rs",
+    "crates/slime-vm/src/conc",
+    "crates/slime-vm/src/lib.rs",
+    "crates/slime-vm/src/task_schedule.rs",
+    "crates/slime-vm/src/vm.rs",
+    "crates/slime-vm/src/vm/tests.rs",
+    "crates/slime-vm/tests/preflight.rs",
+    "docs/v0.0.10-runtime.md",
+    "docs/v0.1.0/evidence/orders/S02/README.md",
+    "formal/semantics/h04_providers.py",
+    "formal/semantics/tests/test_library.py"
+   ]
   },
   "T01": {
    "agent": "t01-builder",
