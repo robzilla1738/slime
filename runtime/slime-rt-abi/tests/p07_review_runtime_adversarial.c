@@ -154,7 +154,7 @@ int main(void) {
     {
         int dummy = -1;
         SlimeSandbox sb;
-        SlimeSandboxLimits lim = { 0, 5, 64, 500, 4096 };
+        SlimeSandboxLimits lim = { 0, 5, 64, 500, 4096, 0u };
         assert(slime_sandbox_spawn(&sb, &lim, adv_handler, &dummy, &err) == SLIME_ABI_OK);
         uint8_t buf[16];
         size_t out_len = 0;
@@ -177,7 +177,7 @@ int main(void) {
         assert(write(spipe[1], secret, 9) == 9);
         close(spipe[1]);
         SlimeSandbox sb;
-        SlimeSandboxLimits lim = { 0, 5, 64, 500, 4096 };
+        SlimeSandboxLimits lim = { 0, 5, 64, 500, 4096, 0u };
         assert(slime_sandbox_spawn(&sb, &lim, adv_handler, &spipe[0], &err) == SLIME_ABI_OK);
         uint8_t out[4] = {0};
         size_t out_len = 0;
@@ -195,7 +195,7 @@ int main(void) {
         assert(pfd >= 0);
         close(pfd);
         SlimeSandbox sb;
-        SlimeSandboxLimits lim = { 0, 5, 64, 250, 4096 };
+        SlimeSandboxLimits lim = { 0, 5, 64, 250, 4096, 0u };
         assert(slime_sandbox_spawn(&sb, &lim, adv_handler, pidfile, &err) == SLIME_ABI_OK);
         uint8_t out[8];
         size_t out_len = 0;
@@ -222,7 +222,7 @@ int main(void) {
     {
         int dummy = -1;
         SlimeSandbox sb;
-        SlimeSandboxLimits lim = { 0, 5, 64, 3000, 4096 };
+        SlimeSandboxLimits lim = { 0, 5, 64, 3000, 4096, 0u };
         assert(slime_sandbox_spawn(&sb, &lim, adv_handler, &dummy, &err) == SLIME_ABI_OK);
         uint8_t out[4];
         size_t out_len = 0;

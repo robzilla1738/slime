@@ -16,13 +16,13 @@ use slime_interop::{
     bind_cpp_header, bind_header, emit_c_header, emit_conformance_c_header,
     emit_csharp_package, emit_ecosystem_package, emit_go_package, emit_kotlin_package,
     emit_mjs_wrapper, emit_ownership_debug_shim, emit_python_package, emit_sandbox_shim,
-    emit_swift_wrapper, emit_ts_declarations, emit_union_accessors, emit_wit_interface,
-    fnv1a64, format_variadic_wrapper_notes, million_array_expected_sum, parse_cpp_ast_summary,
-    shared_conformance_vectors, AbiEnum, AbiEnumVariant, AbiField, AbiFunc, AbiParam, AbiStruct,
-    AbiType, BindOptions, BudgetDecl, CEmitOptions, CppBindOptions, CSharpEmitOptions,
-    Ecosystem, EnumId, ExportModule, GoEmitOptions, HandleId, KotlinEmitOptions, OpaqueHandle,
-    Passing, PythonEmitOptions, SandboxPolicy, StructId, SwiftEmitOptions, TsEmitOptions,
-    WitEmitOptions, MILLION_ELEM_LEN,
+    emit_swift_wrapper, emit_ts_declarations, emit_union_accessors, emit_variadic_trampolines,
+    emit_wit_interface, fnv1a64, format_variadic_wrapper_notes, million_array_expected_sum,
+    parse_cpp_ast_summary, shared_conformance_vectors, AbiEnum, AbiEnumVariant, AbiField, AbiFunc,
+    AbiParam, AbiStruct, AbiType, BindOptions, BudgetDecl, CEmitOptions, CppBindOptions, CType,
+    CSharpEmitOptions, Ecosystem, EnumId, ExportModule, GoEmitOptions, HandleId, KotlinEmitOptions,
+    OpaqueHandle, Passing, PythonEmitOptions, SandboxPolicy, StructId, SwiftEmitOptions,
+    TsEmitOptions, VariadicWrapperSpec, WitEmitOptions, MILLION_ELEM_LEN,
 };
 
 struct CleanDir(PathBuf);
@@ -1233,10 +1233,14 @@ fn p07_round2_regressions_all_emitters() {
             no_alloc: true,
         }],
     };
-    assert!(emit_python_package(&bad_res_mod, &PythonEmitOptions::default()).is_err());
-    assert!(emit_go_package(&bad_res_mod, &GoEmitOptions::default()).is_err());
-    assert!(emit_kotlin_package(&bad_res_mod, &KotlinEmitOptions::default()).is_err());
-    assert!(emit_csharp_package(&bad_res_mod, &CSharpEmitOptions::default()).is_err());
+    let py_rich = emit_python_package(&bad_res_mod, &PythonEmitOptions::default()).expect("py rich");
+    let go_rich = emit_go_package(&bad_res_mod, &GoEmitOptions::default()).expect("go rich");
+    let kt_rich = emit_kotlin_package(&bad_res_mod, &KotlinEmitOptions::default()).expect("kt rich");
+    let cs_rich = emit_csharp_package(&bad_res_mod, &CSharpEmitOptions::default()).expect("cs rich");
+    assert!(py_rich.native_py.contains("ctypes.Union"));
+    assert!(go_rich.go_src.contains("slime_go_set_Payload_Num"));
+    assert!(kt_rich.jni_c_src.contains("slime_jni_to_c_Payload"));
+    assert!(cs_rich.cs_src.contains("LayoutKind.Explicit"));
 
     // 3. Go returning Handle passes `go vet`.
     let go_hmod = ExportModule {
@@ -1933,5 +1937,602 @@ pub fn main() -> i32 {{
         );
     } else {
         eprintln!("P07 zlib crc32 direct C baseline (slime release binary absent): {}", c_out.trim());
+    }
+}
+
+#[test]
+fn p07_i01_variadic_trampolines_live() {
+    let dir = CleanDir::new("variadic_live");
+    let hdr = dir.0.join("vmath.h");
+    fs::write(
+        &hdr,
+        "#pragma once\n#include <stddef.h>\n#include <stdint.h>\n\
+         int vsum_ints(int n, ...);\n\
+         double vmix(int tag, ...);\n\
+         int vpaths(const char *const *arr, ...);\n\
+         void reg_logger(int (*cb)(const char *fmt, ...));\n",
+    )
+    .expect("write vmath.h");
+    let src = dir.0.join("vmath.c");
+    fs::write(
+        &src,
+        r#"
+#include "vmath.h"
+#include <stdarg.h>
+int vsum_ints(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    int total = 0;
+    for (int i = 0; i < n; i++) total += va_arg(ap, int);
+    va_end(ap);
+    return total;
+}
+double vmix(int tag, ...) {
+    va_list ap;
+    va_start(ap, tag);
+    int b = va_arg(ap, int);
+    double f = va_arg(ap, double);
+    va_end(ap);
+    return (double)(tag + b) + f;
+}
+int vpaths(const char *const *arr, ...) {
+    va_list ap;
+    va_start(ap, arr);
+    int idx = va_arg(ap, int);
+    va_end(ap);
+    return arr && arr[idx] ? (int)arr[idx][0] : -1;
+}
+void reg_logger(int (*cb)(const char *fmt, ...)) { (void)cb; }
+"#,
+    )
+    .expect("write vmath.c");
+    let bound = bind_header(&BindOptions::new(&hdr, "vmath", dir.0.join("vpkg"))).expect("bind vmath.h");
+    assert_eq!(bound.header.variadics.len(), 3, "variadics={:?}", bound.header.variadics);
+    assert!(bound.header.functions.iter().any(|f| f.name == "reg_logger"), "funcs={:?}", bound.header.functions);
+
+    let specs = vec![
+        VariadicWrapperSpec {
+            c_symbol: "vsum_ints".to_owned(),
+            wrapper_name: "vsum_3".to_owned(),
+            extra_args: vec![CType::I32, CType::I32, CType::I32],
+        },
+        VariadicWrapperSpec {
+            c_symbol: "vmix".to_owned(),
+            wrapper_name: "vmix_i8_f32".to_owned(),
+            extra_args: vec![CType::I8, CType::F32],
+        },
+        VariadicWrapperSpec {
+            c_symbol: "vpaths".to_owned(),
+            wrapper_name: "vpaths_1".to_owned(),
+            extra_args: vec![CType::I32],
+        },
+    ];
+    let (tramp_c, slime_decl) = emit_variadic_trampolines(&bound.header, "vmath.h", &specs).expect("emit trampolines");
+    assert!(tramp_c.contains("(int)v0") && tramp_c.contains("(double)v1"), "tramp_c={tramp_c}");
+    assert!(tramp_c.contains("const char *const * p0"), "tramp_c={tramp_c}");
+    assert!(emit_variadic_trampolines(&bound.header, "bad\".h", &specs).is_err());
+    assert!(emit_variadic_trampolines(
+        &bound.header,
+        "vmath.h",
+        &[VariadicWrapperSpec { c_symbol: "vsum_ints".to_owned(), wrapper_name: "vsum_ints".to_owned(), extra_args: vec![] }],
+    ).is_err(), "collision with variadic symbol must fail");
+    assert!(emit_variadic_trampolines(
+        &bound.header,
+        "vmath.h",
+        &[VariadicWrapperSpec { c_symbol: "vsum_ints".to_owned(), wrapper_name: "reg_logger".to_owned(), extra_args: vec![] }],
+    ).is_err(), "collision with regular function must fail");
+    assert!(emit_variadic_trampolines(
+        &bound.header,
+        "vmath.h",
+        &[VariadicWrapperSpec { c_symbol: "missing".to_owned(), wrapper_name: "w".to_owned(), extra_args: vec![] }],
+    ).is_err());
+
+    fs::write(dir.0.join("vmath_tramp.c"), &tramp_c).expect("write tramp");
+    let lib = dir.0.join(dylib_name("vmath"));
+    run_cmd(
+        Command::new("clang")
+            .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"])
+            .arg(format!("-I{}", dir.0.display()))
+            .arg(&src)
+            .arg(dir.0.join("vmath_tramp.c"))
+            .arg("-o")
+            .arg(&lib),
+        "compile libvmath with variadic trampolines",
+    );
+
+    let slime_bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/slime");
+    if slime_bin.exists() {
+        let pkg = dir.0.join("vmath_slime");
+        fs::create_dir_all(&pkg).expect("mkdir vmath_slime");
+        fs::write(
+            pkg.join("slime.toml"),
+            "[package]\nname = \"vmath_slime\"\nversion = \"0.1.0\"\nedition = \"0.5\"\ntrusted = true\nlinks = [\"vmath\"]\n",
+        )
+        .expect("write slime.toml");
+        fs::write(
+            pkg.join("lib.slime"),
+            format!(
+                "{slime_decl}\npub fn main() -> i32 {{\n\
+                 \x20   let s: i32 = vsum_3(3i32, 10i32, 20i32, 12i32)\n\
+                 \x20   let m: f64 = vmix_i8_f32(5i32, 7i8, 2.5f32)\n\
+                 \x20   println(\"VAR_OK={{s}},{{m}}\")\n\
+                 \x20   0\n\
+                 }}\n"
+            ),
+        )
+        .expect("write lib.slime");
+        run_cmd(Command::new(&slime_bin).args(["check"]).arg(&pkg), "slime check variadic");
+        let out = run_cmd(
+            Command::new(&slime_bin)
+                .args(["run", "--backend", "native"])
+                .arg(&pkg)
+                .env("LIBRARY_PATH", &dir.0)
+                .env("LD_LIBRARY_PATH", &dir.0)
+                .env("DYLD_LIBRARY_PATH", &dir.0),
+            "slime run variadic",
+        );
+        assert!(out.contains("VAR_OK=42,14.5"), "out={out}");
+    }
+}
+
+#[test]
+fn p07_i06_rich_types_live_all_hosts() {
+    let dir = CleanDir::new("i06_rich");
+    let m = ExportModule {
+        name: "i06rich".to_owned(),
+        doc: None,
+        budget: BudgetDecl::default(),
+        c_name_spans: Default::default(),
+        structs: vec![AbiStruct {
+            name: "Pair".to_owned(),
+            doc: None,
+            fields: vec![
+                AbiField { name: "a".to_owned(), doc: None, ty: AbiType::I32 },
+                AbiField { name: "b".to_owned(), doc: None, ty: AbiType::I32 },
+            ],
+        }],
+        enums: vec![AbiEnum {
+            name: "Msg".to_owned(),
+            doc: None,
+            variants: vec![
+                AbiEnumVariant { name: "Empty".to_owned(), tag: 0, payload: None },
+                AbiEnumVariant { name: "IntVal".to_owned(), tag: 1, payload: Some(AbiType::I32) },
+                AbiEnumVariant { name: "FltVal".to_owned(), tag: 2, payload: Some(AbiType::F64) },
+            ],
+        }],
+        handles: vec![],
+        functions: vec![
+            AbiFunc {
+                name: "eval_tuple".to_owned(),
+                export_symbol: "i06_eval_tuple".to_owned(),
+                doc: None,
+                params: vec![AbiParam { name: "t".to_owned(), ty: AbiType::Tuple(vec![AbiType::I32, AbiType::F64]) }],
+                ret: AbiType::Option(Box::new(AbiType::I32)),
+                no_alloc: true,
+            },
+            AbiFunc {
+                name: "eval_opt_pair".to_owned(),
+                export_symbol: "i06_eval_opt_pair".to_owned(),
+                doc: None,
+                params: vec![AbiParam { name: "op".to_owned(), ty: AbiType::Option(Box::new(AbiType::Struct(StructId(0)))) }],
+                ret: AbiType::Option(Box::new(AbiType::Struct(StructId(0)))),
+                no_alloc: true,
+            },
+            AbiFunc {
+                name: "eval_msg".to_owned(),
+                export_symbol: "i06_eval_msg".to_owned(),
+                doc: None,
+                params: vec![AbiParam { name: "msg".to_owned(), ty: AbiType::Enum(EnumId(0)) }],
+                ret: AbiType::Result { ok: Box::new(AbiType::I32), err: Box::new(AbiType::I32) },
+                no_alloc: true,
+            },
+            AbiFunc {
+                name: "invoke_cb".to_owned(),
+                export_symbol: "i06_invoke_cb".to_owned(),
+                doc: None,
+                params: vec![
+                    AbiParam {
+                        name: "cb".to_owned(),
+                        ty: AbiType::Callback {
+                            params: vec![AbiType::I32],
+                            ret: Box::new(AbiType::I32),
+                            thread_safe: false,
+                            reentrant: false,
+                        },
+                    },
+                    AbiParam { name: "x".to_owned(), ty: AbiType::I32 },
+                ],
+                ret: AbiType::I32,
+                no_alloc: true,
+            },
+            AbiFunc {
+                name: "complete_once".to_owned(),
+                export_symbol: "i06_complete_once".to_owned(),
+                doc: None,
+                params: vec![
+                    AbiParam {
+                        name: "ac".to_owned(),
+                        ty: AbiType::AsyncCompletion { result: Box::new(AbiType::U64) },
+                    },
+                    AbiParam { name: "val".to_owned(), ty: AbiType::U64 },
+                ],
+                ret: AbiType::Void,
+                no_alloc: true,
+            },
+        ],
+    };
+
+    let c_hdr = emit_c_header(&m, &CEmitOptions::default()).expect("i06 c hdr");
+    fs::write(dir.0.join("i06rich.h"), &c_hdr).expect("write h");
+    let c_impl = r#"
+#include "i06rich.h"
+#include <stdint.h>
+#include <string.h>
+
+SlimeOption_I32 i06_eval_tuple(SlimeTuple_I32_F64 t) {
+    SlimeOption_I32 out;
+    if (t._0 > 0) { out.is_some = 1u; out.value = t._0 + (int32_t)t._1; }
+    else { out.is_some = 0u; out.value = 0; }
+    return out;
+}
+
+SlimeOption_Pair i06_eval_opt_pair(SlimeOption_Pair op) {
+    SlimeOption_Pair out;
+    memset(&out, 0, sizeof(out));
+    if (op.is_some) {
+        out.is_some = 1u;
+        out.value.a = op.value.a + 1;
+        out.value.b = op.value.b + 2;
+    }
+    return out;
+}
+
+SlimeResult_I32_I32 i06_eval_msg(Msg msg) {
+    SlimeResult_I32_I32 out;
+    memset(&out, 0, sizeof(out));
+    if (msg.tag == Msg_IntVal) { out.is_ok = 1u; out.payload.ok = msg.payload.IntVal * 2; }
+    else if (msg.tag == Msg_FltVal) { out.is_ok = 1u; out.payload.ok = (int32_t)msg.payload.FltVal; }
+    else { out.is_ok = 0u; out.payload.err = -7; }
+    return out;
+}
+
+int32_t i06_invoke_cb(SlimeCallback_I32_to_I32 cb, int32_t x) {
+    int32_t r = cb.fn ? cb.fn(cb.user_data, x) : -1;
+    if (cb.drop_ctx) cb.drop_ctx(cb.user_data);
+    return r;
+}
+
+void i06_complete_once(SlimeAsyncCompletion_U64 ac, uint64_t val) {
+    SlimeAbiError err;
+    memset(&err, 0, sizeof(err));
+    static const char msg[] = "hi-\xf0\x9f\x98\x80\0tail";
+    err.code = 0;
+    err.message.ptr = msg;
+    err.message.len = sizeof(msg) - 1u;
+    if (ac.on_complete) {
+        ac.on_complete(ac.user_data, &err, (const uint8_t *)&val, sizeof(val));
+    }
+    if (ac.drop_ctx) ac.drop_ctx(ac.user_data);
+}
+"#;
+    fs::write(dir.0.join("i06rich.c"), c_impl).expect("write c");
+    let lib = dir.0.join(dylib_name("i06rich"));
+    run_cmd(
+        Command::new("clang")
+            .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"])
+            .arg(dir.0.join("i06rich.c"))
+            .arg("-o")
+            .arg(&lib),
+        "compile libi06rich",
+    );
+
+    // 1. Python live run (Tuple, Option, Result, payload Enum, Callback w/ gc.collect + drop_ctx once, AsyncCompletion).
+    if has_tool("python3") {
+        let py_dir = dir.0.join("py");
+        fs::create_dir_all(&py_dir).expect("mkdir py");
+        emit_ecosystem_package(&m, Ecosystem::Python, &py_dir).expect("emit py i06");
+        let py_script = format!(
+            r#"
+import ctypes, gc, struct, sys
+sys.path.insert(0, r"{py_dir}")
+from slime_i06rich._native import (
+    I06richClient, Msg, Msg_Empty, Msg_IntVal, Msg_FltVal,
+    SlimeTuple_I32_F64, SlimeCallback_I32_to_I32, SlimeCallback_I32_to_I32_Fn,
+    SlimeAsyncCompletion_U64, SlimeAsyncCompletion_U64_Fn, _SlimeDropCtxFn,
+)
+cli = I06richClient(r"{lib}")
+o1 = cli.eval_tuple(SlimeTuple_I32_F64(10, 5.5))
+o2 = cli.eval_tuple(SlimeTuple_I32_F64(-1, 5.5))
+assert o1.is_some == 1 and o1.value == 15 and o2.is_some == 0
+m1 = Msg(); m1.tag = Msg_IntVal; m1.payload.IntVal = 21
+r1 = cli.eval_msg(m1)
+assert r1.is_ok == 1 and r1.payload.ok == 42
+m2 = Msg(); m2.tag = Msg_FltVal; m2.payload.FltVal = 9.9
+r2 = cli.eval_msg(m2)
+assert r2.is_ok == 1 and r2.payload.ok == 9
+m0 = Msg(); m0.tag = Msg_Empty
+r0 = cli.eval_msg(m0)
+assert r0.is_ok == 0 and r0.payload.err == -7
+
+drops = [0]
+def _cb(ud, x):
+    gc.collect()
+    return x * 3
+def _drop(ud):
+    drops[0] += 1
+cb_fn = SlimeCallback_I32_to_I32_Fn(_cb)
+dr_fn = _SlimeDropCtxFn(_drop)
+assert cli.invoke_cb(SlimeCallback_I32_to_I32(cb_fn, None, dr_fn, 0, 0), 14) == 42
+assert drops[0] == 1
+
+ac_got = []
+def _ac(ud, err_p, res_p, res_len):
+    msg = ctypes.string_at(err_p.contents.message.ptr, err_p.contents.message.len).decode("utf-8")
+    val = struct.unpack("<Q", ctypes.string_at(res_p, res_len))[0]
+    ac_got.append((err_p.contents.code, msg, val))
+ac_fn = SlimeAsyncCompletion_U64_Fn(_ac)
+cli.complete_once(SlimeAsyncCompletion_U64(ac_fn, None, dr_fn, None, 0, 0), 99887766)
+assert ac_got == [(0, "hi-\U0001f600\x00tail", 99887766)] and drops[0] == 2
+print("I06_PY_OK")
+"#,
+            py_dir = py_dir.display(),
+            lib = lib.display()
+        );
+        let out = run_cmd(Command::new("python3").args(["-c", &py_script]), "i06 python");
+        assert!(out.contains("I06_PY_OK"));
+    }
+
+    // 2. Go cgo live run (go vet + go run against libi06rich).
+    if has_tool("go") {
+        let gdir = dir.0.join("go");
+        let pkg = emit_go_package(&m, &GoEmitOptions { lib_name: "i06rich".to_owned(), ..GoEmitOptions::default() }).expect("go i06");
+        fs::create_dir_all(gdir.join("i06rich")).expect("mkdir go");
+        fs::write(gdir.join("go.mod"), &pkg.go_mod).expect("go.mod");
+        fs::write(gdir.join("i06rich/i06rich.h"), &c_hdr).expect("go h");
+        fs::write(gdir.join("i06rich/i06rich.go"), &pkg.go_src).expect("go src");
+        fs::copy(&lib, gdir.join("i06rich").join(dylib_name("i06rich"))).expect("cp lib");
+        // Negative validation regressions: Kotlin rejects Callback/AsyncCompletion return; Go rejects Str/Slice/Array in composites and Array/Slice/Str returns.
+        let mut kt_bad_cb = m.clone();
+        kt_bad_cb.functions.push(AbiFunc {
+            name: "ret_cb".to_owned(),
+            export_symbol: "i06_ret_cb".to_owned(),
+            doc: None,
+            params: vec![],
+            ret: AbiType::Callback { params: vec![AbiType::I32], ret: Box::new(AbiType::I32), thread_safe: false, reentrant: false },
+            no_alloc: true,
+        });
+        assert!(emit_kotlin_package(&kt_bad_cb, &KotlinEmitOptions::default()).is_err());
+        let mut kt_bad_ac = m.clone();
+        kt_bad_ac.functions.push(AbiFunc {
+            name: "ret_ac".to_owned(),
+            export_symbol: "i06_ret_ac".to_owned(),
+            doc: None,
+            params: vec![],
+            ret: AbiType::AsyncCompletion { result: Box::new(AbiType::U64) },
+            no_alloc: true,
+        });
+        assert!(emit_kotlin_package(&kt_bad_ac, &KotlinEmitOptions::default()).is_err());
+        for bad_ty in [AbiType::Str, AbiType::Slice { elem: Box::new(AbiType::I32), mutable: false }, AbiType::Array(Box::new(AbiType::I32), 4)] {
+            let mut gm = ExportModule {
+                name: "gobad".to_owned(),
+                doc: None,
+                budget: BudgetDecl::default(),
+                c_name_spans: Default::default(),
+                structs: vec![AbiStruct { name: "Bad".to_owned(), doc: None, fields: vec![AbiField { name: "x".to_owned(), doc: None, ty: bad_ty.clone() }] }],
+                enums: vec![],
+                handles: vec![],
+                functions: vec![AbiFunc { name: "f".to_owned(), export_symbol: "f".to_owned(), doc: None, params: vec![AbiParam { name: "b".to_owned(), ty: AbiType::Struct(StructId(0)) }], ret: AbiType::Void, no_alloc: true }],
+            };
+            assert!(emit_go_package(&gm, &GoEmitOptions::default()).is_err(), "go must reject composite {bad_ty:?}");
+            gm.structs.clear();
+            gm.functions[0].params.clear();
+            gm.functions[0].ret = bad_ty.clone();
+            assert!(emit_go_package(&gm, &GoEmitOptions::default()).is_err(), "go must reject ret {bad_ty:?}");
+        }
+        fs::write(
+            gdir.join("main.go"),
+            r#"package main
+/*
+#include <stdint.h>
+#include <string.h>
+#include "i06rich/i06rich.h"
+static int g_go_drops = 0;
+static int g_go_ac_code = -1;
+static uint64_t g_go_ac_val = 0;
+static size_t g_go_ac_mlen = 0;
+static int32_t go_cb_tramp(void *ud, int32_t x) { (void)ud; return x * 3; }
+static void go_drop_tramp(void *ud) { (void)ud; g_go_drops++; }
+static void go_ac_tramp(void *ud, const SlimeAbiError *e, const uint8_t *rp, size_t rl) {
+    (void)ud;
+    g_go_ac_code = e ? e->code : -1;
+    g_go_ac_mlen = (e && e->message.ptr) ? e->message.len : 0;
+    if (rp && rl == sizeof(uint64_t)) memcpy(&g_go_ac_val, rp, sizeof(uint64_t));
+}
+static void *get_cb_fn(void) { return (void *)go_cb_tramp; }
+static void *get_drop_fn(void) { return (void *)go_drop_tramp; }
+static void *get_ac_fn(void) { return (void *)go_ac_tramp; }
+static int get_drops(void) { return g_go_drops; }
+static int get_ac_code(void) { return g_go_ac_code; }
+static uint64_t get_ac_val(void) { return g_go_ac_val; }
+static size_t get_ac_mlen(void) { return g_go_ac_mlen; }
+*/
+import "C"
+import (
+    "fmt"
+    "slime.local/generated/i06rich"
+)
+func main() {
+    o1 := i06rich.EvalTuple(i06rich.SlimeTuple_I32_F64{F0: 10, F1: 5.5})
+    o2 := i06rich.EvalTuple(i06rich.SlimeTuple_I32_F64{F0: -1, F1: 5.5})
+    if !o1.IsSome || o1.Value != 15 || o2.IsSome { panic("tuple/option") }
+    p0 := i06rich.EvalOptPair(i06rich.SlimeOption_Pair{IsSome: false})
+    p1 := i06rich.EvalOptPair(i06rich.SlimeOption_Pair{IsSome: true, Value: i06rich.Pair{A: 3, B: 4}})
+    if p0.IsSome || !p1.IsSome || p1.Value.A != 4 || p1.Value.B != 6 { panic("opt pair") }
+    r1 := i06rich.EvalMsg(i06rich.Msg{Tag: i06rich.MsgIntVal, IntVal: 21})
+    r0 := i06rich.EvalMsg(i06rich.Msg{Tag: i06rich.MsgEmpty})
+    if !r1.IsOk || r1.Ok != 42 || r0.IsOk || r0.Err != -7 { panic("enum/result") }
+    got := i06rich.InvokeCb(i06rich.SlimeCallback_I32_to_I32{Fn: C.get_cb_fn(), DropCtx: C.get_drop_fn()}, 14)
+    if got != 42 || C.get_drops() != 1 { panic("go cb") }
+    i06rich.CompleteOnce(i06rich.SlimeAsyncCompletion_U64{OnComplete: C.get_ac_fn(), DropCtx: C.get_drop_fn()}, 99887766)
+    if C.get_ac_code() != 0 || C.get_ac_val() != 99887766 || C.get_ac_mlen() != 12 || C.get_drops() != 2 { panic("go ac") }
+    fmt.Println("I06_GO_OK")
+}
+"#,
+        )
+        .expect("main.go");
+        run_cmd(Command::new("go").args(["vet", "./..."]).current_dir(&gdir), "i06 go vet");
+        let out = run_cmd(
+            Command::new("go")
+                .args(["run", "."])
+                .current_dir(&gdir)
+                .env("LD_LIBRARY_PATH", gdir.join("i06rich"))
+                .env("DYLD_LIBRARY_PATH", gdir.join("i06rich")),
+            "i06 go run",
+        );
+        assert!(out.contains("I06_GO_OK"));
+    }
+
+    // 3. C# / .NET live run (LayoutKind.Explicit payload union + Tuple + Option + Callback + AsyncCompletion).
+    if has_tool("dotnet") {
+        let csdir = dir.0.join("cs");
+        let tfm = if String::from_utf8_lossy(&Command::new("dotnet").arg("--version").output().expect("dotnet --version").stdout).trim().starts_with("8.") {
+            "net8.0"
+        } else {
+            "net10.0"
+        };
+        let cs_pkg = emit_csharp_package(&m, &CSharpEmitOptions { lib_name: "i06rich".to_owned(), target_framework: tfm.to_owned(), version: "0.1.0".to_owned() }).expect("cs i06");
+        fs::create_dir_all(&csdir).expect("mkdir cs");
+        fs::write(csdir.join("I06rich.csproj"), cs_pkg.csproj.replace("</PropertyGroup>", "  <OutputType>Exe</OutputType>\n  </PropertyGroup>")).expect("csproj");
+        fs::write(csdir.join("I06rich.cs"), &cs_pkg.cs_src).expect("I06rich.cs");
+        fs::copy(&lib, csdir.join(dylib_name("i06rich"))).expect("cp cs lib");
+        fs::write(
+            csdir.join("Program.cs"),
+            r#"using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using Slime.I06rich;
+var o1 = I06richNative.EvalTuple(new SlimeTuple_I32_F64 { Item0 = 10, Item1 = 5.5 });
+if (o1.IsSome != 1 || o1.Value != 15) throw new Exception("tuple/opt");
+var m1 = new Msg { Tag = Msg_IntValTag.Value, Payload = new Msg_Payload { IntVal = 21 } };
+var r1 = I06richNative.EvalMsg(m1);
+if (r1.IsOk != 1 || r1.Payload.Ok != 42) throw new Exception("enum/res");
+int drops = 0;
+SlimeCallback_I32_to_I32Fn cb = (_, x) => x * 3;
+SlimeDropCtxFn dr = (_) => drops++;
+using (var pin = new SlimeCallbackPin(cb, dr)) {
+    var got = I06richNative.InvokeCb(new SlimeCallback_I32_to_I32 { Fn = pin.FnPtr, DropCtx = pin.DropPtr }, 14);
+    if (got != 42 || drops != 1) throw new Exception($"cb {got} {drops}");
+}
+string gotMsg = ""; ulong gotVal = 0;
+SlimeAsyncCompletion_U64Fn ac = (_, errPtr, resPtr, resLen) => {
+    var e = Marshal.PtrToStructure<SlimeAbiError>(errPtr);
+    var mb = new byte[e.Message.Len];
+    Marshal.Copy(e.Message.Ptr, mb, 0, mb.Length);
+    gotMsg = Encoding.UTF8.GetString(mb);
+    gotVal = (ulong)Marshal.ReadInt64(resPtr);
+};
+using (var pin = new SlimeCallbackPin(ac, dr)) {
+    I06richNative.CompleteOnce(new SlimeAsyncCompletion_U64 { OnComplete = pin.FnPtr, DropCtx = pin.DropPtr }, 99887766UL);
+    if (gotMsg != "hi-\U0001f600\0tail" || gotVal != 99887766UL || drops != 2) throw new Exception($"ac {gotMsg.Length} {gotVal} {drops}");
+}
+Console.WriteLine("I06_CS_OK");
+"#,
+        )
+        .expect("Program.cs");
+        let out = run_cmd(
+            Command::new("dotnet")
+                .args(["run", "--nologo", "-c", "Release"])
+                .current_dir(&csdir)
+                .env("LD_LIBRARY_PATH", &csdir)
+                .env("DYLD_LIBRARY_PATH", &csdir),
+            "i06 dotnet run",
+        );
+        assert!(out.contains("I06_CS_OK"));
+    }
+
+    // 4. JVM / JNI live run with `-Xcheck:jni` (Tuple, Option, Result, payload Enum + invalid tag IAE, Callback + drop_ctx, AsyncCompletion + UTF-8 error).
+    let jdk_javac = Command::new("which").arg("javac").output().ok().filter(|o| o.status.success());
+    if let Some(jo) = jdk_javac {
+        let jpath = PathBuf::from(String::from_utf8_lossy(&jo.stdout).trim());
+        let jbin = fs::canonicalize(&jpath).unwrap_or(jpath).parent().expect("javac parent dir").to_path_buf();
+        let jhome = jbin.parent().expect("java home dir");
+        let inc1 = jhome.join("include");
+        let inc2 = inc1.join(if cfg!(target_os = "macos") { "darwin" } else { "linux" });
+        if inc1.join("jni.h").exists() && (inc2.exists() || inc1.join("jni_md.h").exists()) {
+            let jdir = dir.0.join("jni");
+            fs::create_dir_all(jdir.join("slime/generated")).expect("mkdir jni");
+            let kt = emit_kotlin_package(&m, &KotlinEmitOptions { lib_name: "i06rich_jni".to_owned(), ..KotlinEmitOptions::default() }).expect("kt i06");
+            fs::write(jdir.join("slime/generated/I06richJni.java"), &kt.java_jni_src).expect("java");
+            fs::write(jdir.join("i06rich.h"), &c_hdr).expect("h");
+            fs::write(jdir.join("i06rich_jni.c"), &kt.jni_c_src).expect("jni c");
+            let jni_lib = jdir.join(dylib_name("i06rich_jni"));
+            let mut cc = Command::new("clang");
+            cc.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"])
+                .arg(format!("-I{}", inc1.display()));
+            if inc2.exists() { cc.arg(format!("-I{}", inc2.display())); }
+            cc.arg(jdir.join("i06rich_jni.c"))
+                .arg(&lib)
+                .arg(format!("-Wl,-rpath,{}", dir.0.display()))
+                .arg("-o")
+                .arg(&jni_lib);
+            run_cmd(&mut cc, "compile i06rich_jni");
+            fs::write(
+                jdir.join("RunI06.java"),
+                format!(
+                    r#"import slime.generated.I06richJni;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+public class RunI06 {{
+    public static void main(String[] args) {{
+        System.load("{jni_lib}");
+        var o1 = I06richJni.eval_tuple(new I06richJni.SlimeTuple_I32_F64(10, 5.5));
+        if (!o1.isSome || o1.value != 15) throw new AssertionError("tuple/opt");
+        var pNone = I06richJni.eval_opt_pair(new I06richJni.SlimeOption_Pair());
+        if (pNone.isSome) throw new AssertionError("opt pair none");
+        var pIn = new I06richJni.SlimeOption_Pair(); pIn.isSome = true; pIn.value = new I06richJni.Pair(3, 4);
+        var pSome = I06richJni.eval_opt_pair(pIn);
+        if (!pSome.isSome || pSome.value.a != 4 || pSome.value.b != 6) throw new AssertionError("opt pair some");
+        var msg = new I06richJni.Msg(); msg.tag = I06richJni.Msg_IntVal; msg.IntVal = 21;
+        var r1 = I06richJni.eval_msg(msg);
+        if (!r1.isOk || r1.ok != 42) throw new AssertionError("enum/res");
+        var bad = new I06richJni.Msg(); bad.tag = 99;
+        try {{ I06richJni.eval_msg(bad); throw new AssertionError("expected IAE"); }}
+        catch (IllegalArgumentException expected) {{}}
+        int cbGot = I06richJni.invoke_cb(x -> x * 3, 14);
+        if (cbGot != 42) throw new AssertionError("cb " + cbGot);
+        final String[] gotMsg = new String[1];
+        final long[] gotVal = new long[1];
+        I06richJni.complete_once((code, errMsg, res) -> {{
+            if (code != 0) throw new AssertionError("code " + code);
+            gotMsg[0] = errMsg;
+            gotVal[0] = ByteBuffer.wrap(res).order(ByteOrder.nativeOrder()).getLong();
+        }}, 99887766L);
+        String expectedMsg = "hi-\uD83D\uDE00\0tail";
+        if (!expectedMsg.equals(gotMsg[0]) || gotVal[0] != 99887766L) throw new AssertionError("ac len=" + (gotMsg[0] == null ? -1 : gotMsg[0].length()) + " val=" + gotVal[0]);
+        System.out.println("I06_JNI_OK");
+    }}
+}}
+"#,
+                    jni_lib = jni_lib.display()
+                ),
+            )
+            .expect("RunI06.java");
+            run_cmd(
+                Command::new(jbin.join("javac"))
+                    .arg(jdir.join("slime/generated/I06richJni.java"))
+                    .arg(jdir.join("RunI06.java")),
+                "javac i06",
+            );
+            let out = run_cmd(
+                Command::new(jbin.join("java"))
+                    .args(["-Xcheck:jni", "-cp"])
+                    .arg(&jdir)
+                    .arg("RunI06")
+                    .env("LD_LIBRARY_PATH", &dir.0)
+                    .env("DYLD_LIBRARY_PATH", &dir.0),
+                "java -Xcheck:jni i06",
+            );
+            assert!(out.contains("I06_JNI_OK"), "out={out}");
+        }
     }
 }
