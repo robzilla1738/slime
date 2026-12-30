@@ -106,6 +106,7 @@ impl SqliteClient {
     fn drain_until_sentinel(&mut self, is_commit: bool) -> Result<Vec<String>, DbErr> {
         let marker = format!("{SENTINEL}_{}", self.seq);
         let mut lines: Vec<String> = Vec::new();
+        let mut in_quote = false;
         loop {
             let mut line = String::new();
             match self.stdout.read_line(&mut line) {
@@ -122,9 +123,13 @@ impl SqliteClient {
                 }
                 Ok(_) => {
                     let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-                    if trimmed == marker {
-                        if let Some(err_line) = lines.iter().find(|l| is_sqlite_error_line(l)) {
-                            return Err(map_sqlite_err(err_line));
+                    if !in_quote && trimmed == marker {
+                        let mut scan_q = false;
+                        for l in &lines {
+                            if !scan_q && is_sqlite_error_line(l) {
+                                return Err(map_sqlite_err(l));
+                            }
+                            update_quote_state(l, &mut scan_q);
                         }
                         let stderr_check = self.check_exited_stderr();
                         if let Some(msg) = stderr_check {
@@ -132,7 +137,9 @@ impl SqliteClient {
                         }
                         return Ok(lines);
                     }
-                    if !trimmed.is_empty() {
+                    let was_in_quote = in_quote;
+                    update_quote_state(trimmed, &mut in_quote);
+                    if was_in_quote || in_quote || !trimmed.is_empty() {
                         lines.push(trimmed.to_owned());
                     }
                 }

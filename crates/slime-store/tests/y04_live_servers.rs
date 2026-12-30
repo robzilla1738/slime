@@ -150,7 +150,7 @@ fn live_sqlite_full_lifecycle_streaming_cancel_pool_and_zero_db_replay() {
             )
             .expect("create y04_types");
         let raw_bytes = vec![0x00u8, 0x01, 0xff, 0xfe];
-        let note_str = "café hi 😀!\nit's ok";
+        let note_str = "café hi 😀!\n\nit's ok";
         p_check
             .exec(
                 "INSERT INTO y04_types (id, flag, note, raw, score) VALUES (?, ?, ?, ?, ?)",
@@ -184,6 +184,14 @@ fn live_sqlite_full_lifecycle_streaming_cancel_pool_and_zero_db_replay() {
         assert_eq!(rows[0].values[4], DbValue::F64(3.25));
         assert_eq!(rows[1].values[2], DbValue::Null);
         assert_eq!(rows[1].values[3], DbValue::Bytes(Vec::new()));
+
+        // Round 3: blank lines inside quoted TEXT (and quoted `Error:` text) must stay intact in query() too.
+        let tricky_rows = p_check
+            .query("SELECT 'top\n\nbottom', 'ok\nError: not an error\nend', 'top\n__SLIME_SQLITE_END_SENTINEL__'", &[])
+            .expect("multiline blank and sentinel-like text");
+        assert_eq!(tricky_rows[0].values[0], DbValue::Text("top\n\nbottom".into()));
+        assert_eq!(tricky_rows[0].values[1], DbValue::Text("ok\nError: not an error\nend".into()));
+        assert_eq!(tricky_rows[0].values[2], DbValue::Text("top\n__SLIME_SQLITE_END_SENTINEL__".into()));
 
         let mut scur = p_check
             .query_stream("SELECT note, raw FROM y04_types WHERE id = ?", &[DbValue::I64(1)], 1, CancelToken::new())

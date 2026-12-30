@@ -941,6 +941,9 @@ fn redis_byte_by_byte_fault_sweep_and_scan_cancel_and_replay() {
     let mut cut_commit_hs = DuplexStreamCustom::new(Vec::new());
     let mut pg_cc = PgClient::handshake_scram(&mut cut_commit_hs, "u", "pw", "d").expect("hs cc");
     assert!(matches!(pg_cc.execute_params("COMMIT;", &[]), Err(PgError::CommitUncertain(_))));
+    let mut cut_hash_ms = MysqlFaultStream::new(None, Some(0));
+    let mut ms_hc = MysqlClient::handshake(&mut cut_hash_ms, "u", "pw", "d").expect("ms hs");
+    assert!(matches!(ms_hc.exec("# cmt\nCOMMIT;"), Err(MysqlError::CommitUncertain(_))));
 
     // Round 2: RecordingProvider::query_stream is genuinely lazy (cancelling at 5 rows stops underlying cursor at 5).
     let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));

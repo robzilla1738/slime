@@ -643,7 +643,7 @@ fn strip_leading_and_trailing_sql_trivia(sql: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+        if (bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-')) || bytes[i] == b'#' {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
