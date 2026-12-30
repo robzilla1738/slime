@@ -226,6 +226,81 @@ fn reject_mismatched_verdict_headers() {
     assert_eq!(decode(&make(current), current), Ok(BTreeMap::new()));
 }
 
+#[test]
+fn rejects_provider_tests_and_tracks_target_and_assertion_messages() {
+    let src = r#"
+test "msg" {
+    assert 1 == 1, "first message"
+}
+"#;
+    let mut base = slime_lower::compile_to_mir("tp_b02", src).expect("compile");
+    slime_lower::verify_mir(&mut base).expect("verify");
+    let (fid, name) = base
+        .functions
+        .iter()
+        .find(|f| f.name.starts_with("__test_"))
+        .map(|f| (f.id, f.name.clone()))
+        .expect("test fn");
+    let dir = std::env::temp_dir().join(format!("slime_tp_b02_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let file_path = dir.join("case.slime");
+    fs::write(&file_path, src).expect("write");
+    let mut plan = Plan::open(file_path.to_str().expect("utf8"), 1, 1).expect("open plan");
+    let mut deps = Vec::new();
+    let fp_base = plan
+        .fingerprint(&base, fid, &name, 1000, &mut deps)
+        .expect("baseline fingerprint");
+
+    // 1. Passing control: comment/span shift leaves fingerprint identical.
+    let src_shifted = format!("// comment shifts spans\n{src}");
+    let mut shifted = slime_lower::compile_to_mir("tp_b02", &src_shifted).expect("compile shifted");
+    slime_lower::verify_mir(&mut shifted).expect("verify shifted");
+    plan.functions.invalidate(fid);
+    deps.clear();
+    let fp_shifted = plan
+        .fingerprint(&shifted, fid, &name, 1000, &mut deps)
+        .expect("shifted fingerprint");
+    assert_eq!(fp_base, fp_shifted, "comment shift must keep fingerprint stable");
+
+    // 2. Provider fixture must be rejected (unclassified).
+    let mut with_provider = base.clone();
+    with_provider
+        .provider_tests
+        .insert(name.clone(), "fixture".into());
+    deps.clear();
+    assert!(
+        plan.fingerprint(&with_provider, fid, &name, 1000, &mut deps)
+            .is_err(),
+        "provider_tests fixture must force verification"
+    );
+
+    // 3. Target switch must change the fingerprint.
+    let mut other_target = base.clone();
+    other_target.target = Some("web".to_owned());
+    deps.clear();
+    let fp_target = plan
+        .fingerprint(&other_target, fid, &name, 1000, &mut deps)
+        .expect("target fingerprint");
+    assert_ne!(fp_base, fp_target, "target switch must change test fingerprint");
+
+    // 4. Assertion message text change must change the fingerprint.
+    let src_msg = src.replace("first message", "second message");
+    let mut msg_mod = slime_lower::compile_to_mir("tp_b02", &src_msg).expect("compile msg");
+    slime_lower::verify_mir(&mut msg_mod).expect("verify msg");
+    plan.functions.invalidate(fid);
+    deps.clear();
+    let fp_msg = plan
+        .fingerprint(&msg_mod, fid, &name, 1000, &mut deps)
+        .expect("msg fingerprint");
+    assert_ne!(
+        fp_base, fp_msg,
+        "changing assertion message must change test fingerprint"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn scalar(ty: &Type) -> bool {
     matches!(
         ty,

@@ -508,4 +508,88 @@ fn main() -> i32 {
             .expect("run");
         assert!(matches!(val, slime_vm::Value::I32(1)));
     }
+
+    #[test]
+    fn retains_specialization_referenced_only_by_call_cleanup() {
+        let src = "\
+fn id<T>(x: T) -> T { x }
+fn helper() -> i32 { id(1) }
+fn dead() -> bool { id(true) }
+fn main() -> i32 { helper() }
+";
+        let mut mir = lower(src);
+        let dead_id = mir.functions.iter().find(|f| f.name == "dead").expect("dead").id;
+        let main_id = mir.functions.iter().find(|f| f.name == "main").expect("main").id;
+        let bool_spec_id = mir
+            .functions
+            .iter()
+            .find(|f| mir.specializations.contains_key(&f.name) && f.ret_ty == slime_mir::Type::Bool)
+            .expect("id::<bool>")
+            .id;
+        let bool_spec_name = mir.functions[bool_spec_id.index()].name.clone();
+        let ret_span = mir.functions[dead_id.index()].blocks[0].terminator.span();
+
+        // Register `call_cleanup` on `main` while `dead` still calls `id::<bool>`,
+        // then remove `dead`'s direct call so `call_cleanup` is the sole remaining edge.
+        mir.functions[main_id.index()]
+            .call_cleanup
+            .insert(slime_mir::BlockId(0), vec![(slime_mir::LocalId(0), bool_spec_id)]);
+        let mut gc = SpecializationGc::build(&mir).expect("has specs");
+        mir.functions[dead_id.index()].blocks[0].stmts.clear();
+        mir.functions[dead_id.index()].blocks[0].terminator = slime_mir::Terminator::Return {
+            value: slime_mir::Operand::Const(slime_mir::ConstValue::Bool(false)),
+            span: ret_span,
+        };
+        let mut reused = mir
+            .functions
+            .iter()
+            .filter(|f| f.id != dead_id)
+            .map(|f| f.id)
+            .collect();
+        let res = gc.update_and_collect(&mut mir, &[dead_id], &mut reused, 4);
+        assert_eq!(res.evicted, 0, "must not evict specialization referenced by call_cleanup");
+        assert!(mir.specializations.contains_key(&bool_spec_name));
+    }
+
+    #[test]
+    fn retains_specialization_referenced_only_by_mir_intrinsic() {
+        let src = "\
+fn id<T>(x: T) -> T { x }
+fn helper() -> i32 { id(1) }
+fn dead() -> bool { id(true) }
+fn main() -> i32 { helper() }
+";
+        let mut mir = lower(src);
+        let dead_id = mir.functions.iter().find(|f| f.name == "dead").expect("dead").id;
+        let main_id = mir.functions.iter().find(|f| f.name == "main").expect("main").id;
+        let bool_spec_id = mir
+            .functions
+            .iter()
+            .find(|f| mir.specializations.contains_key(&f.name) && f.ret_ty == slime_mir::Type::Bool)
+            .expect("id::<bool>")
+            .id;
+        let bool_spec_name = mir.functions[bool_spec_id.index()].name.clone();
+        let ret_span = mir.functions[dead_id.index()].blocks[0].terminator.span();
+
+        mir.functions[main_id.index()].intrinsic = Some(slime_mir::MirIntrinsic::TaskSpawn {
+            task_fn: bool_spec_id,
+            on_cancel: None,
+            discard: None,
+        });
+        let mut gc = SpecializationGc::build(&mir).expect("has specs");
+        mir.functions[dead_id.index()].blocks[0].stmts.clear();
+        mir.functions[dead_id.index()].blocks[0].terminator = slime_mir::Terminator::Return {
+            value: slime_mir::Operand::Const(slime_mir::ConstValue::Bool(false)),
+            span: ret_span,
+        };
+        let mut reused = mir
+            .functions
+            .iter()
+            .filter(|f| f.id != dead_id)
+            .map(|f| f.id)
+            .collect();
+        let res = gc.update_and_collect(&mut mir, &[dead_id], &mut reused, 4);
+        assert_eq!(res.evicted, 0, "must not evict specialization referenced by MirIntrinsic");
+        assert!(mir.specializations.contains_key(&bool_spec_name));
+    }
 }
