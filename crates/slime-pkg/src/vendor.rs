@@ -3,10 +3,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::ed25519::verify_package_signature;
+use crate::registry::verify_package_release_signature;
 use crate::lockfile::{verify_lockfile_for_target, LockedPackage, Lockfile};
 use crate::manifest::TargetKind;
-use crate::{hash::collect_slime_files, hash_package_dir, resolve_package_graph, DepSource, Manifest};
+use crate::{
+    hash::{collect_slime_files, native_inputs_digest, scan_package_safety},
+    hash_package_dir, resolve_package_graph, DepSource, Manifest,
+};
 
 /// Copy the manifest and its hashed sources into a client's versioned cache.
 /// Reject path dependencies because relocating them changes what they resolve to.
@@ -30,6 +33,29 @@ pub fn vendor_package(source: &Path, client: &Path) -> Result<PathBuf, String> {
             ));
         }
     }
+    let safety = scan_package_safety(source)?;
+    if !safety.install_actions.is_empty() {
+        return Err(format!(
+            "undeclared install action in `{}`: [{}] (Slime installs are strictly passive)",
+            meta.name,
+            safety.install_actions.join(", ")
+        ));
+    }
+    if !safety.symlinks.is_empty() {
+        return Err(format!(
+            "symlink not permitted in `{}`: [{}]",
+            meta.name,
+            safety.symlinks.join(", ")
+        ));
+    }
+    if !safety.native_inputs.is_empty() && !meta.trusted {
+        let files: Vec<&str> = safety.native_inputs.keys().map(String::as_str).collect();
+        return Err(format!(
+            "undeclared native input in `{}`: [{}] requires `trusted = true`",
+            meta.name,
+            files.join(", ")
+        ));
+    }
     let parent = client.join(".slime/vendor").join(&meta.name);
     let destination = parent.join(meta.version.to_string());
     let digest = hash_package_dir(source)?;
@@ -50,15 +76,37 @@ pub(crate) fn install_package_to(
         .as_ref()
         .ok_or("expected a package, not a workspace")?;
     let store_dir = content_store_for_destination(destination, digest);
+    let safety = scan_package_safety(source)?;
+    if !safety.install_actions.is_empty() {
+        return Err(format!(
+            "undeclared install action in `{}`: [{}] (Slime installs are strictly passive)",
+            meta.name,
+            safety.install_actions.join(", ")
+        ));
+    }
+    if !safety.symlinks.is_empty() {
+        return Err(format!(
+            "symlink not permitted in `{}`: [{}]",
+            meta.name,
+            safety.symlinks.join(", ")
+        ));
+    }
+    let expected_native_digest = native_inputs_digest(&safety.native_inputs);
     if destination.try_exists().map_err(|e| e.to_string())? {
-        if hash_package_dir(destination)? == digest {
+        let dest_safety = scan_package_safety(destination)?;
+        let dest_native = native_inputs_digest(&dest_safety.native_inputs);
+        if hash_package_dir(destination)? == digest
+            && dest_native == expected_native_digest
+            && dest_safety.install_actions.is_empty()
+            && dest_safety.symlinks.is_empty()
+        {
             if let Some(store) = &store_dir {
-                ensure_content_store(destination, store, digest)?;
+                ensure_content_store(destination, store, digest, expected_native_digest.as_deref())?;
             }
             return Ok(());
         }
         return Err(format!(
-            "cache contains different sources for `{}@{}` at `{}`. Verify the cache or publish a new version",
+            "cache contains different sources or native inputs for `{}@{}` at `{}`. Verify the cache or publish a new version",
             meta.name,
             meta.version,
             destination.display()
@@ -66,6 +114,11 @@ pub(crate) fn install_package_to(
     }
     let mut files = vec!["slime.toml".to_owned()];
     collect_slime_files(source, source, &mut files)?;
+    for rel in safety.native_inputs.keys() {
+        files.push(rel.clone());
+    }
+    files.sort();
+    files.dedup();
     let entry = manifest
         .primary_entry(source)
         .ok_or("package has no entry file")?;
@@ -96,11 +149,13 @@ pub(crate) fn install_package_to(
         }
         if hash_package_dir(&stage)? != digest
             || Manifest::load(&stage.join("slime.toml"))? != *manifest
+            || native_inputs_digest(&scan_package_safety(&stage)?.native_inputs)
+                != expected_native_digest
         {
             return Err("package changed while staging. Retry from a stable source tree".into());
         }
         if let Some(store) = &store_dir {
-            ensure_content_store(&stage, store, digest)?;
+            ensure_content_store(&stage, store, digest, expected_native_digest.as_deref())?;
         }
         fs::rename(&stage, destination).map_err(|e| format!("cannot publish cache entry: {e}"))
     };
@@ -122,14 +177,25 @@ fn content_store_for_destination(destination: &Path, digest: &str) -> Option<Pat
     })
 }
 
-fn ensure_content_store(source: &Path, store: &Path, digest: &str) -> Result<(), String> {
+fn ensure_content_store(
+    source: &Path,
+    store: &Path,
+    digest: &str,
+    expected_native_digest: Option<&str>,
+) -> Result<(), String> {
     if store.is_dir() {
         let existing = hash_package_dir(store)?;
-        if existing == digest {
+        let existing_safety = scan_package_safety(store)?;
+        let existing_native = native_inputs_digest(&existing_safety.native_inputs);
+        if existing == digest
+            && existing_native.as_deref() == expected_native_digest
+            && existing_safety.install_actions.is_empty()
+            && existing_safety.symlinks.is_empty()
+        {
             return Ok(());
         }
         return Err(format!(
-            "content store entry `{}` has different bytes (`{existing}` != `{digest}`)",
+            "content store entry `{}` has different bytes or native inputs (`{existing}` != `{digest}`)",
             store.display()
         ));
     }
@@ -144,8 +210,14 @@ fn ensure_content_store(source: &Path, store: &Path, digest: &str) -> Result<(),
     let stage = parent.join(format!(".store-{}-{nonce}", std::process::id()));
     let result = (|| -> Result<(), String> {
         fs::create_dir(&stage).map_err(|e| format!("cannot stage content store: {e}"))?;
+        let safety = scan_package_safety(source)?;
         let mut files = vec!["slime.toml".to_owned()];
         collect_slime_files(source, source, &mut files)?;
+        for rel in safety.native_inputs.keys() {
+            files.push(rel.clone());
+        }
+        files.sort();
+        files.dedup();
         for path in files {
             let to = stage.join(&path);
             if let Some(dir) = to.parent() {
@@ -153,7 +225,10 @@ fn ensure_content_store(source: &Path, store: &Path, digest: &str) -> Result<(),
             }
             fs::copy(source.join(&path), to).map_err(|e| format!("cannot copy {path}: {e}"))?;
         }
-        if hash_package_dir(&stage)? != digest {
+        if hash_package_dir(&stage)? != digest
+            || native_inputs_digest(&scan_package_safety(&stage)?.native_inputs).as_deref()
+                != expected_native_digest
+        {
             return Err("package changed while writing the content-addressed store".into());
         }
         fs::rename(&stage, store).map_err(|e| format!("cannot publish content store entry: {e}"))
@@ -213,8 +288,21 @@ pub fn create_offline_mirror(
 }
 
 fn copy_package_tree(source: &Path, destination: &Path) -> Result<(), String> {
+    let safety = scan_package_safety(source)?;
+    if !safety.symlinks.is_empty() {
+        return Err(format!(
+            "symlink not permitted in `{}`: [{}]",
+            source.display(),
+            safety.symlinks.join(", ")
+        ));
+    }
     let mut files = vec!["slime.toml".to_owned()];
     collect_slime_files(source, source, &mut files)?;
+    for rel in safety.native_inputs.keys() {
+        files.push(rel.clone());
+    }
+    files.sort();
+    files.dedup();
     if destination.exists() {
         let existing = hash_package_dir(destination)?;
         let expected = hash_package_dir(source)?;
@@ -264,7 +352,14 @@ pub(crate) fn restore_package_from_store(client: &Path, pin: &LockedPackage) -> 
             pin.name
         ));
     };
-    verify_package_signature(pk, &pin.name, &pin.version, &pin.sha256, sig)?;
+    verify_package_release_signature(
+        pk,
+        &pin.name,
+        &pin.version,
+        &pin.sha256,
+        pin.native_inputs_sha256.as_deref(),
+        sig,
+    )?;
     let store = client.join(".slime/store/sha256").join(&pin.sha256);
     if !store.is_dir() {
         return Err(format!(
@@ -277,6 +372,20 @@ pub(crate) fn restore_package_from_store(client: &Path, pin: &LockedPackage) -> 
         return Err(format!(
             "content store entry for `{}` changed: lock expects `{}`, got `{digest}`",
             pin.name, pin.sha256
+        ));
+    }
+    let safety = scan_package_safety(&store)?;
+    if !safety.install_actions.is_empty() || !safety.symlinks.is_empty() {
+        return Err(format!(
+            "content store entry for `{}` contains forbidden install action or symlink",
+            pin.name
+        ));
+    }
+    let native_digest = native_inputs_digest(&safety.native_inputs);
+    if native_digest != pin.native_inputs_sha256 {
+        return Err(format!(
+            "content store native inputs for `{}` changed: lock expects {:?}, got {native_digest:?}",
+            pin.name, pin.native_inputs_sha256
         ));
     }
     let manifest = Manifest::load(&store.join("slime.toml"))?;

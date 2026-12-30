@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use crate::ed25519::verify_package_signature;
+use crate::registry::verify_package_release_signature;
 use crate::manifest::TargetKind;
 use crate::toml::{parse_toml, TomlValue};
 
@@ -50,6 +50,16 @@ pub struct LockedPackage {
     pub registry_log_hash: Option<String>,
     /// Registry log signing public key pinned when this package was installed.
     pub registry_log_pubkey: Option<String>,
+    /// Optional `[package] license` recorded for provenance and upgrade deltas.
+    pub license: Option<String>,
+    /// Sorted direct + transitive `[package] host_tools` required by this package.
+    pub host_tools: Vec<String>,
+    /// Sorted direct + transitive `[package] links` native libraries required by this package.
+    pub links: Vec<String>,
+    /// SHA-256 over sorted native input files inside this package, if any exist.
+    pub native_inputs_sha256: Option<String>,
+    /// Registry package owner public key pinned for explicit owner-change checks.
+    pub owner_pubkey: Option<String>,
 }
 
 /// Complete deterministic `slime.lock` record.
@@ -158,6 +168,35 @@ impl Lockfile {
             if let Some(pk) = &pkg.registry_log_pubkey {
                 let _ = writeln!(out, "registry_log_pubkey = \"{}\"", escape_toml(pk));
             }
+            if let Some(license) = &pkg.license {
+                let _ = writeln!(out, "license = \"{}\"", escape_toml(license));
+            }
+            if !pkg.host_tools.is_empty() {
+                let mut tools = pkg.host_tools;
+                tools.sort();
+                tools.dedup();
+                let list: Vec<String> = tools
+                    .iter()
+                    .map(|t| format!("\"{}\"", escape_toml(t)))
+                    .collect();
+                let _ = writeln!(out, "host_tools = [{}]", list.join(", "));
+            }
+            if !pkg.links.is_empty() {
+                let mut links = pkg.links;
+                links.sort();
+                links.dedup();
+                let list: Vec<String> = links
+                    .iter()
+                    .map(|l| format!("\"{}\"", escape_toml(l)))
+                    .collect();
+                let _ = writeln!(out, "links = [{}]", list.join(", "));
+            }
+            if let Some(digest) = &pkg.native_inputs_sha256 {
+                let _ = writeln!(out, "native_inputs_sha256 = \"{}\"", escape_toml(digest));
+            }
+            if let Some(owner) = &pkg.owner_pubkey {
+                let _ = writeln!(out, "owner_pubkey = \"{}\"", escape_toml(owner));
+            }
         }
         out
     }
@@ -250,6 +289,15 @@ impl Lockfile {
                 let registry_log_seq = opt_u64(tbl, "registry_log_seq", &name)?;
                 let registry_log_hash = opt_str(tbl, "registry_log_hash", &name)?;
                 let registry_log_pubkey = opt_str(tbl, "registry_log_pubkey", &name)?;
+                let license = opt_str(tbl, "license", &name)?;
+                let mut host_tools = parse_str_array(tbl, "host_tools", &name)?;
+                host_tools.sort();
+                host_tools.dedup();
+                let mut links = parse_str_array(tbl, "links", &name)?;
+                links.sort();
+                links.dedup();
+                let native_inputs_sha256 = opt_str(tbl, "native_inputs_sha256", &name)?;
+                let owner_pubkey = opt_str(tbl, "owner_pubkey", &name)?;
                 packages.push(LockedPackage {
                     name,
                     version,
@@ -267,6 +315,11 @@ impl Lockfile {
                     registry_log_seq,
                     registry_log_hash,
                     registry_log_pubkey,
+                    license,
+                    host_tools,
+                    links,
+                    native_inputs_sha256,
+                    owner_pubkey,
                 });
             }
         }
@@ -482,6 +535,39 @@ fn verify_lockfile_inner(
                 exp.trusted, act.trusted
             ));
         }
+        if act.links != exp.links {
+            errors.push(format!(
+                "package `{name}` native links changed: lock expects {:?}, resolved {:?}",
+                exp.links, act.links
+            ));
+        }
+        if act.host_tools != exp.host_tools {
+            errors.push(format!(
+                "package `{name}` host_tools changed: lock expects {:?}, resolved {:?}",
+                exp.host_tools, act.host_tools
+            ));
+        }
+        if act.license != exp.license && (exp.license.is_some() || act.license.is_some()) {
+            errors.push(format!(
+                "package `{name}` license changed: lock expects {:?}, resolved {:?}",
+                exp.license, act.license
+            ));
+        }
+        if act.native_inputs_sha256 != exp.native_inputs_sha256
+            && (exp.native_inputs_sha256.is_some() || act.native_inputs_sha256.is_some())
+        {
+            errors.push(format!(
+                "package `{name}` changed native input: lock expects {:?}, resolved {:?}",
+                exp.native_inputs_sha256, act.native_inputs_sha256
+            ));
+        }
+        if let (Some(exp_owner), Some(act_owner)) = (&exp.owner_pubkey, &act.owner_pubkey) {
+            if exp_owner != act_owner {
+                errors.push(format!(
+                    "package `{name}` owner changed: lock pins `{exp_owner}`, resolved `{act_owner}` (explicit owner change required)"
+                ));
+            }
+        }
         if act.features != exp.features {
             errors.push(format!(
                 "package `{name}` feature set changed: lock expects {:?}, resolved {:?}",
@@ -531,9 +617,14 @@ fn verify_lockfile_inner(
         }
         match (&exp.ed25519_pubkey, &exp.ed25519_sig) {
             (Some(pk), Some(sig)) => {
-                if let Err(err) =
-                    verify_package_signature(pk, &act.name, &act.version, &act.sha256, sig)
-                {
+                if let Err(err) = verify_package_release_signature(
+                    pk,
+                    &act.name,
+                    &act.version,
+                    &act.sha256,
+                    act.native_inputs_sha256.as_deref(),
+                    sig,
+                ) {
                     errors.push(err);
                 }
                 if act.ed25519_pubkey.is_some() && act.ed25519_pubkey != exp.ed25519_pubkey {
