@@ -603,6 +603,23 @@
     "docs/v0.1.0/evidence/orders/W01"
    ]
   },
+  "W05": {
+   "agent": "w05-builder",
+   "branch": "v0.1.0/work/W05-test-a-whole-system-in-one-process",
+   "commit": "088db08cc572947739bb95e22b1796f04b78286c",
+   "evidence": "docs/v0.1.0/evidence/orders/W05/README.md",
+   "returned": "Round 2 (088db08c, PR #148): all 11 #1070 defects + 5 static findings verified fixed live on boat.dev (16/19 R1 blind + 8/8 R2 blind + 17/17 w05_world_sim + slime-replay 27/27 + clippy 0w + std/sim.slime 6/6 + docs 95/95). One real clean-store idempotency bug surfaced by unseen seed=5006 once WakeupReorder & NetFlap became active: replicated_store.rs:1599-1611 returns current self.kv[key] instead of cached WriteOk reply on retry (duplicate req_id=56 returned 486 != 352), and apply_committed:902-906 applies duplicate StoreOp::Put without checking !self.has_seen_req(req_id).",
+   "since": "2026-12-30T17:49:04Z",
+   "submitted": "2026-12-30T18:53:30Z",
+   "until": "2026-12-31T06:59:47Z",
+   "writes": [
+    "crates/slime-replay/src/sim.rs",
+    "crates/slime-replay/src/world",
+    "crates/slime-replay/tests/w05_world_sim.rs",
+    "docs/v0.1.0/evidence/orders/W05",
+    "std/sim.slime"
+   ]
+  },
   "W06": {
    "agent": "w06-builder",
    "branch": "v0.1.0/work/W06-keep-secrets-out-of-recordings",
@@ -959,22 +976,6 @@
     "runtime/slime-rt-tasks/slime_tasks.c",
     "runtime/slime-rt-tasks/tests/c03_fiber_tls_frames.c",
     "runtime/slime-rt-tasks/tests/c03_growing_stack.c"
-   ]
-  },
-  "W05": {
-   "agent": "w05-builder",
-   "branch": "v0.1.0/work/W05-test-a-whole-system-in-one-process",
-   "commit": "088db08cc572947739bb95e22b1796f04b78286c",
-   "evidence": "docs/v0.1.0/evidence/orders/W05/README.md",
-   "returned": "Round 1 blind adversarial review (be6905e4, PR #148): 16/19 blind tests in w05_review_adversarial.rs failed live on Linux x86-64 boat.dev \u2014 self-reported NonAtomicSnapshotNoSyncDir flag leaving all 7 WAL frames (315B) intact on disk; bounded_soak_oracle disabling log-divergence & idempotency checks (missed 6/11 NonIdempotentRetry); mark_seen_req folding dedup_max over unapplied req_id=1 hole (519 vs 1519); SimDisk unsynced rename+remove losing durable source 'a' (2 repros); WakeupReorder shuffling seq only (0/60 reorders); SimNetwork dup-of-corrupt lying corrupted=false, partial frag silent truncation with dropped=0, dup bypassing partial_fragment_bytes; World queue overflow leaking network.in_flight=4; World::restore leaking future edge_coverage; NodeClock::new i64 wrap; VmServiceAdapter module-name-only sha256 collision & Net::send u64->u32 truncation; W05WLD01 permille clamp, >256B path encode/decode mismatch, shrink invariant drift (inv_A->inv_B); search_world common-feature spam flooding corpus & stale sort; plus InstallSnapshot term-mismatch stale-log retention and NetFlap missing from sample_auto_fault.",
-   "since": "2026-12-30T17:49:04Z",
-   "submitted": "2026-12-30T18:53:30Z",
-   "writes": [
-    "crates/slime-replay/src/sim.rs",
-    "crates/slime-replay/src/world",
-    "crates/slime-replay/tests/w05_world_sim.rs",
-    "docs/v0.1.0/evidence/orders/W05",
-    "std/sim.slime"
    ]
   }
  }
