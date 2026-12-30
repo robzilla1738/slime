@@ -2,6 +2,7 @@
 #![allow(missing_docs)]
 
 pub mod caps;
+pub mod compute_graph;
 mod calls;
 mod conc;
 pub mod ffi;

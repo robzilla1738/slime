@@ -119,19 +119,34 @@ fn k_batch(layer: u16) -> u32 {
         eprintln!("baseline gap [{name}]: {msgs:?}");
     }
 
-    // Confirm MIR check_gpu also rejects i64/u64/f64 and enums directly at baseline.
+    // Confirm legacy strict MIR GPU validation rejects i64 with missing_feature=native_i64
+    // (while portable_emulated_64 accepts it via vec2<u32> emulation).
     let mir_src = r#"
-@gpu(compute)
-@workgroup_size(64)
-fn k_enum(@builtin(global_invocation_id) gid: vec3u) {
-    let x: i64 = 1i64
-    let _ = gid.x
-    let _ = x
+fn k_i64_check(x: i64) -> i64 {
+    x + 1i64
 }
 "#;
     let (_, check) = compile_source(mir_src).expect("source checks");
     let _ = check;
-    let mir = compile_to_mir("mir_gpu_gap", mir_src).expect("lowers to mir");
-    let mir_err = check_gpu(&mir).expect_err("baseline check_gpu rejects i64");
-    assert!(mir_err.iter().any(|d| d.code == "E_GPU_ILLEGAL_TYPE"), "{mir_err:?}");
+    let mut mir = compile_to_mir("mir_gpu_gap", mir_src).expect("lowers to mir");
+    let fid = mir
+        .functions
+        .iter()
+        .find(|f| f.name == "k_i64_check")
+        .expect("k_i64_check")
+        .id;
+    mir.functions[fid.index()].gpu_stage = Some(slime_mir::GpuStage::Compute);
+    let mir_err = check_gpu(&mir).expect_err("legacy check_gpu rejects i64");
+    assert!(
+        mir_err
+            .iter()
+            .any(|d| d.code == "E_GPU_ILLEGAL_TYPE" && d.notes.iter().any(|n| n == "missing_feature=native_i64")),
+        "{mir_err:?}"
+    );
+    slime_mir::passes::gpu::check_gpu_roots_for_target(
+        &mir,
+        &[(fid, slime_mir::GpuStage::Compute)],
+        slime_mir::passes::gpu::GpuTargetProfile::portable_emulated_64(),
+    )
+    .expect("portable emulated 64-bit profile accepts i64");
 }

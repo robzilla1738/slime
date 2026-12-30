@@ -1160,10 +1160,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 .get(func.0 as usize)
                 .map(|f| f.ret.ty.clone())
                 .ok_or_else(|| GpuError::with_context(GpuErrorKind::Lowering, self.func_name, format!("unknown callee id {}", func.0))),
-            GpuExpr::Cast { expr, to } => match self.infer_expr_type(expr)? {
-                GpuType::Vector { size, .. } => Ok(GpuType::Vector { size, scalar: *to }),
-                _ => Ok(GpuType::Scalar(*to)),
-            },
+            GpuExpr::Cast { expr, to } | GpuExpr::Bitcast { expr, to } => {
+                match self.infer_expr_type(expr)? {
+                    GpuType::Vector { size, .. } => Ok(GpuType::Vector { size, scalar: *to }),
+                    _ => Ok(GpuType::Scalar(*to)),
+                }
+            }
             GpuExpr::Select { then_val, .. } => self.infer_expr_type(then_val),
             GpuExpr::Barrier(_) => Ok(GpuType::Unit),
         }
@@ -2234,6 +2236,15 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     GpuMathFn::InverseSqrt => {
                         (MathFunction::InverseSqrt, pick(0)?, None, None, None)
                     }
+                    GpuMathFn::CountOnes => {
+                        (MathFunction::CountOneBits, pick(0)?, None, None, None)
+                    }
+                    GpuMathFn::LeadingZeros => {
+                        (MathFunction::CountLeadingZeros, pick(0)?, None, None, None)
+                    }
+                    GpuMathFn::TrailingZeros => {
+                        (MathFunction::CountTrailingZeros, pick(0)?, None, None, None)
+                    }
                     GpuMathFn::Dpdx | GpuMathFn::Dpdy | GpuMathFn::Fwidth => {
                         unreachable!("derivatives are emitted above")
                     }
@@ -2358,6 +2369,18 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     },
                 ))
             }
+            GpuExpr::Bitcast { expr, to } => {
+                let h = self.lower_expr_val(expr, block)?;
+                let kind = NagaLowerer::lower_scalar(*to).kind;
+                Ok(self.emit_expr(
+                    block,
+                    Expression::As {
+                        expr: h,
+                        kind,
+                        convert: None,
+                    },
+                ))
+            }
             GpuExpr::Barrier(_) => Err(GpuError::with_context(
                 GpuErrorKind::Lowering,
                 self.func_name,
@@ -2455,7 +2478,8 @@ fn collect_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
         | GpuExpr::Swizzle { base, .. }
         | GpuExpr::Unary { expr: base, .. }
         | GpuExpr::Located { expr: base, .. }
-        | GpuExpr::Cast { expr: base, .. } => collect_callees_expr(base, out),
+        | GpuExpr::Cast { expr: base, .. }
+        | GpuExpr::Bitcast { expr: base, .. } => collect_callees_expr(base, out),
         GpuExpr::Index { base, index } => {
             collect_callees_expr(base, out);
             collect_callees_expr(index, out);
