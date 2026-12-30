@@ -35,7 +35,7 @@ fn run_cli(args: &[String]) -> Result<ExitCode, String> {
 }
 
 fn usage() -> String {
-    "usage:\n  slime-verify check <file.slime> [--fn <name>] [--json] [--emit-test <path>] [--timeout-ms <N>] [--max-random <N>] [--small-bound <N>] [--no-solver] [--allow-bounded]\n  slime-verify targets [--repo <dir>] [--json] [--emit-tests <dir>] [--timeout-ms <N>]\n".to_owned()
+    "usage:\n  slime-verify check <file.slime> [--fn <name>] [--json] [--emit-test <path>] [--timeout-ms <N>] [--max-random <N>] [--small-bound <N>] [--no-solver] [--allow-bounded]\n  slime-verify targets [--repo <dir>] [--json] [--emit-tests <dir>] [--timeout-ms <N>] [--dump-smt <id>]\n".to_owned()
 }
 
 fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
